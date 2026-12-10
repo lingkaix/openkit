@@ -3,8 +3,8 @@
  * Structural-fitness check (docs/toolchain.md "Structural fitness").
  *
  * Blocking (precise): D1 shared-decision and multi-module sites outside their owner (canonical
- * JSON, digest framing, the Workspace access denial, Sandbox delete effect, Sandbox closeout
- * decider, and multi-module bridge units) and D2 value-import edges inside a value-import cycle.
+ * JSON, digest framing, the Workspace access denial, Sandbox delete effect, and multi-module
+ * bridge units) and D2 value-import edges inside a value-import cycle.
  * New keys or grown values against scripts/structure-baseline.json fail; `--update` only drops
  * vanished keys and lowers values. Keys never contain line numbers.
  *
@@ -26,7 +26,6 @@ export const PRIMITIVE_OWNERS = {
   'digest-framing': ['packages/protocol/src/digest.ts'],
   'workspace-access-denial': ['apps/nanocore/src/operation-error.ts'],
   'sandbox-delete-effect': ['apps/nanocore/src/runtime/nanohost-effect-identity.ts'],
-  'sandbox-closeout-decider': ['apps/nanocore/src/closeout/index.ts'],
 };
 
 export const BLOCKING = ['D1', 'D2'];
@@ -40,9 +39,6 @@ const CANONICAL_NAME =
 /** The Workspace access denial code; its code, message and status live in WORKSPACE_ACCESS_DENIED. */
 const DENIAL_CODE = 'workspace_access_denied';
 const SANDBOX_DELETE_EFFECT = 'sandbox.delete';
-const CLOSEOUT_DECIDER_SCOPE = /^apps\/nanocore\/src\/(?:runtime|bootstrap|storage)\//;
-const CLOSEOUT_DECIDER_NAME =
-  /^(?:release|retire|close(?:out)?|cover|dispose|abandon)(?=[A-Z0-9_]|$)|(?:Release|Retire|Close|Cover|Dispose|Abandon)/;
 const MODULE_MAP_REL = 'docs/core/module-map.json';
 const MULTI_MODULE_HINT =
   'do not add new units to a multi-module bridge file; extract to a single-owner module';
@@ -258,7 +254,6 @@ function inspectFile(source, rel, ctx) {
   for (const item of file.hashFns) applyDigest(item, file.canonicalNames, source, rel, ctx);
   if (file.topLevel.length >= 10) addModuleUnit(source, rel, file.topLevel, ctx);
   addModuleForwarders(source, rel, file, ctx);
-  addCloseoutDeciders(source, rel, ctx);
 
   function walk(node, symbol, parentKind) {
     if (ts.isClassDeclaration(node) || ts.isClassExpression(node)) {
@@ -525,211 +520,6 @@ function isTypeOnlyPosition(node) {
     if (isFn(current) && !current.body) return true;
   }
   return false;
-}
-
-function addCloseoutDeciders(source, rel, ctx) {
-  if (!CLOSEOUT_DECIDER_SCOPE.test(rel) || owned(ctx.owners, 'sandbox-closeout-decider', rel)) {
-    return;
-  }
-  const localDecls = collectLocalValueDecls(source);
-  const record = (sym, node) => {
-    setOnce(
-      ctx.findings.D1,
-      `${rel} :: ${sym} :: sandbox-closeout-decider`,
-      site(rel, lineOf(source, node), 1, hint('sandbox-closeout-decider', ctx.owners))
-    );
-  };
-  for (const stmt of source.statements) {
-    if (hasDeclare(stmt)) continue;
-    if (hasExport(stmt)) {
-      inspectExportedStatement(stmt, localDecls, record);
-    } else if (ts.isExportDeclaration(stmt) && !stmt.isTypeOnly && !stmt.moduleSpecifier) {
-      inspectLocalExportDeclaration(stmt, localDecls, record);
-    } else if (ts.isExportAssignment(stmt) && !stmt.isExportEquals) {
-      inspectExportAssignment(stmt, localDecls, record);
-    }
-  }
-}
-
-function collectLocalValueDecls(source) {
-  const localDecls = new Map();
-  for (const stmt of source.statements) {
-    if (hasDeclare(stmt)) continue;
-    if (ts.isFunctionDeclaration(stmt) && stmt.body && stmt.name) {
-      localDecls.set(stmt.name.text, {
-        kind: 'function',
-        node: stmt,
-        name: stmt.name.text,
-        innerName: null,
-      });
-    } else if (ts.isClassDeclaration(stmt) && stmt.name) {
-      localDecls.set(stmt.name.text, { kind: 'class', node: stmt, name: stmt.name.text });
-    } else if (ts.isVariableStatement(stmt)) {
-      for (const decl of stmt.declarationList.declarations) {
-        if (!ts.isIdentifier(decl.name) || !decl.initializer) continue;
-        const name = decl.name.text;
-        const init = unwrap(decl.initializer);
-        const objInit = unwrapObjectLiteral(decl.initializer);
-        if (init && isPlainFn(init) && init.body) {
-          localDecls.set(name, {
-            kind: 'function',
-            node: init,
-            name,
-            innerName: init.name?.text ?? null,
-          });
-        } else if (init && ts.isClassExpression(init)) {
-          localDecls.set(name, { kind: 'class', node: init, name });
-        } else if (objInit) {
-          localDecls.set(name, { kind: 'object', node: objInit, name });
-        }
-      }
-    }
-  }
-  return localDecls;
-}
-
-function inspectExportedStatement(stmt, localDecls, record) {
-  if (ts.isFunctionDeclaration(stmt) && stmt.body) {
-    const fnName = stmt.name ? stmt.name.text : 'default';
-    if (CLOSEOUT_DECIDER_NAME.test(fnName)) record(fnName, stmt);
-    return;
-  }
-  if (ts.isClassDeclaration(stmt)) {
-    checkCloseoutClass(stmt, stmt.name ? stmt.name.text : 'default', record);
-    return;
-  }
-  if (!ts.isVariableStatement(stmt)) return;
-  for (const decl of stmt.declarationList.declarations) {
-    if (!ts.isIdentifier(decl.name) || !decl.initializer) continue;
-    const varName = decl.name.text;
-    const init = unwrap(decl.initializer);
-    const objInit = unwrapObjectLiteral(decl.initializer);
-    if (init && isPlainFn(init) && init.body) {
-      if (
-        CLOSEOUT_DECIDER_NAME.test(varName) ||
-        (init.name && CLOSEOUT_DECIDER_NAME.test(init.name.text))
-      ) {
-        record(varName, decl);
-      }
-    } else if (init && ts.isClassExpression(init)) {
-      checkCloseoutClass(init, init.name?.text ?? varName, record);
-    } else if (objInit) {
-      checkCloseoutObject(objInit, varName, localDecls, record);
-    }
-  }
-}
-
-function inspectLocalExportDeclaration(stmt, localDecls, record) {
-  if (!stmt.exportClause || !ts.isNamedExports(stmt.exportClause)) return;
-  for (const el of stmt.exportClause.elements) {
-    if (el.isTypeOnly) continue;
-    const localName = el.propertyName ? el.propertyName.text : el.name.text;
-    const exportedName = el.name.text;
-    const local = localDecls.get(localName);
-    if (!local) continue;
-    if (local.kind === 'function') {
-      const sym = matchingCloseoutName([exportedName, localName, local.innerName]);
-      if (sym) record(sym, el);
-    } else if (local.kind === 'class') {
-      checkCloseoutClass(local.node, exportedName, record);
-    } else if (local.kind === 'object') {
-      checkCloseoutObject(local.node, exportedName, localDecls, record);
-    }
-  }
-}
-
-function inspectExportAssignment(stmt, localDecls, record) {
-  const expr = unwrap(stmt.expression);
-  const objExpr = unwrapObjectLiteral(stmt.expression);
-  if (expr && isPlainFn(expr) && expr.body) {
-    if (expr.name && CLOSEOUT_DECIDER_NAME.test(expr.name.text)) record(expr.name.text, stmt);
-  } else if (expr && ts.isClassExpression(expr)) {
-    checkCloseoutClass(expr, expr.name?.text ?? 'default', record);
-  } else if (objExpr) {
-    checkCloseoutObject(objExpr, 'default', localDecls, record);
-  } else if (expr && ts.isIdentifier(expr)) {
-    const local = localDecls.get(expr.text);
-    if (!local) return;
-    if (local.kind === 'function') {
-      const sym = matchingCloseoutName([local.name, local.innerName]);
-      if (sym) record(sym, stmt);
-    } else if (local.kind === 'class') {
-      checkCloseoutClass(local.node, local.name, record);
-    } else if (local.kind === 'object') {
-      checkCloseoutObject(local.node, local.name, localDecls, record);
-    }
-  }
-}
-
-function matchingCloseoutName(candidates) {
-  for (const candidate of candidates) {
-    if (candidate && CLOSEOUT_DECIDER_NAME.test(candidate)) return candidate;
-  }
-  return null;
-}
-
-function checkCloseoutClass(classNode, classSymbol, record) {
-  for (const member of classNode.members) {
-    if (member.name && ts.isPrivateIdentifier(member.name)) continue;
-    if (
-      hasModifier(member, ts.SyntaxKind.PrivateKeyword) ||
-      hasModifier(member, ts.SyntaxKind.ProtectedKeyword)
-    ) {
-      continue;
-    }
-    const isMethodLike =
-      (ts.isMethodDeclaration(member) || ts.isGetAccessor(member) || ts.isSetAccessor(member)) &&
-      Boolean(member.body);
-    const fnInit =
-      ts.isPropertyDeclaration(member) && member.initializer ? unwrap(member.initializer) : null;
-    const isFnProp = Boolean(fnInit && isPlainFn(fnInit) && fnInit.body);
-    if (!isMethodLike && !isFnProp) continue;
-    const mName = propText(member.name);
-    if (mName && CLOSEOUT_DECIDER_NAME.test(mName)) record(`${classSymbol}.${mName}`, member);
-  }
-}
-
-function checkCloseoutObject(objNode, objSymbol, localDecls, record) {
-  for (const prop of objNode.properties) {
-    if (
-      (ts.isMethodDeclaration(prop) || ts.isGetAccessor(prop) || ts.isSetAccessor(prop)) &&
-      prop.body
-    ) {
-      const pName = propText(prop.name);
-      if (pName && CLOSEOUT_DECIDER_NAME.test(pName)) record(`${objSymbol}.${pName}`, prop);
-    } else if (ts.isPropertyAssignment(prop)) {
-      const pName = propText(prop.name);
-      const init = unwrap(prop.initializer);
-      const nestedObj = unwrapObjectLiteral(prop.initializer);
-      if (init && isPlainFn(init) && init.body) {
-        if (pName && CLOSEOUT_DECIDER_NAME.test(pName)) record(`${objSymbol}.${pName}`, prop);
-      } else if (nestedObj && pName) {
-        checkCloseoutObject(nestedObj, `${objSymbol}.${pName}`, localDecls, record);
-      }
-    } else if (ts.isShorthandPropertyAssignment(prop)) {
-      const pName = prop.name.text;
-      const local = localDecls.get(pName);
-      if (local?.kind === 'function' && matchingCloseoutName([pName, local.innerName])) {
-        record(`${objSymbol}.${pName}`, prop);
-      }
-    }
-  }
-}
-
-function unwrapObjectLiteral(node) {
-  let cur = unwrap(node);
-  if (
-    cur &&
-    ts.isCallExpression(cur) &&
-    ts.isPropertyAccessExpression(cur.expression) &&
-    ts.isIdentifier(cur.expression.expression) &&
-    cur.expression.expression.text === 'Object' &&
-    cur.expression.name.text === 'freeze' &&
-    cur.arguments.length === 1
-  ) {
-    cur = unwrap(cur.arguments[0]);
-  }
-  return cur && ts.isObjectLiteralExpression(cur) ? cur : null;
 }
 
 function isClassFunctionField(node) {

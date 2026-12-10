@@ -5,7 +5,7 @@ import { NanoHostCleanupFencePendingError } from './nanohost-runtime-target.js';
 export interface SchedulerAttemptMaintenanceInput {
   readonly intervalMs: number;
   readonly runRecoveryMaintenance: Readonly<
-    Record<'scheduler' | 'native' | 'checkpoints', () => Promise<unknown>> & {
+    Record<'scheduler' | 'native', () => Promise<unknown>> & {
       /** Runs idle snapshots after recovery inside the same accepted pass and stop join. */
       readonly snapshots?: () => Promise<unknown>;
     }
@@ -40,7 +40,7 @@ function isExpectedNativeCleanupFence(error: unknown): boolean {
   );
 }
 
-/** Runs every stage in one single-flight pass and reports all failures after checkpoint classification. */
+/** Runs every stage in one single-flight pass and reports all failures after the last stage. */
 export function startSchedulerAttemptMaintenanceService(
   input: SchedulerAttemptMaintenanceInput
 ): SchedulerAttemptMaintenanceService {
@@ -55,7 +55,7 @@ export function startSchedulerAttemptMaintenanceService(
     const operation = Promise.resolve().then(async () => {
       const errors: unknown[] = [];
       let expectedFenceOnly = true;
-      for (const stage of ['scheduler', 'native', 'checkpoints'] as const) {
+      for (const stage of ['scheduler', 'native'] as const) {
         const run = input.runRecoveryMaintenance[stage];
         try {
           await run();
@@ -125,10 +125,6 @@ export function startSchedulerAttemptMaintenanceService(
 const MAINTENANCE_FAILURE_DIAGNOSTICS = {
   scheduler: ['scheduler.recovery_stage_failed', 'Scheduler recovery stage failed.'],
   native: ['scheduler.native_recovery_stage_failed', 'Native recovery stage failed.'],
-  checkpoints: [
-    'scheduler.checkpoint_classification_stage_failed',
-    'Worker checkpoint classification stage failed.',
-  ],
   'attempt-recovery': [
     'scheduler.attempt_recovery_failed',
     'Scheduler attempt recovery check failed.',

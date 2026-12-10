@@ -1542,6 +1542,15 @@ async function classifyTaskCheckpoint(input: TaskCheckpointOwners): Promise<'com
     threadId: checkpoint.threadId,
     turnId: checkpoint.turnId,
   }).filter((attempt) => !isSchedulerExecutionBusyRefusal(attempt));
+  // A restart interrupts and holds unfinished work; its checkpoint waits for the rebuilt recovery.
+  if (
+    attempts.some(
+      (held) => held.phase === 'closing' && held.terminalCause === 'restart-interrupted'
+    )
+  )
+    throw directTaskModeRecoveryError(
+      'The Task was interrupted by a NanoCore restart; its resources stay held.'
+    );
   const attempt = attempts[0];
   if (checkpoint.workerSessionId === null && attempts.length <= 1 && !attempt?.agentSessionId) {
     const entries = input.coreDb.sqlite

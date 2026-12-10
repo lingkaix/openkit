@@ -87,11 +87,7 @@ import {
   readCurrentWorkspacePolicy,
   requireAdministratorOperation,
 } from './auth/operation-authorizer.js';
-import {
-  createBootReadinessSnapshot,
-  isScopeAdmitted,
-  scopeAdmissionFailures,
-} from './bootstrap/readiness.js';
+import { createBootReadinessSnapshot, scopeAdmissionFailures } from './bootstrap/readiness.js';
 import { restoreWorkspaceRetirementAdmission } from './bootstrap/workspace-recovery.js';
 import { composeWorkspaceMcpCatalog } from './catalog/resource-catalog.js';
 import {
@@ -204,7 +200,6 @@ import {
   prepareCapturedPendingCall,
 } from './runtime/captured-pending-call.js';
 import { publishCoreJournal } from './runtime/core-journal-owner.js';
-import { listOpenSchedulerExecutionAttempts } from './runtime/execution-attempt-records.js';
 import { markSchedulerAttemptForTerminalTurn } from './runtime/execution-attempts.js';
 import { createGoalCoordinator, type GoalWorkerCandidate } from './runtime/goal-coordinator.js';
 import { advanceGoalForThread } from './runtime/goal-native.js';
@@ -326,10 +321,7 @@ import {
   readNanoHostEpochInvalidation,
   readPendingNanoHostEpochRetirement,
 } from './storage/nanohost-epoch-invalidation-native.js';
-import {
-  readAdmittedNanoHostAttempt,
-  readNanoHostTerminalPhysicalCleanup,
-} from './storage/nanohost-recovery-native.js';
+import { readNanoHostTerminalPhysicalCleanup } from './storage/nanohost-recovery-native.js';
 import type { AdmittedNanoHostTransportStorage } from './storage/nanohost-transport-owner.js';
 import {
   resolveAdmittedNanoHostFinalBinding,
@@ -997,40 +989,6 @@ export async function settlePreparedNanoHostImage(
     if (error instanceof WorkerImageSettlementConflict) throw error;
     throw new WorkerImageSettlementDeferred();
   }
-}
-
-/** Captures the exact Native restart windows from the same selection used by Worker routes. */
-export function readNanoHostRestartCensus(
-  coreDb: CoreDb,
-  storage: NanoHostAppStorage,
-  observedAt = new Date().toISOString()
-) {
-  if (storage.state !== 'ready') return storage;
-  return storage.value.owner.read((sqlite) =>
-    sqlite.transaction(() =>
-      listOpenSchedulerExecutionAttempts(coreDb).flatMap((attempt) => {
-        if (
-          attempt.backendId !== 'nanohost' ||
-          attempt.phase !== 'open' ||
-          !attempt.deadline ||
-          attempt.deadline <= observedAt ||
-          !isScopeAdmitted(coreDb.dataRoot, 'workspace', attempt.workspaceId)
-        )
-          return [];
-        const { lease, proof, session } = readAdmittedNanoHostAttempt(coreDb, sqlite, attempt);
-        if (
-          proof.recoveryState !== 'awaiting-reconnect' ||
-          !proof.recoveryDeadline ||
-          proof.recoveryDeadline <= observedAt ||
-          session.state !== 'launching' ||
-          session.workspaceHandoffState !== 'complete' ||
-          session.physicalCleanedAt !== null
-        )
-          return [];
-        return [lease];
-      })
-    )()
-  );
 }
 
 /** Input used to create the default process vault backend for an app instance. */

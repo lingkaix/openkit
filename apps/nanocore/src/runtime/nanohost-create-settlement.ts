@@ -4,7 +4,6 @@ import type Database from 'better-sqlite3';
 import { FsStore } from '../lib/store.js';
 import { readAppliedNanoHostPhysicalEpochFence } from '../storage/command-request-records.js';
 import { readProduct } from '../storage/control-store-product-records.js';
-import { getControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
 import {
   type CoreDb,
   openAdmittedWorkspaceReadDb,
@@ -31,7 +30,6 @@ import type { ExecutionJournalIntent } from './execution-step-journal.js';
 import { commandInputHash } from './idempotent-command.js';
 import {
   createConsumptionFingerprint,
-  type NanoHostRetirementProof,
   readConsumption,
   readCreateOccurrence,
   readCreateOrReservationOccurrence,
@@ -429,29 +427,6 @@ async function applyCreateStorage(
   }
 }
 
-/** Ends abandoned preparation obligations after the same-Epoch cleanup owner proves absence. */
-export async function settleCreatePreparationForCloseout(
-  store: FsStore,
-  workspace: WorkspaceDb,
-  attempt: SchedulerExecutionAttemptRecord
-): Promise<void> {
-  const create = readCreateOccurrence(workspace, attempt);
-  if (!create) return;
-  const root = readExecutionJournalRoot(workspace, create.original.ref.execution);
-  for (const ref of root.openSteps) {
-    const intent = readRetainedExecutionJournalIntent(workspace, ref);
-    if (
-      intent.control.attemptId === attempt.attemptId &&
-      intent.carriage.bindingRef === attempt.bindingRef &&
-      (intent.carriage.operation === 'worker.materialize' ||
-        (intent.carriage.operation === 'bridge.open' &&
-          intent.control.operationId === attempt.operationId &&
-          intent.carriage.requestId === attempt.operationId))
-    )
-      await endWorkerTurnJournalStep(store, workspace, intent, 'unknown');
-  }
-}
-
 /** Records the exact physical fence when available while preserving the covering-release hold. */
 export async function retainCreateEpochHold(
   coreDb: CoreDb,
@@ -816,20 +791,3 @@ export const bindCreateReceiptRecovery =
     }
     return { queries, ackRequestIds };
   };
-
-/** Posts the exact retained Stop to its admitted Workspace writer. */
-export function retainOriginalNanoHostRetirementProof(
-  dataRoot: string,
-  attempt: SchedulerExecutionAttemptRecord,
-  proof: NanoHostRetirementProof
-): Promise<void> {
-  return getControlStoreWorkerClient().retainOriginalNanoHostStop(dataRoot, attempt, proof);
-}
-
-/** Commits both no-send acknowledgements against the original Native slot. */
-export function recordOriginalNanoHostInspectionNoSend(
-  dataRoot: string,
-  attempt: SchedulerExecutionAttemptRecord
-) {
-  return getControlStoreWorkerClient().settleOriginalNanoHostInspection(dataRoot, attempt);
-}

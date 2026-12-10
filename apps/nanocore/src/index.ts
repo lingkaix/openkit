@@ -16,7 +16,6 @@ import {
   prepareCommunicationOwner,
   prepareNanoHostOwner,
   prepareServerWorkOwner,
-  readNanoHostRestartCensus,
   restoreWorkspaceDeletionMutationAdmission,
   settlePreparedNanoHostImage,
 } from './app.js';
@@ -36,7 +35,6 @@ import {
   recordShutdownAuditEvent,
 } from './bootstrap/audit.js';
 import { acquireDataRootLock, type DataRootLock, dataRootLockPath } from './bootstrap/lock.js';
-import { bindBootNanoHostAttemptRecovery } from './bootstrap/nanohost-recovery.js';
 import { formatBootFailureMessage, runBootPhases } from './bootstrap/phases.js';
 import { loadBootPolicyKernel } from './bootstrap/policy.js';
 import {
@@ -73,10 +71,7 @@ import { FsStore } from './lib/store.js';
 import { resolveLogicalModelCatalog } from './llm/logical-models.js';
 import { ProviderSubscriptionAccountManager } from './llm/provider-subscription-accounts.js';
 import { closeActiveLocalAiSupervisor } from './local-ai/supervisor.js';
-import {
-  classifyDirectTaskCheckpointAfterSchedulerRecovery,
-  recoverWorkspaceAssistantTurns,
-} from './mode-entry-routes.js';
+import { recoverWorkspaceAssistantTurns } from './mode-entry-routes.js';
 import { createListenerFetches } from './nanohost-listener.js';
 import {
   createNativeTlsReloadCheck,
@@ -91,11 +86,6 @@ import {
   createVaultProviderCredentialResolver,
 } from './providers/vault-credential-resolver.js';
 import { closeRetrievalServices, getRetrievalService } from './retrieval-service.js';
-import {
-  classifyNanoHostAttemptsAfterRestart,
-  type RunNanoHostAttemptRecoveryInput,
-  runNanoHostAttemptRecoveryMaintenance,
-} from './runtime/nanohost-attempt-recovery.js';
 import { bindCreateReceiptRecovery } from './runtime/nanohost-create-settlement.js';
 import { createProductionNanoHostSessionDispatch } from './runtime/nanohost-session-dispatch.js';
 import { recoverPendingRequestsAtBoot } from './runtime/pending-request-flow.js';
@@ -114,6 +104,8 @@ import {
   startSchedulerDispatchRetryService,
 } from './runtime/scheduler-dispatch-service.js';
 import {
+  type RestartHeldAttempts,
+  type RunSchedulerRestartRecoveryInput,
   runSchedulerRecoveryMaintenance,
   runSchedulerRestartRecovery,
   schedulerRestartRecoveryOutcome,
@@ -122,8 +114,6 @@ import {
   type ConfiguredWorkerLifecycleRuntime,
   createConfiguredWorkerLifecycleRuntime,
 } from './runtime/turn-executor-factory.js';
-import { listExportableWorkerCheckpoints } from './runtime/worker-checkpoints.js';
-import type { WorkerControlFinalStatusAcceptedHook } from './runtime/worker-control-gateway.js';
 import { createDefaultWorkerMcpGateway } from './runtime/worker-mcp-gateway.js';
 import { terminalizeGovernedWorkerTurn } from './runtime/worker-turn-failure.js';
 import { requireSchedulerExecutionAttemptAdmissionContext } from './scheduler-records.js';
@@ -139,7 +129,6 @@ import {
 import {
   admitDataRootForBoot,
   type CoreDb,
-  listExistingWorkspaceDatabaseScopes,
   openAdmittedWorkspaceReadDb,
   openCoreDbWithIntegrityCheck,
   openCoreReadDb,
@@ -562,10 +551,11 @@ const bootResult = await runBootPhases({
         await recoverServerKnowledgeManagerTurns(sharedStore);
         await recoverWorkspaceAssistantTurns(sharedStore);
         const recoveryStore = sharedStore;
-        let wakeRestartCloseout: WorkerControlFinalStatusAcceptedHook | undefined;
+        // Attempts unfinished at this start are held for the life of the process (restart = interrupt + hold).
+        const restartHeld: RestartHeldAttempts = new Map();
         bootWorkerControlGateway = createDefaultWorkerControlGateway(
           recoveryCoreDb,
-          (accepted) => wakeRestartCloseout?.(accepted),
+          undefined,
           nanoHostStorage,
           async (lineage) => {
             const executor = requireBootValue(
@@ -604,6 +594,7 @@ const bootResult = await runBootPhases({
                   commitCloseout: nanoHostStorage.value.owner.classifyRecovery,
                 }
               : {}),
+            isRestartHeld: (attemptId: string) => restartHeld.has(attemptId),
           },
           releaseIdentity: requireBootValue(releaseIdentity, 'Release identity was not read.'),
           store: recoveryStore,
@@ -612,65 +603,19 @@ const bootResult = await runBootPhases({
           workerControlGateway: bootWorkerControlGateway,
         });
         const recoveryRuntime = workerLifecycleRuntime;
-        const recoveryOwner =
-          nanoHostStorage.state === 'ready' ? nanoHostStorage.value.owner : null;
-        const admittedNanoHostRecovery =
-          nanoHostStorage.state === 'ready'
-            ? {
-                state: 'ready' as const,
-                value: bindBootNanoHostAttemptRecovery(
-                  nanoHostStorage.value.owner,
-                  {
-                    coreDb: recoveryCoreDb,
-                    reconcileAcceptedFinalStatus: recoveryRuntime.reconcileAcceptedFinalStatus,
-                  },
-                  {
-                    isTurnExecutionActive: recoveryRuntime.isTurnExecutionActive,
-                    cleanupClaimedBackendSession: recoveryRuntime.cleanupClaimedBackendSession,
-                    restoreClaimedCleanupResult: recoveryRuntime.restoreClaimedCleanupResult,
-                    ...(recoveryRuntime.inspectDetachedStorage
-                      ? { inspectDetachedStorage: recoveryRuntime.inspectDetachedStorage }
-                      : {}),
-                    inspectIdleCleanup: (identity) =>
-                      recoveryRuntime.executionReconciler.inspectIdleCleanup(identity),
-                    commitPhysicalTransition: (transition, authorize) =>
-                      recoveryOwner!.classifyRecovery(
-                        transition,
-                        authorize ? { authorize } : undefined
-                      ),
-                    commitOrphanAudit: nanoHostStorage.value.owner.commitOrphanAudit,
-                    commitOrphanRetirement: (retirement, audit) =>
-                      recoveryOwner!.classifyRecovery({ ...retirement, audit }),
-                  }
-                ),
-              }
-            : nanoHostStorage;
         const recoveryInput = {
           executionBackend: requireBootValue(
             recoveryRuntime.turnExecutor.executionBackend,
             'Execution backend was not initialized.'
           ),
           store: recoveryStore,
-          admittedNanoHostRecovery,
-          reconcileExecutions: () => recoveryRuntime.executionReconciler.runOnce(),
-          cleanupBackendSession: recoveryRuntime.cleanupBackendSession,
-          firstClaimedCleanupOperation: recoveryRuntime.firstClaimedCleanupOperation,
-          ...(recoveryRuntime.cleanupPreparation
-            ? { cleanupPreparation: recoveryRuntime.cleanupPreparation }
-            : {}),
-          ...(recoveryRuntime.releaseRecoveryScopes
-            ? { releaseRecoveryScopes: recoveryRuntime.releaseRecoveryScopes }
-            : {}),
-          awaitPreparedBackendCleanup: recoveryRuntime.awaitPreparedBackendCleanup,
-          prepareBackendCleanup: recoveryRuntime.prepareBackendCleanup,
-          restoreBackendSession: recoveryRuntime.restoreBackendSession,
           isTurnExecutionActive: recoveryRuntime.isTurnExecutionActive,
           projectRecoveredTurn: async (subject) => {
             const admission = requireSchedulerExecutionAttemptAdmissionContext(
               recoveryCoreDb,
               subject.attemptId
             );
-            const anchored = 'state' in subject;
+            const anchored = subject.interrupted === true;
             const observationStopped = subject.terminalCause === 'observation_limit_reached';
             const result = await terminalizeGovernedWorkerTurn({
               agentSessionId: subject.agentSessionId,
@@ -681,7 +626,7 @@ const bootResult = await runBootPhases({
               message: observationStopped
                 ? 'Work observation collection reached its limit.'
                 : anchored
-                  ? 'Worker execution was interrupted during scheduler recovery.'
+                  ? 'Worker execution was interrupted by a NanoCore restart; its resources stay held.'
                   : 'Worker execution stopped during scheduler recovery.',
               outcome: anchored || observationStopped ? 'interrupted' : 'failed',
               requestId: admission.requestId,
@@ -718,30 +663,9 @@ const bootResult = await runBootPhases({
             }
             return { status: result.status };
           },
-        } satisfies RunNanoHostAttemptRecoveryInput;
+        } satisfies RunSchedulerRestartRecoveryInput;
         const schedulerRecovery = await runSchedulerRestartRecovery(recoveryCoreDb, recoveryInput);
-        const nativeRecovery = await classifyNanoHostAttemptsAfterRestart(
-          recoveryCoreDb,
-          recoveryInput
-        );
-        const reconnects = readNanoHostRestartCensus(recoveryCoreDb, nanoHostStorage);
-        if (reconnects.state === 'ready') {
-          const pending = new Map(reconnects.value.map(({ grant }) => [grant.inputRef, grant]));
-          wakeRestartCloseout = ({ lineage, sandboxBindingRef }) => {
-            const grant = pending.get(lineage.packageSnapshotId);
-            if (!grant || grant.bindingRef !== sandboxBindingRef || grant.turnId !== lineage.turnId)
-              return;
-            pending.delete(lineage.packageSnapshotId);
-            void runNanoHostAttemptRecoveryMaintenance(recoveryCoreDb, recoveryInput).catch(() => {
-              pending.set(lineage.packageSnapshotId, grant);
-              console.warn('Worker final-status closeout requires recovery.');
-            });
-          };
-        } else if (reconnects.reason === 'recovery-required') {
-          console.warn('NanoHost reconnect census requires the admitted attempt evidence.');
-        }
-        const checkpointRecoveryFailures =
-          await classifyWorkerCheckpointsAfterSchedulerRecovery(recoveryCoreDb);
+        for (const [attemptId, state] of schedulerRecovery.held) restartHeld.set(attemptId, state);
         const pendingWorkspace = {
           coreDb: recoveryCoreDb,
           agentWorkPaused: () =>
@@ -768,17 +692,16 @@ const bootResult = await runBootPhases({
                 await drainSecurityNotices({ coreDb: recoveryCoreDb, store: recoveryStore });
               } finally {
                 // Containment and notice failures must not consume ordinary recovery capacity.
-                await runSchedulerRecoveryMaintenance(recoveryCoreDb, recoveryInput);
+                await runSchedulerRecoveryMaintenance(recoveryCoreDb, {
+                  ...recoveryInput,
+                  held: restartHeld,
+                });
               }
             }
           },
-          native: () => runNanoHostAttemptRecoveryMaintenance(recoveryCoreDb, recoveryInput),
-          checkpoints: () => classifyWorkerCheckpointsAfterSchedulerRecovery(recoveryCoreDb),
+          native: () => recoveryRuntime.executionReconciler.runOnce(),
         };
-        return schedulerRestartRecoveryOutcome(
-          [...schedulerRecovery.failedAttemptIds, ...nativeRecovery.failedAttemptIds],
-          checkpointRecoveryFailures
-        );
+        return schedulerRestartRecoveryOutcome(schedulerRecovery.failedAttemptIds);
       },
     },
   ],
@@ -1291,54 +1214,6 @@ function requireBootValue<T>(value: T | null | undefined, message: string): T {
   }
 
   return value;
-}
-
-/**
- * Classifies every persisted worker checkpoint after scheduler fencing has completed.
- *
- * @param recoveryCoreDb Fenced Core database containing scheduler authority.
- * @returns Count of checkpoints or Workspace scans that remain recovery-required.
- */
-async function classifyWorkerCheckpointsAfterSchedulerRecovery(
-  recoveryCoreDb: CoreDb
-): Promise<number> {
-  let failures = 0;
-  const store = requireBootValue(sharedStore, 'Shared Workspace store was not initialized.');
-
-  for (const { workspaceId } of listExistingWorkspaceDatabaseScopes(dataRoot)) {
-    let workspaceDb: ReturnType<typeof openAdmittedWorkspaceReadDb> | null = null;
-    try {
-      workspaceDb = openAdmittedWorkspaceReadDb(dataRoot, workspaceId);
-      for (const checkpoint of listExportableWorkerCheckpoints(workspaceDb, workspaceId)) {
-        try {
-          if (checkpoint.goalId === null && checkpoint.taskId === null) {
-            await classifyDirectTaskCheckpointAfterSchedulerRecovery({
-              coreDb: recoveryCoreDb,
-              store,
-              workspaceDb,
-              checkpoint,
-            });
-          } else {
-            throw new Error('Worker checkpoint has only one Goal lineage owner.');
-          }
-        } catch (error) {
-          failures += 1;
-          console.warn(
-            `Checkpoint recovery_required for ${workspaceId}/${checkpoint.threadId}/${checkpoint.turnId}: ${error instanceof Error ? error.message : String(error)}`
-          );
-        }
-      }
-    } catch (error) {
-      failures += 1;
-      console.warn(
-        `Workspace checkpoint scan recovery_required for ${workspaceId}: ${error instanceof Error ? error.message : String(error)}`
-      );
-    } finally {
-      workspaceDb?.sqlite.close();
-    }
-  }
-
-  return failures;
 }
 
 /** Finishes shutdown through one terminal path. */

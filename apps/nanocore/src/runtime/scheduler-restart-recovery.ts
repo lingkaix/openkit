@@ -30,6 +30,8 @@ export interface PreAnchorRecoveryContext {
   readonly agentSessionId: string | null;
   readonly packageSnapshotId: string | null;
   readonly terminalCause?: string | null;
+  /** Set for an unfinished Turn whose attempt may have had effects; it ends interrupted. */
+  readonly interrupted?: true;
 }
 /** Generic restart dependencies contain no native liveness or placement policy. */
 export interface RunSchedulerRestartRecoveryInput {
@@ -41,59 +43,96 @@ export interface RunSchedulerRestartRecoveryInput {
     subject: PreAnchorRecoveryContext
   ) => Promise<{ readonly status: RecoveredTurnStatus }>;
 }
-/** Effect-free startup classification isolates unresolved attempts for post-listen maintenance. */
+/**
+ * Attempts that were unfinished when this process started. Each stays `closing` with its run
+ * authority revoked and its resources occupied; nothing in this process inspects, cancels,
+ * cleans, releases or adopts them. The value records whether the interrupted Turn is published.
+ */
+export type RestartHeldAttempts = Map<string, 'published' | 'unpublished'>;
+
+/** Restart interrupts every unfinished attempt and holds its resources; nothing is resumed or replayed. */
 export async function runSchedulerRestartRecovery(
   coreDb: CoreDb,
   input: RunSchedulerRestartRecoveryInput
-): Promise<{
-  readonly preparationFailedAttemptIds: string[];
-  readonly failedAttemptIds: string[];
-}> {
-  const preparationFailedAttemptIds: string[] = [];
+): Promise<{ readonly held: RestartHeldAttempts; readonly failedAttemptIds: string[] }> {
+  const held: RestartHeldAttempts = new Map();
   const failedAttemptIds: string[] = [];
   for (const attempt of listOpenSchedulerExecutionAttempts(coreDb)) {
-    if (!isScopeAdmitted(coreDb.dataRoot, 'workspace', attempt.workspaceId)) continue;
-    try {
-      if (attempt.backendId !== input.executionBackend.id)
-        throw new Error('Retained attempt names an unavailable backend.');
-      if (attempt.operationId !== null) continue;
-      const closed = await closeSchedulerExecutionAttemptWithoutEffects(coreDb, {
-        attemptId: attempt.attemptId,
-        noOutstandingEffects: true,
-        cause: readWorkspaceObservationCutoff(coreDb.dataRoot, attempt)
-          ? 'observation_limit_reached'
-          : 'restart-before-effects',
-        ...(input.now ? { now: input.now } : {}),
-      });
-      await input.projectRecoveredTurn({ ...closed, packageSnapshotId: attempt.inputRef });
-      preparationFailedAttemptIds.push(attempt.attemptId);
-    } catch {
-      // Proved no-effect closure remains valid if publication fails; maintenance retries it.
-      logRecoveryMaintenanceFailure('attempt-recovery', attempt);
-      failedAttemptIds.push(attempt.attemptId);
+    const admitted = isScopeAdmitted(coreDb.dataRoot, 'workspace', attempt.workspaceId);
+    if (
+      admitted &&
+      attempt.phase === 'open' &&
+      attempt.operationId === null &&
+      attempt.disposition !== 'accepted' &&
+      attempt.backendId === input.executionBackend.id
+    ) {
+      let closed: SchedulerExecutionAttemptRecord | undefined;
+      try {
+        closed = await closeSchedulerExecutionAttemptWithoutEffects(coreDb, {
+          attemptId: attempt.attemptId,
+          noOutstandingEffects: true,
+          cause: readWorkspaceObservationCutoff(coreDb.dataRoot, attempt)
+            ? 'observation_limit_reached'
+            : 'restart-before-effects',
+          ...(input.now ? { now: input.now } : {}),
+        });
+      } catch {
+        // A contradicted no-effect predicate holds the attempt below.
+      }
+      if (closed?.phase === 'closed') {
+        try {
+          await input.projectRecoveredTurn({ ...closed, packageSnapshotId: attempt.inputRef });
+        } catch {
+          // Maintenance retries publication of this definite no-effect closure.
+          logRecoveryMaintenanceFailure('attempt-recovery', attempt);
+          failedAttemptIds.push(attempt.attemptId);
+        }
+        continue;
+      }
     }
+    // The Core hold must commit before this process serves; a failure stops boot.
+    const current = await markSchedulerExecutionAttemptClosing(coreDb, {
+      attemptId: attempt.attemptId,
+      cause: 'restart-interrupted',
+      ...(input.now ? { now: input.now } : {}),
+    });
+    held.set(attempt.attemptId, 'unpublished');
+    if (!admitted) continue;
+    if (!(await publishHeldTurn(input, current))) failedAttemptIds.push(attempt.attemptId);
+    else held.set(attempt.attemptId, 'published');
   }
-  return { preparationFailedAttemptIds, failedAttemptIds };
+  return { held, failedAttemptIds };
 }
 
-/** Reports held classification faults without blocking unrelated product work or duplicating an attempt. */
+/** Publishes the interrupted Turn of one held attempt through its Workspace product owner. */
+async function publishHeldTurn(
+  input: RunSchedulerRestartRecoveryInput,
+  attempt: SchedulerExecutionAttemptRecord
+): Promise<boolean> {
+  try {
+    await input.projectRecoveredTurn({
+      ...attempt,
+      packageSnapshotId: attempt.inputRef,
+      interrupted: true,
+    });
+    return true;
+  } catch {
+    logRecoveryMaintenanceFailure('attempt-recovery', attempt);
+    return false;
+  }
+}
+
+/** Reports unpublished restart outcomes without blocking unrelated product work or duplicating an attempt. */
 export function schedulerRestartRecoveryOutcome(
-  failedAttemptIds: readonly string[],
-  checkpointRecoveryFailures: number
+  failedAttemptIds: readonly string[]
 ): BootPhaseOutcome {
   const failedAttemptCount = new Set(failedAttemptIds).size;
-  if (failedAttemptCount === 0 && checkpointRecoveryFailures === 0) return { status: 'ok' };
+  if (failedAttemptCount === 0) return { status: 'ok' };
   return {
     status: 'degraded',
     reason: {
-      code:
-        failedAttemptCount > 0
-          ? 'scheduler.attempt_recovery_failed'
-          : 'scheduler.checkpoint_recovery_required',
-      message:
-        failedAttemptCount > 0
-          ? `${failedAttemptCount} execution attempt(s) and ${checkpointRecoveryFailures} worker checkpoint recovery attempt(s) require inspection.`
-          : `${checkpointRecoveryFailures} worker checkpoint recovery attempt(s) require inspection.`,
+      code: 'scheduler.attempt_recovery_failed',
+      message: `${failedAttemptCount} execution attempt(s) require inspection.`,
       blocks: [],
     },
   };
@@ -123,12 +162,19 @@ async function observeRecoveryOperation(
 /** After listen, inspect the original operation and revoke expired authority without replay. */
 export async function runSchedulerRecoveryMaintenance(
   coreDb: CoreDb,
-  input: RunSchedulerRestartRecoveryInput
+  input: RunSchedulerRestartRecoveryInput & { readonly held: RestartHeldAttempts }
 ): Promise<void> {
   const errors: unknown[] = [];
   const timestamp = input.now?.() ?? new Date().toISOString();
   for (const attempt of listOpenSchedulerExecutionAttempts(coreDb)) {
     if (!isScopeAdmitted(coreDb.dataRoot, 'workspace', attempt.workspaceId)) continue;
+    const hold = input.held.get(attempt.attemptId);
+    if (hold !== undefined) {
+      // A held attempt is never inspected or cancelled; only its Turn publication is retried.
+      if (hold === 'unpublished' && (await publishHeldTurn(input, attempt)))
+        input.held.set(attempt.attemptId, 'published');
+      continue;
+    }
     try {
       if (attempt.backendId !== input.executionBackend.id)
         throw new Error('Attempt backend identity changed.');

@@ -149,6 +149,8 @@ export class ExecutionReconciler {
       readonly coreDb: CoreDb;
       readonly nanoHost?: NanoHostCoreReads;
       readonly advanceIdleCleanup: (selection: IdleCleanupSelection) => Promise<void>;
+      /** Restart-held attempts keep their resources; no cleanup or refusal retirement starts. */
+      readonly isRestartHeld?: (attemptId: string) => boolean;
     }
   ) {}
 
@@ -309,6 +311,7 @@ export class ExecutionReconciler {
       : null;
     const session = originalSession?.state === 'ready' ? originalSession.value : null;
     if (!session) throw new Error('Idle cleanup has no original backend anchor.');
+    if (this.input.isRestartHeld?.(session.attemptId)) return;
     const attempt = requireSchedulerExecutionAttempt(db, session.attemptId);
     const admission = requireSchedulerExecutionAttemptAdmissionContext(db, session.attemptId);
     const binding = original.carriage.bindingRef;

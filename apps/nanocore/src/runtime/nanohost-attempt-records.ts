@@ -20,7 +20,6 @@ import {
   nanoHostStartupDeadline,
 } from './nanohost-attempt-clocks.js';
 import { getNanoHostRuntimeTarget } from './nanohost-runtime-target-records.js';
-import type { getWorkerBackendSession } from './worker-backend-session-records.js';
 import type { WorkerControlLineage } from './worker-control-gateway.js';
 
 /** Adapter-private native liveness and credentials extend the generic attempt, never its phases. */
@@ -367,32 +366,6 @@ export function bindNanoHostAttemptPreparation(
       finalizeSchedulerExecutionAttemptInput(coreDb, input);
     })
     .immediate();
-}
-
-/** Rechecks the existing reconnect eligibility from current native and backend records. */
-export function isNanoHostAttemptReconnectEligible(
-  native: NanoHostExecutionAttemptRecord,
-  session: NonNullable<ReturnType<typeof getWorkerBackendSession>>,
-  timestamp: string
-): boolean {
-  return (
-    session.attemptId === native.attemptId &&
-    session.workspaceId === native.workspaceId &&
-    session.threadId === native.threadId &&
-    session.turnId === native.turnId &&
-    session.agentSessionId === native.agentSessionId &&
-    session.packageSnapshotId === native.inputRef &&
-    native.phase === 'open' &&
-    native.deadline !== null &&
-    native.deadline > timestamp &&
-    session.state === 'launching' &&
-    session.workspaceHandoffState === 'complete' &&
-    native.lastWorkerSequence !== null &&
-    native.lastWorkerSequence >= 1 &&
-    native.workerProcessKeyHash !== null &&
-    (native.recoveryState === null || native.recoveryState === 'awaiting-reconnect') &&
-    (native.recoveryDeadline === null || native.recoveryDeadline > timestamp)
-  );
 }
 
 /** Admitted recovery owns the original reconnect clock and proof. */
