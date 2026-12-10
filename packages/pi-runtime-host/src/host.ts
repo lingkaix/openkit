@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { rmdir } from 'node:fs/promises';
 import { dirname } from 'node:path';
+import { setImmediate as nextEventLoopTurn } from 'node:timers/promises';
 import { InMemoryCredentialStore } from '@earendil-works/pi-ai';
 import {
   type AgentSession,
@@ -414,6 +415,7 @@ export class PiRuntimeHost {
         if (event.type === 'agent_settled') resolveLoopEnd();
       });
       this.#promptPending = true;
+      let promptRejected = false;
       const prompting = Promise.resolve()
         .then(() =>
           session!.prompt(prompt, {
@@ -424,7 +426,7 @@ export class PiRuntimeHost {
           })
         )
         .catch((error: unknown) => {
-          if (!(error instanceof TurnCancelledError)) promptFailed = true;
+          if (!(error instanceof TurnCancelledError)) promptRejected = true;
         })
         .finally(() => {
           this.#promptPending = false;
@@ -441,6 +443,11 @@ export class PiRuntimeHost {
       } finally {
         clearTimeout(timer);
         unsubscribe();
+      }
+      promptFailed = promptRejected;
+      if (!settlementExpired && this.#promptPending) {
+        // Let immediate cleanup release the host, but publish even if cleanup remains pending.
+        await Promise.race([prompting, nextEventLoopTurn()]);
       }
     }
     let outcome: PiTurnOutcome =
