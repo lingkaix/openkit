@@ -37,7 +37,6 @@ use super::{
     run_scripted_host_session_observing, run_scripted_host_session_with_timeout, v1_address_for,
 };
 use crate::epoch_coordinator::EpochCoordinator;
-use crate::epoch_evidence::EpochEvidenceLog;
 use crate::openshell_client::{
     LifecycleEffectKind, LifecycleEffectRequest, NanoHostOpenShellClient,
 };
@@ -1086,8 +1085,7 @@ enabled = false
             marker.is_file(),
             "production fence must record the old Epoch before startup"
         );
-        let evidence = EpochEvidenceLog::new();
-        crate::prepare_epoch_rebuild(&state, run, &marker, &evidence, SystemTime::now())
+        crate::prepare_epoch_rebuild(&state, run, &marker, SystemTime::now())
             .expect("production startup must clear the old roots");
         assert!(
             !old_state.exists() && !run.join("epoch-original").exists(),
@@ -2053,8 +2051,8 @@ fn w7_lab_same_epoch_stop_worker_crash_cuts_and_double_replay() {
 }
 
 /// W8 physical witness: service failure and actual startup barrier with populated sibling cgroup,
-/// residual carrier tmpfs mount, and unreadable prior state; then actual predecessor cleanup and
-/// double `Stopped(epoch-fenced)` proof with zero new-resident effects.
+/// residual carrier tmpfs mount, and unreadable prior state; then actual predecessor cleanup.
+/// An older-Epoch Stop is no longer proved `epoch-fenced`.
 #[test]
 #[ignore = "requires OPENKIT_S6_PHYSICAL_LAB=1 isolated S0 unshare lab"]
 #[should_panic(
@@ -2136,14 +2134,8 @@ fn w8_lab_service_failure_startup_barrier_and_epoch_fenced_successor_safety() {
                     self_pid,
                 );
             let marker = lab.trial.join("fence-started");
-            let evidence = EpochEvidenceLog::new();
-            let rebuild_with_residual_carrier = crate::prepare_epoch_rebuild(
-                &state_root,
-                &run_root,
-                &marker,
-                &evidence,
-                SystemTime::now(),
-            );
+            let rebuild_with_residual_carrier =
+                crate::prepare_epoch_rebuild(&state_root, &run_root, &marker, SystemTime::now());
             let marker_created_before_refusal = marker.exists();
             let prior_state_removed_before_refusal = !state_root.join("epoch-e1").is_dir();
 

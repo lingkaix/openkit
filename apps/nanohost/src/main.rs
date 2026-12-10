@@ -2462,7 +2462,7 @@ mod tests {
                         coordinator.fixture_storage_layout = Some(layout.clone());
                         coordinator.fixture_gateway(client);
                         coordinator.fixture_image_probe("/usr/bin/true".into());
-                        let reports = coordinator.fixture_invalidation_reports(&root);
+                        coordinator.fixture_invalidation_reports(&root);
                         let members = coordinator.fixture_invalidation_requester();
                         std::fs::write(worktree.join("retained"), b"retained Worker bytes").unwrap();
                         let (continued_tx, continued_rx) = tokio::sync::oneshot::channel();
@@ -2607,11 +2607,7 @@ mod tests {
                                 result = &mut peer => { result.expect("Core peer assertions"); panic!("Core peer ended"); }
                                 result = &mut host => {
                                     let failure = result.unwrap_err();
-                                    let observed = reports.recorded();
-                                    let expected_loss = "create-request-unproved";
-                                    assert!(observed.iter().any(|report| report["fields"]["certainty_loss"] == expected_loss),
-                                        "the intended native create failure must precede Host termination");
-                                    panic!("proved-clean create ended Host for {case}: observed_create_loss={expected_loss} {failure}");
+                                    panic!("proved-clean create ended Host for {case}: {failure}");
                                 },
                                 continued = tokio::time::timeout(Duration::from_secs(5), continued_rx) => continued.expect("continued poll").unwrap(),
                             }
@@ -2656,21 +2652,6 @@ mod tests {
                         ) {
                             let store = crate::persistent_volume::tests::test_store(&root.join("volumes"));
                             assert_eq!(store.inspect("storage-one", 1)["state"], "attached");
-                            // Runtime spec "Redacted contents and bounds": unknown create cleanup
-                            // keeps the original bounded request lineage rather than erasing it.
-                            let reports = reports.recorded();
-                            assert_eq!(reports.len(), 1);
-                            assert_eq!(reports[0]["fields"]["operation"], "sandbox.create");
-                            assert_eq!(reports[0]["fields"]["sandbox"], SANDBOX);
-                            assert_eq!(reports[0]["fields"]["attempt"], *observed_key.lock().unwrap());
-                            assert_eq!(
-                                reports[0]["fields"]["certainty_loss"],
-                                if case == "error-phase" {
-                                    "ready-error-phase"
-                                } else {
-                                    "create-request-unproved"
-                                }
-                            );
                         }
                         let calls = gateway.calls.lock().unwrap();
                         assert_eq!(
@@ -2935,7 +2916,7 @@ mod tests {
         };
         let (mut coordinator, _) =
             crate::epoch_coordinator::EpochCoordinator::collection_fixture(&root.0);
-        let reports = coordinator.fixture_invalidation_reports(&root.0);
+        coordinator.fixture_invalidation_reports(&root.0);
         tokio::time::pause();
         let started = tokio::time::Instant::now();
         let failure = super::run_sessions_fixture(
@@ -2952,18 +2933,6 @@ mod tests {
             elapsed >= super::STARTUP_READINESS_HARD_LIMIT
                 && elapsed <= super::STARTUP_READINESS_HARD_LIMIT + Duration::from_millis(1)
         );
-        let reports = reports.recorded();
-        assert_eq!(
-            reports.len(),
-            1,
-            "TCP deadline must export the startup invalidation report"
-        );
-        assert_eq!(reports[0]["trigger"], "epoch-creation-failure");
-        assert_eq!(
-            reports[0]["fields"]["readiness"],
-            "last_succeeded=unavailable"
-        );
-        assert_eq!(reports[0]["complete"], true);
         assert!(root.0.join("fence-started").is_file());
         assert!(
             matches!(failure, super::NanoHostRunFailure::OuterSession(ref failure)
@@ -3035,7 +3004,7 @@ mod tests {
         };
         let (mut coordinator, _) = EpochCoordinator::collection_fixture(&root.0);
         let physical_epoch = coordinator.physical_epoch().to_string();
-        let reports = coordinator.fixture_invalidation_reports(&root.0);
+        coordinator.fixture_invalidation_reports(&root.0);
         let members = coordinator.fixture_invalidation_requester();
         let (observations, mut observed) = tokio::sync::mpsc::unbounded_channel();
 
@@ -3194,14 +3163,6 @@ mod tests {
         };
         assert_eq!(terminal.disposition(), OuterSessionDisposition::Terminal);
         assert_eq!(terminal.reason(), "nanohost epoch member failed");
-        let reports = reports.recorded();
-        assert_eq!(reports.len(), 1);
-        assert_eq!(reports[0]["trigger"], "member-exit");
-        assert_eq!(reports[0]["complete"], true);
-        assert_eq!(
-            reports[0]["fields"]["readiness"],
-            "last_succeeded=core-acknowledgement"
-        );
         peer.abort();
         assert!(peer.await.unwrap_err().is_cancelled());
     }
@@ -3230,7 +3191,7 @@ mod tests {
         let inputs = loopback_session_inputs(&root.0, &format!("http://{address}"));
         let (mut coordinator, _) =
             crate::epoch_coordinator::EpochCoordinator::collection_fixture(&root.0);
-        let reports = coordinator.fixture_invalidation_reports(&root.0);
+        coordinator.fixture_invalidation_reports(&root.0);
         let marker = root.0.join("fence-started");
 
         async fn core_peer(socket: TcpStream) {
@@ -3331,10 +3292,6 @@ mod tests {
         assert_eq!(failure.status(), Some(400));
         let rendered = super::NanoHostRunFailure::OuterSession(failure).to_string();
         assert!(rendered.contains("effect command poll rejected"));
-        let reports = reports.recorded();
-        assert_eq!(reports.len(), 1);
-        assert_eq!(reports[0]["trigger"], "terminal-session-failure");
-        assert_eq!(reports[0]["complete"], true);
         assert!(
             marker.is_file(),
             "terminal session failure preserves a fence marker"
@@ -3545,7 +3502,7 @@ mod tests {
         let inputs = loopback_session_inputs(&root.0, &format!("http://{address}"));
         let (mut coordinator, _) =
             crate::epoch_coordinator::EpochCoordinator::collection_fixture(&root.0);
-        let _reports = coordinator.fixture_invalidation_reports(&root.0);
+        coordinator.fixture_invalidation_reports(&root.0);
         let projection = coordinator.outer_route_projection();
         let log: CoreLog = Default::default();
         // Acceptance is withheld (empty 503) until the test releases it, after the nested Worker
@@ -3731,7 +3688,7 @@ mod tests {
         let inputs = loopback_session_inputs(&root.0, &format!("http://{address}"));
         let (mut coordinator, _) =
             crate::epoch_coordinator::EpochCoordinator::collection_fixture(&root.0);
-        let _reports = coordinator.fixture_invalidation_reports(&root.0);
+        coordinator.fixture_invalidation_reports(&root.0);
         let log: CoreLog = Default::default();
         let script: CoreScript =
             std::sync::Arc::new(|connection, path, nth| match (connection, path) {
@@ -4019,7 +3976,7 @@ mod tests {
         let address = listener.local_addr().unwrap();
         let inputs = loopback_session_inputs(&root.0, &format!("http://{address}"));
         let (mut coordinator, _) = EpochCoordinator::collection_fixture(&root.0);
-        let reports = coordinator.fixture_invalidation_reports(&root.0);
+        coordinator.fixture_invalidation_reports(&root.0);
         let host = super::run_sessions_fixture(
             inputs,
             coordinator,
@@ -4057,9 +4014,6 @@ mod tests {
             panic!("expected a terminal admission refusal")
         };
         assert_eq!(terminal.reason(), "outer-session admission rejected");
-        let reports = reports.recorded();
-        assert_eq!(reports.len(), 1);
-        assert_eq!(reports[0]["trigger"], "epoch-creation-failure");
         assert!(root.0.join("fence-started").is_file());
         peer.await.unwrap();
     }
@@ -4153,9 +4107,6 @@ mod tests {
         let barrier = run
             .find("start_barrier::require_previous_failure_group_gone(")
             .expect("failure-group start barrier");
-        let evidence = run
-            .find("EpochEvidenceLog::new")
-            .expect("private evidence writer");
         let recovery = run
             .find("prepare_epoch_rebuild(")
             .expect("recovery observation");
@@ -4171,7 +4122,6 @@ mod tests {
             .find("run_outer_session(")
             .expect("authoritative NanoCore HTTP/2 client activation");
         for (owner, first_effect) in [
-            ("evidence writer", evidence),
             ("recovery observation", recovery),
             ("Image Store", image_store),
             ("Runtime Epoch plan", plan),
@@ -4183,8 +4133,8 @@ mod tests {
             );
         }
         assert!(
-            binding_end < barrier && barrier < evidence,
-            "start barrier is outside validation-to-evidence"
+            binding_end < barrier && barrier < recovery,
+            "start barrier is outside validation-to-recovery"
         );
         assert!(!run.contains("required_deployment"));
         assert!(!production.contains("OPENKIT_NANOHOST_REQUIRED_IMAGE_DIGESTS"));
@@ -4899,7 +4849,7 @@ mod tests {
         ));
         std::fs::create_dir_all(&root).expect("temp epoch root");
         let (mut coordinator, _) = super::EpochCoordinator::collection_fixture(&root);
-        let _reports = coordinator.fixture_invalidation_reports(&root);
+        coordinator.fixture_invalidation_reports(&root);
         let members = coordinator.fixture_invalidation_requester();
         let signal = coordinator.member_failure_signal();
         let marker = root.join("fence-started");
@@ -4954,7 +4904,7 @@ mod tests {
         ));
         std::fs::create_dir_all(&root).expect("temp epoch root");
         let (mut coordinator, _) = super::EpochCoordinator::collection_fixture(&root);
-        let reports = coordinator.fixture_invalidation_reports(&root);
+        coordinator.fixture_invalidation_reports(&root);
         let members = coordinator.fixture_invalidation_requester();
         let signal = coordinator.member_failure_signal();
         let marker = root.join("fence-started");
@@ -4971,9 +4921,6 @@ mod tests {
                 .send(Some(super::EpochFault::MemberExited(None)))
                 .expect("monitor fence request");
             while !signal.is_failed() {
-                std::thread::yield_now();
-            }
-            while reports.recorded().is_empty() {
                 std::thread::yield_now();
             }
             release_tx.send(()).expect("release marker removal");
@@ -5036,6 +4983,3 @@ mod image_import_tests;
 
 #[cfg(test)]
 mod live_inspection_tests;
-
-#[cfg(test)]
-mod epoch_inventory_tests;

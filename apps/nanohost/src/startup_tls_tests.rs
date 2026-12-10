@@ -17,7 +17,7 @@ use tokio::net::{TcpListener, TcpStream};
 async fn initial_tls_rejection_exports_epoch_creation_failure() {
     let (mut peer, mut lines, input) =
         crate::nanocore_session::native_tls_tests::native_tls_peer(true).await;
-    let (inputs, coordinator, reports) =
+    let (inputs, coordinator) =
         startup_fixture(&peer, &input, input["port"].as_u64().unwrap() as u16);
     let root = peer.root.join("startup");
     let failure = tokio::time::timeout(
@@ -55,14 +55,6 @@ async fn initial_tls_rejection_exports_epoch_creation_failure() {
     assert_eq!(observation["requestCount"], 0);
     assert_eq!(observation["tokenPresentationCount"], 0);
     assert_eq!(observation["targetExists"], false);
-    let reports = reports.recorded();
-    assert_eq!(
-        reports.len(),
-        1,
-        "initial TLS rejection must export exactly one epoch-creation-failure report"
-    );
-    assert_eq!(reports[0]["trigger"], "epoch-creation-failure");
-    assert_eq!(reports[0]["complete"], true);
     assert!(root.join("fence-started").is_file());
 }
 
@@ -73,7 +65,7 @@ async fn initial_tls_io_close_retries_until_authenticated_readiness() {
         crate::nanocore_session::native_tls_tests::native_tls_peer(false).await;
     let private_port = input["port"].as_u64().unwrap() as u16;
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let (inputs, coordinator, reports) =
+    let (inputs, coordinator) =
         startup_fixture(&peer, &input, listener.local_addr().unwrap().port());
     let proxy = async {
         let (mut early, _) = listener.accept().await.unwrap();
@@ -104,7 +96,6 @@ async fn initial_tls_io_close_retries_until_authenticated_readiness() {
             assert_eq!(ready["generation"], 1);
         }
     }
-    assert_eq!(reports.recorded().len(), 0);
 }
 
 /// Builds the same initial Epoch and credentials for both verified TLS outcomes.
@@ -112,11 +103,7 @@ fn startup_fixture(
     peer: &crate::nanocore_session::native_tls_tests::NativeTlsPeer,
     input: &serde_json::Value,
     port: u16,
-) -> (
-    crate::NanoHostSessionInputs,
-    EpochCoordinator,
-    crate::epoch_evidence::EpochEvidenceLog,
-) {
+) -> (crate::NanoHostSessionInputs, EpochCoordinator) {
     let root = peer.root.join("startup");
     std::fs::create_dir(&root).unwrap();
     let origin = format!("https://localhost:{port}");
@@ -156,6 +143,6 @@ fn startup_fixture(
         selection_context,
     };
     let (mut coordinator, _) = EpochCoordinator::collection_fixture(&root);
-    let reports = coordinator.fixture_invalidation_reports(&root);
-    (inputs, coordinator, reports)
+    coordinator.fixture_invalidation_reports(&root);
+    (inputs, coordinator)
 }

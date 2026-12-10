@@ -289,7 +289,6 @@ const STORAGE_TEST_GRANDFATHERED_PATHS = new Set([
   'apps/nanocore/src/runtime/idempotent-command.test.ts',
   'apps/nanocore/src/runtime/mcp-tool-schema-snapshots.test.ts',
   'apps/nanocore/src/runtime/nanohost-delete-result.test.ts',
-  'apps/nanocore/src/runtime/nanohost-epoch-audit.test.ts',
   'apps/nanocore/src/runtime/nanohost-harness-records.test.ts',
   'apps/nanocore/src/runtime/nanohost-lifecycle-diagnostics.test.ts',
   'apps/nanocore/src/runtime/nanohost-runtime-target.test.ts',

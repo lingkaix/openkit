@@ -48,9 +48,7 @@ async fn w1_older_stop_refuses_a_colliding_create_receipt() {
     const EPOCH_TWO: &str = "hepoch_019af584-9999-7abc-8123-456789abcdef";
     const EPOCH_THREE: &str = "hepoch_019af585-0000-7abc-8123-456789abcdef";
     let root = S6Root::new("older-stop-collision");
-    let (mut coordinator, worktree) =
-        EpochCoordinator::collection_fixture_for(&root.0, VECTOR_NH_NAME);
-    coordinator.fixture_qualified_successor(EPOCH_THREE);
+    let (coordinator, worktree) = EpochCoordinator::collection_fixture_for(&root.0, VECTOR_NH_NAME);
     let context = crate::credential_slots::CredentialSelectionContext {
         identity_id: "identity".into(),
         deployment_id: "deployment".into(),
@@ -138,10 +136,8 @@ async fn w1_older_stop_refuses_a_colliding_create_receipt() {
         admission_failure: None,
         trace_context: opentelemetry::Context::new(),
     };
-    let observe = |command: &crate::PolledEffectCommand| {
-        let crate::ExecutedEffectResult::Json(proof) =
-            crate::observe_prior_epoch_stop(&coordinator, &at_e3, command)
-        else {
+    let observe = |_command: &crate::PolledEffectCommand| {
+        let crate::ExecutedEffectResult::Json(proof) = crate::refuse_prior_epoch_stop() else {
             panic!("expected a Stop observation")
         };
         proof
@@ -224,6 +220,42 @@ async fn w1_older_stop_refuses_a_colliding_create_receipt() {
     legacy["extensions"] = json!({});
     fs::write(&exact_path, serde_json::to_vec(&legacy).unwrap()).unwrap();
     assert_eq!(observe(&make_stop(original, EPOCH_ONE)), older_hold);
+}
+
+/// An older-Epoch DeleteSandbox on a successor stays pending and unproved.
+///
+/// Expected failure if the successor still proved the Stop (V-3): the answer would be
+/// `proofKind: epoch-fenced` or `state: deleted`. The session loop routes that command to
+/// `refuse_prior_epoch_stop` before any member or writer observation.
+#[tokio::test]
+async fn older_epoch_delete_on_a_successor_stays_stop_pending_unproved() {
+    use crate::epoch_coordinator::RuntimeEffectKind;
+
+    let root = S6Root::new("older-epoch-stop-unproved");
+    let (coordinator, _) = EpochCoordinator::collection_fixture(&root.0);
+    let command = crate::PolledEffectCommand {
+        kind: RuntimeEffectKind::DeleteSandbox,
+        request_id: "a".repeat(64),
+        origin_physical_epoch: Some(EPOCH_ONE.into()),
+        input: json!({}),
+        file_data: None,
+        admission_failure: None,
+        trace_context: opentelemetry::Context::new(),
+    };
+    assert_ne!(
+        command.origin_physical_epoch.as_deref(),
+        Some(coordinator.physical_epoch())
+    );
+    let crate::ExecutedEffectResult::Json(proof) = crate::refuse_prior_epoch_stop() else {
+        panic!("older-epoch Stop answer");
+    };
+    assert_eq!(
+        proof,
+        json!({
+            "state": "stop-pending",
+            "reasonCode": "older-epoch-stop-unproved",
+        })
+    );
 }
 
 static NEXT_S6_ROOT: AtomicU64 = AtomicU64::new(0);

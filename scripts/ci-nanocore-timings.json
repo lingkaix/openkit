@@ -529,7 +529,6 @@
     "src/runtime/nanohost-credential-effect-identity.test.ts": 5,
     "src/runtime/nanohost-delete-result.test.ts": 30625,
     "src/runtime/nanohost-effect-first-carriage.test.ts": 21568,
-    "src/runtime/nanohost-epoch-audit.test.ts": 51,
     "src/runtime/nanohost-harness-records.test.ts": 81891,
     "src/runtime/nanohost-lifecycle-diagnostics.test.ts": 31095,
     "src/runtime/nanohost-private-tree-lifetime.test.ts": 980,

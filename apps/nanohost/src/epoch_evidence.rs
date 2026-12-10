@@ -325,8 +325,8 @@ mod tests {
     use std::time::{Duration, UNIX_EPOCH};
 
     use super::{
-        EXPORT_TIMEOUT, EpochEvidenceLog, EpochInvalidationTrigger, REBUILD_HARD_LIMIT,
-        RebuildMeasurement, measure_fence_to_ready, observe_recovery_at, record_fence_started_at,
+        REBUILD_HARD_LIMIT, RebuildMeasurement, measure_fence_to_ready, observe_recovery_at,
+        record_fence_started_at,
     };
 
     static NEXT_ROOT: AtomicU64 = AtomicU64::new(0);
@@ -442,7 +442,6 @@ mod tests {
 
     #[test]
     fn measure_fence_to_ready_uses_the_hard_limit_and_target() {
-        assert_eq!(EXPORT_TIMEOUT, std::time::Duration::from_secs(2));
         assert_eq!(
             measure_fence_to_ready(std::time::Duration::from_secs(90), true),
             RebuildMeasurement {
@@ -465,31 +464,5 @@ mod tests {
             }
         );
         assert!(!measure_fence_to_ready(std::time::Duration::from_secs(1), false).ready);
-    }
-
-    #[test]
-    fn invalidation_log_redacts_secret_fields_and_keeps_failed_member() {
-        let log = EpochEvidenceLog::new();
-        log.log_invalidation(
-            EpochInvalidationTrigger::MemberExit,
-            &[
-                (
-                    "failed_member",
-                    "subject=dockerd;observation=exit-code;code=7",
-                ),
-                ("fence", "initiated"),
-                ("diagnostics", "token=raw-secret"),
-            ],
-        );
-        let records = log.recorded();
-        assert_eq!(records.len(), 1);
-        assert_eq!(records[0]["trigger"], "member-exit");
-        assert_eq!(records[0]["complete"], true);
-        assert_eq!(
-            records[0]["fields"]["failed_member"],
-            "subject=dockerd;observation=exit-code;code=7"
-        );
-        assert_eq!(records[0]["fields"]["diagnostics"], "[redacted]");
-        assert!(!records[0].to_string().contains("raw-secret"));
     }
 }

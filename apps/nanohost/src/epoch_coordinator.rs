@@ -1792,62 +1792,6 @@ impl Drop for EpochMemberMonitor {
     }
 }
 
-/// Gives contract tests their own paths and children while retaining the actual monitor and fence.
-#[cfg(test)]
-pub(crate) struct InventoryMonitorFixture(EpochMemberMonitor, EpochEvidenceLog);
-
-#[cfg(test)]
-impl InventoryMonitorFixture {
-    /// Starts fixed-order owned children with a private evidence root and optional blocked export.
-    pub(crate) fn start(
-        children: Vec<Child>,
-        root: &Path,
-        before_export: Option<Arc<dyn Fn() + Send + Sync>>,
-        inventory_recheck: Option<Arc<dyn Fn() + Send + Sync>>,
-    ) -> Self {
-        let mut evidence = EpochEvidenceLog::new();
-        evidence.inventory_recheck = inventory_recheck;
-        if let Some(hook) = before_export {
-            evidence.before_export(hook);
-        }
-        let observed = evidence.clone();
-        Self(
-            EpochMemberMonitor::start_with_namespaces(
-                children,
-                None,
-                evidence,
-                root.join("fence-started"),
-                Arc::new(AtomicU8::new(ReadinessProof::Unavailable as u8)),
-                None,
-            ),
-            observed,
-        )
-    }
-
-    /// Returns the invalidation records this fixture's monitor has logged.
-    pub(crate) fn recorded(&self) -> Vec<serde_json::Value> {
-        self.1.recorded()
-    }
-
-    /// Shares the log so a test can observe a record that finishes after the fence returns.
-    pub(crate) fn evidence(&self) -> EpochEvidenceLog {
-        self.1.clone()
-    }
-
-    /// Requests the existing explicit fault and waits for all owned children to be reaped.
-    pub(crate) fn fence(&mut self) {
-        self.0.fence(EpochFault::IdentityMismatch);
-    }
-
-    /// Waits for the production monitor's first cause after its complete fence.
-    pub(crate) fn failure(&self, limit: Duration) -> Option<String> {
-        match self.0.member_failure.recv_timeout(limit).ok()? {
-            EpochFault::MemberExited(Some(failure)) => Some(failure.report_value()),
-            _ => None,
-        }
-    }
-}
-
 /// Bounds Gateway initialization and health without changing its failure category.
 async fn await_gateway_health(
     startup_deadline: tokio::time::Instant,
@@ -2857,10 +2801,8 @@ impl EpochCoordinator {
                     member_failure,
                     worker: None,
                     harness_tasks: Arc::new(Mutex::new(None)),
-                    readiness: Arc::new(AtomicU8::new(ReadinessProof::Unavailable as u8)),
                     inspection: None,
                     member_failure_signal: MemberFailureSignal::new(),
-                    requested_trigger: Arc::new(Mutex::new(None)),
                 },
                 inspection_server: None,
                 runtime: Handle::current(),
@@ -3126,10 +3068,7 @@ impl EpochCoordinator {
 
     /// Uses the production invalidation monitor with only fixture-owned report and marker paths.
     #[cfg(test)]
-    pub(crate) fn fixture_invalidation_reports(
-        &mut self,
-        root: &Path,
-    ) -> crate::epoch_evidence::EpochEvidenceLog {
+    pub(crate) fn fixture_invalidation_reports(&mut self, root: &Path) {
         self.fixture_invalidation_reports_with_members(root, root.join("fence-started"), Vec::new())
     }
 
@@ -3140,17 +3079,13 @@ impl EpochCoordinator {
         _root: &Path,
         fence_marker: PathBuf,
         members: Vec<Child>,
-    ) -> crate::epoch_evidence::EpochEvidenceLog {
-        let evidence = EpochEvidenceLog::new();
+    ) {
         self.monitor = EpochMemberMonitor::start_with_namespaces(
             members,
             None,
-            evidence.clone(),
             fence_marker,
-            Arc::clone(&self.monitor.readiness),
             self.monitor.inspection.clone(),
         );
-        evidence
     }
 
     /// Installs the accepted Harness bridge and its matching liveness monitor for App replacement.
@@ -5254,15 +5189,14 @@ mod tests {
 
     use super::{
         AttemptImportOutcome, CreateCertaintyLossPoint, CreateUncertainty, DockerImageBackend,
-        EpochAction, EpochCoordinator, EpochEvidenceLog, EpochFault, EpochInvalidationTrigger,
-        EpochMemberMonitor, EpochNetworkNamespaceMode, EpochPlan, EpochProcessRole, ImageBackend,
-        ImageImportError, MID_EPOCH_IMPORT_TIMEOUT, MemberFailure, MemberFailureSubject,
-        MemberObservation, MemberProofKind, OPENKIT_NANOHOST_SLICE, RuntimeEffectKind,
-        compose_epoch_name, dockerd_dns_arguments, finished_watched_task, gateway_cert_command,
-        has_up_tap0_default_route, import_attempt_image, invalidation_report_fields,
-        invalidation_trigger, is_canonical_local_digest, physical_epoch_for_plan,
-        preflight_lifecycle_result, resolve_epoch_nameservers, run_image_metadata_command,
-        wait_for_success,
+        EpochAction, EpochCoordinator, EpochFault, EpochMemberMonitor, EpochNetworkNamespaceMode,
+        EpochPlan, EpochProcessRole, ImageBackend, ImageImportError, MID_EPOCH_IMPORT_TIMEOUT,
+        MemberFailure, MemberFailureSubject, MemberObservation, MemberProofKind,
+        OPENKIT_NANOHOST_SLICE, RuntimeEffectKind, compose_epoch_name, dockerd_dns_arguments,
+        fence_initiated, finished_watched_task, gateway_cert_command, has_up_tap0_default_route,
+        import_attempt_image, invalidation_report_fields, invalidation_trigger,
+        is_canonical_local_digest, physical_epoch_for_plan, preflight_lifecycle_result,
+        resolve_epoch_nameservers, run_image_metadata_command, wait_for_success,
     };
     #[cfg(target_os = "linux")]
     use super::{EpochMemberSpec, spawn_member, wait_for_child_success};
@@ -5324,9 +5258,7 @@ mod tests {
             if let Some(observed) =
                 EpochMemberMonitor::observe_members(&mut [], &requests, &watched_tasks)
             {
-                faults
-                    .send(observed.fault())
-                    .expect("acknowledge requested fence");
+                faults.send(observed).expect("acknowledge requested fence");
             }
         });
         EpochMemberMonitor {
@@ -5335,12 +5267,8 @@ mod tests {
             member_failure,
             worker: Some(worker),
             harness_tasks,
-            readiness: Arc::new(super::AtomicU8::new(
-                super::ReadinessProof::Unavailable as u8,
-            )),
             inspection: None,
             member_failure_signal: super::MemberFailureSignal::new(),
-            requested_trigger: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -5357,7 +5285,6 @@ mod tests {
         let EpochFault::MemberExited(Some(failure)) = *fault else {
             panic!("member failure did not record an observation: {fault:?}");
         };
-        assert_eq!(failure.report_value(), report_value);
         assert_eq!(failure.journal_tokens().replace(' ', ";"), report_value);
         assert!(
             !report_value.contains("code=") || report_value.contains("observation=exit-code"),
@@ -5447,7 +5374,7 @@ mod tests {
             )
         );
         assert_eq!(
-            failure.report_value(),
+            failure.journal_tokens().replace(' ', ";"),
             "subject=harness-response;observation=finished"
         );
         drop(bridge);
@@ -5682,11 +5609,14 @@ mod tests {
             .expect("short-lived test child")
     }
 
-    /// Local health does not imply a Core acknowledgement when startup is invalidated.
+    /// A terminal session failure kills every member and names that fault on the invalidation line.
+    ///
+    /// Expected failure if this were still a partial start (V-3): members would be classified
+    /// `partial-start`, and the log trigger would not be `terminal-session-failure`.
     #[test]
-    fn readiness_report_retains_local_proof_before_core_acknowledgement() {
+    fn terminal_session_failure_fences_all_members_and_reports_terminal_session_failure() {
         let root = std::env::temp_dir().join(format!(
-            "nanohost-readiness-report-{}-{}",
+            "nanohost-terminal-session-fence-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -5694,30 +5624,25 @@ mod tests {
                 .as_nanos(),
         ));
         std::fs::create_dir_all(&root).unwrap();
-        let readiness = Arc::new(super::AtomicU8::new(
-            super::ReadinessProof::GatewayHealth as u8,
-        ));
-        let evidence = EpochEvidenceLog::new();
-        let mut monitor = EpochMemberMonitor::start_with_namespaces(
-            Vec::new(),
-            None,
-            evidence.clone(),
-            root.join("fence-started"),
-            readiness,
-            None,
+        let marker = root.join("fence-started");
+        let mut children = vec![shell_child("sleep 30"), shell_child("sleep 30")];
+        let fault = EpochFault::TerminalSession;
+        fence_initiated(&mut children, &fault, &marker);
+        for child in &mut children {
+            assert!(
+                child.try_wait().expect("member wait").is_some(),
+                "terminal session failure reaps every member"
+            );
+        }
+        assert!(
+            marker.is_file(),
+            "terminal session failure writes the fence marker"
         );
-        monitor.invalidate_startup();
-        let artifacts = evidence.recorded();
-        assert_eq!(artifacts.len(), 1);
-        assert_eq!(artifacts[0]["trigger"], "epoch-creation-failure");
-        assert_eq!(artifacts[0]["complete"], true);
-        assert_eq!(artifacts[0]["fields"]["fence"], "initiated");
+        assert_eq!(invalidation_trigger(&fault), "terminal-session-failure");
         assert_eq!(
-            artifacts[0]["fields"]["readiness"],
-            "last_succeeded=gateway-health"
+            invalidation_report_fields(&fault),
+            vec![("fence", "initiated".to_string())]
         );
-        assert!(root.join("fence-started").is_file());
-        drop(monitor);
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -5732,8 +5657,7 @@ mod tests {
             shell_child("sleep 30"),
         ]);
         let fault = EpochMemberMonitor::observe_members(&mut children.0, &requests, &tasks)
-            .expect("third child exit")
-            .fault();
+            .expect("third child exit");
         drop(fence);
         assert!(
             matches!(children.0[0].try_wait(), Ok(None)),
@@ -5801,8 +5725,7 @@ mod tests {
         }));
         let (fence, requests) = std::sync::mpsc::sync_channel(1);
         let locked = EpochMemberMonitor::observe_members(&mut [], &requests, &tasks)
-            .expect("poisoned harness lock")
-            .fault();
+            .expect("poisoned harness lock");
         drop(fence);
         assert_eq!(
             locked,
@@ -5836,8 +5759,8 @@ mod tests {
                 MemberObservation::ProofUnavailable(MemberProofKind::WaitError),
             )
         );
-        assert!(!wait.report_value().contains("code="));
-        assert!(!wait.report_value().contains("signal="));
+        assert!(!wait.journal_tokens().contains("code="));
+        assert!(!wait.journal_tokens().contains("signal="));
         assert_eq!(
             MemberFailure::from_child_wait(2, Ok(Some(ExitStatus::from_raw(7 << 8))))
                 .expect("exit code"),
@@ -7182,6 +7105,7 @@ mod tests {
     fn wp3a_u3a1_fail_stops_every_uncertain_or_partial_epoch() {
         for fault in [
             EpochFault::PartialStart,
+            EpochFault::TerminalSession,
             EpochFault::MemberExited(None),
             EpochFault::IdentityMismatch,
             EpochFault::CreateOutcomeUncertain(CreateUncertainty::new(
@@ -7225,16 +7149,13 @@ mod tests {
             "attempt-lineage",
             Duration::from_millis(17),
         ));
-        assert_eq!(
-            invalidation_trigger(&fault),
-            EpochInvalidationTrigger::UncertainCreate
-        );
+        assert_eq!(invalidation_trigger(&fault), "uncertain-create");
         assert_eq!(
             invalidation_report_fields(&fault),
             vec![
                 ("operation", "sandbox.create".to_string()),
                 ("sandbox", "sandbox-lineage".to_string()),
-                ("attempt", "attempt-lineage".to_string()),
+                ("request_id", "attempt-lineage".to_string()),
                 ("certainty_loss", "ready-error-phase".to_string()),
                 ("timing", "elapsed_ms=17".to_string()),
                 ("fence", "initiated".to_string()),
@@ -7609,12 +7530,12 @@ mod tests {
             std::process::id()
         ));
         let normal = {
-            let _monitor = EpochMemberMonitor::start(Vec::new(), EpochEvidenceLog::new());
+            let _monitor = EpochMemberMonitor::start(Vec::new());
             Ok::<(), &'static str>(())
         };
         assert_eq!(normal, Ok(()));
         let original_error = {
-            let _monitor = EpochMemberMonitor::start(Vec::new(), EpochEvidenceLog::new());
+            let _monitor = EpochMemberMonitor::start(Vec::new());
             Err::<(), &'static str>("post-readiness session failed")
         };
         assert_eq!(original_error, Err("post-readiness session failed"));
@@ -8112,154 +8033,6 @@ mod tests {
         ] {
             assert!(!is_canonical_local_digest(&rejected));
         }
-    }
-
-    #[test]
-    fn wp3c_invalidation_export_precedes_every_fence_and_is_never_recovery_input() {
-        let coordinator = include_str!("epoch_coordinator.rs")
-            .split("\n#[cfg(test)]\nmod tests")
-            .next()
-            .expect("coordinator production section");
-        let main = include_str!("main.rs")
-            .split("#[cfg(test)]")
-            .next()
-            .expect("main production section");
-
-        let writer = main
-            .find("EpochEvidenceLog::new")
-            .expect("invalidation log");
-        let planning = main.find("EpochPlan::fresh").expect("epoch planning");
-        assert!(
-            writer < planning,
-            "invalidation log opened after epoch creation could fail"
-        );
-        let mut correction_gaps = Vec::new();
-        if main.matches("log_absent_disposition(").count() != 1
-            || main
-                .find("log_absent_disposition(")
-                .is_none_or(|note| note >= planning)
-        {
-            correction_gaps.push("absent recovery has no pre-creation disposition caller");
-        }
-        if !main[..planning].contains("fence_started") {
-            correction_gaps.push("fresh process discarded the prior fence timestamp");
-        }
-        let start_call = main
-            .find("EpochCoordinator::start")
-            .expect("coordinator startup caller");
-        if !main[start_call..].contains("fence_started") {
-            correction_gaps.push("coordinator receives no prior fence timestamp");
-        }
-        if coordinator.contains("let rebuild_started = Instant::now()") {
-            correction_gaps
-                .push("rebuild timing starts at fresh-process startup instead of the prior fence");
-        }
-
-        for forbidden_read in [
-            "read_report(",
-            "read_disposition(",
-            "load_report(",
-            "load_disposition(",
-            "fs::read(",
-            "fs::read_to_string(",
-        ] {
-            assert!(
-                !main.contains(forbidden_read),
-                "main reads private evidence through {forbidden_read}"
-            );
-            assert!(
-                !coordinator.contains(forbidden_read),
-                "coordinator reads private evidence through {forbidden_read}"
-            );
-        }
-
-        for (fence, _) in coordinator.match_indices("terminate_children(") {
-            let line_start = coordinator[..fence]
-                .rfind('\n')
-                .map_or(0, |index| index + 1);
-            if coordinator[line_start..].starts_with("fn terminate_children(") {
-                continue;
-            }
-            let private_function = coordinator[..fence].rfind("\n    fn ");
-            let public_function = coordinator[..fence].rfind("\n    pub fn ");
-            let function_start = match (private_function, public_function) {
-                (Some(left), Some(right)) => left.max(right),
-                (Some(index), None) | (None, Some(index)) => index,
-                (None, None) => panic!("fence is outside an owned function"),
-            };
-            let function = &coordinator[function_start..fence];
-            if function.starts_with("\n    fn drop") {
-                continue;
-            }
-            assert_eq!(
-                function.matches("log_invalidation(").count(),
-                1,
-                "initiated invalidation must start exactly one report before its fence"
-            );
-        }
-        let startup_fence = coordinator
-            .split("pub fn start")
-            .nth(1)
-            .and_then(|source| source.split("fn settle_definite_sandbox_deletion").next())
-            .expect("startup invalidation boundary");
-        let running_fence = coordinator
-            .split("fn fence_initiated")
-            .nth(1)
-            .and_then(|source| source.split("fn invalidation_trigger").next())
-            .expect("running invalidation boundary");
-        let startup_capture = coordinator
-            .split_once("fn fence_startup_failure(")
-            .and_then(|(_, source)| {
-                source
-                    .split("/// Invokes the actual startup failure producer")
-                    .next()
-            })
-            .expect("startup process capture boundary");
-        // Startup now enters the same fence owner, so check that call boundary
-        // before applying the unchanged hard-bound checks to its sole worker.
-        assert!(startup_fence.contains("fence_startup_failure("));
-        assert!(!startup_fence.contains("terminate_children("));
-        assert!(startup_capture.contains("MemberInventory::pin"));
-        assert!(startup_capture.contains("fence_initiated("));
-        assert!(!startup_capture.contains("terminate_children("));
-        assert!(!startup_capture.contains("thread::spawn"));
-        assert_eq!(running_fence.matches("log_invalidation(").count(), 1);
-        let all_fences_bounded = [running_fence].into_iter().all(|boundary| {
-            let worker = boundary.find("thread::spawn(move || {");
-            let worker_body = worker.and_then(|worker| {
-                boundary[worker..]
-                    .split_once("})")
-                    .map(|(worker_body, _)| worker_body)
-            });
-            matches!(
-                (
-                    worker,
-                    worker_body.and_then(|body| body.find("record_fence_started(").or_else(|| body.find("record_fence_started_at("))),
-                    worker_body.and_then(|body| body.find("log_invalidation(")),
-                    boundary.find("recv_timeout(EXPORT_TIMEOUT)"),
-                    boundary.find("terminate_children("),
-                ),
-                (Some(worker), Some(marker), Some(export), Some(hard), Some(fence))
-                    if !boundary[..worker].contains("record_fence_started(")
-                        && !boundary[..worker].contains("record_fence_started_at(")
-                        && marker < export
-                        && worker + export < hard
-                        && hard < fence
-                        && !boundary[hard..fence].contains("record_fence_started(")
-                        && !boundary[hard..fence].contains("record_fence_started_at(")
-                        && !boundary[hard..fence].contains("log_invalidation(")
-                        && !boundary[hard..fence].contains(".join(")
-            )
-        });
-        if !all_fences_bounded {
-            correction_gaps
-                .push("export I/O is not isolated behind the hard two-second return bound");
-        }
-        assert!(
-            correction_gaps.is_empty(),
-            "WP-3c correction gaps: {}",
-            correction_gaps.join("; ")
-        );
     }
 
     #[test]
