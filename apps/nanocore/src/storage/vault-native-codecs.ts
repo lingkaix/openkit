@@ -2048,17 +2048,6 @@ export const ControlVaultInputSchema = z.discriminatedUnion('kind', [
     .strict(),
   z
     .object({
-      kind: z.literal('thread-login-activate'),
-      record: HarnessLoginNativeEffectSchema.extend({
-        expectedReferenceId: z
-          .string()
-          .refine((value) => isEntityId('vault', value))
-          .nullable(),
-      }),
-    })
-    .strict(),
-  z
-    .object({
       kind: z.literal('mcp-receipts-complete'),
       record: z.object({ receipts: z.array(z.object(receiptFields).strict()) }).strict(),
     })
@@ -2324,8 +2313,7 @@ export const ControlVaultInputSchema = z.discriminatedUnion('kind', [
 export type ControlVaultInput = z.infer<typeof ControlVaultInputSchema>;
 /** Identifies the existing Vault writers that need the pinned NanoHost peers. */
 export function vaultNanoHostPeerScope(input: ControlVaultInput): 'core' | 'workspace' | undefined {
-  if (input.kind === 'thread-login-activate' || input.kind === 'thread-login-remove')
-    return 'workspace';
+  if (input.kind === 'thread-login-remove') return 'workspace';
   if (
     input.kind === 'reference-login-observe' ||
     (input.kind === 'reference-writer' &&
@@ -2342,7 +2330,6 @@ export const ControlVaultResultSchema = z.discriminatedUnion('kind', [
   z
     .object({ kind: z.literal('reference-login-observe'), value: VaultReferenceRecordSchema })
     .strict(),
-  z.object({ kind: z.literal('thread-login-activate'), value: z.null() }).strict(),
   z.object({ kind: z.literal('mcp-receipts-complete'), value: z.null() }).strict(),
   z.object({ kind: z.literal('binding-revoke-withdraw'), value: z.null() }).strict(),
   z.object({ kind: z.literal('binding-revoke-receipts-complete'), value: z.null() }).strict(),
@@ -2405,7 +2392,6 @@ export type ControlVaultResult = z.infer<typeof ControlVaultResultSchema>;
 export interface ControlVaultResultMap {
   'thread-login-remove': null;
   'reference-login-observe': VaultReferenceRecord;
-  'thread-login-activate': null;
   'mcp-receipts-complete': null;
   'binding-revoke-withdraw': null;
   'binding-revoke-receipts-complete': null;
@@ -2441,10 +2427,6 @@ export interface ControlVaultMainInputMap {
   'thread-login-remove': Extract<ControlVaultInput, { kind: 'thread-login-remove' }>['record'];
   'reference-login-observe': Omit<
     Extract<ControlVaultInput, { kind: 'reference-login-observe' }>['record'],
-    'now'
-  > & { readonly now: () => string };
-  'thread-login-activate': Omit<
-    Extract<ControlVaultInput, { kind: 'thread-login-activate' }>['record'],
     'now'
   > & { readonly now: () => string };
   'mcp-receipts-complete': Extract<ControlVaultInput, { kind: 'mcp-receipts-complete' }>['record'];

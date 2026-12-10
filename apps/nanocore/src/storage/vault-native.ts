@@ -48,7 +48,7 @@ import {
   assertControlProductWriter,
   writeControlThreadLoginProjection,
 } from './control-store-products.js';
-import { bindCoreSqlite, bindWorkspaceSqlite, type CoreDb, type WorkspaceDb } from './db.js';
+import { bindWorkspaceSqlite, type CoreDb, type WorkspaceDb } from './db.js';
 import { readDataRootLayoutMarker } from './fs-layout.js';
 import type { NanoHostCoveredReadinessClose } from './nanohost-epoch-invalidation.js';
 import type { NanoHostEpochInvalidation, NanoHostEpochReceipt } from './nanohost-port.js';
@@ -1131,7 +1131,6 @@ export function applyControlVault(
   if (
     request.kind !== 'use-create' &&
     request.kind !== 'audit-insert' &&
-    request.kind !== 'thread-login-activate' &&
     request.kind !== 'thread-login-remove' &&
     db.scope !== 'core'
   )
@@ -1161,16 +1160,10 @@ export function applyControlVault(
       throw new ControlProductPreconditionError();
     applyHarnessLoginRemoval(db, request, nativeRead.nanoHost);
     result = { kind: request.kind, value: null };
-  } else if (request.kind === 'thread-login-activate') {
-    if (!nativeRead?.nanoHost || !nativeRead.nanoHost.native.readonly)
-      throw new ControlProductPreconditionError();
-    applyHarnessLoginNativeEffect(db, request, nativeRead.nanoHost);
-    result = { kind: request.kind, value: null };
   } else if (request.kind === 'reference-login-observe') {
-    if (!nativeRead?.nanoHost || !nativeRead.nanoHost.native.readonly)
+    if (db.scope !== 'core' || !nativeRead?.nanoHost || !nativeRead.nanoHost.native.readonly)
       throw new ControlProductPreconditionError();
     const value = applyHarnessLoginNativeEffect(db, request, nativeRead.nanoHost);
-    if (!value) throw new ControlProductPreconditionError();
     result = { kind: request.kind, value };
   } else {
     if (db.scope !== 'core') throw new ControlProductPreconditionError();
@@ -1745,11 +1738,6 @@ function assertBindingRequester(
     throw new ControlProductPreconditionError();
 }
 
-type Effect = Extract<
-  ControlVaultInput,
-  { kind: 'reference-login-observe' | 'thread-login-activate' }
->;
-
 /**
  * Clears only an exact current affinity after the original successful consumed session.close.
  * Its Core close ACK clock is authoritative even after grant/User revocation; no material is released.
@@ -1786,52 +1774,28 @@ function applyHarnessLoginRemoval(
   return null;
 }
 
-/**
- * Applies only approved private facts after original native completion and its own receipt lineage.
- * It never resolves credentials, advances generations, creates a permission, or fabricates a receipt.
- * @returns Updated Login reference for observation, or null after the native Thread replacement.
- */
+/** Applies observations only after original native completion and current receipt authority. */
 function applyHarnessLoginNativeEffect(
-  db: CoreDb | WorkspaceDb,
-  input: Effect,
+  db: CoreDb,
+  input: Extract<ControlVaultInput, { kind: 'reference-login-observe' }>,
   peers: HarnessLoginPeers
-): VaultReferenceRecord | null {
-  const record = input.record;
-  const context = record.context;
-  const otherScope =
-    db.scope === 'core'
-      ? { kind: 'workspace' as const, workspaceId: context.workspaceId }
-      : { kind: 'server' as const };
-  const reader =
-    db.scope === 'workspace' && peers
-      ? undefined
-      : (() => {
-          const scope = nativeProductScope(db.dataRoot, otherScope);
-          return openControlStoreProductReadHandle(scope.path, scope.owner);
-        })();
+): VaultReferenceRecord {
+  const { record } = input;
+  const { context } = record;
+  const coreDb = peers.core;
+  const scope = nativeProductScope(db.dataRoot, {
+    kind: 'workspace',
+    workspaceId: context.workspaceId,
+  });
+  const reader = openControlStoreProductReadHandle(scope.path, scope.owner);
   try {
-    const coreDb =
-      peers?.core ?? (db.scope === 'core' ? db : bindCoreSqlite(reader!.sqlite, db.dataRoot));
-    const workspaceDb =
-      db.scope === 'workspace'
-        ? db
-        : bindWorkspaceSqlite(reader!.sqlite, db.dataRoot, context.workspaceId);
+    const workspaceDb = bindWorkspaceSqlite(reader.sqlite, db.dataRoot, context.workspaceId);
     const refuse = (): never => {
       throw new Error('Native Login effect lineage is unavailable.');
     };
-    if (
-      workspaceDb.workspaceId !== context.workspaceId ||
-      (input.kind === 'reference-login-observe' ? db.scope !== 'core' : db.scope !== 'workspace')
-    )
-      return refuse();
     const admissionNow = new Date().toISOString();
     if (record.now > admissionNow) return refuse();
-    requireHarnessLoginBinding(
-      coreDb,
-      context,
-      admissionNow,
-      peers ? { sqlite: peers.native } : undefined
-    );
+    requireHarnessLoginBinding(coreDb, context, admissionNow, { sqlite: peers.native });
     const snapshot = AgentEnvironmentPackageSchema.parse(
       requireAgentEnvironmentPackageSnapshot(
         workspaceDb,
@@ -1845,9 +1809,8 @@ function applyHarnessLoginNativeEffect(
       original.threadId !== context.threadId ||
       original.agentSessionId !== context.agentSessionId ||
       original.turnId !== context.turnId ||
-      (peers &&
-        original.requestId !==
-          requireSchedulerExecutionAttemptAdmissionContext(coreDb, context.leaseId).requestId) ||
+      original.requestId !==
+        requireSchedulerExecutionAttemptAdmissionContext(coreDb, context.leaseId).requestId ||
       snapshot.llm.mode !== 'harness'
     )
       return refuse();
@@ -1905,56 +1868,34 @@ function applyHarnessLoginNativeEffect(
         context.workspaceId
       );
     if (!use) return refuse();
-    if (input.kind === 'reference-login-observe') {
-      const observation = input.record.observations;
-      if (
-        observation.bindingId !== context.agentSessionRuntimeBindingId ||
-        observation.materialGeneration !== record.materialGeneration ||
-        observation.observedAt !== record.now ||
-        observation.source !== 'native-read'
-      )
-        return refuse();
-      const previous = reference.login.observations;
-      if (previous && observation.observedAt <= previous.observedAt) {
-        if (isDeepStrictEqual(observation, previous)) return reference;
-        return refuse();
-      }
-      // Sparse/unknown evidence cannot erase a valid exhaustion observation.
-      if (previous?.state === 'exhausted' && observation.state === 'unknown') return reference;
-      const result = coreDb.sqlite
-        .prepare(`UPDATE vault_references SET login_observations_json=?,updated_at=?
-        WHERE reference_id=? AND current_version=? AND login_account_id=? AND login_quarantined=0 AND status='active'`)
-        .run(
-          JSON.stringify(writeRetainedV1(observation)),
-          record.now,
-          reference.referenceId,
-          record.materialGeneration,
-          record.accountId
-        );
-      if (result.changes !== 1) return refuse();
-      return getVaultReference(coreDb, reference.referenceId) ?? refuse();
-    }
-    const owner = { kind: 'workspace' as const, workspaceId: context.workspaceId };
-    const thread = readProduct(workspaceDb.sqlite, owner, 'thread', context.threadId);
-    if (!thread) return refuse();
-    const previous =
-      thread.record.login === undefined
-        ? undefined
-        : NativeThreadLoginSchema.parse(thread.record.login);
-    if ((previous?.referenceId ?? null) !== input.record.expectedReferenceId) return refuse();
-    if (previous?.referenceId === reference.referenceId) return null; // A same-family refresh is not a departure.
+    const observation = record.observations;
     if (
-      !writeControlThreadLoginProjection(workspaceDb, {
-        threadId: context.threadId,
-        revision: thread.revision,
-        expectedReferenceId: input.record.expectedReferenceId,
-        referenceId: reference.referenceId,
-        now: record.now,
-      })
+      observation.bindingId !== context.agentSessionRuntimeBindingId ||
+      observation.materialGeneration !== record.materialGeneration ||
+      observation.observedAt !== record.now ||
+      observation.source !== 'native-read'
     )
       return refuse();
-    return null;
+    const previous = reference.login.observations;
+    if (previous && observation.observedAt <= previous.observedAt) {
+      if (isDeepStrictEqual(observation, previous)) return reference;
+      return refuse();
+    }
+    // Sparse/unknown evidence cannot erase a valid exhaustion observation.
+    if (previous?.state === 'exhausted' && observation.state === 'unknown') return reference;
+    const result = coreDb.sqlite
+      .prepare(`UPDATE vault_references SET login_observations_json=?,updated_at=?
+        WHERE reference_id=? AND current_version=? AND login_account_id=? AND login_quarantined=0 AND status='active'`)
+      .run(
+        JSON.stringify(writeRetainedV1(observation)),
+        record.now,
+        reference.referenceId,
+        record.materialGeneration,
+        record.accountId
+      );
+    if (result.changes !== 1) return refuse();
+    return getVaultReference(coreDb, reference.referenceId) ?? refuse();
   } finally {
-    reader?.close();
+    reader.close();
   }
 }

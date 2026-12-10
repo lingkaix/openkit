@@ -7235,7 +7235,6 @@ class ControlStoreWorkerClient {
         )!.shape.record;
         // A retired Login authority field must not turn into an ordinary unbound effect.
         const requiresExactRecord =
-          kind === 'thread-login-activate' ||
           kind === 'reference-advance' ||
           kind === 'reference-login-state' ||
           kind === 'receipt-create';

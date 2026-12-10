@@ -492,29 +492,6 @@ export interface CreateConfiguredTurnExecutorOptions {
 
 /** Shared real-worker lifecycle selected from NanoCore runtime configuration. */
 export interface ConfiguredWorkerLifecycleRuntime {
-  /** Joins private access on the exact pending or active Turn; installs no handler. */
-  readonly acquireHarnessLogin: (
-    context: HarnessLoginContext,
-    requestSignal: AbortSignal,
-    currentCheck: () => Promise<void>,
-    runGovernedDelivery: (exchangeSignal: AbortSignal) => Promise<void>,
-    publishAffinity: (
-      effect: {
-        readonly receiptId: string;
-        readonly materialGeneration: number;
-        readonly accountId: string;
-        /** Non-secret original governed proof retained only for replacement affinity. */
-      },
-      exchangeSignal: AbortSignal
-    ) => Promise<void>,
-    refresh?: Readonly<{ previousReceiptId: string; receiptId: string }>
-  ) => Promise<{
-    readonly accessToken: string;
-    readonly accountId: string;
-    readonly planType: string | null;
-    readonly receiptId: string;
-    readonly materialGeneration: number;
-  }>;
   /** Reads the actual resume pair carried by this authenticated current backend session. */
   readonly readHarnessLoginNativeResume: (
     context: HarnessLoginContext
@@ -523,11 +500,11 @@ export interface ConfiguredWorkerLifecycleRuntime {
   readonly readHarnessLoginSelection: (
     context: HarnessLoginContext
   ) => PreparedHarnessLoginSelection | null;
-  /** Returns the last privately acknowledged receipt for this exact current consumer. */
+  /** Refuses if the current consumer has no admitted Login supply. */
   readonly readCompletedHarnessLoginSupply: (
     context: HarnessLoginContext
-  ) => Readonly<Pick<InitialHarnessLoginAccess, 'receiptId' | 'materialGeneration'>>;
-  /** Acknowledges external completion, then joins the original governed receipt and any affinity effect. */
+  ) => Readonly<{ receiptId: string; materialGeneration: number }>;
+  /** Acknowledges only an original admitted supply. */
   readonly completeHarnessLogin: (
     context: HarnessLoginContext,
     receiptId: string,
@@ -866,7 +843,6 @@ function createNanoHostWorkerLifecycleRuntime(
   return {
     ...(bindAppDependencies ? { bindAppDependencies } : {}),
     executionReconciler,
-    acquireHarnessLogin: (...args) => backend.acquireHarnessLogin(...args),
     readHarnessLoginNativeResume: (context) => backend.readHarnessLoginNativeResume(context),
     readHarnessLoginSelection: (context) => backend.readHarnessLoginSelection(context),
     readCompletedHarnessLoginSupply: (context) => backend.readCompletedHarnessLoginSupply(context),
@@ -886,49 +862,6 @@ function createNanoHostWorkerLifecycleRuntime(
     runtimeTargetKind: 'nanohost',
     turnExecutor,
   };
-}
-
-type InitialHarnessLoginAccess = Awaited<
-  ReturnType<ConfiguredWorkerLifecycleRuntime['acquireHarnessLogin']>
->;
-type InitialHarnessLoginEffect = Parameters<
-  Parameters<ConfiguredWorkerLifecycleRuntime['acquireHarnessLogin']>[4]
->[0];
-
-/** One exchange in the existing session lifetime; only its HTTP owner holds the access value. */
-interface InitialHarnessLoginExchange {
-  readonly context: HarnessLoginContext;
-  readonly pending: PendingNanoHostHarnessOperation | null;
-  readonly refresh: Readonly<{ previousReceiptId: string; receiptId: string }> | null;
-  readonly deadlineUnixMs: number;
-  readonly deadlineMonotonicMs: number;
-  timeout: NodeJS.Timeout | null;
-  readonly controller: AbortController;
-  currentCheck: (() => Promise<void>) | null;
-  publishAffinity:
-    | ((effect: InitialHarnessLoginEffect, exchangeSignal: AbortSignal) => Promise<void>)
-    | null;
-  resolveAccess: ((access: InitialHarnessLoginAccess) => void) | null;
-  rejectAccess: ((error: Error) => void) | null;
-  readonly external: Promise<void>;
-  resolveExternal: (() => void) | null;
-  rejectExternal: ((error: Error) => void) | null;
-  settlement: Promise<void> | null;
-  delivery: Promise<void> | null;
-  completion: Promise<void> | null;
-  completedSupply: Readonly<
-    Pick<InitialHarnessLoginAccess, 'receiptId' | 'materialGeneration'>
-  > | null;
-  effect: InitialHarnessLoginEffect | null;
-  verifySupply:
-    | ((
-        receiptRequired: boolean
-      ) => import('../storage/vault-native-codecs.js').VaultReferenceRecord)
-    | null;
-  supplied: boolean;
-  externalCompleted: boolean;
-  completed: boolean;
-  failure: Error | null;
 }
 
 /** One materialized Turn awaiting operations on the shared private Harness. */
@@ -983,8 +916,6 @@ interface NanoHostBackendTurnSession {
   readonly sharedHarness: NanoHostSharedHarness;
   pendingHarnessOperation: PendingNanoHostHarnessOperation | null;
   /** Initial private Login only; never restored, advertised or stored in runtime credential values. */
-  initialHarnessLogin: InitialHarnessLoginExchange | null;
-  refreshHarnessLogin: InitialHarnessLoginExchange | null;
   turnStopSettlement: Promise<void> | null;
   readonly retainedStagingPaths: string[];
   terminalInspectionComplete: boolean;
@@ -2700,8 +2631,6 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       liveRouteTokens: null,
       runtimeCheckVersions: null,
       pendingHarnessOperation: null,
-      initialHarnessLogin: null,
-      refreshHarnessLogin: null,
       turnStopSettlement: null,
       retainedStagingPaths: [],
       sharedHarness,
@@ -2740,10 +2669,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
 
   /** The exact dispatcher used by this backend must have the real private lifecycle bound. */
   public supportsHarnessLogin(): boolean {
-    return (
-      typeof this.deliverCredentialAccess === 'function' &&
-      this.sessionDispatch?.supportsHarnessLogin?.() === true
-    );
+    return this.sessionDispatch?.supportsHarnessLogin?.() === true;
   }
 
   /** Validates a package against the fixed NanoHost capability declaration. */
@@ -3613,17 +3539,6 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
     recovery?.carriage.assertCurrent();
     const attemptId = this.requireAttemptId(identity.packageSnapshotId);
     const session = this.sessions.get(identity.packageSnapshotId);
-    if (
-      session &&
-      ((session.initialHarnessLogin &&
-        (!session.initialHarnessLogin.completed || !session.turnStarted)) ||
-        (session.refreshHarnessLogin && !session.refreshHarnessLogin.completed))
-    ) {
-      this.failHarnessLoginDeliveries(session);
-      if (!session.turnStarted)
-        session.initialHarnessLogin?.pending?.reject(new Error('Native Login session is closing.'));
-      await this.joinHarnessLoginDeliveries(session);
-    }
     const anchor = this.readNanoHost((native) => getWorkerBackendSession(native, attemptId));
     const closed =
       anchor && requireSchedulerExecutionAttempt(this.coreDb, attemptId).phase === 'closed';
@@ -5784,8 +5699,6 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
         session.pendingHarnessOperation.reject(error);
         session.pendingHarnessOperation = null;
       }
-      this.failHarnessLoginDeliveries(session);
-      await this.joinHarnessLoginDeliveries(session);
       for (const stagingPath of session.retainedStagingPaths) {
         await removeNanoHostStagedExport(stagingPath).catch(() => undefined);
       }
@@ -6552,8 +6465,6 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
           )
         : null,
       pendingHarnessOperation: null,
-      initialHarnessLogin: null,
-      refreshHarnessLogin: null,
       turnStopSettlement: null,
       retainedStagingPaths: [],
       sharedHarness,
@@ -6947,64 +6858,6 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
     return session;
   }
 
-  /** The original start budget is never restarted by an acquire or complete request. */
-  private assertHarnessLoginCurrent(
-    session: NanoHostBackendTurnSession,
-    exchange: InitialHarnessLoginExchange
-  ): void {
-    if (
-      exchange.failure ||
-      exchange.controller.signal.aborted ||
-      (exchange.refresh ? session.refreshHarnessLogin : session.initialHarnessLogin) !== exchange ||
-      this.requireHarnessLoginSession(exchange.context) !== session ||
-      (!exchange.completed &&
-        (Date.now() >= exchange.deadlineUnixMs ||
-          performance.now() >= exchange.deadlineMonotonicMs ||
-          (exchange.refresh
-            ? !session.initialHarnessLogin?.completed
-            : !exchange.pending ||
-              session.turnStarted ||
-              session.pendingHarnessOperation !== exchange.pending ||
-              exchange.pending.operation !== 'turn.start' ||
-              exchange.pending.operationId === null ||
-              Date.now() < exchange.pending.admittedUnixMs)))
-    )
-      throw new Error('Native Login original allowance is unavailable.');
-  }
-
-  /** Rejects access and external completion; cleanup joins delivery, never its own governing caller. */
-  private failHarnessLoginDeliveries(session: NanoHostBackendTurnSession): void {
-    this.failHarnessLoginExchange(session.initialHarnessLogin);
-    this.failHarnessLoginExchange(session.refreshHarnessLogin);
-  }
-
-  private failHarnessLoginExchange(exchange: InitialHarnessLoginExchange | null): void {
-    if (!exchange || exchange.completed || exchange.failure) return;
-    if (exchange.timeout) clearTimeout(exchange.timeout);
-    exchange.timeout = null;
-    const error = new Error(
-      'Native Login exchange did not complete; inspect its original outcome.'
-    );
-    exchange.failure = error;
-    exchange.controller.abort();
-    exchange.rejectAccess?.(error);
-    exchange.rejectExternal?.(error);
-    exchange.resolveAccess = null;
-    exchange.rejectAccess = null;
-    exchange.resolveExternal = null;
-    exchange.rejectExternal = null;
-    exchange.effect = null;
-    exchange.currentCheck = null;
-    exchange.publishAffinity = null;
-    exchange.verifySupply = null;
-  }
-
-  /** Backend cleanup can be called by the failed governed delivery, so it joins only its backend child. */
-  private async joinHarnessLoginDeliveries(session: NanoHostBackendTurnSession): Promise<void> {
-    await session.initialHarnessLogin?.delivery?.catch(() => {});
-    await session.refreshHarnessLogin?.delivery?.catch(() => {});
-  }
-
   /** Exposes only the actual carried resume pair, after repeating current native consumer authority. */
   public readHarnessLoginNativeResume(
     context: HarnessLoginContext
@@ -7020,378 +6873,17 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
     return this.requireHarnessLoginSession(context).harnessLoginSelection;
   }
 
-  /** Reads only this session's last positively completed supply, never a Worker-selected receipt. */
-  public readCompletedHarnessLoginSupply(
-    context: HarnessLoginContext
-  ): Readonly<Pick<InitialHarnessLoginAccess, 'receiptId' | 'materialGeneration'>> {
-    const session = this.requireHarnessLoginSession(context);
-    const exchange = session.refreshHarnessLogin ?? session.initialHarnessLogin;
-    if (
-      !exchange?.completed ||
-      !exchange.completedSupply ||
-      !isDeepStrictEqual(exchange.context, context)
-    )
-      throw new Error('Native Login previous completion is unavailable.');
-    this.assertHarnessLoginCurrent(session, exchange);
-    return { ...exchange.completedSupply };
+  /** No native Login supply is admitted in Phase D. */
+  public readCompletedHarnessLoginSupply(context: HarnessLoginContext): never {
+    this.requireHarnessLoginSession(context);
+    throw new Error('Native Login previous completion is unavailable.');
   }
 
-  /** Starts one governed supply without resolving or joining the genuine pending turn.start. */
-  public acquireHarnessLogin: ConfiguredWorkerLifecycleRuntime['acquireHarnessLogin'] = async (
-    context,
-    requestSignal,
-    currentCheck,
-    runGovernedDelivery,
-    publishAffinity,
-    refresh
-  ) => {
-    const session = this.requireHarnessLoginSession(context);
-    const pending = refresh ? null : session.pendingHarnessOperation;
-    const previous = session.refreshHarnessLogin ?? session.initialHarnessLogin;
-    if (
-      refresh
-        ? !previous?.completed ||
-          previous.completedSupply?.receiptId !== refresh.previousReceiptId ||
-          refresh.previousReceiptId === refresh.receiptId
-        : !!previous || session.turnStarted || pending?.operation !== 'turn.start'
-    )
-      throw new Error('Native Login acquire cannot replay or replace a live exchange.');
-    const deadlineUnixMs =
-      pending?.deadlineUnixMs ??
-      Date.parse(requireSchedulerExecutionAttempt(this.coreDb, session.attemptId).deadline ?? '');
-    const remaining = deadlineUnixMs - Date.now();
-    if (!Number.isFinite(remaining) || remaining <= 0)
-      throw new Error('Native Login original allowance is unavailable.');
-    let resolveAccess!: (value: InitialHarnessLoginAccess) => void;
-    let rejectAccess!: (error: Error) => void;
-    const access = new Promise<InitialHarnessLoginAccess>((resolve, reject) => {
-      resolveAccess = resolve;
-      rejectAccess = reject;
-    });
-    let resolveExternal!: () => void;
-    let rejectExternal!: (error: Error) => void;
-    const external = new Promise<void>((resolve, reject) => {
-      resolveExternal = resolve;
-      rejectExternal = reject;
-    });
-    void access.catch(() => {});
-    void external.catch(() => {});
-    const exchange: InitialHarnessLoginExchange = {
-      context: Object.freeze({ ...context }),
-      pending,
-      refresh: refresh ? Object.freeze({ ...refresh }) : null,
-      deadlineUnixMs,
-      deadlineMonotonicMs: pending?.deadlineMonotonicMs ?? performance.now() + remaining,
-      timeout: null,
-      controller: new AbortController(),
-      currentCheck,
-      publishAffinity,
-      resolveAccess,
-      rejectAccess,
-      external,
-      resolveExternal,
-      rejectExternal,
-      settlement: null,
-      delivery: null,
-      completion: null,
-      completedSupply: null,
-      effect: null,
-      verifySupply: null,
-      supplied: false,
-      externalCompleted: false,
-      completed: false,
-      failure: null,
-    };
-    if (refresh) session.refreshHarnessLogin = exchange;
-    else session.initialHarnessLogin = exchange;
-    const abort = () => {
-      if (exchange.completed) return;
-      this.failHarnessLoginExchange(exchange);
-      pending?.reject(new Error('Native Login request was cancelled.'));
-    };
-    if (refresh) exchange.timeout = setTimeout(abort, remaining);
-    requestSignal.addEventListener('abort', abort, { once: true });
-    if (requestSignal.aborted) abort();
-    exchange.settlement = (async () => {
-      try {
-        this.assertHarnessLoginCurrent(session, exchange);
-        await currentCheck();
-        this.assertHarnessLoginCurrent(session, exchange);
-        await runGovernedDelivery(exchange.controller.signal);
-        this.assertHarnessLoginCurrent(session, exchange);
-        if (!exchange.externalCompleted || !exchange.supplied)
-          throw new Error('Native Login governing operation did not settle an external delivery.');
-      } catch (error) {
-        this.failHarnessLoginExchange(exchange);
-        pending?.reject(new Error('Native Login governed delivery did not complete.'));
-        throw error;
-      }
-    })();
-    void exchange.settlement.catch(() => {});
-    try {
-      const supplied = await access;
-      await currentCheck();
-      this.assertHarnessLoginCurrent(session, exchange);
-      return supplied;
-    } catch (error) {
-      abort();
-      await exchange.settlement.catch(() => {});
-      throw error;
-    } finally {
-      // This HTTP request ends at access handoff. The start's original timer still owns the exchange.
-      requestSignal.removeEventListener('abort', abort);
-      if (exchange.currentCheck === currentCheck) exchange.currentCheck = null;
-    }
-  };
-
-  /** The placement calls the actual Core supply once, then waits for authenticated external completion. */
-  public deliverCredentialAccess: NonNullable<WorkerGovernanceBackend['deliverCredentialAccess']> =
-    (input, supply, recheckAuthority) => {
-      const session = this.requireSession(input.packageSnapshotId);
-      const exchange =
-        input.previousReceiptId === undefined
-          ? session.initialHarnessLogin
-          : session.refreshHarnessLogin;
-      if (
-        !exchange ||
-        exchange.supplied ||
-        exchange.delivery ||
-        (exchange.refresh?.previousReceiptId ?? undefined) !== input.previousReceiptId ||
-        (exchange.refresh
-          ? !isDeepStrictEqual(exchange.context, input.refreshContext)
-          : input.refreshContext !== undefined)
-      )
-        throw new Error('Native Login supply has no exact exchange.');
-      this.assertHarnessLoginCurrent(session, exchange);
-      const pkg = session.environmentPackage;
-      const selection = exchange.refresh ? null : session.harnessLoginSelection;
-      const declaration = pkg.credentials.declarations.find(
-        (value) => value.id === input.declarationId
-      );
-      const plan = getVaultInjectionPlan(this.coreDb, input.planId);
-      if (
-        input.consumer !== 'codex-login' ||
-        input.workspaceId !== pkg.scope.workspaceId ||
-        input.threadId !== pkg.scope.threadId ||
-        input.turnId !== pkg.scope.turnId ||
-        input.agentSessionId !== pkg.scope.agentSessionId ||
-        input.attemptId !== session.attemptId ||
-        declaration?.visibility !== 'runtime-token' ||
-        declaration.consumer !== 'codex-login' ||
-        declaration.vaultGrantId !== input.grantId ||
-        (!exchange.refresh &&
-          (!selection ||
-            selection.grantId !== input.grantId ||
-            selection.referenceId !== input.referenceId ||
-            selection.materialGeneration !== input.expectedMaterialVersion)) ||
-        !Number.isSafeInteger(input.expectedMaterialVersion) ||
-        input.expectedMaterialVersion < 1 ||
-        input.expectedMaterialVersion === Number.MAX_SAFE_INTEGER ||
-        input.planId !== `plan_${pkg.snapshotId}_${declaration.id}` ||
-        input.receiptId !==
-          (exchange.refresh?.receiptId ?? `receipt_${pkg.snapshotId}_${declaration.id}`) ||
-        !plan ||
-        plan.status !== 'active' ||
-        plan.injectionVisibility !== 'runtime-token' ||
-        plan.packageSnapshotId !== pkg.snapshotId ||
-        plan.grantId !== input.grantId ||
-        plan.capabilityId !== null ||
-        plan.targetPath !== null ||
-        plan.targetEnvVarName !== null ||
-        getVaultInjectionReceipt(this.coreDb, input.receiptId)
-      )
-        throw new Error('Native Login supply contradicts its canonical binding.');
-      const selected = assertCurrentWorkerCredentialAuthority(
-        this.coreDb,
-        pkg,
-        () => new Date().toISOString(),
-        declaration
-      );
-      if (
-        selected.reference.referenceId !== input.referenceId ||
-        selected.reference.currentVersion !== input.expectedMaterialVersion
-      )
-        throw new Error('Native Login original generation is unavailable.');
-      const verify = (generation: number, receiptRequired: boolean) => {
-        this.assertHarnessLoginCurrent(session, exchange);
-        const current = assertCurrentWorkerCredentialAuthority(
-          this.coreDb,
-          pkg,
-          () => new Date().toISOString(),
-          declaration
-        );
-        if (
-          !isDeepStrictEqual(current.grant, selected.grant) ||
-          !isDeepStrictEqual(getVaultInjectionPlan(this.coreDb, input.planId), plan) ||
-          !isDeepStrictEqual(current.reference, {
-            ...selected.reference,
-            currentVersion: generation,
-            updatedAt: current.reference.updatedAt,
-          })
-        )
-          throw new Error('Native Login selected authority changed.');
-        const receipt = getVaultInjectionReceipt(this.coreDb, input.receiptId);
-        if (
-          receiptRequired
-            ? !receipt ||
-              receipt.planId !== input.planId ||
-              receipt.grantId !== input.grantId ||
-              receipt.agentSessionId !== input.agentSessionId ||
-              receipt.revocationStatus !== 'active'
-            : receipt !== null
-        )
-          throw new Error('Native Login receipt authority changed.');
-        if (exchange.refresh) {
-          const previous = getVaultInjectionReceipt(
-            this.coreDb,
-            exchange.refresh.previousReceiptId
-          );
-          if (
-            !previous ||
-            previous.planId !== input.planId ||
-            previous.grantId !== input.grantId ||
-            previous.agentSessionId !== input.agentSessionId ||
-            previous.revocationStatus !== (receiptRequired ? 'revoked' : 'active') ||
-            (previous.expiresAt !== null && previous.expiresAt <= new Date().toISOString())
-          )
-            throw new Error('Native Login previous receipt authority changed.');
-        }
-        return current.reference;
-      };
-      const work = (async () => {
-        try {
-          await exchange.currentCheck?.();
-          await recheckAuthority();
-          verify(input.expectedMaterialVersion, false);
-          // Calling the real supply is the one refresh/disclosure owner; this port never creates access.
-          let access: InitialHarnessLoginAccess | undefined = await supply();
-          await recheckAuthority();
-          await exchange.currentCheck?.();
-          verify(input.expectedMaterialVersion + 1, false);
-          if (
-            Object.keys(access).length !== 5 ||
-            !access.accessToken ||
-            Buffer.byteLength(access.accessToken) > 65536 ||
-            access.accessToken.includes('\0') ||
-            access.accountId !== selected.reference.login?.accountId ||
-            access.receiptId !== input.receiptId ||
-            access.materialGeneration !== input.expectedMaterialVersion + 1 ||
-            (access.planType !== null &&
-              (typeof access.planType !== 'string' ||
-                !access.planType ||
-                access.planType.length > 64 ||
-                /[\0\r\n]/.test(access.planType)))
-          )
-            throw new Error('Native Login Core supply is invalid.');
-          const proof = {
-            receiptId: access.receiptId,
-            materialGeneration: access.materialGeneration,
-          };
-          exchange.completedSupply = proof;
-          exchange.effect = {
-            ...proof,
-            accountId: access.accountId,
-          };
-          exchange.verifySupply = (required) => verify(proof.materialGeneration, required);
-          exchange.supplied = true;
-          exchange.resolveAccess?.(access);
-          // Neither a fulfilled access Promise nor the value remains on the session or this waiter.
-          access = undefined;
-          exchange.resolveAccess = null;
-          exchange.rejectAccess = null;
-          await exchange.external;
-          await exchange.currentCheck?.();
-          await recheckAuthority();
-          verify(proof.materialGeneration, false);
-          return proof;
-        } catch (error) {
-          this.failHarnessLoginExchange(exchange);
-          throw error;
-        }
-      })();
-      exchange.delivery = work.then(() => undefined);
-      void exchange.delivery.catch(() => {});
-      return work;
-    };
-
-  /** Exact duplicates join one settlement; external completion precedes Core receipt and affinity. */
   public completeHarnessLogin: ConfiguredWorkerLifecycleRuntime['completeHarnessLogin'] = async (
-    context,
-    receiptId,
-    materialGeneration,
-    requestSignal,
-    currentCheck
+    context
   ) => {
-    const session = this.requireSession(context.packageSnapshotId);
-    const exchange =
-      session.refreshHarnessLogin?.completedSupply?.receiptId === receiptId
-        ? session.refreshHarnessLogin
-        : session.initialHarnessLogin;
-    if (
-      !exchange ||
-      !isDeepStrictEqual(exchange.context, context) ||
-      exchange.completedSupply?.receiptId !== receiptId ||
-      exchange.completedSupply.materialGeneration !== materialGeneration
-    )
-      throw new Error('Native Login completion does not match its original supply.');
-    const abort = () => {
-      if (exchange.completed) return;
-      this.failHarnessLoginExchange(exchange);
-      exchange.pending?.reject(new Error('Native Login completion was cancelled.'));
-    };
-    requestSignal.addEventListener('abort', abort, { once: true });
-    if (requestSignal.aborted) abort();
-    try {
-      this.requireHarnessLoginSession(context);
-      await currentCheck();
-      this.assertHarnessLoginCurrent(session, exchange);
-      if (!exchange.completion) {
-        exchange.currentCheck = currentCheck;
-        exchange.completion = (async () => {
-          try {
-            this.assertHarnessLoginCurrent(session, exchange);
-            if (!exchange.settlement || !exchange.effect || !exchange.publishAffinity)
-              throw new Error('Native Login original completion owner is unavailable.');
-            exchange.externalCompleted = true;
-            exchange.resolveExternal?.();
-            exchange.resolveExternal = null;
-            exchange.rejectExternal = null;
-            await exchange.settlement;
-            await currentCheck();
-            this.assertHarnessLoginCurrent(session, exchange);
-            const effect = exchange.effect;
-            const publish = exchange.publishAffinity;
-            const verify = exchange.verifySupply;
-            if (!effect || !publish || !verify)
-              throw new Error('Native Login original affinity owner is unavailable.');
-            verify(true);
-            await publish(effect, exchange.controller.signal);
-            await currentCheck();
-            this.assertHarnessLoginCurrent(session, exchange);
-            exchange.completed = true;
-            if (exchange.timeout) clearTimeout(exchange.timeout);
-            exchange.timeout = null;
-            exchange.effect = null;
-            exchange.publishAffinity = null;
-            exchange.verifySupply = null;
-            exchange.currentCheck = null;
-          } catch (error) {
-            abort();
-            throw error;
-          }
-        })();
-        void exchange.completion.catch(() => {});
-      }
-      await exchange.completion;
-      await currentCheck();
-      this.assertHarnessLoginCurrent(session, exchange);
-    } catch (error) {
-      abort();
-      await exchange.settlement?.catch(() => {});
-      throw error;
-    } finally {
-      requestSignal.removeEventListener('abort', abort);
-    }
+    this.requireSession(context.packageSnapshotId);
+    throw new Error('Native Login completion does not match its original supply.');
   };
 
   /** Current Core facts stay conjunctive with placement proof and configuration identity. */
@@ -8152,19 +7644,6 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
     )
       throw new Error('Native cancellation has no exact revoked owner.');
     const session = attempt.inputRef ? this.sessions.get(attempt.inputRef) : null;
-    if (
-      session &&
-      ((session.initialHarnessLogin &&
-        (!session.initialHarnessLogin.completed || !session.turnStarted)) ||
-        (session.refreshHarnessLogin && !session.refreshHarnessLogin.completed))
-    ) {
-      this.failHarnessLoginDeliveries(session);
-      if (!session.turnStarted)
-        session.initialHarnessLogin?.pending?.reject(
-          new Error('Native Login attempt was cancelled.')
-        );
-      await this.joinHarnessLoginDeliveries(session);
-    }
     if (session?.turnStarted) {
       // The capture notice and maintenance can claim the same committed cutoff in parallel.
       // Join the original private Harness decision even when its disposition remains unknown.
@@ -8544,7 +8023,6 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
    */
   public async interruptTurn(packageSnapshotId: string): Promise<void> {
     const session = this.requireSession(packageSnapshotId);
-    this.failHarnessLoginExchange(session.refreshHarnessLogin);
     const body = {
       agentSessionId: session.environmentPackage.scope.agentSessionId,
       agentSessionRuntimeBindingId: session.agentSessionRuntimeBindingId,
@@ -11600,8 +11078,6 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
               )
           );
         } else rejectResult(error);
-        if (session.initialHarnessLogin?.pending === pending)
-          this.failHarnessLoginDeliveries(session);
       },
       resolve: resolveResult,
       timeout: null,
@@ -11893,16 +11369,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       if (pending.timeout) clearTimeout(pending.timeout);
       if (session.pendingHarnessOperation === pending) session.pendingHarnessOperation = null;
       if (closeOwner?.pending === pending) closeOwner.pending = null;
-      const exchange = session.initialHarnessLogin;
-      if (exchange?.pending === pending) {
-        if (!exchange.completed) this.failHarnessLoginDeliveries(session);
-        // Release the original command owner before joining its governed cleanup caller.
-        await exchange.settlement?.catch(() => {});
-      }
     }
-    const exchange = session.initialHarnessLogin;
-    if (exchange?.pending === pending && (exchange.failure || !exchange.completed))
-      throw new Error('Native Login start delivery requires inspection.');
     return observation;
   }
 
@@ -11916,10 +11383,6 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
     pending.timeout = setTimeout(
       async () => {
         if (!isCurrent()) return;
-        const session = [...this.sessions.values()].find(
-          (value) => value.initialHarnessLogin?.pending === pending
-        );
-        if (session) this.failHarnessLoginDeliveries(session);
         // A Login close keeps its live admission owner until the rejection's physical fence joins.
         if (pending.closeDeparture?.expectedReferenceId == null) clearOwner();
         if (pending.closeDeparture?.expectedReferenceId != null)

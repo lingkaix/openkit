@@ -626,7 +626,7 @@ Synchronization Review decisions close the borrowed business-owner handle after 
 
 Scheduler retry and cancellation preserve their earlier Core queue publication and governed Turn terminalization before the original separate Workspace Audit. The existing standalone Audit owner acknowledges FULL before public success. Original null actor, request/Thread/Turn lineage, cancelled outcome and publication-uncertain null Turn remain unchanged; the Audit adds no receipt, authority or automatic retry.
 
-Worker Codex Login delivery, refresh, replacement and automatic quarantine refuse before material access when the current owner cannot authorize their native stage. Authenticated completion and bounded observation keep their original live checks. Manual quarantine stays with the User owner.
+Worker Codex Login delivery, refresh, replacement and automatic quarantine refuse before material access when the current owner cannot authorize their native stage. Authenticated completion and bounded observation refuse without an admitted supply; none is admitted in Phase D. Manual quarantine stays with the User owner.
 
 Login replacement preparation reads the exact scheduled Turn's current Vault authority before considering reviewed Workspace runtime-token grants. It carries one grant, reference, material generation and preference observation through commit, Scheduler start, and first supply. The original predecessor close can advance the proposal's Thread revision only after its own Workspace write acknowledgement and exact Login read-back in the original database generation. An unrelated Thread change invalidates the proposal. Preparation alone cannot authorize material access.
 
