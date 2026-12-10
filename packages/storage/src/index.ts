@@ -1,4 +1,5 @@
 export * from './contract.js';
+export * from './files-port.js';
 export {
   appendTelemetrySegment,
   assertCanonicalDirectory,

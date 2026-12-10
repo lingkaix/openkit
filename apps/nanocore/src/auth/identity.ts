@@ -171,3 +171,5 @@ export async function ensureLocalUser(coreDb: CoreDb): Promise<string> {
   ensureUserLayout(coreDb.dataRoot, id);
   return id;
 }
+
+export * from './identity-port.js';

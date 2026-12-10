@@ -1288,3 +1288,4 @@ export function authorizedWorkspaceSet(
 
 /** The canonical User lifecycle predicate remains owned by User lifecycle. */
 export { isCanonicalUserActive } from './canonical-user-records.js';
+export * from './policy-port.js';
