@@ -2760,17 +2760,17 @@ describe('admitted NanoHost owner worker', () => {
       }
     );
 
-    const invalid = { code: 'invalid-request', commit: 'not-committed' };
+    const precondition = { code: 'precondition', commit: 'not-committed' };
     await expect(
       Reflect.apply(f.owner.harnessLifecycle, undefined, [
         { kind: 'sandbox.restore-admission', sandboxRuntimeId: 'sandbox-original' },
       ])
-    ).rejects.toMatchObject(invalid);
+    ).rejects.toMatchObject(precondition);
     await expect(
       Reflect.apply(f.owner.backendSession, undefined, [
         { kind: 'launching', attemptId: 'attempt-original' },
       ])
-    ).rejects.toMatchObject(invalid);
+    ).rejects.toMatchObject(precondition);
     await expect(
       Reflect.apply(f.owner.workerStorageBinding, undefined, [
         {
@@ -2780,7 +2780,7 @@ describe('admitted NanoHost owner worker', () => {
           schedulerRows: [],
         },
       ])
-    ).rejects.toMatchObject(invalid);
+    ).rejects.toMatchObject(precondition);
     await expect(
       Reflect.apply(f.owner.workerImage, undefined, [
         {
@@ -2788,8 +2788,7 @@ describe('admitted NanoHost owner worker', () => {
           value: { ...image.value, operation: 'image.acquire' },
         },
       ])
-    ).rejects.toMatchObject(invalid);
-    const precondition = { code: 'precondition', commit: 'not-committed' };
+    ).rejects.toMatchObject(precondition);
     await expect(f.owner.workerImage(image)).rejects.toMatchObject(precondition);
 
     const resume = await f.writer.pauseForDataRootBackup(f.database);
@@ -2889,7 +2888,7 @@ describe('admitted NanoHost owner worker', () => {
           toState: 'launching',
         },
       ])
-    ).rejects.toMatchObject(invalid);
+    ).rejects.toMatchObject(precondition);
     await expect(f.owner.backendSession(handoff)).rejects.toMatchObject(precondition);
     ensureWorkspaceLayout(f.root, workspaceId);
     workspace = openWorkspaceDb(f.root, workspaceId);

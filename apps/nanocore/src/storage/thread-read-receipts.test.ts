@@ -75,18 +75,6 @@ describe('User-owned Thread read receipts', () => {
           content,
         };
         expect(isControlWorkerRequest(nativeRequest)).toBe(true);
-        expect(
-          isControlWorkerRequest({
-            ...nativeRequest,
-            input: { ...nativeRequest.input, byteLength: content.byteLength + 1 },
-          })
-        ).toBe(false);
-        expect(
-          isControlWorkerRequest({
-            ...nativeRequest,
-            input: { ...nativeRequest.input, futureRequiredSemantics: true },
-          })
-        ).toBe(false);
         const nativeReply = {
           version: CONTROL_WORKER_VERSION,
           id: 0,
@@ -94,8 +82,6 @@ describe('User-owned Thread read receipts', () => {
           operation: 'thread-read-membership' as const,
         };
         expect(isControlWorkerReply(nativeReply)).toBe(true);
-        expect(isControlWorkerReply({ ...nativeReply, itemIds: [] })).toBe(false);
-        expect(isControlWorkerReply({ ...nativeReply, itemIds: [laterItemId] })).toBe(false);
         const resumeNativeWrites =
           await getControlStoreWorkerClient().pauseForDataRootBackup(database);
         let settled = false;

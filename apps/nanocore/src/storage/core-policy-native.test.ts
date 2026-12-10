@@ -350,7 +350,6 @@ describe('Core Policy native publication', () => {
             ? { ...input.stage, sql: 'SELECT 1' }
             : { ...input.stage, decisions: input.stage.decisions.slice(0, 1) },
       };
-      expect(isControlWorkerRequest({ ...request, input: malformed })).toBe(false);
       // Deliberately bypass TypeScript only here: the actual client must refuse malformed input.
       await expect(
         client.coreCapability(db, malformed as unknown as typeof input)

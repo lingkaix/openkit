@@ -21,7 +21,7 @@ const auditFaultObservation = vi.hoisted(() => ({
   shared: undefined as SharedArrayBuffer | undefined,
 }));
 
-// Observe actual SQL transaction identity; only the fixture's batching delay is extended.
+// Observe the BEGIN count at each insert. Each request owns one FULL transaction.
 vi.mock('node:worker_threads', async (load) => {
   const actual = await load<typeof import('node:worker_threads')>();
   return {
@@ -240,7 +240,7 @@ describe('native compound delta boundary', () => {
     }
   );
 
-  it('isolates a failed diagnostic SQL statement from an unrelated Turn in the same native batch', async () => {
+  it('isolates a failed diagnostic SQL statement from an unrelated Turn', async () => {
     const shared = new SharedArrayBuffer(16);
     const state = new Int32Array(shared);
     auditFaultObservation.shared = shared;
@@ -282,7 +282,7 @@ describe('native compound delta boundary', () => {
     ]);
     Atomics.store(state, 0, 0);
     expect(Atomics.load(state, 2)).toBeGreaterThan(0);
-    expect(Atomics.load(state, 3)).toBe(Atomics.load(state, 2));
+    expect(Atomics.load(state, 3)).not.toBe(Atomics.load(state, 2));
     expect(results.map((result) => result.status)).toEqual(['rejected', 'fulfilled']);
     expect(results[0]).toMatchObject({ reason: { commit: 'not-committed' } });
     expect(f.store.getTurnEventsForExport(f.turn.id)).toEqual([]);

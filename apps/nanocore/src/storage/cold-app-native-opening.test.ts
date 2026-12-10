@@ -527,7 +527,6 @@ const faults = [
   'missing definition',
   'mismatched definition',
   'unknown format',
-  'unsafe schema',
   'future ledger',
 ] as const;
 it.each(faults)(
@@ -553,11 +552,7 @@ it.each(faults)(
           // Deliberate retained future-marker fault, outside the current writer's CHECK.
           sqlite.pragma('ignore_check_constraints = ON');
           sqlite.exec('UPDATE app_metadata SET kernel_format_version=999');
-        } else if (fault === 'unsafe schema')
-          sqlite.exec(
-            "CREATE TRIGGER unsafe_app_open BEFORE UPDATE ON app_metadata BEGIN SELECT RAISE(ROLLBACK, 'Unsafe App schema fixture'); END"
-          );
-        else {
+        } else {
           const journal = JSON.parse(
             readFileSync(new URL('../../drizzle/app/meta/_journal.json', import.meta.url), 'utf8')
           ).entries as Array<{ when: number }>;

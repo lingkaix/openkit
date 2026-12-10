@@ -3614,9 +3614,8 @@ describe('User Login reference creation authority fences', () => {
         expect(outcome.error).toMatchObject({ commit: 'not-committed' });
         expect(getVaultReference(f.db, nextReferenceId)).toBeNull();
         expect(getVaultReference(f.db, f.login.referenceId)).toEqual(f.login);
-        // The request rolls back its savepoint; the enclosing FULL batch still commits.
-        expect(Atomics.load(f.gate, 4)).toBe(2);
-        expect(f.commits()).toBe(beforeCommits + 1);
+        // The refusal rolls back that request's FULL transaction and does not commit.
+        expect(f.commits()).toBe(beforeCommits);
         expect(f.submissions() - beforeSubmissions).toBe(1);
       } finally {
         releaseNative(f.gate);
@@ -3665,9 +3664,8 @@ describe('User Login reference creation authority fences', () => {
     expect(getVaultReference(f.db, foreignReferenceId)).toBeNull();
     expect(getVaultReference(f.db, control.referenceId)).toEqual(control);
     expect(getVaultReference(f.db, f.login.referenceId)).toEqual(f.login);
-    // The request rolls back its savepoint; the enclosing FULL batch still commits.
-    expect(Atomics.load(f.gate, 4)).toBe(2);
-    expect(f.commits()).toBe(beforeCommits + 1);
+    // The refusal rolls back that request's FULL transaction and does not commit.
+    expect(f.commits()).toBe(beforeCommits);
     expect(f.submissions() - beforeSubmissions).toBe(1);
   });
 });
@@ -4131,10 +4129,8 @@ describe('User Login native receipt proof', () => {
       expect(target.input.record).not.toHaveProperty('loginBinding');
       expect(target.input.record).toMatchObject(attemptedReceipt);
       expect(f.submissions() - beforeSubmissions).toBe(1);
-      // A native savepoint refusal still settles under its covering FULL batch;
-      // a parser, Main setup or missing actor-linkage failure does not qualify.
-      expect(Atomics.load(f.gate, 4)).toBe(2);
-      expect(f.commits()).toBe(beforeCommits + 1);
+      // The native refusal rolls back that request's FULL transaction and does not commit.
+      expect(f.commits()).toBe(beforeCommits);
       // Keep the persisted-state observations visible under the parent's permissive
       // guard fault: actual accepted receipt publication must make this same test fail.
       expect.soft(getVaultInjectionReceipt(f.db, attemptedReceipt.receiptId)).toBeNull();

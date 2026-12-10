@@ -878,9 +878,8 @@ describe('NanoHost native credential ownership', () => {
       expect(tokens(f)).toEqual(before.tokens);
       expect(identities(f)).toEqual(before.identities);
       expect(audits(f)).toBe(before.audits);
-      // The command savepoint rolls back; its containing failure batch still commits FULL.
-      expect(f.commits()).toBe(before.commits + 1);
-      expect(Atomics.load(f.gate, 5)).toBe(2);
+      // The SQL fault rolls back that request's FULL transaction and does not commit.
+      expect(f.commits()).toBe(before.commits);
       expect(slotPresent(f, 'A')).toBe(kind !== 'enroll');
       expect(slotPresent(f, 'B')).toBe(kind === 'abort' || kind === 'decommission');
     }
