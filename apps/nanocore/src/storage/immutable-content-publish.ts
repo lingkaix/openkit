@@ -5,9 +5,7 @@ import { dirname, join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { ContentReferenceSchema } from '@openkit/protocol';
 import {
-  bindFilesPort,
   ensureCanonicalDirectoryAsync,
-  type FilesPort,
   STORAGE_LIMITS,
   type StorageAccess,
   type StorageContent,
@@ -191,12 +189,4 @@ export async function verifyImmutableWinner(
   } finally {
     await file.close();
   }
-}
-
-/** Binds NanoCore's `publishImmutableContent` directly to P02 `FilesPort`. */
-export function bindCoreFilesPort(storage: StorageService): FilesPort {
-  return bindFilesPort({
-    storage,
-    publishImmutableContent,
-  });
 }

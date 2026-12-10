@@ -162,6 +162,7 @@ import {
   assertCurrentMcpVaultAuthority,
   assertCurrentSharedMcpBinding,
   completeMcpVaultInjections,
+  type GatewayPort,
   mcpDeniedError,
   type PendingMcpVaultInjection,
   resolveWorkerMcpCredentials,
@@ -1315,7 +1316,7 @@ export function registerWorkerMcpRoutes(input: RegisterWorkerMcpRoutesInput): vo
                 environmentPackage.scope.workspaceId
               );
               requireWorkerCapabilityAdmission(activeWorkspaceDb, environmentPackage);
-              return await callWorkerMcpTool({
+              return await governedGateway.callTool({
                 interception,
                 arguments: request.params.arguments ?? {},
                 environmentPackage,
@@ -2381,6 +2382,11 @@ async function callWorkerMcpTool(input: WorkerMcpToolCallInput) {
 }
 
 /** Separately admits discovery only when first-use human review has no exact Turn schema. */
+const governedGateway: GatewayPort<
+  WorkerMcpToolCallInput,
+  Awaited<ReturnType<typeof callWorkerMcpTool>>
+> = { callTool: callWorkerMcpTool };
+
 async function currentMcpEscalationSnapshot(input: WorkerMcpToolCallInput) {
   const current = readTurnMcpToolSchemaSnapshot(input);
   if (current) return current;

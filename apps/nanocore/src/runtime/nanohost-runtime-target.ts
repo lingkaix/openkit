@@ -87,6 +87,11 @@ export async function recordNanoHostRuntimeTargetConnectionClose(
   }))!;
 }
 
+/** P07: exact readiness close, not an eligibility or physical absence proof. */
+export type HostsPort = (
+  input: Parameters<typeof recordNanoHostRuntimeTargetConnectionClose>[1]
+) => ReturnType<typeof recordNanoHostRuntimeTargetConnectionClose>;
+
 /** Selects and fences the sole current target inside one native deciding section. */
 export async function fenceNanoHostRuntimeTargetAfterRestart(db: CoreDb, observedAt: string) {
   return await publishRuntimeTarget(db, { kind: 'restart', observedAt });

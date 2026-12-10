@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import type { TimelineItem, TimelineRunEntry } from '@openkit/app-api-schemas';
 import { THREAD_TIMELINE_PLACEMENT } from '@openkit/app-api-schemas';
-import { canonicalJsonText, type Item } from '@openkit/protocol';
+import { contractsPort, type Item } from '@openkit/protocol';
 import type { WorkerObservationFact } from '@openkit/worker-protocol';
 import { boundedJsonText } from './bounded-read-text.js';
 import type { WorkspaceDb } from './storage/db.js';
@@ -26,7 +26,7 @@ export function timelineArgumentDigest(item: Item): string | null {
         : null;
   if (!input) return null;
   try {
-    return `sha256:${createHash('sha256').update(canonicalJsonText(input)).digest('hex')}`;
+    return `sha256:${createHash('sha256').update(contractsPort.canonicalize(input)).digest('hex')}`;
   } catch {
     // Retained strings can be valid JSON but not canonical Unicode; no identity is safer than a collision.
     return null;

@@ -1,5 +1,8 @@
 /** Composes original native credential tuples with separately owned file/process/readiness effects. */
-import { recordNanoHostRuntimeTargetConnectionClose } from '../hosts/index.js';
+import {
+  type HostsPort,
+  recordNanoHostRuntimeTargetConnectionClose,
+} from '../runtime/nanohost-runtime-target.js';
 import type { CoreDb } from '../storage/db.js';
 import { requireNanoHostObservation } from '../storage/nanohost-observation.js';
 import {
@@ -114,7 +117,11 @@ export async function fenceNanoHostTransportAuthority(
     });
     if (outcome.state !== 'ready') throw new Error('NanoHost transport storage is unavailable.');
   } else {
-    await recordNanoHostRuntimeTargetConnectionClose(storage, close);
+    const recordClose: HostsPort = recordNanoHostRuntimeTargetConnectionClose.bind(
+      undefined,
+      storage
+    );
+    await recordClose(close);
   }
 }
 

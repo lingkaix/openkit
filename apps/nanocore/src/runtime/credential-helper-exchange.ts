@@ -21,6 +21,7 @@ import {
   performCredentialHelperUse,
 } from '../vault/credential-helper-use.js';
 import { createVaultOperationImplementations } from '../vault/vault-operation-implementations.js';
+import type { VaultPort } from '../vault/vault-port.js';
 import { requireAgentEnvironmentPackageSnapshot } from './aep-snapshot-ledger.js';
 import { type WorkerControlGateway, WorkerControlGatewayError } from './worker-control-gateway.js';
 import { assertCurrentWorkerCredentialAuthority } from './worker-credential-authority.js';
@@ -222,8 +223,11 @@ export function createCredentialHelperHandler(input: {
         }),
         operations
       );
-      const receipt = await invoke(
-        'vault.binding-deliver',
+      const protectedVault: VaultPort<Extract<Parameters<typeof invoke>[2], { kind: 'worker' }>> = {
+        useProtectedCredential: (value, authority) =>
+          invoke('vault.binding-deliver', value, authority),
+      };
+      const receipt = await protectedVault.useProtectedCredential(
         {
           workspaceId: original.scope.workspaceId!,
           bindingThreadId: original.scope.threadId,

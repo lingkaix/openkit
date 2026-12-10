@@ -1129,10 +1129,7 @@ export async function ensureTreeDirectory(path: string): Promise<void> {
   await syncTreeDirectory(dirname(path));
 }
 
-/** @internal Creates a unique private tree under an already-admitted parent. */
-export async function createPrivateTree(parent: string, prefix: string): Promise<string> {
-  return mkdtemp(join(parent, prefix));
-}
+export { createPrivateTree, removePrivateTree } from './private-tree.js';
 
 /** @internal Creates private member directories; path admission remains with the caller. */
 export async function makePrivateTreeDirectory(path: string): Promise<void> {
@@ -1160,11 +1157,6 @@ export async function replaceExistingFileText(path: string, text: string): Promi
 /** @internal Moves a complete caller-owned tree; its publication owner orders directory syncs. */
 export async function movePrivateTree(source: string, destination: string): Promise<void> {
   await rename(source, destination);
-}
-
-/** @internal Removes only a caller-selected disposable tree, propagating cleanup failure. */
-export async function removePrivateTree(path: string): Promise<void> {
-  await rm(path, { recursive: true, force: true });
 }
 
 /**

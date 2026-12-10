@@ -1288,4 +1288,15 @@ export function authorizedWorkspaceSet(
 
 /** The canonical User lifecycle predicate remains owned by User lifecycle. */
 export { isCanonicalUserActive } from './canonical-user-records.js';
-export * from './policy-port.js';
+/** Captures current authority; callers supply their real admitted context. */
+export function bindPolicyPort(
+  store: Parameters<typeof requireThreadAudience>[0],
+  coreDb: Parameters<typeof requireThreadAudience>[1]
+): import('./policy-port.js').PolicyPort {
+  return {
+    authorizeWorkspace: authorizeWorkspace.bind(undefined, coreDb),
+    checkThreadAudience: requireThreadAudience.bind(undefined, store, coreDb),
+  };
+}
+
+export type { PolicyPort } from './policy-port.js';

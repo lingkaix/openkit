@@ -1,9 +1,10 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { lstat, mkdir, open, realpath, unlink } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
-import { ContentReferenceSchema } from '@openkit/protocol';
+import { ContentReferenceSchema, settle } from '@openkit/protocol';
 import {
   ensureCanonicalDirectoryAsync,
+  type FilesPort,
   LocalStorage,
   STORAGE_LIMITS,
   type StorageAccess,
@@ -128,7 +129,16 @@ export async function publishImmutableProductJson(
     owner,
     stagingRoot,
     Buffer.from(JSON.stringify(value)),
-    publishImmutableContent
+    async (handoff) => {
+      const files: FilesPort = {
+        publishImmutable: (stage) =>
+          settle(() => publishImmutableContent({ ...handoff, stage }), null),
+      };
+      const outcome = await files.publishImmutable(handoff.stage);
+      if (outcome.status === 'committed') return outcome.value;
+      // Private bootstrap publication has no durable receipt. The caller owns its staging cleanup.
+      throw new Error('Private bootstrap content publication did not acknowledge durable bytes.');
+    }
   );
 }
 

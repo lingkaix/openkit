@@ -155,4 +155,5 @@ async function invokeDefinedOperation(
   return validated.data;
 }
 
-export * from './entry-port.js';
+/** P20: the native public invoker; it admits each operation in the real entry context. */
+export type EntryPort = OperationInvoker;

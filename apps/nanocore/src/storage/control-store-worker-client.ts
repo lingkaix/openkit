@@ -1274,6 +1274,14 @@ export function getControlStoreWorkerClient(): ControlStoreWorkerClient {
   return singleton;
 }
 
+/** P03: one named D2 FULL command bound to the canonical Core file, with no handle or arbitrary SQL. */
+export interface DatabasePort {
+  verifyAccessToken(
+    input: ControlAccessTokenVerification,
+    runBound: boolean
+  ): Promise<ControlAccessTokenVerificationResult>;
+}
+
 /** Synchronous primitives may borrow offline roots, but never bypass a live native App owner. */
 export function assertExistingAppReadReady(
   dataRoot: string,

@@ -69,6 +69,7 @@ import type {
   WorkerShimKeyedWork,
   WorkerShimObservation,
   WorkerShimOperationKey,
+  WorkerShimPort,
   WorkerShimReceipt,
   WorkerShimSession,
   WorkerShimStart,
@@ -1269,7 +1270,7 @@ function sameShimWork(
 }
 
 /** Supervises the Workers of one incarnation using owner-resolved start material. */
-export class WorkerShim {
+export class WorkerShim implements WorkerShimPort {
   private readonly workers = new Map<string, WorkerLifetime | null>();
   private readonly occupiedSlots = new Set<string>();
   private readonly operations = new Map<string, ShimOperation>();

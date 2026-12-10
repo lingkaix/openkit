@@ -307,4 +307,4 @@ class ControlStore {
   }
 }
 
-export type { DatabasePort } from './database-port.js';
+export type { DatabasePort } from './control-store-worker-client.js';

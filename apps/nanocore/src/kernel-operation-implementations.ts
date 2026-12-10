@@ -3,8 +3,8 @@ import { responsibleUserIdForActor } from '@openkit/protocol';
 import {
   assertKernelMutationRequestSize,
   boundedKernelResponse,
-  createRecord,
   getLightAppForRead,
+  lightAppsPort,
 } from './generative-kernel/commands.js';
 import { KernelCommandError } from './generative-kernel/errors.js';
 import { resolveLightAppMeaning } from './generative-kernel/meaning.js';
@@ -69,7 +69,7 @@ export function createKernelOperationImplementations(
       try {
         assertKernelMutationRequestSize(input);
         const actor = context.actorRef;
-        return await createRecord(
+        return await lightAppsPort.createRecord(
           {
             store: dependencies.store!,
             inflightCommands: dependencies.inflightCommands!,

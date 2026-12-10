@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { join, resolve } from 'node:path';
 import type { Actor } from '../auth/identity.js';
 import type { CoreDb, UserDb } from '../storage/db.js';
+import type { KnowledgePort } from './index.js';
 import {
   appendMemorySuppression,
   assertMemoryPagesNotSuppressed,
@@ -173,15 +174,15 @@ async function changeMemoryPage(input: MemoryWriter, change: MemoryPageChange, e
   if (!memoryPageFacts(path, request.content)) throw new NotebookError('invalid_request');
   if (base !== undefined) admitUserMemorySources(input, { [path]: base });
   admitUserMemorySources(input, { [path]: request.content });
-  return publishScopedNotebook(
-    { ...input, target: { kind: 'user' } },
-    {
-      requestId: request.requestId,
-      baseRevision: request.baseRevision,
-      changes: [{ path, content: request.content }],
-      summary: request.summary,
-    }
-  );
+  const knowledge: KnowledgePort = {
+    publishNotebook: publishScopedNotebook.bind(undefined, { ...input, target: { kind: 'user' } }),
+  };
+  return knowledge.publishNotebook({
+    requestId: request.requestId,
+    baseRevision: request.baseRevision,
+    changes: [{ path, content: request.content }],
+    summary: request.summary,
+  });
 }
 
 /** Explicit save requires a new identity at its fixed base; a forgotten identity remains reserved. */

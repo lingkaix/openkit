@@ -39,7 +39,11 @@ import {
 import { projectAgentCatalogEntries } from './agents/catalog-projection.js';
 import type { AgentManifest } from './agents/manifest.js';
 import { computeReadiness, isAgentLaunchable } from './agents/readiness.js';
-import { type AgentSetupResolverDependencies, resolveAgentSetup } from './agents/setup-resolver.js';
+import {
+  type AgentSetupResolverDependencies,
+  resolveAgentSetup,
+  supplyPort,
+} from './agents/setup-resolver.js';
 import { asApiError, asOperationError } from './api-errors.js';
 import {
   type AppUpdateHostTransport,
@@ -48,10 +52,15 @@ import {
 import { registerArtifactFileRoutes } from './artifact-file-routes.js';
 import { prepareWorkspaceAuditEvent } from './audit-events.js';
 import { resolveSessionDeploymentAdminTokenId } from './auth/access-token-store.js';
+import { verifyOpenKitAccessTokenRecord } from './auth/access-token-verification.js';
 import { auditAuthenticationFromActor } from './auth/audit-attribution.js';
 import { isCanonicalUserActive } from './auth/canonical-user-records.js';
-import { type Actor, getLocalUserId, isDeploymentAdminActor } from './auth/identity.js';
-import { bindIdentityPort } from './auth/identity-port-binding.js';
+import {
+  type Actor,
+  getLocalUserId,
+  type IdentityPort,
+  isDeploymentAdminActor,
+} from './auth/identity.js';
 import { isLoopbackHost } from './auth/loopback-host.js';
 // Actor type used by mode worker turn request credential threading
 import {
@@ -540,7 +549,7 @@ function workerCoordinatorCandidates(
     })
     .map((manifest) => {
       const readiness = computeReadiness(manifest);
-      const resolved = resolveAgentSetup(manifest, setupDependencies);
+      const resolved = supplyPort.resolveAgentSetup(manifest, setupDependencies);
       const launchable = isAgentLaunchable(readiness) && resolved.setup !== null;
       const reasons = [
         ...readiness.reasons,
@@ -1222,7 +1231,9 @@ export function createApp(options: CreateAppOptions = {}): Hono<{ Variables: Aut
           fallback: providerCredentialResolverFallback,
         })
       : providerCredentialResolverFallback;
-  const identity = options.coreDb ? bindIdentityPort(options.coreDb) : null;
+  const identity: IdentityPort | null = options.coreDb
+    ? { verifyBearerToken: verifyOpenKitAccessTokenRecord.bind(undefined, options.coreDb) }
+    : null;
   const accessTokenVerifier = identity
     ? async (secret: string, request: Request) => {
         const pathname = new URL(request.url).pathname;

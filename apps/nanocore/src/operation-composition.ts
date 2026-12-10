@@ -58,7 +58,7 @@ import type {
 import {
   createInternalOperationEngine,
   createOperationEngine,
-  type OperationInvoker,
+  type EntryPort,
 } from './operation-invocation.js';
 import { createPendingRequestOperationImplementations } from './pending-request-operations.js';
 import {
@@ -405,7 +405,7 @@ export function createOperationImplementations(dependencies: OperationInvocation
 /** Composes at the caller's existing store lifetime; request status, cancellation and delivery travel only in entry context. */
 export function createOperationInvocation(
   dependencies: OperationInvocationDependencies
-): OperationInvoker {
+): EntryPort {
   return createOperationEngine(createOperationImplementations(dependencies), dependencies);
 }
 

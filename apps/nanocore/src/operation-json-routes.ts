@@ -20,10 +20,10 @@ import {
 import {
   authorizedWorkspaceSet,
   authorizeWorkspace,
+  bindPolicyPort,
   DeploymentAdminRequiredError,
   isCanonicalUserOperationAuthorized,
   requireCurrentDeploymentAdmin,
-  requireThreadAudience,
   unusablePresentedCredentialError,
 } from './auth/operation-authorizer.js';
 import { assertScopeAdmitted } from './bootstrap/readiness.js';
@@ -471,7 +471,8 @@ async function authorizeWorkspaceOperation(
   if (!workspaceId) {
     return workspaceAccessDenied();
   }
-  const authorized = authorizeWorkspace(input.coreDb, actor, workspaceId, route.access);
+  const policy = bindPolicyPort(input.store, input.coreDb);
+  const authorized = policy.authorizeWorkspace(actor, workspaceId, route.access);
   if (
     !authorized ||
     (route.access.resolver === 'actor-quick-chat-workspace' && !authorized.isOwner)
@@ -486,9 +487,7 @@ async function authorizeWorkspaceOperation(
   const threadId = nonempty(context.req.param('threadId'));
   if (threadId === null) return null;
   try {
-    requireThreadAudience(
-      input.store,
-      input.coreDb,
+    policy.checkThreadAudience(
       { kind: 'public', actor, signal: context.req.raw.signal },
       authorized.workspaceId,
       threadId,

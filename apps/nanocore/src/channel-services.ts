@@ -9,6 +9,7 @@ import { currentWorkspaceAuthority } from './auth/operation-authorizer.js';
 import { isThreadIdVisible } from './auth/thread-visibility.js';
 import type { DiscordPendingView } from './channels/discord-interaction.js';
 import {
+  type ChannelsPort,
   type CommunicationDiscordChannelOptions,
   openCommunicationDiscordChannel,
 } from './channels/discord-owner.js';
@@ -314,7 +315,7 @@ export function createCommunicationChannelServices(
       })
     : null;
   if (result?.state === 'unavailable') return result;
-  const discord = result?.value ?? null;
+  const discord: ChannelsPort | null = result?.value ?? null;
 
   function binding(actor: Actor) {
     if (!ordinaryActor(actor.userId)) return null;

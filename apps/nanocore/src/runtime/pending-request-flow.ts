@@ -20,7 +20,6 @@ import {
   holdBootWorkspaceFailure,
   withinBootWorkspaceBoundary,
 } from '../bootstrap/boot-workspace-walk.js';
-import type { HistoryPort } from '../history/index.js';
 import type { FsStore } from '../lib/store.js';
 
 import { StoreRecordNotFoundError } from '../lib/store-errors.js';
@@ -1801,6 +1800,12 @@ async function closeoutUnavailableRequests(
   await publishPendingCloseout(store, workspaceId, threadId, inputs, publication);
   return true;
 }
+
+/** P06: an ordered Pending decision through the existing FULL Workspace writer. */
+export type HistoryPort = Pick<
+  FsStore,
+  'withPendingPlanBodies' | 'pendingServiceTurnGroups' | 'publishPendingPlan'
+>;
 
 /**
  * Posts one closeout as one grouped Pending decision: every Item, the one completion, the Pending
