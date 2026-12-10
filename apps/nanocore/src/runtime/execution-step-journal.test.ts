@@ -50,7 +50,6 @@ import {
   ControlCoreNanoHostFinalInputSchema,
   ControlNanoHostFirstSubmissionInputSchema,
   ControlNanoHostMaterializationPreparationInputSchema,
-  ControlNanoHostOrphanRetirementInputSchema,
   ControlNanoHostTerminalReleaseInputSchema,
 } from '../storage/core-journal-codecs.js';
 import {
@@ -59,10 +58,8 @@ import {
   applyControlCoreImageResult,
   captureSecurityCanaryAuditObservation,
   closeNanoHostFailedStartInDb,
-  commitCoreNanoHostOrphanAuditInDb,
   hasCoreWorkerFinalIntake,
   inspectAcceptedNanoHostFinalInDb,
-  inspectCoreNanoHostOrphanAudit,
   inspectCoreNanoHostTerminalRelease,
   type NanoHostRecoveryReleaseInput,
   nanoHostTerminalReleaseWorkspaceStep,
@@ -3269,7 +3266,7 @@ describe('persisted execution journal contracts', () => {
     expect(requireSchedulerExecutionAttempt(f.db, successor.attemptId).phase).toBe('open');
   });
 
-  it('holds orphan retirement on a failed Audit and inspects the exact first receipt and clock', () => {
+  it('keeps the scheduler scope held after a fenced logical close', () => {
     const { f, attempt, proposal: draft, reserve } = schedulerGrantFixture();
     const agentSessionId = testEntityId('as', 'orphan-audit');
     const inputRef = 'original-orphan-package';
@@ -3309,70 +3306,7 @@ describe('persisted execution journal contracts', () => {
         routesRevoked: true,
       },
     });
-    const input = ControlNanoHostOrphanRetirementInputSchema.parse({
-      attemptId: attempt.attemptId,
-      inputRef,
-      bindingRef,
-      backendSessionId: 'original-orphan-backend',
-      target: {
-        targetId: 'original-orphan-target',
-        identityId: 'original-orphan-identity',
-        deploymentId: 'fixture-deployment',
-        physicalEpoch: 'hepoch_019af584-0001-7abc-8123-456789abcdef',
-        connectionGeneration: 1,
-      },
-      observationHash: `sha256:${'d'.repeat(64)}`,
-      physicalCleanedAt: '2026-11-20T08:00:01.000Z',
-      observedAt: '2026-11-20T08:00:02.000Z',
-    });
-    const verify = vi.fn(() => false);
-    const decide = (command = input) =>
-      f.db.sqlite
-        .transaction(() => commitCoreNanoHostOrphanAuditInDb(f.db, command, verify))
-        .immediate();
-    const readAudit = () =>
-      listServerAuditEvents(f.db).filter(
-        (event) => event.action === 'scheduler.orphan-backend-retired'
-      );
-    expect(() => decide()).toThrow('Orphan Audit has no exact physical and Workspace proof.');
-    expect(readAudit()).toEqual([]);
-    verify.mockReturnValue(true);
-    f.db.sqlite.exec(`CREATE TRIGGER reject_orphan_audit BEFORE INSERT ON audit_events
-      WHEN NEW.action = 'scheduler.orphan-backend-retired'
-      BEGIN SELECT RAISE(ABORT, 'orphan retirement Audit fault'); END`);
-    expect(() => decide()).toThrow('orphan retirement Audit fault');
-    expect(readAudit()).toEqual([]);
-    const { observedAt: _observedAt, ...cleanup } = input;
-    expect(inspectCoreNanoHostOrphanAudit(f.db, cleanup)).toBeNull();
     expect(kernelSchedulerScopeIsHeld(f.db, [scope])).toBe(true);
-    f.db.sqlite.exec('DROP TRIGGER reject_orphan_audit');
-    const applied = decide();
-    expect(applied).toMatchObject({ state: 'applied', receipt: { acceptedAt: input.observedAt } });
-    expect(readAudit()).toEqual([
-      expect.objectContaining({
-        id: applied.receipt.auditEventId,
-        requestId: applied.receipt.requestId,
-        workspaceId: attempt.workspaceId,
-        agentSessionId,
-      }),
-    ]);
-    f.reopen();
-    expect(inspectCoreNanoHostOrphanAudit(f.db, cleanup)).toEqual(applied.receipt);
-    verify.mockClear();
-    verify.mockReturnValue(false);
-    expect(decide({ ...input, observedAt: '2026-11-20T08:00:03.000Z' })).toEqual({
-      state: 'inspect-original',
-      receipt: applied.receipt,
-    });
-    expect(verify).not.toHaveBeenCalled();
-    expect(() => decide({ ...input, observationHash: `sha256:${'e'.repeat(64)}` })).toThrow(
-      'Orphan Audit conflicts with the original cleanup.'
-    );
-    expect(() =>
-      decide({ ...input, target: { ...input.target, connectionGeneration: 2 } })
-    ).toThrow('Orphan Audit conflicts with the original cleanup.');
-    expect(kernelSchedulerScopeIsHeld(f.db, [scope])).toBe(true);
-    expect(readAudit()).toHaveLength(1);
   });
 
   it('decides the original operation and retained grant atomically and inspects lost acknowledgement', () => {

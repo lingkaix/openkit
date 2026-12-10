@@ -193,7 +193,7 @@ Use `command-request-records.ts` and the [cross-owner command contract](legacy:d
 
 ## Boundaries
 
-- A failed read-only Boot restore can mark an exact open NanoHost lease as needing evidence. The Native writer checks the original Core grant and the launching session's completed handoff. This hold blocks heartbeat adoption and keeps the Core exclusion and first reconnect deadline.
+- Restart interrupts and holds unfinished NanoHost work. Only live closeout can post recovery classification. Legacy recovery-state fields remain readable and do not grant heartbeat or restart adoption authority.
 
 - A boot-restored recovery exclusion can be rejoined only by its exact, freshly checked Core admission. The existing mutation gate keeps ordinary publishers excluded throughout that transient owner lifetime; release invalidates native bindings and retains the prior quarantine. Scoped Store/config validation and recovery-only readiness settlement remain required before live target activation. The same exact-owner activation now validates the preserved predecessor after selected restore abandonment; retired candidate bytes remain outside serving authority, and the finished-target digest predicate stays unchanged. Partial live target abandonment first proves the exact canonical and candidate native writers closed, then rechecks current authority, freeze and original Core ownership before terminal closure or byte retirement; an unavailable close keeps the original prepared state and bytes.
 

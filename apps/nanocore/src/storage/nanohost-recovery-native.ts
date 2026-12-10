@@ -61,7 +61,6 @@ import {
   assertControlProductWriter,
   ControlProductPreconditionError,
 } from './control-store-product-records.js';
-import type { ControlNanoHostOrphanRetirementInput } from './core-journal-codecs.js';
 import type { CoreDb, WorkspaceDb } from './db.js';
 import { ServerOwnerAdmissionError } from './migrate.js';
 import {
@@ -1035,8 +1034,6 @@ export type NanoHostRecoveryMutation = {
   readonly expectedRecovery: NanoHostWorkerRecoveryState;
   readonly observedAt: string;
 } & (
-  | { readonly kind: 'arm-reconnect'; readonly classifiedAt: string }
-  | { readonly kind: 'needs-evidence'; readonly failedReadOnlyRestore?: true | undefined }
   | {
       readonly kind: 'transition';
       readonly toState: 'cleanup-pending' | 'cleanup-failed' | 'physical-cleaned';
@@ -1052,7 +1049,6 @@ export type NanoHostRecoveryMutation = {
         | undefined;
     }
   | { readonly kind: 'finish-cleanup' }
-  | { readonly kind: 'retire-orphan' }
   | { readonly kind: 'workspace-handoff' }
 );
 
@@ -1350,91 +1346,6 @@ export type NanoHostPhysicalCleanupReceipt = NonNullable<
   ReturnType<typeof readNanoHostPhysicalCleanupReceipt>
 >;
 
-/** The original Core attempt coordinates and Native occurrence consumed by the orphan Audit. */
-export function readNanoHostOrphanCleanup(
-  sqlite: Database.Database,
-  input: Pick<NanoHostRecoveryMutation, 'lease' | 'expectedSession' | 'expectedRecovery'>,
-  observationHash: string,
-  verifyOriginalPlacement: (session: WorkerBackendSessionRecord) => boolean
-): Omit<ControlNanoHostOrphanRetirementInput, 'observedAt'> | null {
-  const { lease, expectedSession, expectedRecovery } = input;
-  const { session, proof, attempt } = readNanoHostRecoveryLease(sqlite, lease);
-  const target = getNanoHostRuntimeTarget({ sqlite }, session.runtimeTargetId);
-  if (
-    attempt.phase !== 'closed' ||
-    session.state !== 'physical-cleaned' ||
-    session.workspaceHandoffState !== 'complete' ||
-    !isDeepStrictEqual(session, expectedSession) ||
-    !isDeepStrictEqual(proof, expectedRecovery) ||
-    !target
-  )
-    return null;
-  const receipt = readNanoHostPhysicalCleanupReceipt(
-    sqlite,
-    lease,
-    target,
-    verifyOriginalPlacement
-  );
-  if (!receipt) return null;
-  return {
-    attemptId: attempt.attemptId,
-    inputRef: session.packageSnapshotId,
-    bindingRef: session.sandboxBindingRef,
-    backendSessionId: session.backendSessionId,
-    target: {
-      targetId: target.targetId,
-      identityId: target.identityId,
-      deploymentId: target.deploymentId,
-      connectionGeneration: receipt.cleanup.connectionGeneration,
-      physicalEpoch: receipt.cleanup.physicalEpoch,
-    },
-    observationHash,
-    physicalCleanedAt: receipt.observedAt,
-  };
-}
-
-/** The original Core Audit acknowledgement authorizes the dependent Native CAS. */
-export interface NanoHostOrphanAuditAcknowledgement {
-  readonly auditEventId: string;
-  readonly requestId: string;
-  readonly acceptedAt: string;
-}
-
-/** Revalidates the original Audit and physical tuple inside the Native writer's deciding hold. */
-export function applyNanoHostAuditedOrphanRetirement(
-  sqlite: Database.Database,
-  input: Extract<NanoHostRecoveryMutation, { kind: 'retire-orphan' }>,
-  expected: NanoHostOrphanAuditAcknowledgement,
-  observationHash: string,
-  verifyOriginalPlacement: (session: WorkerBackendSessionRecord) => boolean,
-  inspectAudit: (
-    cleanup: NonNullable<ReturnType<typeof readNanoHostOrphanCleanup>>
-  ) => NanoHostOrphanAuditAcknowledgement | null
-): WorkerBackendSessionRecord {
-  assertControlProductWriter(sqlite);
-  const cleanup = readNanoHostOrphanCleanup(
-    sqlite,
-    input,
-    observationHash,
-    verifyOriginalPlacement
-  );
-  if (
-    !cleanup ||
-    input.observedAt !== expected.acceptedAt ||
-    !isDeepStrictEqual(inspectAudit(cleanup), expected)
-  )
-    throw new Error('NanoHost retirement has no matching original orphan Audit acknowledgement.');
-  return transitionWorkerBackendSessionState(
-    { sqlite },
-    {
-      attemptId: input.lease.grant.attemptId,
-      fromState: 'physical-cleaned',
-      toState: 'cleaned',
-      now: () => nanoHostRecoveryClockSchema.parse(input.observedAt),
-    }
-  );
-}
-
 /** Proves the original Integration is drained and the exact historical route grant is revoked. */
 export function verifyNanoHostTerminalDrainAndRevocation(
   sqlite: Database.Database,
@@ -1575,8 +1486,6 @@ export function applyNanoHostRecoveryMutation(
     throw new Error('NanoHost recovery ownership changed.');
   const owner = { sqlite };
   const key = { attemptId: session.attemptId, now: () => observedAt };
-  if (input.kind === 'retire-orphan')
-    throw new Error('NanoHost orphan retirement requires the original Core Audit decision.');
   if (input.kind === 'finish-cleanup') {
     if (attempt.phase !== 'closing' || session.state !== 'physical-cleaned')
       throw new Error('NanoHost recovery has no completed physical cleanup.');
@@ -1802,43 +1711,7 @@ export function applyNanoHostRecoveryMutation(
       throw new Error('NanoHost recovery handoff has no physical result.');
     return markWorkerBackendWorkspaceHandoffComplete(owner, key);
   }
-  if (input.kind === 'needs-evidence') {
-    // Boot can fence reconnect while Core still owns the open attempt and its exclusion.
-    const expectedPhase = input.failedReadOnlyRestore ? 'open' : 'closing';
-    if (
-      attempt.phase !== expectedPhase ||
-      (input.failedReadOnlyRestore &&
-        (session.state !== 'launching' || session.workspaceHandoffState !== 'complete'))
-    )
-      throw new Error('NanoHost evidence hold does not match the observed attempt.');
-    writeRecovery(sqlite, session, proof, { ...proof, recoveryState: 'needs-evidence' });
-    return session;
-  }
-  if (input.kind !== 'arm-reconnect') throw new Error('Unknown NanoHost recovery stage.');
-  const classifiedAt = nanoHostRecoveryClockSchema.parse(input.classifiedAt);
-  const recoveryDeadline =
-    proof.recoveryDeadline ??
-    new Date(
-      Math.min(Date.parse(input.lease.grant.deadline), Date.parse(classifiedAt) + 300_000)
-    ).toISOString();
-  if (
-    attempt.phase !== 'open' ||
-    session.state !== 'launching' ||
-    session.workspaceHandoffState !== 'complete' ||
-    proof.lastWorkerSequence === null ||
-    proof.lastWorkerSequence < 1 ||
-    proof.workerProcessKeyHash === null ||
-    proof.recoveryState === 'needs-evidence' ||
-    recoveryDeadline > input.lease.grant.deadline ||
-    recoveryDeadline <= observedAt
-  )
-    throw new Error('NanoHost reconnect authority changed.');
-  writeRecovery(sqlite, session, proof, {
-    ...proof,
-    recoveryState: 'awaiting-reconnect',
-    recoveryDeadline,
-  });
-  return session;
+  throw new Error('Unknown NanoHost recovery stage.');
 }
 
 /** Called inside the accepted Native heartbeat transaction after its original sequence decision. */

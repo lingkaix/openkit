@@ -310,22 +310,6 @@ export type ControlNanoHostFirstSubmissionResult = z.infer<
   typeof ControlNanoHostFirstSubmissionResultSchema
 >;
 
-/** Core consumes the exact physical retirement decision under the admitted peer openings. */
-export const ControlNanoHostOrphanRetirementInputSchema = z.strictObject({
-  attemptId: ExecutionAttemptIdSchema,
-  inputRef: text,
-  bindingRef: text,
-  backendSessionId: text,
-  target: imageTarget,
-  observationHash: finalFingerprint,
-  physicalCleanedAt: z.iso.datetime(),
-  observedAt: z.iso.datetime().optional(),
-});
-
-export type ControlNanoHostOrphanRetirementInput = z.infer<
-  typeof ControlNanoHostOrphanRetirementInputSchema
->;
-
 const endedWorkerStep = z.strictObject({ stepId: text.max(128), digest: finalFingerprint });
 
 /** Original Workspace handoff, Native fence and scoped release occurrence. */
@@ -538,7 +522,6 @@ export const ControlCoreJournalInputSchema = z.discriminatedUnion('kind', [
     })
     .strict(),
   ControlSandboxReleaseRefusalHandoffSchema,
-  ControlNanoHostOrphanRetirementInputSchema.extend({ kind: z.literal('orphan-retirement') }),
   UndeliveredRefusalSuccessorSchema.extend({ kind: z.literal('undelivered-refusal-successor') }),
   z
     .object({

@@ -875,15 +875,8 @@ export interface NanoHostOwnerBinding
     authorize?: () => boolean
   ): ReturnType<AdmittedNanoHostAttemptRecovery['commit']>;
   /** Commits the orphan Audit while its original admitted Native evidence is pinned. */
-  commitOrphanAudit(
-    input: import('./core-journal-codecs.js').ControlNanoHostOrphanRetirementInput
-  ): Promise<void>;
   classifyRecovery(
-    input:
-      | Exclude<NanoHostRecoveryMutation, { kind: 'retire-orphan' }>
-      | (Extract<NanoHostRecoveryMutation, { kind: 'retire-orphan' }> & {
-          readonly audit: import('./nanohost-recovery-native.js').NanoHostOrphanAuditAcknowledgement;
-        }),
+    input: NanoHostRecoveryMutation,
     cleanup?: Parameters<AdmittedNanoHostAttemptRecovery['commit']>[1]
   ): ReturnType<AdmittedNanoHostAttemptRecovery['commit']>;
 
@@ -5374,34 +5367,17 @@ class ControlStoreWorkerClient {
               )
             );
           },
-          commitOrphanAudit: (input) =>
-            withNativeReadForCore(async (core, _openingRequestId, nanoHostOwnerIdentity) => {
-              const reply = await this.request({
-                operation: 'core-journal',
-                database: core.command.database,
-                input: { ...input, kind: 'orphan-retirement' },
-                nanoHostOwnerIdentity,
-              });
-              if (reply.operation !== 'core-journal' || reply.result !== null)
-                throw new ControlStoreWorkerError('integrity', 'unknown');
-            }),
           classifyRecovery: async (input, cleanup) => {
             const { lease, expectedSession, expectedRecovery, observedAt, ...classification } =
               structuredClone(input);
-            const closeout =
-              classification.kind !== 'arm-reconnect' && classification.kind !== 'needs-evidence';
             const coreKey = `core:${coreDbPath(root)}`;
             const core = this.openings.get(coreKey);
-            const coreIdentity = core?.identity;
-            if (!core?.acknowledged || !coreIdentity)
+            if (!core?.acknowledged || !core.identity)
               return { state: 'unavailable', owner: 'control-kernel', reason: 'missing' };
             const expectedPhase = lease.attempt.phase;
             if (
-              (expectedPhase === 'closed' &&
-                classification.kind !== 'transition' &&
-                classification.kind !== 'retire-orphan') ||
-              (expectedPhase === 'open' && closeout) ||
-              (expectedPhase !== 'closed' && classification.kind === 'retire-orphan')
+              expectedPhase === 'open' ||
+              (expectedPhase === 'closed' && classification.kind !== 'transition')
             )
               return { state: 'unavailable', owner: 'control-kernel', reason: 'recovery-required' };
             const scope = this.workspaceMutations(root);
@@ -5453,7 +5429,7 @@ class ControlStoreWorkerClient {
                         'capture'
                       )
                     );
-                  return closeout ? withCoreHold(commit) : commit(coreIdentity);
+                  return withCoreHold(commit);
                 },
                 undefined,
                 coreKey,
@@ -9606,9 +9582,7 @@ class ControlStoreWorkerClient {
         try {
           if (reader.sqlite.name !== opening.command.path)
             throw new ControlStoreWorkerError('invalid-request', 'not-committed');
-          if (input.kind === 'orphan-retirement') {
-            workspaceId = requireSchedulerExecutionAttempt(reader, input.attemptId).workspaceId;
-          } else if (input.kind === 'idle-settle') {
+          if (input.kind === 'idle-settle') {
             const intent = decodeExecutionJournalIntent(input.intentJson);
             const original = readExecutionJournalInvocation(reader, {
               execution: intent.execution.ref,

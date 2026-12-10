@@ -21,11 +21,7 @@ import {
 } from '@openkit/worker-protocol';
 import type Database from 'better-sqlite3';
 import type { z } from 'zod';
-import {
-  auditEventFromRow,
-  prepareServerAuditEvent,
-  recordServerAuditEvent,
-} from '../audit-events.js';
+import { auditEventFromRow, recordServerAuditEvent } from '../audit-events.js';
 import { requireCurrentDeploymentAdmin } from '../auth/access-token-store.js';
 import type { Actor } from '../auth/identity.js';
 import { validatePolicyDocument } from '../policy/statements.js';
@@ -201,7 +197,6 @@ import {
   type ControlNanoHostFirstSubmissionResult,
   ControlNanoHostFirstSubmissionResultSchema,
   type ControlNanoHostMaterializationPreparationInput,
-  type ControlNanoHostOrphanRetirementInput,
   type ControlNanoHostPreparationReleaseInput,
   type ControlNanoHostReadyBindingPreparationReleaseInput,
   type ControlNanoHostTerminalReleaseInput,
@@ -804,108 +799,6 @@ export function closeNanoHostFailedStartInDb(
       throw new ExecutionAttemptRefusal('Failed-start closure has no positive peer proof.');
     return closed;
   })();
-}
-
-const orphanRetirementAction = 'scheduler.orphan-backend-retired';
-
-type OrphanCleanup = Omit<ControlNanoHostOrphanRetirementInput, 'observedAt'>;
-
-function originalOrphanAudit(db: CoreDb, cleanup: OrphanCleanup) {
-  const attempt = requireSchedulerExecutionAttempt(db, cleanup.attemptId);
-  if (
-    attempt.backendId !== 'nanohost' ||
-    attempt.phase !== 'closed' ||
-    !attempt.agentSessionId ||
-    attempt.inputRef !== cleanup.inputRef ||
-    attempt.bindingRef !== cleanup.bindingRef
-  )
-    throw new ExecutionAttemptRefusal('Orphan Audit has no exact closed attempt.');
-  const { workspaceId, threadId, turnId, agentSessionId } = attempt;
-  const auditEventId = deriveEntityId('aud', [orphanRetirementAction, attempt.attemptId]);
-  const requestId = storageRequestId({
-    deploymentId: cleanup.target.deploymentId,
-    sourceOwner: 'nanohost',
-    verb: orphanRetirementAction,
-    occurrenceKey: commandInputHash({
-      cleanup,
-      workspaceId,
-      threadId,
-      turnId,
-      agentSessionId,
-      operationId: attempt.operationId,
-    }),
-  });
-  const fields = {
-    auditEventId,
-    requestId,
-    action: orphanRetirementAction,
-    category: 'system',
-    outcome: 'succeeded',
-    resource: `server:worker-backend-session:${attempt.attemptId}`,
-    severity: 'warning',
-    summary: 'Unowned worker backend session physically cleaned and retired.',
-    workspaceId,
-    threadId,
-    turnId,
-    agentSessionId,
-  } as const;
-  return { attempt, fields };
-}
-
-function inspectOrphanAudit(db: CoreDb, fields: ReturnType<typeof originalOrphanAudit>['fields']) {
-  const row = db.sqlite
-    .prepare('SELECT * FROM audit_events WHERE audit_event_id = ?')
-    .get(fields.auditEventId);
-  if (!row) return null;
-  const prior = auditEventFromRow(row);
-  if (!prior.createdAt)
-    throw new ExecutionAttemptRefusal('Orphan Audit has no original acknowledgement clock.');
-  const expected = prepareServerAuditEvent({
-    ...fields,
-    coreDb: db,
-    now: new Date(prior.createdAt),
-  });
-  if (canonicalJsonText(prior) !== canonicalJsonText(expected))
-    throw new ExecutionAttemptRefusal('Orphan Audit conflicts with the original cleanup.');
-  return {
-    auditEventId: fields.auditEventId,
-    requestId: fields.requestId,
-    acceptedAt: prior.createdAt,
-  };
-}
-
-/** Reads the original acknowledgement on a pinned Core reader for the dependent Native CAS. */
-export function inspectCoreNanoHostOrphanAudit(db: CoreDb, cleanup: OrphanCleanup) {
-  return inspectOrphanAudit(db, originalOrphanAudit(db, cleanup).fields);
-}
-
-/** Retains the original redacted Audit before the Native owner may retire the physical anchor. */
-export function commitCoreNanoHostOrphanAuditInDb(
-  db: CoreDb,
-  input: ControlNanoHostOrphanRetirementInput,
-  verifyCleanup: (original: SchedulerExecutionAttemptRecord, cleanup: OrphanCleanup) => boolean
-): {
-  readonly state: 'applied' | 'inspect-original';
-  readonly receipt: NonNullable<ReturnType<typeof inspectCoreNanoHostOrphanAudit>>;
-} {
-  if (!db.sqlite.inTransaction || db.sqlite.readonly)
-    throw new ExecutionAttemptRefusal('Orphan Audit requires the Core writer transaction.');
-  const { observedAt, ...cleanup } = input;
-  const { attempt, fields } = originalOrphanAudit(db, cleanup);
-  const prior = inspectOrphanAudit(db, fields);
-  if (prior) return { state: 'inspect-original', receipt: prior };
-  const now = observedAt === undefined ? new Date() : new Date(observedAt);
-  if (!(now.getTime() >= Date.parse(cleanup.physicalCleanedAt)) || !verifyCleanup(attempt, cleanup))
-    throw new ExecutionAttemptRefusal('Orphan Audit has no exact physical and Workspace proof.');
-  recordServerAuditEvent({ ...fields, coreDb: db, now });
-  return {
-    state: 'applied',
-    receipt: {
-      auditEventId: fields.auditEventId,
-      requestId: fields.requestId,
-      acceptedAt: now.toISOString(),
-    },
-  };
 }
 
 type FinalCommand = ControlWorkerFinalStatusCommand;
@@ -5319,8 +5212,7 @@ export function applyControlCoreJournal(
     return recordSandboxReleaseRefusal(db, input, idleCleanupNative);
   if (
     input.kind === 'sandbox-release-refusal-handoff' ||
-    input.kind === 'undelivered-refusal-successor' ||
-    input.kind === 'orphan-retirement'
+    input.kind === 'undelivered-refusal-successor'
   )
     throw new CoreJournalRefusal('Exact Native peer proof is unavailable.');
   if (
@@ -5397,7 +5289,8 @@ export function applyControlCoreJournal(
       )
     );
   }
-  return reserveCoreIdleCleanupInDb(db, input, idleCleanupNative);
+  if (input.kind === 'idle-intent') return reserveCoreIdleCleanupInDb(db, input, idleCleanupNative);
+  throw new CoreJournalRefusal('Unknown Core journal operation.');
 }
 
 type ContainmentInput = Extract<

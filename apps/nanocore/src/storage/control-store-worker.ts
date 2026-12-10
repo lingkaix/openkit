@@ -367,12 +367,10 @@ import {
   applyCoreNanoHostRecoveryReleaseInDb,
   applyOriginalNanoHostRetirement,
   applyUndeliveredRefusalSuccessorInDb,
-  commitCoreNanoHostOrphanAuditInDb,
   decideUndeliveredRefusalSuccessorInDb,
   detachSandboxReleaseRefusalInDb,
   handoffSandboxReleaseRefusalInDb,
   inspectAcceptedNanoHostFinalInDb,
-  inspectCoreNanoHostOrphanAudit,
   observeAcceptedNanoHostFinalInDb,
   readCoreIdleDeleteScope,
   readCoveredInterruptedCollectionAuthority,
@@ -440,14 +438,12 @@ import {
 import type { NanoHostEpochKernelReply } from './nanohost-epoch-kernel-codecs.js';
 import { readUntouchedNanoHostPreparation } from './nanohost-preparation-reuse.js';
 import {
-  applyNanoHostAuditedOrphanRetirement,
   applyNanoHostCleanupOnlyMutation,
   applyNanoHostRecoveryMutation,
   matchesNanoHostCleanupInspection,
   NanoHostRecoveryRefusal,
   readNanoHostCleanupOnly,
   readNanoHostInitialImageDecision,
-  readNanoHostOrphanCleanup,
   readNanoHostPreparationOccurrence,
   readNanoHostRecoveryLease,
   readRestartUnusedNanoHostPreparation,
@@ -2521,18 +2517,6 @@ function applyNanoHostOwnerMutation(
           };
           const verifyPlacement = (session: typeof input.expectedSession) =>
             verifyNanoHostCleanupSubmitPlacement(core, sqlite, lease, session);
-          if (classification.kind === 'retire-orphan')
-            return {
-              kind: mutation.kind,
-              value: applyNanoHostAuditedOrphanRetirement(
-                sqlite,
-                { ...expected, kind: classification.kind },
-                classification.audit,
-                input.observationHash,
-                verifyPlacement,
-                (cleanup) => inspectCoreNanoHostOrphanAudit(core, cleanup)
-              ),
-            };
           const apply = (workspace?: WorkspaceDb) => {
             const closeResult =
               classification.kind === 'transition' &&
@@ -3002,10 +2986,7 @@ function requestLanes(owner: OwnedDatabase, request: WriteCommand): ReadonlySet<
         lanes.add(readExecutionJournalRoot(owner.scopeDb, request.input.ref.execution).workId);
       } else if (request.input.kind === 'sandbox-release-refusal') {
         lanes.add(`runtime-target:${request.input.target.targetId}`);
-      } else if (
-        request.input.kind === 'undelivered-refusal-successor' ||
-        request.input.kind === 'orphan-retirement'
-      ) {
+      } else if (request.input.kind === 'undelivered-refusal-successor') {
         if (owner.scopeDb?.scope !== 'core') throw new ControlProductPreconditionError();
         lanes.add(requireSchedulerExecutionAttempt(owner.scopeDb, request.input.attemptId).turnId);
       } else if (request.input.kind === 'sandbox-release-refusal-handoff') {
@@ -4280,34 +4261,6 @@ const transactionHandlers: {
                   },
                 });
                 const input = journalInput;
-                if (input.kind === 'orphan-retirement') {
-                  const { kind: _kind, ...audit } = input;
-                  const lease = readRetainedNanoHostSubmission(db, audit.attemptId)?.lease;
-                  if (!lease) throw new ControlProductPreconditionError();
-                  return sqlite
-                    .transaction(() => {
-                      const { session, proof } = readNanoHostRecoveryLease(sqlite, lease);
-                      const hash = hashNanoHostRecoveryObservation({
-                        lease,
-                        session,
-                        proof,
-                      });
-                      commitCoreNanoHostOrphanAuditInDb(db, audit, (_attempt, expected) =>
-                        isDeepStrictEqual(
-                          readNanoHostOrphanCleanup(
-                            sqlite,
-                            { lease, expectedSession: session, expectedRecovery: proof },
-                            hash,
-                            (original) =>
-                              verifyNanoHostCleanupSubmitPlacement(db, sqlite, lease, original)
-                          ),
-                          expected
-                        )
-                      );
-                      return null;
-                    })
-                    .deferred();
-                }
                 if (input.kind === 'undelivered-refusal-successor') {
                   if (!request.workspaceOwnerIdentity) throw new ControlProductPreconditionError();
                   return withCurrentPeerRead(

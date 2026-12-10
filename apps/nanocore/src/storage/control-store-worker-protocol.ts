@@ -660,14 +660,6 @@ export type NanoHostLocalWorkerStorageInput = Exclude<
 
 const nanoHostRecoveryClassification = z.discriminatedUnion('kind', [
   z.strictObject({
-    kind: z.literal('arm-reconnect'),
-    classifiedAt: z.iso.datetime({ precision: 3 }),
-  }),
-  z.strictObject({
-    kind: z.literal('needs-evidence'),
-    failedReadOnlyRestore: z.literal(true).optional(),
-  }),
-  z.strictObject({
     kind: z.literal('transition'),
     toState: z.enum(['cleanup-pending', 'cleanup-failed', 'physical-cleaned']),
     target: ControlRuntimeTargetResultSchema.unwrap().strict(),
@@ -695,14 +687,6 @@ const nanoHostRecoveryClassification = z.discriminatedUnion('kind', [
   }),
   z.strictObject({ kind: z.literal('workspace-handoff') }),
   z.strictObject({ kind: z.literal('finish-cleanup') }),
-  z.strictObject({
-    kind: z.literal('retire-orphan'),
-    audit: z.strictObject({
-      auditEventId: z.string().min(1),
-      requestId: z.string().min(1),
-      acceptedAt: z.iso.datetime({ precision: 3 }),
-    }),
-  }),
 ]);
 
 const nanoHostRecoveryClassificationInput = z
@@ -710,7 +694,7 @@ const nanoHostRecoveryClassificationInput = z
     dataRoot: z.string().min(1),
     coreIdentity: z.string().regex(/^\d+:\d+$/),
     attemptId: z.string().min(1),
-    expectedPhase: z.enum(['open', 'closing', 'closed']),
+    expectedPhase: z.enum(['closing', 'closed']),
     observationHash: z.string().regex(/^sha256:[a-f0-9]{64}$/),
     expectedSession: ControlBackendSessionResultSchema,
     expectedRecovery: NanoHostWorkerRecoveryState,
@@ -723,11 +707,7 @@ const nanoHostRecoveryClassificationInput = z
   })
   .refine(
     ({ expectedPhase, classification }) =>
-      (expectedPhase === 'closing' && classification.kind !== 'retire-orphan') ||
-      (expectedPhase === 'closed' &&
-        (classification.kind === 'transition' || classification.kind === 'retire-orphan')) ||
-      (expectedPhase === 'open' &&
-        (classification.kind === 'arm-reconnect' || classification.kind === 'needs-evidence'))
+      expectedPhase === 'closing' || classification.kind === 'transition'
   )
   .refine(
     ({ workspaceIdentity, classification }) =>

@@ -36,8 +36,6 @@ import {
 } from './control-store-worker-client.js';
 import { type CoreDb, openCoreDb } from './db.js';
 import { applyMigrations } from './migrate.js';
-import { readNanoHostRecoveryLease } from './nanohost-recovery-native.js';
-import { readRetainedNanoHostSubmission } from './nanohost-submitted-lease.js';
 import { nativeProductScope } from './workspace-file-records.js';
 
 const roots: string[] = [];
@@ -564,9 +562,9 @@ it('refuses conflicting NanoHost preparation without changing any retained attem
   }
 });
 
-it('projects admitted NanoHost needs-evidence only after the separate closing acknowledgement', async () => {
+it('projects an admitted NanoHost lease and its separate closing acknowledgement', async () => {
   const { db, entry, root } = fixture('8');
-  const storage = await openAdmittedTestNanoHost(db);
+  await openAdmittedTestNanoHost(db);
   const originalCore = openCoreDb(root);
   const registration = {
     agentSessionId: 'as_00000000-0000-7000-8000-000000000008',
@@ -586,19 +584,6 @@ it('projects admitted NanoHost needs-evidence only after the separate closing ac
   } finally {
     originalCore.sqlite.close();
   }
-  const owner = storage.value.owner;
-  const markNeedsEvidence = () => {
-    const original = readRetainedNanoHostSubmission(db, attemptId)!;
-    const observed = owner.read((sqlite) => readNanoHostRecoveryLease(sqlite, original.lease));
-    if (observed.state !== 'ready') throw new Error('Expected the admitted NanoHost observation.');
-    return owner.classifyRecovery({
-      kind: 'needs-evidence',
-      lease: original.lease,
-      expectedSession: observed.value.session,
-      expectedRecovery: observed.value.proof,
-      observedAt: new Date().toISOString(),
-    });
-  };
   const open = requireNanoHostExecutionAttempt(db, attemptId);
   expect(open).toMatchObject({
     phase: 'open',
@@ -608,19 +593,7 @@ it('projects admitted NanoHost needs-evidence only after the separate closing ac
     workerCapabilityTokenHash: registration.workerCapabilityTokenHash,
     recoveryState: null,
   });
-  expect(await markNeedsEvidence()).toMatchObject({ state: 'unavailable' });
-  expect(requireNanoHostExecutionAttempt(db, attemptId)).toEqual(open);
   await markSchedulerExecutionAttemptClosing(db, { attemptId, cause: 'restart-native-recovery' });
   const closing = requireNanoHostExecutionAttempt(db, attemptId);
   expect(closing).toMatchObject({ phase: 'closing', recoveryState: null });
-  expect(await markNeedsEvidence()).toMatchObject({ state: 'ready' });
-  expect(requireNanoHostExecutionAttempt(db, attemptId)).toEqual({
-    ...closing,
-    recoveryState: 'needs-evidence',
-  });
-  expect(await markNeedsEvidence()).toMatchObject({ state: 'ready' });
-  expect(requireNanoHostExecutionAttempt(db, attemptId)).toEqual({
-    ...closing,
-    recoveryState: 'needs-evidence',
-  });
 });

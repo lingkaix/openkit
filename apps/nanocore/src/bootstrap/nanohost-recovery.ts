@@ -32,11 +32,7 @@ import {
 import { ControlProductPreconditionError } from '../storage/control-store-product-records.js';
 import type { NanoHostOwnerBinding } from '../storage/control-store-worker-client.js';
 import { ControlStoreWorkerError } from '../storage/control-store-worker-error.js';
-import type { ControlNanoHostOrphanRetirementInput } from '../storage/core-journal-codecs.js';
-import type {
-  inspectCoreNanoHostOrphanAudit,
-  NanoHostFinalCloseDecision,
-} from '../storage/core-journal-native.js';
+import type { NanoHostFinalCloseDecision } from '../storage/core-journal-native.js';
 import { type CoreDb, openAdmittedWorkspaceReadDb } from '../storage/db.js';
 import type {
   NanoHostCleanupOccurrence,
@@ -58,8 +54,6 @@ import type { StorageResult } from '../storage/storage-owner.js';
 
 type RecoveryWriteResult = Awaited<ReturnType<AdmittedNanoHostAttemptRecovery['commit']>>;
 type PhysicalTransition = Extract<NanoHostRecoveryMutation, { kind: 'transition' }>;
-type OrphanRetirement = Extract<NanoHostRecoveryMutation, { kind: 'retire-orphan' }>;
-type OrphanAudit = NonNullable<ReturnType<typeof inspectCoreNanoHostOrphanAudit>>;
 type WorkerGovernanceBackendSessionIdentity = Parameters<
   AdmittedNanoHostAttemptRecovery['cleanup']
 >[0];
@@ -72,23 +66,12 @@ export interface BootNanoHostCleanupOwners {
     identity: WorkerGovernanceBackendSessionIdentity,
     carriage: NanoHostCleanupSelection
   ) => Promise<NanoHostClaimedCleanupResult>;
-  readonly restoreClaimedCleanupResult: (
-    session: WorkerBackendSessionRecord,
-    occurrence: NanoHostCleanupOccurrence,
-    accept: (proof: Extract<NanoHostClaimedCleanupResult, { kind: 'deleted' }>) => Promise<void>,
-    observeUnknown?: () => Promise<void>
-  ) => Promise<void>;
   readonly inspectIdleCleanup: (
     identity: WorkerGovernanceBackendSessionIdentity
   ) => Promise<Exclude<NanoHostClaimedCleanupResult, { kind: 'deleted' }> | null>;
   readonly commitPhysicalTransition: (
     input: PhysicalTransition,
     authorize?: () => boolean
-  ) => Promise<RecoveryWriteResult>;
-  readonly commitOrphanAudit: (input: ControlNanoHostOrphanRetirementInput) => Promise<void>;
-  readonly commitOrphanRetirement: (
-    input: OrphanRetirement,
-    audit: OrphanAudit
   ) => Promise<RecoveryWriteResult>;
 }
 

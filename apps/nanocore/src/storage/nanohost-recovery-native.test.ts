@@ -148,7 +148,6 @@ const startupDeadline = '2026-11-21T00:01:00.000Z';
 const deadline = '2026-11-21T02:00:01.000Z';
 const acceptedAt = '2026-11-21T00:00:01.000Z';
 const classifiedAt = '2026-11-21T00:00:04.000Z';
-const expectedRecoveryDeadline = '2026-11-21T00:05:04.000Z';
 const attemptId = testEntityId('attempt', 'admitted-native-recovery');
 const workspaceId = testEntityId('ws', 'admitted-native-recovery');
 const threadId = testEntityId('th', 'admitted-native-recovery');
@@ -416,74 +415,31 @@ function setCleanupBackendId(f: Awaited<ReturnType<typeof fixture>>) {
   );
 }
 
-it('reopens the original recovery window, refuses changed process authority and adopts the exact next heartbeat', async () => {
+it('refuses a cleanup transition with stale Native session or recovery proof', async () => {
   const f = await fixture();
-  const setTargetEpoch = (epoch: string | null) => {
-    const ready = Number(epoch !== null);
-    f.owner.setup((sqlite) =>
-      sqlite
-        .prepare(`UPDATE nanohost_runtime_targets
-          SET connection_generation = 2, ready = ?, fresh_empty = ?, physical_epoch = ?`)
-        .run(ready, ready, epoch)
-    );
-  };
-  setTargetEpoch(null);
   const original = f.read();
-  const arm = {
-    lease,
+  const cleanup = {
+    lease: { ...lease, attempt: { ...lease.attempt, phase: 'closing' } },
     expectedSession: original.session,
     expectedRecovery: original.proof,
-    kind: 'arm-reconnect',
+    kind: 'transition',
+    toState: 'cleanup-pending',
+    target: f.target,
     observedAt: classifiedAt,
-    classifiedAt,
   } as const;
-  await f.mutate(arm);
-  await f.owner.reopen();
-  const after = f.read();
-  expect(after.proof).toMatchObject({
-    recoveryState: 'awaiting-reconnect',
-    recoveryDeadline: expectedRecoveryDeadline,
-    lastWorkerSequence: 1,
-  });
-  await expect(f.mutate(arm)).rejects.toThrow('ownership changed');
-  await f.mutate({
-    ...arm,
-    expectedRecovery: after.proof,
-    classifiedAt: '2026-11-21T00:00:30.000Z',
-    observedAt: '2026-11-21T00:00:30.000Z',
-  });
-  expect(f.read().proof).toEqual(after.proof);
-  const reconnect = {
-    kind: 'heartbeat',
-    lease,
-    input: {
-      sequence: 2,
-      acceptedAt: '2026-11-21T00:00:31.000Z',
-      reconnectProcessKeyHash: 'c'.repeat(43),
-    },
-  };
-  const exact = {
-    ...reconnect,
-    input: { ...reconnect.input, reconnectProcessKeyHash: processKeyHash },
-  };
-  await expect(f.send(exact)).rejects.toThrow('exact reconnect authority');
-  setTargetEpoch('hepoch_019af584-ffff-7abc-8123-456789abcdef');
-  await expect(f.send(exact)).rejects.toThrow('exact reconnect authority');
-  setTargetEpoch(physicalEpoch);
-  await expect(f.send(reconnect)).rejects.toThrow('exact reconnect authority');
-  await expect(f.send({ ...exact, input: { ...exact.input, sequence: 3 } })).rejects.toThrow(
-    'exact reconnect authority'
-  );
   await expect(
-    f.send({ ...exact, input: { ...exact.input, acceptedAt: expectedRecoveryDeadline } })
-  ).rejects.toThrow('exact reconnect authority');
-  expect(f.read().proof).toEqual(after.proof);
-  await f.send(exact);
-  expect(f.read().proof).toMatchObject({
-    recoveryState: null,
-    recoveryDeadline: null,
-    lastWorkerSequence: 2,
-  });
+    f.mutate({
+      ...cleanup,
+      expectedSession: { ...original.session, backendSessionId: 'different-session' },
+    })
+  ).rejects.toThrow('ownership changed');
+  await expect(
+    f.mutate({
+      ...cleanup,
+      expectedRecovery: { ...original.proof, lastWorkerSequence: 0 },
+    })
+  ).rejects.toThrow('ownership changed');
+  expect(f.read()).toEqual(original);
 });
 
 const lineage = { workspaceId, threadId, turnId, agentSessionId, packageSnapshotId: inputRef };
