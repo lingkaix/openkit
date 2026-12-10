@@ -1076,23 +1076,15 @@ describe('personal Login metadata operations', () => {
     }
   );
 
-  it.each(['disabled', 'version', 'revoked'] as const)(
+  it.each(['disabled', 'revoked'] as const)(
     'refuses selected reference facts changed during awaited Policy (%s)',
     async (change) => {
       const f = await loginFixture();
       await installPolicy(f, 'gate', undefined, 'vault.login-quarantine');
-      const { advanceActiveVaultReferenceVersion, revokeVaultReference } = await import(
-        '../vault/vault-references.js'
-      );
+      const { revokeVaultReference } = await import('../vault/vault-references.js');
       f.participant.mockImplementation(async () => {
         if (change === 'disabled')
           f.coreDb.sqlite.transaction(() => disableCanonicalUser(f.coreDb, f.owner.userId))();
-        else if (change === 'version')
-          await advanceActiveVaultReferenceVersion(f.coreDb, {
-            expectedWriterGeneration: 0,
-            referenceId: f.login.referenceId,
-            currentVersion: 2,
-          });
         else await revokeVaultReference(f.coreDb, { referenceId: f.login.referenceId });
         return { decision: 'allow' as const };
       });
@@ -1103,7 +1095,7 @@ describe('personal Login metadata operations', () => {
       expect(getVaultReference(f.coreDb, f.login.referenceId)).toMatchObject({
         login: { quarantined: false },
         status: change === 'revoked' ? 'revoked' : 'active',
-        currentVersion: change === 'version' ? 2 : 1,
+        currentVersion: 1,
       });
       expect(
         listSqliteAuditEvents(f.userDb.sqlite).filter(

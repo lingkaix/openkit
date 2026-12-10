@@ -12,9 +12,11 @@ import { createVaultGrant, revokeVaultGrant } from './vault/vault-grants.js';
 import { createVaultReference } from './vault/vault-references.js';
 import { createVaultInjectionPlan } from './vault-injection-plans.js';
 import {
+  type CreateVaultInjectionReceiptInput,
   createVaultInjectionReceipt,
   getVaultInjectionReceipt,
   listVaultInjectionReceipts,
+  type VaultInjectionReceiptRecord,
 } from './vault-injection-receipts.js';
 
 const fixtureRoots = new Set<string>();
@@ -54,9 +56,8 @@ describe('injection receipts', () => {
         receiptId: 'receipt_github_file',
         revocationStatus: 'active',
       });
-      const duplicate = await createVaultInjectionReceipt(coreDb, {
-        ...created,
-      });
+      expect(created.exposureEndedAt).toBeNull();
+      const duplicate = await createVaultInjectionReceipt(coreDb, receiptCreateInput(created));
       expect(duplicate).toEqual(created);
       for (const patch of [
         { backendSummary: 'changed' },
@@ -65,9 +66,9 @@ describe('injection receipts', () => {
         { injectedAt: '2026-07-05T00:20:00.000Z' },
         { expiresAt: null },
       ] as const) {
-        await expect(createVaultInjectionReceipt(coreDb, { ...created, ...patch })).rejects.toThrow(
-          'Vault injection receipt identity conflict.'
-        );
+        await expect(
+          createVaultInjectionReceipt(coreDb, { ...receiptCreateInput(created), ...patch })
+        ).rejects.toThrow('Vault injection receipt identity conflict.');
         expect(listVaultInjectionReceipts(coreDb)).toEqual([created]);
       }
 
@@ -88,7 +89,9 @@ describe('injection receipts', () => {
       await revokeVaultGrant(coreDb, { grantId: created.grantId });
       const revoked = getVaultInjectionReceipt(coreDb, created.receiptId);
       expect(revoked?.revocationStatus).not.toBe('active');
-      expect(await createVaultInjectionReceipt(coreDb, { ...created })).toEqual(revoked);
+      expect(await createVaultInjectionReceipt(coreDb, receiptCreateInput(created))).toEqual(
+        revoked
+      );
     } finally {
       await shutdownControlStoreWorkerClient();
       coreDb.sqlite.close();
@@ -177,7 +180,10 @@ describe('injection receipts', () => {
         capabilityCallId: null,
         auditEventId: audit.id,
       });
-      expect(await createVaultInjectionReceipt(coreDb, { ...created })).toEqual(created);
+      expect(created.exposureEndedAt).toBeNull();
+      expect(await createVaultInjectionReceipt(coreDb, receiptCreateInput(created))).toEqual(
+        created
+      );
     } finally {
       await shutdownControlStoreWorkerClient();
       coreDb.sqlite.close();
@@ -228,6 +234,29 @@ describe('injection receipts', () => {
     }
   });
 });
+
+/**
+ * Drops the retained historical exposure clock. Receipt create does not accept that read field (M7).
+ *
+ * @param record Stored receipt, including its read projection.
+ * @returns Create input with every other stored fact.
+ */
+function receiptCreateInput(record: VaultInjectionReceiptRecord): CreateVaultInjectionReceiptInput {
+  return {
+    receiptId: record.receiptId,
+    planId: record.planId,
+    grantId: record.grantId,
+    agentSessionId: record.agentSessionId,
+    capabilityCallId: record.capabilityCallId,
+    backendSummary: record.backendSummary,
+    injectedAt: record.injectedAt,
+    expiresAt: record.expiresAt,
+    attemptId: record.attemptId,
+    exposureClass: record.exposureClass,
+    revocationStatus: record.revocationStatus,
+    auditEventId: record.auditEventId,
+  };
+}
 
 /**
  * Creates the plan fixture used by injection receipt tests.

@@ -221,7 +221,7 @@ it('lists an admitted empty Worker inventory and treats an empty RuntimeTarget a
       },
       recheckAuthority
     )
-  ).rejects.toMatchObject({ code: 'credential_binding_unavailable', status: 503 });
+  ).rejects.toMatchObject({ code: 'credential_binding_not_found', status: 404 });
   expect(recheckAuthority).toHaveBeenCalledOnce();
   expect(effect).not.toHaveBeenCalled();
 });

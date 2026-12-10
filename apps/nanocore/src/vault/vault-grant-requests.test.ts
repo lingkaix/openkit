@@ -2482,8 +2482,9 @@ describe('governed User Login Workspace sharing', () => {
     async (reason) => {
       const f = await loginShareFixture();
       try {
-        const { createVaultReference, advanceActiveVaultReferenceVersion, revokeVaultReference } =
-          await import('./vault-references.js');
+        const { createVaultReference, getVaultReference, revokeVaultReference } = await import(
+          './vault-references.js'
+        );
         let terms = f.terms;
         if (reason === 'ordinary') {
           const referenceId = allocateEntityId('vault');
@@ -2505,12 +2506,16 @@ describe('governed User Login Workspace sharing', () => {
         if (reason === 'locked') f.vaultUnlockState.lock();
         if (reason === 'revoked')
           await revokeVaultReference(f.coreDb, { referenceId: f.reference.referenceId });
-        if (reason === 'material-version-mismatch')
-          await advanceActiveVaultReferenceVersion(f.coreDb, {
-            expectedWriterGeneration: 0,
-            referenceId: f.reference.referenceId,
-            currentVersion: 2,
-          });
+        if (reason === 'material-version-mismatch') {
+          // Login reference generation cannot advance (B-5). The stored material generation can still move ahead of it.
+          expect(
+            f.backend.rotate({
+              referenceId: f.reference.referenceId,
+              material: 'synthetic-login-share-material-v2',
+            }).currentVersion
+          ).toBe(2);
+          expect(getVaultReference(f.coreDb, f.reference.referenceId)?.currentVersion).toBe(1);
+        }
         const response = await f.sendAs(f.owner.id, 'vault.grant-request', {
           ...f.command,
           terms: reason === 'wrong-sink' ? { ...terms, injectionPath: 'runtime-env' } : terms,

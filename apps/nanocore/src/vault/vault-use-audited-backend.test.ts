@@ -812,8 +812,8 @@ function loginUseOutcome(work: Promise<unknown>, material: string) {
 // Ownership Scopes, Reviewed User Login Sharing, Selection And Activation, Lifecycle And Failure Rules.
 describe('reviewed Workspace grant to User Login material boundary', () => {
   // Policy Enforcement Mapping / Point And Evaluation Contract; Vault Login / lifecycle:
-  // runtime-token uses the same final denial, retained decision and Audit before any effect.
-  it('denies a reviewed runtime-token binding through governed Policy before material or runtime effects', async () => {
+  // runtime-token refuses before Policy because the native effect cannot confirm current authority (B-5).
+  it('denies a reviewed runtime-token binding before Policy, material, or runtime effects (B-5)', async () => {
     const f = await reviewedLoginUseFixture();
     const resolve = vi.spyOn(f.backend, 'resolve');
     const storeMaterial = vi.spyOn(f.backend, 'store');
@@ -1084,47 +1084,21 @@ describe('reviewed Workspace grant to User Login material boundary', () => {
           }
         )
       );
-      const result = (await response.json()) as { code?: string };
-      expect.soft(response.status).toBe(403);
-      expect.soft(result.code).toBe('workspace_access_denied');
-      expect.soft(participant).toHaveBeenCalledTimes(1);
-      expect.soft(participant.mock.calls[0]?.[0].proposal).toMatchObject({
-        operation: 'vault.binding-deliver',
-        inputReferences: {
-          planId: plan.planId,
-          grantId: f.grantId,
-          packageSnapshotId: pkg.snapshotId,
-        },
+      const result = (await response.json()) as { code?: string; message?: string };
+      expect(response.status).toBe(503);
+      expect(result).toMatchObject({
+        code: 'credential_binding_unavailable',
+        message:
+          'Vault Login binding requires current Policy authority at its native effect (B-5).',
       });
+      expect(participant).not.toHaveBeenCalled();
       const decisions = listExportableWorkspacePermissionDecisions(
         f.workspaceDb,
         workspaceId
-      ).filter(
-        (value) =>
-          value.enforcementPoint === 'vault.binding-deliver@decide' &&
-          value.mediation?.role === 'final'
-      );
-      expect.soft(decisions).toEqual([
-        expect.objectContaining({
-          action: 'vault.use',
-          result: 'deny',
-          contextSummary: expect.objectContaining({ requestId }),
-        }),
-      ]);
+      ).filter((value) => value.enforcementPoint === 'vault.binding-deliver@decide');
+      expect(decisions).toEqual([]);
       const audits = listWorkspaceAuditEvents(f.workspaceDb, workspaceId, f.coreDb);
-      expect.soft(audits).toContainEqual(
-        expect.objectContaining({
-          action: 'vault.binding-deliver',
-          requestId,
-          outcome: 'failed',
-          actor: { kind: 'user', id: f.ownerId },
-        })
-      );
-      expect
-        .soft(
-          decisions.length === 1 && audits.some((event) => event.id === decisions[0]!.auditEventId)
-        )
-        .toBe(true);
+      expect(audits.some((event) => event.action === 'vault.binding-deliver')).toBe(false);
       expect(effect).not.toHaveBeenCalled();
       expect(resolve).not.toHaveBeenCalled();
       expect(storeMaterial).not.toHaveBeenCalled();
@@ -1306,15 +1280,13 @@ describe('reviewed Workspace grant to User Login material boundary', () => {
         if (scenario === 'quarantined')
           await f.call('vault.login-quarantine', { referenceId: f.referenceId });
         if (scenario === 'generation') {
-          const rotated = f.backend.rotate({
-            referenceId: f.referenceId,
-            material: randomBytes(32).toString('base64url'),
-          });
-          await advanceActiveVaultReferenceVersion(f.coreDb, {
-            expectedWriterGeneration: 0,
-            referenceId: f.referenceId,
-            currentVersion: rotated.currentVersion,
-          });
+          // Login reference generation cannot advance (B-5). Release still stops when material generation moves ahead of the reference.
+          expect(
+            f.backend.rotate({
+              referenceId: f.referenceId,
+              material: randomBytes(32).toString('base64url'),
+            }).currentVersion
+          ).toBe(2);
         }
         if (scenario === 'member-left') {
           const members = await f.call<{ items: Array<{ userId: string; revision: number }> }>(

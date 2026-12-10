@@ -10,11 +10,36 @@ import { openCoreDb } from '../storage/db.js';
 import { applyMigrations } from '../storage/migrate.js';
 import { createVaultInjectionPlan, getVaultInjectionPlan } from '../vault-injection-plans.js';
 import {
+  type CreateVaultInjectionReceiptInput,
   createVaultInjectionReceipt,
   getVaultInjectionReceipt,
+  type VaultInjectionReceiptRecord,
 } from '../vault-injection-receipts.js';
 import { createVaultGrant, revokeVaultGrant } from './vault-grants.js';
 import { createVaultReference, revokeVaultReference } from './vault-references.js';
+
+/**
+ * Drops the retained historical exposure clock. Receipt create does not accept that read field (M7).
+ *
+ * @param record Stored receipt, including its read projection.
+ * @returns Create input with every other stored fact.
+ */
+function receiptCreateInput(record: VaultInjectionReceiptRecord): CreateVaultInjectionReceiptInput {
+  return {
+    receiptId: record.receiptId,
+    planId: record.planId,
+    grantId: record.grantId,
+    agentSessionId: record.agentSessionId,
+    capabilityCallId: record.capabilityCallId,
+    backendSummary: record.backendSummary,
+    injectedAt: record.injectedAt,
+    expiresAt: record.expiresAt,
+    attemptId: record.attemptId,
+    exposureClass: record.exposureClass,
+    revocationStatus: record.revocationStatus,
+    auditEventId: record.auditEventId,
+  };
+}
 
 const visibilities: readonly InjectionVisibility[] = [
   'gateway-only',
@@ -63,18 +88,17 @@ describe('Vault receipt revocation projection', () => {
             redactionRule: 'no-secret-material',
             backendCapabilityRequirement: 'encrypted-file:resolve',
           });
-          receipts.push({
-            visibility: injectionVisibility,
-            receipt: await createVaultInjectionReceipt(db, {
-              receiptId: randomUUID(),
-              planId,
-              grantId,
-              agentSessionId: allocateEntityId('as'),
-              backendSummary: 'Synthetic completion',
-              injectedAt: '2026-10-16T00:00:00.000Z',
-              revocationStatus: 'active',
-            }),
+          const receipt = await createVaultInjectionReceipt(db, {
+            receiptId: randomUUID(),
+            planId,
+            grantId,
+            agentSessionId: allocateEntityId('as'),
+            backendSummary: 'Synthetic completion',
+            injectedAt: '2026-10-16T00:00:00.000Z',
+            revocationStatus: 'active',
           });
+          expect(receipt.exposureEndedAt).toBeNull();
+          receipts.push({ visibility: injectionVisibility, receipt });
         }
         const original = receipts[0]!.receipt;
         const missingPlanId = randomUUID();
@@ -83,13 +107,13 @@ describe('Vault receipt revocation projection', () => {
           planId: missingPlanId,
         });
         const unknown = await createVaultInjectionReceipt(db, {
-          ...original,
+          ...receiptCreateInput(original),
           receiptId: randomUUID(),
           planId: missingPlanId,
         });
         db.sqlite.prepare('DELETE FROM vault_injection_plans WHERE plan_id = ?').run(missingPlanId);
         const settled = await createVaultInjectionReceipt(db, {
-          ...original,
+          ...receiptCreateInput(original),
           receiptId: randomUUID(),
           revocationStatus: 'revoked',
         });
