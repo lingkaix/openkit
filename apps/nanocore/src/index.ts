@@ -212,6 +212,9 @@ let workerLifecycleRuntime: ConfiguredWorkerLifecycleRuntime | undefined;
 let runRecoveryMaintenance: SchedulerAttemptMaintenanceInput['runRecoveryMaintenance'] | undefined;
 let sharedStore: FsStore | undefined;
 let serverWorkReader: ControlStoreProductReadHandle | undefined;
+// Attempts unfinished at boot stay held for the life of the process.
+const restartHeld: RestartHeldAttempts = new Map();
+const isRestartHeld = (attemptId: string) => restartHeld.has(attemptId);
 const nanohostTransportSessionAuthority = createNanoHostTransportSessionAuthority();
 // Recovery can stage files before the live configuration manager is assembled.
 let readFileReserveBytes = () =>
@@ -219,8 +222,9 @@ let readFileReserveBytes = () =>
 const fileAdmission = new FileStorageAdmission(dataRoot, () => BigInt(readFileReserveBytes()));
 getControlStoreWorkerClient().setFileStorageAdmission(dataRoot, fileAdmission);
 const nanoHostSessionDispatch = createProductionNanoHostSessionDispatch({
-  readCreateReceiptRecovery: bindCreateReceiptRecovery(() =>
-    nanoHostStorage.state === 'ready' ? nanoHostStorage.value.owner : undefined
+  readCreateReceiptRecovery: bindCreateReceiptRecovery(
+    () => (nanoHostStorage.state === 'ready' ? nanoHostStorage.value.owner : undefined),
+    isRestartHeld
   ),
   fileAdmission,
   get coreDb() {
@@ -551,8 +555,6 @@ const bootResult = await runBootPhases({
         await recoverServerKnowledgeManagerTurns(sharedStore);
         await recoverWorkspaceAssistantTurns(sharedStore);
         const recoveryStore = sharedStore;
-        // Attempts unfinished at this start are held for the life of the process (restart = interrupt + hold).
-        const restartHeld: RestartHeldAttempts = new Map();
         bootWorkerControlGateway = createDefaultWorkerControlGateway(
           recoveryCoreDb,
           undefined,
@@ -594,7 +596,7 @@ const bootResult = await runBootPhases({
                   commitCloseout: nanoHostStorage.value.owner.classifyRecovery,
                 }
               : {}),
-            isRestartHeld: (attemptId: string) => restartHeld.has(attemptId),
+            isRestartHeld,
           },
           releaseIdentity: requireBootValue(releaseIdentity, 'Release identity was not read.'),
           store: recoveryStore,
@@ -604,6 +606,11 @@ const bootResult = await runBootPhases({
         });
         const recoveryRuntime = workerLifecycleRuntime;
         const recoveryInput = {
+          readNanoHostPreEffectEvidence: (read) => {
+            if (nanoHostStorage.state !== 'ready') return false;
+            const proof = nanoHostStorage.value.owner.read(read);
+            return proof.state === 'ready' && proof.value;
+          },
           executionBackend: requireBootValue(
             recoveryRuntime.turnExecutor.executionBackend,
             'Execution backend was not initialized.'
@@ -916,6 +923,7 @@ const app = createApp({
     });
   },
   mode,
+  isRestartHeld,
   nanoHostSessionDispatch,
   nanoHostStorage,
   enableNanoHostEnrollment: true,

@@ -16,6 +16,7 @@ import {
   schedulerExecutionCorrelation,
 } from './execution-attempts.js';
 import type { ExecutionBackendPort } from './execution-backend.js';
+import { hasNanoHostAttemptPreEffectProof } from './nanohost-attempt-recovery.js';
 import { logRecoveryMaintenanceFailure } from './scheduler-attempt-maintenance-service.js';
 import { releaseExpiredSchedulerPreparation } from './scheduler-dispatch-loop.js';
 
@@ -33,10 +34,12 @@ export interface PreAnchorRecoveryContext {
   /** Set for an unfinished Turn whose attempt may have had effects; it ends interrupted. */
   readonly interrupted?: true;
 }
-/** Generic restart dependencies contain no native liveness or placement policy. */
+/** Boot recovery uses the admitted Native reader and the Workspace publication owner. */
 export interface RunSchedulerRestartRecoveryInput {
   readonly store?: FsStore;
   readonly executionBackend: ExecutionBackendPort;
+  /** Returns true only when the admitted NanoHost owner confirms the evidence read. */
+  readonly readNanoHostPreEffectEvidence?: (read: (sqlite: CoreDb['sqlite']) => boolean) => boolean;
   readonly isTurnExecutionActive?: (turnId: string) => boolean;
   readonly now?: () => string;
   readonly projectRecoveredTurn: (
@@ -68,16 +71,21 @@ export async function runSchedulerRestartRecovery(
     ) {
       let closed: SchedulerExecutionAttemptRecord | undefined;
       try {
-        closed = await closeSchedulerExecutionAttemptWithoutEffects(coreDb, {
-          attemptId: attempt.attemptId,
-          noOutstandingEffects: true,
-          cause: readWorkspaceObservationCutoff(coreDb.dataRoot, attempt)
-            ? 'observation_limit_reached'
-            : 'restart-before-effects',
-          ...(input.now ? { now: input.now } : {}),
-        });
+        const noOutstandingEffects = input.readNanoHostPreEffectEvidence?.((sqlite) =>
+          hasNanoHostAttemptPreEffectProof(coreDb, attempt.attemptId, { sqlite })
+        );
+        if (noOutstandingEffects) {
+          closed = await closeSchedulerExecutionAttemptWithoutEffects(coreDb, {
+            attemptId: attempt.attemptId,
+            noOutstandingEffects,
+            cause: readWorkspaceObservationCutoff(coreDb.dataRoot, attempt)
+              ? 'observation_limit_reached'
+              : 'restart-before-effects',
+            ...(input.now ? { now: input.now } : {}),
+          });
+        }
       } catch {
-        // A contradicted no-effect predicate holds the attempt below.
+        // Unreadable or contradictory evidence holds the attempt below.
       }
       if (closed?.phase === 'closed') {
         try {

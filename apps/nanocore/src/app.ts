@@ -652,6 +652,8 @@ export interface CreateAppOptions {
 
   /** Optional dispatcher bound to the same process-local NanoHost session authority. */
   nanoHostSessionDispatch?: NanoHostSessionDispatch;
+  /** Identifies attempts held by this process's boot recovery. */
+  isRestartHeld?: (attemptId: string) => boolean;
   /** Shared Data Root capacity owner, also used by the boot-created file dispatcher. */
   fileAdmission?: FileStorageAdmission;
   /** Shared worker lifecycle runtime that owns Harness continuations and Turn credentials. */
@@ -1526,8 +1528,9 @@ export function createApp(options: CreateAppOptions = {}): Hono<{ Variables: Aut
   const nanoHostSessionDispatch =
     options.nanoHostSessionDispatch ??
     createProductionNanoHostSessionDispatch({
-      readCreateReceiptRecovery: bindCreateReceiptRecovery(() =>
-        nanoHostStorage.state === 'ready' ? nanoHostStorage.value.owner : undefined
+      readCreateReceiptRecovery: bindCreateReceiptRecovery(
+        () => (nanoHostStorage.state === 'ready' ? nanoHostStorage.value.owner : undefined),
+        options.isRestartHeld
       ),
       fileAdmission,
       nativeStorage: nanoHostStorage,
@@ -1829,6 +1832,7 @@ export function createApp(options: CreateAppOptions = {}): Hono<{ Variables: Aut
                   commitCloseout: nanoHostStorage.value.owner.classifyRecovery,
                 }
               : {}),
+            ...(options.isRestartHeld ? { isRestartHeld: options.isRestartHeld } : {}),
           },
           workerControlGateway,
         }));

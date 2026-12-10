@@ -690,11 +690,15 @@ function hasAppliedLiveCreate(
 
 /** Supplies bounded lookup correlation and exact retirement proof to authenticated transport. */
 export const bindCreateReceiptRecovery =
-  (storageOwner: () => CreateRecoveryStorage | undefined): ReadCreateReceiptRecovery =>
+  (
+    storageOwner: () => CreateRecoveryStorage | undefined,
+    isRestartHeld?: (attemptId: string) => boolean
+  ): ReadCreateReceiptRecovery =>
   async ({ coreDb, target, currentPhysicalEpoch, readNative, retained, seen, budget }) => {
     const queries: CreateReceiptRecoveryLookup[] = [];
     for (const attempt of listOpenSchedulerExecutionAttempts(coreDb)) {
       if (queries.length >= budget) break;
+      if (isRestartHeld?.(attempt.attemptId)) continue;
       if (attempt.backendId !== 'nanohost' || attempt.deadline !== null) continue;
       let subject: ReturnType<typeof readCreateReceiptSubject>;
       try {
@@ -719,7 +723,7 @@ export const bindCreateReceiptRecovery =
         continue;
       }
       // A same-Epoch open intent can still belong to first delivery, even before the live
-      // dispatcher has a pending command. Boot marks surviving Create attempts closing.
+      // dispatcher has a pending command.
       // The dispatcher independently queries an accepted live command on a successor connection.
       if (
         attempt.phase === 'open' &&

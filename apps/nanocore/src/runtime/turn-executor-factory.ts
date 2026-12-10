@@ -492,7 +492,7 @@ export interface CreateConfiguredTurnExecutorOptions {
         readonly harnessTurnLifecycle?: AdmittedNanoHostHarnessTurnLifecycle;
         readonly idleSandbox?: AdmittedNanoHostIdleSandbox;
         readonly advanceIdleCleanup?: (selection: IdleCleanupSelection) => Promise<void>;
-        /** Attempts that a restart interrupted and holds; live cleanup never advances them. */
+        /** Attempts held by boot recovery, shared by admission and idle cleanup. */
         readonly isRestartHeld?: (attemptId: string) => boolean;
       }
     | undefined;
@@ -760,7 +760,8 @@ function createNanoHostWorkerLifecycleRuntime(
     nanoHostRecovery?.harnessTurnLifecycle,
     nanoHostRecovery?.writeStorageAttachment,
     nanoHostRecovery?.idleSandbox,
-    backendPolicyInterception
+    backendPolicyInterception,
+    nanoHostRecovery?.isRestartHeld
   );
   const advanceIdleCleanup = async (selection: IdleCleanupSelection): Promise<void> => {
     if (nanoHostRecovery?.advanceIdleCleanup)
@@ -1411,7 +1412,8 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
     private readonly admittedHarnessTurn?: AdmittedNanoHostHarnessTurnLifecycle,
     private readonly writeStorageAttachment?: WriteNanoHostStorageAttachment,
     private readonly admittedIdleSandbox?: AdmittedNanoHostIdleSandbox,
-    private readonly policyInterception?: () => import('../policy/interception.js').PolicyInterception
+    private readonly policyInterception?: () => import('../policy/interception.js').PolicyInterception,
+    private readonly isRestartHeld?: (attemptId: string) => boolean
   ) {}
 
   private unavailableNanoHostRuntime(): never {
@@ -5058,6 +5060,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
 
   /** An unresolved image-only preparation retains its own scope and holds no Sandbox slot. */
   private holdsSandboxSlot(attemptId: string): boolean {
+    if (this.isRestartHeld?.(attemptId)) return true;
     const attempt = requireSchedulerExecutionAttempt(this.coreDb, attemptId);
     if (
       attempt.phase !== 'closing' ||
@@ -5216,10 +5219,13 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
     );
     if (sandboxOriginPhysicalEpoch === 'pre-witness') return 'capacity-saturated';
     const priorEpoch = sandboxOriginPhysicalEpoch !== currentPhysicalEpoch;
-    const processLocalSandbox =
-      !priorEpoch &&
-      this.sharedSandboxes.get(sandbox.sandboxCompatibilityKey)?.sandboxRuntimeId ===
-        sandbox.sandboxRuntimeId;
+    const localSandbox = this.sharedSandboxes.get(sandbox.sandboxCompatibilityKey);
+    if (
+      !localSandbox ||
+      localSandbox.sandboxRuntimeId !== sandbox.sandboxRuntimeId ||
+      localSandbox.originPhysicalEpoch !== sandboxOriginPhysicalEpoch
+    )
+      return 'capacity-saturated';
     const harnesses = this.readNanoHost((owner) =>
       readIdleSandboxHarnesses(owner, sandbox.sandboxRuntimeId)
     );
@@ -5243,19 +5249,8 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
     ) {
       return 'capacity-saturated';
     }
-    // A process cannot restore an empty physical resident's former private mounts. Retire it
-    // through its original Stop rather than open a child on an unproved wipe after restart.
-    const coldUnboundResident =
-      !processLocalSandbox &&
-      harnesses.every(
-        (harness) => harness.openSessionCount === 0 && harness.activeTurnCount === 0
-      ) &&
-      this.retainedSandboxAgentSessions(sandbox.sandboxBindingRef).length === 0;
     const widenCleanup =
-      !priorEpoch &&
-      (alreadyDraining ||
-        coldUnboundResident ||
-        harnesses.some((harness) => harness.closeCleanupRequired));
+      !priorEpoch && (alreadyDraining || harnesses.some((harness) => harness.closeCleanupRequired));
     const liveSessions = [...this.sessions.values()].filter(
       (session) =>
         session.sharedHarness.sandbox.sandboxBindingRef === sandbox.sandboxBindingRef &&
@@ -5270,6 +5265,8 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       sandboxOriginPhysicalEpoch,
       sandbox.sandboxRuntimeId
     );
+    if (domainAttempts.some(({ attemptId }) => this.isRestartHeld?.(attemptId)))
+      return 'capacity-saturated';
     const replacesParticipant = this.retainedSandboxAgentSessions(sandbox.sandboxBindingRef).some(
       (agentSessionId) => agentSessionId !== environmentPackage.scope.agentSessionId
     );
@@ -5278,7 +5275,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       !widenCleanup &&
       !replacesParticipant &&
       sandbox.sandboxCompatibilityKey === desiredKey &&
-      processLocalSandbox
+      !priorEpoch
     ) {
       const activeBindings = this.readNanoHost(({ sqlite }) =>
         sqlite
@@ -5435,15 +5432,6 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
     ) {
       return 'capacity-saturated';
     }
-    if (
-      !forceRetirement &&
-      !widenCleanup &&
-      !replacesParticipant &&
-      sandbox.sandboxCompatibilityKey === desiredKey &&
-      !priorEpoch
-    ) {
-      return null;
-    }
     const retirementOwner = this.readNanoHost((native) => {
       const placement = readNanoHostOriginalPlacementForSandbox(native, {
         sandboxBindingRef: sandbox.sandboxBindingRef,
@@ -5461,7 +5449,11 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
         return null;
       return getWorkerBackendSession(native, placement.originalCreatorAttemptId);
     });
-    if (!retirementOwner || this.cleanupRecoveryResults.has(retirementOwner.packageSnapshotId)) {
+    if (
+      !retirementOwner ||
+      this.isRestartHeld?.(retirementOwner.attemptId) ||
+      this.cleanupRecoveryResults.has(retirementOwner.packageSnapshotId)
+    ) {
       // The next admission can start retirement only if no live exact Stop producer already owns it.
       return 'capacity-saturated';
     }
@@ -5477,8 +5469,8 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
           binding.nativeHandleState === 'ready' ? binding.nativeHandleDigest : null,
         reusable: false,
       })),
-      bridgeOpen: this.sharedSandboxes.get(sandbox.sandboxCompatibilityKey)?.bridgeOpen ?? true,
-      closeAgentSessions: processLocalSandbox && !forceRetirement && !widenCleanup,
+      bridgeOpen: localSandbox.bridgeOpen,
+      closeAgentSessions: !priorEpoch && !forceRetirement && !widenCleanup,
       closeCleanupRequired: widenCleanup,
       originPhysicalEpoch: sandboxOriginPhysicalEpoch,
       retirementOwner,

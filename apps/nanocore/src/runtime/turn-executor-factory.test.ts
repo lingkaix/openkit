@@ -15703,7 +15703,34 @@ describe('createConfiguredTurnExecutor', () => {
         }
         const second = await entryFor(2, crossThread ? 1 : 0, crossThread ? 1 : 0);
         const negative = corrupted || scenario.endsWith('pre-naming-live') || known || ignored;
-        if (negative) {
+        if (scenario === 'eviction') {
+          const effectsBefore = outside.effects.length;
+          const readResident = () =>
+            readAdmittedTestNanoHostSettled(coreDb, (sqlite) =>
+              sqlite
+                .prepare('SELECT * FROM sandbox_runtime_records WHERE sandbox_binding_ref = ?')
+                .get(originalStorage.currentSandboxBindingRef)
+            );
+          const residentBefore = await readResident();
+          expect(residentBefore).toBeDefined();
+          const admission = await native
+            .admitTurn(second.entry, { ...second, candidateAgentSessionId: second.agentSessionId })
+            .then((admitted) => {
+              joins.push(admitted.cleanup);
+              return admitted;
+            })
+            .catch((error: unknown) => error);
+          expect(outside.effects.slice(effectsBefore).map((effect) => effect.kind)).toEqual([]);
+          expect(admission).toMatchObject({ message: 'Native admission returned without its Turn.' });
+          expect(store.getTurnById(second.entry.turnId).status).toBe('pending');
+          expect(await readResident()).toEqual(residentBefore);
+          expect(
+            await readAdmittedTestNanoHostSettled(coreDb, (sqlite) =>
+              getWorkerStorageBinding({ sqlite }, originalStorage)
+            )
+          ).toEqual(originalStorage);
+          expect(store.getAgentSession(original.id)).toEqual(original);
+        } else if (negative) {
           const effectsBefore = [...outside.effects];
           const commandsBefore = [...commands];
           const storageBefore = readAdmittedTestNanoHost(coreDb, (sqlite) => getWorkerStorageBinding({ sqlite }, originalStorage!));
@@ -15830,26 +15857,6 @@ describe('createConfiguredTurnExecutor', () => {
             expect(
               outside.effects.slice(before).some((effect) => effect.kind === 'sandbox.delete')
             ).toBe(true);
-          if (scenario === 'eviction') {
-            await stop();
-            await restart();
-            const third = await entryFor(3, 0, 0);
-            await run(third, resume);
-            expect(store.getAgentSession(third.agentSessionId).retainedStorage).toEqual({
-              ...original.retainedStorage,
-              attachmentGeneration: readAdmittedTestNanoHost(coreDb, (sqlite) => getWorkerStorageBinding({ sqlite }, original.retainedStorage!))!
-                .attachmentGeneration,
-            });
-            expect(
-              outside.effects
-                .filter((effect) => effect.kind === 'sandbox.create')
-                .map((effect) => (effect.input.storage as { storageRef: string }).storageRef)
-            ).toEqual([
-              original.retainedStorage!.storageRef,
-              next.retainedStorage!.storageRef,
-              original.retainedStorage!.storageRef,
-            ]);
-          }
           for (const effect of outside.effects)
             if (
               effect.kind === 'sandbox.create' &&
