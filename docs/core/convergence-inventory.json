@@ -321,12 +321,6 @@
       ],
       "tests": [
         {
-          "path": "apps/nanocore/src/storage/policy-bridge-entry.test.ts",
-          "lineStart": 1198,
-          "lineEnd": 1198,
-          "name": "S4P W4 — drives Login activate and remove with matching proof, same-family replay, changed affinity/revision and foreign scope refusal, exact departure time, unchanged sibling and zero material resolutions"
-        },
-        {
           "path": "apps/nanocore/src/lib/store-native-products.test.ts",
           "lineStart": 164,
           "lineEnd": 164,
@@ -1941,10 +1935,10 @@
       ],
       "tests": [
         {
-          "path": "apps/nanocore/src/storage/vault-native.test.ts",
-          "lineStart": 802,
-          "lineEnd": 802,
-          "name": "W-F7 ends direct exposures only on exact stored sink proofs across all §6.3 classes"
+          "path": "apps/nanocore/src/storage/s5-v4-main-io.test.ts",
+          "lineStart": 42,
+          "lineEnd": 42,
+          "name": "limits a retirement cover request to its original decision coordinates [S5-V4-D12]"
         }
       ]
     },

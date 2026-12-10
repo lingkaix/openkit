@@ -39,6 +39,7 @@ Remove acquisition, backend access delivery, the discarded exchange state and th
 - `vault-native-codecs.ts`, `vault-native.ts` and `control-store-worker-client.ts`: remove the `thread-login-activate` private kind, codec, and dispatch. The surviving native effect function retains only observation. Keep `thread-login-remove`.
 - `operation-contract.ts`: remove `coreConfirmedLoginFailure`. Update the runtime and storage guides to match.
 - `scripts/structure-baseline.json`: remove eight vanished bridge-unit entries for the exchange and removed native activation branch. No baseline or detector increase.
+- `docs/core/convergence-inventory.json`: `control_threads` drops its retired `policy-bridge-entry.test.ts` S4P W4 witness, because Login activation is refused until its Phase R restore; `store-native-products.test.ts` remains its witness.
 
 ## Reasoning
 
