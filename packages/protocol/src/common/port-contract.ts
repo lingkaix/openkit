@@ -55,7 +55,7 @@ export type PortOutcome<T, Code extends string = string> =
 
 /**
  * Settle one effect using the owner's typed proof of a pre-post refusal. A rollback reported by
- * an effect owner is not, by itself, proof that the request was never posted. Diagnostics stay
+ * an effect owner does not prove that the request remained local. Diagnostics stay
  * with the owner; an unknown result must not include the thrown value or authorize a replay.
  */
 export async function settle<T, Code extends string>(
