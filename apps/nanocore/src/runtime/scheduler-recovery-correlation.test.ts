@@ -155,6 +155,7 @@ it.each(['inspect', 'cancel'] as const)(
       const input = {
         store,
         executionBackend: backend,
+        held: new Map(),
         now: () =>
           operation === 'cancel' ? '2026-07-05T02:00:01.000Z' : '2026-07-05T00:02:00.000Z',
         projectRecoveredTurn: vi.fn(async () => ({ status: 'missing' as const })),
@@ -230,6 +231,7 @@ it('rejects submission evidence from a pending preparation inspection of the sam
     const input = {
       store,
       executionBackend: backend,
+      held: new Map(),
       now,
       projectRecoveredTurn: vi.fn(async () => ({ status: 'missing' as const })),
     };
@@ -402,6 +404,7 @@ it('preserves a submission that commits during preparation expiry', async () => 
     const input = {
       store,
       executionBackend: backend,
+      held: new Map(),
       now: expiredAt,
       projectRecoveredTurn: vi.fn(async () => ({ status: 'missing' as const })),
     };
@@ -496,6 +499,7 @@ it('keeps a delayed original result from changing either attempt after successor
     const input = {
       store,
       executionBackend: backend,
+      held: new Map(),
       now,
       projectRecoveredTurn: vi.fn(async () => ({ status: 'missing' as const })),
     };

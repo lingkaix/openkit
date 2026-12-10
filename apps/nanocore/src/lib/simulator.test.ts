@@ -23,6 +23,7 @@ import { getArtifactReview } from '../artifact-reviews.js';
 import {
   createInMemoryRuntimeConfigSnapshot,
   createRuntimeConfigManager,
+  loadRuntimeConfig,
 } from '../config/runtime-config.js';
 import { createWorkerContextPackageAuthorityReader } from '../context/worker-context-authorities.js';
 import { readWorkerContextPackageTrace } from '../context/worker-context-package.js';
@@ -66,6 +67,7 @@ import {
   admitTestNativeEnvironmentForRoot,
   recordTestNativeRuntimeTarget,
 } from '../test-support/native-environment.js';
+import { createNativeTaskAdmissionFixture } from '../test-support/native-task-admission.js';
 import { operationRequest } from '../test-support/operation-request.js';
 import { TEST_WORKER_RELEASE_IDENTITY } from '../test-support/release-identity.js';
 import { readRetainedBodyBytes } from '../test-support/retained-body-observation.js';
@@ -91,9 +93,10 @@ interface MaterialProposalPublisher {
  * @param registerDemoMembership False when native Demo publication must precede membership.
  * @returns Migrated Core database handles.
  */
-async function createCoreDb(registerDemoMembership = true): Promise<CoreDb> {
+async function createCoreDb(registerDemoMembership = true, selfCheck = true): Promise<CoreDb> {
   // The packaged self-check selects the Native simulator writer before the worker starts.
-  process.env.OPENKIT_INTERNAL_SELF_CHECK_EXECUTOR = '1';
+  if (selfCheck) process.env.OPENKIT_INTERNAL_SELF_CHECK_EXECUTOR = '1';
+  else delete process.env.OPENKIT_INTERNAL_SELF_CHECK_EXECUTOR;
   const coreDb = openCoreDb(mkdtempSync(join(tmpdir(), 'openkit-simulator-route-')));
 
   applyMigrations(coreDb);
@@ -165,16 +168,16 @@ const REMOTE_GIT_URL = 'https://git.example.test/openkit/repository.git';
 async function createRemoteGitProductFixture(
   locator: Readonly<Record<string, unknown>>,
   vaultGrantRef?: string,
-  configuredCanary = false
+  configuredCanary = false,
+  governed = false
 ) {
-  const coreDb = await createCoreDb(false);
+  const coreDb = await createCoreDb(false, !governed);
   const store = await createDemoStore({ dataRoot: coreDb.dataRoot });
   recordWorkspaceOwnerMembership({
     coreDb,
     ownerUserId: 'usr_00000000-0000-7000-8000-000000000001',
     workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
   });
-  const executor = new SimulatedTurnExecutor({ coreDb });
   const providerRegistry = new ProviderRegistry([
     {
       defaultModel: 'openai/gpt-5.2',
@@ -184,7 +187,9 @@ async function createRemoteGitProductFixture(
       models: ['openai/gpt-5.2'],
     },
   ]);
-  const agentSetup = createTestAgentSetup();
+  const agentSetup = createTestAgentSetup(
+    governed ? { requiredCapabilities: ['trusted-worker-inference-relay'] } : {}
+  );
   const manifest = {
     ...agentSetup.manifest,
     workspace: {
@@ -254,7 +259,7 @@ async function createRemoteGitProductFixture(
               workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
             },
           ]
-        : [],
+        : loadRuntimeConfig(coreDb.dataRoot).workspaceConfigs,
       workspaceDataSourceCatalogs: [
         {
           catalog,
@@ -270,9 +275,19 @@ async function createRemoteGitProductFixture(
       ],
     }),
   });
+  const native = governed
+    ? await createNativeTaskAdmissionFixture(coreDb, store, {
+        readRuntimeConfig: () => runtimeConfigManager.current(),
+        workspaceGitBaseline: {
+          commit: REMOTE_GIT_COMMIT,
+          tree: '4b825dc642cb6eb9a060e54bf8d69288fbee4904',
+        },
+      })
+    : undefined;
+  const executor = native?.executor ?? new SimulatedTurnExecutor({ coreDb });
   const app = createApp({ coreDb, runtimeConfigManager, store, turnExecutor: executor });
 
-  return { app, canaryPath, coreDb, executor, store };
+  return { app, canaryPath, coreDb, executor, native, store };
 }
 
 describe('SimulatedTurnExecutor', () => {
@@ -2484,12 +2499,22 @@ describe('SimulatedTurnExecutor', () => {
   });
 
   it('admits one manifest-selected remote Git source without a WorkspaceRepository or host path', async () => {
-    const { app, coreDb, executor, store } = await createRemoteGitProductFixture({
-      commit: REMOTE_GIT_COMMIT,
-      url: REMOTE_GIT_URL,
-    });
+    const { app, coreDb, native, store } = await createRemoteGitProductFixture(
+      {
+        commit: REMOTE_GIT_COMMIT,
+        url: REMOTE_GIT_URL,
+      },
+      undefined,
+      false,
+      true
+    );
+    if (!native) {
+      coreDb.sqlite.close();
+      throw new Error('Governed remote Git fixture has no controlled peer.');
+    }
+    const executor = native.executor;
     const prepareSpy = vi.spyOn(executor, 'prepareAgentSessionForTurn');
-    const startSpy = vi.spyOn(executor, 'startTurn');
+    const startSpy = vi.mocked(executor.startTurn);
     const closeouts = vi.spyOn(productTurnStart, 'observeTurnAdmission');
 
     try {
@@ -2512,6 +2537,9 @@ describe('SimulatedTurnExecutor', () => {
       const turn = (await turnResponse.json()) as { agentSessionId?: string; id?: string };
       expect(turnResponse.status, JSON.stringify(turn)).toBe(202);
       expect(closeouts).toHaveBeenCalledOnce();
+      await executor.launched.promise;
+      executor.completion.resolve();
+      await executor.execution;
       await closeouts.mock.results[0]!.value.closeout;
       await vi.waitFor(() => expect(store.getTurnById(turn.id!).status).toBe('completed'));
       const admissions = coreDb.sqlite
@@ -2548,6 +2576,82 @@ describe('SimulatedTurnExecutor', () => {
       expect(startContext.workspaceRoots?.[0]).not.toHaveProperty('sourcePath');
       expect(JSON.stringify({ admissions, startContext })).not.toContain(coreDb.dataRoot);
     } finally {
+      executor.completion.resolve();
+      await executor.execution.catch(() => undefined);
+      await native.restore();
+      await shutdownControlStoreWorkerClient();
+      vi.restoreAllMocks();
+      coreDb.sqlite.close();
+    }
+  });
+
+  it('refuses a bare simulator remote Git source when current source authority is missing', async () => {
+    const dispatchErrors: unknown[] = [];
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation((...args: unknown[]) => {
+      if (args[0] === 'scheduler_dispatch_failed_after_admission') dispatchErrors.push(args[1]);
+    });
+    const { app, coreDb, executor } = await createRemoteGitProductFixture({
+      commit: REMOTE_GIT_COMMIT,
+      url: REMOTE_GIT_URL,
+    });
+    const prepareSpy = vi.spyOn(executor, 'prepareAgentSessionForTurn');
+    const startSpy = vi.spyOn(executor, 'startTurn');
+    try {
+      let thrown: unknown;
+      let turnResponse: Awaited<ReturnType<typeof app.request>> | undefined;
+      try {
+        turnResponse = await app.request(
+          ...operationRequest(
+            'turn.start',
+            {},
+            {
+              method: 'POST',
+              body: JSON.stringify({
+                workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
+                threadId: 'th_00000000-0000-7000-8000-000000000001',
+                requestId: '0190f4c8-0000-7000-8000-000000000321',
+                input: 'Use the exact remote Git source',
+              }),
+              headers: { 'content-type': 'application/json' },
+            }
+          )
+        );
+      } catch (error) {
+        thrown = error;
+      }
+      await vi.waitFor(
+        () => {
+          expect(prepareSpy.mock.results.length).toBeGreaterThan(0);
+        },
+        { timeout: 10_000 }
+      );
+      let prepareError: unknown;
+      try {
+        await prepareSpy.mock.results[0]!.value;
+      } catch (error) {
+        prepareError = error;
+      }
+      const body =
+        turnResponse && turnResponse.status !== 202
+          ? ((await turnResponse.json()) as { code?: string })
+          : undefined;
+      const refusal = [thrown, prepareError, body].find(
+        (value) =>
+          typeof value === 'object' &&
+          value !== null &&
+          'code' in value &&
+          value.code === 'workspace_data_source_blocked'
+      );
+      expect(refusal).toMatchObject({ code: 'workspace_data_source_blocked' });
+      expect(startSpy).not.toHaveBeenCalled();
+      await vi.waitFor(
+        () => {
+          expect(dispatchErrors.length).toBeGreaterThan(0);
+        },
+        { timeout: 10_000 }
+      );
+    } finally {
+      errorSpy.mockRestore();
       vi.restoreAllMocks();
       coreDb.sqlite.close();
     }

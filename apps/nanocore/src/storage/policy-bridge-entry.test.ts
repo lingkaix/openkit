@@ -19,6 +19,7 @@ import { recordAgentEnvironmentPackageSnapshot } from '../runtime/aep-snapshot-l
 import { resolveAgentEnvironmentPackage } from '../runtime/agent-environment.js';
 import { requireSchedulerExecutionAttempt } from '../runtime/execution-attempt-records.js';
 import { requireHarnessLoginBinding } from '../runtime/harness-login-authority.js';
+import { nanoHostBackendSessionId } from '../runtime/nanohost-effect-identity.js';
 import {
   createNanoHostHarnessRuntime,
   openNanoHostAgentSessionBinding,
@@ -433,11 +434,13 @@ async function fixture() {
     now,
   });
   const sandboxBindingRef = `sandbox-binding:${randomUUID()}`;
+  const incarnationId = allocateEntityId('sbxi');
+  const packageSnapshotId = `aepsnap_${turn.id}_${agentSessionId}`;
   const attempt = recordTestExecutionAttempt(core, {
     entry: admission,
     attemptId: allocateEntityId('attempt'),
     agentSessionId,
-    inputRef: `aepsnap_${turn.id}_${agentSessionId}`,
+    inputRef: packageSnapshotId,
     bindingRef: sandboxBindingRef,
     sessionCompatibilityKey: 'b'.repeat(64),
     now,
@@ -572,7 +575,7 @@ async function fixture() {
     sandboxBindingRef,
     sandboxCompatibilityKey: 'a'.repeat(64),
     sandboxIntegrationBindingRef: integrationRef,
-    sandboxRuntimeId: `sandbox:${randomUUID()}`,
+    sandboxRuntimeId: incarnationId,
     runtimeTargetId: target.targetId,
     timestamp,
   });
@@ -592,6 +595,7 @@ async function fixture() {
     target: ready,
     imageDigest: `sha256:${'a'.repeat(64)}`,
     now,
+    backendSessionId: nanoHostBackendSessionId(incarnationId, packageSnapshotId),
   });
   const lineage = {
     agentSessionId,

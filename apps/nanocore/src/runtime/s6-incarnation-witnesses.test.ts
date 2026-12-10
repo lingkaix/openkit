@@ -5,7 +5,6 @@
  * Covers Core and transport obligations for W1, W2, W3, W9, and W10 at the lowest deciding layer
  * using real producers, real HTTP/2 transport routes, and real cold Core/NanoHost reopens.
  */
-import { createHash } from 'node:crypto';
 import { once } from 'node:events';
 import { mkdtempSync } from 'node:fs';
 import { connect as connectHttp2, createServer as createHttp2Server } from 'node:http2';
@@ -23,6 +22,7 @@ import {
 import { ProviderRegistry } from '../providers/registry.js';
 import { createSchedulerAdmissionEntry } from '../scheduler-records.js';
 import { FileStorageAdmission } from '../storage/artifacts/file-admission.js';
+import { readWorkspaceLifecycleAtRoot } from '../storage/db.js';
 import { readDataRootLayoutMarker } from '../storage/fs-layout.js';
 import { vaultEpochFenceOccurrence } from '../storage/nanohost-epoch-invalidation.js';
 import { readNanoHostEpochInvalidation } from '../storage/nanohost-epoch-invalidation-native.js';
@@ -58,7 +58,11 @@ import {
   shutdownTestStoreWorker,
 } from '../test-support/store.js';
 import { recordWorkspaceOwnerMembership } from '../workspace-membership.js';
-import { createNanoHostEffectRequest } from './nanohost-effect-identity.js';
+import {
+  createNanoHostEffectRequest,
+  nanoHostBackendSessionId,
+  nanoHostSandboxId,
+} from './nanohost-effect-identity.js';
 import { getNanoHostRuntimeTarget } from './nanohost-runtime-target-records.js';
 import {
   createNanoHostSessionDispatch,
@@ -67,6 +71,9 @@ import {
 } from './nanohost-session-dispatch.js';
 import {
   getWorkerBackendSession,
+  readNanoHostCreatorForSession,
+} from './worker-backend-session-records.js';
+import {
   listWorkerBackendSessions,
   recordWorkerBackendSessionMaterializing,
 } from './worker-backend-sessions.js';
@@ -78,7 +85,6 @@ const HEPOCH_PATTERN =
 const HEPOCH_ONE = 'hepoch_019af584-0001-7abc-8123-456789abcdef';
 const HEPOCH_TWO = 'hepoch_019af584-0002-7abc-8123-456789abcdef';
 const VECTOR_SBXI = 'sbxi_019af584-1234-7abc-8123-456789abcdef';
-const VECTOR_NH_NAME = 'nh-keplbp5c6sa3ohuf';
 
 /** Extracts any canonical `sbxi_<uuidv7>` field carried by a Core effect payload or record. */
 function findCanonicalSbxi(record: Record<string, unknown> | undefined): string | undefined {
@@ -295,18 +301,15 @@ async function createTransportWitnessFixture() {
   expect(readiness).toEqual({ status: 204, body: '' });
 
   const incarnationId = VECTOR_SBXI;
-  const sandboxId = VECTOR_NH_NAME;
+  const sandboxId = nanoHostSandboxId(incarnationId);
   const leaseId = testEntityId('attempt', 's6_w9_lease');
   const packageSnapshotId = 'aepsnap_s6_w9';
-  const backendSessionId = `${incarnationId}-${createHash('sha256').update(packageSnapshotId).digest('hex').slice(0, 16)}`;
-  const deleteRequest = createNanoHostEffectRequest(
-    { backendSessionId, packageSnapshotId },
-    leaseId,
-    'sandbox.delete',
-    { incarnationId, sandboxId }
-  );
-  const deleteInput = deleteRequest.input;
-  const requestId = deleteRequest.requestId!;
+  const backendSessionId = nanoHostBackendSessionId(incarnationId, packageSnapshotId);
+  const workspaceGeneration = readWorkspaceLifecycleAtRoot(
+    coreDb.dataRoot,
+    DEMO_WORKSPACE_ID
+  )?.generation;
+  if (workspaceGeneration == null) throw new Error('Fixture Workspace has no active generation.');
 
   const entry = createSchedulerAdmissionEntry(coreDb, {
     backendId: 'nanohost',
@@ -352,8 +355,25 @@ async function createTransportWitnessFixture() {
       workspaceId: DEMO_WORKSPACE_ID,
     },
     now: () => '2026-07-15T00:00:03.000Z',
+    originalReservation: {
+      attachment: { kind: 'compute-only' },
+      dbGeneration: workspaceGeneration,
+      incarnationId,
+      sandboxId,
+    },
     sandboxBindingRef: 'lease-binding:s6_w9',
   });
+  const creator = readAdmittedTestNanoHost(coreDb, (sqlite) => {
+    const session = getWorkerBackendSession({ sqlite }, leaseId);
+    return session ? readNanoHostCreatorForSession({ sqlite }, session) : null;
+  });
+  if (!creator) throw new Error('Fixture Delete has no original Sandbox creator.');
+  const deleteRequest = createNanoHostEffectRequest(creator, creator.attemptId, 'sandbox.delete', {
+    incarnationId,
+    sandboxId,
+  });
+  const deleteInput = deleteRequest.input;
+  const requestId = deleteRequest.requestId!;
   const transition = async (
     toState: 'cleanup-pending' | 'cleanup-failed' | 'physical-cleaned' | 'cleaned'
   ) => {

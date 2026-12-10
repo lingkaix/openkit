@@ -990,6 +990,7 @@ describe('scheduler records', () => {
         now: () => '2026-07-05T00:00:10.000Z',
         firstTerminalCause: 'worker-final-status',
       });
+      const held = new Map();
 
       await runSchedulerRecoveryMaintenance(coreDb, {
         executionBackend: createConfiguredWorkerLifecycleRuntime({
@@ -998,6 +999,7 @@ describe('scheduler records', () => {
           env: {},
           nanoHostRecovery: testNanoHostRecoveryJoins({ value: { owner } }),
         }).turnExecutor.executionBackend!,
+        held,
         projectRecoveredTurn: async () => ({ status: 'failed' as const }),
         now: () => '2026-07-05T00:05:11.000Z',
       });
@@ -1026,6 +1028,7 @@ describe('scheduler records', () => {
           env: {},
           nanoHostRecovery: testNanoHostRecoveryJoins({ value: { owner } }),
         }).turnExecutor.executionBackend!,
+        held,
         projectRecoveredTurn: async () => ({ status: 'failed' as const }),
         now: () => '2026-07-05T00:05:12.000Z',
       });
@@ -1827,6 +1830,7 @@ describe('admitted NanoHost scheduler replacements', () => {
     const closing = release.close('worker-final-status');
     await runSchedulerRecoveryMaintenance(coreDb, {
       executionBackend,
+      held: new Map(),
       projectRecoveredTurn: async () => ({ status: 'failed' as const }),
       now: () => schedulerPastStartup,
     });

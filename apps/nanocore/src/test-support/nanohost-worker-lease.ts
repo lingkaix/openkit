@@ -144,6 +144,8 @@ export async function prepareTestNanoHostHarnessSubmission(
     readonly target: NanoHostRuntimeTargetRecord;
     readonly imageDigest: string;
     readonly now: () => string;
+    /** Resident session identity. The default remains the pre-D3 harness fixture id. */
+    readonly backendSessionId?: string;
   }
 ) {
   const { admission, attemptId, target, imageDigest, now } = input;
@@ -160,7 +162,7 @@ export async function prepareTestNanoHostHarnessSubmission(
     identity: {
       agentSessionId,
       backendKind: 'openshell',
-      backendSessionId: `fixture-harness-${attemptId}`,
+      backendSessionId: input.backendSessionId ?? `fixture-harness-${attemptId}`,
       deploymentId: target.deploymentId,
       packageSnapshotId: inputRef,
       runtimeTargetId: target.targetId,

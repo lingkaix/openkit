@@ -1952,10 +1952,12 @@ describe('scheduler dispatch loop', () => {
           terminalResult: { status: 'queued', reason: 'thread-busy' },
         });
         instant = new Date().toISOString();
+        const held = new Map();
         const sweep = () =>
           runSchedulerRecoveryMaintenance(coreDb, {
             store,
             executionBackend: executor.executionBackend,
+            held,
             now: clock,
             projectRecoveredTurn: async ({ turnId }) => {
               if (store.getTurnById(turnId).status === 'pending')

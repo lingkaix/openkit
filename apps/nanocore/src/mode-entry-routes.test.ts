@@ -43,7 +43,6 @@ import * as productTurnOwners from './runtime/product-turn-start.js';
 import { getSchedulerPreparationClaims } from './runtime/scheduler-dispatch-loop.js';
 import { createConfiguredWorkerLifecycleRuntime } from './runtime/turn-executor-factory.js';
 import type { TurnStartRuntimeContext } from './runtime/types.js';
-import { getWorkerBackendSession } from './runtime/worker-backend-session-records.js';
 import {
   markWorkerBackendWorkspaceHandoffComplete,
   recordWorkerBackendSessionMaterializing,
@@ -64,7 +63,6 @@ import {
   getControlStoreWorkerClient,
   shutdownControlStoreWorkerClient,
 } from './storage/control-store-worker-client.js';
-import { inspectAcceptedNanoHostFinalInDb } from './storage/core-journal-native.js';
 import { openCoreDb, openWorkspaceDb, serverStoragePath } from './storage/db.js';
 import { ensureConfigTemplateSurface } from './storage/fs-layout.js';
 import { applyMigrations } from './storage/migrate.js';
@@ -1933,29 +1931,6 @@ describe('conversation.submit worker acceptance wait', () => {
             itemPublications.push({ itemId: args[0], turnStatus, completion });
           return completion;
         });
-      const observedStart = vi.mocked(executor.startTurn);
-      const start = observedStart.getMockImplementation()!;
-      observedStart.mockImplementation(async (...args) => {
-        try {
-          return await start(...args);
-        } catch (error) {
-          const attemptId = args[3]?.attemptId;
-          if (!attemptId || !native.peerFaults.failFileExport) throw error;
-          const { final, session } = readAdmittedTestNanoHost(coreDb, (sqlite) => ({
-            final: inspectAcceptedNanoHostFinalInDb(coreDb, sqlite, attemptId),
-            session: getWorkerBackendSession({ sqlite }, attemptId),
-          }));
-          if (final.state !== 'settled' || !session) throw error;
-          // Restore the original export before the scheduler loses its live invocation join.
-          native.peerFaults.failFileExport = false;
-          const releaseFault = new Error('Controlled final release hold.');
-          vi.mocked(executor.executionBackend!.release).mockRejectedValueOnce(releaseFault);
-          await expect(native.runtime.reconcileAcceptedFinalStatus(session, final)).rejects.toThrow(
-            releaseFault.message
-          );
-          throw error;
-        }
-      });
       const pending = submit();
       try {
         await executor.launched.promise;
@@ -1995,7 +1970,10 @@ describe('conversation.submit worker acceptance wait', () => {
         });
         expect(executor.nativeLineage).toMatchObject(workerScope);
         native.peerFaults.failedFinal = true;
-        native.peerFaults.failFileExport = true;
+        const releaseFault = new Error('Controlled final release hold.');
+        vi.mocked(executor.executionBackend!.release).mockImplementationOnce(async () => {
+          throw releaseFault;
+        });
         executor.completion.resolve();
         await expect(executor.execution).rejects.toBeDefined();
         await Promise.allSettled(workerLoops);
@@ -2017,7 +1995,7 @@ describe('conversation.submit worker acceptance wait', () => {
           workspaceDb.sqlite.close();
         }
         expect(nativeFinal).toMatchObject({ status: 'failed', stopReason: 'error' });
-        expect(native.peerFaults.failedExportPaths.length).toBeGreaterThan(0);
+        expect(native.peerFaults.failedExportPaths).toHaveLength(0);
         // A failed native final is transport evidence; the real Core owner must publish failure.
         expect(current.status).toBe('failed');
         expect(current.items).toContainEqual(expect.objectContaining(reference));
@@ -2101,6 +2079,93 @@ describe('conversation.submit worker acceptance wait', () => {
       }
     }
   );
+
+  it('retains accepted final evidence when persistent export loss holds closeout', async () => {
+    const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-conversation-export-loss-'));
+    const coreDb = openCoreDb(dataRoot);
+    applyMigrations(coreDb);
+    ensureLocalUser(coreDb);
+    const store = await createDemoStore({ dataRoot });
+    const native = await createNativeTaskAdmissionFixture(coreDb, store);
+    const executor = native.executor;
+    const workerSetup = createTestAgentSetup({
+      requiredCapabilities: ['trusted-worker-inference-relay'],
+    });
+    const nanoHostStorage = await admitTestNativeEnvironmentForRoot(coreDb, workerSetup.manifest);
+    const app = createAppWithWorkspaceAuthority({
+      agentManifests: [workerSetup.manifest],
+      coreDb,
+      nanoHostStorage,
+      dataRoot,
+      fileAdmission: native.fileAdmission,
+      workerControlGateway: native.workerControlGateway,
+      store,
+      turnExecutor: executor,
+      openKitConfig: { defaults: { defaultAgentId: workerSetup.manifest.id } },
+    });
+    recordWorkspaceOwnerMembership({
+      coreDb,
+      ownerUserId: 'usr_00000000-0000-7000-8000-000000000001',
+      workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
+    });
+    const requestId = '0190f4c8-0000-7000-8000-000000000503';
+    const pending = app.request(
+      ...operationRequest(
+        'conversation.submit',
+        {
+          workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
+          threadId: 'th_00000000-0000-7000-8000-000000000001',
+        },
+        {
+          body: conversationBody({
+            input: 'Keep this Task Worker running.',
+            requestId,
+            targetRef: 'new-task-worker',
+          }),
+          headers: { 'content-type': 'application/json' },
+          method: 'POST',
+        }
+      )
+    );
+    try {
+      await executor.launched.promise;
+      const response = await pending;
+      expect(response.status, await response.clone().text()).toBe(202);
+      const accepted = SubmitConversationResponseSchema.parse(await response.json());
+      const workerScope = {
+        workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
+        threadId: accepted.turn.threadId,
+        turnId: accepted.turn.id,
+      };
+      native.peerFaults.failedFinal = true;
+      native.peerFaults.failFileExport = true;
+      executor.completion.resolve();
+      await vi.waitFor(
+        () => {
+          expect(native.peerFaults.failedExportPaths.length).toBeGreaterThan(0);
+        },
+        { timeout: 10_000 }
+      );
+      const nativeFinal = readAdmittedTestNanoHost(coreDb, (sqlite) =>
+        getWorkerControlAcceptedFinalStatus({ sqlite }, executor.nativeLineage!)
+      );
+      const attempts = listSchedulerExecutionAttemptsForTurn(coreDb, workerScope);
+      expect(nativeFinal).toMatchObject({ status: 'failed', stopReason: 'error' });
+      expect(attempts).toEqual([expect.objectContaining({ phase: 'closing', fenceRef: null })]);
+      expect(vi.mocked(executor.executionBackend!.release)).not.toHaveBeenCalled();
+      expect(executor.releaseResults).not.toContainEqual(
+        expect.objectContaining({ state: 'released' })
+      );
+    } finally {
+      executor.completion.resolve();
+      const stopCleanup = new Promise((resolve) => setTimeout(resolve, 1_000));
+      await Promise.race([pending.catch(() => undefined), stopCleanup]);
+      void native.restore();
+      await Promise.race([shutdownControlStoreWorkerClient(), stopCleanup]);
+      coreDb.sqlite.close();
+      rmSync(dataRoot, { force: true, recursive: true });
+    }
+  });
 });
 
 // Simulated continuity still resolves against explicit fixture-owned confirmed image evidence.
