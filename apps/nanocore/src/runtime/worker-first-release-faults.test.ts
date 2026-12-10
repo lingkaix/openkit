@@ -76,6 +76,10 @@ import {
 import { getVaultInjectionReceipt } from '../vault-injection-receipts.js';
 import { recordWorkspaceOwnerMembership } from '../workspace-membership.js';
 import {
+  localCoreJournalIntent,
+  sandboxReleaseRefusalExecutionId,
+} from './core-journal-records.js';
+import {
   requireSchedulerExecutionAttempt,
   schedulerExecutionCorrelation,
 } from './execution-attempt-records.js';
@@ -86,7 +90,11 @@ import {
   createSchedulerExecutionAttempt,
   recordSchedulerExecutionOperation,
 } from './execution-attempts.js';
-import { createExecutionStepJournalReader } from './execution-journal.js';
+import {
+  CORE_SANDBOX_RELEASE_REFUSAL_DEFINITION,
+  createExecutionStepJournalReader,
+  writeExecutionJournalIntent,
+} from './execution-journal.js';
 import type { ExecutionJournalIntent } from './execution-step-journal.js';
 import { commandInputHash } from './idempotent-command.js';
 import { requireNanoHostExecutionAttempt } from './nanohost-attempt-records.js';
@@ -2873,18 +2881,27 @@ it('records one bound release refusal and leaves a foreign Sandbox untouched', a
     expect(reopenReleaseRefusal(f.coreDb)).toEqual([]);
 
     const refused = await f.post(releaseRefusalPoll, mismatchedBuild);
-    expect(refused.status).toBe(409);
-    expect(JSON.parse(refused.body)).toMatchObject({ code: 'worker_release_incompatible' });
+    expect(refused.status).toBe(503);
+    expect(refused.body).toContain('NanoHost Sandbox release refusal is unavailable.');
     expect(f.dispatchedCommands).toEqual([]);
-    expect(reopenReleaseRefusal(f.coreDb)).toEqual([
-      { binding, state: 'intent', phase: 'open', drain: 'draining' },
-    ]);
-    const integration = f.effects.find((effect) => effect.kind === 'bridge.open')?.input
-      .sandboxIntegrationBindingRef;
-    if (typeof integration !== 'string') throw new Error('Fixture Integration binding is missing.');
-    await expect(
-      f.nativeOwner.harnessTurnLifecycle.dispatch({ sandboxIntegrationBindingRef: integration })
-    ).resolves.toBeNull();
+    expect(reopenReleaseRefusal(f.coreDb)).toEqual([]);
+    expect(
+      onNative(f.coreDb, ({ sqlite }) =>
+        sqlite
+          .prepare('SELECT drain_state FROM sandbox_runtime_records WHERE sandbox_binding_ref=?')
+          .get(binding)
+      )
+    ).toEqual({ drain_state: 'accepting' });
+    expect(
+      onNative(f.coreDb, ({ sqlite }) =>
+        sqlite
+          .prepare(`SELECT h.operation_state FROM harness_instance_records h
+            JOIN sandbox_runtime_records s USING (sandbox_runtime_id)
+            WHERE s.sandbox_binding_ref=?`)
+          .pluck()
+          .all(binding)
+      )
+    ).toEqual(['queued']);
     expect(
       onNative(f.coreDb, ({ sqlite }) =>
         sqlite
@@ -3400,14 +3417,38 @@ it('holds compatible carriage while an original Core refusal post is unresolved'
 
 it('keeps the original release refusal held when its resident has disappeared', async () => {
   const f = await bootRefusalFixture();
-  const cut = cutRefusalRequest(nativeRefusalPost, async () => {
-    throw new Error('Stopped before posting Native drain.');
+  const bindingRef = 'sandbox-binding-original';
+  const targetId = 'refusal-boot-host';
+  const executionId = sandboxReleaseRefusalExecutionId(targetId, PHYSICAL_EPOCH, bindingRef);
+  const requestId = executionId.slice('sandbox-release-refusal:'.length);
+  const intent = localCoreJournalIntent({
+    definitionVersion: CORE_SANDBOX_RELEASE_REFUSAL_DEFINITION,
+    executionId,
+    stepId: 'fence',
+    workId: bindingRef,
+    fingerprint: requestId,
+    kind: 'fence',
+    actorId: 'nanohost-release-refusal',
+    inputRefs: [],
+    authorityRefs: ['sandbox-original'],
+    carriage: {
+      operation: 'sandbox.release-refusal',
+      requestId,
+      sequence: null,
+      bindingRef,
+    },
+    timestamp: NOW,
   });
-  try {
-    await expect(f.record()).rejects.toThrow('Stopped before posting Native drain');
-  } finally {
-    cut.mockRestore();
-  }
+  f.coreDb.sqlite.transaction(() => {
+    writeExecutionJournalIntent(f.coreDb, {
+      ...intent,
+      control: {
+        ...intent.control,
+        target: { backendKind: 'openshell', targetId, allocationRef: bindingRef },
+        physicalFenceRefs: [PHYSICAL_EPOCH],
+      },
+    });
+  })();
   mutateAdmittedTestNanoHost(f.coreDb, (sqlite) => {
     sqlite
       .prepare('DELETE FROM sandbox_runtime_records WHERE sandbox_integration_binding_ref=?')

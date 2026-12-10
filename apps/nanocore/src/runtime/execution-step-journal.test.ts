@@ -74,6 +74,7 @@ import {
 import {
   openAdmittedWorkspaceReadDb,
   openCoreDb,
+  openCoreReadDb,
   openWorkspaceDb,
   serverStoragePath,
 } from '../storage/db.js';
@@ -578,16 +579,20 @@ describe('persisted execution journal contracts', () => {
         ...input,
         payload: { ...input.payload, acceptedAt: clock(3000), eventAcceptedAt: clock(3001) },
       };
-      await expect(decide(retry)).resolves.toEqual({
-        kind: mode === 'ordinary' ? 'decided' : 'cancellation-decided',
-        grant,
-        fingerprint: nanoHostWorkerFinalDecisionFingerprint(input),
-        acceptedAt: clock(1000),
-        eventAcceptedAt: clock(1001),
-      });
+      // Owner: refuseWorkerFinalEvidence. An intake without an applied final is not a retry.
+      const unavailableFinal = {
+        code: 'worker_control_final_evidence_unavailable',
+        message: 'Core Worker final owner cannot verify the original final evidence.',
+        status: 503,
+      };
+      await expect(decide(retry)).rejects.toMatchObject(unavailableFinal);
       await expect(
         decide({ ...retry, payload: { ...retry.payload, sequence: 4 } })
-      ).rejects.toMatchObject({ code: 'worker_control_sequence_conflict' });
+      ).rejects.toMatchObject({
+        code: 'worker_control_sequence_conflict',
+        message: 'Worker final conflicts with its retained original.',
+        status: 409,
+      });
       await expect(
         decide({
           ...retry,
@@ -599,7 +604,11 @@ describe('persisted execution journal contracts', () => {
                 : { status: 'completed', stopReason: 'end_turn', evidenceManifestDigests: {} },
           },
         })
-      ).rejects.toMatchObject({ code: 'worker_control_sequence_conflict' });
+      ).rejects.toMatchObject({
+        code: 'worker_control_sequence_conflict',
+        message: 'Worker final conflicts with its retained original.',
+        status: 409,
+      });
       await expect(
         decide({ ...retry, sandboxBindingRef: 'different-binding' })
       ).rejects.toMatchObject({ code: 'worker_control_unauthorized' });
@@ -680,11 +689,35 @@ describe('persisted execution journal contracts', () => {
         receipt: applied.receipt,
       });
       expect(observe(retry)).toEqual({ state: 'inspect-original', receipt: applied.receipt });
-      await expect(decide(retry)).resolves.toMatchObject({
-        kind: 'replay',
-        acceptedAt: clock(1000),
-        eventAcceptedAt: clock(1001),
-      });
+      await expect(decide(input)).rejects.toMatchObject(unavailableFinal);
+      const reader = openCoreReadDb(f.root);
+      try {
+        const readBack = reader.sqlite
+          .transaction(() =>
+            native.sqlite
+              .transaction(() =>
+                admitNanoHostWorkerFinalInDb(
+                  reader,
+                  ControlCoreNanoHostFinalInputSchema.parse(input),
+                  native.sqlite,
+                  'inspect'
+                )
+              )
+              .deferred()
+          )
+          .deferred();
+        expect(readBack).toEqual({
+          kind: 'applied',
+          result: {
+            finalStatusDuplicate: true,
+            eventDuplicate: true,
+            nextFinalStatusSequence: 4,
+            nextEventSequence: 4,
+          },
+        });
+      } finally {
+        reader.sqlite.close();
+      }
       expect(history()).toEqual(settled);
       expect(settled.attempt).toMatchObject({
         phase: 'closing',

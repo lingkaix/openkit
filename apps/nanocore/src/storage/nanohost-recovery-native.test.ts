@@ -99,7 +99,6 @@ import { TEST_CREATE_RECEIPT_STORE_ID } from '../test-support/stock-nanohost-pee
 import { createTestWorkspaceDb, disposeTestStore } from '../test-support/store.js';
 import { recordWorkspaceOwnerMembership } from '../workspace-membership.js';
 import { commandInputHash } from './control-store-input.js';
-import { ControlProductPreconditionError } from './control-store-product-records.js';
 import {
   getControlStoreWorkerClient,
   type NanoHostOwnerBinding,
@@ -114,7 +113,7 @@ import {
   observeAcceptedNanoHostFinalInDb,
   releaseCoreNanoHostTerminalInDb,
 } from './core-journal-native.js';
-import { openCoreDb, openWorkspaceReadDb } from './db.js';
+import { openCoreDb, openCoreReadDb, openWorkspaceReadDb } from './db.js';
 import { applyMigrations } from './migrate.js';
 import type { NanoHostWorkerRecoveryState } from './nanohost-recovery-codecs.js';
 import {
@@ -1116,12 +1115,17 @@ it('refuses a stale Native final before Core intake and preserves the valid canc
   expect(() => intake({ ...valid, payload: { ...valid.payload, sequence: 7 } })).toThrow(
     expect.objectContaining({ code: 'worker_control_sequence_conflict', status: 409 })
   );
+  const unavailableFinal = {
+    code: 'worker_control_final_evidence_unavailable',
+    message: 'Core Worker final owner cannot verify the original final evidence.',
+    status: 503,
+  };
   expect(() =>
     core.sqlite.transaction(() => admitNanoHostWorkerFinalInDb(core, valid, f.owner.sqlite))()
-  ).toThrow(ControlProductPreconditionError);
+  ).toThrow(expect.objectContaining(unavailableFinal));
   const { final: orphan } = workerFinalSequenceInputs(lineage, valid.payload);
   f.owner.setup((sqlite) => acceptWorkerControlSequence({ sqlite }, orphan));
-  expect(() => intake(valid)).toThrow(ControlProductPreconditionError);
+  expect(() => intake(valid)).toThrow(expect.objectContaining(unavailableFinal));
   f.owner.setup((sqlite) =>
     sqlite
       .prepare("DELETE FROM worker_control_sequence_fingerprints WHERE operation = 'final_status'")
@@ -1145,7 +1149,7 @@ it('refuses a stale Native final before Core intake and preserves the valid canc
     ...valid,
     payload: { ...valid.payload, acceptedAt: classifiedAt, eventAcceptedAt: classifiedAt },
   };
-  expect(intake(retry)).toEqual(decision);
+  expect(() => intake(retry)).toThrow(expect.objectContaining(unavailableFinal));
   expect(getWorkerControlAcceptedFinalStatus(f.owner, lineage)).toBeNull();
 
   const final = (input: ControlWorkerFinalStatusCommand, decision: ReturnType<typeof intake>) =>
@@ -1166,13 +1170,38 @@ it('refuses a stale Native final before Core intake and preserves the valid canc
     status: 'accepted',
     finalStatusDuplicate: true,
     eventDuplicate: true,
+    nextFinalStatusSequence: 9,
+    nextEventSequence: 9,
   });
-  const replay = intake(retry);
-  expect(replay).toEqual({ ...decision, kind: 'replay' });
-  await expect(final(retry, replay)).resolves.toMatchObject({
-    finalStatusDuplicate: true,
-    eventDuplicate: true,
-  });
+  const applied = core.sqlite
+    .transaction(() =>
+      readNative(() => observeAcceptedNanoHostFinalInDb(core, valid, f.owner.sqlite))
+    )
+    .immediate();
+  expect(applied).toMatchObject({ state: 'applied', receipt: { disposition: 'applied' } });
+  const readBack = (command: ControlWorkerFinalStatusCommand) => {
+    const reader = openCoreReadDb(root);
+    try {
+      return reader.sqlite
+        .transaction(() =>
+          readNative(() => admitNanoHostWorkerFinalInDb(reader, command, f.owner.sqlite, 'inspect'))
+        )
+        .deferred();
+    } finally {
+      reader.sqlite.close();
+    }
+  };
+  const appliedReadback = {
+    kind: 'applied' as const,
+    result: {
+      finalStatusDuplicate: true,
+      eventDuplicate: true,
+      nextFinalStatusSequence: 9,
+      nextEventSequence: 9,
+    },
+  };
+  expect(readBack(valid)).toEqual(appliedReadback);
+  expect(readBack(retry)).toEqual(appliedReadback);
   expect(getWorkerControlAcceptedFinalStatus(f.owner, lineage)).toMatchObject({
     acceptedAt,
     status: 'cancelled',
