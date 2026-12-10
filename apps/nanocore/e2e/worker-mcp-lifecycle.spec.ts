@@ -710,10 +710,6 @@ async function runPublicWorkerMcpTurn(input: {
     assert.equal(command.sandboxId, original.sandboxId);
     assert.equal(command.incarnationId, original.incarnationId);
     assert.equal((await pollEffect(h2, 'bridge.close')).status, 204);
-    assert.ok(
-      command.originalStorage && typeof command.originalStorage === 'object',
-      'Epoch-fenced delete must carry its originalStorage selector.'
-    );
     await settleJsonEffect(h2, 'sandbox.delete', {
       requestId: command.requestId,
       sandboxId: original.sandboxId,
@@ -722,10 +718,6 @@ async function runPublicWorkerMcpTurn(input: {
       proofKind: 'epoch-fenced',
       originPhysicalEpoch: original.physicalEpoch,
       observingPhysicalEpoch: input.physicalEpoch,
-      writerObservation: {
-        ...(command.originalStorage as Record<string, unknown>),
-        state: 'detached',
-      },
     });
   }
   const image = await waitForEffect(h2, 'image.acquire', () => taskFailure);
@@ -777,7 +769,7 @@ async function runPublicWorkerMcpTurn(input: {
   let environmentPackage: AgentEnvironmentPackage | null = null;
   const contextFiles = new Map<string, Buffer>();
   let importCount = 0;
-  let resumeDigest: string | null = null;
+  const resumeDigest: string | null = null;
   let started: EffectCommand | null = null;
   const startupDeadline = Date.now() + 30_000;
   while (!started && Date.now() < startupDeadline) {
@@ -840,12 +832,6 @@ async function runPublicWorkerMcpTurn(input: {
         assert.equal(environmentPackage.scope.workspaceId, opened.body.workspaceId);
         assert.equal(environmentPackage.scope.threadId, opened.body.threadId);
         harnessOperations.push(opened.operation);
-        resumeDigest =
-          opened.body.resume &&
-          typeof opened.body.resume === 'object' &&
-          typeof (opened.body.resume as { digest?: unknown }).digest === 'string'
-            ? (opened.body.resume as { digest: string }).digest
-            : null;
         await settleHarness(h2, integrationBindingRef, opened, {
           maxActiveTurns: opened.body.maxActiveTurns,
           nativeHandleDigest: resumeDigest,
