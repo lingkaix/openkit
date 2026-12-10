@@ -58,6 +58,7 @@ export const ControlWorkerFinalStatusRefusalSchema = z
       'worker_control_lease_not_live',
       'worker_control_sequence_conflict',
       'worker_control_sequence_stale',
+      'worker_control_final_evidence_unavailable',
     ]),
     message: z.string(),
     status: z.union([z.literal(401), z.literal(403), z.literal(409), z.literal(503)]),
@@ -73,4 +74,13 @@ export class WorkerFinalStatusRefusal extends Error {
   ) {
     super(message);
   }
+}
+
+/** The deciding Core owner has no verified final outcome to acknowledge. */
+export function refuseWorkerFinalEvidence(): never {
+  throw new WorkerFinalStatusRefusal(
+    'worker_control_final_evidence_unavailable',
+    'Core Worker final owner cannot verify the original final evidence.',
+    503
+  );
 }

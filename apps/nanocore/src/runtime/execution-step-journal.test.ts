@@ -997,13 +997,31 @@ describe('persisted execution journal contracts', () => {
         },
       };
       if (admitted) {
-        await admitted.value.owner.workerControlFinalStatus(finalInput);
-        expect(
-          inspectAcceptedNanoHostFinalInDb(f.db, native.sqlite, attempt.attemptId)
-        ).toMatchObject({
-          state: 'settled',
-          grant,
-        });
+        const owner = admitted.value.owner;
+        const first = await owner.workerControlFinalStatus(finalInput);
+        expect(first).toMatchObject({ finalStatusDuplicate: false, eventDuplicate: false });
+        const applied = inspectAcceptedNanoHostFinalInDb(f.db, native.sqlite, attempt.attemptId);
+        expect(applied).toMatchObject({ state: 'settled', grant });
+        if (terminalCase?.decision === 'release') {
+          const retry = {
+            ...finalInput,
+            payload: { ...finalInput.payload, acceptedAt: physicalAt, eventAcceptedAt: physicalAt },
+          };
+          await expect(owner.workerControlFinalStatus(retry)).resolves.toEqual({
+            ...first,
+            finalStatusDuplicate: true,
+            eventDuplicate: true,
+          });
+          await expect(
+            owner.workerControlFinalStatus({ ...retry, payload: { ...retry.payload, sequence: 3 } })
+          ).rejects.toMatchObject({
+            commit: 'not-committed',
+            domain: { code: 'worker_control_sequence_conflict' },
+          });
+          expect(inspectAcceptedNanoHostFinalInDb(f.db, native.sqlite, attempt.attemptId)).toEqual(
+            applied
+          );
+        }
       } else {
         f.db.sqlite.transaction(() =>
           native.sqlite

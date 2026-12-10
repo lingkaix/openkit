@@ -264,6 +264,8 @@ import {
 import { BackendSessionRefusal } from './worker-backend-session-codecs.js';
 import {
   type ControlWorkerFinalStatusCommand,
+  type ControlWorkerFinalStatusResult,
+  refuseWorkerFinalEvidence,
   WorkerFinalStatusRefusal,
 } from './worker-control-final-status-codecs.js';
 import {
@@ -1046,42 +1048,64 @@ function coreWorkerFinalProposal(
   };
 }
 
-/** Retains the first authenticated final intake and its clocks without accepting a Native result. */
+type WorkerFinalInspection =
+  | { readonly kind: 'new' }
+  | { readonly kind: 'applied'; readonly result: ControlWorkerFinalStatusResult };
+
+/** Checks a pinned pair before post, or rechecks it in the deciding Core writer transaction. */
 export function admitNanoHostWorkerFinalInDb(
   db: CoreDb,
   input: FinalCommand,
   sqlite: FinalNativeReader
-): NanoHostWorkerFinalDecision {
-  if (!db.sqlite.inTransaction || db.sqlite.readonly)
-    throw new ExecutionAttemptRefusal('Worker final requires the Core writer transaction.');
-  return db.sqlite.transaction((): NanoHostWorkerFinalDecision => {
+): NanoHostWorkerFinalDecision;
+export function admitNanoHostWorkerFinalInDb(
+  db: CoreDb,
+  input: FinalCommand,
+  sqlite: FinalNativeReader,
+  mode: 'inspect'
+): WorkerFinalInspection;
+export function admitNanoHostWorkerFinalInDb(
+  db: CoreDb,
+  input: FinalCommand,
+  sqlite: FinalNativeReader,
+  mode?: 'inspect'
+): NanoHostWorkerFinalDecision | WorkerFinalInspection {
+  if (
+    !db.sqlite.inTransaction ||
+    db.sqlite.readonly !== (mode === 'inspect') ||
+    !sqlite.readonly ||
+    !sqlite.inTransaction
+  )
+    refuseWorkerFinalEvidence();
+  return db.sqlite.transaction((): NanoHostWorkerFinalDecision | WorkerFinalInspection => {
     const { native, grant } = readOriginalWorkerFinalBinding(db, sqlite, input);
-    const { acceptedAt: now, eventAcceptedAt, terminalData, sequence } = input.payload;
+    const { acceptedAt: now, eventAcceptedAt, terminalData } = input.payload;
     const observedAt = new Date(now).toISOString();
-    if (grant.deadline <= observedAt) workerFinalBindingRefusal('attempt-not-live');
     const prior = readCoreWorkerFinalIntake(db, grant, input);
     if (getWorkerControlAcceptedFinalStatus({ sqlite }, input.lineage)) {
       if (!prior || !hasExactNativeWorkerFinal(sqlite, input, prior)) workerFinalConflict();
-      return { ...prior, kind: 'replay' };
+      const applied = inspectAcceptedNanoHostFinalInDb(db, sqlite, grant.attemptId);
+      if (applied.state !== 'settled' || mode !== 'inspect') refuseWorkerFinalEvidence();
+      const sequences = inspectNanoHostWorkerFinalSequences(
+        { sqlite },
+        input.lineage,
+        input.payload
+      );
+      if (
+        sequences.status !== 'accepted' ||
+        !sequences.finalStatusDuplicate ||
+        !sequences.eventDuplicate
+      )
+        workerFinalConflict();
+      const { status: _status, ...result } = sequences;
+      return { kind: 'applied', result };
     }
+    // A decided intake without its applied outcome does not authorize replay.
+    if (prior || hasSurvivingNanoHostFinalEvidence(db, sqlite, grant.attemptId, native.session))
+      refuseWorkerFinalEvidence();
+    if (grant.deadline <= observedAt) workerFinalBindingRefusal('attempt-not-live');
     const live = nanoHostWorkerBindingLiveness(native, observedAt);
     const cancellation = nanoHostWorkerCancellationFinalEligible(sqlite, native, observedAt);
-    if (prior) {
-      const pendingOrdinary =
-        prior.kind === 'decided' &&
-        native.currentPlacement &&
-        native.attempt.phase === 'closing' &&
-        native.attempt.terminalCause === 'worker-final-status' &&
-        native.attempt.fenceRef === null &&
-        native.proof.recoveryState === null &&
-        native.proof.heartbeatDeadline > observedAt;
-      if (
-        Date.parse(now) < Date.parse(prior.acceptedAt) ||
-        !(pendingOrdinary || (prior.kind === 'cancellation-decided' && cancellation))
-      )
-        workerFinalBindingRefusal(live.status === 'rejected' ? live.reason : 'attempt-not-live');
-      return prior;
-    }
     if (live.status === 'rejected' && !cancellation) workerFinalBindingRefusal(live.reason);
     if (
       cancellation &&
@@ -1109,9 +1133,8 @@ export function admitNanoHostWorkerFinalInDb(
     }
     if (sequences.status !== 'accepted')
       throw new WorkerFinalStatusRefusal(sequences.code, sequences.message, 409);
-    // A retained final fingerprint requires the accepted final record checked above.
-    if (sequences.finalStatusDuplicate) throw new ControlProductPreconditionError();
-
+    if (sequences.finalStatusDuplicate || sequences.eventDuplicate) refuseWorkerFinalEvidence();
+    if (mode === 'inspect') return { kind: 'new' };
     const decision: NanoHostWorkerFinalDecision = {
       kind: cancellation ? 'cancellation-decided' : 'decided',
       grant,
@@ -1119,12 +1142,17 @@ export function admitNanoHostWorkerFinalInDb(
       acceptedAt: now,
       eventAcceptedAt,
     };
-    const proposal = coreWorkerFinalProposal(db, decision, finalIntakeStepId, sequence);
+    const proposal = coreWorkerFinalProposal(
+      db,
+      decision,
+      finalIntakeStepId,
+      input.payload.sequence
+    );
     const entry = writeExecutionJournalIntent(db, proposal);
     const attempt = markSchedulerExecutionAttemptClosing(db, {
       attemptId: grant.attemptId,
       cause: 'worker-final-status',
-      now: () => now,
+      now: () => decision.acceptedAt,
     });
     const root = readExecutionJournalRoot(db, grant.execution);
     settleExecutionJournalStep(db, {
@@ -1239,9 +1267,6 @@ export function observeAcceptedNanoHostFinalInDb(
       : { state: result.state };
   })();
 }
-
-/** Why K8b recovery holds an accepted Native final instead of handing it to closeout. */
-export type NanoHostAcceptedFinalHold = 'missing' | 'duplicate' | 'conflict' | 'unknown';
 
 /** The original proof that one accepted Native final carries across restart. */
 interface NanoHostAcceptedFinalProof {
@@ -1388,12 +1413,11 @@ export type NanoHostAcceptedFinalCommitment = NanoHostAcceptedFinalProof & {
 export type NanoHostAcceptedFinalReadback =
   | NanoHostAcceptedFinalCommitment
   | (NanoHostAcceptedFinalProof & { readonly state: 'native-only'; readonly receipt: null })
-  | { readonly state: 'held'; readonly reason: NanoHostAcceptedFinalHold };
+  | { readonly state: 'no-native-final' };
 
 /**
  * Joins the original accepted Native final to its original Core intake and receipt without writing.
- * Recovery never calls the deciding observer, which commits a receipt on absence. Missing, duplicate,
- * unreadable or contradictory proof holds.
+ * `no-native-final` says only that the Native final row is absent. Inconsistent evidence refuses the read.
  *
  * @param db Core snapshot that holds the original submitted grant, intake and receipt.
  * @param sqlite Admitted read-only NanoHost snapshot.
@@ -1404,8 +1428,7 @@ export function inspectAcceptedNanoHostFinalInDb(
   sqlite: FinalNativeReader,
   attemptId: string
 ): NanoHostAcceptedFinalReadback {
-  const held = (reason: NanoHostAcceptedFinalHold) => ({ state: 'held', reason }) as const;
-  if (!sqlite.readonly) return held('unknown');
+  if (!sqlite.readonly) refuseWorkerFinalEvidence();
   try {
     const inspect = () =>
       db.sqlite
@@ -1413,7 +1436,7 @@ export function inspectAcceptedNanoHostFinalInDb(
           const original = readRetainedNanoHostSubmission(db, attemptId);
           const route =
             original && readNanoHostWorkerRouteBinding({ sqlite }, original.lease.grant);
-          if (!original || !route) return held('missing');
+          if (!original || !route) refuseWorkerFinalEvidence();
           const { grant } = original.lease;
           const expected = nanoHostWorkerLineage(original);
           const records = sqlite
@@ -1436,8 +1459,8 @@ export function inspectAcceptedNanoHostFinalInDb(
             recordJson: string;
             acceptedAt: string;
           }[];
-          if (records.length === 0) return held('missing');
-          if (records.length !== 1) return held('duplicate');
+          if (records.length === 0) return { state: 'no-native-final' };
+          if (records.length !== 1) refuseWorkerFinalEvidence();
           const [final] = records as [(typeof records)[number]];
           const { sequence } = final;
           // Uniqueness is checked at the original terminal sequence, then its lineage and canonical key.
@@ -1457,14 +1480,13 @@ export function inspectAcceptedNanoHostFinalInDb(
             recordJson: string;
             acceptedAt: string;
           })[];
-          if (events.length === 0) return held('missing');
-          if (events.length !== 1) return held('duplicate');
+          if (events.length !== 1) refuseWorkerFinalEvidence();
           const [terminal] = events as [(typeof events)[number]];
           if (
             !hasNativeLineageColumns(terminal, expected) ||
             terminal.recordKey !== String(sequence)
           )
-            return held('conflict');
+            refuseWorkerFinalEvidence();
           // The Native pair verifier below rechecks both records, both receipts and both clocks.
           const {
             acceptedAt: _acceptedAt,
@@ -1479,7 +1501,7 @@ export function inspectAcceptedNanoHostFinalInDb(
             !event.lineage ||
             !matchesNanoHostWorkerLineage(original, event.lineage)
           )
-            return held('conflict');
+            refuseWorkerFinalEvidence();
           // The carried lineage and the historical control route hash rebuild the original intake fingerprint.
           const command: FinalCommand = {
             lineage: event.lineage,
@@ -1501,10 +1523,10 @@ export function inspectAcceptedNanoHostFinalInDb(
           };
           // The receipt key uses the session deployment, so the original submission placement comes first.
           if (!hasOriginalSubmissionPlacement(db, sqlite, grant, expected, session))
-            return held('conflict');
+            refuseWorkerFinalEvidence();
           const intake = readCoreWorkerFinalIntake(db, grant, command);
-          if (!intake) return held('missing');
-          if (!hasExactNativeWorkerFinal(sqlite, command, intake)) return held('conflict');
+          if (!intake || !hasExactNativeWorkerFinal(sqlite, command, intake))
+            refuseWorkerFinalEvidence();
           // Both Native sequence receipts must carry the original lineage, not only its fingerprints.
           const receipts = sqlite
             .prepare(`SELECT workspace_id AS workspaceId, thread_id AS threadId, turn_id AS turnId,
@@ -1520,7 +1542,7 @@ export function inspectAcceptedNanoHostFinalInDb(
             receipts.length !== 2 ||
             !receipts.every((row) => hasNativeLineageColumns(row, expected))
           )
-            return held('conflict');
+            refuseWorkerFinalEvidence();
           const { intent } = acceptedNanoHostFinalReceiptIntent(
             session.deploymentId,
             intake,
@@ -1532,7 +1554,8 @@ export function inspectAcceptedNanoHostFinalInDb(
             intent,
             hasCompleteExecutionHistory(db, grant.execution)
           );
-          if (receipt.state !== 'settled' && receipt.state !== 'absent') return held(receipt.state);
+          if (receipt.state !== 'settled' && receipt.state !== 'absent')
+            refuseWorkerFinalEvidence();
           const { terminalData: data } = command.payload;
           const proof: NanoHostAcceptedFinalProof = {
             grant,
@@ -1556,9 +1579,8 @@ export function inspectAcceptedNanoHostFinalInDb(
         .deferred();
     // One deferred Native read transaction pins every Native record and receipt of this readback.
     return sqlite.inTransaction ? inspect() : sqlite.transaction(inspect).deferred();
-  } catch (error) {
-    if (error instanceof WorkerFinalStatusRefusal) return held('conflict');
-    return held('unknown');
+  } catch {
+    return refuseWorkerFinalEvidence();
   }
 }
 
@@ -1590,11 +1612,11 @@ export function hasSurvivingNanoHostFinalEvidence(
   if (
     sqlite
       .prepare(`SELECT 1 FROM worker_control_records
-      WHERE agent_session_id=? AND package_snapshot_id=? AND operation='event_append'
-        AND ${terminal('record_json')}
+      WHERE agent_session_id=? AND package_snapshot_id=?
+        AND (operation='final_status' OR (operation='event_append' AND ${terminal('record_json')}))
       UNION ALL SELECT 1 FROM worker_control_sequence_fingerprints
-      WHERE agent_session_id=? AND package_snapshot_id=? AND operation='event_append'
-        AND ${terminal('fingerprint')}`)
+      WHERE agent_session_id=? AND package_snapshot_id=?
+        AND (operation='final_status' OR (operation='event_append' AND ${terminal('fingerprint')}))`)
       .get(agentSessionId, packageSnapshotId, agentSessionId, packageSnapshotId)
   )
     return true;
@@ -1625,7 +1647,7 @@ export type NanoHostFinalCloseDecision =
 
 /**
  * Recomputes the close decision from one Core snapshot and one admitted Native snapshot.
- * Settled, contradictory or unreadable proof returns `held`.
+ * Applied finals use their own closeout. Contradictory or unreadable evidence refuses this route.
  *
  * @param db Core snapshot that holds the original submitted grant, intake and receipt.
  * @param sqlite Admitted read-only NanoHost snapshot.
@@ -1637,22 +1659,15 @@ export function readNanoHostFinalCloseDecision(
   sqlite: FinalNativeReader,
   attemptId: string,
   session: NanoHostAcceptedFinalProof['session']
-): NanoHostFinalCloseDecision | { readonly state: 'held' } {
+): NanoHostFinalCloseDecision {
   const readback = inspectAcceptedNanoHostFinalInDb(db, sqlite, attemptId);
   if (readback.state === 'native-only') return readback;
-  if (readback.state !== 'held' || readback.reason !== 'missing') return { state: 'held' };
-  const original = readRetainedNanoHostSubmission(db, attemptId);
-  if (!original) return { state: 'held' };
-  const { agentSessionId, packageSnapshotId } = nanoHostWorkerLineage(original);
-  const final = sqlite
-    .prepare(`SELECT 1 FROM worker_control_records
-      WHERE agent_session_id=? AND package_snapshot_id=? AND operation='final_status'
-      UNION ALL SELECT 1 FROM worker_control_sequence_fingerprints
-      WHERE agent_session_id=? AND package_snapshot_id=? AND operation='final_status'`)
-    .get(agentSessionId, packageSnapshotId, agentSessionId, packageSnapshotId);
-  return final || hasSurvivingNanoHostFinalEvidence(db, sqlite, attemptId, session)
-    ? { state: 'held' }
-    : { state: 'absent' };
+  if (
+    readback.state !== 'no-native-final' ||
+    hasSurvivingNanoHostFinalEvidence(db, sqlite, attemptId, session)
+  )
+    refuseWorkerFinalEvidence();
+  return { state: 'absent' };
 }
 
 /** Reads the exact currently live route under the admitted Core and Native snapshots. */

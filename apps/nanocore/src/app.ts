@@ -298,6 +298,7 @@ import {
   type NanoHostOwnerBinding,
 } from './storage/control-store-worker-client.js';
 import {
+  admitNanoHostWorkerFinalInDb,
   captureSecurityCanaryAuditObservation,
   inspectCoreNanoHostRecoveryRelease,
   inspectCoreNanoHostTerminalRelease,
@@ -885,6 +886,7 @@ export async function prepareNanoHostOwner(
     coreDb.dataRoot,
     {
       captureCanaryAuditObservation: captureSecurityCanaryAuditObservation,
+      inspectWorkerFinalIntake: admitNanoHostWorkerFinalInDb,
       isEnrollmentAdministrator: isCurrentDeploymentAdministrator,
       terminalRelease: {
         inspect: inspectCoreNanoHostTerminalRelease,

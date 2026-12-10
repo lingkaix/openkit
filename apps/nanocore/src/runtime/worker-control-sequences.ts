@@ -126,6 +126,8 @@ export function inspectNanoHostWorkerFinalSequences(
     status: 'accepted' as const,
     finalStatusDuplicate: finalSequence.duplicate,
     eventDuplicate: eventSequence.duplicate,
+    nextFinalStatusSequence: finalSequence.nextExpectedSequence,
+    nextEventSequence: eventSequence.nextExpectedSequence,
   };
 }
 

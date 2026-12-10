@@ -2065,7 +2065,6 @@ function applyNanoHostRecoveryClose(
         if (captured.finalHash !== undefined) {
           const final = readNanoHostFinalCloseDecision(core, sqlite, input.attemptId, session);
           if (
-            final.state === 'held' ||
             (final.state === 'native-only' &&
               (input.observedAt === undefined || input.observedAt < lease.grant.deadline)) ||
             hashNanoHostFinalDecision(final) !== captured.finalHash

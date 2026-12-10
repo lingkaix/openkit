@@ -326,6 +326,7 @@ import {
   readCoreJournalLineage,
 } from './core-journal-codecs.js';
 import type {
+  admitNanoHostWorkerFinalInDb,
   captureSecurityCanaryAuditObservation,
   inspectCoreNanoHostRecoveryRelease,
   inspectCoreNanoHostTerminalRelease,
@@ -467,9 +468,10 @@ import {
   type ControlBackendSessionInput,
   type ControlBackendSessionResult,
 } from './worker-backend-session-codecs.js';
-import type {
-  ControlWorkerFinalStatusCommand,
-  ControlWorkerFinalStatusResult,
+import {
+  type ControlWorkerFinalStatusCommand,
+  type ControlWorkerFinalStatusResult,
+  WorkerFinalStatusRefusal,
 } from './worker-control-final-status-codecs.js';
 import type {
   ControlWorkerHeartbeatCommand,
@@ -757,6 +759,12 @@ async function prepareNanoHostReleaseWorkspace(
 /** NanoHost composition supplies the landed readers over the admitted query-only connection. */
 interface NanoHostOwnerReaders {
   readonly captureCanaryAuditObservation?: typeof captureSecurityCanaryAuditObservation;
+  readonly inspectWorkerFinalIntake?: (
+    db: CoreDb,
+    input: ControlWorkerFinalStatusCommand,
+    sqlite: Database.Database,
+    mode: 'inspect'
+  ) => ReturnType<typeof admitNanoHostWorkerFinalInDb>;
   readonly terminalRelease?: {
     readonly inspect: typeof inspectCoreNanoHostTerminalRelease;
     readonly inspectRecovery: typeof inspectCoreNanoHostRecoveryRelease;
@@ -4729,13 +4737,42 @@ class ControlStoreWorkerClient {
         input
       ) => {
         const original = structuredClone(input);
-        const intake = await withNativeReadForCore((core, openingRequestId, ownerIdentity) =>
-          this.workerControlFinalStage(core.command.database, original, {
-            kind: 'intake',
-            openingRequestId,
-            ownerIdentity,
-          })
+        const intake = await withNativeReadForCore(
+          async (core, openingRequestId, ownerIdentity) => {
+            let inspected: ReturnType<typeof admitNanoHostWorkerFinalInDb>;
+            try {
+              const inspect = readers.inspectWorkerFinalIntake;
+              if (!core.identity || !inspect)
+                throw new ServerOwnerAdmissionError('recovery-required');
+              inspected = readRefusalCore(core.identity, (db) =>
+                db.sqlite
+                  .transaction(() =>
+                    readCurrent((sqlite) =>
+                      sqlite.transaction(() => inspect(db, original, sqlite, 'inspect')).deferred()
+                    )
+                  )
+                  .deferred()
+              );
+            } catch (error) {
+              if (error instanceof WorkerFinalStatusRefusal)
+                throw new ControlStoreWorkerError('precondition', 'not-committed', {
+                  operation: 'worker-control-final-status',
+                  code: error.code,
+                  message: error.message,
+                  status: error.status,
+                });
+              throw new ControlStoreWorkerError('owner-recovery-required', 'not-committed');
+            }
+            return inspected.kind === 'applied'
+              ? inspected
+              : this.workerControlFinalStage(core.command.database, original, {
+                  kind: 'intake',
+                  openingRequestId,
+                  ownerIdentity,
+                });
+          }
         );
+        if ('kind' in intake && intake.kind === 'applied') return intake.result;
         if (!('kind' in intake) || intake.kind !== 'intake')
           throw new ControlStoreWorkerError('integrity', 'unknown');
         const settled = await writeWorkerObservation((coreIdentity) =>
