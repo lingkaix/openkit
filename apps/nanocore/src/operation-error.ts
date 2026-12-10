@@ -1,6 +1,7 @@
 import { OperationError } from './operation-error-core.js';
 
 export {
+  ConvergenceRemovedError,
   OperationError,
   type OperationErrorOptions,
   WorkspaceCaptureAdmissionError,

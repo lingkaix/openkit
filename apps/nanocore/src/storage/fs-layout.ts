@@ -533,17 +533,6 @@ export function workspaceGenerationPath(
   return join(workspaceRoot, 'db', `ws_${workspaceId}.gen_${generation}.sqlite`);
 }
 
-/** Identifies the exact unpublished restore stage outside serving Workspace discovery. */
-export function workspaceRestoreStagePath(
-  dataRoot: string,
-  workspaceId: string,
-  generation: number
-) {
-  if (!isEntityId('ws', workspaceId) || !Number.isSafeInteger(generation) || generation < 1)
-    throw new Error('Workspace restore generation is invalid.');
-  return `${resolve(dataRoot)}.workspace-restore-${workspaceId}.${generation}`;
-}
-
 /**
  * Returns the server-owned data-root layout marker path.
  *

@@ -3217,20 +3217,6 @@ export async function stageWorkspaceBackup(
   }
 }
 
-/** Revalidates the sanitized private image and inventories the bytes its final records reference. */
-export async function inventorySanitizedWorkspace(dataRoot: string, workspaceId: string) {
-  graph(dataRoot, workspaceId);
-  const root = join(dataRoot, 'workspaces', workspaceId);
-  const inventory = [];
-  for (const path of files(root)) {
-    inventory.push({
-      path,
-      ...(await copyStorageFile({ sourcePath: join(root, path), maxBytes: 2_147_483_648 })),
-    });
-  }
-  return inventory;
-}
-
 /** Proves an H1 cut still equals the stopped source before its first local MOVE ownership binding. */
 export function assertWorkspaceBackupCut(
   dataRoot: string,

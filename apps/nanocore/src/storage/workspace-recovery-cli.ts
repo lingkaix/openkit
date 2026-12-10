@@ -2,6 +2,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { allocateEntityId, isEntityId } from '@openkit/protocol';
 import { RELEASE_IDENTITY_PATH, readReleaseIdentity } from '../diagnostics/release-identity.js';
+import { ConvergenceRemovedError } from '../operation-error-core.js';
 import { configuredFileStorageAdmission } from './configured-file-admission.js';
 import type { WorkspaceBackupReport, WorkspaceBackupSource } from './workspace-backup.js';
 import {
@@ -10,21 +11,10 @@ import {
   stageWorkspaceBackup,
   WORKSPACE_BACKUP_POLICY,
 } from './workspace-backup.js';
-import {
-  abandonWorkspaceMove,
-  finishWorkspaceMove,
-  inspectWorkspaceRecovery,
-  moveOutWorkspace,
-  reactivateWorkspace,
-} from './workspace-move.js';
+import { inspectWorkspaceRecovery } from './workspace-move.js';
 import type { WorkspaceMoveMemberMapping } from './workspace-move-mapping.js';
 import { WorkspaceRecoveryError } from './workspace-recovery-error.js';
 import { recoveryReport } from './workspace-recovery-journal.js';
-import {
-  abandonWorkspaceRecovery,
-  admitWorkspaceBackup,
-  finishWorkspaceRecovery,
-} from './workspace-restore.js';
 
 /** Selects existing capture or admission ownership; this is not a new command journal. */
 export type WorkspaceRecoverySelection =
@@ -115,6 +105,16 @@ export interface WorkspaceRecoveryCliReport {
   readonly nextAction: 'none' | 'inspect' | 'finish' | 'abandon' | 'reactivate';
 }
 
+/** Verbs disabled until the rebuilt Workspace restore and move design lands. */
+const REMOVED_RECOVERY_COMMANDS: ReadonlySet<string> = new Set([
+  'restore',
+  'move-out',
+  'move-in',
+  'finish',
+  'abandon',
+  'reactivate',
+]);
+
 /** Refuses the closed grammar without opening any selected storage path. */
 function invalid(): never {
   throw new WorkspaceRecoveryError('invalid-arguments', 'Invalid Workspace recovery arguments.');
@@ -136,20 +136,10 @@ export function parseWorkspaceRecoveryArgs(argv: readonly string[]): WorkspaceRe
       'purpose',
     ],
     verify: ['bundle-root'],
-    restore: [...common, 'bundle-root', 'request-id', 'acknowledge-lost-safety'],
-    'move-out': [...common, 'backup-id', 'bundle-root', 'expected-revision'],
-    'move-in': ['data-root', 'bundle-root', 'request-id', 'target-owner-id', 'member-map'],
     inspect: [...common, 'backup-id', 'request-id'],
-    finish: [...common, 'backup-id', 'request-id'],
-    abandon: [...common, 'backup-id', 'request-id'],
-    reactivate: [
-      ...common,
-      'backup-id',
-      'expected-revision',
-      'acknowledge-target-fenced',
-      'acknowledge-copies-retired',
-    ],
   };
+  // Restore, move and their finish/abandon/reactivate verbs replaced or retired live bytes (B-1).
+  if (command && REMOVED_RECOVERY_COMMANDS.has(command)) throw new ConvergenceRemovedError('B-1');
   if (!command || !Object.hasOwn(grammar, command)) invalid();
   const flags = new Map<string, string[]>();
   for (let i = 1; i < args.length; i++) {
@@ -176,11 +166,6 @@ export function parseWorkspaceRecoveryArgs(argv: readonly string[]): WorkspaceRe
       invalid();
     return value;
   };
-  const revision = () => {
-    const value = text('expected-revision');
-    if (!/^(0|[1-9][0-9]*)$/.test(value) || !Number.isSafeInteger(Number(value))) invalid();
-    return Number(value);
-  };
   switch (command) {
     case 'capture': {
       if (flags.has('source-data-root') === flags.has('source-backup-root')) invalid();
@@ -200,39 +185,7 @@ export function parseWorkspaceRecoveryArgs(argv: readonly string[]): WorkspaceRe
     }
     case 'verify':
       return { command, bundleRoot: text('bundle-root') };
-    case 'restore':
-      return {
-        command,
-        ...scope(),
-        bundleRoot: text('bundle-root'),
-        requestId: request(),
-        acknowledgeLostSafety: flags.has('acknowledge-lost-safety'),
-      };
-    case 'move-out':
-      return {
-        command,
-        ...scope(),
-        backupId: backup(),
-        bundleRoot: text('bundle-root'),
-        expectedRevision: revision(),
-      };
-    case 'move-in':
-      return {
-        command,
-        dataRoot: text('data-root'),
-        bundleRoot: text('bundle-root'),
-        requestId: request(),
-        targetOwnerId: entity('target-owner-id', 'usr'),
-        memberMappings: (flags.get('member-map') ?? []).map((value) => {
-          const pair = value.split('=');
-          if (pair.length !== 2 || !isEntityId('usr', pair[0]) || !isEntityId('usr', pair[1]))
-            invalid();
-          return { sourceAccountId: pair[0]!, targetAccountId: pair[1]! };
-        }),
-      };
-    case 'inspect':
-    case 'finish':
-    case 'abandon': {
+    case 'inspect': {
       if (flags.has('backup-id') === flags.has('request-id')) invalid();
       return {
         command,
@@ -240,18 +193,6 @@ export function parseWorkspaceRecoveryArgs(argv: readonly string[]): WorkspaceRe
         selection: flags.has('backup-id')
           ? { kind: 'capture', backupId: backup() }
           : { kind: 'admission', requestId: request() },
-      };
-    }
-    case 'reactivate': {
-      if (!flags.has('acknowledge-target-fenced') || !flags.has('acknowledge-copies-retired'))
-        invalid();
-      return {
-        command,
-        ...scope(),
-        backupId: backup(),
-        expectedRevision: revision(),
-        acknowledgeTargetFenced: true,
-        acknowledgeCopiesRetired: true,
       };
     }
     default:
@@ -284,42 +225,13 @@ export async function runWorkspaceRecoveryCli(
   write: (line: string) => void = (line) => process.stdout.write(line),
   deps: { readonly releaseIdentityPath?: string } = {}
 ): Promise<WorkspaceRecoveryCliReport> {
-  const parsed = parseWorkspaceRecoveryArgs(argv);
-  const args =
-    parsed.command === 'finish'
-      ? {
-          ...parsed,
-          expectedRelease: installedRelease(deps.releaseIdentityPath ?? RELEASE_IDENTITY_PATH),
-        }
-      : parsed;
-  if (args.command !== 'capture' && args.command !== 'verify') {
-    const result =
-      args.command === 'move-out'
-        ? await moveOutWorkspace({
-            ...args,
-            expectedRelease: installedRelease(deps.releaseIdentityPath ?? RELEASE_IDENTITY_PATH),
-          })
-        : args.command === 'reactivate'
-          ? await reactivateWorkspace(args)
-          : args.command === 'inspect'
-            ? await inspectWorkspaceRecovery(args)
-            : args.command === 'finish' && args.selection.kind === 'capture'
-              ? await finishWorkspaceMove(args)
-              : args.command === 'abandon' && args.selection.kind === 'capture'
-                ? await abandonWorkspaceMove(args)
-                : args.command === 'restore' || args.command === 'move-in'
-                  ? await admitWorkspaceBackup({
-                      ...args,
-                      expectedRelease: installedRelease(
-                        deps.releaseIdentityPath ?? RELEASE_IDENTITY_PATH
-                      ),
-                    })
-                  : args.command === 'finish'
-                    ? await finishWorkspaceRecovery(args)
-                    : await abandonWorkspaceRecovery(args);
+  const args = parseWorkspaceRecoveryArgs(argv);
+  if (args.command === 'inspect') {
+    const result = await inspectWorkspaceRecovery(args);
     write(`${JSON.stringify(result)}\n`);
     return result;
   }
+  if (args.command !== 'capture' && args.command !== 'verify') return invalid();
   let temporary: string | undefined;
   try {
     const expectedRelease = installedRelease(deps.releaseIdentityPath ?? RELEASE_IDENTITY_PATH);

@@ -24,6 +24,21 @@ export class OperationError extends Error {
   }
 }
 
+/**
+ * A mechanism removed by the convergence route; the operation refuses before its first effect.
+ * The mechanism ID names the removal ledger row; a clean replacement is a design review, not a revert.
+ */
+export class ConvergenceRemovedError extends OperationError {
+  constructor(readonly mechanism: string) {
+    super(
+      'convergence_removed',
+      `This operation is disabled until its rebuilt design lands (removed mechanism ${mechanism}).`,
+      501,
+      { details: { mechanism, retryable: false } }
+    );
+  }
+}
+
 /** Only the authorized pre-effect capture gate may create this retryable refusal. */
 export class WorkspaceCaptureAdmissionError extends OperationError {
   constructor(workspaceId: string) {
