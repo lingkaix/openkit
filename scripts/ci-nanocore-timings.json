@@ -798,7 +798,6 @@
     "src/storage/participant-fence.test.ts": 4460,
     "src/storage/policy-bridge-entry.test.ts": 30283,
     "src/storage/policy-bridge-identity.test.ts": 17218,
-    "src/storage/policy-bridge-physical-preparation.test.ts": 2818,
     "src/storage/published-app-readers.test.ts": 3335,
     "src/storage/reader-native-close-lifetime.test.ts": 9157,
     "src/storage/recurring-deletion.test.ts": 3798,

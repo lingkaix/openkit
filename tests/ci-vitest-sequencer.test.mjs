@@ -162,7 +162,7 @@ test('measured layout keeps every balanced partition within twenty-five predicte
 
 test('checked-in costs are positive per-file milliseconds with named source batches', () => {
   assert.deepEqual(timings.sourceRuns, [48131592954, 48046078955, 48025354542]);
-  assert.equal(Object.keys(timings.files).length, 1018);
+  assert.equal(Object.keys(timings.files).length, 1016);
   assert(timings.sourceRuns.every(Number.isSafeInteger));
   assert(Number.isSafeInteger(timings.fallbackMs) && timings.fallbackMs > 0);
   assert(Object.keys(timings.files).length > 0);
