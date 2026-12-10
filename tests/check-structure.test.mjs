@@ -480,7 +480,7 @@ test('D1 records units in multi-module bridge files and skips single-module, unm
   });
 });
 
-test('Shrink-only baseline evaluation and --update cover all three new D1 kinds without adding or raising keys', () => {
+test('Shrink-only baseline evaluation and --update cover sandbox-delete-effect and multi-module-unit without adding or raising keys', () => {
   const moduleMap = JSON.stringify({
     version: 1,
     sourceRoot: 'apps/nanocore/src',
@@ -492,7 +492,6 @@ test('Shrink-only baseline evaluation and --update cover all three new D1 kinds 
   const files = {
     'docs/core/module-map.json': `${moduleMap}\n`,
     'apps/nanocore/src/del.ts': "export function sendDelete() { return 'sandbox.delete'; }\n",
-    'apps/nanocore/src/runtime/closer.ts': 'export function retireTarget() { return 1; }\n',
     'apps/nanocore/src/bridge.ts': [
       'export function createBridge() {',
       '  function innerOne() { return 1; }',
@@ -504,35 +503,34 @@ test('Shrink-only baseline evaluation and --update cover all three new D1 kinds 
 
   withTree(files, (root) => {
     const delKey = 'apps/nanocore/src/del.ts :: sendDelete :: sandbox-delete-effect';
-    const closeKey =
-      'apps/nanocore/src/runtime/closer.ts :: retireTarget :: sandbox-closeout-decider';
     const factoryKey = 'apps/nanocore/src/bridge.ts :: createBridge :: multi-module-unit';
     const innerKey = 'apps/nanocore/src/bridge.ts :: createBridge.innerOne :: multi-module-unit';
 
     const { findings } = analyzeStructure(root);
     assert.equal(findings.D1[delKey]?.value, 1);
-    assert.equal(findings.D1[closeKey]?.value, 1);
     assert.equal(findings.D1[factoryKey]?.value, 1);
     assert.equal(findings.D1[innerKey]?.value, 1);
+    assert.equal(
+      Object.keys(findings.D1).some((key) => key.endsWith(':: sandbox-closeout-decider')),
+      false
+    );
 
     const fromEmpty = evaluateBaseline(findings, emptyBaseline());
-    assert.equal(fromEmpty.violations.length, 4);
+    assert.equal(fromEmpty.violations.length, 3);
 
     const oversized = {
       D1: {
         [delKey]: 3,
-        [closeKey]: 2,
         [factoryKey]: 1,
         [innerKey]: 1,
         'apps/nanocore/src/gone.ts :: old :: sandbox-delete-effect': 1,
-        'apps/nanocore/src/runtime/gone.ts :: releaseOld :: sandbox-closeout-decider': 1,
         'apps/nanocore/src/bridge.ts :: createBridge.removedInner :: multi-module-unit': 1,
       },
       D2: {},
     };
     assert.deepEqual(evaluateBaseline(findings, oversized), {
       violations: [],
-      shrinkable: 5,
+      shrinkable: 3,
     });
 
     const baselineFile = join(root, 'baseline.json');
@@ -548,7 +546,6 @@ test('Shrink-only baseline evaluation and --update cover all three new D1 kinds 
         [factoryKey]: 1,
         [innerKey]: 1,
         [delKey]: 1,
-        [closeKey]: 1,
       },
       D2: {},
     };
@@ -557,14 +554,6 @@ test('Shrink-only baseline evaluation and --update cover all three new D1 kinds 
     writeFileSync(
       join(root, 'apps/nanocore/src/del.ts'),
       "export function sendDelete() { return ['sandbox.delete', 'sandbox.delete']; }\n"
-    );
-    writeFileSync(
-      join(root, 'apps/nanocore/src/runtime/closer.ts'),
-      [
-        'export function retireTarget() { return 1; }',
-        'export function releaseAdded() { return 2; }',
-        '',
-      ].join('\n')
     );
     writeFileSync(
       join(root, 'apps/nanocore/src/bridge.ts'),
@@ -585,7 +574,7 @@ test('Shrink-only baseline evaluation and --update cover all three new D1 kinds 
     );
     assert.equal(redUpdate.status, 1);
     assert.match(redUpdate.stdout, /del\.ts:1 D1 1 -> 2 use the sandbox-delete-effect owner/);
-    assert.match(redUpdate.stdout, /closer\.ts:2 D1 use the sandbox-closeout-decider owner/);
+    assert.equal(redUpdate.stdout.includes('sandbox-closeout-decider'), false);
     assert.match(
       redUpdate.stdout,
       /bridge\.ts:3 D1 do not add new units to a multi-module bridge file/
