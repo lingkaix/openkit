@@ -2,7 +2,7 @@ import { WorkspaceDeletionResponseSchema } from '@openkit/app-api-schemas';
 import type { OperationInvocationDependencies } from './operation-composition.js';
 import type { OperationImplementations } from './operation-contract.js';
 import { ConvergenceRemovedError, OperationError } from './operation-error.js';
-import { deleteWorkspaceGeneration } from './storage/workspace-lifecycle.js';
+import { bindWorkspacePort } from './storage/workspace-port-binding.js';
 
 /** Joins exact deletion requests and tombstone recovery to their existing lifecycle owners. */
 export function createWorkspaceDeletionOperationImplementations(
@@ -38,22 +38,22 @@ export function createWorkspaceDeletionOperationImplementations(
       if (context.kind !== 'public')
         throw new OperationError('workspace_access_denied', 'Workspace access denied.', 403);
       const release = input.diagnosticsServices?.releaseIdentity;
-      const deleted = await deleteWorkspaceGeneration(
-        {
-          coreDb: input.coreDb,
-          store: input.store,
-          workspaceId: value.workspaceId,
-          deletion:
-            input.fileAdmission && release?.sourceCommit
-              ? {
-                  admission: input.fileAdmission,
-                  release: {
-                    version: release.releaseTag ?? 'source',
-                    buildId: release.sourceCommit,
-                  },
-                }
-              : undefined,
-        },
+      const workspace = bindWorkspacePort({
+        coreDb: input.coreDb,
+        store: input.store,
+        workspaceId: value.workspaceId,
+        deletion:
+          input.fileAdmission && release?.sourceCommit
+            ? {
+                admission: input.fileAdmission,
+                release: {
+                  version: release.releaseTag ?? 'source',
+                  buildId: release.sourceCommit,
+                },
+              }
+            : undefined,
+      });
+      const deleted = await workspace.deleteGeneration(
         context.actor,
         value.expectedRegistryRevision,
         value.requestId

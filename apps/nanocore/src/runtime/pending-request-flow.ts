@@ -20,6 +20,7 @@ import {
   holdBootWorkspaceFailure,
   withinBootWorkspaceBoundary,
 } from '../bootstrap/boot-workspace-walk.js';
+import type { HistoryPort } from '../history/index.js';
 import type { FsStore } from '../lib/store.js';
 
 import { StoreRecordNotFoundError } from '../lib/store-errors.js';
@@ -1807,17 +1808,17 @@ async function closeoutUnavailableRequests(
  * closeout was selected on, or nothing.
  */
 async function publishPendingCloseout(
-  store: FsStore,
+  history: HistoryPort,
   workspaceId: string,
   threadId: string,
   inputs: string,
   publication: PendingServicePublication
 ): Promise<void> {
-  await store.withPendingPlanBodies(async (ownBody) =>
-    store.publishPendingPlan(
+  await history.withPendingPlanBodies(async (ownBody) =>
+    history.publishPendingPlan(
       workspaceId,
       { operation: 'pending-closeout', threadId, inputs },
-      await store.pendingServiceTurnGroups(workspaceId, threadId, publication, ownBody),
+      await history.pendingServiceTurnGroups(workspaceId, threadId, publication, ownBody),
       [publication.turnId]
     )
   );

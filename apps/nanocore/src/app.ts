@@ -48,10 +48,10 @@ import {
 import { registerArtifactFileRoutes } from './artifact-file-routes.js';
 import { prepareWorkspaceAuditEvent } from './audit-events.js';
 import { resolveSessionDeploymentAdminTokenId } from './auth/access-token-store.js';
-import { verifyOpenKitAccessTokenRecord } from './auth/access-token-verification.js';
 import { auditAuthenticationFromActor } from './auth/audit-attribution.js';
 import { isCanonicalUserActive } from './auth/canonical-user-records.js';
 import { type Actor, getLocalUserId, isDeploymentAdminActor } from './auth/identity.js';
+import { bindIdentityPort } from './auth/identity-port-binding.js';
 import { isLoopbackHost } from './auth/loopback-host.js';
 // Actor type used by mode worker turn request credential threading
 import {
@@ -1222,10 +1222,11 @@ export function createApp(options: CreateAppOptions = {}): Hono<{ Variables: Aut
           fallback: providerCredentialResolverFallback,
         })
       : providerCredentialResolverFallback;
-  const accessTokenVerifier = options.coreDb
+  const identity = options.coreDb ? bindIdentityPort(options.coreDb) : null;
+  const accessTokenVerifier = identity
     ? async (secret: string, request: Request) => {
         const pathname = new URL(request.url).pathname;
-        const token = await verifyOpenKitAccessTokenRecord(options.coreDb!, secret, {
+        const token = await identity.verifyBearerToken(secret, {
           ...(options.runtimeConfigManager
             ? { runtimeConfigManager: options.runtimeConfigManager }
             : {}),

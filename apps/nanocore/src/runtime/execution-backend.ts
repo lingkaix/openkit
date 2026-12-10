@@ -109,5 +109,3 @@ export function requireExecutionCredentialReceipts(
   }
   return parsed;
 }
-
-export * from './execution-port.js';

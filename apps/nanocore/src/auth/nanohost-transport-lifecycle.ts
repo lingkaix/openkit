@@ -1,5 +1,5 @@
 /** Composes original native credential tuples with separately owned file/process/readiness effects. */
-import { recordNanoHostRuntimeTargetConnectionClose } from '../runtime/nanohost-runtime-target.js';
+import { recordNanoHostRuntimeTargetConnectionClose } from '../hosts/index.js';
 import type { CoreDb } from '../storage/db.js';
 import { requireNanoHostObservation } from '../storage/nanohost-observation.js';
 import {
