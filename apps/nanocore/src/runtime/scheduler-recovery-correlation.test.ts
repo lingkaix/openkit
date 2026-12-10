@@ -328,7 +328,8 @@ it('holds an unknown submission across reopen when its stop has no input read-ba
       projectRecoveredTurn: vi.fn(async () => ({ status: 'missing' as const })),
     };
 
-    await runSchedulerRecoveryMaintenance(db, input);
+    const liveHeld = new Map();
+    await runSchedulerRecoveryMaintenance(db, { ...input, held: liveHeld });
     const held = requireSchedulerExecutionAttempt(db, original.attemptId);
     expect(held).toMatchObject({
       ...request,
@@ -343,27 +344,32 @@ it('holds an unknown submission across reopen when its stop has no input read-ba
     expect(backend.inspect.mock.calls).toEqual([[request]]);
     expect(findNextDispatchableSchedulerAdmissionEntry(db)).toBeNull();
     expect(requireSchedulerAdmissionEntry(db, successor.queueEntryId)).toEqual(successor);
+    expect(input.projectRecoveredTurn).not.toHaveBeenCalled();
 
     await shutdownTestStoreWorker();
     closeTestCoreDb(db);
     db = createTestCoreDb(root);
-    expect(await runSchedulerRestartRecovery(db, input)).toEqual({
-      preparationFailedAttemptIds: [],
-      failedAttemptIds: [],
-    });
+    const restarted = await runSchedulerRestartRecovery(db, input);
+    expect(restarted.failedAttemptIds).toEqual([]);
+    expect(restarted.held.get(original.attemptId)).toBe('published');
     expect(requireSchedulerExecutionAttempt(db, original.attemptId)).toEqual(held);
+    expect(input.projectRecoveredTurn).toHaveBeenCalledTimes(1);
+    expect(input.projectRecoveredTurn).toHaveBeenCalledWith(
+      expect.objectContaining({ attemptId: original.attemptId, interrupted: true })
+    );
     await runSchedulerRecoveryMaintenance(db, {
       ...input,
+      held: restarted.held,
       now: () => '2026-07-05T02:01:00.000Z',
     });
     expect(requireSchedulerExecutionAttempt(db, original.attemptId)).toEqual(held);
     expect(findNextDispatchableSchedulerAdmissionEntry(db)).toBeNull();
     expect(requireSchedulerAdmissionEntry(db, successor.queueEntryId)).toEqual(successor);
     expect(backend.cancel.mock.calls).toEqual([[request]]);
-    expect(backend.inspect.mock.calls).toEqual([[request], [request]]);
+    expect(backend.inspect.mock.calls).toEqual([[request]]);
     expect(backend.submit).not.toHaveBeenCalled();
     expect(backend.release).not.toHaveBeenCalled();
-    expect(input.projectRecoveredTurn).not.toHaveBeenCalled();
+    expect(input.projectRecoveredTurn).toHaveBeenCalledTimes(1);
   } finally {
     await disposeTestStore(root, db);
   }

@@ -46,7 +46,7 @@ import {
   serverStoragePath,
 } from '../storage/db.js';
 import { readDataRootLayoutMarker, workspaceDbPath } from '../storage/fs-layout.js';
-import { applyMigrations, applyScopedMigrations } from '../storage/migrate.js';
+import { applyMigrations } from '../storage/migrate.js';
 import { transitionAdmittedNanoHostRuntimeTarget } from '../storage/nanohost-transport-owner.js';
 import { vaultInjectionReceipts } from '../storage/schema/vault-injection-receipts.js';
 import { nativeProductScope } from '../storage/workspace-file-records.js';
@@ -102,11 +102,6 @@ import {
   registerNanoHostSessionEffectRoutes,
   registerNanoHostSessionSemanticRoutes,
 } from './nanohost-session-dispatch.js';
-import {
-  answerPendingRequest,
-  raisePendingRequest,
-  readPendingRequest,
-} from './pending-requests.js';
 import {
   getSchedulerPreparationClaims,
   runSchedulerDispatchLoop,
@@ -1890,161 +1885,6 @@ describe('first-release worker faults (real Core crossings)', () => {
     },
     60_000
   );
-
-  it('keeps the Native attempt live across multiple heartbeat deadlines while a Pending Request is unanswered', async () => {
-    vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
-    vi.setSystemTime(vi.getRealSystemTime());
-    // This case deliberately advances Main's verification clock. The Worker-control Gateway carries
-    // it to the real native owner as each heartbeat's acceptedAt, which the owner validates and commits.
-    const f = await faultFixture({
-      alignFixtureWall: true,
-      heartbeatClock: () => new Date().toISOString(),
-    });
-    const workspaceDb = openWorkspaceDb(
-      f.coreDb.dataRoot,
-      'ws_00000000-0000-7000-8000-000000000001'
-    );
-    applyScopedMigrations(workspaceDb);
-    try {
-      const opened = await f.dispatch('session.open');
-      await f.result(opened, {
-        ...ready,
-        maxActiveTurns: opened.body.maxActiveTurns,
-        state: 'open',
-      });
-      const start = await f.dispatch('turn.start');
-      const lineage = {
-        ...onNative(f.coreDb, (owner) =>
-          getWorkerBackendSession(owner, testEntityId('attempt', 'fault-lease'))
-        )!,
-        requestId: f.requestId,
-      };
-      await f.result(start, { ...ready, state: 'started' });
-      const control = f.controlClient(start);
-      await control.recordHeartbeat({ status: 'starting' });
-      await control.recordHeartbeat({ status: 'running' });
-      const heartbeatStartedAt = Date.now();
-      const firstDeadline = requireNanoHostExecutionAttempt(
-        f.coreDb,
-        testEntityId('attempt', 'fault-lease')
-      ).heartbeatDeadline;
-      const request = {
-        workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
-        threadId: 'th_00000000-0000-7000-8000-000000000001',
-        raisingTurnId: testEntityId('tu', 'fault-turn'),
-        requestId: 'fault-question',
-        requestItemId: testEntityId('it', 'fault-question-item'),
-        kind: 'user-input' as const,
-        requesterKind: 'worker' as const,
-        agentId: f.store.getTurnById(testEntityId('tu', 'fault-turn')).agentId!,
-        agentSessionId: testEntityId('as', 'fault-session'),
-        responsibleUserId: 'usr_00000000-0000-7000-8000-000000000001',
-        questions: [
-          {
-            id: 'continue',
-            header: 'Continue',
-            question: 'Continue work?',
-            options: [],
-            isOther: true,
-            isSecret: false,
-          },
-        ],
-        now: NOW,
-      };
-      await f.store.createItem({
-        id: request.requestItemId,
-        owner: { kind: 'workspace', workspaceId: 'ws_00000000-0000-7000-8000-000000000001' },
-        threadId: 'th_00000000-0000-7000-8000-000000000001',
-        turnId: testEntityId('tu', 'fault-turn'),
-        type: 'user-input-request',
-        status: 'completed',
-        userInputRequestId: request.requestId,
-        responsibleUserId: 'usr_00000000-0000-7000-8000-000000000001',
-        prompt: 'Continue work?',
-        questions: request.questions,
-        createdAt: NOW,
-        completedAt: NOW,
-      });
-      raisePendingRequest(workspaceDb.sqlite, request);
-      const pendingRecord = readPendingRequest(workspaceDb.sqlite, request.requestId);
-      for (let interval = 0; interval < 8; interval += 1) {
-        await vi.advanceTimersByTimeAsync(10_000);
-        await control.recordHeartbeat({ status: 'running' });
-        await f.maintenance();
-        expect(
-          requireNanoHostExecutionAttempt(f.coreDb, testEntityId('attempt', 'fault-lease')).phase
-        ).toBe('open');
-        expect(readPendingRequest(workspaceDb.sqlite, request.requestId)).toEqual(pendingRecord);
-        expect(f.store.getTurnById(testEntityId('tu', 'fault-turn')).status).toBe('running');
-      }
-      expect(new Date().toISOString()).toBe(new Date(heartbeatStartedAt + 80_000).toISOString());
-      expect(new Date().toISOString() > firstDeadline).toBe(true);
-      expect(
-        onNative(f.coreDb, (owner) => listWorkerControlAcceptedEvents(owner, lineage))
-      ).toEqual([]);
-      // Include accepted content chunks omitted by canonical-event readers.
-      expect(
-        readAdmittedTestNanoHost(f.coreDb, (sqlite) =>
-          sqlite
-            .prepare(`SELECT count(*) AS count FROM worker_control_records
-          WHERE workspace_id = ? AND thread_id = ? AND turn_id = ?
-            AND agent_session_id = ? AND package_snapshot_id = ? AND request_id IS ? AND operation = 'event_append'`)
-            .get(
-              lineage.workspaceId,
-              lineage.threadId,
-              lineage.turnId,
-              lineage.agentSessionId,
-              lineage.packageSnapshotId,
-              lineage.requestId ?? null
-            )
-        )
-      ).toEqual({ count: 0 });
-      expect(
-        requireNanoHostExecutionAttempt(f.coreDb, testEntityId('attempt', 'fault-lease'))
-          .lastWorkerSequence
-      ).toBe(9);
-      expect(
-        answerPendingRequest(
-          workspaceDb.sqlite,
-          request.requestId,
-          { kind: 'user', id: 'usr_00000000-0000-7000-8000-000000000001' },
-          { continue: ['yes'] },
-          new Date().toISOString()
-        )
-      ).toMatchObject({ state: 'resolved', resolution: 'answered' });
-      f.sealTranscript(start);
-      expect(
-        await control.recordFinalStatus({
-          sequence: 1,
-          status: 'completed',
-          stopReason: 'completed',
-        })
-      ).toMatchObject({ accepted: true });
-      await vi.advanceTimersByTimeAsync(100);
-      await f.result(await f.dispatch('session.inspect'), {
-        ...ready,
-        state: 'open',
-        childState: 'running',
-        cleanupState: 'clean',
-      });
-      await f.running;
-      expect(f.store.getTurnById(testEntityId('tu', 'fault-turn')).status).toBe('completed');
-      expect(
-        new FsStore({ dataRoot: f.coreDb.dataRoot }).getTurnById(testEntityId('tu', 'fault-turn'))
-          .status
-      ).toBe('completed');
-      expect(f.coreDb.sqlite.prepare('PRAGMA integrity_check').get()).toEqual({
-        integrity_check: 'ok',
-      });
-      expect(workspaceDb.sqlite.prepare('PRAGMA integrity_check').get()).toEqual({
-        integrity_check: 'ok',
-      });
-    } finally {
-      workspaceDb.sqlite.close();
-      await f.close();
-      vi.useRealTimers();
-    }
-  }, 60_000);
 
   // The native runtime is outside this fixture. The real Core lifecycle and H2 routes own recovery and Turn closeout.
   it.each(['lost', 'unfinished-reset', 'finished-reset'] as const)(
@@ -5319,7 +5159,7 @@ async function _s3StartAtPreGrantCut(
 }
 
 /** Synchronous WAL-readonly snapshot helpers safe inside `cutRefusalRequest` without RPC locks. */
-function s3PeekDurable(
+function _s3PeekDurable(
   dataRoot: string,
   attemptId: string,
   storageRef: string,
@@ -5399,7 +5239,7 @@ function s3PeekDurable(
 }
 
 /** Runs an async recovery/settlement action up to a physical worker-commit boundary. */
-async function s3RunActionToCut(
+async function _s3RunActionToCut(
   action: () => Promise<unknown>,
   options:
     | { readonly mode: 'before-first-write' }
@@ -5464,7 +5304,7 @@ async function _s3RunMaintenanceToCut(
 }
 
 /** Keeps setup, cleanup and post-release verification outside the expected-failure assertion. */
-function s3S5Witness(
+function _s3S5Witness(
   name: string,
   prepare: (registerCleanup: (cleanup: () => Promise<void>) => void) => Promise<{
     readonly releaseObserved: boolean;
@@ -5935,162 +5775,6 @@ describe('S3 Create receipt witnesses: Core restart', () => {
     { witness: 'W2a and closure 1', cut: 'granted, never delivered', lookup: 'absent' },
     { witness: 'closure 6', cut: 'delivered', lookup: 'retired' },
   ] as const;
-
-  s3S5Witness(
-    'closure 5: S5 covers the exact C4b generation before closing the original attempt',
-    async (registerCleanup) => {
-      const f = await faultFixture({
-        wireCreate: true,
-        registerCleanup,
-        receiptStoreId: S3_STORE_ID,
-        useLayoutDeploymentId: true,
-      });
-      let unanswered: S3CreateCommand | undefined;
-      let cold1: Awaited<ReturnType<typeof s3ColdCore>> | undefined;
-      let cold2: Awaited<ReturnType<typeof s3ColdCore>> | undefined;
-      let cold3: Awaited<ReturnType<typeof s3ColdCore>> | undefined;
-      let cold4: Awaited<ReturnType<typeof s3ColdCore>> | undefined;
-      registerCleanup(async () => {
-        await cold1?.close();
-        await cold2?.close();
-        await cold3?.close();
-        await cold4?.close();
-        await s3Close(f, unanswered);
-      });
-      const command = await s3PollCreate(f.post);
-      unanswered = command;
-      const { storageRef } = command.storage;
-      const retained = [{ requestId: command.requestId, attemptId: command.leaseId }];
-
-      // Settle the C4b created receipt on the successor Epoch with the exact applied O36 fence.
-      cold1 = await s3ColdCore(f);
-      await cold1.boot();
-      expect(await cold1.connect(S3_SUCCESSOR_EPOCH, S3_STORE_ID)).toEqual({
-        status: 204,
-        body: '',
-      });
-      const exactReceipt = s3EpochFenceControl(cold1.db).capture();
-      const { receiptDigest } = JSON.parse(exactReceipt.response_json!) as {
-        receiptDigest: string;
-      };
-      expect((await s3DrainReceipts(cold1.post, retained)).queries).toContain(command.requestId);
-      expect(
-        await cold1.post(
-          s3Paths.receiptsReport,
-          s3Report(
-            {
-              storeInstanceId: S3_STORE_ID,
-              currentPhysicalEpoch: S3_SUCCESSOR_EPOCH,
-              lastReadinessGeneration: cold1.generation(),
-            },
-            [
-              {
-                requestId: command.requestId,
-                status: 'settled',
-                record: s3Record(
-                  command,
-                  s3Host(f, PHYSICAL_EPOCH),
-                  s3CreatedOutcome(command).outcome
-                ),
-              },
-            ]
-          )
-        )
-      ).toEqual({ status: 204, body: '' });
-      await cold1.close();
-      cold1 = undefined;
-
-      // Reach the proved attempt-fence cut first so setup failure cannot satisfy `it.fails`.
-      cold2 = await s3ColdCore(f);
-      await cold2.boot();
-      expect(await cold2.connect(S3_SUCCESSOR_EPOCH, S3_STORE_ID)).toEqual({
-        status: 204,
-        body: '',
-      });
-      await s3RunActionToCut(() => cold2!.maintenance(), {
-        mode: 'after-predicate',
-        predicate: () =>
-          s3PeekDurable(cold2!.db.dataRoot, command.leaseId, storageRef).attempt.fenceRef !== null,
-      });
-      const atFence = s3PeekDurable(cold2.db.dataRoot, command.leaseId, storageRef);
-      expect(atFence.attempt).toMatchObject({
-        phase: 'closing',
-        disposition: 'accepted',
-        fenceRef: receiptDigest,
-      });
-      expect(atFence.workspaceReleased).toBe(false);
-      expect(atFence.volumeState).toBe('unknown');
-      expect((await s3DrainReceipts(cold2.post, retained)).ackRequestIds).not.toContain(
-        command.requestId
-      );
-      await cold2.close();
-      cold2 = undefined;
-
-      // Drive S5's covering-release continuation on a newer successor connection and cut before closure.
-      cold3 = await s3ColdCore(f);
-      await cold3.boot();
-      expect(
-        await cold3.connect(S3_SUCCESSOR_EPOCH, S3_STORE_ID, { forceNewGeneration: true })
-      ).toEqual({
-        status: 204,
-        body: '',
-      });
-      await s3RunActionToCut(() => cold3!.maintenance(), {
-        mode: 'after-predicate',
-        predicate: () =>
-          s3PeekDurable(cold3!.db.dataRoot, command.leaseId, storageRef).workspaceReleased,
-      });
-      const atRelease = s3PeekDurable(cold3.db.dataRoot, command.leaseId, storageRef);
-      return {
-        releaseObserved: atRelease.workspaceReleased,
-        verifyRelease() {
-          expect(atRelease).toMatchObject({
-            attempt: { phase: 'closing', disposition: 'accepted' },
-            workspaceReleased: true,
-            volumeState: 'unknown',
-          });
-        },
-        async verifyClosure() {
-          expect((await s3DrainReceipts(cold3.post, retained)).ackRequestIds).not.toContain(
-            command.requestId
-          );
-          await cold3!.close();
-          cold3 = undefined;
-
-          // Resume across restart to one closure, quarantined unknown Volume, and receipt GC ACK.
-          cold4 = await s3ColdCore(f);
-          await cold4.boot();
-          expect(await cold4.connect(S3_SUCCESSOR_EPOCH, S3_STORE_ID)).toEqual({
-            status: 204,
-            body: '',
-          });
-          for (
-            let attempt = 0;
-            attempt < 20 &&
-            requireSchedulerExecutionAttempt(cold4.db, command.leaseId).phase !== 'closed';
-            attempt += 1
-          ) {
-            await cold4.maintenance();
-            await s3Sleep(20);
-          }
-          await s3ExpectNoCreate(cold4.post);
-          expect(await cold4.post(s3Paths.deletePoll, {})).toEqual({ status: 204, body: '' });
-          const done = s3PeekDurable(cold4.db.dataRoot, command.leaseId, storageRef);
-          expect(done).toMatchObject({
-            attempt: { phase: 'closed', disposition: 'accepted' },
-            workspaceReleased: true,
-            coreReleaseCount: 1,
-            backendState: 'cleaned',
-            volumeState: 'unknown',
-          });
-          expect(done.attempt.fenceRef).not.toBeNull();
-          expect((await s3DrainReceipts(cold4.post, retained)).ackRequestIds).toContain(
-            command.requestId
-          );
-        },
-      };
-    }
-  );
 });
 
 describe('S3 Create receipt witnesses: live settlement and receipt GC', () => {

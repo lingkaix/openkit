@@ -16,9 +16,6 @@ describe('scheduler attempt maintenance service', () => {
       native: async () => {
         order.push('native');
       },
-      checkpoints: async () => {
-        order.push('checkpoints');
-      },
       snapshots: async () => {
         order.push('snapshots');
         entered.resolve();
@@ -41,11 +38,11 @@ describe('scheduler attempt maintenance service', () => {
       // An ignored optional callback reaches this assertion instead of waiting for entry forever.
       await Promise.race([entered.promise, active]);
       // Online Snapshot Policy uses the existing tick after its recovery stages.
-      expect(order).toEqual(['scheduler', 'native', 'checkpoints', 'snapshots']);
+      expect(order).toEqual(['scheduler', 'native', 'snapshots']);
       expect(service.runOnce()).toBe(active);
       callbacks[0]!();
       await Promise.resolve();
-      expect(order).toHaveLength(4);
+      expect(order).toHaveLength(3);
       stopping = service.stop().then(() => {
         stopped = true;
       });
@@ -54,14 +51,14 @@ describe('scheduler attempt maintenance service', () => {
       expect(clearInterval).toHaveBeenCalledExactlyOnceWith('snapshot-maintenance-timer');
       callbacks[0]!();
       await service.runOnce();
-      expect(order).toHaveLength(4);
+      expect(order).toHaveLength(3);
       release.resolve();
       await active;
       await stopping;
       expect(stopped).toBe(true);
       callbacks[0]!();
       await service.runOnce();
-      expect(order).toEqual(['scheduler', 'native', 'checkpoints', 'snapshots']);
+      expect(order).toEqual(['scheduler', 'native', 'snapshots']);
     } finally {
       release.resolve();
       await stopping;
@@ -129,7 +126,7 @@ describe('scheduler attempt maintenance service', () => {
             : kind === 'empty-aggregate'
               ? new AggregateError([])
               : pending;
-      const checkpoints = vi.fn(async () => {});
+      const snapshots = vi.fn(async () => {});
       const service = startSchedulerAttemptMaintenanceService({
         intervalMs: 30_000,
         runRecoveryMaintenance: {
@@ -139,7 +136,7 @@ describe('scheduler attempt maintenance service', () => {
           native: async () => {
             if (kind !== 'other-stage') throw fault;
           },
-          checkpoints,
+          snapshots,
         },
         setInterval: () => 'diagnostic-control-timer',
         clearInterval: () => {},
@@ -151,7 +148,7 @@ describe('scheduler attempt maintenance service', () => {
           errors: [fault],
           message: 'Scheduler recovery maintenance failed.',
         });
-        expect(checkpoints).toHaveBeenCalledOnce();
+        expect(snapshots).toHaveBeenCalledOnce();
         expect(
           warn.mock.calls.map(([text]) => JSON.parse(String(text)).attributes['openkit.error.code'])
         ).toEqual([
@@ -169,11 +166,7 @@ describe('scheduler attempt maintenance service', () => {
 
   it('runs all stages in order and reports every stage failure in one pass', async () => {
     const order: string[] = [];
-    const faults = [
-      new Error('scheduler fault'),
-      new Error('native fault'),
-      new Error('checkpoint fault'),
-    ];
+    const faults = [new Error('scheduler fault'), new Error('native fault')];
     const onError = vi.fn();
     const service = startSchedulerAttemptMaintenanceService({
       intervalMs: 30_000,
@@ -186,10 +179,6 @@ describe('scheduler attempt maintenance service', () => {
           order.push('1');
           throw faults[1];
         },
-        checkpoints: async () => {
-          order.push('2');
-          throw faults[2];
-        },
       },
       onError,
       setInterval: () => 'fixture-timer',
@@ -197,7 +186,7 @@ describe('scheduler attempt maintenance service', () => {
     });
     try {
       const failure = await service.runOnce().catch((error: AggregateError) => error);
-      expect(order).toEqual(['0', '1', '2']);
+      expect(order).toEqual(['0', '1']);
       expect(failure).toMatchObject({
         message: 'Scheduler recovery maintenance failed.',
         errors: faults,
@@ -316,10 +305,9 @@ describe('scheduler attempt maintenance service', () => {
       entered.resolve();
       await release.promise;
     });
-    const checkpoints = vi.fn(async () => {});
     const service = startSchedulerAttemptMaintenanceService({
       intervalMs: 30_000,
-      runRecoveryMaintenance: { scheduler, native, checkpoints },
+      runRecoveryMaintenance: { scheduler, native },
       setInterval: (callback) => {
         callbacks.push(callback);
         return 'joined-stop-timer';
@@ -343,19 +331,16 @@ describe('scheduler attempt maintenance service', () => {
       await Promise.resolve();
       expect(scheduler).toHaveBeenCalledOnce();
       expect(native).toHaveBeenCalledOnce();
-      expect(checkpoints).not.toHaveBeenCalled();
 
       release.resolve();
       await active;
       await afterStop;
       await stopping;
       expect(stopped).toBe(true);
-      expect(checkpoints).toHaveBeenCalledOnce();
       callbacks[0]!();
       await service.runOnce();
       expect(scheduler).toHaveBeenCalledOnce();
       expect(native).toHaveBeenCalledOnce();
-      expect(checkpoints).toHaveBeenCalledOnce();
     } finally {
       release.resolve();
       await stopping;

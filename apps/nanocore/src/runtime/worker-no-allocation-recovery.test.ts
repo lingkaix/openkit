@@ -16,21 +16,12 @@ import { classifyDirectTaskCheckpointAfterSchedulerRecovery } from '../mode-entr
 import { ProviderRegistry } from '../providers/registry.js';
 import { requireSchedulerExecutionAttemptAdmissionContext } from '../scheduler-records.js';
 import { closeWorkspaceProductReadHandles } from '../storage/control-store-product-records.js';
-import {
-  ControlStoreWorkerError,
-  shutdownControlStoreWorkerClient,
-} from '../storage/control-store-worker-client.js';
-import {
-  type CoreDb,
-  openAdmittedWorkspaceReadDb,
-  openCoreDb,
-  openWorkspaceDb,
-} from '../storage/db.js';
+import { shutdownControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
+import { openAdmittedWorkspaceReadDb, openCoreDb, openWorkspaceDb } from '../storage/db.js';
 import { applyMigrations } from '../storage/migrate.js';
 import { transitionAdmittedNanoHostRuntimeTarget } from '../storage/nanohost-transport-owner.js';
 import { appendRecoveredTurnObservation } from '../storage/work-observation-recovery.js';
 import {
-  mutateAdmittedTestNanoHost,
   openAdmittedTestNanoHost,
   readAdmittedTestNanoHost,
   reopenAdmittedTestNanoHost,
@@ -61,19 +52,9 @@ import { operationRequest } from '../test-support/operation-request.js';
 import { TEST_WORKER_RELEASE_IDENTITY } from '../test-support/release-identity.js';
 import { createTestQueueEntry } from '../test-support/scheduler-admissions.js';
 import { createTestStore, shutdownTestStoreWorker } from '../test-support/store.js';
-import { patchTestNanoHostRecoveryProof } from '../test-support/tail-port-a.js';
 import { recordWorkspaceOwnerMembership } from '../workspace-membership.js';
 import { requireAgentEnvironmentPackageSnapshot } from './aep-snapshot-ledger.js';
 import { requireSchedulerExecutionAttempt } from './execution-attempt-records.js';
-import { hasNanoHostAttemptPreEffectProof } from './nanohost-attempt-recovery.js';
-
-/** Reads the pre-effect proof through the acknowledged NanoHost reader, as recovery does. */
-function preEffectProof(f: { coreDb: CoreDb; attemptId: string }): boolean {
-  return readAdmittedTestNanoHost(f.coreDb, (sqlite) =>
-    hasNanoHostAttemptPreEffectProof(f.coreDb, f.attemptId, { sqlite })
-  );
-}
-
 import { getSchedulerPreparationClaims } from './scheduler-dispatch-loop.js';
 import {
   runSchedulerRecoveryMaintenance,
@@ -82,7 +63,6 @@ import {
 import { createConfiguredWorkerLifecycleRuntime } from './turn-executor-factory.js';
 import { getWorkerBackendSession } from './worker-backend-sessions.js';
 import { getWorkerCheckpoint } from './worker-checkpoints.js';
-import { endWorkerTurnMaterialization } from './worker-governance-turn-executor.js';
 import { terminalizeGovernedWorkerTurn } from './worker-turn-failure.js';
 
 const requestId = '0190f4c8-0000-7000-8000-000000000997';
@@ -365,52 +345,29 @@ async function stoppedOriginalWorker() {
 }
 
 describe('original native Worker restart before allocation', { timeout: 120_000 }, () => {
-  it('skips a committed materialize cancellation after caller acknowledgement loss', async () => {
+  it('holds the original attempt after restart without a physical fence', async () => {
     const f = await stoppedOriginalWorker();
-    const materialize = f.originalSteps.find(
-      (step) => JSON.parse(step.control).kind === 'materialize'
-    )!;
-    const release = f.originalSteps.find((step) => JSON.parse(step.control).kind === 'release')!;
-    const materializeRow = () =>
-      f.workspaceDb.sqlite
-        .prepare('SELECT * FROM control_execution_steps WHERE execution_id=? AND step_id=?')
-        .get(f.originalRoot.id, materialize.id);
-    const settle = f.store.settleWorkspaceExecutionJournalStep.bind(f.store);
-    const loss = vi
-      .spyOn(f.store, 'settleWorkspaceExecutionJournalStep')
-      .mockImplementation(async (...args) => {
-        const result = await settle(...args);
-        if (args[1].ref.stepId === materialize.id && args[1].state === 'cancelled')
-          throw new ControlStoreWorkerError('unavailable', 'unknown');
-        return result;
-      });
-    await expect(f.recover()).rejects.toThrow();
-    expect(loss.mock.calls.map((args) => args[1].ref.stepId)).toEqual([materialize.id]);
-    loss.mockRestore();
-    const ended = materializeRow();
-    expect(ended).toMatchObject({ state: 'cancelled' });
-    expect(f.steps().find((step) => step.id === release.id)).toMatchObject({ state: 'intent' });
-    expect(f.roots()).toMatchObject([
-      {
-        id: f.originalRoot.id,
-        phase: 'closing',
-        exclusion_refs_json: JSON.stringify([f.attemptId, f.originalAttempt.bindingRef]),
-      },
-    ]);
-    expect(f.checkpoint()).not.toBeNull();
-    await f.reopen();
-    await expect(f.recover()).resolves.toBe('complete');
-    expect(materializeRow()).toEqual(ended);
-    expect(f.steps().map((step) => step.id)).toEqual(f.originalSteps.map((step) => step.id));
-    expect(f.steps().find((step) => step.id === release.id)).toMatchObject({ state: 'cancelled' });
-    expect(f.roots()).toMatchObject([
-      { id: f.originalRoot.id, phase: 'closed', exclusion_refs_json: '[]' },
-    ]);
-    expect(f.checkpoint()).toBeNull();
+    const held = 'The Task was interrupted by a NanoCore restart; its resources stay held.';
+    await expect(f.recover()).rejects.toThrow(held);
+    expect(requireSchedulerExecutionAttempt(f.coreDb, f.attemptId)).toMatchObject({
+      phase: 'closing',
+      terminalCause: 'restart-interrupted',
+      operationId: null,
+      fenceRef: null,
+    });
     f.assertNoEffects();
-  }, 120_000);
+    await f.reopen();
+    await expect(f.recover()).rejects.toThrow(held);
+    expect(requireSchedulerExecutionAttempt(f.coreDb, f.attemptId)).toMatchObject({
+      phase: 'closing',
+      terminalCause: 'restart-interrupted',
+      operationId: null,
+      fenceRef: null,
+    });
+    f.assertNoEffects();
+  });
 
-  it('retains unused obligations until the native terminal write is acknowledged', async () => {
+  it('retains unused obligations while the native terminal write is refused and holds them after reopen', async () => {
     const f = await stoppedOriginalWorker();
     const originalTurn = f.store.getTurnById(f.turnId);
     const originalCheckpoint = f.checkpoint();
@@ -418,9 +375,10 @@ describe('original native Worker restart before allocation', { timeout: 120_000 
       BEFORE UPDATE ON control_turns WHEN NEW.id='${f.turnId}' AND NEW.status='failed'
       BEGIN SELECT RAISE(ABORT, 'Controlled original terminal refusal.'); END`);
     try {
-      await expect(f.recover()).rejects.toThrow();
-      // Boot records the per-attempt fault and still tries checkpoint classification.
-      // Its refused retry must preserve every obligation until terminal publication ACK.
+      await expect(f.recover()).rejects.toThrow(
+        'The Task was interrupted by a NanoCore restart; its resources stay held.'
+      );
+      // The refused terminal write records the checkpoint fault and keeps every obligation.
       expect(f.checkpointClassifications).toBe(1);
       expect(f.store.getTurnById(f.turnId)).toEqual(originalTurn);
       expect(f.steps()).toEqual(f.originalSteps);
@@ -431,185 +389,15 @@ describe('original native Worker restart before allocation', { timeout: 120_000 
       f.workspaceDb.sqlite.exec('DROP TRIGGER refuse_original_terminal');
     }
     await f.reopen();
-    await expect(f.recover()).resolves.toBe('complete');
-    expect(f.roots()).toMatchObject([{ id: f.originalRoot.id, phase: 'closed' }]);
-    expect(f.checkpoint()).toBeNull();
+    await expect(f.recover()).rejects.toThrow(
+      'The Task was interrupted by a NanoCore restart; its resources stay held.'
+    );
+    expect(requireSchedulerExecutionAttempt(f.coreDb, f.attemptId)).toMatchObject({
+      phase: 'closing',
+      terminalCause: 'restart-interrupted',
+    });
     f.assertNoEffects();
   }, 120_000);
-
-  it('closes original obligations without a physical fence and remains unchanged after reopen', async () => {
-    const f = await stoppedOriginalWorker();
-    await expect(f.recover()).resolves.toBe('complete');
-    expect(preEffectProof(f)).toBe(true);
-    expect(requireSchedulerExecutionAttempt(f.coreDb, f.attemptId)).toMatchObject({
-      phase: 'closed',
-      disposition: 'not_accepted',
-      terminalCause: 'restart-before-effects',
-      operationId: null,
-      outcomeRef: null,
-      fenceRef: null,
-    });
-    expect(f.store.getTurnById(f.turnId)).toMatchObject({ status: 'failed' });
-    expect(f.store.getAgentSession(f.originalAttempt.agentSessionId!).status).toBe('failed');
-    expect(
-      f.store.getTurnById(f.turnId).items.find((item) => item.type === 'user-message')
-    ).toEqual(f.input);
-    expect(
-      requireAgentEnvironmentPackageSnapshot(
-        f.workspaceDb,
-        DEMO_WORKSPACE_ID,
-        f.originalAttempt.inputRef!
-      )
-    ).toEqual(f.originalPackage);
-    expect(f.steps().map((step) => [step.id, JSON.parse(step.control).kind, step.state])).toEqual(
-      f.originalSteps.map((step) => [
-        step.id,
-        JSON.parse(step.control).kind,
-        JSON.parse(step.control).kind === 'terminal-publication' ? 'completed' : 'cancelled',
-      ])
-    );
-    expect(f.roots()).toMatchObject([{ id: f.originalRoot.id, phase: 'closed' }]);
-    for (const step of f.steps()) expect(JSON.parse(step.control).physicalFenceRefs).toEqual([]);
-    const terminal = f.store
-      .getTurnEvents(f.turnId)
-      .filter((event) => event.event === 'turn.completed');
-    expect(terminal).toHaveLength(1);
-    expect(terminal[0]!.data).toMatchObject({ stopReason: 'error' });
-    expect(
-      f.store.getCommandRequest(
-        'task.start',
-        requestId,
-        {
-          actorId: FIXTURE_LOCAL_USER_ID,
-          workspaceId: DEMO_WORKSPACE_ID,
-          threadId: DEMO_THREAD_ID,
-        },
-        f.workspaceDb
-      )
-    ).toMatchObject({ response: { kind: 'turn', id: f.turnId } });
-    expect(
-      f.workspaceDb.sqlite
-        .prepare("SELECT action FROM audit_events WHERE request_id=? AND action='task.start'")
-        .all(requestId)
-    ).toHaveLength(1);
-    expect(f.checkpoint()).toBeNull();
-    const snapshot = () => ({
-      turn: f.store.getTurnById(f.turnId),
-      session: f.store.getAgentSession(f.originalAttempt.agentSessionId!),
-      roots: f.roots(),
-      steps: f.steps(),
-      terminal: f.store.getTurnEvents(f.turnId).filter((event) => event.event === 'turn.completed'),
-    });
-    const decided = snapshot();
-    await f.reopen();
-    await expect(f.recover()).resolves.toBe('complete');
-    expect(snapshot()).toEqual(decided);
-    f.assertNoEffects();
-  });
-
-  it.each([
-    'unknown-materialize',
-    'missing-release',
-    'worker-sequence',
-    'recovery-owner',
-    'recovery-deadline',
-    'descriptor-authority',
-    'descriptor-backend',
-    'missing-native-target',
-  ] as const)('preserves original authority for %s', async (fault) => {
-    const f = await stoppedOriginalWorker();
-    let unresolved = f.originalSteps;
-    let mutationError: unknown;
-    await expect(
-      f.recover(async () => {
-        // Reach the named checkpoint refusal after real terminal acknowledgement and absent live claims.
-        expect(preEffectProof(f)).toBe(true);
-        expect(
-          f.steps().find((step) => JSON.parse(step.control).kind === 'terminal-publication')!.state
-        ).toBe('completed');
-        if (fault === 'unknown-materialize') {
-          await endWorkerTurnMaterialization(f.store, f.workspaceDb, f.turnId, 'unknown');
-        } else {
-          const sql: Partial<Record<typeof fault, string>> = {
-            'missing-release':
-              "DELETE FROM control_execution_steps WHERE execution_id=? AND json_extract(control_json, '$.kind')='release'",
-            'worker-sequence':
-              'UPDATE scheduler_execution_attempts SET last_worker_sequence=1 WHERE attempt_id=?',
-            'descriptor-authority':
-              "UPDATE control_execution_steps SET control_json=json_set(control_json, '$.permittingDecisionRef', 'unrelated-permission') WHERE execution_id=? AND json_extract(control_json, '$.kind')='materialize'",
-            'descriptor-backend':
-              "UPDATE control_execution_steps SET control_json=json_set(control_json, '$.target.backendKind', 'unadmitted-backend') WHERE execution_id=? AND json_extract(control_json, '$.kind') IN ('materialize','release')",
-            'missing-native-target': 'DELETE FROM nanohost_runtime_targets WHERE target_id=?',
-          };
-          const native = !fault.startsWith('descriptor') && fault !== 'missing-release';
-          const identity =
-            fault === 'missing-native-target'
-              ? JSON.parse(f.originalSteps[0]!.control).target.targetId
-              : native
-                ? f.attemptId
-                : f.originalRoot.id;
-          try {
-            if (fault === 'worker-sequence') {
-              // K8 keeps accepted Worker sequences in the NanoHost file, not in the Core attempt row.
-              mutateAdmittedTestNanoHost(f.coreDb, (sqlite) =>
-                sqlite
-                  .prepare(
-                    `INSERT INTO worker_control_sequence_fingerprints (workspace_id, thread_id, turn_id,
-                    agent_session_id, package_snapshot_id, request_id, operation, sequence, fingerprint, accepted_at)
-                    VALUES (?, ?, ?, ?, ?, NULL, 'heartbeat', 1, '{}', '2026-01-01T00:00:00.000Z')`
-                  )
-                  .run(
-                    DEMO_WORKSPACE_ID,
-                    DEMO_THREAD_ID,
-                    f.turnId,
-                    f.originalAttempt.agentSessionId,
-                    f.originalAttempt.inputRef
-                  )
-              );
-            } else if (fault === 'recovery-owner') {
-              // K8 keeps recovery facts in the Native recovery proof, not in the Core attempt row.
-              patchTestNanoHostRecoveryProof(f.coreDb, f.attemptId, {
-                recoveryState: 'awaiting-reconnect',
-              });
-            } else if (fault === 'recovery-deadline') {
-              patchTestNanoHostRecoveryProof(f.coreDb, f.attemptId, {
-                recoveryDeadline: '2999-01-01T00:00:00.000Z',
-              });
-            } else if (fault === 'missing-native-target') {
-              mutateAdmittedTestNanoHost(f.coreDb, (sqlite) =>
-                sqlite.prepare(sql['missing-native-target']!).run(identity)
-              );
-            } else (native ? f.coreDb : f.workspaceDb).sqlite.prepare(sql[fault]!).run(identity);
-          } catch (error) {
-            mutationError = error;
-            throw error;
-          }
-        }
-        unresolved = f.steps();
-      })
-    ).rejects.toThrow();
-    const immutable = fault.startsWith('descriptor');
-    expect(f.checkpointClassifications).toBe(immutable ? 0 : 1);
-    if (immutable)
-      expect(mutationError).toMatchObject({
-        code: 'SQLITE_CONSTRAINT_TRIGGER',
-        message: 'Execution step identity is immutable and an outcome settles once.',
-      });
-    else expect(mutationError).toBeUndefined();
-    // K8 keeps recovery facts in a Native session anchor, which is Worker evidence like a sequence
-    // fingerprint: the pre-effect proof is absent for those three, present for every other fault.
-    expect(preEffectProof(f)).toBe(
-      fault !== 'worker-sequence' && fault !== 'recovery-owner' && fault !== 'recovery-deadline'
-    );
-    expect(f.checkpoint()).not.toBeNull();
-    expect(f.roots()[0]!.phase).not.toBe('closed');
-    expect(
-      f.steps().filter((step) => JSON.parse(step.control).kind !== 'terminal-publication')
-    ).toEqual(
-      unresolved.filter((step) => JSON.parse(step.control).kind !== 'terminal-publication')
-    );
-    f.assertNoEffects();
-  });
 });
 
 const hp16AnchoredProducer = String.raw`

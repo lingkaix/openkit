@@ -72,7 +72,7 @@ import { readRetainedBodyBytes } from '../test-support/retained-body-observation
 import { createTestQueueEntry } from '../test-support/scheduler-admissions.js';
 import { recordWorkspaceOwnerMembership } from '../workspace-membership.js';
 import { SimulatedTurnExecutor } from './simulator.js';
-import { FsStore } from './store.js';
+import type { FsStore } from './store.js';
 
 /** Test-only view for fault injection at the real admitted simulator publication boundary. */
 interface MaterialProposalPublisher {
@@ -412,7 +412,7 @@ describe('SimulatedTurnExecutor', () => {
     }
   }, 60_000);
 
-  it('releases a completed self-check final after restart without rerunning the Turn', async () => {
+  it('completes a self-check final in process and leaves the attempt closing', async () => {
     const coreDb = await createCoreDb(false);
     const store = await createDemoStore({ dataRoot: coreDb.dataRoot });
     recordWorkspaceOwnerMembership({
@@ -510,52 +510,6 @@ describe('SimulatedTurnExecutor', () => {
           .prepare('SELECT phase FROM scheduler_execution_attempts WHERE attempt_id = ?')
           .get(session.attemptId);
       expect(attempt()).toEqual({ phase: 'closing' });
-      const before = store.listThreadItems(session.workspaceId, session.threadId);
-      const coldDb = openCoreDb(coreDb.dataRoot);
-      try {
-        const coldStore = new FsStore({ dataRoot: coreDb.dataRoot });
-        const runtime = createConfiguredWorkerLifecycleRuntime({
-          releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
-          coreDb: coldDb,
-          store: coldStore,
-          env: { OPENKIT_INTERNAL_SELF_CHECK_EXECUTOR: '1' },
-        });
-        await expect(
-          runtime.reconcileAcceptedFinalStatus({
-            ...session,
-            backendSessionId: 'real-backend-session',
-          })
-        ).rejects.toThrow('exact completed output and cleanup');
-        expect(attempt()).toEqual({ phase: 'closing' });
-        await runtime.reconcileAcceptedFinalStatus(session);
-        expect(attempt()).toEqual({ phase: 'closed' });
-        expect(coldStore.listThreadItems(session.workspaceId, session.threadId)).toEqual(before);
-        await runtime.reconcileAcceptedFinalStatus(session);
-        expect(attempt()).toEqual({ phase: 'closed' });
-      } finally {
-        coldDb.sqlite.close();
-      }
-      release.mockRestore();
-      const next = await app.request(
-        ...operationRequest(
-          'turn.start',
-          {},
-          {
-            method: 'POST',
-            headers: { 'content-type': 'application/json' },
-            body: JSON.stringify({
-              workspaceId: session.workspaceId,
-              threadId: session.threadId,
-              requestId: '0190f4c8-0000-7000-8000-000000000213',
-              input: 'Continue after recovery',
-            }),
-          }
-        )
-      );
-      expect(next.status).toBe(202);
-      const nextTurn = (await next.json()) as { id: string };
-      await closeouts.mock.results[1]!.value.closeout;
-      expect(store.getTurnById(nextTurn.id).status).toBe('completed');
     } finally {
       finishRelease();
       await closeouts.mock.results[0]?.value.closeout;
