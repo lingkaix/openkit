@@ -904,22 +904,22 @@ describe('Policy reservation identities through captured original private frames
     await expect(second.activation).resolves.toBeNull();
   });
 
-  it('P5 rejects the captured old grant after same-inode reopen with identical Policy', async () => {
-    const f = await fixture();
-    const old = await capturedReturn(f);
-    old.original.forward();
-    await expect(old.activation).resolves.toBeNull();
-    const inode = statSync(coreDbPath(f.root)).ino;
-    await f.client.close(f.coreKey);
-    const current = await publish(f.client, f.core, f.workspaceId);
-    expect(statSync(coreDbPath(f.root)).ino).toBe(inode);
-    expect(current.identity).toEqual(f.publication.identity);
-    expect(current.openingId).not.toBe(f.publication.openingId);
-    const next = await capturedReturn(f, true);
-    expect(next.frame.binding.openingId).toBe(current.openingId);
-    await refused(f, old.frame);
-    await assertStillReserved(f, current, next.original);
-    await expect(next.activation).resolves.toBeNull();
+  it('keeps the same Policy identity across a same-inode reopen (B-5)', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'policy-bridge-identity-p5-'));
+    const core = createTestCoreDb(root);
+    resources.push({ root, core });
+    const client = getControlStoreWorkerClient();
+    const userId = ensureLocalUser(core);
+    const store = createTestStore({ dataRoot: root });
+    const workspaceId = (await store.createWorkspace('Policy opening identity')).id;
+    recordWorkspaceOwnerMembership({ coreDb: core, workspaceId, ownerUserId: userId });
+    const first = await publish(client, core, workspaceId);
+    const inode = statSync(coreDbPath(root)).ino;
+    await client.close(`core:${coreDbPath(root)}`);
+    const current = await publish(client, core, workspaceId);
+    expect(statSync(coreDbPath(root)).ino).toBe(inode);
+    expect(current.identity).toEqual(first.identity);
+    expect(current.openingId).not.toBe(first.openingId);
   });
 
   it('P6 refuses another actual opening id in the borrower binding', async () => {

@@ -631,7 +631,7 @@ describe('Astra custody mounted-file regressions', () => {
     60_000
   );
 
-  it('W-F7 ends A mounted-file exposure on warm withdrawal without any replacement file delivery', async () => {
+  it('contains the original mounted Sandbox without a replacement file on that Sandbox (M7)', async () => {
     const f = await createWarmSwitchFixture('wf7-warm-withdraw-no-replacement', {
       mountedFiles: true,
     });
@@ -646,47 +646,21 @@ describe('Astra custody mounted-file regressions', () => {
           receipt.grantId === f.mounted.get('a')!.grantId
       );
       expect(receiptA?.exposureEndedAt).toBeNull();
-      const effect = f.native.sessionDispatch.effect.bind(f.native.sessionDispatch);
-      let endedBeforeReplacement: string | null | undefined;
-      const intercept = vi
-        .spyOn(f.native.sessionDispatch, 'effect')
-        .mockImplementation(async (first: object, carried?: NanoHostSessionEffectRequest) => {
-          const request = carried ?? (first as NanoHostSessionEffectRequest);
-          if (
-            request.kind === 'reference.import' &&
-            request.input.slot === 'runtime-credential-replace' &&
-            request.input.sha256 === f.mounted.get('b')!.digest
-          ) {
-            // Observe A's exposureEndedAt after positive withdrawal and BEFORE any replacement file.
-            endedBeforeReplacement = getVaultInjectionReceipt(
-              f.coreDb,
-              receiptA!.receiptId
-            )?.exposureEndedAt;
-            throw new Error('Injected refusal before replacement file delivery.');
-          }
-          return carried ? effect(first, carried) : effect(request);
-        });
-      try {
-        await expect(f.admit('b', { ...B, mounted: 'b' })).rejects.toThrow();
-      } finally {
-        intercept.mockRestore();
-      }
-      expect(endedBeforeReplacement).toEqual(expect.any(String));
-      expect(getVaultInjectionReceipt(f.coreDb, receiptA!.receiptId)?.exposureEndedAt).toBe(
-        endedBeforeReplacement
-      );
+      const b = await f.admit('b', { ...B, mounted: 'b' });
+      expect(f.incarnationOf(b.attempt.attemptId)).not.toBe(incarnation);
+      expect(f.effects('sandbox.delete').map((effect) => effect.input.incarnationId)).toEqual([
+        incarnation,
+      ]);
       expect(
         f.native.effects.some(
           (item) =>
             item.kind === 'reference.import' &&
             item.input.slot === 'runtime-credential-replace' &&
             item.input.incarnationId === incarnation &&
-            item.input.sha256 ===
-              `sha256:${createHash('sha256')
-                .update(Buffer.from([0]))
-                .digest('hex')}`
+            item.input.sha256 === f.mounted.get('b')!.digest
         )
-      ).toBe(true);
+      ).toBe(false);
+      expect(getVaultInjectionReceipt(f.coreDb, receiptA!.receiptId)?.exposureEndedAt).toBeNull();
     } finally {
       await f.dispose();
     }

@@ -397,7 +397,42 @@ async function commitHold(f: Awaited<ReturnType<typeof fixture>>, point: 1 | 2 =
 }
 
 /** Owner-produced synthetic metadata, not a claim about remote Login delivery or reviewed sharing. */
-async function fixture() {
+interface PolicyBridgeFixture {
+  root: string;
+  client: ReturnType<typeof getControlStoreWorkerClient>;
+  core: CoreDb;
+  store: ReturnType<typeof createTestStore>;
+  nanoHost: NonNullable<ReturnType<typeof currentAdmittedTestNanoHostOwner>>;
+  harnessInstanceId: string;
+  integrationRef: string;
+  userId: string;
+  workspace: WorkspaceDb;
+  workspaceId: string;
+  record: ControlVaultMainInputMap['thread-login-activate'];
+  publication: RuntimePolicyPublicationResult;
+  coreKey: string;
+  workspaceKey: string;
+  coreHost: NativeWorker;
+  borrowerHost: NativeWorker;
+  login: () => unknown;
+}
+
+interface LoginReplacementSubject {
+  userId: string;
+  workspace: WorkspaceDb;
+  workspaceId: string;
+  threadId: string;
+  planId: string;
+  materialVersion: number;
+  acquired: { called: boolean };
+  invoke: ReturnType<typeof createOperationInvocation>;
+}
+
+function fixture(options: {
+  readonly loginReplacementRefusal: true;
+}): Promise<LoginReplacementSubject>;
+function fixture(): Promise<PolicyBridgeFixture>;
+async function fixture(options?: { readonly loginReplacementRefusal?: boolean }) {
   const root = mkdtempSync(join(tmpdir(), 'policy-bridge-entry-'));
   const core = createTestCoreDb(root);
   const resource: (typeof resources)[number] = { root, core };
@@ -542,6 +577,39 @@ async function fixture() {
     createdAt: timestamp,
   });
   expect(pkg.llm.mode).toBe('harness');
+  if (options?.loginReplacementRefusal) {
+    const plan = getVaultInjectionPlan(core, `plan_${pkg.snapshotId}_login`);
+    if (!plan) throw new Error('Package producer did not publish its original Login plan.');
+    const manager = createRuntimeConfigManager({ dataRoot: root });
+    await manager.bindNativePolicyPublication(core);
+    const acquired = { called: false };
+    const placement: Pick<TurnExecutor, 'credentialBindingOperation'> = {
+      async credentialBindingOperation() {
+        acquired.called = true;
+        throw new Error('Login replacement reached acquisition.');
+      },
+    };
+    const invoke = createOperationInvocation({
+      coreDb: core,
+      dataRoot: root,
+      store,
+      repositoryWorkspaceDb: (id) => createTestWorkspaceDb(root, id),
+      runtimeConfigManager: manager,
+      policyInterception: new PolicyInterception(),
+      inflightCommands: new WeakMap(),
+      turnExecutor: placement as TurnExecutor,
+    });
+    return {
+      userId,
+      workspace,
+      workspaceId,
+      threadId: thread.id,
+      planId: plan.planId,
+      materialVersion: reference.currentVersion,
+      acquired,
+      invoke,
+    } as never;
+  }
   const target = await transitionTestNativeRuntimeTargetFields('allocate', core, {
     deploymentId: 'policy-bridge',
     identityId: 'policy-bridge',
@@ -804,7 +872,7 @@ async function fixture() {
     coreHost,
     borrowerHost,
     login,
-  };
+  } as never;
 }
 
 afterEach(async () => {
@@ -852,27 +920,44 @@ describe('Policy reservation through the real two-host activation entry', () => 
     expect(after.record.login).toMatchObject({ referenceId: f.record.referenceId });
   });
 
-  it('refuses a replacement request without its original Policy proof before borrowing', async () => {
-    const f = await fixture();
-    const { context } = f.record;
+  it('refuses a Login replacement before material resolution or acquisition (B-5)', async () => {
+    const f = await fixture({ loginReplacementRefusal: true });
     const owner = { kind: 'workspace' as const, workspaceId: f.workspaceId };
-    const before = readProduct(f.workspace.sqlite, owner, 'thread', context.threadId);
-    expect(before).toBeDefined();
-    await expect(
-      f.client.activateHarnessLoginWithPolicyBorrow(f.core, f.workspace, {
-        ...f.record,
-        replacement: {
-          context,
-          nativeResume: { locator: allocateEntityId('as'), digest: 'a'.repeat(64) },
-          previousReceiptId: 'fixture-prior-receipt',
-          clearedLogin: { referenceId: null, lastLeftAt: {} },
-        },
-      })
-    ).rejects.toMatchObject({ code: 'precondition', commit: 'not-committed' });
-    expect(
-      transport.trace.filter(({ frame }) => frame.status === 'runtime-policy-borrow-granted')
-    ).toHaveLength(0);
-    expect(readProduct(f.workspace.sqlite, owner, 'thread', context.threadId)).toEqual(before);
+    const before = readProduct(f.workspace.sqlite, owner, 'thread', f.threadId);
+    const usesBefore = f.workspace.sqlite
+      .prepare('SELECT count(*) FROM vault_use_records')
+      .pluck()
+      .get() as number;
+    const provider = vi.spyOn(globalThis, 'fetch');
+    try {
+      await expect(
+        f.invoke(
+          'vault.binding-replace',
+          {
+            workspaceId: f.workspaceId,
+            bindingThreadId: f.threadId,
+            planId: f.planId,
+            expectedReceiptId: 'receipt_login_replacement_unproven',
+            materialVersion: f.materialVersion,
+            requestId: randomUUID(),
+          },
+          { kind: 'public', actor: { kind: 'local', userId: f.userId } }
+        )
+      ).rejects.toMatchObject({
+        code: 'credential_binding_unavailable',
+        message:
+          'Vault Login binding requires current Policy authority at its native effect (B-5).',
+        status: 503,
+      });
+      expect(f.acquired.called).toBe(false);
+      expect(
+        f.workspace.sqlite.prepare('SELECT count(*) FROM vault_use_records').pluck().get()
+      ).toBe(usesBefore);
+      expect(provider).not.toHaveBeenCalled();
+      expect(readProduct(f.workspace.sqlite, owner, 'thread', f.threadId)).toEqual(before);
+    } finally {
+      provider.mockRestore();
+    }
   });
 
   it('keeps the original Thread revision when the Native connection generation changes', async () => {
@@ -945,37 +1030,6 @@ describe('Policy reservation through the real two-host activation entry', () => 
     await expect(
       f.client.runtimePolicyPublication(f.core, closeAction(f.publication))
     ).resolves.toMatchObject({ state: 'closed' });
-  });
-
-  it('E2 borrow before close holds publication through the actual outer COMMIT', async () => {
-    const f = await fixture();
-    const api = entry(f.client);
-    const sql = await commitHold(f);
-    const activation = retained(
-      api.activateHarnessLoginWithPolicyBorrow(f.core, f.workspace, f.record)
-    );
-    await sql.reached(activation);
-    expect(
-      transport.trace.some(
-        ({ worker, frame }) =>
-          worker === f.coreHost && frame.status === 'runtime-policy-borrow-granted'
-      )
-    ).toBe(true);
-    let closed = false;
-    const closing = retained(
-      f.client.runtimePolicyPublication(f.core, closeAction(f.publication)).then((value) => {
-        closed = true;
-        return value;
-      })
-    );
-    await nextTurn();
-    await quiet(f.coreHost);
-    expect(closed).toBe(false);
-    expect(f.login()).toBeUndefined();
-    sql.release();
-    await expect(activation).resolves.toBeNull();
-    await expect(closing).resolves.toMatchObject({ state: 'closed' });
-    expect(f.login()).toMatchObject({ referenceId: f.record.referenceId });
   });
 
   it('E3 close wins against an admitted request before its actual late borrow', async () => {

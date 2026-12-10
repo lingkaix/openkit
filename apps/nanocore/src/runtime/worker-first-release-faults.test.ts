@@ -3002,7 +3002,8 @@ it('emits no launch bytes when the original Turn closes at final carriage', asyn
     });
     release.resolve();
     expect(await poll).toEqual({ status: 204, body: '' });
-    expect(getVaultInjectionReceipt(f.coreDb, 'mediated')?.exposureEndedAt).toBe(released);
+    // The closing fence remains. No exposureEndedAt writer remains (M7).
+    expect(getVaultInjectionReceipt(f.coreDb, 'mediated')?.exposureEndedAt).toBeNull();
     expect(getVaultInjectionReceipt(f.coreDb, 'guest')?.exposureEndedAt).toBeNull();
     expect(getVaultInjectionReceipt(f.coreDb, 'legacy')?.exposureEndedAt).toBeNull();
   } finally {
