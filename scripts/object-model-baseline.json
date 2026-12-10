@@ -1,0 +1,186 @@
+{
+  "kind": "openkit-object-model-baseline/v1",
+  "facts": {
+    "scheduler_admission_entries|status-and-denial": [
+      "cancel queued or denied admission @ apps/nanocore/src/scheduler-records.ts",
+      "claim queued admission as admitted @ apps/nanocore/src/scheduler-records.ts",
+      "deny queued admission @ apps/nanocore/src/scheduler-records.ts",
+      "insert queued admission @ apps/nanocore/src/scheduler-records.ts",
+      "requeue admitted admission after sandbox handoff refusal @ apps/nanocore/src/scheduler-records.ts",
+      "requeue admitted admission on no-effect close @ apps/nanocore/src/scheduler-records.ts",
+      "retry denied admission as queued @ apps/nanocore/src/scheduler-records.ts"
+    ],
+    "scheduler_execution_attempts|operation-acceptance": [
+      "observe operation disposition @ apps/nanocore/src/runtime/execution-attempt-records.ts",
+      "record operation intent as unknown @ apps/nanocore/src/runtime/execution-attempt-records.ts"
+    ],
+    "scheduler_execution_attempts|phase-and-terminal-cause": [
+      "close attempt with release fence @ apps/nanocore/src/runtime/execution-attempt-records.ts",
+      "close attempt without effects @ apps/nanocore/src/runtime/execution-attempt-records.ts",
+      "mark attempt closing @ apps/nanocore/src/runtime/execution-attempt-records.ts"
+    ],
+    "scheduler_execution_attempts|outcome-and-fence-projection": [
+      "record a cancellation outcome output ref @ apps/nanocore/src/runtime/execution-attempt-records.ts",
+      "record a release fence output ref @ apps/nanocore/src/runtime/execution-attempt-records.ts",
+      "record an observation outcome output ref @ apps/nanocore/src/runtime/execution-attempt-records.ts"
+    ],
+    "control_turns|metadata-status-and-payload": [
+      "born-terminal admission insert @ apps/nanocore/src/storage/control-store-products.ts",
+      "generic control-product insert/update @ apps/nanocore/src/storage/control-store-products.ts",
+      "portable staging insert @ apps/nanocore/src/lib/store.ts",
+      "work-observation metadata patch @ apps/nanocore/src/storage/control-store-product-records.ts"
+    ],
+    "control_turns|thread-and-session-lineage": [
+      "generic control-product insert/update @ apps/nanocore/src/storage/control-store-products.ts",
+      "portable staging insert @ apps/nanocore/src/lib/store.ts"
+    ],
+    "control_agent_sessions|metadata-status-and-payload": [
+      "generic control-product insert/update @ apps/nanocore/src/storage/control-store-products.ts",
+      "portable staging insert @ apps/nanocore/src/lib/store.ts"
+    ],
+    "control_agent_sessions|thread-and-workspace-lineage": [
+      "generic control-product insert/update @ apps/nanocore/src/storage/control-store-products.ts",
+      "portable staging insert @ apps/nanocore/src/lib/store.ts"
+    ],
+    "control_agent_sessions|retained-storage-and-native-handle": [
+      "generic control-product payload replacement @ apps/nanocore/src/storage/control-store-products.ts",
+      "portable staging insert @ apps/nanocore/src/lib/store.ts"
+    ],
+    "worker_backend_sessions|lifecycle-state-and-cleaned-proof": [
+      "compare-and-set lifecycle transition @ apps/nanocore/src/runtime/worker-backend-session-records.ts",
+      "insert materializing session @ apps/nanocore/src/runtime/worker-backend-session-records.ts",
+      "restart recovery updates updatedAt under an expected state @ apps/nanocore/src/runtime/worker-backend-session-records.ts"
+    ],
+    "worker_backend_sessions|workspace-handoff": [
+      "insert as pending @ apps/nanocore/src/runtime/worker-backend-session-records.ts",
+      "mark handoff complete @ apps/nanocore/src/runtime/worker-backend-session-records.ts"
+    ],
+    "worker_backend_sessions|route-and-recovery-metadata": [
+      "rewrite native recovery state @ apps/nanocore/src/runtime/worker-backend-session-records.ts",
+      "write cleanup-only recovery @ apps/nanocore/src/runtime/worker-backend-session-records.ts",
+      "write native recovery state @ apps/nanocore/src/runtime/worker-backend-session-records.ts",
+      "write worker route binding @ apps/nanocore/src/runtime/worker-backend-session-records.ts"
+    ],
+    "nanohost_runtime_targets|connection-generation-and-predecessor-fence": [
+      "allocate or reset generation @ apps/nanocore/src/runtime/nanohost-runtime-target-records.ts",
+      "close or restart generation @ apps/nanocore/src/runtime/nanohost-runtime-target-records.ts",
+      "upsert ready generation @ apps/nanocore/src/runtime/nanohost-runtime-target-records.ts"
+    ],
+    "nanohost_runtime_targets|epoch-readiness": [
+      "allocate or reset generation @ apps/nanocore/src/runtime/nanohost-runtime-target-records.ts",
+      "begin epoch retirement @ apps/nanocore/src/runtime/nanohost-runtime-target-records.ts",
+      "close or restart generation @ apps/nanocore/src/runtime/nanohost-runtime-target-records.ts",
+      "upsert ready generation @ apps/nanocore/src/runtime/nanohost-runtime-target-records.ts"
+    ],
+    "nanohost_runtime_targets|vault-epoch-fence": [
+      "begin epoch retirement and initialize the fence @ apps/nanocore/src/runtime/nanohost-runtime-target-records.ts",
+      "compare-and-set the fence for staging and settlement @ apps/nanocore/src/runtime/nanohost-runtime-target-records.ts"
+    ],
+    "sandbox_runtime_records|lifecycle-health-drain-and-cleanup": [
+      "fence or fail runtime projection @ apps/nanocore/src/runtime/nanohost-harness-records.ts",
+      "insert open/ready/accepting/clean @ apps/nanocore/src/runtime/nanohost-harness-records.ts",
+      "mark drain on admission drain @ apps/nanocore/src/runtime/nanohost-harness-records.ts",
+      "mark draining during lifecycle close @ apps/nanocore/src/runtime/nanohost-harness-records.ts",
+      "restore accepting drain state @ apps/nanocore/src/runtime/nanohost-harness-records.ts"
+    ],
+    "sandbox_runtime_records|retained-row-existence": [
+      "delete by binding ref @ apps/nanocore/src/runtime/nanohost-harness-records.ts",
+      "delete by runtime id @ apps/nanocore/src/runtime/nanohost-harness-records.ts",
+      "insert retained Sandbox projection @ apps/nanocore/src/runtime/nanohost-harness-records.ts"
+    ],
+    "harness_instance_records|occupancy": [
+      "decrement active turns @ apps/nanocore/src/runtime/nanohost-harness-records.ts",
+      "decrement open sessions on session close @ apps/nanocore/src/runtime/nanohost-harness-records.ts",
+      "increment active turns @ apps/nanocore/src/runtime/nanohost-harness-records.ts",
+      "increment open sessions @ apps/nanocore/src/runtime/nanohost-harness-records.ts",
+      "insert zero occupancy @ apps/nanocore/src/runtime/nanohost-harness-records.ts"
+    ],
+    "harness_instance_records|lifecycle-and-drain": [
+      "drain with Sandbox admission @ apps/nanocore/src/runtime/nanohost-harness-records.ts",
+      "fail and drain Harnesses with their Sandbox fence @ apps/nanocore/src/runtime/nanohost-harness-records.ts",
+      "insert open accepting @ apps/nanocore/src/runtime/nanohost-harness-records.ts",
+      "mark drain for harness.drain projection @ apps/nanocore/src/runtime/nanohost-harness-records.ts",
+      "mark draining during close @ apps/nanocore/src/runtime/nanohost-harness-records.ts",
+      "mark draining during idle capture drain @ apps/nanocore/src/runtime/nanohost-harness-records.ts",
+      "mark failed draining @ apps/nanocore/src/runtime/nanohost-harness-records.ts",
+      "restore accepting @ apps/nanocore/src/runtime/nanohost-harness-records.ts"
+    ],
+    "harness_instance_records|operation-state-and-result": [
+      "dispatch queued operation @ apps/nanocore/src/runtime/nanohost-harness-records.ts",
+      "expire queued inspection @ apps/nanocore/src/runtime/nanohost-harness-records.ts",
+      "insert idle operation state @ apps/nanocore/src/runtime/nanohost-harness-records.ts",
+      "mark unknown failed Harness @ apps/nanocore/src/runtime/nanohost-harness-records.ts",
+      "queue an idle or settled operation @ apps/nanocore/src/runtime/nanohost-harness-records.ts",
+      "retain unknown operation result @ apps/nanocore/src/runtime/nanohost-harness-records.ts",
+      "settle dispatched operation @ apps/nanocore/src/runtime/nanohost-harness-records.ts"
+    ],
+    "agent_session_runtime_bindings|binding-lineage-and-compatibility": [
+      "copy measured image digest @ apps/nanocore/src/runtime/nanohost-harness-records.ts",
+      "insert opening binding @ apps/nanocore/src/runtime/nanohost-harness-records.ts"
+    ],
+    "agent_session_runtime_bindings|native-handle-readiness": [
+      "insert pending handle @ apps/nanocore/src/runtime/nanohost-harness-records.ts",
+      "update runtime binding state and handle projection @ apps/nanocore/src/runtime/nanohost-harness-records.ts"
+    ],
+    "agent_session_runtime_bindings|binding-lifecycle": [
+      "delete binding on close @ apps/nanocore/src/runtime/nanohost-harness-records.ts",
+      "insert opening clean binding @ apps/nanocore/src/runtime/nanohost-harness-records.ts",
+      "update active/open/failed binding state @ apps/nanocore/src/runtime/nanohost-harness-records.ts",
+      "write runtime environment check versions @ apps/nanocore/src/runtime/nanohost-harness-records.ts"
+    ],
+    "agent_session_runtime_bindings|binding-row-existence": [
+      "delete binding on session close @ apps/nanocore/src/runtime/nanohost-harness-records.ts",
+      "insert opening binding @ apps/nanocore/src/runtime/nanohost-harness-records.ts"
+    ],
+    "worker_storage_bindings|layout-scope-and-targets": [
+      "insert idle binding @ apps/nanocore/src/runtime/worker-storage-binding-records.ts",
+      "rewrite layout on reservation @ apps/nanocore/src/runtime/worker-storage-binding-records.ts",
+      "write initialized targets on activation @ apps/nanocore/src/runtime/worker-storage-binding-records.ts"
+    ],
+    "worker_storage_bindings|attachment-state-and-current occupants": [
+      "activate attachment @ apps/nanocore/src/runtime/worker-storage-binding-records.ts",
+      "bump revision for added contributor @ apps/nanocore/src/runtime/worker-storage-binding-records.ts",
+      "insert idle binding @ apps/nanocore/src/runtime/worker-storage-binding-records.ts",
+      "mark attachment unknown @ apps/nanocore/src/runtime/worker-storage-binding-records.ts",
+      "release attachment to idle @ apps/nanocore/src/runtime/worker-storage-binding-records.ts",
+      "reserve idle binding @ apps/nanocore/src/runtime/worker-storage-binding-records.ts"
+    ],
+    "worker_storage_bindings|purge-state": [
+      "mark purge pending @ apps/nanocore/src/runtime/worker-storage-binding-records.ts",
+      "settle purge outcome @ apps/nanocore/src/runtime/worker-storage-binding-records.ts"
+    ],
+    "worker_storage_contributors|current-work-slot-projection": [
+      "clear current work slot on release @ apps/nanocore/src/runtime/worker-storage-binding-records.ts",
+      "reserve current work slot @ apps/nanocore/src/runtime/worker-storage-binding-records.ts"
+    ],
+    "vault_grants|status": [
+      "insert active grant @ apps/nanocore/src/storage/vault-native.ts",
+      "revoke all grants for a reference @ apps/nanocore/src/storage/vault-native.ts",
+      "revoke one grant @ apps/nanocore/src/storage/vault-native.ts"
+    ]
+  },
+  "holds": {
+    "scheduler_execution_attempts|contradictory-final-proof": 1,
+    "nanohost_runtime_targets|retired-physical-epoch-vault-writer-fence": 1,
+    "sandbox_runtime_records|incompatible-worker-release-refusal-hold": 1,
+    "worker_storage_bindings|unknown-detached-or-conflicted-bytes": 1
+  },
+  "refusals": {
+    "NanoHostRecoveryRefusal": 6,
+    "CoreJournalRefusal": 98,
+    "ExecutionAttemptRefusal": 58,
+    "RuntimeTargetRefusal": 49,
+    "BackendSessionRefusal": 44,
+    "PreservedWorkspaceCaptureRefusal": 2,
+    "SecurityTriggerRefusal": 6,
+    "CoreCapabilityRefusal": 2,
+    "WorkerFinalStatusRefusal": 18,
+    "HarnessLifecycleRefusal": 1,
+    "WorkerHeartbeatRefusal": 13,
+    "WorkspaceBackendHandoffRefusal": 4,
+    "WorkspaceRecoveryDecisionRefusal": 6,
+    "WorkspaceReviewDecisionRefusal": 6,
+    "WorkspaceStageReviewRefusal": 1,
+    "WorkspaceTakeoverRefusal": 2
+  }
+}

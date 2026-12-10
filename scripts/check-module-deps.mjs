@@ -151,6 +151,8 @@ export function analyzeModuleDeps(root, mapPath) {
         (rule.symbols === null || (viaPackageExport && rule.symbols.has(symbol)))
     );
 
+  if (map.operations) errors.push(...checkOperations(root, map.operations, owners));
+  if (errors.length > 0) return { ok: false, errors };
   const packages = readPackages(root);
   const keys = { privateImports: {}, wrongDirection: {}, cycleEdges: {} };
   const graph = new Map();
@@ -250,7 +252,7 @@ function validateMap(map) {
   if (!isPlainObject(map) || map.version !== 2) return ['module map must be version 2'];
   rejectUnknownKeys(
     map,
-    ['version', 'perimeter', 'modules', 'allowedDependencies', 'bridgeFiles'],
+    ['version', 'perimeter', 'modules', 'allowedDependencies', 'bridgeFiles', 'operations'],
     'root',
     errors
   );
@@ -297,6 +299,21 @@ function validateMap(map) {
       portIds.add(port.id);
       if (!isRepoPath(port.path) || !Array.isArray(port.exports) || port.exports.length === 0) {
         errors.push(`port ${port.id} needs a path and named exports`);
+      }
+    }
+  }
+  if (map.operations !== undefined) {
+    const { registry, owners } = map.operations ?? {};
+    if (
+      !isPlainObject(registry) ||
+      !isRepoPath(registry.path) ||
+      typeof registry.name !== 'string' ||
+      !isPlainObject(owners)
+    ) {
+      errors.push('operations needs registry {path, name} and owners');
+    } else {
+      for (const [key, owner] of Object.entries(owners)) {
+        if (!ids.has(owner)) errors.push(`operation ${key} owner ${owner} is not a module`);
       }
     }
   }
@@ -452,6 +469,61 @@ function importBindings(absolute, rel) {
   };
   visit(source);
   return out;
+}
+
+/**
+ * Each key of the operation registry has one deciding owner, and the registry has one reference
+ * besides its declaration (the dispatch), so every operation commits through one acknowledging
+ * transaction.
+ */
+function checkOperations(root, { registry, owners }, pathOwners) {
+  if (!pathOwners.has(registry.path))
+    return [`operation registry ${registry.path} is not a perimeter path`];
+  const text = readFileSync(join(root, registry.path), 'utf8');
+  const source = ts.createSourceFile(registry.path, text, ts.ScriptTarget.Latest, true);
+  let keys = null;
+  let dispatches = 0;
+  const visit = (node) => {
+    if (
+      ts.isVariableDeclaration(node) &&
+      ts.isIdentifier(node.name) &&
+      node.name.text === registry.name &&
+      node.initializer
+    ) {
+      let value = node.initializer;
+      while (ts.isAsExpression(value) || ts.isSatisfiesExpression(value)) value = value.expression;
+      if (ts.isObjectLiteralExpression(value)) {
+        keys = value.properties.map((property) =>
+          property.name && (ts.isIdentifier(property.name) || ts.isStringLiteral(property.name))
+            ? property.name.text
+            : '<computed>'
+        );
+      }
+    }
+    if (
+      ts.isIdentifier(node) &&
+      node.text === registry.name &&
+      !(ts.isVariableDeclaration(node.parent) && node.parent.name === node)
+    ) {
+      dispatches += 1;
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(source);
+  if (keys === null) return [`operation registry ${registry.name} not found in ${registry.path}`];
+  const errors = [];
+  for (const key of keys) {
+    if (!Object.hasOwn(owners, key)) errors.push(`operation ${key} has no deciding owner`);
+  }
+  for (const key of Object.keys(owners)) {
+    if (!keys.includes(key)) errors.push(`operation owner entry ${key} has no registry key`);
+  }
+  if (dispatches !== 1) {
+    errors.push(
+      `operation registry ${registry.name} has ${dispatches} references besides its declaration; expected 1 dispatch site`
+    );
+  }
+  return errors;
 }
 
 /** M2 Rust rule: direct `crate::name` paths and `mod name;` declarations outside test items. */

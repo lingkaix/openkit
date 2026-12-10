@@ -432,3 +432,48 @@ test('a narrowed allowance admits only its importer, target and names through th
     /High->Low targets packages\/pkg\/src\/entry\.ts is not a Low path/
   );
 });
+
+test('each operation registry key has one deciding owner and the registry has one dispatch site', (t) => {
+  const map = baseMap();
+  map.operations = {
+    registry: { path: 'apps/nanocore/src/low/registry.ts', name: 'handlers' },
+    owners: { read: 'Low', 'write-item': 'High' },
+  };
+  const registry = (keys, dispatch) =>
+    `const handlers = {\n${keys}\n};\nexport function run(op) {\n${dispatch}\n}\n`;
+  const good = fixture(t, {
+    map,
+    files: {
+      'apps/nanocore/src/low/registry.ts': registry(
+        "  read() { return 1; },\n  'write-item': () => 2,",
+        '  return handlers[op]();'
+      ),
+    },
+  });
+  assert.equal(good.run('--seed').status, 0);
+
+  const drift = fixture(t, {
+    map,
+    files: {
+      'apps/nanocore/src/low/registry.ts': registry(
+        "  read() { return 1; },\n  'erase-item': () => 3,",
+        '  if (op === 1) return handlers[op]();\n  return handlers.read();\n  return handlers[op]();'
+      ),
+    },
+  });
+  const result = drift.run('--seed');
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /operation erase-item has no deciding owner/);
+  assert.match(result.stderr, /operation owner entry write-item has no registry key/);
+  assert.match(
+    result.stderr,
+    /operation registry handlers has 3 references besides its declaration; expected 1 dispatch site/
+  );
+
+  const unknown = baseMap();
+  unknown.operations = { ...map.operations, owners: { read: 'Nobody', 'write-item': 'High' } };
+  assert.match(
+    fixture(t, { map: unknown }).run('--seed').stderr,
+    /operation read owner Nobody is not a module/
+  );
+});

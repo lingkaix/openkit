@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
@@ -103,4 +103,99 @@ test('rejects a malformed writer citation without printing counts', () => {
   assert.equal(result.status, 1);
   assert.match(result.stderr, /must include path, lineStart, and lineEnd/);
   assert.equal(result.stdout, '');
+});
+
+function ratchetRoot(t, model, refusalSource) {
+  const root = mkdtempSync(path.join(tmpdir(), 'object-model-ratchet-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const write = (file, text) => {
+    mkdirSync(path.dirname(path.join(root, file)), { recursive: true });
+    writeFileSync(path.join(root, file), text);
+  };
+  write('scripts/check-object-model.mjs', '// cited line\n');
+  write('docs/core/object-model.json', JSON.stringify(model));
+  write('apps/nanocore/src/refusals.ts', refusalSource);
+  write(
+    'docs/core/module-map.json',
+    JSON.stringify({
+      version: 2,
+      perimeter: { roots: ['apps/nanocore/src'], exclude: [] },
+      modules: [
+        {
+          id: 'Only',
+          pathGlobs: ['apps/nanocore/src/**'],
+          ports: [{ id: 'P01', path: 'apps/nanocore/src/refusals.ts', exports: ['refuse'] }],
+        },
+      ],
+      allowedDependencies: [],
+    })
+  );
+  return {
+    root,
+    write,
+    run: (...args) =>
+      spawnSync(process.execPath, [checker, '--root', root, ...args], { encoding: 'utf8' }),
+  };
+}
+
+const writer = (operation) => ({
+  module: 'M1',
+  operation,
+  citation: { path: 'scripts/check-object-model.mjs', lineStart: 1, lineEnd: 1 },
+});
+const twoWriters = () => {
+  const model = fixture();
+  model.objects[0].facts[0].writers = [writer('insert fixture'), writer('update fixture')];
+  return model;
+};
+const refusals =
+  'class ARefusal extends Error {}\nexport function refuse(x) { if (x) throw new ARefusal(); throw new ARefusal(); }\n';
+
+test('the ratchet tracks writers of multiple-writer facts and holds without an exit', (t) => {
+  const tree = ratchetRoot(t, twoWriters(), refusals);
+  assert.match(tree.run().stderr, /missing scripts\/object-model-baseline\.json/);
+  assert.equal(tree.run('--write-baseline').status, 0);
+  assert.equal(tree.run().status, 0);
+
+  const grown = twoWriters();
+  grown.objects[0].facts[0].writers.push(writer('repair fixture'));
+  grown.objects[0].holds = [
+    {
+      id: 'stuck',
+      state: 'fixture',
+      evidence: { path: 'scripts/check-object-model.mjs', lineStart: 1, lineEnd: 1 },
+      exit: null,
+    },
+  ];
+  tree.write('docs/core/object-model.json', JSON.stringify(grown));
+  const result = tree.run('--write-baseline');
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /new writer of fixture_object\|state: repair fixture @ /);
+  assert.match(result.stderr, /new hold without exit fixture_object\|stuck/);
+
+  tree.write('docs/core/object-model.json', JSON.stringify(fixture()));
+  assert.match(tree.run().stderr, /stale allowance writer of fixture_object\|state/);
+  assert.equal(tree.run('--write-baseline').status, 0);
+  assert.equal(tree.run().status, 0);
+});
+
+test('typed refusal construction counts are floors', (t) => {
+  const tree = ratchetRoot(t, fixture(), refusals);
+  assert.equal(tree.run('--write-baseline').status, 0);
+  tree.write(
+    'apps/nanocore/src/refusals.ts',
+    'class ARefusal extends Error {}\nexport function refuse() { throw new ARefusal(); }\n'
+  );
+  const fell = tree.run('--write-baseline');
+  assert.equal(fell.status, 1);
+  assert.match(fell.stderr, /refusal ARefusal construction sites fell 1 < 2/);
+
+  tree.write(
+    'apps/nanocore/src/refusals.ts',
+    `${refusals}export function more() { throw new ARefusal(); }\n`
+  );
+  assert.equal(tree.run().status, 0);
+  assert.equal(tree.run('--write-baseline').status, 0);
+  tree.write('apps/nanocore/src/refusals.ts', refusals);
+  assert.match(tree.run().stderr, /fell 2 < 3/);
 });

@@ -80,6 +80,10 @@ These conditions are identity keys:
 
 `scripts/module-boundary-baseline.json` holds the existing keys as allowances. A new key or a higher count fails. A missing key or a lower count also fails until the baseline shrinks; `--write-baseline` only removes keys or lowers counts. `--seed` writes a baseline only when none exists. The checker prints the three totals for the convergence ratchet.
 
+## Operations
+
+The JSON field `operations` names the operation registry of the Database writer (`transactionHandlers` in `apps/nanocore/src/storage/control-store-worker.ts`) and gives each registry key its one deciding owner. A registry key without an owner, an owner entry without a key, an unknown owner, or a second reference to the registry besides its single dispatch site is a hard error.
+
 ## Bridge Files
 
 The JSON field `bridgeFiles` lists files whose code still serves more than one owner. Each has one custodian owner in its selector; the list feeds the multi-module bridge rule of `scripts/check-structure.mjs`, which rejects new units in these files. A Phase R fill that splits such a file removes it from the list. A listed path that no longer exists is an error.

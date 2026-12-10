@@ -2,11 +2,35 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import process from 'node:process';
+import ts from 'typescript6';
+import { assignOwners } from './check-module-deps.mjs';
 
-const repoRoot = path.resolve(path.dirname(new URL(import.meta.url).pathname), '..');
-const modelPath = path.resolve(
-  process.argv[2] ?? path.join(repoRoot, 'docs/core/object-model.json')
-);
+const scriptRoot = path.resolve(path.dirname(new URL(import.meta.url).pathname), '..');
+const BASELINE_KIND = 'openkit-object-model-baseline/v1';
+const cli = parseCli(process.argv.slice(2));
+const repoRoot = cli.root;
+const modelPath = cli.modelPath ?? path.join(repoRoot, 'docs/core/object-model.json');
+const baselinePath = path.join(repoRoot, 'scripts/object-model-baseline.json');
+
+/** A positional model path validates only; the repository mode also runs the member and refusal ratchet. */
+function parseCli(argv) {
+  const parsed = { root: scriptRoot, modelPath: null, ratchet: true, write: false };
+  for (let index = 0; index < argv.length; index += 1) {
+    const arg = argv[index];
+    if (arg === '--root' && argv[index + 1]) {
+      index += 1;
+      parsed.root = path.resolve(argv[index]);
+    } else if (arg === '--write-baseline') parsed.write = true;
+    else if (!arg.startsWith('--') && parsed.modelPath === null) {
+      parsed.modelPath = path.resolve(arg);
+      parsed.ratchet = false;
+    } else {
+      console.error('Usage: check-object-model.mjs [model.json | --root DIR [--write-baseline]]');
+      process.exit(2);
+    }
+  }
+  return parsed;
+}
 const errors = [];
 
 function fail(message) {
@@ -188,6 +212,115 @@ validateModel(model);
 if (errors.length > 0) {
   for (const error of errors) console.error(`object-model validation failed: ${error}`);
   process.exit(1);
+}
+
+if (cli.ratchet) {
+  const failures = ratchet(identityKeys(model), refusalCounts(repoRoot));
+  if (failures.length > 0) {
+    for (const failure of failures) console.error(`object-model ratchet: ${failure}`);
+    process.exit(1);
+  }
+}
+
+/** Writers of a multiple-writer fact and holds without an exit, keyed by name. */
+function identityKeys(value) {
+  const facts = {};
+  const holds = {};
+  for (const object of value.objects) {
+    for (const fact of object.facts) {
+      if (fact.writers.length < 2) continue;
+      facts[`${object.name}|${fact.id}`] = [
+        ...new Set(fact.writers.map((writer) => `${writer.operation} @ ${writer.citation.path}`)),
+      ].sort();
+    }
+    for (const hold of object.holds) if (hold.exit === null) holds[`${object.name}|${hold.id}`] = 1;
+  }
+  return { facts, holds };
+}
+
+/** Production construction sites of each typed refusal class (`new <Name>Refusal(...)`). */
+function refusalCounts(root) {
+  const assigned = assignOwners(root);
+  if (!assigned.ok) {
+    console.error(`object-model ratchet: cannot read owner map: ${assigned.errors[0]}`);
+    process.exit(1);
+  }
+  const counts = {};
+  for (const file of [...assigned.owners.keys()].sort()) {
+    if (!/\.[cm]?[jt]sx?$/.test(file)) continue;
+    const source = ts.createSourceFile(
+      file,
+      fs.readFileSync(path.join(root, file), 'utf8'),
+      ts.ScriptTarget.Latest,
+      false
+    );
+    const visit = (node) => {
+      if (
+        ts.isNewExpression(node) &&
+        ts.isIdentifier(node.expression) &&
+        /^[A-Z]\w*Refusal$/.test(node.expression.text)
+      ) {
+        counts[node.expression.text] = (counts[node.expression.text] ?? 0) + 1;
+      }
+      ts.forEachChild(node, visit);
+    };
+    visit(source);
+  }
+  return counts;
+}
+
+/**
+ * Members and holds only shrink. Refusal counts are floors: a removed construction site fails
+ * until its owner's replacement passes and an independently reviewed change lowers the floor.
+ */
+function ratchet(actual, refusals) {
+  const failures = [];
+  let baseline = null;
+  if (fs.existsSync(baselinePath)) {
+    baseline = JSON.parse(fs.readFileSync(baselinePath, 'utf8'));
+    if (baseline?.kind !== BASELINE_KIND) return [`${baselinePath} is not ${BASELINE_KIND}`];
+  } else if (!cli.write) return [`missing ${path.relative(repoRoot, baselinePath)}`];
+  const allowed = baseline ?? { facts: actual.facts, holds: actual.holds, refusals };
+  const stale = [];
+  for (const [key, writers] of Object.entries(actual.facts)) {
+    const known = allowed.facts[key];
+    if (!known) failures.push(`new multiple-writer fact ${key}: ${writers.join(', ')}`);
+    else
+      for (const writer of writers)
+        if (!known.includes(writer)) failures.push(`new writer of ${key}: ${writer}`);
+  }
+  for (const [key, writers] of Object.entries(allowed.facts)) {
+    for (const writer of writers)
+      if (!actual.facts[key]?.includes(writer)) stale.push(`writer of ${key}: ${writer}`);
+  }
+  for (const key of Object.keys(actual.holds))
+    if (!allowed.holds[key]) failures.push(`new hold without exit ${key}`);
+  for (const key of Object.keys(allowed.holds))
+    if (!actual.holds[key]) stale.push(`hold without exit ${key}`);
+  for (const [name, floor] of Object.entries(allowed.refusals)) {
+    if ((refusals[name] ?? 0) < floor) {
+      failures.push(
+        `refusal ${name} construction sites fell ${refusals[name] ?? 0} < ${floor}; lower the floor only with the replacement's passing witness and an independent review`
+      );
+    }
+  }
+  if (cli.write) {
+    if (failures.length > 0) return failures;
+    const raised = { ...allowed.refusals };
+    for (const [name, count] of Object.entries(refusals))
+      raised[name] = Math.max(raised[name] ?? 0, count);
+    const next = {
+      kind: BASELINE_KIND,
+      facts: actual.facts,
+      holds: actual.holds,
+      refusals: raised,
+    };
+    fs.writeFileSync(baselinePath, `${JSON.stringify(next, null, 2)}\n`);
+    return [];
+  }
+  for (const item of stale)
+    failures.push(`stale allowance ${item}; run with --write-baseline to shrink`);
+  return failures;
 }
 
 const counts = {
