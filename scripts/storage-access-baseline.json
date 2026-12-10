@@ -2195,7 +2195,7 @@
   "moduleDomains": {
     "artifacts": {
       "exports": 29,
-      "crossDirectoryImports": 61
+      "crossDirectoryImports": 60
     },
     "artifact-zip-snapshots": {
       "exports": 10,
@@ -2207,15 +2207,15 @@
     },
     "policy": {
       "exports": 92,
-      "crossDirectoryImports": 63
+      "crossDirectoryImports": 62
     },
     "scheduler-recurring": {
       "exports": 68,
       "crossDirectoryImports": 20
     },
     "worker-runtime": {
-      "exports": 82,
-      "crossDirectoryImports": 10
+      "exports": 84,
+      "crossDirectoryImports": 11
     }
   }
 }
