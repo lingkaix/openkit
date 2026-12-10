@@ -334,3 +334,101 @@ test('every owner names a port, and a default export does not satisfy a named po
   });
   assert.match(renamed.run('--seed').stderr, /port P01 names missing exports lowPort/);
 });
+
+test('Rust crate paths and module declarations follow the owner directions; test items do not', (t) => {
+  const map = baseMap();
+  map.perimeter.roots.push('apps/nanohost');
+  map.modules.push(
+    {
+      id: 'Provider',
+      responsibility: 'Rust provider.',
+      pathGlobs: ['apps/nanohost/src/provider.rs', 'apps/nanohost/src/helper.rs'],
+      ports: [{ id: 'P04', path: 'apps/nanohost/src/provider.rs', exports: ['Provider'] }],
+    },
+    {
+      id: 'Link',
+      responsibility: 'Rust link.',
+      pathGlobs: ['apps/nanohost/src/main.rs', 'apps/nanohost/src/link.rs'],
+      ports: [{ id: 'P05', path: 'apps/nanohost/src/link.rs', exports: ['connect'] }],
+    }
+  );
+  map.allowedDependencies.push({ from: 'Link', to: 'Provider' });
+  const tree = fixture(t, {
+    map,
+    files: {
+      'apps/nanohost/src/main.rs': 'mod link;\nmod provider;\nmod helper;\nfn main() {}\n',
+      'apps/nanohost/src/link.rs': 'pub fn connect() { crate::provider::run(); }\n',
+      'apps/nanohost/src/provider.rs':
+        'pub trait Provider {}\npub fn run() { crate::link::connect(); }\n#[cfg(test)]\nmod tests {\n    use crate::link::connect;\n}\n',
+      'apps/nanohost/src/helper.rs':
+        'pub fn help() {}\n#[cfg(test)]\nmod tests {\n    fn probe() { crate::link::connect(); }\n}\n',
+    },
+  });
+  assert.deepEqual(tree.keys().wrongDirection, {
+    'apps/nanohost/src/provider.rs|apps/nanohost/src/link.rs': 1,
+  });
+});
+
+test('a narrowed allowance admits only its importer, target and names through the package export', (t) => {
+  const map = baseMap();
+  map.modules.push({
+    id: 'Guest',
+    responsibility: 'Guest helper.',
+    pathGlobs: ['packages/guest/**'],
+    ports: [{ id: 'P04', path: 'packages/guest/src/port.ts', exports: ['guestPort'] }],
+  });
+  map.allowedDependencies.push({
+    from: 'Guest',
+    to: 'Pkg',
+    importers: ['packages/guest/src/helper.ts'],
+    targets: ['packages/pkg/src/entry.ts'],
+    symbols: ['pkgEntry'],
+  });
+  const files = {
+    'packages/guest/src/port.ts': 'export const guestPort = 1;\n',
+    'packages/guest/src/helper.ts':
+      "import { pkgEntry } from '@openkit/pkg/entry';\nexport const h = pkgEntry;\n",
+  };
+  assert.deepEqual(fixture(t, { map, files }).keys().wrongDirection, {});
+
+  const misuse = fixture(t, {
+    map,
+    files: {
+      ...files,
+      'packages/pkg/src/entry.ts': 'export const pkgEntry = 1;\nexport const other = 2;\n',
+      'packages/guest/src/helper.ts':
+        "import { pkgEntry, other } from '@openkit/pkg/entry';\nexport const h = pkgEntry + other;\n",
+      'packages/guest/src/second.ts':
+        "import { pkgEntry } from '@openkit/pkg/entry';\nexport const s = pkgEntry;\n",
+      'packages/guest/src/deep.ts':
+        "import { pkgEntry } from '../../pkg/src/entry.js';\nexport const d = pkgEntry;\n",
+      'packages/guest/src/root.ts':
+        "import { pkgIndex } from '@openkit/pkg';\nexport const r = pkgIndex;\n",
+    },
+  });
+  assert.deepEqual(Object.keys(misuse.keys().wrongDirection).sort(), [
+    'packages/guest/src/deep.ts|packages/pkg/src/entry.ts',
+    'packages/guest/src/helper.ts|packages/pkg/src/entry.ts',
+    'packages/guest/src/root.ts|packages/pkg/src/index.ts',
+    'packages/guest/src/second.ts|packages/pkg/src/entry.ts',
+  ]);
+
+  const heavy = fixture(t, {
+    map,
+    files: {
+      ...files,
+      'packages/pkg/src/entry.ts': "export { pkgDeep as pkgEntry } from './deep.js';\n",
+    },
+  });
+  assert.match(
+    heavy.run('--seed').stderr,
+    /restricted entry packages\/pkg\/src\/entry\.ts imports packages\/pkg\/src\/deep\.ts/
+  );
+
+  const outside = baseMap();
+  outside.allowedDependencies[0].targets = ['packages/pkg/src/entry.ts'];
+  assert.match(
+    fixture(t, { map: outside }).run('--seed').stderr,
+    /High->Low targets packages\/pkg\/src\/entry\.ts is not a Low path/
+  );
+});

@@ -64,13 +64,13 @@ The JSON field `allowedDependencies` uses `from` for the importing owner and `to
 - Worker Shim may import Harness adapter.
 - Entry may import History, Identity, Policy, Workspace, Supply, Knowledge, Light Apps, Execution, Hosts, Gateway, Vault, Channels.
 
-Database may also import the Files byte primitive `packages/storage/src/bytes.ts`, through the `targets` field of that entry. Type-only imports follow the same directions as value imports.
+An allowed entry can narrow its edge. `targets` limits the target paths, `importers` limits the importing paths, and `symbols` limits the imported names and requires a package export entry. The guest credential helper `packages/worker-shim/src/credential-helper-agent.ts` may import only `createPrivateTree` and `removePrivateTree` from `@openkit/storage/private-tree`; a target named under `symbols` imports no perimeter file. Type-only imports follow the same directions as value imports.
 
 ## Check Semantics
 
-The checker parses each TypeScript or JavaScript perimeter file with the TypeScript parser. It reads import and re-export declarations, `import(...)`, `require(...)` and `import("...")` type references. It resolves relative specifiers and `@openkit/*` package specifiers through each package's `exports`; a subpath that no entry exports resolves to the file itself and is private.
+The checker parses each TypeScript or JavaScript perimeter file with the TypeScript parser. It reads import and re-export declarations, `import(...)`, `require(...)` and `import("...")` type references. It resolves relative specifiers and `@openkit/*` package specifiers through each package's `exports`; a subpath that no entry exports resolves to the file itself and is private. For a Rust perimeter file it reads direct `crate::name` paths and `mod name;` declarations outside test items and checks their direction only.
 
-These conditions are hard errors: an unowned or doubly owned path, a port whose path is outside its owner or whose named export does not exist, and an import from a package into an app.
+These conditions are hard errors: an unowned or doubly owned path, a port whose path is outside its owner or whose named export does not exist, a narrowing path outside its owner, a restricted target that imports a perimeter file, and an import from a package into an app.
 
 These conditions are identity keys:
 

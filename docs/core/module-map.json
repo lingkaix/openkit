@@ -1259,6 +1259,13 @@
       "to": "Contracts"
     },
     {
+      "from": "Worker Shim",
+      "to": "Files",
+      "importers": ["packages/worker-shim/src/credential-helper-agent.ts"],
+      "targets": ["packages/storage/src/private-tree.ts"],
+      "symbols": ["createPrivateTree", "removePrivateTree"]
+    },
+    {
       "from": "Entry",
       "to": "History"
     },
@@ -1309,11 +1316,6 @@
     {
       "from": "Entry",
       "to": "Contracts"
-    },
-    {
-      "from": "Database",
-      "to": "Files",
-      "targets": ["packages/storage/src/bytes.ts"]
     }
   ],
   "bridgeFiles": [

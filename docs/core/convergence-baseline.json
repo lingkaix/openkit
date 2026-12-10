@@ -10,10 +10,10 @@
       }
     },
     "module-deps": {
-      "checkerCommit": "9f3fb76bc220243d1b2d2ea8f80b30d4358173c3",
+      "checkerCommit": "46db9bf5488e3b312334a4d93e467a37c7dabbd8",
       "counts": {
         "privateImports": 7112,
-        "wrongDirection": 2237,
+        "wrongDirection": 2246,
         "cycleEdges": 227
       }
     },

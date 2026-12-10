@@ -116,27 +116,64 @@ export function analyzeModuleDeps(root, mapPath) {
   if (errors.length > 0) return { ok: false, errors };
 
   const allowed = new Map();
+  const restricted = new Set();
   for (const edge of map.allowedDependencies) {
+    for (const [field, owner] of [
+      ['targets', edge.to],
+      ['importers', edge.from],
+    ]) {
+      for (const path of edge[field] ?? []) {
+        if (owners.get(path) !== owner) {
+          errors.push(
+            `allowed dependency ${edge.from}->${edge.to} ${field} ${path} is not a ${owner} path`
+          );
+        }
+      }
+    }
+    if (edge.symbols) for (const target of edge.targets) restricted.add(target);
     const key = `${edge.from}->${edge.to}`;
-    allowed.set(key, edge.targets ? new Set(edge.targets) : null);
+    const rules = allowed.get(key) ?? [];
+    rules.push({
+      targets: edge.targets ? new Set(edge.targets) : null,
+      importers: edge.importers ? new Set(edge.importers) : null,
+      symbols: edge.symbols ? new Set(edge.symbols) : null,
+    });
+    allowed.set(key, rules);
   }
-  const permits = (from, to, target) => {
-    if (from === to) return true;
-    if (!allowed.has(`${from}->${to}`)) return false;
-    const only = allowed.get(`${from}->${to}`);
-    return only === null || only.has(target);
-  };
+  if (errors.length > 0) return { ok: false, errors };
+  /** A rule with `symbols` admits only those names, through a package export entry. */
+  const permits = (from, to, target, importer, symbol, viaPackageExport) =>
+    from === to ||
+    (allowed.get(`${from}->${to}`) ?? []).some(
+      (rule) =>
+        (rule.targets === null || rule.targets.has(target)) &&
+        (rule.importers === null || rule.importers.has(importer)) &&
+        (rule.symbols === null || (viaPackageExport && rule.symbols.has(symbol)))
+    );
 
   const packages = readPackages(root);
   const keys = { privateImports: {}, wrongDirection: {}, cycleEdges: {} };
   const graph = new Map();
+  const dependsOn = new Map();
   for (const importer of owners.keys()) {
-    if (!GRAPH.test(importer)) continue;
     const from = owners.get(importer);
+    if (importer.endsWith('.rs')) {
+      for (const target of rustReferences(join(root, importer), importer)) {
+        if (target === importer || !owners.has(target)) continue;
+        if (!permits(from, owners.get(target), target, importer, '*', false)) {
+          keys.wrongDirection[`${importer}|${target}`] = 1;
+        }
+      }
+      continue;
+    }
+    if (!GRAPH.test(importer)) continue;
     for (const binding of importBindings(join(root, importer), importer)) {
       const resolved = resolveSpecifier(importer, binding, owners, packages);
       if (!resolved || resolved.path === importer) continue;
       const target = resolved.path;
+      const deps = dependsOn.get(importer) ?? new Set();
+      deps.add(target);
+      dependsOn.set(importer, deps);
       if (binding.kind === 'value') {
         const next = graph.get(importer) ?? new Set();
         next.add(target);
@@ -153,7 +190,14 @@ export function analyzeModuleDeps(root, mapPath) {
         resolved.viaPackageExport ||
         (binding.symbol !== '*' && exported !== undefined && exported.has(binding.symbol));
       if (!isPublic) bump(keys.privateImports, `${importer}|${target}|${binding.symbol}`);
-      if (!permits(from, to, target)) keys.wrongDirection[`${importer}|${target}`] = 1;
+      if (!permits(from, to, target, importer, binding.symbol, resolved.viaPackageExport)) {
+        keys.wrongDirection[`${importer}|${target}`] = 1;
+      }
+    }
+  }
+  for (const target of restricted) {
+    for (const dependency of dependsOn.get(target) ?? []) {
+      errors.push(`restricted entry ${target} imports ${dependency}; it must stay dependency-free`);
     }
   }
   if (errors.length > 0) return { ok: false, errors };
@@ -261,7 +305,12 @@ function validateMap(map) {
     return errors;
   }
   for (const edge of map.allowedDependencies) {
-    rejectUnknownKeys(edge, ['from', 'to', 'targets'], 'allowed dependency', errors);
+    rejectUnknownKeys(
+      edge,
+      ['from', 'to', 'targets', 'importers', 'symbols'],
+      'allowed dependency',
+      errors
+    );
     if (!ids.has(edge.from) || !ids.has(edge.to) || edge.from === edge.to) {
       errors.push(`allowed dependency ${edge.from}->${edge.to} must join two known modules`);
     }
@@ -270,6 +319,23 @@ function validateMap(map) {
       !(Array.isArray(edge.targets) && edge.targets.every(isRepoPath))
     ) {
       errors.push(`allowed dependency ${edge.from}->${edge.to} targets must be paths`);
+    }
+    if (
+      edge.importers !== undefined &&
+      !(Array.isArray(edge.importers) && edge.importers.every(isRepoPath))
+    ) {
+      errors.push(`allowed dependency ${edge.from}->${edge.to} importers must be paths`);
+    }
+    if (
+      edge.symbols !== undefined &&
+      !(
+        Array.isArray(edge.symbols) &&
+        edge.symbols.length > 0 &&
+        edge.symbols.every((name) => typeof name === 'string' && name.length > 0) &&
+        Array.isArray(edge.targets)
+      )
+    ) {
+      errors.push(`allowed dependency ${edge.from}->${edge.to} symbols need names and targets`);
     }
   }
   return errors;
@@ -386,6 +452,43 @@ function importBindings(absolute, rel) {
   };
   visit(source);
   return out;
+}
+
+/** M2 Rust rule: direct `crate::name` paths and `mod name;` declarations outside test items. */
+function rustReferences(absolute, rel) {
+  const base = rel.includes('/src/') ? `${rel.split('/src/')[0]}/src/` : null;
+  if (base === null) return [];
+  const out = new Set();
+  let testIndent = null;
+  let block = false;
+  for (const line of readFileSync(absolute, 'utf8').split('\n')) {
+    const tag = line.match(/^(\s*)#\[(?:cfg\(test\)|(?:tokio::)?test(?:\([^\]]*\))?)\]/);
+    if (tag) {
+      testIndent = tag[1];
+      block = false;
+      continue;
+    }
+    if (testIndent !== null) {
+      const trimmed = line.trimStart();
+      if (!trimmed || trimmed.startsWith('#[') || trimmed.startsWith('//')) continue;
+      if (!block && line.includes('{')) block = true;
+      if (
+        (!block && /;\s*$/.test(line)) ||
+        (block &&
+          (line === `${testIndent}}` ||
+            (/\{.*\}\s*$/.test(line) &&
+              line.startsWith(testIndent) &&
+              !/^\s{1,}/.test(line.slice(testIndent.length)))))
+      ) {
+        testIndent = null;
+      }
+      continue;
+    }
+    for (const match of line.matchAll(/\bcrate::(\w+)|^\s*(?:pub\s+)?mod\s+(\w+)\s*;/g)) {
+      out.add(`${base}${match[1] ?? match[2]}.rs`);
+    }
+  }
+  return [...out];
 }
 
 function leftmost(name) {
