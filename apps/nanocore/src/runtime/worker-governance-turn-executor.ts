@@ -3330,7 +3330,7 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
       })
     );
     // Credential removal is a placement-neutral obligation, including an idle resident's closed creator.
-    // The existing Vault receipt and scheduler attempt supply its exact identity; neither authorizes work.
+    // The current Vault receipt and scheduler attempt identify that obligation; revoked receipts are history.
     const originalCloseouts = new Map(
       attempts.map(({ attempt }) => [attempt.attemptId, attempt] as const)
     );
@@ -3346,7 +3346,8 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
       if (
         !receipt.agentSessionId ||
         !selectedSessions.has(receipt.agentSessionId) ||
-        (grantIds && !grantIds.has(receipt.grantId))
+        (grantIds && !grantIds.has(receipt.grantId)) ||
+        receipt.revocationStatus === 'revoked'
       )
         continue;
       const plan = getVaultInjectionPlan(coreDb, receipt.planId);
