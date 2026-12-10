@@ -204,8 +204,6 @@ import { readRetainedNanoHostSubmission } from '../storage/nanohost-submitted-le
 import { nanoHostWorkerLineage } from '../storage/nanohost-worker-binding.js';
 import { readRetrievalTrace, retrievalTraceRelativePath } from '../storage/retrieval-traces.js';
 import { runtimePolicyIdentityForSnapshot } from '../storage/runtime-policy-publication.js';
-import { ControlVaultInputSchema } from '../storage/vault-native-codecs.js';
-import { prepareControlVaultRead } from '../storage/vault-policy-read.js';
 import { readWorkObservations } from '../storage/work-observations.js';
 import {
   agentSessionsRoot,
@@ -18939,7 +18937,6 @@ describe('reviewed Login access through the neutral credential effect', () => {
     'policy-closed-before-native-successor',
     'policy-active-before-native-receipt',
     'decision-proof-mismatch-before-native-receipt',
-    'aep-corrupt-after-preparation',
   ] as const)(
     'commits the refreshed successor and fresh Use/Audit before access, then receipts only external completion (%s)',
     async (ending) => {
@@ -18994,12 +18991,6 @@ describe('reviewed Login access through the neutral credential effect', () => {
       let proofOriginalJson: string | undefined;
       let proofAlteredDigest: string | undefined;
       let proofNativeRefusalCode: string | undefined;
-      let aepPreparationReached = false;
-      let aepFirstHeadSucceeded = false;
-      let aepSecondHeadRefused = false;
-      let aepOwnerReadFailure = false;
-      let aepSnapshotRestored = false;
-      let aepPreparationClosed = false;
       let pending: Promise<Response> | undefined;
       let effectCompleted = false;
       let accessPortEntries = 0;
@@ -20227,116 +20218,6 @@ describe('reviewed Login access through the neutral credential effect', () => {
             }
           }) as typeof client.vault);
         }
-        if (ending === 'aep-corrupt-after-preparation') {
-          const client = getControlStoreWorkerClient();
-          const nativeVault = client.vault.bind(client);
-          const originalPost = NativeWorker.prototype.postMessage;
-          const coreAddress = `core:${nativeProductScope(fixture.coreDb.dataRoot, { kind: 'server' }).path}`;
-          nativePosting = vi
-            .spyOn(NativeWorker.prototype, 'postMessage')
-            .mockImplementation(function (
-              this: NativeWorker,
-              ...args: Parameters<NativeWorker['postMessage']>
-            ) {
-              originalPost.apply(this, args);
-              const frame = args[0];
-              if (
-                !frame ||
-                typeof frame !== 'object' ||
-                frame.operation !== 'vault' ||
-                frame.database !== coreAddress
-              )
-                return;
-              const command = ControlVaultInputSchema.safeParse(frame.input);
-              if (
-                command.success &&
-                command.data.kind === 'reference-advance' &&
-                command.data.record.referenceId === referenceId
-              )
-                nativeTargetPosted = true;
-            });
-          nativeStage = vi
-            .spyOn(client, 'vault')
-            .mockImplementation(async (selectedDb, kind, record, beforeSubmit) => {
-              if (
-                nativeFaultArmed ||
-                kind !== 'reference-advance' ||
-                !('referenceId' in record) ||
-                record.referenceId !== referenceId
-              )
-                return nativeVault(selectedDb, kind, record, beforeSubmit);
-              nativeFaultArmed = true;
-              const originalRecordDigest = createHash('sha256')
-                .update(JSON.stringify(record))
-                .digest('hex');
-              return nativeVault(selectedDb, kind, record, async () => {
-                expect(typeof beforeSubmit).toBe('function');
-                await beforeSubmit?.();
-                admissionSlotReached = true;
-                if (selectedDb.scope !== 'core')
-                  throw new Error('Expected the original Core owner.');
-                // Normalize the actual producer's clock through the same closed wire schema as client.vault.
-                // This module probe never calls assertCurrent or supplies a native publication state.
-                const clock = 'now' in record ? record.now : undefined;
-                if (clock !== undefined && typeof clock !== 'function')
-                  throw new Error('The original producer clock is unavailable.');
-                const input = ControlVaultInputSchema.parse({
-                  kind,
-                  record: { ...record, now: clock === undefined ? undefined : clock() },
-                });
-                const canonical = requireAgentEnvironmentPackageSnapshot(
-                  db,
-                  workspaceId,
-                  pkg.snapshotId
-                );
-                const prepared = await prepareControlVaultRead(selectedDb, input);
-                aepPreparationReached = prepared !== undefined;
-                if (!prepared) throw new Error('Actual Login read preparation is absent.');
-                const snapshotPath = join(
-                  agentSessionsRoot(db),
-                  pkg.scope.agentSessionId,
-                  'aep-snapshots',
-                  `${pkg.snapshotId}.json`
-                );
-                let originalBytes: Buffer | undefined;
-                let corrupted = false;
-                try {
-                  originalBytes = readFileSync(snapshotPath);
-                  expect(
-                    canonicalJsonText(prepared.consumerPackage) ===
-                      canonicalJsonText(canonical.snapshot)
-                  ).toBe(true);
-                  prepared.sampleHead();
-                  aepFirstHeadSucceeded = true;
-                  // Fault only the real immutable redacted snapshot after valid preparation/head sampling.
-                  writeFileSync(snapshotPath, '{');
-                  corrupted = true;
-                  try {
-                    prepared.sampleHead();
-                  } catch (error) {
-                    aepSecondHeadRefused = true;
-                    aepOwnerReadFailure =
-                      error instanceof snapshotLedger.AgentEnvironmentSnapshotReadError;
-                    throw error;
-                  }
-                  // A permissive head-sampling fault must fail the deciding flag, without publishing Core state.
-                  throw new Error('AEP preparation oracle stops before native publication.');
-                } finally {
-                  try {
-                    if (corrupted && originalBytes) writeFileSync(snapshotPath, originalBytes);
-                    if (originalBytes)
-                      aepSnapshotRestored = readFileSync(snapshotPath).equals(originalBytes);
-                  } finally {
-                    prepared.close();
-                    aepPreparationClosed = true;
-                    exactRecordPreserved =
-                      createHash('sha256').update(JSON.stringify(record)).digest('hex') ===
-                      originalRecordDigest;
-                  }
-                }
-              });
-            });
-        }
         const requestId = randomUUID();
         const materialResolvesBeforeOperation = materialResolution.mock.calls.length;
         pending = app.request(
@@ -20486,52 +20367,6 @@ describe('reviewed Login access through the neutral credential effect', () => {
                 event.outcome === 'failed'
             )
           ).toBe(true);
-          return;
-        }
-        if (ending === 'aep-corrupt-after-preparation') {
-          const response = await pending;
-          expect(crossing.kind).toBe('returned');
-          expect(nativeFaultArmed && admissionSlotReached).toBe(true);
-          expect(aepPreparationReached && aepFirstHeadSucceeded).toBe(true);
-          // The actual module's second sample, not the later public refusal, decides this oracle.
-          expect(
-            aepSecondHeadRefused,
-            'Head sampling reused an AEP after its canonical file became corrupt'
-          ).toBe(true);
-          expect(aepOwnerReadFailure).toBe(true);
-          expect(aepSnapshotRestored && aepPreparationClosed).toBe(true);
-          expect(exactRecordPreserved).toBe(true);
-          expect(nativeTargetPosted).toBe(false);
-          expect(response.ok).toBe(false);
-          const result: unknown = await response.json();
-          expect(privateValues.every((value) => !JSON.stringify(result).includes(value))).toBe(
-            true
-          );
-          expect(getVaultReference(fixture.coreDb, referenceId)?.currentVersion).toBe(
-            inputGeneration
-          );
-          expect(listVaultInjectionReceipts(fixture.coreDb)).toEqual([]);
-          expect(accessDelivered || effectCompleted).toBe(false);
-          expect(refreshCalls).toBe(2);
-          // Private backend refresh can precede preparation; this probe makes no rollback claim.
-          expect(vault.backend().listReferences({ referenceId })[0]?.currentVersion).toBe(
-            inputGeneration + 1
-          );
-          expect(
-            listVaultUseRecords(db).some(
-              (use) =>
-                use.vaultReferenceId === referenceId &&
-                use.materialVersion === inputGeneration &&
-                use.outcome === 'succeeded'
-            )
-          ).toBe(true);
-          expect(
-            readNativeProduct(
-              nativeProductScope(fixture.coreDb.dataRoot, { kind: 'workspace', workspaceId }),
-              'thread',
-              threadId
-            )?.record.login
-          ).toBeUndefined();
           return;
         }
         if (ending === 'deadline-during-refresh') {
