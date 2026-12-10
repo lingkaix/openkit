@@ -78,6 +78,29 @@ import { registerWorkerMcpRoutes } from './worker-mcp-routes.js';
 import { recordWorkspaceOwnerMembership } from './workspace-membership.js';
 import { resolveWorkspaceMembershipRelation } from './workspace-sharing.js';
 
+// kernel.records.create calls lightAppsPort.createRecord. The port freezes the function it was built with, so a fault has to replace that port function.
+type LightAppsCreateRecord = typeof import('./generative-kernel/commands.js').createRecord;
+const lightAppsRecordCreate = vi.hoisted(() => {
+  const installed: { createRecord: LightAppsCreateRecord } = {
+    createRecord: (async () => {
+      throw new Error('Light Apps createRecord is not installed.');
+    }) as LightAppsCreateRecord,
+  };
+  return installed;
+});
+vi.mock('./generative-kernel/commands.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('./generative-kernel/commands.js')>();
+  lightAppsRecordCreate.createRecord = actual.createRecord;
+  return {
+    ...actual,
+    lightAppsPort: Object.freeze({
+      createRecord: (
+        ...args: Parameters<typeof actual.createRecord>
+      ): ReturnType<typeof actual.createRecord> => lightAppsRecordCreate.createRecord(...args),
+    }),
+  };
+});
+
 describe('shared family contract', () => {
   it('projects User owner withdrawal through the public JSON and uniform Skill operation contract', async () => {
     const id = 'vault.grant-withdraw';
@@ -308,7 +331,7 @@ describe('shared family contract', () => {
     Object.defineProperty(error, 'cause', {
       value: new Error('private-secret-sentinel', { cause: new Error('nested-private-secret') }),
     });
-    const failure = vi.spyOn(commands, 'createRecord').mockRejectedValue(error);
+    const failure = vi.spyOn(lightAppsRecordCreate, 'createRecord').mockRejectedValue(error);
     try {
       const { projections } = await operationProjections(f);
       const input = {
@@ -847,9 +870,9 @@ describe('operation projection cutover', () => {
 
   it('detects invalid output without undoing an owner-committed mutation', async () => {
     const f = await operationFixture();
-    const createRecord = commands.createRecord;
+    const createRecord = lightAppsRecordCreate.createRecord;
     const corruptedOutput = vi
-      .spyOn(commands, 'createRecord')
+      .spyOn(lightAppsRecordCreate, 'createRecord')
       .mockImplementation(async (...args) => {
         const result = await createRecord(...args);
         return { ...result, revision: -1 };
