@@ -142,7 +142,10 @@ async fn w1_older_stop_refuses_a_colliding_create_receipt() {
         };
         proof
     };
-    let pending = json!({"state": "stop-pending"});
+    let pending = json!({
+        "state": "stop-pending",
+        "reasonCode": "older-epoch-stop-unproved",
+    });
     assert_eq!(observe(&make_stop(original.clone(), EPOCH_TWO)), pending);
     let scope = coordinator.inspect_storage("storage-one", 1)["scopeDigest"].clone();
     let scoped = |storage_ref: &str, scope: Value, generation: u64| {
@@ -175,19 +178,10 @@ async fn w1_older_stop_refuses_a_colliding_create_receipt() {
     ] {
         assert_eq!(observe(&make_stop(selector, EPOCH_TWO)), pending);
     }
-    let proof = observe(&make_stop(exact_selector, EPOCH_TWO));
-    assert_eq!(proof["proofKind"], "epoch-fenced");
-    assert_eq!(
-        proof["writerObservation"],
-        json!({"state": "detached", "storageRef": "storage-one",
-        "scopeDigest": scope, "attachmentGeneration": 1})
-    );
+    assert_eq!(observe(&make_stop(exact_selector, EPOCH_TWO)), pending);
     let mut unbound = original.clone();
     unbound.as_object_mut().unwrap().remove("leaseId");
-    assert_eq!(
-        observe(&make_stop(unbound, EPOCH_TWO)),
-        json!({"state": "stop-pending"})
-    );
+    assert_eq!(observe(&make_stop(unbound, EPOCH_TWO)), pending);
     let older_hold = json!({"state": "stop-pending", "reasonCode": "older-epoch-stop-unproved"});
     assert_eq!(observe(&make_stop(original.clone(), EPOCH_ONE)), older_hold);
 
