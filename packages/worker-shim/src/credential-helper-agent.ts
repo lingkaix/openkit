@@ -4,7 +4,7 @@ import { chmod } from 'node:fs/promises';
 import { createServer, type Socket } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { createPrivateTree, removePrivateTree } from '@openkit/storage';
+import { createPrivateTree, removePrivateTree } from '@openkit/storage/private-tree';
 import { WORKER_CREDENTIAL_HELPER_NATIVE_MAX_BYTES } from '@openkit/worker-protocol';
 import { handleSshAgentFrame, type SshAgentCallbacks } from './credential-ssh-agent.js';
 

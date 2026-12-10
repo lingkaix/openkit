@@ -1,3 +1,4 @@
+import type { PortOutcome, PortReadBackKey, PortRefusal } from '@openkit/protocol';
 import type { WorkerStopDeclaration } from './adapter-registry.js';
 import type { LifecycleDeadline } from './lifecycle-deadline.js';
 
@@ -122,4 +123,206 @@ export interface WorkerShimPort {
     session: WorkerShimSession,
     exchange: (inventory: WorkerShimInventory) => Promise<WorkerShimDesiredSet>
   ): Promise<'applied' | 'stale'>;
+}
+
+/** Closed refusal codes returned by P19 `GovernedWorkerShimPort`. */
+export type WorkerShimRefusalCode =
+  | 'obsolete_desired_set'
+  | 'whole_host_release_forbidden'
+  | 'worker_start_refused'
+  | 'work_intake_refused';
+
+/**
+ * Outcome-typed P19 Worker Shim port wrapping `WorkerShimPort` with `PortOutcome` semantics,
+ * refusing obsolete desired sets and refusing whole-host/Sandbox release claims from inside an incarnation.
+ */
+export interface GovernedWorkerShimPort {
+  startWorker(
+    worker: WorkerShimStart
+  ): Promise<PortOutcome<{ readonly workerId: string }, WorkerShimRefusalCode>>;
+
+  stopWorker(input: {
+    readonly workerId: string;
+    readonly claimWholeHostRelease?: boolean;
+  }): Promise<PortOutcome<{ readonly state: 'stopping' | 'exited' }, WorkerShimRefusalCode>>;
+
+  waitWorkerAbsent(input: {
+    readonly workerId: string;
+    readonly deadline: LifecycleDeadline;
+    readonly claimWholeHostRelease?: boolean;
+  }): Promise<PortOutcome<WorkerShimAbsence, WorkerShimRefusalCode>>;
+
+  submitTurnInput(
+    input: WorkerShimTurnInput
+  ): Promise<PortOutcome<{ readonly operationId: string }, WorkerShimRefusalCode>>;
+
+  submitSteer(
+    input: WorkerShimKeyedWork
+  ): Promise<PortOutcome<{ readonly operationId: string }, WorkerShimRefusalCode>>;
+
+  reconcileInventory(input: {
+    readonly session: WorkerShimSession;
+    readonly exchange: (inventory: WorkerShimInventory) => Promise<WorkerShimDesiredSet>;
+  }): Promise<PortOutcome<{ readonly applied: true }, WorkerShimRefusalCode>>;
+}
+
+function makeShimRefusal(
+  code: WorkerShimRefusalCode,
+  message: string,
+  requestId?: string
+): PortRefusal<WorkerShimRefusalCode> {
+  return {
+    code,
+    message,
+    owner: 'worker-shim',
+    ...(requestId !== undefined ? { requestId } : {}),
+  };
+}
+
+function makeShimReadBackKey(
+  operation: string,
+  requestId: string,
+  correlationId?: string
+): PortReadBackKey {
+  return {
+    owner: 'worker-shim',
+    scope: { kind: 'server' },
+    operation,
+    requestId,
+    ...(correlationId !== undefined ? { correlationId } : {}),
+  };
+}
+
+/** Binds P19 `WorkerShimPort` (`WorkerShim`) to `GovernedWorkerShimPort`. */
+export function bindWorkerShimPort(shim: WorkerShimPort): GovernedWorkerShimPort {
+  return {
+    async startWorker(worker) {
+      const disposition = await shim.start(worker);
+      if (disposition === 'refused') {
+        return {
+          status: 'refused-before-post',
+          refusal: makeShimRefusal(
+            'worker_start_refused',
+            `WorkerShim refused start for worker ${worker.workerId}.`,
+            worker.workerId
+          ),
+        };
+      }
+      if (disposition === 'unknown') {
+        return {
+          status: 'unknown-after-post',
+          readBackKey: makeShimReadBackKey(
+            'worker-shim.startWorker',
+            worker.workerId,
+            worker.agentSessionId
+          ),
+          reason: 'Worker start intake disposition is unknown; inspect upward inventory.',
+        };
+      }
+      return { status: 'committed', value: { workerId: worker.workerId } };
+    },
+
+    async stopWorker({ workerId, claimWholeHostRelease }) {
+      if (claimWholeHostRelease === true) {
+        return {
+          status: 'refused-before-post',
+          refusal: makeShimRefusal(
+            'whole_host_release_forbidden',
+            'WorkerShim supervises members of one incarnation and never proves whole-host or Sandbox release.',
+            workerId
+          ),
+        };
+      }
+      const state = await shim.stop(workerId);
+      if (state === 'unknown') {
+        return {
+          status: 'unknown-after-post',
+          readBackKey: makeShimReadBackKey('worker-shim.stopWorker', workerId, workerId),
+          reason: 'Worker stop target was unobserved; inspect upward inventory.',
+        };
+      }
+      return { status: 'committed', value: { state } };
+    },
+
+    async waitWorkerAbsent({ workerId, deadline, claimWholeHostRelease }) {
+      if (claimWholeHostRelease === true) {
+        return {
+          status: 'refused-before-post',
+          refusal: makeShimRefusal(
+            'whole_host_release_forbidden',
+            'Local Worker absence never authorizes whole-host or Sandbox release.',
+            workerId
+          ),
+        };
+      }
+      const absence = await shim.waitUntilAbsent(workerId, deadline);
+      return { status: 'committed', value: absence };
+    },
+
+    async submitTurnInput(input) {
+      const disposition = await shim.keyedTurnInput(input);
+      if (disposition === 'refused') {
+        return {
+          status: 'refused-before-post',
+          refusal: makeShimRefusal(
+            'work_intake_refused',
+            `WorkerShim refused Turn input ${input.operationId}.`,
+            input.operationId
+          ),
+        };
+      }
+      if (disposition === 'unknown') {
+        return {
+          status: 'unknown-after-post',
+          readBackKey: makeShimReadBackKey(
+            'worker-shim.submitTurnInput',
+            input.operationId,
+            input.turnId
+          ),
+          reason: 'Turn input intake acknowledgement was lost; inspect poll receipts.',
+        };
+      }
+      return { status: 'committed', value: { operationId: input.operationId } };
+    },
+
+    async submitSteer(input) {
+      const disposition = await shim.keyedSteer(input);
+      if (disposition === 'refused') {
+        return {
+          status: 'refused-before-post',
+          refusal: makeShimRefusal(
+            'work_intake_refused',
+            `WorkerShim refused steer ${input.operationId}.`,
+            input.operationId
+          ),
+        };
+      }
+      if (disposition === 'unknown') {
+        return {
+          status: 'unknown-after-post',
+          readBackKey: makeShimReadBackKey(
+            'worker-shim.submitSteer',
+            input.operationId,
+            input.turnId
+          ),
+          reason: 'Steer intake acknowledgement was lost; inspect poll receipts.',
+        };
+      }
+      return { status: 'committed', value: { operationId: input.operationId } };
+    },
+
+    async reconcileInventory({ session, exchange }) {
+      const outcome = await shim.poll(session, exchange);
+      if (outcome === 'stale') {
+        return {
+          status: 'refused-before-post',
+          refusal: makeShimRefusal(
+            'obsolete_desired_set',
+            `Desired set for incarnation ${session.sandboxIncarnationId} generation ${session.connectionGeneration} is stale.`
+          ),
+        };
+      }
+      return { status: 'committed', value: { applied: true } };
+    },
+  };
 }

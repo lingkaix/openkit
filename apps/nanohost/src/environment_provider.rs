@@ -100,6 +100,23 @@ pub(crate) trait EnvironmentProvider {
     async fn report_inventory(&self) -> Result<ProviderInventory<Self::Sandbox>, EpochFault>;
 }
 
+/// Closed refusal codes for the P16 `EnvironmentProviderPort` physical boundary.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)]
+pub(crate) enum EnvironmentProviderRefusalCode {
+    StaleEpoch,
+    GuestOnlyAbsenceProofForbidden,
+    CreateCleanupUnproved,
+    ProviderUnavailable,
+}
+
+/// P16 Environment provider public port bound directly to `EnvironmentProvider`
+/// (`NanoHostOpenShellClient` in `openshell_client.rs`).
+#[allow(dead_code)]
+pub(crate) trait EnvironmentProviderPort: EnvironmentProvider {}
+
+impl<P: EnvironmentProvider> EnvironmentProviderPort for P {}
+
 #[cfg(test)]
 #[path = "environment_provider_tests.rs"]
 mod tests;

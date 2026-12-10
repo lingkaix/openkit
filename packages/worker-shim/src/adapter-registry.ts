@@ -321,3 +321,5 @@ export const WORKER_ADAPTERS: Readonly<
   ReleaseAdapterKind,
   WorkerResidentAdapter & { readonly stop: WorkerStopDeclaration }
 >;
+
+export * from './harness-adapter-port.js';

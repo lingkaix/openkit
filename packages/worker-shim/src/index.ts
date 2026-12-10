@@ -25,6 +25,14 @@ export {
 } from './control-client.js';
 export { runWorkerHarness, WorkerHarness, type WorkerHarnessOptions } from './harness.js';
 export {
+  bindHarnessAdapterPort,
+  type HarnessAdapterPort,
+  type HarnessAdapterRefusalCode,
+  type HarnessSessionInspection,
+  type RegisteredWorkerResidentAdapter,
+} from './harness-adapter-port.js';
+export { defaultHarnessAdapterPort } from './harness-adapter-port-binding.js';
+export {
   openSandboxIntegration,
   SANDBOX_INTEGRATION_ROUTE_NAMESPACES,
   SANDBOX_INTEGRATION_TARGET,
@@ -41,21 +49,25 @@ export {
   type WorkerTranscriptWriterOptions,
 } from './transcript.js';
 export type { WorkerShimEnvironment } from './turn.js';
-export type {
-  WorkerShimAbsence,
-  WorkerShimDesiredSet,
-  WorkerShimDesiredWorker,
-  WorkerShimDisposition,
-  WorkerShimInterrupt,
-  WorkerShimInterruptReceipt,
-  WorkerShimInventory,
-  WorkerShimKeyedWork,
-  WorkerShimObservation,
-  WorkerShimOperationKey,
-  WorkerShimPort,
-  WorkerShimReceipt,
-  WorkerShimSession,
-  WorkerShimStart,
-  WorkerShimTurn,
-  WorkerShimTurnInput,
+export {
+  bindWorkerShimPort,
+  type GovernedWorkerShimPort,
+  type WorkerShimAbsence,
+  type WorkerShimDesiredSet,
+  type WorkerShimDesiredWorker,
+  type WorkerShimDisposition,
+  type WorkerShimInterrupt,
+  type WorkerShimInterruptReceipt,
+  type WorkerShimInventory,
+  type WorkerShimKeyedWork,
+  type WorkerShimObservation,
+  type WorkerShimOperationKey,
+  type WorkerShimPort,
+  type WorkerShimReceipt,
+  type WorkerShimRefusalCode,
+  type WorkerShimSession,
+  type WorkerShimStart,
+  type WorkerShimTurn,
+  type WorkerShimTurnInput,
 } from './worker-shim-port.js';
+export { createBoundWorkerShim } from './worker-shim-port-binding.js';
