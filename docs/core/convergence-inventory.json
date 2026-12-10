@@ -1469,8 +1469,8 @@
           "kind": "wire-schema",
           "symbol": "const WorkerShimObservationSchema",
           "path": "packages/worker-protocol/src/harness-control.ts",
-          "lineStart": 627,
-          "lineEnd": 627
+          "lineStart": 622,
+          "lineEnd": 622
         }
       ],
       "tests": [
@@ -1700,8 +1700,8 @@
           "kind": "wire-schema",
           "symbol": "export const WorkerShimInventorySchema",
           "path": "packages/worker-protocol/src/harness-control.ts",
-          "lineStart": 652,
-          "lineEnd": 652
+          "lineStart": 644,
+          "lineEnd": 644
         }
       ],
       "tests": [

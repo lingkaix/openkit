@@ -62,16 +62,12 @@ export interface WorkerAdapterRuntimeProvenance {
   readonly streamManifestPath: string;
 }
 
-/** Independent adapter observations; omitted means unreported, false means unproved, and true means proved. No proof implies another. */
+/** Process and pipe observations reported independently of the Turn outcome. */
 export interface WorkerNativeEvidence {
-  /** A correlated native terminal was observed, separately from forced host stop. */
-  readonly nativeTerminal?: boolean;
   /** The addressed host exited; says nothing about inherited pipe writers or native flush. */
   readonly processExited?: boolean;
   /** The owned native output streams reached their complete drain boundary. */
   readonly pipesDrained?: boolean;
-  /** The pin's retaining-close predicate was proved; physical exit alone is insufficient. */
-  readonly persistencePreservingClose?: boolean;
 }
 
 /** Product-safe normalized result returned by an adapter. */
@@ -244,7 +240,7 @@ export interface WorkerResidentTurn {
     input: WorkerResidentSteerInput,
     deadline?: LifecycleDeadline
   ): Promise<WorkerResidentSteerResult>;
-  /** Resolves with a normalized result only after native settlement is proved; rejects when settlement cannot be proved, requiring bounded Harness stop confirmation or fencing. */
+  /** Resolves with the native terminal result or failure after confirmed host stop; rejects if the stop remains unknown. */
   readonly settled: Promise<WorkerAdapterResult>;
   /** Requests interruption and resolves only after the addressed native work is proved stopped; rejection or non-resolution does not prove settlement. */
   interrupt(deadline?: LifecycleDeadline): Promise<void>;

@@ -469,9 +469,11 @@ export class PiRuntimeHost {
       // The timeout grants no native terminal or retaining proof. The supervisor stops this host.
       nativeHandle = settlementExpired
         ? { state: 'unknown' }
-        : outcome.status === 'completed' && !established
-          ? await this.#promoteHandle(binding)
-          : await this.#proveHandle(binding);
+        : established
+          ? readyOrPending(binding.handle)
+          : outcome.status === 'completed'
+            ? await this.#promoteHandle(binding)
+            : await this.#proveHandle(binding);
     } catch {
       nativeHandle = { state: 'unknown' };
       outcome = { reason: 'pi-identity-failed', status: 'failed' };

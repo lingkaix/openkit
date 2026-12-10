@@ -286,12 +286,9 @@ async function supervise(
   let processExited: boolean | undefined;
   let drainAttempted = false;
   let streamFailed = false;
-  let persistencePreservingClose: boolean | undefined;
   const nativeEvidence = (): WorkerNativeEvidence => ({
-    ...(nativeTerminal === undefined ? {} : { nativeTerminal }),
     ...(processExited === undefined ? {} : { processExited }),
     ...(drainAttempted ? { pipesDrained: stdoutEnded && stderrEnded && !streamFailed } : {}),
-    ...(persistencePreservingClose === undefined ? {} : { persistencePreservingClose }),
   });
   let gracefulExit = false;
   let forcedStop = false;
@@ -454,7 +451,6 @@ async function supervise(
     if (!closePromise) {
       closing = true;
       const activeAtClose = turnState === 'active';
-      persistencePreservingClose = false;
       closePromise = (async () => {
         // On 2.2.5 --stdio EOF returns normally from serve and runs scoped finalizers,
         // including SQLite.close. Signals interrupt that scope and do not prove this path.
@@ -503,7 +499,6 @@ async function supervise(
                 `stopRequested=${stopRequested}, forcedStop=${forcedStop})`
             );
           }
-          persistencePreservingClose = true;
           return;
         }
         throw new Error('OpenCode server exit was not confirmed.');

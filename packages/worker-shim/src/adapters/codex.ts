@@ -3,6 +3,7 @@ import { createHash } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import { mkdir, readdir, rm, stat, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
 import { isRecord } from '@openkit/protocol';
 import {
   isProtectedNativeEnvironmentName,
@@ -481,19 +482,16 @@ class CodexResidentSession implements WorkerResidentSession {
   private closing = false;
   private closePromise: Promise<void> | null = null;
   private invalidation: Promise<WorkerAdapterResult> | null = null;
-  private terminalSeen = false;
+  private terminalSeen: object | null = null;
   private lastTerminal: CodexCloseTerminal | null = null;
   private processExited = false;
-  private terminalProofEvaluated = false;
   private processExitEvaluated = false;
   private pipesDrainEvaluated = false;
-  private closeProofEvaluated = false;
   /** Releases the current Turn's observational wait; it never owns native stop. */
   private cancelCaptureFinalization: ((deadline: LifecycleDeadline) => void) | null = null;
   private stdoutEnded = false;
   private stderrEnded = false;
   private pipeFailure = false;
-  private persistencePreservingClose = false;
   private orderlyStop = false;
   private closeEvidenceLost = false;
   /** Count of intentional stops currently in flight, so their exits are not host failures. */
@@ -649,15 +647,11 @@ class CodexResidentSession implements WorkerResidentSession {
   /** Reports independently observed native facts, without inferring drain or close from exit. */
   nativeEvidence(): WorkerNativeEvidence {
     return {
-      ...(this.terminalProofEvaluated ? { nativeTerminal: this.lastTerminal !== null } : {}),
       ...(this.processExited || this.processExitEvaluated
         ? { processExited: this.processExited }
         : {}),
       ...(this.pipeFailure || (this.stdoutEnded && this.stderrEnded) || this.pipesDrainEvaluated
         ? { pipesDrained: this.stdoutEnded && this.stderrEnded && !this.pipeFailure }
-        : {}),
-      ...(this.closeProofEvaluated
-        ? { persistencePreservingClose: this.persistencePreservingClose }
         : {}),
     };
   }
@@ -715,7 +709,6 @@ class CodexResidentSession implements WorkerResidentSession {
       this.stopGraceMs * 2
     );
     const requiresFlush = this.threadId !== null || this.active;
-    this.closeProofEvaluated = requiresFlush;
     let retained: Buffer | undefined;
     try {
       if (
@@ -766,7 +759,6 @@ class CodexResidentSession implements WorkerResidentSession {
           deadline.remainingMs()
         );
         if (after.equals(retained)) {
-          this.persistencePreservingClose = true;
           return;
         }
       } catch {
@@ -1088,8 +1080,7 @@ class CodexResidentSession implements WorkerResidentSession {
     this.active = true;
     this.loginQuotaScope = nativeLogin ? { receipt: null, reading: false } : null;
     this.interruptRequested = false;
-    this.terminalSeen = false;
-    this.terminalProofEvaluated = false;
+    this.terminalSeen = null;
     this.lastTerminal = null;
     this.rpc.permissionRecords.length = 0;
     this.rpc.resetTurnDiagnostics();
@@ -1463,13 +1454,15 @@ class CodexResidentSession implements WorkerResidentSession {
   private finishTurn(
     turnId: string,
     status: string,
-    turn: unknown,
+    turn: object,
     capture: CodexRuntimeCapture | null,
     input: WorkerResidentTurnInput
   ): Promise<WorkerAdapterResult> {
-    if (status !== 'inProgress' && this.terminalSeen)
-      void this.invalidateTurn('duplicate-terminal').catch(() => undefined);
-    if (status !== 'inProgress') this.terminalSeen = true;
+    if (status !== 'inProgress') {
+      if (this.terminalSeen && !isDeepStrictEqual(this.terminalSeen, turn))
+        void this.invalidateTurn('duplicate-terminal').catch(() => undefined);
+      this.terminalSeen = turn;
+    }
     const completion =
       status === 'inProgress' && !this.earlyTerminal
         ? new Promise<{
@@ -1516,7 +1509,6 @@ class CodexResidentSession implements WorkerResidentSession {
     this.cancelCaptureFinalization = cancelCollection;
     const settled = completion
       .then(async (outcome) => {
-        this.terminalProofEvaluated = true;
         if (
           this.terminalSeen &&
           KNOWN_TURN_STATUSES.has(outcome.status) &&
@@ -1681,10 +1673,11 @@ class CodexResidentSession implements WorkerResidentSession {
       return;
     }
     if (this.terminalSeen || (!this.active && !this.acceptingTurn)) {
-      void this.invalidateTurn('duplicate-terminal').catch(() => undefined);
+      if (!isDeepStrictEqual(this.terminalSeen, turn))
+        void this.invalidateTurn('duplicate-terminal').catch(() => undefined);
       return;
     }
-    this.terminalSeen = true;
+    this.terminalSeen = turn;
     // Snapshot at correlation, including terminals arriving before turn/start acknowledges.
     const interruptRequested = this.interruptRequested;
     const error = codexTurnError(turn);

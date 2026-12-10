@@ -1,4 +1,3 @@
-import { isDeepStrictEqual } from 'node:util';
 import { isRecord } from '@openkit/protocol';
 
 /**
@@ -39,7 +38,7 @@ export interface PiAdmittedRoute {
   readonly model: string;
 }
 
-/** Assistant-message subset needed for terminal correlation. */
+/** Assistant-message fields needed to report the terminal outcome. */
 interface PiAssistantMessage extends Record<string, unknown> {
   readonly content: unknown[];
   readonly model: string;
@@ -48,23 +47,13 @@ interface PiAssistantMessage extends Record<string, unknown> {
   readonly stopReason: string;
 }
 
-/**
- * Correlates the session events of one prompt into one trustworthy outcome.
- *
- * A terminal assistant stop, length, abort, or inference-error message must match its turn end, final non-retrying agent end, and `agent_settled`, with no terminal event after settlement. Length preserves exhaustion, an unrequested abort preserves a safe self-stop diagnostic, and a correlated inference error preserves its private failure reason without a successful assistant candidate. Terminal tool use cannot establish success; unknown events cannot satisfy correlation.
- */
+/** Reads the last assistant message from the final native agent_end before agent_settled. */
 export class PiTurnOutcomeTracker {
-  #agentMatched = false;
   #candidate: PiAssistantMessage | null = null;
   #contradicted = false;
   #settled = false;
-  #turnMatched = false;
 
-  /**
-   * Observes one session event in emission order.
-   *
-   * @param event Session event of the prompt being tracked.
-   */
+  /** Observes the session events of the current prompt. */
   public observe(event: { readonly type: string } & Record<string, unknown>): void {
     const type = event.type;
     if (
@@ -77,37 +66,15 @@ export class PiTurnOutcomeTracker {
       this.#contradicted = true;
       return;
     }
-    if (type === 'message_end') {
-      this.#candidate = readSettledAssistantMessage(event.message);
-      this.#turnMatched = false;
-      this.#agentMatched = false;
-    } else if (type === 'turn_end') {
-      this.#turnMatched = Boolean(
-        this.#candidate && isDeepStrictEqual(event.message, this.#candidate)
-      );
-      this.#agentMatched = false;
-    } else if (type === 'agent_end') {
-      if (event.willRetry === true) {
-        this.#candidate = null;
-        this.#turnMatched = false;
-        this.#agentMatched = false;
-        return;
-      }
+    if (type === 'agent_end') {
       const messages = Array.isArray(event.messages) ? event.messages : [];
-      const lastAssistant = [...messages]
-        .reverse()
-        .find((message) => isRecord(message) && message.role === 'assistant');
-      this.#agentMatched = Boolean(
-        this.#candidate &&
-          this.#turnMatched &&
-          event.willRetry === false &&
-          isDeepStrictEqual(lastAssistant, this.#candidate)
-      );
+      this.#candidate =
+        event.willRetry === false
+          ? readSettledAssistantMessage(
+              messages.findLast((message) => isRecord(message) && message.role === 'assistant')
+            )
+          : null;
     } else if (type === 'agent_settled') {
-      if (!this.#candidate || !this.#turnMatched || !this.#agentMatched) {
-        this.#contradicted = true;
-        return;
-      }
       this.#settled = true;
     }
   }
@@ -127,13 +94,7 @@ export class PiTurnOutcomeTracker {
     if (input.interrupted) return { status: 'interrupted', reason: 'worker-interrupted' };
     if (input.promptFailed) return { status: 'failed', reason: 'pi-prompt-failed' };
     const candidate = this.#candidate;
-    if (
-      this.#contradicted ||
-      !this.#settled ||
-      !candidate ||
-      !this.#turnMatched ||
-      !this.#agentMatched
-    ) {
+    if (this.#contradicted || !this.#settled || !candidate) {
       return { status: 'failed', reason: 'pi-terminal-correlation-failed' };
     }
     if (candidate.provider !== input.route.provider || candidate.model !== input.route.model) {
@@ -173,7 +134,7 @@ export class PiTurnOutcomeTracker {
   }
 }
 
-/** Reads one settled assistant stop, length, abort, or inference-error message for terminal correlation. */
+/** Reads one settled assistant stop, length, abort, or inference-error message from agent_end. */
 function readSettledAssistantMessage(value: unknown): PiAssistantMessage | null {
   if (
     !isRecord(value) ||

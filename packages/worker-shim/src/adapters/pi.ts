@@ -369,7 +369,6 @@ export class PiResidentBinding implements WorkerResidentSession {
   readonly #clock: WorkerClock;
   #requestTimeoutMs: number;
   #closeExitTimeoutMs: number;
-  #lastTurnId: string | null = null;
   #resume: ProvedResume | null;
   #secrets: readonly string[];
   #stateRoot: string;
@@ -386,10 +385,8 @@ export class PiResidentBinding implements WorkerResidentSession {
   #unsupportedUi: string[] = [];
   #lost = false;
   #compactionEntryIds: readonly string[] = [];
-  #nativeTerminal: boolean | undefined;
   #processExitEvaluated = false;
   #pipesDrainEvaluated = false;
-  #persistencePreservingClose: boolean | undefined;
   #stdoutEnded = false;
   #stderrEnded = false;
   #channelEnded = false;
@@ -566,31 +563,21 @@ export class PiResidentBinding implements WorkerResidentSession {
   public nativeEvidence(): WorkerNativeEvidence {
     const allOutputsEnded = this.#stdoutEnded && this.#stderrEnded && this.#channelEnded;
     return {
-      ...(this.#nativeTerminal === undefined ? {} : { nativeTerminal: this.#nativeTerminal }),
       ...(this.#exitSeen || this.#processExitEvaluated ? { processExited: this.#exitSeen } : {}),
       ...(this.#pipeFailure || this.#pipesDrainEvaluated || allOutputsEnded
         ? { pipesDrained: allOutputsEnded && !this.#pipeFailure }
         : {}),
-      ...(this.#persistencePreservingClose === undefined
-        ? {}
-        : { persistencePreservingClose: this.#persistencePreservingClose }),
     };
   }
 
-  /**
-   * Closes the host. Retained session bytes stay. A lost channel or a nonzero exit rejects so
-   * the Harness can fence an unproved stop. The process is not killed on that failure.
-   *
-   * @returns Resolves only after the host reports `closed`, exits 0 and all owned outputs reach error-free EOF.
-   */
+  /** Requires the close reply and confirmed host stop. */
   public close(): Promise<void> {
     this.#closePromise ??= this.#finishClose();
     return this.#closePromise;
   }
 
   /**
-   * Stops the host process immediately. Tests use this to reap a failed binding. A production
-   * close that cannot be proved does not call it.
+   * Stops the host process immediately. Tests use this to reap a failed binding.
    */
   public kill(): void {
     void this.#proc.stop({ termGraceMs: 0 });
@@ -756,7 +743,6 @@ export class PiResidentBinding implements WorkerResidentSession {
         capture,
         input.runtimeCapture.credentialValues
       );
-      this.#nativeTerminal = undefined;
       const response = await this.#request(
         {
           op: 'turn',
@@ -1025,7 +1011,6 @@ export class PiResidentBinding implements WorkerResidentSession {
     if (!active || active.done || (active.violated && !stopOwner)) return;
     this.#abandonCapture(active);
     active.done = true;
-    this.#lastTurnId = active.turnId;
     active.stopReason = stopReason;
     this.#turn = null;
     this.#busy = false;
@@ -1049,7 +1034,6 @@ export class PiResidentBinding implements WorkerResidentSession {
     if (!active || active.done) return;
     this.#abandonCapture(active);
     active.done = true;
-    this.#lastTurnId = active.turnId;
     this.#turn = null;
     this.#fenced = true;
     this.#exitUnproved = true;
@@ -1068,38 +1052,26 @@ export class PiResidentBinding implements WorkerResidentSession {
 
   async #finishClose(): Promise<void> {
     this.#closing = true;
-    this.#persistencePreservingClose = false;
     const deadline = stopDeadline(this.#clock);
-    try {
-      if (this.#lost || this.#exitSeen) throw new PiAdapterError('Pi host close was not proved.');
-      const response = await this.#request(
-        { op: 'close' },
-        deadline.workRemainingMs(this.#requestTimeoutMs)
-      );
-      if (!response.ok || response.result.state !== 'closed')
-        throw new PiAdapterError('Pi host close was not proved.');
-      this.#closeAccepted = true;
-      this.#processExitEvaluated = true;
-      const result = await this.#proc.waitForNaturalExit(
-        createLifecycleDeadline(deadline.remainingMs(this.#closeExitTimeoutMs), 0, this.#clock)
-      );
-      if (!this.#exitSeen) {
-        throw new PiAdapterError('Pi host close exit timed out.');
-      }
-      this.#pipesDrainEvaluated = true;
-      if (
-        !result.stopProved ||
-        !result.pipesDrained ||
-        this.#exitCode !== 0 ||
-        this.#pipeFailure ||
-        this.#closeEvidenceLost
-      )
-        throw new PiAdapterError('Pi host close was not proved.');
-      this.#persistencePreservingClose = true;
-    } catch (error) {
-      if (error instanceof PiAdapterError) throw error;
+    const response = await this.#request(
+      { op: 'close' },
+      deadline.workRemainingMs(this.#requestTimeoutMs)
+    ).catch(() => null);
+    const stopDeadlineAfterReply = createLifecycleDeadline(
+      deadline.remainingMs(this.#closeExitTimeoutMs),
+      0,
+      this.#clock
+    );
+    const stopped = await this.#haltHost(stopDeadlineAfterReply);
+    this.#pipesDrainEvaluated = true;
+    if (
+      !stopped ||
+      !response?.ok ||
+      response.result.state !== 'closed' ||
+      !this.nativeEvidence().pipesDrained ||
+      this.#closeEvidenceLost
+    )
       throw new PiAdapterError('Pi host close was not proved.');
-    }
   }
 
   /** Fences admission and releases active work only after bounded stop proof. */
@@ -1240,8 +1212,7 @@ export class PiResidentBinding implements WorkerResidentSession {
         return;
       }
       if (!active.done) {
-        // Failed cancellation or correlation evaluates missing proof; admission alone does not.
-        if (this.#nativeTerminal === undefined) this.#nativeTerminal = false;
+        // Stop the host when cancellation or settlement cannot be read.
         await this.#stopActive('pi-terminal-correlation-failed', deadline);
         if (this.#exitSeen && !invalidReply) return;
       }
@@ -1375,26 +1346,7 @@ export class PiResidentBinding implements WorkerResidentSession {
   #onSettled(settled: PiTurnSettledFrame): void {
     if (this.#closeAccepted || this.#exitSeen) this.#closeEvidenceLost = true;
     const active = this.#turn;
-    if (this.#lastTurnId === settled.turnId && active && !active.done) {
-      active.violated = true;
-      void this.#stopActive('pi-terminal-correlation-failed');
-      return;
-    }
-    if (!active || active.done) {
-      if (this.#lastTurnId === settled.turnId) {
-        this.#fenced = true;
-        this.#lost = true;
-        this.#exitUnproved = true;
-        void this.#haltHost();
-      }
-      return;
-    }
-    if (active.turnId !== settled.turnId) return;
-    if (active.applying) {
-      active.violated = true;
-      void this.#stopActive('pi-terminal-correlation-failed');
-      return;
-    }
+    if (!active || active.done || active.turnId !== settled.turnId || active.applying) return;
     active.applying = true;
     this.#recordLifecycleFact?.({ label: 'host_settlement' });
     void this.#applySettlement(active, settled);
@@ -1412,7 +1364,6 @@ export class PiResidentBinding implements WorkerResidentSession {
       expectedHandleText: this.#cachedHandle,
       secrets: this.#secrets,
     });
-    this.#nativeTerminal = projected.validEvidence;
     if (!projected.validEvidence) {
       if (projected.stopReason === 'pi-terminal-correlation-failed') {
         active.stopReason = projected.stopReason;
@@ -1423,7 +1374,11 @@ export class PiResidentBinding implements WorkerResidentSession {
       return;
     }
     let readyText = projected.readyText;
-    if (readyText && (await classifyPersistedHandle(readyText, this.#stateRoot)) !== 'ready') {
+    if (
+      readyText &&
+      this.#cachedHandle === null &&
+      (await classifyPersistedHandle(readyText, this.#stateRoot)) !== 'ready'
+    ) {
       readyText = null;
     }
     if (active.done || this.#turn !== active || active.violated) return;
@@ -1467,7 +1422,6 @@ export class PiResidentBinding implements WorkerResidentSession {
     });
     if (active.done || this.#turn !== active || active.violated) return;
     active.done = true;
-    this.#lastTurnId = active.turnId;
     active.stopReason = projected.stopReason;
     this.#turn = null;
     this.#busy = false;

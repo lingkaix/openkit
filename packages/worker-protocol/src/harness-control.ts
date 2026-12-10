@@ -612,15 +612,10 @@ export const WorkerShimDesiredSetSchema = z
   .strict();
 
 const WorkerShimBestEffortSchema = z.object({ kind: z.literal('best-effort') });
-const WorkerShimExactStopSchema = z.object({
-  kind: z.literal('exact'),
-  proofKind: HarnessIdentitySchema,
-});
 const WorkerShimAbsentSchema = z
   .object({
     state: z.literal('absent'),
     workerId: WorkerShimWorkerIdSchema,
-    proofKind: HarnessIdentitySchema,
   })
   .strict();
 
@@ -628,10 +623,7 @@ const WorkerShimObservationSchema = z
   .object({
     workerId: WorkerShimWorkerIdSchema,
     state: z.enum(['running', 'stopping', 'exited']),
-    stop: z.discriminatedUnion('kind', [
-      WorkerShimBestEffortSchema.strict(),
-      WorkerShimExactStopSchema.strict(),
-    ]),
+    stop: WorkerShimBestEffortSchema.strict(),
     absence: WorkerShimAbsentSchema.optional(),
   })
   .strict();
@@ -668,10 +660,7 @@ export const WorkerShimInventoryReaderSchema = WorkerShimInventorySchema.extend(
   workers: z.array(
     WorkerShimObservationSchema.extend({
       ...WorkerShimUnsupportedRequirements,
-      stop: z.discriminatedUnion('kind', [
-        WorkerShimBestEffortSchema.extend(WorkerShimUnsupportedRequirements),
-        WorkerShimExactStopSchema.extend(WorkerShimUnsupportedRequirements),
-      ]),
+      stop: WorkerShimBestEffortSchema.extend(WorkerShimUnsupportedRequirements),
       absence: WorkerShimAbsentSchema.extend(WorkerShimUnsupportedRequirements).strip().optional(),
     }).strip()
   ),
