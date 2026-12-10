@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { test } from 'node:test';
@@ -9,144 +9,244 @@ import { fileURLToPath } from 'node:url';
 const repoRoot = fileURLToPath(new URL('../', import.meta.url));
 const checker = join(repoRoot, 'scripts/check-module-deps.mjs');
 
-function makeFixture(t) {
+const baseMap = () => ({
+  version: 2,
+  perimeter: { roots: ['apps/nanocore/src', 'packages'], exclude: ['\\.test\\.ts$', '\\.md$'] },
+  modules: [
+    {
+      id: 'Low',
+      responsibility: 'Lowest owner.',
+      pathGlobs: ['apps/nanocore/src/low/**'],
+      ports: [{ id: 'P01', path: 'apps/nanocore/src/low/port.ts', exports: ['lowPort'] }],
+    },
+    {
+      id: 'High',
+      responsibility: 'Consumer owner.',
+      pathGlobs: ['apps/nanocore/src/high/**', 'apps/nanocore/src/mixed.ts'],
+      ports: [{ id: 'P02', path: 'apps/nanocore/src/high/port.ts', exports: ['highPort'] }],
+    },
+    {
+      id: 'Pkg',
+      responsibility: 'Shared package.',
+      pathGlobs: ['packages/pkg/**'],
+      ports: [{ id: 'P03', path: 'packages/pkg/src/port.ts', exports: ['pkgPort'] }],
+    },
+  ],
+  allowedDependencies: [
+    { from: 'High', to: 'Low' },
+    { from: 'High', to: 'Pkg' },
+    { from: 'Low', to: 'Pkg' },
+  ],
+});
+
+function fixture(t, { map = baseMap(), files = {} } = {}) {
   const root = mkdtempSync(join(tmpdir(), 'module-deps-'));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const write = (path, text) => {
     mkdirSync(dirname(join(root, path)), { recursive: true });
     writeFileSync(join(root, path), text);
   };
-
-  write('apps/nanocore/src/kernel.ts', 'export function kernel() { return 1; }\n');
-  write(
-    'apps/nanocore/src/owner.ts',
-    "import { kernel } from './kernel.js';\nexport function owner() { return kernel(); }\n"
-  );
-  write('apps/nanocore/src/internal.ts', 'export function internal() { return 1; }\n');
-  write(
-    'apps/nanocore/src/consumer.ts',
-    "import { owner } from './owner.js';\nimport { internal } from './internal.js';\nexport function consumer() { return owner() + internal(); }\n"
-  );
-  write('apps/nanocore/src/reexporter.ts', "export { owner } from './owner.js';\n");
-  write(
-    'apps/nanocore/src/dynamic.ts',
-    "export function dynamic() { return import('./owner.js'); }\n"
-  );
-  write('apps/nanocore/src/both.ts', 'export function both() { return 1; }\n');
-  write('apps/nanocore/src/unmapped.ts', 'export function unmapped() { return 1; }\n');
-  for (const id of ['m4', 'm5', 'm6', 'm7']) {
-    write(`apps/nanocore/src/${id}.ts`, `export function ${id}Entry() { return 1; }\n`);
-  }
-  write('apps/nanohost/src/epoch_coordinator.rs', 'pub struct EpochCoordinator;\n');
-  write('apps/nanocore/src/test-support/stock.ts', 'export function stockPeer() { return 1; }\n');
-
-  const entry = (name, path, line = 1, kind = 'function') => ({ name, kind, path, line });
-  const module = (id, pathGlobs, publicEntryPoints, ownedObjects = []) => ({
-    id,
-    name: `${id} fixture`,
-    pathGlobs,
-    ownedObjects,
-    publicEntryPoints,
-  });
-  const map = {
-    version: 1,
-    sourceRoot: 'apps/nanocore/src',
-    modules: [
-      module(
-        'M1',
-        ['apps/nanocore/src/kernel.ts', 'apps/nanocore/src/both.ts'],
-        [entry('kernel', 'apps/nanocore/src/kernel.ts')]
-      ),
-      module(
-        'M2',
-        [
-          'apps/nanocore/src/owner.ts',
-          'apps/nanocore/src/internal.ts',
-          'apps/nanocore/src/both.ts',
-        ],
-        [entry('owner', 'apps/nanocore/src/owner.ts', 2)],
-        ['Workspace']
-      ),
-      module(
-        'M3',
-        [
-          'apps/nanocore/src/consumer.ts',
-          'apps/nanocore/src/reexporter.ts',
-          'apps/nanocore/src/dynamic.ts',
-        ],
-        [entry('consumer', 'apps/nanocore/src/consumer.ts', 3)],
-        ['Turn']
-      ),
-      module('M4', ['apps/nanocore/src/m4.ts'], [entry('m4Entry', 'apps/nanocore/src/m4.ts')]),
-      module('M5', ['apps/nanocore/src/m5.ts'], [entry('m5Entry', 'apps/nanocore/src/m5.ts')]),
-      module('M6', ['apps/nanocore/src/m6.ts'], [entry('m6Entry', 'apps/nanocore/src/m6.ts')]),
-      module('M7', ['apps/nanocore/src/m7.ts'], [entry('m7Entry', 'apps/nanocore/src/m7.ts')]),
-      module(
-        'M8',
-        ['apps/nanohost/src/epoch_coordinator.rs'],
-        [entry('EpochCoordinator', 'apps/nanohost/src/epoch_coordinator.rs', 1, 'class')]
-      ),
-      module(
-        'M9',
-        ['apps/nanocore/src/test-support/stock.ts'],
-        [entry('stockPeer', 'apps/nanocore/src/test-support/stock.ts')]
-      ),
-    ],
-    allowedDependencies: [{ from: 'M2', to: 'M1' }],
+  const base = {
+    'apps/nanocore/src/low/port.ts':
+      'export const lowPort = 1;\nexport const lowInternal = 2;\nexport type LowType = number;\n',
+    'apps/nanocore/src/low/inner.ts':
+      "import { lowInternal } from './port.js';\nexport const inner = lowInternal;\n",
+    'apps/nanocore/src/high/port.ts':
+      "import { lowPort } from '../low/port.js';\nexport const highPort = lowPort;\n",
+    'apps/nanocore/src/mixed.ts': 'export const mixed = 1;\n',
+    'packages/pkg/package.json': JSON.stringify({
+      name: '@openkit/pkg',
+      exports: { '.': './dist/index.js', './entry': './dist/entry.js' },
+    }),
+    'packages/pkg/src/index.ts': 'export const pkgIndex = 1;\n',
+    'packages/pkg/src/entry.ts': 'export const pkgEntry = 1;\n',
+    'packages/pkg/src/port.ts': 'export const pkgPort = 1;\n',
+    'packages/pkg/src/deep.ts': 'export const pkgDeep = 1;\n',
   };
-  const mapPath = join(root, 'module-map.json');
-  writeFileSync(mapPath, `${JSON.stringify(map, null, 2)}\n`);
-  return { root, mapPath, map };
+  for (const [path, text] of Object.entries({ ...base, ...files })) {
+    if (text !== null) write(path, text);
+  }
+  write('docs/core/module-map.json', `${JSON.stringify(map, null, 2)}\n`);
+  return {
+    root,
+    write,
+    run: (...args) =>
+      spawnSync(process.execPath, [checker, '--root', root, ...args], { encoding: 'utf8' }),
+    keys: () => {
+      const result = spawnSync(process.execPath, [checker, '--root', root, '--seed', '--details'], {
+        encoding: 'utf8',
+      });
+      assert.equal(result.status, 0, result.stderr);
+      return JSON.parse(result.stdout).keys;
+    },
+  };
 }
 
-function runChecker(root, mapPath) {
-  const result = spawnSync(process.execPath, [checker, '--root', root, '--map', mapPath], {
-    encoding: 'utf8',
-    timeout: 10_000,
+test('every perimeter path needs exactly one owner', (t) => {
+  const unowned = fixture(t, {
+    files: { 'apps/nanocore/src/loose.ts': 'export const loose = 1;\n' },
   });
-  assert.equal(result.error, undefined);
-  assert.equal(result.signal, null);
-  return result;
-}
-
-test('module dependency checker accepts a valid fixture and prints owned counts', (t) => {
-  const { root, mapPath } = makeFixture(t);
-  const result = runChecker(root, mapPath);
-  assert.equal(result.status, 0, result.stderr);
-  assert.equal(result.stderr, '');
-  assert.deepEqual(JSON.parse(result.stdout), {
-    filesWithoutModule: 1,
-    filesInTwoModules: 1,
-    forbiddenEdges: 3,
-    nonPublicCrossModuleImports: 1,
-  });
-});
-
-test('module dependency checker rejects a missing or empty source root', (t) => {
-  const missing = makeFixture(t);
-  missing.map.sourceRoot = 'missing-graph-root';
-  writeFileSync(missing.mapPath, `${JSON.stringify(missing.map, null, 2)}\n`);
-  const missingResult = runChecker(missing.root, missing.mapPath);
-  assert.equal(missingResult.status, 1);
-  assert.match(missingResult.stderr, /sourceRoot does not exist: missing-graph-root/u);
-  assert.equal(missingResult.stdout, '');
-
-  const empty = makeFixture(t);
-  mkdirSync(join(empty.root, 'empty-graph-root'));
-  empty.map.sourceRoot = 'empty-graph-root';
-  writeFileSync(empty.mapPath, `${JSON.stringify(empty.map, null, 2)}\n`);
-  const emptyResult = runChecker(empty.root, empty.mapPath);
-  assert.equal(emptyResult.status, 1);
-  assert.match(emptyResult.stderr, /sourceRoot has no files: empty-graph-root/u);
-  assert.equal(emptyResult.stdout, '');
-});
-
-test('module dependency checker rejects a missing cited path', (t) => {
-  const { root, mapPath, map } = makeFixture(t);
-  map.modules[0].publicEntryPoints[0].path = 'apps/nanocore/src/missing.ts';
-  writeFileSync(mapPath, `${JSON.stringify(map, null, 2)}\n`);
-  const result = runChecker(root, mapPath);
+  const result = unowned.run('--seed');
   assert.equal(result.status, 1);
-  assert.match(result.stderr, /cited path does not exist: apps\/nanocore\/src\/missing\.ts/u);
-  assert.equal(result.stdout, '');
+  assert.match(result.stderr, /unowned path apps\/nanocore\/src\/loose\.ts/);
+
+  const map = baseMap();
+  map.modules[0].pathGlobs.push('apps/nanocore/src/mixed.ts');
+  const doubled = fixture(t, { map });
+  const second = doubled.run('--seed');
+  assert.equal(second.status, 1);
+  assert.match(second.stderr, /path apps\/nanocore\/src\/mixed\.ts has owners High, Low/);
+
+  const excluded = fixture(t, { files: { 'apps/nanocore/src/loose.test.ts': 'export {};\n' } });
+  assert.equal(excluded.run('--seed').status, 0);
+});
+
+test('an exact path beats a glob and the longest glob prefix wins', (t) => {
+  const map = baseMap();
+  map.modules[0].pathGlobs.push(
+    'apps/nanocore/src/high/deep/**',
+    'apps/nanocore/src/high/exact.ts'
+  );
+  const tree = fixture(t, {
+    map,
+    files: {
+      // Low owns both files, so Low importing High's private file is wrong direction only if High owns it.
+      'apps/nanocore/src/high/deep/a.ts': 'export const a = 1;\n',
+      'apps/nanocore/src/high/exact.ts': 'export const exact = 1;\n',
+      'apps/nanocore/src/low/user.ts':
+        "import { a } from '../high/deep/a.js';\nimport { exact } from '../high/exact.js';\nexport const user = a + exact;\n",
+    },
+  });
+  const keys = tree.keys();
+  assert.deepEqual(keys.privateImports, {});
+  assert.deepEqual(keys.wrongDirection, {});
+});
+
+test('only named port exports and package export entries are public', (t) => {
+  const tree = fixture(t, {
+    files: {
+      'apps/nanocore/src/high/user.ts': [
+        "import { lowPort, lowInternal } from '../low/port.js';",
+        "import type { LowType } from '../low/port.js';",
+        "import * as low from '../low/port.js';",
+        "import { inner } from '../low/inner.js';",
+        "import { pkgIndex } from '@openkit/pkg';",
+        "import { pkgEntry } from '@openkit/pkg/entry';",
+        "import { pkgDeep } from '@openkit/pkg/src/deep.js';",
+        "export const user = async () => [lowPort, lowInternal, low, inner, pkgIndex, pkgEntry, pkgDeep, await import('../low/inner.js')];",
+        'export type T = LowType;',
+        '',
+      ].join('\n'),
+    },
+  });
+  const keys = tree.keys();
+  const user = 'apps/nanocore/src/high/user.ts';
+  assert.deepEqual(keys.privateImports, {
+    [`${user}|apps/nanocore/src/low/port.ts|lowInternal`]: 1,
+    [`${user}|apps/nanocore/src/low/port.ts|LowType`]: 1,
+    [`${user}|apps/nanocore/src/low/port.ts|*`]: 1,
+    [`${user}|apps/nanocore/src/low/inner.ts|inner`]: 1,
+    [`${user}|apps/nanocore/src/low/inner.ts|*`]: 1,
+    [`${user}|packages/pkg/src/deep.ts|pkgDeep`]: 1,
+  });
+  assert.deepEqual(keys.wrongDirection, {});
+});
+
+test('a package import of an app file is a hard error', (t) => {
+  const tree = fixture(t, {
+    files: {
+      'packages/pkg/src/bad.ts': "export { mixed } from '../../../apps/nanocore/src/mixed.js';\n",
+    },
+  });
+  const result = tree.run('--seed');
+  assert.equal(result.status, 1);
+  assert.match(
+    result.stderr,
+    /package packages\/pkg\/src\/bad\.ts imports app file apps\/nanocore\/src\/mixed\.ts/
+  );
+});
+
+test('an owner pair outside the allowed directions is a wrong-direction key, types included', (t) => {
+  const tree = fixture(t, {
+    files: {
+      'apps/nanocore/src/low/up.ts':
+        "import type { highPort } from '../high/port.js';\nexport type Up = typeof highPort;\n",
+    },
+  });
+  const keys = tree.keys();
+  assert.deepEqual(keys.wrongDirection, {
+    'apps/nanocore/src/low/up.ts|apps/nanocore/src/high/port.ts': 1,
+  });
+  assert.deepEqual(keys.privateImports, {});
+});
+
+test('value imports inside a strongly connected component are cycle edges; type-only edges are not', (t) => {
+  const tree = fixture(t, {
+    files: {
+      'apps/nanocore/src/low/a.ts': "import { b } from './b.js';\nexport const a = () => b;\n",
+      'apps/nanocore/src/low/b.ts': "import { a } from './a.js';\nexport const b = () => a;\n",
+      'apps/nanocore/src/low/c.ts': "import type { D } from './d.js';\nexport type C = D;\n",
+      'apps/nanocore/src/low/d.ts':
+        "import type { C } from './c.js';\nexport type D = C | number;\n",
+    },
+  });
+  assert.deepEqual(tree.keys().cycleEdges, {
+    'apps/nanocore/src/low/a.ts|apps/nanocore/src/low/b.ts': 1,
+    'apps/nanocore/src/low/b.ts|apps/nanocore/src/low/a.ts': 1,
+  });
+});
+
+test('the baseline rejects new keys and stale allowances, and only shrinks', (t) => {
+  const user = 'apps/nanocore/src/high/user.ts';
+  const tree = fixture(t, {
+    files: {
+      [user]: "import { lowInternal } from '../low/port.js';\nexport const user = lowInternal;\n",
+    },
+  });
+  assert.equal(tree.run('--seed').status, 0);
+  assert.equal(tree.run().status, 0);
+  const baselinePath = join(tree.root, 'scripts/module-boundary-baseline.json');
+  const seeded = readFileSync(baselinePath, 'utf8');
+  assert.equal(tree.run('--seed').status, 1);
+
+  tree.write(
+    user,
+    "import { lowInternal } from '../low/port.js';\nimport { inner } from '../low/inner.js';\nexport const user = lowInternal + inner;\n"
+  );
+  const added = tree.run('--write-baseline');
+  assert.equal(added.status, 1);
+  assert.match(added.stderr, /new violation privateImports .*low\/inner\.ts\|inner/);
+  assert.equal(readFileSync(baselinePath, 'utf8'), seeded);
+
+  tree.write(user, "import { lowPort } from '../low/port.js';\nexport const user = lowPort;\n");
+  const stale = tree.run();
+  assert.equal(stale.status, 1);
+  assert.match(stale.stderr, /stale allowance privateImports .*lowInternal/);
+  assert.equal(tree.run('--write-baseline').status, 0);
+  assert.equal(tree.run().status, 0);
+  assert.deepEqual(JSON.parse(readFileSync(baselinePath, 'utf8')).privateImports, {});
+});
+
+test('a port must sit inside its owner and name existing exports', (t) => {
+  const map = baseMap();
+  map.modules[1].ports[0].path = 'apps/nanocore/src/low/port.ts';
+  const foreign = fixture(t, { map });
+  assert.match(
+    foreign.run('--seed').stderr,
+    /port P02 path apps\/nanocore\/src\/low\/port\.ts is owned by Low/
+  );
+
+  const second = baseMap();
+  second.modules[0].ports[0].exports = ['missingPort'];
+  const missing = fixture(t, { map: second });
+  assert.match(missing.run('--seed').stderr, /port P01 names missing exports missingPort/);
+});
+
+test('a listed bridge file must exist', (t) => {
+  const map = baseMap();
+  map.bridgeFiles = ['apps/nanocore/src/mixed.ts', 'apps/nanocore/src/gone.ts'];
+  const tree = fixture(t, { map });
+  const result = tree.run('--seed');
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /bridge file apps\/nanocore\/src\/gone\.ts does not exist/);
 });

@@ -17,12 +17,7 @@ const checkers = [
   {
     id: 'module-deps',
     script: 'scripts/check-module-deps.mjs',
-    countKeys: [
-      'filesWithoutModule',
-      'filesInTwoModules',
-      'forbiddenEdges',
-      'nonPublicCrossModuleImports',
-    ],
+    countKeys: ['privateImports', 'wrongDirection', 'cycleEdges'],
   },
   {
     id: 'truth-index',

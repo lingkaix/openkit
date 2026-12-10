@@ -78,8 +78,8 @@ export function analyzeStructure(repoRoot, options = {}) {
   const owners = options.owners ?? PRIMITIVE_OWNERS;
   const files = collectFiles(repoRoot, scopeRoots);
   const findings = emptyFindings();
-  const moduleMatchers = loadModuleMatchers(repoRoot);
-  const ctx = { owners, findings, valueImports: [], parseErrors: [], moduleMatchers };
+  const bridgeFiles = loadBridgeFiles(repoRoot);
+  const ctx = { owners, findings, valueImports: [], parseErrors: [], bridgeFiles };
 
   const parsed = [];
   for (const rel of files) {
@@ -242,7 +242,7 @@ function isProduction(name) {
 
 function inspectFile(source, rel, ctx) {
   const anons = new Map();
-  const isMultiModule = matchesMultipleModules(rel, ctx.moduleMatchers);
+  const isMultiModule = ctx.bridgeFiles?.has(rel) ?? false;
   const file = {
     canonicalNames: new Set(),
     hashFns: [],
@@ -641,66 +641,13 @@ function unwrapUpwardsObject(objNode) {
   return current;
 }
 
-function loadModuleMatchers(repoRoot) {
+/** Files that the owner map names as multi-owner bridge files; D1 blocks new units in them. */
+function loadBridgeFiles(repoRoot) {
   const mapPath = join(repoRoot, MODULE_MAP_REL);
   if (!existsSync(mapPath)) return null;
   const map = JSON.parse(readFileSync(mapPath, 'utf8'));
-  if (!Array.isArray(map?.modules)) return null;
-  const matchers = [];
-  for (const [index, mod] of map.modules.entries()) {
-    if (!Array.isArray(mod?.pathGlobs)) continue;
-    const id = typeof mod.id === 'string' && mod.id.length > 0 ? mod.id : String(index);
-    const globs = mod.pathGlobs
-      .filter((glob) => typeof glob === 'string')
-      .map((glob) => compileGlob(glob));
-    if (globs.length > 0) matchers.push({ id, globs });
-  }
-  return matchers;
-}
-
-function matchesMultipleModules(rel, matchers) {
-  if (!matchers) return false;
-  const matched = new Set();
-  for (const mod of matchers) {
-    if (mod.globs.some((matcher) => matcher.test(rel))) {
-      matched.add(mod.id);
-      if (matched.size >= 2) return true;
-    }
-  }
-  return false;
-}
-
-function compileGlob(glob) {
-  let source = '';
-  let index = 0;
-  while (index < glob.length) {
-    const char = glob[index];
-    if (char === '*') {
-      if (glob[index + 1] === '*') {
-        index += 2;
-        if (glob[index] === '/') {
-          source += '(?:.*/)?';
-          index += 1;
-        } else {
-          source += '.*';
-        }
-      } else {
-        source += '[^/]*';
-        index += 1;
-      }
-    } else if (char === '?') {
-      source += '[^/]';
-      index += 1;
-    } else {
-      source += escapeRegExp(char);
-      index += 1;
-    }
-  }
-  return new RegExp(`^${source}$`);
-}
-
-function escapeRegExp(value) {
-  return value.replace(/[|\\{}()[\]^$+*?.]/g, '\\$&');
+  if (!Array.isArray(map?.bridgeFiles)) return null;
+  return new Set(map.bridgeFiles.filter((path) => typeof path === 'string'));
 }
 
 function applyDigest(item, canonicalNames, source, rel, ctx) {

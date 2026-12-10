@@ -10,12 +10,11 @@
       }
     },
     "module-deps": {
-      "checkerCommit": "eb1ad6f7dca101cc4ca219104accc438bf6bb777",
+      "checkerCommit": "9f3fb76bc220243d1b2d2ea8f80b30d4358173c3",
       "counts": {
-        "filesWithoutModule": 145,
-        "filesInTwoModules": 23,
-        "forbiddenEdges": 1351,
-        "nonPublicCrossModuleImports": 2050
+        "privateImports": 7112,
+        "wrongDirection": 2237,
+        "cycleEdges": 227
       }
     },
     "truth-index": {

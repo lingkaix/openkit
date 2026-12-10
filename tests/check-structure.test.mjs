@@ -373,29 +373,7 @@ test('D1 finds sandbox.delete effects outside their owner and ignores type-only 
 
 test('D1 records units in multi-module bridge files and skips single-module, unmapped, or map-free trees', () => {
   const moduleMap = JSON.stringify(
-    {
-      version: 1,
-      sourceRoot: 'apps/nanocore/src',
-      modules: [
-        {
-          id: 'M1',
-          name: 'FirstOwner',
-          ownedObjects: [],
-          pathGlobs: ['apps/nanocore/src/runtime/bridge.ts', 'apps/nanocore/src/storage/*.ts'],
-          publicEntryPoints: [],
-        },
-        {
-          id: 'M2',
-          name: 'SecondOwner',
-          ownedObjects: [],
-          pathGlobs: [
-            'apps/nanocore/src/runtime/*.ts',
-            'apps/nanocore/src/runtime/single-owner.ts',
-          ],
-          publicEntryPoints: [],
-        },
-      ],
-    },
+    { version: 2, bridgeFiles: ['apps/nanocore/src/runtime/bridge.ts'] },
     null,
     2
   );
@@ -481,14 +459,7 @@ test('D1 records units in multi-module bridge files and skips single-module, unm
 });
 
 test('Shrink-only baseline evaluation and --update cover sandbox-delete-effect and multi-module-unit without adding or raising keys', () => {
-  const moduleMap = JSON.stringify({
-    version: 1,
-    sourceRoot: 'apps/nanocore/src',
-    modules: [
-      { id: 'M1', name: 'A', ownedObjects: [], pathGlobs: ['apps/nanocore/src/bridge.ts'] },
-      { id: 'M2', name: 'B', ownedObjects: [], pathGlobs: ['apps/nanocore/src/bridge.ts'] },
-    ],
-  });
+  const moduleMap = JSON.stringify({ version: 2, bridgeFiles: ['apps/nanocore/src/bridge.ts'] });
   const files = {
     'docs/core/module-map.json': `${moduleMap}\n`,
     'apps/nanocore/src/del.ts': "export function sendDelete() { return 'sandbox.delete'; }\n",

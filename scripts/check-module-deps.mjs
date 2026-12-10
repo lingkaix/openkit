@@ -1,516 +1,687 @@
 #!/usr/bin/env node
 /**
- * Machine projection for docs/core/module-map.json.
+ * Owner map and import-boundary ratchet for docs/core/module-map.json (version 2).
  *
- * The graph scans reusable TypeScript modules under apps/nanocore/src. Test entrypoint files
- * are leaves rather than reusable modules, while test-support files remain in the graph as
- * M9 candidates. A file matching more
- * than one module is counted separately; for dependency edges the checker reports only
- * definite cross-module edges whose module sets are disjoint. This makes the edge counts
- * lower bounds while filesInTwoModules preserves the ambiguity explicitly.
+ * K1: every production path in the perimeter has exactly one owner, and a cross-owner import
+ * reaches only a named port export or a package export entry. K2: a cross-owner edge follows an
+ * allowed owner direction, and no value-import cycle gains an edge. Existing violations are
+ * allowances in scripts/module-boundary-baseline.json, keyed by identity; they only shrink.
  */
-import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
-import { dirname, join, posix, resolve, sep } from 'node:path';
+import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { dirname, join, posix, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import ts from 'typescript6';
 
 const REPO_ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
-const DEFAULT_MAP = join(REPO_ROOT, 'docs/core/module-map.json');
-const REQUIRED_MODULE_IDS = ['M1', 'M2', 'M3', 'M4', 'M5', 'M6', 'M7', 'M8', 'M9'];
-const COUNT_KEYS = [
-  'filesWithoutModule',
-  'filesInTwoModules',
-  'forbiddenEdges',
-  'nonPublicCrossModuleImports',
-];
+const MAP_REL = 'docs/core/module-map.json';
+const BASELINE_REL = 'scripts/module-boundary-baseline.json';
+const BASELINE_KIND = 'openkit-module-boundary-baseline/v1';
+const COUNT_KEYS = ['privateImports', 'wrongDirection', 'cycleEdges'];
+const SKIP_DIRS = new Set(['node_modules', 'dist', 'target', 'coverage']);
+const GRAPH = /\.(?:[mc]?[jt]sx?)$/;
 
 function main() {
   const args = parseArgs(process.argv.slice(2));
   if (!args.ok) {
-    for (const error of args.errors) console.error(error);
+    for (const error of args.errors) console.error(`module deps: ${error}`);
     return 2;
   }
   const result = analyzeModuleDeps(args.root, args.map);
   if (!result.ok) {
-    for (const error of result.errors) console.error(error);
+    for (const error of result.errors) console.error(`module deps: ${error}`);
     return 1;
   }
-  if (args.details) {
-    process.stdout.write(`${JSON.stringify({ counts: result.counts, details: result.details })}\n`);
-  } else {
-    process.stdout.write(`${JSON.stringify(result.counts)}\n`);
+  const baselinePath = join(args.root, BASELINE_REL);
+  if (args.seed) {
+    if (existsSync(baselinePath)) {
+      console.error(`module deps: --seed refuses to overwrite ${BASELINE_REL}`);
+      return 1;
+    }
+    writeBaseline(baselinePath, result.keys);
   }
+  let baseline;
+  try {
+    baseline = readBaseline(baselinePath);
+  } catch (error) {
+    console.error(`module deps: cannot read ${BASELINE_REL}: ${error.message}`);
+    return 1;
+  }
+  const { added, stale } = compareKeys(result.keys, baseline);
+  if (args.writeBaseline && stale.length > 0) {
+    writeBaseline(baselinePath, shrink(baseline, result.keys));
+    stale.length = 0;
+  }
+  if (args.details) {
+    process.stdout.write(`${JSON.stringify({ counts: result.counts, keys: result.keys })}\n`);
+  }
+  if (added.length > 0 || stale.length > 0) {
+    for (const line of added) console.error(`module deps: new violation ${line}`);
+    for (const line of stale) {
+      console.error(`module deps: stale allowance ${line}; run with --write-baseline to shrink`);
+    }
+    return 1;
+  }
+  if (!args.details) process.stdout.write(`${JSON.stringify(result.counts)}\n`);
   return 0;
 }
 
 function parseArgs(argv) {
-  const args = { ok: true, errors: [], root: REPO_ROOT, map: DEFAULT_MAP, details: false };
+  const args = {
+    ok: true,
+    errors: [],
+    root: REPO_ROOT,
+    map: null,
+    details: false,
+    seed: false,
+    writeBaseline: false,
+  };
   for (let index = 0; index < argv.length; index += 1) {
     const arg = argv[index];
     if (arg === '--root') args.root = resolve(argv[++index] ?? '');
     else if (arg === '--map') args.map = resolve(argv[++index] ?? '');
     else if (arg === '--details') args.details = true;
+    else if (arg === '--seed') args.seed = true;
+    else if (arg === '--write-baseline') args.writeBaseline = true;
     else args.errors.push(`unknown option ${arg}`);
   }
+  args.map ??= join(args.root, MAP_REL);
   if (args.errors.length > 0) args.ok = false;
   return args;
 }
 
+/** Returns hard errors, or the identity keys and their counts. */
 export function analyzeModuleDeps(root, mapPath) {
-  const errors = [];
   let map;
   try {
     map = JSON.parse(readFileSync(mapPath, 'utf8'));
   } catch (error) {
     return { ok: false, errors: [`cannot read module map: ${error.message}`] };
   }
-  validateSchema(map, errors);
-  if (errors.length === 0) validateCitations(root, map, errors);
-  if (errors.length === 0) validateGlobs(root, map, errors);
+  const errors = validateMap(map);
   if (errors.length > 0) return { ok: false, errors };
 
-  const sourceAbsolute = join(root, map.sourceRoot);
-  if (!existsSync(sourceAbsolute) || !statSync(sourceAbsolute).isDirectory()) {
-    return { ok: false, errors: [`sourceRoot does not exist: ${map.sourceRoot}`] };
+  for (const path of map.bridgeFiles ?? []) {
+    if (!existsSync(join(root, path))) errors.push(`bridge file ${path} does not exist`);
   }
-  const files = collectTypeScriptFiles(root, map.sourceRoot);
-  if (files.length === 0) {
-    return { ok: false, errors: [`sourceRoot has no files: ${map.sourceRoot}`] };
+  if (errors.length > 0) return { ok: false, errors };
+  const excludes = map.perimeter.exclude.map((source) => new RegExp(source));
+  const files = [];
+  for (const base of map.perimeter.roots) walk(root, base, files);
+  const perimeter = files.filter((file) => !excludes.some((pattern) => pattern.test(file)));
+  const selectors = compileSelectors(map.modules);
+  const owners = new Map();
+  for (const file of perimeter) {
+    const found = ownerOf(file, selectors);
+    if (found.length === 0) errors.push(`unowned path ${file}`);
+    else if (found.length > 1) errors.push(`path ${file} has owners ${found.join(', ')}`);
+    else owners.set(file, found[0]);
   }
-  const compiled = new Map(
-    map.modules.map((module) => [module.id, module.pathGlobs.map((glob) => compileGlob(glob))])
-  );
-  const assignments = new Map();
-  for (const file of files) {
-    const matches = [];
-    for (const module of map.modules) {
-      if (compiled.get(module.id).some((matcher) => matcher.test(file))) matches.push(module.id);
+  const ports = new Map();
+  for (const module of map.modules) {
+    for (const port of module.ports) {
+      if (!owners.has(port.path)) {
+        errors.push(`port ${port.id} path ${port.path} is not a perimeter path`);
+      } else if (owners.get(port.path) !== module.id) {
+        errors.push(`port ${port.id} path ${port.path} is owned by ${owners.get(port.path)}`);
+      } else {
+        const missing = missingExports(join(root, port.path), port.exports);
+        if (missing.length > 0) {
+          errors.push(`port ${port.id} names missing exports ${missing.join(', ')}`);
+        }
+        const names = ports.get(port.path) ?? new Set();
+        for (const name of port.exports) names.add(name);
+        ports.set(port.path, names);
+      }
     }
-    assignments.set(file, matches);
   }
+  if (errors.length > 0) return { ok: false, errors };
 
-  const publicFiles = new Map(
-    map.modules.map((module) => [
-      module.id,
-      new Set(module.publicEntryPoints.map((entry) => entry.path)),
-    ])
-  );
-  const allowed = new Set(map.allowedDependencies.map((edge) => `${edge.from}->${edge.to}`));
-  const edges = buildImportGraph(root, files);
-  const details = {
-    filesWithoutModule: [],
-    filesInTwoModules: [],
-    forbiddenEdges: [],
-    nonPublicCrossModuleImports: [],
+  const allowed = new Map();
+  for (const edge of map.allowedDependencies) {
+    const key = `${edge.from}->${edge.to}`;
+    allowed.set(key, edge.targets ? new Set(edge.targets) : null);
+  }
+  const permits = (from, to, target) => {
+    if (from === to) return true;
+    if (!allowed.has(`${from}->${to}`)) return false;
+    const only = allowed.get(`${from}->${to}`);
+    return only === null || only.has(target);
   };
 
-  for (const [file, modules] of assignments) {
-    if (modules.length === 0) details.filesWithoutModule.push(file);
-    if (modules.length > 1) details.filesInTwoModules.push({ file, modules });
+  const packages = readPackages(root);
+  const keys = { privateImports: {}, wrongDirection: {}, cycleEdges: {} };
+  const graph = new Map();
+  for (const importer of owners.keys()) {
+    if (!GRAPH.test(importer)) continue;
+    const from = owners.get(importer);
+    for (const binding of importBindings(join(root, importer), importer)) {
+      const resolved = resolveSpecifier(importer, binding.specifier, owners, packages);
+      if (!resolved || resolved.path === importer) continue;
+      const target = resolved.path;
+      if (binding.kind === 'value') {
+        const next = graph.get(importer) ?? new Set();
+        next.add(target);
+        graph.set(importer, next);
+      }
+      const to = owners.get(target);
+      if (from === to) continue;
+      if (importer.startsWith('packages/') && target.startsWith('apps/')) {
+        errors.push(`package ${importer} imports app file ${target}`);
+        continue;
+      }
+      const exported = ports.get(target);
+      const isPublic =
+        resolved.viaPackageExport ||
+        (binding.symbol !== '*' && exported !== undefined && exported.has(binding.symbol));
+      if (!isPublic) bump(keys.privateImports, `${importer}|${target}|${binding.symbol}`);
+      if (!permits(from, to, target)) keys.wrongDirection[`${importer}|${target}`] = 1;
+    }
   }
-
-  for (const edge of edges) {
-    const importerModules = assignments.get(edge.importer) ?? [];
-    const targetModules = assignments.get(edge.target) ?? [];
-    if (importerModules.length === 0 || targetModules.length === 0) continue;
-    if (importerModules.some((module) => targetModules.includes(module))) continue;
-
-    const targetIsPublic = targetModules.some((module) =>
-      publicFiles.get(module)?.has(edge.target)
-    );
-    if (!targetIsPublic) details.nonPublicCrossModuleImports.push(edge);
-
-    const hasAllowedPair = importerModules.some((from) =>
-      targetModules.some((to) => allowed.has(`${from}->${to}`))
-    );
-    if (!hasAllowedPair) details.forbiddenEdges.push(edge);
+  if (errors.length > 0) return { ok: false, errors };
+  for (const component of stronglyConnected(graph)) {
+    const members = new Set(component);
+    for (const importer of component) {
+      for (const target of graph.get(importer) ?? []) {
+        if (members.has(target)) keys.cycleEdges[`${importer}|${target}`] = 1;
+      }
+    }
   }
-
-  const counts = Object.fromEntries(COUNT_KEYS.map((key) => [key, details[key].length]));
-  return { ok: true, errors: [], counts, details };
+  const counts = Object.fromEntries(
+    COUNT_KEYS.map((key) => [key, Object.values(keys[key]).reduce((sum, value) => sum + value, 0)])
+  );
+  return { ok: true, errors: [], counts, keys, owners };
 }
 
-function validateSchema(map, errors) {
-  if (!isPlainObject(map)) {
-    errors.push('module map must be a JSON object');
-    return;
-  }
+function validateMap(map) {
+  const errors = [];
+  if (!isPlainObject(map) || map.version !== 2) return ['module map must be version 2'];
   rejectUnknownKeys(
     map,
-    new Set(['version', 'sourceRoot', 'modules', 'allowedDependencies']),
+    ['version', 'perimeter', 'modules', 'allowedDependencies', 'bridgeFiles'],
     'root',
     errors
   );
-  if (map.version !== 1) errors.push('version must be 1');
-  if (!isRepoRelativePath(map.sourceRoot))
-    errors.push('sourceRoot must be a repository-relative path');
-  if (!Array.isArray(map.modules)) errors.push('modules must be an array');
-  if (!Array.isArray(map.allowedDependencies)) errors.push('allowedDependencies must be an array');
-  if (errors.length > 0) return;
-
-  const ids = map.modules.map((module) => module?.id);
-  if (new Set(ids).size !== ids.length) errors.push('module ids must be unique');
-  for (const id of REQUIRED_MODULE_IDS) {
-    if (!ids.includes(id)) errors.push(`missing module ${id}`);
+  if (
+    map.bridgeFiles !== undefined &&
+    !(Array.isArray(map.bridgeFiles) && map.bridgeFiles.every(isRepoPath))
+  ) {
+    errors.push('bridgeFiles must be repository paths');
   }
-  for (const module of map.modules) validateModule(module, errors);
-
-  const dependencyKeys = new Set();
-  for (const [index, edge] of map.allowedDependencies.entries()) {
-    const label = `allowedDependencies[${index}]`;
-    if (!isPlainObject(edge)) {
-      errors.push(`${label} must be an object`);
-      continue;
-    }
-    rejectUnknownKeys(edge, new Set(['from', 'to']), label, errors);
-    if (!ids.includes(edge.from)) errors.push(`${label}.from must name a declared module`);
-    if (!ids.includes(edge.to)) errors.push(`${label}.to must name a declared module`);
-    if (edge.from === edge.to) errors.push(`${label} must not be a self dependency`);
-    const key = `${edge.from}->${edge.to}`;
-    if (dependencyKeys.has(key)) errors.push(`${label} duplicates ${key}`);
-    dependencyKeys.add(key);
+  const perimeter = map.perimeter;
+  if (
+    !isPlainObject(perimeter) ||
+    !Array.isArray(perimeter.roots) ||
+    !perimeter.roots.every(isRepoPath) ||
+    !Array.isArray(perimeter.exclude) ||
+    !perimeter.exclude.every((value) => typeof value === 'string')
+  ) {
+    errors.push('perimeter needs roots (repository paths) and exclude (regular expressions)');
   }
-}
-
-function validateModule(module, errors) {
-  const label = `module ${module?.id ?? '<missing id>'}`;
-  if (!isPlainObject(module)) {
-    errors.push(`${label} must be an object`);
-    return;
+  if (!Array.isArray(map.modules) || map.modules.length === 0) {
+    errors.push('modules must be a non-empty array');
+    return errors;
   }
-  rejectUnknownKeys(
-    module,
-    new Set(['id', 'name', 'purpose', 'pathGlobs', 'ownedObjects', 'publicEntryPoints']),
-    label,
-    errors
-  );
-  if (!/^(?:M[1-9]|N[1-9][0-9]*)$/.test(module.id)) errors.push(`${label}.id is unknown`);
-  if (!isNonEmptyString(module.name)) errors.push(`${label}.name must be non-empty`);
-  if ('purpose' in module && !isNonEmptyString(module.purpose))
-    errors.push(`${label}.purpose must be non-empty when present`);
-  if (!Array.isArray(module.pathGlobs) || module.pathGlobs.length === 0) {
-    errors.push(`${label}.pathGlobs must be a non-empty array`);
-  } else {
-    const seen = new Set();
-    for (const [index, glob] of module.pathGlobs.entries()) {
-      if (!isRepoRelativePath(glob) || glob.includes('\\')) {
-        errors.push(`${label}.pathGlobs[${index}] must be a repository-relative POSIX glob`);
-      } else if (/[{}[\]]/.test(glob)) {
-        errors.push(
-          `${label}.pathGlobs[${index}] uses unsupported brace or character-class syntax`
-        );
-      }
-      if (seen.has(glob)) errors.push(`${label}.pathGlobs[${index}] is duplicated`);
-      seen.add(glob);
-    }
-  }
-  if (!Array.isArray(module.ownedObjects)) {
-    errors.push(`${label}.ownedObjects must be an array`);
-  } else {
-    const seen = new Set();
-    for (const [index, object] of module.ownedObjects.entries()) {
-      if (!isNonEmptyString(object))
-        errors.push(`${label}.ownedObjects[${index}] must be non-empty`);
-      if (seen.has(object)) errors.push(`${label}.ownedObjects[${index}] is duplicated`);
-      seen.add(object);
-    }
-  }
-  if (!Array.isArray(module.publicEntryPoints) || module.publicEntryPoints.length === 0) {
-    errors.push(`${label}.publicEntryPoints must be a non-empty array`);
-    return;
-  }
-  const entryKeys = new Set();
-  for (const [index, entry] of module.publicEntryPoints.entries()) {
-    const entryLabel = `${label}.publicEntryPoints[${index}]`;
-    if (!isPlainObject(entry)) {
-      errors.push(`${entryLabel} must be an object`);
-      continue;
-    }
-    rejectUnknownKeys(entry, new Set(['name', 'kind', 'path', 'line']), entryLabel, errors);
-    if (!isNonEmptyString(entry.name)) errors.push(`${entryLabel}.name must be non-empty`);
-    if (!['function', 'class'].includes(entry.kind))
-      errors.push(`${entryLabel}.kind must be function or class`);
-    if (!isRepoRelativePath(entry.path))
-      errors.push(`${entryLabel}.path must be a repository-relative path`);
-    if (!Number.isSafeInteger(entry.line) || entry.line < 1)
-      errors.push(`${entryLabel}.line must be a positive integer`);
-    const key = `${entry.name}@${entry.path}`;
-    if (entryKeys.has(key)) errors.push(`${entryLabel} duplicates ${key}`);
-    entryKeys.add(key);
-  }
-}
-
-function validateCitations(root, map, errors) {
+  const ids = new Set();
+  const portIds = new Set();
   for (const module of map.modules) {
-    for (const entry of module.publicEntryPoints) {
-      const absolute = join(root, entry.path);
-      if (!existsSync(absolute) || !statSync(absolute).isFile()) {
-        errors.push(`${module.id} ${entry.name}: cited path does not exist: ${entry.path}`);
+    rejectUnknownKeys(module, ['id', 'responsibility', 'pathGlobs', 'ports'], 'module', errors);
+    if (typeof module.id !== 'string' || module.id.length === 0 || ids.has(module.id)) {
+      errors.push(`module id ${module.id} must be unique and non-empty`);
+    }
+    ids.add(module.id);
+    if (!Array.isArray(module.pathGlobs) || !module.pathGlobs.every(isRepoPath)) {
+      errors.push(`module ${module.id} pathGlobs must be repository paths or globs`);
+    }
+    if (!Array.isArray(module.ports)) {
+      errors.push(`module ${module.id} ports must be an array`);
+      continue;
+    }
+    for (const port of module.ports) {
+      rejectUnknownKeys(port, ['id', 'path', 'exports'], `port of ${module.id}`, errors);
+      if (!/^P\d\d$/.test(port.id ?? '') || portIds.has(port.id)) {
+        errors.push(`port id ${port.id} must be unique Pnn`);
+      }
+      portIds.add(port.id);
+      if (!isRepoPath(port.path) || !Array.isArray(port.exports) || port.exports.length === 0) {
+        errors.push(`port ${port.id} needs a path and named exports`);
+      }
+    }
+  }
+  if (!Array.isArray(map.allowedDependencies)) {
+    errors.push('allowedDependencies must be an array');
+    return errors;
+  }
+  for (const edge of map.allowedDependencies) {
+    rejectUnknownKeys(edge, ['from', 'to', 'targets'], 'allowed dependency', errors);
+    if (!ids.has(edge.from) || !ids.has(edge.to) || edge.from === edge.to) {
+      errors.push(`allowed dependency ${edge.from}->${edge.to} must join two known modules`);
+    }
+    if (
+      edge.targets !== undefined &&
+      !(Array.isArray(edge.targets) && edge.targets.every(isRepoPath))
+    ) {
+      errors.push(`allowed dependency ${edge.from}->${edge.to} targets must be paths`);
+    }
+  }
+  return errors;
+}
+
+/** An exact path beats a glob; among globs the longest static prefix wins. */
+function compileSelectors(modules) {
+  const exact = new Map();
+  const globs = [];
+  for (const module of modules) {
+    for (const selector of module.pathGlobs) {
+      if (/[*?]/.test(selector)) {
+        globs.push({
+          owner: module.id,
+          prefix: staticPrefix(selector).length,
+          test: compileGlob(selector),
+        });
+      } else {
+        const owners = exact.get(selector) ?? [];
+        owners.push(module.id);
+        exact.set(selector, owners);
+      }
+    }
+  }
+  return { exact, globs };
+}
+
+function ownerOf(file, { exact, globs }) {
+  if (exact.has(file)) return [...new Set(exact.get(file))].sort();
+  let best = -1;
+  let found = new Set();
+  for (const glob of globs) {
+    if (!glob.test.test(file)) continue;
+    if (glob.prefix > best) {
+      best = glob.prefix;
+      found = new Set([glob.owner]);
+    } else if (glob.prefix === best) found.add(glob.owner);
+  }
+  return [...found].sort();
+}
+
+function importBindings(absolute, rel) {
+  const text = readFileSync(absolute, 'utf8');
+  const source = ts.createSourceFile(rel, text, ts.ScriptTarget.Latest, false);
+  const out = [];
+  const add = (specifier, symbol, typeOnly) =>
+    out.push({ specifier, symbol, kind: typeOnly ? 'type' : 'value' });
+  for (const statement of source.statements) {
+    if (ts.isImportDeclaration(statement) && ts.isStringLiteral(statement.moduleSpecifier)) {
+      const specifier = statement.moduleSpecifier.text;
+      const clause = statement.importClause;
+      if (!clause) {
+        add(specifier, '*', false);
         continue;
       }
-      const lineCount = readFileSync(absolute, 'utf8').split('\n').length;
-      if (entry.line > lineCount) {
-        errors.push(`${module.id} ${entry.name}: line ${entry.line} is outside ${entry.path}`);
-      }
-    }
-  }
-}
-
-function validateGlobs(root, map, errors) {
-  for (const module of map.modules) {
-    for (const glob of module.pathGlobs) {
-      if (!globHasMatch(root, glob)) errors.push(`${module.id}: glob matches no file: ${glob}`);
-    }
-  }
-}
-
-function collectTypeScriptFiles(root, sourceRoot) {
-  const absolute = join(root, sourceRoot);
-  const files = [];
-  walkFiles(absolute, root, files);
-  return files
-    .filter((file) => file.startsWith(`${sourceRoot}/`) && isTypeScriptGraphFile(file))
-    .sort();
-}
-
-function buildImportGraph(root, files) {
-  const fileSet = new Set(files);
-  const edges = new Map();
-  for (const file of files) {
-    const text = readFileSync(join(root, file), 'utf8');
-    for (const specifier of staticSpecifiers(text)) {
-      const target = resolveTypeScriptSpecifier(file, specifier, fileSet);
-      if (!target || target === file) continue;
-      const key = `${file}\0${target}`;
-      if (!edges.has(key)) edges.set(key, { importer: file, target });
-    }
-  }
-  return [...edges.values()].sort((left, right) =>
-    `${left.importer}\0${left.target}`.localeCompare(`${right.importer}\0${right.target}`)
-  );
-}
-
-function staticSpecifiers(text) {
-  const tokens = lexTokens(text);
-  const specifiers = [];
-  for (let index = 0; index < tokens.length; index += 1) {
-    const token = tokens[index];
-    if (token.type !== 'name') continue;
-    if (token.value === 'import') {
-      const next = tokens[index + 1];
-      if (!next || next.value === '(' || next.value === '.') continue;
-      for (let cursor = index + 1; cursor < Math.min(tokens.length, index + 300); cursor += 1) {
-        const item = tokens[cursor];
-        if (item.value === ';') break;
-        if (item.type === 'string') {
-          specifiers.push(item.value);
-          break;
+      if (clause.name) add(specifier, 'default', clause.isTypeOnly);
+      const bindings = clause.namedBindings;
+      if (bindings && ts.isNamespaceImport(bindings)) add(specifier, '*', clause.isTypeOnly);
+      else if (bindings) {
+        for (const element of bindings.elements) {
+          add(
+            specifier,
+            (element.propertyName ?? element.name).text,
+            clause.isTypeOnly || element.isTypeOnly
+          );
         }
       }
-      continue;
-    }
-    if (token.value === 'export') {
-      for (let cursor = index + 1; cursor < Math.min(tokens.length, index + 300); cursor += 1) {
-        const item = tokens[cursor];
-        if (item.value === ';') break;
-        if (
-          item.type === 'name' &&
-          item.value === 'from' &&
-          tokens[cursor + 1]?.type === 'string'
-        ) {
-          specifiers.push(tokens[cursor + 1].value);
-          break;
+    } else if (
+      ts.isExportDeclaration(statement) &&
+      statement.moduleSpecifier &&
+      ts.isStringLiteral(statement.moduleSpecifier)
+    ) {
+      const specifier = statement.moduleSpecifier.text;
+      const clause = statement.exportClause;
+      if (clause && ts.isNamedExports(clause)) {
+        for (const element of clause.elements) {
+          add(
+            specifier,
+            (element.propertyName ?? element.name).text,
+            statement.isTypeOnly || element.isTypeOnly
+          );
         }
+      } else add(specifier, '*', statement.isTypeOnly);
+    } else if (
+      ts.isImportEqualsDeclaration(statement) &&
+      ts.isExternalModuleReference(statement.moduleReference) &&
+      ts.isStringLiteral(statement.moduleReference.expression)
+    ) {
+      add(statement.moduleReference.expression.text, '*', statement.isTypeOnly);
+    }
+  }
+  const visit = (node) => {
+    if (
+      ts.isCallExpression(node) &&
+      (node.expression.kind === ts.SyntaxKind.ImportKeyword ||
+        (ts.isIdentifier(node.expression) && node.expression.text === 'require')) &&
+      node.arguments[0] &&
+      ts.isStringLiteralLike(node.arguments[0])
+    ) {
+      add(node.arguments[0].text, '*', false);
+    } else if (
+      ts.isImportTypeNode(node) &&
+      ts.isLiteralTypeNode(node.argument) &&
+      ts.isStringLiteral(node.argument.literal)
+    ) {
+      const qualifier = node.qualifier;
+      const first = qualifier && (ts.isIdentifier(qualifier) ? qualifier : leftmost(qualifier));
+      add(node.argument.literal.text, first ? first.text : '*', true);
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(source);
+  return out;
+}
+
+function leftmost(name) {
+  let current = name;
+  while (ts.isQualifiedName(current)) current = current.left;
+  return current;
+}
+
+function missingExports(absolute, names) {
+  const text = readFileSync(absolute, 'utf8');
+  if (absolute.endsWith('.rs')) {
+    return names.filter(
+      (name) =>
+        !new RegExp(
+          `\\bpub(?:\\([^)]*\\))?\\s+(?:async\\s+)?(?:fn|trait|struct|enum|type)\\s+${name}\\b`
+        ).test(text)
+    );
+  }
+  const source = ts.createSourceFile(absolute, text, ts.ScriptTarget.Latest, false);
+  const exported = new Set();
+  for (const statement of source.statements) {
+    const modifiers = ts.canHaveModifiers(statement) ? ts.getModifiers(statement) : undefined;
+    const isExported = modifiers?.some((modifier) => modifier.kind === ts.SyntaxKind.ExportKeyword);
+    if (
+      ts.isExportDeclaration(statement) &&
+      statement.exportClause &&
+      ts.isNamedExports(statement.exportClause)
+    ) {
+      for (const element of statement.exportClause.elements) exported.add(element.name.text);
+    }
+    if (!isExported) continue;
+    if (ts.isVariableStatement(statement)) {
+      for (const declaration of statement.declarationList.declarations) {
+        if (ts.isIdentifier(declaration.name)) exported.add(declaration.name.text);
+      }
+    } else if (statement.name && ts.isIdentifier(statement.name)) exported.add(statement.name.text);
+  }
+  return names.filter((name) => !exported.has(name));
+}
+
+function readPackages(root) {
+  const packages = new Map();
+  for (const group of ['packages', 'apps']) {
+    const base = join(root, group);
+    if (!existsSync(base)) continue;
+    for (const name of readdirSync(base)) {
+      const manifest = join(base, name, 'package.json');
+      if (!existsSync(manifest)) continue;
+      try {
+        const value = JSON.parse(readFileSync(manifest, 'utf8'));
+        if (typeof value.name === 'string') {
+          packages.set(value.name, { home: `${group}/${name}`, exports: value.exports ?? null });
+        }
+      } catch {
+        // An unreadable manifest leaves its package unresolved; owner errors still apply.
       }
     }
   }
-  return specifiers;
+  return packages;
 }
 
-function lexTokens(text) {
-  const tokens = [];
-  let index = 0;
-  while (index < text.length) {
-    const char = text[index];
-    if (/\s/.test(char)) {
-      index += 1;
-      continue;
-    }
-    if (char === '/' && text[index + 1] === '/') {
-      index = skipLineComment(text, index + 2);
-      continue;
-    }
-    if (char === '/' && text[index + 1] === '*') {
-      index = skipBlockComment(text, index + 2);
-      continue;
-    }
-    if (char === "'" || char === '"') {
-      const end = skipQuoted(text, index, char);
-      tokens.push({ type: 'string', value: text.slice(index + 1, end - 1) });
-      index = end;
-      continue;
-    }
-    if (char === '`') {
-      index = skipQuoted(text, index, '`');
-      continue;
-    }
-    if (/[$_A-Za-z]/.test(char)) {
-      let end = index + 1;
-      while (end < text.length && /[$_0-9A-Za-z]/.test(text[end])) end += 1;
-      tokens.push({ type: 'name', value: text.slice(index, end) });
-      index = end;
-      continue;
-    }
-    tokens.push({ type: 'punct', value: char });
-    index += 1;
+function resolveSpecifier(importer, specifier, owners, packages) {
+  let candidate = null;
+  let viaPackageExport = false;
+  if (specifier.startsWith('.')) {
+    candidate = posix.normalize(posix.join(posix.dirname(importer), specifier));
+  } else {
+    const parts = specifier.split('/');
+    const name = specifier.startsWith('@') ? parts.slice(0, 2).join('/') : parts[0];
+    const pkg = packages.get(name);
+    if (!pkg) return null;
+    const subpath = `.${specifier.slice(name.length)}`;
+    const target = exportTarget(pkg.exports, subpath);
+    if (target) {
+      candidate = `${pkg.home}/${target.replace(/^\.\//, '').replace(/^dist\//, 'src/')}`;
+      viaPackageExport = true;
+    } else if (subpath !== '.') candidate = `${pkg.home}/${subpath.slice(2)}`;
+    else return null;
   }
-  return tokens;
+  const options = [
+    candidate,
+    candidate.replace(/\.js$/, '.ts'),
+    candidate.replace(/\.js$/, '.tsx'),
+    candidate.replace(/\.mjs$/, '.mts'),
+    candidate.replace(/\.cjs$/, '.cts'),
+    candidate.replace(/\.d\.ts$/, '.ts'),
+    `${candidate}.ts`,
+    `${candidate}.tsx`,
+    `${candidate}/index.ts`,
+  ];
+  const path = options.find((option) => owners.has(option));
+  return path ? { path, viaPackageExport } : null;
 }
 
-function skipLineComment(text, index) {
-  const end = text.indexOf('\n', index);
-  return end === -1 ? text.length : end;
-}
-
-function skipBlockComment(text, index) {
-  const end = text.indexOf('*/', index);
-  return end === -1 ? text.length : end + 2;
-}
-
-function skipQuoted(text, start, quote) {
-  let index = start + 1;
-  while (index < text.length) {
-    if (text[index] === '\\') {
-      index += 2;
-      continue;
+function exportTarget(exports, subpath) {
+  if (exports === null || exports === undefined) return null;
+  if (typeof exports === 'string') return subpath === '.' ? exports : null;
+  const pick = (value) => {
+    if (typeof value === 'string') return value;
+    if (isPlainObject(value)) {
+      for (const key of ['import', 'default', 'types', 'require']) {
+        const found = pick(value[key]);
+        if (found) return found;
+      }
     }
-    if (text[index] === quote) return index + 1;
-    index += 1;
+    return null;
+  };
+  if (!Object.keys(exports).some((key) => key.startsWith('.'))) {
+    return subpath === '.' ? pick(exports) : null;
   }
-  return text.length;
-}
-
-function resolveTypeScriptSpecifier(importer, specifier, fileSet) {
-  if (!specifier.startsWith('./') && !specifier.startsWith('../')) return null;
-  const base = posix.normalize(posix.join(posix.dirname(importer), specifier));
-  const candidates = [base];
-  if (/\.(?:js|mjs|cjs)$/.test(base)) {
-    const withoutJs = base.replace(/\.(?:js|mjs|cjs)$/, '');
-    candidates.push(`${withoutJs}.ts`, `${withoutJs}.tsx`);
-  } else if (!/\.(?:ts|tsx)$/.test(base)) {
-    candidates.push(`${base}.ts`, `${base}.tsx`);
-  }
-  for (const candidate of [...candidates]) {
-    candidates.push(posix.join(candidate, 'index.ts'), posix.join(candidate, 'index.tsx'));
-  }
-  for (const candidate of candidates) {
-    if (fileSet.has(candidate)) return candidate;
+  if (Object.hasOwn(exports, subpath)) return pick(exports[subpath]);
+  for (const [key, value] of Object.entries(exports)) {
+    const star = key.indexOf('*');
+    if (star < 0) continue;
+    const head = key.slice(0, star);
+    const tail = key.slice(star + 1);
+    if (subpath.startsWith(head) && subpath.endsWith(tail) && subpath.length >= key.length - 1) {
+      const middle = subpath.slice(head.length, subpath.length - tail.length);
+      const found = pick(value);
+      if (found) return found.replace('*', middle);
+    }
   }
   return null;
 }
 
+/** Iterative Tarjan; returns components with more than one file. */
+function stronglyConnected(graph) {
+  let counter = 0;
+  const index = new Map();
+  const low = new Map();
+  const stack = [];
+  const onStack = new Set();
+  const components = [];
+  for (const start of graph.keys()) {
+    if (index.has(start)) continue;
+    const work = [[start, [...(graph.get(start) ?? [])], 0]];
+    index.set(start, counter);
+    low.set(start, counter);
+    counter += 1;
+    stack.push(start);
+    onStack.add(start);
+    while (work.length > 0) {
+      const frame = work[work.length - 1];
+      const [node, edges] = frame;
+      if (frame[2] < edges.length) {
+        const next = edges[frame[2]];
+        frame[2] += 1;
+        if (!index.has(next)) {
+          index.set(next, counter);
+          low.set(next, counter);
+          counter += 1;
+          stack.push(next);
+          onStack.add(next);
+          work.push([next, [...(graph.get(next) ?? [])], 0]);
+        } else if (onStack.has(next)) low.set(node, Math.min(low.get(node), index.get(next)));
+        continue;
+      }
+      work.pop();
+      if (work.length > 0) {
+        const parent = work[work.length - 1][0];
+        low.set(parent, Math.min(low.get(parent), low.get(node)));
+      }
+      if (low.get(node) === index.get(node)) {
+        const component = [];
+        let member;
+        do {
+          member = stack.pop();
+          onStack.delete(member);
+          component.push(member);
+        } while (member !== node);
+        if (component.length > 1) components.push(component);
+      }
+    }
+  }
+  return components;
+}
+
+function compareKeys(actual, baseline) {
+  const added = [];
+  const stale = [];
+  for (const category of COUNT_KEYS) {
+    const now = actual[category];
+    const before = baseline[category];
+    for (const [key, count] of Object.entries(now)) {
+      const allowedCount = before[key] ?? 0;
+      if (count > allowedCount) added.push(`${category} ${key} (${count} > ${allowedCount})`);
+    }
+    for (const [key, count] of Object.entries(before)) {
+      if ((now[key] ?? 0) < count) stale.push(`${category} ${key} (${now[key] ?? 0} < ${count})`);
+    }
+  }
+  return { added, stale };
+}
+
+function shrink(baseline, actual) {
+  const next = {};
+  for (const category of COUNT_KEYS) {
+    next[category] = {};
+    for (const [key, count] of Object.entries(baseline[category])) {
+      const kept = Math.min(count, actual[category][key] ?? 0);
+      if (kept > 0) next[category][key] = kept;
+    }
+  }
+  return next;
+}
+
+/** Stored nested by importer and target to keep the file small and diffable. */
+function writeBaseline(path, keys) {
+  const out = { schemaVersion: 1, kind: BASELINE_KIND };
+  for (const category of COUNT_KEYS) {
+    const nested = {};
+    for (const key of Object.keys(keys[category]).sort()) {
+      const parts = key.split('|');
+      const importer = parts[0];
+      const rest = parts.slice(1).join('|');
+      nested[importer] ??= {};
+      nested[importer][rest] = keys[category][key];
+    }
+    out[category] = nested;
+  }
+  mkdirSync(dirname(path), { recursive: true });
+  writeFileSync(path, `${JSON.stringify(out, null, 2)}\n`);
+}
+
+function readBaseline(path) {
+  const value = JSON.parse(readFileSync(path, 'utf8'));
+  if (!isPlainObject(value) || value.schemaVersion !== 1 || value.kind !== BASELINE_KIND) {
+    throw new Error(`expected schemaVersion 1 and kind ${BASELINE_KIND}`);
+  }
+  const flat = {};
+  for (const category of COUNT_KEYS) {
+    flat[category] = {};
+    for (const [importer, rest] of Object.entries(value[category] ?? {})) {
+      for (const [tail, count] of Object.entries(rest)) {
+        if (!Number.isInteger(count) || count < 1)
+          throw new Error(`bad count for ${importer}|${tail}`);
+        flat[category][`${importer}|${tail}`] = count;
+      }
+    }
+  }
+  return flat;
+}
+
+function bump(target, key) {
+  target[key] = (target[key] ?? 0) + 1;
+}
+
+function walk(root, rel, out) {
+  const absolute = join(root, rel);
+  if (!existsSync(absolute)) return;
+  const stat = statSync(absolute);
+  if (stat.isFile()) {
+    out.push(rel);
+    return;
+  }
+  for (const entry of readdirSync(absolute, { withFileTypes: true })) {
+    if (entry.name.startsWith('.') || SKIP_DIRS.has(entry.name)) continue;
+    const child = `${rel}/${entry.name}`;
+    if (entry.isDirectory()) walk(root, child, out);
+    else if (entry.isFile()) out.push(child);
+  }
+}
+
+function staticPrefix(glob) {
+  const star = glob.search(/[*?]/);
+  return star < 0 ? glob : glob.slice(0, star);
+}
+
 function compileGlob(glob) {
   let source = '';
-  let index = 0;
-  while (index < glob.length) {
+  for (let index = 0; index < glob.length; index += 1) {
     const char = glob[index];
-    if (char === '*') {
-      if (glob[index + 1] === '*') {
-        index += 2;
-        if (glob[index] === '/') {
-          source += '(?:.*/)?';
-          index += 1;
-        } else {
-          source += '.*';
-        }
-      } else {
-        source += '[^/]*';
+    if (char === '*' && glob[index + 1] === '*') {
+      index += 1;
+      if (glob[index + 1] === '/') {
         index += 1;
-      }
-    } else if (char === '?') {
-      source += '[^/]';
-      index += 1;
-    } else {
-      source += escapeRegExp(char);
-      index += 1;
-    }
+        source += '(?:.*/)?';
+      } else source += '.*';
+    } else if (char === '*') source += '[^/]*';
+    else if (char === '?') source += '[^/]';
+    else source += char.replace(/[.+^${}()|[\]\\]/g, '\\$&');
   }
   return new RegExp(`^${source}$`);
 }
 
-function globHasMatch(root, glob) {
-  if (!/[*?]/.test(glob)) return existsSync(join(root, glob));
-  const prefix = staticGlobPrefix(glob);
-  const absolute = join(root, prefix);
-  if (!existsSync(absolute)) return false;
-  const files = [];
-  walkFiles(absolute, root, files);
-  const matcher = compileGlob(glob);
-  return files.some((file) => matcher.test(file));
-}
-
-function staticGlobPrefix(glob) {
-  const firstWildcard = glob.search(/[*?]/);
-  if (firstWildcard === -1) return glob;
-  const beforeWildcard = glob.slice(0, firstWildcard);
-  const slash = beforeWildcard.lastIndexOf('/');
-  return slash === -1 ? '' : beforeWildcard.slice(0, slash + 1);
-}
-
-function walkFiles(absolute, root, files) {
-  if (!existsSync(absolute)) return;
-  for (const entry of readdirSync(absolute, { withFileTypes: true })) {
-    if (
-      entry.name === 'node_modules' ||
-      entry.name === '.git' ||
-      entry.name === 'dist' ||
-      entry.name === 'target'
-    )
-      continue;
-    const full = join(absolute, entry.name);
-    if (entry.isDirectory()) {
-      walkFiles(full, root, files);
-    } else if (entry.isFile()) {
-      files.push(relativePosix(root, full));
-    }
-  }
-}
-
-function relativePosix(root, full) {
-  return full.slice(root.length).split(sep).join('/').replace(/^\//, '');
-}
-
-function isTypeScriptGraphFile(file) {
-  const name = posix.basename(file);
-  if (!name.endsWith('.ts') || name.endsWith('.d.ts')) return false;
-  return !name.endsWith('.test.ts') && !name.endsWith('.test-d.ts');
+function isRepoPath(value) {
+  return (
+    typeof value === 'string' &&
+    value.length > 0 &&
+    !value.startsWith('/') &&
+    !value.split('/').some((part) => part === '..' || part === '')
+  );
 }
 
 function isPlainObject(value) {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
-function isNonEmptyString(value) {
-  return typeof value === 'string' && value.length > 0;
-}
-
-function isRepoRelativePath(value) {
-  return (
-    isNonEmptyString(value) &&
-    !value.startsWith('/') &&
-    !value.endsWith('/') &&
-    !value.split('/').includes('..') &&
-    !value.split('/').includes('')
-  );
-}
-
-function rejectUnknownKeys(object, allowed, label, errors) {
-  for (const key of Object.keys(object)) {
-    if (!allowed.has(key)) errors.push(`${label}.${key} is not in the schema`);
+function rejectUnknownKeys(value, allowed, label, errors) {
+  if (!isPlainObject(value)) {
+    errors.push(`${label} must be an object`);
+    return;
+  }
+  for (const key of Object.keys(value)) {
+    if (!allowed.includes(key)) errors.push(`${label} has unknown key ${key}`);
   }
 }
 
-function escapeRegExp(value) {
-  return value.replace(/[|\\{}()[\]^$+*?.]/g, '\\$&');
+if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  process.exitCode = main();
 }
-
-process.exitCode = main();

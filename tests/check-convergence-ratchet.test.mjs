@@ -23,10 +23,9 @@ function smallCounts() {
       holdsWithoutExit: 1,
     },
     'module-deps': {
-      filesWithoutModule: 4,
-      filesInTwoModules: 1,
-      forbiddenEdges: 3,
-      nonPublicCrossModuleImports: 5,
+      privateImports: 5,
+      wrongDirection: 3,
+      cycleEdges: 4,
     },
     'truth-index': {
       duplicates: 2,
@@ -122,11 +121,11 @@ test('passes when every count equals the baseline', (t) => {
 test('fails when a count rises above the baseline', (t) => {
   const baselineCounts = smallCounts();
   const outputCounts = smallCounts();
-  outputCounts['module-deps'].forbiddenEdges += 1;
+  outputCounts['module-deps'].wrongDirection += 1;
   const root = writeFixture(t, { baselineCounts, outputCounts });
   const result = runRatchet(root);
   assert.equal(result.status, 1);
-  assert.match(result.stderr, /forbiddenEdges/u);
+  assert.match(result.stderr, /wrongDirection/u);
   assert.match(result.stderr, /above baseline 3/u);
 });
 

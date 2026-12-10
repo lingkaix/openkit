@@ -3,95 +3,87 @@ status: Accepted
 ---
 # Module Map
 
-This document records the current NanoCore and NanoHost module projection used by the v0.2.1 convergence baseline. It makes present implementation boundaries visible; it does not move ownership, approve present coupling, or create a new runtime mechanism. The machine-readable projection is `docs/core/module-map.json`, and `scripts/check-module-deps.mjs` is its executable check.
+This document describes the 20 owner modules of the NanoCore, NanoHost and shared-package production code. The machine-readable map is `docs/core/module-map.json`, and `scripts/check-module-deps.mjs` is its executable check. The map assigns each production path to one accountable owner and names each owner's public port. It does not move code, change behavior or own any persisted shape.
 
-This document does not own product behavior, object lifecycle, wire contracts, storage formats, or the target design of later convergence slices. Those decisions remain with their existing Core aspects and accepted owners.
+## Perimeter
 
-## Module Inventory
+The perimeter is every file below `apps/nanocore/src`, `apps/nanohost` and `packages`, except tests, test support, fixtures, Markdown documents, conformance and script inputs, and build configuration. The JSON field `perimeter.exclude` holds the exact exclusion patterns. The checker skips `node_modules`, `dist`, `target`, `coverage` and hidden directories. Code and assets both need an owner.
 
-| Module | Present responsibility assigned in this projection | Owned convergence objects |
+## Owners and Ports
+
+| Owner | One responsibility | Public port (ID, path, named exports) |
 | --- | --- | --- |
-| M1 ProtocolAndDbKernel | Shared protocol, canonical encoding, database opening, durable file, identity, and control-store kernel code. | None in the object map. |
-| M2 WorkspaceOwner | Workspace lifecycle, membership, deletion, recovery, synchronization, capture, quarantine, and Workspace persistence. | O01-O08 Workspace objects. |
-| M3 TurnAndSessionOwner | Turn, Thread, AgentSession, pending request, checkpoint, Goal, recurring-work, and server-work coordination. | O09-O15 and O46 Turn, session, and recurring-work objects. |
-| M4 SchedulerAndAttemptOwner | Scheduler queue entries, execution attempts, Worker backend sessions, Worker control, dispatch, and execution grants. | O16-O18 and O20-O22 scheduler, attempt, and Worker objects. |
-| M5 CloseoutCoordinator | Execution journals, command-request evidence, closeout, restart recovery, administrator cleanup, and the data-root lock. | O35-O38 journal, idempotency, lock, and quarantine objects. |
-| M6 SandboxAndVolumeOwner | Sandbox incarnation, Harness, runtime binding, work-slot Volume attachment, drain, release, and purge state. | O24-O29 Sandbox, Harness, binding, and storage objects. |
-| M7 TransportAndVaultOwner | NanoHost transport admission and dispatch, Host Epoch records, Vault references and grants, access tokens, and Harness Login authority. | O23 image settlements; O31-O34 RuntimeTarget and credential objects; O39-O45 Vault and access-token objects. |
-| M8 HostEpochRuntime | The Rust NanoHost epoch coordinator and execution-host runtime. | None in the NanoCore object map. |
-| M9 TableDrivenTestSupport | Test support, stock Host peers, fixtures, and owner-driven test builders. | None. |
-| N1 ApplicationShellAndOperations | Root HTTP application composition, operations, artifacts, retrieval, and remote MCP routes. | None. |
-| N2 AdministrationAndIdentity | Administrator operations, identity, authentication, authorization, and security policy adapters. | None. |
-| N3 AgentAndCatalogServices | Agent setup, catalog, skill, and internal-agent product services. | None. |
-| N4 AppUpdateAndProviderIntegration | Application update, external provider, and local AI integration services. | None. |
-| N5 ChannelAndNotificationIntegration | External channel and notification product integrations. | None. |
-| N6 ConfigurationAndContext | Runtime configuration and conversation context product services. | None. |
-| N7 GenerativeProductSurface | Generative kernel and generative UI product surfaces. | None. |
-| N8 KnowledgeAndRetrieval | Knowledge, memory, source, and retrieval services. | None. |
-| N9 LlmGateway | LLM gateway, provider account, and model routing services. | None. |
-| N10 PolicyAndCapability | Policy administration and capability accounting services. | None. |
-| N11 BootAndDiagnosticsProductShell | Product boot configuration and diagnostic operator surfaces. | None. |
-| N12 SharedProductUtilities | Shared product utilities outside the convergence kernel modules. | None. |
+| Contracts | Runtime-neutral definitions of each owner's public messages, validation and canonical identity rules. | P01 `packages/protocol/src/contracts-port.ts` (`contractsPort`) |
+| Files | Publish and serve authorized content and immutable bytes in its storage scope. | P02 `packages/storage/src/files-port.ts` (`FilesPort`) |
+| Database | Execute an owner's bounded read or transaction on its one admitted SQLite file. | P03 `apps/nanocore/src/storage/control-store-worker-client.ts` (`DatabasePort`) |
+| Identity | Establish the current principal and its identity relationships. | P04 `apps/nanocore/src/auth/identity-port.ts` (`IdentityPort`) |
+| Policy | Decide whether this subject may perform this operation now. | P05 `apps/nanocore/src/auth/policy-port.ts` (`PolicyPort`) |
+| History | Commit and read the ordered record of work and its human decisions. | P06 `apps/nanocore/src/runtime/pending-request-flow.ts` (`HistoryPort`) |
+| Hosts | Establish which compute node and epoch can participate and what it can guarantee. | P07 `apps/nanocore/src/runtime/nanohost-runtime-target.ts` (`HostsPort`) |
+| Execution | Admit a Turn to its exact executor and settle the attempt from matching evidence. | P08 `apps/nanocore/src/runtime/execution-backend.ts` (`ExecutionBackendPort`) |
+| Workspace | Control which Workspace generation accepts work and when it can be replaced or removed. | P09 `apps/nanocore/src/storage/workspace-port.ts` (`WorkspacePort`) |
+| Vault | Keep secret material in protected custody and authorize its exact use. | P10 `apps/nanocore/src/vault/vault-port.ts` (`VaultPort`) |
+| Gateway | Execute an admitted capability at the external boundary and account for its outcome. | P11 `apps/nanocore/src/runtime/worker-mcp-gateway.ts` (`GatewayPort`) |
+| Channels | Bind external conversations to authorized work and deliver authorized notifications. | P12 `apps/nanocore/src/channels/discord-owner.ts` (`ChannelsPort`) |
+| Supply | Resolve a requested agent and its authorized inputs to a reproducible setup. | P13 `apps/nanocore/src/agents/setup-resolver.ts` (`supplyPort`) |
+| Knowledge | Make accepted knowledge retrievable with its provenance and audience. | P14 `apps/nanocore/src/knowledge/index.ts` (`KnowledgePort`) |
+| Light Apps | Give agents and generated interfaces the same governed access to an app's declared data. | P15 `apps/nanocore/src/generative-kernel/commands.ts` (`lightAppsPort`) |
+| Environment provider | Keep a specified Sandbox incarnation present or absent on NanoHost. | P16 `apps/nanohost/src/environment_provider.rs` (`EnvironmentProvider`) |
+| NanoHost node link | Carry the NanoHost session, assignments and scoped observations to Core. | P17 `apps/nanohost/src/nanocore_session.rs` (`connect_verified_session_transport`) |
+| Harness adapter | Drive one selected native agent runtime under its declared intake and stop capabilities. | P18 `packages/worker-shim/src/adapter-registry.ts` (`WorkerResidentAdapter`, `WORKER_ADAPTERS`) |
+| Worker Shim | Keep the desired Worker inventory and its input and outcomes on one guest. | P19 `packages/worker-shim/src/worker-shim-port.ts` (`WorkerShimPort`) |
+| Entry | Expose the same governed operations to Web, CLI, channels and the single MCP endpoint. | P20 `apps/nanocore/src/operation-invocation.ts` (`EntryPort`) |
 
-The JSON uses the object-map row names exactly rather than the shorter conceptual C1 nouns. N1-N12 are current non-kernel product-area projections derived from the existing top-level source layout; they are not target deep modules.
-M5 supplies Create lookup selection, receipt consumption and retirement proof through its existing journal and recovery owners. M4 owns attempt and backend-session facts. M6 owns the exact Volume generation and storage transition. M7 carries the lookup and pins the store on the RuntimeTarget. M8 owns receipt file admission, settlement and retirement. M9 exercises the fixed Create carriage with an in-memory Host peer.
+A port is a named export, not a file. A cross-owner import is public only when it names a port export, or when it enters a package through an entry in that package's `package.json` `exports`. Every other cross-owner import is private, including namespace, default, side-effect and dynamic imports of a non-entry file. P16 and P17 are Rust items; the TypeScript import rules do not apply to them.
 
-M6 selects a fresh or admitted Sandbox incarnation before effects. M4 persists that selection in the existing backend session. M5 correlates the original Create. M7 verifies incarnation and Epoch scope at carriage, and M8 holds the original reservation and stamps the provider labels. For a historical stop, M5 selects the admitted original occurrence, M7 checks the currently authenticated observer and the applied original fence, and M8 supplies the scoped physical observation. The covering release stays with the existing logical owners.
+## Path Selectors
 
-## Public Entry Points
-
-The JSON projection lists each entry-point name, kind, path, and line. The checker validates that each cited file exists and that each cited line is inside that file. A file containing one listed public entry point is treated as a public entry-point file for dependency counting.
+Each owner lists `pathGlobs`. An exact path beats a glob. Among matching globs, the glob with the longest fixed prefix wins. A path with no owner, or with two owners at the same precedence, is an error. A directory glob covers a directory whose files all have one owner; a new file there gets that owner. A new file in a mixed directory has no owner until a change adds its exact path.
 
 ## Allowed Dependency Directions
 
-The JSON field `allowedDependencies` uses `from` for the importing module and `to` for the imported module. A module may always use itself. The current TypeScript allowance is:
+The JSON field `allowedDependencies` uses `from` for the importing owner and `to` for the imported owner. An owner may always use itself and Contracts. Contracts imports no other owner.
 
-- M2, M3, M6, and M7 may import M1.
-- M7 may import M3 for the Thread Login projection.
-- M4 may import M1, M2, M3, M6, and M7.
-- M5 may import M1, M2, M3, M4, M6, and M7.
-- M9 may import M1 through M8 and N1 through N12 because it is test-only support.
-- N1 through N12 may import M1 through M8.
-- N1, the root application and operation-composition shell, may import N2 through N12.
+- Files may import Policy, Database.
+- Database may import no other owner.
+- Identity may import Database.
+- Policy may import Identity, Database.
+- History may import Policy, Files, Database.
+- Hosts may import Identity, Database.
+- Execution may import Hosts, History, Policy, Database.
+- Workspace may import Policy, Execution, Database, Files.
+- Vault may import Policy, Database.
+- Gateway may import Policy, History, Vault, Database.
+- Channels may import Policy, Gateway, Database.
+- Supply may import Policy, Gateway, Files, Database.
+- Knowledge may import Policy, Files, Database.
+- Light Apps may import Policy, Files, Database.
+- Environment provider may import no other owner.
+- NanoHost node link may import Environment provider.
+- Harness adapter may import no other owner.
+- Worker Shim may import Harness adapter.
+- Entry may import History, Identity, Policy, Workspace, Supply, Knowledge, Light Apps, Execution, Hosts, Gateway, Vault, Channels.
 
-No kernel module may import a non-kernel N module. Such edges are current implementation facts when present and are counted as `forbiddenEdges`. No peer dependency is allowed between M2, M3, M6, and M7 except the named M7 to M3 projection. No non-root product-area peer dependency is allowed between N2 and N12. M8 is outside the TypeScript import graph because NanoCore reaches it through the NanoHost transport rather than a TypeScript import.
+Database may also import the Files byte primitive `packages/storage/src/bytes.ts`, through the `targets` field of that entry. Type-only imports follow the same directions as value imports.
 
 ## Check Semantics
 
-The checker scans reusable `.ts` modules below `apps/nanocore/src`. It excludes declaration files and test entrypoint files whose names end in `.test.ts` or `.test-d.ts`; those test entrypoints are leaves rather than reusable modules. Test-support and fixture modules remain in the graph and can belong to M9. It reads static `import` and `export ... from` specifiers only, resolves relative specifiers including the TypeScript use of `.js` specifiers for `.ts` files, and ignores package, runtime, dynamic-import, and unresolved specifiers.
+The checker parses each TypeScript or JavaScript perimeter file with the TypeScript parser. It reads import and re-export declarations, `import(...)`, `require(...)` and `import("...")` type references. It resolves relative specifiers and `@openkit/*` package specifiers through each package's `exports`; a subpath that no entry exports resolves to the file itself and is private.
 
-The checker prints `filesWithoutModule`, `filesInTwoModules`, `forbiddenEdges`, and `nonPublicCrossModuleImports` as JSON. An edge is definite only when the importer module set and target module set are disjoint. When a file belongs to several modules, an edge can have an internal explanation that the checker cannot disprove; the checker therefore keeps the edge counts as lower bounds and exposes the ambiguity through `filesInTwoModules`.
+These conditions are hard errors: an unowned or doubly owned path, a port whose path is outside its owner or whose named export does not exist, and an import from a package into an app.
 
-## Current Multi-Module Files
+These conditions are identity keys:
 
-The current projection intentionally retains these overlaps because the inspected implementation shows cross-owner responsibility or because a product-area projection overlaps a kernel owner:
+- `privateImports`: importer, target and imported symbol (`*` for a namespace, side-effect or dynamic import), counted per import.
+- `wrongDirection`: importer and target, for a cross-owner edge whose owner pair is not allowed.
+- `cycleEdges`: importer and target, for a value import inside a strongly connected component of the value-import graph.
 
-| File | Modules |
-| --- | --- |
-| `apps/nanocore/src/auth/access-token-lifecycle-codecs.ts` | M7, N2 |
-| `apps/nanocore/src/auth/access-token-lifecycle-native.ts` | M7, N2 |
-| `apps/nanocore/src/auth/access-token-store.ts` | M7, N2 |
-| `apps/nanocore/src/auth/access-token-verification.ts` | M7, N2 |
-| `apps/nanocore/src/auth/access-token.ts` | M7, N2 |
-| `apps/nanocore/src/auth/nanohost-transport-admission.ts` | M7, N2 |
-| `apps/nanocore/src/auth/nanohost-transport-codecs.ts` | M7, N2 |
-| `apps/nanocore/src/auth/nanohost-transport-lifecycle.ts` | M7, N2 |
-| `apps/nanocore/src/auth/nanohost-transport-native.ts` | M7, N2 |
-| `apps/nanocore/src/auth/nanohost-transport-session.ts` | M7, N2 |
-| `apps/nanocore/src/auth/nanohost-transport-sink.ts` | M7, N2 |
-| `apps/nanocore/src/auth/nanohost-transport-token-store.ts` | M7, N2 |
-| `apps/nanocore/src/auth/nanohost-transport-token.ts` | M7, N2 |
-| `apps/nanocore/src/lib/store.ts` | M2, M3, N12 |
-| `apps/nanocore/src/policy/test-support/e10-agent-fixture.ts` | M9, N10 |
-| `apps/nanocore/src/runtime/cancelled-admission-checkpoint-cleanup.ts` | M3, M4, M5 |
-| `apps/nanocore/src/runtime/turn-executor-factory.ts` | M3, M4, M5, M6, M7 |
-| `apps/nanocore/src/runtime/worker-governance-turn-executor.ts` | M3, M4, M6 |
-| `apps/nanocore/src/storage/control-store-recovery.ts` | M2, M3, M5 |
-| `apps/nanocore/src/storage/control-store-worker-client.ts` | M1, M2, M3, M4, M5, M6, M7 |
-| `apps/nanocore/src/storage/control-store-worker.ts` | M1, M2, M3, M4, M5, M6, M7 |
-| `apps/nanocore/src/storage/core-journal-native.ts` | M4, M5, M6 |
-| `apps/nanocore/src/storage/vault-native.ts` | M3, M7 |
+`scripts/module-boundary-baseline.json` holds the existing keys as allowances. A new key or a higher count fails. A missing key or a lower count also fails until the baseline shrinks; `--write-baseline` only removes keys or lowers counts. `--seed` writes a baseline only when none exists. The checker prints the three totals for the convergence ratchet.
+
+## Bridge Files
+
+The JSON field `bridgeFiles` lists files whose code still serves more than one owner. Each has one custodian owner in its selector; the list feeds the multi-module bridge rule of `scripts/check-structure.mjs`, which rejects new units in these files. A Phase R fill that splits such a file removes it from the list. A listed path that no longer exists is an error.
 
 ## Maintenance Boundary
 
-A change that moves code across these boundaries or changes a public entry point updates `docs/core/module-map.json` in the same change. The Markdown projection is a reading aid only; the JSON file is the input consumed by the checker. This map does not authorize new compatibility layers, duplicate writers, or temporary mechanisms.
+A change that adds a production file in a mixed directory, moves code between owners or changes a port updates `docs/core/module-map.json` in the same change. A deletion that removes a violation shrinks the baseline in the same change; it cannot buy an exception elsewhere. Growing the baseline is a loosening and needs an independent review.

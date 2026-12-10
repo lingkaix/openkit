@@ -2137,7 +2137,7 @@
       "kind": "rule",
       "source": "AGENTS.md:82",
       "projection": true,
-      "enforcedBy": "check:scripts/check-convergence-ratchet.mjs (`nonPublicCrossModuleImports`, NanoCore) + to-build:package-import-boundary (packages)",
+      "enforcedBy": "check:scripts/check-module-deps.mjs (`privateImports` ratchet, package-to-app imports)",
       "traces": "D-P8, D-P11"
     },
     {
