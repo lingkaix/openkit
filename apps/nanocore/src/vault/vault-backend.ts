@@ -367,3 +367,5 @@ class LockedVaultBackend implements VaultBackend {
     return new VaultBackendError('vault-locked', this.diagnostic);
   }
 }
+
+export * from './vault-port.js';

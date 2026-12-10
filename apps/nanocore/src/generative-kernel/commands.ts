@@ -1004,3 +1004,5 @@ async function discardRollbackCandidate(
   )
     throw new KernelCommandError('unavailable', 'App rollback candidate cleanup is incomplete.');
 }
+
+export * from './light-apps-port.js';
