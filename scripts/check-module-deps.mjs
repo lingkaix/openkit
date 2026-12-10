@@ -850,34 +850,46 @@ const selectedScope = (left) =>
 
 /**
  * Operations or subkinds acknowledged by a route function before the default dispatch: a call of
- * the route inside the `then` branch of an `if` whose condition has a conjunction
- * `<x>.operation === '<key>'` (and optionally `<y>.kind === '<subkind>'`).
+ * the route inside the `then` branches of enclosing `if` statements whose conditions, taken
+ * together, test `<x>.operation === '<key>'` and optionally `<y>.kind === '<subkind>'`. Each `||`
+ * operand of each condition is one path; the paths of nested conditions combine.
  */
 function routeTargets(source, routes, keys) {
   const routed = new Map();
+  const literalOf = (terms, property, accept = () => true) =>
+    terms
+      .map((term) => comparedLiteral(term, (left) => left.name.text === property))
+      .find((value) => value !== undefined && accept(value));
   const visit = (node) => {
     if (
       ts.isCallExpression(node) &&
       ts.isIdentifier(node.expression) &&
       routes.includes(node.expression.text)
     ) {
+      let paths = [{}];
       for (
         let child = node, current = node.parent;
         current;
         child = current, current = current.parent
       ) {
         if (!ts.isIfStatement(current) || current.thenStatement !== child) continue;
+        const next = [];
         for (const disjunct of chain(current.expression, ts.SyntaxKind.BarBarToken)) {
           const terms = chain(disjunct, ts.SyntaxKind.AmpersandAmpersandToken);
-          const key = terms
-            .map((term) => comparedLiteral(term, (left) => left.name.text === 'operation'))
-            .find((value) => value !== undefined && keys.has(value));
-          if (key === undefined) continue;
-          const subkind = terms
-            .map((term) => comparedLiteral(term, (left) => left.name.text === 'kind'))
-            .find((value) => value !== undefined);
-          routed.set(subkind === undefined ? key : `${key}/${subkind}`, node.expression.text);
+          const key = literalOf(terms, 'operation', (value) => keys.has(value));
+          const subkind = literalOf(terms, 'kind');
+          for (const path of paths) {
+            if (key !== undefined && path.key !== undefined && path.key !== key) continue;
+            if (subkind !== undefined && path.subkind !== undefined && path.subkind !== subkind)
+              continue;
+            next.push({ key: path.key ?? key, subkind: path.subkind ?? subkind });
+          }
         }
+        paths = next;
+      }
+      for (const { key, subkind } of paths) {
+        if (key !== undefined)
+          routed.set(subkind === undefined ? key : `${key}/${subkind}`, node.expression.text);
       }
     }
     ts.forEachChild(node, visit);

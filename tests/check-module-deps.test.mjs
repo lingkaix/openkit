@@ -580,6 +580,25 @@ test('each operation and request subkind declares file families that its guards 
   };
   const good = run(entries);
   assert.equal(good.status, 0, good.stderr);
+  const nested = (text) =>
+    handlers.replace(
+      "  if (value.operation === 'move' && value.input.kind === 'stage') {\n    maintain(value);\n    return;\n  }\n",
+      text
+    );
+  const runText = (text, declared = entries) => {
+    map.operations.entries = declared;
+    return fixture(t, { map, files: { 'apps/nanocore/src/low/registry.ts': text } }).run('--seed');
+  };
+  const split = nested(
+    "  if (value.operation === 'move') {\n    if (value.input.kind === 'stage') {\n      maintain(value);\n      return;\n    }\n  } else if (value.operation === 'close') {\n    maintain(value);\n    return;\n  }\n"
+  );
+  assert.notEqual(split, handlers);
+  const splitResult = runText(split);
+  assert.equal(splitResult.status, 0, splitResult.stderr);
+  assert.match(
+    runText(split, { read: entries.read, move: entries.move }).stderr,
+    /operation move\/stage is acknowledged by maintain before dispatch; its entry declares flush/
+  );
   const wrongFamily = run({ ...entries, read: { owner: 'Low', files: ['workspace'] } });
   assert.match(
     wrongFamily.stderr,
