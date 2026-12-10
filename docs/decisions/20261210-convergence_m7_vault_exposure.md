@@ -42,6 +42,7 @@ Remove the receipt exposure-end operation and all writes to the exposure-end tim
 - `apps/nanocore/src/runtime/harness-login-selection.ts`: remove the unused direct credential audience loop from warm handoff. Both Native sealing and first carriage use the same finalized credential-free selection; keep current credential authority for other selections and the fresh-storage refusal.
 - `apps/nanocore/README.md`, `apps/nanocore/src/vault/README.md`, and `apps/nanohost/README.md`: document one-shot admission and retention of the current revocation and containment rules.
 - `docs/core/convergence-inventory.json`: `worker_retirement_coverage` cites the S5-V4-D12 retirement cover request test instead of the retired W-F7 exposure-end witness.
+- `docs/core/convergence-inventory.json`: `worker_backend_sessions` cites `cross-thread-pre-naming-recorded` at its current line after the V-5 disposition edited earlier cases in that file. The test itself is unchanged.
 
 ## Reasoning
 
