@@ -99,6 +99,9 @@ test('every perimeter path needs exactly one owner', (t) => {
 
   const excluded = fixture(t, { files: { 'apps/nanocore/src/loose.test.ts': 'export {};\n' } });
   assert.equal(excluded.run('--seed').status, 0);
+
+  const buildLog = fixture(t, { files: { 'apps/nanocore/src/.turbo/turbo-build.log': 'built\n' } });
+  assert.equal(buildLog.run('--seed').status, 0);
 });
 
 test('an exact path beats a glob and the longest glob prefix wins', (t) => {
@@ -390,7 +393,7 @@ test('a narrowed allowance admits only its importer, target and names through th
   const files = {
     'packages/guest/src/port.ts': 'export const guestPort = 1;\n',
     'packages/guest/src/helper.ts':
-      "import { pkgEntry } from '@openkit/pkg/entry';\nexport const h = pkgEntry + 1;\n",
+      "import { pkgEntry } from '@openkit/pkg/entry';\nexport const h = () => pkgEntry();\n",
   };
   assert.deepEqual(fixture(t, { map, files }).keys().wrongDirection, {});
 
@@ -400,7 +403,7 @@ test('a narrowed allowance admits only its importer, target and names through th
       ...files,
       'packages/pkg/src/entry.ts': 'export const pkgEntry = 1;\nexport const other = 2;\n',
       'packages/guest/src/helper.ts':
-        "import { pkgEntry, other } from '@openkit/pkg/entry';\nexport const h = pkgEntry + other;\n",
+        "import { pkgEntry, other } from '@openkit/pkg/entry';\nexport const h = () => pkgEntry() + other;\n",
       'packages/guest/src/second.ts':
         "import { pkgEntry } from '@openkit/pkg/entry';\nexport const s = pkgEntry;\n",
       'packages/guest/src/deep.ts':
@@ -436,6 +439,11 @@ test('a narrowed allowance admits only its importer, target and names through th
   );
 });
 
+/** Writer, maintenance route and entry point shared by the registry fixtures. */
+const commitTail =
+  'const writer = { write: (body) => body() };\nfunction maintain(op) { return op; }\nexport function run(op) { return flush(op); }\n';
+const commit = `function flush(op) { return writer.write(() => apply(op)); }\n${commitTail}`;
+
 test('each operation registry key has one deciding owner and the registry has one dispatch site', (t) => {
   const map = baseMap();
   map.operations = {
@@ -443,6 +451,8 @@ test('each operation registry key has one deciding owner and the registry has on
       path: 'apps/nanocore/src/low/registry.ts',
       name: 'handlers',
       acknowledgement: 'flush',
+      transaction: 'write',
+      routes: ['maintain'],
     },
     families: ['core', 'workspace'],
     entries: {
@@ -451,7 +461,7 @@ test('each operation registry key has one deciding owner and the registry has on
     },
   };
   const registry = (keys, dispatch, tail = '') =>
-    `const handlers = {\n${keys}\n};\nfunction apply(op) {\n${dispatch}\n}\nfunction flush(op) { return apply(op); }\nexport function run(op) { return flush(op); }\n${tail}`;
+    `const handlers = {\n${keys}\n};\nfunction apply(op) {\n${dispatch}\n}\n${commit}${tail}`;
   const keys = "  read() { return 1; },\n  'write-item': () => 2,";
   const good = fixture(t, {
     map,
@@ -495,48 +505,66 @@ test('the operation registry stays private and dispatches once inside the acknow
       path: 'apps/nanocore/src/low/registry.ts',
       name: 'handlers',
       acknowledgement: 'flush',
+      transaction: 'write',
+      routes: ['maintain'],
     },
     families: ['core', 'workspace'],
     entries: { read: { owner: 'Low', files: ['core'] }, write: { owner: 'Low', files: ['core'] } },
   };
   const keys = '  read() { return 1; },\n  write() { return 2; },';
+  const flush = 'function flush(op) { return writer.write(() => apply(op)); }';
   const run = (text) =>
     fixture(t, { map, files: { 'apps/nanocore/src/low/registry.ts': text } }).run('--seed');
   const exported = run(
-    `export const handlers = {\n${keys}\n};\nfunction apply(op) { return handlers[op](); }\nfunction flush(op) { return apply(op); }\nexport function run(op) { return flush(op); }\n`
+    `export const handlers = {\n${keys}\n};\nfunction apply(op) { return handlers[op](); }\n${flush}\n${commitTail}`
   );
   assert.match(exported.stderr, /operation registry handlers is exported/);
   const listed = run(
-    `const handlers = {\n${keys}\n};\nfunction apply(op) { return handlers[op](); }\nfunction flush(op) { return apply(op); }\nexport { handlers as table };\n`
+    `const handlers = {\n${keys}\n};\nfunction apply(op) { return handlers[op](); }\n${flush}\n${commitTail}export { handlers as table };\n`
   );
   assert.match(listed.stderr, /operation registry handlers is exported/);
   const second = run(
-    `const handlers = {\n${keys}\n};\nfunction apply(op) { return handlers[op](); }\nfunction flush(op) { return apply(op); }\nexport function direct(op) { return apply(op); }\n`
+    `const handlers = {\n${keys}\n};\nfunction apply(op) { return handlers[op](); }\n${flush}\n${commitTail}export function direct(op) { return apply(op); }\n`
   );
   assert.match(second.stderr, /operation dispatch apply must have one call, inside flush; found 2/);
   const outside = run(
-    `const handlers = {\n${keys}\n};\nfunction apply(op) { return handlers[op](); }\nexport function quick(op) { return apply(op); }\n`
+    `const handlers = {\n${keys}\n};\nfunction apply(op) { return handlers[op](); }\n${commitTail}export function quick(op) { return apply(op); }\n`
   );
   assert.match(
     outside.stderr,
     /operation dispatch apply must have one call, inside flush; found 1 in quick/
   );
   const leaked = run(
-    `const handlers = {\n${keys}\n};\nexport function apply(op) { return handlers[op](); }\nfunction flush(op) { return apply(op); }\n`
+    `const handlers = {\n${keys}\n};\nexport function apply(op) { return handlers[op](); }\n${flush}\n${commitTail}`
   );
   assert.match(leaked.stderr, /operation dispatch must sit in a private named function/);
+  const early = run(
+    `const handlers = {\n${keys}\n};\nfunction apply(op) { return handlers[op](); }\nfunction flush(op) { const reply = apply(op); return writer.write(() => reply); }\n${commitTail}`
+  );
+  assert.match(
+    early.stderr,
+    /operation dispatch apply must run inside the callback of write\(\.\.\.\) in flush/
+  );
+  assert.equal(
+    run(
+      `const handlers = {\n${keys}\n};\nfunction apply(op) { return handlers[op](); }\n${flush}\n${commitTail}`
+    ).status,
+    0
+  );
 });
 
-test('each operation and request subkind declares its file families and acknowledgement; a single top-level guard must agree', (t) => {
+test('each operation and request subkind declares file families that its guards admit and the route that acknowledges it', (t) => {
   const map = baseMap();
   const handlers =
-    "const handlers = {\n  read(owner) { if (owner.scopeDb?.scope !== 'core') throw new Error(); return 1; },\n  move(owner, request) { if (request.input.kind === 'stage') return 1; if (owner.scopeDb?.scope !== 'workspace') throw new Error(); return 2; },\n};\nfunction apply(op, owner, request) { return handlers[op](owner, request); }\nfunction flush(op, owner, request) { return apply(op, owner, request); }\nexport function run(op, owner, request) { return flush(op, owner, request); }\n";
+    "const handlers = {\n  read(owner) { if (owner.scopeDb?.scope !== 'core') throw new Error(); return 1; },\n  move(owner, request) {\n    if (request.input.kind === 'stage') {\n      if (owner.scopeDb?.scope !== 'user') throw new Error();\n      return 1;\n    }\n    if (owner.scopeDb?.scope !== 'workspace') throw new Error();\n    return 2;\n  },\n};\nfunction apply(op, owner, request) { return handlers[op](owner, request); }\nfunction flush(op, owner, request) { return writer.write(() => apply(op, owner, request)); }\nconst writer = { write: (body) => body() };\nfunction maintain(value) { return value; }\nexport function onMessage(value, owner) {\n  if (value.operation === 'move' && value.input.kind === 'stage') {\n    maintain(value);\n    return;\n  }\n  return flush(value.operation, owner, value);\n}\n";
   const run = (entries, families = ['core', 'workspace', 'user']) => {
     map.operations = {
       registry: {
         path: 'apps/nanocore/src/low/registry.ts',
         name: 'handlers',
         acknowledgement: 'flush',
+        transaction: 'write',
+        routes: ['maintain'],
       },
       families,
       entries,
@@ -545,48 +573,58 @@ test('each operation and request subkind declares its file families and acknowle
       '--seed'
     );
   };
-  const good = run({
+  const entries = {
     read: { owner: 'Low', files: ['core'] },
     move: { owner: 'Low', files: ['workspace'] },
-    'move/stage': { owner: 'High', files: ['user'] },
-  });
+    'move/stage': { owner: 'High', files: ['user'], acknowledgement: 'maintain' },
+  };
+  const good = run(entries);
   assert.equal(good.status, 0, good.stderr);
-  const wrongFamily = run({
-    read: { owner: 'Low', files: ['workspace'] },
-    move: { owner: 'Low', files: ['workspace'] },
-  });
+  const wrongFamily = run({ ...entries, read: { owner: 'Low', files: ['workspace'] } });
   assert.match(
     wrongFamily.stderr,
-    /operation read declares file families workspace; its handler refuses every scope except core/
+    /operation read declares file families workspace; its handler refuses workspace/
+  );
+  const wrongSubkindFamily = run({
+    ...entries,
+    'move/stage': { owner: 'High', files: ['workspace'], acknowledgement: 'maintain' },
+  });
+  assert.match(
+    wrongSubkindFamily.stderr,
+    /operation move\/stage declares file families workspace; its handler refuses workspace/
+  );
+  const lostOverride = run({ read: entries.read, move: entries.move });
+  assert.match(
+    lostOverride.stderr,
+    /operation move\/stage is acknowledged by maintain before dispatch; its entry declares flush/
+  );
+  assert.match(
+    lostOverride.stderr,
+    /operation move\/stage declares file families workspace; its handler refuses workspace/
+  );
+  const wrongAck = run({ ...entries, read: { ...entries.read, acknowledgement: 'maintain' } });
+  assert.match(
+    wrongAck.stderr,
+    /operation read declares acknowledgement maintain; no route in apps\/nanocore\/src\/low\/registry\.ts sends it there/
+  );
+  const unknownAck = run({
+    ...entries,
+    'move/stage': { owner: 'High', files: ['user'], acknowledgement: 'commitElsewhere' },
+  });
+  assert.match(
+    unknownAck.stderr,
+    /operation move\/stage acknowledgement commitElsewhere is not a declared route of apps\/nanocore\/src\/low\/registry\.ts/
   );
   const unknownKind = run({
-    read: { owner: 'Low', files: ['core'] },
-    move: { owner: 'Low', files: ['workspace'] },
+    ...entries,
     'move/commit': { owner: 'Low', files: ['workspace'] },
   });
   assert.match(
     unknownKind.stderr,
     /operation move\/commit subkind commit appears in no perimeter source/
   );
-  const undeclared = run({
-    read: { owner: 'Low', files: ['core'] },
-    move: { owner: 'Low', files: ['archive'] },
-  });
+  const undeclared = run({ ...entries, move: { owner: 'Low', files: ['archive'] } });
   assert.match(undeclared.stderr, /operation move file family archive is not declared/);
-  const acknowledged = run({
-    read: { owner: 'Low', files: ['core'] },
-    move: { owner: 'Low', files: ['workspace'] },
-    'move/stage': { owner: 'High', files: ['user'], acknowledgement: 'apply' },
-  });
-  assert.equal(acknowledged.status, 0, acknowledged.stderr);
-  const unknownAck = run({
-    read: { owner: 'Low', files: ['core'], acknowledgement: 'commitElsewhere' },
-    move: { owner: 'Low', files: ['workspace'] },
-  });
-  assert.match(
-    unknownAck.stderr,
-    /operation read acknowledgement commitElsewhere is not a function in apps\/nanocore\/src\/low\/registry\.ts/
-  );
 });
 
 test('package export patterns resolve to the most specific match, as Node does', (t) => {
@@ -610,7 +648,7 @@ test('package export patterns resolve to the most specific match, as Node does',
   });
 });
 
-test('a restricted name passes only through its exact specifier and is not forwarded', (t) => {
+test('a restricted name resolves through its exact package export, and its importer may only call it', (t) => {
   const map = baseMap();
   map.modules.push({
     id: 'Guest',
@@ -648,36 +686,68 @@ test('a restricted name passes only through its exact specifier and is not forwa
   assert.deepEqual(Object.keys(alias.keys().wrongDirection), [
     'packages/guest/src/helper.ts|packages/pkg/src/entry.ts',
   ]);
-  const reexport = fixture(t, {
-    map,
-    files: {
-      ...files,
-      'packages/guest/src/helper.ts': "export { pkgEntry } from '@openkit/pkg/entry';\n",
-    },
-  });
-  assert.deepEqual(Object.keys(reexport.keys().wrongDirection), [
-    'packages/guest/src/helper.ts|packages/pkg/src/entry.ts',
-  ]);
-  for (const forward of [
-    'export { pkgEntry };',
-    'export { pkgEntry as other };',
-    'export const other = pkgEntry;',
-    'export default pkgEntry;',
-  ]) {
-    const forwarded = fixture(t, {
+  const helper = (text) =>
+    fixture(t, {
       map,
       files: {
         ...files,
-        'packages/guest/src/helper.ts': `import { pkgEntry } from '@openkit/pkg/entry';\n${forward}\n`,
-        'packages/guest/src/other.ts': "export { pkgEntry } from './helper.js';\n",
+        'packages/guest/src/helper.ts': text,
+        'packages/guest/src/other.ts': "export * from './helper.js';\n",
       },
-    });
+    }).run('--seed');
+  assert.equal(
+    helper(
+      "import { pkgEntry } from '@openkit/pkg/entry';\nexport function make() { return pkgEntry(); }\n"
+    ).status,
+    0
+  );
+  for (const form of [
+    "export { pkgEntry } from '@openkit/pkg/entry';",
+    "export * from '@openkit/pkg/entry';",
+    "import * as all from '@openkit/pkg/entry';\nexport const make = () => all.pkgEntry();",
+    "import { pkgEntry } from '@openkit/pkg/entry';\nexport { pkgEntry };",
+    "import { pkgEntry } from '@openkit/pkg/entry';\nexport { pkgEntry as other };",
+    "import { pkgEntry } from '@openkit/pkg/entry';\nexport const other = pkgEntry;",
+    "import { pkgEntry } from '@openkit/pkg/entry';\nexport default pkgEntry;",
+    "import { pkgEntry } from '@openkit/pkg/entry';\nexport const operations = { pkgEntry };",
+    "import { pkgEntry } from '@openkit/pkg/entry';\nexport const operations = { make: pkgEntry };",
+    "import { pkgEntry } from '@openkit/pkg/entry';\nregister(pkgEntry);",
+  ]) {
     assert.match(
-      forwarded.run('--seed').stderr,
-      /restricted name pkgEntry is forwarded by packages\/guest\/src\/helper\.ts/,
-      forward
+      helper(form).stderr,
+      /restricted name pkgEntry escapes packages\/guest\/src\/helper\.ts; only a direct call in that file may use it/,
+      form
     );
   }
+  const call =
+    "import { pkgEntry } from '@openkit/pkg/entry';\nexport const h = () => pkgEntry();\n";
+  const unexported = fixture(t, {
+    map,
+    files: {
+      ...files,
+      'packages/pkg/package.json': JSON.stringify({
+        name: '@openkit/pkg',
+        exports: { '.': './dist/index.js', './alias': './dist/entry.js' },
+      }),
+      'packages/guest/src/helper.ts': call,
+    },
+  });
+  assert.match(
+    unexported.run('--seed').stderr,
+    /restricted specifier @openkit\/pkg\/entry does not resolve through a package export to packages\/pkg\/src\/entry\.ts/
+  );
+  const renamed = fixture(t, {
+    map,
+    files: {
+      ...files,
+      'packages/pkg/src/entry.ts': 'export const pkgOther = 1;\n',
+      'packages/guest/src/helper.ts': call,
+    },
+  });
+  assert.match(
+    renamed.run('--seed').stderr,
+    /restricted target packages\/pkg\/src\/entry\.ts does not export pkgEntry/
+  );
   const unnamed = baseMap();
   unnamed.allowedDependencies[0].symbols = ['lowPort'];
   unnamed.allowedDependencies[0].targets = ['apps/nanocore/src/low/port.ts'];

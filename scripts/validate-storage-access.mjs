@@ -17,6 +17,7 @@ import { dirname, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import ts from 'typescript6';
 import { assignOwners } from './check-module-deps.mjs';
+import { bindingOrigin, bindSource } from './lib/source-bindings.mjs';
 
 const sqliteOwner = 'apps/nanocore/src/storage/control-store-worker.ts';
 /** Database handle factories (M3 K3): only Database-owned files may call them. */
@@ -31,7 +32,7 @@ export function handleFactoryCall(node, origin) {
   const value = origin(node.expression);
   return value?.startsWith('factory:') ? value.slice('factory:'.length) : undefined;
 }
-/** Names the function, method or variable that encloses a call; call-site identity includes it (M3). */
+/** Names the functions, methods, class fields and variables that enclose a call; call-site identity includes it (M3). */
 export function enclosingOperation(node) {
   const names = [];
   const label = (name) =>
@@ -45,6 +46,8 @@ export function enclosingOperation(node) {
       ts.isFunctionDeclaration(current) ||
       ts.isMethodDeclaration(current) ||
       ts.isClassDeclaration(current) ||
+      ts.isClassExpression(current) ||
+      ts.isPropertyDeclaration(current) ||
       ts.isGetAccessorDeclaration(current) ||
       ts.isSetAccessorDeclaration(current)
     ) {
@@ -55,7 +58,11 @@ export function enclosingOperation(node) {
         label(current.name) ??
         (ts.isVariableDeclaration(parent) || ts.isPropertyAssignment(parent)
           ? label(parent.name)
-          : undefined);
+          : ts.isBinaryExpression(parent) &&
+              parent.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
+              ts.isPropertyAccessExpression(parent.left)
+            ? label(parent.left.name)
+            : undefined);
     }
     if (name) names.unshift(name);
   }
@@ -92,12 +99,15 @@ const moduleKind = (name) =>
           : undefined;
 const literal = (node) => node && (ts.isStringLiteralLike(node) ? node.text : undefined);
 
-/** Counts normalized physical-access expressions in one production source. */
-export function storageAccessSites(path, text, { databaseOwned = false } = {}) {
-  const source = ts.createSourceFile(path, text, ts.ScriptTarget.Latest, true);
-  if (source.parseDiagnostics.length) throw new Error(`Cannot parse storage access: ${path}`);
-  const aliases = new Map();
-  const variables = [];
+/** Counts normalized physical-access expressions in one production source. Call-site identity is
+ * owner, file, enclosing operation and call (M3); Database-owned files may call handle factories,
+ * and their query candidates are still inventoried. */
+export function storageAccessSites(
+  path,
+  text,
+  { owner, databaseOwned = owner === 'Database' } = {}
+) {
+  const { source, checker } = bindSource(path, text, 'storage access');
   const sites = {};
   const member = (origin, name) =>
     factoryMember(name) ??
@@ -118,66 +128,12 @@ export function storageAccessSites(path, text, { databaseOwned = false } = {}) {
               : origin === 'module' && name === 'createRequire'
                 ? 'requireFactory'
                 : undefined);
-  const origin = (node) => {
-    if (!node) return undefined;
-    if (
-      ts.isParenthesizedExpression(node) ||
-      ts.isAwaitExpression(node) ||
-      ts.isAsExpression(node) ||
-      ts.isNonNullExpression(node)
-    )
-      return origin(node.expression);
-    if (ts.isIdentifier(node))
-      return (
-        aliases.get(node.text) ?? (node.text === 'require' ? 'require' : factoryMember(node.text))
-      );
-    if (ts.isPropertyAccessExpression(node)) return member(origin(node.expression), node.name.text);
-    if (ts.isElementAccessExpression(node))
-      return member(origin(node.expression), literal(node.argumentExpression));
-    if (ts.isCallExpression(node)) {
-      if (
-        node.expression.kind === ts.SyntaxKind.ImportKeyword ||
-        origin(node.expression) === 'require'
-      )
-        return moduleKind(literal(node.arguments[0]));
-      if (origin(node.expression) === 'requireFactory') return 'require';
-      if (/^fs:open(?:Sync)?$/.test(origin(node.expression) ?? '')) return 'handle';
-    }
-    return undefined;
-  };
-  const bind = (name, value) => {
-    if (ts.isIdentifier(name) && value && !aliases.has(name.text)) {
-      aliases.set(name.text, value);
-      return true;
-    }
-    if (!ts.isObjectBindingPattern(name)) return false;
-    let changed = false;
-    for (const item of name.elements)
-      changed =
-        bind(item.name, member(value, item.propertyName?.text ?? item.name.text)) || changed;
-    return changed;
-  };
-  const gather = (node) => {
-    if (ts.isImportEqualsDeclaration(node) && ts.isExternalModuleReference(node.moduleReference))
-      bind(node.name, moduleKind(literal(node.moduleReference.expression)));
-    if (ts.isImportDeclaration(node) && !node.importClause?.isTypeOnly) {
-      const value = moduleKind(node.moduleSpecifier.text),
-        clause = node.importClause;
-      if (clause?.name) bind(clause.name, value);
-      const named = clause?.namedBindings;
-      if (named && ts.isNamespaceImport(named)) bind(named.name, value);
-      else
-        for (const item of named?.elements ?? [])
-          if (!item.isTypeOnly)
-            bind(item.name, member(value, item.propertyName?.text ?? item.name.text));
-    }
-    if (ts.isVariableDeclaration(node)) variables.push(node);
-    ts.forEachChild(node, gather);
-  };
-  gather(source);
-  while (
-    variables.reduce((changed, node) => bind(node.name, origin(node.initializer)) || changed, false)
-  ) {}
+  const origin = bindingOrigin(checker, {
+    moduleKind,
+    member,
+    global: (name) => (name === 'require' ? 'require' : factoryMember(name)),
+    call: (callee) => (/^fs:open(?:Sync)?$/.test(callee ?? '') ? 'handle' : undefined),
+  });
   const flags = (node) => {
     if (!node) return 0;
     if (ts.isNumericLiteral(node)) return Number(node.text);
@@ -209,7 +165,7 @@ export function storageAccessSites(path, text, { databaseOwned = false } = {}) {
       const value = origin(node.expression);
       const operation = value?.startsWith('fs:') ? value.slice(3) : '';
       const callee = handleFactoryCall(node, origin);
-      const query = databaseOwned ? undefined : queryCandidateCall(node, source);
+      const query = queryCandidateCall(node, source);
       const kind =
         value === 'sqlite' && path !== sqliteOwner
           ? 'sqlite'
@@ -224,10 +180,7 @@ export function storageAccessSites(path, text, { databaseOwned = false } = {}) {
                 : undefined;
       if (kind) {
         const expression = printer.printNode(ts.EmitHint.Expression, node, source).trim();
-        const identity =
-          (callee && !databaseOwned) || query
-            ? `${enclosingOperation(node)}\n${expression}`
-            : expression;
+        const identity = `${owner ?? ''}\n${enclosingOperation(node)}\n${expression}`;
         const hash = createHash('sha256').update(identity).digest('hex');
         const key = `${path}\t${kind}\t${hash}`;
         sites[key] = (sites[key] ?? 0) + 1;
@@ -276,8 +229,8 @@ export function scanStorageAccess(root) {
   if (assigned && !assigned.ok) throw new Error(`Cannot read owner map: ${assigned.errors[0]}`);
   for (const path of productionFiles(root)) {
     const rel = relative(root, path).split('\\').join('/');
-    const databaseOwned = assigned?.owners.get(rel) === 'Database';
-    Object.assign(sites, storageAccessSites(rel, readFileSync(path, 'utf8'), { databaseOwned }));
+    const owner = assigned?.owners.get(rel);
+    Object.assign(sites, storageAccessSites(rel, readFileSync(path, 'utf8'), { owner }));
   }
   return Object.fromEntries(Object.entries(sites).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)));
 }

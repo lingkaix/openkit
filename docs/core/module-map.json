@@ -1348,7 +1348,9 @@
     "registry": {
       "path": "apps/nanocore/src/storage/control-store-worker.ts",
       "name": "transactionHandlers",
-      "acknowledgement": "flush"
+      "acknowledgement": "flush",
+      "transaction": "write",
+      "routes": ["maintainDatabase"]
     },
     "families": [
       "app",

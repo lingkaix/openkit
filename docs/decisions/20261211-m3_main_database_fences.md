@@ -27,7 +27,7 @@ Before Phase R moves database work behind the Database port (P03), how does the 
 
 ## Choice
 
-`scripts/validate-main-sync-apis.mjs` records a `handle:<factory>` site for each Database handle-factory call and a `query:<method>` site for each query candidate in the Main closure, also in Database-owned files, because a handle opened or a query run on Main is synchronous work on Main whichever owner calls it. The factory names, the query-candidate rule, the alias resolution and the operation identity have one home: `handleFactory`, `factoryMember()`, `handleFactoryCall()`, `queryCandidateCall()` and `enclosingOperation()` in `scripts/validate-storage-access.mjs`, so a Main site is found and keyed as a K3 site is. `scripts/validate-storage-access.mjs` records each string or template text that contains `ATTACH DATABASE` as a `sql:attach` site in any production file; there are none today, so any new one fails. The P03 contract test `apps/nanocore/src/storage/database-port.contract.test.ts` proves the post and acknowledgement distinction through the port.
+`scripts/validate-main-sync-apis.mjs` records a `handle:<factory>` site for each Database handle-factory call and a `query:<method>` site for each query candidate in the Main closure, also in Database-owned files, because a handle opened or a query run on Main is synchronous work on Main whichever owner calls it. The factory names, the query-candidate rule and the operation identity have one home: `handleFactory`, `factoryMember()`, `handleFactoryCall()`, `queryCandidateCall()` and `enclosingOperation()` in `scripts/validate-storage-access.mjs`; the lexical alias resolution has one home in `scripts/lib/source-bindings.mjs`. So a Main site is found and keyed as a K3 site is: the key of every Main site of every kind, SQLite constructors included, hashes owner, enclosing operation and call. `scripts/validate-storage-access.mjs` records each string or template text that contains `ATTACH DATABASE` as a `sql:attach` site in any production file; there are none today, so any new one fails. The P03 contract test `apps/nanocore/src/storage/database-port.contract.test.ts` proves the post and acknowledgement distinction through the port.
 
 ## Premises
 
@@ -36,8 +36,8 @@ Before Phase R moves database work behind the Database port (P03), how does the 
 
 ## Effects
 
-- `scripts/validate-main-sync-apis.mjs`: new `handle:<factory>` and `query:<method>` site kinds.
-- `scripts/main-sync-api-allowlist.json`: 200 handle sites in 194 keys and 1,564 query sites in 1,554 keys are seeded; the other 695 keys are unchanged.
+- `scripts/validate-main-sync-apis.mjs`: new `handle:<factory>` and `query:<method>` site kinds; owner and operation in every site key; lexical alias resolution.
+- `scripts/main-sync-api-allowlist.json`: 200 handle sites in 194 keys and 1,564 query sites in 1,554 keys are seeded; the other 895 sites are re-keyed with owner and operation into 848 keys, at unchanged counts per file and kind.
 - `scripts/validate-storage-access.mjs`: exports `handleFactory`, `factoryMember()`, `handleFactoryCall()`, `queryCandidateCall()` and `enclosingOperation()`; new `sql:attach` site kind with no allowance.
 - `apps/nanocore/src/storage/database-port.contract.test.ts`: new P03 contract test by an independent test author.
 
@@ -46,3 +46,5 @@ Before Phase R moves database work behind the Database port (P03), how does the 
 Both censuses already have identity keys and shrink-only allowances, so each fence costs one rule. One home for the factory names keeps the Main fence and the owner fence in step. The Main fence does not exempt the Database owner, unlike K3, because it guards the Main-loop budget, not ownership.
 
 The independent review of the first version rejected the handle-only fence: a query on a connection that Main code received passed, an aliased factory call passed, and a call moved between operations kept its key. The query-candidate kind, the shared alias resolution and the operation identity close these three gaps with regression tests. The census stays static: U1 measures whether Main runs a query at runtime.
+
+The second review found two more gaps with ordinary code: a local alias that shadowed an import resolved to the import, because the alias table was file-global; and a call moved between class fields, or a SQLite constructor moved between functions, kept its key. The binder-based lexical resolution and the uniform owner and operation identity close both classes (see `docs/decisions/20261211-m3_database_handle_ratchet.md`); regression tests fail on the previous version.

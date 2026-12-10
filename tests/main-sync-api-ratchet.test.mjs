@@ -233,3 +233,35 @@ test('the Main census fences a query candidate on a supplied connection', () => 
   ).map((key) => key.split('\t')[1]);
   assert.deepEqual(kinds, ['query:prepare']);
 });
+
+test('a Main factory alias resolves by lexical scope, also when it shadows an import', () => {
+  const shadow = (body) =>
+    `import { open } from 'node:fs';\nimport { openCoreDb } from './storage/db.js';\nexport function inspect(root) { const open = openCoreDb; ${body} }\n`;
+  const sites = mainSyncApiSites('main.ts', shadow('return open(root);'));
+  assert.deepEqual(
+    Object.keys(sites).map((key) => key.split('\t')[1]),
+    ['handle:openCoreDb']
+  );
+  assert.ok(
+    compareSyncApiAllowance(sites, mainSyncApiSites('main.ts', shadow('return null;'))).length > 0
+  );
+});
+
+test('moving a Main site between class fields or named functions changes its identity', () => {
+  const handle = 'return openCoreDb(root);';
+  const fields = (a, b) => `class Work { first = (root) => {${a}}; second = (root) => {${b}}; }\n`;
+  const before = mainSyncApiSites('main.ts', fields(handle, ''));
+  assert.ok(
+    compareSyncApiAllowance(mainSyncApiSites('main.ts', fields('', handle)), before).length > 0
+  );
+  const open = (name) =>
+    `import Database from 'better-sqlite3';\nfunction ${name}(root) { return new Database(root); }\n`;
+  const opened = mainSyncApiSites('main.ts', open('inspect'));
+  assert.deepEqual(
+    Object.keys(opened).map((key) => key.split('\t')[1]),
+    ['sqlite:constructor']
+  );
+  assert.ok(
+    compareSyncApiAllowance(mainSyncApiSites('main.ts', open('archive')), opened).length > 0
+  );
+});

@@ -1064,8 +1064,11 @@ test('literal ATTACH DATABASE SQL is a site in any production file, and other at
     Object.keys(storageAccessSites(path, text, { databaseOwned: true })).map(
       (key) => key.split('\t')[1]
     );
-  assert.deepEqual(kinds("db.exec('ATTACH DATABASE ? AS other');"), ['sql:attach']);
-  assert.deepEqual(kinds('db.exec(`attach  database $' + '{file} as other`);'), ['sql:attach']);
+  assert.deepEqual(kinds("db.exec('ATTACH DATABASE ? AS other');"), ['query:exec', 'sql:attach']);
+  assert.deepEqual(kinds('db.exec(`attach  database $' + '{file} as other`);'), [
+    'query:exec',
+    'sql:attach',
+  ]);
   assert.deepEqual(kinds("const label = 'Attach a file'; attachment.attach(file);"), []);
 });
 
@@ -1151,14 +1154,19 @@ test('the storage scan refuses an owner map whose port sits outside its owner', 
   );
 });
 
-test('a query candidate on a supplied connection outside Database is a site keyed by operation', () => {
+test('a query candidate is a site keyed by owner and operation, also inside Database', () => {
   const text =
     'export function read(db) { return db.prepare("SELECT 1").get(); }\nexport function other(sqlite) { sqlite.exec("x"); cache.prepare(); }\n';
   const kinds = Object.keys(storageAccessSites(path, text))
     .map((key) => key.split('\t')[1])
     .sort();
   assert.deepEqual(kinds, ['query:exec', 'query:prepare']);
-  assert.deepEqual(storageAccessSites(path, text, { databaseOwned: true }), {});
+  const database = Object.keys(storageAccessSites(path, text, { owner: 'Database' }));
+  assert.deepEqual(database.map((key) => key.split('\t')[1]).sort(), [
+    'query:exec',
+    'query:prepare',
+  ]);
+  assert.notDeepEqual(database, Object.keys(storageAccessSites(path, text, { owner: 'Feature' })));
   const moved = storageAccessSites(
     path,
     'export function write(db) { return db.prepare("SELECT 1").get(); }\n'
@@ -1167,4 +1175,40 @@ test('a query candidate on a supplied connection outside Database is a site keye
     Object.keys(moved),
     Object.keys(storageAccessSites(path, text)).filter((key) => key.includes('query:prepare'))
   );
+});
+
+test('a local alias resolves by lexical scope, so the order of unrelated functions does not change sites', () => {
+  const head =
+    "import * as fs from 'node:fs';\nimport { withExistingAppRead } from '../data/factories.js';\n";
+  const file = 'function readManifest(file) { const read = fs.readFileSync; return read(file); }\n';
+  const account =
+    'function readAccount(key, fn) { const read = withExistingAppRead; return read(key, fn); }\n';
+  const kinds = (text) =>
+    Object.keys(storageAccessSites(path, text)).map((key) => key.split('\t')[1]);
+  assert.deepEqual(kinds(head + file + account), ['handle:withExistingAppRead']);
+  assert.deepEqual(
+    storageAccessSites(path, head + file + account),
+    storageAccessSites(path, head + account + file)
+  );
+  assert.deepEqual(
+    kinds("import { open } from 'node:fs';\nfunction inspect(open) { return open('x', 'w'); }\n"),
+    []
+  );
+});
+
+test('moving a site between class fields or named functions changes its identity', () => {
+  const fields = (a, b) =>
+    `export class Table { preview = (db) => ${a}; archive = (db) => ${b}; }\n`;
+  const query = 'db.prepare("SELECT 1").get()';
+  assert.notDeepEqual(
+    Object.keys(storageAccessSites(path, fields(query, 0))),
+    Object.keys(storageAccessSites(path, fields(0, query)))
+  );
+  const open = (a, b) =>
+    `import { DatabaseSync } from 'node:sqlite';\nexport function inspect(file) { return ${a}; }\nexport function archive(file) { return ${b}; }\n`;
+  const opened = 'new DatabaseSync(file)';
+  const before = Object.keys(storageAccessSites(path, open(opened, 0)));
+  const after = Object.keys(storageAccessSites(path, open(0, opened)));
+  assert.equal(before[0].split('\t')[1], 'sqlite');
+  assert.notDeepEqual(before, after);
 });

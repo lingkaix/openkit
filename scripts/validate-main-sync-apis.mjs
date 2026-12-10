@@ -9,6 +9,8 @@ import { existsSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import ts from 'typescript6';
+import { assignOwners } from './check-module-deps.mjs';
+import { bindingOrigin, bindSource } from './lib/source-bindings.mjs';
 import {
   enclosingOperation,
   factoryMember,
@@ -47,88 +49,23 @@ const member = (origin, name) =>
             ? origin
             : undefined);
 
-/** Parses actual source, refusing a partial census on syntax errors. */
-function parse(path, text) {
-  const source = ts.createSourceFile(path, text, ts.ScriptTarget.Latest, true);
-  if (source.parseDiagnostics.length) throw Error(`Cannot parse Main source: ${path}`);
-  return source;
+/** Parses and binds actual source, refusing a partial census on syntax errors; identifiers resolve
+ * through their nearest lexical declaration. */
+function bound(path, text) {
+  const { source, checker } = bindSource(path, text, 'Main source');
+  const origin = bindingOrigin(checker, {
+    moduleKind,
+    member,
+    global: (name) =>
+      name === 'require' ? 'require' : name === 'Atomics' ? 'atomics' : factoryMember(name),
+  });
+  return { source, origin };
 }
 
-/** Resolves native imports and local aliases without executing any production source. */
-function aliasesOf(source) {
-  const aliases = new Map(),
-    variables = [];
-  const origin = (node) => {
-    if (!node) return undefined;
-    if (
-      ts.isParenthesizedExpression(node) ||
-      ts.isAsExpression(node) ||
-      ts.isAwaitExpression(node) ||
-      ts.isNonNullExpression(node)
-    )
-      return origin(node.expression);
-    if (ts.isIdentifier(node))
-      return (
-        aliases.get(node.text) ??
-        (node.text === 'require'
-          ? 'require'
-          : node.text === 'Atomics'
-            ? 'atomics'
-            : factoryMember(node.text))
-      );
-    if (ts.isPropertyAccessExpression(node)) return member(origin(node.expression), node.name.text);
-    if (ts.isElementAccessExpression(node))
-      return member(origin(node.expression), literal(node.argumentExpression));
-    if (ts.isCallExpression(node)) {
-      if (
-        origin(node.expression) === 'require' ||
-        node.expression.kind === ts.SyntaxKind.ImportKeyword
-      )
-        return moduleKind(literal(node.arguments[0]));
-      if (origin(node.expression) === 'requireFactory') return 'require';
-    }
-    return undefined;
-  };
-  const bind = (name, value) => {
-    if (ts.isIdentifier(name) && value && !aliases.has(name.text)) {
-      aliases.set(name.text, value);
-      return true;
-    }
-    if (!ts.isObjectBindingPattern(name)) return false;
-    let changed = false;
-    for (const item of name.elements)
-      changed =
-        bind(item.name, member(value, item.propertyName?.text ?? item.name.text)) || changed;
-    return changed;
-  };
-  const gather = (node) => {
-    if (ts.isImportDeclaration(node) && !node.importClause?.isTypeOnly) {
-      const value = moduleKind(literal(node.moduleSpecifier)),
-        clause = node.importClause;
-      if (clause?.name) bind(clause.name, value);
-      const named = clause?.namedBindings;
-      if (named && ts.isNamespaceImport(named)) bind(named.name, value);
-      else
-        for (const item of named?.elements ?? [])
-          if (!item.isTypeOnly)
-            bind(item.name, member(value, item.propertyName?.text ?? item.name.text));
-    }
-    if (ts.isImportEqualsDeclaration(node) && ts.isExternalModuleReference(node.moduleReference))
-      bind(node.name, moduleKind(literal(node.moduleReference.expression)));
-    if (ts.isVariableDeclaration(node)) variables.push(node);
-    ts.forEachChild(node, gather);
-  };
-  gather(source);
-  while (
-    variables.reduce((changed, node) => bind(node.name, origin(node.initializer)) || changed, false)
-  ) {}
-  return origin;
-}
-
-/** Counts normalized exact call expressions, including duplicate occurrences. */
-export function mainSyncApiSites(path, text) {
-  const source = parse(path, text),
-    origin = aliasesOf(source),
+/** Counts normalized exact call expressions, including duplicate occurrences. Call-site identity is
+ * owner, file, enclosing operation and call (M3). */
+export function mainSyncApiSites(path, text, { owner } = {}, parsed = bound(path, text)) {
+  const { source, origin } = parsed,
     sites = {};
   const visit = (node) => {
     if (ts.isCallExpression(node) || ts.isNewExpression(node)) {
@@ -148,8 +85,7 @@ export function mainSyncApiSites(path, text) {
         /^child_process:(?:execSync|execFileSync|spawnSync)$/.test(kind ?? '')
       ) {
         const expression = printer.printNode(ts.EmitHint.Expression, node, source).trim();
-        const identity =
-          factory || query ? `${enclosingOperation(node)}\n${expression}` : expression;
+        const identity = `${owner ?? ''}\n${enclosingOperation(node)}\n${expression}`;
         const key = `${path}\t${kind}\t${createHash('sha256').update(identity).digest('hex')}`;
         sites[key] = (sites[key] ?? 0) + 1;
       }
@@ -161,9 +97,8 @@ export function mainSyncApiSites(path, text) {
 }
 
 /** Collects only runtime edges, including literal dynamic imports and createRequire aliases. */
-function runtimeReferences(source) {
-  const refs = [],
-    origin = aliasesOf(source);
+function runtimeReferences({ source, origin }) {
+  const refs = [];
   const visit = (node) => {
     if (ts.isImportDeclaration(node)) {
       const clause = node.importClause,
@@ -236,6 +171,9 @@ export function scanMainSyncApis(root) {
   const packages = workspacePackages(root),
     seen = new Set(),
     sites = {};
+  const assigned = existsSync(join(root, 'docs/core/module-map.json')) ? assignOwners(root) : null;
+  if (assigned && !assigned.ok) throw Error(`Cannot read owner map: ${assigned.errors[0]}`);
+  const owners = assigned?.owners;
   const resolveSource = (path) => {
     const stem = path.replace(/\.[cm]?js$/, '');
     return [
@@ -287,9 +225,10 @@ export function scanMainSyncApis(root) {
     if (seen.has(path)) return;
     seen.add(path);
     const text = readFileSync(path, 'utf8'),
-      name = relative(root, path).split('\\').join('/');
-    Object.assign(sites, mainSyncApiSites(name, text));
-    for (const name of runtimeReferences(parse(path, text))) {
+      name = relative(root, path).split('\\').join('/'),
+      parsed = bound(name, text);
+    Object.assign(sites, mainSyncApiSites(name, text, { owner: owners?.get(name) }, parsed));
+    for (const name of runtimeReferences(parsed)) {
       const next = target(path, name);
       if (next) walk(next);
     }
