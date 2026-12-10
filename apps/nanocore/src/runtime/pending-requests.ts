@@ -77,10 +77,6 @@ const StoredPendingAssistantHandoffV1Schema = z.discriminatedUnion('kind', [
 /** Pending requests one Thread may hold at once. */
 export const PENDING_REQUEST_BOUND = 16;
 
-/** Sentence carried in every pending tool result. */
-export const PENDING_REQUEST_NEXT_STEP =
-  'The outcome arrives on a later Turn. Do not call again to claim it.';
-
 /** Reads the complete frozen Assistant outcome name; its recorded order, nullable facts and strings stay exact. */
 export function assistantPendingOutcomeSource(
   turn: Turn,

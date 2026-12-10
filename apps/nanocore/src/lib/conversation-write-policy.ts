@@ -1,5 +1,4 @@
-import { isDeepStrictEqual } from 'node:util';
-import type { Item, Turn, TurnStatus } from '@openkit/protocol';
+import type { Item, TurnStatus } from '@openkit/protocol';
 
 /**
  * Returns whether one Item's display fields match a named projection.
@@ -38,35 +37,6 @@ export function stopReasonMatchesSealedStatus(stopReason: unknown, status: TurnS
   }
   if (status === 'cancelled' || status === 'interrupted') {
     return stopReason === 'aborted';
-  }
-  return false;
-}
-
-/**
- * Returns whether a parsed Turn rewrite would change already-set decided fields.
- *
- * @param current Recorded terminal Turn.
- * @param next Candidate merged Turn.
- * @returns True when an already-set decided field would change.
- */
-export function decidedTurnFieldsConflict(current: Turn, next: Turn): boolean {
-  if (next.status !== current.status) {
-    return true;
-  }
-  const keys = [
-    'error',
-    'completedAt',
-    'agentId',
-    'agentProfileId',
-    'agentSessionId',
-    'triggerSource',
-    'configVersion',
-  ] as const;
-  for (const key of keys) {
-    const recorded = current[key];
-    if (recorded !== undefined && recorded !== null && !isDeepStrictEqual(recorded, next[key])) {
-      return true;
-    }
   }
   return false;
 }
