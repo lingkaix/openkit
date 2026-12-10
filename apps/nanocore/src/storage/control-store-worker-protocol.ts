@@ -61,7 +61,10 @@ import type { AdmittedNanoHostAttemptRecovery } from '../runtime/nanohost-attemp
 import type { ControlPendingCommandResult } from '../runtime/pending-requests.js';
 import type { ProjectWorkerBackendCleanupCommand } from '../runtime/worker-backend-cleanup-codecs.js';
 import type { WorkerBackendCleanupProjectionResult } from '../runtime/worker-backend-cleanup-projection.js';
-import type { ControlWorkerRejectedEvidence } from '../runtime/worker-control-rejected-evidence-codecs.js';
+import {
+  type ControlWorkerRejectedEvidence,
+  ControlWorkerRejectedEvidenceSchema,
+} from '../runtime/worker-control-rejected-evidence-codecs.js';
 import { WorkerImageSettlementSchema } from '../runtime/worker-image-settlements-records.js';
 import {
   StoredCollectionResultSchema,
@@ -178,7 +181,7 @@ import {
   type ControlHarnessLifecycleResult,
   ControlHarnessLifecycleResultSchema,
 } from './harness-lifecycle-codecs.js';
-import type { SplitStorageOwner } from './migrate.js';
+import { SPLIT_STORAGE_JOURNALS, type SplitStorageOwner } from './migrate.js';
 import type { NanoHostEpochPlacement } from './nanohost-epoch-invalidation.js';
 import type { NanoHostRuntimeTargetTransition } from './nanohost-epoch-invalidation-codecs.js';
 import type {
@@ -2573,6 +2576,65 @@ function withinWorkerByteLimits(request: ControlWorkerRequest): boolean {
   }
 }
 
+/** Selects exactly one physical opening route before the worker can touch a file. */
+export function openTargetIsSupported(
+  request: Extract<ControlWorkerRequest, { operation: 'open' }>
+): boolean {
+  const { dataRoot, path, serverOwner, productOwner, physicalScope, initialize, contentMount } =
+    request;
+  if (
+    typeof path !== 'string' ||
+    !isAbsolute(path) ||
+    typeof request.create !== 'boolean' ||
+    (dataRoot !== undefined && (typeof dataRoot !== 'string' || !isAbsolute(dataRoot))) ||
+    (request.unscopedFile !== undefined && dataRoot !== undefined) ||
+    (initialize !== undefined && !['core', 'user', 'workspace'].includes(initialize))
+  )
+    return false;
+  if (
+    request.workspaceOpeningIdentity !== undefined &&
+    (request.create || initialize !== 'workspace' || productOwner?.kind !== 'workspace')
+  )
+    return false;
+  if (
+    request.migrateServerOwner !== undefined &&
+    (request.migrateServerOwner !== true || !serverOwner || request.create)
+  )
+    return false;
+  if (productOwner && productOwner.kind !== 'server' && productOwner.kind !== 'workspace')
+    return false;
+  if (contentMount && (typeof contentMount.root !== 'string' || !isAbsolute(contentMount.root)))
+    return false;
+  if (
+    request.communicationExpiryPolicy !== undefined &&
+    (serverOwner?.owner !== 'communication' ||
+      !(request.communicationExpiryPolicy instanceof SharedArrayBuffer) ||
+      request.communicationExpiryPolicy.byteLength !== BigInt64Array.BYTES_PER_ELEMENT)
+  )
+    return false;
+  if (serverOwner !== undefined) {
+    const owner: unknown = serverOwner?.owner;
+    return (
+      typeof owner === 'string' &&
+      owner !== 'discord' &&
+      Object.hasOwn(SPLIT_STORAGE_JOURNALS, owner) &&
+      dataRoot !== undefined &&
+      productOwner === undefined &&
+      initialize === undefined &&
+      physicalScope === undefined &&
+      contentMount === undefined
+    );
+  }
+  return (
+    physicalScope === undefined ||
+    (physicalScope !== null &&
+      dataRoot !== undefined &&
+      productOwner === undefined &&
+      initialize === undefined &&
+      contentMount === undefined)
+  );
+}
+
 /** Admits the private worker envelope, byte bounds and transport-specific restrictions. */
 export function isControlWorkerRequest(
   value: unknown,
@@ -2587,6 +2649,21 @@ export function isControlWorkerRequest(
     return false;
   const nanoHostResult = value.operation === 'core-journal' && isNanoHostResultInput(value.input);
   if (nanoHostResult !== allowNanoHostResult) return false;
+  // These owner codecs are the only shape checks before the native handlers use the tuple.
+  if (
+    value.operation === 'worker-control-evidence' &&
+    !ControlWorkerRejectedEvidenceSchema.safeParse(value.input).success
+  )
+    return false;
+  if (
+    (value.operation === 'harness-lifecycle' &&
+      !ControlHarnessLifecycleInputSchema.safeParse(value.input).success) ||
+    (value.operation === 'nanohost-owner' &&
+      isRecord(value.mutation) &&
+      value.mutation.kind === 'harness-lifecycle' &&
+      !ControlHarnessLifecycleInputSchema.safeParse(value.mutation.input).success)
+  )
+    return false;
   if (
     value.operation === 'write' &&
     (!Array.isArray(value.statements) ||

@@ -11,7 +11,7 @@ import {
   realpathSync,
   statSync,
 } from 'node:fs';
-import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { isMainThread, MessagePort, parentPort, workerData } from 'node:worker_threads';
 import { isEntityId, PROTOCOL_VERSION, RequestIdSchema, writeRetainedV1 } from '@openkit/protocol';
@@ -339,6 +339,7 @@ import {
   type NanoHostOwnerMutationResult,
   NanoHostOwnerRefusalSchema,
   type NanoHostProofPeers,
+  openTargetIsSupported,
   readControlSchemaApplicationInput,
   type ServerOwnerDescriptor,
   type ServerWorkKernelReply,
@@ -426,7 +427,6 @@ import {
   assertSupportedNativeLedger,
   readServerOwnerJournal,
   ServerOwnerAdmissionError,
-  SPLIT_STORAGE_JOURNALS,
 } from './migrate.js';
 import { createNanoHostCoreReads } from './nanohost-core-reads.js';
 import {
@@ -5498,8 +5498,10 @@ function flush(owner: OwnedDatabase): void {
     commitSucceeded = true;
   } catch (error) {
     checkpointBlocked = error instanceof ControlStoreBusyError;
-    // A failed COMMIT is always unknown, even when SQLite reports a capacity failure.
-    const unknown = bodyFinished || !owner.sqlite.open || owner.sqlite.inTransaction;
+    // A failed COMMIT is unknown unless the writer proves rollback.
+    const unknown =
+      !(error instanceof ControlStoreNoSpaceError) &&
+      (bodyFinished || !owner.sqlite.open || owner.sqlite.inTransaction);
     const code = failureCode(error, [request.id]);
     owner.poisoned = unknown || code === 'integrity';
     const domain =
@@ -6098,63 +6100,6 @@ function isUnscopedOpenFileCurrent(path: string, binding: UnscopedOpenFile): boo
   } catch {
     return false;
   }
-}
-
-/** Selects exactly one physical opening route before the worker can touch a file. */
-function openTargetIsSupported(request: OpenRequest): boolean {
-  const { dataRoot, path, serverOwner, productOwner, physicalScope, initialize, contentMount } =
-    request;
-  if (
-    typeof path !== 'string' ||
-    !isAbsolute(path) ||
-    typeof request.create !== 'boolean' ||
-    (dataRoot !== undefined && (typeof dataRoot !== 'string' || !isAbsolute(dataRoot))) ||
-    (request.unscopedFile !== undefined && dataRoot !== undefined) ||
-    (initialize !== undefined && !['core', 'user', 'workspace'].includes(initialize))
-  )
-    return false;
-  if (
-    request.workspaceOpeningIdentity !== undefined &&
-    (request.create || initialize !== 'workspace' || productOwner?.kind !== 'workspace')
-  )
-    return false;
-  if (
-    request.migrateServerOwner !== undefined &&
-    (request.migrateServerOwner !== true || !serverOwner || request.create)
-  )
-    return false;
-  if (productOwner && productOwner.kind !== 'server' && productOwner.kind !== 'workspace')
-    return false;
-  if (contentMount && (typeof contentMount.root !== 'string' || !isAbsolute(contentMount.root)))
-    return false;
-  if (
-    request.communicationExpiryPolicy !== undefined &&
-    (serverOwner?.owner !== 'communication' ||
-      !(request.communicationExpiryPolicy instanceof SharedArrayBuffer) ||
-      request.communicationExpiryPolicy.byteLength !== BigInt64Array.BYTES_PER_ELEMENT)
-  )
-    return false;
-  if (serverOwner !== undefined) {
-    const owner: unknown = serverOwner?.owner;
-    return (
-      typeof owner === 'string' &&
-      owner !== 'discord' &&
-      Object.hasOwn(SPLIT_STORAGE_JOURNALS, owner) &&
-      dataRoot !== undefined &&
-      productOwner === undefined &&
-      initialize === undefined &&
-      physicalScope === undefined &&
-      contentMount === undefined
-    );
-  }
-  return (
-    physicalScope === undefined ||
-    (physicalScope !== null &&
-      dataRoot !== undefined &&
-      productOwner === undefined &&
-      initialize === undefined &&
-      contentMount === undefined)
-  );
 }
 
 async function openDatabase(request: OpenRequest): Promise<void> {
@@ -7499,7 +7444,7 @@ function receive(value: unknown, privateResultPort = false): void {
   }
 }
 
-port.on('message', (value: unknown) => receive(value));
+port.on('message', receive);
 const nanoHostResultPort: unknown = workerData?.nanoHostResultPort;
 if (nanoHostResultPort instanceof MessagePort) {
   nanoHostResultPort.on('message', (value: unknown) => {

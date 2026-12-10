@@ -40,7 +40,7 @@ Map the resulting handler locations in the structure baseline. Do not change the
 
 ## Effects
 
-- `scripts/structure-baseline.json` D1 multi-module-unit for `control-store-worker.ts` +81/-22 (move-only registry; removed at Phase M3 re-home).
+- `scripts/structure-baseline.json` D1 multi-module-unit for `control-store-worker.ts` +79/-22 (move-only registry; removed at Phase M3 re-home).
 - `scripts/structure-baseline.json` also drops the vanished `productsCohort` key and two vanished protocol value edges. It adds no other baseline key.
 - `apps/nanocore/src/storage/README.md`: document causal selection, owning FULL transactions and dispatch, and remove the batch placement descriptions.
 
