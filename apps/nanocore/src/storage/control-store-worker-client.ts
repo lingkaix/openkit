@@ -273,7 +273,6 @@ import {
   type ControlPolicyBridgeMessage,
   ControlPolicyBridgeMessageSchema,
   type ControlPolicyGrant,
-  type ControlProductCohort,
   type ControlProvenanceInput,
   type ControlSchemaApplicationFacts,
   ControlSchemaApplicationFactsSchema,
@@ -290,7 +289,6 @@ import {
   controlWorkerInputBytes,
   controlWorkObservationTransferSize,
   hashNanoHostRecoveryObservation,
-  isControlProductCohort,
   isControlWorkerReply,
   isControlWorkerRequest,
   type NanoHostCaptureGateInput,
@@ -1115,12 +1113,6 @@ interface CaptureReadGeneration {
 }
 
 /** One immutable transport frame shared by its existing pending request slots. */
-interface PendingCohort {
-  readonly frame: ControlProductCohort;
-  readonly inputBytes: number;
-  remaining: number;
-}
-
 /** One exact call's closeout count, retained by its original accepted producer. */
 interface CapabilityCloseoutCredit {
   readonly database: string;
@@ -1189,7 +1181,6 @@ interface Pending {
     readonly receipt: PromiseWithResolvers<void>;
     readonly detach: () => void;
   };
-  cohort?: PendingCohort;
   readonly resolve: (reply: Success) => void;
   readonly reject: (
     error: ControlStoreWorkerError | PendingRequestCommandError | OperationError
@@ -3751,7 +3742,6 @@ class ControlStoreWorkerClient {
             { operation: 'nanohost-owner', database, openingRequestId, mutation },
             undefined,
             undefined,
-            false,
             undefined,
             [],
             undefined,
@@ -4106,7 +4096,6 @@ class ControlStoreWorkerClient {
               },
               undefined,
               undefined,
-              false,
               undefined,
               [],
               undefined,
@@ -5243,7 +5232,6 @@ class ControlStoreWorkerClient {
               },
               undefined,
               undefined,
-              false,
               undefined,
               [],
               undefined,
@@ -6857,7 +6845,6 @@ class ControlStoreWorkerClient {
           },
           undefined,
           physical.host,
-          false,
           recovery
         );
       const post = () =>
@@ -6989,7 +6976,6 @@ class ControlStoreWorkerClient {
       },
       undefined,
       undefined,
-      false,
       recovery
     );
     return (reply as Extract<Success, { operation: 'write' }>).results;
@@ -7005,7 +6991,6 @@ class ControlStoreWorkerClient {
       { operation: 'recovery-history', database, workspaceId },
       undefined,
       undefined,
-      false,
       recovery
     );
     return (reply as Extract<Success, { operation: 'recovery-history' }>).done;
@@ -7021,7 +7006,6 @@ class ControlStoreWorkerClient {
       { operation: 'recovery-safety', database, input },
       undefined,
       undefined,
-      false,
       recovery
     );
     return (reply as Extract<Success, { operation: 'recovery-safety' }>).result;
@@ -7037,7 +7021,6 @@ class ControlStoreWorkerClient {
       { operation: 'recovery-move-out', database, input },
       undefined,
       undefined,
-      false,
       recovery
     );
   }
@@ -7077,7 +7060,6 @@ class ControlStoreWorkerClient {
       { operation: 'recovery-capture-pin', database: command.database, input },
       undefined,
       undefined,
-      false,
       call
     );
     return 'native';
@@ -7101,7 +7083,6 @@ class ControlStoreWorkerClient {
       { operation: 'recovery-capture', database, input },
       undefined,
       undefined,
-      false,
       recovery
     );
   }
@@ -7116,7 +7097,6 @@ class ControlStoreWorkerClient {
       { operation: 'recovery-cleanup', database, input },
       undefined,
       undefined,
-      false,
       recovery
     );
   }
@@ -7175,7 +7155,6 @@ class ControlStoreWorkerClient {
                 },
                 [json!],
                 undefined,
-                false,
                 undefined,
                 [],
                 undefined,
@@ -7258,7 +7237,6 @@ class ControlStoreWorkerClient {
       { operation: 'products', database, transition },
       undefined,
       undefined,
-      false,
       undefined,
       [],
       undefined,
@@ -7323,82 +7301,6 @@ class ControlStoreWorkerClient {
       undefined,
       this.openings.get(database)?.command
     );
-  }
-
-  /**
-   * Admits one finite eligible Item/event prefix atomically into existing native request slots.
-   *
-   * Each member retains its own deciding CAS, savepoint and FULL acknowledgement. The ordered
-   * results preserve an earlier committed member when a later member or its suffix refuses.
-   * This is private writer framing; callers still own progress eligibility and source retention.
-   */
-  async productsCohort(
-    database: string,
-    transitions: readonly ControlProductTransition[],
-    options: { readonly immediate?: boolean } = {}
-  ): Promise<readonly PromiseSettledResult<void>[]> {
-    this.assertAccepting();
-    if (transitions.length === 0 || transitions.length > CONTROL_WORKER_LIMITS.batchTransitions)
-      throw new ControlStoreWorkerError('invalid-request', 'not-committed');
-    const requests = transitions.map(
-      (transition, index) =>
-        ({
-          version: CONTROL_WORKER_VERSION,
-          operation: 'products' as const,
-          database,
-          transition,
-          id: this.nextId + index,
-        }) as const
-    );
-    const frame: ControlProductCohort = {
-      version: CONTROL_WORKER_VERSION,
-      operation: 'products',
-      requests,
-      immediate: options.immediate ?? false,
-    };
-    if (!isControlProductCohort(frame))
-      throw new ControlStoreWorkerError('invalid-request', 'not-committed');
-    const bytes = requests.reduce(
-      (total, request) => total + controlWorkerInputBytes(request) + 64,
-      0
-    );
-    if (
-      (this.outstanding.get(database) ?? 0) + requests.length >
-        CONTROL_WORKER_LIMITS.pendingTransitions ||
-      this.reservedInputBytes(database) + bytes > CONTROL_WORKER_LIMITS.pendingBytes
-    )
-      throw new ControlStoreWorkerError('busy', 'not-committed');
-    // No await or post occurs between the complete admission check and reservation of all slots.
-    const results = requests.map((request) =>
-      this.request(
-        { operation: 'products', database, transition: request.transition },
-        undefined,
-        undefined,
-        true
-      ).then(() => undefined)
-    );
-    const entries = requests.map((request) => this.pending.get(request.id));
-    if (entries.some((entry) => !entry)) {
-      for (const request of requests)
-        this.complete(
-          request.id,
-          undefined,
-          new ControlStoreWorkerError('invalid-request', 'not-committed')
-        );
-    } else {
-      const admitted = entries as Pending[];
-      const cohort: PendingCohort = {
-        frame: {
-          ...frame,
-          requests: admitted.map((entry) => entry.request) as ControlProductCohort['requests'],
-        },
-        inputBytes: admitted.reduce((total, entry) => total + entry.inputBytes, 0),
-        remaining: admitted.length,
-      };
-      for (const entry of admitted) entry.cohort = cohort;
-      this.post(admitted[0]!);
-    }
-    return Promise.allSettled(results);
   }
 
   /** Publishes only the named sealed-Turn entry category after native preparation and FULL acknowledgement. */
@@ -7547,7 +7449,6 @@ class ControlStoreWorkerClient {
               { operation: 'vault', database, input, policyRead: true, nanoHostPeers },
               undefined,
               undefined,
-              false,
               undefined,
               [],
               undefined,
@@ -7797,7 +7698,6 @@ class ControlStoreWorkerClient {
               { operation: 'app-kernel', database, input: wire, content: new ArrayBuffer(0) },
               [json],
               undefined,
-              false,
               undefined,
               preparedCapacity ? [preparedCapacity] : []
             );
@@ -8200,8 +8100,7 @@ class ControlStoreWorkerClient {
   /** Opens or reuses the exact retained Workspace scope through its existing native owner. */
   async workspaceCapability(
     db: Pick<WorkspaceDb, 'dataRoot' | 'workspaceId'>,
-    input: ControlCapabilityCommandInput,
-    options: { readonly immediate?: boolean } = {}
+    input: ControlCapabilityCommandInput
   ): Promise<ControlWorkspaceCapabilityCommandResult> {
     const scope = nativeProductScope(db.dataRoot, {
       kind: 'workspace',
@@ -8223,7 +8122,7 @@ class ControlStoreWorkerClient {
             productOwner: scope.owner,
             contentMount: scope.contentMount,
           }),
-          this.capability(database, input, options),
+          this.capability(database, input),
         ])
       )[1];
     } else {
@@ -8233,7 +8132,7 @@ class ControlStoreWorkerClient {
         !isDeepStrictEqual(admitted.command.productOwner, scope.owner)
       )
         throw new ControlStoreWorkerError('invalid-request', 'not-committed');
-      result = await this.capability(database, input, options);
+      result = await this.capability(database, input);
     }
     // The peer already validated the closed reply; only the opened owner distinction is new.
     if (
@@ -8831,7 +8730,6 @@ class ControlStoreWorkerClient {
         undefined,
         undefined,
         undefined,
-        undefined,
         [rowCapacity]
       );
       // If admission fails before the request takes capacity, release it here; failed/unknown hosts retain accepted capacity until actual exit.
@@ -9143,8 +9041,7 @@ class ControlStoreWorkerClient {
   /** Submits prepared family facts through the bounded writer and awaits durable acknowledgement. */
   async capability(
     database: string,
-    input: ControlCapabilityCommandInput,
-    options: { readonly immediate?: boolean } = {}
+    input: ControlCapabilityCommandInput
   ): Promise<ControlCapabilityCommandResult> {
     return this.runOperation(
       async () => {
@@ -9165,7 +9062,6 @@ class ControlStoreWorkerClient {
               operation: 'capability',
               database,
               input: transfer.input,
-              immediate: options.immediate ?? false,
             },
             transfer.parts
           );
@@ -9344,7 +9240,6 @@ class ControlStoreWorkerClient {
               },
               [json],
               undefined,
-              false,
               undefined,
               [],
               { captured, capture: input.captureFacts }
@@ -9600,7 +9495,6 @@ class ControlStoreWorkerClient {
               },
               undefined,
               undefined,
-              false,
               undefined,
               [],
               undefined,
@@ -10461,7 +10355,6 @@ class ControlStoreWorkerClient {
       { operation: 'recovery-source-reactivation', database, input },
       undefined,
       undefined,
-      false,
       call
     );
   }
@@ -10492,7 +10385,6 @@ class ControlStoreWorkerClient {
       { operation: 'recovery-target-preparation', database, input },
       undefined,
       undefined,
-      false,
       call
     );
   }
@@ -10522,7 +10414,6 @@ class ControlStoreWorkerClient {
       { operation: 'recovery-target-registration', database, input },
       undefined,
       undefined,
-      false,
       call
     );
     return (reply as Extract<Success, { operation: 'recovery-target-registration' }>).result;
@@ -10552,7 +10443,6 @@ class ControlStoreWorkerClient {
       { operation: 'workspace-deletion', database, input },
       undefined,
       undefined,
-      false,
       call
     );
     const result = (reply as Extract<Success, { operation: 'workspace-deletion' }>).result;
@@ -10632,7 +10522,6 @@ class ControlStoreWorkerClient {
           { operation: 'core-sharing', database, input: prepared },
           undefined,
           undefined,
-          false,
           call
         );
       const reply = workspaceLease
@@ -10861,7 +10750,6 @@ class ControlStoreWorkerClient {
           { ...child, database: command.database },
           undefined,
           undefined,
-          false,
           recovery
         );
         if (result.operation === 'goal' && result.result.refusal)
@@ -10893,7 +10781,6 @@ class ControlStoreWorkerClient {
         { operation: 'checkpoint', database, truncate: true },
         undefined,
         undefined,
-        false,
         recovery
       );
     } finally {
@@ -10968,7 +10855,7 @@ class ControlStoreWorkerClient {
           closeWorkspaceProductReadHandles(opening.path);
         }
         await this.drainPolicyPreparations(opening);
-        await this.request({ operation: 'close', database }, undefined, undefined, false, recovery);
+        await this.request({ operation: 'close', database }, undefined, undefined, recovery);
         if (this.openings.get(database) === opening) this.openings.delete(database);
       } catch (error) {
         if (opening?.command.initialize === 'core') {
@@ -11018,7 +10905,6 @@ class ControlStoreWorkerClient {
           { operation: 'recovery-seal', database },
           undefined,
           undefined,
-          false,
           recovery
         );
         if (this.openings.get(database) === opening) this.openings.delete(database);
@@ -11310,7 +11196,6 @@ class ControlStoreWorkerClient {
     command: ControlWorkerCommand,
     materialParts?: readonly (string | Uint8Array)[],
     target?: WriterHost,
-    deferPost = false,
     recovery?: ControlFrozenNativeCall,
     preparedCapacity: readonly NativeCapacityReservation[] = [],
     schemaApplicationFacts?: Pending['schemaApplicationFacts'],
@@ -11571,7 +11456,6 @@ class ControlStoreWorkerClient {
       if (
         this.backupHold ||
         (database !== undefined && this.databaseHolds.has(database)) ||
-        deferPost ||
         ready !== undefined
       ) {
         try {
@@ -11692,7 +11576,7 @@ class ControlStoreWorkerClient {
             () => {
               if (this.pending.get(id) !== entry) return;
               entry.ready = true;
-              if (!deferPost || entry.cohort) this.post(entry);
+              this.post(entry);
             },
             (error: unknown) => {
               this.complete(
@@ -11705,7 +11589,7 @@ class ControlStoreWorkerClient {
               );
             }
           );
-        } else if (!deferPost) this.post(entry);
+        } else this.post(entry);
       });
       // Drain ordinary request settlement without promoting its caller-owned error to shutdown.
       // Opening-dependent requests retain their original shutdown failure reporting.
@@ -11826,55 +11710,29 @@ class ControlStoreWorkerClient {
       if (entry.command.operation === 'open' && entry.recovery && 'binding' in entry.recovery)
         this.assertFrozenWorkspaceWriter(entry.recovery);
     } catch (error) {
-      const members = entry.cohort?.frame.requests.map(
-        (request) => this.pending.get(request.id)!
-      ) ?? [entry];
-      for (const member of members)
-        this.complete(
-          member.request.id,
-          undefined,
-          error as ControlStoreWorkerError | OperationError
-        );
+      this.complete(entry.request.id, undefined, error as ControlStoreWorkerError | OperationError);
       return;
     }
     if (!this.postingAllowed(entry)) return;
-    const members = entry.cohort?.frame.requests.map(
-      (request) => this.pending.get(request.id)!
-    ) ?? [entry];
-    if (members.some((member) => !member.ready)) return;
     try {
-      for (const member of members) {
-        const memberOpening =
-          'database' in member.command ? this.openings.get(member.command.database) : undefined;
-        this.assertFrozenCall(member.command, member.recovery, memberOpening, member);
-        if (member.schedulerWorkspaceId !== undefined) {
-          const dataRoot = memberOpening?.command.dataRoot;
-          if (dataRoot === undefined)
-            throw new ControlStoreWorkerError('invalid-request', 'not-committed');
-          assertScopeAdmitted(dataRoot, 'workspace', member.schedulerWorkspaceId);
-        }
+      if (entry.schedulerWorkspaceId !== undefined) {
+        const dataRoot = opening?.command.dataRoot;
+        if (dataRoot === undefined)
+          throw new ControlStoreWorkerError('invalid-request', 'not-committed');
+        assertScopeAdmitted(dataRoot, 'workspace', entry.schedulerWorkspaceId);
       }
     } catch (error) {
-      for (const member of members)
-        this.complete(
-          member.request.id,
-          undefined,
-          error as ControlStoreWorkerError | OperationError
-        );
+      this.complete(entry.request.id, undefined, error as ControlStoreWorkerError | OperationError);
       return;
     }
     // There is no asynchronous gap from this same-owner recapture to native posting.
-    // Refusal preserves the original frame and byte account rather than resizing held work.
-    for (const member of members) {
-      if (!this.schemaApplicationFactsCurrent(member)) {
-        for (const refused of members)
-          this.complete(
-            refused.request.id,
-            undefined,
-            new ControlStoreWorkerError('precondition', 'not-committed')
-          );
-        return;
-      }
+    if (!this.schemaApplicationFactsCurrent(entry)) {
+      this.complete(
+        entry.request.id,
+        undefined,
+        new ControlStoreWorkerError('precondition', 'not-committed')
+      );
+      return;
     }
     if (entry.command.operation === 'nanohost-owner') {
       try {
@@ -11925,25 +11783,19 @@ class ControlStoreWorkerClient {
       );
       return;
     }
-    for (const member of members) member.posted = true;
+    entry.posted = true;
     try {
       const request = entry.request;
       const transferList =
         'content' in request && request.content !== undefined ? [request.content] : [];
-      (nanoHostResultPort ?? entry.host.worker!).postMessage(
-        entry.cohort?.frame ?? request,
-        transferList
-      );
+      (nanoHostResultPort ?? entry.host.worker!).postMessage(request, transferList);
     } catch {
-      // A clone/post failure enqueues none of this one frame, including every cohort member.
-      for (const member of members) {
-        member.posted = false;
-        this.complete(
-          member.request.id,
-          undefined,
-          new ControlStoreWorkerError('invalid-request', 'not-committed')
-        );
-      }
+      entry.posted = false;
+      this.complete(
+        entry.request.id,
+        undefined,
+        new ControlStoreWorkerError('invalid-request', 'not-committed')
+      );
       return;
     }
     if (publication)
@@ -11984,14 +11836,9 @@ class ControlStoreWorkerClient {
     this.pending.delete(id);
     entry.productPublication?.detach();
     if (releaseMaterialBytes) {
-      const releasedInputBytes = entry.cohort
-        ? --entry.cohort.remaining === 0
-          ? entry.cohort.inputBytes
-          : 0
-        : entry.inputBytes;
       this.adjustBacking(
         'database' in entry.command ? entry.command.database : undefined,
-        -releasedInputBytes,
+        -entry.inputBytes,
         -entry.materialBytes,
         entry.host
       );
@@ -12514,15 +12361,15 @@ class ControlStoreWorkerClient {
       (value.status === 'ok' &&
         value.operation === 'server-work-owner' &&
         entry.command.operation === 'server-work-owner' &&
-        value.result.kind !== entry.command.mutation.kind) ||
+        value.result?.kind !== entry.command.mutation.kind) ||
       (value.status === 'ok' &&
         value.operation === 'nanohost-owner' &&
         entry.command.operation === 'nanohost-owner' &&
-        value.result.kind !== entry.command.mutation.kind) ||
+        value.result?.kind !== entry.command.mutation.kind) ||
       (value.status === 'ok' &&
         value.operation === 'communication-owner' &&
         entry.command.operation === 'communication-owner' &&
-        value.result.stage !== entry.command.stage) ||
+        value.result?.stage !== entry.command.stage) ||
       (value.status === 'error' &&
         value.domain !== undefined &&
         value.domain.operation !== entry.command.operation)

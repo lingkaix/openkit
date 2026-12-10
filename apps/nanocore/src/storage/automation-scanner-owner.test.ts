@@ -5,7 +5,7 @@ import { setImmediate as nextTurn } from 'node:timers/promises';
 import { Worker } from 'node:worker_threads';
 import { afterEach, expect, it, vi } from 'vitest';
 import { AutomationStore } from '../lib/automation-store.js';
-import { armCommit, releaseCommit } from '../test-support/control-native-transport.js';
+import { armCommit, armRollback, releaseCommit } from '../test-support/control-native-transport.js';
 import { testEntityId } from '../test-support/entity-ids.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
 import { recordWorkspaceOwnerMembership } from '../workspace-membership.js';
@@ -188,9 +188,9 @@ it.each(['refusal', 'unknown'] as const)(
     const posted = vi.spyOn(Worker.prototype, 'postMessage');
     let held: Int32Array | undefined;
     let settled = false;
-    // The actual Main callback follows the plan ACK; arm only the subsequent publish COMMIT.
+    // The Main callback follows the plan ACK; hold the publish settlement before its reply.
     const onError = vi.fn(() => {
-      held = armCommit(2);
+      held = outcome === 'refusal' ? armRollback() : armCommit(2);
     });
     const result = Promise.resolve()
       .then(() => f.store.collectScanCandidates(finalInstant, onError))

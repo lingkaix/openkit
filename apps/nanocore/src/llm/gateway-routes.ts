@@ -2358,22 +2358,18 @@ export function registerWorkerInferenceRoutes({
           rawCoalescer = createWorkerRawOutputCoalescer(
             { byteLength: 0, coverage: 'pending', positions: {} },
             rawGroup.watermark,
-            async (positions, immediate) => {
+            async (positions) => {
               while (rawGroup.inFlight) await rawGroup.inFlight;
               if (rawGroup.failure) throw rawGroup.failure.error;
               const sending = getControlStoreWorkerClient()
-                .workspaceCapability(
-                  durableCall.workspaceDb,
-                  {
-                    kind: 'raw-observe',
-                    workspaceId: scope.workspaceId,
-                    threadId: scope.threadId,
-                    turnId: scope.turnId,
-                    callId: durableCall.call.id,
-                    positions: [...positions],
-                  },
-                  { immediate }
-                )
+                .workspaceCapability(durableCall.workspaceDb, {
+                  kind: 'raw-observe',
+                  workspaceId: scope.workspaceId,
+                  threadId: scope.threadId,
+                  turnId: scope.turnId,
+                  callId: durableCall.call.id,
+                  positions: [...positions],
+                })
                 .then(() => {});
               rawGroup.inFlight = sending;
               try {

@@ -169,7 +169,7 @@ function installObservation(
         throw new Error('Injected failure after actual outer COMMIT');
       }
     }
-    if (/^ROLLBACK TO\b/i.test(sql)) record(['item-rollback']);
+    if (/^ROLLBACK$/i.test(sql)) record(['item-rollback']);
     return result;
   };
 }

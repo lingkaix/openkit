@@ -55,7 +55,6 @@ vi.mock('node:worker_threads', async (load) => {
           const originalExec = Database.prototype.exec;
           const gate = workerData.auditGate;
           const before = new WeakMap();
-          const inserted = new WeakSet();
           function hasAdmission(db) {
             if (!db.prepare("SELECT 1 FROM sqlite_master WHERE name='audit_events' AND type='table'").get()) return false;
             return !!db.prepare('SELECT 1 FROM audit_events WHERE request_id=? AND action=?').get(
@@ -63,12 +62,15 @@ vi.mock('node:worker_threads', async (load) => {
           }
           Database.prototype.exec = function(sql) {
             const armed = Atomics.load(gate, 1) === 1;
-            if (armed && sql === 'SAVEPOINT control_transition') before.set(this, hasAdmission(this));
+            if (armed && sql === 'BEGIN IMMEDIATE') {
+              const result = originalExec.call(this, sql);
+              before.set(this, hasAdmission(this));
+              return result;
+            }
+            const inserted = /^COMMIT$/i.test(sql) && before.get(this) === false && hasAdmission(this);
             const result = originalExec.call(this, sql);
-            if (armed && sql === 'RELEASE control_transition' && before.get(this) === false && hasAdmission(this))
-              inserted.add(this);
-            if (/^COMMIT$/i.test(sql) && inserted.has(this) &&
-                Atomics.compareExchange(gate, 1, 1, 0) === 1) {
+            if (sql === 'ROLLBACK' || /^COMMIT$/i.test(sql)) before.delete(this);
+            if (inserted && Atomics.compareExchange(gate, 1, 1, 0) === 1) {
               Atomics.store(gate, 3, this.pragma('synchronous', {simple:true}));
               Atomics.store(gate, 4, workerData.auditWorkerIndex);
               Atomics.store(gate, 0, 1);

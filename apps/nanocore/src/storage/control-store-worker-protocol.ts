@@ -2,115 +2,66 @@ import { isAbsolute } from 'node:path';
 import {
   ApplyKnowledgeSchemaRequestSchema,
   type ApplyKnowledgeSchemaResponse,
-  ApplyKnowledgeSchemaResponseSchema,
-  GoalViewSchema,
   PreviewKnowledgeSchemaResponseSchema,
   type ServerEvidenceBundleRecord,
-  ServerEvidenceBundleRecordSchema,
 } from '@openkit/app-api-schemas';
 import { AgentEnvironmentPackageSchema } from '@openkit/config-schema';
 import {
   ActorRefSchema,
   AuditEventSchema,
-  deriveEntityId,
   GatewayRouteLineageEntrySchema,
-  ItemSchema,
-  KernelAuditEvidenceSchema,
   KnowledgeBaseIdSchema,
-  NanoHostPhysicalEpochSchema,
   PolicyDigestV1Schema,
   PolicyDocumentV1Schema,
   RequestIdSchema,
-  SseEventEnvelopeSchema,
-  TimestampSchema,
   UserActorRefSchema,
-  UserIdSchema,
+  type UserIdSchema,
   WorkspaceIdSchema,
 } from '@openkit/protocol';
 import { z } from 'zod';
-import {
-  type ControlReviewCommandInput,
-  ControlReviewCommandInputSchema,
-  type ControlReviewCommandResult,
-  ControlReviewCommandResultSchema,
+import type {
+  ControlReviewCommandInput,
+  ControlReviewCommandResult,
 } from '../artifact-review-codecs.js';
-import {
-  type ControlAccessTokenLifecycle,
-  type ControlAccessTokenLifecycleResult,
-  ControlAccessTokenLifecycleResultSchema,
-  ControlAccessTokenLifecycleSchema,
+import type {
+  ControlAccessTokenLifecycle,
+  ControlAccessTokenLifecycleResult,
 } from '../auth/access-token-lifecycle-codecs.js';
-import {
-  type ControlBetterAuthInput,
-  ControlBetterAuthInputSchema,
-  type ControlBetterAuthResult,
-  ControlBetterAuthResultSchema,
-  isBetterAuthRefusal,
+import type {
+  ControlBetterAuthInput,
+  ControlBetterAuthResult,
 } from '../auth/better-auth-codecs.js';
-import {
-  type ControlBootstrapConsume,
-  type ControlBootstrapConsumeResult,
-  ControlBootstrapConsumeResultSchema,
-  ControlBootstrapConsumeSchema,
+import type {
+  ControlBootstrapConsume,
+  ControlBootstrapConsumeResult,
 } from '../auth/bootstrap-consume-codecs.js';
-import {
-  type ControlBootstrapEnsure,
-  type ControlBootstrapEnsureResult,
-  ControlBootstrapEnsureResultSchema,
-  ControlBootstrapEnsureSchema,
+import type {
+  ControlBootstrapEnsure,
+  ControlBootstrapEnsureResult,
 } from '../auth/bootstrap-ensure-codecs.js';
 import type { Actor } from '../auth/identity.js';
-import {
-  type ControlLocalIdentity,
-  ControlLocalIdentityResultSchema,
-  ControlLocalIdentitySchema,
-} from '../auth/local-identity-codecs.js';
+import type { ControlLocalIdentity } from '../auth/local-identity-codecs.js';
 import {
   type ControlNanoHostTransportInput,
-  ControlNanoHostTransportInputSchema,
   type ControlNanoHostTransportResult,
   ControlNanoHostTransportResultSchema,
-  isNanoHostTransportAdminRefusal,
 } from '../auth/nanohost-transport-codecs.js';
 import type { ScopeAdmissionFailure } from '../bootstrap/readiness.js';
-import {
-  ControlAppRefusalSchema,
-  type ControlAppResult,
-  ControlAppResultSchema,
-  type ControlAppScope,
-  ControlAppScopeSchema,
-  type ControlAppWire,
-  ControlAppWireSchema,
+import type {
+  ControlAppResult,
+  ControlAppScope,
+  ControlAppWire,
 } from '../generative-kernel/native-command-codecs.js';
-import {
-  type ControlGenerativePresentationWire,
-  ControlGenerativePresentationWireSchema,
-} from '../generative-ui/native-publication-codecs.js';
-import { ITEM_DELTA_PROTOCOL_MESSAGE } from '../lib/item-delta-validation.js';
-import {
-  type ControlExecutionJournalInput,
-  ControlExecutionJournalInputSchema,
-} from '../runtime/execution-journal.js';
+import type { ControlGenerativePresentationWire } from '../generative-ui/native-publication-codecs.js';
+import type { ControlExecutionJournalInput } from '../runtime/execution-journal.js';
 import type { ExecutionStepRef } from '../runtime/execution-step-journal.js';
-import {
-  type ControlGoalCommandResult,
-  type ControlGoalInput,
-  ControlGoalInputSchema,
-} from '../runtime/goal-codecs.js';
+import type { ControlGoalCommandResult, ControlGoalInput } from '../runtime/goal-codecs.js';
 import type { IdempotentCommandReceipt } from '../runtime/idempotent-command.js';
 import type { AdmittedNanoHostAttemptRecovery } from '../runtime/nanohost-attempt-recovery.js';
-import { ControlPendingCommandResultSchema } from '../runtime/pending-request-codecs.js';
 import type { ControlPendingCommandResult } from '../runtime/pending-requests.js';
-import {
-  type ProjectWorkerBackendCleanupCommand,
-  ProjectWorkerBackendCleanupCommandSchema,
-  WorkerBackendCleanupProjectionResultSchema,
-} from '../runtime/worker-backend-cleanup-codecs.js';
+import type { ProjectWorkerBackendCleanupCommand } from '../runtime/worker-backend-cleanup-codecs.js';
 import type { WorkerBackendCleanupProjectionResult } from '../runtime/worker-backend-cleanup-projection.js';
-import {
-  type ControlWorkerRejectedEvidence,
-  ControlWorkerRejectedEvidenceSchema,
-} from '../runtime/worker-control-rejected-evidence-codecs.js';
+import type { ControlWorkerRejectedEvidence } from '../runtime/worker-control-rejected-evidence-codecs.js';
 import { WorkerImageSettlementSchema } from '../runtime/worker-image-settlements-records.js';
 import {
   StoredCollectionResultSchema,
@@ -118,27 +69,17 @@ import {
 } from '../runtime/workspace-snapshot-chain.js';
 import {
   type ControlMaterialCommandResult,
-  ControlMaterialCommandResultSchema,
   type ControlMaterialWireInput,
-  ControlMaterialWireInputSchema,
   controlMaterialTextSpans,
 } from '../workspace-materials.js';
-import {
-  type ControlAccessTokenVerification,
-  type ControlAccessTokenVerificationResult,
-  ControlAccessTokenVerificationResultSchema,
-  ControlAccessTokenVerificationSchema,
+import type {
+  ControlAccessTokenVerification,
+  ControlAccessTokenVerificationResult,
 } from './access-token-verification-codecs.js';
-import {
-  ADMIN_RECOVERY_REQUIRED,
-  type ControlAdminRecoveryInput,
-  ControlAdminRecoveryInputSchema,
-} from './admin-recovery-codecs.js';
-import {
-  type ControlAutomationScanner,
-  type ControlAutomationScannerResult,
-  ControlAutomationScannerResultSchema,
-  ControlAutomationScannerSchema,
+import type { ControlAdminRecoveryInput } from './admin-recovery-codecs.js';
+import type {
+  ControlAutomationScanner,
+  ControlAutomationScannerResult,
 } from './automation-scanner-codecs.js';
 import type {
   CommunicationWriterCommand,
@@ -151,28 +92,19 @@ import {
   ChannelInboundOriginSchema,
   ChannelInboundOutcomeSchema,
   type ControlAdmissionInput,
-  ControlAdmissionInputSchema,
   type ControlAdmissionResult,
   ControlKnowledgeAdmissionInputSchema,
   type ControlKnowledgeAdmissionResult,
-  ControlKnowledgeAdmissionResultSchema,
   type CoreSchedulerRefusal,
-  CoreSchedulerRefusalSchema,
   type CoreSchedulerResult,
-  CoreSchedulerResultSchema,
   type CoreSchedulerWire,
-  CoreSchedulerWireSchema,
   PairingAuditIntentSchema,
   WorkspaceQueueInputWriteSchema,
 } from './control-store-admission-codecs.js';
-import {
-  type ControlCapabilityCommandResult,
-  ControlCapabilityCommandResultSchema,
-  type ControlCapabilityWireInput,
-  ControlCapabilityWireInputSchema,
-  type ControlMcpItemCall,
-  ControlMcpItemCallSchema,
-  controlCapabilityText,
+import type {
+  ControlCapabilityCommandResult,
+  ControlCapabilityWireInput,
+  ControlMcpItemCall,
 } from './control-store-capability.js';
 import {
   type ControlScalarText,
@@ -184,32 +116,25 @@ import {
   controlKnowledgeContentSchema,
   decodeControlKnowledgeHead,
 } from './control-store-knowledge-heads.js';
-import { type ControlPendingPlan, ControlPendingPlanSchema } from './control-store-pending-plan.js';
+import type { ControlPendingPlan } from './control-store-pending-plan.js';
 import {
   CONTROL_PRODUCT_LIMITS,
   type ControlProductContentMount,
-  ControlProductContentMountSchema,
-  ControlProductEntrySchema,
-  ControlProductMutationSchema,
+  type ControlProductEntrySchema,
+  type ControlProductMutationSchema,
   type ControlProductOwner,
   type ControlProductTransition,
-  ControlProductTransitionSchema,
 } from './control-store-product-records.js';
-import {
-  type ControlEventAppend,
-  type ControlEventAppendResult,
-  ControlEventAppendSchema,
-  type ControlTerminalResult,
+import type {
+  ControlEventAppend,
+  ControlEventAppendResult,
+  ControlTerminalResult,
 } from './control-store-products.js';
 import {
   type ControlItemAppend,
-  ControlItemAppendSchema,
   type ControlPendingTransition,
-  ControlPendingTransitionSchema,
   type ControlPublicationInput,
-  ControlPublicationInputSchema,
   type ControlTerminalTransition,
-  ControlTerminalTransitionSchema,
   controlProductMetadataJson,
 } from './control-store-publication-codecs.js';
 import type {
@@ -224,41 +149,26 @@ import {
   type ControlCoreImageResult,
   ControlCoreImageResultSchema,
   type ControlCoreJournalInput,
-  ControlCoreJournalInputSchema,
-  ControlCoreJournalRefusalSchema,
+  type ControlCoreJournalRefusalSchema,
   ControlCoreNanoHostAcceptedFinalResultSchema,
   ControlCoreNanoHostFinalDecisionSchema,
   type ControlCoreNanoHostResultInput,
-  ControlCoreNanoHostResultInputSchema,
   type ControlNanoHostAttemptAbandonmentInput,
-  ControlNanoHostAttemptAbandonmentInputSchema,
   type ControlNanoHostFirstSubmissionInput,
-  ControlNanoHostFirstSubmissionInputSchema,
   type ControlNanoHostFirstSubmissionResult,
-  ControlNanoHostFirstSubmissionResultSchema,
   type ControlNanoHostPreparationReleaseInput,
-  ControlNanoHostPreparationReleaseInputSchema,
   type ControlNanoHostReadyBindingPreparationReleaseInput,
-  ControlNanoHostReadyBindingPreparationReleaseInputSchema,
   type ControlNanoHostTerminalReleaseInput,
-  ControlNanoHostTerminalReleaseInputSchema,
   type ControlNanoHostUnusedPreparationReleaseInput,
-  ControlNanoHostUnusedPreparationReleaseInputSchema,
-  ControlSandboxReleaseRefusalHandoffSchema,
-  SandboxReleaseRefusalAttachmentSchema,
-  UndeliveredRefusalSuccessorSchema,
+  type ControlSandboxReleaseRefusalHandoffSchema,
+  type SandboxReleaseRefusalAttachmentSchema,
+  type UndeliveredRefusalSuccessorSchema,
 } from './core-journal-codecs.js';
-import {
-  type ControlEvaluationCandidate,
-  ControlEvaluationCandidateResultSchema,
-  ControlEvaluationCandidateSchema,
-} from './evaluation-candidate-codecs.js';
+import type { ControlEvaluationCandidate } from './evaluation-candidate-codecs.js';
 import {
   type ControlExecutionAttemptInput,
-  ControlExecutionAttemptInputSchema,
   ControlExecutionAttemptRefusalSchema,
   type ControlExecutionAttemptResult,
-  ControlExecutionAttemptResultSchema,
 } from './execution-attempt-codecs.js';
 import {
   type ControlHarnessLifecycleInput,
@@ -267,17 +177,12 @@ import {
   type ControlHarnessLifecycleResult,
   ControlHarnessLifecycleResultSchema,
 } from './harness-lifecycle-codecs.js';
-import { SPLIT_STORAGE_JOURNALS, type SplitStorageOwner } from './migrate.js';
+import type { SplitStorageOwner } from './migrate.js';
 import type { NanoHostEpochPlacement } from './nanohost-epoch-invalidation.js';
-import {
-  type NanoHostRuntimeTargetTransition,
-  NanoHostRuntimeTargetTransitionSchema,
-} from './nanohost-epoch-invalidation-codecs.js';
-import {
-  type NanoHostEpochKernelInput,
-  NanoHostEpochKernelInputSchema,
-  type NanoHostEpochKernelReply,
-  NanoHostEpochKernelReplySchema,
+import type { NanoHostRuntimeTargetTransition } from './nanohost-epoch-invalidation-codecs.js';
+import type {
+  NanoHostEpochKernelInput,
+  NanoHostEpochKernelReply,
 } from './nanohost-epoch-kernel-codecs.js';
 import type { NanoHostEpochInvalidation, NanoHostEpochReceipt } from './nanohost-port.js';
 import {
@@ -288,81 +193,43 @@ import {
   NanoHostWorkerRetirementCoveredSchema,
   NanoHostWorkspaceCleanupProofSchema,
 } from './nanohost-recovery-codecs.js';
-import {
-  type ControlPrivateWorkspaceInput,
-  ControlPrivateWorkspaceInputSchema,
+import type {
+  ControlPrivateWorkspaceInput,
   ControlPrivateWorkspaceRefusalSchema,
-  ControlPrivateWorkspaceResultSchema,
 } from './private-workspace-codecs.js';
-import {
-  type ControlRemoteMcpAudit,
-  ControlRemoteMcpAuditSchema,
-} from './remote-mcp-audit-codecs.js';
-import {
-  type RepairWorkerInput,
-  RepairWorkerInputSchema,
-  type RepairWorkerReply,
-  RepairWorkerReplySchema,
-} from './repair-kernel-codecs.js';
-import {
-  type ControlResolvedAgentSetupInput,
-  ControlResolvedAgentSetupInputSchema,
+import type { ControlRemoteMcpAudit } from './remote-mcp-audit-codecs.js';
+import type { RepairWorkerInput, RepairWorkerReply } from './repair-kernel-codecs.js';
+import type {
+  ControlResolvedAgentSetupInput,
   ControlResolvedAgentSetupRefusalSchema,
-  type ControlResolvedAgentSetupResult,
-  ControlResolvedAgentSetupResultSchema,
+  ControlResolvedAgentSetupResult,
 } from './resolved-agent-setup-codecs.js';
-import { StoredWorkOwnerV1Schema } from './retained-work-metadata-v1.js';
-import {
-  type RuntimePolicyPublicationInput,
-  RuntimePolicyPublicationInputSchema,
-  type RuntimePolicyPublicationResult,
-  RuntimePolicyPublicationResultSchema,
+import type {
+  RuntimePolicyPublicationInput,
+  RuntimePolicyPublicationResult,
 } from './runtime-policy-publication.js';
 import {
   type ControlRuntimeTargetInput,
-  ControlRuntimeTargetInputSchema,
   ControlRuntimeTargetRefusalSchema,
   type ControlRuntimeTargetResult,
   ControlRuntimeTargetResultSchema,
 } from './runtime-target-codecs.js';
-import {
-  type ControlScopedNotebookSqlInput,
-  ControlScopedNotebookSqlInputSchema,
-} from './scoped-notebook-sql-codecs.js';
-import {
-  type ControlSecurityTrigger,
+import type { ControlScopedNotebookSqlInput } from './scoped-notebook-sql-codecs.js';
+import type {
+  ControlSecurityTrigger,
   ControlSecurityTriggerRefusalSchema,
-  type ControlSecurityTriggerResult,
-  ControlSecurityTriggerResultSchema,
-  ControlSecurityTriggerSchema,
+  ControlSecurityTriggerResult,
 } from './security-trigger-codecs.js';
-import {
-  type ControlServerAdminTokenDefault,
-  ControlServerAdminTokenDefaultSchema,
-} from './server-admin-token-default-codecs.js';
+import type { ControlServerAdminTokenDefault } from './server-admin-token-default-codecs.js';
 import type {
   ServerCallAdmission,
   ServerWorkIntent,
   ServerWorkReceipt,
 } from './server-work-port.js';
 import type { StorageDecision, StorageResult } from './storage-owner.js';
-import {
-  type ControlThreadReadMembershipWire,
-  ControlThreadReadMembershipWireSchema,
-  THREAD_READ_RECEIPT_INVALID,
-} from './thread-read-membership-codecs.js';
-import {
-  type ControlVaultInput,
-  ControlVaultInputSchema,
-  type ControlVaultResult,
-  ControlVaultResultSchema,
-  isControlVaultRefusal,
-  vaultNanoHostPeerScope,
-} from './vault-native-codecs.js';
-import {
-  OBSERVATION_POSITION_CONFLICT,
-  ObservationOmissionResultSchema,
-} from './work-observation-collection.js';
+import type { ControlThreadReadMembershipWire } from './thread-read-membership-codecs.js';
+import type { ControlVaultInput, ControlVaultResult } from './vault-native-codecs.js';
+import { ObservationOmissionResultSchema } from './work-observation-collection.js';
 import {
   ControlWorkObservationChunkInputSchema,
   type ControlWorkObservationCommandInput,
@@ -373,119 +240,85 @@ import {
 } from './work-observations.js';
 import {
   type ControlBackendSessionInput,
-  ControlBackendSessionInputSchema,
   ControlBackendSessionRefusalSchema,
   type ControlBackendSessionResult,
   ControlBackendSessionResultSchema,
 } from './worker-backend-session-codecs.js';
-import {
-  type ControlWorkerFinalStatusInput,
-  ControlWorkerFinalStatusInputSchema,
+import type {
+  ControlWorkerFinalStatusInput,
   ControlWorkerFinalStatusRefusalSchema,
-  type ControlWorkerFinalStatusResult,
-  ControlWorkerFinalStatusResultSchema,
+  ControlWorkerFinalStatusResult,
 } from './worker-control-final-status-codecs.js';
-import {
-  type ControlWorkerHeartbeatInput,
-  ControlWorkerHeartbeatInputSchema,
+import type {
+  ControlWorkerHeartbeatInput,
   ControlWorkerHeartbeatRefusalSchema,
-  type ControlWorkerHeartbeatResult,
-  ControlWorkerHeartbeatResultSchema,
+  ControlWorkerHeartbeatResult,
 } from './worker-control-heartbeat-codecs.js';
-import {
-  type ControlWorkerRecordInput,
-  ControlWorkerRecordInputSchema,
+import type {
+  ControlWorkerRecordInput,
   ControlWorkerRecordRefusalSchema,
-  type ControlWorkerRecordResult,
-  ControlWorkerRecordResultSchema,
+  ControlWorkerRecordResult,
 } from './worker-control-record-codecs.js';
 import {
   type ControlWorkerImageInput,
-  ControlWorkerImageInputSchema,
   ControlWorkerImageRefusalSchema,
 } from './worker-image-codecs.js';
 import {
   type ControlWorkerStorageInput,
-  ControlWorkerStorageInputSchema,
   ControlWorkerStorageRefusalSchema,
   ControlWorkerStorageResultSchema,
 } from './worker-storage-binding-codecs.js';
-import {
-  type ControlWorkspaceApplyPlan,
-  ControlWorkspaceApplyPlanSchema,
-} from './workspace-apply-plan-codecs.js';
-import {
-  type ControlWorkspaceBackendHandoff,
+import type { ControlWorkspaceApplyPlan } from './workspace-apply-plan-codecs.js';
+import type {
+  ControlWorkspaceBackendHandoff,
   ControlWorkspaceBackendHandoffRefusalSchema,
-  type ControlWorkspaceBackendHandoffResult,
-  ControlWorkspaceBackendHandoffResultSchema,
-  ControlWorkspaceBackendHandoffSchema,
+  ControlWorkspaceBackendHandoffResult,
 } from './workspace-backend-handoff-codecs.js';
-import {
-  type ControlWorkspaceBaseline,
+import type {
+  ControlWorkspaceBaseline,
   ControlWorkspaceBaselineRefusalSchema,
-  ControlWorkspaceBaselineSchema,
 } from './workspace-baseline-codecs.js';
-import {
-  type ControlWorkspaceCapture,
+import type {
+  ControlWorkspaceCapture,
   ControlWorkspaceCaptureRefusalSchema,
-  type ControlWorkspaceCaptureResult,
-  ControlWorkspaceCaptureResultSchema,
-  ControlWorkspaceCaptureSchema,
+  ControlWorkspaceCaptureResult,
 } from './workspace-capture-codecs.js';
-import {
-  type ControlWorkspaceDeletionInput,
-  ControlWorkspaceDeletionInputSchema,
-  type ControlWorkspaceDeletionResult,
-  ControlWorkspaceDeletionResultSchema,
+import type {
+  ControlWorkspaceDeletionInput,
+  ControlWorkspaceDeletionResult,
 } from './workspace-deletion-codecs.js';
-import {
-  type ControlRecoverySourceReactivationInput,
-  ControlRecoverySourceReactivationInputSchema,
+import type {
+  ControlRecoverySourceReactivationInput,
   ControlRecoverySourceReactivationRefusalSchema,
 } from './workspace-reactivation-codecs.js';
 import type { WorkspaceRecoveryCliReport } from './workspace-recovery-cli.js';
-import {
-  type ControlWorkspaceRecoveryDecision,
+import type {
+  ControlWorkspaceRecoveryDecision,
   ControlWorkspaceRecoveryDecisionRefusalSchema,
   ControlWorkspaceRecoveryDecisionResultSchema,
-  ControlWorkspaceRecoveryDecisionSchema,
 } from './workspace-recovery-decision-codecs.js';
-import {
-  type ControlRecoveryTargetPreparationInput,
-  ControlRecoveryTargetPreparationInputSchema,
-  type ControlRecoveryTargetRegistrationInput,
-  ControlRecoveryTargetRegistrationInputSchema,
+import type {
+  ControlRecoveryTargetPreparationInput,
+  ControlRecoveryTargetRegistrationInput,
   ControlRecoveryTargetRegistrationRefusalSchema,
-  ControlRecoveryTargetRegistrationResultSchema,
 } from './workspace-recovery-target-codecs.js';
-import {
-  type ControlWorkspaceReviewDecision,
-  ControlWorkspaceReviewDecisionResultSchema,
-  ControlWorkspaceReviewDecisionSchema,
-  type ControlWorkspaceReviewFinish,
-  ControlWorkspaceReviewFinishSchema,
-  WORKSPACE_REVIEW_REFUSALS,
+import type {
+  ControlWorkspaceReviewDecision,
+  ControlWorkspaceReviewFinish,
 } from './workspace-review-codecs.js';
 import {
   type ControlCoreSharing,
   ControlCoreSharingActorSchema,
   type ControlCoreSharingRefusal,
-  ControlCoreSharingRefusalSchema,
   type ControlCoreSharingResult,
-  ControlCoreSharingResultSchema,
-  ControlCoreSharingSchema,
 } from './workspace-sharing-codecs.js';
-import {
-  type ControlWorkspaceStageReview,
+import type {
+  ControlWorkspaceStageReview,
   ControlWorkspaceStageReviewRefusalSchema,
-  ControlWorkspaceStageReviewSchema,
 } from './workspace-stage-review-codecs.js';
-import {
-  type ControlWorkspaceTakeover,
+import type {
+  ControlWorkspaceTakeover,
   ControlWorkspaceTakeoverRefusalSchema,
-  ControlWorkspaceTakeoverResultSchema,
-  ControlWorkspaceTakeoverSchema,
 } from './workspace-takeover-codecs.js';
 
 /** Internal wire version; effect-bearing initialization requires matching peers, not a retained-format migration. */
@@ -651,24 +484,6 @@ export function readControlSchemaApplicationInput(
   return input;
 }
 
-/** The original prepared boot event under its exact Core Audit identity. */
-export const ControlBootAuditInputSchema = AuditEventSchema.extend({
-  category: z.literal('system'),
-  workspaceId: z.null(),
-  turnId: z.null(),
-  createdAt: TimestampSchema,
-  occurredAt: TimestampSchema,
-  kernelEvidence: KernelAuditEvidenceSchema,
-}).refine((event) => {
-  const evidence = event.kernelEvidence;
-  return (
-    'bootId' in evidence &&
-    event.action === evidence.kind &&
-    event.resource === `server:boot:${evidence.bootId}` &&
-    event.id === deriveEntityId('aud', [evidence.bootId, evidence.kind.slice('boot.'.length)])
-  );
-});
-
 /** Validated lifecycle facts; this wire carries neither SQL nor a new durable record. */
 export type ControlBootAuditInput = z.infer<typeof AuditEventSchema> & {
   readonly createdAt: string;
@@ -759,12 +574,10 @@ export const ControlProvenanceResultSchema = z.union([
   ObservationOmissionResultSchema,
 ]);
 
-/** Fixed reference placement, batching and per-database pending admission bounds. */
+/** Fixed writer placement and per-database pending admission bounds. */
 export const CONTROL_WORKER_LIMITS = {
   /** Additional Workspace databases share these hosts; the server has its own host. */
   workspaceWorkers: 4,
-  batchTransitions: 32,
-  batchWaitMs: 5,
   pendingTransitions: 1024,
   /** Includes the active publication; one Turn cannot reserve the whole database budget. */
   pendingTurnTransitions: 8,
@@ -815,45 +628,6 @@ export interface ServerOwnerDescriptor<
 > {
   readonly owner: Owner;
 }
-
-// Validate the private wire shape here. The native handler validates the original
-// placement, request identity, input digest and receipt against retained state.
-const nanoHostEpochPlacement = z.strictObject({
-  deploymentId: z.string().min(1),
-  runtimeTargetId: z.string().min(1),
-  physicalEpoch: NanoHostPhysicalEpochSchema,
-  generation: z.string().regex(/^[1-9][0-9]*$/u),
-}) satisfies z.ZodType<NanoHostEpochPlacement>;
-
-const nanoHostHolderIds = z.array(z.string().min(1));
-const nanoHostEpochIntent = z.strictObject({
-  deploymentId: nanoHostEpochPlacement.shape.deploymentId,
-  sourceOwner: z.literal('nanohost'),
-  verb: z.literal('fence-vault-epoch'),
-  occurrenceKey: z.string().min(1),
-  requestId: z.string().min(1),
-  expectedGeneration: nanoHostEpochPlacement.shape.generation,
-  inputDigest: z.string().min(1),
-  target: z.strictObject({
-    runtimeTargetId: nanoHostEpochPlacement.shape.runtimeTargetId,
-    physicalEpoch: nanoHostEpochPlacement.shape.physicalEpoch,
-    holderReceiptIds: nanoHostHolderIds,
-  }),
-}) satisfies z.ZodType<NanoHostEpochInvalidation>;
-
-const nanoHostReceiptFields = { intent: nanoHostEpochIntent, receiptDigest: z.string().min(1) };
-const nanoHostEpochReceipt = z.discriminatedUnion('disposition', [
-  z.strictObject({
-    ...nanoHostReceiptFields,
-    disposition: z.literal('applied'),
-    result: z.strictObject({ fencedHolderReceiptIds: nanoHostHolderIds }),
-  }),
-  z.strictObject({
-    ...nanoHostReceiptFields,
-    disposition: z.literal('refused'),
-    reason: z.string().min(1),
-  }),
-]) satisfies z.ZodType<NanoHostEpochReceipt>;
 
 /** Build results and defaults whose writes complete in the NanoHost file. */
 export type NanoHostLocalWorkerImageInput =
@@ -1061,109 +835,6 @@ const nanoHostCaptureGateInput = z.union([
 /** Scope of one storage-worker capture gate read. */
 export type NanoHostCaptureGateInput = z.infer<typeof nanoHostCaptureGateInput>;
 
-const nanoHostOwnerMutationSchema = z.discriminatedUnion('kind', [
-  z.strictObject({
-    kind: z.literal('capture-gate'),
-    input: nanoHostCaptureGateInput,
-  }),
-  z.strictObject({ kind: z.literal('transport'), input: ControlNanoHostTransportInputSchema }),
-  z.strictObject({
-    kind: z.literal('runtime-target'),
-    input: NanoHostRuntimeTargetTransitionSchema,
-  }),
-  z.strictObject({ kind: z.literal('begin-retirement'), input: nanoHostEpochPlacement }),
-  z.strictObject({ kind: z.literal('stage-invalidation'), input: nanoHostEpochIntent }),
-  z.strictObject({
-    kind: z.literal('settle-invalidation'),
-    input: nanoHostEpochReceipt,
-    coveredPlacement: nanoHostEpochPlacement.optional(),
-  }),
-  z.strictObject({
-    kind: z.literal('harness-lifecycle'),
-    input: ControlHarnessLifecycleInputSchema.nanoHostLocal,
-  }),
-  z.strictObject({
-    kind: z.literal('harness-turn-lifecycle'),
-    input: nanoHostHarnessTurnInput,
-    coreIdentity: z.string().regex(/^\d+:\d+$/),
-  }),
-  z.strictObject({
-    kind: z.literal('sandbox-release-refusal-drain'),
-    executionId: z.string().regex(/^sandbox-release-refusal:sha256:[a-f0-9]{64}$/),
-    coreIdentity: z.string().regex(/^\d+:\d+$/),
-  }),
-  z.strictObject({
-    kind: z.literal('sandbox-release-refusal-detach'),
-    input: ControlSandboxReleaseRefusalHandoffSchema,
-    attachment: SandboxReleaseRefusalAttachmentSchema.nullable(),
-    coreIdentity: z.string().regex(/^\d+:\d+$/),
-    workspaceIdentity: z.string().regex(/^\d+:\d+$/),
-  }),
-  z.strictObject({
-    kind: z.literal('undelivered-refusal-successor'),
-    input: UndeliveredRefusalSuccessorSchema,
-    coreIdentity: z.string().regex(/^\d+:\d+$/),
-    workspaceIdentity: z.string().regex(/^\d+:\d+$/),
-  }),
-  z.strictObject({
-    kind: z.literal('harness-idle-sandbox'),
-    input: nanoHostIdleSandboxInput,
-    coreIdentity: z.string().regex(/^\d+:\d+$/),
-    authority: nanoHostIdleSandboxAuthority,
-  }),
-  z.strictObject({
-    kind: z.literal('worker-image'),
-    input: ControlWorkerImageInputSchema.refine(
-      (input) => input.kind === 'environment' || input.value.operation === 'image.build'
-    ),
-  }),
-  z.strictObject({
-    kind: z.literal('prepared-image-result'),
-    input: nanoHostPreparedImageResult,
-  }),
-  z.strictObject({
-    kind: z.literal('backend-session'),
-    input: ControlBackendSessionInputSchema.refine(
-      (input) =>
-        input.kind === 'handoff' || (input.kind === 'transition' && input.toState !== 'launching')
-    ),
-    coreIdentity: z
-      .string()
-      .regex(/^\d+:\d+$/)
-      .optional(),
-  }),
-  z.strictObject({
-    kind: z.literal('backend-session-materialize'),
-    input: ControlBackendSessionInputSchema.refine((input) => input.kind === 'materializing'),
-    coreIdentity: z.string().regex(/^\d+:\d+$/),
-  }),
-  z.strictObject({
-    kind: z.literal('recovery-classification'),
-    input: nanoHostRecoveryClassificationInput,
-  }),
-  z.strictObject({
-    kind: z.literal('cleanup-only-classification'),
-    input: cleanupOnlyClassification,
-  }),
-  z.strictObject({
-    kind: z.literal('worker-storage-binding'),
-    input: ControlWorkerStorageInputSchema.refine((input) => input.kind !== 'purge-pending'),
-    reservation: z
-      .strictObject({
-        attemptId: z.string().min(1),
-        coreIdentity: z.string().regex(/^\d+:\d+$/),
-        incarnationId: z.string().min(1),
-        sandboxId: z.string().min(1),
-      })
-      .optional(),
-  }),
-  z.strictObject({
-    kind: z.literal('worker-storage-purge'),
-    input: ControlWorkerStorageInputSchema.refine((input) => input.kind === 'purge-pending'),
-    coreIdentity: z.string().regex(/^\d+:\d+$/),
-  }),
-]);
-
 /** Original local tuples posted only on a specific acknowledged NanoHost opening. */
 export type NanoHostOwnerMutation =
   | {
@@ -1365,24 +1036,6 @@ const nanoHostDecisionPeers = z.strictObject({
   workspaceIdentity: z.string().regex(/^\d+:\d+$/),
 });
 
-const nanoHostTerminalReleaseResult = z.union([
-  z.strictObject({
-    state: z.literal('settled'),
-    receipt: z.strictObject({
-      execution: z.strictObject({
-        owner: z.strictObject({ kind: z.literal('server') }),
-        executionId: z.string().min(1).max(128),
-      }),
-      stepId: z.string().min(1).max(128),
-    }),
-  }),
-  z.strictObject({
-    state: z.literal('conflict'),
-    refusal: z.enum(['idempotency_key_conflict', 'revision_conflict']).optional(),
-  }),
-  z.strictObject({ state: z.literal('unknown') }),
-]);
-
 const nanoHostCoreReadPeer = z.strictObject({
   openingRequestId: z.number().int().nonnegative().safe(),
   ownerIdentity: z.string().regex(/^\d+:\d+$/),
@@ -1480,56 +1133,8 @@ export type CommunicationKernelReply =
       value: KernelValue<ReturnType<ControlKernelStore['inspectPairingAudit']>>;
     };
 
-const communicationReceiptDigest = z.string().regex(/^sha256:[a-f0-9]{64}$/);
-const channelReceipt = z.strictObject({
-  intent: ChannelInboundEnvelopeSchema,
-  disposition: z.literal('applied'),
-  receiptDigest: communicationReceiptDigest,
-  result: ChannelInboundOutcomeSchema,
-});
-const pairingReceipt = z.strictObject({
-  intent: PairingAuditIntentSchema,
-  disposition: z.literal('applied'),
-  receiptDigest: communicationReceiptDigest,
-  result: z.strictObject({ eventId: AuditEventSchema.shape.id }),
-});
 const receiptHold = z.strictObject({ state: z.enum(['conflict', 'unknown']) });
 const receiptAbsent = z.strictObject({ state: z.literal('absent') });
-const settledChannel = z.strictObject({ state: z.literal('settled'), receipt: channelReceipt });
-const settledPairing = z.strictObject({ state: z.literal('settled'), receipt: pairingReceipt });
-const communicationKernelReplySchema = z.discriminatedUnion('kind', [
-  z.strictObject({
-    kind: z.literal('reserve'),
-    value: z.strictObject({
-      state: z.enum(['reserved-now', 'inspect-original', 'conflict', 'unknown']),
-    }),
-  }),
-  z.strictObject({
-    kind: z.literal('bind'),
-    value: z.strictObject({
-      state: z.enum(['bound-now', 'inspect-original', 'conflict', 'unknown']),
-    }),
-  }),
-  z.strictObject({
-    kind: z.literal('settle'),
-    value: z.union([settledChannel, receiptHold]),
-  }),
-  z.strictObject({
-    kind: z.literal('inspect'),
-    value: z.union([
-      z.strictObject({ state: z.literal('unknown') }),
-      receiptAbsent,
-      z.strictObject({ state: z.literal('reserved'), envelope: ChannelInboundEnvelopeSchema }),
-      z.strictObject({ state: z.literal('origin-bound'), origin: ChannelInboundOriginSchema }),
-      settledChannel.extend({ origin: ChannelInboundOriginSchema.nullable() }),
-    ]),
-  }),
-  z.strictObject({ kind: z.literal('relay-audit'), value: z.union([settledPairing, receiptHold]) }),
-  z.strictObject({
-    kind: z.literal('inspect-audit'),
-    value: z.union([settledPairing, receiptHold, receiptAbsent]),
-  }),
-]);
 
 const serverWorkDigest = z.string().regex(/^sha256:[a-f0-9]{64}$/u);
 const serverWorkIntentFields = {
@@ -1636,10 +1241,6 @@ const serverWorkRouteLineage = z.strictObject({
   entry: GatewayRouteLineageEntrySchema,
   entryIndex: z.number().int().nonnegative().optional(),
 });
-const serverWorkTurnProgress = z.strictObject({
-  products: z.array(ControlProductMutationSchema).max(CONTROL_PRODUCT_LIMITS.entries),
-  entries: z.array(ControlProductEntrySchema).max(CONTROL_PRODUCT_LIMITS.entries),
-});
 
 const serverWorkObservation = z.strictObject({
   threadId: z.string().min(1),
@@ -1661,38 +1262,6 @@ const serverWorkObservation = z.strictObject({
     )
     .max(CONTROL_PRODUCT_LIMITS.entries),
 });
-const serverWorkOwnerMutationSchema = z.discriminatedUnion('kind', [
-  z.strictObject({
-    kind: z.literal('stage'),
-    intent: serverWorkIntent,
-    payload: z.string().max(CONTROL_PRODUCT_LIMITS.payloadBytes),
-  }),
-  z.strictObject({ kind: z.literal('settle'), receipt: serverWorkReceipt }),
-  z.strictObject({
-    kind: z.literal('claim-contact'),
-    receipt: serverWorkAppliedReceipt.extend({ intent: serverCallAdmission }),
-  }),
-  z.strictObject({ kind: z.literal('stage-knowledge'), input: serverKnowledgeCommand }),
-  z.strictObject({
-    kind: z.literal('append-observation'),
-    admission: serverWorkTurnAdmission,
-    input: serverWorkObservation,
-  }),
-  z.strictObject({
-    kind: z.literal('write-route-lineage'),
-    receipt: serverWorkAppliedReceipt.extend({ intent: serverCallAdmission }),
-    input: serverWorkRouteLineage,
-  }),
-  z.strictObject({
-    kind: z.literal('publish-turn-progress'),
-    admission: serverWorkTurnAdmission,
-    input: serverWorkTurnProgress,
-  }),
-  z.strictObject({
-    kind: z.literal('publish-containment'),
-    record: ServerEvidenceBundleRecordSchema.extend({ rawEvidenceRefs: z.tuple([]) }),
-  }),
-]);
 
 export type ServerWorkOwnerMutation =
   | { readonly kind: 'stage'; readonly intent: ServerWorkIntent; readonly payload: string }
@@ -1855,7 +1424,6 @@ export type ControlWorkerCommand =
       | {
           readonly operation: 'capability';
           readonly input: ControlCapabilityWireInput;
-          readonly immediate?: boolean;
           readonly content?: ArrayBuffer;
         }
       | { readonly operation: 'provenance'; readonly input: ControlProvenanceInput }
@@ -2117,15 +1685,6 @@ export type ControlWorkerRequest = ControlWorkerCommand & {
   readonly id: number;
 };
 
-/** One eligible same-Turn prefix, transported atomically into existing per-request slots. */
-export interface ControlProductCohort {
-  readonly version: typeof CONTROL_WORKER_VERSION;
-  readonly operation: 'products';
-  readonly requests: readonly Extract<ControlWorkerRequest, { operation: 'products' }>[];
-  /** First-idle progress and causal barriers bypass intentional writer coalescing. */
-  readonly immediate: boolean;
-}
-
 /** Counts envelopes and complete cloned backing before copying binary payloads. */
 export function controlWorkerInputBytes(
   command: ControlWorkerCommand | ControlWorkerRequest
@@ -2137,6 +1696,10 @@ export function controlWorkerInputBytes(
       // Read the original holder: Buffer.toJSON otherwise hides its cloned backing.
       const original = this[key];
       if (typeof original === 'bigint') return original.toString();
+      if (original instanceof SharedArrayBuffer) {
+        binaryBytes += original.byteLength;
+        return null;
+      }
       if (original instanceof ArrayBuffer || ArrayBuffer.isView(original)) {
         // Scalar/Material binary and range echo share one reservation; other backing is counted.
         if (
@@ -2173,43 +1736,6 @@ export function controlWorkerInputBytes(
     }
   );
   return Buffer.byteLength(json) + binaryBytes;
-}
-
-/** Validates a finite same-Turn Item/event cohort before any member is admitted. */
-export function isControlProductCohort(value: unknown): value is ControlProductCohort {
-  if (
-    !isRecord(value) ||
-    !exactFields(value, ['version', 'operation', 'requests', 'immediate']) ||
-    value.version !== CONTROL_WORKER_VERSION ||
-    value.operation !== 'products' ||
-    typeof value.immediate !== 'boolean' ||
-    !Array.isArray(value.requests) ||
-    value.requests.length === 0 ||
-    value.requests.length > CONTROL_WORKER_LIMITS.batchTransitions
-  )
-    return false;
-  let first: Extract<ControlWorkerRequest, { operation: 'products' }> | undefined;
-  for (const [index, request] of value.requests.entries()) {
-    if (!isControlWorkerRequest(request) || request.operation !== 'products') return false;
-    const { products, entries, pending, journalIntents } = request.transition;
-    if (
-      products.length !== 1 ||
-      products[0]?.kind !== 'turn' ||
-      entries.length !== 1 ||
-      products[0].record.id !== entries[0]?.turnId ||
-      pending?.length ||
-      journalIntents?.length
-    )
-      return false;
-    first ??= request;
-    if (
-      request.database !== first.database ||
-      entries[0]?.turnId !== first.transition.entries[0]?.turnId ||
-      request.id !== first.id + index
-    )
-      return false;
-  }
-  return true;
 }
 
 /** Closed failure categories; SQL text, bindings and native error messages are not returned. */
@@ -2726,17 +2252,6 @@ export type ControlWorkerReply = {
 );
 
 /** Checks cloneable SQLite values without accepting non-finite or executable content. */
-export function isControlSqlValue(value: unknown): value is ControlSqlValue {
-  return (
-    value === null ||
-    typeof value === 'string' ||
-    typeof value === 'bigint' ||
-    (typeof value === 'number' && Number.isFinite(value)) ||
-    (value instanceof Uint8Array && !(value.buffer instanceof SharedArrayBuffer))
-  );
-}
-
-/** Recognizes data records, not dates, binary buffers, arrays or other native objects. */
 function isRecord(value: unknown): value is Record<string, unknown> {
   if (value === null || typeof value !== 'object') return false;
   const prototype = Object.getPrototypeOf(value);
@@ -2744,518 +2259,122 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 }
 
 /** Checks a materialized result; no iterator or callback may cross the boundary. */
-function isSqlResult(value: unknown): boolean {
-  if (!isRecord(value)) return false;
-  const result = value;
-  if (result.mode === 'run') {
-    return (
-      Number.isSafeInteger(result.changes) &&
-      (result.changes as number) >= 0 &&
-      (typeof result.lastInsertRowid === 'bigint' || Number.isSafeInteger(result.lastInsertRowid))
-    );
-  }
+/** Runtime operation names for the private worker envelope. */
+const controlWorkerOperations = {
+  'access-token-lifecycle': true,
+  'access-token-verification': true,
+  'admin-recovery': true,
+  'app-kernel': true,
+  'automation-scanner': true,
+  'backend-session': true,
+  'better-auth': true,
+  'boot-audit': true,
+  'bootstrap-consume': true,
+  'bootstrap-ensure': true,
+  capability: true,
+  checkpoint: true,
+  close: true,
+  'communication-kernel': true,
+  'communication-owner': true,
+  'core-journal': true,
+  'core-sharing': true,
+  'evaluation-candidate': true,
+  event: true,
+  'execution-attempt': true,
+  'generative-presentation': true,
+  goal: true,
+  'harness-lifecycle': true,
+  item: true,
+  journal: true,
+  'local-identity': true,
+  material: true,
+  'nanohost-epoch-kernel': true,
+  'nanohost-first-submission': true,
+  'nanohost-owner': true,
+  'nanohost-terminal-release': true,
+  'nanohost-transport': true,
+  observation: true,
+  open: true,
+  pending: true,
+  'private-workspace': true,
+  products: true,
+  'project-cleanup': true,
+  provenance: true,
+  publication: true,
+  reclaim: true,
+  'recovery-capture': true,
+  'recovery-capture-pin': true,
+  'recovery-cleanup': true,
+  'recovery-history': true,
+  'recovery-move-out': true,
+  'recovery-safety': true,
+  'recovery-seal': true,
+  'recovery-source-reactivation': true,
+  'recovery-target-preparation': true,
+  'recovery-target-registration': true,
+  'remote-mcp-audit': true,
+  'repair-kernel': true,
+  'resolved-agent-setup': true,
+  review: true,
+  'runtime-policy-publication': true,
+  'runtime-target': true,
+  'schema-application': true,
+  'scoped-notebook-sql': true,
+  'security-trigger': true,
+  'server-admin-token-default': true,
+  'server-work-kernel': true,
+  'server-work-owner': true,
+  shutdown: true,
+  'standalone-audit': true,
+  terminal: true,
+  'thread-read-membership': true,
+  transition: true,
+  vault: true,
+  'worker-control-evidence': true,
+  'worker-control-final-status': true,
+  'worker-control-heartbeat': true,
+  'worker-control-record': true,
+  'worker-image': true,
+  'worker-storage-binding': true,
+  'workspace-apply-plan': true,
+  'workspace-backend-handoff': true,
+  'workspace-baseline': true,
+  'workspace-capture': true,
+  'workspace-deletion': true,
+  'workspace-queue-input': true,
+  'workspace-recovery-decision': true,
+  'workspace-review-decision': true,
+  'workspace-review-finish': true,
+  'workspace-stage-review': true,
+  'workspace-takeover': true,
+  write: true,
+} satisfies Record<ControlWorkerCommand['operation'], true>;
+
+function isWorkerOperation(value: unknown): value is ControlWorkerCommand['operation'] {
+  return typeof value === 'string' && Object.hasOwn(controlWorkerOperations, value);
+}
+
+function hasWorkerHeader(value: Record<string, unknown>): boolean {
   return (
-    result.mode === 'get' &&
-    (result.row === null ||
-      (isRecord(result.row) && Object.values(result.row).every(isControlSqlValue)))
+    value.version === CONTROL_WORKER_VERSION &&
+    Number.isSafeInteger(value.id) &&
+    (value.id as number) >= 0
   );
 }
 
-/** Validates only a trusted, bounded domain refusal, never an arbitrary native exception or SQL message. */
-function isDomainRefusal(value: unknown): value is ControlWorkerDomainRefusal {
-  if (isRecord(value) && value.operation === 'observation')
-    return (
-      value.code === OBSERVATION_POSITION_CONFLICT.code &&
-      value.message === OBSERVATION_POSITION_CONFLICT.message &&
-      value.status === OBSERVATION_POSITION_CONFLICT.status &&
-      exactFields(value, ['operation', 'code', 'message', 'status'])
-    );
-  if (isRecord(value) && value.operation === 'security-trigger')
-    return ControlSecurityTriggerRefusalSchema.safeParse(value).success;
-  if (isRecord(value) && value.operation === 'automation-scanner')
-    return (
-      value.code === 'unsupported_retained_format' &&
-      value.message === 'Unsupported retained record format.' &&
-      value.status === 409 &&
-      exactFields(value, ['operation', 'code', 'message', 'status'])
-    );
-  if (isRecord(value) && value.operation === 'recovery-source-reactivation')
-    return ControlRecoverySourceReactivationRefusalSchema.safeParse(value).success;
-  if (
-    isRecord(value) &&
-    (value.operation === 'recovery-target-registration' ||
-      value.operation === 'recovery-target-preparation')
-  )
-    return ControlRecoveryTargetRegistrationRefusalSchema.safeParse(value).success;
-  if (isRecord(value) && value.operation === 'private-workspace')
-    return ControlPrivateWorkspaceRefusalSchema.safeParse(value).success;
-  if (isRecord(value) && value.operation === 'resolved-agent-setup')
-    return ControlResolvedAgentSetupRefusalSchema.safeParse(value).success;
-  if (isRecord(value) && value.operation === 'workspace-stage-review')
-    return ControlWorkspaceStageReviewRefusalSchema.safeParse(value).success;
-  if (isRecord(value) && value.operation === 'workspace-recovery-decision')
-    return ControlWorkspaceRecoveryDecisionRefusalSchema.safeParse(value).success;
-  if (isRecord(value) && value.operation === 'workspace-takeover')
-    return ControlWorkspaceTakeoverRefusalSchema.safeParse(value).success;
-  if (isRecord(value) && value.operation === 'workspace-capture')
-    return ControlWorkspaceCaptureRefusalSchema.safeParse(value).success;
-  if (isRecord(value) && value.operation === 'workspace-baseline')
-    return ControlWorkspaceBaselineRefusalSchema.safeParse(value).success;
-  if (isRecord(value) && value.operation === 'workspace-backend-handoff')
-    return ControlWorkspaceBackendHandoffRefusalSchema.safeParse(value).success;
-  if (
-    isRecord(value) &&
-    (value.operation === 'workspace-review-decision' ||
-      value.operation === 'workspace-review-finish')
-  ) {
-    const facts =
-      typeof value.code === 'string' && Object.hasOwn(WORKSPACE_REVIEW_REFUSALS, value.code)
-        ? WORKSPACE_REVIEW_REFUSALS[value.code as keyof typeof WORKSPACE_REVIEW_REFUSALS]
-        : undefined;
-    return (
-      !!facts &&
-      exactFields(value, ['operation', 'code', 'message', 'status']) &&
-      value.message === facts.message &&
-      value.status === facts.status
-    );
-  }
-  if (isRecord(value) && value.operation === 'workspace-apply-plan')
-    return (
-      exactFields(value, ['operation', 'code', 'message', 'status']) &&
-      typeof value.message === 'string' &&
-      Buffer.byteLength(value.message) <= CONTROL_PRODUCT_LIMITS.metadataBytes &&
-      ((value.code === 'workspace_sync_review_failed' &&
-        value.status === 404 &&
-        value.message === 'Workspace apply plan replay conflict.') ||
-        (value.code === 'unsupported_retained_format' &&
-          value.status === 409 &&
-          value.message === 'Unsupported retained record format.'))
-    );
-
-  if (isRecord(value) && value.operation === 'core-journal')
-    return ControlCoreJournalRefusalSchema.safeParse(value).success;
-  if (isRecord(value) && value.operation === 'worker-image')
-    return ControlWorkerImageRefusalSchema.safeParse(value).success;
-  if (isRecord(value) && value.operation === 'nanohost-owner')
-    return NanoHostOwnerRefusalSchema.safeParse(value).success;
-  if (isRecord(value) && value.operation === 'communication-owner')
-    return communicationOwnerRefusalSchema.safeParse(value).success;
-  if (isRecord(value) && value.operation === 'runtime-target')
-    return ControlRuntimeTargetRefusalSchema.safeParse(value).success;
-  if (isRecord(value) && value.operation === 'backend-session')
-    return ControlBackendSessionRefusalSchema.safeParse(value).success;
-  if (isRecord(value) && value.operation === 'worker-control-record')
-    return ControlWorkerRecordRefusalSchema.safeParse(value).success;
-  if (isRecord(value) && value.operation === 'worker-control-heartbeat')
-    return ControlWorkerHeartbeatRefusalSchema.safeParse(value).success;
-  if (isRecord(value) && value.operation === 'worker-control-final-status')
-    return ControlWorkerFinalStatusRefusalSchema.safeParse(value).success;
-  if (isRecord(value) && value.operation === 'execution-attempt')
-    return ControlExecutionAttemptRefusalSchema.safeParse(value).success;
-  if (isRecord(value) && value.operation === 'nanohost-first-submission')
-    return nanoHostFirstSubmissionRefusalSchema.safeParse(value).success;
-  if (isRecord(value) && value.operation === 'harness-lifecycle')
-    return ControlHarnessLifecycleRefusalSchema.safeParse(value).success;
-  if (isRecord(value) && value.operation === 'worker-storage-binding')
-    return ControlWorkerStorageRefusalSchema.safeParse(value).success;
-  if (
-    isRecord(value) &&
-    value.operation === 'transition' &&
-    ['decoder', 'authority', 'transition', 'turn'].includes(String(value.kind))
-  )
-    return (
-      Buffer.byteLength(JSON.stringify(value)) <= CONTROL_PRODUCT_LIMITS.metadataBytes &&
-      CoreSchedulerRefusalSchema.safeParse(value).success
-    );
-  if (isRecord(value) && value.operation === 'core-sharing')
-    return ControlCoreSharingRefusalSchema.safeParse(value).success;
-  if (isRecord(value) && value.operation === 'schema-application')
-    return ControlSchemaApplicationRefusalSchema.safeParse(value).success;
-
-  if (isRecord(value) && value.operation === 'app-kernel')
-    return ControlAppRefusalSchema.safeParse(value).success;
-
-  return (
-    isRecord(value) &&
-    exactFields(value, ['operation', 'code', 'message', 'status'], ['kind']) &&
-    (value.kind === undefined ||
-      (value.operation === 'capability' &&
-        ['operation', 'mcp', 'turn', 'pending', 'ledger'].includes(String(value.kind)))) &&
-    (value.kind !== 'ledger' ||
-      (value.operation === 'capability' &&
-        value.code === 'capability_ledger_refused' &&
-        value.status === 409)) &&
-    // This reserved owner refusal carries no native exception text or SQL details.
-    (value.code !== 'unsupported_retained_format' ||
-      ((value.operation === 'goal' || value.operation === 'capability') &&
-        value.message === 'Unsupported retained record format.' &&
-        value.status === 409)) &&
-    ((['event', 'products', 'transition', 'terminal', 'publication', 'server-work-owner'].includes(
-      String(value.operation)
-    ) &&
-      value.code === 'core.protocol.invalid_delta' &&
-      value.message === ITEM_DELTA_PROTOCOL_MESSAGE &&
-      value.status === 409) ||
-      (value.operation === 'provenance' &&
-        value.code === 'conflict' &&
-        value.status === 409 &&
-        ['Runtime evidence replay conflict.', 'Runtime provenance replay conflict.'].includes(
-          String(value.message)
-        )) ||
-      ((value.operation === 'item' || value.operation === 'event') &&
-        value.code === 'conflict' &&
-        value.status === 409) ||
-      (value.operation === 'vault' &&
-        isControlVaultRefusal(value.code, value.message, value.status)) ||
-      (value.operation === 'nanohost-transport' &&
-        isNanoHostTransportAdminRefusal(value.code, value.message, value.status)) ||
-      (value.operation === 'better-auth' &&
-        isBetterAuthRefusal(value.code, value.message, value.status)) ||
-      (value.operation === 'admin-recovery' &&
-        value.status === 409 &&
-        value.code === 'recovery_required' &&
-        value.message === ADMIN_RECOVERY_REQUIRED) ||
-      (value.operation === 'thread-read-membership' &&
-        value.status === 409 &&
-        value.code === 'recovery_required' &&
-        value.message === THREAD_READ_RECEIPT_INVALID) ||
-      (value.operation === 'generative-presentation' &&
-        value.status === 409 &&
-        ((value.code === 'idempotency_key_conflict' &&
-          value.message === 'The requestId was already used for different command input.') ||
-          (value.code === 'recovery_required' &&
-            [
-              'Interrupted presentation publication requires recovery.',
-              'Interrupted answer publication requires recovery.',
-            ].includes(String(value.message))))) ||
-      value.operation === 'goal' ||
-      value.operation === 'capability' ||
-      value.operation === 'pending' ||
-      ((value.operation === 'products' || value.operation === 'transition') &&
-        ['request_executing', 'thread_busy', 'conflict'].includes(String(value.code)) &&
-        value.status === 409) ||
-      ((value.operation === 'material' ||
-        value.operation === 'review' ||
-        value.operation === 'evaluation-candidate') &&
-        ((['stale', 'conflict', 'recovery_required', 'idempotency_key_conflict'].includes(
-          String(value.code)
-        ) &&
-          value.status === 409) ||
-          (['source_digest_mismatch', 'invalid_request'].includes(String(value.code)) &&
-            value.status === 400) ||
-          (value.code === 'not_found' && value.status === 404))) ||
-      (value.operation === 'transition' &&
-        ((value.code === 'invalid_request' && value.status === 400) ||
-          ((value.code === 'recovery_required' || value.code === 'idempotency_key_conflict') &&
-            value.status === 409)))) &&
-    typeof value.code === 'string' &&
-    value.code.length > 0 &&
-    value.code.length <= 128 &&
-    typeof value.message === 'string' &&
-    Buffer.byteLength(value.message) <= CONTROL_PRODUCT_LIMITS.metadataBytes &&
-    Number.isInteger(value.status) &&
-    (value.status as number) >= 400 &&
-    (value.status as number) <= 599
-  );
-}
-
-/**
- * Checks worker replies before a caller promise can be completed.
- *
- * Unknown additive fields are ignored; unknown versions, operations and core result values fail closed.
- *
- * @param value Structured-cloned message from the dedicated writer.
- * @returns Whether its closed core has a supported meaning.
- */
+/** Checks the reply envelope. The client correlates the original host, id and operation. */
 export function isControlWorkerReply(value: unknown): value is ControlWorkerReply {
-  if (!isRecord(value)) return false;
-  const reply = value;
-  if (
-    reply.version !== CONTROL_WORKER_VERSION ||
-    !Number.isSafeInteger(reply.id) ||
-    (reply.id as number) < 0
-  )
-    return false;
-  if (reply.status === 'error') {
-    return (
-      CONTROL_WORKER_FAILURE_CODES.some((code) => code === reply.code) &&
-      (reply.commit === 'not-committed' || reply.commit === 'unknown') &&
-      (reply.domain === undefined ||
-        (reply.code === 'precondition' &&
-          reply.commit === 'not-committed' &&
-          isDomainRefusal(reply.domain)))
-    );
-  }
-  if (reply.status !== 'ok') return false;
-  if (reply.operation === 'recovery-seal')
-    return (
-      reply.digest === null ||
-      (typeof reply.digest === 'string' && /^[0-9a-f]{64}$/.test(reply.digest))
-    );
-  if (reply.operation === 'recovery-history') return typeof reply.done === 'boolean';
-  if (reply.operation === 'recovery-safety')
-    return (
-      reply.result === 'preserved' || reply.result === 'unavailable' || reply.result === 'moved-out'
-    );
-  if (reply.operation === 'runtime-policy-publication')
-    return RuntimePolicyPublicationResultSchema.safeParse(reply.result).success;
-  if (reply.operation === 'vault') return ControlVaultResultSchema.safeParse(reply.result).success;
-  if (reply.operation === 'nanohost-epoch-kernel')
-    return (
-      exactFields(reply, ['version', 'id', 'status', 'operation', 'result']) &&
-      NanoHostEpochKernelReplySchema.safeParse(reply.result).success
-    );
-  if (reply.operation === 'nanohost-first-submission')
-    return (
-      exactFields(reply, ['version', 'id', 'status', 'operation', 'result']) &&
-      ControlNanoHostFirstSubmissionResultSchema.safeParse(reply.result).success
-    );
-  if (reply.operation === 'nanohost-terminal-release')
-    return (
-      exactFields(reply, ['version', 'id', 'status', 'operation', 'result']) &&
-      nanoHostTerminalReleaseResult.safeParse(reply.result).success
-    );
-  if (reply.operation === 'repair-kernel')
-    return RepairWorkerReplySchema.safeParse(reply.result).success;
-  if (reply.operation === 'server-work-kernel')
-    return (
-      exactFields(reply, ['version', 'id', 'status', 'operation', 'result']) &&
-      serverWorkKernelReplySchema.safeParse(reply.result).success
-    );
-  if (reply.operation === 'server-work-owner')
-    return (
-      exactFields(reply, ['version', 'id', 'status', 'operation', 'result']) &&
-      serverWorkOwnerResultSchema.safeParse(reply.result).success
-    );
-  if (reply.operation === 'nanohost-owner')
-    return (
-      exactFields(reply, ['version', 'id', 'status', 'operation', 'result']) &&
-      nanoHostOwnerResultSchema.safeParse(reply.result).success
-    );
-  if (reply.operation === 'communication-kernel')
-    return (
-      exactFields(reply, ['version', 'id', 'status', 'operation', 'result']) &&
-      communicationKernelReplySchema.safeParse(reply.result).success
-    );
-  if (reply.operation === 'communication-owner')
-    return (
-      exactFields(reply, ['version', 'id', 'status', 'operation', 'result']) &&
-      isRecord(reply.result) &&
-      typeof reply.result.stage === 'string'
-    );
-  if (reply.operation === 'nanohost-transport')
-    return ControlNanoHostTransportResultSchema.safeParse(reply.result).success;
-  if (reply.operation === 'better-auth')
-    return ControlBetterAuthResultSchema.safeParse(reply.result).success;
-  if (reply.operation === 'admin-recovery')
-    return typeof reply.auditEventId === 'string' && reply.auditEventId.length > 0;
-  if (reply.operation === 'app-kernel')
-    return (
-      exactFields(reply, ['version', 'id', 'status', 'operation', 'result'], ['identity']) &&
-      (reply.identity === undefined ||
-        (typeof reply.identity === 'string' && /^\d+:\d+$/.test(reply.identity))) &&
-      ControlAppResultSchema.safeParse(reply.result).success
-    );
-  if (reply.operation === 'thread-read-membership')
-    return exactFields(reply, ['version', 'id', 'status', 'operation']);
-  if (reply.operation === 'generative-presentation')
-    return typeof reply.presentationId === 'string';
-  if (reply.operation === 'provenance')
-    return ControlProvenanceResultSchema.safeParse(reply.result).success;
-  if (reply.operation === 'event') return SseEventEnvelopeSchema.safeParse(reply.result).success;
-  if (reply.operation === 'item') return ItemSchema.safeParse(reply.result).success;
-  if (
-    reply.operation === 'open' ||
-    reply.operation === 'close' ||
-    reply.operation === 'shutdown' ||
-    reply.operation === 'boot-audit' ||
-    reply.operation === 'worker-control-evidence' ||
-    reply.operation === 'products' ||
-    reply.operation === 'recovery-cleanup' ||
-    reply.operation === 'recovery-capture' ||
-    reply.operation === 'recovery-capture-pin' ||
-    reply.operation === 'recovery-move-out' ||
-    reply.operation === 'publication'
-  )
-    return true;
-  if (reply.operation === 'project-cleanup')
-    return WorkerBackendCleanupProjectionResultSchema.safeParse(reply.result).success;
-  if (reply.operation === 'capability')
-    return ControlCapabilityCommandResultSchema.safeParse(reply.result).success;
-  if (reply.operation === 'observation') {
-    if (ObservationOmissionResultSchema.safeParse(reply.result).success) return true;
-    if (
-      !isRecord(reply.result) ||
-      (reply.result.disposition !== 'committed' && reply.result.disposition !== 'duplicate')
-    )
-      return false;
-    try {
-      const observation = parseWorkObservationRecord(reply.result.observation);
-      if (reply.result.publication === null) return true;
-      const publication = parseWorkObservationRecord(reply.result.publication);
-      return publication.type === 'content.published' && publication.parent === observation.id;
-    } catch {
-      return false;
-    }
-  }
-  if (reply.operation === 'terminal') {
-    const result = reply.result;
-    return (
-      isRecord(result) &&
-      typeof result.turnId === 'string' &&
-      result.turnId.length > 0 &&
-      Number.isSafeInteger(result.revision) &&
-      (result.revision as number) > 0 &&
-      typeof result.replayed === 'boolean' &&
-      (result.reap === null ||
-        (isRecord(result.reap) &&
-          typeof result.reap.id === 'string' &&
-          result.reap.id.length > 0 &&
-          Number.isSafeInteger(result.reap.sequence) &&
-          (result.reap.sequence as number) > 0)) &&
-      (result.response === null ||
-        (isRecord(result.response) &&
-          result.response.kind === 'turn' &&
-          result.response.id === result.turnId)) &&
-      (result.execution === null ||
-        (isRecord(result.execution) &&
-          typeof result.execution.executionId === 'string' &&
-          result.execution.executionId.length > 0 &&
-          Number.isSafeInteger(result.execution.revision) &&
-          (result.execution.revision as number) > 0 &&
-          (result.execution.phase === 'closing' || result.execution.phase === 'closed')))
-    );
-  }
-  if (reply.operation === 'pending')
-    return ControlPendingCommandResultSchema.safeParse(reply.result).success;
-  if (reply.operation === 'journal')
-    return (
-      typeof reply.resultJson === 'string' &&
-      Buffer.byteLength(reply.resultJson) <= CONTROL_PRODUCT_LIMITS.payloadBytes
-    );
-  if (reply.operation === 'review')
-    return ControlReviewCommandResultSchema.safeParse(reply.result).success;
-  if (reply.operation === 'worker-control-record')
-    return ControlWorkerRecordResultSchema.safeParse(reply.result).success;
-  if (reply.operation === 'worker-control-heartbeat')
-    return ControlWorkerHeartbeatResultSchema.safeParse(reply.result).success;
-  if (reply.operation === 'worker-control-final-status')
-    return (
-      ControlWorkerFinalStatusResultSchema.safeParse(reply.result).success ||
-      nanoHostFinalCoreResult.safeParse(reply.result).success
-    );
-  if (
-    reply.operation === 'recovery-target-preparation' ||
-    reply.operation === 'recovery-source-reactivation'
-  )
-    return reply.result === null;
-  if (reply.operation === 'recovery-target-registration')
-    return ControlRecoveryTargetRegistrationResultSchema.safeParse(reply.result).success;
-  if (reply.operation === 'workspace-deletion')
-    return ControlWorkspaceDeletionResultSchema.safeParse(reply.result).success;
-  if (reply.operation === 'core-journal')
-    return reply.result === null || typeof reply.result === 'string';
-  if (reply.operation === 'worker-image' || reply.operation === 'remote-mcp-audit')
-    return reply.result === null;
-  if (reply.operation === 'local-identity')
-    return ControlLocalIdentityResultSchema.safeParse(reply.result).success;
-  if (reply.operation === 'bootstrap-consume')
-    return ControlBootstrapConsumeResultSchema.safeParse(reply.result).success;
-  if (reply.operation === 'bootstrap-ensure')
-    return ControlBootstrapEnsureResultSchema.safeParse(reply.result).success;
-  if (reply.operation === 'access-token-lifecycle')
-    return ControlAccessTokenLifecycleResultSchema.safeParse(reply.result).success;
-  if (reply.operation === 'server-admin-token-default') return typeof reply.result === 'boolean';
-  if (reply.operation === 'access-token-verification')
-    return ControlAccessTokenVerificationResultSchema.safeParse(reply.result).success;
-  if (reply.operation === 'runtime-target')
-    return ControlRuntimeTargetResultSchema.safeParse(reply.result).success;
-  if (reply.operation === 'private-workspace')
-    return ControlPrivateWorkspaceResultSchema.safeParse(reply.result).success;
-  if (reply.operation === 'standalone-audit' || reply.operation === 'workspace-queue-input')
-    return reply.result === null;
-  if (reply.operation === 'resolved-agent-setup')
-    return ControlResolvedAgentSetupResultSchema.safeParse(reply.result).success;
-  if (reply.operation === 'scoped-notebook-sql') return reply.result === null;
-  if (reply.operation === 'workspace-stage-review') return reply.result === null;
-  if (reply.operation === 'workspace-baseline') return reply.result === null;
-  if (reply.operation === 'workspace-recovery-decision')
-    return ControlWorkspaceRecoveryDecisionResultSchema.safeParse(reply.result).success;
-  if (reply.operation === 'workspace-takeover')
-    return ControlWorkspaceTakeoverResultSchema.safeParse(reply.result).success;
-  if (reply.operation === 'workspace-capture')
-    return ControlWorkspaceCaptureResultSchema.safeParse(reply.result).success;
-  if (reply.operation === 'workspace-backend-handoff')
-    return ControlWorkspaceBackendHandoffResultSchema.safeParse(reply.result).success;
-  if (reply.operation === 'workspace-review-finish') return reply.result === null;
-  if (reply.operation === 'workspace-review-decision')
-    return ControlWorkspaceReviewDecisionResultSchema.safeParse(reply.result).success;
-  if (reply.operation === 'security-trigger')
-    return ControlSecurityTriggerResultSchema.safeParse(reply.result).success;
-  if (reply.operation === 'automation-scanner')
-    return ControlAutomationScannerResultSchema.safeParse(reply.result).success;
-  if (reply.operation === 'workspace-apply-plan')
-    return ControlWorkspaceApplyPlanSchema.safeParse(reply.result).success;
-  if (reply.operation === 'backend-session')
-    return ControlBackendSessionResultSchema.safeParse(reply.result).success;
-  if (reply.operation === 'execution-attempt')
-    return ControlExecutionAttemptResultSchema.safeParse(reply.result).success;
-  if (reply.operation === 'harness-lifecycle')
-    return (
-      ControlHarnessLifecycleResultSchema.safeParse(reply.result).success &&
-      (reply.idleAcknowledgedAt === undefined ||
-        (reply.result === null && z.iso.datetime().safeParse(reply.idleAcknowledgedAt).success))
-    );
-  if (reply.operation === 'worker-storage-binding')
-    return ControlWorkerStorageResultSchema.safeParse(reply.result).success;
-  if (reply.operation === 'core-sharing')
-    return ControlCoreSharingResultSchema.safeParse(reply.result).success;
-  if (reply.operation === 'evaluation-candidate')
-    return ControlEvaluationCandidateResultSchema.safeParse(reply.result).success;
-  if (reply.operation === 'schema-application')
-    return ApplyKnowledgeSchemaResponseSchema.safeParse(reply.result).success;
-  if (reply.operation === 'material')
-    return ControlMaterialCommandResultSchema.safeParse(reply.result).success;
-  if (reply.operation === 'goal') {
-    return (
-      isRecord(reply.result) &&
-      typeof reply.result.replayed === 'boolean' &&
-      GoalViewSchema.safeParse(reply.result.view).success &&
-      (reply.result.refusal === null ||
-        (isRecord(reply.result.refusal) &&
-          isDomainRefusal({ ...reply.result.refusal, operation: 'goal' })))
-    );
-  }
-  if (reply.operation === 'write')
-    return Array.isArray(reply.results) && reply.results.every(isSqlResult);
-  if (reply.operation === 'transition') {
-    return (
-      reply.result === null ||
-      CoreSchedulerResultSchema.safeParse(reply.result).success ||
-      ControlKnowledgeAdmissionResultSchema.safeParse(reply.result).success ||
-      (isRecord(reply.result) &&
-        typeof reply.result.replayed === 'boolean' &&
-        isRecord(reply.result.response) &&
-        ['thread', 'turn'].includes(String(reply.result.response.kind)) &&
-        typeof reply.result.response.id === 'string' &&
-        reply.result.response.id.length > 0)
-    );
-  }
-  if (reply.operation === 'reclaim') return typeof reply.complete === 'boolean';
-  if (reply.operation !== 'checkpoint' || !isRecord(reply.pressure)) return false;
-  const pressure = reply.pressure as Record<string, unknown>;
+  if (!isRecord(value) || !hasWorkerHeader(value)) return false;
+  if (value.status === 'ok') return isWorkerOperation(value.operation);
   return (
-    Number.isSafeInteger(pressure.busy) &&
-    (pressure.busy as number) >= 0 &&
-    Number.isSafeInteger(pressure.log) &&
-    (pressure.log as number) >= -1 &&
-    Number.isSafeInteger(pressure.checkpointed) &&
-    (pressure.checkpointed as number) >= -1 &&
-    Number.isSafeInteger(pressure.walBytes) &&
-    (pressure.walBytes as number) >= 0 &&
-    typeof pressure.walAgeMs === 'number' &&
-    Number.isFinite(pressure.walAgeMs) &&
-    pressure.walAgeMs >= 0
+    value.status === 'error' &&
+    CONTROL_WORKER_FAILURE_CODES.some((code) => code === value.code) &&
+    (value.commit === 'not-committed' || value.commit === 'unknown') &&
+    (value.domain === undefined ||
+      (value.code === 'precondition' &&
+        value.commit === 'not-committed' &&
+        isRecord(value.domain) &&
+        isWorkerOperation(value.domain.operation)))
   );
 }
 
@@ -3268,65 +2387,29 @@ function sqlCode(sql: string): string {
   );
 }
 
-/** Refuses SQLite semantics that can roll back an outer batch instead of one savepoint. */
-export function hasControlSqlRollback(sql: string): boolean {
-  return /\bROLLBACK\b/i.test(sqlCode(sql));
-}
-
-/** Effect messages have exact keys; no unknown assertion can silently disappear. */
-function exactFields(
-  value: Record<string, unknown>,
-  required: readonly string[],
-  optional: readonly string[] = []
-): boolean {
-  const allowed = new Set([...required, ...optional]);
-  return (
-    required.every((key) => Object.hasOwn(value, key)) &&
-    Object.keys(value).every((key) => allowed.has(key))
-  );
-}
-
 /** Core-owned facts for the recurring, Scheduler and Audit portion of one W1 write. */
-export const ControlWorkspaceRestorePublicationSchema = z.strictObject({
-  workspaceId: WorkspaceIdSchema,
-  requestId: RequestIdSchema,
-  ownerId: UserIdSchema,
-  actorId: UserIdSchema.nullable(),
-  revision: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER),
-  generation: z.number().int().positive().max(Number.MAX_SAFE_INTEGER),
-});
-export type ControlWorkspaceRestorePublication = z.infer<
-  typeof ControlWorkspaceRestorePublicationSchema
->;
+export interface ControlWorkspaceRestorePublication {
+  readonly workspaceId: z.infer<typeof WorkspaceIdSchema>;
+  readonly requestId: z.infer<typeof RequestIdSchema>;
+  readonly ownerId: z.infer<typeof UserIdSchema>;
+  readonly actorId: z.infer<typeof UserIdSchema> | null;
+  readonly revision: number;
+  readonly generation: number;
+}
 
-/** Checks a trusted SQL step without permitting transaction control or shared mutable bindings. */
-function isSqlStatement(value: unknown): value is ControlSqlStatement {
-  if (!isRecord(value) || typeof value.sql !== 'string' || !Array.isArray(value.parameters))
-    return false;
-  if (
-    !/^(SELECT|WITH|INSERT|UPDATE|DELETE|REPLACE|CREATE|ALTER|DROP|EXPLAIN|VALUES)\b/i.test(
-      sqlCode(value.sql).trimStart()
-    ) ||
-    hasControlSqlRollback(value.sql)
-  )
-    return false;
-  if (!value.parameters.every(isControlSqlValue)) return false;
-  if (value.mode === 'run') {
-    return (
-      exactFields(value, ['mode', 'sql', 'parameters'], ['expectChanges']) &&
-      (value.expectChanges === undefined ||
-        (Number.isSafeInteger(value.expectChanges) && (value.expectChanges as number) >= 0))
-    );
-  }
+/** Raw SQL may not take over the writer's transaction or alter connection admission. */
+function isLocalSql(value: unknown): boolean {
+  if (!isRecord(value) || typeof value.sql !== 'string') return false;
+  const sql = sqlCode(value.sql);
   return (
-    value.mode === 'get' &&
-    exactFields(value, ['mode', 'sql', 'parameters'], ['expectRow']) &&
-    (value.expectRow === undefined || value.expectRow === 'present' || value.expectRow === 'absent')
+    /^(SELECT|WITH|INSERT|UPDATE|DELETE|REPLACE|CREATE|ALTER|DROP|EXPLAIN|VALUES)\b/i.test(
+      sql.trimStart()
+    ) && !/\bROLLBACK\b/i.test(sql)
   );
 }
 
 /** Reads only an ordinary, fixed, attached ArrayBuffer; native getters reject forged or shared backing. */
-export function controlMaterialArrayBufferByteLength(value: unknown): number | undefined {
+function controlMaterialArrayBufferByteLength(value: unknown): number | undefined {
   try {
     if (!(value instanceof ArrayBuffer)) return undefined;
     const prototype = ArrayBuffer.prototype;
@@ -3377,908 +2460,156 @@ export function controlWorkObservationTransferSize(
     : undefined;
 }
 
-/**
- * Validates the complete effect-bearing request before posting and again before native admission.
- *
- * @param value Proposed message including its transient correlation header.
- * @returns Whether every effect/assertion is supported; unknown fields fail closed.
- */
+/** The opening-bound NanoHost result channel accepts only these Core journal operations. */
+export function isNanoHostResultInput(input: unknown): input is ControlCoreNanoHostResultInput {
+  return (
+    isRecord(input) &&
+    (input.kind === 'idle-delete-result' ||
+      input.kind === 'idle-delete-scope' ||
+      input.kind === 'retirement-inspection-result' ||
+      input.kind === 'retirement-inspection-scope' ||
+      input.kind === 'retirement-inspection-intent')
+  );
+}
+
+/** Keep the original inline metadata bounds separate from complete backing reservations. */
+const boundedInputOperations = new Set<ControlWorkerCommand['operation']>([
+  'access-token-lifecycle',
+  'access-token-verification',
+  'admin-recovery',
+  'automation-scanner',
+  'backend-session',
+  'boot-audit',
+  'bootstrap-consume',
+  'bootstrap-ensure',
+  'capability',
+  'communication-kernel',
+  'core-journal',
+  'core-sharing',
+  'evaluation-candidate',
+  'execution-attempt',
+  'harness-lifecycle',
+  'journal',
+  'local-identity',
+  'material',
+  'nanohost-epoch-kernel',
+  'nanohost-first-submission',
+  'observation',
+  'private-workspace',
+  'project-cleanup',
+  'provenance',
+  'recovery-capture',
+  'recovery-capture-pin',
+  'recovery-cleanup',
+  'recovery-move-out',
+  'recovery-safety',
+  'recovery-source-reactivation',
+  'recovery-target-preparation',
+  'recovery-target-registration',
+  'remote-mcp-audit',
+  'repair-kernel',
+  'resolved-agent-setup',
+  'runtime-target',
+  'scoped-notebook-sql',
+  'security-trigger',
+  'server-admin-token-default',
+  'server-work-kernel',
+  'worker-control-evidence',
+  'worker-image',
+  'worker-storage-binding',
+  'workspace-backend-handoff',
+  'workspace-baseline',
+  'workspace-capture',
+  'workspace-deletion',
+  'workspace-recovery-decision',
+  'workspace-stage-review',
+  'workspace-takeover',
+]);
+
+function withinWorkerByteLimits(request: ControlWorkerRequest): boolean {
+  const max = CONTROL_PRODUCT_LIMITS.payloadBytes;
+  const bytes = (value: unknown) => Buffer.byteLength(JSON.stringify(value) ?? '');
+  if (controlWorkerInputBytes(request) > CONTROL_WORKER_LIMITS.pendingBytes) return false;
+  if (
+    'content' in request &&
+    request.content !== undefined &&
+    (controlMaterialArrayBufferByteLength(request.content) ?? Infinity) >
+      CONTROL_WORKER_LIMITS.materialPendingBytes
+  )
+    return false;
+  switch (request.operation) {
+    case 'products':
+      return controlProductMetadataJson(request.transition).length <= 2 * max;
+    case 'transition':
+      if ('products' in request.transition)
+        return controlProductMetadataJson(request.transition).length <= 2 * max;
+      if (
+        !('kind' in request.transition) ||
+        request.transition.kind === 'command-receipt' ||
+        request.transition.kind === 'scheduler-work'
+      )
+        return true;
+      return bytes(request.transition.input) <= max;
+    case 'item':
+      return bytes(request.mcpCall) <= max;
+    case 'terminal':
+    case 'publication':
+    case 'pending':
+    case 'goal':
+    case 'review':
+      return (
+        Buffer.byteLength(controlProductMetadataJson(request.input as ControlTerminalTransition)) <=
+        max
+      );
+    case 'vault': {
+      if (request.input.kind === 'receipt-create' && request.input.record.workerAuthority) {
+        // Session authority has no per-record limit (#613), but counts against the full envelope.
+        const { workerAuthority: _workerAuthority, ...record } = request.input.record;
+        return bytes({ kind: request.input.kind, record }) <= max;
+      }
+      return bytes(request.input) <= max;
+    }
+    case 'server-work-owner': {
+      if (request.mutation.kind === 'stage') {
+        const { payload, ...metadata } = request.mutation;
+        return Buffer.byteLength(payload) <= max && bytes(metadata) <= max;
+      }
+      return bytes(request.mutation) <= max;
+    }
+    default:
+      return (
+        !boundedInputOperations.has(request.operation) ||
+        ('input' in request && bytes(request.input) <= max)
+      );
+  }
+}
+
+/** Admits the private worker envelope, byte bounds and transport-specific restrictions. */
 export function isControlWorkerRequest(
   value: unknown,
   allowNanoHostResult = false
 ): value is ControlWorkerRequest {
+  if (!isRecord(value) || !hasWorkerHeader(value) || !isWorkerOperation(value.operation))
+    return false;
   if (
-    !isRecord(value) ||
-    value.version !== CONTROL_WORKER_VERSION ||
-    !Number.isSafeInteger(value.id) ||
-    (value.id as number) < 0
+    value.operation !== 'shutdown' &&
+    (typeof value.database !== 'string' || value.database.length === 0)
   )
     return false;
-  const header = ['version', 'id', 'operation'];
-  if (value.operation === 'shutdown') return exactFields(value, header);
-  if (typeof value.database !== 'string' || value.database.length === 0) return false;
-  const scoped = [...header, 'database'];
-  if (value.operation === 'recovery-source-reactivation')
-    return (
-      exactFields(value, [...scoped, 'input']) &&
-      ControlRecoverySourceReactivationInputSchema.safeParse(value.input).success &&
-      Buffer.byteLength(JSON.stringify(value.input)) <= CONTROL_PRODUCT_LIMITS.payloadBytes
-    );
-  if (value.operation === 'recovery-target-preparation')
-    return (
-      exactFields(value, [...scoped, 'input']) &&
-      ControlRecoveryTargetPreparationInputSchema.safeParse(value.input).success &&
-      Buffer.byteLength(JSON.stringify(value.input)) <= CONTROL_PRODUCT_LIMITS.payloadBytes
-    );
-  if (value.operation === 'recovery-target-registration')
-    return (
-      exactFields(value, [...scoped, 'input']) &&
-      ControlRecoveryTargetRegistrationInputSchema.safeParse(value.input).success &&
-      Buffer.byteLength(JSON.stringify(value.input)) <= CONTROL_PRODUCT_LIMITS.payloadBytes
-    );
-  if (value.operation === 'workspace-deletion')
-    return (
-      exactFields(value, [...scoped, 'input']) &&
-      ControlWorkspaceDeletionInputSchema.safeParse(value.input).success &&
-      Buffer.byteLength(JSON.stringify(value.input)) <= CONTROL_PRODUCT_LIMITS.payloadBytes
-    );
-  if (value.operation === 'recovery-history')
-    return (
-      exactFields(value, [...scoped, 'workspaceId']) &&
-      WorkspaceIdSchema.safeParse(value.workspaceId).success
-    );
-  if (value.operation === 'recovery-safety')
-    return (
-      exactFields(value, [...scoped, 'input']) &&
-      isRecord(value.input) &&
-      exactFields(value.input, ['workspaceId', 'sourceDataRoot'], ['reuseWorkspaceFiles']) &&
-      WorkspaceIdSchema.safeParse(value.input.workspaceId).success &&
-      typeof value.input.sourceDataRoot === 'string' &&
-      isAbsolute(value.input.sourceDataRoot) &&
-      (value.input.reuseWorkspaceFiles === undefined || value.input.reuseWorkspaceFiles === true) &&
-      Buffer.byteLength(JSON.stringify(value.input)) <= CONTROL_PRODUCT_LIMITS.payloadBytes
-    );
-  if (value.operation === 'recovery-move-out')
-    return (
-      exactFields(value, [...scoped, 'input']) &&
-      isRecord(value.input) &&
-      exactFields(value.input, [
-        'workspaceId',
-        'captureId',
-        'expectedRevision',
-        'manifestDigest',
-      ]) &&
-      WorkspaceIdSchema.safeParse(value.input.workspaceId).success &&
-      typeof value.input.captureId === 'string' &&
-      value.input.captureId.trim().length > 0 &&
-      Number.isSafeInteger(value.input.expectedRevision) &&
-      Number(value.input.expectedRevision) >= 1 &&
-      typeof value.input.manifestDigest === 'string' &&
-      /^sha256:[0-9a-f]{64}(?![\s\S])/.test(value.input.manifestDigest) &&
-      Buffer.byteLength(JSON.stringify(value.input)) <= CONTROL_PRODUCT_LIMITS.payloadBytes
-    );
-  if (value.operation === 'recovery-capture' || value.operation === 'recovery-capture-pin')
-    return (
-      exactFields(value, [...scoped, 'input']) &&
-      isRecord(value.input) &&
-      WorkspaceIdSchema.safeParse(value.input.workspaceId).success &&
-      typeof value.input.captureId === 'string' &&
-      value.input.captureId.trim().length > 0 &&
-      (value.operation === 'recovery-capture-pin'
-        ? exactFields(value.input, ['workspaceId', 'captureId', 'origin']) &&
-          (value.input.origin === 'manual' || value.input.origin === 'automatic')
-        : exactFields(value.input, ['workspaceId', 'captureId', 'state']) &&
-          (value.input.state === 'finished' || value.input.state === 'abandoned')) &&
-      Buffer.byteLength(JSON.stringify(value.input)) <= CONTROL_PRODUCT_LIMITS.payloadBytes
-    );
-  if (value.operation === 'recovery-cleanup')
-    return (
-      exactFields(value, [...scoped, 'input']) &&
-      isRecord(value.input) &&
-      exactFields(value.input, ['workspaceId', 'action', 'summary', 'preparation']) &&
-      WorkspaceIdSchema.safeParse(value.input.workspaceId).success &&
-      (value.input.action === 'workspace.restore' || value.input.action === 'workspace.move-in') &&
-      typeof value.input.summary === 'string' &&
-      isRecord(value.input.preparation) &&
-      exactFields(value.input.preparation, [
-        'now',
-        'requiredFeatures',
-        'restricted',
-        'ownerId',
-        'memberMappings',
-      ]) &&
-      typeof value.input.preparation.now === 'string' &&
-      Number.isFinite(Date.parse(value.input.preparation.now)) &&
-      Array.isArray(value.input.preparation.requiredFeatures) &&
-      value.input.preparation.requiredFeatures.every((feature) => typeof feature === 'string') &&
-      typeof value.input.preparation.restricted === 'boolean' &&
-      UserIdSchema.safeParse(value.input.preparation.ownerId).success &&
-      Array.isArray(value.input.preparation.memberMappings) &&
-      value.input.preparation.memberMappings.every(
-        (pair) =>
-          isRecord(pair) &&
-          exactFields(pair, ['sourceAccountId', 'targetAccountId']) &&
-          UserIdSchema.safeParse(pair.sourceAccountId).success &&
-          UserIdSchema.safeParse(pair.targetAccountId).success
-      ) &&
-      Buffer.byteLength(JSON.stringify(value.input)) <= CONTROL_PRODUCT_LIMITS.payloadBytes
-    );
-  if (value.operation === 'event')
-    return (
-      exactFields(value, [...scoped, 'input']) &&
-      ControlEventAppendSchema.safeParse(value.input).success
-    );
-  if (value.operation === 'item')
-    return (
-      exactFields(value, [...scoped, 'input'], ['mcpCall']) &&
-      ControlItemAppendSchema.safeParse(value.input).success &&
-      (value.mcpCall === undefined ||
-        (ControlMcpItemCallSchema.safeParse(value.mcpCall).success &&
-          Buffer.byteLength(JSON.stringify(value.mcpCall)) <= CONTROL_PRODUCT_LIMITS.payloadBytes))
-    );
-  if (value.operation === 'open') {
-    return (
-      exactFields(
-        value,
-        [...scoped, 'path', 'create'],
-        [
-          'initialize',
-          'productOwner',
-          'physicalScope',
-          'dataRoot',
-          'contentMount',
-          'serverOwner',
-          'migrateServerOwner',
-          'communicationExpiryPolicy',
-          'workspaceOpeningIdentity',
-          'unscopedFile',
-        ]
-      ) &&
-      typeof value.path === 'string' &&
-      isAbsolute(value.path) &&
-      typeof value.create === 'boolean' &&
-      (value.dataRoot === undefined ||
-        (typeof value.dataRoot === 'string' && isAbsolute(value.dataRoot))) &&
-      (value.unscopedFile === undefined ||
-        (value.dataRoot === undefined &&
-          isRecord(value.unscopedFile) &&
-          exactFields(value.unscopedFile, ['path', 'parent', 'leaf']) &&
-          typeof value.unscopedFile.path === 'string' &&
-          isAbsolute(value.unscopedFile.path) &&
-          typeof value.unscopedFile.parent === 'string' &&
-          /^\d+:\d+$/.test(value.unscopedFile.parent) &&
-          (value.unscopedFile.leaf === null ||
-            (typeof value.unscopedFile.leaf === 'string' &&
-              /^\d+:\d+$/.test(value.unscopedFile.leaf))))) &&
-      (value.workspaceOpeningIdentity === undefined ||
-        (!value.create &&
-          value.initialize === 'workspace' &&
-          isRecord(value.productOwner) &&
-          value.productOwner.kind === 'workspace' &&
-          typeof value.workspaceOpeningIdentity === 'string' &&
-          /^\d+:\d+$/.test(value.workspaceOpeningIdentity))) &&
-      (value.migrateServerOwner === undefined ||
-        (value.migrateServerOwner === true && value.serverOwner !== undefined && !value.create)) &&
-      (value.communicationExpiryPolicy === undefined ||
-        (isRecord(value.serverOwner) &&
-          value.serverOwner.owner === 'communication' &&
-          value.communicationExpiryPolicy instanceof SharedArrayBuffer &&
-          value.communicationExpiryPolicy.byteLength === BigInt64Array.BYTES_PER_ELEMENT)) &&
-      (value.serverOwner === undefined ||
-        (isRecord(value.serverOwner) &&
-          exactFields(value.serverOwner, ['owner']) &&
-          typeof value.serverOwner.owner === 'string' &&
-          value.serverOwner.owner !== 'discord' &&
-          Object.hasOwn(SPLIT_STORAGE_JOURNALS, value.serverOwner.owner) &&
-          value.productOwner === undefined &&
-          value.initialize === undefined &&
-          value.physicalScope === undefined &&
-          value.contentMount === undefined &&
-          typeof value.dataRoot === 'string')) &&
-      (value.physicalScope === undefined ||
-        (ControlAppScopeSchema.safeParse(value.physicalScope).success &&
-          value.productOwner === undefined &&
-          value.initialize === undefined &&
-          value.contentMount === undefined &&
-          typeof value.dataRoot === 'string')) &&
-      (value.productOwner === undefined ||
-        StoredWorkOwnerV1Schema.safeParse(value.productOwner).success) &&
-      (value.contentMount === undefined ||
-        (ControlProductContentMountSchema.safeParse(value.contentMount).success &&
-          isAbsolute((value.contentMount as ControlProductContentMount).root))) &&
-      (value.initialize === undefined ||
-        value.initialize === 'core' ||
-        value.initialize === 'user' ||
-        value.initialize === 'workspace')
-    );
-  }
+  const nanoHostResult = value.operation === 'core-journal' && isNanoHostResultInput(value.input);
+  if (nanoHostResult !== allowNanoHostResult) return false;
   if (
-    value.operation === 'transition' &&
-    isRecord(value.transition) &&
-    value.transition.kind === 'scheduler-work'
-  ) {
-    const parsed = CoreSchedulerWireSchema.safeParse(value.transition.input);
-    return (
-      parsed.success &&
-      exactFields(value, [...scoped, 'transition', 'content']) &&
-      exactFields(value.transition, ['kind', 'input']) &&
-      controlMaterialArrayBufferByteLength(value.content) === parsed.data.byteLength
-    );
+    value.operation === 'write' &&
+    (!Array.isArray(value.statements) ||
+      value.statements.length === 0 ||
+      !value.statements.every(isLocalSql))
+  )
+    return false;
+  try {
+    return withinWorkerByteLimits(value as ControlWorkerRequest);
+  } catch {
+    return false;
   }
-  if (
-    value.operation === 'transition' &&
-    isRecord(value.transition) &&
-    value.transition.kind === 'command-receipt'
-  ) {
-    const parsed = ControlScalarTextSchema.safeParse(value.transition.input);
-    return (
-      parsed.success &&
-      exactFields(value, [...scoped, 'transition', 'content']) &&
-      exactFields(value.transition, ['kind', 'input']) &&
-      parsed.data.byteLength <= CONTROL_WORKER_LIMITS.materialPendingBytes &&
-      controlMaterialArrayBufferByteLength(value.content) === parsed.data.byteLength
-    );
-  }
-  if (value.operation === 'transition' || value.operation === 'products') {
-    try {
-      const schema =
-        value.operation === 'transition'
-          ? ControlAdmissionInputSchema
-          : ControlProductTransitionSchema;
-      const parsed = schema.safeParse(value.transition);
-      return (
-        exactFields(value, [...scoped, 'transition']) &&
-        parsed.success &&
-        ('products' in parsed.data
-          ? controlProductMetadataJson(parsed.data).length <= 2 * 1024 * 1024
-          : 'input' in parsed.data &&
-            Buffer.byteLength(JSON.stringify(parsed.data.input)) <=
-              CONTROL_PRODUCT_LIMITS.payloadBytes)
-      );
-    } catch {
-      return false;
-    }
-  }
-  if (value.operation === 'capability') {
-    try {
-      const parsed = ControlCapabilityWireInputSchema.safeParse(value.input);
-      if (
-        !parsed.success ||
-        !exactFields(value, [...scoped, 'input'], ['content', 'immediate']) ||
-        (value.immediate !== undefined && typeof value.immediate !== 'boolean')
-      )
-        return false;
-      const span = controlCapabilityText(parsed.data);
-      return (
-        (span
-          ? controlMaterialArrayBufferByteLength(value.content) === span.byteLength
-          : value.content === undefined) &&
-        Buffer.byteLength(JSON.stringify(value.input)) <= CONTROL_PRODUCT_LIMITS.payloadBytes
-      );
-    } catch {
-      return false;
-    }
-  }
-  if (value.operation === 'material') {
-    try {
-      const parsed = ControlMaterialWireInputSchema.safeParse(value.input);
-      if (!parsed.success || !exactFields(value, [...scoped, 'input'], ['content'])) return false;
-      const size = controlMaterialTransferSize(parsed.data);
-      if (!size) return false;
-      const hasContent = controlMaterialTextSpans(parsed.data).length > 0;
-      return (
-        (hasContent
-          ? controlMaterialArrayBufferByteLength(value.content) === size.byteLength
-          : value.content === undefined) &&
-        Buffer.byteLength(JSON.stringify(value.input)) <= CONTROL_PRODUCT_LIMITS.payloadBytes
-      );
-    } catch {
-      return false;
-    }
-  }
-  if (value.operation === 'runtime-policy-publication')
-    return (
-      exactFields(value, [...scoped, 'input']) &&
-      RuntimePolicyPublicationInputSchema.safeParse(value.input).success
-    );
-  if (value.operation === 'vault') {
-    if (
-      !exactFields(value, [...scoped, 'input'], ['policyRead', 'nanoHostPeers']) ||
-      (value.policyRead !== undefined && value.policyRead !== true)
-    )
-      return false;
-    // The shared closed Vault schema includes writer CAS, receipt activation and proven/fenced removal.
-    const parsed = ControlVaultInputSchema.safeParse(value.input);
-    if (!parsed.success) return false;
-    if (value.policyRead && parsed.data.kind !== 'thread-login-activate') return false;
-    if (
-      value.nanoHostPeers !== undefined &&
-      !vaultNanoHostPeerScope(parsed.data) &&
-      parsed.data.kind !== 'receipt-create'
-    )
-      return false;
-    if (
-      value.nanoHostPeers !== undefined &&
-      !nanoHostProofPeers.safeParse(value.nanoHostPeers).success
-    )
-      return false;
-    let boundedInput = value.input;
-    if (parsed.data.kind === 'receipt-create' && parsed.data.record.workerAuthority) {
-      // Session authority has no original aggregate cap (#613); the full request still counts
-      // against offered/pending bytes. Keep the original receipt's per-record bound unchanged.
-      const { workerAuthority: _workerAuthority, ...record } = parsed.data.record;
-      boundedInput = { kind: parsed.data.kind, record };
-    }
-    return Buffer.byteLength(JSON.stringify(boundedInput)) <= CONTROL_PRODUCT_LIMITS.payloadBytes;
-  }
-  if (value.operation === 'nanohost-epoch-kernel')
-    return (
-      exactFields(value, [...scoped, 'openingRequestId', 'input']) &&
-      Number.isSafeInteger(value.openingRequestId) &&
-      (value.openingRequestId as number) >= 0 &&
-      NanoHostEpochKernelInputSchema.safeParse(value.input).success &&
-      Buffer.byteLength(JSON.stringify(value.input)) <= CONTROL_PRODUCT_LIMITS.payloadBytes
-    );
-  if (
-    value.operation === 'nanohost-first-submission' ||
-    value.operation === 'nanohost-terminal-release'
-  ) {
-    const schema =
-      value.operation === 'nanohost-first-submission'
-        ? ControlNanoHostFirstSubmissionInputSchema
-        : z.union([
-            ControlNanoHostTerminalReleaseInputSchema,
-            ControlNanoHostAttemptAbandonmentInputSchema,
-            ControlNanoHostPreparationReleaseInputSchema,
-            ControlNanoHostUnusedPreparationReleaseInputSchema,
-            ControlNanoHostReadyBindingPreparationReleaseInputSchema,
-          ]);
-    return (
-      exactFields(value, [...scoped, 'openingRequestId', 'input', 'peers']) &&
-      Number.isSafeInteger(value.openingRequestId) &&
-      (value.openingRequestId as number) >= 0 &&
-      schema.safeParse(value.input).success &&
-      nanoHostDecisionPeers.safeParse(value.peers).success &&
-      Buffer.byteLength(JSON.stringify(value.input)) <= CONTROL_PRODUCT_LIMITS.payloadBytes
-    );
-  }
-  if (value.operation === 'repair-kernel')
-    return (
-      exactFields(value, [...scoped, 'openingRequestId', 'input']) &&
-      Number.isSafeInteger(value.openingRequestId) &&
-      (value.openingRequestId as number) >= 0 &&
-      Buffer.byteLength(JSON.stringify(value.input)) <= CONTROL_PRODUCT_LIMITS.payloadBytes &&
-      RepairWorkerInputSchema.safeParse(value.input).success
-    );
-  if (value.operation === 'server-work-kernel')
-    return (
-      exactFields(value, [...scoped, 'openingRequestId', 'input']) &&
-      Number.isSafeInteger(value.openingRequestId) &&
-      (value.openingRequestId as number) >= 0 &&
-      serverWorkKernelInputSchema.safeParse(value.input).success &&
-      Buffer.byteLength(JSON.stringify(value.input)) <= CONTROL_PRODUCT_LIMITS.payloadBytes
-    );
-  if (value.operation === 'server-work-owner') {
-    if (
-      !exactFields(value, [...scoped, 'openingRequestId', 'mutation'], ['content']) ||
-      !Number.isSafeInteger(value.openingRequestId) ||
-      (value.openingRequestId as number) < 0
-    )
-      return false;
-    const mutation = serverWorkOwnerMutationSchema.safeParse(value.mutation);
-    if (!mutation.success) return false;
-    if (mutation.data.kind === 'append-observation') {
-      const byteLength = mutation.data.input.bodies.reduce(
-        (total, body) => total + body.byteLength,
-        0
-      );
-      return (
-        byteLength <= CONTROL_WORKER_LIMITS.materialPendingBytes &&
-        (value.content === undefined
-          ? byteLength === 0
-          : controlMaterialArrayBufferByteLength(value.content) === byteLength) &&
-        Buffer.byteLength(JSON.stringify(mutation.data)) <= CONTROL_PRODUCT_LIMITS.payloadBytes
-      );
-    }
-    if (value.content !== undefined) return false;
-    if (mutation.data.kind === 'stage') {
-      // Bound the original UTF-8 draft separately from the envelope's JSON escaping.
-      const { payload, ...metadata } = mutation.data;
-      return (
-        Buffer.byteLength(payload) <= CONTROL_PRODUCT_LIMITS.payloadBytes &&
-        Buffer.byteLength(JSON.stringify(metadata)) <= CONTROL_PRODUCT_LIMITS.payloadBytes
-      );
-    }
-    return Buffer.byteLength(JSON.stringify(mutation.data)) <= CONTROL_PRODUCT_LIMITS.payloadBytes;
-  }
-  if (value.operation === 'nanohost-owner')
-    return (
-      exactFields(value, [...scoped, 'openingRequestId', 'mutation']) &&
-      Number.isSafeInteger(value.openingRequestId) &&
-      (value.openingRequestId as number) >= 0 &&
-      nanoHostOwnerMutationSchema.safeParse(value.mutation).success
-    );
-  if (value.operation === 'communication-kernel')
-    return (
-      exactFields(value, [...scoped, 'openingRequestId', 'communicationIdentity', 'input']) &&
-      Number.isSafeInteger(value.openingRequestId) &&
-      (value.openingRequestId as number) >= 0 &&
-      typeof value.communicationIdentity === 'string' &&
-      /^\d+:\d+$/.test(value.communicationIdentity) &&
-      communicationKernelInputSchema.safeParse(value.input).success &&
-      Buffer.byteLength(JSON.stringify(value.input)) <= CONTROL_PRODUCT_LIMITS.payloadBytes
-    );
-  if (value.operation === 'communication-owner') {
-    const parsed = ControlScalarTextSchema.safeParse(value.input);
-    return (
-      exactFields(value, [...scoped, 'openingRequestId', 'stage', 'input', 'content']) &&
-      Number.isSafeInteger(value.openingRequestId) &&
-      (value.openingRequestId as number) >= 0 &&
-      typeof value.stage === 'string' &&
-      value.stage.length <= 64 &&
-      parsed.success &&
-      parsed.data.byteLength <= CONTROL_WORKER_LIMITS.materialPendingBytes &&
-      controlMaterialArrayBufferByteLength(value.content) === parsed.data.byteLength
-    );
-  }
-  if (value.operation === 'nanohost-transport')
-    return (
-      exactFields(value, [...scoped, 'input']) &&
-      ControlNanoHostTransportInputSchema.safeParse(value.input).success
-    );
-  if (value.operation === 'better-auth')
-    return (
-      exactFields(value, [...scoped, 'input']) &&
-      ControlBetterAuthInputSchema.safeParse(value.input).success
-    );
-  if (value.operation === 'boot-audit')
-    return (
-      exactFields(value, [...scoped, 'input']) &&
-      ControlBootAuditInputSchema.safeParse(value.input).success &&
-      Buffer.byteLength(JSON.stringify(value.input)) <= CONTROL_PRODUCT_LIMITS.payloadBytes
-    );
-  if (value.operation === 'admin-recovery')
-    return (
-      exactFields(value, [...scoped, 'input']) &&
-      ControlAdminRecoveryInputSchema.safeParse(value.input).success &&
-      Buffer.byteLength(JSON.stringify(value.input)) <= CONTROL_PRODUCT_LIMITS.payloadBytes
-    );
-  if (value.operation === 'worker-control-evidence')
-    return (
-      exactFields(value, [...scoped, 'input']) &&
-      ControlWorkerRejectedEvidenceSchema.safeParse(value.input).success &&
-      Buffer.byteLength(JSON.stringify(value.input)) <= CONTROL_PRODUCT_LIMITS.payloadBytes
-    );
-  if (value.operation === 'schema-application') {
-    const parsed = ControlSchemaApplicationWireSchema.safeParse(value.input);
-    const opening = value.nativeHandoffOpening;
-    return (
-      parsed.success &&
-      exactFields(value, [...scoped, 'input', 'content'], ['nativeHandoffOpening']) &&
-      (opening === undefined ||
-        (isRecord(opening) &&
-          exactFields(opening, ['identity', 'openingRequestId', 'lifetime']) &&
-          typeof opening.identity === 'string' &&
-          /^\d+:\d+$/.test(opening.identity) &&
-          typeof opening.openingRequestId === 'number' &&
-          Number.isSafeInteger(opening.openingRequestId) &&
-          opening.openingRequestId > 0 &&
-          opening.lifetime instanceof SharedArrayBuffer &&
-          opening.lifetime.byteLength === BigInt64Array.BYTES_PER_ELEMENT)) &&
-      parsed.data.byteLength <= CONTROL_WORKER_LIMITS.materialPendingBytes &&
-      controlMaterialArrayBufferByteLength(value.content) === parsed.data.byteLength
-    );
-  }
-  if (value.operation === 'app-kernel') {
-    const parsed = ControlAppWireSchema.safeParse(value.input);
-    return (
-      parsed.success &&
-      exactFields(value, [...scoped, 'input', 'content']) &&
-      controlMaterialArrayBufferByteLength(value.content) === parsed.data.byteLength
-    );
-  }
-  if (value.operation === 'worker-control-final-status') {
-    const parsed = ControlWorkerFinalStatusInputSchema.safeParse(value.input);
-    return (
-      parsed.success &&
-      exactFields(value, [...scoped, 'input', 'content'], ['nanoHostFinal']) &&
-      (value.nanoHostFinal === undefined ||
-        nanoHostFinalStage.safeParse(value.nanoHostFinal).success) &&
-      parsed.data.byteLength <= CONTROL_WORKER_LIMITS.materialPendingBytes &&
-      controlMaterialArrayBufferByteLength(value.content) === parsed.data.byteLength
-    );
-  }
-  if (value.operation === 'worker-control-heartbeat') {
-    const parsed = ControlWorkerHeartbeatInputSchema.safeParse(value.input);
-    return (
-      parsed.success &&
-      exactFields(value, [...scoped, 'input', 'content'], ['nanoHostCoreIdentity']) &&
-      (value.nanoHostCoreIdentity === undefined ||
-        (typeof value.nanoHostCoreIdentity === 'string' &&
-          /^\d+:\d+$/.test(value.nanoHostCoreIdentity))) &&
-      parsed.data.byteLength <= CONTROL_WORKER_LIMITS.materialPendingBytes &&
-      controlMaterialArrayBufferByteLength(value.content) === parsed.data.byteLength
-    );
-  }
-  if (value.operation === 'worker-control-record') {
-    const parsed = ControlWorkerRecordInputSchema.safeParse(value.input);
-    return (
-      parsed.success &&
-      exactFields(value, [...scoped, 'input', 'content'], ['nanoHostCoreIdentity']) &&
-      (value.nanoHostCoreIdentity === undefined ||
-        (typeof value.nanoHostCoreIdentity === 'string' &&
-          /^\d+:\d+$/.test(value.nanoHostCoreIdentity))) &&
-      parsed.data.byteLength <= CONTROL_WORKER_LIMITS.materialPendingBytes &&
-      controlMaterialArrayBufferByteLength(value.content) === parsed.data.byteLength
-    );
-  }
-  if (value.operation === 'execution-attempt') {
-    const parsed = ControlExecutionAttemptInputSchema.safeParse(value.input);
-    if (
-      !parsed.success ||
-      !exactFields(
-        value,
-        [...scoped, 'input'],
-        ['content', 'simulatorCoreIdentity', 'nanoHostRecoveryClose']
-      )
-    )
-      return false;
-    if (
-      value.simulatorCoreIdentity !== undefined &&
-      (parsed.data.kind !== 'simulator-final' ||
-        !z
-          .string()
-          .regex(/^\d+:\d+$/)
-          .safeParse(value.simulatorCoreIdentity).success)
-    )
-      return false;
-    if (
-      value.nanoHostRecoveryClose !== undefined &&
-      (parsed.data.kind !== 'closing' ||
-        parsed.data.requireUnsubmitted !== undefined ||
-        !nanoHostRecoveryClose.safeParse(value.nanoHostRecoveryClose).success)
-    )
-      return false;
-    return (
-      Buffer.byteLength(JSON.stringify(parsed.data)) <= CONTROL_PRODUCT_LIMITS.payloadBytes &&
-      (parsed.data.kind === 'create'
-        ? parsed.data.byteLength <= CONTROL_WORKER_LIMITS.materialPendingBytes &&
-          controlMaterialArrayBufferByteLength(value.content) === parsed.data.byteLength
-        : value.content === undefined)
-    );
-  }
-  if (value.operation === 'core-journal')
-    return (
-      exactFields(
-        value,
-        [...scoped, 'input'],
-        ['nanoHostOwnerIdentity', 'workspaceOwnerIdentity']
-      ) &&
-      (value.nanoHostOwnerIdentity === undefined ||
-        (typeof value.nanoHostOwnerIdentity === 'string' &&
-          /^\d+:\d+$/.test(value.nanoHostOwnerIdentity))) &&
-      (value.workspaceOwnerIdentity === undefined ||
-        (typeof value.workspaceOwnerIdentity === 'string' &&
-          /^\d+:\d+$/.test(value.workspaceOwnerIdentity))) &&
-      (ControlCoreJournalInputSchema.safeParse(value.input).success ||
-        ControlCoreImageResultSchema.safeParse(value.input).success ||
-        (allowNanoHostResult &&
-          ControlCoreNanoHostResultInputSchema.safeParse(value.input).success)) &&
-      Buffer.byteLength(JSON.stringify(value.input)) <= CONTROL_PRODUCT_LIMITS.payloadBytes
-    );
-  if (value.operation === 'worker-image')
-    return (
-      exactFields(value, [...scoped, 'input']) &&
-      ControlWorkerImageInputSchema.safeParse(value.input).success &&
-      Buffer.byteLength(JSON.stringify(value.input)) <= CONTROL_PRODUCT_LIMITS.payloadBytes
-    );
-  if (value.operation === 'local-identity')
-    return (
-      exactFields(value, [...scoped, 'input']) &&
-      ControlLocalIdentitySchema.safeParse(value.input).success &&
-      Buffer.byteLength(JSON.stringify(value.input)) <= CONTROL_PRODUCT_LIMITS.payloadBytes
-    );
-  if (value.operation === 'bootstrap-consume')
-    return (
-      exactFields(value, [...scoped, 'input']) &&
-      ControlBootstrapConsumeSchema.safeParse(value.input).success &&
-      Buffer.byteLength(JSON.stringify(value.input)) <= CONTROL_PRODUCT_LIMITS.payloadBytes
-    );
-  if (value.operation === 'bootstrap-ensure')
-    return (
-      exactFields(value, [...scoped, 'input']) &&
-      ControlBootstrapEnsureSchema.safeParse(value.input).success &&
-      Buffer.byteLength(JSON.stringify(value.input)) <= CONTROL_PRODUCT_LIMITS.payloadBytes
-    );
-  if (value.operation === 'access-token-lifecycle')
-    return (
-      exactFields(value, [...scoped, 'input']) &&
-      ControlAccessTokenLifecycleSchema.safeParse(value.input).success &&
-      Buffer.byteLength(JSON.stringify(value.input)) <= CONTROL_PRODUCT_LIMITS.payloadBytes
-    );
-  if (value.operation === 'server-admin-token-default')
-    return (
-      exactFields(value, [...scoped, 'input']) &&
-      ControlServerAdminTokenDefaultSchema.safeParse(value.input).success &&
-      Buffer.byteLength(JSON.stringify(value.input)) <= CONTROL_PRODUCT_LIMITS.payloadBytes
-    );
-  if (value.operation === 'access-token-verification')
-    return (
-      exactFields(value, [...scoped, 'input'], ['nanoHostPeer']) &&
-      (value.nanoHostPeer === undefined ||
-        nanoHostCoreReadPeer.safeParse(value.nanoHostPeer).success) &&
-      ControlAccessTokenVerificationSchema.safeParse(value.input).success &&
-      Buffer.byteLength(JSON.stringify(value.input)) <= CONTROL_PRODUCT_LIMITS.payloadBytes
-    );
-  if (value.operation === 'remote-mcp-audit')
-    return (
-      exactFields(value, [...scoped, 'input']) &&
-      ControlRemoteMcpAuditSchema.safeParse(value.input).success &&
-      Buffer.byteLength(JSON.stringify(value.input)) <= CONTROL_PRODUCT_LIMITS.payloadBytes
-    );
-  if (value.operation === 'runtime-target')
-    return (
-      exactFields(value, [...scoped, 'input']) &&
-      ControlRuntimeTargetInputSchema.safeParse(value.input).success &&
-      Buffer.byteLength(JSON.stringify(value.input)) <= CONTROL_PRODUCT_LIMITS.payloadBytes
-    );
-  if (value.operation === 'private-workspace')
-    return (
-      exactFields(value, [...scoped, 'input']) &&
-      ControlPrivateWorkspaceInputSchema.safeParse(value.input).success &&
-      Buffer.byteLength(JSON.stringify(value.input)) <= CONTROL_PRODUCT_LIMITS.payloadBytes
-    );
-  if (value.operation === 'workspace-queue-input') {
-    const parsed = ControlWorkspaceQueueInputWireSchema.safeParse(value.input);
-    return (
-      parsed.success &&
-      exactFields(value, [...scoped, 'input', 'content']) &&
-      controlMaterialArrayBufferByteLength(value.content) === parsed.data.byteLength
-    );
-  }
-  if (value.operation === 'standalone-audit') {
-    const parsed = ControlScalarTextSchema.safeParse(value.input);
-    return (
-      parsed.success &&
-      exactFields(value, [...scoped, 'input', 'content'], ['nanoHostOwnerIdentity']) &&
-      (value.nanoHostOwnerIdentity === undefined ||
-        (typeof value.nanoHostOwnerIdentity === 'string' &&
-          /^\d+:\d+$/.test(value.nanoHostOwnerIdentity))) &&
-      parsed.data.byteLength <= CONTROL_WORKER_LIMITS.materialPendingBytes &&
-      controlMaterialArrayBufferByteLength(value.content) === parsed.data.byteLength
-    );
-  }
-  if (value.operation === 'resolved-agent-setup')
-    return (
-      exactFields(value, [...scoped, 'input']) &&
-      ControlResolvedAgentSetupInputSchema.safeParse(value.input).success &&
-      Buffer.byteLength(JSON.stringify(value.input)) <= CONTROL_PRODUCT_LIMITS.payloadBytes
-    );
-  if (value.operation === 'scoped-notebook-sql')
-    return (
-      exactFields(value, [...scoped, 'input']) &&
-      ControlScopedNotebookSqlInputSchema.safeParse(value.input).success &&
-      Buffer.byteLength(JSON.stringify(value.input)) <= CONTROL_PRODUCT_LIMITS.payloadBytes
-    );
-  if (value.operation === 'workspace-stage-review')
-    return (
-      exactFields(value, [...scoped, 'input']) &&
-      ControlWorkspaceStageReviewSchema.safeParse(value.input).success &&
-      Buffer.byteLength(JSON.stringify(value.input)) <= CONTROL_PRODUCT_LIMITS.payloadBytes
-    );
-  if (value.operation === 'workspace-recovery-decision')
-    return (
-      exactFields(value, [...scoped, 'input']) &&
-      ControlWorkspaceRecoveryDecisionSchema.safeParse(value.input).success &&
-      Buffer.byteLength(JSON.stringify(value.input)) <= CONTROL_PRODUCT_LIMITS.payloadBytes
-    );
-  if (value.operation === 'workspace-takeover')
-    return (
-      exactFields(value, [...scoped, 'input']) &&
-      ControlWorkspaceTakeoverSchema.safeParse(value.input).success &&
-      Buffer.byteLength(JSON.stringify(value.input)) <= CONTROL_PRODUCT_LIMITS.payloadBytes
-    );
-  if (value.operation === 'workspace-capture')
-    return (
-      exactFields(value, [...scoped, 'input'], ['nanoHostFinalGuard', 'nanoHostPeers']) &&
-      (value.nanoHostFinalGuard === undefined ||
-        nanoHostFinalGuard.safeParse(value.nanoHostFinalGuard).success) &&
-      (value.nanoHostPeers === undefined ||
-        nanoHostProofPeers.safeParse(value.nanoHostPeers).success) &&
-      ControlWorkspaceCaptureSchema.safeParse(value.input).success &&
-      Buffer.byteLength(JSON.stringify(value.input)) <= CONTROL_PRODUCT_LIMITS.payloadBytes
-    );
-  if (value.operation === 'workspace-baseline')
-    return (
-      exactFields(value, [...scoped, 'input'], ['nanoHostPeers']) &&
-      (value.nanoHostPeers === undefined ||
-        nanoHostProofPeers.safeParse(value.nanoHostPeers).success) &&
-      ControlWorkspaceBaselineSchema.safeParse(value.input).success &&
-      Buffer.byteLength(JSON.stringify(value.input)) <= CONTROL_PRODUCT_LIMITS.payloadBytes
-    );
-  if (value.operation === 'workspace-backend-handoff')
-    return (
-      exactFields(value, [...scoped, 'input']) &&
-      ControlWorkspaceBackendHandoffSchema.safeParse(value.input).success &&
-      Buffer.byteLength(JSON.stringify(value.input)) <= CONTROL_PRODUCT_LIMITS.payloadBytes
-    );
-  if (value.operation === 'workspace-review-finish')
-    return (
-      exactFields(value, [...scoped, 'input']) &&
-      ControlWorkspaceReviewFinishSchema.safeParse(value.input).success
-    );
-  if (value.operation === 'workspace-review-decision')
-    return (
-      exactFields(value, [...scoped, 'input']) &&
-      ControlWorkspaceReviewDecisionSchema.safeParse(value.input).success
-    );
-  if (value.operation === 'security-trigger')
-    return (
-      exactFields(value, [...scoped, 'input']) &&
-      ControlSecurityTriggerSchema.safeParse(value.input).success &&
-      Buffer.byteLength(JSON.stringify(value.input)) <= CONTROL_PRODUCT_LIMITS.payloadBytes
-    );
-  if (value.operation === 'automation-scanner')
-    return (
-      exactFields(value, [...scoped, 'input']) &&
-      ControlAutomationScannerSchema.safeParse(value.input).success &&
-      Buffer.byteLength(JSON.stringify(value.input)) <= CONTROL_PRODUCT_LIMITS.payloadBytes
-    );
-  if (value.operation === 'workspace-apply-plan')
-    return (
-      exactFields(value, [...scoped, 'input']) &&
-      ControlWorkspaceApplyPlanSchema.safeParse(value.input).success
-    );
-  if (value.operation === 'backend-session') {
-    const parsed = ControlBackendSessionInputSchema.safeParse(value.input);
-    return (
-      exactFields(value, [...scoped, 'input'], ['simulatorCoreIdentity']) &&
-      parsed.success &&
-      (value.simulatorCoreIdentity === undefined ||
-        (z
-          .string()
-          .regex(/^\d+:\d+$/)
-          .safeParse(value.simulatorCoreIdentity).success &&
-          (parsed.data.kind === 'materializing' ||
-            parsed.data.kind === 'handoff' ||
-            (parsed.data.kind === 'transition' && parsed.data.toState !== 'launching')))) &&
-      Buffer.byteLength(JSON.stringify(value.input)) <= CONTROL_PRODUCT_LIMITS.payloadBytes
-    );
-  }
-  if (value.operation === 'harness-lifecycle') {
-    const input = ControlHarnessLifecycleInputSchema.safeParse(value.input);
-    return (
-      exactFields(value, [...scoped, 'input'], ['nanoHostAckPeer']) &&
-      input.success &&
-      (value.nanoHostAckPeer === undefined ||
-        ((input.data.kind === 'result.acknowledge' || input.data.kind === 'operation.settle') &&
-          nanoHostCoreReadPeer.safeParse(value.nanoHostAckPeer).success)) &&
-      Buffer.byteLength(JSON.stringify(value.input)) <= CONTROL_PRODUCT_LIMITS.payloadBytes
-    );
-  }
-  if (value.operation === 'worker-storage-binding')
-    return (
-      exactFields(value, [...scoped, 'input']) &&
-      ControlWorkerStorageInputSchema.safeParse(value.input).success &&
-      Buffer.byteLength(JSON.stringify(value.input)) <= CONTROL_PRODUCT_LIMITS.payloadBytes
-    );
-  if (value.operation === 'thread-read-membership') {
-    const parsed = ControlThreadReadMembershipWireSchema.safeParse(value.input);
-    return (
-      parsed.success &&
-      exactFields(value, [...scoped, 'input', 'content']) &&
-      controlMaterialArrayBufferByteLength(value.content) === parsed.data.byteLength
-    );
-  }
-  if (value.operation === 'generative-presentation') {
-    const parsed = ControlGenerativePresentationWireSchema.safeParse(value.input);
-    return (
-      parsed.success &&
-      exactFields(value, [...scoped, 'input', 'content']) &&
-      controlMaterialArrayBufferByteLength(value.content) === parsed.data.byteLength
-    );
-  }
-  if (value.operation === 'provenance')
-    return (
-      exactFields(value, [...scoped, 'input']) &&
-      ControlProvenanceInputSchema.safeParse(value.input).success &&
-      Buffer.byteLength(JSON.stringify(value.input)) <= CONTROL_PRODUCT_LIMITS.payloadBytes
-    );
-  if (value.operation === 'observation') {
-    if (!exactFields(value, [...scoped, 'input'], ['content'])) return false;
-    const bytes = controlWorkObservationTransferSize(
-      value.input as ControlWorkObservationCommandInput
-    );
-    return (
-      bytes !== undefined &&
-      (value.content === undefined
-        ? bytes === 0
-        : controlMaterialArrayBufferByteLength(value.content) === bytes) &&
-      Buffer.byteLength(JSON.stringify(value.input)) <= CONTROL_PRODUCT_LIMITS.payloadBytes
-    );
-  }
-  if (
-    value.operation === 'publication' ||
-    value.operation === 'pending' ||
-    value.operation === 'journal' ||
-    value.operation === 'project-cleanup' ||
-    value.operation === 'goal' ||
-    value.operation === 'review' ||
-    value.operation === 'core-sharing' ||
-    value.operation === 'evaluation-candidate' ||
-    value.operation === 'terminal'
-  ) {
-    try {
-      const schema =
-        value.operation === 'core-sharing'
-          ? ControlCoreSharingSchema
-          : value.operation === 'evaluation-candidate'
-            ? ControlEvaluationCandidateSchema
-            : value.operation === 'publication'
-              ? ControlPublicationInputSchema
-              : value.operation === 'pending'
-                ? typeof value.input === 'object' && value.input !== null && 'plan' in value.input
-                  ? ControlPendingPlanSchema
-                  : ControlPendingTransitionSchema
-                : value.operation === 'journal'
-                  ? ControlExecutionJournalInputSchema
-                  : value.operation === 'project-cleanup'
-                    ? ProjectWorkerBackendCleanupCommandSchema
-                    : value.operation === 'goal'
-                      ? ControlGoalInputSchema
-                      : value.operation === 'review'
-                        ? ControlReviewCommandInputSchema
-                        : value.operation === 'terminal'
-                          ? ControlTerminalTransitionSchema
-                          : ControlWorkObservationInputSchema;
-      const guardedJournal =
-        value.operation === 'journal' &&
-        typeof value.input === 'object' &&
-        value.input !== null &&
-        [
-          'cancel-untouched-preparation',
-          'resolve-covered-collection-loss',
-          'retain-original-stop',
-          'settle-sealed-inspection',
-        ].includes(Reflect.get(value.input, 'kind'));
-      return (
-        exactFields(value, [...scoped, 'input', ...(guardedJournal ? ['nanoHostPeers'] : [])]) &&
-        (!guardedJournal || nanoHostProofPeers.safeParse(value.nanoHostPeers).success) &&
-        schema.safeParse(value.input).success &&
-        Buffer.byteLength(
-          value.operation === 'terminal' ||
-            value.operation === 'publication' ||
-            value.operation === 'pending' ||
-            value.operation === 'goal' ||
-            value.operation === 'review'
-            ? controlProductMetadataJson(value.input as ControlTerminalTransition)
-            : JSON.stringify(value.input)
-        ) <= CONTROL_PRODUCT_LIMITS.payloadBytes
-      );
-    } catch {
-      return false;
-    }
-  }
-  if (value.operation === 'write')
-    return (
-      (value.workspaceRestore === undefined
-        ? exactFields(value, [...scoped, 'statements'])
-        : exactFields(value, [...scoped, 'statements', 'workspaceRestore']) &&
-          ControlWorkspaceRestorePublicationSchema.safeParse(value.workspaceRestore).success) &&
-      Array.isArray(value.statements) &&
-      value.statements.length > 0 &&
-      value.statements.every(isSqlStatement)
-    );
-  if (value.operation === 'checkpoint')
-    return value.truncate === undefined
-      ? exactFields(value, scoped)
-      : value.truncate === true && exactFields(value, [...scoped, 'truncate']);
-  return (
-    (value.operation === 'reclaim' ||
-      value.operation === 'close' ||
-      value.operation === 'recovery-seal') &&
-    exactFields(value, scoped)
-  );
 }
 
 const policyFrame = z

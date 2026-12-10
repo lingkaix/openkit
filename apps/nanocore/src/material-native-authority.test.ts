@@ -101,14 +101,15 @@ vi.mock('node:worker_threads', async (load) => {
           });
           const exec = Database.prototype.exec;
           Database.prototype.exec = function(sql) {
-            if (sql === 'SAVEPOINT control_transition' && forecastApproved &&
+            const result = exec.call(this, sql);
+            if (sql === 'BEGIN IMMEDIATE' && forecastApproved &&
                 schema.database === 'workspace:' + this.name &&
                 Atomics.compareExchange(gate, 0, 1, 2) === 1) {
               parentPort.postMessage({ schemaHandoffFinalCut: true });
               if (Atomics.wait(gate, 0, 2, 5000) === 'timed-out')
                 throw new Error('Test Native handoff write did not finish at the final cut.');
             }
-            return exec.call(this, sql);
+            return result;
           };
         `;
         super(

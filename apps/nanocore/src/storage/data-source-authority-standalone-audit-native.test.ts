@@ -39,7 +39,7 @@ vi.mock('node:worker_threads', async (load) => {
     Worker: class extends actual.Worker {
       constructor(filename: string | URL, options?: import('node:worker_threads').WorkerOptions) {
         const index = fault.workers.length;
-        // Call through real SAVEPOINT/INSERT/COMMIT; hold only a newly inserted exact row.
+        // Call through real BEGIN/INSERT/COMMIT; hold only a newly inserted exact row.
         // String.raw preserves the COMMIT expression in the actual Worker program.
         const prelude = String.raw`
           const {workerData} = require('node:worker_threads');
@@ -47,7 +47,6 @@ vi.mock('node:worker_threads', async (load) => {
           const originalExec = Database.prototype.exec;
           const gate = workerData.auditGate;
           const before = new WeakMap();
-          const inserted = new WeakMap();
           const fileBeforeInsert = new WeakMap();
           const {readFileSync} = require('node:fs');
           const {createHash} = require('node:crypto');
@@ -60,7 +59,8 @@ vi.mock('node:worker_threads', async (load) => {
           }
           Database.prototype.exec = function(sql) {
             const selected = targets();
-            if (sql === 'SAVEPOINT control_transition') {
+            if (sql === 'BEGIN IMMEDIATE') {
+              const result = originalExec.call(this, sql);
               before.set(this, selected.map(target => new Set(ids(this, target))));
               fileBeforeInsert.set(this, selected.map(target => {
                 if (!target.publication) return false;
@@ -68,15 +68,14 @@ vi.mock('node:worker_threads', async (load) => {
                   return createHash('sha256').update(readFileSync(target.publication.path)).digest('hex') === target.publication.sha256;
                 } catch { return false; }
               }));
+              return result;
             }
+            const prior = before.get(this);
+            const changed = prior && /^COMMIT$/i.test(sql) &&
+              selected.map((target, slot) => ids(this, target).some(id => !prior[slot].has(id)));
             const result = originalExec.call(this, sql);
-            if (sql === 'RELEASE control_transition' && before.has(this)) {
-              const prior = before.get(this);
-              inserted.set(this, selected.map((target, slot) => ids(this, target).some(id => !prior[slot].has(id))));
-            }
-            if (/^COMMIT$/i.test(sql) && inserted.has(this)) {
-              const changed = inserted.get(this);
-              inserted.delete(this);
+            if (sql === 'ROLLBACK' || changed) before.delete(this);
+            if (changed) {
               for (let slot = 0; slot < selected.length; slot++) {
                 const base = slot * 5;
                 if (changed[slot] && Atomics.compareExchange(gate, base + 1, 1, 0) === 1) {

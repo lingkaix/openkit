@@ -11,7 +11,7 @@ import {
   realpathSync,
   statSync,
 } from 'node:fs';
-import { basename, dirname, join, resolve } from 'node:path';
+import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { isMainThread, MessagePort, parentPort, workerData } from 'node:worker_threads';
 import { isEntityId, PROTOCOL_VERSION, RequestIdSchema, writeRetainedV1 } from '@openkit/protocol';
@@ -246,7 +246,6 @@ import {
   CoreCapabilityRefusal,
   isUserPolicyCommand,
   prepareControlCapabilityCommand,
-  tryControlCapabilityReuse,
 } from './control-store-capability.js';
 import {
   commandInputHash,
@@ -331,13 +330,11 @@ import {
   type ControlWorkerFailureCode,
   type ControlWorkerReply,
   type ControlWorkerRequest,
-  controlWorkerInputBytes,
-  hasControlSqlRollback,
   hashNanoHostFinalDecision,
   hashNanoHostRecoveryObservation,
-  isControlProductCohort,
   isControlWorkerReply,
   isControlWorkerRequest,
+  isNanoHostResultInput,
   type NanoHostCaptureGateInput,
   type NanoHostOwnerMutation,
   type NanoHostOwnerMutationResult,
@@ -429,6 +426,7 @@ import {
   assertSupportedNativeLedger,
   readServerOwnerJournal,
   ServerOwnerAdmissionError,
+  SPLIT_STORAGE_JOURNALS,
 } from './migrate.js';
 import { createNanoHostCoreReads } from './nanohost-core-reads.js';
 import {
@@ -672,8 +670,6 @@ type WriteRequest = WriteCommand & {
   barrier: boolean;
   readonly settled: Promise<void>;
   readonly finish: () => void;
-  /** Membership only; all members occupy the same existing pending array. */
-  readonly cohort?: { readonly size: number; readonly immediate: boolean } | undefined;
   preparation?: Promise<void>;
   /** Reply to the original request's physical forecast; no new queue entry is admitted. */
   physicalForecast?: { readonly resolve: () => void; readonly reject: (error: unknown) => void };
@@ -725,7 +721,7 @@ type WriteRequest = WriteCommand & {
   readonly preparedObservation?: ControlWorkObservationInput | undefined;
   readonly retainedProvenanceBytes?: number | undefined;
   readonly preparedResolvedSetup?: PreparedResolvedAgentSetup;
-  /** Verified NEW parent paths are synchronized once for this request's actual selected SQL batch. */
+  /** Verified NEW parent paths are synchronized once for this request's FULL SQL transaction. */
   readonly preparedDirectories?: readonly string[];
   readonly preparedPublications?: readonly string[];
 };
@@ -766,7 +762,6 @@ interface OwnedDatabase {
   readonly policyReservations: Map<string, NativePolicyRead>;
   policyDrain: ReturnType<typeof Promise.withResolvers<void>> | undefined;
   closing: boolean;
-  timer: ReturnType<typeof setTimeout> | null;
   immediate: ReturnType<typeof setImmediate> | null;
   poisoned: boolean;
 }
@@ -1559,15 +1554,14 @@ const refusalObservation = channel('openkit.control-store.refusal');
 /** Passive LOAD observation only; no SQL, paths, bodies or changed refusal semantics. */
 function observeRefusal(
   ids: readonly number[],
-  origin: 'checkpoint-pressure' | 'sqlite-lock' | 'queue-count' | 'cohort-bytes',
-  scope: 'request' | 'batch',
+  origin: 'checkpoint-pressure' | 'sqlite-lock' | 'queue-count',
   databasePending?: number
 ): void {
   if (refusalObservation.hasSubscribers)
     refusalObservation.publish({
       ids,
       origin,
-      scope,
+      scope: 'request',
       at: performance.timeOrigin + performance.now(),
       pending: pendingIds.size,
       databasePending,
@@ -1575,11 +1569,7 @@ function observeRefusal(
 }
 
 /** Classifies a native failure without publishing its message, SQL or parameters. */
-function failureCode(
-  error: unknown,
-  ids: readonly number[] = [],
-  scope: 'request' | 'batch' = 'request'
-): ControlWorkerFailureCode {
+function failureCode(error: unknown, ids: readonly number[] = []): ControlWorkerFailureCode {
   if (error instanceof ServerOwnerAdmissionError) {
     switch (error.reason) {
       case 'corrupt':
@@ -1595,7 +1585,7 @@ function failureCode(
   if (refusalObservation.hasSubscribers && ids.length) {
     const cause =
       error instanceof OperationError && error.code === 'usage_record_failed' ? error.cause : error;
-    if (cause instanceof ControlStoreBusyError) observeRefusal(ids, 'checkpoint-pressure', scope);
+    if (cause instanceof ControlStoreBusyError) observeRefusal(ids, 'checkpoint-pressure');
     else if (
       cause !== null &&
       typeof cause === 'object' &&
@@ -1603,7 +1593,7 @@ function failureCode(
       typeof cause.code === 'string' &&
       /^(SQLITE_BUSY|SQLITE_LOCKED)(_|$)/.test(cause.code)
     )
-      observeRefusal(ids, 'sqlite-lock', scope);
+      observeRefusal(ids, 'sqlite-lock');
   }
   if (
     error instanceof PreconditionError ||
@@ -1641,7 +1631,16 @@ function failureCode(
 
 /** Accepts only cloneable SQLite scalars, with binary values restored to native buffers. */
 function parameter(value: ControlSqlValue): string | number | bigint | Buffer | null {
-  return value instanceof Uint8Array ? Buffer.from(value) : value;
+  if (value instanceof Uint8Array && !(value.buffer instanceof SharedArrayBuffer))
+    return Buffer.from(value);
+  if (
+    value === null ||
+    typeof value === 'string' ||
+    typeof value === 'bigint' ||
+    (typeof value === 'number' && Number.isFinite(value))
+  )
+    return value;
+  throw new ControlProductPreconditionError();
 }
 
 /**
@@ -2874,9 +2873,7 @@ function assertCurrentServerWorkOwner(owner: OwnedDatabase, openingRequestId: nu
 
 /** Clears only this owner's scheduling handles; no other Workspace is paused. */
 function unschedule(owner: OwnedDatabase): void {
-  if (owner.timer !== null) clearTimeout(owner.timer);
   if (owner.immediate !== null) clearImmediate(owner.immediate);
-  owner.timer = null;
   owner.immediate = null;
 }
 
@@ -3371,14 +3368,8 @@ function yieldingSchema(request: WriteRequest): boolean {
     !request.ready &&
     !request.refusal &&
     !request.predecessorFailed &&
-    request.lanes.size === 0 &&
-    !request.cohort
+    request.lanes.size === 0
   );
-}
-
-/** Only administrative capture can yield its place; ordinary predecessors retain exact order. */
-function effectivePendingHead(owner: OwnedDatabase): WriteRequest | undefined {
-  return owner.pending.find((request) => !yieldingSchema(request));
 }
 
 /** A definite administrative refusal supplies no failed canonical predecessor to other work. */
@@ -3400,8 +3391,7 @@ function isolatedSchemaRefusal(
   )
     return false;
   return (
-    refusal.domain.code === 'schema_readset_changed' ||
-    (!failed.barrier && failed.lanes.size === 0 && !failed.cohort)
+    refusal.domain.code === 'schema_readset_changed' || (!failed.barrier && failed.lanes.size === 0)
   );
 }
 
@@ -3677,47 +3667,22 @@ function complete(owner: OwnedDatabase, request: WriteRequest, result: ControlWo
   }
 }
 
-/** Selects ready causal prefixes, so one Turn's file preparation cannot stop an independent Turn. */
-function readyBatch(owner: OwnedDatabase): WriteRequest[] {
+/** Selects one ready causal head without passing an earlier lane or barrier. */
+function readyHead(owner: OwnedDatabase): WriteRequest | undefined {
   const blocked = new Set<string>();
-  const result: WriteRequest[] = [];
-  const first = effectivePendingHead(owner);
+  let first = true;
   for (const request of owner.pending) {
     if (yieldingSchema(request)) continue;
-    if (request.barrier) {
-      if (result.length === 0 && first === request && request.ready) result.push(request);
-      break;
-    }
-    if (!request.ready || [...request.lanes].some((turn) => blocked.has(turn))) {
-      for (const turn of request.lanes) blocked.add(turn);
-      continue;
-    }
-    if (request.cohort) {
-      if (result.includes(request)) continue;
-      const members = owner.pending.filter((member) => member.cohort === request.cohort);
-      if (
-        members.length !== request.cohort.size ||
-        members.some(
-          (member) => !member.ready || [...member.lanes].some((lane) => blocked.has(lane))
-        ) ||
-        result.length + members.length > CONTROL_WORKER_LIMITS.batchTransitions
-      ) {
-        for (const member of members) for (const lane of member.lanes) blocked.add(lane);
-        continue;
-      }
-      result.push(...members);
-    } else result.push(request);
-    if (result.length === CONTROL_WORKER_LIMITS.batchTransitions) break;
+    if (request.barrier) return first && request.ready ? request : undefined;
+    if (request.ready && ![...request.lanes].some((lane) => blocked.has(lane))) return request;
+    first = false;
+    for (const lane of request.lanes) blocked.add(lane);
   }
-  return result;
+  return undefined;
 }
 
 /** Refuses only already admitted successors; a fresh later invocation gets its normal SQL checks. */
-function refuseSuccessors(
-  owner: OwnedDatabase,
-  failed: WriteRequest,
-  excluded: ReadonlySet<WriteRequest> = new Set()
-): void {
+function refuseSuccessors(owner: OwnedDatabase, failed: WriteRequest): void {
   if (
     failed.protocolAudit &&
     failed.refusal?.status === 'error' &&
@@ -3728,10 +3693,7 @@ function refuseSuccessors(
   const turns = new Set(failed.lanes);
   let barrierFailed = failed.barrier;
   for (const request of owner.pending.slice(owner.pending.indexOf(failed) + 1)) {
-    if (
-      excluded.has(request) ||
-      (!barrierFailed && !request.barrier && ![...request.lanes].some((turn) => turns.has(turn)))
-    )
+    if (!barrierFailed && !request.barrier && ![...request.lanes].some((turn) => turns.has(turn)))
       continue;
     request.predecessorFailed = true;
     barrierFailed ||= request.barrier;
@@ -3739,100 +3701,1665 @@ function refuseSuccessors(
   }
 }
 
-/** A poisoned handle disposes only ready causal prefixes after their started file work drains. */
+/** A poisoned handle disposes ready requests after their started file work drains. */
 function refusePoisonedPending(owner: OwnedDatabase): void {
-  let ready = readyBatch(owner);
-  while (ready.length) {
-    for (const request of ready) {
-      releaseContentPublications(owner.publications, request.preparedPublications ?? []);
-      complete(owner, request, failure(request.id, 'unavailable'));
-    }
-    ready = readyBatch(owner);
+  for (let request = readyHead(owner); request; request = readyHead(owner)) {
+    releaseContentPublications(owner.publications, request.preparedPublications ?? []);
+    complete(owner, request, failure(request.id, 'unavailable'));
   }
 }
 
-/**
- * Commits at most 32 transitions, with a savepoint per transition.
- *
- * Entry failures roll back before siblings proceed. Mutation replies wait for outer COMMIT, including error replies, so an enclosing failure cannot become success. An unchanged leading MCP observation can reply from already durable facts without BEGIN. A commit failure poisons this handle: original receipt inspection, not automatic retry or an invented recovery path, decides uncertain results.
- */
+type SqlOperation = Exclude<WriteRequest['operation'], 'runtime-policy-publication'>;
+type SqlRequest<Op extends SqlOperation> = Extract<WriteRequest, { operation: Op }>;
+
+function applyEntryAppend(
+  owner: OwnedDatabase,
+  sqlite: Database.Database,
+  request: SqlRequest<'item' | 'event'>
+): ControlWorkerReply {
+  const plan = request.operation === 'item' ? request.preparedItem : request.preparedEvent;
+  if (!owner.productOwner || !plan || !owner.scopeDb) throw new ControlProductPreconditionError();
+  const turnId = request.operation === 'item' ? request.input.item.turnId : request.input.turnId;
+  if (readProduct(sqlite, owner.productOwner, 'turn', turnId)?.revision !== plan.head.revision)
+    throw new ControlProductPreconditionError();
+  if (request.operation === 'item' && request.mcpCall) {
+    if (
+      owner.scopeDb.scope !== 'workspace' ||
+      request.input.category !== 'already-decided-publication' ||
+      request.preparedItem!.replay
+    )
+      throw new ControlProductPreconditionError();
+    applyControlMcpItemSettlement(owner.scopeDb, request.preparedItem!.item, request.mcpCall);
+  }
+  if (request.preparedPublication)
+    applyControlPublication(owner.scopeDb, request.itemPublication!, request.preparedPublication);
+  else if (!plan.replay)
+    applyControlProducts(
+      sqlite,
+      owner.productOwner,
+      [{ kind: 'turn', expectedRevision: plan.head.revision, record: plan.head.record }],
+      request.preparedEntries ?? []
+    );
+  return {
+    version: CONTROL_WORKER_VERSION,
+    id: request.id,
+    status: 'ok',
+    ...(request.operation === 'item'
+      ? { operation: 'item' as const, result: request.preparedItem!.item }
+      : { operation: 'event' as const, result: request.preparedEvent!.event }),
+  };
+}
+
+function refuseSplitMutation(
+  owner: OwnedDatabase,
+  _sqlite: Database.Database,
+  _request: SqlRequest<'worker-image' | 'runtime-target' | 'worker-storage-binding'>
+): ControlWorkerReply {
+  if (owner.scopeDb?.scope !== 'core') throw new ControlProductPreconditionError();
+  // Split commands use the admitted NanoHost owner. The mixed decisions require the
+  // original Core and Native acknowledgements before they can enter either writer.
+  throw new ServerOwnerAdmissionError('recovery-required');
+}
+
+function applyRecoveryCaptureState(
+  owner: OwnedDatabase,
+  _sqlite: Database.Database,
+  request: SqlRequest<'recovery-capture' | 'recovery-capture-pin'>
+): ControlWorkerReply {
+  if (owner.scopeDb?.scope !== 'workspace') throw new ControlProductPreconditionError();
+  if (request.operation === 'recovery-capture-pin')
+    applyControlRecoveryCapturePin(owner.scopeDb, request.input);
+  else applyControlRecoveryCapture(owner.scopeDb, request.input);
+  return {
+    version: CONTROL_WORKER_VERSION,
+    id: request.id,
+    status: 'ok',
+    operation: request.operation,
+  };
+}
+
+/** Applies only the synchronous deciding body on the owning FULL transaction. */
+const transactionHandlers: {
+  [Op in SqlOperation]: (
+    owner: OwnedDatabase,
+    sqlite: Database.Database,
+    request: SqlRequest<Op>
+  ) => ControlWorkerReply;
+} = {
+  'schema-application'(_owner, sqlite, request) {
+    if (!request.preparedSchemaApplication) throw new ControlProductPreconditionError();
+    request.preparedSchemaApplication.revalidate();
+    apply(sqlite, request.preparedSchemaApplication.statements);
+    return {
+      version: CONTROL_WORKER_VERSION,
+      id: request.id,
+      status: 'ok',
+      operation: 'schema-application',
+      result: request.preparedSchemaApplication.result,
+    };
+  },
+  transition(owner, sqlite, request) {
+    let result:
+      | ControlAdmissionResult
+      | ControlKnowledgeAdmissionResult
+      | CoreSchedulerResult
+      | null;
+    if ('kind' in request.transition && request.transition.kind === 'command-receipt') {
+      const input = request.preparedCommandReceipt;
+      if (!input) throw new ControlProductPreconditionError();
+      const scope = input.stage === 'record' ? input.receipt.scope : input.scope;
+      const db = 'userId' in scope ? nativeUserDb(owner, scope.userId) : owner.scopeDb;
+      if (!db) throw new ControlProductPreconditionError();
+      result = applyControlAdmission(db, input);
+    } else if ('kind' in request.transition && request.transition.kind === 'scheduler-work') {
+      if (owner.scopeDb?.scope !== 'core' || !request.preparedSchedulerAdmission)
+        throw new ControlProductPreconditionError();
+      result = applyControlAdmission(owner.scopeDb, {
+        kind: 'scheduler-work',
+        input: request.preparedSchedulerAdmission,
+      });
+    } else if ('kind' in request.transition) {
+      if (!owner.scopeDb || !owner.productOwner) throw new ControlProductPreconditionError();
+      result = applyControlAdmission(owner.scopeDb, request.transition);
+    } else {
+      if (!owner.productOwner) throw new ControlProductPreconditionError();
+      result = applyControlAdmission(
+        sqlite,
+        owner.productOwner,
+        request.transition,
+        request.preparedEntries ?? []
+      );
+    }
+    if (result && 'replayed' in result && !result.replayed && owner.scopeDb?.scope === 'workspace')
+      for (const threadId of archivedThreads(request)) {
+        if (!request.preparedPending) throw new ControlProductPreconditionError();
+        assertControlPendingArchive(owner.scopeDb, threadId, request.preparedPending);
+      }
+    if (result && 'replayed' in result && !result.replayed && 'products' in request.transition)
+      for (const command of request.transition.pending ?? []) {
+        if (owner.scopeDb?.scope !== 'workspace') throw new ControlProductPreconditionError();
+        applyControlPendingCommand(
+          owner.scopeDb,
+          command,
+          request.preparedPending ?? { entries: [], dependencies: [] }
+        );
+      }
+    return {
+      version: CONTROL_WORKER_VERSION,
+      id: request.id,
+      status: 'ok',
+      operation: 'transition',
+      result,
+    };
+  },
+  item: applyEntryAppend,
+  event: applyEntryAppend,
+  products(owner, sqlite, request) {
+    if (!owner.productOwner) throw new ControlProductPreconditionError();
+    applyControlProducts(
+      sqlite,
+      owner.productOwner,
+      request.transition.products,
+      request.preparedEntries ?? []
+    );
+    if (owner.scopeDb?.scope === 'workspace')
+      for (const threadId of archivedThreads(request)) {
+        if (!request.preparedPending) throw new ControlProductPreconditionError();
+        assertControlPendingArchive(owner.scopeDb, threadId, request.preparedPending);
+      }
+    for (const command of request.transition.pending ?? []) {
+      if (owner.scopeDb?.scope !== 'workspace') throw new ControlProductPreconditionError();
+      applyControlPendingCommand(
+        owner.scopeDb,
+        command,
+        request.preparedPending ?? { entries: [], dependencies: [] }
+      );
+    }
+    for (const inputJson of request.transition.journalIntents ?? []) {
+      if (owner.scopeDb?.scope !== 'workspace') throw new ControlProductPreconditionError();
+      applyControlExecutionJournal(
+        owner.scopeDb,
+        { kind: 'intent', inputJson },
+        requireOriginalWorkspaceTurnOwner
+      );
+    }
+    return {
+      version: CONTROL_WORKER_VERSION,
+      id: request.id,
+      status: 'ok',
+      operation: 'products',
+    };
+  },
+  publication(owner, _sqlite, request) {
+    if (!owner.scopeDb || !request.preparedPublication) throw new ControlProductPreconditionError();
+    applyControlPublication(owner.scopeDb, request.input, request.preparedPublication);
+    return {
+      version: CONTROL_WORKER_VERSION,
+      id: request.id,
+      status: 'ok',
+      operation: 'publication',
+    };
+  },
+  'workspace-queue-input'(owner, _sqlite, request) {
+    if (owner.scopeDb?.scope !== 'workspace' || !request.preparedWorkspaceQueueInput)
+      throw new ControlProductPreconditionError();
+    commitWorkspaceQueueInputBatch(owner.scopeDb, request.preparedWorkspaceQueueInput);
+    return {
+      version: CONTROL_WORKER_VERSION,
+      id: request.id,
+      status: 'ok',
+      operation: 'workspace-queue-input',
+      result: null,
+    };
+  },
+  pending(owner, _sqlite, request) {
+    if (owner.scopeDb?.scope !== 'workspace') throw new ControlProductPreconditionError();
+    const result =
+      'plan' in request.input
+        ? applyControlPendingPlan(
+            owner.scopeDb,
+            owner.productOwner!,
+            request.preparedPlan ?? throwPlanUnprepared()
+          )
+        : applyControlPendingTransition(
+            owner.scopeDb,
+            request.input,
+            request.preparedPending ?? { entries: [], dependencies: [] },
+            request.preparedTerminal
+          );
+    return {
+      version: CONTROL_WORKER_VERSION,
+      id: request.id,
+      status: 'ok',
+      operation: 'pending',
+      result,
+    };
+  },
+  journal(owner, _sqlite, request) {
+    if (owner.scopeDb?.scope !== 'workspace') throw new ControlProductPreconditionError();
+    const workspace = owner.scopeDb;
+    const input = request.input;
+    const resultJson =
+      input.kind === 'retain-original-stop' || input.kind === 'settle-sealed-inspection'
+        ? (() => {
+            if (!request.nanoHostPeers) throw new ControlProductPreconditionError();
+            return withWorkspaceNanoHostProof(
+              workspace,
+              request.nanoHostPeers,
+              ({ core, native }) =>
+                input.kind === 'retain-original-stop'
+                  ? retainOriginalNanoHostStopInWorkspace(
+                      workspace,
+                      core,
+                      native,
+                      requireOriginalWorkspaceTurnOwner,
+                      input
+                    )
+                  : settleSealedInspectionInWorkspace(
+                      workspace,
+                      core,
+                      native,
+                      requireOriginalWorkspaceTurnOwner,
+                      input
+                    )
+            );
+          })()
+        : input.kind === 'resolve-covered-collection-loss'
+          ? (() => {
+              if (!request.nanoHostPeers) throw new ControlProductPreconditionError();
+              return String(
+                withWorkspaceNanoHostProof(workspace, request.nanoHostPeers, (proof) =>
+                  workspace.sqlite.transaction(() =>
+                    applyWorkerCollectionLoss(workspace, input, proof)
+                  )()
+                )
+              );
+            })()
+          : input.kind === 'cancel-untouched-preparation'
+            ? (() => {
+                if (!request.nanoHostPeers) throw new ControlProductPreconditionError();
+                return withWorkspaceNanoHostProof(
+                  workspace,
+                  request.nanoHostPeers,
+                  ({ core, native }) => {
+                    const decision = readUntouchedNanoHostPreparation(
+                      core,
+                      native,
+                      workspace,
+                      input
+                    );
+                    if (decision === 'cancelled') return 'true';
+                    if (!decision) return 'false';
+                    applyControlExecutionJournal(
+                      workspace,
+                      { kind: 'settle', inputJson: encodeExecutionJournalValue(decision) },
+                      requireOriginalWorkspaceTurnOwner,
+                      true
+                    );
+                    return 'true';
+                  }
+                );
+              })()
+            : applyControlExecutionJournal(workspace, input, requireOriginalWorkspaceTurnOwner);
+    return {
+      version: CONTROL_WORKER_VERSION,
+      id: request.id,
+      status: 'ok',
+      operation: 'journal',
+      resultJson,
+    };
+  },
+  goal(owner, _sqlite, request) {
+    if (owner.scopeDb?.scope !== 'workspace' || !request.preparedGoal)
+      throw new ControlProductPreconditionError();
+    const result = applyControlGoalCommand(owner.scopeDb, request.input, request.preparedGoal);
+    return {
+      version: CONTROL_WORKER_VERSION,
+      id: request.id,
+      status: 'ok',
+      operation: 'goal',
+      result,
+    };
+  },
+  terminal(owner, _sqlite, request) {
+    if (!owner.scopeDb || !owner.productOwner || !request.preparedTerminal)
+      throw new ControlProductPreconditionError();
+    const result = applyControlTerminal(owner.scopeDb, request.input, request.preparedTerminal);
+    return {
+      version: CONTROL_WORKER_VERSION,
+      id: request.id,
+      status: 'ok',
+      operation: 'terminal',
+      result,
+    };
+  },
+  review(owner, _sqlite, request) {
+    if (owner.scopeDb?.scope !== 'workspace' || !request.preparedReview)
+      throw new ControlProductPreconditionError();
+    const result = applyControlReviewCommand(owner.scopeDb, request.input, request.preparedReview);
+    return {
+      version: CONTROL_WORKER_VERSION,
+      id: request.id,
+      status: 'ok',
+      operation: 'review',
+      result,
+    };
+  },
+  'backend-session'(owner, sqlite, request) {
+    if (!request.simulatorCoreIdentity) throw new ControlProductPreconditionError();
+    const input = request.input;
+    if (input.kind === 'materializing') {
+      if (input.identity.backendSessionId !== `self-check_${input.identity.packageSnapshotId}`)
+        throw new ControlProductPreconditionError();
+    } else {
+      if (input.kind !== 'transition' && input.kind !== 'handoff')
+        throw new ControlProductPreconditionError();
+      const session = getWorkerBackendSession({ sqlite }, input.attemptId);
+      if (!session || session.backendSessionId !== `self-check_${session.packageSnapshotId}`)
+        throw new ControlProductPreconditionError();
+    }
+    const result = withSimulatorCore(owner, request.simulatorCoreIdentity, (core) =>
+      applyControlBackendSession(
+        { sqlite },
+        input,
+        input.kind === 'materializing' ? requireNanoHostMaterialization(core, input) : undefined
+      )
+    );
+    return {
+      version: CONTROL_WORKER_VERSION,
+      id: request.id,
+      status: 'ok',
+      operation: 'backend-session',
+      result,
+    };
+  },
+  'harness-lifecycle'(owner, _sqlite, request) {
+    const { input, nanoHostAckPeer } = request;
+    if (
+      !nanoHostAckPeer ||
+      (input.kind !== 'result.acknowledge' && input.kind !== 'operation.settle')
+    )
+      throw new ServerOwnerAdmissionError('recovery-required');
+    const core = requireCurrentKernelOpening(owner, nanoHostAckPeer.openingRequestId);
+    const idleAcknowledgedAt = withCurrentPeerRead(
+      serverStoragePath(core.dataRoot, 'nanohost'),
+      nanoHostAckPeer.ownerIdentity,
+      (sqlite) => {
+        if (input.kind === 'result.acknowledge') {
+          acknowledgeNanoHostHarnessResult(core, input, { sqlite });
+          return undefined;
+        }
+        return sqlite
+          .transaction(() => {
+            const original = inspectNanoHostIdleCloseConsumption(core, input, { sqlite });
+            if (!original) throw new ServerOwnerAdmissionError('recovery-required');
+            const evidence = ControlCoreIdleHarnessConsumptionInputSchema.parse({
+              key: original.key,
+              consumer: JSON.parse(original.consumer),
+              observedAt: input.timestamp,
+            });
+            const { observedAt: _observedAt, ...witness } = evidence;
+            return recordCoreIdleHarnessConsumptionInDb(core, evidence, () => witness).receipt
+              .acknowledgedAt;
+          })
+          .deferred();
+      }
+    );
+    return {
+      version: CONTROL_WORKER_VERSION,
+      id: request.id,
+      status: 'ok',
+      operation: 'harness-lifecycle',
+      result: null,
+      ...(idleAcknowledgedAt ? { idleAcknowledgedAt } : {}),
+    };
+  },
+  'worker-control-heartbeat'(owner, sqlite, request) {
+    const { content, nanoHostCoreIdentity } = request;
+    if (!content || !nanoHostCoreIdentity) throw new ServerOwnerAdmissionError('recovery-required');
+    const payload = ControlWorkerHeartbeatPayloadSchema.parse(
+      JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(content))
+    );
+    return {
+      version: CONTROL_WORKER_VERSION,
+      id: request.id,
+      status: 'ok',
+      operation: request.operation,
+      result: withNanoHostCore(owner, nanoHostCoreIdentity, (coreDb) =>
+        applyControlWorkerHeartbeat({
+          sqlite,
+          coreDb,
+          input: { ...request.input, payload },
+        })
+      ),
+    };
+  },
+  'worker-control-record'(owner, sqlite, request) {
+    const { content, nanoHostCoreIdentity } = request;
+    if (!content || !nanoHostCoreIdentity) throw new ServerOwnerAdmissionError('recovery-required');
+    const payload = ControlWorkerRecordPayloadSchema.parse(
+      JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(content))
+    );
+    return {
+      version: CONTROL_WORKER_VERSION,
+      id: request.id,
+      status: 'ok',
+      operation: request.operation,
+      result: withNanoHostCore(owner, nanoHostCoreIdentity, (coreDb) =>
+        applyControlWorkerRecord({ sqlite, coreDb, input: { ...request.input, payload } })
+      ),
+    };
+  },
+  'worker-control-final-status'(owner, sqlite, request) {
+    const { content, nanoHostFinal: stage } = request;
+    if (!content || !stage) throw new ServerOwnerAdmissionError('recovery-required');
+    const { byteLength: _byteLength, ...coordinates } = request.input;
+    const input = ControlCoreNanoHostFinalInputSchema.parse({
+      ...coordinates,
+      payload: JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(content)),
+    });
+    let result: Extract<
+      ControlWorkerReply,
+      { status: 'ok'; operation: 'worker-control-final-status' }
+    >['result'];
+    if (stage.kind === 'settle') {
+      result = withNanoHostCore(owner, stage.coreIdentity, (coreDb) => {
+        const original = readOriginalNanoHostWorkerCoordinates(coreDb, sqlite, input);
+        if (!original)
+          throw new WorkerFinalStatusRefusal(
+            'worker_control_unauthorized',
+            'Worker control request is missing a valid sandbox token.',
+            401
+          );
+        return applyControlWorkerFinalStatus({
+          sqlite,
+          original,
+          input,
+          decision: stage.decision,
+        });
+      });
+    } else {
+      const core = requireCurrentKernelOpening(owner, stage.openingRequestId);
+      result = withCurrentPeerRead(
+        serverStoragePath(core.dataRoot, 'nanohost'),
+        stage.ownerIdentity,
+        (native) =>
+          native
+            .transaction(() =>
+              stage.kind === 'intake'
+                ? {
+                    kind: 'intake' as const,
+                    value: admitNanoHostWorkerFinalInDb(core, input, native),
+                  }
+                : {
+                    kind: 'observe' as const,
+                    value: observeAcceptedNanoHostFinalInDb(core, input, native),
+                  }
+            )
+            .deferred()
+      );
+    }
+    return {
+      version: CONTROL_WORKER_VERSION,
+      id: request.id,
+      status: 'ok',
+      operation: request.operation,
+      result,
+    };
+  },
+  'worker-image': refuseSplitMutation,
+  'runtime-target': refuseSplitMutation,
+  'worker-storage-binding': refuseSplitMutation,
+  'core-journal'(owner, _sqlite, request) {
+    if (isNanoHostResultInput(request.input)) {
+      const file = lstatSync(owner.path, { throwIfNoEntry: false });
+      if (
+        owner.scopeDb?.scope !== 'core' ||
+        owner.openingRequestId !== request.input.openingRequestId ||
+        !file?.isFile() ||
+        file.nlink !== 1 ||
+        `${file.dev}:${file.ino}` !== owner.identity ||
+        realpathSync(owner.path) !== owner.path
+      )
+        throw new ServerOwnerAdmissionError('recovery-required');
+      const db = owner.scopeDb;
+      const input = request.input;
+      let result: string | null;
+      if (input.kind === 'idle-delete-scope') {
+        result = readCoreIdleDeleteScope(db, input.requestId);
+      } else if (input.kind === 'retirement-inspection-scope') {
+        result = readRetirementInspectionScope(db, input.requestId);
+      } else {
+        if (!request.nanoHostOwnerIdentity)
+          throw new ServerOwnerAdmissionError('recovery-required');
+        result = withCurrentPeerRead(
+          serverStoragePath(db.dataRoot, 'nanohost'),
+          request.nanoHostOwnerIdentity,
+          (sqlite) =>
+            sqlite
+              .transaction(() => {
+                if (input.kind === 'idle-delete-result')
+                  return applyCoreIdleDeleteResult(db, input, sqlite);
+                if (input.kind === 'retirement-inspection-intent')
+                  return admitRetirementInspectionInDb(db, sqlite, input);
+                return receiveRetirementInspectionInDb(db, input, sqlite);
+              })
+              .deferred()
+        );
+      }
+      return {
+        version: CONTROL_WORKER_VERSION,
+        id: request.id,
+        status: 'ok',
+        operation: 'core-journal',
+        result,
+      };
+    }
+    if (owner.scopeDb?.scope !== 'core') throw new ControlProductPreconditionError();
+    const db = owner.scopeDb;
+    const journalInput = request.input;
+    const result =
+      journalInput.kind === 'read-original-stop-workspace'
+        ? readOriginalStopWorkspace(db, journalInput)
+        : request.nanoHostOwnerIdentity
+          ? withCurrentPeerRead(
+              serverStoragePath(db.dataRoot, 'nanohost'),
+              request.nanoHostOwnerIdentity,
+              (sqlite) => {
+                const nanoHostReads = createNanoHostCoreReads({
+                  read: (query) => {
+                    try {
+                      return { state: 'ready', value: query(sqlite) };
+                    } catch {
+                      return {
+                        state: 'unavailable',
+                        owner: 'nanohost',
+                        reason: 'recovery-required',
+                      };
+                    }
+                  },
+                });
+                const input = journalInput;
+                if (input.kind === 'orphan-retirement') {
+                  const { kind: _kind, ...audit } = input;
+                  const lease = readRetainedNanoHostSubmission(db, audit.attemptId)?.lease;
+                  if (!lease) throw new ControlProductPreconditionError();
+                  return sqlite
+                    .transaction(() => {
+                      const { session, proof } = readNanoHostRecoveryLease(sqlite, lease);
+                      const hash = hashNanoHostRecoveryObservation({
+                        lease,
+                        session,
+                        proof,
+                      });
+                      commitCoreNanoHostOrphanAuditInDb(db, audit, (_attempt, expected) =>
+                        isDeepStrictEqual(
+                          readNanoHostOrphanCleanup(
+                            sqlite,
+                            { lease, expectedSession: session, expectedRecovery: proof },
+                            hash,
+                            (original) =>
+                              verifyNanoHostCleanupSubmitPlacement(db, sqlite, lease, original)
+                          ),
+                          expected
+                        )
+                      );
+                      return null;
+                    })
+                    .deferred();
+                }
+                if (input.kind === 'undelivered-refusal-successor') {
+                  if (!request.workspaceOwnerIdentity) throw new ControlProductPreconditionError();
+                  return withCurrentPeerRead(
+                    workspaceDbPath(db.dataRoot, input.workspaceId),
+                    request.workspaceOwnerIdentity,
+                    (workspace) => {
+                      decideUndeliveredRefusalSuccessorInDb(
+                        db,
+                        sqlite,
+                        bindWorkspaceSqlite(workspace, db.dataRoot, input.workspaceId),
+                        input
+                      );
+                      return null;
+                    }
+                  );
+                }
+                if (input.kind === 'sandbox-release-refusal-handoff') {
+                  const workspaceId = input.workspaceFence.workspaceId;
+                  if (!request.workspaceOwnerIdentity) throw new ControlProductPreconditionError();
+                  return withCurrentPeerRead(
+                    workspaceDbPath(db.dataRoot, workspaceId),
+                    request.workspaceOwnerIdentity,
+                    (workspace) => {
+                      handoffSandboxReleaseRefusalInDb(
+                        db,
+                        sqlite,
+                        bindWorkspaceSqlite(workspace, db.dataRoot, workspaceId),
+                        input
+                      );
+                      return null;
+                    }
+                  );
+                }
+                if (input.kind === 'idle-intent' || input.kind === 'sandbox-release-refusal') {
+                  return sqlite
+                    .transaction(() =>
+                      applyControlCoreJournal(db, input, owner.runtimePolicy, nanoHostReads, sqlite)
+                    )
+                    .deferred();
+                }
+                return applyControlCoreJournal(db, input, owner.runtimePolicy, nanoHostReads);
+              }
+            )
+          : applyControlCoreJournal(db, journalInput, owner.runtimePolicy);
+    return {
+      version: CONTROL_WORKER_VERSION,
+      id: request.id,
+      status: 'ok',
+      operation: 'core-journal',
+      result,
+    };
+  },
+  'local-identity'(owner, _sqlite, request) {
+    if (owner.scopeDb?.scope !== 'core') throw new ControlProductPreconditionError();
+    const result = applyControlLocalIdentity(owner.scopeDb, request.input);
+    return {
+      version: CONTROL_WORKER_VERSION,
+      id: request.id,
+      status: 'ok',
+      operation: 'local-identity',
+      result,
+    };
+  },
+  'bootstrap-consume'(owner, _sqlite, request) {
+    if (owner.scopeDb?.scope !== 'core') throw new ControlProductPreconditionError();
+    const result = applyControlBootstrapConsume(owner.scopeDb, request.input);
+    return {
+      version: CONTROL_WORKER_VERSION,
+      id: request.id,
+      status: 'ok',
+      operation: 'bootstrap-consume',
+      result,
+    };
+  },
+  'bootstrap-ensure'(owner, _sqlite, request) {
+    if (owner.scopeDb?.scope !== 'core') throw new ControlProductPreconditionError();
+    const result = applyControlBootstrapEnsure(owner.scopeDb, request.input);
+    return {
+      version: CONTROL_WORKER_VERSION,
+      id: request.id,
+      status: 'ok',
+      operation: 'bootstrap-ensure',
+      result,
+    };
+  },
+  'access-token-lifecycle'(owner, _sqlite, request) {
+    if (owner.scopeDb?.scope !== 'core') throw new ControlProductPreconditionError();
+    const result = applyControlAccessTokenLifecycle(owner.scopeDb, request.input);
+    return {
+      version: CONTROL_WORKER_VERSION,
+      id: request.id,
+      status: 'ok',
+      operation: 'access-token-lifecycle',
+      result,
+    };
+  },
+  'server-admin-token-default'(owner, _sqlite, request) {
+    if (owner.scopeDb?.scope !== 'core') throw new ControlProductPreconditionError();
+    // The existing native savepoint keeps current eligibility and the original upsert
+    // together; no Main callback or later Audit joins this setting mutation.
+    const result =
+      isCanonicalUserActive(owner.scopeDb, request.input.ownerUserId) &&
+      setDefaultServerAdminTokenId(owner.scopeDb, request.input.ownerUserId, request.input.tokenId);
+    return {
+      version: CONTROL_WORKER_VERSION,
+      id: request.id,
+      status: 'ok',
+      operation: 'server-admin-token-default',
+      result,
+    };
+  },
+  'access-token-verification'(owner, _sqlite, request) {
+    if (owner.scopeDb?.scope !== 'core') throw new ControlProductPreconditionError();
+    const peer = request.nanoHostPeer;
+    const core = peer ? requireCurrentKernelOpening(owner, peer.openingRequestId) : owner.scopeDb;
+    const result = peer
+      ? withCurrentPeerRead(
+          serverStoragePath(core.dataRoot, 'nanohost'),
+          peer.ownerIdentity,
+          (native) =>
+            native
+              .transaction(() =>
+                recordVerifiedOpenKitAccessTokenUse(core, request.input, (subject, now) => {
+                  const original = readRetainedNanoHostSubmission(core, subject.attemptId);
+                  if (!original?.lease.grant.bindingRef) return false;
+                  const binding = inspectNanoHostWorkerBinding(native, original, {
+                    sandboxBindingRef: original.lease.grant.bindingRef,
+                    lineage: subject.lineage,
+                  });
+                  return (
+                    binding.status === 'accepted' &&
+                    nanoHostWorkerBindingLiveness(binding, now).status === 'accepted'
+                  );
+                })
+              )
+              .deferred()
+        )
+      : recordVerifiedOpenKitAccessTokenUse(core, request.input);
+    return {
+      version: CONTROL_WORKER_VERSION,
+      id: request.id,
+      status: 'ok',
+      operation: 'access-token-verification',
+      result,
+    };
+  },
+  'remote-mcp-audit'(owner, _sqlite, request) {
+    if (owner.scopeDb?.scope !== 'core') throw new ControlProductPreconditionError();
+    const {
+      userId,
+      tokenId,
+      authentication,
+      operationId,
+      requestId,
+      outcome: requestOutcome,
+    } = request.input;
+    const token = tokenId ? getOpenKitAccessTokenRecord(owner.scopeDb, tokenId) : null;
+    if (tokenId && (!token || token.ownerUserId !== userId))
+      throw new ControlProductPreconditionError();
+    recordServerAuditEvent({
+      coreDb: owner.scopeDb,
+      actor: token?.principalRef
+        ? {
+            kind: 'integration',
+            id: token.principalRef.id,
+            responsibleUserId: token.ownerUserId,
+          }
+        : { kind: 'user', id: userId },
+      action: 'remote-mcp.request',
+      authentication,
+      resource: operationId ? `operation:${operationId}` : '/mcp',
+      requestId,
+      outcome: requestOutcome,
+      summary: `remote-mcp request using Token ${tokenId}.`,
+    });
+    return {
+      version: CONTROL_WORKER_VERSION,
+      id: request.id,
+      status: 'ok',
+      operation: 'remote-mcp-audit',
+      result: null,
+    };
+  },
+  'standalone-audit'(owner, _sqlite, request) {
+    if (owner.scopeDb?.scope !== 'workspace' && owner.scopeDb?.scope !== 'core')
+      throw new ControlProductPreconditionError();
+    const audit = request.preparedStandaloneAudit;
+    if (!audit) throw new ControlProductPreconditionError();
+    if (audit.stage === 'security.canary') {
+      const core = owner.scopeDb;
+      const identity = request.nanoHostOwnerIdentity;
+      if (core.scope !== 'core' || !identity) throw new ControlProductPreconditionError();
+      withCurrentPeerRead(serverStoragePath(core.dataRoot, 'nanohost'), identity, (native) =>
+        native.transaction(() => applyStandaloneAuditInDb(core, audit, native)).deferred()
+      );
+    } else {
+      if (request.nanoHostOwnerIdentity) throw new ControlProductPreconditionError();
+      applyStandaloneAuditInDb(owner.scopeDb, audit);
+    }
+    return {
+      version: CONTROL_WORKER_VERSION,
+      id: request.id,
+      status: 'ok',
+      operation: 'standalone-audit',
+      result: null,
+    };
+  },
+  'resolved-agent-setup'(owner, _sqlite, request) {
+    if (
+      owner.scopeDb?.scope !== 'workspace' ||
+      owner.scopeDb.workspaceId !== request.input.scopeWorkspaceId
+    )
+      throw new ControlProductPreconditionError();
+    const result = applyResolvedAgentSetupInDb(owner.scopeDb, request.preparedResolvedSetup!);
+    return {
+      version: CONTROL_WORKER_VERSION,
+      id: request.id,
+      status: 'ok',
+      operation: 'resolved-agent-setup',
+      result,
+    };
+  },
+  'scoped-notebook-sql'(owner, _sqlite, request) {
+    if (owner.scopeDb?.scope !== 'core') throw new ControlProductPreconditionError();
+    applyScopedNotebookSqlInDb(owner.scopeDb, request.input);
+    return {
+      version: CONTROL_WORKER_VERSION,
+      id: request.id,
+      status: 'ok',
+      operation: 'scoped-notebook-sql',
+      result: null,
+    };
+  },
+  'workspace-stage-review'(owner, _sqlite, request) {
+    if (
+      owner.scopeDb?.scope !== 'workspace' ||
+      owner.scopeDb.workspaceId !== request.input.workspaceId
+    )
+      throw new ControlProductPreconditionError();
+    applyWorkspaceStageReviewInDb(owner.scopeDb, request.input);
+    return {
+      version: CONTROL_WORKER_VERSION,
+      id: request.id,
+      status: 'ok',
+      operation: 'workspace-stage-review',
+      result: null,
+    };
+  },
+  'workspace-recovery-decision'(owner, _sqlite, request) {
+    if (
+      owner.scopeDb?.scope !== 'workspace' ||
+      owner.scopeDb.workspaceId !== request.input.workspaceId
+    )
+      throw new ControlProductPreconditionError();
+    const result = applyWorkspaceRecoveryDecisionInDb(owner.scopeDb, request.input);
+    return {
+      version: CONTROL_WORKER_VERSION,
+      id: request.id,
+      status: 'ok',
+      operation: 'workspace-recovery-decision',
+      result,
+    };
+  },
+  'workspace-takeover'(owner, _sqlite, request) {
+    if (
+      owner.scopeDb?.scope !== 'workspace' ||
+      owner.scopeDb.workspaceId !== request.input.attempt.workspaceId
+    )
+      throw new ControlProductPreconditionError();
+    const result = applyWorkspaceTakeoverInDb(owner.scopeDb, request.input);
+    return {
+      version: CONTROL_WORKER_VERSION,
+      id: request.id,
+      status: 'ok',
+      operation: 'workspace-takeover',
+      result,
+    };
+  },
+  'workspace-capture'(owner, _sqlite, request) {
+    if (
+      owner.scopeDb?.scope !== 'workspace' ||
+      owner.scopeDb.workspaceId !== request.input.identity.workspaceId
+    )
+      throw new ControlProductPreconditionError();
+    // K8b: after preparation, at the deciding commit.
+    if (request.nanoHostFinalGuard)
+      requireNanoHostFinalCommitment(owner.scopeDb.dataRoot, request, request.nanoHostFinalGuard);
+    const db = owner.scopeDb;
+    const source = request.preparedWorkspaceCapture ?? null;
+    const result = request.nanoHostPeers
+      ? withWorkspaceNanoHostProof(db, request.nanoHostPeers, (proof) =>
+          applyWorkspaceCaptureInDb(db, request.input, source, proof)
+        )
+      : applyWorkspaceCaptureInDb(db, request.input, source);
+    return {
+      version: CONTROL_WORKER_VERSION,
+      id: request.id,
+      status: 'ok',
+      operation: 'workspace-capture',
+      result,
+    };
+  },
+  'workspace-baseline'(owner, _sqlite, request) {
+    if (
+      owner.scopeDb?.scope !== 'workspace' ||
+      owner.scopeDb.workspaceId !== request.input.identity.workspaceId
+    )
+      throw new ControlProductPreconditionError();
+    const db = owner.scopeDb;
+    if (request.nanoHostPeers) {
+      withWorkspaceNanoHostProof(db, request.nanoHostPeers, (proof) =>
+        applyWorkspaceBaselineInDb(db, request.input, proof)
+      );
+    } else applyWorkspaceBaselineInDb(db, request.input);
+    return {
+      version: CONTROL_WORKER_VERSION,
+      id: request.id,
+      status: 'ok',
+      operation: 'workspace-baseline',
+      result: null,
+    };
+  },
+  'workspace-backend-handoff'(owner, _sqlite, request) {
+    if (
+      owner.scopeDb?.scope !== 'workspace' ||
+      owner.scopeDb.workspaceId !== request.input.workspaceId
+    )
+      throw new ControlProductPreconditionError();
+    const result = applyWorkspaceBackendHandoffInDb(owner.scopeDb, request.input);
+    return {
+      version: CONTROL_WORKER_VERSION,
+      id: request.id,
+      status: 'ok',
+      operation: 'workspace-backend-handoff',
+      result,
+    };
+  },
+  'workspace-review-finish'(owner, _sqlite, request) {
+    if (
+      owner.scopeDb?.scope !== 'workspace' ||
+      owner.scopeDb.workspaceId !== request.input.workspaceId
+    )
+      throw new ControlProductPreconditionError();
+    applyWorkspaceReviewFinishInDb(owner.scopeDb, request.input);
+    return {
+      version: CONTROL_WORKER_VERSION,
+      id: request.id,
+      status: 'ok',
+      operation: 'workspace-review-finish',
+      result: null,
+    };
+  },
+  'workspace-review-decision'(owner, _sqlite, request) {
+    if (
+      owner.scopeDb?.scope !== 'workspace' ||
+      owner.scopeDb.workspaceId !== request.input.workspaceId
+    )
+      throw new ControlProductPreconditionError();
+    const result = applyWorkspaceReviewDecisionInDb(owner.scopeDb, request.input);
+    return {
+      version: CONTROL_WORKER_VERSION,
+      id: request.id,
+      status: 'ok',
+      operation: 'workspace-review-decision',
+      result,
+    };
+  },
+  'security-trigger'(owner, _sqlite, request) {
+    if (owner.scopeDb?.scope !== 'core') throw new ControlProductPreconditionError();
+    const result = applySecurityTriggerInDb(owner.scopeDb, request.input);
+    return {
+      version: CONTROL_WORKER_VERSION,
+      id: request.id,
+      status: 'ok',
+      operation: 'security-trigger',
+      result,
+    };
+  },
+  'automation-scanner'(owner, _sqlite, request) {
+    if (owner.scopeDb?.scope !== 'core') throw new ControlProductPreconditionError();
+    const result = applyAutomationScannerInDb(owner.scopeDb, request.input);
+    return {
+      version: CONTROL_WORKER_VERSION,
+      id: request.id,
+      status: 'ok',
+      operation: 'automation-scanner',
+      result,
+    };
+  },
+  'workspace-apply-plan'(owner, _sqlite, request) {
+    if (
+      owner.scopeDb?.scope !== 'workspace' ||
+      owner.scopeDb.workspaceId !== request.input.workspaceId
+    )
+      throw new ControlProductPreconditionError();
+    const result = recordWorkspaceApplyPlanInDb(owner.scopeDb, request.input);
+    return {
+      version: CONTROL_WORKER_VERSION,
+      id: request.id,
+      status: 'ok',
+      operation: 'workspace-apply-plan',
+      result,
+    };
+  },
+  'execution-attempt'(owner, sqlite, request) {
+    const input = request.input;
+    let result: ControlExecutionAttemptResult;
+    if (input.kind === 'simulator-final') {
+      result = withSimulatorCore(owner, request.simulatorCoreIdentity, (core) =>
+        applyNanoHostSimulatorFinalStatus(sqlite, core, input)
+      );
+    } else {
+      if (owner.scopeDb?.scope !== 'core') throw new ControlProductPreconditionError();
+      result = request.nanoHostRecoveryClose
+        ? applyNanoHostRecoveryClose(owner, request)
+        : applyControlExecutionAttempt(owner.scopeDb, input, request.content);
+    }
+    return {
+      version: CONTROL_WORKER_VERSION,
+      id: request.id,
+      status: 'ok',
+      operation: 'execution-attempt',
+      result,
+    };
+  },
+  'recovery-source-reactivation'(owner, _sqlite, request) {
+    if (!owner.scopeDb) throw new ControlProductPreconditionError();
+    applyControlRecoverySourceReactivation(owner.scopeDb, request.input);
+    return {
+      version: CONTROL_WORKER_VERSION,
+      id: request.id,
+      status: 'ok',
+      operation: 'recovery-source-reactivation',
+      result: null,
+    };
+  },
+  'recovery-target-preparation'(owner, _sqlite, request) {
+    if (owner.scopeDb?.scope !== 'core') throw new ControlProductPreconditionError();
+    applyControlRecoveryTargetPreparation(
+      owner.scopeDb,
+      request.input,
+      request.preparedTargetProof
+    );
+    return {
+      version: CONTROL_WORKER_VERSION,
+      id: request.id,
+      status: 'ok',
+      operation: 'recovery-target-preparation',
+      result: null,
+    };
+  },
+  'private-workspace'(owner, _sqlite, request) {
+    if (owner.scopeDb?.scope !== 'core') throw new ControlProductPreconditionError();
+    const result = applyControlPrivateWorkspaceInDb(
+      owner.scopeDb,
+      request.input,
+      setUserPersonalWorkspaceIdInDb
+    );
+    return {
+      version: CONTROL_WORKER_VERSION,
+      id: request.id,
+      status: 'ok',
+      operation: 'private-workspace',
+      result,
+    };
+  },
+  'recovery-target-registration'(owner, _sqlite, request) {
+    if (owner.scopeDb?.scope !== 'core') throw new ControlProductPreconditionError();
+    const result = applyControlRecoveryTargetRegistration(owner.scopeDb, request.input);
+    return {
+      version: CONTROL_WORKER_VERSION,
+      id: request.id,
+      status: 'ok',
+      operation: 'recovery-target-registration',
+      result,
+    };
+  },
+  'workspace-deletion'(owner, _sqlite, request) {
+    if (owner.scopeDb?.scope !== 'core') throw new ControlProductPreconditionError();
+    const result = applyControlWorkspaceDeletion(owner.scopeDb, request.input, {
+      deleteTriggerReceipts: deleteWorkspaceTriggerReceipts,
+      deleteRecurringChildren: deleteWorkspaceRecurringChildren,
+      recordReceipt: recordWorkspaceDeletionReceiptInDb,
+    });
+    return {
+      version: CONTROL_WORKER_VERSION,
+      id: request.id,
+      status: 'ok',
+      operation: 'workspace-deletion',
+      result,
+    };
+  },
+  'core-sharing'(owner, _sqlite, request) {
+    if (owner.scopeDb?.scope !== 'core') throw new ControlProductPreconditionError();
+    const result = applyControlCoreSharing(owner.scopeDb, request.input);
+    return {
+      version: CONTROL_WORKER_VERSION,
+      id: request.id,
+      status: 'ok',
+      operation: 'core-sharing',
+      result,
+    };
+  },
+  'evaluation-candidate'(owner, _sqlite, request) {
+    if (owner.scopeDb?.scope !== 'workspace') throw new ControlProductPreconditionError();
+    const result = applyControlEvaluationCandidate(owner.scopeDb, request.input);
+    return {
+      version: CONTROL_WORKER_VERSION,
+      id: request.id,
+      status: 'ok',
+      operation: 'evaluation-candidate',
+      result,
+    };
+  },
+  material(owner, _sqlite, request) {
+    if (owner.scopeDb?.scope !== 'workspace' || !request.preparedMaterial)
+      throw new ControlProductPreconditionError();
+    const result = applyControlMaterialCommand(owner.scopeDb, request.preparedMaterial);
+    return {
+      version: CONTROL_WORKER_VERSION,
+      id: request.id,
+      status: 'ok',
+      operation: 'material',
+      result,
+    };
+  },
+  capability(owner, _sqlite, request) {
+    const db = owner.scopeDb;
+    if (!request.preparedCapability) throw new WorkerRawOutputAuthorityError();
+    const result = isUserPolicyCommand(request.preparedCapability)
+      ? applyControlUserPolicyCommand(
+          nativeUserDb(owner, request.preparedCapability.userId),
+          request.preparedCapability
+        )
+      : db?.scope === 'core'
+        ? applyControlCoreCapabilityCommand(db, request.preparedCapability)
+        : db?.scope === 'workspace'
+          ? applyControlCapabilityCommand(db, request.preparedCapability, (goalId) =>
+              advanceGoalRevision(db, goalId)
+            )
+          : (() => {
+              throw new WorkerRawOutputAuthorityError();
+            })();
+    return {
+      version: CONTROL_WORKER_VERSION,
+      id: request.id,
+      status: 'ok',
+      operation: 'capability',
+      result,
+    };
+  },
+  'recovery-history'(owner, _sqlite, request) {
+    if (owner.scopeDb?.scope !== 'workspace' || !request.preparedRecoveryHistory)
+      throw new ControlProductPreconditionError();
+    const done = applyControlRecoveryHistory(owner.scopeDb, request.preparedRecoveryHistory);
+    return {
+      version: CONTROL_WORKER_VERSION,
+      id: request.id,
+      status: 'ok',
+      operation: 'recovery-history',
+      done,
+    };
+  },
+  'recovery-safety'(owner, _sqlite, request) {
+    if (owner.scopeDb?.scope !== 'workspace' || !request.preparedRecoverySafety)
+      throw new ControlProductPreconditionError();
+    const result = applyControlRecoverySafety(
+      owner.scopeDb,
+      request.input,
+      request.preparedRecoverySafety
+    );
+    return {
+      version: CONTROL_WORKER_VERSION,
+      id: request.id,
+      status: 'ok',
+      operation: 'recovery-safety',
+      result,
+    };
+  },
+  'recovery-move-out'(owner, _sqlite, request) {
+    if (owner.scopeDb?.scope !== 'workspace') throw new ControlProductPreconditionError();
+    applyControlRecoveryMoveOut(owner.scopeDb, request.input);
+    return {
+      version: CONTROL_WORKER_VERSION,
+      id: request.id,
+      status: 'ok',
+      operation: 'recovery-move-out',
+    };
+  },
+  'recovery-capture': applyRecoveryCaptureState,
+  'recovery-capture-pin': applyRecoveryCaptureState,
+  'recovery-cleanup'(owner, _sqlite, request) {
+    if (owner.scopeDb?.scope !== 'workspace') throw new ControlProductPreconditionError();
+    applyControlRecoveryCleanup(owner.scopeDb, request.input);
+    return {
+      version: CONTROL_WORKER_VERSION,
+      id: request.id,
+      status: 'ok',
+      operation: 'recovery-cleanup',
+    };
+  },
+  'thread-read-membership'(owner, _sqlite, request) {
+    const { userId, workspaceId, threadId } = request.input;
+    const userDb = nativeUserDb(owner, userId);
+    const itemIds = request.preparedThreadReadItemIds;
+    if (!itemIds) throw new ControlProductPreconditionError();
+    applyControlThreadReadReceipt(userDb, workspaceId, threadId, itemIds);
+    return {
+      version: CONTROL_WORKER_VERSION,
+      id: request.id,
+      status: 'ok',
+      operation: 'thread-read-membership',
+    };
+  },
+  vault(owner, _sqlite, request) {
+    if (!owner.scopeDb || (owner.scopeDb.scope !== 'core' && owner.scopeDb.scope !== 'workspace'))
+      throw new ControlProductPreconditionError();
+    const db = owner.scopeDb;
+    const authority = {
+      prepared: request.preparedVaultRead,
+      policyState: owner.runtimePolicy,
+      policyIdentity: request.policyReadState?.grant?.policy,
+    };
+    const peers = request.nanoHostPeers;
+    const result =
+      db.scope === 'workspace' && peers
+        ? withWorkspaceNanoHostProof(db, peers, (nanoHost) =>
+            nanoHost.core.sqlite
+              .transaction(() =>
+                nanoHost.native
+                  .transaction(() =>
+                    applyControlVault(db, request.input, { ...authority, nanoHost })
+                  )
+                  .deferred()
+              )
+              .deferred()
+          )
+        : db.scope === 'core' && peers
+          ? withCurrentPeerRead(
+              serverStoragePath(db.dataRoot, 'nanohost'),
+              peers.nanoHostIdentity,
+              (native) =>
+                native
+                  .transaction(() =>
+                    applyControlVault(db, request.input, {
+                      ...authority,
+                      nanoHost: { core: db, native },
+                    })
+                  )
+                  .deferred()
+            )
+          : applyControlVault(db, request.input, authority);
+    return {
+      version: CONTROL_WORKER_VERSION,
+      id: request.id,
+      status: 'ok',
+      operation: 'vault',
+      result,
+    };
+  },
+  'nanohost-epoch-kernel'(owner, _sqlite, request) {
+    return {
+      version: CONTROL_WORKER_VERSION,
+      id: request.id,
+      status: 'ok',
+      operation: 'nanohost-epoch-kernel',
+      result: applyNanoHostEpochKernel(owner, request),
+    };
+  },
+  'nanohost-first-submission'(owner, _sqlite, request) {
+    return {
+      version: CONTROL_WORKER_VERSION,
+      id: request.id,
+      status: 'ok',
+      operation: 'nanohost-first-submission',
+      result: withNanoHostDecisionPeers(owner, request, (core, nanoHost, workspace) =>
+        admitNanoHostFirstSubmissionInDb(core, request.input, {
+          nanoHost: { sqlite: nanoHost },
+          workspace,
+        })
+      ),
+    };
+  },
+  'nanohost-terminal-release'(owner, _sqlite, request) {
+    return {
+      version: CONTROL_WORKER_VERSION,
+      id: request.id,
+      status: 'ok',
+      operation: 'nanohost-terminal-release',
+      result: withNanoHostDecisionPeers(owner, request, (core, native, workspace) =>
+        'scopes' in request.input
+          ? applyCoreNanoHostAttemptAbandonmentInDb(core, request.input, {
+              native,
+              workspace,
+            })
+          : ('recoveryExpectedRevision' in request.input &&
+                request.input.recoveryExpectedRevision !== undefined) ||
+              !('workspaceSteps' in request.input)
+            ? applyCoreNanoHostRecoveryReleaseInDb(core, request.input, {
+                native,
+                workspace,
+              })
+            : releaseCoreNanoHostTerminalInDb(core, request.input, {
+                native,
+                workspace,
+                verifyDrainAndRevocation: (lease) =>
+                  verifyNanoHostTerminalDrainAndRevocation(native, lease),
+              })
+      ),
+    };
+  },
+  'repair-kernel'(owner, _sqlite, request) {
+    const core = requireCurrentKernelOpening(owner, request.openingRequestId);
+    return {
+      version: CONTROL_WORKER_VERSION,
+      id: request.id,
+      status: 'ok',
+      operation: 'repair-kernel',
+      result: applyRepairWorkerCommand(core, owner.runtimePolicy, request.input),
+    };
+  },
+  'server-work-kernel'(owner, _sqlite, request) {
+    return {
+      version: CONTROL_WORKER_VERSION,
+      id: request.id,
+      status: 'ok',
+      operation: 'server-work-kernel',
+      result: applyServerWorkKernel(owner, request),
+    };
+  },
+  'server-work-owner'(owner, _sqlite, request) {
+    assertCurrentServerWorkOwner(owner, request.openingRequestId);
+    return {
+      version: CONTROL_WORKER_VERSION,
+      id: request.id,
+      status: 'ok',
+      operation: 'server-work-owner',
+      result: applyServerWorkOwnerMutation(
+        owner.sqlite,
+        request.mutation,
+        request.preparedServerWork
+      ),
+    };
+  },
+  'nanohost-owner'(owner, _sqlite, request) {
+    return {
+      version: CONTROL_WORKER_VERSION,
+      id: request.id,
+      status: 'ok',
+      operation: 'nanohost-owner',
+      result: applyNanoHostOwnerMutation(owner, request.openingRequestId, request.mutation),
+    };
+  },
+  'communication-kernel'(owner, _sqlite, request) {
+    return {
+      version: CONTROL_WORKER_VERSION,
+      id: request.id,
+      status: 'ok',
+      operation: 'communication-kernel',
+      result: applyCommunicationKernel(owner, request),
+    };
+  },
+  'communication-owner'(owner, _sqlite, request) {
+    const file = lstatSync(owner.path, { throwIfNoEntry: false });
+    if (
+      owner.openingRequestId !== request.openingRequestId ||
+      !file?.isFile() ||
+      file.nlink !== 1 ||
+      `${file.dev}:${file.ino}` !== owner.identity ||
+      realpathSync(owner.path) !== owner.path
+    )
+      throw new ServerOwnerAdmissionError('recovery-required');
+    const communication = owner.communication;
+    if (!communication || !request.preparedCommunication)
+      throw new ServerOwnerAdmissionError('recovery-required');
+    return {
+      version: CONTROL_WORKER_VERSION,
+      id: request.id,
+      status: 'ok',
+      operation: 'communication-owner',
+      result: applyCommunicationWriterCommand(
+        owner.sqlite,
+        readDataRootLayoutMarker(communication.dataRoot).deploymentId,
+        request.preparedCommunication,
+        Date.now,
+        () => {
+          const value = communication.expiryPolicy
+            ? Atomics.load(communication.expiryPolicy, 0)
+            : 0n;
+          return value === 0n ? undefined : Number(value);
+        }
+      ),
+    };
+  },
+  'nanohost-transport'(owner, _sqlite, request) {
+    if (owner.scopeDb?.scope !== 'core') throw new ControlProductPreconditionError();
+    if (request.input.kind !== 'lifecycle-audit' && request.input.kind !== 'decommission-audit')
+      throw new ServerOwnerAdmissionError('recovery-required');
+    const result = applyControlNanoHostTransport(owner.scopeDb, request.input);
+    return {
+      version: CONTROL_WORKER_VERSION,
+      id: request.id,
+      status: 'ok',
+      operation: 'nanohost-transport',
+      result,
+    };
+  },
+  'better-auth'(owner, _sqlite, request) {
+    if (owner.scopeDb?.scope !== 'core') throw new ControlProductPreconditionError();
+    const result = applyControlBetterAuth(owner.scopeDb, request.input);
+    return {
+      version: CONTROL_WORKER_VERSION,
+      id: request.id,
+      status: 'ok',
+      operation: 'better-auth',
+      result,
+    };
+  },
+  'app-kernel'(owner, _sqlite, request) {
+    if (!request.appInput || !request.preparedApp) throw new ControlProductPreconditionError();
+    const result =
+      request.appInput.change.kind === 'format-journal'
+        ? null
+        : applyControlApp(appDatabase(owner), request.appInput, request.preparedApp);
+    return {
+      version: CONTROL_WORKER_VERSION,
+      id: request.id,
+      status: 'ok',
+      operation: 'app-kernel',
+      result,
+    };
+  },
+  'boot-audit'(owner, sqlite, request) {
+    if (owner.scopeDb?.scope !== 'core') throw new ControlProductPreconditionError();
+    const audit = prepareAuditEventStatement(request.input);
+    sqlite.prepare(audit.sql).run(...audit.parameters);
+    return {
+      version: CONTROL_WORKER_VERSION,
+      id: request.id,
+      status: 'ok',
+      operation: 'boot-audit',
+    };
+  },
+  'admin-recovery'(owner, _sqlite, request) {
+    if (owner.scopeDb?.scope !== 'core') throw new ControlProductPreconditionError();
+    const auditEventId = applyControlAdminRecovery(owner.scopeDb, request.input);
+    return {
+      version: CONTROL_WORKER_VERSION,
+      id: request.id,
+      status: 'ok',
+      operation: 'admin-recovery',
+      auditEventId,
+    };
+  },
+  'worker-control-evidence'(owner, sqlite, request) {
+    const file = lstatSync(owner.path, { throwIfNoEntry: false });
+    if (
+      owner.serverOwner !== 'nanohost' ||
+      !file?.isFile() ||
+      file.nlink !== 1 ||
+      `${file.dev}:${file.ino}` !== owner.identity ||
+      realpathSync(owner.path) !== owner.path
+    )
+      throw new ServerOwnerAdmissionError('recovery-required');
+    const row = request.input;
+    sqlite
+      .prepare(`INSERT INTO worker_control_rejected_evidence (
+    rejection_id, workspace_id, thread_id, turn_id, agent_session_id,
+    package_snapshot_id, request_id, route, operation, error_code,
+    http_status, message, rejected_at
+  ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+      .run(
+        row.rejectionId,
+        row.workspaceId,
+        row.threadId,
+        row.turnId,
+        row.agentSessionId,
+        row.packageSnapshotId,
+        row.requestId,
+        row.route,
+        row.operation,
+        row.errorCode,
+        row.httpStatus,
+        row.message,
+        row.rejectedAt
+      );
+    return {
+      version: CONTROL_WORKER_VERSION,
+      id: request.id,
+      status: 'ok',
+      operation: 'worker-control-evidence',
+    };
+  },
+  'generative-presentation'(owner, _sqlite, request) {
+    if (owner.scopeDb?.scope !== 'workspace' || !request.preparedGenerativePresentation)
+      throw new ControlProductPreconditionError();
+    const presentationId = applyControlGenerativePresentation(
+      owner.scopeDb,
+      request.preparedGenerativePresentation
+    );
+    return {
+      version: CONTROL_WORKER_VERSION,
+      id: request.id,
+      status: 'ok',
+      operation: 'generative-presentation',
+      presentationId,
+    };
+  },
+  provenance(owner, _sqlite, request) {
+    if (owner.scopeDb?.scope !== 'workspace' || !request.preparedProvenance)
+      throw new ControlProductPreconditionError();
+    const result =
+      'disposition' in request.preparedProvenance
+        ? request.preparedProvenance
+        : recordWorkerRuntimeProvenanceMetadata(owner.scopeDb, request.preparedProvenance);
+    return {
+      version: CONTROL_WORKER_VERSION,
+      id: request.id,
+      status: 'ok',
+      operation: 'provenance',
+      result,
+    };
+  },
+  observation(owner, sqlite, request) {
+    if (!owner.productOwner || !owner.scopeDb) throw new ControlProductPreconditionError();
+    if (!request.preparedObservation) throw new ControlProductPreconditionError();
+    const result = applyControlWorkObservation(
+      sqlite,
+      owner.productOwner,
+      request.preparedObservation,
+      false,
+      request.retainedProvenanceBytes
+    );
+    return {
+      version: CONTROL_WORKER_VERSION,
+      id: request.id,
+      status: 'ok',
+      operation: 'observation',
+      result,
+    };
+  },
+  'project-cleanup'(owner, _sqlite, request) {
+    const { packageDigest, ...input } = ProjectWorkerBackendCleanupCommandSchema.parse(
+      request.input
+    );
+    if (owner.scopeDb?.scope !== 'workspace' || input.workspaceId !== owner.scopeDb.workspaceId)
+      throw new ControlProductPreconditionError();
+    const pkg = findNamedAgentEnvironmentPackageSnapshot(
+      owner.scopeDb,
+      input.workspaceId,
+      input.agentSessionId,
+      input.packageSnapshotId
+    )?.snapshot;
+    if (
+      !pkg ||
+      pkg.scope.threadId !== input.threadId ||
+      pkg.scope.turnId !== input.turnId ||
+      commandInputHash(pkg) !== packageDigest
+    )
+      throw new ControlProductPreconditionError();
+    const result = projectWorkerBackendCleanupInDb(owner.scopeDb, {
+      ...input,
+      environmentPackage: pkg,
+    });
+    return {
+      version: CONTROL_WORKER_VERSION,
+      id: request.id,
+      status: 'ok',
+      operation: 'project-cleanup',
+      result,
+    };
+  },
+  write(owner, sqlite, request) {
+    if (request.workspaceRestore) {
+      if (owner.scopeDb?.scope !== 'core') throw new ControlProductPreconditionError();
+      applyWorkspaceRestorePublicationInDb(owner.scopeDb, request.workspaceRestore);
+    }
+    const results = apply(sqlite, request.statements);
+    return {
+      version: CONTROL_WORKER_VERSION,
+      id: request.id,
+      status: 'ok',
+      operation: 'write',
+      results,
+    };
+  },
+};
+
+function applyRequest<Op extends SqlOperation>(
+  operation: Op,
+  owner: OwnedDatabase,
+  sqlite: Database.Database,
+  request: SqlRequest<Op>
+): ControlWorkerReply {
+  return transactionHandlers[operation](owner, sqlite, request);
+}
+
+/** Commits one ready request and its receipts before acknowledging the database write. */
 function flush(owner: OwnedDatabase): void {
   unschedule(owner);
   // Publication is a sole FIFO barrier, outside SQL: rollback cannot leave an active memory marker.
-  const policy = effectivePendingHead(owner);
-  if (policy?.operation === 'runtime-policy-publication') {
-    if (!policy.ready) return;
+  const request = readyHead(owner);
+  if (!request) return;
+  if (owner.poisoned) {
+    refusePoisonedPending(owner);
+    return;
+  }
+  if (request.operation === 'runtime-policy-publication') {
     // A queued close fences later borrowing; its ACK waits for actual borrower termination.
     // Return continuations must remain dispatchable while this sole FIFO barrier is parked.
-    if (policy.input.kind === 'close' && owner.policyReservations.size) return;
+    if (request.input?.kind === 'close' && owner.policyReservations.size) return;
     let outcome: ControlWorkerReply;
     try {
-      if (policy.refusal || policy.predecessorFailed || owner.poisoned)
+      if (request.refusal || request.predecessorFailed || owner.poisoned)
         throw new ControlProductPreconditionError();
       if (owner.scopeDb?.scope !== 'core' || !owner.runtimePolicy)
         throw new ControlProductPreconditionError();
       outcome = {
         version: CONTROL_WORKER_VERSION,
-        id: policy.id,
+        id: request.id,
         status: 'ok',
         operation: 'runtime-policy-publication',
-        result: applyRuntimePolicyPublication(owner.runtimePolicy, policy.input),
+        result: applyRuntimePolicyPublication(owner.runtimePolicy, request.input),
       };
       if (!isControlWorkerReply(outcome)) throw new ControlProductPreconditionError();
     } catch (error) {
-      refuseSuccessors(owner, policy);
+      refuseSuccessors(owner, request);
       outcome =
-        policy.refusal ?? failure(policy.id, failureCode(error, [policy.id]), 'not-committed');
+        request.refusal ?? failure(request.id, failureCode(error, [request.id]), 'not-committed');
     }
-    complete(owner, policy, outcome);
-    if (readyBatch(owner).length) owner.immediate = setImmediate(() => flush(owner));
+    complete(owner, request, outcome);
+    schedule(owner);
     return;
   }
-  // Reuse only an actual leading prefix after earlier mutation ACKs; never read ahead into a selected batch.
-  while (owner.scopeDb?.scope === 'workspace') {
-    const first = owner.pending[0];
-    if (
-      !first?.ready ||
-      first.refusal ||
-      first.predecessorFailed ||
-      first.operation !== 'capability' ||
-      first.preparedCapability?.kind !== 'mcp-schema'
-    )
-      break;
-    let outcome: ControlWorkerReply;
-    try {
-      const result = tryControlCapabilityReuse(owner.scopeDb, first.preparedCapability);
-      if (result === undefined) break;
-      outcome = {
-        version: CONTROL_WORKER_VERSION,
-        id: first.id,
-        status: 'ok',
-        operation: 'capability',
-        result,
-      };
-      if (!isControlWorkerReply(outcome)) throw new Error('Invalid database writer result.');
-    } catch {
-      // The ordinary savepoint owns refusals and poisoning; no fast-path failure becomes success.
-      break;
-    }
-    complete(owner, first, outcome);
-  }
-  // Archive starts a batch so its immutable canonical proof includes every earlier committed writer.
-  const archive = effectivePendingHead(owner);
-  if (archive && archivedThreads(archive).length > 0 && owner.scopeDb?.scope === 'workspace') {
-    const first = archive;
-    if (!first.ready) return;
+  // Check replay and prepare the immutable proof only after earlier writers commit.
+  if (
+    !request.refusal &&
+    !request.predecessorFailed &&
+    archivedThreads(request).length > 0 &&
+    owner.scopeDb?.scope === 'workspace'
+  ) {
     // Both synchronous receipt reads and asynchronous proof failures stay with this scope.
     const refuse = (error: unknown) => {
-      refuseSuccessors(owner, first);
-      releaseContentPublications(owner.publications, first.preparedPublications ?? []);
-      const code = failureCode(error, [first.id]);
+      refuseSuccessors(owner, request);
+      releaseContentPublications(owner.publications, request.preparedPublications ?? []);
+      const code = failureCode(error, [request.id]);
       if (code === 'integrity') owner.poisoned = true;
-      const domain = domainRefusal(first.operation, error, first);
+      const domain = domainRefusal(request.operation, error, request);
       complete(
         owner,
-        first,
-        domain ? { ...failure(first.id, 'precondition'), domain } : failure(first.id, code)
+        request,
+        domain ? { ...failure(request.id, 'precondition'), domain } : failure(request.id, code)
       );
       if (owner.poisoned) refusePoisonedPending(owner);
       else schedule(owner);
@@ -3841,39 +5368,34 @@ function flush(owner: OwnedDatabase): void {
     let retainedReceipt: unknown;
     try {
       retainedReceipt =
-        first.operation === 'transition' &&
-        'receipt' in first.transition &&
+        request.operation === 'transition' &&
+        'receipt' in request.transition &&
         owner.sqlite
           .prepare('SELECT 1 FROM idempotency_requests WHERE request_key=? AND expires_at>?')
-          .get(first.transition.receipt.key, first.transition.receipt.createdAt);
+          .get(request.transition.receipt.key, request.transition.receipt.createdAt);
     } catch (error) {
       refuse(error);
       return;
     }
-    if (!retainedReceipt && !first.preparedPending) {
-      first.ready = false;
+    if (!retainedReceipt && !request.preparedPending) {
+      request.ready = false;
       let preparation: Promise<void>;
       preparation = prepareControlPendingArchive(owner.scopeDb, owner.contentMount)
         .then((preparedPending) => {
-          if (owner.poisoned || databases.get(first.database) !== owner)
+          if (owner.poisoned || databases.get(request.database) !== owner)
             throw new ControlProductPreconditionError();
-          Object.assign(first, { preparedPending, ready: true });
+          Object.assign(request, { preparedPending, ready: true });
           schedule(owner);
         })
         .catch(refuse)
         .finally(() => owner.preparations.delete(preparation));
-      first.preparation = preparation;
+      request.preparation = preparation;
       owner.preparations.add(preparation);
       return;
     }
   }
-  const selected = readyBatch(owner);
-  if (selected.length === 0) return;
-  // The Schema barrier is the leading sole request. No await separates final CAS,
-  // create-only history publication and the existing covering FULL SQL commit.
-  for (const request of selected) {
-    if (!request.preparedSchemaApplication || request.refusal || request.predecessorFailed)
-      continue;
+  // The Schema barrier does not yield between publication and the deciding transaction.
+  if (request.preparedSchemaApplication && !request.refusal && !request.predecessorFailed) {
     try {
       request.preparedSchemaApplication.publishHistory();
     } catch (error) {
@@ -3884,31 +5406,15 @@ function flush(owner: OwnedDatabase): void {
       refuseSuccessors(owner, request);
     }
   }
-  const publications = new Map(
-    selected.flatMap((request) =>
-      (request.preparedPublications ?? []).map(
-        (path) => [path, owner.publications.get(path)] as const
-      )
-    )
+  const publications = (request.preparedPublications ?? []).map(
+    (path) => [path, owner.publications.get(path)] as const
   );
-  const requiredDirectories = new Map(
-    selected.map((request) => [
-      request,
-      (request.preparedDirectories ?? []).filter((directory) => {
-        const shared = (request.preparedPublications ?? []).filter(
-          (path) => dirname(path) === directory
-        );
-        return (
-          !shared.length || shared.some((path) => !publications.get(path)?.directorySynchronized)
-        );
-      }),
-    ])
-  );
-  for (const request of selected)
-    releaseContentPublications(owner.publications, request.preparedPublications ?? []);
+  releaseContentPublications(owner.publications, request.preparedPublications ?? []);
   // A completed parent barrier is shared only while an already admitted reference still owns it.
-  const directoryErrors = new Map<string, ControlWorkerFailureCode>();
-  for (const directory of new Set([...requiredDirectories.values()].flat())) {
+  for (const directory of request.preparedDirectories ?? []) {
+    const shared = publications.filter(([path]) => dirname(path) === directory);
+    if (shared.length && shared.every(([, publication]) => publication?.directorySynchronized))
+      continue;
     try {
       const fd = openSync(
         directory,
@@ -3919,55 +5425,19 @@ function flush(owner: OwnedDatabase): void {
       } finally {
         closeSync(fd);
       }
-      for (const [path, publication] of publications)
-        if (publication && dirname(path) === directory) publication.directorySynchronized = true;
+      for (const [, publication] of shared)
+        if (publication) publication.directorySynchronized = true;
     } catch (error) {
-      directoryErrors.set(
-        directory,
-        failureCode(
-          error,
-          selected
-            .filter((request) => requiredDirectories.get(request)?.includes(directory))
-            .map((request) => request.id),
-          'batch'
-        )
-      );
+      request.refusal ??= failure(request.id, failureCode(error, [request.id]));
+      break;
     }
-  }
-  for (const request of selected) {
-    if (request.refusal || request.predecessorFailed) refuseSuccessors(owner, request);
-    for (const directory of requiredDirectories.get(request) ?? []) {
-      const code = directoryErrors.get(directory);
-      if (code) {
-        refuseSuccessors(owner, request);
-        request.refusal ??= failure(request.id, code, 'not-committed');
-        break;
-      }
-    }
-  }
-  const batch = selected;
-  if (
-    batch.every(
-      (request) => (request.refusal || request.predecessorFailed) && !request.protocolAudit
-    )
-  ) {
-    for (const request of batch)
-      complete(
-        owner,
-        request,
-        request.refusal ?? failure(request.id, 'precondition', 'not-committed')
-      );
-    if (readyBatch(owner).length) owner.immediate = setImmediate(() => flush(owner));
-    return;
   }
   // Re-sample only the selected request's canonical sources at the synchronous SQL head.
-  for (const request of batch) {
-    if (
-      (!request.preparedVaultRead && !request.policyReadState) ||
-      request.refusal ||
-      request.predecessorFailed
-    )
-      continue;
+  if (
+    (request.preparedVaultRead || request.policyReadState) &&
+    !request.refusal &&
+    !request.predecessorFailed
+  ) {
     try {
       const policy = request.policyReadState;
       if (policy) {
@@ -3998,1701 +5468,71 @@ function flush(owner: OwnedDatabase): void {
       refuseSuccessors(owner, request);
     }
   }
+  const refusal =
+    request.refusal ??
+    (request.predecessorFailed ? failure(request.id, 'precondition', 'not-committed') : undefined);
+  if (refusal) {
+    refuseSuccessors(owner, request);
+    if (!request.protocolAudit || request.predecessorFailed) {
+      complete(owner, request, refusal);
+      schedule(owner);
+      return;
+    }
+  }
+  let bodyStarted = false;
   let bodyFinished = false;
   let commitSucceeded = false;
   let checkpointBlocked = false;
-  let replies: ControlWorkerReply[];
+  let outcome: ControlWorkerReply;
   try {
-    replies = owner.writer.write((sqlite) => {
-      const outcomes: ControlWorkerReply[] = [];
-      for (const request of batch) {
-        sqlite.exec('SAVEPOINT control_transition');
-        try {
-          if (request.refusal || request.predecessorFailed) {
-            // The attempted product tuple stays absent. Its existing Audit owner alone
-            // joins this FULL commit before the protocol refusal is acknowledged.
-            if (request.protocolAudit && !request.predecessorFailed)
-              apply(sqlite, [request.protocolAudit]);
-            sqlite.exec('RELEASE control_transition');
-            outcomes.push(request.refusal ?? failure(request.id, 'precondition', 'not-committed'));
-            continue;
-          }
-          let outcome: ControlWorkerReply;
-          if (request.operation === 'schema-application') {
-            if (!request.preparedSchemaApplication) throw new ControlProductPreconditionError();
-            request.preparedSchemaApplication.revalidate();
-            apply(sqlite, request.preparedSchemaApplication.statements);
-            outcome = {
-              version: CONTROL_WORKER_VERSION,
-              id: request.id,
-              status: 'ok',
-              operation: 'schema-application',
-              result: request.preparedSchemaApplication.result,
-            };
-          } else if (request.operation === 'transition') {
-            let result:
-              | ControlAdmissionResult
-              | ControlKnowledgeAdmissionResult
-              | CoreSchedulerResult
-              | null;
-            if ('kind' in request.transition && request.transition.kind === 'command-receipt') {
-              const input = request.preparedCommandReceipt;
-              if (!input) throw new ControlProductPreconditionError();
-              const scope = input.stage === 'record' ? input.receipt.scope : input.scope;
-              const db = 'userId' in scope ? nativeUserDb(owner, scope.userId) : owner.scopeDb;
-              if (!db) throw new ControlProductPreconditionError();
-              result = applyControlAdmission(db, input);
-            } else if (
-              'kind' in request.transition &&
-              request.transition.kind === 'scheduler-work'
-            ) {
-              if (owner.scopeDb?.scope !== 'core' || !request.preparedSchedulerAdmission)
-                throw new ControlProductPreconditionError();
-              result = applyControlAdmission(owner.scopeDb, {
-                kind: 'scheduler-work',
-                input: request.preparedSchedulerAdmission,
-              });
-            } else if ('kind' in request.transition) {
-              if (!owner.scopeDb || !owner.productOwner)
-                throw new ControlProductPreconditionError();
-              result = applyControlAdmission(owner.scopeDb, request.transition);
-            } else {
-              if (!owner.productOwner) throw new ControlProductPreconditionError();
-              result = applyControlAdmission(
-                sqlite,
-                owner.productOwner,
-                request.transition,
-                request.preparedEntries ?? []
-              );
-            }
-            if (
-              result &&
-              'replayed' in result &&
-              !result.replayed &&
-              owner.scopeDb?.scope === 'workspace'
-            )
-              for (const threadId of archivedThreads(request)) {
-                if (!request.preparedPending) throw new ControlProductPreconditionError();
-                assertControlPendingArchive(owner.scopeDb, threadId, request.preparedPending);
-              }
-            if (
-              result &&
-              'replayed' in result &&
-              !result.replayed &&
-              'products' in request.transition
-            )
-              for (const command of request.transition.pending ?? []) {
-                if (owner.scopeDb?.scope !== 'workspace')
-                  throw new ControlProductPreconditionError();
-                applyControlPendingCommand(
-                  owner.scopeDb,
-                  command,
-                  request.preparedPending ?? { entries: [], dependencies: [] }
-                );
-              }
-            outcome = {
-              version: CONTROL_WORKER_VERSION,
-              id: request.id,
-              status: 'ok',
-              operation: 'transition',
-              result,
-            };
-          } else if (request.operation === 'item' || request.operation === 'event') {
-            const plan =
-              request.operation === 'item' ? request.preparedItem : request.preparedEvent;
-            if (!owner.productOwner || !plan || !owner.scopeDb)
-              throw new ControlProductPreconditionError();
-            const turnId =
-              request.operation === 'item' ? request.input.item.turnId : request.input.turnId;
-            if (
-              readProduct(sqlite, owner.productOwner, 'turn', turnId)?.revision !==
-              plan.head.revision
-            )
-              throw new ControlProductPreconditionError();
-            if (request.operation === 'item' && request.mcpCall) {
-              if (
-                owner.scopeDb.scope !== 'workspace' ||
-                request.input.category !== 'already-decided-publication' ||
-                request.preparedItem!.replay
-              )
-                throw new ControlProductPreconditionError();
-              applyControlMcpItemSettlement(
-                owner.scopeDb,
-                request.preparedItem!.item,
-                request.mcpCall
-              );
-            }
-            if (request.preparedPublication)
-              applyControlPublication(
-                owner.scopeDb,
-                request.itemPublication!,
-                request.preparedPublication
-              );
-            else if (!plan.replay)
-              applyControlProducts(
-                sqlite,
-                owner.productOwner,
-                [{ kind: 'turn', expectedRevision: plan.head.revision, record: plan.head.record }],
-                request.preparedEntries ?? []
-              );
-            outcome = {
-              version: CONTROL_WORKER_VERSION,
-              id: request.id,
-              status: 'ok',
-              ...(request.operation === 'item'
-                ? { operation: 'item' as const, result: request.preparedItem!.item }
-                : { operation: 'event' as const, result: request.preparedEvent!.event }),
-            };
-          } else if (request.operation === 'products') {
-            if (!owner.productOwner) throw new ControlProductPreconditionError();
-            applyControlProducts(
-              sqlite,
-              owner.productOwner,
-              request.transition.products,
-              request.preparedEntries ?? []
-            );
-            if (owner.scopeDb?.scope === 'workspace')
-              for (const threadId of archivedThreads(request)) {
-                if (!request.preparedPending) throw new ControlProductPreconditionError();
-                assertControlPendingArchive(owner.scopeDb, threadId, request.preparedPending);
-              }
-            for (const command of request.transition.pending ?? []) {
-              if (owner.scopeDb?.scope !== 'workspace') throw new ControlProductPreconditionError();
-              applyControlPendingCommand(
-                owner.scopeDb,
-                command,
-                request.preparedPending ?? { entries: [], dependencies: [] }
-              );
-            }
-            for (const inputJson of request.transition.journalIntents ?? []) {
-              if (owner.scopeDb?.scope !== 'workspace') throw new ControlProductPreconditionError();
-              applyControlExecutionJournal(
-                owner.scopeDb,
-                { kind: 'intent', inputJson },
-                requireOriginalWorkspaceTurnOwner
-              );
-            }
-            outcome = {
-              version: CONTROL_WORKER_VERSION,
-              id: request.id,
-              status: 'ok',
-              operation: 'products',
-            };
-          } else if (request.operation === 'publication') {
-            if (!owner.scopeDb || !request.preparedPublication)
-              throw new ControlProductPreconditionError();
-            applyControlPublication(owner.scopeDb, request.input, request.preparedPublication);
-            outcome = {
-              version: CONTROL_WORKER_VERSION,
-              id: request.id,
-              status: 'ok',
-              operation: 'publication',
-            };
-          } else if (request.operation === 'workspace-queue-input') {
-            if (owner.scopeDb?.scope !== 'workspace' || !request.preparedWorkspaceQueueInput)
-              throw new ControlProductPreconditionError();
-            commitWorkspaceQueueInputBatch(owner.scopeDb, request.preparedWorkspaceQueueInput);
-            outcome = {
-              version: CONTROL_WORKER_VERSION,
-              id: request.id,
-              status: 'ok',
-              operation: 'workspace-queue-input',
-              result: null,
-            };
-          } else if (request.operation === 'pending') {
-            if (owner.scopeDb?.scope !== 'workspace') throw new ControlProductPreconditionError();
-            const result =
-              'plan' in request.input
-                ? applyControlPendingPlan(
-                    owner.scopeDb,
-                    owner.productOwner!,
-                    request.preparedPlan ?? throwPlanUnprepared()
-                  )
-                : applyControlPendingTransition(
-                    owner.scopeDb,
-                    request.input,
-                    request.preparedPending ?? { entries: [], dependencies: [] },
-                    request.preparedTerminal
-                  );
-            outcome = {
-              version: CONTROL_WORKER_VERSION,
-              id: request.id,
-              status: 'ok',
-              operation: 'pending',
-              result,
-            };
-          } else if (request.operation === 'journal') {
-            if (owner.scopeDb?.scope !== 'workspace') throw new ControlProductPreconditionError();
-            const workspace = owner.scopeDb;
-            const input = request.input;
-            const resultJson =
-              input.kind === 'retain-original-stop' || input.kind === 'settle-sealed-inspection'
-                ? (() => {
-                    if (!request.nanoHostPeers) throw new ControlProductPreconditionError();
-                    return withWorkspaceNanoHostProof(
-                      workspace,
-                      request.nanoHostPeers,
-                      ({ core, native }) =>
-                        input.kind === 'retain-original-stop'
-                          ? retainOriginalNanoHostStopInWorkspace(
-                              workspace,
-                              core,
-                              native,
-                              requireOriginalWorkspaceTurnOwner,
-                              input
-                            )
-                          : settleSealedInspectionInWorkspace(
-                              workspace,
-                              core,
-                              native,
-                              requireOriginalWorkspaceTurnOwner,
-                              input
-                            )
-                    );
-                  })()
-                : input.kind === 'resolve-covered-collection-loss'
-                  ? (() => {
-                      if (!request.nanoHostPeers) throw new ControlProductPreconditionError();
-                      return String(
-                        withWorkspaceNanoHostProof(workspace, request.nanoHostPeers, (proof) =>
-                          workspace.sqlite.transaction(() =>
-                            applyWorkerCollectionLoss(workspace, input, proof)
-                          )()
-                        )
-                      );
-                    })()
-                  : input.kind === 'cancel-untouched-preparation'
-                    ? (() => {
-                        if (!request.nanoHostPeers) throw new ControlProductPreconditionError();
-                        return withWorkspaceNanoHostProof(
-                          workspace,
-                          request.nanoHostPeers,
-                          ({ core, native }) => {
-                            const decision = readUntouchedNanoHostPreparation(
-                              core,
-                              native,
-                              workspace,
-                              input
-                            );
-                            if (decision === 'cancelled') return 'true';
-                            if (!decision) return 'false';
-                            applyControlExecutionJournal(
-                              workspace,
-                              { kind: 'settle', inputJson: encodeExecutionJournalValue(decision) },
-                              requireOriginalWorkspaceTurnOwner,
-                              true
-                            );
-                            return 'true';
-                          }
-                        );
-                      })()
-                    : applyControlExecutionJournal(
-                        workspace,
-                        input,
-                        requireOriginalWorkspaceTurnOwner
-                      );
-            outcome = {
-              version: CONTROL_WORKER_VERSION,
-              id: request.id,
-              status: 'ok',
-              operation: 'journal',
-              resultJson,
-            };
-          } else if (request.operation === 'goal') {
-            if (owner.scopeDb?.scope !== 'workspace' || !request.preparedGoal)
-              throw new ControlProductPreconditionError();
-            const result = applyControlGoalCommand(
-              owner.scopeDb,
-              request.input,
-              request.preparedGoal
-            );
-            outcome = {
-              version: CONTROL_WORKER_VERSION,
-              id: request.id,
-              status: 'ok',
-              operation: 'goal',
-              result,
-            };
-          } else if (request.operation === 'terminal') {
-            if (!owner.scopeDb || !owner.productOwner || !request.preparedTerminal)
-              throw new ControlProductPreconditionError();
-            const result = applyControlTerminal(
-              owner.scopeDb,
-              request.input,
-              request.preparedTerminal
-            );
-            outcome = {
-              version: CONTROL_WORKER_VERSION,
-              id: request.id,
-              status: 'ok',
-              operation: 'terminal',
-              result,
-            };
-          } else if (request.operation === 'review') {
-            if (owner.scopeDb?.scope !== 'workspace' || !request.preparedReview)
-              throw new ControlProductPreconditionError();
-            const result = applyControlReviewCommand(
-              owner.scopeDb,
-              request.input,
-              request.preparedReview
-            );
-            outcome = {
-              version: CONTROL_WORKER_VERSION,
-              id: request.id,
-              status: 'ok',
-              operation: 'review',
-              result,
-            };
-          } else if (request.operation === 'backend-session') {
-            if (!request.simulatorCoreIdentity) throw new ControlProductPreconditionError();
-            const input = request.input;
-            if (input.kind === 'materializing') {
-              if (
-                input.identity.backendSessionId !== `self-check_${input.identity.packageSnapshotId}`
-              )
-                throw new ControlProductPreconditionError();
-            } else {
-              if (input.kind !== 'transition' && input.kind !== 'handoff')
-                throw new ControlProductPreconditionError();
-              const session = getWorkerBackendSession({ sqlite }, input.attemptId);
-              if (
-                !session ||
-                session.backendSessionId !== `self-check_${session.packageSnapshotId}`
-              )
-                throw new ControlProductPreconditionError();
-            }
-            const result = withSimulatorCore(owner, request.simulatorCoreIdentity, (core) =>
-              applyControlBackendSession(
-                { sqlite },
-                input,
-                input.kind === 'materializing'
-                  ? requireNanoHostMaterialization(core, input)
-                  : undefined
-              )
-            );
-            outcome = {
-              version: CONTROL_WORKER_VERSION,
-              id: request.id,
-              status: 'ok',
-              operation: 'backend-session',
-              result,
-            };
-          } else if (request.operation === 'harness-lifecycle') {
-            const { input, nanoHostAckPeer } = request;
-            if (
-              !nanoHostAckPeer ||
-              (input.kind !== 'result.acknowledge' && input.kind !== 'operation.settle')
-            )
-              throw new ServerOwnerAdmissionError('recovery-required');
-            const core = requireCurrentKernelOpening(owner, nanoHostAckPeer.openingRequestId);
-            const idleAcknowledgedAt = withCurrentPeerRead(
-              serverStoragePath(core.dataRoot, 'nanohost'),
-              nanoHostAckPeer.ownerIdentity,
-              (sqlite) => {
-                if (input.kind === 'result.acknowledge') {
-                  acknowledgeNanoHostHarnessResult(core, input, { sqlite });
-                  return undefined;
-                }
-                return sqlite
-                  .transaction(() => {
-                    const original = inspectNanoHostIdleCloseConsumption(core, input, { sqlite });
-                    if (!original) throw new ServerOwnerAdmissionError('recovery-required');
-                    const evidence = ControlCoreIdleHarnessConsumptionInputSchema.parse({
-                      key: original.key,
-                      consumer: JSON.parse(original.consumer),
-                      observedAt: input.timestamp,
-                    });
-                    const { observedAt: _observedAt, ...witness } = evidence;
-                    return recordCoreIdleHarnessConsumptionInDb(core, evidence, () => witness)
-                      .receipt.acknowledgedAt;
-                  })
-                  .deferred();
-              }
-            );
-            outcome = {
-              version: CONTROL_WORKER_VERSION,
-              id: request.id,
-              status: 'ok',
-              operation: 'harness-lifecycle',
-              result: null,
-              ...(idleAcknowledgedAt ? { idleAcknowledgedAt } : {}),
-            };
-          } else if (request.operation === 'worker-control-heartbeat') {
-            const { content, nanoHostCoreIdentity } = request;
-            if (!content || !nanoHostCoreIdentity)
-              throw new ServerOwnerAdmissionError('recovery-required');
-            const payload = ControlWorkerHeartbeatPayloadSchema.parse(
-              JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(content))
-            );
-            outcome = {
-              version: CONTROL_WORKER_VERSION,
-              id: request.id,
-              status: 'ok',
-              operation: request.operation,
-              result: withNanoHostCore(owner, nanoHostCoreIdentity, (coreDb) =>
-                applyControlWorkerHeartbeat({
-                  sqlite,
-                  coreDb,
-                  input: { ...request.input, payload },
-                })
-              ),
-            };
-          } else if (request.operation === 'worker-control-record') {
-            const { content, nanoHostCoreIdentity } = request;
-            if (!content || !nanoHostCoreIdentity)
-              throw new ServerOwnerAdmissionError('recovery-required');
-            const payload = ControlWorkerRecordPayloadSchema.parse(
-              JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(content))
-            );
-            outcome = {
-              version: CONTROL_WORKER_VERSION,
-              id: request.id,
-              status: 'ok',
-              operation: request.operation,
-              result: withNanoHostCore(owner, nanoHostCoreIdentity, (coreDb) =>
-                applyControlWorkerRecord({ sqlite, coreDb, input: { ...request.input, payload } })
-              ),
-            };
-          } else if (request.operation === 'worker-control-final-status') {
-            const { content, nanoHostFinal: stage } = request;
-            if (!content || !stage) throw new ServerOwnerAdmissionError('recovery-required');
-            const { byteLength: _byteLength, ...coordinates } = request.input;
-            const input = ControlCoreNanoHostFinalInputSchema.parse({
-              ...coordinates,
-              payload: JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(content)),
-            });
-            let result: Extract<
-              ControlWorkerReply,
-              { status: 'ok'; operation: 'worker-control-final-status' }
-            >['result'];
-            if (stage.kind === 'settle') {
-              result = withNanoHostCore(owner, stage.coreIdentity, (coreDb) => {
-                const original = readOriginalNanoHostWorkerCoordinates(coreDb, sqlite, input);
-                if (!original)
-                  throw new WorkerFinalStatusRefusal(
-                    'worker_control_unauthorized',
-                    'Worker control request is missing a valid sandbox token.',
-                    401
-                  );
-                return applyControlWorkerFinalStatus({
-                  sqlite,
-                  original,
-                  input,
-                  decision: stage.decision,
-                });
-              });
-            } else {
-              const core = requireCurrentKernelOpening(owner, stage.openingRequestId);
-              result = withCurrentPeerRead(
-                serverStoragePath(core.dataRoot, 'nanohost'),
-                stage.ownerIdentity,
-                (native) =>
-                  native
-                    .transaction(() =>
-                      stage.kind === 'intake'
-                        ? {
-                            kind: 'intake' as const,
-                            value: admitNanoHostWorkerFinalInDb(core, input, native),
-                          }
-                        : {
-                            kind: 'observe' as const,
-                            value: observeAcceptedNanoHostFinalInDb(core, input, native),
-                          }
-                    )
-                    .deferred()
-              );
-            }
-            outcome = {
-              version: CONTROL_WORKER_VERSION,
-              id: request.id,
-              status: 'ok',
-              operation: request.operation,
-              result,
-            };
-          } else if (
-            request.operation === 'worker-image' ||
-            request.operation === 'runtime-target' ||
-            request.operation === 'worker-storage-binding'
-          ) {
-            if (owner.scopeDb?.scope !== 'core') throw new ControlProductPreconditionError();
-            // Split commands use the admitted NanoHost owner. The mixed decisions require the
-            // original Core and Native acknowledgements before they can enter either writer.
-            throw new ServerOwnerAdmissionError('recovery-required');
-          } else if (
-            request.operation === 'core-journal' &&
-            (request.input.kind === 'idle-delete-result' ||
-              request.input.kind === 'idle-delete-scope' ||
-              request.input.kind === 'retirement-inspection-result' ||
-              request.input.kind === 'retirement-inspection-scope' ||
-              request.input.kind === 'retirement-inspection-intent')
-          ) {
-            const file = lstatSync(owner.path, { throwIfNoEntry: false });
-            if (
-              owner.scopeDb?.scope !== 'core' ||
-              owner.openingRequestId !== request.input.openingRequestId ||
-              !file?.isFile() ||
-              file.nlink !== 1 ||
-              `${file.dev}:${file.ino}` !== owner.identity ||
-              realpathSync(owner.path) !== owner.path
-            )
-              throw new ServerOwnerAdmissionError('recovery-required');
-            const db = owner.scopeDb;
-            const input = request.input;
-            let result: string | null;
-            if (input.kind === 'idle-delete-scope') {
-              result = readCoreIdleDeleteScope(db, input.requestId);
-            } else if (input.kind === 'retirement-inspection-scope') {
-              result = readRetirementInspectionScope(db, input.requestId);
-            } else {
-              if (!request.nanoHostOwnerIdentity)
-                throw new ServerOwnerAdmissionError('recovery-required');
-              result = withCurrentPeerRead(
-                serverStoragePath(db.dataRoot, 'nanohost'),
-                request.nanoHostOwnerIdentity,
-                (sqlite) =>
-                  sqlite
-                    .transaction(() => {
-                      if (input.kind === 'idle-delete-result')
-                        return applyCoreIdleDeleteResult(db, input, sqlite);
-                      if (input.kind === 'retirement-inspection-intent')
-                        return admitRetirementInspectionInDb(db, sqlite, input);
-                      return receiveRetirementInspectionInDb(db, input, sqlite);
-                    })
-                    .deferred()
-              );
-            }
-            outcome = {
-              version: CONTROL_WORKER_VERSION,
-              id: request.id,
-              status: 'ok',
-              operation: 'core-journal',
-              result,
-            };
-          } else if (request.operation === 'core-journal') {
-            if (owner.scopeDb?.scope !== 'core') throw new ControlProductPreconditionError();
-            const db = owner.scopeDb;
-            const journalInput = request.input;
-            if (
-              journalInput.kind === 'idle-delete-result' ||
-              journalInput.kind === 'idle-delete-scope' ||
-              journalInput.kind === 'retirement-inspection-result' ||
-              journalInput.kind === 'retirement-inspection-scope' ||
-              journalInput.kind === 'retirement-inspection-intent'
-            )
-              throw new ControlProductPreconditionError();
-            const result =
-              journalInput.kind === 'read-original-stop-workspace'
-                ? readOriginalStopWorkspace(db, journalInput)
-                : request.nanoHostOwnerIdentity
-                  ? withCurrentPeerRead(
-                      serverStoragePath(db.dataRoot, 'nanohost'),
-                      request.nanoHostOwnerIdentity,
-                      (sqlite) => {
-                        const nanoHostReads = createNanoHostCoreReads({
-                          read: (query) => {
-                            try {
-                              return { state: 'ready', value: query(sqlite) };
-                            } catch {
-                              return {
-                                state: 'unavailable',
-                                owner: 'nanohost',
-                                reason: 'recovery-required',
-                              };
-                            }
-                          },
-                        });
-                        const input = journalInput;
-                        if (input.kind === 'orphan-retirement') {
-                          const { kind: _kind, ...audit } = input;
-                          const lease = readRetainedNanoHostSubmission(db, audit.attemptId)?.lease;
-                          if (!lease) throw new ControlProductPreconditionError();
-                          return sqlite
-                            .transaction(() => {
-                              const { session, proof } = readNanoHostRecoveryLease(sqlite, lease);
-                              const hash = hashNanoHostRecoveryObservation({
-                                lease,
-                                session,
-                                proof,
-                              });
-                              commitCoreNanoHostOrphanAuditInDb(db, audit, (_attempt, expected) =>
-                                isDeepStrictEqual(
-                                  readNanoHostOrphanCleanup(
-                                    sqlite,
-                                    { lease, expectedSession: session, expectedRecovery: proof },
-                                    hash,
-                                    (original) =>
-                                      verifyNanoHostCleanupSubmitPlacement(
-                                        db,
-                                        sqlite,
-                                        lease,
-                                        original
-                                      )
-                                  ),
-                                  expected
-                                )
-                              );
-                              return null;
-                            })
-                            .deferred();
-                        }
-                        if (input.kind === 'undelivered-refusal-successor') {
-                          if (!request.workspaceOwnerIdentity)
-                            throw new ControlProductPreconditionError();
-                          return withCurrentPeerRead(
-                            workspaceDbPath(db.dataRoot, input.workspaceId),
-                            request.workspaceOwnerIdentity,
-                            (workspace) => {
-                              decideUndeliveredRefusalSuccessorInDb(
-                                db,
-                                sqlite,
-                                bindWorkspaceSqlite(workspace, db.dataRoot, input.workspaceId),
-                                input
-                              );
-                              return null;
-                            }
-                          );
-                        }
-                        if (input.kind === 'sandbox-release-refusal-handoff') {
-                          const workspaceId = input.workspaceFence.workspaceId;
-                          if (!request.workspaceOwnerIdentity)
-                            throw new ControlProductPreconditionError();
-                          return withCurrentPeerRead(
-                            workspaceDbPath(db.dataRoot, workspaceId),
-                            request.workspaceOwnerIdentity,
-                            (workspace) => {
-                              handoffSandboxReleaseRefusalInDb(
-                                db,
-                                sqlite,
-                                bindWorkspaceSqlite(workspace, db.dataRoot, workspaceId),
-                                input
-                              );
-                              return null;
-                            }
-                          );
-                        }
-                        if (
-                          input.kind === 'idle-intent' ||
-                          input.kind === 'sandbox-release-refusal'
-                        ) {
-                          return sqlite
-                            .transaction(() =>
-                              applyControlCoreJournal(
-                                db,
-                                input,
-                                owner.runtimePolicy,
-                                nanoHostReads,
-                                sqlite
-                              )
-                            )
-                            .deferred();
-                        }
-                        return applyControlCoreJournal(
-                          db,
-                          input,
-                          owner.runtimePolicy,
-                          nanoHostReads
-                        );
-                      }
-                    )
-                  : applyControlCoreJournal(db, journalInput, owner.runtimePolicy);
-            outcome = {
-              version: CONTROL_WORKER_VERSION,
-              id: request.id,
-              status: 'ok',
-              operation: 'core-journal',
-              result,
-            };
-          } else if (request.operation === 'local-identity') {
-            if (owner.scopeDb?.scope !== 'core') throw new ControlProductPreconditionError();
-            const result = applyControlLocalIdentity(owner.scopeDb, request.input);
-            outcome = {
-              version: CONTROL_WORKER_VERSION,
-              id: request.id,
-              status: 'ok',
-              operation: 'local-identity',
-              result,
-            };
-          } else if (request.operation === 'bootstrap-consume') {
-            if (owner.scopeDb?.scope !== 'core') throw new ControlProductPreconditionError();
-            const result = applyControlBootstrapConsume(owner.scopeDb, request.input);
-            outcome = {
-              version: CONTROL_WORKER_VERSION,
-              id: request.id,
-              status: 'ok',
-              operation: 'bootstrap-consume',
-              result,
-            };
-          } else if (request.operation === 'bootstrap-ensure') {
-            if (owner.scopeDb?.scope !== 'core') throw new ControlProductPreconditionError();
-            const result = applyControlBootstrapEnsure(owner.scopeDb, request.input);
-            outcome = {
-              version: CONTROL_WORKER_VERSION,
-              id: request.id,
-              status: 'ok',
-              operation: 'bootstrap-ensure',
-              result,
-            };
-          } else if (request.operation === 'access-token-lifecycle') {
-            if (owner.scopeDb?.scope !== 'core') throw new ControlProductPreconditionError();
-            const result = applyControlAccessTokenLifecycle(owner.scopeDb, request.input);
-            outcome = {
-              version: CONTROL_WORKER_VERSION,
-              id: request.id,
-              status: 'ok',
-              operation: 'access-token-lifecycle',
-              result,
-            };
-          } else if (request.operation === 'server-admin-token-default') {
-            if (owner.scopeDb?.scope !== 'core') throw new ControlProductPreconditionError();
-            // The existing native savepoint keeps current eligibility and the original upsert
-            // together; no Main callback or later Audit joins this setting mutation.
-            const result =
-              isCanonicalUserActive(owner.scopeDb, request.input.ownerUserId) &&
-              setDefaultServerAdminTokenId(
-                owner.scopeDb,
-                request.input.ownerUserId,
-                request.input.tokenId
-              );
-            outcome = {
-              version: CONTROL_WORKER_VERSION,
-              id: request.id,
-              status: 'ok',
-              operation: 'server-admin-token-default',
-              result,
-            };
-          } else if (request.operation === 'access-token-verification') {
-            if (owner.scopeDb?.scope !== 'core') throw new ControlProductPreconditionError();
-            const peer = request.nanoHostPeer;
-            const core = peer
-              ? requireCurrentKernelOpening(owner, peer.openingRequestId)
-              : owner.scopeDb;
-            const result = peer
-              ? withCurrentPeerRead(
-                  serverStoragePath(core.dataRoot, 'nanohost'),
-                  peer.ownerIdentity,
-                  (native) =>
-                    native
-                      .transaction(() =>
-                        recordVerifiedOpenKitAccessTokenUse(core, request.input, (subject, now) => {
-                          const original = readRetainedNanoHostSubmission(core, subject.attemptId);
-                          if (!original?.lease.grant.bindingRef) return false;
-                          const binding = inspectNanoHostWorkerBinding(native, original, {
-                            sandboxBindingRef: original.lease.grant.bindingRef,
-                            lineage: subject.lineage,
-                          });
-                          return (
-                            binding.status === 'accepted' &&
-                            nanoHostWorkerBindingLiveness(binding, now).status === 'accepted'
-                          );
-                        })
-                      )
-                      .deferred()
-                )
-              : recordVerifiedOpenKitAccessTokenUse(core, request.input);
-            outcome = {
-              version: CONTROL_WORKER_VERSION,
-              id: request.id,
-              status: 'ok',
-              operation: 'access-token-verification',
-              result,
-            };
-          } else if (request.operation === 'remote-mcp-audit') {
-            if (owner.scopeDb?.scope !== 'core') throw new ControlProductPreconditionError();
-            const {
-              userId,
-              tokenId,
-              authentication,
-              operationId,
-              requestId,
-              outcome: requestOutcome,
-            } = request.input;
-            const token = tokenId ? getOpenKitAccessTokenRecord(owner.scopeDb, tokenId) : null;
-            if (tokenId && (!token || token.ownerUserId !== userId))
-              throw new ControlProductPreconditionError();
-            recordServerAuditEvent({
-              coreDb: owner.scopeDb,
-              actor: token?.principalRef
-                ? {
-                    kind: 'integration',
-                    id: token.principalRef.id,
-                    responsibleUserId: token.ownerUserId,
-                  }
-                : { kind: 'user', id: userId },
-              action: 'remote-mcp.request',
-              authentication,
-              resource: operationId ? `operation:${operationId}` : '/mcp',
-              requestId,
-              outcome: requestOutcome,
-              summary: `remote-mcp request using Token ${tokenId}.`,
-            });
-            outcome = {
-              version: CONTROL_WORKER_VERSION,
-              id: request.id,
-              status: 'ok',
-              operation: 'remote-mcp-audit',
-              result: null,
-            };
-          } else if (request.operation === 'standalone-audit') {
-            if (owner.scopeDb?.scope !== 'workspace' && owner.scopeDb?.scope !== 'core')
-              throw new ControlProductPreconditionError();
-            const audit = request.preparedStandaloneAudit;
-            if (!audit) throw new ControlProductPreconditionError();
-            if (audit.stage === 'security.canary') {
-              const core = owner.scopeDb;
-              const identity = request.nanoHostOwnerIdentity;
-              if (core.scope !== 'core' || !identity) throw new ControlProductPreconditionError();
-              withCurrentPeerRead(
-                serverStoragePath(core.dataRoot, 'nanohost'),
-                identity,
-                (native) =>
-                  native.transaction(() => applyStandaloneAuditInDb(core, audit, native)).deferred()
-              );
-            } else {
-              if (request.nanoHostOwnerIdentity) throw new ControlProductPreconditionError();
-              applyStandaloneAuditInDb(owner.scopeDb, audit);
-            }
-            outcome = {
-              version: CONTROL_WORKER_VERSION,
-              id: request.id,
-              status: 'ok',
-              operation: 'standalone-audit',
-              result: null,
-            };
-          } else if (request.operation === 'resolved-agent-setup') {
-            if (
-              owner.scopeDb?.scope !== 'workspace' ||
-              owner.scopeDb.workspaceId !== request.input.scopeWorkspaceId
-            )
-              throw new ControlProductPreconditionError();
-            const result = applyResolvedAgentSetupInDb(
-              owner.scopeDb,
-              request.preparedResolvedSetup!
-            );
-            outcome = {
-              version: CONTROL_WORKER_VERSION,
-              id: request.id,
-              status: 'ok',
-              operation: 'resolved-agent-setup',
-              result,
-            };
-          } else if (request.operation === 'scoped-notebook-sql') {
-            if (owner.scopeDb?.scope !== 'core') throw new ControlProductPreconditionError();
-            applyScopedNotebookSqlInDb(owner.scopeDb, request.input);
-            outcome = {
-              version: CONTROL_WORKER_VERSION,
-              id: request.id,
-              status: 'ok',
-              operation: 'scoped-notebook-sql',
-              result: null,
-            };
-          } else if (request.operation === 'workspace-stage-review') {
-            if (
-              owner.scopeDb?.scope !== 'workspace' ||
-              owner.scopeDb.workspaceId !== request.input.workspaceId
-            )
-              throw new ControlProductPreconditionError();
-            applyWorkspaceStageReviewInDb(owner.scopeDb, request.input);
-            outcome = {
-              version: CONTROL_WORKER_VERSION,
-              id: request.id,
-              status: 'ok',
-              operation: 'workspace-stage-review',
-              result: null,
-            };
-          } else if (request.operation === 'workspace-recovery-decision') {
-            if (
-              owner.scopeDb?.scope !== 'workspace' ||
-              owner.scopeDb.workspaceId !== request.input.workspaceId
-            )
-              throw new ControlProductPreconditionError();
-            const result = applyWorkspaceRecoveryDecisionInDb(owner.scopeDb, request.input);
-            outcome = {
-              version: CONTROL_WORKER_VERSION,
-              id: request.id,
-              status: 'ok',
-              operation: 'workspace-recovery-decision',
-              result,
-            };
-          } else if (request.operation === 'workspace-takeover') {
-            if (
-              owner.scopeDb?.scope !== 'workspace' ||
-              owner.scopeDb.workspaceId !== request.input.attempt.workspaceId
-            )
-              throw new ControlProductPreconditionError();
-            const result = applyWorkspaceTakeoverInDb(owner.scopeDb, request.input);
-            outcome = {
-              version: CONTROL_WORKER_VERSION,
-              id: request.id,
-              status: 'ok',
-              operation: 'workspace-takeover',
-              result,
-            };
-          } else if (request.operation === 'workspace-capture') {
-            if (
-              owner.scopeDb?.scope !== 'workspace' ||
-              owner.scopeDb.workspaceId !== request.input.identity.workspaceId
-            )
-              throw new ControlProductPreconditionError();
-            // K8b: after preparation, at the deciding commit.
-            if (request.nanoHostFinalGuard)
-              requireNanoHostFinalCommitment(
-                owner.scopeDb.dataRoot,
-                request,
-                request.nanoHostFinalGuard
-              );
-            const db = owner.scopeDb;
-            const source = request.preparedWorkspaceCapture ?? null;
-            const result = request.nanoHostPeers
-              ? withWorkspaceNanoHostProof(db, request.nanoHostPeers, (proof) =>
-                  applyWorkspaceCaptureInDb(db, request.input, source, proof)
-                )
-              : applyWorkspaceCaptureInDb(db, request.input, source);
-            outcome = {
-              version: CONTROL_WORKER_VERSION,
-              id: request.id,
-              status: 'ok',
-              operation: 'workspace-capture',
-              result,
-            };
-          } else if (request.operation === 'workspace-baseline') {
-            if (
-              owner.scopeDb?.scope !== 'workspace' ||
-              owner.scopeDb.workspaceId !== request.input.identity.workspaceId
-            )
-              throw new ControlProductPreconditionError();
-            const db = owner.scopeDb;
-            if (request.nanoHostPeers) {
-              withWorkspaceNanoHostProof(db, request.nanoHostPeers, (proof) =>
-                applyWorkspaceBaselineInDb(db, request.input, proof)
-              );
-            } else applyWorkspaceBaselineInDb(db, request.input);
-            outcome = {
-              version: CONTROL_WORKER_VERSION,
-              id: request.id,
-              status: 'ok',
-              operation: 'workspace-baseline',
-              result: null,
-            };
-          } else if (request.operation === 'workspace-backend-handoff') {
-            if (
-              owner.scopeDb?.scope !== 'workspace' ||
-              owner.scopeDb.workspaceId !== request.input.workspaceId
-            )
-              throw new ControlProductPreconditionError();
-            const result = applyWorkspaceBackendHandoffInDb(owner.scopeDb, request.input);
-            outcome = {
-              version: CONTROL_WORKER_VERSION,
-              id: request.id,
-              status: 'ok',
-              operation: 'workspace-backend-handoff',
-              result,
-            };
-          } else if (request.operation === 'workspace-review-finish') {
-            if (
-              owner.scopeDb?.scope !== 'workspace' ||
-              owner.scopeDb.workspaceId !== request.input.workspaceId
-            )
-              throw new ControlProductPreconditionError();
-            applyWorkspaceReviewFinishInDb(owner.scopeDb, request.input);
-            outcome = {
-              version: CONTROL_WORKER_VERSION,
-              id: request.id,
-              status: 'ok',
-              operation: 'workspace-review-finish',
-              result: null,
-            };
-          } else if (request.operation === 'workspace-review-decision') {
-            if (
-              owner.scopeDb?.scope !== 'workspace' ||
-              owner.scopeDb.workspaceId !== request.input.workspaceId
-            )
-              throw new ControlProductPreconditionError();
-            const result = applyWorkspaceReviewDecisionInDb(owner.scopeDb, request.input);
-            outcome = {
-              version: CONTROL_WORKER_VERSION,
-              id: request.id,
-              status: 'ok',
-              operation: 'workspace-review-decision',
-              result,
-            };
-          } else if (request.operation === 'security-trigger') {
-            if (owner.scopeDb?.scope !== 'core') throw new ControlProductPreconditionError();
-            const result = applySecurityTriggerInDb(owner.scopeDb, request.input);
-            outcome = {
-              version: CONTROL_WORKER_VERSION,
-              id: request.id,
-              status: 'ok',
-              operation: 'security-trigger',
-              result,
-            };
-          } else if (request.operation === 'automation-scanner') {
-            if (owner.scopeDb?.scope !== 'core') throw new ControlProductPreconditionError();
-            const result = applyAutomationScannerInDb(owner.scopeDb, request.input);
-            outcome = {
-              version: CONTROL_WORKER_VERSION,
-              id: request.id,
-              status: 'ok',
-              operation: 'automation-scanner',
-              result,
-            };
-          } else if (request.operation === 'workspace-apply-plan') {
-            if (
-              owner.scopeDb?.scope !== 'workspace' ||
-              owner.scopeDb.workspaceId !== request.input.workspaceId
-            )
-              throw new ControlProductPreconditionError();
-            const result = recordWorkspaceApplyPlanInDb(owner.scopeDb, request.input);
-            outcome = {
-              version: CONTROL_WORKER_VERSION,
-              id: request.id,
-              status: 'ok',
-              operation: 'workspace-apply-plan',
-              result,
-            };
-          } else if (request.operation === 'execution-attempt') {
-            const input = request.input;
-            let result: ControlExecutionAttemptResult;
-            if (input.kind === 'simulator-final') {
-              result = withSimulatorCore(owner, request.simulatorCoreIdentity, (core) =>
-                applyNanoHostSimulatorFinalStatus(sqlite, core, input)
-              );
-            } else {
-              if (owner.scopeDb?.scope !== 'core') throw new ControlProductPreconditionError();
-              result = request.nanoHostRecoveryClose
-                ? applyNanoHostRecoveryClose(owner, request)
-                : applyControlExecutionAttempt(owner.scopeDb, input, request.content);
-            }
-            outcome = {
-              version: CONTROL_WORKER_VERSION,
-              id: request.id,
-              status: 'ok',
-              operation: 'execution-attempt',
-              result,
-            };
-          } else if (request.operation === 'recovery-source-reactivation') {
-            if (!owner.scopeDb) throw new ControlProductPreconditionError();
-            applyControlRecoverySourceReactivation(owner.scopeDb, request.input);
-            outcome = {
-              version: CONTROL_WORKER_VERSION,
-              id: request.id,
-              status: 'ok',
-              operation: 'recovery-source-reactivation',
-              result: null,
-            };
-          } else if (request.operation === 'recovery-target-preparation') {
-            if (owner.scopeDb?.scope !== 'core') throw new ControlProductPreconditionError();
-            applyControlRecoveryTargetPreparation(
-              owner.scopeDb,
-              request.input,
-              request.preparedTargetProof
-            );
-            outcome = {
-              version: CONTROL_WORKER_VERSION,
-              id: request.id,
-              status: 'ok',
-              operation: 'recovery-target-preparation',
-              result: null,
-            };
-          } else if (request.operation === 'private-workspace') {
-            if (owner.scopeDb?.scope !== 'core') throw new ControlProductPreconditionError();
-            const result = applyControlPrivateWorkspaceInDb(
-              owner.scopeDb,
-              request.input,
-              setUserPersonalWorkspaceIdInDb
-            );
-            outcome = {
-              version: CONTROL_WORKER_VERSION,
-              id: request.id,
-              status: 'ok',
-              operation: 'private-workspace',
-              result,
-            };
-          } else if (request.operation === 'recovery-target-registration') {
-            if (owner.scopeDb?.scope !== 'core') throw new ControlProductPreconditionError();
-            const result = applyControlRecoveryTargetRegistration(owner.scopeDb, request.input);
-            outcome = {
-              version: CONTROL_WORKER_VERSION,
-              id: request.id,
-              status: 'ok',
-              operation: 'recovery-target-registration',
-              result,
-            };
-          } else if (request.operation === 'workspace-deletion') {
-            if (owner.scopeDb?.scope !== 'core') throw new ControlProductPreconditionError();
-            const result = applyControlWorkspaceDeletion(owner.scopeDb, request.input, {
-              deleteTriggerReceipts: deleteWorkspaceTriggerReceipts,
-              deleteRecurringChildren: deleteWorkspaceRecurringChildren,
-              recordReceipt: recordWorkspaceDeletionReceiptInDb,
-            });
-            outcome = {
-              version: CONTROL_WORKER_VERSION,
-              id: request.id,
-              status: 'ok',
-              operation: 'workspace-deletion',
-              result,
-            };
-          } else if (request.operation === 'core-sharing') {
-            if (owner.scopeDb?.scope !== 'core') throw new ControlProductPreconditionError();
-            const result = applyControlCoreSharing(owner.scopeDb, request.input);
-            outcome = {
-              version: CONTROL_WORKER_VERSION,
-              id: request.id,
-              status: 'ok',
-              operation: 'core-sharing',
-              result,
-            };
-          } else if (request.operation === 'evaluation-candidate') {
-            if (owner.scopeDb?.scope !== 'workspace') throw new ControlProductPreconditionError();
-            const result = applyControlEvaluationCandidate(owner.scopeDb, request.input);
-            outcome = {
-              version: CONTROL_WORKER_VERSION,
-              id: request.id,
-              status: 'ok',
-              operation: 'evaluation-candidate',
-              result,
-            };
-          } else if (request.operation === 'material') {
-            if (owner.scopeDb?.scope !== 'workspace' || !request.preparedMaterial)
-              throw new ControlProductPreconditionError();
-            const result = applyControlMaterialCommand(owner.scopeDb, request.preparedMaterial);
-            outcome = {
-              version: CONTROL_WORKER_VERSION,
-              id: request.id,
-              status: 'ok',
-              operation: 'material',
-              result,
-            };
-          } else if (request.operation === 'capability') {
-            const db = owner.scopeDb;
-            if (!request.preparedCapability) throw new WorkerRawOutputAuthorityError();
-            const result = isUserPolicyCommand(request.preparedCapability)
-              ? applyControlUserPolicyCommand(
-                  nativeUserDb(owner, request.preparedCapability.userId),
-                  request.preparedCapability
-                )
-              : db?.scope === 'core'
-                ? applyControlCoreCapabilityCommand(db, request.preparedCapability)
-                : db?.scope === 'workspace'
-                  ? applyControlCapabilityCommand(db, request.preparedCapability, (goalId) =>
-                      advanceGoalRevision(db, goalId)
-                    )
-                  : (() => {
-                      throw new WorkerRawOutputAuthorityError();
-                    })();
-            outcome = {
-              version: CONTROL_WORKER_VERSION,
-              id: request.id,
-              status: 'ok',
-              operation: 'capability',
-              result,
-            };
-          } else if (request.operation === 'recovery-history') {
-            if (owner.scopeDb?.scope !== 'workspace' || !request.preparedRecoveryHistory)
-              throw new ControlProductPreconditionError();
-            const done = applyControlRecoveryHistory(
-              owner.scopeDb,
-              request.preparedRecoveryHistory
-            );
-            outcome = {
-              version: CONTROL_WORKER_VERSION,
-              id: request.id,
-              status: 'ok',
-              operation: 'recovery-history',
-              done,
-            };
-          } else if (request.operation === 'recovery-safety') {
-            if (owner.scopeDb?.scope !== 'workspace' || !request.preparedRecoverySafety)
-              throw new ControlProductPreconditionError();
-            const result = applyControlRecoverySafety(
-              owner.scopeDb,
-              request.input,
-              request.preparedRecoverySafety
-            );
-            outcome = {
-              version: CONTROL_WORKER_VERSION,
-              id: request.id,
-              status: 'ok',
-              operation: 'recovery-safety',
-              result,
-            };
-          } else if (request.operation === 'recovery-move-out') {
-            if (owner.scopeDb?.scope !== 'workspace') throw new ControlProductPreconditionError();
-            applyControlRecoveryMoveOut(owner.scopeDb, request.input);
-            outcome = {
-              version: CONTROL_WORKER_VERSION,
-              id: request.id,
-              status: 'ok',
-              operation: 'recovery-move-out',
-            };
-          } else if (
-            request.operation === 'recovery-capture' ||
-            request.operation === 'recovery-capture-pin'
-          ) {
-            if (owner.scopeDb?.scope !== 'workspace') throw new ControlProductPreconditionError();
-            if (request.operation === 'recovery-capture-pin')
-              applyControlRecoveryCapturePin(owner.scopeDb, request.input);
-            else applyControlRecoveryCapture(owner.scopeDb, request.input);
-            outcome = {
-              version: CONTROL_WORKER_VERSION,
-              id: request.id,
-              status: 'ok',
-              operation: request.operation,
-            };
-          } else if (request.operation === 'recovery-cleanup') {
-            if (owner.scopeDb?.scope !== 'workspace') throw new ControlProductPreconditionError();
-            applyControlRecoveryCleanup(owner.scopeDb, request.input);
-            outcome = {
-              version: CONTROL_WORKER_VERSION,
-              id: request.id,
-              status: 'ok',
-              operation: 'recovery-cleanup',
-            };
-          } else if (request.operation === 'thread-read-membership') {
-            const { userId, workspaceId, threadId } = request.input;
-            const userDb = nativeUserDb(owner, userId);
-            const itemIds = request.preparedThreadReadItemIds;
-            if (!itemIds) throw new ControlProductPreconditionError();
-            applyControlThreadReadReceipt(userDb, workspaceId, threadId, itemIds);
-            outcome = {
-              version: CONTROL_WORKER_VERSION,
-              id: request.id,
-              status: 'ok',
-              operation: 'thread-read-membership',
-            };
-          } else if (request.operation === 'vault') {
-            if (
-              !owner.scopeDb ||
-              (owner.scopeDb.scope !== 'core' && owner.scopeDb.scope !== 'workspace')
-            )
-              throw new ControlProductPreconditionError();
-            const db = owner.scopeDb;
-            const authority = {
-              prepared: request.preparedVaultRead,
-              policyState: owner.runtimePolicy,
-              policyIdentity: request.policyReadState?.grant?.policy,
-            };
-            const peers = request.nanoHostPeers;
-            const result =
-              db.scope === 'workspace' && peers
-                ? withWorkspaceNanoHostProof(db, peers, (nanoHost) =>
-                    nanoHost.core.sqlite
-                      .transaction(() =>
-                        nanoHost.native
-                          .transaction(() =>
-                            applyControlVault(db, request.input, { ...authority, nanoHost })
-                          )
-                          .deferred()
-                      )
-                      .deferred()
-                  )
-                : db.scope === 'core' && peers
-                  ? withCurrentPeerRead(
-                      serverStoragePath(db.dataRoot, 'nanohost'),
-                      peers.nanoHostIdentity,
-                      (native) =>
-                        native
-                          .transaction(() =>
-                            applyControlVault(db, request.input, {
-                              ...authority,
-                              nanoHost: { core: db, native },
-                            })
-                          )
-                          .deferred()
-                    )
-                  : applyControlVault(db, request.input, authority);
-            outcome = {
-              version: CONTROL_WORKER_VERSION,
-              id: request.id,
-              status: 'ok',
-              operation: 'vault',
-              result,
-            };
-          } else if (request.operation === 'nanohost-epoch-kernel') {
-            outcome = {
-              version: CONTROL_WORKER_VERSION,
-              id: request.id,
-              status: 'ok',
-              operation: 'nanohost-epoch-kernel',
-              result: applyNanoHostEpochKernel(owner, request),
-            };
-          } else if (request.operation === 'nanohost-first-submission') {
-            outcome = {
-              version: CONTROL_WORKER_VERSION,
-              id: request.id,
-              status: 'ok',
-              operation: 'nanohost-first-submission',
-              result: withNanoHostDecisionPeers(owner, request, (core, nanoHost, workspace) =>
-                admitNanoHostFirstSubmissionInDb(core, request.input, {
-                  nanoHost: { sqlite: nanoHost },
-                  workspace,
-                })
-              ),
-            };
-          } else if (request.operation === 'nanohost-terminal-release') {
-            outcome = {
-              version: CONTROL_WORKER_VERSION,
-              id: request.id,
-              status: 'ok',
-              operation: 'nanohost-terminal-release',
-              result: withNanoHostDecisionPeers(owner, request, (core, native, workspace) =>
-                'scopes' in request.input
-                  ? applyCoreNanoHostAttemptAbandonmentInDb(core, request.input, {
-                      native,
-                      workspace,
-                    })
-                  : ('recoveryExpectedRevision' in request.input &&
-                        request.input.recoveryExpectedRevision !== undefined) ||
-                      !('workspaceSteps' in request.input)
-                    ? applyCoreNanoHostRecoveryReleaseInDb(core, request.input, {
-                        native,
-                        workspace,
-                      })
-                    : releaseCoreNanoHostTerminalInDb(core, request.input, {
-                        native,
-                        workspace,
-                        verifyDrainAndRevocation: (lease) =>
-                          verifyNanoHostTerminalDrainAndRevocation(native, lease),
-                      })
-              ),
-            };
-          } else if (request.operation === 'repair-kernel') {
-            const core = requireCurrentKernelOpening(owner, request.openingRequestId);
-            outcome = {
-              version: CONTROL_WORKER_VERSION,
-              id: request.id,
-              status: 'ok',
-              operation: 'repair-kernel',
-              result: applyRepairWorkerCommand(core, owner.runtimePolicy, request.input),
-            };
-          } else if (request.operation === 'server-work-kernel') {
-            outcome = {
-              version: CONTROL_WORKER_VERSION,
-              id: request.id,
-              status: 'ok',
-              operation: 'server-work-kernel',
-              result: applyServerWorkKernel(owner, request),
-            };
-          } else if (request.operation === 'server-work-owner') {
-            assertCurrentServerWorkOwner(owner, request.openingRequestId);
-            outcome = {
-              version: CONTROL_WORKER_VERSION,
-              id: request.id,
-              status: 'ok',
-              operation: 'server-work-owner',
-              result: applyServerWorkOwnerMutation(
-                owner.sqlite,
-                request.mutation,
-                request.preparedServerWork
-              ),
-            };
-          } else if (request.operation === 'nanohost-owner') {
-            outcome = {
-              version: CONTROL_WORKER_VERSION,
-              id: request.id,
-              status: 'ok',
-              operation: 'nanohost-owner',
-              result: applyNanoHostOwnerMutation(owner, request.openingRequestId, request.mutation),
-            };
-          } else if (request.operation === 'communication-kernel') {
-            outcome = {
-              version: CONTROL_WORKER_VERSION,
-              id: request.id,
-              status: 'ok',
-              operation: 'communication-kernel',
-              result: applyCommunicationKernel(owner, request),
-            };
-          } else if (request.operation === 'communication-owner') {
-            const file = lstatSync(owner.path, { throwIfNoEntry: false });
-            if (
-              owner.openingRequestId !== request.openingRequestId ||
-              !file?.isFile() ||
-              file.nlink !== 1 ||
-              `${file.dev}:${file.ino}` !== owner.identity ||
-              realpathSync(owner.path) !== owner.path
-            )
-              throw new ServerOwnerAdmissionError('recovery-required');
-            const communication = owner.communication;
-            if (!communication || !request.preparedCommunication)
-              throw new ServerOwnerAdmissionError('recovery-required');
-            outcome = {
-              version: CONTROL_WORKER_VERSION,
-              id: request.id,
-              status: 'ok',
-              operation: 'communication-owner',
-              result: applyCommunicationWriterCommand(
-                owner.sqlite,
-                readDataRootLayoutMarker(communication.dataRoot).deploymentId,
-                request.preparedCommunication,
-                Date.now,
-                () => {
-                  const value = communication.expiryPolicy
-                    ? Atomics.load(communication.expiryPolicy, 0)
-                    : 0n;
-                  return value === 0n ? undefined : Number(value);
-                }
-              ),
-            };
-          } else if (request.operation === 'nanohost-transport') {
-            if (owner.scopeDb?.scope !== 'core') throw new ControlProductPreconditionError();
-            if (
-              request.input.kind !== 'lifecycle-audit' &&
-              request.input.kind !== 'decommission-audit'
-            )
-              throw new ServerOwnerAdmissionError('recovery-required');
-            const result = applyControlNanoHostTransport(owner.scopeDb, request.input);
-            outcome = {
-              version: CONTROL_WORKER_VERSION,
-              id: request.id,
-              status: 'ok',
-              operation: 'nanohost-transport',
-              result,
-            };
-          } else if (request.operation === 'better-auth') {
-            if (owner.scopeDb?.scope !== 'core') throw new ControlProductPreconditionError();
-            const result = applyControlBetterAuth(owner.scopeDb, request.input);
-            outcome = {
-              version: CONTROL_WORKER_VERSION,
-              id: request.id,
-              status: 'ok',
-              operation: 'better-auth',
-              result,
-            };
-          } else if (request.operation === 'app-kernel') {
-            if (!request.appInput || !request.preparedApp)
-              throw new ControlProductPreconditionError();
-            const result =
-              request.appInput.change.kind === 'format-journal'
-                ? null
-                : applyControlApp(appDatabase(owner), request.appInput, request.preparedApp);
-            outcome = {
-              version: CONTROL_WORKER_VERSION,
-              id: request.id,
-              status: 'ok',
-              operation: 'app-kernel',
-              result,
-            };
-          } else if (request.operation === 'boot-audit') {
-            if (owner.scopeDb?.scope !== 'core') throw new ControlProductPreconditionError();
-            const audit = prepareAuditEventStatement(request.input);
-            sqlite.prepare(audit.sql).run(...audit.parameters);
-            outcome = {
-              version: CONTROL_WORKER_VERSION,
-              id: request.id,
-              status: 'ok',
-              operation: 'boot-audit',
-            };
-          } else if (request.operation === 'admin-recovery') {
-            if (owner.scopeDb?.scope !== 'core') throw new ControlProductPreconditionError();
-            const auditEventId = applyControlAdminRecovery(owner.scopeDb, request.input);
-            outcome = {
-              version: CONTROL_WORKER_VERSION,
-              id: request.id,
-              status: 'ok',
-              operation: 'admin-recovery',
-              auditEventId,
-            };
-          } else if (request.operation === 'worker-control-evidence') {
-            const file = lstatSync(owner.path, { throwIfNoEntry: false });
-            if (
-              owner.serverOwner !== 'nanohost' ||
-              !file?.isFile() ||
-              file.nlink !== 1 ||
-              `${file.dev}:${file.ino}` !== owner.identity ||
-              realpathSync(owner.path) !== owner.path
-            )
-              throw new ServerOwnerAdmissionError('recovery-required');
-            const row = request.input;
-            sqlite
-              .prepare(`INSERT INTO worker_control_rejected_evidence (
-              rejection_id, workspace_id, thread_id, turn_id, agent_session_id,
-              package_snapshot_id, request_id, route, operation, error_code,
-              http_status, message, rejected_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
-              .run(
-                row.rejectionId,
-                row.workspaceId,
-                row.threadId,
-                row.turnId,
-                row.agentSessionId,
-                row.packageSnapshotId,
-                row.requestId,
-                row.route,
-                row.operation,
-                row.errorCode,
-                row.httpStatus,
-                row.message,
-                row.rejectedAt
-              );
-            outcome = {
-              version: CONTROL_WORKER_VERSION,
-              id: request.id,
-              status: 'ok',
-              operation: 'worker-control-evidence',
-            };
-          } else if (request.operation === 'generative-presentation') {
-            if (owner.scopeDb?.scope !== 'workspace' || !request.preparedGenerativePresentation)
-              throw new ControlProductPreconditionError();
-            const presentationId = applyControlGenerativePresentation(
-              owner.scopeDb,
-              request.preparedGenerativePresentation
-            );
-            outcome = {
-              version: CONTROL_WORKER_VERSION,
-              id: request.id,
-              status: 'ok',
-              operation: 'generative-presentation',
-              presentationId,
-            };
-          } else if (request.operation === 'provenance') {
-            if (owner.scopeDb?.scope !== 'workspace' || !request.preparedProvenance)
-              throw new ControlProductPreconditionError();
-            const result =
-              'disposition' in request.preparedProvenance
-                ? request.preparedProvenance
-                : recordWorkerRuntimeProvenanceMetadata(owner.scopeDb, request.preparedProvenance);
-            outcome = {
-              version: CONTROL_WORKER_VERSION,
-              id: request.id,
-              status: 'ok',
-              operation: 'provenance',
-              result,
-            };
-          } else if (request.operation === 'observation') {
-            if (!owner.productOwner || !owner.scopeDb) throw new ControlProductPreconditionError();
-            if (!request.preparedObservation) throw new ControlProductPreconditionError();
-            const result = applyControlWorkObservation(
-              sqlite,
-              owner.productOwner,
-              request.preparedObservation,
-              false,
-              request.retainedProvenanceBytes
-            );
-            outcome = {
-              version: CONTROL_WORKER_VERSION,
-              id: request.id,
-              status: 'ok',
-              operation: 'observation',
-              result,
-            };
-          } else if (request.operation === 'project-cleanup') {
-            const { packageDigest, ...input } = ProjectWorkerBackendCleanupCommandSchema.parse(
-              request.input
-            );
-            if (
-              owner.scopeDb?.scope !== 'workspace' ||
-              input.workspaceId !== owner.scopeDb.workspaceId
-            )
-              throw new ControlProductPreconditionError();
-            const pkg = findNamedAgentEnvironmentPackageSnapshot(
-              owner.scopeDb,
-              input.workspaceId,
-              input.agentSessionId,
-              input.packageSnapshotId
-            )?.snapshot;
-            if (
-              !pkg ||
-              pkg.scope.threadId !== input.threadId ||
-              pkg.scope.turnId !== input.turnId ||
-              commandInputHash(pkg) !== packageDigest
-            )
-              throw new ControlProductPreconditionError();
-            const result = projectWorkerBackendCleanupInDb(owner.scopeDb, {
-              ...input,
-              environmentPackage: pkg,
-            });
-            outcome = {
-              version: CONTROL_WORKER_VERSION,
-              id: request.id,
-              status: 'ok',
-              operation: 'project-cleanup',
-              result,
-            };
-          } else if (request.operation === 'runtime-policy-publication') {
-            throw new ControlProductPreconditionError(); // A publication barrier never joins an SQL batch.
-          } else {
-            if (request.workspaceRestore) {
-              if (owner.scopeDb?.scope !== 'core') throw new ControlProductPreconditionError();
-              applyWorkspaceRestorePublicationInDb(owner.scopeDb, request.workspaceRestore);
-            }
-            const results = apply(sqlite, request.statements);
-            outcome = {
-              version: CONTROL_WORKER_VERSION,
-              id: request.id,
-              status: 'ok',
-              operation: 'write',
-              results,
-            };
-          }
-          // Refuse unsupported results and serialization before the durable boundary.
-          if (!isControlWorkerReply(outcome)) throw new Error('Invalid database writer result.');
-          structuredClone(outcome);
-          sqlite.exec('RELEASE control_transition');
-          outcomes.push(outcome);
-        } catch (error) {
-          // SQLite FULL can automatically roll back the outer transaction. Preserve that cause.
-          if (!sqlite.inTransaction) throw error;
-          sqlite.exec('ROLLBACK TO control_transition');
-          sqlite.exec('RELEASE control_transition');
-          if (failureCode(error) === 'integrity') throw error;
-          const domain = domainRefusal(request.operation, error, request);
-          const refused = domain
-            ? { ...failure(request.id, 'precondition'), domain }
-            : failure(request.id, failureCode(error, [request.id]));
-          // #776: an unimplemented recovery refusal creates no predecessor for unrelated work.
-          const isolatedUnsupportedRecovery =
-            request.operation === 'workspace-recovery-decision' &&
-            request.input.action === 'decide' &&
-            !request.barrier &&
-            request.lanes.size === 0 &&
-            !request.cohort &&
-            error instanceof WorkspaceRecoveryDecisionRefusal &&
-            error.code === 'unsupported_decision';
-          if (!isolatedUnsupportedRecovery && !isolatedSchemaRefusal(owner, request, refused))
-            refuseSuccessors(owner, request);
-          outcomes.push(refused);
-        }
-      }
+    outcome = owner.writer.write((sqlite) => {
+      bodyStarted = true;
+      // A deliberate protocol refusal commits only its required Audit, never the product tuple.
+      const result = refusal ?? applyRequest(request.operation, owner, sqlite, request);
+      if (refusal && request.protocolAudit) apply(sqlite, [request.protocolAudit]);
+      if (!isControlWorkerReply(result)) throw new Error('Invalid database writer result.');
+      structuredClone(result);
       bodyFinished = true;
-      return outcomes;
+      return result;
     });
     commitSucceeded = true;
   } catch (error) {
     checkpointBlocked = error instanceof ControlStoreBusyError;
-    const unknown =
-      !(error instanceof ControlStoreNoSpaceError) && (bodyFinished || owner.sqlite.inTransaction);
-    const code = failureCode(
-      error,
-      batch.map((request) => request.id),
-      'batch'
-    );
+    // A failed COMMIT is always unknown, even when SQLite reports a capacity failure.
+    const unknown = bodyFinished || !owner.sqlite.open || owner.sqlite.inTransaction;
+    const code = failureCode(error, [request.id]);
     owner.poisoned = unknown || code === 'integrity';
-    for (const request of batch) refuseSuccessors(owner, request, new Set(batch));
-    replies = batch.map(
-      (request) =>
-        (request.protocolAudit ? undefined : request.refusal) ??
-        (request.predecessorFailed
-          ? failure(request.id, 'precondition', 'not-committed')
-          : failure(
-              request.id,
-              code === 'integrity' ? code : unknown ? 'commit-unknown' : code,
-              unknown ? 'unknown' : 'not-committed'
-            ))
-    );
+    const domain =
+      bodyStarted && !owner.poisoned ? domainRefusal(request.operation, error, request) : undefined;
+    outcome = domain
+      ? { ...failure(request.id, 'precondition'), domain }
+      : failure(
+          request.id,
+          code === 'integrity' ? code : unknown ? 'commit-unknown' : code,
+          unknown ? 'unknown' : 'not-committed'
+        );
+    // An unimplemented recovery decision leaves no predecessor for unrelated work (#776).
+    const isolatedUnsupportedRecovery =
+      request.operation === 'workspace-recovery-decision' &&
+      request.input.action === 'decide' &&
+      !request.barrier &&
+      request.lanes.size === 0 &&
+      error instanceof WorkspaceRecoveryDecisionRefusal &&
+      error.code === 'unsupported_decision';
+    if (!isolatedUnsupportedRecovery && !isolatedSchemaRefusal(owner, request, outcome))
+      refuseSuccessors(owner, request);
   }
   if ((commitSucceeded || checkpointBlocked) && owner.pressureTelemetry) {
-    const cutoffs = replies.filter((reply) => {
-      if (reply.status !== 'ok') return false;
-      if (reply.operation === 'observation' || reply.operation === 'provenance')
-        return 'disposition' in reply.result && reply.result.disposition === 'truncated';
-      return (
-        reply.operation === 'server-work-owner' &&
-        reply.result.kind === 'append-observation' &&
-        reply.result.value.disposition === 'truncated'
-      );
-    }).length;
+    const cutoff =
+      outcome.status === 'ok' &&
+      (outcome.operation === 'observation' || outcome.operation === 'provenance'
+        ? 'disposition' in outcome.result && outcome.result.disposition === 'truncated'
+        : outcome.operation === 'server-work-owner' &&
+          outcome.result.kind === 'append-observation' &&
+          outcome.result.value.disposition === 'truncated');
     owner.pressureTelemetry.observe(
       commitSucceeded ? owner.writer.lastCommitMs : undefined,
-      cutoffs,
+      cutoff ? 1 : 0,
       performance.now(),
       () => ({
         ...owner.writer.pressure(),
@@ -5702,43 +5542,14 @@ function flush(owner: OwnedDatabase): void {
       })
     );
   }
-  for (let index = 0; index < replies.length; index += 1)
-    complete(owner, batch[index]!, replies[index]!);
-  if (owner.poisoned) {
-    refusePoisonedPending(owner);
-  } else if (readyBatch(owner).length > 0) {
-    // One batch per turn lets ready sibling owners progress on the shared thread.
-    owner.immediate = setImmediate(() => flush(owner));
-  }
+  complete(owner, request, outcome);
+  if (owner.poisoned) refusePoisonedPending(owner);
+  else schedule(owner);
 }
 
-/** Starts the fixed wait, or promptly flushes a full batch without another wait window. */
+/** Schedules one transaction per turn so other owners on the same thread can progress. */
 function schedule(owner: OwnedDatabase): void {
-  if (owner.poisoned) return;
-  const ready = readyBatch(owner);
-  if (!ready.length) return;
-  if (
-    ready.length >= CONTROL_WORKER_LIMITS.batchTransitions ||
-    owner.pending.some(
-      (request) =>
-        request.operation === 'capability' &&
-        request.ready &&
-        (request.immediate || request.input.kind !== 'raw-observe')
-    ) ||
-    owner.pending.some(
-      (request) =>
-        request.cohort?.immediate &&
-        owner.pending
-          .filter((member) => member.cohort === request.cohort)
-          .every((member) => member.ready)
-    )
-  ) {
-    if (owner.timer !== null) clearTimeout(owner.timer);
-    owner.timer = null;
-    owner.immediate ??= setImmediate(() => flush(owner));
-  } else if (owner.timer === null && owner.immediate === null) {
-    owner.timer = setTimeout(() => flush(owner), CONTROL_WORKER_LIMITS.batchWaitMs);
-  }
+  if (!owner.poisoned && readyHead(owner)) owner.immediate ??= setImmediate(() => flush(owner));
 }
 
 /** Drains accepted local work before an ordered close or maintenance request. */
@@ -6050,17 +5861,6 @@ function shutdownWorker(id: number): void {
   void finish();
 }
 
-/** Refuses stored conflict/trigger semantics that can undo successful batch siblings. */
-function assertSavepointSafeSchema(sqlite: Database.Database): void {
-  const rows = sqlite
-    .prepare('SELECT sql FROM sqlite_schema WHERE sql IS NOT NULL')
-    .iterate() as Iterable<{ sql: string }>;
-  for (const row of rows) {
-    if (hasControlSqlRollback(row.sql))
-      throw new Error('Database schema cannot isolate control transitions.');
-  }
-}
-
 /** The existing canonical User physical owner, shared by its typed native families. */
 function nativeUserDb(owner: OwnedDatabase, userId: string) {
   const dataRoot = dirname(dirname(dirname(dirname(owner.path))));
@@ -6173,7 +5973,6 @@ async function inspectExistingAppOpening(
     (copy) => {
       const sqlite = openAppDbReadOnly(copy);
       try {
-        assertSavepointSafeSchema(sqlite);
         // Definition bytes belong to the original App, not to the disposable inspection directory.
         assertAppAuthority({ scope: 'app', sqlite, dataRoot, ...scope });
         const schemaDigest = (
@@ -6207,7 +6006,6 @@ function provisionServerOwnerFile(path: string, descriptor: ServerOwnerDescripto
       applyServerOwnerJournal(sqlite, descriptor.owner, openServerOwnerSchemaReference);
       if (sqlite.pragma('quick_check', { simple: true }) !== 'ok')
         throw new ServerOwnerAdmissionError('corrupt');
-      assertSavepointSafeSchema(sqlite);
       if ((sqlite.pragma('wal_checkpoint(TRUNCATE)') as { busy: number }[])[0]?.busy !== 0)
         throw new ServerOwnerAdmissionError('migration-failed');
     } finally {
@@ -6302,8 +6100,65 @@ function isUnscopedOpenFileCurrent(path: string, binding: UnscopedOpenFile): boo
   }
 }
 
+/** Selects exactly one physical opening route before the worker can touch a file. */
+function openTargetIsSupported(request: OpenRequest): boolean {
+  const { dataRoot, path, serverOwner, productOwner, physicalScope, initialize, contentMount } =
+    request;
+  if (
+    typeof path !== 'string' ||
+    !isAbsolute(path) ||
+    typeof request.create !== 'boolean' ||
+    (dataRoot !== undefined && (typeof dataRoot !== 'string' || !isAbsolute(dataRoot))) ||
+    (request.unscopedFile !== undefined && dataRoot !== undefined) ||
+    (initialize !== undefined && !['core', 'user', 'workspace'].includes(initialize))
+  )
+    return false;
+  if (
+    request.workspaceOpeningIdentity !== undefined &&
+    (request.create || initialize !== 'workspace' || productOwner?.kind !== 'workspace')
+  )
+    return false;
+  if (
+    request.migrateServerOwner !== undefined &&
+    (request.migrateServerOwner !== true || !serverOwner || request.create)
+  )
+    return false;
+  if (productOwner && productOwner.kind !== 'server' && productOwner.kind !== 'workspace')
+    return false;
+  if (contentMount && (typeof contentMount.root !== 'string' || !isAbsolute(contentMount.root)))
+    return false;
+  if (
+    request.communicationExpiryPolicy !== undefined &&
+    (serverOwner?.owner !== 'communication' ||
+      !(request.communicationExpiryPolicy instanceof SharedArrayBuffer) ||
+      request.communicationExpiryPolicy.byteLength !== BigInt64Array.BYTES_PER_ELEMENT)
+  )
+    return false;
+  if (serverOwner !== undefined) {
+    const owner: unknown = serverOwner?.owner;
+    return (
+      typeof owner === 'string' &&
+      owner !== 'discord' &&
+      Object.hasOwn(SPLIT_STORAGE_JOURNALS, owner) &&
+      dataRoot !== undefined &&
+      productOwner === undefined &&
+      initialize === undefined &&
+      physicalScope === undefined &&
+      contentMount === undefined
+    );
+  }
+  return (
+    physicalScope === undefined ||
+    (physicalScope !== null &&
+      dataRoot !== undefined &&
+      productOwner === undefined &&
+      initialize === undefined &&
+      contentMount === undefined)
+  );
+}
+
 async function openDatabase(request: OpenRequest): Promise<void> {
-  if (databases.has(request.database)) {
+  if (databases.has(request.database) || !openTargetIsSupported(request)) {
     reply(failure(request.id, 'invalid-request'));
     return;
   }
@@ -6474,14 +6329,12 @@ async function openDatabase(request: OpenRequest): Promise<void> {
       if (migrationScope !== undefined) assertSupportedNativeLedger(sqlite, migrationScope);
       if (split && migrate)
         applyServerOwnerJournal(sqlite, split.owner, openServerOwnerSchemaReference);
-      assertSavepointSafeSchema(sqlite);
       if (request.physicalScope) {
         sqlite.pragma('busy_timeout = 1000');
         if (request.create) applyAppMigrations(sqlite);
       }
       if (request.initialize !== undefined) {
         applyNativeScopeMigrations(sqlite, request.initialize);
-        assertSavepointSafeSchema(sqlite);
       }
       if (contentMount) {
         if (!request.productOwner && split?.owner !== 'server-work')
@@ -6579,7 +6432,6 @@ async function openDatabase(request: OpenRequest): Promise<void> {
         policyReservations: new Map(),
         policyDrain: undefined,
         closing: false,
-        timer: null,
         immediate: null,
         poisoned: false,
       });
@@ -6690,7 +6542,7 @@ function receivePolicyBridge(frame: ControlPolicyBridgeMessage): void {
 }
 
 /** Routes trusted protocol messages without transporting connections or executing caller code. */
-function receive(value: unknown, cohort?: WriteRequest['cohort'], privateResultPort = false): void {
+function receive(value: unknown, privateResultPort = false): void {
   if (
     value &&
     typeof value === 'object' &&
@@ -6723,55 +6575,6 @@ function receive(value: unknown, cohort?: WriteRequest['cohort'], privateResultP
           ? new ControlStoreNoSpaceError(new Error('Physical publication forecast refused.'))
           : new ControlProductPreconditionError()
       );
-    return;
-  }
-  if (value && typeof value === 'object' && 'requests' in value) {
-    if (
-      !isControlProductCohort(value) ||
-      value.requests.some((request) => pendingIds.has(request.id))
-    )
-      throw new Error('Invalid native product cohort.');
-    const first = value.requests[0]!;
-    const owner = databases.get(first.database);
-    let code: ControlWorkerFailureCode | undefined;
-    if (stopping || owner?.poisoned) code = 'unavailable';
-    else if (!owner || owner.closing) code = 'not-open';
-    else if (owner.serverOwner) code = 'precondition';
-    else if (
-      owner.pending.length + value.requests.length > CONTROL_WORKER_LIMITS.pendingTransitions ||
-      value.requests.reduce((bytes, request) => bytes + controlWorkerInputBytes(request) + 64, 0) >
-        CONTROL_WORKER_LIMITS.pendingBytes
-    ) {
-      observeRefusal(
-        value.requests.map((request) => request.id),
-        owner.pending.length + value.requests.length > CONTROL_WORKER_LIMITS.pendingTransitions
-          ? 'queue-count'
-          : 'cohort-bytes',
-        'batch',
-        owner.pending.length
-      );
-      code = 'busy';
-    } else {
-      try {
-        // Validate all metadata owners before any member can occupy a native slot.
-        for (const request of value.requests) requestLanes(owner, request);
-      } catch (error) {
-        code = failureCode(
-          error,
-          value.requests.map((request) => request.id),
-          'batch'
-        );
-      }
-    }
-    if (code) {
-      for (const request of value.requests) {
-        pendingIds.set(request.id, null);
-        reply(failure(request.id, code));
-      }
-    } else {
-      const membership = { size: value.requests.length, immediate: value.immediate };
-      for (const request of value.requests) receive(request, membership);
-    }
     return;
   }
   const id = value !== null && typeof value === 'object' && 'id' in value ? value.id : undefined;
@@ -6977,7 +6780,7 @@ function receive(value: unknown, cohort?: WriteRequest['cohort'], privateResultP
       value.operation === 'terminal'
     ) {
       if (owner.pending.length >= CONTROL_WORKER_LIMITS.pendingTransitions) {
-        observeRefusal([value.id], 'queue-count', 'request', owner.pending.length);
+        observeRefusal([value.id], 'queue-count', owner.pending.length);
         reply(failure(value.id, 'busy'));
       } else {
         let lanes: ReadonlySet<string>;
@@ -7001,9 +6804,8 @@ function receive(value: unknown, cohort?: WriteRequest['cohort'], privateResultP
           lanes,
           settled,
           finish,
-          cohort,
           barrier:
-            // A stopping/R8 intent needs its own FULL commit before a sibling can complete it.
+            // A stopping/R8 intent fences preparation until its FULL commit.
             value.operation === 'security-trigger' ||
             (value.operation === 'server-work-owner' &&
               value.mutation.kind === 'stage-knowledge') ||
@@ -7145,6 +6947,11 @@ function receive(value: unknown, cohort?: WriteRequest['cohort'], privateResultP
                 value.nativeHandoffOpening
                   ? () => {
                       const { identity, openingRequestId, lifetime } = value.nativeHandoffOpening!;
+                      if (
+                        !(lifetime instanceof SharedArrayBuffer) ||
+                        lifetime.byteLength !== BigInt64Array.BYTES_PER_ELEMENT
+                      )
+                        throw new ServerOwnerAdmissionError('recovery-required');
                       const witness = new BigInt64Array(lifetime);
                       return openCurrentPeerRead(
                         serverStoragePath(owner.scopeDb!.dataRoot, 'nanohost'),
@@ -7692,20 +7499,11 @@ function receive(value: unknown, cohort?: WriteRequest['cohort'], privateResultP
   }
 }
 
-port.on('message', receive);
+port.on('message', (value: unknown) => receive(value));
 const nanoHostResultPort: unknown = workerData?.nanoHostResultPort;
 if (nanoHostResultPort instanceof MessagePort) {
   nanoHostResultPort.on('message', (value: unknown) => {
-    if (
-      isControlWorkerRequest(value, true) &&
-      value.operation === 'core-journal' &&
-      (value.input.kind === 'idle-delete-result' ||
-        value.input.kind === 'idle-delete-scope' ||
-        value.input.kind === 'retirement-inspection-result' ||
-        value.input.kind === 'retirement-inspection-scope' ||
-        value.input.kind === 'retirement-inspection-intent')
-    )
-      receive(value, undefined, true);
+    if (isControlWorkerRequest(value, true)) receive(value, true);
   });
   nanoHostResultPort.unref();
 }

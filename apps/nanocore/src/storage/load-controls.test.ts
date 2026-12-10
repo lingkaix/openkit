@@ -327,13 +327,7 @@ describe('r2 envelope identity controls', () => {
           port.emit('message', { id: 1, operation });
           if (early) (port.postMessage as any)({ id: 1, operation, status: 'ok' });
           const db = new Database();
-          for (const sql of [
-            'BEGIN IMMEDIATE',
-            'SAVEPOINT control_transition',
-            'RELEASE SAVEPOINT control_transition',
-            'COMMIT',
-          ])
-            (db.exec as any)(sql);
+          for (const sql of ['BEGIN IMMEDIATE', 'COMMIT']) (db.exec as any)(sql);
           if (!early) (port.postMessage as any)({ id: 1, operation, status: 'ok' });
           channel.onmessage({ data: { kind: 'finish' } });
           expect(saved.records).toHaveLength(1);
@@ -447,8 +441,6 @@ it('actual observer tags Workspace above db directory, with no database or offer
   await channel.onmessage({ data: { kind: 'window', lower: 0, upper: Number.MAX_SAFE_INTEGER } });
   const db = new FakeDatabase();
   db.exec('BEGIN IMMEDIATE');
-  db.exec('SAVEPOINT control_transition');
-  db.exec('RELEASE control_transition');
   db.exec('COMMIT');
   await channel.onmessage({ data: { kind: 'finish' } });
   const captured = JSON.parse(files.get('/private/native-observation-thread7.json')!);

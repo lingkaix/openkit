@@ -64,33 +64,33 @@ vi.mock('node:worker_threads', async (load) => {
     Worker: class extends actual.Worker {
       constructor(filename: string | URL, options?: import('node:worker_threads').WorkerOptions) {
         const index = fault.workers.length;
-        // Existing admission observer: a row absent before this native savepoint and
-        // present after its real RELEASE proves insertion here, not an earlier Main row.
+        // A row absent at native BEGIN and present before COMMIT proves insertion here,
+        // not an earlier Main row.
         const prelude = String.raw`
           const {workerData} = require('node:worker_threads');
           const Database = require(workerData.auditSqlModule);
           const originalExec = Database.prototype.exec;
           const gate = workerData.auditGate;
           const before = new WeakMap();
-          const inserted = new WeakMap();
           function rows(db) {
             if (!db.prepare("SELECT 1 FROM sqlite_master WHERE name='audit_events' AND type='table'").get()) return [];
             return db.prepare('SELECT action FROM audit_events WHERE request_id=?').all(
               Buffer.from(workerData.auditRequest).toString('ascii'));
           }
           Database.prototype.exec = function(sql) {
-            if (sql === 'SAVEPOINT control_transition') before.set(this, rows(this));
-            const result = originalExec.call(this, sql);
-            if (sql === 'RELEASE control_transition') {
-              const old = before.get(this) || [];
-              const current = rows(this);
-              const prior = inserted.get(this) || [];
-              inserted.set(this, workerData.auditActions.map((action, stage) =>
-                prior[stage] || (!old.some(row => row.action === action) && current.some(row => row.action === action))));
+            if (sql === 'BEGIN IMMEDIATE') {
+              const result = originalExec.call(this, sql);
+              before.set(this, rows(this));
+              return result;
             }
-            if (/^\s*COMMIT\s*;?\s*$/i.test(sql)) {
-              const stages = inserted.get(this) || [];
-              inserted.delete(this);
+            const old = before.get(this);
+            const committing = /^\s*COMMIT\s*;?\s*$/i.test(sql);
+            const current = old && committing ? rows(this) : [];
+            const result = originalExec.call(this, sql);
+            if (sql === 'ROLLBACK' || committing) before.delete(this);
+            if (old && committing) {
+              const stages = workerData.auditActions.map(action =>
+                !old.some(row => row.action === action) && current.some(row => row.action === action));
               for (let stage = 0; stage < workerData.auditActions.length; stage++) {
                 const base = stage * 5;
                 if (stages[stage] && Atomics.compareExchange(gate, base + 1, 1, 0) === 1) {

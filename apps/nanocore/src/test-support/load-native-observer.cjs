@@ -62,8 +62,7 @@ if (!isMainThread && process.env.R2_CLOSE_CHANNEL && process.env.OPENKIT_R2_ATTR
   parentPort.on('message', (value) =>
     observe(() => {
       if (!enabled || !one) return;
-      for (const request of Array.isArray(value?.requests) ? value.requests : [value])
-        if (productOperations.includes(request?.operation)) incomingProducts.add(request.id);
+      if (productOperations.includes(value?.operation)) incomingProducts.add(value.id);
     })
   );
   prototype.exec = function (...args) {
@@ -87,43 +86,30 @@ if (!isMainThread && process.env.R2_CLOSE_CHANNEL && process.env.OPENKIT_R2_ATTR
           transactions.set(this, {
             workspaceId: details.workspace,
             start,
-            attempts: 0,
-            released: 0,
-            rolledBackMembers: 0,
             oneRequestIds: one ? [...incomingProducts] : [],
           });
           active++;
           maxActive = Math.max(maxActive, active);
         } else {
           const tx = transactions.get(this);
-          if (tx && /^SAVEPOINT control_transition\s*;?$/i.test(text) && ok) tx.attempts++;
-          if (tx && /^RELEASE(?: SAVEPOINT)? control_transition\s*;?$/i.test(text) && ok)
-            tx.released++;
-          if (tx && /^ROLLBACK TO(?: SAVEPOINT)? control_transition\s*;?$/i.test(text) && ok)
-            tx.rolledBackMembers++;
           if (tx && /^(COMMIT|ROLLBACK)\s*;?$/i.test(text)) {
+            const commit = /^COMMIT/i.test(text);
             records.push({
               workspaceId: tx.workspaceId,
               startHrUsec: tx.start,
               endHrUsec: end,
               inWindow: end >= lower && end < upper,
-              commit: /^COMMIT/i.test(text),
+              commit,
               ok,
-              attempts: tx.attempts,
-              released: tx.released,
-              rolledBackMembers: tx.rolledBackMembers,
+              attempts: 1,
+              released: ok && commit ? 1 : 0,
+              rolledBackMembers: ok && !commit ? 1 : 0,
               transactionMs: (end - tx.start) / 1000,
               finalSqlCallMs: (end - start) / 1000,
             });
             if (ok) {
-              if (one && /^COMMIT/i.test(text)) {
-                if (
-                  tx.oneRequestIds.length === 1 &&
-                  tx.attempts === 1 &&
-                  tx.released === 1 &&
-                  tx.rolledBackMembers === 0
-                )
-                  committedProducts.add(tx.oneRequestIds[0]);
+              if (one && commit) {
+                if (tx.oneRequestIds.length === 1) committedProducts.add(tx.oneRequestIds[0]);
                 else oneUnclassifiedTransactions++;
               }
               transactions.delete(this);
@@ -179,9 +165,9 @@ if (!isMainThread && process.env.R2_CLOSE_CHANNEL && process.env.OPENKIT_R2_ATTR
         oneUnclassifiedTransactions,
         oneRequestToCommitProof: one
           ? 'unique posted product request ID bound at successful BEGIN, singleton successful COMMIT return precedes same-ID success reply'
-          : 'NOT CLAIMED for general mixed request batches; source COMMIT-before-complete ordering retained',
+          : 'NOT CLAIMED for general mixed requests; source COMMIT-before-complete ordering retained',
         batchMeaning:
-          'SAVEPOINT attempts and successful RELEASEs, not generally selected batch cardinality; exact for successful native-only ONE with no refusal/rollback and complete tuple reconciliation',
+          'One attempt at successful BEGIN; release or rollback at the successful final SQL call',
         workerInternalReadyPreparingQueue:
           'NOT OBSERVABLE; client admission occupancy is independently observed',
         noSqlTextOrBindingsOrRows: true,

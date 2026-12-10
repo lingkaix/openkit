@@ -172,6 +172,9 @@ export function nativeCommitWorker(Worker: typeof NativeWorker): typeof NativeWo
           if (commit) {
             Atomics.add(gate, 2, 1);
             hold(2, ordinal, selected);
+          } else if (/^ROLLBACK$/i.test(sql) && Atomics.load(gate, 3) === 3) {
+            Atomics.store(gate, 5, this.pragma('synchronous', {simple: true}));
+            hold(3, ordinal, true);
           }
           return result;
         };
@@ -194,8 +197,7 @@ export function nativeCommitWorker(Worker: typeof NativeWorker): typeof NativeWo
   };
 }
 
-/** Arms the next real native commit; point 2 has committed but has not sent its reply. */
-export function armCommit(point: 1 | 2): Int32Array {
+function armSettlement(point: 1 | 2 | 3): Int32Array {
   const gate = new Int32Array(interception.gate);
   Atomics.store(gate, 0, 0);
   Atomics.store(gate, 1, 0);
@@ -203,6 +205,16 @@ export function armCommit(point: 1 | 2): Int32Array {
   Atomics.store(gate, 3, point);
   Atomics.store(gate, 4, Atomics.load(gate, 2) + 1);
   return gate;
+}
+
+/** Arms the next real native commit; point 2 has committed but has not sent its reply. */
+export function armCommit(point: 1 | 2): Int32Array {
+  return armSettlement(point);
+}
+
+/** Holds the next proved rollback before the worker sends its refusal. */
+export function armRollback(): Int32Array {
+  return armSettlement(3);
 }
 
 /** Releases only the test's native SQLite hold. */

@@ -51,7 +51,6 @@ import {
 } from '../policy/permission-decisions.js';
 import { PermissionDecisionRetainedV1Schema } from '../policy/retained-records-v1.js';
 import {
-  prepareMcpToolSchemaSnapshot,
   readTurnMcpToolSchemaSnapshot,
   recordMcpToolSchemaSnapshotInDb,
 } from '../runtime/mcp-tool-schema-snapshots.js';
@@ -824,12 +823,12 @@ function readControlMcpContext(
   if (environmentPackage.scope.workspaceId !== db.workspaceId)
     throw new WorkerRawOutputAuthorityError();
   const selected = environmentPackage.supply.mcpServers[0]!;
-  if (callId === undefined) return { actual: undefined, selected, bound: null };
+  if (callId === undefined) return { selected, bound: null };
   const frame = environmentPackage;
   const actual = db.sqlite
     .prepare(`SELECT schema_version, workspace_id, thread_id, turn_id,
       agent_session_id, package_snapshot_id, agent_id, provider_ref, family, operation, capability_id,
-      status, completed_at, schema_snapshot_id FROM capability_calls WHERE call_id = ?`)
+      status, completed_at FROM capability_calls WHERE call_id = ?`)
     .get(callId) as Record<string, unknown> | undefined;
   if (actual) readRetainedV1({ schemaVersion: actual.schema_version }, () => undefined);
   const facts = {
@@ -852,33 +851,7 @@ function readControlMcpContext(
   )
     throw new WorkerRawOutputAuthorityError();
   const bound = readTurnMcpToolSchemaSnapshot({ environmentPackage, selected, workspaceDb: db });
-  return { actual, selected, bound };
-}
-
-/** Exact durable reuse only; the existing drain calls this for its leading ready prefix. */
-export function tryControlCapabilityReuse(
-  db: WorkspaceDb,
-  input: ControlCapabilityCommandInput
-): { schemaSnapshotId: string; liveSnapshotId: string } | undefined {
-  if (input.kind !== 'mcp-schema') return undefined;
-  if (db.scope !== 'workspace' || db.workspaceId !== input.workspaceId)
-    throw new WorkerRawOutputAuthorityError();
-  const { actual, selected, bound } = readControlMcpContext(
-    db,
-    input.callId,
-    input.environmentPackage
-  );
-  const { reusedSnapshotId } = prepareMcpToolSchemaSnapshot({
-    ...input,
-    capabilityCallId: input.callId,
-    serverId: selected.id,
-    source: 'live',
-    workspaceDb: db,
-  });
-  if (reusedSnapshotId === null) return undefined;
-  const schemaSnapshotId = bound?.schemaSnapshotId ?? reusedSnapshotId;
-  if (actual && actual.schema_snapshot_id !== schemaSnapshotId) return undefined;
-  return { schemaSnapshotId, liveSnapshotId: reusedSnapshotId };
+  return { selected, bound };
 }
 
 /**

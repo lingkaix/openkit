@@ -85,7 +85,7 @@ export function configureOwnedSqlite(sqlite: Database.Database): void {
  * Returns the single process-local writer for an existing physical database.
  *
  * Duplicate handles resolve to the original writer's connection, not parallel
- * writers. Callers must use the callback connection for all cohort statements.
+ * writers. Callers must use the callback connection for all transaction statements.
  * Scope opening, integrity, authority and handle lifetime remain with db.ts.
  *
  * @param sqlite Existing admitted writable connection.
@@ -112,7 +112,7 @@ export function controlStoreFor(
 /**
  * Synchronous transaction primitive with scope-local WAL backpressure.
  *
- * Callbacks contain bounded local SQL only. The database worker places one savepoint per transition inside this outer transaction. File synchronization, external effects, notifications and waits belong outside SQL. A write returns only after COMMIT; uncertain acknowledgement uses the original receipt.
+ * Callbacks contain bounded local SQL only. The database worker commits one request per transaction. File synchronization, external effects, notifications and waits belong outside SQL. A write returns only after COMMIT; uncertain acknowledgement uses the original receipt.
  */
 class ControlStore {
   private active = false;

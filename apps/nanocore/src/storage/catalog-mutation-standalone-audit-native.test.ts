@@ -57,7 +57,7 @@ vi.mock('node:worker_threads', async (load) => {
           const {createHash} = require('node:crypto');
           const Database = require(workerData.auditSqlModule);
           const exec = Database.prototype.exec, prepare = Database.prototype.prepare;
-          const gate = workerData.auditGate, before = new WeakMap(), inserted = new WeakMap(), published = new WeakMap();
+          const gate = workerData.auditGate, before = new WeakMap(), published = new WeakMap();
           const targets = () => JSON.parse(Buffer.from(workerData.auditTargets).toString('utf8').split('\0')[0]);
           const hash = bytes => createHash('sha256').update(bytes).digest('hex');
           function ids(db, target) {
@@ -105,16 +105,19 @@ vi.mock('node:worker_threads', async (load) => {
           };
           Database.prototype.exec = function(sql) {
             const selected = targets();
-            if (sql === 'SAVEPOINT control_transition') {
+            if (sql === 'BEGIN IMMEDIATE') {
+              const result = exec.call(this, sql);
               before.set(this, selected.map(target => new Set(ids(this, target))));
               // This read precedes actual native INSERT, not merely delivery of the COMMIT hold.
               published.set(this, selected.map(target => publication(target)));
+              return result;
             }
+            const old = before.get(this);
+            const changed = old && /^COMMIT$/i.test(sql) &&
+              selected.map((target, slot) => ids(this, target).some(id => !old[slot].has(id)));
             const result = exec.call(this, sql);
-            if (sql === 'RELEASE control_transition' && before.has(this))
-              inserted.set(this, selected.map((target, slot) => ids(this, target).some(id => !before.get(this)[slot].has(id))));
-            if (/^COMMIT$/i.test(sql) && inserted.has(this)) {
-              const changed = inserted.get(this); inserted.delete(this);
+            if (sql === 'ROLLBACK' || changed) before.delete(this);
+            if (changed) {
               selected.forEach((target, slot) => {
                 const base = slot * 6;
                 if (changed[slot] && Atomics.compareExchange(gate, base + 1, 1, 0) === 1) {
