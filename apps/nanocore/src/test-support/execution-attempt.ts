@@ -1,9 +1,20 @@
+import { once } from 'node:events';
+import { createRequire } from 'node:module';
+import { pathToFileURL } from 'node:url';
+import { Worker } from 'node:worker_threads';
+
+import Database from 'better-sqlite3';
+import {
+  getOpenKitAccessTokenRecord,
+  type InsertOpenKitAccessTokenRecordInput,
+} from '../auth/access-token-store.js';
 import {
   bindSchedulerExecutionAttemptSession,
   createSchedulerExecutionAttempt,
   finalizeSchedulerExecutionAttemptInput,
   readSchedulerRetirementSelection,
   recordSchedulerExecutionOperation,
+  requireSchedulerExecutionAttempt,
 } from '../runtime/execution-attempt-records.js';
 import {
   type AdmittedNanoHostHarnessTurnLifecycle,
@@ -13,9 +24,10 @@ import {
   prepareNanoHostHarnessOperation,
   queueNanoHostHarnessOperation,
 } from '../runtime/nanohost-harness.js';
+import { getWorkerStorageBinding } from '../runtime/worker-storage-binding-records.js';
 import type { CoreSchedulerQueueEntry } from '../scheduler-records.js';
-import { type CoreDb, openWorkspaceDb } from '../storage/db.js';
-import { readAdmittedTestNanoHost } from './admitted-nanohost.js';
+import { type CoreDb, openCoreDb, openWorkspaceDb, serverStoragePath } from '../storage/db.js';
+import { readAdmittedTestNanoHost, readStoppedTestNanoHost } from './admitted-nanohost.js';
 
 /**
  * Records the Core-owned preparation tuple for tests below the dispatcher.
@@ -186,4 +198,136 @@ export function relinkTestCaptureSuccessor(
   } finally {
     workspace.sqlite.close();
   }
+}
+
+/** Closes the fixture Core handle so a later process can open the same root. */
+export function closeFixtureCore(coreDb: CoreDb): void {
+  coreDb.sqlite.close();
+}
+
+/**
+ * Inserts one run-bound token through the access-token owner after the fixture worker has stopped.
+ * The owner refuses a main-thread write, so the insert runs in a worker transaction.
+ */
+export async function insertRestartHoldRunToken(
+  dataRoot: string,
+  token: InsertOpenKitAccessTokenRecordInput
+): Promise<void> {
+  const worker = new Worker(
+    `
+      const { parentPort, workerData } = require('node:worker_threads');
+      import(workerData.loader).then(async ({ register }) => {
+        register();
+        const { openCoreDb } = await import(workerData.dbUrl);
+        const { insertOpenKitAccessTokenRecord } = await import(workerData.storeUrl);
+        const db = openCoreDb(workerData.root);
+        try {
+          db.sqlite.transaction(() => {
+            insertOpenKitAccessTokenRecord(db, workerData.token);
+          })();
+        } finally {
+          db.sqlite.close();
+        }
+        parentPort.postMessage(null);
+      }).catch((error) => { process.nextTick(() => { throw error; }); });
+    `,
+    {
+      eval: true,
+      workerData: {
+        loader: pathToFileURL(createRequire(import.meta.url).resolve('tsx/esm/api')).href,
+        dbUrl: new URL('../storage/db.ts', import.meta.url).href,
+        storeUrl: new URL('../auth/access-token-store.ts', import.meta.url).href,
+        root: dataRoot,
+        token,
+      },
+    }
+  );
+  try {
+    await Promise.race([
+      once(worker, 'message'),
+      once(worker, 'error').then(([error]) => {
+        throw error;
+      }),
+    ]);
+  } finally {
+    await worker.terminate();
+  }
+}
+
+/**
+ * Reads the restart-hold facts through their owners and the persisted Sandbox and Harness tables.
+ * The caller has stopped the fixture worker. A contract test does not open SQLite itself.
+ */
+export function readRestartInterruptHoldFacts(input: {
+  readonly dataRoot: string;
+  readonly effectedAttemptId: string;
+  readonly noEffectAttemptId: string;
+  readonly tokenId: string;
+  readonly storageRef: string;
+}) {
+  const coreDb = openCoreDb(input.dataRoot);
+  try {
+    const effected = requireSchedulerExecutionAttempt(coreDb, input.effectedAttemptId);
+    const noEffect = requireSchedulerExecutionAttempt(coreDb, input.noEffectAttemptId);
+    const token = getOpenKitAccessTokenRecord(coreDb, input.tokenId);
+    if (!token) throw new Error('Restart-hold run token is missing.');
+    const binding = readStoppedTestNanoHost({ dataRoot: input.dataRoot }, (sqlite) =>
+      getWorkerStorageBinding({ sqlite }, { storageRef: input.storageRef })
+    );
+    return {
+      effected: {
+        phase: effected.phase,
+        terminalCause: effected.terminalCause,
+        operationId: effected.operationId,
+        bindingRef: effected.bindingRef,
+      },
+      noEffect: {
+        phase: noEffect.phase,
+        disposition: noEffect.disposition,
+        operationId: noEffect.operationId,
+        terminalCause: noEffect.terminalCause,
+      },
+      token: { status: token.status, revokedAt: token.revokedAt },
+      binding: binding
+        ? {
+            state: binding.state,
+            revision: binding.revision,
+            attachmentGeneration: binding.attachmentGeneration,
+          }
+        : null,
+      residents: countPersistedSandboxAndHarnessRows(input.dataRoot),
+    };
+  } finally {
+    coreDb.sqlite.close();
+  }
+}
+
+/** Counts persisted Sandbox and Harness rows. Boot must not create or rewrite them. */
+function countPersistedSandboxAndHarnessRows(dataRoot: string): Record<string, number> {
+  const counts: Record<string, number> = {};
+  for (const owner of ['control-kernel', 'nanohost'] as const) {
+    const path = serverStoragePath(dataRoot, owner);
+    let sqlite: Database.Database;
+    try {
+      sqlite = new Database(path, { readonly: true, fileMustExist: true });
+    } catch {
+      continue;
+    }
+    try {
+      const tables = sqlite
+        .prepare(
+          `SELECT name FROM sqlite_master WHERE type = 'table' AND (name LIKE '%harness%' OR name LIKE '%sandbox%')`
+        )
+        .all() as { name: string }[];
+      for (const { name } of tables) {
+        const row = sqlite.prepare(`SELECT count(*) AS count FROM "${name}"`).get() as {
+          count: number;
+        };
+        counts[`${owner}:${name}`] = row.count;
+      }
+    } finally {
+      sqlite.close();
+    }
+  }
+  return counts;
 }
