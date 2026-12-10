@@ -101,11 +101,12 @@ const literal = (node) => node && (ts.isStringLiteralLike(node) ? node.text : un
 
 /** Counts normalized physical-access expressions in one production source. Call-site identity is
  * owner, file, enclosing operation and call (M3); Database-owned files may call handle factories,
- * and their query candidates are still inventoried. */
+ * and their query candidates are still inventoried. Handle and query sites count only inside the
+ * owner-map perimeter (`perimeter`), the M2 production perimeter without tests and test support. */
 export function storageAccessSites(
   path,
   text,
-  { owner, databaseOwned = owner === 'Database' } = {}
+  { owner, databaseOwned = owner === 'Database', perimeter = true } = {}
 ) {
   const { source, checker } = bindSource(path, text, 'storage access');
   const sites = {};
@@ -164,8 +165,8 @@ export function storageAccessSites(
     if (ts.isCallExpression(node) || ts.isNewExpression(node)) {
       const value = origin(node.expression);
       const operation = value?.startsWith('fs:') ? value.slice(3) : '';
-      const callee = handleFactoryCall(node, origin);
-      const query = queryCandidateCall(node, source);
+      const callee = perimeter ? handleFactoryCall(node, origin) : undefined;
+      const query = perimeter ? queryCandidateCall(node, source) : undefined;
       const kind =
         value === 'sqlite' && path !== sqliteOwner
           ? 'sqlite'
@@ -230,7 +231,8 @@ export function scanStorageAccess(root) {
   for (const path of productionFiles(root)) {
     const rel = relative(root, path).split('\\').join('/');
     const owner = assigned?.owners.get(rel);
-    Object.assign(sites, storageAccessSites(rel, readFileSync(path, 'utf8'), { owner }));
+    const perimeter = !assigned || owner !== undefined;
+    Object.assign(sites, storageAccessSites(rel, readFileSync(path, 'utf8'), { owner, perimeter }));
   }
   return Object.fromEntries(Object.entries(sites).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)));
 }

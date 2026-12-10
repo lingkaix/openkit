@@ -41,7 +41,7 @@ export function bindingOrigin(checker, { moduleKind, member, global, call = () =
     if (resolving.has(declaration)) return undefined;
     resolving.add(declaration);
     try {
-      if (ts.isVariableDeclaration(declaration))
+      if (ts.isVariableDeclaration(declaration) || ts.isParameter(declaration))
         return ts.isIdentifier(declaration.name) ? origin(declaration.initializer) : undefined;
       if (ts.isBindingElement(declaration)) {
         const pattern = declaration.parent;

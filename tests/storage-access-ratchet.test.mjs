@@ -1023,7 +1023,7 @@ test('handle-factory calls count outside Database only, not declarations or othe
   assert.deepEqual(storageAccessSites(path, source, { databaseOwned: true }), {});
 });
 
-test('the owner map exempts only Database-owned files from handle-factory sites', (t) => {
+test('the owner map exempts only Database-owned files from handle-factory sites, and test support outside the perimeter is not counted', (t) => {
   const root = mkdtempSync(join(tmpdir(), 'storage-access-owner-'));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const write = (file, text) => {
@@ -1032,12 +1032,15 @@ test('the owner map exempts only Database-owned files from handle-factory sites'
   };
   write('apps/nanocore/src/db/open.ts', 'export function inner() { return openCoreDb(root); }\n');
   write('apps/nanocore/src/feature/use.ts', 'export function use() { return openCoreDb(root); }\n');
+  const helper =
+    "export function seed(db) { openCoreDb(root); return db.prepare('PRAGMA user_version').get(); }\n";
+  write('apps/nanocore/src/feature/seed.test-support.ts', helper);
   mkdirSync(join(root, 'packages'));
   write(
     'docs/core/module-map.json',
     JSON.stringify({
       version: 2,
-      perimeter: { roots: ['apps/nanocore/src'], exclude: [] },
+      perimeter: { roots: ['apps/nanocore/src'], exclude: ['\\.test-support\\.ts$'] },
       modules: [
         {
           id: 'Database',
@@ -1056,6 +1059,29 @@ test('the owner map exempts only Database-owned files from handle-factory sites'
   assert.deepEqual(
     Object.keys(scanStorageAccess(root)).map((key) => key.split('\t').slice(0, 2).join(' ')),
     ['apps/nanocore/src/feature/use.ts handle:openCoreDb']
+  );
+  write('apps/nanocore/src/feature/seed.ts', helper);
+  assert.deepEqual(
+    Object.keys(scanStorageAccess(root))
+      .map((key) => key.split('\t').slice(0, 2).join(' '))
+      .sort(),
+    [
+      'apps/nanocore/src/feature/seed.ts handle:openCoreDb',
+      'apps/nanocore/src/feature/seed.ts query:prepare',
+      'apps/nanocore/src/feature/use.ts handle:openCoreDb',
+    ]
+  );
+});
+
+test('a factory supplied as a default parameter is a handle site', () => {
+  assert.deepEqual(
+    Object.keys(
+      storageAccessSites(
+        path,
+        'export function current(acquire = getCoreDb) { return acquire(); }\n'
+      )
+    ).map((key) => key.split('\t')[1]),
+    ['handle:getCoreDb']
   );
 });
 
