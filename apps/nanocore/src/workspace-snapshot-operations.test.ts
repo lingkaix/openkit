@@ -1178,6 +1178,42 @@ describe('C-a composed snapshot App API', () => {
     }
   }, 120_000);
 
+  it('convergence_d3_b1_workspace_restore: a MOVE capture on an active Workspace refuses before exclusion', async () => {
+    const f = await fixture();
+    try {
+      const backupId = allocateEntityId('wsbak');
+      const captured = await request(f.app, 'workspace.backup-capture', {
+        workspaceId,
+        backupId,
+        purpose: 'move',
+      });
+      const body = await captured.text();
+      expect(captured.status, body).toBe(501);
+      expect(ApiErrorSchema.parse(JSON.parse(body))).toMatchObject({
+        code: 'convergence_removed',
+        details: { mechanism: 'B-1' },
+      });
+      const generation = join(f.dataRoot, 'server/backups/workspaces', workspaceId, backupId);
+      expect(existsSync(generation)).toBe(false);
+      const db = openWorkspaceReadDb(f.dataRoot, workspaceId);
+      try {
+        expect(captureProtection.inspectCapture(db, workspaceId, backupId)).toBeNull();
+      } finally {
+        closeTestCoreDb(db);
+      }
+      expect(readRecoveryExecution(f.coreDb, backupId)).toBeUndefined();
+      const written = await request(f.app, 'thread.create', {
+        workspaceId,
+        name: 'Ordinary write after refused MOVE capture',
+        visibility: 'workspace',
+        requestId: randomUUID(),
+      });
+      expect(written.status, await written.clone().text()).toBe(200);
+    } finally {
+      closeTestCoreDb(f.coreDb);
+    }
+  }, 120_000);
+
   it('finishes one real prepared MOVE once and keeps its sealed source read-only', async () => {
     const f = await fixture();
     try {

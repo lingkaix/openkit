@@ -24,10 +24,7 @@ import { openCoreDb, openWorkspaceDb } from './db.js';
 import { coreDbPath, readDataRootLayoutMarker, workspaceDbPath } from './fs-layout.js';
 import { applyMigrations } from './migrate.js';
 import { nanoHostStoreDescriptor } from './nanohost-store-descriptor.js';
-import {
-  parseWorkspaceBackupManifest,
-  parseWorkspaceBackupSeal,
-} from './workspace-backup-bundle.js';
+import { parseWorkspaceBackupSeal } from './workspace-backup-bundle.js';
 import { nativeProductScope, readNativeTurnHistory } from './workspace-file-records.js';
 import {
   runWorkspaceRecoveryCli,
@@ -720,66 +717,44 @@ describe('D0-2 closed operator preconditions', () => {
     120_000
   );
 
-  it.each(['capture', 'verify', 'restore', 'move-in'] as const)(
+  it.each(['verify', 'restore', 'move-in'] as const)(
     'D0 release ruling: %s without an installed identity refuses release-mismatch, never a source-build fallback',
     async (command) => {
       const f = await fixture();
       rmSync(f.releaseIdentityPath);
       const before = retainedBytes(f.root);
       const argv =
-        command === 'capture'
-          ? f.captureArgs
-          : command === 'verify'
-            ? ['verify', '--bundle-root', f.bundleRoot]
-            : command === 'restore'
-              ? [
-                  'restore',
-                  '--data-root',
-                  f.dataRoot,
-                  '--workspace-id',
-                  workspaceId,
-                  '--bundle-root',
-                  f.bundleRoot,
-                  '--request-id',
-                  randomUUID(),
-                ]
-              : [
-                  'move-in',
-                  '--data-root',
-                  f.dataRoot,
-                  '--bundle-root',
-                  f.bundleRoot,
-                  '--request-id',
-                  randomUUID(),
-                  '--target-owner-id',
-                  f.ownerId,
-                ];
+        command === 'verify'
+          ? ['verify', '--bundle-root', f.bundleRoot]
+          : command === 'restore'
+            ? [
+                'restore',
+                '--data-root',
+                f.dataRoot,
+                '--workspace-id',
+                workspaceId,
+                '--bundle-root',
+                f.bundleRoot,
+                '--request-id',
+                randomUUID(),
+              ]
+            : [
+                'move-in',
+                '--data-root',
+                f.dataRoot,
+                '--bundle-root',
+                f.bundleRoot,
+                '--request-id',
+                randomUUID(),
+                '--target-owner-id',
+                f.ownerId,
+              ];
       await refuses(f, argv, 'release-mismatch');
       expect(existsSync(f.bundleRoot)).toBe(false);
       expect(retainedBytes(f.root)).toEqual(before);
     },
     120_000
   );
-
-  it('D0 12:49Z release ruling: a present untagged identity captures version source and its exact commit', async () => {
-    const f = await fixture();
-    writeFileSync(
-      f.releaseIdentityPath,
-      JSON.stringify({ releaseTag: null, sourceCommit: '1'.repeat(40) })
-    );
-    const output: string[] = [];
-    await expect(runCli(f.captureArgs, (line) => output.push(line), f)).resolves.toMatchObject({
-      command: 'capture',
-      disposition: 'prepared',
-      workspaceId,
-    });
-    expect(
-      parseWorkspaceBackupManifest(
-        JSON.parse(readFileSync(join(f.bundleRoot, 'manifest.json'), 'utf8'))
-      ).release
-    ).toEqual({ version: 'source', buildId: '1'.repeat(40) });
-    expect(output).toHaveLength(1);
-  }, 120_000);
 
   it('D0 release ruling: the existing identity parser refuses a malformed private file', () => {
     const root = mkdtempSync(join(tmpdir(), 'd0-malformed-release-'));

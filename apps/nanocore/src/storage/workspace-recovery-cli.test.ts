@@ -1,8 +1,17 @@
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { acquireDataRootLock } from '../bootstrap/lock.js';
+import { ConvergenceRemovedError } from '../operation-error.js';
 import { createDemoStore, DEMO_WORKSPACE_ID } from '../test-support/demo-store.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
 import { recordWorkspaceOwnerMembership } from '../workspace-membership.js';
@@ -124,30 +133,6 @@ describe('D0-4: strict offline command grammar (WM Operator Contract)', () => {
         expectedSourceDeploymentId: deploymentId,
         bundleRoot: '/bundle',
         purpose: 'backup',
-      },
-    },
-    {
-      name: 'capture H1 parent with explicit identity and MOVE purpose',
-      argv: [
-        '--',
-        ...capture.map((value) =>
-          value === '--source-data-root'
-            ? '--source-backup-root'
-            : value === 'backup'
-              ? 'move'
-              : value
-        ),
-        '--backup-id',
-        backupId,
-      ],
-      expected: {
-        command: 'capture',
-        source: { kind: 'data-root-backup', backupRoot: '/source' },
-        workspaceId,
-        expectedSourceDeploymentId: deploymentId,
-        bundleRoot: '/bundle',
-        purpose: 'move',
-        backupId,
       },
     },
     {
@@ -402,6 +387,35 @@ describe('D0-4: strict offline command grammar (WM Operator Contract)', () => {
   });
 });
 
+describe('convergence_d3_b1_workspace_restore', () => {
+  it('capture --purpose move refuses before staging or opening the source', async () => {
+    const parent = root();
+    const source = join(parent, 'source');
+    const bundleRoot = join(parent, 'bundle');
+    const error: unknown = await runCli(
+      [
+        'capture',
+        '--source-data-root',
+        source,
+        '--workspace-id',
+        workspaceId,
+        '--expected-source-deployment-id',
+        deploymentId,
+        '--bundle-root',
+        bundleRoot,
+        '--purpose',
+        'move',
+      ],
+      () => {}
+    ).catch((value: unknown) => value);
+    expect(error).toBeInstanceOf(ConvergenceRemovedError);
+    expect(error).toMatchObject({ code: 'convergence_removed', mechanism: 'B-1' });
+    expect(existsSync(source)).toBe(false);
+    expect(existsSync(bundleRoot)).toBe(false);
+    expect(readdirSync(parent).some((name) => name.startsWith('.workspace-recovery-'))).toBe(false);
+  });
+});
+
 describe('D0-4: real offline capture and verification', () => {
   /** Uses actual native product publication, registry membership and SQLite migrations, then stops the worker. */
   async function stoppedRoot() {
@@ -427,7 +441,7 @@ describe('D0-4: real offline capture and verification', () => {
     };
   }
 
-  it.each(['backup', 'move'] as const)(
+  it.each(['backup'] as const)(
     'WM capture/seal: CLI %s returns one path-free report and allocates wsbak',
     async (purpose) => {
       const f = await stoppedRoot();
@@ -474,32 +488,28 @@ describe('D0-4: real offline capture and verification', () => {
       );
       expect(manifest.backupId).toBe(report.capture!.backupId);
       expect(manifest.capture.consistency).toBe('quiescent');
-      if (purpose === 'move') {
-        expect(existsSync(join(bundleRoot, 'seal.json'))).toBe(false);
-      } else {
-        const seal = parseWorkspaceBackupSeal(
-          JSON.parse(readFileSync(join(bundleRoot, 'seal.json'), 'utf8'))
-        );
-        expect(seal.manifestDigest).toBe(report.capture!.manifestDigest);
-        const verifyLines: string[] = [];
-        const verification = await runCli(
-          ['verify', '--bundle-root', bundleRoot],
-          (line) => verifyLines.push(line),
-          { releaseIdentityPath: f.releaseIdentityPath }
-        );
-        expect(verification).toMatchObject({
-          command: 'verify',
-          disposition: 'verified',
-          workspaceId,
-          capture: { backupId: manifest.backupId },
-          droppedSourceMemberIds: [],
-          restrictedRecovery: false,
-          nextAction: 'none',
-        });
-        expect(verifyLines).toHaveLength(1);
-        expect(JSON.parse(verifyLines[0]!)).toEqual(verification);
-        expect(verifyLines[0]).not.toContain(f.parent);
-      }
+      const seal = parseWorkspaceBackupSeal(
+        JSON.parse(readFileSync(join(bundleRoot, 'seal.json'), 'utf8'))
+      );
+      expect(seal.manifestDigest).toBe(report.capture!.manifestDigest);
+      const verifyLines: string[] = [];
+      const verification = await runCli(
+        ['verify', '--bundle-root', bundleRoot],
+        (line) => verifyLines.push(line),
+        { releaseIdentityPath: f.releaseIdentityPath }
+      );
+      expect(verification).toMatchObject({
+        command: 'verify',
+        disposition: 'verified',
+        workspaceId,
+        capture: { backupId: manifest.backupId },
+        droppedSourceMemberIds: [],
+        restrictedRecovery: false,
+        nextAction: 'none',
+      });
+      expect(verifyLines).toHaveLength(1);
+      expect(JSON.parse(verifyLines[0]!)).toEqual(verification);
+      expect(verifyLines[0]).not.toContain(f.parent);
     },
     120_000
   );
