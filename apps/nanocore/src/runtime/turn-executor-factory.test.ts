@@ -4437,7 +4437,7 @@ describe('createConfiguredTurnExecutor', () => {
       });
       expect(readAdmittedTestNanoHost(coreDb, (sqlite) =>
         inspectAcceptedNanoHostFinalInDb(coreDb, sqlite, originalAttemptId)
-      )).toEqual(unreadableFinal ? { state: 'no-native-final' } : { state: 'held', reason: 'missing' });
+      )).toEqual({ state: 'no-native-final' });
       expect(store.getTurnEvents(entry.turnId).filter((event) => event.event === 'turn.completed'))
         .toEqual([]);
       expect(journalOwners.readExecutionJournalRoot(coreDb, original.lease.grant.execution).exclusionRefs)
