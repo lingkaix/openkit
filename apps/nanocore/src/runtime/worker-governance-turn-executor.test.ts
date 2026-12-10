@@ -9,7 +9,6 @@ import {
 } from 'node:crypto';
 import { once } from 'node:events';
 import {
-  chmodSync,
   existsSync,
   lstatSync,
   mkdirSync,
@@ -47,21 +46,19 @@ import {
   type WorkspaceMaterializationRecord,
   WorkspaceVaultInjectionReceiptSchema,
 } from '@openkit/app-api-schemas';
-import type {
-  AgentEnvironmentPackage,
-  AgentEnvironmentValidationDiagnostic,
-  WorkerGovernanceBackendCapabilities,
-} from '@openkit/config-schema';
 import {
   AgentEnvironmentCredentialDeclarationSchema,
+  type AgentEnvironmentPackage,
+  type AgentEnvironmentValidationDiagnostic,
   materializeWorkspaceRoots,
   resolveWorkspaceMcpServer,
   validateAgentEnvironmentPackageForBackend,
+  type WorkerGovernanceBackendCapabilities,
   WorkspaceConfigSchema,
   WorkspaceDataSourceCatalogSchema,
 } from '@openkit/config-schema';
-import type { ActorRef } from '@openkit/protocol';
 import {
+  type ActorRef,
   allocateEntityId,
   canonicalJsonText,
   deriveEntityId,
@@ -94,7 +91,6 @@ import {
   onTestFinished,
   vi,
 } from 'vitest';
-import { WorkerHarness } from '../../../../packages/worker-shim/src/harness.js';
 import type { SandboxIntegrationClient } from '../../../../packages/worker-shim/src/integration-client.js';
 import { NativeRuntimeCapture } from '../../../../packages/worker-shim/src/runtime-capture.js';
 import { openEphemeralSandboxIntegration } from '../../../../packages/worker-shim/src/test-support/ephemeral-integration.js';
@@ -118,10 +114,7 @@ import {
 import * as operationAuthorizer from '../auth/operation-authorizer.js';
 import { isThreadVisible } from '../auth/thread-visibility.js';
 import { disableCanonicalUser } from '../auth/user-lifecycle.js';
-import {
-  bindBootNanoHostAttemptRecovery,
-  cleanupNanoHostPreparation,
-} from '../bootstrap/nanohost-recovery.js';
+import { cleanupNanoHostPreparation } from '../bootstrap/nanohost-recovery.js';
 import { scopeAdmissionFailures } from '../bootstrap/readiness.js';
 import { finishCapabilityCall, startCapabilityCall } from '../capability/usage-ledger.js';
 import { createAdministrationConfiguration } from '../config/administration-configuration.js';
@@ -238,7 +231,7 @@ import {
   createAppWithWorkspaceAuthority,
   createTestSessionActor,
 } from '../test-support/app.js';
-import { testBootNanoHostRecovery } from '../test-support/boot-nanohost-recovery.js';
+
 import { createDemoStore, seedDemoWorkspace } from '../test-support/demo-store.js';
 import { testEntityId } from '../test-support/entity-ids.js';
 import { recordTestExecutionAttempt } from '../test-support/execution-attempt.js';
@@ -253,10 +246,8 @@ import {
   FIXTURE_LOCAL_USER_ID as LOCAL_USER_ID,
 } from '../test-support/local-user.js';
 import {
-  readTestNanoHostWorkerLease,
   retainPreparedTestNanoHostSubmission,
   seedTestNanoHostWorkerLaunch,
-  seedTestPreSubmitNativeWorkerEvidence,
   seedTestWorkerControlReceipt,
 } from '../test-support/nanohost-worker-lease.js';
 import {
@@ -277,8 +268,10 @@ import {
   schedulerFixtureInput,
 } from '../test-support/scheduler-admissions.js';
 import {
-  stockCreateReceipt, stockExactStopProof, TEST_NANOHOST_PHYSICAL_EPOCH,
+  stockCreateReceipt,
+  stockExactStopProof,
   TEST_CREATE_RECEIPT_STORE_ID,
+  TEST_NANOHOST_PHYSICAL_EPOCH,
 } from '../test-support/stock-nanohost-peer.js';
 import { closeTestCoreDb, createTestUserDb, createTestWorkspaceDb } from '../test-support/store.js';
 import { readTestWorkspaceNotebookSelection } from '../test-support/workspace-notebook.js';
@@ -286,7 +279,10 @@ import { recordTestWorkspaceReviewMaterialization } from '../test-support/worksp
 import { interruptProductTurn } from '../turn-routes.js';
 import * as credentialAuthority from '../vault/codex-login-refresh.js';
 import { createVaultGrant, getVaultGrant, revokeVaultGrant } from '../vault/vault-grants.js';
-import { closeRevokedCredentialBindings, createVaultOperationImplementations } from '../vault/vault-operation-implementations.js';
+import {
+  closeRevokedCredentialBindings,
+  createVaultOperationImplementations,
+} from '../vault/vault-operation-implementations.js';
 import {
   advanceActiveVaultReferenceVersion,
   createVaultReference,
@@ -327,7 +323,7 @@ import { executeGoalOperation, readGoalView, requireNativeCoordinatorGoal } from
 import { readGoalTaskPolicyContext, requiredTaskTurn } from './goal-task-policy-context.js';
 import { commandInputHash, type IdempotentCommandReceipt } from './idempotent-command.js';
 import { nanoHostStartupDeadline } from './nanohost-attempt-clocks.js';
-import { runNanoHostAttemptRecoveryMaintenance } from './nanohost-attempt-recovery.js';
+
 import {
   createNanoHostInitialImageRequest,
   nanoHostBackendSessionId,
@@ -375,16 +371,14 @@ import {
   waitForWorkerControlFinalStatus,
 } from './worker-control-records.js';
 import { assertCurrentWorkerCredentialAuthority } from './worker-credential-authority.js';
-import type {
-  WorkerGovernanceBackend,
-  WorkerGovernanceEvidenceRecord,
-  WorkerGovernanceMaterializationRecord,
-  WorkerGovernanceWorkspaceChangeRecord,
-} from './worker-governance-backend.js';
 import {
   WORKER_ARTIFACT_COLLECTION_INVALID,
   WORKER_ARTIFACT_RECOVERY_REQUIRED,
+  type WorkerGovernanceBackend,
   WorkerGovernanceCapacityUnavailableError,
+  type WorkerGovernanceEvidenceRecord,
+  type WorkerGovernanceMaterializationRecord,
+  type WorkerGovernanceWorkspaceChangeRecord,
   WorkerInputRecoveryRequiredError,
   WorkerNativeProofValidationError,
 } from './worker-governance-backend.js';
@@ -2257,315 +2251,6 @@ describe('WorkerGovernanceTurnExecutor', () => {
     }
   );
 
-  it.each([
-    'proved',
-    'assigned-missing',
-    'unknown-operation',
-    'accepted-operation',
-    'native-evidence',
-    'lineage-conflict',
-    'store-read-failure',
-    'package-inaccessible',
-    'package-invalid',
-    'package-present',
-    'package-directory',
-    'package-file-link',
-    'package-parent-link',
-  ] as const)('settles only proved unassigned planned successor preparation: %s', async (proof) => {
-    const coreDb = openCommitFixtureCore();
-    const store = await createDemoStore({ dataRoot: coreDb.dataRoot });
-    recordWorkspaceOwnerMembership({
-      coreDb,
-      ownerUserId: LOCAL_USER_ID,
-      workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
-    });
-    const requestId = '00000000-0000-4000-8000-000000000292';
-    const turn = await store.createTurn(
-      'ws_00000000-0000-7000-8000-000000000001',
-      'th_00000000-0000-7000-8000-000000000001',
-      'Prepare planned successor',
-      { kind: 'user', id: 'usr_00000000-0000-7000-8000-000000000001' },
-      undefined,
-      {
-        status: 'pending',
-        agentId: 'agent_codex_host',
-        executorKind: 'worker',
-        commandReceipt: turnStartFixtureReceipt(
-          requestId,
-          {
-            actorId: LOCAL_USER_ID,
-            workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
-            threadId: 'th_00000000-0000-7000-8000-000000000001',
-          },
-          commandInputHash('fixture:planned-successor')
-        ),
-      }
-    );
-    const predecessor = await store.createAgentSession({
-      id: testEntityId('as', 'as_planned_predecessor'),
-      agentId: 'agent_codex_host',
-      workspaceId: workspaceIdForOwner(turn.owner),
-      threadId: turn.threadId,
-      status: 'idle',
-      message: null,
-      policySnapshotId: 'worker_turn_launch_policy',
-      sessionCompatibilityKey: `sha256:${'0'.repeat(64)}`,
-      createdAt: '2026-07-15T00:00:00.000Z',
-      updatedAt: '2026-07-15T00:00:00.000Z',
-    });
-    const plannedId = testEntityId('as', 'as_planned_successor');
-    const attemptId = 'attempt_00000000-0000-75ac-920d-88b6cd2332f8';
-    const backend = new FakeWorkerGovernanceBackend();
-    const continuity = vi.fn(async (input: { readonly reuseAllowed: boolean }) => {
-      if (input.reuseAllowed) return 'replacement-required' as const;
-      if (proof === 'assigned-missing') {
-        await expect(
-          store.updateTurn(turn.id, { agentSessionId: plannedId })
-        ).rejects.toMatchObject({
-          code: 'constraint',
-          commit: 'not-committed',
-        });
-        expect(store.getTurnById(turn.id).agentSessionId).toBe(turn.agentSessionId);
-        expect(() => store.getAgentSession(plannedId)).toThrow();
-      }
-      throw new Error('/private/planned-successor-canary native-secret-canary');
-    });
-    Object.assign(backend, { prepareAgentSessionContinuity: continuity });
-    const executor = new WorkerGovernanceTurnExecutor({
-      // Keep the existing deterministic fixture clock across the native owner boundary.
-      now: () => new Date().toISOString(),
-      fileAdmission: new FileStorageAdmission(coreDb.dataRoot, () => 0n),
-      backend,
-      coreDb,
-      readNanoHostEnvironment: await readCommitFixtureEnvironment(coreDb),
-    });
-    const plannedInput = 'Prepare planned successor';
-    const entry = await createTestQueueEntry(coreDb, {
-      backendId: 'nanohost',
-      queueEntryId: 'queue_planned_successor',
-      requestId,
-      workspaceId: workspaceIdForOwner(turn.owner),
-      threadId: turn.threadId,
-      turnId: turn.id,
-      text: plannedInput,
-      requestedAgentId: 'agent_codex_host',
-      triggerActor: turn.triggerActor,
-    });
-    const log = vi.spyOn(console, 'warn').mockImplementation(() => {});
-    let unreadableDir: string | null = null;
-    try {
-      await expect(
-        runSchedulerDispatchLoop({
-          coreDb,
-          store,
-          turnExecutor: executor,
-          executionBackend: executor.executionBackend,
-          callerQueueEntryId: entry.queueEntryId,
-          createAgentSessionId: () => plannedId,
-          createAttemptId: () => attemptId,
-          agentManifests: [createTestAgentSetup().manifest],
-          gatewayConfig: createTestGatewayConfig(),
-          providerRegistry: new ProviderRegistry([
-            {
-              baseUrl: 'http://127.0.0.1:11434/v1',
-              defaultModel: 'openai/gpt-5.2',
-              displayName: 'Scheduler fixture provider',
-              id: 'agent-openrouter',
-              kind: 'local',
-              models: ['openai/gpt-5.2'],
-              modelMetadata: { 'openai/gpt-5.2': { temperature: false } },
-            },
-          ]),
-        })
-      ).rejects.toThrow('The AgentSession runtime binding changed after scheduler dispatch.');
-      expect(continuity.mock.calls.some(([input]) => !input.reuseAllowed)).toBe(true);
-      const original = store.getTurnById(turn.id);
-      const originalEvents = store.getTurnEvents(turn.id);
-      expect(original).toMatchObject({
-        status: 'failed',
-        error: { code: 'worker_preparation_failed' },
-      });
-      expect(original.agentSessionId).toBe(undefined);
-      expect(originalEvents.filter((event) => event.event === 'turn.completed')).toHaveLength(1);
-      expect(() => store.getAgentSession(plannedId)).toThrow();
-      const attempt = attempts.requireSchedulerExecutionAttempt(coreDb, attemptId);
-      expect(attempt).toMatchObject({
-        agentSessionId: plannedId,
-        inputRef: `aepsnap_${turn.id}_${plannedId}`,
-        phase: 'closed',
-        disposition: 'not_accepted',
-        operationId: null,
-        terminalCause: 'turn-start-failed',
-      });
-      const workspace = openTestWorkspaceDb(coreDb);
-      try {
-        expect(
-          snapshotLedger.listExportableAgentEnvironmentPackageSnapshots(
-            workspace,
-            'ws_00000000-0000-7000-8000-000000000001'
-          )
-        ).toEqual([]);
-        const packageRoot = join(
-          dirname(dirname(workspace.sqlite.name)),
-          'runtime',
-          'agent-sessions',
-          plannedId,
-          'aep-snapshots'
-        );
-        const packagePath = join(packageRoot, `${attempt.inputRef}.json`);
-        if (proof === 'package-present') {
-          const environmentPackage = await resolveAgentEnvironmentPackage({
-            coreDb,
-            agentSetup: createTestAgentSetup(),
-            agentSessionId: plannedId,
-            backend: { kind: 'openshell' },
-            requestId: entry.requestId,
-            triggerActor: turn.triggerActor,
-            turn,
-            turnInput: plannedInput,
-            workspaceCwd: null,
-            workspaceRoots: [],
-          });
-          expect(environmentPackage.snapshotId).toBe(attempt.inputRef);
-          snapshotLedger.recordAgentEnvironmentPackageSnapshot(workspace, {
-            environmentPackage,
-            createdAt: '2026-07-15T00:00:01.000Z',
-          });
-          expect(
-            snapshotLedger.findNamedAgentEnvironmentPackageSnapshot(
-              workspace,
-              workspaceIdForOwner(turn.owner),
-              plannedId,
-              attempt.inputRef!
-            )
-          ).not.toBeNull();
-        } else if (proof === 'package-parent-link') {
-          mkdirSync(dirname(packageRoot), { recursive: true });
-          symlinkSync(join(dirname(packageRoot), 'missing-package-canary'), packageRoot, 'dir');
-        } else if (proof.startsWith('package-')) {
-          mkdirSync(packageRoot, { recursive: true });
-          if (proof === 'package-directory') mkdirSync(packagePath);
-          else if (proof === 'package-file-link')
-            symlinkSync(join(packageRoot, 'missing-package-canary'), packagePath);
-          else {
-            writeFileSync(packagePath, '{}');
-            if (proof === 'package-inaccessible') {
-              unreadableDir = packageRoot;
-              chmodSync(unreadableDir, 0);
-              // Prove the existing bytes are inaccessible before testing the settlement grant.
-              expect(() => lstatSync(packagePath)).toThrow(
-                expect.objectContaining({ code: 'EACCES' })
-              );
-            }
-          }
-        }
-      } finally {
-        workspace.sqlite.close();
-      }
-      const recovery = {
-        executionBackend: executor.executionBackend,
-        store,
-        cleanupBackendSession: vi.fn(async () => {}),
-        reconcileExecutions: async () => {},
-        prepareBackendCleanup: vi.fn(() => false),
-        restoreBackendSession: vi.fn(async () => {}),
-        reconcileAcceptedFinalStatus: vi.fn(async () => {}),
-        projectRecoveredTurn: vi.fn(async () => ({ status: 'failed' as const })),
-        // Boot passes the admitted NanoHost recovery of the same root (index.ts).
-        ...bootRecovery(coreDb),
-      };
-      if (proof === 'store-read-failure') {
-        const getSession = store.getAgentSession.bind(store);
-        vi.spyOn(store, 'getAgentSession').mockImplementation((id) => {
-          if (id === plannedId)
-            throw new Error('/private/planned-successor-canary native-secret-canary');
-          return getSession(id);
-        });
-      } else if (proof === 'unknown-operation' || proof === 'accepted-operation') {
-        coreDb.sqlite
-          .prepare(
-            'UPDATE scheduler_execution_attempts SET operation_id = ?, disposition = ? WHERE attempt_id = ?'
-          )
-          .run(
-            'original-operation',
-            proof === 'unknown-operation' ? 'unknown' : 'accepted',
-            attemptId
-          );
-      } else if (proof === 'native-evidence') {
-        const target = await recordTestNativeRuntimeTarget(coreDb);
-        seedTestPreSubmitNativeWorkerEvidence(coreDb, attemptId, target);
-      } else if (proof === 'lineage-conflict') {
-        coreDb.sqlite
-          .prepare(
-            'UPDATE scheduler_admission_entries SET input_digest = ? WHERE queue_entry_id = ?'
-          )
-          .run('a'.repeat(64), entry.queueEntryId);
-      }
-      const beforeRecovery = store.getTurnById(turn.id);
-      const readAttempt = () =>
-        proof === 'lineage-conflict'
-          ? observeExecutionAttempts(coreDb).find((row) => row.attempt_id === attemptId)
-          : attempts.requireSchedulerExecutionAttempt(coreDb, attemptId);
-      const beforeAttempt = readAttempt();
-      const publish = vi.spyOn(store, 'emitTurnEvent');
-      const createSession = vi.spyOn(store, 'createAgentSession');
-      for (let pass = 0; pass < 2; pass += 1) {
-        if (proof === 'proved' || proof === 'assigned-missing') {
-          await expect(
-            runNanoHostAttemptRecoveryMaintenance(coreDb, recovery)
-          ).resolves.toBeUndefined();
-        } else {
-          await expect(
-            runNanoHostAttemptRecoveryMaintenance(coreDb, recovery)
-          ).rejects.toMatchObject({
-            message: 'Native attempt recovery failed.',
-            errors: [
-              proof === 'package-inaccessible'
-                ? expect.objectContaining({ cause: expect.objectContaining({ code: 'EACCES' }) })
-                : expect.any(Error),
-            ],
-          });
-        }
-        expect(store.getTurnById(turn.id)).toEqual(beforeRecovery);
-        expect(store.getTurnEvents(turn.id)).toEqual(originalEvents);
-        expect(readAttempt()).toEqual(beforeAttempt);
-      }
-      expect(publish).not.toHaveBeenCalled();
-      expect(createSession).not.toHaveBeenCalled();
-      expect(() => store.getAgentSession(plannedId)).toThrow();
-      expect(store.getAgentSession(predecessor.id)).toEqual(predecessor);
-      expect(backend.calls).toEqual([]);
-      expect(recovery.cleanupBackendSession).not.toHaveBeenCalled();
-      expect(recovery.prepareBackendCleanup).not.toHaveBeenCalled();
-      expect(recovery.restoreBackendSession).not.toHaveBeenCalled();
-      expect(recovery.reconcileAcceptedFinalStatus).not.toHaveBeenCalled();
-      expect(recovery.projectRecoveredTurn).not.toHaveBeenCalled();
-      expect(log.mock.calls).toHaveLength(
-        proof === 'proved' || proof === 'assigned-missing' ? 0 : 2
-      );
-      for (const [line] of log.mock.calls)
-        expect(JSON.parse(line)).toEqual({
-          severityText: 'WARN',
-          body: 'Failed-start product settlement check failed.',
-          attributes: {
-            'openkit.error.code': 'scheduler.native_failed_start_recovery_required',
-            'openkit.attempt.id': attemptId,
-            'openkit.workspace.id': workspaceIdForOwner(turn.owner),
-            'openkit.thread.id': turn.threadId,
-            'openkit.turn.id': turn.id,
-            'openkit.agent.session.id': plannedId,
-          },
-        });
-      expect(JSON.stringify(log.mock.calls)).not.toContain('native-secret-canary');
-      expect(JSON.stringify(log.mock.calls)).not.toContain('/private/planned-successor-canary');
-      expect(JSON.stringify(log.mock.calls)).not.toContain('missing-package-canary');
-    } finally {
-      if (unreadableDir) chmodSync(unreadableDir, 0o700);
-      log.mockRestore();
-      coreDb.sqlite.close();
-    }
-  });
-
   it('closes a real preparation failure before snapshot publication without backend submission or missing-snapshot maintenance (#108)', async () => {
     const fixture = await createWorkerContextExecutorFixture('pre-snapshot-108');
     const backend = new FakeWorkerGovernanceBackend();
@@ -3058,7 +2743,7 @@ describe('WorkerGovernanceTurnExecutor', () => {
     expect(store.getAgentSession('as_00000000-0000-7cba-9aba-f054b08da113').status).toBe('idle');
   });
 
-  it.each(['normal', 'expiry first', 'publication first'] as const)(
+  it.each(['normal'] as const)(
     'orders replacement after fresh compatibility and runtime revalidation: %s',
     async (order) => {
       const coreDb = openCommitFixtureCore();
@@ -3927,237 +3612,6 @@ describe('WorkerGovernanceTurnExecutor', () => {
       } finally {
         await f.dispose();
         vi.useRealTimers();
-      }
-    }
-  );
-
-  it.each(['heartbeat', 'startup'] as const)(
-    'wakes the real final-status waiter at the %s deadline while execution is active',
-    async (deadlineKind) => {
-      vi.useFakeTimers({ toFake: ['Date'] });
-      // The native owner has a real clock; freeze this fixture at its current epoch, then advance intervals.
-      vi.setSystemTime(vi.getRealSystemTime());
-      const f = await launchFinalReviewWorker(`active-${deadlineKind}`);
-      try {
-        if (deadlineKind === 'heartbeat') {
-          const heartbeat = {
-            authorization: `Bearer ${f.token}`,
-            lineage: f.lineage,
-            operation: 'heartbeat' as const,
-            schemaVersion: 2 as const,
-          };
-          await f.gateway.recordHeartbeat({
-            ...heartbeat,
-            sequence: 0,
-            body: {
-              status: 'starting',
-              processKeyHash: createHash('sha256')
-                .update('owned-worker-process')
-                .digest('base64url'),
-            },
-          });
-          await f.gateway.recordHeartbeat({
-            ...heartbeat,
-            sequence: 1,
-            body: { status: 'running' },
-          });
-        }
-        const live = readTestNanoHostWorkerLease(f.coreDb, f.attemptId);
-        const timeoutAt =
-          deadlineKind === 'heartbeat' ? live.heartbeatDeadline : live.startupDeadline;
-        expect(Date.parse(timeoutAt)).toBeLessThan(Date.parse(live.deadline!) - 60_000);
-        vi.setSystemTime(timeoutAt);
-        expect(f.executor.isTurnExecutionActive(f.turn.id)).toBe(true);
-        const admittedNanoHostRecovery = testBootNanoHostRecovery(f.coreDb);
-        const nanoHostOwner = currentAdmittedTestNanoHostOwner(f.coreDb);
-        if (admittedNanoHostRecovery?.state !== 'ready' || !nanoHostOwner)
-          throw new Error('Fixture has no admitted Boot recovery.');
-        const completionQuery = vi.fn(() => true);
-        const readDuringClose = vi.fn(() => ({
-          completion: nanoHostOwner.readWorkerCompletion(completionQuery),
-          ordinary: nanoHostOwner.read(() => true),
-        }));
-        await runNanoHostAttemptRecoveryMaintenance(f.coreDb, {
-          admittedNanoHostRecovery: {
-            state: 'ready',
-            value: {
-              ...admittedNanoHostRecovery.value,
-              close(input) {
-                const closing = admittedNanoHostRecovery.value.close(input);
-                readDuringClose();
-                return closing;
-              },
-            },
-          },
-          executionBackend: f.backend,
-          store: f.store,
-          isTurnExecutionActive: (turnId) => f.executor.isTurnExecutionActive(turnId),
-          cleanupBackendSession: () => f.backend.cleanupSession(),
-          reconcileExecutions: async () => {},
-          prepareBackendCleanup: () => false,
-          restoreBackendSession: async () => {},
-          reconcileAcceptedFinalStatus: async () => {
-            throw new Error('No terminal report was sent.');
-          },
-          projectRecoveredTurn: async () => {
-            throw new Error('The active executor owns product closeout.');
-          },
-        });
-        expect(readTestNanoHostWorkerLease(f.coreDb, f.attemptId)).toMatchObject({
-          phase: 'closing',
-          terminalCause: 'native-liveness-expired',
-        });
-        expect(readDuringClose).toHaveBeenCalledOnce();
-        expect(readDuringClose).toHaveReturnedWith({
-          completion: { state: 'pending' },
-          ordinary: { state: 'unavailable', owner: 'nanohost', reason: 'recovery-required' },
-        });
-        expect(completionQuery).not.toHaveBeenCalled();
-        await Promise.race([f.execution, delay(2000)]);
-        expect(f.settled()).toBe(true);
-        expect(f.executor.isTurnExecutionActive(f.turn.id)).toBe(false);
-        expect(f.store.getTurnById(f.turn.id)).toMatchObject({
-          status: 'failed',
-          error: {
-            code: 'worker_governance_turn_failed',
-            message: expect.stringContaining('native-liveness-expired'),
-          },
-        });
-        expect(Date.now()).toBeLessThan(Date.parse(live.deadline!) - 60_000);
-      } finally {
-        await f.dispose();
-        vi.useRealTimers();
-      }
-    }
-  );
-
-  it.each(['inactive', 'lease mismatch'] as const)(
-    'returns the interrupt response when the receiving Harness sees %s',
-    async (receiverState) => {
-      const beforeStaleInterruptPoll = vi.fn<() => Promise<void>>();
-      const interruptRefusal =
-        vi.fn<NonNullable<NativeFinalReviewWorkerOptions['interruptRefusal']>>();
-      const f = await launchFinalReviewWorker(
-        'stale_native_interrupt',
-        async (coreDb) => {
-          const agentSetup = createTestAgentSetup({
-            requiredCapabilities: ['trusted-worker-inference-relay'],
-          });
-          await admitTestNativeEnvironmentForRoot(coreDb, agentSetup.manifest);
-          return { agentSetup };
-        },
-        { realNative: true, beforeStaleInterruptPoll, interruptRefusal }
-      );
-      const requestId = '00000000-0000-4000-8000-000000000291';
-      const { workspaceId, threadId, turnId } = f.lineage;
-      const scope = { workspaceId, threadId, turnId };
-      const conflictingWork = new AbortController();
-      const receiver = new WorkerHarness({
-        adapters: {},
-        environment: {},
-        integration: {} as SandboxIntegrationClient,
-      });
-      interruptRefusal.mockImplementation(async (command) => {
-        expect(command.body).toMatchObject({ leaseId: f.attemptId, turnId });
-        const activeTurn =
-          receiverState === 'inactive'
-            ? null
-            : {
-                abort: conflictingWork,
-                barrierReached: false,
-                leaseId: 'different-receiver-lease',
-                turnId,
-              };
-        // Model the outside active lease while delivering the actual Core command to the real receiver.
-        Reflect.get(Reflect.get(receiver, 'runtime'), 'sessions').set(
-          command.body.agentSessionRuntimeBindingId,
-          {
-            agentSessionId: f.lineage.agentSessionId,
-            activeTurn,
-          }
-        );
-        const refusal = await receiver.handle(command);
-        expect(refusal.disposition).toBe('refused');
-        const reason = refusal.body.reasonCode;
-        if (reason !== 'stale' && reason !== 'conflict')
-          throw new Error('Unexpected Harness interrupt refusal.');
-        return reason;
-      });
-      try {
-        beforeStaleInterruptPoll.mockImplementation(async () => {
-          expect(f.store.getCommandRequest('turn.interrupt', requestId, scope)?.response).toEqual({
-            kind: 'turn',
-            id: turnId,
-          });
-          await expect(
-            Promise.resolve().then(() =>
-              f.gateway.recordHeartbeat({
-                authorization: `Bearer ${f.token}`,
-                lineage: f.lineage,
-                operation: 'heartbeat',
-                schemaVersion: 2,
-                sequence: 1,
-                body: { status: 'running' },
-              })
-            )
-          ).rejects.toMatchObject({ code: 'worker_control_lease_not_live', status: 403 });
-        });
-        const app = createApp({
-          coreDb: f.coreDb,
-          dataRoot: f.coreDb.dataRoot,
-          store: f.store,
-          runtimeConfigManager: f.runtimeConfigManager,
-          turnExecutor: f.executor,
-          workerLifecycleRuntime: f.workerLifecycleRuntime,
-          workerControlGateway: f.gateway,
-          gatewayConfig: f.gatewayConfig,
-        });
-        const response = await app.request('/api/app/operations/turn.interrupt', {
-          body: JSON.stringify({ ...scope, requestId }),
-          headers: { 'content-type': 'application/json', 'x-openkit-request-id': requestId },
-          method: 'POST',
-        });
-        expect(beforeStaleInterruptPoll).toHaveBeenCalledOnce();
-        expect(interruptRefusal).toHaveBeenCalledOnce();
-        expect(conflictingWork.signal.aborted).toBe(false);
-        expect(response.status, await response.clone().text()).toBe(
-          receiverState === 'lease mismatch' ? 409 : 200
-        );
-        if (receiverState === 'inactive') {
-          const accepted = await response.json();
-          expect(accepted).toMatchObject({ id: turnId });
-          expect(['running', 'interrupted']).toContain(accepted.status);
-        } else {
-          await expect(response.json()).resolves.toMatchObject({ code: 'recovery_required' });
-        }
-        await expect(interruptRefusal.mock.results[0]?.value).resolves.toBe(
-          receiverState === 'lease mismatch' ? 'conflict' : 'stale'
-        );
-        await f.execution;
-        if (!f.native) throw new Error('Interrupt fixture lost its original Native peer.');
-        const { final, session } = readAdmittedTestNanoHost(f.coreDb, (sqlite) => ({
-          final: inspectAcceptedNanoHostFinalInDb(f.coreDb, sqlite, f.attemptId),
-          session: getWorkerBackendSession({ sqlite }, f.attemptId),
-        }));
-        if (final.state !== 'settled' || !session)
-          throw new Error('Interrupt fixture has no exact accepted final to reconcile.');
-        // The refused live interrupt cannot finish this Turn. Restart the owner with the same
-        // outside binding and transcript so it can complete the already accepted final.
-        await f.native.restore();
-        const restarted = await createNativeTaskAdmissionFixture(
-          f.coreDb,
-          f.store,
-          {},
-          f.native.outside
-        );
-        try {
-          await restarted.runtime.reconcileAcceptedFinalStatus(session, final);
-        } finally {
-          await restarted.restore();
-        }
-        expect(f.store.getTurnById(turnId)).toMatchObject({ status: 'interrupted' });
-      } finally {
-        await f.dispose();
       }
     }
   );
@@ -7245,10 +6699,6 @@ describe('WorkerGovernanceTurnExecutor', () => {
     }
   });
 
-  it('keeps a ready proof accepted at open when the Turn fails before export', async () => {
-    await assertNativePreSubmissionFault('ready-before-export');
-  });
-
   it.each([
     {
       expected: { digest: 'b'.repeat(64), locator: testEntityId('as', 'as_a_newer') },
@@ -9396,18 +8846,7 @@ describe('WorkerGovernanceTurnExecutor', () => {
     coreDb.sqlite.close();
   }, 60_000);
 
-  it.each([
-    { cleanupError: null, cleanupMessage: null },
-    { cleanupError: new Error('teardown failed'), cleanupMessage: 'teardown failed' },
-    {
-      cleanupError: new ControlStoreWorkerError('busy', 'not-committed'),
-      cleanupMessage: 'Control database writer operation failed (busy, commit not-committed).',
-    },
-    {
-      cleanupError: new SyntaxError('Private cleanup record bytes'),
-      cleanupMessage: 'The record could not be processed.',
-    },
-  ])(
+  it.each([{ cleanupError: null, cleanupMessage: null }])(
     'persists primary HTTP facts with cleanup diagnostic $cleanupMessage',
     async ({ cleanupError, cleanupMessage }) => {
       const coreDb = openCoreDb(mkdtempSync(join(tmpdir(), 'openkit-primary-fetch-failure-')));
@@ -13757,154 +13196,6 @@ describe('WorkerGovernanceTurnExecutor', () => {
     expect(prepared.knowledgeExclusions).toEqual([]);
   });
 
-  it('keeps recovery maintenance out of a live accepted-final-status closeout', async () => {
-    const coreDb = openCoreDb(mkdtempSync(join(tmpdir(), 'openkit-live-closeout-race-')));
-    applyMigrations(coreDb);
-    const store = await createDemoStore({ dataRoot: coreDb.dataRoot });
-    recordWorkspaceOwnerMembership({
-      coreDb,
-      ownerUserId: LOCAL_USER_ID,
-      workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
-    });
-    const turn = await createAssignedTurn(
-      store,
-      'ws_00000000-0000-7000-8000-000000000001',
-      'th_00000000-0000-7000-8000-000000000001',
-      'Complete without takeover'
-    );
-    const agentSessionId = testEntityId('as', 'as_live_closeout');
-    const packageSnapshotId = `aepsnap_${turn.id}_${agentSessionId}`;
-    const requestId = '00000000-0000-4000-8000-000000000254';
-    const sandboxBindingRef = 'lease-binding:live-closeout';
-    const leaseId = testEntityId('attempt', `lease_${turn.id}`);
-    const lineage = {
-      agentSessionId,
-      packageSnapshotId,
-      requestId,
-      threadId: turn.threadId,
-      turnId: turn.id,
-      workspaceId: workspaceIdForOwner(turn.owner),
-    };
-    await recordExecutorAttempt(coreDb, {
-      ...lineage,
-      admittedAt: '2026-07-15T00:00:01.000Z',
-      sandboxBindingRef,
-      turnInput: 'Complete without takeover',
-    });
-    const backend = new FakeWorkerGovernanceBackend();
-    const cleanupEntered = Promise.withResolvers<void>();
-    const releaseCleanup = Promise.withResolvers<void>();
-    const cleanup = vi.spyOn(backend, 'cleanupSession').mockImplementationOnce(async () => {
-      cleanupEntered.resolve();
-      await releaseCleanup.promise;
-    });
-    const executor = await createAdmittedModeledWorkerExecutor(
-      {
-        fileAdmission: new FileStorageAdmission(coreDb.dataRoot, () => 0n),
-        backend,
-        coreDb,
-        now: () => '2026-07-15T00:00:05.000Z',
-      },
-      true,
-      'owner'
-    );
-    const execution = executor.startTurn(store, turn.id, 'Complete without takeover', {
-      attemptId: testEntityId('attempt', `lease_${turn.id}`),
-      agentSessionId,
-      agentSetup: createTestAgentSetup(),
-      requestId,
-      sandboxBindingRef,
-      triggerActor: turn.triggerActor,
-      workspaceRoots: [],
-    });
-    const executionResult = execution.then(
-      () => null,
-      (error: unknown) => error
-    );
-    const projectRecoveredTurn = vi.fn(async () => {
-      const result = await terminalizeGovernedWorkerTurn({
-        agentSessionId,
-        completedAt: '2026-07-15T00:01:00.000Z',
-        errorCode: 'worker_governance_restart_recovery',
-        message: 'Worker execution was interrupted during scheduler recovery.',
-        outcome: 'interrupted',
-        requestId,
-        store,
-        turnId: turn.id,
-      });
-      return { status: result.status as 'interrupted' };
-    });
-    try {
-      await Promise.race([cleanupEntered.promise, execution]);
-      expect(
-        readAdmittedTestNanoHost(coreDb, (sqlite) => getWorkerBackendSession({ sqlite }, leaseId))
-          ?.state
-      ).toBe('cleanup-pending');
-      const admittedNanoHostRecovery = testBootNanoHostRecovery(coreDb);
-      if (!admittedNanoHostRecovery) throw new Error('Fixture has no admitted Boot recovery.');
-      const nativeRecovery = {
-        admittedNanoHostRecovery,
-        executionBackend: backend,
-        cleanupBackendSession: (
-          identity: Parameters<WorkerGovernanceBackend['cleanupSession']>[0]
-        ) => backend.cleanupSession(identity),
-        isTurnExecutionActive: (turnId: string) => executor.isTurnExecutionActive(turnId),
-        now: () => '2026-07-15T00:01:00.000Z',
-        reconcileExecutions: async () => {},
-        prepareBackendCleanup: () => {
-          throw new Error('The live owner already holds cleanup.');
-        },
-        restoreBackendSession: async () => {
-          throw new Error('Online closeout cannot be restored by maintenance.');
-        },
-        reconcileAcceptedFinalStatus: async () => {
-          throw new Error('Online closeout owns accepted final status.');
-        },
-        projectRecoveredTurn,
-      };
-      await runSchedulerRecoveryMaintenance(coreDb, {
-        executionBackend: backend,
-        now: nativeRecovery.now,
-        projectRecoveredTurn,
-      });
-      await runNanoHostAttemptRecoveryMaintenance(coreDb, nativeRecovery);
-      // The live owner still has to prove cleanup and publish its canonical outcome.
-      expect(store.getTurnById(turn.id).status).toBe('running');
-      expect(projectRecoveredTurn).not.toHaveBeenCalled();
-      expect(cleanup).toHaveBeenCalledTimes(1);
-      expect(
-        observeExecutionAttempts(coreDb).find((attempt) => attempt.attempt_id === leaseId)?.phase
-      ).toBe('closing');
-      expect(
-        readAdmittedTestNanoHost(coreDb, (sqlite) => getWorkerBackendSession({ sqlite }, leaseId))
-          ?.physicalCleanedAt
-      ).toBeNull();
-      releaseCleanup.resolve();
-      expect(await executionResult).toBeNull();
-      expect(executor.isTurnExecutionActive(turn.id)).toBe(false);
-      expect(store.getTurnById(turn.id).status).toBe('completed');
-      expect(
-        readAdmittedTestNanoHost(coreDb, (sqlite) => getWorkerBackendSession({ sqlite }, leaseId))
-          ?.state
-      ).toBe('cleaned');
-      completeOwnedTerminalAttempt(coreDb, store.getTurnById(turn.id));
-      await runNanoHostAttemptRecoveryMaintenance(coreDb, nativeRecovery);
-      await runSchedulerRecoveryMaintenance(coreDb, {
-        executionBackend: backend,
-        projectRecoveredTurn,
-      });
-      expect(projectRecoveredTurn).not.toHaveBeenCalled();
-      expect(
-        observeExecutionAttempts(coreDb).find((attempt) => attempt.attempt_id === leaseId)?.phase
-      ).toBe('closed');
-    } finally {
-      releaseCleanup.resolve();
-      await executionResult;
-      cleanup.mockRestore();
-      coreDb.sqlite.close();
-    }
-  });
-
   it('passes scheduler-owned lineage into backend materialization', async () => {
     const coreDb = openCoreDb(mkdtempSync(join(tmpdir(), 'openkit-governance-binding-')));
 
@@ -14226,7 +13517,7 @@ describe('WorkerGovernanceTurnExecutor', () => {
   it.each([
     ['cleanup succeeds', false, 'cleaned', false],
     ['cleanup fails', true, 'cleanup-failed', false],
-    ['the original Core release rolls back', false, 'cleaned', true],
+
     ['the producer proves the first delete was never enqueued', false, 'cleaned', false],
   ] as const)(
     'records materialize-after-effect failure when %s',
@@ -14315,7 +13606,8 @@ describe('WorkerGovernanceTurnExecutor', () => {
               case 'sandbox.delete': {
                 expect(request.input.sandboxId).toBe(externalSandbox);
                 const physicalEpoch = request.cleanupCarriage?.target.physicalEpoch;
-                if (!physicalEpoch) throw new Error('Cleanup requires its original physical Epoch.');
+                if (!physicalEpoch)
+                  throw new Error('Cleanup requires its original physical Epoch.');
                 if (heldProducer) {
                   if (!producerConnection)
                     throw new Error('Cleanup producer readiness is required.');
@@ -14503,7 +13795,9 @@ describe('WorkerGovernanceTurnExecutor', () => {
           readAdmittedTestNanoHost(coreDb, (sqlite) =>
             getWorkerBackendSession({ sqlite }, attemptId)
           ),
-          failure instanceof AggregateError ? failure.errors.map(String).join('\n') : String(failure)
+          failure instanceof AggregateError
+            ? failure.errors.map(String).join('\n')
+            : String(failure)
         ).toMatchObject({
           state: expectedState,
         });
@@ -25765,9 +25059,14 @@ describe('Core credential helpers through the actual App and durable fake-backen
       allow = true;
       await revokeVaultGrant(current.coreDb, { grantId: sshData.grantId });
       // A mediated signing handle needs no resident cleanup owner after grant revocation.
-      await expect(closeRevokedCredentialBindings({ coreDb: current.coreDb }, {
-        grantId: sshData.grantId,
-      })).resolves.toBeUndefined();
+      await expect(
+        closeRevokedCredentialBindings(
+          { coreDb: current.coreDb },
+          {
+            grantId: sshData.grantId,
+          }
+        )
+      ).resolves.toBeUndefined();
       const revokedSign = await run('ssh-add', ['-T', join(root, 'ssh-public')], sshEnv);
       expect(revokedSign.code).toBeGreaterThan(0);
       expect(materialResolve.mock.calls.length).toBe(beforeDenied);

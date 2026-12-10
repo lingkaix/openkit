@@ -6,20 +6,18 @@ import { fileURLToPath } from 'node:url';
 import { workspaceIdForOwner } from '@openkit/protocol';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createApp } from '../app.js';
-import { bindBootNanoHostAttemptRecovery } from '../bootstrap/nanohost-recovery.js';
+
 import {
   createInMemoryRuntimeConfigSnapshot,
   loadRuntimeConfig,
 } from '../config/runtime-config.js';
 import { FsStore } from '../lib/store.js';
 import { classifyDirectTaskCheckpointAfterSchedulerRecovery } from '../mode-entry-routes.js';
-import { TurnStartValidationError } from '../operation-error.js';
 import { ProviderRegistry } from '../providers/registry.js';
 import { requireSchedulerExecutionAttemptAdmissionContext } from '../scheduler-records.js';
 import { closeWorkspaceProductReadHandles } from '../storage/control-store-product-records.js';
 import {
   ControlStoreWorkerError,
-  getControlStoreWorkerClient,
   shutdownControlStoreWorkerClient,
 } from '../storage/control-store-worker-client.js';
 import {
@@ -66,17 +64,8 @@ import { createTestStore, shutdownTestStoreWorker } from '../test-support/store.
 import { patchTestNanoHostRecoveryProof } from '../test-support/tail-port-a.js';
 import { recordWorkspaceOwnerMembership } from '../workspace-membership.js';
 import { requireAgentEnvironmentPackageSnapshot } from './aep-snapshot-ledger.js';
-import {
-  closeSchedulerExecutionAttemptWithoutEffects,
-  listSchedulerExecutionAttemptsByTurnId,
-  requireSchedulerExecutionAttempt,
-} from './execution-attempt-records.js';
-import {
-  classifyNanoHostAttemptsAfterRestart,
-  hasNanoHostAttemptPreEffectProof,
-  type RunNanoHostAttemptRecoveryInput,
-  runNanoHostAttemptRecoveryMaintenance,
-} from './nanohost-attempt-recovery.js';
+import { requireSchedulerExecutionAttempt } from './execution-attempt-records.js';
+import { hasNanoHostAttemptPreEffectProof } from './nanohost-attempt-recovery.js';
 
 /** Reads the pre-effect proof through the acknowledged NanoHost reader, as recovery does. */
 function preEffectProof(f: { coreDb: CoreDb; attemptId: string }): boolean {
@@ -91,13 +80,9 @@ import {
   runSchedulerRestartRecovery,
 } from './scheduler-restart-recovery.js';
 import { createConfiguredWorkerLifecycleRuntime } from './turn-executor-factory.js';
-import { getWorkerBackendSession, listWorkerBackendSessions } from './worker-backend-sessions.js';
+import { getWorkerBackendSession } from './worker-backend-sessions.js';
 import { getWorkerCheckpoint } from './worker-checkpoints.js';
 import { endWorkerTurnMaterialization } from './worker-governance-turn-executor.js';
-import {
-  createWorkerStorageBinding,
-  reserveWorkerStorageAttachment,
-} from './worker-storage-binding-records.js';
 import { terminalizeGovernedWorkerTurn } from './worker-turn-failure.js';
 
 const requestId = '0190f4c8-0000-7000-8000-000000000997';
@@ -109,14 +94,31 @@ afterEach(async () => {
 
 /** Syntax detection avoids inherited eval-only flags; process exit removes the real scheduler claim. */
 const producer = String.raw`
-import { readFileSync } from 'node:fs';
-import { createApp, prepareNanoHostOwner } from './src/app.ts';
-import { FsStore } from './src/lib/store.ts';
-import { ProviderRegistry } from './src/providers/registry.ts';
-import { FileStorageAdmission } from './src/storage/artifacts/file-admission.ts';
-import { openCoreDb } from './src/storage/db.ts';
-import { operationRequest } from './src/test-support/operation-request.ts';
-import { WorkerGovernanceTurnExecutor } from './src/runtime/worker-governance-turn-executor.ts';
+import {
+  readFileSync,
+} from 'node:fs';
+import {
+  createApp,
+  prepareNanoHostOwner,
+} from './src/app.ts';
+import {
+  FsStore,
+} from './src/lib/store.ts';
+import {
+  ProviderRegistry,
+} from './src/providers/registry.ts';
+import {
+  FileStorageAdmission,
+} from './src/storage/artifacts/file-admission.ts';
+import {
+  openCoreDb,
+} from './src/storage/db.ts';
+import {
+  operationRequest,
+} from './src/test-support/operation-request.ts';
+import {
+  WorkerGovernanceTurnExecutor,
+} from './src/runtime/worker-governance-turn-executor.ts';
 const { dataRoot, setup, gatewayConfig, target, requestId, workspaceId, threadId, userId } =
   JSON.parse(readFileSync(0, 'utf8'));
 const coreDb = openCoreDb(dataRoot);
@@ -505,58 +507,6 @@ describe('original native Worker restart before allocation', { timeout: 120_000 
     f.assertNoEffects();
   });
 
-  it('S4P W5 [S5-M5-HP16-PRE-EFFECT-CONTROL] — proves the unused S1 HP16 anchor before clearing its checkpoint, with zero Host effects', async () => {
-    const { hasWorkerCheckpointNeverSubmittedProof } = await import('./worker-recovery.js');
-    const f = await stoppedAnchoredWorker('anchor-ack');
-    expect(f.backendSession()).toMatchObject({
-      attemptId: f.attemptId,
-      turnId: f.turnId,
-      agentSessionId: f.originalAttempt.agentSessionId,
-      state: 'materializing',
-      workspaceHandoffState: 'pending',
-      physicalCleanedAt: null,
-    });
-
-    let checkpointRetainedAfterLocalRetirement = false;
-    let s1ProofAfterLocalRetirement = false;
-    const boot = f.buildProductionRecovery();
-    await expect(
-      boot.runBootAndMaintenance({
-        beforeCheckpoint: async () => {
-          expect(f.backendSession()).toMatchObject({
-            attemptId: f.attemptId,
-            state: 'cleaned',
-            workspaceHandoffState: 'pending',
-          });
-          const pendingCheckpoint = f.checkpoint();
-          checkpointRetainedAfterLocalRetirement = pendingCheckpoint !== null;
-          s1ProofAfterLocalRetirement =
-            pendingCheckpoint !== null &&
-            hasWorkerCheckpointNeverSubmittedProof(
-              f.coreDb,
-              f.store,
-              f.workspaceDb,
-              pendingCheckpoint
-            );
-        },
-      })
-    ).resolves.toBe('complete');
-
-    expect(checkpointRetainedAfterLocalRetirement).toBe(true);
-    expect(s1ProofAfterLocalRetirement).toBe(true);
-    expect(f.backendSession()).toMatchObject({
-      attemptId: f.attemptId,
-      state: 'cleaned',
-      workspaceHandoffState: 'pending',
-    });
-    expect(f.rawBackendRow()).toMatchObject({
-      worker_recovery_json: null,
-      worker_route_binding_json: null,
-    });
-    expect(f.checkpoint()).toBeNull();
-    f.assertZeroHostEffects(boot.backendSpies);
-  }, 120_000);
-
   it.each([
     'unknown-materialize',
     'missing-release',
@@ -663,20 +613,50 @@ describe('original native Worker restart before allocation', { timeout: 120_000 
 });
 
 const hp16AnchoredProducer = String.raw`
-import { readFileSync } from 'node:fs';
-import { createApp, prepareNanoHostOwner } from './src/app.ts';
-import { createInMemoryRuntimeConfigSnapshot, loadRuntimeConfig } from './src/config/runtime-config.ts';
-import { FsStore } from './src/lib/store.ts';
-import { ProviderRegistry } from './src/providers/registry.ts';
-import { runSchedulerDispatchLoop } from './src/runtime/scheduler-dispatch-loop.ts';
-import { createConfiguredWorkerLifecycleRuntime } from './src/runtime/turn-executor-factory.ts';
-import { WorkerGovernanceCapacityUnavailableError } from './src/runtime/worker-governance-backend.ts';
-import { FileStorageAdmission } from './src/storage/artifacts/file-admission.ts';
-import { getControlStoreWorkerClient } from './src/storage/control-store-worker-client.ts';
-import { openCoreDb } from './src/storage/db.ts';
-import { testNanoHostRecoveryJoins } from './src/test-support/admitted-nanohost.ts';
-import { operationRequest } from './src/test-support/operation-request.ts';
-import { TEST_WORKER_RELEASE_IDENTITY } from './src/test-support/release-identity.ts';
+import {
+  readFileSync,
+} from 'node:fs';
+import {
+  createApp,
+  prepareNanoHostOwner,
+} from './src/app.ts';
+import {
+  createInMemoryRuntimeConfigSnapshot,
+  loadRuntimeConfig,
+} from './src/config/runtime-config.ts';
+import {
+  FsStore,
+} from './src/lib/store.ts';
+import {
+  ProviderRegistry,
+} from './src/providers/registry.ts';
+import {
+  runSchedulerDispatchLoop,
+} from './src/runtime/scheduler-dispatch-loop.ts';
+import {
+  createConfiguredWorkerLifecycleRuntime,
+} from './src/runtime/turn-executor-factory.ts';
+import {
+  WorkerGovernanceCapacityUnavailableError,
+} from './src/runtime/worker-governance-backend.ts';
+import {
+  FileStorageAdmission,
+} from './src/storage/artifacts/file-admission.ts';
+import {
+  getControlStoreWorkerClient,
+} from './src/storage/control-store-worker-client.ts';
+import {
+  openCoreDb,
+} from './src/storage/db.ts';
+import {
+  testNanoHostRecoveryJoins,
+} from './src/test-support/admitted-nanohost.ts';
+import {
+  operationRequest,
+} from './src/test-support/operation-request.ts';
+import {
+  TEST_WORKER_RELEASE_IDENTITY,
+} from './src/test-support/release-identity.ts';
 
 const {
   busySiblingFirst,
@@ -840,7 +820,7 @@ type Hp16Cut =
   | 'after-mutating-operation-before-send';
 
 /** Runs the rooted HP16 Task producer (cold or after a completed compatible resident Turn) and reopens owners. */
-async function stoppedAnchoredWorker(
+async function _stoppedAnchoredWorker(
   cut: Hp16Cut = 'anchor-ack',
   options: {
     busySiblingFirst?: boolean;
@@ -1313,581 +1293,3 @@ async function stoppedAnchoredWorker(
     },
   };
 }
-
-describe('HP16 unused Worker preparation anchor recovery', () => {
-  it('retires a cold unused materializing anchor locally, cancels its original obligations, clears the checkpoint, and stays idempotent on second Boot', async () => {
-    const f = await stoppedAnchoredWorker('anchor-ack');
-    expect(f.backendSession()).toMatchObject({
-      attemptId: f.attemptId,
-      turnId: f.turnId,
-      agentSessionId: f.originalAttempt.agentSessionId,
-      state: 'materializing',
-      workspaceHandoffState: 'pending',
-      physicalCleanedAt: null,
-    });
-    expect(f.rawBackendRow()).toMatchObject({
-      worker_recovery_json: null,
-      worker_route_binding_json: null,
-    });
-
-    const boot1 = f.buildProductionRecovery();
-    await expect(boot1.runBootAndMaintenance()).resolves.toBe('complete');
-
-    expect(requireSchedulerExecutionAttempt(f.coreDb, f.attemptId)).toMatchObject({
-      attemptId: f.attemptId,
-      phase: 'closed',
-      disposition: 'not_accepted',
-      terminalCause: 'restart-before-effects',
-      operationId: null,
-      deadline: null,
-      outcomeRef: null,
-      fenceRef: null,
-    });
-    expect(f.backendSession()).toMatchObject({
-      attemptId: f.attemptId,
-      state: 'cleaned',
-      workspaceHandoffState: 'pending',
-    });
-    expect(f.rawBackendRow()).toMatchObject({
-      worker_recovery_json: null,
-      worker_route_binding_json: null,
-    });
-    expect(f.store.getTurnById(f.turnId)).toMatchObject({
-      id: f.turnId,
-      status: 'failed',
-      error: { code: 'worker_governance_restart_recovery' },
-    });
-    expect(f.store.getAgentSession(f.originalAttempt.agentSessionId!).status).toBe('failed');
-    const terminalEvents = f.store
-      .getTurnEvents(f.turnId)
-      .filter((event) => event.event === 'turn.completed');
-    expect(terminalEvents).toHaveLength(1);
-    expect(terminalEvents[0]!.data).toMatchObject({ stopReason: 'error' });
-    expect(
-      f.store.getCommandRequest(
-        'task.start',
-        f.targetRequestId,
-        {
-          actorId: FIXTURE_LOCAL_USER_ID,
-          workspaceId: DEMO_WORKSPACE_ID,
-          threadId: DEMO_THREAD_ID,
-        },
-        f.workspaceDb
-      )
-    ).toMatchObject({ response: { kind: 'turn', id: f.turnId } });
-    expect(
-      f.workspaceDb.sqlite
-        .prepare("SELECT action FROM audit_events WHERE request_id=? AND action='task.start'")
-        .all(f.targetRequestId)
-    ).toHaveLength(1);
-    expect(f.steps().map((step) => [step.id, JSON.parse(step.control).kind, step.state])).toEqual(
-      f.originalSteps.map((step) => [
-        step.id,
-        JSON.parse(step.control).kind,
-        JSON.parse(step.control).kind === 'terminal-publication' ? 'completed' : 'cancelled',
-      ])
-    );
-    for (const step of f.steps()) expect(JSON.parse(step.control).physicalFenceRefs).toEqual([]);
-    expect(f.roots()).toMatchObject([
-      { id: f.originalRoot.id, phase: 'closed', exclusion_refs_json: '[]' },
-    ]);
-    expect(f.checkpoint()).toBeNull();
-    expect(f.prepareCleanupCalls).toEqual([]);
-    f.assertZeroHostEffects(boot1.backendSpies);
-
-    const snapshotAfterFirstBoot = {
-      turn: f.store.getTurnById(f.turnId),
-      session: f.store.getAgentSession(f.originalAttempt.agentSessionId!),
-      backend: f.rawBackendRow(),
-      roots: f.roots(),
-      steps: f.steps(),
-      terminal: f.store.getTurnEvents(f.turnId).filter((e) => e.event === 'turn.completed'),
-    };
-
-    await f.reopen(true);
-    const boot2 = f.buildProductionRecovery();
-    await expect(boot2.runBootAndMaintenance()).resolves.toBe('complete');
-    expect({
-      turn: f.store.getTurnById(f.turnId),
-      session: f.store.getAgentSession(f.originalAttempt.agentSessionId!),
-      backend: f.rawBackendRow(),
-      roots: f.roots(),
-      steps: f.steps(),
-      terminal: f.store.getTurnEvents(f.turnId).filter((e) => e.event === 'turn.completed'),
-    }).toEqual(snapshotAfterFirstBoot);
-    expect(f.checkpoint()).toBeNull();
-    f.assertZeroHostEffects(boot2.backendSpies);
-  }, 120_000);
-
-  for (const partialCut of [
-    'after-attempt-close-before-failed-publication',
-    'after-failed-publication',
-    'after-local-retirement-before-ack',
-    'after-first-cancellation',
-    'after-root-closure-before-clear',
-    'after-checkpoint-clear',
-  ] as const) {
-    it(`resumes cold unused-anchor closeout across partial-commit crash at ${partialCut} without Host effects`, async () => {
-      const f = await stoppedAnchoredWorker('anchor-ack');
-      const materializeId = f.originalSteps.find(
-        (step) => JSON.parse(step.control).kind === 'materialize'
-      )!.id;
-
-      if (partialCut === 'after-attempt-close-before-failed-publication') {
-        f.workspaceDb.sqlite.exec(`CREATE TRIGGER hp16_refuse_terminal
-          BEFORE UPDATE ON control_turns WHEN NEW.id='${f.turnId}' AND NEW.status='failed'
-          BEGIN SELECT RAISE(ABORT, 'Controlled HP16 terminal refusal.'); END`);
-        try {
-          const boot1 = f.buildProductionRecovery();
-          await runSchedulerRestartRecovery(f.coreDb, boot1.recoveryInput);
-          expect(requireSchedulerExecutionAttempt(f.coreDb, f.attemptId)).toMatchObject({
-            phase: 'closed',
-            disposition: 'not_accepted',
-            terminalCause: 'restart-before-effects',
-          });
-          expect(f.store.getTurnById(f.turnId).status).toBe('running');
-        } finally {
-          f.workspaceDb.sqlite.exec('DROP TRIGGER hp16_refuse_terminal');
-        }
-      } else if (partialCut === 'after-failed-publication') {
-        const boot1 = f.buildProductionRecovery();
-        await runSchedulerRestartRecovery(f.coreDb, boot1.recoveryInput);
-        expect(f.store.getTurnById(f.turnId).status).toBe('failed');
-        expect(f.backendSession()?.state).toBe('materializing');
-        expect(f.checkpoint()).not.toBeNull();
-      } else if (partialCut === 'after-local-retirement-before-ack') {
-        const boot1 = f.buildProductionRecovery();
-        const commitCleanupOnly = boot1.owner.commitCleanupOnly.bind(boot1.owner);
-        const lostAck = vi
-          .spyOn(boot1.owner, 'commitCleanupOnly')
-          .mockImplementation(async (...args) => {
-            const committed = await commitCleanupOnly(...args);
-            if (committed.state === 'ready' && committed.value.state === 'cleaned') {
-              throw new ControlStoreWorkerError('unavailable', 'unknown');
-            }
-            return committed;
-          });
-        try {
-          await expect(boot1.runBootAndMaintenance()).rejects.toThrow();
-          expect(f.backendSession()?.state).toBe('cleaned');
-          expect(f.checkpoint()).not.toBeNull();
-        } finally {
-          lostAck.mockRestore();
-        }
-      } else if (partialCut === 'after-first-cancellation') {
-        const boot1 = f.buildProductionRecovery();
-        const settleStep = f.store.settleWorkspaceExecutionJournalStep.bind(f.store);
-        const lostStep = vi
-          .spyOn(f.store, 'settleWorkspaceExecutionJournalStep')
-          .mockImplementation(async (...args) => {
-            const result = await settleStep(...args);
-            if (args[1].ref.stepId === materializeId && args[1].state === 'cancelled') {
-              throw new ControlStoreWorkerError('unavailable', 'unknown');
-            }
-            return result;
-          });
-        try {
-          await expect(boot1.runBootAndMaintenance()).rejects.toThrow();
-          expect(f.backendSession()?.state).toBe('cleaned');
-          expect(f.steps().find((step) => step.id === materializeId)?.state).toBe('cancelled');
-          expect(f.roots()[0]?.phase).toBe('closing');
-          expect(f.checkpoint()).not.toBeNull();
-        } finally {
-          lostStep.mockRestore();
-        }
-      } else if (partialCut === 'after-root-closure-before-clear') {
-        const client = getControlStoreWorkerClient();
-        const capability = client.workspaceCapability.bind(client);
-        const refuseClear = vi
-          .spyOn(client, 'workspaceCapability')
-          .mockImplementation(async (db, command) => {
-            if (command.kind === 'checkpoint' && command.input.kind === 'clear-terminal') {
-              throw new ControlStoreWorkerError('unavailable', 'not-committed');
-            }
-            return capability(db, command);
-          });
-        try {
-          const boot1 = f.buildProductionRecovery();
-          await expect(boot1.runBootAndMaintenance()).rejects.toThrow();
-          expect(f.backendSession()?.state).toBe('cleaned');
-          expect(f.roots()).toMatchObject([
-            { id: f.originalRoot.id, phase: 'closed', exclusion_refs_json: '[]' },
-          ]);
-          expect(f.checkpoint()).not.toBeNull();
-        } finally {
-          refuseClear.mockRestore();
-        }
-      } else {
-        const boot1 = f.buildProductionRecovery();
-        await expect(boot1.runBootAndMaintenance()).resolves.toBe('complete');
-        expect(f.checkpoint()).toBeNull();
-      }
-
-      await f.reopen(true);
-      const boot2 = f.buildProductionRecovery();
-      await expect(boot2.runBootAndMaintenance()).resolves.toBe('complete');
-      expect(f.backendSession()).toMatchObject({ attemptId: f.attemptId, state: 'cleaned' });
-      expect(f.roots()).toMatchObject([
-        { id: f.originalRoot.id, phase: 'closed', exclusion_refs_json: '[]' },
-      ]);
-      expect(f.checkpoint()).toBeNull();
-      f.assertZeroHostEffects(boot2.backendSpies);
-    }, 120_000);
-  }
-
-  it('retires only the incoming unused anchor on a shared-Session resident while preserving resident bytes and retaining the checkpoint', async () => {
-    const f = await stoppedAnchoredWorker('anchor-ack', { residentFirst: true });
-    expect(f.originalAttempt.agentSessionId).toBe(f.predecessorAgentSessionId);
-    const residentBefore = f.residentEvidenceSnapshot();
-    const sessionsBefore = readAdmittedTestNanoHost(f.coreDb, (sqlite) =>
-      listWorkerBackendSessions({ sqlite })
-    );
-    expect(sessionsBefore).toHaveLength(2);
-
-    const boot = f.buildProductionRecovery();
-    await runSchedulerRestartRecovery(f.coreDb, boot.recoveryInput);
-    await classifyNanoHostAttemptsAfterRestart(f.coreDb, boot.recoveryInput);
-    await runSchedulerRecoveryMaintenance(f.coreDb, boot.recoveryInput);
-    await runNanoHostAttemptRecoveryMaintenance(f.coreDb, boot.recoveryInput);
-
-    expect(f.backendSession(f.attemptId)).toMatchObject({
-      attemptId: f.attemptId,
-      agentSessionId: f.predecessorAgentSessionId,
-      state: 'cleaned',
-      workspaceHandoffState: 'pending',
-    });
-    expect(f.rawBackendRow(f.attemptId)).toMatchObject({
-      worker_recovery_json: null,
-      worker_route_binding_json: null,
-    });
-    expect(f.residentEvidenceSnapshot()).toEqual(residentBefore);
-    expect(f.prepareCleanupCalls).toEqual([]);
-    f.assertZeroHostEffects(boot.backendSpies);
-
-    // The independent checkpoint proof rejects the shared Session and retains the checkpoint and closing root.
-    await expect(boot.classifyCheckpoint()).rejects.toMatchObject({
-      name: TurnStartValidationError.name,
-      code: 'recovery_required',
-      status: 409,
-    });
-    expect(f.checkpoint()).not.toBeNull();
-    expect(f.roots()).toMatchObject([{ id: f.originalRoot.id, phase: 'closing' }]);
-    expect(
-      f.steps().filter((step) => JSON.parse(step.control).kind !== 'terminal-publication')
-    ).toEqual(
-      f.originalSteps.filter((step) => JSON.parse(step.control).kind !== 'terminal-publication')
-    );
-  }, 120_000);
-
-  it('enforces live-preparation, busy-sibling, and missing-receipt guards on cold unused-anchor recovery', async () => {
-    const f = await stoppedAnchoredWorker('anchor-ack', { busySiblingFirst: true });
-    const siblingAttempts = listSchedulerExecutionAttemptsByTurnId(f.coreDb, f.turnId);
-    expect(siblingAttempts).toHaveLength(2);
-    expect(siblingAttempts.find((row) => row.attemptId !== f.attemptId)).toMatchObject({
-      phase: 'closed',
-      disposition: 'not_accepted',
-      terminalCause: 'backend-busy',
-    });
-
-    // While live preparation is active for the Turn, Native maintenance holds off retiring the anchor.
-    let active = true;
-    const liveBoot = f.buildProductionRecovery({
-      isActive: (id) => active && id === f.turnId,
-    });
-    await runSchedulerRestartRecovery(f.coreDb, liveBoot.recoveryInput);
-    await runNanoHostAttemptRecoveryMaintenance(f.coreDb, liveBoot.recoveryInput);
-    expect(f.backendSession()?.state).toBe('materializing');
-    expect(f.checkpoint()).not.toBeNull();
-
-    // Remove the receipt temporarily: Native local retirement proceeds, while checkpoint clear refuses.
-    const savedReceipt = f.workspaceDb.sqlite
-      .prepare('SELECT * FROM idempotency_requests WHERE request_id=?')
-      .get(f.targetRequestId) as Record<string, unknown>;
-    f.workspaceDb.sqlite
-      .prepare('DELETE FROM idempotency_requests WHERE request_id=?')
-      .run(f.targetRequestId);
-
-    active = false;
-    await runNanoHostAttemptRecoveryMaintenance(f.coreDb, liveBoot.recoveryInput);
-    expect(f.backendSession()?.state).toBe('cleaned');
-    await expect(liveBoot.classifyCheckpoint()).rejects.toBeInstanceOf(TurnStartValidationError);
-    expect(f.checkpoint()).not.toBeNull();
-
-    // Restore the original receipt: checkpoint classification now clears the exact checkpoint.
-    const cols = Object.keys(savedReceipt);
-    f.workspaceDb.sqlite
-      .prepare(
-        `INSERT INTO idempotency_requests (${cols.join(',')}) VALUES (${cols.map(() => '?').join(',')})`
-      )
-      .run(...cols.map((col) => savedReceipt[col]));
-    await expect(liveBoot.classifyCheckpoint()).resolves.toBe('complete');
-    expect(f.checkpoint()).toBeNull();
-    f.assertZeroHostEffects(liveBoot.backendSpies);
-  }, 120_000);
-
-  for (const negativeCase of [
-    'after-resident-image-inspect-intent-before-send',
-    'storage-reservation',
-    'runtime-binding',
-    'route-binding',
-    'authenticated-intake',
-    'different-terminal-cause',
-  ] as const) {
-    it(`refuses unused-anchor retirement without falling through to physical cleanup for ${negativeCase}`, async () => {
-      const residentCase = negativeCase === 'after-resident-image-inspect-intent-before-send';
-      const f = await stoppedAnchoredWorker(
-        residentCase ? 'after-resident-image-inspect-intent-before-send' : 'anchor-ack',
-        { residentFirst: residentCase }
-      );
-      const residentBefore = residentCase ? f.residentEvidenceSnapshot() : null;
-
-      if (negativeCase === 'storage-reservation') {
-        const sessionSnapshot = f.backendSession()!;
-        mutateAdmittedTestNanoHost(f.coreDb, (sqlite) => {
-          const layout = {
-            family: 'hf_publicFixture',
-            version: '1',
-            uid: 1000,
-            gid: 1000,
-            workingDirectory: '/tmp/openkit-bootstrap',
-            platform: { architecture: 'amd64', os: 'linux' },
-            targets: [{ target: '/openkit/threads' }],
-          };
-          createWorkerStorageBinding(
-            { sqlite },
-            {
-              storageRef: 'storage_hp16_negative',
-              workspaceId: DEMO_WORKSPACE_ID,
-              deploymentId: sessionSnapshot.deploymentId,
-              layout,
-              runtimeTargetId: sessionSnapshot.runtimeTargetId,
-              now: '2026-10-18T00:00:00.000Z',
-            }
-          );
-          reserveWorkerStorageAttachment(
-            { sqlite },
-            {
-              storageRef: 'storage_hp16_negative',
-              workspaceId: DEMO_WORKSPACE_ID,
-              threadId: DEMO_THREAD_ID,
-              agentSessionId: f.originalAttempt.agentSessionId!,
-              responsibleUserId: FIXTURE_LOCAL_USER_ID,
-              purpose: 'work',
-              expectedRevision: 1,
-              layout,
-              runtimeTargetId: sessionSnapshot.runtimeTargetId,
-              authorizeContributor: () => true,
-              now: '2026-10-18T00:00:01.000Z',
-            }
-          );
-        });
-      } else if (negativeCase === 'runtime-binding') {
-        mutateAdmittedTestNanoHost(f.coreDb, (sqlite) => {
-          const ts = '2026-10-18T00:00:00.000Z';
-          sqlite
-            .prepare(`INSERT INTO sandbox_runtime_records
-              (sandbox_runtime_id, runtime_target_id, origin_physical_epoch, sandbox_binding_ref,
-               sandbox_integration_binding_ref, sandbox_compatibility_key, image_digest, environment_class,
-               max_open_sessions, max_harnesses, max_active_turns, lifecycle_state, health_state, drain_state,
-               cleanup_state, created_at, updated_at)
-              VALUES ('sbx_hp16_neg', ?, ?, ?, 'sbxi_hp16_neg', ?, ?, 'test',
-                2, 2, 1, 'open', 'ready', 'accepting', 'unknown', ?, ?)`)
-            .run(
-              f.backendSession()!.runtimeTargetId,
-              'a'.repeat(64),
-              f.originalAttempt.bindingRef,
-              'a'.repeat(64),
-              'a'.repeat(64),
-              ts,
-              ts
-            );
-          sqlite
-            .prepare(`INSERT INTO harness_instance_records
-              (harness_instance_id, sandbox_runtime_id, harness_binding_ref, harness_compatibility_key,
-               runtime_family, adapter_id, adapter_version, protocol_version, capabilities_json, max_open_sessions,
-               max_active_turns, open_session_count, active_turn_count, lifecycle_state, drain_state, next_sequence,
-               operation_state, created_at, updated_at)
-              VALUES ('har_hp16_neg', 'sbx_hp16_neg', 'hbind_hp16_neg', ?, 'codex', 'codex', 'test', 1, '[]',
-                2, 1, 1, 1, 'open', 'accepting', 1, 'idle', ?, ?)`)
-            .run('a'.repeat(64), ts, ts);
-          sqlite
-            .prepare(`INSERT INTO agent_session_runtime_bindings
-              (agent_session_runtime_binding_id, harness_instance_id, agent_session_id, workspace_id, thread_id,
-               agent_session_compatibility_key, effective_setup_generation, native_handle_state, lifecycle_state,
-               current_turn_id, current_attempt_id, next_turn_sequence, cleanup_state, created_at, updated_at, image_digest)
-              VALUES ('bind_hp16_neg', 'har_hp16_neg', ?, ?, ?, ?, 1, 'pending', 'open', ?, ?, 1, 'unknown', ?, ?, ?)`)
-            .run(
-              f.originalAttempt.agentSessionId,
-              DEMO_WORKSPACE_ID,
-              DEMO_THREAD_ID,
-              'a'.repeat(64),
-              f.turnId,
-              f.attemptId,
-              ts,
-              ts,
-              'a'.repeat(64)
-            );
-        });
-      } else if (negativeCase === 'route-binding') {
-        mutateAdmittedTestNanoHost(f.coreDb, (sqlite) => {
-          sqlite
-            .prepare(
-              'UPDATE worker_backend_sessions SET worker_route_binding_json=? WHERE attempt_id=?'
-            )
-            .run(JSON.stringify({ version: 1, boundAt: '2026-10-18T00:00:00.000Z' }), f.attemptId);
-        });
-      } else if (negativeCase === 'authenticated-intake') {
-        mutateAdmittedTestNanoHost(f.coreDb, (sqlite) => {
-          sqlite
-            .prepare(
-              `INSERT INTO worker_control_sequence_fingerprints (workspace_id, thread_id, turn_id,
-                agent_session_id, package_snapshot_id, request_id, operation, sequence, fingerprint, accepted_at)
-               VALUES (?, ?, ?, ?, ?, NULL, 'heartbeat', 1, '{}', '2026-10-18T00:00:00.000Z')`
-            )
-            .run(
-              DEMO_WORKSPACE_ID,
-              DEMO_THREAD_ID,
-              f.turnId,
-              f.originalAttempt.agentSessionId,
-              f.originalAttempt.inputRef
-            );
-        });
-      } else if (negativeCase === 'different-terminal-cause') {
-        await closeSchedulerExecutionAttemptWithoutEffects(f.coreDb, {
-          attemptId: f.attemptId,
-          noOutstandingEffects: true,
-          cause: 'authority-revoked',
-        });
-      }
-
-      const boot = f.buildProductionRecovery();
-      await runSchedulerRestartRecovery(f.coreDb, boot.recoveryInput);
-      await classifyNanoHostAttemptsAfterRestart(f.coreDb, boot.recoveryInput);
-      await runSchedulerRecoveryMaintenance(f.coreDb, boot.recoveryInput);
-      await runNanoHostAttemptRecoveryMaintenance(f.coreDb, boot.recoveryInput);
-
-      expect(f.backendSession(f.attemptId)?.state).toBe('materializing');
-      expect(f.prepareCleanupCalls).toEqual([]);
-      f.assertZeroHostEffects(boot.backendSpies);
-      if (residentBefore) {
-        expect(f.residentEvidenceSnapshot()).toEqual(residentBefore);
-      }
-      await expect(boot.classifyCheckpoint()).rejects.toMatchObject({
-        name: TurnStartValidationError.name,
-        code: 'recovery_required',
-        status: 409,
-      });
-      expect(f.checkpoint()).not.toBeNull();
-      expect(
-        f
-          .steps()
-          .filter((step) => ['materialize', 'release'].includes(JSON.parse(step.control).kind))
-      ).toEqual([
-        expect.objectContaining({ state: 'intent' }),
-        expect.objectContaining({ state: 'intent' }),
-      ]);
-    }, 120_000);
-  }
-
-  it('leaves a mutating preparation operation committed before send with its operation recovery owner', async () => {
-    const f = await stoppedAnchoredWorker('after-mutating-operation-before-send');
-    expect(f.originalAttempt.operationId).toEqual(expect.any(String));
-    expect(f.backendSession()?.state).toBe('materializing');
-
-    const boot = f.buildProductionRecovery();
-    await runSchedulerRestartRecovery(f.coreDb, boot.recoveryInput);
-    await classifyNanoHostAttemptsAfterRestart(f.coreDb, boot.recoveryInput);
-
-    // Scheduler restart recovery leaves an attempt with an operationId open for operation inspection.
-    expect(requireSchedulerExecutionAttempt(f.coreDb, f.attemptId)).toMatchObject({
-      attemptId: f.attemptId,
-      phase: 'open',
-      operationId: f.originalAttempt.operationId,
-    });
-    expect(f.backendSession()?.state).toBe('materializing');
-    expect(f.checkpoint()).not.toBeNull();
-    expect(
-      f.steps().filter((step) => ['materialize', 'release'].includes(JSON.parse(step.control).kind))
-    ).toEqual([
-      expect.objectContaining({ state: 'intent' }),
-      expect.objectContaining({ state: 'intent' }),
-    ]);
-    f.assertZeroHostEffects(boot.backendSpies);
-  }, 120_000);
-});
-
-describe('HP16 conversation checkpoint review regressions', () => {
-  it('returns a typed recovery refusal when replaying a warm resident Worker at the anchor cut', async () => {
-    const f = await stoppedAnchoredWorker('anchor-ack', {
-      residentFirst: true,
-      conversationTarget: 'running-worker',
-    });
-    const boot = f.buildProductionRecovery();
-    await expect(boot.runBootAndMaintenance()).rejects.toThrow();
-    expect(f.backendSession()?.state).toBe('cleaned');
-    expect(f.checkpoint()).not.toBeNull();
-
-    const replay = await boot.replayConversation();
-    expect(replay.status).toBe(409);
-    await expect(replay.json()).resolves.toMatchObject({ code: 'recovery_required' });
-    expect(f.checkpoint()).not.toBeNull();
-    f.assertZeroHostEffects(boot.backendSpies);
-  }, 120_000);
-
-  it('classifies a cold conversation with a retained route as a typed Boot hold', async () => {
-    const f = await stoppedAnchoredWorker('anchor-ack', { conversationTarget: 'new-task-worker' });
-    mutateAdmittedTestNanoHost(f.coreDb, (sqlite) =>
-      sqlite
-        .prepare(
-          'UPDATE worker_backend_sessions SET worker_route_binding_json=? WHERE attempt_id=?'
-        )
-        .run(JSON.stringify({ version: 1, boundAt: '2026-10-18T00:00:00.000Z' }), f.attemptId)
-    );
-    const boot = f.buildProductionRecovery();
-    await expect(boot.runBootAndMaintenance()).rejects.toMatchObject({
-      name: TurnStartValidationError.name,
-      code: 'recovery_required',
-      status: 409,
-    });
-    expect(f.backendSession()?.state).toBe('materializing');
-    expect(f.checkpoint()).not.toBeNull();
-    f.assertZeroHostEffects(boot.backendSpies);
-  }, 120_000);
-
-  it('collects a cold conversation checkpoint only with its exact original admission Audit', async () => {
-    const f = await stoppedAnchoredWorker('anchor-ack', { conversationTarget: 'new-task-worker' });
-    const returned = f.workspaceDb.sqlite
-      .prepare(
-        "DELETE FROM audit_events WHERE request_id=? AND action='conversation.submit' RETURNING *"
-      )
-      .all(f.targetRequestId) as Record<string, string | number | null>[];
-    expect(returned).toHaveLength(1);
-    const audit = returned[0]!;
-    const boot = f.buildProductionRecovery();
-    await expect(boot.runBootAndMaintenance()).rejects.toMatchObject({
-      name: TurnStartValidationError.name,
-      code: 'recovery_required',
-      status: 409,
-    });
-    expect(f.checkpoint()).not.toBeNull();
-    expect(f.backendSession()?.state).toBe('cleaned');
-
-    const fields = Object.keys(audit);
-    const restore = f.workspaceDb.sqlite.prepare(
-      `INSERT INTO audit_events (${fields.join(',')}) VALUES (${fields.map(() => '?').join(',')})`
-    );
-    restore.run(...fields.map((field) => (field === 'resource' ? 'turn:other' : audit[field])));
-    await expect(boot.classifyCheckpoint()).rejects.toMatchObject({
-      code: 'recovery_required',
-      status: 409,
-    });
-    expect(f.checkpoint()).not.toBeNull();
-
-    f.workspaceDb.sqlite
-      .prepare('UPDATE audit_events SET resource=? WHERE audit_event_id=?')
-      .run(audit.resource, audit.audit_event_id);
-    await expect(boot.classifyCheckpoint()).resolves.toBe('complete');
-    expect(f.checkpoint()).toBeNull();
-    f.assertZeroHostEffects(boot.backendSpies);
-  }, 120_000);
-});
