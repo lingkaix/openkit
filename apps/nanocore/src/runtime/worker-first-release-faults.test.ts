@@ -2937,16 +2937,19 @@ it('deduplicates racing bound refusals and fences a compatible poll already in c
       f.post(releaseRefusalPoll, mismatchedBuild),
     ]);
     for (const refused of refusals) {
-      expect(refused.status).toBe(409);
-      expect(JSON.parse(refused.body)).toMatchObject({ code: 'worker_release_incompatible' });
+      expect(refused.status).toBe(503);
+      expect(refused.body).toContain('NanoHost Sandbox release refusal is unavailable.');
     }
-    expect((await f.post(releaseRefusalPoll, mismatchedBuild)).status).toBe(409);
-    expect(reopenReleaseRefusal(f.coreDb)).toHaveLength(1);
+    const repeated = await f.post(releaseRefusalPoll, mismatchedBuild);
+    expect(repeated.status).toBe(503);
+    expect(repeated.body).toContain('NanoHost Sandbox release refusal is unavailable.');
+    expect(reopenReleaseRefusal(f.coreDb)).toEqual([]);
+    expect(f.effects.filter(({ kind }) => kind === 'sandbox.delete')).toEqual([]);
     release.resolve();
     const crossed = await compatible;
-    expect(crossed.status).toBe(204);
-    expect(crossed.body).toBe('');
-    expect(await f.poll()).toEqual({ status: 204, body: '' });
+    expect(crossed.status).toBe(200);
+    expect(JSON.parse(crossed.body)).toMatchObject({ operation: 'session.open' });
+    expect(reopenReleaseRefusal(f.coreDb)).toEqual([]);
   } finally {
     release.resolve();
     await compatible?.catch(() => undefined);
@@ -3009,7 +3012,7 @@ it('emits no launch bytes when the original Turn closes at final carriage', asyn
   }
 });
 
-it('reopens the bound release refusal only after its full Core commit if the 409 reply is lost', async () => {
+it('repeats the bound release refusal before effect when the lost 409 commit cannot occur', async () => {
   const f = await faultFixture({ orderReleaseRefusalRecycle: true });
   try {
     await f.waitQueued('session.open');
@@ -3036,23 +3039,26 @@ it('reopens the bound release refusal only after its full Core commit if the 409
       f.coreDb.sqlite.exec('DROP TRIGGER test_refusal_precommit');
     }
 
-    f.loseNextPoll(false, false, 409);
-    expect(await f.post(releaseRefusalPoll, mismatchedBuild)).toEqual({
-      status: undefined,
-      body: '',
-    });
-    expect(reopenReleaseRefusal(f.coreDb)).toEqual([
-      { binding, state: 'intent', phase: 'open', drain: 'draining' },
-    ]);
+    const repeated = await f.post(releaseRefusalPoll, mismatchedBuild);
+    expect(repeated.status).toBe(503);
+    expect(repeated.body).toContain('NanoHost Sandbox release refusal is unavailable.');
+    expect(reopenReleaseRefusal(f.coreDb)).toEqual([]);
+    expect(
+      onNative(f.coreDb, ({ sqlite }) =>
+        sqlite
+          .prepare(`SELECT drain_state FROM sandbox_runtime_records
+        WHERE sandbox_binding_ref = ?`)
+          .get(binding)
+      )
+    ).toEqual({ drain_state: 'accepting' });
     expect(f.dispatchedCommands).toEqual([]);
-    expect((await f.post(releaseRefusalPoll, mismatchedBuild)).status).toBe(409);
-    expect(reopenReleaseRefusal(f.coreDb)).toHaveLength(1);
+    expect(f.effects.filter(({ kind }) => kind === 'sandbox.delete')).toEqual([]);
   } finally {
     await closeReleaseRefusalFixture(f);
   }
 });
 
-it('fences cached redelivery after a Core-only release refusal and preserves its first send', async () => {
+it('preserves cached redelivery of the first send when release refusal is refused before effect', async () => {
   const f = await faultFixture({ orderReleaseRefusalRecycle: true });
   const entered = Promise.withResolvers<void>();
   const release = Promise.withResolvers<void>();
@@ -3086,13 +3092,17 @@ it('fences cached redelivery after a Core-only release refusal and preserves its
       throw new Error('Stopped after Core and before Native drain.');
     });
     try {
-      expect((await f.post(releaseRefusalPoll, mismatchedBuild)).status).toBe(503);
-      expect(reopenReleaseRefusal(f.coreDb)).toEqual([
-        { binding: expect.any(String), state: 'intent', phase: 'open', drain: 'accepting' },
-      ]);
+      const refused = await f.post(releaseRefusalPoll, mismatchedBuild);
+      expect(refused.status).toBe(503);
+      expect(refused.body).toContain('NanoHost Sandbox release refusal is unavailable.');
+      expect(reopenReleaseRefusal(f.coreDb)).toEqual([]);
+      expect(f.effects.filter(({ kind }) => kind === 'sandbox.delete')).toEqual([]);
       release.resolve();
-      expect(await redelivery).toEqual({ status: 204, body: '' });
+      const crossed = await redelivery;
+      expect(crossed.status).toBe(200);
+      expect(JSON.parse(crossed.body)).toMatchObject({ operation: 'session.open' });
       expect(f.dispatchedCommands).toHaveLength(1);
+      expect(reopenReleaseRefusal(f.coreDb)).toEqual([]);
     } finally {
       cut.mockRestore();
     }
@@ -3125,8 +3135,6 @@ function cutRefusalRequest(
   return spy;
 }
 
-const coreRefusalPost = (request: RefusalTestRequest) =>
-  request.operation === 'core-journal' && request.input?.kind === 'sandbox-release-refusal';
 const nativeRefusalPost = (request: RefusalTestRequest) =>
   request.operation === 'nanohost-owner' &&
   request.mutation?.kind === 'sandbox-release-refusal-drain';
@@ -3217,27 +3225,58 @@ async function bootRefusalFixture() {
   return { coreDb, owner, integration, record, reopen, createRuntime };
 }
 
-it('resumes a Core-only release refusal on admitted Boot without another poll', async () => {
+/** Seeds the kept existing-order shape. `releaseRefusal.record` no longer writes one. */
+function seedReleaseRefusalIntent(
+  f: { coreDb: CoreDb },
+  bindingRef = 'sandbox-binding-original',
+  targetId = 'refusal-boot-host',
+  runtimeId = 'sandbox-original'
+) {
+  const executionId = sandboxReleaseRefusalExecutionId(targetId, PHYSICAL_EPOCH, bindingRef);
+  const requestId = executionId.slice('sandbox-release-refusal:'.length);
+  const intent = localCoreJournalIntent({
+    definitionVersion: CORE_SANDBOX_RELEASE_REFUSAL_DEFINITION,
+    executionId,
+    stepId: 'fence',
+    workId: bindingRef,
+    fingerprint: requestId,
+    kind: 'fence',
+    actorId: 'nanohost-release-refusal',
+    inputRefs: [],
+    authorityRefs: [runtimeId],
+    carriage: {
+      operation: 'sandbox.release-refusal',
+      requestId,
+      sequence: null,
+      bindingRef,
+    },
+    timestamp: NOW,
+  });
+  f.coreDb.sqlite.transaction(() => {
+    writeExecutionJournalIntent(f.coreDb, {
+      ...intent,
+      control: {
+        ...intent.control,
+        target: { backendKind: 'openshell', targetId, allocationRef: bindingRef },
+        physicalFenceRefs: [PHYSICAL_EPOCH],
+      },
+    });
+  })();
+}
+
+it('resumes an existing Core release refusal on admitted Boot without another poll', async () => {
   const f = await bootRefusalFixture();
   const before = releaseRefusalNativeState(f);
-  const cut = cutRefusalRequest(coreRefusalPost, async (post) => {
-    await post();
-    throw new Error('Core refusal committed but its reply was lost.');
-  });
-  try {
-    await expect(f.record()).rejects.toThrow('reply was lost');
-    expect(reopenReleaseRefusal(f.coreDb)).toEqual([
-      { binding: 'sandbox-binding-original', state: 'intent', phase: 'open', drain: 'accepting' },
-    ]);
-    expect(releaseRefusalNativeState(f)).toEqual(before);
-    await expect(f.createRuntime('original', 'successor')).rejects.toThrow(
-      'not admitting a new Harness'
-    );
-    await expect(f.createRuntime('sibling', 'healthy')).resolves.toBeUndefined();
-    expect(releaseRefusalNativeState(f)).toEqual(before);
-  } finally {
-    cut.mockRestore();
-  }
+  seedReleaseRefusalIntent(f);
+  expect(reopenReleaseRefusal(f.coreDb)).toEqual([
+    { binding: 'sandbox-binding-original', state: 'intent', phase: 'open', drain: 'accepting' },
+  ]);
+  expect(releaseRefusalNativeState(f)).toEqual(before);
+  await expect(f.createRuntime('original', 'successor')).rejects.toThrow(
+    'not admitting a new Harness'
+  );
+  await expect(f.createRuntime('sibling', 'healthy')).resolves.toBeUndefined();
+  expect(releaseRefusalNativeState(f)).toEqual(before);
   const owner = await f.reopen();
   expect(await owner.releaseRefusal.reconcile()).toHaveLength(1);
   expect(reopenReleaseRefusal(f.coreDb)).toEqual([
@@ -3256,7 +3295,9 @@ it.each([false, true])(
       await f.waitQueued('session.open');
       const restore = refuseNativeDrain(f);
       try {
-        expect((await f.post(releaseRefusalPoll, mismatchedBuild)).status).toBe(503);
+        const first = await f.post(releaseRefusalPoll, mismatchedBuild);
+        expect(first.status).toBe(503);
+        expect(first.body).toContain('NanoHost Sandbox release refusal is unavailable.');
         if (parentDrained) {
           mutateAdmittedTestNanoHost(f.coreDb, (sqlite) =>
             sqlite
@@ -3266,69 +3307,42 @@ it.each([false, true])(
               .run(f.integration())
           );
         }
-        expect((await f.post(releaseRefusalPoll, mismatchedBuild)).status).toBe(503);
+        const repeated = await f.post(releaseRefusalPoll, mismatchedBuild);
+        expect(repeated.status).toBe(503);
+        expect(repeated.body).toContain('NanoHost Sandbox release refusal is unavailable.');
         expect(await f.nativeOwner.releaseRefusal.reconcile()).toEqual([]);
-        expect(reopenReleaseRefusal(f.coreDb)).toEqual([
+        expect(reopenReleaseRefusal(f.coreDb)).toEqual([]);
+        expect(releaseRefusalNativeState(f)).toEqual([
           {
-            binding: expect.any(String),
-            state: 'intent',
-            phase: 'open',
             drain: parentDrained ? 'draining' : 'accepting',
+            harnessDrain: 'accepting',
+            harnessLife: 'open',
           },
         ]);
-        expect(
-          releaseRefusalNativeState(f).every(
-            (row) => (row as { harnessDrain: string }).harnessDrain === 'accepting'
-          )
-        ).toBe(true);
-        expect(
-          await f.nativeOwner.harnessTurnLifecycle.dispatch({
-            sandboxIntegrationBindingRef: f.integration(),
-          })
-        ).toBeNull();
-        expect(await f.poll()).toEqual({ status: 204, body: '' });
-        if (!parentDrained) {
-          const { harnessInstanceId, workspaceId } = onNative(
-            f.coreDb,
-            ({ sqlite }) =>
-              sqlite
-                .prepare(`SELECT h.harness_instance_id AS harnessInstanceId, b.workspace_id AS workspaceId
-              FROM harness_instance_records h JOIN agent_session_runtime_bindings b USING (harness_instance_id)
-              JOIN sandbox_runtime_records s USING (sandbox_runtime_id)
-              WHERE s.sandbox_integration_binding_ref=?`)
-                .get(f.integration()) as {
-                harnessInstanceId: string;
-                workspaceId: string;
-              }
+        if (parentDrained) {
+          const blocked = await f.poll();
+          expect(blocked.status).toBe(409);
+          expect(blocked.body).toContain(
+            'NanoHost dispatched execution no longer has current resident admission.'
           );
-          const nextSession = testEntityId('as', 'release-refusal-next-session');
-          await expect(
-            f.nativeOwner.harnessLifecycle({
-              kind: 'session-binding.open',
-              harnessInstanceId,
-              workspaceId,
-              threadId: testEntityId('th', 'release-refusal-next-thread'),
-              agentSessionId: nextSession,
-              agentSessionRuntimeBindingId: 'release-refusal-next-binding',
-              agentSessionCompatibilityKey: DIGEST,
-              effectiveSetupGeneration: 1,
-              timestamp: new Date().toISOString(),
-            })
-          ).rejects.toThrow('not accepting new work');
-          expect(
-            onNative(f.coreDb, ({ sqlite }) =>
-              sqlite
-                .prepare('SELECT 1 FROM agent_session_runtime_bindings WHERE agent_session_id=?')
-                .get(nextSession)
-            )
-          ).toBeUndefined();
+          expect(f.dispatchedCommands).toEqual([]);
+        } else {
+          expect((await f.dispatch('session.open')).operation).toBe('session.open');
         }
+        expect(f.effects.filter(({ kind }) => kind === 'sandbox.delete')).toEqual([]);
       } finally {
         restore();
       }
-      expect((await f.post(releaseRefusalPoll, mismatchedBuild)).status).toBe(409);
+      const restored = await f.post(releaseRefusalPoll, mismatchedBuild);
+      expect(restored.status).toBe(503);
+      expect(restored.body).toContain('NanoHost Sandbox release refusal is unavailable.');
+      expect(reopenReleaseRefusal(f.coreDb)).toEqual([]);
       expect(releaseRefusalNativeState(f)).toEqual([
-        { drain: 'draining', harnessDrain: 'draining', harnessLife: 'failed' },
+        {
+          drain: parentDrained ? 'draining' : 'accepting',
+          harnessDrain: 'accepting',
+          harnessLife: 'open',
+        },
       ]);
       expect(f.effects.filter(({ kind }) => kind === 'sandbox.delete')).toEqual([]);
     } finally {
@@ -3336,30 +3350,6 @@ it.each([false, true])(
     }
   }
 );
-
-it('rejoins the same release refusal after the Native drain ACK is lost', async () => {
-  const f = await faultFixture({ orderReleaseRefusalRecycle: true });
-  try {
-    await f.waitQueued('session.open');
-    const cut = cutRefusalRequest(nativeRefusalPost, async (post) => {
-      await post();
-      throw new Error('Native refusal drain committed but its reply was lost.');
-    });
-    try {
-      expect((await f.post(releaseRefusalPoll, mismatchedBuild)).status).toBe(503);
-      expect(reopenReleaseRefusal(f.coreDb)).toEqual([
-        { binding: expect.any(String), state: 'intent', phase: 'open', drain: 'draining' },
-      ]);
-    } finally {
-      cut.mockRestore();
-    }
-    expect((await f.post(releaseRefusalPoll, mismatchedBuild)).status).toBe(409);
-    expect(reopenReleaseRefusal(f.coreDb)).toHaveLength(1);
-    expect(f.effects.filter(({ kind }) => kind === 'sandbox.delete')).toEqual([]);
-  } finally {
-    await closeReleaseRefusalFixture(f);
-  }
-});
 
 it('lets an ordinary drain dispatch without assigning it a release refusal', async () => {
   const f = await faultFixture({ orderReleaseRefusalRecycle: true });
@@ -3383,34 +3373,24 @@ it('lets an ordinary drain dispatch without assigning it a release refusal', asy
   }
 });
 
-it('holds compatible carriage while an original Core refusal post is unresolved', async () => {
+it('does not hold compatible carriage when the release refusal is refused before effect', async () => {
   const f = await faultFixture({ orderReleaseRefusalRecycle: true });
-  const begun = Promise.withResolvers<void>();
-  const resume = Promise.withResolvers<void>();
-  const abort = new AbortController();
-  let pending: ReturnType<typeof f.post> | undefined;
-  const cut = cutRefusalRequest(coreRefusalPost, async (post) => {
-    begun.resolve();
-    await resume.promise;
-    return post();
-  });
   try {
     await f.waitQueued('session.open');
-    pending = f.post(releaseRefusalPoll, mismatchedBuild, abort.signal);
-    await begun.promise;
-    abort.abort(new Error('Caller stopped waiting for its original refusal'));
-    await expect(pending).rejects.toThrow('Caller stopped waiting');
+    const refused = await f.post(releaseRefusalPoll, mismatchedBuild);
+    expect(refused.status).toBe(503);
+    expect(refused.body).toContain('NanoHost Sandbox release refusal is unavailable.');
     expect(reopenReleaseRefusal(f.coreDb)).toEqual([]);
-    expect(await f.poll()).toEqual({ status: 204, body: '' });
-    expect(f.dispatchedCommands).toEqual([]);
-    resume.resolve();
-    cut.mockRestore();
-    expect((await f.post(releaseRefusalPoll, mismatchedBuild)).status).toBe(409);
-    expect(reopenReleaseRefusal(f.coreDb)).toHaveLength(1);
+    const delivered = await f.poll();
+    expect(delivered.status).toBe(200);
+    expect(JSON.parse(delivered.body)).toMatchObject({ operation: 'session.open' });
+    expect(f.dispatchedCommands).toEqual([expect.objectContaining({ operation: 'session.open' })]);
+    const repeated = await f.post(releaseRefusalPoll, mismatchedBuild);
+    expect(repeated.status).toBe(503);
+    expect(repeated.body).toContain('NanoHost Sandbox release refusal is unavailable.');
+    expect(reopenReleaseRefusal(f.coreDb)).toEqual([]);
+    expect(f.effects.filter(({ kind }) => kind === 'sandbox.delete')).toEqual([]);
   } finally {
-    resume.resolve();
-    cut.mockRestore();
-    await pending?.catch(() => undefined);
     await closeReleaseRefusalFixture(f);
   }
 });
@@ -3483,9 +3463,10 @@ it('keeps a delayed predecessor refusal from draining a same-Epoch replacement',
           FROM sandbox_runtime_records WHERE sandbox_binding_ref=?`)
           .get(predecessor) as { runtimeId: string; targetId: string }
     );
-    expect((await f.post(releaseRefusalPoll, mismatchedBuild)).status).toBe(409);
-    const original = { binding: predecessor, state: 'intent', phase: 'open' };
-    expect(reopenReleaseRefusal(f.coreDb)).toEqual([{ ...original, drain: 'draining' }]);
+    const first = await f.post(releaseRefusalPoll, mismatchedBuild);
+    expect(first.status).toBe(503);
+    expect(first.body).toContain('NanoHost Sandbox release refusal is unavailable.');
+    expect(reopenReleaseRefusal(f.coreDb)).toEqual([]);
 
     const record = f.nativeOwner.releaseRefusal.record;
     const barrier = vi
@@ -3503,8 +3484,7 @@ it('keeps a delayed predecessor refusal from draining a same-Epoch replacement',
           throw new Error('The predecessor poll missed the Core decision barrier.');
         }),
       ]);
-      // Model proved retirement at its projection boundary. Both replacement writes run through
-      // the admitted Native writer, while the old poll is still waiting to post to Core.
+      // The delayed refusal is still inside record(), which throws before any Core post.
       await harnessRecords.removeNanoHostSandboxRuntimeByBinding(f.nativeOwner, predecessor);
       const successor = 'sandbox-binding-refusal-successor';
       await harnessRecords.createNanoHostHarnessRuntime(f.nativeOwner, {
@@ -3542,8 +3522,9 @@ it('keeps a delayed predecessor refusal from draining a same-Epoch replacement',
           sqlite.prepare('SELECT binding FROM test_successor_drains').pluck().all()
         ),
         deletes: f.effects.filter(({ kind }) => kind === 'sandbox.delete'),
-      }).toEqual({ orders: [original], successor: accepting, writes: [], deletes: [] });
+      }).toEqual({ orders: [], successor: accepting, writes: [], deletes: [] });
       expect(response.status).toBe(503);
+      expect(response.body).toContain('NanoHost Sandbox release refusal is unavailable.');
     } finally {
       barrier.mockRestore();
     }
@@ -3556,21 +3537,17 @@ it('keeps a delayed predecessor refusal from draining a same-Epoch replacement',
 
 it('does not drain from a conflicting release refusal step under the original root', async () => {
   const f = await bootRefusalFixture();
-  const cut = cutRefusalRequest(nativeRefusalPost, async () => {
-    throw new Error('Stopped before posting Native drain.');
-  });
-  try {
-    await expect(f.record()).rejects.toThrow('Stopped before posting Native drain');
-  } finally {
-    cut.mockRestore();
-  }
-  f.coreDb.sqlite.exec(`
-    DROP TRIGGER control_execution_steps_settle_once;
-    UPDATE control_execution_steps
-    SET invocation_json = json_replace(invocation_json, '$.carriage.operation', 'sandbox.other')
-    WHERE step_id='fence'
-      AND json_extract(invocation_json, '$.carriage.operation')='sandbox.release-refusal';
-  `);
+  seedReleaseRefusalIntent(f);
+  f.coreDb.sqlite.exec('DROP TRIGGER control_execution_steps_settle_once');
+  const changed = f.coreDb.sqlite
+    .prepare(
+      `UPDATE control_execution_steps
+       SET invocation_json = json_replace(invocation_json, '$.carriage.operation', 'sandbox.other')
+       WHERE step_id='fence'
+         AND json_extract(invocation_json, '$.carriage.operation')='sandbox.release-refusal'`
+    )
+    .run();
+  expect(changed.changes).toBe(1);
   const owner = await f.reopen();
   expect(await owner.releaseRefusal.reconcile()).toEqual([]);
   expect(releaseRefusalNativeState(f)).toEqual([
@@ -3605,35 +3582,39 @@ it.each(['refusal', 'submission'] as const)(
       const submitted = first === 'submission' ? await submit() : null;
       if (submitted) expect(submitted.deadline).not.toBeNull();
 
-      expect(await f.post(releaseRefusalPoll, mismatchedBuild)).toMatchObject({ status: 409 });
-      expect(reopenReleaseRefusal(f.coreDb)).toHaveLength(1);
+      const refused = await f.post(releaseRefusalPoll, mismatchedBuild);
+      expect(refused.status).toBe(503);
+      expect(refused.body).toContain('NanoHost Sandbox release refusal is unavailable.');
+      expect(reopenReleaseRefusal(f.coreDb)).toEqual([]);
       expect(f.dispatchedCommands).toEqual([]);
-      if (!submitted) await expect(submit()).rejects.toThrow(/authority was revoked/);
       const reopened = openCoreReadDb(f.coreDb.dataRoot);
       try {
         expect(requireSchedulerExecutionAttempt(reopened, attemptId)).toMatchObject(
           submitted
-            ? { phase: 'open', deadline: submitted.deadline, operationId: submitted.operationId }
+            ? {
+                phase: 'open',
+                deadline: submitted.deadline,
+                operationId: submitted.operationId,
+                terminalCause: null,
+              }
             : {
-                phase: 'closing',
+                phase: 'open',
                 deadline: null,
                 operationId: original.operationId,
-                terminalCause: 'sandbox-release-refusal',
+                terminalCause: null,
               }
         );
-        const order = reopened.sqlite
-          .prepare(
-            "SELECT id FROM control_executions WHERE definition_version = 'core-sandbox-release-refusal/v1'"
-          )
-          .get() as { id: string };
-        const owner = { kind: 'server' as const };
-        const invocation = await createExecutionStepJournalReader(reopened, owner).readInvocation({
-          execution: { owner, executionId: order.id },
-          stepId: 'fence',
-        });
-        expect(invocation.control.attemptId).toBe(submitted ? null : attemptId);
       } finally {
         reopened.sqlite.close();
+      }
+      if (!submitted) {
+        const after = await submit();
+        expect(after.deadline).not.toBeNull();
+        expect(requireSchedulerExecutionAttempt(f.coreDb, attemptId)).toMatchObject({
+          phase: 'open',
+          operationId: after.operationId,
+          terminalCause: null,
+        });
       }
     } finally {
       await closeReleaseRefusalFixture(f);
@@ -3691,7 +3672,9 @@ it.each(['refusal', 'first-final'] as const)(
       }
       const original = requireSchedulerExecutionAttempt(f.coreDb, attemptId);
       expect(f.dispatchedCommands).toHaveLength(delivered);
-      expect(await f.post(releaseRefusalPoll, mismatchedBuild)).toMatchObject({ status: 409 });
+      const refused = await f.post(releaseRefusalPoll, mismatchedBuild);
+      expect(refused.status).toBe(503);
+      expect(refused.body).toContain('NanoHost Sandbox release refusal is unavailable.');
       if (first === 'refusal') {
         // An unsubmitted attempt has no retained Worker token. Its exact lineage must
         // refuse at Core intake before any Native final or Core observation can exist.
@@ -3733,21 +3716,16 @@ it.each(['refusal', 'first-final'] as const)(
           expect(accepted).toMatchObject({ status: 'completed' });
           expect(intake).toBeDefined();
         }
-        const orderId = reopened.sqlite
-          .prepare(
-            "SELECT id FROM control_executions WHERE definition_version='core-sandbox-release-refusal/v1'"
-          )
-          .pluck()
-          .get() as string;
-        const owner = { kind: 'server' as const };
-        const order = await createExecutionStepJournalReader(reopened, owner).readInvocation({
-          execution: { owner, executionId: orderId },
-          stepId: 'fence',
-        });
-        expect(order.control.attemptId).toBe(first === 'refusal' ? attemptId : null);
+        expect(
+          reopened.sqlite
+            .prepare(
+              "SELECT COUNT(*) AS count FROM control_executions WHERE definition_version = 'core-sandbox-release-refusal/v1'"
+            )
+            .get()
+        ).toEqual({ count: 0 });
         expect(requireSchedulerExecutionAttempt(reopened, attemptId)).toMatchObject({
           deadline: original.deadline,
-          terminalCause: first === 'refusal' ? 'sandbox-release-refusal' : 'worker-final-status',
+          terminalCause: first === 'refusal' ? null : 'worker-final-status',
         });
         expect(f.effects.filter(({ kind }) => kind === 'sandbox.create')).toHaveLength(1);
         expect(f.dispatchedCommands).toHaveLength(delivered);
@@ -3755,9 +3733,14 @@ it.each(['refusal', 'first-final'] as const)(
         reopened.sqlite.close();
       }
     } finally {
-      await vi.advanceTimersByTimeAsync(100);
-      await closeReleaseRefusalFixture(f);
-      vi.useRealTimers();
+      if (first === 'first-final') {
+        vi.useRealTimers();
+        await f.close(true);
+      } else {
+        await vi.advanceTimersByTimeAsync(100);
+        await closeReleaseRefusalFixture(f);
+        vi.useRealTimers();
+      }
     }
   }
 );
