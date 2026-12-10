@@ -591,4 +591,38 @@ describe('D0-4: real offline capture and verification', () => {
     expect(existsSync(bundleRoot)).toBe(false);
     expect(existsSync(releaseIdentityPath)).toBe(false);
   }, 120_000);
+
+  it('Release Binding: untagged installed identity seals backup as source and its commit', async () => {
+    // legacy:docs/specs/20260704-workspace_backup_export_import.md, Release Binding.
+    const f = await stoppedRoot();
+    const sourceCommit = 'a'.repeat(40);
+    writeFileSync(f.releaseIdentityPath, JSON.stringify({ releaseTag: null, sourceCommit }));
+    const bundleRoot = join(f.parent, 'bundle');
+    const lines: string[] = [];
+    const report = await runCli(
+      [
+        'capture',
+        '--source-data-root',
+        f.dataRoot,
+        '--workspace-id',
+        workspaceId,
+        '--expected-source-deployment-id',
+        f.deploymentId,
+        '--bundle-root',
+        bundleRoot,
+        '--purpose',
+        'backup',
+      ],
+      (line) => lines.push(line),
+      { releaseIdentityPath: f.releaseIdentityPath }
+    );
+    expect(report).toMatchObject({ command: 'capture', disposition: 'sealed', workspaceId });
+    expect(lines).toHaveLength(1);
+    expect(JSON.parse(lines[0]!)).toEqual(report);
+    expect(
+      parseWorkspaceBackupManifest(
+        JSON.parse(readFileSync(join(bundleRoot, 'manifest.json'), 'utf8'))
+      ).release
+    ).toEqual({ version: 'source', buildId: sourceCommit });
+  }, 120_000);
 });
