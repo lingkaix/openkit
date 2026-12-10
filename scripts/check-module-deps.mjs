@@ -91,31 +91,10 @@ function parseArgs(argv) {
 
 /** Returns hard errors, or the identity keys and their counts. */
 export function analyzeModuleDeps(root, mapPath) {
-  let map;
-  try {
-    map = JSON.parse(readFileSync(mapPath, 'utf8'));
-  } catch (error) {
-    return { ok: false, errors: [`cannot read module map: ${error.message}`] };
-  }
-  const errors = validateMap(map);
-  if (errors.length > 0) return { ok: false, errors };
-
-  for (const path of map.bridgeFiles ?? []) {
-    if (!existsSync(join(root, path))) errors.push(`bridge file ${path} does not exist`);
-  }
-  if (errors.length > 0) return { ok: false, errors };
-  const excludes = map.perimeter.exclude.map((source) => new RegExp(source));
-  const files = [];
-  for (const base of map.perimeter.roots) walk(root, base, files);
-  const perimeter = files.filter((file) => !excludes.some((pattern) => pattern.test(file)));
-  const selectors = compileSelectors(map.modules);
-  const owners = new Map();
-  for (const file of perimeter) {
-    const found = ownerOf(file, selectors);
-    if (found.length === 0) errors.push(`unowned path ${file}`);
-    else if (found.length > 1) errors.push(`path ${file} has owners ${found.join(', ')}`);
-    else owners.set(file, found[0]);
-  }
+  const assigned = assignOwners(root, mapPath);
+  if (!assigned.ok) return assigned;
+  const { map, owners } = assigned;
+  const errors = [];
   const ports = new Map();
   for (const module of map.modules) {
     for (const port of module.ports) {
@@ -190,6 +169,36 @@ export function analyzeModuleDeps(root, mapPath) {
     COUNT_KEYS.map((key) => [key, Object.values(keys[key]).reduce((sum, value) => sum + value, 0)])
   );
   return { ok: true, errors: [], counts, keys, owners };
+}
+
+/** Reads and validates the map, then assigns each perimeter path to its one owner. */
+export function assignOwners(root, mapPath = join(root, MAP_REL)) {
+  let map;
+  try {
+    map = JSON.parse(readFileSync(mapPath, 'utf8'));
+  } catch (error) {
+    return { ok: false, errors: [`cannot read module map: ${error.message}`] };
+  }
+  const errors = validateMap(map);
+  if (errors.length > 0) return { ok: false, errors };
+  for (const path of map.bridgeFiles ?? []) {
+    if (!existsSync(join(root, path))) errors.push(`bridge file ${path} does not exist`);
+  }
+  if (errors.length > 0) return { ok: false, errors };
+  const excludes = map.perimeter.exclude.map((source) => new RegExp(source));
+  const files = [];
+  for (const base of map.perimeter.roots) walk(root, base, files);
+  const perimeter = files.filter((file) => !excludes.some((pattern) => pattern.test(file)));
+  const selectors = compileSelectors(map.modules);
+  const owners = new Map();
+  for (const file of perimeter) {
+    const found = ownerOf(file, selectors);
+    if (found.length === 0) errors.push(`unowned path ${file}`);
+    else if (found.length > 1) errors.push(`path ${file} has owners ${found.join(', ')}`);
+    else owners.set(file, found[0]);
+  }
+  if (errors.length > 0) return { ok: false, errors };
+  return { ok: true, errors: [], map, owners };
 }
 
 function validateMap(map) {

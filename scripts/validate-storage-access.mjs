@@ -4,12 +4,24 @@
  * runtime-generated member names, reassignment, native addons, shell commands or reflective calls.
  */
 import { createHash } from 'node:crypto';
-import { constants, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  constants,
+  existsSync,
+  readdirSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
 import { dirname, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import ts from 'typescript6';
+import { assignOwners } from './check-module-deps.mjs';
 
 const sqliteOwner = 'apps/nanocore/src/storage/control-store-worker.ts';
+/** Database handle factories (M3 K3): only Database-owned files may call them. */
+const handleFactory =
+  /^(?:open(?:Existing|Admitted|BootVerified)?(?:Core|User|Workspace)(?:Read)?Db(?:WithIntegrityCheck|AtRoot)?|openSupportedScopeReadOnlySqlite|openExistingAppDb|openAppDbReadOnly|openServerOwnerReadConnection|withExistingAppRead|withStoppedServerOwnerReadConnection|getCoreDb|tryOpenImmutableArchivedWorkspaceDb)$/;
 const byteOwner = 'packages/storage/src/local.ts';
 const excluded =
   /^(?:node_modules|dist|build|coverage|tests?|test-support|fixtures?|__tests__|__fixtures__|e2e)$/;
@@ -29,7 +41,7 @@ const moduleKind = (name) =>
 const literal = (node) => node && (ts.isStringLiteralLike(node) ? node.text : undefined);
 
 /** Counts normalized physical-access expressions in one production source. */
-export function storageAccessSites(path, text) {
+export function storageAccessSites(path, text, { databaseOwned = false } = {}) {
   const source = ts.createSourceFile(path, text, ts.ScriptTarget.Latest, true);
   if (source.parseDiagnostics.length) throw new Error(`Cannot parse storage access: ${path}`);
   const aliases = new Map();
@@ -136,14 +148,21 @@ export function storageAccessSites(path, text) {
     if (ts.isCallExpression(node) || ts.isNewExpression(node)) {
       const value = origin(node.expression);
       const operation = value?.startsWith('fs:') ? value.slice(3) : '';
+      const callee = ts.isIdentifier(node.expression)
+        ? node.expression.text
+        : ts.isPropertyAccessExpression(node.expression)
+          ? node.expression.name.text
+          : undefined;
       const kind =
-        value === 'sqlite' && path !== sqliteOwner
-          ? 'sqlite'
-          : path !== byteOwner &&
-              (writes.test(operation) ||
-                (/^open(?:Sync)?$/.test(operation) && writableOpen(node.arguments?.[1])))
-            ? `fs:${operation}`
-            : undefined;
+        ts.isCallExpression(node) && !databaseOwned && handleFactory.test(callee ?? '')
+          ? `handle:${callee}`
+          : value === 'sqlite' && path !== sqliteOwner
+            ? 'sqlite'
+            : path !== byteOwner &&
+                (writes.test(operation) ||
+                  (/^open(?:Sync)?$/.test(operation) && writableOpen(node.arguments?.[1])))
+              ? `fs:${operation}`
+              : undefined;
       if (kind) {
         const expression = printer.printNode(ts.EmitHint.Expression, node, source).trim();
         const hash = createHash('sha256').update(expression).digest('hex');
@@ -182,11 +201,13 @@ function productionFiles(root) {
 /** Includes new/untracked source files; physical ownership exemptions are per operation above. */
 export function scanStorageAccess(root) {
   const sites = {};
-  for (const path of productionFiles(root))
-    Object.assign(
-      sites,
-      storageAccessSites(relative(root, path).split('\\').join('/'), readFileSync(path, 'utf8'))
-    );
+  const assigned = existsSync(join(root, 'docs/core/module-map.json')) ? assignOwners(root) : null;
+  if (assigned && !assigned.ok) throw new Error(`Cannot read owner map: ${assigned.errors[0]}`);
+  for (const path of productionFiles(root)) {
+    const rel = relative(root, path).split('\\').join('/');
+    const databaseOwned = assigned?.owners.get(rel) === 'Database';
+    Object.assign(sites, storageAccessSites(rel, readFileSync(path, 'utf8'), { databaseOwned }));
+  }
   return Object.fromEntries(Object.entries(sites).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)));
 }
 

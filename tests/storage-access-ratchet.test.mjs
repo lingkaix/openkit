@@ -1006,3 +1006,55 @@ test('CLI refuses a baseline missing the worker-runtime domain', () => {
     assert.equal(readFileSync(join(root, domainBaselinePath), 'utf8'), before);
   });
 });
+
+test('handle-factory calls count outside Database only, not declarations or other names', () => {
+  const source = `
+    import { openCoreDb, getCoreDb } from './db.js';
+    export function openCoreDbLocal() { return 1; }
+    function openWorkspaceReadDb() { return 2; }
+    openCoreDb(root); storage.getCoreDb(); withExistingAppRead(root, read); openThing(root);
+  `;
+  assert.deepEqual(
+    Object.keys(storageAccessSites(path, source))
+      .map((key) => key.split('\t')[1])
+      .sort(),
+    ['handle:getCoreDb', 'handle:openCoreDb', 'handle:withExistingAppRead']
+  );
+  assert.deepEqual(storageAccessSites(path, source, { databaseOwned: true }), {});
+});
+
+test('the owner map exempts only Database-owned files from handle-factory sites', (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'storage-access-owner-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const write = (file, text) => {
+    mkdirSync(dirname(join(root, file)), { recursive: true });
+    writeFileSync(join(root, file), text);
+  };
+  write('apps/nanocore/src/db/open.ts', 'export function inner() { return openCoreDb(root); }\n');
+  write('apps/nanocore/src/feature/use.ts', 'export function use() { return openCoreDb(root); }\n');
+  mkdirSync(join(root, 'packages'));
+  write(
+    'docs/core/module-map.json',
+    JSON.stringify({
+      version: 2,
+      perimeter: { roots: ['apps/nanocore/src'], exclude: [] },
+      modules: [
+        {
+          id: 'Database',
+          pathGlobs: ['apps/nanocore/src/db/**'],
+          ports: [{ id: 'P01', path: 'apps/nanocore/src/db/open.ts', exports: ['inner'] }],
+        },
+        {
+          id: 'Feature',
+          pathGlobs: ['apps/nanocore/src/feature/**'],
+          ports: [{ id: 'P02', path: 'apps/nanocore/src/feature/use.ts', exports: ['use'] }],
+        },
+      ],
+      allowedDependencies: [],
+    })
+  );
+  assert.deepEqual(
+    Object.keys(scanStorageAccess(root)).map((key) => key.split('\t').slice(0, 2).join(' ')),
+    ['apps/nanocore/src/feature/use.ts handle:openCoreDb']
+  );
+});
