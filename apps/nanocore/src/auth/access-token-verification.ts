@@ -2,8 +2,8 @@ import { readRetainedV1 } from '@openkit/protocol';
 import type { RuntimeConfigManager } from '../config/runtime-config.js';
 import { SecurityTriggerStore } from '../security/trigger.js';
 import { getControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
+import { bindCoreDatabasePort } from '../storage/database-port-binding.js';
 import type { CoreDb } from '../storage/db.js';
-import { nativeProductScope } from '../storage/workspace-file-records.js';
 import {
   hashOpenKitAccessTokenSecret,
   isOpenKitAccessTokenSecret,
@@ -52,20 +52,8 @@ export async function verifyOpenKitAccessTokenRecord(
     ...(options.channel === undefined ? {} : { channel: options.channel }),
     ...(options.source === undefined ? {} : { source: options.source }),
   };
-  const scope = nativeProductScope(coreDb.dataRoot, { kind: 'server' });
-  const database = `core:${scope.path}`;
-  const client = getControlStoreWorkerClient();
-  await client.open({
-    database,
-    path: scope.path,
-    dataRoot: coreDb.dataRoot,
-    create: false,
-    initialize: 'core',
-    productOwner: scope.owner,
-    contentMount: scope.contentMount,
-  });
-  const result = await client.accessTokenVerification(
-    database,
+  const database = bindCoreDatabasePort(getControlStoreWorkerClient(), coreDb.dataRoot);
+  const result = await database.verifyAccessToken(
     input,
     !!retained?.runSubject && retained.status === 'active'
   );

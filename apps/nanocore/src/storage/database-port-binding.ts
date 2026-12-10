@@ -1,54 +1,26 @@
-import type { ControlLocalIdentity } from '../auth/local-identity-codecs.js';
-import {
-  getControlStoreWorkerClient,
-  shutdownControlStoreWorkerClient,
-} from './control-store-worker-client.js';
-import {
-  bindDatabasePort,
-  type DatabaseMutationRegistry,
-  type DatabasePort,
-  type DatabaseQueryRegistry,
-  type RegisteredDatabaseMutation,
-} from './database-port.js';
-import type { CoreDb } from './db.js';
-import type { ControlStandaloneAuditInput } from './standalone-audit-codecs.js';
+import type { getControlStoreWorkerClient } from './control-store-worker-client.js';
+import type { DatabasePort } from './database-port.js';
+import { nativeProductScope } from './workspace-file-records.js';
 
-export interface DefaultCoreDatabaseMutations extends DatabaseMutationRegistry {
-  readonly 'identity.localIdentity': RegisteredDatabaseMutation<
-    'core',
-    { readonly coreDb: CoreDb; readonly local: ControlLocalIdentity },
-    string
-  >;
-  readonly 'audit.standalone': RegisteredDatabaseMutation<
-    'core',
-    { readonly coreDb: CoreDb; readonly audit: ControlStandaloneAuditInput },
-    void
-  >;
-}
-
-/** Composition wiring binding `getControlStoreWorkerClient()` named operations to P03 `DatabasePort`. */
-export function createProductionDatabasePort<
-  TMutations extends DatabaseMutationRegistry = DefaultCoreDatabaseMutations,
-  TQueries extends DatabaseQueryRegistry = DatabaseQueryRegistry,
->(overrides?: {
-  readonly mutations?: TMutations;
-  readonly queries?: TQueries;
-}): DatabasePort<TMutations, TQueries> {
-  const client = getControlStoreWorkerClient();
-  const defaultMutations: DefaultCoreDatabaseMutations = {
-    'identity.localIdentity': {
-      fileFamily: 'core',
-      execute: (_file, input) => client.localIdentity(input.coreDb, input.local),
-    },
-    'audit.standalone': {
-      fileFamily: 'core',
-      execute: (_file, input) => client.standaloneAudit(input.coreDb, input.audit),
+/** Binds the named D2 command to the canonical Core file in this installation. */
+export function bindCoreDatabasePort(
+  client: Pick<ReturnType<typeof getControlStoreWorkerClient>, 'open' | 'accessTokenVerification'>,
+  dataRoot: string
+): DatabasePort {
+  return {
+    async verifyAccessToken(input, runBound) {
+      const scope = nativeProductScope(dataRoot, { kind: 'server' });
+      const database = `core:${scope.path}`;
+      await client.open({
+        database,
+        path: scope.path,
+        dataRoot,
+        create: false,
+        initialize: 'core',
+        productOwner: scope.owner,
+        contentMount: scope.contentMount,
+      });
+      return client.accessTokenVerification(database, input, runBound);
     },
   };
-  return bindDatabasePort({
-    client,
-    shutdownClient: shutdownControlStoreWorkerClient,
-    mutations: (overrides?.mutations ?? defaultMutations) as unknown as TMutations,
-    queries: overrides?.queries ?? ({} as TQueries),
-  });
 }
