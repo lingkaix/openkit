@@ -161,6 +161,7 @@ import {
   type ControlNanoHostTerminalReleaseInput,
   type ControlNanoHostUnusedPreparationReleaseInput,
   type ControlSandboxReleaseRefusalHandoffSchema,
+  isNanoHostResultInput,
   type SandboxReleaseRefusalAttachmentSchema,
   type UndeliveredRefusalSuccessorSchema,
 } from './core-journal-codecs.js';
@@ -2458,18 +2459,6 @@ export function controlWorkObservationTransferSize(
   return Number.isSafeInteger(bytes) && bytes <= CONTROL_WORKER_LIMITS.materialPendingBytes
     ? bytes
     : undefined;
-}
-
-/** The opening-bound NanoHost result channel accepts only these Core journal operations. */
-export function isNanoHostResultInput(input: unknown): input is ControlCoreNanoHostResultInput {
-  return (
-    isRecord(input) &&
-    (input.kind === 'idle-delete-result' ||
-      input.kind === 'idle-delete-scope' ||
-      input.kind === 'retirement-inspection-result' ||
-      input.kind === 'retirement-inspection-scope' ||
-      input.kind === 'retirement-inspection-intent')
-  );
 }
 
 /** Keep the original inline metadata bounds separate from complete backing reservations. */

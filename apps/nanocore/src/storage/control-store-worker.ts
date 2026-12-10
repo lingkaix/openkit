@@ -334,7 +334,6 @@ import {
   hashNanoHostRecoveryObservation,
   isControlWorkerReply,
   isControlWorkerRequest,
-  isNanoHostResultInput,
   type NanoHostCaptureGateInput,
   type NanoHostOwnerMutation,
   type NanoHostOwnerMutationResult,
@@ -355,6 +354,7 @@ import {
   type ControlCoreJournalInput,
   ControlCoreNanoHostFinalInputSchema,
   CoreJournalRefusal,
+  isNanoHostResultInput,
 } from './core-journal-codecs.js';
 import {
   admitNanoHostFirstSubmissionInDb,

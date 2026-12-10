@@ -149,6 +149,20 @@ export const ControlCoreNanoHostResultInputSchema = z.discriminatedUnion('kind',
 ]);
 export type ControlCoreNanoHostResultInput = z.output<typeof ControlCoreNanoHostResultInputSchema>;
 
+const nanoHostResultKinds = new Set<unknown>(
+  ControlCoreNanoHostResultInputSchema.options.map((schema) => schema.shape.kind.value)
+);
+
+/** Selects private-port journal frames by tag, without decoding their payload. */
+export function isNanoHostResultInput(input: unknown): input is ControlCoreNanoHostResultInput {
+  if (input === null || typeof input !== 'object') return false;
+  const prototype = Object.getPrototypeOf(input);
+  return (
+    (prototype === Object.prototype || prototype === null) &&
+    nanoHostResultKinds.has(Reflect.get(input, 'kind'))
+  );
+}
+
 /** The original normalized Harness result and its exact idle consumer. */
 export const CoreIdleHarnessConsumptionEvidenceSchema = z.strictObject({
   key: z.strictObject({
