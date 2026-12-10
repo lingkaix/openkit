@@ -22,6 +22,7 @@ Which Worker final occurrences can the Core owner acknowledge before Phase R add
 ## Criteria
 
 - M6b: the existing ledger and its receipt still decide applied results.
+- S-1 and B-5 (`SUP-D3RE-REPLAY-AUTH-1210`): a retry must still pass current authorization before readback.
 - M2 and D3: do not replay a retained intent. Do not change held exclusion on restart.
 - DA-1 and DA-2: keep retained evidence readable; do not change record shapes.
 
@@ -36,6 +37,7 @@ The NanoHost binding verifies the original Core and Native evidence before posti
 
 ## Effects
 
+- The Core final owner checks the original grant deadline at transaction entry before either first intake or applied readback. An exact retry at or after that deadline is refused without a post.
 - The composition root passes the shared Core verifier to `NanoHostOwnerReaders`. A missing verifier refuses intake. There is no new value import from the worker client to the Core journal.
 - The final evidence reader returns a verified result or refuses. A missing Native final row alone proves no absence of other evidence. Live closeout keeps the original placement, lineage, sequence, and receipt checks.
 - Non-final callers use their own recovery dispositions when the final-evidence reader refuses. Recovery close and administrator abandonment do not classify that refusal as a SQL failure. Grant removal reports completed revocation and cleanup. If final evidence is unavailable, it keeps the already-stale Session under the original Turn's close owner and does not change attempt exclusions.

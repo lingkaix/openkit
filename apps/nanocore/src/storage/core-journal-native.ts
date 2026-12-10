@@ -1080,6 +1080,7 @@ export function admitNanoHostWorkerFinalInDb(
     const { native, grant } = readOriginalWorkerFinalBinding(db, sqlite, input);
     const { acceptedAt: now, eventAcceptedAt, terminalData } = input.payload;
     const observedAt = new Date(now).toISOString();
+    if (grant.deadline <= observedAt) workerFinalBindingRefusal('attempt-not-live');
     const prior = readCoreWorkerFinalIntake(db, grant, input);
     if (getWorkerControlAcceptedFinalStatus({ sqlite }, input.lineage)) {
       if (!prior || !hasExactNativeWorkerFinal(sqlite, input, prior)) workerFinalConflict();
@@ -1102,7 +1103,6 @@ export function admitNanoHostWorkerFinalInDb(
     // A decided intake without its applied outcome does not authorize replay.
     if (prior || hasSurvivingNanoHostFinalEvidence(db, sqlite, grant.attemptId, native.session))
       refuseWorkerFinalEvidence();
-    if (grant.deadline <= observedAt) workerFinalBindingRefusal('attempt-not-live');
     const live = nanoHostWorkerBindingLiveness(native, observedAt);
     const cancellation = nanoHostWorkerCancellationFinalEligible(sqlite, native, observedAt);
     if (live.status === 'rejected' && !cancellation) workerFinalBindingRefusal(live.reason);
