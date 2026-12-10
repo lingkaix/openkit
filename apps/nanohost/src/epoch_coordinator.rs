@@ -11,10 +11,9 @@ use std::os::unix::fs::MetadataExt;
 use std::os::unix::fs::{DirBuilderExt, FileTypeExt, OpenOptionsExt};
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
-use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -29,10 +28,7 @@ use tokio::task::AbortHandle;
 use tokio::time::sleep;
 
 use crate::environment_provider::{EnvironmentProvider, LifecycleEffectError};
-use crate::epoch_evidence::{
-    EXPORT_TIMEOUT, EpochEvidenceLog, EpochInvalidationTrigger, REBUILD_FENCE_STARTED_PATH,
-    record_fence_started_at,
-};
+use crate::epoch_evidence::{REBUILD_FENCE_STARTED_PATH, record_fence_started_at};
 use crate::image_acquisition::{
     AcquisitionTrigger, BuildDefinition, BuildPlan, EMPTY_BUILD_CONTEXT_DIGEST,
     EMPTY_BUILD_CONTEXT_REF, ImageEffectEvidence, ImageEffectRequest, RegistryAcquisition,
@@ -70,45 +66,6 @@ pub const STARTUP_READINESS_HARD_LIMIT: Duration = Duration::from_secs(120);
 /// Definite import failure after the exact Sandbox and its accepted effects are absent.
 pub(crate) const REFERENCE_IMPORT_CLEANUP_PROVED_FAILURE: &str =
     "reference.import failed after proved Sandbox cleanup";
-
-/// Last successful readiness observation, used only by private forensic reports.
-#[derive(Clone, Copy)]
-#[repr(u8)]
-enum ReadinessProof {
-    /// No readiness check has been observed.
-    Unavailable,
-    /// Both fresh private roots were created.
-    PrivateRoots,
-    /// Gateway authentication, configuration and resolver files were written.
-    Configuration,
-    /// Containerd namespaces were retained and its socket became available.
-    ContainerdSocket,
-    /// Slirp proved its route while containerd remained running.
-    PrivateNetwork,
-    /// Docker namespace membership and socket availability were proved.
-    DockerSocket,
-    /// Gateway health and all local member liveness checks succeeded.
-    GatewayHealth,
-    /// Core completed the exact readiness acknowledgement within its deadline.
-    CoreAcknowledgement,
-}
-
-impl ReadinessProof {
-    /// Snapshots one closed proof name without waiting for diagnostic collection.
-    fn report_value(observation: &AtomicU8) -> String {
-        let last_succeeded = match observation.load(Ordering::Acquire) {
-            value if value == Self::PrivateRoots as u8 => "private-roots",
-            value if value == Self::Configuration as u8 => "configuration",
-            value if value == Self::ContainerdSocket as u8 => "containerd-socket",
-            value if value == Self::PrivateNetwork as u8 => "private-network",
-            value if value == Self::DockerSocket as u8 => "docker-socket",
-            value if value == Self::GatewayHealth as u8 => "gateway-health",
-            value if value == Self::CoreAcknowledgement as u8 => "core-acknowledgement",
-            _ => "unavailable",
-        };
-        format!("last_succeeded={last_succeeded}")
-    }
-}
 
 /// Enters one retained Linux network namespace.
 unsafe fn setns_network(fd: i32) -> i32 {
@@ -778,11 +735,6 @@ impl MemberFailure {
             ),
         }
     }
-
-    /// Returns the semicolon-separated `failed_member` report value.
-    fn report_value(self) -> String {
-        self.journal_tokens().replace(' ', ";")
-    }
 }
 
 /// Maps a proved exit onto the closed code or signal range.
@@ -810,6 +762,8 @@ fn observation_from_exit_status(status: std::process::ExitStatus) -> MemberObser
 pub enum EpochFault {
     /// At least one member failed during dependency-ordered startup.
     PartialStart,
+    /// The outer NanoCore session of a ready epoch failed terminally.
+    TerminalSession,
     /// A running epoch member exited or its liveness proof failed.
     ///
     /// `None` is an OpenShell or not-ready bridge failure whose member identity
@@ -1378,7 +1332,6 @@ pub struct EpochCoordinator {
     image_backend: DockerImageBackend,
     persistent_volumes: PersistentVolumeStore,
     renewed_writer_proof: Option<WriterAbsenceProof<'static>>,
-    predecessor_absence_qualified: bool,
     credential_carrier: Option<crate::credential_carrier::CredentialCarrier>,
     static_provider_bindings: Vec<crate::openshell_provider_delivery::StaticProviderBinding>,
     physical_epoch: String,
@@ -1555,25 +1508,8 @@ struct EpochMemberMonitor {
     member_failure: mpsc::Receiver<EpochFault>,
     worker: Option<JoinHandle<()>>,
     harness_tasks: Arc<Mutex<Option<HarnessTaskHandles>>>,
-    readiness: Arc<AtomicU8>,
     inspection: Option<Arc<crate::live_inspection::InspectionState>>,
     member_failure_signal: MemberFailureSignal,
-    requested_trigger: Arc<Mutex<Option<EpochInvalidationTrigger>>>,
-}
-
-/// Distinguishes a monitor observation from a fence request so a requested
-/// trigger override cannot relabel a more specific local member fault.
-enum ObservedFault {
-    Local(EpochFault),
-    Requested(EpochFault),
-}
-
-impl ObservedFault {
-    fn fault(self) -> EpochFault {
-        match self {
-            Self::Local(fault) | Self::Requested(fault) => fault,
-        }
-    }
 }
 
 /// Child-handle aggregate whose normal drop always kills and reaps the group.
@@ -1586,111 +1522,6 @@ struct OwnedEpochChildren {
 struct PrivateNamespaceDescriptors {
     network: Arc<OwnedFd>,
     mount: Arc<OwnedFd>,
-}
-
-/// Incarnation-bound private report inputs; no path, command line or output is retained.
-struct MemberInventory {
-    role: MemberFailureSubject,
-    pid: u32,
-    process: Option<File>,
-    status: serde_json::Value,
-}
-
-impl MemberInventory {
-    /// Pins procfs while the unreaped child handle still prevents PID reuse.
-    fn pin(index: usize, child: &mut Child) -> Self {
-        let process = (|| {
-            if child.try_wait().ok()?.is_some() {
-                return None;
-            }
-            let process = OpenOptions::new()
-                .read(true)
-                .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
-                .open(format!("/proc/{}", child.id()))
-                .ok()?;
-            if child.try_wait().ok()?.is_some() {
-                return None;
-            }
-            Some(process)
-        })();
-        Self {
-            role: MEMBER_ROLE_BY_START_INDEX
-                .get(index)
-                .copied()
-                .unwrap_or(MemberFailureSubject::Unknown),
-            pid: child.id(),
-            process,
-            status: serde_json::json!({"state": "unavailable"}),
-        }
-    }
-
-    /// Keeps actual pre-fence wait observations distinct from later group termination.
-    fn observe_status(&mut self, child: &mut Child) {
-        self.status = match child.try_wait() {
-            Ok(None) => serde_json::json!({"state": "running"}),
-            Ok(Some(status)) => match observation_from_exit_status(status) {
-                MemberObservation::ExitCode(code) => {
-                    serde_json::json!({"state": "exited", "code": code})
-                }
-                MemberObservation::Signal(signal) => {
-                    serde_json::json!({"state": "signaled", "signal": signal})
-                }
-                _ => serde_json::json!({"state": "unavailable"}),
-            },
-            Err(_) => serde_json::json!({"state": "unavailable"}),
-        };
-    }
-
-    /// Measures only the pinned process in the bounded export worker, never a reused PID.
-    fn report(
-        self,
-        #[cfg(test)] before_recheck: Option<&(dyn Fn() + Send + Sync)>,
-    ) -> serde_json::Value {
-        let mut binary = serde_json::json!("unavailable");
-        let mut cgroup = serde_json::json!("unavailable");
-        if let Some(process) = self.process {
-            let measured = (|| {
-                let image = open_process_entry(&process, c"exe")?;
-                let before = image.metadata().ok()?;
-                if !before.is_file() {
-                    return None;
-                }
-                #[cfg(test)]
-                if let Some(hook) = before_recheck {
-                    hook();
-                }
-                let membership = read_process_cgroup(&process);
-                let group = membership
-                    .as_ref()
-                    .and_then(|bytes| resolve_member_cgroup(bytes));
-                let after = open_process_entry(&process, c"exe")?.metadata().ok()?;
-                let unchanged = |left: &fs::Metadata, right: &fs::Metadata| {
-                    left.dev() == right.dev()
-                        && left.ino() == right.ino()
-                        && left.len() == right.len()
-                        && left.ctime() == right.ctime()
-                        && left.ctime_nsec() == right.ctime_nsec()
-                };
-                if !unchanged(&before, &after) || !unchanged(&before, &image.metadata().ok()?) {
-                    return None;
-                }
-                let group = group.filter(|_| membership == read_process_cgroup(&process));
-                Some((before, group))
-            })();
-            if let Some((image, group)) = measured {
-                binary = serde_json::json!({
-                    "device": image.dev(), "inode": image.ino(), "size": image.len(),
-                });
-                if let Some(group) = group {
-                    cgroup = serde_json::json!({"device": group.dev(), "inode": group.ino()});
-                }
-            }
-        }
-        serde_json::json!({
-            "role": self.role.token(), "pid": self.pid, "binary": binary,
-            "version": "unavailable", "cgroup": cgroup, "status": self.status,
-        })
-    }
 }
 
 /// Opens a fixed virtual process entry relative to the retained incarnation, including its exe link.
@@ -1717,83 +1548,6 @@ pub(crate) fn read_process_cgroup(process: &File) -> Option<Vec<u8>> {
     (bytes.len() <= 8192).then_some(bytes)
 }
 
-/// Resolves an exact unified membership to filesystem identity; unsupported namespaces stay unknown.
-#[cfg(target_os = "linux")]
-fn resolve_member_cgroup(bytes: &[u8]) -> Option<fs::Metadata> {
-    let source = std::str::from_utf8(bytes).ok()?;
-    let mut records = source.lines();
-    let path = records.next()?.strip_prefix("0::/")?;
-    if records.next().is_some() {
-        return None;
-    }
-    // A subtree mount cannot resolve a hierarchy-absolute membership by simple joining.
-    // Require the exact unified hierarchy root rather than guess a namespace translation.
-    let mut mounts = String::new();
-    File::open("/proc/self/mountinfo")
-        .ok()?
-        .take(262145)
-        .read_to_string(&mut mounts)
-        .ok()?;
-    if mounts.len() > 262144 {
-        return None;
-    }
-    let matching_mounts = mounts
-        .lines()
-        .filter(|line| {
-            let Some((mount, filesystem)) = line.split_once(" - ") else {
-                return false;
-            };
-            let fields = mount.split_ascii_whitespace().collect::<Vec<_>>();
-            fields.get(3) == Some(&"/")
-                && fields.get(4) == Some(&"/sys/fs/cgroup")
-                && filesystem.split_ascii_whitespace().next() == Some("cgroup2")
-        })
-        .count();
-    if matching_mounts != 1 {
-        return None;
-    }
-    let mut directory = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
-        .open("/sys/fs/cgroup")
-        .ok()?;
-    let mut filesystem = std::mem::MaybeUninit::<libc::statfs>::uninit();
-    // SAFETY: the descriptor and output allocation remain valid during fstatfs.
-    // A successful return initializes the output; only then is the second condition evaluated.
-    if unsafe { libc::fstatfs(directory.as_raw_fd(), filesystem.as_mut_ptr()) } != 0
-        || unsafe { filesystem.assume_init() }.f_type != libc::CGROUP2_SUPER_MAGIC
-    {
-        return None;
-    }
-    for component in path.split('/').filter(|component| !component.is_empty()) {
-        if component == "." || component == ".." {
-            return None;
-        }
-        let component = CString::new(component).ok()?;
-        // SAFETY: the retained parent descriptor and component live through openat;
-        // no symlink can redirect a component outside the observed hierarchy.
-        let fd = unsafe {
-            libc::openat(
-                directory.as_raw_fd(),
-                component.as_ptr(),
-                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-            )
-        };
-        if fd < 0 {
-            return None;
-        }
-        // SAFETY: a successful openat transfers one new owned descriptor.
-        directory = unsafe { File::from_raw_fd(fd) };
-    }
-    directory.metadata().ok()
-}
-
-/// Keeps Linux cgroup proof unavailable on other Unix development hosts.
-#[cfg(not(target_os = "linux"))]
-fn resolve_member_cgroup(_bytes: &[u8]) -> Option<fs::Metadata> {
-    None
-}
-
 impl Drop for OwnedEpochChildren {
     /// Performs normal fail-stop teardown without creating invalidation evidence.
     fn drop(&mut self) {
@@ -1805,74 +1559,45 @@ impl Drop for OwnedEpochChildren {
 impl EpochMemberMonitor {
     /// Starts the one monitor that owns every member handle during long effects.
     #[cfg(test)]
-    fn start(children: Vec<Child>, evidence: EpochEvidenceLog) -> Self {
+    fn start(children: Vec<Child>) -> Self {
         Self::start_with_namespaces(
             children,
             None,
-            evidence,
             PathBuf::from(REBUILD_FENCE_STARTED_PATH),
-            Arc::new(AtomicU8::new(ReadinessProof::Unavailable as u8)),
             None,
         )
     }
 
     /// Starts the monitor while retaining the proved private namespace descriptors.
     fn start_with_namespaces(
-        mut children: Vec<Child>,
+        children: Vec<Child>,
         private_namespaces: Option<PrivateNamespaceDescriptors>,
-        evidence: EpochEvidenceLog,
         fence_started_path: PathBuf,
-        readiness: Arc<AtomicU8>,
         inspection: Option<Arc<crate::live_inspection::InspectionState>>,
     ) -> Self {
         let mount_namespace = private_namespaces
             .as_ref()
             .map(|namespaces| Arc::clone(&namespaces.mount));
-        let inventory = children
-            .iter_mut()
-            .enumerate()
-            .map(|(index, child)| MemberInventory::pin(index, child))
-            .collect();
         let (fence, fence_rx) = mpsc::sync_channel(1);
         let (failure_tx, member_failure) = mpsc::sync_channel(1);
         let harness_tasks = Arc::new(Mutex::new(None));
         let watched_tasks = Arc::clone(&harness_tasks);
-        let observed_readiness = Arc::clone(&readiness);
         let observed_inspection = inspection.clone();
         let member_failure_signal = MemberFailureSignal::new();
         let worker_signal = member_failure_signal.clone();
-        let requested_trigger = Arc::new(Mutex::new(None));
-        let worker_trigger = Arc::clone(&requested_trigger);
         let worker = thread::spawn(move || {
             let mut children = OwnedEpochChildren {
                 children,
                 private_namespaces,
             };
-            if let Some(observed) =
+            if let Some(fault) =
                 Self::observe_members(&mut children.children, &fence_rx, &watched_tasks)
             {
                 if let Some(inspection) = &observed_inspection {
                     inspection.close();
                 }
-                let trigger = match &observed {
-                    ObservedFault::Local(fault) => invalidation_trigger(fault),
-                    ObservedFault::Requested(fault) => worker_trigger
-                        .lock()
-                        .unwrap_or_else(|error| error.into_inner())
-                        .take()
-                        .unwrap_or_else(|| invalidation_trigger(fault)),
-                };
-                let fault = observed.fault();
                 worker_signal.fail();
-                fence_initiated(
-                    &evidence,
-                    &mut children.children,
-                    &fault,
-                    trigger,
-                    fence_started_path,
-                    &observed_readiness,
-                    inventory,
-                );
+                fence_initiated(&mut children.children, &fault, &fence_started_path);
                 let _ = failure_tx.send(fault);
             }
         });
@@ -1882,10 +1607,8 @@ impl EpochMemberMonitor {
             member_failure,
             worker: Some(worker),
             harness_tasks,
-            readiness,
             inspection,
             member_failure_signal,
-            requested_trigger,
         }
     }
 
@@ -1898,24 +1621,20 @@ impl EpochMemberMonitor {
         children: &mut [Child],
         requests: &mpsc::Receiver<Option<EpochFault>>,
         harness_tasks: &Mutex<Option<HarnessTaskHandles>>,
-    ) -> Option<ObservedFault> {
+    ) -> Option<EpochFault> {
         loop {
             if let Some(failure) = Self::watched_task_failure(harness_tasks) {
                 failure.trace_failure();
-                return Some(ObservedFault::Local(EpochFault::MemberExited(Some(
-                    failure,
-                ))));
+                return Some(EpochFault::MemberExited(Some(failure)));
             }
             for (index, child) in children.iter_mut().enumerate() {
                 if let Some(failure) = MemberFailure::from_child_wait(index, child.try_wait()) {
                     failure.trace_failure();
-                    return Some(ObservedFault::Local(EpochFault::MemberExited(Some(
-                        failure,
-                    ))));
+                    return Some(EpochFault::MemberExited(Some(failure)));
                 }
             }
             match requests.recv_timeout(Duration::from_millis(50)) {
-                Ok(Some(fault)) => return Some(ObservedFault::Requested(fault)),
+                Ok(Some(fault)) => return Some(fault),
                 Ok(None) | Err(mpsc::RecvTimeoutError::Disconnected) => return None,
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
             }
@@ -2037,17 +1756,11 @@ impl EpochMemberMonitor {
         self.fence(EpochFault::PartialStart);
     }
 
-    /// Exports `terminal-session-failure` and fences an already-ready epoch.
+    /// Fences an already-ready epoch after a terminal session failure; the fence logs the reason.
     ///
-    /// A local member fault observed first keeps its own trigger. The request
-    /// itself carries no member, containment, or operation outcome.
+    /// The request itself carries no member, containment, or operation outcome.
     fn fence_terminal_session(&mut self) {
-        *self
-            .requested_trigger
-            .lock()
-            .unwrap_or_else(|error| error.into_inner()) =
-            Some(EpochInvalidationTrigger::TerminalSessionFailure);
-        self.fence(EpochFault::PartialStart);
+        self.fence(EpochFault::TerminalSession);
     }
 
     /// Stops and joins every epoch member before host-side attachments are released.
@@ -2217,7 +1930,6 @@ impl EpochCoordinator {
     pub fn start(
         plan: &EpochPlan,
         mut client: NanoHostOpenShellClient,
-        evidence: EpochEvidenceLog,
         image_store: &mut Option<ImageStore>,
         image_backend: &mut Option<DockerImageBackend>,
         persistent_volumes: &mut Option<PersistentVolumeStore>,
@@ -2235,16 +1947,9 @@ impl EpochCoordinator {
         let image_backend = image_backend.take().ok_or(EpochFault::PartialStart)?;
         let persistent_volumes = persistent_volumes.take().ok_or(EpochFault::PartialStart)?;
         let mut children = Vec::with_capacity(plan.members().len());
-        let readiness = Arc::new(AtomicU8::new(ReadinessProof::Unavailable as u8));
         let runtime = {
             let fence_failed_startup = |fault: EpochFault, children: &mut [Child]| {
-                fence_startup_failure(
-                    &evidence,
-                    children,
-                    &fault,
-                    PathBuf::from(REBUILD_FENCE_STARTED_PATH),
-                    &readiness,
-                );
+                fence_initiated(children, &fault, Path::new(REBUILD_FENCE_STARTED_PATH));
             };
             if create_private_dir(plan.epoch_root()).is_err() {
                 fence_failed_startup(EpochFault::PartialStart, &mut children);
@@ -2254,7 +1959,6 @@ impl EpochCoordinator {
                 fence_failed_startup(EpochFault::PartialStart, &mut children);
                 return Err(EpochFault::PartialStart);
             }
-            readiness.store(ReadinessProof::PrivateRoots as u8, Ordering::Release);
             let resolver_target = match fs::canonicalize("/etc/resolv.conf") {
                 Ok(path) if path.is_file() => path,
                 _ => {
@@ -2270,7 +1974,6 @@ impl EpochCoordinator {
                 fence_failed_startup(EpochFault::PartialStart, &mut children);
                 return Err(EpochFault::PartialStart);
             }
-            readiness.store(ReadinessProof::Configuration as u8, Ordering::Release);
 
             let runtime = Handle::current();
 
@@ -2304,7 +2007,6 @@ impl EpochCoordinator {
                 fence_failed_startup(EpochFault::PartialStart, &mut children);
                 return Err(EpochFault::PartialStart);
             }
-            readiness.store(ReadinessProof::ContainerdSocket as u8, Ordering::Release);
 
             let slirp_ready = match spawn_member(
                 &mut children,
@@ -2328,7 +2030,6 @@ impl EpochCoordinator {
                 fence_failed_startup(EpochFault::PartialStart, &mut children);
                 return Err(EpochFault::PartialStart);
             }
-            readiness.store(ReadinessProof::PrivateNetwork as u8, Ordering::Release);
 
             if spawn_member(
                 &mut children,
@@ -2352,7 +2053,6 @@ impl EpochCoordinator {
                 fence_failed_startup(EpochFault::PartialStart, &mut children);
                 return Err(EpochFault::PartialStart);
             }
-            readiness.store(ReadinessProof::DockerSocket as u8, Ordering::Release);
             let source_projection = match crate::sandbox_stop::SourceProjection::start(
                 Arc::clone(&private_namespaces.mount),
                 plan.run_root().join("sources"),
@@ -2430,7 +2130,6 @@ impl EpochCoordinator {
                 fence_failed_startup(fault.clone(), &mut children);
                 return Err(fault);
             }
-            readiness.store(ReadinessProof::GatewayHealth as u8, Ordering::Release);
             (
                 runtime,
                 private_namespaces,
@@ -2445,12 +2144,10 @@ impl EpochCoordinator {
             {
                 Ok(proof) => proof,
                 Err(_) => {
-                    fence_startup_failure(
-                        &evidence,
+                    fence_initiated(
                         &mut children,
                         &EpochFault::PartialStart,
-                        PathBuf::from(REBUILD_FENCE_STARTED_PATH),
-                        &readiness,
+                        Path::new(REBUILD_FENCE_STARTED_PATH),
                     );
                     return Err(EpochFault::PartialStart);
                 }
@@ -2470,9 +2167,7 @@ impl EpochCoordinator {
             monitor: EpochMemberMonitor::start_with_namespaces(
                 children,
                 Some(private_namespaces),
-                evidence,
                 PathBuf::from(REBUILD_FENCE_STARTED_PATH),
-                readiness,
                 inspection,
             ),
             inspection_server,
@@ -2482,7 +2177,6 @@ impl EpochCoordinator {
             image_backend,
             persistent_volumes,
             renewed_writer_proof: Some(renewed_writer_proof),
-            predecessor_absence_qualified: false,
             credential_carrier: None,
             static_provider_bindings: Vec::new(),
             physical_epoch,
@@ -2530,13 +2224,6 @@ impl EpochCoordinator {
         self.monitor.inspection.clone()
     }
 
-    /// Records a completed Core acknowledgement for reports, never as readiness authority.
-    pub fn record_readiness_acknowledgement(&self) {
-        self.monitor
-            .readiness
-            .store(ReadinessProof::CoreAcknowledgement as u8, Ordering::Release);
-    }
-
     /// Settles predecessor writers once, after the successor completes readiness.
     pub(crate) fn release_renewed_writers(&mut self) -> Result<(), &'static str> {
         if let Some(proof) = &self.renewed_writer_proof {
@@ -2545,35 +2232,8 @@ impl EpochCoordinator {
             }
             self.persistent_volumes.release_writer(proof)?;
             self.renewed_writer_proof = None;
-            self.predecessor_absence_qualified = true;
         }
         Ok(())
-    }
-
-    /// The authenticated successor can observe a recognized original without touching this Epoch's writer.
-    pub(crate) fn can_observe_predecessor_absence(&self) -> bool {
-        self.predecessor_absence_qualified && !self.monitor.member_failure_signal.is_failed()
-    }
-
-    /// Supplies the whole-domain startup outcome to the historical Stop witness.
-    #[cfg(test)]
-    pub(crate) fn fixture_qualified_successor(&mut self, epoch: &str) {
-        self.physical_epoch = epoch.to_owned();
-        self.predecessor_absence_qualified = true;
-    }
-
-    /// Reads the existing Volume owner after the qualified predecessor barrier, without mutation.
-    pub(crate) fn observes_detached_predecessor_writer(
-        &self,
-        storage_ref: &str,
-        scope_digest: &str,
-        generation: u64,
-    ) -> bool {
-        self.can_observe_predecessor_absence()
-            && self
-                .persistent_volumes
-                .require_exact_detached_writer(storage_ref, scope_digest, generation)
-                .is_ok()
     }
 
     /// Returns the epoch-retained outer route projection for successor rebinding.
@@ -3213,7 +2873,6 @@ impl EpochCoordinator {
                 image_backend: DockerImageBackend::new(root.join("missing-docker")),
                 persistent_volumes,
                 renewed_writer_proof: None,
-                predecessor_absence_qualified: false,
                 credential_carrier: None,
                 static_provider_bindings: Vec::new(),
                 physical_epoch: "hepoch_019af584-0000-7abc-8123-456789abcdef".into(),
@@ -4597,6 +4256,7 @@ impl EpochCoordinator {
                 | EpochFault::CreateOutcomeUncertain(_)
                 | EpochFault::DeleteOutcomeUncertain
                 | EpochFault::PartialStart
+                | EpochFault::TerminalSession
                 | EpochFault::MemberExited(_) => {
                     self.monitor.fence(fault.clone());
                 }
@@ -4619,110 +4279,40 @@ impl Drop for EpochCoordinator {
     }
 }
 
-/// Captures the actually started prefix and enters the existing bounded invalidation fence.
-fn fence_startup_failure(
-    evidence: &EpochEvidenceLog,
-    children: &mut [Child],
-    fault: &EpochFault,
-    fence_started_path: PathBuf,
-    readiness: &AtomicU8,
-) {
-    let inventory = children
-        .iter_mut()
-        .enumerate()
-        .map(|(index, child)| MemberInventory::pin(index, child))
-        .collect();
-    fence_initiated(
-        evidence,
-        children,
-        fault,
-        invalidation_trigger(fault),
-        fence_started_path,
-        readiness,
-        inventory,
-    );
-}
-
-/// Invokes the actual startup failure producer with fixture-owned processes and evidence paths.
-#[cfg(test)]
-pub(crate) fn fixture_startup_failure(
-    children: Vec<Child>,
-    root: &Path,
-    fault: EpochFault,
-    before_export: Option<Arc<dyn Fn() + Send + Sync>>,
-) -> EpochEvidenceLog {
-    let mut children = OwnedEpochChildren {
-        children,
-        private_namespaces: None,
-    };
-    let mut evidence = EpochEvidenceLog::new();
-    if let Some(hook) = before_export {
-        evidence.before_export(hook);
-    }
-    fence_startup_failure(
-        &evidence,
-        &mut children.children,
-        &fault,
-        root.join("fence-started"),
-        &AtomicU8::new(ReadinessProof::Unavailable as u8),
-    );
-    evidence
-}
-
-/// Starts exactly one bounded invalidation export before fencing owned children.
-fn fence_initiated(
-    evidence: &EpochEvidenceLog,
-    children: &mut [Child],
-    fault: &EpochFault,
-    trigger: EpochInvalidationTrigger,
-    fence_started_path: PathBuf,
-    readiness: &AtomicU8,
-    mut inventory: Vec<MemberInventory>,
-) {
-    for (member, child) in inventory.iter_mut().zip(children.iter_mut()) {
-        member.observe_status(child);
-    }
-    let writer = evidence.clone();
-    let fault = fault.clone();
-    let readiness = ReadinessProof::report_value(readiness);
-    let (completed_tx, completed_rx) = mpsc::sync_channel(1);
+/// Fences the owned children, records the fence start, then logs one invalidation line.
+///
+/// The kill comes first and the log line is detached, so that no disk or log write can delay containment. A lost
+/// marker only makes the next process start its rebuild measurement at its own start.
+fn fence_initiated(children: &mut [Child], fault: &EpochFault, fence_started_path: &Path) {
     let fence_started = SystemTime::now();
-    let worker = catch_unwind(AssertUnwindSafe(|| {
-        thread::spawn(move || {
-            let _ = record_fence_started_at(&fence_started_path, fence_started);
-            let mut fields = invalidation_report_fields(&fault);
-            fields.push(("readiness", readiness));
-            let mut members = Vec::with_capacity(inventory.len());
-            for member in inventory {
-                #[cfg(test)]
-                let value = member.report(writer.inventory_recheck.as_deref());
-                #[cfg(not(test))]
-                let value = member.report();
-                members.push(value);
-            }
-            fields.push(("members", serde_json::Value::Array(members).to_string()));
-            let field_refs = fields
-                .iter()
-                .map(|(name, value)| (*name, value.as_str()))
-                .collect::<Vec<_>>();
-            writer.log_invalidation(trigger, &field_refs);
-            let _ = completed_tx.send(());
-        })
-    }));
-    if let Ok(_worker) = worker {
-        let _ = completed_rx.recv_timeout(EXPORT_TIMEOUT);
-    }
     terminate_children(children);
+    let _ = record_fence_started_at(fence_started_path, fence_started);
+    let fields = invalidation_report_fields(fault)
+        .into_iter()
+        .map(|(name, value)| format!("{name}={value}"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    log_detached(format!(
+        "nanohost epoch invalidated trigger={} {fields}",
+        invalidation_trigger(fault)
+    ));
 }
 
-/// Maps one existing epoch fault to its accepted invalidation classification.
-fn invalidation_trigger(fault: &EpochFault) -> EpochInvalidationTrigger {
+/// Writes one diagnostic line on a detached thread, so a blocked stderr never
+/// delays a fence or the fault return that follows it. A failed spawn drops the line.
+fn log_detached(line: String) {
+    let _ = thread::Builder::new().spawn(move || eprintln!("{line}"));
+}
+
+/// Names the epoch fault in the invalidation log line.
+fn invalidation_trigger(fault: &EpochFault) -> &'static str {
     match fault {
-        EpochFault::PartialStart => EpochInvalidationTrigger::EpochCreationFailure,
-        EpochFault::MemberExited(_) => EpochInvalidationTrigger::MemberExit,
-        EpochFault::IdentityMismatch => EpochInvalidationTrigger::MemberIdentityChange,
-        EpochFault::CreateOutcomeUncertain(_) => EpochInvalidationTrigger::UncertainCreate,
-        EpochFault::DeleteOutcomeUncertain => EpochInvalidationTrigger::UncertainDelete,
+        EpochFault::PartialStart => "partial-start",
+        EpochFault::TerminalSession => "terminal-session-failure",
+        EpochFault::MemberExited(_) => "member-exit",
+        EpochFault::IdentityMismatch => "member-identity-change",
+        EpochFault::CreateOutcomeUncertain(_) => "uncertain-create",
+        EpochFault::DeleteOutcomeUncertain => "uncertain-delete",
     }
 }
 
@@ -4892,7 +4482,7 @@ fn invalidation_report_fields(fault: &EpochFault) -> Vec<(&'static str, String)>
         EpochFault::CreateOutcomeUncertain(context) => vec![
             ("operation", "sandbox.create".to_string()),
             ("sandbox", context.sandbox_lineage.clone()),
-            ("attempt", context.attempt_lineage.clone()),
+            ("request_id", context.attempt_lineage.clone()),
             (
                 "certainty_loss",
                 context.certainty_loss.as_str().to_string(),
@@ -4901,7 +4491,7 @@ fn invalidation_report_fields(fault: &EpochFault) -> Vec<(&'static str, String)>
             ("fence", "initiated".to_string()),
         ],
         EpochFault::MemberExited(Some(failure)) => vec![
-            ("failed_member", failure.report_value()),
+            ("failed_member", failure.journal_tokens().replace(' ', ";")),
             ("fence", "initiated".to_string()),
         ],
         _ => vec![("fence", "initiated".to_string())],

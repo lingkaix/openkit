@@ -56,10 +56,7 @@ use epoch_coordinator::{
     DockerImageBackend, EpochCoordinator, EpochFault, EpochPlan, RuntimeBackend, RuntimeEffectKind,
     STARTUP_READINESS_HARD_LIMIT, configured_backend, resolve_epoch_nameservers,
 };
-use epoch_evidence::{
-    AbsentEpochTrigger, EpochEvidenceLog, EpochInvalidationTrigger, REBUILD_HARD_LIMIT,
-    measure_fence_to_ready,
-};
+use epoch_evidence::{REBUILD_HARD_LIMIT, measure_fence_to_ready};
 use image_acquisition::BuildDefinition;
 use image_store::ImageStore;
 use nanocore_session::{
@@ -1045,69 +1042,14 @@ fn execute_effect_command(
     result
 }
 
-/// Answers an original-target question on a successor after the outside startup barrier.
-fn observe_prior_epoch_stop(
-    coordinator: &EpochCoordinator,
-    receipt_store: &ReceiptStore,
-    command: &PolledEffectCommand,
-) -> ExecutedEffectResult {
-    let scoped = || {
-        let name = command.input["sandboxId"].as_str()?;
-        let origin = command.origin_physical_epoch.as_deref()?;
-        let incarnation = command.input["incarnationId"].as_str()?;
-        (openshell_address::sandbox_name(incarnation).as_deref() == Ok(name)
-            && openshell_address::incarnation_from_backend_binding(
-                command.input["backendSessionId"].as_str()?,
-                command.input["packageSnapshotId"].as_str()?,
-            ) == Some(incarnation)
-            && origin != coordinator.physical_epoch())
-        .then_some((origin, incarnation, name))
-    };
-    let Some((origin, incarnation, name)) = scoped() else {
-        return ExecutedEffectResult::Json(serde_json::json!({"failureCode": "effect_failed"}));
-    };
-    // Historical Delete carries its own request ID. Only the immediate predecessor
-    // has physical proof without a correlation to the original Create request.
-    if !coordinator.can_observe_predecessor_absence()
-        || receipt_store::required_id(&command.input, "leaseId").is_err()
-    {
-        return ExecutedEffectResult::Json(serde_json::json!({"state": "stop-pending"}));
-    }
-    match receipt_store.is_immediate_predecessor(origin) {
-        Ok(true) => {}
-        Ok(false) => {
-            return ExecutedEffectResult::Json(serde_json::json!({
-                "state": "stop-pending",
-                "reasonCode": "older-epoch-stop-unproved",
-            }));
-        }
-        Err(_) => return ExecutedEffectResult::Json(serde_json::json!({"state": "stop-pending"})),
-    }
-    let selector = || {
-        let fields = command.input.get("originalStorage")?.as_object()?;
-        let storage_ref = fields.get("storageRef")?.as_str()?;
-        let scope = fields.get("scopeDigest")?.as_str()?;
-        let generation = fields.get("attachmentGeneration")?.as_u64()?;
-        (fields.len() == 3
-            && (1..=9_007_199_254_740_991).contains(&generation)
-            && persistent_volume::validate_opaque_ref(storage_ref).is_ok()
-            && persistent_volume::validate_digest(scope).is_ok())
-        .then_some((storage_ref, scope, generation))
-    };
-    let Some((storage_ref, scope, generation)) = selector() else {
-        return ExecutedEffectResult::Json(serde_json::json!({"state": "stop-pending"}));
-    };
-    if !coordinator.observes_detached_predecessor_writer(storage_ref, scope, generation) {
-        return ExecutedEffectResult::Json(serde_json::json!({"state": "stop-pending"}));
-    }
+/// Refuses to prove a Stop for an older Epoch's Sandbox.
+///
+/// The successor makes no claim about its predecessor's members or writers, so the
+/// Stop stays pending and Core keeps the original exclusion (restart = interrupt + hold).
+fn refuse_prior_epoch_stop() -> ExecutedEffectResult {
     ExecutedEffectResult::Json(serde_json::json!({
-        "state": "deleted",
-        "proofKind": "epoch-fenced",
-        "sandboxId": name,
-        "incarnationId": incarnation,
-        "originPhysicalEpoch": origin,
-        "observingPhysicalEpoch": coordinator.physical_epoch(),
-        "writerObservation": stopped_writer_projection(storage_ref, scope, generation),
+        "state": "stop-pending",
+        "reasonCode": "older-epoch-stop-unproved",
     }))
 }
 
@@ -1148,7 +1090,6 @@ fn prepare_epoch_rebuild(
     state_root: &Path,
     run_root: &Path,
     marker: &Path,
-    evidence: &EpochEvidenceLog,
     now: SystemTime,
 ) -> Result<(Option<SystemTime>, tokio::time::Instant), &'static str> {
     sandbox_stop::require_prior_mounts_absent(state_root)?;
@@ -1162,12 +1103,7 @@ fn prepare_epoch_rebuild(
         .map_err(|_| "epoch rebuild hard bound exceeded")?;
     let expired = elapsed.is_some_and(|elapsed| elapsed > REBUILD_HARD_LIMIT);
     let mut fence_started = recovery.fence_started;
-    let prior_epochs = if expired {
-        Some(recovery.prior_epoch_names())
-    } else {
-        recovery.absent_prior_epochs.clone()
-    };
-    if let Some(prior_epochs) = prior_epochs {
+    if expired || recovery.absent_prior_epochs.is_some() {
         if fence_started.is_none() {
             epoch_evidence::record_fence_started_at(marker, now)
                 .map_err(|_| "nanohost recovery measurement unavailable")?;
@@ -1188,14 +1124,9 @@ fn prepare_epoch_rebuild(
         } else {
             "supervisor-start-boundary-proved".to_owned()
         };
-        evidence.log_absent_disposition(
-            AbsentEpochTrigger::NanoHostCrash,
-            &[
-                ("classification", "nanohost-absent"),
-                ("prior_epoch", prior_epochs.as_str()),
-                ("residual_inventory", residual_inventory.as_str()),
-                ("fence", fence.as_str()),
-            ],
+        // Counts and fixed tokens only: directory names come from the filesystem and stay unlogged.
+        eprintln!(
+            "nanohost prior epoch absent residual_inventory={residual_inventory} fence={fence}"
         );
     }
     // A missed interval remains a measured violation. Only a proved process-start
@@ -1243,39 +1174,21 @@ async fn run() -> Result<(), NanoHostRunFailure> {
         .map_err(|_| "nanohost resolver source unavailable")?;
     let nameservers = resolve_epoch_nameservers(&resolver_source)
         .map_err(|_| "nanohost resolver source invalid")?;
-    let evidence = EpochEvidenceLog::new();
     let (fence_started, startup_deadline) = prepare_epoch_rebuild(
         Path::new("/var/lib/openkit/nanohost"),
         Path::new("/run/openkit/nanohost"),
         &session_inputs.rebuild_marker,
-        &evidence,
         SystemTime::now(),
     )?;
-    let mut image_store = Some(match ImageStore::open_fixed() {
-        Ok(image_store) => image_store,
-        Err(_) => {
-            evidence.log_invalidation(
-                EpochInvalidationTrigger::EpochCreationFailure,
-                &[("fence", "not-started")],
-            );
-            return Err("nanohost image store unavailable".into());
-        }
-    });
-    let plan = match EpochPlan::fresh(
+    let mut image_store =
+        Some(ImageStore::open_fixed().map_err(|_| "nanohost image store unavailable")?);
+    let plan = EpochPlan::fresh(
         Path::new("/var/lib/openkit/nanohost"),
         Path::new("/run/openkit/nanohost"),
         Path::new("/usr/lib/openkit/openshell-gateway"),
         &nameservers,
-    ) {
-        Ok(plan) => plan,
-        Err(_) => {
-            evidence.log_invalidation(
-                EpochInvalidationTrigger::EpochCreationFailure,
-                &[("fence", "not-started")],
-            );
-            return Err("nanohost epoch planning failed".into());
-        }
-    };
+    )
+    .map_err(|_| "nanohost epoch planning failed")?;
     let receipt_store = ReceiptStore::open_fixed(
         &session_inputs.selection_context,
         &session_inputs.rebuild_marker,
@@ -1283,18 +1196,10 @@ async fn run() -> Result<(), NanoHostRunFailure> {
     )
     .map_err(|_| "nanohost receipt store unavailable")?;
     let mut image_backend = Some(DockerImageBackend::new(plan.docker_socket().to_path_buf()));
-    let persistent_volume_store =
-        match PersistentVolumeStore::open_fixed(plan.docker_socket().to_path_buf()) {
-            Ok(persistent_volume_store) => persistent_volume_store,
-            Err(_) => {
-                evidence.log_invalidation(
-                    EpochInvalidationTrigger::EpochCreationFailure,
-                    &[("fence", "not-started")],
-                );
-                return Err("nanohost persistent volume store unavailable".into());
-            }
-        };
-    let mut persistent_volumes = Some(persistent_volume_store);
+    let mut persistent_volumes = Some(
+        PersistentVolumeStore::open_fixed(plan.docker_socket().to_path_buf())
+            .map_err(|_| "nanohost persistent volume store unavailable")?,
+    );
     let client = NanoHostOpenShellClient::new(
         plan.gateway_endpoint(),
         plan.gateway_auth_path().to_path_buf(),
@@ -1302,7 +1207,6 @@ async fn run() -> Result<(), NanoHostRunFailure> {
     let coordinator = EpochCoordinator::start(
         &plan,
         client,
-        evidence,
         &mut image_store,
         &mut image_backend,
         &mut persistent_volumes,
@@ -1348,7 +1252,7 @@ fn stop_epoch_result_failure(fault: EpochFault) -> OuterSessionFailure {
 fn is_proved_stop_result(command: &PolledEffectCommand, result: &ExecutedEffectResult) -> bool {
     command.kind == RuntimeEffectKind::DeleteSandbox
         && matches!(result, ExecutedEffectResult::Json(body) if body["state"] == "deleted"
-            && matches!(body["proofKind"].as_str(), Some("exact" | "epoch-fenced")))
+            && body["proofKind"] == "exact")
 }
 
 /// Stages a proved Stop in the existing result slot before checking member liveness.
@@ -1501,7 +1405,6 @@ fn commit_acknowledged_readiness(
         None
     };
     match signal.finish_consumption(epoch, || {
-        coordinator.record_readiness_acknowledgement();
         *fence_started = None;
         *initial_startup_deadline = None;
     }) {
@@ -1855,7 +1758,7 @@ async fn run_sessions(
                                 _ if command.kind == RuntimeEffectKind::DeleteSandbox
                                     && command.origin_physical_epoch.as_deref() != Some(coordinator.physical_epoch()) =>
                                 {
-                                    Ok(observe_prior_epoch_stop(coordinator, receipt_store, &command))
+                                    Ok(refuse_prior_epoch_stop())
                                 }
                                 _ => execute_effect_command(coordinator, &mut command),
                             };

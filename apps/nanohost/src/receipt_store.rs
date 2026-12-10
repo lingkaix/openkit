@@ -119,7 +119,6 @@ pub(crate) struct ReceiptStore {
     directory: File,
     _lock: File,
     identity: StoreIdentity,
-    previous_epoch: Option<String>,
 }
 
 impl ReceiptStore {
@@ -218,7 +217,6 @@ impl ReceiptStore {
             directory,
             _lock: lock,
             identity,
-            previous_epoch: None,
         };
         if is_missing(&root.join(IDENTITY))? {
             store.write_identity(store.identity.clone())?;
@@ -228,7 +226,6 @@ impl ReceiptStore {
             store.discard_uncommitted_receipts()?;
             store.finish_retired_unlinks()?;
             if store.identity.current_physical_epoch != epoch {
-                store.previous_epoch = Some(store.identity.current_physical_epoch.clone());
                 let mut next = store.identity.clone();
                 next.current_physical_epoch = epoch.to_owned();
                 next.retired_in_current_epoch.clear();
@@ -236,12 +233,6 @@ impl ReceiptStore {
             }
         }
         Ok(store)
-    }
-
-    /// Reads the immediate predecessor from the pinned store's Epoch transition.
-    pub(crate) fn is_immediate_predecessor(&self, origin: &str) -> io::Result<bool> {
-        self.check_identity()?;
-        Ok(self.previous_epoch.as_deref() == Some(origin))
     }
 
     /// Returns the store pin for authenticated readiness.

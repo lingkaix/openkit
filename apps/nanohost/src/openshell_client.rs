@@ -1677,6 +1677,7 @@ where
         let result = monitor_worker_bootstrap(events, marker_ready).await;
         let error_kind = result.as_ref().err().map(|fault| match fault {
             EpochFault::PartialStart => "partial-start",
+            EpochFault::TerminalSession => "terminal-session-failure",
             EpochFault::MemberExited(_) => "member-exited",
             EpochFault::IdentityMismatch => "identity-mismatch",
             EpochFault::CreateOutcomeUncertain(_) => "create-outcome-uncertain",

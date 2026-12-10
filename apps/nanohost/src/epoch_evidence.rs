@@ -1,6 +1,6 @@
-//! Structured logs for Runtime Epoch invalidation, plus the fence marker and prior-epoch custody.
+//! Runtime Epoch fence marker, rebuild timing bound and prior-epoch custody.
 //!
-//! Invalidation and absent-disposition facts are one log line each. Recovery never reads them back.
+//! Invalidation and prior-epoch facts are plain log lines written by their callers. Recovery never reads them back.
 
 use std::collections::BTreeMap;
 use std::fs::{self, DirBuilder, OpenOptions};
@@ -9,201 +9,14 @@ use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-#[cfg(test)]
-use serde_json::json;
-use serde_json::{Map, Value};
-
 /// Temporary first-fence timestamp carried across NanoHost process restarts until readiness.
 pub const REBUILD_FENCE_STARTED_PATH: &str = "/var/lib/openkit/nanohost/.rebuild-fence-started";
-
-/// Maximum time the fence worker may spend on the marker write and invalidation log.
-pub const EXPORT_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Accepted fence-to-ready target for one fresh Runtime Epoch.
 pub const REBUILD_TARGET: Duration = Duration::from_secs(90);
 
 /// Inclusive fence-to-ready hard bound; a violation is reported before the next process rebuilds.
 pub const REBUILD_HARD_LIMIT: Duration = Duration::from_secs(300);
-
-/// Closed trigger vocabulary for invalidation initiated by a live NanoHost.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum EpochInvalidationTrigger {
-    /// An accepted sandbox create has an uncertain outcome.
-    UncertainCreate,
-    /// An accepted sandbox delete has an uncertain outcome.
-    UncertainDelete,
-    /// An effect-capable epoch member exited.
-    MemberExit,
-    /// An effect-capable member no longer has the expected identity.
-    MemberIdentityChange,
-    /// An effect-capable member restarted independently.
-    ///
-    /// NanoCore's epoch audit still names this spelling. This crate does not construct it.
-    #[allow(dead_code)]
-    MemberLocalRestart,
-    /// Sandbox containment is lost or cannot be proved.
-    ///
-    /// NanoCore's epoch audit still names this spelling. This crate does not construct it.
-    #[allow(dead_code)]
-    ContainmentLoss,
-    /// Fresh epoch creation did not complete.
-    EpochCreationFailure,
-    /// An explicit operator action invalidated the epoch.
-    ///
-    /// NanoCore's epoch audit still names this spelling. This crate does not construct it.
-    #[allow(dead_code)]
-    OperatorAction,
-    /// A live ready epoch hit a terminal outer-session failure.
-    TerminalSessionFailure,
-}
-
-impl EpochInvalidationTrigger {
-    /// Returns the exact stable trigger spelling used in private evidence.
-    const fn as_str(self) -> &'static str {
-        match self {
-            Self::UncertainCreate => "uncertain-create",
-            Self::UncertainDelete => "uncertain-delete",
-            Self::MemberExit => "member-exit",
-            Self::MemberIdentityChange => "member-identity-change",
-            Self::MemberLocalRestart => "member-local-restart",
-            Self::ContainmentLoss => "containment-loss",
-            Self::EpochCreationFailure => "epoch-creation-failure",
-            Self::OperatorAction => "operator-action",
-            Self::TerminalSessionFailure => "terminal-session-failure",
-        }
-    }
-}
-
-/// Closed trigger vocabulary for invalidation observed after NanoHost absence.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum AbsentEpochTrigger {
-    /// NanoHost exited without a live invalidation log.
-    NanoHostCrash,
-    /// NanoHost was killed before it could log the invalidation.
-    ///
-    /// NanoCore's epoch audit still names this spelling. This crate does not construct it.
-    #[allow(dead_code)]
-    NanoHostKilled,
-    /// NanoHost lost its own configured identity.
-    ///
-    /// NanoCore's epoch audit still names this spelling. This crate does not construct it.
-    #[allow(dead_code)]
-    NanoHostIdentityLoss,
-    /// The execution server restarted.
-    ///
-    /// NanoCore's epoch audit still names this spelling. This crate does not construct it.
-    #[allow(dead_code)]
-    ExecutionServerRestart,
-    /// The execution host was lost.
-    ///
-    /// NanoCore's epoch audit still names this spelling. This crate does not construct it.
-    #[allow(dead_code)]
-    HostLoss,
-}
-
-impl AbsentEpochTrigger {
-    /// Returns the exact stable trigger spelling used in a disposition note.
-    const fn as_str(self) -> &'static str {
-        match self {
-            Self::NanoHostCrash => "nanohost-crash",
-            Self::NanoHostKilled => "nanohost-killed",
-            Self::NanoHostIdentityLoss => "nanohost-identity-loss",
-            Self::ExecutionServerRestart => "execution-server-restart",
-            Self::HostLoss => "host-loss",
-        }
-    }
-}
-
-/// Logs one invalidation or absent-disposition record. Recovery does not read it back.
-#[derive(Clone)]
-pub struct EpochEvidenceLog {
-    #[cfg(test)]
-    records: std::sync::Arc<std::sync::Mutex<Vec<Value>>>,
-    #[cfg(test)]
-    before_export: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
-    /// Pauses only a fixture's measurement between its initial and final image observations.
-    #[cfg(test)]
-    pub(crate) inventory_recheck: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
-}
-
-impl EpochEvidenceLog {
-    /// Builds a log handle. No evidence directory is created.
-    pub fn new() -> Self {
-        Self {
-            #[cfg(test)]
-            records: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
-            #[cfg(test)]
-            before_export: None,
-            #[cfg(test)]
-            inventory_recheck: None,
-        }
-    }
-
-    /// Holds only a fixture's evidence worker, so tests can observe the real fence deadline.
-    #[cfg(test)]
-    pub(crate) fn before_export(&mut self, hook: std::sync::Arc<dyn Fn() + Send + Sync>) {
-        self.before_export = Some(hook);
-    }
-
-    /// Logs one live-NanoHost invalidation. Field values stay on the closed allowlist and are redacted.
-    pub fn log_invalidation(&self, trigger: EpochInvalidationTrigger, fields: &[(&str, &str)]) {
-        self.record("epoch-invalidation", trigger.as_str(), fields, false);
-    }
-
-    /// Logs one prior-epoch note from observable host state.
-    pub fn log_absent_disposition(&self, trigger: AbsentEpochTrigger, fields: &[(&str, &str)]) {
-        self.record("prior-epoch-disposition", trigger.as_str(), fields, true);
-    }
-
-    fn record(&self, kind: &str, trigger: &str, fields: &[(&str, &str)], absent: bool) {
-        #[cfg(test)]
-        let started = std::time::Instant::now();
-        #[cfg(test)]
-        if let Some(hook) = &self.before_export {
-            hook();
-        }
-        let mut safe_fields = Map::new();
-        let mut complete = true;
-        for &(name, value) in fields {
-            if accepted_field(name, absent) {
-                safe_fields.insert(name.to_owned(), Value::String(redact(value)));
-            } else {
-                complete = false;
-            }
-        }
-        #[cfg(test)]
-        if started.elapsed() > EXPORT_TIMEOUT {
-            complete = false;
-        }
-        let mut parts = vec![
-            format!("kind={kind}"),
-            format!("trigger={trigger}"),
-            format!("complete={complete}"),
-        ];
-        for &(name, _) in fields {
-            if let Some(value) = safe_fields.get(name).and_then(Value::as_str) {
-                parts.push(format!("{name}={value}"));
-            }
-        }
-        eprintln!("nanohost epoch evidence {}", parts.join(" "));
-        #[cfg(test)]
-        self.records
-            .lock()
-            .expect("epoch evidence log")
-            .push(json!({
-                "kind": kind,
-                "trigger": trigger,
-                "complete": complete,
-                "fields": safe_fields,
-            }));
-    }
-
-    /// Returns the records this handle has logged. Production does not read them.
-    #[cfg(test)]
-    pub(crate) fn recorded(&self) -> Vec<Value> {
-        self.records.lock().expect("epoch evidence log").clone()
-    }
-}
 
 /// Observable startup state needed to distinguish fresh start from recovery.
 pub struct RecoveryObservation {
@@ -218,11 +31,6 @@ pub struct RecoveryObservation {
 }
 
 impl RecoveryObservation {
-    /// Lists the distinct prior Epoch identities observed in either operational root.
-    pub fn prior_epoch_names(&self) -> String {
-        epoch_names(&self.prior_epochs)
-    }
-
     /// Moves expired-interval roots into private custody on each root's own filesystem.
     ///
     /// The old operational marker names the custody set. A process interrupted between
@@ -505,78 +313,6 @@ pub fn measure_fence_to_ready(elapsed: Duration, readiness_proved: bool) -> Rebu
     RebuildMeasurement {
         ready: readiness_proved && elapsed <= REBUILD_HARD_LIMIT,
         target_met: readiness_proved && elapsed <= REBUILD_TARGET,
-    }
-}
-
-/// Returns whether a field belongs to the relevant closed private artifact shape.
-fn accepted_field(name: &str, absent: bool) -> bool {
-    const REPORT_FIELDS: &[&str] = &[
-        "epoch",
-        "generation",
-        "nanohost",
-        "created_at",
-        "invalidated_at",
-        "timing",
-        "operation",
-        "sandbox",
-        "attempt",
-        "certainty_loss",
-        "members",
-        "failed_member",
-        "backend",
-        "images",
-        "readiness",
-        "connection",
-        "fence",
-        "bridges",
-        "lineage",
-        "diagnostics",
-    ];
-    const NOTE_FIELDS: &[&str] = &[
-        "classification",
-        "prior_epoch",
-        "generation",
-        "residual_inventory",
-        "fence",
-    ];
-    if absent {
-        NOTE_FIELDS.contains(&name)
-    } else {
-        REPORT_FIELDS.contains(&name)
-    }
-}
-
-/// Redacts whole values that could contain credentials, worker content, or host paths.
-fn redact(value: &str) -> String {
-    let lower = value.to_ascii_lowercase();
-    if value.split_whitespace().any(|part| part.starts_with('/'))
-        || value.starts_with("AKIA")
-        || lower.contains("okt_")
-        || lower.contains("sk-")
-        || lower.contains("ghp_")
-        || lower.contains("github_pat_")
-        || lower.contains("xoxb-")
-        || lower.contains("xoxp-")
-        || lower.contains("=/")
-        || lower.contains("token")
-        || lower.contains("secret")
-        || lower.contains("password")
-        || lower.contains("api_key")
-        || lower.contains("apikey")
-        || lower.contains("private key")
-        || lower.contains("authorization")
-        || lower.contains("cookie")
-        || lower.contains("credential")
-        || lower.contains("provider")
-        || lower.contains("vault")
-        || lower.contains("prompt")
-        || lower.contains("transcript")
-        || lower.contains("workspace")
-        || lower.contains("artifact")
-    {
-        "[redacted]".to_owned()
-    } else {
-        value.to_owned()
     }
 }
 

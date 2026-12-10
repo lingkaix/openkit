@@ -668,23 +668,6 @@ impl PersistentVolumeStore {
         Ok(())
     }
 
-    /// Reads the detached writer tuple after the immediate-predecessor barrier, not byte fitness.
-    pub(crate) fn require_exact_detached_writer(
-        &self,
-        storage_ref: &str,
-        scope_digest: &str,
-        generation: u64,
-    ) -> Result<(), &'static str> {
-        let (_, metadata) = self.read_writer_association(storage_ref)?;
-        if metadata.scope_digest != scope_digest
-            || metadata.attachment_generation != generation
-            || metadata.attachment.is_some()
-        {
-            return Err("Sandbox original writer detach is unproved");
-        }
-        Ok(())
-    }
-
     fn read_stopped_writer(
         &self,
         request: &StorageAttachmentRequest,
