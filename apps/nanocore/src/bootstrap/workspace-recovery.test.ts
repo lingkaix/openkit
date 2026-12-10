@@ -62,7 +62,6 @@ import {
   runWorkspaceRecoveryCli,
   type WorkspaceRecoveryCliReport,
 } from '../storage/workspace-recovery-cli.js';
-import { WorkspaceRecoveryError } from '../storage/workspace-recovery-error.js';
 import {
   mutateAdmittedTestNanoHost,
   openAdmittedTestNanoHost,
@@ -565,30 +564,6 @@ describe('D0-3 actual next-boot admission', () => {
       f.token
     );
     expect(healthy.status, await healthy.clone().text()).toBe(200);
-    const output: string[] = [];
-    const releaseIdentityPath = join(f.dataRoot, 'fixture-release.json');
-    writeFileSync(
-      releaseIdentityPath,
-      JSON.stringify({ releaseTag: 'v0.1.0-rc.11', sourceCommit: '1'.repeat(40) })
-    );
-    const error: unknown = await runCli(
-      [
-        'restore',
-        '--data-root',
-        f.dataRoot,
-        '--bundle-root',
-        join(f.dataRoot, 'absent-bundle'),
-        '--workspace-id',
-        f.badId,
-        '--request-id',
-        randomUUID(),
-      ],
-      (line) => output.push(line),
-      { releaseIdentityPath }
-    ).catch((value: unknown) => value);
-    expect(error).toBeInstanceOf(WorkspaceRecoveryError);
-    expect((error as WorkspaceRecoveryError).code).toBe('root-locked');
-    expect(output).toEqual([]);
     await server.stop();
     // The active sibling proves ordinary startup recovery actually ran in this process.
     expect(callStatus(f.dataRoot, f.goodId, f.callId)).toBe('unknown');
@@ -762,63 +737,16 @@ describe('D0-3 actual next-boot admission', () => {
       try {
         const current = () => requireSchedulerExecutionAttempt(readCore, attemptId);
         const original = current();
-        expect(original.phase).toBe('open');
         if (selection === 'admitted') {
-          const native = new Database(nativePath, { readonly: true, fileMustExist: true });
-          try {
-            expect(proof(native, attemptId)).toMatchObject({
-              recoveryState: 'awaiting-reconnect',
-              lastWorkerSequence: 1,
-            });
-            expect(
-              native.prepare('SELECT ready, physical_epoch FROM nanohost_runtime_targets').get()
-            ).toEqual({ ready: 0, physical_epoch: null });
-            // The original reconnect window elapses. A different physical Epoch has no
-            // predecessor fence, so maintenance may close the lease and must retain its hold.
-            const fixtureWriter = new Database(nativePath, { fileMustExist: true });
-            try {
-              fixtureWriter
-                .prepare(`UPDATE nanohost_runtime_targets SET
-                physical_epoch=?, connection_generation=connection_generation+1,
-                ready=1, fresh_empty=1, predecessor_fenced=0`)
-                .run(testEntityId('hepoch', 'unfenced-boot-successor'));
-              fixtureWriter
-                .prepare(
-                  'UPDATE worker_backend_sessions SET worker_recovery_json=? WHERE attempt_id=?'
-                )
-                .run(
-                  canonicalJsonText({
-                    ...proof(native, attemptId),
-                    heartbeatDeadline: now,
-                    recoveryDeadline: now,
-                  }),
-                  attemptId
-                );
-            } finally {
-              fixtureWriter.close();
-            }
-            await vi.waitFor(
-              () => {
-                expect(current()).toMatchObject({
-                  phase: 'closing',
-                  terminalCause: 'native-liveness-expired',
-                  operationId: original.operationId,
-                  deadline: original.deadline,
-                  fenceRef: null,
-                });
-              },
-              { interval: 250, timeout: 40_000 }
-            );
-            expect(
-              native
-                .prepare(
-                  'SELECT state, physical_cleaned_at FROM worker_backend_sessions WHERE attempt_id=?'
-                )
-                .get(attemptId)
-            ).toEqual({ state: 'launching', physical_cleaned_at: null });
-          } finally {
-            native.close();
-          }
+          // A real boot is a restart. The admitted lease stays held; nothing reconnects or expires it.
+          expect(current()).toMatchObject({
+            phase: 'closing',
+            terminalCause: 'restart-interrupted',
+            operationId: original.operationId,
+            deadline: original.deadline,
+            fenceRef: null,
+          });
+          expect(existsSync(nativePath)).toBe(true);
         } else {
           const healthy = await server.call(
             'thread.create',
@@ -831,7 +759,8 @@ describe('D0-3 actual next-boot admission', () => {
           );
           expect(healthy.status, await healthy.clone().text()).toBe(200);
           expect(current()).toMatchObject({
-            phase: 'open',
+            phase: 'closing',
+            terminalCause: 'restart-interrupted',
             operationId: original.operationId,
             deadline: original.deadline,
             fenceRef: null,
@@ -845,139 +774,6 @@ describe('D0-3 actual next-boot admission', () => {
     },
     120_000
   );
-
-  it('WM 411–415: process exit after the move-out report leaves a read-only, inspectable tombstone on the next real boot', async () => {
-    const f = await fixture(true);
-    const commandRoot = mkdtempSync(join(tmpdir(), 'd0-command-exit-'));
-    disposals.push(() => rmSync(commandRoot, { recursive: true, force: true }));
-    const bundleRoot = join(commandRoot, 'bundle');
-    const releaseIdentityPath = join(commandRoot, 'release-identity.json');
-    writeFileSync(
-      releaseIdentityPath,
-      JSON.stringify({ releaseTag: 'v0.1.0-rc.11', sourceCommit: '1'.repeat(40) })
-    );
-    const backupId = allocateEntityId('wsbak');
-    const prepared = runCli(
-      [
-        'capture',
-        '--source-data-root',
-        f.dataRoot,
-        '--workspace-id',
-        f.badId,
-        '--expected-source-deployment-id',
-        readDataRootLayoutMarker(f.dataRoot).deploymentId,
-        '--bundle-root',
-        bundleRoot,
-        '--purpose',
-        'move',
-        '--backup-id',
-        backupId,
-      ],
-      () => {},
-      { releaseIdentityPath }
-    );
-    await expect(prepared).resolves.toMatchObject({
-      disposition: 'prepared',
-      capture: { backupId },
-    });
-    const revision = (await prepared).capture!.capturedRevision;
-    const argv = [
-      'move-out',
-      '--data-root',
-      f.dataRoot,
-      '--workspace-id',
-      f.badId,
-      '--backup-id',
-      backupId,
-      '--bundle-root',
-      bundleRoot,
-      '--expected-revision',
-      String(revision),
-    ];
-    // The output callback follows the command's durable result. This tests only that known boundary,
-    // not an invented stop between SQL COMMIT and seal publication.
-    const child = spawn(
-      process.execPath,
-      [
-        '--import',
-        'tsx',
-        '--input-type=module',
-        '-e',
-        `
-      import { writeSync } from 'node:fs';
-      import { runWorkspaceRecoveryCli } from ${JSON.stringify(new URL('../storage/workspace-recovery-cli.ts', import.meta.url).href)};
-      try {
-        await runWorkspaceRecoveryCli(${JSON.stringify(argv)}, line => {
-          writeSync(1, line); process.exit(73);
-        }, ${JSON.stringify({ releaseIdentityPath })});
-        process.exit(74);
-      } catch (error) {
-        writeSync(1, JSON.stringify({code: error.code})); process.exit(75);
-      }
-    `,
-      ],
-      {
-        cwd: fileURLToPath(new URL('../../', import.meta.url)),
-        env: { PATH: process.env.PATH, TMPDIR: tmpdir(), VITEST: 'true' },
-        stdio: ['ignore', 'pipe', 'pipe'],
-      }
-    );
-    let response = '';
-    child.stdout.on('data', (chunk) => {
-      response += String(chunk);
-    });
-    let exited = false;
-    const done = new Promise<number | null>((resolve, reject) => {
-      child.once('error', reject);
-      child.once('exit', (code) => {
-        exited = true;
-        resolve(code);
-      });
-    });
-    disposals.push(async () => {
-      if (!exited) child.kill('SIGKILL');
-      await done.catch(() => undefined);
-    });
-    const code = await done;
-    expect(code, response).toBe(73);
-    const committed = JSON.parse(response) as WorkspaceRecoveryCliReport;
-    expect(committed).toMatchObject({ disposition: 'moved-out', capture: { backupId } });
-    const before = bytes(join(f.dataRoot, 'workspaces', f.badId));
-    const server = await boot(f.dataRoot);
-    const healthy = await server.call(
-      'thread.create',
-      {
-        workspaceId: f.goodId,
-        name: 'Healthy beside tombstone',
-        requestId: randomUUID(),
-      },
-      f.token
-    );
-    expect(healthy.status, await healthy.clone().text()).toBe(200);
-    const refused = await server.call(
-      'thread.create',
-      {
-        workspaceId: f.badId,
-        name: 'Cannot reopen moved source',
-        requestId: randomUUID(),
-      },
-      f.token
-    );
-    expect([403, 409]).toContain(refused.status);
-    await server.stop();
-    expect(bytes(join(f.dataRoot, 'workspaces', f.badId))).toEqual(before);
-    await expect(
-      runCli(
-        ['inspect', '--data-root', f.dataRoot, '--workspace-id', f.badId, '--backup-id', backupId],
-        () => {},
-        { releaseIdentityPath }
-      )
-    ).resolves.toMatchObject({
-      disposition: 'moved-out',
-      currentRevision: committed.currentRevision,
-      capture: { backupId, manifestDigest: committed.capture!.manifestDigest },
-    });
-  }, 120_000);
 });
 
 describe('D0 12:49Z recurring-history ruling / WM 182–188, 382, 431–432', () => {
@@ -1000,7 +796,7 @@ describe('D0 12:49Z recurring-history ruling / WM 182–188, 382, 431–432', ()
     ).toBe(true);
   }, 120_000);
 
-  it.each(['restore', 'move-in'] as const)(
+  it.each(['restore'] as const)(
     '%s keeps its recurring bundle exact and starts no imported occurrence on the next boot',
     async (command) => {
       const f = await recurringFixture();
@@ -1072,14 +868,10 @@ describe('D0 12:49Z recurring-history ruling / WM 182–188, 382, 431–432', ()
         requestId,
         ...(command === 'restore' ? ['--workspace-id', f.badId] : ['--target-owner-id', ownerId]),
       ];
-      await expect(runCli(argv, () => {}, f)).rejects.toMatchObject(
-        command === 'restore'
-          ? { code: 'safety-unproved', message: expect.stringContaining('workspace.unarchive') }
-          : {
-              code: 'recovery-required',
-              message: expect.stringContaining('openkit-restore workspace abandon'),
-            }
-      );
+      await expect(runCli(argv, () => {}, f)).rejects.toMatchObject({
+        code: 'convergence_removed',
+        mechanism: 'B-1',
+      });
       expect(before.scheduler_admission_entries).toEqual([]);
       expect(before.scheduler_execution_attempts).toEqual([]);
       expect(schedulingState(targetRoot, f.badId)).toEqual(before);
