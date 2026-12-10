@@ -206,3 +206,20 @@ test('a Database handle-factory call on Main is a retained site, and a new one f
     ['New Main sync API']
   );
 });
+
+test('the Main census resolves factory aliases, keeps SQLite opens apart, and keys the enclosing operation', () => {
+  const kinds = (text) =>
+    Object.keys(mainSyncApiSites('main.ts', text))
+      .map((key) => key.split('\t')[1])
+      .sort();
+  assert.deepEqual(
+    kinds("import { getCoreDb as acquire } from './db.js';\nconst again = acquire;\n(again)();\n"),
+    ['handle:getCoreDb']
+  );
+  assert.deepEqual(kinds("import openCoreDb from 'better-sqlite3';\nnew openCoreDb(file);\n"), [
+    'sqlite:constructor',
+  ]);
+  const one = mainSyncApiSites('main.ts', 'function a() { getCoreDb(); }\nfunction b() {}\n');
+  const two = mainSyncApiSites('main.ts', 'function a() {}\nfunction b() { getCoreDb(); }\n');
+  assert.notDeepEqual(Object.keys(one), Object.keys(two));
+});

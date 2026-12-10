@@ -22,15 +22,44 @@ const sqliteOwner = 'apps/nanocore/src/storage/control-store-worker.ts';
 /** Database handle factories (M3 K3): only Database-owned files may call them. */
 export const handleFactory =
   /^(?:open(?:Existing|Admitted|BootVerified)?(?:Core|User|Workspace)(?:Read)?Db(?:WithIntegrityCheck|AtRoot)?|openSupportedScopeReadOnlySqlite|openExistingAppDb|openAppDbReadOnly|openServerOwnerReadConnection|withExistingAppRead|withStoppedServerOwnerReadConnection|getCoreDb|tryOpenImmutableArchivedWorkspaceDb)$/;
+/** Alias value of a factory name, so imports, renames, destructuring and local aliases resolve. */
+export const factoryMember = (name) =>
+  name && handleFactory.test(name) ? `factory:${name}` : undefined;
 /** Returns the factory name when a call obtains a Database handle (M3 K3, K4). */
-export function handleFactoryCall(node) {
+export function handleFactoryCall(node, origin) {
   if (!ts.isCallExpression(node)) return undefined;
-  const callee = ts.isIdentifier(node.expression)
-    ? node.expression.text
-    : ts.isPropertyAccessExpression(node.expression)
-      ? node.expression.name.text
+  const value = origin(node.expression);
+  return value?.startsWith('factory:') ? value.slice('factory:'.length) : undefined;
+}
+/** Names the function, method or variable that encloses a call; call-site identity includes it (M3). */
+export function enclosingOperation(node) {
+  const names = [];
+  const label = (name) =>
+    name && (ts.isIdentifier(name) || ts.isStringLiteral(name) || ts.isPrivateIdentifier(name))
+      ? name.text
       : undefined;
-  return callee && handleFactory.test(callee) ? callee : undefined;
+  for (let current = node.parent; current; current = current.parent) {
+    let name;
+    if (ts.isConstructorDeclaration(current)) name = 'constructor';
+    else if (
+      ts.isFunctionDeclaration(current) ||
+      ts.isMethodDeclaration(current) ||
+      ts.isClassDeclaration(current) ||
+      ts.isGetAccessorDeclaration(current) ||
+      ts.isSetAccessorDeclaration(current)
+    ) {
+      name = label(current.name);
+    } else if (ts.isArrowFunction(current) || ts.isFunctionExpression(current)) {
+      const parent = current.parent;
+      name =
+        label(current.name) ??
+        (ts.isVariableDeclaration(parent) || ts.isPropertyAssignment(parent)
+          ? label(parent.name)
+          : undefined);
+    }
+    if (name) names.unshift(name);
+  }
+  return names.join('.') || '<module>';
 }
 /** SQL text that joins a second database file to one connection (M3 K4: zero production sites). */
 const attachDatabase = /\bATTACH\s+DATABASE\b/i;
@@ -60,7 +89,8 @@ export function storageAccessSites(path, text, { databaseOwned = false } = {}) {
   const variables = [];
   const sites = {};
   const member = (origin, name) =>
-    origin === 'fs'
+    factoryMember(name) ??
+    (origin === 'fs'
       ? name === 'promises'
         ? 'fs'
         : name === 'constants'
@@ -76,13 +106,20 @@ export function storageAccessSites(path, text, { databaseOwned = false } = {}) {
               ? 'sqlite'
               : origin === 'module' && name === 'createRequire'
                 ? 'requireFactory'
-                : undefined;
+                : undefined);
   const origin = (node) => {
     if (!node) return undefined;
-    if (ts.isParenthesizedExpression(node) || ts.isAwaitExpression(node) || ts.isAsExpression(node))
+    if (
+      ts.isParenthesizedExpression(node) ||
+      ts.isAwaitExpression(node) ||
+      ts.isAsExpression(node) ||
+      ts.isNonNullExpression(node)
+    )
       return origin(node.expression);
     if (ts.isIdentifier(node))
-      return aliases.get(node.text) ?? (node.text === 'require' ? 'require' : undefined);
+      return (
+        aliases.get(node.text) ?? (node.text === 'require' ? 'require' : factoryMember(node.text))
+      );
     if (ts.isPropertyAccessExpression(node)) return member(origin(node.expression), node.name.text);
     if (ts.isElementAccessExpression(node))
       return member(origin(node.expression), literal(node.argumentExpression));
@@ -160,12 +197,12 @@ export function storageAccessSites(path, text, { databaseOwned = false } = {}) {
     if (ts.isCallExpression(node) || ts.isNewExpression(node)) {
       const value = origin(node.expression);
       const operation = value?.startsWith('fs:') ? value.slice(3) : '';
-      const callee = handleFactoryCall(node);
+      const callee = handleFactoryCall(node, origin);
       const kind =
-        callee && !databaseOwned
-          ? `handle:${callee}`
-          : value === 'sqlite' && path !== sqliteOwner
-            ? 'sqlite'
+        value === 'sqlite' && path !== sqliteOwner
+          ? 'sqlite'
+          : callee && !databaseOwned
+            ? `handle:${callee}`
             : path !== byteOwner &&
                 (writes.test(operation) ||
                   (/^open(?:Sync)?$/.test(operation) && writableOpen(node.arguments?.[1])))
@@ -173,7 +210,8 @@ export function storageAccessSites(path, text, { databaseOwned = false } = {}) {
               : undefined;
       if (kind) {
         const expression = printer.printNode(ts.EmitHint.Expression, node, source).trim();
-        const hash = createHash('sha256').update(expression).digest('hex');
+        const identity = callee ? `${enclosingOperation(node)}\n${expression}` : expression;
+        const hash = createHash('sha256').update(identity).digest('hex');
         const key = `${path}\t${kind}\t${hash}`;
         sites[key] = (sites[key] ?? 0) + 1;
       }

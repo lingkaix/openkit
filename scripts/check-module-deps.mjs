@@ -98,19 +98,13 @@ export function analyzeModuleDeps(root, mapPath) {
   const ports = new Map();
   for (const module of map.modules) {
     for (const port of module.ports) {
-      if (!owners.has(port.path)) {
-        errors.push(`port ${port.id} path ${port.path} is not a perimeter path`);
-      } else if (owners.get(port.path) !== module.id) {
-        errors.push(`port ${port.id} path ${port.path} is owned by ${owners.get(port.path)}`);
-      } else {
-        const missing = missingExports(join(root, port.path), port.exports);
-        if (missing.length > 0) {
-          errors.push(`port ${port.id} names missing exports ${missing.join(', ')}`);
-        }
-        const names = ports.get(port.path) ?? new Set();
-        for (const name of port.exports) names.add(name);
-        ports.set(port.path, names);
+      const missing = missingExports(join(root, port.path), port.exports);
+      if (missing.length > 0) {
+        errors.push(`port ${port.id} names missing exports ${missing.join(', ')}`);
       }
+      const names = ports.get(port.path) ?? new Set();
+      for (const name of port.exports) names.add(name);
+      ports.set(port.path, names);
     }
   }
   if (errors.length > 0) return { ok: false, errors };
@@ -242,6 +236,15 @@ export function assignOwners(root, mapPath = join(root, MAP_REL)) {
     if (found.length === 0) errors.push(`unowned path ${file}`);
     else if (found.length > 1) errors.push(`path ${file} has owners ${found.join(', ')}`);
     else owners.set(file, found[0]);
+  }
+  for (const module of map.modules) {
+    for (const port of module.ports) {
+      if (!owners.has(port.path)) {
+        errors.push(`port ${port.id} path ${port.path} is not a perimeter path`);
+      } else if (owners.get(port.path) !== module.id) {
+        errors.push(`port ${port.id} path ${port.path} is owned by ${owners.get(port.path)}`);
+      }
+    }
   }
   if (errors.length > 0) return { ok: false, errors };
   return { ok: true, errors: [], map, owners };
@@ -691,18 +694,29 @@ function exportTarget(exports, subpath, conditions) {
     return subpath === '.' ? pick(exports) : null;
   }
   if (Object.hasOwn(exports, subpath)) return pick(exports[subpath]);
+  // Node picks the matching pattern with the longest prefix before `*`, then the longest key.
+  let best = null;
   for (const [key, value] of Object.entries(exports)) {
     const star = key.indexOf('*');
     if (star < 0) continue;
     const head = key.slice(0, star);
     const tail = key.slice(star + 1);
-    if (subpath.startsWith(head) && subpath.endsWith(tail) && subpath.length >= key.length - 1) {
-      const middle = subpath.slice(head.length, subpath.length - tail.length);
-      const found = pick(value);
-      if (found) return found.replace('*', middle);
+    if (!(subpath.startsWith(head) && subpath.endsWith(tail) && subpath.length >= key.length - 1)) {
+      continue;
+    }
+    if (
+      best === null ||
+      head.length > best.head.length ||
+      (head.length === best.head.length && key.length > best.key.length)
+    ) {
+      best = { key, head, tail, value };
     }
   }
-  return null;
+  if (best === null) return null;
+  const found = pick(best.value);
+  return found
+    ? found.replace('*', subpath.slice(best.head.length, subpath.length - best.tail.length))
+    : null;
 }
 
 /** Iterative Tarjan; returns components with more than one file. */

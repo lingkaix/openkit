@@ -477,3 +477,24 @@ test('each operation registry key has one deciding owner and the registry has on
     /operation read owner Nobody is not a module/
   );
 });
+
+test('package export patterns resolve to the most specific match, as Node does', (t) => {
+  const map = baseMap();
+  map.allowedDependencies[1].targets = ['packages/pkg/src/legacy/x.ts'];
+  const tree = fixture(t, {
+    map,
+    files: {
+      'packages/pkg/package.json': JSON.stringify({
+        name: '@openkit/pkg',
+        exports: { './r/*': './src/*.js', './r/legacy/*': './src/old-*.js' },
+      }),
+      'packages/pkg/src/legacy/x.ts': 'export const x = 1;\n',
+      'packages/pkg/src/old-x.ts': 'export const x = 2;\n',
+      'apps/nanocore/src/high/user.ts':
+        "import { x } from '@openkit/pkg/r/legacy/x';\nexport const u = x;\n",
+    },
+  });
+  assert.deepEqual(tree.keys().wrongDirection, {
+    'apps/nanocore/src/high/user.ts|packages/pkg/src/old-x.ts': 1,
+  });
+});

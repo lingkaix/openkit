@@ -9,7 +9,11 @@ import { existsSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import ts from 'typescript6';
-import { handleFactoryCall } from './validate-storage-access.mjs';
+import {
+  enclosingOperation,
+  factoryMember,
+  handleFactoryCall,
+} from './validate-storage-access.mjs';
 
 const entrypoint = 'apps/nanocore/src/index.ts';
 const printer = ts.createPrinter({ removeComments: true });
@@ -29,7 +33,8 @@ const moduleKind = (name) =>
               ? 'module'
               : undefined;
 const member = (origin, name) =>
-  ['fs', 'child_process', 'crypto', 'zlib'].includes(origin)
+  factoryMember(name) ??
+  (['fs', 'child_process', 'crypto', 'zlib'].includes(origin)
     ? `${origin}:${name}`
     : origin === 'atomics' && name === 'wait'
       ? 'atomics:wait'
@@ -39,7 +44,7 @@ const member = (origin, name) =>
           ? 'requireFactory'
           : origin === 'sqlite:constructor' && name === 'default'
             ? origin
-            : undefined;
+            : undefined);
 
 /** Parses actual source, refusing a partial census on syntax errors. */
 function parse(path, text) {
@@ -54,12 +59,21 @@ function aliasesOf(source) {
     variables = [];
   const origin = (node) => {
     if (!node) return undefined;
-    if (ts.isParenthesizedExpression(node) || ts.isAsExpression(node) || ts.isAwaitExpression(node))
+    if (
+      ts.isParenthesizedExpression(node) ||
+      ts.isAsExpression(node) ||
+      ts.isAwaitExpression(node) ||
+      ts.isNonNullExpression(node)
+    )
       return origin(node.expression);
     if (ts.isIdentifier(node))
       return (
         aliases.get(node.text) ??
-        (node.text === 'require' ? 'require' : node.text === 'Atomics' ? 'atomics' : undefined)
+        (node.text === 'require'
+          ? 'require'
+          : node.text === 'Atomics'
+            ? 'atomics'
+            : factoryMember(node.text))
       );
     if (ts.isPropertyAccessExpression(node)) return member(origin(node.expression), node.name.text);
     if (ts.isElementAccessExpression(node))
@@ -117,7 +131,7 @@ export function mainSyncApiSites(path, text) {
     sites = {};
   const visit = (node) => {
     if (ts.isCallExpression(node) || ts.isNewExpression(node)) {
-      const factory = handleFactoryCall(node);
+      const factory = handleFactoryCall(node, origin);
       const kind = factory ? `handle:${factory}` : origin(node.expression);
       if (
         factory ||
@@ -127,7 +141,8 @@ export function mainSyncApiSites(path, text) {
         /^child_process:(?:execSync|execFileSync|spawnSync)$/.test(kind ?? '')
       ) {
         const expression = printer.printNode(ts.EmitHint.Expression, node, source).trim();
-        const key = `${path}\t${kind}\t${createHash('sha256').update(expression).digest('hex')}`;
+        const identity = factory ? `${enclosingOperation(node)}\n${expression}` : expression;
+        const key = `${path}\t${kind}\t${createHash('sha256').update(identity).digest('hex')}`;
         sites[key] = (sites[key] ?? 0) + 1;
       }
     }

@@ -27,18 +27,18 @@ Before Phase R moves database work behind the Database port (P03), how does the 
 
 ## Choice
 
-`scripts/validate-main-sync-apis.mjs` records a `handle:<factory>` site for each Database handle-factory call in the Main closure, also in Database-owned files, because a handle opened on Main is synchronous work on Main whichever owner calls it. The factory names have one home: `handleFactory` and `handleFactoryCall()` in `scripts/validate-storage-access.mjs`. `scripts/validate-storage-access.mjs` records each string or template text that contains `ATTACH DATABASE` as a `sql:attach` site in any production file; there are none today, so any new one fails. The P03 contract test `apps/nanocore/src/storage/database-port.contract.test.ts` proves the post and acknowledgement distinction through the port.
+`scripts/validate-main-sync-apis.mjs` records a `handle:<factory>` site for each Database handle-factory call in the Main closure, also in Database-owned files, because a handle opened on Main is synchronous work on Main whichever owner calls it. The factory names, the alias resolution and the operation identity have one home: `handleFactory`, `factoryMember()`, `handleFactoryCall()` and `enclosingOperation()` in `scripts/validate-storage-access.mjs`, so a Main site is found and keyed as a K3 site is. `scripts/validate-storage-access.mjs` records each string or template text that contains `ATTACH DATABASE` as a `sql:attach` site in any production file; there are none today, so any new one fails. The P03 contract test `apps/nanocore/src/storage/database-port.contract.test.ts` proves the post and acknowledgement distinction through the port.
 
 ## Premises
 
-- The M2 count of factory calls in the Main closure is 202; today's census finds 200 sites in 144 keys in 942 Main modules.
+- The M2 count of factory calls in the Main closure is 202; today's census finds 200 sites in 194 keys in 942 Main modules.
 - A literal `ATTACH DATABASE` is the only way that production code joins a second SQLite file to one connection; a computed SQL string is outside this static check.
 
 ## Effects
 
 - `scripts/validate-main-sync-apis.mjs`: new `handle:<factory>` site kind.
-- `scripts/main-sync-api-allowlist.json`: 200 handle sites in 144 keys are seeded; the other 695 keys are unchanged.
-- `scripts/validate-storage-access.mjs`: exports `handleFactory` and `handleFactoryCall()`; new `sql:attach` site kind with no allowance.
+- `scripts/main-sync-api-allowlist.json`: 200 handle sites in 194 keys are seeded; the other 695 keys are unchanged.
+- `scripts/validate-storage-access.mjs`: exports `handleFactory`, `factoryMember()`, `handleFactoryCall()` and `enclosingOperation()`; new `sql:attach` site kind with no allowance.
 - `apps/nanocore/src/storage/database-port.contract.test.ts`: new P03 contract test by an independent test author.
 
 ## Reasoning

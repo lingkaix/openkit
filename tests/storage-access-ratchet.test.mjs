@@ -1068,3 +1068,85 @@ test('literal ATTACH DATABASE SQL is a site in any production file, and other at
   assert.deepEqual(kinds('db.exec(`attach  database $' + '{file} as other`);'), ['sql:attach']);
   assert.deepEqual(kinds("const label = 'Attach a file'; attachment.attach(file);"), []);
 });
+
+test('factory aliases, renames, destructuring and parentheses still count as handle sites', () => {
+  const kinds = Object.keys(
+    storageAccessSites(
+      path,
+      `
+      import { getCoreDb as acquire } from './db.js';
+      import * as db from './db.js';
+      const { openCoreDb: open } = db;
+      const later = acquire;
+      export function use(root) {
+        return [acquire(), (getCoreDb)(), later(), open(root), db.openWorkspaceDb(root)];
+      }
+    `
+    )
+  )
+    .map((key) => key.split('\t')[1])
+    .sort();
+  assert.deepEqual(kinds, [
+    'handle:getCoreDb',
+    'handle:getCoreDb',
+    'handle:getCoreDb',
+    'handle:openCoreDb',
+    'handle:openWorkspaceDb',
+  ]);
+});
+
+test('a direct SQLite open stays a sqlite site even under a factory name', () => {
+  const kinds = Object.keys(
+    storageAccessSites(path, "import openCoreDb from 'better-sqlite3';\nopenCoreDb(file);\n")
+  ).map((key) => key.split('\t')[1]);
+  assert.deepEqual(kinds, ['sqlite']);
+});
+
+test('a handle site key includes its enclosing operation', () => {
+  const before = storageAccessSites(
+    path,
+    'export function consume() { return getCoreDb(); }\nexport function background() { return 1; }\n'
+  );
+  const swapped = storageAccessSites(
+    path,
+    'export function consume() { return 1; }\nexport function background() { return getCoreDb(); }\n'
+  );
+  assert.equal(Object.keys(before).length, 1);
+  assert.notDeepEqual(Object.keys(before), Object.keys(swapped));
+});
+
+test('the storage scan refuses an owner map whose port sits outside its owner', (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'storage-access-port-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const write = (file, text) => {
+    mkdirSync(dirname(join(root, file)), { recursive: true });
+    writeFileSync(join(root, file), text);
+  };
+  write('apps/nanocore/src/db/open.ts', 'export function inner() { return 1; }\n');
+  write('apps/nanocore/src/feature/use.ts', 'export function use() { return getCoreDb(); }\n');
+  mkdirSync(join(root, 'packages'));
+  write(
+    'docs/core/module-map.json',
+    JSON.stringify({
+      version: 2,
+      perimeter: { roots: ['apps/nanocore/src'], exclude: [] },
+      modules: [
+        {
+          id: 'Database',
+          pathGlobs: ['apps/nanocore/src/db/**', 'apps/nanocore/src/feature/use.ts'],
+          ports: [{ id: 'P01', path: 'apps/nanocore/src/db/open.ts', exports: ['inner'] }],
+        },
+        {
+          id: 'Feature',
+          pathGlobs: ['apps/nanocore/src/feature/**'],
+          ports: [{ id: 'P02', path: 'apps/nanocore/src/feature/use.ts', exports: ['use'] }],
+        },
+      ],
+      allowedDependencies: [],
+    })
+  );
+  assert.throws(
+    () => scanStorageAccess(root),
+    /Cannot read owner map: port P02 path apps\/nanocore\/src\/feature\/use\.ts is owned by Database/
+  );
+});
