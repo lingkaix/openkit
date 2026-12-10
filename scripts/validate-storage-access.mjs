@@ -61,6 +61,17 @@ export function enclosingOperation(node) {
   }
   return names.join('.') || '<module>';
 }
+/** M2 query-candidate rule (M3 K3, K4): `prepare`, `pragma`, `exec` or `transaction` on a receiver whose text names a database. */
+const queryMethods = new Set(['prepare', 'pragma', 'exec', 'transaction']);
+const databaseReceiver = /\b(?:sqlite|db|database)\b/i;
+/** Returns the method name when a call is a query candidate. */
+export function queryCandidateCall(node, source) {
+  if (!ts.isCallExpression(node) && !ts.isNewExpression(node)) return undefined;
+  const callee = node.expression;
+  if (!ts.isPropertyAccessExpression(callee) || !queryMethods.has(callee.name.text))
+    return undefined;
+  return databaseReceiver.test(callee.expression.getText(source)) ? callee.name.text : undefined;
+}
 /** SQL text that joins a second database file to one connection (M3 K4: zero production sites). */
 const attachDatabase = /\bATTACH\s+DATABASE\b/i;
 const byteOwner = 'packages/storage/src/local.ts';
@@ -198,19 +209,25 @@ export function storageAccessSites(path, text, { databaseOwned = false } = {}) {
       const value = origin(node.expression);
       const operation = value?.startsWith('fs:') ? value.slice(3) : '';
       const callee = handleFactoryCall(node, origin);
+      const query = databaseOwned ? undefined : queryCandidateCall(node, source);
       const kind =
         value === 'sqlite' && path !== sqliteOwner
           ? 'sqlite'
           : callee && !databaseOwned
             ? `handle:${callee}`
-            : path !== byteOwner &&
-                (writes.test(operation) ||
-                  (/^open(?:Sync)?$/.test(operation) && writableOpen(node.arguments?.[1])))
-              ? `fs:${operation}`
-              : undefined;
+            : query
+              ? `query:${query}`
+              : path !== byteOwner &&
+                  (writes.test(operation) ||
+                    (/^open(?:Sync)?$/.test(operation) && writableOpen(node.arguments?.[1])))
+                ? `fs:${operation}`
+                : undefined;
       if (kind) {
         const expression = printer.printNode(ts.EmitHint.Expression, node, source).trim();
-        const identity = callee ? `${enclosingOperation(node)}\n${expression}` : expression;
+        const identity =
+          (callee && !databaseOwned) || query
+            ? `${enclosingOperation(node)}\n${expression}`
+            : expression;
         const hash = createHash('sha256').update(identity).digest('hex');
         const key = `${path}\t${kind}\t${hash}`;
         sites[key] = (sites[key] ?? 0) + 1;

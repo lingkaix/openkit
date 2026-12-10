@@ -13,8 +13,9 @@
       "checkerCommit": "46db9bf5488e3b312334a4d93e467a37c7dabbd8",
       "counts": {
         "privateImports": 7112,
-        "wrongDirection": 2246,
-        "cycleEdges": 227
+        "wrongDirection": 2236,
+        "cycleEdges": 227,
+        "rustDirection": 10
       }
     },
     "truth-index": {

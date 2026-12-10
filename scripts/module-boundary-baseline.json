@@ -11311,28 +11311,6 @@
       "apps/nanocore/src/operation-contract.ts": 1,
       "apps/nanocore/src/operation-error.ts": 1
     },
-    "apps/nanohost/src/epoch_coordinator.rs": {
-      "apps/nanohost/src/nanocore_session.rs": 1,
-      "apps/nanohost/src/resource_summary.rs": 1,
-      "apps/nanohost/src/sandbox_bridge.rs": 1,
-      "apps/nanohost/src/telemetry.rs": 1
-    },
-    "apps/nanohost/src/live_inspection.rs": {
-      "apps/nanohost/src/runtime_identity.rs": 1
-    },
-    "apps/nanohost/src/openshell_address.rs": {
-      "apps/nanohost/src/runtime_identity.rs": 1
-    },
-    "apps/nanohost/src/openshell_client.rs": {
-      "apps/nanohost/src/nanocore_session.rs": 1,
-      "apps/nanohost/src/sandbox_bridge.rs": 1
-    },
-    "apps/nanohost/src/receipt_store.rs": {
-      "apps/nanohost/src/nanocore_session.rs": 1
-    },
-    "apps/nanohost/src/workspace_collect.rs": {
-      "apps/nanohost/src/sandbox_bridge.rs": 1
-    },
     "packages/worker-shim/src/adapter-registry.ts": {
       "packages/worker-shim/src/lifecycle-deadline.ts": 1,
       "packages/worker-shim/src/runtime-capture.ts": 1,
@@ -11759,6 +11737,30 @@
       "apps/nanocore/src/storage/control-store-worker-client.ts": 1,
       "apps/nanocore/src/storage/workspace-file-records.ts": 1,
       "apps/nanocore/src/workspace-deletion-request.ts": 1
+    }
+  },
+  "rustDirection": {
+    "apps/nanohost/src/epoch_coordinator.rs": {
+      "apps/nanohost/src/nanocore_session.rs": 1,
+      "apps/nanohost/src/resource_summary.rs": 1,
+      "apps/nanohost/src/sandbox_bridge.rs": 1,
+      "apps/nanohost/src/telemetry.rs": 1
+    },
+    "apps/nanohost/src/live_inspection.rs": {
+      "apps/nanohost/src/runtime_identity.rs": 1
+    },
+    "apps/nanohost/src/openshell_address.rs": {
+      "apps/nanohost/src/runtime_identity.rs": 1
+    },
+    "apps/nanohost/src/openshell_client.rs": {
+      "apps/nanohost/src/nanocore_session.rs": 1,
+      "apps/nanohost/src/sandbox_bridge.rs": 1
+    },
+    "apps/nanohost/src/receipt_store.rs": {
+      "apps/nanohost/src/nanocore_session.rs": 1
+    },
+    "apps/nanohost/src/workspace_collect.rs": {
+      "apps/nanohost/src/sandbox_bridge.rs": 1
     }
   }
 }

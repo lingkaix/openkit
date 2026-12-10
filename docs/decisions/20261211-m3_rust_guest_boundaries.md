@@ -28,7 +28,7 @@ Before Phase R fills the Environment provider (P16), the NanoHost node link (P17
 
 ## Choice
 
-For each Rust perimeter file the checker reads `crate::name` paths and `mod name;` declarations outside test items, with the M2 scan rule, and records a cross-owner pair that no allowed entry permits as a `wrongDirection` key. An allowed entry can carry `importers` and `symbols` in addition to `targets`; an entry with `symbols` admits only those names through a package export entry, and its target must import no perimeter file. A `targets` or `importers` path must belong to the entry's owner. The Worker Shim to Files entry names the guest helper, `packages/storage/src/private-tree.ts` and the two names.
+For each Rust perimeter file the checker reads `crate::name` paths and `mod name;` declarations outside test items, with the M2 scan rule, and records a cross-owner pair that no allowed entry permits as a `rustDirection` key, a count of its own beside `wrongDirection`. An allowed entry can carry `importers` and `symbols` in addition to `targets`; an entry with `symbols` also names `importers` and one exact `specifier`, admits only those names imported (not re-exported) through that specifier, rejects an importer that exports a restricted name again, and its target must import no perimeter file. A `targets` or `importers` path must belong to the entry's owner. The Worker Shim to Files entry names the guest helper, `packages/storage/src/private-tree.ts` and the two names.
 
 ## Premises
 
@@ -37,12 +37,14 @@ For each Rust perimeter file the checker reads `crate::name` paths and `mod name
 
 ## Effects
 
-- `scripts/check-module-deps.mjs`: Rust direction pairs; `importers` and `symbols` on allowed entries; hard errors for a narrowing path outside its owner and for a restricted target with a perimeter import.
+- `scripts/check-module-deps.mjs`: Rust direction pairs as the new `rustDirection` count; `importers`, `symbols` and `specifier` on allowed entries; hard errors for a narrowing path outside its owner, for a restricted target with a perimeter import and for a forwarded restricted name.
 - `docs/core/module-map.json`: the Database to Files entry with the planned `packages/storage/src/bytes.ts` target is removed, because no such file exists and the entry permitted nothing; the restricted Worker Shim to Files entry is added.
 - `docs/core/module-map.md`: describes narrowed entries, the guest rule and the Rust direction check.
-- `scripts/module-boundary-baseline.json`: the 10 M2 provider-to-link Rust pairs are added and the guest helper's private-tree key is removed.
-- `docs/core/convergence-baseline.json`: `module-deps.wrongDirection` is 2,246 (2,237 plus 10 Rust pairs minus 1 guest key).
+- `scripts/module-boundary-baseline.json`: the 10 M2 provider-to-link Rust pairs are added under `rustDirection` and the guest helper's private-tree key is removed.
+- `scripts/check-convergence-ratchet.mjs` and `docs/core/convergence-baseline.json`: `module-deps` gains the count key `rustDirection` (10, first introduction); `wrongDirection` is 2,236 (2,237 minus 1 guest key).
 
 ## Reasoning
 
 The 10 new keys are the same pairs as M2 `rust-cuts.tsv`, and no other Rust pair is cross-owner outside the allowed directions, so the seed records existing debt and adds coverage; the larger count is not a loosening. Naming the importer and the two symbols makes the guest rule exact without a special case in code. The removed Database entry did not change any result, because every Database import of Files was already a wrong-direction key; the fill that adds a byte entry adds its allowance in the same change.
+
+The independent review of the first version found two gaps in the guest rule and one in the count: a second package export name for the same file passed, the helper could export a permitted name again for other Worker Shim files, and adding the Rust pairs to `wrongDirection` raised a count that the predecessor check (`--predecessor`) requires not to rise. The exact specifier, the forwarding check and the separate first-introduction count close them with regression tests. Grouped Rust `use crate::{...}` paths stay outside the M2 scan rule.

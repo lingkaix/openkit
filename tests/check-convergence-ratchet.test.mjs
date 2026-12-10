@@ -26,6 +26,7 @@ function smallCounts() {
       privateImports: 5,
       wrongDirection: 3,
       cycleEdges: 4,
+      rustDirection: 2,
     },
     'truth-index': {
       duplicates: 2,

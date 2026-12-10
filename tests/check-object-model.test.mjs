@@ -179,7 +179,7 @@ test('the ratchet tracks writers of multiple-writer facts and holds without an e
   assert.equal(tree.run().status, 0);
 });
 
-test('typed refusal construction counts are floors', (t) => {
+test('each typed refusal construction site is a floor', (t) => {
   const tree = ratchetRoot(t, fixture(), refusals);
   assert.equal(tree.run('--write-baseline').status, 0);
   tree.write(
@@ -188,7 +188,10 @@ test('typed refusal construction counts are floors', (t) => {
   );
   const fell = tree.run('--write-baseline');
   assert.equal(fell.status, 1);
-  assert.match(fell.stderr, /refusal ARefusal construction sites fell 1 < 2/);
+  assert.match(
+    fell.stderr,
+    /refusal site apps\/nanocore\/src\/refusals\.ts\|refuse\|ARefusal\|[0-9a-f]{16} fell 1 < 2/
+  );
 
   tree.write(
     'apps/nanocore/src/refusals.ts',
@@ -197,5 +200,21 @@ test('typed refusal construction counts are floors', (t) => {
   assert.equal(tree.run().status, 0);
   assert.equal(tree.run('--write-baseline').status, 0);
   tree.write('apps/nanocore/src/refusals.ts', refusals);
-  assert.match(tree.run().stderr, /fell 2 < 3/);
+  assert.match(tree.run().stderr, /refusal site [^ ]*\|more\|ARefusal\|[0-9a-f]{16} fell 0 < 1/);
+});
+
+test('a removed refusal is not paid for by a different refusal in the same operation', (t) => {
+  const tree = ratchetRoot(
+    t,
+    fixture(),
+    "class ARefusal extends Error {}\nexport function refuse(x) { if (x) throw new ARefusal('unsupported'); return 1; }\n"
+  );
+  assert.equal(tree.run('--write-baseline').status, 0);
+  tree.write(
+    'apps/nanocore/src/refusals.ts',
+    "class ARefusal extends Error {}\nexport function refuse(x) { if (x) throw new TypeError('unsupported'); if (!x) throw new ARefusal('absent'); return 1; }\n"
+  );
+  const swapped = tree.run();
+  assert.equal(swapped.status, 1);
+  assert.match(swapped.stderr, /refusal site [^ ]*\|refuse\|ARefusal\|[0-9a-f]{16} fell 0 < 1/);
 });

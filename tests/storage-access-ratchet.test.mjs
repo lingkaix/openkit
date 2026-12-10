@@ -1150,3 +1150,21 @@ test('the storage scan refuses an owner map whose port sits outside its owner', 
     /Cannot read owner map: port P02 path apps\/nanocore\/src\/feature\/use\.ts is owned by Database/
   );
 });
+
+test('a query candidate on a supplied connection outside Database is a site keyed by operation', () => {
+  const text =
+    'export function read(db) { return db.prepare("SELECT 1").get(); }\nexport function other(sqlite) { sqlite.exec("x"); cache.prepare(); }\n';
+  const kinds = Object.keys(storageAccessSites(path, text))
+    .map((key) => key.split('\t')[1])
+    .sort();
+  assert.deepEqual(kinds, ['query:exec', 'query:prepare']);
+  assert.deepEqual(storageAccessSites(path, text, { databaseOwned: true }), {});
+  const moved = storageAccessSites(
+    path,
+    'export function write(db) { return db.prepare("SELECT 1").get(); }\n'
+  );
+  assert.notDeepEqual(
+    Object.keys(moved),
+    Object.keys(storageAccessSites(path, text)).filter((key) => key.includes('query:prepare'))
+  );
+});

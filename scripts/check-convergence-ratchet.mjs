@@ -17,7 +17,7 @@ const checkers = [
   {
     id: 'module-deps',
     script: 'scripts/check-module-deps.mjs',
-    countKeys: ['privateImports', 'wrongDirection', 'cycleEdges'],
+    countKeys: ['privateImports', 'wrongDirection', 'cycleEdges', 'rustDirection'],
   },
   {
     id: 'truth-index',

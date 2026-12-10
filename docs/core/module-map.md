@@ -64,25 +64,26 @@ The JSON field `allowedDependencies` uses `from` for the importing owner and `to
 - Worker Shim may import Harness adapter.
 - Entry may import History, Identity, Policy, Workspace, Supply, Knowledge, Light Apps, Execution, Hosts, Gateway, Vault, Channels.
 
-An allowed entry can narrow its edge. `targets` limits the target paths, `importers` limits the importing paths, and `symbols` limits the imported names and requires a package export entry. The guest credential helper `packages/worker-shim/src/credential-helper-agent.ts` may import only `createPrivateTree` and `removePrivateTree` from `@openkit/storage/private-tree`; a target named under `symbols` imports no perimeter file. Type-only imports follow the same directions as value imports.
+An allowed entry can narrow its edge. `targets` limits the target paths, `importers` limits the importing paths, and `symbols` limits the imported names and comes with `importers` and one exact `specifier`; a re-export, another specifier or a file that forwards a restricted name does not pass. The guest credential helper `packages/worker-shim/src/credential-helper-agent.ts` may import only `createPrivateTree` and `removePrivateTree` from `@openkit/storage/private-tree` and may not export them again; a target named under `symbols` imports no perimeter file. Type-only imports follow the same directions as value imports.
 
 ## Check Semantics
 
 The checker parses each TypeScript or JavaScript perimeter file with the TypeScript parser. It reads import and re-export declarations, `import(...)`, `require(...)` and `import("...")` type references. It resolves relative specifiers and `@openkit/*` package specifiers through each package's `exports`; a subpath that no entry exports resolves to the file itself and is private. For a Rust perimeter file it reads direct `crate::name` paths and `mod name;` declarations outside test items and checks their direction only.
 
-These conditions are hard errors: an unowned or doubly owned path, a port whose path is outside its owner or whose named export does not exist, a narrowing path outside its owner, a restricted target that imports a perimeter file, and an import from a package into an app.
+These conditions are hard errors: an unowned or doubly owned path, a port whose path is outside its owner or whose named export does not exist, a narrowing path outside its owner, a restricted target that imports a perimeter file, a restricted name that its importer exports again, and an import from a package into an app.
 
 These conditions are identity keys:
 
 - `privateImports`: importer, target and imported symbol (`*` for a namespace, side-effect or dynamic import), counted per import.
-- `wrongDirection`: importer and target, for a cross-owner edge whose owner pair is not allowed.
+- `wrongDirection`: importer and target, for a TypeScript or JavaScript cross-owner edge whose owner pair is not allowed.
+- `rustDirection`: importer and target, for a Rust cross-owner pair whose owner pair is not allowed.
 - `cycleEdges`: importer and target, for a value import inside a strongly connected component of the value-import graph.
 
-`scripts/module-boundary-baseline.json` holds the existing keys as allowances. A new key or a higher count fails. A missing key or a lower count also fails until the baseline shrinks; `--write-baseline` only removes keys or lowers counts. `--seed` writes a baseline only when none exists. The checker prints the three totals for the convergence ratchet.
+`scripts/module-boundary-baseline.json` holds the existing keys as allowances. A new key or a higher count fails. A missing key or a lower count also fails until the baseline shrinks; `--write-baseline` only removes keys or lowers counts. `--seed` writes a baseline only when none exists. The checker prints the four totals for the convergence ratchet.
 
 ## Operations
 
-The JSON field `operations` names the operation registry of the Database writer (`transactionHandlers` in `apps/nanocore/src/storage/control-store-worker.ts`) and gives each registry key its one deciding owner. A registry key without an owner, an owner entry without a key, an unknown owner, or a second reference to the registry besides its single dispatch site is a hard error.
+The JSON field `operations` names the operation registry of the Database writer (`transactionHandlers` in `apps/nanocore/src/storage/control-store-worker.ts`), the function whose transaction acknowledges a dispatched request (`flush`), the file families that the writer opens, and one entry per registry key. An entry gives the one deciding owner and the file families that the operation may run on. An entry named `<key>/<subkind>` covers one request subkind whose deciding owner differs from the key's owner, whose families extend the key's families, or whose request another function acknowledges (`acknowledgement`); the request codecs and guards stay the home of finer per-stage placement. These conditions are hard errors: a registry key without an entry, an entry without a key, an unknown owner or family, a subkind whose literal appears in no perimeter source, an acknowledgement that names no function of the registry file, an exported registry, a second reference to the registry besides its single dispatch, a dispatch function that is exported or called other than once inside the acknowledging function, and a key whose handler refuses every scope but one at its top level while its entry declares other families.
 
 ## Bridge Files
 

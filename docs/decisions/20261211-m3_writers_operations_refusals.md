@@ -8,7 +8,7 @@ ruling: ENG-MODULE-FIRST-1210, ENG-M-PRIMARY-1210, SUP-M2-SCOPE-1210 (M3 unit K6
 discussion: "Convergence Phase M: M1 module map, M2 compare-plan and the M3 minimum for Phase R"
 supersedes: none
 ---
-# Track Fact Writers, Give Each Database Operation One Owner, and Keep Refusals as Floors (M3 K6)
+# Track Fact Writers, Declare Each Database Operation's Owner, Files and Acknowledgement, and Keep Each Refusal (M3 K6)
 
 ## Question
 
@@ -18,31 +18,39 @@ Before Phase R fills owners in parallel, how does the repository make sure that 
 
 - Keep the two object-model totals. Rejected: a fill can add a writer to a fact that already has two writers, or move a hold, without changing either total.
 - A new operation registry in code with owner, file family and transaction per key. Rejected: M3 creates no registry on the current branch; the D2 registry `transactionHandlers` already holds the 80 operations and dispatches each request through one FULL transaction.
-- Record each operation's file family. Rejected for now: every handler runs on the bound database of its own request through the single dispatch, so a per-key file family adds no check today; the fill that adds a cross-file operation adds it.
-- Keep the members and holds by identity, give each registry key one deciding owner in the module map with a single-dispatch check, and keep typed refusal constructions as floors. Chosen.
+- Give each key only one owner. Rejected: one key can serve request subkinds with another deciding owner or another file (for example `transition` selects the User, Workspace or Core file for `command-receipt` and requires Core for `scheduler-work`), and one subkind (`app-kernel` rollback) is acknowledged outside the normal flush.
+- Declare every stage of every subkind in the map. Rejected: the request codecs and guards already decide per-stage placement (for example the 48 `standalone-audit` stages), so a copy in the map would be a second home for the same fact (DM-1).
+- Keep refusals as one floor per refusal class. Rejected: removing one refusal and adding an unrelated one of the same class keeps the count, so a known refusal can disappear without review.
+- Keep the members and holds by identity, declare for each registry key (and each subkind that changes the owner, extends the families or has another acknowledgement) its deciding owner, file families and acknowledging function, check the private registry and its single dispatch inside the acknowledging function, and keep each typed refusal construction site as a floor. Chosen.
 
 ## Criteria
 
 - Engineering Doctrine D-P6, D-P11, D-P13 and D-P15; AGENTS.md Q-2, Q-7 and V-5; `docs/core/fault-tolerance.md` Invariants on unknown outcomes and acknowledgement.
-- M3 minimum K6: track the members of the 29 multiple-writer facts and 4 holds without an exit, baseline the 80 operation keys with one deciding owner, and preserve each refusal until its owning replacement passes.
+- M3 minimum K6: track the members of the 29 multiple-writer facts and 4 holds without an exit, baseline the 80 operation selectors, check one deciding owner, file family and acknowledging transaction per operation or subkind, and preserve each existing refusal until its owning replacement passes.
 
 ## Choice
 
-`scripts/check-object-model.mjs` compares, in repository mode, the writers (`operation @ citation path`) of each multiple-writer fact, the holds without an exit, and the production construction count of each `new <Name>Refusal(...)` class with `scripts/object-model-baseline.json`. New writers and holds fail; removed ones fail until `--write-baseline` shrinks them. Refusal counts are floors: a lower count fails, `--write-baseline` only raises a floor, and lowering one is a reviewed edit. `docs/core/module-map.json` gains `operations`: the registry location and the deciding owner of each of its 80 keys, from the M2 handler table. `scripts/check-module-deps.mjs` fails on a key without an owner, an owner entry without a key, an unknown owner, or a second reference to the registry besides its dispatch.
+`scripts/check-object-model.mjs` compares, in repository mode, the writers (`operation @ citation path`) of each multiple-writer fact, the holds without an exit, and each production `new <Name>Refusal(...)` construction site, keyed by file, enclosing operation, class and call, with `scripts/object-model-baseline.json`. New writers and holds fail; removed ones fail until `--write-baseline` shrinks them. Each refusal site is a floor: a removed or changed site fails, `--write-baseline` only adds sites, and removing one is a reviewed baseline edit that cites the replacement's passing witness.
+
+`docs/core/module-map.json` gains `operations`: the registry location, its acknowledging function `flush`, the eight file families that the writer opens (`app`, `communication`, `core`, `nanohost`, `server-work`, `unscoped`, `user`, `workspace`), and 120 entries. The 80 key entries keep the M2 deciding owners and declare the families of the operation's unspecialized path. The 40 `<key>/<subkind>` entries cover the subkinds with another deciding owner (for example `transition/scheduler-work` by Execution, `server-work-owner/admit-call` by Gateway, `nanohost-owner/capture-gate` by Files), with families beyond the key's (for example `capability/user-permission` on the User file, `execution-attempt/simulator-final` on the NanoHost file), or with another acknowledgement (`app-kernel/rollback` by `maintainDatabase`). `scripts/check-module-deps.mjs` fails on a key without an entry, an entry without a key, an unknown owner or family, a subkind literal that no perimeter source contains, an acknowledgement that is not a function of the registry file, an exported registry, a second registry reference besides the dispatch, a dispatch function that is exported or not called exactly once inside `flush`, and a key whose handler has a single top-level scope guard that disagrees with its declared families.
 
 ## Premises
 
 - The current registry keys equal the 80 keys of the M2 D2 handler table; each M2 key has exactly one semantic owner.
-- M3 counted 7 production typed-refusal construction sites with a rule that its sources do not state. The floor counts every production `new <Name>Refusal(...)` site (316 sites in 16 classes), a superset that keeps the 7 whatever their rule.
+- M3 counted 7 production typed-refusal construction sites with a rule that its sources do not state. The floor keeps every production `new <Name>Refusal(...)` site (316 sites in 307 keys, 16 classes), a superset that keeps the 7 if they use that form; a refusal returned in another form (an error code value, an untyped `Error`) is outside this check.
+- The families and subkinds come from a read-only survey of every handler and its callees at `b13306648` (each row cites the guard line); all 44 handlers with a single top-level scope guard agree with the declared families. Normal requests commit in the FULL transaction of the selected file before `flush` acknowledges them; reads of other files inside a handler are query-only peer reads, not second commits.
+- These checks are drift ratchets for cooperating agents, as stated in `docs/decisions/20261211-m3_database_handle_ratchet.md`.
 
 ## Effects
 
 - `scripts/check-object-model.mjs`: repository mode with the member, hold and refusal ratchet; `--root` and `--write-baseline` options; a positional model path still validates only. The printed counts are unchanged.
-- `scripts/object-model-baseline.json`: new; 29 facts with 99 writers, 4 holds, 16 refusal floors.
+- `scripts/object-model-baseline.json`: new; 29 facts with 99 writers, 4 holds, 307 refusal site keys (316 sites).
 - `docs/core/object-model.md`: describes the ratchet.
-- `docs/core/module-map.json` and `docs/core/module-map.md`: new `operations` section.
-- `scripts/check-module-deps.mjs`: the operation owner and single-dispatch check.
+- `docs/core/module-map.json` and `docs/core/module-map.md`: new `operations` section with `registry`, `families` and `entries`.
+- `scripts/check-module-deps.mjs`: the operation entry, private-registry, single-dispatch and acknowledgement checks.
 
 ## Reasoning
 
-Identity keys turn the two totals into reviewable members, as K1 and K2 did for imports. The deciding owner of an operation has one home next to the owner of each path, so a fill that moves an operation changes one map entry. A refusal is the fail-closed behavior that a fill must keep until its replacement passes (V-5); a floor makes its removal a reviewed change instead of a silent one. Keying the floor by class, not by file, lets a fill move a refusal between files without churn.
+Identity keys turn the two totals into reviewable members, as K1 and K2 did for imports. The deciding owner of an operation has one home next to the owner of each path, so a fill that moves an operation changes one map entry. A refusal is the fail-closed behavior that a fill must keep until its replacement passes (V-5); a floor makes its removal a reviewed change instead of a silent one. Keying each refusal by its site makes a fill that moves a refusal show the removal and the addition in one reviewed baseline diff; a class count could not show which refusal went away.
+
+The independent review of the first version found three gaps, all closed with regression tests: an unrelated refusal of the same class paid for a removed one; an exported registry let a second file dispatch without any check failing; and the map gave one owner per key with no file family or acknowledgement. The survey also found that the M2 owner of six keys (`schema-application`, `recovery-history`, `recovery-safety`, `recovery-move-out`, `recovery-cleanup`, `nanohost-epoch-kernel`) prepares or executes a decision that another module computes (Knowledge, Execution or Vault), and that `write` applies a restore tuple that Workspace decides. These entries keep the reviewed M2 owners; the V release review and the owner reviews decide whether to move them.

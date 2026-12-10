@@ -223,3 +223,13 @@ test('the Main census resolves factory aliases, keeps SQLite opens apart, and ke
   const two = mainSyncApiSites('main.ts', 'function a() {}\nfunction b() { getCoreDb(); }\n');
   assert.notDeepEqual(Object.keys(one), Object.keys(two));
 });
+
+test('the Main census fences a query candidate on a supplied connection', () => {
+  const kinds = Object.keys(
+    mainSyncApiSites(
+      'main.ts',
+      "export function run(sqlite) { sqlite.prepare('SELECT 1').get(); }\n"
+    )
+  ).map((key) => key.split('\t')[1]);
+  assert.deepEqual(kinds, ['query:prepare']);
+});

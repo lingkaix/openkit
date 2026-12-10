@@ -1,12 +1,15 @@
 #!/usr/bin/env node
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import process from 'node:process';
 import ts from 'typescript6';
 import { assignOwners } from './check-module-deps.mjs';
+import { enclosingOperation } from './validate-storage-access.mjs';
 
 const scriptRoot = path.resolve(path.dirname(new URL(import.meta.url).pathname), '..');
 const BASELINE_KIND = 'openkit-object-model-baseline/v1';
+const printer = ts.createPrinter({ removeComments: true });
 const cli = parseCli(process.argv.slice(2));
 const repoRoot = cli.root;
 const modelPath = cli.modelPath ?? path.join(repoRoot, 'docs/core/object-model.json');
@@ -215,7 +218,7 @@ if (errors.length > 0) {
 }
 
 if (cli.ratchet) {
-  const failures = ratchet(identityKeys(model), refusalCounts(repoRoot));
+  const failures = ratchet(identityKeys(model), refusalSites(repoRoot));
   if (failures.length > 0) {
     for (const failure of failures) console.error(`object-model ratchet: ${failure}`);
     process.exit(1);
@@ -238,8 +241,8 @@ function identityKeys(value) {
   return { facts, holds };
 }
 
-/** Production construction sites of each typed refusal class (`new <Name>Refusal(...)`). */
-function refusalCounts(root) {
+/** Production typed-refusal construction sites (`new <Name>Refusal(...)`), keyed by file, operation, class and call. */
+function refusalSites(root) {
   const assigned = assignOwners(root);
   if (!assigned.ok) {
     console.error(`object-model ratchet: cannot read owner map: ${assigned.errors[0]}`);
@@ -252,7 +255,7 @@ function refusalCounts(root) {
       file,
       fs.readFileSync(path.join(root, file), 'utf8'),
       ts.ScriptTarget.Latest,
-      false
+      true
     );
     const visit = (node) => {
       if (
@@ -260,7 +263,10 @@ function refusalCounts(root) {
         ts.isIdentifier(node.expression) &&
         /^[A-Z]\w*Refusal$/.test(node.expression.text)
       ) {
-        counts[node.expression.text] = (counts[node.expression.text] ?? 0) + 1;
+        const call = printer.printNode(ts.EmitHint.Expression, node, source).trim();
+        const hash = createHash('sha256').update(call).digest('hex').slice(0, 16);
+        const key = `${file}|${enclosingOperation(node)}|${node.expression.text}|${hash}`;
+        counts[key] = (counts[key] ?? 0) + 1;
       }
       ts.forEachChild(node, visit);
     };
@@ -270,8 +276,8 @@ function refusalCounts(root) {
 }
 
 /**
- * Members and holds only shrink. Refusal counts are floors: a removed construction site fails
- * until its owner's replacement passes and an independently reviewed change lowers the floor.
+ * Members and holds only shrink. Each refusal site is a floor: a removed or changed construction
+ * site fails until its owner's replacement passes and an independently reviewed change removes it.
  */
 function ratchet(actual, refusals) {
   const failures = [];
@@ -297,18 +303,18 @@ function ratchet(actual, refusals) {
     if (!allowed.holds[key]) failures.push(`new hold without exit ${key}`);
   for (const key of Object.keys(allowed.holds))
     if (!actual.holds[key]) stale.push(`hold without exit ${key}`);
-  for (const [name, floor] of Object.entries(allowed.refusals)) {
-    if ((refusals[name] ?? 0) < floor) {
+  for (const [key, floor] of Object.entries(allowed.refusals)) {
+    if ((refusals[key] ?? 0) < floor) {
       failures.push(
-        `refusal ${name} construction sites fell ${refusals[name] ?? 0} < ${floor}; lower the floor only with the replacement's passing witness and an independent review`
+        `refusal site ${key} fell ${refusals[key] ?? 0} < ${floor}; remove it from the baseline only with the replacement's passing witness and an independent review`
       );
     }
   }
   if (cli.write) {
     if (failures.length > 0) return failures;
     const raised = { ...allowed.refusals };
-    for (const [name, count] of Object.entries(refusals))
-      raised[name] = Math.max(raised[name] ?? 0, count);
+    for (const [key, count] of Object.entries(refusals))
+      raised[key] = Math.max(raised[key] ?? 0, count);
     const next = {
       kind: BASELINE_KIND,
       facts: actual.facts,

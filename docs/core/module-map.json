@@ -1263,7 +1263,8 @@
       "to": "Files",
       "importers": ["packages/worker-shim/src/credential-helper-agent.ts"],
       "targets": ["packages/storage/src/private-tree.ts"],
-      "symbols": ["createPrivateTree", "removePrivateTree"]
+      "symbols": ["createPrivateTree", "removePrivateTree"],
+      "specifier": "@openkit/storage/private-tree"
     },
     {
       "from": "Entry",
@@ -1346,89 +1347,501 @@
   "operations": {
     "registry": {
       "path": "apps/nanocore/src/storage/control-store-worker.ts",
-      "name": "transactionHandlers"
+      "name": "transactionHandlers",
+      "acknowledgement": "flush"
     },
-    "owners": {
-      "access-token-lifecycle": "Identity",
-      "access-token-verification": "Identity",
-      "admin-recovery": "Identity",
-      "app-kernel": "Light Apps",
-      "automation-scanner": "Execution",
-      "backend-session": "Execution",
-      "better-auth": "Identity",
-      "boot-audit": "Database",
-      "bootstrap-consume": "Identity",
-      "bootstrap-ensure": "Identity",
-      "capability": "Gateway",
-      "communication-kernel": "Channels",
-      "communication-owner": "Channels",
-      "core-journal": "Execution",
-      "core-sharing": "Workspace",
-      "evaluation-candidate": "History",
-      "event": "History",
-      "execution-attempt": "Execution",
-      "generative-presentation": "Light Apps",
-      "goal": "History",
-      "harness-lifecycle": "Execution",
-      "item": "History",
-      "journal": "Execution",
-      "local-identity": "Identity",
-      "material": "Files",
-      "nanohost-epoch-kernel": "Hosts",
-      "nanohost-first-submission": "Execution",
-      "nanohost-owner": "Hosts",
-      "nanohost-terminal-release": "Execution",
-      "nanohost-transport": "Hosts",
-      "observation": "History",
-      "pending": "History",
-      "private-workspace": "Workspace",
-      "products": "History",
-      "project-cleanup": "Execution",
-      "provenance": "Execution",
-      "publication": "History",
-      "recovery-capture": "Workspace",
-      "recovery-capture-pin": "Workspace",
-      "recovery-cleanup": "Workspace",
-      "recovery-history": "Workspace",
-      "recovery-move-out": "Workspace",
-      "recovery-safety": "Workspace",
-      "recovery-source-reactivation": "Workspace",
-      "recovery-target-preparation": "Workspace",
-      "recovery-target-registration": "Workspace",
-      "remote-mcp-audit": "Entry",
-      "repair-kernel": "Gateway",
-      "resolved-agent-setup": "Supply",
-      "review": "History",
-      "runtime-target": "Hosts",
-      "schema-application": "Database",
-      "scoped-notebook-sql": "Knowledge",
-      "security-trigger": "History",
-      "server-admin-token-default": "Identity",
-      "server-work-kernel": "History",
-      "server-work-owner": "History",
-      "standalone-audit": "Database",
-      "terminal": "History",
-      "thread-read-membership": "Identity",
-      "transition": "Database",
-      "vault": "Vault",
-      "worker-control-evidence": "Execution",
-      "worker-control-final-status": "Execution",
-      "worker-control-heartbeat": "Execution",
-      "worker-control-record": "Execution",
-      "worker-image": "Execution",
-      "worker-storage-binding": "Execution",
-      "workspace-apply-plan": "Files",
-      "workspace-backend-handoff": "Files",
-      "workspace-baseline": "Files",
-      "workspace-capture": "Files",
-      "workspace-deletion": "Workspace",
-      "workspace-queue-input": "Execution",
-      "workspace-recovery-decision": "Workspace",
-      "workspace-review-decision": "Files",
-      "workspace-review-finish": "Files",
-      "workspace-stage-review": "Files",
-      "workspace-takeover": "Workspace",
-      "write": "Database"
+    "families": [
+      "app",
+      "communication",
+      "core",
+      "nanohost",
+      "server-work",
+      "unscoped",
+      "user",
+      "workspace"
+    ],
+    "entries": {
+      "access-token-lifecycle": {
+        "owner": "Identity",
+        "files": ["core"]
+      },
+      "access-token-verification": {
+        "owner": "Identity",
+        "files": ["core"]
+      },
+      "admin-recovery": {
+        "owner": "Identity",
+        "files": ["core"]
+      },
+      "app-kernel": {
+        "owner": "Light Apps",
+        "files": ["app"]
+      },
+      "app-kernel/rollback": {
+        "owner": "Light Apps",
+        "files": ["app"],
+        "acknowledgement": "maintainDatabase"
+      },
+      "automation-scanner": {
+        "owner": "Execution",
+        "files": ["core"]
+      },
+      "backend-session": {
+        "owner": "Execution",
+        "files": ["nanohost"]
+      },
+      "better-auth": {
+        "owner": "Identity",
+        "files": ["core"]
+      },
+      "boot-audit": {
+        "owner": "Database",
+        "files": ["core"]
+      },
+      "bootstrap-consume": {
+        "owner": "Identity",
+        "files": ["core"]
+      },
+      "bootstrap-ensure": {
+        "owner": "Identity",
+        "files": ["core"]
+      },
+      "capability": {
+        "owner": "Gateway",
+        "files": ["workspace"]
+      },
+      "capability/checkpoint": {
+        "owner": "Execution",
+        "files": ["workspace"]
+      },
+      "capability/server-permission": {
+        "owner": "Gateway",
+        "files": ["core"]
+      },
+      "capability/user-audit": {
+        "owner": "Gateway",
+        "files": ["user"]
+      },
+      "capability/user-participant-audit": {
+        "owner": "Gateway",
+        "files": ["user"]
+      },
+      "capability/user-permission": {
+        "owner": "Gateway",
+        "files": ["user"]
+      },
+      "communication-kernel": {
+        "owner": "Channels",
+        "files": ["core"]
+      },
+      "communication-owner": {
+        "owner": "Channels",
+        "files": ["communication"]
+      },
+      "core-journal": {
+        "owner": "Execution",
+        "files": ["core"]
+      },
+      "core-sharing": {
+        "owner": "Workspace",
+        "files": ["core"]
+      },
+      "evaluation-candidate": {
+        "owner": "History",
+        "files": ["workspace"]
+      },
+      "event": {
+        "owner": "History",
+        "files": ["workspace"]
+      },
+      "execution-attempt": {
+        "owner": "Execution",
+        "files": ["core"]
+      },
+      "execution-attempt/simulator-final": {
+        "owner": "Execution",
+        "files": ["nanohost"]
+      },
+      "generative-presentation": {
+        "owner": "Light Apps",
+        "files": ["workspace"]
+      },
+      "goal": {
+        "owner": "History",
+        "files": ["workspace"]
+      },
+      "harness-lifecycle": {
+        "owner": "Execution",
+        "files": ["core"]
+      },
+      "item": {
+        "owner": "History",
+        "files": ["workspace"]
+      },
+      "journal": {
+        "owner": "Execution",
+        "files": ["workspace"]
+      },
+      "local-identity": {
+        "owner": "Identity",
+        "files": ["core"]
+      },
+      "material": {
+        "owner": "Files",
+        "files": ["workspace"]
+      },
+      "nanohost-epoch-kernel": {
+        "owner": "Hosts",
+        "files": ["core"]
+      },
+      "nanohost-first-submission": {
+        "owner": "Execution",
+        "files": ["core"]
+      },
+      "nanohost-owner": {
+        "owner": "Hosts",
+        "files": ["nanohost"]
+      },
+      "nanohost-owner/backend-session": {
+        "owner": "Execution",
+        "files": ["nanohost"]
+      },
+      "nanohost-owner/backend-session-materialize": {
+        "owner": "Execution",
+        "files": ["nanohost"]
+      },
+      "nanohost-owner/capture-gate": {
+        "owner": "Files",
+        "files": ["nanohost"]
+      },
+      "nanohost-owner/cleanup-only-classification": {
+        "owner": "Execution",
+        "files": ["nanohost"]
+      },
+      "nanohost-owner/harness-idle-sandbox": {
+        "owner": "Execution",
+        "files": ["nanohost"]
+      },
+      "nanohost-owner/harness-lifecycle": {
+        "owner": "Execution",
+        "files": ["nanohost"]
+      },
+      "nanohost-owner/harness-turn-lifecycle": {
+        "owner": "Execution",
+        "files": ["nanohost"]
+      },
+      "nanohost-owner/prepared-image-result": {
+        "owner": "Execution",
+        "files": ["nanohost"]
+      },
+      "nanohost-owner/recovery-classification": {
+        "owner": "Execution",
+        "files": ["nanohost"]
+      },
+      "nanohost-owner/sandbox-release-refusal-detach": {
+        "owner": "Execution",
+        "files": ["nanohost"]
+      },
+      "nanohost-owner/sandbox-release-refusal-drain": {
+        "owner": "Execution",
+        "files": ["nanohost"]
+      },
+      "nanohost-owner/undelivered-refusal-successor": {
+        "owner": "Execution",
+        "files": ["nanohost"]
+      },
+      "nanohost-owner/worker-image": {
+        "owner": "Execution",
+        "files": ["nanohost"]
+      },
+      "nanohost-owner/worker-storage-binding": {
+        "owner": "Execution",
+        "files": ["nanohost"]
+      },
+      "nanohost-owner/worker-storage-purge": {
+        "owner": "Execution",
+        "files": ["nanohost"]
+      },
+      "nanohost-terminal-release": {
+        "owner": "Execution",
+        "files": ["core"]
+      },
+      "nanohost-transport": {
+        "owner": "Hosts",
+        "files": ["core"]
+      },
+      "observation": {
+        "owner": "History",
+        "files": ["workspace"]
+      },
+      "pending": {
+        "owner": "History",
+        "files": ["workspace"]
+      },
+      "private-workspace": {
+        "owner": "Workspace",
+        "files": ["core"]
+      },
+      "products": {
+        "owner": "History",
+        "files": ["workspace"]
+      },
+      "project-cleanup": {
+        "owner": "Execution",
+        "files": ["workspace"]
+      },
+      "provenance": {
+        "owner": "Execution",
+        "files": ["workspace"]
+      },
+      "publication": {
+        "owner": "History",
+        "files": ["workspace"]
+      },
+      "recovery-capture": {
+        "owner": "Workspace",
+        "files": ["workspace"]
+      },
+      "recovery-capture-pin": {
+        "owner": "Workspace",
+        "files": ["workspace"]
+      },
+      "recovery-cleanup": {
+        "owner": "Workspace",
+        "files": ["workspace"]
+      },
+      "recovery-history": {
+        "owner": "Workspace",
+        "files": ["workspace"]
+      },
+      "recovery-move-out": {
+        "owner": "Workspace",
+        "files": ["workspace"]
+      },
+      "recovery-safety": {
+        "owner": "Workspace",
+        "files": ["workspace"]
+      },
+      "recovery-source-reactivation": {
+        "owner": "Workspace",
+        "files": ["core"]
+      },
+      "recovery-source-reactivation/workspace": {
+        "owner": "Workspace",
+        "files": ["workspace"]
+      },
+      "recovery-target-preparation": {
+        "owner": "Workspace",
+        "files": ["core"]
+      },
+      "recovery-target-registration": {
+        "owner": "Workspace",
+        "files": ["core"]
+      },
+      "remote-mcp-audit": {
+        "owner": "Entry",
+        "files": ["core"]
+      },
+      "repair-kernel": {
+        "owner": "Gateway",
+        "files": ["core"]
+      },
+      "resolved-agent-setup": {
+        "owner": "Supply",
+        "files": ["workspace"]
+      },
+      "review": {
+        "owner": "History",
+        "files": ["workspace"]
+      },
+      "runtime-target": {
+        "owner": "Hosts",
+        "files": ["core"]
+      },
+      "schema-application": {
+        "owner": "Database",
+        "files": ["workspace"]
+      },
+      "scoped-notebook-sql": {
+        "owner": "Knowledge",
+        "files": ["core"]
+      },
+      "security-trigger": {
+        "owner": "History",
+        "files": ["core"]
+      },
+      "server-admin-token-default": {
+        "owner": "Identity",
+        "files": ["core"]
+      },
+      "server-work-kernel": {
+        "owner": "History",
+        "files": ["core"]
+      },
+      "server-work-kernel/decide": {
+        "owner": "Execution",
+        "files": ["core"]
+      },
+      "server-work-owner": {
+        "owner": "History",
+        "files": ["server-work"]
+      },
+      "server-work-owner/admit-call": {
+        "owner": "Gateway",
+        "files": ["server-work"]
+      },
+      "server-work-owner/admit-thread": {
+        "owner": "Execution",
+        "files": ["server-work"]
+      },
+      "server-work-owner/admit-turn": {
+        "owner": "Execution",
+        "files": ["server-work"]
+      },
+      "server-work-owner/claim-contact": {
+        "owner": "Gateway",
+        "files": ["server-work"]
+      },
+      "server-work-owner/settle-call": {
+        "owner": "Gateway",
+        "files": ["server-work"]
+      },
+      "server-work-owner/settle-usage": {
+        "owner": "Gateway",
+        "files": ["server-work"]
+      },
+      "server-work-owner/stage-knowledge": {
+        "owner": "Execution",
+        "files": ["server-work"]
+      },
+      "server-work-owner/write-route-lineage": {
+        "owner": "Gateway",
+        "files": ["server-work"]
+      },
+      "standalone-audit": {
+        "owner": "Database",
+        "files": ["core", "workspace"]
+      },
+      "standalone-audit/security.canary": {
+        "owner": "History",
+        "files": ["core"]
+      },
+      "terminal": {
+        "owner": "History",
+        "files": ["workspace"]
+      },
+      "thread-read-membership": {
+        "owner": "Identity",
+        "files": ["user"]
+      },
+      "transition": {
+        "owner": "Database",
+        "files": ["workspace"]
+      },
+      "transition/command-receipt": {
+        "owner": "Database",
+        "files": ["core", "user", "workspace"]
+      },
+      "transition/knowledge-work": {
+        "owner": "Knowledge",
+        "files": ["core", "workspace"]
+      },
+      "transition/scheduler-work": {
+        "owner": "Execution",
+        "files": ["core"]
+      },
+      "vault": {
+        "owner": "Vault",
+        "files": ["core"]
+      },
+      "vault/audit-insert": {
+        "owner": "Vault",
+        "files": ["core", "workspace"]
+      },
+      "vault/thread-login-remove": {
+        "owner": "Vault",
+        "files": ["workspace"]
+      },
+      "vault/use-create": {
+        "owner": "Vault",
+        "files": ["core", "workspace"]
+      },
+      "worker-control-evidence": {
+        "owner": "Execution",
+        "files": ["nanohost"]
+      },
+      "worker-control-final-status": {
+        "owner": "Execution",
+        "files": ["core"]
+      },
+      "worker-control-final-status/settle": {
+        "owner": "Execution",
+        "files": ["nanohost"]
+      },
+      "worker-control-heartbeat": {
+        "owner": "Execution",
+        "files": ["nanohost"]
+      },
+      "worker-control-record": {
+        "owner": "Execution",
+        "files": ["nanohost"]
+      },
+      "worker-image": {
+        "owner": "Execution",
+        "files": ["core"]
+      },
+      "worker-storage-binding": {
+        "owner": "Execution",
+        "files": ["core"]
+      },
+      "workspace-apply-plan": {
+        "owner": "Files",
+        "files": ["workspace"]
+      },
+      "workspace-backend-handoff": {
+        "owner": "Files",
+        "files": ["workspace"]
+      },
+      "workspace-baseline": {
+        "owner": "Files",
+        "files": ["workspace"]
+      },
+      "workspace-capture": {
+        "owner": "Files",
+        "files": ["workspace"]
+      },
+      "workspace-deletion": {
+        "owner": "Workspace",
+        "files": ["core"]
+      },
+      "workspace-queue-input": {
+        "owner": "Execution",
+        "files": ["workspace"]
+      },
+      "workspace-recovery-decision": {
+        "owner": "Workspace",
+        "files": ["workspace"]
+      },
+      "workspace-review-decision": {
+        "owner": "Files",
+        "files": ["workspace"]
+      },
+      "workspace-review-finish": {
+        "owner": "Files",
+        "files": ["workspace"]
+      },
+      "workspace-stage-review": {
+        "owner": "Files",
+        "files": ["workspace"]
+      },
+      "workspace-takeover": {
+        "owner": "Workspace",
+        "files": ["workspace"]
+      },
+      "write": {
+        "owner": "Database",
+        "files": ["app", "core", "unscoped", "user", "workspace"]
+      }
     }
   }
 }

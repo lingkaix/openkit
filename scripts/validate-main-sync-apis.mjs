@@ -13,6 +13,7 @@ import {
   enclosingOperation,
   factoryMember,
   handleFactoryCall,
+  queryCandidateCall,
 } from './validate-storage-access.mjs';
 
 const entrypoint = 'apps/nanocore/src/index.ts';
@@ -132,16 +133,23 @@ export function mainSyncApiSites(path, text) {
   const visit = (node) => {
     if (ts.isCallExpression(node) || ts.isNewExpression(node)) {
       const factory = handleFactoryCall(node, origin);
-      const kind = factory ? `handle:${factory}` : origin(node.expression);
+      const query = factory ? undefined : queryCandidateCall(node, source);
+      const kind = factory
+        ? `handle:${factory}`
+        : query
+          ? `query:${query}`
+          : origin(node.expression);
       if (
         factory ||
+        query ||
         kind === 'sqlite:constructor' ||
         kind === 'atomics:wait' ||
         /^(?:fs|crypto|zlib):.*Sync$/.test(kind ?? '') ||
         /^child_process:(?:execSync|execFileSync|spawnSync)$/.test(kind ?? '')
       ) {
         const expression = printer.printNode(ts.EmitHint.Expression, node, source).trim();
-        const identity = factory ? `${enclosingOperation(node)}\n${expression}` : expression;
+        const identity =
+          factory || query ? `${enclosingOperation(node)}\n${expression}` : expression;
         const key = `${path}\t${kind}\t${createHash('sha256').update(identity).digest('hex')}`;
         sites[key] = (sites[key] ?? 0) + 1;
       }

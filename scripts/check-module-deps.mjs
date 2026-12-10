@@ -16,7 +16,7 @@ const REPO_ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
 const MAP_REL = 'docs/core/module-map.json';
 const BASELINE_REL = 'scripts/module-boundary-baseline.json';
 const BASELINE_KIND = 'openkit-module-boundary-baseline/v1';
-const COUNT_KEYS = ['privateImports', 'wrongDirection', 'cycleEdges'];
+const COUNT_KEYS = ['privateImports', 'wrongDirection', 'cycleEdges', 'rustDirection'];
 const SKIP_DIRS = new Set(['node_modules', 'dist', 'target', 'coverage']);
 const GRAPH = /\.(?:[mc]?[jt]sx?)$/;
 
@@ -124,31 +124,46 @@ export function analyzeModuleDeps(root, mapPath) {
         }
       }
     }
-    if (edge.symbols) for (const target of edge.targets) restricted.add(target);
+    if (edge.symbols) {
+      for (const target of edge.targets) restricted.add(target);
+      for (const importer of edge.importers ?? []) {
+        for (const name of forwardedNames(join(root, importer), importer, edge.specifier)) {
+          if (edge.symbols.includes(name)) {
+            errors.push(
+              `restricted name ${name} is forwarded by ${importer}; only that file may use it`
+            );
+          }
+        }
+      }
+    }
     const key = `${edge.from}->${edge.to}`;
     const rules = allowed.get(key) ?? [];
     rules.push({
       targets: edge.targets ? new Set(edge.targets) : null,
       importers: edge.importers ? new Set(edge.importers) : null,
       symbols: edge.symbols ? new Set(edge.symbols) : null,
+      specifier: edge.specifier ?? null,
     });
     allowed.set(key, rules);
   }
   if (errors.length > 0) return { ok: false, errors };
-  /** A rule with `symbols` admits only those names, through a package export entry. */
-  const permits = (from, to, target, importer, symbol, viaPackageExport) =>
+  /** A rule with `symbols` admits only those names, imported (not re-exported) through its exact specifier. */
+  const permits = (from, to, target, importer, binding) =>
     from === to ||
     (allowed.get(`${from}->${to}`) ?? []).some(
       (rule) =>
         (rule.targets === null || rule.targets.has(target)) &&
         (rule.importers === null || rule.importers.has(importer)) &&
-        (rule.symbols === null || (viaPackageExport && rule.symbols.has(symbol)))
+        (rule.symbols === null ||
+          (binding.form === 'import' &&
+            binding.specifier === rule.specifier &&
+            rule.symbols.has(binding.symbol)))
     );
 
   if (map.operations) errors.push(...checkOperations(root, map.operations, owners));
   if (errors.length > 0) return { ok: false, errors };
   const packages = readPackages(root);
-  const keys = { privateImports: {}, wrongDirection: {}, cycleEdges: {} };
+  const keys = { privateImports: {}, wrongDirection: {}, cycleEdges: {}, rustDirection: {} };
   const graph = new Map();
   const dependsOn = new Map();
   for (const importer of owners.keys()) {
@@ -156,8 +171,8 @@ export function analyzeModuleDeps(root, mapPath) {
     if (importer.endsWith('.rs')) {
       for (const target of rustReferences(join(root, importer), importer)) {
         if (target === importer || !owners.has(target)) continue;
-        if (!permits(from, owners.get(target), target, importer, '*', false)) {
-          keys.wrongDirection[`${importer}|${target}`] = 1;
+        if (!permits(from, owners.get(target), target, importer, { symbol: '*' })) {
+          keys.rustDirection[`${importer}|${target}`] = 1;
         }
       }
       continue;
@@ -186,7 +201,7 @@ export function analyzeModuleDeps(root, mapPath) {
         resolved.viaPackageExport ||
         (binding.symbol !== '*' && exported !== undefined && exported.has(binding.symbol));
       if (!isPublic) bump(keys.privateImports, `${importer}|${target}|${binding.symbol}`);
-      if (!permits(from, to, target, importer, binding.symbol, resolved.viaPackageExport)) {
+      if (!permits(from, to, target, importer, binding)) {
         keys.wrongDirection[`${importer}|${target}`] = 1;
       }
     }
@@ -306,17 +321,38 @@ function validateMap(map) {
     }
   }
   if (map.operations !== undefined) {
-    const { registry, owners } = map.operations ?? {};
+    const { registry, families, entries } = map.operations ?? {};
+    rejectUnknownKeys(
+      map.operations ?? {},
+      ['registry', 'families', 'entries'],
+      'operations',
+      errors
+    );
     if (
       !isPlainObject(registry) ||
       !isRepoPath(registry.path) ||
       typeof registry.name !== 'string' ||
-      !isPlainObject(owners)
+      typeof registry.acknowledgement !== 'string' ||
+      !Array.isArray(families) ||
+      !families.every((family) => typeof family === 'string' && /^[a-z][a-z-]*$/.test(family)) ||
+      !isPlainObject(entries)
     ) {
-      errors.push('operations needs registry {path, name} and owners');
+      errors.push('operations needs registry {path, name, acknowledgement}, families and entries');
     } else {
-      for (const [key, owner] of Object.entries(owners)) {
-        if (!ids.has(owner)) errors.push(`operation ${key} owner ${owner} is not a module`);
+      for (const [key, entry] of Object.entries(entries)) {
+        if (
+          !isPlainObject(entry) ||
+          typeof entry.owner !== 'string' ||
+          !Array.isArray(entry.files) ||
+          entry.files.length === 0 ||
+          (entry.acknowledgement !== undefined && typeof entry.acknowledgement !== 'string')
+        ) {
+          errors.push(`operation ${key} needs owner and files`);
+          continue;
+        }
+        rejectUnknownKeys(entry, ['owner', 'files', 'acknowledgement'], `operation ${key}`, errors);
+        if (!ids.has(entry.owner))
+          errors.push(`operation ${key} owner ${entry.owner} is not a module`);
       }
     }
   }
@@ -327,7 +363,7 @@ function validateMap(map) {
   for (const edge of map.allowedDependencies) {
     rejectUnknownKeys(
       edge,
-      ['from', 'to', 'targets', 'importers', 'symbols'],
+      ['from', 'to', 'targets', 'importers', 'symbols', 'specifier'],
       'allowed dependency',
       errors
     );
@@ -352,10 +388,18 @@ function validateMap(map) {
         Array.isArray(edge.symbols) &&
         edge.symbols.length > 0 &&
         edge.symbols.every((name) => typeof name === 'string' && name.length > 0) &&
-        Array.isArray(edge.targets)
+        Array.isArray(edge.targets) &&
+        Array.isArray(edge.importers) &&
+        typeof edge.specifier === 'string' &&
+        edge.specifier.length > 0
       )
     ) {
-      errors.push(`allowed dependency ${edge.from}->${edge.to} symbols need names and targets`);
+      errors.push(
+        `allowed dependency ${edge.from}->${edge.to} symbols need names, targets, importers and a specifier`
+      );
+    }
+    if (edge.specifier !== undefined && edge.symbols === undefined) {
+      errors.push(`allowed dependency ${edge.from}->${edge.to} specifier needs symbols`);
     }
   }
   return errors;
@@ -395,6 +439,63 @@ function ownerOf(file, { exact, globs }) {
     } else if (glob.prefix === best) found.add(glob.owner);
   }
   return [...found].sort();
+}
+
+/** Restricted names that a file imports from `specifier` and makes available to other files. */
+function forwardedNames(absolute, rel, specifier) {
+  if (!existsSync(absolute)) return [];
+  const source = ts.createSourceFile(
+    rel,
+    readFileSync(absolute, 'utf8'),
+    ts.ScriptTarget.Latest,
+    true
+  );
+  const local = new Map();
+  const out = new Set();
+  for (const statement of source.statements) {
+    if (
+      ts.isImportDeclaration(statement) &&
+      ts.isStringLiteral(statement.moduleSpecifier) &&
+      statement.moduleSpecifier.text === specifier
+    ) {
+      const bindings = statement.importClause?.namedBindings;
+      if (bindings && ts.isNamedImports(bindings)) {
+        for (const element of bindings.elements) {
+          local.set(element.name.text, (element.propertyName ?? element.name).text);
+        }
+      }
+    }
+  }
+  const visit = (node) => {
+    if (ts.isExportDeclaration(node)) {
+      const from =
+        node.moduleSpecifier && ts.isStringLiteral(node.moduleSpecifier)
+          ? node.moduleSpecifier.text
+          : null;
+      if (from === specifier) out.add('*');
+      if (!from && node.exportClause && ts.isNamedExports(node.exportClause)) {
+        for (const element of node.exportClause.elements) {
+          const name = local.get((element.propertyName ?? element.name).text);
+          if (name) out.add(name);
+        }
+      }
+    } else if (ts.isExportAssignment(node) && ts.isIdentifier(node.expression)) {
+      const name = local.get(node.expression.text);
+      if (name) out.add(name);
+    } else if (
+      ts.isVariableStatement(node) &&
+      node.modifiers?.some((modifier) => modifier.kind === ts.SyntaxKind.ExportKeyword)
+    ) {
+      for (const declaration of node.declarationList.declarations) {
+        const init = declaration.initializer;
+        const name = init && ts.isIdentifier(init) ? local.get(init.text) : undefined;
+        if (name) out.add(name);
+      }
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(source);
+  return [...out].flatMap((name) => (name === '*' ? [...local.values(), '*'] : [name]));
 }
 
 function importBindings(absolute, rel) {
@@ -437,10 +538,11 @@ function importBindings(absolute, rel) {
           add(
             specifier,
             (element.propertyName ?? element.name).text,
-            statement.isTypeOnly || element.isTypeOnly
+            statement.isTypeOnly || element.isTypeOnly,
+            'reexport'
           );
         }
-      } else add(specifier, '*', statement.isTypeOnly);
+      } else add(specifier, '*', statement.isTypeOnly, 'reexport');
     } else if (
       ts.isImportEqualsDeclaration(statement) &&
       ts.isExternalModuleReference(statement.moduleReference) &&
@@ -479,13 +581,25 @@ function importBindings(absolute, rel) {
  * besides its declaration (the dispatch), so every operation commits through one acknowledging
  * transaction.
  */
-function checkOperations(root, { registry, owners }, pathOwners) {
+/**
+ * Operation registry (M3 K6): one deciding owner and one file family per operation or request
+ * subkind, the registry stays private to its file, and one dispatch runs inside the declared
+ * acknowledging transaction.
+ */
+function checkOperations(root, { registry, families, entries }, pathOwners) {
   if (!pathOwners.has(registry.path))
     return [`operation registry ${registry.path} is not a perimeter path`];
   const text = readFileSync(join(root, registry.path), 'utf8');
   const source = ts.createSourceFile(registry.path, text, ts.ScriptTarget.Latest, true);
-  let keys = null;
-  let dispatches = 0;
+  const errors = [];
+  const handlers = new Map();
+  const dispatches = [];
+  const exported = (statement) =>
+    statement.modifiers?.some((modifier) => modifier.kind === ts.SyntaxKind.ExportKeyword);
+  const isDeclarationName = (node) =>
+    (ts.isVariableDeclaration(node.parent) || ts.isFunctionDeclaration(node.parent)) &&
+    node.parent.name === node;
+  let declared = false;
   const visit = (node) => {
     if (
       ts.isVariableDeclaration(node) &&
@@ -493,40 +607,175 @@ function checkOperations(root, { registry, owners }, pathOwners) {
       node.name.text === registry.name &&
       node.initializer
     ) {
+      declared = true;
+      if (exported(node.parent.parent))
+        errors.push(`operation registry ${registry.name} is exported`);
       let value = node.initializer;
       while (ts.isAsExpression(value) || ts.isSatisfiesExpression(value)) value = value.expression;
       if (ts.isObjectLiteralExpression(value)) {
-        keys = value.properties.map((property) =>
-          property.name && (ts.isIdentifier(property.name) || ts.isStringLiteral(property.name))
-            ? property.name.text
-            : '<computed>'
-        );
+        for (const property of value.properties) {
+          const name =
+            property.name && (ts.isIdentifier(property.name) || ts.isStringLiteral(property.name))
+              ? property.name.text
+              : '<computed>';
+          handlers.set(name, property);
+        }
       }
     }
-    if (
-      ts.isIdentifier(node) &&
-      node.text === registry.name &&
-      !(ts.isVariableDeclaration(node.parent) && node.parent.name === node)
-    ) {
-      dispatches += 1;
+    if (ts.isExportSpecifier(node) && (node.propertyName ?? node.name).text === registry.name) {
+      errors.push(`operation registry ${registry.name} is exported`);
+    }
+    if (ts.isIdentifier(node) && node.text === registry.name && !isDeclarationName(node)) {
+      if (!ts.isExportSpecifier(node.parent)) dispatches.push(node);
     }
     ts.forEachChild(node, visit);
   };
   visit(source);
-  if (keys === null) return [`operation registry ${registry.name} not found in ${registry.path}`];
-  const errors = [];
-  for (const key of keys) {
-    if (!Object.hasOwn(owners, key)) errors.push(`operation ${key} has no deciding owner`);
+  if (!declared || handlers.size === 0) {
+    return [`operation registry ${registry.name} not found in ${registry.path}`];
   }
-  for (const key of Object.keys(owners)) {
-    if (!keys.includes(key)) errors.push(`operation owner entry ${key} has no registry key`);
-  }
-  if (dispatches !== 1) {
+  if (dispatches.length !== 1) {
     errors.push(
-      `operation registry ${registry.name} has ${dispatches} references besides its declaration; expected 1 dispatch site`
+      `operation registry ${registry.name} has ${dispatches.length} references besides its declaration; expected 1 dispatch site`
     );
+  } else {
+    let dispatcher = dispatches[0].parent;
+    while (dispatcher && !ts.isFunctionDeclaration(dispatcher)) dispatcher = dispatcher.parent;
+    if (!dispatcher?.name || exported(dispatcher)) {
+      errors.push(`operation dispatch must sit in a private named function of ${registry.path}`);
+    } else {
+      const calls = [];
+      const find = (node) => {
+        if (
+          ts.isIdentifier(node) &&
+          node.text === dispatcher.name.text &&
+          !isDeclarationName(node)
+        ) {
+          calls.push(node);
+        }
+        ts.forEachChild(node, find);
+      };
+      find(source);
+      const inside =
+        calls.length === 1 && ts.isCallExpression(calls[0].parent)
+          ? enclosingFunctionName(calls[0])
+          : undefined;
+      if (inside !== registry.acknowledgement) {
+        errors.push(
+          `operation dispatch ${dispatcher.name.text} must have one call, inside ${registry.acknowledgement}; found ${calls.length}${inside ? ` in ${inside}` : ''}`
+        );
+      }
+    }
+  }
+  const familySet = new Set(families);
+  const functions = new Set();
+  const collect = (node) => {
+    if ((ts.isFunctionDeclaration(node) || ts.isMethodDeclaration(node)) && node.name) {
+      functions.add(node.name.getText(source));
+    }
+    ts.forEachChild(node, collect);
+  };
+  collect(source);
+  let sources = null;
+  const literalInPerimeter = (value) => {
+    sources ??= [...pathOwners.keys()]
+      .filter((path) => /\.[cm]?[jt]sx?$/.test(path))
+      .map((path) => readFileSync(join(root, path), 'utf8'));
+    return sources.some((text) =>
+      ["'", '"', '`'].some((quote) => text.includes(`${quote}${value}${quote}`))
+    );
+  };
+  for (const key of handlers.keys()) {
+    if (!Object.hasOwn(entries, key)) errors.push(`operation ${key} has no deciding owner`);
+  }
+  for (const [name, entry] of Object.entries(entries)) {
+    const [key, subkind] = name.split('/');
+    if (!handlers.has(key)) {
+      errors.push(`operation owner entry ${name} has no registry key`);
+      continue;
+    }
+    for (const family of entry.files) {
+      if (!familySet.has(family)) {
+        errors.push(`operation ${name} file family ${family} is not declared`);
+      }
+    }
+    if (entry.acknowledgement !== undefined && !functions.has(entry.acknowledgement)) {
+      errors.push(
+        `operation ${name} acknowledgement ${entry.acknowledgement} is not a function in ${registry.path}`
+      );
+    }
+    if (subkind !== undefined && !literalInPerimeter(subkind)) {
+      errors.push(`operation ${name} subkind ${subkind} appears in no perimeter source`);
+    }
+  }
+  for (const [key, handler] of handlers) {
+    const entry = entries[key];
+    if (!entry || Object.keys(entries).some((name) => name.startsWith(`${key}/`))) continue;
+    const guards = scopeGuards(handler);
+    if (guards.refused.size === 1 && guards.accepted.size === 0) {
+      const [family] = guards.refused;
+      if (entry.files.length !== 1 || entry.files[0] !== family) {
+        errors.push(
+          `operation ${key} declares file families ${entry.files.join(', ')}; its handler refuses every scope except ${family}`
+        );
+      }
+    }
   }
   return errors;
+}
+
+/** Name of the nearest enclosing function declaration, method or named function variable. */
+function enclosingFunctionName(node) {
+  for (let current = node.parent; current; current = current.parent) {
+    if ((ts.isFunctionDeclaration(current) || ts.isMethodDeclaration(current)) && current.name) {
+      return current.name.text;
+    }
+    if (
+      (ts.isArrowFunction(current) || ts.isFunctionExpression(current)) &&
+      ts.isVariableDeclaration(current.parent) &&
+      ts.isIdentifier(current.parent.name)
+    ) {
+      return current.parent.name.text;
+    }
+  }
+  return undefined;
+}
+
+/**
+ * Scope literals of the handler's top-level family guards: an `if` statement directly in the
+ * handler body whose branch throws, with `.scope !== 'x'` (refused) or `.scope === 'x'`
+ * (accepted) in its condition. A guard inside another branch limits only that branch.
+ */
+function scopeGuards(handler) {
+  const refused = new Set();
+  const accepted = new Set();
+  const fn = ts.isPropertyAssignment(handler) ? handler.initializer : handler;
+  const statements = fn?.body && ts.isBlock(fn.body) ? fn.body.statements : [];
+  const throws = (statement) =>
+    ts.isThrowStatement(statement) ||
+    (ts.isBlock(statement) &&
+      statement.statements.length > 0 &&
+      ts.isThrowStatement(statement.statements[0]));
+  for (const statement of statements) {
+    if (!ts.isIfStatement(statement) || !throws(statement.thenStatement)) continue;
+    const visit = (node) => {
+      if (
+        ts.isBinaryExpression(node) &&
+        ts.isPropertyAccessExpression(node.left) &&
+        node.left.name.text === 'scope' &&
+        ts.isStringLiteralLike(node.right)
+      ) {
+        if (node.operatorToken.kind === ts.SyntaxKind.ExclamationEqualsEqualsToken) {
+          refused.add(node.right.text);
+        } else if (node.operatorToken.kind === ts.SyntaxKind.EqualsEqualsEqualsToken) {
+          accepted.add(node.right.text);
+        }
+      }
+      ts.forEachChild(node, visit);
+    };
+    visit(statement.expression);
+  }
+  return { refused, accepted };
 }
 
 /** M2 Rust rule: direct `crate::name` paths and `mod name;` declarations outside test items. */
