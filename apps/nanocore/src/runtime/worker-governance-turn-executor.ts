@@ -130,6 +130,7 @@ import {
   readWorkObservationTurnBinding,
   readWorkspaceObservationCutoff,
 } from '../storage/work-observations.js';
+import { readWorkerFinalEvidenceOrNull } from '../storage/worker-control-final-status-codecs.js';
 import {
   AgentSessionRetainedStorageSchema,
   isCurrentAgentSessionStatus,
@@ -4046,18 +4047,29 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
                 const placement = getWorkerBackendSession(native, attempt.attemptId);
                 const anchor = placement && cleanups.get(placement.sandboxBindingRef);
                 const original = placement && readNanoHostCreatorForSession(native, placement);
+                if (
+                  !placement ||
+                  !anchor ||
+                  placement.workspaceId !== attempt.workspaceId ||
+                  placement.threadId !== attempt.threadId ||
+                  placement.turnId !== attempt.turnId ||
+                  placement.agentSessionId !== agentSessionId ||
+                  original?.attemptId !== anchor.attemptId ||
+                  hasCoreWorkerFinalIntake(coreDb, attempt.attemptId)
+                )
+                  return false;
+                const final = readWorkerFinalEvidenceOrNull(
+                  readNanoHostFinalCloseDecision,
+                  coreDb,
+                  sqlite,
+                  attempt.attemptId,
+                  placement
+                );
+                // Revocation and cleanup are complete. Leave an unproved Session close to its Turn.
                 return (
-                  !!placement &&
-                  !!anchor &&
-                  placement.workspaceId === attempt.workspaceId &&
-                  placement.threadId === attempt.threadId &&
-                  placement.turnId === attempt.turnId &&
-                  placement.agentSessionId === agentSessionId &&
-                  original?.attemptId === anchor.attemptId &&
-                  !hasCoreWorkerFinalIntake(coreDb, attempt.attemptId) &&
-                  readNanoHostFinalCloseDecision(coreDb, sqlite, attempt.attemptId, placement)
-                    .state === 'absent' &&
-                  this.readConsumedContainmentDelete(coreDb, placement, original) === 'consumed'
+                  final === null ||
+                  (final.state === 'absent' &&
+                    this.readConsumedContainmentDelete(coreDb, placement, original) === 'consumed')
                 );
               },
               this.readNanoHostEnvironment
@@ -4159,10 +4171,16 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
     const attempt = requireSchedulerExecutionAttempt(coreDb, original.attemptId);
     const final = requireNanoHostObservation(
       coreDb,
-      (sqlite) => inspectAcceptedNanoHostFinalInDb(coreDb, sqlite, attempt.attemptId),
+      (sqlite) =>
+        readWorkerFinalEvidenceOrNull(
+          inspectAcceptedNanoHostFinalInDb,
+          coreDb,
+          sqlite,
+          attempt.attemptId
+        ),
       this.readNanoHostEnvironment
     );
-    if (final.state !== 'settled') throw nanoHostCloseoutHeld();
+    if (final?.state !== 'settled') throw nanoHostCloseoutHeld();
     const stopReason = canonicalStopReasonForAcceptedWorkerFinalStatus(
       {
         status: final.terminalData.status,
@@ -5512,7 +5530,12 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
             workspaceId: environmentPackage.scope.workspaceId,
           }
         ),
-        readback: inspectAcceptedNanoHostFinalInDb(coreDb, sqlite, session.attemptId),
+        readback: readWorkerFinalEvidenceOrNull(
+          inspectAcceptedNanoHostFinalInDb,
+          coreDb,
+          sqlite,
+          session.attemptId
+        ),
       }),
       this.readNanoHostEnvironment
     );
@@ -6589,7 +6612,12 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
             const current = readNanoHostRecoveryLease(sqlite, lease);
             const target = getNanoHostRuntimeTarget({ sqlite }, current.session.runtimeTargetId);
             const occurrence = current.proof.cleanupOccurrence;
-            const readback = inspectAcceptedNanoHostFinalInDb(db, sqlite, session.attemptId);
+            const readback = readWorkerFinalEvidenceOrNull(
+              inspectAcceptedNanoHostFinalInDb,
+              db,
+              sqlite,
+              session.attemptId
+            );
             if (
               !isDeepStrictEqual(current.session, session) ||
               current.session.state !== 'cleanup-pending' ||

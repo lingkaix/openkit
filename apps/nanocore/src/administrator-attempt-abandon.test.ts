@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { Worker } from 'node:worker_threads';
 import { canonicalJsonText } from '@openkit/protocol';
 import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import { describe, expect, it, onTestFinished, vi } from 'vitest';
@@ -38,14 +39,19 @@ import { createSchedulerAdmissionEntry } from './scheduler-records.js';
 import { createAttemptAbandonmentStorage } from './storage/attempt-abandonment.test-support.js';
 import { commandInputHash } from './storage/control-store-input.js';
 import { shutdownControlStoreWorkerClient } from './storage/control-store-worker-client.js';
+import { hashNanoHostFinalDecision } from './storage/control-store-worker-protocol.js';
 import {
   type NanoHostRecoveryReleaseInput,
   nanoHostTerminalReleaseWorkspaceStep,
 } from './storage/core-journal-native.js';
 import { serverStoragePath } from './storage/db.js';
-import type { NanoHostRecoveryMutation } from './storage/nanohost-recovery-native.js';
+import {
+  type NanoHostRecoveryMutation,
+  readNanoHostRecoveryLease,
+} from './storage/nanohost-recovery-native.js';
 import { readRetainedNanoHostSubmission } from './storage/nanohost-submitted-lease.js';
 import {
+  mutateAdmittedTestNanoHost,
   openAdmittedTestNanoHost,
   reopenAdmittedTestNanoHost,
 } from './test-support/admitted-nanohost.js';
@@ -659,6 +665,31 @@ async function attemptAbandonmentFixture(options: FixtureOptions = {}) {
     },
     attemptRecord() {
       return requireSchedulerExecutionAttempt(coreDb, attempt.attemptId);
+    },
+    removeNativeTerminalEvent() {
+      return mutateAdmittedTestNanoHost(
+        coreDb,
+        (sqlite) =>
+          sqlite
+            .prepare(
+              "DELETE FROM worker_control_records WHERE turn_id=? AND operation='event_append'"
+            )
+            .run(turnId).changes
+      );
+    },
+    closeRecovery() {
+      const owner = nanoHostStorage.value.owner;
+      const lease = readRetainedNanoHostSubmission(coreDb, attempt.attemptId)!.lease;
+      const read = owner.read((sqlite) => readNanoHostRecoveryLease(sqlite, lease));
+      if (read.state !== 'ready')
+        throw new Error('Recovery close fixture has no Native observation.');
+      return owner.closeRecovery({
+        lease,
+        ...read.value,
+        cause: 'recovery-close-probe',
+        observedAt: lease.grant.deadline,
+        finalHash: hashNanoHostFinalDecision({ state: 'absent' }),
+      });
     },
     coreInvocation(ref: Parameters<typeof readExecutionJournalInvocation>[1]) {
       return readExecutionJournalInvocation(coreDb, ref);
@@ -1331,6 +1362,44 @@ describe('administration.attempt-abandon public route', () => {
     expect(await f.releaseReceiptCount()).toBe(0);
     expect(f.exclusions()).toEqual(f.prestate.originalScopeRefs);
     expect(() => f.placeSuccessor()).toThrow('Execution placement has an unresolved writer.');
+  });
+
+  it('refuses recovery close and abandonment when the accepted final is missing its Native event', async () => {
+    const f = await attemptAbandonmentFixture({ acceptedFinal: 'matching' });
+    expect((await f.ownerDecision()).state).toBe('settled');
+    const before = f.attemptRecord();
+    expect(f.removeNativeTerminalEvent()).toBe(1);
+    const posts = vi.spyOn(Worker.prototype, 'postMessage');
+    const replies = vi.spyOn(Worker.prototype, 'emit');
+    try {
+      await expect(f.closeRecovery()).resolves.toEqual({
+        state: 'unavailable',
+        owner: 'control-kernel',
+        reason: 'recovery-required',
+      });
+      const close = posts.mock.calls
+        .map(([message]) => message)
+        .find((message) => message.nanoHostRecoveryClose);
+      expect(close).toBeDefined();
+      expect(replies.mock.calls).toContainEqual([
+        'message',
+        expect.objectContaining({
+          id: close.id,
+          status: 'error',
+          code: 'owner-recovery-required',
+          commit: 'not-committed',
+        }),
+      ]);
+    } finally {
+      replies.mockRestore();
+      posts.mockRestore();
+    }
+    expect((await f.ownerDecision()).state).toBe('unknown');
+    await expectRefusal(await f.postAdmin(), 409, 'recovery_required');
+    expect(f.attemptRecord()).toEqual(before);
+    expect(f.auditEvents()).toHaveLength(0);
+    expect(await f.releaseReceiptCount()).toBe(0);
+    expect(f.exclusions()).toEqual(f.prestate.originalScopeRefs);
   });
 
   it('permits definitive transcript loss when the accepted final and original Turn decision agree', async () => {

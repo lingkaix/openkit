@@ -494,7 +494,10 @@ import {
   applyControlBackendSession,
   controlBackendSessionLanes,
 } from './worker-backend-session-native.js';
-import { WorkerFinalStatusRefusal } from './worker-control-final-status-codecs.js';
+import {
+  readWorkerFinalEvidenceOrNull,
+  WorkerFinalStatusRefusal,
+} from './worker-control-final-status-codecs.js';
 import { applyControlWorkerFinalStatus } from './worker-control-final-status-native.js';
 import {
   ControlWorkerHeartbeatPayloadSchema,
@@ -2049,8 +2052,15 @@ function applyNanoHostRecoveryClose(
         // K8b: consume the exact final commitment at close. Native cleanup makes its own
         // first-effect decision because a close ACK can preserve cancellation eligibility.
         if (captured.finalHash !== undefined) {
-          const final = readNanoHostFinalCloseDecision(core, sqlite, input.attemptId, session);
+          const final = readWorkerFinalEvidenceOrNull(
+            readNanoHostFinalCloseDecision,
+            core,
+            sqlite,
+            input.attemptId,
+            session
+          );
           if (
+            !final ||
             (final.state === 'native-only' &&
               (input.observedAt === undefined || input.observedAt < lease.grant.deadline)) ||
             hashNanoHostFinalDecision(final) !== captured.finalHash

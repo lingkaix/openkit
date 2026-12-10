@@ -76,6 +76,23 @@ export class WorkerFinalStatusRefusal extends Error {
   }
 }
 
+/** Lets a non-final owner apply its own recovery disposition to refused evidence. */
+export function readWorkerFinalEvidenceOrNull<Args extends unknown[], Value>(
+  read: (...args: Args) => Value,
+  ...args: Args
+): Value | null {
+  try {
+    return read(...args);
+  } catch (error) {
+    if (
+      error instanceof WorkerFinalStatusRefusal &&
+      error.code === 'worker_control_final_evidence_unavailable'
+    )
+      return null;
+    throw error;
+  }
+}
+
 /** The deciding Core owner has no verified final outcome to acknowledge. */
 export function refuseWorkerFinalEvidence(): never {
   throw new WorkerFinalStatusRefusal(

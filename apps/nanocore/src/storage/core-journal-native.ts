@@ -263,6 +263,7 @@ import { BackendSessionRefusal } from './worker-backend-session-codecs.js';
 import {
   type ControlWorkerFinalStatusCommand,
   type ControlWorkerFinalStatusResult,
+  readWorkerFinalEvidenceOrNull,
   refuseWorkerFinalEvidence,
   WorkerFinalStatusRefusal,
 } from './worker-control-final-status-codecs.js';
@@ -1837,7 +1838,13 @@ export function readCoveredInterruptedCollectionAuthority(
     physical.proofKind !== 'worker-retirement-coverage' ||
     !matchesOriginalRetirementCover(native, workspace, attempt, physical) ||
     physical.observedAt !== worker.session.physicalCleanedAt ||
-    readNanoHostFinalCloseDecision(db, native, attemptId, worker.session).state !== 'absent'
+    readWorkerFinalEvidenceOrNull(
+      readNanoHostFinalCloseDecision,
+      db,
+      native,
+      attemptId,
+      worker.session
+    )?.state !== 'absent'
   )
     return null;
   const execution = physical.retirementRef.execution;
@@ -3761,8 +3768,13 @@ export function releaseCoreNanoHostRecoveryInDb(
   )
     return { state: 'unknown' };
   if (hasFinal && abandonment && readers) {
-    const final = inspectAcceptedNanoHostFinalInDb(db, readers.native, attempt.attemptId);
-    if (final.state !== 'settled' || !isDeepStrictEqual(final.grant, grant))
+    const final = readWorkerFinalEvidenceOrNull(
+      inspectAcceptedNanoHostFinalInDb,
+      db,
+      readers.native,
+      attempt.attemptId
+    );
+    if (final?.state !== 'settled' || !isDeepStrictEqual(final.grant, grant))
       return { state: 'unknown' };
     try {
       const stopReason = canonicalStopReasonForAcceptedWorkerFinalStatus(
@@ -5820,7 +5832,13 @@ export function readOriginalPredecessorStopPin(
     commandInputHash(proof) !== input.recoveryDigest ||
     proof.cleanupOccurrence ||
     proof.physicalCleanup ||
-    readNanoHostFinalCloseDecision(core, sqlite, session.attemptId, session).state !== 'absent' ||
+    readWorkerFinalEvidenceOrNull(
+      readNanoHostFinalCloseDecision,
+      core,
+      sqlite,
+      session.attemptId,
+      session
+    )?.state !== 'absent' ||
     !isDeepStrictEqual(getNanoHostRuntimeTarget(native, session.runtimeTargetId), target) ||
     !target.ready ||
     !target.predecessorFenced ||

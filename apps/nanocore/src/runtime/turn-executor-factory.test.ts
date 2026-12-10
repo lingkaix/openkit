@@ -221,6 +221,8 @@ import {
   inspectCoreNanoHostTerminalRelease,
   readOriginalWorkerRetirementPin,
 } from '../storage/core-journal-native.js';
+import * as coreJournalNative from '../storage/core-journal-native.js';
+import { refuseWorkerFinalEvidence } from '../storage/worker-control-final-status-codecs.js';
 import {
   openAdmittedWorkspaceReadDb,
   openCoreDb,
@@ -4019,9 +4021,16 @@ describe('createConfiguredTurnExecutor', () => {
   );
 
   // Static cut B: revoke through the live executor owner, not a backend-only resident.
-  it('withdraws a live Provider grant and joins whole-Sandbox removal before revocation succeeds', async ({
-    signal,
-  }) => {
+  it.for([
+    [
+      'withdraws a live Provider grant and joins whole-Sandbox removal before revocation succeeds',
+      false,
+    ],
+    [
+      'reports completed Provider revocation when surviving Native final evidence cannot prove absence',
+      true,
+    ],
+  ] as const)('%s', async ([_title, unreadableFinal], { signal, onTestFinished }) => {
     const coreDb = await createFactoryCoreDb();
     const ownerUserId = ensureLocalUser(coreDb);
     const store = await createDemoStore({ dataRoot: coreDb.dataRoot });
@@ -4398,8 +4407,20 @@ describe('createConfiguredTurnExecutor', () => {
         coreDb, original.lease.grant.execution
       ).exclusionRefs;
       expect(originalExclusions.length).toBeGreaterThan(0);
+      // Fault only the main-process session projection, not the in-flight cleanup writer.
+      const finalRead = unreadableFinal
+        ? vi
+            .spyOn(coreJournalNative, 'readNanoHostFinalCloseDecision')
+            .mockImplementation(refuseWorkerFinalEvidence)
+        : undefined;
+      if (finalRead)
+        onTestFinished(() => {
+          finalRead.mockRestore();
+        });
       deleteRelease.resolve();
-      expect((await revoke).status).toBe(200);
+      const response = await revoke;
+      expect(response.status, await response.text()).toBe(200);
+      if (finalRead) expect(finalRead).toHaveBeenCalledTimes(1);
       // Stop may lawfully refuse the held startup ACK. Join original work, not a reconstructed success.
       await Promise.allSettled([admission, execution!, claim!]);
       expect(claimSettled).toBe(true);
@@ -4416,7 +4437,7 @@ describe('createConfiguredTurnExecutor', () => {
       });
       expect(readAdmittedTestNanoHost(coreDb, (sqlite) =>
         inspectAcceptedNanoHostFinalInDb(coreDb, sqlite, originalAttemptId)
-      )).toEqual({ state: 'held', reason: 'missing' });
+      )).toEqual(unreadableFinal ? { state: 'no-native-final' } : { state: 'held', reason: 'missing' });
       expect(store.getTurnEvents(entry.turnId).filter((event) => event.event === 'turn.completed'))
         .toEqual([]);
       expect(journalOwners.readExecutionJournalRoot(coreDb, original.lease.grant.execution).exclusionRefs)

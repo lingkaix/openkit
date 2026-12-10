@@ -38,6 +38,7 @@ The NanoHost binding verifies the original Core and Native evidence before posti
 
 - The composition root passes the shared Core verifier to `NanoHostOwnerReaders`. A missing verifier refuses intake. There is no new value import from the worker client to the Core journal.
 - The final evidence reader returns a verified result or refuses. A missing Native final row alone proves no absence of other evidence. Live closeout keeps the original placement, lineage, sequence, and receipt checks.
+- Non-final callers use their own recovery dispositions when the final-evidence reader refuses. Recovery close and administrator abandonment do not classify that refusal as a SQL failure. Grant removal reports completed revocation and cleanup. If final evidence is unavailable, it keeps the already-stale Session under the original Turn's close owner and does not change attempt exclusions.
 - The simulator path, admitted cancellation path, and retained result shapes stay in place. `scripts/structure-baseline.json` drops the vanished final-readback hold unit.
 
 ## Reasoning
