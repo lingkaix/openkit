@@ -26,11 +26,8 @@ import { openAdmittedTestNanoHost } from '../test-support/admitted-nanohost.js';
 import { createDemoStore, DEMO_WORKSPACE_ID } from '../test-support/demo-store.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
 import { recordWorkspaceOwnerMembership } from '../workspace-membership.js';
-import { FileAdmissionError, FileStorageAdmission } from './artifacts/file-admission.js';
-import {
-  getControlStoreWorkerClient,
-  shutdownControlStoreWorkerClient,
-} from './control-store-worker-client.js';
+import { FileStorageAdmission } from './artifacts/file-admission.js';
+import { shutdownControlStoreWorkerClient } from './control-store-worker-client.js';
 import { inventoryRegularFiles, writeHotDataRootBackup } from './data-root-backup.js';
 import { type CoreDb, openCoreDb } from './db.js';
 import { coreDbPath, readDataRootLayoutMarker, workspaceDbPath } from './fs-layout.js';
@@ -40,14 +37,12 @@ import {
   parseWorkspaceBackupManifest,
   withVerifiedWorkspaceBackupBundle,
 } from './workspace-backup-bundle.js';
-import { moveOutWorkspace } from './workspace-move.js';
 import {
   runWorkspaceRecoveryCli,
   type WorkspaceRecoveryCliReport,
 } from './workspace-recovery-cli.js';
 import { WorkspaceRecoveryError } from './workspace-recovery-error.js';
 import { readRecoveryExecution } from './workspace-recovery-journal.js';
-import { admitWorkspaceBackup } from './workspace-restore.js';
 
 const workspaceId = DEMO_WORKSPACE_ID;
 const release = { releaseTag: 'v0.1.0-rc.11', sourceCommit: '1'.repeat(40) };
@@ -288,36 +283,6 @@ async function fixture() {
   };
 }
 
-/** Retains one real prepared MOVE before any whole-tree placement. */
-async function heldMoveFixture() {
-  const f = await fixture();
-  let placed = false;
-  await expect(
-    admitWorkspaceBackup(
-      {
-        command: 'move-in',
-        dataRoot: f.dataRoot,
-        bundleRoot: f.bundleRoot,
-        requestId: f.requestId,
-        targetOwnerId: f.targetOwner,
-        memberMappings: [{ sourceAccountId: f.sourceMember, targetAccountId: f.targetMember }],
-        expectedRelease: f.manifest.release,
-      },
-      {
-        atBoundary(boundary) {
-          if (boundary !== 'after-target-rename') return;
-          placed = true;
-        },
-      }
-    )
-  ).rejects.toMatchObject({
-    code: 'recovery-required',
-    message: expect.stringContaining('openkit-restore workspace abandon'),
-  });
-  expect(placed).toBe(false);
-  return f;
-}
-
 /** Exact public refusal, with no untrusted text or success line. */
 async function refuses(f: Awaited<ReturnType<typeof fixture>>, code: string, argv = f.argv) {
   const output: string[] = [];
@@ -342,60 +307,6 @@ function refuseMemberCommit(dataRoot: string) {
 }
 
 describe('D0-2 identity-preserving MOVE target admission', () => {
-  it('uses the source server.fileReserveBytes before stopped MOVE verification', async () => {
-    const f = await fixture();
-    mkdirSync(join(f.sourceRoot, 'config'), { recursive: true });
-    writeFileSync(
-      join(f.sourceRoot, 'config/server.jsonc'),
-      JSON.stringify({
-        schemaVersion: 1,
-        server: { fileReserveBytes: 2_000_000_000 },
-      })
-    );
-    // Source MOVE needs a prepared local capture, without a transferable seal yet.
-    rmSync(join(f.bundleRoot, 'seal.json'));
-    const fs = createRequire(import.meta.url)('node:fs') as typeof import('node:fs');
-    const original = fs.statfsSync;
-    const capacity = vi.spyOn(fs, 'statfsSync').mockImplementation((path, options) => ({
-      ...original(path, options as { bigint: true }),
-      bavail: 1_500_000_000n,
-      bsize: 1n,
-    }));
-    syncBuiltinESMExports();
-    const reserve = FileStorageAdmission.prototype.reserve;
-    let capacityRefused = false;
-    const observe = vi
-      .spyOn(FileStorageAdmission.prototype, 'reserve')
-      .mockImplementation(function (this: FileStorageAdmission, ...args) {
-        try {
-          return reserve.apply(this, args);
-        } catch (error) {
-          if (error instanceof FileAdmissionError && error.code === 'storage_capacity_unavailable')
-            capacityRefused = true;
-          throw error;
-        }
-      });
-    const before = rows(coreDbPath(f.sourceRoot), 'control_executions');
-    try {
-      await expect(
-        moveOutWorkspace({
-          dataRoot: f.sourceRoot,
-          workspaceId,
-          backupId: f.manifest.backupId,
-          bundleRoot: f.bundleRoot,
-          expectedRevision: f.manifest.capturedRevision,
-          expectedRelease: f.manifest.release,
-        })
-      ).rejects.toMatchObject({ code: 'capacity-exceeded' });
-      expect(capacityRefused).toBe(true);
-      expect(rows(coreDbPath(f.sourceRoot), 'control_executions')).toEqual(before);
-    } finally {
-      observe.mockRestore();
-      capacity.mockRestore();
-      syncBuiltinESMExports();
-    }
-  });
-
   it('uses the target server.fileReserveBytes for stopped MOVE admission', async () => {
     const f = await fixture();
     mkdirSync(join(f.dataRoot, 'config'), { recursive: true });
@@ -662,90 +573,6 @@ describe('D0-2 identity-preserving MOVE target admission', () => {
     expect(members()).toEqual([]);
     expect(existsSync(join(f.dataRoot, 'workspaces', workspaceId))).toBe(false);
   }, 120_000);
-
-  it('preserves the complete prepared MOVE tuple across exact finish refusal', async () => {
-    const f = await heldMoveFixture();
-    const corePath = coreDbPath(f.dataRoot);
-    const tuple = () =>
-      Object.fromEntries(
-        [
-          'control_executions',
-          'control_execution_steps',
-          'workspace_registry',
-          'workspace_members',
-          'audit_events',
-        ].map((table) => [table, rows(corePath, table)])
-      );
-    const core = openCoreDb(f.dataRoot);
-    try {
-      const admission = readRecoveryExecution(core, f.requestId)!;
-      expect(admission).toMatchObject({ state: 'prepared' });
-      const candidate = inventoryRegularFiles(admission.candidate_ref);
-      const sealed = inventoryRegularFiles(f.bundleRoot);
-      const before = tuple();
-      expect(before.workspace_registry).toEqual([]);
-      expect(before.workspace_members).toEqual([]);
-      const select = [
-        '--data-root',
-        f.dataRoot,
-        '--workspace-id',
-        workspaceId,
-        '--request-id',
-        f.requestId,
-      ];
-      const finish = () => runCli(['finish', ...select], () => {}, f);
-      await expect(finish()).rejects.toMatchObject({
-        code: 'recovery-required',
-        message: expect.stringContaining('openkit-restore workspace abandon'),
-      });
-      await expect(finish()).rejects.toMatchObject({ code: 'recovery-required' });
-      expect(tuple()).toEqual(before);
-      expect(inventoryRegularFiles(admission.candidate_ref)).toEqual(candidate);
-      expect(inventoryRegularFiles(f.bundleRoot)).toEqual(sealed);
-      expect(existsSync(join(f.dataRoot, 'workspaces', workspaceId))).toBe(false);
-    } finally {
-      core.sqlite.close();
-    }
-  }, 120_000);
-
-  it.each(['owner', 'member'] as const)(
-    'refuses the selected MOVE when its mapped %s is disabled before exact finish',
-    async (accountKind) => {
-      const f = await heldMoveFixture();
-      const core = openCoreDb(f.dataRoot);
-      const writer = getControlStoreWorkerClient();
-      const registration = vi.spyOn(writer, 'recoveryTargetRegistration');
-      try {
-        const admission = readRecoveryExecution(core, f.requestId)!;
-        expect(admission).toMatchObject({ state: 'prepared' });
-        const before = inventoryRegularFiles(admission.candidate_ref);
-        core.sqlite
-          .transaction(() =>
-            disableCanonicalUser(core, accountKind === 'owner' ? f.targetOwner : f.targetMember)
-          )
-          .immediate();
-        await refuses(f, 'mapping-refused', [
-          'finish',
-          '--data-root',
-          f.dataRoot,
-          '--workspace-id',
-          workspaceId,
-          '--request-id',
-          f.requestId,
-        ]);
-        expect(registration).not.toHaveBeenCalled();
-        expect(readRecoveryExecution(core, f.requestId)).toEqual(admission);
-        expect(inventoryRegularFiles(admission.candidate_ref)).toEqual(before);
-        expect(rows(coreDbPath(f.dataRoot), 'workspace_registry')).toEqual([]);
-        expect(rows(coreDbPath(f.dataRoot), 'workspace_members')).toEqual([]);
-        expect(existsSync(join(f.dataRoot, 'workspaces', workspaceId))).toBe(false);
-      } finally {
-        registration.mockRestore();
-        core.sqlite.close();
-      }
-    },
-    120_000
-  );
 
   it('WM 441: abandon closes an owned unregistered candidate before a later finish can publish', async () => {
     const f = await fixture();

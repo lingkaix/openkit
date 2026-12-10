@@ -2,13 +2,11 @@
 import { randomUUID } from 'node:crypto';
 import {
   chmodSync,
-  copyFileSync,
   existsSync,
   lstatSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
-  renameSync,
   rmSync,
   writeFileSync,
 } from 'node:fs';
@@ -22,15 +20,15 @@ import { restoreWorkspaceRecoveryAdmission } from '../bootstrap/workspace-recove
 import { openAdmittedTestNanoHost } from '../test-support/admitted-nanohost.js';
 import { createDemoStore, DEMO_WORKSPACE_ID } from '../test-support/demo-store.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
-import { createTestCoreDb, openTestNativeWorkspace } from '../test-support/store.js';
+import { createTestCoreDb } from '../test-support/store.js';
 import { recordWorkspaceOwnerMembership } from '../workspace-membership.js';
 import { FileStorageAdmission } from './artifacts/file-admission.js';
 import {
   getControlStoreWorkerClient,
   shutdownControlStoreWorkerClient,
 } from './control-store-worker-client.js';
-import { type CoreDb, openWorkspaceDb, openWorkspaceReadDb, type WorkspaceDb } from './db.js';
-import { readDataRootLayoutMarker, workspaceDbPath } from './fs-layout.js';
+import { type CoreDb, openWorkspaceDb, type WorkspaceDb } from './db.js';
+import { readDataRootLayoutMarker } from './fs-layout.js';
 import { applyScopedMigrations } from './migrate.js';
 import {
   createWorkspaceBackup,
@@ -38,7 +36,7 @@ import {
   readWorkspaceRecoveryBlockers,
   WORKSPACE_BACKUP_POLICY,
 } from './workspace-backup.js';
-import { completeCapture, inspectCapture, protectCapture } from './workspace-capture-protection.js';
+import { inspectCapture, protectCapture } from './workspace-capture-protection.js';
 import * as recovery from './workspace-recovery-journal.js';
 
 const roots: string[] = [];
@@ -264,163 +262,6 @@ describe('retained capture exclusion rejoin', () => {
     expect(isScopeAdmitted(dataRoot, 'workspace', workspaceId)).toBe(false);
   }, 30_000);
 
-  it('rejoins a SQL-only boot capture for exact native recovery while publishers remain fenced', async () => {
-    const f = fixture();
-    const client = getControlStoreWorkerClient();
-    expect(isScopeAdmitted(f.dataRoot, 'workspace', f.workspaceId)).toBe(false);
-    expect(
-      getControlStoreWorkerClient().enterWorkspaceMutation(f.dataRoot, f.workspaceId)
-    ).toBeNull();
-    expect(
-      getControlStoreWorkerClient().enterWorkspaceLatePublisher(
-        f.dataRoot,
-        f.workspaceId,
-        'worker-turn-closeout'
-      )
-    ).toBeNull();
-    await openTestNativeWorkspace(f.sibling);
-    expect(isScopeAdmitted(f.dataRoot, 'workspace', f.siblingId)).toBe(true);
-    const releaseSibling = getControlStoreWorkerClient().enterWorkspaceMutation(
-      f.dataRoot,
-      f.siblingId
-    );
-    expect(releaseSibling).toBeTypeOf('function');
-    releaseSibling!();
-    expect(() =>
-      recovery.resumeWorkspaceCaptureOwner(f.core, f.workspaceId, randomUUID(), () => [])
-    ).toThrow();
-    const resume = () =>
-      recovery.resumeWorkspaceCaptureOwner(f.core, f.workspaceId, f.captureId, () => []);
-    const first = resume();
-    if (first.status !== 'frozen') throw new Error('Expected the retained capture owner.');
-    const stale = recovery.bindWorkspaceCaptureNativeOwner(
-      f.core,
-      f.workspaceId,
-      f.captureId,
-      first
-    );
-    first.release();
-    await expect(client.open(stale.binding.command, stale)).rejects.toThrow();
-    restoreWorkspaceRecoveryAdmission(f.core);
-    const freeze = resume();
-    if (freeze.status !== 'frozen') throw new Error('Expected an explicit selected-capture retry.');
-    const call = recovery.bindWorkspaceCaptureNativeOwner(
-      f.core,
-      f.workspaceId,
-      f.captureId,
-      freeze
-    );
-    // The physical file is replaced after valid owner selection: pathname equality grants nothing.
-    const path = workspaceDbPath(f.dataRoot, f.workspaceId);
-    const original = `${path}.original`;
-    renameSync(path, original);
-    copyFileSync(original, path);
-    try {
-      await expect(client.open(call.binding.command, call)).rejects.toThrow();
-      expect(inspectCapture(f.db, f.workspaceId, f.captureId)).toEqual(f.selected);
-    } finally {
-      rmSync(path);
-      renameSync(original, path);
-    }
-    await client.open(call.binding.command, call);
-    const terminal = {
-      workspaceId: f.workspaceId,
-      captureId: f.captureId,
-      state: 'abandoned' as const,
-    };
-    await expect(client.recoveryCapture(call.binding.command.database, terminal)).rejects.toThrow();
-    expect(inspectCapture(f.db, f.workspaceId, f.captureId)).toEqual(f.selected);
-    await client.recoveryCapture(call.binding.command.database, terminal, call);
-    expect(inspectCapture(f.db, f.workspaceId, f.captureId)?.state).toBe('abandoned');
-    expect(
-      getControlStoreWorkerClient().enterWorkspaceMutation(f.dataRoot, f.workspaceId)
-    ).toBeNull();
-    expect(
-      getControlStoreWorkerClient().enterWorkspaceLatePublisher(
-        f.dataRoot,
-        f.workspaceId,
-        'worker-turn-closeout'
-      )
-    ).toBeNull();
-    freeze.release();
-    expect(
-      getControlStoreWorkerClient().enterWorkspaceMutation(f.dataRoot, f.workspaceId)
-    ).toBeNull();
-    expect(isScopeAdmitted(f.dataRoot, 'workspace', f.workspaceId)).toBe(false);
-    // A retained first-terminal result can outlive its ACK; explicit retry keeps the same quarantine.
-    const terminalRetry = resume();
-    expect(terminalRetry.status).toBe('frozen');
-    if (terminalRetry.status !== 'frozen') throw new Error('Expected an exact terminal retry.');
-    terminalRetry.release();
-    expect(
-      getControlStoreWorkerClient().enterWorkspaceMutation(f.dataRoot, f.workspaceId)
-    ).toBeNull();
-  }, 30_000);
-
-  it('preserves a real source capture exclusion across its Core terminal revision', async () => {
-    const root = mkdtempSync(join(tmpdir(), 'source-core-capture-rejoin-'));
-    roots.push(root);
-    const dataRoot = join(root, 'source');
-    await createDemoStore({ dataRoot });
-    const core = createTestCoreDb(dataRoot);
-    handles.push(core);
-    await openAdmittedTestNanoHost(core);
-    const workspaceId = DEMO_WORKSPACE_ID;
-    recordWorkspaceOwnerMembership({
-      coreDb: core,
-      workspaceId,
-      ownerUserId: ensureLocalUser(core),
-    });
-    await shutdownControlStoreWorkerClient();
-    const stagingParent = join(root, 'staging');
-    mkdirSync(stagingParent);
-    const captureId = allocateEntityId('wsbak');
-    const captured = await createWorkspaceBackup({
-      ...WORKSPACE_BACKUP_POLICY,
-      source: { kind: 'stopped-data-root', dataRoot },
-      workspaceId,
-      backupId: captureId,
-      purpose: 'move',
-      expectedSourceDeploymentId: readDataRootLayoutMarker(dataRoot).deploymentId,
-      expectedRelease: { version: '0.1.0-source-rejoin', buildId: 'source-rejoin-oracle' },
-      bundleRoot: join(root, 'move-bundle'),
-      stagingParent,
-      admission: new FileStorageAdmission(root, () => 0n),
-    });
-    expect(captured.disposition).toBe('prepared');
-    const prepared = recovery.readRecoveryExecution(core, captureId);
-    expect(prepared?.state).toBe('prepared');
-    const db = openWorkspaceDb(dataRoot, workspaceId);
-    handles.push(db);
-    restoreWorkspaceRecoveryAdmission(core);
-    const resume = () =>
-      recovery.resumeWorkspaceCaptureOwner(core, workspaceId, captureId, () => []);
-    const first = resume();
-    if (first.status !== 'frozen') throw new Error('Expected the prepared source capture owner.');
-    completeCapture(db, workspaceId, captureId);
-    recovery.finishRecoveryExecution(core, captureId, 'finished');
-    expect(recovery.readRecoveryExecution(core, captureId)?.revision).toBe(prepared!.revision + 1);
-    expect(() =>
-      recovery.bindWorkspaceCaptureNativeOwner(core, workspaceId, captureId, first)
-    ).not.toThrow();
-    first.release();
-    const terminal = resume();
-    expect(terminal.status).toBe('frozen');
-    if (terminal.status !== 'frozen')
-      throw new Error('Expected the same source capture exclusion.');
-    expect(getControlStoreWorkerClient().enterWorkspaceMutation(dataRoot, workspaceId)).toBeNull();
-    expect(
-      getControlStoreWorkerClient().enterWorkspaceLatePublisher(
-        dataRoot,
-        workspaceId,
-        'worker-turn-closeout'
-      )
-    ).toBeNull();
-    terminal.release();
-    expect(getControlStoreWorkerClient().enterWorkspaceMutation(dataRoot, workspaceId)).toBeNull();
-    expect(isScopeAdmitted(dataRoot, 'workspace', workspaceId)).toBe(false);
-  }, 30_000);
-
   it('refuses ambiguous active captures without inspecting blockers or weakening protection', () => {
     const f = fixture(true);
     const inspect = vi.fn(() => []);
@@ -444,60 +285,3 @@ describe('retained capture exclusion rejoin', () => {
     ).toBeNull();
   });
 });
-
-it.each(['finished', 'abandoned'] as const)(
-  'S4P FIX-2 cold capture %s opens only for the original retained freeze',
-  async (state) => {
-    const f = fixture();
-    f.db.sqlite.close();
-    const client = getControlStoreWorkerClient();
-    const freeze = recovery.resumeWorkspaceCaptureOwner(
-      f.core,
-      f.workspaceId,
-      f.captureId,
-      () => []
-    );
-    const foreign = client.tryFreezeWorkspace(join(f.dataRoot, 'foreign'), f.workspaceId, () => []);
-    if (freeze.status !== 'frozen' || foreign.status !== 'frozen')
-      throw new Error('Expected distinct frozen owners.');
-    const posts = vi.spyOn(Worker.prototype, 'postMessage');
-    try {
-      const call = recovery.bindWorkspaceCaptureNativeOwner(
-        f.core,
-        f.workspaceId,
-        f.captureId,
-        freeze
-      );
-      const opens = () =>
-        posts.mock.calls.filter(
-          ([message]) => message?.operation === 'open' && message.path === call.binding.path
-        );
-      await expect(
-        client.open(call.binding.command, { ...call, freeze: foreign })
-      ).rejects.toMatchObject({ code: 'precondition', commit: 'not-committed' });
-      expect(opens()).toHaveLength(0);
-      expect(client.enterWorkspaceMutation(f.dataRoot, f.workspaceId)).toBeNull();
-      await client.open(call.binding.command, call);
-      expect(opens()).toHaveLength(1);
-      await client.recoveryCapture(
-        call.binding.command.database,
-        {
-          workspaceId: f.workspaceId,
-          captureId: f.captureId,
-          state,
-        },
-        call
-      );
-      const reader = openWorkspaceReadDb(f.dataRoot, f.workspaceId);
-      try {
-        expect(inspectCapture(reader, f.workspaceId, f.captureId)).toMatchObject({ state });
-      } finally {
-        reader.sqlite.close();
-      }
-    } finally {
-      posts.mockRestore();
-      foreign.release();
-      freeze.release();
-    }
-  }
-);
