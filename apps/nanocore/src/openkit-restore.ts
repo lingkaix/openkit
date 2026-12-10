@@ -8,7 +8,7 @@ const argv = process.argv.slice(2);
 if (argv.length === 1 && (argv[0] === '--help' || argv[0] === '-h')) {
   process.stdout.write(
     'Usage: openkit-restore --backup-root <absolute-path> --data-root <absolute-path> [--staging-root <absolute-path>]\n' +
-      '       openkit-restore workspace <capture|verify|restore|move-out|move-in|inspect|finish|abandon|reactivate> [options]\n'
+      '       openkit-restore workspace <capture|verify|inspect> [options]\n'
   );
 } else {
   try {

@@ -170,7 +170,9 @@ export function parseWorkspaceRecoveryArgs(argv: readonly string[]): WorkspaceRe
     case 'capture': {
       if (flags.has('source-data-root') === flags.has('source-backup-root')) invalid();
       const purpose = text('purpose');
-      if (purpose !== 'backup' && purpose !== 'move') invalid();
+      // A MOVE capture excludes its source until finish or abandon, and both are disabled (B-1).
+      if (purpose === 'move') throw new ConvergenceRemovedError('B-1');
+      if (purpose !== 'backup') invalid();
       return {
         command,
         source: flags.has('source-data-root')

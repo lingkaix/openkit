@@ -28,7 +28,7 @@ Workspace restore, move, recovery finish, abandon, reactivate and deleted-Worksp
 
 ## Choice
 
-`workspace.backup-restore`, `workspace.recovery-finish`, `workspace.recovery-abandon`, `workspace.deleted-recover` and the `openkit-restore workspace` verbs `restore`, `move-out`, `move-in`, `finish`, `abandon` and `reactivate` throw `ConvergenceRemovedError('B-1')` (code `convergence_removed`, HTTP 501) before any effect. `workspace.backup-capture`, `workspace.backup-verify`, `workspace.backup-download`, `workspace.recovery-inspect` and the `capture`, `verify` and `inspect` verbs stay. Data-root restore (`openkit-restore --backup-root`) stays because it runs offline under the data-root lock and preserves the previous root. Startup keeps quarantining unresolved recoveries. Retained recovery rows, backups, candidates and predecessors are not swept. The worker-side recovery operations remain until the storage worker change (D2) lands and are removed after it.
+`workspace.backup-restore`, `workspace.recovery-finish`, `workspace.recovery-abandon`, `workspace.deleted-recover` and the `openkit-restore workspace` verbs `restore`, `move-out`, `move-in`, `finish`, `abandon` and `reactivate` throw `ConvergenceRemovedError('B-1')` (code `convergence_removed`, HTTP 501) before any effect. A new MOVE capture (`workspace.backup-capture` with `purpose: 'move'`, CLI `capture --purpose move`) refuses the same way before admission, because it leaves its source excluded until finish or abandon. `workspace.backup-capture` (`purpose: 'backup'`), `workspace.backup-verify`, `workspace.backup-download`, `workspace.recovery-inspect` and the `capture`, `verify` and `inspect` verbs stay. Data-root restore (`openkit-restore --backup-root`) stays because it runs offline under the data-root lock and preserves the previous root. Startup keeps quarantining unresolved recoveries. Retained recovery rows, backups, candidates and predecessors are not swept. The worker-side recovery operations remain until the storage worker change (D2) lands and are removed after it.
 
 ## Premises
 
@@ -38,7 +38,8 @@ Workspace restore, move, recovery finish, abandon, reactivate and deleted-Worksp
 
 - Operation behavior: `workspace.backup-restore`, `workspace.recovery-finish`, `workspace.recovery-abandon`, `workspace.deleted-recover` now refuse with `convergence_removed`.
 - CLI behavior: `openkit-restore workspace restore|move-out|move-in|finish|abandon|reactivate` now refuse.
-- `apps/nanocore/src/storage/README.md` deleted-Workspace recovery paragraph; `skills/openkit-ops/references/using-openkit.en.md` deleted-recover sentence.
+- Operation and CLI behavior: `workspace.backup-capture` with `purpose: 'move'` and `openkit-restore workspace capture --purpose move` now refuse; `openkit-restore --help` lists only `capture|verify|inspect`.
+- `apps/nanocore/src/storage/README.md` deleted-Workspace recovery paragraph and the `workspace-backup.ts` MOVE preparation sentence; `skills/openkit-ops/references/using-openkit.en.md` deleted-recover sentence.
 
 ## Reasoning
 
