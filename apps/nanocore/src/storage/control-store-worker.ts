@@ -109,11 +109,7 @@ import {
   readExecutionJournalInvocation,
   readExecutionJournalRoot,
   readKernelSchedulerGrantInDb,
-  readRetainedExecutionJournalIntent,
-  settleExecutionJournalStep,
   WORKSPACE_WORKER_TURN_EXECUTION_DEFINITION,
-  workerCollectionLossStepId,
-  writeExecutionJournalIntent,
 } from '../runtime/execution-journal.js';
 import { readConsumedIdleDelete } from '../runtime/execution-reconciler.js';
 import type { ExecutionJournalIntent } from '../runtime/execution-step-journal.js';
@@ -247,14 +243,7 @@ import {
   isUserPolicyCommand,
   prepareControlCapabilityCommand,
 } from './control-store-capability.js';
-import {
-  commandInputHash,
-  encodeWorkerCollectionLoss,
-  readControlScalarText,
-  type WorkerCollectionOperation,
-  workerCollectionLossKind,
-  workerCollectionOperations,
-} from './control-store-input.js';
+import { commandInputHash, readControlScalarText } from './control-store-input.js';
 import {
   applyControlPendingTransition,
   prepareControlPendingArchive,
@@ -373,7 +362,6 @@ import {
   inspectAcceptedNanoHostFinalInDb,
   observeAcceptedNanoHostFinalInDb,
   readCoreIdleDeleteScope,
-  readCoveredInterruptedCollectionAuthority,
   readNanoHostFinalCloseDecision,
   readOriginalWorkerRetirementCover,
   readRetirementInspectionScope,
@@ -381,7 +369,6 @@ import {
   refuseOrdinaryLinkedBackendFinish,
   releaseCoreNanoHostTerminalInDb,
   retainOriginalNanoHostStopInWorkspace,
-  settleSealedInspectionInWorkspace,
   verifyNanoHostCleanupSubmitPlacement,
 } from './core-journal-native.js';
 import { workspaceRecoveryCandidateDigest } from './data-root-backup.js';
@@ -501,7 +488,6 @@ import {
   applyControlWorkObservation,
   type ControlWorkObservationInput,
   prepareControlWorkObservationCommand,
-  readControlWorkObservationTurnBinding,
 } from './work-observations.js';
 import { BackendSessionRefusal } from './worker-backend-session-codecs.js';
 import {
@@ -2905,12 +2891,7 @@ function requestLanes(owner: OwnedDatabase, request: WriteCommand): ReadonlySet<
     pending(input.pending);
   };
   const journal = (input: Extract<WriteCommand, { operation: 'journal' }>['input']) => {
-    if (
-      input.kind === 'cancel-untouched-preparation' ||
-      input.kind === 'resolve-covered-collection-loss' ||
-      input.kind === 'retain-original-stop' ||
-      input.kind === 'settle-sealed-inspection'
-    ) {
+    if (input.kind === 'cancel-untouched-preparation' || input.kind === 'retain-original-stop') {
       lanes.add(input.turnId);
       return;
     }
@@ -3920,67 +3901,43 @@ const transactionHandlers: {
     const workspace = owner.scopeDb;
     const input = request.input;
     const resultJson =
-      input.kind === 'retain-original-stop' || input.kind === 'settle-sealed-inspection'
+      input.kind === 'retain-original-stop'
         ? (() => {
             if (!request.nanoHostPeers) throw new ControlProductPreconditionError();
             return withWorkspaceNanoHostProof(
               workspace,
               request.nanoHostPeers,
               ({ core, native }) =>
-                input.kind === 'retain-original-stop'
-                  ? retainOriginalNanoHostStopInWorkspace(
-                      workspace,
-                      core,
-                      native,
-                      requireOriginalWorkspaceTurnOwner,
-                      input
-                    )
-                  : settleSealedInspectionInWorkspace(
-                      workspace,
-                      core,
-                      native,
-                      requireOriginalWorkspaceTurnOwner,
-                      input
-                    )
+                retainOriginalNanoHostStopInWorkspace(
+                  workspace,
+                  core,
+                  native,
+                  requireOriginalWorkspaceTurnOwner,
+                  input
+                )
             );
           })()
-        : input.kind === 'resolve-covered-collection-loss'
+        : input.kind === 'cancel-untouched-preparation'
           ? (() => {
               if (!request.nanoHostPeers) throw new ControlProductPreconditionError();
-              return String(
-                withWorkspaceNanoHostProof(workspace, request.nanoHostPeers, (proof) =>
-                  workspace.sqlite.transaction(() =>
-                    applyWorkerCollectionLoss(workspace, input, proof)
-                  )()
-                )
+              return withWorkspaceNanoHostProof(
+                workspace,
+                request.nanoHostPeers,
+                ({ core, native }) => {
+                  const decision = readUntouchedNanoHostPreparation(core, native, workspace, input);
+                  if (decision === 'cancelled') return 'true';
+                  if (!decision) return 'false';
+                  applyControlExecutionJournal(
+                    workspace,
+                    { kind: 'settle', inputJson: encodeExecutionJournalValue(decision) },
+                    requireOriginalWorkspaceTurnOwner,
+                    true
+                  );
+                  return 'true';
+                }
               );
             })()
-          : input.kind === 'cancel-untouched-preparation'
-            ? (() => {
-                if (!request.nanoHostPeers) throw new ControlProductPreconditionError();
-                return withWorkspaceNanoHostProof(
-                  workspace,
-                  request.nanoHostPeers,
-                  ({ core, native }) => {
-                    const decision = readUntouchedNanoHostPreparation(
-                      core,
-                      native,
-                      workspace,
-                      input
-                    );
-                    if (decision === 'cancelled') return 'true';
-                    if (!decision) return 'false';
-                    applyControlExecutionJournal(
-                      workspace,
-                      { kind: 'settle', inputJson: encodeExecutionJournalValue(decision) },
-                      requireOriginalWorkspaceTurnOwner,
-                      true
-                    );
-                    return 'true';
-                  }
-                );
-              })()
-            : applyControlExecutionJournal(workspace, input, requireOriginalWorkspaceTurnOwner);
+          : applyControlExecutionJournal(workspace, input, requireOriginalWorkspaceTurnOwner);
     return {
       version: CONTROL_WORKER_VERSION,
       id: request.id,
@@ -4191,6 +4148,8 @@ const transactionHandlers: {
   'runtime-target': refuseSplitMutation,
   'worker-storage-binding': refuseSplitMutation,
   'core-journal'(owner, _sqlite, request) {
+    if (request.input.kind === 'sandbox-release-refusal')
+      throw new ServerOwnerAdmissionError('recovery-required');
     if (isNanoHostResultInput(request.input)) {
       const file = lstatSync(owner.path, { throwIfNoEntry: false });
       if (
@@ -4293,7 +4252,7 @@ const transactionHandlers: {
                     }
                   );
                 }
-                if (input.kind === 'idle-intent' || input.kind === 'sandbox-release-refusal') {
+                if (input.kind === 'idle-intent') {
                   return sqlite
                     .transaction(() =>
                       applyControlCoreJournal(db, input, owner.runtimePolicy, nanoHostReads, sqlite)
@@ -7417,140 +7376,3 @@ port.on('close', () => {
   paths.clear();
   identities.clear();
 });
-
-/** Settles missing collection without converting any original collect occurrence to success. */
-function applyWorkerCollectionLoss(
-  workspace: WorkspaceDb,
-  input: { readonly attemptId: string; readonly turnId: string; readonly fenceRef: string },
-  peers: {
-    readonly core: Parameters<typeof readCoveredInterruptedCollectionAuthority>[0];
-    readonly native: Parameters<typeof readCoveredInterruptedCollectionAuthority>[1];
-  }
-): boolean {
-  if (!workspace.sqlite.inTransaction || workspace.sqlite.readonly)
-    throw new ControlProductPreconditionError();
-  const authority = readCoveredInterruptedCollectionAuthority(
-    peers.core,
-    peers.native,
-    workspace,
-    input.attemptId,
-    input.fenceRef
-  );
-  if (!authority || authority.attempt.turnId !== input.turnId) return false;
-  const { retirementRef, coverDigest, fenceRef, attempt } = authority;
-  const release = readRetainedExecutionJournalIntent(workspace, retirementRef);
-  const execution = retirementRef.execution;
-  const missing: WorkerCollectionOperation[] = [];
-  for (const operation of workerCollectionOperations) {
-    const steps = workspace.sqlite
-      .prepare(`SELECT step_id AS id FROM control_execution_steps
-      WHERE execution_id=? AND json_extract(control_json,'$.attemptId')=?
-        AND json_extract(invocation_json,'$.carriage.operation')=?`)
-      .all(execution.executionId, attempt.attemptId, operation) as { id: string }[];
-    const original = steps.map(({ id }) =>
-      readExecutionJournalInvocation(workspace, { execution, stepId: id })
-    );
-    const successes = original.filter(
-      (step) => step.state === 'completed' && step.control.kind === 'collect'
-    );
-    const stepId = workerCollectionLossStepId(retirementRef, operation);
-    const ref = { execution, stepId };
-    const loss = encodeWorkerCollectionLoss({
-      kind: workerCollectionLossKind,
-      operation,
-      fenceRef,
-      coverDigest,
-    });
-    const retained = original.filter((step) => step.control.kind === 'inspect-cleanup');
-    if (
-      successes.length > 1 ||
-      original.length !== successes.length + retained.length ||
-      (retained.length &&
-        (successes.length ||
-          retained.length !== 1 ||
-          retained[0]!.ref.stepId !== stepId ||
-          retained[0]!.state !== 'completed' ||
-          retained[0]!.control.outputRefs.length !== 1 ||
-          retained[0]!.control.outputRefs[0] !== loss))
-    )
-      throw new ControlProductPreconditionError();
-    if (successes.length) continue;
-    missing.push(operation);
-    if (retained.length) continue;
-    const root = readExecutionJournalRoot(workspace, execution);
-    const clock = BigInt(Date.now()) * 1_000_000n;
-    const span = {
-      ...release.span,
-      spanId: commandInputHash(ref).slice(7, 23),
-      parentSpanId: release.execution.span.spanId,
-      name: operation,
-      startTimeUnixNano: clock,
-      endTimeUnixNano: null,
-      status: { code: 'UNSET' as const },
-      events: [],
-      links: [
-        {
-          traceId: release.span.traceId,
-          spanId: release.span.spanId,
-          flags: release.span.flags,
-          attributes: [],
-          droppedAttributesCount: 0,
-        },
-      ],
-    };
-    writeExecutionJournalIntent(workspace, {
-      execution: { ...release.execution, exclusionRefs: root.exclusionRefs },
-      stepId,
-      parentStepId: null,
-      parent: null,
-      inspectedStep: retirementRef,
-      carriage: { ...release.carriage, requestId: stepId, sequence: null, operation },
-      control: {
-        ...release.control,
-        kind: 'inspect-cleanup',
-        target: null,
-        operationId: null,
-        deadlineUnixNano: null,
-        invocationId: stepId,
-        inputRefs: [attempt.turnId, attempt.inputRef],
-        outputRefs: [],
-        fingerprint: commandInputHash({ ref, loss }),
-        retryPermitted: false,
-      },
-      span,
-    });
-    settleExecutionJournalStep(workspace, {
-      ref,
-      expectedExecutionRevision: readExecutionJournalRoot(workspace, execution).revision,
-      state: 'completed',
-      outputRefs: [loss],
-      span: { ...span, endTimeUnixNano: clock, status: { code: 'OK' } },
-      nextPhase: root.phase,
-      terminalCause: root.terminalCause,
-      exclusionRefs: root.exclusionRefs,
-    });
-  }
-  if (missing.length === 0) return true;
-  const owner = { kind: 'workspace' as const, workspaceId: workspace.workspaceId };
-  const work = { turnId: attempt.turnId, threadId: attempt.threadId };
-  const binding = readControlWorkObservationTurnBinding(workspace.sqlite, owner, work);
-  if (!binding.coverage || !binding.turn.completedAt) throw new ControlProductPreconditionError();
-  applyControlWorkObservation(
-    workspace.sqlite,
-    owner,
-    {
-      ...work,
-      bodies: [],
-      observation: {
-        id: `worker.collection-lost:${attempt.turnId}`,
-        type: 'worker.collection-lost',
-        ts: new Date(binding.turn.completedAt).toISOString(),
-        obs: 'nanocore',
-        ret: 'turn-evidence',
-        payload: { kind: workerCollectionLossKind, uncollected: missing },
-      },
-    },
-    'worker-collection-loss'
-  );
-  return true;
-}

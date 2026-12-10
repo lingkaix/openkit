@@ -57,7 +57,6 @@ import {
   CORE_CONTAINMENT_EXECUTION_DEFINITION,
   CORE_IDLE_CLEANUP_EXECUTION_DEFINITION,
   CORE_IMAGE_ACQUIRE_EXECUTION_DEFINITION,
-  CORE_SANDBOX_RELEASE_REFUSAL_DEFINITION,
   CORE_SCHEDULER_EXECUTION_DEFINITION,
   CORE_SCHEDULER_LIFECYCLE_DEFINITION,
   CORE_WORKSPACE_RECOVERY_EXECUTION_DEFINITION,
@@ -124,7 +123,6 @@ import {
   expireNanoHostSealedInspectionSlot,
   readIdleSandboxHarnesses,
   readNanoHostReadyBindingCleanup,
-  readNanoHostSealedInspectionSlot,
   sealRc2SandboxHarnessIngress,
   transitionNanoHostParticipantClaims,
 } from '../runtime/nanohost-harness-records.js';
@@ -4307,152 +4305,6 @@ export function reserveCoreIdleCleanupInDb(
   return encodeExecutionJournalValue(writeExecutionJournalIntent(db, intent, input.processWitness));
 }
 
-/** Finds the sole possible pre-submission handoff owner of the exact physical Sandbox. */
-function readReleaseRefusalPredecessor(
-  db: CoreDb,
-  native: CoreDb['sqlite'],
-  sandboxBindingRef: string,
-  targetId: string,
-  physicalEpoch: string
-): string | null {
-  const active = db.sqlite
-    .prepare(`SELECT a.attempt_id AS attemptId FROM scheduler_execution_attempts a
-      WHERE a.binding_ref = ? AND a.phase <> 'closed'
-      ORDER BY a.attempt_id LIMIT 2`)
-    .all(sandboxBindingRef) as { attemptId: string }[];
-  if (active.length !== 1) return null;
-  const attempt = requireSchedulerExecutionAttempt(db, active[0]!.attemptId);
-  const session = getWorkerBackendSession({ sqlite: native }, attempt.attemptId);
-  if (
-    attempt.phase !== 'open' ||
-    attempt.terminalCause !== null ||
-    attempt.deadline !== null ||
-    readRetainedNanoHostSubmission(db, attempt.attemptId) !== null ||
-    !attempt.operationId ||
-    !session ||
-    session.state === 'cleaned' ||
-    session.backendKind !== 'openshell' ||
-    session.runtimeTargetId !== targetId ||
-    session.originPhysicalEpoch !== physicalEpoch ||
-    session.workspaceId !== attempt.workspaceId ||
-    session.threadId !== attempt.threadId ||
-    session.turnId !== attempt.turnId ||
-    session.agentSessionId !== attempt.agentSessionId ||
-    session.packageSnapshotId !== attempt.inputRef ||
-    session.sandboxBindingRef !== attempt.bindingRef
-  )
-    return null;
-  const admission = requireSchedulerExecutionAttemptAdmissionContext(db, attempt.attemptId);
-  const final = getWorkerControlAcceptedFinalStatus(
-    { sqlite: native },
-    {
-      workspaceId: session.workspaceId,
-      threadId: session.threadId,
-      turnId: session.turnId,
-      agentSessionId: session.agentSessionId,
-      packageSnapshotId: session.packageSnapshotId,
-      requestId: admission.requestId,
-    }
-  );
-  return final ? null : attempt.attemptId;
-}
-
-/** Orders retirement and fences ingress on the original live Sandbox in the same Core write. */
-function recordSandboxReleaseRefusal(
-  db: CoreDb,
-  input: Extract<ControlCoreJournalInput, { kind: 'sandbox-release-refusal' }>,
-  native: CoreDb['sqlite'] | undefined
-): string {
-  if (!native?.readonly || !native.inTransaction)
-    throw new CoreJournalRefusal('Sandbox release refusal has no admitted Native peer.');
-  const target = getNanoHostRuntimeTarget({ sqlite: native }, input.target.targetId);
-  const { targetId, physicalEpoch } = input.target;
-  const { sandboxBindingRef } = input;
-  if (
-    !target?.predecessorFenced ||
-    !target.ready ||
-    !target.freshEmpty ||
-    target.identityId !== input.target.identityId ||
-    target.deploymentId !== input.target.deploymentId ||
-    target.connectionGeneration !== input.target.connectionGeneration ||
-    target.physicalEpoch !== physicalEpoch
-  )
-    throw new CoreJournalRefusal('Sandbox release refusal has no current Host authority.');
-  const executionId = sandboxReleaseRefusalExecutionId(targetId, physicalEpoch, sandboxBindingRef);
-  if (readSandboxReleaseRefusalOrder(db, executionId)) return executionId;
-
-  const sandbox = native
-    .prepare(`SELECT sandbox_runtime_id AS id,
-        lifecycle_state AS lifecycle, health_state AS health, drain_state AS drain,
-        cleanup_state AS cleanup
-      FROM sandbox_runtime_records WHERE sandbox_integration_binding_ref = ?
-        AND runtime_target_id = ? AND origin_physical_epoch = ? AND sandbox_binding_ref = ?`)
-    .get(input.integrationBindingRef, targetId, physicalEpoch, sandboxBindingRef) as
-    | {
-        id: string;
-        lifecycle: string;
-        health: string;
-        drain: string;
-        cleanup: string;
-      }
-    | undefined;
-  if (!sandbox)
-    throw new CoreJournalRefusal('Sandbox release refusal has no exact current binding.');
-
-  const definition = CORE_SANDBOX_RELEASE_REFUSAL_DEFINITION;
-  const requestId = executionId.slice('sandbox-release-refusal:'.length);
-  const stepId = 'fence';
-  if (
-    sandbox.lifecycle !== 'open' ||
-    sandbox.health !== 'ready' ||
-    sandbox.drain !== 'accepting' ||
-    sandbox.cleanup !== 'clean'
-  )
-    throw new CoreJournalRefusal('Sandbox release refusal cannot order a different retirement.');
-
-  const attemptId = readReleaseRefusalPredecessor(
-    db,
-    native,
-    sandboxBindingRef,
-    targetId,
-    physicalEpoch
-  );
-  const intent = localCoreJournalIntent({
-    definitionVersion: definition,
-    executionId,
-    stepId,
-    workId: sandboxBindingRef,
-    fingerprint: requestId,
-    kind: 'fence',
-    actorId: 'nanohost-release-refusal',
-    inputRefs: [],
-    authorityRefs: [sandbox.id],
-    carriage: {
-      operation: 'sandbox.release-refusal',
-      requestId,
-      sequence: null,
-      bindingRef: sandboxBindingRef,
-    },
-    timestamp: new Date().toISOString(),
-  });
-  if (attemptId !== null)
-    markSchedulerExecutionAttemptClosing(db, {
-      attemptId,
-      cause: 'sandbox-release-refusal',
-      requireUnsubmitted: true,
-    });
-  writeExecutionJournalIntent(db, {
-    ...intent,
-    control: {
-      ...intent.control,
-      attemptId,
-      target: { backendKind: 'openshell', targetId, allocationRef: sandboxBindingRef },
-      physicalFenceRefs: [physicalEpoch],
-    },
-  });
-  return executionId;
-}
-
 type ReleaseRefusalHandoff = Extract<
   ControlCoreJournalInput,
   { kind: 'sandbox-release-refusal-handoff' }
@@ -5128,7 +4980,7 @@ export function applyControlCoreJournal(
     throw new CoreJournalRefusal('Original Stop Workspace selection requires its worker entry.');
   if (input.kind === 'image-result') return applyControlCoreImageResult(db, input, nanoHost);
   if (input.kind === 'sandbox-release-refusal')
-    return recordSandboxReleaseRefusal(db, input, idleCleanupNative);
+    throw new CoreJournalRefusal('Core Sandbox release refusal owner cannot create a fence.');
   if (
     input.kind === 'sandbox-release-refusal-handoff' ||
     input.kind === 'undelivered-refusal-successor'
@@ -6299,82 +6151,6 @@ export function retainOriginalNanoHostStopInWorkspace(
   if (committed?.state !== 'completed' || !isDeepStrictEqual(committed.proof, proof))
     throw new ControlProductPreconditionError();
   return 'true';
-}
-
-/** Settles one original inspection intent and leaves the other acknowledgement independently replayable. */
-export function settleSealedInspectionInWorkspace(
-  workspace: WorkspaceDb,
-  core: CoreDb,
-  native: NativeDb['sqlite'],
-  requireOriginalWorkspaceTurnOwner: Parameters<typeof applyOriginalWorkspaceStop>[2],
-  input: ControlExecutionJournalInput & {
-    kind: 'settle-sealed-inspection';
-  }
-): string {
-  const attempt = requireSchedulerExecutionAttempt(core, input.attemptId);
-  if (
-    attempt.phase !== 'closing' ||
-    !attempt.fenceRef ||
-    attempt.workspaceId !== workspace.workspaceId ||
-    attempt.turnId !== input.turnId
-  )
-    throw new ControlProductPreconditionError();
-  const owner = { sqlite: native };
-  const session = getWorkerBackendSession(owner, attempt.attemptId);
-  const member = session && readOriginalWorkerRetirementMemberClaim(owner, session);
-  const slot = member && readNanoHostSealedInspectionSlot(owner, member);
-  if (!slot) return 'null';
-  const plan = readOriginalNanoHostInspectionNoSend(workspace, attempt, slot);
-  if (!plan) return 'null';
-  const child = input.stage.kind === 'child';
-  if (
-    input.stage.kind === 'wait' &&
-    (plan.child.state !== 'cancelled' || commandInputHash(slot) !== input.stage.slotDigest)
-  )
-    throw new ControlProductPreconditionError();
-  const step = child ? plan.child : plan.wait;
-  const intent = child ? plan.childIntent : plan.waitIntent;
-  if (step.state !== 'cancelled') {
-    const root = readExecutionJournalRoot(workspace, step.ref.execution);
-    const now = BigInt(Date.now()) * 1_000_000n;
-    const start = intent.span.startTimeUnixNano;
-    applyOriginalWorkspaceStop(
-      workspace,
-      {
-        kind: 'settle',
-        inputJson: encodeExecutionJournalValue({
-          ref: step.ref,
-          expectedExecutionRevision: root.revision,
-          state: 'cancelled',
-          outputRefs: [plan.noSendRef],
-          span: {
-            ...intent.span,
-            // biome-ignore lint/complexity/useMathMinMax: Journal times are bigints.
-            endTimeUnixNano: now < start ? start : now,
-            status: { code: 'ERROR' },
-          },
-          nextPhase: root.phase,
-          terminalCause: root.terminalCause,
-          exclusionRefs: root.exclusionRefs,
-          ...(child && root.phase === 'open'
-            ? {
-                observedChild: {
-                  control: intent.control,
-                  parent: intent.parent,
-                  carriage: intent.carriage,
-                  inspectedStep: intent.inspectedStep,
-                },
-              }
-            : {}),
-        }),
-      },
-      requireOriginalWorkspaceTurnOwner
-    );
-  }
-  const retained = readOriginalNanoHostInspectionNoSend(workspace, attempt, slot);
-  if (retained?.child.state !== 'cancelled' || (!child && retained.wait.state !== 'cancelled'))
-    throw new ControlProductPreconditionError();
-  return JSON.stringify(slot);
 }
 
 /** The sole original Workspace owner supplies the closure snapshot, not a live current placement. */

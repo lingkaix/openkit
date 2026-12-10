@@ -2796,6 +2796,20 @@ async function closeReleaseRefusalFixture(f: Awaited<ReturnType<typeof faultFixt
   await f.close();
 }
 
+it('refuses an unavailable Sandbox release fence without writing or dispatching', async () => {
+  const f = await faultFixture({ orderReleaseRefusalRecycle: true });
+  try {
+    await f.waitQueued('session.open');
+    const refused = await f.post(releaseRefusalPoll, mismatchedBuild);
+    expect(refused.status).toBe(503);
+    expect(refused.body).toContain('NanoHost Sandbox release refusal is unavailable.');
+    expect(f.dispatchedCommands).toEqual([]);
+    expect(reopenReleaseRefusal(f.coreDb)).toEqual([]);
+  } finally {
+    await closeReleaseRefusalFixture(f);
+  }
+});
+
 it('records one bound release refusal and leaves a foreign Sandbox untouched', async () => {
   const f = await faultFixture({ orderReleaseRefusalRecycle: true });
   try {

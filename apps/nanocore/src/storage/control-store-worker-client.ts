@@ -360,10 +360,9 @@ import {
   userDbPath,
   workspaceDbPath,
 } from './fs-layout.js';
-import {
-  type ControlHarnessLifecycleInput,
-  ControlHarnessLifecycleInputSchema,
-  type ControlHarnessLifecycleResult,
+import type {
+  ControlHarnessLifecycleInput,
+  ControlHarnessLifecycleResult,
 } from './harness-lifecycle-codecs.js';
 import { hasPendingUserMigrations, ServerOwnerAdmissionError } from './migrate.js';
 import {
@@ -1024,13 +1023,6 @@ const communicationHeld = {
   reason: 'recovery-required',
 } as const;
 
-/** Uses the Native seal contract to decode the Workspace acknowledgement of the same slot. */
-const sealedInspectionSlot = ControlHarnessLifecycleInputSchema.options
-  .map(({ shape }) => shape)
-  .find((shape) => 'noSendInspection' in shape)!
-  .noSendInspection.unwrap()
-  .nullable();
-
 /** Treats only a missing entry as absent. Other metadata failures leave ownership unknown. */
 function absentOnEnoent(error: unknown): undefined {
   if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
@@ -1291,9 +1283,7 @@ function isControlCapacityCommand(command: ControlWorkerCommand): boolean {
       );
     case 'journal':
       return (
-        command.input.kind === 'settle' ||
-        command.input.kind === 'cancel-untouched-preparation' ||
-        command.input.kind === 'resolve-covered-collection-loss'
+        command.input.kind === 'settle' || command.input.kind === 'cancel-untouched-preparation'
       );
     default:
       return false;
@@ -4588,20 +4578,8 @@ class ControlStoreWorkerClient {
           await write({ kind: 'sandbox-release-refusal-drain', executionId, coreIdentity });
         });
       const releaseRefusal: NanoHostOwnerBinding['releaseRefusal'] = {
-        record: async (input) => {
-          const original = structuredClone(input);
-          const executionId = await withNativeReadForCore(async (core, _, ownerIdentity) => {
-            const reply = await this.request({
-              operation: 'core-journal',
-              database: core.command.database,
-              input: original,
-              nanoHostOwnerIdentity: ownerIdentity,
-            });
-            if (reply.operation !== 'core-journal' || !reply.result)
-              throw new ControlStoreWorkerError('integrity', 'unknown');
-            return reply.result;
-          });
-          await finishReleaseRefusal(executionId);
+        record: async () => {
+          throw new ControlStoreWorkerError('owner-recovery-required', 'not-committed');
         },
         handoff: async (input, attachment) => {
           const original = structuredClone(input);
@@ -7956,49 +7934,6 @@ class ControlStoreWorkerClient {
     }
   }
 
-  /** Lets the admitted Worker Workspace writer account for only proven collection loss. */
-  async resolveCoveredWorkerCollectionLoss(
-    db: WorkspaceDb,
-    attempt: SchedulerExecutionAttemptRecord,
-    fenceRef: string
-  ): Promise<void> {
-    const scope = nativeProductScope(db.dataRoot, {
-      kind: 'workspace',
-      workspaceId: db.workspaceId,
-    });
-    const database = `workspace:${scope.path}`;
-    const command = {
-      database,
-      path: scope.path,
-      dataRoot: db.dataRoot,
-      create: false,
-      initialize: 'workspace' as const,
-      productOwner: scope.owner,
-      contentMount: scope.contentMount,
-    };
-    const lease = await this.admitWorkspaceWriter(command, true);
-    try {
-      await this.admitOpen(command, lease);
-      await this.postWithNanoHostProof(database, db.dataRoot, async (nanoHostPeers) => {
-        const reply = await this.request({
-          operation: 'journal',
-          database,
-          nanoHostPeers,
-          input: {
-            kind: 'resolve-covered-collection-loss',
-            attemptId: attempt.attemptId,
-            turnId: attempt.turnId,
-            fenceRef,
-          },
-        });
-        if (reply.operation !== 'journal' || reply.resultJson !== 'true')
-          throw new ControlStoreWorkerError('owner-recovery-required', 'not-committed');
-      });
-    } finally {
-      lease?.release();
-    }
-  }
-
   /** Retains and reads the same original Stop on the existing Workspace journal worker. */
   async retainOriginalNanoHostStop(
     dataRoot: string,
@@ -8015,37 +7950,11 @@ class ControlStoreWorkerClient {
       throw new ControlStoreWorkerError('owner-recovery-required', 'not-committed');
   }
 
-  /** Settles the original sealed inspection and returns the Native slot it accounted for. */
-  async settleOriginalNanoHostInspection(
-    dataRoot: string,
-    attempt: SchedulerExecutionAttemptRecord
-  ) {
-    const input = {
-      kind: 'settle-sealed-inspection' as const,
-      attemptId: attempt.attemptId,
-      turnId: attempt.turnId,
-    };
-    const child = await this.#postOriginalWorkspaceStop(dataRoot, attempt, {
-      ...input,
-      stage: { kind: 'child' },
-    });
-    const slot = sealedInspectionSlot.parse(JSON.parse(child));
-    if (!slot) return null;
-    const result = await this.#postOriginalWorkspaceStop(dataRoot, attempt, {
-      ...input,
-      stage: { kind: 'wait', slotDigest: commandInputHash(slot) },
-    });
-    return sealedInspectionSlot.parse(JSON.parse(result));
-  }
-
   /** Borrows the exact admitted Workspace for a protected Stop journal operation. */
   async #postOriginalWorkspaceStop(
     dataRoot: string,
     attempt: SchedulerExecutionAttemptRecord,
-    input: Extract<
-      ControlExecutionJournalInput,
-      { kind: 'retain-original-stop' | 'settle-sealed-inspection' }
-    >
+    input: Extract<ControlExecutionJournalInput, { kind: 'retain-original-stop' }>
   ): Promise<string> {
     const workspaceId = attempt.workspaceId;
     const owner = this.workspaceMutations(dataRoot);

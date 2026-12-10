@@ -550,28 +550,10 @@ export const ControlExecutionJournalInputSchema = z.discriminatedUnion('kind', [
     turnId: z.string().min(1),
   }),
   z.strictObject({
-    kind: z.literal('resolve-covered-collection-loss'),
-    attemptId: z.string().min(1),
-    turnId: z.string().min(1),
-    fenceRef: z.string().regex(/^sha256:[0-9a-f]{64}$/),
-  }),
-  z.strictObject({
     kind: z.literal('retain-original-stop'),
     attemptId: z.string().min(1),
     turnId: z.string().min(1),
     proofJson: z.string().min(1),
-  }),
-  z.strictObject({
-    kind: z.literal('settle-sealed-inspection'),
-    attemptId: z.string().min(1),
-    turnId: z.string().min(1),
-    stage: z.discriminatedUnion('kind', [
-      z.strictObject({ kind: z.literal('child') }),
-      z.strictObject({
-        kind: z.literal('wait'),
-        slotDigest: z.string().regex(/^sha256:[0-9a-f]{64}$/),
-      }),
-    ]),
   }),
   z.object({ kind: z.literal('intent'), inputJson: z.string().min(1) }).strict(),
   z
@@ -734,12 +716,7 @@ export function applyControlExecutionJournal(
   if (isMainThread || !db.sqlite.inTransaction)
     throw new Error('Workspace execution mutations require the native writer transaction.');
   const command = ControlExecutionJournalInputSchema.parse(value);
-  if (
-    command.kind === 'cancel-untouched-preparation' ||
-    command.kind === 'resolve-covered-collection-loss' ||
-    command.kind === 'retain-original-stop' ||
-    command.kind === 'settle-sealed-inspection'
-  )
+  if (command.kind === 'cancel-untouched-preparation' || command.kind === 'retain-original-stop')
     throw new Error('Guarded journal decision requires both admitted proof owners.');
   const input =
     command.kind === 'intent'
