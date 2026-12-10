@@ -816,12 +816,7 @@ export function assertPreparedHarnessLoginReplacement(
     receipt.grantId !== grant.grantId ||
     receipt.agentSessionId !== prepared.session.id ||
     receipt.receiptId !== prepared.predecessor.receiptId ||
-    (warm &&
-      (receipt.attemptId !== prepared.predecessor.attemptId ||
-        receipt.exposureClass !== 'guest-direct-bytes' ||
-        !receipt.exposureEndedAt ||
-        receipt.exposureEndedAt !==
-          replacement.clearedLogin.lastLeftAt[prepared.predecessor.referenceId])) ||
+    warm ||
     grant.vaultReferenceId !== prepared.predecessor.referenceId ||
     (successorReceipt
       ? receipt.revocationStatus !== 'revoked' ||

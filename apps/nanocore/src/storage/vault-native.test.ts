@@ -557,6 +557,51 @@ describe('Vault native commit boundaries', () => {
 
 // Core Storage owns these durable metadata transitions; this fixture claims no physical removal.
 describe('Vault native binding withdrawal currentness', () => {
+  // Vault credential injection (§6.3): a retained timestamp is readable, not evidence of erasure.
+  it('keeps a historical exposure clock without treating revocation as containment (M7)', async () => {
+    const f = await fixture();
+    await createVaultReference(f.db, { ...createInput(), ownerScope: 'workspace', workspaceId });
+    const grant = await createVaultGrant(f.db, {
+      grantId: 'grant_00000000-0000-7a76-a462-96e7448d3d9c',
+      vaultReferenceId: referenceId,
+      ownerScope: 'workspace',
+      workspaceId,
+      allowedInjectionPaths: ['runtime-file'],
+      lifetime: 'workspace',
+      now: () => clock,
+    });
+    const plan = await createVaultInjectionPlan(f.db, {
+      planId: 'plan_historical_exposure',
+      grantId: grant.grantId,
+      injectionVisibility: 'runtime-file',
+      targetPath: '/sandbox/synthetic-exposure',
+      expirationBehavior: 'Deny expired use.',
+      revocationBehavior: 'Close the affected binding.',
+      redactionRule: 'Exclude material.',
+      backendCapabilityRequirement: 'runtime-file',
+      now: () => clock,
+    });
+    const receipt = await createVaultInjectionReceipt(f.db, {
+      receiptId: 'receipt_historical_exposure',
+      planId: plan.planId,
+      grantId: grant.grantId,
+      agentSessionId: 'as_00000000-0000-7a76-a462-96e7448d3d9c',
+      backendSummary: 'Synthetic historical delivery.',
+      injectedAt: clock,
+      revocationStatus: 'active',
+    });
+    expect(receipt.exposureEndedAt).toBeNull();
+    const retainedClock = '2026-08-08T00:05:00.000Z';
+    f.fixtureSql(`UPDATE vault_injection_receipts SET exposure_class='guest-direct-bytes',
+        exposure_ended_at=? WHERE receipt_id=?`).run(retainedClock, receipt.receiptId);
+    await getControlStoreWorkerClient().vault(f.db, 'grant-revoke', { grantId: grant.grantId });
+    expect(getVaultInjectionReceipt(f.db, receipt.receiptId)).toMatchObject({
+      exposureClass: 'guest-direct-bytes',
+      exposureEndedAt: retainedClock,
+      revocationStatus: 'stale-session',
+    });
+  });
+
   it('releases only the acknowledged direct receipt, without revoking the shared grant', async () => {
     const f = await fixture();
     await openAdmittedTestNanoHost(f.db);

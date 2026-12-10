@@ -26,6 +26,8 @@ Login quarantine is visible through the existing redacted Login inventory and Us
 
 ## Runtime Lifecycle
 
+Credential exposure without a current end remains exposed. The historical receipt timestamp stays readable but does not permit reuse or prove erasure. NanoHost reserves a fresh Sandbox for a credential-dependent run and retires it through the existing cleanup owner. Run token revocation and Vault writer fencing remain active.
+
 - The encrypted-file backend becomes available only after its raw 32-byte master key authenticates `header.json`; an empty store may initialize the header, while a non-empty headerless store fails closed without mutation.
 - `vault-key-file.ts` accepts only an absolute regular non-symlink file owned by the process user with exact `0600` mode and exactly 32 raw bytes, using one bounded no-follow descriptor read.
 - `../bootstrap/vault.ts` may unlock the shared process state from the configured key file. Missing, invalid, or wrong keys remain a redacted non-critical degraded condition.

@@ -181,15 +181,6 @@ export async function closeRevokedCredentialBindings(
           continue;
       }
       const released = evidence.receiptId && getVaultInjectionReceipt(coreDb, evidence.receiptId);
-      if (
-        released &&
-        released.exposureClass === 'guest-direct-bytes' &&
-        released.exposureEndedAt !== null &&
-        released.planId === evidence.planId &&
-        released.grantId === evidence.grantId &&
-        released.agentSessionId === evidence.agentSessionId
-      )
-        continue;
       if (!evidence.agentSessionId) {
         missingSession = true;
         continue;

@@ -113,13 +113,9 @@ import {
 import { withLifecycleStageTelemetry } from '../telemetry.js';
 import type { VaultBackend } from '../vault/vault-backend.js';
 import { vaultSecretMaterialToString } from '../vault/vault-backend.js';
-import { getVaultGrant } from '../vault/vault-grants.js';
 import { createVaultUseAuditedBackend } from '../vault/vault-use-audited-backend.js';
 import { getVaultInjectionPlan } from '../vault-injection-plans.js';
-import {
-  getVaultInjectionReceipt,
-  listVaultInjectionReceipts,
-} from '../vault-injection-receipts.js';
+import { getVaultInjectionReceipt } from '../vault-injection-receipts.js';
 import {
   type AgentEnvironmentPackageSnapshotReadRecord,
   agentSessionCompatibilityKeyFromPackage,
@@ -697,18 +693,6 @@ function createNanoHostWorkerLifecycleRuntime(
         >;
       }
     | undefined;
-  const backendPolicyInterception:
-    | (() => import('../policy/interception.js').PolicyInterception)
-    | undefined =
-    policyInterception ??
-    (canBindAppDependencies
-      ? () => {
-          if (!boundAppDependencies) {
-            throw new Error('Worker Policy interception is unavailable.');
-          }
-          return boundAppDependencies.policyInterception;
-        }
-      : undefined);
   const executorPolicyInterception:
     | (() => import('../policy/interception.js').PolicyInterception | undefined)
     | undefined =
@@ -756,7 +740,6 @@ function createNanoHostWorkerLifecycleRuntime(
     nanoHostRecovery?.harnessTurnLifecycle,
     nanoHostRecovery?.writeStorageAttachment,
     nanoHostRecovery?.idleSandbox,
-    backendPolicyInterception,
     nanoHostRecovery?.isRestartHeld
   );
   const advanceIdleCleanup = async (selection: IdleCleanupSelection): Promise<void> => {
@@ -1169,6 +1152,8 @@ interface NanoHostSharedHarness {
 /** One compatible physical Sandbox and its single retained Integration bridge. */
 interface NanoHostSharedSandbox {
   bridgeOpen: boolean;
+  /** A credential-dependent run reserves this Sandbox for its own use only. */
+  readonly oneShotCredentials: boolean;
   /** Original mount addresses and current carrier CAS keys. Unavailable after local proof is lost. */
   readonly credentialMounts?: Map<
     string,
@@ -1408,7 +1393,6 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
     private readonly admittedHarnessTurn?: AdmittedNanoHostHarnessTurnLifecycle,
     private readonly writeStorageAttachment?: WriteNanoHostStorageAttachment,
     private readonly admittedIdleSandbox?: AdmittedNanoHostIdleSandbox,
-    private readonly policyInterception?: () => import('../policy/interception.js').PolicyInterception,
     private readonly isRestartHeld?: (attemptId: string) => boolean
   ) {}
 
@@ -1634,13 +1618,8 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
             warmHandoff: true,
           });
         }
-        const departure = pending.closeDeparture;
-        if (
-          idleClose.memberHandoff &&
-          departure?.expectedReferenceId &&
-          !this.readWarmLoginReceipt(departure.agentSessionId, departure.expectedReferenceId)
-        )
-          throw new Error('NanoHost warm Login close has lost current authority.');
+        if (idleClose.memberHandoff && pending.closeDeparture?.expectedReferenceId)
+          throw new Error('NanoHost credential exposure requires physical retirement (M7).');
         const currentReceipt = this.readIdleCloseAuthority({
           harnessInstanceId: command.harnessInstanceId,
           harnessBindingRef: session.harnessBindingRef,
@@ -2226,30 +2205,6 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
     }
     await this.completeHarnessLoginDeparture(pending, result);
     const departure = pending.closeDeparture;
-    if (pending.coreIdleClose?.memberHandoff && departure && result.disposition === 'succeeded') {
-      const installedEnvironment = listVaultInjectionReceipts(this.coreDb).filter(
-        (receipt) =>
-          receipt.agentSessionId === departure.agentSessionId &&
-          receipt.exposureEndedAt === null &&
-          receipt.exposureClass === 'guest-direct-bytes' &&
-          getVaultInjectionPlan(this.coreDb, receipt.planId)?.injectionVisibility === 'runtime-env'
-      );
-      for (const receipt of installedEnvironment) {
-        if (!departure.completedAt)
-          throw new Error('Warm environment cleanup has no original close clock.');
-        await getControlStoreWorkerClient().vault(this.coreDb, 'receipt-exposure-end', {
-          receiptId: receipt.receiptId,
-          agentSessionId: departure.agentSessionId,
-          proof: {
-            kind: 'warm-env-close',
-            harnessInstanceId: result.harnessInstanceId,
-            operationId: result.operationId,
-            sequence: result.sequence,
-            completedAt: departure.completedAt,
-          },
-        });
-      }
-    }
     if (
       sharedHarness &&
       departure?.expectedReferenceId != null &&
@@ -2399,79 +2354,6 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
     return departure.fence;
   }
 
-  /** Returns the single current direct receipt for the original member and Login reference. */
-  private readWarmLoginReceipt(agentSessionId: string, referenceId: string) {
-    const matches = listVaultInjectionReceipts(this.coreDb).filter(
-      (receipt) =>
-        receipt.agentSessionId === agentSessionId &&
-        receipt.attemptId !== null &&
-        receipt.exposureClass === 'guest-direct-bytes' &&
-        receipt.exposureEndedAt === null &&
-        receipt.revocationStatus === 'active' &&
-        getVaultGrant(this.coreDb, receipt.grantId)?.vaultReferenceId === referenceId &&
-        getVaultInjectionPlan(this.coreDb, receipt.planId)?.backendCapabilityRequirement ===
-          'runtime-token:codex-login'
-    );
-    const receipt = matches.length === 1 ? matches[0] : undefined;
-    if (!receipt?.attemptId || !this.readRuntimeConfig) return;
-    try {
-      const attempt = requireSchedulerExecutionAttempt(this.coreDb, receipt.attemptId);
-      const plan = getVaultInjectionPlan(this.coreDb, receipt.planId);
-      if (
-        !attempt.inputRef ||
-        attempt.agentSessionId !== agentSessionId ||
-        plan?.packageSnapshotId !== attempt.inputRef
-      )
-        return;
-      const db = openAdmittedWorkspaceReadDb(this.coreDb.dataRoot, attempt.workspaceId);
-      try {
-        const pkg = requireAgentEnvironmentPackageSnapshot(
-          db,
-          attempt.workspaceId,
-          attempt.inputRef
-        ).snapshot;
-        const declaration = pkg.credentials.declarations.find(
-          (item) =>
-            item.visibility === 'runtime-token' &&
-            item.consumer === 'codex-login' &&
-            item.vaultGrantId === receipt.grantId
-        );
-        if (!declaration) return;
-        const { reference } = assertCurrentWorkerCredentialAuthority(
-          this.coreDb,
-          pkg,
-          () => new Date().toISOString(),
-          declaration
-        );
-        if (
-          reference.referenceId !== referenceId ||
-          !reference.login ||
-          reference.login.quarantined
-        )
-          return;
-        const config = this.readRuntimeConfig();
-        const workspace = config.workspaceConfigs.find(
-          (entry) => entry.workspaceId === pkg.scope.workspaceId
-        );
-        if (!workspace) return;
-        return this.policyInterception?.().allowsRoutineLoginClose({
-          coreDb: this.coreDb,
-          pkg,
-          store: this.sharedStore ?? new FsStore({ dataRoot: this.coreDb.dataRoot }),
-          serverDocument: config.openKitConfig.policy?.mediation,
-          workspaceDocument: workspace.config.workspace.policy?.mediation,
-        })
-          ? receipt
-          : undefined;
-      } finally {
-        db.sqlite.close();
-      }
-    } catch {
-      // A failed authority read must select physical containment, never attest routine release.
-      return;
-    }
-  }
-
   /** Joins one native removal only after the original ordinary or idle consumer has acknowledged. */
   private async completeHarnessLoginDeparture(
     pending: PendingNanoHostHarnessOperation,
@@ -2516,12 +2398,6 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
           observation &&
           isDeepStrictEqual(before, observation.before) &&
           before?.login?.referenceId === expectedReferenceId;
-        const warmReceipt =
-          pending.coreIdleClose?.memberHandoff && expectedReferenceId
-            ? this.readWarmLoginReceipt(departure.agentSessionId, expectedReferenceId)
-            : undefined;
-        if (pending.coreIdleClose?.memberHandoff && !warmReceipt)
-          throw new Error('Warm Login close requires its exact original custody receipt.');
         await getControlStoreWorkerClient().vault(
           db,
           'thread-login-remove',
@@ -2543,25 +2419,6 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
           current
         );
         current();
-        if (warmReceipt) {
-          await getControlStoreWorkerClient().vault(
-            this.coreDb,
-            'receipt-exposure-end',
-            {
-              receiptId: warmReceipt.receiptId,
-              agentSessionId: departure.agentSessionId,
-              proof: {
-                kind: 'warm-env-close',
-                harnessInstanceId: result.harnessInstanceId,
-                operationId: result.operationId,
-                sequence: result.sequence,
-                completedAt,
-              },
-            },
-            current
-          );
-          current();
-        }
         if (observesPreparedThread) {
           // Read the selected generation again after the writer ACK. A later null cannot supply proof.
           let currentDb: WorkspaceDb | undefined;
@@ -5371,41 +5228,6 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
     );
   }
 
-  /** A narrower direct-grant audience or lost holder authority requires physical containment. */
-  private allowsRoutineDirectCredentialHandoff(
-    original: AgentEnvironmentPackage,
-    successor: AgentEnvironmentPackagePreview
-  ): boolean {
-    const direct = (pkg: AgentEnvironmentPackagePreview) =>
-      pkg.credentials.declarations.filter(
-        (declaration) =>
-          declaration.visibility === 'runtime-file' || declaration.visibility === 'runtime-env'
-      );
-    const now = new Date().toISOString();
-    try {
-      for (const declaration of direct(original))
-        assertCurrentWorkerCredentialAuthority(this.coreDb, original, () => now, declaration);
-      return [...direct(original), ...direct(successor)].every(({ vaultGrantId }) => {
-        const grant = getVaultGrant(this.coreDb, vaultGrantId);
-        return (
-          grant?.status === 'active' &&
-          (grant.expiresAt === null || Date.parse(grant.expiresAt) > Date.parse(now)) &&
-          grant.ownerScope === 'workspace' &&
-          grant.workspaceId === successor.scope.workspaceId &&
-          grant.lifetime === 'workspace' &&
-          (grant.targetAgentId === null ||
-            (grant.targetAgentId === original.agent.agentId &&
-              grant.targetAgentId === successor.agent.agentId)) &&
-          grant.targetAgentSessionId === null &&
-          grant.targetCapabilityId === null
-        );
-      });
-    } catch {
-      return false;
-    }
-  }
-
-  /** Joins the claimed successor to the exact idle predecessor before asking its retirement owner. */
   private async retireAdmittedAgentSession(
     input: WorkerGovernanceAgentSessionContinuityInput,
     predecessorId = input.agentSessionId
@@ -5501,17 +5323,14 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       !resident.closeCleanupRequired &&
       resident.bindings.length === 1 &&
       sandbox &&
+      !sandbox.oneShotCredentials &&
       sandbox.workerStorageBinding.contributors.every(authorizeContributor) &&
-      (!departureReference || this.readWarmLoginReceipt(predecessorId, departureReference)) &&
-      this.allowsRoutineDirectCredentialHandoff(proof.environmentPackage, environmentPackage) &&
+      !departureReference &&
+      proof.environmentPackage.credentials.declarations.length === 0 &&
+      environmentPackage.credentials.declarations.length === 0 &&
       resident.sandboxCompatibilityKey === nanoHostSandboxCompatibilityKey(environmentPackage) &&
       predecessor.harnessCompatibilityKey === nanoHostHarnessCompatibilityKey(environmentPackage) &&
       this.hasProcessLocalAgentSession(predecessor) &&
-      (!environmentPackage.credentials.declarations.some(
-        (item) => item.visibility === 'runtime-file'
-      ) ||
-        this.sharedSandboxes.get(resident.sandboxCompatibilityKey)?.credentialMounts !==
-          undefined) &&
       input.workerStorageChoice?.kind !== 'fresh' &&
       (!replacement ||
         (replacement.storageRef === proof.retainedStorage.storageRef &&
@@ -5539,13 +5358,6 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
         if (harness.harnessInstanceId === predecessor.harnessInstanceId)
           harness.bindings.delete(predecessor.agentSessionId);
       }
-      await this.clearPredecessorMountedCredentials(resident, predecessor.agentSessionId, {
-        attemptId: admissionAttemptId,
-        workspaceId: scope.workspaceId,
-        threadId: scope.threadId,
-        turnId: scope.turnId,
-        agentSessionId: scope.agentSessionId,
-      });
       return { disposition: 'closed', residentBindingRef: resident.sandboxBindingRef };
     }
     await input.beforeRetirementEffect?.();
@@ -6230,11 +6042,18 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       sharedHarness = null;
       sharedSandbox = null;
     }
+    const oneShotCredentials = environmentPackage.credentials.declarations.length !== 0;
     // Both resident refusal routes precede publication.
     // Every incoming reservation or effect requires its durable Core AgentSession, checkpoint, package and backend anchor.
     assertCurrentWorkspaceSources(environmentPackage, this.readRuntimeConfig, this.coreDb);
     if (sharedSandbox) {
       const resident = sharedSandbox;
+      if (resident.oneShotCredentials || oneShotCredentials)
+        throw new OperationError(
+          'credential_binding_unavailable',
+          'NanoHost credential use requires a one-shot Sandbox; warm reuse is refused (M7).',
+          503
+        );
       if (context.sandboxBindingRef && context.sandboxBindingRef !== resident.sandboxBindingRef)
         throw new Error('NanoHost reuse requires the admitted resident binding.');
       const workspaceId = environmentPackage.scope.workspaceId;
@@ -6621,6 +6440,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
         : sandboxCompatibilityKey.slice(0, 24);
       sharedSandbox = {
         bridgeOpen: false,
+        oneShotCredentials,
         credentialMounts: new Map(
           runtimeCredentialBindings.map((binding) => [
             binding.target.path,
@@ -7790,131 +7610,6 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
   }
 
   /** Wipes the closed member's installed material on the original inode before the successor materializes. */
-  private async clearPredecessorMountedCredentials(
-    resident: NanoHostIdleSandboxEviction,
-    predecessorId: string,
-    incoming: IncomingRetirementClaim
-  ): Promise<void> {
-    const sandbox = this.sharedSandboxes.get(resident.sandboxCompatibilityKey);
-    if (!sandbox?.credentialMounts) return;
-    const creator = resident.retirementOwner;
-    const identity = this.durableBackendSessionIdentity(creator);
-    const attachment = creator.originalPlacement?.attachment;
-    try {
-      for (const mount of sandbox.credentialMounts.values()) {
-        if (mount.holder === null) continue;
-        const predecessor = mount.currentReceiptHash;
-        const receiptId = mount.receiptId;
-        if (mount.holder !== predecessorId || !predecessor || !receiptId)
-          throw new Error('NanoHost mounted credential has no exact closed member receipt.');
-        const assertMount = () => {
-          if (!this.hasUnsubmittedRetirementClaim(incoming.attemptId, incoming))
-            this.unavailableNanoHostRuntime();
-          assertCurrentSchedulerRetirementSelection(this.coreDb, {
-            attemptId: incoming.attemptId,
-            stage: 'seal',
-            expectedScope: incoming,
-            warmHandoff: true,
-          });
-          const current = this.findDurableSandboxBinding(identity);
-          const writer = this.readNanoHost((owner) =>
-            getWorkerStorageBindingForSandbox(owner, {
-              sandboxBindingRef: resident.sandboxBindingRef,
-            })
-          );
-          if (
-            current?.sandboxBindingRef !== resident.sandboxBindingRef ||
-            current.drainState !== 'accepting' ||
-            current.cleanupState !== 'clean' ||
-            sandbox.sandboxRuntimeId !== resident.sandboxRuntimeId ||
-            sandbox.originPhysicalEpoch !== resident.originPhysicalEpoch ||
-            attachment?.kind !== 'attached' ||
-            writer?.state !== 'attached' ||
-            writer.storageRef !== attachment.storageRef ||
-            writer.attachmentGeneration !== attachment.attachmentGeneration ||
-            writer.storageRef !== sandbox.workerStorageBinding.storageRef ||
-            writer.attachmentGeneration !== sandbox.workerStorageBinding.attachmentGeneration ||
-            mount.holder !== predecessorId ||
-            mount.receiptId !== receiptId ||
-            mount.currentReceiptHash !== predecessor
-          )
-            throw new Error(
-              'NanoHost credential withdrawal lost its original mount or successor authority.'
-            );
-        };
-        assertMount();
-        const cleared = sha256Hex(`${receiptId}:${mount.address}:withdraw`);
-        const relativePath = `${mount.address}/${predecessor}/${cleared}`;
-        const slot = 'runtime-credential-replace';
-        // The carrier requires a non-empty source. The byte removes old material and is not a credential.
-        const body = Buffer.from([0]);
-        const withdrawInput = {
-          incarnationId: resident.sandboxRuntimeId,
-          attachmentGeneration: sandbox.workerStorageBinding.attachmentGeneration,
-          entryKind: 'file',
-          relativePath,
-          sandboxId: resident.sandboxId,
-          slot,
-          body,
-          byteLength: body.byteLength,
-          executable: false,
-          sha256: `sha256:${sha256Hex(body)}`,
-        };
-        const withdrawRequestId = createNanoHostEffectRequest(
-          identity,
-          creator.attemptId,
-          'reference.import',
-          withdrawInput
-        ).requestId!;
-        const imported = await this.effect(
-          identity,
-          creator.attemptId,
-          'reference.import',
-          withdrawInput,
-          undefined,
-          undefined,
-          undefined,
-          async () => assertMount,
-          undefined,
-          undefined,
-          undefined,
-          incoming
-        );
-        assertMount();
-        if (
-          imported.reference !== `sandbox://${resident.sandboxId}/${slot}/${relativePath}` ||
-          imported.byteLength !== body.byteLength
-        )
-          throw new Error('NanoHost credential withdrawal has no exact replacement receipt.');
-        WorkerCredentialProtectionSchema.parse(imported.credentialProtection);
-        if (
-          getVaultInjectionReceipt(this.coreDb, receiptId)?.exposureClass === 'guest-direct-bytes'
-        )
-          await getControlStoreWorkerClient().vault(this.coreDb, 'receipt-exposure-end', {
-            receiptId,
-            agentSessionId: predecessorId,
-            proof: {
-              kind: 'warm-mount-withdraw',
-              creatorAttemptId: creator.attemptId,
-              requestId: withdrawRequestId,
-              mountAddress: mount.address,
-              priorHash: predecessor,
-              attachmentGeneration: sandbox.workerStorageBinding.attachmentGeneration,
-            },
-          });
-        mount.currentReceiptHash = cleared;
-        mount.holder = null;
-        mount.receiptId = null;
-      }
-    } catch (error) {
-      await drainNanoHostSandboxAdmission(this.harnessWriter(), {
-        sandboxBindingRef: resident.sandboxBindingRef,
-        originPhysicalEpoch: resident.originPhysicalEpoch,
-      });
-      throw error;
-    }
-  }
-
   /** The existing supply owner realizes the exact admitted file under its Vault operation. */
   public async deliverCredentialBinding(
     packageSnapshotId: string,
@@ -12434,6 +12129,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       workspaceId: session.environmentPackage.scope.workspaceId,
     });
     session.nativeSessionReusable =
+      !session.sharedHarness.sandbox.oneShotCredentials &&
       inspected.state === 'open' &&
       inspected.cleanupState === 'clean' &&
       digestAgrees &&

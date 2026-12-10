@@ -3637,12 +3637,7 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
             cleanups.set(creator.sandboxBindingRef, creator);
           };
           for (const evidence of [...retained, ...uses]) {
-            if (
-              'exposureEndedAt' in evidence &&
-              (evidence.exposureEndedAt !== null ||
-                evidence.revocationStatus === 'revoked' ||
-                evidence.exposureClass === 'mediated-handle')
-            )
+            if ('exposureClass' in evidence && evidence.exposureClass === 'mediated-handle')
               continue;
             const plan = evidence.planId && getVaultInjectionPlan(coreDb, evidence.planId);
             if (!plan || plan.grantId !== evidence.grantId)
@@ -3792,9 +3787,7 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
       if (
         !receipt.agentSessionId ||
         !selectedSessions.has(receipt.agentSessionId) ||
-        (grantIds && !grantIds.has(receipt.grantId)) ||
-        receipt.revocationStatus === 'revoked' ||
-        receipt.exposureEndedAt !== null
+        (grantIds && !grantIds.has(receipt.grantId))
       )
         continue;
       const plan = getVaultInjectionPlan(coreDb, receipt.planId);

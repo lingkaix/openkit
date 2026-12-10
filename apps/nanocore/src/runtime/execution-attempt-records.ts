@@ -983,7 +983,7 @@ export function markSchedulerExecutionAttemptClosing(
       const outcomeRef = current.outcomeRef === null ? input.outcomeRef : null;
       if (current.phase === 'closing' && !outcomeRef) return current;
       const timestamp = input.now?.() ?? new Date().toISOString();
-      revokeRunBoundAccessTokensInDb(coreDb, input.attemptId, current.agentSessionId, timestamp);
+      revokeRunBoundAccessTokensInDb(coreDb, input.attemptId, timestamp);
       coreDb.sqlite
         .prepare(
           `UPDATE scheduler_execution_attempts SET phase = 'closing', terminal_cause = COALESCE(terminal_cause, ?) WHERE attempt_id = ? AND phase <> 'closed'`
@@ -1022,7 +1022,7 @@ export function closeSchedulerExecutionAttemptWithoutEffects(
         throw new ExecutionAttemptRefusal('Accepted effects require the proved release fence.');
       if (input.requeue) requireSchedulerAdmissionEntry(coreDb, attempt.queueEntryId);
       const timestamp = input.now?.() ?? new Date().toISOString();
-      revokeRunBoundAccessTokensInDb(coreDb, input.attemptId, attempt.agentSessionId, timestamp);
+      revokeRunBoundAccessTokensInDb(coreDb, input.attemptId, timestamp);
       coreDb.sqlite
         .prepare(
           `UPDATE scheduler_execution_attempts SET phase = 'closed', disposition = 'not_accepted', terminal_cause = COALESCE(terminal_cause, ?) WHERE attempt_id = ? AND phase <> 'closed'`
