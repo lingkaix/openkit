@@ -38,6 +38,7 @@ Workspace restore, move, recovery finish, abandon, reactivate and deleted-Worksp
 
 - Operation behavior: `workspace.backup-restore`, `workspace.recovery-finish`, `workspace.recovery-abandon`, `workspace.deleted-recover` now refuse with `convergence_removed`.
 - CLI behavior: `openkit-restore workspace restore|move-out|move-in|finish|abandon|reactivate` now refuse.
+- `docs/core/convergence-inventory.json`: the `control_workspaces` concept no longer cites the deleted reactivation test.
 - Operation and CLI behavior: `workspace.backup-capture` with `purpose: 'move'` and `openkit-restore workspace capture --purpose move` now refuse; `openkit-restore --help` lists only `capture|verify|inspect`.
 - `apps/nanocore/src/storage/README.md` deleted-Workspace recovery paragraph and the `workspace-backup.ts` MOVE preparation sentence; `skills/openkit-ops/references/using-openkit.en.md` deleted-recover sentence.
 

@@ -14,8 +14,8 @@
       "counts": {
         "filesWithoutModule": 146,
         "filesInTwoModules": 23,
-        "forbiddenEdges": 1371,
-        "nonPublicCrossModuleImports": 2098
+        "forbiddenEdges": 1366,
+        "nonPublicCrossModuleImports": 2089
       }
     },
     "truth-index": {
@@ -30,7 +30,7 @@
     "test-governance": {
       "checkerCommit": "4e3103c6d0fe775489fd91aa554e72e4a182fbe4",
       "counts": {
-        "nanoCoreRawSqlWrites": 1172
+        "nanoCoreRawSqlWrites": 1171
       }
     }
   }

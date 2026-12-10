@@ -67,12 +67,6 @@
           "lineStart": 55,
           "lineEnd": 55,
           "name": "persists one owner-independent workspace tree without a user storage scope"
-        },
-        {
-          "path": "apps/nanocore/src/storage/workspace-reactivation.test.ts",
-          "lineStart": 1097,
-          "lineEnd": 1097,
-          "name": "S4P W2 — refuses reactivation when the moved-out marker manifestDigest or revision no longer matches the original capture"
         }
       ]
     },
