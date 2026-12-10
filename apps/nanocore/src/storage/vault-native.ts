@@ -53,7 +53,6 @@ import { readDataRootLayoutMarker } from './fs-layout.js';
 import type { NanoHostCoveredReadinessClose } from './nanohost-epoch-invalidation.js';
 import type { NanoHostEpochInvalidation, NanoHostEpochReceipt } from './nanohost-port.js';
 import { NativeThreadLoginSchema } from './native-thread-login.js';
-import type { NativeRuntimePolicyPublication } from './runtime-policy-publication.js';
 import { type StorageDecision, storageRequestId } from './storage-owner.js';
 import {
   type AdvanceActiveVaultReferenceVersionInput,
@@ -103,13 +102,7 @@ import {
   type VaultUseDb,
   type VaultUseRecord,
   vaultCredentialWriterOf,
-  vaultNanoHostPeerScope,
 } from './vault-native-codecs.js';
-import type {
-  PreparedControlVaultRead,
-  PreparedHarnessLoginActivationRead,
-  PreparedNativeVaultRead,
-} from './vault-policy-read.js';
 import { nativeProductScope } from './workspace-file-records.js';
 import { isTargetIssuedEffectAuthority } from './workspace-import-authority.js';
 
@@ -1131,63 +1124,10 @@ interface HarnessLoginPeers {
 export function applyControlVault(
   db: CoreDb | WorkspaceDb,
   input: ControlVaultInput,
-  nativeRead?: {
-    readonly prepared: PreparedNativeVaultRead | undefined;
-    readonly policyState: NativeRuntimePolicyPublication | undefined;
-    readonly nanoHost?: HarnessLoginPeers;
-    readonly policyIdentity?:
-      | import('./control-store-worker-protocol.js').ControlPolicyGrant['policy']
-      | undefined;
-  }
+  nativeRead?: { readonly nanoHost?: HarnessLoginPeers }
 ): ControlVaultResult {
   assertControlProductWriter(db.sqlite);
   const request = ControlVaultInputSchema.parse(input);
-  // The original input identity and live owner state are checked in this savepoint;
-  // the preparation carries verified reads, never an allowing decision.
-  let initialWorkspace: WorkspaceDb | undefined;
-  let initialPackage: PreparedControlVaultRead['consumerPackage'] | undefined;
-  let activationRead: PreparedHarnessLoginActivationRead | undefined;
-  if (
-    ((request.kind === 'reference-advance' || request.kind === 'receipt-create') &&
-      request.record.loginBinding) ||
-    (request.kind === 'reference-login-state' && 'coreConfirmedQuarantine' in request.record)
-  ) {
-    if (
-      db.scope !== 'core' ||
-      !nativeRead?.prepared ||
-      'kind' in nativeRead.prepared ||
-      (vaultNanoHostPeerScope(request) === 'core' && !nativeRead.nanoHost?.native.readonly)
-    )
-      throw new ControlProductPreconditionError();
-    nativeRead.prepared.assertCurrent(
-      db,
-      input,
-      nativeRead.policyState,
-      nativeRead.nanoHost?.native
-    );
-    initialWorkspace = nativeRead.prepared.workspaceDb;
-    initialPackage = nativeRead.prepared.consumerPackage;
-  }
-  if (
-    request.kind === 'thread-login-activate' &&
-    request.record.loginBinding &&
-    !request.record.replacement
-  )
-    throw new ControlProductPreconditionError();
-  if (request.kind === 'thread-login-activate' && request.record.replacement) {
-    const prepared = nativeRead?.prepared;
-    if (
-      db.scope !== 'workspace' ||
-      !prepared ||
-      !('kind' in prepared) ||
-      prepared.kind !== 'login-activation' ||
-      !nativeRead?.policyIdentity ||
-      !nativeRead.nanoHost
-    )
-      throw new ControlProductPreconditionError();
-    prepared.assertCurrent(db, input, nativeRead.policyIdentity, nativeRead.nanoHost.native);
-    activationRead = prepared;
-  }
   if (
     request.kind !== 'use-create' &&
     request.kind !== 'audit-insert' &&
@@ -1224,12 +1164,12 @@ export function applyControlVault(
   } else if (request.kind === 'thread-login-activate') {
     if (!nativeRead?.nanoHost || !nativeRead.nanoHost.native.readonly)
       throw new ControlProductPreconditionError();
-    applyHarnessLoginNativeEffect(db, request, activationRead, nativeRead.nanoHost);
+    applyHarnessLoginNativeEffect(db, request, nativeRead.nanoHost);
     result = { kind: request.kind, value: null };
   } else if (request.kind === 'reference-login-observe') {
     if (!nativeRead?.nanoHost || !nativeRead.nanoHost.native.readonly)
       throw new ControlProductPreconditionError();
-    const value = applyHarnessLoginNativeEffect(db, request, undefined, nativeRead.nanoHost);
+    const value = applyHarnessLoginNativeEffect(db, request, nativeRead.nanoHost);
     if (!value) throw new ControlProductPreconditionError();
     result = { kind: request.kind, value };
   } else {
@@ -1382,22 +1322,9 @@ export function applyControlVault(
         };
         break;
       case 'reference-advance':
-        if (request.record.loginBinding) {
-          const authority = request.record.loginBinding;
-          requireLoginAccessBinding(
-            db,
-            authority,
-            initialWorkspace,
-            initialPackage,
-            nativeRead?.nanoHost?.native
-          );
-          if (
-            request.record.referenceId !== authority.reference.referenceId ||
-            request.record.currentVersion !== authority.binding.materialVersion + 1 ||
-            !Number.isSafeInteger(request.record.currentVersion)
-          )
-            throw new ControlProductPreconditionError();
-        }
+        // The Worker Login generation advance has no current Workspace Policy owner here (B-5).
+        if (getVaultReference(db, request.record.referenceId)?.login)
+          throw new ControlProductPreconditionError();
         result = {
           kind: request.kind,
           value: advanceActiveVaultReferenceVersion(db, withClock(request.record)),
@@ -1407,22 +1334,6 @@ export function applyControlVault(
         result = { kind: request.kind, value: revokeVaultReference(db, withClock(request.record)) };
         break;
       case 'reference-login-state': {
-        if ('coreConfirmedQuarantine' in request.record) {
-          const authority = request.record.coreConfirmedQuarantine;
-          if (
-            authority.binding.reference.referenceId !== request.record.referenceId ||
-            authority.binding.policyProof.caller.kind !== 'worker' ||
-            getVaultInjectionReceipt(db, authority.binding.receiptId)
-          )
-            throw new ControlProductPreconditionError();
-          requireLoginAccessBinding(
-            db,
-            authority.binding,
-            initialWorkspace,
-            initialPackage,
-            nativeRead?.nanoHost?.native
-          );
-        }
         const reference = requireVaultReference(db, request.record.referenceId);
         if (reference.login!.quarantined !== request.record.quarantined)
           db.sqlite
@@ -1463,34 +1374,13 @@ export function applyControlVault(
         break;
       case 'receipt-create': {
         const plan = getVaultInjectionPlan(db, request.record.planId);
-        const loginBinding = request.record.loginBinding;
-        if (plan && (plan.injectionVisibility === 'runtime-token' || request.record.loginBinding)) {
+        if (plan?.injectionVisibility === 'runtime-token') {
           const grant = getVaultGrant(db, plan.grantId);
           const reference = grant ? getVaultReference(db, grant.vaultReferenceId) : null;
-          if (!grant || !reference || request.record.grantId !== grant.grantId)
+          // Ordinary helper metadata remains admitted. Login receipt publication needs current
+          // Workspace Policy authority that the Core transaction cannot supply (B-5).
+          if (!grant || !reference || request.record.grantId !== grant.grantId || reference.login)
             throw new ControlProductPreconditionError();
-          // Canonical Login identity selects the proof requirement before eligibility checks.
-          // Ordinary token metadata retains its existing receipt and revocation contract.
-          if (reference.login !== undefined || request.record.loginBinding) {
-            const authority = request.record.loginBinding;
-            if (!authority) throw new ControlProductPreconditionError();
-            const current = requireLoginAccessBinding(
-              db,
-              authority,
-              initialWorkspace,
-              initialPackage,
-              nativeRead?.nanoHost?.native
-            );
-            if (
-              request.record.planId !== authority.planId ||
-              request.record.receiptId !== authority.receiptId ||
-              request.record.grantId !== current.grant.grantId ||
-              request.record.agentSessionId !== authority.binding.consumer.scope.agentSessionId ||
-              request.record.revocationStatus !== 'active' ||
-              (request.record.expiresAt ?? null) !== current.grant.expiresAt
-            )
-              throw new ControlProductPreconditionError();
-          }
         }
         // Worker Provider plans carry their original AEP and credential key. Generic
         // capability-call/backend handles share this visibility, but not that family.
@@ -1509,7 +1399,7 @@ export function applyControlVault(
             credentials: { declarations: authority.declarations },
           };
           assertCurrentWorkerCredentialAuthority(db, consumer, () => new Date().toISOString());
-          if (request.record.attemptId && !loginBinding) {
+          if (request.record.attemptId) {
             const attempt = requireSchedulerExecutionAttempt(db, request.record.attemptId);
             const declarations = authority.declarations.filter(
               (declaration) =>
@@ -1570,34 +1460,13 @@ export function applyControlVault(
               throw new ControlProductPreconditionError();
           }
         }
-        if (request.record.attemptId && !loginBinding && !request.record.workerAuthority)
+        if (request.record.attemptId && !request.record.workerAuthority)
           throw new ControlProductPreconditionError();
         activateVaultCredentialWriter(db, request.record, nativeRead?.nanoHost?.native);
         result = {
           kind: request.kind,
-          value: createVaultInjectionReceipt(
-            db,
-            definedFields(
-              loginBinding
-                ? {
-                    ...request.record,
-                    attemptId: loginBinding.attemptId,
-                    exposureClass: 'guest-direct-bytes' as const,
-                  }
-                : request.record
-            )
-          ),
+          value: createVaultInjectionReceipt(db, definedFields(request.record)),
         };
-        const previous =
-          loginBinding?.replacement?.previousReceiptId ?? loginBinding?.previousReceiptId;
-        if (previous !== undefined) {
-          const changed = db.sqlite
-            .prepare(
-              "UPDATE vault_injection_receipts SET revocation_status='revoked' WHERE receipt_id=? AND revocation_status='active'"
-            )
-            .run(previous);
-          if (changed.changes !== 1) throw new ControlProductPreconditionError();
-        }
         break;
       }
     }
@@ -1876,127 +1745,6 @@ function assertBindingRequester(
     throw new ControlProductPreconditionError();
 }
 
-/** Repeats the initial token delivery's exact current facts inside the native savepoint, after FIFO predecessors. */
-function requireLoginAccessBinding(
-  db: CoreDb,
-  authority: NonNullable<
-    Extract<ControlVaultInput, { kind: 'receipt-create' }>['record']['loginBinding']
-  >,
-  workspaceDb: WorkspaceDb | undefined,
-  preparedPackage: PreparedControlVaultRead['consumerPackage'] | undefined,
-  native: Database.Database | undefined
-) {
-  const { binding, reference, requester, attemptId, planId, receiptId, previousReceiptId } =
-    authority;
-  const { consumer, declaration, materialVersion } = binding;
-  const now = new Date().toISOString();
-  assertBindingRequester(db, requester);
-  const attempt = requireSchedulerExecutionAttempt(db, attemptId);
-  const current = assertCurrentWorkerCredentialAuthority(db, consumer, () => now, declaration);
-  const plan = getVaultInjectionPlan(db, planId);
-  if (
-    declaration.visibility !== 'runtime-token' ||
-    declaration.consumer !== 'codex-login' ||
-    requester.workspaceId !== consumer.scope.workspaceId ||
-    !Number.isSafeInteger(materialVersion) ||
-    materialVersion < 1 ||
-    !isDeepStrictEqual(current.reference, reference) ||
-    current.reference.currentVersion !== materialVersion ||
-    attempt.phase !== 'open' ||
-    attempt.deadline === null ||
-    attempt.deadline <= now ||
-    attempt.workspaceId !== consumer.scope.workspaceId ||
-    attempt.threadId !== consumer.scope.threadId ||
-    attempt.turnId !== consumer.scope.turnId ||
-    attempt.agentSessionId !== consumer.scope.agentSessionId ||
-    attempt.inputRef !== consumer.snapshotId ||
-    !plan ||
-    plan.status !== 'active' ||
-    plan.injectionVisibility !== 'runtime-token' ||
-    plan.grantId !== current.grant.grantId ||
-    plan.packageSnapshotId !== consumer.snapshotId ||
-    planId !== `plan_${consumer.snapshotId}_${declaration.id}` ||
-    (previousReceiptId === undefined
-      ? receiptId !== `receipt_${consumer.snapshotId}_${declaration.id}`
-      : receiptId === previousReceiptId)
-  )
-    throw new ControlProductPreconditionError();
-  if (
-    !workspaceDb ||
-    workspaceDb.workspaceId !== consumer.scope.workspaceId ||
-    workspaceDb.dataRoot !== db.dataRoot ||
-    !readProduct(
-      workspaceDb.sqlite,
-      { kind: 'workspace', workspaceId: consumer.scope.workspaceId },
-      'workspace',
-      consumer.scope.workspaceId
-    )
-  )
-    throw new ControlProductPreconditionError();
-  if (
-    authority.replacement &&
-    (previousReceiptId !== undefined || authority.refreshContext !== undefined)
-  )
-    throw new ControlProductPreconditionError();
-  if (previousReceiptId !== undefined) {
-    if (!authority.refreshContext || !native?.readonly) throw new ControlProductPreconditionError();
-    try {
-      requireHarnessLoginBinding(db, authority.refreshContext, now, { sqlite: native });
-    } catch {
-      throw new ControlProductPreconditionError();
-    }
-    const prior = getVaultInjectionReceipt(db, previousReceiptId);
-    const thread = readProduct(
-      workspaceDb.sqlite,
-      { kind: 'workspace', workspaceId: workspaceDb.workspaceId },
-      'thread',
-      consumer.scope.threadId
-    );
-    if (
-      !prior ||
-      prior.revocationStatus !== 'active' ||
-      prior.planId !== planId ||
-      prior.grantId !== current.grant.grantId ||
-      prior.agentSessionId !== consumer.scope.agentSessionId ||
-      (prior.expiresAt !== null && prior.expiresAt <= now) ||
-      !thread ||
-      NativeThreadLoginSchema.safeParse(thread.record.login).data?.referenceId !==
-        current.reference.referenceId
-    )
-      throw new ControlProductPreconditionError();
-  }
-  const snapshot = AgentEnvironmentPackageSchema.parse(preparedPackage);
-  if (
-    snapshot.schemaVersion !== 1 ||
-    snapshot.llm.mode !== 'harness' ||
-    !isDeepStrictEqual(snapshot.scope, consumer.scope) ||
-    snapshot.agent.agentId !== consumer.agent.agentId ||
-    snapshot.credentials.declarations.filter((value) => value.id === declaration.id).length !== 1 ||
-    !isDeepStrictEqual(
-      snapshot.credentials.declarations.find((value) => value.id === declaration.id),
-      declaration
-    )
-  )
-    throw new ControlProductPreconditionError();
-  const use = workspaceDb.sqlite
-    .prepare(`SELECT 1 FROM vault_use_records u JOIN audit_events a ON a.audit_event_id=u.audit_event_id
-      WHERE u.owner_scope='workspace' AND u.workspace_id=? AND u.vault_reference_id=? AND u.material_version=?
-      AND u.grant_id=? AND u.plan_id=? AND u.receipt_id=? AND u.agent_session_id=? AND u.outcome='succeeded'
-      AND a.workspace_id=? AND a.action='vault.resolve' AND a.outcome='succeeded' LIMIT 1`)
-    .get(
-      consumer.scope.workspaceId,
-      reference.referenceId,
-      materialVersion,
-      current.grant.grantId,
-      planId,
-      receiptId,
-      consumer.scope.agentSessionId,
-      consumer.scope.workspaceId
-    );
-  if (!use) throw new ControlProductPreconditionError();
-  return current;
-}
-
 type Effect = Extract<
   ControlVaultInput,
   { kind: 'reference-login-observe' | 'thread-login-activate' }
@@ -2046,13 +1794,8 @@ function applyHarnessLoginRemoval(
 function applyHarnessLoginNativeEffect(
   db: CoreDb | WorkspaceDb,
   input: Effect,
-  prepared?: PreparedHarnessLoginActivationRead,
-  peers?: HarnessLoginPeers
+  peers: HarnessLoginPeers
 ): VaultReferenceRecord | null {
-  const replacing =
-    input.kind === 'thread-login-activate' && input.record.replacement !== undefined;
-  if (replacing ? !prepared || prepared.kind !== 'login-activation' : prepared !== undefined)
-    throw new ControlProductPreconditionError();
   const record = input.record;
   const context = record.context;
   const otherScope =
@@ -2090,13 +1833,11 @@ function applyHarnessLoginNativeEffect(
       peers ? { sqlite: peers.native } : undefined
     );
     const snapshot = AgentEnvironmentPackageSchema.parse(
-      prepared
-        ? prepared.consumerPackage
-        : requireAgentEnvironmentPackageSnapshot(
-            workspaceDb,
-            context.workspaceId,
-            context.packageSnapshotId
-          ).snapshot
+      requireAgentEnvironmentPackageSnapshot(
+        workspaceDb,
+        context.workspaceId,
+        context.packageSnapshotId
+      ).snapshot
     );
     const original = snapshot.scope;
     if (
@@ -2202,14 +1943,6 @@ function applyHarnessLoginNativeEffect(
         : NativeThreadLoginSchema.parse(thread.record.login);
     if ((previous?.referenceId ?? null) !== input.record.expectedReferenceId) return refuse();
     if (previous?.referenceId === reference.referenceId) return null; // A same-family refresh is not a departure.
-    // Replacement ancestry and release were checked in this transaction by the policy borrow.
-    const replacement = input.record.replacement;
-    const priorReceipt = replacement
-      ? getVaultInjectionReceipt(coreDb, replacement.previousReceiptId)
-      : null;
-    const priorGrant = priorReceipt ? getVaultGrant(coreDb, priorReceipt.grantId) : null;
-    if (replacement && (priorReceipt?.revocationStatus !== 'revoked' || !priorGrant))
-      return refuse();
     if (
       !writeControlThreadLoginProjection(workspaceDb, {
         threadId: context.threadId,
@@ -2217,13 +1950,11 @@ function applyHarnessLoginNativeEffect(
         expectedReferenceId: input.record.expectedReferenceId,
         referenceId: reference.referenceId,
         now: record.now,
-        ...(priorGrant ? { continuedReferenceId: priorGrant.vaultReferenceId } : {}),
       })
     )
       return refuse();
     return null;
   } finally {
-    // Replacement borrows the preparation-owned Core RO; the worker's close lifecycle owns it.
     reader?.close();
   }
 }

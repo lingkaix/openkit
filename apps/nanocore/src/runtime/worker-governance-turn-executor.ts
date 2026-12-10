@@ -78,7 +78,6 @@ import {
 } from '../lib/store.js';
 import { OperationError, WORKSPACE_ACCESS_DENIED } from '../operation-error.js';
 import { createOperationEngine } from '../operation-invocation.js';
-import { PolicyInterception } from '../policy/interception.js';
 import { WORKER_TURN_LAUNCH_POLICY_SNAPSHOT_ID } from '../policy/permission-decisions.js';
 import {
   findSchedulerAdmissionForTurn,
@@ -125,7 +124,6 @@ import {
   readNanoHostRecoveryLease,
 } from '../storage/nanohost-recovery-native.js';
 import { readRetainedNanoHostSubmission } from '../storage/nanohost-submitted-lease.js';
-import { vaultCredentialWriterOf } from '../storage/vault-native-codecs.js';
 import {
   readWorkObservationTurnBinding,
   readWorkspaceObservationCutoff,
@@ -136,13 +134,10 @@ import {
   isCurrentAgentSessionStatus,
 } from '../storage/workspace-file-records.js';
 import { withLifecycleStageTelemetry } from '../telemetry.js';
-import { refreshWorkerCodexLogin } from '../vault/codex-login-refresh.js';
-import { assertCoreMayRotateCredentialFamily } from '../vault/credential-writer.js';
 import { hasCompletedVaultBindingRevocation } from '../vault/vault-admin-audit-events.js';
 import type { VaultBackend } from '../vault/vault-backend.js';
 import { vaultSecretMaterialToString } from '../vault/vault-backend.js';
 import { createVaultOperationImplementations } from '../vault/vault-operation-implementations.js';
-import { getVaultReference, type VaultReferenceRecord } from '../vault/vault-references.js';
 import { createVaultUseAuditedBackend } from '../vault/vault-use-audited-backend.js';
 import { getVaultInjectionPlan } from '../vault-injection-plans.js';
 import {
@@ -216,7 +211,6 @@ import type {
 import { readGoalTaskPolicyContext } from './goal-task-policy-context.js';
 import {
   applyPreparedHarnessLoginSelection,
-  assertHarnessLoginReplacement,
   assertPreparedHarnessLoginSelection,
   prepareHarnessLoginSelection,
 } from './harness-login-selection.js';
@@ -236,7 +230,6 @@ import {
   nanoHostSandboxIdFromBackendSessionId,
 } from './nanohost-effect-identity.js';
 import { drainNanoHostSandboxAdmission } from './nanohost-harness.js';
-import { requireReleasedLoginPredecessor } from './nanohost-harness-records.js';
 import { getNanoHostRuntimeTarget } from './nanohost-runtime-target-records.js';
 import type { NanoHostEnvironmentRead } from './native-environment.js';
 import { selectThreadNativeResumeSource } from './native-resume-selection.js';
@@ -1252,11 +1245,6 @@ export interface WorkerGovernanceTurnExecutorOptions {
   workerControlGateway?: WorkerControlGateway | undefined;
 }
 
-/** Process-local refresh exclusion across executor instances; no queue or cached material. */
-const activeLoginRefreshes = new Set<string>();
-/** One original initial delivery stays owned through supplier join, publication and uncertain cleanup. */
-const activeLoginDeliveries = new Set<string>();
-
 /**
  * Turn executor that runs one worker through a WorkerGovernanceBackend.
  */
@@ -1503,7 +1491,7 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
           this.coreDb!,
           input,
           predecessor,
-          (referenceId) => activeLoginRefreshes.has(`${this.coreDb!.dataRoot}\0${referenceId}`),
+          () => false,
           this.currentTime()
         )
       : undefined;
@@ -2526,7 +2514,7 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
       input,
       input.harnessLoginSelection,
       agentSessionId,
-      (referenceId) => activeLoginRefreshes.has(`${this.coreDb!.dataRoot}\0${referenceId}`),
+      () => false,
       this.currentTime()
     );
   }
@@ -2625,7 +2613,7 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
   public async credentialBindingOperation(
     store: FsStore,
     input: Parameters<NonNullable<TurnExecutor['credentialBindingOperation']>>[1],
-    recheckAuthority: (successor?: VaultReferenceRecord) => Promise<void>
+    recheckAuthority: () => Promise<void>
   ): ReturnType<NonNullable<TurnExecutor['credentialBindingOperation']>> {
     if (!this.coreDb)
       throw new OperationError(
@@ -2634,12 +2622,6 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
         503
       );
     await recheckAuthority();
-    if (input.loginReplacement && !input.policyProof)
-      throw new OperationError(
-        'credential_binding_unavailable',
-        'Login replacement requires its original Policy proof.',
-        503
-      );
     const coreDb = this.coreDb;
     const plan = getVaultInjectionPlan(coreDb, input.planId);
     if (
@@ -2653,11 +2635,15 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
         'Credential binding not found.',
         404
       );
+    if (plan.injectionVisibility === 'runtime-token')
+      throw new OperationError(
+        'credential_binding_unavailable',
+        'Vault Login access requires current Policy authority at its native effect (B-5).',
+        503
+      );
     const db = openAdmittedWorkspaceReadDb(coreDb.dataRoot, input.workspaceId);
     let effectAttempt: ReturnType<typeof requireSchedulerExecutionAttempt> | undefined;
-    let quarantinedRefreshAttempt: typeof effectAttempt;
     let effectPackage: AgentEnvironmentPackage | undefined;
-    let loginDeliveryKey: string | undefined;
     try {
       const original = requireAgentEnvironmentPackageSnapshot(
         db,
@@ -2679,8 +2665,6 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
           ((value.visibility === 'runtime-file' &&
             plan.injectionVisibility === 'runtime-file' &&
             value.targetPath === plan.targetPath) ||
-            (value.visibility === 'runtime-token' &&
-              plan.injectionVisibility === 'runtime-token') ||
             (value.visibility === 'sandbox-provider' &&
               plan.injectionVisibility === 'backend-provider' &&
               value.provider.credentialKey === plan.targetEnvVarName))
@@ -2689,7 +2673,6 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
       if (
         !declaration ||
         (declaration.visibility !== 'runtime-file' &&
-          declaration.visibility !== 'runtime-token' &&
           declaration.visibility !== 'sandbox-provider') ||
         (declaration.visibility !== 'runtime-file' && matchingDeclarations.length !== 1)
       )
@@ -2707,12 +2690,11 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
           receipt.grantId === plan.grantId &&
           receipt.agentSessionId === original.scope.agentSessionId &&
           receipt.revocationStatus === 'revoked' &&
-          input.policyProof &&
           hasCompletedVaultBindingRevocation(coreDb, {
             workspaceId: input.workspaceId,
             requestId: input.requestId,
             receiptId: receipt.receiptId,
-            actor: input.policyProof.proposal.subject.actor,
+            actor: input.auditActor,
           })
         )
           return {
@@ -2934,394 +2916,6 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
           fenceRef: null,
         };
       }
-      if (declaration.visibility === 'runtime-token') {
-        // A completed predecessor requires replacement even when both grants are identical.
-        // Refresh uses the current Session's exact plan and receipt below.
-        if (input.action === 'deliver' && !input.loginRefresh) {
-          const previousSessions = new Set(
-            store
-              .listThreadAgentSessions(input.workspaceId, input.threadId)
-              .filter((session) => session.id !== original.scope.agentSessionId)
-              .map((session) => session.id)
-          );
-          for (const receipt of listVaultInjectionReceipts(coreDb)) {
-            if (!receipt.agentSessionId || !previousSessions.has(receipt.agentSessionId)) continue;
-            const priorPlan = getVaultInjectionPlan(coreDb, receipt.planId);
-            if (priorPlan?.injectionVisibility !== 'runtime-token' || !priorPlan.packageSnapshotId)
-              continue;
-            const prior = requireAgentEnvironmentPackageSnapshot(
-              db,
-              input.workspaceId,
-              priorPlan.packageSnapshotId
-            ).snapshot;
-            if (
-              prior.scope.threadId === input.threadId &&
-              prior.credentials.declarations.some(
-                (value) =>
-                  value.visibility === 'runtime-token' &&
-                  value.id === declaration.id &&
-                  value.requirementId === declaration.requirementId &&
-                  value.vaultGrantId === receipt.grantId
-              )
-            )
-              throw new OperationError(
-                'credential_binding_unavailable',
-                'Login replacement requires governed replacement activation.',
-                409
-              );
-          }
-        }
-        const deliverAccess = this.backend.deliverCredentialAccess?.bind(this.backend);
-        const refresh = input.loginRefresh;
-        const replacement = input.loginReplacement;
-        const previousReceiptId = refresh?.previousReceiptId;
-        const receiptId =
-          previousReceiptId === undefined
-            ? `receipt_${original.snapshotId}_${declaration.id}`
-            : `receipt_${input.requestId}`;
-        if (
-          (replacement
-            ? input.action !== 'replace' || refresh !== undefined
-            : input.action !== 'deliver') ||
-          !deliverAccess ||
-          !this.vaultBackend ||
-          consumer.snapshotId !== original.snapshotId ||
-          consumer.schemaVersion !== 1 ||
-          consumer.llm.mode !== 'harness' ||
-          declaration.consumer !== 'codex-login' ||
-          (previousReceiptId === undefined
-            ? active.length !== 0
-            : active.length !== 1 ||
-              active[0]?.receiptId !== previousReceiptId ||
-              previousReceiptId === receiptId) ||
-          getVaultInjectionReceipt(coreDb, receiptId) ||
-          input.receiptId !== receiptId
-        )
-          throw new OperationError(
-            'credential_binding_unavailable',
-            'Admitted Login access is unavailable.',
-            409
-          );
-        const deliveryKey = `${coreDb.dataRoot}\0${receiptId}`;
-        if (activeLoginDeliveries.has(deliveryKey))
-          throw new OperationError(
-            'credential_binding_changed',
-            'The original Login delivery is still pending.',
-            409
-          );
-        activeLoginDeliveries.add(deliveryKey);
-        loginDeliveryKey = deliveryKey;
-        const backend = this.vaultBackend();
-        const initial = current();
-        let expectedReference = initial.reference;
-        const expectedVersion = input.materialVersion;
-        if (
-          expectedVersion !== expectedReference.currentVersion ||
-          expectedVersion === Number.MAX_SAFE_INTEGER ||
-          !expectedReference.login ||
-          initial.grant.ownerScope !== 'workspace'
-        )
-          throw new OperationError(
-            'credential_material_changed',
-            'Login material version changed.',
-            409
-          );
-        const family = `${coreDb.dataRoot}\0${expectedReference.referenceId}`;
-        let supplyStarted = false;
-        let supplyOpen = true;
-        let suppliedGeneration: number | undefined;
-        const assertMaterialCurrent = (backendVersion: number) => {
-          const live = current();
-          if (
-            this.vaultBackend!() !== backend ||
-            !isDeepStrictEqual(live.grant, initial.grant) ||
-            !isDeepStrictEqual(live.reference, expectedReference) ||
-            (replacement &&
-              getVaultInjectionReceipt(coreDb, replacement.previousReceiptId)?.revocationStatus !==
-                'active')
-          )
-            throw new Error('Login authority or generation changed.');
-          // A synchronous rotate precedes its separate canonical publication.
-          assertCredentialBackendMatchesReference(backend, {
-            ...expectedReference,
-            currentVersion: backendVersion,
-          });
-        };
-        const check = async (
-          backendVersion = expectedReference.currentVersion,
-          forSupply = false
-        ) => {
-          await recheckAuthority();
-          if (replacement) {
-            requireNanoHostObservation(
-              coreDb,
-              (sqlite) => {
-                const owner = { sqlite };
-                const prepared = assertHarnessLoginReplacement(
-                  coreDb,
-                  db,
-                  consumer,
-                  replacement,
-                  owner
-                );
-                requireReleasedLoginPredecessor(
-                  coreDb,
-                  replacement,
-                  prepared,
-                  consumer,
-                  this.currentTime(),
-                  owner
-                );
-              },
-              this.readNanoHostEnvironment
-            );
-            if (!input.policyProof)
-              throw new OperationError(
-                'credential_binding_unavailable',
-                'Login Policy proof is unavailable.',
-                409
-              );
-            PolicyInterception.assertVaultStorageAudience(
-              coreDb,
-              db,
-              consumer,
-              input.policyProof.workspaceDocument,
-              this.readNanoHostEnvironment
-            );
-          }
-          const live = requireSchedulerExecutionAttempt(coreDb, attempt.attemptId);
-          if (
-            live.deadline === null ||
-            live.deadline !== attempt.deadline ||
-            live.deadline <= this.currentTime()
-          )
-            throw new OperationError(
-              'credential_binding_not_live',
-              'Login execution allowance is unavailable.',
-              409
-            );
-          if (
-            (forSupply && !supplyOpen) ||
-            input.signal?.aborted ||
-            live.phase !== 'open' ||
-            live.backendId !== attempt.backendId ||
-            live.inputRef !== consumer.snapshotId ||
-            live.agentSessionId !== consumer.scope.agentSessionId ||
-            live.workspaceId !== consumer.scope.workspaceId ||
-            live.threadId !== consumer.scope.threadId ||
-            live.turnId !== consumer.scope.turnId ||
-            !isDeepStrictEqual(
-              requireAgentEnvironmentPackageSnapshot(db, input.workspaceId, consumer.snapshotId)
-                .snapshot,
-              consumer
-            ) ||
-            (previousReceiptId !== undefined &&
-              !isDeepStrictEqual(getVaultInjectionReceipt(coreDb, previousReceiptId), active[0]))
-          )
-            throw new Error('Login authority or generation changed.');
-          assertMaterialCurrent(backendVersion);
-        };
-        const audited = createVaultUseAuditedBackend({
-          backend,
-          db,
-          ownerScope: 'workspace',
-          workspaceId: input.workspaceId,
-          actor: consumer.scope.triggerActor,
-          agentSessionId: consumer.scope.agentSessionId,
-          grantId: initial.grant.grantId,
-          planId: plan.planId,
-          receiptId,
-          resolvingPath: 'grant',
-          ...(this.now ? { now: this.now } : {}),
-        });
-        const nativeBinding = (reference: VaultReferenceRecord) => ({
-          binding: {
-            consumer: {
-              snapshotId: consumer.snapshotId,
-              scope: consumer.scope,
-              agent: { agentId: consumer.agent.agentId },
-            },
-            declaration,
-            materialVersion: reference.currentVersion,
-          },
-          requester: input.coreAuthority,
-          attemptId: attempt.attemptId,
-          planId: plan.planId,
-          receiptId,
-          ...(refresh
-            ? { previousReceiptId: refresh.previousReceiptId, refreshContext: refresh.context }
-            : {}),
-          ...(replacement ? { replacement } : {}),
-          reference,
-          ...(input.policyProof ? { policyProof: input.policyProof } : {}),
-        });
-        await check();
-        const refreshCancellation = new AbortController();
-        const cancelRefresh = () => refreshCancellation.abort();
-        if (input.signal?.aborted) cancelRefresh();
-        else input.signal?.addEventListener('abort', cancelRefresh, { once: true });
-        let supplyTask: ReturnType<Parameters<typeof deliverAccess>[1]> | undefined;
-        let proof: Awaited<ReturnType<typeof deliverAccess>>;
-        try {
-          proof = await deliverAccess(
-            {
-              workspaceId: consumer.scope.workspaceId,
-              threadId: consumer.scope.threadId,
-              turnId: consumer.scope.turnId,
-              agentSessionId: consumer.scope.agentSessionId,
-              packageSnapshotId: consumer.snapshotId,
-              attemptId: attempt.attemptId,
-              declarationId: declaration.id,
-              grantId: initial.grant.grantId,
-              referenceId: expectedReference.referenceId,
-              planId: plan.planId,
-              receiptId,
-              expectedMaterialVersion: expectedVersion,
-              ...(replacement ? { loginBinding: nativeBinding(expectedReference) } : {}),
-              ...(refresh
-                ? { previousReceiptId: refresh.previousReceiptId, refreshContext: refresh.context }
-                : {}),
-              consumer: 'codex-login',
-            },
-            () => {
-              const task = (async () => {
-                if (!supplyOpen || supplyStarted) throw new Error('Login supply cannot replay.');
-                supplyStarted = true;
-                if (activeLoginRefreshes.has(family))
-                  throw new OperationError('credential_family_busy', 'Login refresh is busy.', 409);
-                activeLoginRefreshes.add(family);
-                try {
-                  await check(expectedReference.currentVersion, true);
-                  // No await separates the final generation read from the first audited resolve.
-                  refreshCancellation.signal.throwIfAborted();
-                  if (!supplyOpen) throw new Error('Login supply is closed.');
-                  assertMaterialCurrent(expectedVersion);
-                  const originalMaterial = vaultSecretMaterialToString(
-                    await audited.resolve({
-                      referenceId: expectedReference.referenceId,
-                      version: expectedVersion,
-                    })
-                  );
-                  await check(expectedReference.currentVersion, true);
-                  const refreshed = await refreshWorkerCodexLogin(coreDb, {
-                    binding: nativeBinding(expectedReference),
-                    material: originalMaterial,
-                    signal: refreshCancellation.signal,
-                    now: () => this.currentTime(),
-                    recheck: () => check(expectedReference.currentVersion, true),
-                    ...(input.onPermanentLoginRefreshFailure
-                      ? {
-                          onPermanentFailure: async (witness: object) => {
-                            await input.onPermanentLoginRefreshFailure!(witness);
-                            // A refresh runs inside the holding Turn. Its existing failure owner
-                            // must stop the resident without waiting on this command's own Turn.
-                            if (refresh) quarantinedRefreshAttempt = attempt;
-                          },
-                        }
-                      : {}),
-                  });
-                  await check(expectedReference.currentVersion, true);
-                  if (!supplyOpen) throw new Error('Login supply is closed.');
-                  const writerReference = getVaultReference(coreDb, expectedReference.referenceId);
-                  if (!writerReference) throw new Error('Login reference is unavailable.');
-                  assertCoreMayRotateCredentialFamily(writerReference);
-                  const rotated = backend.rotate({
-                    referenceId: expectedReference.referenceId,
-                    material: refreshed.material,
-                  });
-                  if (rotated.currentVersion !== expectedVersion + 1)
-                    throw new Error('Login successor generation is unavailable.');
-                  const successor = await getControlStoreWorkerClient().vault(
-                    coreDb,
-                    'reference-advance',
-                    {
-                      referenceId: expectedReference.referenceId,
-                      currentVersion: rotated.currentVersion,
-                      expectedWriterGeneration:
-                        vaultCredentialWriterOf(expectedReference).generation,
-                      loginBinding: nativeBinding(expectedReference),
-                      ...(this.now ? { now: this.now } : {}),
-                    },
-                    () => check(rotated.currentVersion, true)
-                  );
-                  if (
-                    !isDeepStrictEqual(successor, {
-                      ...expectedReference,
-                      currentVersion: expectedVersion + 1,
-                      updatedAt: successor.updatedAt,
-                    })
-                  )
-                    throw new Error('Login successor metadata changed.');
-                  if (!supplyOpen) throw new Error('Login supply is closed.');
-                  expectedReference = successor;
-                  await recheckAuthority(successor);
-                  await check(expectedReference.currentVersion, true);
-                  const delivered = vaultSecretMaterialToString(
-                    await audited.resolve({
-                      referenceId: successor.referenceId,
-                      version: successor.currentVersion,
-                    })
-                  );
-                  await check(expectedReference.currentVersion, true);
-                  if (delivered !== refreshed.material)
-                    throw new Error('Login successor material changed.');
-                  if (!supplyOpen) throw new Error('Login supply is closed.');
-                  suppliedGeneration = successor.currentVersion;
-                  // Only disclosure makes an unproved placement effect possible. A busy
-                  // refresh or pre-disclosure refusal does not fence unrelated access use.
-                  effectAttempt = attempt;
-                  effectPackage = consumer;
-                  return {
-                    accessToken: refreshed.accessToken,
-                    accountId: refreshed.accountId,
-                    planType: null,
-                    receiptId,
-                    materialGeneration: suppliedGeneration,
-                  };
-                } finally {
-                  activeLoginRefreshes.delete(family);
-                }
-              })();
-              supplyTask ??= task;
-              // Core joins the task even when the placement drops its returned Promise.
-              void task.catch(() => {});
-              return task;
-            },
-            () => check()
-          );
-        } finally {
-          supplyOpen = false;
-          cancelRefresh();
-          input.signal?.removeEventListener('abort', cancelRefresh);
-          await supplyTask?.catch(() => {});
-        }
-        await check();
-        if (
-          suppliedGeneration === undefined ||
-          !proof ||
-          Object.keys(proof).length !== 2 ||
-          proof.receiptId !== receiptId ||
-          proof.materialGeneration !== suppliedGeneration ||
-          getVaultInjectionReceipt(coreDb, receiptId)
-        )
-          throw new Error('Login completion acknowledgement is unavailable.');
-        return await getControlStoreWorkerClient().vault(
-          coreDb,
-          'receipt-create',
-          {
-            receiptId,
-            planId: plan.planId,
-            grantId: initial.grant.grantId,
-            agentSessionId: consumer.scope.agentSessionId,
-            backendSummary: 'Access-only credential delivery completed.',
-            injectedAt: this.currentTime(),
-            expiresAt: initial.grant.expiresAt,
-            revocationStatus: 'active',
-            loginBinding: nativeBinding(expectedReference),
-          },
-          () => check()
-        );
-      }
       if (input.action === 'deliver') {
         const receiptId = `receipt_${original.snapshotId}_${declaration.id}`;
         if (
@@ -3507,33 +3101,7 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
       return verified!;
     } catch (cause) {
       const secondary: unknown[] = [];
-      if (quarantinedRefreshAttempt) {
-        try {
-          // Fence the exact resident before interrupting. Only the submitted Turn owns its
-          // collection and Delete; a second cleanup here would race its journal settlement.
-          const member = requireNanoHostObservation(
-            coreDb,
-            (sqlite) => getWorkerBackendSession({ sqlite }, quarantinedRefreshAttempt!.attemptId),
-            this.readNanoHostEnvironment
-          );
-          if (!member) throw new Error('Quarantined Login has no original resident.');
-          await drainNanoHostSandboxAdmission(this.nanoHostHarnessWriter?.() ?? coreDb, {
-            sandboxBindingRef: member.sandboxBindingRef,
-            originPhysicalEpoch: member.originPhysicalEpoch,
-          });
-          const closing = await markSchedulerExecutionAttemptClosing(coreDb, {
-            attemptId: member.attemptId,
-            cause: 'credential-effect-unproved',
-            ...(this.now ? { now: this.now } : {}),
-          });
-          await acceptSchedulerExecutionObservation(
-            coreDb,
-            await this.executionBackend.cancel(schedulerExecutionCorrelation(closing))
-          );
-        } catch (error) {
-          secondary.push(error);
-        }
-      } else if (effectAttempt && effectPackage) {
+      if (effectAttempt && effectPackage) {
         try {
           await markSchedulerExecutionAttemptClosing(coreDb, {
             attemptId: effectAttempt.attemptId,
@@ -3557,12 +3125,7 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
             cause,
           })
         : cause;
-      if (
-        cause instanceof OperationError &&
-        failure === cause &&
-        (plan.injectionVisibility !== 'runtime-token' || !effectAttempt)
-      )
-        throw cause;
+      if (cause instanceof OperationError && failure === cause) throw cause;
       throw new OperationError(
         'recovery_required',
         'Credential binding requires inspection.',
@@ -3570,11 +3133,7 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
         { cause: failure }
       );
     } finally {
-      try {
-        db.sqlite.close();
-      } finally {
-        if (loginDeliveryKey) activeLoginDeliveries.delete(loginDeliveryKey);
-      }
+      db.sqlite.close();
     }
   }
 

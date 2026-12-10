@@ -156,31 +156,19 @@ export interface TurnExecutor {
       readonly action: 'deliver' | 'replace' | 'revoke';
       /** Original request identity/current Core evaluation, never a permission grant. */
       readonly coreAuthority: import('../storage/vault-native-codecs.js').VaultBindingCoreAuthority;
-      /** Original mediated facts for native same-effect readback, never an independent grant. */
-      readonly policyProof?: import('../storage/vault-native-codecs.js').VaultBindingPolicyProof;
-      /** Core binding-family consequence only; placements never receive this callback or witness. */
-      readonly onPermanentLoginRefreshFailure?: (witness: object) => Promise<void>;
+      /** Audit lookup identity for completed revocation, never an authorization predicate. */
+      readonly auditActor: import('@openkit/protocol').ActorRef;
       readonly workspaceId: string;
       readonly threadId: string;
       readonly planId: string;
       readonly receiptId?: string;
       readonly expectedReceiptId?: string;
-      /** Prior successful access delivery from the authenticated private Login exchange. */
-      /** Fresh B's exact retired native predecessor, not same-family refresh authority. */
-      readonly loginReplacement?: import('../operation-contract.js').HarnessLoginReplacement;
-      readonly loginRefresh?: Readonly<{
-        previousReceiptId: string;
-        context: import('./harness-login-authority.js').HarnessLoginContext;
-      }>;
       readonly materialVersion?: number;
       readonly requestId: string;
       /** Original operation cancellation; it never supplies authority. */
       readonly signal?: AbortSignal;
     },
-    /** Only Core may acknowledge its exact committed reference successor. Placements get a zero-argument check. */
-    recheckAuthority: (
-      successor?: import('../storage/vault-native-codecs.js').VaultReferenceRecord
-    ) => Promise<void>
+    recheckAuthority: () => Promise<void>
   ): Promise<
     | import('@openkit/config-schema').WorkerCredentialReceipt
     | import('@openkit/app-api-schemas').WorkspaceVaultInjectionReceipt

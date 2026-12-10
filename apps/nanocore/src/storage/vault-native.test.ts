@@ -4066,6 +4066,19 @@ describe('retained Login quota metadata codec boundary', () => {
 // Owners: core/vault.md Injection Contract and Lifecycle And Failure Semantics;
 // legacy:docs/specs/20260703-vault_secret_injection.md Harness Subscription Logins.
 describe('User Login native receipt proof', () => {
+  // Vault lifecycle: worker Login generation cannot publish without current owner authority.
+  it('refuses to advance a Login generation without a current Policy owner (B-5)', async () => {
+    const f = await nativeLoginFixture();
+    await expect(
+      getControlStoreWorkerClient().vault(f.db, 'reference-advance', {
+        referenceId: f.login.referenceId,
+        currentVersion: f.login.currentVersion + 1,
+        expectedWriterGeneration: vaultCredentialWriterOf(f.login).generation,
+      })
+    ).rejects.toMatchObject({ code: 'precondition', commit: 'not-committed' });
+    expect(getVaultReference(f.db, f.login.referenceId)).toEqual(f.login);
+  });
+
   it('refuses a canonical User Codex Login receipt without loginBinding at the native writer', async () => {
     const f = await nativeLoginShareFixture();
     try {

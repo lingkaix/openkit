@@ -478,11 +478,6 @@ import {
   reserveVaultEpochFenceInDb,
 } from './vault-native.js';
 import { controlVaultRefusal, vaultNanoHostPeerScope } from './vault-native-codecs.js';
-import {
-  type PreparedNativeVaultRead,
-  prepareControlVaultRead,
-  prepareHarnessLoginActivationRead,
-} from './vault-policy-read.js';
 import { OBSERVATION_POSITION_CONFLICT } from './work-observation-collection.js';
 import {
   applyControlWorkObservation,
@@ -683,7 +678,6 @@ type WriteRequest = WriteCommand & {
   readonly preparedPlan?: PreparedControlPendingPlan;
   readonly preparedWorkspaceQueueInput?: ReturnType<typeof prepareWorkspaceQueueInput> | undefined;
   readonly preparedGoal?: PreparedControlGoalCommand | undefined;
-  readonly preparedVaultRead?: PreparedNativeVaultRead | undefined;
   policyReadState?:
     | {
         /** Undefined after an attempted helper construction is not proof of no handle. */
@@ -3007,24 +3001,6 @@ function requestLanes(owner: OwnedDatabase, request: WriteCommand): ReadonlySet<
         'targetId' in request.input ? `runtime-target:${request.input.targetId}` : 'runtime-target'
       );
       break;
-    case 'vault': {
-      const authority =
-        request.input.kind === 'reference-login-state' &&
-        'coreConfirmedQuarantine' in request.input.record
-          ? request.input.record.coreConfirmedQuarantine.binding
-          : request.input.kind === 'reference-advance' || request.input.kind === 'receipt-create'
-            ? request.input.record.loginBinding
-            : undefined;
-      if (!authority) break;
-      lanes.add(authority.binding.consumer.scope.turnId);
-      lanes.add(`session:${authority.binding.consumer.scope.agentSessionId}`);
-      const caller = authority.policyProof?.caller;
-      if (caller?.kind === 'worker') {
-        lanes.add(caller.lineage.turnId);
-        lanes.add(`session:${caller.lineage.agentSessionId}`);
-      } else if (caller?.kind === 'coordinator') lanes.add(caller.turnId);
-      break;
-    }
     case 'nanohost-owner':
       if (request.mutation.kind === 'backend-session-materialize') {
         lanes.add(request.mutation.input.lineage.turnId);
@@ -3617,7 +3593,6 @@ function complete(owner: OwnedDatabase, request: WriteRequest, result: ControlWo
     Object.assign(request, { preparedTargetProof: undefined });
   try {
     request.preparedSchemaApplication?.close();
-    request.preparedVaultRead?.close();
     // The grouped request owns its stage even when preparation never decoded the plan.
     if (request.operation === 'pending' && 'plan' in request.input && owner.contentMount) {
       try {
@@ -4847,11 +4822,6 @@ const transactionHandlers: {
     if (!owner.scopeDb || (owner.scopeDb.scope !== 'core' && owner.scopeDb.scope !== 'workspace'))
       throw new ControlProductPreconditionError();
     const db = owner.scopeDb;
-    const authority = {
-      prepared: request.preparedVaultRead,
-      policyState: owner.runtimePolicy,
-      policyIdentity: request.policyReadState?.grant?.policy,
-    };
     const peers = request.nanoHostPeers;
     const result =
       db.scope === 'workspace' && peers
@@ -4859,9 +4829,7 @@ const transactionHandlers: {
             nanoHost.core.sqlite
               .transaction(() =>
                 nanoHost.native
-                  .transaction(() =>
-                    applyControlVault(db, request.input, { ...authority, nanoHost })
-                  )
+                  .transaction(() => applyControlVault(db, request.input, { nanoHost }))
                   .deferred()
               )
               .deferred()
@@ -4874,13 +4842,12 @@ const transactionHandlers: {
                 native
                   .transaction(() =>
                     applyControlVault(db, request.input, {
-                      ...authority,
                       nanoHost: { core: db, native },
                     })
                   )
                   .deferred()
             )
-          : applyControlVault(db, request.input, authority);
+          : applyControlVault(db, request.input);
     return {
       version: CONTROL_WORKER_VERSION,
       id: request.id,
@@ -5354,11 +5321,7 @@ function flush(owner: OwnedDatabase): void {
     }
   }
   // Re-sample only the selected request's canonical sources at the synchronous SQL head.
-  if (
-    (request.preparedVaultRead || request.policyReadState) &&
-    !request.refusal &&
-    !request.predecessorFailed
-  ) {
+  if (request.policyReadState && !request.refusal && !request.predecessorFailed) {
     try {
       const policy = request.policyReadState;
       if (policy) {
@@ -5380,7 +5343,6 @@ function flush(owner: OwnedDatabase): void {
         )
           throw new ControlProductPreconditionError();
       }
-      request.preparedVaultRead?.sampleHead();
     } catch (error) {
       const domain = domainRefusal(request.operation, error, request);
       request.refusal = domain
@@ -6504,13 +6466,10 @@ function receive(value: unknown, privateResultPort = false): void {
     if (
       (value.operation === 'execution-attempt' && value.input.kind === 'native-reconnect-arm') ||
       (value.operation === 'vault' &&
-        ((vaultPeerScope !== undefined &&
-          (owner.scopeDb?.scope !== vaultPeerScope ||
-            !value.nanoHostPeers ||
-            (vaultPeerScope === 'core' && value.nanoHostPeers.coreIdentity !== owner.identity))) ||
-          (value.input.kind === 'reference-login-state' &&
-            'coreConfirmedQuarantine' in value.input.record &&
-            value.input.record.coreConfirmedQuarantine.binding.replacement !== undefined))) ||
+        vaultPeerScope !== undefined &&
+        (owner.scopeDb?.scope !== vaultPeerScope ||
+          !value.nanoHostPeers ||
+          (vaultPeerScope === 'core' && value.nanoHostPeers.coreIdentity !== owner.identity))) ||
       (simulatorMutation && process.env.OPENKIT_INTERNAL_SELF_CHECK_EXECUTOR !== '1')
     ) {
       // Mixed reconnect and Login decisions need the admitted Native and Core acknowledgements.
@@ -6726,7 +6685,6 @@ function receive(value: unknown, privateResultPort = false): void {
             | ReturnType<typeof prepareWorkspaceQueueInput>
             | undefined;
           let preparedGoal: PreparedControlGoalCommand | undefined;
-          let preparedVaultRead: PreparedNativeVaultRead | undefined;
           let preparedMaterial: ControlMaterialCommandInput | undefined;
           let preparedCapability: ControlCapabilityCommandInput | undefined;
           let preparedReview: PreparedControlReviewCommand | undefined;
@@ -7122,32 +7080,6 @@ function receive(value: unknown, privateResultPort = false): void {
                 newDirectories
               );
             }
-            if (
-              value.operation === 'vault' &&
-              (((value.input.kind === 'reference-advance' ||
-                value.input.kind === 'receipt-create') &&
-                value.input.record.loginBinding) ||
-                (value.input.kind === 'reference-login-state' &&
-                  'coreConfirmedQuarantine' in value.input.record))
-            ) {
-              await prepareAfterPredecessors(owner, queued, earlier);
-              if (owner.scopeDb?.scope !== 'core') throw new ControlProductPreconditionError();
-              const peers = value.nanoHostPeers;
-              const dataRoot = owner.scopeDb.dataRoot;
-              preparedVaultRead = await prepareControlVaultRead(
-                owner.scopeDb,
-                value.input,
-                peers
-                  ? (read) =>
-                      withCurrentPeerRead(
-                        serverStoragePath(dataRoot, 'nanohost'),
-                        peers.nanoHostIdentity,
-                        read
-                      )
-                  : undefined
-              );
-              Object.assign(queued, { preparedVaultRead });
-            }
             if (value.operation === 'goal') {
               if (owner.scopeDb?.scope !== 'workspace') throw new ControlProductPreconditionError();
               preparedGoal = await prepareControlGoalCommand(
@@ -7227,23 +7159,6 @@ function receive(value: unknown, privateResultPort = false): void {
               const nativePeers = value.nanoHostPeers;
               if (!nativePeers || nativePeers.coreIdentity !== policy.coreIdentity)
                 throw new ControlProductPreconditionError();
-              if (value.input.kind === 'thread-login-activate' && value.input.record.replacement) {
-                preparedVaultRead = await prepareHarnessLoginActivationRead(
-                  workspaceDb,
-                  value.input,
-                  bindCoreSqlite(reader, workspaceDb.dataRoot),
-                  (read) =>
-                    withCurrentPeerRead(
-                      serverStoragePath(workspaceDb.dataRoot, 'nanohost'),
-                      nativePeers.nanoHostIdentity,
-                      read
-                    )
-                );
-                // Only the new wrapper is owned here; the bridge still owns exact Core RO closure.
-                Object.assign(queued, { preparedVaultRead });
-                if (owner.poisoned || queued.predecessorFailed)
-                  throw new ControlProductPreconditionError();
-              }
               port.postMessage({
                 version: CONTROL_WORKER_VERSION,
                 id: queued.id,
@@ -7270,7 +7185,6 @@ function receive(value: unknown, privateResultPort = false): void {
               preparedEntries,
               preparedGenerativePresentation,
               preparedGoal,
-              preparedVaultRead,
               preparedReview,
               preparedPending,
               preparedWorkspaceQueueInput,
@@ -7300,7 +7214,6 @@ function receive(value: unknown, privateResultPort = false): void {
             });
             schedule(owner);
           } catch (error) {
-            preparedVaultRead?.close();
             const domain = domainRefusal(value.operation, error, value);
             queued.refusal = owner.poisoned
               ? failure(value.id, 'unavailable')
@@ -7378,7 +7291,6 @@ port.on('close', () => {
   stopping = true;
   for (const owner of databases.values()) {
     unschedule(owner);
-    for (const request of owner.pending) request.preparedVaultRead?.close();
     owner.pending.length = 0;
     owner.sqlite.close();
   }

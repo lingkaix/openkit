@@ -7395,94 +7395,6 @@ class ControlStoreWorkerClient {
     );
   }
 
-  /** The sole new ingress. The ordinary admission callback remains PREPOST. */
-  async activateHarnessLoginWithPolicyBorrow(
-    coreDb: CoreDb,
-    workspaceDb: WorkspaceDb,
-    record: ControlVaultMainInputMap['thread-login-activate'],
-    beforeSubmit?: () => void | Promise<void>
-  ): Promise<null> {
-    return this.runOperation(
-      async () => {
-        const { now, ...facts } = record;
-        const input = ControlVaultInputSchema.parse({
-          kind: 'thread-login-activate',
-          record: { ...facts, now: now() },
-        });
-        const core = await this.policyOpening(coreDb);
-        const borrower = await this.policyOpening(workspaceDb);
-        const [coreRoot, workspaceRoot] = await Promise.all([
-          realpath(coreDb.dataRoot),
-          realpath(workspaceDb.dataRoot),
-        ]);
-        if (coreRoot !== workspaceRoot)
-          throw new ControlStoreWorkerError('precondition', 'not-committed');
-        const admission = beforeSubmit?.();
-        if (admission) await admission;
-        if (!coreDb.sqlite.open || !workspaceDb.sqlite.open)
-          throw new ControlStoreWorkerError('precondition', 'not-committed');
-        const call: PolicyCall = {
-          id: -1,
-          core,
-          borrower,
-          phase: 'new',
-          borrowed: Promise.withResolvers<ControlPolicyGrant>(),
-          returned: Promise.withResolvers<void>(),
-        };
-        void call.borrowed.promise.catch(() => undefined);
-        void call.returned.promise.catch(() => undefined);
-        const database = borrower.command.database;
-        const reply = await this.postWithNanoHostProof(
-          database,
-          workspaceRoot,
-          (nanoHostPeers) =>
-            this.request(
-              { operation: 'vault', database, input, policyRead: true, nanoHostPeers },
-              undefined,
-              undefined,
-              undefined,
-              [],
-              undefined,
-              call
-            ),
-          true
-        );
-        if (reply.operation !== 'vault' || reply.result.kind !== 'thread-login-activate')
-          throw new ControlStoreWorkerError('invalid-request', 'unknown');
-        return reply.result.value;
-      },
-      undefined,
-      undefined,
-      undefined,
-      undefined,
-      undefined,
-      coreDb
-    );
-  }
-
-  private async policyOpening(db: CoreDb | WorkspaceDb): Promise<Opening> {
-    if (!db.sqlite.open) throw new ControlStoreWorkerError('precondition', 'not-committed');
-    const scope = nativeProductScope(
-      db.dataRoot,
-      db.scope === 'core' ? { kind: 'server' } : { kind: 'workspace', workspaceId: db.workspaceId }
-    );
-    const database = `${db.scope === 'core' ? 'core' : 'workspace'}:${scope.path}`;
-    await this.open({
-      database,
-      path: scope.path,
-      create: false,
-      initialize: db.scope === 'core' ? 'core' : 'workspace',
-      dataRoot: db.dataRoot,
-      productOwner: scope.owner,
-      contentMount: scope.contentMount,
-    });
-    const opening = this.openings.get(database);
-    if (!opening?.acknowledged || opening.openingRequestId === undefined)
-      throw new ControlStoreWorkerError('precondition', 'not-committed');
-    return opening;
-  }
-
-  /** Opens the exact existing evidence database and publishes one original Vault stage after FULL acknowledgement. */
   async vault<K extends ControlVaultInput['kind']>(
     db: CoreDb | WorkspaceDb,
     kind: K,
@@ -7497,9 +7409,18 @@ class ControlStoreWorkerClient {
         const recordSchema = ControlVaultInputSchema.options.find(
           (option) => option.shape.kind.value === kind
         )!.shape.record;
+        // A retired Login authority field must not turn into an ordinary unbound effect.
+        const requiresExactRecord =
+          kind === 'thread-login-activate' ||
+          kind === 'reference-advance' ||
+          kind === 'reference-login-state' ||
+          kind === 'receipt-create';
         const input = ControlVaultInputSchema.parse({
           kind,
-          record: ('strip' in recordSchema ? recordSchema.strip() : recordSchema).parse({
+          record: (!requiresExactRecord && 'strip' in recordSchema
+            ? recordSchema.strip()
+            : recordSchema
+          ).parse({
             ...facts,
             ...(now === undefined ? {} : { now: now() }),
           }),

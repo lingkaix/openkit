@@ -14,16 +14,11 @@ import {
   isEntityId,
   KernelAuditEventSchema,
   NanoHostPhysicalEpochSchema,
-  PolicyDigestV1Schema,
-  PolicyDocumentV1Schema,
-  PolicyResourceV1Schema,
-  PolicySubjectV1Schema,
   RequestIdSchema,
   readRetainedV1,
 } from '@openkit/protocol';
 import { readAuditEventRowV1 } from '../policy/retained-records-v1.js';
 import type { CoreDb, WorkspaceDb } from './db.js';
-import { NativeThreadLoginSchema } from './native-thread-login.js';
 import type {
   InjectionVisibility,
   VaultGrantLifetime,
@@ -1982,93 +1977,6 @@ export const VaultBindingCoreAuthoritySchema = z
   .object({ workspaceId: z.string(), requester: VaultBindingRequesterSchema, revision: z.string() })
   .strict();
 export type VaultBindingCoreAuthority = z.infer<typeof VaultBindingCoreAuthoritySchema>;
-/** Original governed facts for same-effect native readback; no carried allow or material. */
-export const VaultBindingPolicyProofSchema = z
-  .object({
-    proposal: z
-      .object({
-        operation: z.string().min(1),
-        workspaceId: z.string().nullable(),
-        resource: PolicyResourceV1Schema,
-        inputReferences: z.record(z.string(), z.string().nullable()),
-        inputAttributes: z.record(
-          z.string(),
-          z.union([z.string(), z.number(), z.boolean(), z.null()])
-        ),
-        capabilityCallId: z.string().nullable(),
-        subject: PolicySubjectV1Schema,
-      })
-      .strict(),
-    decision: z
-      .object({
-        decisionId: z.string().min(1),
-        proposalDigest: PolicyDigestV1Schema,
-        policyRevision: PolicyDigestV1Schema,
-        authorizationRevision: PolicyDigestV1Schema,
-      })
-      .strict(),
-    document: PolicyDocumentV1Schema,
-    workspaceDocument: PolicyDocumentV1Schema,
-    caller: z.discriminatedUnion('kind', [
-      VaultBindingRequesterSchema.options[0],
-      VaultBindingRequesterSchema.options[1].extend({ goalLinked: z.boolean() }),
-      z
-        .object({
-          kind: z.literal('coordinator'),
-          actor: vaultActor,
-          actorRef: ActorRefSchema,
-          workspaceId: z.string(),
-          goalId: z.string(),
-          threadId: z.string(),
-          turnId: z.string(),
-        })
-        .strict(),
-    ]),
-  })
-  .strict();
-/** References the original decision and documents; native current owners still decide. */
-export type VaultBindingPolicyProof = z.infer<typeof VaultBindingPolicyProofSchema>;
-/** Private request-local correlation; the predecessor supplies no current material authority. */
-export const HarnessLoginReplacementSchema = z
-  .object({
-    context: z.lazy(() => HarnessLoginContextSchema),
-    nativeResume: z
-      .object({ locator: z.string().min(1).max(512), digest: z.string().regex(/^[0-9a-f]{64}$/) })
-      .strict(),
-    previousReceiptId: z.string().min(1).max(512),
-    clearedLogin: NativeThreadLoginSchema,
-  })
-  .strict();
-
-/** Transient deciding facts for access-only delivery; never retained or Worker-authored. */
-const loginBindingAuthority = z
-  .object({
-    binding: bindingAuthority,
-    requester: VaultBindingCoreAuthoritySchema,
-    attemptId: z.string().min(1),
-    planId: z.string().min(1),
-    receiptId: z.string().min(1),
-    previousReceiptId: z.string().min(1).max(512).optional(),
-    refreshContext: z.lazy(() => HarnessLoginContextSchema).optional(),
-    replacement: HarnessLoginReplacementSchema.optional(),
-    reference: VaultReferenceRecordSchema,
-    policyProof: VaultBindingPolicyProofSchema.optional(),
-  })
-  .strict();
-
-/** Core-only failure correlation and separate User decision; neither carries an allow result. */
-const coreConfirmedQuarantineAuthority = z
-  .object({
-    binding: loginBindingAuthority.extend({ policyProof: VaultBindingPolicyProofSchema }),
-    failureClass: z.literal('invalid-grant'),
-    quarantine: VaultBindingPolicyProofSchema.pick({
-      proposal: true,
-      decision: true,
-      document: true,
-    }),
-  })
-  .strict();
-
 /** Original canonical execution coordinates; no header, token, material or carried allow decision. */
 export const HarnessLoginContextSchema = z
   .object({
@@ -2142,10 +2050,6 @@ export const ControlVaultInputSchema = z.discriminatedUnion('kind', [
     .object({
       kind: z.literal('thread-login-activate'),
       record: HarnessLoginNativeEffectSchema.extend({
-        replacement: HarnessLoginReplacementSchema.optional(),
-        loginBinding: loginBindingAuthority
-          .extend({ policyProof: VaultBindingPolicyProofSchema })
-          .optional(),
         expectedReferenceId: z
           .string()
           .refine((value) => isEntityId('vault', value))
@@ -2300,7 +2204,6 @@ export const ControlVaultInputSchema = z.discriminatedUnion('kind', [
           now: clock,
           serverMcp: serverMcpAuthority.optional(),
           publicMutation: publicMutationAuthority.optional(),
-          loginBinding: loginBindingAuthority.optional(),
         })
         .strict(),
     })
@@ -2321,27 +2224,17 @@ export const ControlVaultInputSchema = z.discriminatedUnion('kind', [
   z
     .object({
       kind: z.literal('reference-login-state'),
-      record: z.union([
-        z
-          .object({
-            referenceId: z.string(),
-            quarantined: z.boolean(),
-            now: clock,
-            publicMutation: publicMutationAuthority.extend({
-              reference: VaultReferenceRecordSchema,
-              workspaceId: z.never().optional(),
-            }),
-          })
-          .strict(),
-        z
-          .object({
-            referenceId: z.string(),
-            quarantined: z.literal(true),
-            now: clock,
-            coreConfirmedQuarantine: coreConfirmedQuarantineAuthority,
-          })
-          .strict(),
-      ]),
+      record: z
+        .object({
+          referenceId: z.string(),
+          quarantined: z.boolean(),
+          now: clock,
+          publicMutation: publicMutationAuthority.extend({
+            reference: VaultReferenceRecordSchema,
+            workspaceId: z.never().optional(),
+          }),
+        })
+        .strict(),
     })
     .strict(),
   z
@@ -2414,7 +2307,6 @@ export const ControlVaultInputSchema = z.discriminatedUnion('kind', [
           ...receiptFields,
           expectedVersion: z.number().int().positive().safe().optional(),
           expectedWriterGeneration: z.number().int().nonnegative().safe().optional(),
-          loginBinding: loginBindingAuthority.optional(),
           workerAuthority: z
             .object({
               consumer: credentialConsumer,
@@ -2438,12 +2330,7 @@ export function vaultNanoHostPeerScope(input: ControlVaultInput): 'core' | 'work
     input.kind === 'reference-login-observe' ||
     (input.kind === 'reference-writer' &&
       input.record.action === 'delegate' &&
-      input.record.placement) ||
-    ((input.kind === 'reference-advance' || input.kind === 'receipt-create') &&
-      (input.record.loginBinding?.replacement || input.record.loginBinding?.refreshContext)) ||
-    (input.kind === 'reference-login-state' &&
-      'coreConfirmedQuarantine' in input.record &&
-      input.record.coreConfirmedQuarantine.binding.refreshContext)
+      input.record.placement)
   )
     return 'core';
   return undefined;
@@ -2600,9 +2487,7 @@ export interface ControlVaultMainInputMap {
   >;
   'reference-advance': AdvanceActiveVaultReferenceVersionInput &
     ServerMcpAuthorityInput &
-    PublicMutationAuthorityInput & {
-      readonly loginBinding?: z.infer<typeof loginBindingAuthority>;
-    };
+    PublicMutationAuthorityInput;
   'reference-revoke': RevokeVaultReferenceInput &
     ServerMcpAuthorityInput &
     PublicMutationAuthorityInput;
@@ -2623,7 +2508,6 @@ export interface ControlVaultMainInputMap {
   'receipt-create': CreateVaultInjectionReceiptInput & {
     readonly expectedVersion?: number;
     readonly expectedWriterGeneration?: number;
-    readonly loginBinding?: z.infer<typeof loginBindingAuthority>;
     readonly workerAuthority?: {
       readonly materialVersion?: number;
       readonly consumer: import('../runtime/worker-credential-authority.js').WorkerCredentialConsumer;

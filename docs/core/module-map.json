@@ -1019,7 +1019,7 @@
           "name": "isCurrentDeploymentAdministrator",
           "kind": "function",
           "path": "apps/nanocore/src/auth/operation-authorizer.ts",
-          "line": 1313
+          "line": 1229
         }
       ]
     },

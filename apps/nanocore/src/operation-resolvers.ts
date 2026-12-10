@@ -15,7 +15,6 @@ import {
   currentWorkerLineageWorkspaceAuthority,
   currentWorkspaceAuthority,
   DeploymentAdminRequiredError,
-  evaluateCoreConfirmedLoginQuarantine,
   evaluateProductAuthorization,
   hasWorkspaceDeletionRetryAuthority,
   isCanonicalUserOperationAuthorized,
@@ -57,7 +56,6 @@ import {
   type WorkspaceDb,
 } from './storage/db.js';
 import { readTurnOperationLineage } from './turn-operation-implementations.js';
-import { recheckCoreConfirmedLoginQuarantine } from './vault/codex-login-refresh.js';
 import {
   ensureUserQuickChatWorkspace,
   WorkspaceOwnerMembershipRemovedError,
@@ -223,17 +221,7 @@ export async function admitOperation(
             : entry.actor.tokenScope === 'server-admin'
               ? 'deployment-administrator'
               : 'user-bearer';
-  const confirmedQuarantine =
-    definition === OPERATION_DEFINITIONS['vault.login-quarantine'] &&
-    entry.kind === 'worker' &&
-    dependencies.coreDb
-      ? await recheckCoreConfirmedLoginQuarantine(
-          dependencies.coreDb,
-          entry,
-          selector(input, 'referenceId')
-        )
-      : undefined;
-  if (!(definition.credentials as readonly string[]).includes(credential) && !confirmedQuarantine) {
+  if (!(definition.credentials as readonly string[]).includes(credential)) {
     if (entry.kind === 'coordinator' && definition === OPERATION_DEFINITIONS['goal.intent.revise'])
       throw new OperationError(
         'coordinator_authority_denied',
@@ -346,15 +334,6 @@ export async function admitOperation(
   let mutationWorkspaceId: string | undefined;
   switch (definition.scope.kind) {
     case 'user':
-      if (confirmedQuarantine && coreDb) {
-        if (
-          evaluateCoreConfirmedLoginQuarantine(coreDb, confirmedQuarantine).kernel.effect !==
-          'allow'
-        )
-          throw denied();
-        scope = { kind: 'user' };
-        break;
-      }
       if (
         entry.kind !== 'public' ||
         !coreDb ||

@@ -504,9 +504,6 @@ export interface ConfiguredWorkerLifecycleRuntime {
         readonly materialGeneration: number;
         readonly accountId: string;
         /** Non-secret original governed proof retained only for replacement affinity. */
-        readonly loginBinding?: Parameters<
-          NonNullable<WorkerGovernanceBackend['deliverCredentialAccess']>
-        >[0]['loginBinding'];
       },
       exchangeSignal: AbortSignal
     ) => Promise<void>,
@@ -7215,35 +7212,6 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
         selected.reference.currentVersion !== input.expectedMaterialVersion
       )
         throw new Error('Native Login original generation is unavailable.');
-      const originalBinding = input.loginBinding ? structuredClone(input.loginBinding) : undefined;
-      if (
-        originalBinding &&
-        (!originalBinding.replacement ||
-          !originalBinding.policyProof ||
-          input.previousReceiptId !== undefined ||
-          originalBinding.previousReceiptId !== undefined ||
-          originalBinding.refreshContext !== undefined ||
-          !isDeepStrictEqual(originalBinding.replacement.context, exchange.context) ||
-          !isDeepStrictEqual(originalBinding.replacement.nativeResume, session.nativeResume) ||
-          !isDeepStrictEqual(originalBinding.binding.consumer, {
-            snapshotId: pkg.snapshotId,
-            scope: pkg.scope,
-            agent: { agentId: pkg.agent.agentId },
-          }) ||
-          !isDeepStrictEqual(originalBinding.binding.declaration, declaration) ||
-          originalBinding.binding.materialVersion !== input.expectedMaterialVersion ||
-          !isDeepStrictEqual(originalBinding.reference, selected.reference) ||
-          originalBinding.attemptId !== input.attemptId ||
-          originalBinding.planId !== input.planId ||
-          originalBinding.receiptId !== input.receiptId)
-      )
-        throw new Error('Native Login replacement proof contradicts its original supply.');
-      const replacedReceiptId = originalBinding?.replacement?.previousReceiptId;
-      const replacedReceipt = replacedReceiptId
-        ? getVaultInjectionReceipt(this.coreDb, replacedReceiptId)
-        : null;
-      if (replacedReceiptId && replacedReceipt?.revocationStatus !== 'active')
-        throw new Error('Native Login predecessor receipt is unavailable.');
       const verify = (generation: number, receiptRequired: boolean) => {
         this.assertHarnessLoginCurrent(session, exchange);
         const current = assertCurrentWorkerCredentialAuthority(
@@ -7288,14 +7256,6 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
           )
             throw new Error('Native Login previous receipt authority changed.');
         }
-        if (
-          replacedReceipt &&
-          !isDeepStrictEqual(getVaultInjectionReceipt(this.coreDb, replacedReceipt.receiptId), {
-            ...replacedReceipt,
-            revocationStatus: receiptRequired ? 'revoked' : 'active',
-          })
-        )
-          throw new Error('Native Login predecessor receipt authority changed.');
         return current.reference;
       };
       const work = (async () => {
@@ -7331,7 +7291,6 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
           exchange.effect = {
             ...proof,
             accountId: access.accountId,
-            ...(originalBinding ? { loginBinding: originalBinding } : {}),
           };
           exchange.verifySupply = (required) => verify(proof.materialGeneration, required);
           exchange.supplied = true;
@@ -7405,22 +7364,8 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
             const verify = exchange.verifySupply;
             if (!effect || !publish || !verify)
               throw new Error('Native Login original affinity owner is unavailable.');
-            const reference = verify(true);
-            // Preserve the original decision and requester; only its verified successor is projected.
-            const projected = effect.loginBinding
-              ? {
-                  ...effect,
-                  loginBinding: {
-                    ...effect.loginBinding,
-                    binding: {
-                      ...effect.loginBinding.binding,
-                      materialVersion: reference.currentVersion,
-                    },
-                    reference: structuredClone(reference),
-                  },
-                }
-              : effect;
-            await publish(projected, exchange.controller.signal);
+            verify(true);
+            await publish(effect, exchange.controller.signal);
             await currentCheck();
             this.assertHarnessLoginCurrent(session, exchange);
             exchange.completed = true;
