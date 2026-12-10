@@ -10,8 +10,8 @@
 //! authentication rejection, search outside the two declared slots, or invent a
 //! second secret format.
 //!
-//! The selection and write APIs are intentionally unused by `main` until a later
-//! session lease consumes them; dead_code is allowed until that consumer lands.
+//! `select_usable_credential` is called from the NanoHost session loop. Write
+//! helpers remain available to that owner and to tests.
 
 #![allow(dead_code)]
 

@@ -65,9 +65,7 @@ pub(crate) enum Absent {
 /// The absence declaration from the Environment Provider Contract.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum AbsenceProof {
-    /// Reserved for an implementation that can join all accepted work.
-    #[allow(dead_code)]
-    ExactWithinEpoch,
+    /// Stock inventory cannot join every accepted effect, so release waits for epoch renewal.
     EpochRenewalOnly,
 }
 

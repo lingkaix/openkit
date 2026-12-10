@@ -30,7 +30,7 @@ use tokio::time::sleep;
 
 use crate::environment_provider::{EnvironmentProvider, LifecycleEffectError};
 use crate::epoch_evidence::{
-    EXPORT_TIMEOUT, EpochEvidenceWriter, EpochInvalidationTrigger, REBUILD_FENCE_STARTED_PATH,
+    EXPORT_TIMEOUT, EpochEvidenceLog, EpochInvalidationTrigger, REBUILD_FENCE_STARTED_PATH,
     record_fence_started_at,
 };
 use crate::image_acquisition::{
@@ -1804,8 +1804,8 @@ impl Drop for OwnedEpochChildren {
 
 impl EpochMemberMonitor {
     /// Starts the one monitor that owns every member handle during long effects.
-    #[allow(dead_code)]
-    fn start(children: Vec<Child>, evidence: EpochEvidenceWriter) -> Self {
+    #[cfg(test)]
+    fn start(children: Vec<Child>, evidence: EpochEvidenceLog) -> Self {
         Self::start_with_namespaces(
             children,
             None,
@@ -1820,7 +1820,7 @@ impl EpochMemberMonitor {
     fn start_with_namespaces(
         mut children: Vec<Child>,
         private_namespaces: Option<PrivateNamespaceDescriptors>,
-        evidence: EpochEvidenceWriter,
+        evidence: EpochEvidenceLog,
         fence_started_path: PathBuf,
         readiness: Arc<AtomicU8>,
         inspection: Option<Arc<crate::live_inspection::InspectionState>>,
@@ -2051,7 +2051,6 @@ impl EpochMemberMonitor {
     }
 
     /// Stops and joins every epoch member before host-side attachments are released.
-    #[allow(dead_code)]
     fn stop(&mut self) {
         if let Some(inspection) = &self.inspection {
             inspection.close();
@@ -2082,7 +2081,7 @@ impl Drop for EpochMemberMonitor {
 
 /// Gives contract tests their own paths and children while retaining the actual monitor and fence.
 #[cfg(test)]
-pub(crate) struct InventoryMonitorFixture(EpochMemberMonitor);
+pub(crate) struct InventoryMonitorFixture(EpochMemberMonitor, EpochEvidenceLog);
 
 #[cfg(test)]
 impl InventoryMonitorFixture {
@@ -2093,19 +2092,33 @@ impl InventoryMonitorFixture {
         before_export: Option<Arc<dyn Fn() + Send + Sync>>,
         inventory_recheck: Option<Arc<dyn Fn() + Send + Sync>>,
     ) -> Self {
-        let mut evidence = EpochEvidenceWriter::new(root.join("reports")).unwrap();
+        let mut evidence = EpochEvidenceLog::new();
         evidence.inventory_recheck = inventory_recheck;
         if let Some(hook) = before_export {
             evidence.before_export(hook);
         }
-        Self(EpochMemberMonitor::start_with_namespaces(
-            children,
-            None,
-            evidence,
-            root.join("fence-started"),
-            Arc::new(AtomicU8::new(ReadinessProof::Unavailable as u8)),
-            None,
-        ))
+        let observed = evidence.clone();
+        Self(
+            EpochMemberMonitor::start_with_namespaces(
+                children,
+                None,
+                evidence,
+                root.join("fence-started"),
+                Arc::new(AtomicU8::new(ReadinessProof::Unavailable as u8)),
+                None,
+            ),
+            observed,
+        )
+    }
+
+    /// Returns the invalidation records this fixture's monitor has logged.
+    pub(crate) fn recorded(&self) -> Vec<serde_json::Value> {
+        self.1.recorded()
+    }
+
+    /// Shares the log so a test can observe a record that finishes after the fence returns.
+    pub(crate) fn evidence(&self) -> EpochEvidenceLog {
+        self.1.clone()
     }
 
     /// Requests the existing explicit fault and waits for all owned children to be reaped.
@@ -2204,7 +2217,7 @@ impl EpochCoordinator {
     pub fn start(
         plan: &EpochPlan,
         mut client: NanoHostOpenShellClient,
-        evidence: EpochEvidenceWriter,
+        evidence: EpochEvidenceLog,
         image_store: &mut Option<ImageStore>,
         image_backend: &mut Option<DockerImageBackend>,
         persistent_volumes: &mut Option<PersistentVolumeStore>,
@@ -3454,7 +3467,10 @@ impl EpochCoordinator {
 
     /// Uses the production invalidation monitor with only fixture-owned report and marker paths.
     #[cfg(test)]
-    pub(crate) fn fixture_invalidation_reports(&mut self, root: &Path) -> PathBuf {
+    pub(crate) fn fixture_invalidation_reports(
+        &mut self,
+        root: &Path,
+    ) -> crate::epoch_evidence::EpochEvidenceLog {
         self.fixture_invalidation_reports_with_members(root, root.join("fence-started"), Vec::new())
     }
 
@@ -3462,21 +3478,20 @@ impl EpochCoordinator {
     #[cfg(test)]
     pub(crate) fn fixture_invalidation_reports_with_members(
         &mut self,
-        root: &Path,
+        _root: &Path,
         fence_marker: PathBuf,
         members: Vec<Child>,
-    ) -> PathBuf {
-        let reports = root.join("reports");
-        let evidence = EpochEvidenceWriter::new(reports.clone()).expect("fixture evidence root");
+    ) -> crate::epoch_evidence::EpochEvidenceLog {
+        let evidence = EpochEvidenceLog::new();
         self.monitor = EpochMemberMonitor::start_with_namespaces(
             members,
             None,
-            evidence,
+            evidence.clone(),
             fence_marker,
             Arc::clone(&self.monitor.readiness),
             self.monitor.inspection.clone(),
         );
-        reports
+        evidence
     }
 
     /// Installs the accepted Harness bridge and its matching liveness monitor for App replacement.
@@ -3705,49 +3720,6 @@ impl EpochCoordinator {
         harness_bridge_is_live(self.bridge.as_ref(), self.worker_bootstrap_monitor.as_ref())
     }
 
-    /// Creates a sandbox and invalidates the epoch unless its outcome is proved.
-    ///
-    /// # Errors
-    ///
-    /// Returns request-local failure only after complete failed-create cleanup.
-    /// An unproved outcome retains the existing fail-stop Epoch fault.
-    #[allow(dead_code)]
-    pub fn create_sandbox(
-        &mut self,
-        spec: SandboxSpec,
-        policy: SandboxPolicy,
-        attempt_lineage: &str,
-    ) -> Result<SandboxRef, LifecycleEffectError> {
-        let name = spec.name.clone();
-        let result = tokio::task::block_in_place(|| {
-            self.runtime.block_on(
-                self.client
-                    .create_sandbox(spec, policy, attempt_lineage, &[]),
-            )
-        });
-        match result {
-            Err(LifecycleEffectError::CreateCleanupProved) => {
-                let name = self.settle(name.as_deref().ok_or(EpochFault::IdentityMismatch))?;
-                self.complete_sandbox_cleanup(name)?;
-                Err(LifecycleEffectError::CreateCleanupProved)
-            }
-            Err(LifecycleEffectError::Epoch(fault)) => self.settle(Err(fault)).map_err(Into::into),
-            Ok(sandbox) => Ok(sandbox),
-        }
-    }
-
-    /// Gets a sandbox and invalidates the epoch on transport or identity failure.
-    ///
-    /// # Errors
-    ///
-    /// Returns the fail-stop lifecycle fault after terminating all members.
-    #[allow(dead_code)]
-    pub fn get_sandbox(&mut self, name: &str) -> Result<SandboxRef, EpochFault> {
-        let result =
-            tokio::task::block_in_place(|| self.runtime.block_on(self.client.get_sandbox(name)));
-        self.settle(result)
-    }
-
     /// Settles one definite native Sandbox deletion before releasing retained state.
     ///
     /// Exact Sandbox absence is the fallback fence when the optional Harness-lifetime
@@ -3820,7 +3792,6 @@ impl EpochCoordinator {
     /// # Errors
     ///
     /// Returns the fail-stop lifecycle fault after terminating all members.
-    #[allow(dead_code)]
     pub fn delete_sandbox(
         &mut self,
         name: &str,
@@ -4619,7 +4590,6 @@ impl EpochCoordinator {
     }
 
     /// Settles a typed lifecycle result or terminates the invalid epoch.
-    #[allow(dead_code)]
     fn settle<T>(&mut self, result: Result<T, EpochFault>) -> Result<T, EpochFault> {
         if let Err(fault) = result {
             match &fault {
@@ -4651,7 +4621,7 @@ impl Drop for EpochCoordinator {
 
 /// Captures the actually started prefix and enters the existing bounded invalidation fence.
 fn fence_startup_failure(
-    evidence: &EpochEvidenceWriter,
+    evidence: &EpochEvidenceLog,
     children: &mut [Child],
     fault: &EpochFault,
     fence_started_path: PathBuf,
@@ -4680,12 +4650,12 @@ pub(crate) fn fixture_startup_failure(
     root: &Path,
     fault: EpochFault,
     before_export: Option<Arc<dyn Fn() + Send + Sync>>,
-) {
+) -> EpochEvidenceLog {
     let mut children = OwnedEpochChildren {
         children,
         private_namespaces: None,
     };
-    let mut evidence = EpochEvidenceWriter::new(root.join("reports")).unwrap();
+    let mut evidence = EpochEvidenceLog::new();
     if let Some(hook) = before_export {
         evidence.before_export(hook);
     }
@@ -4696,11 +4666,12 @@ pub(crate) fn fixture_startup_failure(
         root.join("fence-started"),
         &AtomicU8::new(ReadinessProof::Unavailable as u8),
     );
+    evidence
 }
 
 /// Starts exactly one bounded invalidation export before fencing owned children.
 fn fence_initiated(
-    evidence: &EpochEvidenceWriter,
+    evidence: &EpochEvidenceLog,
     children: &mut [Child],
     fault: &EpochFault,
     trigger: EpochInvalidationTrigger,
@@ -4711,14 +4682,13 @@ fn fence_initiated(
     for (member, child) in inventory.iter_mut().zip(children.iter_mut()) {
         member.observe_status(child);
     }
-    let mut writer = evidence.clone();
+    let writer = evidence.clone();
     let fault = fault.clone();
     let readiness = ReadinessProof::report_value(readiness);
     let (completed_tx, completed_rx) = mpsc::sync_channel(1);
     let fence_started = SystemTime::now();
     let worker = catch_unwind(AssertUnwindSafe(|| {
         thread::spawn(move || {
-            let started = Instant::now();
             let _ = record_fence_started_at(&fence_started_path, fence_started);
             let mut fields = invalidation_report_fields(&fault);
             fields.push(("readiness", readiness));
@@ -4735,7 +4705,7 @@ fn fence_initiated(
                 .iter()
                 .map(|(name, value)| (*name, value.as_str()))
                 .collect::<Vec<_>>();
-            let _ = writer.export_invalidation(trigger, &field_refs, started);
+            writer.log_invalidation(trigger, &field_refs);
             let _ = completed_tx.send(());
         })
     }));
@@ -5694,7 +5664,7 @@ mod tests {
 
     use super::{
         AttemptImportOutcome, CreateCertaintyLossPoint, CreateUncertainty, DockerImageBackend,
-        EpochAction, EpochCoordinator, EpochEvidenceWriter, EpochFault, EpochInvalidationTrigger,
+        EpochAction, EpochCoordinator, EpochEvidenceLog, EpochFault, EpochInvalidationTrigger,
         EpochMemberMonitor, EpochNetworkNamespaceMode, EpochPlan, EpochProcessRole, ImageBackend,
         ImageImportError, MID_EPOCH_IMPORT_TIMEOUT, MemberFailure, MemberFailureSubject,
         MemberObservation, MemberProofKind, OPENKIT_NANOHOST_SLICE, RuntimeEffectKind,
@@ -6133,28 +6103,21 @@ mod tests {
                 .unwrap()
                 .as_nanos(),
         ));
-        let reports = root.join("reports");
+        std::fs::create_dir_all(&root).unwrap();
         let readiness = Arc::new(super::AtomicU8::new(
             super::ReadinessProof::GatewayHealth as u8,
         ));
+        let evidence = EpochEvidenceLog::new();
         let mut monitor = EpochMemberMonitor::start_with_namespaces(
             Vec::new(),
             None,
-            EpochEvidenceWriter::new(reports.clone()).unwrap(),
+            evidence.clone(),
             root.join("fence-started"),
             readiness,
             None,
         );
         monitor.invalidate_startup();
-        let artifacts = std::fs::read_dir(&reports)
-            .unwrap()
-            .map(|entry| {
-                serde_json::from_slice::<serde_json::Value>(
-                    &std::fs::read(entry.unwrap().path()).unwrap(),
-                )
-                .unwrap()
-            })
-            .collect::<Vec<_>>();
+        let artifacts = evidence.recorded();
         assert_eq!(artifacts.len(), 1);
         assert_eq!(artifacts[0]["trigger"], "epoch-creation-failure");
         assert_eq!(artifacts[0]["complete"], true);
@@ -7980,7 +7943,7 @@ mod tests {
             .split_once("pub fn start(")
             .expect("coordinator startup")
             .1
-            .split_once("/// Creates a sandbox")
+            .split_once("/// Settles one definite native Sandbox deletion")
             .expect("end of coordinator startup")
             .0;
         let gateway_auth_failure = startup
@@ -8029,7 +7992,7 @@ mod tests {
         let startup = production
             .split("pub fn start")
             .nth(1)
-            .and_then(|source| source.split("pub fn create_sandbox").next())
+            .and_then(|source| source.split("fn settle_definite_sandbox_deletion").next())
             .expect("coordinator startup path");
 
         assert!(!startup.contains("block_on(timeout("));
@@ -8056,14 +8019,12 @@ mod tests {
             std::process::id()
         ));
         let normal = {
-            let evidence = EpochEvidenceWriter::new(root.join("normal")).expect("normal evidence");
-            let _monitor = EpochMemberMonitor::start(Vec::new(), evidence);
+            let _monitor = EpochMemberMonitor::start(Vec::new(), EpochEvidenceLog::new());
             Ok::<(), &'static str>(())
         };
         assert_eq!(normal, Ok(()));
         let original_error = {
-            let evidence = EpochEvidenceWriter::new(root.join("error")).expect("error evidence");
-            let _monitor = EpochMemberMonitor::start(Vec::new(), evidence);
+            let _monitor = EpochMemberMonitor::start(Vec::new(), EpochEvidenceLog::new());
             Err::<(), &'static str>("post-readiness session failed")
         };
         assert_eq!(original_error, Err("post-readiness session failed"));
@@ -8082,7 +8043,7 @@ mod tests {
             .split_once("pub fn start(")
             .expect("coordinator startup")
             .1
-            .split_once("/// Creates a sandbox")
+            .split_once("/// Settles one definite native Sandbox deletion")
             .expect("end of coordinator startup")
             .0;
         assert!(startup.contains("Handle::current()"));
@@ -8109,7 +8070,7 @@ mod tests {
         let startup = production
             .split("pub fn start")
             .nth(1)
-            .and_then(|source| source.split("pub fn create_sandbox").next())
+            .and_then(|source| source.split("fn settle_definite_sandbox_deletion").next())
             .expect("coordinator startup path");
         let gateway_spawn = startup
             .find("plan.members()[3]")
@@ -8575,17 +8536,17 @@ mod tests {
             .expect("main production section");
 
         let writer = main
-            .find("EpochEvidenceWriter")
-            .expect("fixed private evidence writer");
+            .find("EpochEvidenceLog::new")
+            .expect("invalidation log");
         let planning = main.find("EpochPlan::fresh").expect("epoch planning");
         assert!(
             writer < planning,
-            "evidence writer opened after epoch creation could fail"
+            "invalidation log opened after epoch creation could fail"
         );
         let mut correction_gaps = Vec::new();
-        if main.matches("export_absent_disposition(").count() != 1
+        if main.matches("log_absent_disposition(").count() != 1
             || main
-                .find("export_absent_disposition(")
+                .find("log_absent_disposition(")
                 .is_none_or(|note| note >= planning)
         {
             correction_gaps.push("absent recovery has no pre-creation disposition caller");
@@ -8641,7 +8602,7 @@ mod tests {
                 continue;
             }
             assert_eq!(
-                function.matches("export_invalidation(").count(),
+                function.matches("log_invalidation(").count(),
                 1,
                 "initiated invalidation must start exactly one report before its fence"
             );
@@ -8649,7 +8610,7 @@ mod tests {
         let startup_fence = coordinator
             .split("pub fn start")
             .nth(1)
-            .and_then(|source| source.split("pub fn create_sandbox").next())
+            .and_then(|source| source.split("fn settle_definite_sandbox_deletion").next())
             .expect("startup invalidation boundary");
         let running_fence = coordinator
             .split("fn fence_initiated")
@@ -8672,7 +8633,7 @@ mod tests {
         assert!(startup_capture.contains("fence_initiated("));
         assert!(!startup_capture.contains("terminate_children("));
         assert!(!startup_capture.contains("thread::spawn"));
-        assert_eq!(running_fence.matches("export_invalidation(").count(), 1);
+        assert_eq!(running_fence.matches("log_invalidation(").count(), 1);
         let all_fences_bounded = [running_fence].into_iter().all(|boundary| {
             let worker = boundary.find("thread::spawn(move || {");
             let worker_body = worker.and_then(|worker| {
@@ -8684,7 +8645,7 @@ mod tests {
                 (
                     worker,
                     worker_body.and_then(|body| body.find("record_fence_started(").or_else(|| body.find("record_fence_started_at("))),
-                    worker_body.and_then(|body| body.find("export_invalidation(")),
+                    worker_body.and_then(|body| body.find("log_invalidation(")),
                     boundary.find("recv_timeout(EXPORT_TIMEOUT)"),
                     boundary.find("terminate_children("),
                 ),
@@ -8696,7 +8657,7 @@ mod tests {
                         && hard < fence
                         && !boundary[hard..fence].contains("record_fence_started(")
                         && !boundary[hard..fence].contains("record_fence_started_at(")
-                        && !boundary[hard..fence].contains("export_invalidation(")
+                        && !boundary[hard..fence].contains("log_invalidation(")
                         && !boundary[hard..fence].contains(".join(")
             )
         });

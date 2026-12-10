@@ -37,7 +37,7 @@ use super::{
     run_scripted_host_session_observing, run_scripted_host_session_with_timeout, v1_address_for,
 };
 use crate::epoch_coordinator::EpochCoordinator;
-use crate::epoch_evidence::EpochEvidenceWriter;
+use crate::epoch_evidence::EpochEvidenceLog;
 use crate::openshell_client::{
     LifecycleEffectKind, LifecycleEffectRequest, NanoHostOpenShellClient,
 };
@@ -1086,9 +1086,8 @@ enabled = false
             marker.is_file(),
             "production fence must record the old Epoch before startup"
         );
-        let mut evidence =
-            EpochEvidenceWriter::new(self.trial.join("w4-evidence/reports")).unwrap();
-        crate::prepare_epoch_rebuild(&state, run, &marker, &mut evidence, SystemTime::now())
+        let evidence = EpochEvidenceLog::new();
+        crate::prepare_epoch_rebuild(&state, run, &marker, &evidence, SystemTime::now())
             .expect("production startup must clear the old roots");
         assert!(
             !old_state.exists() && !run.join("epoch-original").exists(),
@@ -2137,12 +2136,12 @@ fn w8_lab_service_failure_startup_barrier_and_epoch_fenced_successor_safety() {
                     self_pid,
                 );
             let marker = lab.trial.join("fence-started");
-            let mut evidence = EpochEvidenceWriter::new(lab.trial.join("reports")).unwrap();
+            let evidence = EpochEvidenceLog::new();
             let rebuild_with_residual_carrier = crate::prepare_epoch_rebuild(
                 &state_root,
                 &run_root,
                 &marker,
-                &mut evidence,
+                &evidence,
                 SystemTime::now(),
             );
             let marker_created_before_refusal = marker.exists();

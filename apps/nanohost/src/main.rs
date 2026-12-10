@@ -23,7 +23,7 @@ mod openshell_address;
 mod openshell_client;
 mod openshell_policy;
 mod sandbox_stop;
-// Static #604 Slice 4 is activated; delegated refresh remains dormant.
+// Static provider activation is live. Stock delegated refresh is not projected.
 #[allow(dead_code)]
 mod openshell_provider;
 mod openshell_provider_delivery;
@@ -49,7 +49,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::read_to_string;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, SystemTime};
 
 use credential_slots::{CredentialSelectionContext, SlotPairPaths};
 use epoch_coordinator::{
@@ -57,8 +57,8 @@ use epoch_coordinator::{
     STARTUP_READINESS_HARD_LIMIT, configured_backend, resolve_epoch_nameservers,
 };
 use epoch_evidence::{
-    AbsentEpochTrigger, EVIDENCE_ROOT, EpochEvidenceWriter, EpochInvalidationTrigger,
-    REBUILD_HARD_LIMIT, measure_fence_to_ready,
+    AbsentEpochTrigger, EpochEvidenceLog, EpochInvalidationTrigger, REBUILD_HARD_LIMIT,
+    measure_fence_to_ready,
 };
 use image_acquisition::BuildDefinition;
 use image_store::ImageStore;
@@ -1148,7 +1148,7 @@ fn prepare_epoch_rebuild(
     state_root: &Path,
     run_root: &Path,
     marker: &Path,
-    evidence: &mut EpochEvidenceWriter,
+    evidence: &EpochEvidenceLog,
     now: SystemTime,
 ) -> Result<(Option<SystemTime>, tokio::time::Instant), &'static str> {
     sandbox_stop::require_prior_mounts_absent(state_root)?;
@@ -1188,18 +1188,15 @@ fn prepare_epoch_rebuild(
         } else {
             "supervisor-start-boundary-proved".to_owned()
         };
-        evidence
-            .export_absent_disposition(
-                AbsentEpochTrigger::NanoHostCrash,
-                &[
-                    ("classification", "nanohost-absent"),
-                    ("prior_epoch", prior_epochs.as_str()),
-                    ("residual_inventory", residual_inventory.as_str()),
-                    ("fence", fence.as_str()),
-                ],
-                Instant::now(),
-            )
-            .map_err(|_| "nanohost prior-epoch disposition unavailable")?;
+        evidence.log_absent_disposition(
+            AbsentEpochTrigger::NanoHostCrash,
+            &[
+                ("classification", "nanohost-absent"),
+                ("prior_epoch", prior_epochs.as_str()),
+                ("residual_inventory", residual_inventory.as_str()),
+                ("fence", fence.as_str()),
+            ],
+        );
     }
     // A missed interval remains a measured violation. Only a proved process-start
     // boundary can preserve its roots and start another bounded fresh attempt.
@@ -1246,22 +1243,20 @@ async fn run() -> Result<(), NanoHostRunFailure> {
         .map_err(|_| "nanohost resolver source unavailable")?;
     let nameservers = resolve_epoch_nameservers(&resolver_source)
         .map_err(|_| "nanohost resolver source invalid")?;
-    let mut evidence = EpochEvidenceWriter::new(PathBuf::from(EVIDENCE_ROOT))
-        .map_err(|_| "nanohost evidence root unavailable")?;
+    let evidence = EpochEvidenceLog::new();
     let (fence_started, startup_deadline) = prepare_epoch_rebuild(
         Path::new("/var/lib/openkit/nanohost"),
         Path::new("/run/openkit/nanohost"),
         &session_inputs.rebuild_marker,
-        &mut evidence,
+        &evidence,
         SystemTime::now(),
     )?;
     let mut image_store = Some(match ImageStore::open_fixed() {
         Ok(image_store) => image_store,
         Err(_) => {
-            let _ = evidence.export_invalidation(
+            evidence.log_invalidation(
                 EpochInvalidationTrigger::EpochCreationFailure,
                 &[("fence", "not-started")],
-                Instant::now(),
             );
             return Err("nanohost image store unavailable".into());
         }
@@ -1274,10 +1269,9 @@ async fn run() -> Result<(), NanoHostRunFailure> {
     ) {
         Ok(plan) => plan,
         Err(_) => {
-            let _ = evidence.export_invalidation(
+            evidence.log_invalidation(
                 EpochInvalidationTrigger::EpochCreationFailure,
                 &[("fence", "not-started")],
-                Instant::now(),
             );
             return Err("nanohost epoch planning failed".into());
         }
@@ -1293,10 +1287,9 @@ async fn run() -> Result<(), NanoHostRunFailure> {
         match PersistentVolumeStore::open_fixed(plan.docker_socket().to_path_buf()) {
             Ok(persistent_volume_store) => persistent_volume_store,
             Err(_) => {
-                let _ = evidence.export_invalidation(
+                evidence.log_invalidation(
                     EpochInvalidationTrigger::EpochCreationFailure,
                     &[("fence", "not-started")],
-                    Instant::now(),
                 );
                 return Err("nanohost persistent volume store unavailable".into());
             }
@@ -2711,9 +2704,7 @@ mod tests {
                                 result = &mut peer => { result.expect("Core peer assertions"); panic!("Core peer ended"); }
                                 result = &mut host => {
                                     let failure = result.unwrap_err();
-                                    let observed: Vec<serde_json::Value> = std::fs::read_dir(&reports).unwrap()
-                                        .map(|entry| serde_json::from_slice(&std::fs::read(entry.unwrap().path()).unwrap()).unwrap())
-                                        .collect();
+                                    let observed = reports.recorded();
                                     let expected_loss = "create-request-unproved";
                                     assert!(observed.iter().any(|report| report["fields"]["certainty_loss"] == expected_loss),
                                         "the intended native create failure must precede Host termination");
@@ -2764,13 +2755,7 @@ mod tests {
                             assert_eq!(store.inspect("storage-one", 1)["state"], "attached");
                             // Runtime spec "Redacted contents and bounds": unknown create cleanup
                             // keeps the original bounded request lineage rather than erasing it.
-                            let reports: Vec<serde_json::Value> = std::fs::read_dir(&reports)
-                                .unwrap()
-                                .map(|entry| {
-                                    serde_json::from_slice(&std::fs::read(entry.unwrap().path()).unwrap())
-                                        .unwrap()
-                                })
-                                .collect();
+                            let reports = reports.recorded();
                             assert_eq!(reports.len(), 1);
                             assert_eq!(reports[0]["fields"]["operation"], "sandbox.create");
                             assert_eq!(reports[0]["fields"]["sandbox"], SANDBOX);
@@ -3064,15 +3049,7 @@ mod tests {
             elapsed >= super::STARTUP_READINESS_HARD_LIMIT
                 && elapsed <= super::STARTUP_READINESS_HARD_LIMIT + Duration::from_millis(1)
         );
-        let reports = std::fs::read_dir(reports)
-            .unwrap()
-            .map(|entry| {
-                serde_json::from_slice::<serde_json::Value>(
-                    &std::fs::read(entry.unwrap().path()).unwrap(),
-                )
-                .unwrap()
-            })
-            .collect::<Vec<_>>();
+        let reports = reports.recorded();
         assert_eq!(
             reports.len(),
             1,
@@ -3314,15 +3291,7 @@ mod tests {
         };
         assert_eq!(terminal.disposition(), OuterSessionDisposition::Terminal);
         assert_eq!(terminal.reason(), "nanohost epoch member failed");
-        let reports = std::fs::read_dir(reports)
-            .unwrap()
-            .map(|entry| {
-                serde_json::from_slice::<serde_json::Value>(
-                    &std::fs::read(entry.unwrap().path()).unwrap(),
-                )
-                .unwrap()
-            })
-            .collect::<Vec<_>>();
+        let reports = reports.recorded();
         assert_eq!(reports.len(), 1);
         assert_eq!(reports[0]["trigger"], "member-exit");
         assert_eq!(reports[0]["complete"], true);
@@ -3459,15 +3428,7 @@ mod tests {
         assert_eq!(failure.status(), Some(400));
         let rendered = super::NanoHostRunFailure::OuterSession(failure).to_string();
         assert!(rendered.contains("effect command poll rejected"));
-        let reports = std::fs::read_dir(reports)
-            .unwrap()
-            .map(|entry| {
-                serde_json::from_slice::<serde_json::Value>(
-                    &std::fs::read(entry.unwrap().path()).unwrap(),
-                )
-                .unwrap()
-            })
-            .collect::<Vec<_>>();
+        let reports = reports.recorded();
         assert_eq!(reports.len(), 1);
         assert_eq!(reports[0]["trigger"], "terminal-session-failure");
         assert_eq!(reports[0]["complete"], true);
@@ -4193,15 +4154,7 @@ mod tests {
             panic!("expected a terminal admission refusal")
         };
         assert_eq!(terminal.reason(), "outer-session admission rejected");
-        let reports = std::fs::read_dir(reports)
-            .unwrap()
-            .map(|entry| {
-                serde_json::from_slice::<serde_json::Value>(
-                    &std::fs::read(entry.unwrap().path()).unwrap(),
-                )
-                .unwrap()
-            })
-            .collect::<Vec<_>>();
+        let reports = reports.recorded();
         assert_eq!(reports.len(), 1);
         assert_eq!(reports[0]["trigger"], "epoch-creation-failure");
         assert!(root.0.join("fence-started").is_file());
@@ -4298,7 +4251,7 @@ mod tests {
             .find("start_barrier::require_previous_failure_group_gone(")
             .expect("failure-group start barrier");
         let evidence = run
-            .find("EpochEvidenceWriter::new")
+            .find("EpochEvidenceLog::new")
             .expect("private evidence writer");
         let recovery = run
             .find("prepare_epoch_rebuild(")
@@ -4958,7 +4911,7 @@ mod tests {
             .split_once("pub fn start")
             .expect("coordinator start path")
             .1
-            .split_once("/// Creates a sandbox")
+            .split_once("/// Settles one definite native Sandbox deletion")
             .expect("end of coordinator start path")
             .0;
         let containerd_ready = startup
@@ -5117,11 +5070,7 @@ mod tests {
             while !signal.is_failed() {
                 std::thread::yield_now();
             }
-            while std::fs::read_dir(&reports)
-                .map(|entries| entries.count())
-                .unwrap_or(0)
-                == 0
-            {
+            while reports.recorded().is_empty() {
                 std::thread::yield_now();
             }
             release_tx.send(()).expect("release marker removal");

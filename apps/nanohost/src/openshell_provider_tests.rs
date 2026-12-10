@@ -6,15 +6,11 @@
 use openshell_sdk::raw::proto::datamodel::v1::ObjectMeta;
 use openshell_sdk::raw::proto::{
     FilesystemPolicy, LandlockPolicy, NetworkBinary, NetworkEndpoint, NetworkMiddlewareConfig,
-    NetworkPolicyRule, ProcessPolicy, Provider, ProviderCredentialRefreshStatus,
-    ProviderCredentialRefreshStrategy, SandboxPolicy,
+    NetworkPolicyRule, ProcessPolicy, Provider, SandboxPolicy,
 };
 use openshell_sdk::raw::proto::{NetworkAccessPreset, NetworkEnforcementMode, NetworkTlsMode};
-use serde_json::json;
 
-use crate::openshell_provider_evidence::{
-    normalize_provider, normalize_refresh_status, observation_summary,
-};
+use crate::openshell_provider_evidence::normalize_provider;
 use crate::openshell_provider_policy::verify_effective_policy;
 use crate::openshell_provider_refresh::{ProviderFacilities, require_facilities};
 
@@ -260,85 +256,6 @@ fn provider_policy_missing_or_unsupported_authority_refuses_even_when_equal() {
     }
 }
 
-fn refresh_status() -> ProviderCredentialRefreshStatus {
-    ProviderCredentialRefreshStatus {
-        provider: SENTINELS[3].into(),
-        provider_id: SENTINELS[4].into(),
-        credential_key: SENTINELS[0].into(),
-        strategy: ProviderCredentialRefreshStrategy::Oauth2RefreshToken as i32,
-        status: "refreshed".into(),
-        expiration_time: Some(prost_types::Timestamp {
-            seconds: 2000,
-            nanos: 0,
-        }),
-        next_refresh_time: Some(prost_types::Timestamp {
-            seconds: 1900,
-            nanos: 0,
-        }),
-        last_refresh_time: Some(prost_types::Timestamp {
-            seconds: 1000,
-            nanos: 0,
-        }),
-        last_error: SENTINELS.join(" "),
-        ..Default::default()
-    }
-}
-
-#[test]
-fn provider_refresh_evidence_allows_closed_operational_facts_only() {
-    // Native names and errors are untrusted even when upstream calls logs secret-safe.
-    for status in ["configured", "refreshed", "error", "rotation_requested"] {
-        let mut native = refresh_status();
-        native.status = status.into();
-        let summary = normalize_refresh_status(&native).unwrap();
-        assert!(summary.is_object());
-        assert!(
-            summary
-                .as_object()
-                .unwrap()
-                .values()
-                .any(|value| value == status)
-        );
-        assert_no_secrets(&summary);
-    }
-    for strategy in [
-        ProviderCredentialRefreshStrategy::Static,
-        ProviderCredentialRefreshStrategy::External,
-        ProviderCredentialRefreshStrategy::Oauth2RefreshToken,
-        ProviderCredentialRefreshStrategy::Oauth2ClientCredentials,
-        ProviderCredentialRefreshStrategy::GoogleServiceAccountJwt,
-    ] {
-        let mut native = refresh_status();
-        native.strategy = strategy as i32;
-        assert_no_secrets(normalize_refresh_status(&native).unwrap());
-    }
-}
-
-#[test]
-fn provider_refresh_unknown_or_malformed_evidence_refuses_without_echo() {
-    for strategy in [
-        0,
-        i32::MAX,
-        ProviderCredentialRefreshStrategy::AwsStsAssumeRole as i32,
-    ] {
-        let mut native = refresh_status();
-        native.strategy = strategy;
-        let error = normalize_refresh_status(&native).unwrap_err();
-        assert_no_secrets(error);
-    }
-    for status in ["", "active", SENTINELS[4]] {
-        let mut native = refresh_status();
-        native.status = status.into();
-        assert_no_secrets(normalize_refresh_status(&native).unwrap_err());
-    }
-    let mut native = refresh_status();
-    native.expiration_time = Some(prost_types::Timestamp {
-        seconds: -1,
-        nanos: 999_000_000,
-    });
-    assert_no_secrets(normalize_refresh_status(&native).unwrap_err());
-}
-
 #[test]
 fn provider_record_evidence_drops_credentials_config_and_account_metadata() {
     let native = Provider {
@@ -423,24 +340,6 @@ fn provider_unknown_or_absent_required_facilities_refuse_the_profile() {
     static_only.refresh_status = None;
     static_only.stable_refresh_logs = None;
     assert!(require_facilities(&static_only, false).is_ok());
-}
-
-#[test]
-fn provider_refresh_audit_completeness_never_assumes_missing_upstream_observation() {
-    for status in [None, Some(false), Some(true)] {
-        for logs in [None, Some(false), Some(true)] {
-            let mut native = facilities();
-            native.refresh_status = status;
-            native.stable_refresh_logs = logs;
-            assert_eq!(
-                observation_summary(&native),
-                json!({
-                    "refreshStatus": status == Some(true), "refreshLogs": logs == Some(true),
-                    "complete": status == Some(true) && logs == Some(true),
-                })
-            );
-        }
-    }
 }
 
 #[test]
@@ -647,19 +546,12 @@ async fn provider_release_identity_comes_from_observed_gateway_health() {
 
 #[tokio::test]
 async fn provider_sdk_errors_are_closed_for_all_dormant_native_effects() {
-    use crate::openshell_client::{
-        dormant_provider_configure_refresh, dormant_provider_create, dormant_provider_import,
-        dormant_provider_refresh_status,
-    };
-    use openshell_sdk::raw::proto::{
-        ConfigureProviderRefreshRequest, GetProviderRefreshStatusRequest, ProviderProfile,
-    };
+    use crate::openshell_client::{dormant_provider_create, dormant_provider_import};
+    use openshell_sdk::raw::proto::ProviderProfile;
     // Pinned stock method names, rather than a double of any SDK client method.
-    const METHODS: [&str; 4] = [
+    const METHODS: [&str; 2] = [
         "/openshell.v1.OpenShell/ImportProviderProfiles",
         "/openshell.v1.OpenShell/CreateProvider",
-        "/openshell.v1.OpenShell/ConfigureProviderRefresh",
-        "/openshell.v1.OpenShell/GetProviderRefreshStatus",
     ];
     tokio::time::timeout(std::time::Duration::from_secs(10), async {
         for code in ["12", "13"] {
@@ -687,31 +579,6 @@ async fn provider_sdk_errors_are_closed_for_all_dormant_native_effects() {
                     .await
                     .unwrap_err(),
             );
-            let request = ConfigureProviderRefreshRequest {
-                provider: "oki-deployment-workspace-grant".into(),
-                credential_key: "TOKEN".into(),
-                strategy: ProviderCredentialRefreshStrategy::Oauth2RefreshToken as i32,
-                material: [("refresh_token".into(), SENTINELS[1].into())]
-                    .into_iter()
-                    .collect(),
-                secret_material_keys: vec!["refresh_token".into()],
-                ..Default::default()
-            };
-            assert_no_secrets(
-                dormant_provider_configure_refresh(&client, "deployment", request)
-                    .await
-                    .unwrap_err(),
-            );
-            let request = GetProviderRefreshStatusRequest {
-                provider: "oki-deployment-workspace-grant".into(),
-                credential_key: "TOKEN".into(),
-                ..Default::default()
-            };
-            assert_no_secrets(
-                dormant_provider_refresh_status(&client, "deployment", request)
-                    .await
-                    .unwrap_err(),
-            );
             drop(client);
             server.await.unwrap();
         }
@@ -720,90 +587,11 @@ async fn provider_sdk_errors_are_closed_for_all_dormant_native_effects() {
     .expect("native SDK error fixture exceeded its bound");
 }
 
-/// Fixed protobuf fields from pinned openshell.proto: response.credentials=1;
-/// status provider_name=1, provider_id=2, credential_key=3, strategy=4, status=5, last_error=9.
-fn refresh_status_wire(status: &str) -> Vec<u8> {
-    let mut native = Vec::new();
-    for (tag, text) in [
-        (0x0a, "oki-deployment-workspace-grant"),
-        (0x12, SENTINELS[3]),
-        (0x1a, "TOKEN"),
-        (0x2a, status),
-        (0x4a, SENTINELS[0]),
-    ] {
-        assert!(text.len() < 128);
-        native.extend_from_slice(&[tag, text.len() as u8]);
-        native.extend_from_slice(text.as_bytes());
-    }
-    native.extend_from_slice(&[0x20, 3]); // OAuth2 refresh-token strategy, pinned enum number.
-    assert!(native.len() < 256);
-    let mut response = vec![0x0a];
-    if native.len() >= 128 {
-        response.extend_from_slice(&[(native.len() as u8) | 0x80, 1]);
-    } else {
-        response.push(native.len() as u8);
-    }
-    response.extend_from_slice(&native);
-    response
-}
-
-#[tokio::test]
-async fn provider_sdk_status_decoding_reaches_redaction_and_unknown_status_refusal() {
-    use crate::openshell_client::dormant_provider_refresh_status;
-    use crate::openshell_provider::ProviderRefusal;
-    use openshell_sdk::raw::proto::GetProviderRefreshStatusRequest;
-    tokio::time::timeout(std::time::Duration::from_secs(10), async {
-        for status in ["refreshed", SENTINELS[4]] {
-            let (client, server) = sdk_peer(
-                vec!["/openshell.v1.OpenShell/GetProviderRefreshStatus"],
-                "0",
-                refresh_status_wire(status),
-            )
-            .await;
-            let observed = dormant_provider_refresh_status(
-                &client,
-                "deployment",
-                GetProviderRefreshStatusRequest {
-                    provider: "oki-deployment-workspace-grant".into(),
-                    credential_key: "TOKEN".into(),
-                    ..Default::default()
-                },
-            )
-            .await;
-            if status == "refreshed" {
-                let rows = observed.unwrap();
-                assert_eq!(rows.len(), 1);
-                assert!(
-                    rows[0]
-                        .as_object()
-                        .unwrap()
-                        .values()
-                        .any(|value| value == "refreshed")
-                );
-                assert_no_secrets(rows);
-            } else {
-                let error = observed.unwrap_err();
-                assert_eq!(error, ProviderRefusal::EvidenceUnproved);
-                assert_no_secrets(error);
-            }
-            drop(client);
-            server.await.unwrap();
-        }
-    })
-    .await
-    .expect("native SDK status fixture exceeded its bound");
-}
-
 #[tokio::test]
 async fn provider_sdk_foreign_deployment_identifiers_refuse_before_native_requests() {
-    use crate::openshell_client::{
-        dormant_provider_configure_refresh, dormant_provider_create, dormant_provider_import,
-        dormant_provider_refresh_status,
-    };
+    use crate::openshell_client::{dormant_provider_create, dormant_provider_import};
     use crate::openshell_provider::ProviderRefusal;
-    use openshell_sdk::raw::proto::{
-        ConfigureProviderRefreshRequest, GetProviderRefreshStatusRequest, ProviderProfile,
-    };
+    use openshell_sdk::raw::proto::ProviderProfile;
     // Mechanism owner: a NanoHost must never mutate artifacts outside its own prefix.
     tokio::time::timeout(std::time::Duration::from_secs(10), async {
         let (client, server) = sdk_peer(Vec::new(), "12", Vec::new()).await;
@@ -842,34 +630,6 @@ async fn provider_sdk_foreign_deployment_identifiers_refuse_before_native_reques
                 ProviderRefusal::NativeUnproved
             );
         }
-        assert_eq!(
-            dormant_provider_configure_refresh(
-                &client,
-                "deployment",
-                ConfigureProviderRefreshRequest {
-                    provider: "oki-foreign-workspace-grant".into(),
-                    credential_key: "TOKEN".into(),
-                    ..Default::default()
-                }
-            )
-            .await
-            .unwrap_err(),
-            ProviderRefusal::NativeUnproved
-        );
-        assert_eq!(
-            dormant_provider_refresh_status(
-                &client,
-                "deployment",
-                GetProviderRefreshStatusRequest {
-                    provider: "oki-foreign-workspace-grant".into(),
-                    credential_key: "TOKEN".into(),
-                    ..Default::default()
-                }
-            )
-            .await
-            .unwrap_err(),
-            ProviderRefusal::NativeUnproved
-        );
         drop(client);
         server.await.unwrap(); // The peer panics if it observes any RPC.
     })

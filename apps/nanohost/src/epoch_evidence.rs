@@ -1,38 +1,29 @@
-//! Bounded private evidence for Runtime Epoch invalidation and rebuild timing.
+//! Structured logs for Runtime Epoch invalidation, plus the fence marker and prior-epoch custody.
+//!
+//! Invalidation and absent-disposition facts are one log line each. Recovery never reads them back.
 
 use std::collections::BTreeMap;
 use std::fs::{self, DirBuilder, OpenOptions};
 use std::io::{self, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::str::FromStr;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use serde_json::{Map, Value, json};
-
-/// Fixed epoch-external directory for private NanoHost evidence.
-pub const EVIDENCE_ROOT: &str = "/var/lib/openkit/nanohost-evidence";
+#[cfg(test)]
+use serde_json::json;
+use serde_json::{Map, Value};
 
 /// Temporary first-fence timestamp carried across NanoHost process restarts until readiness.
 pub const REBUILD_FENCE_STARTED_PATH: &str = "/var/lib/openkit/nanohost/.rebuild-fence-started";
 
-/// Maximum encoded size of one report or disposition note.
-pub const MAX_ARTIFACT_BYTES: usize = 8 * 1024 * 1024;
-
-/// Maximum time an export attempt may consume before it becomes incomplete.
+/// Maximum time the fence worker may spend on the marker write and invalidation log.
 pub const EXPORT_TIMEOUT: Duration = Duration::from_secs(2);
-
-/// Maximum combined number of reports and notes retained by NanoHost.
-pub const RETAINED_ARTIFACTS: usize = 20;
 
 /// Accepted fence-to-ready target for one fresh Runtime Epoch.
 pub const REBUILD_TARGET: Duration = Duration::from_secs(90);
 
 /// Inclusive fence-to-ready hard bound; a violation is reported before the next process rebuilds.
 pub const REBUILD_HARD_LIMIT: Duration = Duration::from_secs(300);
-
-static NEXT_ARTIFACT: AtomicU64 = AtomicU64::new(0);
 
 /// Closed trigger vocabulary for invalidation initiated by a live NanoHost.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -46,12 +37,21 @@ pub enum EpochInvalidationTrigger {
     /// An effect-capable member no longer has the expected identity.
     MemberIdentityChange,
     /// An effect-capable member restarted independently.
+    ///
+    /// NanoCore's epoch audit still names this spelling. This crate does not construct it.
+    #[allow(dead_code)]
     MemberLocalRestart,
     /// Sandbox containment is lost or cannot be proved.
+    ///
+    /// NanoCore's epoch audit still names this spelling. This crate does not construct it.
+    #[allow(dead_code)]
     ContainmentLoss,
     /// Fresh epoch creation did not complete.
     EpochCreationFailure,
     /// An explicit operator action invalidated the epoch.
+    ///
+    /// NanoCore's epoch audit still names this spelling. This crate does not construct it.
+    #[allow(dead_code)]
     OperatorAction,
     /// A live ready epoch hit a terminal outer-session failure.
     TerminalSessionFailure,
@@ -74,38 +74,30 @@ impl EpochInvalidationTrigger {
     }
 }
 
-impl FromStr for EpochInvalidationTrigger {
-    type Err = &'static str;
-
-    /// Parses only the accepted live-NanoHost invalidation trigger vocabulary.
-    fn from_str(value: &str) -> Result<Self, Self::Err> {
-        match value {
-            "uncertain-create" => Ok(Self::UncertainCreate),
-            "uncertain-delete" => Ok(Self::UncertainDelete),
-            "member-exit" => Ok(Self::MemberExit),
-            "member-identity-change" => Ok(Self::MemberIdentityChange),
-            "member-local-restart" => Ok(Self::MemberLocalRestart),
-            "containment-loss" => Ok(Self::ContainmentLoss),
-            "epoch-creation-failure" => Ok(Self::EpochCreationFailure),
-            "operator-action" => Ok(Self::OperatorAction),
-            "terminal-session-failure" => Ok(Self::TerminalSessionFailure),
-            _ => Err("unknown NanoHost-initiated invalidation trigger"),
-        }
-    }
-}
-
 /// Closed trigger vocabulary for invalidation observed after NanoHost absence.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AbsentEpochTrigger {
-    /// NanoHost exited without exporting an invalidation report.
+    /// NanoHost exited without a live invalidation log.
     NanoHostCrash,
-    /// NanoHost was killed before it could export a report.
+    /// NanoHost was killed before it could log the invalidation.
+    ///
+    /// NanoCore's epoch audit still names this spelling. This crate does not construct it.
+    #[allow(dead_code)]
     NanoHostKilled,
     /// NanoHost lost its own configured identity.
+    ///
+    /// NanoCore's epoch audit still names this spelling. This crate does not construct it.
+    #[allow(dead_code)]
     NanoHostIdentityLoss,
     /// The execution server restarted.
+    ///
+    /// NanoCore's epoch audit still names this spelling. This crate does not construct it.
+    #[allow(dead_code)]
     ExecutionServerRestart,
     /// The execution host was lost.
+    ///
+    /// NanoCore's epoch audit still names this spelling. This crate does not construct it.
+    #[allow(dead_code)]
     HostLoss,
 }
 
@@ -122,35 +114,11 @@ impl AbsentEpochTrigger {
     }
 }
 
-impl FromStr for AbsentEpochTrigger {
-    type Err = &'static str;
-
-    /// Parses only the accepted NanoHost-absent invalidation trigger vocabulary.
-    fn from_str(value: &str) -> Result<Self, Self::Err> {
-        match value {
-            "nanohost-crash" => Ok(Self::NanoHostCrash),
-            "nanohost-killed" => Ok(Self::NanoHostKilled),
-            "nanohost-identity-loss" => Ok(Self::NanoHostIdentityLoss),
-            "execution-server-restart" => Ok(Self::ExecutionServerRestart),
-            "host-loss" => Ok(Self::HostLoss),
-            _ => Err("unknown NanoHost-absent invalidation trigger"),
-        }
-    }
-}
-
-/// Result of one append-only private evidence export.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct EvidenceArtifact {
-    /// Exact newly created artifact path inside the configured evidence root.
-    pub path: PathBuf,
-    /// Whether export completed without reaching its size or time bound.
-    pub complete: bool,
-}
-
-/// Owns bounded append-only writes below one private evidence root.
+/// Logs one invalidation or absent-disposition record. Recovery does not read it back.
 #[derive(Clone)]
-pub struct EpochEvidenceWriter {
-    root: PathBuf,
+pub struct EpochEvidenceLog {
+    #[cfg(test)]
+    records: std::sync::Arc<std::sync::Mutex<Vec<Value>>>,
     #[cfg(test)]
     before_export: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
     /// Pauses only a fixture's measurement between its initial and final image observations.
@@ -158,25 +126,17 @@ pub struct EpochEvidenceWriter {
     pub(crate) inventory_recheck: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
 }
 
-impl EpochEvidenceWriter {
-    /// Opens or creates one private evidence root and enforces mode `0700`.
-    ///
-    /// # Errors
-    ///
-    /// Returns an I/O error when the root cannot be created or secured.
-    pub fn new(root: PathBuf) -> io::Result<Self> {
-        DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(&root)?;
-        fs::set_permissions(&root, fs::Permissions::from_mode(0o700))?;
-        Ok(Self {
-            root,
+impl EpochEvidenceLog {
+    /// Builds a log handle. No evidence directory is created.
+    pub fn new() -> Self {
+        Self {
+            #[cfg(test)]
+            records: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             #[cfg(test)]
             before_export: None,
             #[cfg(test)]
             inventory_recheck: None,
-        })
+        }
     }
 
     /// Holds only a fixture's evidence worker, so tests can observe the real fence deadline.
@@ -185,125 +145,63 @@ impl EpochEvidenceWriter {
         self.before_export = Some(hook);
     }
 
-    /// Appends one bounded redacted report for a live-NanoHost invalidation.
-    ///
-    /// `started` is the instant at which the caller began the export attempt.
-    ///
-    /// # Errors
-    ///
-    /// Returns an I/O or encoding error when no artifact can be appended.
-    pub fn export_invalidation(
-        &mut self,
-        trigger: EpochInvalidationTrigger,
-        fields: &[(&str, &str)],
-        started: Instant,
-    ) -> io::Result<EvidenceArtifact> {
-        self.export(
-            "epoch-invalidation",
-            trigger.as_str(),
-            fields,
-            started,
-            false,
-        )
+    /// Logs one live-NanoHost invalidation. Field values stay on the closed allowlist and are redacted.
+    pub fn log_invalidation(&self, trigger: EpochInvalidationTrigger, fields: &[(&str, &str)]) {
+        self.record("epoch-invalidation", trigger.as_str(), fields, false);
     }
 
-    /// Appends one bounded prior-epoch note from observable host state.
-    ///
-    /// `started` is the instant at which the caller began the export attempt.
-    ///
-    /// # Errors
-    ///
-    /// Returns an I/O or encoding error when no artifact can be appended.
-    pub fn export_absent_disposition(
-        &mut self,
-        trigger: AbsentEpochTrigger,
-        fields: &[(&str, &str)],
-        started: Instant,
-    ) -> io::Result<EvidenceArtifact> {
-        self.export(
-            "prior-epoch-disposition",
-            trigger.as_str(),
-            fields,
-            started,
-            true,
-        )
+    /// Logs one prior-epoch note from observable host state.
+    pub fn log_absent_disposition(&self, trigger: AbsentEpochTrigger, fields: &[(&str, &str)]) {
+        self.record("prior-epoch-disposition", trigger.as_str(), fields, true);
     }
 
-    /// Encodes, appends, and prunes one owned evidence artifact.
-    fn export(
-        &mut self,
-        kind: &str,
-        trigger: &str,
-        fields: &[(&str, &str)],
-        started: Instant,
-        absent: bool,
-    ) -> io::Result<EvidenceArtifact> {
+    fn record(&self, kind: &str, trigger: &str, fields: &[(&str, &str)], absent: bool) {
+        #[cfg(test)]
+        let started = std::time::Instant::now();
         #[cfg(test)]
         if let Some(hook) = &self.before_export {
             hook();
         }
-        let mut complete = started.elapsed() < EXPORT_TIMEOUT;
         let mut safe_fields = Map::new();
-        if complete {
-            for &(name, value) in fields {
-                if started.elapsed() >= EXPORT_TIMEOUT {
-                    complete = false;
-                    safe_fields.clear();
-                    break;
-                }
-                if accepted_field(name, absent) {
-                    safe_fields.insert(name.to_owned(), Value::String(redact(value)));
-                } else {
-                    complete = false;
-                }
+        let mut complete = true;
+        for &(name, value) in fields {
+            if accepted_field(name, absent) {
+                safe_fields.insert(name.to_owned(), Value::String(redact(value)));
+            } else {
+                complete = false;
             }
         }
-
-        let mut payload = serde_json::to_vec(&json!({
-            "kind": kind,
-            "trigger": trigger,
-            "complete": complete,
-            "fields": safe_fields,
-        }))?;
-        if payload.len() > MAX_ARTIFACT_BYTES || started.elapsed() >= EXPORT_TIMEOUT {
+        #[cfg(test)]
+        if started.elapsed() > EXPORT_TIMEOUT {
             complete = false;
-            payload = serde_json::to_vec(&json!({
+        }
+        let mut parts = vec![
+            format!("kind={kind}"),
+            format!("trigger={trigger}"),
+            format!("complete={complete}"),
+        ];
+        for &(name, _) in fields {
+            if let Some(value) = safe_fields.get(name).and_then(Value::as_str) {
+                parts.push(format!("{name}={value}"));
+            }
+        }
+        eprintln!("nanohost epoch evidence {}", parts.join(" "));
+        #[cfg(test)]
+        self.records
+            .lock()
+            .expect("epoch evidence log")
+            .push(json!({
                 "kind": kind,
                 "trigger": trigger,
-                "complete": false,
-                "fields": {},
-            }))?;
-        }
-
-        let path = self.root.join(artifact_name(kind));
-        let mut file = OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .mode(0o600)
-            .open(&path)?;
-        file.set_permissions(fs::Permissions::from_mode(0o600))?;
-        file.write_all(&payload)?;
-        file.sync_all()?;
-        self.prune()?;
-        Ok(EvidenceArtifact { path, complete })
+                "complete": complete,
+                "fields": safe_fields,
+            }));
     }
 
-    /// Removes only older owned report and note files beyond the shared bound.
-    fn prune(&self) -> io::Result<()> {
-        let mut artifacts = Vec::new();
-        for entry in fs::read_dir(&self.root)? {
-            let entry = entry?;
-            let path = entry.path();
-            if let Some(sequence) = artifact_sequence(&path) {
-                artifacts.push((sequence.to_owned(), entry));
-            }
-        }
-        artifacts.sort_by(|left, right| left.0.cmp(&right.0));
-        let remove_count = artifacts.len().saturating_sub(RETAINED_ARTIFACTS);
-        for (_, entry) in artifacts.into_iter().take(remove_count) {
-            fs::remove_file(entry.path())?;
-        }
-        Ok(())
+    /// Returns the records this handle has logged. Production does not read them.
+    #[cfg(test)]
+    pub(crate) fn recorded(&self) -> Vec<Value> {
+        self.records.lock().expect("epoch evidence log").clone()
     }
 }
 
@@ -565,6 +463,9 @@ pub(crate) fn record_fence_started_at(path: &Path, fence_started: SystemTime) ->
             .as_nanos(),
     )
     .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "fence timestamp overflow"))?;
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
     let mut file = match OpenOptions::new()
         .create_new(true)
         .write(true)
@@ -679,45 +580,17 @@ fn redact(value: &str) -> String {
     }
 }
 
-/// Generates one sortable collision-resistant filename without external state.
-fn artifact_name(kind: &str) -> String {
-    let timestamp = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |duration| duration.as_nanos());
-    let sequence = NEXT_ARTIFACT.fetch_add(1, Ordering::Relaxed);
-    format!("{kind}-{timestamp:039}-{sequence:020}.json")
-}
-
-/// Returns the sortable sequence from an artifact format owned by this module.
-fn artifact_sequence(path: &Path) -> Option<&str> {
-    let name = path.file_name().and_then(|name| name.to_str())?;
-    let sequence = name
-        .strip_prefix("epoch-invalidation-")
-        .or_else(|| name.strip_prefix("prior-epoch-disposition-"))
-        .and_then(|name| name.strip_suffix(".json"));
-    sequence.filter(|sequence| {
-        let bytes = sequence.as_bytes();
-        bytes.len() == 60
-            && bytes[39] == b'-'
-            && bytes[..39].iter().all(u8::is_ascii_digit)
-            && bytes[40..].iter().all(u8::is_ascii_digit)
-    })
-}
-
 #[cfg(all(test, unix))]
 mod tests {
     use std::fs;
+    use std::os::unix::fs::MetadataExt;
     use std::os::unix::fs::symlink;
-    use std::os::unix::fs::{MetadataExt, PermissionsExt};
-    use std::path::Path;
     use std::sync::atomic::{AtomicU64, Ordering};
-    use std::time::{Duration, Instant, UNIX_EPOCH};
+    use std::time::{Duration, UNIX_EPOCH};
 
     use super::{
-        AbsentEpochTrigger, EVIDENCE_ROOT, EXPORT_TIMEOUT, EpochEvidenceWriter,
-        EpochInvalidationTrigger, MAX_ARTIFACT_BYTES, REBUILD_HARD_LIMIT, REBUILD_TARGET,
-        RETAINED_ARTIFACTS, RebuildMeasurement, artifact_sequence, measure_fence_to_ready,
-        observe_recovery_at, record_fence_started_at,
+        EXPORT_TIMEOUT, EpochEvidenceLog, EpochInvalidationTrigger, REBUILD_HARD_LIMIT,
+        RebuildMeasurement, measure_fence_to_ready, observe_recovery_at, record_fence_started_at,
     };
 
     static NEXT_ROOT: AtomicU64 = AtomicU64::new(0);
@@ -780,55 +653,6 @@ mod tests {
     }
 
     #[test]
-    fn retains_newest_artifact_across_kinds() {
-        const VALID_SEQUENCE: &str = "000000000000000000000000000000000000001-00000000000000000001";
-        for kind in ["epoch-invalidation", "prior-epoch-disposition"] {
-            let name = format!("{kind}-{VALID_SEQUENCE}.json");
-            assert_eq!(artifact_sequence(Path::new(&name)), Some(VALID_SEQUENCE));
-        }
-        assert!(artifact_sequence(Path::new("epoch-invalidation-invalid.json")).is_none());
-        assert!(artifact_sequence(Path::new("unrelated.json")).is_none());
-
-        for first_is_note in [true, false] {
-            let root = std::env::temp_dir().join(format!(
-                "openkit-epoch-retention-{}-{}",
-                std::process::id(),
-                NEXT_ROOT.fetch_add(1, Ordering::Relaxed)
-            ));
-            let mut writer = EpochEvidenceWriter::new(root.clone()).expect("private evidence root");
-            let mut export = |note| {
-                if note {
-                    writer.export_absent_disposition(
-                        AbsentEpochTrigger::NanoHostCrash,
-                        &[],
-                        Instant::now(),
-                    )
-                } else {
-                    writer.export_invalidation(
-                        EpochInvalidationTrigger::UncertainCreate,
-                        &[],
-                        Instant::now(),
-                    )
-                }
-                .expect("retained artifact")
-            };
-            let first = export(first_is_note);
-            for _ in 1..RETAINED_ARTIFACTS {
-                export(first_is_note);
-            }
-            let newest = export(!first_is_note);
-
-            assert!(newest.path.exists());
-            assert!(!first.path.exists());
-            assert_eq!(
-                fs::read_dir(&root).expect("retained evidence").count(),
-                RETAINED_ARTIFACTS
-            );
-            let _ = fs::remove_dir_all(root);
-        }
-    }
-
-    #[test]
     fn removes_only_observed_prior_epoch_roots_before_fresh_start() {
         let root = std::env::temp_dir().join(format!(
             "openkit-epoch-recovery-{}-{}",
@@ -881,268 +705,55 @@ mod tests {
     }
 
     #[test]
-    fn wp3c_epoch_evidence_is_closed_bounded_redacted_and_non_authoritative() {
-        assert_eq!(EVIDENCE_ROOT, "/var/lib/openkit/nanohost-evidence");
-        assert_eq!(MAX_ARTIFACT_BYTES, 8 * 1024 * 1024);
-        assert_eq!(EXPORT_TIMEOUT, Duration::from_secs(2));
-        assert_eq!(RETAINED_ARTIFACTS, 20);
-        assert_eq!(REBUILD_TARGET, Duration::from_secs(90));
-        assert_eq!(REBUILD_HARD_LIMIT, Duration::from_secs(300));
-
-        for trigger in [
-            "uncertain-create",
-            "uncertain-delete",
-            "member-exit",
-            "member-identity-change",
-            "member-local-restart",
-            "containment-loss",
-            "epoch-creation-failure",
-            "operator-action",
-            "terminal-session-failure",
-        ] {
-            assert!(trigger.parse::<EpochInvalidationTrigger>().is_ok());
-            assert!(trigger.parse::<AbsentEpochTrigger>().is_err());
-        }
-        for trigger in [
-            "nanohost-crash",
-            "nanohost-killed",
-            "nanohost-identity-loss",
-            "execution-server-restart",
-            "host-loss",
-        ] {
-            assert!(trigger.parse::<AbsentEpochTrigger>().is_ok());
-            assert!(trigger.parse::<EpochInvalidationTrigger>().is_err());
-        }
-        for rejected in ["", "member_exit", "nanohost-crash ", "other"] {
-            assert!(rejected.parse::<EpochInvalidationTrigger>().is_err());
-            assert!(rejected.parse::<AbsentEpochTrigger>().is_err());
-        }
-
-        let root = std::env::temp_dir().join(format!(
-            "openkit-wp3c-evidence-{}-{}",
-            std::process::id(),
-            NEXT_ROOT.fetch_add(1, Ordering::Relaxed)
-        ));
-        let mut writer = EpochEvidenceWriter::new(root.clone()).expect("private evidence root");
+    fn measure_fence_to_ready_uses_the_hard_limit_and_target() {
+        assert_eq!(EXPORT_TIMEOUT, std::time::Duration::from_secs(2));
         assert_eq!(
-            fs::metadata(&root)
-                .expect("evidence root mode")
-                .permissions()
-                .mode()
-                & 0o777,
-            0o700
-        );
-
-        let aws_access_key = ["AKIA", "FAKEREVIEW123456"].concat();
-        let dangerous_diagnostic = concat!(
-            "okt_FAKE_901c ",
-            "nanohost_token_hash=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa ",
-            "-----BEGIN ",
-            "PRIVATE KEY-----private-key-material ",
-            "prompt=worker prompt transcript=worker transcript ",
-            "Workspace bytes Artifact bytes ",
-            "/home/operator/unrestricted/private/path"
-        );
-        let report = writer
-            .export_invalidation(
-                "member-exit"
-                    .parse::<EpochInvalidationTrigger>()
-                    .expect("closed trigger"),
-                &[
-                    ("epoch", "epoch-redacted-7"),
-                    ("generation", "7"),
-                    ("nanohost", "nanohost-redacted"),
-                    ("timing", "lifetime_ms=45000"),
-                    (
-                        "operation",
-                        "sk-FAKE_REVIEW_MARKER_1234567890 path=/run/openkit/private.sock",
-                    ),
-                    ("created_at", aws_access_key.as_str()),
-                    ("attempt", "xoxb-FAKE-REVIEW-MARKER-1234567890"),
-                    ("members", "gateway=exited"),
-                    ("backend", "docker=29.6.1"),
-                    ("images", "sha256:fixture"),
-                    ("readiness", "gateway-health=passed"),
-                    ("connection", "generation=3"),
-                    ("fence", "initiated"),
-                    ("bridges", "session-redacted=closed"),
-                    ("lineage", "session-redacted-a"),
-                    ("diagnostics", dangerous_diagnostic),
-                ],
-                Instant::now(),
-            )
-            .expect("bounded initiated-invalidation export");
-        assert!(report.complete);
-        assert_eq!(report.path.parent(), Some(root.as_path()));
-        assert_eq!(
-            fs::metadata(&report.path)
-                .expect("report mode")
-                .permissions()
-                .mode()
-                & 0o777,
-            0o600
-        );
-        let report_contents = fs::read_to_string(&report.path).expect("redacted report");
-        for prohibited in [
-            "okt_FAKE_901c",
-            "sk-FAKE_REVIEW_MARKER_1234567890",
-            aws_access_key.as_str(),
-            "xoxb-FAKE-REVIEW-MARKER-1234567890",
-            "nanohost_token_hash=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-            "path=/run/openkit/private.sock",
-            "private-key-material",
-            "worker prompt",
-            "worker transcript",
-            "Workspace bytes",
-            "Artifact bytes",
-            "/home/operator/unrestricted/private/path",
-        ] {
-            assert!(
-                !report_contents.contains(prohibited),
-                "retained {prohibited}"
-            );
-        }
-
-        let before_note = fs::read_dir(&root).expect("evidence inventory").count();
-        let note = writer
-            .export_absent_disposition(
-                "execution-server-restart"
-                    .parse::<AbsentEpochTrigger>()
-                    .expect("closed absent trigger"),
-                &[
-                    ("classification", "nanohost-absent"),
-                    ("prior_epoch", "epoch-redacted-7"),
-                    ("generation", "7"),
-                    (
-                        "residual_inventory",
-                        "processes=0 roots=0 networks=0 sockets=0 sandboxes=0",
-                    ),
-                    ("fence", "proved"),
-                ],
-                Instant::now(),
-            )
-            .expect("observable-state disposition note");
-        assert_eq!(
-            fs::read_dir(&root).expect("note inventory").count(),
-            before_note + 1
-        );
-        assert!(
-            fs::read_to_string(note.path)
-                .expect("disposition note")
-                .contains("nanohost-absent")
-        );
-
-        let oversized = "x".repeat(MAX_ARTIFACT_BYTES + 1);
-        let truncated = writer
-            .export_invalidation(
-                "operator-action"
-                    .parse::<EpochInvalidationTrigger>()
-                    .expect("closed trigger"),
-                &[("diagnostics", oversized.as_str())],
-                Instant::now(),
-            )
-            .expect("size-bounded export");
-        assert!(!truncated.complete);
-        assert!(
-            fs::metadata(truncated.path).expect("bounded report").len()
-                <= MAX_ARTIFACT_BYTES as u64
-        );
-
-        let timed_out = writer
-            .export_invalidation(
-                "containment-loss"
-                    .parse::<EpochInvalidationTrigger>()
-                    .expect("closed trigger"),
-                &[("diagnostics", "bounded")],
-                Instant::now() - Duration::from_secs(3),
-            )
-            .expect("time-bounded export");
-        assert!(!timed_out.complete);
-
-        for generation in 0..22 {
-            let marker = format!("retention-marker-{generation}");
-            writer
-                .export_invalidation(
-                    "member-exit"
-                        .parse::<EpochInvalidationTrigger>()
-                        .expect("closed trigger"),
-                    &[("diagnostics", marker.as_str())],
-                    Instant::now(),
-                )
-                .expect("retained report");
-        }
-        let retained = fs::read_dir(&root)
-            .expect("retained evidence")
-            .map(|entry| {
-                fs::read_to_string(entry.expect("owned evidence").path()).expect("evidence text")
-            })
-            .collect::<Vec<_>>();
-        assert_eq!(retained.len(), RETAINED_ARTIFACTS);
-        assert!(
-            !retained
-                .iter()
-                .any(|artifact| artifact.contains("retention-marker-0"))
-        );
-        assert!(
-            retained
-                .iter()
-                .any(|artifact| artifact.contains("retention-marker-21"))
-        );
-
-        assert_eq!(
-            measure_fence_to_ready(Duration::from_secs(90), true),
+            measure_fence_to_ready(std::time::Duration::from_secs(90), true),
             RebuildMeasurement {
                 ready: true,
                 target_met: true
             }
         );
         assert_eq!(
-            measure_fence_to_ready(Duration::from_secs(300), true),
+            measure_fence_to_ready(std::time::Duration::from_secs(300), true),
             RebuildMeasurement {
                 ready: true,
                 target_met: false
             }
         );
         assert_eq!(
-            measure_fence_to_ready(Duration::from_secs(301), true),
+            measure_fence_to_ready(REBUILD_HARD_LIMIT + std::time::Duration::from_secs(1), true),
             RebuildMeasurement {
                 ready: false,
                 target_met: false
             }
         );
-        assert!(!measure_fence_to_ready(Duration::from_secs(1), false).ready);
-
-        let _ = fs::remove_dir_all(root);
+        assert!(!measure_fence_to_ready(std::time::Duration::from_secs(1), false).ready);
     }
 
     #[test]
-    fn member_exit_report_keeps_the_failed_member_token() {
-        let root = std::env::temp_dir().join(format!(
-            "openkit-failed-member-{}-{}",
-            std::process::id(),
-            NEXT_ROOT.fetch_add(1, Ordering::Relaxed)
-        ));
-        let mut writer = EpochEvidenceWriter::new(root.clone()).expect("private evidence root");
-        let report = writer
-            .export_invalidation(
-                EpochInvalidationTrigger::MemberExit,
-                &[
-                    (
-                        "failed_member",
-                        "subject=dockerd;observation=exit-code;code=7",
-                    ),
-                    ("fence", "initiated"),
-                ],
-                Instant::now(),
-            )
-            .expect("member-exit export");
-        let contents = fs::read_to_string(&report.path).expect("report text");
-        assert!(
-            report.complete,
-            "failed_member must stay inside the closed report field set"
+    fn invalidation_log_redacts_secret_fields_and_keeps_failed_member() {
+        let log = EpochEvidenceLog::new();
+        log.log_invalidation(
+            EpochInvalidationTrigger::MemberExit,
+            &[
+                (
+                    "failed_member",
+                    "subject=dockerd;observation=exit-code;code=7",
+                ),
+                ("fence", "initiated"),
+                ("diagnostics", "token=raw-secret"),
+            ],
         );
-        assert!(contents.contains("subject=dockerd;observation=exit-code;code=7"));
-        assert!(!contents.contains("code=0"));
-        let _ = fs::remove_dir_all(root);
+        let records = log.recorded();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0]["trigger"], "member-exit");
+        assert_eq!(records[0]["complete"], true);
+        assert_eq!(
+            records[0]["fields"]["failed_member"],
+            "subject=dockerd;observation=exit-code;code=7"
+        );
+        assert_eq!(records[0]["fields"]["diagnostics"], "[redacted]");
+        assert!(!records[0].to_string().contains("raw-secret"));
     }
 }

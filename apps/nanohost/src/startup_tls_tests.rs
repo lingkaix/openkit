@@ -55,15 +55,7 @@ async fn initial_tls_rejection_exports_epoch_creation_failure() {
     assert_eq!(observation["requestCount"], 0);
     assert_eq!(observation["tokenPresentationCount"], 0);
     assert_eq!(observation["targetExists"], false);
-    let reports = std::fs::read_dir(reports)
-        .unwrap()
-        .map(|entry| {
-            serde_json::from_slice::<serde_json::Value>(
-                &std::fs::read(entry.unwrap().path()).unwrap(),
-            )
-            .unwrap()
-        })
-        .collect::<Vec<_>>();
+    let reports = reports.recorded();
     assert_eq!(
         reports.len(),
         1,
@@ -112,7 +104,7 @@ async fn initial_tls_io_close_retries_until_authenticated_readiness() {
             assert_eq!(ready["generation"], 1);
         }
     }
-    assert_eq!(std::fs::read_dir(reports).unwrap().count(), 0);
+    assert_eq!(reports.recorded().len(), 0);
 }
 
 /// Builds the same initial Epoch and credentials for both verified TLS outcomes.
@@ -123,7 +115,7 @@ fn startup_fixture(
 ) -> (
     crate::NanoHostSessionInputs,
     EpochCoordinator,
-    std::path::PathBuf,
+    crate::epoch_evidence::EpochEvidenceLog,
 ) {
     let root = peer.root.join("startup");
     std::fs::create_dir(&root).unwrap();

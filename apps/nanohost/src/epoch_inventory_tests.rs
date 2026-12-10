@@ -62,7 +62,7 @@ fn epoch_inventory_real_monitor_exports_owned_members() {
     assert_ne!(images[3]["inode"], json!(installed.ino()));
     let mut monitor = InventoryMonitorFixture::start(children.take(), &fixture.root, None, None);
     monitor.fence();
-    let report = read_report(&fixture.root.join("reports"));
+    let report = one_report(&monitor.recorded());
     assert!(
         report["fields"]["members"].is_string(),
         "actual monitor report omitted the effect-capable member inventory: {report}"
@@ -101,13 +101,13 @@ fn epoch_inventory_startup_exports_only_the_started_member_prefix() {
                 json!(std::fs::metadata(installed).unwrap().ino())
             );
         }
-        fixture_startup_failure(
+        let evidence = fixture_startup_failure(
             children.take(),
             &fixture.root,
             EpochFault::PartialStart,
             None,
         );
-        let report = read_report(&fixture.root.join("reports"));
+        let report = one_report(&evidence.recorded());
         assert!(
             report["fields"]["members"].is_string(),
             "actual partial-start report omitted the started member inventory: {report}"
@@ -160,8 +160,8 @@ fn epoch_inventory_startup_retains_observed_exit_and_signal_without_invented_pro
             assert_eq!(children.0[1].wait().unwrap().signal(), Some(15));
         }
         assert!(!Path::new(&format!("/proc/{}/exe", pids[1])).exists());
-        fixture_startup_failure(children.take(), &fixture.root, fault, None);
-        let report = read_report(&fixture.root.join("reports"));
+        let evidence = fixture_startup_failure(children.take(), &fixture.root, fault, None);
+        let report = one_report(&evidence.recorded());
         let rows = members(&report, &pids);
         assert_eq!(rows[0]["binary"], live_binary);
         assert_eq!(rows[0]["cgroup"], live_cgroup);
@@ -316,18 +316,14 @@ fn live_cgroup_identity(pid: u32) -> Value {
     resolve().unwrap_or_else(|| json!("unavailable"))
 }
 
-/// Reads the actual private report artifact after the monitor has exported it.
-fn read_report(root: &Path) -> Value {
-    let paths: Vec<_> = std::fs::read_dir(root)
-        .unwrap()
-        .map(|entry| entry.unwrap().path())
-        .collect();
+/// Reads the one invalidation record the monitor logged.
+fn one_report(records: &[Value]) -> Value {
     assert_eq!(
-        paths.len(),
+        records.len(),
         1,
         "one invalidation must produce exactly one report"
     );
-    serde_json::from_slice(&std::fs::read(&paths[0]).unwrap()).unwrap()
+    records[0].clone()
 }
 
 /// Checks fixed start order and PID ownership before interpreting member facts.
@@ -411,7 +407,7 @@ fn epoch_inventory_preserves_real_exit_code_and_first_cause_after_later_signal()
         monitor.failure(Duration::from_secs(3)).as_deref(),
         Some("subject=dockerd;observation=exit-code;code=7")
     );
-    let report = read_report(&fixture.root.join("reports"));
+    let report = one_report(&monitor.recorded());
     assert_eq!(report["trigger"], "member-exit");
     assert_eq!(
         report["fields"]["failed_member"],
@@ -437,7 +433,7 @@ fn epoch_inventory_distinguishes_real_signal_from_still_running_members() {
         monitor.failure(Duration::from_secs(3)).as_deref(),
         Some("subject=slirp4netns;observation=signal;signal=15")
     );
-    let report = read_report(&fixture.root.join("reports"));
+    let report = one_report(&monitor.recorded());
     let rows = members(&report, &pids);
     assert_eq!(rows[1]["status"], json!({"state":"signaled","signal":15}));
     for index in [0, 2, 3] {
@@ -459,7 +455,7 @@ fn epoch_inventory_reports_missing_os_proof_without_invented_identity() {
         monitor.failure(Duration::from_secs(3)).as_deref(),
         Some("subject=containerd;observation=exit-code;code=3")
     );
-    let report = read_report(&fixture.root.join("reports"));
+    let report = one_report(&monitor.recorded());
     let rows = members(&report, &[pid]);
     assert_eq!(rows[0]["binary"], "unavailable");
     assert_eq!(rows[0]["cgroup"], "unavailable");
@@ -493,7 +489,7 @@ fn epoch_inventory_measures_current_exec_without_a_stale_startup_identity() {
     wait_for("same-PID exec", || live_image_identity(pid) != before);
     let current = live_image_identity(pid);
     monitor.fence();
-    let report = read_report(&fixture.root.join("reports"));
+    let report = one_report(&monitor.recorded());
     let rows = members(&report, &[pid]);
     assert_eq!(rows[0]["binary"], current);
     assert_ne!(rows[0]["binary"], before);
@@ -516,7 +512,7 @@ fn epoch_inventory_rejects_exec_replacement_during_measurement() {
     let mut monitor =
         InventoryMonitorFixture::start(children.take(), &fixture.root, None, Some(replace));
     monitor.fence();
-    let report = read_report(&fixture.root.join("reports"));
+    let report = one_report(&monitor.recorded());
     let rows = members(&report, &[pid]);
     assert_eq!(rows[0]["binary"], "unavailable");
     assert_eq!(rows[0]["cgroup"], "unavailable");
@@ -569,6 +565,7 @@ fn epoch_inventory_export_timeout_never_delays_the_fence() {
         None,
     );
     let started = Instant::now();
+    let evidence = monitor.evidence();
     let worker = std::thread::spawn(move || monitor.fence());
     wait_for("actual export attempt", || {
         gate.entered.load(Ordering::SeqCst) == 1
@@ -590,20 +587,8 @@ fn epoch_inventory_export_timeout_never_delays_the_fence() {
         "the fence did not reap its owned child"
     );
     gate.release();
-    wait_for("late incomplete report", || {
-        std::fs::read_dir(fixture.root.join("reports"))
-            .unwrap()
-            .any(|entry| {
-                let Ok(entry) = entry else {
-                    return false;
-                };
-                std::fs::read(entry.path())
-                    .ok()
-                    .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
-                    .is_some()
-            })
-    });
-    let report = read_report(&fixture.root.join("reports"));
+    wait_for("late incomplete report", || !evidence.recorded().is_empty());
+    let report = one_report(&evidence.recorded());
     assert_eq!(
         report["complete"], false,
         "an export that exceeded its deadline claimed completeness"
@@ -637,7 +622,7 @@ fn epoch_inventory_startup_export_timeout_preserves_export_before_fence_order() 
         "partial-start member was fenced before the export attempt"
     );
     wait_for("bounded partial-start fence", || worker.is_finished());
-    worker.join().unwrap();
+    let evidence = worker.join().unwrap();
     assert!(
         started.elapsed() < Duration::from_secs(3),
         "startup export exceeded the existing two-second fence allowance"
@@ -648,19 +633,9 @@ fn epoch_inventory_startup_export_timeout_preserves_export_before_fence_order() 
     );
     gate.release();
     wait_for("late incomplete partial-start report", || {
-        std::fs::read_dir(fixture.root.join("reports"))
-            .unwrap()
-            .any(|entry| {
-                let Ok(entry) = entry else {
-                    return false;
-                };
-                std::fs::read(entry.path())
-                    .ok()
-                    .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
-                    .is_some()
-            })
+        !evidence.recorded().is_empty()
     });
-    let report = read_report(&fixture.root.join("reports"));
+    let report = one_report(&evidence.recorded());
     assert_eq!(report["trigger"], "epoch-creation-failure");
     assert_eq!(
         report["complete"], false,

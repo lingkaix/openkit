@@ -1,35 +1,8 @@
 //! Bounded allowlisted native observations, never raw upstream records or diagnostics.
 
 use crate::openshell_provider::ProviderRefusal;
-use crate::openshell_provider_refresh::{ProviderFacilities, strategy_name};
-use openshell_sdk::raw::proto::{Provider, ProviderCredentialRefreshStatus};
+use openshell_sdk::raw::proto::Provider;
 use serde_json::{Value, json};
-
-/// Records observation gaps without making the unavailable surface look complete.
-pub(crate) fn observation_summary(facilities: &ProviderFacilities) -> Value {
-    let status = facilities.refresh_status == Some(true);
-    let logs = facilities.stable_refresh_logs == Some(true);
-    json!({"refreshStatus":status,"refreshLogs":logs,"complete":status && logs})
-}
-
-/// Omits all identifiers, raw errors, credential keys and material from refresh evidence.
-pub(crate) fn normalize_refresh_status(
-    status: &ProviderCredentialRefreshStatus,
-) -> Result<Value, ProviderRefusal> {
-    let strategy = strategy_name(status.strategy)?;
-    if !matches!(
-        status.status.as_str(),
-        "configured" | "refreshed" | "error" | "rotation_requested"
-    ) {
-        return Err(ProviderRefusal::EvidenceUnproved);
-    }
-    let expires_at = timestamp_ms(status.expiration_time.as_ref())?;
-    let next_refresh = timestamp_ms(status.next_refresh_time.as_ref())?;
-    let last_refresh = timestamp_ms(status.last_refresh_time.as_ref())?;
-    Ok(json!({"strategy":strategy,"status":status.status,
-        "expiresAtMs":expires_at,"nextRefreshAtMs":next_refresh,
-        "lastRefreshAtMs":last_refresh,"hasError":!status.last_error.is_empty()}))
-}
 
 fn timestamp_ms(value: Option<&prost_types::Timestamp>) -> Result<i64, ProviderRefusal> {
     let Some(value) = value else {

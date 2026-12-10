@@ -1066,6 +1066,8 @@ impl NanoHostOpenShellClient {
     /// # Errors
     ///
     /// Returns an epoch-invalidating fault when the request fails or identity differs.
+    /// Provider behavior tests call this. The production session loop does not.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub async fn get_sandbox(&self, name: &str) -> Result<SandboxRef, EpochFault> {
         let sandbox = self
             .connected()?
@@ -1735,12 +1737,10 @@ where
     })
 }
 
-// #604 Slice 4 is dormant. These stock-SDK adapters have no production caller.
-// Core authority, exact effective-policy acceptance and canonical receipts must
-// be integrated before any dispatcher can reach them. Never log SDK payloads.
+// Static provider activation reaches import and create. Stock refresh configuration
+// has no production caller. Never log SDK payloads.
 
 /// Imports an already-projected non-secret profile through the pinned SDK only.
-#[allow(dead_code)]
 pub(crate) async fn dormant_provider_import(
     client: &OpenShellClient,
     deployment: &str,
@@ -1781,7 +1781,6 @@ pub(crate) async fn dormant_provider_import(
 }
 
 /// Supplies transient credential material directly to native instance creation.
-#[allow(dead_code)]
 pub(crate) async fn dormant_provider_create(
     client: &OpenShellClient,
     deployment: &str,
@@ -1821,78 +1820,6 @@ pub(crate) async fn dormant_provider_create(
         return Err(NativeUnproved);
     }
     crate::openshell_provider_evidence::normalize_provider(&observed)
-}
-
-/// Configures the stock Gateway refresher; it starts no NanoHost refresh engine.
-#[allow(dead_code)]
-pub(crate) async fn dormant_provider_configure_refresh(
-    client: &OpenShellClient,
-    deployment: &str,
-    request: openshell_sdk::raw::proto::ConfigureProviderRefreshRequest,
-) -> Result<serde_json::Value, crate::openshell_provider::ProviderRefusal> {
-    use crate::openshell_provider::ProviderRefusal::NativeUnproved;
-    let expected_provider = request.provider.clone();
-    let expected_key = request.credential_key.clone();
-    let expected_strategy = request.strategy;
-    if !crate::openshell_provider::identity_part(deployment)
-        || !expected_provider.starts_with(&format!("oki-{deployment}-"))
-        || expected_key.is_empty()
-    {
-        return Err(NativeUnproved);
-    }
-    let response = client
-        .raw_grpc()
-        .configure_provider_refresh(request)
-        .await
-        .map_err(|_| NativeUnproved)?
-        .into_inner();
-    let observed = response.status.ok_or(NativeUnproved)?;
-    if observed.provider != expected_provider
-        || observed.credential_key != expected_key
-        || observed.strategy != expected_strategy
-    {
-        return Err(NativeUnproved);
-    }
-    crate::openshell_provider_evidence::normalize_refresh_status(&observed)
-}
-
-/// Reads one caller-selected native status without polling or exposing native errors.
-#[allow(dead_code)]
-pub(crate) async fn dormant_provider_refresh_status(
-    client: &OpenShellClient,
-    deployment: &str,
-    request: openshell_sdk::raw::proto::GetProviderRefreshStatusRequest,
-) -> Result<Vec<serde_json::Value>, crate::openshell_provider::ProviderRefusal> {
-    use crate::openshell_provider::ProviderRefusal::NativeUnproved;
-    let expected_provider = request.provider.clone();
-    let expected_key = request.credential_key.clone();
-    if !crate::openshell_provider::identity_part(deployment)
-        || !expected_provider.starts_with(&format!("oki-{deployment}-"))
-        || expected_key.is_empty()
-    {
-        return Err(NativeUnproved);
-    }
-    let response = client
-        .raw_grpc()
-        .get_provider_refresh_status(request)
-        .await
-        .map_err(|_| NativeUnproved)?
-        .into_inner();
-    if expected_provider.is_empty()
-        || expected_key.is_empty()
-        || response.credentials.len() != 1
-        || response
-            .credentials
-            .iter()
-            .any(|s| s.provider != expected_provider || s.credential_key != expected_key)
-    {
-        return Err(NativeUnproved);
-    }
-    response
-        .credentials
-        .iter()
-        .map(crate::openshell_provider_evidence::normalize_refresh_status)
-        .collect()
 }
 
 /// Distinguishes a closed provider request from uncertain Create delivery.

@@ -275,6 +275,6 @@ async fn idle_harness_poll_during_app_shutdown_preserves_nanohost_epoch() {
         failure = &mut host => panic!("NanoHost ended during App replacement: {}", failure.unwrap_err()),
         _successor = replacement => {}
     }
-    assert_eq!(std::fs::read_dir(reports).unwrap().count(), 0);
+    assert_eq!(reports.recorded().len(), 0);
     response_abort.abort();
 }
