@@ -230,6 +230,8 @@ export async function createNativeTaskAdmissionFixture(
         started: false,
       };
       void turn.launched.promise.catch(() => undefined);
+      // A refused materialization rejects this gate after the caller has moved on.
+      void turn.observed.promise.catch(() => undefined);
       executions.set(turnId, turn);
     }
     return turn;
