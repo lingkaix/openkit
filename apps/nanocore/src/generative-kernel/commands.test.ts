@@ -22,9 +22,9 @@ import type { KernelCommandContext } from './commands.js';
 import {
   batchRecords,
   createLightApp,
-  createRecord,
   getLightApp,
   getRecord,
+  lightAppsPort,
   listLightAppSnapshots,
   listLightApps,
   listRecords,
@@ -33,6 +33,8 @@ import {
 } from './commands.js';
 import { KernelCommandError } from './errors.js';
 import { allocateAppId } from './uuid.js';
+
+const { createRecord } = lightAppsPort;
 
 const commitBoundary = vi.hoisted(() => ({
   gate: new SharedArrayBuffer(4 * Int32Array.BYTES_PER_ELEMENT),
