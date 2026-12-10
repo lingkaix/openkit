@@ -587,7 +587,6 @@
     "src/runtime/worker-control-records.test.ts": 76400,
     "src/runtime/worker-credential-guard.test.ts": 6,
     "src/runtime/worker-environment-runtime-effects.test.ts": 2532,
-    "src/runtime/worker-final-handoff-ownership.test.ts": 2303,
     "src/runtime/worker-first-release-faults.test.ts": 676493,
     "src/runtime/worker-governance-backend.test.ts": 54860,
     "src/runtime/worker-governance-nanohost-submission.test.ts": 90,

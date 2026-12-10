@@ -329,7 +329,6 @@ const STORAGE_TEST_GRANDFATHERED_PATHS = new Set([
   'apps/nanocore/src/runtime/worker-control-rebuild.test.ts',
   'apps/nanocore/src/runtime/worker-control-records.test.ts',
   'apps/nanocore/src/runtime/worker-environment-runtime-effects.test.ts',
-  'apps/nanocore/src/runtime/worker-final-handoff-ownership.test.ts',
   'apps/nanocore/src/runtime/worker-first-release-faults.test.ts',
   'apps/nanocore/src/runtime/worker-governance-backend.test.ts',
   'apps/nanocore/src/runtime/worker-governance-turn-executor.test.ts',
