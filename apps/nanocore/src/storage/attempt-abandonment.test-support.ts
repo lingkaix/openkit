@@ -221,6 +221,18 @@ export async function createAttemptAbandonmentStorage(dataRoot: string) {
         .run(ref.execution.executionId, ref.stepId).changes;
       return { beforeCount, deletedCount };
     },
+    /** Removes the accepted final's companion event for the at-rest-loss regression. */
+    removeNativeTerminalEvent(turnId: string): number {
+      return mutateAdmittedTestNanoHost(
+        coreDb,
+        (sqlite) =>
+          sqlite
+            .prepare(
+              "DELETE FROM worker_control_records WHERE turn_id=? AND operation='event_append'"
+            )
+            .run(turnId).changes
+      );
+    },
     /** Damages only the retained cleanup generation, after a genuine acknowledged cleanup. */
     mismatchCleanupGeneration(attemptId: string) {
       mutateAdmittedTestNanoHost(coreDb, (sqlite) => {

@@ -51,7 +51,6 @@ import {
 } from './storage/nanohost-recovery-native.js';
 import { readRetainedNanoHostSubmission } from './storage/nanohost-submitted-lease.js';
 import {
-  mutateAdmittedTestNanoHost,
   openAdmittedTestNanoHost,
   reopenAdmittedTestNanoHost,
 } from './test-support/admitted-nanohost.js';
@@ -667,15 +666,7 @@ async function attemptAbandonmentFixture(options: FixtureOptions = {}) {
       return requireSchedulerExecutionAttempt(coreDb, attempt.attemptId);
     },
     removeNativeTerminalEvent() {
-      return mutateAdmittedTestNanoHost(
-        coreDb,
-        (sqlite) =>
-          sqlite
-            .prepare(
-              "DELETE FROM worker_control_records WHERE turn_id=? AND operation='event_append'"
-            )
-            .run(turnId).changes
-      );
+      return storage.removeNativeTerminalEvent(turnId);
     },
     closeRecovery() {
       const owner = nanoHostStorage.value.owner;
