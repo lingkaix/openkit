@@ -588,8 +588,8 @@
         {
           "name": "cross-thread-pre-naming-recorded",
           "path": "apps/nanocore/src/runtime/turn-executor-factory.test.ts",
-          "lineStart": 14482,
-          "lineEnd": 14482
+          "lineStart": 14458,
+          "lineEnd": 14458
         },
         {
           "path": "apps/nanocore/src/runtime/worker-backend-sessions.test.ts",
