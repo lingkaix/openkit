@@ -553,12 +553,6 @@
           "lineStart": 146,
           "lineEnd": 146,
           "name": "owns the accepted execution attempt lifecycle while the Main Core handle is read only"
-        },
-        {
-          "path": "apps/nanocore/src/runtime/worker-first-release-faults.test.ts",
-          "lineStart": 7304,
-          "lineEnd": 7304,
-          "name": "closure 5: C4b retains the exact attempt fence and holds through repeated Boot and newer successor connections"
         }
       ]
     },
@@ -592,12 +586,6 @@
       ],
       "tests": [
         {
-          "name": "M6 covered restart before O18",
-          "path": "apps/nanocore/src/storage/s5-m5-recovery-witnesses.test.ts",
-          "lineStart": 191,
-          "lineEnd": 191
-        },
-        {
           "name": "revocation closes the binding and fences an unproved removal",
           "path": "apps/nanocore/src/runtime/credential-carrier.acceptance.test.ts",
           "lineStart": 1288,
@@ -614,24 +602,6 @@
           "lineStart": 373,
           "lineEnd": 373,
           "name": "persists v1 package-scoped identity before materialization and accepts exact replay"
-        },
-        {
-          "path": "apps/nanocore/src/runtime/worker-no-allocation-recovery.test.ts",
-          "lineStart": 1318,
-          "lineEnd": 1318,
-          "name": "retires a cold unused materializing anchor locally, cancels its original obligations, clears the checkpoint, and stays idempotent on second Boot"
-        },
-        {
-          "path": "apps/nanocore/src/runtime/worker-no-allocation-recovery.test.ts",
-          "lineStart": 1857,
-          "lineEnd": 1857,
-          "name": "collects a cold conversation checkpoint only with its exact original admission Audit"
-        },
-        {
-          "path": "apps/nanocore/src/runtime/worker-first-release-faults.test.ts",
-          "lineStart": 6809,
-          "lineEnd": 6809,
-          "name": "W2b: after bridge.open advances O17.operationId past Q, Core restart stays on post-Create Delete teardown instead of C1b local release"
         }
       ],
       "additionalSpecs": [
@@ -930,12 +900,6 @@
           "lineStart": 1787,
           "lineEnd": 1787,
           "name": "recovers a pending purge stopped before Host take via one correlated storage.inspect, zero destructive sends, and retained->idle settlement"
-        },
-        {
-          "path": "apps/nanocore/src/runtime/worker-first-release-faults.test.ts",
-          "lineStart": 7446,
-          "lineEnd": 7446,
-          "name": "W10: restarting Core before and after every settlement and closeout commit records one consumption, closes O17, and leaves a G+1 reservation untouched"
         }
       ]
     },
@@ -1814,12 +1778,6 @@
           "name": "S5-EPOCH-G1 applies the real restart twice"
         },
         {
-          "path": "apps/nanocore/src/runtime/scheduler-restart-recovery.test.ts",
-          "lineStart": 6315,
-          "lineEnd": 6315,
-          "name": "cross-Epoch after exact fence before cover (FIXR1-1)"
-        },
-        {
           "path": "apps/nanocore/src/storage/nanohost-epoch-invalidation.test.ts",
           "lineStart": 246,
           "lineEnd": 246,
@@ -1862,12 +1820,6 @@
         }
       ],
       "tests": [
-        {
-          "path": "apps/nanocore/src/runtime/worker-first-release-faults.test.ts",
-          "lineStart": 5041,
-          "lineEnd": 5041,
-          "name": "S4P W7 — exercises S3 production Create receipt routes across drop orders, changed immutable input, generation checks, GC interruption, consumption before ACK and Option A repeated-Boot hold"
-        },
         {
           "name": "admission_survives_restart_without_reexecution_or_retaining_input",
           "path": "apps/nanohost/src/receipt_store.rs",
@@ -1959,12 +1911,6 @@
       ],
       "tests": [
         {
-          "path": "apps/nanocore/src/runtime/scheduler-restart-recovery.test.ts",
-          "lineStart": 6316,
-          "lineEnd": 6316,
-          "name": "second successor after exact fence before cover (S5-CLOSE-ACK)"
-        },
-        {
           "path": "apps/nanocore/src/storage/nanohost-epoch-invalidation.test.ts",
           "lineStart": 298,
           "lineEnd": 298,
@@ -1995,22 +1941,10 @@
       ],
       "tests": [
         {
-          "name": "M6 R2 native coverage",
-          "path": "apps/nanocore/src/storage/s5-m5-recovery-witnesses.test.ts",
-          "lineStart": 283,
-          "lineEnd": 283
-        },
-        {
-          "name": "M6 selected Volume P4 ordinary release",
-          "path": "apps/nanocore/src/storage/s5-m5-recovery-witnesses.test.ts",
-          "lineStart": 291,
-          "lineEnd": 291
-        },
-        {
-          "name": "M6 selected Volume G+1 ordinary release",
-          "path": "apps/nanocore/src/storage/s5-m5-recovery-witnesses.test.ts",
-          "lineStart": 292,
-          "lineEnd": 292
+          "path": "apps/nanocore/src/storage/vault-native.test.ts",
+          "lineStart": 802,
+          "lineEnd": 802,
+          "name": "W-F7 ends direct exposures only on exact stored sink proofs across all §6.3 classes"
         }
       ]
     },
@@ -2035,20 +1969,7 @@
           "lineEnd": 313
         }
       ],
-      "tests": [
-        {
-          "name": "lost Core before M4",
-          "path": "apps/nanocore/src/storage/s5-m5-recovery-witnesses.test.ts",
-          "lineStart": 281,
-          "lineEnd": 281
-        },
-        {
-          "name": "cleans the qualified same-Epoch result on the exact retained legacy lineage",
-          "path": "apps/nanocore/src/runtime/scheduler-restart-recovery.test.ts",
-          "lineStart": 6316,
-          "lineEnd": 6316
-        }
-      ]
+      "tests": []
     },
     {
       "id": "worker_collection_loss",
@@ -2073,16 +1994,10 @@
       ],
       "tests": [
         {
-          "name": "M6 cover ordinary release without collected output",
           "path": "apps/nanocore/src/storage/s5-m5-recovery-witnesses.test.ts",
-          "lineStart": 286,
-          "lineEnd": 286
-        },
-        {
-          "name": "M6 cover with unknown original collection",
-          "path": "apps/nanocore/src/storage/s5-m5-recovery-witnesses.test.ts",
-          "lineStart": 290,
-          "lineEnd": 290
+          "lineStart": 226,
+          "lineEnd": 226,
+          "name": "admits the next FIFO Turn after acknowledged ordinary release of an accepted final at N=1 [S5-ORDINARY-RELEASE / S5-FIFO-WAKE]"
         }
       ]
     },
@@ -2109,10 +2024,10 @@
       ],
       "tests": [
         {
-          "name": "M6 cover ordinary release without collected output",
           "path": "apps/nanocore/src/storage/s5-m5-recovery-witnesses.test.ts",
-          "lineStart": 193,
-          "lineEnd": 193
+          "lineStart": 226,
+          "lineEnd": 226,
+          "name": "admits the next FIFO Turn after acknowledged ordinary release of an accepted final at N=1 [S5-ORDINARY-RELEASE / S5-FIFO-WAKE]"
         }
       ]
     }
@@ -2464,6 +2379,6 @@
     "duplicates": 10,
     "stale": 4,
     "orphans": 0,
-    "conceptsWithoutTest": 0
+    "conceptsWithoutTest": 1
   }
 }

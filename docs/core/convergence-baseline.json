@@ -14,8 +14,8 @@
       "counts": {
         "filesWithoutModule": 146,
         "filesInTwoModules": 23,
-        "forbiddenEdges": 1366,
-        "nonPublicCrossModuleImports": 2089
+        "forbiddenEdges": 1365,
+        "nonPublicCrossModuleImports": 2074
       }
     },
     "truth-index": {
@@ -24,13 +24,13 @@
         "duplicates": 10,
         "stale": 4,
         "orphans": 0,
-        "conceptsWithoutTest": 0
+        "conceptsWithoutTest": 1
       }
     },
     "test-governance": {
       "checkerCommit": "4e3103c6d0fe775489fd91aa554e72e4a182fbe4",
       "counts": {
-        "nanoCoreRawSqlWrites": 1171
+        "nanoCoreRawSqlWrites": 1019
       }
     }
   }

@@ -42,6 +42,7 @@ At boot an open attempt in an admitted Workspace closes `not_accepted` only when
 - `scheduler-attempt-maintenance-service.ts`: stages `scheduler` and `native` only.
 - `scripts/check-structure.mjs` registry entry `sandbox-closeout-decider` and its detector removed; `docs/toolchain.md` registry row removed; `scripts/structure-baseline.json` keys removed.
 - `apps/nanocore/README.md` restart paragraphs; `apps/nanocore/src/runtime/README.md` restart, maintenance and adoption paragraphs.
+- `docs/core/convergence-inventory.json`: test citations of the deleted restart-continuation witnesses removed; `worker_retirement_coverage`, `worker_collection_loss` and `worker_collection_loss_observation` keep only read-side or negative witnesses (cover write and replay, and the positive loss record and its report, wait for Phase R); `nanohost_original_stop_proof` has no test until Phase R rebuilds the original Stop correlation proof; `docs/core/convergence-baseline.json` `truth-index.conceptsWithoutTest` 0 -> 1, `module-deps` and `test-governance` counts lowered.
 
 ## Reasoning
 
