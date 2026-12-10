@@ -250,3 +250,87 @@ test('a listed bridge file must exist', (t) => {
   assert.equal(result.status, 1);
   assert.match(result.stderr, /bridge file apps\/nanocore\/src\/gone\.ts does not exist/);
 });
+
+test('a package import of an app file is a hard error even inside one owner', (t) => {
+  const map = baseMap();
+  map.modules[2].pathGlobs.push('apps/nanocore/src/pkgapp/**');
+  const tree = fixture(t, {
+    map,
+    files: {
+      'apps/nanocore/src/pkgapp/helper.ts': 'export const helper = 1;\n',
+      'packages/pkg/src/bad.ts':
+        "export { helper } from '../../../apps/nanocore/src/pkgapp/helper.js';\n",
+    },
+  });
+  const result = tree.run('--seed');
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /package packages\/pkg\/src\/bad\.ts imports app file/);
+});
+
+test('an empty import or export list still loads its module', (t) => {
+  const tree = fixture(t, {
+    files: {
+      'apps/nanocore/src/low/a.ts': "import {} from './b.js';\nexport const a = 1;\n",
+      'apps/nanocore/src/low/b.ts': "export {} from './a.js';\nexport const b = 1;\n",
+      'apps/nanocore/src/low/up.ts': "import {} from '../high/port.js';\nexport const up = 1;\n",
+    },
+  });
+  const keys = tree.keys();
+  assert.deepEqual(keys.cycleEdges, {
+    'apps/nanocore/src/low/a.ts|apps/nanocore/src/low/b.ts': 1,
+    'apps/nanocore/src/low/b.ts|apps/nanocore/src/low/a.ts': 1,
+  });
+  assert.deepEqual(keys.wrongDirection, {
+    'apps/nanocore/src/low/up.ts|apps/nanocore/src/high/port.ts': 1,
+  });
+  assert.deepEqual(keys.privateImports, {
+    'apps/nanocore/src/low/up.ts|apps/nanocore/src/high/port.ts|*': 1,
+  });
+});
+
+test('require resolves extensionless files and the require export condition', (t) => {
+  const map = baseMap();
+  map.allowedDependencies[1].targets = ['packages/pkg/src/entry.ts'];
+  const tree = fixture(t, {
+    map,
+    files: {
+      'packages/pkg/package.json': JSON.stringify({
+        name: '@openkit/pkg',
+        exports: { './cond': { require: './src/other.cjs', import: './src/entry.ts' } },
+      }),
+      'packages/pkg/src/other.cjs': 'module.exports = 17;\n',
+      'apps/nanocore/src/high/data.json': '{"marker":17}\n',
+      'apps/nanocore/src/high/esm.ts': "export { pkgEntry } from '@openkit/pkg/cond';\n",
+      'apps/nanocore/src/high/cjs.ts':
+        "import { createRequire } from 'node:module';\nconst require = createRequire(import.meta.url);\nexport const value = require('@openkit/pkg/cond');\n",
+      'apps/nanocore/src/low/data-user.ts':
+        "export const marker = require('../high/data').marker;\n",
+    },
+  });
+  const keys = tree.keys();
+  assert.deepEqual(keys.wrongDirection, {
+    'apps/nanocore/src/high/cjs.ts|packages/pkg/src/other.cjs': 1,
+    'apps/nanocore/src/low/data-user.ts|apps/nanocore/src/high/data.json': 1,
+  });
+});
+
+test('a dot-prefixed path inside the perimeter needs an owner', (t) => {
+  const tree = fixture(t, { files: { 'apps/nanocore/src/.well-known/probe.json': '{}\n' } });
+  const result = tree.run('--seed');
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /unowned path apps\/nanocore\/src\/\.well-known\/probe\.json/);
+});
+
+test('every owner names a port, and a default export does not satisfy a named port export', (t) => {
+  const map = baseMap();
+  map.modules[1].ports = [];
+  assert.match(fixture(t, { map }).run('--seed').stderr, /module High must name at least one port/);
+
+  const renamed = fixture(t, {
+    files: {
+      'apps/nanocore/src/low/port.ts':
+        'const impl = 1;\nexport const lowInternal = 2;\nexport default function lowPort() { return impl; }\n',
+    },
+  });
+  assert.match(renamed.run('--seed').stderr, /port P01 names missing exports lowPort/);
+});

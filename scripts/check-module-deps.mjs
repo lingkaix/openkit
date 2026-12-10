@@ -155,7 +155,7 @@ export function analyzeModuleDeps(root, mapPath) {
     if (!GRAPH.test(importer)) continue;
     const from = owners.get(importer);
     for (const binding of importBindings(join(root, importer), importer)) {
-      const resolved = resolveSpecifier(importer, binding.specifier, owners, packages);
+      const resolved = resolveSpecifier(importer, binding, owners, packages);
       if (!resolved || resolved.path === importer) continue;
       const target = resolved.path;
       if (binding.kind === 'value') {
@@ -163,12 +163,12 @@ export function analyzeModuleDeps(root, mapPath) {
         next.add(target);
         graph.set(importer, next);
       }
-      const to = owners.get(target);
-      if (from === to) continue;
       if (importer.startsWith('packages/') && target.startsWith('apps/')) {
         errors.push(`package ${importer} imports app file ${target}`);
         continue;
       }
+      const to = owners.get(target);
+      if (from === to) continue;
       const exported = ports.get(target);
       const isPublic =
         resolved.viaPackageExport ||
@@ -232,8 +232,8 @@ function validateMap(map) {
     if (!Array.isArray(module.pathGlobs) || !module.pathGlobs.every(isRepoPath)) {
       errors.push(`module ${module.id} pathGlobs must be repository paths or globs`);
     }
-    if (!Array.isArray(module.ports)) {
-      errors.push(`module ${module.id} ports must be an array`);
+    if (!Array.isArray(module.ports) || module.ports.length === 0) {
+      errors.push(`module ${module.id} must name at least one port`);
       continue;
     }
     for (const port of module.ports) {
@@ -306,8 +306,8 @@ function importBindings(absolute, rel) {
   const text = readFileSync(absolute, 'utf8');
   const source = ts.createSourceFile(rel, text, ts.ScriptTarget.Latest, false);
   const out = [];
-  const add = (specifier, symbol, typeOnly) =>
-    out.push({ specifier, symbol, kind: typeOnly ? 'type' : 'value' });
+  const add = (specifier, symbol, typeOnly, form = 'import') =>
+    out.push({ specifier, symbol, kind: typeOnly ? 'type' : 'value', form });
   for (const statement of source.statements) {
     if (ts.isImportDeclaration(statement) && ts.isStringLiteral(statement.moduleSpecifier)) {
       const specifier = statement.moduleSpecifier.text;
@@ -319,7 +319,9 @@ function importBindings(absolute, rel) {
       if (clause.name) add(specifier, 'default', clause.isTypeOnly);
       const bindings = clause.namedBindings;
       if (bindings && ts.isNamespaceImport(bindings)) add(specifier, '*', clause.isTypeOnly);
-      else if (bindings) {
+      else if (bindings && bindings.elements.length === 0 && !clause.name) {
+        add(specifier, '*', clause.isTypeOnly);
+      } else if (bindings) {
         for (const element of bindings.elements) {
           add(
             specifier,
@@ -335,7 +337,7 @@ function importBindings(absolute, rel) {
     ) {
       const specifier = statement.moduleSpecifier.text;
       const clause = statement.exportClause;
-      if (clause && ts.isNamedExports(clause)) {
+      if (clause && ts.isNamedExports(clause) && clause.elements.length > 0) {
         for (const element of clause.elements) {
           add(
             specifier,
@@ -349,7 +351,7 @@ function importBindings(absolute, rel) {
       ts.isExternalModuleReference(statement.moduleReference) &&
       ts.isStringLiteral(statement.moduleReference.expression)
     ) {
-      add(statement.moduleReference.expression.text, '*', statement.isTypeOnly);
+      add(statement.moduleReference.expression.text, '*', statement.isTypeOnly, 'require');
     }
   }
   const visit = (node) => {
@@ -360,7 +362,8 @@ function importBindings(absolute, rel) {
       node.arguments[0] &&
       ts.isStringLiteralLike(node.arguments[0])
     ) {
-      add(node.arguments[0].text, '*', false);
+      const form = node.expression.kind === ts.SyntaxKind.ImportKeyword ? 'import' : 'require';
+      add(node.arguments[0].text, '*', false, form);
     } else if (
       ts.isImportTypeNode(node) &&
       ts.isLiteralTypeNode(node.argument) &&
@@ -404,8 +407,11 @@ function missingExports(absolute, names) {
     ) {
       for (const element of statement.exportClause.elements) exported.add(element.name.text);
     }
+    if (ts.isExportAssignment(statement)) exported.add('default');
     if (!isExported) continue;
-    if (ts.isVariableStatement(statement)) {
+    if (modifiers.some((modifier) => modifier.kind === ts.SyntaxKind.DefaultKeyword)) {
+      exported.add('default');
+    } else if (ts.isVariableStatement(statement)) {
       for (const declaration of statement.declarationList.declarations) {
         if (ts.isIdentifier(declaration.name)) exported.add(declaration.name.text);
       }
@@ -435,7 +441,7 @@ function readPackages(root) {
   return packages;
 }
 
-function resolveSpecifier(importer, specifier, owners, packages) {
+function resolveSpecifier(importer, { specifier, kind, form }, owners, packages) {
   let candidate = null;
   let viaPackageExport = false;
   if (specifier.startsWith('.')) {
@@ -446,7 +452,9 @@ function resolveSpecifier(importer, specifier, owners, packages) {
     const pkg = packages.get(name);
     if (!pkg) return null;
     const subpath = `.${specifier.slice(name.length)}`;
-    const target = exportTarget(pkg.exports, subpath);
+    const conditions = new Set([form, 'node', 'default']);
+    if (kind === 'type') conditions.add('types');
+    const target = exportTarget(pkg.exports, subpath, conditions);
     if (target) {
       candidate = `${pkg.home}/${target.replace(/^\.\//, '').replace(/^dist\//, 'src/')}`;
       viaPackageExport = true;
@@ -462,20 +470,34 @@ function resolveSpecifier(importer, specifier, owners, packages) {
     candidate.replace(/\.d\.ts$/, '.ts'),
     `${candidate}.ts`,
     `${candidate}.tsx`,
+    `${candidate}.js`,
+    `${candidate}.mjs`,
+    `${candidate}.cjs`,
+    `${candidate}.json`,
     `${candidate}/index.ts`,
+    `${candidate}/index.tsx`,
+    `${candidate}/index.js`,
   ];
   const path = options.find((option) => owners.has(option));
   return path ? { path, viaPackageExport } : null;
 }
 
-function exportTarget(exports, subpath) {
+/** Node order: the first key of a conditions object that the import form activates wins. */
+function exportTarget(exports, subpath, conditions) {
   if (exports === null || exports === undefined) return null;
   if (typeof exports === 'string') return subpath === '.' ? exports : null;
   const pick = (value) => {
     if (typeof value === 'string') return value;
+    if (Array.isArray(value)) {
+      for (const item of value) {
+        const found = pick(item);
+        if (found) return found;
+      }
+    }
     if (isPlainObject(value)) {
-      for (const key of ['import', 'default', 'types', 'require']) {
-        const found = pick(value[key]);
+      for (const [key, next] of Object.entries(value)) {
+        if (!conditions.has(key)) continue;
+        const found = pick(next);
         if (found) return found;
       }
     }
@@ -630,7 +652,7 @@ function walk(root, rel, out) {
     return;
   }
   for (const entry of readdirSync(absolute, { withFileTypes: true })) {
-    if (entry.name.startsWith('.') || SKIP_DIRS.has(entry.name)) continue;
+    if (entry.name === '.git' || SKIP_DIRS.has(entry.name)) continue;
     const child = `${rel}/${entry.name}`;
     if (entry.isDirectory()) walk(root, child, out);
     else if (entry.isFile()) out.push(child);
