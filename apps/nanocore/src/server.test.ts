@@ -125,7 +125,6 @@ import {
   canonicalMcpToolSchemas,
   mcpToolSchemaContentDigest,
 } from './runtime/mcp-tool-schema-snapshots.js';
-import { NANO_HOST_HEARTBEAT_BUDGET_MS } from './runtime/nanohost-attempt-clocks.js';
 import { nanoHostSandboxId } from './runtime/nanohost-effect-identity.js';
 import { getNanoHostRuntimeTarget } from './runtime/nanohost-runtime-target.js';
 import { createNanoHostSessionDispatch } from './runtime/nanohost-session-dispatch.js';
@@ -232,10 +231,7 @@ import {
   ensureLocalUser,
   FIXTURE_LOCAL_USER_ID as LOCAL_USER_ID,
 } from './test-support/local-user.js';
-import {
-  seedTestNanoHostHeartbeat,
-  submitTestNanoHostWorkerLease,
-} from './test-support/nanohost-worker-lease.js';
+import { submitTestNanoHostWorkerLease } from './test-support/nanohost-worker-lease.js';
 import { recordTestNativeRuntimeTarget } from './test-support/native-environment.js';
 import { notebookImportFixture } from './test-support/notebook-import.js';
 import { operationRequest } from './test-support/operation-request.js';
@@ -365,7 +361,7 @@ async function recordWorkerRetryLease(
   input: {
     readonly effectsUnknown?: boolean;
     readonly agentSessionId: string;
-    readonly recoveryState: 'awaiting-reconnect' | 'needs-evidence' | null;
+    readonly recoveryState: 'needs-evidence' | null;
     readonly releaseReason: string | null;
     readonly status: 'active' | 'released' | 'failed';
     readonly threadId: string;
@@ -428,9 +424,7 @@ async function recordWorkerRetryLease(
         expectedSession: session,
         expectedRecovery: proof,
         observedAt,
-        ...(kind === 'awaiting-reconnect'
-          ? { kind: 'arm-reconnect', classifiedAt: observedAt }
-          : { kind }),
+        kind,
       });
       if (result.state !== 'ready')
         throw new Error(`Retry fixture classification: ${result.reason}`);
@@ -449,15 +443,6 @@ async function recordWorkerRetryLease(
         },
         { attemptId }
       );
-      if (input.recoveryState === 'awaiting-reconnect') {
-        seedTestNanoHostHeartbeat(coreDb, {
-          attemptId,
-          heartbeatTimeoutMs: NANO_HOST_HEARTBEAT_BUDGET_MS,
-          workerSequence: 1,
-          workerProcessKeyHash: createHash('sha256').update(attemptId).digest('base64url'),
-        });
-        await classify(input.recoveryState);
-      }
     } else {
       recordTestExecutionAttempt(coreDb, {
         entry,
@@ -4128,19 +4113,19 @@ describe('nanocore server', () => {
     expect(JSON.stringify(body)).not.toContain('as_00000000-0000-7962-9dd6-b72d28337653');
   });
 
-  it('rejects interrupted-worker retry while exact reconnect remains pending', async () => {
-    const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-worker-reconnect-pending-route-'));
+  it('rejects interrupted-worker retry while a restart-held attempt remains closing', async () => {
+    const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-worker-restart-held-retry-route-'));
     const coreDb = openCoreDb(dataRoot);
     applyMigrations(coreDb);
     const store = await createDemoStore({ dataRoot });
     const thread = await store.createThread(
       'ws_00000000-0000-7000-8000-000000000001',
-      'Reconnect pending retry route'
+      'Restart-held retry route'
     );
     const turn = await store.createTurn(
       'ws_00000000-0000-7000-8000-000000000001',
       thread.id,
-      'Reconnect original worker',
+      'Restart-held original worker',
       {
         kind: 'user',
         id: 'usr_00000000-0000-7000-8000-000000000001',
@@ -4161,8 +4146,8 @@ describe('nanocore server', () => {
     const workspaceDb = openTestWorkspaceDb(coreDb, 'ws_00000000-0000-7000-8000-000000000001');
     try {
       await upsertWorkerCheckpoint(workspaceDb, {
-        contextDigest: 'sha256:reconnect-pending',
-        diagnosticsSummary: 'Original worker may reconnect.',
+        contextDigest: 'sha256:restart-held',
+        diagnosticsSummary: 'Original worker is restart-held.',
         iteration: 1,
         stage: 'running_worker',
         threadId: thread.id,
@@ -4177,12 +4162,18 @@ describe('nanocore server', () => {
     }
     await recordWorkerRetryLease(coreDb, {
       agentSessionId,
-      recoveryState: 'awaiting-reconnect',
+      recoveryState: null,
       releaseReason: null,
       status: 'active',
       threadId: thread.id,
       turnId: turn.id,
     });
+    expect(
+      markSchedulerExecutionAttemptClosing(coreDb, {
+        attemptId: testEntityId('attempt', `lease_${turn.id}`),
+        cause: 'restart-interrupted',
+      })
+    ).toMatchObject({ phase: 'closing', terminalCause: 'restart-interrupted' });
     const turnBefore = store.getTurnById(turn.id);
     const sessionBefore = store.getAgentSession(agentSessionId);
     const leaseBefore = requireSchedulerExecutionAttempt(
@@ -4217,13 +4208,13 @@ describe('nanocore server', () => {
         {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
-          body: JSON.stringify({ requestId: 'req_reconnect_pending_retry' }),
+          body: JSON.stringify({ requestId: 'req_restart_held_retry' }),
         }
       )
     );
 
     expect(retry.status).toBe(409);
-    await expect(retry.json()).resolves.toMatchObject({ code: 'worker_reconnect_pending' });
+    await expect(retry.json()).resolves.toMatchObject({ code: 'worker_recovery_stale' });
     expect(store.getTurnById(turn.id)).toEqual(turnBefore);
     expect(store.getAgentSession(agentSessionId)).toEqual(sessionBefore);
     expect(

@@ -1564,7 +1564,7 @@ it('reads the exact pending private Login consumer on the admitted Native grant'
 });
 
 it('resolves App and Gateway bindings from the retained Core grant and the admitted Native proof', async () => {
-  const { core, f, input, now, root, retained } = await admitOriginal();
+  const { core, f, input, now, root } = await admitOriginal();
   expect(
     resolveAdmittedNanoHostWorkerBinding(core, f.owner.sqlite, input, acceptedAt)
   ).toMatchObject({ status: 'accepted', attempt: { attemptId } });
@@ -1610,30 +1610,7 @@ it('resolves App and Gateway bindings from the retained Core grant and the admit
   await expect(
     heartbeat({ ...first, payload: { acceptedAt, request: running } })
   ).resolves.toMatchObject({ duplicate: false, nextExpectedSequence: 2 });
-  const arm = f.read();
-  expect(arm.proof.lastWorkerSequence).toBe(1);
-  await f.mutate({
-    kind: 'arm-reconnect',
-    lease: retained!.lease,
-    expectedSession: arm.session,
-    expectedRecovery: arm.proof,
-    classifiedAt,
-    observedAt: classifiedAt,
-  });
-  await expect(record(sequence)).rejects.toMatchObject({
-    code: 'worker_control_reconnect_required',
-    status: 503,
-  });
-  await expect(
-    heartbeat({
-      ...first,
-      payload: {
-        acceptedAt: classifiedAt,
-        reconnectProcessKeyHash: processKeyHash,
-        request: { ...running, sequence: 2 },
-      },
-    })
-  ).resolves.toMatchObject({ duplicate: false, nextExpectedSequence: 3 });
+  expect(f.read().proof.lastWorkerSequence).toBe(1);
   await expect(record(sequence)).resolves.toEqual({
     kind: 'sequence',
     duplicate: false,
