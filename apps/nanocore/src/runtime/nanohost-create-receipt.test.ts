@@ -13,6 +13,15 @@ import {
 } from '../auth/nanohost-transport-session.js';
 import { openNanoHostTestOwner } from '../test-support/nanohost-owner.js';
 import {
+  allocateSandboxInTransaction,
+  settleAllocatedSandboxInTransaction,
+} from '../storage/sandbox-allocation-native.js';
+import { testEntityId } from '../test-support/entity-ids.js';
+import {
+  setTestNanoHostSandboxSlots,
+  testVolumeAllocation,
+} from '../test-support/sandbox-volume-fixture.js';
+import {
   createStockNanoHostPeer,
   TEST_CREATE_RECEIPT_STORE_ID,
 } from '../test-support/stock-nanohost-peer.js';
@@ -28,6 +37,11 @@ import {
   registerNanoHostSessionEffectRoutes,
   registerNanoHostSessionSemanticRoutes,
 } from './nanohost-session-dispatch.js';
+import {
+  activateWorkerStorageAttachment,
+  createWorkerStorageBinding,
+  reserveWorkerStorageAttachment,
+} from './worker-storage-binding-records.js';
 
 const epoch = 'hepoch_019af584-0000-7abc-8123-456789abcdef';
 const digestHex = 'a'.repeat(64);
@@ -66,6 +80,7 @@ async function createReceiptTransport() {
     nativeStorage,
   });
   let generation = 0;
+  let closedGeneration = 0;
   let physical: object | undefined;
   let client: ClientHttp2Session | undefined;
   const listener = getRequestListener(app.fetch);
@@ -86,6 +101,7 @@ async function createReceiptTransport() {
             authoritativeGeneration: closed.authoritativeGeneration,
             observedAt: new Date().toISOString(),
           });
+          closedGeneration = closed.closedGeneration;
         },
       });
     }
@@ -121,7 +137,10 @@ async function createReceiptTransport() {
     generation: () => generation,
     post,
   });
-  const reconnect = async (storeId = TEST_CREATE_RECEIPT_STORE_ID) => {
+  const reconnect = async (
+    storeId = TEST_CREATE_RECEIPT_STORE_ID,
+    inventory?: { liveSandboxes: string[]; liveMounts: string[] }
+  ) => {
     if (physical) await authority.closePhysicalConnection(physical);
     client?.destroy();
     const allocated = await nanoHost.transition({
@@ -132,10 +151,10 @@ async function createReceiptTransport() {
     if (!allocated) throw new Error('Native test generation is unavailable.');
     generation = allocated.connectionGeneration;
     client = connect(`http://127.0.0.1:${address.port}`);
-    return post(
-      '/api/nanohost/transport/session/readiness',
-      testNanoHostReadiness(epoch, generation, storeId)
-    );
+    return post('/api/nanohost/transport/session/readiness', {
+      ...testNanoHostReadiness(epoch, generation, storeId),
+      ...(inventory ? { ...inventory, freshEmpty: false } : {}),
+    });
   };
   const command = createNanoHostEffectRequest(
     {
@@ -160,8 +179,120 @@ async function createReceiptTransport() {
       },
     }
   );
-  return { dispatch, peer, reconnect, post, command, generation: () => generation };
+  return {
+    dispatch,
+    peer,
+    reconnect,
+    post,
+    command,
+    nanoHost,
+    targetId: target.targetId,
+    deploymentId: target.deploymentId,
+    generation: () => generation,
+    closedGeneration: () => closedGeneration,
+  };
 }
+
+it('H2/P1 (lane C 13): a normal close and same-Epoch inventory reattach allow a new allocation', async () => {
+  const f = await createReceiptTransport();
+  expect((await f.reconnect()).status).toBe(204);
+  const originGeneration = f.generation();
+  const timestamp = new Date().toISOString();
+  const residentId = testEntityId('sbxi', 'existing-reattach-resident');
+  const resident = testVolumeAllocation(epoch, timestamp, undefined, residentId).sandboxAllocation;
+  const storageRef = 'retained-volume';
+  f.nanoHost.setup((sqlite) => {
+    setTestNanoHostSandboxSlots(sqlite, f.targetId, 2);
+    const input = {
+      storageRef,
+      runtimeTargetId: f.targetId,
+      deploymentId: f.deploymentId,
+      workspaceId: testEntityId('ws', 'reattach-resident'),
+      threadId: testEntityId('th', 'reattach-resident'),
+      agentSessionId: testEntityId('as', 'reattach-resident'),
+      responsibleUserId: testEntityId('usr', 'reattach-resident'),
+      purpose: 'work' as const,
+      authorizeContributor: () => true,
+      now: timestamp,
+      layout: {
+        family: 'fixture',
+        version: '1',
+        uid: 1000,
+        gid: 1000,
+        workingDirectory: '/workspace',
+        platform: { architecture: 'amd64', os: 'linux' },
+        targets: [{ target: '/workspace' }],
+      },
+    };
+    const volume = createWorkerStorageBinding({ sqlite }, input);
+    const attached = reserveWorkerStorageAttachment(
+      { sqlite },
+      {
+        ...input,
+        expectedRevision: volume.revision,
+        sandboxBindingRef: resident.sandboxBindingRef,
+      }
+    );
+    const attachmentGeneration = attached.attachmentGeneration;
+    const original = {
+      storageRef,
+      attachmentGeneration,
+      sandboxBindingRef: resident.sandboxBindingRef,
+    };
+    allocateSandboxInTransaction(sqlite, {
+      ...resident,
+      ...original,
+      runtimeTargetId: f.targetId,
+      timestamp,
+    });
+    activateWorkerStorageAttachment(
+      { sqlite },
+      {
+        ...original,
+        expectedRevision: attached.revision,
+        createOriginPhysicalEpoch: epoch,
+        now: timestamp,
+        targets: attached.targets.map((target) => ({ ...target, initialized: true })),
+      }
+    );
+    settleAllocatedSandboxInTransaction(sqlite, {
+      ...original,
+      originPhysicalEpoch: epoch,
+      outcome: 'ready',
+      timestamp,
+    });
+  });
+  const readiness = await f.reconnect(TEST_CREATE_RECEIPT_STORE_ID, {
+    liveSandboxes: [nanoHostSandboxId(residentId)],
+    liveMounts: [storageRef],
+  });
+  expect(f.closedGeneration()).toBe(originGeneration);
+  expect(f.generation()).toBeGreaterThan(originGeneration);
+  expect(readiness.status, readiness.body).toBe(204);
+  const signal = new AbortController();
+  const pending = f.dispatch.effect({
+    ...f.command,
+    signal: signal.signal,
+    beforeDelivery: () => () => undefined,
+    consumeResult: async () => {},
+  });
+  void pending.catch(() => undefined);
+  try {
+    const allocated = await f.peer.create();
+    expect(allocated.status, allocated.body).toBe(200);
+    await expect(pending).resolves.toMatchObject({ state: 'created', receiptPhysicalEpoch: epoch });
+    expect(f.peer.providerCreateCalls()).toBe(1);
+    expect(
+      f.nanoHost.sqlite
+        .prepare(`SELECT origin_physical_epoch FROM sandbox_runtime_records
+      WHERE sandbox_runtime_id = ?`)
+        .pluck()
+        .get(residentId)
+    ).toBe(epoch);
+  } finally {
+    signal.abort();
+  }
+});
 
 it('consumes a dropped Create result by its original Q on a successor connection', async () => {
   const { dispatch, peer, reconnect, command, post } = await createReceiptTransport();

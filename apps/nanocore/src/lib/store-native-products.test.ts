@@ -42,6 +42,14 @@ import {
 import { openCoreDb, openWorkspaceDb } from '../storage/db.js';
 import { applyMigrations } from '../storage/migrate.js';
 import {
+  readDurableOriginalCommitByKey,
+  readDurableOriginalCommitByRequestId,
+} from '../storage/lifecycle-commit-p03.js';
+import {
+  admitTurnWithThreadBindingInTransaction,
+  transitionTurnLifecycleInTransaction,
+} from '../storage/work-lifecycle-native.js';
+import {
   listNativeProducts,
   nativeProductScope,
   readAdmittedWorkspaceKnowledgeSelection,
@@ -270,6 +278,122 @@ describe('native Store authority and immutable closure', () => {
       reader.close();
     }
     expect(reopened.getWorkspace(workspace.id)).toEqual(after);
+  });
+
+  it('T1/T4/T5 (lane B 02): admits the same Turn after a Gate and replays that run', async () => {
+    const f = fixture();
+    const workspace = await f.store.createWorkspace('Gate re-entry');
+    const thread = await f.store.createThread(workspace.id, 'Gate Thread');
+    const turn = await f.store.createTurn(workspace.id, thread.id, 'Run', actor, null, {
+      status: 'pending',
+    });
+    const db = openWorkspaceDb(f.root, workspace.id);
+    try {
+      const original = {
+        threadId: thread.id,
+        turnId: turn.id,
+        harnessKind: 'codex',
+        sessionRef: null,
+        liveAuthority: true,
+        timestamp: '2026-11-21T00:00:00.000Z',
+      };
+      const revision = (table: 'control_threads' | 'control_turns', id: string) =>
+        db.sqlite.prepare(`SELECT revision FROM ${table} WHERE id = ?`).pluck().get(id) as number;
+      const turnFact = () =>
+        db.sqlite
+          .prepare(`SELECT revision, status,
+        json_extract(record_json, '$.lifecycleState') AS state FROM control_turns WHERE id = ?`)
+          .get(turn.id);
+      // Run the deciding production writers on the Store's real Workspace. The Gate UI is not needed.
+      const first = admitTurnWithThreadBindingInTransaction(db.sqlite, {
+        ...original,
+        expectedTurnRevision: revision('control_turns', turn.id),
+        expectedThreadRevision: revision('control_threads', thread.id),
+      });
+      expect(turnFact()).toMatchObject({ state: 'Running', revision: first.turnRevision });
+      const waiting = transitionTurnLifecycleInTransaction(db.sqlite, {
+        ...original,
+        edgeId: 'T4',
+        expectedTurnRevision: first.turnRevision,
+      });
+      expect(turnFact()).toMatchObject({ state: 'Waiting', revision: waiting.turnRevision });
+      const queued = transitionTurnLifecycleInTransaction(db.sqlite, {
+        ...original,
+        edgeId: 'T5',
+        expectedTurnRevision: waiting.turnRevision,
+      });
+      expect(turnFact()).toMatchObject({ state: 'Queued', revision: queued.turnRevision });
+      const secondInput = {
+        ...original,
+        timestamp: '2026-11-21T00:00:01.000Z',
+        expectedTurnRevision: queued.turnRevision,
+        expectedThreadRevision: revision('control_threads', thread.id),
+      };
+      const second = admitTurnWithThreadBindingInTransaction(db.sqlite, secondInput);
+      expect(second.turnRevision).toBe(queued.turnRevision + 1);
+      const committed = turnFact();
+      expect(committed).toMatchObject({ state: 'Running', status: 'running' });
+      expect(admitTurnWithThreadBindingInTransaction(db.sqlite, secondInput)).toEqual(second);
+      expect(turnFact()).toEqual(committed);
+      for (const [key, edgeId, state] of [
+        [`turn-admit:${turn.id}:${first.turnRevision - 1}`, 'T1', 'Running'],
+        [`turn-edge:${turn.id}:T4:${first.turnRevision}`, 'T4', 'Waiting'],
+        [`turn-edge:${turn.id}:T5:${waiting.turnRevision}`, 'T5', 'Queued'],
+        [`turn-admit:${turn.id}:${queued.turnRevision}`, 'T1', 'Running'],
+      ] as const) {
+        expect(readDurableOriginalCommitByKey(db.sqlite, key)).toMatchObject({
+          edgeId,
+          committedState: state,
+        });
+      }
+      expect(
+        db.sqlite
+          .prepare(
+            `SELECT count(*) FROM lifecycle_original_commits
+             WHERE edge_id = 'T1' AND json_extract(intent_json, '$.turnId') = ?`
+          )
+          .pluck()
+          .get(turn.id)
+      ).toBe(2);
+    } finally {
+      db.sqlite.close();
+    }
+  });
+
+  it('T9/I1 (lane B 08): normal Store completion leaves durable Turn and Item facts', async () => {
+    const f = await workspaceFixture();
+    const final = message(f.turn, 'Finished');
+    const open = await f.store.createItem(
+      ItemSchema.parse({
+        ...final,
+        status: 'in_progress',
+        completedAt: null,
+        text: 'Fin',
+      })
+    );
+    expect(open.status).toBe('in_progress');
+    const result = await f.store.completeTurn(
+      f.turn.id,
+      { status: 'completed', completedAt: final.completedAt! },
+      { items: [final] }
+    );
+    expect(result).toMatchObject({ status: 'completed', items: [final] });
+    await shutdownControlStoreWorkerClient();
+    const db = openWorkspaceDb(f.root, f.workspace.id);
+    try {
+      expect.soft(readDurableOriginalCommitByRequestId(db.sqlite, f.turn.id)).toMatchObject({
+        objectName: 'Turn',
+        edgeId: 'T9',
+        committedState: 'Completed',
+      });
+      expect(readDurableOriginalCommitByRequestId(db.sqlite, open.id)).toMatchObject({
+        objectName: 'Item',
+        edgeId: 'I1',
+        committedState: 'Complete',
+      });
+    } finally {
+      db.sqlite.close();
+    }
   });
 
   it('publishes a service terminal tuple only after commit and retries a real SQL rollback', async () => {
