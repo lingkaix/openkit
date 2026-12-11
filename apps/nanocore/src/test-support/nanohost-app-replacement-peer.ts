@@ -11,7 +11,6 @@ import { registerNanoHostTransportAdmissionRoutes } from '../auth/nanohost-trans
 import { createNanoHostTransportSessionAuthority } from '../auth/nanohost-transport-session.js';
 import { createOpenKitAccessTokenSecret } from '../auth/nanohost-transport-token.js';
 import { enrollNanoHostTransportIdentity } from '../auth/nanohost-transport-token-store.js';
-import { createNanoHostHarnessRuntime } from '../runtime/nanohost-harness.js';
 import { dispatchNanoHostHarnessOperation } from '../runtime/nanohost-harness-records.js';
 import {
   createNanoHostSessionDispatch,
@@ -29,6 +28,7 @@ import { createNanoHostCoreReads } from '../storage/nanohost-core-reads.js';
 import { transitionAdmittedNanoHostRuntimeTarget } from '../storage/nanohost-transport-owner.js';
 import { nativeProductScope } from '../storage/workspace-file-records.js';
 import { openAdmittedTestNanoHost, reopenAdmittedTestNanoHost } from './admitted-nanohost.js';
+import { createTestHarnessOnReadySandbox } from './sandbox-volume-fixture.js';
 
 const [root, successorPort] = process.argv.slice(2);
 assert(root);
@@ -108,7 +108,7 @@ if (successorPort === undefined) {
     assert.equal(context.res.status, 204);
     const target = observeTarget();
     assert(target?.physicalEpoch);
-    await createNanoHostHarnessRuntime(nativeStorage.value.owner, {
+    await createTestHarnessOnReadySandbox(coreDb, nativeStorage.value.owner, {
       adapterId: 'codex',
       adapterVersion: '0.166.0',
       harnessBindingRef: 'app-replacement-harness-binding',
@@ -119,7 +119,7 @@ if (successorPort === undefined) {
       sandboxBindingRef: 'app-replacement-sandbox-binding',
       sandboxCompatibilityKey: 'a'.repeat(64),
       sandboxIntegrationBindingRef: 'app-replacement-idle-sandbox',
-      sandboxRuntimeId: 'app-replacement-sandbox',
+      sandboxRuntimeId: 'sbxi_00000000-0000-7000-8000-000000000001',
       runtimeTargetId: identityId,
       timestamp: new Date().toISOString(),
     });

@@ -38,6 +38,7 @@ import {
 } from '../test-support/admitted-nanohost.js';
 import { createDemoStore } from '../test-support/demo-store.js';
 import { testEntityId } from '../test-support/entity-ids.js';
+import { createTestHarnessOnReadySandbox } from '../test-support/sandbox-volume-fixture.js';
 import { recordTestExecutionAttempt } from '../test-support/execution-attempt.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
 import { schedulerFixtureInput } from '../test-support/scheduler-admissions.js';
@@ -45,10 +46,7 @@ import { TEST_CREATE_RECEIPT_STORE_ID } from '../test-support/stock-nanohost-pee
 import { transitionBackendSessionThroughOwner } from '../test-support/tail-port-a.js';
 import { recordWorkspaceOwnerMembership } from '../workspace-membership.js';
 import { readRuntimeCleanupView } from './administrator-cleanup-view.js';
-import {
-  createNanoHostHarnessRuntime,
-  openNanoHostAgentSessionBinding,
-} from './nanohost-harness.js';
+import { openNanoHostAgentSessionBinding } from './nanohost-harness.js';
 import {
   getWorkerBackendSession,
   recordWorkerBackendSessionMaterializing,
@@ -231,7 +229,7 @@ async function fixture() {
 
 /** Creates one opaque native Sandbox record for a UTF-8 byte-budget proof. */
 async function sandbox(coreDb: CoreDb, sandboxId: string): Promise<void> {
-  await createNanoHostHarnessRuntime(nativeFixture(coreDb).storage.value.owner, {
+  await createTestHarnessOnReadySandbox(coreDb, nativeFixture(coreDb).storage.value.owner, {
     adapterId: 'pi',
     adapterVersion: '1',
     harnessInstanceId: 'harness_cleanup',
@@ -301,7 +299,7 @@ async function populate(coreDb: CoreDb, sandboxId = 'sandbox_cleanup') {
     sandboxBindingRef: execution.bindingRef!,
     now: () => CREATED,
   });
-  await createNanoHostHarnessRuntime(nativeFixture(coreDb).storage.value.owner, {
+  await createTestHarnessOnReadySandbox(coreDb, nativeFixture(coreDb).storage.value.owner, {
     adapterId: 'pi',
     adapterVersion: '1',
     harnessInstanceId: 'harness_cleanup',
@@ -858,7 +856,9 @@ describe('administrator runtime cleanup view', () => {
       const id = 'sandbox_cleanup_pending';
       const db = nativeFixture(input.coreDb).sqlite;
       const target = db
-        .prepare(`SELECT physical_epoch AS physicalEpoch FROM nanohost_runtime_targets WHERE target_id = 'target_cleanup'`)
+        .prepare(
+          `SELECT physical_epoch AS physicalEpoch FROM nanohost_runtime_targets WHERE target_id = 'target_cleanup'`
+        )
         .get() as { readonly physicalEpoch: string };
       db.transaction(() => {
         allocateSandboxInTransaction(db, {

@@ -151,11 +151,13 @@ export async function seedSyntheticLocalSchedulerTarget(dataRoot: string): Promi
     { transitionAdmittedNanoHostRuntimeTarget },
     { openAdmittedTestNanoHost },
     { TEST_CREATE_RECEIPT_STORE_ID },
+    { testNanoHostReadiness },
   ] = await Promise.all([
     import('../../../nanocore/dist/storage/fs-layout.js'),
     import('../../../nanocore/dist/storage/nanohost-transport-owner.js'),
     import('../../../nanocore/dist/test-support/admitted-nanohost.js'),
     import('../../../nanocore/dist/test-support/stock-nanohost-peer.js'),
+    import('../../../nanocore/dist/test-support/nanohost-readiness.js'),
   ]);
   await withFixtureNanoHostAdmissionRetry(dataRoot, async (coreDb) => {
     const { value: storage } = await openAdmittedTestNanoHost(coreDb);
@@ -177,13 +179,13 @@ export async function seedSyntheticLocalSchedulerTarget(dataRoot: string): Promi
       deploymentId,
       identityId,
       targetId,
-      freshEmpty: true,
       observedAt,
-      // A restarted simulator represents a new empty process after the old Epoch is fenced.
-      physicalEpoch: syntheticSchedulerEpoch(connectionGeneration),
-      receiptStoreId: TEST_CREATE_RECEIPT_STORE_ID,
-      predecessorFenced: true,
-      ready: true,
+      // Core boot does not change the simulator Host's Epoch.
+      ...testNanoHostReadiness(
+        allocated.value.physicalEpoch ?? syntheticSchedulerEpoch(connectionGeneration),
+        connectionGeneration,
+        TEST_CREATE_RECEIPT_STORE_ID
+      ),
     });
     if (ready.state !== 'ready')
       throw new Error(`Web e2e RuntimeTarget readiness: ${ready.owner} ${ready.reason}.`);

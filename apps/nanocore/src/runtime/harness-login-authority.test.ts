@@ -41,6 +41,7 @@ import {
   admitTestNativeEnvironmentForRoot,
   recordTestNativeRuntimeTarget,
 } from '../test-support/native-environment.js';
+import { createTestHarnessOnReadySandbox } from '../test-support/sandbox-volume-fixture.js';
 import { createTestQueueEntry } from '../test-support/scheduler-admissions.js';
 import {
   createTestCoreDb,
@@ -67,7 +68,6 @@ import {
   requireHarnessLoginBinding,
 } from './harness-login-authority.js';
 import {
-  createNanoHostHarnessRuntime,
   fenceNanoHostSandboxRuntime,
   openNanoHostAgentSessionBinding,
   prepareNanoHostHarnessOperation,
@@ -327,7 +327,7 @@ async function fixture(
   const harnessInstanceId = `harness:${randomUUID()}`;
   const bindingId = `session-binding:${randomUUID()}`;
   const integrationRef = `integration:${randomUUID()}`;
-  await createNanoHostHarnessRuntime(nativeStorage.owner, {
+  await createTestHarnessOnReadySandbox(coreDb, nativeStorage.owner, {
     maxActiveTurns: 1,
     adapterId: 'codex',
     adapterVersion: 'test',
@@ -339,7 +339,7 @@ async function fixture(
     sandboxBindingRef,
     sandboxCompatibilityKey: 'a'.repeat(64),
     sandboxIntegrationBindingRef: integrationRef,
-    sandboxRuntimeId: `sandbox:${randomUUID()}`,
+    sandboxRuntimeId: allocateEntityId('sbxi'),
     runtimeTargetId: target.targetId,
     timestamp,
   });

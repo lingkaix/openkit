@@ -5836,6 +5836,7 @@ describe('S3 Create receipt witnesses: live settlement and receipt GC', () => {
         const readVolume = () =>
           onNative(f.coreDb, (owner) => getWorkerStorageBinding(owner, { storageRef }))!;
         const reserved = readVolume();
+        expect(reserved.currentSandboxBindingRef).toEqual(expect.any(String));
         // The Host settled `created` in E1, restarted into E2, and reconnects with its receipt.
         await f.connectFreshEpoch(S3_SUCCESSOR_EPOCH);
         s3EpochFenceControl(f.coreDb).remove();
@@ -5868,7 +5869,8 @@ describe('S3 Create receipt witnesses: live settlement and receipt GC', () => {
         expect(readVolume()).toMatchObject({
           state: 'unknown',
           attachmentGeneration,
-          currentSandboxBindingRef: null,
+          // V3 retains the original lineage; this is not a new writer or attachment.
+          currentSandboxBindingRef: reserved.currentSandboxBindingRef,
           revision: reserved.revision + 1,
         });
         await expect(f.running).rejects.toThrow();
@@ -5881,6 +5883,11 @@ describe('S3 Create receipt witnesses: live settlement and receipt GC', () => {
         expect((await s3DrainReceipts(f.post, retained)).ackRequestIds).not.toContain(
           command.requestId
         );
+        expect(readVolume()).toMatchObject({
+          state: 'unknown',
+          attachmentGeneration,
+          currentSandboxBindingRef: reserved.currentSandboxBindingRef,
+        });
         await s3ExpectNoCreate(f.post);
         expect(f.effects.filter(({ kind }) => kind === 'sandbox.create')).toHaveLength(1);
       } finally {
@@ -6094,6 +6101,10 @@ describe('S3 Create receipt witnesses: live settlement and receipt GC', () => {
         try {
           const command = await s3PollCreate(f.post);
           const { storageRef, attachmentGeneration, targets } = command.storage;
+          const readVolume = () =>
+            onNative(f.coreDb, (owner) => getWorkerStorageBinding(owner, { storageRef }))!;
+          const originalBindingRef = readVolume().currentSandboxBindingRef;
+          expect(originalBindingRef).toEqual(expect.any(String));
           const candidateStorage = {
             ...command.storage,
             targets: targets.map((target, index) =>
@@ -6168,6 +6179,7 @@ describe('S3 Create receipt witnesses: live settlement and receipt GC', () => {
               { requestId: command.requestId, attemptId: command.leaseId },
             ]);
             expect(drained.queries).toContain(command.requestId);
+            const beforeReport = readVolume();
             expect(
               await f.post(
                 s3Paths.receiptsReport,
@@ -6192,13 +6204,22 @@ describe('S3 Create receipt witnesses: live settlement and receipt GC', () => {
               )
             ).toEqual({ status: 204, body: '' });
             await expect(f.running).rejects.toThrow();
-            expect(
-              onNative(f.coreDb, (owner) => getWorkerStorageBinding(owner, { storageRef }))
-            ).toMatchObject({
+            const held = readVolume();
+            expect(held).toMatchObject({
               state: 'unknown',
               attachmentGeneration,
-              currentSandboxBindingRef: null,
+              currentSandboxBindingRef: originalBindingRef,
+              revision: beforeReport.revision + 1,
             });
+            expect(f.dispatchedCommands).toEqual([]);
+            expect(
+              (
+                await s3DrainReceipts(f.post, [
+                  { requestId: command.requestId, attemptId: command.leaseId },
+                ])
+              ).ackRequestIds
+            ).not.toContain(command.requestId);
+            expect(readVolume()).toEqual(held);
             expect((await s3ReadCreateStep(f.coreDb.dataRoot))?.step.state).toBe('failed');
           }
         } finally {

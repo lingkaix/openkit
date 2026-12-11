@@ -278,6 +278,7 @@ import {
 import {
   testEntityId,
 } from '../test-support/entity-ids.js';
+import { createTestHarnessOnReadySandbox } from '../test-support/sandbox-volume-fixture.js';
 import {
   currentAdmittedTestNanoHostOwner,
   currentAdmittedTestNanoHostStorage,
@@ -2015,7 +2016,7 @@ function fixtureHarnessWriter(coreDb: ReturnType<typeof openCoreDb>) {
 const createNanoHostHarnessRuntime = (
   coreDb: ReturnType<typeof openCoreDb>,
   input: Parameters<typeof harnessRecords.createNanoHostHarnessRuntime>[1]
-) => harnessRecords.createNanoHostHarnessRuntime(fixtureHarnessWriter(coreDb), input);
+) => createTestHarnessOnReadySandbox(coreDb, fixtureHarnessWriter(coreDb), input);
 const openNanoHostAgentSessionBinding = (
   coreDb: ReturnType<typeof openCoreDb>,
   input: Parameters<typeof harnessRecords.openNanoHostAgentSessionBinding>[1]
@@ -10015,7 +10016,7 @@ describe('createConfiguredTurnExecutor', () => {
           `INSERT INTO nanohost_runtime_targets (
              target_id, identity_id, deployment_id, connection_generation,
              predecessor_fenced, ready, fresh_empty, physical_epoch, receipt_store_id, observed_at, slot_count
-           ) VALUES ('target_lookup', 'identity_lookup', 'deployment_lookup', 1, 1, 1, 1, '${TEST_NANOHOST_PHYSICAL_EPOCH}', '${TEST_CREATE_RECEIPT_STORE_ID}', ?, 1)`
+           ) VALUES ('target_lookup', 'identity_lookup', 'deployment_lookup', 1, 1, 1, 1, '${TEST_NANOHOST_PHYSICAL_EPOCH}', '${TEST_CREATE_RECEIPT_STORE_ID}', ?, 4)`
         )
         .run('2026-08-21T00:00:00.000Z'));
       const runtime = createConfiguredWorkerLifecycleRuntime({

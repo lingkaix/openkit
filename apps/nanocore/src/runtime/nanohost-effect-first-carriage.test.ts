@@ -31,6 +31,7 @@ import { transitionAdmittedNanoHostRuntimeTarget } from '../storage/nanohost-tra
 import { openAdmittedTestNanoHost } from '../test-support/admitted-nanohost.js';
 import { testEntityId } from '../test-support/entity-ids.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
+import { testNanoHostReadiness } from '../test-support/nanohost-readiness.js';
 import { TEST_WORKER_RELEASE_IDENTITY } from '../test-support/release-identity.js';
 import {
   createTestServerThread,
@@ -249,7 +250,7 @@ async function nativeEffects(input: { unwind?: () => void; exposure?: () => bool
     });
     const stream = request(READINESS_PATH);
     const received = receive(stream);
-    stream.end(JSON.stringify({ physicalEpoch: EPOCH, receiptStoreId: 'b'.repeat(64) }));
+    stream.end(JSON.stringify(testNanoHostReadiness(EPOCH, connectionGeneration, 'b'.repeat(64))));
     expect((await received).status).toBe(204);
   }
   await openConnection();
@@ -1040,7 +1041,7 @@ it('delivers preparation image.acquire through the production constructor', asyn
   );
   await held.readiness!(
     fixture.physical(),
-    Buffer.from(JSON.stringify({ physicalEpoch: EPOCH, receiptStoreId: 'b'.repeat(64) })),
+    Buffer.from(JSON.stringify(testNanoHostReadiness(EPOCH, 1, 'b'.repeat(64)))),
     fixture.target
   );
   const original = {

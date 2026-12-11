@@ -38,6 +38,7 @@ import { openAdmittedTestNanoHost } from '../test-support/admitted-nanohost.js';
 import { testEntityId } from '../test-support/entity-ids.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
 import { openNanoHostTestOwner } from '../test-support/nanohost-owner.js';
+import { testNanoHostReadiness } from '../test-support/nanohost-readiness.js';
 import { TEST_WORKER_RELEASE_IDENTITY } from '../test-support/release-identity.js';
 import {
   createTestServerThread,
@@ -50,10 +51,6 @@ import {
 import { shutdownTestStoreWorker } from '../test-support/store.js';
 import type { ExecutionStepControl } from './execution-step-journal.js';
 import { commandInputHash } from './idempotent-command.js';
-import {
-  createNanoHostCleanupContinuation,
-  type NanoHostCleanupClaim,
-} from './nanohost-cleanup-continuation.js';
 import { nanoHostBackendSessionId, nanoHostSandboxId } from './nanohost-effect-identity.js';
 import type { NanoHostHarnessResult } from './nanohost-harness.js';
 import type { AllocateNanoHostRuntimeTargetConnectionGenerationInput } from './nanohost-runtime-target.js';
@@ -173,246 +170,156 @@ function createFixtureDispatch(input: CreateNanoHostSessionDispatchInput) {
   return dispatch;
 }
 
+// r05 removes the continuation and its transfer rights. P2 still admits the exact retained result.
 it.each([
-  'withdrawn',
-  'transferred',
-  'queued',
-  'other generation',
-  'replacement before poll',
   'result only',
   'result only unknown',
   'other generation result only',
   'result only after reconnect',
   'foreign epoch after reconnect',
-] as const)(
-  'serializes the live cleanup continuation with the real dispatcher: %s',
-  async (order) => {
-    const root = mkdtempSync(join(tmpdir(), 'openkit-cleanup-continuation-'));
-    const coreDb = openCoreDb(root);
-    const nanoHost = openNanoHostTestOwner();
-    applyMigrations(coreDb);
-    const authority = createNanoHostTransportSessionAuthority();
-    const dispatch = createFixtureDispatch({ coreDb, sessionAuthority: authority });
-    const target = {
-      coreDb,
-      nativeStorage: nanoHost.storage,
-      deploymentId: 'cleanup-continuation',
-      identityId: 'cleanup-continuation',
-      targetId: 'cleanup-continuation',
-    };
-    let physical = Promise.withResolvers<object>();
-    const server = createHttp2Server((request, response) => {
-      const connection = readNanoHostPhysicalConnectionContext(request);
-      if (connection) physical.resolve(connection);
-      response.writeHead(204).end();
+] as const)('P2 admits only the original retained Delete result: %s', async (order) => {
+  const root = mkdtempSync(join(tmpdir(), 'openkit-cleanup-continuation-'));
+  const coreDb = openCoreDb(root);
+  const nanoHost = openNanoHostTestOwner();
+  applyMigrations(coreDb);
+  const authority = createNanoHostTransportSessionAuthority();
+  const dispatch = createFixtureDispatch({ coreDb, sessionAuthority: authority });
+  const target = {
+    coreDb,
+    nativeStorage: nanoHost.storage,
+    deploymentId: 'cleanup-continuation',
+    identityId: 'cleanup-continuation',
+    targetId: 'cleanup-continuation',
+  };
+  let physical = Promise.withResolvers<object>();
+  const server = createHttp2Server((request, response) => {
+    const connection = readNanoHostPhysicalConnectionContext(request);
+    if (connection) physical.resolve(connection);
+    response.writeHead(204).end();
+  });
+  const clients: ReturnType<typeof connectHttp2>[] = [];
+  try {
+    await allocateDispatchTarget(nanoHost, { ...target, observedAt: new Date().toISOString() });
+    server.listen(0, '127.0.0.1');
+    await once(server, 'listening');
+    const address = server.address();
+    if (!address || typeof address === 'string') throw new Error('Missing fixture address.');
+    const client = connectHttp2(`http://127.0.0.1:${address.port}`);
+    clients.push(client);
+    client.request({ ':method': 'POST', ':path': '/' }).end();
+    const connection = await physical.promise;
+    authority.admit({
+      connectionGeneration: 1,
+      identityId: target.identityId,
+      physicalConnection: connection,
     });
-    const cancel = new AbortController();
-    const clients: ReturnType<typeof connectHttp2>[] = [];
-    try {
-      await allocateDispatchTarget(nanoHost, { ...target, observedAt: new Date().toISOString() });
-      server.listen(0, '127.0.0.1');
-      await once(server, 'listening');
-      const address = server.address();
-      if (!address || typeof address === 'string') throw new Error('Missing fixture address.');
-      const client = connectHttp2(`http://127.0.0.1:${address.port}`);
-      clients.push(client);
-      client.request({ ':method': 'POST', ':path': '/' }).end();
-      const connection = await physical.promise;
-      authority.admit({
-        connectionGeneration: 1,
-        identityId: target.identityId,
-        physicalConnection: connection,
-      });
-      await dispatch.readiness!(
-        connection,
-        Buffer.from(JSON.stringify({ physicalEpoch: EPOCH_A, receiptStoreId: 'b'.repeat(64) })),
-        target
-      );
-      const ready = getNanoHostRuntimeTarget(nanoHost, target.targetId)!;
-      const originalScope = fixtureIncarnation('original-sandbox');
-      const command = { kind: 'sandbox.delete', requestId: 'c'.repeat(64) } as const;
-      const proof = deleteProof(originalScope, command.requestId, ready.physicalEpoch!);
-      const claim = {
-        lease: { grant: { attemptId: 'cleanup-test', operationId: 'submit-test' } },
-        session: { state: 'cleanup-pending', backendSessionId: 'original-sandbox' },
-        proof: { version: 1 },
-        target: order === 'other generation' ? { ...ready, connectionGeneration: 2 } : ready,
-        firstCommand: command,
-        deleteRequestId: command.requestId,
-      } as NanoHostCleanupClaim;
-      const final = { state: 'settled', grant: claim.lease.grant } as const as Parameters<
-        ReturnType<typeof createNanoHostCleanupContinuation>['withdraw']
-      >[0];
-      const continuation = createNanoHostCleanupContinuation(nanoHost, claim);
-      if (order === 'result only unknown' || order === 'other generation result only') {
-        const consumeResult = vi.fn(async () => {});
-        const consumeUnknown = vi.fn(async () => {
-          expect(authority.mayCarryWork(connection)).toBe(false);
-        });
-        const original =
-          order === 'other generation result only'
-            ? { ...ready, connectionGeneration: ready.connectionGeneration + 1 }
-            : ready;
-        const result = dispatch.expectResultOnly!([
-          {
-            ...command,
-            originPhysicalEpoch: ready.physicalEpoch!,
-            cleanupTarget: original,
-            consumeResult,
-            consumeUnknown,
-          },
-        ]);
-        await expect(dispatch.poll(connection, command.kind)).rejects.toThrow(/unknown/i);
-        await expect(result).rejects.toThrow(/unknown/i);
-        expect(consumeResult).not.toHaveBeenCalled();
-        expect(consumeUnknown).toHaveBeenCalledTimes(order === 'result only unknown' ? 1 : 0);
-        return;
-      }
-      if (
-        order === 'result only' ||
-        order === 'result only after reconnect' ||
-        order === 'foreign epoch after reconnect'
-      ) {
-        const consumeResult = vi.fn(async () => {});
-        const later = dispatch.expectResultOnly!([
-          {
-            ...command,
-            originPhysicalEpoch: ready.physicalEpoch!,
-            cleanupTarget: ready,
-            consumeResult,
-          },
-        ]);
-        let receiving = connection;
-        if (order !== 'result only') {
-          const allocated = await allocateDispatchTarget(nanoHost, {
-            ...target,
-            observedAt: new Date().toISOString(),
-          });
-          physical = Promise.withResolvers<object>();
-          const successor = connectHttp2(`http://127.0.0.1:${address.port}`);
-          clients.push(successor);
-          successor.request({ ':method': 'POST', ':path': '/' }).end();
-          receiving = await physical.promise;
-          authority.admit({
-            connectionGeneration: allocated.connectionGeneration,
-            identityId: target.identityId,
-            physicalConnection: receiving,
-          });
-          authority.fencePredecessor(target.identityId, ready.connectionGeneration);
-          await dispatch.readiness!(
-            receiving,
-            Buffer.from(
-              JSON.stringify({
-                physicalEpoch: order === 'result only after reconnect' ? EPOCH_A : EPOCH_B,
-                receiptStoreId: 'b'.repeat(64),
-              })
-            ),
-            target
-          );
-          await expect(
-            dispatch.result(receiving, command.kind, { ...proof, requestId: 'd'.repeat(64) })
-          ).rejects.toThrow();
-          expect(consumeResult).not.toHaveBeenCalled();
-          if (order === 'foreign epoch after reconnect') {
-            await expect(dispatch.result(receiving, command.kind, proof)).rejects.toThrow();
-            expect(consumeResult).not.toHaveBeenCalled();
-            const result = expect(later).rejects.toThrow(/physical epoch/i);
-            await expect(dispatch.poll(receiving, command.kind)).resolves.toBeNull();
-            await result;
-            return;
-          }
-        }
-        await expect(dispatch.result(receiving, command.kind, proof)).resolves.toBeUndefined();
-        await expect(later).resolves.toEqual({
-          kind: 'sandbox.delete',
-          result: consumedDelete(originalScope, ready.physicalEpoch!),
-        });
-        expect(consumeResult).toHaveBeenCalledOnce();
-        await expect(dispatch.poll(receiving, command.kind)).resolves.toBeNull();
-        return;
-      }
-      let transferred: ReturnType<
-        NonNullable<ReturnType<typeof continuation.withdraw>>['consume']
-      > = null;
-      if (order === 'withdrawn' || order === 'transferred') {
-        const right = continuation.withdraw(final)!;
-        expect(right.consume({}, claim, final)).toBeNull();
-        expect(
-          right.consume(
-            nanoHost,
-            { ...claim, target: { ...ready, connectionGeneration: 2 } },
-            final
-          )
-        ).toBeNull();
-        transferred = right.consume(nanoHost, claim, final);
-        expect(transferred).toMatchObject({ claim });
-        expect(right.consume(nanoHost, claim, final)).toBeNull();
-      }
-
-      const result = dispatch.effect({
-        ...command,
-        input: {
-          incarnationId: originalScope.incarnationId,
-          backendSessionId: originalScope.backendSessionId,
-          sandboxId: originalScope.sandboxId,
+    await dispatch.readiness!(
+      connection,
+      Buffer.from(JSON.stringify(testNanoHostReadiness(EPOCH_A, 1, 'b'.repeat(64)))),
+      target
+    );
+    const ready = getNanoHostRuntimeTarget(nanoHost, target.targetId)!;
+    const originalScope = fixtureIncarnation('original-sandbox');
+    const command = { kind: 'sandbox.delete', requestId: 'c'.repeat(64) } as const;
+    const proof = deleteProof(originalScope, command.requestId, ready.physicalEpoch!);
+    if (order === 'result only unknown' || order === 'other generation result only') {
+      const consumeResult = vi.fn(async () => {});
+      const consumeUnknown = vi.fn(async () => {});
+      const original =
+        order === 'other generation result only'
+          ? { ...ready, connectionGeneration: ready.connectionGeneration + 1 }
+          : ready;
+      const result = dispatch.expectResultOnly!([
+        {
+          ...command,
+          originPhysicalEpoch: ready.physicalEpoch!,
+          cleanupTarget: original,
+          consumeResult,
+          consumeUnknown,
         },
-        signal: cancel.signal,
-        cleanupCarriage: {
-          target: claim.target,
-          admit: order === 'transferred' ? transferred!.admit : continuation.admit,
-          assertCurrent: () => {},
+      ]);
+      const unknown = expect(result).rejects.toThrow(/outcome is unknown/i);
+      // P2/D16: no second command, no proved result, and no whole-Host fence.
+      await expect(dispatch.poll(connection, command.kind)).resolves.toBeNull();
+      await unknown;
+      expect(consumeResult).not.toHaveBeenCalled();
+      expect(consumeUnknown).toHaveBeenCalledTimes(order === 'result only unknown' ? 1 : 0);
+      expect(authority.mayCarryWork(connection)).toBe(true);
+      return;
+    }
+    if (
+      order === 'result only' ||
+      order === 'result only after reconnect' ||
+      order === 'foreign epoch after reconnect'
+    ) {
+      const consumeResult = vi.fn(async () => {});
+      const later = dispatch.expectResultOnly!([
+        {
+          ...command,
+          originPhysicalEpoch: ready.physicalEpoch!,
+          cleanupTarget: ready,
+          consumeResult,
         },
-      });
-      if (order === 'replacement before poll') {
-        await allocateDispatchTarget(nanoHost, { ...target, observedAt: new Date().toISOString() });
+      ]);
+      let receiving = connection;
+      if (order !== 'result only') {
+        const allocated = await allocateDispatchTarget(nanoHost, {
+          ...target,
+          observedAt: new Date().toISOString(),
+        });
         physical = Promise.withResolvers<object>();
-        const nextClient = connectHttp2(`http://127.0.0.1:${address.port}`);
-        clients.push(nextClient);
-        nextClient.request({ ':method': 'POST', ':path': '/' }).end();
-        const successor = await physical.promise;
+        const successor = connectHttp2(`http://127.0.0.1:${address.port}`);
+        clients.push(successor);
+        successor.request({ ':method': 'POST', ':path': '/' }).end();
+        receiving = await physical.promise;
         authority.admit({
-          connectionGeneration: 2,
+          connectionGeneration: allocated.connectionGeneration,
           identityId: target.identityId,
-          physicalConnection: successor,
+          physicalConnection: receiving,
         });
-        authority.fencePredecessor(target.identityId, 1);
+        authority.fencePredecessor(target.identityId, ready.connectionGeneration);
         await dispatch.readiness!(
-          successor,
+          receiving,
           Buffer.from(
-            JSON.stringify({ physicalEpoch: ready.physicalEpoch, receiptStoreId: 'b'.repeat(64) })
+            JSON.stringify(
+              testNanoHostReadiness(
+                order === 'result only after reconnect' ? EPOCH_A : EPOCH_B,
+                allocated.connectionGeneration,
+                'b'.repeat(64)
+              )
+            )
           ),
           target
         );
-        await expect(dispatch.poll(successor, command.kind)).rejects.toThrow(
-          'generation changed before delivery'
-        );
-        await expect(result).rejects.toThrow('generation changed before delivery');
-        await expect(dispatch.poll(successor, command.kind)).resolves.toBeNull();
-        return;
+        await expect(
+          dispatch.result(receiving, command.kind, { ...proof, requestId: 'd'.repeat(64) })
+        ).rejects.toThrow();
+        expect(consumeResult).not.toHaveBeenCalled();
+        if (order === 'foreign epoch after reconnect') {
+          await expect(dispatch.result(receiving, command.kind, proof)).rejects.toThrow();
+          expect(consumeResult).not.toHaveBeenCalled();
+          const result = expect(later).rejects.toThrow(/physical epoch/i);
+          await expect(dispatch.poll(receiving, command.kind)).resolves.toBeNull();
+          await result;
+          return;
+        }
       }
-      if (order === 'queued' || order === 'transferred') {
-        expect(continuation.withdraw(final)).toBeNull();
-        if (transferred)
-          expect(() => continuation.admit(command)).toThrow('no live dispatch right');
-        await expect(dispatch.poll(connection, command.kind)).resolves.toEqual(
-          scopedCommand(originalScope, command.requestId)
-        );
-        await dispatch.result(connection, command.kind, proof);
-        await expect(result).resolves.toEqual(consumedDelete(originalScope, ready.physicalEpoch!));
-      } else {
-        await expect(dispatch.poll(connection, command.kind)).resolves.toBeNull();
-        await expect(result).rejects.toThrow();
-      }
-      await expect(dispatch.poll(connection, command.kind)).resolves.toBeNull();
-    } finally {
-      cancel.abort();
-      for (const client of clients) client.destroy();
-      server.close();
-      coreDb.sqlite.close();
-      rmSync(root, { recursive: true, force: true });
+      await expect(dispatch.result(receiving, command.kind, proof)).resolves.toBeUndefined();
+      await expect(later).resolves.toEqual({
+        kind: 'sandbox.delete',
+        result: consumedDelete(originalScope, ready.physicalEpoch!),
+      });
+      expect(consumeResult).toHaveBeenCalledOnce();
+      await expect(dispatch.poll(receiving, command.kind)).resolves.toBeNull();
+      return;
     }
+  } finally {
+    for (const client of clients) client.destroy();
+    server.close();
+    coreDb.sqlite.close();
+    rmSync(root, { recursive: true, force: true });
   }
-);
+});
 
 describe('authoritative NanoHost session dispatch', () => {
   it('keeps native readiness held while the admitted NanoHost owner is unavailable', async () => {

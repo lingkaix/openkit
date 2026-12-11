@@ -189,7 +189,7 @@ async function createCoreDb(): Promise<CoreDb> {
 
 function sandboxAllocation(seed: string): SandboxVolumeAllocationInput {
   return {
-    sandboxRuntimeId: `incarnation_${seed}`,
+    sandboxRuntimeId: testEntityId('sbxi', `storage-allocation-${seed}`),
     sandboxBindingRef: `sandbox_${seed}`,
     sandboxIntegrationBindingRef: `integration_${seed}`,
     sandboxCompatibilityKey: `compatibility_${seed}`,
@@ -286,13 +286,18 @@ function reservation(workspaceId = 'ws_00000000-0000-73c3-900f-8d310e4ba201', se
   };
 }
 
-function seedReservation(coreDb: CoreDb, input: ReturnType<typeof reservation>) {
+function seedReservation(
+  coreDb: CoreDb,
+  input: ReturnType<typeof reservation>,
+  sandboxBindingRef = `storage-record-fixture:${input.agentSessionId}`
+) {
   const owner = bindingDb(coreDb);
   return owner.sqlite
     .transaction(() => {
       const binding = seedStorageBinding(owner, input);
       return seedReservedStorage(owner, {
         ...input,
+        sandboxBindingRef,
         expectedRevision: binding.revision,
         storageRef: binding.storageRef,
       });
@@ -307,6 +312,7 @@ function createBinding(coreDb: CoreDb, workspaceId?: string, seed?: string) {
     cleanupProved: true,
     expectedRevision: reserved.revision,
     now: NOW,
+    sandboxBindingRef: reserved.currentSandboxBindingRef,
     storageRef: reserved.storageRef,
   });
 }
@@ -362,6 +368,7 @@ describe('Worker storage bindings', () => {
         cleanupProved: true,
         expectedRevision: reserved.revision,
         now: NOW,
+        sandboxBindingRef: reserved.currentSandboxBindingRef,
         storageRef: reserved.storageRef,
       });
       const requestId = 'request-purge-reference-race';
@@ -501,7 +508,11 @@ describe('Worker storage bindings', () => {
   it('SC-36 (V1/S1, P2/L0): publishes the original Create with Attached Volume before Ready', async () => {
     const coreDb = await createCoreDb();
     const allocation = sandboxAllocation('atomic');
-    const input = { ...reservation(undefined, 'atomic'), sandboxAllocation: allocation };
+    const input = {
+      ...reservation(undefined, 'atomic'),
+      sandboxBindingRef: allocation.sandboxBindingRef,
+      sandboxAllocation: allocation,
+    };
     const { owner, activate } = await admitAttachmentFixture(coreDb, input);
     coreDb.sqlite.exec('PRAGMA query_only = ON');
     const allocated = await createAndReserveWorkerStorageAttachment(coreDb, input, owner);
@@ -553,6 +564,7 @@ describe('Worker storage bindings', () => {
       ...selection(binding),
       agentSessionId: 'session_native_owner',
       runtimeTargetId: 'target_1',
+      sandboxBindingRef: allocation.sandboxBindingRef,
       sandboxAllocation: allocation,
     };
     const { reserve } = await admitAttachmentFixture(coreDb, input);
@@ -606,6 +618,7 @@ describe('Worker storage bindings', () => {
       const input = {
         ...reservation(undefined, 'lost_reply'),
         storageRef,
+        sandboxBindingRef: allocation.sandboxBindingRef,
         sandboxAllocation: allocation,
       };
       const { owner } = await admitAttachmentFixture(coreDb, input);
@@ -635,7 +648,11 @@ describe('Worker storage bindings', () => {
   it('preserves an attached shared work slot when the native owner admits its next contributor', async () => {
     const coreDb = await createCoreDb();
     try {
-      const reserved = seedReservation(coreDb, reservation(undefined, 'shared-owner'));
+      const reserved = seedReservation(
+        coreDb,
+        reservation(undefined, 'shared-owner'),
+        'sandbox_shared_owner'
+      );
       const attached = seedAttachedStorage(bindingDb(coreDb), {
         attachmentGeneration: reserved.attachmentGeneration,
         expectedRevision: reserved.revision,

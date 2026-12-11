@@ -6148,9 +6148,23 @@ mod tests {
                 if expected_path == "/api/nanohost/transport/session/admit" {
                     assert_eq!(request_bytes.as_ref(), b"{}");
                 } else {
+                    let body: serde_json::Value =
+                        serde_json::from_slice(&request_bytes).expect("readiness JSON");
+                    let sequence = body["hostSequence"].as_u64().expect("Host sequence");
+                    assert!(sequence > 0);
                     assert_eq!(
-                        request_bytes.as_ref(),
-                        format!(r#"{{"physicalEpoch":"{TEST_PHYSICAL_EPOCH}","receiptStoreId":"{TEST_RECEIPT_STORE_ID}"}}"#).as_bytes()
+                        body,
+                        serde_json::json!({
+                            "physicalEpoch": TEST_PHYSICAL_EPOCH,
+                            "receiptStoreId": TEST_RECEIPT_STORE_ID,
+                            "freshEmpty": true,
+                            "predecessorFenced": true,
+                            "ready": true,
+                            "deleteRepeat": true,
+                            "hostSequence": sequence,
+                            "liveSandboxes": [],
+                            "liveMounts": [],
+                        })
                     );
                 }
 

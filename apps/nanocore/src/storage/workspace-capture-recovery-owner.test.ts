@@ -40,6 +40,7 @@ import { recordTestAgentEnvironmentPackage } from '../test-support/agent-environ
 import { heldCommit, releaseCommit } from '../test-support/control-native-transport.js';
 import { createDemoStore, DEMO_THREAD_ID, DEMO_WORKSPACE_ID } from '../test-support/demo-store.js';
 import { testEntityId } from '../test-support/entity-ids.js';
+import { testVolumeAllocation } from '../test-support/sandbox-volume-fixture.js';
 import { recordTestExecutionAttempt } from '../test-support/execution-attempt.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
 import { transitionTestNativeRuntimeTargetFields } from '../test-support/native-environment.js';
@@ -178,6 +179,12 @@ async function fixture(bytes = Buffer.from('original captured work\n')) {
   const binding = await createAndReserveWorkerStorageAttachment(
     coreDb,
     {
+      ...testVolumeAllocation(
+        readyTarget.physicalEpoch,
+        timestamp,
+        'capture-owner-binding',
+        testEntityId('sbxi', 'capture-owner')
+      ),
       deploymentId: target.deploymentId,
       runtimeTargetId: target.targetId,
       agentSessionId: pkg.scope.agentSessionId,

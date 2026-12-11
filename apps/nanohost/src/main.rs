@@ -3185,11 +3185,26 @@ mod tests {
                     if path == "/api/nanohost/transport/session/readiness" {
                         assert!(epoch.is_none(), "exactly one readiness per generation");
                         let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-                        assert_eq!(body.as_object().unwrap().len(), 2);
-                        assert!(crate::receipt_store::hex_id(
-                            body["receiptStoreId"].as_str().unwrap()
-                        ));
-                        epoch = Some(body["physicalEpoch"].as_str().unwrap().to_string());
+                        let receipt_store = body["receiptStoreId"].as_str().unwrap();
+                        let physical_epoch = body["physicalEpoch"].as_str().unwrap();
+                        let host_sequence = body["hostSequence"].as_u64().unwrap();
+                        assert!(crate::receipt_store::hex_id(receipt_store));
+                        assert!(host_sequence > 0);
+                        assert_eq!(
+                            body,
+                            serde_json::json!({
+                                "physicalEpoch": physical_epoch,
+                                "receiptStoreId": receipt_store,
+                                "freshEmpty": true,
+                                "predecessorFenced": true,
+                                "ready": true,
+                                "deleteRepeat": true,
+                                "hostSequence": host_sequence,
+                                "liveSandboxes": [],
+                                "liveMounts": [],
+                            })
+                        );
+                        epoch = Some(physical_epoch.to_string());
                     } else if !path.ends_with("/receipts/poll") {
                         // No command or result is supplied: reconnect must not create a Sandbox or launch a worker.
                         assert!(

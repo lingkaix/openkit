@@ -37,6 +37,7 @@ import {
   seedTestNanoHostCompletedWorkspaceHandoff,
 } from '../test-support/nanohost-worker-lease.js';
 import { recordTestNativeRuntimeTarget } from '../test-support/native-environment.js';
+import { createTestHarnessOnReadySandbox } from '../test-support/sandbox-volume-fixture.js';
 import { schedulerFixtureInput } from '../test-support/scheduler-admissions.js';
 import { readAdmittedTestNanoHostRefusing } from '../test-support/tail-port-a.js';
 import { recordWorkspaceOwnerMembership } from '../workspace-membership.js';
@@ -325,7 +326,7 @@ describe('Workspace invocation deadline and exclusion controls', () => {
           .all()
       );
       expect(before).toHaveLength(1);
-      await createNanoHostHarnessRuntime(await fixtureHarnessWriter(db), {
+      await createTestHarnessOnReadySandbox(db, await fixtureHarnessWriter(db), {
         adapterId: 'codex',
         adapterVersion: '0.153.4',
         maxActiveTurns: 1,
@@ -493,7 +494,7 @@ describe('private NanoHost Harness records', () => {
     const removalDb = await openOpeningBindingDb('openkit-harness-native-removal-');
     try {
       coreDb.sqlite.exec('PRAGMA query_only = ON');
-      await createNanoHostHarnessRuntime(await fixtureHarnessWriter(coreDb), {
+      await createTestHarnessOnReadySandbox(coreDb, await fixtureHarnessWriter(coreDb), {
         adapterId: 'codex',
         adapterVersion: '0.153.4',
         harnessBindingRef: 'harness-binding-2',
@@ -1401,7 +1402,7 @@ describe('private NanoHost Harness records', () => {
   it('reserves the shared Sandbox bound while another runtime Harness start is still queued', async () => {
     const coreDb = await openActiveTurnDb('cross-harness-queued-capacity-', 2);
     try {
-      await createNanoHostHarnessRuntime(await fixtureHarnessWriter(coreDb), {
+      await createTestHarnessOnReadySandbox(coreDb, await fixtureHarnessWriter(coreDb), {
         maxActiveTurns: 2,
         adapterId: 'pi',
         adapterVersion: '1.4.0',
@@ -1702,7 +1703,7 @@ describe('private NanoHost Harness records', () => {
         ['opencode', '1.18.1', 'harness-opencode', 'c'.repeat(64)],
         ['pi', '0.85.1', 'harness-pi', 'd'.repeat(64)],
       ] as const) {
-        await createNanoHostHarnessRuntime(await fixtureHarnessWriter(coreDb), {
+        await createTestHarnessOnReadySandbox(coreDb, await fixtureHarnessWriter(coreDb), {
           adapterId,
           adapterVersion,
           harnessBindingRef: `binding-${harnessInstanceId}`,
@@ -1856,7 +1857,7 @@ describe('private NanoHost Harness records', () => {
     try {
       applyMigrations(coreDb);
       await seedRuntimeTarget(coreDb);
-      await createNanoHostHarnessRuntime(await fixtureHarnessWriter(coreDb), {
+      await createTestHarnessOnReadySandbox(coreDb, await fixtureHarnessWriter(coreDb), {
         adapterId: 'codex',
         adapterVersion: '0.153.4',
         harnessBindingRef: 'harness-binding-expiry',
@@ -4176,7 +4177,7 @@ describe('private NanoHost Harness records', () => {
     try {
       applyMigrations(coreDb);
       await seedRuntimeTarget(coreDb);
-      await createNanoHostHarnessRuntime(await fixtureHarnessWriter(coreDb), {
+      await createTestHarnessOnReadySandbox(coreDb, await fixtureHarnessWriter(coreDb), {
         adapterId: 'codex',
         adapterVersion: '0.153.4',
         harnessBindingRef: 'harness-binding-1',
@@ -4196,7 +4197,7 @@ describe('private NanoHost Harness records', () => {
         timestamp: now,
       });
       await removeNanoHostSandboxRuntimeForHarness(await fixtureHarnessWriter(coreDb), 'harness-1');
-      await createNanoHostHarnessRuntime(await fixtureHarnessWriter(coreDb), {
+      await createTestHarnessOnReadySandbox(coreDb, await fixtureHarnessWriter(coreDb), {
         adapterId: 'codex',
         adapterVersion: '0.153.4',
         harnessBindingRef: 'harness-binding-1',
@@ -4273,7 +4274,7 @@ describe('private NanoHost Harness records', () => {
         runtimeTargetId: 'nanohost-a1',
         timestamp: now,
       });
-      await createNanoHostHarnessRuntime(await fixtureHarnessWriter(coreDb), {
+      await createTestHarnessOnReadySandbox(coreDb, await fixtureHarnessWriter(coreDb), {
         adapterId: 'codex',
         adapterVersion: '0.153.4',
         harnessBindingRef: 'harness-binding-2',
@@ -4432,7 +4433,7 @@ async function openOpeningBindingDb(
   const coreDb = openCoreDb(root);
   applyMigrations(coreDb);
   await seedRuntimeTarget(coreDb);
-  await createNanoHostHarnessRuntime(await fixtureHarnessWriter(coreDb), {
+  await createTestHarnessOnReadySandbox(coreDb, await fixtureHarnessWriter(coreDb), {
     maxActiveTurns: 1,
     adapterId: 'codex',
     adapterVersion: '0.153.4',
@@ -4470,7 +4471,7 @@ async function openActiveTurnDb(
   const coreDb = openCoreDb(mkdtempSync(join(tmpdir(), prefix)));
   applyMigrations(coreDb);
   await seedRuntimeTarget(coreDb);
-  await createNanoHostHarnessRuntime(await fixtureHarnessWriter(coreDb), {
+  await createTestHarnessOnReadySandbox(coreDb, await fixtureHarnessWriter(coreDb), {
     maxActiveTurns,
     adapterId: 'codex',
     adapterVersion: '0.153.4',
@@ -5260,7 +5261,7 @@ describe('ORACLE S5 Harness consumption authority', () => {
 
       // Turnover to B: reuse the exact provider integration address ('integration-binding-1')
       // with a new incarnation ('sandbox-runtime-2' / 'harness-2'), new session binding, and storage generation 2.
-      await createNanoHostHarnessRuntime(await fixtureHarnessWriter(db), {
+      await createTestHarnessOnReadySandbox(db, await fixtureHarnessWriter(db), {
         maxActiveTurns: 1,
         adapterId: 'codex',
         adapterVersion: '0.153.4',

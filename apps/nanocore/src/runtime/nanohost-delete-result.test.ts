@@ -26,6 +26,7 @@ import {
 import { testEntityId } from '../test-support/entity-ids.js';
 import { recordTestExecutionAttempt } from '../test-support/execution-attempt.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
+import { testNanoHostReadiness } from '../test-support/nanohost-readiness.js';
 import { TEST_WORKER_RELEASE_IDENTITY } from '../test-support/release-identity.js';
 import { schedulerFixtureInput } from '../test-support/scheduler-admissions.js';
 import { recordWorkspaceOwnerMembership } from '../workspace-membership.js';
@@ -185,20 +186,10 @@ async function createFixture(options?: {
     listener = getRequestListener(app.fetch);
     client = connectHttp2(origin);
     expect(
-      await post('/api/nanohost/transport/session/readiness', {
-        physicalEpoch: originEpoch,
-        receiptStoreId: 'b'.repeat(64),
-        ...(options
-          ? {
-              ready: true,
-              freshEmpty: true,
-              predecessorFenced: true,
-              hostSequence: generation,
-              liveSandboxes: [],
-              liveMounts: [],
-            }
-          : {}),
-      })
+      await post(
+        '/api/nanohost/transport/session/readiness',
+        testNanoHostReadiness(originEpoch, generation, 'b'.repeat(64))
+      )
     ).toEqual({ status: 204, body: '' });
   };
   await boot();
@@ -284,10 +275,10 @@ async function createFixture(options?: {
       generation = await allocateGeneration();
       client = connectHttp2(origin);
       expect(
-        await post('/api/nanohost/transport/session/readiness', {
-          physicalEpoch,
-          receiptStoreId: 'b'.repeat(64),
-        })
+        await post(
+          '/api/nanohost/transport/session/readiness',
+          testNanoHostReadiness(physicalEpoch, generation, 'b'.repeat(64))
+        )
       ).toEqual({
         status: 204,
         body: '',

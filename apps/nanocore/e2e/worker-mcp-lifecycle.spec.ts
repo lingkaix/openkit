@@ -47,6 +47,7 @@ import {
   stockCreateReceipt,
   TEST_CREATE_RECEIPT_STORE_ID,
 } from '../dist/test-support/stock-nanohost-peer.js';
+import { testNanoHostReadiness } from '../dist/test-support/nanohost-readiness.js';
 import { fetchWhenCaptureAllows } from './_lib/capture-fence.js';
 import {
   completeServerBootstrap,
@@ -553,14 +554,19 @@ async function connectWorkerPeer(input: {
       mayCarryWork: true,
       role: 'authoritative',
     });
+    const { connectionGeneration } = pickJson(admission, ['connectionGeneration']);
+    assert.equal(typeof connectionGeneration, 'number');
     const readiness = await requestHttp2(
       h2,
       'POST',
       '/api/nanohost/transport/session/readiness',
-      JSON.stringify({
-        physicalEpoch: input.physicalEpoch,
-        receiptStoreId: TEST_CREATE_RECEIPT_STORE_ID,
-      }),
+      JSON.stringify(
+        testNanoHostReadiness(
+          input.physicalEpoch,
+          Number(connectionGeneration),
+          TEST_CREATE_RECEIPT_STORE_ID
+        )
+      ),
       { 'content-type': 'application/json' }
     );
     assert.equal(readiness.status, 204, responseFailure('NanoHost readiness', readiness));

@@ -16,6 +16,7 @@ import {
   createStockNanoHostPeer,
   TEST_CREATE_RECEIPT_STORE_ID,
 } from '../test-support/stock-nanohost-peer.js';
+import { testNanoHostReadiness } from '../test-support/nanohost-readiness.js';
 import { closeTestCoreDb, createTestCoreDb } from '../test-support/store.js';
 import {
   createNanoHostEffectRequest,
@@ -131,10 +132,10 @@ async function createReceiptTransport() {
     if (!allocated) throw new Error('Native test generation is unavailable.');
     generation = allocated.connectionGeneration;
     client = connect(`http://127.0.0.1:${address.port}`);
-    return post('/api/nanohost/transport/session/readiness', {
-      physicalEpoch: epoch,
-      receiptStoreId: storeId,
-    });
+    return post(
+      '/api/nanohost/transport/session/readiness',
+      testNanoHostReadiness(epoch, generation, storeId)
+    );
   };
   const command = createNanoHostEffectRequest(
     {

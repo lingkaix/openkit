@@ -28,6 +28,7 @@ import {
   recordTestNativeRuntimeTarget,
   transitionTestNativeRuntimeTargetFields,
 } from '../test-support/native-environment.js';
+import { testNanoHostReadiness } from '../test-support/nanohost-readiness.js';
 import { TEST_WORKER_RELEASE_IDENTITY } from '../test-support/release-identity.js';
 import {
   createTestServerThread,
@@ -329,10 +330,13 @@ async function preparationFixture() {
   await dispatch.readiness!(
     physical,
     Buffer.from(
-      JSON.stringify({
-        physicalEpoch: 'hepoch_019af584-0000-7abc-8123-456789abcdef',
-        receiptStoreId: TEST_CREATE_RECEIPT_STORE_ID,
-      })
+      JSON.stringify(
+        testNanoHostReadiness(
+          'hepoch_019af584-0000-7abc-8123-456789abcdef',
+          1,
+          TEST_CREATE_RECEIPT_STORE_ID
+        )
+      )
     ),
     { coreDb: db, ...target, nativeStorage: storage.value }
   );
@@ -368,10 +372,13 @@ async function preparationFixture() {
       await dispatch.readiness!(
         physical,
         Buffer.from(
-          JSON.stringify({
-            physicalEpoch: 'hepoch_019af584-0000-7abc-8123-456789abcdef',
-            receiptStoreId: TEST_CREATE_RECEIPT_STORE_ID,
-          })
+          JSON.stringify(
+            testNanoHostReadiness(
+              'hepoch_019af584-0000-7abc-8123-456789abcdef',
+              2,
+              TEST_CREATE_RECEIPT_STORE_ID
+            )
+          )
         ),
         { coreDb: db, ...target, nativeStorage: storage.value }
       );

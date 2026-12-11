@@ -1,0 +1,128 @@
+import { createHash } from 'node:crypto';
+import { allocateEntityId } from '@openkit/protocol';
+import type { CoreDb } from '../storage/db.js';
+import {
+  allocateSandboxInTransaction,
+  settleAllocatedSandboxInTransaction,
+} from '../storage/sandbox-allocation-native.js';
+import { createNanoHostHarnessRuntime } from '../runtime/nanohost-harness.js';
+import { getNanoHostRuntimeTarget } from '../runtime/nanohost-runtime-target-records.js';
+import {
+  activateWorkerStorageAttachment,
+  createWorkerStorageBinding,
+  reserveWorkerStorageAttachment,
+} from '../runtime/worker-storage-binding-records.js';
+import type { SandboxVolumeAllocationInput } from '../runtime/worker-storage-bindings.js';
+import { mutateAdmittedTestNanoHost } from './admitted-nanohost.js';
+
+/** One proposed original for a Native allocation. Retain this tuple if the same call is replayed. */
+export function testVolumeAllocation(
+  physicalEpoch: string | null,
+  timestamp: string,
+  sandboxBindingRef?: string,
+  sandboxRuntimeId: string = allocateEntityId('sbxi')
+): { sandboxBindingRef: string; sandboxAllocation: SandboxVolumeAllocationInput } {
+  if (!physicalEpoch) throw new Error('Allocation fixture requires an admitted Host Epoch.');
+  const binding = sandboxBindingRef ?? `sandbox-binding:${sandboxRuntimeId}`;
+  return {
+    sandboxBindingRef: binding,
+    sandboxAllocation: {
+      sandboxRuntimeId,
+      originPhysicalEpoch: physicalEpoch,
+      sandboxBindingRef: binding,
+      sandboxIntegrationBindingRef: `integration:${sandboxRuntimeId}`,
+      sandboxCompatibilityKey: 'a'.repeat(64),
+      imageDigest: `sha256:${'b'.repeat(64)}`,
+      createRequestId: createHash('sha256')
+        .update(JSON.stringify([physicalEpoch, sandboxRuntimeId, binding]))
+        .digest('hex'),
+      allocDeadlineAt: new Date(Date.parse(timestamp) + 300_000).toISOString(),
+      maxActiveTurns: 1,
+    },
+  };
+}
+
+type HarnessInput = Parameters<typeof createNanoHostHarnessRuntime>[1];
+
+/** Test setup only: stage the real V1+Allocating and S1 owner writes before registering a Harness. */
+export async function createTestHarnessOnReadySandbox(
+  coreDb: CoreDb,
+  writer: Parameters<typeof createNanoHostHarnessRuntime>[0],
+  runtime: HarnessInput
+): Promise<void> {
+  mutateAdmittedTestNanoHost(coreDb, (sqlite) => {
+    if (
+      sqlite
+        .prepare('SELECT 1 FROM sandbox_runtime_records WHERE sandbox_runtime_id = ?')
+        .get(runtime.sandboxRuntimeId)
+    ) {
+      // The real Harness writer must validate any existing placement; setup cannot replace it.
+      return;
+    }
+    const owner = { sqlite };
+    const target = getNanoHostRuntimeTarget(owner, runtime.runtimeTargetId);
+    if (!target || target.physicalEpoch !== runtime.originPhysicalEpoch) {
+      throw new Error('Harness fixture has no matching admitted Host Epoch.');
+    }
+    const original = testVolumeAllocation(
+      runtime.originPhysicalEpoch,
+      runtime.timestamp,
+      runtime.sandboxBindingRef,
+      runtime.sandboxRuntimeId
+    );
+    const facts = {
+      deploymentId: target.deploymentId,
+      runtimeTargetId: target.targetId,
+      workspaceId: 'harness-fixture-workspace',
+      threadId: 'harness-fixture-thread',
+      responsibleUserId: 'harness-fixture-principal',
+      agentSessionId: 'harness-fixture-session',
+      purpose: 'work' as const,
+      now: runtime.timestamp,
+      authorizeContributor: () => true,
+      layout: {
+        family: 'fixture',
+        version: '1',
+        uid: 1000,
+        gid: 1000,
+        workingDirectory: '/workspace',
+        platform: { architecture: 'amd64', os: 'linux' },
+        targets: [{ target: '/workspace' }],
+      },
+    };
+    const idle = createWorkerStorageBinding(owner, facts);
+    const attachment = reserveWorkerStorageAttachment(owner, {
+      ...facts,
+      storageRef: idle.storageRef,
+      expectedRevision: idle.revision,
+      sandboxBindingRef: runtime.sandboxBindingRef,
+    });
+    allocateSandboxInTransaction(sqlite, {
+      ...original.sandboxAllocation,
+      sandboxRuntimeId: runtime.sandboxRuntimeId,
+      sandboxIntegrationBindingRef: runtime.sandboxIntegrationBindingRef,
+      sandboxCompatibilityKey: runtime.sandboxCompatibilityKey,
+      imageDigest: runtime.imageDigest,
+      maxActiveTurns: runtime.maxActiveTurns ?? 1,
+      storageRef: attachment.storageRef,
+      runtimeTargetId: runtime.runtimeTargetId,
+      timestamp: runtime.timestamp,
+    });
+    activateWorkerStorageAttachment(owner, {
+      storageRef: attachment.storageRef,
+      expectedRevision: attachment.revision,
+      attachmentGeneration: attachment.attachmentGeneration,
+      sandboxBindingRef: runtime.sandboxBindingRef,
+      createOriginPhysicalEpoch: runtime.originPhysicalEpoch,
+      targets: attachment.targets.map((target) => ({ ...target, initialized: true })),
+      now: runtime.timestamp,
+    });
+    settleAllocatedSandboxInTransaction(sqlite, {
+      sandboxBindingRef: runtime.sandboxBindingRef,
+      originPhysicalEpoch: runtime.originPhysicalEpoch,
+      outcome: 'ready',
+      timestamp: runtime.timestamp,
+    });
+  });
+  await createNanoHostHarnessRuntime(writer, runtime);
+}

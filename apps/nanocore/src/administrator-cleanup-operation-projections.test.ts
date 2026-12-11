@@ -42,7 +42,6 @@ import {
 } from './runtime/execution-journal.js';
 import type { ExecutionInvocation, ExecutionJournalRef } from './runtime/execution-step-journal.js';
 import {
-  createNanoHostHarnessRuntime,
   openNanoHostAgentSessionBinding,
   removeNanoHostSandboxRuntimeByBinding,
 } from './runtime/nanohost-harness.js';
@@ -75,6 +74,7 @@ import {
 } from './test-support/admitted-nanohost.js';
 import { createDemoStore } from './test-support/demo-store.js';
 import { testEntityId } from './test-support/entity-ids.js';
+import { createTestHarnessOnReadySandbox } from './test-support/sandbox-volume-fixture.js';
 import { recordTestExecutionAttempt } from './test-support/execution-attempt.js';
 import { ensureLocalUser } from './test-support/local-user.js';
 import { schedulerFixtureInput } from './test-support/scheduler-admissions.js';
@@ -278,7 +278,7 @@ async function transitionTarget(f: Fixture, input: ControlRuntimeTargetInput) {
 }
 
 /** Installs a ready target once before seeding its physical observations. */
-async function readyTarget(f: Fixture) {
+async function readyTarget(f: Fixture, sandboxSlots = 1) {
   const target = {
     deploymentId: readDataRootLayoutMarker(f.dataRoot).deploymentId,
     identityId: 'identity_cleanup',
@@ -298,6 +298,14 @@ async function readyTarget(f: Fixture) {
     receiptStoreId: TEST_CREATE_RECEIPT_STORE_ID,
   });
   if (!ready?.ready) throw new Error('Expected an admitted RuntimeTarget.');
+  if (sandboxSlots > 1) {
+    // The read-budget tests model a Host with one physical slot per resident.
+    seedNanoHost(f, (sqlite) => {
+      sqlite
+        .prepare('UPDATE nanohost_runtime_targets SET slot_count = ? WHERE target_id = ?')
+        .run(sandboxSlots, ready.targetId);
+    });
+  }
   return target;
 }
 
@@ -332,7 +340,7 @@ async function bindNanoHostWriter(f: Fixture) {
 
 /** Creates a native Sandbox identity to exercise complete UTF-8 response bounds. */
 async function sandbox(f: Fixture, id: string): Promise<void> {
-  await createNanoHostHarnessRuntime(f.nanoHostStorage.value.owner, {
+  await createTestHarnessOnReadySandbox(f.coreDb, f.nanoHostStorage.value.owner, {
     adapterId: 'pi',
     adapterVersion: '1',
     harnessInstanceId: `harness_${id}`,
@@ -368,7 +376,7 @@ async function populate(f: Fixture) {
 /** Populates the four Native sources with the exact Core attempt lineage. */
 async function populateRuntime(f: Fixture, execution: ReturnType<typeof attempt>) {
   const { deploymentId, targetId } = await readyTarget(f);
-  await createNanoHostHarnessRuntime(f.nanoHostStorage.value.owner, {
+  await createTestHarnessOnReadySandbox(f.coreDb, f.nanoHostStorage.value.owner, {
     adapterId: 'pi',
     adapterVersion: '1',
     harnessInstanceId: 'harness_cleanup',
@@ -792,7 +800,7 @@ it('discovers the exact Sandbox hold from Core after the Native resident is gone
   });
   expect(ready).toMatchObject({ ready: true, freshEmpty: true, physicalEpoch: newEpoch });
   const newBinding = 'replacement-sandbox-binding';
-  await createNanoHostHarnessRuntime(nanoHostStorage.value.owner, {
+  await createTestHarnessOnReadySandbox(cold, nanoHostStorage.value.owner, {
     adapterId: 'pi',
     adapterVersion: '1',
     harnessInstanceId: 'replacement-harness',
@@ -1777,7 +1785,7 @@ describe('administrator cleanup public operation composition', () => {
       { length: 96 },
       (_, index) => `sandbox_${String(index).padStart(3, '0')}_${'界'.repeat(470)}`
     );
-    await readyTarget(f);
+    await readyTarget(f, ids.length);
     for (const id of ids) await sandbox(f, id);
 
     const result = bounded(await f.native());
@@ -1809,7 +1817,7 @@ describe('administrator cleanup public operation composition', () => {
       { length: 4 },
       (_, index) => `sandbox_${String(index).padStart(3, '0')}_${'界'.repeat(470)}`
     );
-    await readyTarget(f);
+    await readyTarget(f, ids.length);
     for (const id of ids) await sandbox(f, id);
 
     const result = bounded(await f.native());

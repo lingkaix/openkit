@@ -25,6 +25,7 @@ import {
   currentAdmittedTestNanoHostStorage,
   readAdmittedTestNanoHost,
 } from './admitted-nanohost.js';
+import { testNanoHostReadiness } from './nanohost-readiness.js';
 
 /** Common fixture readiness identity for one uninterrupted Host store. */
 export const TEST_CREATE_RECEIPT_STORE_ID = 'b'.repeat(64);
@@ -312,15 +313,8 @@ export function createStockNanoHostPeer(input: {
     /** Carries the exact authenticated store and physical Epoch on readiness. */
     ready: () =>
       input.post(`${prefix}/session/readiness`, {
-        physicalEpoch: input.physicalEpoch,
-        receiptStoreId: storeInstanceId,
-        freshEmpty: true,
-        predecessorFenced: true,
-        ready: true,
+        ...testNanoHostReadiness(input.physicalEpoch, input.generation(), storeInstanceId),
         deleteRepeat: true,
-        hostSequence: 1,
-        liveSandboxes: [],
-        liveMounts: [],
       }),
 
     /** Polls Create, settles outside before reply, and optionally drops only the reply. */

@@ -231,7 +231,9 @@ import {
 } from '../test-support/native-task-admission.js';
 import { operationRequest } from '../test-support/operation-request.js';
 import { resolveAgentEnvironmentPackage } from '../test-support/prepared-agent-environment.js';
+import { testNanoHostReadiness } from '../test-support/nanohost-readiness.js';
 import { TEST_WORKER_RELEASE_IDENTITY } from '../test-support/release-identity.js';
+import { testVolumeAllocation } from '../test-support/sandbox-volume-fixture.js';
 import { writeManagedThreadPolicyFixture } from '../test-support/resource-policy.js';
 import { readRetainedBodyBytes } from '../test-support/retained-body-observation.js';
 import {
@@ -13510,6 +13512,7 @@ describe('WorkerGovernanceTurnExecutor', () => {
       let producerClient: ReturnType<typeof connectCleanupHttp2> | undefined;
       let producerConnection: object | undefined;
       const producerRefusals: string[] = [];
+      const deleteKeysAtEffect: (string | undefined)[] = [];
       let externalSandbox: string | null = null;
       const runtime = createConfiguredWorkerLifecycleRuntime({
         coreDb,
@@ -13568,6 +13571,16 @@ describe('WorkerGovernanceTurnExecutor', () => {
               case 'bridge.close':
               case 'sandbox.delete': {
                 expect(request.input.sandboxId).toBe(externalSandbox);
+                if (request.kind === 'sandbox.delete') {
+                  const attempt = attempts.requireSchedulerExecutionAttempt(coreDb, attemptId);
+                  deleteKeysAtEffect.push(
+                    readAdmittedTestNanoHost(
+                      coreDb,
+                      (sqlite) =>
+                        readNanoHostCleanupOnly(sqlite, attempt)?.proof?.occurrence?.deleteRequestId
+                    )
+                  );
+                }
                 const physicalEpoch = request.cleanupCarriage?.target.physicalEpoch;
                 if (!physicalEpoch)
                   throw new Error('Cleanup requires its original physical Epoch.');
@@ -13735,10 +13748,13 @@ describe('WorkerGovernanceTurnExecutor', () => {
           await heldProducer.readiness!(
             producerConnection,
             Buffer.from(
-              JSON.stringify({
-                physicalEpoch: target.physicalEpoch,
-                receiptStoreId: TEST_CREATE_RECEIPT_STORE_ID,
-              })
+              JSON.stringify(
+                testNanoHostReadiness(
+                  target.physicalEpoch!,
+                  target.connectionGeneration,
+                  TEST_CREATE_RECEIPT_STORE_ID
+                )
+              )
             ),
             { coreDb, nativeStorage: native.value, ...target }
           );
@@ -13785,12 +13801,14 @@ describe('WorkerGovernanceTurnExecutor', () => {
         const cleanup = effects.filter(
           ({ kind }) => kind === 'bridge.close' || kind === 'sandbox.delete'
         );
-        expect(effects.map(({ kind }) => kind)).toEqual([
-          'image.acquire',
-          'image.inspect',
-          'sandbox.create',
-          'sandbox.delete',
-        ]);
+        const deletes = effects.filter(({ kind }) => kind === 'sandbox.delete');
+        expect(effects.filter(({ kind }) => kind === 'sandbox.create')).toHaveLength(1);
+        expect(deletes).toHaveLength(1);
+        const originalDelete = deletes[0]!;
+        // P2: the original Stop key was committed before Delete; bridge.close has no ordering edge.
+        expect(deleteKeysAtEffect).toEqual([originalDelete.requestId]);
+        expect(effects.indexOf(originalDelete)).toBeGreaterThan(effects.indexOf(create));
+        expect(originalDelete.input.sandboxId).toBe(create.input.sandboxId);
         expect(cleanup.every(({ requestId }) => requestId !== create.requestId)).toBe(true);
         expect(externalSandbox).toBe(failTeardown ? create.input.sandboxId : null);
         expect(attempt).toMatchObject({ operationId: create.requestId, deadline: null });
@@ -13798,9 +13816,9 @@ describe('WorkerGovernanceTurnExecutor', () => {
         const original = readAdmittedTestNanoHost(coreDb, (sqlite) =>
           readNanoHostCleanupOnly(sqlite, attempt)
         );
-        expect(original?.proof?.occurrence?.deleteRequestId).toBe(cleanup[0]?.requestId);
+        expect(original?.proof?.occurrence?.deleteRequestId).toBe(originalDelete.requestId);
         if (provesNeverEnqueued) {
-          expect(producerRefusals).toEqual([cleanup[0]?.requestId]);
+          expect(producerRefusals).toEqual([originalDelete.requestId]);
           expect(original?.proof?.physicalCleanup?.observedAt).toBe(
             original?.session.physicalCleanedAt
           );
@@ -13953,9 +13971,14 @@ describe('WorkerGovernanceTurnExecutor', () => {
               'pre_release_successor'
             );
             const successorId = testEntityId('as', 'as_pre_release_successor');
+            const allocation = testVolumeAllocation(
+              successor.target.physicalEpoch,
+              new Date().toISOString()
+            );
             const reserved = await reserveWorkerStorageAttachment(
               reopened,
               {
+                ...allocation,
                 storageRef,
                 expectedRevision: storage.revision,
                 layout: storage.layout,
@@ -13970,9 +13993,11 @@ describe('WorkerGovernanceTurnExecutor', () => {
               successor
             );
             expect(reserved).toMatchObject({
-              state: 'reserved',
+              // V1: the new writer is attached to its own Allocating Sandbox.
+              state: 'attached',
               attachmentGeneration: 2,
               currentAgentSessionId: successorId,
+              currentSandboxBindingRef: allocation.sandboxBindingRef,
               currentThreadId: attempt.threadId,
             });
 

@@ -63,6 +63,7 @@ import { testEntityId } from '../test-support/entity-ids.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
 import { recordTestNativeRuntimeTarget } from '../test-support/native-environment.js';
 import { operationRequest } from '../test-support/operation-request.js';
+import { testVolumeAllocation } from '../test-support/sandbox-volume-fixture.js';
 import { schedulerFixtureInput } from '../test-support/scheduler-admissions.js';
 import { recordWorkspaceOwnerMembership } from '../workspace-membership.js';
 import {
@@ -179,9 +180,11 @@ async function createFixture(
     workspaceIds: [],
   });
   const owner = await attachmentOwner(coreDb, workspace.id, thread.id);
+  const allocation = testVolumeAllocation(owner.target.physicalEpoch, NOW, 'sandbox_binding_1');
   const reserved = await createAndReserveWorkerStorageAttachment(
     coreDb,
     {
+      ...allocation,
       agentSessionId: testEntityId('as', 'session_1'),
       authorizeContributor: () => true,
       deploymentId: 'deployment_1',
@@ -337,6 +340,7 @@ async function prepareConcurrentContributor(fixture: Fixture): Promise<() => Pro
   const reserved = await reserveWorkerStorageAttachment(
     fixture.coreDb,
     {
+      ...testVolumeAllocation(owner.target.physicalEpoch, NOW, 'sandbox_status'),
       agentSessionId: testEntityId('as', 'session_status'),
       authorizeContributor: () => true,
       expectedRevision: fixture.binding.revision,
@@ -1060,6 +1064,7 @@ describe('Worker environment operations', () => {
         const reserved = await reserveWorkerStorageAttachment(
           fixture.coreDb,
           {
+            ...testVolumeAllocation(attachment.target.physicalEpoch, NOW, 'purge_revision_race'),
             agentSessionId: testEntityId('as', 'purge-revision-race'),
             authorizeContributor: () => true,
             expectedRevision: baseline.revision,
@@ -1446,6 +1451,7 @@ describe('Worker environment operations', () => {
     const siblingReserved = await createAndReserveWorkerStorageAttachment(
       fixture.coreDb,
       {
+        ...testVolumeAllocation(owner.target.physicalEpoch, NOW, 'sandbox-binding-sibling'),
         agentSessionId: testEntityId('as', 'session_sibling_hp28'),
         authorizeContributor: () => true,
         deploymentId: 'deployment_1',
@@ -2154,6 +2160,7 @@ describe('HP28 pending Worker environment purge recovery', () => {
     const secondReserved = await createAndReserveWorkerStorageAttachment(
       fixture.coreDb,
       {
+        ...testVolumeAllocation(owner.target.physicalEpoch, NOW, 'sandbox_hp28_second'),
         agentSessionId: testEntityId('as', 'session_hp28_second'),
         authorizeContributor: () => true,
         deploymentId: 'deployment_1',
@@ -2425,6 +2432,7 @@ describe('HP28 pending Worker environment purge recovery', () => {
       const reserved2 = await reserveWorkerStorageAttachment(
         fixture.coreDb,
         {
+          ...testVolumeAllocation(owner.target.physicalEpoch, NOW, `sandbox_hp28_${defect}`),
           agentSessionId: testEntityId('as', `session_hp28_${defect}`),
           authorizeContributor: () => true,
           expectedRevision: fixture.binding.revision,
