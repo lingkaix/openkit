@@ -281,7 +281,7 @@ import {
 import {
   testEntityId,
 } from '../test-support/entity-ids.js';
-import { allocateSandboxInTransaction } from '../storage/sandbox-allocation-native.js';
+import { allocateSandboxInTransaction, settleAllocatedSandboxInTransaction } from '../storage/sandbox-allocation-native.js';
 import { beginSandboxStopInTransaction } from '../storage/sandbox-stop-atomic.js';
 import {
   createTestHarnessOnReadySandbox,
@@ -11116,11 +11116,59 @@ describe('createConfiguredTurnExecutor', () => {
             }[];
             expect(otherSandboxes).toEqual([]);
             expect(exposed).toMatchObject({ drainState: 'accepting' });
+            const sandboxByBinding = (bindingRef: string) =>
+              readAdmittedTestNanoHost(
+                coreDb,
+                (sqlite) =>
+                  sqlite
+                    .prepare('SELECT * FROM sandbox_runtime_records WHERE sandbox_binding_ref = ?')
+                    .get(bindingRef) as
+                    | {
+                        sandbox_runtime_id: string;
+                        runtime_target_id: string;
+                        origin_physical_epoch: string;
+                        lifecycle_state: string;
+                      }
+                    | undefined
+              );
+            const original = sandboxByBinding(exposed!.sandboxBindingRef)!;
+            const claims = () =>
+              readAdmittedTestNanoHost(
+                coreDb,
+                (sqlite) =>
+                  sqlite
+                    .prepare(
+                      `SELECT participant_id AS id, state FROM sandbox_participants
+               WHERE sandbox_incarnation = ? ORDER BY participant_id`
+                    )
+                    .all(original.sandbox_runtime_id) as { id: string; state: string }[]
+              );
+            const originalClaims = claims();
+            expect(originalClaims).toMatchObject([{ state: 'claimed' }]);
+            const timestamp = new Date().toISOString();
+            const sibling = testVolumeAllocation(exposed!.originPhysicalEpoch, timestamp);
+            // Stage a second Ready incarnation on this Host in the real Native census. No second
+            // provider Create is fabricated or claimed by this test.
+            mutateAdmittedTestNanoHost(coreDb, (sqlite) => {
+              setTestNanoHostSandboxSlots(sqlite, original.runtime_target_id, 2);
+              allocateSandboxInTransaction(sqlite, {
+                ...sibling.sandboxAllocation,
+                runtimeTargetId: original.runtime_target_id,
+                timestamp,
+              });
+              settleAllocatedSandboxInTransaction(sqlite, {
+                sandboxBindingRef: sibling.sandboxBindingRef,
+                originPhysicalEpoch: exposed!.originPhysicalEpoch,
+                outcome: 'ready',
+                timestamp,
+              });
+            });
+            const readySibling = sandboxByBinding(sibling.sandboxBindingRef);
+            expect(readySibling).toMatchObject({ lifecycle_state: 'open' });
+            const beforeDrain = (await sandboxDrains()) as NonNullable<typeof exposed>[];
             expect(listVaultInjectionReceipts(coreDb)).toEqual([]);
             const plans = listVaultInjectionPlans(coreDb);
-            expect(plans).toEqual([
-              expect.objectContaining({ grantId, injectionVisibility: 'runtime-env' }),
-            ]);
+            expect(plans).toEqual([expect.objectContaining({ grantId, injectionVisibility: 'runtime-env' })]);
             let successWithLiveExposure = false;
             revocation = app
               .request(
@@ -11162,35 +11210,34 @@ describe('createConfiguredTurnExecutor', () => {
               expect(listVaultInjectionPlans(coreDb)).toEqual(
                 expect.arrayContaining([expect.objectContaining(original)])
               );
-            // On both outcomes the exact original Sandbox and Epoch are durably draining after the
-            // admitted ACK, before attempt cancellation, session close or physical cleanup.
+            // The exact original Sandbox and Epoch are durably draining after the admitted ACK,
+            // before attempt cancellation, session close or physical cleanup.
             expect(drainReadbacks).toContainEqual({
               sandboxBindingRef: exposed!.sandboxBindingRef,
               originPhysicalEpoch: exposed!.originPhysicalEpoch,
-              sandboxes: [{ ...exposed, drainState: 'draining' }],
+              sandboxes: beforeDrain.map((row) =>
+                row.sandboxBindingRef === exposed!.sandboxBindingRef ? { ...row, drainState: 'draining' } : row
+              ),
               attemptPhase: 'open',
               cancelledOrClosed: false,
               // The one outside session is still live. It is open or running, by when the held
               // Turn start returned; it is never interrupted or closed before this drain.
               sessions: [expect.stringMatching(/^(open|running)$/)],
             });
-            if (response.ok) {
-              expect(
-                [...native.outside.bindings.values()].flatMap((sessions) => [...sessions.values()])
-              ).toEqual([expect.objectContaining({ state: 'closed' })]);
-              expect(
-                readAdmittedTestNanoHost(coreDb, (sqlite) => sqlite.prepare('SELECT COUNT(*) AS count FROM sandbox_runtime_records').get())
-              ).toEqual({ count: 0 });
-            } else {
-              expect(response.status, await response.clone().text()).toBe(409);
-              await expect(response.clone().json()).resolves.toMatchObject({
-                code: 'recovery_required',
-              });
-            }
+            expect(response.status, await response.clone().text()).toBe(200);
             expect(
-              store
-                .listThreadAgentSessions(workspaceId, DEMO_THREAD_ID)
-                .map((session) => session.id)
+              [...native.outside.bindings.values()].flatMap((sessions) => [...sessions.values()])
+            ).toEqual([expect.objectContaining({ state: 'closed' })]);
+            expect(sandboxByBinding(exposed!.sandboxBindingRef)).toMatchObject({
+              sandbox_runtime_id: original.sandbox_runtime_id,
+              runtime_target_id: original.runtime_target_id,
+              origin_physical_epoch: exposed!.originPhysicalEpoch,
+              lifecycle_state: 'stopped',
+            });
+            expect(claims()).toEqual(originalClaims.map(({ id }) => ({ id, state: 'disposed' })));
+            expect(sandboxByBinding(sibling.sandboxBindingRef)).toEqual(readySibling);
+            expect(
+              store.listThreadAgentSessions(workspaceId, DEMO_THREAD_ID).map((session) => session.id)
             ).toEqual([agentSessionId]);
             expect(JSON.stringify(await response.json())).not.toContain(secret);
           } finally {

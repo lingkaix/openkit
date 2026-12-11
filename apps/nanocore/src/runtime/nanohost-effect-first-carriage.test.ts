@@ -1039,9 +1039,10 @@ it('delivers preparation image.acquire through the production constructor', asyn
     },
     true
   );
+  // A second dispatcher still shares the same Epoch's retained H2 sequence watermark.
   await held.readiness!(
     fixture.physical(),
-    Buffer.from(JSON.stringify(testNanoHostReadiness(EPOCH, 1, 'b'.repeat(64)))),
+    Buffer.from(JSON.stringify(testNanoHostReadiness(EPOCH, 2, 'b'.repeat(64)))),
     fixture.target
   );
   const original = {
