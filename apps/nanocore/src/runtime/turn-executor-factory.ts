@@ -6075,14 +6075,11 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
         if (recorded.state !== 'intent' || !recorded.control.authorityRefs.includes(requested))
           throw new Error('NanoHost Create reservation request is unavailable.');
         outbox = requestIntent;
-        const allocPredecessor = readReleasedSandboxRefusalPredecessor(
-          this.coreDb,
-          createAttempt,
-          attemptId
-        );
-        const allocSandboxIdentity = allocPredecessor
-          ? createHash('sha256').update(attemptId).digest('hex').slice(0, 24)
-          : sandboxCompatibilityKey.slice(0, 24);
+        // A-1 (ENG-EPOCH-THREAD-1212, r15): Sandbox identity is per instance, never compatibility key.
+        const allocSandboxIdentity = createHash('sha256')
+          .update(`${incarnationId}\0${attemptId}`)
+          .digest('hex')
+          .slice(0, 24);
         const sandboxAllocation = {
           sandboxRuntimeId: incarnationId,
           sandboxBindingRef,
@@ -6216,11 +6213,10 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
         storageRef: storageBinding.storageRef,
       });
       this.requireCurrentBackendPhysicalEpoch(identity, originPhysicalEpoch);
-      const attempt = requireSchedulerExecutionAttempt(this.coreDb, attemptId);
-      const predecessor = readReleasedSandboxRefusalPredecessor(this.coreDb, attempt, attemptId);
-      const sandboxIdentity = predecessor
-        ? createHash('sha256').update(attemptId).digest('hex').slice(0, 24)
-        : sandboxCompatibilityKey.slice(0, 24);
+      const sandboxIdentity = createHash('sha256')
+        .update(`${incarnationId}\0${attemptId}`)
+        .digest('hex')
+        .slice(0, 24);
       sharedSandbox = {
         bridgeOpen: false,
         oneShotCredentials,
