@@ -99,6 +99,7 @@ import { submitTestNanoHostWorkerLease } from './test-support/nanohost-worker-le
 import { recordTestNativeRuntimeTarget } from './test-support/native-environment.js';
 import { operationRequest } from './test-support/operation-request.js';
 import { schedulerFixtureInput } from './test-support/scheduler-admissions.js';
+import { recordWorkspaceOwnerMembership } from './test-support/workspace-membership.js';
 import {
   admittedWorkerStoragePurgeDecisions,
   createWorkerEnvironmentOperations,
@@ -116,7 +117,6 @@ import {
   writeWorkspaceDeletionRequest,
 } from './workspace-deletion-request.js';
 import { ensureUserQuickChatWorkspace } from './workspace-membership.js';
-import { recordWorkspaceOwnerMembership } from './test-support/workspace-membership.js';
 import {
   beginWorkspaceDeletion,
   completeWorkspaceDeletion,
@@ -1388,11 +1388,12 @@ it('terminates a pre-transition deletion request when its original owner is disa
       ownerUserId: 'usr_00000000-0000-7000-8000-000000000001',
       workspaceId: workspace.id,
     });
+    const revision = readWorkspaceLifecycle(coreDb.sqlite, workspace.id)!.revision;
     const requestId = '00000000-0000-4000-8000-000000000016';
     createWorkspaceDeletionRequest(dataRoot, {
-      confirmation: `permanently-delete-workspace:${workspace.id}:1`,
+      confirmation: `permanently-delete-workspace:${workspace.id}:${revision}`,
       createdAt: new Date().toISOString(),
-      expectedRegistryRevision: 1,
+      expectedRegistryRevision: revision,
       originalOwnerUserId: 'usr_00000000-0000-7000-8000-000000000001',
       initiatingUserId: 'usr_00000000-0000-7000-8000-000000000001',
       requestId,
@@ -1523,10 +1524,11 @@ it('terminates a pre-transition deletion request when its owner is disabled in t
     if (!releaseMutation) {
       throw new Error('Expected the active Workspace mutation to be admitted.');
     }
+    const revision = readWorkspaceLifecycle(coreDb.sqlite, workspace.id)!.revision;
     createWorkspaceDeletionRequest(dataRoot, {
-      confirmation: `permanently-delete-workspace:${workspace.id}:1`,
+      confirmation: `permanently-delete-workspace:${workspace.id}:${revision}`,
       createdAt: new Date().toISOString(),
-      expectedRegistryRevision: 1,
+      expectedRegistryRevision: revision,
       originalOwnerUserId: 'usr_00000000-0000-7000-8000-000000000001',
       initiatingUserId: 'usr_00000000-0000-7000-8000-000000000001',
       requestId,
@@ -1644,16 +1646,19 @@ it('restores registry-owned boot fences without relying on a nonterminal request
     const store = new FsStore({ dataRoot });
     const deletingWorkspace = await store.createWorkspace('Deleting registry fixture');
     const deletedWorkspace = await store.createWorkspace('Deleted registry fixture');
+    let deletedBoundRevision = 0;
     for (const workspace of [deletingWorkspace, deletedWorkspace]) {
       recordWorkspaceOwnerMembership({
         coreDb,
         ownerUserId: 'usr_00000000-0000-7000-8000-000000000001',
         workspaceId: workspace.id,
       });
+      const revision = readWorkspaceLifecycle(coreDb.sqlite, workspace.id)!.revision;
+      if (workspace.id === deletedWorkspace.id) deletedBoundRevision = revision;
       coreDb.sqlite.transaction(() =>
         beginWorkspaceDeletion({
           coreDb,
-          expectedRegistryRevision: 1,
+          expectedRegistryRevision: revision,
           originalOwnerUserId: 'usr_00000000-0000-7000-8000-000000000001',
           workspaceId: workspace.id,
         })
@@ -1662,16 +1667,16 @@ it('restores registry-owned boot fences without relying on a nonterminal request
     coreDb.sqlite.transaction(() =>
       completeWorkspaceDeletion({
         coreDb,
-        expectedRegistryRevision: 2,
+        expectedRegistryRevision: deletedBoundRevision + 1,
         originalOwnerUserId: 'usr_00000000-0000-7000-8000-000000000001',
         workspaceId: deletedWorkspace.id,
       })
     )();
     const requestId = '00000000-0000-4000-8000-000000000030';
     const request = createWorkspaceDeletionRequest(dataRoot, {
-      confirmation: `permanently-delete-workspace:${deletedWorkspace.id}:1`,
+      confirmation: `permanently-delete-workspace:${deletedWorkspace.id}:${deletedBoundRevision}`,
       createdAt: new Date().toISOString(),
-      expectedRegistryRevision: 1,
+      expectedRegistryRevision: deletedBoundRevision,
       originalOwnerUserId: 'usr_00000000-0000-7000-8000-000000000001',
       initiatingUserId: 'usr_00000000-0000-7000-8000-000000000001',
       requestId,
