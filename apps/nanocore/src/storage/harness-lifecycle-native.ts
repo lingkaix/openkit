@@ -38,6 +38,19 @@ import {
   listEligibleSandboxDeleteRepeats,
   reserveSandboxDeleteRepeatInTransaction,
 } from './sandbox-allocation-native.js';
+import {
+  closeSandboxParticipantInTransaction,
+  joinSandboxParticipantInTransaction,
+  settleP3UnknownOperationInTransaction,
+  withdrawOrContradictP3InspectionInTransaction,
+} from './sandbox-participant-native.js';
+
+const PARTICIPANT_OWNER: records.NanoHostParticipantOwner = {
+  joinParticipant: (sqlite, input) => joinSandboxParticipantInTransaction(sqlite, input),
+  closeParticipant: (sqlite, input) => closeSandboxParticipantInTransaction(sqlite, input),
+  withdrawP3Inspection: (sqlite, input) => withdrawOrContradictP3InspectionInTransaction(sqlite, input),
+  settleP3Operation: (sqlite, input) => settleP3UnknownOperationInTransaction(sqlite, input),
+};
 
 /** Applies a Harness tuple on the admitted owner. Mixed decisions require the Core binding. */
 export function applyControlHarnessLifecycle(
@@ -88,7 +101,13 @@ export function applyControlHarnessLifecycle(
         owner.sqlite.transaction(() => claimIdleCaptureDrain(admitted.coreDb, input, owner))();
         return null;
       case 'operation.queue':
-        if (admitted) return records.queueNanoHostHarnessOperation(admitted.coreDb, input, owner);
+        if (admitted)
+          return records.queueNanoHostHarnessOperation(
+            admitted.coreDb,
+            input,
+            owner,
+            PARTICIPANT_OWNER
+          );
         break;
       case 'operation.dispatch':
         if (admitted)
@@ -102,12 +121,18 @@ export function applyControlHarnessLifecycle(
                   : { sandboxBindingRef: input.sandboxBindingRef }),
                 ...(input.observedAt === undefined ? {} : { now: () => input.observedAt! }),
               },
-              { owner }
+              { owner, participantOwner: PARTICIPANT_OWNER }
             )
           )();
         break;
       case 'operation.settle':
-        if (admitted) return records.settleNanoHostHarnessOperation(admitted.coreDb, input, owner);
+        if (admitted)
+          return records.settleNanoHostHarnessOperation(
+            admitted.coreDb,
+            input,
+            owner,
+            PARTICIPANT_OWNER
+          );
         break;
       case 'runtime.create':
         if (
@@ -171,7 +196,7 @@ export function applyControlHarnessLifecycle(
         records.copyNanoHostMeasuredHarnessIdentity(owner, input);
         return null;
       case 'operation.expire':
-        records.expireNanoHostHarnessQueuedOperation(owner, input);
+        records.expireNanoHostHarnessQueuedOperation(owner, input, PARTICIPANT_OWNER);
         return null;
       case 'operation.unknown':
         records.markNanoHostHarnessOperationUnknown(owner, input);
@@ -194,17 +219,21 @@ export function applyControlHarnessLifecycle(
         restoreSandboxAdmission(owner, input.sandboxRuntimeId);
         return null;
       case 'operation.queue':
-        return records.queueNanoHostHarnessOperation(owner, input);
+        return records.queueNanoHostHarnessOperation(owner, input, owner, PARTICIPANT_OWNER);
       case 'operation.dispatch':
-        return records.dispatchNanoHostHarnessOperation(owner, {
-          sandboxIntegrationBindingRef: input.sandboxIntegrationBindingRef,
-          ...(input.sandboxBindingRef === undefined
-            ? {}
-            : { sandboxBindingRef: input.sandboxBindingRef }),
-          ...(input.observedAt === undefined ? {} : { now: () => input.observedAt! }),
-        });
+        return records.dispatchNanoHostHarnessOperation(
+          owner,
+          {
+            sandboxIntegrationBindingRef: input.sandboxIntegrationBindingRef,
+            ...(input.sandboxBindingRef === undefined
+              ? {}
+              : { sandboxBindingRef: input.sandboxBindingRef }),
+            ...(input.observedAt === undefined ? {} : { now: () => input.observedAt! }),
+          },
+          { owner, participantOwner: PARTICIPANT_OWNER }
+        );
       case 'operation.settle':
-        return records.settleNanoHostHarnessOperation(owner, input);
+        return records.settleNanoHostHarnessOperation(owner, input, owner, PARTICIPANT_OWNER);
       case 'result.acknowledge':
         records.acknowledgeNanoHostHarnessResult(owner, input);
         return null;
@@ -556,12 +585,12 @@ function claimIdleCaptureDrain(
   });
   if (!records.claimIdleCaptureDrainRecord(owner, input))
     throw new Error('Idle capture drain ownership changed.');
-  records.transitionNanoHostParticipantClaims(
-    owner,
-    participant.incarnationId,
-    [participant.id],
-    'seal'
-  );
+  closeSandboxParticipantInTransaction(owner.sqlite, {
+    sandboxRuntimeId: participant.incarnationId,
+    participantId: participant.id,
+    phase: 'begin',
+    timestamp: new Date().toISOString(),
+  });
 }
 
 /** Derives the work slot that a sealed successor actually gets from the seal owner's storage bindings. */

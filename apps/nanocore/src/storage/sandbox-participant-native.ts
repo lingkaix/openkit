@@ -591,8 +591,8 @@ export function bindIdleParticipantInTransaction(
 export function closeSandboxParticipantInTransaction(
   sqlite: Database.Database,
   input: {
-    readonly workspaceId: string;
-    readonly dbGeneration: number;
+    readonly workspaceId?: string;
+    readonly dbGeneration?: number;
     readonly sandboxRuntimeId: string;
     readonly participantId: string;
     readonly phase: 'begin' | 'dispose';
@@ -624,17 +624,22 @@ export function closeSandboxParticipantInTransaction(
       }
       const member = db
         .prepare(
-          `SELECT state FROM sandbox_participants
-           WHERE workspace_id = ? AND db_generation = ? AND sandbox_id = ?
-             AND sandbox_incarnation = ? AND participant_id = ?`
+          `SELECT state, workspace_id AS workspaceId, db_generation AS dbGeneration
+           FROM sandbox_participants
+           WHERE (? IS NULL OR workspace_id = ?) AND (? IS NULL OR db_generation = ?)
+             AND sandbox_id = ? AND sandbox_incarnation = ? AND participant_id = ?`
         )
         .get(
-          input.workspaceId,
-          input.dbGeneration,
+          input.workspaceId ?? null,
+          input.workspaceId ?? null,
+          input.dbGeneration ?? null,
+          input.dbGeneration ?? null,
           sandboxLocator,
           input.sandboxRuntimeId,
           input.participantId
-        ) as { readonly state: string } | undefined;
+        ) as
+        | { readonly state: string; readonly workspaceId: string; readonly dbGeneration: number }
+        | undefined;
       if (!member) {
         throw new Error('SandboxParticipant row was not found.');
       }
@@ -647,7 +652,13 @@ export function closeSandboxParticipantInTransaction(
         }
         return {
           kind: 'proceed',
-          evidence: { sandbox, edgeId: 'J1' as 'J1' | 'J2', willReturnToReady: false },
+          evidence: {
+            sandbox,
+            workspaceId: member.workspaceId,
+            dbGeneration: member.dbGeneration,
+            edgeId: 'J1' as 'J1' | 'J2',
+            willReturnToReady: false,
+          },
         };
       }
       if (member.state === 'disposed') {
@@ -673,7 +684,16 @@ export function closeSandboxParticipantInTransaction(
         remaining.count === 0 &&
         sandbox.wholeRetirementPinned === 0 &&
         sandbox.lifecycleState === 'open';
-      return { kind: 'proceed', evidence: { sandbox, edgeId: 'J2' as const, willReturnToReady } };
+      return {
+        kind: 'proceed',
+        evidence: {
+          sandbox,
+          workspaceId: member.workspaceId,
+          dbGeneration: member.dbGeneration,
+          edgeId: 'J2' as const,
+          willReturnToReady,
+        },
+      };
     },
     ({ sandbox, edgeId, willReturnToReady }) => {
       const versionEvidence = {
@@ -704,7 +724,7 @@ export function closeSandboxParticipantInTransaction(
         });
       }
     },
-    (db, { sandbox, edgeId, willReturnToReady }) => {
+    (db, { sandbox, workspaceId, dbGeneration, edgeId, willReturnToReady }) => {
       const fromState = edgeId === 'J1' ? 'claimed' : 'closing';
       const toState = edgeId === 'J1' ? 'closing' : 'disposed';
       const changed = db
@@ -716,8 +736,8 @@ export function closeSandboxParticipantInTransaction(
         )
         .run(
           toState,
-          input.workspaceId,
-          input.dbGeneration,
+          workspaceId,
+          dbGeneration,
           sandboxLocator,
           input.sandboxRuntimeId,
           input.participantId,

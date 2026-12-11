@@ -124,7 +124,6 @@ import {
   expireNanoHostSealedInspectionSlot,
   readIdleSandboxHarnesses,
   readNanoHostReadyBindingCleanup,
-  removeNanoHostSandboxRuntimeByBinding,
   sealRc2SandboxHarnessIngress,
   transitionNanoHostParticipantClaims,
 } from '../runtime/nanohost-harness-records.js';
@@ -6944,14 +6943,6 @@ function applyWorkerRetirementCoverage(
       },
       timestamp: observedAt,
     });
-    transitionNanoHostParticipantClaims(
-      db,
-      placement.incarnationId,
-      roster.rows
-        .filter((member) => member.state === 'closing')
-        .map((member) => member.participant_id),
-      'dispose'
-    );
     // Principal proves the live pin; it is not part of the retained coverage receipt.
     const members = roster.rows.map(
       ({ state: _state, schema_version: _version, principal_id: _principal, ...member }) =>
@@ -7311,33 +7302,41 @@ function disposeIdleRetirementMembers(
       )
     )
       throw new ControlProductPreconditionError();
-    transitionNanoHostParticipantClaims(
-      owner,
-      incarnationId,
-      roster.rows
-        .filter((member) => member.state === 'claimed')
-        .map((member) => member.participant_id),
-      'seal'
-    );
-    transitionNanoHostParticipantClaims(
-      owner,
-      incarnationId,
-      roster.rows
-        .filter((member) => member.state !== 'disposed')
-        .map((member) => member.participant_id),
-      'dispose'
-    );
+    if (!qualified) {
+      transitionNanoHostParticipantClaims(
+        owner,
+        incarnationId,
+        roster.rows
+          .filter((member) => member.state === 'claimed')
+          .map((member) => member.participant_id),
+        'seal'
+      );
+      transitionNanoHostParticipantClaims(
+        owner,
+        incarnationId,
+        roster.rows
+          .filter((member) => member.state !== 'disposed')
+          .map((member) => member.participant_id),
+        'dispose'
+      );
+      return;
+    }
   }
   if (!qualified) return;
-  // S13: member disposal, the Volume transition and the slot release commit together.
-  releaseWorkerStorageAttachment(owner, {
-    attachmentGeneration: storage.attachmentGeneration,
-    cleanupProved: true,
-    expectedRevision: storage.revision,
+  // S13: member disposal (J1/J2), Volume V2 release, and Stopped retention commit atomically.
+  completeSandboxStopAtomicInTransaction(owner.sqlite, {
+    sandboxRuntimeId: incarnationId,
     sandboxBindingRef: anchor.sandboxBindingRef,
-    storageRef: storage.storageRef,
+    workspaceCleanupReadbackVerified: true,
+    proofKind: 'host_fence_or_watermark',
+    storageSettlement: {
+      storageRef: storage.storageRef,
+      expectedRevision: storage.revision,
+      attachmentGeneration: storage.attachmentGeneration,
+      outcome: 'available',
+    },
+    timestamp: new Date().toISOString(),
   });
-  removeNanoHostSandboxRuntimeByBinding(owner, anchor.sandboxBindingRef);
 }
 
 /** Decides the original S5 join with the Native writer and its pinned read-only Core peer. */

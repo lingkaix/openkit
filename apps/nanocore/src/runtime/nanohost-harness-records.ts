@@ -29,10 +29,54 @@ import { commandInputHash } from '../storage/control-store-input.js';
 import { readProduct } from '../storage/control-store-product-records.js';
 import { type CoreDb, readWorkspaceLifecycle, type WorkspaceDb } from '../storage/db.js';
 import { requireNanoHostObservation } from '../storage/nanohost-observation.js';
+import type {
+  JoinSandboxParticipantInput,
+} from '../storage/sandbox-participant-native.js';
 import {
   beginSandboxStopInTransaction,
   completeSandboxStopAtomicInTransaction,
 } from '../storage/sandbox-stop-atomic.js';
+
+/** Worker-injected SandboxParticipant & P3 slot owner callbacks (keeps P08 native writers Worker-only). */
+export interface NanoHostParticipantOwner {
+  readonly joinParticipant: (
+    sqlite: Database.Database,
+    input: JoinSandboxParticipantInput
+  ) => unknown;
+  readonly closeParticipant: (
+    sqlite: Database.Database,
+    input: {
+      readonly workspaceId?: string;
+      readonly dbGeneration?: number;
+      readonly sandboxRuntimeId: string;
+      readonly participantId: string;
+      readonly phase: 'begin' | 'dispose';
+      readonly timestamp: string;
+    }
+  ) => unknown;
+  readonly withdrawP3Inspection: (
+    sqlite: Database.Database,
+    input: {
+      readonly harnessInstanceId: string;
+      readonly operationId: string;
+      readonly sequence: number;
+      readonly firstCarriage: boolean;
+      readonly reason: string;
+      readonly timestamp: string;
+    }
+  ) => unknown;
+  readonly settleP3Operation: (
+    sqlite: Database.Database,
+    input: {
+      readonly harnessInstanceId: string;
+      readonly operationId: string;
+      readonly sequence: number;
+      readonly resultJson: string;
+      readonly resultFingerprint: string;
+      readonly timestamp: string;
+    }
+  ) => 'settled' | 'replayed';
+}
 import {
   applyNanoHostWorkerSubmission,
   type NanoHostRecoveryLease,
@@ -1428,7 +1472,8 @@ export function prepareNanoHostHarnessOperation(
 export function queueNanoHostHarnessOperation(
   coreDb: CoreDb,
   input: QueueNanoHostHarnessOperationInput,
-  owner: NanoHostHarnessDb = coreDb
+  owner: NanoHostHarnessDb = coreDb,
+  participantOwner?: NanoHostParticipantOwner
 ): number {
   const body = requireHarnessOperationBody(input.operation, input.body);
 
@@ -1474,7 +1519,15 @@ export function queueNanoHostHarnessOperation(
     if (input.participantClaim) {
       if (input.operation !== 'session.open' || !owner.sqlite.inTransaction)
         throw new Error('Participant claim requires the original Native launch transaction.');
-      claimRc2SandboxParticipant(coreDb, owner, harness, command, input.participantClaim);
+      claimRc2SandboxParticipant(
+        coreDb,
+        owner,
+        harness,
+        command,
+        input.participantClaim,
+        input.timestamp,
+        participantOwner
+      );
     }
     const update = owner.sqlite
       .prepare(
@@ -1508,7 +1561,9 @@ function claimRc2SandboxParticipant(
   owner: NanoHostHarnessDb,
   harness: HarnessRow,
   command: NanoHostHarnessCommand,
-  claim: NonNullable<QueueNanoHostHarnessOperationInput['participantClaim']>
+  claim: NonNullable<QueueNanoHostHarnessOperationInput['participantClaim']>,
+  timestamp: string,
+  participantOwner?: NanoHostParticipantOwner
 ): void {
   const attempt = requireSchedulerExecutionAttempt(coreDb, claim.attemptId);
   const backend = getWorkerBackendSession(owner, attempt.attemptId);
@@ -1628,47 +1683,41 @@ function claimRc2SandboxParticipant(
   const participantId = allocateEntityId('sp');
   // Locator only. No process group or guest-supplied PID is accepted as an observation.
   const locator = `pg-${sha256CanonicalJson([placement.originalEpoch, incarnationId, participantId])}`;
-  owner.sqlite
-    .prepare(`INSERT INTO sandbox_participants (
-      workspace_id, db_generation, sandbox_id, sandbox_incarnation, participant_id,
-      agent_session_id, agent_id, thread_id, turn_id, run_occurrence_id,
-      task_id, goal_id, principal_id, role, sharing_group, exposure_digest, exposure_version,
-      physical_group_id, original_launch_ref, launch_spec_digest, original_placement_ref,
-      attempt_id, volume_id, volume_generation, storage_ref, attachment_generation, work_slot_ref,
-      agent_session_runtime_binding_id, harness_instance_id, harness_sequence, state, schema_version
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'worker', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'claimed', ?)`)
-    .run(
-      attempt.workspaceId,
-      workspace.generation,
-      nanoHostSandboxId(incarnationId),
-      incarnationId,
-      participantId,
-      attempt.agentSessionId,
-      claim.agentId,
-      attempt.threadId,
-      attempt.turnId,
-      attempt.attemptId,
-      admission.workerStorageChoice?.taskId ?? null,
-      admission.workerStorageChoice?.goalId ?? null,
-      principalId,
-      bindingId,
-      claim.exposureDigest,
-      backend.packageSnapshotId,
-      locator,
-      command.operationId,
-      sha256CanonicalJson(command.body),
-      placement.originalPlacementRef,
-      attempt.attemptId,
-      placement.attachment.volumeId,
-      placement.attachment.volumeGeneration,
-      placement.attachment.storageRef,
-      placement.attachment.attachmentGeneration,
-      workSlotRef,
-      bindingId,
-      harness.harness_instance_id,
-      command.sequence,
-      writeRetainedV1({}).schemaVersion
-    );
+  if (!participantOwner) {
+    throw new Error('Participant JOIN requires the admitted SandboxParticipant owner.');
+  }
+  participantOwner.joinParticipant(owner.sqlite, {
+    participantId,
+    workspaceId: attempt.workspaceId,
+    dbGeneration: workspace.generation,
+    sandboxRuntimeId: incarnationId,
+    agentSessionId: attempt.agentSessionId,
+    agentId: claim.agentId,
+    threadId: attempt.threadId,
+    turnId: attempt.turnId,
+    runOccurrenceId: attempt.attemptId,
+    taskId: admission.workerStorageChoice?.taskId ?? null,
+    goalId: admission.workerStorageChoice?.goalId ?? null,
+    principalId,
+    role: 'worker',
+    sharingGroup: bindingId,
+    exposureDigest: claim.exposureDigest,
+    exposureVersion: backend.packageSnapshotId,
+    physicalGroupId: locator,
+    originalLaunchRef: command.operationId,
+    launchSpecDigest: sha256CanonicalJson(command.body),
+    originalPlacementRef: placement.originalPlacementRef,
+    attemptId: attempt.attemptId,
+    volumeId: placement.attachment.volumeId,
+    volumeGeneration: placement.attachment.volumeGeneration,
+    storageRef: placement.attachment.storageRef,
+    attachmentGeneration: placement.attachment.attachmentGeneration,
+    workSlotRef,
+    agentSessionRuntimeBindingId: bindingId,
+    harnessInstanceId: harness.harness_instance_id,
+    harnessSequence: command.sequence,
+    timestamp,
+  });
 }
 
 /** Reads the charged original for an exact rc2 launch or same-participant Turn. */
@@ -1986,7 +2035,10 @@ function selectNanoHostHarnessDispatch(
 export function dispatchNanoHostHarnessOperation(
   coreDb: CoreDb,
   input: DispatchNanoHostHarnessOperationInput,
-  admitted?: { readonly owner: NanoHostHarnessDb }
+  admitted?: {
+    readonly owner: NanoHostHarnessDb;
+    readonly participantOwner?: NanoHostParticipantOwner;
+  }
 ): NanoHostHarnessCommand | null {
   const owner = admitted?.owner ?? coreDb;
   try {
@@ -2038,7 +2090,8 @@ export function dispatchNanoHostHarnessOperation(
           harness,
           harness.operation_id,
           harness.operation_sequence,
-          now
+          now,
+          admitted?.participantOwner
         );
       else setHarnessUnknown(owner, harness.harness_instance_id, now, 'queued');
       return null;
@@ -2180,7 +2233,8 @@ export function dispatchNanoHostHarnessOperation(
 /** Expires one exact queued command before it can be delivered. */
 export function expireNanoHostHarnessQueuedOperation(
   owner: NanoHostHarnessDb,
-  input: ExpireNanoHostHarnessQueuedOperationInput
+  input: ExpireNanoHostHarnessQueuedOperationInput,
+  participantOwner?: NanoHostParticipantOwner
 ): void {
   try {
     const harness = requireHarnessByBinding(owner, input.harnessBindingRef);
@@ -2208,7 +2262,8 @@ export function expireNanoHostHarnessQueuedOperation(
         harness,
         expected.operationId,
         expected.sequence,
-        input.timestamp
+        input.timestamp,
+        participantOwner
       );
       return;
     }
@@ -2224,8 +2279,20 @@ function withdrawUndispatchedInspection(
   harness: HarnessRow,
   operationId: string,
   sequence: number,
-  timestamp: string
+  timestamp: string,
+  participantOwner?: NanoHostParticipantOwner
 ): void {
+  if (participantOwner) {
+    participantOwner.withdrawP3Inspection(owner.sqlite, {
+      harnessInstanceId: harness.harness_instance_id,
+      operationId,
+      sequence,
+      firstCarriage: true,
+      reason: 'undispatched_inspection_expiry',
+      timestamp,
+    });
+    return;
+  }
   const removed = owner.sqlite
     .prepare(`UPDATE harness_instance_records
       SET operation_state='idle', operation=NULL, operation_id=NULL, operation_sequence=NULL,
@@ -2247,7 +2314,8 @@ function withdrawUndispatchedInspection(
 export function settleNanoHostHarnessOperation(
   coreDb: CoreDb,
   input: SettleNanoHostHarnessOperationInput,
-  admittedOwner?: NanoHostHarnessDb
+  admittedOwner?: NanoHostHarnessDb,
+  participantOwner?: NanoHostParticipantOwner
 ): 'settled' | 'replayed' {
   input = { ...input, result: HarnessResultEnvelopeReaderSchema.parse(input.result) };
   const owner = admittedOwner ?? coreDb;
@@ -2378,27 +2446,25 @@ export function settleNanoHostHarnessOperation(
         throw new Error('NanoHost Harness unknown receipt changed concurrently.');
     } else {
       if (input.result.disposition === 'succeeded') {
-        projectSuccessfulResult(owner, harness, input.result.body, input.timestamp);
-      }
-      const update = owner.sqlite
-        .prepare(
-          `UPDATE harness_instance_records
-         SET operation_state = 'settled', result_json = ?, result_fingerprint = ?,
-             next_sequence = next_sequence + 1, updated_at = ?
-         WHERE harness_instance_id = ? AND operation_state = 'dispatched'
-           AND operation_id = ? AND operation_sequence = ?`
-        )
-        .run(
-          resultJson,
-          sha256Hex(resultJson),
+        projectSuccessfulResult(
+          owner,
+          harness,
+          input.result.body,
           input.timestamp,
-          harness.harness_instance_id,
-          input.result.operationId,
-          input.result.sequence
+          participantOwner
         );
-      if (update.changes !== 1) {
-        throw new Error('NanoHost Harness result settlement changed concurrently.');
       }
+      if (!participantOwner) {
+        throw new Error('Harness P3 settlement requires the admitted SandboxParticipant owner.');
+      }
+      participantOwner.settleP3Operation(owner.sqlite, {
+        harnessInstanceId: harness.harness_instance_id,
+        operationId: input.result.operationId,
+        sequence: input.result.sequence,
+        resultJson,
+        resultFingerprint: sha256Hex(resultJson),
+        timestamp: input.timestamp,
+      });
     }
   } catch (error) {
     throw error;
@@ -2429,7 +2495,8 @@ function projectSuccessfulResult(
   owner: NanoHostHarnessDb,
   harness: HarnessRow,
   body: Readonly<Record<string, unknown>>,
-  timestamp: string
+  timestamp: string,
+  participantOwner?: NanoHostParticipantOwner
 ): void {
   const command = readJsonObject(harness.command_body_json ?? '{}');
   if (harness.operation === 'turn.steer') {
@@ -2465,7 +2532,16 @@ function projectSuccessfulResult(
     if (warm) {
       if (body.childState !== 'absent')
         throw new Error('Warm member close must prove the original child stopped.');
-      transitionNanoHostParticipantClaims(owner, warm.incarnationId, [warm.id], 'dispose');
+      if (participantOwner) {
+        participantOwner.closeParticipant(owner.sqlite, {
+          sandboxRuntimeId: warm.incarnationId,
+          participantId: warm.id,
+          phase: 'dispose',
+          timestamp,
+        });
+      } else {
+        transitionNanoHostParticipantClaims(owner, warm.incarnationId, [warm.id], 'dispose');
+      }
     }
     const removed = owner.sqlite
       .prepare(
