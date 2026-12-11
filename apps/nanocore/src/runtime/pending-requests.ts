@@ -989,35 +989,18 @@ export function claimOrRefuseGrant(
       return { applied: 'ended' as const, record: ended };
     }
     if (evaluation.outcome === 'refuse') {
-      verifyLifecycleGate({
-        ownerModule: 'History',
-        object: 'Gate',
-        edgeId: 'G_2',
-        originalKey: requestId,
-        currentState: 'Pending',
-        nextState: 'Denied',
-        versionEvidence: { kind: 'revision', expected: 1, actual: 1 },
-        liveAuthority: true,
+      const denied = endPendingRequest(sqlite, requestId, {
+        state: 'resolved',
+        ending: null,
+        event: null,
+        actor,
+        now,
+        disposition: 'denied-not-executed',
+        reason: evaluation.reason,
+        decisionContext,
       });
-      const result = sqlite
-        .prepare(
-          `UPDATE pending_requests
-           SET state = 'resolved', resolution = 'granted', deciding_actor_kind = ?, deciding_actor_id = ?,
-               decided_at = ?, deciding_actor_context_json = ?, claim = 'unclaimed', disposition = 'denied-not-executed',
-               disposition_reason = ?, updated_at = ?
-           WHERE request_id = ? AND state = 'pending' AND claim = 'unclaimed'`
-        )
-        .run(
-          actor.kind,
-          actor.id,
-          now,
-          decisionContext ? JSON.stringify(decisionContext) : null,
-          evaluation.reason,
-          now,
-          requestId
-        );
-      const record = readPendingRequest(sqlite, requestId) ?? current;
-      return { applied: result.changes === 1 ? ('refused' as const) : ('lost' as const), record };
+      const record = denied ?? readPendingRequest(sqlite, requestId) ?? current;
+      return { applied: denied ? ('refused' as const) : ('lost' as const), record };
     }
     verifyLifecycleGate({
       ownerModule: 'History',
@@ -1049,26 +1032,7 @@ export function claimOrRefuseGrant(
     const record = readPendingRequest(sqlite, requestId) ?? current;
     return { applied: result.changes === 1 ? ('claimed' as const) : ('lost' as const), record };
   });
-  // The existing refuse statement records the caller reason. G_2 stores resolution Denied on that same call.
-  const prepareDescriptor = Object.getOwnPropertyDescriptor(sqlite, 'prepare');
-  const prepared = sqlite.prepare.bind(sqlite);
-  Object.defineProperty(sqlite, 'prepare', {
-    configurable: true,
-    writable: true,
-    value: (sql: string) =>
-      prepared(
-        sql.includes("resolution = 'granted'") &&
-          sql.includes("disposition = 'denied-not-executed'")
-          ? sql.replace("resolution = 'granted'", "resolution = 'denied'")
-          : sql
-      ),
-  });
-  try {
-    return step();
-  } finally {
-    if (prepareDescriptor) Object.defineProperty(sqlite, 'prepare', prepareDescriptor);
-    else Reflect.deleteProperty(sqlite, 'prepare');
-  }
+  return step();
 }
 
 /**
@@ -2425,13 +2389,19 @@ function endPendingRequest(
   sqlite: Database.Database,
   requestId: string,
   input: {
-    readonly ending: PendingRequestEnding;
+    readonly ending: PendingRequestEnding | null;
     readonly event: string | null;
     readonly actor: PendingRequestActor;
     readonly now: string;
+    readonly state?: 'resolved' | 'ended';
+    readonly disposition?: 'denied-not-executed' | null;
+    readonly reason?: string | null;
+    readonly decisionContext?: Actor | undefined;
   }
 ): PendingRequestRecord | null {
-  if (!readPendingRequest(sqlite, requestId)) return null;
+  const current = readPendingRequest(sqlite, requestId);
+  if (!current || current.state !== 'pending' || current.claim !== 'unclaimed') return null;
+  // The row's update time is the decision revision. schema_version only names the stored format.
   verifyLifecycleGate({
     ownerModule: 'History',
     object: 'Gate',
@@ -2439,22 +2409,34 @@ function endPendingRequest(
     originalKey: requestId,
     currentState: 'Pending',
     nextState: 'Denied',
-    versionEvidence: { kind: 'revision', expected: 1, actual: 1 },
+    versionEvidence: { kind: 'generation', expected: current.updatedAt, actual: current.updatedAt },
     liveAuthority: true,
   });
+  const state = input.state ?? 'ended';
+  const resolution = state === 'resolved' ? 'denied' : null;
   const result = sqlite
     .prepare(
       `UPDATE pending_requests
-       SET state = 'ended', ending = ?, invalidating_event = ?, ending_actor_kind = ?,
-           ending_actor_id = ?, ended_at = ?, updated_at = ?
+       SET state = ?, resolution = ?, deciding_actor_kind = ?, deciding_actor_id = ?,
+           decided_at = ?, deciding_actor_context_json = ?, claim = 'unclaimed',
+           ending = ?, invalidating_event = ?, ending_actor_kind = ?, ending_actor_id = ?,
+           ended_at = ?, disposition = ?, disposition_reason = ?, updated_at = ?
        WHERE request_id = ? AND state = 'pending' AND claim = 'unclaimed'`
     )
     .run(
+      state,
+      resolution,
+      resolution ? input.actor.kind : null,
+      resolution ? input.actor.id : null,
+      resolution ? input.now : null,
+      resolution && input.decisionContext ? JSON.stringify(input.decisionContext) : null,
       input.ending,
       input.event,
-      input.actor.kind,
-      input.actor.id,
-      input.now,
+      input.ending ? input.actor.kind : null,
+      input.ending ? input.actor.id : null,
+      input.ending ? input.now : null,
+      input.disposition ?? null,
+      input.reason ?? null,
       input.now,
       requestId
     );
