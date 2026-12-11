@@ -2324,26 +2324,33 @@ impl EpochCoordinator {
 
     /// Unwinds only the original admission after a definite no-Sandbox result.
     pub(crate) fn retire_unmaterialized_incarnation(&mut self, request: &LifecycleEffectRequest) {
-        if let Some(bindings) = self.incarnation_bindings_mut() {
-            let matching_id = bindings
+        let matching_id = self.incarnation_bindings().and_then(|bindings| {
+            bindings
                 .admitted_slots
                 .iter()
                 .find(|(_, inc)| {
                     inc.original_request == request.request_id()
                         && inc.attempt == request.attempt_lineage()
                 })
-                .map(|(k, _)| k.clone());
-            if let Some(ref key) = matching_id
-                && !self.live_sandboxes.contains_key(key)
+                .map(|(k, _)| k.clone())
+        });
+        let admitted_matches = self.incarnation_bindings().is_some_and(|bindings| {
+            bindings.admitted.as_ref().is_some_and(|incarnation| {
+                incarnation.original_request == request.request_id()
+                    && incarnation.attempt == request.attempt_lineage()
+            })
+        });
+        let slot_is_live = matching_id
+            .as_ref()
+            .is_some_and(|key| self.live_sandboxes.contains_key(key));
+        let clear_current = self.current_sandbox.is_none();
+        if let Some(bindings) = self.incarnation_bindings_mut() {
+            if let Some(key) = matching_id.as_ref()
+                && !slot_is_live
             {
                 bindings.admitted_slots.remove(key);
             }
-            if self.current_sandbox.is_none()
-                && bindings.admitted.as_ref().is_some_and(|incarnation| {
-                    incarnation.original_request == request.request_id()
-                        && incarnation.attempt == request.attempt_lineage()
-                })
-            {
+            if clear_current && admitted_matches {
                 bindings.admitted = bindings.admitted_slots.values().next().cloned();
             }
         }
