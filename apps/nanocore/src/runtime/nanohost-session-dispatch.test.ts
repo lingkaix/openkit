@@ -5262,16 +5262,11 @@ describe('S4P W6 — M7 occurrence isolation, owner dispatch and native HTTP/2',
     }
   });
 
-  it('carries only the pinned original storage selector and refuses false historical writer results', async () => {
-    const h = await startW6Http2Host(EPOCH_D);
+  it('refuses a replacement proof on the live Delete route and still accepts the exact result', async () => {
+    const h = await startW6Http2Host();
     try {
-      const scope = fixtureIncarnation('s5-pinned-original-storage');
+      const scope = fixtureIncarnation('s5-exact-delete-result');
       const requestId = 'bd'.repeat(32);
-      const originalStorage = {
-        storageRef: 'test-original-storage',
-        scopeDigest: `sha256:${'a'.repeat(64)}`,
-        attachmentGeneration: 2,
-      };
       const consume = vi.fn(async () => undefined);
       const result = h.dispatch.effect({
         kind: 'sandbox.delete',
@@ -5281,48 +5276,24 @@ describe('S4P W6 — M7 occurrence isolation, owner dispatch and native HTTP/2',
           backendSessionId: scope.backendSessionId,
           sandboxId: scope.sandboxId,
         },
-        stopObservation: {
-          original: {
-            ...h.target,
-            physicalEpoch: EPOCH_D,
-            connectionGeneration: 1,
-            deleteRequestId: requestId,
-          },
-          observer: { ...h.target, physicalEpoch: h.epoch, connectionGeneration: 2 },
-          originalStorage,
-        },
         beforeDelivery: () => () => undefined,
         consumeResult: consume,
       });
       void result.catch(() => undefined);
       const route = '/api/nanohost/transport/effects/sandbox.delete';
-      const observation = await h.post(route, {});
-      expect(observation.status).toBe(200);
-      expect(JSON.parse(observation.body)).toMatchObject({
-        ...scopedCommand(scope, requestId),
-        originalStorage,
+      const poll = await h.post(route, {});
+      expect(poll.status).toBe(200);
+      expect(JSON.parse(poll.body)).toMatchObject(scopedCommand(scope, requestId));
+      const exact = deleteProof(scope, requestId, h.epoch);
+      // Original Cleanup Readback: qualification is not an outcome of the original Delete.
+      expect(
+        await h.post(`${route}/result`, { ...exact, proofKind: 'epoch-fenced' })
+      ).toMatchObject({
+        status: 409,
       });
-      const verdict = {
-        ...deleteProof(scope, requestId, h.epoch),
-        originPhysicalEpoch: EPOCH_D,
-        proofKind: 'epoch-fenced',
-      };
-      for (const metadata of [
-        verdict,
-        {
-          ...verdict,
-          writerObservation: { ...originalStorage, state: 'detached', attachmentGeneration: 3 },
-        },
-      ]) {
-        expect(await h.post(`${route}/result`, metadata)).toMatchObject({ status: 409 });
-        expect(consume).not.toHaveBeenCalled();
-      }
-      const writerObservation = { ...originalStorage, state: 'detached' };
-      expect(await h.post(`${route}/result`, { ...verdict, writerObservation })).toEqual({
-        status: 204,
-        body: '',
-      });
-      expect(await result).toMatchObject({ writerObservation });
+      expect(consume).not.toHaveBeenCalled();
+      expect(await h.post(`${route}/result`, exact)).toEqual({ status: 204, body: '' });
+      expect(await result).toMatchObject(consumedDelete(scope, h.epoch));
       expect(consume).toHaveBeenCalledTimes(1);
       expect(await h.post(route, {})).toEqual({ status: 204, body: '' });
     } finally {
@@ -5405,14 +5376,6 @@ describe('S4P W6 — M7 occurrence isolation, owner dispatch and native HTTP/2',
       expect(firstPoll.status).toBe(200);
       expect(JSON.parse(firstPoll.body)).toMatchObject(scopedCommand(scope, requestId));
       const route = '/api/nanohost/transport/effects/sandbox.delete/result';
-      expect(
-        await h.post(route, {
-          state: 'stop-pending',
-          reasonCode: 'older-epoch-stop-unproved',
-          requestId,
-        })
-      ).toMatchObject({ status: 409 });
-      expect(consumeResult).not.toHaveBeenCalled();
       expect(
         await h.post(route, {
           state: 'stop-pending',

@@ -185,20 +185,13 @@ function exactDeleteResult(
   } as const;
 }
 
-/** Forms the fixture double's physical stop proof, including a successor Epoch observation when pinned. */
+/** Forms the fixture double's same-Epoch physical Stop proof. */
 function fixtureDeleteResult(request: NanoHostSessionEffectRequest) {
-  const command = {
+  return exactDeleteResult({
     requestId: request.requestId!,
     sandboxId: String(request.input.sandboxId),
     incarnationId: String(request.input.incarnationId),
-  };
-  const observation = request.stopObservation;
-  if (!observation) return exactDeleteResult(command);
-  return {
-    ...exactDeleteResult(command, observation.original.physicalEpoch),
-    proofKind: 'epoch-fenced',
-    observingPhysicalEpoch: observation.observer.physicalEpoch,
-  } as const;
+  });
 }
 
 /** Reuses the factory tests' fixed-effect double; native work and host effects are outside this crossing. */

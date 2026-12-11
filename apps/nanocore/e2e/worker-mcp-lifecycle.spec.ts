@@ -176,7 +176,16 @@ interface EffectCommand {
   relativePath: string;
   presence: string;
   slot: string;
-  storage: { targets: Array<{ target: string; initialized?: boolean }>; [key: string]: unknown };
+  storageRef: string;
+  attachmentGeneration: number;
+  storage: {
+    storageRef: string;
+    attachmentGeneration: number;
+    scopeDigest: string;
+    layoutDigest: string;
+    targets: Array<{ target: string; volumeRef: string; initialized?: boolean }>;
+    [key: string]: unknown;
+  };
   body: {
     agentSessionId: string;
     workspaceId: string;
@@ -439,9 +448,8 @@ async function runPublicWorkerMcpLifecycleBody(resources: LifecycleCaseResources
       expectedMcpCalls: 3,
       priorArtifact: { artifactId: firstTurn.artifactId, turnId: firstTurn.turnId },
       startupPredecessor: {
-        sandboxId: siblingTurn.sandboxId,
         incarnationId: siblingTurn.incarnationId,
-        physicalEpoch: siblingTurn.physicalEpoch,
+        storage: siblingTurn.storage,
       },
       setMcpServerPid,
     });
@@ -595,7 +603,7 @@ async function runPublicWorkerMcpTurn(input: {
     integrationBindingRef: string;
   };
   reusableHandle?: boolean;
-  startupPredecessor?: { sandboxId: string; incarnationId: string; physicalEpoch: string };
+  startupPredecessor?: { incarnationId: string; storage: EffectCommand['storage'] };
   setMcpServerPid: (pid: number) => void;
 }) {
   const { app, h2, workspaceId, threadId, requestId, callFile, expectedMcpCalls, setMcpServerPid } =
@@ -704,20 +712,26 @@ async function runPublicWorkerMcpTurn(input: {
     assert.ok(sandboxDeleted, 'Retiring Sandbox sandbox.delete was not dispatched.');
   }
   if (input.startupPredecessor) {
-    const { command, response } = await waitForEffect(h2, 'sandbox.delete', () => taskFailure);
-    const original = input.startupPredecessor;
-    assert.equal(header(response, 'x-openkit-origin-physical-epoch'), original.physicalEpoch);
-    assert.equal(command.sandboxId, original.sandboxId);
-    assert.equal(command.incarnationId, original.incarnationId);
+    // R0-P7/P11: the ready successor proves physical absence without a historical Delete.
+    const { command } = await waitForEffect(h2, 'storage.inspect', () => taskFailure);
+    const storage = input.startupPredecessor.storage;
+    assert.equal(command.storageRef, storage.storageRef);
+    assert.equal(command.attachmentGeneration, storage.attachmentGeneration);
     assert.equal((await pollEffect(h2, 'bridge.close')).status, 204);
-    await settleJsonEffect(h2, 'sandbox.delete', {
+    assert.equal((await pollEffect(h2, 'sandbox.delete')).status, 204);
+    await settleJsonEffect(h2, 'storage.inspect', {
       requestId: command.requestId,
-      sandboxId: original.sandboxId,
-      incarnationId: original.incarnationId,
-      state: 'deleted',
-      proofKind: 'epoch-fenced',
-      originPhysicalEpoch: original.physicalEpoch,
-      observingPhysicalEpoch: input.physicalEpoch,
+      storageRef: storage.storageRef,
+      state: 'available',
+      attachment: null,
+      scopeDigest: storage.scopeDigest,
+      layoutDigest: storage.layoutDigest,
+      capacity: { availableBytes: 1024, totalBytes: 2048 },
+      targets: storage.targets.map(({ target, volumeRef }) => ({
+        target,
+        volumeRef,
+        initialized: true,
+      })),
     });
   }
   const image = await waitForEffect(h2, 'image.acquire', () => taskFailure);
@@ -745,6 +759,10 @@ async function runPublicWorkerMcpTurn(input: {
   const sandbox = await waitForEffect(h2, 'sandbox.create', () => taskFailure);
   const sandboxId = requireString(sandbox.command.sandboxId, 'Sandbox id');
   const incarnationId = requireString(sandbox.command.incarnationId, 'Sandbox incarnation');
+  if (input.startupPredecessor) {
+    assert.notEqual(incarnationId, input.startupPredecessor.incarnationId);
+    assert.equal((await pollEffect(h2, 'sandbox.delete')).status, 204);
+  }
   await settleJsonEffect(h2, 'sandbox.create', {
     requestId: sandbox.command.requestId,
     ...stockCreateReceipt({ ...sandbox.command }, input.physicalEpoch).live,
@@ -1246,6 +1264,7 @@ async function runPublicWorkerMcpTurn(input: {
     integrationBindingRef,
     incarnationId,
     physicalEpoch: input.physicalEpoch,
+    storage: sandbox.command.storage,
     artifactId,
   };
 }

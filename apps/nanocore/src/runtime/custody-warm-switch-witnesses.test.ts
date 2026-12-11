@@ -56,6 +56,7 @@ import {
 } from '../test-support/native-environment.js';
 import { createNativeTaskAdmissionFixture } from '../test-support/native-task-admission.js';
 import { createTestQueueEntry } from '../test-support/scheduler-admissions.js';
+import { stockReleasedWriterInspection } from '../test-support/stock-nanohost-peer.js';
 import {
   closeTestCoreDb,
   createTestCoreDb,
@@ -94,6 +95,7 @@ import { getNanoHostRuntimeTarget } from './nanohost-runtime-target.js';
 import type { NanoHostSessionEffectRequest } from './nanohost-session-dispatch.js';
 import { getWorkerBackendSession } from './worker-backend-session-records.js';
 import { WorkerControlGatewayError } from './worker-control-gateway.js';
+import { getWorkerStorageBinding } from './worker-storage-binding-records.js';
 import { listWorkspaceReconciliationRecords } from './workspace-reconciliation-read.js';
 
 /** Counts capture-gate runs on Main; the storage worker runs the gate for every NanoHost owner. */
@@ -631,8 +633,19 @@ describe('Astra custody mounted-file regressions', () => {
   );
 });
 
-/** Advances the admitted target and models only the Host's original writer-detachment result. */
-async function observeNextEpoch(f: Awaited<ReturnType<typeof createWarmSwitchFixture>>) {
+/** Advances the admitted target and serves the original writer's detached state. */
+async function observeNextEpoch(
+  f: Awaited<ReturnType<typeof createWarmSwitchFixture>>,
+  creatorAttemptId: string
+) {
+  const { attachment, binding } = readAdmittedTestNanoHost(f.coreDb, (sqlite) => {
+    const attachment = getWorkerBackendSession({ sqlite }, creatorAttemptId)?.originalPlacement
+      ?.attachment;
+    if (attachment?.kind !== 'attached') throw new Error('Original Create lacks its writer pin.');
+    const binding = getWorkerStorageBinding({ sqlite }, attachment);
+    if (!binding) throw new Error('Original Create lacks its retained writer.');
+    return { attachment, binding };
+  });
   const original = readAdmittedTestNanoHost(f.coreDb, (sqlite) =>
     getNanoHostRuntimeTarget({ sqlite }, 'target_local')
   )!;
@@ -662,30 +675,25 @@ async function observeNextEpoch(f: Awaited<ReturnType<typeof createWarmSwitchFix
     freshEmpty: true,
     predecessorFenced: true,
   });
-  const attempts: unknown[] = [];
+  const inspections: NanoHostSessionEffectRequest['input'][] = [];
   const dispatch = f.native.sessionDispatch.effect.bind(f.native.sessionDispatch);
   const observed = vi
     .spyOn(f.native.sessionDispatch, 'effect')
     .mockImplementation(async (first: object, carried?: NanoHostSessionEffectRequest) => {
       const request = carried ?? (first as NanoHostSessionEffectRequest);
-      const stop = request.stopObservation;
-      if (!stop) return carried ? dispatch(first, carried) : dispatch(request);
-      attempts.push(request.input.leaseId);
-      const writer = stop.originalStorage;
-      if (!writer) throw new Error('Historical Stop request lacks its original writer selector.');
-      const assertCarriage = await request.beforeDelivery?.();
-      if (typeof assertCarriage === 'function') assertCarriage();
-      return {
-        state: 'deleted',
-        proofKind: 'epoch-fenced',
-        incarnationId: request.input.incarnationId,
-        sandboxId: request.input.sandboxId,
-        originPhysicalEpoch: stop.original.physicalEpoch,
-        observingPhysicalEpoch: stop.observer.physicalEpoch,
-        writerObservation: { ...writer, state: 'detached' },
-      };
+      if (request.kind !== 'storage.inspect')
+        return carried ? dispatch(first, carried) : dispatch(request);
+      inspections.push(request.input);
+      return stockReleasedWriterInspection(request, binding);
     });
-  return { attempts, restore: () => observed.mockRestore() };
+  return {
+    inspections,
+    originalWriter: {
+      storageRef: attachment.storageRef,
+      attachmentGeneration: attachment.attachmentGeneration,
+    },
+    restore: () => observed.mockRestore(),
+  };
 }
 
 describe('Astra custody original retirement regressions', () => {
@@ -764,10 +772,11 @@ describe('Astra custody original retirement regressions', () => {
       await a.complete();
       readOriginal = () => f.participant(a.agentSessionId)?.state;
       expect(readOriginal()).toBe('claimed');
-      const observation = await observeNextEpoch(f);
+      const observation = await observeNextEpoch(f, a.attempt.attemptId);
       try {
         await f.admit('c', B);
-        expect(observation.attempts).toEqual([a.attempt.attemptId]);
+        expect(observation.inspections).toEqual([observation.originalWriter]);
+        expect(f.effects('sandbox.delete')).toEqual([]);
         expect(stateAtHandback, 'the writer handback sees a charged original member').toBe(
           'disposed'
         );
@@ -836,19 +845,15 @@ describe('Astra custody original retirement regressions', () => {
       const b = await f.admit('b', A_NEXT);
       expect(f.incarnationOf(b.attempt.attemptId)).toBe(incarnation);
       await b.complete();
-      const observation = await observeNextEpoch(f);
+      const observation = await observeNextEpoch(f, a.attempt.attemptId);
       try {
-        const admitted = await f.admit('c', A_NEXT).then(
-          (c) => ({ c }),
-          (error: unknown) => ({ error })
-        );
-        if ('error' in admitted && observation.attempts.length === 0) throw admitted.error;
+        const admitted = await f.admit('c', A_NEXT);
         expect(
-          observation.attempts,
-          'the original historical Stop must use the creator, not the last member'
-        ).toEqual([a.attempt.attemptId]);
-        if ('error' in admitted) throw admitted.error;
-        expect(f.incarnationOf(admitted.c.attempt.attemptId)).not.toBe(incarnation);
+          observation.inspections,
+          'writer inspection uses the creator placement after warm reuse'
+        ).toEqual([observation.originalWriter]);
+        expect(f.effects('sandbox.delete')).toEqual([]);
+        expect(f.incarnationOf(admitted.attempt.attemptId)).not.toBe(incarnation);
       } finally {
         observation.restore();
       }

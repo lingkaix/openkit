@@ -325,7 +325,7 @@ import {
 import {
   postStockNanoHost,
   withStockIdleDeleteReception,
-  withStockNanoHostStopPeer,
+  stockReleasedWriterInspection,
   stockCreateReceipt,
   stockExactStopProof,
   TEST_NANOHOST_PHYSICAL_EPOCH,
@@ -1563,57 +1563,6 @@ function seedAcceptedRetainedSlot(
   }
 }
 
-/**
- * Carries a startup absence observation through the real S6 dispatcher on the admitted successor.
- * The modeled provider recognizes the immediate predecessor proved absent at startup. It has no older receipts.
- */
-async function observeFactoryPriorEpochStop(
-  coreDb: Awaited<ReturnType<typeof createFactoryCoreDb>>,
-  request: NanoHostSessionEffectRequest,
-  startupPredecessorEpoch: string,
-  beforeReply?: () => void
-) {
-  const observation = request.stopObservation;
-  if (!observation) throw new Error('Expected a read-only historical Stop.');
-  const { original, observer } = observation;
-  return withStockNanoHostStopPeer(coreDb, observer, async (dispatch, client) => {
-    const result = dispatch.effect(request);
-    void result.catch(() => undefined);
-    const path = '/api/nanohost/transport/effects/sandbox.delete';
-    const poll = client.request({
-      ':method': 'POST',
-      ':path': path,
-      'content-type': 'application/json',
-    });
-    const response = once(poll, 'response');
-    poll.end('{}');
-    const [headers] = await response;
-    expect(headers[':status']).toBe(200);
-    expect(headers['x-openkit-origin-physical-epoch']).toBe(original.physicalEpoch);
-    const chunks: Buffer[] = [];
-    for await (const chunk of poll) chunks.push(Buffer.from(chunk));
-    const command = JSON.parse(Buffer.concat(chunks).toString());
-    expect(command).toMatchObject({ ...request.input, requestId: original.deleteRequestId });
-    expect(command.originalStorage).toEqual(observation.originalStorage);
-    beforeReply?.();
-    const proof = startupPredecessorEpoch !== original.physicalEpoch
-      ? { state: 'stop-pending', reasonCode: 'older-epoch-stop-unproved' }
-      : observation.originalStorage
-        ? {
-            ...stockExactStopProof(command, observer.physicalEpoch),
-            originPhysicalEpoch: original.physicalEpoch,
-            proofKind: 'epoch-fenced',
-            writerObservation: { ...observation.originalStorage, state: 'detached' },
-          }
-        : { state: 'stop-pending' };
-    expect((await postStockNanoHost(client, `${path}/result`, {
-      requestId: original.deleteRequestId,
-      ...proof,
-    })).status).toBe(204);
-    return await result;
-  });
-}
-
 /** Seeds one ready RuntimeTarget row and its monotone Host history row in Native SQLite. */
 function seedTestNativeRuntimeTargetRow(
   coreDb: Awaited<ReturnType<typeof createFactoryCoreDb>>,
@@ -1724,7 +1673,6 @@ function createFactoryNanoHostDispatch(
     onInspect?: () => void;
     inspectStorage?: (request: NanoHostSessionEffectRequest) => unknown;
     onRetirement?: () => void;
-    observeStop?: (request: NanoHostSessionEffectRequest) => Promise<unknown>;
     onCollection?: (request: NanoHostSessionEffectRequest) => Promise<Record<string, unknown>>;
     onExport?: (request: NanoHostSessionEffectRequest) => Promise<Record<string, unknown>>;
     physicalEpoch?: string | (() => string);
@@ -1733,10 +1681,6 @@ function createFactoryNanoHostDispatch(
   return {
     async effect(requestOrConnection: object, carriedRequest?: NanoHostSessionEffectRequest) {
       const request = carriedRequest ?? (requestOrConnection as NanoHostSessionEffectRequest);
-      if (request.stopObservation) {
-        if (!hooks.observeStop) throw new Error('No provider startup proof for the historical Stop.');
-        return hooks.observeStop(request);
-      }
       effects.push(request);
       if (request.kind === 'storage.inspect' && hooks.inspectStorage)
         return hooks.inspectStorage(request);
@@ -3062,16 +3006,7 @@ describe('createConfiguredTurnExecutor', () => {
 
   
 
-  it.each([
-    {
-      name: 'retires a startup predecessor with an accepted Workspace capture and retained source',
-      replacement: false,
-    },
-    {
-      name: 'R0-P9: replacement preserves accepted capture, source, storage targets and Turn history',
-      replacement: true,
-    },
-  ])('$name', async ({ replacement }) => {
+  it('R0-P9: replacement preserves accepted capture, source, storage targets and Turn history', async () => {
     const label = 'restart_after_accepted_capture';
     const previousTargetId = `target_${label}`;
     const candidate = Buffer.from(
@@ -3161,7 +3096,6 @@ describe('createConfiguredTurnExecutor', () => {
     const storageBefore = readStorage()!;
     const history = coldStore.getTurnEvents(original.scope.turnId);
     const effects: NanoHostSessionEffectRequest[] = [];
-    const observations: string[] = [];
     const runtime = createConfiguredWorkerLifecycleRuntime({
       releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
       coreDb: coldDb,
@@ -3169,24 +3103,7 @@ describe('createConfiguredTurnExecutor', () => {
       env: {},
       workerControlGateway: new WorkerControlGateway(),
       nanoHostSessionDispatch: createFactoryNanoHostDispatch(effects, {
-        inspectStorage: ({ input, requestId }) => ({
-          requestId,
-          state: 'available',
-          attachment: null,
-          storageRef: input.storageRef,
-          scopeDigest: storageBefore.scopeDigest,
-          layoutDigest: storageBefore.layoutDigest,
-          capacity: { availableBytes: 100, totalBytes: 200 },
-          targets: storageBefore.targets.map(({ initialized, target, volumeRef }) => ({
-            initialized,
-            target,
-            volumeRef,
-          })),
-        }),
-        observeStop(request) {
-          observations.push(String(request.input.incarnationId));
-          return observeFactoryPriorEpochStop(coldDb, request, target.physicalEpoch!);
-        },
+        inspectStorage: (request) => stockReleasedWriterInspection(request, storageBefore),
       }),
     });
     const backend = (runtime.turnExecutor as WorkerGovernanceTurnExecutor).executionBackend;
@@ -3196,40 +3113,25 @@ describe('createConfiguredTurnExecutor', () => {
       original,
       `${label}_next`
     );
-    const bindingBefore = readAdmittedTestNanoHost(coldDb, (sqlite) =>
-      getWorkerStorageBinding({ sqlite }, { storageRef })
-    );
-    const sessionBefore = coldStore.getAgentSession(original.scope.agentSessionId);
-    const retirement = backend.prepareAgentSessionContinuity!({
-      ...successor,
-      agentSessionId: original.scope.agentSessionId,
-      threadId: original.scope.threadId,
-      workspaceId: original.scope.workspaceId,
-      reuseAllowed: false,
+    // Replacement does not mutate the independently accepted capture outcome.
+    await expect(
+      backend.prepareAgentSessionContinuity!({
+        ...successor,
+        agentSessionId: original.scope.agentSessionId,
+        threadId: original.scope.threadId,
+        workspaceId: original.scope.workspaceId,
+        reuseAllowed: false,
+      }),
+      'the qualified predecessor must retire'
+    ).resolves.toBe('closed');
+    expect(effects.map(({ kind }) => kind)).toEqual(['storage.inspect']);
+    expect(readStorage()).toMatchObject({
+      state: 'idle',
+      currentSandboxBindingRef: null,
+      attachmentGeneration: storageBefore.attachmentGeneration,
+      targets: storageBefore.targets,
     });
-    if (replacement) {
-      // The capture's own owner settles it; a replacement does not mutate that outcome.
-      await expect(retirement, 'the qualified predecessor must retire').resolves.toBe('closed');
-      expect(effects.map(({ kind }) => kind)).toContain('storage.inspect');
-      expect(effects.every(({ kind }) => kind === 'storage.inspect')).toBe(true);
-      expect(readStorage()).toMatchObject({
-        state: 'idle',
-        currentSandboxBindingRef: null,
-        attachmentGeneration: storageBefore.attachmentGeneration,
-        targets: storageBefore.targets,
-      });
-      expect(coldStore.getTurnEvents(original.scope.turnId)).toEqual(history);
-    } else {
-      // D3's initial expectation is retained for the separate V-5 disposition round.
-      await expect(retirement).rejects.toMatchObject({
-        code: 'operation_storage_unavailable',
-        status: 503,
-      });
-      expect(effects).toEqual([]);
-      expect(readStorage()).toEqual(bindingBefore);
-      expect(coldStore.getAgentSession(original.scope.agentSessionId)).toEqual(sessionBefore);
-    }
-    expect(observations).toEqual([]);
+    expect(coldStore.getTurnEvents(original.scope.turnId)).toEqual(history);
     expect(readAccepted()).toEqual(accepted);
     await expect(hasOriginalWorkspaceCaptureSource(coldDb.dataRoot, source)).resolves.toBe(true);
   });
@@ -15361,9 +15263,9 @@ describe('createConfiguredTurnExecutor', () => {
         const ordinaryEffect = dispatch.effect.bind(dispatch);
         dispatch.effect = (requestOrConnection, carried) => {
           const request = carried ?? (requestOrConnection as NanoHostSessionEffectRequest);
-          return request.stopObservation
-            ? observeFactoryPriorEpochStop(coreDb, request, target.physicalEpoch!)
-            : ordinaryEffect(requestOrConnection, carried);
+          if (request.kind !== 'storage.inspect') return ordinaryEffect(requestOrConnection, carried);
+          outside.effects.push(request);
+          return stockReleasedWriterInspection(request, originalStorage);
         };
       };
       let first!: Awaited<ReturnType<typeof entryFor>>;
@@ -16347,12 +16249,7 @@ describe('createConfiguredTurnExecutor', () => {
         const restartHeld =
           scenario === 'eviction' ||
           scenario === 'cross-thread-missing-fact' ||
-          scenario === 'cross-thread-pre-naming-recorded' ||
           scenario === 'cross-thread-pre-naming-live' ||
-          scenario === 'cross-thread-pre-naming-unrecorded' ||
-          scenario === 'cross-thread-pre-naming-conflicting-digest' ||
-          scenario === 'cross-thread-pre-naming-conflicting-snapshot' ||
-          scenario === 'cross-thread-pre-naming-conflicting-attachment' ||
           scenario === 'known-package-proof-handoff' ||
           scenario === 'ignored-package-cross-thread-handoff';
         if (restartHeld) {
@@ -16512,12 +16409,13 @@ describe('createConfiguredTurnExecutor', () => {
                 .map((session) => session.id)
             ).toEqual([second.agentSessionId]);
           }
-          if (physicallyAbsent)
-            expect(
-              outside.effects
-                .slice(before)
-                .some((effect) => ['bridge.close', 'sandbox.delete'].includes(effect.kind))
-            ).toBe(false);
+          if (physicallyAbsent) {
+            const kinds = outside.effects.slice(before).map(({ kind }) => kind);
+            expect(kinds.indexOf('storage.inspect')).toBeGreaterThanOrEqual(0);
+            expect(kinds.indexOf('storage.inspect')).toBeLessThan(kinds.indexOf('sandbox.create'));
+            expect(kinds).not.toContain('bridge.close');
+            expect(kinds).not.toContain('sandbox.delete');
+          }
           for (const effect of outside.effects)
             if (
               effect.kind === 'sandbox.create' &&
@@ -16552,6 +16450,7 @@ describe('createConfiguredTurnExecutor', () => {
           expect([
             'image.acquire',
             'image.inspect',
+            'storage.inspect',
             'sandbox.create',
             'bridge.open',
             'reference.import',
@@ -18814,17 +18713,7 @@ describe('createConfiguredTurnExecutor', () => {
     const coreDb = await createFactoryCoreDb();
     const effects: NanoHostSessionEffectRequest[] = [];
     const observations: NanoHostSessionEffectRequest[] = [];
-    let startupPredecessorEpoch: string = origin;
     let assertBeforeProof: (() => void) | undefined;
-    const historicalHolds: unknown[] = [];
-    const observeStop = (request: NanoHostSessionEffectRequest) => {
-      observations.push(request);
-      return observeFactoryPriorEpochStop(coreDb, request, startupPredecessorEpoch, assertBeforeProof)
-        .catch((error: unknown) => {
-          historicalHolds.push(error);
-          throw error;
-        });
-    };
     const residentIncarnation = testEntityId('sbxi', 'capacity_guard_resident');
     // A production placement carries the Data Root layout marker's deployment (the Epoch fence reserves it).
     const deploymentId = readDataRootLayoutMarker(coreDb.dataRoot).deploymentId;
@@ -18934,8 +18823,13 @@ describe('createConfiguredTurnExecutor', () => {
         value: nanoHostStorage,
       });
       let transcriptEvent: unknown;
+      const inspectStorage = (request: NanoHostSessionEffectRequest) => {
+        observations.push(request);
+        assertBeforeProof?.();
+        return stockReleasedWriterInspection(request, retainedStorage);
+      };
       const nativeDispatch = createFactoryNanoHostDispatch(effects, {
-        observeStop,
+        inspectStorage,
         physicalEpoch: () =>
           readAdmittedTestNanoHost(
             coreDb,
@@ -18980,7 +18874,7 @@ releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
                 ) {
                   const request =
                     carriedRequest ?? (requestOrConnection as NanoHostSessionEffectRequest);
-                  if (request.stopObservation) return observeStop(request);
+                  if (request.kind === 'storage.inspect') return inspectStorage(request);
                   effects.push(request);
                   if (request.kind === 'image.acquire')
                     return { digest: request.input.imageReference };
@@ -19329,45 +19223,6 @@ releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
             )
           ).toEqual(retainedStorage);
         };
-        if (older) {
-          startupPredecessorEpoch = 'hepoch_019af584-0001-7abc-8123-456789abcdef';
-          await transitionTestNativeRuntimeTargetFields('close', coreDb, {
-            targetId: 'target_capacity_guard',
-            closedGeneration: successor.connectionGeneration,
-            authoritativeGeneration: null,
-            observedAt: '2026-10-02T10:10:59.000Z',
-          });
-          const next = await transitionTestNativeRuntimeTargetFields('allocate', coreDb, {
-            targetId: 'target_capacity_guard',
-            deploymentId,
-            identityId: 'identity_capacity_guard',
-            observedAt: '2026-10-02T10:11:00.000Z',
-          });
-          await transitionTestNativeRuntimeTargetFields('ready', coreDb, {
-            ...next,
-            predecessorFenced: true,
-            ready: true,
-            freshEmpty: true,
-            physicalEpoch: 'hepoch_019af584-0002-7abc-8123-456789abcdef',
-            observedAt: '2026-10-02T10:11:02.000Z',
-          });
-          await refuseUnproved();
-          expect(observations).toHaveLength(2);
-          expect(historicalHolds).toHaveLength(2);
-          for (const hold of historicalHolds) {
-            expect(hold).toBeInstanceOf(Error);
-            expect(hold).toHaveProperty('reasonCode', 'older-epoch-stop-unproved');
-            expect((hold as Error).message).toMatch(/Archived to Deleted path \(W8\).*FenceHost \(H3\/H4\)/);
-          }
-          expect(observations.map(({ input }) => input.incarnationId)).toEqual([
-            residentIncarnation, residentIncarnation,
-          ]);
-          expect(readAdmittedTestNanoHost(coreDb, (sqlite) =>
-            sqlite.prepare('SELECT * FROM retired_harness_operations').all()
-          )).toEqual([]);
-          expect(store.getTurnById(accepted.id).status).toBe('pending');
-          return;
-        }
         const nativeCommands: NonNullable<
           Awaited<ReturnType<typeof dispatchNanoHostHarnessOperation>>
         >[] = [];
@@ -19541,7 +19396,10 @@ releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
           .all()))
           expect(retained).toEqual({ adapter_id: 'pi' });
         expect(observations).toHaveLength(1);
-        expect(observations[0]?.input.incarnationId).toBe(residentIncarnation);
+        expect(observations[0]?.input).toEqual({
+          storageRef: retainedStorage.storageRef,
+          attachmentGeneration: retainedStorage.attachmentGeneration,
+        });
         expect(
           readAdmittedTestNanoHost(coreDb, (sqlite) =>
             getWorkerStorageBinding({ sqlite }, { storageRef: retainedStorage.storageRef })
@@ -19655,25 +19513,39 @@ releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
         );
         mutateAdmittedTestNanoHost(coreDb, (sqlite) => sqlite.exec(`UPDATE agent_session_runtime_bindings SET ${field} = NULL`));
       }
-      // Previous Epoch in this runtime is not adoptable. Capacity stays refused and nothing is replaced.
-      expect(await backend.inspectMaterializationCapacity?.(desiredPackage)).toBe(
-        'capacity-saturated'
-      );
+      // Availability alone is not a release. Materialization must read the original writer.
+      expect(await backend.inspectMaterializationCapacity?.(desiredPackage)).toBe('available');
       expect(effects).toEqual([]);
       expect(observations).toEqual([]);
-      expect(
-        readAdmittedTestNanoHost(coreDb, (sqlite) => sqlite.prepare('SELECT operation_state FROM harness_instance_records').all())
-      ).toEqual([{ operation_state: operation }]);
-      expect(
-        readAdmittedTestNanoHost(coreDb, (sqlite) =>
+      await anchorNanoHostMaterialization(coreDb, backend, desiredPackage);
+      assertBeforeProof = () => {
+        expect(effects).toEqual([]);
+        expect(readAdmittedTestNanoHost(coreDb, (sqlite) =>
           getWorkerStorageBinding({ sqlite }, { storageRef: retainedStorage.storageRef })
-        )
-      ).toEqual(retainedStorage);
-      expect(
-        readAdmittedTestNanoHost(coreDb, (sqlite) =>
-          sqlite.prepare('SELECT origin_physical_epoch AS origin FROM sandbox_runtime_records').all()
-        )
-      ).toEqual([{ origin }]);
+        )).toEqual(retainedStorage);
+      };
+      await backend.materialize(desiredPackage, {
+        sandboxBindingRef: factoryPackageBinding(coreDb, desiredPackage),
+        workspaceRoots: [],
+      });
+      expect(observations.map(({ input }) => input)).toEqual([{
+        storageRef: retainedStorage.storageRef,
+        attachmentGeneration: retainedStorage.attachmentGeneration,
+      }]);
+      expect(effects.map(({ kind }) => kind)).toEqual(['image.acquire', 'image.inspect', 'sandbox.create']);
+      expect(readAdmittedTestNanoHost(coreDb, (sqlite) =>
+        sqlite.prepare('SELECT * FROM retired_harness_operations').all()
+      )).toEqual([{ operation_state: 'unknown' }]);
+      expect(readAdmittedTestNanoHost(coreDb, (sqlite) =>
+        getWorkerStorageBinding({ sqlite }, { storageRef: retainedStorage.storageRef })
+      )).toMatchObject({
+        state: 'idle', currentSandboxBindingRef: null,
+        attachmentGeneration: retainedStorage.attachmentGeneration,
+        contributors: retainedStorage.contributors, targets: retainedStorage.targets,
+      });
+      expect(readAdmittedTestNanoHost(coreDb, (sqlite) =>
+        sqlite.prepare('SELECT origin_physical_epoch AS origin FROM sandbox_runtime_records').all()
+      )).toEqual([{ origin: TEST_NANOHOST_PHYSICAL_EPOCH }]);
       expect(
         observeExecutionAttempts(coreDb).find(
           (attempt) => attempt.agent_session_id === testEntityId('as', 'as_capacity_guard_resident')
@@ -19764,9 +19636,13 @@ releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
         const sessionDispatch: NanoHostSessionDispatch = {
           async effect(requestOrConnection: object, carriedRequest?: NanoHostSessionEffectRequest) {
             const request = carriedRequest ?? (requestOrConnection as NanoHostSessionEffectRequest);
-            if (request.stopObservation) {
+            if (request.kind === 'storage.inspect') {
               observations.push(request);
-              return observeFactoryPriorEpochStop(coreDb, request, originalEpoch);
+              const storage = readAdmittedTestNanoHost(coreDb, (sqlite) =>
+                getWorkerStorageBinding({ sqlite }, { storageRef: String(request.input.storageRef) })
+              );
+              if (!storage) throw new Error('Original writer is missing.');
+              return stockReleasedWriterInspection(request, storage);
             }
             effects.push(request);
             if (request.kind === 'image.acquire') return { digest: request.input.imageReference };
@@ -19898,30 +19774,30 @@ releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
           ).toEqual(retainedStorage ?? { count: 0 });
           return;
         }
-        // A previous physical Epoch is not replaced from this runtime. The resident stays held.
-        expect(await backend.inspectMaterializationCapacity?.(desiredPackage)).toBe(
-          'capacity-saturated'
-        );
+        await authorizeNanoHostPackage(coreDb, desiredPackage);
+        expect(await backend.inspectMaterializationCapacity?.(desiredPackage)).toBe('available');
         expect(effects).toEqual([]);
         expect(observations).toEqual([]);
-        expect(
-          readAdmittedTestNanoHost(coreDb, (sqlite) =>
-            sqlite.prepare('SELECT COUNT(*) AS count FROM sandbox_runtime_records').get()
-          )
-        ).toEqual({ count: 1 });
-        expect(
-          readAdmittedTestNanoHost(coreDb, (sqlite) =>
-            sqlite.prepare('SELECT origin_physical_epoch AS origin FROM sandbox_runtime_records').all()
-          )
-        ).toEqual([{ origin: originalEpoch }]);
-        if (retainedStorage) {
-          expect(
-            readAdmittedTestNanoHost(coreDb, (sqlite) =>
-              getWorkerStorageBinding({ sqlite }, { storageRef: retainedStorage.storageRef })
-            )
-          ).toEqual(retainedStorage);
-        }
-        return;
+        await anchorNanoHostMaterialization(coreDb, backend, desiredPackage);
+        await backend.materialize(desiredPackage, {
+          sandboxBindingRef: factoryPackageBinding(coreDb, desiredPackage),
+          workspaceRoots: [],
+        });
+        expect(observations.map(({ input }) => input)).toEqual([{
+          storageRef: retainedStorage!.storageRef,
+          attachmentGeneration: retainedStorage!.attachmentGeneration,
+        }]);
+        expect(effects.map(({ kind }) => kind)).toEqual(['image.acquire', 'image.inspect', 'sandbox.create']);
+        expect(readAdmittedTestNanoHost(coreDb, (sqlite) =>
+          sqlite.prepare('SELECT origin_physical_epoch AS origin FROM sandbox_runtime_records').all()
+        )).toEqual([{ origin: TEST_NANOHOST_PHYSICAL_EPOCH }]);
+        expect(readAdmittedTestNanoHost(coreDb, (sqlite) =>
+          getWorkerStorageBinding({ sqlite }, { storageRef: retainedStorage!.storageRef })
+        )).toMatchObject({
+          state: 'idle', currentSandboxBindingRef: null,
+          attachmentGeneration: retainedStorage!.attachmentGeneration,
+          targets: retainedStorage!.targets,
+        });
       } finally {
         coreDb.sqlite.close();
       }

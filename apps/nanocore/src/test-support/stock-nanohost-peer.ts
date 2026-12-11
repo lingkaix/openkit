@@ -10,8 +10,8 @@ import {
   readNanoHostPhysicalConnectionContext,
 } from '../auth/nanohost-transport-session.js';
 import { readCoreIdleDeleteReceipt } from '../runtime/core-journal-records.js';
-import type { NanoHostCleanupCarriage } from '../runtime/nanohost-cleanup-continuation.js';
 import { readExecutionJournalInvocation } from '../runtime/execution-journal.js';
+import type { NanoHostCleanupCarriage } from '../runtime/nanohost-cleanup-continuation.js';
 import { getNanoHostRuntimeTarget } from '../runtime/nanohost-runtime-target-records.js';
 import {
   createNanoHostSessionDispatch,
@@ -19,6 +19,7 @@ import {
   type NanoHostSessionEffectRequest,
   registerNanoHostSessionEffectRoutes,
 } from '../runtime/nanohost-session-dispatch.js';
+import type { WorkerStorageBinding } from '../runtime/worker-storage-binding-records.js';
 import { commandInputHash } from '../storage/control-store-input.js';
 import type { CoreDb } from '../storage/db.js';
 import {
@@ -70,6 +71,30 @@ export function stockExactStopProof(
     sandboxId: command.sandboxId,
     state: 'deleted',
   } as const;
+}
+
+/** Models a current Host reading a detached writer at the original generation. */
+export function stockReleasedWriterInspection(
+  request: NanoHostSessionEffectRequest,
+  binding: WorkerStorageBinding
+) {
+  expect(request.kind).toBe('storage.inspect');
+  expect(request.input).toEqual({
+    storageRef: binding.storageRef,
+    attachmentGeneration: binding.attachmentGeneration,
+  });
+  return {
+    requestId: request.requestId,
+    storageRef: binding.storageRef,
+    scopeDigest: binding.scopeDigest,
+    layoutDigest: binding.layoutDigest,
+    state: 'available',
+    attachment: null,
+    capacity: { availableBytes: 100, totalBytes: 200 },
+    targets: binding.targets
+      .filter(({ active }) => active)
+      .map(({ target, volumeRef, initialized }) => ({ target, volumeRef, initialized })),
+  };
 }
 
 type StockReply = { readonly status: number; readonly body: string };
