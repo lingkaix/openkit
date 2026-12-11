@@ -806,43 +806,20 @@ export function denyPendingRequest(
   now: string,
   decisionContext?: Actor
 ): PendingRequestRecord | null {
-  const deny = sqlite.transaction(() => {
-    const current = readPendingRequest(sqlite, requestId);
-    if (!current || current.state !== 'pending' || current.claim !== 'unclaimed') return null;
-    // r18 (History / Gate): gate G_2 (Pending -> Denied) inside deciding transaction.
-    verifyLifecycleGate({
-      ownerModule: 'History',
-      object: 'Gate',
-      edgeId: 'G_2',
-      originalKey: requestId,
-      currentState: 'Pending',
-      nextState: 'Denied',
-      versionEvidence: { kind: 'revision', expected: 1, actual: 1 },
-      liveAuthority: true,
-    });
-    const governsCall =
-      (current.kind === 'approval' && current.serverId !== null) ||
-      isCommandIntentApproval(current);
-    const result = sqlite
-      .prepare(
-        `UPDATE pending_requests
-         SET state = 'resolved', resolution = 'denied', deciding_actor_kind = ?, deciding_actor_id = ?,
-             decided_at = ?, deciding_actor_context_json = ?, claim = 'unclaimed', disposition = ?, disposition_reason = ?, updated_at = ?
-         WHERE request_id = ? AND state = 'pending' AND claim = 'unclaimed'`
-      )
-      .run(
-        actor.kind,
-        actor.id,
-        now,
-        decisionContext ? JSON.stringify(decisionContext) : null,
-        governsCall ? 'denied-not-executed' : null,
-        governsCall ? 'denied' : null,
-        now,
-        requestId
-      );
-    return result.changes === 1 ? readPendingRequest(sqlite, requestId) : null;
+  const current = readPendingRequest(sqlite, requestId);
+  if (!current || current.state !== 'pending' || current.claim !== 'unclaimed') return null;
+  const governsCall =
+    (current.kind === 'approval' && current.serverId !== null) || isCommandIntentApproval(current);
+  return endPendingRequest(sqlite, requestId, {
+    state: 'resolved',
+    ending: null,
+    event: null,
+    actor,
+    now,
+    disposition: governsCall ? 'denied-not-executed' : null,
+    reason: 'denied',
+    decisionContext,
   });
-  return deny();
 }
 
 /**
@@ -2401,7 +2378,7 @@ function endPendingRequest(
 ): PendingRequestRecord | null {
   const current = readPendingRequest(sqlite, requestId);
   if (!current || current.state !== 'pending' || current.claim !== 'unclaimed') return null;
-  // The row's update time is the decision revision. schema_version only names the stored format.
+  // No decision-revision column exists. The compared tuple is the decision version; the write advances it.
   verifyLifecycleGate({
     ownerModule: 'History',
     object: 'Gate',
@@ -2414,6 +2391,7 @@ function endPendingRequest(
   });
   const state = input.state ?? 'ended';
   const resolution = state === 'resolved' ? 'denied' : null;
+  const reason = input.reason ?? input.event ?? (input.ending ? 'denied' : null);
   const result = sqlite
     .prepare(
       `UPDATE pending_requests
@@ -2421,24 +2399,43 @@ function endPendingRequest(
            decided_at = ?, deciding_actor_context_json = ?, claim = 'unclaimed',
            ending = ?, invalidating_event = ?, ending_actor_kind = ?, ending_actor_id = ?,
            ended_at = ?, disposition = ?, disposition_reason = ?, updated_at = ?
-       WHERE request_id = ? AND state = 'pending' AND claim = 'unclaimed'`
+       WHERE request_id = ? AND state = ? AND resolution IS ? AND deciding_actor_kind IS ?
+         AND deciding_actor_id IS ? AND decided_at IS ? AND deciding_actor_context_json IS ?
+         AND claim = ? AND ending IS ? AND invalidating_event IS ? AND ending_actor_kind IS ?
+         AND ending_actor_id IS ? AND ended_at IS ? AND disposition IS ? AND disposition_reason IS ?
+         AND updated_at = ?`
     )
     .run(
       state,
       resolution,
-      resolution ? input.actor.kind : null,
-      resolution ? input.actor.id : null,
-      resolution ? input.now : null,
-      resolution && input.decisionContext ? JSON.stringify(input.decisionContext) : null,
+      input.actor.kind,
+      input.actor.id,
+      input.now,
+      input.decisionContext ? JSON.stringify(input.decisionContext) : null,
       input.ending,
       input.event,
       input.ending ? input.actor.kind : null,
       input.ending ? input.actor.id : null,
       input.ending ? input.now : null,
       input.disposition ?? null,
-      input.reason ?? null,
+      reason,
       input.now,
-      requestId
+      requestId,
+      current.state,
+      current.resolution,
+      current.decidingActor?.kind ?? null,
+      current.decidingActor?.id ?? null,
+      current.decidedAt,
+      current.decidingActorContext ? JSON.stringify(current.decidingActorContext) : null,
+      current.claim,
+      current.ending,
+      current.invalidatingEvent,
+      current.endingActor?.kind ?? null,
+      current.endingActor?.id ?? null,
+      current.endedAt,
+      current.disposition,
+      current.dispositionReason,
+      current.updatedAt
     );
   return result.changes === 1 ? readPendingRequest(sqlite, requestId) : null;
 }
