@@ -1042,7 +1042,7 @@ export type NanoHostRecoveryMutation = {
       readonly cleanupOccurrence?: NanoHostCleanupOccurrence | undefined;
       readonly cleanupUnknownRequestId?: string | undefined;
       readonly cleanupResult?:
-        | Exclude<NanoHostClaimedCleanupResult, { kind: 'epoch-fenced' }>
+        | Exclude<NanoHostClaimedCleanupResult, { kind: 'epoch-qualified' }>
         | NanoHostWorkspaceCleanupProof
         | z.output<typeof NanoHostHarnessCloseProofSchema>
         | NanoHostWorkerRetirementCovered

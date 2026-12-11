@@ -59,22 +59,6 @@ export interface NanoHostCleanupCarriage {
   readonly cleanupOnly?: true;
 }
 
-/** A process-local observation of an unclaimed predecessor, with no retained-claim capabilities. */
-export interface NanoHostTransientPredecessorInspection {
-  readonly kind: 'transient-predecessor-inspection';
-  readonly target: NanoHostRuntimeTargetRecord;
-  readonly predecessor: Pick<
-    NanoHostRuntimeTargetRecord,
-    'targetId' | 'identityId' | 'deploymentId' | 'connectionGeneration'
-  > & { readonly physicalEpoch: string };
-  readonly assertCurrent: () => void;
-}
-
-/** Reuses the existing cleanup port without granting a transient inspection command authority. */
-export type NanoHostCleanupSelection =
-  | NanoHostCleanupCarriage
-  | NanoHostTransientPredecessorInspection;
-
 /** Definite proof returned by the configured cleanup producer. */
 export type NanoHostClaimedCleanupResult =
   | {
@@ -88,15 +72,13 @@ export type NanoHostClaimedCleanupResult =
     }
   | { readonly kind: 'idle-deleted'; readonly requestId: string; readonly observedAt: string }
   | {
-      readonly kind: 'epoch-fenced';
-      readonly proof: Extract<
-        z.output<typeof SandboxPhysicalStopResultSchema>,
-        { state: 'deleted' }
-      >;
-      readonly observer: Pick<
-        NanoHostCleanupCarriage['target'],
-        'identityId' | 'deploymentId' | 'targetId' | 'connectionGeneration'
-      >;
+      /** A qualified successor Epoch proves the older-origin incarnation absent. */
+      readonly kind: 'epoch-qualified';
+      readonly qualification: {
+        readonly fenceRef: string;
+        readonly coveredGeneration: number;
+        readonly observingGeneration: number;
+      };
     };
 
 /** The producer withdrew its dispatch right for this exact winning settled final. */

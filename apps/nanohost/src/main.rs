@@ -1042,17 +1042,6 @@ fn execute_effect_command(
     result
 }
 
-/// Refuses to prove a Stop for an older Epoch's Sandbox.
-///
-/// The successor makes no claim about its predecessor's members or writers, so the
-/// Stop stays pending and Core keeps the original exclusion (restart = interrupt + hold).
-fn refuse_prior_epoch_stop() -> ExecutedEffectResult {
-    ExecutedEffectResult::Json(serde_json::json!({
-        "state": "stop-pending",
-        "reasonCode": "older-epoch-stop-unproved",
-    }))
-}
-
 /// Projects writer absence independently from initialized or readable retained bytes.
 fn stopped_writer_projection(
     storage_ref: &str,
@@ -1755,10 +1744,14 @@ async fn run_sessions(
                                 Some(CreateAdmission::Replay(ref outcome)) => {
                                     Ok(ExecutedEffectResult::Create(outcome.clone()))
                                 }
+                                // A wrong-Epoch Delete has no effect: Core proves older-Epoch
+                                // absence by the qualified successor, never by a Stop here.
                                 _ if command.kind == RuntimeEffectKind::DeleteSandbox
                                     && command.origin_physical_epoch.as_deref() != Some(coordinator.physical_epoch()) =>
                                 {
-                                    Ok(refuse_prior_epoch_stop())
+                                    Ok(ExecutedEffectResult::Json(
+                                        serde_json::json!({"failureCode": "effect_failed"}),
+                                    ))
                                 }
                                 _ => execute_effect_command(coordinator, &mut command),
                             };

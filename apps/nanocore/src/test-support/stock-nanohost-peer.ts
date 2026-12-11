@@ -10,6 +10,7 @@ import {
   readNanoHostPhysicalConnectionContext,
 } from '../auth/nanohost-transport-session.js';
 import { readCoreIdleDeleteReceipt } from '../runtime/core-journal-records.js';
+import type { NanoHostCleanupCarriage } from '../runtime/nanohost-cleanup-continuation.js';
 import { readExecutionJournalInvocation } from '../runtime/execution-journal.js';
 import { getNanoHostRuntimeTarget } from '../runtime/nanohost-runtime-target-records.js';
 import {
@@ -93,7 +94,10 @@ export async function postStockNanoHost(
   return { status: Number(headers[':status']), body: Buffer.concat(chunks).toString() };
 }
 
-type StockStopObserver = NonNullable<NanoHostSessionEffectRequest['stopObservation']>['observer'];
+type StockStopObserver = Pick<
+  NanoHostCleanupCarriage['target'],
+  'targetId' | 'identityId' | 'deploymentId' | 'connectionGeneration' | 'physicalEpoch'
+>;
 
 /** Gives the modeled Host one real authenticated HTTP/2 connection to the normal Stop receiver. */
 export async function withStockNanoHostStopPeer<T>(
@@ -187,7 +191,6 @@ export function withStockIdleDeleteReception(
         : peer.effect(request));
       if (
         request.kind !== 'sandbox.delete' ||
-        request.stopObservation ||
         !request.requestId ||
         !outcome ||
         typeof outcome !== 'object'

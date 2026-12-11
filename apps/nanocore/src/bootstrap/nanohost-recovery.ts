@@ -10,7 +10,7 @@ import {
   createNanoHostCleanupContinuation,
   type NanoHostClaimedCleanupResult,
   type NanoHostCleanupClaim,
-  type NanoHostCleanupSelection,
+  type NanoHostCleanupCarriage,
 } from '../runtime/nanohost-cleanup-continuation.js';
 import {
   readCreateReceiptSubject,
@@ -64,7 +64,7 @@ export interface BootNanoHostCleanupOwners {
   readonly isTurnExecutionActive: (turnId: string) => boolean;
   readonly cleanupClaimedBackendSession: (
     identity: WorkerGovernanceBackendSessionIdentity,
-    carriage: NanoHostCleanupSelection
+    carriage: NanoHostCleanupCarriage
   ) => Promise<NanoHostClaimedCleanupResult>;
   readonly inspectIdleCleanup: (
     identity: WorkerGovernanceBackendSessionIdentity
