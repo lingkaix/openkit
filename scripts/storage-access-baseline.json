@@ -1,5 +1,33 @@
 {
   "version": 2,
+  "stateTables": {
+    "artifact_reviews": { "object": "Artifact", "writes": 0 },
+    "control_agent_sessions": { "object": "Agent", "writes": 1 },
+    "control_product_entries": { "object": "Item", "writes": 1 },
+    "control_threads": { "object": "Thread", "writes": 1 },
+    "control_turns": { "object": "Turn", "writes": 1 },
+    "goal_card_tasks": { "object": "Task", "writes": 1 },
+    "goals": { "object": "Goal", "writes": 0 },
+    "knowledge_notebook_heads": { "object": "KnowledgePage", "writes": 1 },
+    "nanohost_runtime_targets": { "object": "Host", "writes": 0 },
+    "pending_requests": { "object": "Gate", "writes": 0 },
+    "permission_decisions": { "object": "Policy", "writes": 0 },
+    "sandbox_participants": { "object": "SandboxParticipant", "writes": 0 },
+    "sandbox_runtime_records": { "object": "Sandbox", "writes": 0 },
+    "vault_references": { "object": "VaultSecret", "writes": 0 },
+    "worker_storage_bindings": { "object": "Volume", "writes": 0 },
+    "workspace_members": { "object": "Membership", "writes": 5 },
+    "workspace_registry": { "object": "Workspace", "writes": 0 }
+  },
+  "lifecycleHelpers": [
+    "apps/nanocore/src/storage/sandbox-allocation-native.ts:markSandboxStopLostInTransaction",
+    "apps/nanocore/src/storage/sandbox-allocation-native.ts:reserveSandboxDeleteRepeatInTransaction",
+    "apps/nanocore/src/storage/sandbox-participant-native.ts:closeSandboxParticipantInTransaction",
+    "apps/nanocore/src/storage/sandbox-participant-native.ts:joinSandboxParticipantInTransaction",
+    "apps/nanocore/src/storage/work-lifecycle-native.ts:admitTurnWithThreadBindingInTransaction",
+    "apps/nanocore/src/storage/work-lifecycle-native.ts:settleWorkItemInTransaction",
+    "apps/nanocore/src/storage/work-lifecycle-native.ts:transitionTurnLifecycleInTransaction"
+  ],
   "sites": {
     "apps/nanocore/scripts/generate-openapi.ts\tfs:mkdirSync\td11f7a3df7a18a6d06379849c2a08aa71595c3ba3d218f4f5d1a49d5517953b8": 1,
     "apps/nanocore/scripts/generate-openapi.ts\tfs:writeFileSync\t16381d4d840ae1942074f9bfcbb255e6541326d7cc89f2f943ba706df7f5beaa": 1,

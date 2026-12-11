@@ -1,7 +1,18 @@
 #!/usr/bin/env node
+import { deepStrictEqual } from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
+import { relative } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import ts from 'typescript6';
 import { z } from 'zod';
-import { checkWorkspaceLifecycleWriters } from './check-workspace-lifecycle-writers.mjs';
+import {
+  CORE_OBJECT_CONTRACTS,
+  LIFECYCLE_CONTRACT_COUNTS,
+  LIFECYCLE_CONTRACT_VERSION,
+  LIFECYCLE_EDGE_CONTRACTS,
+} from '../packages/protocol/src/lifecycle-contract.ts';
+import { productionFiles } from './validate-storage-access.mjs';
 
 const text = z.string().regex(/\S/, 'expected non-blank text');
 const list = z.array(text);
@@ -9,8 +20,6 @@ const nonempty = list.min(1);
 const record = z.strictObject;
 const guarantee = z.enum(['G1', 'G2', 'G3', 'G4', 'G5', 'G6']);
 const count = z.int().nonnegative();
-const proof = record({ protocol: text, fields: nonempty, rule: text });
-const boundary = record({ owner: text, proofs: nonempty, decision: text });
 const object = record({
   name: text,
   store: text,
@@ -18,6 +27,7 @@ const object = record({
   states: list,
   terminal: list,
   transitions: list,
+  fields: nonempty.optional(),
   state_guarantees: z.record(text, z.array(guarantee).min(1)).optional(),
 });
 const edge = record({
@@ -54,6 +64,7 @@ const participant = record({
     guarantees: z.array(guarantee).min(1),
     handoff: text,
     limits: text,
+    bind: text,
   }),
   disposal: record({ member: text, whole: text, unresolved: text, capture: text }),
   occupancy: record({ sandbox: text, volume: text, ready: text }),
@@ -61,7 +72,7 @@ const participant = record({
 });
 const schema = record({
   kind: z.literal('openkit-target-lifecycle-contract'),
-  version: z.literal('v3'),
+  version: z.literal('v3.1'),
   schemaVersion: z.literal(1),
   counts: record({
     objects: count,
@@ -82,34 +93,9 @@ const schema = record({
   guarantees: z.array(record({ id: text, rule: text })),
   retained_guarantees: z.array(record({ id: text, subject: text, rule: text })),
   participant_contract: participant,
-  proofs: record({
-    workspace_publication: proof,
-    host_observation: proof,
-    member_disposition: proof,
-    whole_retirement: proof,
-    command_result: proof,
-    external_handoff: proof,
-  }),
-  boundaries: record({
-    U1: boundary,
-    U2: boundary,
-    U3: boundary.extend({
-      write_map: z
-        .array(
-          record({
-            id: text,
-            from: text,
-            to: text,
-            guard: text,
-            owner: text,
-            path: text,
-            symbol: text,
-            write: text,
-          })
-        )
-        .min(1),
-    }),
-  }),
+  thread_binding: z.record(text, text),
+  delete_repeat: z.record(text, text),
+  delta: z.record(text, z.unknown()),
 });
 
 function unique(values, label) {
@@ -215,23 +201,6 @@ export function validateLifecycleContract(candidate) {
   );
   for (const state of membership.admission.allowed_sandbox_states)
     known(new Set(objects.get('Sandbox')?.states), state, 'participant placement');
-  for (const [name, p] of Object.entries(model.proofs)) {
-    known(protocols, p.protocol, name);
-    unique(p.fields, name);
-  }
-  const proofs = new Set(Object.keys(model.proofs));
-  for (const [unit, rule] of Object.entries(model.boundaries)) {
-    known(owners, rule.owner, unit);
-    for (const name of unique(rule.proofs, unit)) known(proofs, name, unit);
-  }
-
-  const closeout = model.boundaries.U3.write_map;
-  unique(
-    closeout.map(({ id }) => id),
-    'S5 closeout edges'
-  );
-  for (const { id, owner } of closeout) known(owners, owner, id);
-
   const measured = {
     objects: objects.size,
     lifecycle_objects: lifecycles,
@@ -250,20 +219,200 @@ export function validateLifecycleContract(candidate) {
   return measured;
 }
 
+function graph(objects, edges) {
+  return [
+    objects
+      .map(({ name, states, terminal, transitions }) => [
+        name,
+        [...states].sort(),
+        [...terminal].sort(),
+        [...transitions].sort(),
+      ])
+      .sort(),
+    edges.map(({ id, object, from, to }) => [id, object, from, to]).sort(),
+  ];
+}
+
+export function checkLifecycleTable(contract) {
+  const counts = validateLifecycleContract(contract);
+  const frozen = graph(contract.objects, contract.transitions);
+  // SHA-256 of this projection of transitions-v3_1.frozen-1212.json, not of the mutable repo copy.
+  if (
+    createHash('sha256').update(JSON.stringify(frozen)).digest('hex') !==
+    '13a4459c904d3359ecb2332a979e18c916f7862a31bb54090b22f248a2927c7d'
+  ) {
+    throw Error('docs/core/lifecycle-contract.json differs from the frozen v3.1 graph');
+  }
+  deepStrictEqual(LIFECYCLE_CONTRACT_VERSION, contract.version);
+  deepStrictEqual(LIFECYCLE_CONTRACT_COUNTS, counts);
+  deepStrictEqual(graph(CORE_OBJECT_CONTRACTS, LIFECYCLE_EDGE_CONTRACTS), frozen);
+  return counts;
+}
+
+const fields = ['edgeId', 'object', 'currentState', 'nextState'];
+function unwrap(node) {
+  while (
+    node &&
+    (ts.isParenthesizedExpression(node) ||
+      ts.isAsExpression(node) ||
+      ts.isSatisfiesExpression(node) ||
+      ts.isNonNullExpression(node) ||
+      ts.isTypeAssertionExpression(node))
+  )
+    node = node.expression;
+  return node;
+}
+
+function literalGateTuple(argument) {
+  argument = unwrap(argument);
+  if (!argument || !ts.isObjectLiteralExpression(argument)) return undefined;
+  const values = new Map();
+  for (const property of argument.properties) {
+    const name = property.name;
+    const key = name && ts.isComputedPropertyName(name) ? unwrap(name.expression) : name;
+    const known =
+      key &&
+      (ts.isStringLiteralLike(key) ||
+        ts.isNumericLiteral(key) ||
+        (key === name && ts.isIdentifier(key)));
+    // A spread or unknown computed key may override any preceding field.
+    if (!known) values.clear();
+    else {
+      const value = ts.isPropertyAssignment(property) && unwrap(property.initializer);
+      values.set(key.text, value && ts.isStringLiteralLike(value) ? value.text : undefined);
+    }
+  }
+  const tuple = fields.map((field) => values.get(field));
+  return tuple.every((value) => value !== undefined) ? tuple : undefined;
+}
+
+/** Use lexical symbols and import aliases only, not type or data-flow analysis. */
+export function measureLifecycleSource(root) {
+  const production = new Set(productionFiles(root));
+  const files = productionFiles(root, true);
+  const program = ts.createProgram(files, {
+    allowJs: true,
+    noLib: true,
+    types: [],
+    module: ts.ModuleKind.NodeNext,
+  });
+  const checker = program.getTypeChecker();
+  const symbol = (name) => {
+    const entry = checker.getSymbolAtLocation(name);
+    return entry?.flags & ts.SymbolFlags.Alias ? checker.getAliasedSymbol(entry) : entry;
+  };
+  const edges = new Map(
+    LIFECYCLE_EDGE_CONTRACTS.map(({ id, object, from, to }) => [id, [id, object, from, to]])
+  );
+  const helpers = new Map();
+  const callers = new Set();
+  const mismatches = [];
+  let literals = 0;
+  let nonliteral = 0;
+  for (const file of files) {
+    const source = program.getSourceFile(file);
+    const path = relative(root, file).replaceAll('\\', '/');
+    const line = (node) => source.getLineAndCharacterOfPosition(node.getStart(source)).line + 1;
+    const isProduction = production.has(file);
+    const exported = new Set(
+      isProduction && source.symbol
+        ? checker
+            .getExportsOfModule(source.symbol)
+            .map((entry) =>
+              entry.flags & ts.SymbolFlags.Alias ? checker.getAliasedSymbol(entry) : entry
+            )
+        : []
+    );
+    const visit = (node, enclosing) => {
+      if (
+        ts.isFunctionDeclaration(node) ||
+        ts.isArrowFunction(node) ||
+        ts.isFunctionExpression(node)
+      ) {
+        const declaration = ts.isVariableDeclaration(node.parent) ? node.parent : node;
+        const name = declaration.name;
+        if (name && ts.isIdentifier(name) && exported.has(symbol(name))) enclosing = symbol(name);
+      }
+      if (ts.isCallExpression(node)) {
+        const callee = unwrap(node.expression);
+        const name = ts.isPropertyAccessExpression(callee)
+          ? callee.name
+          : ts.isElementAccessExpression(callee)
+            ? callee.argumentExpression
+            : callee;
+        const target = symbol(name);
+        if (isProduction && target && target !== enclosing) callers.add(target);
+        const imported = checker.getSymbolAtLocation(name)?.declarations?.[0];
+        if (
+          target?.name === 'verifyLifecycleGate' ||
+          ((ts.isIdentifier(name) || ts.isStringLiteralLike(name)) &&
+            name.text === 'verifyLifecycleGate') ||
+          (imported &&
+            ts.isImportSpecifier(imported) &&
+            imported.propertyName?.text === 'verifyLifecycleGate')
+        ) {
+          if (enclosing)
+            helpers.set(enclosing, {
+              key: `${path}:${enclosing.name}`,
+              location: `${path}:${line(node)}`,
+            });
+          const tuple = literalGateTuple(node.arguments[0]);
+          if (!tuple) nonliteral++;
+          else {
+            literals++;
+            const expected = edges.get(tuple[0]);
+            if (!expected || expected.some((value, index) => value !== tuple[index]))
+              mismatches.push(
+                `${path}:${line(node)} gate literals: ${tuple.join(' ')}; expected ${expected?.join(' ') ?? 'known edge'}`
+              );
+          }
+        }
+      }
+      ts.forEachChild(node, (child) => visit(child, enclosing));
+    };
+    visit(source);
+  }
+  return {
+    literals,
+    nonliteral,
+    mismatches,
+    unused: [...helpers].filter(([entry]) => !callers.has(entry)).map(([, site]) => site),
+  };
+}
+
+export function checkLifecycleRepository() {
+  const root = fileURLToPath(new URL('../', import.meta.url));
+  const read = (path) => JSON.parse(readFileSync(new URL(path, import.meta.url), 'utf8'));
+  const counts = checkLifecycleTable(read('../docs/core/lifecycle-contract.json'));
+  const { literals, nonliteral, mismatches, unused } = measureLifecycleSource(root);
+  console.log(
+    `Lifecycle v3.1: ${counts.objects} objects, ${counts.states} states, ${counts.transitions} edges; ${literals} literal calls, ${nonliteral} non-literal calls, ${mismatches.length} mismatches, ${unused.length} helpers without production callers`
+  );
+  if (mismatches.length) throw Error(mismatches[0]);
+  const { lifecycleHelpers } = read('./storage-access-baseline.json');
+  const baseline = new Set(lifecycleHelpers);
+  if (!Array.isArray(lifecycleHelpers) || baseline.size !== lifecycleHelpers.length)
+    throw Error('Invalid lifecycleHelpers baseline');
+  const remaining = new Set(unused.map(({ key }) => key));
+  const errors = [
+    ...unused
+      .filter(({ key }) => !baseline.has(key))
+      .map(
+        ({ key, location }) => `${location}: lifecycle helper without production caller: ${key}`
+      ),
+    ...[...baseline]
+      .filter((key) => !remaining.has(key))
+      .map((key) => `Remove stale lifecycle helper baseline: ${key}`),
+  ];
+  if (errors.length) throw Error(errors.join('\n'));
+}
+
 if (import.meta.main) {
   try {
-    const path =
-      process.argv[2] ?? new URL('../docs/core/lifecycle-contract.json', import.meta.url);
-    const contract = JSON.parse(readFileSync(path, 'utf8'));
-    console.log(JSON.stringify(validateLifecycleContract(contract)));
-    if (!process.argv[2]) {
-      const { sites, s5Sites, knownSql, reviewedSql } = checkWorkspaceLifecycleWriters(contract);
-      for (const { id, site } of [...sites, ...s5Sites]) console.log(`${id} ${site}`);
-      console.log(`SQLite SQL inputs: ${knownSql} constant, ${reviewedSql.opaque} opaque`);
-      console.log(
-        `Reviewed SQL baseline: ${reviewedSql.opaque} opaque sites, ${reviewedSql.raw} raw batch uses`
-      );
-    }
+    const path = process.argv[2];
+    if (path)
+      console.log(JSON.stringify(checkLifecycleTable(JSON.parse(readFileSync(path, 'utf8')))));
+    else checkLifecycleRepository();
   } catch (error) {
     console.error(`Lifecycle contract: ${error.message}`);
     process.exitCode = 1;

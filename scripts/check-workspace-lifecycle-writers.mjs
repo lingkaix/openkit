@@ -52,13 +52,19 @@ const writeSql = new RegExp(
   'gi'
 );
 
-function workspaceWrite(statement) {
-  let writer;
+export function* sqlWrites(statement) {
   for (const [, command, , name] of statement.matchAll(writeSql)) {
     const table = /^["'`[]/.test(name) ? name.slice(1, -1) : name;
-    if (table.toLowerCase() === 'workspace_registry') {
+    yield [table.toLowerCase(), command.split(/\W/, 1)[0].toUpperCase()];
+  }
+}
+
+function workspaceWrite(statement) {
+  let writer;
+  for (const [table, command] of sqlWrites(statement)) {
+    if (table === 'workspace_registry') {
       if (writer) return 'multiple';
-      writer = command.split(/\W/, 1)[0].toUpperCase();
+      writer = command;
     }
   }
   return writer;
@@ -112,7 +118,7 @@ function constDeclaration(node, checker) {
 }
 
 /** Folds the TypeScript constant expression without executing application code. */
-function constantValue(node, checker, stack = new Set()) {
+export function constantValue(node, checker, stack = new Set()) {
   node = unwrap(node);
   if (!node || stack.has(node)) return unknown;
   if (ts.isStringLiteralLike(node)) return node.text;

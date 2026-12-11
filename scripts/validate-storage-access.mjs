@@ -16,7 +16,9 @@ import {
 import { dirname, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import ts from 'typescript6';
+import { CORE_OBJECT_OWNER_MODULES } from '../packages/protocol/src/lifecycle-contract.ts';
 import { assignOwners } from './check-module-deps.mjs';
+import { constantValue, sqlWrites } from './check-workspace-lifecycle-writers.mjs';
 import { bindingOrigin, bindSource } from './lib/source-bindings.mjs';
 
 const sqliteOwner = 'apps/nanocore/src/storage/control-store-worker.ts';
@@ -106,7 +108,7 @@ const literal = (node) => node && (ts.isStringLiteralLike(node) ? node.text : un
 export function storageAccessSites(
   path,
   text,
-  { owner, databaseOwned = owner === 'Database', perimeter = true } = {}
+  { owner, databaseOwned = owner === 'Database', perimeter = true, stateWrites } = {}
 ) {
   const { source, checker } = bindSource(path, text, 'storage access');
   const sites = {};
@@ -161,7 +163,37 @@ export function storageAccessSites(
         0
     );
   };
-  const visit = (node) => {
+  const visit = (node, coveredSql = false) => {
+    if (
+      stateWrites &&
+      !coveredSql &&
+      (ts.isStringLiteralLike(node) ||
+        ts.isTemplateExpression(node) ||
+        (ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.PlusToken))
+    ) {
+      const folded = constantValue(node, checker);
+      // A dynamic value in a template does not hide its statically named target table.
+      const sql =
+        typeof folded === 'string'
+          ? folded
+          : ts.isTemplateExpression(node)
+            ? node.head.text +
+              node.templateSpans
+                .map(({ expression, literal }) => {
+                  const value = constantValue(expression, checker);
+                  return `${typeof value === 'symbol' ? '?' : value}${literal.text}`;
+                })
+                .join('')
+            : '';
+      for (const [table, command] of sqlWrites(sql)) {
+        coveredSql = true;
+        const writes = stateWrites.get(table);
+        if (writes && writes.owner !== owner) {
+          const line = source.getLineAndCharacterOfPosition(node.getStart(source)).line + 1;
+          writes.sites.push(`${path}:${line} ${command} ${table}`);
+        }
+      }
+    }
     if (ts.isCallExpression(node) || ts.isNewExpression(node)) {
       const value = origin(node.expression);
       const operation = value?.startsWith('fs:') ? value.slice(3) : '';
@@ -195,36 +227,46 @@ export function storageAccessSites(
       const key = `${path}\tsql:attach\t${hash}`;
       sites[key] = (sites[key] ?? 0) + 1;
     }
-    ts.forEachChild(node, visit);
+    ts.forEachChild(node, (child) => visit(child, coveredSql));
   };
   visit(source);
   return sites;
 }
 
 /** Shared production inventory, including new/untracked files. */
-function productionFiles(root) {
+export function productionFiles(root, includeTests = false) {
   const files = [];
   const walk = (directory) => {
     for (const item of readdirSync(directory, { withFileTypes: true }).sort((a, b) =>
       a.name < b.name ? -1 : a.name > b.name ? 1 : 0
     )) {
       const path = join(directory, item.name);
-      if (item.isDirectory() && !excluded.test(item.name)) walk(path);
+      if (
+        item.isDirectory() &&
+        (!excluded.test(item.name) ||
+          (includeTests && /^(?:tests?|__tests__|e2e)$/.test(item.name)))
+      )
+        walk(path);
       if (
         !item.isFile() ||
         !/\.[cm]?[jt]sx?$/.test(item.name) ||
-        /\.(?:test|spec)\.[^.]+$/.test(item.name)
+        (!includeTests && /\.(?:test|spec)\.[^.]+$/.test(item.name))
       )
         continue;
       files.push(path);
     }
   };
-  for (const directory of ['apps', 'packages']) walk(join(root, directory));
+  for (const directory of includeTests
+    ? ['apps', 'packages', 'tests', 'scripts']
+    : ['apps', 'packages']) {
+    const path = join(root, directory);
+    if (existsSync(path)) walk(path);
+  }
   return files;
 }
 
 /** Includes new/untracked source files; physical ownership exemptions are per operation above. */
-export function scanStorageAccess(root) {
+export function scanStorageAccess(root, stateWrites) {
   const sites = {};
   const assigned = existsSync(join(root, 'docs/core/module-map.json')) ? assignOwners(root) : null;
   if (assigned && !assigned.ok) throw new Error(`Cannot read owner map: ${assigned.errors[0]}`);
@@ -232,7 +274,10 @@ export function scanStorageAccess(root) {
     const rel = relative(root, path).split('\\').join('/');
     const owner = assigned?.owners.get(rel);
     const perimeter = !assigned || owner !== undefined;
-    Object.assign(sites, storageAccessSites(rel, readFileSync(path, 'utf8'), { owner, perimeter }));
+    Object.assign(
+      sites,
+      storageAccessSites(rel, readFileSync(path, 'utf8'), { owner, perimeter, stateWrites })
+    );
   }
   return Object.fromEntries(Object.entries(sites).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)));
 }
@@ -567,8 +612,13 @@ function main() {
     !Array.isArray(value) &&
     Object.keys(value).length === keys.length &&
     keys.every((key) => Object.hasOwn(value, key));
+  const phaseR =
+    existsSync(join(root, 'docs/core/lifecycle-contract.json')) ||
+    Object.hasOwn(baseline, 'stateTables');
+  const keys = ['version', 'sites', 'moduleDomains'];
+  if (phaseR) keys.push('stateTables', 'lifecycleHelpers');
   if (
-    !exactKeys(baseline, ['version', 'sites', 'moduleDomains']) ||
+    !exactKeys(baseline, keys) ||
     baseline.version !== 2 ||
     baseline.sites === null ||
     typeof baseline.sites !== 'object' ||
@@ -584,7 +634,38 @@ function main() {
     throw new Error(
       'Invalid storage-access baseline (version 2 with all closed moduleDomains required)'
     );
-  const sites = scanStorageAccess(root);
+  const stateWrites = new Map();
+  const stateTables = baseline.stateTables;
+  if (phaseR) {
+    if (
+      !stateTables ||
+      typeof stateTables !== 'object' ||
+      Array.isArray(stateTables) ||
+      !Object.keys(stateTables).length
+    )
+      throw Error('Missing stateTables in the storage-access baseline');
+    for (const [table, row] of Object.entries(stateTables)) {
+      if (
+        !exactKeys(row, ['object', 'writes']) ||
+        !Object.hasOwn(CORE_OBJECT_OWNER_MODULES, row.object) ||
+        !Number.isSafeInteger(row.writes) ||
+        row.writes < 0
+      )
+        throw Error(`Invalid state table baseline: ${table}`);
+      stateWrites.set(table, { owner: CORE_OBJECT_OWNER_MODULES[row.object], sites: [] });
+    }
+  }
+  const sites = scanStorageAccess(root, stateWrites.size ? stateWrites : undefined);
+  const stateGrowth = [];
+  let stateShrank = false;
+  for (const [table, { sites }] of stateWrites) {
+    const { writes } = stateTables[table];
+    if (sites.length > writes)
+      stateGrowth.push(`${table}: ${writes} -> ${sites.length}\n${sites.join('\n')}`);
+    if (sites.length < writes) stateShrank = true;
+    stateTables[table].writes = sites.length;
+    console.log(`State writes outside owner: ${table}=${sites.length}`);
+  }
   const measured = measureModuleDomains(root);
   const moduleDomains = {};
   const domainGrowth = [];
@@ -599,14 +680,15 @@ function main() {
         );
   }
   const growth = Object.entries(sites).filter(([key, count]) => count > (baseline.sites[key] ?? 0));
-  if (growth.length || domainGrowth.length)
+  if (growth.length || domainGrowth.length || stateGrowth.length)
     throw new Error(
       `New/increased storage access or module interface:\n${[
         ...growth.map(([key, count]) => `${key}: ${baseline.sites[key] ?? 0} -> ${count}`),
         ...domainGrowth,
+        ...stateGrowth,
       ].join('\n')}`
     );
-  const next = `${JSON.stringify({ version: 2, sites, moduleDomains }, null, 2)}\n`;
+  const next = `${JSON.stringify({ ...baseline, sites, moduleDomains }, null, 2)}\n`;
   if (refresh) {
     const temporary = `${path}.${process.pid}.tmp`;
     try {
@@ -616,6 +698,7 @@ function main() {
       rmSync(temporary, { force: true });
     }
   } else if (
+    stateShrank ||
     Object.entries(baseline.sites).some(([key, count]) => count > (sites[key] ?? 0)) ||
     closedDomains.some((domain) =>
       Object.keys(moduleDomains[domain]).some(
