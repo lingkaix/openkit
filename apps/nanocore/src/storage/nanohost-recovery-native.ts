@@ -115,14 +115,12 @@ export function readVerifiedStopCompleteDelete(
     if (!receipt || !('state' in receipt.result) || receipt.result.state !== 'deleted')
       return false;
     if (receipt.result.proofKind !== 'exact') return false;
-    const { requestId, ...body } = receipt.result;
     return (
-      requestId === deleteRequestId &&
+      receipt.result.requestId === deleteRequestId &&
       receipt.observer.physicalEpoch === physicalEpoch &&
       receipt.result.originPhysicalEpoch === physicalEpoch &&
       receipt.result.observingPhysicalEpoch === physicalEpoch &&
-      receipt.result.sandboxId === nanoHostSandboxId(receipt.result.incarnationId) &&
-      original.control.outputRefs.at(-1) === commandInputHash(body)
+      receipt.result.sandboxId === nanoHostSandboxId(receipt.result.incarnationId)
     );
   } catch {
     return false;
