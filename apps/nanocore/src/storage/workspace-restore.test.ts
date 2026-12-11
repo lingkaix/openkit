@@ -60,7 +60,7 @@ import { knowledgePageFixture } from '../test-support/knowledge-page.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
 import { managedThreadPolicy } from '../test-support/resource-policy.js';
 import { schedulerFixtureInput } from '../test-support/scheduler-admissions.js';
-import { openTestNativeWorkspace } from '../test-support/store.js';
+import { createTestCoreDb, openTestNativeWorkspace } from '../test-support/store.js';
 import { readTestWorkspaceNotebookSelection } from '../test-support/workspace-notebook.js';
 import { recordWorkspaceOwnerMembership } from '../workspace-membership.js';
 import {
@@ -115,7 +115,7 @@ import {
   readRecoveryExecution,
   resumeWorkspaceRecoveryOwner,
 } from './workspace-recovery-journal.js';
-import { admitWorkspaceBackupAtCore } from './workspace-restore.js';
+import { admitWorkspaceBackupAtCore, moveInWorkspaceBackup } from './workspace-restore.js';
 
 const restoreCommitInterception = vi.hoisted(() => ({
   selected: undefined as
@@ -679,6 +679,95 @@ function retireLegacyRegistryFixture(core: ReturnType<typeof openCoreDb>, ownerI
     .immediate();
   expect(getWorkspaceRegistryLifecycleFact(core, workspaceId)?.status).toBe('deleted');
 }
+
+/** Seals the existing quiescent snapshot fixture for MOVE, independent of the source finish route. */
+async function freshMove() {
+  const f = await fixture();
+  f.writeManifest({ ...f.manifest, purpose: 'move' });
+  const targetRoot = join(f.root, 'move-target');
+  const target = createTestCoreDb(targetRoot);
+  let targetOwnerId: string;
+  try {
+    targetOwnerId = ensureLocalUser(target);
+    expect(readDataRootLayoutMarker(targetRoot).deploymentId).not.toBe(
+      f.manifest.sourceDeploymentId
+    );
+    expect(readWorkspaceLifecycle(target.sqlite, workspaceId)).toBeUndefined();
+  } finally {
+    target.sqlite.close();
+  }
+  const input = {
+    dataRoot: targetRoot,
+    bundleRoot: f.bundleRoot,
+    requestId: randomUUID(),
+    targetOwnerId,
+    memberMappings: [],
+    expectedRelease: f.manifest.release,
+    admission: new FileStorageAdmission(targetRoot, () => 0n),
+  };
+  return { f, input, targetRoot };
+}
+
+it('W1/W3 (lane-E 05): a failed MOVE never removes pre-existing target bytes', async () => {
+  const { f, input, targetRoot } = await freshMove();
+  const root = join(targetRoot, 'workspaces', workspaceId);
+  const targetDb = join(root, 'db', `ws_${workspaceId}.gen_1.sqlite`);
+  const marker = join(root, 'pre-existing-note.txt');
+  mkdirSync(dirname(targetDb), { recursive: true });
+  mkdirSync(join(targetRoot, 'server', 'backups'), { recursive: true });
+  // Seed a valid prior DB with a thread absent from the incoming cut: it is not a replay.
+  const priorThread = await f.store.createThread(workspaceId, 'Only in the target before MOVE');
+  const reader = openWorkspaceReadDb(f.dataRoot, workspaceId);
+  try {
+    await reader.sqlite.backup(targetDb);
+  } finally {
+    reader.sqlite.close();
+  }
+  writeFileSync(marker, priorThread.id);
+  const digest = (path: string) => (existsSync(path) ? sha(readFileSync(path)) : null);
+  const prior = { db: digest(targetDb), marker: digest(marker) };
+  // Reject the actual publish after staging. A valid bundle and pre-existing staging parent
+  // must not turn this rollback witness into a successful import after the digest fix.
+  const target = openCoreDb(targetRoot);
+  try {
+    target.sqlite.exec(`CREATE TRIGGER reject_move_w1 BEFORE UPDATE OF lifecycle_state ON workspace_registry
+      WHEN OLD.lifecycle_state = 'restoring' AND NEW.lifecycle_state = 'active'
+      BEGIN SELECT RAISE(ABORT, 'fixture refuses move publication'); END`);
+  } finally {
+    target.sqlite.close();
+  }
+  await expect(moveInWorkspaceBackup(input)).rejects.toThrow();
+  expect({ db: digest(targetDb), marker: digest(marker) }).toEqual(prior);
+});
+
+it('W1/L0 (lane-E 03): fresh MOVE creates its staging parent and replays the original commit', async () => {
+  const { input, targetRoot } = await freshMove();
+  expect(existsSync(join(targetRoot, 'server', 'backups'))).toBe(false);
+  const first = await moveInWorkspaceBackup(input);
+  expect(first).toMatchObject({ workspaceId, disposition: 'imported', nextAction: 'none' });
+  const target = openCoreDb(targetRoot);
+  try {
+    expect(readWorkspaceLifecycle(target.sqlite, workspaceId)).toMatchObject({
+      state: 'active',
+      generation: 1,
+      revision: first.currentRevision,
+    });
+  } finally {
+    target.sqlite.close();
+  }
+  const installed = openWorkspaceReadDb(targetRoot, workspaceId);
+  try {
+    expect(
+      installed.sqlite
+        .prepare('SELECT id FROM control_threads WHERE id = ?')
+        .pluck()
+        .get(DEMO_THREAD_ID)
+    ).toBe(DEMO_THREAD_ID);
+  } finally {
+    installed.sqlite.close();
+  }
+  expect(await moveInWorkspaceBackup(input)).toEqual(first);
+});
 
 describe('D0-2 same-deployment restore', () => {
   it('restores long Knowledge paths through the existing Notebook and backup readers', async () => {

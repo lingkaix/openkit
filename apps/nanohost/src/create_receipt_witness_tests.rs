@@ -1873,12 +1873,14 @@ fn rejected_create_with_colliding_provider_name_keeps_writer_and_receipt() {
     );
 }
 
-/// Same-Epoch Stop reproduces the physical result after an acknowledged Stop and reconnect.
+/// G5/D16: a same-Epoch duplicate replays an acknowledged Stop without physical I/O.
 #[test]
-fn rejected_create_reproves_the_same_stop_across_reconnect() {
+fn rejected_create_replays_the_settled_stop_across_reconnect() {
     witness(|| {
         Box::pin(async {
-            let root = WitnessRoot::new("rejected-create-reproof");
+            use std::sync::atomic::{AtomicBool, Ordering};
+
+            let root = WitnessRoot::new("rejected-create-stop-replay");
             let receipts = receipt_root(&root.0);
             let run = root.run(1);
             let mut coordinator = witness_coordinator(&receipts, &run);
@@ -1890,6 +1892,8 @@ fn rejected_create_reproves_the_same_stop_across_reconnect() {
             let stop = stop_command(&input);
             let mut create_sent = false;
             let mut stop_sent = [false; 2];
+            let replay_allowed = Arc::new(AtomicBool::new(false));
+            let permit_replay = Arc::clone(&replay_allowed);
             let mut peer = CorePeer::start(move |seen, previous| {
                 if seen.path == CREATE_POLL && !create_sent {
                     create_sent = true;
@@ -1902,6 +1906,9 @@ fn rejected_create_reproves_the_same_stop_across_reconnect() {
                     && seen.connection < stop_sent.len()
                     && previous.iter().any(|entry| entry.path == CREATE_RESULT)
                 {
+                    if seen.connection == 1 && !permit_replay.load(Ordering::Acquire) {
+                        return Reply::Status(204);
+                    }
                     if !stop_sent[seen.connection] {
                         stop_sent[seen.connection] = true;
                         return Reply::Command {
@@ -1917,6 +1924,17 @@ fn rejected_create_reproves_the_same_stop_across_reconnect() {
             })
             .await;
             let mut host = witness_host(&receipts, &run, &peer.url, coordinator);
+            let reconnected = host
+                .wait(&mut peer, Duration::from_secs(30), |seen| {
+                    seen.iter().any(|entry| entry.path == STOP_POLL && entry.connection == 1)
+                })
+                .await;
+            assert!(matches!(reconnected, Waited::Met), "{}", describe(&reconnected));
+            let first_calls = gateway.calls.lock().unwrap().clone();
+            let first_docker_reads = docker_reads.load(Ordering::Relaxed);
+            assert!(first_calls.iter().any(|(method, _)| method == "ListSandboxes"));
+            assert!(first_docker_reads > 0);
+            replay_allowed.store(true, Ordering::Release);
             let waited = host
                 .wait(&mut peer, Duration::from_secs(30), |seen| {
                     seen.iter()
@@ -1944,7 +1962,7 @@ fn rejected_create_reproves_the_same_stop_across_reconnect() {
             assert_eq!(replies[1].body["incarnationId"], INCARNATION);
             assert_eq!(replies[1].body["originPhysicalEpoch"], EPOCH);
             assert_eq!(replies[1].body["observingPhysicalEpoch"], EPOCH);
-            assert!(docker_reads.load(std::sync::atomic::Ordering::Relaxed) >= 4);
+            assert_eq!(docker_reads.load(Ordering::Relaxed), first_docker_reads);
             let writer = test_store(&run.join("volumes")).inspect("storage-one", 1);
             assert_eq!(writer["state"], "available");
             assert_eq!(writer["attachment"], Value::Null);
@@ -1953,17 +1971,7 @@ fn rejected_create_reproves_the_same_stop_across_reconnect() {
                 json!({"state": "detached", "storageRef": "storage-one",
                     "scopeDigest": writer["scopeDigest"], "attachmentGeneration": 1})
             );
-            let calls = gateway.calls.lock().unwrap();
-            let methods: Vec<_> = calls.iter().map(|(method, _)| method.as_str()).collect();
-            assert_eq!(
-                methods,
-                [
-                    "CreateSandbox",
-                    "ListSandboxes",
-                    "ListSandboxes",
-                    "ListSandboxes"
-                ]
-            );
+            assert_eq!(*gateway.calls.lock().unwrap(), first_calls);
         })
     });
 }

@@ -46,8 +46,13 @@ import {
 } from '../runtime/workspace-quarantine-records.js';
 import { createSchedulerAdmissionEntry } from '../scheduler-records.js';
 import {
+  createWorkerStorageBinding,
+  getWorkerStorageBinding,
+} from '../runtime/worker-storage-binding-records.js';
+import {
   mutateAdmittedTestNanoHost,
   openAdmittedTestNanoHost,
+  readAdmittedTestNanoHost,
   reopenAdmittedTestNanoHost,
 } from '../test-support/admitted-nanohost.js';
 import { createAppWithLocalIdentity } from '../test-support/app.js';
@@ -71,11 +76,12 @@ import {
 import { FileStorageAdmission } from './artifacts/file-admission.js';
 import { commandRequestExpiresAt, commandRequestKey } from './command-request-records.js';
 import { shutdownControlStoreWorkerClient } from './control-store-worker-client.js';
-import { openWorkspaceDb, openWorkspaceReadDb } from './db.js';
+import { openWorkspaceDb, openWorkspaceReadDb, readWorkspaceLifecycle } from './db.js';
+import { transitionAdmittedNanoHostRuntimeTarget } from './nanohost-transport-owner.js';
 import { readDataRootLayoutMarker } from './fs-layout.js';
 import { applyScopedMigrations } from './migrate.js';
 import { createWorkspaceBackup, WORKSPACE_BACKUP_DATABASE_FORMATS } from './workspace-backup.js';
-import { readWorkspaceDrainCensus } from './workspace-lifecycle.js';
+import { readWorkspaceDrainCensus, readWorkspaceLifecycleReceipt } from './workspace-lifecycle.js';
 
 const workspaceId = DEMO_WORKSPACE_ID;
 const u1TargetWitness = it;
@@ -324,6 +330,101 @@ async function archiveWorkspace(
     requestId: randomUUID(),
   });
 }
+
+it('W7/W1 (lane-E 01): a normal backup restores the archived Workspace to a fresh generation', async () => {
+  const f = await fixture();
+  const capturedThread = await f.store.createThread(workspaceId, 'In the backup cut');
+  const { backupId } = await captureBackup(f);
+  const laterThread = await f.store.createThread(workspaceId, 'After the backup cut');
+  await expectLifecycleResponse(await archiveWorkspace(f), 'archived');
+  const archived = readWorkspaceLifecycle(f.coreDb.sqlite, workspaceId)!;
+  expect(archived).toMatchObject({ state: 'archived', generation: expect.any(Number) });
+  const restore = await request(f.app, 'workspace.backup-restore', {
+    workspaceId,
+    backupId,
+    requestId: randomUUID(),
+    acknowledgeLostSafety: false,
+  });
+  expect(restore.status, await restore.clone().text()).toBe(200);
+  expect(WorkspaceSnapshotReportSchema.parse(await restore.json())).toMatchObject({
+    workspaceId,
+    disposition: 'restored',
+  });
+  expect(readWorkspaceLifecycle(f.coreDb.sqlite, workspaceId)).toMatchObject({
+    state: 'active',
+    generation: archived.generation! + 1,
+  });
+  const restoredThreads = f.store.listThreads(workspaceId).map(({ id }) => id);
+  expect(restoredThreads).toContain(capturedThread.id);
+  expect(restoredThreads).not.toContain(laterThread.id);
+});
+
+it('W8/V6 (lane-E 04): an idle hostless Volume survives archive and is deleted after W8', async () => {
+  const f = await fixture();
+  const storage = await openAdmittedTestNanoHost(f.coreDb);
+  const target = {
+    targetId: 'w8-volume-host',
+    identityId: 'w8-volume-host',
+    deploymentId: readDataRootLayoutMarker(f.dataRoot).deploymentId,
+  };
+  await expect(
+    transitionAdmittedNanoHostRuntimeTarget(storage.value, {
+      ...target,
+      kind: 'allocate',
+      observedAt: new Date().toISOString(),
+    })
+  ).resolves.toMatchObject({ state: 'ready', value: { targetId: target.targetId } });
+  const volume = mutateAdmittedTestNanoHost(f.coreDb, (sqlite) =>
+    createWorkerStorageBinding(
+      { sqlite },
+      {
+        runtimeTargetId: target.targetId,
+        deploymentId: target.deploymentId,
+        workspaceId,
+        layout: {
+          family: 'fixture',
+          version: '1',
+          uid: 1000,
+          gid: 1000,
+          workingDirectory: '/workspace',
+          platform: { architecture: 'amd64', os: 'linux' },
+          targets: [{ target: '/workspace' }],
+        },
+      }
+    )
+  );
+  const reread = () =>
+    readAdmittedTestNanoHost(f.coreDb, (sqlite) => getWorkerStorageBinding({ sqlite }, volume));
+  expect(volume).toMatchObject({
+    state: 'idle',
+    attachmentGeneration: 0,
+    targets: [{ initialized: false }],
+  });
+  await expectLifecycleResponse(await archiveWorkspace(f), 'archived');
+  expect(reread()).toEqual(volume);
+  const archived = readWorkspaceLifecycle(f.coreDb.sqlite, workspaceId)!;
+  const requestId = randomUUID();
+  const receipt = () =>
+    readWorkspaceLifecycleReceipt(
+      { coreDb: f.coreDb, workspaceId },
+      'workspace.lifecycle-delete',
+      requestId
+    );
+  expect(receipt()).toBeUndefined();
+  const deleted = await request(f.app, 'workspace.delete', {
+    workspaceId,
+    requestId,
+    expectedRegistryRevision: archived.revision,
+    confirmation: `permanently-delete-workspace:${workspaceId}:${archived.revision}`,
+  });
+  expect(deleted.status, await deleted.clone().text()).toBe(200);
+  expect(readWorkspaceLifecycle(f.coreDb.sqlite, workspaceId)?.state).toBe('deleted');
+  expect(receipt()).toEqual(expect.any(String));
+  // V6 requires no Host erase; a background reaper may publish it after the HTTP reply.
+  await vi.waitFor(() =>
+    expect(reread()).toMatchObject({ storageRef: volume.storageRef, state: 'purged' })
+  );
+});
 
 async function unarchiveWorkspace(f: Awaited<ReturnType<typeof fixture>>, id = workspaceId) {
   return request(f.app, 'workspace.unarchive', {
