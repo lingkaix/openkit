@@ -8829,17 +8829,22 @@ export class FsStore {
         (error instanceof ControlStoreWorkerError && error.commit === 'not-committed') ||
         error instanceof ArtifactReviewError;
       if (!acknowledged && rolledBack) {
-        // Only a proved refusal may remove this request's file authority. Unknown COMMIT keeps its truthful gap.
-        this.artifacts.set(artifact.id, artifact);
-        this.artifactVersions.set(artifact.id, [version]);
-        try {
-          withCanonicalFileWriteAdmission(submission.fileAdmission, () =>
-            this.rollbackArtifactCreation(artifact.id)
-          );
-        } catch (cleanupError) {
-          throw new ArtifactPayloadCleanupError([error, cleanupError]);
-        }
+        // Canonical files are not published until the original Review acknowledges. The caller owns
+        // its private payload; a known refusal has no canonical Artifact directory to roll back.
+        this.pendingArtifactSubmissions.delete(artifact.id);
+        this.refreshWorkspaceCounts(artifact.workspaceId);
       }
+      if (
+        error instanceof ControlStoreWorkerError &&
+        error.code === 'no-space' &&
+        error.commit === 'not-committed'
+      )
+        throw new OperationError(
+          'storage_capacity_unavailable',
+          'Artifact storage capacity is unavailable.',
+          507,
+          { cause: error }
+        );
       throw error;
     }
   }

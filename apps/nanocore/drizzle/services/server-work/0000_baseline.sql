@@ -199,3 +199,17 @@ CREATE UNIQUE INDEX server_work_call_finish_idx
   ON server_work_intents (json_extract(intent_json, '$.target.callId'))
   WHERE json_extract(intent_json, '$.verb') = 'settle-call'
     AND (receipt_json IS NULL OR json_extract(receipt_json, '$.disposition') = 'applied');
+--> statement-breakpoint
+CREATE TABLE `lifecycle_original_commits` (
+  `original_key` text PRIMARY KEY NOT NULL,
+  `owner_module` text NOT NULL,
+  `object_name` text NOT NULL,
+  `edge_id` text,
+  `request_id` text,
+  `committed_state` text NOT NULL,
+  `intent_json` text NOT NULL,
+  `receipt_digest` text NOT NULL,
+  `committed_at` text NOT NULL
+);
+--> statement-breakpoint
+CREATE INDEX `lifecycle_original_commits_request_idx` ON `lifecycle_original_commits` (`request_id`);

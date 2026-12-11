@@ -179,6 +179,7 @@ export interface PreparedServerTurnSettlement {
   readonly payload: string;
   readonly sqlite: Database.Database;
   readonly products: TerminalProducts;
+  readonly workOwner: import('./work-lifecycle-native.js').WorkLifecycleOwner;
 }
 
 /** Verifies immutable terminal bytes outside the deciding SQLite transaction. */
@@ -200,6 +201,7 @@ export async function prepareServerTurnSettlement(
     payload,
     sqlite,
     products: await prepareServerTerminalProducts(sqlite, draft.turn, entries, contentMount),
+    workOwner: (await import('./work-lifecycle-native.js')).createWorkLifecycleOwner(),
   };
 }
 
@@ -244,7 +246,12 @@ function applyTerminalDraft(
     )
       throw new ControlProductPreconditionError();
   }
-  applyServerTerminalProducts(sqlite, draft.turn, prepared.products, workOwner);
+  applyServerTerminalProducts(
+    sqlite,
+    draft.turn,
+    prepared.products,
+    workOwner ?? prepared.workOwner
+  );
   applyControlTurnReap(sqlite, owner, {
     threadId,
     turnId,
