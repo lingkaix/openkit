@@ -81,7 +81,12 @@ import { transitionAdmittedNanoHostRuntimeTarget } from './nanohost-transport-ow
 import { readDataRootLayoutMarker } from './fs-layout.js';
 import { applyScopedMigrations } from './migrate.js';
 import { createWorkspaceBackup, WORKSPACE_BACKUP_DATABASE_FORMATS } from './workspace-backup.js';
-import { readWorkspaceDrainCensus, readWorkspaceLifecycleReceipt } from './workspace-lifecycle.js';
+import {
+  commitWorkspaceLifecycle,
+  readWorkspaceDrainCensus,
+  readWorkspaceLifecycleReceipt,
+  runWorkspaceLifecycleExclusive,
+} from './workspace-lifecycle.js';
 
 const workspaceId = DEMO_WORKSPACE_ID;
 const u1TargetWitness = it;
@@ -357,6 +362,26 @@ it('W7/W1 (lane-E 01): a normal backup restores the archived Workspace to a fres
   const restoredThreads = f.store.listThreads(workspaceId).map(({ id }) => id);
   expect(restoredThreads).toContain(capturedThread.id);
   expect(restoredThreads).not.toContain(laterThread.id);
+});
+
+it('W7/W1: refuses finish without a candidate owned by the original restore request', async () => {
+  const f = await fixture();
+  await expectLifecycleResponse(await archiveWorkspace(f), 'archived');
+  const owner = { coreDb: f.coreDb, workspaceId };
+  const archived = readWorkspaceLifecycle(f.coreDb.sqlite, workspaceId)!;
+  const predecessor = workspaceDbPath(f, workspaceId);
+  const restoring = await runWorkspaceLifecycleExclusive(owner, (freeze) =>
+    commitWorkspaceLifecycle(owner, freeze, 'W7', archived)
+  );
+
+  const response = await request(f.app, 'workspace.recovery-finish', {
+    workspaceId,
+    selection: { kind: 'admission', requestId: randomUUID() },
+  });
+  expect(response.status, await response.clone().text()).toBe(409);
+  expect(readWorkspaceLifecycle(f.coreDb.sqlite, workspaceId)).toEqual(restoring);
+  expect(workspaceDbPath(f, workspaceId)).toBe(predecessor);
+  expect(existsSync(predecessor)).toBe(true);
 });
 
 it('W8/V6 (lane-E 04): an idle hostless Volume survives archive and is deleted after W8', async () => {

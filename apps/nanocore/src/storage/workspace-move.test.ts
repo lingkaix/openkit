@@ -335,6 +335,19 @@ describe('D0-2 identity-preserving MOVE target admission', () => {
     await expect(runCli(f.argv, () => {}, f)).resolves.toEqual(first);
   });
 
+  it('W1 publishes the rebound MOVE candidate and refuses a changed mapping on replay', async () => {
+    const f = await fixture();
+    await expect(runCli(f.argv, () => {}, f)).resolves.toMatchObject({ disposition: 'imported' });
+
+    const threads = rows(workspaceDbPath(f.dataRoot, workspaceId), 'control_threads') as {
+      id: string;
+      record_json: string;
+    }[];
+    const mapped = threads.find((thread) => thread.id === f.mappedThread.id)!;
+    expect(JSON.parse(mapped.record_json)).toMatchObject({ privateOwnerUserId: f.targetMember });
+    await refuses(f, 'request-conflict', f.argv.slice(0, -2));
+  });
+
   it('does not register a MOVE target if the staging parent is not a directory', async () => {
     const f = await fixture();
     const stagingParent = join(f.dataRoot, 'server', 'backups');

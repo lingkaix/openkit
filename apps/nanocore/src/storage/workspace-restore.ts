@@ -436,13 +436,29 @@ export async function moveInWorkspaceBackup(input: {
   const inputHash = `sha256:${sha256CanonicalJson({
     workspaceId,
     backupId: manifest.backupId,
+    manifestDigest,
     targetOwnerId: input.targetOwnerId,
+    memberMappings: [...input.memberMappings].sort((left, right) =>
+      left.sourceAccountId.localeCompare(right.sourceAccountId)
+    ),
   })}`;
 
-  return withRecoveryRoot(input.dataRoot, async (coreDb) => {
+  return withRecoveryRoot(input.dataRoot, async (coreDb, fileAdmission) => {
     const owner = { coreDb, workspaceId };
-    const readReceipt = () =>
-      readWorkspaceLifecycleReceipt(owner, 'workspace.backup-restore', input.requestId, inputHash);
+    const readReceipt = () => {
+      try {
+        return readWorkspaceLifecycleReceipt(
+          owner,
+          'workspace.backup-restore',
+          input.requestId,
+          inputHash
+        );
+      } catch (error) {
+        if (error instanceof Error && 'code' in error && error.code === 'request-conflict')
+          refuseRecovery('request-conflict');
+        throw error;
+      }
+    };
     const replay = readReceipt();
     if (replay) return parseRestoreReceipt(replay);
 
@@ -523,6 +539,49 @@ export async function moveInWorkspaceBackup(input: {
           expectedSourceDeploymentId: manifest.sourceDeploymentId,
           purpose: 'move',
         });
+        if (
+          staged.report.manifestDigest !== manifestDigest ||
+          sha256CanonicalJson(staged.manifest) !== sha256CanonicalJson(manifest)
+        )
+          refuseRecovery('request-conflict');
+
+        const client = getControlStoreWorkerClient();
+        const scope = nativeProductScope(stageRoot, { kind: 'workspace', workspaceId });
+        const portablePath = join(candidate, 'db', 'workspace.sqlite');
+        publishCanonicalPath(portablePath, scope.path);
+        const database = `workspace:${scope.path}`;
+        client.setFileStorageAdmission(stageRoot, fileAdmission.forPath(candidate));
+        await client.open({
+          database,
+          path: scope.path,
+          dataRoot: stageRoot,
+          create: false,
+          initialize: 'workspace',
+          productOwner: scope.owner,
+          contentMount: scope.contentMount,
+        });
+        try {
+          const now = new Date().toISOString();
+          await client.recoveryCleanup(database, {
+            workspaceId,
+            action: 'workspace.move-in',
+            preparation: {
+              now,
+              requiredFeatures: staged.manifest.requiredFeatures,
+              restricted: false,
+              ownerId: mapping.accountMap.resolvedTargetOwnerId,
+              memberMappings: mapping.accountMap.memberMappings,
+            },
+            summary: JSON.stringify({ backupId: manifest.backupId, manifestDigest }),
+          });
+          const deadline = performance.now() + 120_000;
+          while (!(await client.recoveryHistory(database, workspaceId))) {
+            if (performance.now() >= deadline) refuseRecovery('recovery-required');
+          }
+        } finally {
+          await client.close(database);
+        }
+        publishCanonicalPath(scope.path, portablePath);
 
         const files = await listRelativeFiles(candidate);
         for (const entry of files) {
@@ -639,48 +698,11 @@ export async function finishWorkspaceRecoveryAtCore(
         nextAction: 'none',
       });
     }
-    return runWorkspaceLifecycleExclusive(owner, async (freeze) => {
-      const fact = readWorkspaceLifecycle(coreDb.sqlite, input.workspaceId);
-      if (!fact) throw workspaceLifecycleConflict('Workspace lifecycle is unavailable.');
-      if (fact.state === 'active') {
-        return WorkspaceSnapshotReportSchema.parse({
-          command: 'finish',
-          workspaceId: input.workspaceId,
-          selection: input.selection,
-          currentRevision: fact.revision,
-          disposition: 'restored',
-          droppedSourceMemberIds: [],
-          restrictedRecovery: false,
-          nextAction: 'none',
-        });
-      }
-      if (fact.state !== 'restoring' || fact.generation === null)
-        throw workspaceLifecycleConflict('Workspace has no finishable Restoring generation.');
-      preflightWorkspaceGeneration(owner);
-      const nextGeneration = fact.generation + 1;
-      const result = WorkspaceSnapshotReportSchema.parse({
-        command: 'finish',
-        workspaceId: input.workspaceId,
-        selection: input.selection,
-        currentRevision: fact.revision + 1,
-        disposition: 'restored',
-        droppedSourceMemberIds: [],
-        restrictedRecovery: false,
-        nextAction: 'none',
-      });
-      await commitWorkspaceLifecycle(owner, freeze, 'W1', fact, {
-        actor,
-        currentAuthority: owned.currentAuthority,
-        generation: nextGeneration,
-        receipt: {
-          command: 'workspace.backup-restore',
-          requestId: admissionRequestId,
-          inputHash: `sha256:${sha256CanonicalJson({ workspaceId: input.workspaceId, requestId: admissionRequestId })}`,
-          result: JSON.stringify(result),
-        },
-      });
-      return result;
-    });
+    // No retained inventory ties a candidate generation to this request. Do not use the
+    // predecessor or an unrelated Active generation as W1 proof; leave the selection intact.
+    throw workspaceLifecycleConflict(
+      'Workspace admission has no verified candidate for this request.'
+    );
   }
 
   // MOVE source finish: verify sealed MOVE capture and retire Archived source via W8.
