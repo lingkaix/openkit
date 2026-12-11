@@ -5214,7 +5214,18 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       const assertAdmission = () => {
         assertOriginal();
         const attempt = requireSchedulerExecutionAttempt(this.coreDb, admissionAttemptId);
-        if (attempt.phase !== 'open' || attempt.turnId !== environmentPackage.scope.turnId)
+        // Same launch grant as the Create delivery check, for every storage choice.
+        if (
+          attempt.phase !== 'open' ||
+          attempt.turnId !== environmentPackage.scope.turnId ||
+          readWorkspaceLifecycle(this.coreDb.sqlite, attempt.workspaceId)?.state !== 'active' ||
+          !currentSchedulerAdmissionWorkspaceAuthority(
+            this.coreDb,
+            requireSchedulerExecutionAttemptAdmissionContext(this.coreDb, admissionAttemptId),
+            'runtime.launch',
+            true
+          )
+        )
           throw new WorkerGovernanceCapacityUnavailableError(
             'Idle Sandbox retirement has no current incoming admission.'
           );
