@@ -3,7 +3,7 @@ import { setImmediate as yieldTimelineMain } from 'node:timers/promises';
 import { artifactReferenceItemId } from '../lib/artifact-reference-id.js';
 import { OperationError } from '../operation-error-core.js';
 import { type PendingRequestRecord, readPendingRequest } from '../runtime/pending-requests.js';
-import { isCurrentAgentSessionStatus, verifyObjectFactGate } from '@openkit/protocol';
+import { isCurrentAgentSessionStatus } from '@openkit/protocol';
 import {
   readActiveThreadTurnSnapshot,
   reserveMainScopeReadAcquisition,
@@ -159,8 +159,8 @@ import type {
   KnowledgeSourceRecord,
 } from '../lib/store.js';
 import {
+  publishArtifactVersionRecord,
   readArtifactVersionRecord,
-  stageArtifactVersionRecord,
 } from './artifacts/artifact-version-records.js';
 import { artifactFilePayloadPath } from './artifacts/file-records.js';
 
@@ -3377,17 +3377,13 @@ export function publishArtifactFileRecord(input: {
   ensureCanonicalDirectory(dirname(artifactRoot));
   if (lstatSync(artifactRoot, { throwIfNoEntry: false }))
     throw new Error('The immutable Artifact already exists.');
-  verifyObjectFactGate({
-    ownerModule: 'History',
-    object: 'Artifact',
-    originalKey: artifact.id,
-    versionEvidence: { kind: 'initial', existingRowPresent: false },
-    liveAuthority: true,
+  publishArtifactVersionRecord({
+    workspaceRoot: input.workspaceRoot,
+    record,
+    payloadPath: input.payloadPath,
   });
-  publishNewRecordDirectory(input.workspaceRoot, artifactRoot, (stage) => {
-    stageArtifactVersionRecord(join(stage, 'versions', '1'), input.record, input.payloadPath);
-    writeArtifactDirectory(stage, artifact);
-  });
+  const committed = readArtifactVersionRecord(input.workspaceRoot, artifact.id, artifact.version);
+  writeArtifactDirectory(artifactRoot, committed.artifact);
   // Keep the path guard above coupled to the same immutable owner spelling.
   assertCanonicalRegularFile(destination);
 }
@@ -3488,7 +3484,11 @@ function writeArtifacts(
         )
       )
         throw new Error('The Artifact current-head projection is contradictory.');
-      writeArtifactDirectory(artifactRoot, artifact);
+      writeArtifactDirectory(artifactRoot, {
+        ...retained,
+        status: artifact.status,
+        updatedAt: artifact.updatedAt,
+      });
       continue;
     }
     if (!initialArtifact || initialArtifact.record.artifact.id !== artifact.id)
@@ -3503,21 +3503,13 @@ function writeArtifacts(
       });
       continue;
     }
-    verifyObjectFactGate({
-      ownerModule: 'History',
-      object: 'Artifact',
-      originalKey: artifact.id,
-      versionEvidence: { kind: 'initial', existingRowPresent: false },
-      liveAuthority: true,
+    publishArtifactVersionRecord({
+      workspaceRoot,
+      record: initialArtifact.record,
+      ...(initialArtifact.payloadPath ? { payloadPath: initialArtifact.payloadPath } : {}),
     });
-    publishNewRecordDirectory(workspaceRoot, artifactRoot, (stage) => {
-      stageArtifactVersionRecord(
-        join(stage, 'versions', '1'),
-        initialArtifact.record,
-        initialArtifact.payloadPath
-      );
-      writeArtifactDirectory(stage, artifact);
-    });
+    const committed = readArtifactVersionRecord(workspaceRoot, artifact.id, artifact.version);
+    writeArtifactDirectory(artifactRoot, committed.artifact);
   }
 }
 

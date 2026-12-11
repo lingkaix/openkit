@@ -9104,6 +9104,7 @@ export class FsStore {
           publishArtifactVersionRecord({
             workspaceRoot,
             record,
+            reference: { id: item.id, turnId: item.turnId },
             ...(payload ? { payloadPath: payload.path } : {}),
           });
         // File capacity is synchronous; no admission context spans native preparation or SQL.
@@ -9129,8 +9130,9 @@ export class FsStore {
           this.throwArtifactTerminalFailure(error, input.workspaceId, input.threadId);
         }
         // A native ACK cannot be undone by a later file-head failure.
-        this.artifacts.set(current.id, artifact);
-        this.artifactVersions.set(current.id, [...versions, record]);
+        const committed = readArtifactVersionRecord(workspaceRoot, current.id, artifact.version);
+        this.artifacts.set(current.id, committed.artifact);
+        this.artifactVersions.set(current.id, [...versions, committed]);
         try {
           const publishHead = () => this.persist(input.workspaceId);
           if (fileAdmission) withCanonicalFileWriteAdmission(fileAdmission, publishHead);

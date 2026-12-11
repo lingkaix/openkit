@@ -119,7 +119,8 @@ export function parseArtifactVersionDescriptor(
 export function stageArtifactVersionRecord(
   versionRoot: string,
   input: ArtifactVersionRecord,
-  payloadPath?: string
+  payloadPath?: string,
+  reference?: { readonly id: string; readonly turnId: string | null }
 ): void {
   const record = ArtifactVersionRecordSchema.parse(input);
   const { artifact } = record;
@@ -139,6 +140,12 @@ export function stageArtifactVersionRecord(
     throw new Error('The retained Artifact original failed integrity verification.');
   const descriptor = writeRetainedV1({
     ...record,
+    accepted_version_id: artifact.version,
+    reference: {
+      artifactId: artifact.id,
+      version: artifact.version,
+      ...(reference ? { id: reference.id, turnId: reference.turnId } : {}),
+    },
     artifact: {
       ...artifact,
       content:
@@ -153,6 +160,7 @@ export function publishArtifactVersionRecord(input: {
   readonly workspaceRoot: string;
   readonly record: ArtifactVersionRecord;
   readonly payloadPath?: string;
+  readonly reference?: { readonly id: string; readonly turnId: string | null };
 }): void {
   const record = ArtifactVersionRecordSchema.parse(input.record);
   const path = artifactVersionRecordPath(
@@ -194,8 +202,9 @@ export function publishArtifactVersionRecord(input: {
   ensureCanonicalDirectory(stagingRoot);
   const stage = createPrivateTreeSync(stagingRoot, 'artifact-version-');
   try {
-    stageArtifactVersionRecord(stage, record, input.payloadPath);
+    stageArtifactVersionRecord(stage, record, input.payloadPath, input.reference);
     ensureCanonicalDirectory(dirname(dirname(path)));
+    ensureCanonicalDirectory(join(dirname(dirname(path)), 'versions'));
     publishCanonicalPath(stage, dirname(path));
   } finally {
     removePrivateTreeSync(stage);
