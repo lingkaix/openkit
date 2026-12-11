@@ -219,10 +219,12 @@ export function applyControlHarnessLifecycle(
         return decision.kind;
       }
       case 'volume.wipe-deleted-workspace':
-        return wipeDeletedWorkspaceVolumes(owner, {
+        wipeDeletedWorkspaceVolumes(owner, {
           workspaceId: input.workspaceId,
+          ...(input.volumeRefs ? { volumeRefs: input.volumeRefs } : {}),
           now: input.timestamp,
         });
+        return null;
       case 'session-binding.open':
         if (
           admitted &&

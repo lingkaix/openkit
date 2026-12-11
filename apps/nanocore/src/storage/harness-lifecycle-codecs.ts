@@ -338,6 +338,7 @@ const harnessLifecycleInputSchema = z.discriminatedUnion('kind', [
     .object({
       kind: z.literal('volume.wipe-deleted-workspace'),
       workspaceId: identity,
+      volumeRefs: z.array(identity).optional(),
       timestamp,
     })
     .strict(),

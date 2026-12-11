@@ -842,6 +842,8 @@ async function stoppedWorkspaceSandbox(f: Awaited<ReturnType<typeof fixture>>) {
       originPhysicalEpoch: epoch,
       workspaceCleanupReadbackVerified: true,
       proofKind: 'stopped_ack',
+      stopRequestId: 'a'.repeat(64),
+      receiptDigest: `sha256:${'b'.repeat(64)}`,
       timestamp,
       storageSettlement: { ...ticket, outcome: 'available', createOriginPhysicalEpoch: epoch },
     });
@@ -850,8 +852,45 @@ async function stoppedWorkspaceSandbox(f: Awaited<ReturnType<typeof fixture>>) {
   expect(
     readAdmittedTestNanoHost(f.coreDb, (sqlite) => getWorkerStorageBinding({ sqlite }, ticket))
   ).toMatchObject({ state: 'idle', currentSandboxBindingRef: null });
-  return { target: ready.value, originalId, sandbox, owner, epoch, timestamp };
+  return {
+    target: ready.value,
+    originalId,
+    sandbox,
+    owner,
+    epoch,
+    timestamp,
+    storageRef: ticket.storageRef,
+  };
 }
+
+it('W8/V5: deletes an Archived Workspace before starting deletion of its idle Volume', async () => {
+  const f = await fixture();
+  try {
+    const { storageRef } = await stoppedWorkspaceSandbox(f);
+    const scope = { workspaceId: f.workspaceId };
+    const archived = await f.app.request(...operationRequest('workspace.archive', scope));
+    expect(archived.status, await archived.clone().text()).toBe(200);
+    const revision = readWorkspaceLifecycle(f.coreDb.sqlite, f.workspaceId)!.revision;
+    const response = await f.app.request(
+      ...operationRequest('workspace.delete', scope, {
+        body: JSON.stringify({
+          requestId: randomUUID(),
+          expectedRegistryRevision: revision,
+          confirmation: `permanently-delete-workspace:${f.workspaceId}:${revision}`,
+        }),
+      })
+    );
+    expect(response.status, await response.clone().text()).toBe(200);
+    expect(readWorkspaceLifecycle(f.coreDb.sqlite, f.workspaceId)?.state).toBe('deleted');
+    expect(
+      readAdmittedTestNanoHost(f.coreDb, (sqlite) =>
+        getWorkerStorageBinding({ sqlite }, { storageRef })
+      )
+    ).toMatchObject({ state: 'purge-pending' });
+  } finally {
+    await f.close();
+  }
+});
 
 it('W5/S12 (Grok 01): a retained Stopped Sandbox does not prevent re-archive', async () => {
   const f = await fixture();

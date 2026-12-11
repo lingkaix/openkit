@@ -1023,6 +1023,7 @@ interface Opening {
   nanoHostTargetTransition?: Promise<void>;
   nanoHostReader?: Promise<Database.Database>;
   readNanoHost?: NanoHostOwnerBinding['read'];
+  nanoHostOwnerBinding?: NanoHostOwnerBinding;
   /** The exact opening ID stays visible to a schema reader until owner retirement or loss. */
   schemaHandoffLifetime?: BigInt64Array<SharedArrayBuffer>;
   /** Pins both admitted openings. A Core write or Policy borrow keeps its existing Core owner. */
@@ -4949,7 +4950,7 @@ class ControlStoreWorkerClient {
           };
         };
 
-      return {
+      const binding: { state: 'ready'; value: NanoHostOwnerBinding } = {
         state: 'ready',
         value: {
           allocateTransportConnection,
@@ -5359,6 +5360,8 @@ class ControlStoreWorkerClient {
           read,
         },
       };
+      opening.nanoHostOwnerBinding = binding.value;
+      return binding;
     } catch (error) {
       return serverOwnerUnavailable(owner, error);
     }
@@ -9904,6 +9907,11 @@ class ControlStoreWorkerClient {
     input: ControlHarnessLifecycleInput
   ): Promise<ControlHarnessLifecycleResult> {
     try {
+      if (input.kind === 'volume.wipe-deleted-workspace') {
+        const owner = this.openings.get(database)?.nanoHostOwnerBinding;
+        if (!owner) throw new ControlStoreWorkerError('owner-recovery-required', 'not-committed');
+        return (await owner.harnessLifecycle(input)) ?? null;
+      }
       const reply = await this.request({ operation: 'harness-lifecycle', database, input });
       return (reply as Extract<Success, { operation: 'harness-lifecycle' }>).result;
     } catch (error) {

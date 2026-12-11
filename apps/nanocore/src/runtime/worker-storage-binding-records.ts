@@ -953,7 +953,11 @@ export function markWorkerStoragePurgePending(
 /** Starts per-Volume deletion (V6 hostless, V5 materialized) for a Deleted Workspace after W8. */
 export function wipeDeletedWorkspaceVolumes(
   owner: WorkerStorageBindingDb,
-  input: { readonly workspaceId: string; readonly now?: string }
+  input: {
+    readonly workspaceId: string;
+    readonly volumeRefs?: readonly string[];
+    readonly now?: string;
+  }
 ): number {
   const bindings = listWorkerStorageBindings(owner, {
     workspaceId: input.workspaceId,
@@ -962,6 +966,7 @@ export function wipeDeletedWorkspaceVolumes(
   let wiped = 0;
   for (const binding of bindings) {
     if (binding.state !== 'idle') continue;
+    if (input.volumeRefs && !input.volumeRefs.includes(binding.storageRef)) continue;
     markWorkerStoragePurgePending(owner, {
       storageRef: binding.storageRef,
       expectedRevision: binding.revision,

@@ -1,11 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { lstat, readdir, readFile, realpath } from 'node:fs/promises';
 import { dirname, join, resolve, sep } from 'node:path';
-import {
-  allocateEntityId,
-  LIFECYCLE_EDGE_CONTRACTS,
-  verifyLifecycleGate,
-} from '@openkit/protocol';
+import { allocateEntityId, LIFECYCLE_EDGE_CONTRACTS, verifyLifecycleGate } from '@openkit/protocol';
 import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import {
   copyVerifiedFile,
@@ -244,10 +240,7 @@ export async function commitWorkspaceLifecycle(
     )
       throw workspaceLifecycleConflict('Workspace restore predecessor changed.');
     const expectedNextGeneration = fact.generation === null ? 1 : fact.generation + 1;
-    if (
-      edgeId === 'W1' &&
-      (!options.receipt || options.generation !== expectedNextGeneration)
-    )
+    if (edgeId === 'W1' && (!options.receipt || options.generation !== expectedNextGeneration))
       throw workspaceLifecycleConflict('Workspace restore generation changed.');
     if (edgeId === 'W6' && fact.deleteAfter)
       throw workspaceLifecycleConflict('Workspace has a pending archive and delete.');
@@ -478,25 +471,11 @@ export function planWorkspaceGoalStops(
   });
 }
 
-/** Requires complete NanoHost storage evidence without disclosing its private contributors. */
-function requireWorkspaceDeletionStorageAbsence({ coreDb, workspaceId }: LifecycleOwner): void {
-  if (
-    !getControlStoreWorkerClient().provesWorkspaceWorkerStorageAbsent(coreDb.dataRoot, workspaceId)
-  )
-    throw new OperationError(
-      'recovery_required',
-      'Worker storage absence cannot be proved. Inspect with administration.cleanup-read. ' +
-        'Repair ledger-read faults before retrying. worker-environment.purge is available only while the Workspace is Active and existing contributor and idle-storage checks pass. ' +
-        'Use workspace.unarchive when eligible to reopen the Workspace. Other retained-target cleanup is unavailable until the after-v0.1.0 #817 lifecycle.',
-      409
-    );
-}
-
 /** Builds existing native Goal cancellation and Pending denial tuples from the frozen selected generation. */
-function planArchiveChildCommands(owner: LifecycleOwner, actor: Actor, deleting: boolean) {
+function planArchiveChildCommands(owner: LifecycleOwner, actor: Actor) {
   const { coreDb, workspaceId, store } = owner;
   if (!store) throw workspaceLifecycleConflict('Workspace child operations are unavailable.');
-  const runtime = readWorkspaceRuntimeCensus(owner, deleting);
+  const runtime = readWorkspaceRuntimeCensus(owner, false);
   const db = openWorkspaceReadDb(coreDb.dataRoot, workspaceId);
   try {
     const census = readWorkspaceDrainCensus(db, coreDb);
@@ -566,7 +545,7 @@ async function finishArchive(
   try {
     // U1 has no receiver proof tagged to this generation and frozen membership. A retired
     // incarnation therefore keeps W5 closed until such proof can be consumed.
-    const runtime = readWorkspaceRuntimeCensus(owner, Boolean(fact.deleteAfter));
+    const runtime = readWorkspaceRuntimeCensus(owner, false);
     if (runtime.incarnations.length || runtime.liveSandboxes.length || runtime.volumes.length)
       return fact;
     if (!owner.store || readBlockers({ ...owner, store: owner.store, operation: 'capture' }).length)
@@ -595,6 +574,7 @@ const deletionResult = z.strictObject({
   root: z.string(),
   collection: z.string(),
   database: z.string(),
+  volumeRefs: z.array(z.string()).optional(),
 });
 
 const workspaceDirectories = new Set([
@@ -721,7 +701,6 @@ export async function deleteArchived(
   admitWorkspaceLifecycle(owner, actor);
   if (!deletion || fact.generation === null)
     throw workspaceLifecycleConflict('Required Workspace deletion evidence is unavailable.');
-  requireWorkspaceDeletionStorageAbsence(owner);
   const location = await inspectRetiredWorkspace(dataRoot, workspaceId);
   if (!location) throw workspaceLifecycleConflict('Workspace removal location is unavailable.');
   const backupId = allocateEntityId('wsbak');
@@ -771,7 +750,9 @@ export async function deleteArchived(
     },
   });
   if (!closure) throw workspaceLifecycleConflict('Workspace retention closure is unavailable.');
+  const volumeRefs = readWorkspaceRuntimeCensus(owner, true).volumes;
   const result = deletionResult.parse({
+    volumeRefs,
     root: location.root,
     collection: location.collection,
     database: location.database,
@@ -791,7 +772,6 @@ export async function deleteArchived(
     expectedBytes: selected.bytes,
     expectedSha256: selected.sha256,
   });
-  requireWorkspaceDeletionStorageAbsence(owner);
   const deleted = await commitWorkspaceLifecycle(owner, freeze, 'W8', fact, {
     actor,
     receipt: {
@@ -856,6 +836,7 @@ export async function reapDeletedWorkspace(
         {
           kind: 'volume.wipe-deleted-workspace',
           workspaceId,
+          ...(result.volumeRefs ? { volumeRefs: result.volumeRefs } : {}),
           timestamp: new Date().toISOString(),
         }
       );
@@ -925,8 +906,7 @@ export async function archiveWorkspace(owner: LifecycleOwner, actor: Actor, dele
       (fact.state !== 'archiving' || Boolean(fact.deleteAfter) !== deleteAfter)
     )
       throw workspaceLifecycleConflict('Workspace is ineligible for this archive command.');
-    if (deleteAfter) requireWorkspaceDeletionStorageAbsence(owner);
-    const planned = planArchiveChildCommands(owner, actor, deleteAfter);
+    const planned = planArchiveChildCommands(owner, actor);
     if (fact.state === 'active')
       fact = await commitWorkspaceLifecycle(owner, freeze, 'W4', fact, { actor, deleteAfter });
     const client = getControlStoreWorkerClient();
