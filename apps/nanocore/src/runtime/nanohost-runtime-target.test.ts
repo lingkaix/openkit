@@ -33,6 +33,7 @@ import { nativeProductScope } from '../storage/workspace-file-records.js';
 import { openAdmittedTestNanoHost } from '../test-support/admitted-nanohost.js';
 import { testEntityId } from '../test-support/entity-ids.js';
 import { openNanoHostTestOwner } from '../test-support/nanohost-owner.js';
+import { nanoHostSandboxId } from './nanohost-effect-identity.js';
 import {
   type AllocateNanoHostRuntimeTargetConnectionGenerationInput,
   getNanoHostRuntimeTarget,
@@ -191,7 +192,7 @@ describe('durable NanoHost RuntimeTarget authority', () => {
     );
   });
 
-  it('fences only the exact current connection generation without changing its high-water mark', async () => {
+  it('H1/P1: Core restart closes carriage without losing the current Host Epoch', async () => {
     const owner = openNanoHostTestOwner();
 
     const initial = await allocateTarget(owner, {
@@ -225,8 +226,35 @@ describe('durable NanoHost RuntimeTarget authority', () => {
       freshEmpty: false,
       predecessorFenced: true,
       ready: false,
-      physicalEpoch: null,
+      physicalEpoch: physicalEpochA,
+      observedAt: '2026-08-10T00:00:03.000Z',
     });
+    const lifecycle = () =>
+      owner.sqlite
+        .prepare('SELECT lifecycle_state, reattach_pending FROM nanohost_runtime_targets')
+        .get();
+    expect(lifecycle()).toEqual({ lifecycle_state: 'Online', reattach_pending: 1 });
+    const next = await allocateTarget(owner, {
+      targetId,
+      deploymentId: initial.deploymentId,
+      identityId: initial.identityId,
+      observedAt: '2026-08-10T00:00:04.000Z',
+    });
+    expect(next).toMatchObject({
+      connectionGeneration: initial.connectionGeneration + 1,
+      physicalEpoch: physicalEpochA,
+      ready: false,
+    });
+    await expect(
+      markTargetReady(owner, {
+        ...next,
+        ready: true,
+        freshEmpty: true,
+        predecessorFenced: true,
+        physicalEpoch: physicalEpochA,
+      })
+    ).resolves.toMatchObject({ physicalEpoch: physicalEpochA, ready: true });
+    expect(lifecycle()).toEqual({ lifecycle_state: 'Online', reattach_pending: 0 });
   });
 
   it('preserves one physical Epoch across reconnect readiness and rejects a changed witness in one ready generation', async () => {
@@ -413,7 +441,7 @@ describe('configured NanoHost RuntimeTarget redacted status', () => {
   });
 });
 
-it('acknowledges RuntimeTarget allocation, readiness, close and restart with read-only Main and durable reopen', async () => {
+it('H1/H2/P1: acknowledges RuntimeTarget lease loss, reattach and restart with read-only Main and durable reopen', async () => {
   const owner = openNanoHostTestOwner();
   expect(owner.sqlite.readonly).toBe(true);
   const first = await allocateTarget(owner, {
@@ -444,24 +472,24 @@ it('acknowledges RuntimeTarget allocation, readiness, close and restart with rea
   // Storage requires acknowledgement after the covering FULL commit, before reopen.
   await owner.reopen();
   expect(getNanoHostRuntimeTarget(owner, targetId)).toEqual(ready);
-  const closed = await closeTarget(owner, {
-    authoritativeGeneration: null,
-    closedGeneration: first.connectionGeneration,
-    observedAt: '2026-08-10T00:00:02.000Z',
+  const expired = await owner.transition({
+    kind: 'lease-expired',
+    observedAt: '2026-08-10T00:05:00.000Z',
     targetId,
   });
-  // NanoHost Runtime And Transport: readiness loss clears the Epoch in the same tuple.
-  expect(closed).toEqual({
-    ...ready,
+  expect(expired).toMatchObject({
+    connectionGeneration: first.connectionGeneration,
     ready: false,
     freshEmpty: false,
     physicalEpoch: null,
-    observedAt: '2026-08-10T00:00:02.000Z',
   });
+  const hostState = () =>
+    owner.sqlite.prepare('SELECT lifecycle_state FROM nanohost_runtime_targets').pluck().get();
+  expect(hostState()).toBe('Unreachable');
   const successor = await allocateTarget(owner, {
     deploymentId: 'deployment-test',
     identityId: 'nanohost-test',
-    observedAt: '2026-08-10T00:00:03.000Z',
+    observedAt: '2026-08-10T00:05:01.000Z',
     targetId,
   });
   expect(successor.connectionGeneration).toBe(2);
@@ -471,24 +499,25 @@ it('acknowledges RuntimeTarget allocation, readiness, close and restart with rea
     identityId: successor.identityId,
     targetId: successor.targetId,
     freshEmpty: true,
-    observedAt: '2026-08-10T00:00:04.000Z',
+    observedAt: '2026-08-10T00:05:02.000Z',
     physicalEpoch: physicalEpochB,
     predecessorFenced: true,
     ready: true,
   });
-  const fenced = await restartTarget(owner, '2026-08-10T00:00:05.000Z');
+  expect(hostState()).toBe('Online');
+  const fenced = await restartTarget(owner, '2026-08-10T00:05:03.000Z');
   expect(fenced).toEqual({
     ...readySuccessor,
     ready: false,
     freshEmpty: false,
-    physicalEpoch: null,
-    observedAt: '2026-08-10T00:00:05.000Z',
+    physicalEpoch: physicalEpochB,
+    observedAt: '2026-08-10T00:05:03.000Z',
   });
   await owner.reopen();
   expect(getNanoHostRuntimeTarget(owner, targetId)).toEqual(fenced);
 });
 
-it('rolls back each complete RuntimeTarget tuple when the native SQL transition fails', async () => {
+it('H1/P1: rolls back each complete RuntimeTarget tuple when the native SQL transition fails', async () => {
   const owner = openNanoHostTestOwner();
   const allocated = await allocateTarget(owner, {
     deploymentId: 'deployment-test',
@@ -558,7 +587,7 @@ it('rolls back each complete RuntimeTarget tuple when the native SQL transition 
     predecessorFenced: true,
     ready: false,
     freshEmpty: false,
-    physicalEpoch: null,
+    physicalEpoch: physicalEpochA,
   });
 });
 
@@ -609,6 +638,7 @@ function evaluateRuntimeTargetBootFence(coreDb: CoreDb, beforeFence?: Promise<vo
     throw boundary;
   });
   const fenceEntered = Promise.withResolvers<void>();
+  const armBootLeaseTimer = vi.fn();
   const nativeFence = vi.fn(
     async (...args: Parameters<typeof transitionAdmittedNanoHostRuntimeTarget>) => {
       fenceEntered.resolve();
@@ -627,6 +657,7 @@ function evaluateRuntimeTargetBootFence(coreDb: CoreDb, beforeFence?: Promise<vo
     freshCoreInitialization: false,
     nanoHostStorage: { state: 'unavailable', owner: 'nanohost', reason: 'missing' },
     transitionAdmittedNanoHostRuntimeTarget: nativeFence,
+    nanoHostSessionDispatch: { armBootLeaseTimer },
     discardAbandonedWorkspaceStaging: continuation,
   };
   const javascript = transpileModule(`const bootRecovery = ${run.getText(sourceFile)};`, {
@@ -641,6 +672,7 @@ function evaluateRuntimeTargetBootFence(coreDb: CoreDb, beforeFence?: Promise<vo
   ];
   return {
     continuation,
+    armBootLeaseTimer,
     fenceEntered: fenceEntered.promise,
     nativeFence,
     selectedStorage,
@@ -723,6 +755,151 @@ function readBootTarget(dataRoot: string) {
   }
 }
 
+it('H1 and S3/S8/S9/S10/J1: only lease loss quarantines the Host and its live Sandbox arms', async () => {
+  const fixture = createTargetBootFixture();
+  await retainBootTarget(fixture);
+  const { value: owner } = await openAdmittedTestNanoHost(fixture.coreDb);
+  const bootTarget = readBootTarget(fixture.dataRoot)!;
+  const now = '2026-08-10T00:05:00.000Z';
+  const sqlite = new Database(serverStoragePath(fixture.dataRoot, 'nanohost'), {
+    fileMustExist: true,
+  });
+  try {
+    sqlite.exec('UPDATE nanohost_runtime_targets SET slot_count = 4');
+    const seed = sqlite.prepare(`INSERT INTO sandbox_runtime_records (
+      sandbox_runtime_id, runtime_target_id, origin_physical_epoch, sandbox_binding_ref,
+      sandbox_integration_binding_ref, sandbox_compatibility_key, image_digest,
+      environment_class, max_open_sessions, max_harnesses, max_active_turns,
+      lifecycle_state, health_state, drain_state, cleanup_state, created_at, updated_at
+    ) VALUES (?, ?, ?, ?, ?, 'compatibility', 'image', 'shared-worker', 64, 8, 1,
+              ?, ?, ?, 'clean', ?, ?)`);
+    const busy = testEntityId('sbxi', 'host-loss-busy');
+    const sandboxes = [
+      [testEntityId('sbxi', 'host-loss-alloc'), 'allocating', 'allocating', 'accepting'],
+      [testEntityId('sbxi', 'host-loss-ready'), 'open', 'ready', 'accepting'],
+      [busy, 'open', 'ready', 'accepting'],
+      [testEntityId('sbxi', 'host-loss-stopping'), 'closing', 'ready', 'draining'],
+      [testEntityId('sbxi', 'host-loss-stopped'), 'stopped', 'unknown', 'draining'],
+    ] as const;
+    for (const [id, state, health, drain] of sandboxes) {
+      seed.run(
+        id,
+        bootTarget.targetId,
+        physicalEpochA,
+        `binding-${id}`,
+        `integration-${id}`,
+        state,
+        health,
+        drain,
+        bootTarget.observedAt,
+        bootTarget.observedAt
+      );
+    }
+    sqlite
+      .prepare(`INSERT INTO sandbox_participants (
+      workspace_id, db_generation, sandbox_id, sandbox_incarnation, participant_id,
+      agent_session_id, agent_id, thread_id, turn_id, run_occurrence_id, principal_id,
+      role, sharing_group, exposure_digest, exposure_version, physical_group_id,
+      original_launch_ref, launch_spec_digest, original_placement_ref, attempt_id,
+      agent_session_runtime_binding_id, harness_instance_id, harness_sequence, state, schema_version
+    ) VALUES ('ws', 1, ?, ?, 'member', 'session', 'agent', 'thread', 'turn', 'run',
+      'principal', 'harness', 'group', 'digest', '1', 'physical-group', 'launch',
+      'spec', 'placement', 'attempt', 'session-binding', 'harness', 1, 'claimed', 1)`)
+      .run(nanoHostSandboxId(busy), busy);
+    const readState = sqlite
+      .prepare('SELECT lifecycle_state FROM sandbox_runtime_records WHERE sandbox_runtime_id = ?')
+      .pluck();
+    const states = () => sandboxes.map(([id]) => readState.get(id));
+    const hostState = () =>
+      sqlite.prepare('SELECT lifecycle_state FROM nanohost_runtime_targets').pluck().get();
+    const memberState = () =>
+      sqlite
+        .prepare(
+          'SELECT state FROM sandbox_participants WHERE sandbox_id = ? AND sandbox_incarnation = ?'
+        )
+        .pluck()
+        .get(nanoHostSandboxId(busy), busy);
+    const liveStates = sandboxes.map(([, state]) => state);
+    await expect(
+      transitionAdmittedNanoHostRuntimeTarget(owner, {
+        kind: 'close',
+        targetId: bootTarget.targetId,
+        authoritativeGeneration: null,
+        closedGeneration: bootTarget.connectionGeneration,
+        observedAt: now,
+      })
+    ).resolves.toMatchObject({
+      state: 'ready',
+      value: { ready: false, physicalEpoch: physicalEpochA },
+    });
+    expect(states()).toEqual(liveStates);
+    expect(hostState()).toBe('Online');
+    await expect(
+      transitionAdmittedNanoHostRuntimeTarget(owner, { kind: 'restart', observedAt: now })
+    ).resolves.toMatchObject({
+      state: 'ready',
+      value: { ready: false, physicalEpoch: physicalEpochA },
+    });
+    expect(hostState()).toBe('Online');
+    expect(states()).toEqual(liveStates);
+    expect(memberState()).toBe('claimed');
+
+    await expect(
+      transitionAdmittedNanoHostRuntimeTarget(owner, {
+        kind: 'lease-expired',
+        targetId: bootTarget.targetId,
+        observedAt: '2026-08-10T00:15:00.000Z',
+      })
+    ).resolves.toMatchObject({ state: 'ready', value: { ready: false } });
+    expect(hostState()).toBe('Unreachable');
+    expect(states()).toEqual(['lost', 'lost', 'lost', 'lost', 'stopped']);
+    expect(memberState()).toBe('closing');
+  } finally {
+    sqlite.close();
+  }
+});
+
+it.each(['H3', 'H4'] as const)(
+  '%s: operator proof durably fences the Host and denies a return to readiness',
+  async (edge) => {
+    const owner = openNanoHostTestOwner();
+    const observedAt = '2026-08-10T00:15:00.000Z';
+    const host = await allocateTarget(owner, {
+      targetId,
+      deploymentId: 'deployment-test',
+      identityId: 'nanohost-test',
+      observedAt,
+    });
+    const ready = {
+      ...host,
+      physicalEpoch: physicalEpochA,
+      freshEmpty: true,
+      predecessorFenced: true,
+      ready: true,
+    };
+    if (edge === 'H3') await markTargetReady(owner, ready);
+    expect(
+      owner.sqlite.prepare('SELECT lifecycle_state FROM nanohost_runtime_targets').pluck().get()
+    ).toBe(edge === 'H3' ? 'Online' : 'Unreachable');
+    const proof = {
+      kind: 'fence',
+      targetId,
+      observedAt,
+      physicalIsolationAttested: true,
+      credentialRotationAttested: true,
+    } as const;
+    await expect(owner.transition(proof)).resolves.toMatchObject({
+      ready: false,
+      physicalEpoch: null,
+    });
+    await owner.reopen();
+    expect(
+      owner.sqlite.prepare('SELECT lifecycle_state FROM nanohost_runtime_targets').pluck().get()
+    ).toBe('Fenced');
+    await expect(markTargetReady(owner, ready)).rejects.toThrow();
+  }
+);
+
 describe('NanoCore boot RuntimeTarget fencing', () => {
   it('continues an empty boot without posting a native target mutation', async () => {
     const fixture = createTargetBootFixture();
@@ -736,7 +913,7 @@ describe('NanoCore boot RuntimeTarget fencing', () => {
   });
 
   it.each([true, false])(
-    'awaits the native fence for a retained target with ready=%s',
+    'H1/P1: awaits the native carriage reset for a retained target with ready=%s',
     async (ready) => {
       const fixture = createTargetBootFixture();
       await retainBootTarget(fixture, ready);
@@ -760,11 +937,17 @@ describe('NanoCore boot RuntimeTarget fencing', () => {
         await running;
       }
       expect(boot.continuation).toHaveBeenCalledTimes(1);
-      expect(readBootTarget(fixture.dataRoot)).toMatchObject({
+      const after = readBootTarget(fixture.dataRoot);
+      if (ready)
+        expect(boot.armBootLeaseTimer).toHaveBeenCalledExactlyOnceWith(
+          expect.objectContaining({ targetId: before?.targetId }),
+          after?.observedAt
+        );
+      expect(after).toMatchObject({
         connectionGeneration: before?.connectionGeneration,
         ready: false,
         freshEmpty: false,
-        physicalEpoch: null,
+        physicalEpoch: before?.physicalEpoch,
       });
     }
   );

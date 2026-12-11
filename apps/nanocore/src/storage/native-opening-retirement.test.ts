@@ -1109,8 +1109,9 @@ describe('S4P W1 — M2 cold writer and historical cleanup admission', () => {
     });
   });
 
-  /** Each writer entry point must stop before posting a cold open. */
-  it.each(['writer', 'queue input', 'attempt cancellation'] as const)(
+  // L0: retained writer entries cannot open a retired Workspace; the pre-Sandbox
+  // cancel-untouched-preparation entry no longer exists.
+  it.each(['writer', 'queue input'] as const)(
     'S4P FIX-1 refuses a cold %s while ordinary Workspace admission is closed',
     async (entry) => {
       const f = await prepareColdTerminalReleaseAttempt('openkit-s4p-fix-1-ordinary-');
@@ -1135,8 +1136,6 @@ describe('S4P W1 — M2 cold writer and historical cleanup admission', () => {
           }),
         'queue input': () =>
           stageSchedulerStartInput(f.dataRoot, attempt, randomUUID(), 'A new queue input.'),
-        'attempt cancellation': () =>
-          f.client.cancelUntouchedPreparation(f.dataRoot, attempt, () => false),
       };
       const opening = await result<unknown>(enter[entry]());
       expect(posted('open', f.workspaceKey)).toHaveLength(opensBefore);

@@ -477,6 +477,9 @@ describe('database setup', () => {
         'updated_at',
         'purged_at',
         'schema_version',
+        'writer_hold', // D13/V3: unresolved proof is a writer hold, not terminal loss.
+        'delete_request_id', // V5/V7/V8: keep the original delete and its bounded deadline.
+        'delete_deadline_at',
       ]);
       expect(listColumnNames({ sqlite }, 'nanohost_transport_tokens')).toEqual([
         'token_id',
@@ -517,6 +520,8 @@ describe('database setup', () => {
         'slot_count',
         'last_fresh_ready_at',
         'vault_epoch_fence_json',
+        'lifecycle_state', // H1/H2: Core boot can preserve Online without readiness.
+        'reattach_pending',
       ]);
       expect(listColumnNames({ sqlite }, 'sandbox_runtime_records')).toEqual([
         'sandbox_runtime_id',
@@ -536,6 +541,18 @@ describe('database setup', () => {
         'cleanup_state',
         'created_at',
         'updated_at',
+        'create_request_id', // P2/S1-S3: preserve the original Create and allocation deadline.
+        'alloc_deadline_at',
+        'stop_request_id',
+        'stop_deadline_at',
+        'first_send_state',
+        'membership_revision',
+        'whole_retirement_pinned',
+        'adoption_boot_id',
+        'adoption_membership_revision',
+        'delete_repeat_count',
+        'delete_next_repeat_at',
+        'idle_expires_at',
       ]);
       expect(listColumnNames({ sqlite }, 'harness_instance_records')).toEqual([
         'harness_instance_id',

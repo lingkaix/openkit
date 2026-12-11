@@ -284,14 +284,14 @@ describe('NanoHost original epoch invalidation relay', () => {
 
 describe('native no-Turn epoch fence', () => {
   it.each([
-    ['sequential', 'replays the exact applied fence before successor readiness'],
+    ['sequential', 'H1/P1: replays the exact applied fence before successor readiness'],
     ['paused-generation', 'rejects a paused allocation after another generation is fenced'],
     ['paused-no-fence', 'rejects a paused allocation when its original absent fence changes'],
     ['core-ack-loss', 'keeps the intervening successor ready after the original Core ACK is lost'],
     ['native-ack-loss', 'returns the exact committed allocation after the native ACK is lost'],
     [
       'covered-close-ack-loss',
-      'S5-EPOCH-G1 keeps the same-Epoch close after its Native ACK is lost',
+      'P1: boot does not close the Epoch and an exact close survives Native ACK loss',
     ],
     [
       'physical-epoch-history',
@@ -652,7 +652,8 @@ describe('native no-Turn epoch fence', () => {
               assert.equal(mutate(capture(sameReady(9))).value.ready, true);
               const restart = capture({ kind: 'restart', observedAt: allocation.observedAt });
               const closing = { ...placement, generation: '9' };
-              assert.deepEqual(restart.retirement, closing);
+              // Core boot resets carriage, not the original physical placement (H1/P1).
+              assert.equal(restart.retirement, null);
               const close = { kind: 'covered-close', placement: closing, receipt };
               let loseAck = true;
               const admitted = {
@@ -681,16 +682,26 @@ describe('native no-Turn epoch fence', () => {
                 fenceNanoHostEpoch: () => { throw new Error('Covered close must not post a fence'); },
               };
               const run = original => transitionNanoHostRuntimeTarget(admitted, core, original);
+              const beforeBoot = observe(reader => readNanoHostPhysicalEpochHistory(reader, closing));
               assert.equal((await run(restart)).value.ready, false);
-              assert.equal(observe(reader => readNanoHostPhysicalEpochHistory(reader, closing)).closedUpToGeneration, 9);
+              assert.equal(row().physical_epoch, closing.physicalEpoch);
+              assert.deepEqual(observe(reader => readNanoHostPhysicalEpochHistory(reader, closing)), beforeBoot);
               assert.deepEqual(readKeys, []);
+              const expired = capture({
+                kind: 'lease-expired', targetId: closing.runtimeTargetId,
+                observedAt: '2026-08-10T00:10:00.000Z',
+              });
+              assert.deepEqual(expired.retirement, closing);
+              assert.equal((await run(expired)).value.ready, false);
               const nextAllocation = capture(allocation);
               await assert.rejects(run(nextAllocation), /Covered Native acknowledgement lost/);
               reopen();
               assert.equal(row().ready, 0);
               assert.deepEqual(observe(reader => readClosedNanoHostEpochCoverage(reader, closing)), close);
               assert.throws(() => capture(sameReady(9)), /RuntimeTarget generation cannot become ready/);
-              assert.equal((await run(restart)).value.ready, false);
+              const nextBoot = capture({ kind: 'restart', observedAt: '2026-08-10T00:11:00.000Z' });
+              assert.equal(nextBoot.retirement, null);
+              assert.equal((await run(nextBoot)).value.ready, false);
               assert.equal((await run(nextAllocation)).value.connectionGeneration, 10);
               assert.equal((await run(capture(sameReady(10)))).value.ready, true);
               assert.equal(reservations, 1);
@@ -711,9 +722,9 @@ describe('native no-Turn epoch fence', () => {
               kind: 'close', targetId: allocation.targetId, closedGeneration: 7,
               authoritativeGeneration: 8, observedAt: allocation.observedAt,
             }).retirement, null);
-            assert.deepEqual(capture({
+            assert.equal(capture({
               kind: 'restart', observedAt: allocation.observedAt,
-            }).retirement, placement);
+            }).retirement, null);
             assert.deepEqual(mutate(original), recoveryRequired);
             assert.throws(stage, /no exact retiring placement/);
             begin();

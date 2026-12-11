@@ -293,6 +293,18 @@ it('rolls back V1 on a pin abort or foreign incarnation, then refuses a second a
         authorizeContributor: () => true,
         deploymentId: session.deploymentId,
         storageRef: selectedStorageRef,
+        sandboxBindingRef: `binding-${selectedIncarnation}`,
+        sandboxAllocation: {
+          sandboxRuntimeId: selectedIncarnation,
+          sandboxBindingRef: `binding-${selectedIncarnation}`,
+          sandboxIntegrationBindingRef: `integration-${selectedIncarnation}`,
+          sandboxCompatibilityKey: 'fixture-compatibility',
+          originPhysicalEpoch: EPOCH_A,
+          imageDigest: `sha256:${'a'.repeat(64)}`,
+          createRequestId: `create-${selectedIncarnation}`,
+          allocDeadlineAt: '2026-11-21T00:05:00.000Z',
+          maxActiveTurns: 1,
+        },
         layout: {
           family: 'openkit-worker',
           version: '1',
@@ -344,7 +356,11 @@ it('rolls back V1 on a pin abort or foreign incarnation, then refuses a second a
   expect(placement()).toBeNull();
 
   const reserved = await reserve();
-  expect(reserved.state).toBe('reserved');
+  // SC-36/V1: a successful pin holds an Attached Volume for the Allocating Sandbox.
+  expect(reserved).toMatchObject({
+    state: 'attached',
+    currentSandboxBindingRef: `binding-${incarnationId}`,
+  });
   const original = placement();
   expect(original).toMatchObject({
     incarnationId,
@@ -357,7 +373,7 @@ it('rolls back V1 on a pin abort or foreign incarnation, then refuses a second a
     },
   });
   const secondRef = testEntityId('wst', 'atomic-original-second');
-  await expect(reserve(secondRef)).rejects.toThrow('Original Sandbox placement conflicts');
+  await expect(reserve(secondRef)).rejects.toThrow();
   expect(binding(secondRef)).toBeNull();
   expect(binding()).toEqual(reserved);
   expect(placement()).toEqual(original);

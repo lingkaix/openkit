@@ -12,7 +12,11 @@ import {
   getWorkerStorageBinding,
   reserveWorkerStorageAttachment,
 } from '../runtime/worker-storage-bindings.js';
-import { openAdmittedTestNanoHost } from '../test-support/admitted-nanohost.js';
+import {
+  mutateAdmittedTestNanoHost,
+  openAdmittedTestNanoHost,
+} from '../test-support/admitted-nanohost.js';
+import { testEntityId } from '../test-support/entity-ids.js';
 import {
   getControlStoreWorkerClient,
   shutdownControlStoreWorkerClient,
@@ -112,18 +116,36 @@ it('posts ordinary attachments to the admitted Native CAS under current storage 
     runtimeTargetId: placement.targetId,
     now,
   };
+  const allocation = {
+    sandboxRuntimeId: testEntityId('sbxi', 'serving-first-allocation'),
+    sandboxBindingRef: 'fixture-sandbox',
+    sandboxIntegrationBindingRef: 'fixture-integration',
+    sandboxCompatibilityKey: 'fixture-compatibility',
+    originPhysicalEpoch: target.physicalEpoch!,
+    imageDigest: `sha256:${'a'.repeat(64)}`,
+    createRequestId: 'fixture-create',
+    allocDeadlineAt: '2026-11-21T00:05:00.000Z',
+    maxActiveTurns: 1,
+  };
   const reserved = await createAndReserveWorkerStorageAttachment(
     core,
-    { ...reservation, deploymentId },
+    {
+      ...reservation,
+      deploymentId,
+      sandboxBindingRef: allocation.sandboxBindingRef,
+      sandboxAllocation: allocation,
+    },
     admitted
   );
-  expect(reserved).toMatchObject({ state: 'reserved', attachmentGeneration: 1, revision: 2 });
+  // SC-36/V1: authorization covers the paired allocation, not a Reserved Volume.
+  expect(reserved).toMatchObject({ state: 'attached', attachmentGeneration: 1, revision: 2 });
   expect(authorized).toHaveBeenCalled();
   const activation = {
     storageRef: reserved.storageRef,
     expectedRevision: reserved.revision,
     attachmentGeneration: reserved.attachmentGeneration,
-    sandboxBindingRef: 'fixture-sandbox',
+    sandboxBindingRef: allocation.sandboxBindingRef,
+    createOriginPhysicalEpoch: allocation.originPhysicalEpoch,
     targets: reserved.targets.map((target) => ({ ...target, initialized: true })),
     now,
   };
@@ -151,6 +173,16 @@ it('posts ordinary attachments to the admitted Native CAS under current storage 
     state: 'attached',
     currentSandboxBindingRef: 'fixture-sandbox',
   });
+  // S1: a verified Ready publishes the saved idle deadline.
+  expect(
+    read
+      .prepare(`SELECT lifecycle_state, idle_expires_at FROM sandbox_runtime_records
+    WHERE sandbox_binding_ref = ?`)
+      .get(allocation.sandboxBindingRef)
+  ).toEqual({
+    lifecycle_state: 'open',
+    idle_expires_at: expect.any(String),
+  });
   const shared = await admitWorkerStorageContributor(
     core,
     {
@@ -166,6 +198,14 @@ it('posts ordinary attachments to the admitted Native CAS under current storage 
     'fixture-thread',
     'sibling-thread',
   ]);
+  // Setup: the stop owner has closed the empty Sandbox's ingress. The storage mutation below applies exact cleanup proof.
+  mutateAdmittedTestNanoHost(core, (sqlite) => {
+    sqlite
+      .prepare(`UPDATE sandbox_runtime_records SET lifecycle_state = 'closing',
+      drain_state = 'draining', stop_request_id = 'fixture-stop',
+      stop_deadline_at = '2026-11-21T00:05:00.000Z' WHERE sandbox_binding_ref = ?`)
+      .run(allocation.sandboxBindingRef);
+  });
   const released = await storage.value.owner.workerStorageBinding({
     kind: 'release',
     storageRef: shared.storageRef,
@@ -173,17 +213,56 @@ it('posts ordinary attachments to the admitted Native CAS under current storage 
     attachmentGeneration: shared.attachmentGeneration,
     sandboxBindingRef: 'fixture-sandbox',
     cleanupProved: true,
+    createOriginPhysicalEpoch: allocation.originPhysicalEpoch,
   });
-  await expect(
-    reserveWorkerStorageAttachment(
-      core,
-      {
-        ...reservation,
-        adjudicatedThreadIds: ['fixture-thread', 'sibling-thread'],
-        storageRef: released.storageRef,
-        expectedRevision: released.revision,
+  expect(released.state).toBe('idle');
+  const second = await reserveWorkerStorageAttachment(
+    core,
+    {
+      ...reservation,
+      adjudicatedThreadIds: ['fixture-thread', 'sibling-thread'],
+      storageRef: released.storageRef,
+      expectedRevision: released.revision,
+      sandboxBindingRef: 'fixture-sandbox-2',
+      sandboxAllocation: {
+        ...allocation,
+        sandboxRuntimeId: testEntityId('sbxi', 'serving-second-allocation'),
+        sandboxBindingRef: 'fixture-sandbox-2',
+        sandboxIntegrationBindingRef: 'fixture-integration-2',
+        createRequestId: 'fixture-create-2',
       },
-      admitted
-    )
-  ).resolves.toMatchObject({ state: 'reserved', attachmentGeneration: 2 });
+    },
+    admitted
+  );
+  expect(second).toMatchObject({ state: 'attached', attachmentGeneration: 2 });
+  // S2: when the Create owner observes revocation at ReadyAck, retain this Volume
+  // and leave the original incarnation durably Stopping rather than publish Ready.
+  await activateWorkerStorageAttachment(
+    core,
+    {
+      ...activation,
+      storageRef: second.storageRef,
+      expectedRevision: second.revision,
+      attachmentGeneration: second.attachmentGeneration,
+      sandboxBindingRef: 'fixture-sandbox-2',
+      targets: second.targets.map((target) => ({ ...target, initialized: true })),
+      divertToStopping: true,
+    },
+    admitted
+  );
+  expect(
+    read
+      .prepare(`SELECT lifecycle_state, drain_state, stop_deadline_at FROM sandbox_runtime_records
+    WHERE sandbox_binding_ref = ?`)
+      .get('fixture-sandbox-2')
+  ).toEqual({
+    lifecycle_state: 'closing',
+    drain_state: 'draining',
+    stop_deadline_at: expect.any(String),
+  });
+  expect(getWorkerStorageBinding({ sqlite: read }, second)).toMatchObject({
+    state: 'attached',
+    attachmentGeneration: 2,
+    currentSandboxBindingRef: 'fixture-sandbox-2',
+  });
 });

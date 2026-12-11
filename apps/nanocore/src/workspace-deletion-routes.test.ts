@@ -2859,11 +2859,13 @@ function deletionStorageFixture(
       targets: [{ target: '/workspace' }],
     },
   });
+  const sandboxBindingRef = 'delete-fixture-sandbox';
   const reserved = reserveWorkerStorageAttachment(db, {
     storageRef: binding.storageRef,
     expectedRevision: binding.revision,
     runtimeTargetId: binding.runtimeTargetId,
     workspaceId: f.workspace.id,
+    sandboxBindingRef,
     agentSessionId: 'former-session',
     responsibleUserId: contributor.responsibleUserId,
     threadId: contributor.threadId,
@@ -2871,11 +2873,12 @@ function deletionStorageFixture(
     layout: binding.layout,
     authorizeContributor: () => true,
   });
-  // No Host materialization took place; release the exact unmaterialized reservation.
+  // Seed the retained contributor with no live writer; no Host effect ran in this fixture.
   releaseWorkerStorageAttachment(db, {
     storageRef: reserved.storageRef,
     expectedRevision: reserved.revision,
     attachmentGeneration: reserved.attachmentGeneration,
+    sandboxBindingRef,
     cleanupProved: true,
   });
   return { db, binding };
@@ -3016,9 +3019,9 @@ it('rechecks Worker storage absence at the W8 commit after sealing the deletion 
   }
 });
 
+// V1/SC-36: Attached covers the live writer; there is no separate Reserved shape.
 it.each([
   'idle',
-  'reserved',
   'attached',
   'unknown',
   'purge-pending',
@@ -3034,15 +3037,16 @@ it.each([
   const { db, binding } = deletionStorageFixture(f);
   let restoreRead: (() => void) | undefined;
   try {
-    if (['idle', 'reserved', 'attached', 'unknown', 'purge-pending'].includes(shape)) {
+    if (['idle', 'attached', 'unknown', 'purge-pending'].includes(shape)) {
       db.sqlite
         .prepare(`UPDATE worker_storage_bindings SET state = ?,
-        current_agent_session_id = ?, current_thread_id = ?, current_work_slot_ref = ?`)
+        current_agent_session_id = ?, current_thread_id = ?, current_work_slot_ref = ?,
+        current_sandbox_binding_ref = ?`)
         .run(
           shape,
-          ...(['reserved', 'attached'].includes(shape)
-            ? ['writer', 'private-thread', 'private-slot']
-            : [null, null, null])
+          ...(shape === 'attached'
+            ? ['writer', 'private-thread', 'private-slot', 'delete-fixture-sandbox']
+            : [null, null, null, null])
         );
       expect(
         listWorkerStorageBindings(db, {

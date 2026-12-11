@@ -1796,6 +1796,18 @@ describe('admitted NanoHost owner worker', () => {
             responsibleUserId: ownerUserId,
             purpose: 'work' as const,
             storageRef: 'original-live-attachment',
+            sandboxBindingRef,
+            sandboxAllocation: {
+              sandboxRuntimeId: 'original-live-incarnation',
+              sandboxBindingRef,
+              sandboxIntegrationBindingRef: 'original-live-integration',
+              sandboxCompatibilityKey: 'fixture-compatibility',
+              originPhysicalEpoch: nanoHostReady.physicalEpoch,
+              imageDigest: `sha256:${'a'.repeat(64)}`,
+              createRequestId: 'original-live-create',
+              allocDeadlineAt: new Date(Date.now() + 300_000).toISOString(),
+              maxActiveTurns: 1,
+            },
             runtimeTargetId: nanoHostTarget.targetId,
             deploymentId,
             layout: {
@@ -1833,7 +1845,11 @@ describe('admitted NanoHost owner worker', () => {
           } finally {
             release(f.gate);
           }
-          await expect(reserving).resolves.toMatchObject({ state: 'reserved' });
+          // SC-36/V1: the covering commit attaches the original Volume to the Sandbox.
+          await expect(reserving).resolves.toMatchObject({
+            state: 'attached',
+            currentSandboxBindingRef: sandboxBindingRef,
+          });
           expect(guard).toHaveBeenCalledTimes(1);
           await expect(
             f.writer.backendSession(f.coreKey, {
@@ -2719,9 +2735,11 @@ describe('admitted NanoHost owner worker', () => {
           imageAuthorized &&
           (isDeepStrictEqual(input, image) || isDeepStrictEqual(input, activation)),
         verifyStorageBinding: (input) =>
-          input.kind === 'create-and-reserve' &&
-          input.workspaceId === workspaceId &&
-          input.storageRef === 'storage-original',
+          input.storageRef === 'storage-original' &&
+          ((input.kind === 'create-and-reserve' && input.workspaceId === workspaceId) ||
+            (input.kind === 'activate' &&
+              input.sandboxBindingRef === 'sandbox-binding-original' &&
+              input.createOriginPhysicalEpoch === nanoHostReady.physicalEpoch)),
         verifyWorkspaceHandoff: (session) =>
           workspace !== undefined &&
           session.workspaceId === workspaceId &&
@@ -2846,30 +2864,6 @@ describe('admitted NanoHost owner worker', () => {
       release(f.gate);
     }
     await expect(activating).resolves.toBeUndefined();
-    await expect(
-      f.owner.harnessLifecycle({
-        kind: 'runtime.create',
-        adapterId: 'codex',
-        adapterVersion: 'fixture',
-        harnessBindingRef: 'harness-binding',
-        harnessCompatibilityKey: 'b'.repeat(64),
-        harnessInstanceId: 'harness-original',
-        imageDigest: image.value.outcome.imageDigest,
-        originPhysicalEpoch: nanoHostReady.physicalEpoch,
-        runtimeTargetId: nanoHostTarget.targetId,
-        sandboxBindingRef: 'sandbox-binding-original',
-        sandboxCompatibilityKey: 'c'.repeat(64),
-        sandboxIntegrationBindingRef: 'sandbox-integration',
-        sandboxRuntimeId: 'sandbox-original',
-        timestamp: nanoHostTarget.observedAt,
-      })
-    ).resolves.toBeUndefined();
-    expect(
-      f.owner.read((sqlite) =>
-        sqlite.prepare('SELECT harness_instance_id FROM harness_instance_records').pluck().get()
-      )
-    ).toEqual({ state: 'ready', value: 'harness-original' });
-
     const handoff = { kind: 'handoff', attemptId: 'attempt-original' } as const;
     await expect(
       f.owner.backendSession({
@@ -2935,6 +2929,18 @@ describe('admitted NanoHost owner worker', () => {
       purpose: 'work' as const,
       responsibleUserId: FIXTURE_LOCAL_USER_ID,
       storageRef: 'storage-original',
+      sandboxBindingRef: 'sandbox-binding-original',
+      sandboxAllocation: {
+        sandboxRuntimeId: 'sandbox-original',
+        sandboxBindingRef: 'sandbox-binding-original',
+        sandboxIntegrationBindingRef: 'sandbox-integration',
+        sandboxCompatibilityKey: 'c'.repeat(64),
+        originPhysicalEpoch: nanoHostReady.physicalEpoch,
+        imageDigest: image.value.outcome.imageDigest,
+        createRequestId: 'sandbox-original-create',
+        allocDeadlineAt: '2026-11-21T00:05:00.000Z',
+        maxActiveTurns: 1,
+      },
       threadId: 'thread-original',
       workspaceId,
       agentSessionId: 'session-original',
@@ -2950,12 +2956,44 @@ describe('admitted NanoHost owner worker', () => {
       storage.now,
       1
     );
+    // SC-36 (V1/S1): authorize the paired allocation and settle Create before harness registration.
+    const attached = await f.owner.workerStorageBinding({
+      ...storage,
+      authorizedContributorRefs: [contributor.contributorRef],
+    });
+    expect(attached).toMatchObject({ storageRef: 'storage-original', state: 'attached' });
+    await f.owner.workerStorageBinding({
+      kind: 'activate',
+      storageRef: attached.storageRef,
+      expectedRevision: attached.revision,
+      attachmentGeneration: attached.attachmentGeneration,
+      sandboxBindingRef: storage.sandboxAllocation.sandboxBindingRef,
+      createOriginPhysicalEpoch: storage.sandboxAllocation.originPhysicalEpoch,
+      targets: attached.targets.map((target) => ({ ...target, initialized: true })),
+    });
     await expect(
-      f.owner.workerStorageBinding({
-        ...storage,
-        authorizedContributorRefs: [contributor.contributorRef],
+      f.owner.harnessLifecycle({
+        kind: 'runtime.create',
+        adapterId: 'codex',
+        adapterVersion: 'fixture',
+        harnessBindingRef: 'harness-binding',
+        harnessCompatibilityKey: 'b'.repeat(64),
+        harnessInstanceId: 'harness-original',
+        imageDigest: image.value.outcome.imageDigest,
+        originPhysicalEpoch: nanoHostReady.physicalEpoch,
+        runtimeTargetId: nanoHostTarget.targetId,
+        sandboxBindingRef: 'sandbox-binding-original',
+        sandboxCompatibilityKey: 'c'.repeat(64),
+        sandboxIntegrationBindingRef: 'sandbox-integration',
+        sandboxRuntimeId: 'sandbox-original',
+        timestamp: nanoHostTarget.observedAt,
       })
-    ).resolves.toMatchObject({ storageRef: 'storage-original', state: 'reserved' });
+    ).resolves.toBeUndefined();
+    expect(
+      f.owner.read((sqlite) =>
+        sqlite.prepare('SELECT harness_instance_id FROM harness_instance_records').pluck().get()
+      )
+    ).toEqual({ state: 'ready', value: 'harness-original' });
 
     enabled = false;
     const query = vi.fn();

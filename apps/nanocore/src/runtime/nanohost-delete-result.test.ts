@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { getRequestListener } from '@hono/node-server';
 import { Hono } from 'hono';
-import { describe, expect, it, onTestFinished } from 'vitest';
+import { describe, expect, it, onTestFinished, vi } from 'vitest';
 import type { AuthVariables } from '../auth/middleware.js';
 import {
   createNanoHostTransportSessionAuthority,
@@ -30,6 +30,7 @@ import { TEST_WORKER_RELEASE_IDENTITY } from '../test-support/release-identity.j
 import { schedulerFixtureInput } from '../test-support/scheduler-admissions.js';
 import { recordWorkspaceOwnerMembership } from '../workspace-membership.js';
 import {
+  type CreateNanoHostSessionDispatchInput,
   createNanoHostSessionDispatch,
   registerNanoHostSessionEffectRoutes,
   registerNanoHostSessionSemanticRoutes,
@@ -70,7 +71,9 @@ const deleteProof = {
 const retainedResult = { requestId, ...deleteProof };
 
 /** Composes real private routes, native connection admission, and durable scheduler/backend stores. */
-async function createFixture() {
+async function createFixture(options?: {
+  readCreateReceiptRecovery?: CreateNanoHostSessionDispatchInput['readCreateReceiptRecovery'];
+}) {
   const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-delete-discard-'));
   const coreDb = openCoreDb(dataRoot);
   onTestFinished(async () => {
@@ -158,6 +161,9 @@ async function createFixture() {
       coreDb,
       nativeStorage,
       sessionAuthority: authority,
+      ...(options?.readCreateReceiptRecovery
+        ? { readCreateReceiptRecovery: options.readCreateReceiptRecovery }
+        : {}),
     });
     physical = undefined;
     generation = await allocateGeneration();
@@ -182,6 +188,16 @@ async function createFixture() {
       await post('/api/nanohost/transport/session/readiness', {
         physicalEpoch: originEpoch,
         receiptStoreId: 'b'.repeat(64),
+        ...(options
+          ? {
+              ready: true,
+              freshEmpty: true,
+              predecessorFenced: true,
+              hostSequence: generation,
+              liveSandboxes: [],
+              liveMounts: [],
+            }
+          : {}),
       })
     ).toEqual({ status: 204, body: '' });
   };
@@ -329,6 +345,106 @@ async function createFixture() {
     },
   };
 }
+
+it('P2/SC-19 and SC-25: a late Create receipt is ACKed only after the original owner saves it', async () => {
+  const original = 'a1'.repeat(32);
+  const outcome = { kind: 'created' as const, outcomeDigest: `sha256:${'b2'.repeat(32)}` };
+  const saving = Promise.withResolvers<void>();
+  const saved = Promise.withResolvers<void>();
+  const accept = vi.fn(async (_outcome: unknown) => {
+    saving.resolve();
+    await saved.promise;
+  });
+  const subject = {
+    requestId: original,
+    attemptId: leaseId,
+    originPhysicalEpoch: originEpoch,
+    sandboxId,
+    storageRef: 'original-volume',
+    attachmentGeneration: 1,
+    accept,
+    hold: async () => undefined,
+  };
+  const f = await createFixture({
+    readCreateReceiptRecovery: async () => ({ queries: [subject], ackRequestIds: [] }),
+  });
+  const route = '/api/nanohost/transport/receipts/report';
+  let reply: ReturnType<typeof f.post> | undefined;
+  try {
+    const poll = await f.post('/api/nanohost/transport/receipts/poll', {
+      schemaVersion: 1,
+      retained: [{ requestId: original, attemptId: leaseId }],
+    });
+    expect(poll.status).toBe(200);
+    expect(JSON.parse(poll.body).queries).toEqual([original]);
+    const report = (id: string) => ({
+      schemaVersion: 1,
+      storeInstanceId: 'b'.repeat(64),
+      currentPhysicalEpoch: originEpoch,
+      lastReadinessGeneration: 1,
+      reports: [
+        {
+          requestId: id,
+          status: 'settled',
+          record: {
+            schemaVersion: 1,
+            requestId: id,
+            operation: 'sandbox.create',
+            attemptId: leaseId,
+            identityId: f.target.identityId,
+            deploymentId: f.target.deploymentId,
+            originPhysicalEpoch: originEpoch,
+            sandboxId,
+            storageRef: subject.storageRef,
+            attachmentGeneration: 1,
+            outcome,
+            extensions: {},
+          },
+        },
+      ],
+    });
+    expect((await f.post(route, report('cd'.repeat(32)))).status).toBe(409);
+    expect(accept).not.toHaveBeenCalled();
+    reply = f.post(route, report(original));
+    expect(await Promise.race([saving.promise.then(() => 'saving'), reply])).toBe('saving');
+    const acknowledged = vi.fn();
+    void reply.then(acknowledged, () => undefined);
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(acknowledged).not.toHaveBeenCalled();
+    saved.resolve();
+    expect(await reply).toEqual({ status: 204, body: '' });
+    expect(accept).toHaveBeenCalledExactlyOnceWith(outcome);
+  } finally {
+    saved.resolve();
+    await reply?.catch(() => undefined);
+  }
+});
+
+it('P2: interleaved transport deliveries retain each exact duplicate after the next completion', async () => {
+  const f = await createFixture({});
+  const route = '/api/nanohost/transport/effects/bridge.close/result';
+  const consume = vi.fn(async () => undefined);
+  const replies = ['a1', 'b2'].map((prefix) => ({
+    requestId: prefix.repeat(32),
+    bridgeSessionId: `bridge-${prefix}`,
+    state: 'closed',
+  }));
+  for (const reply of replies) {
+    const waiting = f.dispatch.expectResultOnly([
+      {
+        kind: 'bridge.close',
+        requestId: reply.requestId,
+        originPhysicalEpoch: originEpoch,
+        consumeResult: consume,
+      },
+    ]);
+    void waiting.catch(() => undefined);
+    expect(await f.post(route, reply)).toEqual({ status: 204, body: '' });
+    await waiting;
+  }
+  expect(await f.post(route, replies[0])).toEqual({ status: 204, body: '' });
+  expect(consume).toHaveBeenCalledTimes(2);
+});
 
 describe('cleaned backend delete delivery discard', () => {
   it('discards a lost delete acknowledgement on a new Core boot without changing stores or blocking the next poll', async () => {
