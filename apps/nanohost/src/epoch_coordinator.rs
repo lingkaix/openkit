@@ -2507,6 +2507,7 @@ impl EpochCoordinator {
         {
             carrier.record_projection(path.clone(), first);
         }
+        let started = Instant::now();
         let result = {
             let incarnation = self.incarnation_bindings()
                 .and_then(|bindings| bindings.admitted_slots.get(&id))
@@ -2547,14 +2548,33 @@ impl EpochCoordinator {
                 return Ok(ReservedCreate::Rejected);
             }
             Err(failure) => {
-                // Preserve this reservation and its writer; do not withdraw a sibling's route.
-                if let Some(ingress) = &self.docker_ingress {
-                    let _ = ingress.close(request.sandbox_id());
-                }
-                return Err(match failure {
-                    IncarnationCreateFailure::ObservationUnproved(reason) => reason,
-                    IncarnationCreateFailure::Unproved(_, _) => "sandbox Create result unproved",
+                let (loss, reason) = match failure {
+                    IncarnationCreateFailure::ObservationUnproved(reason) => {
+                        (CreateCertaintyLossPoint::CreateRequestUnproved, reason)
+                    }
+                    IncarnationCreateFailure::Unproved(_, loss) => {
+                        (loss, "sandbox Create provider result unproved")
+                    }
+                };
+                let has_sibling = self.incarnation_bindings().is_some_and(|bindings| {
+                    bindings.admitted_slots.keys().any(|candidate| candidate != &id)
                 });
+                if has_sibling {
+                    // Hold the uncertain writer without withdrawing an independent route.
+                    if let Some(ingress) = &self.docker_ingress {
+                        let _ = ingress.close(request.sandbox_id());
+                    }
+                } else {
+                    let _ = self.settle::<()>(Err(EpochFault::CreateOutcomeUncertain(
+                        CreateUncertainty::new(
+                            loss,
+                            request.sandbox_id(),
+                            request.request_id(),
+                            started.elapsed(),
+                        ),
+                    )));
+                }
+                return Err(reason);
             }
         };
         self.incarnation_bindings_mut()
