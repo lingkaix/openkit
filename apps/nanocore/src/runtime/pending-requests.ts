@@ -1949,6 +1949,7 @@ export function validateCanonicalLoad(
     record.decidingActor.id === 'nanocore-repo-push-policy';
   if (
     record.resolution &&
+    !systemEndedDenied(record) &&
     (!record.decidedAt ||
       !record.decidingActor ||
       (!policyGrant &&
@@ -2222,7 +2223,10 @@ export function validateCanonicalLoad(
     if (
       (record.delivery === 'delivered' ||
         (record.delivery === 'closed-out' && !publicationInProgress)) &&
-      ((record.kind === 'approval' && record.resolution && decisionItems.length !== 1) ||
+      ((record.kind === 'approval' &&
+        record.resolution &&
+        !systemEndedDenied(record) &&
+        decisionItems.length !== 1) ||
         (record.resolution === 'answered' && answerItems.length !== 1))
     )
       return { requestId: record.requestId, reason: 'publication-incomplete' };
@@ -2629,6 +2633,16 @@ function sameQualifiedBinding(
     sameCapturedArguments(record, input.call) &&
     record.agentId === (input.agentId ?? null) &&
     record.responsibleUserId === input.responsibleUserId
+  );
+}
+
+/** Withdraw and invalidate store Denied and a reason. Only refuse has a human decision actor. */
+function systemEndedDenied(record: PendingRequestRecord): boolean {
+  return (
+    record.kind === 'approval' &&
+    record.state === 'ended' &&
+    record.resolution === 'denied' &&
+    (record.ending === 'withdrawn' || record.ending === 'invalidated')
   );
 }
 
@@ -3772,7 +3786,12 @@ export function renderPendingOutcomeItems(
       createdAt: now,
       completedAt: now,
     };
-    if (record.kind === 'approval' && record.resolution && record.decidingActor?.kind === 'user') {
+    if (
+      record.kind === 'approval' &&
+      record.resolution &&
+      record.decidingActor?.kind === 'user' &&
+      !systemEndedDenied(record)
+    ) {
       items.push({
         ...base,
         id: pendingRequestItemId(record.requestId, 'decision'),

@@ -77,13 +77,13 @@ import {
   type ScopedAgentTurnOwner,
   stopWorkspaceAgent,
 } from '../storage/workspace-agent-transitions.js';
+import { nativeProductScope } from '../storage/workspace-file-records.js';
 import {
   beginWorkspaceTaskStop,
   captureTaskWorkspaceObligations,
-  readWorkspaceTasks,
   isTaskTerminal,
+  readWorkspaceTasks,
 } from '../storage/workspace-task-native.js';
-import { nativeProductScope } from '../storage/workspace-file-records.js';
 import {
   type ControlGoalCommandInput,
   ControlGoalCommandInputSchema,
@@ -1122,6 +1122,7 @@ function consumeGrant(
     now()
   );
   if (exact?.operation === 'goal.completion.accept') {
+    const candidate = StoredGoalCompletionCandidateV1Schema.parse(exact.candidate);
     stopGoal(
       db,
       goal,
@@ -1132,7 +1133,7 @@ function consumeGrant(
         at: now(),
         target_terminal: 'Completed',
         completion: {
-          candidate: StoredGoalCompletionCandidateV1Schema.parse(exact.candidate),
+          candidate,
           pendingRequestId: request.requestId,
         },
       },
@@ -1140,6 +1141,37 @@ function consumeGrant(
       request.requestId,
       true
     );
+    const stopped = readRecord(db, 'goals', 'goal_id', goal.goalId, StoredGoalV1Schema)!;
+    // The granted Gate is the completion outcome. An open coordinator Turn does not erase it.
+    if (stopped.disposition || request.resolution !== 'granted') return stopped;
+    const at = now();
+    verifyLifecycleGate({
+      ownerModule: 'History',
+      object: 'Goal',
+      edgeId: 'G5_',
+      originalKey: goal.goalId,
+      currentState: 'Stopping',
+      nextState: 'Completed',
+      liveAuthority: true,
+      versionEvidence: {
+        kind: 'revision',
+        expected: stopped.changeRevision,
+        actual: stopped.changeRevision,
+      },
+    });
+    saveGoal(db, {
+      ...stopped,
+      stopping: null,
+      disposition: {
+        kind: 'accepted',
+        actorId: request.decidingActor!.id,
+        at,
+        candidate,
+        pendingRequestId: request.requestId,
+      },
+      changeRevision: stopped.changeRevision + 1,
+      updatedAt: at,
+    });
     return readRecord(db, 'goals', 'goal_id', goal.goalId, StoredGoalV1Schema)!;
   }
   saveGoal(db, next);
