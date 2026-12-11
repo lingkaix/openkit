@@ -282,7 +282,7 @@ it('acknowledges the complete Artifact, native reference, Review and one origina
   ).toEqual(f.bytes);
 });
 
-it('expected-red rr-artifact-version-commit Worker-v1: recovers original bytes after Review, Item and receipt COMMIT but before Files publication', async () => {
+it('rr-artifact-version-commit Worker-v1: recovers original bytes after Review, Item and receipt COMMIT but before Files publication', async () => {
   const f = await fixture();
   const requestId = randomUUID();
   const artifactId = f.id(requestId);
