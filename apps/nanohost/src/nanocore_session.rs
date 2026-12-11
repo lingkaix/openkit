@@ -1584,9 +1584,13 @@ where
     let inventory = inspection.as_ref().and_then(|state| state.readiness_inventory());
     #[cfg(test)]
     let inventory = inventory.or_else(|| {
-        Some((reconnect_after.map_or(1, |g| g + 1), Vec::new(), Vec::new()))
+        Some(crate::live_inspection::ReadinessInventory {
+            host_sequence: reconnect_after.map_or(1, |g| g + 1),
+            slot_count: 1,
+            ..Default::default()
+        })
     });
-    let (host_sequence, live_sandboxes, live_mounts) = inventory.ok_or_else(|| {
+    let inventory = inventory.ok_or_else(|| {
         OuterSessionFailure::terminal(
             OuterSessionStage::Readiness,
             OuterSessionOperation::None,
@@ -1599,13 +1603,14 @@ where
         serde_json::json!({
             "physicalEpoch": physical_epoch,
             "receiptStoreId": receipt_store_id,
-            "freshEmpty": live_sandboxes.is_empty() && live_mounts.is_empty(),
+            "freshEmpty": inventory.live_sandboxes.is_empty() && inventory.live_mounts.is_empty(),
             "predecessorFenced": true,
             "ready": true,
             "deleteRepeat": true,
-            "hostSequence": host_sequence,
-            "liveSandboxes": live_sandboxes,
-            "liveMounts": live_mounts,
+            "hostSequence": inventory.host_sequence,
+            "slotCount": inventory.slot_count,
+            "liveSandboxes": inventory.live_sandboxes,
+            "liveMounts": inventory.live_mounts,
         })
         .to_string(),
     );

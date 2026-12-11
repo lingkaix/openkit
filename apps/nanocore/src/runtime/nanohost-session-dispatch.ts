@@ -2260,8 +2260,13 @@ export function createNanoHostSessionDispatch(
           'NanoHost readiness requires Host-reported liveSandboxes and liveMounts inventories.'
         );
       }
+      const advertisedSlots = readiness.slotCount;
+      if (advertisedSlots !== undefined && advertisedSlots !== 1 && advertisedSlots !== 2) {
+        throw effectTransportError(409, 'NanoHost readiness slotCount must be 1 or 2.');
+      }
       const observation = {
         connectionGeneration,
+        slotCount: advertisedSlots === 2 ? (2 as const) : (1 as const),
         deploymentId: runtimeTarget.deploymentId,
         freshEmpty: readiness.freshEmpty,
         identityId: runtimeTarget.identityId,

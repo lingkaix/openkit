@@ -1425,8 +1425,8 @@ async fn run_sessions(
     mut fence_started: Option<SystemTime>,
     initial_startup_deadline: tokio::time::Instant,
 ) -> Result<(), NanoHostRunFailure> {
-    // r15: enable dual-slot multi-Sandbox hosting on this Epoch.
-    coordinator.set_max_slots(1);
+    // r15: advertise the same two slots that Create admits on this Epoch.
+    coordinator.set_max_slots(2);
     let selection_context = session_inputs.selection_context.clone();
     let route_projection = coordinator.outer_route_projection();
     let mut reconnect_after = None;

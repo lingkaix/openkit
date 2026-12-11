@@ -2453,7 +2453,7 @@ describe('createConfiguredTurnExecutor', () => {
     });
   });
 
-  it('rr-host-census-slots: Core looks past an occupied unproved Stop to the idle live slot', async () => {
+  async function arrangeIdleSlotTraversal(heldId: string) {
     const coreDb = await createFactoryCoreDb();
     const store = await createDemoStore({ dataRoot: coreDb.dataRoot });
     const ownerUserId = ensureLocalUser(coreDb);
@@ -2491,25 +2491,43 @@ describe('createConfiguredTurnExecutor', () => {
     const idleId = record.originalPlacement?.incarnationId;
     expect(idleId).toBeDefined();
     const timestamp = new Date().toISOString();
-    const firstId = 'sbxi_00000000-0000-7000-8000-000000000001';
-    const sibling = testVolumeAllocation(record.originPhysicalEpoch, timestamp, 'unproved-original-stop-slot', firstId);
+    const sibling = testVolumeAllocation(record.originPhysicalEpoch, timestamp, 'unproved-original-stop-slot', heldId);
     // Simulate the admitted two-slot census. This does not enable dual physical provider Create.
     mutateAdmittedTestNanoHost(coreDb, (sqlite) => {
       setTestNanoHostSandboxSlots(sqlite, record.runtimeTargetId, 2);
       allocateSandboxInTransaction(sqlite, {
         ...sibling.sandboxAllocation, runtimeTargetId: record.runtimeTargetId, timestamp,
       });
-      beginSandboxStopInTransaction(sqlite, { sandboxRuntimeId: firstId, stopRequestId: 'unproved-slot-stop', timestamp });
+      beginSandboxStopInTransaction(sqlite, { sandboxRuntimeId: heldId, stopRequestId: 'unproved-slot-stop', timestamp });
     });
     const slots = () => readAdmittedTestNanoHost(coreDb, (sqlite) => sqlite.prepare(
       `SELECT sandbox_runtime_id AS id, lifecycle_state AS state FROM sandbox_runtime_records
        WHERE runtime_target_id=? ORDER BY sandbox_runtime_id`
     ).all(record.runtimeTargetId));
-    const before = slots();
-    expect(before).toEqual([{ id: firstId, state: 'closing' }, { id: idleId, state: 'open' }]);
     const backend = native.executor.executionBackend as unknown as {
       inspectIncompatibleIdleSandbox(pkg: typeof idle.pkg, force: boolean): unknown;
     };
+    return { backend, idle, idleId, native, record, slots };
+  }
+
+  it('rr-host-census-slots: Core looks past an occupied unproved Stop to the idle live slot', async () => {
+    const firstId = 'sbxi_00000000-0000-7000-8000-000000000001';
+    const { backend, idle, idleId, native, record, slots } = await arrangeIdleSlotTraversal(firstId);
+    const before = slots();
+    expect(before).toEqual([{ id: firstId, state: 'closing' }, { id: idleId, state: 'open' }]);
+    const effects = native.effects.length;
+    expect(backend.inspectIncompatibleIdleSandbox(idle.pkg, true)).toMatchObject({
+      sandboxRuntimeId: idleId, sandboxBindingRef: record.sandboxBindingRef,
+    });
+    expect(slots()).toEqual(before);
+    expect(native.effects).toHaveLength(effects);
+  });
+
+  it('rr-host-census-slots: the first idle slot remains selectable with a later held sibling', async () => {
+    const heldId = 'sbxi_ffffffff-ffff-7000-8000-000000000001';
+    const { backend, idle, idleId, native, record, slots } = await arrangeIdleSlotTraversal(heldId);
+    const before = slots();
+    expect(before).toEqual([{ id: idleId, state: 'open' }, { id: heldId, state: 'closing' }]);
     const effects = native.effects.length;
     expect(backend.inspectIncompatibleIdleSandbox(idle.pkg, true)).toMatchObject({
       sandboxRuntimeId: idleId, sandboxBindingRef: record.sandboxBindingRef,

@@ -72,8 +72,7 @@ export interface NanoHostRuntimeTargetRecord {
   readonly receiptStoreId: string | null;
   /** Timestamp of the current readiness observation. */
   readonly observedAt: string;
-  /** Fixed V1 slot count. */
-  /** Positive retained count; rc2 allocation and admission still use one slot. */
+  /** Admitted Host capacity; an older readiness announcement grants one slot. */
   readonly slotCount: number;
 }
 
@@ -115,6 +114,8 @@ export interface UpsertNanoHostRuntimeTargetInput {
   readonly observedAt: string;
   /** Optional Host-reported monotonic readiness sequence. */
   readonly hostSequence?: number | undefined;
+  /** Optional capacity carried with this readiness observation. */
+  readonly slotCount?: 1 | 2 | undefined;
   /** Optional Host-reported live Sandbox locators for reattach reconciliation. */
   readonly liveSandboxes?: readonly string[] | undefined;
   /** Optional Host-reported live mount volume refs for reattach reconciliation. */
@@ -798,7 +799,7 @@ export function upsertNanoHostRuntimeTarget(
           `UPDATE nanohost_runtime_targets
              SET predecessor_fenced = ?, ready = ?, fresh_empty = ?, physical_epoch = ?, observed_at = ?,
                  last_fresh_ready_at = ?, receipt_store_id = ?, lifecycle_state = 'Online',
-                 reattach_pending = 0
+                 reattach_pending = 0, slot_count = ?
              WHERE target_id = ? AND identity_id = ? AND deployment_id = ?
                AND connection_generation = ?`
         )
@@ -810,6 +811,7 @@ export function upsertNanoHostRuntimeTarget(
           input.observedAt,
           input.observedAt,
           input.receiptStoreId,
+          input.slotCount ?? 1,
           input.targetId,
           input.identityId,
           input.deploymentId,
@@ -835,6 +837,7 @@ export function upsertNanoHostRuntimeTarget(
               targetId: input.targetId,
               physicalEpoch: input.physicalEpoch,
               hostSequence: input.hostSequence,
+              slotCount: input.slotCount ?? 1,
               liveSandboxes: input.liveSandboxes ?? [],
               liveMounts: input.liveMounts ?? [],
             },

@@ -2202,6 +2202,7 @@ impl EpochCoordinator {
         }
         receipts.check_identity().map_err(|_| "Sandbox readiness receipt store unavailable")?;
         let bindings = self.incarnation_bindings().ok_or("Sandbox readiness ledger unavailable")?;
+        let slot_count = bindings.max_slots.max(1);
         let known: BTreeMap<String, &SandboxIncarnation> = bindings.admitted_slots.values()
             .map(|entry| {
                 crate::openshell_address::sandbox_name(&entry.id)
@@ -2312,9 +2313,12 @@ impl EpochCoordinator {
             .filter(|sequence| *sequence <= 9_007_199_254_740_991)
             .ok_or("Sandbox readiness sequence exhausted")?;
         self.inspection_state().ok_or("Sandbox readiness observation unavailable")?
-            .record_readiness_inventory(
-                self.host_sequence, live_sandboxes, live_mounts.into_iter().collect(),
-            )
+            .record_readiness_inventory(crate::live_inspection::ReadinessInventory {
+                host_sequence: self.host_sequence,
+                slot_count,
+                live_sandboxes,
+                live_mounts: live_mounts.into_iter().collect(),
+            })
     }
 
     /// Returns only the ended startup context for one optional later-effect link.

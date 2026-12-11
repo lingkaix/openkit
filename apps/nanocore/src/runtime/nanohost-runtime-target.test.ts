@@ -42,6 +42,7 @@ import { nativeProductScope } from '../storage/workspace-file-records.js';
 import { openAdmittedTestNanoHost } from '../test-support/admitted-nanohost.js';
 import { testEntityId } from '../test-support/entity-ids.js';
 import { openNanoHostTestOwner } from '../test-support/nanohost-owner.js';
+import { testVolumeAllocation } from '../test-support/sandbox-volume-fixture.js';
 import { nanoHostSandboxId } from './nanohost-effect-identity.js';
 import {
   type AllocateNanoHostRuntimeTargetConnectionGenerationInput,
@@ -109,6 +110,50 @@ function restartTarget(owner: TargetOwner, observedAt: string) {
 }
 
 describe('durable NanoHost RuntimeTarget authority', () => {
+  it('rr-host-census-slots: only admitted H2 capacity grants the final physical slot once', async () => {
+    const owner = openNanoHostTestOwner();
+    const coordinates = {
+      targetId,
+      deploymentId: 'deployment-slot-capacity',
+      identityId: 'host-slot-capacity',
+      observedAt: '2026-08-10T00:00:00.000Z',
+    };
+    const { connectionGeneration } = await allocateTarget(owner, coordinates);
+    const ready = {
+      ...coordinates,
+      kind: 'ready' as const,
+      connectionGeneration,
+      physicalEpoch: physicalEpochA,
+      freshEmpty: true,
+      predecessorFenced: true,
+      ready: true,
+      receiptStoreId: 'b'.repeat(64),
+      liveSandboxes: [],
+      liveMounts: [],
+    };
+    await expect(owner.transition({ ...ready, hostSequence: 1 })).resolves.toMatchObject({
+      slotCount: 1,
+    });
+    await expect(
+      owner.transition({ ...ready, hostSequence: 2, slotCount: 2 })
+    ).resolves.toMatchObject({ slotCount: 2 });
+    await owner.reopen();
+    const reserve = (seed: string) =>
+      owner.setup((sqlite) =>
+        allocateSandboxInTransaction(sqlite, {
+          ...testVolumeAllocation(physicalEpochA, coordinates.observedAt, seed).sandboxAllocation,
+          runtimeTargetId: targetId,
+          timestamp: coordinates.observedAt,
+        })
+      );
+    reserve('initial');
+    const contenders = await Promise.allSettled(
+      ['left', 'right'].map(async (seed) => reserve(seed))
+    );
+    expect(contenders.map(({ status }) => status).sort()).toEqual(['fulfilled', 'rejected']);
+    expect(getNanoHostRuntimeTarget(owner, targetId)).toMatchObject({ slotCount: 2 });
+  });
+
   it('H2: rejects a lower, never-used sequence after reopening the same Epoch', async () => {
     const owner = openNanoHostTestOwner();
     const coordinates = {

@@ -131,10 +131,11 @@ struct Current {
 
 /// Read-only projection retained by the real coordinator and its fence monitor.
 #[derive(Clone, Debug, Default)]
-struct ReadinessInventory {
-    host_sequence: u64,
-    live_sandboxes: Vec<String>,
-    live_mounts: Vec<String>,
+pub(crate) struct ReadinessInventory {
+    pub(crate) host_sequence: u64,
+    pub(crate) slot_count: usize,
+    pub(crate) live_sandboxes: Vec<String>,
+    pub(crate) live_mounts: Vec<String>,
 }
 
 pub(crate) struct InspectionState {
@@ -169,22 +170,18 @@ impl InspectionState {
     /// Updates real Host-reported readiness inventory and monotonic per-Epoch sequence (r15, H2).
     pub(crate) fn record_readiness_inventory(
         &self,
-        host_sequence: u64,
-        live_sandboxes: Vec<String>,
-        live_mounts: Vec<String>,
+        inventory: ReadinessInventory,
     ) -> Result<(), &'static str> {
         let mut guard = self.readiness_inventory.lock()
             .map_err(|_| "Sandbox readiness observation unavailable")?;
-        *guard = ReadinessInventory { host_sequence, live_sandboxes, live_mounts };
+        *guard = inventory;
         Ok(())
     }
 
     /// A missing or unreadable census cannot attest that the Epoch is empty.
-    pub(crate) fn readiness_inventory(&self) -> Option<(u64, Vec<String>, Vec<String>)> {
+    pub(crate) fn readiness_inventory(&self) -> Option<ReadinessInventory> {
         let guard = self.readiness_inventory.lock().ok()?;
-        (guard.host_sequence > 0).then(|| {
-            (guard.host_sequence, guard.live_sandboxes.clone(), guard.live_mounts.clone())
-        })
+        (guard.host_sequence > 0).then(|| guard.clone())
     }
 
     /// Publishes only the actual allocated connection after its complete ACK.

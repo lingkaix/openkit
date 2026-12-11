@@ -18,6 +18,7 @@ export const ControlRuntimeTargetInputSchema = z.discriminatedUnion('kind', [
       physicalEpoch: NanoHostPhysicalEpochSchema,
       receiptStoreId: z.string().regex(/^[0-9a-f]{64}$/),
       hostSequence: z.number().int().positive().safe().optional(),
+      slotCount: z.union([z.literal(1), z.literal(2)]).optional(),
       liveSandboxes: z.array(id).optional(),
       liveMounts: z.array(id).optional(),
     })
