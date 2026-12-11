@@ -3,8 +3,14 @@ import { allocateEntityId } from '@openkit/protocol';
 import type Database from 'better-sqlite3';
 import { getControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
 import type { CoreDb } from '../storage/db.js';
+import {
+  ControlStoreWorkerError,
+  executeRegisteredCommitWithReadback,
+  LifecycleCommitUnknownError,
+} from '../storage/lifecycle-commit-p03.js';
 import { requireNanoHostObservation } from '../storage/nanohost-observation.js';
 import type { AdmittedNanoHostTransportStorage } from '../storage/nanohost-transport-owner.js';
+import { readCommittedAllocationByCreateKey } from '../storage/sandbox-allocation-read.js';
 import { nativeProductScope } from '../storage/workspace-file-records.js';
 import {
   getNanoHostRuntimeTarget,
@@ -227,6 +233,46 @@ export interface SandboxVolumeAllocationInput {
   readonly maxActiveTurns: number;
 }
 
+/** Returns whether a reservation failure is proved pre-commit (never true for unknown Worker replies, A3). */
+export function isProvedPreAllocationFailure(error: unknown): boolean {
+  if (error instanceof LifecycleCommitUnknownError) return false;
+  if (error instanceof WorkerStorageBindingError) return true;
+  if (error instanceof ControlStoreWorkerError) return error.commit === 'not-committed';
+  return false;
+}
+
+/** Executes a coupled V1 + Sandbox(Allocating) post via P03 original-key readback (A3). */
+async function publishAllocationWithReadback(
+  coreDb: CoreDb,
+  owner: AdmittedWorkerStorageAttachment | undefined,
+  post: () => Promise<WorkerStorageBinding>,
+  key: {
+    readonly storageRef: string;
+    readonly createRequestId: string;
+    readonly sandboxRuntimeId: string;
+    readonly sandboxBindingRef: string;
+    readonly expectedGeneration: number;
+  }
+): Promise<WorkerStorageBinding> {
+  const outcome = await executeRegisteredCommitWithReadback({
+    originalKey: `${key.storageRef}:${key.createRequestId}`,
+    postRegisteredMutation: post,
+    readBackByOriginalKey: () =>
+      requireNanoHostObservation(
+        coreDb,
+        (sqlite) => readCommittedAllocationByCreateKey(sqlite, key),
+        owner?.read
+      ),
+  });
+  if (outcome.status === 'committed') {
+    return outcome.committed;
+  }
+  if (outcome.status === 'not_committed') {
+    throw new ControlStoreWorkerError('unavailable', 'not-committed');
+  }
+  throw new LifecycleCommitUnknownError(outcome.originalKey, outcome.reason);
+}
+
 /** Creates and attaches the first Volume together with Sandbox(Allocating) in one atomic Deployment transaction. */
 export async function createAndReserveWorkerStorageAttachment(
   coreDb: CoreDb,
@@ -247,19 +293,31 @@ export async function createAndReserveWorkerStorageAttachment(
     now,
     1
   );
-  return publish(
+  return publishAllocationWithReadback(
+    coreDb,
+    owner,
+    () =>
+      publish(
+        {
+          ...admitted.input,
+          storageRef,
+          expectedRevision: 1,
+          kind: 'create-and-reserve',
+        },
+        null,
+        admitted.contributors
+      ),
     {
-      ...admitted.input,
       storageRef,
-      expectedRevision: 1,
-      kind: 'create-and-reserve',
-    },
-    null,
-    admitted.contributors
+      createRequestId: snapshot.sandboxAllocation.createRequestId,
+      sandboxRuntimeId: snapshot.sandboxAllocation.sandboxRuntimeId,
+      sandboxBindingRef: snapshot.sandboxAllocation.sandboxBindingRef,
+      expectedGeneration: 1,
+    }
   );
 }
 
-/** Publishes the V1 (Ready -> Attached) Volume transition and optional Sandbox(Allocating) in one FULL transaction. */
+/** Publishes the V1 (Ready -> Attached) Volume transition together with Sandbox(Allocating) in one FULL transaction. */
 export async function reserveWorkerStorageAttachment(
   coreDb: CoreDb,
   input: WorkerStorageSelectionInput & {
@@ -267,8 +325,8 @@ export async function reserveWorkerStorageAttachment(
     readonly now?: string;
     readonly reuseWorkSlotRef?: string;
     readonly runtimeTargetId: string;
-    readonly sandboxBindingRef?: string;
-    readonly sandboxAllocation?: SandboxVolumeAllocationInput;
+    readonly sandboxBindingRef: string;
+    readonly sandboxAllocation: SandboxVolumeAllocationInput;
   },
   owner?: AdmittedWorkerStorageAttachment
 ): Promise<WorkerStorageBinding> {
@@ -277,8 +335,20 @@ export async function reserveWorkerStorageAttachment(
   const publish = await prepareAttachmentPublisher(coreDb, owner, authorizeContributor);
   const binding = readAttachmentBinding(coreDb, snapshot.storageRef, owner);
   const now = snapshot.now ?? new Date().toISOString();
-  const admitted = admittedSelection(binding, snapshot, now, binding.attachmentGeneration + 1);
-  return publish({ ...admitted.input, kind: 'reserve-existing' }, binding, admitted.contributors);
+  const nextGeneration = binding.attachmentGeneration + 1;
+  const admitted = admittedSelection(binding, snapshot, now, nextGeneration);
+  return publishAllocationWithReadback(
+    coreDb,
+    owner,
+    () => publish({ ...admitted.input, kind: 'reserve-existing' }, binding, admitted.contributors),
+    {
+      storageRef: snapshot.storageRef,
+      createRequestId: snapshot.sandboxAllocation.createRequestId,
+      sandboxRuntimeId: snapshot.sandboxAllocation.sandboxRuntimeId,
+      sandboxBindingRef: snapshot.sandboxAllocation.sandboxBindingRef,
+      expectedGeneration: nextGeneration,
+    }
+  );
 }
 
 /** Publishes the existing exact admitWorkerStorageContributor transition after its covering FULL acknowledgement. */
@@ -306,6 +376,8 @@ export async function activateWorkerStorageAttachment(
     readonly sandboxBindingRef: string;
     readonly storageRef: string;
     readonly createOriginPhysicalEpoch?: string;
+    readonly divertToStopping?: boolean;
+    readonly idleExpiresAt?: string;
     readonly targets: readonly WorkerStorageTarget[];
   },
   owner?: AdmittedWorkerStorageAttachment
@@ -362,6 +434,7 @@ export async function releaseWorkerStorageAttachment(
     readonly expectedRevision: number;
     readonly now?: string;
     readonly sandboxBindingRef?: string | null;
+    readonly sandboxStopPending?: boolean;
     readonly storageRef: string;
     readonly createOriginPhysicalEpoch?: string;
     readonly initializedTargets?: readonly WorkerStorageTarget[];
@@ -393,6 +466,7 @@ export async function markWorkerStorageAttachmentUnknown(
     readonly attachmentGeneration: number;
     readonly clearOccupant?: boolean;
     readonly expectedRevision: number;
+    readonly hostLost?: boolean;
     readonly now?: string;
     readonly sandboxBindingRef?: string | null;
     readonly storageRef: string;

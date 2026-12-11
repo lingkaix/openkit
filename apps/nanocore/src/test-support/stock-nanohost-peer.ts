@@ -185,6 +185,12 @@ export async function withStockNanoHostStopPeer<T>(
         JSON.stringify({
           physicalEpoch: next.physicalEpoch,
           receiptStoreId: TEST_CREATE_RECEIPT_STORE_ID,
+          freshEmpty: true,
+          predecessorFenced: true,
+          ready: true,
+          hostSequence: next.connectionGeneration,
+          liveSandboxes: [],
+          liveMounts: [],
         })
       ),
       { ...next, nativeStorage, coreDb }
@@ -308,6 +314,12 @@ export function createStockNanoHostPeer(input: {
       input.post(`${prefix}/session/readiness`, {
         physicalEpoch: input.physicalEpoch,
         receiptStoreId: storeInstanceId,
+        freshEmpty: true,
+        predecessorFenced: true,
+        ready: true,
+        hostSequence: 1,
+        liveSandboxes: [],
+        liveMounts: [],
       }),
 
     /** Polls Create, settles outside before reply, and optionally drops only the reply. */

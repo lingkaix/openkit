@@ -18,10 +18,12 @@ import { presentControlFacts } from './control-store-input.js';
 import { ControlProductPreconditionError } from './control-store-product-records.js';
 import { assertControlProductWriter } from './control-store-products.js';
 import type { CoreDb } from './db.js';
+import { commitInSingleFileTransaction } from './lifecycle-commit-p03.js';
 import {
   allocateSandboxInTransaction,
   settleAllocatedSandboxInTransaction,
 } from './sandbox-allocation-native.js';
+import { readCommittedAllocationByCreateKey } from './sandbox-allocation-read.js';
 import type { ControlWorkerStorageInput } from './worker-storage-binding-codecs.js';
 
 /** Applies the binding CAS and coupled Sandbox(Allocating)/S1/S2/S3 transitions on the admitted NanoHost handle. */
@@ -32,93 +34,146 @@ function applyLocalWorkerStorageBinding(
   assertControlProductWriter(owner.sqlite);
   switch (input.kind) {
     case 'create-and-reserve':
-    case 'reserve-existing':
+    case 'reserve-existing': {
+      const allocation = input.sandboxAllocation;
+      if (input.sandboxBindingRef !== allocation.sandboxBindingRef) {
+        throw new WorkerStorageBindingError(
+          'layout_conflict',
+          'Sandbox allocation binding ref conflicts with Volume reservation.'
+        );
+      }
+      const authorizeContributor = (contributor: { contributorRef: string }) =>
+        input.authorizedContributorRefs.includes(contributor.contributorRef);
+      const now = input.now ?? new Date().toISOString();
+      return commitInSingleFileTransaction(
+        owner.sqlite,
+        (sqlite) => {
+          const priorCommit = readCommittedAllocationByCreateKey(sqlite, {
+            storageRef: input.storageRef,
+            createRequestId: allocation.createRequestId,
+            sandboxRuntimeId: allocation.sandboxRuntimeId,
+            sandboxBindingRef: allocation.sandboxBindingRef,
+          });
+          if (priorCommit.kind === 'committed') {
+            return { kind: 'idempotent', value: priorCommit.value };
+          }
+          return { kind: 'proceed', evidence: allocation };
+        },
+        () => {},
+        (sqlite, alloc) => {
+          if (input.kind === 'create-and-reserve') {
+            createWorkerStorageBinding(owner, presentControlFacts({ ...input, now }));
+          }
+          const binding = reserveWorkerStorageAttachment(
+            owner,
+            presentControlFacts({
+              ...input,
+              now,
+              sandboxBindingRef: alloc.sandboxBindingRef,
+              authorizeContributor,
+            })
+          );
+          allocateSandboxInTransaction(sqlite, {
+            sandboxRuntimeId: alloc.sandboxRuntimeId,
+            runtimeTargetId: input.runtimeTargetId,
+            originPhysicalEpoch: alloc.originPhysicalEpoch,
+            sandboxBindingRef: alloc.sandboxBindingRef,
+            sandboxIntegrationBindingRef: alloc.sandboxIntegrationBindingRef,
+            sandboxCompatibilityKey: alloc.sandboxCompatibilityKey,
+            imageDigest: alloc.imageDigest,
+            createRequestId: alloc.createRequestId,
+            allocDeadlineAt: alloc.allocDeadlineAt,
+            maxActiveTurns: alloc.maxActiveTurns,
+            timestamp: now,
+          });
+          return binding;
+        }
+      );
+    }
     case 'admit-contributor': {
       const authorizeContributor = (contributor: { contributorRef: string }) =>
         input.authorizedContributorRefs.includes(contributor.contributorRef);
       const now = input.now ?? new Date().toISOString();
-      if (input.kind === 'create-and-reserve')
-        createWorkerStorageBinding(owner, presentControlFacts({ ...input, now }));
-      if (input.kind === 'admit-contributor') {
-        return admitWorkerStorageContributor(
-          owner,
-          presentControlFacts({ ...input, now, authorizeContributor })
-        );
-      }
-      const allocation = input.sandboxAllocation;
-      const binding = reserveWorkerStorageAttachment(
+      return admitWorkerStorageContributor(
         owner,
-        presentControlFacts({
-          ...input,
-          now,
-          ...(allocation ? { sandboxBindingRef: allocation.sandboxBindingRef } : {}),
-          authorizeContributor,
-        })
+        presentControlFacts({ ...input, now, authorizeContributor })
       );
-      if (allocation) {
-        allocateSandboxInTransaction(owner.sqlite, {
-          sandboxRuntimeId: allocation.sandboxRuntimeId,
-          runtimeTargetId: input.runtimeTargetId,
-          originPhysicalEpoch: allocation.originPhysicalEpoch,
-          sandboxBindingRef: allocation.sandboxBindingRef,
-          sandboxIntegrationBindingRef: allocation.sandboxIntegrationBindingRef,
-          sandboxCompatibilityKey: allocation.sandboxCompatibilityKey,
-          imageDigest: allocation.imageDigest,
-          createRequestId: allocation.createRequestId,
-          allocDeadlineAt: allocation.allocDeadlineAt,
-          maxActiveTurns: allocation.maxActiveTurns,
-          timestamp: now,
-        });
-      }
-      return binding;
     }
     case 'activate': {
       const now = input.now ?? new Date().toISOString();
-      const binding = activateWorkerStorageAttachment(
-        owner,
-        presentControlFacts({ ...input, now })
+      return commitInSingleFileTransaction(
+        owner.sqlite,
+        () => ({ kind: 'proceed', evidence: input }),
+        () => {},
+        (sqlite) => {
+          const binding = activateWorkerStorageAttachment(
+            owner,
+            presentControlFacts({ ...input, now })
+          );
+          settleAllocatedSandboxInTransaction(sqlite, {
+            sandboxBindingRef: input.sandboxBindingRef,
+            ...(input.createOriginPhysicalEpoch
+              ? { originPhysicalEpoch: input.createOriginPhysicalEpoch }
+              : {}),
+            outcome: input.divertToStopping ? 'stopping' : 'ready',
+            liveAuthority: !input.divertToStopping,
+            ...(input.idleExpiresAt ? { idleExpiresAt: input.idleExpiresAt } : {}),
+            timestamp: now,
+          });
+          return binding;
+        }
       );
-      settleAllocatedSandboxInTransaction(owner.sqlite, {
-        sandboxBindingRef: input.sandboxBindingRef,
-        ...(input.createOriginPhysicalEpoch
-          ? { originPhysicalEpoch: input.createOriginPhysicalEpoch }
-          : {}),
-        outcome: 'ready',
-        timestamp: now,
-      });
-      return binding;
     }
     case 'release': {
       const now = input.now ?? new Date().toISOString();
-      const binding = releaseWorkerStorageAttachment(owner, presentControlFacts({ ...input, now }));
-      if (input.sandboxBindingRef) {
-        settleAllocatedSandboxInTransaction(owner.sqlite, {
-          sandboxBindingRef: input.sandboxBindingRef,
-          ...(input.createOriginPhysicalEpoch
-            ? { originPhysicalEpoch: input.createOriginPhysicalEpoch }
-            : {}),
-          outcome: 'stopped',
-          timestamp: now,
-        });
-      }
-      return binding;
+      return commitInSingleFileTransaction(
+        owner.sqlite,
+        () => ({ kind: 'proceed', evidence: input }),
+        () => {},
+        (sqlite) => {
+          const binding = releaseWorkerStorageAttachment(
+            owner,
+            presentControlFacts({ ...input, now })
+          );
+          if (input.sandboxBindingRef) {
+            settleAllocatedSandboxInTransaction(sqlite, {
+              sandboxBindingRef: input.sandboxBindingRef,
+              ...(input.createOriginPhysicalEpoch
+                ? { originPhysicalEpoch: input.createOriginPhysicalEpoch }
+                : {}),
+              outcome: input.sandboxStopPending ? 'stopping' : 'stopped',
+              timestamp: now,
+            });
+          }
+          return binding;
+        }
+      );
     }
     case 'mark-unknown': {
       const now = input.now ?? new Date().toISOString();
-      const prior = getWorkerStorageBinding(owner, { storageRef: input.storageRef });
-      const binding = markWorkerStorageAttachmentUnknown(
-        owner,
-        presentControlFacts({ ...input, now })
+      return commitInSingleFileTransaction(
+        owner.sqlite,
+        () => ({
+          kind: 'proceed',
+          evidence: getWorkerStorageBinding(owner, { storageRef: input.storageRef }),
+        }),
+        () => {},
+        (sqlite, prior) => {
+          const binding = markWorkerStorageAttachmentUnknown(
+            owner,
+            presentControlFacts({ ...input, now })
+          );
+          const sandboxRef = input.sandboxBindingRef ?? prior?.currentSandboxBindingRef;
+          if (sandboxRef) {
+            settleAllocatedSandboxInTransaction(sqlite, {
+              sandboxBindingRef: sandboxRef,
+              outcome: input.hostLost === true ? 'lost' : 'stopping',
+              timestamp: now,
+            });
+          }
+          return binding;
+        }
       );
-      const sandboxRef = input.sandboxBindingRef ?? prior?.currentSandboxBindingRef;
-      if (sandboxRef) {
-        settleAllocatedSandboxInTransaction(owner.sqlite, {
-          sandboxBindingRef: sandboxRef,
-          outcome: 'lost',
-          timestamp: now,
-        });
-      }
-      return binding;
     }
     case 'purge-settle':
       return settleWorkerStoragePurge(owner, presentControlFacts(input));

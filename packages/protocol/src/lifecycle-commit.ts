@@ -8,52 +8,70 @@ import {
   requireLifecycleEdgeContract,
 } from './lifecycle-contract.js';
 
-export type LifecycleGateRefusalCode =
+export type LifecycleGateErrorCode =
   | 'invalid_original_key'
   | 'owner_mismatch'
-  | 'unknown_edge'
+  | 'object_mismatch'
   | 'state_mismatch'
-  | 'terminal_state'
+  | 'terminal_state_immutable'
+  | 'missing_version_evidence'
   | 'revision_conflict'
   | 'generation_conflict'
   | 'authority_denied';
 
-/** Fail-closed boundary refusal naming the owning module and the violated precondition. */
+/** Structured refusal thrown when a lifecycle precondition gate fails before durable commit. */
 export class LifecycleGateError extends Error {
   public constructor(
     public readonly ownerModule: CoreOwnerModuleId,
     public readonly object: CoreObjectName,
-    public readonly code: LifecycleGateRefusalCode,
-    message: string
+    public readonly code: LifecycleGateErrorCode,
+    message: string,
+    public readonly edgeId?: LifecycleEdgeId
   ) {
-    super(`[${ownerModule}:${object}] ${message}`);
+    super(message);
     this.name = 'LifecycleGateError';
   }
 }
 
+/**
+ * Required version evidence read inside the deciding single-file transaction before any durable write.
+ * The gate fails closed when expected or actual evidence is missing or does not match.
+ */
+export type LifecycleVersionEvidence =
+  | {
+      readonly kind: 'initial';
+      readonly existingRowPresent: boolean;
+    }
+  | {
+      readonly kind: 'revision';
+      readonly expected: number;
+      readonly actual: number | null | undefined;
+    }
+  | {
+      readonly kind: 'generation';
+      readonly expected: number | string;
+      readonly actual: number | string | null | undefined;
+    };
+
+/** Precondition gate input for one directed edge in the 70-edge transition table. */
 export interface LifecycleGateInput {
   readonly ownerModule: CoreOwnerModuleId;
   readonly object: CoreObjectName;
-  readonly edgeId: LifecycleEdgeId | string;
+  readonly edgeId: LifecycleEdgeId;
   readonly originalKey: string;
   readonly currentState: string;
   readonly nextState: string;
-  readonly expectedRevision?: number;
-  readonly actualRevision?: number;
-  readonly expectedGeneration?: number | string;
-  readonly actualGeneration?: number | string;
-  readonly liveAuthority?: boolean;
+  readonly versionEvidence: LifecycleVersionEvidence;
+  readonly liveAuthority: boolean;
 }
 
+/** Precondition gate input for initial creation or non-edge object fact mutations. */
 export interface ObjectFactGateInput {
   readonly ownerModule: CoreOwnerModuleId;
   readonly object: CoreObjectName;
   readonly originalKey: string;
-  readonly expectedRevision?: number;
-  readonly actualRevision?: number;
-  readonly expectedGeneration?: number | string;
-  readonly actualGeneration?: number | string;
-  readonly liveAuthority?: boolean;
+  readonly versionEvidence: LifecycleVersionEvidence;
+  readonly liveAuthority: boolean;
 }
 
 export interface VerifiedLifecycleGate {
@@ -62,93 +80,167 @@ export interface VerifiedLifecycleGate {
   readonly originalKey: string;
 }
 
+function assertVersionEvidence(
+  ownerModule: CoreOwnerModuleId,
+  object: CoreObjectName,
+  originalKey: string,
+  versionEvidence: LifecycleVersionEvidence | undefined,
+  edgeId?: LifecycleEdgeId
+): void {
+  if (!versionEvidence || typeof versionEvidence !== 'object') {
+    throw new LifecycleGateError(
+      ownerModule,
+      object,
+      'missing_version_evidence',
+      `Missing version evidence for ${object} on ${originalKey}.`,
+      edgeId
+    );
+  }
+  switch (versionEvidence.kind) {
+    case 'initial':
+      if (typeof versionEvidence.existingRowPresent !== 'boolean') {
+        throw new LifecycleGateError(
+          ownerModule,
+          object,
+          'missing_version_evidence',
+          `Missing initial row-absence evidence for ${object} on ${originalKey}.`,
+          edgeId
+        );
+      }
+      if (versionEvidence.existingRowPresent) {
+        throw new LifecycleGateError(
+          ownerModule,
+          object,
+          'revision_conflict',
+          `Initial creation conflict for ${object} on ${originalKey}: row already exists.`,
+          edgeId
+        );
+      }
+      return;
+    case 'revision':
+      if (
+        !Number.isSafeInteger(versionEvidence.expected) ||
+        !Number.isSafeInteger(versionEvidence.actual)
+      ) {
+        throw new LifecycleGateError(
+          ownerModule,
+          object,
+          'missing_version_evidence',
+          `Revision evidence missing for ${object} on ${originalKey}.`,
+          edgeId
+        );
+      }
+      if (versionEvidence.expected !== versionEvidence.actual) {
+        throw new LifecycleGateError(
+          ownerModule,
+          object,
+          'revision_conflict',
+          `Revision mismatch for ${originalKey}: expected ${versionEvidence.expected}, found ${versionEvidence.actual}.`,
+          edgeId
+        );
+      }
+      return;
+    case 'generation':
+      if (
+        versionEvidence.expected === undefined ||
+        versionEvidence.expected === null ||
+        versionEvidence.actual === undefined ||
+        versionEvidence.actual === null ||
+        String(versionEvidence.expected).trim().length === 0 ||
+        String(versionEvidence.actual).trim().length === 0 ||
+        (typeof versionEvidence.expected === 'number' &&
+          !Number.isSafeInteger(versionEvidence.expected)) ||
+        (typeof versionEvidence.actual === 'number' &&
+          !Number.isSafeInteger(versionEvidence.actual))
+      ) {
+        throw new LifecycleGateError(
+          ownerModule,
+          object,
+          'missing_version_evidence',
+          `Generation evidence missing for ${object} on ${originalKey}.`,
+          edgeId
+        );
+      }
+      if (versionEvidence.expected !== versionEvidence.actual) {
+        throw new LifecycleGateError(
+          ownerModule,
+          object,
+          'generation_conflict',
+          `Generation mismatch for ${originalKey}: expected ${String(versionEvidence.expected)}, found ${String(versionEvidence.actual)}.`,
+          edgeId
+        );
+      }
+      return;
+  }
+}
+
 /**
- * Verifies the precondition gate for one directed lifecycle edge against the frozen 70-edge v3.1 table:
- * original key, single module-map owner, valid non-terminal source/target edge, revision/generation, and live authority.
+ * Pure precondition gate for the frozen v3.1 lifecycle contract (P01).
+ * Fails closed when original key, owner module, state, version evidence, or live authority is missing or invalid.
  */
 export function verifyLifecycleGate(input: LifecycleGateInput): VerifiedLifecycleGate {
-  const objectContract = getCoreObjectContract(input.object);
+  const edge = requireLifecycleEdgeContract(input.edgeId);
+  const objectContract = getCoreObjectContract(edge.object);
+
   if (typeof input.originalKey !== 'string' || input.originalKey.trim().length === 0) {
     throw new LifecycleGateError(
       objectContract.ownerModule,
-      input.object,
+      edge.object,
       'invalid_original_key',
-      'Original key is required.'
+      'Original key is required before committing a lifecycle transition.',
+      edge.id
+    );
+  }
+  if (input.object !== edge.object) {
+    throw new LifecycleGateError(
+      objectContract.ownerModule,
+      edge.object,
+      'object_mismatch',
+      `Edge ${edge.id} belongs to ${edge.object}, not ${input.object}.`,
+      edge.id
     );
   }
   if (input.ownerModule !== objectContract.ownerModule) {
     throw new LifecycleGateError(
       objectContract.ownerModule,
-      input.object,
+      edge.object,
       'owner_mismatch',
-      `Module ${input.ownerModule} cannot write ${input.object}; single writer is ${objectContract.ownerModule}.`
-    );
-  }
-  let edge: LifecycleEdgeContract;
-  try {
-    edge = requireLifecycleEdgeContract(input.edgeId);
-  } catch {
-    throw new LifecycleGateError(
-      objectContract.ownerModule,
-      input.object,
-      'unknown_edge',
-      `Transition edge ${input.edgeId} does not exist in v3.1.`
-    );
-  }
-  if (edge.object !== input.object) {
-    throw new LifecycleGateError(
-      objectContract.ownerModule,
-      input.object,
-      'unknown_edge',
-      `Transition edge ${edge.id} belongs to ${edge.object}, not ${input.object}.`
+      `Module ${input.ownerModule} cannot write ${edge.object}; single writer is ${objectContract.ownerModule}.`,
+      edge.id
     );
   }
   if (objectContract.terminal.includes(input.currentState)) {
     throw new LifecycleGateError(
       objectContract.ownerModule,
-      input.object,
-      'terminal_state',
-      `Cannot transition ${input.object} from terminal state ${input.currentState}.`
+      edge.object,
+      'terminal_state_immutable',
+      `Terminal state ${edge.object}.${input.currentState} cannot transition via ${edge.id}.`,
+      edge.id
     );
   }
   if (input.currentState !== edge.from || input.nextState !== edge.to) {
     throw new LifecycleGateError(
       objectContract.ownerModule,
-      input.object,
+      edge.object,
       'state_mismatch',
-      `Edge ${edge.id} requires ${edge.from} -> ${edge.to}, received ${input.currentState} -> ${input.nextState}.`
+      `Edge ${edge.id} requires ${edge.from} -> ${edge.to}, received ${input.currentState} -> ${input.nextState}.`,
+      edge.id
     );
   }
-  if (
-    input.expectedRevision !== undefined &&
-    input.actualRevision !== undefined &&
-    input.expectedRevision !== input.actualRevision
-  ) {
+  assertVersionEvidence(
+    objectContract.ownerModule,
+    edge.object,
+    input.originalKey,
+    input.versionEvidence,
+    edge.id
+  );
+  if (input.liveAuthority !== true) {
     throw new LifecycleGateError(
       objectContract.ownerModule,
-      input.object,
-      'revision_conflict',
-      `Revision mismatch for ${input.originalKey}: expected ${input.expectedRevision}, found ${input.actualRevision}.`
-    );
-  }
-  if (
-    input.expectedGeneration !== undefined &&
-    input.actualGeneration !== undefined &&
-    input.expectedGeneration !== input.actualGeneration
-  ) {
-    throw new LifecycleGateError(
-      objectContract.ownerModule,
-      input.object,
-      'generation_conflict',
-      `Generation mismatch for ${input.originalKey}: expected ${String(input.expectedGeneration)}, found ${String(input.actualGeneration)}.`
-    );
-  }
-  if (input.liveAuthority === false) {
-    throw new LifecycleGateError(
-      objectContract.ownerModule,
-      input.object,
+      edge.object,
       'authority_denied',
-      `Live authority denied for ${input.object} edge ${edge.id} on ${input.originalKey}.`
+      `Live authority evidence is missing or denied for ${edge.object} edge ${edge.id} on ${input.originalKey}.`,
+      edge.id
     );
   }
   return {
@@ -159,8 +251,8 @@ export function verifyLifecycleGate(input: LifecycleGateInput): VerifiedLifecycl
 }
 
 /**
- * Verifies the single-owner precondition gate for initial creation or non-lifecycle object writes
- * (Thread, Delta, Blob, Artifact, KnowledgePage, Membership, Policy, VaultSecret, or initial row birth).
+ * Pure precondition gate for initial creation or non-edge object fact writes (P01).
+ * Fails closed when original key, owner module, version evidence, or live authority is missing or invalid.
  */
 export function verifyObjectFactGate(input: ObjectFactGateInput): CoreObjectContract {
   const objectContract = getCoreObjectContract(input.object);
@@ -180,50 +272,24 @@ export function verifyObjectFactGate(input: ObjectFactGateInput): CoreObjectCont
       `Module ${input.ownerModule} cannot write ${input.object}; single writer is ${objectContract.ownerModule}.`
     );
   }
-  if (
-    input.expectedRevision !== undefined &&
-    input.actualRevision !== undefined &&
-    input.expectedRevision !== input.actualRevision
-  ) {
-    throw new LifecycleGateError(
-      objectContract.ownerModule,
-      input.object,
-      'revision_conflict',
-      `Revision mismatch for ${input.originalKey}: expected ${input.expectedRevision}, found ${input.actualRevision}.`
-    );
-  }
-  if (
-    input.expectedGeneration !== undefined &&
-    input.actualGeneration !== undefined &&
-    input.expectedGeneration !== input.actualGeneration
-  ) {
-    throw new LifecycleGateError(
-      objectContract.ownerModule,
-      input.object,
-      'generation_conflict',
-      `Generation mismatch for ${input.originalKey}: expected ${String(input.expectedGeneration)}, found ${String(input.actualGeneration)}.`
-    );
-  }
-  if (input.liveAuthority === false) {
+  assertVersionEvidence(
+    objectContract.ownerModule,
+    input.object,
+    input.originalKey,
+    input.versionEvidence
+  );
+  if (input.liveAuthority !== true) {
     throw new LifecycleGateError(
       objectContract.ownerModule,
       input.object,
       'authority_denied',
-      `Live authority denied for ${input.object} write on ${input.originalKey}.`
+      `Live authority evidence is missing or denied for ${input.object} write on ${input.originalKey}.`
     );
   }
   return objectContract;
 }
 
-/** Bundle committed inside one single-file FULL transaction. */
-export interface DurableCommitEnvelope<TState, TIntent = unknown, TReceipt = unknown> {
-  readonly originalKey: string;
-  readonly state: TState;
-  readonly originalIntent: TIntent;
-  readonly receipt: TReceipt;
-}
-
-/** Three-valued original-key readback after an unknown worker or transport post (L0 / P1 / P2). */
+/** Three-valued original-key readback result after an unknown worker or transport post (L0 / P1 / P2). */
 export type OriginalKeyReadback<TCommitted> =
   | { readonly kind: 'committed'; readonly value: TCommitted }
   | { readonly kind: 'verified_absent' }
@@ -246,107 +312,3 @@ export type CommitOutcome<TCommitted, TEffectResult = void> =
       readonly originalKey: string;
       readonly reason: string;
     };
-
-/**
- * Single commit path for durable state transitions:
- * 1. Check the gate (original key, owner module, 70-edge transition or object fact, revision/generation, live authority).
- * 2. Commit state + original intent + receipt/audit in one transaction.
- * 3. If the post ends with an unknown result, read back by the original key before deciding recovery vs hold.
- * 4. Run any external effect strictly after durable commit, never while holding a SQL transaction.
- */
-export async function executeSingleCommitPath<
-  TCommitted extends DurableCommitEnvelope<unknown, unknown, unknown>,
-  TEffectResult = void,
->(options: {
-  readonly gate:
-    | ({ readonly kind: 'edge' } & LifecycleGateInput)
-    | ({ readonly kind: 'fact' } & ObjectFactGateInput);
-  readonly commitTransaction: () => Promise<TCommitted> | TCommitted;
-  readonly isUnknownPostError?: (error: unknown) => boolean;
-  readonly readBackByOriginalKey?: (
-    originalKey: string
-  ) => Promise<OriginalKeyReadback<TCommitted>> | OriginalKeyReadback<TCommitted>;
-  readonly afterCommitEffect?: (
-    committed: TCommitted,
-    recoveredByReadback: boolean
-  ) => Promise<TEffectResult> | TEffectResult;
-}): Promise<CommitOutcome<TCommitted, TEffectResult>> {
-  if (options.gate.kind === 'edge') {
-    verifyLifecycleGate(options.gate);
-  } else {
-    verifyObjectFactGate(options.gate);
-  }
-
-  let committed: TCommitted;
-  let recoveredByReadback = false;
-  try {
-    committed = await options.commitTransaction();
-  } catch (error) {
-    if (!options.isUnknownPostError?.(error) || !options.readBackByOriginalKey) {
-      throw error;
-    }
-    const readback = await options.readBackByOriginalKey(options.gate.originalKey);
-    if (readback.kind === 'committed') {
-      committed = readback.value;
-      recoveredByReadback = true;
-    } else if (readback.kind === 'verified_absent') {
-      return {
-        status: 'not_committed',
-        originalKey: options.gate.originalKey,
-      };
-    } else if (readback.kind === 'read_failed') {
-      return {
-        status: 'held_unknown',
-        originalKey: options.gate.originalKey,
-        reason: `read_failed:${readback.reason}`,
-      };
-    } else {
-      return {
-        status: 'held_unknown',
-        originalKey: options.gate.originalKey,
-        reason: `unknown:${readback.holdExit}`,
-      };
-    }
-  }
-
-  if (options.afterCommitEffect) {
-    const effectResult = await options.afterCommitEffect(committed, recoveredByReadback);
-    return {
-      status: 'committed',
-      recoveredByReadback,
-      committed,
-      effectResult,
-    };
-  }
-
-  return {
-    status: 'committed',
-    recoveredByReadback,
-    committed,
-  };
-}
-
-export interface HostLossTransactionEvent<DbHandle = unknown> {
-  readonly db: DbHandle;
-  readonly targetId: string;
-  readonly lostPhysicalEpoch: string | null;
-  readonly observedAt: string;
-}
-
-type HostLossCommitHook = (event: HostLossTransactionEvent<unknown>) => void;
-
-let registeredHostLossHook: HostLossCommitHook | null = null;
-
-/** Registers the Execution owner's atomic Sandbox quarantine hook for Host H1/H3/H4 transactions. */
-export function registerHostLossCommitHook<DbHandle>(
-  hook: (event: HostLossTransactionEvent<DbHandle>) => void
-): void {
-  registeredHostLossHook = hook as HostLossCommitHook;
-}
-
-/** Invokes the registered Execution Sandbox quarantine hook inside the active Host H1/H3/H4 transaction. */
-export function notifyHostLossInTransaction<DbHandle>(
-  event: HostLossTransactionEvent<DbHandle>
-): void {
-  registeredHostLossHook?.(event);
-}

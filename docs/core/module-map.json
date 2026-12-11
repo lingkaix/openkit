@@ -155,6 +155,7 @@
         "apps/nanocore/src/storage/fs-layout.ts",
         "apps/nanocore/src/storage/index-rebuild.ts",
         "apps/nanocore/src/storage/layout-report.ts",
+        "apps/nanocore/src/storage/lifecycle-commit-p03.ts",
         "apps/nanocore/src/storage/migrate.ts",
         "apps/nanocore/src/storage/schema/audit-events.ts",
         "apps/nanocore/src/storage/schema/index.ts",
@@ -168,6 +169,19 @@
           "id": "P03",
           "path": "apps/nanocore/src/storage/control-store-worker-client.ts",
           "exports": ["DatabasePort"]
+        },
+        {
+          "id": "P21",
+          "path": "apps/nanocore/src/storage/lifecycle-commit-p03.ts",
+          "exports": [
+            "ControlStoreWorkerError",
+            "LifecycleCommitUnknownError",
+            "commitInSingleFileTransaction",
+            "executeRegisteredCommitWithReadback",
+            "isControlWorkerCommitUnknown",
+            "notifyHostLossInTransaction",
+            "registerHostLossCommitHook"
+          ]
         }
       ]
     },
@@ -510,6 +524,7 @@
         "apps/nanocore/src/storage/recurring-records.ts",
         "apps/nanocore/src/storage/recurring-retained-v1.ts",
         "apps/nanocore/src/storage/sandbox-allocation-native.ts",
+        "apps/nanocore/src/storage/sandbox-allocation-read.ts",
         "apps/nanocore/src/storage/schema/execution-journal.ts",
         "apps/nanocore/src/storage/schema/nanohost-harness-runtime.ts",
         "apps/nanocore/src/storage/schema/scheduler-admission-entries.ts",

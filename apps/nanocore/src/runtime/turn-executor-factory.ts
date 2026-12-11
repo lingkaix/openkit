@@ -351,6 +351,7 @@ import {
   createAndReserveWorkerStorageAttachment,
   getWorkerStorageBinding,
   getWorkerStorageBindingForSandbox,
+  isProvedPreAllocationFailure,
   listWorkerStorageBindings,
   markWorkerStorageAttachmentUnknown,
   releaseWorkerStorageAttachment,
@@ -3530,7 +3531,8 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       ) {
         if (
           durableSandbox.cleanupState === 'unknown' &&
-          (durableSandbox.lifecycleState !== 'failed' ||
+          ((durableSandbox.lifecycleState !== 'failed' &&
+            durableSandbox.lifecycleState !== 'lost') ||
             durableSandbox.healthState !== 'unknown' ||
             durableSandbox.drainState !== 'draining')
         ) {
@@ -6145,7 +6147,9 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
               attachment
             );
       } catch (error) {
-        this.failedPreSandboxPreparations.add(identity.packageSnapshotId);
+        if (isProvedPreAllocationFailure(error)) {
+          this.failedPreSandboxPreparations.add(identity.packageSnapshotId);
+        }
         throw error;
       }
       // The reservation must match the committed intent before the Host can acquire a writer.

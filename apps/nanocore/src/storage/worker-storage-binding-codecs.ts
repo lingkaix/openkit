@@ -88,8 +88,8 @@ const reservation = {
   agentSessionId: identity,
   reuseWorkSlotRef: identity.optional(),
   runtimeTargetId: identity,
-  sandboxBindingRef: identity.optional(),
-  sandboxAllocation: sandboxAllocation.optional(),
+  sandboxBindingRef: identity,
+  sandboxAllocation,
 };
 const exact = {
   ...clock,
@@ -120,6 +120,8 @@ export const ControlWorkerStorageInputSchema = z.discriminatedUnion('kind', [
       ...exact,
       kind: z.literal('activate'),
       createOriginPhysicalEpoch: NanoHostPhysicalEpochSchema.optional(),
+      divertToStopping: z.boolean().optional(),
+      idleExpiresAt: z.string().optional(),
       sandboxBindingRef: identity,
       targets: z.array(target),
     })
@@ -132,6 +134,7 @@ export const ControlWorkerStorageInputSchema = z.discriminatedUnion('kind', [
       createOriginPhysicalEpoch: NanoHostPhysicalEpochSchema.optional(),
       initializedTargets: z.array(target).optional(),
       sandboxBindingRef: z.string().nullable().optional(),
+      sandboxStopPending: z.boolean().optional(),
     })
     .strict(),
   z
@@ -139,6 +142,7 @@ export const ControlWorkerStorageInputSchema = z.discriminatedUnion('kind', [
       ...exact,
       kind: z.literal('mark-unknown'),
       clearOccupant: z.boolean().optional(),
+      hostLost: z.boolean().optional(),
       sandboxBindingRef: z.string().nullable().optional(),
     })
     .strict(),

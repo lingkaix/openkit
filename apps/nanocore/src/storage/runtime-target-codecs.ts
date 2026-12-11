@@ -17,6 +17,9 @@ export const ControlRuntimeTargetInputSchema = z.discriminatedUnion('kind', [
       freshEmpty: z.boolean(),
       physicalEpoch: NanoHostPhysicalEpochSchema,
       receiptStoreId: z.string().regex(/^[0-9a-f]{64}$/),
+      hostSequence: z.number().int().positive().safe().optional(),
+      liveSandboxes: z.array(id).optional(),
+      liveMounts: z.array(id).optional(),
     })
     .strict(),
   z
@@ -33,6 +36,8 @@ export const ControlRuntimeTargetInputSchema = z.discriminatedUnion('kind', [
     .object({
       kind: z.literal('lease-expired'),
       targetId: id,
+      expectedObservedAt: z.string().optional(),
+      leaseTtlMs: z.number().int().positive().safe().optional(),
       ...observed,
     })
     .strict(),

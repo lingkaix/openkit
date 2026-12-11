@@ -1583,7 +1583,12 @@ where
         .with_reconnect_after(reconnect_after));
     }
     let readiness_body = Bytes::from(format!(
-        r#"{{"physicalEpoch":"{physical_epoch}","receiptStoreId":"{receipt_store_id}"}}"#
+        concat!(
+            r#"{{"physicalEpoch":"{}","receiptStoreId":"{}","#,
+            r#""freshEmpty":true,"predecessorFenced":true,"ready":true,"#,
+            r#""hostSequence":1,"liveSandboxes":[],"liveMounts":[]}}"#
+        ),
+        physical_epoch, receipt_store_id
     ));
     let authorization_secret = match presentation {
         CredentialPresentationOutcome::Presented { secret, .. } if secret.starts_with("okt_") => {

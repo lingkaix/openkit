@@ -729,29 +729,7 @@ export function createNanoHostHarnessRuntime(
       throw new Error('NanoHost Sandbox publication physical Epoch is not current.');
     }
     if (!sandbox) {
-      owner.sqlite
-        .prepare(
-          `INSERT INTO sandbox_runtime_records (
-             sandbox_runtime_id, runtime_target_id, origin_physical_epoch, sandbox_binding_ref,
-             sandbox_integration_binding_ref, sandbox_compatibility_key, image_digest,
-             environment_class, max_open_sessions, max_harnesses, max_active_turns,
-             lifecycle_state, health_state, drain_state, cleanup_state, created_at, updated_at
-           ) VALUES (?, ?, ?, ?, ?, ?, ?, 'shared-worker', ?, 8, ?,
-             'open', 'ready', 'accepting', 'clean', ?, ?)`
-        )
-        .run(
-          input.sandboxRuntimeId,
-          input.runtimeTargetId,
-          input.originPhysicalEpoch,
-          input.sandboxBindingRef,
-          input.sandboxIntegrationBindingRef,
-          input.sandboxCompatibilityKey,
-          input.imageDigest,
-          Math.max(64, capacity),
-          capacity,
-          input.timestamp,
-          input.timestamp
-        );
+      throw new Error('NanoHost Harness creation requires an admitted Ready Sandbox record.');
     } else if (
       sandbox.runtime_target_id !== input.runtimeTargetId ||
       sandbox.origin_physical_epoch !== input.originPhysicalEpoch ||
@@ -4018,18 +3996,27 @@ function fenceNanoHostSandboxRuntimeInTransaction(
   const sandbox = input.sandboxBindingRef
     ? (owner.sqlite
         .prepare(
-          'SELECT sandbox_runtime_id AS sandboxRuntimeId FROM sandbox_runtime_records WHERE sandbox_binding_ref = ?'
+          'SELECT sandbox_runtime_id AS sandboxRuntimeId, lifecycle_state AS lifecycleState FROM sandbox_runtime_records WHERE sandbox_binding_ref = ?'
         )
-        .get(input.sandboxBindingRef) as { readonly sandboxRuntimeId: string } | undefined)
+        .get(input.sandboxBindingRef) as
+        | { readonly sandboxRuntimeId: string; readonly lifecycleState: string }
+        | undefined)
     : (owner.sqlite
         .prepare(
-          `SELECT s.sandbox_runtime_id AS sandboxRuntimeId
+          `SELECT s.sandbox_runtime_id AS sandboxRuntimeId, s.lifecycle_state AS lifecycleState
            FROM sandbox_runtime_records s
            JOIN harness_instance_records h ON h.sandbox_runtime_id = s.sandbox_runtime_id
            WHERE h.harness_binding_ref = ?`
         )
-        .get(input.harnessBindingRef) as { readonly sandboxRuntimeId: string } | undefined);
-  if (!sandbox) {
+        .get(input.harnessBindingRef) as
+        | { readonly sandboxRuntimeId: string; readonly lifecycleState: string }
+        | undefined);
+  if (
+    !sandbox ||
+    sandbox.lifecycleState === 'lost' ||
+    sandbox.lifecycleState === 'stopped' ||
+    sandbox.lifecycleState === 'cleaned'
+  ) {
     return;
   }
   const harnesses = owner.sqlite

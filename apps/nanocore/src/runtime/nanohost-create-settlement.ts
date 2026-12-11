@@ -10,6 +10,7 @@ import {
   readWorkspaceLifecycle,
   type WorkspaceDb,
 } from '../storage/db.js';
+import { isSandboxReadyByBinding } from '../storage/sandbox-allocation-read.js';
 import { findNamedAgentEnvironmentPackageSnapshot } from './aep-snapshot-ledger.js';
 import {
   acceptSchedulerExecutionObservation,
@@ -78,7 +79,7 @@ function consumptionIntent(
       invocationId: randomUUID(),
       inputRefs: [outcome.outcomeDigest],
       outputRefs: [],
-      authorityRefs: original.control.authorityRefs,
+      authorityRefs: original.control.authorityRefs.slice(0, 3),
       fingerprint: createConsumptionFingerprint(
         original.control.fingerprint,
         outcome.outcomeDigest,
@@ -315,11 +316,10 @@ export async function settleCreateReceipt(input: {
       binding.deploymentId !== anchor.deploymentId ||
       binding.currentAgentSessionId !== anchor.agentSessionId ||
       binding.currentThreadId !== anchor.threadId ||
-      (binding.currentSandboxBindingRef !== null &&
-        binding.currentSandboxBindingRef !== anchor.sandboxBindingRef)
+      binding.currentSandboxBindingRef !== anchor.sandboxBindingRef
     )
       throw new Error('NanoHost Create receipt Volume occupant conflicts.');
-    await applyCreateStorage(input, binding, sameEpoch);
+    await applyCreateStorage(input, attempt, binding, sameEpoch);
   } else if (!binding || binding.attachmentGeneration < create.generation) {
     throw new Error('NanoHost Create receipt has no original Volume reservation.');
   }
@@ -328,6 +328,7 @@ export async function settleCreateReceipt(input: {
 
 async function applyCreateStorage(
   input: Parameters<typeof settleCreateReceipt>[0],
+  attempt: SchedulerExecutionAttemptRecord,
   binding: WorkerStorageBinding,
   sameEpoch: boolean
 ): Promise<void> {
@@ -379,17 +380,23 @@ async function applyCreateStorage(
   ) {
     await markWorkerStorageAttachmentUnknown(
       coreDb,
-      { ...exact, sandboxBindingRef: binding.currentSandboxBindingRef },
+      { ...exact, hostLost: !sameEpoch, sandboxBindingRef: binding.currentSandboxBindingRef },
       transition
     );
   } else if (outcome.kind === 'created') {
     if (!subject.anchor.sandboxBindingRef)
       throw new Error('NanoHost Create receipt binding is unavailable.');
+    const workspaceLifecycle = readWorkspaceLifecycle(coreDb.sqlite, attempt.workspaceId);
+    const liveAuthorized =
+      attempt.phase === 'open' &&
+      attempt.terminalCause === null &&
+      workspaceLifecycle?.state === 'active';
     const activation = {
       ...exact,
       sandboxBindingRef: subject.anchor.sandboxBindingRef,
       targets: activeTargets,
       createOriginPhysicalEpoch: subject.create.originPhysicalEpoch,
+      ...(liveAuthorized ? {} : { divertToStopping: true }),
     };
     if (recoveryStorage) {
       await recoveryStorage.writeStorageAttachment(
@@ -406,8 +413,7 @@ async function applyCreateStorage(
               retained?.revision === exact.expectedRevision &&
               retained.attachmentGeneration === exact.attachmentGeneration &&
               retained.state === 'attached' &&
-              (retained.currentSandboxBindingRef === null ||
-                retained.currentSandboxBindingRef === activation.sandboxBindingRef)
+              retained.currentSandboxBindingRef === activation.sandboxBindingRef
             );
           },
         }
@@ -653,10 +659,14 @@ function hasAppliedLiveCreate(
     create.originPhysicalEpoch !== currentPhysicalEpoch
   )
     return false;
-  const binding = readNative((sqlite) =>
-    getWorkerStorageBinding({ sqlite }, { storageRef: create.storageRef })
-  );
+  const { binding, sandboxReady } = readNative((sqlite) => ({
+    binding: getWorkerStorageBinding({ sqlite }, { storageRef: create.storageRef }),
+    sandboxReady:
+      anchor.sandboxBindingRef !== null &&
+      isSandboxReadyByBinding(sqlite, anchor.sandboxBindingRef),
+  }));
   if (
+    !sandboxReady ||
     binding?.state !== 'attached' ||
     binding.attachmentGeneration !== create.generation ||
     binding.workspaceId !== anchor.workspaceId ||

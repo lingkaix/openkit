@@ -213,8 +213,8 @@ export const AdministratorCleanupSandboxRuntimeItemSchema = cleanupItemSchema(
     runtimeTargetId: opaqueId,
   },
   {
-    lifecycleState: z.enum(['open', 'failed']),
-    healthState: z.enum(['ready', 'unknown']),
+    lifecycleState: z.enum(['allocating', 'open', 'closing', 'lost', 'stopped', 'failed']),
+    healthState: z.enum(['allocating', 'ready', 'unknown']),
     drainState: z.enum(['accepting', 'draining']),
     cleanupState: z.enum(['clean', 'unknown']),
     physicalEpochRelation,

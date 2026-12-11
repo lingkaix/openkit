@@ -435,7 +435,8 @@ function projectKnownFields(
       };
       if (epoch.relation === 'unknown') reason = epoch.reason;
       else if (epoch.relation === 'different') reason = 'stale';
-      else if (row.cleanup_state === 'unknown') reason = 'unavailable';
+      else if (row.cleanup_state === 'unknown' || row.lifecycle_state === 'lost')
+        reason = 'unavailable';
       // A comparison labels stored lineage; it does not synthesize a Sandbox cleanup receipt.
       break;
     }

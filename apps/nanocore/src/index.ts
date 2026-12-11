@@ -547,6 +547,18 @@ const bootResult = await runBootPhases({
             observedAt: new Date().toISOString(),
           });
           if (restart.state === 'unavailable') nanoHostStorage = { ...restart, owner: 'nanohost' };
+          else if (restart.value) {
+            nanoHostSessionDispatch.armBootLeaseTimer?.(
+              {
+                coreDb: recoveryCoreDb,
+                nativeStorage: nanoHostStorage.value,
+                targetId: restart.value.targetId,
+                identityId: restart.value.identityId,
+                deploymentId: restart.value.deploymentId,
+              },
+              restart.value.observedAt
+            );
+          }
         }
         // Startup owns abandoned private staging before dispatch and upload admission open.
         // A later read-only Store construction must not remove another live request's bytes.

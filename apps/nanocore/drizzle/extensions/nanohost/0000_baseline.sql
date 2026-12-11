@@ -319,7 +319,7 @@ CREATE TABLE `worker_storage_bindings` (
 	CONSTRAINT `worker_storage_bindings_state_check` CHECK (`state` IN ('idle', 'attached', 'unknown', 'purge-pending', 'purged')),
 	CONSTRAINT `worker_storage_bindings_attachment_check` CHECK (
 		(`state` = 'idle' AND `current_agent_session_id` IS NULL AND `current_thread_id` IS NULL AND `current_work_slot_ref` IS NULL AND `current_sandbox_binding_ref` IS NULL)
-		OR (`state` = 'attached' AND ((`current_sandbox_binding_ref` IS NOT NULL) OR (`current_agent_session_id` IS NOT NULL AND `current_thread_id` IS NOT NULL AND `current_work_slot_ref` IS NOT NULL)))
+		OR (`state` = 'attached' AND `current_sandbox_binding_ref` IS NOT NULL AND `current_agent_session_id` IS NOT NULL AND `current_thread_id` IS NOT NULL AND `current_work_slot_ref` IS NOT NULL)
 		OR (`state` = 'unknown' AND ((`current_agent_session_id` IS NOT NULL AND `current_thread_id` IS NOT NULL AND `current_work_slot_ref` IS NOT NULL) OR (`current_agent_session_id` IS NULL AND `current_thread_id` IS NULL AND `current_work_slot_ref` IS NULL AND `current_sandbox_binding_ref` IS NULL)))
 		OR (`state` IN ('purge-pending', 'purged') AND `current_agent_session_id` IS NULL AND `current_thread_id` IS NULL AND `current_work_slot_ref` IS NULL AND `current_sandbox_binding_ref` IS NULL)
 	),

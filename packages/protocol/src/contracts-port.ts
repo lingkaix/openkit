@@ -1,10 +1,6 @@
 import { canonicalJsonText } from './common/canonical-json.js';
 import { readRetainedV1 } from './common/retained-format.js';
-import {
-  executeSingleCommitPath,
-  verifyLifecycleGate,
-  verifyObjectFactGate,
-} from './lifecycle-commit.js';
+import { verifyLifecycleGate, verifyObjectFactGate } from './lifecycle-commit.js';
 import {
   CORE_OBJECT_CONTRACTS,
   CORE_OBJECT_OWNER_MODULES,
@@ -17,7 +13,7 @@ import {
   requireLifecycleEdgeContract,
 } from './lifecycle-contract.js';
 
-/** P01: protocol identity, retained-record version gate, and frozen v3.1 lifecycle contract table. */
+/** P01: pure protocol identity, retained-record version gate, and frozen v3.1 lifecycle contract table. */
 export const contractsPort = Object.freeze({
   canonicalize: canonicalJsonText,
   decodeRetainedV1: readRetainedV1,
@@ -32,5 +28,4 @@ export const contractsPort = Object.freeze({
   requireEdge: requireLifecycleEdgeContract,
   verifyLifecycleGate,
   verifyObjectFactGate,
-  executeSingleCommitPath,
 });

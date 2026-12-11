@@ -108,7 +108,6 @@ import {
   NanoHostCleanupFencePendingError,
   requireNanoHostPhysicalEpoch,
   requireStoredNanoHostPhysicalEpoch,
-  upsertNanoHostRuntimeTarget,
 } from './nanohost-runtime-target.js';
 import { WorkerProviderEffectIntentSchema } from './provider-credential-binding.js';
 import {
@@ -417,6 +416,8 @@ export interface CreateNanoHostSessionDispatchInput {
   readonly routeHandler?: (request: NanoHostSessionRouteRequest) => Promise<unknown>;
   /** Held until the retirement, cold-wake and maintenance-hold consumers are composed. */
   readonly orderReleaseRefusalRecycle?: true;
+  /** Monotonic Host lease TTL in milliseconds; defaults to 60_000ms (H1). */
+  readonly hostLeaseTtlMs?: number | undefined;
   readonly sessionAuthority: NanoHostTransportSessionAuthority;
 }
 
@@ -561,6 +562,8 @@ export type NanoHostHarnessLoginHandler = (
 
 /** Authoritative NanoHost route and effect dispatcher. */
 export interface NanoHostSessionDispatch {
+  /** Arms the monotonic lease_ttl timer after Core boot without treating restart as Host loss (H1). */
+  armBootLeaseTimer?(runtimeTarget: NanoHostReadinessRuntimeTarget, bootObservedAt: string): void;
   /** Installs the one Core lifecycle dependency after construction; never an ambient service registry. */
   bindHarnessLogin?(handler: NanoHostHarnessLoginHandler): void;
   /** Truthful serving support only after the closed lifecycle dependency is actually installed. */
@@ -843,6 +846,8 @@ export interface RegisterNanoHostSessionSemanticRoutesInput {
     readonly deploymentId: string;
     readonly identityId: string;
   };
+  /** Monotonic Host lease TTL in milliseconds; defaults to 60_000ms (H1). */
+  readonly hostLeaseTtlMs?: number;
 }
 
 /** Ends local cancellation or uncertain carriage without claiming a remote stop or physical release. */
@@ -919,6 +924,50 @@ export function createNanoHostSessionDispatch(
   // A completed poll distinguishes a live connection from a poll-first successor.
   const completedEffectPollConnections = new WeakSet<object>();
   let currentReadiness: NanoHostPhysicalReadiness | null = null;
+  const hostLeaseTtlMs = input.hostLeaseTtlMs ?? 60_000;
+  let lastHostHeartbeatMonoMs = 0;
+  let lastHostHeartbeatObservedAt: string | null = null;
+  const lastAcceptedHostSequence = new Map<string, number>();
+  let hostLeaseTimer: ReturnType<typeof setTimeout> | null = null;
+  let activeLeaseTarget: NanoHostReadinessRuntimeTarget | null = null;
+  const createResultIndex = new Map<
+    string,
+    {
+      readonly requestId: string;
+      readonly settle: (
+        physicalConnection: object,
+        readiness: NanoHostPhysicalReadiness,
+        outcome: CreateReceiptOutcome
+      ) => Promise<void>;
+    }
+  >();
+
+  function refreshHostLeaseTimer(
+    runtimeTarget: NanoHostReadinessRuntimeTarget,
+    observedAt: string
+  ): void {
+    activeLeaseTarget = runtimeTarget;
+    lastHostHeartbeatMonoMs = performance.now();
+    lastHostHeartbeatObservedAt = observedAt;
+    if (hostLeaseTimer) {
+      clearTimeout(hostLeaseTimer);
+    }
+    const armedObservedAt = observedAt;
+    hostLeaseTimer = setTimeout(() => {
+      hostLeaseTimer = null;
+      const target = activeLeaseTarget;
+      if (!target?.nativeStorage || lastHostHeartbeatObservedAt !== armedObservedAt) return;
+      if (performance.now() - lastHostHeartbeatMonoMs < hostLeaseTtlMs) return;
+      void transitionAdmittedNanoHostRuntimeTarget(target.nativeStorage, {
+        kind: 'lease-expired',
+        targetId: target.targetId,
+        observedAt: new Date().toISOString(),
+        expectedObservedAt: armedObservedAt,
+        leaseTtlMs: hostLeaseTtlMs,
+      }).catch(() => undefined);
+    }, hostLeaseTtlMs);
+    hostLeaseTimer.unref?.();
+  }
   const requireImageDecidingStorage = () => {
     if (!input.settlePreparedImage)
       throw effectTransportError(503, 'NanoHost image deciding storage is unavailable.');
@@ -955,6 +1004,7 @@ export function createNanoHostSessionDispatch(
     const readiness = readyPhysicalConnections.get(physicalConnection);
     if (!readiness) throw effectTransportError(409, 'NanoHost effect readiness is unavailable.');
     assertCurrentCarriage(physicalConnection, readiness);
+    refreshHostLeaseTimer(readiness.runtimeTarget, new Date().toISOString());
     return readiness;
   }
 
@@ -2020,6 +2070,10 @@ export function createNanoHostSessionDispatch(
       );
     },
 
+    armBootLeaseTimer(runtimeTarget, bootObservedAt) {
+      refreshHostLeaseTimer(runtimeTarget, bootObservedAt);
+    },
+
     async readiness(physicalConnection, body, runtimeTarget) {
       if (!isNanoHostPhysicalConnectionContext(physicalConnection)) {
         throw new Error('NanoHost readiness requires a native physical connection.');
@@ -2050,16 +2104,54 @@ export function createNanoHostSessionDispatch(
       if (connectionGeneration === null) {
         throw new Error('NanoHost readiness connection generation is unavailable.');
       }
+      if (
+        typeof readiness.freshEmpty !== 'boolean' ||
+        typeof readiness.predecessorFenced !== 'boolean' ||
+        typeof readiness.ready !== 'boolean'
+      ) {
+        throw effectTransportError(
+          409,
+          'NanoHost readiness requires Host-reported freshEmpty, predecessorFenced, and ready booleans.'
+        );
+      }
+      if (!readiness.freshEmpty || !readiness.predecessorFenced || !readiness.ready) {
+        throw effectTransportError(409, 'NanoHost reported unready or unfenced Host state.');
+      }
+      if (
+        typeof readiness.hostSequence !== 'number' ||
+        !Number.isSafeInteger(readiness.hostSequence) ||
+        readiness.hostSequence < 1
+      ) {
+        throw effectTransportError(409, 'NanoHost readiness requires a positive hostSequence.');
+      }
+      if (
+        !Array.isArray(readiness.liveSandboxes) ||
+        !readiness.liveSandboxes.every((item) => typeof item === 'string') ||
+        !Array.isArray(readiness.liveMounts) ||
+        !readiness.liveMounts.every((item) => typeof item === 'string')
+      ) {
+        throw effectTransportError(
+          409,
+          'NanoHost readiness requires Host-reported liveSandboxes and liveMounts inventories.'
+        );
+      }
+      const prevHostSeq = lastAcceptedHostSequence.get(physicalEpoch) ?? 0;
+      if (readiness.hostSequence <= prevHostSeq) {
+        throw effectTransportError(409, 'NanoHost readiness hostSequence is stale.');
+      }
       const observation = {
         connectionGeneration,
         deploymentId: runtimeTarget.deploymentId,
-        freshEmpty: true,
+        freshEmpty: readiness.freshEmpty,
         identityId: runtimeTarget.identityId,
         observedAt: new Date().toISOString(),
         physicalEpoch,
         receiptStoreId,
-        predecessorFenced: true,
-        ready: true,
+        predecessorFenced: readiness.predecessorFenced,
+        ready: readiness.ready,
+        hostSequence: readiness.hostSequence,
+        liveSandboxes: readiness.liveSandboxes,
+        liveMounts: readiness.liveMounts,
         targetId: runtimeTarget.targetId,
       };
       const pinned = readRuntimeTargetOwner(runtimeTarget, (owner) =>
@@ -2068,31 +2160,30 @@ export function createNanoHostSessionDispatch(
       if (pinned && pinned !== receiptStoreId)
         throw effectTransportError(409, 'NanoHost RuntimeTarget receipt store does not match.');
       const native = runtimeTarget.nativeStorage;
-      if (native) {
-        const applied = await transitionAdmittedNanoHostRuntimeTarget(native, {
-          ...observation,
-          kind: 'ready',
-        });
-        if (applied.state !== 'ready' || !applied.value?.ready)
-          throw effectTransportError(503, 'NanoHost RuntimeTarget readiness is unavailable.');
-        requireAuthoritativeSession(input.sessionAuthority, physicalConnection);
-      } else {
-        await upsertNanoHostRuntimeTarget(runtimeTarget.coreDb, observation);
+      if (!native) {
+        throw effectTransportError(503, 'NanoHost RuntimeTarget readiness is unavailable.');
       }
+      const applied = await transitionAdmittedNanoHostRuntimeTarget(native, {
+        ...observation,
+        kind: 'ready',
+      });
+      if (applied.state !== 'ready' || !applied.value?.ready)
+        throw effectTransportError(503, 'NanoHost RuntimeTarget readiness is unavailable.');
+      requireAuthoritativeSession(input.sessionAuthority, physicalConnection);
+      lastAcceptedHostSequence.set(physicalEpoch, readiness.hostSequence);
       const acceptedReadiness = {
         connectionGeneration,
         physicalEpoch,
         receiptStoreId,
         runtimeTarget,
       };
-      if (native) {
-        requireCurrentReadiness(acceptedReadiness);
-        await native.owner.releaseRefusal?.reconcile();
-        requireAuthoritativeSession(input.sessionAuthority, physicalConnection);
-        requireCurrentReadiness(acceptedReadiness);
-      }
+      requireCurrentReadiness(acceptedReadiness);
+      await native.owner.releaseRefusal?.reconcile();
+      requireAuthoritativeSession(input.sessionAuthority, physicalConnection);
+      requireCurrentReadiness(acceptedReadiness);
       readyPhysicalConnections.set(physicalConnection, acceptedReadiness);
       currentReadiness = acceptedReadiness;
+      refreshHostLeaseTimer(runtimeTarget, observation.observedAt);
     },
 
     async pollCreateReceipts(physicalConnection, body) {
@@ -2261,29 +2352,24 @@ export function createNanoHostSessionDispatch(
           pending.requestId === parsed.data.requestId
         ) {
           await acceptCreateReceipt(physicalConnection, readiness, pending, outcome);
+          createResultIndex.set(parsed.data.requestId, {
+            requestId: parsed.data.requestId,
+            settle: (conn, ready, nextOutcome) =>
+              acceptCreateReceipt(conn, ready, pending, nextOutcome),
+          });
+          if (createResultIndex.size > 256) {
+            const oldestKey = createResultIndex.keys().next().value;
+            if (oldestKey !== undefined) createResultIndex.delete(oldestKey);
+          }
           recordNanoHostEffectAcceptance(telemetryHeaders);
           return;
         }
-        if (!pending && input.readCreateReceiptRecovery) {
-          const recovered = await input.readCreateReceiptRecovery({
-            coreDb: readiness.runtimeTarget.coreDb,
-            target: readiness.runtimeTarget,
-            currentPhysicalEpoch: readiness.physicalEpoch,
-            readNative: (read) =>
-              readRuntimeTargetOwner(readiness.runtimeTarget, ({ sqlite }) => read(sqlite)),
-            retained: [],
-            seen: new Set(),
-            budget: 64,
-          });
-          const matching = recovered.queries.find(
-            (query) => query.requestId === parsed.data.requestId
-          );
-          if (matching) {
-            await matching.accept(outcome);
-            assertCurrentCarriage(physicalConnection, readiness);
-            recordNanoHostEffectAcceptance(telemetryHeaders);
-            return;
-          }
+        const indexed = createResultIndex.get(parsed.data.requestId);
+        if (indexed) {
+          await indexed.settle(physicalConnection, readiness, outcome);
+          assertCurrentCarriage(physicalConnection, readiness);
+          recordNanoHostEffectAcceptance(telemetryHeaders);
+          return;
         }
         throw effectTransportError(409, 'NanoHost Create has no exact live result owner.');
       }

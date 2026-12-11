@@ -641,50 +641,6 @@ export function decodeEndedExecutionStep(value: string): EndedExecutionStep {
     .parse(JSON.parse(value)) as EndedExecutionStep;
 }
 
-/** Reads the exact original cancellation after an ambiguous Workspace acknowledgement. */
-export function hasCancelledNanoHostPreparation(
-  workspace: WorkspaceDb,
-  attempt: {
-    readonly workspaceId: string;
-    readonly attemptId: string;
-    readonly turnId: string;
-    readonly bindingRef: string | null;
-    readonly inputRef: string | null;
-  }
-): boolean {
-  if (workspace.workspaceId !== attempt.workspaceId || !attempt.bindingRef || !attempt.inputRef)
-    return false;
-  const rows = workspace.sqlite
-    .prepare(`SELECT e.id, s.step_id AS stepId
-    FROM control_executions e JOIN control_execution_steps s ON e.id=s.execution_id
-    WHERE e.work_id=? AND e.definition_version=?
-      AND json_extract(s.control_json,'$.attemptId')=?
-      AND json_extract(s.invocation_json,'$.carriage.operation')='worker.release' LIMIT 2`)
-    .all(attempt.turnId, WORKSPACE_WORKER_TURN_EXECUTION_DEFINITION, attempt.attemptId) as {
-    id: string;
-    stepId: string;
-  }[];
-  if (rows.length !== 1) return false;
-  const release = readExecutionJournalInvocation(workspace, {
-    execution: {
-      owner: { kind: 'workspace', workspaceId: attempt.workspaceId },
-      executionId: rows[0]!.id,
-    },
-    stepId: rows[0]!.stepId,
-  });
-  return (
-    release.state === 'cancelled' &&
-    release.control.kind === 'release' &&
-    release.control.operationId === null &&
-    release.control.workId === attempt.turnId &&
-    release.control.target?.allocationRef === attempt.bindingRef &&
-    release.carriage.bindingRef === attempt.bindingRef &&
-    isDeepStrictEqual(release.control.inputRefs, [attempt.turnId, attempt.inputRef]) &&
-    release.control.outputRefs.length === 0 &&
-    release.control.physicalFenceRefs.length === 0
-  );
-}
-
 /** Identifies the local Stop proof linked to one original Workspace release. */
 export const originalWorkspaceStopPrefix = 's5-stop:';
 /** Prefix of the exact local no-carriage proof attached to a sealed inspection. */

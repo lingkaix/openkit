@@ -4,6 +4,7 @@ import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import type Database from 'better-sqlite3';
 import { z } from 'zod';
 import type { ControlKernelStore } from './control-kernel-port.js';
+import { executeRegisteredCommitWithReadback } from './lifecycle-commit-p03.js';
 import {
   NanoHostEpochPlacementSchema as epochPlacement,
   type NanoHostRuntimeTargetTransition,
@@ -243,6 +244,45 @@ export interface NanoHostRuntimeTargetEpochKernel
   reserveHolderIntent: ReserveHolderIntent;
 }
 
+async function commitRuntimeTargetWithReadback(
+  store: NanoHostRuntimeTargetEpochStore,
+  transition: NanoHostRuntimeTargetTransition
+): Promise<StorageResult<'nanohost', ControlRuntimeTargetResult>> {
+  let lastUnavailable: StorageResult<'nanohost', ControlRuntimeTargetResult> | undefined;
+  const outcome = await executeRegisteredCommitWithReadback({
+    originalKey: transition.occurrenceId,
+    postRegisteredMutation: async () => {
+      const result = await store.mutateRuntimeTarget(transition);
+      if (result.state !== 'ready') {
+        lastUnavailable = result;
+        throw result;
+      }
+      return result.value;
+    },
+    isUnknownCommitError: (error) =>
+      typeof error === 'object' &&
+      error !== null &&
+      'state' in error &&
+      (error as { state?: unknown }).state === 'unavailable',
+    readBackByOriginalKey: async () => {
+      const check = await store.inspectRuntimeTargetTransition(transition);
+      if (check.state !== 'ready') {
+        return { kind: 'read_failed', reason: check.reason };
+      }
+      if (check.value.state === 'committed') {
+        return { kind: 'committed', value: check.value.result };
+      }
+      return { kind: 'verified_absent' };
+    },
+  });
+  if (outcome.status === 'committed') {
+    return { state: 'ready', value: outcome.committed };
+  }
+  return (
+    lastUnavailable ?? { state: 'unavailable', owner: 'nanohost', reason: 'recovery-required' }
+  );
+}
+
 /**
  * Applies an authenticated target transition after settling the original Epoch's Vault fence.
  * The caller captures one original per occurrence and retains it across retries.
@@ -266,7 +306,7 @@ export async function transitionNanoHostRuntimeTarget(
     transition.input.kind === 'lease-expired' ||
     transition.input.kind === 'fence'
   )
-    return await store.mutateRuntimeTarget(transition);
+    return await commitRuntimeTargetWithReadback(store, transition);
   const retirement = transition.retirement;
   if (retirement) {
     const intent = await prepareNanoHostEpochInvalidation(
@@ -298,7 +338,7 @@ export async function transitionNanoHostRuntimeTarget(
       }
     }
   }
-  return await store.mutateRuntimeTarget(transition);
+  return await commitRuntimeTargetWithReadback(store, transition);
 }
 
 /** Reuses the retained intent or reserves the exact holder set after closing native readiness. */
