@@ -6,6 +6,7 @@ import { expect, it, onTestFinished } from 'vitest';
 import { nanoHostSandboxId } from '../runtime/nanohost-effect-identity.js';
 import { createConfiguredWorkerLifecycleRuntime } from '../runtime/turn-executor-factory.js';
 import {
+  activateWorkerStorageAttachment,
   createWorkerStorageBinding,
   getWorkerStorageBinding,
   releaseWorkerStorageAttachment,
@@ -353,20 +354,42 @@ it('A8/SC-17: S12, J2 and V2 commit together after verified cleanup readback', a
   });
 });
 
-it('8-05: proved factory cleanup returns only after Sandbox Stopped and Volume Ready', async () => {
+it('S12/V2 (lane-C 8-05): proved factory cleanup commits Stopped and idle for the original writer', async () => {
   const f = await allocation('proved-factory-cleanup');
+  const reserved = f.volume();
+  const ticket = f.ticket();
   f.owner.setup((sqlite) => {
+    activateWorkerStorageAttachment(
+      { sqlite },
+      {
+        ...ticket,
+        sandboxBindingRef,
+        createOriginPhysicalEpoch: epoch,
+        targets: reserved.targets.map((target) => ({ ...target, initialized: true })),
+        now,
+      }
+    );
     settleAllocatedSandboxInTransaction(sqlite, {
       sandboxBindingRef,
       originPhysicalEpoch: epoch,
       outcome: 'ready',
       timestamp: now,
     });
+  });
+  expect(f.sandbox()).toMatchObject({ state: 'open' });
+  f.owner.setup((sqlite) => {
     beginSandboxStopInTransaction(sqlite, {
-      sandboxBindingRef,
+      sandboxRuntimeId: f.sandboxRuntimeId,
       stopRequestId: 'original-stop',
       timestamp: now,
     });
+  });
+  expect(f.sandbox()).toMatchObject({ state: 'closing' });
+  const attached = f.volume();
+  expect(attached).toMatchObject({
+    state: 'attached',
+    currentSandboxBindingRef: sandboxBindingRef,
+    targets: [{ initialized: true }],
   });
   const runtime = createConfiguredWorkerLifecycleRuntime({
     coreDb: f.core,
@@ -392,8 +415,14 @@ it('8-05: proved factory cleanup returns only after Sandbox Stopped and Volume R
     { sandboxBindingRef, sandboxCompatibilityKey: 'compatibility', writerCleanupProved: true },
     workspaceReadback
   );
-  expect(f.sandbox()).toMatchObject({ state: 'stopped' });
-  expect(f.volume()).toMatchObject({ state: 'idle', currentSandboxBindingRef: null });
+  await f.owner.reopen();
+  expect.soft(f.sandbox()).toMatchObject({ state: 'stopped' });
+  expect(f.volume()).toMatchObject({
+    state: 'idle',
+    storageRef: attached.storageRef,
+    attachmentGeneration: attached.attachmentGeneration,
+    currentSandboxBindingRef: null,
+  });
 });
 
 it('A9/D13: unreadable inspect preserves the writer; exact V3 loss cannot be released to Ready', async () => {
