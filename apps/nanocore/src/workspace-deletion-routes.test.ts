@@ -822,7 +822,8 @@ it.each([
         queueNanoHostHarnessOperation(
           coreDb,
           { ...queued, prepared: prepareNanoHostHarnessOperation(coreDb, queued, owner) },
-          owner
+          owner,
+          testNanoHostParticipantOwner
         );
         const command = dispatchNanoHostHarnessOperation(
           coreDb,

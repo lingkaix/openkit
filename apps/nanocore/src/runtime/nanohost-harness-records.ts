@@ -1531,8 +1531,10 @@ export function queueNanoHostHarnessOperation(
   coreDb: CoreDb,
   input: QueueNanoHostHarnessOperationInput,
   owner: NanoHostHarnessDb = coreDb,
-  participantOwner?: NanoHostParticipantOwner
+  participantOwner: NanoHostParticipantOwner
 ): number {
+  if (!participantOwner)
+    throw new Error('Harness P3 settlement requires the admitted SandboxParticipant owner.');
   const body = requireHarnessOperationBody(input.operation, input.body);
 
   try {
@@ -2091,7 +2093,7 @@ function selectNanoHostHarnessDispatch(
 export function dispatchNanoHostHarnessOperation(
   coreDb: CoreDb,
   input: DispatchNanoHostHarnessOperationInput,
-  admitted?: {
+  admitted: {
     readonly owner: NanoHostHarnessDb;
     readonly participantOwner: NanoHostParticipantOwner;
   }

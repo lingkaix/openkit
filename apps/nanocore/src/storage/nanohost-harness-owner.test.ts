@@ -417,7 +417,12 @@ function withQueuedHarness(
             body: {},
           };
           const prepared = prepareNanoHostHarnessOperation(core, request, owner);
-          queueNanoHostHarnessOperation(core, { ...request, prepared }, owner);
+          queueNanoHostHarnessOperation(
+            core,
+            { ...request, prepared },
+            owner,
+            testNanoHostParticipantOwner
+          );
         })
         .immediate();
       exercise(core, owner, reopenReadOnly);
@@ -514,7 +519,12 @@ it.each(['succeeded', 'unknown'] as const)(
               },
             };
             const prepared = prepareNanoHostHarnessOperation(core, request, owner);
-            queueNanoHostHarnessOperation(core, { ...request, prepared }, owner);
+            queueNanoHostHarnessOperation(
+              core,
+              { ...request, prepared },
+              owner,
+              testNanoHostParticipantOwner
+            );
             return dispatchNanoHostHarnessOperation(
               core,
               { sandboxIntegrationBindingRef, now: () => timestamp },
