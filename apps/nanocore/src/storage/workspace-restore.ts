@@ -528,7 +528,10 @@ export async function restoreArchivedWorkspace(
       return result;
     } catch (error) {
       const committed = readReceipt();
-      if (committed) return parseRestoreReceipt(committed);
+      if (committed) {
+        owned.currentAuthority();
+        return parseRestoreReceipt(committed);
+      }
       if (restoreCommitUnknown(error)) throw error;
       const latest = readWorkspaceLifecycle(coreDb.sqlite, workspaceId);
       const retained = readWorkspaceRestoreInventory(owner);
