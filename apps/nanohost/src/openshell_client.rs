@@ -2423,13 +2423,16 @@ pub(crate) mod tests {
     /// Runs the scripted Gateway with the original provider name and immutable lineage.
     pub(crate) async fn create_gateway_fixture_for(
         case: &'static str,
-        sandbox: &'static str,
-        identity: Option<(&'static str, &'static str)>,
+        sandbox: &str,
+        identity: Option<(&str, &str)>,
     ) -> (openshell_sdk::OpenShellClient, CreateGatewayFixture) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let observed = calls.clone();
+        let sandbox = sandbox.to_owned();
+        let identity =
+            identity.map(|(incarnation, epoch)| (incarnation.to_owned(), epoch.to_owned()));
         let peer = tokio::spawn(async move {
             let (socket, _) = listener.accept().await.unwrap();
             let mut connection = h2::server::handshake(socket).await.unwrap();
@@ -2446,7 +2449,13 @@ pub(crate) mod tests {
                         let method = request.uri().path().rsplit('/').next().unwrap().to_string();
                         let observed = observed.clone();
                         let deleted = deleted.clone();
+                        let sandbox = sandbox.clone();
+                        let identity = identity.clone();
                         handlers.spawn(async move {
+                            let sandbox = sandbox.as_str();
+                            let identity = identity
+                                .as_ref()
+                                .map(|(incarnation, epoch)| (incarnation.as_str(), epoch.as_str()));
                             let mut body = request.into_body();
                             let mut bytes = Vec::new();
                             while let Some(chunk) = body.data().await {
