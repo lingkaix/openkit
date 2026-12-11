@@ -1343,6 +1343,10 @@ pub struct EpochCoordinator {
     bridge: Option<OpenSandboxBridge>,
     route_projection: OuterRouteProjection,
     current_sandbox: Option<SandboxRef>,
+    /// Per-incarnation live Sandbox map for concurrent Sandboxes on one Host (r15, A2).
+    live_sandboxes: BTreeMap<String, SandboxRef>,
+    /// Monotonic per-Epoch Host readiness sequence reported to Core on each connect/reconnect (H2).
+    host_sequence: u64,
     docker_ingress: Option<crate::docker_ingress::DockerIngress>,
     source_projection: Option<crate::sandbox_stop::SourceProjection>,
     #[cfg(test)]
@@ -1372,6 +1376,10 @@ pub struct EpochCoordinator {
 #[derive(Default)]
 pub(crate) struct EpochIncarnationBindings {
     admitted: Option<SandboxIncarnation>,
+    /// Per-incarnation admitted slots for concurrent live Sandboxes (r15, A2).
+    admitted_slots: BTreeMap<String, SandboxIncarnation>,
+    /// Configured physical slot capacity (0 or 1 defaults to 1).
+    max_slots: usize,
     stopped: BTreeMap<String, SandboxIncarnation>,
 }
 
@@ -2131,6 +2139,8 @@ impl EpochCoordinator {
             bridge: None,
             route_projection: OuterRouteProjection::new(),
             current_sandbox: None,
+            live_sandboxes: BTreeMap::new(),
+            host_sequence: 0,
             docker_ingress: Some(docker_ingress),
             source_projection: Some(source_projection),
             #[cfg(test)]
@@ -2151,6 +2161,56 @@ impl EpochCoordinator {
             #[cfg(test)]
             fixture_storage_layout: None,
         })
+    }
+
+    /// Configures physical Sandbox slot capacity for multi-Sandbox hosting on this Epoch (r15, A2).
+    pub(crate) fn set_max_slots(&mut self, slots: usize) {
+        if let Some(bindings) = self.incarnation_bindings_mut() {
+            bindings.max_slots = slots.max(1);
+        }
+    }
+
+    /// Captures real Host readiness inventory and advances per-Epoch hostSequence (r15, H2).
+    pub(crate) fn capture_readiness_inventory(&mut self) -> (u64, Vec<String>, Vec<String>) {
+        self.host_sequence = self.host_sequence.saturating_add(1).max(1);
+        let mut live_sandboxes: Vec<String> = self
+            .live_sandboxes
+            .values()
+            .map(|sandbox| sandbox.name.clone())
+            .collect();
+        if live_sandboxes.is_empty()
+            && let Some(sandbox) = &self.current_sandbox
+        {
+            live_sandboxes.push(sandbox.name.clone());
+        }
+        live_sandboxes.sort();
+        live_sandboxes.dedup();
+        let mut live_mounts: Vec<String> = self
+            .incarnation_bindings()
+            .map(|bindings| {
+                let mut mounts: Vec<String> = bindings
+                    .admitted_slots
+                    .values()
+                    .map(|entry| entry.storage.storage_ref.clone())
+                    .collect();
+                if mounts.is_empty()
+                    && let Some(entry) = &bindings.admitted
+                {
+                    mounts.push(entry.storage.storage_ref.clone());
+                }
+                mounts
+            })
+            .unwrap_or_default();
+        live_mounts.sort();
+        live_mounts.dedup();
+        if let Some(inspection) = self.inspection_state() {
+            inspection.record_readiness_inventory(
+                self.host_sequence,
+                live_sandboxes.clone(),
+                live_mounts.clone(),
+            );
+        }
+        (self.host_sequence, live_sandboxes, live_mounts)
     }
 
     /// Returns only the ended startup context for one optional later-effect link.
@@ -2220,8 +2280,14 @@ impl EpochCoordinator {
         use crate::openshell_address::{AddressError, BoundAddress, IncarnationRow};
 
         let bindings = self.incarnation_bindings().ok_or(AddressError::Unknown)?;
-        if bindings.admitted.is_some()
-            || self.current_sandbox.is_some()
+        let capacity = bindings.max_slots.max(1);
+        let occupied = bindings
+            .admitted_slots
+            .len()
+            .max(usize::from(bindings.admitted.is_some()));
+        if occupied >= capacity
+            || (capacity == 1 && self.current_sandbox.is_some())
+            || bindings.admitted_slots.contains_key(id)
             || bindings.stopped.contains_key(id)
         {
             return Err(AddressError::Conflict);
@@ -2240,29 +2306,46 @@ impl EpochCoordinator {
         if address.name() != request.sandbox_id() {
             return Err(AddressError::Conflict);
         }
-        self.incarnation_bindings_mut()
-            .ok_or(AddressError::Unknown)?
-            .admitted = Some(SandboxIncarnation {
+        let incarnation = SandboxIncarnation {
             id: id.to_owned(),
             original_request: request.request_id().to_owned(),
             attempt: request.attempt_lineage().to_owned(),
             storage: storage.clone(),
             native_id: None,
             stop_deadline: None,
-        });
+        };
+        let bindings = self
+            .incarnation_bindings_mut()
+            .ok_or(AddressError::Unknown)?;
+        bindings.admitted_slots.insert(id.to_owned(), incarnation.clone());
+        bindings.admitted = Some(incarnation);
         Ok(())
     }
 
     /// Unwinds only the original admission after a definite no-Sandbox result.
     pub(crate) fn retire_unmaterialized_incarnation(&mut self, request: &LifecycleEffectRequest) {
-        if self.current_sandbox.is_none()
-            && let Some(bindings) = self.incarnation_bindings_mut()
-            && bindings.admitted.as_ref().is_some_and(|incarnation| {
-                incarnation.original_request == request.request_id()
-                    && incarnation.attempt == request.attempt_lineage()
-            })
-        {
-            bindings.admitted = None;
+        if let Some(bindings) = self.incarnation_bindings_mut() {
+            let matching_id = bindings
+                .admitted_slots
+                .iter()
+                .find(|(_, inc)| {
+                    inc.original_request == request.request_id()
+                        && inc.attempt == request.attempt_lineage()
+                })
+                .map(|(k, _)| k.clone());
+            if let Some(ref key) = matching_id
+                && !self.live_sandboxes.contains_key(key)
+            {
+                bindings.admitted_slots.remove(key);
+            }
+            if self.current_sandbox.is_none()
+                && bindings.admitted.as_ref().is_some_and(|incarnation| {
+                    incarnation.original_request == request.request_id()
+                        && incarnation.attempt == request.attempt_lineage()
+                })
+            {
+                bindings.admitted = bindings.admitted_slots.values().next().cloned();
+            }
         }
     }
 
@@ -2402,6 +2485,10 @@ impl EpochCoordinator {
             .and_then(|rows| carrier.verify_mounts(&rows))
             .is_err()
         });
+        if let Some(incarnation) = self.admitted_incarnation() {
+            self.live_sandboxes
+                .insert(incarnation.id.clone(), sandbox.clone());
+        }
         self.current_sandbox = Some(sandbox);
         if credential_mismatch {
             return Err("sandbox Create credential mounts unproved");
@@ -2417,15 +2504,16 @@ impl EpochCoordinator {
     ) -> Result<&SandboxRef, crate::openshell_address::AddressError> {
         use crate::openshell_address::{AddressError, BoundAddress};
 
-        let incarnation = self
-            .incarnation_bindings()
-            .ok_or(AddressError::Unknown)?
-            .admitted
-            .as_ref()
+        let bindings = self.incarnation_bindings().ok_or(AddressError::Unknown)?;
+        let incarnation = bindings
+            .admitted_slots
+            .get(id)
+            .or_else(|| bindings.admitted.as_ref().filter(|entry| entry.id == id))
             .ok_or(AddressError::Conflict)?;
         let sandbox = self
-            .current_sandbox
-            .as_ref()
+            .live_sandboxes
+            .get(id)
+            .or(self.current_sandbox.as_ref())
             .ok_or(AddressError::Conflict)?;
         if incarnation.id != id
             || incarnation.stop_deadline.is_some()
@@ -2473,10 +2561,11 @@ impl EpochCoordinator {
         if origin != self.physical_epoch {
             return None;
         }
-        self.incarnation_bindings()?
-            .admitted
-            .as_ref()
-            .filter(|entry| entry.id == id)
+        let bindings = self.incarnation_bindings()?;
+        bindings
+            .admitted_slots
+            .get(id)
+            .or_else(|| bindings.admitted.as_ref().filter(|entry| entry.id == id))
             .map(|entry| &entry.storage)
     }
 
@@ -2548,12 +2637,13 @@ impl EpochCoordinator {
                 Err(_) => pending(self),
             };
         }
-        let original = self
+        let bindings = self
             .incarnation_bindings_mut()
-            .ok_or(StopIncarnationError::Refused)?
-            .admitted
-            .as_mut()
-            .filter(|entry| entry.id == id)
+            .ok_or(StopIncarnationError::Refused)?;
+        let original = bindings
+            .admitted_slots
+            .get_mut(id)
+            .or_else(|| bindings.admitted.as_mut().filter(|entry| entry.id == id))
             .ok_or(StopIncarnationError::Refused)?;
         let deadline = *original
             .stop_deadline
@@ -2585,9 +2675,17 @@ impl EpochCoordinator {
         let bindings = self
             .incarnation_bindings_mut()
             .ok_or(StopIncarnationError::Refused)?;
-        bindings.admitted = None;
+        bindings.admitted_slots.remove(id);
+        if bindings.admitted.as_ref().is_some_and(|e| e.id == id) {
+            bindings.admitted = bindings.admitted_slots.values().next().cloned();
+        }
         bindings.stopped.insert(id.to_owned(), original);
-        self.current_sandbox = None;
+        self.live_sandboxes.remove(id);
+        if self.live_sandboxes.is_empty() {
+            self.current_sandbox = None;
+        } else {
+            self.current_sandbox = self.live_sandboxes.values().next().cloned();
+        }
         Ok(LifecycleEffectOutput {
             state: "deleted".to_owned(),
             resource_summary,
@@ -2855,6 +2953,8 @@ impl EpochCoordinator {
                 bridge: None,
                 route_projection: OuterRouteProjection::new(),
                 current_sandbox: None,
+                live_sandboxes: BTreeMap::new(),
+                host_sequence: 0,
                 docker_ingress: None,
                 source_projection: None,
                 fixture_incarnation_bindings: EpochIncarnationBindings::default(),

@@ -130,11 +130,19 @@ struct Current {
 }
 
 /// Read-only projection retained by the real coordinator and its fence monitor.
+#[derive(Clone, Debug, Default)]
+struct ReadinessInventory {
+    host_sequence: u64,
+    live_sandboxes: Vec<String>,
+    live_mounts: Vec<String>,
+}
+
 pub(crate) struct InspectionState {
     epoch: String,
     coordinator: ProcessStamp,
     gateway: ProcessStamp,
     current: Mutex<Current>,
+    readiness_inventory: Mutex<ReadinessInventory>,
 }
 
 impl InspectionState {
@@ -154,7 +162,36 @@ impl InspectionState {
                 version: 0,
                 binding: None,
             }),
+            readiness_inventory: Mutex::new(ReadinessInventory::default()),
         }))
+    }
+
+    /// Updates real Host-reported readiness inventory and monotonic per-Epoch sequence (r15, H2).
+    pub(crate) fn record_readiness_inventory(
+        &self,
+        host_sequence: u64,
+        live_sandboxes: Vec<String>,
+        live_mounts: Vec<String>,
+    ) {
+        if let Ok(mut guard) = self.readiness_inventory.lock() {
+            guard.host_sequence = host_sequence;
+            guard.live_sandboxes = live_sandboxes;
+            guard.live_mounts = live_mounts;
+        }
+    }
+
+    /// Reads the latest Host readiness inventory snapshot for session readiness emission (r15, H2).
+    pub(crate) fn readiness_inventory(&self) -> (u64, Vec<String>, Vec<String>) {
+        self.readiness_inventory
+            .lock()
+            .map(|guard| {
+                (
+                    guard.host_sequence.max(1),
+                    guard.live_sandboxes.clone(),
+                    guard.live_mounts.clone(),
+                )
+            })
+            .unwrap_or_else(|_| (1, Vec::new(), Vec::new()))
     }
 
     /// Publishes only the actual allocated connection after its complete ACK.

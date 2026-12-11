@@ -1581,14 +1581,24 @@ where
         )
         .with_reconnect_after(reconnect_after));
     }
-    let readiness_body = Bytes::from(format!(
-        concat!(
-            r#"{{"physicalEpoch":"{}","receiptStoreId":"{}","#,
-            r#""freshEmpty":true,"predecessorFenced":true,"ready":true,"deleteRepeat":true,"#,
-            r#""hostSequence":1,"liveSandboxes":[],"liveMounts":[]}}"#
-        ),
-        physical_epoch, receipt_store_id
-    ));
+    let (host_sequence, live_sandboxes, live_mounts) = inspection
+        .as_ref()
+        .map(|state| state.readiness_inventory())
+        .unwrap_or_else(|| (reconnect_after.map_or(1, |g| g + 1), Vec::new(), Vec::new()));
+    let readiness_body = Bytes::from(
+        serde_json::json!({
+            "physicalEpoch": physical_epoch,
+            "receiptStoreId": receipt_store_id,
+            "freshEmpty": live_sandboxes.is_empty() && live_mounts.is_empty(),
+            "predecessorFenced": true,
+            "ready": true,
+            "deleteRepeat": true,
+            "hostSequence": host_sequence,
+            "liveSandboxes": live_sandboxes,
+            "liveMounts": live_mounts,
+        })
+        .to_string(),
+    );
     let authorization_secret = match presentation {
         CredentialPresentationOutcome::Presented { secret, .. } if secret.starts_with("okt_") => {
             secret

@@ -1520,6 +1520,7 @@ async fn run_sessions(
             }
         };
         let readiness_fence = fence_started;
+        let _ = coordinator.capture_readiness_inventory();
         let physical_epoch = coordinator.physical_epoch().to_string();
         let receipt_store_id = receipt_store.instance_id().to_owned();
         let member_failure = coordinator.member_failure_signal();
