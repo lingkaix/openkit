@@ -4868,8 +4868,9 @@ mod tests {
                 < CONNECTION_RECEIVE_WINDOW_BYTES
         );
 
+        // Preserve the production runner's body even if it contains a test-only fixture branch.
         let source = include_str!("nanocore_session.rs")
-            .split_once("#[cfg(test)]")
+            .split_once("\n#[cfg(test)]\nmod tests {")
             .expect("NanoCore session production section")
             .0;
         assert!(

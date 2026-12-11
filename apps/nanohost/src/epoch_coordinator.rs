@@ -8490,14 +8490,17 @@ mod tests {
         let exact_monitor = exact_stop
             .find("monitor.discard_after_sandbox_deletion()")
             .expect("exact stop must discard its Harness monitor");
-        assert!(exact_stop.find("containers.kill_join(deadline)").unwrap() < exact_monitor);
+        let select = exact_stop[..exact_monitor]
+            .rfind("self.live_sandboxes.get_mut(&original.id)")
+            .expect("stop must select resources from the original incarnation");
+        let take = exact_stop
+            .find("resources.bootstrap.take()")
+            .expect("take only the selected incarnation's bootstrap monitor");
+        assert!(select < take && take < exact_monitor);
+        assert!(exact_stop.find("containers.kill_join(deadline)").unwrap() < take);
         assert!(exact_monitor < exact_stop.find(".detach_stopped_writer(").unwrap());
-        assert_eq!(
-            exact_stop
-                .matches("worker_bootstrap_monitor.take()")
-                .count(),
-            1
-        );
+        assert_eq!(exact_stop.matches("resources.bootstrap.take()").count(), 1);
+        assert!(!exact_stop.contains("self.worker_bootstrap_monitor"));
         let exact_settlement = source
             .split_once("fn stop_selected_incarnation(")
             .unwrap()
@@ -8505,12 +8508,11 @@ mod tests {
             .split_once("fn stop_original(")
             .unwrap()
             .0;
-        assert!(
-            exact_settlement.find("self.stop_original(").unwrap()
-                < exact_settlement
-                    .find("self.current_sandbox = None")
-                    .unwrap()
-        );
+        let stop = exact_settlement.find("self.stop_original(").unwrap();
+        let release = exact_settlement.find("bindings.admitted_slots.remove(id)").unwrap();
+        let remove = exact_settlement.find("self.live_sandboxes.remove(id)").unwrap();
+        assert!(stop < release && release < remove);
+        assert!(remove < exact_settlement.find("self.current_sandbox = None").unwrap());
 
         let legacy = source
             .split_once("fn settle_definite_sandbox_deletion(")
@@ -8821,9 +8823,18 @@ mod tests {
             .split_once("fn cleanup_failed_reference_import(")
             .unwrap()
             .0;
+        let name_lookup = source
+            .split_once("fn incarnation_id_for_name(")
+            .expect("shared admitted-incarnation name selector")
+            .1
+            .split_once("/// Reserves the original incarnation")
+            .unwrap()
+            .0;
+        assert!(name_lookup.contains("admitted_slots.values()"));
+        assert!(name_lookup.contains("sandbox_name(&entry.id).as_deref() == Ok(name)"));
+        assert!(exact_stop.contains("self.incarnation_id_for_name(&sandbox.name)"));
+        assert!(exact_stop.contains(".admitted_slots.get(id)"));
         assert!(exact_stop.contains("original.native_id.as_deref() == Some(sandbox.id.as_str())"));
-        assert!(exact_stop.contains("sandbox_name(&original.id)"));
-        assert!(exact_stop.contains("== Ok(sandbox.name.as_str())"));
         assert!(exact_stop.contains("self.stop_incarnation(&incarnation, &origin, &sandbox.name)"));
         assert!(exact_stop.contains("proof.state == \"deleted\""));
         assert!(import_cleanup.contains("REFERENCE_IMPORT_CLEANUP_PROVED_FAILURE"));
