@@ -17,7 +17,6 @@ import {
   WorkOwnerSchema,
   writeRetainedV1,
 } from '@openkit/protocol';
-import { sha256Hex } from '@openkit/protocol/digest';
 import type { StorageContent } from '@openkit/storage';
 import type Database from 'better-sqlite3';
 import { z } from 'zod';
@@ -88,6 +87,7 @@ import { StoredTurnV1Schema } from './retained-work-metadata-v1.js';
 import { assertServerTurnEventLineage } from './server-turn-event-lineage.js';
 import { serverWorkUnavailable } from './server-work-command.js';
 import { threadSegmentUsage } from './thread-segmentation.js';
+import type { WorkLifecycleOwner, WorkTurnLifecycleEdgeId } from './work-lifecycle-native.js';
 import {
   assertImmutableItemAttribution,
   assertTurnEventPayloadLineage,
@@ -323,53 +323,6 @@ function checkReplacement(
     throw new ControlProductPreconditionError();
 }
 
-import type { WorkTurnLifecycleEdgeId } from './work-lifecycle-native.js';
-
-/** Worker-injected History Turn/Item lifecycle owner callbacks (keeps P05 native writers Worker-only). */
-export interface WorkLifecycleOwner {
-  readonly admitTurn: (
-    sqlite: Database.Database,
-    input: {
-      readonly threadId: string;
-      readonly turnId: string;
-      readonly expectedThreadRevision: number;
-      readonly expectedTurnRevision: number;
-      readonly harnessKind: string;
-      readonly sessionRef: string | null;
-      readonly agentSessionId?: string | null;
-      readonly recordOverride?: Record<string, unknown>;
-      readonly skipThreadRevisionBump?: boolean;
-      readonly liveAuthority: boolean;
-      readonly timestamp: string;
-    }
-  ) => unknown;
-  readonly transitionTurn: (
-    sqlite: Database.Database,
-    input: {
-      readonly threadId: string;
-      readonly turnId: string;
-      readonly edgeId: WorkTurnLifecycleEdgeId;
-      readonly expectedTurnRevision: number;
-      readonly liveAuthority: boolean;
-      readonly publicStatus?: 'cancelled' | 'interrupted';
-      readonly agentSessionId?: string | null;
-      readonly recordOverride?: Record<string, unknown>;
-      readonly timestamp: string;
-    }
-  ) => unknown;
-  readonly settleItem: (
-    sqlite: Database.Database,
-    input: {
-      readonly turnId: string;
-      readonly itemId: string;
-      readonly callId?: string;
-      readonly outcome: 'completed' | 'failed';
-      readonly contentDigest: string;
-      readonly timestamp: string;
-    }
-  ) => unknown;
-}
-
 /** Applies metadata in foreign-key order inside the worker's existing savepoint, without committing or publishing. */
 export function applyControlProducts(
   sqlite: Database.Database,
@@ -551,6 +504,7 @@ function applyProducts(
   const terminalWasSealed =
     terminalBefore !== undefined &&
     !['pending', 'running'].includes(String(terminalBefore.record.status));
+  let finalizeTurn: (() => void) | undefined;
   const seen = new Set<string>();
   for (const kind of ['workspace', 'thread', 'agent-session', 'turn'] as const) {
     for (const input of mutations.filter((value) => value.kind === kind)) {
@@ -684,14 +638,20 @@ function applyProducts(
           })
         : undefined;
       // Preserve the same descriptive extensions as the retired file owner, inside the deciding native transaction.
+      const stored = retained
+        ? (JSON.parse(retained.record_json) as Record<string, unknown>)
+        : undefined;
       const replacement = preserveDescriptiveRecord(
-        retained ? JSON.parse(retained.record_json) : undefined,
+        stored,
         previous?.record,
         input.record
       ) as Record<string, unknown>;
       if (kind === 'turn' && previous?.record.requiredFeatures !== undefined)
         replacement.requiredFeatures = previous.record.requiredFeatures;
       if (kind === 'thread') {
+        // Only the History binding owner writes Thread.threadBinding.
+        if (stored?.threadBinding === undefined) delete replacement.threadBinding;
+        else replacement.threadBinding = stored.threadBinding;
         if (previous?.record.login !== undefined) replacement.login = previous.record.login;
         replacement.requiredFeatures = [
           ...THREAD_REQUIRED_FEATURES,
@@ -753,88 +713,65 @@ function applyProducts(
         }
       }
       if (kind === 'turn') {
-        columns.thread_id = record.threadId as string;
-        columns.agent_session_id = (record.agentSessionId as string | null) ?? null;
-        columns.status = record.status as string;
-        if (previous && previous.record.status !== record.status) {
-          const toFrozenTurn = (status: unknown, rec: Record<string, unknown>): string => {
-            if (status === 'running') {
-              if (rec.lifecycleState === 'Waiting') return 'Waiting';
-              if (rec.lifecycleState === 'Cancelling') return 'Cancelling';
-              return 'Running';
-            }
-            if (status === 'pending') return 'Queued';
-            if (status === 'completed') return 'Completed';
-            if (status === 'failed') return 'Failed';
-            if (status === 'cancelled' || status === 'interrupted') return 'Cancelled';
-            return String(status);
-          };
-          const prevTurn = toFrozenTurn(previous.record.status, previous.record);
-          const nextTurn = toFrozenTurn(record.status, record);
-          if (prevTurn !== nextTurn) {
-            const frozenEdge = LIFECYCLE_EDGE_CONTRACTS.find(
-              (edge) => edge.object === 'Turn' && edge.from === prevTurn && edge.to === nextTurn
-            );
-            if (!frozenEdge) throw new ControlProductPreconditionError();
-            const turnTimestamp = String(
-              record.completedAt ?? record.startedAt ?? new Date().toISOString()
-            );
-            if (workOwner) {
-              if (frozenEdge.id === 'T1') {
-                const thread = readProduct(sqlite, owner, 'thread', record.threadId as string);
-                if (thread) {
-                  const binding = (thread.record.threadBinding ?? null) as {
-                    readonly harnessKind?: string;
-                    readonly sessionRef?: string | null;
-                  } | null;
-                  workOwner.admitTurn(sqlite, {
-                    threadId: record.threadId as string,
-                    turnId: id,
-                    expectedThreadRevision: thread.revision,
-                    expectedTurnRevision: input.expectedRevision,
-                    harnessKind: binding?.harnessKind ?? 'default',
-                    sessionRef: binding?.sessionRef ?? null,
-                    agentSessionId: (record.agentSessionId as string | null) ?? null,
-                    recordOverride: replacement,
-                    skipThreadRevisionBump: binding === null,
-                    liveAuthority: true,
-                    timestamp: turnTimestamp,
-                  });
-                  continue;
-                }
-              } else {
-                workOwner.transitionTurn(sqlite, {
-                  threadId: record.threadId as string,
-                  turnId: id,
-                  edgeId: frozenEdge.id as WorkTurnLifecycleEdgeId,
-                  expectedTurnRevision: input.expectedRevision,
-                  liveAuthority: true,
-                  ...(record.status === 'interrupted'
-                    ? { publicStatus: 'interrupted' as const }
-                    : {}),
-                  agentSessionId: (record.agentSessionId as string | null) ?? null,
-                  recordOverride: replacement,
-                  timestamp: turnTimestamp,
-                });
-                continue;
-              }
-            }
-            verifyLifecycleGate({
-              ownerModule: 'History',
-              object: 'Turn',
-              edgeId: frozenEdge.id,
-              originalKey: id,
-              currentState: frozenEdge.from,
-              nextState: frozenEdge.to,
-              versionEvidence: {
-                kind: 'revision',
-                expected: input.expectedRevision,
-                actual: previous.revision,
-              },
+        const threadId = record.threadId as string;
+        const status = record.status as string;
+        const agentSessionId = (record.agentSessionId as string | null) ?? null;
+        columns.thread_id = threadId;
+        columns.agent_session_id = agentSessionId;
+        if (!previous) {
+          columns.status = status;
+          if (input.requestedTurnState !== undefined) throw new ControlProductPreconditionError();
+          delete replacement.lifecycleState;
+        } else if (input.requestedTurnState !== undefined || status !== previous.record.status) {
+          if (!workOwner || (!input.requestedTurnState && id !== terminalTurnId))
+            throw new ControlProductPreconditionError();
+          const from = workOwner.readTurnFrozenState(String(previous.record.status), stored!);
+          const to = input.requestedTurnState ?? workOwner.readTurnFrozenState(status, {});
+          const publicStatus = status === 'interrupted' ? 'interrupted' : undefined;
+          if (workOwner.toTurnDbStatus(to, publicStatus) !== status)
+            throw new ControlProductPreconditionError();
+          if (from !== to) {
+            const edge = workOwner.selectWorkTurnEdge(from, to);
+            if (!edge) throw new ControlProductPreconditionError();
+            const transition = {
+              threadId,
+              turnId: id,
+              expectedTurnRevision: input.expectedRevision,
+              agentSessionId,
+              recordOverride: replacement,
               liveAuthority: true,
-            });
+              timestamp: String(record.completedAt ?? record.startedAt ?? new Date().toISOString()),
+            };
+            if (edge.id === 'T1') {
+              const thread = readProduct(sqlite, owner, 'thread', threadId);
+              if (!thread) throw new ControlProductPreconditionError();
+              const binding = (thread.record.threadBinding ?? null) as {
+                readonly harnessKind?: string;
+                readonly sessionRef?: string | null;
+              } | null;
+              workOwner.admitTurn(sqlite, {
+                ...transition,
+                expectedThreadRevision: thread.revision,
+                harnessKind: binding?.harnessKind ?? 'default',
+                sessionRef: binding?.sessionRef ?? null,
+                skipThreadRevisionBump: binding === null,
+              });
+            } else {
+              const applyEdge = () =>
+                workOwner.transitionTurn(sqlite, {
+                  ...transition,
+                  edgeId: edge.id as WorkTurnLifecycleEdgeId,
+                  ...(publicStatus ? { publicStatus } : {}),
+                });
+              if (id === terminalTurnId) finalizeTurn = applyEdge;
+              else applyEdge();
+            }
+            continue;
           }
         }
+        if (stored?.lifecycleState === undefined) delete replacement.lifecycleState;
+        else replacement.lifecycleState = stored.lifecycleState;
+        columns.record_json = JSON.stringify(replacement);
       }
       if (previous) {
         const names = Object.keys(columns).filter((name) => name !== 'id');
@@ -862,40 +799,6 @@ function applyProducts(
         sqlite.prepare(insert).run(...Object.values(columns));
       }
     }
-  }
-  // Validate the completed graph after all metadata replacements, not a stale pre-queue main read.
-  for (const input of mutations) {
-    const record = decode(input.kind, input.record, owner);
-    if (input.kind === 'turn') {
-      const thread = readProduct(sqlite, owner, 'thread', record.threadId as string);
-      if (
-        !thread ||
-        (input.expectedRevision === 0 &&
-          (record.id !== terminalTurnId || !terminalWasSealed) &&
-          thread.record.status !== 'active')
-      )
-        throw new ControlProductPreconditionError();
-      if (record.agentSessionId != null) {
-        const session = readProduct(
-          sqlite,
-          owner,
-          'agent-session',
-          record.agentSessionId as string
-        );
-        if (!turnHeadSessionAdmits(session?.record, record, record.id === terminalTurnId))
-          throw new ControlProductPreconditionError();
-      }
-    }
-    if (
-      input.kind === 'agent-session' &&
-      (record.status === 'closed' || record.status === 'failed') &&
-      sqlite
-        .prepare(
-          "SELECT 1 FROM control_turns WHERE agent_session_id=? AND status IN ('pending','running')"
-        )
-        .get(record.id)
-    )
-      throw new ControlProductPreconditionError();
   }
   for (const entry of entries) {
     const input = entry.input;
@@ -936,6 +839,42 @@ function applyProducts(
       throw new ControlProductPreconditionError();
     appendProductEntry(sqlite, entry, workOwner);
   }
+  // I1/I2 must settle before the terminal Turn edge in the same deciding transaction.
+  finalizeTurn?.();
+  // Validate the completed graph after all metadata replacements, not a stale pre-queue main read.
+  for (const input of mutations) {
+    const record = decode(input.kind, input.record, owner);
+    if (input.kind === 'turn') {
+      const thread = readProduct(sqlite, owner, 'thread', record.threadId as string);
+      if (
+        !thread ||
+        (input.expectedRevision === 0 &&
+          (record.id !== terminalTurnId || !terminalWasSealed) &&
+          thread.record.status !== 'active')
+      )
+        throw new ControlProductPreconditionError();
+      if (record.agentSessionId != null) {
+        const session = readProduct(
+          sqlite,
+          owner,
+          'agent-session',
+          record.agentSessionId as string
+        );
+        if (!turnHeadSessionAdmits(session?.record, record, record.id === terminalTurnId))
+          throw new ControlProductPreconditionError();
+      }
+    }
+    if (
+      input.kind === 'agent-session' &&
+      (record.status === 'closed' || record.status === 'failed') &&
+      sqlite
+        .prepare(
+          "SELECT 1 FROM control_turns WHERE agent_session_id=? AND status IN ('pending','running')"
+        )
+        .get(record.id)
+    )
+      throw new ControlProductPreconditionError();
+  }
   // Cross-kind input order is not authority: all referenced Items must exist in the completed local tuple.
   for (const entry of entries) {
     const ids = entry.referencedItemIds ?? [];
@@ -967,49 +906,56 @@ export function appendProductEntry(
     .get(input.kind, input.turnId) as { sequence: number | null };
   const previous = sqlite
     .prepare(
-      'SELECT revision,identity_json FROM control_product_entries WHERE kind=? AND id=? ORDER BY revision DESC LIMIT 1'
+      'SELECT revision,identity_json,read_metadata_json FROM control_product_entries WHERE kind=? AND id=? ORDER BY revision DESC LIMIT 1'
     )
-    .get(input.kind, entry.id) as { revision: number; identity_json: string } | undefined;
+    .get(input.kind, entry.id) as
+    | { revision: number; identity_json: string; read_metadata_json: string | null }
+    | undefined;
   if (
     input.sequence !== (last.sequence ?? 0) + 1 ||
     input.expectedRevision !== (previous?.revision ?? 0) ||
     (previous && previous.identity_json !== entry.identityJson)
   )
     throw new ControlProductPreconditionError();
-  sqlite
-    .prepare(
-      'INSERT INTO control_product_entries (kind,turn_id,sequence,id,revision,schema_version,content_json,identity_json,read_metadata_json) VALUES (?,?,?,?,?,1,?,?,?)'
-    )
-    .run(
-      input.kind,
-      input.turnId,
-      input.sequence,
-      entry.id,
-      input.expectedRevision + 1,
-      JSON.stringify(input.content),
-      entry.identityJson,
-      entry.readMetadataJson
-    );
-  if (input.kind === 'item' && workOwner && previous) {
-    const content = input.content as {
-      readonly status?: unknown;
-      readonly callId?: unknown;
-    };
-    if (
-      content.status === 'completed' ||
-      content.status === 'failed' ||
-      content.status === 'incomplete'
-    ) {
-      workOwner.settleItem(sqlite, {
-        turnId: input.turnId,
-        itemId: entry.id,
-        ...(typeof content.callId === 'string' ? { callId: content.callId } : {}),
-        outcome: content.status === 'completed' ? 'completed' : 'failed',
-        contentDigest: `sha256:${sha256Hex(JSON.stringify(input.content))}`,
-        timestamp: new Date().toISOString(),
-      });
+  const append = () =>
+    sqlite
+      .prepare(
+        'INSERT INTO control_product_entries (kind,turn_id,sequence,id,revision,schema_version,content_json,identity_json,read_metadata_json) VALUES (?,?,?,?,?,1,?,?,?)'
+      )
+      .run(
+        input.kind,
+        input.turnId,
+        input.sequence,
+        entry.id,
+        input.expectedRevision + 1,
+        JSON.stringify(input.content),
+        entry.identityJson,
+        entry.readMetadataJson
+      );
+  if (input.kind === 'item' && previous) {
+    const before: unknown = JSON.parse(previous.read_metadata_json ?? '{}').status;
+    const after: unknown = JSON.parse(entry.readMetadataJson).status;
+    if (before !== after && (after === 'completed' || after === 'failed')) {
+      if (!workOwner) throw new ControlProductPreconditionError();
+      if (workOwner.isOpenWorkItemStatus(before)) {
+        const item = StoredItemV1Schema.parse(readPreparedControlEntry(entry));
+        if (item.status !== after) throw new ControlProductPreconditionError();
+        workOwner.settleItem(
+          sqlite,
+          {
+            turnId: input.turnId,
+            itemId: item.id,
+            outcome: item.status,
+            contentDigest: input.content.reference.contentDigest,
+            timestamp: item.completedAt ?? item.createdAt,
+          },
+          append
+        );
+        return;
+      }
     }
   }
+  append();
 }
 
 /** Verifies and synchronizes actual immutable bytes BEFORE SQL; no boolean durability claim is accepted. */
@@ -2267,7 +2213,8 @@ function publicationItemPayload(entry: PreparedControlEntry): Record<string, unk
 export function applyControlPublication(
   db: CoreDb | WorkspaceDb,
   value: ControlPublicationInput,
-  prepared: PreparedControlPublication
+  prepared: PreparedControlPublication,
+  workOwner?: WorkLifecycleOwner
 ): void {
   assertControlProductWriter(db.sqlite);
   const input = ControlPublicationInputSchema.parse(value);
@@ -2443,8 +2390,8 @@ export function applyControlPublication(
     writes.push(entry);
   }
   if (input.category !== 'display-projection-refresh')
-    applyProducts(db.sqlite, proof.owner, [], writes, input.turnId);
-  else for (const entry of writes) appendProductEntry(db.sqlite, entry);
+    applyProducts(db.sqlite, proof.owner, [], writes, input.turnId, workOwner);
+  else for (const entry of writes) appendProductEntry(db.sqlite, entry, workOwner);
   // Session notifications publish the actual same-Thread native projection and cannot move it through a trigger.
   for (const [id, session] of sessionProjections)
     if (!isDeepStrictEqual(readProduct(db.sqlite, proof.owner, 'agent-session', id), session))
@@ -2866,7 +2813,8 @@ export async function prepareServerTerminalProducts(
 export function applyServerTerminalProducts(
   sqlite: Database.Database,
   mutation: ControlProductMutation,
-  preparation: ServerTerminalPreparation
+  preparation: ServerTerminalPreparation,
+  workOwner?: WorkLifecycleOwner
 ): void {
   assertControlProductWriter(sqlite);
   const owner = { kind: 'server' } as const;
@@ -2883,7 +2831,7 @@ export function applyServerTerminalProducts(
       throw new ControlProductPreconditionError();
   }
   assertTerminalEntryDependencies(sqlite, String(turn.id), preparation.dependencies);
-  applyProducts(sqlite, owner, [mutation], preparation.entries, String(turn.id));
+  applyProducts(sqlite, owner, [mutation], preparation.entries, String(turn.id), workOwner);
   assertTerminalItemCoverage(sqlite, String(turn.id), preparation.entries);
 }
 
@@ -3321,7 +3269,8 @@ export function applyControlTerminal(
   db: CoreDb | WorkspaceDb,
   value: ControlTerminalTransition,
   prepared: PreparedControlTerminal,
-  requireItemOrder = false
+  requireItemOrder = false,
+  workOwner?: WorkLifecycleOwner
 ): ControlTerminalResult {
   assertControlProductWriter(db.sqlite);
   const input = ControlTerminalTransitionSchema.parse(value);
@@ -3411,7 +3360,8 @@ export function applyControlTerminal(
       ? [input.turn]
       : [...input.products.filter((product) => !archives.includes(product)), input.turn],
     preparation.entries,
-    String(turn.id)
+    String(turn.id),
+    workOwner
   );
   assertTerminalItemCoverage(db.sqlite, String(turn.id), preparation.entries, requireItemOrder);
   if (!terminalOwners) throw new ControlProductPreconditionError();

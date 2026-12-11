@@ -105,7 +105,8 @@ export async function prepareServerTurnProgress(
 /** Applies progress for the original admitted Turn under the same owner and generation. */
 export function applyServerTurnProgress(
   sqlite: Database.Database,
-  prepared: PreparedServerTurnProgress
+  prepared: PreparedServerTurnProgress,
+  workOwner?: import('./work-lifecycle-native.js').WorkLifecycleOwner
 ): void {
   assertControlProductWriter(sqlite);
   const { admission, draft } = prepared;
@@ -124,7 +125,7 @@ export function applyServerTurnProgress(
     })
   )
     throw new ControlProductPreconditionError();
-  applyControlProducts(sqlite, owner, draft.products, prepared.entries);
+  applyControlProducts(sqlite, owner, draft.products, prepared.entries, workOwner);
 }
 
 /** Prepares the existing two-stage evidence chain on Server work, outside its SQL transaction. */
@@ -206,7 +207,8 @@ function applyTerminalDraft(
   sqlite: Database.Database,
   intent: ServerTurnSettlement,
   payload: string,
-  prepared: PreparedServerTurnSettlement | undefined
+  prepared: PreparedServerTurnSettlement | undefined,
+  workOwner?: import('./work-lifecycle-native.js').WorkLifecycleOwner
 ) {
   if (
     !prepared ||
@@ -242,7 +244,7 @@ function applyTerminalDraft(
     )
       throw new ControlProductPreconditionError();
   }
-  applyServerTerminalProducts(sqlite, draft.turn, prepared.products);
+  applyServerTerminalProducts(sqlite, draft.turn, prepared.products, workOwner);
   applyControlTurnReap(sqlite, owner, {
     threadId,
     turnId,
@@ -256,14 +258,15 @@ export function stageServerTurnSettlement(
   sqlite: Database.Database,
   intent: ServerTurnSettlement,
   payload: string,
-  prepared: PreparedServerTurnSettlement
+  prepared: PreparedServerTurnSettlement,
+  workOwner?: import('./work-lifecycle-native.js').WorkLifecycleOwner
 ): ServerTurnSettlement {
   assertControlProductWriter(sqlite);
   if (!readStagedServerWork(sqlite, intent.requestId)) {
     const rollback = new Error('Discard Server terminal preflight writes.');
     try {
       sqlite.transaction(() => {
-        applyTerminalDraft(sqlite, intent, payload, prepared);
+        applyTerminalDraft(sqlite, intent, payload, prepared, workOwner);
         throw rollback;
       })();
     } catch (error) {
@@ -277,10 +280,11 @@ export function stageServerTurnSettlement(
 export function settleServerTurnSettlement(
   sqlite: Database.Database,
   receipt: ServerWorkReceipt<ServerTurnSettlement>,
-  prepared?: PreparedServerTurnSettlement
+  prepared?: PreparedServerTurnSettlement,
+  workOwner?: import('./work-lifecycle-native.js').WorkLifecycleOwner
 ): void {
   if (receipt.intent.verb !== 'settle-turn') throw new ControlProductPreconditionError();
   settleServerWorkIntent(sqlite, receipt, (_original, payload) => {
-    applyTerminalDraft(sqlite, receipt.intent, payload, prepared);
+    applyTerminalDraft(sqlite, receipt.intent, payload, prepared, workOwner);
   });
 }

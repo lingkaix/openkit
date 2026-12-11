@@ -94,7 +94,7 @@ function nativeBody(
             db.sqlite.prepare("UPDATE control_product_entries SET content_json=json_set(content_json,'$.byteLength',json_extract(content_json,'$.byteLength')+1) WHERE kind='event' AND turn_id=?").run(input.turn.record.id);
           const result = mode === 'generic-products'
             ? p.applyControlProducts(db.sqlite, input.owner, [input.turn], [])
-            : p.applyControlTerminal(db, input, prepared);
+            : p.applyControlTerminal(db, input, prepared, false, p.createWorkLifecycleOwner());
           db.sqlite.exec('RELEASE terminal_body');
           if (mode === 'rollback') throw new Error('outer rollback');
           return result;
@@ -595,6 +595,50 @@ async function emptyEvidenceTerminal(status: 'failed' | 'cancelled' | 'interrupt
 }
 
 describe('complete native terminal owner', () => {
+  it('routes ordinary Workspace admission and completion through the History owner', async () => {
+    const f = fixture();
+    const client = getControlStoreWorkerClient();
+    cleanups.push(shutdownControlStoreWorkerClient);
+    const path = workspaceDbPath(f.root, f.owner.workspaceId);
+    const database = `workspace:${path}`;
+    await client.open({
+      database,
+      path,
+      dataRoot: f.root,
+      create: false,
+      initialize: 'workspace',
+      productOwner: f.owner,
+      contentMount: f.mount,
+    });
+    const pending = { ...f.turn, status: 'pending', completedAt: null, durationMs: null };
+    await client.products(database, {
+      products: [{ kind: 'turn', expectedRevision: 0, record: pending }],
+      entries: [],
+    });
+    await client.products(database, {
+      products: [
+        {
+          kind: 'turn',
+          expectedRevision: 1,
+          record: { ...pending, status: 'running' },
+          requestedTurnState: 'Running',
+        },
+      ],
+      entries: [],
+    });
+    await client.terminal(database, { ...f.input, turn: { ...f.input.turn, expectedRevision: 2 } });
+    expect(
+      f.db.sqlite
+        .prepare(
+          'SELECT edge_id, committed_state FROM lifecycle_original_commits WHERE request_id=? ORDER BY edge_id'
+        )
+        .all(f.turnId)
+    ).toEqual([
+      { edge_id: 'T1', committed_state: 'Running' },
+      { edge_id: 'T9', committed_state: 'Completed' },
+    ]);
+  });
+
   it(`keeps the complete Workspace terminal rollback/receipt tuple and ordered close across asynchronous native preparation`, async () => {
     const f = fixture();
     const client = getControlStoreWorkerClient();

@@ -251,6 +251,7 @@ import {
 } from './control-store-pending.js';
 import {
   applyControlPendingPlan,
+  createWorkLifecycleOwner,
   type PreparedControlPendingPlan,
   prepareControlPendingPlan,
 } from './control-store-pending-plan-worker.js';
@@ -721,6 +722,7 @@ interface OwnedDatabase {
   poisoned: boolean;
 }
 
+const workLifecycleOwner = createWorkLifecycleOwner();
 const databases = new Map<string, OwnedDatabase>();
 const paths = new Set<string>();
 const identities = new Set<string>();
@@ -3548,13 +3550,19 @@ function applyEntryAppend(
     applyControlMcpItemSettlement(owner.scopeDb, request.preparedItem!.item, request.mcpCall);
   }
   if (request.preparedPublication)
-    applyControlPublication(owner.scopeDb, request.itemPublication!, request.preparedPublication);
+    applyControlPublication(
+      owner.scopeDb,
+      request.itemPublication!,
+      request.preparedPublication,
+      workLifecycleOwner
+    );
   else if (!plan.replay)
     applyControlProducts(
       sqlite,
       owner.productOwner,
       [{ kind: 'turn', expectedRevision: plan.head.revision, record: plan.head.record }],
-      request.preparedEntries ?? []
+      request.preparedEntries ?? [],
+      workLifecycleOwner
     );
   return {
     version: CONTROL_WORKER_VERSION,
@@ -3643,7 +3651,8 @@ const transactionHandlers: {
         sqlite,
         owner.productOwner,
         request.transition,
-        request.preparedEntries ?? []
+        request.preparedEntries ?? [],
+        workLifecycleOwner
       );
     }
     if (result && 'replayed' in result && !result.replayed && owner.scopeDb?.scope === 'workspace')
@@ -3676,7 +3685,8 @@ const transactionHandlers: {
       sqlite,
       owner.productOwner,
       request.transition.products,
-      request.preparedEntries ?? []
+      request.preparedEntries ?? [],
+      workLifecycleOwner
     );
     if (owner.scopeDb?.scope === 'workspace')
       for (const threadId of archivedThreads(request)) {
@@ -3708,7 +3718,12 @@ const transactionHandlers: {
   },
   publication(owner, _sqlite, request) {
     if (!owner.scopeDb || !request.preparedPublication) throw new ControlProductPreconditionError();
-    applyControlPublication(owner.scopeDb, request.input, request.preparedPublication);
+    applyControlPublication(
+      owner.scopeDb,
+      request.input,
+      request.preparedPublication,
+      workLifecycleOwner
+    );
     return {
       version: CONTROL_WORKER_VERSION,
       id: request.id,
@@ -3741,7 +3756,8 @@ const transactionHandlers: {
             owner.scopeDb,
             request.input,
             request.preparedPending ?? { entries: [], dependencies: [] },
-            request.preparedTerminal
+            request.preparedTerminal,
+            workLifecycleOwner
           );
     return {
       version: CONTROL_WORKER_VERSION,
@@ -3796,7 +3812,13 @@ const transactionHandlers: {
   terminal(owner, _sqlite, request) {
     if (!owner.scopeDb || !owner.productOwner || !request.preparedTerminal)
       throw new ControlProductPreconditionError();
-    const result = applyControlTerminal(owner.scopeDb, request.input, request.preparedTerminal);
+    const result = applyControlTerminal(
+      owner.scopeDb,
+      request.input,
+      request.preparedTerminal,
+      false,
+      workLifecycleOwner
+    );
     return {
       version: CONTROL_WORKER_VERSION,
       id: request.id,
@@ -4608,7 +4630,11 @@ const transactionHandlers: {
   'recovery-history'(owner, _sqlite, request) {
     if (owner.scopeDb?.scope !== 'workspace' || !request.preparedRecoveryHistory)
       throw new ControlProductPreconditionError();
-    const done = applyControlRecoveryHistory(owner.scopeDb, request.preparedRecoveryHistory);
+    const done = applyControlRecoveryHistory(
+      owner.scopeDb,
+      request.preparedRecoveryHistory,
+      workLifecycleOwner
+    );
     return {
       version: CONTROL_WORKER_VERSION,
       id: request.id,

@@ -369,7 +369,8 @@ export function applyControlPendingTransition(
   db: WorkspaceDb,
   value: ControlPendingTransition,
   prepared: PreparedControlPendingCommand,
-  terminal?: PreparedControlTerminal
+  terminal?: PreparedControlTerminal,
+  workOwner?: import('./work-lifecycle-native.js').WorkLifecycleOwner
 ): ControlPendingCommandResult {
   const transition = ControlPendingTransitionSchema.parse(value);
   if (transition.input.workspaceId !== db.workspaceId || !db.sqlite.inTransaction)
@@ -412,7 +413,7 @@ export function applyControlPendingTransition(
       if (archive) assertArchiveMutation(db, archive, input.now);
       if (transition.admission) assertArchiveAdmission(input, transition.admission);
     }
-    applyControlTerminal(db, transition.terminal, terminal);
+    applyControlTerminal(db, transition.terminal, terminal, false, workOwner);
     result = {
       requestIds: transition.input.expected?.map((source) => source.requestId) ?? [],
       applied: null,
@@ -423,7 +424,8 @@ export function applyControlPendingTransition(
       db.sqlite,
       { kind: 'workspace', workspaceId: db.workspaceId },
       transition.products,
-      prepared.entries
+      prepared.entries,
+      workOwner
     );
     result = applyControlPendingCommand(db, transition.input, prepared);
   }

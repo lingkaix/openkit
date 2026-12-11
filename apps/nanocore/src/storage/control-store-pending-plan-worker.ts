@@ -76,6 +76,8 @@ import {
   readPreparedControlEntry,
 } from './control-store-products.js';
 import { createWorkLifecycleOwner } from './work-lifecycle-native.js';
+
+export { createWorkLifecycleOwner };
 import type { WorkspaceDb } from './db.js';
 import { pendingPlanStagePath, prepareRetainedProductJson } from './immutable-content.js';
 import { prepareWorkspaceQueueInputBatch } from './workspace-queue-inputs.js';
@@ -1068,7 +1070,8 @@ function decideControlPendingPlan(
         db,
         group.input,
         withWorkerInputs(db, [group.input.input], pending),
-        group.terminal
+        group.terminal,
+        createWorkLifecycleOwner()
       );
       requestIds.push(...result.requestIds);
     } else if (group.kind === 'products') {
@@ -1096,7 +1099,7 @@ function decideControlPendingPlan(
         group.input.pending![0]!,
         true
       );
-      applyControlTerminal(db, group.input, group.terminal, true);
+      applyControlTerminal(db, group.input, group.terminal, true, createWorkLifecycleOwner());
     } else {
       assertPendingBootItem(
         db,
@@ -1106,7 +1109,12 @@ function decideControlPendingPlan(
       if (readProduct(db.sqlite, owner, 'turn', group.turnId)?.revision !== group.headRevision)
         throw new ControlProductPreconditionError();
       if (group.publication)
-        applyControlPublication(db, group.publication.input, group.publication.prepared);
+        applyControlPublication(
+          db,
+          group.publication.input,
+          group.publication.prepared,
+          createWorkLifecycleOwner()
+        );
       else if (group.entries)
         applyControlProducts(
           db.sqlite,

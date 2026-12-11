@@ -354,7 +354,8 @@ export function applyControlAdmission(
   sqlite: Database.Database,
   owner: ControlProductOwner,
   value: ControlAdmission,
-  entries: readonly PreparedControlEntry[]
+  entries: readonly PreparedControlEntry[],
+  workOwner?: Parameters<typeof applyControlProducts>[4]
 ): ControlAdmissionResult;
 export function applyControlAdmission(
   db: CoreDb,
@@ -378,7 +379,8 @@ export function applyControlAdmission(
     | ControlCommandReceiptAdmission
     | { readonly goalTaskCitation: GoalTaskCitation; readonly threadId: string },
   value?: ControlAdmission | Pick<FsStore, 'getThread' | 'listThreads'>,
-  entries: readonly PreparedControlEntry[] = []
+  entries: readonly PreparedControlEntry[] = [],
+  workOwner?: Parameters<typeof applyControlProducts>[4]
 ):
   | ControlAdmissionResult
   | ControlKnowledgeAdmissionResult
@@ -687,7 +689,7 @@ export function applyControlAdmission(
         .get(steerEntry.input.turnId) as { sequence: number }
     ).sequence;
     appendProductEntry(sqlite, { ...steerEntry, input: { ...steerEntry.input, sequence: next } });
-  } else applyControlProducts(sqlite, owner, products, entries);
+  } else applyControlProducts(sqlite, owner, products, entries, workOwner);
   const targetKind =
     response.kind === 'thread' ? 'thread' : response.kind === 'turn' ? 'turn' : null;
   if (

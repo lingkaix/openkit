@@ -392,6 +392,13 @@
           "exports": [
             "HistoryPort"
           ]
+        },
+        {
+          "id": "P22",
+          "path": "apps/nanocore/src/storage/control-store-pending-plan-worker.ts",
+          "exports": [
+            "createWorkLifecycleOwner"
+          ]
         }
       ]
     },

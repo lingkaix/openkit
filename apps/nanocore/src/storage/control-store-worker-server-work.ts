@@ -42,6 +42,7 @@ import {
   stageServerTurnSettlement,
 } from './server-work-turn.js';
 import { storageReceipt } from './storage-owner.js';
+import { createWorkLifecycleOwner } from './work-lifecycle-native.js';
 import {
   type ControlWorkObservationInput,
   type ControlWorkObservationPreparation,
@@ -146,6 +147,7 @@ export function applyServerWorkOwnerMutation(
   prepared: PreparedServerWorkMutation | undefined
 ): ServerWorkOwnerMutationResult {
   const terminal = prepared?.kind === 'terminal' ? prepared.value : undefined;
+  const workOwner = createWorkLifecycleOwner();
   if (mutation.kind === 'stage-knowledge')
     return { kind: mutation.kind, value: stageServerKnowledgeAdmission(sqlite, mutation.input) };
   if (mutation.kind === 'write-route-lineage') {
@@ -169,7 +171,7 @@ export function applyServerWorkOwnerMutation(
   }
   if (mutation.kind === 'publish-turn-progress') {
     if (prepared?.kind !== 'progress') throw new ControlProductPreconditionError();
-    applyServerTurnProgress(sqlite, prepared.value);
+    applyServerTurnProgress(sqlite, prepared.value, workOwner);
     return { kind: mutation.kind, value: null };
   }
   if (mutation.kind === 'publish-containment') {
@@ -211,7 +213,8 @@ export function applyServerWorkOwnerMutation(
         settleServerTurnSettlement(
           sqlite,
           receipt as ServerWorkReceipt<ServerTurnSettlement>,
-          terminal
+          terminal,
+          workOwner
         );
         break;
     }
@@ -234,7 +237,13 @@ export function applyServerWorkOwnerMutation(
       break;
     case 'settle-turn':
       if (terminal)
-        stageServerTurnSettlement(sqlite, intent as ServerTurnSettlement, payload, terminal);
+        stageServerTurnSettlement(
+          sqlite,
+          intent as ServerTurnSettlement,
+          payload,
+          terminal,
+          workOwner
+        );
       else if (readStagedServerWork(sqlite, intent.requestId))
         stageServerWorkIntent(sqlite, intent, payload);
       else throw new ControlProductPreconditionError();

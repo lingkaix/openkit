@@ -125,6 +125,9 @@ export const ControlProductMutationSchema = z
     kind: ControlProductKindSchema,
     expectedRevision: z.number().int().nonnegative(),
     record: z.record(z.string(), z.unknown()),
+    requestedTurnState: z
+      .enum(['Queued', 'Running', 'Waiting', 'Cancelling', 'Completed', 'Failed', 'Cancelled'])
+      .optional(),
   })
   .strict();
 

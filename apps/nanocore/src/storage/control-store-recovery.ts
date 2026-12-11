@@ -944,12 +944,13 @@ export async function prepareControlRecoveryHistory(
 /** Applies one prepared original terminal/Pending tuple; its covering native commit proves progress. */
 export function applyControlRecoveryHistory(
   db: WorkspaceDb,
-  prepared: PreparedControlRecoveryHistory
+  prepared: PreparedControlRecoveryHistory,
+  workOwner?: Parameters<typeof applyControlTerminal>[4]
 ): boolean {
   if (!db.sqlite.inTransaction) throw new ControlProductPreconditionError();
   if (prepared.kind === 'done') return true;
   if (prepared.kind === 'terminal') {
-    applyControlTerminal(db, prepared.input, prepared.prepared);
+    applyControlTerminal(db, prepared.input, prepared.prepared, false, workOwner);
     const request = prepared.input.pending?.[0];
     if (request?.action === 'closeout') {
       const after = readPendingRequest(db.sqlite, request.expected![0]!.requestId);
@@ -957,7 +958,13 @@ export function applyControlRecoveryHistory(
         throw new ControlProductPreconditionError();
     }
   } else {
-    const result = applyControlPendingTransition(db, prepared.input, prepared.prepared);
+    const result = applyControlPendingTransition(
+      db,
+      prepared.input,
+      prepared.prepared,
+      undefined,
+      workOwner
+    );
     if (!result.requestIds.length) throw new ControlProductPreconditionError();
   }
   return false;

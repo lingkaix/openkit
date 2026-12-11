@@ -40,12 +40,10 @@ function frozenTurnEdge(edgeId: string) {
 }
 
 function readTurnFrozenState(status: string, record: Record<string, unknown>): string {
-  if (status === 'running') {
-    if (record.lifecycleState === 'Waiting') return 'Waiting';
-    if (record.lifecycleState === 'Cancelling') return 'Cancelling';
-    return 'Running';
-  }
+  if (typeof record.lifecycleState === 'string') return record.lifecycleState;
   switch (status) {
+    case 'running':
+      return 'Running';
     case 'pending':
       return 'Queued';
     case 'completed':
@@ -58,6 +56,12 @@ function readTurnFrozenState(status: string, record: Record<string, unknown>): s
     default:
       return status;
   }
+}
+
+function selectWorkTurnEdge(from: string, to: string) {
+  return LIFECYCLE_EDGE_CONTRACTS.find(
+    (edge) => edge.object === 'Turn' && edge.from === from && edge.to === to
+  );
 }
 
 function toTurnDbStatus(
@@ -562,7 +566,8 @@ export function settleWorkItemInTransaction(
     readonly failureDisposition?: 'not_sent' | 'unknown' | 'error';
     readonly contentDigest: string;
     readonly timestamp: string;
-  }
+  },
+  appendRevision?: () => void
 ): 'settled' | 'late_evidence' | 'replayed' {
   return commitInSingleFileTransaction(
     sqlite,
@@ -675,6 +680,10 @@ export function settleWorkItemInTransaction(
         });
         return 'late_evidence' as const;
       }
+      if (appendRevision) {
+        appendRevision();
+        return 'settled' as const;
+      }
       const meta = entry!.readMetadataJson ? parseRecordObject(entry!.readMetadataJson) : {};
       meta.status = input.outcome === 'completed' ? 'complete' : 'incomplete';
       if (input.outcome === 'failed' && input.failureDisposition) {
@@ -715,20 +724,20 @@ export function settleWorkItemInTransaction(
   );
 }
 
-/** Returns the Worker-only History Turn/Item lifecycle owner adapter for control-store-products. */
+/** Injected by Workspace and Server workers, never imported as a value by Main product readers. */
 export function createWorkLifecycleOwner() {
   return {
-    admitTurn: (
-      sqlite: Database.Database,
-      input: Parameters<typeof admitTurnWithThreadBindingInTransaction>[1]
-    ) => admitTurnWithThreadBindingInTransaction(sqlite, input),
-    transitionTurn: (
-      sqlite: Database.Database,
-      input: Parameters<typeof transitionTurnLifecycleInTransaction>[1]
-    ) => transitionTurnLifecycleInTransaction(sqlite, input),
-    settleItem: (
-      sqlite: Database.Database,
-      input: Parameters<typeof settleWorkItemInTransaction>[1]
-    ) => settleWorkItemInTransaction(sqlite, input),
+    readTurnFrozenState,
+    selectWorkTurnEdge,
+    toTurnDbStatus,
+    isOpenWorkItemStatus,
+    admitTurn: (...args: Parameters<typeof admitTurnWithThreadBindingInTransaction>) =>
+      admitTurnWithThreadBindingInTransaction(...args),
+    transitionTurn: (...args: Parameters<typeof transitionTurnLifecycleInTransaction>) =>
+      transitionTurnLifecycleInTransaction(...args),
+    settleItem: (...args: Parameters<typeof settleWorkItemInTransaction>) =>
+      settleWorkItemInTransaction(...args),
   };
 }
+
+export type WorkLifecycleOwner = ReturnType<typeof createWorkLifecycleOwner>;

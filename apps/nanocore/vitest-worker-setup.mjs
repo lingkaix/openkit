@@ -89,6 +89,7 @@ export default async function setup() {
           "import './src/storage/control-store-worker.ts';",
           "export { prepareControlEntries, prepareControlTerminal, applyControlProducts, applyControlTerminal } from './src/storage/control-store-products.ts';",
           "export { openCoreDb, openWorkspaceDb } from './src/storage/db.ts';",
+          "export { createWorkLifecycleOwner } from './src/storage/work-lifecycle-native.ts';",
         ].join('\n'),
         resolveDir: appRoot,
         sourcefile: 'terminal-owner-test.ts',

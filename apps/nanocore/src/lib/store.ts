@@ -5398,6 +5398,9 @@ export class FsStore {
         {
           kind: 'turn',
           expectedRevision: native!.revision,
+          ...(updated.status !== turn.status && {
+            requestedTurnState: updated.status === 'pending' ? 'Queued' : 'Running',
+          }),
           record: writeRetainedV1({
             ...native!.metadata,
             ...input,
@@ -6572,6 +6575,7 @@ export class FsStore {
     >,
     admission?: {
       journalIntents?: readonly ExecutionJournalIntent[];
+      requestedTurnState?: ControlProductMutation['requestedTurnState'];
       /** Original command receipt and local Audit acknowledged with this live Turn snapshot. */
       commandAdmission?: Pick<ControlAdmission, 'receipt' | 'audit'>;
     }
@@ -6634,12 +6638,20 @@ export class FsStore {
       const scope = this.nativeScope(turn.owner);
       const previous = { revision: native!.revision, record: native!.metadata };
       if (isSealedTurnTerminal(updated.status)) return this.completeTurnPublication(turnId, input);
+      const requestedTurnState =
+        admission?.requestedTurnState ??
+        (updated.status !== turn.status
+          ? updated.status === 'pending'
+            ? 'Queued'
+            : 'Running'
+          : undefined);
       await this.writeNativeProducts(
         scope,
         [
           {
             kind: 'turn',
             expectedRevision: previous.revision,
+            ...(requestedTurnState && { requestedTurnState }),
             record: writeRetainedV1({
               ...previous.record,
               ...input,
