@@ -37,11 +37,16 @@ function artifactDigest(content: string): string {
   return `sha256:${createHash('sha256').update(content, 'utf8').digest('hex')}`;
 }
 
-/** Returns whether this path is `workspaces/.staging/artifact-version-<suffix>`. */
-function isRecordStagingDirectory(target: string): boolean {
+/** Matches only a private Artifact tree in this fixture's staging root. */
+function isRecordStagingDirectory(dataRoot: string, target: string): boolean {
   return (
-    basename(target).startsWith('artifact-version-') && basename(dirname(target)) === '.staging'
+    dirname(target) === join(dataRoot, 'workspaces', '.staging') &&
+    basename(target).startsWith('artifact-version-')
   );
+}
+
+function artifactDirectory(dataRoot: string, workspaceId: string, artifactId: string): string {
+  return join(dataRoot, 'workspaces', workspaceId, 'artifacts', artifactId);
 }
 
 /**
@@ -65,6 +70,7 @@ function copyDataRoot(source: string): string {
  * @param point Publication step that should fail.
  * @param faults Counter incremented when the armed step runs.
  * @param dataRoot Live data root whose writer is interrupted.
+ * @param artifactRoot Exact final destination of the complete Artifact, including its v1.
  * @param run Mutation to attempt under the fault.
  * @returns The frozen data root and the path that matched the fault.
  */
@@ -72,6 +78,7 @@ async function withCrashFault(
   point: InterruptPoint,
   faults: { count: number },
   dataRoot: string,
+  artifactRoot: string,
   run: () => void | Promise<void>
 ): Promise<{ snapshot: string; matchedPath: string }> {
   let copying = false;
@@ -93,7 +100,12 @@ async function withCrashFault(
     to: Parameters<typeof originalRename>[1]
   ) => {
     const source = String(from);
-    if (!copying && point !== 'staging-directory' && isRecordStagingDirectory(source)) {
+    if (
+      !copying &&
+      point !== 'staging-directory' &&
+      isRecordStagingDirectory(dataRoot, source) &&
+      String(to) === artifactRoot
+    ) {
       if (point === 'after-rename') originalRename(from, to);
       capture(source);
     }
@@ -101,7 +113,11 @@ async function withCrashFault(
   }) as typeof nodeFs.renameSync;
   nodeFs.mkdtempSync = ((...args: Parameters<typeof originalMkdtemp>) => {
     const target = originalMkdtemp(...args);
-    if (!copying && point === 'staging-directory' && isRecordStagingDirectory(String(target)))
+    if (
+      !copying &&
+      point === 'staging-directory' &&
+      isRecordStagingDirectory(dataRoot, String(target))
+    )
       capture(String(target));
     return target;
   }) as typeof nodeFs.mkdtempSync;
@@ -126,9 +142,10 @@ function childDirectories(path: string): string[] {
 
 /** Lists `workspaces/.staging/artifact-version-*` directories in one data root. */
 function stagedRecordDirectories(dataRoot: string): string[] {
-  return childDirectories(join(dataRoot, 'workspaces', '.staging'))
-    .filter((name) => name.startsWith('artifact-version-'))
-    .map((name) => join(dataRoot, 'workspaces', '.staging', name));
+  const root = join(dataRoot, 'workspaces', '.staging');
+  return childDirectories(root)
+    .map((name) => join(root, name))
+    .filter((path) => isRecordStagingDirectory(dataRoot, path));
 }
 
 /** Returns whether an Artifact directory contains its metadata and text body. */
@@ -209,24 +226,24 @@ for (const point of crashPoints) {
     const faults = { count: 0 };
     // All SQL setup has settled before the independent Artifact file-owner fault.
     await shutdownControlStoreWorkerClient();
-    const captured = await withCrashFault(point, faults, dataRoot, () => {
-      expect(() => store.createArtifact(importedArtifact(workspace.id))).toThrow(
-        'publication-fault'
-      );
-    });
-    expect(faults.count).toBe(1);
-    expect(isRecordStagingDirectory(captured.matchedPath)).toBe(true);
-    const staged = stagedRecordDirectories(captured.snapshot);
-    const canonical = join(
-      captured.snapshot,
-      'workspaces',
-      workspace.id,
-      'artifacts',
-      importedArtifact(workspace.id).id
+    const artifact = importedArtifact(workspace.id);
+    const captured = await withCrashFault(
+      point,
+      faults,
+      dataRoot,
+      artifactDirectory(dataRoot, workspace.id, artifact.id),
+      () => expect(() => store.createArtifact(artifact)).toThrow('publication-fault')
     );
+    expect(faults.count).toBe(1);
+    expect(isRecordStagingDirectory(dataRoot, captured.matchedPath)).toBe(true);
+    const staged = stagedRecordDirectories(captured.snapshot);
+    const canonical = artifactDirectory(captured.snapshot, workspace.id, artifact.id);
     if (point === 'after-rename') {
       expect(staged).toEqual([]);
       expect(artifactFilesReady(canonical)).toBe(true);
+      expect(readFileSync(join(canonical, 'versions', '1', 'payload'), 'utf8')).toBe(
+        artifact.content.body
+      );
     } else {
       expect(staged).toHaveLength(1);
       expect(existsSync(canonical)).toBe(false);
@@ -238,7 +255,7 @@ for (const point of crashPoints) {
     expect(existsSync(join(captured.snapshot, 'workspaces', '.staging'))).toBe(false);
     assertNoTornArtifactDirectories(captured.snapshot, workspace.id);
     expect(reloaded.listArtifacts(workspace.id).map(({ id }) => id)).toEqual(
-      point === 'after-rename' ? [importedArtifact(workspace.id).id] : []
+      point === 'after-rename' ? [artifact.id] : []
     );
   });
 }
@@ -254,9 +271,14 @@ it('drops staging left by a real interrupted Artifact write', async () => {
   await store.createThread(workspace.id, 'Original preview');
   const faults = { count: 0 };
   await shutdownControlStoreWorkerClient();
-  const captured = await withCrashFault('before-rename', faults, dataRoot, () => {
-    expect(() => store.createArtifact(importedArtifact(workspace.id))).toThrow('publication-fault');
-  });
+  const artifact = importedArtifact(workspace.id);
+  const captured = await withCrashFault(
+    'before-rename',
+    faults,
+    dataRoot,
+    artifactDirectory(dataRoot, workspace.id, artifact.id),
+    () => expect(() => store.createArtifact(artifact)).toThrow('publication-fault')
+  );
 
   expect(faults.count).toBe(1);
   const staged = stagedRecordDirectories(captured.snapshot);
@@ -264,9 +286,14 @@ it('drops staging left by a real interrupted Artifact write', async () => {
   expect(readFileSync(join(staged[0] ?? '', 'artifact.json'), 'utf8')).toContain(
     'ar_00000000-0000-7191-9414-45fcac2c3cdb'
   );
-  expect(readFileSync(join(staged[0] ?? '', 'files', 'content.txt'), 'utf8')).toBe(
-    'Artifact body.'
+  expect(readFileSync(join(staged[0]!, 'files', 'content.txt'), 'utf8')).toBe(
+    artifact.content.body
   );
+  const version = join(staged[0]!, 'versions', '1');
+  expect(JSON.parse(readFileSync(join(version, 'version-record.json'), 'utf8'))).toMatchObject({
+    artifact: { id: artifact.id, version: 1, contentDigest: artifact.contentDigest },
+  });
+  expect(readFileSync(join(version, 'payload'), 'utf8')).toBe(artifact.content.body);
 
   const reloaded = await reload(captured.snapshot);
   expect(reloaded.getWorkspace(workspace.id).name).toBe('Staging workspace');
@@ -353,20 +380,32 @@ for (const point of ['before-rename', 'after-rename'] as const) {
     };
     const faults = { count: 0 };
     await shutdownControlStoreWorkerClient();
-    const captured = await withCrashFault(point, faults, dataRoot, () => {
-      expect(() =>
-        store.createArtifact(artifact, {
-          path: payloadPath,
-          byteLength: bytes.length,
-          contentDigest,
-          remove: async () => {},
-        })
-      ).toThrow('publication-fault');
-    });
+    const captured = await withCrashFault(
+      point,
+      faults,
+      dataRoot,
+      artifactDirectory(dataRoot, workspace.id, artifact.id),
+      () => {
+        expect(() =>
+          store.createArtifact(artifact, {
+            path: payloadPath,
+            byteLength: bytes.length,
+            contentDigest,
+            remove: async () => {},
+          })
+        ).toThrow('publication-fault');
+      }
+    );
     expect(faults.count).toBe(1);
-    const canonical = join(captured.snapshot, 'workspaces', workspace.id, 'artifacts', artifact.id);
-    const directory =
-      point === 'after-rename' ? canonical : stagedRecordDirectories(captured.snapshot)[0]!;
+    const canonical = artifactDirectory(captured.snapshot, workspace.id, artifact.id);
+    const staged = stagedRecordDirectories(captured.snapshot);
+    if (point === 'after-rename') expect(staged).toEqual([]);
+    else {
+      expect(staged).toHaveLength(1);
+      expect(existsSync(canonical)).toBe(false);
+    }
+    const directory = point === 'after-rename' ? canonical : staged[0]!;
+    expect(existsSync(join(directory, 'artifact.json'))).toBe(true);
     const descriptor = JSON.parse(
       readFileSync(join(directory, 'versions', '1', 'version-record.json'), 'utf8')
     );
