@@ -1107,7 +1107,9 @@ function applyNativeGoalMutation(
         },
         { kind: 'thread', expectedRevision: 0, record: writeRetainedV1(thread) },
       ],
-      []
+      [],
+      undefined,
+      { threadId: thread.id, scopeKind: 'goal', scopeRef: goalId }
     );
     const at = now();
     goal = {

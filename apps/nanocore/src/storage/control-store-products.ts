@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { constants } from 'node:fs';
 import { type FileHandle, link, open, realpath, unlink } from 'node:fs/promises';
-import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
+import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { isMainThread } from 'node:worker_threads';
 import {
@@ -323,15 +323,23 @@ function checkReplacement(
     throw new ControlProductPreconditionError();
 }
 
+/** Supplied only by the admitting Workspace owner, never by a generic product packet. */
+interface InitialWorkspaceAgentScope {
+  readonly threadId: string;
+  readonly scopeKind: 'chat' | 'task' | 'goal';
+  readonly scopeRef: string;
+}
+
 /** Applies metadata in foreign-key order inside the worker's existing savepoint, without committing or publishing. */
 export function applyControlProducts(
   sqlite: Database.Database,
   owner: ControlProductOwner,
   mutations: readonly ControlProductMutation[],
   entries: readonly PreparedControlEntry[],
-  workOwner?: WorkLifecycleOwner
+  workOwner?: WorkLifecycleOwner,
+  initialAgentScope?: InitialWorkspaceAgentScope
 ): void {
-  applyProducts(sqlite, owner, mutations, entries, undefined, workOwner);
+  applyProducts(sqlite, owner, mutations, entries, undefined, workOwner, initialAgentScope);
 }
 
 /** Publishes the native Server Knowledge admission's verified busy skip without an execution. */
@@ -443,9 +451,21 @@ function applyProducts(
   mutations: readonly ControlProductMutation[],
   entries: readonly PreparedControlEntry[],
   terminalTurnId?: string,
-  workOwner?: WorkLifecycleOwner
+  workOwner?: WorkLifecycleOwner,
+  initialAgentScope?: InitialWorkspaceAgentScope
 ): void {
   assertControlProductWriter(sqlite);
+  if (
+    initialAgentScope &&
+    (owner.kind !== 'workspace' ||
+      !mutations.some(
+        (mutation) =>
+          mutation.kind === 'thread' &&
+          mutation.expectedRevision === 0 &&
+          mutation.record.id === initialAgentScope.threadId
+      ))
+  )
+    throw new ControlProductPreconditionError();
   // Decide exclusion before incidental Thread CAS writes. Two prepared admissions
   // must still return thread_busy when the first commits during their preparation.
   const admittedThreads = new Set<string>();
@@ -672,6 +692,27 @@ function applyProducts(
       if (kind === 'thread') {
         columns.workspace_id = owner.kind === 'workspace' ? owner.workspaceId : null;
         columns.status = record.status as string;
+        if (initialAgentScope?.threadId === id) {
+          if (previous || owner.kind !== 'workspace') throw new ControlProductPreconditionError();
+          // Use the admitted Workspace file, not a caller's generation hint.
+          const file = basename(sqlite.name).match(/^ws_(.+)\.gen_([1-9]\d*)\.sqlite$/);
+          const dbGeneration = Number(file?.[2]);
+          if (file?.[1] !== owner.workspaceId || !Number.isSafeInteger(dbGeneration))
+            throw new ControlProductPreconditionError();
+          const { scopeKind, scopeRef } = initialAgentScope;
+          const scopeKey = JSON.stringify([owner.workspaceId, dbGeneration, scopeKind, scopeRef]);
+          columns.agent_scopes_json = JSON.stringify({
+            [scopeKey]: {
+              workspaceId: owner.workspaceId,
+              dbGeneration,
+              scope_kind: scopeKind,
+              scope_ref: scopeRef,
+              state: 'Active',
+              revision: 1,
+              active_turn_id: null,
+            },
+          });
+        }
       }
       if (kind === 'agent-session') {
         columns.workspace_id = record.workspaceId as string;

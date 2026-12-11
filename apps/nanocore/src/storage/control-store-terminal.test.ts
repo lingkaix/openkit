@@ -179,7 +179,9 @@ function fixture() {
     })
   );
   db.sqlite
-    .prepare('INSERT INTO control_threads VALUES (?,?,?,1,1,?)')
+    .prepare(
+      'INSERT INTO control_threads (id, workspace_id, status, schema_version, revision, record_json) VALUES (?,?,?,1,1,?)'
+    )
     .run(threadId, owner.workspaceId, 'active', JSON.stringify(thread));
   const event = {
     schemaVersion: 1,
@@ -440,7 +442,9 @@ function linkGoal(f: ReturnType<typeof fixture>) {
     ).record_json
   );
   f.db.sqlite
-    .prepare('INSERT INTO control_threads VALUES (?,?,?,1,1,?)')
+    .prepare(
+      'INSERT INTO control_threads (id, workspace_id, status, schema_version, revision, record_json) VALUES (?,?,?,1,1,?)'
+    )
     .run(
       goalThreadId,
       f.owner.workspaceId,

@@ -176,7 +176,7 @@ CREATE TABLE `control_threads` (
   `status` text NOT NULL CHECK (`status` IN ('active', 'archived')),
   `schema_version` integer NOT NULL CHECK (`schema_version` = 1),
   `revision` integer NOT NULL CHECK (`revision` > 0),
-  `record_json` text NOT NULL CHECK (json_valid(`record_json`))
+  `record_json` text NOT NULL CHECK (json_valid(`record_json`)), `agent_scopes_json` text NOT NULL DEFAULT '{}' CHECK (json_valid(`agent_scopes_json`) AND json_type(`agent_scopes_json`) = 'object'), `task_instances_json` text NOT NULL DEFAULT '{}' CHECK (json_valid(`task_instances_json`) AND json_type(`task_instances_json`) = 'object')
 );
 --> statement-breakpoint
 CREATE TABLE `control_turns` (
