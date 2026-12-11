@@ -42,6 +42,7 @@ import {
 import { openCoreDb, openWorkspaceDb } from '../storage/db.js';
 import { applyMigrations } from '../storage/migrate.js';
 import { readWorkObservations } from '../storage/work-observations.js';
+import { currentAdmittedTestNanoHostStorage } from './admitted-nanohost.js';
 import { createTestAgentSetup, createTestGatewayConfig } from './agent-environment.js';
 import { type CreateAppOptions, createApp, createAppWithWorkspaceAuthority } from './app.js';
 import { confirmContextDefaults, confirmContextDefaultsForApp } from './context-defaults.js';
@@ -429,13 +430,15 @@ export const taskTerminalReplayCloseoutOwnership: (input: {
   applyMigrations(coreDb);
   ensureLocalUser(coreDb);
   const store = await createDemoStore({ dataRoot });
-  const native = await createNativeTaskAdmissionFixture(coreDb, store);
-  const executor = native.executor;
-  executor.failCloseout = entry === 'assistant' && failCollection;
   const setup = createTestAgentSetup({
     requiredCapabilities: ['trusted-worker-inference-relay'],
   });
-  const nanoHostStorage = await admitTestNativeEnvironmentForRoot(coreDb, setup.manifest);
+  await admitTestNativeEnvironmentForRoot(coreDb, setup.manifest);
+  const native = await createNativeTaskAdmissionFixture(coreDb, store);
+  const nanoHostStorage = currentAdmittedTestNanoHostStorage(coreDb);
+  if (!nanoHostStorage) throw new Error('Closeout fixture has no admitted NanoHost owner.');
+  const executor = native.executor;
+  executor.failCloseout = entry === 'assistant' && failCollection;
   const brief = 'Implement a focused change and run its tests.';
   const provider = taskProposalProvider(brief, setup.manifest.id);
   const appOptions: CreateAppOptions = {
