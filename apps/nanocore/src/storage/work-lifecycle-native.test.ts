@@ -121,7 +121,7 @@ it('T1/S-1: binding rollback is atomic and the original admission survives later
   expect(w.binding()).toMatchObject({ currentRun: 'first', harnessKind: 'codex' });
   const retained = readDurableOriginalCommitByRequestId(w.db, 'first');
   expect(retained).toMatchObject({
-    originalKey: 'turn-admit:first',
+    originalKey: 'turn-admit:first:1',
     edgeId: 'T1',
     committedState: 'Running',
   });
@@ -141,7 +141,7 @@ it('T1/S-1: binding rollback is atomic and the original admission survives later
   });
   w.reopen();
   expect(w.turn('first')).toEqual({ status: 'completed', revision: 3 });
-  expect(readDurableOriginalCommitByKey(w.db, 'turn-admit:first')).toEqual(retained);
+  expect(readDurableOriginalCommitByKey(w.db, 'turn-admit:first:1')).toEqual(retained);
 });
 
 it.each([

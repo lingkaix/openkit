@@ -74,7 +74,10 @@ import {
 } from './test-support/admitted-nanohost.js';
 import { createDemoStore } from './test-support/demo-store.js';
 import { testEntityId } from './test-support/entity-ids.js';
-import { createTestHarnessOnReadySandbox } from './test-support/sandbox-volume-fixture.js';
+import {
+  createTestHarnessOnReadySandbox,
+  setTestNanoHostSandboxSlots,
+} from './test-support/sandbox-volume-fixture.js';
 import { recordTestExecutionAttempt } from './test-support/execution-attempt.js';
 import { ensureLocalUser } from './test-support/local-user.js';
 import { schedulerFixtureInput } from './test-support/scheduler-admissions.js';
@@ -300,11 +303,7 @@ async function readyTarget(f: Fixture, sandboxSlots = 1) {
   if (!ready?.ready) throw new Error('Expected an admitted RuntimeTarget.');
   if (sandboxSlots > 1) {
     // The read-budget tests model a Host with one physical slot per resident.
-    seedNanoHost(f, (sqlite) => {
-      sqlite
-        .prepare('UPDATE nanohost_runtime_targets SET slot_count = ? WHERE target_id = ?')
-        .run(sandboxSlots, ready.targetId);
-    });
+    seedNanoHost(f, (sqlite) => setTestNanoHostSandboxSlots(sqlite, ready.targetId, sandboxSlots));
   }
   return target;
 }

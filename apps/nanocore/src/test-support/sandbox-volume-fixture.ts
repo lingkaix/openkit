@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import { allocateEntityId } from '@openkit/protocol';
+import type Database from 'better-sqlite3';
 import type { CoreDb } from '../storage/db.js';
 import {
   allocateSandboxInTransaction,
@@ -40,6 +41,21 @@ export function testVolumeAllocation(
       maxActiveTurns: 1,
     },
   };
+}
+
+/** Sets physical capacity for an admitted fixture Host with a synthetic multi-slot inventory. */
+export function setTestNanoHostSandboxSlots(
+  sqlite: Database.Database,
+  runtimeTargetId: string,
+  slotCount: number
+): void {
+  if (!Number.isSafeInteger(slotCount) || slotCount < 1) {
+    throw new Error('Fixture Sandbox slot count must be a positive integer.');
+  }
+  const updated = sqlite
+    .prepare('UPDATE nanohost_runtime_targets SET slot_count = ? WHERE target_id = ? AND ready = 1')
+    .run(slotCount, runtimeTargetId);
+  if (updated.changes !== 1) throw new Error('Fixture capacity requires the exact Ready Host.');
 }
 
 type HarnessInput = Parameters<typeof createNanoHostHarnessRuntime>[1];
