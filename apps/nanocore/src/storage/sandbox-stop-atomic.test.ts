@@ -31,6 +31,7 @@ import { applyMigrations } from './migrate.js';
 import { transitionAdmittedNanoHostRuntimeTarget } from './nanohost-transport-owner.js';
 import {
   allocateSandboxInTransaction,
+  markSandboxStopLostInTransaction,
   pinBusySurvivingSandboxesAtBootInTransaction,
   reserveSandboxDeleteRepeatInTransaction,
   resolveWorkerStorageWriterHoldInTransaction,
@@ -42,6 +43,7 @@ import {
   bindIdleParticipantInTransaction,
   closeSandboxParticipantInTransaction,
   joinSandboxParticipantInTransaction,
+  sealTaskParticipantIngress,
   settleP3UnknownOperationInTransaction,
   withdrawOrContradictP3InspectionInTransaction,
 } from './sandbox-participant-native.js';
@@ -49,6 +51,8 @@ import {
   beginSandboxStopInTransaction,
   completeSandboxStopAtomicInTransaction,
 } from './sandbox-stop-atomic.js';
+
+import { readTaskIngressProof } from './task-execution-census.js';
 
 const epoch = 'hepoch_019af584-0000-7abc-8123-456789abcdef';
 const now = '2026-11-21T00:00:00.000Z';
@@ -701,6 +705,108 @@ it('D17/SC-04: a first-carriage mismatch withdraws its slot, but a repeat requir
     )
   ).toMatchObject({ receiptDigest: `sha256:${'f'.repeat(64)}` });
 });
+
+it.each(['queued', 'dispatched'] as const)(
+  'Task ingress: a %s launch requires its own disposition',
+  async (operationState) => {
+    const f = await allocation(`task-ingress-${operationState}`);
+    const address = {
+      workspaceId: 'workspace',
+      dbGeneration: 1,
+      threadId: 'thread',
+      taskId: 'assigned-task',
+      stopOriginalKey: 'task-stop:assigned-task:original',
+    };
+    const participantId = testEntityId('sp', 'task-member');
+    const launch = 'original-session-open';
+    f.owner.setup((sqlite) => {
+      settleAllocatedSandboxInTransaction(sqlite, {
+        sandboxBindingRef,
+        originPhysicalEpoch: epoch,
+        outcome: 'ready',
+        timestamp: now,
+      });
+      sqlite
+        .prepare(`INSERT INTO harness_instance_records (
+      harness_instance_id, sandbox_runtime_id, harness_binding_ref, harness_compatibility_key,
+      runtime_family, adapter_id, adapter_version, protocol_version, capabilities_json,
+      max_open_sessions, max_active_turns, open_session_count, active_turn_count,
+      lifecycle_state, drain_state, next_sequence, operation_state, operation_id,
+      operation_sequence, operation, created_at, updated_at
+    ) VALUES ('harness', ?, 'harness-ref', 'compatibility', 'codex', 'codex', '1', 1,
+      '{}', 8, 1, 0, 0, 'open', 'accepting', 1, ?, ?, 1, 'session.open', ?, ?)`)
+        .run(f.sandboxRuntimeId, operationState, launch, now, now);
+      sqlite
+        .prepare(`INSERT INTO agent_session_runtime_bindings (
+      agent_session_runtime_binding_id, harness_instance_id, agent_session_id, workspace_id,
+      thread_id, agent_session_compatibility_key, effective_setup_generation, native_handle_state,
+      lifecycle_state, next_turn_sequence, cleanup_state, created_at, updated_at, image_digest
+    ) VALUES ('binding', 'harness', 'session', 'workspace', 'thread', 'compatible', 1, 'none',
+      'opening', 1, 'clean', ?, ?, 'image')`)
+        .run(now, now);
+      joinSandboxParticipantInTransaction(sqlite, {
+        ...address,
+        sandboxRuntimeId: f.sandboxRuntimeId,
+        participantId,
+        agentSessionId: 'session',
+        agentId: 'agent',
+        turnId: 'turn',
+        runOccurrenceId: 'run',
+        principalId: 'principal',
+        role: 'worker',
+        sharingGroup: 'group',
+        exposureDigest: 'digest',
+        exposureVersion: '1',
+        physicalGroupId: 'physical-group',
+        originalLaunchRef: launch,
+        launchSpecDigest: 'spec',
+        originalPlacementRef: 'placement',
+        attemptId: 'attempt',
+        agentSessionRuntimeBindingId: 'binding',
+        harnessInstanceId: 'harness',
+        harnessSequence: 1,
+        timestamp: settleAt,
+      });
+      sealTaskParticipantIngress(
+        sqlite,
+        { ...address, timestamp: settleAt },
+        (turnId) => turnId === 'turn'
+      );
+    });
+    const read = () => f.owner.read((sqlite) => readTaskIngressProof(sqlite, address)?.members);
+    if (operationState === 'queued') {
+      const j2Key = `participant-close:${participantId}:J2`;
+      expect(read()).toMatchObject([{ participantId, j2Key, isolationKey: null }]);
+      expect(
+        f.owner.read((sqlite) =>
+          sqlite
+            .prepare(`SELECT operation_state, operation_id
+      FROM harness_instance_records WHERE harness_instance_id = 'harness'`)
+            .get()
+        )
+      ).toEqual({ operation_state: 'idle', operation_id: null });
+      await f.owner.reopen();
+      expect(read()).toMatchObject([{ participantId, j2Key, isolationKey: null }]);
+    } else {
+      expect(read()).toMatchObject([{ participantId, j2Key: null, isolationKey: null }]);
+      f.owner.setup((sqlite) => {
+        beginSandboxStopInTransaction(sqlite, {
+          sandboxRuntimeId: f.sandboxRuntimeId,
+          sandboxBindingRef,
+          stopRequestId: 'a'.repeat(64),
+          timestamp: settleAt,
+        });
+        markSandboxStopLostInTransaction(sqlite, {
+          sandboxRuntimeId: f.sandboxRuntimeId,
+          timestamp: settleAt,
+        });
+      });
+      expect(read()).toMatchObject([
+        { participantId, j2Key: null, isolationKey: `sandbox-lost:${f.sandboxRuntimeId}:${epoch}` },
+      ]);
+    }
+  }
+);
 
 it('S4/S5/S7, J1/J2: BIND reuses the place; boot pins a busy original before whole teardown', async () => {
   const f = await allocation('member-lifecycle');

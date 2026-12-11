@@ -39,6 +39,7 @@ import {
   WorkspaceAgentBootstrapSchema,
 } from '../storage/workspace-agent-bootstrap-codec.js';
 import { resolvePersonalWorkspaceIdInDb } from '../storage/workspace-owner-records.js';
+import { hintTaskRetirement } from '../storage/workspace-task-native.js';
 import { assertItemDeltaSequence, ItemDeltaProtocolError } from './item-delta-validation.js';
 import { StoreRecordNotFoundError } from './store-errors.js';
 
@@ -6747,7 +6748,7 @@ export class FsStore {
     const { journalIntents, ...admission } = args[2] ?? {};
     const journal = journalIntents?.map(encodeExecutionJournalValue);
     const input = [args[0], args[1], args[2] ? admission : undefined, journal] as const;
-    return this.publishTurnMutation(owner, args[0], input, (owned) =>
+    const updated = await this.publishTurnMutation(owner, args[0], input, (owned) =>
       this.updateTurnPublication(
         owned[0],
         owned[1],
@@ -6759,6 +6760,10 @@ export class FsStore {
           : undefined
       )
     );
+    hintTaskRetirement(this.dataRoot, updated, (dataRoot, input) =>
+      getControlStoreWorkerClient().journal({ dataRoot }, input)
+    );
+    return updated;
   }
 
   /** Applies the original checks inside the admitted same-Turn boundary. */
@@ -6917,9 +6922,13 @@ export class FsStore {
       );
       return result.turn;
     }
-    return this.publishTurnMutation(owner, args[0], args, (owned) =>
+    const ended = await this.publishTurnMutation(owner, args[0], args, (owned) =>
       this.completeTurnPublication(...owned)
     );
+    hintTaskRetirement(this.dataRoot, ended, (dataRoot, input) =>
+      getControlStoreWorkerClient().journal({ dataRoot }, input)
+    );
+    return ended;
   }
 
   /**
@@ -6948,9 +6957,13 @@ export class FsStore {
       publication,
       owner,
     ];
-    return this.publishTurnMutation(owner, turnId, args, (owned) =>
+    const ended = await this.publishTurnMutation(owner, turnId, args, (owned) =>
       this.completeTurnPublication(...owned)
     );
+    hintTaskRetirement(this.dataRoot, ended, (dataRoot, input) =>
+      getControlStoreWorkerClient().journal({ dataRoot }, input)
+    );
+    return ended;
   }
 
   /** Reuses the original staging frame only for the same Turn metadata and complete event bytes. */

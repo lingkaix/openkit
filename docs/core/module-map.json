@@ -185,6 +185,7 @@
         "apps/nanocore/src/storage/standalone-audit-codecs.ts",
         "apps/nanocore/src/storage/standalone-audit-native.ts",
         "apps/nanocore/src/storage/storage-owner.ts",
+        "apps/nanocore/src/storage/task-terminal-wake.ts",
         "apps/nanocore/src/storage/workspace-agent-bootstrap-codec.ts"
       ],
       "ports": [
@@ -226,6 +227,16 @@
           "id": "P23",
           "path": "apps/nanocore/src/storage/workspace-agent-bootstrap-codec.ts",
           "exports": ["WorkspaceAgentBootstrap", "WorkspaceAgentBootstrapSchema"]
+        },
+        {
+          "id": "P39",
+          "path": "apps/nanocore/src/storage/task-terminal-wake.ts",
+          "exports": ["registerTaskTerminalWake"]
+        },
+        {
+          "id": "P40",
+          "path": "apps/nanocore/src/storage/fs-layout.ts",
+          "exports": ["workspaceDbPath"]
         }
       ]
     },
@@ -471,6 +482,11 @@
           "id": "P24",
           "path": "apps/nanocore/src/storage/workspace-agent-native.ts",
           "exports": ["stoppedChatAgentScopes"]
+        },
+        {
+          "id": "P41",
+          "path": "apps/nanocore/src/storage/workspace-task-native.ts",
+          "exports": ["hintTaskRetirement", "readWorkspaceTaskForTurn"]
         }
       ]
     },
@@ -681,12 +697,17 @@
         {
           "id": "P25",
           "path": "apps/nanocore/src/storage/task-execution-census.ts",
-          "exports": ["readTaskWorkspaceExecutions"]
+          "exports": ["readTaskWorkspaceExecutions", "readTaskIngressProof", "readTaskRetirementAddressesForJ2", "readTaskRetirementAddressesForHarnessClose", "readTaskRetirementAddressesForSandboxStop", "TaskRetirementAddress"]
         },
         {
           "id": "P27",
           "path": "apps/nanocore/src/runtime/worker-storage-binding-records.ts",
           "exports": ["readWorkspaceStorageCleanupCensus"]
+        },
+        {
+          "id": "P42",
+          "path": "apps/nanocore/src/storage/sandbox-participant-native.ts",
+          "exports": ["sealTaskParticipantIngress"]
         }
       ]
     },
@@ -1241,6 +1262,12 @@
       "to": "Contracts"
     },
     {
+      "from": "Database",
+      "to": "Execution",
+      "importers": ["apps/nanocore/src/storage/control-store-worker.ts", "apps/nanocore/src/storage/control-store-worker-client.ts"],
+      "targets": ["apps/nanocore/src/storage/sandbox-participant-native.ts", "apps/nanocore/src/storage/task-execution-census.ts"]
+    },
+    {
       "from": "Identity",
       "to": "Database"
     },
@@ -1327,6 +1354,12 @@
       "to": "History",
       "importers": ["apps/nanocore/src/storage/workspace-lifecycle.ts"],
       "targets": ["apps/nanocore/src/storage/workspace-agent-native.ts"]
+    },
+    {
+      "from": "Workspace",
+      "to": "History",
+      "importers": ["apps/nanocore/src/lib/store.ts"],
+      "targets": ["apps/nanocore/src/storage/workspace-task-native.ts"]
     },
     {
       "from": "Workspace",

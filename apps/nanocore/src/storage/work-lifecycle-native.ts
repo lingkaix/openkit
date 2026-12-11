@@ -4,6 +4,8 @@ import {
   verifyObjectFactGate,
 } from '@openkit/protocol';
 import type Database from 'better-sqlite3';
+import { sql } from 'drizzle-orm';
+import { drizzle } from 'drizzle-orm/better-sqlite3';
 import {
   commitInSingleFileTransaction,
   readDurableOriginalCommitByKey,
@@ -12,7 +14,12 @@ import {
 import { commitWorkspaceAgentBootstrap } from './workspace-agent-bootstrap.js';
 import { retainedTurnAgent } from './workspace-agent-native.js';
 import { startRetainedChatAgent } from './workspace-agent-transitions.js';
-import { readWorkspaceTasks } from './workspace-task-native.js';
+import {
+  listWorkspaceTaskStops,
+  readAdmittedTaskForTurn,
+  readWorkspaceTasks,
+  requireWorkspaceTaskStop,
+} from './workspace-task-native.js';
 import {
   isOpenWorkItemStatus,
   parseRecordObject,
@@ -20,6 +27,7 @@ import {
   selectWorkTurnEdge,
   toTurnDbStatus,
   transitionTurnLifecycleInTransaction,
+  consumeTaskRetirement,
 } from './work-turn-transition-native.js';
 
 export { transitionTurnLifecycleInTransaction };
@@ -541,7 +549,27 @@ export function createWorkLifecycleOwner() {
     toTurnDbStatus,
     isOpenWorkItemStatus,
     bootstrapAgents: commitWorkspaceAgentBootstrap,
-    startAgent: startRetainedChatAgent,
+    startAgent: (...args: Parameters<typeof startRetainedChatAgent>) =>
+      startRetainedChatAgent(...args),
+    listTaskStops: listWorkspaceTaskStops,
+    requireTaskStop: requireWorkspaceTaskStop,
+    originalTaskTurnNeverStarted: (
+      sqlite: Database.Database,
+      address: Parameters<typeof requireWorkspaceTaskStop>[1],
+      turnId: string
+    ) => {
+      const task = readAdmittedTaskForTurn(sqlite, address.workspaceId, turnId);
+      if (task?.taskId !== address.taskId || task.dbGeneration !== address.dbGeneration)
+        return false;
+      return Boolean(
+        drizzle(sqlite).get(sql`SELECT 1 FROM lifecycle_original_commits
+        WHERE request_id = ${turnId} AND owner_module = 'History' AND object_name = 'Turn'
+          AND edge_id IN ('T2', 'T3') AND NOT EXISTS (
+            SELECT 1 FROM lifecycle_original_commits WHERE request_id = ${turnId} AND owner_module = 'History'
+              AND object_name = 'Turn' AND edge_id = 'T1')`)
+      );
+    },
+    consumeTaskRetirement,
     admitTurn: (...args: Parameters<typeof admitTurnWithThreadBindingInTransaction>) =>
       admitTurnWithThreadBindingInTransaction(...args),
     transitionTurn: (...args: Parameters<typeof transitionTurnLifecycleInTransaction>) =>

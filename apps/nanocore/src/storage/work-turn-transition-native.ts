@@ -10,7 +10,24 @@ import {
 } from './lifecycle-commit-p03.js';
 import { controlProductEntries, controlTurns } from './schema/work-product.js';
 import { retainedTurnAgent, writeAgentScopes } from './workspace-agent-native.js';
-import { readWorkspaceTasks, settleWorkspaceTask } from './workspace-task-native.js';
+import {
+  readWorkspaceTasks,
+  retainTaskIngressProof,
+  settleWorkspaceTask,
+} from './workspace-task-native.js';
+
+/** Rechecks Task once after original Native retention; only a new terminal fact advances Goal. */
+export function consumeTaskRetirement(
+  sqlite: Database.Database,
+  native: Database.Database,
+  address: Parameters<typeof retainTaskIngressProof>[2],
+  timestamp: string
+): string | null {
+  const parent = retainTaskIngressProof(sqlite, native, address, timestamp);
+  if (!parent) return null;
+  advanceGoalForThread(sqlite, address.threadId, 'advance');
+  return parent.kind === 'goal' ? parent.goalId : null;
+}
 
 export type WorkTurnLifecycleEdgeId =
   | 'T2'

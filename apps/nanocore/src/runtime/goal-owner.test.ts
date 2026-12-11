@@ -813,6 +813,7 @@ describe('Proposed Plan eligibility', () => {
       originalKey,
       participantId,
       dbGeneration,
+      sandboxRuntimeId,
     };
   }
 
@@ -1058,6 +1059,47 @@ describe('Proposed Plan eligibility', () => {
         expect(after[table]).toEqual(before[table]);
       }
       expect(member.memberState()).toBe('closing');
+      expect(member.readJ2()).toBeNull();
+    } finally {
+      f.db.sqlite.close();
+    }
+  });
+
+  it('rr-agent-task-stop K6: boot settles the Task after its original member is quarantined', async () => {
+    const f = await runningChild();
+    try {
+      const member = await taskMember(f);
+      const { markSandboxStopLostInTransaction } =
+        await import('../storage/sandbox-allocation-native.js');
+      const timestamp = new Date().toISOString();
+      await f.store.completeTurn(f.coordinator.coordinatorTurnId, {
+        status: 'completed',
+        completedAt: timestamp,
+      });
+      await stopChild(f, 'Stop with one isolated member');
+      member.beginMemberStop(timestamp);
+      mutateAdmittedTestNanoHost(member.coreDb, (sqlite) => {
+        markSandboxStopLostInTransaction(sqlite, {
+          sandboxRuntimeId: member.sandboxRuntimeId,
+          timestamp: new Date().toISOString(),
+        });
+      });
+      if (f.store.getTurnById(f.turn.id).status === 'running') {
+        await f.store.completeTurn(f.turn.id, { status: 'completed', completedAt: timestamp });
+      }
+      const task = () => {
+        const raw = retainedThread(f.db, f.task.threadId)?.task_instances_json ?? '{}';
+        return JSON.parse(raw)[f.task.threadId];
+      };
+      const deadline = Date.parse(task().stopObligations.deadlineAt);
+      await new Promise((resolve) => setTimeout(resolve, Math.max(0, deadline - Date.now())));
+      await taskBoot(f, member.coreDb)();
+      expect(task()).toMatchObject({
+        state: 'Failed',
+        cleanup_unresolved: true,
+        unresolvedIds: expect.arrayContaining([member.participantId, member.sandboxRuntimeId]),
+      });
+      expect(member.sandboxState()).toMatchObject({ lifecycle_state: 'lost' });
       expect(member.readJ2()).toBeNull();
     } finally {
       f.db.sqlite.close();

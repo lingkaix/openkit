@@ -2,6 +2,13 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomUUID } from 'node:crypto';
 import { type BigIntStats, lstatSync, realpathSync, type Stats, statSync } from 'node:fs';
 import { lstat, realpath, stat } from 'node:fs/promises';
+import {
+  readTaskIngressProof,
+  readTaskRetirementAddressesForHarnessClose,
+  readTaskRetirementAddressesForJ2,
+  readTaskRetirementAddressesForSandboxStop,
+} from './task-execution-census.js';
+import { postTaskTerminalWake } from './task-terminal-wake.js';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
@@ -4727,6 +4734,25 @@ class ControlStoreWorkerClient {
             });
             if (result !== 'settled' && result !== 'replayed')
               throw new ControlStoreWorkerError('integrity', 'unknown');
+            if (
+              original.result.disposition === 'succeeded' &&
+              original.result.body.childState === 'absent'
+            ) {
+              // Native has acknowledged the original receipt. Boot covers a missed hint.
+              void Promise.resolve()
+                .then(async () => {
+                  const addresses = read((native) =>
+                    readTaskRetirementAddressesForHarnessClose(native, original.result)
+                  );
+                  if (addresses.state === 'ready')
+                    await Promise.allSettled(
+                      addresses.value.map((address) =>
+                        this.journal({ dataRoot: root }, { ...address, kind: 'task-retirement' })
+                      )
+                    );
+                })
+                .catch(() => {});
+            }
             return result;
           }),
         acknowledge: (input) =>
@@ -4742,6 +4768,20 @@ class ControlStoreWorkerClient {
           }),
         disposeIdleMembers: async (input) => {
           await writeHarnessTurn({ ...input, kind: 'sandbox.dispose-idle-members' });
+          if (input.priorEpoch) {
+            const addresses = read((native) => {
+              const original = readers.getWorkerBackendSession({ sqlite: native }, input.attemptId);
+              return original?.originalPlacement
+                ? readTaskRetirementAddressesForSandboxStop(native, original.originalPlacement.incarnationId)
+                : [];
+            });
+            if (addresses.state === 'ready')
+              void Promise.allSettled(
+                addresses.value.map((address) =>
+                  this.journal({ dataRoot: root }, { ...address, kind: 'task-retirement' })
+                )
+              );
+          }
         },
         claimIdleCaptureDrain: async (input) => {
           const result = await writeHarnessTurn({
@@ -5173,6 +5213,22 @@ class ControlStoreWorkerClient {
                     ).value
                 )
               );
+              if (value === 'released' && original.proof) {
+                const incarnationId = original.proof.hostDeleteReceipt.incarnationId;
+                void Promise.resolve()
+                  .then(async () => {
+                    const addresses = read((native) =>
+                      readTaskRetirementAddressesForSandboxStop(native, incarnationId)
+                    );
+                    if (addresses.state === 'ready')
+                      await Promise.allSettled(
+                        addresses.value.map((address) =>
+                          this.journal({ dataRoot: root }, { ...address, kind: 'task-retirement' })
+                        )
+                      );
+                  })
+                  .catch(() => {});
+              }
               if (value === 'released' || value === 'incomplete') return value;
               throw new ControlStoreWorkerError('integrity', 'unknown');
             }
@@ -7750,6 +7806,19 @@ class ControlStoreWorkerClient {
     });
     if (result !== 'true')
       throw new ControlStoreWorkerError('owner-recovery-required', 'not-committed');
+    // The original Native ACK and Workspace closeout are already committed. Boot retries any missed hint.
+    const addresses = this.readAdmittedNanoHost(dataRoot, (native) =>
+      readTaskRetirementAddressesForJ2(
+        native,
+        proof.membership?.originalMemberSet ?? [proof.claim.participantId]
+      )
+    );
+    if (addresses.state === 'ready')
+      void Promise.allSettled(
+        addresses.value.map((address) =>
+          this.journal({ dataRoot }, { ...address, kind: 'task-retirement' })
+        )
+      );
   }
 
   /** Borrows the exact admitted Workspace for a protected receipt journal operation. */
@@ -7829,11 +7898,132 @@ class ControlStoreWorkerClient {
   async journal(
     database:
       | string
-      | { readonly dataRoot: string; readonly attempt: SchedulerExecutionAttemptRecord },
+      | { readonly dataRoot: string; readonly attempt?: SchedulerExecutionAttemptRecord },
     input: ControlExecutionJournalInput
   ): Promise<string> {
     if (typeof database !== 'string') {
-      if (input.kind !== 'retain-original-create')
+      if (input.kind === 'task-retirement') {
+        const dataRoot = await realpath(database.dataRoot);
+        const owner = this.workspaceMutations(dataRoot);
+        const release = this.enterScope(owner, input.workspaceId, 'ordinary');
+        if (!release) throw new ControlStoreWorkerError('busy', 'not-committed');
+        try {
+          assertScopeAdmitted(dataRoot, 'workspace', input.workspaceId);
+          const scope = nativeProductScope(dataRoot, {
+            kind: 'workspace',
+            workspaceId: input.workspaceId,
+          });
+          if (
+            scope.path !==
+            nativeProductScope(dataRoot, scope.owner, undefined, input.dbGeneration).path
+          )
+            throw new ControlStoreWorkerError('precondition', 'not-committed');
+          const core = nativeProductScope(dataRoot, { kind: 'server' });
+          const coreDatabase = `core:${core.path}`;
+          const workspaceDatabase = `workspace:${scope.path}`;
+          await this.open({
+            database: coreDatabase,
+            path: core.path,
+            dataRoot,
+            create: false,
+            initialize: 'core',
+            productOwner: core.owner,
+            contentMount: core.contentMount,
+          });
+          await this.open({
+            database: workspaceDatabase,
+            path: scope.path,
+            dataRoot,
+            create: false,
+            initialize: 'workspace',
+            productOwner: scope.owner,
+            contentMount: scope.contentMount,
+          });
+          const status = await this.openServerOwner(dataRoot, nanoHostStoreDescriptor);
+          if (status.state !== 'ready') return 'null';
+          const nativeDatabase = `server-owner:${serverStoragePath(dataRoot, 'nanohost')}`;
+          const native = this.openings.get(nativeDatabase);
+          while (native?.nanoHostWriteAcknowledgement)
+            await native.nanoHostWriteAcknowledgement;
+          const coreIdentity = this.openings.get(coreDatabase)?.identity;
+          const workspaceIdentity = this.openings.get(workspaceDatabase)?.identity;
+          if (
+            !native?.acknowledged ||
+            !native.identity ||
+            native.openingRequestId === undefined ||
+            !coreIdentity ||
+            !workspaceIdentity ||
+            native.nanoHostWritePending
+          )
+            throw new ControlStoreWorkerError('owner-recovery-required', 'not-committed');
+          const seal = this.readAdmittedNanoHost(dataRoot, (sqlite) =>
+            readTaskIngressProof(sqlite, input)
+          );
+          if (seal.state !== 'ready')
+            throw new ControlStoreWorkerError('owner-recovery-required', 'not-committed');
+          if (!seal.value) {
+            const nativeIdentity = native.identity;
+            const nativeOpeningRequestId = native.openingRequestId;
+            const acknowledged = Promise.withResolvers<void>();
+            this.assertScopeProducerAdmission(nativeDatabase);
+            native.nanoHostWritePending = 'target-stable-write';
+            native.nanoHostWriteAcknowledgement = acknowledged.promise;
+            try {
+              await this.request(
+                {
+                  operation: 'nanohost-owner',
+                  database: nativeDatabase,
+                  openingRequestId: nativeOpeningRequestId,
+                  mutation: { kind: 'task-ingress-close', input, coreIdentity, workspaceIdentity },
+                },
+                undefined,
+                undefined,
+                undefined,
+                [],
+                undefined,
+                undefined,
+                undefined,
+                (mutation) => {
+                  this.assertScopeProducerAdmission(nativeDatabase);
+                  return (
+                    mutation.kind === 'task-ingress-close' &&
+                    !native.host.failed &&
+                    !native.retirement &&
+                    this.openings.get(nativeDatabase) === native &&
+                    native.identity === nativeIdentity &&
+                    this.openings.get(workspaceDatabase)?.identity === workspaceIdentity &&
+                    this.openings.get(coreDatabase)?.identity === coreIdentity
+                  );
+                }
+              );
+            } catch (error) {
+              if (error instanceof ControlStoreWorkerError && error.commit === 'unknown')
+                this.fail(native.host);
+              throw error;
+            } finally {
+              delete native.nanoHostWritePending;
+              delete native.nanoHostWriteAcknowledgement;
+              acknowledged.resolve();
+            }
+          }
+          // All Task proofs consumed below are immutable originals on the physically pinned Native owner.
+          const reply = await this.request({
+            operation: 'journal',
+            database: workspaceDatabase,
+            input,
+            nanoHostPeers: { coreIdentity, nanoHostIdentity: native.identity },
+          });
+          if (reply.operation !== 'journal')
+            throw new ControlStoreWorkerError('owner-recovery-required', 'not-committed');
+          const goalId: unknown = JSON.parse(reply.resultJson);
+          if (typeof goalId === 'string')
+            postTaskTerminalWake(this, dataRoot, input.workspaceId, goalId);
+          return reply.resultJson;
+        } finally {
+          release();
+        }
+      }
+      if (input.kind !== 'retain-original-create' || !database.attempt)
         throw new ControlStoreWorkerError('invalid-request', 'not-committed');
       return this.#postOriginalWorkspaceStop(database.dataRoot, database.attempt, input);
     }

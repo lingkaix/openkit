@@ -14,6 +14,7 @@ import type {
   PairingAuditReceipt,
 } from './communication-port.js';
 import type { NanoHostEpochInvalidation, NanoHostEpochReceipt } from './nanohost-port.js';
+import type { DurableOriginalCommitRecord } from './lifecycle-commit-p03.js';
 import type { ServerWorkIntent, ServerWorkReceipt } from './server-work-port.js';
 import type {
   StorageDecision,
@@ -34,6 +35,7 @@ export interface NanoHostCoreReads {
   readCreator(
     session: WorkerBackendSessionRecord
   ): StorageResult<'nanohost', NanoHostCreatorSession | null>;
+  readOriginalStop(requestId: string): StorageResult<'nanohost', DurableOriginalCommitRecord | null>;
   readResident(bindingRef: string): StorageResult<
     'nanohost',
     {

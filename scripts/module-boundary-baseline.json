@@ -1508,7 +1508,6 @@
       "apps/nanocore/src/storage/control-store-products.ts|prepareControlEntries": 1,
       "apps/nanocore/src/storage/control-store-products.ts|prepareControlItemAppend": 1,
       "apps/nanocore/src/storage/db.ts|WorkspaceDb": 1,
-      "apps/nanocore/src/storage/fs-layout.ts|workspaceDbPath": 1,
       "apps/nanocore/src/storage/immutable-content.ts|prepareRetainedProductJson": 1
     },
     "apps/nanocore/src/goal-operation-implementations.ts": {
@@ -1610,7 +1609,6 @@
       "apps/nanocore/src/storage/fs-layout.ts|ensureLayout": 1,
       "apps/nanocore/src/storage/fs-layout.ts|readDataRootLayoutMarker": 1,
       "apps/nanocore/src/storage/fs-layout.ts|resolveDataRootPath": 1,
-      "apps/nanocore/src/storage/fs-layout.ts|workspaceDbPath": 1,
       "apps/nanocore/src/storage/index-rebuild.ts|rebuildInvalidExistingWorkspaceDerivedIndexes": 1,
       "apps/nanocore/src/storage/migrate.ts|applyMigrations": 1,
       "apps/nanocore/src/storage/migrate.ts|listAppliedMigrationIds": 1,
@@ -2010,7 +2008,6 @@
       "apps/nanocore/src/storage/db.ts|WorkspaceDb": 1,
       "apps/nanocore/src/storage/db.ts|bindCoreSqlite": 1,
       "apps/nanocore/src/storage/fs-layout.ts|coreDbPath": 1,
-      "apps/nanocore/src/storage/fs-layout.ts|workspaceDbPath": 1,
       "apps/nanocore/src/storage/immutable-content-read.ts|readImmutableContentBytes": 1,
       "apps/nanocore/src/storage/workspace-file-records.ts|nativeProductScope": 1,
       "apps/nanocore/src/storage/workspace-file-records.ts|readNativeProductPages": 1
@@ -2366,7 +2363,6 @@
       "apps/nanocore/src/storage/fs-layout.ts|ensureLayoutDirectories": 1,
       "apps/nanocore/src/storage/fs-layout.ts|ensureWorkspaceLayout": 1,
       "apps/nanocore/src/storage/fs-layout.ts|resolveDataRootPath": 1,
-      "apps/nanocore/src/storage/fs-layout.ts|workspaceDbPath": 1,
       "apps/nanocore/src/storage/fs-layout.ts|workspaceGenerationPath": 1,
       "apps/nanocore/src/storage/immutable-content-read.ts|readImmutableContentBytes": 1,
       "apps/nanocore/src/storage/immutable-content.ts|pendingPlanStagePath": 1,
@@ -3063,8 +3059,7 @@
       "apps/nanocore/src/storage/db.ts|openAdmittedWorkspaceReadDb": 1,
       "apps/nanocore/src/storage/db.ts|openUserReadDb": 1,
       "apps/nanocore/src/storage/fs-layout.ts|readDataRootLayoutMarker": 1,
-      "apps/nanocore/src/storage/fs-layout.ts|userDbPath": 1,
-      "apps/nanocore/src/storage/fs-layout.ts|workspaceDbPath": 1
+      "apps/nanocore/src/storage/fs-layout.ts|userDbPath": 1
     },
     "apps/nanocore/src/retrieval-service.ts": {
       "apps/nanocore/src/storage/artifacts/worker-credential-scan.ts|FileDigestWindowScanInput": 1,
@@ -3099,7 +3094,6 @@
     "apps/nanocore/src/runtime/aep-snapshot-ledger.ts": {
       "apps/nanocore/src/storage/canonical-write-capacity.ts|writeFileAtomic": 1,
       "apps/nanocore/src/storage/db.ts|WorkspaceDb": 1,
-      "apps/nanocore/src/storage/fs-layout.ts|workspaceDbPath": 1,
       "apps/nanocore/src/storage/workspace-file-records.ts|AgentEnvironmentPackageSnapshotReadRecord": 2,
       "apps/nanocore/src/storage/workspace-file-records.ts|AgentEnvironmentPackageSnapshotRecord": 2,
       "apps/nanocore/src/storage/workspace-file-records.ts|AgentEnvironmentSnapshotReadError": 1,
@@ -3148,7 +3142,6 @@
       "apps/nanocore/src/storage/control-store-product-records.ts|readProduct": 1,
       "apps/nanocore/src/storage/db.ts|CoreDb": 1,
       "apps/nanocore/src/storage/db.ts|openWorkspaceReadDb": 1,
-      "apps/nanocore/src/storage/fs-layout.ts|workspaceDbPath": 1,
       "apps/nanocore/src/storage/workspace-import-authority.ts|isTargetIssuedEffectAuthority": 1,
       "apps/nanocore/src/vault-injection-plans.ts|createVaultInjectionPlan": 1,
       "apps/nanocore/src/vault-injection-receipts.ts|CreateVaultInjectionReceiptInput": 1,
@@ -3176,7 +3169,6 @@
       "apps/nanocore/src/storage/db.ts|serverStoragePath": 1,
       "apps/nanocore/src/storage/db.ts|withStoppedServerOwnerReadConnection": 1,
       "apps/nanocore/src/storage/fs-layout.ts|readDataRootLayoutMarker": 1,
-      "apps/nanocore/src/storage/fs-layout.ts|workspaceDbPath": 1,
       "apps/nanocore/src/storage/fs-layout.ts|workspaceGenerationPath": 1,
       "apps/nanocore/src/storage/server-thread-records.ts|loadServerThreadRecords": 1,
       "apps/nanocore/src/storage/workspace-file-records.ts|assertSafeWorkspacePathSegment": 1,
@@ -3403,7 +3395,6 @@
       "apps/nanocore/src/storage/control-store-worker-client.ts|getControlStoreWorkerClient": 1,
       "apps/nanocore/src/storage/db.ts|CoreDb": 1,
       "apps/nanocore/src/storage/db.ts|WorkspaceDb": 1,
-      "apps/nanocore/src/storage/fs-layout.ts|workspaceDbPath": 1,
       "apps/nanocore/src/storage/immutable-content.ts|prepareRetainedProductJson": 1,
       "apps/nanocore/src/storage/workspace-file-records.ts|nativeProductScope": 1
     },
@@ -4414,7 +4405,6 @@
       "apps/nanocore/src/storage/db.ts|WorkspaceDb": 1,
       "apps/nanocore/src/storage/db.ts|bindWorkspaceSqlite": 1,
       "apps/nanocore/src/storage/db.ts|openAdmittedWorkspaceReadDb": 1,
-      "apps/nanocore/src/storage/fs-layout.ts|workspaceDbPath": 1,
       "apps/nanocore/src/storage/index-rebuild.ts|prepareKnowledgeRetrievalTraceRead": 1,
       "apps/nanocore/src/storage/index-rebuild.ts|resolveWorkspaceKnowledgeRetrievalPages": 1,
       "apps/nanocore/src/storage/nanohost-observation.ts|requireNanoHostObservation": 1,
@@ -5197,7 +5187,6 @@
       "apps/nanocore/src/storage/db.ts|WorkspaceDb": 1,
       "apps/nanocore/src/storage/db.ts|bindWorkspaceSqlite": 1,
       "apps/nanocore/src/storage/db.ts|withStoppedServerOwnerReadConnection": 1,
-      "apps/nanocore/src/storage/fs-layout.ts|workspaceDbPath": 1,
       "apps/nanocore/src/storage/immutable-content.ts|prepareRetainedProductJson": 1,
       "apps/nanocore/src/storage/workspace-capture-protection.ts|endCaptureInDb": 1,
       "apps/nanocore/src/storage/workspace-capture-protection.ts|inspectCapture": 1,
@@ -6206,8 +6195,7 @@
       "apps/nanocore/src/storage/control-store-products.ts|assertControlProductWriter": 1,
       "apps/nanocore/src/storage/db.ts|CoreDb": 1,
       "apps/nanocore/src/storage/db.ts|bindWorkspaceSqlite": 1,
-      "apps/nanocore/src/storage/db.ts|readWorkspaceLifecycle": 1,
-      "apps/nanocore/src/storage/fs-layout.ts|workspaceDbPath": 1
+      "apps/nanocore/src/storage/db.ts|readWorkspaceLifecycle": 1
     },
     "apps/nanocore/src/storage/immutable-content-read.ts": {
       "apps/nanocore/src/storage/control-store-product-records.ts|ControlProductContentMount": 1,
@@ -6764,7 +6752,6 @@
       "apps/nanocore/src/storage/db.ts|CoreDb": 1,
       "apps/nanocore/src/storage/db.ts|WorkspaceDb": 1,
       "apps/nanocore/src/storage/db.ts|bindWorkspaceSqlite": 1,
-      "apps/nanocore/src/storage/fs-layout.ts|workspaceDbPath": 1,
       "apps/nanocore/src/storage/native-thread-login.ts|NATIVE_THREAD_LOGIN_FEATURE": 1,
       "apps/nanocore/src/storage/native-thread-login.ts|NativeThreadRequiredFeaturesSchema": 1,
       "apps/nanocore/src/storage/native-thread-login.ts|registerNativeThreadLoginValidity": 1,
@@ -6902,7 +6889,6 @@
       "apps/nanocore/src/storage/db.ts|readWorkspaceLifecycleAtRoot": 1,
       "apps/nanocore/src/storage/db.ts|withStoppedServerOwnerReadConnection": 1,
       "apps/nanocore/src/storage/fs-layout.ts|readDataRootLayoutMarker": 1,
-      "apps/nanocore/src/storage/fs-layout.ts|workspaceDbPath": 1,
       "apps/nanocore/src/storage/fs-layout.ts|workspaceFileDbPath": 1,
       "apps/nanocore/src/storage/migrate.ts|assertNativeBaseline": 1,
       "apps/nanocore/src/storage/migrate.ts|assertSupportedNativeLedger": 1,
@@ -7046,7 +7032,6 @@
       "apps/nanocore/src/storage/fs-layout.ts|assertWorkspaceWorkOwner": 1,
       "apps/nanocore/src/storage/fs-layout.ts|ensureLayoutDirectories": 1,
       "apps/nanocore/src/storage/fs-layout.ts|ensureWorkspaceLayoutRoot": 1,
-      "apps/nanocore/src/storage/fs-layout.ts|workspaceDbPath": 1,
       "apps/nanocore/src/storage/fs-layout.ts|workspaceFileDbPath": 1,
       "apps/nanocore/src/storage/fs-layout.ts|workspaceGenerationPath": 1,
       "apps/nanocore/src/storage/immutable-content-read.ts|readImmutableContentBytes": 1,
@@ -7106,8 +7091,7 @@
       "apps/nanocore/src/storage/db.ts|openWorkspaceReadDb": 1,
       "apps/nanocore/src/storage/db.ts|readWorkspaceLifecycle": 1,
       "apps/nanocore/src/storage/db.ts|tryOpenImmutableArchivedWorkspaceDb": 1,
-      "apps/nanocore/src/storage/fs-layout.ts|readDataRootLayoutMarker": 1,
-      "apps/nanocore/src/storage/fs-layout.ts|workspaceDbPath": 1
+      "apps/nanocore/src/storage/fs-layout.ts|readDataRootLayoutMarker": 1
     },
     "apps/nanocore/src/storage/workspace-materialization-records.ts": {
       "apps/nanocore/src/runtime/runtime-evidence.ts|recordMaterializationRuntimeEvidence": 1,
@@ -7119,7 +7103,6 @@
       "apps/nanocore/src/storage/db.ts|assertSelectedWorkspaceWritable": 1,
       "apps/nanocore/src/storage/db.ts|bindWorkspaceSqlite": 1,
       "apps/nanocore/src/storage/db.ts|openWorkspaceReadDb": 1,
-      "apps/nanocore/src/storage/fs-layout.ts|workspaceDbPath": 1,
       "apps/nanocore/src/storage/workspace-capture-protection.ts|abandonCapture": 1,
       "apps/nanocore/src/storage/workspace-capture-protection.ts|inspectCapture": 1
     },
@@ -7154,8 +7137,7 @@
       "apps/nanocore/src/storage/db.ts|WorkspaceDb": 1,
       "apps/nanocore/src/storage/db.ts|bindCoreSqlite": 1,
       "apps/nanocore/src/storage/db.ts|openWorkspaceReadDb": 1,
-      "apps/nanocore/src/storage/fs-layout.ts|coreDbPath": 1,
-      "apps/nanocore/src/storage/fs-layout.ts|workspaceDbPath": 1
+      "apps/nanocore/src/storage/fs-layout.ts|coreDbPath": 1
     },
     "apps/nanocore/src/storage/workspace-reconciliation-decision.ts": {
       "apps/nanocore/src/lib/store-errors.ts|StoreRecordNotFoundError": 1,
@@ -7293,7 +7275,6 @@
       "apps/nanocore/src/storage/db.ts|readWorkspaceLifecycleAtRoot": 1,
       "apps/nanocore/src/storage/fs-layout.ts|ensureLayout": 1,
       "apps/nanocore/src/storage/fs-layout.ts|userDbPath": 1,
-      "apps/nanocore/src/storage/fs-layout.ts|workspaceDbPath": 1,
       "apps/nanocore/src/storage/migrate.ts|applyScopedMigrations": 1
     },
     "apps/nanocore/src/storage/workspace-takeover-codecs.ts": {
@@ -7809,7 +7790,6 @@
       "apps/nanocore/src/storage/db.ts|bindWorkspaceSqlite": 1,
       "apps/nanocore/src/storage/db.ts|listExistingWorkspaceDatabaseScopes": 1,
       "apps/nanocore/src/storage/db.ts|openAdmittedWorkspaceReadDb": 1,
-      "apps/nanocore/src/storage/fs-layout.ts|workspaceDbPath": 1,
       "apps/nanocore/src/storage/standalone-audit-codecs.ts|SECURITY_CANARY_AUDIT_FACT": 1,
       "apps/nanocore/src/storage/work-observations.ts|readAdmittedObservationCutoff": 1,
       "apps/nanocore/src/vault/server-mcp-authority.ts|isCurrentServerMcpMaterial": 1,

@@ -149,6 +149,7 @@ const emptyDrainingOwner: NanoHostCoreReads = {
   readBackendSession: () => ({ state: 'ready', value: null }),
   readResident: () => ({ state: 'ready', value: null }),
   listDrainingResidents: () => ({ state: 'ready', value: { bindings: [], next: null } }),
+  readOriginalStop: () => ({ state: 'ready', value: null }),
 };
 
 describe('Core execution candidate discovery', () => {

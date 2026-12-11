@@ -401,6 +401,7 @@ import {
 } from './fs-layout.js';
 import { HarnessLifecycleRefusal } from './harness-lifecycle-codecs.js';
 import { applyControlHarnessLifecycle } from './harness-lifecycle-native.js';
+import { sealTaskParticipantIngress } from './sandbox-participant-native.js';
 import { pendingPlanStagePath, prepareRetainedProductJson } from './immutable-content.js';
 import {
   applyAppMigrations,
@@ -2305,8 +2306,30 @@ function applyNanoHostOwnerMutation(
       if (value !== null) throw new ControlProductPreconditionError();
       return { kind: mutation.kind, value };
     }
+    case 'task-ingress-close':
     case 'harness-turn-lifecycle':
       return withNanoHostCore(owner, mutation.coreIdentity, (coreDb) => {
+        if (mutation.kind === 'task-ingress-close') {
+          const input = mutation.input;
+          if (
+            readWorkspaceLifecycle(coreDb.sqlite, input.workspaceId)?.generation !== input.dbGeneration
+          )
+            throw new ControlProductPreconditionError();
+          // This explicit close command, not the poll/result path, rechecks the original Workspace stop.
+          return withCurrentPeerRead(
+            workspaceDbPath(coreDb.dataRoot, input.workspaceId),
+            mutation.workspaceIdentity,
+            (workspace) => {
+              workLifecycleOwner.requireTaskStop(workspace, input);
+              sealTaskParticipantIngress(
+                sqlite,
+                { ...input, timestamp: new Date().toISOString() },
+                (turnId) => workLifecycleOwner.originalTaskTurnNeverStarted(workspace, input, turnId)
+              );
+              return { kind: mutation.kind, value: null };
+            }
+          );
+        }
         const input = mutation.input;
         if (
           input.kind === 'sandbox.remove-by-binding' ||
@@ -2883,6 +2906,10 @@ function requestLanes(owner: OwnedDatabase, request: WriteCommand): ReadonlySet<
     pending(input.pending);
   };
   const journal = (input: Extract<WriteCommand, { operation: 'journal' }>['input']) => {
+    if (input.kind === 'task-retirement') {
+      lanes.add(`task:${input.taskId}`);
+      return;
+    }
     if (input.kind === 'retain-original-stop' || input.kind === 'retain-original-create') {
       lanes.add(input.turnId);
       return;
@@ -3846,23 +3873,47 @@ const transactionHandlers: {
     const workspace = owner.scopeDb;
     const input = request.input;
     const resultJson =
-      input.kind === 'retain-original-stop' || input.kind === 'retain-original-create'
+      input.kind === 'task-retirement'
         ? (() => {
-            if (!request.nanoHostPeers) throw new ControlProductPreconditionError();
+            if (!request.nanoHostPeers || workspace.workspaceId !== input.workspaceId)
+              throw new ControlProductPreconditionError();
             return withWorkspaceNanoHostProof(
               workspace,
               request.nanoHostPeers,
-              ({ core, native }) =>
-                retainOriginalNanoHostStopInWorkspace(
-                  workspace,
-                  core,
-                  native,
-                  requireOriginalWorkspaceTurnOwner,
-                  input
+              ({ core, native }) => {
+                if (
+                  readWorkspaceLifecycle(core.sqlite, input.workspaceId)?.generation !==
+                  input.dbGeneration
                 )
+                  throw new ControlProductPreconditionError();
+                return JSON.stringify(
+                  workLifecycleOwner.consumeTaskRetirement(
+                    workspace.sqlite,
+                    native,
+                    input,
+                    new Date().toISOString()
+                  )
+                );
+              }
             );
           })()
-        : applyControlExecutionJournal(workspace, input, requireOriginalWorkspaceTurnOwner);
+        : input.kind === 'retain-original-stop' || input.kind === 'retain-original-create'
+          ? (() => {
+              if (!request.nanoHostPeers) throw new ControlProductPreconditionError();
+              return withWorkspaceNanoHostProof(
+                workspace,
+                request.nanoHostPeers,
+                ({ core, native }) =>
+                  retainOriginalNanoHostStopInWorkspace(
+                    workspace,
+                    core,
+                    native,
+                    requireOriginalWorkspaceTurnOwner,
+                    input
+                  )
+              );
+            })()
+          : applyControlExecutionJournal(workspace, input, requireOriginalWorkspaceTurnOwner);
     return {
       version: CONTROL_WORKER_VERSION,
       id: request.id,

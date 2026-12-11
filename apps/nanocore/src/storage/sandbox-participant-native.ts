@@ -1,9 +1,194 @@
 import { isEntityId, verifyLifecycleGate, verifyObjectFactGate } from '@openkit/protocol';
 import type Database from 'better-sqlite3';
+import { sql } from 'drizzle-orm';
+import { drizzle } from 'drizzle-orm/better-sqlite3';
 import { nanoHostSandboxId } from '../runtime/nanohost-effect-identity.js';
-import { commitInSingleFileTransaction } from './lifecycle-commit-p03.js';
+import {
+  commitInSingleFileTransaction,
+  readDurableOriginalCommitByKey,
+  recordDurableOriginalCommitInTransaction,
+} from './lifecycle-commit-p03.js';
 
 const DEFAULT_IDLE_TTL_MS = 300_000;
+
+function taskIngressKey(workspaceId: string, dbGeneration: number, taskId: string) {
+  return `task-ingress-scope:${JSON.stringify([workspaceId, dbGeneration, taskId])}`;
+}
+
+/** Closes the addressed Task ingress against JOIN/BIND, retaining its original full Native member census. */
+export function sealTaskParticipantIngress(
+  sqlite: Database.Database,
+  input: {
+    workspaceId: string;
+    dbGeneration: number;
+    taskId: string;
+    threadId: string;
+    stopOriginalKey: string;
+    timestamp: string;
+  },
+  originalTurnNeverStarted?: (turnId: string) => boolean
+): void {
+  const scopeKey = taskIngressKey(input.workspaceId, input.dbGeneration, input.taskId);
+  const originalKey = `task-ingress-close:${input.stopOriginalKey}`;
+  commitInSingleFileTransaction(
+    sqlite,
+    (db) => {
+      const fence = readDurableOriginalCommitByKey(db, scopeKey);
+      if (fence) {
+        const existing = readDurableOriginalCommitByKey(db, originalKey);
+        if (
+          JSON.parse(fence.intentJson).originalKey !== originalKey ||
+          existing?.committedState !== 'Closed'
+        )
+          throw new Error('Task ingress cannot replace its original seal.');
+        return { kind: 'idempotent', value: undefined };
+      }
+      const members = drizzle(db).all<{
+        participantId: string;
+        launchRef: string;
+        incarnationId: string;
+        runOccurrenceId: string;
+        turnId: string;
+        harnessId: string;
+        bindingId: string;
+        state: string;
+        epoch: string | null;
+        hostId: string | null;
+        hostTargetId: string | null;
+        revision: number | null;
+      }>(sql`SELECT p.participant_id AS participantId, p.original_launch_ref AS launchRef,
+      p.sandbox_incarnation AS incarnationId, p.run_occurrence_id AS runOccurrenceId,
+      p.turn_id AS turnId, p.harness_instance_id AS harnessId,
+      p.agent_session_runtime_binding_id AS bindingId, p.state,
+      s.origin_physical_epoch AS epoch, s.membership_revision AS revision, h.identity_id AS hostId,
+      s.runtime_target_id AS hostTargetId
+      FROM sandbox_participants p LEFT JOIN sandbox_runtime_records s ON s.sandbox_runtime_id = p.sandbox_incarnation
+      LEFT JOIN nanohost_runtime_targets h ON h.target_id = s.runtime_target_id
+      WHERE p.workspace_id = ${input.workspaceId} AND p.db_generation = ${input.dbGeneration}
+        AND p.task_id = ${input.taskId} ORDER BY p.participant_id`);
+      return { kind: 'proceed', evidence: members };
+    },
+    (members) => {
+      if (
+        members.some(
+          (member) =>
+            !member.epoch || !member.hostId || !member.hostTargetId || member.revision === null
+        )
+      )
+        throw new Error('Task ingress member has missing original placement evidence.');
+    },
+    (db, members) => {
+      for (const member of members) {
+        const joinKey = `participant-join:${member.launchRef}`;
+        const join = readDurableOriginalCommitByKey(db, joinKey);
+        if (
+          join?.ownerModule !== 'Execution' ||
+          join.committedState !== 'Claimed' ||
+          JSON.parse(join.intentJson).participantId !== member.participantId
+        )
+          throw new Error('Task ingress member is missing its original JOIN.');
+        if (member.state === 'claimed')
+          closeSandboxParticipantInTransaction(db, {
+            workspaceId: input.workspaceId,
+            dbGeneration: input.dbGeneration,
+            sandboxRuntimeId: member.incarnationId,
+            participantId: member.participantId,
+            phase: 'begin',
+            timestamp: input.timestamp,
+          });
+        if (member.state === 'disposed' || !originalTurnNeverStarted?.(member.turnId)) continue;
+        // A JOIN and its queued session.open share one transaction. The dispatch grant changes
+        // this same slot and installs credentials; only an untouched slot can be withdrawn here.
+        const withdrawn = drizzle(db).get<{ sequence: number }>(sql`
+          UPDATE harness_instance_records SET operation_state = 'idle', operation = NULL,
+            operation_id = NULL, operation_sequence = NULL, command_body_json = NULL,
+            command_fingerprint = NULL, drain_state = 'draining', updated_at = ${input.timestamp}
+          WHERE harness_instance_id = ${member.harnessId} AND sandbox_runtime_id = ${member.incarnationId}
+            AND operation = 'session.open' AND operation_id = ${member.launchRef}
+            AND operation_state = 'queued' AND operation_sequence = next_sequence AND active_turn_count = 0
+            AND EXISTS (SELECT 1 FROM agent_session_runtime_bindings b
+              WHERE b.agent_session_runtime_binding_id = ${member.bindingId}
+                AND b.harness_instance_id = ${member.harnessId} AND b.lifecycle_state = 'opening'
+                AND b.inference_loopback_credential_digest IS NULL AND b.capability_loopback_credential_digest IS NULL)
+          RETURNING next_sequence AS sequence`);
+        if (!withdrawn) continue;
+        const key = `participant-never-sent:${member.launchRef}`;
+        recordDurableOriginalCommitInTransaction(db, {
+          originalKey: key,
+          ownerModule: 'Execution',
+          objectName: 'SandboxParticipant',
+          committedState: 'NeverSent',
+          committedAt: input.timestamp,
+          intent: {
+            participantId: member.participantId,
+            incarnationId: member.incarnationId,
+            runOccurrenceId: member.runOccurrenceId,
+            launchRef: member.launchRef,
+            sequence: withdrawn.sequence,
+          },
+        });
+        const proof = readDurableOriginalCommitByKey(db, key)!;
+        closeSandboxParticipantInTransaction(db, {
+          workspaceId: input.workspaceId,
+          dbGeneration: input.dbGeneration,
+          sandboxRuntimeId: member.incarnationId,
+          participantId: member.participantId,
+          phase: 'dispose',
+          timestamp: input.timestamp,
+          cover: {
+            kind: 'never-sent',
+            originalKey: key,
+            sequence: withdrawn.sequence,
+            digest: proof.receiptDigest,
+            outputDispositionRefs: [],
+          },
+        });
+      }
+      recordDurableOriginalCommitInTransaction(db, {
+        originalKey: scopeKey,
+        ownerModule: 'Execution',
+        objectName: 'SandboxParticipant',
+        committedState: 'Closed',
+        intent: { originalKey },
+        committedAt: input.timestamp,
+      });
+    },
+    (members) => ({
+      originalKey,
+      ownerModule: 'Execution',
+      objectName: 'SandboxParticipant',
+      committedState: 'Closed',
+      committedAt: input.timestamp,
+      intent: {
+        workspaceId: input.workspaceId,
+        dbGeneration: input.dbGeneration,
+        taskId: input.taskId,
+        threadId: input.threadId,
+        stopOriginalKey: input.stopOriginalKey,
+        revision: Math.max(0, ...members.map((member) => member.revision ?? 0)),
+        members: members.map(
+          ({
+            participantId,
+            launchRef,
+            incarnationId,
+            runOccurrenceId,
+            epoch,
+            hostId,
+            hostTargetId,
+          }) => ({
+            participantId,
+            originalKey: `participant-join:${launchRef}`,
+            incarnationId,
+            runOccurrenceId,
+            epoch,
+            hostId,
+            hostTargetId,
+          })
+        ),
+      },
+    })
+  );
+}
 
 function addIsoOffset(timestamp: string, offsetMs: number): string {
   const parsed = Date.parse(timestamp);
@@ -303,6 +488,14 @@ export function joinSandboxParticipantInTransaction(
   return commitInSingleFileTransaction(
     sqlite,
     (db) => {
+      if (
+        input.taskId &&
+        readDurableOriginalCommitByKey(
+          db,
+          taskIngressKey(input.workspaceId, input.dbGeneration, input.taskId)
+        )
+      )
+        throw new Error('Task ingress is closed to new JOIN.');
       const sandbox = db
         .prepare(
           `SELECT sandbox_runtime_id AS sandboxRuntimeId, runtime_target_id AS runtimeTargetId,
@@ -632,6 +825,13 @@ export function closeSandboxParticipantInTransaction(
     readonly phase: 'begin' | 'dispose';
     /** Original S12/S13 cover committed by the enclosing whole-Stop transaction. */
     readonly wholeStopOriginalKey?: string;
+    readonly cover?: {
+      readonly kind: 'exact-member' | 'never-sent';
+      readonly originalKey: string;
+      readonly sequence?: number;
+      readonly digest: string;
+      readonly outputDispositionRefs: readonly string[];
+    };
     readonly idleExpiresAt?: string;
     readonly timestamp: string;
   }
@@ -714,6 +914,21 @@ export function closeSandboxParticipantInTransaction(
       }
       if (member.state !== 'closing') {
         throw new Error('SandboxParticipant J2 requires Closing state.');
+      }
+      if (member.taskId && !input.cover && !input.wholeStopOriginalKey) {
+        throw new Error('Task member J2 requires its original member or whole Stop cover.');
+      }
+      if (member.taskId && input.cover?.kind === 'exact-member') {
+        const outputKey = `participant-output:${input.participantId}`;
+        const capture = readDurableOriginalCommitByKey(db, outputKey);
+        if (
+          capture?.ownerModule !== 'Execution' ||
+          capture.committedState !== 'Captured' ||
+          input.cover.outputDispositionRefs.length !== 1 ||
+          input.cover.outputDispositionRefs[0] !== outputKey ||
+          JSON.parse(capture.intentJson).incarnationId !== input.sandboxRuntimeId
+        )
+          throw new Error('Task member close requires its original output disposition.');
       }
       const remaining = db
         .prepare(
@@ -825,7 +1040,13 @@ export function closeSandboxParticipantInTransaction(
         returnedToReady: result.returnedToReady,
         ...(edgeId === 'J2' ? { workspaceId, dbGeneration, taskId, runOccurrenceId } : {}),
         ...(edgeId === 'J2' && input.wholeStopOriginalKey
-          ? { wholeStopOriginalKey: input.wholeStopOriginalKey }
+          ? {
+              wholeStopOriginalKey: input.wholeStopOriginalKey,
+              coverRef: { kind: 'whole-stop', originalKey: input.wholeStopOriginalKey },
+            }
+          : {}),
+        ...(edgeId === 'J2' && input.cover
+          ? { coverRef: input.cover, outputDispositionRefs: input.cover.outputDispositionRefs }
           : {}),
       },
       committedAt: input.timestamp,

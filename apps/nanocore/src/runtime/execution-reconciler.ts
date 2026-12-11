@@ -240,7 +240,7 @@ export class ExecutionReconciler {
       })
     )
       throw new Error('Idle cleanup join has no exact retained backend owner.');
-    let deleted: Extract<NanoHostClaimedCleanupResult, { kind: 'idle-deleted' }> | undefined;
+    let deleted: NonNullable<ReturnType<typeof readConsumedIdleDelete>> | undefined;
     let residentBinding: string | undefined;
     const creator = readIdleCreator(nanoHost, session);
     for (const operation of ['bridge.close', 'sandbox.delete'] as const) {
@@ -281,6 +281,24 @@ export class ExecutionReconciler {
         deleted = readConsumedIdleDelete(db, session, creator) ?? undefined;
     }
     if (residentBinding !== undefined && deleted) {
+      const stop = nanoHost.readOriginalStop(deleted.requestId);
+      if (
+        stop.state === 'ready' &&
+        stop.value?.ownerModule === 'Execution' &&
+        stop.value.objectName === 'Sandbox' &&
+        stop.value.committedState === 'Stopped' &&
+        stop.value.requestId === deleted.requestId &&
+        (stop.value.edgeId === 'S12' || stop.value.edgeId === 'S13')
+      ) {
+        const exact = JSON.parse(stop.value.intentJson);
+        if (
+          exact.sandboxBindingRef === residentBinding &&
+          exact.sandboxRuntimeId === deleted.result.incarnationId &&
+          exact.originPhysicalEpoch === session.originPhysicalEpoch &&
+          exact.proofKind === 'stopped_ack'
+        )
+          return deleted;
+      }
       const resident = nanoHost.readResident(residentBinding);
       if (resident.state === 'ready' && resident.value === null) return deleted;
     }

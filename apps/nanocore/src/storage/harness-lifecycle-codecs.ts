@@ -270,6 +270,13 @@ const harnessLifecycleInputSchema = z.discriminatedUnion('kind', [
           agentId: identity,
           packageSnapshotId: identity,
           exposureDigest: z.string().regex(/^sha256:[0-9a-f]{64}$/),
+          task: z
+            .strictObject({
+              taskId: identity,
+              dbGeneration: z.number().int().positive(),
+              goalId: identity.nullable(),
+            })
+            .optional(),
         })
         .optional(),
       prepared: z.object({ command, wireBody: body }).strict(),

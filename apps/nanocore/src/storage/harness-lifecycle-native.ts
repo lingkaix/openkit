@@ -35,7 +35,10 @@ import {
   ControlHarnessLifecycleInputSchema,
   HarnessLifecycleRefusal,
 } from './harness-lifecycle-codecs.js';
-import { commitInSingleFileTransaction } from './lifecycle-commit-p03.js';
+import {
+  commitInSingleFileTransaction,
+  recordDurableOriginalCommitInTransaction,
+} from './lifecycle-commit-p03.js';
 import { matchesNanoHostCleanupInspection } from './nanohost-recovery-native.js';
 import {
   expireAllocatingSandboxesInTransaction,
@@ -651,6 +654,7 @@ function claimIdleCaptureDrain(
     throw new Error('Warm handoff does not match the exact idle participant.');
   let workspaceReader: ReturnType<typeof openControlStoreProductReadHandle> | undefined;
   let residentCapabilityIds: readonly string[];
+  let collectionIds: readonly string[];
   try {
     workspaceReader = openControlStoreProductReadHandle(
       workspaceDbPath(coreDb.dataRoot, binding.workspaceId),
@@ -661,7 +665,12 @@ function claimIdleCaptureDrain(
       coreDb.dataRoot,
       binding.workspaceId
     );
-    verifyWorkspaceCaptureAtGateInDb(workspaceDb, anchor, 'successor', input.successorAttemptId);
+    collectionIds = verifyWorkspaceCaptureAtGateInDb(
+      workspaceDb,
+      anchor,
+      'successor',
+      input.successorAttemptId
+    ).map(({ identity }) => identity.collectionId);
     residentCapabilityIds = requireAgentEnvironmentPackageSnapshot(
       workspaceDb,
       binding.workspaceId,
@@ -684,6 +693,19 @@ function claimIdleCaptureDrain(
   });
   if (!records.claimIdleCaptureDrainRecord(owner, input))
     throw new Error('Idle capture drain ownership changed.');
+  recordDurableOriginalCommitInTransaction(owner.sqlite, {
+    originalKey: `participant-output:${participant.id}`,
+    ownerModule: 'Execution',
+    objectName: 'SandboxParticipant',
+    committedState: 'Captured',
+    intent: {
+      participantId: participant.id,
+      incarnationId: participant.incarnationId,
+      harnessInstanceId: input.harnessInstanceId,
+      collectionIds,
+    },
+    committedAt: new Date().toISOString(),
+  });
   closeSandboxParticipantInTransaction(owner.sqlite, {
     sandboxRuntimeId: participant.incarnationId,
     participantId: participant.id,

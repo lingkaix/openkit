@@ -1,5 +1,7 @@
 import { verifyLifecycleGate, verifyObjectFactGate } from '@openkit/protocol';
 import type Database from 'better-sqlite3';
+import { sql } from 'drizzle-orm';
+import { drizzle } from 'drizzle-orm/better-sqlite3';
 import { nanoHostSandboxId } from '../runtime/nanohost-effect-identity.js';
 import {
   getWorkerStorageBinding,
@@ -12,6 +14,7 @@ import {
 import {
   commitInSingleFileTransaction,
   readDurableOriginalCommitByKey,
+  recordDurableOriginalCommitInTransaction,
   registerHostLossCommitHook,
 } from './lifecycle-commit-p03.js';
 import { closeSandboxParticipantInTransaction } from './sandbox-participant-native.js';
@@ -552,14 +555,25 @@ export function quarantineHostSandboxesOnLoss(
       }
     },
     (db, plan) => {
-      for (const { row, claimedMembers } of plan) {
-        db.prepare(
-          `UPDATE sandbox_runtime_records
+      for (const { row, mapped, claimedMembers } of plan) {
+        const changed = drizzle(db).run(sql`UPDATE sandbox_runtime_records
            SET lifecycle_state = 'lost', health_state = 'unknown', drain_state = 'draining',
-               cleanup_state = 'unknown', updated_at = ?
-           WHERE sandbox_runtime_id = ? AND lifecycle_state = ?`
-        ).run(loss.observedAt, row.sandboxRuntimeId, row.lifecycleState);
-
+               cleanup_state = 'unknown', updated_at = ${loss.observedAt}
+           WHERE sandbox_runtime_id = ${row.sandboxRuntimeId} AND lifecycle_state = ${row.lifecycleState}`);
+        if (changed.changes !== 1) throw new Error('Sandbox changed before Lost quarantine.');
+        recordDurableOriginalCommitInTransaction(db, {
+          originalKey: `sandbox-lost:${row.sandboxRuntimeId}:${row.originPhysicalEpoch}`,
+          ownerModule: 'Execution',
+          objectName: 'Sandbox',
+          edgeId: mapped.edgeId,
+          committedState: 'Lost',
+          committedAt: loss.observedAt,
+          intent: {
+            incarnationId: row.sandboxRuntimeId,
+            epoch: row.originPhysicalEpoch,
+            hostTargetId: loss.targetId,
+          },
+        });
         for (const member of claimedMembers) {
           closeSandboxParticipantInTransaction(db, {
             sandboxRuntimeId: row.sandboxRuntimeId,
@@ -660,19 +674,14 @@ export function markSandboxStopLostInTransaction(
   commitInSingleFileTransaction(
     sqlite,
     (db) => {
-      const row = db
-        .prepare(
-          `SELECT sandbox_runtime_id AS sandboxRuntimeId, origin_physical_epoch AS originPhysicalEpoch,
-                  lifecycle_state AS lifecycleState
-           FROM sandbox_runtime_records WHERE sandbox_runtime_id = ?`
-        )
-        .get(input.sandboxRuntimeId) as
-        | {
-            readonly sandboxRuntimeId: string;
-            readonly originPhysicalEpoch: string;
-            readonly lifecycleState: string;
-          }
-        | undefined;
+      const row = drizzle(db).get<{
+        sandboxRuntimeId: string;
+        originPhysicalEpoch: string;
+        hostTargetId: string;
+        lifecycleState: string;
+      }>(sql`SELECT sandbox_runtime_id AS sandboxRuntimeId, origin_physical_epoch AS originPhysicalEpoch,
+             lifecycle_state AS lifecycleState, runtime_target_id AS hostTargetId
+           FROM sandbox_runtime_records WHERE sandbox_runtime_id = ${input.sandboxRuntimeId}`);
       if (!row || row.lifecycleState === 'lost' || row.lifecycleState === 'stopped') {
         return { kind: 'idempotent', value: undefined };
       }
@@ -698,13 +707,25 @@ export function markSandboxStopLostInTransaction(
       });
     },
     (db, row) => {
-      db.prepare(
-        `UPDATE sandbox_runtime_records
+      const changed = drizzle(db).run(sql`UPDATE sandbox_runtime_records
          SET lifecycle_state = 'lost', health_state = 'unknown', drain_state = 'draining',
-             cleanup_state = 'unknown', updated_at = ?
-         WHERE sandbox_runtime_id = ? AND lifecycle_state = 'closing'`
-      ).run(input.timestamp, row.sandboxRuntimeId);
-    }
+             cleanup_state = 'unknown', updated_at = ${input.timestamp}
+         WHERE sandbox_runtime_id = ${row.sandboxRuntimeId} AND lifecycle_state = 'closing'`);
+      if (changed.changes !== 1) throw new Error('Sandbox changed before Lost quarantine.');
+    },
+    (row) => ({
+      originalKey: `sandbox-lost:${row.sandboxRuntimeId}:${row.originPhysicalEpoch}`,
+      ownerModule: 'Execution',
+      objectName: 'Sandbox',
+      edgeId: 'S10',
+      committedState: 'Lost',
+      committedAt: input.timestamp,
+      intent: {
+        incarnationId: row.sandboxRuntimeId,
+        epoch: row.originPhysicalEpoch,
+        hostTargetId: row.hostTargetId,
+      },
+    })
   );
 }
 

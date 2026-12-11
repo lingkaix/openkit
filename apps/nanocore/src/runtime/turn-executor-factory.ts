@@ -111,6 +111,7 @@ import {
   readCanonicalTextFile,
   readNativeProduct,
 } from '../storage/workspace-file-records.js';
+import { readWorkspaceTaskForTurn } from '../storage/workspace-task-native.js';
 import { withLifecycleStageTelemetry } from '../telemetry.js';
 import type { VaultBackend } from '../vault/vault-backend.js';
 import { vaultSecretMaterialToString } from '../vault/vault-backend.js';
@@ -4005,9 +4006,12 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
     const carriage = sending
       ? this.idleCleanupCarriage(identity, attemptId)
       : this.liveClaimedCleanup.get(identity.packageSnapshotId)?.carriage;
+    const workspaceCleanupReceipts: { attemptId: string; receipt: NanoHostWorkspaceCleanupProof }[] = [];
     await this.assertWorkspaceCaptureSettled(
       sandboxBindingRef,
-      carriage?.captureReadOnly ? 'require-source-absent' : 'settle'
+      carriage?.captureReadOnly ? 'require-source-absent' : 'settle',
+      undefined,
+      selection.action === 'release' ? workspaceCleanupReceipts : undefined
     );
     const root = readExecutionJournalRoot(this.coreDb, candidate.ref.execution);
     const originalRefusal = refusal && isDeepStrictEqual(refusal, candidate);
@@ -4212,6 +4216,56 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
               }
             : null
         );
+      } else if (
+        readWorkspaceTaskForTurn(this.coreDb.dataRoot, anchor.workspaceId, anchor.turnId) ||
+        workspaceCleanupReceipts.some(({ attemptId }) => {
+          const original = requireSchedulerExecutionAttempt(this.coreDb, attemptId);
+          return readWorkspaceTaskForTurn(this.coreDb.dataRoot, original.workspaceId, original.turnId);
+        })
+      ) {
+        const stop = this.readNanoHost((owner) => {
+          const creator = readNanoHostCreatorForSession(owner, anchor);
+          return creator && readConsumedIdleDelete(this.coreDb, anchor, creator);
+        });
+        if (!stop) throw new NanoHostCleanupFencePendingError();
+        let storageInspectionRequestId: string | undefined;
+        if (storage) {
+          if (this.nanoHostOwner?.state !== 'ready' || !this.sessionDispatch)
+            throw new NanoHostCleanupFencePendingError();
+          const inspection = await this.nanoHostOwner.value.admitRetirementInspection?.({
+            workspaceId: anchor.workspaceId,
+            incarnationId: stop.result.incarnationId,
+            targetId: stop.observer.targetId,
+            originPhysicalEpoch,
+            timestamp: new Date().toISOString(),
+          });
+          storageInspectionRequestId = workerEnvironmentEffectRequestId(
+            stop.result.incarnationId,
+            'storage.inspect'
+          );
+          if (inspection)
+            await this.sessionDispatch.effect({
+              kind: 'storage.inspect',
+              requestId: storageInspectionRequestId,
+              retirementInspection: inspection,
+              input: {
+                storageRef: inspection.storageRef,
+                attachmentGeneration: inspection.attachmentGeneration,
+              },
+            });
+        }
+        const release = await removeNanoHostSandboxRuntimeByBinding(
+          this.harnessWriter(),
+          sandboxBindingRef,
+          {
+            hostDeleteReceipt: stop.result,
+            workspaceCleanupReceipts,
+            ...(storageInspectionRequestId ? { storageInspectionRequestId } : {}),
+          }
+        );
+        if (release !== 'released') throw new NanoHostCleanupFencePendingError();
+        this.forgetSharedSandbox(resident.sandboxCompatibilityKey);
+        return;
       } else {
         // The idle Volume returns only through the M6 cover under the idle authority.
         if (storage)
@@ -11267,6 +11321,12 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
           performance.now() >= pending.deadlineMonotonicMs
         )
           throw new Error('NanoHost original Harness allowance ended before queue publication.');
+        const task =
+          operation === 'session.open'
+            ? readWorkspaceTaskForTurn(this.coreDb.dataRoot, attempt.workspaceId, attempt.turnId)
+            : null;
+        if (task && task.state !== 'Active')
+          throw new Error('Task ingress no longer admits its Harness operation.');
         pending.sequence = await queueNanoHostHarnessOperation(
           this.coreDb,
           {
@@ -11278,6 +11338,15 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
                     packageSnapshotId: session.environmentPackage.snapshotId,
                     // This is the actual admitted rc2 envelope, not proof of co-resident exposure.
                     exposureDigest: `sha256:${session.sharedHarness.sandbox.sandboxCompatibilityKey}`,
+                    ...(task
+                      ? {
+                          task: {
+                            taskId: task.taskId,
+                            dbGeneration: task.dbGeneration,
+                            goalId: task.parent.kind === 'goal' ? task.parent.goalId : null,
+                          },
+                        }
+                      : {}),
                   },
                 }
               : {}),

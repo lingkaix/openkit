@@ -563,6 +563,14 @@ export const ControlExecutionJournalInputSchema = z.discriminatedUnion('kind', [
     turnId: z.string().min(1),
     proofJson: z.string().min(1),
   }),
+  z.strictObject({
+    kind: z.literal('task-retirement'),
+    workspaceId: z.string().min(1),
+    dbGeneration: z.number().int().positive(),
+    taskId: z.string().min(1),
+    threadId: z.string().min(1),
+    stopOriginalKey: z.string().min(1),
+  }),
   z.object({ kind: z.literal('intent'), inputJson: z.string().min(1) }).strict(),
   z
     .object({
@@ -680,7 +688,11 @@ export function applyControlExecutionJournal(
   if (isMainThread || !db.sqlite.inTransaction)
     throw new Error('Workspace execution mutations require the native writer transaction.');
   const command = ControlExecutionJournalInputSchema.parse(value);
-  if (command.kind === 'retain-original-stop' || command.kind === 'retain-original-create')
+  if (
+    command.kind === 'retain-original-stop' ||
+    command.kind === 'retain-original-create' ||
+    command.kind === 'task-retirement'
+  )
     throw new Error('Guarded journal decision requires both admitted proof owners.');
   const input =
     command.kind === 'intent'

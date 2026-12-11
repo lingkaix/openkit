@@ -47,15 +47,7 @@ export interface NanoHostParticipantOwner {
     input: JoinSandboxParticipantInput
   ) => unknown;
   readonly closeParticipant: (
-    sqlite: Database.Database,
-    input: {
-      readonly workspaceId?: string;
-      readonly dbGeneration?: number;
-      readonly sandboxRuntimeId: string;
-      readonly participantId: string;
-      readonly phase: 'begin' | 'dispose';
-      readonly timestamp: string;
-    }
+    ...args: Parameters<typeof closeSandboxParticipantInTransaction>
   ) => unknown;
   readonly withdrawP3Inspection: (
     sqlite: Database.Database,
@@ -587,6 +579,13 @@ export interface QueueNanoHostHarnessOperationInput {
         readonly agentId: string;
         readonly packageSnapshotId: string;
         readonly exposureDigest: string;
+        readonly task?:
+          | {
+              readonly taskId: string;
+              readonly dbGeneration: number;
+              readonly goalId: string | null;
+            }
+          | undefined;
       }
     | undefined;
   readonly prepared: PreparedNanoHostHarnessOperation;
@@ -1704,6 +1703,7 @@ function claimRc2SandboxParticipant(
     nanoHostIncarnationIdFromBackendSessionId(backend.backendSessionId) !== incarnationId ||
     workspace?.state !== 'active' ||
     workspace.generation === null ||
+    (claim.task && claim.task.dbGeneration !== workspace.generation) ||
     typeof bindingId !== 'string'
   )
     throw new Error('Participant claim has no exact live launch authority.');
@@ -1808,8 +1808,8 @@ function claimRc2SandboxParticipant(
     threadId: attempt.threadId,
     turnId: attempt.turnId,
     runOccurrenceId: attempt.attemptId,
-    taskId: admission.workerStorageChoice?.taskId ?? null,
-    goalId: admission.workerStorageChoice?.goalId ?? null,
+    taskId: claim.task?.taskId ?? admission.workerStorageChoice?.taskId ?? null,
+    goalId: claim.task ? claim.task.goalId : (admission.workerStorageChoice?.goalId ?? null),
     principalId,
     role: 'worker',
     sharingGroup: bindingId,
@@ -2570,6 +2570,7 @@ export function settleNanoHostHarnessOperation(
           owner,
           harness,
           input.result.body,
+          sha256Hex(resultJson),
           input.timestamp,
           participantOwner
         );
@@ -2613,6 +2614,7 @@ function projectSuccessfulResult(
   owner: NanoHostHarnessDb,
   harness: HarnessRow,
   body: Readonly<Record<string, unknown>>,
+  resultFingerprint: string,
   timestamp: string,
   participantOwner?: NanoHostParticipantOwner
 ): void {
@@ -2657,6 +2659,13 @@ function projectSuccessfulResult(
         sandboxRuntimeId: warm.incarnationId,
         participantId: warm.id,
         phase: 'dispose',
+        cover: {
+          kind: 'exact-member',
+          originalKey: `p3-settle:${harness.harness_instance_id}:${harness.operation_id}`,
+          sequence: harness.operation_sequence!,
+          digest: `sha256:${resultFingerprint}`,
+          outputDispositionRefs: [`participant-output:${warm.id}`],
+        },
         timestamp,
       });
     }

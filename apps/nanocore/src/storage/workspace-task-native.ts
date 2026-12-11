@@ -1,17 +1,28 @@
-import { verifyLifecycleGate, verifyObjectFactGate } from '@openkit/protocol';
+import { isSealedTurnTerminal, type Turn, verifyLifecycleGate, verifyObjectFactGate } from '@openkit/protocol';
 import type Database from 'better-sqlite3';
+import { isDeepStrictEqual } from 'node:util';
 import { and, eq, inArray, sql } from 'drizzle-orm';
 import { drizzle } from 'drizzle-orm/better-sqlite3';
 import { z } from 'zod';
+import { openControlStoreProductReadHandle } from './control-store-product-records.js';
+import { workspaceDbPath } from './fs-layout.js';
 import { recordDurableOriginalCommitInTransaction } from './lifecycle-commit-p03.js';
-import { readTaskWorkspaceExecutions } from './task-execution-census.js';
+import {
+  readTaskWorkspaceExecutions,
+  readTaskIngressProof,
+  type TaskRetirementAddress,
+} from './task-execution-census.js';
 import { goalCardTasks } from './schema/goals.js';
 import {
   controlProductEntries,
   controlTurns,
   workspaceThreadAgentScopes,
 } from './schema/work-product.js';
-import { readAgentScopes, type WorkspaceAgentAdmission } from './workspace-agent-native.js';
+import {
+  readAgentScopes,
+  retainedTurnAgent,
+  type WorkspaceAgentAdmission,
+} from './workspace-agent-native.js';
 
 const targetSchema = z.enum(['Completed', 'Failed', 'Cancelled']);
 const physicalObligationSchema = z
@@ -20,6 +31,7 @@ const physicalObligationSchema = z
     participantId: z.string(),
     incarnationId: z.string(),
     hostId: z.string(),
+    hostTargetId: z.string(),
     epoch: z.string(),
     runOccurrenceId: z.string(),
     j2Key: z.string().nullable(),
@@ -99,6 +111,69 @@ export function readWorkspaceTasks(
     result.push(task);
   }
   return result;
+}
+
+/** Resolves only the original Turn's Workspace Task binding, including after the Turn ends. */
+export function readAdmittedTaskForTurn(
+  sqlite: Database.Database,
+  workspaceId: string,
+  turnId: string
+) {
+  const turn = drizzle(sqlite)
+    .select({ record: controlTurns.recordJson })
+    .from(controlTurns)
+    .where(eq(controlTurns.id, turnId))
+    .get();
+  if (!turn) return null;
+  const agent = retainedTurnAgent(sqlite, JSON.parse(turn.record));
+  if (!agent || agent.workspaceId !== workspaceId || agent.fact.scope_kind !== 'task') return null;
+  const task = readWorkspaceTasks(sqlite, workspaceId, agent.scopeThreadId).find(
+    (entry) => entry.taskId === agent.fact.scope_ref && entry.agentScopeKey === agent.scopeKey
+  );
+  if (!task) throw new Error('Turn Task binding has no original owner row.');
+  return task;
+}
+
+/** Reads the exact Task attached to a Turn on the current admitted Workspace generation. */
+export function readWorkspaceTaskForTurn(dataRoot: string | null, workspaceId: string, turnId: string) {
+  if (!dataRoot) return null;
+  const owner = { kind: 'workspace', workspaceId } as const;
+  const db = openControlStoreProductReadHandle(workspaceDbPath(dataRoot, workspaceId), owner);
+  try {
+    return readAdmittedTaskForTurn(db.sqlite, workspaceId, turnId);
+  } finally {
+    db.close();
+  }
+}
+
+/** Posts a hint after the Workspace terminal ACK. Boot rereads a missed delivery. */
+export function hintTaskRetirement(
+  dataRoot: string | null,
+  turn: Turn,
+  post: (dataRoot: string, input: TaskRetirementAddress & { kind: 'task-retirement' }) => Promise<unknown>
+): void {
+  if (!dataRoot || turn.owner.kind !== 'workspace' || !isSealedTurnTerminal(turn.status)) return;
+  const workspaceId = turn.owner.workspaceId;
+  setImmediate(() => {
+    try {
+      const task = readWorkspaceTaskForTurn(dataRoot, workspaceId, turn.id);
+      if (task?.state !== 'Stopping' || !task.stopObligations) return;
+      const input = {
+        kind: 'task-retirement' as const,
+        workspaceId,
+        dbGeneration: task.dbGeneration,
+        threadId: task.threadId,
+        taskId: task.taskId,
+        stopOriginalKey: task.stopObligations.originalKey,
+      };
+      const send = () => { void post(dataRoot, input).catch(() => {}); };
+      send();
+      const remaining = Date.parse(task.stopObligations.deadlineAt) - Date.now();
+      if (remaining > 0) setTimeout(send, remaining).unref();
+    } catch {
+      // The original terminal ACK is already durable.
+    }
+  }).unref();
 }
 
 function writeTask(sqlite: Database.Database, task: WorkspaceTask) {
@@ -365,4 +440,91 @@ export function settleWorkspaceTask(
     },
   });
   return true;
+}
+
+/** Exact Workspace stop authority read on its original selected generation. */
+export function requireWorkspaceTaskStop(
+  sqlite: Database.Database,
+  address: TaskRetirementAddress
+) {
+  const task = readWorkspaceTasks(sqlite, address.workspaceId, address.threadId).find(
+    (value) => value.taskId === address.taskId
+  );
+  if (
+    !task ||
+    task.dbGeneration !== address.dbGeneration ||
+    !task.stopObligations ||
+    task.stopObligations.originalKey !== address.stopOriginalKey
+  )
+    throw new Error('Task retirement does not match its original Workspace stop.');
+  return task;
+}
+
+/** Read-only Native receipts can advance this Task only in its own Workspace writer. */
+export function retainTaskIngressProof(
+  sqlite: Database.Database,
+  native: Database.Database,
+  address: TaskRetirementAddress,
+  timestamp: string
+) {
+  const task = requireWorkspaceTaskStop(sqlite, address);
+  const stop = task.stopObligations!;
+  if (task.state !== 'Stopping') return null;
+  const proof = readTaskIngressProof(native, address);
+  if (!proof) return null;
+  const previous = stop.ingress;
+  if (
+    previous &&
+    (previous.originalKey !== proof.originalKey ||
+      previous.revision !== proof.revision ||
+      !isDeepStrictEqual(
+        previous.members.map(({ j2Key, isolationKey, ...member }) => member),
+        proof.members.map(({ j2Key, isolationKey, ...member }) => member)
+      ))
+  )
+    throw new Error('The original Task ingress census cannot change.');
+  const ingress = {
+    ...proof,
+    members: proof.members.map((member, index) => ({
+      ...member,
+      j2Key: member.j2Key ?? previous?.members[index]?.j2Key ?? null,
+    })),
+  };
+  const next = isDeepStrictEqual(previous, ingress)
+    ? task
+    : {
+        ...task,
+        revision: task.revision + 1,
+        stopObligations: { ...stop, ingress },
+      };
+  if (next !== task) writeTask(sqlite, next);
+  return settleWorkspaceTask(sqlite, next, timestamp) ? task.parent : null;
+}
+
+/** Boot and normal wake use the same immutable Task stop addresses. */
+export function listWorkspaceTaskStops(
+  sqlite: Database.Database,
+  workspaceId: string
+): TaskRetirementAddress[] {
+  const table = workspaceThreadAgentScopes;
+  const threads = drizzle(sqlite)
+    .select({ id: table.id })
+    .from(table)
+    .where(eq(table.workspaceId, workspaceId))
+    .all();
+  return threads.flatMap(({ id }) =>
+    readWorkspaceTasks(sqlite, workspaceId, id).flatMap((task) =>
+      task.state === 'Stopping' && task.stopObligations
+        ? [
+            {
+              workspaceId,
+              dbGeneration: task.dbGeneration,
+              taskId: task.taskId,
+              threadId: id,
+              stopOriginalKey: task.stopObligations.originalKey,
+            },
+          ]
+        : []
+    )
+  );
 }

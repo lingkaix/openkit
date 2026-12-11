@@ -53,6 +53,8 @@ import {
   getControlStoreWorkerClient,
 } from '../storage/control-store-worker-client.js';
 import type { CoreDb, WorkspaceDb } from '../storage/db.js';
+import { registerTaskTerminalWake } from '../storage/task-terminal-wake.js';
+import { listWorkspaceTaskStops } from '../storage/workspace-task-native.js';
 import { listSchedulerExecutionAttemptsForTurn } from './execution-attempt-records.js';
 import {
   type GoalOwnerServices,
@@ -602,6 +604,10 @@ export function createGoalTools(input: {
 /** Runs ordinary internal-agent Turns and owns their terminal closeout and wake opportunities. */
 export function createGoalCoordinator(options: GoalCoordinatorOptions) {
   const client = getControlStoreWorkerClient();
+  if (options.coreDb)
+    registerTaskTerminalWake(client, options.coreDb.dataRoot, (workspaceId, goalId) => {
+      void client.runOperation(() => wake(workspaceId, goalId)).catch(reportBackgroundFailure);
+    });
   const active = new Set<string>();
   // Only known pre-execution pause refusals may resume; retained running history grants no replay.
   const pausedBeforeExecution = new Set<string>();
@@ -950,9 +956,23 @@ export function createGoalCoordinator(options: GoalCoordinatorOptions) {
       db.sqlite.close();
     }
   }
+  async function deliverTaskRetirements(db: WorkspaceDb, threadId?: string): Promise<void> {
+    for (const address of listWorkspaceTaskStops(db.sqlite, db.workspaceId)) {
+      if (threadId !== undefined && address.threadId !== threadId) continue;
+      try {
+        await getControlStoreWorkerClient().journal(
+          { dataRoot: db.dataRoot },
+          { ...address, kind: 'task-retirement' }
+        );
+      } catch (error) {
+        reportBackgroundFailure(error);
+      }
+    }
+  }
   async function terminal(turn: ReturnType<FsStore['getTurnById']>): Promise<void> {
     const db = options.openWorkspace(workspaceIdForOwner(turn.owner));
     try {
+      await deliverTaskRetirements(db, turn.threadId);
       const rows = db.sqlite
         .prepare(
           'SELECT schema_version AS schemaVersion,goal_id FROM goals WHERE thread_id=? UNION SELECT schema_version AS schemaVersion,goal_id FROM goal_card_tasks WHERE thread_id=?'
@@ -992,6 +1012,7 @@ export function createGoalCoordinator(options: GoalCoordinatorOptions) {
       const db = options.openWorkspace(workspace.id);
       try {
         await recoverTaskTerminalFacts(options.store, db);
+        await deliverTaskRetirements(db);
         for (const row of db.sqlite
           .prepare('SELECT schema_version AS schemaVersion,payload_json FROM goals')
           .all() as {
@@ -1030,7 +1051,15 @@ export function createGoalCoordinator(options: GoalCoordinatorOptions) {
   }
   return {
     wake: (workspaceId: string, goalId: string) =>
-      client.runOperation(() => wake(workspaceId, goalId)),
+      client.runOperation(async () => {
+        const db = options.openWorkspace(workspaceId);
+        try {
+          await deliverTaskRetirements(db);
+        } finally {
+          db.sqlite.close();
+        }
+        await wake(workspaceId, goalId);
+      }),
     terminal: (turn: ReturnType<FsStore['getTurnById']>) =>
       client.runOperation(() => terminal(turn)).catch(reportBackgroundFailure),
     boot: () => client.runOperation(boot).catch(reportBackgroundFailure),

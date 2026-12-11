@@ -789,6 +789,12 @@ export type NanoHostCaptureGateInput = z.infer<typeof nanoHostCaptureGateInput>;
 /** Original local tuples posted only on a specific acknowledged NanoHost opening. */
 export type NanoHostOwnerMutation =
   | {
+      readonly kind: 'task-ingress-close';
+      readonly input: Extract<ControlExecutionJournalInput, { kind: 'task-retirement' }>;
+      readonly coreIdentity: string;
+      readonly workspaceIdentity: string;
+    }
+  | {
       readonly kind: 'capture-gate';
       readonly input: NanoHostCaptureGateInput;
     }
@@ -896,6 +902,7 @@ const nanoHostTargetResultSchema = z.discriminatedUnion('state', [
 ]) satisfies z.ZodType<StorageResult<'nanohost', ControlRuntimeTargetResult>>;
 
 const nanoHostOwnerResultSchema = z.discriminatedUnion('kind', [
+  z.strictObject({ kind: z.literal('task-ingress-close'), value: z.null() }),
   z.strictObject({
     kind: z.literal('capture-gate'),
     value: z.array(
