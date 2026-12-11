@@ -177,6 +177,8 @@ export function completeSandboxStopAtomicInTransaction(
     readonly proofKind: 'stopped_ack' | 'host_fence_or_watermark';
     readonly stopRequestId?: string;
     readonly receiptDigest?: string;
+    /** Caller already holds a Host delete receipt for this incarnation. Missing or mismatched proof is incomplete. */
+    readonly heldIncarnationId?: string;
     /** Only the existing retirement owner may supply its verified Workspace Stop journal. */
     readonly workspaceStopJournalVerified?: boolean;
     readonly storageSettlement?: {
@@ -222,10 +224,13 @@ export function completeSandboxStopAtomicInTransaction(
             readonly stopRequestId: string | null;
           }
         | undefined;
+      const held = input.heldIncarnationId !== undefined;
       if (
         !row ||
-        (input.originPhysicalEpoch && row.originPhysicalEpoch !== input.originPhysicalEpoch)
+        (input.originPhysicalEpoch && row.originPhysicalEpoch !== input.originPhysicalEpoch) ||
+        (held && row.sandboxRuntimeId !== input.heldIncarnationId)
       ) {
+        if (held) throw new Error('Sandbox release evidence is incomplete.');
         return { kind: 'idempotent', value: undefined };
       }
       const physicalStopRecorded = /^[0-9a-f]{64}$/.test(row.stopRequestId ?? '');
@@ -235,10 +240,11 @@ export function completeSandboxStopAtomicInTransaction(
       // A local fence/pin never carried the physical Stop. A real request cannot be replaced.
       const workspaceProvedOriginal =
         input.workspaceStopJournalVerified === true && !physicalStopRecorded;
+      const admittedByRuntimeId = held && input.sandboxRuntimeId === row.sandboxRuntimeId;
       if (
         input.stopRequestId !== undefined &&
         ((!workspaceProvedOriginal && input.stopRequestId !== row.stopRequestId) ||
-          input.sandboxBindingRef !== row.sandboxBindingRef)
+          (!admittedByRuntimeId && input.sandboxBindingRef !== row.sandboxBindingRef))
       ) {
         throw new Error('Stop completion conflicts with the original Stop.');
       }

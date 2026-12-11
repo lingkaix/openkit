@@ -27,9 +27,11 @@ import {
   queueNanoHostHarnessOperation,
   readNanoHostMeasuredHarnessIdentity,
   readNanoHostThreadAgentSessionBinding,
+  removeNanoHostSandboxRuntimeByBinding,
   removeNanoHostSandboxRuntimeForHarness,
   settleNanoHostHarnessOperation,
 } from '../runtime/nanohost-harness-records.js';
+import { nanoHostSandboxId } from '../runtime/nanohost-effect-identity.js';
 import {
   allocateNanoHostRuntimeTargetConnectionGeneration,
   upsertNanoHostRuntimeTarget,
@@ -586,3 +588,92 @@ it.each(['succeeded', 'unknown'] as const)(
     }
   }
 );
+
+it('releases the original slot only when the caller holds both receipts', () => {
+  withHarnessOwner((owner) => {
+    const incarnationId = testEntityId('sbxi', 'held-release');
+    const workspaceId = testEntityId('ws', 'held-release');
+    const threadId = testEntityId('th', 'held-release');
+    const bindingRef = 'sandbox-binding-held';
+    const runtime = {
+      ...runtimeFacts('held'),
+      originPhysicalEpoch: physicalEpoch,
+      sandboxBindingRef: bindingRef,
+      sandboxIntegrationBindingRef: 'integration-binding-held',
+      sandboxRuntimeId: incarnationId,
+    };
+    const session = {
+      ...sessionFacts('held'),
+      threadId,
+      workspaceId,
+    };
+    owner.sqlite
+      .prepare(`INSERT INTO sandbox_runtime_records (
+        sandbox_runtime_id, runtime_target_id, origin_physical_epoch, sandbox_binding_ref,
+        sandbox_integration_binding_ref, sandbox_compatibility_key, image_digest, environment_class,
+        max_open_sessions, max_harnesses, max_active_turns, lifecycle_state, health_state, drain_state,
+        cleanup_state, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, 'local', 2, 2, 1, 'open', 'ready', 'accepting', 'clean', ?, ?)`)
+      .run(
+        incarnationId,
+        runtimeTargetId,
+        physicalEpoch,
+        bindingRef,
+        runtime.sandboxIntegrationBindingRef,
+        runtime.sandboxCompatibilityKey,
+        imageDigest,
+        timestamp,
+        timestamp
+      );
+    owner.sqlite
+      .transaction(() => {
+        createNanoHostHarnessRuntime(owner, runtime);
+        openNanoHostAgentSessionBinding(owner, session);
+      })
+      .immediate();
+    const lifecycle = () =>
+      owner.sqlite
+        .prepare('SELECT lifecycle_state FROM sandbox_runtime_records WHERE sandbox_runtime_id = ?')
+        .pluck()
+        .get(incarnationId);
+    const binding = () => readNanoHostThreadAgentSessionBinding(owner, { workspaceId, threadId });
+    const workspaceCleanupReceipt = {
+      kind: 'workspace-cleaned' as const,
+      step: {
+        execution: {
+          owner: { kind: 'workspace' as const, workspaceId },
+          executionId: 'held-release-execution',
+        },
+        stepId: 'held-release-step',
+      },
+      invocationId: 'held-release-invocation',
+    };
+    const hostDeleteReceipt = {
+      requestId: 'a'.repeat(64),
+      state: 'deleted' as const,
+      proofKind: 'exact' as const,
+      incarnationId,
+      sandboxId: nanoHostSandboxId(incarnationId),
+      originPhysicalEpoch: physicalEpoch,
+      observingPhysicalEpoch: physicalEpoch,
+    };
+    expect(removeNanoHostSandboxRuntimeByBinding(owner, bindingRef)).toBe('incomplete');
+    expect(lifecycle()).toBe('open');
+    expect(binding()).toEqual({ agentSessionId: session.agentSessionId });
+    expect(
+      removeNanoHostSandboxRuntimeForHarness(owner, runtime.harnessInstanceId, {
+        hostDeleteReceipt: { ...hostDeleteReceipt, incarnationId: testEntityId('sbxi', 'other') },
+        workspaceCleanupReceipt,
+      })
+    ).toBe('incomplete');
+    expect(lifecycle()).toBe('open');
+    expect(binding()).toEqual({ agentSessionId: session.agentSessionId });
+    expect(
+      removeNanoHostSandboxRuntimeByBinding(owner, bindingRef, {
+        hostDeleteReceipt,
+        workspaceCleanupReceipt,
+      })
+    ).toBe('released');
+    expect(lifecycle()).toBe('stopped');
+  });
+});

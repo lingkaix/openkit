@@ -34,6 +34,7 @@ import {
   type JoinSandboxParticipantInput,
   withdrawOrContradictP3InspectionInTransaction,
 } from '../storage/sandbox-participant-native.js';
+import type { NanoHostWorkspaceCleanupProof } from '../storage/nanohost-recovery-codecs.js';
 import {
   beginSandboxStopInTransaction,
   completeSandboxStopAtomicInTransaction,
@@ -838,11 +839,72 @@ export function createNanoHostHarnessRuntime(
   }
 }
 
+/** Host delete receipt and Workspace cleanup receipt already held by the caller. */
+export interface NanoHostHeldSandboxRelease {
+  readonly hostDeleteReceipt: {
+    readonly requestId: string;
+    readonly state: 'deleted';
+    readonly proofKind: 'exact' | 'epoch-fenced';
+    readonly incarnationId: string;
+    readonly sandboxId: string;
+    readonly originPhysicalEpoch: string;
+    readonly observingPhysicalEpoch: string;
+  };
+  readonly workspaceCleanupReceipt: NanoHostWorkspaceCleanupProof;
+}
+
+/** Releases one original slot only when both receipts name that incarnation. */
+function releaseHeldSandbox(
+  sqlite: Database.Database,
+  row: { readonly sandboxRuntimeId?: string; readonly sandboxBindingRef: string },
+  proof: NanoHostHeldSandboxRelease | undefined
+): 'released' | 'incomplete' {
+  const host = proof?.hostDeleteReceipt;
+  const workspace = proof?.workspaceCleanupReceipt;
+  if (
+    !host ||
+    !workspace ||
+    host.state !== 'deleted' ||
+    !isEntityId('sbxi', host.incarnationId) ||
+    (row.sandboxRuntimeId !== undefined && host.incarnationId !== row.sandboxRuntimeId) ||
+    host.sandboxId !== nanoHostSandboxId(host.incarnationId) ||
+    !isEntityId('hepoch', host.originPhysicalEpoch) ||
+    workspace.kind !== 'workspace-cleaned' ||
+    workspace.invocationId.length === 0
+  )
+    return 'incomplete';
+  try {
+    completeSandboxStopAtomicInTransaction(sqlite, {
+      sandboxBindingRef: row.sandboxBindingRef,
+      ...(row.sandboxRuntimeId ? { sandboxRuntimeId: row.sandboxRuntimeId } : {}),
+      originPhysicalEpoch: host.originPhysicalEpoch,
+      workspaceCleanupReadbackVerified: true,
+      proofKind: host.proofKind === 'exact' ? 'stopped_ack' : 'host_fence_or_watermark',
+      stopRequestId: host.requestId,
+      receiptDigest: commandInputHash(host),
+      workspaceStopJournalVerified: true,
+      heldIncarnationId: host.incarnationId,
+      timestamp: new Date().toISOString(),
+    });
+  } catch (error) {
+    if (
+      error instanceof Error &&
+      (error.message === 'Sandbox release evidence is incomplete.' ||
+        error.message === 'Stop completion conflicts with the original Stop.' ||
+        error.message === 'Stop completion conflicts with the retained Host receipt.')
+    )
+      return 'incomplete';
+    throw error;
+  }
+  return 'released';
+}
+
 /** Removes one fully deleted physical Sandbox projection and its cascading private bindings. */
 export function removeNanoHostSandboxRuntimeForHarness(
   owner: NanoHostHarnessDb,
-  harnessInstanceId: string
-): void {
+  harnessInstanceId: string,
+  proof?: NanoHostHeldSandboxRelease
+): 'released' | 'incomplete' {
   requireIdentity(harnessInstanceId, 'Harness');
   const row = owner.sqlite
     .prepare(
@@ -851,31 +913,23 @@ export function removeNanoHostSandboxRuntimeForHarness(
     .get(harnessInstanceId) as
     | { readonly schemaVersion: unknown; readonly sandboxRuntimeId: string }
     | undefined;
-  if (!row) {
-    return;
-  }
+  if (!row) return 'incomplete';
   readRetainedV1(row, () => row);
-  completeSandboxStopAtomicInTransaction(owner.sqlite, {
-    sandboxRuntimeId: row.sandboxRuntimeId,
-    sandboxBindingRef: row.sandboxRuntimeId,
-    workspaceCleanupReadbackVerified: true,
-    proofKind: 'stopped_ack',
-    timestamp: new Date().toISOString(),
-  });
+  return releaseHeldSandbox(
+    owner.sqlite,
+    { sandboxRuntimeId: row.sandboxRuntimeId, sandboxBindingRef: row.sandboxRuntimeId },
+    proof
+  );
 }
 
 /** Retires one definitely deleted Sandbox projection into terminal Stopped (S12/S13), retaining its row. */
 export function removeNanoHostSandboxRuntimeByBinding(
   owner: NanoHostHarnessDb,
-  sandboxBindingRef: string
-): void {
+  sandboxBindingRef: string,
+  proof?: NanoHostHeldSandboxRelease
+): 'released' | 'incomplete' {
   requireIdentity(sandboxBindingRef, 'Sandbox binding');
-  completeSandboxStopAtomicInTransaction(owner.sqlite, {
-    sandboxBindingRef,
-    workspaceCleanupReadbackVerified: true,
-    proofKind: 'stopped_ack',
-    timestamp: new Date().toISOString(),
-  });
+  return releaseHeldSandbox(owner.sqlite, { sandboxBindingRef }, proof);
 }
 
 /**
