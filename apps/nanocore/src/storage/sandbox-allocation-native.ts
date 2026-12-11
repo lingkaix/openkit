@@ -2,7 +2,6 @@ import { verifyLifecycleGate, verifyObjectFactGate } from '@openkit/protocol';
 import type Database from 'better-sqlite3';
 import { nanoHostSandboxId } from '../runtime/nanohost-effect-identity.js';
 import {
-  getWorkerStorageBinding,
   markWorkerStorageAttachmentUnknown,
   releaseWorkerStorageAttachment,
   WorkerStorageBindingError,
@@ -772,73 +771,6 @@ export function resolveWorkerStorageWriterHoldInTransaction(
   );
 }
 
-/** Transitions a terminal Lost Volume -> Abandoned (V4) to isolate it before provisioning fresh storage (r06). */
-export function abandonQuarantinedVolumeInTransaction(
-  sqlite: Database.Database,
-  input: {
-    readonly storageRef: string;
-    readonly expectedRevision: number;
-    readonly liveAuthority: boolean;
-    readonly timestamp: string;
-  }
-): void {
-  commitInSingleFileTransaction(
-    sqlite,
-    (db) => {
-      const binding = getWorkerStorageBinding({ sqlite: db }, { storageRef: input.storageRef });
-      if (!binding) {
-        throw new WorkerStorageBindingError(
-          'not_found',
-          'Worker storage association was not found.'
-        );
-      }
-      if (binding.state === 'abandoned') {
-        return { kind: 'idempotent', value: undefined };
-      }
-      if (binding.state !== 'unknown') {
-        throw new WorkerStorageBindingError(
-          'storage_fenced',
-          'Only a Lost Volume can be abandoned.'
-        );
-      }
-      return { kind: 'proceed', evidence: binding };
-    },
-    (binding) => {
-      verifyLifecycleGate({
-        ownerModule: 'Execution',
-        object: 'Volume',
-        edgeId: 'V4',
-        originalKey: binding.storageRef,
-        currentState: 'Lost',
-        nextState: 'Abandoned',
-        versionEvidence: {
-          kind: 'revision',
-          expected: input.expectedRevision,
-          actual: binding.revision,
-        },
-        liveAuthority: input.liveAuthority,
-      });
-    },
-    (db, binding) => {
-      const changed = db
-        .prepare(
-          `UPDATE worker_storage_bindings
-           SET revision = revision + 1, state = 'abandoned', writer_hold = 0,
-               current_agent_session_id = NULL, current_thread_id = NULL,
-               current_work_slot_ref = NULL, current_sandbox_binding_ref = NULL, updated_at = ?
-           WHERE storage_ref = ? AND revision = ? AND state = 'unknown'`
-        )
-        .run(input.timestamp, binding.storageRef, binding.revision);
-      if (changed.changes !== 1) {
-        throw new WorkerStorageBindingError(
-          'revision_conflict',
-          'Worker storage revision changed.'
-        );
-      }
-    }
-  );
-}
-
 const DELETE_REPEAT_BASE_BACKOFF_MS = 500;
 const DELETE_REPEAT_MAX_BACKOFF_MS = 8_000;
 
@@ -852,7 +784,10 @@ export type SandboxDeleteRepeatDecision =
       readonly stopDeadlineAt: string;
     }
   | { readonly kind: 'wait'; readonly nextRepeatAt: string }
-  | { readonly kind: 'result_only_fallback'; readonly reason: 'capability_absent' | 'epoch_changed' }
+  | {
+      readonly kind: 'result_only_fallback';
+      readonly reason: 'capability_absent' | 'epoch_changed';
+    }
   | { readonly kind: 'expired_to_lost' }
   | { readonly kind: 'inactive' };
 
@@ -942,13 +877,13 @@ export function reserveSandboxDeleteRepeatInTransaction(
           } as SandboxDeleteRepeatDecision,
         };
       }
-      if (
-        row.deleteNextRepeatAt &&
-        Date.parse(input.now) < Date.parse(row.deleteNextRepeatAt)
-      ) {
+      if (row.deleteNextRepeatAt && Date.parse(input.now) < Date.parse(row.deleteNextRepeatAt)) {
         return {
           kind: 'idempotent',
-          value: { kind: 'wait', nextRepeatAt: row.deleteNextRepeatAt } as SandboxDeleteRepeatDecision,
+          value: {
+            kind: 'wait',
+            nextRepeatAt: row.deleteNextRepeatAt,
+          } as SandboxDeleteRepeatDecision,
         };
       }
       return {
