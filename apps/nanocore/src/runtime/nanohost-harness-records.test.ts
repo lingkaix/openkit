@@ -17,6 +17,7 @@ import {
 } from '../storage/control-store-worker-client.js';
 import { openCoreDb } from '../storage/db.js';
 import { applyMigrations } from '../storage/migrate.js';
+import { beginSandboxStopInTransaction } from '../storage/sandbox-stop-atomic.js';
 import {
   mutateAdmittedTestNanoHost,
   openAdmittedTestNanoHost,
@@ -62,7 +63,11 @@ import {
   removeNanoHostSandboxRuntimeByBinding,
   removeNanoHostSandboxRuntimeForHarness,
 } from './nanohost-harness.js';
-import { requireNanoHostLoginRemoval } from './nanohost-harness-records.js';
+import {
+  removeNanoHostSandboxRuntimeByBinding as decideRemoveByBinding,
+  removeNanoHostSandboxRuntimeForHarness as decideRemoveForHarness,
+  requireNanoHostLoginRemoval,
+} from './nanohost-harness-records.js';
 import { getNanoHostRuntimeTarget } from './nanohost-runtime-target-records.js';
 import { recordWorkerBackendSessionMaterializing } from './worker-backend-sessions.js';
 import { writeWorkerControlAcceptedRecord } from './worker-control-records.js';
@@ -489,6 +494,54 @@ describe('Workspace invocation deadline and exclusion controls', () => {
 });
 
 describe('private NanoHost Harness records', () => {
+  it.each(['harness', 'binding'] as const)(
+    'rr-host-census-slots dual precondition: %s removal without original proof keeps the slot',
+    async (entry) => {
+      const sandboxRuntimeId = testEntityId('sbxi', `unproved-slot-${entry}`);
+      const coreDb = await openOpeningBindingDb(
+        `openkit-slot-proof-${entry}-`,
+        undefined,
+        undefined,
+        sandboxRuntimeId
+      );
+      try {
+        const read = () =>
+          readAdmittedTestNanoHost(coreDb, (sqlite) => ({
+            sandbox: sqlite
+              .prepare('SELECT * FROM sandbox_runtime_records WHERE sandbox_runtime_id=?')
+              .get(sandboxRuntimeId),
+            harness: sqlite
+              .prepare('SELECT * FROM harness_instance_records WHERE harness_instance_id=?')
+              .get('harness-1'),
+            binding: sqlite
+              .prepare(
+                'SELECT * FROM agent_session_runtime_bindings WHERE agent_session_runtime_binding_id=?'
+              )
+              .get('agent-session-binding-1'),
+          }));
+        mutateAdmittedTestNanoHost(coreDb, (sqlite) =>
+          beginSandboxStopInTransaction(sqlite, {
+            sandboxRuntimeId,
+            stopRequestId: 'local-drain-pin',
+            timestamp: now,
+          })
+        );
+        const before = read();
+        expect(before.sandbox).toMatchObject({ lifecycle_state: 'closing' });
+        expect(before.binding).toBeDefined();
+        const result = mutateAdmittedTestNanoHost(coreDb, (sqlite) =>
+          entry === 'harness'
+            ? decideRemoveForHarness({ sqlite }, 'harness-1')
+            : decideRemoveByBinding({ sqlite }, 'sandbox-binding-1')
+        );
+        expect(result).toBe('incomplete');
+        expect(read()).toEqual(before);
+      } finally {
+        coreDb.sqlite.close();
+      }
+    }
+  );
+
   it('publishes the complete Harness lifecycle through the native owner while Main is query-only', async () => {
     const coreDb = await openOpeningBindingDb('openkit-harness-native-lifecycle-');
     const removalDb = await openOpeningBindingDb('openkit-harness-native-removal-');
@@ -4426,7 +4479,8 @@ async function openOpeningBindingDb(
   identities?: Pick<
     Parameters<typeof openNanoHostAgentSessionBinding>[1],
     'agentSessionId' | 'threadId' | 'workspaceId'
-  >
+  >,
+  sandboxRuntimeId = 'sandbox-runtime-1'
 ): Promise<ReturnType<typeof openCoreDb>> {
   const root = mkdtempSync(join(tmpdir(), prefix));
   onTestFinished(() => rmSync(root, { recursive: true, force: true }));
@@ -4445,7 +4499,7 @@ async function openOpeningBindingDb(
     sandboxBindingRef: 'sandbox-binding-1',
     sandboxCompatibilityKey: 'a'.repeat(64),
     sandboxIntegrationBindingRef: 'integration-binding-1',
-    sandboxRuntimeId: 'sandbox-runtime-1',
+    sandboxRuntimeId,
     runtimeTargetId: 'nanohost-a1',
     timestamp: now,
   });

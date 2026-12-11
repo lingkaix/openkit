@@ -23,24 +23,21 @@ import { SimulatedTurnExecutor } from './lib/simulator.js';
 import { FsStore } from './lib/store.js';
 import { createOperationInvocation } from './operation-composition.js';
 import { registerOperationJsonRoutes } from './operation-json-routes.js';
-import { FileStorageAdmission } from './storage/artifacts/file-admission.js';
 import { claimNanoHostIdleSandboxDrain } from './runtime/nanohost-harness.js';
-import { workerStorageDefaultWorkSlotRef } from './runtime/worker-storage-bindings.js';
-import { recordTestExecutionAttempt } from './test-support/execution-attempt.js';
-import { createTestQueueEntry } from './test-support/scheduler-admissions.js';
 import {
   activateWorkerStorageAttachment,
   createWorkerStorageBinding,
   getWorkerStorageBinding,
   reserveWorkerStorageAttachment,
 } from './runtime/worker-storage-binding-records.js';
+import { workerStorageDefaultWorkSlotRef } from './runtime/worker-storage-bindings.js';
+import { FileStorageAdmission } from './storage/artifacts/file-admission.js';
 import {
   getControlStoreWorkerClient,
   shutdownControlStoreWorkerClient,
 } from './storage/control-store-worker-client.js';
 import { openCoreDb, openWorkspaceDb, readWorkspaceLifecycle } from './storage/db.js';
 import { applyMigrations, applyScopedMigrations } from './storage/migrate.js';
-import { WORKSPACE_BACKUP_POLICY } from './storage/workspace-backup.js';
 import { transitionAdmittedNanoHostRuntimeTarget } from './storage/nanohost-transport-owner.js';
 import {
   allocateSandboxInTransaction,
@@ -50,6 +47,7 @@ import {
   beginSandboxStopInTransaction,
   completeSandboxStopAtomicInTransaction,
 } from './storage/sandbox-stop-atomic.js';
+import { WORKSPACE_BACKUP_POLICY } from './storage/workspace-backup.js';
 import {
   type WorkspaceBackupManifest,
   withVerifiedWorkspaceBackupBundle,
@@ -65,12 +63,15 @@ import {
   createTestSessionActor,
 } from './test-support/app.js';
 import { testEntityId } from './test-support/entity-ids.js';
+import { recordTestExecutionAttempt } from './test-support/execution-attempt.js';
 import { ensureLocalUser } from './test-support/local-user.js';
 import { operationRequest } from './test-support/operation-request.js';
 import {
   createTestHarnessOnReadySandbox,
+  setTestNanoHostSandboxSlots,
   testVolumeAllocation,
 } from './test-support/sandbox-volume-fixture.js';
+import { createTestQueueEntry } from './test-support/scheduler-admissions.js';
 import { recordWorkspaceOwnerMembership } from './workspace-membership.js';
 import { getWorkspaceInvitation, getWorkspaceMember } from './workspace-sharing.js';
 
@@ -911,7 +912,13 @@ it('W5/S12 (Grok 01): a retained Stopped Sandbox does not prevent re-archive', a
   }
 });
 
-it('S6/S12 (Grok 01): eviction counts only the live idle resident next to a Stopped row', async () => {
+it('S6/S12 (Grok 01): eviction counts only the live idle resident next to a Stopped row', () =>
+  witnessIdleDrain(false));
+
+it('rr-host-census-slots: an exact idle drain does not drain another live slot', () =>
+  witnessIdleDrain(true));
+
+async function witnessIdleDrain(withHeldSibling: boolean) {
   const f = await fixture();
   try {
     const { target, originalId, sandbox, owner, epoch, timestamp } =
@@ -936,6 +943,26 @@ it('S6/S12 (Grok 01): eviction counts only the live idle resident next to a Stop
     });
     expect(sandbox(sandboxRuntimeId)).toMatchObject({ state: 'open', drain: 'accepting' });
     expect(sandbox(originalId)).toMatchObject({ state: 'stopped' });
+    const siblingId = testEntityId('sbxi', 'held-eviction-sibling');
+    const siblingBinding = 'held-eviction-sibling-binding';
+    if (withHeldSibling) {
+      const other = testVolumeAllocation(epoch, timestamp, siblingBinding, siblingId);
+      mutateAdmittedTestNanoHost(f.coreDb, (sqlite) => {
+        setTestNanoHostSandboxSlots(sqlite, target.targetId, 2);
+        allocateSandboxInTransaction(sqlite, {
+          ...other.sandboxAllocation,
+          runtimeTargetId: target.targetId,
+          timestamp,
+        });
+        beginSandboxStopInTransaction(sqlite, {
+          sandboxRuntimeId: siblingId,
+          stopRequestId: 'unproved-slot-stop',
+          timestamp,
+        });
+      });
+      expect(sandbox(siblingId)).toMatchObject({ state: 'closing', drain: 'draining' });
+    }
+    const siblingBefore = withHeldSibling ? sandbox(siblingId) : undefined;
     const incoming = {
       attemptId: testEntityId('attempt', 'incoming-eviction'),
       workspaceId: f.workspaceId,
@@ -976,29 +1003,36 @@ it('S6/S12 (Grok 01): eviction counts only the live idle resident next to a Stop
         harnessLoginReferenceId: null,
       },
     });
-    await expect(
+    const drain = {
+      sandboxRuntimeId,
+      sandboxBindingRef,
+      sandboxCompatibilityKey,
+      runtimeTargetId: target.targetId,
+      originPhysicalEpoch: epoch,
+      physicalAbsent: false,
+      timestamp,
+      incoming,
+      bindings: [],
+    };
+    const claim = (binding: string) =>
       claimNanoHostIdleSandboxDrain(
         f.coreDb,
-        {
-          sandboxRuntimeId,
-          sandboxBindingRef,
-          sandboxCompatibilityKey,
-          runtimeTargetId: target.targetId,
-          originPhysicalEpoch: epoch,
-          physicalAbsent: false,
-          timestamp,
-          incoming,
-          bindings: [],
-        },
+        { ...drain, sandboxBindingRef: binding },
         { write: owner.writeIdleHarnessDrain, authority: { target } }
-      )
-    ).resolves.toBeUndefined();
+      );
+    if (withHeldSibling) {
+      await expect(claim(siblingBinding)).rejects.toThrow();
+      expect(sandbox(sandboxRuntimeId)).toMatchObject({ drain: 'accepting' });
+      expect(sandbox(siblingId)).toEqual(siblingBefore);
+    }
+    await expect(claim(sandboxBindingRef)).resolves.toBeUndefined();
     expect(sandbox(sandboxRuntimeId)).toMatchObject({ drain: 'draining' });
     expect(sandbox(originalId)).toMatchObject({ state: 'stopped' });
+    if (withHeldSibling) expect(sandbox(siblingId)).toEqual(siblingBefore);
   } finally {
     await f.close();
   }
-});
+}
 
 /** Deleted Workspace Recovery preserves identity; the shared report is not a portable import result. */
 it('lets the non-admin owner complete W8, retains private history and refuses reactivation', async () => {

@@ -278,7 +278,13 @@ import {
 import {
   testEntityId,
 } from '../test-support/entity-ids.js';
-import { createTestHarnessOnReadySandbox } from '../test-support/sandbox-volume-fixture.js';
+import { allocateSandboxInTransaction } from '../storage/sandbox-allocation-native.js';
+import { beginSandboxStopInTransaction } from '../storage/sandbox-stop-atomic.js';
+import {
+  createTestHarnessOnReadySandbox,
+  setTestNanoHostSandboxSlots,
+  testVolumeAllocation,
+} from '../test-support/sandbox-volume-fixture.js';
 import {
   currentAdmittedTestNanoHostOwner,
   currentAdmittedTestNanoHostStorage,
@@ -2088,6 +2094,71 @@ function createConfiguredWorkerLifecycleRuntime(
 }
 
 describe('createConfiguredTurnExecutor', () => {
+  it('rr-host-census-slots: Core looks past an occupied unproved Stop to the idle live slot', async () => {
+    const coreDb = await createFactoryCoreDb();
+    const store = await createDemoStore({ dataRoot: coreDb.dataRoot });
+    const ownerUserId = ensureLocalUser(coreDb);
+    const workspaceId = DEMO_WORKSPACE_ID;
+    recordWorkspaceOwnerMembership({ coreDb, workspaceId, ownerUserId });
+    const manifest = createTestAgentSetup({
+      imageRef: `sha256:${'a'.repeat(64)}`,
+      requiredCapabilities: ['trusted-worker-inference-relay'],
+    }).manifest;
+    const native = await createNativeTaskAdmissionFixture(coreDb, store, {
+      readRuntimeConfig: () => createInMemoryRuntimeConfigSnapshot({
+        ...loadRuntimeConfig(coreDb.dataRoot), agentManifests: [manifest],
+        gatewayConfig: createTestGatewayConfig(),
+        providerRegistry: new ProviderRegistry([{
+          id: 'agent-openrouter', displayName: 'Slot traversal', kind: 'local', models: ['openai/gpt-5.2'],
+        }]),
+      }),
+    });
+    onTestFinished(async () => { await native.restore(); });
+    const turnId = testEntityId('tu', 'slot-traversal-idle');
+    const attemptId = testEntityId('attempt', 'slot-traversal-idle');
+    const agentSessionId = testEntityId('as', 'slot-traversal-idle');
+    const entry = await createTestQueueEntry(coreDb, {
+      backendId: 'nanohost', queueEntryId: 'queue:slot-traversal-idle',
+      requestId: testEntityId('tu', 'slot-traversal-request').slice(3), requestedAgentId: manifest.id,
+      workspaceId, threadId: DEMO_THREAD_ID, turnId, text: 'Leave the original resident idle.',
+      triggerActor: { kind: 'user', id: ownerUserId },
+    });
+    await publishFactoryAdmission(store, entry);
+    const idle = await native.admitTurn(entry, { attemptId, agentSessionId, candidateAgentSessionId: agentSessionId });
+    onTestFinished(async () => { await idle.cleanup(); });
+    await idle.complete();
+    expect(attempts.requireSchedulerExecutionAttempt(coreDb, attemptId).phase).toBe('closed');
+    const record = readAdmittedTestNanoHost(coreDb, (sqlite) => getWorkerBackendSession({ sqlite }, attemptId))!;
+    const idleId = record.originalPlacement?.incarnationId;
+    expect(idleId).toBeDefined();
+    const timestamp = new Date().toISOString();
+    const firstId = 'sbxi_00000000-0000-7000-8000-000000000001';
+    const sibling = testVolumeAllocation(record.originPhysicalEpoch, timestamp, 'unproved-original-stop-slot', firstId);
+    // Simulate the admitted two-slot census. This does not enable dual physical provider Create.
+    mutateAdmittedTestNanoHost(coreDb, (sqlite) => {
+      setTestNanoHostSandboxSlots(sqlite, record.runtimeTargetId, 2);
+      allocateSandboxInTransaction(sqlite, {
+        ...sibling.sandboxAllocation, runtimeTargetId: record.runtimeTargetId, timestamp,
+      });
+      beginSandboxStopInTransaction(sqlite, { sandboxRuntimeId: firstId, stopRequestId: 'unproved-slot-stop', timestamp });
+    });
+    const slots = () => readAdmittedTestNanoHost(coreDb, (sqlite) => sqlite.prepare(
+      `SELECT sandbox_runtime_id AS id, lifecycle_state AS state FROM sandbox_runtime_records
+       WHERE runtime_target_id=? ORDER BY sandbox_runtime_id`
+    ).all(record.runtimeTargetId));
+    const before = slots();
+    expect(before).toEqual([{ id: firstId, state: 'closing' }, { id: idleId, state: 'open' }]);
+    const backend = native.executor.executionBackend as unknown as {
+      inspectIncompatibleIdleSandbox(pkg: typeof idle.pkg, force: boolean): unknown;
+    };
+    const effects = native.effects.length;
+    expect(backend.inspectIncompatibleIdleSandbox(idle.pkg, true)).toMatchObject({
+      sandboxRuntimeId: idleId, sandboxBindingRef: record.sandboxBindingRef,
+    });
+    expect(slots()).toEqual(before);
+    expect(native.effects).toHaveLength(effects);
+  });
+
   it('exposes NanoHost as the sole production runtime selector', () => {
     const runtime = createConfiguredWorkerLifecycleRuntime({
       releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
