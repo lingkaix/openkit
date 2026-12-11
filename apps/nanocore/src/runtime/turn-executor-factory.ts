@@ -4713,159 +4713,165 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
     if (sandboxes.length > slotCapacity) {
       return 'capacity-saturated';
     }
-    const sandbox = sandboxes[0]!;
-    const sandboxOriginPhysicalEpoch = requireStoredNanoHostPhysicalEpoch(
-      sandbox.originPhysicalEpoch
-    );
-    if (sandboxOriginPhysicalEpoch === 'pre-witness') return 'capacity-saturated';
-    const priorEpoch = sandboxOriginPhysicalEpoch !== currentPhysicalEpoch;
-    const localSandbox = this.sharedSandboxes.get(sandbox.sandboxCompatibilityKey);
-    // An older-origin resident is decided by its qualified replacement, not by a local entry.
-    if (
-      !priorEpoch &&
-      (!localSandbox ||
-        localSandbox.sandboxRuntimeId !== sandbox.sandboxRuntimeId ||
-        localSandbox.originPhysicalEpoch !== sandboxOriginPhysicalEpoch)
-    )
-      return 'capacity-saturated';
-    const harnesses = this.readNanoHost((owner) =>
-      readIdleSandboxHarnesses(owner, sandbox.sandboxRuntimeId)
-    );
-    const warmCloseCleanup = harnesses.some((harness) => harness.warmCloseCleanup);
-    const alreadyDraining = sandbox.drainState === 'draining';
-    const drainedForCleanup =
-      alreadyDraining &&
-      harnesses.length > 0 &&
-      harnesses.every((harness) => harness.closeCleanupRequired);
-    if (
-      !priorEpoch &&
-      (sandbox.lifecycleState !== 'open' ||
-        sandbox.healthState !== 'ready' ||
-        (!drainedForCleanup && sandbox.drainState !== 'accepting') ||
-        sandbox.cleanupState !== 'clean' ||
-        harnesses.some(
-          (harness) =>
-            (harness.lifecycleState !== 'open' || harness.drainState !== 'accepting') &&
-            !harness.closeCleanupRequired
-        ))
-    ) {
-      return 'capacity-saturated';
-    }
-    const widenCleanup =
-      !priorEpoch && (alreadyDraining || harnesses.some((harness) => harness.closeCleanupRequired));
-    const liveSessions = [...this.sessions.values()].filter(
-      (session) =>
-        session.sharedHarness.sandbox.sandboxBindingRef === sandbox.sandboxBindingRef &&
-        (requireSchedulerExecutionAttempt(this.coreDb, session.attemptId).phase !== 'closed' ||
-          !!session.acceptedProofUnrecorded ||
-          !!session.pendingHarnessOperation ||
-          (session.turnStarted && !session.terminalInspectionComplete))
-    );
-    const domainAttempts = this.nonClosedSandboxAttempts(
-      environmentPackage,
-      runtimeTargetId,
-      sandboxOriginPhysicalEpoch,
-      sandbox.sandboxRuntimeId
-    );
-    if (domainAttempts.some(({ attemptId }) => this.isRestartHeld?.(attemptId)))
-      return 'capacity-saturated';
-    const replacesParticipant = this.retainedSandboxAgentSessions(sandbox.sandboxBindingRef).some(
-      (agentSessionId) => agentSessionId !== environmentPackage.scope.agentSessionId
-    );
-    if (
-      !forceRetirement &&
-      !widenCleanup &&
-      !replacesParticipant &&
-      sandbox.sandboxCompatibilityKey === desiredKey &&
-      !priorEpoch
-    ) {
-      const activeBindings = this.readNanoHost(({ sqlite }) =>
-        sqlite
-          .prepare(`
+    let evictionCandidate: NanoHostIdleSandboxEviction | undefined;
+    for (const sandbox of sandboxes) {
+      const sandboxOriginPhysicalEpoch = requireStoredNanoHostPhysicalEpoch(
+        sandbox.originPhysicalEpoch
+      );
+      if (sandboxOriginPhysicalEpoch === 'pre-witness') continue;
+      const priorEpoch = sandboxOriginPhysicalEpoch !== currentPhysicalEpoch;
+      const localSandbox = this.sharedSandboxes.get(sandbox.sandboxCompatibilityKey);
+      // An older-origin resident is decided by its qualified replacement, not by a local entry.
+      if (
+        !priorEpoch &&
+        (!localSandbox ||
+          localSandbox.sandboxRuntimeId !== sandbox.sandboxRuntimeId ||
+          localSandbox.originPhysicalEpoch !== sandboxOriginPhysicalEpoch)
+      )
+        continue;
+      const harnesses = this.readNanoHost((owner) =>
+        readIdleSandboxHarnesses(owner, sandbox.sandboxRuntimeId)
+      );
+      const warmCloseCleanup = harnesses.some((harness) => harness.warmCloseCleanup);
+      const alreadyDraining = sandbox.drainState === 'draining';
+      const drainedForCleanup =
+        alreadyDraining &&
+        harnesses.length > 0 &&
+        harnesses.every((harness) => harness.closeCleanupRequired);
+      if (
+        !priorEpoch &&
+        (sandbox.lifecycleState !== 'open' ||
+          sandbox.healthState !== 'ready' ||
+          (!drainedForCleanup && sandbox.drainState !== 'accepting') ||
+          sandbox.cleanupState !== 'clean' ||
+          harnesses.some(
+            (harness) =>
+              (harness.lifecycleState !== 'open' || harness.drainState !== 'accepting') &&
+              !harness.closeCleanupRequired
+          ))
+      ) {
+        continue;
+      }
+      const widenCleanup =
+        !priorEpoch &&
+        (alreadyDraining || harnesses.some((harness) => harness.closeCleanupRequired));
+      const liveSessions = [...this.sessions.values()].filter(
+        (session) =>
+          session.sharedHarness.sandbox.sandboxBindingRef === sandbox.sandboxBindingRef &&
+          (requireSchedulerExecutionAttempt(this.coreDb, session.attemptId).phase !== 'closed' ||
+            !!session.acceptedProofUnrecorded ||
+            !!session.pendingHarnessOperation ||
+            (session.turnStarted && !session.terminalInspectionComplete))
+      );
+      const domainAttempts = this.nonClosedSandboxAttempts(
+        environmentPackage,
+        runtimeTargetId,
+        sandboxOriginPhysicalEpoch,
+        sandbox.sandboxRuntimeId
+      );
+      if (domainAttempts.some(({ attemptId }) => this.isRestartHeld?.(attemptId))) continue;
+      const replacesParticipant = this.retainedSandboxAgentSessions(sandbox.sandboxBindingRef).some(
+        (agentSessionId) => agentSessionId !== environmentPackage.scope.agentSessionId
+      );
+      if (
+        !forceRetirement &&
+        !widenCleanup &&
+        !replacesParticipant &&
+        sandbox.sandboxCompatibilityKey === desiredKey &&
+        !priorEpoch
+      ) {
+        const activeBindings = this.readNanoHost(({ sqlite }) =>
+          sqlite
+            .prepare(`
         SELECT b.current_attempt_id AS attemptId, b.agent_session_runtime_binding_id AS bindingId
         FROM agent_session_runtime_bindings b JOIN harness_instance_records h
           ON h.harness_instance_id = b.harness_instance_id
         WHERE h.sandbox_runtime_id = ? AND b.lifecycle_state = 'active'
       `)
-          .all(sandbox.sandboxRuntimeId)
-      ) as Array<{ attemptId: string; bindingId: string }>;
-      const nativeActive = harnesses.reduce((count, harness) => count + harness.activeTurnCount, 0);
-      // An unowned/unknown active attempt is a fence, not evidence of a free operating slot.
-      if (
-        activeBindings.length !== nativeActive ||
-        activeBindings.some(
-          (binding) =>
-            !liveSessions.some(
-              (session) =>
-                session.attemptId === binding.attemptId &&
-                session.agentSessionRuntimeBindingId === binding.bindingId &&
-                session.liveRouteTokens !== null
-            )
-        )
-      ) {
-        return 'capacity-saturated';
-      }
-      const submittedAttempts = domainAttempts.filter((attempt) => attempt.deadline !== null);
-      // Native inspection and local session removal do not release the Core output/revocation
-      // barrier. Count each exact owner once until its submitted attempt is closed.
-      const heldAttempts = new Set([
-        ...liveSessions.map((session) => session.attemptId),
-        ...submittedAttempts.map((attempt) => attempt.attemptId),
-        ...activeBindings.map((binding) => binding.attemptId),
-      ]);
-      const capacity = Math.min(1, sandbox.maxActiveTurns, this.configuredActiveTurnCapacity());
-      if (heldAttempts.size >= capacity) return 'capacity-saturated';
-      const selectedHarness = harnesses.find(
-        (harness) =>
-          harness.harnessCompatibilityKey === nanoHostHarnessCompatibilityKey(environmentPackage)
-      );
-      if (selectedHarness) {
-        if (selectedHarness.activeTurnCount >= selectedHarness.maxActiveTurns)
-          return 'capacity-saturated';
-        const retainedThread = this.readNanoHost(({ sqlite }) =>
-          sqlite
-            .prepare(`
+            .all(sandbox.sandboxRuntimeId)
+        ) as Array<{ attemptId: string; bindingId: string }>;
+        const nativeActive = harnesses.reduce(
+          (count, harness) => count + harness.activeTurnCount,
+          0
+        );
+        // An unowned/unknown active attempt is a fence, not evidence of a free operating slot.
+        if (
+          activeBindings.length !== nativeActive ||
+          activeBindings.some(
+            (binding) =>
+              !liveSessions.some(
+                (session) =>
+                  session.attemptId === binding.attemptId &&
+                  session.agentSessionRuntimeBindingId === binding.bindingId &&
+                  session.liveRouteTokens !== null
+              )
+          )
+        ) {
+          continue;
+        }
+        const submittedAttempts = domainAttempts.filter((attempt) => attempt.deadline !== null);
+        // Native inspection and local session removal do not release the Core output/revocation
+        // barrier. Count each exact owner once until its submitted attempt is closed.
+        const heldAttempts = new Set([
+          ...liveSessions.map((session) => session.attemptId),
+          ...submittedAttempts.map((attempt) => attempt.attemptId),
+          ...activeBindings.map((binding) => binding.attemptId),
+        ]);
+        const capacity = Math.min(1, sandbox.maxActiveTurns, this.configuredActiveTurnCapacity());
+        if (heldAttempts.size >= capacity) continue;
+        const selectedHarness = harnesses.find(
+          (harness) =>
+            harness.harnessCompatibilityKey === nanoHostHarnessCompatibilityKey(environmentPackage)
+        );
+        if (selectedHarness) {
+          if (selectedHarness.activeTurnCount >= selectedHarness.maxActiveTurns) continue;
+          const retainedThread = this.readNanoHost(({ sqlite }) =>
+            sqlite
+              .prepare(`
           SELECT 1 FROM agent_session_runtime_bindings
           WHERE harness_instance_id = ? AND workspace_id = ? AND thread_id = ? AND lifecycle_state <> 'closed'
         `)
-            .get(
-              selectedHarness.harnessInstanceId,
-              environmentPackage.scope.workspaceId,
-              environmentPackage.scope.threadId
-            )
-        );
-        if (!retainedThread && selectedHarness.openSessionCount >= selectedHarness.maxOpenSessions)
-          return 'capacity-saturated';
+              .get(
+                selectedHarness.harnessInstanceId,
+                environmentPackage.scope.workspaceId,
+                environmentPackage.scope.threadId
+              )
+          );
+          if (
+            !retainedThread &&
+            selectedHarness.openSessionCount >= selectedHarness.maxOpenSessions
+          )
+            continue;
+        }
+        return null;
       }
-      return null;
-    }
-    if (
-      (!priorEpoch && liveSessions.length > 0) ||
-      domainAttempts.length > 0 ||
-      (harnesses.length === 0 && !priorEpoch) ||
-      harnesses.some(
-        (harness) =>
-          harness.activeTurnCount !== 0 ||
-          (!priorEpoch &&
-            !warmCloseCleanup &&
-            !['idle', 'settled'].includes(harness.operationState))
-      )
-    ) {
-      return 'capacity-saturated';
-    }
-    if (
-      priorEpoch &&
-      this.coreDb.sqlite
-        .prepare(
-          "SELECT 1 FROM scheduler_execution_attempts WHERE binding_ref = ? AND phase <> 'closed' LIMIT 1"
+      if (
+        (!priorEpoch && liveSessions.length > 0) ||
+        domainAttempts.length > 0 ||
+        (harnesses.length === 0 && !priorEpoch) ||
+        harnesses.some(
+          (harness) =>
+            harness.activeTurnCount !== 0 ||
+            (!priorEpoch &&
+              !warmCloseCleanup &&
+              !['idle', 'settled'].includes(harness.operationState))
         )
-        .get(sandbox.sandboxBindingRef)
-    )
-      return 'capacity-saturated';
-    const bindings = this.readNanoHost(({ sqlite }) =>
-      sqlite
-        .prepare(
-          `SELECT b.agent_session_id AS agentSessionId,
+      ) {
+        continue;
+      }
+      if (
+        priorEpoch &&
+        this.coreDb.sqlite
+          .prepare(
+            "SELECT 1 FROM scheduler_execution_attempts WHERE binding_ref = ? AND phase <> 'closed' LIMIT 1"
+          )
+          .get(sandbox.sandboxBindingRef)
+      )
+        continue;
+      const bindings = this.readNanoHost(({ sqlite }) =>
+        sqlite
+          .prepare(
+            `SELECT b.agent_session_id AS agentSessionId,
                 b.agent_session_runtime_binding_id AS agentSessionRuntimeBindingId,
                 b.harness_instance_id AS harnessInstanceId,
                 h.harness_binding_ref AS harnessBindingRef,
@@ -4880,40 +4886,40 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
          JOIN harness_instance_records h ON h.harness_instance_id = b.harness_instance_id
          WHERE h.sandbox_runtime_id = ?
          ORDER BY b.agent_session_runtime_binding_id`
+          )
+          .all(sandbox.sandboxRuntimeId)
+      ) as Array<{
+        readonly agentSessionId: string;
+        readonly agentSessionRuntimeBindingId: string;
+        readonly cleanupState: string;
+        readonly currentAttemptId: string | null;
+        readonly currentTurnId: string | null;
+        readonly harnessBindingRef: string;
+        readonly harnessCompatibilityKey: string;
+        readonly harnessInstanceId: string;
+        readonly lifecycleState: string;
+        readonly nativeHandleState: string;
+        readonly nativeHandleDigest: string | null;
+      }>;
+      if (
+        bindings.some(
+          (binding) =>
+            binding.currentTurnId !== null ||
+            binding.currentAttemptId !== null ||
+            (!priorEpoch &&
+              binding.lifecycleState !== 'closed' &&
+              (binding.lifecycleState !== 'open' ||
+                binding.cleanupState !== 'clean' ||
+                this.agentSessionCloseOwners.has(binding.agentSessionRuntimeBindingId)))
         )
-        .all(sandbox.sandboxRuntimeId)
-    ) as Array<{
-      readonly agentSessionId: string;
-      readonly agentSessionRuntimeBindingId: string;
-      readonly cleanupState: string;
-      readonly currentAttemptId: string | null;
-      readonly currentTurnId: string | null;
-      readonly harnessBindingRef: string;
-      readonly harnessCompatibilityKey: string;
-      readonly harnessInstanceId: string;
-      readonly lifecycleState: string;
-      readonly nativeHandleState: string;
-      readonly nativeHandleDigest: string | null;
-    }>;
-    if (
-      bindings.some(
-        (binding) =>
-          binding.currentTurnId !== null ||
-          binding.currentAttemptId !== null ||
-          (!priorEpoch &&
-            binding.lifecycleState !== 'closed' &&
-            (binding.lifecycleState !== 'open' ||
-              binding.cleanupState !== 'clean' ||
-              this.agentSessionCloseOwners.has(binding.agentSessionRuntimeBindingId)))
-      )
-    ) {
-      return 'capacity-saturated';
-    }
-    if (
-      bindings.some((binding) =>
-        this.coreDb.sqlite
-          .prepare(
-            `SELECT 1 FROM scheduler_execution_attempts a
+      ) {
+        continue;
+      }
+      if (
+        bindings.some((binding) =>
+          this.coreDb.sqlite
+            .prepare(
+              `SELECT 1 FROM scheduler_execution_attempts a
              JOIN scheduler_admission_entries q
                ON q.queue_entry_id=a.queue_entry_id AND q.workspace_id=a.workspace_id
                AND q.thread_id=a.thread_id AND q.turn_id=a.turn_id
@@ -4922,80 +4928,84 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
                AND NOT (a.workspace_id = ? AND a.thread_id = ? AND a.turn_id = ?
                  AND q.backend_id = ? AND a.phase = 'open' AND a.operation_id IS NULL)
              LIMIT 1`
-          )
-          .get(
-            binding.agentSessionId,
-            environmentPackage.scope.workspaceId,
-            environmentPackage.scope.threadId,
-            environmentPackage.scope.turnId,
-            this.id
-          )
-      )
-    ) {
-      return 'capacity-saturated';
-    }
-    const retirementOwner = this.readNanoHost((native) => {
-      const placement = readNanoHostOriginalPlacementForSandbox(native, {
-        sandboxBindingRef: sandbox.sandboxBindingRef,
-        runtimeTargetId,
-        originPhysicalEpoch: sandboxOriginPhysicalEpoch,
-        incarnationId: sandbox.sandboxRuntimeId,
+            )
+            .get(
+              binding.agentSessionId,
+              environmentPackage.scope.workspaceId,
+              environmentPackage.scope.threadId,
+              environmentPackage.scope.turnId,
+              this.id
+            )
+        )
+      ) {
+        continue;
+      }
+      const retirementOwner = this.readNanoHost((native) => {
+        const placement = readNanoHostOriginalPlacementForSandbox(native, {
+          sandboxBindingRef: sandbox.sandboxBindingRef,
+          runtimeTargetId,
+          originPhysicalEpoch: sandboxOriginPhysicalEpoch,
+          incarnationId: sandbox.sandboxRuntimeId,
+        });
+        if (
+          !placement ||
+          placement.deploymentId !== target.deploymentId ||
+          placement.hostId !== target.identityId ||
+          readWorkspaceLifecycle(this.coreDb.sqlite, placement.workspaceId)?.generation !==
+            placement.dbGeneration
+        )
+          return null;
+        return getWorkerBackendSession(native, placement.originalCreatorAttemptId);
       });
       if (
-        !placement ||
-        placement.deploymentId !== target.deploymentId ||
-        placement.hostId !== target.identityId ||
-        readWorkspaceLifecycle(this.coreDb.sqlite, placement.workspaceId)?.generation !==
-          placement.dbGeneration
-      )
-        return null;
-      return getWorkerBackendSession(native, placement.originalCreatorAttemptId);
-    });
-    if (
-      !retirementOwner ||
-      this.isRestartHeld?.(retirementOwner.attemptId) ||
-      this.cleanupRecoveryResults.has(retirementOwner.packageSnapshotId)
-    ) {
-      // The next admission can start retirement only if no live exact Stop producer already owns it.
-      return 'capacity-saturated';
-    }
-    const qualification = priorEpoch
-      ? readPriorEpochQualification(
-          {
-            coreDb: this.coreDb,
-            readFence: readAppliedNanoHostPhysicalEpochFence,
-            readNanoHost: this.readNanoHost.bind(this),
-          },
+        !retirementOwner ||
+        this.isRestartHeld?.(retirementOwner.attemptId) ||
+        this.cleanupRecoveryResults.has(retirementOwner.packageSnapshotId)
+      ) {
+        // The next admission can start retirement only if no live exact Stop producer already owns it.
+        continue;
+      }
+      const qualification = priorEpoch
+        ? readPriorEpochQualification(
+            {
+              coreDb: this.coreDb,
+              readFence: readAppliedNanoHostPhysicalEpochFence,
+              readNanoHost: this.readNanoHost.bind(this),
+            },
+            retirementOwner,
+            target
+          )
+        : undefined;
+      if (qualification === null) continue;
+      if (!evictionCandidate)
+        evictionCandidate = {
+          bindings: bindings.map((binding) => ({
+            agentSessionId: binding.agentSessionId,
+            agentSessionRuntimeBindingId: binding.agentSessionRuntimeBindingId,
+            harnessBindingRef: binding.harnessBindingRef,
+            harnessCompatibilityKey: binding.harnessCompatibilityKey,
+            harnessInstanceId: binding.harnessInstanceId,
+            lifecycleState: binding.lifecycleState,
+            nativeHandleDigest:
+              binding.nativeHandleState === 'ready' ? binding.nativeHandleDigest : null,
+            reusable: false,
+          })),
+          bridgeOpen: localSandbox?.bridgeOpen ?? false,
+          closeAgentSessions: !priorEpoch && !forceRetirement && !widenCleanup,
+          closeCleanupRequired: widenCleanup,
+          originPhysicalEpoch: sandboxOriginPhysicalEpoch,
           retirementOwner,
-          target
-        )
-      : undefined;
-    if (qualification === null) return 'capacity-saturated';
-    return {
-      bindings: bindings.map((binding) => ({
-        agentSessionId: binding.agentSessionId,
-        agentSessionRuntimeBindingId: binding.agentSessionRuntimeBindingId,
-        harnessBindingRef: binding.harnessBindingRef,
-        harnessCompatibilityKey: binding.harnessCompatibilityKey,
-        harnessInstanceId: binding.harnessInstanceId,
-        lifecycleState: binding.lifecycleState,
-        nativeHandleDigest:
-          binding.nativeHandleState === 'ready' ? binding.nativeHandleDigest : null,
-        reusable: false,
-      })),
-      bridgeOpen: localSandbox?.bridgeOpen ?? false,
-      closeAgentSessions: !priorEpoch && !forceRetirement && !widenCleanup,
-      closeCleanupRequired: widenCleanup,
-      originPhysicalEpoch: sandboxOriginPhysicalEpoch,
-      retirementOwner,
-      target,
-      priorEpoch,
-      sandboxBindingRef: sandbox.sandboxBindingRef,
-      sandboxCompatibilityKey: sandbox.sandboxCompatibilityKey,
-      sandboxId: nanoHostSandboxId(sandbox.sandboxRuntimeId),
-      sandboxRuntimeId: sandbox.sandboxRuntimeId,
-      ...(qualification ? { qualification } : {}),
-    };
+          target,
+          priorEpoch,
+          sandboxBindingRef: sandbox.sandboxBindingRef,
+          sandboxCompatibilityKey: sandbox.sandboxCompatibilityKey,
+          sandboxId: nanoHostSandboxId(sandbox.sandboxRuntimeId),
+          sandboxRuntimeId: sandbox.sandboxRuntimeId,
+          ...(qualification ? { qualification } : {}),
+        };
+      continue;
+    }
+    return evictionCandidate ?? 'capacity-saturated';
   }
 
   /** Reads the exact incoming Core claim before retiring its resident. */

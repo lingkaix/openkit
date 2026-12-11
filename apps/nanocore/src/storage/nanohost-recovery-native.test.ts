@@ -1332,8 +1332,14 @@ it('claims and rolls back only the exact admitted Native Sandbox and original dr
     ],
   };
   const drain = () => [
-    f.owner.sqlite.prepare('SELECT drain_state FROM sandbox_runtime_records').pluck().get(),
-    f.owner.sqlite.prepare('SELECT drain_state FROM harness_instance_records').pluck().get(),
+    f.owner.sqlite
+      .prepare('SELECT drain_state FROM sandbox_runtime_records WHERE sandbox_runtime_id=?')
+      .pluck()
+      .get(sandboxIncarnation),
+    f.owner.sqlite
+      .prepare('SELECT drain_state FROM harness_instance_records WHERE harness_instance_id=?')
+      .pluck()
+      .get('harness'),
   ];
   const submit = (snapshot = target, input = claim) =>
     claimNanoHostIdleSandboxDrain(core, input, { write, authority: { target: snapshot } });
@@ -1353,8 +1359,26 @@ it('claims and rolls back only the exact admitted Native Sandbox and original dr
   f.owner.setup((sqlite) =>
     sqlite.prepare('UPDATE worker_backend_sessions SET agent_session_id=?').run(agentSessionId)
   );
+  const siblingIncarnation = testEntityId('sbxi', 'admitted-native-recovery-sibling');
+  f.owner.setup((sqlite) =>
+    sqlite
+      .prepare(`INSERT INTO sandbox_runtime_records (
+      sandbox_runtime_id,runtime_target_id,origin_physical_epoch,sandbox_binding_ref,
+      sandbox_integration_binding_ref,sandbox_compatibility_key,image_digest,environment_class,
+      max_open_sessions,max_harnesses,max_active_turns,lifecycle_state,health_state,drain_state,
+      cleanup_state,created_at,updated_at
+    ) VALUES (?,?,?,'sandbox-binding-sibling','sandbox-integration-sibling','compat-sibling','image','local',
+      2,2,1,'open','ready','accepting','clean',?,?)`)
+      .run(siblingIncarnation, targetId, physicalEpoch, created, created)
+  );
   await submit();
   expect(drain()).toEqual(['draining', 'draining']);
+  expect(
+    f.owner.sqlite
+      .prepare('SELECT drain_state FROM sandbox_runtime_records WHERE sandbox_runtime_id=?')
+      .pluck()
+      .get(siblingIncarnation)
+  ).toBe('accepting');
 
   const restore = (snapshot = target, claimedAt = claim.timestamp) =>
     restoreNanoHostSandboxAdmissionIfSafe(

@@ -382,7 +382,7 @@ function claimIdleSandboxDrain(
     epoch: string;
     drainState: string;
   }>;
-  const sandbox = targets[0];
+  const sandbox = targets.find((row) => row.id === input.sandboxRuntimeId);
   const target = owner.sqlite
     .prepare(`SELECT predecessor_fenced AS fenced, ready, fresh_empty AS fresh,
     physical_epoch AS epoch FROM nanohost_runtime_targets WHERE target_id=?`)
@@ -390,16 +390,14 @@ function claimIdleSandboxDrain(
     | { fenced: number; ready: number; fresh: number; epoch: string | null }
     | undefined;
   if (
-    targets.length !== 1 ||
     !sandbox ||
-    sandbox.id !== input.sandboxRuntimeId ||
     sandbox.binding !== input.sandboxBindingRef ||
     sandbox.compatibility !== input.sandboxCompatibilityKey ||
     sandbox.epoch !== input.originPhysicalEpoch ||
     !target ||
     target.fenced !== 1 ||
     target.ready !== 1 ||
-    target.fresh !== 1 ||
+    (input.physicalAbsent && target.fresh !== 1) ||
     !target.epoch ||
     !isEntityId('hepoch', target.epoch) ||
     (target.epoch !== sandbox.epoch) !== input.physicalAbsent
