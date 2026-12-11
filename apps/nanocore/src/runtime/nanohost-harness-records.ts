@@ -32,8 +32,6 @@ import { requireNanoHostObservation } from '../storage/nanohost-observation.js';
 import {
   closeSandboxParticipantInTransaction,
   type JoinSandboxParticipantInput,
-  joinSandboxParticipantInTransaction,
-  settleP3UnknownOperationInTransaction,
   withdrawOrContradictP3InspectionInTransaction,
 } from '../storage/sandbox-participant-native.js';
 import {
@@ -81,15 +79,6 @@ export interface NanoHostParticipantOwner {
     }
   ) => 'settled' | 'replayed';
 }
-
-/** The SandboxParticipant owner. Callers pass this instead of calling the writers directly. */
-const nanoHostParticipantOwner: NanoHostParticipantOwner = {
-  joinParticipant: (sqlite, input) => joinSandboxParticipantInTransaction(sqlite, input),
-  closeParticipant: (sqlite, input) => closeSandboxParticipantInTransaction(sqlite, input),
-  withdrawP3Inspection: (sqlite, input) =>
-    withdrawOrContradictP3InspectionInTransaction(sqlite, input),
-  settleP3Operation: (sqlite, input) => settleP3UnknownOperationInTransaction(sqlite, input),
-};
 
 import {
   applyNanoHostWorkerSubmission,
@@ -2104,7 +2093,7 @@ export function dispatchNanoHostHarnessOperation(
           harness.operation_id,
           harness.operation_sequence,
           now,
-          admitted?.participantOwner ?? nanoHostParticipantOwner
+          admitted?.participantOwner
         );
       else setHarnessUnknown(owner, harness.harness_instance_id, now);
       return null;
@@ -2276,7 +2265,7 @@ export function expireNanoHostHarnessQueuedOperation(
         expected.operationId,
         expected.sequence,
         input.timestamp,
-        participantOwner ?? nanoHostParticipantOwner
+        participantOwner
       );
       return;
     }
@@ -2435,7 +2424,10 @@ export function settleNanoHostHarnessOperation(
         timestamp: input.timestamp,
       });
     }
-    const settlementOwner = participantOwner ?? nanoHostParticipantOwner;
+    if (!participantOwner) {
+      throw new Error('Harness P3 settlement requires the admitted SandboxParticipant owner.');
+    }
+    const settlementOwner = participantOwner;
     if (input.result.disposition === 'unknown' && harness.operation_state !== 'unknown') {
       setHarnessUnknown(owner, harness.harness_instance_id, input.timestamp);
       const unknownOutcome = settlementOwner.settleP3Operation(owner.sqlite, {
@@ -2461,7 +2453,7 @@ export function settleNanoHostHarnessOperation(
           harness,
           input.result.body,
           input.timestamp,
-          participantOwner ?? nanoHostParticipantOwner
+          participantOwner
         );
       }
       const settledOutcome = settlementOwner.settleP3Operation(owner.sqlite, {

@@ -99,21 +99,33 @@ const cleanupOnlyRecovery = z.strictObject({
 });
 type CleanupOnlyRecovery = z.output<typeof cleanupOnlyRecovery>;
 
-/** A verified stop-complete row is the delete. A present row that fails verification is not sent. */
+/** The original Delete is S12 stopped_ack for this request and Epoch. Any other row stays unknown. */
 export function readVerifiedStopCompleteDelete(
   sqlite: Database.Database,
-  deleteRequestId: string
+  deleteRequestId: string,
+  physicalEpoch: string
 ): boolean {
   const stored = readDurableOriginalCommitByKey(sqlite, `stop-complete:${deleteRequestId}`);
   if (stored === null) return false;
-  if (
-    stored.originalKey !== `stop-complete:${deleteRequestId}` ||
-    stored.requestId !== deleteRequestId ||
-    stored.committedState !== 'Stopped' ||
-    !/^sha256:[0-9a-f]{64}$/.test(stored.receiptDigest)
-  )
-    throw new ControlProductPreconditionError();
-  return true;
+  let intent: { readonly proofKind?: unknown; readonly originPhysicalEpoch?: unknown } | null =
+    null;
+  try {
+    const parsed = JSON.parse(stored.intentJson) as unknown;
+    if (typeof parsed === 'object' && parsed !== null)
+      intent = parsed as { readonly proofKind?: unknown; readonly originPhysicalEpoch?: unknown };
+  } catch {
+    intent = null;
+  }
+  if (!intent) return false;
+  return (
+    stored.originalKey === `stop-complete:${deleteRequestId}` &&
+    stored.requestId === deleteRequestId &&
+    stored.committedState === 'Stopped' &&
+    stored.edgeId === 'S12' &&
+    intent.proofKind === 'stopped_ack' &&
+    intent.originPhysicalEpoch === physicalEpoch &&
+    /^sha256:[0-9a-f]{64}$/.test(stored.receiptDigest)
+  );
 }
 
 /** Reads the exact unused preparation and keeps unresolved prior claims inspectable. */

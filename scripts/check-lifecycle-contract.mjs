@@ -509,27 +509,34 @@ export function measureLifecycleSource(root) {
         ? value.text
         : undefined;
     };
-    const leftIndex =
-      left && ts.isElementAccessExpression(left) ? indexText(left.argumentExpression) : undefined;
-    const rightIndex =
-      right && ts.isElementAccessExpression(right)
-        ? indexText(right.argumentExpression)
-        : undefined;
-    if (leftIndex !== '0' || rightIndex !== '1') return [];
-    const leftBase = indexedAccess(left.expression);
-    const rightBase = indexedAccess(right.expression);
-    if (
-      !leftBase ||
-      !rightBase ||
-      leftBase.index.text !== edgeInit.text ||
-      rightBase.index.text !== edgeInit.text ||
-      !ts.isIdentifier(leftBase.base) ||
-      !ts.isIdentifier(rightBase.base) ||
-      leftBase.base.text !== rightBase.base.text
-    )
-      return [];
-    const map = declaredObject(leftBase.base);
-    return map ? tuplesFromMap(map, objectText) : [];
+    const indexedState = (node) => {
+      const access = unwrap(node);
+      if (!access || !ts.isElementAccessExpression(access)) return undefined;
+      const index = indexText(access.argumentExpression);
+      if (index !== '0' && index !== '1') return undefined;
+      let base = unwrap(access.expression);
+      if (base && ts.isIdentifier(base)) base = unwrap(fileLocalInit(base));
+      const table = indexedAccess(base);
+      if (!table || table.index.text !== edgeInit.text || !ts.isIdentifier(table.base))
+        return undefined;
+      return { index, base: table.base };
+    };
+    const leftState = indexedState(left);
+    const rightState = indexedState(right);
+    if (!leftState || !rightState || leftState.base.text !== rightState.base.text) return [];
+    const map = declaredObject(leftState.base);
+    if (!map) return [];
+    const stateAt = (pair, index) => (index === '0' ? pair.from : pair.to);
+    const tuples = [];
+    for (const property of map.properties) {
+      if (!ts.isPropertyAssignment(property)) continue;
+      const id = propertyName(property);
+      const pair = id && pairText(property.initializer);
+      const object = objectText ?? pair?.object;
+      if (!id || !pair || !object) continue;
+      tuples.push([id, object, stateAt(pair, leftState.index), stateAt(pair, rightState.index)]);
+    }
+    return tuples;
   };
   for (const file of files) {
     const source = program.getSourceFile(file);

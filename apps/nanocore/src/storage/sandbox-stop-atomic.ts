@@ -457,6 +457,7 @@ export function completeSandboxStopAtomicInTransaction(
       intent: {
         sandboxRuntimeId: row.sandboxRuntimeId,
         sandboxBindingRef: row.sandboxBindingRef,
+        originPhysicalEpoch: row.originPhysicalEpoch,
         proofKind: input.proofKind,
       },
       committedAt: input.timestamp,
