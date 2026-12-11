@@ -21,13 +21,13 @@ import type { StorageContent } from '@openkit/storage';
 import type Database from 'better-sqlite3';
 import { z } from 'zod';
 import { assertItemDeltaSequence, ItemDeltaProtocolError } from '../lib/item-delta-validation.js';
-import { advanceGoalForThread } from '../runtime/goal-native.js';
 import type { CommandRequestResponse } from '../lib/store.js';
 import {
   createExecutionStepJournalReader,
   settleExecutionJournalStep,
 } from '../runtime/execution-journal.js';
 import type { ExecutionJournalSettlement } from '../runtime/execution-step-journal.js';
+import { advanceGoalForThread } from '../runtime/goal-native.js';
 import { PendingRequestCommandError } from '../runtime/pending-request-error.js';
 import type {
   ControlPendingCommandInput,
@@ -41,6 +41,7 @@ import {
 } from '../security/context-influence.js';
 import { prepareControlPendingCommands } from './control-store-pending.js';
 import {
+  applyArtifactVersionCommit,
   assertControlProductOwner,
   assertControlProductWriter,
   CONTROL_PRODUCT_LIMITS,
@@ -94,13 +95,13 @@ import {
   taskAgentAdmission,
   type WorkspaceAgentAdmission,
 } from './workspace-agent-native.js';
-import { admitWorkspaceTask } from './workspace-task-native.js';
 import {
   assertImmutableItemAttribution,
   assertTurnEventPayloadLineage,
   preserveDescriptiveRecord,
   writeWorkspaceProductRevision,
 } from './workspace-file-records.js';
+import { admitWorkspaceTask } from './workspace-task-native.js';
 
 export { assertControlProductWriter } from './control-store-product-records.js';
 export type {
@@ -975,6 +976,16 @@ export function appendProductEntry(
 ): void {
   assertControlProductWriter(sqlite);
   const input = entry.input;
+  if (input.artifactCommit) {
+    if (input.kind !== 'item' || input.expectedRevision !== 0)
+      throw new ControlProductPreconditionError();
+    applyArtifactVersionCommit(
+      sqlite,
+      input.artifactCommit,
+      StoredItemV1Schema.parse(readPreparedControlEntry(entry)),
+      input.retainedArtifactImport
+    );
+  }
   const last = sqlite
     .prepare(
       'SELECT max(sequence) AS sequence FROM control_product_entries WHERE kind=? AND turn_id=?'
@@ -3480,6 +3491,38 @@ export function applyControlTerminal(
       (input.command && input.command.receipt.command !== 'conversation.submit'))
   )
     throw new ControlProductPreconditionError();
+  if (input.artifactReceipt) {
+    const receipt = input.artifactReceipt;
+    const commits = preparation.entries.flatMap(({ input }) =>
+      input.artifactCommit ? [input.artifactCommit] : []
+    );
+    const commit = commits[0];
+    if (
+      db.scope !== 'workspace' ||
+      commits.length !== 1 ||
+      !commit ||
+      (receipt.command !== 'artifact.version-commit' &&
+        receipt.command !== 'artifact.version-file-commit') ||
+      receipt.key !==
+        terminalOwners.store.commandRequestKey(receipt.command, receipt.requestId, receipt.scope) ||
+      receipt.key !== commit.commandKey ||
+      receipt.inputHash !== commit.inputHash ||
+      receipt.scope.workspaceId !== db.workspaceId ||
+      receipt.scope.threadId !== turn.threadId ||
+      receipt.scope.artifactId !== commit.artifactId ||
+      receipt.response.id !== commit.artifactId ||
+      commit.turnId !== turn.id
+    )
+      throw new ControlProductPreconditionError();
+    const prior = terminalOwners.requests.getCommandRequestRecordFromDb(
+      db,
+      receipt.key,
+      receipt.createdAt
+    );
+    if (!prior) terminalOwners.requests.writeCommandRequestRecordInDb(db, receipt);
+    else if (prior.inputHash !== receipt.inputHash || prior.response.id !== commit.artifactId)
+      throw new ControlProductPreconditionError();
+  }
   const response = applyTerminalReceipt(db, input);
   // Both original receipts and Audits share the outer terminal transaction, including refusal.
   const interruptResponse = applyTerminalReceipt(db, input, input.interruptCommand ?? null);

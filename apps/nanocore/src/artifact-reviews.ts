@@ -1404,6 +1404,17 @@ export function applyControlReviewCommand(
           .get(artifactReferenceItemId(artifact.id, artifact.origin.turnId))
       )
         throw reviewError('recovery_required', 'Submission authority exists without its receipt.');
+      const referenceId = artifactReferenceItemId(artifact.id, artifact.origin.turnId);
+      const versionCommit = prepared.entries.find(({ id }) => id === referenceId)?.input
+        .artifactCommit;
+      if (
+        !versionCommit ||
+        versionCommit.commandKey !== receipt!.key ||
+        versionCommit.inputHash !== receipt!.inputHash ||
+        versionCommit.contentDigest !== artifact.contentDigest ||
+        versionCommit.version !== 1
+      )
+        throw reviewError('invalid_request', 'Artifact version acceptance is contradictory.');
       applyControlProducts(db.sqlite, owner, input.transition.products, prepared.entries);
       createArtifactReview(db, publication);
     }

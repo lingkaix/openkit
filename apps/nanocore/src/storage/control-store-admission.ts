@@ -103,6 +103,7 @@ import {
 } from './control-store-admission-codecs.js';
 import { commandInputHash, presentControlFacts } from './control-store-input.js';
 import {
+  applyArtifactVersionCommit,
   type ControlProductMutation,
   type ControlProductOwner,
   ControlProductPreconditionError,
@@ -806,6 +807,17 @@ function admitCommandReceipt(
       record.scope.candidateId !== record.response.id)
   )
     throw new ControlProductPreconditionError();
+  if (input.artifactCommit) {
+    if (
+      db.scope !== 'workspace' ||
+      record.command !== 'artifact.import' ||
+      record.response.id !== input.artifactCommit.artifactId ||
+      record.key !== input.artifactCommit.commandKey ||
+      record.inputHash !== input.artifactCommit.inputHash
+    )
+      throw new ControlProductPreconditionError();
+    applyArtifactVersionCommit(db.sqlite, input.artifactCommit, null);
+  }
   writeCommandRequestRecordInDb(db, record);
   if (
     notebook &&

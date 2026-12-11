@@ -12,6 +12,7 @@ import {
 } from './db.js';
 import { ensureLayout, userDbPath, workspaceDbPath } from './fs-layout.js';
 import { applyScopedMigrations } from './migrate.js';
+import { recoverArtifactVersions } from './workspace-file-records.js';
 
 /**
  * Validates and migrates existing User and Workspace scopes during boot.
@@ -19,7 +20,7 @@ import { applyScopedMigrations } from './migrate.js';
  */
 export async function verifyAndMigrateExistingScopedDatabases(
   dataRoot: string,
-  validateFileAuthority?: () => void
+  validateFileAuthority?: () => void | Promise<void>
 ): Promise<void> {
   ensureLayout(dataRoot);
   const scopes = [
@@ -39,7 +40,10 @@ export async function verifyAndMigrateExistingScopedDatabases(
   }
 
   // Boot must not migrate or recover a scope whose canonical file authority is unreadable.
-  validateFileAuthority?.();
+  if (validateFileAuthority) {
+    await recoverArtifactVersions(dataRoot);
+    await validateFileAuthority();
+  }
   for (const { scope, id } of scopes) {
     if (!isScopeAdmitted(dataRoot, scope, id)) continue;
     try {

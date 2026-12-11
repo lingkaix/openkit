@@ -21,6 +21,7 @@ import { artifactFilePayloadPath } from './artifacts/file-records.js';
 import { shutdownControlStoreWorkerClient } from './control-store-worker-client.js';
 import { openCoreDb, openWorkspaceDb } from './db.js';
 import { applyMigrations, applyScopedMigrations } from './migrate.js';
+import { recoverArtifactVersions } from './workspace-file-records.js';
 
 // Draft: genuine SQLite and control Worker execution; no product/receipt result doubles.
 const faults = vi.hoisted(() => ({
@@ -371,7 +372,15 @@ async function fixture(kind: Kind, identity = `artifact-proof-${randomUUID()}`) 
       ),
     receipt: receipt(),
   });
+  // A version receipt can now be durable while its Files projection is still private.
+  // Take the retained-state observation through the production recovery path at that same SQL cut.
+  const recoverVersionReadback = async () => {
+    if (kind !== 'version-commit' && kind !== 'version-file-commit') return;
+    await recoverArtifactVersions(dataRoot);
+    store = new FsStore({ dataRoot });
+  };
   const cold = async () => {
+    await recoverArtifactVersions(dataRoot);
     await shutdownControlStoreWorkerClient();
     db.sqlite.close();
     db = openWorkspaceDb(dataRoot, workspace.id);
@@ -405,6 +414,7 @@ async function fixture(kind: Kind, identity = `artifact-proof-${randomUUID()}`) 
     receipt,
     retained,
     cold,
+    recoverVersionReadback,
     protect,
   };
 }
@@ -644,6 +654,7 @@ it.each(kinds.flatMap((kind) => ([1, 2] as const).map((stage) => ({ kind, stage 
     expect(Atomics.load(gate, 4)).toBe(2);
     const receipt = f.receipt();
     expect(receipt).toHaveLength(1);
+    await f.recoverVersionReadback();
     const retained = f.retained();
     const count = faults.posts.length;
     await faults.workers[Atomics.load(gate, 5)]!.terminate();
@@ -732,6 +743,7 @@ it.each(kinds)(
     await vi.waitFor(() => expect(Atomics.load(gate, 0)).toBe(1), { timeout: 5000 });
     expect(Atomics.load(gate, 4)).toBe(2);
     expect(f.receipt()).toHaveLength(1);
+    await f.recoverVersionReadback();
     const retained = f.retained();
     const revoker = openCoreDb(f.dataRoot);
     try {

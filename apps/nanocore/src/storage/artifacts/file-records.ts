@@ -9,7 +9,8 @@ import { resolveDataRootPath } from '../fs-layout.js';
 export function artifactFilePayloadPath(
   workspaceRoot: string,
   artifactId: string,
-  version: number
+  version: number,
+  commandKey?: string
 ): string {
   if (
     !artifactId ||
@@ -20,6 +21,10 @@ export function artifactFilePayloadPath(
     version < 1
   ) {
     throw new Error('The Artifact file identity is invalid.');
+  }
+  if (commandKey) {
+    const segment = createHash('sha256').update(commandKey).digest('hex');
+    return join(workspaceRoot, 'runtime', 'artifact-requests', segment, 'version', 'payload');
   }
   return resolveDataRootPath(
     workspaceRoot,
@@ -65,22 +70,6 @@ export function readArtifactFilePayload(input: {
 
 /** Existing inline Material publication has a bounded text processor, independent of arbitrary-file admission. */
 export const MAX_ARTIFACT_MATERIAL_TEXT_BYTES = 16_777_216;
-
-/** Command-key stage payload. A safe id stays literal; every other key is its sha256. */
-function stagedArtifactPayloadPath(workspaceRoot: string, requestId: string): string {
-  const safe =
-    requestId.length > 0 &&
-    requestId.length <= 200 &&
-    requestId !== '.' &&
-    requestId !== '..' &&
-    !requestId.includes('/') &&
-    !requestId.includes('\\') &&
-    !requestId.includes('\0') &&
-    !requestId.includes('|') &&
-    !requestId.includes('&');
-  const segment = safe ? requestId : createHash('sha256').update(requestId).digest('hex');
-  return join(workspaceRoot, 'runtime', 'artifact-requests', segment, 'payload');
-}
 
 /** Reads a complete small UTF-8 original for text-only consumers. Larger or non-UTF-8 files have no inline representation; missing/corrupt originals still fail. BOM bytes are preserved in the exact text round trip. */
 export function readArtifactFileText(input: {
@@ -182,9 +171,12 @@ function openArtifactFilePayload(
   },
   stagedRequestId?: string
 ): number {
-  const path = stagedRequestId
-    ? stagedArtifactPayloadPath(input.workspaceRoot, stagedRequestId)
-    : artifactFilePayloadPath(input.workspaceRoot, input.artifactId, input.version);
+  const path = artifactFilePayloadPath(
+    input.workspaceRoot,
+    input.artifactId,
+    input.version,
+    stagedRequestId
+  );
   let parent = dirname(path);
   for (let level = 0; level < 5; level += 1) {
     assertCanonicalDirectory(parent);

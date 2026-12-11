@@ -6834,13 +6834,15 @@ function receive(value: unknown, privateResultPort = false): void {
                   owner.contentMount,
                   { kind: 'workspace', workspaceId: owner.scopeDb.workspaceId },
                   join(dirname(dirname(owner.path)), 'runtime', 'staging'),
-                  value.operation === 'item' && value.input.versionAdvance
-                    ? { ...retainedBody, versionAdvance: value.input.versionAdvance }
-                    : retainedBody
+                  retainedBody
                 );
                 const entries = [
                   {
                     kind: value.operation as 'item' | 'event',
+                    ...(value.operation === 'item' &&
+                      value.input.artifactCommit && {
+                        artifactCommit: value.input.artifactCommit,
+                      }),
                     turnId,
                     sequence:
                       value.operation === 'item'

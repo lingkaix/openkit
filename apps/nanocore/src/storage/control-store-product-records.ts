@@ -4,15 +4,20 @@ import { dirname, isAbsolute, resolve, sep } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { isMainThread } from 'node:worker_threads';
 import {
+  type ArtifactVersionRecord,
   ContentReferenceSchema,
+  type Item,
   ItemTypeSchema,
   KnowledgeBaseIdSchema,
   readRetainedV1,
   UserIdSchema,
 } from '@openkit/protocol';
 import Database from 'better-sqlite3';
+import { desc, eq } from 'drizzle-orm';
+import { drizzle } from 'drizzle-orm/better-sqlite3';
 import { z } from 'zod';
 import { ControlPendingCommandInputSchema } from '../runtime/pending-request-codecs.js';
+import { commandInputHash } from './control-store-input.js';
 import { assertWorkspaceWorkOwner } from './fs-layout.js';
 import { assertSupportedNativeLedger } from './migrate.js';
 import {
@@ -27,6 +32,7 @@ import {
   StoredWorkOwnerV1Schema,
   StoredWorkspaceV1Schema,
 } from './retained-work-metadata-v1.js';
+import { artifactVersionHeads } from './schema/work-product.js';
 import { serverWorkUnavailable } from './server-work-command.js';
 
 import { fitsTurnWithObservationControl } from './work-observation-collection.js';
@@ -81,6 +87,123 @@ export const fileContentSchema = z
   })
   .strict();
 
+const artifactContentDigest = z.string().regex(/^sha256:[a-f0-9]{64}$/);
+const identity = z.string().min(1);
+
+export const ArtifactVersionCommitSchema = z.strictObject({
+  artifactId: identity,
+  version: z.number().int().positive(),
+  previousVersion: z.number().int().nonnegative(),
+  contentDigest: artifactContentDigest,
+  commandKey: identity,
+  inputHash: z.string().regex(/^(sha256:)?[a-f0-9]{64}$/),
+  threadId: identity.nullable(),
+  turnId: identity.nullable(),
+  referenceId: identity.nullable(),
+});
+export type ArtifactVersionCommit = z.infer<typeof ArtifactVersionCommitSchema>;
+
+/** Supplies the existing direct-import original when an older synchronous Store admitted it. */
+export function artifactImportPredecessor(
+  artifact: ArtifactVersionRecord['artifact']
+): ArtifactVersionCommit {
+  if (
+    artifact.origin.kind !== 'imported' ||
+    artifact.version !== 1 ||
+    artifact.origin.sourceDigest !== artifact.contentDigest ||
+    artifact.origin.requestId !== artifact.lastMutationRequestId
+  )
+    throw new Error('The retained Artifact import is contradictory.');
+  const inputHash = commandInputHash(artifact.origin);
+  return {
+    artifactId: artifact.id,
+    version: 1,
+    previousVersion: 0,
+    contentDigest: artifact.contentDigest,
+    commandKey: `artifact.import|${artifact.id}|${inputHash}`,
+    inputHash,
+    threadId: null,
+    turnId: null,
+    referenceId: null,
+  };
+}
+
+export function readArtifactVersionCommit(
+  sqlite: Database.Database,
+  commandKey: string
+): ArtifactVersionCommit | undefined {
+  const row = drizzle(sqlite)
+    .select()
+    .from(artifactVersionHeads)
+    .where(eq(artifactVersionHeads.commandKey, commandKey))
+    .get();
+  return row === undefined ? undefined : ArtifactVersionCommitSchema.parse(row);
+}
+
+export function readArtifactVersionCommits(sqlite: Database.Database): ArtifactVersionCommit[] {
+  return drizzle(sqlite)
+    .select()
+    .from(artifactVersionHeads)
+    .orderBy(artifactVersionHeads.artifactId, artifactVersionHeads.version)
+    .all()
+    .map((row) => ArtifactVersionCommitSchema.parse(row));
+}
+
+/** Accepts a version only on the existing Workspace History writer's transaction. */
+export function applyArtifactVersionCommit(
+  sqlite: Database.Database,
+  commit: ArtifactVersionCommit,
+  item: Item | null,
+  retainedImport?: ArtifactVersionCommit
+): void {
+  if (!sqlite.inTransaction) throw new Error('Artifact acceptance requires a History transaction.');
+  if (
+    commit.version !== commit.previousVersion + 1 ||
+    (item
+      ? item.owner.kind !== 'workspace' ||
+        item.type !== 'artifact-reference' ||
+        item.status !== 'completed' ||
+        item.artifactId !== commit.artifactId ||
+        item.artifactVersion !== commit.version ||
+        item.id !== commit.referenceId ||
+        item.threadId !== commit.threadId ||
+        item.turnId !== commit.turnId
+      : commit.version !== 1 ||
+        commit.referenceId !== null ||
+        commit.turnId !== null ||
+        commit.threadId !== null)
+  )
+    throw new Database.SqliteError(
+      'Artifact version identity is contradictory.',
+      'SQLITE_CONSTRAINT'
+    );
+  const prior = readArtifactVersionCommit(sqlite, commit.commandKey);
+  if (prior) {
+    if (!isDeepStrictEqual(prior, commit))
+      throw new Database.SqliteError(
+        'Artifact replay identity is contradictory.',
+        'SQLITE_CONSTRAINT'
+      );
+    return;
+  }
+  const history = drizzle(sqlite);
+  const head = history
+    .select({ version: artifactVersionHeads.version })
+    .from(artifactVersionHeads)
+    .where(eq(artifactVersionHeads.artifactId, commit.artifactId))
+    .orderBy(desc(artifactVersionHeads.version))
+    .limit(1)
+    .get();
+  if (!head && retainedImport) {
+    if (retainedImport.artifactId !== commit.artifactId || commit.previousVersion !== 1)
+      throw new Database.SqliteError('Artifact predecessor is contradictory.', 'SQLITE_CONSTRAINT');
+    applyArtifactVersionCommit(sqlite, retainedImport, null);
+  }
+  if ((head?.version ?? retainedImport?.version ?? 0) !== commit.previousVersion)
+    throw new Database.SqliteError('Artifact version conflict.', 'SQLITE_CONSTRAINT');
+  history.insert(artifactVersionHeads).values(commit).run();
+}
+
 /** Exact retained work bytes; prior file descriptors remain a current representation. */
 export const ControlProductEntrySchema = z
   .object({
@@ -88,6 +211,8 @@ export const ControlProductEntrySchema = z
     turnId: z.string().min(1),
     sequence: z.number().int().positive(),
     expectedRevision: z.number().int().nonnegative(),
+    artifactCommit: ArtifactVersionCommitSchema.optional(),
+    retainedArtifactImport: ArtifactVersionCommitSchema.optional(),
     publication: z
       .object({
         temporary: z

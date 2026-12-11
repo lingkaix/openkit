@@ -1,4 +1,3 @@
-import { createHash } from 'node:crypto';
 import type { Readable } from 'node:stream';
 import {
   type CommitArtifactFileVersionRequest,
@@ -7,14 +6,10 @@ import {
   type ImportWorkspaceArtifactRequest,
   ImportWorkspaceArtifactResponseSchema,
 } from '@openkit/app-api-schemas';
-import {
-  canonicalIdentifierName,
-  deriveEntityId,
-  responsibleUserIdForActor,
-} from '@openkit/protocol';
+import { deriveEntityId, responsibleUserIdForActor } from '@openkit/protocol';
 import Database from 'better-sqlite3';
 import { ArtifactAuthorityError } from './artifact-authority.js';
-import type { CommandRequestRecord, FsStore } from './lib/store.js';
+import { type CommandRequestRecord, commandRequestKey, type FsStore } from './lib/store.js';
 import type { AdmittedOperationContext } from './operation-contract.js';
 import { OperationError, WORKSPACE_ACCESS_DENIED } from './operation-error.js';
 import {
@@ -30,6 +25,7 @@ import {
   stageArtifactPayload,
 } from './storage/artifacts/file-payload.js';
 import { withCanonicalFileWriteAdmission } from './storage/canonical-write-capacity.js';
+import { commandInputHash } from './storage/control-store-input.js';
 import { ControlStoreWorkerError } from './storage/control-store-worker-error.js';
 import type { WorkspaceDb } from './storage/db.js';
 import { resolveDataRootPath } from './storage/fs-layout.js';
@@ -153,12 +149,25 @@ export async function importArtifactFile(input: {
         artifactCreated = true;
         if (store.getDataRoot() !== null) {
           const { responseKind, ...originalReceipt } = receipt;
-          await store.publishCommandReceipt({
-            ...originalReceipt,
-            command: 'artifact.import',
-            scope: { actorId, workspaceId: metadata.workspaceId },
-            response: { kind: 'artifact', id: artifact.id },
-          });
+          await store.publishCommandReceipt(
+            {
+              ...originalReceipt,
+              command: 'artifact.import',
+              scope: { actorId, workspaceId: metadata.workspaceId },
+              response: { kind: 'artifact', id: artifact.id },
+            },
+            {
+              artifactId: artifact.id,
+              version: 1,
+              previousVersion: 0,
+              contentDigest: artifact.contentDigest,
+              commandKey: receipt.key,
+              inputHash: receipt.inputHash,
+              threadId: null,
+              turnId: null,
+              referenceId: null,
+            }
+          );
         }
         return ImportWorkspaceArtifactResponseSchema.parse({
           artifactId: artifact.id,
@@ -287,14 +296,42 @@ export async function commitArtifactVersionCommand(
       WORKSPACE_ACCESS_DENIED.message,
       WORKSPACE_ACCESS_DENIED.status
     );
-  const turnId = deriveEntityId('tu', [
-    context.actorRef,
-    metadata.workspaceId,
-    metadata.threadId,
-    input.command,
-    metadata.requestId,
-  ]);
   const expectedVersion = metadata.expectedArtifactVersion + 1;
+  const scope = {
+    actorId,
+    workspaceId: metadata.workspaceId,
+    threadId: metadata.threadId,
+    artifactId: metadata.artifactId,
+  };
+  const commandInput = {
+    ...metadata,
+    requestId: undefined,
+    workspaceId: undefined,
+    threadId: undefined,
+    artifactId: undefined,
+  };
+  const receiptIdentity = {
+    key: commandRequestKey(input.command, metadata.requestId, scope),
+    inputHash: commandInputHash(commandInput),
+    artifactId: metadata.artifactId,
+    version: expectedVersion,
+    threadId: metadata.threadId,
+    turnId: deriveEntityId('tu', [
+      context.actorRef,
+      metadata.workspaceId,
+      metadata.threadId,
+      input.command,
+      metadata.requestId,
+    ]),
+  };
+  const replay = async () => {
+    input.assertAuthorized();
+    const result = await store.commitArtifactVersion({
+      replay: { db: workspaceDb, ...receiptIdentity },
+    });
+    if (!result) throw recovery('The Artifact acceptance record is unavailable.');
+    return result;
+  };
   let reservation: FileStorageReservation | undefined;
   let staged: Awaited<ReturnType<typeof stageArtifactPayload>> | undefined;
   let cleanupUnproved = false;
@@ -302,159 +339,77 @@ export async function commitArtifactVersionCommand(
   let response: CommitArtifactVersionResponse | undefined;
   try {
     input.assertAuthorized();
-    response = await runIdempotentCommand<CommitArtifactVersionResponse>({
-      store,
-      workspaceDb,
-      inflightCommands: input.inflightCommands,
-      command: input.command,
-      requestId: metadata.requestId,
-      scope: {
-        actorId,
-        workspaceId: metadata.workspaceId,
-        threadId: metadata.threadId,
-        artifactId: metadata.artifactId,
-      },
-      input: {
-        ...metadata,
-        requestId: undefined,
-        workspaceId: undefined,
-        threadId: undefined,
-        artifactId: undefined,
-      },
-      responseKind: 'artifact',
-      responseId: (result) => result.artifact.id,
-      execute: async (receipt) => {
-        // A complete tuple without its receipt is an unknown result, including after a later head advance.
-        const owned = store
-          .listArtifactVersions(metadata.workspaceId, metadata.artifactId)
-          .find((version) => version.turnId === turnId);
-        if (owned) {
-          const digest =
-            input.command === 'artifact.version-file-commit'
-              ? input.metadata.contentDigest
-              : `sha256:${createHash('sha256').update(input.metadata.content.body, 'utf8').digest('hex')}`;
-          if (owned.contentDigest !== digest || owned.requestId !== metadata.requestId)
-            throw recovery('The request-owned Artifact version exists without its receipt.');
-          const result = store.getArtifactVersion(
-            metadata.workspaceId,
-            metadata.artifactId,
-            owned.artifactVersion
-          );
-          if (store.getDataRoot() !== null) {
-            const { responseKind: _responseKind, ...originalReceipt } = receipt;
-            await store.publishCommandReceipt({
-              ...originalReceipt,
-              command: input.command,
-              scope: {
-                actorId,
-                workspaceId: metadata.workspaceId,
-                threadId: metadata.threadId,
-                artifactId: metadata.artifactId,
-              },
-              response: { kind: 'artifact', id: result.artifact.id },
+    response =
+      (await store.commitArtifactVersion({ replay: { db: workspaceDb, ...receiptIdentity } })) ??
+      (await runIdempotentCommand<CommitArtifactVersionResponse>({
+        store,
+        workspaceDb,
+        inflightCommands: input.inflightCommands,
+        command: input.command,
+        requestId: metadata.requestId,
+        scope,
+        input: commandInput,
+        responseKind: 'artifact',
+        responseId: (result) => result.artifact.id,
+        execute: async (receipt) => {
+          const prior = await store.commitArtifactVersion({
+            replay: { db: workspaceDb, ...receiptIdentity },
+          });
+          if (prior) return prior;
+          store.assertArtifactVersionCommit(metadata);
+          if (input.command === 'artifact.version-file-commit') {
+            reservation = input.file.admission.reserve({
+              stagingBytes: BigInt(input.metadata.byteLength),
+              extractionBytes: 0n,
+              derivativeBytes: 0n,
+              publicationBytes: 65_536n,
+            });
+            staged = await stageArtifactPayload({
+              workspaceRoot: resolveDataRootPath(
+                workspaceDb.dataRoot,
+                'workspaces',
+                metadata.workspaceId
+              ),
+              source: input.file.source,
+              expectedByteLength: input.metadata.byteLength,
+              expectedDigest: input.metadata.contentDigest,
+              reservation,
+              ...(context.signal ? { signal: context.signal } : {}),
             });
           }
-          return result;
-        }
-        store.assertArtifactVersionCommit(metadata);
-        if (input.command === 'artifact.version-file-commit') {
-          reservation = input.file.admission.reserve({
-            stagingBytes: BigInt(input.metadata.byteLength),
-            extractionBytes: 0n,
-            derivativeBytes: 0n,
-            publicationBytes: 65_536n,
-          });
-          staged = await stageArtifactPayload({
-            workspaceRoot: resolveDataRootPath(
-              workspaceDb.dataRoot,
-              'workspaces',
-              metadata.workspaceId
-            ),
-            source: input.file.source,
-            expectedByteLength: input.metadata.byteLength,
-            expectedDigest: input.metadata.contentDigest,
-            reservation,
-            ...(context.signal ? { signal: context.signal } : {}),
-          });
-        }
-        input.assertAuthorized();
-        context.signal?.throwIfAborted();
-        reservation?.assertAvailable();
-        const admission =
-          input.command === 'artifact.version-file-commit' ? input.file.admission : input.admission;
-        const result = await store.commitArtifactVersion(
-          {
-            ...metadata,
-            actor: context.actorRef,
-            recordedAt: new Date().toISOString(),
-            command: input.command,
-            content:
-              input.command === 'artifact.version-commit'
-                ? input.metadata.content
-                : {
-                    format: 'file',
-                    mediaType: input.metadata.mediaType,
-                    byteLength: input.metadata.byteLength,
-                  },
-            ...(input.command === 'artifact.version-file-commit'
-              ? { contentDigest: input.metadata.contentDigest }
-              : {}),
-          },
-          staged,
-          admission
-        );
-        if (store.getDataRoot() !== null) {
-          const { responseKind, ...originalReceipt } = receipt;
-          await store.publishCommandReceipt({
-            ...originalReceipt,
-            command: input.command,
-            scope: {
-              actorId,
-              workspaceId: metadata.workspaceId,
-              threadId: metadata.threadId,
-              artifactId: metadata.artifactId,
+          input.assertAuthorized();
+          context.signal?.throwIfAborted();
+          reservation?.assertAvailable();
+          const admission =
+            input.command === 'artifact.version-file-commit'
+              ? input.file.admission
+              : input.admission;
+          const result = await store.commitArtifactVersion(
+            {
+              ...metadata,
+              actor: context.actorRef,
+              recordedAt: receipt.createdAt,
+              command: input.command,
+              content:
+                input.command === 'artifact.version-commit'
+                  ? input.metadata.content
+                  : {
+                      format: 'file',
+                      mediaType: input.metadata.mediaType,
+                      byteLength: input.metadata.byteLength,
+                    },
+              ...(input.command === 'artifact.version-file-commit'
+                ? { contentDigest: input.metadata.contentDigest }
+                : {}),
             },
-            response: { kind: 'artifact', id: result.artifact.id },
-          });
-        }
-        return result;
-      },
-      replay: (receipt) => {
-        input.assertAuthorized();
-        const result = store.getArtifactVersion(
-          metadata.workspaceId,
-          metadata.artifactId,
-          expectedVersion
-        );
-        const version = result.version;
-        const turn = store.getTurn(metadata.workspaceId, metadata.threadId, turnId);
-        const item = turn.items[0];
-        if (
-          receipt.response.kind !== 'artifact' ||
-          receipt.response.id !== metadata.artifactId ||
-          version.turnId !== turnId ||
-          version.threadId !== metadata.threadId ||
-          version.requestId !== metadata.requestId ||
-          canonicalIdentifierName(version.actor) !== canonicalIdentifierName(context.actorRef) ||
-          canonicalIdentifierName(turn.triggerActor) !==
-            canonicalIdentifierName(context.actorRef) ||
-          turn.status !== 'completed' ||
-          turn.agentId != null ||
-          turn.agentSessionId != null ||
-          turn.startedAt !== version.recordedAt ||
-          turn.completedAt !== version.recordedAt ||
-          turn.items.length !== 1 ||
-          item?.type !== 'artifact-reference' ||
-          item.artifactId !== metadata.artifactId ||
-          item.artifactVersion !== expectedVersion ||
-          item.lastMutationRequestId !== metadata.requestId ||
-          item.title !== result.artifact.title ||
-          item.summary !== result.artifact.summary
-        )
-          throw recovery('The Artifact version receipt disagrees with its exact durable tuple.');
-        return result;
-      },
-    });
+            staged,
+            admission,
+            receipt
+          );
+          return result;
+        },
+        replay,
+      }));
   } catch (error) {
     cleanupUnproved = error instanceof ArtifactPayloadCleanupError;
     failures.push(error);

@@ -95,6 +95,7 @@ import {
   readNativeTurnEvents,
   readNativeTurnHistory,
   readWorkspaceMoveRecord,
+  recoverArtifactVersions,
   writeWorkspaceMoveMarkerRevision,
 } from './workspace-file-records.js';
 
@@ -316,6 +317,11 @@ export async function prepareControlRecoveryCleanup(
   if (db.workspaceId !== input.workspaceId || db.sqlite.inTransaction)
     throw new ControlProductPreconditionError();
   // Keep the complete original file/history census inside the admitted native owner.
+  await recoverArtifactVersions(db.dataRoot, {
+    workspaceId: db.workspaceId,
+    workspaceRoot: root,
+    databasePath: db.sqlite.name,
+  });
   loadWorkspace(root, db.workspaceId, db.sqlite.name);
   const owner = { kind: 'workspace' as const, workspaceId: db.workspaceId };
   const threads = (

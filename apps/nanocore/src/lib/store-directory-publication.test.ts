@@ -13,7 +13,7 @@ import { initializeTestCore } from '../test-support/store.js';
 const require = createRequire(import.meta.url);
 const nodeFs = require('node:fs') as typeof import('node:fs');
 const originalRename = nodeFs.renameSync;
-const originalMkdir = nodeFs.mkdirSync;
+const originalMkdtemp = nodeFs.mkdtempSync;
 const originalCopy = nodeFs.cpSync;
 const localActor = { kind: 'user', id: 'usr_00000000-0000-7000-8000-000000000001' } as const;
 const timestamp = '2026-07-06T00:00:00.000Z';
@@ -37,9 +37,11 @@ function artifactDigest(content: string): string {
   return `sha256:${createHash('sha256').update(content, 'utf8').digest('hex')}`;
 }
 
-/** Returns whether this path is `workspaces/.staging/record-<uuid>`. */
+/** Returns whether this path is `workspaces/.staging/artifact-version-<suffix>`. */
 function isRecordStagingDirectory(target: string): boolean {
-  return basename(target).startsWith('record-') && basename(dirname(target)) === '.staging';
+  return (
+    basename(target).startsWith('artifact-version-') && basename(dirname(target)) === '.staging'
+  );
 }
 
 /**
@@ -97,22 +99,18 @@ async function withCrashFault(
     }
     return originalRename(from, to);
   }) as typeof nodeFs.renameSync;
-  nodeFs.mkdirSync = ((
-    path: Parameters<typeof originalMkdir>[0],
-    options?: Parameters<typeof originalMkdir>[1]
-  ) => {
-    const result = originalMkdir(path, options);
-    const target = String(path);
-    if (!copying && point === 'staging-directory' && isRecordStagingDirectory(target))
-      capture(target);
-    return result;
-  }) as typeof nodeFs.mkdirSync;
+  nodeFs.mkdtempSync = ((...args: Parameters<typeof originalMkdtemp>) => {
+    const target = originalMkdtemp(...args);
+    if (!copying && point === 'staging-directory' && isRecordStagingDirectory(String(target)))
+      capture(String(target));
+    return target;
+  }) as typeof nodeFs.mkdtempSync;
   syncBuiltinESMExports();
   try {
     await run();
   } finally {
     nodeFs.renameSync = originalRename;
-    nodeFs.mkdirSync = originalMkdir;
+    nodeFs.mkdtempSync = originalMkdtemp;
     syncBuiltinESMExports();
   }
   return { snapshot, matchedPath };
@@ -126,10 +124,10 @@ function childDirectories(path: string): string[] {
     .map((entry) => entry.name);
 }
 
-/** Lists `workspaces/.staging/record-*` directories in one data root. */
+/** Lists `workspaces/.staging/artifact-version-*` directories in one data root. */
 function stagedRecordDirectories(dataRoot: string): string[] {
   return childDirectories(join(dataRoot, 'workspaces', '.staging'))
-    .filter((name) => name.startsWith('record-'))
+    .filter((name) => name.startsWith('artifact-version-'))
     .map((name) => join(dataRoot, 'workspaces', '.staging', name));
 }
 

@@ -7,24 +7,36 @@ import {
   type ArtifactVersionRecord,
   ArtifactVersionRecordSchema,
   readRetainedV1,
-  verifyObjectFactGate,
   workspaceIdForOwner,
   writeRetainedV1,
 } from '@openkit/protocol';
 import {
   assertCanonicalDirectory,
+  copyVerifiedFile,
+  createPrivateTree,
   createPrivateTreeSync,
   ensureCanonicalDirectory,
+  ensureTreeDirectory,
   measureCanonicalFile,
   publishCanonicalPath,
+  publishCanonicalPathAsync,
+  publishDurableFile,
   readCanonicalFile,
+  readCanonicalPathIdentity,
   readCanonicalTextFile,
+  removePrivateTree,
   removePrivateTreeSync,
 } from '@openkit/storage';
 import { ArtifactAuthorityError } from '../../artifact-authority.js';
 import { writeFileAtomic } from '../canonical-write-capacity.js';
+import {
+  type ArtifactVersionCommit,
+  ArtifactVersionCommitSchema,
+} from '../control-store-product-records.js';
 import { ActorRefReaderSchema } from '../knowledge-proposal-codecs.js';
 import { StoredArtifactSnapshotV1Schema as ArtifactReaderSchema } from '../retained-work-events-v1.js';
+import type { FileStorageAdmission } from './file-admission.js';
+import { ArtifactPayloadCleanupError } from './file-payload.js';
 
 import { artifactFilePayloadPath, verifyArtifactFilePayload } from './file-records.js';
 
@@ -55,7 +67,15 @@ export function readArtifactVersionRecord(
     return readPublishedArtifactVersionRecord(workspaceRoot, artifactId, version);
   } catch {
     try {
-      return readStagedArtifactVersionRecord(workspaceRoot, stagedRequestId);
+      const record = readStagedArtifactVersionRecord(
+        workspaceRoot,
+        artifactId,
+        version,
+        stagedRequestId
+      );
+      if (record.artifact.id !== artifactId || record.artifact.version !== version)
+        throw new Error('Staged Artifact does not match the requested version.');
+      return record;
     } catch {
       return readPublishedArtifactVersionRecord(workspaceRoot, artifactId, version);
     }
@@ -97,7 +117,7 @@ function readPublishedArtifactVersionRecord(
 }
 
 /** Parses the shared physical descriptor against its exact inline bytes; file callers verify original bytes separately. */
-export function parseArtifactVersionDescriptor(
+function parseArtifactVersionDescriptor(
   value: unknown,
   payload: Uint8Array | null
 ): ArtifactVersionRecord {
@@ -178,35 +198,32 @@ export function stageArtifactVersionRecord(
 }
 
 /** Request-keyed private directory. It is not a published Artifact version. */
-function artifactRequestStageRoot(workspaceRoot: string, requestId: string): string {
-  if (requestId.length === 0)
-    throw new Error('Artifact version staging requires the original request id.');
-  // The command key includes the caller request id. That id may contain slashes and exceed one directory name.
-  const safe =
-    requestId.length <= 200 &&
-    requestId !== '.' &&
-    requestId !== '..' &&
-    !requestId.includes('/') &&
-    !requestId.includes('\\') &&
-    !requestId.includes('\0') &&
-    !requestId.includes('|') &&
-    !requestId.includes('&');
-  const segment = safe ? requestId : createHash('sha256').update(requestId).digest('hex');
-  return join(workspaceRoot, 'runtime', 'artifact-requests', segment);
+function artifactRequestStageRoot(
+  workspaceRoot: string,
+  commit: Pick<ArtifactVersionCommit, 'artifactId' | 'version' | 'commandKey'>
+): string {
+  return dirname(
+    dirname(
+      artifactFilePayloadPath(workspaceRoot, commit.artifactId, commit.version, commit.commandKey)
+    )
+  );
 }
 
 /** Reads one retained command-key stage before its version directory is published. */
 function readStagedArtifactVersionRecord(
   workspaceRoot: string,
-  requestId: string
+  artifactId: string,
+  version: number,
+  commandKey: string
 ): ArtifactVersionRecord {
-  const requestRoot = artifactRequestStageRoot(workspaceRoot, requestId);
-  const payloadPath = join(requestRoot, 'payload');
-  const raw = JSON.parse(readCanonicalTextFile(join(requestRoot, 'version-record.json'))) as {
+  const requestRoot = artifactRequestStageRoot(workspaceRoot, { artifactId, version, commandKey });
+  const payloadPath = join(requestRoot, 'version', 'payload');
+  const raw = JSON.parse(
+    readCanonicalTextFile(join(requestRoot, 'version', 'version-record.json'))
+  ) as {
     artifact?: { content?: { format?: unknown } };
   };
-  const payload =
-    raw?.artifact?.content?.format === 'file' ? null : readCanonicalFile(payloadPath);
+  const payload = raw?.artifact?.content?.format === 'file' ? null : readCanonicalFile(payloadPath);
   const record = parseArtifactVersionDescriptor(raw, payload);
   if (record.artifact.content.format === 'file') {
     const measured = measureCanonicalFile(payloadPath);
@@ -219,113 +236,29 @@ function readStagedArtifactVersionRecord(
   return record;
 }
 
-/** Publishes one immutable later version, with its original and metadata in one staged directory. */
+/** Installs a version from an already admitted retained snapshot. */
 export function publishArtifactVersionRecord(input: {
   readonly workspaceRoot: string;
-  readonly record?: ArtifactVersionRecord;
+  readonly record: ArtifactVersionRecord;
   readonly payloadPath?: string;
-  readonly reference?: { readonly id: string; readonly turnId: string | null };
-  /** retain writes private bytes; publish copies them into the version directory; discard removes them. */
-  readonly requestStage?: 'retain' | 'publish' | 'discard';
-  readonly requestId?: string;
 }): void {
-  const requestId = input.requestId ?? input.record?.artifact.lastMutationRequestId ?? '';
-  const requestRoot = requestId ? artifactRequestStageRoot(input.workspaceRoot, requestId) : '';
-  if (input.requestStage === 'discard') {
-    removePrivateTreeSync(requestRoot);
-    return;
-  }
-  if (input.requestStage === 'retain') {
-    const retained = ArtifactVersionRecordSchema.parse(input.record);
-    ensureCanonicalDirectory(dirname(requestRoot));
-    stageArtifactVersionRecord(requestRoot, retained, input.payloadPath, input.reference, true);
-    return;
-  }
-  let payloadPath = input.payloadPath;
-  let source = input.record;
-  if (input.requestStage === 'publish') {
-    payloadPath = join(requestRoot, 'payload');
-    if (!source) {
-      const descriptor = JSON.parse(
-        readCanonicalTextFile(join(requestRoot, 'version-record.json'))
-      ) as {
-        artifact: ArtifactVersionRecord['artifact'];
-        version: ArtifactVersionRecord['version'];
-      };
-      if (descriptor.artifact.content.format !== 'file') {
-        const body = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(
-          readCanonicalFile(payloadPath)
-        );
-        descriptor.artifact = {
-          ...descriptor.artifact,
-          content: { ...descriptor.artifact.content, body },
-        };
-      }
-      source = { artifact: descriptor.artifact, version: descriptor.version };
-    }
-  }
-  const record = ArtifactVersionRecordSchema.parse(source);
+  const record = ArtifactVersionRecordSchema.parse(input.record);
   const path = artifactVersionRecordPath(
     input.workspaceRoot,
     record.artifact.id,
     record.artifact.version
   );
   if (existsSync(dirname(path))) throw new Error('The immutable Artifact version already exists.');
-  // r21 (History / Artifact): compare against durable predecessor version on disk (never self-comparing).
-  const predecessorVersion = record.artifact.version - 1;
-  let actualPredecessorVersion = 0;
-  if (predecessorVersion > 0) {
-    try {
-      const predecessor = readArtifactVersionRecord(
-        input.workspaceRoot,
-        record.artifact.id,
-        predecessorVersion
-      );
-      actualPredecessorVersion = predecessor.artifact.version;
-    } catch {
-      actualPredecessorVersion = 0;
-    }
-  }
-  verifyObjectFactGate({
-    ownerModule: 'History',
-    object: 'Artifact',
-    originalKey: record.artifact.id,
-    versionEvidence:
-      predecessorVersion > 0
-        ? {
-            kind: 'revision',
-            expected: predecessorVersion,
-            actual: actualPredecessorVersion,
-          }
-        : { kind: 'initial', existingRowPresent: false },
-    liveAuthority: true,
-  });
   const stagingRoot = join(dirname(input.workspaceRoot), '.staging');
   ensureCanonicalDirectory(stagingRoot);
   const stage = createPrivateTreeSync(stagingRoot, 'artifact-version-');
   try {
-    stageArtifactVersionRecord(
-      stage,
-      record,
-      payloadPath,
-      input.reference,
-      input.requestStage === 'publish'
-    );
+    stageArtifactVersionRecord(stage, record, input.payloadPath);
     ensureCanonicalDirectory(dirname(dirname(path)));
     publishCanonicalPath(stage, dirname(path));
-    if (input.requestStage === 'publish') removePrivateTreeSync(requestRoot);
   } finally {
     removePrivateTreeSync(stage);
   }
-}
-
-/** Removes only an unacknowledged newly published version during handled local compensation. */
-export function rollbackArtifactVersionRecord(
-  workspaceRoot: string,
-  artifactId: string,
-  version: number
-): void {
-  removePrivateTreeSync(dirname(artifactVersionRecordPath(workspaceRoot, artifactId, version)));
 }
 
 /** Loads exact retained history with the same lineage and Item proof before restart or import admission. */
@@ -392,4 +325,321 @@ export function readArtifactVersionHistory(
       'The retained Artifact version history is unavailable.'
     );
   }
+}
+
+const requestPublications = new Map<
+  string,
+  {
+    inputHash: string;
+    result: Promise<ArtifactVersionRecord>;
+  }
+>();
+const heldPublicationReservations = new Map<string, ReturnType<FileStorageAdmission['reserve']>>();
+const publications = new Map<string, Promise<ArtifactVersionRecord>>();
+
+function readStage(path: string, commit: ArtifactVersionCommit): void {
+  assertCanonicalDirectory(path);
+  const stored = ArtifactVersionCommitSchema.parse(
+    JSON.parse(readCanonicalTextFile(join(path, 'commit.json')))
+  );
+  if (stored.inputHash !== commit.inputHash)
+    throw new ArtifactAuthorityError(
+      'conflict',
+      'The requestId was already used for different command input.'
+    );
+  if (!isDeepStrictEqual(stored, commit))
+    throw new Error('Artifact request staging disagrees with History.');
+}
+
+function descriptor(record: ArtifactVersionRecord, commit: ArtifactVersionCommit) {
+  const artifact = record.artifact;
+  return writeRetainedV1({
+    ...record,
+    artifact: {
+      ...artifact,
+      content:
+        artifact.content.format === 'file' ? artifact.content : { format: artifact.content.format },
+    },
+    reference: {
+      artifactId: commit.artifactId,
+      version: commit.version,
+      ...(commit.referenceId && { id: commit.referenceId, turnId: commit.turnId }),
+    },
+  });
+}
+
+/** Holds the original prepared bytes through the deciding Workspace transaction and Files acknowledgment. */
+type VersionPublication = {
+  workspaceRoot: string;
+  record: ArtifactVersionRecord;
+  commit: ArtifactVersionCommit;
+  payloadPath?: string;
+  fileAdmission?: FileStorageAdmission;
+  beforeCommit?: () => void;
+  accept: () => Promise<void>;
+  readAccepted: () => ArtifactVersionCommit | undefined;
+};
+
+async function commitAndPublishArtifactVersion(
+  input: VersionPublication
+): Promise<ArtifactVersionRecord> {
+  const key = artifactRequestStageRoot(input.workspaceRoot, input.commit);
+  const prior = requestPublications.get(key);
+  if (prior) {
+    if (prior.inputHash !== input.commit.inputHash)
+      throw new ArtifactAuthorityError(
+        'conflict',
+        'The requestId was already used for different command input.'
+      );
+    return prior.result;
+  }
+  const result = stageAndAccept(input);
+  requestPublications.set(key, { inputHash: input.commit.inputHash, result });
+  try {
+    return await result;
+  } finally {
+    requestPublications.delete(key);
+  }
+}
+
+async function stageAndAccept(input: VersionPublication): Promise<ArtifactVersionRecord> {
+  const { workspaceRoot, record, commit, payloadPath, fileAdmission } = input;
+  const stage = artifactRequestStageRoot(workspaceRoot, commit);
+  const content = record.artifact.content;
+  const payloadBytes =
+    content.format === 'file' ? content.byteLength : Buffer.byteLength(content.body);
+  const metadata = JSON.stringify(descriptor(record, commit));
+  const marker = JSON.stringify(commit);
+  const reservation = fileAdmission?.reserve({
+    stagingBytes: BigInt(payloadBytes),
+    extractionBytes: 0n,
+    derivativeBytes: 0n,
+    publicationBytes: BigInt(marker.length + Buffer.byteLength(metadata) * 2 + 65_536),
+  });
+  let candidate: string | undefined;
+  let installed = false;
+  let submitting = false;
+  let retain = false;
+  try {
+    const existing = input.readAccepted();
+    if (existing) {
+      if (existing.inputHash !== commit.inputHash)
+        throw new ArtifactAuthorityError(
+          'conflict',
+          'The requestId was already used for different command input.'
+        );
+      return await publishCommittedArtifactVersion(workspaceRoot, existing);
+    }
+    await ensureTreeDirectory(dirname(stage));
+    if (!(await readCanonicalPathIdentity(stage))) {
+      candidate = await createPrivateTree(dirname(stage), 'stage-');
+      const version = join(candidate, 'version');
+      await ensureTreeDirectory(version);
+      const payload = join(version, 'payload');
+      if (content.format === 'file') {
+        if (!payloadPath) throw new Error('Artifact version requires its admitted original.');
+        await copyVerifiedFile({
+          sourcePath: payloadPath,
+          destinationPath: payload,
+          expectedBytes: content.byteLength,
+          expectedSha256: commit.contentDigest,
+        });
+      } else {
+        await publishDurableFile({ destinationPath: payload, bytes: content.body });
+      }
+      reservation?.recordWritten(payloadBytes);
+      await publishDurableFile({
+        destinationPath: join(version, 'version-record.json'),
+        bytes: metadata,
+      });
+      await publishDurableFile({ destinationPath: join(candidate, 'commit.json'), bytes: marker });
+      try {
+        await publishCanonicalPathAsync(candidate, stage);
+        installed = true;
+      } catch (error) {
+        if (!['ENOTEMPTY', 'EEXIST'].includes((error as NodeJS.ErrnoException).code ?? ''))
+          throw error;
+      }
+    }
+    readStage(stage, commit);
+    if (!installed) {
+      const prior = input.readAccepted();
+      if (prior) return await publishCommittedArtifactVersion(workspaceRoot, prior);
+      throw new ArtifactAuthorityError(
+        'recovery_required',
+        'Artifact staging has an unresolved command outcome.'
+      );
+    }
+    reservation?.assertAvailable();
+    input.beforeCommit?.();
+    submitting = true;
+    await input.accept();
+    retain = true;
+    const accepted = input.readAccepted();
+    if (!accepted || !isDeepStrictEqual(accepted, commit))
+      throw new Error('Artifact acknowledgement disagrees with History.');
+    const result = await publishCommittedArtifactVersion(workspaceRoot, accepted);
+    retain = false;
+    return result;
+  } catch (error) {
+    if (
+      submitting &&
+      !(error instanceof Error && 'commit' in error && error.commit === 'not-committed')
+    )
+      retain = true;
+    throw error;
+  } finally {
+    try {
+      if (candidate) await removePrivateTree(candidate);
+      // Another process's same-key candidate is never removed on this request's refusal.
+      if (installed && !retain && !input.readAccepted()) await removePrivateTree(stage);
+      if (retain && reservation) heldPublicationReservations.set(stage, reservation);
+      else reservation?.release();
+    } catch (error) {
+      throw new ArtifactPayloadCleanupError([error]);
+    }
+  }
+}
+
+async function verifyVersion(
+  path: string,
+  commit: ArtifactVersionCommit
+): Promise<ArtifactVersionRecord> {
+  assertCanonicalDirectory(dirname(path));
+  const raw = JSON.parse(readCanonicalTextFile(path)) as {
+    artifact?: { content?: { format?: unknown } };
+    reference?: { artifactId?: string; version?: number; id?: string; turnId?: string };
+  };
+  const payloadPath = join(dirname(path), 'payload');
+  const payload = raw.artifact?.content?.format === 'file' ? null : readCanonicalFile(payloadPath);
+  const record = parseArtifactVersionDescriptor(raw, payload);
+  if (
+    record.artifact.id !== commit.artifactId ||
+    record.artifact.version !== commit.version ||
+    record.artifact.contentDigest !== commit.contentDigest ||
+    record.version.threadId !== commit.threadId ||
+    record.version.turnId !== commit.turnId ||
+    raw.reference?.artifactId !== commit.artifactId ||
+    raw.reference?.version !== commit.version ||
+    (raw.reference?.id ?? null) !== commit.referenceId ||
+    (raw.reference?.turnId ?? null) !== commit.turnId
+  )
+    throw new Error('Artifact version publication disagrees with History.');
+  if (record.artifact.content.format === 'file')
+    await copyVerifiedFile({
+      sourcePath: payloadPath,
+      expectedBytes: record.artifact.content.byteLength,
+      expectedSha256: commit.contentDigest,
+    });
+  return record;
+}
+
+/** Completes the accepted projection by exact identity, including a directory published before its head. */
+async function publishCommittedArtifactVersion(
+  workspaceRoot: string,
+  commit: ArtifactVersionCommit
+): Promise<ArtifactVersionRecord> {
+  const path = artifactVersionRecordPath(workspaceRoot, commit.artifactId, commit.version);
+  const artifactRoot = dirname(dirname(dirname(path)));
+  const stage = artifactRequestStageRoot(workspaceRoot, commit);
+  const pending = publications.get(artifactRoot);
+  const publish = async () => {
+    const headPath = join(artifactRoot, 'artifact.json');
+    const hasStage = Boolean(await readCanonicalPathIdentity(stage));
+    if (hasStage) readStage(stage, commit);
+    const head = (await readCanonicalPathIdentity(headPath))
+      ? readRetainedV1(
+          JSON.parse(readCanonicalTextFile(headPath)),
+          (value) => value as { id: string; version: number; contentDigest: string }
+        )
+      : undefined;
+    if (
+      (head &&
+        (head.id !== commit.artifactId ||
+          !Number.isSafeInteger(head.version) ||
+          head.version < 1)) ||
+      (!head && (commit.previousVersion !== 0 || !hasStage)) ||
+      (head && head.version < commit.previousVersion)
+    )
+      throw new ArtifactAuthorityError(
+        'recovery_required',
+        'Artifact publication has no verified predecessor.'
+      );
+    if (!(await readCanonicalPathIdentity(dirname(path)))) {
+      if (!hasStage || (head && head.version >= commit.version))
+        throw new ArtifactAuthorityError(
+          'recovery_required',
+          'The accepted Artifact version is missing.'
+        );
+      const retained = join(stage, 'version');
+      await verifyVersion(join(retained, 'version-record.json'), commit);
+      await ensureTreeDirectory(dirname(dirname(path)));
+      await publishCanonicalPathAsync(retained, dirname(path));
+    }
+    const version = await verifyVersion(path, commit);
+    if (head?.version === commit.version && head.contentDigest !== commit.contentDigest)
+      throw new Error('Artifact head digest disagrees with History.');
+    if (!head || head.version < commit.version) {
+      if (head) {
+        const previous = readRetainedV1(
+          JSON.parse(
+            readCanonicalTextFile(
+              artifactVersionRecordPath(workspaceRoot, commit.artifactId, commit.previousVersion)
+            )
+          ),
+          (value) =>
+            value as { artifact?: { id?: string; version?: number; contentDigest?: string } }
+        );
+        if (
+          previous.artifact?.id !== commit.artifactId ||
+          previous.artifact?.version !== head.version ||
+          previous.artifact?.contentDigest !== head.contentDigest
+        )
+          throw new Error('Artifact predecessor head disagrees with its retained version.');
+      }
+      const temporary = await createPrivateTree(dirname(stage), 'head-');
+      try {
+        const next = join(temporary, 'artifact.json');
+        const content = version.artifact.content;
+        if (content.format !== 'file') {
+          const name = { markdown: 'content.md', text: 'content.txt', json: 'content.json' }[
+            content.format
+          ];
+          const files = join(artifactRoot, 'files');
+          await ensureTreeDirectory(files);
+          const body = join(temporary, name);
+          await publishDurableFile({ destinationPath: body, bytes: content.body });
+          await publishCanonicalPathAsync(body, join(files, name));
+        }
+        const { artifact } = descriptor(version, commit);
+        await publishDurableFile({
+          destinationPath: next,
+          bytes: JSON.stringify(writeRetainedV1(artifact)),
+        });
+        await publishCanonicalPathAsync(next, headPath);
+      } finally {
+        await removePrivateTree(temporary);
+      }
+    }
+    if (hasStage) await removePrivateTree(stage);
+    heldPublicationReservations.get(stage)?.release();
+    heldPublicationReservations.delete(stage);
+    return version;
+  };
+  const promise = pending ? pending.catch(() => undefined).then(publish) : publish();
+  publications.set(artifactRoot, promise);
+  try {
+    return await promise;
+  } finally {
+    if (publications.get(artifactRoot) === promise) publications.delete(artifactRoot);
+  }
+}
+
+/** Publishes an accepted version, optionally staging and accepting a fresh command first. */
+export function publishWorkspaceArtifactVersion(
+  input: VersionPublication | { workspaceRoot: string; commit: ArtifactVersionCommit }
+): Promise<ArtifactVersionRecord> {
+  return 'accept' in input
+    ? commitAndPublishArtifactVersion(input)
+    : publishCommittedArtifactVersion(input.workspaceRoot, input.commit);
 }

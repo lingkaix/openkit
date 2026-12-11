@@ -495,7 +495,9 @@ import {
 } from './workspace-deletion-codecs.js';
 import { nativeProductScope } from './workspace-file-records.js';
 import { WorkspaceOwnerMembershipRemovedError } from './workspace-owner-records.js';
+
 export { readWorkspaceLifecycleAtRoot } from './db.js';
+
 import {
   type ControlRecoverySourceReactivationInput,
   ControlRecoverySourceReactivationInputSchema,
@@ -8618,7 +8620,11 @@ class ControlStoreWorkerClient {
   }
 
   /** Preserves exact original post-effect receipts and the separate post-ACK FULL maintenance commit. */
-  async recordCommandReceipt(owner: string | WorkspaceDb, value: CommandReceipt): Promise<void> {
+  async recordCommandReceipt(
+    owner: string | WorkspaceDb,
+    value: CommandReceipt,
+    artifactCommit?: Extract<ControlCommandReceiptAdmission, { stage: 'record' }>['artifactCommit']
+  ): Promise<void> {
     return this.runOperation(
       async () => {
         const receipt = CommandReceiptSchema.parse(value);
@@ -8660,7 +8666,12 @@ class ControlStoreWorkerClient {
             contentMount: scope.contentMount,
           });
         }
-        await this.transition(database, { kind: 'command-receipt', stage: 'record', receipt });
+        await this.transition(database, {
+          kind: 'command-receipt',
+          stage: 'record',
+          receipt,
+          ...(artifactCommit && { artifactCommit }),
+        });
         // Sample the maintenance clock only after the original record's FULL ACK.
         const scope =
           'userId' in receipt.scope

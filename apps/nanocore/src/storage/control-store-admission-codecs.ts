@@ -484,7 +484,7 @@ const lightAppReceipt = z.discriminatedUnion('command', [
 ]);
 
 /** Four original Artifact receipt producers preserve their exact actor, Thread and target selectors. */
-const artifactReceipt = z.discriminatedUnion('command', [
+export const ArtifactCommandReceiptSchema = z.discriminatedUnion('command', [
   z.strictObject({
     ...receiptBase,
     // App Artifact commands retain opaque public identities, including non-UUID values.
@@ -577,7 +577,7 @@ export const CommandReceiptSchema = z.union([
   environmentReceipt,
   skillReceipt,
   lightAppReceipt,
-  artifactReceipt,
+  ArtifactCommandReceiptSchema,
   catalogReceipt,
   notebookReceipt,
 ]);
@@ -588,6 +588,7 @@ export const ControlCommandReceiptAdmissionSchema = z.discriminatedUnion('stage'
     kind: z.literal('command-receipt'),
     stage: z.literal('record'),
     receipt: CommandReceiptSchema,
+    artifactCommit: ControlProductEntrySchema.shape.artifactCommit,
   }),
   z.strictObject({
     kind: z.literal('command-receipt'),

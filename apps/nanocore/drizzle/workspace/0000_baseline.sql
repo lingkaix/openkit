@@ -1046,54 +1046,16 @@ UPDATE pending_requests SET read_goal_id=(SELECT goal_id FROM goals WHERE thread
 END;
 --> statement-breakpoint
 CREATE TABLE `artifact_version_heads` (
-  `artifact_id` text PRIMARY KEY NOT NULL,
+  `artifact_id` text NOT NULL,
   `accepted_version_id` integer NOT NULL CHECK (`accepted_version_id` > 0),
-  `content_id` text NOT NULL,
-  `reference_id` text NOT NULL
+  `previous_version_id` integer NOT NULL CHECK (`previous_version_id` = `accepted_version_id` - 1),
+  `content_digest` text NOT NULL,
+  `command_key` text NOT NULL UNIQUE,
+  `input_hash` text NOT NULL,
+  `thread_id` text,
+  `turn_id` text,
+  `reference_id` text,
+  PRIMARY KEY (`artifact_id`, `accepted_version_id`),
+  CHECK ((`reference_id` IS NULL AND `turn_id` IS NULL AND `thread_id` IS NULL AND `accepted_version_id` = 1)
+    OR (`reference_id` IS NOT NULL AND `turn_id` IS NOT NULL AND `thread_id` IS NOT NULL))
 );
---> statement-breakpoint
-CREATE TRIGGER `artifact_version_head_commit` BEFORE INSERT ON `control_product_entries`
-WHEN NEW.`kind` = 'item'
-  AND json_extract(NEW.`content_json`, '$.reference.representation') = 'inline'
-  AND json_extract(json_extract(NEW.`content_json`, '$.reference.body'), '$.type') = 'artifact-reference'
-  AND json_type(json_extract(json_extract(NEW.`content_json`, '$.reference.body'), '$.versionAdvance')) = 'object'
-BEGIN
-  INSERT INTO `artifact_version_heads` (`artifact_id`, `accepted_version_id`, `content_id`, `reference_id`)
-  SELECT json_extract(json_extract(NEW.`content_json`, '$.reference.body'), '$.artifactId'),
-    CASE
-      WHEN json_extract(json_extract(NEW.`content_json`, '$.reference.body'), '$.artifactVersion') = 1 THEN 1
-      ELSE json_extract(json_extract(NEW.`content_json`, '$.reference.body'), '$.artifactVersion') - 1
-    END,
-    CASE
-      WHEN json_extract(json_extract(NEW.`content_json`, '$.reference.body'), '$.artifactVersion') = 1
-      THEN json_extract(json_extract(NEW.`content_json`, '$.reference.body'), '$.versionAdvance.commandKey')
-        || char(10)
-        || json_extract(json_extract(NEW.`content_json`, '$.reference.body'), '$.versionAdvance.digest')
-      ELSE ''
-    END,
-    CASE
-      WHEN json_extract(json_extract(NEW.`content_json`, '$.reference.body'), '$.artifactVersion') = 1 THEN NEW.`id`
-      ELSE ''
-    END
-  WHERE NOT EXISTS (
-    SELECT 1 FROM `artifact_version_heads`
-    WHERE `artifact_id` = json_extract(json_extract(NEW.`content_json`, '$.reference.body'), '$.artifactId')
-  );
-  UPDATE `artifact_version_heads`
-  SET `accepted_version_id` = json_extract(json_extract(NEW.`content_json`, '$.reference.body'), '$.artifactVersion'),
-      `content_id` = json_extract(json_extract(NEW.`content_json`, '$.reference.body'), '$.versionAdvance.commandKey')
-        || char(10)
-        || json_extract(json_extract(NEW.`content_json`, '$.reference.body'), '$.versionAdvance.digest'),
-      `reference_id` = NEW.`id`
-  WHERE `artifact_id` = json_extract(json_extract(NEW.`content_json`, '$.reference.body'), '$.artifactId')
-    AND `accepted_version_id` + 1 = json_extract(json_extract(NEW.`content_json`, '$.reference.body'), '$.artifactVersion');
-  SELECT RAISE(ABORT, 'artifact version conflict')
-  WHERE NOT EXISTS (
-    SELECT 1 FROM `artifact_version_heads`
-    WHERE `artifact_id` = json_extract(json_extract(NEW.`content_json`, '$.reference.body'), '$.artifactId')
-      AND `accepted_version_id` = json_extract(json_extract(NEW.`content_json`, '$.reference.body'), '$.artifactVersion')
-      AND `content_id` = json_extract(json_extract(NEW.`content_json`, '$.reference.body'), '$.versionAdvance.commandKey')
-        || char(10)
-        || json_extract(json_extract(NEW.`content_json`, '$.reference.body'), '$.versionAdvance.digest')
-  );
-END;

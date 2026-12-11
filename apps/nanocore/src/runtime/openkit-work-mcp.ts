@@ -18,6 +18,7 @@ import {
 } from '@openkit/protocol';
 import type { z } from 'zod';
 import { ArtifactAuthorityError } from '../artifact-authority.js';
+import { assertArtifactReviewPublication } from '../artifact-reviews.js';
 import { currentSchedulerAdmissionWorkspaceAuthority } from '../auth/operation-authorizer.js';
 import { isThreadIdVisible } from '../auth/thread-visibility.js';
 import { searchPdfSourceSnapshot } from '../context/pdf-source-representation.js';
@@ -49,6 +50,7 @@ import {
   ArtifactPayloadCleanupError,
   stageArtifactPayload,
 } from '../storage/artifacts/file-payload.js';
+import { readArtifactVersionCommit } from '../storage/control-store-product-records.js';
 import type { CoreDb, WorkspaceDb } from '../storage/db.js';
 import { resolveDataRootPath } from '../storage/fs-layout.js';
 import { requireNanoHostObservation } from '../storage/nanohost-observation.js';
@@ -78,7 +80,7 @@ import {
   type WorkerArtifactCapture,
 } from './worker-governance-backend.js';
 import { MCP_RESULT_MAX_BYTES, MCP_RESULT_TOO_LARGE_MESSAGE } from './worker-mcp-gateway.js';
-import { preflightArtifactTuple, prepareWorkerArtifact } from './worker-transcript.js';
+import { prepareWorkerArtifact } from './worker-transcript.js';
 
 export {
   createOpenkitWorkMcpSupply,
@@ -687,63 +689,71 @@ async function submitArtifact(
     metadata.requestId,
   ]);
   const inputHash = createHash('sha256').update(canonicalJsonText(metadata)).digest('hex');
-  const replay = () => {
-    const receipt = store.getCommandRequest(
-      'artifact.submit',
-      metadata.requestId,
-      commandScope,
-      workspaceDb
-    );
-    const existing = store.listArtifacts(scope.workspaceId).find((a) => a.id === artifactId);
-    if (receipt) {
-      if (receipt.inputHash !== inputHash)
+  const key = commandRequestKey('artifact.submit', metadata.requestId, commandScope);
+  const replay = async () => {
+    const accepted = readArtifactVersionCommit(workspaceDb.sqlite, key);
+    if (accepted) {
+      if (accepted.inputHash !== inputHash)
         throw new OperationError(
           'idempotency_key_conflict',
           'The request was already used with different submission metadata.',
           409
         );
-      const sourceTurn = store.getTurnMetadata(scope.workspaceId, scope.threadId, scope.turnId);
+      const sourceTurn = store.getTurn(scope.workspaceId, scope.threadId, scope.turnId);
       if (
         sourceTurn.agentId !== environmentPackage.agent.agentId ||
         sourceTurn.agentSessionId !== scope.agentSessionId ||
-        !existing ||
-        receipt.response.kind !== 'artifact' ||
-        receipt.response.id !== artifactId ||
-        existing.origin.requestId !== metadata.requestId ||
-        existing.origin.kind !== 'turn-output' ||
-        existing.turnId !== scope.turnId ||
-        existing.threadId !== scope.threadId ||
-        existing.origin.turnId !== scope.turnId ||
-        existing.origin.threadId !== scope.threadId ||
-        existing.content.format !== 'file' ||
-        existing.content.mediaType !== metadata.mediaType ||
-        existing.updatedAt !== existing.createdAt ||
-        existing.kind !== metadata.kind ||
-        existing.version !== 1 ||
-        existing.lastMutationRequestId !== metadata.requestId ||
-        existing.createdAt !== receipt.createdAt
+        accepted.artifactId !== artifactId ||
+        accepted.version !== 1 ||
+        accepted.threadId !== scope.threadId ||
+        accepted.turnId !== scope.turnId ||
+        !sourceTurn.items.some(
+          (item) =>
+            item.id === accepted.referenceId &&
+            item.type === 'artifact-reference' &&
+            item.status === 'completed' &&
+            item.artifactId === artifactId &&
+            item.artifactVersion === 1 &&
+            item.lastMutationRequestId === metadata.requestId
+        )
       )
         throw new OperationError(
           'recovery_required',
           'Artifact receipt and authority disagree.',
           409
         );
-      store.assertArtifactContent(existing);
-      preflightArtifactTuple(store, workspaceDb, existing, {
+      assertArtifactReviewPublication(workspaceDb, {
         artifactId,
         artifactVersion: 1,
-        contentDigest: existing.contentDigest,
+        contentDigest: accepted.contentDigest,
         sourceThreadId: scope.threadId,
         sourceTurnId: scope.turnId,
         sourceAgentId: environmentPackage.agent.agentId,
         materialProposal: metadata.materialProposal ?? null,
-        createdAt: existing.createdAt,
+        createdAt: sourceTurn.items.find(({ id }) => id === accepted.referenceId)!.createdAt,
       });
-
+      const publication = await store.commitArtifactVersion({
+        replay: {
+          db: workspaceDb,
+          key,
+          inputHash,
+          artifactId,
+          version: 1,
+          threadId: scope.threadId,
+          turnId: scope.turnId,
+        },
+      });
+      if (!publication)
+        throw new OperationError(
+          'recovery_required',
+          'Artifact acceptance record is unavailable.',
+          409
+        );
       return artifactResult(artifactId);
     }
     if (
-      existing ||
+      store.getCommandRequest('artifact.submit', metadata.requestId, commandScope, workspaceDb) ||
+      store.listArtifacts(scope.workspaceId).some(({ id }) => id === artifactId) ||
       store
         .listThreadItems(scope.workspaceId, scope.threadId)
         .some((item) => item.type === 'artifact-reference' && item.artifactId === artifactId) ||
@@ -753,12 +763,12 @@ async function submitArtifact(
     )
       throw new OperationError(
         'recovery_required',
-        'Submission authority exists without its receipt.',
+        'Submission authority exists without its acceptance record.',
         409
       );
     return null;
   };
-  const replayResult = replay();
+  const replayResult = await replay();
   if (replayResult) return replayResult;
   const requireLive = () => {
     input.signal?.throwIfAborted();
@@ -864,11 +874,11 @@ async function submitArtifact(
       ...(contextPackageTrace ? { contextPackageTrace } : {}),
     });
     // Another caller may have completed while capture awaited. Never roll back that caller's tuple.
-    const completedDuringCapture = replay();
+    const completedDuringCapture = await replay();
     if (completedDuringCapture) response = completedDuringCapture;
     else {
       const payload = staged;
-      // Durable files precede one native Item/Review/receipt commit. Notifications follow its acknowledgement.
+      // Private bytes precede the native Item, Review and receipt commit. Files publication precedes notification.
       await afterAcknowledgement(() => {
         requireLive();
         reservation.assertAvailable();
@@ -876,7 +886,7 @@ async function submitArtifact(
           review: prepared.reviewInput,
           fileAdmission,
           receipt: {
-            key: commandRequestKey('artifact.submit', metadata.requestId, commandScope),
+            key,
             command: 'artifact.submit',
             requestId: metadata.requestId,
             scope: commandScope,

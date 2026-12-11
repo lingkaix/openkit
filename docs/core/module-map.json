@@ -126,6 +126,20 @@
       ],
       "ports": [
         {
+          "id": "P35",
+          "path": "apps/nanocore/src/storage/artifacts/file-admission.ts",
+          "exports": [
+            "FileStorageAdmission"
+          ]
+        },
+        {
+          "id": "P36",
+          "path": "apps/nanocore/src/storage/artifacts/file-payload.ts",
+          "exports": [
+            "ArtifactPayloadCleanupError"
+          ]
+        },
+        {
           "id": "P02",
           "path": "packages/storage/src/files-port.ts",
           "exports": [
@@ -174,6 +188,13 @@
         "apps/nanocore/src/storage/workspace-agent-bootstrap-codec.ts"
       ],
       "ports": [
+        {
+          "id": "P33",
+          "path": "apps/nanocore/src/storage/control-store-input.ts",
+          "exports": [
+            "commandInputHash"
+          ]
+        },
         {
           "id": "P03",
           "path": "apps/nanocore/src/storage/control-store-worker-client.ts",
@@ -406,6 +427,33 @@
       ],
       "ports": [
         {
+          "id": "P30",
+          "path": "apps/nanocore/src/storage/artifacts/artifact-version-records.ts",
+          "exports": [
+            "stageArtifactVersionRecord",
+            "publishWorkspaceArtifactVersion"
+          ]
+        },
+        {
+          "id": "P31",
+          "path": "apps/nanocore/src/storage/control-store-product-records.ts",
+          "exports": [
+            "ArtifactVersionCommit",
+            "ArtifactVersionCommitSchema",
+            "artifactImportPredecessor",
+            "applyArtifactVersionCommit",
+            "readArtifactVersionCommit",
+            "readArtifactVersionCommits"
+          ]
+        },
+        {
+          "id": "P32",
+          "path": "apps/nanocore/src/artifact-reviews.ts",
+          "exports": [
+            "assertArtifactReviewPublication"
+          ]
+        },
+        {
           "id": "P06",
           "path": "apps/nanocore/src/runtime/pending-request-flow.ts",
           "exports": [
@@ -617,6 +665,13 @@
       ],
       "ports": [
         {
+          "id": "P38",
+          "path": "apps/nanocore/src/storage/control-store-admission-codecs.ts",
+          "exports": [
+            "ArtifactCommandReceiptSchema"
+          ]
+        },
+        {
           "id": "P08",
           "path": "apps/nanocore/src/runtime/execution-backend.ts",
           "exports": [
@@ -687,6 +742,20 @@
         "apps/nanocore/src/workspace-sharing.ts"
       ],
       "ports": [
+        {
+          "id": "P28",
+          "path": "apps/nanocore/src/lib/store.ts",
+          "exports": [
+            "commandRequestKey"
+          ]
+        },
+        {
+          "id": "P29",
+          "path": "apps/nanocore/src/storage/workspace-file-records.ts",
+          "exports": [
+            "recoverArtifactVersions"
+          ]
+        },
         {
           "id": "P09",
           "path": "apps/nanocore/src/storage/workspace-port.ts",
@@ -1137,6 +1206,13 @@
         "packages/core-client/**"
       ],
       "ports": [
+        {
+          "id": "P34",
+          "path": "apps/nanocore/src/operation-error.ts",
+          "exports": [
+            "IdempotencyKeyConflictError"
+          ]
+        },
         {
           "id": "P20",
           "path": "apps/nanocore/src/operation-invocation.ts",

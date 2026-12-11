@@ -3,8 +3,12 @@ import { z } from 'zod';
 import type { CommandRequestName } from '../lib/store.js';
 import { ControlPendingCommandInputSchema } from '../runtime/pending-request-codecs.js';
 import { StoredRuntimeEvidenceV1Schema } from '../runtime/runtime-evidence-v1.js';
-import { ControlAdmissionSchema } from './control-store-admission-codecs.js';
 import {
+  ArtifactCommandReceiptSchema,
+  ControlAdmissionSchema,
+} from './control-store-admission-codecs.js';
+import {
+  ArtifactVersionCommitSchema,
   CONTROL_PRODUCT_LIMITS,
   type ControlProductEntry,
   ControlProductEntrySchema,
@@ -64,12 +68,7 @@ export const ControlItemAppendSchema = z
   .object({
     item: ItemSchema,
     category: ControlPublicationInputSchema.shape.category.optional(),
-    versionAdvance: z
-      .object({
-        commandKey: z.string().min(1),
-        digest: z.string().min(1),
-      })
-      .optional(),
+    artifactCommit: ArtifactVersionCommitSchema.optional(),
   })
   .strict();
 export type ControlItemAppend = z.infer<typeof ControlItemAppendSchema>;
@@ -132,6 +131,7 @@ export const ControlTerminalTransitionSchema = z
     evidence: z.array(StoredRuntimeEvidenceV1Schema).max(CONTROL_PRODUCT_LIMITS.entries),
     evidenceContent: z.array(fileContentSchema).max(CONTROL_PRODUCT_LIMITS.entries),
     command: terminalCommandSchema.nullable(),
+    artifactReceipt: ArtifactCommandReceiptSchema.optional(),
     // Only the waiting internal Stop may converge with the original submission.
     interruptCommand: terminalCommandSchema
       .refine((command) => command.receipt.command === 'turn.interrupt')

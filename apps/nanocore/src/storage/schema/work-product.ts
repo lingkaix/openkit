@@ -1,3 +1,4 @@
+import { CURRENT_AGENT_SESSION_STATUSES } from '@openkit/protocol';
 import { sql } from 'drizzle-orm';
 import {
   check,
@@ -8,7 +9,6 @@ import {
   text,
   uniqueIndex,
 } from 'drizzle-orm/sqlite-core';
-import { CURRENT_AGENT_SESSION_STATUSES } from '@openkit/protocol';
 
 /** Existing product metadata uses its retained v1 decoder, not the release-coupled wire schema. */
 function metadata() {
@@ -171,3 +171,23 @@ export const workspaceThreadAgentScopes = sqliteTable('control_threads', {
   scopesJson: text('agent_scopes_json').notNull(),
   taskInstancesJson: text('task_instances_json').notNull(),
 });
+
+/** Immutable Workspace History acceptances. The latest accepted version selects the head. */
+export const artifactVersionHeads = sqliteTable(
+  'artifact_version_heads',
+  {
+    artifactId: text('artifact_id').notNull(),
+    version: integer('accepted_version_id').notNull(),
+    previousVersion: integer('previous_version_id').notNull(),
+    contentDigest: text('content_digest').notNull(),
+    commandKey: text('command_key').notNull(),
+    inputHash: text('input_hash').notNull(),
+    threadId: text('thread_id'),
+    turnId: text('turn_id'),
+    referenceId: text('reference_id'),
+  },
+  (table) => [
+    primaryKey({ columns: [table.artifactId, table.version] }),
+    uniqueIndex('artifact_version_heads_command_key').on(table.commandKey),
+  ]
+);
