@@ -628,10 +628,12 @@ describe('Proposed Plan eligibility', () => {
       expect.soft(readCard()).toMatchObject({ cancelled: false, stopping: expect.any(Object) });
       // Supply original member settlement only after the Workspace owner's Turn readback (L0).
       expect(f.store.getTurnById(f.turn.id).status).toBe('completed');
+      const stopRequestId = 'e'.repeat(64);
+      const receiptDigest = 'f'.repeat(64);
       mutateAdmittedTestNanoHost(coreDb, (sqlite) => {
         beginSandboxStopInTransaction(sqlite, {
           sandboxRuntimeId,
-          stopRequestId: 'e'.repeat(64),
+          stopRequestId,
           timestamp: at(),
         });
         completeSandboxStopAtomicInTransaction(sqlite, {
@@ -640,6 +642,8 @@ describe('Proposed Plan eligibility', () => {
           originPhysicalEpoch: epoch,
           workspaceCleanupReadbackVerified: true,
           proofKind: 'stopped_ack',
+          stopRequestId,
+          receiptDigest,
           timestamp: at(),
         });
       });
