@@ -1761,8 +1761,8 @@
       "tests": [
         {
           "path": "apps/nanocore/src/storage/nanohost-epoch-invalidation.test.ts",
-          "lineStart": 667,
-          "lineEnd": 667,
+          "lineStart": 816,
+          "lineEnd": 816,
           "name": "S4P W7 — requires distinct physical Epoch plus exact applied receipt across Native/Core cuts and preserves proof after a further same-Epoch reconnect"
         },
         {
@@ -1773,14 +1773,14 @@
         },
         {
           "path": "apps/nanocore/src/storage/nanohost-epoch-invalidation.test.ts",
-          "lineStart": 246,
-          "lineEnd": 246,
-          "name": "S5-EPOCH-G1 keeps the same-Epoch close after its Native ACK is lost"
+          "lineStart": 294,
+          "lineEnd": 294,
+          "name": "P1: boot does not close the Epoch and an exact close survives Native ACK loss"
         },
         {
           "path": "apps/nanocore/src/storage/nanohost-epoch-invalidation.test.ts",
-          "lineStart": 139,
-          "lineEnd": 139,
+          "lineStart": 192,
+          "lineEnd": 192,
           "name": "inspects a committed fence after acknowledgement loss without sending it twice"
         }
       ]

@@ -29,6 +29,7 @@ import { commandInputHash } from '../storage/control-store-input.js';
 import { readProduct } from '../storage/control-store-product-records.js';
 import { type CoreDb, readWorkspaceLifecycle, type WorkspaceDb } from '../storage/db.js';
 import { requireNanoHostObservation } from '../storage/nanohost-observation.js';
+import { beginSandboxStopInTransaction } from '../storage/sandbox-stop-atomic.js';
 import {
   applyNanoHostWorkerSubmission,
   type NanoHostRecoveryLease,
@@ -4025,17 +4026,12 @@ function fenceNanoHostSandboxRuntimeInTransaction(
     )
     .all(sandbox.sandboxRuntimeId);
   for (const harness of harnesses) readRetainedV1(harness, () => harness);
-  const sandboxUpdate = owner.sqlite
-    .prepare(
-      `UPDATE sandbox_runtime_records
-       SET lifecycle_state = 'failed', health_state = 'unknown', drain_state = 'draining',
-           cleanup_state = 'unknown', updated_at = ?
-       WHERE sandbox_runtime_id = ?`
-    )
-    .run(input.timestamp, sandbox.sandboxRuntimeId);
-  if (sandboxUpdate.changes !== 1) {
-    throw new Error('NanoHost Sandbox fence changed concurrently.');
-  }
+  // Route Sandbox fence through single owner (S2/S6/S7 -> Stopping + J1), never writing illegal 'failed' (r04, r10).
+  beginSandboxStopInTransaction(owner.sqlite, {
+    sandboxRuntimeId: sandbox.sandboxRuntimeId,
+    stopRequestId: `stop-fence:${sandbox.sandboxRuntimeId}`,
+    timestamp: input.timestamp,
+  });
   owner.sqlite
     .prepare(
       `UPDATE harness_instance_records

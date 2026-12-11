@@ -519,7 +519,6 @@
         "apps/nanocore/src/runtime/worker-turn-failure.ts",
         "apps/nanocore/src/runtime/worker-turn-loop.ts",
         "apps/nanocore/src/scheduler-records.ts",
-        "apps/nanocore/src/storage/agent-session-status.ts",
         "apps/nanocore/src/storage/automation-definition-native.ts",
         "apps/nanocore/src/storage/automation-scanner-codecs.ts",
         "apps/nanocore/src/storage/automation-scanner-native.ts",
@@ -573,7 +572,8 @@
         "apps/nanocore/src/storage/worker-image-native.ts",
         "apps/nanocore/src/storage/worker-storage-binding-codecs.ts",
         "apps/nanocore/src/storage/worker-storage-binding-native.ts",
-        "apps/nanocore/src/storage/workspace-queue-inputs.ts"
+        "apps/nanocore/src/storage/workspace-queue-inputs.ts",
+        "apps/nanocore/src/storage/sandbox-participant-native.ts"
       ],
       "ports": [
         {

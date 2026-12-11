@@ -3,7 +3,7 @@ import { setImmediate as yieldTimelineMain } from 'node:timers/promises';
 import { artifactReferenceItemId } from '../lib/artifact-reference-id.js';
 import { OperationError } from '../operation-error-core.js';
 import { type PendingRequestRecord, readPendingRequest } from '../runtime/pending-requests.js';
-import { isCurrentAgentSessionStatus } from './agent-session-status.js';
+import { isCurrentAgentSessionStatus } from '@openkit/protocol';
 import {
   readActiveThreadTurnSnapshot,
   reserveMainScopeReadAcquisition,
@@ -19,7 +19,7 @@ import {
 } from './thread-dashboard-records.js';
 import { assertSafeWorkspacePathSegment } from './workspace-path-segment.js';
 
-export { isCurrentAgentSessionStatus } from './agent-session-status.js';
+export { isCurrentAgentSessionStatus } from '@openkit/protocol';
 export { assertSafeWorkspacePathSegment } from './workspace-path-segment.js';
 
 import {

@@ -9,6 +9,141 @@ import {
 } from '../runtime/worker-storage-binding-records.js';
 import { commitInSingleFileTransaction } from './lifecycle-commit-p03.js';
 
+const DEFAULT_STOP_DEADLINE_MS = 60_000;
+
+function addIsoOffset(timestamp: string, offsetMs: number): string {
+  const parsed = Date.parse(timestamp);
+  const base = Number.isFinite(parsed) ? parsed : Date.now();
+  return new Date(base + offsetMs).toISOString();
+}
+
+/**
+ * Transitions Sandbox -> Stopping via S2 (Allocating), S6 (Ready), or S7 (InUse) and
+ * atomically transitions every Claimed SandboxParticipant -> Closing (J1) while setting
+ * whole_retirement_pinned = 1 (r04, r05, r10).
+ */
+export function beginSandboxStopInTransaction(
+  sqlite: Database.Database,
+  input: {
+    readonly sandboxRuntimeId?: string;
+    readonly sandboxBindingRef?: string;
+    readonly stopRequestId: string;
+    readonly stopDeadlineAt?: string;
+    readonly timestamp: string;
+  }
+): void {
+  commitInSingleFileTransaction(
+    sqlite,
+    (db) => {
+      const row = db
+        .prepare(
+          `SELECT sandbox_runtime_id AS sandboxRuntimeId, origin_physical_epoch AS originPhysicalEpoch,
+                  lifecycle_state AS lifecycleState
+           FROM sandbox_runtime_records
+           WHERE (? IS NOT NULL AND sandbox_runtime_id = ?)
+              OR (? IS NULL AND sandbox_binding_ref = ?)`
+        )
+        .get(
+          input.sandboxRuntimeId ?? null,
+          input.sandboxRuntimeId ?? null,
+          input.sandboxRuntimeId ?? null,
+          input.sandboxBindingRef ?? null
+        ) as
+        | {
+            readonly sandboxRuntimeId: string;
+            readonly originPhysicalEpoch: string;
+            readonly lifecycleState: string;
+          }
+        | undefined;
+      if (
+        !row ||
+        row.lifecycleState === 'closing' ||
+        row.lifecycleState === 'lost' ||
+        row.lifecycleState === 'stopped' ||
+        row.lifecycleState === 'cleaned'
+      ) {
+        return { kind: 'idempotent', value: undefined };
+      }
+      const sandboxLocator = nanoHostSandboxId(row.sandboxRuntimeId);
+      const claimedMembers = db
+        .prepare(
+          `SELECT participant_id AS participantId
+           FROM sandbox_participants
+           WHERE sandbox_id = ? AND sandbox_incarnation = ? AND state = 'claimed'`
+        )
+        .all(sandboxLocator, row.sandboxRuntimeId) as Array<{ readonly participantId: string }>;
+      const hasOpenHarnesses = db
+        .prepare(
+          `SELECT 1 FROM harness_instance_records
+           WHERE sandbox_runtime_id = ? AND open_session_count > 0 LIMIT 1`
+        )
+        .get(row.sandboxRuntimeId);
+      const edge: { readonly edgeId: 'S2' | 'S6' | 'S7'; readonly fromState: string } =
+        row.lifecycleState === 'allocating'
+          ? { edgeId: 'S2', fromState: 'Allocating' }
+          : claimedMembers.length > 0 || hasOpenHarnesses
+            ? { edgeId: 'S7', fromState: 'InUse' }
+            : { edgeId: 'S6', fromState: 'Ready' };
+      return { kind: 'proceed', evidence: { row, sandboxLocator, claimedMembers, edge } };
+    },
+    ({ row, sandboxLocator, claimedMembers, edge }) => {
+      const versionEvidence = {
+        kind: 'generation' as const,
+        expected: row.originPhysicalEpoch,
+        actual: row.originPhysicalEpoch,
+      };
+      verifyLifecycleGate({
+        ownerModule: 'Execution',
+        object: 'Sandbox',
+        edgeId: edge.edgeId,
+        originalKey: row.sandboxRuntimeId,
+        currentState: edge.fromState,
+        nextState: 'Stopping',
+        versionEvidence,
+        liveAuthority: true,
+      });
+      for (const member of claimedMembers) {
+        verifyLifecycleGate({
+          ownerModule: 'Execution',
+          object: 'SandboxParticipant',
+          edgeId: 'J1',
+          originalKey: `${sandboxLocator}:${row.sandboxRuntimeId}:${member.participantId}`,
+          currentState: 'Claimed',
+          nextState: 'Closing',
+          versionEvidence,
+          liveAuthority: true,
+        });
+      }
+    },
+    (db, { row, sandboxLocator, claimedMembers }) => {
+      const stopDeadlineAt =
+        input.stopDeadlineAt ?? addIsoOffset(input.timestamp, DEFAULT_STOP_DEADLINE_MS);
+      db.prepare(
+        `UPDATE sandbox_runtime_records
+         SET lifecycle_state = 'closing', drain_state = 'draining',
+             stop_request_id = COALESCE(stop_request_id, ?),
+             stop_deadline_at = COALESCE(stop_deadline_at, ?),
+             first_send_state = COALESCE(first_send_state, 'unsent'),
+             whole_retirement_pinned = 1, updated_at = ?
+         WHERE sandbox_runtime_id = ? AND lifecycle_state = ?`
+      ).run(
+        input.stopRequestId,
+        stopDeadlineAt,
+        input.timestamp,
+        row.sandboxRuntimeId,
+        row.lifecycleState
+      );
+      if (claimedMembers.length > 0) {
+        db.prepare(
+          `UPDATE sandbox_participants
+           SET state = 'closing'
+           WHERE sandbox_id = ? AND sandbox_incarnation = ? AND state = 'claimed'`
+        ).run(sandboxLocator, row.sandboxRuntimeId);
+      }
+    }
+  );
+}
+
 /**
  * Atomically commits Sandbox Stopped (S12 or S13) + SandboxParticipant J2 (Closing -> Disposed)
  * + Volume settlement (V2 Ready, V3 Lost, or D13 writer_hold=1 on Attached) in ONE single-file

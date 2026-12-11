@@ -1234,9 +1234,9 @@
             }
           },
           "evidence": {
-            "path": "apps/nanocore/src/storage/agent-session-status.ts",
-            "lineStart": 3,
-            "lineEnd": 16
+            "path": "packages/protocol/src/models/agent.ts",
+            "lineStart": 31,
+            "lineEnd": 46
           },
           "note": "the broad state family is current; interrupted is recoverable only when a producer writes a later current or terminal status"
         }

@@ -3,6 +3,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setImmediate } from 'node:timers/promises';
 import Database from 'better-sqlite3';
+import { drizzle } from 'drizzle-orm/better-sqlite3';
+import { integer, sqliteTable } from 'drizzle-orm/sqlite-core';
 import {
   type ArrowFunction,
   createSourceFile,
@@ -28,6 +30,13 @@ import { readDataRootLayoutMarker } from '../storage/fs-layout.js';
 import { applyMigrations } from '../storage/migrate.js';
 import { createNanoHostCoreReads } from '../storage/nanohost-core-reads.js';
 import { nanoHostStoreDescriptor } from '../storage/nanohost-store-descriptor.js';
+import {
+  allocateSandboxInTransaction,
+  beginSandboxStopInTransaction,
+  completeSandboxStopAtomicInTransaction,
+  settleAllocatedSandboxInTransaction,
+} from '../storage/sandbox-allocation-native.js';
+import { joinSandboxParticipantInTransaction } from '../storage/sandbox-participant-native.js';
 import { transitionAdmittedNanoHostRuntimeTarget } from '../storage/nanohost-transport-owner.js';
 import { nativeProductScope } from '../storage/workspace-file-records.js';
 import { openAdmittedTestNanoHost } from '../test-support/admitted-nanohost.js';
@@ -765,14 +774,10 @@ it('H1 and S3/S8/S9/S10/J1: only lease loss quarantines the Host and its live Sa
     fileMustExist: true,
   });
   try {
-    sqlite.exec('UPDATE nanohost_runtime_targets SET slot_count = 4');
-    const seed = sqlite.prepare(`INSERT INTO sandbox_runtime_records (
-      sandbox_runtime_id, runtime_target_id, origin_physical_epoch, sandbox_binding_ref,
-      sandbox_integration_binding_ref, sandbox_compatibility_key, image_digest,
-      environment_class, max_open_sessions, max_harnesses, max_active_turns,
-      lifecycle_state, health_state, drain_state, cleanup_state, created_at, updated_at
-    ) VALUES (?, ?, ?, ?, ?, 'compatibility', 'image', 'shared-worker', 64, 8, 1,
-              ?, ?, ?, 'clean', ?, ?)`);
+    const targetsTable = sqliteTable('nanohost_runtime_targets', {
+      slotCount: integer('slot_count').notNull(),
+    });
+    drizzle(sqlite).update(targetsTable).set({ slotCount: 4 }).run();
     const busy = testEntityId('sbxi', 'host-loss-busy');
     const sandboxes = [
       [testEntityId('sbxi', 'host-loss-alloc'), 'allocating', 'allocating', 'accepting'],
@@ -781,31 +786,71 @@ it('H1 and S3/S8/S9/S10/J1: only lease loss quarantines the Host and its live Sa
       [testEntityId('sbxi', 'host-loss-stopping'), 'closing', 'ready', 'draining'],
       [testEntityId('sbxi', 'host-loss-stopped'), 'stopped', 'unknown', 'draining'],
     ] as const;
-    for (const [id, state, health, drain] of sandboxes) {
-      seed.run(
-        id,
-        bootTarget.targetId,
-        physicalEpochA,
-        `binding-${id}`,
-        `integration-${id}`,
-        state,
-        health,
-        drain,
-        bootTarget.observedAt,
-        bootTarget.observedAt
-      );
-    }
-    sqlite
-      .prepare(`INSERT INTO sandbox_participants (
-      workspace_id, db_generation, sandbox_id, sandbox_incarnation, participant_id,
-      agent_session_id, agent_id, thread_id, turn_id, run_occurrence_id, principal_id,
-      role, sharing_group, exposure_digest, exposure_version, physical_group_id,
-      original_launch_ref, launch_spec_digest, original_placement_ref, attempt_id,
-      agent_session_runtime_binding_id, harness_instance_id, harness_sequence, state, schema_version
-    ) VALUES ('ws', 1, ?, ?, 'member', 'session', 'agent', 'thread', 'turn', 'run',
-      'principal', 'harness', 'group', 'digest', '1', 'physical-group', 'launch',
-      'spec', 'placement', 'attempt', 'session-binding', 'harness', 1, 'claimed', 1)`)
-      .run(nanoHostSandboxId(busy), busy);
+    sqlite.transaction(() => {
+      for (const [id, state] of sandboxes) {
+        allocateSandboxInTransaction(sqlite, {
+          sandboxRuntimeId: id,
+          runtimeTargetId: bootTarget.targetId,
+          originPhysicalEpoch: physicalEpochA,
+          sandboxBindingRef: `binding-${id}`,
+          sandboxIntegrationBindingRef: `integration-${id}`,
+          sandboxCompatibilityKey: 'compatibility',
+          imageDigest: 'image',
+          createRequestId: `create-${id}`,
+          allocDeadlineAt: now,
+          maxActiveTurns: 1,
+          timestamp: bootTarget.observedAt,
+        });
+        if (state === 'open') {
+          settleAllocatedSandboxInTransaction(sqlite, {
+            sandboxBindingRef: `binding-${id}`,
+            originPhysicalEpoch: physicalEpochA,
+            outcome: 'ready',
+            timestamp: bootTarget.observedAt,
+          });
+        } else if (state === 'closing') {
+          beginSandboxStopInTransaction(sqlite, {
+            sandboxRuntimeId: id,
+            stopRequestId: `stop-${id}`,
+            timestamp: bootTarget.observedAt,
+          });
+        } else if (state === 'stopped') {
+          completeSandboxStopAtomicInTransaction(sqlite, {
+            sandboxBindingRef: `binding-${id}`,
+            sandboxRuntimeId: id,
+            originPhysicalEpoch: physicalEpochA,
+            workspaceCleanupReadbackVerified: true,
+            proofKind: 'stopped_ack',
+            timestamp: bootTarget.observedAt,
+          });
+        }
+      }
+      joinSandboxParticipantInTransaction(sqlite, {
+        participantId: testEntityId('sp', 'member'),
+        workspaceId: 'ws',
+        dbGeneration: 1,
+        sandboxRuntimeId: busy,
+        agentSessionId: 'session',
+        agentId: 'agent',
+        threadId: 'thread',
+        turnId: 'turn',
+        runOccurrenceId: 'run',
+        principalId: 'principal',
+        role: 'harness',
+        sharingGroup: 'group',
+        exposureDigest: 'digest',
+        exposureVersion: '1',
+        physicalGroupId: 'physical-group',
+        originalLaunchRef: 'launch',
+        launchSpecDigest: 'spec',
+        originalPlacementRef: 'placement',
+        attemptId: 'attempt',
+        agentSessionRuntimeBindingId: 'session-binding',
+        harnessInstanceId: 'harness',
+        harnessSequence: 1,
+        timestamp: bootTarget.observedAt,
+      });
+    })();
     const readState = sqlite
       .prepare('SELECT lifecycle_state FROM sandbox_runtime_records WHERE sandbox_runtime_id = ?')
       .pluck();

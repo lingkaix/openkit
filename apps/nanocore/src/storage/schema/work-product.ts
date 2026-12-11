@@ -8,7 +8,7 @@ import {
   text,
   uniqueIndex,
 } from 'drizzle-orm/sqlite-core';
-import { CURRENT_AGENT_SESSION_STATUSES } from '../agent-session-status.js';
+import { CURRENT_AGENT_SESSION_STATUSES } from '@openkit/protocol';
 
 /** Existing product metadata uses its retained v1 decoder, not the release-coupled wire schema. */
 function metadata() {

@@ -28,6 +28,21 @@ export const AgentSessionStatusSchema = z.enum([
  */
 export type AgentSessionStatus = z.infer<typeof AgentSessionStatusSchema>;
 
+/** Non-terminal AgentSession statuses (compat projection only; not liveness authority). */
+export const CURRENT_AGENT_SESSION_STATUSES: ReadonlySet<AgentSessionStatus> = new Set([
+  'created',
+  'initializing',
+  'ready',
+  'busy',
+  'idle',
+  'degraded',
+]);
+
+/** Returns whether one AgentSession status remains current for its Thread. */
+export function isCurrentAgentSessionStatus(status: AgentSessionStatus): boolean {
+  return CURRENT_AGENT_SESSION_STATUSES.has(status);
+}
+
 /**
  * Product-safe sandbox summary for an agent or AgentSession.
  */

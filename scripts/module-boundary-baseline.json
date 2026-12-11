@@ -6618,9 +6618,6 @@
       "apps/nanocore/src/storage/schema/workspace-sync-records.ts|workspaceMaterializationRecords": 1,
       "apps/nanocore/src/storage/schema/workspace-work-inputs.ts|workspaceWorkInputs": 1
     },
-    "apps/nanocore/src/storage/schema/work-product.ts": {
-      "apps/nanocore/src/storage/agent-session-status.ts|CURRENT_AGENT_SESSION_STATUSES": 1
-    },
     "apps/nanocore/src/storage/scoped-notebook-sql-native.ts": {
       "apps/nanocore/src/audit-events.ts|recordServerAuditEvent": 1,
       "apps/nanocore/src/storage/control-store-input.ts|presentControlFacts": 1,
@@ -7110,7 +7107,6 @@
       "apps/nanocore/src/operation-error-core.ts|OperationError": 1,
       "apps/nanocore/src/runtime/pending-requests.ts|PendingRequestRecord": 1,
       "apps/nanocore/src/runtime/pending-requests.ts|readPendingRequest": 1,
-      "apps/nanocore/src/storage/agent-session-status.ts|isCurrentAgentSessionStatus": 2,
       "apps/nanocore/src/storage/artifacts/artifact-version-records.ts|readArtifactVersionRecord": 1,
       "apps/nanocore/src/storage/artifacts/artifact-version-records.ts|stageArtifactVersionRecord": 1,
       "apps/nanocore/src/storage/artifacts/file-records.ts|artifactFilePayloadPath": 1,
@@ -10785,9 +10781,6 @@
       "apps/nanocore/src/storage/schema/workspace-snapshot-chain.ts": 1,
       "apps/nanocore/src/storage/schema/workspace-sync-records.ts": 1,
       "apps/nanocore/src/storage/schema/workspace-work-inputs.ts": 1
-    },
-    "apps/nanocore/src/storage/schema/work-product.ts": {
-      "apps/nanocore/src/storage/agent-session-status.ts": 1
     },
     "apps/nanocore/src/storage/scoped-notebook-sql-native.ts": {
       "apps/nanocore/src/audit-events.ts": 1,

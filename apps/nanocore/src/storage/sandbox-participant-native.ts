@@ -1,0 +1,763 @@
+import {
+  isEntityId,
+  verifyLifecycleGate,
+  verifyObjectFactGate,
+} from '@openkit/protocol';
+import type Database from 'better-sqlite3';
+import { nanoHostSandboxId } from '../runtime/nanohost-effect-identity.js';
+import { commitInSingleFileTransaction } from './lifecycle-commit-p03.js';
+
+const DEFAULT_IDLE_TTL_MS = 300_000;
+
+function addIsoOffset(timestamp: string, offsetMs: number): string {
+  const parsed = Date.parse(timestamp);
+  const base = Number.isFinite(parsed) ? parsed : Date.now();
+  return new Date(base + offsetMs).toISOString();
+}
+
+/**
+ * Single conditional P3 inspection slot writer (r09, D17).
+ * - First-carriage roster mismatch withdraws queued|dispatched -> idle atomically.
+ * - Repeat contradiction marks the slot unknown and drains the Harness without freeing capacity.
+ */
+export function withdrawOrContradictP3InspectionInTransaction(
+  sqlite: Database.Database,
+  input: {
+    readonly harnessInstanceId: string;
+    readonly operationId: string;
+    readonly sequence: number;
+    readonly firstCarriage: boolean;
+    readonly reason: string;
+    readonly timestamp: string;
+  }
+): 'withdrawn' | 'contradicted' {
+  return commitInSingleFileTransaction(
+    sqlite,
+    (db) => {
+      const harness = db
+        .prepare(
+          `SELECT harness_instance_id AS harnessInstanceId, sandbox_runtime_id AS sandboxRuntimeId,
+                  operation_state AS operationState, operation, operation_id AS operationId,
+                  operation_sequence AS operationSequence, next_sequence AS nextSequence
+           FROM harness_instance_records WHERE harness_instance_id = ?`
+        )
+        .get(input.harnessInstanceId) as
+        | {
+            readonly harnessInstanceId: string;
+            readonly sandboxRuntimeId: string;
+            readonly operationState: string;
+            readonly operation: string | null;
+            readonly operationId: string | null;
+            readonly operationSequence: number | null;
+            readonly nextSequence: number;
+          }
+        | undefined;
+      if (
+        !harness ||
+        harness.operationId !== input.operationId ||
+        harness.operationSequence !== input.sequence ||
+        !['queued', 'dispatched'].includes(harness.operationState)
+      ) {
+        throw new Error('P3 inspection slot does not match the exact original operation.');
+      }
+      if (input.firstCarriage && harness.operation !== 'session.inspect') {
+        throw new Error('Only pre-bind session.inspect may withdraw on first-carriage mismatch.');
+      }
+      return { kind: 'proceed', evidence: harness };
+    },
+    (harness) => {
+      verifyObjectFactGate({
+        ownerModule: 'Execution',
+        object: 'SandboxParticipant',
+        originalKey: `${harness.harnessInstanceId}:${input.operationId}`,
+        versionEvidence: {
+          kind: 'revision',
+          expected: input.sequence,
+          actual: harness.operationSequence ?? -1,
+        },
+        liveAuthority: true,
+      });
+    },
+    (db, harness) => {
+      if (input.firstCarriage) {
+        const changed = db
+          .prepare(
+            `UPDATE harness_instance_records
+             SET operation_state = 'idle', operation = NULL, operation_id = NULL,
+                 operation_sequence = NULL, command_body_json = NULL,
+                 command_fingerprint = NULL, updated_at = ?
+             WHERE harness_instance_id = ? AND operation_state IN ('queued', 'dispatched')
+               AND operation_id = ? AND operation_sequence = ?`
+          )
+          .run(input.timestamp, harness.harnessInstanceId, input.operationId, input.sequence);
+        if (changed.changes !== 1) {
+          throw new Error('P3 inspection slot changed before first-carriage withdrawal.');
+        }
+        return 'withdrawn' as const;
+      }
+      // D17: repeat contradiction marks slot unknown + drains Harness; never frees capacity early.
+      const changed = db
+        .prepare(
+          `UPDATE harness_instance_records
+           SET operation_state = 'unknown', drain_state = 'draining', updated_at = ?
+           WHERE harness_instance_id = ? AND operation_state IN ('queued', 'dispatched')
+             AND operation_id = ? AND operation_sequence = ?`
+        )
+        .run(input.timestamp, harness.harnessInstanceId, input.operationId, input.sequence);
+      if (changed.changes !== 1) {
+        throw new Error('P3 inspection slot changed before contradiction mark.');
+      }
+      return 'contradicted' as const;
+    },
+    (harness, outcome) => ({
+      originalKey: `p3-slot:${harness.harnessInstanceId}:${input.operationId}:${outcome}`,
+      ownerModule: 'Execution' as const,
+      objectName: 'SandboxParticipant',
+      requestId: input.operationId,
+      committedState: outcome === 'withdrawn' ? 'idle' : 'unknown',
+      intent: {
+        harnessInstanceId: harness.harnessInstanceId,
+        sandboxRuntimeId: harness.sandboxRuntimeId,
+        operationId: input.operationId,
+        sequence: input.sequence,
+        firstCarriage: input.firstCarriage,
+        reason: input.reason,
+      },
+      committedAt: input.timestamp,
+    })
+  );
+}
+
+/** Settles an unknown P3 slot conditionally on exact (harnessInstanceId, operationId, sequence) (r09). */
+export function settleP3UnknownOperationInTransaction(
+  sqlite: Database.Database,
+  input: {
+    readonly harnessInstanceId: string;
+    readonly operationId: string;
+    readonly sequence: number;
+    readonly resultJson: string;
+    readonly resultFingerprint: string;
+    readonly timestamp: string;
+  }
+): 'settled' | 'replayed' {
+  return commitInSingleFileTransaction(
+    sqlite,
+    (db) => {
+      const harness = db
+        .prepare(
+          `SELECT harness_instance_id AS harnessInstanceId, operation_state AS operationState,
+                  operation_id AS operationId, operation_sequence AS operationSequence,
+                  result_fingerprint AS resultFingerprint
+           FROM harness_instance_records WHERE harness_instance_id = ?`
+        )
+        .get(input.harnessInstanceId) as
+        | {
+            readonly harnessInstanceId: string;
+            readonly operationState: string;
+            readonly operationId: string | null;
+            readonly operationSequence: number | null;
+            readonly resultFingerprint: string | null;
+          }
+        | undefined;
+      if (!harness || harness.operationId !== input.operationId || harness.operationSequence !== input.sequence) {
+        throw new Error('P3 late settlement does not match the exact original operation.');
+      }
+      if (harness.operationState === 'settled' && harness.resultFingerprint === input.resultFingerprint) {
+        return { kind: 'idempotent', value: 'replayed' as const };
+      }
+      if (harness.operationState !== 'unknown' && harness.operationState !== 'dispatched') {
+        throw new Error('P3 late settlement requires unknown or dispatched slot state.');
+      }
+      return { kind: 'proceed', evidence: harness };
+    },
+    (harness) => {
+      verifyObjectFactGate({
+        ownerModule: 'Execution',
+        object: 'SandboxParticipant',
+        originalKey: `${harness.harnessInstanceId}:${input.operationId}`,
+        versionEvidence: {
+          kind: 'revision',
+          expected: input.sequence,
+          actual: harness.operationSequence ?? -1,
+        },
+        liveAuthority: true,
+      });
+    },
+    (db, harness) => {
+      const changed = db
+        .prepare(
+          `UPDATE harness_instance_records
+           SET operation_state = 'settled', result_json = ?, result_fingerprint = ?,
+               next_sequence = MAX(next_sequence, ?), updated_at = ?
+           WHERE harness_instance_id = ? AND operation_state IN ('unknown', 'dispatched')
+             AND operation_id = ? AND operation_sequence = ?`
+        )
+        .run(
+          input.resultJson,
+          input.resultFingerprint,
+          input.sequence + 1,
+          input.timestamp,
+          harness.harnessInstanceId,
+          input.operationId,
+          input.sequence
+        );
+      if (changed.changes !== 1) {
+        throw new Error('P3 slot changed concurrently during late settlement.');
+      }
+      return 'settled' as const;
+    },
+    (harness) => ({
+      originalKey: `p3-settle:${harness.harnessInstanceId}:${input.operationId}`,
+      ownerModule: 'Execution' as const,
+      objectName: 'SandboxParticipant',
+      requestId: input.operationId,
+      committedState: 'settled',
+      intent: {
+        harnessInstanceId: harness.harnessInstanceId,
+        operationId: input.operationId,
+        sequence: input.sequence,
+      },
+      receiptDigest: `sha256:${input.resultFingerprint}`,
+      committedAt: input.timestamp,
+    })
+  );
+}
+
+export interface JoinSandboxParticipantInput {
+  readonly participantId: string;
+  readonly workspaceId: string;
+  readonly dbGeneration: number;
+  readonly sandboxRuntimeId: string;
+  readonly agentSessionId: string;
+  readonly agentId: string;
+  readonly threadId: string;
+  readonly turnId: string;
+  readonly runOccurrenceId: string;
+  readonly taskId?: string | null;
+  readonly goalId?: string | null;
+  readonly principalId: string;
+  readonly role: string;
+  readonly sharingGroup: string;
+  readonly exposureDigest: string;
+  readonly exposureVersion: string;
+  readonly physicalGroupId: string;
+  readonly originalLaunchRef: string;
+  readonly launchSpecDigest: string;
+  readonly originalPlacementRef: string;
+  readonly attemptId: string;
+  readonly volumeId?: string | null;
+  readonly volumeGeneration?: number | null;
+  readonly storageRef?: string | null;
+  readonly attachmentGeneration?: number | null;
+  readonly workSlotRef?: string | null;
+  readonly agentSessionRuntimeBindingId: string;
+  readonly harnessInstanceId: string;
+  readonly harnessSequence: number;
+  readonly timestamp: string;
+}
+
+/**
+ * Atomic SandboxParticipant JOIN (r10, S4, PM5-PM7):
+ * - Charges configured place capacity N ONLY on JOIN (claimed + closing < max_active_turns).
+ * - Refuses JOIN when whole_retirement_pinned = 1 or Sandbox is not accepting on an Online Host.
+ * - Inserts Claimed participant, increments membership_revision, and commits S4 (Ready -> InUse)
+ *   when transitioning from 0 active members.
+ */
+export function joinSandboxParticipantInTransaction(
+  sqlite: Database.Database,
+  input: JoinSandboxParticipantInput
+): { readonly membershipRevision: number; readonly transitionedToInUse: boolean } {
+  if (!isEntityId('sp', input.participantId)) {
+    throw new Error('SandboxParticipant JOIN requires a valid participantId.');
+  }
+  const sandboxLocator = nanoHostSandboxId(input.sandboxRuntimeId);
+  return commitInSingleFileTransaction(
+    sqlite,
+    (db) => {
+      const sandbox = db
+        .prepare(
+          `SELECT sandbox_runtime_id AS sandboxRuntimeId, runtime_target_id AS runtimeTargetId,
+                  origin_physical_epoch AS originPhysicalEpoch, lifecycle_state AS lifecycleState,
+                  drain_state AS drainState, max_active_turns AS maxActiveTurns,
+                  membership_revision AS membershipRevision,
+                  whole_retirement_pinned AS wholeRetirementPinned
+           FROM sandbox_runtime_records WHERE sandbox_runtime_id = ?`
+        )
+        .get(input.sandboxRuntimeId) as
+        | {
+            readonly sandboxRuntimeId: string;
+            readonly runtimeTargetId: string;
+            readonly originPhysicalEpoch: string;
+            readonly lifecycleState: string;
+            readonly drainState: string;
+            readonly maxActiveTurns: number;
+            readonly membershipRevision: number;
+            readonly wholeRetirementPinned: number;
+          }
+        | undefined;
+      if (
+        !sandbox ||
+        sandbox.lifecycleState !== 'open' ||
+        sandbox.drainState !== 'accepting' ||
+        sandbox.wholeRetirementPinned !== 0
+      ) {
+        throw new Error('Sandbox is not open and accepting a new participant JOIN.');
+      }
+      const existing = db
+        .prepare(
+          `SELECT state, original_launch_ref AS originalLaunchRef
+           FROM sandbox_participants
+           WHERE workspace_id = ? AND db_generation = ? AND sandbox_id = ?
+             AND sandbox_incarnation = ? AND participant_id = ?`
+        )
+        .get(
+          input.workspaceId,
+          input.dbGeneration,
+          sandboxLocator,
+          input.sandboxRuntimeId,
+          input.participantId
+        ) as { readonly state: string; readonly originalLaunchRef: string } | undefined;
+      if (existing) {
+        if (existing.state === 'claimed' && existing.originalLaunchRef === input.originalLaunchRef) {
+          return {
+            kind: 'idempotent',
+            value: { membershipRevision: sandbox.membershipRevision, transitionedToInUse: false },
+          };
+        }
+        throw new Error('SandboxParticipant JOIN conflicts with an existing participant row.');
+      }
+      const target = db
+        .prepare(
+          `SELECT ready, predecessor_fenced AS predecessorFenced, physical_epoch AS physicalEpoch
+           FROM nanohost_runtime_targets WHERE target_id = ?`
+        )
+        .get(sandbox.runtimeTargetId) as
+        | {
+            readonly ready: 0 | 1;
+            readonly predecessorFenced: 0 | 1;
+            readonly physicalEpoch: string | null;
+          }
+        | undefined;
+      if (
+        !target ||
+        target.ready !== 1 ||
+        target.predecessorFenced !== 1 ||
+        target.physicalEpoch !== sandbox.originPhysicalEpoch
+      ) {
+        throw new Error('SandboxParticipant JOIN requires an Online Host on origin_physical_epoch.');
+      }
+      const counts = db
+        .prepare(
+          `SELECT COUNT(*) AS activeCount
+           FROM sandbox_participants
+           WHERE sandbox_id = ? AND sandbox_incarnation = ? AND state IN ('claimed', 'closing')`
+        )
+        .get(sandboxLocator, input.sandboxRuntimeId) as { readonly activeCount: number };
+      if (counts.activeCount >= Math.max(1, sandbox.maxActiveTurns)) {
+        throw new Error('Sandbox participant place capacity N is exhausted.');
+      }
+      return {
+        kind: 'proceed',
+        evidence: { sandbox, transitionedToInUse: counts.activeCount === 0 },
+      };
+    },
+    ({ sandbox, transitionedToInUse }) => {
+      const versionEvidence = {
+        kind: 'revision' as const,
+        expected: sandbox.membershipRevision,
+        actual: sandbox.membershipRevision,
+      };
+      if (transitionedToInUse) {
+        verifyLifecycleGate({
+          ownerModule: 'Execution',
+          object: 'Sandbox',
+          edgeId: 'S4',
+          originalKey: sandbox.sandboxRuntimeId,
+          currentState: 'Ready',
+          nextState: 'InUse',
+          versionEvidence,
+          liveAuthority: true,
+        });
+      }
+      verifyObjectFactGate({
+        ownerModule: 'Execution',
+        object: 'SandboxParticipant',
+        originalKey: `${sandboxLocator}:${sandbox.sandboxRuntimeId}:${input.participantId}`,
+        versionEvidence: { kind: 'initial', existingRowPresent: false },
+        liveAuthority: true,
+      });
+    },
+    (db, { sandbox, transitionedToInUse }) => {
+      db.prepare(
+        `INSERT INTO sandbox_participants (
+           workspace_id, db_generation, sandbox_id, sandbox_incarnation, participant_id,
+           agent_session_id, agent_id, thread_id, turn_id, run_occurrence_id,
+           task_id, goal_id, principal_id, role, sharing_group, exposure_digest, exposure_version,
+           physical_group_id, original_launch_ref, launch_spec_digest, original_placement_ref,
+           attempt_id, volume_id, volume_generation, storage_ref, attachment_generation,
+           work_slot_ref, agent_session_runtime_binding_id, harness_instance_id, harness_sequence,
+           state, schema_version
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'claimed', 1)`
+      ).run(
+        input.workspaceId,
+        input.dbGeneration,
+        sandboxLocator,
+        input.sandboxRuntimeId,
+        input.participantId,
+        input.agentSessionId,
+        input.agentId,
+        input.threadId,
+        input.turnId,
+        input.runOccurrenceId,
+        input.taskId ?? null,
+        input.goalId ?? null,
+        input.principalId,
+        input.role,
+        input.sharingGroup,
+        input.exposureDigest,
+        input.exposureVersion,
+        input.physicalGroupId,
+        input.originalLaunchRef,
+        input.launchSpecDigest,
+        input.originalPlacementRef,
+        input.attemptId,
+        input.volumeId ?? null,
+        input.volumeGeneration ?? null,
+        input.storageRef ?? null,
+        input.attachmentGeneration ?? null,
+        input.workSlotRef ?? null,
+        input.agentSessionRuntimeBindingId,
+        input.harnessInstanceId,
+        input.harnessSequence
+      );
+      const nextRevision = sandbox.membershipRevision + 1;
+      const updated = db
+        .prepare(
+          `UPDATE sandbox_runtime_records
+           SET membership_revision = ?, idle_expires_at = NULL, updated_at = ?
+           WHERE sandbox_runtime_id = ? AND membership_revision = ? AND whole_retirement_pinned = 0`
+        )
+        .run(nextRevision, input.timestamp, sandbox.sandboxRuntimeId, sandbox.membershipRevision);
+      if (updated.changes !== 1) {
+        throw new Error('Sandbox membership revision changed concurrently during JOIN.');
+      }
+      return { membershipRevision: nextRevision, transitionedToInUse };
+    },
+    ({ sandbox }, result) => ({
+      originalKey: `participant-join:${input.originalLaunchRef}`,
+      ownerModule: 'Execution' as const,
+      objectName: 'SandboxParticipant',
+      edgeId: result.transitionedToInUse ? 'S4' : null,
+      requestId: input.originalLaunchRef,
+      committedState: 'Claimed',
+      intent: {
+        sandboxRuntimeId: sandbox.sandboxRuntimeId,
+        participantId: input.participantId,
+        turnId: input.turnId,
+        membershipRevision: result.membershipRevision,
+      },
+      committedAt: input.timestamp,
+    })
+  );
+}
+
+/**
+ * Atomic SandboxParticipant BIND onto an idle Claimed member without charging a new place N (r10).
+ * Refuses BIND if whole_retirement_pinned = 1 or Sandbox is no longer open/accepting.
+ */
+export function bindIdleParticipantInTransaction(
+  sqlite: Database.Database,
+  input: {
+    readonly workspaceId: string;
+    readonly dbGeneration: number;
+    readonly sandboxRuntimeId: string;
+    readonly participantId: string;
+    readonly turnId: string;
+    readonly runOccurrenceId: string;
+    readonly attemptId: string;
+    readonly harnessSequence: number;
+    readonly timestamp: string;
+  }
+): void {
+  const sandboxLocator = nanoHostSandboxId(input.sandboxRuntimeId);
+  commitInSingleFileTransaction(
+    sqlite,
+    (db) => {
+      const sandbox = db
+        .prepare(
+          `SELECT sandbox_runtime_id AS sandboxRuntimeId, lifecycle_state AS lifecycleState,
+                  drain_state AS drainState, whole_retirement_pinned AS wholeRetirementPinned,
+                  membership_revision AS membershipRevision
+           FROM sandbox_runtime_records WHERE sandbox_runtime_id = ?`
+        )
+        .get(input.sandboxRuntimeId) as
+        | {
+            readonly sandboxRuntimeId: string;
+            readonly lifecycleState: string;
+            readonly drainState: string;
+            readonly wholeRetirementPinned: number;
+            readonly membershipRevision: number;
+          }
+        | undefined;
+      if (
+        !sandbox ||
+        sandbox.lifecycleState !== 'open' ||
+        sandbox.drainState !== 'accepting' ||
+        sandbox.wholeRetirementPinned !== 0
+      ) {
+        throw new Error('Sandbox is not open and accepting participant BIND.');
+      }
+      const member = db
+        .prepare(
+          `SELECT state, turn_id AS turnId, run_occurrence_id AS runOccurrenceId
+           FROM sandbox_participants
+           WHERE workspace_id = ? AND db_generation = ? AND sandbox_id = ?
+             AND sandbox_incarnation = ? AND participant_id = ?`
+        )
+        .get(
+          input.workspaceId,
+          input.dbGeneration,
+          sandboxLocator,
+          input.sandboxRuntimeId,
+          input.participantId
+        ) as
+        | { readonly state: string; readonly turnId: string; readonly runOccurrenceId: string }
+        | undefined;
+      if (!member || member.state !== 'claimed') {
+        throw new Error('Participant BIND requires a Claimed participant row.');
+      }
+      if (member.turnId === input.turnId && member.runOccurrenceId === input.runOccurrenceId) {
+        return { kind: 'idempotent', value: undefined };
+      }
+      return { kind: 'proceed', evidence: { sandbox } };
+    },
+    ({ sandbox }) => {
+      verifyObjectFactGate({
+        ownerModule: 'Execution',
+        object: 'SandboxParticipant',
+        originalKey: `${sandboxLocator}:${sandbox.sandboxRuntimeId}:${input.participantId}`,
+        versionEvidence: {
+          kind: 'revision',
+          expected: sandbox.membershipRevision,
+          actual: sandbox.membershipRevision,
+        },
+        liveAuthority: true,
+      });
+    },
+    (db) => {
+      const updated = db
+        .prepare(
+          `UPDATE sandbox_participants
+           SET turn_id = ?, run_occurrence_id = ?, attempt_id = ?, harness_sequence = ?
+           WHERE workspace_id = ? AND db_generation = ? AND sandbox_id = ?
+             AND sandbox_incarnation = ? AND participant_id = ? AND state = 'claimed'`
+        )
+        .run(
+          input.turnId,
+          input.runOccurrenceId,
+          input.attemptId,
+          input.harnessSequence,
+          input.workspaceId,
+          input.dbGeneration,
+          sandboxLocator,
+          input.sandboxRuntimeId,
+          input.participantId
+        );
+      if (updated.changes !== 1) {
+        throw new Error('Participant BIND failed because participant row changed concurrently.');
+      }
+    },
+    ({ sandbox }) => ({
+      originalKey: `participant-bind:${input.participantId}:${input.runOccurrenceId}`,
+      ownerModule: 'Execution' as const,
+      objectName: 'SandboxParticipant',
+      requestId: input.runOccurrenceId,
+      committedState: 'Claimed',
+      intent: {
+        sandboxRuntimeId: sandbox.sandboxRuntimeId,
+        participantId: input.participantId,
+        turnId: input.turnId,
+        runOccurrenceId: input.runOccurrenceId,
+      },
+      committedAt: input.timestamp,
+    })
+  );
+}
+
+/**
+ * Atomic SandboxParticipant J1 (Claimed -> Closing) and J2 (Closing -> Disposed) with S5 (InUse -> Ready).
+ * Enforces: S5 occurs ONLY when claimed + closing == 0 AND whole_retirement_pinned == 0 (r10, S5/S7).
+ */
+export function closeSandboxParticipantInTransaction(
+  sqlite: Database.Database,
+  input: {
+    readonly workspaceId: string;
+    readonly dbGeneration: number;
+    readonly sandboxRuntimeId: string;
+    readonly participantId: string;
+    readonly phase: 'begin' | 'dispose';
+    readonly idleExpiresAt?: string;
+    readonly timestamp: string;
+  }
+): { readonly membershipRevision: number; readonly returnedToReady: boolean } {
+  const sandboxLocator = nanoHostSandboxId(input.sandboxRuntimeId);
+  return commitInSingleFileTransaction(
+    sqlite,
+    (db) => {
+      const sandbox = db
+        .prepare(
+          `SELECT sandbox_runtime_id AS sandboxRuntimeId, lifecycle_state AS lifecycleState,
+                  membership_revision AS membershipRevision,
+                  whole_retirement_pinned AS wholeRetirementPinned
+           FROM sandbox_runtime_records WHERE sandbox_runtime_id = ?`
+        )
+        .get(input.sandboxRuntimeId) as
+        | {
+            readonly sandboxRuntimeId: string;
+            readonly lifecycleState: string;
+            readonly membershipRevision: number;
+            readonly wholeRetirementPinned: number;
+          }
+        | undefined;
+      if (!sandbox) {
+        throw new Error('SandboxParticipant close requires an existing Sandbox row.');
+      }
+      const member = db
+        .prepare(
+          `SELECT state FROM sandbox_participants
+           WHERE workspace_id = ? AND db_generation = ? AND sandbox_id = ?
+             AND sandbox_incarnation = ? AND participant_id = ?`
+        )
+        .get(
+          input.workspaceId,
+          input.dbGeneration,
+          sandboxLocator,
+          input.sandboxRuntimeId,
+          input.participantId
+        ) as { readonly state: string } | undefined;
+      if (!member) {
+        throw new Error('SandboxParticipant row was not found.');
+      }
+      if (input.phase === 'begin') {
+        if (member.state === 'closing' || member.state === 'disposed') {
+          return {
+            kind: 'idempotent',
+            value: { membershipRevision: sandbox.membershipRevision, returnedToReady: false },
+          };
+        }
+        return {
+          kind: 'proceed',
+          evidence: { sandbox, edgeId: 'J1' as 'J1' | 'J2', willReturnToReady: false },
+        };
+      }
+      if (member.state === 'disposed') {
+        return {
+          kind: 'idempotent',
+          value: { membershipRevision: sandbox.membershipRevision, returnedToReady: false },
+        };
+      }
+      if (member.state !== 'closing') {
+        throw new Error('SandboxParticipant J2 requires Closing state.');
+      }
+      const remaining = db
+        .prepare(
+          `SELECT COUNT(*) AS count
+           FROM sandbox_participants
+           WHERE sandbox_id = ? AND sandbox_incarnation = ?
+             AND state IN ('claimed', 'closing') AND participant_id <> ?`
+        )
+        .get(sandboxLocator, input.sandboxRuntimeId, input.participantId) as {
+        readonly count: number;
+      };
+      const willReturnToReady =
+        remaining.count === 0 &&
+        sandbox.wholeRetirementPinned === 0 &&
+        sandbox.lifecycleState === 'open';
+      return { kind: 'proceed', evidence: { sandbox, edgeId: 'J2' as const, willReturnToReady } };
+    },
+    ({ sandbox, edgeId, willReturnToReady }) => {
+      const versionEvidence = {
+        kind: 'revision' as const,
+        expected: sandbox.membershipRevision,
+        actual: sandbox.membershipRevision,
+      };
+      verifyLifecycleGate({
+        ownerModule: 'Execution',
+        object: 'SandboxParticipant',
+        edgeId,
+        originalKey: `${sandboxLocator}:${sandbox.sandboxRuntimeId}:${input.participantId}`,
+        currentState: edgeId === 'J1' ? 'Claimed' : 'Closing',
+        nextState: edgeId === 'J1' ? 'Closing' : 'Disposed',
+        versionEvidence,
+        liveAuthority: true,
+      });
+      if (willReturnToReady) {
+        verifyLifecycleGate({
+          ownerModule: 'Execution',
+          object: 'Sandbox',
+          edgeId: 'S5',
+          originalKey: sandbox.sandboxRuntimeId,
+          currentState: 'InUse',
+          nextState: 'Ready',
+          versionEvidence,
+          liveAuthority: true,
+        });
+      }
+    },
+    (db, { sandbox, edgeId, willReturnToReady }) => {
+      const fromState = edgeId === 'J1' ? 'claimed' : 'closing';
+      const toState = edgeId === 'J1' ? 'closing' : 'disposed';
+      const changed = db
+        .prepare(
+          `UPDATE sandbox_participants
+           SET state = ?
+           WHERE workspace_id = ? AND db_generation = ? AND sandbox_id = ?
+             AND sandbox_incarnation = ? AND participant_id = ? AND state = ?`
+        )
+        .run(
+          toState,
+          input.workspaceId,
+          input.dbGeneration,
+          sandboxLocator,
+          input.sandboxRuntimeId,
+          input.participantId,
+          fromState
+        );
+      if (changed.changes !== 1) {
+        throw new Error('SandboxParticipant row changed concurrently during close.');
+      }
+      const nextRevision = sandbox.membershipRevision + 1;
+      const idleExpiresAt = willReturnToReady
+        ? (input.idleExpiresAt ?? addIsoOffset(input.timestamp, DEFAULT_IDLE_TTL_MS))
+        : null;
+      db.prepare(
+        `UPDATE sandbox_runtime_records
+         SET membership_revision = ?,
+             idle_expires_at = COALESCE(?, idle_expires_at),
+             updated_at = ?
+         WHERE sandbox_runtime_id = ? AND membership_revision = ?`
+      ).run(
+        nextRevision,
+        idleExpiresAt,
+        input.timestamp,
+        sandbox.sandboxRuntimeId,
+        sandbox.membershipRevision
+      );
+      return { membershipRevision: nextRevision, returnedToReady: willReturnToReady };
+    },
+    ({ sandbox, edgeId }, result) => ({
+      originalKey: `participant-close:${input.participantId}:${edgeId}`,
+      ownerModule: 'Execution' as const,
+      objectName: 'SandboxParticipant',
+      edgeId: result.returnedToReady ? 'S5' : edgeId,
+      committedState: edgeId === 'J1' ? 'Closing' : 'Disposed',
+      intent: {
+        sandboxRuntimeId: sandbox.sandboxRuntimeId,
+        participantId: input.participantId,
+        membershipRevision: result.membershipRevision,
+        returnedToReady: result.returnedToReady,
+      },
+      committedAt: input.timestamp,
+    })
+  );
+}
