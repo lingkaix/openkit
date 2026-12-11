@@ -97,12 +97,12 @@ import { ensureLocalUser } from '../test-support/local-user.js';
 import { workspaceMembershipDecisionFixture } from '../test-support/resource-policy.js';
 import { TEST_CREATE_RECEIPT_STORE_ID } from '../test-support/stock-nanohost-peer.js';
 import { createTestStore, openTestNativeWorkspace } from '../test-support/store.js';
+import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import { captureWorkspaceSourceFixture } from '../test-support/workspace-source.js';
 import {
   createWorkspaceDeletionRequest,
   listWorkspaceDeletionRequests,
 } from '../workspace-deletion-request.js';
-import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import {
   acceptWorkspaceInvitation,
   createWorkspaceInvitation,
@@ -4188,7 +4188,13 @@ describe('C-a independent sealed generations', () => {
       expect(acknowledged).toBe(false);
       expect(cutReached).toBe(false);
       forwardAck!();
-      const completed = await publication;
+      expect((await publication).status).toBe('completed');
+      const source = nativeProductScope(f.dataRoot, turn.owner);
+      const completed = readNativeTurnHistory(source, turn.id);
+      expect(completed).toMatchObject({
+        metadata: { lifecycleState: 'Completed' },
+        turn: { status: 'completed' },
+      });
       await Promise.race([
         cutEntered,
         capturing.then(() => {
@@ -4219,7 +4225,7 @@ describe('C-a independent sealed generations', () => {
         const scope = nativeProductScope(root, turn.owner, join(root, 'workspaces', workspaceId));
         mkdirSync(dirname(scope.path), { recursive: true });
         writeFileSync(scope.path, await bytes(bundle, 'db/workspace.sqlite'));
-        expect(readNativeTurnHistory(scope, turn.id)?.turn).toEqual(completed);
+        expect(readNativeTurnHistory(scope, turn.id)).toEqual(completed);
         const reader = openControlStoreProductReadHandle(scope.path, turn.owner);
         try {
           for (const [index, entry] of terminal!.entries.entries()) {
@@ -4805,11 +4811,17 @@ describe('C-a independent sealed generations', () => {
       requestId: null,
       data: { type: 'item-completed', itemId: nativeItem.id, item: nativeItem },
     });
-    const completedNative = await f.store.completeTurn(nativeTurn.id, {
+    const completed = await f.store.completeTurn(nativeTurn.id, {
       status: 'completed',
       completedAt: new Date().toISOString(),
     });
+    expect(completed.status).toBe('completed');
     const sourceScope = nativeProductScope(f.dataRoot, nativeTurn.owner);
+    const completedNative = readNativeTurnHistory(sourceScope, nativeTurn.id);
+    expect(completedNative).toMatchObject({
+      metadata: { lifecycleState: 'Completed' },
+      turn: { status: 'completed' },
+    });
     const sourceReader = openControlStoreProductReadHandle(sourceScope.path, nativeTurn.owner);
     let expectedNative: {
       kind: 'item' | 'event';
@@ -5080,7 +5092,7 @@ describe('C-a independent sealed generations', () => {
           nativeTurn.owner,
           join(replayRoot, 'workspaces', workspaceId)
         );
-        expect(readNativeTurnHistory(replayScope, nativeTurn.id)?.turn).toEqual(completedNative);
+        expect(readNativeTurnHistory(replayScope, nativeTurn.id)).toEqual(completedNative);
         const replayReader = openControlStoreProductReadHandle(replayScope.path, nativeTurn.owner);
         try {
           for (const expected of expectedNative) {
