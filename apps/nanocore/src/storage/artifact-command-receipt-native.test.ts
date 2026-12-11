@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { Readable } from 'node:stream';
 import type { Worker as NativeWorker } from 'node:worker_threads';
 import { ARTIFACT_OPERATION_DEFINITIONS } from '@openkit/app-api-schemas';
@@ -22,6 +22,7 @@ import { shutdownControlStoreWorkerClient } from './control-store-worker-client.
 import { openCoreDb, openWorkspaceDb } from './db.js';
 import { applyMigrations, applyScopedMigrations } from './migrate.js';
 import { recoverArtifactVersions } from './workspace-file-records.js';
+import { verifyAndMigrateExistingScopedDatabases } from './workspace-storage-migration.js';
 
 // Draft: genuine SQLite and control Worker execution; no product/receipt result doubles.
 const faults = vi.hoisted(() => ({
@@ -379,10 +380,14 @@ async function fixture(kind: Kind, identity = `artifact-proof-${randomUUID()}`) 
     await recoverArtifactVersions(dataRoot);
     store = new FsStore({ dataRoot });
   };
-  const cold = async () => {
-    await recoverArtifactVersions(dataRoot);
+  const cold = async (admitArtifacts = false) => {
     await shutdownControlStoreWorkerClient();
     db.sqlite.close();
+    if (admitArtifacts)
+      await verifyAndMigrateExistingScopedDatabases(dataRoot, () =>
+        FsStore.validateFileAuthority(dataRoot)
+      );
+    else await recoverArtifactVersions(dataRoot);
     db = openWorkspaceDb(dataRoot, workspace.id);
     store = new FsStore({ dataRoot });
     // The initial fixture already installed native environment/authority. Do not redo setup under query_only.
@@ -419,58 +424,135 @@ async function fixture(kind: Kind, identity = `artifact-proof-${randomUUID()}`) 
   };
 }
 
-it.each(kinds)(
-  'preserves the original %s known receipt INSERT constraint prefix after reopen',
-  async (kind) => {
-    const f = await fixture(kind);
-    const before = f.retained();
-    f.db.sqlite.exec(
-      `CREATE TRIGGER reject_artifact_receipt BEFORE INSERT ON idempotency_requests WHEN NEW.request_id='${f.requestId}' BEGIN SELECT RAISE(ABORT,'Artifact receipt constraint'); END`
-    );
-    expect((await f.call()).status).toBeGreaterThanOrEqual(400);
-    expect(Atomics.load(new Int32Array(faults.gate), 3)).toBe(1);
-    expect(f.receipt()).toEqual([]);
-    if (kind === 'import') expect(f.retained()).toEqual(before);
-    else {
-      expect(f.retained().original).toEqual(f.original);
-      if (kind === 'introduce') expect(f.retained().turns).toHaveLength(1);
-      else expect(f.store().getArtifact(f.workspace.id, f.artifactId).version).toBe(2);
-    }
-    f.db.sqlite.exec('DROP TRIGGER reject_artifact_receipt');
-    const completed = f.retained();
-    await f.cold();
-    expect(f.retained()).toEqual(completed);
-    if (kind === 'import') expect((await f.call()).status).toBe(201);
-    else {
-      expect((await f.call()).status).toBe(409);
-      expect(f.retained()).toEqual(completed);
-    }
-  }
-);
+type ArtifactFixture = Awaited<ReturnType<typeof fixture>>;
 
-it.each(kinds)(
-  'preserves the original %s non-constraint missing receipt without recapture after reopen',
-  async (kind) => {
-    const f = await fixture(kind);
-    f.db.sqlite.exec(
-      `CREATE TRIGGER interrupt_artifact_receipt BEFORE INSERT ON idempotency_requests WHEN NEW.request_id='${f.requestId}' BEGIN SELECT json('not-json'); END`
-    );
-    expect((await f.call()).status).toBeGreaterThanOrEqual(400);
-    expect(Atomics.load(new Int32Array(faults.gate), 3)).toBe(2);
-    expect(f.receipt()).toEqual([]);
+function isVersionWrite(kind: Kind): kind is 'version-commit' | 'version-file-commit' {
+  return kind === 'version-commit' || kind === 'version-file-commit';
+}
+
+function assertVersionRolledBack(
+  f: ArtifactFixture,
+  before: ReturnType<ArtifactFixture['retained']>
+) {
+  expect(f.retained()).toEqual(before);
+  const unpublished = artifactFilePayloadPath(
+    join(f.dataRoot, 'workspaces', f.workspace.id),
+    f.artifactId,
+    2
+  );
+  expect(existsSync(dirname(unpublished))).toBe(false);
+}
+
+async function assertFreshVersionRetry(
+  f: ArtifactFixture,
+  kind: 'version-commit' | 'version-file-commit'
+) {
+  const accepted = await f.call();
+  expect(accepted.status, await accepted.clone().text()).toBe(201);
+  const result = await accepted.json();
+  const once = f.retained();
+  expect(once.original).toEqual(f.original);
+  expect(once.artifacts).toMatchObject([{ id: f.artifactId, version: 2 }]);
+  expect(once.turns).toMatchObject([{ status: 'completed' }]);
+  expect(
+    f
+      .store()
+      .listThreadItems(f.workspace.id, f.thread.id)
+      .filter((item) => item.type === 'artifact-reference')
+  ).toMatchObject([{ turnId: once.turns[0]!.id, artifactId: f.artifactId, artifactVersion: 2 }]);
+  expect(once.payloads).toEqual([
+    { artifactId: f.artifactId, version: 1, bytes: f.original },
+    {
+      artifactId: f.artifactId,
+      version: 2,
+      bytes: kind === 'version-commit' ? Buffer.from('Exact next inline body.') : f.next,
+    },
+  ]);
+  expect(once.receipt).toMatchObject([
+    { command_name: f.command, request_id: f.requestId, response_id: f.artifactId },
+  ]);
+  const replay = await f.call();
+  expect(replay.status).toBe(201);
+  expect(await replay.json()).toEqual(result);
+  expect(f.retained()).toEqual(once);
+}
+
+it.each(
+  kinds.map(
+    (kind) =>
+      [
+        isVersionWrite(kind)
+          ? `rolls back ${kind} on the known receipt INSERT constraint before a fresh cold retry`
+          : `preserves the original ${kind} known receipt INSERT constraint prefix after reopen`,
+        kind,
+      ] as const
+  )
+)('%s', async (_title, kind) => {
+  const f = await fixture(kind);
+  const before = f.retained();
+  f.db.sqlite.exec(
+    `CREATE TRIGGER reject_artifact_receipt BEFORE INSERT ON idempotency_requests WHEN NEW.request_id='${f.requestId}' BEGIN SELECT RAISE(ABORT,'Artifact receipt constraint'); END`
+  );
+  expect((await f.call()).status).toBeGreaterThanOrEqual(400);
+  expect(Atomics.load(new Int32Array(faults.gate), 3)).toBe(1);
+  expect(f.receipt()).toEqual([]);
+  if (isVersionWrite(kind)) assertVersionRolledBack(f, before);
+  else if (kind === 'import') expect(f.retained()).toEqual(before);
+  else {
     expect(f.retained().original).toEqual(f.original);
-    expect(f.retained().artifacts).toHaveLength(kind === 'import' ? 2 : 1);
-    if (kind === 'introduce') expect(f.retained().turns).toHaveLength(1);
-    else if (kind !== 'import')
-      expect(f.store().getArtifact(f.workspace.id, f.artifactId).version).toBe(2);
-    f.db.sqlite.exec('DROP TRIGGER interrupt_artifact_receipt');
-    const completed = f.retained();
-    await f.cold();
-    expect(f.retained()).toEqual(completed);
+    expect(f.retained().turns).toHaveLength(1);
+  }
+  f.db.sqlite.exec('DROP TRIGGER reject_artifact_receipt');
+  const completed = f.retained();
+  await f.cold(isVersionWrite(kind));
+  expect(f.retained()).toEqual(completed);
+  if (isVersionWrite(kind)) {
+    assertVersionRolledBack(f, before);
+    await assertFreshVersionRetry(f, kind);
+  } else if (kind === 'import') expect((await f.call()).status).toBe(201);
+  else {
     expect((await f.call()).status).toBe(409);
     expect(f.retained()).toEqual(completed);
   }
-);
+});
+
+it.each(
+  kinds.map(
+    (kind) =>
+      [
+        isVersionWrite(kind)
+          ? `rolls back ${kind} on the non-constraint receipt INSERT error before a fresh cold retry`
+          : `preserves the original ${kind} non-constraint missing receipt without recapture after reopen`,
+        kind,
+      ] as const
+  )
+)('%s', async (_title, kind) => {
+  const f = await fixture(kind);
+  const before = isVersionWrite(kind) ? f.retained() : undefined;
+  f.db.sqlite.exec(
+    `CREATE TRIGGER interrupt_artifact_receipt BEFORE INSERT ON idempotency_requests WHEN NEW.request_id='${f.requestId}' BEGIN SELECT json('not-json'); END`
+  );
+  expect((await f.call()).status).toBeGreaterThanOrEqual(400);
+  expect(Atomics.load(new Int32Array(faults.gate), 3)).toBe(2);
+  expect(f.receipt()).toEqual([]);
+  if (isVersionWrite(kind)) assertVersionRolledBack(f, before!);
+  else {
+    expect(f.retained().original).toEqual(f.original);
+    expect(f.retained().artifacts).toHaveLength(kind === 'import' ? 2 : 1);
+    if (kind === 'introduce') expect(f.retained().turns).toHaveLength(1);
+  }
+  f.db.sqlite.exec('DROP TRIGGER interrupt_artifact_receipt');
+  const completed = f.retained();
+  await f.cold(isVersionWrite(kind));
+  expect(f.retained()).toEqual(completed);
+  if (isVersionWrite(kind)) {
+    assertVersionRolledBack(f, before!);
+    await assertFreshVersionRetry(f, kind);
+  } else {
+    expect((await f.call()).status).toBe(409);
+    expect(f.retained()).toEqual(completed);
+  }
+});
 
 it.each(kinds)(
   'preserves the original %s escaped request identity and tuple across cold replay',

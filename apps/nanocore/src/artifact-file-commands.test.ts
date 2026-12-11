@@ -3,6 +3,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import {
   cpSync,
+  existsSync,
   mkdirSync,
   mkdtempSync,
   readdirSync,
@@ -11,7 +12,7 @@ import {
   rmSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { basename, join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import { Readable } from 'node:stream';
 import { type ActorRef, allocateEntityId } from '@openkit/protocol';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -603,24 +604,67 @@ describe('artifact file command contract', () => {
     expect(state.store.listThreadTurns(state.workspace.id, state.thread.id)).toEqual([]);
   });
 
-  it('retains both version originals after receipt failure and refuses recapture', async () => {
+  it('rolls back a refused version receipt and revalidates file bytes before a fresh acceptance', async () => {
     const state = await contractFixture();
-    const imported = await state.submitImport();
+    const { artifactId } = await state.submitImport();
     const commitRequestId = randomUUID();
+    const receiptsBefore = state.store.listCommandRequests(state.workspace.id);
+    const versionsBefore = state.store.listArtifactVersions(state.workspace.id, artifactId);
+    const assertNoAcceptance = () => {
+      expect(state.store.getArtifact(state.workspace.id, artifactId).version).toBe(1);
+      expect(state.store.listArtifactVersions(state.workspace.id, artifactId)).toEqual(
+        versionsBefore
+      );
+      expect(state.store.listCommandRequests(state.workspace.id)).toEqual(receiptsBefore);
+      expect(state.store.listThreadTurns(state.workspace.id, state.thread.id)).toEqual([]);
+      expect(state.store.listThreadItems(state.workspace.id, state.thread.id)).toEqual([]);
+      const v2 = artifactFilePayloadPath(
+        join(state.dataRoot, 'workspaces', state.workspace.id),
+        artifactId,
+        2
+      );
+      expect(existsSync(dirname(v2))).toBe(false);
+      expect(state.readVersion(artifactId, 1)).toEqual(state.original);
+    };
     state.db.sqlite.exec(`CREATE TRIGGER interrupt_version_receipt BEFORE INSERT ON idempotency_requests
       WHEN NEW.command_name='artifact.version-file-commit' AND NEW.request_id='${commitRequestId}'
       BEGIN SELECT json('not-json'); END`);
-    await expect(state.submitVersion(imported.artifactId, 1, commitRequestId)).rejects.toSatisfy(
+    await expect(state.submitVersion(artifactId, 1, commitRequestId)).rejects.toSatisfy(
       receiptSqlFailed
     );
+    assertNoAcceptance();
     state.db.sqlite.exec('DROP TRIGGER interrupt_version_receipt');
-    expect(state.readVersion(imported.artifactId, 1)).toEqual(state.original);
-    expect(state.readVersion(imported.artifactId, 2)).toEqual(state.next);
-    const retry = observableSource(Buffer.from('changed retry bytes'));
+
+    const changedBytes = Buffer.from(state.next);
+    changedBytes[0] = changedBytes[0]! ^ 1; // Same length, wrong digest.
+    const changed = observableSource(changedBytes);
     await expect(
-      state.submitVersion(imported.artifactId, 1, commitRequestId, retry.source)
-    ).rejects.toMatchObject({ code: 'recovery_required' });
-    expect(retry.consumed()).toBe(false);
-    expect(state.store.getArtifact(state.workspace.id, imported.artifactId).version).toBe(2);
+      state.submitVersion(artifactId, 1, commitRequestId, changed.source)
+    ).rejects.toMatchObject({ code: 'source_digest_mismatch' });
+    expect(changed.consumed()).toBe(true);
+    assertNoAcceptance();
+
+    const original = observableSource(state.next);
+    const accepted = await state.submitVersion(artifactId, 1, commitRequestId, original.source);
+    expect(original.consumed()).toBe(true);
+    expect(state.readVersion(artifactId, 1)).toEqual(state.original);
+    expect(state.readVersion(artifactId, 2)).toEqual(state.next);
+    expect(state.store.getArtifact(state.workspace.id, artifactId).version).toBe(2);
+    const turns = state.store.listThreadTurns(state.workspace.id, state.thread.id);
+    const items = state.store.listThreadItems(state.workspace.id, state.thread.id);
+    const receipts = state.store.listCommandRequests(state.workspace.id);
+    expect(turns).toMatchObject([{ status: 'completed' }]);
+    expect(items).toMatchObject([{ type: 'artifact-reference', artifactId, artifactVersion: 2 }]);
+    expect(receipts.filter(({ requestId }) => requestId === commitRequestId)).toMatchObject([
+      { command: 'artifact.version-file-commit', response: { kind: 'artifact', id: artifactId } },
+    ]);
+    const replay = observableSource(state.next);
+    expect(await state.submitVersion(artifactId, 1, commitRequestId, replay.source)).toEqual(
+      accepted
+    );
+    expect(replay.consumed()).toBe(false);
+    expect(state.store.listThreadTurns(state.workspace.id, state.thread.id)).toEqual(turns);
+    expect(state.store.listThreadItems(state.workspace.id, state.thread.id)).toEqual(items);
+    expect(state.store.listCommandRequests(state.workspace.id)).toEqual(receipts);
   });
 });
