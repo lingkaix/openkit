@@ -34,6 +34,7 @@ export type TaskWorkerStarter = (input: {
   store: FsStore;
   /** Original Task command facts committed with the admitted Turn. */
   commandReceipt?: IdempotentCommandReceipt;
+  goalTaskScope?: true;
   triggerActor: { kind: 'user'; id: string };
   /** Native Task handoff cause supplied independently of the responsible actor. */
   triggerSource?: Awaited<ReturnType<FsStore['createTurn']>>['triggerSource'];
@@ -279,6 +280,7 @@ export function createCoordinatorTaskTool(options: {
                 const ended = await options.startWorker({
                   store: options.store,
                   commandReceipt,
+                  goalTaskScope: true,
                   triggerSource: { kind: 'handoff', summary: 'Task Worker handoff.' },
                   triggerActor: { kind: 'user', id: actor.userId },
                   requestActor: actor,

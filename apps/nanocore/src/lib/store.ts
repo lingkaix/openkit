@@ -4,7 +4,7 @@ import {
   RequestIdSchema,
   verifyObjectFactGate,
 } from '@openkit/protocol';
-import { sha256Hex } from '@openkit/protocol/digest';
+import { sha256CanonicalJson, sha256Hex } from '@openkit/protocol/digest';
 import { PendingRequestCommandError } from '../runtime/pending-request-error.js';
 import {
   contextInfluenceWasCleared,
@@ -33,6 +33,11 @@ import {
   threadSegmentHistory,
   threadSegmentUsage,
 } from '../storage/thread-segmentation.js';
+import { readDurableOriginalCommitByKey } from '../storage/lifecycle-commit-p03.js';
+import {
+  type WorkspaceAgentBootstrap,
+  WorkspaceAgentBootstrapSchema,
+} from '../storage/workspace-agent-bootstrap-codec.js';
 import { resolvePersonalWorkspaceIdInDb } from '../storage/workspace-owner-records.js';
 import { assertItemDeltaSequence, ItemDeltaProtocolError } from './item-delta-validation.js';
 import { StoreRecordNotFoundError } from './store-errors.js';
@@ -73,7 +78,7 @@ export { commandRequestExpiresAt, commandRequestKey } from '../storage/command-r
 
 import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, rmSync } from 'node:fs';
-import { realpath } from 'node:fs/promises';
+import { lstat, realpath } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
 import { setImmediate as yieldToMain } from 'node:timers/promises';
 import {
@@ -867,6 +872,8 @@ interface CreateTurnOptions {
   commandReceipt?: IdempotentCommandReceipt;
   /** Explicit scope selected by the admitting command, never by session health or Thread source. */
   agentAdmission?: ControlProductMutation['agentAdmission'];
+  /** Exact coordinator Task citation; native History verifies its retained link. */
+  goalTaskScope?: true;
   /** Exact entry-owned response metadata, including a selected Worker's original conversation receipt. */
   commandReceiptResponse?: CommandRequestRecord['response'];
   /** Native internal-role admission facts retained on the existing Turn. */
@@ -1745,7 +1752,8 @@ export class FsStore {
     initialNotebookSchemaText?: string,
     initialNotebookSources?: Readonly<Record<string, string>>,
     fileWriteAdmission?: FileStorageAdmission,
-    finalizeNativeWorkspace?: (stage: ImportWorkspaceStage) => void
+    finalizeNativeWorkspace?: (stage: ImportWorkspaceStage) => void,
+    agentScopes?: readonly WorkspaceAgentBootstrap['scopes'][number][]
   ): Promise<void> {
     const dataRoot = this.dataRoot;
     if (!dataRoot) {
@@ -1896,108 +1904,176 @@ export class FsStore {
           verifyTurnFileInputs(stagingRoot, turn);
         }
       }
-      const productDb = openWorkspaceDbAtRoot({
-        dataRoot,
-        workspaceId,
-        workspaceRoot: stagingRoot,
-      });
-      try {
-        if (existsSync(finalRoot)) throw new Error('Workspace bootstrap is not private.');
-        assertCanonicalDirectory(stagingParent);
-        assertCanonicalDirectory(stagingRoot);
-        productDb.sqlite.transaction(() => {
-          for (const table of [
-            'control_workspaces',
-            'control_threads',
-            'control_agent_sessions',
-            'control_turns',
-            'control_product_entries',
-          ]) {
-            if (productDb.sqlite.prepare(`SELECT 1 FROM ${table} LIMIT 1`).get())
-              throw new Error('Workspace bootstrap requires an empty native product scope.');
-          }
-          parseCanonicalWorkspaceHistory({ ...records, turnEvents: records.streamEvents });
-          const workspaceRecord = writeRetainedV1(projectWorkspaceSystemRecord(records.workspace));
-          decodeControlProduct('workspace', workspaceRecord, scope.owner);
-          productDb.sqlite
-            .prepare(
-              'INSERT INTO control_workspaces (id,schema_version,revision,record_json) VALUES (?,1,1,?)'
-            )
-            .run(workspaceId, JSON.stringify(workspaceRecord));
-          for (const thread of records.threads) {
-            const record = writeRetainedV1({
-              ...thread,
-              requiredFeatures: [...THREAD_REQUIRED_FEATURES],
-            });
-            decodeControlProduct('thread', record, scope.owner);
-            productDb.sqlite
-              .prepare(
-                'INSERT INTO control_threads (id,schema_version,revision,workspace_id,status,record_json) VALUES (?,1,1,?,?,?)'
-              )
-              .run(thread.id, workspaceId, thread.status, JSON.stringify(record));
-          }
-          for (const session of records.agentSessions) {
-            const record = writeRetainedV1(session);
-            decodeControlProduct('agent-session', record, scope.owner);
-            verifyObjectFactGate({
-              ownerModule: 'History',
-              object: 'Agent',
-              originalKey: session.id,
-              versionEvidence: { kind: 'initial', existingRowPresent: false },
-              liveAuthority: true,
-            });
-            productDb.sqlite
-              .prepare(
-                'INSERT INTO control_agent_sessions (id,schema_version,revision,workspace_id,thread_id,status,record_json) VALUES (?,1,1,?,?,?,?)'
-              )
-              .run(
-                session.id,
-                workspaceId,
-                session.threadId,
-                session.status,
-                JSON.stringify(record)
-              );
-          }
-          for (const turn of records.turns) {
-            const coverage = records.turnCaptureCoverage?.get(turn.id);
-            const record = writeRetainedV1({
+      if (agentScopes?.length) {
+        const file = await lstat(scope.path);
+        if (!file.isFile() || file.nlink !== 1)
+          throw new Error('Invalid Workspace bootstrap file.');
+        const input = WorkspaceAgentBootstrapSchema.parse({
+          workspaceId,
+          generation: 1,
+          root: stagingRoot,
+          fileIdentity: `${file.dev}:${file.ino}`,
+          importRequestKey: JSON.stringify([
+            'workspace.import',
+            workspaceId,
+            notebookInitialization.requestId,
+          ]),
+          timestamp: records.workspace.createdAt,
+          workspace: writeRetainedV1(projectWorkspaceSystemRecord(records.workspace)),
+          threads: records.threads.map((thread) =>
+            writeRetainedV1({ ...thread, requiredFeatures: [...THREAD_REQUIRED_FEATURES] })
+          ),
+          sessions: records.agentSessions.map((session) => writeRetainedV1(session)),
+          turns: records.turns.map((turn) => {
+            const captureCoverage = records.turnCaptureCoverage?.get(turn.id);
+            return writeRetainedV1({
               ...turn,
               items: [],
-              ...(coverage ? { captureCoverage: coverage } : {}),
+              ...(captureCoverage ? { captureCoverage } : {}),
             });
-            decodeControlProduct('turn', record, scope.owner);
+          }),
+          scopes: agentScopes,
+          entries,
+        });
+        const client = getControlStoreWorkerClient();
+        const database = `workspace:${scope.path}`;
+        try {
+          await client.open({
+            database,
+            path: scope.path,
+            dataRoot,
+            create: false,
+            initialize: 'workspace',
+            productOwner: scope.owner,
+            workspaceAgentBootstrap: input,
+          });
+        } catch (error) {
+          if (!(error instanceof ControlStoreWorkerError && error.commit === 'unknown'))
+            throw error;
+        } finally {
+          await client.close(database);
+        }
+        const read = openControlStoreProductReadHandle(scope.path, scope.owner);
+        try {
+          const receipt = readDurableOriginalCommitByKey(
+            read.sqlite,
+            `bootstrap:${input.importRequestKey}`
+          );
+          const intent = { workspaceId, generation: 1, digest: sha256CanonicalJson(input) };
+          if (
+            receipt?.committedState !== 'Stopped' ||
+            receipt.intentJson !== JSON.stringify(intent)
+          )
+            throw new Error('Workspace bootstrap original receipt is unavailable.');
+        } finally {
+          read.close();
+        }
+      } else {
+        const productDb = openWorkspaceDbAtRoot({
+          dataRoot,
+          workspaceId,
+          workspaceRoot: stagingRoot,
+        });
+        try {
+          if (existsSync(finalRoot)) throw new Error('Workspace bootstrap is not private.');
+          assertCanonicalDirectory(stagingParent);
+          assertCanonicalDirectory(stagingRoot);
+          productDb.sqlite.transaction(() => {
+            for (const table of [
+              'control_workspaces',
+              'control_threads',
+              'control_agent_sessions',
+              'control_turns',
+              'control_product_entries',
+            ]) {
+              if (productDb.sqlite.prepare(`SELECT 1 FROM ${table} LIMIT 1`).get())
+                throw new Error('Workspace bootstrap requires an empty native product scope.');
+            }
+            parseCanonicalWorkspaceHistory({ ...records, turnEvents: records.streamEvents });
+            const workspaceRecord = writeRetainedV1(
+              projectWorkspaceSystemRecord(records.workspace)
+            );
+            decodeControlProduct('workspace', workspaceRecord, scope.owner);
             productDb.sqlite
               .prepare(
-                'INSERT INTO control_turns (id,schema_version,revision,thread_id,agent_session_id,status,record_json) VALUES (?,1,1,?,?,?,?)'
+                'INSERT INTO control_workspaces (id,schema_version,revision,record_json) VALUES (?,1,1,?)'
               )
-              .run(
-                turn.id,
-                turn.threadId,
-                turn.agentSessionId ?? null,
-                turn.status,
-                JSON.stringify(record)
-              );
-          }
-          for (const entry of entries) {
-            const input = entry.input;
-            productDb.sqlite
-              .prepare(
-                'INSERT INTO control_product_entries (kind,turn_id,sequence,id,revision,schema_version,content_json,identity_json,read_metadata_json) VALUES (?,?,?,?,?,1,?,?,?)'
-              )
-              .run(
-                input.kind,
-                input.turnId,
-                input.sequence,
-                entry.id,
-                input.expectedRevision + 1,
-                JSON.stringify(input.content),
-                entry.identity,
-                entry.readMetadata
-              );
-          }
-        })();
-      } finally {
-        productDb.sqlite.close();
+              .run(workspaceId, JSON.stringify(workspaceRecord));
+            for (const thread of records.threads) {
+              const record = writeRetainedV1({
+                ...thread,
+                requiredFeatures: [...THREAD_REQUIRED_FEATURES],
+              });
+              decodeControlProduct('thread', record, scope.owner);
+              productDb.sqlite
+                .prepare(
+                  'INSERT INTO control_threads (id,schema_version,revision,workspace_id,status,record_json) VALUES (?,1,1,?,?,?)'
+                )
+                .run(thread.id, workspaceId, thread.status, JSON.stringify(record));
+            }
+            for (const session of records.agentSessions) {
+              const record = writeRetainedV1(session);
+              decodeControlProduct('agent-session', record, scope.owner);
+              verifyObjectFactGate({
+                ownerModule: 'History',
+                object: 'Agent',
+                originalKey: session.id,
+                versionEvidence: { kind: 'initial', existingRowPresent: false },
+                liveAuthority: true,
+              });
+              productDb.sqlite
+                .prepare(
+                  'INSERT INTO control_agent_sessions (id,schema_version,revision,workspace_id,thread_id,status,record_json) VALUES (?,1,1,?,?,?,?)'
+                )
+                .run(
+                  session.id,
+                  workspaceId,
+                  session.threadId,
+                  session.status,
+                  JSON.stringify(record)
+                );
+            }
+            for (const turn of records.turns) {
+              const coverage = records.turnCaptureCoverage?.get(turn.id);
+              const record = writeRetainedV1({
+                ...turn,
+                items: [],
+                ...(coverage ? { captureCoverage: coverage } : {}),
+              });
+              decodeControlProduct('turn', record, scope.owner);
+              productDb.sqlite
+                .prepare(
+                  'INSERT INTO control_turns (id,schema_version,revision,thread_id,agent_session_id,status,record_json) VALUES (?,1,1,?,?,?,?)'
+                )
+                .run(
+                  turn.id,
+                  turn.threadId,
+                  turn.agentSessionId ?? null,
+                  turn.status,
+                  JSON.stringify(record)
+                );
+            }
+            for (const entry of entries) {
+              const input = entry.input;
+              productDb.sqlite
+                .prepare(
+                  'INSERT INTO control_product_entries (kind,turn_id,sequence,id,revision,schema_version,content_json,identity_json,read_metadata_json) VALUES (?,?,?,?,?,1,?,?,?)'
+                )
+                .run(
+                  input.kind,
+                  input.turnId,
+                  input.sequence,
+                  entry.id,
+                  input.expectedRevision + 1,
+                  JSON.stringify(input.content),
+                  entry.identity,
+                  entry.readMetadata
+                );
+            }
+          })();
+        } finally {
+          productDb.sqlite.close();
+        }
       }
       // Inspect the actual committed private rows and immutable bytes before publication, not only producer DTOs.
       const nativeTurns = records.turns.map((turn) => readNativeTurnHistory(scope, turn.id)!);
@@ -2765,6 +2841,8 @@ export class FsStore {
     itemRevisions: readonly Item[];
     artifacts: readonly Artifact[];
     agentSessions: readonly AgentSession[];
+    /** Explicit retained chat scopes; imports never create an active Agent. */
+    agentScopes?: readonly WorkspaceAgentBootstrap['scopes'][number][];
     turnEvents: readonly (readonly [string, readonly SseEventEnvelope[]])[];
     knowledgeSources?: readonly KnowledgeSourceRecord[];
     initialNotebookSources?: Readonly<Record<string, string>>;
@@ -2885,7 +2963,8 @@ export class FsStore {
       input.initialNotebookSchemaText,
       input.initialNotebookSources,
       input.fileWriteAdmission,
-      input.finalizeNativeWorkspace
+      input.finalizeNativeWorkspace,
+      input.agentScopes
     );
 
     this.workspaces.set(workspace.id, workspace);
@@ -3754,6 +3833,43 @@ export class FsStore {
     const borrowed = this.borrowedProductScope;
     if (borrowed && isDeepStrictEqual(borrowed.owner, owner)) return borrowed;
     return nativeProductScope(this.dataRoot, owner);
+  }
+
+  /** Delivers an authorized chat A4 decision through the existing Workspace writer. */
+  public async startRetainedAgent(
+    workspaceId: string,
+    input: NonNullable<
+      Parameters<ReturnType<typeof getControlStoreWorkerClient>['products']>[1]['agentStart']
+    >,
+    recheck: () => void | Promise<void>
+  ): Promise<void> {
+    const release = this.enterWorkspaceMutation(workspaceId);
+    try {
+      const scope = this.nativeScope({ kind: 'workspace', workspaceId });
+      const client = getControlStoreWorkerClient();
+      const database = `workspace:${scope.path}`;
+      await client.open({
+        database,
+        path: scope.path,
+        dataRoot: this.dataRoot!,
+        create: false,
+        initialize: 'workspace',
+        productOwner: scope.owner,
+        contentMount: scope.contentMount,
+      });
+      await recheck();
+      await client.products(database, { products: [], entries: [], agentStart: input });
+    } catch (error) {
+      if (error instanceof ControlStoreWorkerError && error.code === 'precondition')
+        throw new OperationError(
+          'agent_start_conflict',
+          'Chat Agent cannot start at this revision.',
+          409
+        );
+      throw error;
+    } finally {
+      release();
+    }
   }
 
   /** Sends one complete conditional tuple; cache publication must follow its FULL COMMIT acknowledgement. */
@@ -6259,6 +6375,11 @@ export class FsStore {
             kind: 'turn',
             expectedRevision: 0,
             ...(options.agentAdmission ? { agentAdmission: options.agentAdmission } : {}),
+            ...(options.goalTaskScope
+              ? { taskAgentScope: 'verified-goal' as const }
+              : options.executorKind === 'worker' && !options.commandReceipt
+                ? { taskAgentScope: 'linked-if-admitted' as const }
+                : {}),
             record: writeRetainedV1({
               ...turn,
               items: [],

@@ -17,6 +17,24 @@ export function createAgentOperationImplementations({ store }: OperationInvocati
     }
   };
   return {
+    'agent.start': async ({ workspaceId, scopeKey, requestId, expectedRevision }, context) => {
+      if (context.kind !== 'public')
+        throw new OperationError('workspace_access_denied', 'Workspace access denied.', 403);
+      await owner.startRetainedAgent(
+        workspaceId,
+        {
+          scopeKey,
+          requestId,
+          expectedRevision,
+          actorId: context.actor.userId,
+          timestamp: new Date().toISOString(),
+        },
+        async () => {
+          await context.recheckAdmission?.();
+        }
+      );
+      return { scopeKey, state: 'Active' as const, revision: expectedRevision + 1 };
+    },
     'agent.list': (_input, context) => {
       if (context.scope.kind !== 'authorized-workspace-set')
         throw new Error('Agent catalog requires admitted Workspace candidates.');

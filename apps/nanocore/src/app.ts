@@ -2022,6 +2022,7 @@ export function createApp(options: CreateAppOptions = {}): Hono<{ Variables: Aut
     readonly store: FsStore;
     /** Original initiating command facts for native Turn admission. */
     readonly commandReceipt?: IdempotentCommandReceipt;
+    readonly goalTaskScope?: true;
     /** Exact selected Worker conversation response, including its original routing metadata. */
     readonly commandReceiptResponse?: CommandRequestRecord['response'];
     /** Conversation checked the Agent before publishing the origin or pending Worker Turn. */
@@ -2058,6 +2059,7 @@ export function createApp(options: CreateAppOptions = {}): Hono<{ Variables: Aut
       agentWorkPaused: () => runtimeConfig().openKitConfig.security?.pauseAgentWork === true,
       ...setupProviderSupply,
       ...(input.commandReceipt ? { commandReceipt: input.commandReceipt } : {}),
+      ...(input.goalTaskScope ? { goalTaskScope: true } : {}),
       ...(input.commandReceiptResponse
         ? { commandReceiptResponse: input.commandReceiptResponse }
         : {}),

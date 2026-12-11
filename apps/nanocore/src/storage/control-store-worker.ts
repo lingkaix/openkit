@@ -700,6 +700,7 @@ interface OwnedDatabase {
   readonly pressureTelemetry: ControlStorePressureTelemetry | undefined;
   readonly path: string;
   readonly identity: string;
+  readonly privateWorkspaceBootstrap?: true;
   readonly productOwner: ControlProductOwner | undefined;
   readonly physicalScope: ControlAppScope | undefined;
   readonly serverOwner: ServerOwnerDescriptor['owner'] | undefined;
@@ -3694,13 +3695,22 @@ const transactionHandlers: {
   event: applyEntryAppend,
   products(owner, sqlite, request) {
     if (!owner.productOwner) throw new ControlProductPreconditionError();
-    applyControlProducts(
-      sqlite,
-      owner.productOwner,
-      request.transition.products,
-      request.preparedEntries ?? [],
-      workLifecycleOwner
-    );
+    if (request.transition.agentStart) {
+      if (owner.scopeDb?.scope !== 'workspace') throw new ControlProductPreconditionError();
+      workLifecycleOwner.startAgent(
+        sqlite,
+        owner.scopeDb.workspaceId,
+        request.transition.agentStart
+      );
+    } else {
+      applyControlProducts(
+        sqlite,
+        owner.productOwner,
+        request.transition.products,
+        request.preparedEntries ?? [],
+        workLifecycleOwner
+      );
+    }
     if (owner.scopeDb?.scope === 'workspace')
       for (const threadId of archivedThreads(request)) {
         if (!request.preparedPending) throw new ControlProductPreconditionError();
@@ -5898,13 +5908,24 @@ async function openDatabase(request: OpenRequest): Promise<void> {
     // Only the isolated legacy recovery owner can open the verified portable member.
     const recoveryId = /\.workspace-recovery-([^/]+)$/.exec(dataRoot)?.[1];
     const privateRecovery = !request.create && RequestIdSchema.safeParse(recoveryId).success;
-    const expected = request.physicalScope
-      ? lightAppDbPath(dataRoot, request.physicalScope.workspaceId, request.physicalScope.appId)
-      : request.productOwner!.kind === 'server'
-        ? coreDbPath(dataRoot)
-        : privateRecovery
-          ? workspaceFileDbPath(join(dataRoot, 'workspaces', workspaceId), workspaceId)
-          : workspaceDbPath(dataRoot, workspaceId);
+    const bootstrap = request.workspaceAgentBootstrap;
+    if (
+      bootstrap &&
+      (existsSync(join(dataRoot, 'workspaces', workspaceId)) ||
+        bootstrap.root !== realpathSync(bootstrap.root) ||
+        path !== workspaceFileDbPath(bootstrap.root, workspaceId) ||
+        request.database !== `workspace:${path}`)
+    )
+      throw new ControlProductPreconditionError();
+    const expected = bootstrap
+      ? workspaceFileDbPath(bootstrap.root, workspaceId)
+      : request.physicalScope
+        ? lightAppDbPath(dataRoot, request.physicalScope.workspaceId, request.physicalScope.appId)
+        : request.productOwner!.kind === 'server'
+          ? coreDbPath(dataRoot)
+          : privateRecovery
+            ? workspaceFileDbPath(join(dataRoot, 'workspaces', workspaceId), workspaceId)
+            : workspaceDbPath(dataRoot, workspaceId);
     if (
       (request.physicalScope
         ? resolve(expected)
@@ -5916,13 +5937,15 @@ async function openDatabase(request: OpenRequest): Promise<void> {
     ? await inspectServerOwnerFile(dataRoot!, split.owner)
     : statSync(path, { throwIfNoEntry: false });
   const existingIdentity = existing ? `${existing.dev}:${existing.ino}` : null;
-  if (request.workspaceOpeningIdentity !== undefined) {
+  const openingIdentity =
+    request.workspaceAgentBootstrap?.fileIdentity ?? request.workspaceOpeningIdentity;
+  if (openingIdentity !== undefined) {
     const file = lstatSync(path, { throwIfNoEntry: false });
     if (
       path !== request.path ||
       !file?.isFile() ||
       file.nlink !== 1 ||
-      existingIdentity !== request.workspaceOpeningIdentity
+      existingIdentity !== openingIdentity
     )
       throw new ServerOwnerAdmissionError('recovery-required');
   }
@@ -6077,9 +6100,15 @@ async function openDatabase(request: OpenRequest): Promise<void> {
       const writer = controlStoreFor(sqlite);
       const metadata = statSync(path);
       const identity = `${metadata.dev}:${metadata.ino}`;
-      if (request.workspaceOpeningIdentity && identity !== request.workspaceOpeningIdentity)
+      if (openingIdentity && identity !== openingIdentity)
         throw new ServerOwnerAdmissionError('recovery-required');
+      if (request.workspaceAgentBootstrap) {
+        if (existsSync(join(dataRoot!, 'workspaces', request.workspaceAgentBootstrap.workspaceId)))
+          throw new ControlProductPreconditionError();
+        workLifecycleOwner.bootstrapAgents(sqlite, request.workspaceAgentBootstrap);
+      }
       databases.set(request.database, {
+        ...(request.workspaceAgentBootstrap ? { privateWorkspaceBootstrap: true } : {}),
         sqlite,
         scopeDb:
           dataRoot === undefined || request.productOwner === undefined
@@ -6275,6 +6304,10 @@ function receive(value: unknown, privateResultPort = false): void {
       (value.operation === 'app-kernel' && value.input.kind === 'rollback')
     ) {
       maintainDatabase(value, owner);
+      return;
+    }
+    if (owner.privateWorkspaceBootstrap) {
+      reply(failure(value.id, 'precondition'));
       return;
     }
     if (owner.poisoned) {

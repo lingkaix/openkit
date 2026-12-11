@@ -689,7 +689,16 @@ export function applyControlAdmission(
         .get(steerEntry.input.turnId) as { sequence: number }
     ).sequence;
     appendProductEntry(sqlite, { ...steerEntry, input: { ...steerEntry.input, sequence: next } });
-  } else applyControlProducts(sqlite, owner, products, entries, workOwner);
+  } else {
+    const taskRequest =
+      response.kind === 'turn' &&
+      (receipt.command === 'task.start' ||
+        (receipt.command === 'conversation.submit' &&
+          response.conversationMetadata?.resultKind === 'worker-turn'))
+        ? { turnId: response.id, key: receipt.key }
+        : undefined;
+    applyControlProducts(sqlite, owner, products, entries, workOwner, undefined, taskRequest);
+  }
   const targetKind =
     response.kind === 'thread' ? 'thread' : response.kind === 'turn' ? 'turn' : null;
   if (

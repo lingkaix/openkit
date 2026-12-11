@@ -120,6 +120,10 @@ import {
 } from './control-store-knowledge-heads.js';
 import type { ControlPendingPlan } from './control-store-pending-plan.js';
 import {
+  isWorkspaceAgentBootstrapRoot,
+  WorkspaceAgentBootstrapSchema,
+} from './workspace-agent-bootstrap-codec.js';
+import {
   CONTROL_PRODUCT_LIMITS,
   type ControlProductContentMount,
   type ControlProductEntrySchema,
@@ -1323,6 +1327,7 @@ export type ControlWorkerCommand =
           /** Transient physical proof from the client's unscoped admission gate. */
           /** Exact existing Workspace file selected by the original Core scope read. */
           readonly workspaceOpeningIdentity?: string;
+          readonly workspaceAgentBootstrap?: import('./workspace-agent-bootstrap-codec.js').WorkspaceAgentBootstrap;
           readonly unscopedFile?: UnscopedOpenFile;
         }
       | {
@@ -2549,6 +2554,20 @@ export function openTargetIsSupported(
   )
     return false;
   if (productOwner && productOwner.kind !== 'server' && productOwner.kind !== 'workspace')
+    return false;
+  const bootstrap = request.workspaceAgentBootstrap;
+  if (
+    bootstrap !== undefined &&
+    (request.create ||
+      initialize !== 'workspace' ||
+      !dataRoot ||
+      productOwner?.kind !== 'workspace' ||
+      serverOwner !== undefined ||
+      physicalScope !== undefined ||
+      bootstrap.workspaceId !== productOwner.workspaceId ||
+      !WorkspaceAgentBootstrapSchema.safeParse(bootstrap).success ||
+      !isWorkspaceAgentBootstrapRoot(dataRoot, bootstrap))
+  )
     return false;
   if (contentMount && (typeof contentMount.root !== 'string' || !isAbsolute(contentMount.root)))
     return false;

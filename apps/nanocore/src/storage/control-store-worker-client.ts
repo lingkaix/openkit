@@ -6422,6 +6422,24 @@ class ControlStoreWorkerClient {
     if (!release) throw new ControlStoreWorkerError('busy', 'not-committed');
     try {
       const registry = await this.readWorkspaceWriterRegistry(dataRoot, workspaceId);
+      const bootstrap = command.workspaceAgentBootstrap;
+      if (bootstrap) {
+        const [root, file, published] = await Promise.all([
+          realpath(bootstrap.root),
+          lstat(command.path),
+          lstat(join(dataRoot, 'workspaces', workspaceId)).catch(absentOnEnoent),
+        ]);
+        if (
+          registry ||
+          published ||
+          root !== bootstrap.root ||
+          command.path !== join(root, 'db', 'workspace.sqlite') ||
+          !file.isFile() ||
+          file.nlink !== 1 ||
+          `${file.dev}:${file.ino}` !== bootstrap.fileIdentity
+        )
+          throw new ControlStoreWorkerError('precondition', 'not-committed');
+      }
       if (!registry && !registryRequired) return { owner, workspaceId, command, release };
       if (registry?.status !== 'active' || registry.lifecycle !== 'active')
         throw new ControlStoreWorkerError('owner-recovery-required', 'not-committed');

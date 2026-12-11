@@ -9,7 +9,9 @@ import {
   readDurableOriginalCommitByKey,
   recordDurableOriginalCommitInTransaction,
 } from './lifecycle-commit-p03.js';
+import { commitWorkspaceAgentBootstrap } from './workspace-agent-bootstrap.js';
 import { retainedTurnAgent, writeAgentScopes } from './workspace-agent-native.js';
+import { startRetainedChatAgent } from './workspace-agent-transitions.js';
 
 export interface ThreadBindingFact {
   readonly harnessKind: string;
@@ -775,6 +777,8 @@ export function createWorkLifecycleOwner() {
     selectWorkTurnEdge,
     toTurnDbStatus,
     isOpenWorkItemStatus,
+    bootstrapAgents: commitWorkspaceAgentBootstrap,
+    startAgent: startRetainedChatAgent,
     admitTurn: (...args: Parameters<typeof admitTurnWithThreadBindingInTransaction>) =>
       admitTurnWithThreadBindingInTransaction(...args),
     transitionTurn: (...args: Parameters<typeof transitionTurnLifecycleInTransaction>) =>

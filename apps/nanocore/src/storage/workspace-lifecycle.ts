@@ -45,6 +45,7 @@ import {
 } from './db.js';
 import { readDataRootLayoutMarker, workspaceDbPath } from './fs-layout.js';
 import { serverStoragePath } from './lifecycle-commit-p03.js';
+import { stoppedChatAgentScopes } from './workspace-agent-native.js';
 export type { Actor };
 export {
   getControlStoreWorkerClient,
@@ -159,7 +160,10 @@ function admitWorkspaceLifecycle(
 
 /** The Core command receipt commits with the lifecycle effect it acknowledges. */
 interface LifecycleReceipt {
-  command: 'workspace.backup-restore' | 'workspace.lifecycle-delete';
+  command:
+    | 'workspace.backup-restore'
+    | 'workspace.lifecycle-delete'
+    | 'workspace.lifecycle-unarchive';
   requestId: string;
   inputHash: string;
   result: string;
@@ -411,7 +415,7 @@ export async function commitWorkspaceLifecycle(
 }
 
 /** Verifies an existing generation through a read-only Workspace connection. */
-export function preflightWorkspaceGeneration(owner: LifecycleOwner): void {
+export function preflightWorkspaceGeneration(owner: LifecycleOwner, readStoppedChat = false) {
   const db = openWorkspaceReadDb(owner.coreDb.dataRoot, owner.workspaceId);
   try {
     if (
@@ -419,6 +423,7 @@ export function preflightWorkspaceGeneration(owner: LifecycleOwner): void {
       !db.sqlite.prepare('SELECT 1 FROM control_workspaces WHERE id = ?').get(owner.workspaceId)
     )
       throw workspaceLifecycleConflict('Workspace generation is unreadable.');
+    return readStoppedChat ? stoppedChatAgentScopes(db.sqlite, owner.workspaceId) : [];
   } finally {
     db.sqlite.close();
   }
@@ -1027,17 +1032,66 @@ export async function archiveWorkspace(owner: LifecycleOwner, actor: Actor, dele
 /** Reopens Archived or cancels a blocked archive after selecting the same readable generation. */
 export async function unarchiveWorkspace(owner: LifecycleOwner, actor: Actor) {
   admitWorkspaceLifecycle(owner, actor);
-  return runWorkspaceLifecycleExclusive(owner, async (freeze) => {
+  const command = 'workspace.lifecycle-unarchive' as const;
+  const { workspaceId, store, coreDb } = owner;
+  const delivery = await runWorkspaceLifecycleExclusive(owner, async (freeze) => {
     admitWorkspaceLifecycle(owner, actor);
     const fact = current(owner);
+    const requestId = JSON.stringify([
+      workspaceId,
+      fact.generation,
+      fact.revision - (fact.state === 'active' ? 1 : 0),
+    ]);
+    const result = JSON.stringify({ workspaceId, generation: fact.generation, state: 'active' });
+    const inputHash = sha256CanonicalJson({ requestId });
+    if (fact.state === 'active') {
+      if (readWorkspaceLifecycleReceipt(owner, command, requestId, inputHash) !== result)
+        throw workspaceLifecycleConflict('Workspace must be archived or archiving.');
+      return { requestId, agents: preflightWorkspaceGeneration(owner, true) };
+    }
     if (fact.state !== 'archived' && fact.state !== 'archiving')
       throw workspaceLifecycleConflict('Workspace must be archived or archiving.');
-    preflightWorkspaceGeneration(owner);
-    if (fact.state === 'archived')
-      await commitWorkspaceLifecycle(owner, freeze, 'W6', fact, { actor });
-    else await commitWorkspaceLifecycle(owner, freeze, 'W9', fact, { actor, deleteAfter: false });
-    return { workspaceId: owner.workspaceId, state: 'active' as const };
+    const agents = preflightWorkspaceGeneration(owner, fact.state === 'archived');
+    if (fact.state === 'archived') {
+      await commitWorkspaceLifecycle(owner, freeze, 'W6', fact, {
+        actor,
+        receipt: { command, requestId, inputHash, result },
+      });
+      return { requestId, agents };
+    }
+    await commitWorkspaceLifecycle(owner, freeze, 'W9', fact, { actor, deleteAfter: false });
+    return null;
   });
+  if (store && delivery) {
+    for (const agent of delivery.agents) {
+      const mayActivate = () =>
+        authorizeWorkspace(coreDb, actor, workspaceId, {
+          policyOperation: 'turn.run',
+          mutating: true,
+        });
+      if (!mayActivate()) continue;
+      try {
+        await store.startRetainedAgent(
+          workspaceId,
+          {
+            scopeKey: agent.scopeKey,
+            expectedRevision: agent.expectedRevision,
+            actorId: actor.userId,
+            requestId: `W6:${delivery.requestId}:${agent.threadId}`,
+            timestamp: new Date().toISOString(),
+          },
+          () => {
+            if (!mayActivate()) throw workspaceLifecycleConflict('Chat Agent admission changed.');
+          }
+        );
+      } catch (error) {
+        if (!(error instanceof OperationError || error instanceof ControlStoreWorkerError))
+          throw error;
+        // W6 is already committed. A refused delivery cannot undo or reactivate it.
+      }
+    }
+  }
+  return { workspaceId, state: 'active' as const };
 }
 
 /** Deletes an exact Archived generation or resumes reaping its terminal state. */

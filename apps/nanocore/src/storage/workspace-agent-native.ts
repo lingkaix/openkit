@@ -1,8 +1,10 @@
 import { basename } from 'node:path';
-import { verifyObjectFactGate } from '@openkit/protocol';
+import { readRetainedV1, ThreadIdSchema, verifyObjectFactGate } from '@openkit/protocol';
 import type Database from 'better-sqlite3';
 import { and, eq } from 'drizzle-orm';
 import { drizzle } from 'drizzle-orm/better-sqlite3';
+import { StoredGoalCardTaskV1Schema } from '../runtime/goal-retained-v1.js';
+import { goalCardTasks } from './schema/goals.js';
 import { workspaceThreadAgentScopes } from './schema/work-product.js';
 
 export interface WorkspaceAgentAdmission {
@@ -12,7 +14,7 @@ export interface WorkspaceAgentAdmission {
   readonly originalKey?: string | undefined;
 }
 
-interface RetainedAgentScope {
+export interface RetainedAgentScope {
   readonly workspaceId: string;
   readonly dbGeneration: number;
   readonly scope_kind: WorkspaceAgentAdmission['scopeKind'];
@@ -23,7 +25,7 @@ interface RetainedAgentScope {
   readonly active_turn_id: string | null;
 }
 
-function agentScopeKey(
+export function agentScopeKey(
   sqlite: Database.Database,
   workspaceId: string,
   scopeKind: WorkspaceAgentAdmission['scopeKind'],
@@ -41,9 +43,13 @@ export function initialWorkspaceAgentScope(
   sqlite: Database.Database,
   workspaceId: string,
   admission: WorkspaceAgentAdmission,
-  state: 'Active' | 'Stopped'
+  state: 'Active' | 'Stopped',
+  privateGeneration?: 1
 ): { key: string; fact: RetainedAgentScope } {
-  const key = agentScopeKey(sqlite, workspaceId, admission.scopeKind, admission.scopeRef);
+  const key =
+    state === 'Stopped' && privateGeneration === 1
+      ? JSON.stringify([workspaceId, privateGeneration, admission.scopeKind, admission.scopeRef])
+      : agentScopeKey(sqlite, workspaceId, admission.scopeKind, admission.scopeRef);
   const [, dbGeneration] = JSON.parse(key) as [string, number];
   const originalKey = admission.originalKey ?? key;
   verifyObjectFactGate({
@@ -68,7 +74,7 @@ export function initialWorkspaceAgentScope(
   };
 }
 
-function readAgentScopes(sqlite: Database.Database, threadId: string, workspaceId: string) {
+export function readAgentScopes(sqlite: Database.Database, threadId: string, workspaceId: string) {
   const table = workspaceThreadAgentScopes;
   const row = drizzle(sqlite)
     .select({ scopesJson: table.scopesJson })
@@ -92,6 +98,60 @@ export function writeAgentScopes(
     .where(and(eq(table.id, threadId), eq(table.workspaceId, workspaceId)))
     .run();
   if (result.changes !== 1) throw new Error('Agent scope main Thread no longer exists.');
+}
+
+/** Binds a checked, retained Goal admission or the exact standalone command, never a session hint. */
+export function taskAgentAdmission(
+  sqlite: Database.Database,
+  workspaceId: string,
+  threadId: string,
+  requestKey?: string,
+  goalTaskScope?: true
+): WorkspaceAgentAdmission | undefined {
+  const linkRow =
+    goalTaskScope || !requestKey
+      ? drizzle(sqlite)
+          .select()
+          .from(goalCardTasks)
+          .where(eq(goalCardTasks.threadId, threadId))
+          .get()
+      : undefined;
+  if (linkRow) {
+    const link = readRetainedV1(linkRow, () =>
+      StoredGoalCardTaskV1Schema.safeParse(JSON.parse(linkRow.payloadJson))
+    );
+    if (
+      link.success &&
+      link.data.threadId === threadId &&
+      link.data.goalId === linkRow.goalId &&
+      link.data.cardId === linkRow.cardId
+    ) {
+      return {
+        threadId,
+        scopeKind: 'task',
+        scopeRef: threadId,
+        originalKey: JSON.stringify([
+          'goal-task-citation',
+          link.data.goalId,
+          link.data.cardId,
+          link.data.planVersionId,
+          threadId,
+        ]),
+      };
+    }
+  }
+  if (goalTaskScope) throw new Error('Task Agent requires its original Goal admission citation.');
+  if (!requestKey) return undefined;
+  const [, generation] = JSON.parse(agentScopeKey(sqlite, workspaceId, 'task', threadId)) as [
+    string,
+    number,
+  ];
+  return {
+    threadId,
+    scopeKind: 'task',
+    scopeRef: JSON.stringify([workspaceId, generation, requestKey]),
+    originalKey: requestKey,
+  };
 }
 
 /** Reserves the sole Turn slot before publication, in the same Workspace transaction. */
@@ -119,6 +179,47 @@ export function claimWorkspaceAgentTurn(
     [key]: { ...fact, revision: existing ? fact.revision + 1 : 1, active_turn_id: turnId },
   });
   return { scopeKey: key, scopeThreadId: threadId };
+}
+
+/** Parses only the canonical chat identity. This read grants no authority. */
+export function chatAgentScopeThread(workspaceId: string, scopeKey: string): string | null {
+  try {
+    const key: unknown = JSON.parse(scopeKey);
+    if (
+      !Array.isArray(key) ||
+      key.length !== 4 ||
+      key[0] !== workspaceId ||
+      !Number.isSafeInteger(key[1]) ||
+      key[1] < 1 ||
+      key[2] !== 'chat' ||
+      !ThreadIdSchema.safeParse(key[3]).success ||
+      JSON.stringify(key) !== scopeKey
+    )
+      return null;
+    return key[3] as string;
+  } catch {
+    return null;
+  }
+}
+
+/** Lists only stopped chat Agents in the exact Workspace generation. */
+export function stoppedChatAgentScopes(sqlite: Database.Database, workspaceId: string) {
+  const table = workspaceThreadAgentScopes;
+  return drizzle(sqlite)
+    .select()
+    .from(table)
+    .where(eq(table.workspaceId, workspaceId))
+    .all()
+    .flatMap(({ id, scopesJson }) =>
+      Object.entries(JSON.parse(scopesJson) as Record<string, RetainedAgentScope>).flatMap(
+        ([scopeKey, fact]) =>
+          fact.state === 'Stopped' &&
+          chatAgentScopeThread(workspaceId, scopeKey) === id &&
+          scopeKey === agentScopeKey(sqlite, workspaceId, 'chat', id)
+            ? [{ scopeKey, expectedRevision: fact.revision, threadId: id }]
+            : []
+      )
+    );
 }
 
 export function retainedTurnAgent(sqlite: Database.Database, turnRecord: Record<string, unknown>) {

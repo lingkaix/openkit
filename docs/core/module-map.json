@@ -170,7 +170,8 @@
         "apps/nanocore/src/storage/schema/server-settings.ts",
         "apps/nanocore/src/storage/standalone-audit-codecs.ts",
         "apps/nanocore/src/storage/standalone-audit-native.ts",
-        "apps/nanocore/src/storage/storage-owner.ts"
+        "apps/nanocore/src/storage/storage-owner.ts",
+        "apps/nanocore/src/storage/workspace-agent-bootstrap-codec.ts"
       ],
       "ports": [
         {
@@ -198,6 +199,11 @@
             "DurableOriginalCommitRecord",
             "serverStoragePath"
           ]
+        },
+        {
+          "id": "P23",
+          "path": "apps/nanocore/src/storage/workspace-agent-bootstrap-codec.ts",
+          "exports": ["WorkspaceAgentBootstrap", "WorkspaceAgentBootstrapSchema"]
         }
       ]
     },
@@ -384,7 +390,9 @@
         "apps/nanocore/src/thread-timeline.ts",
         "apps/nanocore/src/turn-operation-implementations.ts",
         "apps/nanocore/src/storage/work-lifecycle-native.ts",
-        "apps/nanocore/src/storage/workspace-agent-native.ts"
+        "apps/nanocore/src/storage/workspace-agent-native.ts",
+        "apps/nanocore/src/storage/workspace-agent-transitions.ts",
+        "apps/nanocore/src/storage/workspace-agent-bootstrap.ts"
       ],
       "ports": [
         {
@@ -400,6 +408,11 @@
           "exports": [
             "createWorkLifecycleOwner"
           ]
+        },
+        {
+          "id": "P24",
+          "path": "apps/nanocore/src/storage/workspace-agent-native.ts",
+          "exports": ["stoppedChatAgentScopes"]
         }
       ]
     },
@@ -1204,6 +1217,12 @@
     {
       "from": "Workspace",
       "to": "Policy"
+    },
+    {
+      "from": "Workspace",
+      "to": "History",
+      "importers": ["apps/nanocore/src/storage/workspace-lifecycle.ts"],
+      "targets": ["apps/nanocore/src/storage/workspace-agent-native.ts"]
     },
     {
       "from": "Workspace",

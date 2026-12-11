@@ -1,4 +1,4 @@
-import { WorkspaceIdSchema } from '@openkit/protocol';
+import { RequestIdSchema, WorkspaceIdSchema } from '@openkit/protocol';
 import { z } from 'zod';
 import { GetAgentCatalogEntryResponseSchema, ListAgentCatalogResponseSchema } from './agents.js';
 import { AgentHealthRefreshResponseSchema } from './dashboard.js';
@@ -14,6 +14,33 @@ const credentials = [
 
 /** Agent declarations reuse native payloads and closed admission strategies. */
 export const AGENT_OPERATION_DEFINITIONS = {
+  'agent.start': {
+    stability: 'release-coupled',
+    binding: 'json',
+    returnsOneTimeSecret: false,
+    successStatus: 200,
+    description: 'Start a retained, stopped Chat Agent.',
+    inputSchema: z
+      .object({
+        workspaceId: WorkspaceIdSchema,
+        scopeKey: z.string().min(1).max(1024),
+        expectedRevision: z.number().int().positive(),
+        requestId: RequestIdSchema,
+      })
+      .strict(),
+    outputSchema: z
+      .object({
+        scopeKey: z.string(),
+        state: z.literal('Active'),
+        revision: z.number().int().positive(),
+      })
+      .strict(),
+    credentials,
+    scope: { kind: 'body-workspace', field: 'workspaceId' },
+    target: { kind: 'workspace' },
+    policyOperation: 'turn.run',
+    mutating: true,
+  },
   'agent.health-refresh': {
     stability: 'release-coupled',
     binding: 'json',

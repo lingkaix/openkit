@@ -67,6 +67,7 @@ interface StartProductTurnInput
   > {
   /** Original initiating command facts committed with the first native Turn publication. */
   readonly commandReceipt?: IdempotentCommandReceipt;
+  readonly goalTaskScope?: true;
   /** Exact selected Worker conversation response, including its original routing metadata. */
   readonly commandReceiptResponse?: CommandRequestRecord['response'];
   /** Required Core database for durable scheduler admission. */
@@ -495,6 +496,7 @@ export async function startProductTurn(input: StartProductTurnInput) {
         status: 'pending',
         agentId: requestedAgentId,
         executorKind: 'worker',
+        ...(input.goalTaskScope ? { goalTaskScope: true } : {}),
         ...(input.commandReceipt ? { commandReceipt: input.commandReceipt } : {}),
         ...(input.commandReceiptResponse
           ? { commandReceiptResponse: input.commandReceiptResponse }

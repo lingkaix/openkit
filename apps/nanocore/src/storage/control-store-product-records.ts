@@ -8,6 +8,7 @@ import {
   ItemTypeSchema,
   KnowledgeBaseIdSchema,
   readRetainedV1,
+  UserIdSchema,
 } from '@openkit/protocol';
 import Database from 'better-sqlite3';
 import { z } from 'zod';
@@ -134,6 +135,7 @@ export const ControlProductMutationSchema = z
       })
       .strict()
       .optional(),
+    taskAgentScope: z.enum(['verified-goal', 'linked-if-admitted']).optional(),
     requestedTurnState: z
       .enum(['Queued', 'Running', 'Waiting', 'Cancelling', 'Completed', 'Failed', 'Cancelled'])
       .optional(),
@@ -142,11 +144,24 @@ export const ControlProductMutationSchema = z
 
 export type ControlProductMutation = z.infer<typeof ControlProductMutationSchema>;
 
+const AgentStartSchema = z
+  .object({
+    scopeKey: z.string().min(1).max(1024),
+    expectedRevision: z.number().int().positive(),
+    requestId: z.string().min(1).max(1024),
+    actorId: UserIdSchema,
+    timestamp: z.string().datetime(),
+  })
+  .strict();
+
+export type ControlAgentStart = z.infer<typeof AgentStartSchema>;
+
 /** Existing non-command lifecycle writes share the native product owner, without inventing a command receipt. */
 export const ControlProductTransitionSchema = z
   .object({
     products: z.array(ControlProductMutationSchema).max(CONTROL_PRODUCT_LIMITS.entries),
     entries: z.array(ControlProductEntrySchema).max(CONTROL_PRODUCT_LIMITS.entries),
+    agentStart: AgentStartSchema.optional(),
     journalIntents: z.array(z.string().min(1)).max(CONTROL_PRODUCT_LIMITS.entries).optional(),
     pending: z
       .array(z.lazy(() => ControlPendingCommandInputSchema))
@@ -154,7 +169,15 @@ export const ControlProductTransitionSchema = z
       .optional(),
   })
   .strict()
-  .refine((value) => value.products.length + value.entries.length > 0);
+  .refine((value) =>
+    value.agentStart
+      ? value.products.length +
+          value.entries.length +
+          (value.journalIntents?.length ?? 0) +
+          (value.pending?.length ?? 0) ===
+        0
+      : value.products.length + value.entries.length > 0
+  );
 
 /** Whole bounded product transition; terminal candidates still require the complete native terminal path. */
 export type ControlProductTransition = z.infer<typeof ControlProductTransitionSchema>;

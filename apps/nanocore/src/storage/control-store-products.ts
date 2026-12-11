@@ -91,6 +91,7 @@ import type { WorkLifecycleOwner, WorkTurnLifecycleEdgeId } from './work-lifecyc
 import {
   claimWorkspaceAgentTurn,
   initialWorkspaceAgentScope,
+  taskAgentAdmission,
   type WorkspaceAgentAdmission,
 } from './workspace-agent-native.js';
 import {
@@ -338,9 +339,19 @@ export function applyControlProducts(
   mutations: readonly ControlProductMutation[],
   entries: readonly PreparedControlEntry[],
   workOwner?: WorkLifecycleOwner,
-  initialAgentScope?: InitialWorkspaceAgentScope
+  initialAgentScope?: InitialWorkspaceAgentScope,
+  taskRequest?: { readonly turnId: string; readonly key: string }
 ): void {
-  applyProducts(sqlite, owner, mutations, entries, undefined, workOwner, initialAgentScope);
+  applyProducts(
+    sqlite,
+    owner,
+    mutations,
+    entries,
+    undefined,
+    workOwner,
+    initialAgentScope,
+    taskRequest
+  );
 }
 
 /** Publishes the native Server Knowledge admission's verified busy skip without an execution. */
@@ -453,7 +464,8 @@ function applyProducts(
   entries: readonly PreparedControlEntry[],
   terminalTurnId?: string,
   workOwner?: WorkLifecycleOwner,
-  initialAgentScope?: InitialWorkspaceAgentScope
+  initialAgentScope?: InitialWorkspaceAgentScope,
+  taskRequest?: { readonly turnId: string; readonly key: string }
 ): void {
   assertControlProductWriter(sqlite);
   if (
@@ -667,7 +679,10 @@ function applyProducts(
         previous?.record,
         input.record
       ) as Record<string, unknown>;
-      if (input.agentAdmission && (kind !== 'turn' || previous || owner.kind !== 'workspace'))
+      if (
+        (input.agentAdmission || input.taskAgentScope) &&
+        (kind !== 'turn' || previous || owner.kind !== 'workspace')
+      )
         throw new ControlProductPreconditionError();
       if (kind === 'turn') {
         if (previous?.record.requiredFeatures !== undefined)
@@ -760,15 +775,29 @@ function applyProducts(
           columns.status = status;
           if (input.requestedTurnState !== undefined) throw new ControlProductPreconditionError();
           delete replacement.lifecycleState;
-          if (input.agentAdmission) {
-            if (owner.kind !== 'workspace' || (status !== 'pending' && status !== 'running'))
-              throw new ControlProductPreconditionError();
-            replacement.agentScope = claimWorkspaceAgentTurn(
-              sqlite,
-              owner.workspaceId,
-              input.agentAdmission,
-              id
-            );
+          if (owner.kind === 'workspace') {
+            const requestKey = taskRequest?.turnId === id ? taskRequest.key : undefined;
+            const admission =
+              input.agentAdmission ??
+              (requestKey || input.taskAgentScope
+                ? taskAgentAdmission(
+                    sqlite,
+                    owner.workspaceId,
+                    threadId,
+                    requestKey,
+                    input.taskAgentScope === 'verified-goal' ? true : undefined
+                  )
+                : undefined);
+            if (admission) {
+              if (status !== 'pending' && status !== 'running')
+                throw new ControlProductPreconditionError();
+              replacement.agentScope = claimWorkspaceAgentTurn(
+                sqlite,
+                owner.workspaceId,
+                admission,
+                id
+              );
+            }
           }
         } else if (input.requestedTurnState !== undefined || status !== previous.record.status) {
           if (!workOwner || (!input.requestedTurnState && id !== terminalTurnId))
