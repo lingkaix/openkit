@@ -864,9 +864,12 @@ export async function deleteArchived(
   return { deleted, ...result, cleaned: await reapDeletedWorkspace(owner) };
 }
 
-/** Reaps the location bound by the matching W8 receipt, including a partially removed tree. */
+type SettleDeletedVolume = (workspaceId: string, storageRef: string) => Promise<boolean>;
+
+/** Reaps the location and Volume scope bound by the matching W8 receipt. */
 export async function reapDeletedWorkspace(
-  owner: Pick<LifecycleOwner, 'coreDb' | 'workspaceId'>
+  owner: Pick<LifecycleOwner, 'coreDb' | 'workspaceId'>,
+  settleVolume?: SettleDeletedVolume
 ): Promise<boolean> {
   const { coreDb, workspaceId } = owner;
   const fact = current(owner);
@@ -884,34 +887,52 @@ export async function reapDeletedWorkspace(
     if (records.length !== 1) return false;
     const result = deletionResult.parse(JSON.parse(records[0]!));
     if (result.generation !== fact.generation) return false;
-    const location = await inspectRetiredWorkspace(coreDb.dataRoot, workspaceId, result);
-    if (!location) return true;
-    const identities = new Map(location.census.map((entry) => [entry.path, entry.identity]));
-    identities.set(join(coreDb.dataRoot, 'workspaces'), location.collection);
-    for (const entry of location.census) {
-      const parent = identities.get(dirname(entry.path));
-      if (!parent) return false;
-      await removeIdentifiedCanonicalEntry(entry, parent);
-    }
-    syncCanonicalDirectory(
-      dirname(dirname(dirname(workspaceDbPath(coreDb.dataRoot, workspaceId))))
-    );
-    // Frozen D18 / r23: start per-Volume deletion (V6 hostless, V5 materialized) only after W8 commits.
+    let cleaned = true;
     try {
-      await getControlStoreWorkerClient().harnessLifecycle(
-        `server-owner:${serverStoragePath(coreDb.dataRoot, 'nanohost')}`,
-        {
-          kind: 'volume.wipe-deleted-workspace',
-          workspaceId,
-          ...(result.volumeRefs ? { volumeRefs: result.volumeRefs } : {}),
-          timestamp: new Date().toISOString(),
+      const location = await inspectRetiredWorkspace(coreDb.dataRoot, workspaceId, result);
+      if (location) {
+        const identities = new Map(location.census.map((entry) => [entry.path, entry.identity]));
+        identities.set(join(coreDb.dataRoot, 'workspaces'), location.collection);
+        for (const entry of location.census) {
+          const parent = identities.get(dirname(entry.path));
+          if (!parent) throw workspaceLifecycleConflict('Workspace removal parent is unavailable.');
+          await removeIdentifiedCanonicalEntry(entry, parent);
         }
-      );
+        syncCanonicalDirectory(
+          dirname(dirname(dirname(workspaceDbPath(coreDb.dataRoot, workspaceId))))
+        );
+      }
     } catch {
-      // NanoHost owner may be closed in offline or Workspace-only runs; Volume wipe resumes on next reap.
+      cleaned = false;
     }
-    return true;
+    const volumeRefs = result.volumeRefs ?? [];
+    if (!volumeRefs.length) return cleaned;
+    const client = getControlStoreWorkerClient();
+    // The offline boot reaper can remove files without the Native owner. Its later admitted
+    // maintenance pass still owes V5/V6, regardless of whether that tree survives.
+    if (client.readAdmittedNanoHost(coreDb.dataRoot, () => true).state !== 'ready') return false;
+    await client.harnessLifecycle(
+      `server-owner:${serverStoragePath(coreDb.dataRoot, 'nanohost')}`,
+      {
+        kind: 'volume.wipe-deleted-workspace',
+        workspaceId,
+        volumeRefs,
+        timestamp: new Date().toISOString(),
+      }
+    );
+    if (settleVolume) {
+      for (const storageRef of volumeRefs) {
+        try {
+          if (!(await settleVolume(workspaceId, storageRef))) cleaned = false;
+        } catch {
+          console.warn('W8 Volume owner requires cleanup retry.');
+          cleaned = false;
+        }
+      }
+    }
+    return cleaned;
   } catch {
+    console.warn('W8 cleanup owner could not complete its decision.');
     return false;
   }
 }
@@ -1087,7 +1108,8 @@ export async function deleteWorkspaceGeneration(
 export async function reconcileWorkspaceLifecycles(
   coreDb: CoreDb,
   store: FsStore,
-  interruptTurn?: (turnId: string) => Promise<void>
+  interruptTurn?: (turnId: string) => Promise<void>,
+  settleVolume?: SettleDeletedVolume
 ): Promise<void> {
   const workspaces = coreDb.sqlite
     .prepare(
@@ -1107,7 +1129,7 @@ export async function reconcileWorkspaceLifecycles(
         workspaceId,
         async () => {
           if (current(owner).state === 'deleted') {
-            await reapDeletedWorkspace(owner);
+            await reapDeletedWorkspace(owner, settleVolume);
             return false;
           }
           return withWorkspaceLifecycleFreeze(owner, async (freeze) => {

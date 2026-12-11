@@ -2714,7 +2714,7 @@ function applyNanoHostOwnerMutation(
           if (!reservation) {
             return {
               kind: mutation.kind,
-              value: applyControlWorkerStorageBinding({ sqlite }, mutation.input, admitted),
+              value: applyControlWorkerStorageBinding({ sqlite }, mutation.input, admitted, apply),
             };
           }
           return {
@@ -2754,7 +2754,7 @@ function applyNanoHostOwnerMutation(
       }
       return {
         kind: mutation.kind,
-        value: applyControlWorkerStorageBinding({ sqlite }, mutation.input),
+        value: applyControlWorkerStorageBinding({ sqlite }, mutation.input, undefined, apply),
       };
     }
     case 'worker-storage-purge':

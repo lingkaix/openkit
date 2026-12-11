@@ -326,6 +326,8 @@ export interface NanoHostSessionRouteRequest {
 export interface NanoHostSessionEffectRequest {
   /** Private read-only D09 grant for the exact detached writer. */
   readonly retirementInspection?: RetirementInspectionIntent;
+  /** W8-driven erasure may enter only its current connection on the original Volume store. */
+  readonly volumeTarget?: NanoHostCleanupTarget & { readonly hostStoreId: string };
   /** Private claim authority for the first recovery cleanup and its exact continuation. */
   readonly cleanupCarriage?: NanoHostCleanupCarriage;
   /** Private preparation lineage; never copied into a command body. */
@@ -1234,7 +1236,7 @@ export function createNanoHostSessionDispatch(
     ) {
       const effectPromise = (async () => {
         if (carriedRequest) {
-          if (carriedRequest.cleanupCarriage)
+          if (carriedRequest.cleanupCarriage || carriedRequest.volumeTarget)
             throw new Error('NanoHost recovery cleanup requires the queued dispatcher.');
           requireAuthoritativeSession(input.sessionAuthority, requestOrConnection);
           requireEffectRequest(carriedRequest);
@@ -1383,6 +1385,13 @@ export function createNanoHostSessionDispatch(
             throw new Error('NanoHost effect dispatch has no current physical Epoch authority.');
           }
           if (currentReadiness !== readiness || pendingEffects.get(key) !== preparing)
+            throw new NanoHostEffectNotEnqueuedError(operation, requestId);
+          if (
+            request.volumeTarget &&
+            (operation !== 'storage.purge' ||
+              !matchesCleanupTarget(request.volumeTarget, readiness) ||
+              readiness.receiptStoreId !== request.volumeTarget.hostStoreId)
+          )
             throw new NanoHostEffectNotEnqueuedError(operation, requestId);
           const retirementInspection = request.retirementInspection;
           if (

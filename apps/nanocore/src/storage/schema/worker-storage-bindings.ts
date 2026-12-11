@@ -20,9 +20,9 @@ export const workerStorageBindings = sqliteTable(
     storageRef: text('storage_ref').primaryKey().notNull(),
     /** Configured NanoHost RuntimeTarget that owns physical effects. */
     runtimeTargetId: text('runtime_target_id').notNull(),
-    /** Configured deployment boundary for the RuntimeTarget. */
+    hostStoreId: text('host_store_id'),
+    deleteLossReason: text('delete_loss_reason'),
     deploymentId: text('deployment_id').notNull(),
-    /** Exact owning Workspace. */
     workspaceId: text('workspace_id').notNull(),
     /** Opaque digest of the host-visible scope identity. */
     scopeDigest: text('scope_digest').notNull(),

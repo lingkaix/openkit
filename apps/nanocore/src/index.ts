@@ -899,7 +899,13 @@ readFileReserveBytes = () =>
   runtimeConfigManager.current().openKitConfig.server?.fileReserveBytes ??
   DEFAULT_FILE_RESERVE_BYTES;
 let prepareKnowledgeMaintenance: ((instant: string) => Promise<void>) | undefined;
+let settleWorkspaceDeletionVolume:
+  | ((workspaceId: string, storageRef: string) => Promise<boolean>)
+  | undefined;
 const app = createApp({
+  installDeletedWorkspaceVolumeSettler: (settle) => {
+    settleWorkspaceDeletionVolume = settle;
+  },
   communicationStorage: { binding: communicationBinding },
   onKnowledgeMaintenanceReady: (prepare) => {
     prepareKnowledgeMaintenance = prepare;
@@ -982,7 +988,7 @@ startTelemetry({
 });
 // Each startup Pending handoff reaches its first admission decision before either listener
 // binds: a shared writer failure stops Boot here, with neither the App nor NanoHost serving.
-await reconcileWorkspaceLifecycles(activeCoreDb, store);
+await reconcileWorkspaceLifecycles(activeCoreDb, store, undefined, settleWorkspaceDeletionVolume);
 await store.startupPendingDeliveryDecisions();
 appServer = appTlsListen
   ? serve(
@@ -1082,8 +1088,11 @@ schedulerAttemptMaintenance = startSchedulerAttemptMaintenanceService({
       'Scheduler recovery maintenance was not initialized.'
     ),
     snapshots: async () => {
-      await reconcileWorkspaceLifecycles(activeCoreDb, store, (turnId) =>
-        turnExecutor.interruptTurn(store, turnId, { requestId: null })
+      await reconcileWorkspaceLifecycles(
+        activeCoreDb,
+        store,
+        (turnId) => turnExecutor.interruptTurn(store, turnId, { requestId: null }),
+        settleWorkspaceDeletionVolume
       );
       const release = releaseIdentity;
       // Unknown source identity cannot produce a verifiable generation.

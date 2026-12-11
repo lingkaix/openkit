@@ -64,6 +64,8 @@ export interface NanoHostRuntimeTargetRecord {
   readonly ready: boolean;
   /** Whether the current generation proved a fresh empty Runtime Epoch. */
   readonly freshEmpty: boolean;
+  /** Terminal Host fence, not a temporary lack of readiness. */
+  readonly fenced?: true | undefined;
   /** Current authenticated physical-incarnation witness; null while non-ready. */
   readonly physicalEpoch: string | null;
   /** Durable pin of the first authenticated Host receipt store. */
@@ -992,6 +994,7 @@ function mapNanoHostRuntimeTargetRow(row: NanoHostRuntimeTargetRow): NanoHostRun
     predecessorFenced: row.predecessor_fenced === 1,
     ready: row.ready === 1,
     freshEmpty: row.fresh_empty === 1,
+    ...(row.lifecycle_state === 'Fenced' ? { fenced: true as const } : {}),
     physicalEpoch: row.physical_epoch,
     receiptStoreId: row.receipt_store_id,
     observedAt: row.observed_at,

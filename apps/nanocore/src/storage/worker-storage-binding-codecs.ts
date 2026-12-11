@@ -42,7 +42,11 @@ export const ControlWorkerStorageResultSchema = z
     currentSandboxBindingRef: z.string().nullable(),
     currentThreadId: z.string().nullable(),
     currentWorkSlotRef: z.string().nullable(),
+    deleteDeadlineAt: identity.optional(),
+    deleteRequestId: identity.optional(),
+    deleteLossReason: identity.optional(),
     deploymentId: identity,
+    hostStoreId: identity.optional(),
     layout,
     layoutDigest: identity,
     purgedAt: z.string().nullable(),
@@ -185,6 +189,15 @@ export const ControlWorkerStorageInputSchema = z.discriminatedUnion('kind', [
       storageRef: identity,
       expectedRevision: revision,
       outcome: z.enum(['purged', 'retained', 'unknown']),
+      hostProof: z
+        .strictObject({
+          hostStoreId: identity,
+          attachmentGeneration: revision,
+          physicalEpoch: identity,
+          connectionGeneration: revision,
+        })
+        .optional(),
+      lossReason: z.enum(['store-unpinned', 'store-mismatch', 'unresolved-cleanup']).optional(),
     })
     .strict(),
 ]);

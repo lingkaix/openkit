@@ -62,7 +62,11 @@ export interface WorkerStorageBinding {
   readonly currentSandboxBindingRef: string | null;
   readonly currentThreadId: string | null;
   readonly currentWorkSlotRef: string | null;
+  readonly deleteDeadlineAt?: string;
+  readonly deleteLossReason?: string;
+  readonly deleteRequestId?: string;
   readonly deploymentId: string;
+  readonly hostStoreId?: string;
   readonly layout: WorkerStorageLayout;
   readonly layoutDigest: string;
   readonly purgedAt: string | null;
@@ -123,7 +127,11 @@ interface WorkerStorageBindingRow {
   current_sandbox_binding_ref: string | null;
   current_thread_id: string | null;
   current_work_slot_ref: string | null;
+  delete_deadline_at: string | null;
+  delete_loss_reason: string | null;
+  delete_request_id: string | null;
   deployment_id: string;
+  host_store_id: string | null;
   layout_digest: string;
   layout_family: string | null;
   layout_version: string | null;
@@ -974,7 +982,7 @@ export function wipeDeletedWorkspaceVolumes(
       expectedRevision: binding.revision,
       authorizePurge: () => true,
       hasSurvivingReferences: () => false,
-      hostless: binding.targets.every((target) => !target.initialized),
+      hostless: !binding.hostStoreId && binding.targets.every((target) => !target.initialized),
       ...(input.now ? { now: input.now } : {}),
     });
     wiped += 1;
@@ -1253,7 +1261,15 @@ function bindingFromRow(
     currentSandboxBindingRef: row.current_sandbox_binding_ref,
     currentThreadId: row.current_thread_id,
     currentWorkSlotRef: row.current_work_slot_ref,
+    ...(row.delete_deadline_at && row.state === 'purge-pending'
+      ? { deleteDeadlineAt: row.delete_deadline_at }
+      : {}),
+    ...(row.delete_request_id && row.state === 'purge-pending'
+      ? { deleteRequestId: row.delete_request_id }
+      : {}),
+    ...(row.delete_loss_reason ? { deleteLossReason: row.delete_loss_reason } : {}),
     deploymentId: row.deployment_id,
+    ...(row.host_store_id ? { hostStoreId: row.host_store_id } : {}),
     layout,
     layoutDigest: row.layout_digest,
     purgedAt: row.purged_at,

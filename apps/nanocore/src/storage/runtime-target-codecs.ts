@@ -63,6 +63,7 @@ export const ControlRuntimeTargetResultSchema = z
     predecessorFenced: z.boolean(),
     ready: z.boolean(),
     freshEmpty: z.boolean(),
+    fenced: z.literal(true).optional(),
     physicalEpoch: NanoHostPhysicalEpochSchema.nullable(),
     receiptStoreId: z
       .string()

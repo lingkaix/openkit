@@ -113,6 +113,8 @@ export interface WorkerEnvironmentRuntimeEffects {
     readonly authorize: () => boolean;
     readonly binding: WorkerStorageBinding;
     readonly commandRequestId: string;
+    readonly volumeTarget?: NonNullable<NanoHostSessionEffectRequest['volumeTarget']>;
+    readonly deadline?: number;
   }): Promise<{ readonly state: 'purged' | 'retained' | 'unknown'; readonly storageRef: string }>;
 }
 
@@ -120,8 +122,8 @@ export interface WorkerEnvironmentRuntimeEffects {
 export function createWorkerEnvironmentRuntimeEffects(
   dispatch: NanoHostSessionDispatch,
   releaseIdentity?: ReleaseBuildIdentity
-): WorkerEnvironmentRuntimeEffects {
-  return {
+): BoundWorkerEnvironmentEffects {
+  const effects: BoundWorkerEnvironmentEffects = {
     async prepareImage(input) {
       requireAuthorized(input.authorize);
       requireMatchingWorkerReleaseIdentity(releaseIdentity, releaseIdentity);
@@ -295,9 +297,17 @@ export function createWorkerEnvironmentRuntimeEffects(
           },
           kind,
           requestId,
+          ...(input.volumeTarget ? { volumeTarget: input.volumeTarget } : {}),
+          ...(input.deadline === undefined
+            ? {}
+            : {
+                deliveryDeadlineUnixMs: input.deadline,
+                signal: AbortSignal.timeout(Math.max(0, input.deadline - Date.now())),
+              }),
         });
       } catch (error) {
         if (
+          !input.volumeTarget &&
           error instanceof NanoHostEffectNotEnqueuedError &&
           error.operation === kind &&
           error.requestId === requestId
@@ -313,7 +323,140 @@ export function createWorkerEnvironmentRuntimeEffects(
       }
       return result;
     },
+    settleDeletedWorkspaceVolume: (input) => settleDeletedWorkspaceVolume({ ...input, effects }),
   };
+  return effects;
+}
+
+type BoundWorkerEnvironmentEffects = WorkerEnvironmentRuntimeEffects & {
+  settleDeletedWorkspaceVolume(
+    input: Omit<Parameters<typeof settleDeletedWorkspaceVolume>[0], 'effects'>
+  ): Promise<boolean>;
+};
+
+type VolumeEraseTarget = Omit<
+  NonNullable<NanoHostSessionEffectRequest['volumeTarget']>,
+  'physicalEpoch' | 'hostStoreId'
+> & {
+  readonly physicalEpoch: string | null;
+  readonly receiptStoreId: string | null;
+  readonly ready: boolean;
+  readonly predecessorFenced: boolean;
+  readonly fenced?: true | undefined;
+};
+
+type VolumeErasure =
+  | {
+      readonly outcome: 'purged';
+      readonly hostProof: {
+        readonly hostStoreId: string;
+        readonly attachmentGeneration: number;
+        readonly physicalEpoch: string;
+        readonly connectionGeneration: number;
+      };
+    }
+  | {
+      readonly outcome: 'unknown';
+      readonly lossReason: 'store-unpinned' | 'store-mismatch' | 'unresolved-cleanup';
+    };
+
+/** Continues only a V5 effect whose Workspace and Volume are named by the original W8 receipt. */
+async function settleDeletedWorkspaceVolume(input: {
+  readonly workspaceId: string;
+  readonly storageRef: string;
+  readonly effects: Pick<WorkerEnvironmentRuntimeEffects, 'purgeStorage'>;
+  readonly readBinding: () => WorkerStorageBinding | null;
+  readonly readTarget: (runtimeTargetId: string) => VolumeEraseTarget | null;
+  readonly settle: (binding: WorkerStorageBinding, result: VolumeErasure) => Promise<unknown>;
+}): Promise<boolean> {
+  const binding = input.readBinding();
+  if (
+    !binding ||
+    binding.workspaceId !== input.workspaceId ||
+    binding.storageRef !== input.storageRef
+  )
+    throw new Error('W8 Volume identity is unavailable.');
+  if (binding.state === 'purged' || binding.state === 'unknown') return true;
+  if (binding.state !== 'purge-pending') return false;
+  const lose = async (lossReason: Extract<VolumeErasure, { outcome: 'unknown' }>['lossReason']) => {
+    await input.settle(binding, { outcome: 'unknown', lossReason });
+    return true;
+  };
+  if (!binding.hostStoreId) return lose('store-unpinned');
+  const deadline = Date.parse(binding.deleteDeadlineAt ?? '');
+  if (!binding.deleteRequestId || !Number.isFinite(deadline) || deadline <= Date.now())
+    return lose('unresolved-cleanup');
+  const target = input.readTarget(binding.runtimeTargetId);
+  if (target?.fenced) return lose('unresolved-cleanup');
+  if (target?.receiptStoreId && target.receiptStoreId !== binding.hostStoreId)
+    return lose('store-mismatch');
+  if (
+    !target?.ready ||
+    !target.predecessorFenced ||
+    !target.physicalEpoch ||
+    !target.receiptStoreId
+  )
+    return false;
+  if (target.deploymentId !== binding.deploymentId || target.targetId !== binding.runtimeTargetId)
+    return lose('store-mismatch');
+  const volumeTarget = {
+    ...target,
+    physicalEpoch: target.physicalEpoch,
+    hostStoreId: binding.hostStoreId,
+  };
+  const authorize = () => {
+    const current = input.readBinding();
+    const host = input.readTarget(binding.runtimeTargetId);
+    return (
+      !!current &&
+      current.workspaceId === input.workspaceId &&
+      current.state === 'purge-pending' &&
+      current.revision === binding.revision &&
+      current.deleteRequestId === binding.deleteRequestId &&
+      current.hostStoreId === binding.hostStoreId &&
+      current.attachmentGeneration === binding.attachmentGeneration &&
+      !!host?.ready &&
+      host.predecessorFenced &&
+      host.connectionGeneration === target.connectionGeneration &&
+      host.physicalEpoch === target.physicalEpoch &&
+      host.receiptStoreId === binding.hostStoreId &&
+      Date.now() < deadline
+    );
+  };
+  let result: Awaited<ReturnType<WorkerEnvironmentRuntimeEffects['purgeStorage']>>;
+  try {
+    result = await input.effects.purgeStorage({
+      authorize,
+      binding,
+      volumeTarget,
+      deadline: Math.min(deadline, Date.now() + 10_000),
+      commandRequestId: binding.deleteRequestId,
+    });
+  } catch (error) {
+    // No successor delivery is adopted. A later attempt uses the same request on the pinned store;
+    // its exact detached-association tomb is idempotent. Wait or settle the original deadline.
+    if (Date.now() >= deadline) return lose('unresolved-cleanup');
+    if (
+      error instanceof NanoHostEffectNotEnqueuedError ||
+      (error instanceof Error && (error.name === 'TimeoutError' || error.name === 'AbortError')) ||
+      !authorize()
+    )
+      return false;
+    throw error;
+  }
+  if (!authorize()) return false;
+  if (result.storageRef !== binding.storageRef || result.state !== 'purged')
+    return lose('unresolved-cleanup');
+  await input.settle(binding, {
+    outcome: 'purged',
+    hostProof: {
+      hostStoreId: binding.hostStoreId,
+      attachmentGeneration: binding.attachmentGeneration,
+      physicalEpoch: volumeTarget.physicalEpoch,
+      connectionGeneration: volumeTarget.connectionGeneration,
+    },
+  });
+  return true;
 }
 
 /** Derives the exact preparation identity from immutable authored Artifact and image input. */

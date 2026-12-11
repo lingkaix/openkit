@@ -257,7 +257,19 @@ export function applyControlWorkerStorageBinding(
     readonly attemptId?: string;
     readonly liveCreateAuthority?: boolean;
     readonly pinOriginalReservation?: (binding: WorkerStorageBinding) => void;
-  }
+  },
+  volumeProgram?: (
+    sqlite: Database.Database,
+    steps: readonly (
+      | { mode: 'get'; sql: string; parameters: readonly (string | number | null)[] }
+      | {
+          mode: 'run';
+          sql: string;
+          parameters: readonly (string | number | null)[];
+          expectChanges: number;
+        }
+    )[]
+  ) => readonly ({ mode: 'get'; row: Readonly<Record<string, unknown>> | null } | { mode: 'run' })[]
 ) {
   if (admitted?.pinOriginalReservation) {
     if (
@@ -277,6 +289,92 @@ export function applyControlWorkerStorageBinding(
       throw new ControlProductPreconditionError();
     admitted.pinOriginalReservation(binding);
     return binding;
+  }
+  if (input.kind === 'purge-settle' && (input.hostProof || input.lossReason)) {
+    assertControlProductWriter(db.sqlite);
+    if (db.scope === 'core' || !volumeProgram) throw new ControlProductPreconditionError();
+    const binding = getWorkerStorageBinding(db, { storageRef: input.storageRef });
+    if (!binding) throw new ControlProductPreconditionError();
+    if (input.outcome === 'purged') {
+      const proof = input.hostProof;
+      if (
+        !proof ||
+        proof.hostStoreId !== binding.hostStoreId ||
+        proof.attachmentGeneration !== binding.attachmentGeneration
+      )
+        throw new ControlProductPreconditionError();
+      const [current] = volumeProgram(db.sqlite, [
+        {
+          mode: 'get',
+          sql: `SELECT receipt_store_id FROM nanohost_runtime_targets
+        WHERE target_id = ? AND deployment_id = ? AND lifecycle_state = 'Online' AND ready = 1
+          AND predecessor_fenced = 1 AND physical_epoch = ? AND connection_generation = ?`,
+          parameters: [
+            binding.runtimeTargetId,
+            binding.deploymentId,
+            proof.physicalEpoch,
+            proof.connectionGeneration,
+          ],
+        },
+      ]);
+      if (current?.mode !== 'get' || current.row?.receipt_store_id !== proof.hostStoreId)
+        throw new ControlProductPreconditionError();
+    }
+    const result = applyLocalWorkerStorageBinding(db, input, admitted);
+    if (!input.lossReason) return result;
+    volumeProgram(db.sqlite, [
+      {
+        mode: 'run',
+        sql: `UPDATE worker_storage_bindings SET delete_loss_reason = ?
+      WHERE storage_ref = ? AND revision = ? AND state = 'unknown'`,
+        parameters: [input.lossReason, binding.storageRef, result.revision],
+        expectChanges: 1,
+      },
+    ]);
+    return getWorkerStorageBinding(db, { storageRef: binding.storageRef })!;
+  }
+  if (
+    (input.kind === 'activate' || input.kind === 'release') &&
+    input.createOriginPhysicalEpoch &&
+    volumeProgram &&
+    db.scope !== 'core'
+  ) {
+    assertControlProductWriter(db.sqlite);
+    const binding = getWorkerStorageBinding(db, { storageRef: input.storageRef });
+    if (!binding) throw new ControlProductPreconditionError();
+    const [current] = volumeProgram(db.sqlite, [
+      {
+        mode: 'get',
+        sql: `SELECT receipt_store_id FROM nanohost_runtime_targets
+      WHERE target_id = ? AND deployment_id = ? AND ready = 1 AND predecessor_fenced = 1 AND physical_epoch = ?`,
+        parameters: [
+          binding.runtimeTargetId,
+          binding.deploymentId,
+          input.createOriginPhysicalEpoch,
+        ],
+      },
+    ]);
+    const hostStoreId = current?.mode === 'get' ? current.row?.receipt_store_id : null;
+    if (binding.hostStoreId && binding.hostStoreId !== hostStoreId)
+      throw new ControlProductPreconditionError();
+    const result = applyLocalWorkerStorageBinding(db, input, admitted);
+    if (
+      typeof hostStoreId !== 'string' ||
+      !/^[a-f0-9]{64}$/.test(hostStoreId) ||
+      binding.targets.some(({ initialized }) => initialized) ||
+      !result.targets.some(({ initialized }) => initialized)
+    )
+      return result;
+    volumeProgram(db.sqlite, [
+      {
+        mode: 'run',
+        sql: `UPDATE worker_storage_bindings SET host_store_id = ?
+      WHERE storage_ref = ? AND revision = ? AND host_store_id IS NULL`,
+        parameters: [hostStoreId, result.storageRef, result.revision],
+        expectChanges: 1,
+      },
+    ]);
+    return getWorkerStorageBinding(db, { storageRef: binding.storageRef })!;
   }
   if (input.kind !== 'purge-pending') return applyLocalWorkerStorageBinding(db, input, admitted);
   assertControlProductWriter(db.sqlite);
