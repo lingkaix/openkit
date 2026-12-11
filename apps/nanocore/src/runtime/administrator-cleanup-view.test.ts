@@ -831,6 +831,63 @@ describe('administrator runtime cleanup view', () => {
     expect(JSON.stringify(result)).not.toContain(PRIVATE);
   });
 
+  it('A1 (S1/SC-36): Harness creation cannot publish a Ready Sandbox without V1', async () => {
+    const { coreDb } = await fixture();
+    const id = 'sandbox_without_v1';
+    const [outcome] = await Promise.allSettled([sandbox(coreDb, id)]);
+    expect.soft(outcome?.status).toBe('rejected');
+    expect(
+      nativeFixture(coreDb)
+        .sqlite.prepare(`SELECT lifecycle_state FROM sandbox_runtime_records
+      WHERE sandbox_runtime_id = ?`)
+        .get(id)
+    ).toBeUndefined();
+  });
+
+  it.each([
+    ['allocating', 'allocating', 'accepting', 'clean'],
+    ['lost', 'unknown', 'draining', 'unknown'],
+  ])(
+    'A12 (S3/L0): shows Sandbox %s/%s in administrator cleanup',
+    async (lifecycleState, healthState, drainState, cleanupState) => {
+      const input = await fixture();
+      const id = 'sandbox_cleanup_pending';
+      nativeFixture(input.coreDb)
+        .sqlite.prepare(`INSERT INTO sandbox_runtime_records (
+      sandbox_runtime_id, runtime_target_id, origin_physical_epoch, sandbox_binding_ref,
+      sandbox_integration_binding_ref, sandbox_compatibility_key, image_digest,
+      environment_class, max_open_sessions, max_harnesses, max_active_turns,
+      lifecycle_state, health_state, drain_state, cleanup_state, created_at, updated_at,
+      create_request_id, alloc_deadline_at
+    ) SELECT ?, target_id, physical_epoch, 'sandbox_binding_pending', 'integration_pending',
+      ?, ?, 'shared-worker', 64, 8, 1, ?, ?, ?, ?, ?, ?, 'create_pending', ?
+      FROM nanohost_runtime_targets WHERE target_id = 'target_cleanup'`)
+        .run(
+          id,
+          'd'.repeat(64),
+          `sha256:${'c'.repeat(64)}`,
+          lifecycleState,
+          healthState,
+          drainState,
+          cleanupState,
+          CREATED,
+          CREATED,
+          NOW
+        );
+      const result = await read(input);
+      expect.soft(result.sources.find(({ source }) => source === 'sandbox-runtime')).toMatchObject({
+        availability: 'available',
+      });
+      expect(result.items).toContainEqual(
+        expect.objectContaining({
+          source: 'sandbox-runtime',
+          target: expect.objectContaining({ sandboxRuntimeId: id }),
+          state: expect.objectContaining({ lifecycleState, healthState }),
+        })
+      );
+    }
+  );
+
   it('withholds identifiers when required source Workspace authority is absent', async () => {
     const input = await fixture();
     await populate(input.coreDb);

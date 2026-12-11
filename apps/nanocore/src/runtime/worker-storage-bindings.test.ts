@@ -48,6 +48,7 @@ import {
   markWorkerStoragePurgePending,
   releaseWorkerStorageAttachment,
   reserveWorkerStorageAttachment,
+  type SandboxVolumeAllocationInput,
   selectWorkerStorageBinding,
   settleWorkerStoragePurge,
   type WorkerStorageContributor,
@@ -63,13 +64,17 @@ const purgeRace = vi.hoisted(() => ({
   queueEntryId: 'queue-purge-reference-race',
   posts: 0,
 }));
+const lostAllocationReply = vi.hoisted(() => ({
+  storageRef: undefined as string | undefined,
+  dropped: undefined as Int32Array | undefined,
+}));
 vi.mock('node:worker_threads', async (load) => {
   const actual = await load<typeof import('node:worker_threads')>();
   return {
     ...actual,
     Worker: class extends actual.Worker {
       constructor(filename: string | URL, options?: WorkerOptions) {
-        if (!purgeRace.signal) {
+        if (!purgeRace.signal && !lostAllocationReply.storageRef) {
           super(filename, options);
         } else {
           // Observe the real successful reply after its covering FULL COMMIT.
@@ -77,9 +82,16 @@ vi.mock('node:worker_threads', async (load) => {
           const prelude = `
             const { parentPort, workerData } = require('node:worker_threads');
             const post = parentPort.postMessage;
-            const signal = new Int32Array(workerData.purgeRaceSignal);
+            const signal = workerData.purgeRaceSignal && new Int32Array(workerData.purgeRaceSignal);
             parentPort.postMessage = function(value, ...args) {
-              if (value?.operation === 'transition' && value.status === 'ok' &&
+              if (workerData.lostStorageRef && value?.operation === 'nanohost-owner' &&
+                  value.status === 'ok' && value.result?.kind === 'worker-storage-binding' &&
+                  value.result.value?.storageRef === workerData.lostStorageRef &&
+                  Atomics.compareExchange(workerData.droppedAllocationReply, 0, 0, 1) === 0) {
+                // Exit after the original FULL commit, before the reply reaches Main.
+                process.exit(19);
+              }
+              if (signal && value?.operation === 'transition' && value.status === 'ok' &&
                   value.result?.kind === 'queue' &&
                   value.result.entry.queueEntryId === workerData.purgeRaceQueueEntryId) {
                 Atomics.store(signal, 0, 1);
@@ -98,6 +110,8 @@ vi.mock('node:worker_threads', async (load) => {
               ...options?.workerData,
               purgeRaceSignal: purgeRace.signal,
               purgeRaceQueueEntryId: purgeRace.queueEntryId,
+              lostStorageRef: lostAllocationReply.storageRef,
+              droppedAllocationReply: lostAllocationReply.dropped,
             },
           });
         }
@@ -130,6 +144,7 @@ vi.mock('node:worker_threads', async (load) => {
 });
 
 const NOW = '2026-09-10T00:00:00.000Z';
+const HOST_EPOCH = 'hepoch_019af584-0000-7abc-8123-456789abcdef';
 const LAYOUT: WorkerStorageLayout = {
   family: 'openkit-worker',
   version: '1',
@@ -168,8 +183,31 @@ async function createCoreDb(): Promise<CoreDb> {
            predecessor_fenced, ready, fresh_empty, physical_epoch, observed_at, slot_count
          ) VALUES ('target_1', 'identity_1', 'deployment_1', 1, 1, 1, 1, ?, ?, 1)`
     )
-    .run('hepoch_019af584-0000-7abc-8123-456789abcdef', NOW);
+    .run(HOST_EPOCH, NOW);
   return coreDb;
+}
+
+function sandboxAllocation(seed: string): SandboxVolumeAllocationInput {
+  return {
+    sandboxRuntimeId: `incarnation_${seed}`,
+    sandboxBindingRef: `sandbox_${seed}`,
+    sandboxIntegrationBindingRef: `integration_${seed}`,
+    sandboxCompatibilityKey: `compatibility_${seed}`,
+    originPhysicalEpoch: HOST_EPOCH,
+    imageDigest: `sha256:${'a'.repeat(64)}`,
+    createRequestId: `create_${seed}`,
+    allocDeadlineAt: '2026-09-10T00:05:00.000Z',
+    maxActiveTurns: 1,
+  };
+}
+
+function readAllocatedSandbox(coreDb: CoreDb, sandboxRuntimeId: string) {
+  return bindingDb(coreDb)
+    .sqlite.prepare(`SELECT sandbox_binding_ref AS sandboxBindingRef,
+      origin_physical_epoch AS originPhysicalEpoch, create_request_id AS createRequestId,
+      alloc_deadline_at AS allocDeadlineAt, lifecycle_state AS state
+      FROM sandbox_runtime_records WHERE sandbox_runtime_id = ?`)
+    .get(sandboxRuntimeId);
 }
 
 /** Drains the native owner before closing the Main view of its Core database. */
@@ -460,64 +498,137 @@ describe('Worker storage bindings', () => {
     }
   });
 
-  it('creates and reserves one association atomically through the native owner', async () => {
-    let coreDb = await createCoreDb();
-    const dataRoot = coreDb.dataRoot;
-    try {
-      const input = reservation(undefined, 'atomic');
-      const { owner } = await admitAttachmentFixture(coreDb, input);
-      coreDb.sqlite.exec('PRAGMA query_only = ON');
-      const reserved = await createAndReserveWorkerStorageAttachment(coreDb, input, owner);
+  it('SC-36 (V1/S1, P2/L0): publishes the original Create with Attached Volume before Ready', async () => {
+    const coreDb = await createCoreDb();
+    const allocation = sandboxAllocation('atomic');
+    const input = { ...reservation(undefined, 'atomic'), sandboxAllocation: allocation };
+    const { owner, activate } = await admitAttachmentFixture(coreDb, input);
+    coreDb.sqlite.exec('PRAGMA query_only = ON');
+    const allocated = await createAndReserveWorkerStorageAttachment(coreDb, input, owner);
 
-      expect(reserved).toMatchObject({
-        attachmentGeneration: 1,
-        currentAgentSessionId: 'session_atomic',
-        contributors: [
-          expect.objectContaining({
-            attachmentGeneration: 1,
-            threadId: 'thread_atomic',
-          }),
-        ],
-        revision: 2,
-        state: 'reserved',
-      });
-      await closeCoreDb(coreDb);
-      coreDb = openCoreDb(dataRoot);
-      expect(
-        getWorkerStorageBinding(bindingDb(coreDb), { storageRef: reserved.storageRef })
-      ).toEqual(reserved);
-    } finally {
-      await closeCoreDb(coreDb);
-    }
+    expect(allocated).toMatchObject({
+      attachmentGeneration: 1,
+      currentAgentSessionId: 'session_atomic',
+      currentSandboxBindingRef: allocation.sandboxBindingRef,
+      contributors: [{ attachmentGeneration: 1, threadId: 'thread_atomic' }],
+      revision: 2,
+      state: 'attached',
+    });
+    expect(getWorkerStorageBinding(bindingDb(coreDb), allocated)).toEqual(allocated);
+    const original = {
+      sandboxBindingRef: allocation.sandboxBindingRef,
+      originPhysicalEpoch: allocation.originPhysicalEpoch,
+      createRequestId: allocation.createRequestId,
+      allocDeadlineAt: allocation.allocDeadlineAt,
+    };
+    expect(readAllocatedSandbox(coreDb, allocation.sandboxRuntimeId)).toEqual({
+      ...original,
+      state: 'allocating',
+    });
+
+    const ready = await activate({
+      attachmentGeneration: allocated.attachmentGeneration,
+      expectedRevision: allocated.revision,
+      sandboxBindingRef: allocation.sandboxBindingRef,
+      createOriginPhysicalEpoch: allocation.originPhysicalEpoch,
+      storageRef: allocated.storageRef,
+      targets: allocated.targets.map((target) => ({ ...target, initialized: true })),
+    });
+    expect(ready).toMatchObject({
+      attachmentGeneration: allocated.attachmentGeneration,
+      currentSandboxBindingRef: allocation.sandboxBindingRef,
+      state: 'attached',
+    });
+    expect(readAllocatedSandbox(coreDb, allocation.sandboxRuntimeId)).toEqual({
+      ...original,
+      state: 'open',
+    });
   });
 
-  it('publishes an existing binding reservation through the native owner while Main is query-only', async () => {
+  it('SC-36 (V1, P2/L0): attaches an existing Ready Volume only if Sandbox allocation commits', async () => {
     const coreDb = await createCoreDb();
+    const binding = createBinding(coreDb);
+    const allocation = sandboxAllocation('native_owner');
+    const input = {
+      ...selection(binding),
+      agentSessionId: 'session_native_owner',
+      runtimeTargetId: 'target_1',
+      sandboxAllocation: allocation,
+    };
+    const { reserve } = await admitAttachmentFixture(coreDb, input);
+    coreDb.sqlite.exec('PRAGMA query_only = ON');
+    bindingDb(
+      coreDb
+    ).sqlite.exec(`CREATE TRIGGER reject_allocation BEFORE INSERT ON sandbox_runtime_records
+      BEGIN SELECT RAISE(ABORT, 'fixture allocation write failed'); END`);
+    await expect(reserve(input)).rejects.toThrow('Control database writer operation failed.');
+    expect(getWorkerStorageBinding(bindingDb(coreDb), binding)).toEqual(binding);
+    expect(readAllocatedSandbox(coreDb, allocation.sandboxRuntimeId)).toBeUndefined();
+    bindingDb(coreDb).sqlite.exec('DROP TRIGGER reject_allocation');
+
+    const allocated = await reserve(input);
+    expect(allocated).toMatchObject({
+      attachmentGeneration: binding.attachmentGeneration + 1,
+      currentAgentSessionId: 'session_native_owner',
+      currentSandboxBindingRef: allocation.sandboxBindingRef,
+      revision: binding.revision + 1,
+      state: 'attached',
+      storageRef: binding.storageRef,
+    });
+    expect(allocated.contributors.at(-1)).toMatchObject({ threadId: 'thread_1' });
+    expect(getWorkerStorageBinding(bindingDb(coreDb), binding)).toEqual(allocated);
+    expect(readAllocatedSandbox(coreDb, allocation.sandboxRuntimeId)).toMatchObject({
+      createRequestId: allocation.createRequestId,
+      state: 'allocating',
+    });
+  });
+
+  it('A1 (V1/SC-36): refuses a Volume attachment without Sandbox(Allocating)', async () => {
+    const coreDb = await createCoreDb();
+    const input = { ...reservation(undefined, 'half_volume'), storageRef: 'storage_half_volume' };
+    const { owner } = await admitAttachmentFixture(coreDb, input);
+    // Deliberately exercise the runtime boundary with the allocation field omitted.
+    const outcome = await Promise.allSettled([
+      Reflect.apply(createAndReserveWorkerStorageAttachment, undefined, [coreDb, input, owner]),
+    ]);
+    expect.soft(outcome[0]?.status).toBe('rejected');
+    expect(getWorkerStorageBinding(bindingDb(coreDb), input)).toBeNull();
+  });
+
+  it('A3 (P2/L0): recovers a lost allocation reply by the original Create key', async () => {
+    const allocation = sandboxAllocation('lost_reply');
+    const storageRef = 'storage_lost_reply';
+    const dropped = new Int32Array(new SharedArrayBuffer(4));
+    lostAllocationReply.storageRef = storageRef;
+    lostAllocationReply.dropped = dropped;
     try {
-      const binding = createBinding(coreDb);
+      const coreDb = await createCoreDb();
       const input = {
-        ...selection(binding),
-        agentSessionId: 'session_native_owner',
-        runtimeTargetId: 'target_1',
+        ...reservation(undefined, 'lost_reply'),
+        storageRef,
+        sandboxAllocation: allocation,
       };
       const { owner } = await admitAttachmentFixture(coreDb, input);
-      coreDb.sqlite.exec('PRAGMA query_only = ON');
-
-      const reserved = await reserveWorkerStorageAttachment(coreDb, input, owner);
-
-      expect(reserved).toMatchObject({
-        attachmentGeneration: binding.attachmentGeneration + 1,
-        currentAgentSessionId: 'session_native_owner',
-        revision: binding.revision + 1,
-        state: 'reserved',
-        storageRef: binding.storageRef,
-      });
-      expect(reserved.contributors.at(-1)).toMatchObject({ threadId: 'thread_1' });
+      const [outcome] = await Promise.allSettled([
+        createAndReserveWorkerStorageAttachment(coreDb, input, owner),
+      ]);
+      expect(Atomics.load(dropped, 0)).toBe(1);
       expect(
-        getWorkerStorageBinding(bindingDb(coreDb), { storageRef: binding.storageRef })
-      ).toEqual(reserved);
+        bindingDb(coreDb)
+          .sqlite.prepare(`SELECT sandbox_runtime_id AS sandboxRuntimeId,
+        lifecycle_state AS state FROM sandbox_runtime_records WHERE create_request_id = ?`)
+          .all(allocation.createRequestId)
+      ).toEqual([{ sandboxRuntimeId: allocation.sandboxRuntimeId, state: 'allocating' }]);
+      const committed = getWorkerStorageBinding(bindingDb(coreDb), { storageRef });
+      expect(committed).toMatchObject({
+        attachmentGeneration: 1,
+        currentSandboxBindingRef: allocation.sandboxBindingRef,
+        state: 'attached',
+      });
+      expect(outcome).toEqual({ status: 'fulfilled', value: committed });
     } finally {
-      await closeCoreDb(coreDb);
+      lostAllocationReply.storageRef = undefined;
+      lostAllocationReply.dropped = undefined;
     }
   });
 

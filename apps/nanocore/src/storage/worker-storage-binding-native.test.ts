@@ -16,7 +16,7 @@ import {
   selectWorkerStorageBinding,
 } from '../runtime/worker-storage-binding-records.js';
 
-it('keeps an unproved attachment fenced across reopen while a disjoint binding can proceed', () => {
+it('P2/SC-36: holds an unproved Volume across reopen while disjoint V1 can proceed', () => {
   const root = mkdtempSync(join(tmpdir(), 'openkit-nanohost-storage-binding-'));
   const path = join(root, 'state.sqlite');
   const layout = {
@@ -125,7 +125,7 @@ it('keeps an unproved attachment fenced across reopen while a disjoint binding c
     expect(disjoint).toMatchObject({
       attachmentGeneration: 1,
       contributors: [{ storageRef: independent.storageRef }],
-      state: 'reserved',
+      state: 'attached',
     });
     expect(disjoint.targets[0]?.volumeRef).not.toBe(retained.targets[0]?.volumeRef);
     expect(getWorkerStorageBinding({ sqlite }, held)).toEqual(retained);
@@ -164,7 +164,7 @@ it('keeps an unproved attachment fenced across reopen while a disjoint binding c
     expect(successor).toMatchObject({
       attachmentGeneration: retained.attachmentGeneration + 1,
       currentAgentSessionId: successorFacts.agentSessionId,
-      state: 'reserved',
+      state: 'attached',
       targets: retained.targets,
     });
     expect(() =>
