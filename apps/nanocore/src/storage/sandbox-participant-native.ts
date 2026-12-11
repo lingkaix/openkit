@@ -1,8 +1,4 @@
-import {
-  isEntityId,
-  verifyLifecycleGate,
-  verifyObjectFactGate,
-} from '@openkit/protocol';
+import { isEntityId, verifyLifecycleGate, verifyObjectFactGate } from '@openkit/protocol';
 import type Database from 'better-sqlite3';
 import { nanoHostSandboxId } from '../runtime/nanohost-effect-identity.js';
 import { commitInSingleFileTransaction } from './lifecycle-commit-p03.js';
@@ -159,10 +155,17 @@ export function settleP3UnknownOperationInTransaction(
             readonly resultFingerprint: string | null;
           }
         | undefined;
-      if (!harness || harness.operationId !== input.operationId || harness.operationSequence !== input.sequence) {
+      if (
+        !harness ||
+        harness.operationId !== input.operationId ||
+        harness.operationSequence !== input.sequence
+      ) {
         throw new Error('P3 late settlement does not match the exact original operation.');
       }
-      if (harness.operationState === 'settled' && harness.resultFingerprint === input.resultFingerprint) {
+      if (
+        harness.operationState === 'settled' &&
+        harness.resultFingerprint === input.resultFingerprint
+      ) {
         return { kind: 'idempotent', value: 'replayed' as const };
       }
       if (harness.operationState !== 'unknown' && harness.operationState !== 'dispatched') {
@@ -318,7 +321,10 @@ export function joinSandboxParticipantInTransaction(
           input.participantId
         ) as { readonly state: string; readonly originalLaunchRef: string } | undefined;
       if (existing) {
-        if (existing.state === 'claimed' && existing.originalLaunchRef === input.originalLaunchRef) {
+        if (
+          existing.state === 'claimed' &&
+          existing.originalLaunchRef === input.originalLaunchRef
+        ) {
           return {
             kind: 'idempotent',
             value: { membershipRevision: sandbox.membershipRevision, transitionedToInUse: false },
@@ -344,7 +350,9 @@ export function joinSandboxParticipantInTransaction(
         target.predecessorFenced !== 1 ||
         target.physicalEpoch !== sandbox.originPhysicalEpoch
       ) {
-        throw new Error('SandboxParticipant JOIN requires an Online Host on origin_physical_epoch.');
+        throw new Error(
+          'SandboxParticipant JOIN requires an Online Host on origin_physical_epoch.'
+        );
       }
       const counts = db
         .prepare(
@@ -596,6 +604,8 @@ export function closeSandboxParticipantInTransaction(
     readonly sandboxRuntimeId: string;
     readonly participantId: string;
     readonly phase: 'begin' | 'dispose';
+    /** Original S12/S13 cover committed by the enclosing whole-Stop transaction. */
+    readonly wholeStopOriginalKey?: string;
     readonly idleExpiresAt?: string;
     readonly timestamp: string;
   }
@@ -624,7 +634,8 @@ export function closeSandboxParticipantInTransaction(
       }
       const member = db
         .prepare(
-          `SELECT state, workspace_id AS workspaceId, db_generation AS dbGeneration
+          `SELECT state, workspace_id AS workspaceId, db_generation AS dbGeneration,
+                  task_id AS taskId, run_occurrence_id AS runOccurrenceId
            FROM sandbox_participants
            WHERE (? IS NULL OR workspace_id = ?) AND (? IS NULL OR db_generation = ?)
              AND sandbox_id = ? AND sandbox_incarnation = ? AND participant_id = ?`
@@ -638,7 +649,13 @@ export function closeSandboxParticipantInTransaction(
           input.sandboxRuntimeId,
           input.participantId
         ) as
-        | { readonly state: string; readonly workspaceId: string; readonly dbGeneration: number }
+        | {
+            readonly state: string;
+            readonly workspaceId: string;
+            readonly dbGeneration: number;
+            readonly taskId: string | null;
+            readonly runOccurrenceId: string;
+          }
         | undefined;
       if (!member) {
         throw new Error('SandboxParticipant row was not found.');
@@ -657,6 +674,8 @@ export function closeSandboxParticipantInTransaction(
             workspaceId: member.workspaceId,
             dbGeneration: member.dbGeneration,
             edgeId: 'J1' as 'J1' | 'J2',
+            taskId: member.taskId,
+            runOccurrenceId: member.runOccurrenceId,
             willReturnToReady: false,
           },
         };
@@ -691,6 +710,8 @@ export function closeSandboxParticipantInTransaction(
           workspaceId: member.workspaceId,
           dbGeneration: member.dbGeneration,
           edgeId: 'J2' as const,
+          taskId: member.taskId,
+          runOccurrenceId: member.runOccurrenceId,
           willReturnToReady,
         },
       };
@@ -765,7 +786,7 @@ export function closeSandboxParticipantInTransaction(
       );
       return { membershipRevision: nextRevision, returnedToReady: willReturnToReady };
     },
-    ({ sandbox, edgeId }, result) => ({
+    ({ sandbox, workspaceId, dbGeneration, taskId, runOccurrenceId, edgeId }, result) => ({
       originalKey: `participant-close:${input.participantId}:${edgeId}`,
       ownerModule: 'Execution' as const,
       objectName: 'SandboxParticipant',
@@ -776,6 +797,10 @@ export function closeSandboxParticipantInTransaction(
         participantId: input.participantId,
         membershipRevision: result.membershipRevision,
         returnedToReady: result.returnedToReady,
+        ...(edgeId === 'J2' ? { workspaceId, dbGeneration, taskId, runOccurrenceId } : {}),
+        ...(edgeId === 'J2' && input.wholeStopOriginalKey
+          ? { wholeStopOriginalKey: input.wholeStopOriginalKey }
+          : {}),
       },
       committedAt: input.timestamp,
     })
@@ -870,7 +895,9 @@ export function adoptIdleSandboxInTransaction(
       }
       // Step 2: require pre-boot original-census witness before first JOIN/BIND.
       if (!input.preBootOriginalCensusWitnessVerified) {
-        throw new Error('Idle Sandbox adoption requires verified pre-boot original-census witness.');
+        throw new Error(
+          'Idle Sandbox adoption requires verified pre-boot original-census witness.'
+        );
       }
       // Step 3: re-read Host Epoch at publication inside the deciding transaction.
       const target = db

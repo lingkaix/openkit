@@ -347,7 +347,7 @@ export function completeSandboxStopAtomicInTransaction(
         });
       }
     },
-    (db, { row, closingMembers }) => {
+    (db, { row, closingMembers, originalKey }) => {
       db.prepare(
         `UPDATE sandbox_runtime_records
          SET lifecycle_state = 'stopped', health_state = 'unknown', drain_state = 'draining',
@@ -369,6 +369,7 @@ export function completeSandboxStopAtomicInTransaction(
           sandboxRuntimeId: row.sandboxRuntimeId,
           participantId: member.participantId,
           phase: 'dispose',
+          wholeStopOriginalKey: originalKey,
           timestamp: input.timestamp,
         });
       }

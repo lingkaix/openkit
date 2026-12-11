@@ -302,12 +302,12 @@ it('A8/SC-17: S12, J2 and V2 commit together after verified cleanup readback', a
     sqlite
       .prepare(`INSERT INTO sandbox_participants (
       workspace_id, db_generation, sandbox_id, sandbox_incarnation, participant_id,
-      agent_session_id, agent_id, thread_id, turn_id, run_occurrence_id, principal_id,
+      agent_session_id, agent_id, thread_id, turn_id, run_occurrence_id, task_id, principal_id,
       role, sharing_group, exposure_digest, exposure_version, physical_group_id,
       original_launch_ref, launch_spec_digest, original_placement_ref, attempt_id,
       agent_session_runtime_binding_id, harness_instance_id, harness_sequence, state, schema_version
     ) VALUES ('workspace', 1, ?, ?, 'member', 'session', 'agent', 'thread', 'turn', 'run',
-      'principal', 'harness', 'group', 'digest', '1', 'physical-group', 'launch',
+      'task', 'principal', 'harness', 'group', 'digest', '1', 'physical-group', 'launch',
       'spec', 'placement', 'attempt', 'session-binding', 'harness', 1, 'closing', 1)`)
       .run(locator, f.sandboxRuntimeId);
   });
@@ -341,6 +341,9 @@ it('A8/SC-17: S12, J2 and V2 commit together after verified cleanup readback', a
   );
   expect(() => stop(true)).toThrow('fixture V2 write failed');
   expect({ sandbox: f.sandbox(), member: member(), volume: f.volume() }).toEqual(before);
+  const memberReceipt = () =>
+    f.owner.read((sqlite) => readDurableOriginalCommitByKey(sqlite, 'participant-close:member:J2'));
+  expect(memberReceipt()).toBeNull();
   f.owner.setup((sqlite) => sqlite.exec('DROP TRIGGER abort_volume_release'));
 
   stop(true);
@@ -352,6 +355,21 @@ it('A8/SC-17: S12, J2 and V2 commit together after verified cleanup readback', a
     currentSandboxBindingRef: null,
     attachmentGeneration: before.volume.attachmentGeneration,
   });
+  const receipt = memberReceipt();
+  expect(receipt).toMatchObject({ committedState: 'Disposed', edgeId: 'J2' });
+  const intent = JSON.parse(receipt!.intentJson);
+  expect(intent).toMatchObject({
+    workspaceId: 'workspace',
+    dbGeneration: 1,
+    taskId: 'task',
+    runOccurrenceId: 'run',
+    participantId: 'member',
+    sandboxRuntimeId: f.sandboxRuntimeId,
+    wholeStopOriginalKey: `stop-complete:${f.sandboxRuntimeId}`,
+  });
+  expect(
+    f.owner.read((sqlite) => readDurableOriginalCommitByKey(sqlite, intent.wholeStopOriginalKey))
+  ).toMatchObject({ objectName: 'Sandbox', committedState: 'Stopped', edgeId: 'S12' });
 });
 
 it('S12/V2 (lane-C 8-05): proved factory cleanup commits Stopped and idle for the original writer', async () => {
