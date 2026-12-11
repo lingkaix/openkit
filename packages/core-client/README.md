@@ -75,9 +75,9 @@ The App-update response fixtures in `src/client.test.ts` include the complete ap
 
 `client.operations['vault.secret-create']`, `client.operations['vault.secret-rotate']`, `client.operations['vault.secret-revoke']`, `client.operations['vault.grant-create']`, and `client.operations['vault.grant-revoke']` project deployment-admin workspace secret management. Secret material appears only in POST request bodies; result schemas contain metadata only.
 
-`client.operations['conversation.navigation']` validates the selected-Workspace conversation activity projection, including optional `limit` and opaque `cursor` inputs and `nextCursor` continuation; NanoCore owns ordering, current activity classification, and viewer-relative attention.
+`client.operations['conversation.navigation']` validates the selected-Workspace conversation activity projection, including optional `limit` and opaque `cursor` inputs and `nextCursor` continuation; NanoCore owns ordering, current activity classification, and viewer-relative attention (`docs/core/architecture.md`).
 
-`client.operations['worker.list']` reads the selected-Workspace current Worker projection, including exact recorded work and separately labeled package preference and last-used model. NanoCore owns Thread visibility and the additional audit permission for usage; the client validates the response without joining records or exposing hidden runtime identity.
+`client.operations['worker.list']` reads the selected-Workspace current Worker projection, including exact recorded work and separately labeled package preference and last-used model. NanoCore owns Thread visibility and the additional audit permission for usage; the client validates the response without joining records or exposing hidden runtime identity (`docs/core/architecture.md`).
 
 ## Native Environment Administration
 
@@ -85,7 +85,7 @@ The App-update response fixtures in `src/client.test.ts` include the complete ap
 
 The private native environment configuration client discards inert additive response metadata, including nested status and environment identities, through the shared App API readers before returning the owned core.
 
-`operations['runtime.file-delete']` sends the strict Provider deletion command through the definition-derived JSON POST transport. It requires an exact Provider file ID and existing revision and maps the empty HTTP 204 response to logical `null`. NanoCore owns revocation and restart-required activation.
+`operations['runtime.file-delete']` sends the strict Provider deletion command through the definition-derived JSON POST transport. It requires an exact Provider file ID and existing revision and maps the empty HTTP 204 response to logical `null`. NanoCore owns revocation and restart-required activation (`docs/core/architecture.md`).
 
 `client.operations['usage.read']` preserves the Workspace-authorized redacted `routeLineage` projection from the shared App schema. The administrator CLI `usage.read` operation returns that same client reader result; remote MCP separately projects the native Usage owner. Neither projection rebuilds private Provider lineage.
 

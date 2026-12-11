@@ -43,7 +43,7 @@ DATA_ROOT/
         data-sources.jsonc
 ```
 
-The Workspace product row is authoritative for Workspace metadata. The kernel registry owns the owner relationship and lifecycle revision. Editable settings live in `workspace.jsonc`.
+The Workspace product row is authoritative for Workspace metadata. The kernel registry owns the owner relationship and lifecycle revision (`docs/core/storage.md`). Editable settings live in `workspace.jsonc`.
 
 ### Database Owners
 
