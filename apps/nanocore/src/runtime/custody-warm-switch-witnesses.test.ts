@@ -8,7 +8,7 @@
  * acknowledgement is outstanding and Core refuses the late carriage. These witnesses drive real
  * native admission through the existing native task fixture; only placement effects are modeled.
  */
-import { createHash, randomBytes } from 'node:crypto';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -16,6 +16,7 @@ import type { WorkspaceMcpServerCatalog } from '@openkit/config-schema';
 import { deriveEntityId } from '@openkit/protocol';
 import { describe, expect, it, vi } from 'vitest';
 
+import { currentSchedulerAdmissionWorkspaceAuthority } from '../auth/operation-authorizer.js';
 import {
   createInMemoryRuntimeConfigSnapshot,
   loadRuntimeConfig,
@@ -25,7 +26,10 @@ import { commandRequestExpiresAt, commandRequestKey, type FsStore } from '../lib
 import { TurnStartValidationError } from '../operation-error.js';
 import { PolicyInterception } from '../policy/interception.js';
 import { ProviderRegistry } from '../providers/registry.js';
-import type { createSchedulerAdmissionEntry } from '../scheduler-records.js';
+import {
+  type createSchedulerAdmissionEntry,
+  requireSchedulerExecutionAttemptAdmissionContext,
+} from '../scheduler-records.js';
 import { shutdownControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
 import { readOriginalWorkerRetirementMemberClaim } from '../storage/core-journal-native.js';
 import { type CoreDb, openAdmittedWorkspaceReadDb } from '../storage/db.js';
@@ -57,14 +61,17 @@ import {
 import { createNativeTaskAdmissionFixture } from '../test-support/native-task-admission.js';
 import { createTestQueueEntry } from '../test-support/scheduler-admissions.js';
 import {
+  postStockNanoHost,
   stockCreateReceipt,
   stockReleasedWriterInspection,
+  withStockNanoHostStopPeer,
 } from '../test-support/stock-nanohost-peer.js';
 import {
   closeTestCoreDb,
   createTestCoreDb,
   disposeTestStore,
   recordTestExposedAttempt,
+  recordTestWorkspaceMember,
 } from '../test-support/store.js';
 import {
   countAgentSessionRuntimeBindings,
@@ -85,7 +92,13 @@ import {
   listVaultInjectionReceipts,
 } from '../vault-injection-receipts.js';
 import { recordWorkspaceOwnerMembership } from '../workspace-membership.js';
-import { requireSchedulerExecutionAttempt } from './execution-attempts.js';
+import { getWorkspaceMember } from '../workspace-sharing.js';
+import { createWorkspaceSharingOperationImplementations } from '../workspace-sharing-operations.js';
+import {
+  closeSchedulerExecutionAttemptWithoutEffects,
+  listSchedulerExecutionAttemptsForTurn,
+  requireSchedulerExecutionAttempt,
+} from './execution-attempts.js';
 import type { SchedulerRetirementSelection } from './execution-step-journal.js';
 import { commandInputHash } from './idempotent-command.js';
 import { readOriginalNanoHostEffectCensus } from './nanohost-create-journal.js';
@@ -100,7 +113,9 @@ import { getNanoHostRuntimeTarget } from './nanohost-runtime-target.js';
 import type { NanoHostSessionEffectRequest } from './nanohost-session-dispatch.js';
 import { getWorkerBackendSession } from './worker-backend-session-records.js';
 import { WorkerControlGatewayError } from './worker-control-gateway.js';
+import { WorkerGovernanceCapacityUnavailableError } from './worker-governance-backend.js';
 import { getWorkerStorageBinding } from './worker-storage-binding-records.js';
+import { markWorkerStorageAttachmentUnknown } from './worker-storage-bindings.js';
 import { listWorkspaceReconciliationRecords } from './workspace-reconciliation-read.js';
 
 /** Counts capture-gate runs on Main; the storage worker runs the gate for every NanoHost owner. */
@@ -418,7 +433,8 @@ async function createWarmSwitchFixture(
     name: string,
     resources: Resources,
     otherThread = false,
-    reuseAgentSessionId?: string
+    reuseAgentSessionId?: string,
+    requesterUserId = ownerUserId
   ) {
     const admittedThreadId = otherThread
       ? (await store.createThread(DEMO_WORKSPACE_ID, `Separate custody Thread ${name}`)).id
@@ -426,7 +442,7 @@ async function createWarmSwitchFixture(
     configuration = snapshot(resources);
     const index = ordinal++;
     const requestId = testEntityId('tu', `custody-${label}-request-${index}`).slice(3);
-    const triggerActor = { kind: 'user' as const, id: ownerUserId };
+    const triggerActor = { kind: 'user' as const, id: requesterUserId };
     const entry = await createTestQueueEntry(coreDb, {
       backendId: 'nanohost',
       queueEntryId: `queue:custody-${label}-${index}`,
@@ -656,7 +672,9 @@ describe('Astra custody mounted-file regressions', () => {
 async function observeNextEpoch(
   f: Awaited<ReturnType<typeof createWarmSwitchFixture>>,
   creatorAttemptId: string,
-  inspect = stockReleasedWriterInspection
+  inspect: (
+    ...args: Parameters<typeof stockReleasedWriterInspection>
+  ) => unknown = stockReleasedWriterInspection
 ) {
   const { attachment, binding } = readAdmittedTestNanoHost(f.coreDb, (sqlite) => {
     const attachment = getWorkerBackendSession({ sqlite }, creatorAttemptId)?.originalPlacement
@@ -683,14 +701,15 @@ async function observeNextEpoch(
     deploymentId: original.deploymentId,
     observedAt: new Date().toISOString(),
   });
-  await transitionTestNativeRuntimeTarget(f.coreDb, {
+  const physicalEpoch = testEntityId('hepoch', 'astra-epoch-successor');
+  const successor = await transitionTestNativeRuntimeTarget(f.coreDb, {
     kind: 'ready',
     targetId: next.targetId,
     identityId: next.identityId,
     deploymentId: next.deploymentId,
     connectionGeneration: next.connectionGeneration,
     observedAt: new Date().toISOString(),
-    physicalEpoch: testEntityId('hepoch', 'astra-epoch-successor'),
+    physicalEpoch,
     ready: true,
     freshEmpty: true,
     predecessorFenced: true,
@@ -707,6 +726,7 @@ async function observeNextEpoch(
       return inspect(request, binding);
     });
   return {
+    observer: { ...successor, physicalEpoch },
     inspections,
     originalWriter: {
       storageRef: attachment.storageRef,
@@ -989,6 +1009,207 @@ describe('Astra custody original retirement regressions', () => {
             expect(f.effects('sandbox.create')).toHaveLength(createsBefore);
             expect(readStorage()).toEqual(retained);
           }
+        } finally {
+          observation.restore();
+        }
+      } finally {
+        await f.dispose();
+      }
+    },
+    60_000
+  );
+
+  // S5-EPOCH-G1 and S13: use authenticated HTTP/2, which commits the first write, not a dry poll.
+  it.each(['current', 'stale writer', 'closed admission', 'revoked launch'] as const)(
+    'R0-P13: dispatches the prior-Epoch writer read only while retirement authority is current (%s)',
+    async (authority) => {
+      const f = await createWarmSwitchFixture(`astra-writer-carriage-${authority}`);
+      try {
+        const original = await f.admit('a', A);
+        await original.complete();
+        const incarnation = f.incarnationOf(original.attempt.attemptId);
+        type Inspection = Parameters<typeof stockReleasedWriterInspection>;
+        let sendInspection: (...args: Inspection) => Promise<unknown>;
+        const observation = await observeNextEpoch(f, original.attempt.attemptId, (...args) =>
+          sendInspection(...args)
+        );
+        try {
+          await withStockNanoHostStopPeer(
+            f.coreDb,
+            observation.observer,
+            async (dispatch, host) => {
+              const queued = Promise.withResolvers<Inspection>();
+              const abort = new AbortController();
+              sendInspection = (request, binding) => {
+                // Preserve the actual first-write owner proof. Cancellation only drains a red run.
+                const waiting = dispatch.effect({
+                  ...request,
+                  signal: request.signal
+                    ? AbortSignal.any([request.signal, abort.signal])
+                    : abort.signal,
+                });
+                queued.resolve([request, binding]);
+                return waiting;
+              };
+              const continuity = vi.spyOn(
+                f.native.executor.executionBackend!,
+                'prepareAgentSessionContinuity'
+              );
+              const creates = f.effects('sandbox.create').length;
+              const requester =
+                authority === 'revoked launch'
+                  ? testEntityId('usr', 'astra-writer-carriage-member')
+                  : undefined;
+              if (requester) recordTestWorkspaceMember(f.coreDb, DEMO_WORKSPACE_ID, requester);
+              const incoming = await f.prepareAdmission(
+                'next',
+                requester ? A : B,
+                true,
+                undefined,
+                requester
+              );
+              const admission = incoming.run();
+              void admission.catch(() => undefined);
+              try {
+                const [request, binding] = await Promise.race([
+                  queued.promise,
+                  admission.then(() => {
+                    throw new Error('Turn started without the writer read.');
+                  }),
+                ]);
+                if (requester) {
+                  const attempts = listSchedulerExecutionAttemptsForTurn(f.coreDb, incoming.entry);
+                  expect(attempts).toMatchObject([
+                    { phase: 'open', disposition: 'not_accepted', operationId: null },
+                  ]);
+                  const attemptId = attempts[0]!.attemptId;
+                  const saved = requireSchedulerExecutionAttemptAdmissionContext(
+                    f.coreDb,
+                    attemptId
+                  );
+                  expect(saved.workerStorageChoice).toBeNull();
+                  const launchAuthority = () =>
+                    currentSchedulerAdmissionWorkspaceAuthority(
+                      f.coreDb,
+                      saved,
+                      'runtime.launch',
+                      true
+                    );
+                  expect(launchAuthority()).toBe('member');
+                  const member = getWorkspaceMember(f.coreDb, saved.workspaceId, requester)!;
+                  const sharing = createWorkspaceSharingOperationImplementations({
+                    coreDb: f.coreDb,
+                    store: f.store,
+                    inflightCommands: new WeakMap(),
+                  });
+                  const result = await sharing['workspace.leave'](
+                    {
+                      workspaceId: saved.workspaceId,
+                      expectedRevision: member.revision,
+                      requestId: randomUUID(),
+                    },
+                    {
+                      kind: 'public',
+                      actor: { kind: 'local', userId: requester },
+                      actorRef: { kind: 'user', id: requester },
+                      scope: { kind: 'workspace', workspaceId: saved.workspaceId },
+                    }
+                  );
+                  expect(result.member.status).toBe('removed');
+                  expect(launchAuthority()).toBeNull();
+                  expect(requireSchedulerExecutionAttempt(f.coreDb, attemptId).phase).toBe('open');
+                  expect(readSandboxRuntimeDrainState(f.coreDb, incarnation)).toBeDefined();
+                } else if (authority === 'closed admission') {
+                  // The admission had authority at enqueue, but cannot carry the read after closure.
+                  const attempts = listSchedulerExecutionAttemptsForTurn(f.coreDb, incoming.entry);
+                  expect(attempts).toMatchObject([
+                    { phase: 'open', disposition: 'not_accepted', operationId: null },
+                  ]);
+                  const closed = await closeSchedulerExecutionAttemptWithoutEffects(f.coreDb, {
+                    attemptId: attempts[0]!.attemptId,
+                    noOutstandingEffects: true,
+                    cause: 'fixture-closed-before-writer-delivery',
+                  });
+                  expect(closed.phase).toBe('closed');
+                  expect(readSandboxRuntimeDrainState(f.coreDb, incarnation)).toBeDefined();
+                } else if (authority === 'stale writer') {
+                  // Invalidate the observed revision through the owner after enqueue, without
+                  // closing the authenticated Host connection or changing the physical Epoch.
+                  const owner = currentAdmittedTestNanoHostOwner(f.coreDb);
+                  if (!owner) throw new Error('Fixture has no Native storage owner.');
+                  const changed = await markWorkerStorageAttachmentUnknown(
+                    f.coreDb,
+                    {
+                      storageRef: binding.storageRef,
+                      attachmentGeneration: binding.attachmentGeneration,
+                      expectedRevision: binding.revision,
+                    },
+                    owner.workerStorageBinding
+                  );
+                  expect(changed.state).toBe('unknown');
+                }
+                const route = '/api/nanohost/transport/effects/storage.inspect';
+                const poll = await postStockNanoHost(host, route, {});
+                if (authority === 'current') {
+                  const missingProof = 'NanoHost effect first-write owner proof is unavailable.';
+                  expect(
+                    poll.status,
+                    poll.body.includes(missingProof)
+                      ? missingProof
+                      : 'the current writer command must be delivered on the Host poll'
+                  ).toBe(200);
+                  expect(JSON.parse(poll.body)).toEqual({
+                    ...observation.originalWriter,
+                    requestId: request.requestId,
+                  });
+                  expect(await postStockNanoHost(host, route, {})).toEqual({
+                    status: 204,
+                    body: '',
+                  });
+                  expect(
+                    await postStockNanoHost(
+                      host,
+                      `${route}/result`,
+                      stockReleasedWriterInspection(request, binding)
+                    )
+                  ).toEqual({ status: 204, body: '' });
+                  const next = await admission;
+                  expect(f.incarnationOf(next.attempt.attemptId)).not.toBe(incarnation);
+                  await next.complete();
+                  expect(f.store.getTurnById(incoming.entry.turnId).status).toBe('completed');
+                } else {
+                  expect(poll.status, `${authority} must not write a writer command`).not.toBe(200);
+                  expect(
+                    await postStockNanoHost(host, route, {}),
+                    'the refused command cannot be delivered on a later poll'
+                  ).toEqual({ status: 204, body: '' });
+                  await expect(admission).rejects.toThrow();
+                  const results = await Promise.allSettled(
+                    continuity.mock.results.map(({ value }) => value)
+                  );
+                  expect(results).toContainEqual({
+                    status: 'rejected',
+                    reason: expect.any(WorkerGovernanceCapacityUnavailableError),
+                  });
+                  if (!requester) {
+                    expect(f.store.getTurnById(incoming.entry.turnId).status).toBe(
+                      authority === 'closed admission' ? 'failed' : 'pending'
+                    );
+                  }
+                  expect(f.effects('sandbox.create')).toHaveLength(creates);
+                  expect(readSandboxRuntimeDrainState(f.coreDb, incarnation)).toBeDefined();
+                }
+                expect(observation.inspections).toEqual([observation.originalWriter]);
+                expect(
+                  f.effects('sandbox.delete').map(({ input }) => input.incarnationId)
+                ).not.toContain(incarnation);
+              } finally {
+                abort.abort();
+                await admission.catch(() => undefined);
+                continuity.mockRestore();
+              }
+            }
+          );
         } finally {
           observation.restore();
         }
