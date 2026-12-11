@@ -4695,7 +4695,7 @@ function requireUndeliveredRefusalSuccessor(
       .get(attemptId, attempt.turnId, attempt.agentSessionId) ||
     native
       .prepare(
-        "SELECT 1 FROM sandbox_runtime_records WHERE sandbox_binding_ref=? AND lifecycle_state<>'allocating'"
+        "SELECT 1 FROM sandbox_runtime_records WHERE sandbox_binding_ref=? AND lifecycle_state NOT IN ('allocating', 'stopped')"
       )
       .get(attempt.bindingRef) ||
     workspace.sqlite

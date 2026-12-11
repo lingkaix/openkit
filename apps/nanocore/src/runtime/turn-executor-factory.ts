@@ -2531,7 +2531,10 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
     }
     const retained = this.readNanoHost(({ sqlite }) =>
       sqlite
-        .prepare('SELECT 1 FROM sandbox_runtime_records WHERE sandbox_compatibility_key = ?')
+        .prepare(
+          `SELECT 1 FROM sandbox_runtime_records
+           WHERE sandbox_compatibility_key = ? AND lifecycle_state <> 'stopped'`
+        )
         .get(sandboxCompatibilityKey)
     );
     if (!retained) return null;
@@ -2565,7 +2568,8 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
         .prepare(
           `SELECT 1 FROM sandbox_runtime_records s
            JOIN harness_instance_records h ON h.sandbox_runtime_id = s.sandbox_runtime_id
-           WHERE s.sandbox_compatibility_key = ? AND h.harness_compatibility_key = ?`
+           WHERE s.sandbox_compatibility_key = ? AND h.harness_compatibility_key = ?
+             AND s.lifecycle_state <> 'stopped'`
         )
         .get(sandboxCompatibilityKey, harnessCompatibilityKey)
     );
@@ -4638,7 +4642,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
                 drain_state AS drainState, cleanup_state AS cleanupState,
                 max_active_turns AS maxActiveTurns
          FROM sandbox_runtime_records
-         WHERE runtime_target_id = ?
+         WHERE runtime_target_id = ? AND lifecycle_state <> 'stopped'
          ORDER BY sandbox_runtime_id`
         )
         .all(runtimeTargetId)
