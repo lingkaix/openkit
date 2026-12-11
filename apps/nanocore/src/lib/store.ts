@@ -72,17 +72,7 @@ import {
 export { commandRequestExpiresAt, commandRequestKey } from '../storage/command-request-records.js';
 
 import { createHash, randomUUID } from 'node:crypto';
-import {
-  copyFileSync,
-  existsSync,
-  lstatSync,
-  mkdirSync,
-  readdirSync,
-  readFileSync,
-  realpathSync,
-  rmSync,
-  writeFileSync,
-} from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, rmSync } from 'node:fs';
 import { realpath } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
 import { setImmediate as yieldToMain } from 'node:timers/promises';
@@ -9047,44 +9037,31 @@ export class FsStore {
       );
   }
 
-  /** Private request directory. Nothing under it is a published Artifact version. */
-  private artifactRequestStageRoot(workspaceRoot: string, requestId: string): string {
-    if (
-      requestId.length === 0 ||
-      requestId === '.' ||
-      requestId === '..' ||
-      requestId.includes('/') ||
-      requestId.includes('\\') ||
-      requestId.includes('\0')
-    )
-      throw new ArtifactAuthorityError(
-        'invalid_request',
-        'Artifact version staging requires the original request id.'
-      );
-    return join(workspaceRoot, 'runtime', 'artifact-requests', requestId);
-  }
-
   /** Writes the immutable version bytes before the History transaction. */
   private stageArtifactVersionRequest(
     workspaceRoot: string,
     requestId: string,
     record: ArtifactVersionRecord,
-    payloadPath?: string
+    payloadPath: string | undefined,
+    turnId: string
   ): void {
-    const root = this.artifactRequestStageRoot(workspaceRoot, requestId);
-    mkdirSync(root, { recursive: true });
-    if (payloadPath) copyFileSync(payloadPath, join(root, 'payload'));
-    else if (record.artifact.content.format !== 'file')
-      writeFileSync(join(root, 'payload'), record.artifact.content.body);
-    writeFileSync(join(root, 'version-record.json'), `${JSON.stringify(record)}\n`);
+    publishArtifactVersionRecord({
+      workspaceRoot,
+      record,
+      requestId,
+      requestStage: 'retain',
+      reference: { id: artifactReferenceItemId(record.artifact.id, turnId), turnId },
+      ...(payloadPath ? { payloadPath } : {}),
+    });
   }
 
-  /** Drops one request stage after publication or a rolled-back compare. */
+  /** Drops one request stage after a rolled-back compare. */
   private removeArtifactVersionRequest(workspaceRoot: string, requestId: string): void {
-    const root = this.artifactRequestStageRoot(workspaceRoot, requestId);
-    rmSync(root, { recursive: true, force: true });
-    const parent = dirname(root);
-    if (existsSync(parent) && readdirSync(parent).length === 0) rmSync(parent, { recursive: true });
+    publishArtifactVersionRecord({
+      workspaceRoot,
+      requestId,
+      requestStage: 'discard',
+    });
   }
 
   /**
@@ -9100,30 +9077,31 @@ export class FsStore {
   ): ReadArtifactVersionResponse {
     const version = record.artifact.version;
     const publish = () => {
-      const versionPath = artifactVersionRecordPath(workspaceRoot, record.artifact.id, version);
-      if (!existsSync(versionPath)) {
-        const stage = this.artifactRequestStageRoot(workspaceRoot, input.requestId);
-        const stagedRecord = join(stage, 'version-record.json');
-        const stagedPayload = join(stage, 'payload');
-        if (!existsSync(stagedRecord))
-          throw new ArtifactAuthorityError(
-            'recovery_required',
-            'The request-owned Artifact version already exists without a receipt.'
-          );
-        const parsed = ArtifactVersionRecordSchema.parse(
-          JSON.parse(readFileSync(stagedRecord, 'utf8'))
-        );
-        const payloadCopy = `${stagedPayload}.publish`;
-        if (parsed.artifact.content.format === 'file') copyFileSync(stagedPayload, payloadCopy);
-        publishArtifactVersionRecord({
-          workspaceRoot,
-          record: parsed,
-          reference: {
-            id: artifactReferenceItemId(record.artifact.id, turnId),
-            turnId,
-          },
-          ...(parsed.artifact.content.format === 'file' ? { payloadPath: payloadCopy } : {}),
-        });
+      let unpublished = false;
+      try {
+        readArtifactVersionRecord(workspaceRoot, record.artifact.id, version);
+      } catch {
+        unpublished = true;
+      }
+      if (unpublished) {
+        try {
+          publishArtifactVersionRecord({
+            workspaceRoot,
+            record,
+            requestId: input.requestId,
+            requestStage: 'publish',
+            reference: {
+              id: artifactReferenceItemId(record.artifact.id, turnId),
+              turnId,
+            },
+          });
+        } catch (error) {
+          if (!(error instanceof Error) || !error.message.includes('already exists'))
+            throw new ArtifactAuthorityError(
+              'recovery_required',
+              'The request-owned Artifact version already exists without a receipt.'
+            );
+        }
       }
       const committed = readArtifactVersionRecord(workspaceRoot, record.artifact.id, version);
       if (committed.version.turnId !== turnId)
@@ -9259,7 +9237,13 @@ export class FsStore {
             turnId,
             fileAdmission
           );
-        this.stageArtifactVersionRequest(workspaceRoot, input.requestId, record, payload?.path);
+        this.stageArtifactVersionRequest(
+          workspaceRoot,
+          input.requestId,
+          record,
+          payload?.path,
+          turnId
+        );
         const scope = this.nativeScope(turn.owner);
         const entries = await this.prepareNativeItems(scope, [item]);
         try {

@@ -120,18 +120,21 @@ export function stageArtifactVersionRecord(
   versionRoot: string,
   input: ArtifactVersionRecord,
   payloadPath?: string,
-  reference?: { readonly id: string; readonly turnId: string | null }
+  reference?: { readonly id: string; readonly turnId: string | null },
+  copyPayload = false
 ): void {
   const record = ArtifactVersionRecordSchema.parse(input);
   const { artifact } = record;
   if (artifact.content.format === 'file' && !payloadPath)
     throw new Error('Artifact file publication requires its admitted original.');
-  if (artifact.content.format !== 'file' && payloadPath)
+  if (artifact.content.format !== 'file' && payloadPath && !copyPayload)
     throw new Error('Inline Artifact publication cannot replace its admitted content.');
   ensureCanonicalDirectory(versionRoot);
   const payload = join(versionRoot, 'payload');
-  if (payloadPath) publishCanonicalPath(payloadPath, payload);
-  else if (artifact.content.format !== 'file') writeFileAtomic(payload, artifact.content.body);
+  if (payloadPath) {
+    if (copyPayload) writeFileAtomic(payload, readCanonicalFile(payloadPath));
+    else publishCanonicalPath(payloadPath, payload);
+  } else if (artifact.content.format !== 'file') writeFileAtomic(payload, artifact.content.body);
   const measured = measureCanonicalFile(payload);
   if (
     measured.contentDigest !== artifact.contentDigest ||
@@ -154,14 +157,66 @@ export function stageArtifactVersionRecord(
   writeFileAtomic(join(versionRoot, 'version-record.json'), `${JSON.stringify(descriptor)}\n`);
 }
 
+/** Request-keyed private directory. It is not a published Artifact version. */
+function artifactRequestStageRoot(workspaceRoot: string, requestId: string): string {
+  if (
+    requestId.length === 0 ||
+    requestId === '.' ||
+    requestId === '..' ||
+    requestId.includes('/') ||
+    requestId.includes('\\') ||
+    requestId.includes('\0')
+  )
+    throw new Error('Artifact version staging requires the original request id.');
+  return join(workspaceRoot, 'runtime', 'artifact-requests', requestId);
+}
+
 /** Publishes one immutable later version, with its original and metadata in one staged directory. */
 export function publishArtifactVersionRecord(input: {
   readonly workspaceRoot: string;
-  readonly record: ArtifactVersionRecord;
+  readonly record?: ArtifactVersionRecord;
   readonly payloadPath?: string;
   readonly reference?: { readonly id: string; readonly turnId: string | null };
+  /** retain writes private bytes; publish copies them into the version directory; discard removes them. */
+  readonly requestStage?: 'retain' | 'publish' | 'discard';
+  readonly requestId?: string;
 }): void {
-  const record = ArtifactVersionRecordSchema.parse(input.record);
+  const requestId = input.requestId ?? input.record?.artifact.lastMutationRequestId ?? '';
+  const requestRoot = requestId ? artifactRequestStageRoot(input.workspaceRoot, requestId) : '';
+  if (input.requestStage === 'discard') {
+    removePrivateTreeSync(requestRoot);
+    return;
+  }
+  if (input.requestStage === 'retain') {
+    const retained = ArtifactVersionRecordSchema.parse(input.record);
+    ensureCanonicalDirectory(dirname(requestRoot));
+    stageArtifactVersionRecord(requestRoot, retained, input.payloadPath, input.reference, true);
+    return;
+  }
+  let payloadPath = input.payloadPath;
+  let source = input.record;
+  if (input.requestStage === 'publish') {
+    payloadPath = join(requestRoot, 'payload');
+    if (!source) {
+      const descriptor = JSON.parse(
+        readCanonicalTextFile(join(requestRoot, 'version-record.json'))
+      ) as {
+        artifact: ArtifactVersionRecord['artifact'];
+        version: ArtifactVersionRecord['version'];
+      };
+      if (descriptor.artifact.content.format !== 'file') {
+        const body = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(
+          readCanonicalFile(payloadPath)
+        );
+        descriptor.artifact = {
+          ...descriptor.artifact,
+          content: { ...descriptor.artifact.content, body },
+        };
+      }
+      source = { artifact: descriptor.artifact, version: descriptor.version };
+    }
+  }
+  const record = ArtifactVersionRecordSchema.parse(source);
   const path = artifactVersionRecordPath(
     input.workspaceRoot,
     record.artifact.id,
@@ -201,9 +256,16 @@ export function publishArtifactVersionRecord(input: {
   ensureCanonicalDirectory(stagingRoot);
   const stage = createPrivateTreeSync(stagingRoot, 'artifact-version-');
   try {
-    stageArtifactVersionRecord(stage, record, input.payloadPath, input.reference);
+    stageArtifactVersionRecord(
+      stage,
+      record,
+      payloadPath,
+      input.reference,
+      input.requestStage === 'publish'
+    );
     ensureCanonicalDirectory(dirname(dirname(path)));
     publishCanonicalPath(stage, dirname(path));
+    if (input.requestStage === 'publish') removePrivateTreeSync(requestRoot);
   } finally {
     removePrivateTreeSync(stage);
   }

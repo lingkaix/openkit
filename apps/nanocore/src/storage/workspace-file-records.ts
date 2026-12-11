@@ -1,9 +1,9 @@
 import { performance } from 'node:perf_hooks';
 import { setImmediate as yieldTimelineMain } from 'node:timers/promises';
+import { isCurrentAgentSessionStatus } from '@openkit/protocol';
 import { artifactReferenceItemId } from '../lib/artifact-reference-id.js';
 import { OperationError } from '../operation-error-core.js';
 import { type PendingRequestRecord, readPendingRequest } from '../runtime/pending-requests.js';
-import { isCurrentAgentSessionStatus } from '@openkit/protocol';
 import {
   readActiveThreadTurnSnapshot,
   reserveMainScopeReadAcquisition,
@@ -83,7 +83,6 @@ import { createHash, randomUUID } from 'node:crypto';
 import {
   closeSync,
   constants,
-  copyFileSync,
   existsSync,
   fstatSync,
   fsyncSync,
@@ -2384,49 +2383,41 @@ function publishOutstandingArtifactVersions(workspaceRoot: string, turns: readon
   }
   for (const [artifactId, items] of references) {
     for (let step = 0; step < 32; step++) {
-      const metadataPath = join(workspaceRoot, 'artifacts', artifactId, 'artifact.json');
-      const headVersion = existsSync(metadataPath)
-        ? Number((JSON.parse(readFileSync(metadataPath, 'utf8')) as { version?: unknown }).version)
-        : 0;
+      let headVersion = 0;
+      try {
+        headVersion = Number(
+          (
+            JSON.parse(
+              readCanonicalTextFile(join(workspaceRoot, 'artifacts', artifactId, 'artifact.json'))
+            ) as { version?: unknown }
+          ).version
+        );
+      } catch {
+        headVersion = 0;
+      }
       const next = items.filter((item) => item.artifactVersion === headVersion + 1);
       if (next.length !== 1) break;
       const reference = next[0]!;
-      const versionDir = dirname(
-        artifactFilePayloadPath(workspaceRoot, artifactId, reference.artifactVersion)
-      );
-      if (!existsSync(join(versionDir, 'version-record.json'))) {
-        if (
-          !reference.lastMutationRequestId ||
-          reference.lastMutationRequestId.includes('/') ||
-          reference.lastMutationRequestId.includes('\\')
-        )
+      let committed: ArtifactVersionRecord | undefined;
+      try {
+        committed = readArtifactVersionRecord(workspaceRoot, artifactId, reference.artifactVersion);
+      } catch {
+        try {
+          publishArtifactVersionRecord({
+            workspaceRoot,
+            requestId: reference.lastMutationRequestId,
+            requestStage: 'publish',
+            reference: { id: reference.id, turnId: reference.turnId },
+          });
+          committed = readArtifactVersionRecord(
+            workspaceRoot,
+            artifactId,
+            reference.artifactVersion
+          );
+        } catch {
           break;
-        const stage = join(
-          workspaceRoot,
-          'runtime',
-          'artifact-requests',
-          reference.lastMutationRequestId
-        );
-        const stagedRecord = join(stage, 'version-record.json');
-        if (!existsSync(stagedRecord)) break;
-        const parsed = ArtifactVersionRecordSchema.parse(
-          JSON.parse(readFileSync(stagedRecord, 'utf8'))
-        );
-        const payloadCopy = join(stage, 'payload.publish');
-        if (parsed.artifact.content.format === 'file')
-          copyFileSync(join(stage, 'payload'), payloadCopy);
-        publishArtifactVersionRecord({
-          workspaceRoot,
-          record: parsed,
-          reference: { id: reference.id, turnId: reference.turnId },
-          ...(parsed.artifact.content.format === 'file' ? { payloadPath: payloadCopy } : {}),
-        });
+        }
       }
-      const committed = readArtifactVersionRecord(
-        workspaceRoot,
-        artifactId,
-        reference.artifactVersion
-      );
       if (
         committed.version.turnId !== reference.turnId ||
         committed.artifact.version !== reference.artifactVersion
@@ -2437,13 +2428,11 @@ function publishOutstandingArtifactVersions(workspaceRoot: string, turns: readon
           join(workspaceRoot, 'artifacts', artifactId),
           committed.artifact as Artifact
         );
-      const stage = join(
+      publishArtifactVersionRecord({
         workspaceRoot,
-        'runtime',
-        'artifact-requests',
-        reference.lastMutationRequestId
-      );
-      rmSync(stage, { recursive: true, force: true });
+        requestId: reference.lastMutationRequestId,
+        requestStage: 'discard',
+      });
     }
   }
 }
