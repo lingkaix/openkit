@@ -1528,25 +1528,22 @@ describe('SimulatedTurnExecutor', () => {
               publicationPressure.mockRestore();
             }
 
-            // Compensation removes its owned directory; only actual byte writes require a reservation.
-            const rollbackArtifact = store.rollbackArtifactCreation.bind(store);
-            const compensation = vi
-              .spyOn(store, 'rollbackArtifactCreation')
-              .mockImplementation((id) => {
-                const artifactRoot = join(
+            // Files stay private until the original Review ACK; no canonical directory needs rollback.
+            const compensation = vi.spyOn(store, 'rollbackArtifactCreation');
+            let refusedRoot: string | undefined;
+            const reviewFailure = vi
+              .spyOn(getControlStoreWorkerClient(), 'review')
+              .mockImplementationOnce(async (_database, input) => {
+                if (input.mode !== 'submit')
+                  throw new Error('Expected the original Artifact Review submission.');
+                refusedRoot = join(
                   coreDb.dataRoot,
                   'workspaces',
                   'ws_00000000-0000-7000-8000-000000000001',
                   'artifacts',
-                  id
+                  input.artifact.id
                 );
-                expect(existsSync(artifactRoot)).toBe(true);
-                rollbackArtifact(id);
-                expect(existsSync(artifactRoot)).toBe(false);
-              });
-            const reviewFailure = vi
-              .spyOn(getControlStoreWorkerClient(), 'review')
-              .mockImplementationOnce(async () => {
+                expect(existsSync(refusedRoot)).toBe(false);
                 const error = new ControlStoreWorkerError('precondition', 'not-committed');
                 error.message = 'Fixture Review publication failed.';
                 throw error;
@@ -1555,7 +1552,9 @@ describe('SimulatedTurnExecutor', () => {
               await expect(publish.apply(this, args)).rejects.toThrow(
                 'Fixture Review publication failed.'
               );
-              expect(compensation).toHaveBeenCalledOnce();
+              expect(refusedRoot).toBeDefined();
+              expect(existsSync(refusedRoot!)).toBe(false);
+              expect(compensation).not.toHaveBeenCalled();
               assertUnchanged();
               assertReleased();
             } finally {
