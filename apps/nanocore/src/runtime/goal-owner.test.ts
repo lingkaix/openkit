@@ -2,6 +2,7 @@ import { mkdtempSync, readdirSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { GOAL_OPERATION_DEFINITIONS, OPERATION_DEFINITIONS } from '@openkit/app-api-schemas';
+import { allocateEntityId } from '@openkit/protocol';
 import { describe, expect, it, onTestFinished } from 'vitest';
 import {
   createInMemoryRuntimeConfigSnapshot,
@@ -12,9 +13,15 @@ import { createConversationService } from '../mode-entry-routes.js';
 import { createOperationInvocation } from '../operation-composition.js';
 import { admitOperation } from '../operation-resolvers.js';
 import { createPendingRequestOperationImplementations } from '../pending-request-operations.js';
+import { closeRetrievalServices } from '../retrieval-service.js';
 import { applyControlAdmission } from '../storage/control-store-admission.js';
 import { getControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
 import { openCoreDb, openWorkspaceDb, readWorkspaceLifecycle } from '../storage/db.js';
+import {
+  readDurableOriginalCommitByKey,
+  readDurableOriginalCommitByRequestId,
+} from '../storage/lifecycle-commit-p03.js';
+import { applyMigrations, applyScopedMigrations } from '../storage/migrate.js';
 import { transitionAdmittedNanoHostRuntimeTarget } from '../storage/nanohost-transport-owner.js';
 import {
   allocateSandboxInTransaction,
@@ -30,14 +37,14 @@ import {
   openAdmittedTestNanoHost,
   readAdmittedTestNanoHost,
 } from '../test-support/admitted-nanohost.js';
-import { testVolumeAllocation } from '../test-support/sandbox-volume-fixture.js';
-import { applyMigrations, applyScopedMigrations } from '../storage/migrate.js';
 import { createTestGatewayConfig } from '../test-support/agent-environment.js';
+import { createApp } from '../test-support/app.js';
 import { testEntityId } from '../test-support/entity-ids.js';
 import { testGoalDomainProposal } from '../test-support/goal-domain.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
+import { testVolumeAllocation } from '../test-support/sandbox-volume-fixture.js';
 import { recordWorkspaceOwnerMembership } from '../workspace-membership.js';
-import { considerGoal, createGoalTools } from './goal-coordinator.js';
+import { considerGoal, createGoalCoordinator, createGoalTools } from './goal-coordinator.js';
 import {
   advanceGoalRevision,
   checkGoalCommandIntent,
@@ -396,8 +403,8 @@ describe('Proposed Plan eligibility', () => {
     return f;
   }
 
-  /** Starts one linked Task with real Store history, before any physical placement. */
-  async function runningChild() {
+  /** Creates one linked Task Turn through the ordinary Store, before physical placement. */
+  async function runningChild(status: 'pending' | 'running' = 'running') {
     const f = await retainedFixture('goal_card_tasks');
     const task = readGoalView(f.store, f.db, f.scope.goalId).tasks[0]!;
     const actor = { kind: 'user' as const, id: f.human.actor.userId };
@@ -417,14 +424,89 @@ describe('Proposed Plan eligibility', () => {
       'Run the linked Task',
       actor,
       undefined,
-      { executorKind: 'worker', agentId: agent.agentId }
+      {
+        executorKind: 'worker',
+        agentId: agent.agentId,
+        ...(status === 'pending' ? { status, agentSessionId: agent.id } : {}),
+      }
     );
-    // The card owns the Task Thread. This fixture supplies its Agent separately; it does not
-    // pretend that the ordinary Store terminal publisher holds a backend execution journal.
-    expect(turn.status).toBe('running');
+    // The fixture has a real linked Task and Turn, not a backend execution journal.
+    expect(turn.status).toBe(status);
     expect(agent.threadId).toBe(turn.threadId);
     return { ...f, task, turn, agent };
   }
+
+  function stopChild(f: Awaited<ReturnType<typeof runningChild>>, reason: string) {
+    const card = listExportableGoalState(f.db).cards.find(
+      ({ cardId }) => cardId === f.card.cardId
+    )!;
+    return executeGoalOperation(
+      'goal.card.cancel',
+      {
+        ...f.scope,
+        cardId: card.cardId,
+        requestId: f.requestId(),
+        expectedRevision: card.revision,
+        reason,
+      },
+      f.human,
+      f.store,
+      f.db
+    );
+  }
+
+  function retainedThread(db: ReturnType<typeof openWorkspaceDb>, threadId: string) {
+    return db.sqlite.prepare('SELECT * FROM control_threads WHERE id=?').get(threadId) as
+      | { agent_scopes_json?: string | null; task_instances_json?: string | null }
+      | undefined;
+  }
+
+  function readAgentScope(db: ReturnType<typeof openWorkspaceDb>, threadId: string, key: string) {
+    return JSON.parse(retainedThread(db, threadId)?.agent_scopes_json ?? '{}')[key] as
+      | { state: string; revision: number; active_turn_id: string | null }
+      | undefined;
+  }
+
+  it('rr-agent-task-stop A2/T3: Task Stop cancels the already-owned Queued Turn before T1', async () => {
+    const f = await runningChild('pending');
+    try {
+      const coreDb = openCoreDb(f.root);
+      onTestFinished(() => {
+        coreDb.sqlite.close();
+      });
+      recordWorkspaceOwnerMembership({
+        coreDb,
+        workspaceId: f.scope.workspaceId,
+        ownerUserId: f.human.actor.userId,
+      });
+      const generation = readWorkspaceLifecycle(coreDb.sqlite, f.scope.workspaceId)?.generation;
+      if (!generation) throw new Error('Fixture Workspace generation is unavailable.');
+      const key = JSON.stringify([f.scope.workspaceId, generation, 'task', f.task.threadId]);
+      expect.soft(readAgentScope(f.db, f.task.threadId, key)).toMatchObject({
+        state: 'Active',
+        active_turn_id: f.turn.id,
+      });
+      await stopChild(f, 'Stop the queued Task');
+      const cold = openWorkspaceDb(f.root, f.scope.workspaceId);
+      try {
+        const reopened = new FsStore({ dataRoot: f.root });
+        const turn = reopened.getTurnById(f.turn.id);
+        expect.soft(turn).toMatchObject({ status: 'cancelled', agentSessionId: f.agent.id });
+        expect.soft(readDurableOriginalCommitByRequestId(cold.sqlite, f.turn.id)).toMatchObject({
+          edgeId: 'T3',
+          committedState: 'Cancelled',
+        });
+        expect(readAgentScope(cold, f.task.threadId, key)).toMatchObject({
+          state: 'Stopped',
+          active_turn_id: null,
+        });
+      } finally {
+        cold.sqlite.close();
+      }
+    } finally {
+      f.db.sqlite.close();
+    }
+  });
 
   it('G3_/G7_ (lane-D 01): cancelling a running child never wakes a replacement coordinator', async () => {
     const f = await runningChild();
@@ -516,120 +598,109 @@ describe('Proposed Plan eligibility', () => {
     }
   });
 
-  it('K3/K7 (lane-D 03): card cancellation stays Stopping until the Task member and Agent settle', async () => {
-    const f = await runningChild();
+  async function taskMember(f: Awaited<ReturnType<typeof runningChild>>) {
     const coreDb = openCoreDb(f.root);
-    try {
-      recordWorkspaceOwnerMembership({
-        coreDb,
-        workspaceId: f.scope.workspaceId,
-        ownerUserId: f.human.actor.userId,
-      });
-      const native = await openAdmittedTestNanoHost(coreDb);
-      const at = () => new Date().toISOString();
-      const epoch = 'hepoch_019af584-0000-7abc-8123-456789abcdef';
-      const host = {
-        targetId: 'task-stop-host',
-        identityId: 'task-stop-host',
-        deploymentId: 'fixture-deployment',
-      };
-      const admitted = await transitionAdmittedNanoHostRuntimeTarget(native.value, {
+    onTestFinished(() => {
+      coreDb.sqlite.close();
+    });
+    recordWorkspaceOwnerMembership({
+      coreDb,
+      workspaceId: f.scope.workspaceId,
+      ownerUserId: f.human.actor.userId,
+    });
+    const native = await openAdmittedTestNanoHost(coreDb);
+    const at = () => new Date().toISOString();
+    const epoch = 'hepoch_019af584-0000-7abc-8123-456789abcdef';
+    const host = {
+      targetId: 'task-stop-host',
+      identityId: 'task-stop-host',
+      deploymentId: 'fixture-deployment',
+    };
+    const admitted = await transitionAdmittedNanoHostRuntimeTarget(native.value, {
+      ...host,
+      kind: 'allocate',
+      observedAt: at(),
+    });
+    if (admitted.state !== 'ready' || !admitted.value)
+      throw new Error('Fixture Host is unavailable.');
+    expect(
+      await transitionAdmittedNanoHostRuntimeTarget(native.value, {
         ...host,
-        kind: 'allocate',
+        kind: 'ready',
         observedAt: at(),
+        connectionGeneration: admitted.value.connectionGeneration,
+        physicalEpoch: epoch,
+        receiptStoreId: 'b'.repeat(64),
+        freshEmpty: true,
+        predecessorFenced: true,
+        ready: true,
+      })
+    ).toMatchObject({ state: 'ready', value: { ready: true } });
+    const sandbox = testVolumeAllocation(epoch, at()).sandboxAllocation;
+    const { sandboxRuntimeId, sandboxBindingRef } = sandbox;
+    const participantId = testEntityId('sp', 'goal-task-cancel');
+    const dbGeneration = readWorkspaceLifecycle(coreDb.sqlite, f.scope.workspaceId)?.generation;
+    if (!dbGeneration) throw new Error('Fixture Workspace generation is unavailable.');
+    mutateAdmittedTestNanoHost(coreDb, (sqlite) => {
+      allocateSandboxInTransaction(sqlite, {
+        ...sandbox,
+        runtimeTargetId: host.targetId,
+        timestamp: at(),
       });
-      if (admitted.state !== 'ready' || !admitted.value)
-        throw new Error('Fixture Host is unavailable.');
-      expect(
-        await transitionAdmittedNanoHostRuntimeTarget(native.value, {
-          ...host,
-          kind: 'ready',
-          observedAt: at(),
-          connectionGeneration: admitted.value.connectionGeneration,
-          physicalEpoch: epoch,
-          receiptStoreId: 'b'.repeat(64),
-          freshEmpty: true,
-          predecessorFenced: true,
-          ready: true,
-        })
-      ).toMatchObject({ state: 'ready', value: { ready: true } });
-      const sandbox = testVolumeAllocation(epoch, at()).sandboxAllocation;
-      const { sandboxRuntimeId, sandboxBindingRef } = sandbox;
-      const participantId = testEntityId('sp', 'goal-task-cancel');
-      const dbGeneration = readWorkspaceLifecycle(coreDb.sqlite, f.scope.workspaceId)?.generation;
-      if (!dbGeneration) throw new Error('Fixture Workspace generation is unavailable.');
-      mutateAdmittedTestNanoHost(coreDb, (sqlite) => {
-        allocateSandboxInTransaction(sqlite, {
-          ...sandbox,
-          runtimeTargetId: host.targetId,
-          timestamp: at(),
-        });
-        settleAllocatedSandboxInTransaction(sqlite, {
-          sandboxBindingRef,
-          originPhysicalEpoch: epoch,
-          outcome: 'ready',
-          timestamp: at(),
-        });
-        joinSandboxParticipantInTransaction(sqlite, {
-          participantId,
-          workspaceId: f.scope.workspaceId,
-          dbGeneration,
-          sandboxRuntimeId,
-          agentSessionId: f.agent.id,
-          agentId: f.agent.agentId,
-          threadId: f.task.threadId,
-          turnId: f.turn.id,
-          runOccurrenceId: 'task-cancel-run',
-          taskId: f.task.threadId,
-          goalId: f.scope.goalId,
-          principalId: f.human.actor.userId,
-          role: 'worker',
-          sharingGroup: 'private-task',
-          exposureDigest: 'c'.repeat(64),
-          exposureVersion: '1',
-          physicalGroupId: 'task-cancel-group',
-          originalLaunchRef: 'task-cancel-original',
-          launchSpecDigest: 'd'.repeat(64),
-          originalPlacementRef: sandboxBindingRef,
-          attemptId: testEntityId('attempt', 'goal-task-cancel'),
-          agentSessionRuntimeBindingId: 'task-runtime-binding',
-          harnessInstanceId: 'task-harness',
-          harnessSequence: 1,
-          timestamp: at(),
-        });
+      settleAllocatedSandboxInTransaction(sqlite, {
+        sandboxBindingRef,
+        originPhysicalEpoch: epoch,
+        outcome: 'ready',
+        timestamp: at(),
       });
-      const memberState = () =>
-        readAdmittedTestNanoHost(coreDb, (sqlite) =>
-          sqlite
-            .prepare('SELECT state FROM sandbox_participants WHERE participant_id = ?')
-            .pluck()
-            .get(participantId)
-        );
-      const readCard = () =>
-        listExportableGoalState(f.db).cards.find(({ cardId }) => cardId === f.card.cardId);
-      expect(memberState()).toBe('claimed');
-      const reason = 'Cancel this contribution';
-      await executeGoalOperation(
-        'goal.card.cancel',
-        {
-          ...f.scope,
-          cardId: f.card.cardId,
-          requestId: f.requestId(),
-          expectedRevision: readCard()!.revision,
-          reason,
-        },
-        f.human,
-        f.store,
-        f.db
+      joinSandboxParticipantInTransaction(sqlite, {
+        participantId,
+        workspaceId: f.scope.workspaceId,
+        dbGeneration,
+        sandboxRuntimeId,
+        agentSessionId: f.agent.id,
+        agentId: f.agent.agentId,
+        threadId: f.task.threadId,
+        turnId: f.turn.id,
+        runOccurrenceId: 'task-cancel-run',
+        taskId: f.task.threadId,
+        goalId: f.scope.goalId,
+        principalId: f.human.actor.userId,
+        role: 'worker',
+        sharingGroup: 'private-task',
+        exposureDigest: 'c'.repeat(64),
+        exposureVersion: '1',
+        physicalGroupId: 'task-cancel-group',
+        originalLaunchRef: 'task-cancel-original',
+        launchSpecDigest: 'd'.repeat(64),
+        originalPlacementRef: sandboxBindingRef,
+        attemptId: testEntityId('attempt', 'goal-task-cancel'),
+        agentSessionRuntimeBindingId: 'task-runtime-binding',
+        harnessInstanceId: 'task-harness',
+        harnessSequence: 1,
+        timestamp: at(),
+      });
+    });
+    const memberState = () =>
+      readAdmittedTestNanoHost(coreDb, (sqlite) =>
+        sqlite
+          .prepare('SELECT state FROM sandbox_participants WHERE participant_id = ?')
+          .pluck()
+          .get(participantId)
       );
-      // A cancellation request is not evidence of K7; the Turn and native member are still live.
-      expect.soft(readCard()).toMatchObject({ cancelled: false, stopping: expect.any(Object) });
-      await f.store.completeTurn(f.turn.id, { status: 'completed', completedAt: at() });
-      expect.soft(readCard()).toMatchObject({ cancelled: false, stopping: expect.any(Object) });
-      // Supply original member settlement only after the Workspace owner's Turn readback (L0).
-      expect(f.store.getTurnById(f.turn.id).status).toBe('completed');
-      const stopRequestId = 'e'.repeat(64);
-      const receiptDigest = 'f'.repeat(64);
+    const stopRequestId = 'e'.repeat(64);
+    const receiptDigest = 'f'.repeat(64);
+    const originalKey = `participant-close:${participantId}:J2`;
+    const beginMemberStop = (stopDeadlineAt?: string) =>
+      mutateAdmittedTestNanoHost(coreDb, (sqlite) => {
+        beginSandboxStopInTransaction(sqlite, {
+          sandboxRuntimeId,
+          stopRequestId,
+          ...(stopDeadlineAt ? { stopDeadlineAt } : {}),
+          timestamp: at(),
+        });
+      });
+    const disposeMember = () =>
       mutateAdmittedTestNanoHost(coreDb, (sqlite) => {
         beginSandboxStopInTransaction(sqlite, {
           sandboxRuntimeId,
@@ -647,6 +718,48 @@ describe('Proposed Plan eligibility', () => {
           timestamp: at(),
         });
       });
+    const readJ2 = () =>
+      readAdmittedTestNanoHost(coreDb, (sqlite) =>
+        readDurableOriginalCommitByKey(sqlite, originalKey)
+      );
+    const sandboxState = () =>
+      readAdmittedTestNanoHost(coreDb, (sqlite) =>
+        sqlite
+          .prepare(
+            'SELECT lifecycle_state, stop_deadline_at FROM sandbox_runtime_records WHERE sandbox_runtime_id=?'
+          )
+          .get(sandboxRuntimeId)
+      );
+    return {
+      memberState,
+      sandboxState,
+      beginMemberStop,
+      disposeMember,
+      readJ2,
+      coreDb,
+      originalKey,
+      participantId,
+      dbGeneration,
+    };
+  }
+
+  it('K3/K7 (lane-D 03): card cancellation stays Stopping until the Task member and Agent settle', async () => {
+    const f = await runningChild();
+    try {
+      const { memberState, disposeMember } = await taskMember(f);
+      const at = () => new Date().toISOString();
+      const readCard = () =>
+        listExportableGoalState(f.db).cards.find(({ cardId }) => cardId === f.card.cardId);
+      expect(memberState()).toBe('claimed');
+      const reason = 'Cancel this contribution';
+      await stopChild(f, reason);
+      // A cancellation request is not evidence of K7; the Turn and native member are still live.
+      expect.soft(readCard()).toMatchObject({ cancelled: false, stopping: expect.any(Object) });
+      await f.store.completeTurn(f.turn.id, { status: 'completed', completedAt: at() });
+      expect.soft(readCard()).toMatchObject({ cancelled: false, stopping: expect.any(Object) });
+      // Supply original member settlement only after the Workspace owner's Turn readback (L0).
+      expect(f.store.getTurnById(f.turn.id).status).toBe('completed');
+      disposeMember();
       expect(memberState()).toBe('disposed');
       if (f.store.getAgentSession(f.agent.id).status !== 'closed') {
         expect.soft(readCard()).toMatchObject({ cancelled: false, stopping: expect.any(Object) });
@@ -659,9 +772,293 @@ describe('Proposed Plan eligibility', () => {
         stopping: null,
       });
     } finally {
-      coreDb.sqlite.close();
       f.db.sqlite.close();
     }
+  });
+
+  function retainedTaskEffects(f: Awaited<ReturnType<typeof runningChild>>) {
+    const cold = openWorkspaceDb(f.root, f.scope.workspaceId);
+    try {
+      // Include the Task/Goal accounting and durable coordinator inbox, not just the card projection.
+      const tables = cold.sqlite
+        .prepare(`SELECT name FROM sqlite_schema WHERE type='table' AND (
+        name IN ('goals', 'control_threads', 'lifecycle_original_commits') OR
+        name GLOB 'goal_*' OR name GLOB 'task_*' OR name GLOB '*budget*' OR name GLOB '*inbox*'
+      ) ORDER BY name`)
+        .pluck()
+        .all() as string[];
+      return Object.fromEntries(
+        tables.map((name) => [
+          name,
+          cold.sqlite
+            .prepare(`SELECT * FROM "${name.replaceAll('"', '""')}"`)
+            .all()
+            .map((row) => JSON.stringify(row))
+            .sort(),
+        ])
+      );
+    } finally {
+      cold.sqlite.close();
+    }
+  }
+
+  function taskBoot(
+    f: Awaited<ReturnType<typeof runningChild>>,
+    coreDb: ReturnType<typeof openCoreDb>
+  ) {
+    const config = createInMemoryRuntimeConfigSnapshot({
+      dataRoot: null,
+      gatewayConfig: createTestGatewayConfig(),
+    });
+    const unexpected = () => {
+      throw new Error('Task Stop replay must not start model work.');
+    };
+    return createGoalCoordinator({
+      store: new FsStore({ dataRoot: f.root }),
+      coreDb,
+      openWorkspace: (workspaceId) => openWorkspaceDb(f.root, workspaceId),
+      runtimeConfig: () => ({
+        ...config,
+        openKitConfig: {
+          ...config.openKitConfig,
+          security: {
+            ...config.openKitConfig.security,
+            pauseAgentWork: true,
+          },
+        },
+      }),
+      llmGatewayDispatcher: { createResponses: unexpected },
+      resolveGatewayProvider: unexpected,
+      services: () => ({}),
+      taskTool: unexpected,
+      workerCandidates: () => [],
+    }).boot;
+  }
+
+  it.each(['Agent last', 'J2 last'] as const)(
+    'rr-agent-task-stop K7/J2: %s settles once, including duplicate and cold replay',
+    async (last) => {
+      const f = await runningChild();
+      try {
+        const member = await taskMember(f);
+        const boot = taskBoot(f, member.coreDb);
+        const at = new Date().toISOString();
+        // Keep a separate effectful Item open so Stop cannot use T11 and settle the Agent eagerly.
+        const call = await f.store.createItem({
+          id: allocateEntityId('it'),
+          owner: f.turn.owner,
+          threadId: f.turn.threadId,
+          turnId: f.turn.id,
+          type: 'tool-call',
+          status: 'in_progress',
+          server: 'fixture',
+          tool: 'external-effect',
+          arguments: null,
+          result: null,
+          error: null,
+          createdAt: at,
+          completedAt: null,
+          durationMs: null,
+        });
+        const readCard = () =>
+          listExportableGoalState(f.db).cards.find(({ cardId }) => cardId === f.card.cardId);
+        const pending = { cancelled: false, stopping: expect.any(Object) };
+        const reason = 'Stop after both original owners settle';
+        const settleAgent = async () => {
+          await f.store.updateItem(call.id, {
+            status: 'completed',
+            completedAt: at,
+            durationMs: 0,
+          });
+          await f.store.completeTurn(f.turn.id, { status: 'cancelled', completedAt: at });
+          expect(f.store.getTurnById(f.turn.id).status).toBe('cancelled');
+        };
+        const settleMember = async () => {
+          member.disposeMember();
+          expect(member.memberState()).toBe('disposed');
+          const receipt = member.readJ2();
+          expect(receipt).toMatchObject({
+            originalKey: member.originalKey,
+            committedState: 'Disposed',
+          });
+          expect(JSON.parse(receipt!.intentJson)).toMatchObject({
+            workspaceId: f.scope.workspaceId,
+            dbGeneration: member.dbGeneration,
+            participantId: member.participantId,
+            taskId: f.task.threadId,
+            runOccurrenceId: 'task-cancel-run',
+            wholeStopOriginalKey: `stop-complete:${'e'.repeat(64)}`,
+          });
+          await boot();
+        };
+        // Give boot a sealed coordinator so it only has the Task to reconcile.
+        await f.store.completeTurn(f.coordinator.coordinatorTurnId, {
+          status: 'completed',
+          completedAt: at,
+        });
+        const readTask = () =>
+          Object.values(
+            JSON.parse(retainedThread(f.db, f.task.threadId)?.task_instances_json ?? '{}')
+          );
+        await stopChild(f, reason);
+        expect.soft(readCard()).toMatchObject(pending);
+        await (last === 'Agent last' ? settleMember() : settleAgent());
+        expect.soft(readCard()).toMatchObject(pending);
+        expect
+          .soft(readTask())
+          .toMatchObject([{ state: 'Stopping', target_terminal: 'Cancelled' }]);
+        await (last === 'Agent last' ? settleAgent() : settleMember());
+        expect
+          .soft(readCard())
+          .toMatchObject({ cancelled: true, cancellationReason: reason, stopping: null });
+        expect.soft(readTask()).toMatchObject([{ state: 'Cancelled' }]);
+        const once = retainedTaskEffects(f);
+        const terminal = (once.lifecycle_original_commits ?? []).filter(
+          (row) => JSON.parse(row).edge_id === 'K7'
+        );
+        expect.soft(terminal).toHaveLength(1);
+        const original = member.readJ2();
+        // Deliver the same Native result again, rescan its retained original, then reopen cold.
+        member.disposeMember();
+        await boot();
+        expect(retainedTaskEffects(f)).toEqual(once);
+        await getControlStoreWorkerClient().shutdown();
+        await taskBoot(f, member.coreDb)();
+        expect(retainedTaskEffects(f)).toEqual(once);
+        expect(member.readJ2()).toEqual(original);
+      } finally {
+        f.db.sqlite.close();
+      }
+    }
+  );
+
+  it('rr-agent-task-stop K6: a deadline with an unisolated original member cannot settle or refund', async () => {
+    const f = await runningChild();
+    try {
+      const member = await taskMember(f);
+      const deadline = new Date().toISOString();
+      await f.store.completeTurn(f.coordinator.coordinatorTurnId, {
+        status: 'completed',
+        completedAt: deadline,
+      });
+      await stopChild(f, 'Stop with one unresolved exposure');
+      // Closing ingress is not Lost quarantine. Leave the exact Task-owned occurrence in J1.
+      member.beginMemberStop(deadline);
+      expect(member.sandboxState()).toMatchObject({
+        lifecycle_state: 'closing',
+        stop_deadline_at: deadline,
+      });
+      expect(member.memberState()).toBe('closing');
+      expect(member.readJ2()).toBeNull();
+      if (f.store.getTurnById(f.turn.id).status === 'running') {
+        await f.store.completeTurn(f.turn.id, { status: 'completed', completedAt: deadline });
+      }
+      const card = () =>
+        listExportableGoalState(f.db).cards.find(({ cardId }) => cardId === f.card.cardId);
+      const pendingCard = card();
+      expect.soft(pendingCard).toMatchObject({ cancelled: false, stopping: expect.any(Object) });
+      const key = JSON.stringify([
+        f.scope.workspaceId,
+        member.dbGeneration,
+        'task',
+        f.task.threadId,
+      ]);
+      expect.soft(readAgentScope(f.db, f.task.threadId, key)).toMatchObject({
+        state: 'Stopped',
+        active_turn_id: null,
+      });
+      const before = retainedTaskEffects(f);
+      await taskBoot(f, member.coreDb)();
+      const fact = Object.values(
+        JSON.parse(retainedThread(f.db, f.task.threadId)?.task_instances_json ?? '{}')
+      );
+      expect.soft(fact).toMatchObject([{ state: 'Stopping', target_terminal: 'Cancelled' }]);
+      const after = retainedTaskEffects(f);
+      expect(card()).toEqual(pendingCard);
+      expect(
+        (after.lifecycle_original_commits ?? []).filter((row) =>
+          ['K5', 'K6', 'K7'].includes(JSON.parse(row).edge_id)
+        )
+      ).toEqual([]);
+      expect(after.goals).toEqual(before.goals);
+      for (const table of Object.keys(before).filter((name) => /budget|inbox/.test(name))) {
+        expect(after[table]).toEqual(before[table]);
+      }
+      expect(member.memberState()).toBe('closing');
+      expect(member.readJ2()).toBeNull();
+    } finally {
+      f.db.sqlite.close();
+    }
+  });
+
+  it('rr-agent-task-stop A4/L0: private import retains the chat scope that authorized Start reopens', async () => {
+    const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-agent-chat-import-'));
+    const store = createPersistentStore(dataRoot);
+    const coreDb = openCoreDb(dataRoot);
+    onTestFinished(async () => {
+      await closeRetrievalServices();
+      coreDb.sqlite.close();
+    });
+    const ownerUserId = 'usr_00000000-0000-7000-8000-000000000001';
+    const requestId = '2d9b29c4-c6bd-4cc0-8a30-41361e07d8f4';
+    const source = await store.createWorkspace('Source');
+    const sourceThread = await store.createThread(source.id, 'Retained chat');
+    const workspaceId = testEntityId('ws', 'imported-agent-scope');
+    const threadId = testEntityId('th', 'imported-agent-scope');
+    const input = {
+      workspace: { ...source, id: workspaceId },
+      threads: [
+        { ...sourceThread, id: threadId, owner: { kind: 'workspace' as const, workspaceId } },
+      ],
+      turns: [],
+      knowledge: [],
+      itemRevisions: [],
+      artifacts: [],
+      agentSessions: [],
+      turnEvents: [],
+      agentScopes: [{ threadId, scopeKind: 'chat' as const, scopeRef: threadId }],
+      notebookInitialization: {
+        requestId: '05bbd675-18be-456f-8433-284e18453570',
+        producer: { kind: 'user' as const, id: ownerUserId },
+        instructionReference: 'agent-scope-import-fixture',
+      },
+    };
+    await store.importWorkspaceSnapshot(input);
+    recordWorkspaceOwnerMembership({ coreDb, workspaceId, ownerUserId });
+    const generation = readWorkspaceLifecycle(coreDb.sqlite, workspaceId)?.generation;
+    if (!generation) throw new Error('Imported Workspace generation is unavailable.');
+    const scopeKey = JSON.stringify([workspaceId, generation, 'chat', threadId]);
+    const read = () => {
+      const db = openWorkspaceDb(dataRoot, workspaceId);
+      try {
+        return readAgentScope(db, threadId, scopeKey);
+      } finally {
+        db.sqlite.close();
+      }
+    };
+    const stopped = read();
+    expect(stopped).toMatchObject({ state: 'Stopped', active_turn_id: null });
+    const restarted = new FsStore({ dataRoot });
+    const app = createApp({ store: restarted, coreDb, dataRoot });
+    const start = () =>
+      app.request('/api/app/operations/agent.start', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'x-openkit-request-id': requestId },
+        body: JSON.stringify({ workspaceId, scopeKey, expectedRevision: stopped!.revision }),
+      });
+    const result = await start();
+    expect(result.ok).toBe(true);
+    const active = read();
+    expect(active).toMatchObject({
+      state: 'Active',
+      revision: stopped!.revision + 1,
+      active_turn_id: null,
+    });
+    const replay = await start();
+    expect(replay.status).toBe(result.status);
+    expect(await replay.text()).toBe(await result.text());
+    expect(read()).toEqual(active);
+    expect(restarted.listThreadTurns(workspaceId, threadId)).toEqual([]);
   });
 
   it('G_2 (lane-D 06): a refused Gate persists Denied and never claims an effect or activates a Plan', async () => {
