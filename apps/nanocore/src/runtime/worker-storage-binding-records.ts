@@ -854,6 +854,8 @@ export function markWorkerStoragePurgePending(
   owner: WorkerStorageBindingDb,
   input: {
     readonly authorizePurge: () => boolean;
+    readonly deleteDeadlineAt?: string;
+    readonly deleteRequestId?: string;
     readonly expectedRevision: number;
     readonly hasSurvivingReferences: () => boolean;
     readonly now?: string;
@@ -897,13 +899,22 @@ export function markWorkerStoragePurgePending(
       });
     },
     (_, { binding }) => {
+      const now = input.now ?? new Date().toISOString();
+      const deleteRequestId =
+        input.deleteRequestId ?? `purge:${binding.storageRef}:${binding.revision}`;
+      const deleteDeadlineAt =
+        input.deleteDeadlineAt ?? new Date(Date.parse(now) + 5 * 60_000).toISOString();
       const changed = owner.sqlite
         .prepare(
           `UPDATE worker_storage_bindings
-           SET revision = revision + 1, state = 'purge-pending', updated_at = ?
+           SET revision = revision + 1,
+               state = 'purge-pending',
+               delete_request_id = ?,
+               delete_deadline_at = ?,
+               updated_at = ?
            WHERE storage_ref = ? AND revision = ? AND state = 'idle'`
         )
-        .run(input.now ?? new Date().toISOString(), binding.storageRef, binding.revision);
+        .run(deleteRequestId, deleteDeadlineAt, now, binding.storageRef, binding.revision);
       if (changed.changes !== 1) throw revisionConflict();
       return requireWorkerStorageBinding(owner, input.storageRef);
     }
@@ -945,7 +956,8 @@ export function settleWorkerStoragePurge(
           },
           liveAuthority: true,
         });
-      } else if (input.outcome === 'unknown') {
+      } else {
+        // Frozen v3.1 (A10): Deleting never returns to Ready. Any non-erased outcome settles via V8 (Deleting -> Lost).
         verifyLifecycleGate({
           ownerModule: 'Execution',
           object: 'Volume',
@@ -960,24 +972,11 @@ export function settleWorkerStoragePurge(
           },
           liveAuthority: true,
         });
-      } else {
-        verifyObjectFactGate({
-          ownerModule: 'Execution',
-          object: 'Volume',
-          originalKey: binding.storageRef,
-          versionEvidence: {
-            kind: 'revision',
-            expected: input.expectedRevision,
-            actual: binding.revision,
-          },
-          liveAuthority: true,
-        });
       }
     },
     (_, { binding }) => {
       const now = input.now ?? new Date().toISOString();
-      const state =
-        input.outcome === 'purged' ? 'purged' : input.outcome === 'retained' ? 'idle' : 'unknown';
+      const state = input.outcome === 'purged' ? 'purged' : 'unknown';
       const changed = owner.sqlite
         .prepare(
           `UPDATE worker_storage_bindings

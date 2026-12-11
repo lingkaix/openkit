@@ -153,6 +153,8 @@ export const ControlWorkerStorageInputSchema = z.discriminatedUnion('kind', [
       kind: z.literal('purge-pending'),
       storageRef: identity,
       expectedRevision: revision,
+      deleteRequestId: z.string().min(1).optional(),
+      deleteDeadlineAt: z.string().min(1).optional(),
       // Exact active Scheduler rows observed by the existing surviving-work admission, never a new scheduler authority.
       schedulerRows: z.array(
         z

@@ -35,10 +35,7 @@ import {
   runIdempotentCommand,
 } from '../runtime/idempotent-command.js';
 import type { NanoHostEnvironmentRead } from '../runtime/native-environment.js';
-import type {
-  WorkerEnvironmentRuntimeEffects,
-  WorkerEnvironmentStorageInspection,
-} from '../runtime/worker-environment-runtime-effects.js';
+import type { WorkerEnvironmentRuntimeEffects } from '../runtime/worker-environment-runtime-effects.js';
 import {
   getWorkerStorageBinding,
   listWorkerStorageBindings,
@@ -504,6 +501,7 @@ export function createWorkerEnvironmentOperations(
                       return false;
                     }
                   },
+                  deleteRequestId: input.requestId,
                   expectedRevision: binding.revision,
                   hasSurvivingReferences: () => hasSurvivingWork(dependencies, binding),
                   storageRef,
@@ -551,11 +549,12 @@ export function createWorkerEnvironmentOperations(
                 commandRequestId: input.requestId,
               };
               if (inspectOnly) {
-                const observed = await dependencies.runtimeEffects.inspectStorage(effect);
-                outcome = provesRetainedWorkerStorage(pending, observed) ? 'retained' : 'unknown';
+                await dependencies.runtimeEffects.inspectStorage(effect);
+                // Frozen v3.1 (A10): Deleting never returns to Ready; unresolved Deleting settles via V8 (Deleting -> Lost).
+                outcome = 'unknown';
               } else {
                 const result = await dependencies.runtimeEffects.purgeStorage(effect);
-                outcome = result.storageRef === storageRef ? result.state : 'unknown';
+                outcome = result.storageRef === storageRef && result.state === 'purged' ? 'purged' : 'unknown';
               }
             } catch {
               outcome = 'unknown';
@@ -675,32 +674,6 @@ function purgeRevisionConflict(): WorkerEnvironmentOperationError {
   return new WorkerEnvironmentOperationError(
     'revision_conflict',
     'Worker environment revision changed.'
-  );
-}
-
-/** Requires a detached, intact observation of every initialized retained target, including inactive targets. */
-function provesRetainedWorkerStorage(
-  binding: WorkerStorageBinding,
-  observed: WorkerEnvironmentStorageInspection
-): boolean {
-  if (
-    observed.state !== 'available' ||
-    observed.attachment !== null ||
-    observed.storageRef !== binding.storageRef ||
-    observed.scopeDigest !== binding.scopeDigest ||
-    observed.layoutDigest !== binding.layoutDigest ||
-    observed.targets.length !== binding.targets.length
-  )
-    return false;
-  const targets = new Map(observed.targets.map((target) => [target.target, target]));
-  const expectedTargets = new Set(binding.targets.map((target) => target.target));
-  return (
-    targets.size === observed.targets.length &&
-    expectedTargets.size === binding.targets.length &&
-    binding.targets.every(({ initialized, target, volumeRef }) => {
-      const actual = targets.get(target);
-      return initialized && actual?.initialized === true && actual.volumeRef === volumeRef;
-    })
   );
 }
 

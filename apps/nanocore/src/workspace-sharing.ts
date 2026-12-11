@@ -5,7 +5,7 @@ import type {
   WorkspaceRegistryStatus,
 } from '@openkit/app-api-schemas';
 import type { PolicyDecision } from '@openkit/policy-kernel';
-import { allocateEntityId } from '@openkit/protocol';
+import { allocateEntityId, verifyLifecycleGate } from '@openkit/protocol';
 import { isCanonicalUserActive } from './auth/canonical-user-records.js';
 import { type CoreDb, invalidateWorkspaceLifecycleProjection } from './storage/db.js';
 
@@ -890,6 +890,16 @@ export function insertInitialWorkspaceRegistry(
     )
     .run(workspaceId, ownerUserId, now, now);
   if (!inserted.changes) return;
+  verifyLifecycleGate({
+    ownerModule: 'Workspace',
+    object: 'Workspace',
+    edgeId: 'W1',
+    originalKey: workspaceId,
+    currentState: 'Restoring',
+    nextState: 'Active',
+    versionEvidence: { kind: 'revision', expected: 1, actual: 1 },
+    liveAuthority: true,
+  });
   // The first owner tuple publishes the already durable staged Workspace and the W1 selector together.
   const published = core.sqlite
     .prepare(

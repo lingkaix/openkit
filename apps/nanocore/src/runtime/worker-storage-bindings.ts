@@ -484,6 +484,8 @@ export async function markWorkerStoragePurgePending(
   coreDb: CoreDb,
   input: {
     readonly authorizePurge: () => boolean;
+    readonly deleteDeadlineAt?: string;
+    readonly deleteRequestId?: string;
     readonly expectedRevision: number;
     readonly hasSurvivingReferences: () => boolean;
     readonly now?: string;

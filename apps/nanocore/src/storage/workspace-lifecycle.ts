@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { lstat, readdir, readFile, realpath } from 'node:fs/promises';
 import { dirname, join, resolve, sep } from 'node:path';
-import { allocateEntityId } from '@openkit/protocol';
+import { allocateEntityId, verifyLifecycleGate } from '@openkit/protocol';
 import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import {
   copyVerifiedFile,
@@ -212,6 +212,27 @@ export async function commitWorkspaceLifecycle(
       throw workspaceLifecycleConflict('Required Workspace deletion evidence is unavailable.');
     const { from, to } = edges[edgeId];
     if (fact.state !== from) throw workspaceLifecycleConflict('Workspace lifecycle changed.');
+    const WORKSPACE_GATE_STATE = {
+      restoring: 'Restoring',
+      active: 'Active',
+      archiving: 'Archiving',
+      archived: 'Archived',
+      deleted: 'Deleted',
+    } as const;
+    verifyLifecycleGate({
+      ownerModule: 'Workspace',
+      object: 'Workspace',
+      edgeId,
+      originalKey: workspaceId,
+      currentState: WORKSPACE_GATE_STATE[from],
+      nextState: WORKSPACE_GATE_STATE[to],
+      versionEvidence: {
+        kind: 'revision',
+        expected: fact.revision,
+        actual: fact.revision,
+      },
+      liveAuthority: true,
+    });
     if (
       (edgeId === 'W2' && fact.generation === null) ||
       (edgeId === 'W3' && fact.generation !== null)

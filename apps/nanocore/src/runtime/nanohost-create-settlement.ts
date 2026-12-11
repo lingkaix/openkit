@@ -10,6 +10,7 @@ import {
   readWorkspaceLifecycle,
   type WorkspaceDb,
 } from '../storage/db.js';
+import { readDurableOriginalCommitByRequestId } from '../storage/lifecycle-commit-p03.js';
 import { isSandboxReadyByBinding } from '../storage/sandbox-allocation-read.js';
 import { findNamedAgentEnvironmentPackageSnapshot } from './aep-snapshot-ledger.js';
 import {
@@ -783,6 +784,11 @@ export const bindCreateReceiptRecovery =
     const ackRequestIds: string[] = [];
     for (const key of retained) {
       try {
+        const durableCommit = readDurableOriginalCommitByRequestId(coreDb.sqlite, key.requestId);
+        if (durableCommit?.originalKey.startsWith('create-settle:')) {
+          ackRequestIds.push(key.requestId);
+          continue;
+        }
         const attempt = requireSchedulerExecutionAttempt(coreDb, key.attemptId);
         if (attempt.phase !== 'closed' || attempt.backendId !== 'nanohost') continue;
         const subject = readCreateReceiptSubject(coreDb, attempt, readNative, target);

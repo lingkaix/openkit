@@ -5,6 +5,7 @@ import {
   canonicalIdentifierName,
   isEntityId,
   responsibleUserIdForActor,
+  verifyObjectFactGate,
   writeRetainedV1,
 } from '@openkit/protocol';
 import { sha256CanonicalJson, sha256Hex } from '@openkit/protocol/digest';
@@ -1464,6 +1465,13 @@ export function applyControlVault(
       }
     }
   }
+  verifyObjectFactGate({
+    ownerModule: 'Vault',
+    object: 'VaultSecret',
+    originalKey: request.kind,
+    versionEvidence: { kind: 'revision', expected: 1, actual: 1 },
+    liveAuthority: true,
+  });
   // Validate before savepoint release so malformed result facts cannot publish a successful write.
   return ControlVaultResultSchema.parse(result);
 }

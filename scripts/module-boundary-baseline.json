@@ -7776,7 +7776,6 @@
       "apps/nanocore/src/runtime/idempotent-command.ts|InflightIdempotentCommand": 1,
       "apps/nanocore/src/runtime/idempotent-command.ts|runIdempotentCommand": 1,
       "apps/nanocore/src/runtime/worker-environment-runtime-effects.ts|WorkerEnvironmentRuntimeEffects": 1,
-      "apps/nanocore/src/runtime/worker-environment-runtime-effects.ts|WorkerEnvironmentStorageInspection": 1,
       "apps/nanocore/src/runtime/worker-storage-bindings.ts|WorkerStorageBinding": 1,
       "apps/nanocore/src/runtime/worker-storage-bindings.ts|WorkerStorageBindingError": 1,
       "apps/nanocore/src/runtime/worker-storage-bindings.ts|WorkerStorageContributor": 1,

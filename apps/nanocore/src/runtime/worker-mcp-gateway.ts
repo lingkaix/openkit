@@ -1956,6 +1956,9 @@ export async function completeMcpVaultInjections(
   call: StartedCapabilityCall,
   injections: readonly PendingMcpVaultInjection[]
 ): Promise<void> {
+  if (!call.id) {
+    throw new Error('MCP Vault injection requires a non-empty P4 capability call_id.');
+  }
   await getControlStoreWorkerClient().vault(coreDb, 'mcp-receipts-complete', {
     receipts: injections.map((injection) => ({
       agentSessionId: call.context.agentSessionId ?? null,
