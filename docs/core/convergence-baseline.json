@@ -12,7 +12,7 @@
     "module-deps": {
       "checkerCommit": "46db9bf5488e3b312334a4d93e467a37c7dabbd8",
       "counts": {
-        "privateImports": 7112,
+        "privateImports": 7110,
         "wrongDirection": 2236,
         "cycleEdges": 227,
         "rustDirection": 10

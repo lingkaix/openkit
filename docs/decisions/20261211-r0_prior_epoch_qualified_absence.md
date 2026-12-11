@@ -41,6 +41,7 @@ Core proves an older-origin resident absent from its qualification: the applied 
 - Persisted format: the `sandbox.dispose-idle-members` journal command field `priorEpoch` becomes `{fenceRef, coveredGeneration, observingGeneration}`. Before v0.2.0 final no retained journal holds the old shape in production (the old producer never succeeded).
 - `apps/nanocore/src/runtime/turn-executor-factory.ts`, `nanohost-session-dispatch.ts`, `nanohost-cleanup-continuation.ts`, `nanohost-runtime-target-records.ts`, `worker-environment-runtime-effects.ts`; `apps/nanocore/src/storage/core-journal-native.ts`, `harness-lifecycle-codecs.ts`, `nanohost-recovery-native.ts`; `apps/nanocore/src/bootstrap/nanohost-recovery.ts`; `apps/nanohost/src/main.rs`.
 - `apps/nanohost/README.md` and `apps/nanocore/src/runtime/README.md` describe the new behavior.
+- Ratchets shrink only: `docs/core/convergence-baseline.json` `module-deps.privateImports` 7112 -> 7110; `scripts/module-boundary-baseline.json` and `scripts/structure-baseline.json` drop the entries of the deleted Stop observation.
 - Readers of a retained `epoch-fenced` proof from an earlier release stay (DA-1).
 - #1054 closes at landing: its correlation is no longer needed.
 - Out of this change: S5-4-RELEASE-PROOF and the other mechanisms without a production submitter (retirement cover, retained original Stop, sealed stopped ingress, retirement inspection admission) go to a separate deletion unit.
