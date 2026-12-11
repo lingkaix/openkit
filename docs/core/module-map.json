@@ -634,6 +634,7 @@
         "apps/nanocore/src/storage/workspace-recovery-journal.ts",
         "apps/nanocore/src/storage/workspace-recovery-target-codecs.ts",
         "apps/nanocore/src/storage/workspace-recovery-target-native.ts",
+        "apps/nanocore/src/storage/workspace-restore-inventory.ts",
         "apps/nanocore/src/storage/workspace-restore.ts",
         "apps/nanocore/src/storage/workspace-sharing-codecs.ts",
         "apps/nanocore/src/storage/workspace-sharing-native.ts",

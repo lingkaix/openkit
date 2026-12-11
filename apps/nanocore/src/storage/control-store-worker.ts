@@ -195,6 +195,7 @@ import {
 import { applyAutomationScannerInDb } from './automation-scanner-native.js';
 import {
   deleteWorkspaceTriggerReceipts,
+  insertKernelRequest,
   inspectChannelInboundReceipt,
   inspectNanoHostEpochFenceReceipt,
   inspectPairingAuditReceipt,
@@ -4548,10 +4549,16 @@ const transactionHandlers: {
   },
   'private-workspace'(owner, _sqlite, request) {
     if (owner.scopeDb?.scope !== 'core') throw new ControlProductPreconditionError();
+    if (
+      request.input.action === 'register-move' &&
+      readWorkspaceLifecycle(owner.scopeDb.sqlite, request.input.inventory.workspaceId)
+    )
+      throw new ControlProductPreconditionError();
     const result = applyControlPrivateWorkspaceInDb(
       owner.scopeDb,
       request.input,
-      setUserPersonalWorkspaceIdInDb
+      setUserPersonalWorkspaceIdInDb,
+      insertKernelRequest
     );
     return {
       version: CONTROL_WORKER_VERSION,

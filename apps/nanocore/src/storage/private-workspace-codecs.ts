@@ -1,5 +1,6 @@
 import { UserIdSchema, WorkspaceIdSchema } from '@openkit/protocol';
 import { z } from 'zod';
+import { RestoreInventorySchema } from './workspace-restore-inventory.js';
 
 /** Three original Core stages; physical provisioning and the later User receipt remain outside. */
 export const ControlPrivateWorkspaceInputSchema = z.discriminatedUnion('action', [
@@ -16,6 +17,12 @@ export const ControlPrivateWorkspaceInputSchema = z.discriminatedUnion('action',
     userId: UserIdSchema,
     workspaceId: WorkspaceIdSchema,
     at: z.string().datetime(),
+  }),
+  z.strictObject({
+    action: z.literal('register-move'),
+    userId: UserIdSchema,
+    inventory: RestoreInventorySchema,
+    memberUserIds: z.array(UserIdSchema),
   }),
 ]);
 /** Exact stage input, without SQL or a carried authorization result. */

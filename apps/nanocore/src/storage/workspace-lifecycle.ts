@@ -60,6 +60,13 @@ import {
   type WorkspaceBackupCreateInput,
 } from './workspace-backup.js';
 import { nativeProductScope, WorkspaceSystemRecordSchema } from './workspace-file-records.js';
+import {
+  reapRestoreInventory,
+  type RestoreInventory,
+  RestoreInventorySchema,
+  restoreInventoryCommand,
+  restoreInventoryKey,
+} from './workspace-restore-inventory.js';
 
 type Edge = 'W1' | 'W2' | 'W3' | 'W4' | 'W5' | 'W6' | 'W7' | 'W8' | 'W9';
 type Fact = NonNullable<ReturnType<typeof readWorkspaceLifecycle>>;
@@ -183,6 +190,50 @@ export function readWorkspaceLifecycleReceipt(
   return previous?.result;
 }
 
+export function readWorkspaceRestoreInventory(
+  owner: Pick<LifecycleOwner, 'coreDb' | 'workspaceId'>
+): RestoreInventory | undefined {
+  const retained = readWorkspaceLifecycleReceipt(owner, restoreInventoryCommand, owner.workspaceId);
+  if (!retained) return undefined;
+  const inventory = RestoreInventorySchema.parse(JSON.parse(retained));
+  if (
+    inventory.workspaceId !== owner.workspaceId ||
+    inventory.generation !== (inventory.predecessor ?? 0) + 1
+  )
+    throw workspaceLifecycleConflict('Retained Workspace candidate identity changed.');
+  return inventory;
+}
+
+/** Retains the only candidate proof before any shared destination is published. */
+export async function recordWorkspaceRestoreCandidate(
+  owner: Pick<LifecycleOwner, 'coreDb' | 'workspaceId'>,
+  freeze: WorkspaceFrozenAdmission,
+  inventory: RestoreInventory,
+  currentAuthority: () => void
+): Promise<void> {
+  const client = getControlStoreWorkerClient();
+  const database = `core:${nativeProductScope(owner.coreDb.dataRoot, { kind: 'server' }).path}`;
+  await client.write(
+    database,
+    [
+      {
+        mode: 'run',
+        sql: `UPDATE idempotency_requests SET response_json = ?
+      WHERE request_key = ? AND input_hash = ? AND json_extract(response_json, '$.requestId') = ?
+        AND json_extract(response_json, '$.candidate') IS NULL`,
+        parameters: [
+          JSON.stringify(inventory),
+          restoreInventoryKey(owner.workspaceId),
+          inventory.inputHash,
+          inventory.requestId,
+        ],
+        expectChanges: 1,
+      },
+    ],
+    client.bindWorkspaceLifecycleWrite(database, owner.workspaceId, freeze, currentAuthority)
+  );
+}
+
 /** Commits one exact state edge through the existing FULL Core writer. */
 export async function commitWorkspaceLifecycle(
   owner: LifecycleOwner,
@@ -195,6 +246,7 @@ export async function commitWorkspaceLifecycle(
     generation?: number;
     deleteAfter?: boolean;
     receipt?: LifecycleReceipt;
+    releaseInventory?: RestoreInventory;
   } = {}
 ): Promise<Fact> {
   const { coreDb, workspaceId } = owner;
@@ -317,6 +369,21 @@ export async function commitWorkspaceLifecycle(
                   workspaceId,
                   options.receipt.result,
                   now,
+                ],
+                expectChanges: 1,
+              },
+            ]
+          : []),
+        ...(options.releaseInventory
+          ? [
+              {
+                mode: 'run' as const,
+                sql: `DELETE FROM idempotency_requests WHERE request_key = ? AND input_hash = ?
+                AND json_extract(response_json, '$.requestId') = ?`,
+                parameters: [
+                  restoreInventoryKey(workspaceId),
+                  options.releaseInventory.inputHash,
+                  options.releaseInventory.requestId,
                 ],
                 expectChanges: 1,
               },
@@ -1048,14 +1115,42 @@ export async function reconcileWorkspaceLifecycles(
             if (fact.state === 'archiving')
               return (await finishArchive(owner, freeze, fact)).state === 'archiving';
             if (fact.state === 'restoring') {
-              if (fact.generation === null) {
-                await commitWorkspaceLifecycle(owner, freeze, 'W3', fact);
-                return false;
+              const inventory = readWorkspaceRestoreInventory(owner);
+              if (inventory) {
+                if (inventory.predecessor !== fact.generation)
+                  throw workspaceLifecycleConflict('Workspace restore predecessor changed.');
+                if (
+                  readWorkspaceLifecycleReceipt(
+                    owner,
+                    'workspace.backup-restore',
+                    inventory.requestId,
+                    inventory.inputHash
+                  )
+                )
+                  return false;
+                if (inventory.deadline > Date.now()) return false;
               }
-              // After process loss this owner retains the selector. A deterministic path alone
-              // cannot prove which process created a leftover stage or next-generation file.
-              preflightWorkspaceGeneration(owner);
-              await commitWorkspaceLifecycle(owner, freeze, 'W2', fact);
+              if (fact.generation !== null) preflightWorkspaceGeneration(owner);
+              if (inventory) await reapRestoreInventory(coreDb.dataRoot, inventory, false);
+              await commitWorkspaceLifecycle(
+                owner,
+                freeze,
+                fact.generation === null ? 'W3' : 'W2',
+                fact,
+                {
+                  ...(inventory ? { releaseInventory: inventory } : {}),
+                  ...(inventory && fact.generation === null
+                    ? {
+                        receipt: {
+                          command: 'workspace.backup-restore' as const,
+                          requestId: inventory.requestId,
+                          inputHash: inventory.inputHash,
+                          result: JSON.stringify({ refusal: 'recovery-required' }),
+                        },
+                      }
+                    : {}),
+                }
+              );
             }
             return false;
           });

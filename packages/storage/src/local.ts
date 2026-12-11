@@ -936,6 +936,18 @@ export async function removeDurableFile(input: {
   }
 }
 
+/** Reads the identity of a regular file or directory without following its leaf. */
+export async function readCanonicalPathIdentity(path: string): Promise<string | undefined> {
+  const entry = await lstat(path, { bigint: true }).catch((error: NodeJS.ErrnoException) => {
+    if (error.code === 'ENOENT') return undefined;
+    throw error;
+  });
+  if (!entry) return undefined;
+  if (!entry.isFile() && !entry.isDirectory())
+    throw new Error('Canonical path is not a file or directory.');
+  return `${entry.dev}:${entry.ino}`;
+}
+
 /** Removes one identified file or empty directory through its original, pinned parent. */
 export async function removeIdentifiedCanonicalEntry(
   entry: { readonly path: string; readonly directory: boolean; readonly identity: string },
@@ -1457,9 +1469,14 @@ export class CanonicalPublicationError extends Error {
 }
 
 /** Publishes a complete staged file or tree and commits both sides of a cross-parent rename. */
-export function publishCanonicalPath(staged: string, destination: string): void {
+export function publishCanonicalPath(
+  staged: string,
+  destination: string,
+  createOnly = false
+): void {
   syncCanonicalTree(staged);
-  renameSync(staged, destination);
+  if (createOnly) linkStagedFileCreateOnly(staged, destination);
+  else renameSync(staged, destination);
   try {
     syncCanonicalDirectory(dirname(destination));
     if (dirname(staged) !== dirname(destination)) syncCanonicalDirectory(dirname(staged));

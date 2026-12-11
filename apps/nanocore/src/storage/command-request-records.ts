@@ -191,7 +191,7 @@ function matchesKernelRequestRow(
   );
 }
 
-function insertKernelRequest(
+export function insertKernelRequest(
   db: CoreDb,
   intent: { verb: string; requestId: string; inputDigest: string },
   responseId: string,
