@@ -1,4 +1,10 @@
 import { isDeepStrictEqual } from 'node:util';
+import type {
+  NanoHostClaimedCleanupResult,
+  NanoHostCleanupCarriage,
+  NanoHostCleanupCommand,
+  NanoHostCleanupTarget,
+} from '@openkit/protocol';
 import { findNamedAgentEnvironmentPackageSnapshot } from '../runtime/aep-snapshot-ledger.js';
 import {
   requireSchedulerExecutionAttempt,
@@ -6,12 +12,6 @@ import {
 } from '../runtime/execution-attempts.js';
 import { commandInputHash } from '../runtime/idempotent-command.js';
 import type { AdmittedNanoHostAttemptRecovery } from '../runtime/nanohost-attempt-recovery.js';
-import {
-  createNanoHostCleanupContinuation,
-  type NanoHostClaimedCleanupResult,
-  type NanoHostCleanupCarriage,
-  type NanoHostCleanupClaim,
-} from '../runtime/nanohost-cleanup-continuation.js';
 import {
   readCreateReceiptSubject,
   retainCreateEpochHold,
@@ -37,10 +37,12 @@ import { type CoreDb, openAdmittedWorkspaceReadDb } from '../storage/db.js';
 import type {
   NanoHostCleanupOccurrence,
   NanoHostUnenqueuedTurnStart,
+  NanoHostWorkerRecoveryState,
 } from '../storage/nanohost-recovery-codecs.js';
 import {
   hasExclusiveNanoHostCleanupOnly,
   type NanoHostPhysicalCleanupReceipt,
+  type NanoHostRecoveryLease,
   type NanoHostRecoveryMutation,
   NanoHostRecoveryRefusal,
   prepareNanoHostCleanupOccurrence,
@@ -76,8 +78,11 @@ export interface BootNanoHostCleanupOwners {
 }
 
 /** The original close authority and pre-claim Native observation. */
-export interface BootNanoHostCleanupRequest
-  extends Omit<NanoHostCleanupClaim, 'firstCommand' | 'deleteRequestId'> {
+export interface BootNanoHostCleanupRequest {
+  readonly lease: NanoHostRecoveryLease;
+  readonly session: WorkerBackendSessionRecord;
+  readonly proof: NanoHostWorkerRecoveryState;
+  readonly target: NanoHostCleanupTarget;
   readonly identity: WorkerGovernanceBackendSessionIdentity;
   /** Closed orphan cleanup has no final-publication decision. */
   readonly finalDecision: NanoHostFinalCloseDecision | null;
@@ -101,7 +106,7 @@ export interface BootNanoHostRecovery extends AdmittedNanoHostAttemptRecovery {
   /** Posts a new claim and owns its sole live continuation after the FULL ACK. */
   claimCleanup(request: BootNanoHostFirstCleanup): Promise<BootCleanupResult>;
   /** Registers a retained result receiver during Boot and returns its post-listen continuation. */
-  restoreClaimResult(lease: NanoHostCleanupClaim['lease'], now: () => string): Promise<void>;
+  restoreClaimResult(lease: NanoHostRecoveryLease, now: () => string): Promise<void>;
   /** Registers an original cleanup-only result without constructing a Worker submission. */
   restorePreparationResult(
     attempt: SchedulerExecutionAttemptRecord,
@@ -418,13 +423,7 @@ export async function cleanupNanoHostPreparation(
     // A reopened same-Epoch claim can only settle its retained result, never issue a new command.
     throw new ControlProductPreconditionError();
   }
-  const continuation =
-    canClaim && occurrence
-      ? createNanoHostCleanupContinuation(owner, {
-          firstCommand: { kind: occurrence.firstOperation, requestId: occurrence.firstRequestId },
-          deleteRequestId: occurrence.deleteRequestId,
-        })
-      : null;
+  let lastCommand: NanoHostCleanupCommand | undefined;
   const assertCurrent = () => {
     if (!authorize() || !isDeepStrictEqual(observe(), before))
       throw new ControlProductPreconditionError();
@@ -440,11 +439,24 @@ export async function cleanupNanoHostPreparation(
       ...(occurrence ? { stopOccurrence: occurrence } : {}),
       admit: (command) => {
         assertCurrent();
-        if (!continuation) throw new ControlProductPreconditionError();
-        continuation.admit(command);
+        if (!canClaim || !occurrence) throw new ControlProductPreconditionError();
+        const isFirst =
+          lastCommand === undefined &&
+          command.kind === occurrence.firstOperation &&
+          command.requestId === occurrence.firstRequestId;
+        const isFollowupDelete =
+          lastCommand?.kind === 'bridge.close' &&
+          command.kind === 'sandbox.delete' &&
+          command.requestId === occurrence.deleteRequestId;
+        if (!isFirst && !isFollowupDelete) throw new ControlProductPreconditionError();
+        lastCommand = command;
       },
     });
-    if (result.kind !== 'deleted' || !continuation?.admittedDelete(result.requestId))
+    if (
+      result.kind !== 'deleted' ||
+      lastCommand?.kind !== 'sandbox.delete' ||
+      lastCommand.requestId !== result.requestId
+    )
       throw new ControlProductPreconditionError();
   } catch (error) {
     if (canClaim && !(error instanceof ControlProductPreconditionError))

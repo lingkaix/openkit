@@ -177,11 +177,7 @@ import {
   resolveNanoHostAttemptTokenBinding,
 } from './nanohost-attempt-records.js';
 import { readNanoHostWorkspaceCaptureAnchors } from './nanohost-capture-anchors.js';
-import {
-  type NanoHostClaimedCleanupResult,
-  type NanoHostCleanupCarriage,
-  NanoHostCleanupFinalWon,
-} from './nanohost-cleanup-continuation.js';
+import type { NanoHostClaimedCleanupResult, NanoHostCleanupCarriage } from '@openkit/protocol';
 import {
   nanoHostHarnessCompatibilityKey,
   nanoHostSandboxCompatibilityKey,
@@ -782,8 +778,6 @@ function createNanoHostWorkerLifecycleRuntime(
           readNanoHostEnvironment,
           admitNanoHostSubmission: nanoHostRecovery?.admitSubmission,
           commitNanoHostCloseout: nanoHostRecovery?.commitCloseout,
-          cleanupTransferred: (identity, carriage) =>
-            backend.cleanupClaimedBackendSession(identity, carriage),
           ...(cleanupPreparation ? { cleanupPreparation } : {}),
           releaseTerminalScopes:
             nanoHostOwner?.state === 'ready' ? nanoHostRecovery?.releaseTerminalScopes : undefined,
@@ -3232,15 +3226,19 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
   private async finishProvedSandboxCleanup(scope: NanoHostSharedSandbox): Promise<void> {
     try {
       await this.handoffSandboxAgentSessionProofs(scope.sandboxBindingRef);
-      if (
+      const hasBinding = Boolean(
         this.readNanoHost((owner) =>
           getWorkerStorageBindingForSandbox(owner, {
             sandboxBindingRef: scope.sandboxBindingRef,
           })
         )
-      )
+      );
+      if (hasBinding) {
+        // A8: releaseWorkerStorageForSandbox atomically commits Sandbox S12 (Stopped) + Volume V2 in one transaction.
         await this.releaseWorkerStorageForSandbox(scope.sandboxBindingRef);
-      await removeNanoHostSandboxRuntimeByBinding(this.harnessWriter(), scope.sandboxBindingRef);
+      } else {
+        await removeNanoHostSandboxRuntimeByBinding(this.harnessWriter(), scope.sandboxBindingRef);
+      }
       if (
         this.sharedSandboxes.get(scope.sandboxCompatibilityKey)?.sandboxBindingRef ===
         scope.sandboxBindingRef
@@ -9847,10 +9845,9 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       checkDeleteResult(result);
     } catch (error) {
       const notEnqueued =
-        error instanceof NanoHostCleanupFinalWon ||
-        (error instanceof NanoHostEffectNotEnqueuedError &&
-          error.operation === operation &&
-          error.requestId === request.requestId);
+        error instanceof NanoHostEffectNotEnqueuedError &&
+        error.operation === operation &&
+        error.requestId === request.requestId;
       if (!notEnqueued && cleanupTarget) {
         await fenceNanoHostSandboxRuntime(this.harnessWriter(), {
           sandboxBindingRef: cleanupTarget.sandboxBindingRef,

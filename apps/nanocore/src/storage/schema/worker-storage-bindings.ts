@@ -6,6 +6,7 @@ export type WorkerStorageBindingState =
   | 'idle'
   | 'attached'
   | 'unknown'
+  | 'abandoned'
   | 'purge-pending'
   | 'purged';
 

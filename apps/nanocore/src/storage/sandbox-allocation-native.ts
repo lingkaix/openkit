@@ -1,7 +1,13 @@
 import { verifyLifecycleGate, verifyObjectFactGate } from '@openkit/protocol';
 import type Database from 'better-sqlite3';
 import { nanoHostSandboxId } from '../runtime/nanohost-effect-identity.js';
-import { WorkerStorageBindingError } from '../runtime/worker-storage-binding-records.js';
+import {
+  getWorkerStorageBinding,
+  markWorkerStorageAttachmentUnknown,
+  releaseWorkerStorageAttachment,
+  WorkerStorageBindingError,
+  type WorkerStorageTarget,
+} from '../runtime/worker-storage-binding-records.js';
 import {
   commitInSingleFileTransaction,
   registerHostLossCommitHook,
@@ -12,6 +18,7 @@ export {
   type OriginalAllocationReadbackKey,
   readCommittedAllocationByCreateKey,
 } from './sandbox-allocation-read.js';
+export { completeSandboxStopAtomicInTransaction } from './sandbox-stop-atomic.js';
 
 const DEFAULT_IDLE_TTL_MS = 300_000;
 const DEFAULT_STOP_DEADLINE_MS = 60_000;
@@ -266,41 +273,45 @@ export function settleAllocatedSandboxInTransaction(
       });
     },
     (db, { row, effectiveOutcome }) => {
-      if (effectiveOutcome === 'ready') {
-        const idleExpiresAt =
-          input.idleExpiresAt ?? addIsoOffset(input.timestamp, DEFAULT_IDLE_TTL_MS);
-        db.prepare(
-          `UPDATE sandbox_runtime_records
-           SET lifecycle_state = 'open', health_state = 'ready',
-               idle_expires_at = ?, updated_at = ?
-           WHERE sandbox_runtime_id = ? AND lifecycle_state = 'allocating'`
-        ).run(idleExpiresAt, input.timestamp, row.sandboxRuntimeId);
-        return;
-      }
-      if (effectiveOutcome === 'stopping') {
-        const stopDeadlineAt =
-          input.stopDeadlineAt ?? addIsoOffset(input.timestamp, DEFAULT_STOP_DEADLINE_MS);
-        db.prepare(
-          `UPDATE sandbox_runtime_records
-           SET lifecycle_state = 'closing', health_state = 'unknown', drain_state = 'draining',
-               cleanup_state = 'clean', stop_deadline_at = ?, updated_at = ?
-           WHERE sandbox_runtime_id = ? AND lifecycle_state = 'allocating'`
-        ).run(stopDeadlineAt, input.timestamp, row.sandboxRuntimeId);
-        return;
-      }
-      if (effectiveOutcome === 'stopped') {
-        db.prepare(
-          `DELETE FROM sandbox_runtime_records
-           WHERE sandbox_runtime_id = ? AND lifecycle_state = 'allocating'`
-        ).run(row.sandboxRuntimeId);
-        return;
-      }
+      const nextLifecycle =
+        effectiveOutcome === 'ready'
+          ? 'open'
+          : effectiveOutcome === 'stopping'
+            ? 'closing'
+            : effectiveOutcome === 'stopped'
+              ? 'stopped'
+              : 'lost';
+      const nextHealth = effectiveOutcome === 'ready' ? 'ready' : 'unknown';
+      const nextDrain = effectiveOutcome === 'ready' ? null : 'draining';
+      const nextCleanup =
+        effectiveOutcome === 'ready' ? null : effectiveOutcome === 'lost' ? 'unknown' : 'clean';
+      const nextIdleExpiresAt =
+        effectiveOutcome === 'ready'
+          ? (input.idleExpiresAt ?? addIsoOffset(input.timestamp, DEFAULT_IDLE_TTL_MS))
+          : null;
+      const nextStopDeadlineAt =
+        effectiveOutcome === 'stopping'
+          ? (input.stopDeadlineAt ?? addIsoOffset(input.timestamp, DEFAULT_STOP_DEADLINE_MS))
+          : null;
       db.prepare(
         `UPDATE sandbox_runtime_records
-         SET lifecycle_state = 'lost', health_state = 'unknown', drain_state = 'draining',
-             cleanup_state = 'unknown', updated_at = ?
+         SET lifecycle_state = ?, health_state = ?,
+             drain_state = COALESCE(?, drain_state),
+             cleanup_state = COALESCE(?, cleanup_state),
+             idle_expires_at = COALESCE(?, idle_expires_at),
+             stop_deadline_at = COALESCE(?, stop_deadline_at),
+             updated_at = ?
          WHERE sandbox_runtime_id = ? AND lifecycle_state = 'allocating'`
-      ).run(input.timestamp, row.sandboxRuntimeId);
+      ).run(
+        nextLifecycle,
+        nextHealth,
+        nextDrain,
+        nextCleanup,
+        nextIdleExpiresAt,
+        nextStopDeadlineAt,
+        input.timestamp,
+        row.sandboxRuntimeId
+      );
     }
   );
 }
@@ -450,3 +461,404 @@ registerHostLossCommitHook(
     });
   }
 );
+
+/**
+ * Transitions Sandbox into Stopping via S2 (Allocating -> Stopping), S6 (Ready -> Stopping),
+ * or S7 (InUse -> Stopping + whole-set J1 on Claimed members) with durable stop intent,
+ * absolute stop_deadline_at, first_send_state = 'unsent', and whole_retirement_pinned = 1 (r04).
+ */
+export function beginSandboxStopInTransaction(
+  sqlite: Database.Database,
+  input: {
+    readonly sandboxRuntimeId: string;
+    readonly stopRequestId: string;
+    readonly stopDeadlineAt?: string;
+    readonly timestamp: string;
+  }
+): void {
+  commitInSingleFileTransaction(
+    sqlite,
+    (db) => {
+      const row = db
+        .prepare(
+          `SELECT sandbox_runtime_id AS sandboxRuntimeId, origin_physical_epoch AS originPhysicalEpoch,
+                  lifecycle_state AS lifecycleState, stop_request_id AS stopRequestId
+           FROM sandbox_runtime_records WHERE sandbox_runtime_id = ?`
+        )
+        .get(input.sandboxRuntimeId) as
+        | {
+            readonly sandboxRuntimeId: string;
+            readonly originPhysicalEpoch: string;
+            readonly lifecycleState: string;
+            readonly stopRequestId: string | null;
+          }
+        | undefined;
+      if (!row || row.lifecycleState === 'stopped' || row.lifecycleState === 'lost') {
+        return { kind: 'idempotent', value: undefined };
+      }
+      if (row.lifecycleState === 'closing' && row.stopRequestId === input.stopRequestId) {
+        return { kind: 'idempotent', value: undefined };
+      }
+      const sandboxLocator = nanoHostSandboxId(row.sandboxRuntimeId);
+      const claimedMembers = db
+        .prepare(
+          `SELECT participant_id AS participantId
+           FROM sandbox_participants
+           WHERE sandbox_id = ? AND sandbox_incarnation = ? AND state = 'claimed'`
+        )
+        .all(sandboxLocator, row.sandboxRuntimeId) as Array<{ readonly participantId: string }>;
+      const hasOpenHarnesses = db
+        .prepare(
+          `SELECT 1 FROM harness_instance_records
+           WHERE sandbox_runtime_id = ? AND open_session_count > 0 LIMIT 1`
+        )
+        .get(row.sandboxRuntimeId);
+      const edge: { readonly edgeId: 'S2' | 'S6' | 'S7'; readonly fromState: string } =
+        row.lifecycleState === 'allocating'
+          ? { edgeId: 'S2', fromState: 'Allocating' }
+          : claimedMembers.length > 0 || hasOpenHarnesses
+            ? { edgeId: 'S7', fromState: 'InUse' }
+            : { edgeId: 'S6', fromState: 'Ready' };
+      return { kind: 'proceed', evidence: { row, sandboxLocator, claimedMembers, edge } };
+    },
+    ({ row, sandboxLocator, claimedMembers, edge }) => {
+      const versionEvidence = {
+        kind: 'generation' as const,
+        expected: row.originPhysicalEpoch,
+        actual: row.originPhysicalEpoch,
+      };
+      verifyLifecycleGate({
+        ownerModule: 'Execution',
+        object: 'Sandbox',
+        edgeId: edge.edgeId,
+        originalKey: row.sandboxRuntimeId,
+        currentState: edge.fromState,
+        nextState: 'Stopping',
+        versionEvidence,
+        liveAuthority: true,
+      });
+      for (const member of claimedMembers) {
+        verifyLifecycleGate({
+          ownerModule: 'Execution',
+          object: 'SandboxParticipant',
+          edgeId: 'J1',
+          originalKey: `${sandboxLocator}:${row.sandboxRuntimeId}:${member.participantId}`,
+          currentState: 'Claimed',
+          nextState: 'Closing',
+          versionEvidence,
+          liveAuthority: true,
+        });
+      }
+    },
+    (db, { row, sandboxLocator, claimedMembers }) => {
+      const stopDeadlineAt =
+        input.stopDeadlineAt ?? addIsoOffset(input.timestamp, DEFAULT_STOP_DEADLINE_MS);
+      db.prepare(
+        `UPDATE sandbox_runtime_records
+         SET lifecycle_state = 'closing', drain_state = 'draining',
+             stop_request_id = COALESCE(stop_request_id, ?),
+             stop_deadline_at = COALESCE(stop_deadline_at, ?),
+             first_send_state = COALESCE(first_send_state, 'unsent'),
+             whole_retirement_pinned = 1, updated_at = ?
+         WHERE sandbox_runtime_id = ? AND lifecycle_state = ?`
+      ).run(
+        input.stopRequestId,
+        stopDeadlineAt,
+        input.timestamp,
+        row.sandboxRuntimeId,
+        row.lifecycleState
+      );
+      if (claimedMembers.length > 0) {
+        db.prepare(
+          `UPDATE sandbox_participants
+           SET state = 'closing'
+           WHERE sandbox_id = ? AND sandbox_incarnation = ? AND state = 'claimed'`
+        ).run(sandboxLocator, row.sandboxRuntimeId);
+      }
+    }
+  );
+}
+
+/** Drives S2 (Allocating -> Stopping) for Allocating Sandboxes past alloc_deadline_at (A6). */
+export function expireAllocatingSandboxesInTransaction(
+  sqlite: Database.Database,
+  input: { readonly runtimeTargetId: string; readonly now: string }
+): string[] {
+  const expired = sqlite
+    .prepare(
+      `SELECT sandbox_runtime_id AS sandboxRuntimeId, create_request_id AS createRequestId
+       FROM sandbox_runtime_records
+       WHERE runtime_target_id = ? AND lifecycle_state = 'allocating'
+         AND alloc_deadline_at IS NOT NULL AND alloc_deadline_at <= ?`
+    )
+    .all(input.runtimeTargetId, input.now) as Array<{
+    readonly sandboxRuntimeId: string;
+    readonly createRequestId: string | null;
+  }>;
+  for (const row of expired) {
+    beginSandboxStopInTransaction(sqlite, {
+      sandboxRuntimeId: row.sandboxRuntimeId,
+      stopRequestId: row.createRequestId
+        ? `stop-alloc-expired:${row.createRequestId}`
+        : `stop-alloc-expired:${row.sandboxRuntimeId}`,
+      timestamp: input.now,
+    });
+  }
+  return expired.map((row) => row.sandboxRuntimeId);
+}
+
+/** Reverts Stopping -> Ready via S11 ONLY when first_send_state is proved 'unsent' (r04). */
+export function revertUnusedStopToReadyInTransaction(
+  sqlite: Database.Database,
+  input: {
+    readonly sandboxRuntimeId: string;
+    readonly stopRequestId: string;
+    readonly idleExpiresAt?: string;
+    readonly timestamp: string;
+  }
+): void {
+  commitInSingleFileTransaction(
+    sqlite,
+    (db) => {
+      const row = db
+        .prepare(
+          `SELECT sandbox_runtime_id AS sandboxRuntimeId, origin_physical_epoch AS originPhysicalEpoch,
+                  lifecycle_state AS lifecycleState, stop_request_id AS stopRequestId,
+                  first_send_state AS firstSendState
+           FROM sandbox_runtime_records WHERE sandbox_runtime_id = ?`
+        )
+        .get(input.sandboxRuntimeId) as
+        | {
+            readonly sandboxRuntimeId: string;
+            readonly originPhysicalEpoch: string;
+            readonly lifecycleState: string;
+            readonly stopRequestId: string | null;
+            readonly firstSendState: string | null;
+          }
+        | undefined;
+      if (
+        !row ||
+        row.lifecycleState !== 'closing' ||
+        row.stopRequestId !== input.stopRequestId ||
+        row.firstSendState !== 'unsent'
+      ) {
+        throw new Error('Sandbox S11 revert requires an unsent original Stop intent.');
+      }
+      return { kind: 'proceed', evidence: row };
+    },
+    (row) => {
+      verifyLifecycleGate({
+        ownerModule: 'Execution',
+        object: 'Sandbox',
+        edgeId: 'S11',
+        originalKey: row.sandboxRuntimeId,
+        currentState: 'Stopping',
+        nextState: 'Ready',
+        versionEvidence: {
+          kind: 'generation',
+          expected: row.originPhysicalEpoch,
+          actual: row.originPhysicalEpoch,
+        },
+        liveAuthority: true,
+      });
+    },
+    (db, row) => {
+      const idleExpiresAt =
+        input.idleExpiresAt ?? addIsoOffset(input.timestamp, DEFAULT_IDLE_TTL_MS);
+      db.prepare(
+        `UPDATE sandbox_runtime_records
+         SET lifecycle_state = 'open', health_state = 'ready', drain_state = 'accepting',
+             stop_request_id = NULL, stop_deadline_at = NULL, first_send_state = NULL,
+             whole_retirement_pinned = 0, idle_expires_at = ?, updated_at = ?
+         WHERE sandbox_runtime_id = ? AND lifecycle_state = 'closing' AND first_send_state = 'unsent'`
+      ).run(idleExpiresAt, input.timestamp, row.sandboxRuntimeId);
+    }
+  );
+}
+
+/** Transitions a single Stopping Sandbox -> Lost (S10) without fencing the Host Epoch (r04, D16). */
+export function markSandboxStopLostInTransaction(
+  sqlite: Database.Database,
+  input: { readonly sandboxRuntimeId: string; readonly timestamp: string }
+): void {
+  commitInSingleFileTransaction(
+    sqlite,
+    (db) => {
+      const row = db
+        .prepare(
+          `SELECT sandbox_runtime_id AS sandboxRuntimeId, origin_physical_epoch AS originPhysicalEpoch,
+                  lifecycle_state AS lifecycleState
+           FROM sandbox_runtime_records WHERE sandbox_runtime_id = ?`
+        )
+        .get(input.sandboxRuntimeId) as
+        | {
+            readonly sandboxRuntimeId: string;
+            readonly originPhysicalEpoch: string;
+            readonly lifecycleState: string;
+          }
+        | undefined;
+      if (!row || row.lifecycleState === 'lost' || row.lifecycleState === 'stopped') {
+        return { kind: 'idempotent', value: undefined };
+      }
+      if (row.lifecycleState !== 'closing') {
+        throw new Error('Sandbox S10 requires Stopping state.');
+      }
+      return { kind: 'proceed', evidence: row };
+    },
+    (row) => {
+      verifyLifecycleGate({
+        ownerModule: 'Execution',
+        object: 'Sandbox',
+        edgeId: 'S10',
+        originalKey: row.sandboxRuntimeId,
+        currentState: 'Stopping',
+        nextState: 'Lost',
+        versionEvidence: {
+          kind: 'generation',
+          expected: row.originPhysicalEpoch,
+          actual: row.originPhysicalEpoch,
+        },
+        liveAuthority: true,
+      });
+    },
+    (db, row) => {
+      db.prepare(
+        `UPDATE sandbox_runtime_records
+         SET lifecycle_state = 'lost', health_state = 'unknown', drain_state = 'draining',
+             cleanup_state = 'unknown', updated_at = ?
+         WHERE sandbox_runtime_id = ? AND lifecycle_state = 'closing'`
+      ).run(input.timestamp, row.sandboxRuntimeId);
+    }
+  );
+}
+
+/** Resolves a D13 writer_hold Attached Volume via V2 (Ready) or V3 (Lost) without repeating S13 (A9). */
+export function resolveWorkerStorageWriterHoldInTransaction(
+  sqlite: Database.Database,
+  input: {
+    readonly storageRef: string;
+    readonly expectedRevision: number;
+    readonly attachmentGeneration: number;
+    readonly sandboxBindingRef: string;
+    readonly outcome: 'available' | 'lost';
+    readonly initializedTargets?: readonly WorkerStorageTarget[];
+    readonly timestamp: string;
+  }
+): void {
+  commitInSingleFileTransaction(
+    sqlite,
+    (db) => {
+      const row = db
+        .prepare(
+          `SELECT writer_hold AS writerHold, state
+           FROM worker_storage_bindings WHERE storage_ref = ?`
+        )
+        .get(input.storageRef) as
+        | { readonly writerHold: 0 | 1; readonly state: string }
+        | undefined;
+      if (!row || row.state !== 'attached' || row.writerHold !== 1) {
+        throw new WorkerStorageBindingError(
+          'storage_fenced',
+          'Worker storage does not hold an active D13 writer hold.'
+        );
+      }
+      return { kind: 'proceed', evidence: row };
+    },
+    () => {},
+    (db) => {
+      if (input.outcome === 'available') {
+        releaseWorkerStorageAttachment(
+          { sqlite: db },
+          {
+            storageRef: input.storageRef,
+            expectedRevision: input.expectedRevision,
+            attachmentGeneration: input.attachmentGeneration,
+            sandboxBindingRef: input.sandboxBindingRef,
+            cleanupProved: true,
+            now: input.timestamp,
+            ...(input.initializedTargets ? { initializedTargets: input.initializedTargets } : {}),
+          }
+        );
+      } else {
+        markWorkerStorageAttachmentUnknown(
+          { sqlite: db },
+          {
+            storageRef: input.storageRef,
+            expectedRevision: input.expectedRevision,
+            attachmentGeneration: input.attachmentGeneration,
+            sandboxBindingRef: input.sandboxBindingRef,
+            clearOccupant: true,
+            now: input.timestamp,
+          }
+        );
+      }
+    }
+  );
+}
+
+/** Transitions a terminal Lost Volume -> Abandoned (V4) to isolate it before provisioning fresh storage (r06). */
+export function abandonQuarantinedVolumeInTransaction(
+  sqlite: Database.Database,
+  input: {
+    readonly storageRef: string;
+    readonly expectedRevision: number;
+    readonly liveAuthority: boolean;
+    readonly timestamp: string;
+  }
+): void {
+  commitInSingleFileTransaction(
+    sqlite,
+    (db) => {
+      const binding = getWorkerStorageBinding({ sqlite: db }, { storageRef: input.storageRef });
+      if (!binding) {
+        throw new WorkerStorageBindingError(
+          'not_found',
+          'Worker storage association was not found.'
+        );
+      }
+      if (binding.state === 'abandoned') {
+        return { kind: 'idempotent', value: undefined };
+      }
+      if (binding.state !== 'unknown') {
+        throw new WorkerStorageBindingError(
+          'storage_fenced',
+          'Only a Lost Volume can be abandoned.'
+        );
+      }
+      return { kind: 'proceed', evidence: binding };
+    },
+    (binding) => {
+      verifyLifecycleGate({
+        ownerModule: 'Execution',
+        object: 'Volume',
+        edgeId: 'V4',
+        originalKey: binding.storageRef,
+        currentState: 'Lost',
+        nextState: 'Abandoned',
+        versionEvidence: {
+          kind: 'revision',
+          expected: input.expectedRevision,
+          actual: binding.revision,
+        },
+        liveAuthority: input.liveAuthority,
+      });
+    },
+    (db, binding) => {
+      const changed = db
+        .prepare(
+          `UPDATE worker_storage_bindings
+           SET revision = revision + 1, state = 'abandoned', writer_hold = 0,
+               current_agent_session_id = NULL, current_thread_id = NULL,
+               current_work_slot_ref = NULL, current_sandbox_binding_ref = NULL, updated_at = ?
+           WHERE storage_ref = ? AND revision = ? AND state = 'unknown'`
+        )
+        .run(input.timestamp, binding.storageRef, binding.revision);
+      if (changed.changes !== 1) {
+        throw new WorkerStorageBindingError(
+          'revision_conflict',
+          'Worker storage revision changed.'
+        );
+      }
+    }
+  );
+}

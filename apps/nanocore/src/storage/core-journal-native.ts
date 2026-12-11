@@ -90,6 +90,7 @@ import {
   readConsumedIdleDelete,
   readIdleDeleteAuthority,
 } from '../runtime/execution-reconciler.js';
+import { completeSandboxStopAtomicInTransaction } from './sandbox-stop-atomic.js';
 import type {
   EndedExecutionStep,
   ExecutionInvocationCarriage,
@@ -6906,6 +6907,33 @@ function applyWorkerRetirementCoverage(
         )
       ) &&
       bytes.targets.length === activeTargets.length;
+    const storageOutcome = idle
+      ? ('available' as const)
+      : bytes === undefined
+        ? ('inspect_unreadable' as const)
+        : ('lost' as const);
+    completeSandboxStopAtomicInTransaction(db.sqlite, {
+      sandboxBindingRef: original.sandboxBindingRef,
+      sandboxRuntimeId: placement.incarnationId,
+      originPhysicalEpoch: original.originPhysicalEpoch,
+      workspaceCleanupReadbackVerified: true,
+      proofKind: 'stopped_ack',
+      storageSettlement: {
+        storageRef: storage.storageRef,
+        expectedRevision: storage.revision,
+        attachmentGeneration: storage.attachmentGeneration,
+        outcome: storageOutcome,
+        ...(idle
+          ? {
+              initializedTargets: activeTargets.map((target) => ({
+                ...target,
+                initialized: true,
+              })),
+            }
+          : {}),
+      },
+      timestamp: observedAt,
+    });
     transitionNanoHostParticipantClaims(
       db,
       placement.incarnationId,
@@ -6914,35 +6942,6 @@ function applyWorkerRetirementCoverage(
         .map((member) => member.participant_id),
       'dispose'
     );
-    if (idle) {
-      releaseWorkerStorageAttachment(db, {
-        cleanupProved: true,
-        expectedRevision: storage.revision,
-        attachmentGeneration: storage.attachmentGeneration,
-        storageRef: storage.storageRef,
-        sandboxBindingRef: original.sandboxBindingRef,
-        now: observedAt,
-        initializedTargets: activeTargets.map((target) => ({ ...target, initialized: true })),
-      });
-    } else {
-      markWorkerStorageAttachmentUnknown(db, {
-        storageRef: storage.storageRef,
-        expectedRevision: storage.revision,
-        attachmentGeneration: storage.attachmentGeneration,
-        sandboxBindingRef: original.sandboxBindingRef,
-        clearOccupant: true,
-        now: observedAt,
-      });
-    }
-    db.sqlite
-      .prepare(`DELETE FROM sandbox_runtime_records WHERE sandbox_runtime_id=?
-      AND sandbox_binding_ref=? AND runtime_target_id=? AND origin_physical_epoch=?`)
-      .run(
-        placement.incarnationId,
-        original.sandboxBindingRef,
-        original.runtimeTargetId,
-        original.originPhysicalEpoch
-      );
     // Principal proves the live pin; it is not part of the retained coverage receipt.
     const members = roster.rows.map(
       ({ state: _state, schema_version: _version, principal_id: _principal, ...member }) =>

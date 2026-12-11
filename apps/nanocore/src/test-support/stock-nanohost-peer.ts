@@ -1,7 +1,7 @@
 import { once } from 'node:events';
 import { type ClientHttp2Session, connect, createServer } from 'node:http2';
 import { getRequestListener } from '@hono/node-server';
-import { compareCodeUnits } from '@openkit/protocol';
+import { compareCodeUnits, type NanoHostCleanupCarriage } from '@openkit/protocol';
 import { Hono } from 'hono';
 import { expect } from 'vitest';
 import type { AuthVariables } from '../auth/middleware.js';
@@ -11,7 +11,6 @@ import {
 } from '../auth/nanohost-transport-session.js';
 import { readCoreIdleDeleteReceipt } from '../runtime/core-journal-records.js';
 import { readExecutionJournalInvocation } from '../runtime/execution-journal.js';
-import type { NanoHostCleanupCarriage } from '../runtime/nanohost-cleanup-continuation.js';
 import { getNanoHostRuntimeTarget } from '../runtime/nanohost-runtime-target-records.js';
 import {
   createNanoHostSessionDispatch,

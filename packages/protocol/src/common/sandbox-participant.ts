@@ -217,3 +217,79 @@ export function sameSandboxParticipantSubject(
     original.runOccurrenceId === observed.runOccurrenceId
   );
 }
+
+/** Identifies an original cleanup command at the physical transport boundary. */
+export interface NanoHostCleanupCommand {
+  readonly kind: 'bridge.close' | 'sandbox.delete';
+  readonly requestId: string;
+}
+
+/** Structural target coordinates carried on cleanup carriage without coupling Hosts to Execution. */
+export interface NanoHostCleanupTarget {
+  readonly targetId: string;
+  readonly identityId: string;
+  readonly deploymentId: string;
+  readonly connectionGeneration: number;
+  readonly predecessorFenced: boolean;
+  readonly ready: boolean;
+  readonly freshEmpty: boolean;
+  readonly physicalEpoch: string | null;
+  readonly receiptStoreId: string | null;
+  readonly observedAt: string;
+  readonly slotCount: number;
+}
+
+/** Structural stop occurrence coordinates carried on cleanup carriage. */
+export interface NanoHostCleanupStopOccurrence {
+  readonly targetId: string;
+  readonly identityId: string;
+  readonly deploymentId: string;
+  readonly connectionGeneration: number;
+  readonly physicalEpoch: string;
+  readonly firstOperation: 'bridge.close' | 'sandbox.delete';
+  readonly firstRequestId: string;
+  readonly deleteRequestId: string;
+}
+
+/** Claim-specific authority supplied only to the configured physical dispatcher. */
+export interface NanoHostCleanupCarriage {
+  readonly target: NanoHostCleanupTarget;
+  readonly admit: (command: NanoHostCleanupCommand) => void;
+  readonly assertCurrent: () => void;
+  readonly stopOccurrence?: NanoHostCleanupStopOccurrence;
+  readonly captureReadOnly?: boolean;
+  readonly cleanupOnly?: true;
+}
+
+/** Definite proof returned by the configured cleanup producer. */
+export type NanoHostClaimedCleanupResult =
+  | {
+      readonly kind: 'deleted';
+      readonly requestId: string;
+      readonly exactStop?: {
+        readonly state: 'deleted';
+        readonly sandboxId: string;
+        readonly incarnationId: string;
+        readonly originPhysicalEpoch: string;
+        readonly storage?: {
+          readonly storageRef: string;
+          readonly attachmentGeneration: number;
+          readonly layoutDigest: string;
+          readonly scopeDigest: string;
+          readonly targets: readonly {
+            readonly target: string;
+            readonly volumeRef: string;
+            readonly initialized: boolean;
+          }[];
+        };
+      };
+    }
+  | { readonly kind: 'idle-deleted'; readonly requestId: string; readonly observedAt: string }
+  | {
+      readonly kind: 'epoch-qualified';
+      readonly qualification: {
+        readonly fenceRef: string;
+        readonly coveredGeneration: number;
+        readonly observingGeneration: number;
+      };
+    };

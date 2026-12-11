@@ -312,16 +312,16 @@ CREATE TABLE `worker_storage_bindings` (
 	`current_sandbox_binding_ref` text,
 	`created_at` text NOT NULL,
 	`updated_at` text NOT NULL,
-	`purged_at` text, `schema_version` integer DEFAULT 1 NOT NULL, `writer_hold` integer DEFAULT 0 NOT NULL,
+	`purged_at` text, `schema_version` integer DEFAULT 1 NOT NULL, `writer_hold` integer DEFAULT 0 NOT NULL, `delete_request_id` text, `delete_deadline_at` text,
 	CONSTRAINT `worker_storage_bindings_revision_check` CHECK (`revision` >= 1),
 	CONSTRAINT `worker_storage_bindings_generation_check` CHECK (`attachment_generation` >= 0),
 	CONSTRAINT `worker_storage_bindings_owner_check` CHECK (`owner_uid` >= 0 AND `owner_gid` >= 0),
-	CONSTRAINT `worker_storage_bindings_state_check` CHECK (`state` IN ('idle', 'attached', 'unknown', 'purge-pending', 'purged')),
+	CONSTRAINT `worker_storage_bindings_state_check` CHECK (`state` IN ('idle', 'attached', 'unknown', 'abandoned', 'purge-pending', 'purged')),
 	CONSTRAINT `worker_storage_bindings_attachment_check` CHECK (
 		(`state` = 'idle' AND `current_agent_session_id` IS NULL AND `current_thread_id` IS NULL AND `current_work_slot_ref` IS NULL AND `current_sandbox_binding_ref` IS NULL)
 		OR (`state` = 'attached' AND `current_sandbox_binding_ref` IS NOT NULL AND `current_agent_session_id` IS NOT NULL AND `current_thread_id` IS NOT NULL AND `current_work_slot_ref` IS NOT NULL)
 		OR (`state` = 'unknown' AND ((`current_agent_session_id` IS NOT NULL AND `current_thread_id` IS NOT NULL AND `current_work_slot_ref` IS NOT NULL) OR (`current_agent_session_id` IS NULL AND `current_thread_id` IS NULL AND `current_work_slot_ref` IS NULL AND `current_sandbox_binding_ref` IS NULL)))
-		OR (`state` IN ('purge-pending', 'purged') AND `current_agent_session_id` IS NULL AND `current_thread_id` IS NULL AND `current_work_slot_ref` IS NULL AND `current_sandbox_binding_ref` IS NULL)
+		OR (`state` IN ('abandoned', 'purge-pending', 'purged') AND `current_agent_session_id` IS NULL AND `current_thread_id` IS NULL AND `current_work_slot_ref` IS NULL AND `current_sandbox_binding_ref` IS NULL)
 	),
 	CONSTRAINT `worker_storage_bindings_purge_check` CHECK ((`state` = 'purged') = (`purged_at` IS NOT NULL))
 );

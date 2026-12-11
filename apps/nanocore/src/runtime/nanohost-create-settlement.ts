@@ -420,6 +420,8 @@ async function applyCreateStorage(
       );
     } else await activateWorkerStorageAttachment(coreDb, activation, input.attachment);
   } else {
+    // A6: Same-Epoch Create failure without StoppedAck transitions Sandbox to Stopping (S2)
+    // and keeps Volume attached until authenticated DestroySandbox/StoppedAck settles S12 + V2.
     await releaseWorkerStorageAttachment(
       coreDb,
       {
@@ -427,6 +429,7 @@ async function applyCreateStorage(
         cleanupProved: true,
         createOriginPhysicalEpoch: subject.create.originPhysicalEpoch,
         sandboxBindingRef: binding.currentSandboxBindingRef,
+        sandboxStopPending: true,
         ...(outcome.storageEvidence.kind === 'detached_available'
           ? { initializedTargets: activeTargets }
           : {}),

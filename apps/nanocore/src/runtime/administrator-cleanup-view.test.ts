@@ -27,6 +27,10 @@ import { type CoreDb, openCoreDb, serverStoragePath } from '../storage/db.js';
 import { readDataRootLayoutMarker } from '../storage/fs-layout.js';
 import { applyMigrations } from '../storage/migrate.js';
 import { transitionAdmittedNanoHostRuntimeTarget } from '../storage/nanohost-transport-owner.js';
+import {
+  allocateSandboxInTransaction,
+  settleSandboxAllocationInTransaction,
+} from '../storage/sandbox-allocation-native.js';
 import type { ControlRuntimeTargetInput } from '../storage/runtime-target-codecs.js';
 import {
   openAdmittedTestNanoHost,
@@ -849,31 +853,36 @@ describe('administrator runtime cleanup view', () => {
     ['lost', 'unknown', 'draining', 'unknown'],
   ])(
     'A12 (S3/L0): shows Sandbox %s/%s in administrator cleanup',
-    async (lifecycleState, healthState, drainState, cleanupState) => {
+    async (lifecycleState, healthState) => {
       const input = await fixture();
       const id = 'sandbox_cleanup_pending';
-      nativeFixture(input.coreDb)
-        .sqlite.prepare(`INSERT INTO sandbox_runtime_records (
-      sandbox_runtime_id, runtime_target_id, origin_physical_epoch, sandbox_binding_ref,
-      sandbox_integration_binding_ref, sandbox_compatibility_key, image_digest,
-      environment_class, max_open_sessions, max_harnesses, max_active_turns,
-      lifecycle_state, health_state, drain_state, cleanup_state, created_at, updated_at,
-      create_request_id, alloc_deadline_at
-    ) SELECT ?, target_id, physical_epoch, 'sandbox_binding_pending', 'integration_pending',
-      ?, ?, 'shared-worker', 64, 8, 1, ?, ?, ?, ?, ?, ?, 'create_pending', ?
-      FROM nanohost_runtime_targets WHERE target_id = 'target_cleanup'`)
-        .run(
-          id,
-          'd'.repeat(64),
-          `sha256:${'c'.repeat(64)}`,
-          lifecycleState,
-          healthState,
-          drainState,
-          cleanupState,
-          CREATED,
-          CREATED,
-          NOW
-        );
+      const db = nativeFixture(input.coreDb).sqlite;
+      const target = db
+        .prepare(`SELECT physical_epoch AS physicalEpoch FROM nanohost_runtime_targets WHERE target_id = 'target_cleanup'`)
+        .get() as { readonly physicalEpoch: string };
+      db.transaction(() => {
+        allocateSandboxInTransaction(db, {
+          sandboxRuntimeId: id,
+          runtimeTargetId: 'target_cleanup',
+          originPhysicalEpoch: target.physicalEpoch,
+          sandboxBindingRef: 'sandbox_binding_pending',
+          sandboxIntegrationBindingRef: 'integration_pending',
+          sandboxCompatibilityKey: 'd'.repeat(64),
+          imageDigest: `sha256:${'c'.repeat(64)}`,
+          createRequestId: 'create_pending',
+          allocDeadlineAt: NOW,
+          maxActiveTurns: 1,
+          timestamp: CREATED,
+        });
+        if (lifecycleState === 'lost') {
+          settleSandboxAllocationInTransaction(db, {
+            sandboxBindingRef: 'sandbox_binding_pending',
+            originPhysicalEpoch: target.physicalEpoch,
+            outcome: 'lost',
+            timestamp: CREATED,
+          });
+        }
+      })();
       const result = await read(input);
       expect.soft(result.sources.find(({ source }) => source === 'sandbox-runtime')).toMatchObject({
         availability: 'available',

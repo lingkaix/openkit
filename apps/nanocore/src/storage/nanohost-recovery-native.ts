@@ -1,7 +1,12 @@
 import { timingSafeEqual } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import type { AgentEnvironmentPackage } from '@openkit/config-schema';
-import { canonicalJsonText, isEntityId, readRetainedV1 } from '@openkit/protocol';
+import {
+  canonicalJsonText,
+  isEntityId,
+  type NanoHostClaimedCleanupResult,
+  readRetainedV1,
+} from '@openkit/protocol';
 import type Database from 'better-sqlite3';
 import { z } from 'zod';
 import {
@@ -23,7 +28,6 @@ import {
   nanoHostStartupDeadline,
 } from '../runtime/nanohost-attempt-clocks.js';
 import type { NanoHostExecutionAttemptRecord } from '../runtime/nanohost-attempt-records.js';
-import type { NanoHostClaimedCleanupResult } from '../runtime/nanohost-cleanup-continuation.js';
 import {
   readCreateOccurrence,
   readCreateSettlementDecision,

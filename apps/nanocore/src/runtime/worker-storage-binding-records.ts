@@ -69,7 +69,7 @@ export interface WorkerStorageBinding {
   readonly revision: number;
   readonly runtimeTargetId: string;
   readonly scopeDigest: string;
-  readonly state: 'idle' | 'attached' | 'unknown' | 'purge-pending' | 'purged';
+  readonly state: 'idle' | 'attached' | 'unknown' | 'abandoned' | 'purge-pending' | 'purged';
   readonly storageRef: string;
   readonly targets: readonly WorkerStorageTarget[];
   readonly updatedAt: string;
@@ -683,14 +683,15 @@ export function releaseWorkerStorageAttachment(
     owner.sqlite,
     () => {
       const binding = requireWorkerStorageBinding(owner, input.storageRef);
-      if (binding.state !== 'attached' && binding.state !== 'unknown') {
+      // A9 / V2: Terminal Lost ('unknown') Volume can NEVER return to Ready ('idle').
+      if (binding.state !== 'attached') {
         throw new WorkerStorageBindingError('storage_fenced', 'Worker storage is not releasable.');
       }
       assertExactAttachment(
         binding,
         input.expectedRevision,
         input.attachmentGeneration,
-        binding.state
+        'attached'
       );
       assertCurrentCreateStorageEpoch(owner, binding, input.createOriginPhysicalEpoch);
       if (binding.currentSandboxBindingRef !== (input.sandboxBindingRef ?? null)) {
@@ -705,52 +706,38 @@ export function releaseWorkerStorageAttachment(
       return { kind: 'proceed', evidence: { binding, targets } };
     },
     ({ binding }) => {
-      if (binding.state === 'attached') {
-        verifyLifecycleGate({
-          ownerModule: 'Execution',
-          object: 'Volume',
-          edgeId: 'V2',
-          originalKey: binding.storageRef,
-          currentState: 'Attached',
-          nextState: 'Ready',
-          versionEvidence: {
-            kind: 'revision',
-            expected: input.expectedRevision,
-            actual: binding.revision,
-          },
-          liveAuthority: input.cleanupProved,
-        });
-      } else {
-        verifyObjectFactGate({
-          ownerModule: 'Execution',
-          object: 'Volume',
-          originalKey: binding.storageRef,
-          versionEvidence: {
-            kind: 'revision',
-            expected: input.expectedRevision,
-            actual: binding.revision,
-          },
-          liveAuthority: input.cleanupProved,
-        });
-      }
+      verifyLifecycleGate({
+        ownerModule: 'Execution',
+        object: 'Volume',
+        edgeId: 'V2',
+        originalKey: binding.storageRef,
+        currentState: 'Attached',
+        nextState: 'Ready',
+        versionEvidence: {
+          kind: 'revision',
+          expected: input.expectedRevision,
+          actual: binding.revision,
+        },
+        liveAuthority: input.cleanupProved,
+      });
     },
     (_, { binding, targets }) => {
       const changed = owner.sqlite
         .prepare(
           `UPDATE worker_storage_bindings
-           SET revision = revision + 1, state = 'idle', current_agent_session_id = NULL,
+           SET revision = revision + 1, state = 'idle', writer_hold = 0,
+               current_agent_session_id = NULL,
                current_thread_id = NULL, current_work_slot_ref = NULL,
                current_sandbox_binding_ref = NULL, targets_json = ?, updated_at = ?
            WHERE storage_ref = ? AND revision = ? AND attachment_generation = ?
-             AND state = ?`
+             AND state = 'attached'`
         )
         .run(
           JSON.stringify(targets),
           input.now ?? new Date().toISOString(),
           binding.storageRef,
           binding.revision,
-          binding.attachmentGeneration,
-          binding.state
+          binding.attachmentGeneration
         );
       if (changed.changes !== 1) throw revisionConflict();
       return requireWorkerStorageBinding(owner, input.storageRef);
@@ -1060,6 +1047,7 @@ function assertSelectable(binding: WorkerStorageBinding, input: WorkerStorageSel
   if (binding.revision !== input.expectedRevision) throw revisionConflict();
   if (
     binding.state === 'unknown' ||
+    binding.state === 'abandoned' ||
     binding.state === 'purge-pending' ||
     binding.state === 'purged'
   ) {

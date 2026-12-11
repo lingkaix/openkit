@@ -878,16 +878,16 @@
           "kind": "typescript-schema",
           "symbol": "export const workerStorageBindings",
           "path": "apps/nanocore/src/storage/schema/worker-storage-bindings.ts",
-          "lineStart": 13,
-          "lineEnd": 13
+          "lineStart": 14,
+          "lineEnd": 14
         }
       ],
       "tests": [
         {
           "path": "apps/nanocore/src/runtime/worker-storage-bindings.test.ts",
-          "lineStart": 463,
-          "lineEnd": 463,
-          "name": "creates and reserves one association atomically through the native owner"
+          "lineStart": 501,
+          "lineEnd": 501,
+          "name": "SC-36 (V1/S1, P2/L0): publishes the original Create with Attached Volume before Ready"
         },
         {
           "path": "apps/nanocore/src/worker-environments/worker-environment-operations.test.ts",
@@ -914,15 +914,15 @@
           "kind": "typescript-schema",
           "symbol": "export const workerStorageContributors",
           "path": "apps/nanocore/src/storage/schema/worker-storage-bindings.ts",
-          "lineStart": 75,
-          "lineEnd": 75
+          "lineStart": 76,
+          "lineEnd": 76
         }
       ],
       "tests": [
         {
           "path": "apps/nanocore/src/runtime/worker-storage-bindings.test.ts",
-          "lineStart": 524,
-          "lineEnd": 524,
+          "lineStart": 635,
+          "lineEnd": 635,
           "name": "preserves an attached shared work slot when the native owner admits its next contributor"
         }
       ]
@@ -1494,15 +1494,15 @@
           "kind": "schema-field",
           "symbol": "workSlotRef: text",
           "path": "apps/nanocore/src/storage/schema/worker-storage-bindings.ts",
-          "lineStart": 97,
-          "lineEnd": 97
+          "lineStart": 98,
+          "lineEnd": 98
         }
       ],
       "tests": [
         {
           "path": "apps/nanocore/src/runtime/worker-storage-bindings.test.ts",
-          "lineStart": 524,
-          "lineEnd": 524,
+          "lineStart": 635,
+          "lineEnd": 635,
           "name": "preserves an attached shared work slot when the native owner admits its next contributor"
         }
       ],
@@ -1525,8 +1525,8 @@
           "kind": "wire-validator",
           "symbol": "fn is_physical_epoch",
           "path": "apps/nanohost/src/nanocore_session.rs",
-          "lineStart": 1457,
-          "lineEnd": 1457
+          "lineStart": 1456,
+          "lineEnd": 1456
         },
         {
           "kind": "wire-schema",
@@ -1562,8 +1562,8 @@
           "kind": "wire-enum",
           "symbol": "pub enum OuterSessionOperation",
           "path": "apps/nanohost/src/nanocore_session.rs",
-          "lineStart": 1235,
-          "lineEnd": 1235
+          "lineStart": 1234,
+          "lineEnd": 1234
         }
       ],
       "tests": [
@@ -2029,7 +2029,9 @@
   "duplicates": [
     {
       "id": "duplicate-turn-lifecycle",
-      "conceptIds": ["control_turns"],
+      "conceptIds": [
+        "control_turns"
+      ],
       "summary": "Turn lifecycle is defined both as a Core concept and as protocol lifecycle semantics, while implementation-facing reliability text adds a third state-bearing account.",
       "places": [
         {
@@ -2054,7 +2056,10 @@
     },
     {
       "id": "duplicate-sandbox-lifecycle",
-      "conceptIds": ["sandbox_runtime_records", "nanohost_fixed_effect_operations"],
+      "conceptIds": [
+        "sandbox_runtime_records",
+        "nanohost_fixed_effect_operations"
+      ],
       "summary": "Sandbox lifecycle and conformance facts are split across the Core aspect, the runtime topology specification, and a local runtime guide.",
       "places": [
         {
@@ -2079,7 +2084,10 @@
     },
     {
       "id": "duplicate-host-epoch-identity",
-      "conceptIds": ["nanohost_runtime_targets", "nanohost_transport_readiness"],
+      "conceptIds": [
+        "nanohost_runtime_targets",
+        "nanohost_transport_readiness"
+      ],
       "summary": "Host Epoch identity is described through physicalEpoch transport text, protocol entity prefixes, and NanoHost address code; these are related but not one canonical definition.",
       "places": [
         {
@@ -2133,7 +2141,9 @@
     },
     {
       "id": "duplicate-openshell-release-pin",
-      "conceptIds": ["nanohost_fixed_effect_operations"],
+      "conceptIds": [
+        "nanohost_fixed_effect_operations"
+      ],
       "summary": "The accepted OpenShell release pin is repeated across the specification and operator/test guides while executable release metadata remains the operational source.",
       "places": [
         {
@@ -2158,7 +2168,9 @@
     },
     {
       "id": "docsmap-duplicate-01-test-fixture-rules",
-      "conceptIds": ["worker_control_record_receipt"],
+      "conceptIds": [
+        "worker_control_record_receipt"
+      ],
       "summary": "Fixture and test-setup rules are duplicated across the test strategy, role contract, and NanoCore test-support guide with divergent stock-reply and proof requirements.",
       "places": [
         {
@@ -2183,7 +2195,9 @@
     },
     {
       "id": "docsmap-duplicate-02-verification-gates",
-      "conceptIds": ["idempotency_requests"],
+      "conceptIds": [
+        "idempotency_requests"
+      ],
       "summary": "Test and release gate commands are duplicated across strategy, toolchain, contributing, test, and NanoHost guidance with divergent CI and hook statements.",
       "places": [
         {
@@ -2214,7 +2228,9 @@
     },
     {
       "id": "docsmap-duplicate-04-data-continuity-operation-identity",
-      "conceptIds": ["idempotency_requests"],
+      "conceptIds": [
+        "idempotency_requests"
+      ],
       "summary": "Retained-data continuity and operation identifier reuse rules are split across the root contract, contract evolution, decisions, and schema/retained-format specifications.",
       "places": [
         {
@@ -2245,7 +2261,9 @@
     },
     {
       "id": "docsmap-duplicate-14-documentation-lifecycle",
-      "conceptIds": ["data_root_kernel_exclusive_lock"],
+      "conceptIds": [
+        "data_root_kernel_exclusive_lock"
+      ],
       "summary": "Documentation lifecycle and terminal deletion rules are duplicated in the documentation model and Core README.",
       "places": [
         {
@@ -2264,7 +2282,9 @@
     },
     {
       "id": "docsmap-duplicate-15-public-repository-hygiene",
-      "conceptIds": ["data_root_kernel_exclusive_lock"],
+      "conceptIds": [
+        "data_root_kernel_exclusive_lock"
+      ],
       "summary": "Public-repository hygiene rules are split between contribution/documentation rules and operational guides that still use private coordination names and host labels.",
       "places": [
         {

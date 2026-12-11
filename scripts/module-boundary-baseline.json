@@ -3572,9 +3572,6 @@
     "apps/nanocore/src/runtime/nanohost-capture-anchors.ts": {
       "apps/nanocore/src/runtime/nanohost-runtime-target.ts|requireStoredNanoHostPhysicalEpoch": 1
     },
-    "apps/nanocore/src/runtime/nanohost-cleanup-continuation.ts": {
-      "apps/nanocore/src/runtime/nanohost-runtime-target-records.ts|NanoHostRuntimeTargetRecord": 1
-    },
     "apps/nanocore/src/runtime/nanohost-compatibility.ts": {
       "apps/nanocore/src/runtime/agent-environment.ts|AgentEnvironmentPackagePreview": 1,
       "apps/nanocore/src/runtime/nanohost-effect-identity.ts|stableNanoHostEffectJson": 1
@@ -3656,7 +3653,6 @@
       "apps/nanocore/src/runtime/execution-step-journal.ts|ExecutionJournalSpan": 1,
       "apps/nanocore/src/runtime/execution-step-journal.ts|ExecutionStepRef": 1,
       "apps/nanocore/src/runtime/idempotent-command.ts|commandInputHash": 1,
-      "apps/nanocore/src/runtime/nanohost-cleanup-continuation.ts|NanoHostCleanupCarriage": 1,
       "apps/nanocore/src/runtime/nanohost-create-receipt.ts|CREATE_RECEIPT_REPORT_MAX_BYTES": 1,
       "apps/nanocore/src/runtime/nanohost-create-receipt.ts|CreateReceiptLiveResultSchema": 1,
       "apps/nanocore/src/runtime/nanohost-create-receipt.ts|CreateReceiptOutcome": 1,
@@ -9564,7 +9560,6 @@
       "apps/nanocore/src/runtime/execution-journal.ts": 1,
       "apps/nanocore/src/runtime/execution-step-journal.ts": 1,
       "apps/nanocore/src/runtime/idempotent-command.ts": 1,
-      "apps/nanocore/src/runtime/nanohost-cleanup-continuation.ts": 1,
       "apps/nanocore/src/runtime/nanohost-create-receipt.ts": 1,
       "apps/nanocore/src/runtime/nanohost-effect-identity.ts": 1,
       "apps/nanocore/src/runtime/nanohost-harness.ts": 1,

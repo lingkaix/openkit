@@ -49,7 +49,7 @@ export const ControlWorkerStorageResultSchema = z
     revision,
     runtimeTargetId: identity,
     scopeDigest: identity,
-    state: z.enum(['idle', 'attached', 'unknown', 'purge-pending', 'purged']),
+    state: z.enum(['idle', 'attached', 'unknown', 'abandoned', 'purge-pending', 'purged']),
     storageRef: identity,
     targets: z.array(target),
     updatedAt: identity,

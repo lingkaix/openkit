@@ -555,7 +555,6 @@ pub fn clear_lost_effect_result(kind: RuntimeEffectKind) -> bool {
         kind,
         RuntimeEffectKind::InspectImage
             | RuntimeEffectKind::InspectStorage
-            | RuntimeEffectKind::PurgeStorage
             | RuntimeEffectKind::CollectWorkspace
     )
 }

@@ -216,12 +216,6 @@ import {
 } from './harness-login-selection.js';
 import { commandInputHash } from './idempotent-command.js';
 import type { AdmittedNanoHostAttemptRecovery } from './nanohost-attempt-recovery.js';
-import type {
-  NanoHostClaimedCleanupResult,
-  NanoHostCleanupCarriage,
-  NanoHostTransferredCleanupClaim,
-  NanoHostUndispatchedCleanupClaim,
-} from './nanohost-cleanup-continuation.js';
 import {
   createNanoHostEffectRequest,
   type NanoHostCreatorSession,
@@ -353,8 +347,6 @@ interface WorkerTurnBackendLifecycle {
   identity: WorkerGovernanceBackendSessionIdentity;
   /** Durable Core lifecycle record when the turn is scheduler-owned. */
   session: WorkerBackendSessionRecord | null;
-  /** Exact pending occurrence whose dispatch right the guarded final consumed. */
-  readonly consumedCleanupClaim?: NanoHostTransferredCleanupClaim;
   /** Stable successful cleanup timestamp retained across workspace projection retries. */
   physicalCleanedAt: string | null;
   /** Whether the atomic workspace handoff transaction committed. */
@@ -1193,11 +1185,6 @@ export interface WorkerGovernanceTurnExecutorOptions {
     readyBinding?: true,
     unenqueued?: NanoHostUnenqueuedTurnStart
   ) => Promise<WorkerBackendSessionRecord | 'untouched-resident'>;
-  /** Sends only the exact original commands admitted by the transferred continuation. */
-  cleanupTransferred?: (
-    identity: WorkerGovernanceBackendSessionIdentity,
-    carriage: NanoHostCleanupCarriage
-  ) => Promise<NanoHostClaimedCleanupResult>;
   /** Acknowledges the qualified Core release after the original Workspace release. */
   releaseTerminalScopes?:
     | ((
@@ -1288,7 +1275,6 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
   private readonly admitNanoHostSubmission: AdmitNanoHostSubmission | undefined;
   private readonly commitNanoHostCloseout: CommitNanoHostCloseout | undefined;
   private readonly cleanupPreparation: WorkerGovernanceTurnExecutorOptions['cleanupPreparation'];
-  private readonly cleanupTransferred: WorkerGovernanceTurnExecutorOptions['cleanupTransferred'];
   private readonly releaseTerminalScopes: WorkerGovernanceTurnExecutorOptions['releaseTerminalScopes'];
   private readonly nanoHostHarnessWriter: WorkerGovernanceTurnExecutorOptions['nanoHostHarnessWriter'];
   private readonly fileAdmission: FileStorageAdmission | undefined;
@@ -1337,7 +1323,6 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
     this.admitNanoHostSubmission = options.admitNanoHostSubmission;
     this.commitNanoHostCloseout = options.commitNanoHostCloseout;
     this.cleanupPreparation = options.cleanupPreparation;
-    this.cleanupTransferred = options.cleanupTransferred;
     this.releaseTerminalScopes = options.releaseTerminalScopes;
     this.nanoHostHarnessWriter = options.nanoHostHarnessWriter;
     this.fileAdmission = options.fileAdmission;
@@ -5000,11 +4985,10 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
     store: FsStore,
     environmentPackage: AgentEnvironmentPackage,
     session: WorkerBackendSessionRecord,
-    commitment: NanoHostAcceptedFinalCommitment,
-    undispatchedClaim?: NanoHostUndispatchedCleanupClaim
+    commitment: NanoHostAcceptedFinalCommitment
   ): Promise<'cancelled' | 'completed' | 'failed' | 'interrupted'> {
     return this.runRestartCloseout(environmentPackage.scope.turnId, (close) =>
-      close(store, environmentPackage, session, commitment, undispatchedClaim)
+      close(store, environmentPackage, session, commitment)
     );
   }
 
@@ -5024,23 +5008,16 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
         store: FsStore,
         environmentPackage: AgentEnvironmentPackage,
         session: WorkerBackendSessionRecord,
-        commitment: NanoHostAcceptedFinalCommitment,
-        undispatchedClaim?: NanoHostUndispatchedCleanupClaim
+        commitment: NanoHostAcceptedFinalCommitment
       ) => Promise<'cancelled' | 'completed' | 'failed' | 'interrupted'>
     ) => Promise<Value>
   ): Promise<Value> {
     if (this.activeTurnExecutions.has(turnId))
       return Promise.reject(new Error('Restart closeout already has a live owner for this Turn.'));
     const execution = Promise.resolve().then(() =>
-      work((store, environmentPackage, session, commitment, undispatchedClaim) =>
+      work((store, environmentPackage, session, commitment) =>
         environmentPackage.scope.turnId === turnId
-          ? this.closeAcceptedFinalStatus(
-              store,
-              environmentPackage,
-              session,
-              commitment,
-              undispatchedClaim
-            )
+          ? this.closeAcceptedFinalStatus(store, environmentPackage, session, commitment)
           : Promise.reject(new Error('Restart closeout package belongs to another Turn.'))
       )
     );
@@ -5056,8 +5033,7 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
     store: FsStore,
     environmentPackage: AgentEnvironmentPackage,
     session: WorkerBackendSessionRecord,
-    commitment: NanoHostAcceptedFinalCommitment,
-    undispatchedClaim?: NanoHostUndispatchedCleanupClaim
+    commitment: NanoHostAcceptedFinalCommitment
   ): Promise<'cancelled' | 'completed' | 'failed' | 'interrupted'> {
     const coreDb = this.coreDb;
     if (!coreDb) {
@@ -5099,10 +5075,6 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
     if (!isDeepStrictEqual(readback, commitment)) {
       throw new Error('Restart closeout final proof changed after recovery inspection.');
     }
-    const consumedCleanupClaim =
-      session.state === 'cleanup-pending'
-        ? this.consumeRestartCleanupClaim(session, commitment, undispatchedClaim)
-        : undefined;
     const stopReason = canonicalStopReasonForAcceptedWorkerFinalStatus(
       accepted,
       requireSchedulerExecutionAttempt(this.coreDb, session.attemptId).terminalCause
@@ -5117,7 +5089,6 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
       const backendCapabilities = await this.backend.describeCapabilities();
       const lifecycle: WorkerTurnBackendLifecycle = {
         identity: this.backend.planSession(environmentPackage),
-        ...(consumedCleanupClaim ? { consumedCleanupClaim } : {}),
         physicalCleanedAt: session.physicalCleanedAt,
         session,
         workspaceHandoffState: session.workspaceHandoffState,
@@ -6145,61 +6116,6 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
     }
   }
 
-  /** Consumes the live recovery claim under this Turn's guarded closeout. */
-  private consumeRestartCleanupClaim(
-    session: WorkerBackendSessionRecord,
-    final: NanoHostAcceptedFinalCommitment,
-    undispatchedClaim?: NanoHostUndispatchedCleanupClaim
-  ): NanoHostTransferredCleanupClaim {
-    const db = this.coreDb;
-    const read = this.readNanoHostEnvironment;
-    const opening = this.nanoHostHarnessWriter?.();
-    if (!db || !read || !opening || !undispatchedClaim) throw nanoHostCloseoutHeld();
-    const transferred = requireNanoHostObservation(
-      db,
-      (sqlite) =>
-        sqlite
-          .transaction(() => {
-            const lease = readRetainedNanoHostSubmission(db, session.attemptId)?.lease;
-            if (!lease || lease.attempt.phase !== 'closing' || lease.attempt.fenceRef) return null;
-            const current = readNanoHostRecoveryLease(sqlite, lease);
-            const target = getNanoHostRuntimeTarget({ sqlite }, current.session.runtimeTargetId);
-            const occurrence = current.proof.cleanupOccurrence;
-            const readback = readWorkerFinalEvidenceOrNull(
-              inspectAcceptedNanoHostFinalInDb,
-              db,
-              sqlite,
-              session.attemptId
-            );
-            if (
-              !isDeepStrictEqual(current.session, session) ||
-              current.session.state !== 'cleanup-pending' ||
-              current.proof.physicalCleanup ||
-              !target ||
-              !occurrence ||
-              !isDeepStrictEqual(readback, final)
-            )
-              return null;
-            const claim = {
-              lease,
-              session: current.session,
-              proof: current.proof,
-              target,
-              firstCommand: {
-                kind: occurrence.firstOperation,
-                requestId: occurrence.firstRequestId,
-              },
-              deleteRequestId: occurrence.deleteRequestId,
-            };
-            return undispatchedClaim.consume(opening, claim, final);
-          })
-          .deferred(),
-      read
-    );
-    if (!transferred) throw nanoHostCloseoutHeld();
-    return transferred;
-  }
-
   /** Joins ordinary cleanup to the already decided grant and pins its original physical target. */
   private prepareNanoHostCloseout(lifecycle: WorkerTurnBackendLifecycle) {
     const coreDb = this.coreDb;
@@ -6241,17 +6157,7 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
     const { target } = readCurrent();
     const observe = () => {
       const current = readCurrent();
-      const claim = lifecycle.consumedCleanupClaim?.claim;
-      if (
-        !isDeepStrictEqual(current.target, target) ||
-        (claim &&
-          current.session.state === 'cleanup-pending' &&
-          (!isDeepStrictEqual(claim.lease, lease) ||
-            !isDeepStrictEqual(claim.target, current.target) ||
-            !isDeepStrictEqual(claim.session, current.session) ||
-            !isDeepStrictEqual(claim.proof, current.proof)))
-      )
-        throw nanoHostCloseoutHeld();
+      if (!isDeepStrictEqual(current.target, target)) throw nanoHostCloseoutHeld();
       return current;
     };
     return {
@@ -6446,7 +6352,7 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
       (!workspaceDb ||
         workspaceDb.dataRoot !== this.coreDb!.dataRoot ||
         workspaceDb.workspaceId !== lifecycle.session!.workspaceId ||
-        (lifecycle.session!.state === 'cleanup-pending' && !lifecycle.consumedCleanupClaim) ||
+        lifecycle.session!.state === 'cleanup-pending' ||
         lifecycle.session!.state === 'cleanup-failed')
     )
       throw nanoHostCloseoutHeld();
@@ -6510,19 +6416,7 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
             stage: 'cleanup.release',
           },
           async () => {
-            const transferred = lifecycle.consumedCleanupClaim;
-            if (transferred) {
-              if (!closeout || !this.cleanupTransferred) throw nanoHostCloseoutHeld();
-              const result = await this.cleanupTransferred(lifecycle.identity, {
-                target: transferred.claim.target,
-                assertCurrent: () => {
-                  closeout.observe();
-                },
-                admit: transferred.admit,
-              });
-              if (result.kind !== 'deleted' || !transferred.admittedDelete(result.requestId))
-                throw nanoHostCloseoutHeld();
-            } else if (failedCloseout) {
+            if (failedCloseout) {
               await this.backend.cleanupSession(lifecycle.identity, {
                 failedCloseout: true,
                 ...(resumeAbandonedCapture && closeout && originalState === 'launching'

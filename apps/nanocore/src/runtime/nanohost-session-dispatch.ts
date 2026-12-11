@@ -76,7 +76,7 @@ import {
   type ExecutionStepRef,
 } from './execution-step-journal.js';
 import { commandInputHash } from './idempotent-command.js';
-import type { NanoHostCleanupCarriage } from './nanohost-cleanup-continuation.js';
+import type { NanoHostCleanupCarriage } from '@openkit/protocol';
 import {
   CREATE_RECEIPT_REPORT_MAX_BYTES,
   CreateReceiptLiveResultSchema,
@@ -1824,7 +1824,6 @@ export function createNanoHostSessionDispatch(
             : 'NanoHost accepted effect outcome is unknown after connection replacement.'
         );
         const rejectedResultOnlyGroups = new Set<NanoHostResultOnlyGroup>();
-        let fenceSuccessor = false;
         for (const candidate of priorConnectionEffects) {
           assertPoll();
           const candidateOperation = candidate.operation;
@@ -1844,8 +1843,6 @@ export function createNanoHostSessionDispatch(
           if (candidate.resultOnlyGroup) {
             rejectedResultOnlyGroups.add(candidate.resultOnlyGroup);
           }
-          fenceSuccessor ||=
-            Boolean(candidate.resultOnlyGroup) || !isConnectionEphemeralEffect(candidateOperation);
           await removePendingEffectGroup(pendingEffects, candidateOperation, candidate);
           assertPoll();
           const original = candidate.resultOnlyGroup?.expectations.find(
@@ -1860,18 +1857,11 @@ export function createNanoHostSessionDispatch(
             original.consumeUnknown &&
             matchesCleanupTarget(original.cleanupTarget, pollingReadiness)
           ) {
-            // Revoke physical authority before awaiting the original Native acknowledgement.
-            input.sessionAuthority.fencePredecessor(
-              pollingReadiness.runtimeTarget.identityId,
-              pollingReadiness.connectionGeneration
-            );
+            // D16 (P1): hold only the affected Sandbox instance via consumeUnknown;
+            // never fence or close the whole Host connection or sibling instances.
             await original.consumeUnknown().catch(() => undefined);
           }
           candidate.reject(unknown);
-        }
-        if (fenceSuccessor) {
-          await input.sessionAuthority.closePhysicalConnection(physicalConnection);
-          throw unknown;
         }
       }
       assertPoll();

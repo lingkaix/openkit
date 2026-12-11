@@ -1,6 +1,6 @@
 import { scheduler } from 'node:timers/promises';
 import { isDeepStrictEqual } from 'node:util';
-import { isEntityId } from '@openkit/protocol';
+import { isEntityId, type NanoHostClaimedCleanupResult } from '@openkit/protocol';
 import { requireSchedulerExecutionAttemptAdmissionContext } from '../scheduler-records.js';
 import type { NanoHostCoreReads } from '../storage/control-kernel-port.js';
 import type { CoreDb } from '../storage/db.js';
@@ -19,7 +19,6 @@ import {
   readExecutionJournalInvocation,
   readExecutionJournalRoot,
 } from './execution-journal.js';
-import type { NanoHostClaimedCleanupResult } from './nanohost-cleanup-continuation.js';
 import {
   createNanoHostEffectRequest,
   type NanoHostCreatorSession,

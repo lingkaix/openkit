@@ -21,6 +21,7 @@ import type { CoreDb } from './db.js';
 import { commitInSingleFileTransaction } from './lifecycle-commit-p03.js';
 import {
   allocateSandboxInTransaction,
+  completeSandboxStopAtomicInTransaction,
   settleAllocatedSandboxInTransaction,
 } from './sandbox-allocation-native.js';
 import { readCommittedAllocationByCreateKey } from './sandbox-allocation-read.js';
@@ -131,21 +132,56 @@ function applyLocalWorkerStorageBinding(
         () => ({ kind: 'proceed', evidence: input }),
         () => {},
         (sqlite) => {
-          const binding = releaseWorkerStorageAttachment(
-            owner,
-            presentControlFacts({ ...input, now })
-          );
-          if (input.sandboxBindingRef) {
+          if (input.sandboxBindingRef && input.sandboxStopPending) {
             settleAllocatedSandboxInTransaction(sqlite, {
               sandboxBindingRef: input.sandboxBindingRef,
               ...(input.createOriginPhysicalEpoch
                 ? { originPhysicalEpoch: input.createOriginPhysicalEpoch }
                 : {}),
-              outcome: input.sandboxStopPending ? 'stopping' : 'stopped',
+              outcome: 'stopping',
               timestamp: now,
             });
+            const retained = getWorkerStorageBinding(owner, { storageRef: input.storageRef });
+            if (!retained) {
+              throw new WorkerStorageBindingError(
+                'not_found',
+                'Worker storage association was not found.'
+              );
+            }
+            return retained;
           }
-          return binding;
+          if (input.sandboxBindingRef) {
+            completeSandboxStopAtomicInTransaction(sqlite, {
+              sandboxBindingRef: input.sandboxBindingRef,
+              ...(input.createOriginPhysicalEpoch
+                ? { originPhysicalEpoch: input.createOriginPhysicalEpoch }
+                : {}),
+              workspaceCleanupReadbackVerified: true,
+              proofKind: 'stopped_ack',
+              storageSettlement: {
+                storageRef: input.storageRef,
+                expectedRevision: input.expectedRevision,
+                attachmentGeneration: input.attachmentGeneration,
+                outcome: 'available',
+                ...(input.createOriginPhysicalEpoch
+                  ? { createOriginPhysicalEpoch: input.createOriginPhysicalEpoch }
+                  : {}),
+                ...(input.initializedTargets
+                  ? { initializedTargets: input.initializedTargets }
+                  : {}),
+              },
+              timestamp: now,
+            });
+            const released = getWorkerStorageBinding(owner, { storageRef: input.storageRef });
+            if (!released) {
+              throw new WorkerStorageBindingError(
+                'not_found',
+                'Worker storage association was not found.'
+              );
+            }
+            return released;
+          }
+          return releaseWorkerStorageAttachment(owner, presentControlFacts({ ...input, now }));
         }
       );
     }
