@@ -43,9 +43,28 @@ export interface SandboxAllocationInput {
   readonly imageDigest: string;
   readonly createRequestId: string;
   readonly storageRef?: string;
+  readonly attachmentGeneration?: number;
   readonly allocDeadlineAt: string;
   readonly maxActiveTurns: number;
   readonly timestamp: string;
+}
+
+function readRuntimeTargetForAllocation(db: Database.Database, runtimeTargetId: string) {
+  return db
+    .prepare(
+      `SELECT physical_epoch AS physicalEpoch, predecessor_fenced AS predecessorFenced,
+              ready, fresh_empty AS freshEmpty, slot_count AS slotCount
+       FROM nanohost_runtime_targets WHERE target_id = ?`
+    )
+    .get(runtimeTargetId) as
+    | {
+        readonly freshEmpty: 0 | 1;
+        readonly physicalEpoch: string | null;
+        readonly predecessorFenced: 0 | 1;
+        readonly ready: 0 | 1;
+        readonly slotCount: number;
+      }
+    | undefined;
 }
 
 /**
@@ -62,21 +81,7 @@ export function allocateSandboxInTransaction(
   commitInSingleFileTransaction(
     sqlite,
     (db) => {
-      const target = db
-        .prepare(
-          `SELECT physical_epoch AS physicalEpoch, predecessor_fenced AS predecessorFenced,
-                  ready, fresh_empty AS freshEmpty, slot_count AS slotCount
-           FROM nanohost_runtime_targets WHERE target_id = ?`
-        )
-        .get(input.runtimeTargetId) as
-        | {
-            readonly freshEmpty: 0 | 1;
-            readonly physicalEpoch: string | null;
-            readonly predecessorFenced: 0 | 1;
-            readonly ready: 0 | 1;
-            readonly slotCount: number;
-          }
-        | undefined;
+      const target = readRuntimeTargetForAllocation(db, input.runtimeTargetId);
       if (
         !target ||
         target.ready !== 1 ||
@@ -176,6 +181,9 @@ export function allocateSandboxInTransaction(
         originPhysicalEpoch: input.originPhysicalEpoch,
         createRequestId: input.createRequestId,
         ...(input.storageRef ? { storageRef: input.storageRef } : {}),
+        ...(input.attachmentGeneration !== undefined
+          ? { attachmentGeneration: input.attachmentGeneration }
+          : {}),
       },
       committedAt: input.timestamp,
     })
@@ -193,6 +201,7 @@ export function settleAllocatedSandboxInTransaction(
   sqlite: Database.Database,
   input: {
     readonly sandboxBindingRef: string;
+    readonly runtimeTargetId?: string;
     readonly originPhysicalEpoch?: string;
     readonly outcome: 'ready' | 'stopping' | 'stopped' | 'lost';
     readonly liveAuthority?: boolean;
@@ -226,8 +235,22 @@ export function settleAllocatedSandboxInTransaction(
       if (input.originPhysicalEpoch && row.originPhysicalEpoch !== input.originPhysicalEpoch) {
         return { kind: 'idempotent', value: undefined };
       }
+      let hostOnlineOnEpoch = true;
+      if (input.outcome === 'ready' && input.runtimeTargetId) {
+        const target = readRuntimeTargetForAllocation(db, input.runtimeTargetId);
+        if (
+          target &&
+          (target.ready !== 1 ||
+            target.predecessorFenced !== 1 ||
+            target.physicalEpoch !== row.originPhysicalEpoch)
+        ) {
+          hostOnlineOnEpoch = false;
+        }
+      }
       const effectiveOutcome =
-        input.outcome === 'ready' && input.liveAuthority === false ? 'stopping' : input.outcome;
+        input.outcome === 'ready' && (input.liveAuthority === false || !hostOnlineOnEpoch)
+          ? 'stopping'
+          : input.outcome;
       return { kind: 'proceed', evidence: { row, effectiveOutcome } };
     },
     ({ row, effectiveOutcome }) => {
@@ -825,20 +848,6 @@ export function reserveSandboxDeleteRepeatInTransaction(
     },
     ({ mode, row, targetEpoch }) => {
       if (mode === 'expire') {
-        verifyLifecycleGate({
-          ownerModule: 'Execution',
-          object: 'Sandbox',
-          edgeId: 'S10',
-          originalKey: row.sandboxRuntimeId,
-          currentState: 'Stopping',
-          nextState: 'Lost',
-          versionEvidence: {
-            kind: 'generation',
-            expected: row.originPhysicalEpoch,
-            actual: targetEpoch,
-          },
-          liveAuthority: true,
-        });
         return;
       }
       verifyObjectFactGate({
@@ -855,12 +864,10 @@ export function reserveSandboxDeleteRepeatInTransaction(
     },
     (db, { mode, row }) => {
       if (mode === 'expire') {
-        db.prepare(
-          `UPDATE sandbox_runtime_records
-           SET lifecycle_state = 'lost', health_state = 'unknown', drain_state = 'draining',
-               cleanup_state = 'unknown', updated_at = ?
-           WHERE sandbox_runtime_id = ? AND lifecycle_state = 'closing'`
-        ).run(input.now, row.sandboxRuntimeId);
+        markSandboxStopLostInTransaction(db, {
+          sandboxRuntimeId: row.sandboxRuntimeId,
+          timestamp: input.now,
+        });
         return { kind: 'expired_to_lost' } as SandboxDeleteRepeatDecision;
       }
       const nextCount = row.deleteRepeatCount + 1;

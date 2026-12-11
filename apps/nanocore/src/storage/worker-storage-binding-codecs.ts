@@ -136,6 +136,8 @@ export const ControlWorkerStorageInputSchema = z.discriminatedUnion('kind', [
       initializedTargets: z.array(target).optional(),
       sandboxBindingRef: z.string().nullable().optional(),
       sandboxStopPending: z.boolean().optional(),
+      workspaceCleanupReadbackVerified: z.boolean().optional(),
+      proofKind: z.enum(['stopped_ack', 'host_fence_or_watermark']).optional(),
     })
     .strict(),
   z

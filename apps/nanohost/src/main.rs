@@ -1758,38 +1758,63 @@ async fn run_sessions(
                                 if let (Some(incarnation), Some(sandbox_id)) =
                                     (incarnation, sandbox_id)
                                 {
-                                    let storage = coordinator
-                                        .stopped_storage(incarnation, origin)
-                                        .or_else(|| {
-                                            coordinator.admitted_storage(incarnation, origin)
-                                        })
-                                        .cloned();
-                                    if let Some(storage) = storage {
-                                        let admitted = receipt_store
-                                            .admit_stop(
-                                                &command.request_id,
-                                                origin,
-                                                sandbox_id,
-                                                incarnation,
-                                                &storage.storage_ref,
-                                                storage.attachment_generation,
+                                    // G5: check durable receipt store first so replay succeeds
+                                    // even after stopped_storage is evicted or across restart.
+                                    let existing_replay = receipt_store
+                                        .lookup_stop_replay(
+                                            &command.request_id,
+                                            origin,
+                                            sandbox_id,
+                                            incarnation,
+                                        )
+                                        .map_err(|_| {
+                                            OuterSessionFailure::terminal(
+                                                OuterSessionStage::Execute,
+                                                OuterSessionOperation::DeleteSandbox,
+                                                Some(409),
+                                                "sandbox Stop receipt lookup refused",
                                             )
-                                            .map_err(|_| {
-                                                OuterSessionFailure::terminal(
-                                                    OuterSessionStage::Execute,
-                                                    OuterSessionOperation::DeleteSandbox,
-                                                    Some(409),
-                                                    "sandbox Stop admission refused",
-                                                )
-                                            })?;
+                                        })?;
+                                    if let Some(admitted) = existing_replay {
                                         Some((
                                             admitted,
-                                            storage,
                                             sandbox_id.to_owned(),
                                             incarnation.to_owned(),
                                         ))
                                     } else {
-                                        None
+                                        let storage = coordinator
+                                            .stopped_storage(incarnation, origin)
+                                            .or_else(|| {
+                                                coordinator.admitted_storage(incarnation, origin)
+                                            })
+                                            .cloned();
+                                        if let Some(storage) = storage {
+                                            let admitted = receipt_store
+                                                .admit_stop(
+                                                    &command.request_id,
+                                                    origin,
+                                                    sandbox_id,
+                                                    incarnation,
+                                                    &storage.storage_ref,
+                                                    &storage.scope_digest,
+                                                    storage.attachment_generation,
+                                                )
+                                                .map_err(|_| {
+                                                    OuterSessionFailure::terminal(
+                                                        OuterSessionStage::Execute,
+                                                        OuterSessionOperation::DeleteSandbox,
+                                                        Some(409),
+                                                        "sandbox Stop admission refused",
+                                                    )
+                                                })?;
+                                            Some((
+                                                admitted,
+                                                sandbox_id.to_owned(),
+                                                incarnation.to_owned(),
+                                            ))
+                                        } else {
+                                            None
+                                        }
                                     }
                                 } else {
                                     None
@@ -1806,10 +1831,10 @@ async fn run_sessions(
                                     Some((
                                         StopAdmission::Replay {
                                             storage_ref,
+                                            scope_digest,
                                             attachment_generation,
                                             ..
                                         },
-                                        storage,
                                         sandbox_id,
                                         incarnation,
                                     )),
@@ -1825,7 +1850,7 @@ async fn run_sessions(
                                         "observingPhysicalEpoch": origin,
                                         "writerObservation": stopped_writer_projection(
                                             storage_ref,
-                                            &storage.scope_digest,
+                                            scope_digest,
                                             *attachment_generation,
                                         ),
                                     })))
@@ -1842,14 +1867,25 @@ async fn run_sessions(
                                 }
                                 _ => {
                                     let res = execute_effect_command(coordinator, &mut command);
-                                    if matches!(stop_admission, Some((StopAdmission::First, ..)))
-                                        && let Ok(ExecutedEffectResult::Json(ref val)) = res
+                                    if matches!(
+                                        stop_admission,
+                                        Some((StopAdmission::First | StopAdmission::InFlight, ..))
+                                    ) && let Ok(ExecutedEffectResult::Json(ref val)) = res
                                         && val.get("state").and_then(serde_json::Value::as_str)
                                             == Some("deleted")
                                     {
                                         let digest = outcome_digest(val);
-                                        let _ = receipt_store
-                                            .settle_stop(&command.request_id, &digest);
+                                        // G5: persist replay proof BEFORE publishing result.
+                                        receipt_store
+                                            .settle_stop(&command.request_id, &digest)
+                                            .map_err(|_| {
+                                                OuterSessionFailure::terminal(
+                                                    OuterSessionStage::Execute,
+                                                    OuterSessionOperation::DeleteSandbox,
+                                                    None,
+                                                    "sandbox Stop receipt settlement unavailable",
+                                                )
+                                            })?;
                                     }
                                     res
                                 }

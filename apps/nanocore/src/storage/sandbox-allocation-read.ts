@@ -84,16 +84,24 @@ export function readCommittedAllocationByCreateKey(
         readonly sandboxBindingRef?: string;
         readonly createRequestId?: string;
         readonly storageRef?: string;
+        readonly attachmentGeneration?: number;
       };
       const intentMatches =
         intent.sandboxRuntimeId === key.sandboxRuntimeId &&
         intent.sandboxBindingRef === key.sandboxBindingRef &&
         intent.createRequestId === key.createRequestId &&
-        (intent.storageRef === undefined || intent.storageRef === key.storageRef);
+        (intent.storageRef === undefined || intent.storageRef === key.storageRef) &&
+        (intent.attachmentGeneration === undefined ||
+          key.expectedGeneration === undefined ||
+          intent.attachmentGeneration === key.expectedGeneration);
       if (!intentMatches) {
         return { kind: 'unknown', holdExit: 'allocation_original_key_conflict' };
       }
-      if (binding) {
+      if (
+        binding &&
+        (key.expectedGeneration === undefined ||
+          binding.attachmentGeneration === key.expectedGeneration)
+      ) {
         return { kind: 'committed', value: binding };
       }
       return { kind: 'unknown', holdExit: 'allocation_original_binding_missing' };

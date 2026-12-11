@@ -136,7 +136,14 @@ export function readDurableOriginalCommitByRequestId(
         `SELECT original_key AS originalKey, owner_module AS ownerModule, object_name AS objectName,
                 edge_id AS edgeId, request_id AS requestId, committed_state AS committedState,
                 intent_json AS intentJson, receipt_digest AS receiptDigest, committed_at AS committedAt
-         FROM lifecycle_original_commits WHERE request_id = ? ORDER BY committed_at DESC LIMIT 1`
+         FROM lifecycle_original_commits
+         WHERE request_id = ?
+         ORDER BY CASE
+           WHEN original_key LIKE 'create-settle:%' THEN 0
+           WHEN edge_id IS NOT NULL THEN 1
+           ELSE 2
+         END ASC, committed_at DESC
+         LIMIT 1`
       )
       .get(requestId) as DurableOriginalCommitRecord | undefined;
     return row ?? null;

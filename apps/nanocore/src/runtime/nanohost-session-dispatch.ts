@@ -1859,16 +1859,50 @@ export function createNanoHostSessionDispatch(
           ) {
             continue;
           }
-          if (candidate.resultOnlyGroup) {
-            rejectedResultOnlyGroups.add(candidate.resultOnlyGroup);
-          }
-          await removePendingEffectGroup(pendingEffects, candidateOperation, candidate);
-          assertPoll();
           const original = candidate.resultOnlyGroup?.expectations.find(
             (expectation) =>
               expectation.kind === candidateOperation &&
               expectation.requestId === candidate.requestId
           );
+          const canRepeatDelete =
+            candidateOperation !== 'bridge.close' &&
+            pollingReadiness.deleteRepeatSupported &&
+            ((original &&
+              'cleanupTarget' in original &&
+              original.cleanupTarget &&
+              matchesCleanupTarget(original.cleanupTarget, pollingReadiness)) ||
+              (candidate.cleanupTarget !== undefined &&
+                matchesCleanupTarget(candidate.cleanupTarget, pollingReadiness)));
+          if (canRepeatDelete) {
+            // G4 (r08) + D16: Host remains Online on origin_physical_epoch with delete_repeat;
+            // reserve the durable backoff window via Worker P03 owner and keep the original
+            // Stopping pending eligible instead of dropping or rejecting on packet loss.
+            const nowIso = new Date().toISOString();
+            const decisionKind: unknown = pollingReadiness.runtimeTarget.nativeStorage
+              ? await pollingReadiness.runtimeTarget.nativeStorage.owner
+                  .harnessLifecycle({
+                    kind: 'sandbox.reserve-delete-repeat',
+                    runtimeTargetId: pollingReadiness.runtimeTarget.targetId,
+                    originPhysicalEpoch: pollingPhysicalEpoch,
+                    stopRequestId: candidate.requestId,
+                    deleteRepeatSupported: true,
+                    timestamp: nowIso,
+                  })
+                  .catch(() => 'dispatch')
+              : 'dispatch';
+            if (decisionKind !== 'expired_to_lost' && decisionKind !== 'result_only_fallback') {
+              if (decisionKind !== 'wait' && candidate.command) {
+                candidate.accepted = false;
+                delete candidate.acceptedConnection;
+              }
+              continue;
+            }
+          }
+          if (candidate.resultOnlyGroup) {
+            rejectedResultOnlyGroups.add(candidate.resultOnlyGroup);
+          }
+          await removePendingEffectGroup(pendingEffects, candidateOperation, candidate);
+          assertPoll();
           if (
             original &&
             'cleanupTarget' in original &&
@@ -1876,15 +1910,9 @@ export function createNanoHostSessionDispatch(
             original.consumeUnknown &&
             matchesCleanupTarget(original.cleanupTarget, pollingReadiness)
           ) {
-            if (candidateOperation !== 'bridge.close' && pollingReadiness.deleteRepeatSupported) {
-              // G4 (r08): Host remains Online on origin_physical_epoch with delete_repeat capability;
-              // keep the Stopping original eligible for subsequent backoff repeat windows rather than
-              // permanently fencing or dropping it on retry-window packet loss.
-            } else {
-              // D16 (P1): hold only the affected Sandbox instance via consumeUnknown;
-              // never fence or close the whole Host connection or sibling instances.
-              await original.consumeUnknown().catch(() => undefined);
-            }
+            // D16 (P1): hold only the affected Sandbox instance via consumeUnknown;
+            // never fence or close the whole Host connection or sibling instances.
+            await original.consumeUnknown().catch(() => undefined);
           }
           candidate.reject(unknown);
         }
@@ -2393,6 +2421,25 @@ export function createNanoHostSessionDispatch(
             assertCurrentCarriage(physicalConnection, readiness);
             recordNanoHostEffectAcceptance(telemetryHeaders);
             return;
+          }
+          if (input.readCreateReceiptRecovery) {
+            const recovered = await input.readCreateReceiptRecovery({
+              coreDb: readiness.runtimeTarget.coreDb,
+              target: readiness.runtimeTarget,
+              currentPhysicalEpoch: readiness.physicalEpoch,
+              readNative: (read) =>
+                readRuntimeTargetOwner(readiness.runtimeTarget, ({ sqlite }) => read(sqlite)),
+              retained: [],
+              seen: new Set(),
+              budget: 8,
+            });
+            const match = recovered.queries.find((q) => q.requestId === parsed.data.requestId);
+            if (match) {
+              await match.accept(outcome);
+              assertCurrentCarriage(physicalConnection, readiness);
+              recordNanoHostEffectAcceptance(telemetryHeaders);
+              return;
+            }
           }
           throw effectTransportError(
             409,

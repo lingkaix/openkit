@@ -29,7 +29,10 @@ import { commandInputHash } from '../storage/control-store-input.js';
 import { readProduct } from '../storage/control-store-product-records.js';
 import { type CoreDb, readWorkspaceLifecycle, type WorkspaceDb } from '../storage/db.js';
 import { requireNanoHostObservation } from '../storage/nanohost-observation.js';
-import { beginSandboxStopInTransaction } from '../storage/sandbox-stop-atomic.js';
+import {
+  beginSandboxStopInTransaction,
+  completeSandboxStopAtomicInTransaction,
+} from '../storage/sandbox-stop-atomic.js';
 import {
   applyNanoHostWorkerSubmission,
   type NanoHostRecoveryLease,
@@ -804,23 +807,27 @@ export function removeNanoHostSandboxRuntimeForHarness(
     return;
   }
   readRetainedV1(row, () => row);
-  const removed = owner.sqlite
-    .prepare('DELETE FROM sandbox_runtime_records WHERE sandbox_runtime_id = ?')
-    .run(row.sandboxRuntimeId);
-  if (removed.changes !== 1) {
-    throw new Error('NanoHost deleted Sandbox runtime projection changed concurrently.');
-  }
+  completeSandboxStopAtomicInTransaction(owner.sqlite, {
+    sandboxRuntimeId: row.sandboxRuntimeId,
+    sandboxBindingRef: row.sandboxRuntimeId,
+    workspaceCleanupReadbackVerified: true,
+    proofKind: 'stopped_ack',
+    timestamp: new Date().toISOString(),
+  });
 }
 
-/** Removes one definitely deleted Sandbox projection by its exact physical binding. */
+/** Retires one definitely deleted Sandbox projection into terminal Stopped (S12/S13), retaining its row. */
 export function removeNanoHostSandboxRuntimeByBinding(
   owner: NanoHostHarnessDb,
   sandboxBindingRef: string
 ): void {
   requireIdentity(sandboxBindingRef, 'Sandbox binding');
-  owner.sqlite
-    .prepare('DELETE FROM sandbox_runtime_records WHERE sandbox_binding_ref = ?')
-    .run(sandboxBindingRef);
+  completeSandboxStopAtomicInTransaction(owner.sqlite, {
+    sandboxBindingRef,
+    workspaceCleanupReadbackVerified: true,
+    proofKind: 'stopped_ack',
+    timestamp: new Date().toISOString(),
+  });
 }
 
 /**

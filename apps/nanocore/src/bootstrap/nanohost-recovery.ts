@@ -419,8 +419,7 @@ export async function cleanupNanoHostPreparation(
       !isDeepStrictEqual(before.proof?.occurrence, occurrence)
     )
       throw new ControlProductPreconditionError();
-  } else if (initial.target.physicalEpoch === initial.session.originPhysicalEpoch) {
-    // A reopened same-Epoch claim can only settle its retained result, never issue a new command.
+  } else if (!occurrence) {
     throw new ControlProductPreconditionError();
   }
   let lastCommand: NanoHostCleanupCommand | undefined;
@@ -439,8 +438,9 @@ export async function cleanupNanoHostPreparation(
       ...(occurrence ? { stopOccurrence: occurrence } : {}),
       admit: (command) => {
         assertCurrent();
-        if (!canClaim || !occurrence) throw new ControlProductPreconditionError();
+        if (!occurrence) throw new ControlProductPreconditionError();
         const isFirst =
+          canClaim &&
           lastCommand === undefined &&
           command.kind === occurrence.firstOperation &&
           command.requestId === occurrence.firstRequestId;
@@ -448,7 +448,12 @@ export async function cleanupNanoHostPreparation(
           lastCommand?.kind === 'bridge.close' &&
           command.kind === 'sandbox.delete' &&
           command.requestId === occurrence.deleteRequestId;
-        if (!isFirst && !isFollowupDelete) throw new ControlProductPreconditionError();
+        const isReopenedRepeatDelete =
+          !canClaim &&
+          command.kind === 'sandbox.delete' &&
+          command.requestId === occurrence.deleteRequestId;
+        if (!isFirst && !isFollowupDelete && !isReopenedRepeatDelete)
+          throw new ControlProductPreconditionError();
         lastCommand = command;
       },
     });

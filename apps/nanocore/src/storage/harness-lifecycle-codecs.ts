@@ -290,6 +290,16 @@ const harnessLifecycleInputSchema = z.discriminatedUnion('kind', [
     .strict(),
   z
     .object({
+      kind: z.literal('sandbox.reserve-delete-repeat'),
+      runtimeTargetId: identity,
+      originPhysicalEpoch: identity,
+      stopRequestId: identity,
+      deleteRepeatSupported: z.boolean(),
+      timestamp,
+    })
+    .strict(),
+  z
+    .object({
       kind: z.literal('result.acknowledge'),
       result,
       harnessBindingRef: identity,
@@ -308,6 +318,7 @@ const nanoHostLocalHarnessKinds = [
   'harness.drain',
   'sandbox.drain',
   'sandbox.fence',
+  'sandbox.reserve-delete-repeat',
   'session-binding.open',
   'session-binding.initialize-check-versions',
   'session-binding.append-check-version',
@@ -339,6 +350,7 @@ export const ControlHarnessLifecycleResultSchema = z.union([
   z.null(),
   z.number().int().nonnegative().safe(),
   z.enum(['settled', 'replayed']),
+  z.enum(['dispatch', 'wait', 'result_only_fallback', 'expired_to_lost', 'inactive']),
   command,
 ]);
 export type ControlHarnessLifecycleResult = z.infer<typeof ControlHarnessLifecycleResultSchema>;

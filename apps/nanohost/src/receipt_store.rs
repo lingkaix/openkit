@@ -101,11 +101,13 @@ pub(crate) enum CreateAdmission {
     Replay(CreateOutcome),
 }
 
-/// Durable stop admission either authorizes first teardown or replays settled proof (r07, G5).
+/// Durable stop admission either authorizes first teardown, reports in-flight, or replays (G5).
 pub(crate) enum StopAdmission {
     First,
+    InFlight,
     Replay {
         storage_ref: String,
+        scope_digest: String,
         attachment_generation: u64,
         outcome_digest: String,
     },
@@ -311,6 +313,55 @@ impl ReceiptStore {
         }
     }
 
+    /// Looks up a settled durable Stop replay by original key without requiring live storage (G5).
+    pub(crate) fn lookup_stop_replay(
+        &self,
+        request_id: &str,
+        origin_epoch: &str,
+        sandbox_id: &str,
+        incarnation_id: &str,
+    ) -> io::Result<Option<StopAdmission>> {
+        self.check_identity()?;
+        if origin_epoch != self.identity.current_physical_epoch
+            || !hex_id(request_id)
+            || !valid_id(sandbox_id)
+            || !valid_id(incarnation_id)
+        {
+            return Ok(None);
+        }
+        match self.read_record(request_id) {
+            Ok(previous) => {
+                if previous.operation != "sandbox.delete"
+                    || previous.origin_physical_epoch != origin_epoch
+                    || previous.sandbox_id != sandbox_id
+                    || previous.attempt_id != incarnation_id
+                {
+                    return Err(invalid());
+                }
+                let scope_digest = previous
+                    .extensions
+                    .get("scopeDigest")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned();
+                match previous.outcome {
+                    Some(CreateOutcome::Created { outcome_digest }) => {
+                        Ok(Some(StopAdmission::Replay {
+                            storage_ref: previous.storage_ref,
+                            scope_digest,
+                            attachment_generation: previous.attachment_generation,
+                            outcome_digest,
+                        }))
+                    }
+                    None => Ok(Some(StopAdmission::InFlight)),
+                    Some(CreateOutcome::EffectFailed { .. }) => Err(invalid()),
+                }
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
     /// Commits durable Stop retirement admission keyed by original tuple before mutation (r07, G5).
     pub(crate) fn admit_stop(
         &mut self,
@@ -319,6 +370,7 @@ impl ReceiptStore {
         sandbox_id: &str,
         incarnation_id: &str,
         storage_ref: &str,
+        scope_digest: &str,
         attachment_generation: u64,
     ) -> io::Result<StopAdmission> {
         self.check_identity()?;
@@ -333,6 +385,8 @@ impl ReceiptStore {
         {
             return Err(invalid());
         }
+        let mut extensions = serde_json::Map::new();
+        extensions.insert("scopeDigest".to_owned(), Value::String(scope_digest.to_owned()));
         let record = ReceiptRecord {
             schema_version: 1,
             request_id: request_id.to_owned(),
@@ -345,22 +399,31 @@ impl ReceiptStore {
             storage_ref: storage_ref.to_owned(),
             attachment_generation,
             outcome: None,
-            extensions: serde_json::Map::new(),
+            extensions,
         };
         match self.read_record(request_id) {
             Ok(mut previous) => {
                 let outcome = previous.outcome.take();
+                let prev_scope = previous
+                    .extensions
+                    .get("scopeDigest")
+                    .and_then(Value::as_str)
+                    .unwrap_or(scope_digest)
+                    .to_owned();
                 previous.extensions.clear();
-                if previous != record {
+                let mut expected = record;
+                expected.extensions.clear();
+                if previous != expected {
                     return Err(invalid());
                 }
                 match outcome {
                     Some(CreateOutcome::Created { outcome_digest }) => Ok(StopAdmission::Replay {
                         storage_ref: previous.storage_ref,
+                        scope_digest: prev_scope,
                         attachment_generation: previous.attachment_generation,
                         outcome_digest,
                     }),
-                    None => Ok(StopAdmission::First),
+                    None => Ok(StopAdmission::InFlight),
                     Some(CreateOutcome::EffectFailed { .. }) => Err(invalid()),
                 }
             }

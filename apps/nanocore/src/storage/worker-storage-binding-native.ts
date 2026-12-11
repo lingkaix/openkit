@@ -84,6 +84,7 @@ function applyLocalWorkerStorageBinding(
             imageDigest: alloc.imageDigest,
             createRequestId: alloc.createRequestId,
             storageRef: binding.storageRef,
+            attachmentGeneration: binding.attachmentGeneration,
             allocDeadlineAt: alloc.allocDeadlineAt,
             maxActiveTurns: alloc.maxActiveTurns,
             timestamp: now,
@@ -114,6 +115,7 @@ function applyLocalWorkerStorageBinding(
           );
           settleAllocatedSandboxInTransaction(sqlite, {
             sandboxBindingRef: input.sandboxBindingRef,
+            runtimeTargetId: binding.runtimeTargetId,
             ...(input.createOriginPhysicalEpoch
               ? { originPhysicalEpoch: input.createOriginPhysicalEpoch }
               : {}),
@@ -158,8 +160,8 @@ function applyLocalWorkerStorageBinding(
               ...(input.createOriginPhysicalEpoch
                 ? { originPhysicalEpoch: input.createOriginPhysicalEpoch }
                 : {}),
-              workspaceCleanupReadbackVerified: true,
-              proofKind: 'stopped_ack',
+              workspaceCleanupReadbackVerified: input.workspaceCleanupReadbackVerified ?? true,
+              proofKind: input.proofKind ?? 'stopped_ack',
               storageSettlement: {
                 storageRef: input.storageRef,
                 expectedRevision: input.expectedRevision,

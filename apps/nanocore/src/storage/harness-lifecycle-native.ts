@@ -34,6 +34,10 @@ import {
   ControlHarnessLifecycleInputSchema,
   HarnessLifecycleRefusal,
 } from './harness-lifecycle-codecs.js';
+import {
+  listEligibleSandboxDeleteRepeats,
+  reserveSandboxDeleteRepeatInTransaction,
+} from './sandbox-allocation-native.js';
 
 /** Applies a Harness tuple on the admitted owner. Mixed decisions require the Core binding. */
 export function applyControlHarnessLifecycle(
@@ -140,6 +144,21 @@ export function applyControlHarnessLifecycle(
       case 'sandbox.fence':
         records.fenceNanoHostSandboxRuntime(owner, presentControlFacts(input));
         return null;
+      case 'sandbox.reserve-delete-repeat': {
+        const eligible = listEligibleSandboxDeleteRepeats(owner.sqlite, {
+          runtimeTargetId: input.runtimeTargetId,
+          originPhysicalEpoch: input.originPhysicalEpoch,
+          now: input.timestamp,
+        });
+        const matched = eligible.find((row) => row.stopRequestId === input.stopRequestId);
+        if (!matched) return 'dispatch';
+        const decision = reserveSandboxDeleteRepeatInTransaction(owner.sqlite, {
+          sandboxRuntimeId: matched.sandboxRuntimeId,
+          deleteRepeatSupported: input.deleteRepeatSupported,
+          now: input.timestamp,
+        });
+        return decision.kind;
+      }
       case 'session-binding.open':
         if (
           admitted &&

@@ -140,7 +140,20 @@ export function beginSandboxStopInTransaction(
            WHERE sandbox_id = ? AND sandbox_incarnation = ? AND state = 'claimed'`
         ).run(sandboxLocator, row.sandboxRuntimeId);
       }
-    }
+    },
+    ({ row, edge }) => ({
+      originalKey: `stop-begin:${row.sandboxRuntimeId}:${input.stopRequestId}`,
+      ownerModule: 'Execution' as const,
+      objectName: 'Sandbox',
+      edgeId: edge.edgeId,
+      requestId: input.stopRequestId,
+      committedState: 'Stopping',
+      intent: {
+        sandboxRuntimeId: row.sandboxRuntimeId,
+        stopRequestId: input.stopRequestId,
+      },
+      committedAt: input.timestamp,
+    })
   );
 }
 
@@ -204,11 +217,14 @@ export function completeSandboxStopAtomicInTransaction(
       const sandboxLocator = nanoHostSandboxId(row.sandboxRuntimeId);
       const closingMembers = db
         .prepare(
-          `SELECT participant_id AS participantId
+          `SELECT participant_id AS participantId, state
            FROM sandbox_participants
-           WHERE sandbox_id = ? AND sandbox_incarnation = ? AND state = 'closing'`
+           WHERE sandbox_id = ? AND sandbox_incarnation = ? AND state IN ('claimed', 'closing')`
         )
-        .all(sandboxLocator, row.sandboxRuntimeId) as Array<{ readonly participantId: string }>;
+        .all(sandboxLocator, row.sandboxRuntimeId) as Array<{
+        readonly participantId: string;
+        readonly state: 'claimed' | 'closing';
+      }>;
       const fromLost = row.lifecycleState === 'lost' || row.lifecycleState === 'failed';
       return { kind: 'proceed', evidence: { row, sandboxLocator, closingMembers, fromLost } };
     },
@@ -266,6 +282,18 @@ export function completeSandboxStopAtomicInTransaction(
         });
       }
       for (const member of closingMembers) {
+        if (member.state === 'claimed') {
+          verifyLifecycleGate({
+            ownerModule: 'Execution',
+            object: 'SandboxParticipant',
+            edgeId: 'J1',
+            originalKey: `${sandboxLocator}:${row.sandboxRuntimeId}:${member.participantId}`,
+            currentState: 'Claimed',
+            nextState: 'Closing',
+            versionEvidence,
+            liveAuthority: true,
+          });
+        }
         verifyLifecycleGate({
           ownerModule: 'Execution',
           object: 'SandboxParticipant',
@@ -290,7 +318,7 @@ export function completeSandboxStopAtomicInTransaction(
         db.prepare(
           `UPDATE sandbox_participants
            SET state = 'disposed'
-           WHERE sandbox_id = ? AND sandbox_incarnation = ? AND state = 'closing'`
+           WHERE sandbox_id = ? AND sandbox_incarnation = ? AND state IN ('claimed', 'closing')`
         ).run(sandboxLocator, row.sandboxRuntimeId);
       }
 
@@ -365,6 +393,19 @@ export function completeSandboxStopAtomicInTransaction(
           }
         }
       }
-    }
+    },
+    ({ row, fromLost }) => ({
+      originalKey: `stop-complete:${row.sandboxRuntimeId}`,
+      ownerModule: 'Execution' as const,
+      objectName: 'Sandbox',
+      edgeId: fromLost ? 'S13' : 'S12',
+      committedState: 'Stopped',
+      intent: {
+        sandboxRuntimeId: row.sandboxRuntimeId,
+        sandboxBindingRef: row.sandboxBindingRef,
+        proofKind: input.proofKind,
+      },
+      committedAt: input.timestamp,
+    })
   );
 }
