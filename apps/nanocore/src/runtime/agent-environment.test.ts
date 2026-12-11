@@ -66,13 +66,13 @@ import {
   markTestNanoHostAwaitingReconnect,
   submitPreparedTestNanoHostLease,
 } from '../test-support/tail-port-a.js';
+import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import { createVaultGrant, revokeVaultGrant } from '../vault/vault-grants.js';
 import { createVaultReference } from '../vault/vault-references.js';
 import { createVaultUnlockState } from '../vault/vault-unlock-state.js';
 import { listVaultUseRecords } from '../vault/vault-use-records.js';
 import { listVaultInjectionPlans } from '../vault-injection-plans.js';
 import { listVaultInjectionReceipts } from '../vault-injection-receipts.js';
-import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import {
   recordAgentEnvironmentPackageSnapshot,
   requireAgentEnvironmentPackageSnapshot,
@@ -2209,13 +2209,14 @@ describe('agent environment package resolver', () => {
       const runtimeEnvCredentials: string[] = [];
       applyMigrations(coreDb);
       ensureLocalUser(coreDb);
+      const store = await createDemoStore({ dataRoot });
       recordWorkspaceOwnerMembership({
         coreDb,
         ownerUserId: 'usr_00000000-0000-7000-8000-000000000001',
         workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
       });
       vaultUnlockState.unlock({ masterKey: Buffer.alloc(32, 27) });
-      const app = createApp({ coreDb, dataRoot, vaultUnlockState });
+      const app = createApp({ coreDb, dataRoot, store, vaultUnlockState });
       const post = (
         operation: 'vault.secret-create' | 'vault.grant-create',
         body: Record<string, unknown>

@@ -74,11 +74,6 @@ it.each([
       ensureLocalUser(coreDb);
       const store = createTestStore({ dataRoot });
       const demo = createDemoWorkspaceForUser(FIXTURE_LOCAL_USER_ID);
-      recordWorkspaceOwnerMembership({
-        coreDb,
-        workspaceId: DEMO_WORKSPACE_ID,
-        ownerUserId: FIXTURE_LOCAL_USER_ID,
-      });
       const oldSessionId = testEntityId('as', 'resume-old-codex');
       const failedSessionId = testEntityId('as', 'resume-failed-opencode');
       const timestamp = '2026-10-17T15:00:00.000Z';
@@ -193,6 +188,11 @@ it.each([
         initialNotebookFiles: Object.fromEntries(
           demo.knowledge.map((page) => [page.path, page.content])
         ),
+      });
+      recordWorkspaceOwnerMembership({
+        coreDb,
+        workspaceId: DEMO_WORKSPACE_ID,
+        ownerUserId: FIXTURE_LOCAL_USER_ID,
       });
       if (oldPackage) {
         const workspaceDb = openWorkspaceDb(dataRoot, DEMO_WORKSPACE_ID);

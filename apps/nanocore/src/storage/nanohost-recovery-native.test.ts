@@ -721,7 +721,6 @@ async function admitOriginal(prepareWorkspace = false, submitNative = true) {
   onTestFinished(() => disposeTestStore(root, core));
   applyMigrations(core);
   const userId = ensureLocalUser(core);
-  recordWorkspaceOwnerMembership({ coreDb: core, workspaceId, ownerUserId: userId });
   const actor = { kind: 'user' as const, id: userId };
   const store = prepareWorkspace ? new FsStore({ dataRoot: root }) : null;
   await store
@@ -751,6 +750,7 @@ async function admitOriginal(prepareWorkspace = false, submitNative = true) {
     .catch((cause: unknown) => {
       throw new Error('Publish exact test Workspace.', { cause });
     });
+  recordWorkspaceOwnerMembership({ coreDb: core, workspaceId, ownerUserId: userId });
   const entry = createSchedulerAdmissionEntry(core, {
     queueEntryId: 'native-join-queue',
     backendId: 'nanohost',
@@ -1238,11 +1238,6 @@ it('claims and rolls back only the exact admitted Native Sandbox and original dr
   const successorTurnId = testEntityId('tu', 'native-idle-drain-successor');
   const successorSessionId = testEntityId('as', 'native-idle-drain-successor');
   const successorAttemptId = testEntityId('attempt', 'native-idle-drain-successor');
-  recordWorkspaceOwnerMembership({
-    coreDb: core,
-    workspaceId: successorWorkspaceId,
-    ownerUserId: userId,
-  });
   await store!.importWorkspaceSnapshot({
     workspace: {
       id: successorWorkspaceId,
@@ -1265,6 +1260,11 @@ it('claims and rolls back only the exact admitted Native Sandbox and original dr
     artifacts: [],
     agentSessions: [],
     turnEvents: [],
+  });
+  recordWorkspaceOwnerMembership({
+    coreDb: core,
+    workspaceId: successorWorkspaceId,
+    ownerUserId: userId,
   });
   const successorEntry = createSchedulerAdmissionEntry(core, {
     backendId: 'nanohost',
@@ -2006,7 +2006,6 @@ it.each([
   applyMigrations(core);
   const userId = ensureLocalUser(core);
   const actor = { kind: 'user' as const, id: userId };
-  recordWorkspaceOwnerMembership({ coreDb: core, workspaceId, ownerUserId: userId });
   const store = new FsStore({ dataRoot: root });
   await store.importWorkspaceSnapshot({
     workspace: {
@@ -2031,6 +2030,7 @@ it.each([
     agentSessions: [],
     turnEvents: [],
   });
+  recordWorkspaceOwnerMembership({ coreDb: core, workspaceId, ownerUserId: userId });
   await store.createThread(workspaceId, 'Original preparation', threadId);
   const turn = await store.createTurn(
     workspaceId,

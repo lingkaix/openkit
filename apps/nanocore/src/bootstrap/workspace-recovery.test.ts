@@ -549,6 +549,7 @@ describe('D0-3 actual next-boot admission', () => {
         workspaceId: missingId,
         ownerUserId: f.ownerId,
       });
+      rmSync(workspaceDbPath(f.dataRoot, missingId));
     } finally {
       core.sqlite.close();
     }

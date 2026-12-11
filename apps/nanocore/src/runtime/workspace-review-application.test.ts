@@ -34,8 +34,8 @@ import {
   ensureLocalUser,
   FIXTURE_LOCAL_USER_ID as LOCAL_USER_ID,
 } from '../test-support/local-user.js';
-import { recordTestWorkspaceReviewMaterialization } from '../test-support/workspace-sync.js';
 import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
+import { recordTestWorkspaceReviewMaterialization } from '../test-support/workspace-sync.js';
 import * as filesystemSync from './filesystem-workspace-sync.js';
 import {
   buildFilesystemWorkspaceChangeSet,
@@ -188,14 +188,15 @@ afterEach(async () => {
  *
  * @param dataRoot Test data root shared with the Workspace database.
  * @param workspaceId Workspace owned by the implicit local user.
- * @returns Open migrated Core database with active owner authority.
+ * @returns Store and migrated Core database with active owner authority.
  */
-function openAuthorizedCoreDb(dataRoot: string, workspaceId: string) {
+function openAuthorizedCoreStore(dataRoot: string, workspaceId: string) {
   const coreDb = openCoreDb(dataRoot);
   applyMigrations(coreDb);
   ensureLocalUser(coreDb);
+  const store = new FsStore({ dataRoot });
   recordWorkspaceOwnerMembership({ coreDb, ownerUserId: LOCAL_USER_ID, workspaceId });
-  return coreDb;
+  return { coreDb, store };
 }
 
 describe('workspace review application', () => {
@@ -266,8 +267,7 @@ describe('workspace review application', () => {
       });
       await stageFilesystemWorkspaceChanges({ changeSet, sourceRoot: workerRoot, stagingRoot });
 
-      const coreDb = openAuthorizedCoreDb(dataRoot, workspaceId);
-      const store = new FsStore({ dataRoot });
+      const { coreDb, store } = openAuthorizedCoreStore(dataRoot, workspaceId);
       const workspaceDb = openWorkspaceDb(dataRoot, workspaceId);
       applyScopedMigrations(workspaceDb);
       try {
@@ -445,8 +445,7 @@ describe('workspace review application', () => {
       });
       await stageFilesystemWorkspaceChanges({ changeSet, sourceRoot: workerRoot, stagingRoot });
 
-      const coreDb = openAuthorizedCoreDb(dataRoot, workspaceId);
-      const store = new FsStore({ dataRoot });
+      const { coreDb, store } = openAuthorizedCoreStore(dataRoot, workspaceId);
       const workspaceDb = openWorkspaceDb(dataRoot, workspaceId);
       applyScopedMigrations(workspaceDb);
       try {
@@ -590,8 +589,7 @@ describe('workspace review application', () => {
       materializationRecordId: 'wmr_filesystem_cleanup',
     });
     await stageFilesystemWorkspaceChanges({ changeSet, sourceRoot: workerRoot, stagingRoot });
-    const coreDb = openAuthorizedCoreDb(dataRoot, workspaceId);
-    const store = new FsStore({ dataRoot });
+    const { coreDb, store } = openAuthorizedCoreStore(dataRoot, workspaceId);
     const workspaceDb = openWorkspaceDb(dataRoot, workspaceId);
     applyScopedMigrations(workspaceDb);
 
@@ -700,8 +698,7 @@ describe('workspace review application', () => {
     const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-git-discard-missing-repository-'));
     temporaryRoots.push(dataRoot);
     const item = gitRenameWorkspaceReviewItem();
-    const coreDb = openAuthorizedCoreDb(dataRoot, item.review.workspaceId);
-    const store = new FsStore({ dataRoot });
+    const { coreDb, store } = openAuthorizedCoreStore(dataRoot, item.review.workspaceId);
     const workspaceDb = openWorkspaceDb(dataRoot, item.review.workspaceId);
     applyScopedMigrations(workspaceDb);
 
@@ -741,8 +738,7 @@ describe('workspace review application', () => {
         temporaryRoots.push(dataRoot);
         const item = gitRenameWorkspaceReviewItem();
         const workspaceId = item.review.workspaceId;
-        const coreDb = openAuthorizedCoreDb(dataRoot, workspaceId);
-        const store = new FsStore({ dataRoot });
+        const { coreDb, store } = openAuthorizedCoreStore(dataRoot, workspaceId);
         let workspaceDb = openWorkspaceDb(dataRoot, workspaceId);
         applyScopedMigrations(workspaceDb);
         const decidedAt = '2026-07-11T00:12:00.000Z';
@@ -960,8 +956,7 @@ describe('workspace review application', () => {
             workspaceId,
           },
         };
-        const coreDb = openAuthorizedCoreDb(dataRoot, workspaceId);
-        const store = new FsStore({ dataRoot });
+        const { coreDb, store } = openAuthorizedCoreStore(dataRoot, workspaceId);
         let workspaceDb = openWorkspaceDb(dataRoot, workspaceId);
         applyScopedMigrations(workspaceDb);
         const scope = nativeProductScope(dataRoot, { kind: 'workspace', workspaceId });
@@ -1423,8 +1418,7 @@ describe('workspace review application', () => {
     temporaryRoots.push(dataRoot);
     const fallbackReview = gitRenameWorkspaceReviewItem();
     const workspaceId = fallbackReview.review.workspaceId;
-    const coreDb = openAuthorizedCoreDb(dataRoot, workspaceId);
-    const store = new FsStore({ dataRoot });
+    const { coreDb, store } = openAuthorizedCoreStore(dataRoot, workspaceId);
     const workspaceDb = openWorkspaceDb(dataRoot, workspaceId);
     applyScopedMigrations(workspaceDb);
 

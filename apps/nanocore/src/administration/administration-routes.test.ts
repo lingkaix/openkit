@@ -216,11 +216,6 @@ describe('administration conversation route', () => {
       openDatabases.push(coreDb);
       applyMigrations(coreDb);
       ensureLocalUser(coreDb);
-      recordWorkspaceOwnerMembership({
-        coreDb,
-        ownerUserId: 'usr_00000000-0000-7000-8000-000000000001',
-        workspaceId: quickChatWorkspaceIdForUser('usr_00000000-0000-7000-8000-000000000001'),
-      });
       const token = createOpenKitAccessTokenRecord(coreDb, {
         expiresAt: '2999-01-01T00:00:00.000Z',
         ownerUserId: 'usr_00000000-0000-7000-8000-000000000001',
@@ -236,6 +231,11 @@ describe('administration conversation route', () => {
         userId: 'usr_00000000-0000-7000-8000-000000000001',
       };
       const store = await createDemoStore({ dataRoot });
+      recordWorkspaceOwnerMembership({
+        coreDb,
+        ownerUserId: 'usr_00000000-0000-7000-8000-000000000001',
+        workspaceId: quickChatWorkspaceIdForUser('usr_00000000-0000-7000-8000-000000000001'),
+      });
       const workspaceId = quickChatWorkspaceIdForUser(actor.userId);
       const thread = await store.createThread(
         workspaceId,
@@ -467,11 +467,6 @@ describe('administration conversation route', () => {
     openDatabases.push(coreDb);
     applyMigrations(coreDb);
     ensureLocalUser(coreDb);
-    recordWorkspaceOwnerMembership({
-      coreDb,
-      ownerUserId: 'usr_00000000-0000-7000-8000-000000000001',
-      workspaceId: quickChatWorkspaceIdForUser('usr_00000000-0000-7000-8000-000000000001'),
-    });
     const token = createOpenKitAccessTokenRecord(coreDb, {
       expiresAt: '2999-01-01T00:00:00.000Z',
       ownerUserId: 'usr_00000000-0000-7000-8000-000000000001',
@@ -527,6 +522,11 @@ describe('administration conversation route', () => {
       providerRegistry: new ProviderRegistry([providerProfile]),
     });
     const store = await createTestServerWorkDemoStore(coreDb, snapshot);
+    recordWorkspaceOwnerMembership({
+      coreDb,
+      ownerUserId: 'usr_00000000-0000-7000-8000-000000000001',
+      workspaceId: quickChatWorkspaceIdForUser('usr_00000000-0000-7000-8000-000000000001'),
+    });
     const createResponses = vi
       .fn()
       .mockResolvedValueOnce({
@@ -644,11 +644,6 @@ describe('administration conversation route', () => {
     openDatabases.push(coreDb);
     applyMigrations(coreDb);
     ensureLocalUser(coreDb);
-    recordWorkspaceOwnerMembership({
-      coreDb,
-      ownerUserId: 'usr_00000000-0000-7000-8000-000000000001',
-      workspaceId: quickChatWorkspaceIdForUser('usr_00000000-0000-7000-8000-000000000001'),
-    });
     const firstToken = createOpenKitAccessTokenRecord(coreDb, {
       expiresAt: '2999-01-01T00:00:00.000Z',
       ownerUserId: 'usr_00000000-0000-7000-8000-000000000001',
@@ -666,6 +661,11 @@ describe('administration conversation route', () => {
       },
     };
     const store = await createDemoStore({ dataRoot });
+    recordWorkspaceOwnerMembership({
+      coreDb,
+      ownerUserId: 'usr_00000000-0000-7000-8000-000000000001',
+      workspaceId: quickChatWorkspaceIdForUser('usr_00000000-0000-7000-8000-000000000001'),
+    });
     const providerProfile = {
       baseUrl: 'https://provider.invalid/v1',
       displayName: 'Provider',
@@ -908,11 +908,6 @@ describe('administration conversation route', () => {
     openDatabases.push(coreDb);
     applyMigrations(coreDb);
     ensureLocalUser(coreDb);
-    recordWorkspaceOwnerMembership({
-      coreDb,
-      ownerUserId: 'usr_00000000-0000-7000-8000-000000000001',
-      workspaceId: quickChatWorkspaceIdForUser('usr_00000000-0000-7000-8000-000000000001'),
-    });
     const token = createOpenKitAccessTokenRecord(coreDb, {
       expiresAt: '2999-01-01T00:00:00.000Z',
       ownerUserId: 'usr_00000000-0000-7000-8000-000000000001',
@@ -928,6 +923,11 @@ describe('administration conversation route', () => {
       userId: 'usr_00000000-0000-7000-8000-000000000001',
     };
     const store = await createDemoStore({ dataRoot });
+    recordWorkspaceOwnerMembership({
+      coreDb,
+      ownerUserId: 'usr_00000000-0000-7000-8000-000000000001',
+      workspaceId: quickChatWorkspaceIdForUser('usr_00000000-0000-7000-8000-000000000001'),
+    });
     const actorWorkspaceId = quickChatWorkspaceIdForUser(actor.userId);
     await store.ensureQuickChatWorkspace('usr_00000000-0000-73d4-904a-d4c4b905df7c');
     const foreignPrivateThread = await store.createThread(
@@ -1126,11 +1126,6 @@ async function postAdministrationAdmissionTurn(options: {
   openDatabases.push(coreDb);
   applyMigrations(coreDb);
   ensureLocalUser(coreDb);
-  recordWorkspaceOwnerMembership({
-    coreDb,
-    ownerUserId: 'usr_00000000-0000-7000-8000-000000000001',
-    workspaceId: quickChatWorkspaceIdForUser('usr_00000000-0000-7000-8000-000000000001'),
-  });
   const token = createOpenKitAccessTokenRecord(coreDb, {
     expiresAt: '2999-01-01T00:00:00.000Z',
     ownerUserId: 'usr_00000000-0000-7000-8000-000000000001',
@@ -1146,6 +1141,11 @@ async function postAdministrationAdmissionTurn(options: {
     userId: 'usr_00000000-0000-7000-8000-000000000001',
   };
   const store = await createDemoStore({ dataRoot });
+  recordWorkspaceOwnerMembership({
+    coreDb,
+    ownerUserId: 'usr_00000000-0000-7000-8000-000000000001',
+    workspaceId: quickChatWorkspaceIdForUser('usr_00000000-0000-7000-8000-000000000001'),
+  });
   const workspaceId = quickChatWorkspaceIdForUser(actor.userId);
   const thread = await store.createThread(
     workspaceId,

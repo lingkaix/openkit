@@ -241,6 +241,7 @@ import {
   createTestQueueEntry,
   schedulerFixtureInput,
 } from './test-support/scheduler-admissions.js';
+import { recordWorkspaceOwnerMembership } from './test-support/workspace-membership.js';
 import { readTestWorkspaceNotebookSelection } from './test-support/workspace-notebook.js';
 import { captureWorkspaceSourceFixture } from './test-support/workspace-source.js';
 import { recordTestWorkspaceReviewMaterialization } from './test-support/workspace-sync.js';
@@ -250,7 +251,6 @@ import { createVaultReference } from './vault/vault-references.js';
 import { createVaultUseRecord, listVaultUseRecords } from './vault/vault-use-records.js';
 import { createVaultInjectionPlan } from './vault-injection-plans.js';
 import { createVaultInjectionReceipt } from './vault-injection-receipts.js';
-import { recordWorkspaceOwnerMembership } from './test-support/workspace-membership.js';
 
 /**
  * Computes the canonical S16 digest for exact UTF-8 Artifact content.
@@ -314,21 +314,21 @@ afterAll(() => {
 /**
  * Opens a migrated Core database for turn-start repository tests.
  *
- * @param registerDemoMembership False when the caller publishes native Demo authority before membership.
+ * @param membership Whether to record membership, use the prepared Demo, or defer it until an import.
  * @returns Migrated Core database handles backed by a temporary data root.
  */
-function createCoreDb(registerDemoMembership = true): CoreDb {
-  const baseRoot = registerDemoMembership ? serverFixtureCoreRoot : serverFixtureBaseRoot;
+function createCoreDb(membership: boolean | 'defer' = true): CoreDb {
+  const baseRoot = membership === false ? serverFixtureBaseRoot : serverFixtureCoreRoot;
   if (!baseRoot) throw new Error('Server fixture base is not prepared.');
   const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-turn-repository-db-'));
   cpSync(baseRoot, dataRoot, { recursive: true });
-  if (!registerDemoMembership) preparedFixtureRoots.add(dataRoot);
+  if (membership === false) preparedFixtureRoots.add(dataRoot);
   const coreDb = openCoreDb(dataRoot);
   fixtureDatabases.push(coreDb);
 
   applyMigrations(coreDb);
   ensureLocalUser(coreDb);
-  if (registerDemoMembership)
+  if (membership === true)
     recordWorkspaceOwnerMembership({
       coreDb,
       ownerUserId: LOCAL_USER_ID,
@@ -5921,7 +5921,7 @@ describe('nanocore server', () => {
   ])(
     'classifies a conversation-owned $stopReason checkpoint from its $receipt owner receipt',
     async ({ expected, receipt, stopReason }) => {
-      const coreDb = createCoreDb();
+      const coreDb = createCoreDb('defer');
       const retained = new FsStore();
       await seedDemoWorkspace(retained);
       const chatThreadId = 'th_00000000-0000-7000-8000-000000000001';
@@ -6041,6 +6041,11 @@ describe('nanocore server', () => {
             staged.sqlite.close();
           }
         },
+      });
+      recordWorkspaceOwnerMembership({
+        coreDb,
+        ownerUserId: LOCAL_USER_ID,
+        workspaceId: demo.workspace.id,
       });
       const entry = await createTestQueueEntry(coreDb, {
         backendId: 'nanohost',

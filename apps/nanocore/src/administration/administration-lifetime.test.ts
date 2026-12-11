@@ -102,7 +102,6 @@ async function fixture(
   ensureLocalUser(coreDb);
   const userId = 'usr_00000000-0000-7000-8000-000000000001';
   const workspaceId = quickChatWorkspaceIdForUser(userId);
-  recordWorkspaceOwnerMembership({ coreDb, ownerUserId: userId, workspaceId });
   const token = createOpenKitAccessTokenRecord(coreDb, {
     tokenId: allocateEntityId('tok'),
     ownerUserId: userId,
@@ -118,6 +117,7 @@ async function fixture(
     tokenWorkspaceIds: [],
   };
   const store = await createDemoStore({ dataRoot });
+  recordWorkspaceOwnerMembership({ coreDb, ownerUserId: userId, workspaceId });
   const thread = await store.createThread(
     workspaceId,
     'Administration',

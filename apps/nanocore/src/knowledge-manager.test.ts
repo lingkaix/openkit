@@ -49,9 +49,9 @@ import {
 import { ensureLocalUser } from './test-support/local-user.js';
 import { notebookImportFixture } from './test-support/notebook-import.js';
 import { operationRequest } from './test-support/operation-request.js';
+import { recordWorkspaceOwnerMembership } from './test-support/workspace-membership.js';
 import { readTestWorkspaceNotebookSelection } from './test-support/workspace-notebook.js';
 import { corruptTestWorkspaceNotebookCommit } from './test-support/workspace-notebook-corruption.js';
-import { recordWorkspaceOwnerMembership } from './test-support/workspace-membership.js';
 
 const requestId = '00000000-0000-4000-8000-000000000111';
 const SYNTACTIC_PROPOSAL_SOURCE_REFERENCE =
@@ -82,6 +82,7 @@ async function importedStore(
     turnEvents: [],
     ...notebookImportFixture({ workspaceId: demo.workspace.id, knowledge: demo.knowledge }),
   });
+  authorizeDemoWorkspace(coreDb);
   const workspaceDb = openWorkspaceDb(dataRoot, demo.workspace.id);
   applyScopedMigrations(workspaceDb);
   const actor = { kind: 'user' as const, id: 'usr_00000000-0000-7000-8000-000000000001' };
@@ -650,7 +651,7 @@ describe('Knowledge Manager answer operation', () => {
     const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-knowledge-index-route-'));
     const coreDb = openCoreDb(dataRoot);
     applyMigrations(coreDb);
-    authorizeDemoWorkspace(coreDb);
+    authorizeDemoWorkspace(coreDb, false);
     const timestamp = '2026-07-07T00:00:00.000Z';
     const knowledge = knowledgePageFixture(
       {
@@ -817,7 +818,7 @@ describe('Knowledge Manager answer operation', () => {
     const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-knowledge-retrieval-route-'));
     const coreDb = openCoreDb(dataRoot);
     applyMigrations(coreDb);
-    authorizeDemoWorkspace(coreDb);
+    authorizeDemoWorkspace(coreDb, false);
     const timestamp = '2026-07-07T00:00:00.000Z';
     const workspaceRoot = join(dataRoot, 'workspaces', DEMO_WORKSPACE_ID);
     const sourceId = 'ks_00000000-0000-7e28-9211-1f67fd14ca84';

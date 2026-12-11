@@ -36,11 +36,6 @@ it('binds the actual Administration prompt and ordered tools before model access
   try {
     applyMigrations(coreDb);
     ensureLocalUser(coreDb);
-    recordWorkspaceOwnerMembership({
-      coreDb,
-      ownerUserId: 'usr_00000000-0000-7000-8000-000000000001',
-      workspaceId: quickChatWorkspaceIdForUser('usr_00000000-0000-7000-8000-000000000001'),
-    });
     const token = createOpenKitAccessTokenRecord(coreDb, {
       expiresAt: '2999-01-01T00:00:00.000Z',
       ownerUserId: 'usr_00000000-0000-7000-8000-000000000001',
@@ -49,6 +44,11 @@ it('binds the actual Administration prompt and ordered tools before model access
       workspaceIds: [],
     });
     const store = await createDemoStore({ dataRoot });
+    recordWorkspaceOwnerMembership({
+      coreDb,
+      ownerUserId: 'usr_00000000-0000-7000-8000-000000000001',
+      workspaceId: quickChatWorkspaceIdForUser('usr_00000000-0000-7000-8000-000000000001'),
+    });
     store.setLiveCaptureCoverage({ scope: 'server', value: 'off' });
     const workspaceId = quickChatWorkspaceIdForUser('usr_00000000-0000-7000-8000-000000000001');
     const thread = await store.createThread(
