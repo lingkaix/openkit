@@ -140,7 +140,6 @@ export function stageArtifactVersionRecord(
     throw new Error('The retained Artifact original failed integrity verification.');
   const descriptor = writeRetainedV1({
     ...record,
-    accepted_version_id: artifact.version,
     reference: {
       artifactId: artifact.id,
       version: artifact.version,

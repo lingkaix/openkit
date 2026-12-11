@@ -1044,3 +1044,52 @@ END;
 CREATE TRIGGER pending_requests_goal_scope_update AFTER UPDATE OF thread_id ON pending_requests BEGIN
 UPDATE pending_requests SET read_goal_id=(SELECT goal_id FROM goals WHERE thread_id=NEW.thread_id UNION ALL SELECT goal_id FROM goal_card_tasks WHERE thread_id=NEW.thread_id LIMIT 1) WHERE request_id=NEW.request_id;
 END;
+--> statement-breakpoint
+CREATE TABLE `artifact_version_heads` (
+  `artifact_id` text PRIMARY KEY NOT NULL,
+  `accepted_version_id` integer NOT NULL CHECK (`accepted_version_id` > 0),
+  `content_id` text NOT NULL,
+  `reference_id` text NOT NULL
+);
+--> statement-breakpoint
+CREATE TRIGGER `artifact_version_head_commit` BEFORE INSERT ON `control_product_entries`
+WHEN NEW.`kind` = 'item'
+  AND json_extract(NEW.`content_json`, '$.reference.representation') = 'inline'
+  AND json_extract(json_extract(NEW.`content_json`, '$.reference.body'), '$.type') = 'artifact-reference'
+BEGIN
+  INSERT INTO `artifact_version_heads` (`artifact_id`, `accepted_version_id`, `content_id`, `reference_id`)
+  SELECT json_extract(json_extract(NEW.`content_json`, '$.reference.body'), '$.artifactId'),
+    CASE
+      WHEN json_extract(json_extract(NEW.`content_json`, '$.reference.body'), '$.artifactVersion') = 1 THEN 1
+      ELSE json_extract(json_extract(NEW.`content_json`, '$.reference.body'), '$.artifactVersion') - 1
+    END,
+    CASE
+      WHEN json_extract(json_extract(NEW.`content_json`, '$.reference.body'), '$.artifactVersion') = 1
+      THEN json_extract(json_extract(NEW.`content_json`, '$.reference.body'), '$.lastMutationRequestId')
+      ELSE ''
+    END,
+    CASE
+      WHEN json_extract(json_extract(NEW.`content_json`, '$.reference.body'), '$.artifactVersion') = 1 THEN NEW.`id`
+      ELSE ''
+    END
+  WHERE NOT EXISTS (
+    SELECT 1 FROM `artifact_version_heads`
+    WHERE `artifact_id` = json_extract(json_extract(NEW.`content_json`, '$.reference.body'), '$.artifactId')
+  );
+  UPDATE `artifact_version_heads`
+  SET `accepted_version_id` = json_extract(json_extract(NEW.`content_json`, '$.reference.body'), '$.artifactVersion'),
+      `content_id` = json_extract(json_extract(NEW.`content_json`, '$.reference.body'), '$.lastMutationRequestId'),
+      `reference_id` = NEW.`id`
+  WHERE `artifact_id` = json_extract(json_extract(NEW.`content_json`, '$.reference.body'), '$.artifactId')
+    AND `accepted_version_id` + 1 = json_extract(json_extract(NEW.`content_json`, '$.reference.body'), '$.artifactVersion');
+  SELECT RAISE(ABORT, 'artifact version conflict')
+  WHERE NOT EXISTS (
+    SELECT 1 FROM `artifact_version_heads`
+    WHERE `artifact_id` = json_extract(json_extract(NEW.`content_json`, '$.reference.body'), '$.artifactId')
+      AND `accepted_version_id` = json_extract(json_extract(NEW.`content_json`, '$.reference.body'), '$.artifactVersion')
+      AND (
+        `content_id` = json_extract(json_extract(NEW.`content_json`, '$.reference.body'), '$.lastMutationRequestId')
+        OR `reference_id` = NEW.`id`
+      )
+  );
+END;

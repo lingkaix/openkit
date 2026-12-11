@@ -83,6 +83,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import {
   closeSync,
   constants,
+  copyFileSync,
   existsSync,
   fstatSync,
   fsyncSync,
@@ -2371,6 +2372,82 @@ export function writeWorkspaceFileRecords(
   writeArtifacts(workspaceRoot, records, initialArtifact);
 }
 
+/** Publishes a committed Artifact version whose directory or head is still absent. A missing stage is left for admission. */
+function publishOutstandingArtifactVersions(workspaceRoot: string, turns: readonly Turn[]): void {
+  type ArtifactReference = Extract<Turn['items'][number], { type: 'artifact-reference' }>;
+  const references = new Map<string, ArtifactReference[]>();
+  for (const turn of turns) {
+    for (const item of turn.items) {
+      if (item.type !== 'artifact-reference' || item.status === 'declined') continue;
+      references.set(item.artifactId, [...(references.get(item.artifactId) ?? []), item]);
+    }
+  }
+  for (const [artifactId, items] of references) {
+    for (let step = 0; step < 32; step++) {
+      const metadataPath = join(workspaceRoot, 'artifacts', artifactId, 'artifact.json');
+      const headVersion = existsSync(metadataPath)
+        ? Number((JSON.parse(readFileSync(metadataPath, 'utf8')) as { version?: unknown }).version)
+        : 0;
+      const next = items.filter((item) => item.artifactVersion === headVersion + 1);
+      if (next.length !== 1) break;
+      const reference = next[0]!;
+      const versionDir = dirname(
+        artifactFilePayloadPath(workspaceRoot, artifactId, reference.artifactVersion)
+      );
+      if (!existsSync(join(versionDir, 'version-record.json'))) {
+        if (
+          !reference.lastMutationRequestId ||
+          reference.lastMutationRequestId.includes('/') ||
+          reference.lastMutationRequestId.includes('\\')
+        )
+          break;
+        const stage = join(
+          workspaceRoot,
+          'runtime',
+          'artifact-requests',
+          reference.lastMutationRequestId
+        );
+        const stagedRecord = join(stage, 'version-record.json');
+        if (!existsSync(stagedRecord)) break;
+        const parsed = ArtifactVersionRecordSchema.parse(
+          JSON.parse(readFileSync(stagedRecord, 'utf8'))
+        );
+        const payloadCopy = join(stage, 'payload.publish');
+        if (parsed.artifact.content.format === 'file')
+          copyFileSync(join(stage, 'payload'), payloadCopy);
+        publishArtifactVersionRecord({
+          workspaceRoot,
+          record: parsed,
+          reference: { id: reference.id, turnId: reference.turnId },
+          ...(parsed.artifact.content.format === 'file' ? { payloadPath: payloadCopy } : {}),
+        });
+      }
+      const committed = readArtifactVersionRecord(
+        workspaceRoot,
+        artifactId,
+        reference.artifactVersion
+      );
+      if (
+        committed.version.turnId !== reference.turnId ||
+        committed.artifact.version !== reference.artifactVersion
+      )
+        break;
+      if (headVersion < committed.artifact.version)
+        writeArtifactDirectory(
+          join(workspaceRoot, 'artifacts', artifactId),
+          committed.artifact as Artifact
+        );
+      const stage = join(
+        workspaceRoot,
+        'runtime',
+        'artifact-requests',
+        reference.lastMutationRequestId
+      );
+      rmSync(stage, { recursive: true, force: true });
+    }
+  }
+}
+
 /**
  * Loads one Workspace and every owned record family after the caller admits its root.
  *
@@ -2461,6 +2538,7 @@ export function loadWorkspace(
 
   const threadIds = new Set(threads.map((thread) => thread.id));
   const turnsById = new Map(turns.map((turn) => [turn.id, turn]));
+  publishOutstandingArtifactVersions(workspaceRoot, turns);
   const artifacts = readWorkspaceArtifacts(workspaceRoot, workspaceId, threadIds, turnsById);
   // Published scopes select their current SQL authority. Missing heads never authorize a file fallback.
   const knowledgeDb = {
