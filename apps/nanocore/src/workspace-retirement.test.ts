@@ -65,8 +65,11 @@ import { recordTestNativeRuntimeTarget } from './test-support/native-environment
 import { workspaceMembershipDecisionFixture } from './test-support/resource-policy.js';
 import { createTestQueueEntry } from './test-support/scheduler-admissions.js';
 import { createTestStore } from './test-support/store.js';
+import {
+  readPublishedWorkspaceRevision,
+  recordWorkspaceOwnerMembership,
+} from './test-support/workspace-membership.js';
 import { createWorkspaceDeletionRequest } from './workspace-deletion-request.js';
-import { recordWorkspaceOwnerMembership } from './test-support/workspace-membership.js';
 import { createWorkspaceInvitation } from './workspace-sharing.js';
 
 const OPERATION = 'workspace.retire-quarantined';
@@ -233,11 +236,12 @@ async function fixture(
   // Add opaque links after the real admission check; the command must not traverse or change them.
   linkSync(join(opaque, 'original.bin'), join(opaque, 'hardlink.bin'));
   symlinkSync('original.bin', join(opaque, 'relative-link'));
+  const revision = readPublishedWorkspaceRevision(coreDb, workspaceId);
   const request = {
     workspaceId,
     requestId: randomUUID(),
-    expectedRegistryRevision: 1,
-    confirmation: `retire-quarantined-workspace:${workspaceId}:1`,
+    expectedRegistryRevision: revision,
+    confirmation: `retire-quarantined-workspace:${workspaceId}:${revision}`,
   };
   const call = (operation: string, input: Record<string, unknown> = {}, secret = admin.secret) =>
     app.request(`/api/app/operations/${operation}`, {
@@ -754,7 +758,7 @@ describe('retained-only quarantine retirement: native operation and Core authori
       await expectRefused(
         await f.call('workspace.delete', {
           ...f.request,
-          confirmation: `permanently-delete-workspace:${f.workspaceId}:1`,
+          confirmation: `permanently-delete-workspace:${f.workspaceId}:${f.request.expectedRegistryRevision}`,
         }),
         409,
         'recovery_required'
@@ -858,14 +862,14 @@ describe('retained-only quarantine retirement: native operation and Core authori
       const f = await fixture();
       const request = { ...f.request };
       if (conflict === 'revision') {
-        request.expectedRegistryRevision = 2;
-        request.confirmation = `retire-quarantined-workspace:${f.workspaceId}:2`;
+        request.expectedRegistryRevision += 1;
+        request.confirmation = `retire-quarantined-workspace:${f.workspaceId}:${request.expectedRegistryRevision}`;
       }
       if (conflict === 'confirmation')
-        request.confirmation = `permanently-delete-workspace:${f.workspaceId}:1`;
+        request.confirmation = `permanently-delete-workspace:${f.workspaceId}:${request.expectedRegistryRevision}`;
       if (conflict === 'missing-registry') {
         request.workspaceId = testEntityId('ws', 'retirement-absent');
-        request.confirmation = `retire-quarantined-workspace:${request.workspaceId}:1`;
+        request.confirmation = `retire-quarantined-workspace:${request.workspaceId}:${request.expectedRegistryRevision}`;
       }
       if (conflict === 'deletion-owned')
         createWorkspaceDeletionRequest(f.dataRoot, {
@@ -873,8 +877,8 @@ describe('retained-only quarantine retirement: native operation and Core authori
           requestId: randomUUID(),
           originalOwnerUserId: FIXTURE_LOCAL_USER_ID,
           initiatingUserId: FIXTURE_LOCAL_USER_ID,
-          expectedRegistryRevision: 1,
-          confirmation: `permanently-delete-workspace:${f.workspaceId}:1`,
+          expectedRegistryRevision: f.request.expectedRegistryRevision,
+          confirmation: `permanently-delete-workspace:${f.workspaceId}:${f.request.expectedRegistryRevision}`,
           createdAt: NOW,
         });
       const before = registry(f);
@@ -917,8 +921,8 @@ describe('retained-only quarantine retirement: native operation and Core authori
     await expectRefused(
       await f.call(OPERATION, {
         ...f.request,
-        expectedRegistryRevision: 2,
-        confirmation: `retire-quarantined-workspace:${f.workspaceId}:2`,
+        expectedRegistryRevision: f.request.expectedRegistryRevision + 1,
+        confirmation: `retire-quarantined-workspace:${f.workspaceId}:${f.request.expectedRegistryRevision + 1}`,
       }),
       409,
       'idempotency_key_conflict'
@@ -927,7 +931,7 @@ describe('retained-only quarantine retirement: native operation and Core authori
       await f.call(OPERATION, {
         ...f.request,
         workspaceId: f.siblingId,
-        confirmation: `retire-quarantined-workspace:${f.siblingId}:1`,
+        confirmation: `retire-quarantined-workspace:${f.siblingId}:${f.request.expectedRegistryRevision}`,
       }),
       409,
       'idempotency_key_conflict'

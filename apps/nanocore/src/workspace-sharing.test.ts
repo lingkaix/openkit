@@ -6,7 +6,10 @@ import type { CoreDb } from './storage/db.js';
 import { openCoreDb } from './storage/db.js';
 import { applyMigrations } from './storage/migrate.js';
 import { workspaceMembershipDecisionFixture } from './test-support/resource-policy.js';
-import { recordWorkspaceOwnerMembership } from './test-support/workspace-membership.js';
+import {
+  readPublishedWorkspaceRevision,
+  recordWorkspaceOwnerMembership,
+} from './test-support/workspace-membership.js';
 import {
   acceptWorkspaceInvitation,
   createWorkspaceInvitation,
@@ -685,6 +688,10 @@ describe('Workspace sharing lifecycle', () => {
     insertUser(coreDb, 'usr_00000000-0000-7011-88df-c2b1e8466b6f', 'owner@example.com');
     insertUser(coreDb, 'usr_00000000-0000-7b43-8df8-fd24a5ccdbe8', 'viewer@example.com');
     insertWorkspace(coreDb, 'ws_00000000-0000-7978-8378-5b5c5e93f76d');
+    const registryRevision = readPublishedWorkspaceRevision(
+      coreDb,
+      'ws_00000000-0000-7978-8378-5b5c5e93f76d'
+    );
     insertMember(
       coreDb,
       'ws_00000000-0000-7978-8378-5b5c5e93f76d',
@@ -719,7 +726,7 @@ describe('Workspace sharing lifecycle', () => {
           ),
           coreDb,
           actorUserId: 'usr_00000000-0000-7011-88df-c2b1e8466b6f',
-          expectedRegistryRevision: 1,
+          expectedRegistryRevision: registryRevision,
           now,
           targetUserId: 'usr_00000000-0000-7b43-8df8-fd24a5ccdbe8',
           workspaceId: 'ws_00000000-0000-7978-8378-5b5c5e93f76d',
@@ -747,7 +754,7 @@ describe('Workspace sharing lifecycle', () => {
           ),
           coreDb,
           actorUserId: 'usr_00000000-0000-7b43-8df8-fd24a5ccdbe8',
-          expectedRegistryRevision: 2,
+          expectedRegistryRevision: registryRevision + 1,
           now,
           targetUserId: 'usr_00000000-0000-7b43-8df8-fd24a5ccdbe8',
           workspaceId: 'ws_00000000-0000-7978-8378-5b5c5e93f76d',
@@ -771,7 +778,7 @@ describe('Workspace sharing lifecycle', () => {
           ),
           coreDb,
           actorUserId: 'usr_00000000-0000-7b43-8df8-fd24a5ccdbe8',
-          expectedRegistryRevision: 1,
+          expectedRegistryRevision: registryRevision,
           now,
           targetUserId: 'usr_00000000-0000-7011-88df-c2b1e8466b6f',
           workspaceId: 'ws_00000000-0000-7978-8378-5b5c5e93f76d',
@@ -785,7 +792,15 @@ describe('Workspace sharing lifecycle', () => {
     insertUser(coreDb, 'usr_00000000-0000-7011-88df-c2b1e8466b6f', 'owner@example.com');
     insertUser(coreDb, 'usr_00000000-0000-768a-8658-44c33d82c1f5', 'admin@example.com');
     insertWorkspace(coreDb, 'ws_00000000-0000-7b7f-bc69-8dfda4d7e144');
+    const originalRevision = readPublishedWorkspaceRevision(
+      coreDb,
+      'ws_00000000-0000-7b7f-bc69-8dfda4d7e144'
+    );
     insertWorkspace(coreDb, 'ws_00000000-0000-7b70-9226-5a63046ecd09');
+    const otherRevision = readPublishedWorkspaceRevision(
+      coreDb,
+      'ws_00000000-0000-7b70-9226-5a63046ecd09'
+    );
     insertMember(
       coreDb,
       'ws_00000000-0000-7b70-9226-5a63046ecd09',
@@ -799,7 +814,7 @@ describe('Workspace sharing lifecycle', () => {
           action: 'add-self-as-member',
           administratorUserId: 'usr_00000000-0000-768a-8658-44c33d82c1f5',
           coreDb,
-          expectedRegistryRevision: 1,
+          expectedRegistryRevision: originalRevision,
           now,
           workspaceId: 'ws_00000000-0000-7b7f-bc69-8dfda4d7e144',
         })
@@ -819,7 +834,7 @@ describe('Workspace sharing lifecycle', () => {
           action: 'add-self-as-member',
           administratorUserId: 'usr_00000000-0000-768a-8658-44c33d82c1f5',
           coreDb,
-          expectedRegistryRevision: 2,
+          expectedRegistryRevision: originalRevision + 1,
           now,
           workspaceId: 'ws_00000000-0000-7b7f-bc69-8dfda4d7e144',
         })
@@ -839,7 +854,7 @@ describe('Workspace sharing lifecycle', () => {
           action: 'add-self-as-member',
           administratorUserId: 'usr_00000000-0000-768a-8658-44c33d82c1f5',
           coreDb,
-          expectedRegistryRevision: 1,
+          expectedRegistryRevision: originalRevision,
           now,
           workspaceId: 'ws_00000000-0000-7b7f-bc69-8dfda4d7e144',
         })
@@ -851,7 +866,7 @@ describe('Workspace sharing lifecycle', () => {
           action: 'transfer-ownership-to-self',
           administratorUserId: 'usr_00000000-0000-768a-8658-44c33d82c1f5',
           coreDb,
-          expectedRegistryRevision: 1,
+          expectedRegistryRevision: otherRevision,
           now,
           workspaceId: 'ws_00000000-0000-7b70-9226-5a63046ecd09',
         })
@@ -871,7 +886,7 @@ describe('Workspace sharing lifecycle', () => {
           action: 'transfer-ownership-to-self',
           administratorUserId: 'usr_00000000-0000-768a-8658-44c33d82c1f5',
           coreDb,
-          expectedRegistryRevision: 2,
+          expectedRegistryRevision: otherRevision + 1,
           now,
           workspaceId: 'ws_00000000-0000-7b70-9226-5a63046ecd09',
         })
@@ -884,6 +899,10 @@ describe('Workspace sharing lifecycle', () => {
     insertUser(coreDb, 'usr_00000000-0000-7011-88df-c2b1e8466b6f', 'owner@example.com');
     insertUser(coreDb, 'usr_00000000-0000-768a-8658-44c33d82c1f5', 'admin@example.com');
     insertWorkspace(coreDb, 'ws_00000000-0000-7978-8378-5b5c5e93f76d');
+    const registryRevision = readPublishedWorkspaceRevision(
+      coreDb,
+      'ws_00000000-0000-7978-8378-5b5c5e93f76d'
+    );
     insertMember(
       coreDb,
       'ws_00000000-0000-7978-8378-5b5c5e93f76d',
@@ -916,7 +935,7 @@ describe('Workspace sharing lifecycle', () => {
           action: 'add-self-as-member',
           administratorUserId: 'usr_00000000-0000-768a-8658-44c33d82c1f5',
           coreDb,
-          expectedRegistryRevision: 1,
+          expectedRegistryRevision: registryRevision,
           now,
           workspaceId: 'ws_00000000-0000-7978-8378-5b5c5e93f76d',
         })

@@ -16,7 +16,10 @@ import { createSchedulerAdmissionEntry } from '../scheduler-records.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
 import { workspaceMembershipDecisionFixture } from '../test-support/resource-policy.js';
 import { schedulerFixtureInput } from '../test-support/scheduler-admissions.js';
-import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
+import {
+  readPublishedWorkspaceRevision,
+  recordWorkspaceOwnerMembership,
+} from '../test-support/workspace-membership.js';
 import { acceptWorkspaceInvitation, createWorkspaceInvitation } from '../workspace-sharing.js';
 import {
   commandRequestKey,
@@ -267,9 +270,10 @@ async function fixture(lostAck = false) {
   expect(() =>
     coreDb.sqlite.prepare('DELETE FROM workspace_registry WHERE workspace_id = ?').run(workspaceId)
   ).toThrowError(expect.objectContaining({ code: 'SQLITE_READONLY' }));
+  const revision = readPublishedWorkspaceRevision(coreDb, workspaceId);
   const request = {
-    confirmation: `permanently-delete-workspace:${workspaceId}:1`,
-    expectedRegistryRevision: 1,
+    confirmation: `permanently-delete-workspace:${workspaceId}:${revision}`,
+    expectedRegistryRevision: revision,
     requestId: randomUUID(),
   };
   const actor = { kind: 'local' as const, userId: actorId };
@@ -277,14 +281,14 @@ async function fixture(lostAck = false) {
     stage: 'begin' as const,
     workspaceId,
     originalOwnerUserId: actorId,
-    expectedRegistryRevision: 1,
+    expectedRegistryRevision: revision,
     actor,
   };
   const complete = {
     stage: 'complete' as const,
     workspaceId,
     originalOwnerUserId: actorId,
-    expectedRegistryRevision: 2,
+    expectedRegistryRevision: revision + 1,
     actor,
     initiatingUserId: actorId,
     request,

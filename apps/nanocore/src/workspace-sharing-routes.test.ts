@@ -31,7 +31,10 @@ import { applyMigrations } from './storage/migrate.js';
 import { testEntityId } from './test-support/entity-ids.js';
 import { operationRequest } from './test-support/operation-request.js';
 import { workspaceMembershipDecisionFixture } from './test-support/resource-policy.js';
-import { recordWorkspaceOwnerMembership } from './test-support/workspace-membership.js';
+import {
+  readPublishedWorkspaceRevision,
+  recordWorkspaceOwnerMembership,
+} from './test-support/workspace-membership.js';
 import {
   getWorkspaceInvitation,
   getWorkspaceMember,
@@ -75,6 +78,8 @@ interface RouteFixture {
   /** Process-local deletion admission used by the route fixture. */
   /** Primary shared Workspace id. */
   workspaceId: string;
+  /** Selected revision before any route mutation. */
+  registryRevision: number;
   /** Second Workspace used for lineage denial. */
   foreignWorkspaceId: string;
 }
@@ -192,6 +197,7 @@ async function createFixture(): Promise<RouteFixture> {
     foreignWorkspaceId,
     store,
     workspaceId,
+    registryRevision: readPublishedWorkspaceRevision(coreDb, workspaceId),
   };
 }
 
@@ -630,7 +636,7 @@ describe('Workspace sharing routes', () => {
           method: 'PATCH',
           headers: { 'content-type': 'application/json' },
           body: JSON.stringify({
-            expectedRegistryRevision: 1,
+            expectedRegistryRevision: fixture.registryRevision,
             requestId: '00000000-0000-4000-8000-000000000002',
           }),
         }
@@ -838,7 +844,7 @@ describe('Workspace sharing routes', () => {
           headers: { 'content-type': 'application/json' },
           body: JSON.stringify({
             action: 'add-self-as-member',
-            expectedRegistryRevision: 1,
+            expectedRegistryRevision: fixture.registryRevision,
             requestId: '00000000-0000-4000-8000-000000000008',
           }),
         }
@@ -923,7 +929,7 @@ describe('Workspace sharing routes', () => {
           headers: { 'content-type': 'application/json' },
           body: JSON.stringify({
             action: 'add-self-as-member',
-            expectedRegistryRevision: 1,
+            expectedRegistryRevision: readPublishedWorkspaceRevision(fixture.coreDb, workspaceId),
             requestId: '00000000-0000-4000-8000-000000000011',
           }),
         }
@@ -1076,7 +1082,7 @@ describe('Workspace sharing routes', () => {
     const ownerId = 'usr_00000000-0000-7011-88df-c2b1e8466b6f';
     const editorId = 'usr_00000000-0000-7609-aed5-db4b5c95e76c';
     const input = {
-      expectedRegistryRevision: 1,
+      expectedRegistryRevision: fixture.registryRevision,
       requestId: '00000000-0000-4000-8000-000000120004',
     } as const;
     fixture.coreDb.sqlite.exec(`
@@ -1166,7 +1172,7 @@ describe('Workspace sharing routes', () => {
       { workspaceId: fixture.workspaceId },
       {
         action: 'add-self-as-member',
-        expectedRegistryRevision: 1,
+        expectedRegistryRevision: fixture.registryRevision,
         requestId: '00000000-0000-4000-8000-000000120005',
       }
     );

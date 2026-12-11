@@ -1,7 +1,7 @@
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import Database from 'better-sqlite3';
-import { bindWorkspaceSqlite, readWorkspaceLifecycle } from '../storage/db.js';
+import { bindWorkspaceSqlite, type CoreDb, readWorkspaceLifecycle } from '../storage/db.js';
 import { ensureWorkspaceLayoutRoot, workspaceGenerationPath } from '../storage/fs-layout.js';
 import { applyScopedMigrations } from '../storage/migrate.js';
 import {
@@ -50,4 +50,13 @@ export function recordWorkspaceOwnerMembership(input: RecordWorkspaceOwnerMember
       );
     })
     .immediate();
+}
+
+/** Returns the revision selected by W1 for test requests that require a registry CAS. */
+export function readPublishedWorkspaceRevision(coreDb: CoreDb, workspaceId: string): number {
+  const selected = readWorkspaceLifecycle(coreDb.sqlite, workspaceId);
+  if (!selected || selected.generation === null) {
+    throw new Error('Test Workspace has no published generation.');
+  }
+  return selected.revision;
 }

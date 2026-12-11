@@ -35,7 +35,10 @@ import { operationRequest } from './test-support/operation-request.js';
 import { asPiAiGatewayClientDouble } from './test-support/pi-ai-gateway-client-double.js';
 import { createTestServerWorkStore } from './test-support/server-work-store.js';
 import { shutdownTestStoreWorker } from './test-support/store.js';
-import { recordWorkspaceOwnerMembership } from './test-support/workspace-membership.js';
+import {
+  readPublishedWorkspaceRevision,
+  recordWorkspaceOwnerMembership,
+} from './test-support/workspace-membership.js';
 
 const PAST_QUERY = 'cedarneedle';
 const CURRENT_QUERY = 'timelinebeacon';
@@ -640,7 +643,10 @@ describe('Assistant history Tool through canonical Items and real R2', () => {
               body: JSON.stringify({
                 requestId: randomUUID(),
                 targetUserId: f.otherUserId,
-                expectedRegistryRevision: 1,
+                expectedRegistryRevision: readPublishedWorkspaceRevision(
+                  f.coreDb,
+                  f.selectors.workspaceId
+                ),
               }),
             }
           )

@@ -72,7 +72,10 @@ import {
   testVolumeAllocation,
 } from './test-support/sandbox-volume-fixture.js';
 import { createTestQueueEntry } from './test-support/scheduler-admissions.js';
-import { recordWorkspaceOwnerMembership } from './test-support/workspace-membership.js';
+import {
+  readPublishedWorkspaceRevision,
+  recordWorkspaceOwnerMembership,
+} from './test-support/workspace-membership.js';
 import { getWorkspaceInvitation, getWorkspaceMember } from './workspace-sharing.js';
 
 /** Inspects a verified W8 cut in an independent read-only database without opening surviving authority. */
@@ -223,7 +226,7 @@ it('allows the administrator recovery-state read through a closed mutation gate 
           headers,
           body: JSON.stringify({
             action: 'add-self-as-member',
-            expectedRegistryRevision: 1,
+            expectedRegistryRevision: f.registryRevision,
             requestId: randomUUID(),
           }),
         }
@@ -314,6 +317,7 @@ async function fixture(
       inflightCommands: new WeakMap(),
     }),
     workspaceId,
+    registryRevision: readPublishedWorkspaceRevision(coreDb, workspaceId),
     close: async () => {
       coreDb.sqlite.close();
       await shutdownControlStoreWorkerClient();
@@ -366,7 +370,7 @@ const cases = [
     'workspace.ownership-transfer',
     'POST',
     '/api/app/workspaces/$workspace/ownership/transfer',
-    { targetUserId: testEntityId('usr', 'member'), expectedRegistryRevision: 1 },
+    { targetUserId: testEntityId('usr', 'member') },
     200,
   ],
   [
@@ -380,17 +384,11 @@ const cases = [
     'workspace.access-recover',
     'POST',
     '/api/app/workspaces/$workspace/access-recovery',
-    { action: 'add-self-as-member', expectedRegistryRevision: 1 },
+    { action: 'add-self-as-member' },
     200,
   ],
   ['user.disable', 'POST', '/api/app/users/target/disable', {}, 200],
-  [
-    'workspace.delete',
-    'POST',
-    '/api/app/workspaces/$workspace/delete',
-    { expectedRegistryRevision: 1 },
-    409,
-  ],
+  ['workspace.delete', 'POST', '/api/app/workspaces/$workspace/delete', {}, 409],
   [
     'workspace.deleted-recover',
     'POST',
@@ -412,8 +410,14 @@ it.each(cases)(
       const request = {
         ...body,
         requestId: REQUEST_ID,
+        ...('expectedRegistryRevision' in
+        WORKSPACE_LIFECYCLE_OPERATION_DEFINITIONS[id].inputSchema.shape
+          ? { expectedRegistryRevision: state.registryRevision }
+          : {}),
         ...(id === 'workspace.delete'
-          ? { confirmation: `permanently-delete-workspace:${state.workspaceId}:1` }
+          ? {
+              confirmation: `permanently-delete-workspace:${state.workspaceId}:${state.registryRevision}`,
+            }
           : {}),
       };
       const legacy = await state.app.request(path.replace('$workspace', state.workspaceId), {
@@ -539,7 +543,7 @@ it.each(['session', 'token'] as const)(
         {
           workspaceId: f.workspaceId,
           targetUserId: testEntityId('usr', 'member'),
-          expectedRegistryRevision: 1,
+          expectedRegistryRevision: f.registryRevision,
           requestId: randomUUID(),
         },
         { kind: 'public', actor }
@@ -603,7 +607,7 @@ it.each([
             ? {
                 workspaceId: f.workspaceId,
                 action: 'add-self-as-member',
-                expectedRegistryRevision: 1,
+                expectedRegistryRevision: f.registryRevision,
                 requestId,
               }
             : {
@@ -1589,7 +1593,7 @@ it('lets a non-owner member transfer ownership and replay after another member t
     const first = {
       workspaceId: f.workspaceId,
       targetUserId: testEntityId('usr', 'member'),
-      expectedRegistryRevision: 1,
+      expectedRegistryRevision: f.registryRevision,
       requestId: randomUUID(),
     };
     const actor = {
@@ -1607,7 +1611,7 @@ it('lets a non-owner member transfer ownership and replay after another member t
       {
         workspaceId: f.workspaceId,
         targetUserId: 'usr_00000000-0000-7000-8000-000000000001',
-        expectedRegistryRevision: 2,
+        expectedRegistryRevision: f.registryRevision + 1,
         requestId: randomUUID(),
       },
       {

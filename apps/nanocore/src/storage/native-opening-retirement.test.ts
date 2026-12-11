@@ -47,7 +47,10 @@ import {
   disposeTestStore,
   openTestNativeWorkspace,
 } from '../test-support/store.js';
-import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
+import {
+  readPublishedWorkspaceRevision,
+  recordWorkspaceOwnerMembership,
+} from '../test-support/workspace-membership.js';
 import { createWorkspaceSharingOperationImplementations } from '../workspace-sharing-operations.js';
 import { lightAppDbPath, openExistingAppDb } from './app-db.js';
 import { createAttemptAbandonmentStorage } from './attempt-abandonment.test-support.js';
@@ -1012,13 +1015,14 @@ async function prepareColdTerminalReleaseAttempt(prefix: string) {
     tokenId: adminToken.tokenId,
     tokenScope: 'server-admin' as const,
   };
+  const revision = readPublishedWorkspaceRevision(coreDb, workspaceId);
   const retire = (requestId = randomUUID()) =>
     sharing['workspace.retire-quarantined'](
       {
         workspaceId,
         requestId,
-        expectedRegistryRevision: 1,
-        confirmation: `retire-quarantined-workspace:${workspaceId}:1`,
+        expectedRegistryRevision: revision,
+        confirmation: `retire-quarantined-workspace:${workspaceId}:${revision}`,
       },
       {
         actor: adminActor,
