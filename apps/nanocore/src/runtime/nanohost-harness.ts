@@ -273,7 +273,7 @@ export interface NanoHostIdleSandboxAuthority {
   readonly target: Pick<
     NanoHostRuntimeTargetRecord,
     'targetId' | 'identityId' | 'deploymentId' | 'connectionGeneration' | 'physicalEpoch'
-  >;
+  > & { readonly slotCount?: number };
   readonly rollback?: { readonly sandboxBindingRef: string; readonly claimedAt: string };
 }
 
