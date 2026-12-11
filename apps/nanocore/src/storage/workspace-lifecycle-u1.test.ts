@@ -33,6 +33,7 @@ import { registerOperationJsonRoutes } from '../operation-json-routes.js';
 import {
   bindSchedulerExecutionAttemptSession,
   closeSchedulerExecutionAttemptWithFence,
+  closeSchedulerExecutionAttemptWithoutEffects,
   createSchedulerExecutionAttempt,
   finalizeSchedulerExecutionAttemptInput,
   markSchedulerExecutionAttemptClosing,
@@ -40,15 +41,17 @@ import {
   schedulerExecutionCorrelation,
 } from '../runtime/execution-attempt-records.js';
 import { commandInputHash } from '../runtime/idempotent-command.js';
+import { getNanoHostRuntimeTarget } from '../runtime/nanohost-runtime-target-records.js';
+import {
+  createWorkerStorageBinding,
+  getWorkerStorageBinding,
+  reserveWorkerStorageAttachment,
+} from '../runtime/worker-storage-binding-records.js';
 import {
   listWorkspaceQuarantineRecords,
   recordWorkspaceQuarantineRecord,
 } from '../runtime/workspace-quarantine-records.js';
 import { createSchedulerAdmissionEntry } from '../scheduler-records.js';
-import {
-  createWorkerStorageBinding,
-  getWorkerStorageBinding,
-} from '../runtime/worker-storage-binding-records.js';
 import {
   mutateAdmittedTestNanoHost,
   openAdmittedTestNanoHost,
@@ -59,10 +62,12 @@ import { createAppWithLocalIdentity } from '../test-support/app.js';
 import { createDemoStore, DEMO_THREAD_ID, DEMO_WORKSPACE_ID } from '../test-support/demo-store.js';
 import { testEntityId } from '../test-support/entity-ids.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
+import { testNanoHostReadiness } from '../test-support/nanohost-readiness.js';
 import {
   retainPreparedTestNanoHostSubmission,
   submitTestNanoHostWorkerLease,
 } from '../test-support/nanohost-worker-lease.js';
+import { testVolumeAllocation } from '../test-support/sandbox-volume-fixture.js';
 import { schedulerFixtureInput } from '../test-support/scheduler-admissions.js';
 import { closeTestCoreDb, createTestCoreDb } from '../test-support/store.js';
 import {
@@ -77,9 +82,14 @@ import { FileStorageAdmission } from './artifacts/file-admission.js';
 import { commandRequestExpiresAt, commandRequestKey } from './command-request-records.js';
 import { shutdownControlStoreWorkerClient } from './control-store-worker-client.js';
 import { openWorkspaceDb, openWorkspaceReadDb, readWorkspaceLifecycle } from './db.js';
-import { transitionAdmittedNanoHostRuntimeTarget } from './nanohost-transport-owner.js';
 import { readDataRootLayoutMarker } from './fs-layout.js';
 import { applyScopedMigrations } from './migrate.js';
+import { transitionAdmittedNanoHostRuntimeTarget } from './nanohost-transport-owner.js';
+import { allocateSandboxInTransaction } from './sandbox-allocation-native.js';
+import {
+  beginSandboxStopInTransaction,
+  completeSandboxStopAtomicInTransaction,
+} from './sandbox-stop-atomic.js';
 import { createWorkspaceBackup, WORKSPACE_BACKUP_DATABASE_FORMATS } from './workspace-backup.js';
 import {
   commitWorkspaceLifecycle,
@@ -109,7 +119,11 @@ async function request(
   });
 }
 
-async function fixture() {
+async function fixture(
+  installDeletedWorkspaceVolumeSettler?: Parameters<
+    typeof createAppWithLocalIdentity
+  >[0]['installDeletedWorkspaceVolumeSettler']
+) {
   const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-u1-lifecycle-'));
   const store = await createDemoStore({ dataRoot });
   const coreDb = createTestCoreDb(dataRoot);
@@ -126,6 +140,7 @@ async function fixture() {
     turnExecutor: new SimulatedTurnExecutor({ coreDb }),
     fileAdmission,
     nanoHostStorage,
+    ...(installDeletedWorkspaceVolumeSettler ? { installDeletedWorkspaceVolumeSettler } : {}),
     releaseIdentity: { releaseTag: 'v0.1.0-rc.11', sourceCommit: '1'.repeat(40) },
   });
   return { app, coreDb, dataRoot, fileAdmission, ownerId, store };
@@ -450,6 +465,201 @@ it('W8/V6 (lane-E 04): an idle hostless Volume survives archive and is deleted a
     expect(reread()).toMatchObject({ storageRef: volume.storageRef, state: 'purged' })
   );
 });
+
+it.each(['store-unpinned', 'store-mismatch'] as const)(
+  'rr-workspace-move-restore ruling 9: W8 leaves a materialized Volume Lost on %s',
+  async (reason) => {
+    let settle: ((workspaceId: string, storageRef: string) => Promise<boolean>) | undefined;
+    const f = await fixture((installed) => {
+      settle = installed;
+    });
+    const host = await openAdmittedTestNanoHost(f.coreDb);
+    const identity = {
+      targetId: 'w8-materialized-host',
+      identityId: 'w8-materialized-host',
+      deploymentId: readDataRootLayoutMarker(f.dataRoot).deploymentId,
+    };
+    const makeReady = async (epoch: string, storeId: string) => {
+      const observedAt = new Date().toISOString();
+      const connection = await transitionAdmittedNanoHostRuntimeTarget(host.value, {
+        ...identity,
+        observedAt,
+        kind: 'allocate',
+      });
+      if (connection.state !== 'ready' || !connection.value)
+        throw new Error('Missing fixture connection.');
+      expect(
+        await transitionAdmittedNanoHostRuntimeTarget(host.value, {
+          ...identity,
+          observedAt,
+          kind: 'ready',
+          connectionGeneration: connection.value.connectionGeneration,
+          ...testNanoHostReadiness(epoch, 1, storeId),
+        })
+      ).toMatchObject({ state: 'ready', value: { ready: true, receiptStoreId: storeId } });
+    };
+    const epoch = 'hepoch_019af584-0000-7abc-8123-456789abcdef';
+    const pin = 'a'.repeat(64);
+    await makeReady(epoch, pin);
+    const now = new Date().toISOString();
+    const { sandboxAllocation, sandboxBindingRef } = testVolumeAllocation(epoch, now);
+    const actor = { kind: 'user' as const, id: f.ownerId };
+    const turn = await f.store.createTurn(
+      workspaceId,
+      DEMO_THREAD_ID,
+      'Materialize one Volume',
+      actor
+    );
+    const attemptId = testEntityId('attempt', 'w8-materialized');
+    const agentSessionId = testEntityId('as', 'w8-materialized');
+    const entry = createSchedulerAdmissionEntry(f.coreDb, {
+      backendId: 'nanohost',
+      queueEntryId: 'w8-materialization',
+      workspaceId,
+      threadId: turn.threadId,
+      turnId: turn.id,
+      triggerActor: actor,
+      requestedAgentId: 'agent_codex_host',
+      inputRef: schedulerFixtureInput(workspaceId, turn.id, 'Materialize one Volume'),
+    });
+    createSchedulerExecutionAttempt(f.coreDb, { entry, attemptId, preparationInput: {} });
+    bindSchedulerExecutionAttemptSession(f.coreDb, { attemptId, agentSessionId });
+    finalizeSchedulerExecutionAttemptInput(f.coreDb, {
+      attemptId,
+      inputRef: 'w8-package',
+      bindingRef: sandboxBindingRef,
+    });
+    const reserved = mutateAdmittedTestNanoHost(f.coreDb, (sqlite) => {
+      const owner = { sqlite };
+      const facts = {
+        runtimeTargetId: identity.targetId,
+        deploymentId: identity.deploymentId,
+        workspaceId,
+        threadId: DEMO_THREAD_ID,
+        agentSessionId,
+        responsibleUserId: f.ownerId,
+        authorizeContributor: () => true,
+        purpose: 'work' as const,
+        sandboxBindingRef,
+        layout: {
+          family: 'fixture',
+          version: '1',
+          uid: 1000,
+          gid: 1000,
+          workingDirectory: '/workspace',
+          platform: { architecture: 'amd64', os: 'linux' },
+          targets: [{ target: '/workspace' }],
+        },
+      };
+      const idle = createWorkerStorageBinding(owner, facts);
+      const attachment = reserveWorkerStorageAttachment(owner, {
+        ...facts,
+        storageRef: idle.storageRef,
+        expectedRevision: idle.revision,
+      });
+      allocateSandboxInTransaction(sqlite, {
+        ...sandboxAllocation,
+        runtimeTargetId: identity.targetId,
+        storageRef: attachment.storageRef,
+        timestamp: now,
+      });
+      return attachment;
+    });
+    const materialized = await host.value.owner.writeStorageAttachment(
+      {
+        kind: 'activate',
+        sandboxBindingRef,
+        storageRef: reserved.storageRef,
+        attachmentGeneration: reserved.attachmentGeneration,
+        expectedRevision: reserved.revision,
+        createOriginPhysicalEpoch: epoch,
+        targets: reserved.targets.map((target) => ({ ...target, initialized: true })),
+      },
+      {
+        attemptId,
+        verifyBeforePost: (sqlite) => {
+          const retained = getWorkerStorageBinding({ sqlite }, reserved);
+          const target = getNanoHostRuntimeTarget({ sqlite }, identity.targetId);
+          return (
+            retained?.revision === reserved.revision &&
+            retained?.attachmentGeneration === reserved.attachmentGeneration &&
+            retained?.currentSandboxBindingRef === sandboxBindingRef &&
+            target?.physicalEpoch === epoch &&
+            target?.receiptStoreId === pin &&
+            target.ready
+          );
+        },
+      }
+    );
+    expect(materialized).toMatchObject({ hostStoreId: pin });
+    const volume = mutateAdmittedTestNanoHost(f.coreDb, (sqlite) => {
+      const stopRequestId = 'f'.repeat(64);
+      beginSandboxStopInTransaction(sqlite, { sandboxBindingRef, stopRequestId, timestamp: now });
+      completeSandboxStopAtomicInTransaction(sqlite, {
+        sandboxBindingRef,
+        originPhysicalEpoch: epoch,
+        workspaceCleanupReadbackVerified: true,
+        proofKind: 'stopped_ack',
+        stopRequestId,
+        receiptDigest: 'e'.repeat(64),
+        timestamp: now,
+        storageSettlement: {
+          storageRef: materialized.storageRef,
+          expectedRevision: materialized.revision,
+          attachmentGeneration: materialized.attachmentGeneration,
+          outcome: 'available',
+        },
+      });
+      const released = getWorkerStorageBinding(
+        { sqlite },
+        { storageRef: materialized.storageRef }
+      )!;
+      // Present an old retained row: either no historical pin, or a pin from a different store.
+      sqlite
+        .prepare('UPDATE worker_storage_bindings SET host_store_id=? WHERE storage_ref=?')
+        .run(reason === 'store-unpinned' ? null : 'b'.repeat(64), released.storageRef);
+      return released;
+    });
+    expect(volume).toMatchObject({ state: 'idle', targets: [{ initialized: true }] });
+    closeSchedulerExecutionAttemptWithoutEffects(f.coreDb, {
+      attemptId,
+      noOutstandingEffects: true,
+      cause: 'fixture-closed',
+    });
+    await f.store.completeTurn(turn.id, {
+      status: 'completed',
+      completedAt: new Date().toISOString(),
+    });
+    await expectLifecycleResponse(await archiveWorkspace(f), 'archived');
+    const archived = readWorkspaceLifecycle(f.coreDb.sqlite, workspaceId)!;
+    const requestId = randomUUID();
+    const deleted = await request(f.app, 'workspace.delete', {
+      workspaceId,
+      requestId,
+      expectedRegistryRevision: archived.revision,
+      confirmation: `permanently-delete-workspace:${workspaceId}:${archived.revision}`,
+    });
+    expect(deleted.status, await deleted.clone().text()).toBe(200);
+    expect(
+      readWorkspaceLifecycleReceipt(
+        { coreDb: f.coreDb, workspaceId },
+        'workspace.lifecycle-delete',
+        requestId
+      )
+    ).toBeDefined();
+    const read = () =>
+      readAdmittedTestNanoHost(f.coreDb, (sqlite) => getWorkerStorageBinding({ sqlite }, volume));
+    await vi.waitFor(() => expect(read()).toMatchObject({ state: 'purge-pending' }));
+    if (!settle) throw new Error('W8 did not install the production Volume settler.');
+    await expect(settle(workspaceId, volume.storageRef)).resolves.toBe(true);
+    expect(read()).toMatchObject({
+      storageRef: volume.storageRef,
+      state: 'unknown',
+      purgedAt: null,
+      deleteLossReason: reason,
+    });
+  }
+);
 
 async function unarchiveWorkspace(f: Awaited<ReturnType<typeof fixture>>, id = workspaceId) {
   return request(f.app, 'workspace.unarchive', {

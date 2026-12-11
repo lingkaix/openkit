@@ -45,6 +45,7 @@ import {
   recordWorkspaceEvidenceBundle,
 } from '../evidence-bundles.js';
 import { AutomationStore } from '../lib/automation-store.js';
+import { FsStore } from '../lib/store.js';
 import { cleanCancelledAdmissionTaskCheckpoints } from '../runtime/cancelled-admission-checkpoint-cleanup.js';
 import { raiseRecordedPendingRequest } from '../runtime/pending-request-flow.js';
 import { pendingRequestItemId } from '../runtime/pending-requests.js';
@@ -103,6 +104,8 @@ import { nativeProductScope, readNativeTurnHistory } from './workspace-file-reco
 import {
   archiveWorkspace,
   deleteWorkspaceGeneration,
+  readWorkspaceRestoreInventory,
+  reconcileWorkspaceLifecycles,
   unarchiveWorkspace,
 } from './workspace-lifecycle.js';
 import {
@@ -116,6 +119,7 @@ import {
   resumeWorkspaceRecoveryOwner,
 } from './workspace-recovery-journal.js';
 import { admitWorkspaceBackupAtCore, moveInWorkspaceBackup } from './workspace-restore.js';
+import { restoreStagePath } from './workspace-restore-inventory.js';
 
 const restoreCommitInterception = vi.hoisted(() => ({
   selected: undefined as
@@ -767,6 +771,133 @@ it('W1/L0 (lane-E 03): fresh MOVE creates its staging parent and replays the ori
     installed.sqlite.close();
   }
   expect(await moveInWorkspaceBackup(input)).toEqual(first);
+});
+
+it.each(['overwrite W7', 'fresh MOVE'] as const)(
+  'rr-workspace-move-restore ruling 7: %s owns its stage after commit reply loss',
+  async (mode) => {
+    const move = mode === 'fresh MOVE' ? await freshMove() : undefined;
+    const f = move?.f ?? (await fixture());
+    if (!move) await archiveRestorePredecessor(f);
+    const dataRoot = move?.targetRoot ?? f.dataRoot;
+    const requestId = move?.input.requestId ?? f.requestId;
+    const client = getControlStoreWorkerClient();
+    const write = client.write.bind(client);
+    const register = client.privateWorkspace.bind(client);
+    let commitObserved = false;
+    const dropReply = () => {
+      commitObserved = true;
+      throw Object.assign(new Error('Fixture lost the inventory commit reply'), {
+        commit: 'unknown',
+      });
+    };
+    const restore = move
+      ? vi.spyOn(client, 'privateWorkspace').mockImplementation(async (...args) => {
+          const result = await register(...args);
+          if (args[1].action === 'register-move' && args[1].inventory.requestId === requestId)
+            dropReply();
+          return result;
+        })
+      : vi.spyOn(client, 'write').mockImplementation(async (...args) => {
+          const result = await write(...args);
+          if (
+            args[1].some(({ parameters }) =>
+              parameters?.some(
+                (value) =>
+                  typeof value === 'string' &&
+                  value.includes(requestId) &&
+                  value.includes('"stageIdentity"')
+              )
+            )
+          )
+            dropReply();
+          return result;
+        });
+    try {
+      await expect(
+        move ? moveInWorkspaceBackup(move.input) : runCli(f.argv, () => {}, f)
+      ).rejects.toThrow();
+    } finally {
+      restore.mockRestore();
+    }
+    expect(commitObserved).toBe(true);
+    await shutdownControlStoreWorkerClient();
+    const cold = openCoreDb(dataRoot);
+    try {
+      const owner = { coreDb: cold, workspaceId };
+      const read = () => readWorkspaceLifecycle(cold.sqlite, workspaceId);
+      const predecessor = move ? null : 1;
+      expect(read()).toMatchObject({ state: 'restoring', generation: predecessor });
+      const inventory = readWorkspaceRestoreInventory(owner)!;
+      expect(inventory).toMatchObject({
+        requestId,
+        predecessor,
+        generation: (predecessor ?? 0) + 1,
+      });
+      expect(inventory.blobDigests).toContain(f.manifest.inventory[0]!.sha256);
+      const stage = restoreStagePath(dataRoot, inventory);
+      expect(existsSync(stage)).toBe(true);
+      writeFileSync(join(stage, 'private-crash-fixture'), 'owned by the original stage');
+      const sibling = join(dirname(stage), '.unrelated-stage');
+      writeFileSync(sibling, 'not owned by this request');
+      const store = new FsStore({ dataRoot });
+      const time = vi.spyOn(Date, 'now').mockReturnValue(inventory.deadline + 1);
+      try {
+        await reconcileWorkspaceLifecycles(cold, store);
+        const settled = read();
+        expect(settled).toMatchObject({
+          state: move ? 'deleted' : 'archived',
+          generation: predecessor,
+        });
+        expect(readWorkspaceRestoreInventory(owner)).toBeUndefined();
+        expect(existsSync(stage)).toBe(false);
+        expect(readFileSync(sibling, 'utf8')).toBe('not owned by this request');
+        await reconcileWorkspaceLifecycles(cold, store);
+        expect(read()).toEqual(settled);
+        expect(readFileSync(sibling, 'utf8')).toBe('not owned by this request');
+      } finally {
+        time.mockRestore();
+      }
+    } finally {
+      cold.sqlite.close();
+    }
+  }
+);
+
+it('rr-workspace-move-restore ruling 5: offline W8 refuses a held root and a missing target W1', async () => {
+  const f = await fixture();
+  f.writeManifest({ ...f.manifest, purpose: 'move' });
+  await archiveRestorePredecessor(f);
+  const argv = [
+    'finish',
+    '--data-root',
+    f.dataRoot,
+    '--workspace-id',
+    workspaceId,
+    '--backup-id',
+    f.manifest.backupId,
+  ];
+  const core = openCoreDb(f.dataRoot);
+  try {
+    const read = () => readWorkspaceLifecycle(core.sqlite, workspaceId);
+    const archived = read();
+    expect(archived?.state).toBe('archived');
+    const output: string[] = [];
+    const finish = () => runCli(argv, (line) => output.push(line), f);
+    const lock = acquireDataRootLock(f.dataRoot, { bootId: randomUUID() });
+    try {
+      await expect.soft(finish()).rejects.toMatchObject({ code: 'root-locked' });
+      expect(read()).toEqual(archived);
+    } finally {
+      lock.release();
+    }
+    // A valid source snapshot does not supply the target owner's W1 acknowledgement.
+    await expect.soft(finish()).rejects.toMatchObject({ code: 'recovery-required' });
+    expect(read()).toEqual(archived);
+    expect(output).toEqual([]);
+  } finally {
+    core.sqlite.close();
+  }
 });
 
 describe('D0-2 same-deployment restore', () => {
