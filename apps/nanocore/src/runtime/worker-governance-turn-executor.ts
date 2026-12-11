@@ -133,6 +133,7 @@ import {
   AgentSessionRetainedStorageSchema,
   isCurrentAgentSessionStatus,
 } from '../storage/workspace-file-records.js';
+import { readWorkspaceTaskForTurn } from '../storage/workspace-task-native.js';
 import { withLifecycleStageTelemetry } from '../telemetry.js';
 import { hasCompletedVaultBindingRevocation } from '../vault/vault-admin-audit-events.js';
 import type { VaultBackend } from '../vault/vault-backend.js';
@@ -5233,6 +5234,48 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
         original.disposition === 'accepted'
       )
         await this.releaseTerminalScopes?.(original.attemptId, fenceRef);
+      const task = readWorkspaceTaskForTurn(
+        store.getDataRoot(),
+        original.workspaceId,
+        original.turnId
+      );
+      if (
+        original.backendId === 'nanohost' &&
+        original.agentSessionId === environmentPackage.scope.agentSessionId &&
+        task?.state === 'Stopping' &&
+        task.parent.kind === 'standalone' &&
+        task.stopObligations
+      ) {
+        await this.backend.cleanupSession(this.backend.planSession(environmentPackage), {
+          failedCloseout: false,
+          wholeSandbox: true,
+        });
+        // Whole Stop closes the original runtime binding. Retire its matching Workspace Session.
+        const session = store.getAgentSession(original.agentSessionId);
+        if (
+          session.environmentPackageSnapshotId === environmentPackage.snapshotId &&
+          isCurrentAgentSessionStatus(session.status)
+        )
+          await store.updateAgentSession(
+            session.id,
+            { status: 'closed', updatedAt: this.currentTime() },
+            (current) => {
+              if (current.environmentPackageSnapshotId !== environmentPackage.snapshotId)
+                throw nanoHostCloseoutHeld();
+            }
+          );
+        await getControlStoreWorkerClient().journal(
+          { dataRoot: this.coreDb!.dataRoot },
+          {
+            kind: 'task-retirement',
+            workspaceId: task.workspaceId,
+            dbGeneration: task.dbGeneration,
+            threadId: task.threadId,
+            taskId: task.taskId,
+            stopOriginalKey: task.stopObligations.originalKey,
+          }
+        );
+      }
     };
     let attempt = requireSchedulerExecutionAttempt(this.coreDb, attemptId);
     if (attempt.deadline === null && attempt.operationId !== null && this.readNanoHostEnvironment) {

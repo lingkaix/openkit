@@ -179,6 +179,15 @@ export async function withStockNanoHostStopPeer<T>(
     if (predecessor) {
       sessionAuthority.fencePredecessor(predecessor.identityId, predecessor.connectionGeneration);
     }
+    const sequence = readAdmittedTestNanoHost(coreDb, (sqlite) =>
+      sqlite
+        .prepare(`SELECT MAX(json_extract(intent_json, '$.hostSequence')) FROM lifecycle_original_commits
+          WHERE object_name='Host' AND edge_id='H2'
+            AND json_extract(intent_json, '$.targetId')=?
+            AND json_extract(intent_json, '$.physicalEpoch')=?`)
+        .pluck()
+        .get(next.targetId, next.physicalEpoch)
+    ) as number | null;
     await dispatch.readiness!(
       connection,
       Buffer.from(
@@ -189,7 +198,7 @@ export async function withStockNanoHostStopPeer<T>(
           predecessorFenced: true,
           ready: true,
           deleteRepeat: true,
-          hostSequence: next.connectionGeneration,
+          hostSequence: Math.max(next.connectionGeneration, (sequence ?? 0) + 1),
           liveSandboxes: [],
           liveMounts: [],
         })

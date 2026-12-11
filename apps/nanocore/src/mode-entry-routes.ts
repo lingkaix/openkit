@@ -167,6 +167,7 @@ import {
   verifyAcceptedTurnLineage,
 } from './runtime/product-turn-start.js';
 import { readScheduledAdmissionText } from './runtime/scheduler-dispatch-input.js';
+import { waitForTerminalWorkerTask } from './runtime/task-turn-wait.js';
 import type { TurnCommandRuntimeContext } from './runtime/types.js';
 import {
   createWorkerCheckpointEvidenceDiagnostics,
@@ -4401,28 +4402,20 @@ export function createConversationService({
               });
               return { workerSessionId: turn.agentSessionId ?? null };
             },
-            awaitWorker: ({ turnId }) => {
+            awaitWorker: async ({ turnId }) => {
+              const outcome = await waitForTerminalWorkerTask(store, workspaceId, turnId);
               const turn = store.getTurn(workspaceId, receivingThreadId, turnId);
-              const stopReason = taskModeTerminalStopReason(store, turnId);
-              if (!stopReason) {
-                throw new Error('Selected Worker Turn has no unique terminal outcome.');
-              }
               const workspaceDb = repositoryWorkspaceDb(workspaceId);
               try {
-                const evidence = taskModeEvidenceForTurn(
-                  store,
-                  workspaceDb,
-                  workspaceId,
-                  receivingThreadId,
-                  turn
-                );
                 return {
-                  stopReason,
-                  itemIds: evidence.itemIds,
-                  artifactIds: evidence.artifactIds,
-                  diagnosticsSummary:
-                    turn.error?.message ??
-                    (turn.status === 'completed' ? null : 'Worker turn ended without success.'),
+                  ...outcome,
+                  ...taskModeEvidenceForTurn(
+                    store,
+                    workspaceDb,
+                    workspaceId,
+                    receivingThreadId,
+                    turn
+                  ),
                 };
               } finally {
                 workspaceDb.sqlite.close();
@@ -5620,29 +5613,24 @@ export function createConversationService({
                   });
                   return { workerSessionId: worker.agentSessionId ?? null };
                 },
-                awaitWorker: ({ turnId: workerTurnId }) => {
+                awaitWorker: async ({ turnId: workerTurnId }) => {
+                  const outcome = await waitForTerminalWorkerTask(
+                    store,
+                    targetWorkspaceId,
+                    workerTurnId
+                  );
                   const worker = store.getTurnById(workerTurnId);
-                  const stopReason = taskModeTerminalStopReason(store, workerTurnId);
-                  if (!stopReason)
-                    throw new TurnStartValidationError(
-                      'recovery_required',
-                      'The Assistant Task has no unique terminal outcome.',
-                      409
-                    );
                   const taskDb = repositoryWorkspaceDb(targetWorkspaceId);
                   try {
-                    const evidence = taskModeEvidenceForTurn(
-                      store,
-                      taskDb,
-                      targetWorkspaceId,
-                      receivingThreadId,
-                      worker
-                    );
                     return {
-                      stopReason,
-                      itemIds: evidence.itemIds,
-                      artifactIds: evidence.artifactIds,
-                      diagnosticsSummary: worker.error?.message ?? null,
+                      ...outcome,
+                      ...taskModeEvidenceForTurn(
+                        store,
+                        taskDb,
+                        targetWorkspaceId,
+                        receivingThreadId,
+                        worker
+                      ),
                     };
                   } finally {
                     taskDb.sqlite.close();
@@ -6339,26 +6327,14 @@ export function createTaskStartOperation({
               });
               return { workerSessionId: turn.agentSessionId ?? null };
             },
-            awaitWorker: ({ turnId }) => {
+            awaitWorker: async ({ turnId }) => {
+              const outcome = await waitForTerminalWorkerTask(store, workspaceId, turnId);
               const turn = store.getTurn(workspaceId, threadId, turnId);
-              const stopReason = taskModeTerminalStopReason(store, turnId);
-              if (!stopReason) {
-                throw new Error('Task worker Turn has no unique terminal outcome.');
-              }
               const workspaceDb = repositoryWorkspaceDb(workspaceId);
               try {
-                const evidence = taskModeEvidenceForTurn(
-                  store,
-                  workspaceDb,
-                  workspaceId,
-                  threadId,
-                  turn
-                );
                 return {
-                  stopReason,
-                  itemIds: evidence.itemIds,
-                  artifactIds: evidence.artifactIds,
-                  diagnosticsSummary: taskWorkerFailureSummary(turn),
+                  ...outcome,
+                  ...taskModeEvidenceForTurn(store, workspaceDb, workspaceId, threadId, turn),
                 };
               } finally {
                 workspaceDb.sqlite.close();

@@ -708,6 +708,11 @@
           "id": "P42",
           "path": "apps/nanocore/src/storage/sandbox-participant-native.ts",
           "exports": ["sealTaskParticipantIngress"]
+        },
+        {
+          "id": "P43",
+          "path": "apps/nanocore/src/runtime/task-turn-wait.ts",
+          "exports": ["waitForTerminalWorkerTask"]
         }
       ]
     },

@@ -20,6 +20,7 @@ import {
 } from '../storage/control-store-worker-client.js';
 import { type CoreDb, openWorkspaceReadDb, type WorkspaceDb } from '../storage/db.js';
 import { readPublishedTurnIdentities } from '../storage/workspace-file-records.js';
+import { readWorkspaceTaskForTurn } from '../storage/workspace-task-native.js';
 import {
   listSchedulerExecutionAttemptsForTurn,
   requireSchedulerExecutionAttempt,
@@ -361,9 +362,17 @@ export async function runWorkerTurnLoop(
         })
       )
       .catch((error: unknown) => {
-        // A cleanup error cannot erase an already published successful outcome. Finish
-        // only its checkpoint projection below; the original error still fences closeout.
-        if (!admissionObserved || input.store.getTurnById(turn.turnId).status !== 'completed')
+        if (!admissionObserved) throw error;
+        // Finish the checkpoint only when the original Task already committed success.
+        const task = readWorkspaceTaskForTurn(
+          input.workspaceDb.dataRoot,
+          input.workspaceId,
+          turn.turnId
+        );
+        if (
+          task?.state !== 'Completed' ||
+          task.terminalReceiptKey !== `task-terminal:${task.taskId}`
+        )
           throw error;
         closeoutFailed = true;
         closeoutFailure = error;

@@ -1,9 +1,41 @@
-import { isSettledForWaitersTurnStatus } from '@openkit/protocol';
+import { setTimeout as delay } from 'node:timers/promises';
+import { isSettledForWaitersTurnStatus, type StopReason } from '@openkit/protocol';
 import type { FsStore } from '../lib/store.js';
+import { readWorkspaceTaskForTurn } from '../storage/workspace-task-native.js';
 
 type TurnReadModel = ReturnType<FsStore['getTurnById']>;
 
 const WORKER_TURN_AWAIT_TIMEOUT_MS = 30 * 60 * 1000;
+
+/** Waits for the original Task owner after admission. Turn events cannot settle this wait. */
+export async function waitForTerminalWorkerTask(
+  store: Pick<FsStore, 'getDataRoot'>,
+  workspaceId: string,
+  turnId: string,
+  readTaskForTurn = readWorkspaceTaskForTurn.bind(null, store.getDataRoot())
+): Promise<{ stopReason: StopReason; diagnosticsSummary: string | null }> {
+  const deadline = performance.now() + WORKER_TURN_AWAIT_TIMEOUT_MS;
+  for (;;) {
+    const task = readTaskForTurn(workspaceId, turnId);
+    if (!task) throw new Error('Admitted worker Turn has no original Task binding.');
+    if (task.terminalReceiptKey === `task-terminal:${task.taskId}`) {
+      if (task.state === 'Completed') return { stopReason: 'completed', diagnosticsSummary: null };
+      if (task.state === 'Cancelled')
+        return { stopReason: 'aborted', diagnosticsSummary: task.terminalReason };
+      if (task.state === 'Failed')
+        return {
+          stopReason: 'error',
+          diagnosticsSummary: task.cleanup_unresolved
+            ? 'Task cleanup remains unresolved.'
+            : task.terminalReason,
+        };
+    }
+    const remaining = deadline - performance.now();
+    if (remaining <= 0) throw new Error('The original worker Task has not settled.');
+    // A Task can settle on a Native ACK or restart without publishing another Turn event.
+    await delay(Math.min(250, remaining), undefined, { ref: false });
+  }
+}
 
 /**
  * Waits until a worker turn reaches a settled-for-waiters stored state.

@@ -3452,8 +3452,6 @@ export function applyControlTerminal(
   );
   assertTerminalItemCoverage(db.sqlite, String(turn.id), preparation.entries, requireItemOrder);
   if (!terminalOwners) throw new ControlProductPreconditionError();
-  if (db.scope === 'workspace')
-    terminalOwners.task.recordTaskTerminalFact(db, controlTerminalTaskTurn(turn));
   for (const record of input.evidence) {
     if (
       input.owner.kind !== 'workspace' ||
@@ -3527,6 +3525,21 @@ export function applyControlTerminal(
   // Both original receipts and Audits share the outer terminal transaction, including refusal.
   const interruptResponse = applyTerminalReceipt(db, input, input.interruptCommand ?? null);
   const execution = applyTerminalExecution(db, input);
+  if (db.scope === 'workspace') {
+    const event = preparation.entries
+      .map(
+        (entry) =>
+          preparedPayloads.get(entry) as {
+            data?: { type?: string; stopReason?: import('@openkit/protocol').StopReason };
+          }
+      )
+      .find(({ data }) => data?.type === 'turn-completed');
+    terminalOwners.task.recordTaskTerminalFact(
+      db,
+      controlTerminalTaskTurn(turn),
+      execution ? event?.data?.stopReason : undefined
+    );
+  }
   if (
     db.scope === 'workspace' &&
     ['completed', 'failed', 'interrupted', 'cancelled'].includes(String(turn.status))

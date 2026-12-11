@@ -2,6 +2,7 @@ import { isDeepStrictEqual } from 'node:util';
 import {
   isSealedTurnTerminal,
   readRetainedV1,
+  type StopReason,
   type TurnSchema,
   workspaceIdForOwner,
   writeRetainedV1,
@@ -9,6 +10,12 @@ import {
 import type { z } from 'zod';
 import type { FsStore } from '../lib/store.js';
 import type { WorkspaceDb } from '../storage/db.js';
+import { stopWorkspaceAgent } from '../storage/workspace-agent-transitions.js';
+import {
+  beginWorkspaceTaskStop,
+  captureTaskWorkspaceObligations,
+  readAdmittedTaskForTurn,
+} from '../storage/workspace-task-native.js';
 import { advanceGoalRevision } from './goal-owner.js';
 import { StoredGoalV1Schema, StoredTaskTerminalFactV1Schema } from './goal-retained-v1.js';
 
@@ -76,10 +83,32 @@ export function readTaskThreadGoal(
 /** Joins a linked Task fact and Goal revision to the caller's existing native terminal transaction, or owns a standalone transaction for current non-product callers. */
 export function recordTaskTerminalFact(
   db: Pick<WorkspaceDb, 'sqlite'>,
-  turn: z.infer<typeof TurnSchema>
+  turn: z.infer<typeof TurnSchema>,
+  workerStop?: StopReason
 ): void {
   if (!isSealedTurnTerminal(turn.status)) return;
   const commit = () => {
+    if (workerStop && turn.completedAt) {
+      const task = readAdmittedTaskForTurn(db.sqlite, workspaceIdForOwner(turn.owner), turn.id);
+      if (task?.parent.kind === 'standalone' && task.state === 'Active') {
+        const stop = {
+          originalKey: turn.id,
+          reason: workerStop,
+          timestamp: turn.completedAt,
+        };
+        beginWorkspaceTaskStop(db.sqlite, task, {
+          ...stop,
+          target: workerStop === 'completed' ? 'Completed' : 'Failed',
+          workspaceObligations: captureTaskWorkspaceObligations(db.sqlite, task),
+        });
+        stopWorkspaceAgent(db.sqlite, undefined, {
+          ...stop,
+          workspaceId: task.workspaceId,
+          threadId: task.threadId,
+          scopeKey: task.agentScopeKey,
+        });
+      }
+    }
     const fact = prepareTaskTerminalFact(db, turn);
     if (!fact) return;
     db.sqlite

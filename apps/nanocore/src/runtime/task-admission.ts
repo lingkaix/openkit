@@ -26,6 +26,7 @@ import {
   runIdempotentCommand,
 } from './idempotent-command.js';
 import { TurnStartValidationError } from './orchestrator.js';
+import { waitForTerminalWorkerTask } from './task-turn-wait.js';
 import { getWorkerCheckpoint } from './worker-checkpoints.js';
 import { runWorkerTurnLoop } from './worker-turn-loop.js';
 
@@ -311,17 +312,15 @@ export function createCoordinatorTaskTool(options: {
                 });
                 return { workerSessionId: ended.agentSessionId ?? null };
               },
-              awaitWorker: () => {
+              awaitWorker: async () => {
+                const outcome = await waitForTerminalWorkerTask(
+                  options.store,
+                  goal.workspaceId,
+                  turnId
+                );
                 const ended = options.store.getTurnById(turnId);
                 return {
-                  stopReason:
-                    ended.status === 'completed'
-                      ? 'completed'
-                      : ended.status === 'cancelled'
-                        ? 'aborted'
-                        : ended.status === 'interrupted'
-                          ? 'aborted'
-                          : 'error',
+                  ...outcome,
                   itemIds: ended.items.map((item) => item.id),
                   artifactIds: ended.items.flatMap((item) =>
                     item.type === 'artifact-reference' ? [item.artifactId] : []

@@ -31,7 +31,11 @@ import type { TurnExecutor } from '../runtime/types.js';
 import { getWorkerCheckpoint } from '../runtime/worker-checkpoints.js';
 import { getWorkerControlAcceptedFinalStatus } from '../runtime/worker-control-records.js';
 import { WorkerGovernanceCapacityUnavailableError } from '../runtime/worker-governance-backend.js';
-import { listWorkerStorageBindings } from '../runtime/worker-storage-binding-records.js';
+import {
+  getWorkerStorageBindingForSandbox,
+  listWorkerStorageBindings,
+  type WorkerStorageBinding,
+} from '../runtime/worker-storage-binding-records.js';
 import type { createSchedulerAdmissionEntry } from '../scheduler-records.js';
 import { FileStorageAdmission } from '../storage/artifacts/file-admission.js';
 import { configuredFileStorageAdmission } from '../storage/configured-file-admission.js';
@@ -54,8 +58,11 @@ import { operationRequest } from './operation-request.js';
 import { TEST_WORKER_RELEASE_IDENTITY } from './release-identity.js';
 import {
   createStockNanoHostPeer,
+  postStockNanoHost,
   stockCreateReceipt,
+  stockReleasedWriterInspection,
   withStockIdleDeleteReception,
+  withStockNanoHostStopPeer,
 } from './stock-nanohost-peer.js';
 import {
   createTestCoreDb,
@@ -245,6 +252,7 @@ export async function createNativeTaskAdmissionFixture(
   let peerFailure: unknown;
   // The outside peer retains accepted facts across sequential stopped Core controllers.
   const { bindings, transcripts, effects, peerFaults } = outside;
+  const detachedWriters = new Map<string, WorkerStorageBinding>();
   const journalRefs = new Map<string, ExecutionJournalRef>();
   const writeIntent = store.writeWorkspaceExecutionJournalIntent.bind(store);
   const journalObservation = vi
@@ -287,6 +295,41 @@ export async function createNativeTaskAdmissionFixture(
       }
       if (request.kind === 'storage.inspect' && options.inspectStorage)
         return options.inspectStorage(request);
+      if (request.kind === 'storage.inspect' && request.retirementInspection) {
+        const inspection = request.retirementInspection;
+        const binding = detachedWriters.get(inspection.incarnationId);
+        if (!binding) throw new Error('The Host has no detached writer for this inspection.');
+        return withStockNanoHostStopPeer(
+          coreDb,
+          inspection.target,
+          async (dispatch, connection) => {
+            const controller = new AbortController();
+            const result = dispatch.effect({ ...request, signal: controller.signal });
+            void result.catch(() => undefined);
+            const path = '/api/nanohost/transport/effects/storage.inspect';
+            try {
+              await vi.waitFor(async () => {
+                const poll = await postStockNanoHost(connection, path, {});
+                expect(poll.status, poll.body).toBe(200);
+                expect(JSON.parse(poll.body)).toMatchObject({
+                  requestId: request.requestId,
+                  ...request.input,
+                });
+              });
+              const reply = await postStockNanoHost(
+                connection,
+                `${path}/result`,
+                stockReleasedWriterInspection(request, binding)
+              );
+              expect(reply.status, reply.body).toBe(204);
+              return await result;
+            } finally {
+              controller.abort();
+              await result.catch(() => undefined);
+            }
+          }
+        );
+      }
       if (request.kind === 'image.acquire') return { digest: request.input.imageReference };
       if (request.kind === 'image.inspect')
         return {
@@ -408,6 +451,24 @@ export async function createNativeTaskAdmissionFixture(
         if (request.kind === 'sandbox.delete')
           for (const harness of bindings.values())
             for (const binding of harness.values()) binding.state = 'closed';
+        const incarnationId = request.input.incarnationId;
+        const writer =
+          request.kind === 'sandbox.delete' &&
+          request.idleDeleteReceiptRequired &&
+          typeof incarnationId === 'string'
+            ? readAdmittedTestNanoHost(coreDb, (sqlite) => {
+                const sandboxBindingRef = sqlite
+                  .prepare(
+                    'SELECT sandbox_binding_ref FROM sandbox_runtime_records WHERE sandbox_runtime_id=?'
+                  )
+                  .pluck()
+                  .get(incarnationId);
+                return typeof sandboxBindingRef === 'string'
+                  ? getWorkerStorageBindingForSandbox({ sqlite }, { sandboxBindingRef })
+                  : undefined;
+              })
+            : undefined;
+        if (writer && typeof incarnationId === 'string') detachedWriters.set(incarnationId, writer);
         outside.integrationBindingRef = undefined;
         return request.kind === 'sandbox.delete'
           ? {
@@ -417,6 +478,16 @@ export async function createNativeTaskAdmissionFixture(
               proofKind: 'exact',
               originPhysicalEpoch: runtimeTarget.physicalEpoch,
               observingPhysicalEpoch: runtimeTarget.physicalEpoch,
+              ...(writer
+                ? {
+                    writerObservation: {
+                      state: 'detached',
+                      storageRef: writer.storageRef,
+                      scopeDigest: writer.scopeDigest,
+                      attachmentGeneration: writer.attachmentGeneration,
+                    },
+                  }
+                : {}),
             }
           : { state: 'closed' };
       }

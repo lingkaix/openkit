@@ -3410,6 +3410,23 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       return;
     }
     const durableSandbox = this.findDurableSandboxBinding(identity);
+    if (closed && options?.wholeSandbox && !options.failedCloseout && !recovery && durableSandbox) {
+      const bindingRef = durableSandbox.sandboxBindingRef;
+      this.requireRc2SoleParticipantStop(identity.agentSessionId, bindingRef);
+      await drainNanoHostSandboxAdmission(this.harnessWriter(), {
+        sandboxBindingRef: bindingRef,
+        originPhysicalEpoch: durableSandbox.originPhysicalEpoch,
+      });
+      this.requireRc2SoleParticipantStop(identity.agentSessionId, bindingRef);
+      const stop = await this.deleteSandbox(
+        identity,
+        { attemptId, sandboxId: nanoHostSandboxId(durableSandbox.sandboxRuntimeId) },
+        this.shouldCloseOriginalBridge(identity, session),
+        durableSandbox.originPhysicalEpoch
+      );
+      if (stop?.kind !== 'idle-deleted') throw new NanoHostCleanupFencePendingError();
+      return;
+    }
     const durableBackend =
       session || durableSandbox ? null : this.findDurableBackendSession(identity);
     // A journaled Create preparation has its own receipt and cleanup claim owner.
@@ -4006,7 +4023,10 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
     const carriage = sending
       ? this.idleCleanupCarriage(identity, attemptId)
       : this.liveClaimedCleanup.get(identity.packageSnapshotId)?.carriage;
-    const workspaceCleanupReceipts: { attemptId: string; receipt: NanoHostWorkspaceCleanupProof }[] = [];
+    const workspaceCleanupReceipts: {
+      attemptId: string;
+      receipt: NanoHostWorkspaceCleanupProof;
+    }[] = [];
     await this.assertWorkspaceCaptureSettled(
       sandboxBindingRef,
       carriage?.captureReadOnly ? 'require-source-absent' : 'settle',
@@ -4220,7 +4240,11 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
         readWorkspaceTaskForTurn(this.coreDb.dataRoot, anchor.workspaceId, anchor.turnId) ||
         workspaceCleanupReceipts.some(({ attemptId }) => {
           const original = requireSchedulerExecutionAttempt(this.coreDb, attemptId);
-          return readWorkspaceTaskForTurn(this.coreDb.dataRoot, original.workspaceId, original.turnId);
+          return readWorkspaceTaskForTurn(
+            this.coreDb.dataRoot,
+            original.workspaceId,
+            original.turnId
+          );
         })
       ) {
         const stop = this.readNanoHost((owner) => {
@@ -4248,6 +4272,21 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
               kind: 'storage.inspect',
               requestId: storageInspectionRequestId,
               retirementInspection: inspection,
+              beforeDelivery: () => () => {
+                const current = this.readNanoHost((owner) =>
+                  getWorkerStorageBinding(owner, { storageRef: inspection.storageRef })
+                );
+                if (
+                  !current ||
+                  current.currentSandboxBindingRef !== sandboxBindingRef ||
+                  current.workspaceId !== inspection.workspaceId ||
+                  current.revision !== inspection.revision ||
+                  current.attachmentGeneration !== inspection.attachmentGeneration ||
+                  current.scopeDigest !== inspection.scopeDigest ||
+                  current.layoutDigest !== inspection.layoutDigest
+                )
+                  throw new NanoHostCleanupFencePendingError();
+              },
               input: {
                 storageRef: inspection.storageRef,
                 attachmentGeneration: inspection.attachmentGeneration,

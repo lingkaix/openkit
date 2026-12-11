@@ -1,5 +1,7 @@
 import { verifyLifecycleGate, verifyObjectFactGate } from '@openkit/protocol';
 import type Database from 'better-sqlite3';
+import { sql } from 'drizzle-orm';
+import { drizzle } from 'drizzle-orm/better-sqlite3';
 import { nanoHostSandboxId } from '../runtime/nanohost-effect-identity.js';
 import {
   getWorkerStorageBinding,
@@ -361,6 +363,11 @@ export function completeSandboxStopAtomicInTransaction(
              stop_request_id = COALESCE(?, stop_request_id), updated_at = ?
          WHERE sandbox_runtime_id = ? AND lifecycle_state = ?`
       ).run(input.stopRequestId ?? null, input.timestamp, row.sandboxRuntimeId, row.lifecycleState);
+
+      // A covered whole Stop ends every continuity binding in this exact incarnation.
+      drizzle(db).run(sql`DELETE FROM agent_session_runtime_bindings
+        WHERE harness_instance_id IN (SELECT harness_instance_id FROM harness_instance_records
+          WHERE sandbox_runtime_id = ${row.sandboxRuntimeId})`);
 
       for (const member of closingMembers) {
         if (member.state === 'claimed') {
