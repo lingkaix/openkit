@@ -27,8 +27,13 @@ import {
   getControlStoreWorkerClient,
   shutdownControlStoreWorkerClient,
 } from './control-store-worker-client.js';
-import { type CoreDb, openCoreDb } from './db.js';
-import { coreDbPath, workspaceDbPath } from './fs-layout.js';
+import {
+  type CoreDb,
+  openAdmittedWorkspaceReadDb,
+  openCoreDb,
+  readWorkspaceLifecycle,
+} from './db.js';
+import { coreDbPath } from './fs-layout.js';
 import { applyMigrations } from './migrate.js';
 import { nativeProductScope } from './workspace-file-records.js';
 
@@ -106,76 +111,97 @@ async function holdCoreWriter(root: string, holdMs = 250): Promise<Worker> {
   return worker;
 }
 
-it('provisions owner membership after a concurrent native-policy Core writer releases its lock', async () => {
-  const f = fixture();
-  const prepare = f.store.ensureQuickChatWorkspace.bind(f.store);
-  let released: Promise<unknown> | undefined;
-  vi.spyOn(f.store, 'ensureQuickChatWorkspace').mockImplementation(async (userId) => {
-    const workspace = await prepare(userId);
-    const blocker = await holdCoreWriter(f.root);
-    released = new Promise((resolve, reject) => {
-      blocker.once('message', resolve);
-      blocker.once('error', reject);
-    });
-    // Release uses the independent Worker timer even if Main blocks inside SQLite.
-    blocker.postMessage('release');
-    return workspace;
+type Fixture = ReturnType<typeof fixture>;
+type Stage = 'reserve' | 'bind' | 'register' | 'activate';
+
+/** Test-only interception immediately before the real, exact Core post. */
+function atPrivateStage(stage: Stage, before: (workspaceId?: string) => void | Promise<void>) {
+  const client = getControlStoreWorkerClient();
+  const post = client.privateWorkspace.bind(client);
+  return vi.spyOn(client, 'privateWorkspace').mockImplementation(async (database, input) => {
+    if (input.action === stage) {
+      const id =
+        'workspaceId' in input && typeof input.workspaceId === 'string'
+          ? input.workspaceId
+          : undefined;
+      await before(id);
+    }
+    return post(database, input);
   });
+}
 
-  // Core Storage: the actual native owner must wait; Main cannot write this file.
-  f.coreDb.sqlite.pragma('query_only = ON');
-  await expect(ensureUserQuickChatWorkspace(f)).resolves.toBeUndefined();
-  await expect(released).resolves.toBe('released');
-  const workspaceId = quickChatWorkspaceIdForUser(f.userId, f.root);
-  expect(resolveWorkspaceMembershipRelation(f.coreDb, workspaceId, f.userId)).toBe('owner');
-});
+function w1Receipt(f: Fixture, workspaceId: string) {
+  const row = f.coreDb.sqlite
+    .prepare(`SELECT response_json FROM idempotency_requests
+    WHERE command_name='workspace.initialize' AND request_id=?`)
+    .pluck()
+    .get(workspaceId.slice(3)) as string | undefined;
+  return row ? JSON.parse(row) : undefined;
+}
 
-it('returns a safe public storage refusal when Core contention outlasts its bounded wait', async () => {
-  const f = fixture();
+function read(f: Fixture, workspaceId: string) {
+  return readWorkspaceLifecycle(f.coreDb.sqlite, workspaceId);
+}
+
+function assertNotServing(f: Fixture, workspaceId: string) {
+  expect(() => {
+    const serving = openAdmittedWorkspaceReadDb(f.root, workspaceId);
+    serving.sqlite.close();
+  }).toThrow();
+}
+
+function createWorkspace(f: Fixture, name: string, requestId: string) {
   const app = createAppWithLocalIdentity({ coreDb: f.coreDb, store: f.store });
-  const create = f.store.createWorkspace.bind(f.store);
-  let reachedMembership = false;
-  let released: Promise<unknown> | undefined;
-  vi.spyOn(f.store, 'createWorkspace').mockImplementation(async (...args) => {
-    const workspace = await create(...args);
-    // Cold native opening is setup; finish its real ACK before the lock window.
-    // This isolates membership contention without assuming a measured startup duration.
-    const client = getControlStoreWorkerClient();
-    const scope = nativeProductScope(f.root, { kind: 'server' });
-    const database = `core:${scope.path}`;
-    await client.open({
-      database,
-      path: scope.path,
-      dataRoot: f.root,
-      create: false,
-      initialize: 'core',
-      productOwner: scope.owner,
-      contentMount: scope.contentMount,
-    });
-    const blocker = await holdCoreWriter(f.root, 6_000);
-    released = new Promise((resolve, reject) => {
-      blocker.once('message', resolve);
-      blocker.once('error', reject);
-    });
-    reachedMembership = true;
-    blocker.postMessage('release');
-    return workspace;
-  });
-  const requestId = randomUUID();
-  const response = await app.request(
+  return app.request(
     ...operationRequest(
       'workspace.create',
       {},
       {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ name: 'Contended owner Workspace', requestId }),
+        body: JSON.stringify({ name, requestId }),
       }
     )
   );
+}
+
+function releaseWriter(worker: Worker) {
+  const released = new Promise<unknown>((resolve, reject) => {
+    worker.once('message', resolve);
+    worker.once('error', reject);
+  });
+  worker.postMessage('release');
+  return released;
+}
+
+it('provisions owner membership after a concurrent native-policy Core writer releases its lock', async () => {
+  const f = fixture();
+  let released: Promise<unknown> | undefined;
+  atPrivateStage('reserve', async () => {
+    released = releaseWriter(await holdCoreWriter(f.root));
+  });
+  f.coreDb.sqlite.pragma('query_only = ON');
+  await expect(ensureUserQuickChatWorkspace(f)).resolves.toBeUndefined();
+  expect(released).toBeDefined();
+  await expect(released).resolves.toBe('released');
+  const workspaceId = quickChatWorkspaceIdForUser(f.userId, f.root);
+  expect(read(f, workspaceId)).toMatchObject({ state: 'active', generation: 1 });
+  expect(resolveWorkspaceMembershipRelation(f.coreDb, workspaceId, f.userId)).toBe('owner');
+});
+
+it('returns a safe public storage refusal when Core contention outlasts its bounded wait', async () => {
+  const f = fixture();
+  let released: Promise<unknown> | undefined;
+  atPrivateStage('register', async (workspaceId) => {
+    expect(workspaceId).toBeDefined();
+    expect(existsSync(join(f.root, 'workspaces', workspaceId!))).toBe(false);
+    // The Core opening is ready; only the authorized five-second post wait is exhausted.
+    released = releaseWriter(await holdCoreWriter(f.root, 6_000));
+  });
+  const requestId = randomUUID();
+  const response = await createWorkspace(f, 'Contended owner Workspace', requestId);
   const text = await response.text();
-  expect(reachedMembership).toBe(true);
-  // Durable Execution: native BUSY/LOCKED shares the transport-neutral operation error owner.
+  expect(released).toBeDefined();
   expect(response.status, text).toBe(503);
   const failure = JSON.parse(text) as { code: string; message: string };
   expect(failure.code).toBe('operation_storage_unavailable');
@@ -183,120 +209,78 @@ it('returns a safe public storage refusal when Core contention outlasts its boun
   expect(text).not.toMatch(/SQLITE|INSERT|DELETE|SELECT|workspace_members|workspace_registry/i);
   expect(text).not.toMatch(/not.committed|rolled.back|permission|forbidden/i);
   expect(text).not.toContain(f.root);
+  expect(f.store.getCommandRequest('workspace.create', requestId, { userId: f.userId })).toBeNull();
   await expect(released).resolves.toBe('released');
-  // The real Workspace was prepared before membership; this refusal promises no cross-store rollback.
-  // A six-second lock exceeds the authorized five-second wait; retain the standard 30-second case bound.
 }, 30_000);
 
-it.each(['disabled user', 'removed membership', 'changed binding'] as const)(
-  'refuses a %s introduced during real personal Workspace preparation without partial membership',
+it.each(['disabled user', 'changed binding'] as const)(
+  'refuses a %s after personal reservation but before W1',
   async (fault) => {
     const f = fixture();
-    if (fault === 'removed membership') await ensureUserQuickChatWorkspace(f);
     const workspaceId = quickChatWorkspaceIdForUser(f.userId, f.root);
-    const client = getControlStoreWorkerClient();
-    const scope = nativeProductScope(f.root, { kind: 'server' });
-    const database = `core:${scope.path}`;
-    await client.open({
-      database,
-      path: scope.path,
-      dataRoot: f.root,
-      create: false,
-      initialize: 'core',
-      productOwner: scope.owner,
-      contentMount: scope.contentMount,
-    });
-    const prepare = f.store.ensureQuickChatWorkspace.bind(f.store);
-    let resume: (() => void) | undefined;
-    let ready!: () => void;
-    const prepared = new Promise<void>((resolve) => {
-      ready = resolve;
-    });
-    vi.spyOn(f.store, 'ensureQuickChatWorkspace').mockImplementation(async (userId) => {
-      const workspace = await prepare(userId);
-      resume = await client.pauseForDataRootBackup(database);
-      ready();
-      return workspace;
-    });
-    f.coreDb.sqlite.pragma('query_only = ON');
-    let settled = false;
-    const provisioning = ensureUserQuickChatWorkspace(f);
-    const observed = provisioning.then(
-      () => {
-        settled = true;
-        return { reason: undefined };
-      },
-      (reason: unknown) => {
-        settled = true;
-        return { reason };
-      }
-    );
-    // This is a real Core posting wait, after real Workspace publication, before deciding reads.
-    await Promise.race([
-      prepared,
-      observed.then(({ reason }) => {
-        throw reason ?? new Error('Provisioning completed before preparation.');
-      }),
-    ]);
+    const successorId = testEntityId('ws', 'changed-personal-owner-binding');
     const faultDb = openCoreDb(f.root);
     handles.push(faultDb);
-    let registry: ReturnType<typeof getWorkspaceRegistryFact>;
     let member: ReturnType<typeof getWorkspaceMember>;
-    let injected = false;
-    try {
-      await nextTurn();
-      expect(settled).toBe(false);
-      const userId = f.userId;
+    const hook = atPrivateStage('bind', (selected) => {
+      expect(selected).toBe(workspaceId);
+      expect(read(f, workspaceId)).toMatchObject({ state: 'restoring', generation: null });
+      member = getWorkspaceMember(f.coreDb, workspaceId, f.userId);
+      expect(member).toMatchObject({ isOwner: true, status: 'active' });
+      expect(w1Receipt(f, workspaceId)).toBeUndefined();
       if (fault === 'disabled user') {
-        faultDb.sqlite.transaction(() => disableCanonicalUser(faultDb, userId))();
-      } else if (fault === 'removed membership') {
-        // Deliberate retained corruption after owner setup: ordinary removal forbids the owner.
-        faultDb.sqlite.exec('DROP TRIGGER workspace_owner_member_update_guard');
-        faultDb.sqlite
-          .prepare(
-            "UPDATE workspace_members SET status = 'removed', removed_at = ?, revision = revision + 1 WHERE workspace_id = ? AND user_id = ?"
-          )
-          .run(new Date().toISOString(), workspaceId, userId);
+        faultDb.sqlite.transaction(() => disableCanonicalUser(faultDb, f.userId))();
       } else {
-        // Deliberate current-binding change after selection; it grants no successor membership.
         faultDb.sqlite
           .prepare('UPDATE users SET personal_workspace_id = ? WHERE id = ?')
-          .run(testEntityId('ws', 'changed-personal-owner-binding'), userId);
+          .run(successorId, f.userId);
       }
-      registry = getWorkspaceRegistryFact(f.coreDb, workspaceId);
-      member = getWorkspaceMember(f.coreDb, workspaceId, f.userId);
-      injected = true;
-    } finally {
-      resume?.();
-    }
-
-    // Identity denies disabled authority and implicit tombstone revival; current binding wins.
-    if (fault === 'removed membership') {
-      await expect(provisioning).rejects.toBeInstanceOf(WorkspaceOwnerMembershipRemovedError);
-    } else {
-      await expect(provisioning).rejects.toBeInstanceOf(Error);
-    }
-    await observed;
-    expect(injected).toBe(true);
-    expect(existsSync(workspaceDbPath(f.root, workspaceId))).toBe(true);
-    expect(f.store.getWorkspace(workspaceId).id).toBe(workspaceId);
-    expect(getWorkspaceRegistryFact(f.coreDb, workspaceId)).toEqual(registry!);
+    });
+    f.coreDb.sqlite.pragma('query_only = ON');
+    await expect(ensureUserQuickChatWorkspace(f)).rejects.toBeInstanceOf(Error);
+    expect(hook.mock.calls.map(([, input]) => input.action)).toEqual(['reserve', 'bind']);
+    // This cut observes refusal, not the separate abandoned-candidate W3 recovery pass.
+    expect(read(f, workspaceId)).toMatchObject({ state: 'restoring', generation: null });
     expect(getWorkspaceMember(f.coreDb, workspaceId, f.userId)).toEqual(member!);
-    if (fault !== 'removed membership') {
-      expect(getWorkspaceRegistryFact(f.coreDb, workspaceId)).toBeNull();
-      expect(getWorkspaceMember(f.coreDb, workspaceId, f.userId)).toBeNull();
-      if (fault === 'changed binding') {
-        const successorId = quickChatWorkspaceIdForUser(f.userId, f.root);
-        expect(getWorkspaceRegistryFact(f.coreDb, successorId)).toBeNull();
-        expect(getWorkspaceMember(f.coreDb, successorId, f.userId)).toBeNull();
-      }
-    } else {
-      expect(resolveWorkspaceMembershipRelation(f.coreDb, workspaceId, f.userId)).toBeNull();
+    expect(w1Receipt(f, workspaceId)).toBeUndefined();
+    assertNotServing(f, workspaceId);
+    if (fault === 'changed binding') {
+      expect(quickChatWorkspaceIdForUser(f.userId, f.root)).toBe(successorId);
+      expect(getWorkspaceRegistryFact(f.coreDb, successorId)).toBeNull();
+      expect(getWorkspaceMember(f.coreDb, successorId, f.userId)).toBeNull();
     }
   }
 );
 
-it('rechecks the canonical User after a real reservation wait before filesystem publication', async () => {
+it('does not revive a removed personal owner on re-ensure of a previously published Workspace', async () => {
+  const f = fixture();
+  await ensureUserQuickChatWorkspace(f);
+  const workspaceId = quickChatWorkspaceIdForUser(f.userId, f.root);
+  const before = read(f, workspaceId);
+  expect(before).toMatchObject({ state: 'active', generation: 1 });
+  const originalW1 = w1Receipt(f, workspaceId);
+  expect(originalW1).toMatchObject({ workspaceId, generation: 1 });
+  const faultDb = openCoreDb(f.root);
+  handles.push(faultDb);
+  faultDb.sqlite.exec('DROP TRIGGER workspace_owner_member_update_guard');
+  faultDb.sqlite
+    .prepare(
+      "UPDATE workspace_members SET status='removed', removed_at=?, revision=revision+1 WHERE workspace_id=? AND user_id=?"
+    )
+    .run(new Date().toISOString(), workspaceId, f.userId);
+  const removed = getWorkspaceMember(f.coreDb, workspaceId, f.userId);
+  const post = vi.spyOn(getControlStoreWorkerClient(), 'privateWorkspace');
+  await expect(ensureUserQuickChatWorkspace(f)).rejects.toBeInstanceOf(
+    WorkspaceOwnerMembershipRemovedError
+  );
+  expect(post.mock.calls.map(([, input]) => input.action)).toEqual(['reserve']);
+  expect(resolveWorkspaceMembershipRelation(f.coreDb, workspaceId, f.userId)).toBeNull();
+  expect(getWorkspaceMember(f.coreDb, workspaceId, f.userId)).toEqual(removed);
+  expect(read(f, workspaceId)).toEqual(before);
+  expect(w1Receipt(f, workspaceId)).toEqual(originalW1);
+});
+
+it('rechecks the canonical User during a real reservation posting wait, before any file preparation', async () => {
   const f = fixture();
   const client = getControlStoreWorkerClient();
   const scope = nativeProductScope(f.root, { kind: 'server' });
@@ -339,79 +323,100 @@ it('rechecks the canonical User after a real reservation wait before filesystem 
   expect(publication).not.toHaveBeenCalled();
   expect(quickChatWorkspaceIdForUser(f.userId, f.root)).toBe(workspaceId);
   expect(getWorkspaceRegistryFact(f.coreDb, workspaceId)).toBeNull();
-  expect(existsSync(workspaceDbPath(f.root, workspaceId))).toBe(false);
+  expect(getWorkspaceMember(f.coreDb, workspaceId, f.userId)).toBeNull();
+  expect(existsSync(join(f.root, 'workspaces', workspaceId))).toBe(false);
 });
 
-it('awaits initial owner FULL before the separate User receipt and rolls back a late member failure', async () => {
-  const f = fixture();
-  const app = createAppWithLocalIdentity({ coreDb: f.coreDb, store: f.store });
-  const requestId = randomUUID();
-  const create = f.store.createWorkspace.bind(f.store);
-  let workspaceId!: string;
-  let gate: Int32Array | undefined;
-  vi.spyOn(f.store, 'createWorkspace').mockImplementation(async (...args) => {
-    const workspace = await create(...args);
-    workspaceId = workspace.id;
-    gate = armCommit(2);
-    return workspace;
-  });
-  f.coreDb.sqlite.pragma('query_only = ON');
-  let completed = false;
-  const response = app
-    .request(
-      ...operationRequest(
-        'workspace.create',
-        {},
-        {
-          body: JSON.stringify({ name: 'Exact owner registration', requestId }),
-        }
-      )
-    )
-    .finally(() => {
+it.each(['register', 'activate'] as const)(
+  'awaits the original %s FULL acknowledgement before the separate User success receipt',
+  async (stage) => {
+    const f = fixture();
+    const requestId = randomUUID();
+    let workspaceId!: string;
+    let gate: Int32Array | undefined;
+    const post = atPrivateStage(stage, (selected) => {
+      expect(selected).toBeDefined();
+      workspaceId = selected!;
+      gate = armCommit(2);
+    });
+    f.coreDb.sqlite.pragma('query_only = ON');
+    let completed = false;
+    const response = createWorkspace(f, 'Exact owner registration', requestId).finally(() => {
       completed = true;
     });
-  try {
-    await vi.waitFor(() => expect(gate && Atomics.load(gate, 0)).toBe(1), { timeout: 5000 });
-    await nextTurn();
-    expect(completed).toBe(false);
-    expect(Atomics.load(gate!, 5)).toBe(2);
-    expect(resolveWorkspaceMembershipRelation(f.coreDb, workspaceId, f.userId)).toBe('owner');
+    void response.catch(() => undefined);
+    try {
+      await vi.waitFor(() => expect(gate && Atomics.load(gate, 0)).toBe(1), { timeout: 5000 });
+      await nextTurn();
+      expect(completed).toBe(false);
+      expect(Atomics.load(gate!, 5)).toBe(2);
+      expect(getWorkspaceMember(f.coreDb, workspaceId, f.userId)).toMatchObject({
+        isOwner: true,
+        status: 'active',
+      });
+      expect(
+        f.store.getCommandRequest('workspace.create', requestId, { userId: f.userId })
+      ).toBeNull();
+      if (stage === 'register') {
+        expect(read(f, workspaceId)).toMatchObject({ state: 'restoring', generation: null });
+        expect(w1Receipt(f, workspaceId)).toBeUndefined();
+        expect(existsSync(join(f.root, 'workspaces', workspaceId))).toBe(false);
+        assertNotServing(f, workspaceId);
+      } else {
+        expect(read(f, workspaceId)).toMatchObject({ state: 'active', generation: 1 });
+        expect(w1Receipt(f, workspaceId)).toMatchObject({ workspaceId, generation: 1 });
+      }
+    } finally {
+      releaseCommit();
+    }
+    expect((await response).status).toBe(201);
+    expect(post.mock.calls.map(([, input]) => input.action)).toEqual(['register', 'activate']);
+    expect(read(f, workspaceId)).toMatchObject({ state: 'active', generation: 1 });
     expect(
       f.store.getCommandRequest('workspace.create', requestId, { userId: f.userId })
-    ).toBeNull();
-  } finally {
-    releaseCommit();
+    ).toMatchObject({ response: { kind: 'workspace', id: workspaceId } });
+    expect(f.store.getWorkspace(workspaceId).id).toBe(workspaceId);
+    const registry = read(f, workspaceId);
+    const member = getWorkspaceMember(f.coreDb, workspaceId, f.userId);
+    const receipt = w1Receipt(f, workspaceId);
+    await recordWorkspaceOwnerMembership({
+      coreDb: f.coreDb,
+      workspaceId,
+      ownerUserId: f.userId,
+      now: new Date('2099-01-01T00:00:00Z'),
+    });
+    expect(read(f, workspaceId)).toEqual(registry);
+    expect(getWorkspaceMember(f.coreDb, workspaceId, f.userId)).toEqual(member);
+    expect(w1Receipt(f, workspaceId)).toEqual(receipt);
   }
-  expect((await response).status).toBe(201);
-  expect(
-    f.store.getCommandRequest('workspace.create', requestId, { userId: f.userId })
-  ).toMatchObject({ response: { kind: 'workspace', id: workspaceId } });
-  vi.mocked(f.store.createWorkspace).mockRestore();
-  const workspace = f.store.getWorkspace(workspaceId);
-  const input = { coreDb: f.coreDb, workspaceId, ownerUserId: f.userId };
-  const registry = getWorkspaceRegistryFact(f.coreDb, workspace.id);
-  const member = getWorkspaceMember(f.coreDb, workspace.id, f.userId);
-  await recordWorkspaceOwnerMembership({ ...input, now: new Date('2099-01-01T00:00:00Z') });
-  expect(getWorkspaceRegistryFact(f.coreDb, workspace.id)).toEqual(registry);
-  expect(getWorkspaceMember(f.coreDb, workspace.id, f.userId)).toEqual(member);
-  const failed = await f.store.createWorkspace('Interrupted owner registration');
+);
+
+it('rolls back a late member INSERT failure before any Workspace preparation or W1', async () => {
+  const f = fixture();
+  const requestId = randomUUID();
   const faultDb = openCoreDb(f.root);
   handles.push(faultDb);
-  // Deliberate failure after the first INSERT proves the original two-row rollback obligation.
-  faultDb.sqlite.exec(`CREATE TRIGGER refuse_fixture_initial_member BEFORE INSERT ON workspace_members
-    WHEN NEW.workspace_id = '${failed.id}' BEGIN SELECT RAISE(ABORT, 'injected late member failure'); END`);
-  await expect(
-    Promise.resolve().then(() =>
-      recordWorkspaceOwnerMembership({
-        ...input,
-        workspaceId: failed.id,
-      })
-    )
-  ).rejects.toBeInstanceOf(Error);
-  expect(getWorkspaceRegistryFact(f.coreDb, failed.id)).toBeNull();
-  expect(getWorkspaceMember(f.coreDb, failed.id, f.userId)).toBeNull();
-  expect(f.store.getWorkspace(failed.id).id).toBe(failed.id);
+  let workspaceId!: string;
+  const post = atPrivateStage('register', (id) => {
+    expect(id).toBeDefined();
+    workspaceId = id!;
+    faultDb.sqlite.exec(`CREATE TRIGGER refuse_fixture_initial_member BEFORE INSERT ON workspace_members
+      WHEN NEW.workspace_id='${workspaceId}' BEGIN SELECT RAISE(ABORT, 'injected late member failure'); END`);
+  });
+  const response = await createWorkspace(f, 'Interrupted owner registration', requestId);
+  expect(response.ok).toBe(false);
+  expect(post.mock.calls.map(([, input]) => input.action)).toEqual(['register']);
+  expect(getWorkspaceRegistryFact(f.coreDb, workspaceId)).toBeNull();
+  expect(getWorkspaceMember(f.coreDb, workspaceId, f.userId)).toBeNull();
+  expect(existsSync(join(f.root, 'workspaces', workspaceId))).toBe(false);
+  expect(w1Receipt(f, workspaceId)).toBeUndefined();
+  expect(f.store.getCommandRequest('workspace.create', requestId, { userId: f.userId })).toBeNull();
+  post.mockRestore();
   faultDb.sqlite.exec('DROP TRIGGER refuse_fixture_initial_member');
-  await recordWorkspaceOwnerMembership({ ...input, workspaceId: failed.id });
-  expect(resolveWorkspaceMembershipRelation(f.coreDb, failed.id, f.userId)).toBe('owner');
+  expect((await createWorkspace(f, 'Interrupted owner registration', requestId)).status).toBe(201);
+  const receipt = f.store.getCommandRequest('workspace.create', requestId, { userId: f.userId });
+  expect(receipt?.response).toMatchObject({ kind: 'workspace', id: expect.any(String) });
+  const committed = receipt!.response!.id;
+  expect(resolveWorkspaceMembershipRelation(f.coreDb, committed, f.userId)).toBe('owner');
+  expect(read(f, committed)).toMatchObject({ state: 'active', generation: 1 });
 });
