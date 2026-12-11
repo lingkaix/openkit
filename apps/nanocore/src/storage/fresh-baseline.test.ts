@@ -53,6 +53,7 @@ const k8Tables = {
     'agent_session_runtime_binding_image_digests',
     'agent_session_runtime_bindings',
     'harness_instance_records',
+    'lifecycle_original_commits', // P03: original intent, committed state, and receipt readback.
     'nanohost_integration_identities',
     'nanohost_physical_epochs',
     'nanohost_runtime_targets',
@@ -168,6 +169,10 @@ function expectK8AttemptSchema(sqlite: Database.Database): void {
   ]);
 }
 
+// NanoHost baseline reviewed against the frozen P03/P2/L0 original-commit contract.
+const signedNanoHostBaselineHash =
+  'f0ada844662d33e32111b17191f3d2fd3edf887ca6db729d430449aa2600b5b7';
+
 describe('K8 exact Core and NanoHost schema', () => {
   it.each(['core', 'extensions/nanohost'] as const)('applies the signed %s journal', (scope) => {
     const sqlite = new Database(':memory:');
@@ -184,8 +189,10 @@ describe('K8 exact Core and NanoHost schema', () => {
       const baseline = readFileSync(
         new URL(`../../drizzle/${scope}/0000_baseline.sql`, import.meta.url)
       );
+      const shippedHash = createHash('sha256').update(baseline).digest('hex');
+      if (scope === 'extensions/nanohost') expect(shippedHash).toBe(signedNanoHostBaselineHash);
       expect(sqlite.prepare('SELECT created_at,hash FROM __drizzle_migrations').all()).toEqual([
-        { created_at: 1794664200000, hash: createHash('sha256').update(baseline).digest('hex') },
+        { created_at: 1794664200000, hash: shippedHash },
       ]);
       expect(sqlite.pragma('foreign_key_check')).toEqual([]);
       expect(sqlite.pragma('integrity_check', { simple: true })).toBe('ok');
