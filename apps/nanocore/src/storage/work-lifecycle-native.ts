@@ -6,6 +6,7 @@ import {
 import type Database from 'better-sqlite3';
 import {
   commitInSingleFileTransaction,
+  readDurableOriginalCommitByKey,
   recordDurableOriginalCommitInTransaction,
 } from './lifecycle-commit-p03.js';
 
@@ -124,9 +125,29 @@ export function admitTurnWithThreadBindingInTransaction(
     readonly timestamp: string;
   }
 ): { readonly threadRevision: number; readonly turnRevision: number } {
+  const originalKey = `turn-admit:${input.turnId}:${input.expectedTurnRevision}`;
   return commitInSingleFileTransaction(
     sqlite,
     (db) => {
+      const original = readDurableOriginalCommitByKey(db, originalKey);
+      if (original) {
+        const intent = parseRecordObject(original.intentJson);
+        if (
+          original.edgeId !== 'T1' ||
+          intent.threadId !== input.threadId ||
+          intent.expectedThreadRevision !== input.expectedThreadRevision ||
+          intent.harnessKind !== input.harnessKind ||
+          intent.sessionRef !== input.sessionRef ||
+          intent.participantClaimRef !== (input.participantClaimRef ?? null) ||
+          typeof intent.threadRevision !== 'number' ||
+          typeof intent.turnRevision !== 'number'
+        )
+          throw new Error('Turn T1 admission disagrees with the retained original.');
+        return {
+          kind: 'idempotent',
+          value: { threadRevision: intent.threadRevision, turnRevision: intent.turnRevision },
+        };
+      }
       const thread = db
         .prepare(`SELECT id, revision, record_json AS recordJson FROM control_threads WHERE id = ?`)
         .get(input.threadId) as
@@ -157,17 +178,6 @@ export function admitTurnWithThreadBindingInTransaction(
       }
       const threadRecord = parseRecordObject(thread.recordJson);
       const binding = (threadRecord.threadBinding ?? null) as ThreadBindingFact | null;
-      if (
-        turn.status === 'running' &&
-        binding?.currentRun === input.turnId &&
-        (input.participantClaimRef === undefined ||
-          binding.participantClaimRef === input.participantClaimRef)
-      ) {
-        return {
-          kind: 'idempotent',
-          value: { threadRevision: thread.revision, turnRevision: turn.revision },
-        };
-      }
       if (turn.status !== 'pending') {
         throw new Error(`Turn T1 requires Queued (pending) state; observed ${turn.status}.`);
       }
@@ -214,7 +224,7 @@ export function admitTurnWithThreadBindingInTransaction(
         ownerModule: 'History',
         object: 'Turn',
         edgeId: 'T1',
-        originalKey: turn.id,
+        originalKey,
         currentState: 'Queued',
         nextState: 'Running',
         versionEvidence: {
@@ -294,7 +304,7 @@ export function admitTurnWithThreadBindingInTransaction(
       return { threadRevision: nextThreadRevision, turnRevision: nextTurnRevision };
     },
     ({ thread, turn }, result) => ({
-      originalKey: `turn-admit:${turn.id}`,
+      originalKey,
       ownerModule: 'History' as const,
       objectName: 'Turn',
       edgeId: 'T1',
@@ -305,6 +315,8 @@ export function admitTurnWithThreadBindingInTransaction(
         turnId: turn.id,
         harnessKind: input.harnessKind,
         sessionRef: input.sessionRef,
+        participantClaimRef: input.participantClaimRef ?? null,
+        expectedThreadRevision: input.expectedThreadRevision,
         threadRevision: result.threadRevision,
         turnRevision: result.turnRevision,
       },
@@ -428,11 +440,25 @@ export function transitionTurnLifecycleInTransaction(
       `Illegal Turn transition edge ${String(input.edgeId)} (T8 is removed in v3.1).`
     );
   }
+  const originalKey = `turn-edge:${input.turnId}:${edge.id}:${input.expectedTurnRevision}`;
   const toDb = toTurnDbStatus(edge.to, input.publicStatus);
   const terminal = isTerminalTurnState(edge.to);
   return commitInSingleFileTransaction(
     sqlite,
     (db) => {
+      const original = readDurableOriginalCommitByKey(db, originalKey);
+      if (original) {
+        const intent = parseRecordObject(original.intentJson);
+        if (
+          original.edgeId !== edge.id ||
+          intent.threadId !== input.threadId ||
+          intent.status !== toDb ||
+          intent.terminalReason !== (input.terminalReason || undefined) ||
+          typeof intent.turnRevision !== 'number'
+        )
+          throw new Error(`Turn ${edge.id} transition disagrees with the retained original.`);
+        return { kind: 'idempotent', value: { turnRevision: intent.turnRevision, status: toDb } };
+      }
       const turn = db
         .prepare(
           `SELECT id, thread_id AS threadId, status, revision, record_json AS recordJson
@@ -450,9 +476,6 @@ export function transitionTurnLifecycleInTransaction(
       if (!turn) throw new Error('Turn lifecycle transition requires an existing Turn row.');
       const turnRecord = parseRecordObject(turn.recordJson);
       const currentFrozen = readTurnFrozenState(turn.status, turnRecord);
-      if (currentFrozen === edge.to) {
-        return { kind: 'idempotent', value: { turnRevision: turn.revision, status: turn.status } };
-      }
       if (turn.revision !== input.expectedTurnRevision || currentFrozen !== edge.from) {
         throw new Error(
           `Turn ${input.edgeId} precondition mismatch: expected ${edge.from}@${input.expectedTurnRevision}, got ${currentFrozen}@${turn.revision}.`
@@ -485,7 +508,7 @@ export function transitionTurnLifecycleInTransaction(
         ownerModule: 'History',
         object: 'Turn',
         edgeId: edge.id,
-        originalKey: turn.id,
+        originalKey,
         currentState: edge.from,
         nextState: edge.to,
         versionEvidence: {
@@ -533,7 +556,7 @@ export function transitionTurnLifecycleInTransaction(
       return { turnRevision: nextRevision, status: toDb };
     },
     ({ turn }, result) => ({
-      originalKey: `turn-edge:${turn.id}:${edge.id}`,
+      originalKey,
       ownerModule: 'History' as const,
       objectName: 'Turn',
       edgeId: edge.id,
