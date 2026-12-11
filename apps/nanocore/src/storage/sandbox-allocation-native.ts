@@ -545,6 +545,44 @@ export function expireAllocatingSandboxesInTransaction(
   return expired.map((row) => row.sandboxRuntimeId);
 }
 
+/**
+ * Boot S7 PIN (r13): pins whole_retirement_pinned = 1 and transitions every busy surviving
+ * Sandbox (with Claimed/Closing participants or open harnesses) via S7 -> Stopping + J1
+ * before any new BIND/JOIN/J2 can run on this boot.
+ */
+export function pinBusySurvivingSandboxesAtBootInTransaction(
+  sqlite: Database.Database,
+  input: { readonly timestamp: string }
+): string[] {
+  const busyRows = sqlite
+    .prepare(
+      `SELECT DISTINCT s.sandbox_runtime_id AS sandboxRuntimeId
+       FROM sandbox_runtime_records s
+       WHERE s.lifecycle_state = 'open'
+         AND (
+           EXISTS (
+             SELECT 1 FROM sandbox_participants p
+             WHERE p.sandbox_incarnation = s.sandbox_runtime_id
+               AND p.state IN ('claimed', 'closing')
+           )
+           OR EXISTS (
+             SELECT 1 FROM harness_instance_records h
+             WHERE h.sandbox_runtime_id = s.sandbox_runtime_id
+               AND h.open_session_count > 0
+           )
+         )`
+    )
+    .all() as Array<{ readonly sandboxRuntimeId: string }>;
+  for (const row of busyRows) {
+    beginSandboxStopInTransaction(sqlite, {
+      sandboxRuntimeId: row.sandboxRuntimeId,
+      stopRequestId: `stop-boot-pin:${row.sandboxRuntimeId}`,
+      timestamp: input.timestamp,
+    });
+  }
+  return busyRows.map((row) => row.sandboxRuntimeId);
+}
+
 /** Reverts Stopping -> Ready via S11 ONLY when first_send_state is proved 'unsent' (r04). */
 export function revertUnusedStopToReadyInTransaction(
   sqlite: Database.Database,

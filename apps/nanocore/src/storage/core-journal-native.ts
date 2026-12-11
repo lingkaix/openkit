@@ -4694,7 +4694,9 @@ function requireUndeliveredRefusalSuccessor(
       WHERE current_attempt_id=? OR current_turn_id=? OR agent_session_id=?`)
       .get(attemptId, attempt.turnId, attempt.agentSessionId) ||
     native
-      .prepare('SELECT 1 FROM sandbox_runtime_records WHERE sandbox_binding_ref=?')
+      .prepare(
+        "SELECT 1 FROM sandbox_runtime_records WHERE sandbox_binding_ref=? AND lifecycle_state<>'allocating'"
+      )
       .get(attempt.bindingRef) ||
     workspace.sqlite
       .prepare(`SELECT 1 FROM workspace_materialization_records WHERE workspace_id=? AND package_snapshot_id=?
@@ -4865,11 +4867,19 @@ export function applyUndeliveredRefusalSuccessorInDb(
   }
   if (input.stage !== 'teardown' || !['cleanup-failed', 'cleanup-pending'].includes(session.state))
     throw new CoreJournalRefusal('Undelivered successor is missing its cleanup hold.');
-  releaseWorkerStorageAttachment(owner, {
-    storageRef: storage.storageRef,
-    expectedRevision: storage.revision,
-    attachmentGeneration: reservedGeneration,
-    cleanupProved: true,
+  // A11: atomically settle Sandbox(Allocating -> Stopped) and Volume(Attached -> Ready) using exact sandboxBindingRef.
+  completeSandboxStopAtomicInTransaction(owner.sqlite, {
+    sandboxBindingRef: session.sandboxBindingRef ?? storage.currentSandboxBindingRef ?? '',
+    originPhysicalEpoch: session.originPhysicalEpoch,
+    workspaceCleanupReadbackVerified: true,
+    proofKind: 'host_fence_or_watermark',
+    storageSettlement: {
+      storageRef: storage.storageRef,
+      expectedRevision: storage.revision,
+      attachmentGeneration: reservedGeneration,
+      outcome: 'available',
+    },
+    timestamp: new Date().toISOString(),
   });
   if (session.state === 'cleanup-failed') transition('cleanup-failed', 'cleanup-pending');
   transition('cleanup-pending', 'physical-cleaned');

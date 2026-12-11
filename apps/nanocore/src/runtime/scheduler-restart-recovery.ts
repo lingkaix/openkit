@@ -40,6 +40,8 @@ export interface RunSchedulerRestartRecoveryInput {
   readonly executionBackend: ExecutionBackendPort;
   /** Returns true only when the admitted NanoHost owner confirms the evidence read. */
   readonly readNanoHostPreEffectEvidence?: (read: (sqlite: CoreDb['sqlite']) => boolean) => boolean;
+  /** Boot S7 PIN hook (r13): pins busy surviving Sandboxes before BIND/JOIN/J2 admission. */
+  readonly pinBusySurvivingSandboxes?: (timestamp: string) => Promise<void> | void;
   readonly isTurnExecutionActive?: (turnId: string) => boolean;
   readonly now?: () => string;
   readonly projectRecoveredTurn: (
@@ -58,6 +60,10 @@ export async function runSchedulerRestartRecovery(
   coreDb: CoreDb,
   input: RunSchedulerRestartRecoveryInput
 ): Promise<{ readonly held: RestartHeldAttempts; readonly failedAttemptIds: string[] }> {
+  // r13: pin busy surviving Sandboxes (S7 -> Stopping + J1) before any BIND/JOIN/J2 or turn recovery.
+  if (input.pinBusySurvivingSandboxes) {
+    await input.pinBusySurvivingSandboxes(input.now?.() ?? new Date().toISOString());
+  }
   const held: RestartHeldAttempts = new Map();
   const failedAttemptIds: string[] = [];
   for (const attempt of listOpenSchedulerExecutionAttempts(coreDb)) {

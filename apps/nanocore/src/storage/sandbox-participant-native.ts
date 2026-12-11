@@ -761,3 +761,187 @@ export function closeSandboxParticipantInTransaction(
     })
   );
 }
+
+/**
+ * Atomic idle Sandbox adoption on admission.bind (r14):
+ * 1. Checks Volume/storage revision & attachment validity FIRST (refuses T2 revision_conflict before witness).
+ * 2. Requires pre-boot original-census witness before first JOIN/BIND.
+ * 3. Re-reads Host Online & physical_epoch === origin_physical_epoch at publication.
+ * 4. Persists single adoption_boot_id + adoption_membership_revision on sandbox_runtime_records.
+ */
+export function adoptIdleSandboxInTransaction(
+  sqlite: Database.Database,
+  input: {
+    readonly sandboxRuntimeId: string;
+    readonly storageRef?: string;
+    readonly expectedStorageRevision?: number;
+    readonly expectedAttachmentGeneration?: number;
+    readonly bootId: string;
+    readonly preBootOriginalCensusWitnessVerified: boolean;
+    readonly timestamp: string;
+  }
+): { readonly adoptionBootId: string; readonly adoptionMembershipRevision: number } {
+  const sandboxLocator = nanoHostSandboxId(input.sandboxRuntimeId);
+  return commitInSingleFileTransaction(
+    sqlite,
+    (db) => {
+      const sandbox = db
+        .prepare(
+          `SELECT sandbox_runtime_id AS sandboxRuntimeId, runtime_target_id AS runtimeTargetId,
+                  origin_physical_epoch AS originPhysicalEpoch, sandbox_binding_ref AS sandboxBindingRef,
+                  lifecycle_state AS lifecycleState, drain_state AS drainState,
+                  membership_revision AS membershipRevision,
+                  whole_retirement_pinned AS wholeRetirementPinned,
+                  adoption_boot_id AS adoptionBootId,
+                  adoption_membership_revision AS adoptionMembershipRevision
+           FROM sandbox_runtime_records WHERE sandbox_runtime_id = ?`
+        )
+        .get(input.sandboxRuntimeId) as
+        | {
+            readonly sandboxRuntimeId: string;
+            readonly runtimeTargetId: string;
+            readonly originPhysicalEpoch: string;
+            readonly sandboxBindingRef: string;
+            readonly lifecycleState: string;
+            readonly drainState: string;
+            readonly membershipRevision: number;
+            readonly wholeRetirementPinned: number;
+            readonly adoptionBootId: string | null;
+            readonly adoptionMembershipRevision: number | null;
+          }
+        | undefined;
+      if (
+        !sandbox ||
+        sandbox.lifecycleState !== 'open' ||
+        sandbox.drainState !== 'accepting' ||
+        sandbox.wholeRetirementPinned !== 0
+      ) {
+        throw new Error('Idle Sandbox adoption requires an unpinned open Ready Sandbox.');
+      }
+      // Step 1: check Volume/storage validity BEFORE taking witness (T2 revision_conflict on refusal).
+      if (input.storageRef !== undefined) {
+        const vol = db
+          .prepare(
+            `SELECT state, revision, attachment_generation AS attachmentGeneration,
+                    current_sandbox_binding_ref AS currentSandboxBindingRef, writer_hold AS writerHold
+             FROM worker_storage_bindings WHERE storage_ref = ?`
+          )
+          .get(input.storageRef) as
+          | {
+              readonly state: string;
+              readonly revision: number;
+              readonly attachmentGeneration: number;
+              readonly currentSandboxBindingRef: string | null;
+              readonly writerHold: number;
+            }
+          | undefined;
+        if (
+          !vol ||
+          vol.state !== 'attached' ||
+          vol.writerHold !== 0 ||
+          vol.currentSandboxBindingRef !== sandbox.sandboxBindingRef ||
+          (input.expectedStorageRevision !== undefined &&
+            vol.revision !== input.expectedStorageRevision) ||
+          (input.expectedAttachmentGeneration !== undefined &&
+            vol.attachmentGeneration !== input.expectedAttachmentGeneration)
+        ) {
+          throw new Error('revision_conflict: attached Volume failed pre-witness adoption check.');
+        }
+      }
+      // Step 2: require pre-boot original-census witness before first JOIN/BIND.
+      if (!input.preBootOriginalCensusWitnessVerified) {
+        throw new Error('Idle Sandbox adoption requires verified pre-boot original-census witness.');
+      }
+      // Step 3: re-read Host Epoch at publication inside the deciding transaction.
+      const target = db
+        .prepare(
+          `SELECT ready, predecessor_fenced AS predecessorFenced, physical_epoch AS physicalEpoch
+           FROM nanohost_runtime_targets WHERE target_id = ?`
+        )
+        .get(sandbox.runtimeTargetId) as
+        | {
+            readonly ready: 0 | 1;
+            readonly predecessorFenced: 0 | 1;
+            readonly physicalEpoch: string | null;
+          }
+        | undefined;
+      if (
+        !target ||
+        target.ready !== 1 ||
+        target.predecessorFenced !== 1 ||
+        target.physicalEpoch !== sandbox.originPhysicalEpoch
+      ) {
+        throw new Error('Idle Sandbox adoption requires an Online Host on origin_physical_epoch.');
+      }
+      const activeMembers = db
+        .prepare(
+          `SELECT COUNT(*) AS count FROM sandbox_participants
+           WHERE sandbox_id = ? AND sandbox_incarnation = ? AND state IN ('claimed', 'closing')`
+        )
+        .get(sandboxLocator, input.sandboxRuntimeId) as { readonly count: number };
+      if (activeMembers.count !== 0) {
+        throw new Error('Busy Sandbox cannot be adopted as idle (must be pinned S7 at boot).');
+      }
+      if (
+        sandbox.adoptionBootId === input.bootId &&
+        sandbox.adoptionMembershipRevision === sandbox.membershipRevision
+      ) {
+        return {
+          kind: 'idempotent',
+          value: {
+            adoptionBootId: sandbox.adoptionBootId,
+            adoptionMembershipRevision: sandbox.adoptionMembershipRevision,
+          },
+        };
+      }
+      return { kind: 'proceed', evidence: { sandbox } };
+    },
+    ({ sandbox }) => {
+      verifyObjectFactGate({
+        ownerModule: 'Execution',
+        object: 'Sandbox',
+        originalKey: sandbox.sandboxRuntimeId,
+        versionEvidence: {
+          kind: 'revision',
+          expected: sandbox.membershipRevision,
+          actual: sandbox.membershipRevision,
+        },
+        liveAuthority: true,
+      });
+    },
+    (db, { sandbox }) => {
+      const updated = db
+        .prepare(
+          `UPDATE sandbox_runtime_records
+           SET adoption_boot_id = ?, adoption_membership_revision = ?, updated_at = ?
+           WHERE sandbox_runtime_id = ? AND membership_revision = ? AND whole_retirement_pinned = 0`
+        )
+        .run(
+          input.bootId,
+          sandbox.membershipRevision,
+          input.timestamp,
+          sandbox.sandboxRuntimeId,
+          sandbox.membershipRevision
+        );
+      if (updated.changes !== 1) {
+        throw new Error('Idle Sandbox adoption conflicted concurrently.');
+      }
+      return {
+        adoptionBootId: input.bootId,
+        adoptionMembershipRevision: sandbox.membershipRevision,
+      };
+    },
+    ({ sandbox }, result) => ({
+      originalKey: `sandbox-adopt:${sandbox.sandboxRuntimeId}:${input.bootId}`,
+      ownerModule: 'Execution' as const,
+      objectName: 'Sandbox',
+      committedState: 'Ready',
+      intent: {
+        sandboxRuntimeId: sandbox.sandboxRuntimeId,
+        bootId: result.adoptionBootId,
+        adoptionMembershipRevision: result.adoptionMembershipRevision,
+      },
+      committedAt: input.timestamp,
+    })
+  );
+}
