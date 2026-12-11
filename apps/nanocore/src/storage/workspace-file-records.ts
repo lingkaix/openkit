@@ -3784,6 +3784,7 @@ export function preserveDescriptiveRecord(raw: unknown, previous: unknown, next:
   if (['kind', 'type', 'id'].some((key) => old[key] !== undefined && old[key] !== replacement[key]))
     return next;
   const retained = { ...raw } as Record<string, unknown>;
+  delete retained.versionAdvance;
   for (const key of Object.keys(old)) delete retained[key];
   for (const [key, value] of Object.entries(replacement))
     Object.defineProperty(retained, key, {

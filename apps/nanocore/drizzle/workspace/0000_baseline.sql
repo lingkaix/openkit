@@ -1056,6 +1056,7 @@ CREATE TRIGGER `artifact_version_head_commit` BEFORE INSERT ON `control_product_
 WHEN NEW.`kind` = 'item'
   AND json_extract(NEW.`content_json`, '$.reference.representation') = 'inline'
   AND json_extract(json_extract(NEW.`content_json`, '$.reference.body'), '$.type') = 'artifact-reference'
+  AND json_extract(json_extract(NEW.`content_json`, '$.reference.body'), '$.versionAdvance') = 1
 BEGIN
   INSERT INTO `artifact_version_heads` (`artifact_id`, `accepted_version_id`, `content_id`, `reference_id`)
   SELECT json_extract(json_extract(NEW.`content_json`, '$.reference.body'), '$.artifactId'),

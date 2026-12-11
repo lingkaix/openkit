@@ -3971,7 +3971,8 @@ export class FsStore {
     scope: NativeProductScope,
     items: readonly Item[],
     planned = false,
-    ownBody?: (path: string) => void
+    ownBody?: (path: string) => void,
+    versionAdvance = false
   ): Promise<ControlProductEntry[]> {
     const counts = new Map<string, number>();
     const entries: ControlProductEntry[] = [];
@@ -3997,12 +3998,20 @@ export class FsStore {
         expectedRevision: 0,
         // A planned packet's descriptors are computed in memory; nothing is staged for a proof.
         ...(planned
-          ? plannedRetainedProductJson(scope.contentMount, scope.owner, writeRetainedV1(item))
+          ? plannedRetainedProductJson(
+              scope.contentMount,
+              scope.owner,
+              versionAdvance
+                ? { ...writeRetainedV1(item), versionAdvance: true }
+                : writeRetainedV1(item)
+            )
           : await prepareRetainedProductJson(
               scope.contentMount,
               scope.owner,
               join(dirname(dirname(scope.contentMount.root)), 'runtime', 'staging'),
-              writeRetainedV1(item),
+              versionAdvance
+                ? { ...writeRetainedV1(item), versionAdvance: true }
+                : writeRetainedV1(item),
               undefined,
               ownBody
             )),
@@ -9326,7 +9335,7 @@ export class FsStore {
           ...(payload?.path ? { payloadPath: payload.path } : {}),
         });
         const scope = this.nativeScope(turn.owner);
-        const entries = await this.prepareNativeItems(scope, [item]);
+        const entries = await this.prepareNativeItems(scope, [item], false, undefined, true);
         try {
           await this.commitNativeTerminalTurn(scope, turn, this.liveCaptureCoverage, [], entries);
         } catch (error) {
