@@ -1,6 +1,6 @@
 // openkit-test-platform: posix
 
-import { createHash, randomUUID } from 'node:crypto';
+import { createHash, generateKeyPairSync, randomUUID } from 'node:crypto';
 import {
   chmodSync,
   copyFileSync,
@@ -898,6 +898,100 @@ it('rr-workspace-move-restore ruling 5: offline W8 refuses a held root and a mis
   } finally {
     core.sqlite.close();
   }
+});
+
+it('retires an Archived MOVE only after signed target W1, then replays W8', async () => {
+  const { f, input, targetRoot } = await freshMove();
+  await archiveRestorePredecessor(f);
+  const bundleRoot = join(f.root, 'offline-move');
+  const { privateKey, publicKey } = generateKeyPairSync('ed25519');
+  const secretPath = join(f.root, 'target-private.pem');
+  const keyPath = join(f.root, 'target-public.pem');
+  const receiptPath = join(f.root, 'target-receipt.json');
+  writeFileSync(secretPath, privateKey.export({ format: 'pem', type: 'pkcs8' }), { mode: 0o600 });
+  writeFileSync(keyPath, publicKey.export({ format: 'pem', type: 'spki' }));
+  const backupId = allocateEntityId('wsbak');
+  const capture = await runCli(
+    [
+      'capture',
+      '--source-data-root',
+      f.dataRoot,
+      '--workspace-id',
+      workspaceId,
+      '--expected-source-deployment-id',
+      f.manifest.sourceDeploymentId,
+      '--bundle-root',
+      bundleRoot,
+      '--backup-id',
+      backupId,
+      '--purpose',
+      'move',
+    ],
+    () => {},
+    f
+  );
+  expect(capture.disposition).toBe('prepared');
+  const finish = [
+    'finish',
+    '--data-root',
+    f.dataRoot,
+    '--workspace-id',
+    workspaceId,
+    '--backup-id',
+    backupId,
+  ];
+  expect(
+    (
+      await runCli(
+        [
+          ...finish,
+          '--target-deployment-id',
+          readDataRootLayoutMarker(targetRoot).deploymentId,
+          '--target-request-id',
+          input.requestId,
+          '--target-public-key',
+          keyPath,
+        ],
+        () => {},
+        f
+      )
+    ).disposition
+  ).toBe('sealed');
+  const target = await runCli(
+    [
+      'move-in',
+      '--data-root',
+      targetRoot,
+      '--bundle-root',
+      bundleRoot,
+      '--request-id',
+      input.requestId,
+      '--target-owner-id',
+      input.targetOwnerId,
+      '--receipt-signing-key',
+      secretPath,
+    ],
+    () => {},
+    f
+  );
+  expect(target.disposition).toBe('imported');
+  const receipt = target.targetW1Receipt!;
+  const retire = () => runCli([...finish, '--target-w1-receipt', receiptPath], () => {}, f);
+  writeFileSync(receiptPath, JSON.stringify({ ...receipt, requestId: randomUUID() }));
+  await expect(retire()).rejects.toMatchObject({ code: 'safety-unproved' });
+  writeFileSync(receiptPath, JSON.stringify(receipt));
+  const result = await retire();
+  expect(result.disposition).toBe('moved-out');
+  const source = openCoreDb(f.dataRoot);
+  try {
+    expect(readWorkspaceLifecycle(source.sqlite, workspaceId)).toMatchObject({
+      state: 'deleted',
+      revision: result.currentRevision,
+    });
+  } finally {
+    source.sqlite.close();
+  }
+  expect(await retire()).toEqual(result);
 });
 
 describe('D0-2 same-deployment restore', () => {

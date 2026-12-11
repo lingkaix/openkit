@@ -2035,7 +2035,6 @@
     "apps/nanocore/src/storage/workspace-backup.ts\tfs:writeSync\ta71f70d5bf48f43734fc3856b8f14effc97b99f7cbce44af266de0131b66b0ce": 1,
     "apps/nanocore/src/storage/workspace-backup.ts\thandle:openExistingCoreDbWithIntegrityCheck\t9e2326d4cbc45a063701efb682980c61eb05abca4f6af2d6bd400eba9f98c691": 1,
     "apps/nanocore/src/storage/workspace-backup.ts\thandle:openServerOwnerReadConnection\t615465405a551ca28afc5b8296ce6604fca6969e7d1f0eee3da67b563f87422f": 1,
-    "apps/nanocore/src/storage/workspace-backup.ts\thandle:openWorkspaceReadDb\t502ddd6d13272d2ad185ed8a9bf17473c71e73c3441657a8805ff494b71544c3": 1,
     "apps/nanocore/src/storage/workspace-backup.ts\thandle:openWorkspaceReadDb\tf37e62fffb4ddd57a00f3c962f644ff266a3e9260cb0191a97a6557c721922cd": 1,
     "apps/nanocore/src/storage/workspace-backup.ts\thandle:openWorkspaceReadDb\tf871df8e8252978e14239fd4e9b488ff16947fc79a4f2ad7f3ce9f9f50caf62f": 2,
     "apps/nanocore/src/storage/workspace-backup.ts\thandle:withStoppedServerOwnerReadConnection\tdbeb828d4bdfc2d8d7d035feac03918241b5a789f642c27ac6741fddf059c816": 1,

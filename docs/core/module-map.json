@@ -635,6 +635,7 @@
         "apps/nanocore/src/storage/workspace-import-authority.ts",
         "apps/nanocore/src/storage/workspace-lifecycle.ts",
         "apps/nanocore/src/storage/workspace-move-mapping.ts",
+        "apps/nanocore/src/storage/workspace-move-receipt.ts",
         "apps/nanocore/src/storage/workspace-move.ts",
         "apps/nanocore/src/storage/workspace-owner-records.ts",
         "apps/nanocore/src/storage/workspace-port-binding.ts",

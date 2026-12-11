@@ -29,6 +29,23 @@ const ownedRecovery = {
   selection: WorkspaceSnapshotSelectionSchema,
 };
 
+/** Operator-pinned Ed25519 SPKI key and original MOVE target request, not a deployment PKI. */
+export const WorkspaceMoveTargetSchema = z.strictObject({
+  deploymentId: DeploymentIdSchema,
+  requestId: RequestIdSchema,
+  publicKey: z.string().regex(/^[A-Za-z0-9+/]{59}=$/),
+});
+
+/** Detached proof signed only after the target reads its original committed W1 receipt. */
+export const WorkspaceMoveW1ReceiptSchema = z.strictObject({
+  deploymentId: DeploymentIdSchema,
+  requestId: RequestIdSchema,
+  workspaceId: WorkspaceIdSchema,
+  manifestDigest: digest,
+  generation: z.literal(1),
+  signature: z.string().regex(/^[A-Za-z0-9+/]{86}==$/),
+});
+
 /** Path-free report projection; original operational bundle verification stays with its owner. */
 export const WorkspaceSnapshotReportSchema = z.strictObject({
   command: z.enum([
@@ -58,6 +75,8 @@ export const WorkspaceSnapshotReportSchema = z.strictObject({
   workspaceId: WorkspaceIdSchema,
   currentRevision: count.optional(),
   selection: WorkspaceSnapshotSelectionSchema.optional(),
+  moveTarget: WorkspaceMoveTargetSchema.optional(),
+  targetW1Receipt: WorkspaceMoveW1ReceiptSchema.optional(),
   capture: z
     .strictObject({
       ...localBackup,
@@ -221,7 +240,11 @@ export const WORKSPACE_SNAPSHOT_OPERATION_DEFINITIONS = {
     mutating: true,
     description:
       'Explicitly finish the selected owned recovery under current proofs and authority.',
-    inputSchema: z.strictObject(ownedRecovery),
+    inputSchema: z.strictObject({
+      ...ownedRecovery,
+      moveTarget: WorkspaceMoveTargetSchema.optional(),
+      targetW1Receipt: WorkspaceMoveW1ReceiptSchema.optional(),
+    }),
     outputSchema: WorkspaceSnapshotReportSchema,
   },
   'workspace.recovery-abandon': {

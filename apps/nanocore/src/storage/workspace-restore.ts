@@ -11,8 +11,10 @@ import {
   createPrivateMetadataDirectory,
   ensureCanonicalDirectory,
   publishCanonicalPath,
+  publishDurableFile,
   readCanonicalPathIdentity,
   removeAuthoredFileSync,
+  removePrivateTree,
   syncCanonicalDirectory,
   syncCanonicalTreeAsync,
 } from '@openkit/storage';
@@ -59,12 +61,21 @@ import {
   readWorkspaceCaptureRecoveryAtCore,
 } from './workspace-move.js';
 import { validateWorkspaceMoveMapping } from './workspace-move-mapping.js';
+import {
+  isMoveTargetKey,
+  type MoveTarget,
+  type MoveW1Receipt,
+  signMoveW1Receipt,
+  verifyMoveW1Receipt,
+} from './workspace-move-receipt.js';
 import type { WorkspaceRecoveryCliArgs } from './workspace-recovery-cli.js';
 import {
   WORKSPACE_RECOVERY_ERROR_CODES,
   WorkspaceRecoveryError,
 } from './workspace-recovery-error.js';
 import {
+  finishRecoveryExecution,
+  listRecoveryExecutions,
   readRecoveryExecution,
   recoveryReport,
   refuseRecovery,
@@ -91,6 +102,41 @@ function parseRestoreReceipt(receipt: string): WorkspaceSnapshotReport {
   const rollback = moveRollbackReceipt.safeParse(result);
   if (rollback.success) refuseRecovery(rollback.data.refusal);
   return WorkspaceSnapshotReportSchema.parse(result);
+}
+
+/** Signs only the target's original committed MOVE W1 receipt. */
+export async function readSignedMoveW1Receipt(
+  dataRoot: string,
+  workspaceId: string,
+  requestId: string,
+  signingKey: Buffer
+): Promise<MoveW1Receipt> {
+  return withRecoveryRoot(dataRoot, async (coreDb) => {
+    const retained = readWorkspaceLifecycleReceipt(
+      { coreDb, workspaceId },
+      'workspace.backup-restore',
+      requestId
+    );
+    if (!retained) refuseRecovery('recovery-required');
+    const original = parseRestoreReceipt(retained);
+    if (
+      original.command !== 'move-in' ||
+      original.disposition !== 'imported' ||
+      !original.capture ||
+      original.workspaceId !== workspaceId
+    )
+      refuseRecovery('request-conflict');
+    return signMoveW1Receipt(
+      {
+        deploymentId: readDataRootLayoutMarker(dataRoot).deploymentId,
+        requestId,
+        workspaceId,
+        manifestDigest: original.capture.manifestDigest,
+        generation: 1,
+      },
+      signingKey
+    );
+  });
 }
 
 function workspaceGenerationPath(workspaceRoot: string, workspaceId: string, generation: number) {
@@ -713,27 +759,72 @@ export async function moveInWorkspaceBackup(input: {
   });
 }
 
+type FinishWorkspacePolicy = Omit<
+  ReturnType<typeof workspaceSnapshotOperationPolicy>,
+  'store' | 'actor'
+> & {
+  readonly store?: FsStore;
+  readonly actor?: Actor;
+  readonly offlineMove?: NonNullable<
+    NonNullable<Parameters<typeof deleteArchived>[0]['deletion']>['offlineMove']
+  >;
+};
+
+async function verifyRetainedMoveCut(
+  owned: FinishWorkspacePolicy,
+  retained: NonNullable<ReturnType<typeof readRecoveryExecution>>,
+  allowPreparedMove: boolean
+) {
+  const stagingParent = owned.verification.stagingParent;
+  ensureCanonicalDirectory(stagingParent);
+  const stage = join(stagingParent, `.verify-move-${randomUUID()}`);
+  await createPrivateMetadataDirectory(stage);
+  try {
+    const result = await stageWorkspaceBackup({
+      ...owned.verification,
+      bundleRoot: retained.candidate_ref,
+      candidateRoot: join(stage, 'candidate'),
+      expectedWorkspaceId: retained.workspace_id,
+      expectedSourceDeploymentId: readDataRootLayoutMarker(owned.dataRoot).deploymentId,
+      purpose: 'move',
+      ...(allowPreparedMove ? { allowPreparedMove: true } : {}),
+    });
+    if (
+      result.report.manifestDigest !== retained.proof.capture.manifestDigest ||
+      result.manifest.backupId !== retained.backup_id
+    )
+      refuseRecovery('request-conflict');
+    return result.report;
+  } finally {
+    await removePrivateTree(stage);
+  }
+}
+
 /** Completes a pending MOVE source retirement (W8) or Restoring target read-back (W1). */
 export async function finishWorkspaceRecoveryAtCore(
-  owned: ReturnType<typeof workspaceSnapshotOperationPolicy>,
+  owned: FinishWorkspacePolicy,
   input: {
     readonly workspaceId: string;
     readonly selection:
       | { readonly kind: 'capture'; readonly backupId: string }
       | { readonly kind: 'admission'; readonly requestId: string };
+    readonly moveTarget?: MoveTarget | undefined;
+    readonly targetW1Receipt?: MoveW1Receipt | undefined;
   }
 ): Promise<WorkspaceSnapshotReport> {
-  const { coreDb, actor } = owned;
+  const { coreDb, actor, offlineMove } = owned;
   const owner = {
     coreDb,
     workspaceId: input.workspaceId,
-    store: owned.store,
+    ...(owned.store ? { store: owned.store } : {}),
     deletion: {
       admission: owned.verification.admission,
       release: owned.verification.expectedRelease,
+      ...(offlineMove ? { offlineMove } : {}),
     },
   };
   if (input.selection.kind === 'admission') {
+    if (input.moveTarget || input.targetW1Receipt) refuseRecovery('invalid-arguments');
     const { requestId } = input.selection;
     return runWorkspaceLifecycleExclusive(owner, async (freeze) => {
       owned.currentAuthority();
@@ -765,37 +856,117 @@ export async function finishWorkspaceRecoveryAtCore(
     });
   }
 
-  // MOVE source finish: verify sealed MOVE capture and retire Archived source via W8.
-  const verified = await inspectWorkspaceSnapshot(
-    { workspaceId: input.workspaceId, backupId: input.selection.backupId },
-    owned
-  );
-  if (verified.manifest.purpose !== 'move')
-    throw workspaceLifecycleConflict('Capture is not a MOVE bundle.');
+  if (!offlineMove) refuseRecovery('safety-unproved');
+  const { backupId } = input.selection;
   return runWorkspaceLifecycleExclusive(owner, async (freeze) => {
+    const assertCurrent = () => {
+      owned.currentAuthority();
+      if (readWorkspaceLifecycle(coreDb.sqlite, input.workspaceId)?.state !== 'archived')
+        throw workspaceLifecycleConflict('MOVE sealing and retirement require the Archived fence.');
+    };
+    owned.currentAuthority();
     const fact = readWorkspaceLifecycle(coreDb.sqlite, input.workspaceId);
-    if (!fact) throw workspaceLifecycleConflict('Workspace lifecycle is unavailable.');
-    if (fact.state === 'deleted') {
+    const retained = readRecoveryExecution(coreDb, backupId);
+    if (!fact || !retained) refuseRecovery('recovery-required');
+    if (
+      retained.purpose !== 'move' ||
+      retained.workspace_id !== input.workspaceId ||
+      retained.state === 'abandoned'
+    )
+      refuseRecovery('request-conflict');
+    const pinned = retained.proof.result.moveTarget;
+    if (
+      pinned &&
+      input.moveTarget &&
+      sha256CanonicalJson(pinned) !== sha256CanonicalJson(input.moveTarget)
+    )
+      refuseRecovery('request-conflict');
+    const receipt = input.targetW1Receipt;
+    if (receipt) {
+      if (
+        retained.state !== 'finished' ||
+        !pinned ||
+        !verifyMoveW1Receipt(
+          receipt,
+          pinned,
+          input.workspaceId,
+          retained.proof.capture.manifestDigest
+        )
+      )
+        refuseRecovery('safety-unproved');
+      const requestId = receipt.requestId;
+      const replay = readWorkspaceLifecycleReceipt(owner, 'workspace.lifecycle-delete', requestId);
+      if (replay) {
+        const move = JSON.parse(replay).move;
+        if (
+          fact.state !== 'deleted' ||
+          move?.backupId !== backupId ||
+          sha256CanonicalJson(move.receipt) !== sha256CanonicalJson(receipt)
+        )
+          refuseRecovery('request-conflict');
+        return WorkspaceSnapshotReportSchema.parse({
+          ...recoveryReport('finish', 'moved-out', retained.proof.capture),
+          selection: input.selection,
+          currentRevision: fact.revision,
+        });
+      }
+      assertCurrent();
+      await verifyRetainedMoveCut(owned, retained, false);
+      assertCurrent();
+      const retired = await deleteArchived(owner, freeze, fact, actor, requestId, {
+        backupId,
+        receipt,
+      });
       return WorkspaceSnapshotReportSchema.parse({
-        ...recoveryReport('finish', 'moved-out', verified.report),
-        workspaceId: input.workspaceId,
+        ...recoveryReport('finish', 'moved-out', retained.proof.capture),
         selection: input.selection,
-        currentRevision: fact.revision,
-        nextAction: 'none',
+        currentRevision: retired.deleted.revision,
       });
     }
-    if (fact.state !== 'archived')
-      throw workspaceLifecycleConflict(
-        'Archive the MOVE source Workspace before finishing source deletion (W8).'
-      );
-    const retired = await deleteArchived(owner, freeze, fact, actor, randomUUID());
-    return WorkspaceSnapshotReportSchema.parse({
-      ...recoveryReport('finish', 'moved-out', verified.report),
-      workspaceId: input.workspaceId,
+    assertCurrent();
+    if (retained.proof.result.currentRevision !== fact.revision) refuseRecovery('request-conflict');
+    const target = pinned ?? input.moveTarget;
+    if (
+      !target ||
+      !isMoveTargetKey(target) ||
+      target.deploymentId === retained.proof.manifest.sourceDeploymentId
+    )
+      refuseRecovery('invalid-arguments');
+    if (
+      listRecoveryExecutions(coreDb, input.workspaceId).some(
+        (item) =>
+          item.admission_id !== backupId &&
+          item.state === 'finished' &&
+          item.proof.result.moveTarget
+      )
+    )
+      refuseRecovery('request-conflict');
+    const verified = await verifyRetainedMoveCut(owned, retained, true);
+    const result = {
+      ...recoveryReport('finish', 'sealed', verified),
       selection: input.selection,
-      currentRevision: retired.deleted.revision,
-      nextAction: 'none',
-    });
+      moveTarget: target,
+      currentRevision: fact.revision,
+      nextAction: 'finish' as const,
+    };
+    assertCurrent();
+    if (retained.state !== 'finished')
+      finishRecoveryExecution(coreDb, backupId, 'finished', result);
+    else if (!pinned) refuseRecovery('request-conflict');
+    assertCurrent();
+    const seal = join(retained.candidate_ref, 'seal.json');
+    if (!(await entryExists(seal)))
+      await publishDurableFile({
+        destinationPath: seal,
+        bytes: JSON.stringify({
+          format: 'openkit-workspace-backup-seal',
+          version: 1,
+          backupId,
+          purpose: 'move',
+          manifestDigest: verified.manifestDigest,
+        }),
+      });
+    return WorkspaceSnapshotReportSchema.parse(result);
   });
 }
 

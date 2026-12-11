@@ -100,11 +100,11 @@ import {
 
 export type { ReadCheckpointNativeEvidence } from '../runtime/execution-attempts.js';
 
-/** Supplies the Scheduler evidence query from the locked original deployment. */
+/** Supplies Scheduler and Volume evidence from the locked original NanoHost owner. */
 export function withStoppedWorkspaceTaskEvidence<Value>(
   dataRoot: string,
   lock: DataRootLock,
-  read: (readNativeEvidence: ReadCheckpointNativeEvidence) => Value
+  read: (readNativeEvidence: ReturnType<typeof prepareNativeExecutionEvidence>) => Value
 ): Promise<Awaited<Value>> {
   return withStoppedServerOwnerReadConnection(dataRoot, 'nanohost', lock, (sqlite) =>
     read(prepareNativeExecutionEvidence(sqlite))

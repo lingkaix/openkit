@@ -46,7 +46,6 @@ import {
   TurnSchema,
   TurnStatusSchema,
 } from '@openkit/protocol';
-import type { StorageContent } from '@openkit/storage';
 import {
   assertCanonicalRegularFile,
   copyFileForCut,
@@ -67,7 +66,7 @@ import {
 } from '../auth/operation-authorizer.js';
 import { isThreadIdVisible } from '../auth/thread-visibility.js';
 import { acquireDataRootLock, type DataRootLock, DataRootLockError } from '../bootstrap/lock.js';
-import { isScopeAdmitted, refuseScope, scopeAdmissionFailures } from '../bootstrap/readiness.js';
+import { isScopeAdmitted, scopeAdmissionFailures } from '../bootstrap/readiness.js';
 import { listWorkspaceCapabilityCalls } from '../capability/usage-ledger.js';
 import { readDefaultKnowledgeBaseId, readKnowledgeMounts } from '../config/knowledge-base.js';
 import { BootConfigError } from '../config/mode.js';
@@ -1529,7 +1528,6 @@ export type WorkspaceCapturePhase =
   | 'cleanup-end';
 /** Closed, request-private worker control; it carries no product body or authorization grant. */
 export type WorkspaceCaptureControl =
-  | { kind: 'source-proof'; file: StorageContent }
   | { kind: 'candidate'; workspaceId: string }
   | { kind: 'phase'; phase: WorkspaceCapturePhase; at: number; path?: string; identity?: string }
   | { kind: 'capacity'; action: 'reserve'; writes: FileWriteCapacity }
@@ -1739,11 +1737,7 @@ export async function runWorkspaceCaptureWorker(
         at: performance.timeOrigin + performance.now(),
         ...(path ? { path } : {}),
         ...(identity ? { identity } : {}),
-      }),
-    async (proof, admission) => {
-      const file = await publishRecoveryProof(dataRoot, proof, admission);
-      control({ kind: 'source-proof', file });
-    }
+      })
   );
   if (automatic) {
     // Reuse the same exclusion and posted-ACK drain; never collect over a new publisher.
@@ -1762,6 +1756,24 @@ export async function runWorkspaceCaptureWorker(
 export async function createWorkspaceBackup(
   input: WorkspaceBackupCreateInput
 ): Promise<WorkspaceBackupCreateResult> {
+  if (input.purpose === 'move' && input.source.kind !== 'stopped-data-root') {
+    if (
+      input.source.kind === 'live-workspace' &&
+      isEntityId('ws', input.workspaceId) &&
+      isEntityId('wsbak', input.backupId) &&
+      resolve(input.bundleRoot) ===
+        join(
+          resolve(input.source.dataRoot),
+          'server/backups/workspaces',
+          input.workspaceId,
+          input.backupId
+        ) &&
+      (await lstat(join(input.bundleRoot, 'manifest.json')).catch(() => undefined))?.isFile() &&
+      readWorkspaceBackupManifest(input.bundleRoot).purpose !== 'move'
+    )
+      refuse('request-conflict');
+    refuse('workspace-unavailable');
+  }
   const captured = await runWorkspaceCapture(input);
   if (!captured) refuse('recovery-required');
   return captured;
@@ -1792,7 +1804,6 @@ export function captureArchivedWorkspaceForDeletion(
       source: { kind: 'stopped-data-root', dataRoot },
       purpose: 'backup',
     },
-    undefined,
     undefined,
     retention
   );
@@ -1978,51 +1989,6 @@ async function runWorkspaceCapture(
                   reply = 1;
                 }
               }
-            } else if (value.kind === 'source-proof') {
-              const assertCurrent = () => {
-                live.currentAuthority?.();
-                if (
-                  input.purpose !== 'move' ||
-                  !live.actor ||
-                  !captureFreeze ||
-                  !getControlStoreWorkerClient().ownsWorkspaceFreeze(
-                    live.dataRoot,
-                    targetWorkspaceId,
-                    captureFreeze
-                  )
-                )
-                  refuse('recovery-required');
-              };
-              assertCurrent();
-              const scope = nativeProductScope(live.dataRoot, { kind: 'server' });
-              if (live.coreDb.scope !== 'core' || live.coreDb.sqlite.name !== scope.path)
-                refuse('recovery-required');
-              const client = getControlStoreWorkerClient();
-              const database = `core:${scope.path}`;
-              await client.open({
-                database,
-                path: scope.path,
-                dataRoot: live.dataRoot,
-                create: false,
-                initialize: 'core',
-                productOwner: scope.owner,
-                contentMount: scope.contentMount,
-              });
-              assertCurrent();
-              if (closing) return;
-              await client.recoveryTargetPreparation(
-                database,
-                {
-                  kind: 'source-prepare',
-                  admissionId: input.backupId,
-                  workspaceId: targetWorkspaceId,
-                  authority: { mode: 'source', actor: live.actor! },
-                  file: value.file,
-                },
-                captureFreeze,
-                assertCurrent
-              );
-              assertCurrent();
             } else if (value.kind === 'capacity') {
               if (value.action === 'reserve') {
                 reply = reservations.size;
@@ -2376,43 +2342,7 @@ async function runWorkspaceCapture(
         `workspace:${workspaceDbPath(live.dataRoot, targetWorkspaceId)}`
       );
       resumeNative?.();
-      if (input.purpose === 'move' && captureFreeze) {
-        // Before a pin a refused MOVE reopens; uncertain retained truth keeps its fence.
-        try {
-          const retained = openWorkspaceReadDb(live.dataRoot, targetWorkspaceId);
-          try {
-            if (!inspectCapture(retained, targetWorkspaceId, input.backupId))
-              captureFreeze.release();
-            else if (
-              !cleanupFailure &&
-              getControlStoreWorkerClient().ownsWorkspaceFreeze(
-                live.dataRoot,
-                targetWorkspaceId,
-                captureFreeze
-              )
-            ) {
-              // The original capture Worker has exited. Preserve exclusion, but let the exact
-              // retained capture rejoin it for an explicit finish or abandon decision.
-              refuseScope(live.dataRoot, {
-                scope: 'workspace',
-                id: targetWorkspaceId,
-                check: 'recovery',
-              });
-              getControlStoreWorkerClient().restoreWorkspaceRecoveryClosed(
-                live.dataRoot,
-                targetWorkspaceId,
-                {
-                  captureId: input.backupId,
-                }
-              );
-            }
-          } finally {
-            retained.sqlite.close();
-          }
-        } catch {
-          /* Unknown retained truth keeps MOVE exclusion. */
-        }
-      } else if (captureFreeze !== live.freezeOwner) captureFreeze?.release();
+      if (captureFreeze !== live.freezeOwner) captureFreeze?.release();
     } catch (error) {
       cleanupFailure ??= error;
     }
@@ -2457,7 +2387,6 @@ async function runWorkspaceCapture(
 async function captureWorkspaceBackup(
   input: CaptureInput,
   phase?: (phase: WorkspaceCapturePhase, path?: string, identity?: string) => number | undefined,
-  prepareSource?: (proof: RecoveryProof, admission: CaptureInput['admission']) => Promise<void>,
   archivedCut?: ArchivedDeletionCut
 ): Promise<WorkspaceBackupCreateResult> {
   let lock: DataRootLock | undefined;
@@ -2524,11 +2453,11 @@ async function captureWorkspaceBackup(
         failure(error, 'source-unavailable');
       }
     }
-    const stoppedLifecycle = lock
-      ? readWorkspaceLifecycleAtRoot(sourceRoot, input.workspaceId)
-      : undefined;
-    const readOnlyCut =
-      !!archivedCut || (stoppedLifecycle?.state === 'archived' && input.purpose === 'backup');
+    const stoppedLifecycle =
+      lock || archivedCut ? readWorkspaceLifecycleAtRoot(sourceRoot, input.workspaceId) : undefined;
+    const readOnlyCut = !!archivedCut || stoppedLifecycle?.state === 'archived';
+    if (input.purpose === 'move' && stoppedLifecycle?.state !== 'archived')
+      refuse('workspace-unavailable');
     if (lock && !readOnlyCut && stoppedLifecycle?.state !== 'active')
       refuse('workspace-unavailable');
     const sourceWorkspace = join(sourceRoot, 'workspaces', input.workspaceId);
@@ -2835,7 +2764,7 @@ async function captureWorkspaceBackup(
         staging!.container,
         input.workspaceId
       );
-    archivedCut?.checkRetention(openArchivedCut);
+    archivedCut?.checkRetention?.(openArchivedCut);
     const facts = graph(staging.container, input.workspaceId);
     if (live) await validateCaptureHistory(staging.container, input.workspaceId, sourceRoot);
     for (const { markers } of facts.formats)
@@ -3036,7 +2965,7 @@ async function captureWorkspaceBackup(
       );
     }
     if (archivedCut) {
-      archivedCut.sealClosure(openArchivedCut, manifestDigest);
+      archivedCut.sealClosure?.(openArchivedCut, manifestDigest);
       closePrivateDatabaseBytes(staging.workspaceRoot, 'db/workspace.sqlite');
     }
     reservation.assertAvailable();
@@ -3095,18 +3024,16 @@ async function captureWorkspaceBackup(
         },
         manifest,
         capture: common.report,
-        result: recoveryReport('capture', 'prepared', common.report),
+        result: {
+          ...recoveryReport('capture', 'prepared', common.report),
+          currentRevision: stoppedLifecycle!.revision,
+        },
       };
-      if (live) {
-        if (!prepareSource) refuse('recovery-required');
-        await prepareSource(proof, input.admission);
-      } else {
-        const core = openExistingCoreDbWithIntegrityCheck(sourceRoot);
-        try {
-          prepareRecoveryExecution(core, input.backupId, output, proof);
-        } finally {
-          core.sqlite.close();
-        }
+      const core = openExistingCoreDbWithIntegrityCheck(sourceRoot);
+      try {
+        prepareRecoveryExecution(core, input.backupId, output, proof);
+      } finally {
+        core.sqlite.close();
       }
     }
     return input.purpose === 'backup'

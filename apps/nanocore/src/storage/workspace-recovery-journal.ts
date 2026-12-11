@@ -375,19 +375,27 @@ export type ReadStoppedWorkspaceTaskEvidence = <Value>(
   read: (readNativeEvidence: ReadCheckpointNativeEvidence) => Value
 ) => Promise<Awaited<Value>>;
 
+export interface OfflineRecoveryAuthority {
+  readonly rootLockId: string;
+  assertCurrent(): void;
+  readVolumeRefs(workspaceId: string): Promise<string[]>;
+}
+
 /** Holds the existing root lock throughout one explicit offline decision; never composes a server. */
 export async function withRecoveryRoot<T>(
   dataRoot: string,
   body: (
     core: CoreDb,
     fileAdmission: FileStorageAdmission,
-    readTaskEvidence: ReadStoppedWorkspaceTaskEvidence
+    readTaskEvidence: ReadStoppedWorkspaceTaskEvidence,
+    authority: OfflineRecoveryAuthority
   ) => Promise<T>
 ): Promise<T> {
   let lock: ReturnType<typeof acquireDataRootLock> | undefined;
   let core: CoreDb | undefined;
   try {
-    const ownedLock = acquireDataRootLock(dataRoot, { bootId: randomUUID() });
+    const rootLockId = randomUUID();
+    const ownedLock = acquireDataRootLock(dataRoot, { bootId: rootLockId });
     lock = ownedLock;
     // Restore and MOVE replace live paths only after excluding the live server.
     closeWorkspaceProductReadHandles(dataRoot);
@@ -396,8 +404,23 @@ export async function withRecoveryRoot<T>(
     core = openExistingCoreDbWithIntegrityCheck(dataRoot);
     const fileAdmission = configuredFileStorageAdmission(dataRoot);
     getControlStoreWorkerClient().setFileStorageAdmission(dataRoot, fileAdmission);
-    return await body(core, fileAdmission, (read) =>
-      withStoppedWorkspaceTaskEvidence(dataRoot, ownedLock, read)
+    const assertCurrent = () => {
+      if (lock !== ownedLock) refuseRecovery('root-locked');
+    };
+    return await body(
+      core,
+      fileAdmission,
+      (read) => withStoppedWorkspaceTaskEvidence(dataRoot, ownedLock, read),
+      {
+        rootLockId,
+        assertCurrent,
+        readVolumeRefs(workspaceId) {
+          assertCurrent();
+          return withStoppedWorkspaceTaskEvidence(dataRoot, ownedLock, (evidence) =>
+            evidence.readVolumeRefs(workspaceId)
+          );
+        },
+      }
     );
   } catch (error) {
     if (error instanceof WorkspaceRecoveryError) throw error;
@@ -406,7 +429,9 @@ export async function withRecoveryRoot<T>(
   } finally {
     if (lock) closeWorkspaceProductReadHandles(dataRoot);
     core?.sqlite.close();
-    lock?.release();
+    const held = lock;
+    lock = undefined;
+    held?.release();
   }
 }
 const retainedPath = z.string().min(1);

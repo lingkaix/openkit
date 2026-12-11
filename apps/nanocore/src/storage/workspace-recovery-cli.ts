@@ -1,5 +1,7 @@
 import { mkdtempSync, rmSync } from 'node:fs';
+import { readFile } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
+import { WorkspaceMoveW1ReceiptSchema } from '@openkit/app-api-schemas';
 import { allocateEntityId, isEntityId } from '@openkit/protocol';
 import { RELEASE_IDENTITY_PATH, readReleaseIdentity } from '../diagnostics/release-identity.js';
 import { ConvergenceRemovedError } from '../operation-error-core.js';
@@ -13,11 +15,14 @@ import {
 } from './workspace-backup.js';
 import { inspectWorkspaceRecovery } from './workspace-move.js';
 import type { WorkspaceMoveMemberMapping } from './workspace-move-mapping.js';
+import { movePublicKeyPin, type MoveTarget, type MoveW1Receipt } from './workspace-move-receipt.js';
 import { WorkspaceRecoveryError } from './workspace-recovery-error.js';
 import { recoveryReport, withRecoveryRoot } from './workspace-recovery-journal.js';
 import {
   abandonWorkspaceRecoveryAtCore,
+  finishWorkspaceRecoveryAtCore,
   moveInWorkspaceBackup,
+  readSignedMoveW1Receipt,
   restoreArchivedWorkspace,
 } from './workspace-restore.js';
 
@@ -61,9 +66,18 @@ export type WorkspaceRecoveryCliArgs =
       readonly requestId: string;
       readonly targetOwnerId: string;
       readonly memberMappings: readonly WorkspaceMoveMemberMapping[];
+      readonly receiptSigningKey?: string;
     }
   | {
-      readonly command: 'inspect' | 'finish' | 'abandon';
+      readonly command: 'finish';
+      readonly dataRoot: string;
+      readonly workspaceId: string;
+      readonly selection: WorkspaceRecoverySelection;
+      readonly target?: Omit<MoveTarget, 'publicKey'> & { readonly publicKeyFile: string };
+      readonly targetReceiptFile?: string;
+    }
+  | {
+      readonly command: 'inspect' | 'abandon';
       readonly dataRoot: string;
       readonly workspaceId: string;
       readonly selection: WorkspaceRecoverySelection;
@@ -98,6 +112,8 @@ export interface WorkspaceRecoveryCliReport {
   /** Current source/target revision when the command reads or commits lifecycle authority. */
   readonly currentRevision?: number | undefined;
   readonly selection?: WorkspaceRecoverySelection | undefined;
+  readonly moveTarget?: MoveTarget | undefined;
+  readonly targetW1Receipt?: MoveW1Receipt | undefined;
   readonly capture?: WorkspaceBackupReport | undefined;
   readonly droppedSourceMemberIds: readonly string[];
   readonly restrictedRecovery:
@@ -136,7 +152,23 @@ export function parseWorkspaceRecoveryArgs(argv: readonly string[]): WorkspaceRe
     verify: ['bundle-root'],
     inspect: [...common, 'backup-id', 'request-id'],
     restore: [...common, 'bundle-root', 'request-id', 'acknowledge-lost-safety'],
-    'move-in': ['data-root', 'bundle-root', 'request-id', 'target-owner-id', 'member-map'],
+    'move-in': [
+      'data-root',
+      'bundle-root',
+      'request-id',
+      'target-owner-id',
+      'member-map',
+      'receipt-signing-key',
+    ],
+    finish: [
+      ...common,
+      'backup-id',
+      'request-id',
+      'target-deployment-id',
+      'target-request-id',
+      'target-public-key',
+      'target-w1-receipt',
+    ],
     abandon: [...common, 'backup-id', 'request-id'],
   };
   if (command && REMOVED_RECOVERY_COMMANDS.has(command)) throw new ConvergenceRemovedError('B-1');
@@ -160,8 +192,8 @@ export function parseWorkspaceRecoveryArgs(argv: readonly string[]): WorkspaceRe
   const workspace = () => entity('workspace-id', 'ws');
   const scope = () => ({ dataRoot: resolve(text('data-root')), workspaceId: workspace() });
   const backup = () => entity('backup-id', 'wsbak');
-  const request = () => {
-    const value = text('request-id');
+  const request = (name = 'request-id') => {
+    const value = text(name);
     if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(value))
       invalid();
     return value;
@@ -196,6 +228,32 @@ export function parseWorkspaceRecoveryArgs(argv: readonly string[]): WorkspaceRe
           : { kind: 'admission', requestId: request() },
       };
     }
+    case 'finish': {
+      if (flags.has('backup-id') === flags.has('request-id')) invalid();
+      const hasTarget = ['target-deployment-id', 'target-request-id', 'target-public-key'].some(
+        (name) => flags.has(name)
+      );
+      const hasReceipt = flags.has('target-w1-receipt');
+      if ((hasTarget || hasReceipt) && !flags.has('backup-id')) invalid();
+      if (hasTarget && hasReceipt) invalid();
+      return {
+        command,
+        ...scope(),
+        selection: flags.has('backup-id')
+          ? { kind: 'capture', backupId: backup() }
+          : { kind: 'admission', requestId: request() },
+        ...(hasTarget
+          ? {
+              target: {
+                deploymentId: entity('target-deployment-id', 'dep'),
+                requestId: request('target-request-id'),
+                publicKeyFile: text('target-public-key'),
+              },
+            }
+          : {}),
+        ...(hasReceipt ? { targetReceiptFile: text('target-w1-receipt') } : {}),
+      };
+    }
     case 'restore':
       return {
         command,
@@ -218,6 +276,9 @@ export function parseWorkspaceRecoveryArgs(argv: readonly string[]): WorkspaceRe
         requestId: request(),
         targetOwnerId: entity('target-owner-id', 'usr'),
         memberMappings: mappings,
+        ...(flags.has('receipt-signing-key')
+          ? { receiptSigningKey: text('receipt-signing-key') }
+          : {}),
       };
     }
     default:
@@ -266,6 +327,47 @@ export async function runWorkspaceRecoveryCli(
     write(`${JSON.stringify(result)}\n`);
     return result as WorkspaceRecoveryCliReport;
   }
+  if (args.command === 'finish') {
+    const expectedRelease = installedRelease(deps.releaseIdentityPath ?? RELEASE_IDENTITY_PATH);
+    const moveTarget = args.target && {
+      deploymentId: args.target.deploymentId,
+      requestId: args.target.requestId,
+      publicKey: movePublicKeyPin(await readFile(args.target.publicKeyFile)),
+    };
+    const targetW1Receipt =
+      args.targetReceiptFile &&
+      WorkspaceMoveW1ReceiptSchema.parse(
+        JSON.parse(await readFile(args.targetReceiptFile, 'utf8'))
+      );
+    const result = await withRecoveryRoot(args.dataRoot, (coreDb, admission, _readTask, root) =>
+      finishWorkspaceRecoveryAtCore(
+        {
+          dataRoot: args.dataRoot,
+          coreDb,
+          currentAuthority: root.assertCurrent,
+          verification: {
+            ...WORKSPACE_BACKUP_POLICY,
+            stagingParent: join(args.dataRoot, 'server', 'backups'),
+            admission,
+            expectedRelease,
+          },
+          offlineMove: {
+            rootLockId: root.rootLockId,
+            assertCurrent: root.assertCurrent,
+            readVolumeRefs: () => root.readVolumeRefs(args.workspaceId),
+          },
+        },
+        {
+          workspaceId: args.workspaceId,
+          selection: args.selection,
+          ...(moveTarget ? { moveTarget } : {}),
+          ...(targetW1Receipt ? { targetW1Receipt } : {}),
+        }
+      )
+    );
+    write(`${JSON.stringify(result)}\n`);
+    return result as WorkspaceRecoveryCliReport;
+  }
   if (args.command === 'restore') {
     const expectedRelease = installedRelease(deps.releaseIdentityPath ?? RELEASE_IDENTITY_PATH);
     const manifest = readWorkspaceBackupManifest(args.bundleRoot);
@@ -305,8 +407,19 @@ export async function runWorkspaceRecoveryCli(
       expectedRelease,
       admission: configuredFileStorageAdmission(args.dataRoot).forPath(args.dataRoot),
     });
-    write(`${JSON.stringify(result)}\n`);
-    return result as WorkspaceRecoveryCliReport;
+    const report = args.receiptSigningKey
+      ? {
+          ...result,
+          targetW1Receipt: await readSignedMoveW1Receipt(
+            args.dataRoot,
+            result.workspaceId,
+            args.requestId,
+            await readFile(args.receiptSigningKey)
+          ),
+        }
+      : result;
+    write(`${JSON.stringify(report)}\n`);
+    return report as WorkspaceRecoveryCliReport;
   }
   if (args.command !== 'capture' && args.command !== 'verify') return invalid();
   let temporary: string | undefined;

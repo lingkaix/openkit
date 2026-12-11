@@ -205,18 +205,23 @@ export function prepareWorkspaceDeletionTerminalAudit(input: {
   requestId: string;
   actorId: string;
   revision: number;
+  rootLockId?: string;
 }) {
-  const { actorId, revision, ...scope } = input;
+  const { actorId, revision, rootLockId, ...scope } = input;
   return prepareAuditEventStatement(
     prepareServerAuditEvent({
       ...scope,
-      actor: { id: actorId, kind: 'user' },
+      actor: rootLockId
+        ? { id: 'openkit-operator', kind: 'system', responsibleUserId: null }
+        : { id: actorId, kind: 'user' },
       category: 'command',
       action: 'workspace.delete',
       resource: `workspace:${scope.workspaceId}`,
       resourceRevision: revision,
       outcome: 'succeeded',
-      summary: 'Workspace deleted with a verified operational backup and retention closure.',
+      summary: rootLockId
+        ? `Offline MOVE retired under root lock ${rootLockId} with a verified operational backup and retention closure.`
+        : 'Workspace deleted with a verified operational backup and retention closure.',
     })
   );
 }

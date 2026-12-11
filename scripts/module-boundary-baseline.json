@@ -6938,7 +6938,6 @@
       "apps/nanocore/src/bootstrap/lock.ts|DataRootLockError": 1,
       "apps/nanocore/src/bootstrap/lock.ts|acquireDataRootLock": 1,
       "apps/nanocore/src/bootstrap/readiness.ts|isScopeAdmitted": 1,
-      "apps/nanocore/src/bootstrap/readiness.ts|refuseScope": 1,
       "apps/nanocore/src/bootstrap/readiness.ts|scopeAdmissionFailures": 1,
       "apps/nanocore/src/capability/usage-ledger.ts|listWorkspaceCapabilityCalls": 1,
       "apps/nanocore/src/config/knowledge-base.ts|readDefaultKnowledgeBaseId": 1,

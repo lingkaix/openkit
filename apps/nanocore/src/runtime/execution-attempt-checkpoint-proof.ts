@@ -12,6 +12,7 @@ import {
   type WorkerCheckpointRecord,
 } from './worker-checkpoints.js';
 import { isTerminalWorkerTurnStage } from './worker-stage.js';
+import { listWorkerStorageBindings } from './worker-storage-binding-records.js';
 
 type ReadCheckpointReceipts = () => readonly {
   readonly requestId: string;
@@ -185,7 +186,7 @@ export function prepareNativeExecutionEvidence(sqlite: WorkspaceDb['sqlite']) {
     UNION ALL SELECT 1 FROM sandbox_runtime_records
       WHERE @binding IS NOT NULL AND sandbox_binding_ref = @binding
     LIMIT 1`);
-  return (turn: string, leases: readonly SchedulerExecutionAttemptRecord[]): boolean =>
+  const read = (turn: string, leases: readonly SchedulerExecutionAttemptRecord[]): boolean =>
     (leases.length ? leases : [undefined]).some((lease) =>
       evidence.get({
         turn,
@@ -194,6 +195,12 @@ export function prepareNativeExecutionEvidence(sqlite: WorkspaceDb['sqlite']) {
         session: lease?.agentSessionId ?? null,
       })
     );
+  return Object.assign(read, {
+    readVolumeRefs: (workspaceId: string) =>
+      listWorkerStorageBindings({ sqlite }, { workspaceId, authorizeContributor: () => true })
+        .map((volume) => volume.storageRef)
+        .sort(),
+  });
 }
 
 /** Requires a complete cancelled entry or an exact closed no-effect attempt; absence never substitutes for execution proof. */

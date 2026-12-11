@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { lstat, readdir, readFile, realpath } from 'node:fs/promises';
 import { dirname, join, resolve, sep } from 'node:path';
+import { WorkspaceBackupIdSchema, WorkspaceMoveW1ReceiptSchema } from '@openkit/app-api-schemas';
 import { allocateEntityId, LIFECYCLE_EDGE_CONTRACTS, verifyLifecycleGate } from '@openkit/protocol';
 import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import {
@@ -61,6 +62,8 @@ import {
   type WorkspaceBackupCreateInput,
 } from './workspace-backup.js';
 import { nativeProductScope, WorkspaceSystemRecordSchema } from './workspace-file-records.js';
+import { type MoveW1Receipt, verifyMoveW1Receipt } from './workspace-move-receipt.js';
+import { listRecoveryExecutions } from './workspace-recovery-journal.js';
 import {
   reapRestoreInventory,
   type RestoreInventory,
@@ -92,6 +95,11 @@ interface LifecycleOwner {
     | {
         admission: WorkspaceBackupCreateInput['admission'];
         release: { version: string; buildId: string };
+        offlineMove?: {
+          rootLockId: string;
+          assertCurrent(): void;
+          readVolumeRefs(): Promise<string[]>;
+        };
       }
     | undefined;
 }
@@ -111,24 +119,30 @@ function current({ coreDb, workspaceId }: Pick<LifecycleOwner, 'coreDb' | 'works
 /** Grants lifecycle commands only to current owners or administrators and checks retention before deletion. */
 function admitWorkspaceLifecycle(
   owner: LifecycleOwner,
-  actor: Actor,
+  actor: Actor | undefined,
   destructive = false,
   openRetention = () => openWorkspaceReadDb(owner.coreDb.dataRoot, owner.workspaceId)
 ): void {
   const { coreDb, workspaceId } = owner;
-  const authorization = authorizeWorkspace(coreDb, actor, workspaceId, {
-    policyOperation: 'workspace.lifecycle',
-    mutating: true,
-  });
-  if (
-    !authorization ||
-    (!authorization.isOwner && !isCurrentDeploymentAdministrator(coreDb, actor))
-  )
-    throw new OperationError(
-      WORKSPACE_ACCESS_DENIED.code,
-      WORKSPACE_ACCESS_DENIED.message,
-      WORKSPACE_ACCESS_DENIED.status
-    );
+  if (!actor && owner.deletion?.offlineMove) owner.deletion.offlineMove.assertCurrent();
+  else {
+    const authorization =
+      actor &&
+      authorizeWorkspace(coreDb, actor, workspaceId, {
+        policyOperation: 'workspace.lifecycle',
+        mutating: true,
+      });
+    if (
+      !actor ||
+      !authorization ||
+      (!authorization.isOwner && !isCurrentDeploymentAdministrator(coreDb, actor))
+    )
+      throw new OperationError(
+        WORKSPACE_ACCESS_DENIED.code,
+        WORKSPACE_ACCESS_DENIED.message,
+        WORKSPACE_ACCESS_DENIED.status
+      );
+  }
   if (!destructive) return;
   const fact = current(owner);
   const db = openRetention();
@@ -272,7 +286,8 @@ export async function commitWorkspaceLifecycle(
       throw workspaceLifecycleConflict('Workspace lifecycle admission changed.');
     if (options.actor)
       admitWorkspaceLifecycle(owner, options.actor, edgeId === 'W4' && options.deleteAfter);
-    if (edgeId === 'W8' && (!options.actor || !options.receipt))
+    const offlineMove = edgeId === 'W8' ? owner.deletion?.offlineMove : undefined;
+    if (edgeId === 'W8' && ((!options.actor && !offlineMove) || !options.receipt))
       throw workspaceLifecycleConflict('Required Workspace deletion evidence is unavailable.');
     const { contract, from, to } = resolveWorkspaceEdge(edgeId);
     if (fact.state !== from) throw workspaceLifecycleConflict('Workspace lifecycle changed.');
@@ -300,6 +315,14 @@ export async function commitWorkspaceLifecycle(
       throw workspaceLifecycleConflict('Workspace restore generation changed.');
     if (edgeId === 'W6' && fact.deleteAfter)
       throw workspaceLifecycleConflict('Workspace has a pending archive and delete.');
+    if (
+      (edgeId === 'W6' || edgeId === 'W7') &&
+      listRecoveryExecutions(coreDb, workspaceId).some(
+        (entry) =>
+          entry.purpose === 'move' && entry.state === 'finished' && entry.proof.result.moveTarget
+      )
+    )
+      throw workspaceLifecycleConflict('Workspace has a sealed MOVE.');
     const deleteAfter =
       options.deleteAfter === undefined ? fact.deleteAfter : Number(options.deleteAfter);
     const now = new Date().toISOString();
@@ -320,7 +343,7 @@ export async function commitWorkspaceLifecycle(
       freeze,
       () => {
         options.currentAuthority?.();
-        if (options.actor) admitWorkspaceLifecycle(owner, options.actor);
+        if (options.actor || offlineMove) admitWorkspaceLifecycle(owner, options.actor);
       },
       workspaceRestore
     );
@@ -393,14 +416,15 @@ export async function commitWorkspaceLifecycle(
               },
             ]
           : []),
-        ...(edgeId === 'W8' && options.actor && options.receipt
+        ...(edgeId === 'W8' && (options.actor || offlineMove) && options.receipt
           ? [
               ...prepareWorkspaceDeletionRetirements(coreDb, workspaceId, fact.ownerId, now),
               prepareWorkspaceDeletionTerminalAudit({
                 coreDb,
                 workspaceId,
                 requestId: options.receipt.requestId,
-                actorId: options.actor.userId,
+                actorId: options.actor?.userId ?? 'openkit-operator',
+                ...(offlineMove ? { rootLockId: offlineMove.rootLockId } : {}),
                 revision: fact.revision + 1,
               }),
             ]
@@ -647,6 +671,9 @@ const deletionResult = z.strictObject({
   collection: z.string(),
   database: z.string(),
   volumeRefs: z.array(z.string()).optional(),
+  move: z
+    .strictObject({ backupId: WorkspaceBackupIdSchema, receipt: WorkspaceMoveW1ReceiptSchema })
+    .optional(),
 });
 
 const workspaceDirectories = new Set([
@@ -765,14 +792,34 @@ export async function deleteArchived(
   owner: LifecycleOwner,
   freeze: WorkspaceFrozenAdmission,
   fact: Fact,
-  actor: Actor,
-  requestId: string
+  actor: Actor | undefined,
+  requestId: string,
+  move?: { readonly backupId: string; readonly receipt: MoveW1Receipt }
 ) {
   const { coreDb, workspaceId, deletion } = owner;
   const { dataRoot } = coreDb;
   admitWorkspaceLifecycle(owner, actor);
   if (!deletion || fact.generation === null)
     throw workspaceLifecycleConflict('Required Workspace deletion evidence is unavailable.');
+  const sealed = listRecoveryExecutions(coreDb, workspaceId).filter(
+    (entry) =>
+      entry.purpose === 'move' && entry.state === 'finished' && entry.proof.result.moveTarget
+  );
+  if (move || sealed.length || deletion.offlineMove) {
+    const capture = sealed.length === 1 ? sealed[0] : undefined;
+    const target = capture?.proof.result.moveTarget;
+    if (
+      !move ||
+      !capture ||
+      !target ||
+      capture.backup_id !== move.backupId ||
+      capture.proof.result.currentRevision !== fact.revision ||
+      !verifyMoveW1Receipt(move.receipt, target, workspaceId, capture.proof.capture.manifestDigest)
+    )
+      throw workspaceLifecycleConflict(
+        'MOVE retirement requires the exact signed target W1 receipt.'
+      );
+  }
   const location = await inspectRetiredWorkspace(dataRoot, workspaceId);
   if (!location) throw workspaceLifecycleConflict('Workspace removal location is unavailable.');
   const backupId = allocateEntityId('wsbak');
@@ -822,9 +869,12 @@ export async function deleteArchived(
     },
   });
   if (!closure) throw workspaceLifecycleConflict('Workspace retention closure is unavailable.');
-  const volumeRefs = readWorkspaceRuntimeCensus(owner, true).volumes;
+  const volumeRefs = deletion.offlineMove
+    ? await deletion.offlineMove.readVolumeRefs()
+    : readWorkspaceRuntimeCensus(owner, true).volumes;
   const result = deletionResult.parse({
     volumeRefs,
+    ...(move ? { move } : {}),
     root: location.root,
     collection: location.collection,
     database: location.database,
@@ -845,7 +895,7 @@ export async function deleteArchived(
     expectedSha256: selected.sha256,
   });
   const deleted = await commitWorkspaceLifecycle(owner, freeze, 'W8', fact, {
-    actor,
+    ...(actor ? { actor } : {}),
     receipt: {
       command: 'workspace.lifecycle-delete',
       requestId,
