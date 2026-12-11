@@ -7258,9 +7258,9 @@ function disposeIdleRetirementMembers(
     readWorkspaceLifecycle(core.sqlite, anchor.workspaceId)?.generation !== placement.dbGeneration
   )
     throw new ControlProductPreconditionError();
-  const observed = input.priorEpoch;
-  if (observed) {
-    const { stop, observingGeneration } = observed;
+  const qualified = input.priorEpoch;
+  if (qualified) {
+    // The qualified replacement is the physical proof; the writer is released separately.
     const fence = readAppliedNanoHostPhysicalEpochFence(
       core,
       {
@@ -7269,36 +7269,19 @@ function disposeIdleRetirementMembers(
         physicalEpoch: placement.originalEpoch,
         minimumGeneration: 1,
       },
-      null,
+      qualified.fenceRef,
       owner.sqlite
     );
-    const sandboxId = nanoHostSandboxIdFromBackendSessionId(creator.backendSessionId);
-    const requestId = createNanoHostEffectRequest(creator, creator.attemptId, 'sandbox.delete', {
-      attemptId: creator.attemptId,
-      sandboxId,
-    }).requestId;
     if (
       creator.attemptId !== anchor.attemptId ||
       !fence ||
-      fence.coveredGeneration >= observingGeneration ||
+      fence.coveredGeneration !== qualified.coveredGeneration ||
+      fence.coveredGeneration >= qualified.observingGeneration ||
       !target.ready ||
       !target.freshEmpty ||
       !target.predecessorFenced ||
-      target.connectionGeneration !== observingGeneration ||
-      target.physicalEpoch === placement.originalEpoch ||
-      stop.state !== 'deleted' ||
-      stop.proofKind !== 'epoch-fenced' ||
-      stop.requestId !== requestId ||
-      stop.sandboxId !== sandboxId ||
-      stop.incarnationId !== placement.incarnationId ||
-      stop.originPhysicalEpoch !== placement.originalEpoch ||
-      stop.observingPhysicalEpoch !== target.physicalEpoch ||
-      !isDeepStrictEqual(stop.writerObservation, {
-        state: 'detached',
-        storageRef: storage.storageRef,
-        attachmentGeneration: storage.attachmentGeneration,
-        scopeDigest: storage.scopeDigest,
-      })
+      target.connectionGeneration !== qualified.observingGeneration ||
+      target.physicalEpoch === placement.originalEpoch
     )
       throw new ControlProductPreconditionError();
   } else if (

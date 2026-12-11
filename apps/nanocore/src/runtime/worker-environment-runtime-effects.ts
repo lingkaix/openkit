@@ -367,7 +367,7 @@ export function parseNanoHostImageInspection(value: unknown): PreparedWorkerEnvi
 }
 
 /** Reads the known retained-storage inspection result. */
-function requireStorageInspection(value: unknown): WorkerEnvironmentStorageInspection {
+export function requireStorageInspection(value: unknown): WorkerEnvironmentStorageInspection {
   const record = requireRecord(value, 'storage inspection');
   const states = new Set<WorkerEnvironmentStorageInspection['state']>([
     'missing',

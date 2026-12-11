@@ -165,9 +165,11 @@ const harnessLifecycleInputSchema = z.discriminatedUnion('kind', [
     kind: z.literal('sandbox.dispose-idle-members'),
     attemptId: identity,
     expectedRevision: z.number().int().positive().safe(),
+    /** Qualified replacement of the origin Epoch; it proves the old members physically absent. */
     priorEpoch: z
       .strictObject({
-        stop: SandboxPhysicalStopResultSchema,
+        fenceRef: z.string().regex(/^sha256:[0-9a-f]{64}$/),
+        coveredGeneration: z.number().int().positive().safe(),
         observingGeneration: z.number().int().positive().safe(),
       })
       .optional(),
