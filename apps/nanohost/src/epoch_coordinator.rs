@@ -2196,8 +2196,9 @@ impl EpochCoordinator {
         receipts: &crate::receipt_store::ReceiptStore,
     ) -> Result<(), &'static str> {
         #[cfg(test)]
-        if self.docker_ingress.is_none() {
-            return Ok(()); // Synthetic transport fixture has no private daemon.
+        if self.docker_ingress.is_none() || self.fixture_stop_daemon.is_some() {
+            // These fixtures test transport and Stop; they have no real mount owner.
+            return Ok(());
         }
         receipts.check_identity().map_err(|_| "Sandbox readiness receipt store unavailable")?;
         let bindings = self.incarnation_bindings().ok_or("Sandbox readiness ledger unavailable")?;
