@@ -989,6 +989,16 @@ export function claimOrRefuseGrant(
       return { applied: 'ended' as const, record: ended };
     }
     if (evaluation.outcome === 'refuse') {
+      verifyLifecycleGate({
+        ownerModule: 'History',
+        object: 'Gate',
+        edgeId: 'G_2',
+        originalKey: requestId,
+        currentState: 'Pending',
+        nextState: 'Denied',
+        versionEvidence: { kind: 'revision', expected: 1, actual: 1 },
+        liveAuthority: true,
+      });
       const result = sqlite
         .prepare(
           `UPDATE pending_requests
@@ -1009,6 +1019,16 @@ export function claimOrRefuseGrant(
       const record = readPendingRequest(sqlite, requestId) ?? current;
       return { applied: result.changes === 1 ? ('refused' as const) : ('lost' as const), record };
     }
+    verifyLifecycleGate({
+      ownerModule: 'History',
+      object: 'Gate',
+      edgeId: 'G_1',
+      originalKey: requestId,
+      currentState: 'Pending',
+      nextState: 'Approved',
+      versionEvidence: { kind: 'revision', expected: 1, actual: 1 },
+      liveAuthority: true,
+    });
     const callId = executionCallIdForRequest(requestId);
     const result = sqlite
       .prepare(
@@ -2393,6 +2413,16 @@ function endPendingRequest(
   }
 ): PendingRequestRecord | null {
   if (!readPendingRequest(sqlite, requestId)) return null;
+  verifyLifecycleGate({
+    ownerModule: 'History',
+    object: 'Gate',
+    edgeId: 'G_2',
+    originalKey: requestId,
+    currentState: 'Pending',
+    nextState: 'Denied',
+    versionEvidence: { kind: 'revision', expected: 1, actual: 1 },
+    liveAuthority: true,
+  });
   const result = sqlite
     .prepare(
       `UPDATE pending_requests

@@ -717,33 +717,28 @@ function applyProducts(
         columns.thread_id = record.threadId as string | null;
         columns.status = record.status as string;
         if (previous) {
-          // r16: gate Agent lifecycle state transitions (A1-A4) inside the History product writer.
-          const toAgentState = (status: unknown): 'Active' | 'Stopping' | 'Stopped' =>
-            status === 'closed' || status === 'failed' || status === 'interrupted'
+          // r16: resolve frozen Agent transitions (A1-A4) directly from LIFECYCLE_EDGE_CONTRACTS (no local remap or health derivation).
+          const toAgentState = (rec: Record<string, unknown>): 'Active' | 'Stopping' | 'Stopped' => {
+            if (rec.lifecycleState === 'Stopping') return 'Stopping';
+            const status = rec.status;
+            return status === 'closed' || status === 'failed' || status === 'interrupted'
               ? 'Stopped'
-              : status === 'degraded'
-                ? 'Stopping'
-                : 'Active';
-          const prevAgent = toAgentState(previous.record.status);
-          const nextAgent = toAgentState(record.status);
-          const agentEdge =
-            prevAgent === 'Active' && nextAgent === 'Stopped'
-              ? ('A1' as const)
-              : prevAgent === 'Active' && nextAgent === 'Stopping'
-                ? ('A2' as const)
-                : prevAgent === 'Stopping' && nextAgent === 'Stopped'
-                  ? ('A3' as const)
-                  : prevAgent === 'Stopped' && nextAgent === 'Active'
-                    ? ('A4' as const)
-                    : null;
-          if (agentEdge) {
+              : 'Active';
+          };
+          const prevAgent = toAgentState(previous.record);
+          const nextAgent = toAgentState(record);
+          if (prevAgent !== nextAgent) {
+            const agentEdge = LIFECYCLE_EDGE_CONTRACTS.find(
+              (edge) => edge.object === 'Agent' && edge.from === prevAgent && edge.to === nextAgent
+            );
+            if (!agentEdge) throw new ControlProductPreconditionError();
             verifyLifecycleGate({
               ownerModule: 'History',
               object: 'Agent',
-              edgeId: agentEdge,
+              edgeId: agentEdge.id,
               originalKey: id,
-              currentState: prevAgent,
-              nextState: nextAgent,
+              currentState: agentEdge.from,
+              nextState: agentEdge.to,
               versionEvidence: {
                 kind: 'revision',
                 expected: input.expectedRevision,

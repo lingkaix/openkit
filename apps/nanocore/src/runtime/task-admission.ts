@@ -315,9 +315,11 @@ export function createCoordinatorTaskTool(options: {
                   stopReason:
                     ended.status === 'completed'
                       ? 'completed'
-                      : ended.status === 'interrupted'
+                      : ended.status === 'cancelled'
                         ? 'aborted'
-                        : 'error',
+                        : ended.status === 'interrupted'
+                          ? 'aborted'
+                          : 'error',
                   itemIds: ended.items.map((item) => item.id),
                   artifactIds: ended.items.flatMap((item) =>
                     item.type === 'artifact-reference' ? [item.artifactId] : []

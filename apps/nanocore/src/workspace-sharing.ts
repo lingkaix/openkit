@@ -7,6 +7,15 @@ import type {
 import type { PolicyDecision } from '@openkit/policy-kernel';
 import { allocateEntityId, verifyLifecycleGate } from '@openkit/protocol';
 import { isCanonicalUserActive } from './auth/canonical-user-records.js';
+import {
+  acceptWorkspaceMemberInDb,
+  insertInitialWorkspaceMember,
+  recoverWorkspaceMemberInDb,
+  removeWorkspaceDeletionMembersInDb,
+  removeWorkspaceDeletionMembersSql,
+  tombstoneWorkspaceMemberInDb,
+} from './auth/identity-port.js';
+export { insertInitialWorkspaceMember, removeWorkspaceDeletionMembersSql };
 import { type CoreDb, invalidateWorkspaceLifecycleProjection } from './storage/db.js';
 
 const INVITATION_LIFETIME_MS = 7 * 24 * 60 * 60 * 1000;
@@ -442,21 +451,13 @@ export function acceptWorkspaceInvitation(
     );
   }
   const invitation = requireInvitation(input.coreDb, input.invitationId, now);
-  input.coreDb.sqlite
-    .prepare(
-      `INSERT INTO workspace_members (
-        workspace_id, user_id, status, invitation_id,
-        joined_at, removed_at, revision, created_at, updated_at
-      ) VALUES (?, ?, 'active', ?, ?, NULL, 1, ?, ?)
-      ON CONFLICT(workspace_id, user_id) DO UPDATE SET
-        status = 'active',
-        invitation_id = excluded.invitation_id,
-        removed_at = NULL,
-        revision = workspace_members.revision + 1,
-        updated_at = excluded.updated_at
-      WHERE workspace_members.status = 'removed'`
-    )
-    .run(invitation.workspaceId, input.inviteeUserId, input.invitationId, nowIso, nowIso, nowIso);
+  acceptWorkspaceMemberInDb(
+    input.coreDb,
+    invitation.workspaceId,
+    input.inviteeUserId,
+    input.invitationId,
+    nowIso
+  );
   const member = getWorkspaceMember(input.coreDb, invitation.workspaceId, input.inviteeUserId);
   if (!member) {
     throw new Error('Accepted invitation did not produce an active membership.');
@@ -685,24 +686,7 @@ export function recoverWorkspaceAccess(
        WHERE workspace_id = ? AND invitee_user_id = ? AND status = 'pending'`
     )
     .run(nowIso, nowIso, input.workspaceId, input.administratorUserId);
-  input.coreDb.sqlite
-    .prepare(
-      `INSERT INTO workspace_members (
-        workspace_id, user_id, status, invitation_id,
-        joined_at, removed_at, revision, created_at, updated_at
-      ) VALUES (?, ?, 'active', NULL, ?, NULL, 1, ?, ?)
-      ON CONFLICT(workspace_id, user_id) DO UPDATE SET
-        status = 'active',
-        invitation_id = CASE
-          WHEN workspace_members.status = 'removed' THEN NULL
-          ELSE workspace_members.invitation_id
-        END,
-        removed_at = NULL,
-        revision = workspace_members.revision + 1,
-        updated_at = excluded.updated_at
-      WHERE workspace_members.status = 'removed'`
-    )
-    .run(input.workspaceId, input.administratorUserId, nowIso, nowIso, nowIso);
+  recoverWorkspaceMemberInDb(input.coreDb, input.workspaceId, input.administratorUserId, nowIso);
   const ownerUserId =
     input.action === 'transfer-ownership-to-self'
       ? input.administratorUserId
@@ -803,11 +787,6 @@ export function beginWorkspaceDeletion(
   return requireWorkspaceRegistryLifecycleFact(input.coreDb, input.workspaceId);
 }
 
-/** Removes non-owner membership while preserving the original owner as retained authority. */
-export const removeWorkspaceDeletionMembersSql = `UPDATE workspace_members
-       SET status = 'removed', removed_at = ?, revision = revision + 1, updated_at = ?
-       WHERE workspace_id = ? AND user_id <> ? AND status = 'active'`;
-
 /** Closes pending invitations at the terminal deletion commit. */
 export const revokeWorkspaceDeletionInvitationsSql = `UPDATE workspace_invitations
        SET status = 'revoked', revoked_at = ?, revision = revision + 1, updated_at = ?
@@ -828,9 +807,12 @@ export function completeWorkspaceDeletion(
     throw new Error('Workspace deletion terminal registry predicate failed.');
   }
   const nowIso = (input.now ?? new Date()).toISOString();
-  input.coreDb.sqlite
-    .prepare(removeWorkspaceDeletionMembersSql)
-    .run(nowIso, nowIso, input.workspaceId, input.originalOwnerUserId);
+  removeWorkspaceDeletionMembersInDb(
+    input.coreDb,
+    input.workspaceId,
+    input.originalOwnerUserId,
+    nowIso
+  );
   input.coreDb.sqlite
     .prepare(revokeWorkspaceDeletionInvitationsSql)
     .run(nowIso, nowIso, input.workspaceId);
@@ -909,26 +891,6 @@ export function insertInitialWorkspaceRegistry(
     .run(workspaceId, ownerUserId);
   if (published.changes !== 1) throw new Error('Fresh Workspace publication was contradicted.');
   invalidateWorkspaceLifecycleProjection(core.dataRoot, workspaceId);
-}
-
-/** Seeds initial membership on the original Core transaction without reviving an existing row. */
-export function insertInitialWorkspaceMember(
-  core: CoreDb,
-  workspaceId: string,
-  userId: string,
-  now: string,
-  source: 'owner' | 'move'
-): void {
-  requireOuterTransaction(core);
-  const existing = source === 'owner' ? 'ON CONFLICT(workspace_id,user_id) DO NOTHING' : '';
-  core.sqlite
-    .prepare(
-      `INSERT INTO workspace_members (
-        workspace_id,user_id,status,invitation_id,joined_at,removed_at,revision,created_at,updated_at
-      ) VALUES (?,?,'active',NULL,?,NULL,1,?,?)
-      ${existing}`
-    )
-    .run(workspaceId, userId, now, now, now);
 }
 
 /** Reads one Workspace registry row in any current lifecycle state. */
@@ -1165,14 +1127,14 @@ function tombstoneMember(
   memberUserId: string
 ): WorkspaceMemberMutationResult {
   const nowIso = (input.now ?? new Date()).toISOString();
-  const changed = input.coreDb.sqlite
-    .prepare(
-      `UPDATE workspace_members
-       SET status = 'removed', removed_at = ?, revision = revision + 1, updated_at = ?
-       WHERE workspace_id = ? AND user_id = ? AND status = 'active' AND revision = ?`
-    )
-    .run(nowIso, nowIso, input.workspaceId, memberUserId, input.expectedRevision);
-  if (changed.changes === 0) {
+  const changes = tombstoneWorkspaceMemberInDb(
+    input.coreDb,
+    input.workspaceId,
+    memberUserId,
+    input.expectedRevision,
+    nowIso
+  );
+  if (changes === 0) {
     return classifyMemberFailure(
       getWorkspaceMember(input.coreDb, input.workspaceId, memberUserId),
       input.expectedRevision

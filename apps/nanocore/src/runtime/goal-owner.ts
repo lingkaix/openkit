@@ -205,6 +205,7 @@ export function checkGoalCommandIntent(
   if (
     !goal ||
     goal.disposition ||
+    goal.stopping ||
     goal.workspaceId !== request.workspaceId ||
     goal.threadId !== request.threadId ||
     goal.responsibleUserId !== request.responsibleUserId
@@ -393,7 +394,7 @@ export function readNativeGoalView(db: WorkspaceDb, goalId: string): GoalView {
 /** Current record availability and CAS belong to Goal, not the invocation join. */
 function requireOpen(goal: GoalRecord | null): GoalRecord {
   if (!goal) throw new GoalCommandError('not_found', 'Goal not found.', 404);
-  if (goal.disposition) throw new GoalCommandError('goal_closed', 'The Goal has ended.');
+  if (goal.disposition || goal.stopping) throw new GoalCommandError('goal_closed', 'The Goal has ended.');
   return goal;
 }
 /** Rejects a stale owning revision before any mutation. */
@@ -1332,21 +1333,45 @@ function applyNativeGoalMutation(
       );
     } else if (id === 'goal.cancel' && 'reason' in input) {
       checkRevision(goal.changeRevision, input.expectedRevision);
-      saveGoal(db, {
-        ...goal,
-        disposition: {
-          kind: 'cancelled',
-          reason: input.reason,
-          actorId: context.actor.userId,
-          at: now(),
-        },
-      });
+      const cancelAt = now();
+      const linkedThreads = [
+        goal.threadId,
+        ...readNativeGoalView(db, goalId)
+          .tasks.filter((task) => !task.missing)
+          .map((task) => task.threadId),
+      ];
+      const hasActiveWork = linkedThreads.some((tid) =>
+        nativeTurns(db, tid).some((turn) => !isSealedTurnTerminal(turn.status))
+      );
+      if (hasActiveWork) {
+        // Frozen G3_/G4_: enter durable Stopping while coordinator or child Turns are still active;
+        // G7_ (Stopping -> Cancelled) commits only once all active Turns become terminal.
+        saveGoal(db, {
+          ...goal,
+          stopping: {
+            reason: input.reason,
+            actorId: context.actor.userId,
+            at: cancelAt,
+          },
+        });
+      } else {
+        saveGoal(db, {
+          ...goal,
+          stopping: null,
+          disposition: {
+            kind: 'cancelled',
+            reason: input.reason,
+            actorId: context.actor.userId,
+            at: cancelAt,
+          },
+        });
+      }
       invalidateGoalPendingRequests(
         db.sqlite,
         goalId,
         'The Goal was cancelled.',
         { kind: 'user', id: context.actor.userId },
-        now()
+        cancelAt
       );
     } else if (id === 'goal.completion.accept' && 'candidate' in input && input.candidate) {
       if (!coordinatorTurn(context, db, goal))
@@ -1630,7 +1655,9 @@ export function applyControlGoalCommand(
   ): 'Blocked' | 'Active' | 'Stopping' | 'Completed' | 'Failed' | 'Cancelled' => {
     if (!goal) return 'Blocked';
     if (goal.disposition?.kind === 'accepted') return 'Completed';
+    if (goal.disposition?.kind === 'failed') return 'Failed';
     if (goal.disposition?.kind === 'cancelled') return 'Cancelled';
+    if (goal.stopping) return 'Stopping';
     return goal.activePlanVersionId ? 'Active' : 'Blocked';
   };
   if (currentGoal) {
@@ -1665,7 +1692,36 @@ export function applyControlGoalCommand(
       });
     } else if (
       (prevGoalState === 'Active' || prevGoalState === 'Blocked') &&
-      (nextGoalState === 'Completed' || nextGoalState === 'Cancelled')
+      nextGoalState === 'Stopping'
+    ) {
+      verifyLifecycleGate({
+        ownerModule: 'History',
+        object: 'Goal',
+        edgeId: prevGoalState === 'Active' ? 'G3_' : 'G4_',
+        originalKey: goalId,
+        currentState: prevGoalState,
+        nextState: 'Stopping',
+        versionEvidence: goalVersion,
+        liveAuthority: true,
+      });
+    } else if (
+      prevGoalState === 'Stopping' &&
+      (nextGoalState === 'Completed' || nextGoalState === 'Failed' || nextGoalState === 'Cancelled')
+    ) {
+      verifyLifecycleGate({
+        ownerModule: 'History',
+        object: 'Goal',
+        edgeId:
+          nextGoalState === 'Completed' ? 'G5_' : nextGoalState === 'Failed' ? 'G6_' : 'G7_',
+        originalKey: goalId,
+        currentState: 'Stopping',
+        nextState: nextGoalState,
+        versionEvidence: goalVersion,
+        liveAuthority: true,
+      });
+    } else if (
+      (prevGoalState === 'Active' || prevGoalState === 'Blocked') &&
+      (nextGoalState === 'Completed' || nextGoalState === 'Failed' || nextGoalState === 'Cancelled')
     ) {
       verifyLifecycleGate({
         ownerModule: 'History',
@@ -1680,7 +1736,8 @@ export function applyControlGoalCommand(
       verifyLifecycleGate({
         ownerModule: 'History',
         object: 'Goal',
-        edgeId: nextGoalState === 'Completed' ? 'G5_' : 'G7_',
+        edgeId:
+          nextGoalState === 'Completed' ? 'G5_' : nextGoalState === 'Failed' ? 'G6_' : 'G7_',
         originalKey: goalId,
         currentState: 'Stopping',
         nextState: nextGoalState,
@@ -1696,6 +1753,11 @@ export function applyControlGoalCommand(
           expected: priorCard.revision,
           actual: priorCard.revision,
         };
+        const cardHasActiveTurn = view.tasks
+          .filter((task) => !task.missing && task.cardId === card.cardId)
+          .some((task) =>
+            nativeTurns(db, task.threadId).some((turn) => !isSealedTurnTerminal(turn.status))
+          );
         verifyLifecycleGate({
           ownerModule: 'History',
           object: 'Task',
@@ -1706,16 +1768,18 @@ export function applyControlGoalCommand(
           versionEvidence: cardVersion,
           liveAuthority: true,
         });
-        verifyLifecycleGate({
-          ownerModule: 'History',
-          object: 'Task',
-          edgeId: 'K7',
-          originalKey: card.cardId,
-          currentState: 'Stopping',
-          nextState: 'Cancelled',
-          versionEvidence: cardVersion,
-          liveAuthority: true,
-        });
+        if (!cardHasActiveTurn) {
+          verifyLifecycleGate({
+            ownerModule: 'History',
+            object: 'Task',
+            edgeId: 'K7',
+            originalKey: card.cardId,
+            currentState: 'Stopping',
+            nextState: 'Cancelled',
+            versionEvidence: cardVersion,
+            liveAuthority: true,
+          });
+        }
       }
     }
   }
@@ -2162,11 +2226,16 @@ export async function executeGoalOperation<K extends GoalOperationId>(
     }
   }
 
-  if (id === 'goal.cancel' || id === 'goal.card.cancel')
+  if (id === 'goal.cancel' || id === 'goal.card.cancel') {
+    if (id === 'goal.cancel' && result.goal) {
+      for (const turn of store.listThreadTurns(input.workspaceId, result.goal.threadId))
+        if (!isSealedTurnTerminal(turn.status)) services.interrupt?.(turn);
+    }
     for (const link of result.tasks.filter((task) => !task.missing))
       if (id === 'goal.cancel' || ('cardId' in input && link.cardId === input.cardId))
         for (const turn of store.listThreadTurns(input.workspaceId, link.threadId))
           if (!isSealedTurnTerminal(turn.status)) services.interrupt?.(turn);
+  }
   if (services.goalDomain && result.goal) {
     try {
       if (result.goal.disposition) {

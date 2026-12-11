@@ -1,9 +1,7 @@
 import { allocateEntityId, deriveEntityId, WorkspaceIdSchema } from '@openkit/protocol';
 import { isCanonicalUserActive } from '../auth/canonical-user-records.js';
-import {
-  insertInitialWorkspaceMember,
-  insertInitialWorkspaceRegistry,
-} from '../workspace-sharing.js';
+import { insertInitialWorkspaceMember } from '../auth/identity-port.js';
+import { insertInitialWorkspaceRegistry } from '../workspace-sharing.js';
 import type { CoreDb } from './db.js';
 
 /** Raised when owner provisioning encounters retained removal rather than first-use absence. */

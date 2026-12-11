@@ -3,7 +3,7 @@ import { setImmediate as yieldTimelineMain } from 'node:timers/promises';
 import { artifactReferenceItemId } from '../lib/artifact-reference-id.js';
 import { OperationError } from '../operation-error-core.js';
 import { type PendingRequestRecord, readPendingRequest } from '../runtime/pending-requests.js';
-import { isCurrentAgentSessionStatus } from '@openkit/protocol';
+import { isCurrentAgentSessionStatus, verifyObjectFactGate } from '@openkit/protocol';
 import {
   readActiveThreadTurnSnapshot,
   reserveMainScopeReadAcquisition,
@@ -3377,6 +3377,13 @@ export function publishArtifactFileRecord(input: {
   ensureCanonicalDirectory(dirname(artifactRoot));
   if (lstatSync(artifactRoot, { throwIfNoEntry: false }))
     throw new Error('The immutable Artifact already exists.');
+  verifyObjectFactGate({
+    ownerModule: 'History',
+    object: 'Artifact',
+    originalKey: artifact.id,
+    versionEvidence: { kind: 'initial', existingRowPresent: false },
+    liveAuthority: true,
+  });
   publishNewRecordDirectory(input.workspaceRoot, artifactRoot, (stage) => {
     stageArtifactVersionRecord(join(stage, 'versions', '1'), input.record, input.payloadPath);
     writeArtifactDirectory(stage, artifact);
@@ -3496,6 +3503,13 @@ function writeArtifacts(
       });
       continue;
     }
+    verifyObjectFactGate({
+      ownerModule: 'History',
+      object: 'Artifact',
+      originalKey: artifact.id,
+      versionEvidence: { kind: 'initial', existingRowPresent: false },
+      liveAuthority: true,
+    });
     publishNewRecordDirectory(workspaceRoot, artifactRoot, (stage) => {
       stageArtifactVersionRecord(
         join(stage, 'versions', '1'),

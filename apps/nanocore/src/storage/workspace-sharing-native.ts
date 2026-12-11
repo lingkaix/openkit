@@ -602,11 +602,13 @@ export function applyControlCoreSharing(
   const membershipWorkspaceId =
     'workspaceId' in input && typeof input.workspaceId === 'string'
       ? input.workspaceId
-      : result.kind === 'workspace'
-        ? result.value.workspace.id
-        : result.kind === 'recovery'
-          ? result.value.workspaceId
-          : null;
+      : result.kind === 'invitation'
+        ? result.value.workspaceId
+        : result.kind === 'workspace'
+          ? result.value.workspace.id
+          : result.kind === 'recovery'
+            ? result.value.workspaceId
+            : null;
   if (membershipWorkspaceId) {
     const registry = getWorkspaceRegistryFact(db, membershipWorkspaceId);
     const revision = registry?.registryRevision ?? 1;

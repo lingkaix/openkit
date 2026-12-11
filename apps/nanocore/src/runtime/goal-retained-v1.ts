@@ -77,11 +77,28 @@ export const StoredGoalV1Schema = z
     ),
     proposedPlanVersionId: id.nullable(),
     activePlanVersionId: id.nullable(),
+    stopping: z
+      .object({
+        reason: text,
+        actorId: UserIdSchema,
+        at: z.string(),
+      })
+      .passthrough()
+      .nullable()
+      .optional(),
     disposition: z
       .discriminatedUnion('kind', [
         z
           .object({
             kind: z.literal('cancelled'),
+            reason: text,
+            actorId: UserIdSchema,
+            at: z.string(),
+          })
+          .passthrough(),
+        z
+          .object({
+            kind: z.literal('failed'),
             reason: text,
             actorId: UserIdSchema,
             at: z.string(),

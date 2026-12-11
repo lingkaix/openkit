@@ -249,7 +249,13 @@
           "id": "P04",
           "path": "apps/nanocore/src/auth/identity-port.ts",
           "exports": [
-            "IdentityPort"
+            "IdentityPort",
+            "acceptWorkspaceMemberInDb",
+            "insertInitialWorkspaceMember",
+            "recoverWorkspaceMemberInDb",
+            "removeWorkspaceDeletionMembersInDb",
+            "removeWorkspaceDeletionMembersSql",
+            "tombstoneWorkspaceMemberInDb"
           ]
         }
       ]
@@ -1180,6 +1186,10 @@
     {
       "from": "Execution",
       "to": "Contracts"
+    },
+    {
+      "from": "Workspace",
+      "to": "Identity"
     },
     {
       "from": "Workspace",

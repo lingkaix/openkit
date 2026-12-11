@@ -3,6 +3,7 @@ import { join, resolve } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { assertCanonicalDirectory } from '@openkit/storage';
 import { recordServerAuditEvent } from '../audit-events.js';
+import { insertInitialWorkspaceMember } from '../auth/identity-port.js';
 import {
   DeploymentAdminRequiredError,
   evaluateProductAuthorization,
@@ -12,7 +13,6 @@ import { OperationError } from '../operation-error.js';
 import { cancelSchedulerAdmissionEntry } from '../scheduler-records.js';
 import {
   getWorkspaceRegistryLifecycleFact,
-  insertInitialWorkspaceMember,
   recoverDeletedWorkspaceRegistry,
 } from '../workspace-sharing.js';
 import { accessDenied } from '../workspace-sharing-operations.js';

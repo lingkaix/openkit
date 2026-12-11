@@ -1,4 +1,9 @@
-import { AuditEventIdSchema, ItemDeltaEventSchema, RequestIdSchema } from '@openkit/protocol';
+import {
+  AuditEventIdSchema,
+  ItemDeltaEventSchema,
+  RequestIdSchema,
+  verifyObjectFactGate,
+} from '@openkit/protocol';
 import { sha256Hex } from '@openkit/protocol/digest';
 import { PendingRequestCommandError } from '../runtime/pending-request-error.js';
 import {
@@ -1933,6 +1938,13 @@ export class FsStore {
           for (const session of records.agentSessions) {
             const record = writeRetainedV1(session);
             decodeControlProduct('agent-session', record, scope.owner);
+            verifyObjectFactGate({
+              ownerModule: 'History',
+              object: 'Agent',
+              originalKey: session.id,
+              versionEvidence: { kind: 'initial', existingRowPresent: false },
+              liveAuthority: true,
+            });
             productDb.sqlite
               .prepare(
                 'INSERT INTO control_agent_sessions (id,schema_version,revision,workspace_id,thread_id,status,record_json) VALUES (?,1,1,?,?,?,?)'

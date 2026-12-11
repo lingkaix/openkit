@@ -161,16 +161,33 @@ export function publishArtifactVersionRecord(input: {
     record.artifact.version
   );
   if (existsSync(dirname(path))) throw new Error('The immutable Artifact version already exists.');
-  // r21 (History / Artifact): gate Artifact version publication through History owner contract.
+  // r21 (History / Artifact): compare against durable predecessor version on disk (never self-comparing).
+  const predecessorVersion = record.artifact.version - 1;
+  let actualPredecessorVersion = 0;
+  if (predecessorVersion > 0) {
+    try {
+      const predecessor = readArtifactVersionRecord(
+        input.workspaceRoot,
+        record.artifact.id,
+        predecessorVersion
+      );
+      actualPredecessorVersion = predecessor.artifact.version;
+    } catch {
+      actualPredecessorVersion = 0;
+    }
+  }
   verifyObjectFactGate({
     ownerModule: 'History',
     object: 'Artifact',
     originalKey: record.artifact.id,
-    versionEvidence: {
-      kind: 'revision',
-      expected: record.artifact.version,
-      actual: record.artifact.version,
-    },
+    versionEvidence:
+      predecessorVersion > 0
+        ? {
+            kind: 'revision',
+            expected: predecessorVersion,
+            actual: actualPredecessorVersion,
+          }
+        : { kind: 'initial', existingRowPresent: false },
     liveAuthority: true,
   });
   const stagingRoot = join(dirname(input.workspaceRoot), '.staging');

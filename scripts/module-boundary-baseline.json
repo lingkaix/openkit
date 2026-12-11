@@ -10872,7 +10872,6 @@
       "apps/nanocore/src/evidence-bundles.ts": 1
     },
     "apps/nanocore/src/storage/workspace-backup.ts": {
-      "apps/nanocore/src/auth/identity.ts": 1,
       "apps/nanocore/src/bootstrap/readiness.ts": 1,
       "apps/nanocore/src/capability/usage-ledger.ts": 1,
       "apps/nanocore/src/config/knowledge-base.ts": 1,
@@ -10944,15 +10943,11 @@
       "apps/nanocore/src/storage/thread-dashboard-records.ts": 1
     },
     "apps/nanocore/src/storage/workspace-lifecycle.ts": {
-      "apps/nanocore/src/auth/identity.ts": 1,
       "apps/nanocore/src/operation-error.ts": 1
     },
     "apps/nanocore/src/storage/workspace-materialization-records.ts": {
       "apps/nanocore/src/runtime/runtime-evidence.ts": 1,
       "apps/nanocore/src/storage/evidence-bundle-records.ts": 1
-    },
-    "apps/nanocore/src/storage/workspace-owner-records.ts": {
-      "apps/nanocore/src/auth/canonical-user-records.ts": 1
     },
     "apps/nanocore/src/storage/workspace-portable-file-state.ts": {
       "apps/nanocore/src/config/jsonc.ts": 1,
@@ -11015,7 +11010,6 @@
     },
     "apps/nanocore/src/storage/workspace-sharing-native.ts": {
       "apps/nanocore/src/audit-events.ts": 1,
-      "apps/nanocore/src/auth/user-disable-native.ts": 1,
       "apps/nanocore/src/operation-error.ts": 1,
       "apps/nanocore/src/storage/control-store-product-records.ts": 1,
       "apps/nanocore/src/storage/control-store-products.ts": 1
@@ -11038,7 +11032,6 @@
       "apps/nanocore/src/api-errors.ts": 1,
       "apps/nanocore/src/artifact-reviews.ts": 1,
       "apps/nanocore/src/audit-events.ts": 1,
-      "apps/nanocore/src/auth/middleware.ts": 1,
       "apps/nanocore/src/capability/usage-ledger.ts": 1,
       "apps/nanocore/src/catalog/catalog-portability.ts": 1,
       "apps/nanocore/src/config/jsonc.ts": 1,
@@ -11242,27 +11235,20 @@
     "apps/nanocore/src/workspace-operation-implementations.ts": {
       "apps/nanocore/src/app-dashboard.ts": 1,
       "apps/nanocore/src/artifact-catalog.ts": 1,
-      "apps/nanocore/src/auth/identity.ts": 1,
       "apps/nanocore/src/generative-kernel/errors.ts": 1,
       "apps/nanocore/src/knowledge/okf.ts": 1,
       "apps/nanocore/src/operation-composition.ts": 1,
       "apps/nanocore/src/operation-contract.ts": 1,
       "apps/nanocore/src/operation-error.ts": 1,
-      "apps/nanocore/src/retrieval-knowledge-adapter.ts": 1,
-      "apps/nanocore/src/workspace-membership.ts": 1
+      "apps/nanocore/src/retrieval-knowledge-adapter.ts": 1
     },
     "apps/nanocore/src/workspace-sharing-operations.ts": {
       "apps/nanocore/src/audit-events.ts": 1,
-      "apps/nanocore/src/auth/identity.ts": 1,
-      "apps/nanocore/src/auth/user-lifecycle.ts": 1,
       "apps/nanocore/src/bootstrap/readiness.ts": 1,
       "apps/nanocore/src/operation-composition.ts": 1,
       "apps/nanocore/src/operation-contract.ts": 1,
       "apps/nanocore/src/operation-error.ts": 1,
       "apps/nanocore/src/storage/control-store-products.ts": 1
-    },
-    "apps/nanocore/src/workspace-sharing.ts": {
-      "apps/nanocore/src/auth/canonical-user-records.ts": 1
     },
     "apps/nanocore/src/workspace/repository-ref.ts": {
       "apps/nanocore/src/operation-error.ts": 1

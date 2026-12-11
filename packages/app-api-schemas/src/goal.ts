@@ -142,6 +142,7 @@ export const GoalCompletionCandidateSchema = z.object({
 /** Terminal Goal disposition records the actual human decider. */
 export const GoalDispositionSchema = z.discriminatedUnion('kind', [
   z.object({ kind: z.literal('cancelled'), reason: text, actorId: UserIdSchema, at: z.string() }),
+  z.object({ kind: z.literal('failed'), reason: text, actorId: UserIdSchema, at: z.string() }),
   z.object({
     kind: z.literal('accepted'),
     candidate: GoalCompletionCandidateSchema,
@@ -173,6 +174,10 @@ export const GoalRecordSchema = z.object({
   ),
   proposedPlanVersionId: id.nullable(),
   activePlanVersionId: id.nullable(),
+  stopping: z
+    .object({ reason: text, actorId: UserIdSchema, at: z.string() })
+    .nullable()
+    .optional(),
   disposition: GoalDispositionSchema.nullable(),
   changeRevision: revision,
   consideredRevision: revision,
