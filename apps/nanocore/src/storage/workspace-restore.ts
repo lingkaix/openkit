@@ -96,7 +96,14 @@ async function entryExists(path: string): Promise<boolean> {
 async function listRelativeFiles(
   root: string,
   current = root
-): Promise<Array<{ readonly path: string; readonly bytes: number; readonly mode: number; readonly sha256: string }>> {
+): Promise<
+  Array<{
+    readonly path: string;
+    readonly bytes: number;
+    readonly mode: number;
+    readonly sha256: string;
+  }>
+> {
   const results: Array<{
     readonly path: string;
     readonly bytes: number;
@@ -114,7 +121,7 @@ async function listRelativeFiles(
         path: relative(root, full).replaceAll('\\', '/'),
         bytes: info.size,
         mode: info.mode & 0o777,
-        sha256: sha256Hex(content),
+        sha256: `sha256:${sha256Hex(content)}`,
       });
     }
   }
@@ -398,7 +405,10 @@ export async function moveInWorkspaceBackup(input: {
   readonly bundleRoot: string;
   readonly requestId: string;
   readonly targetOwnerId: string;
-  readonly memberMappings: readonly { readonly sourceAccountId: string; readonly targetAccountId: string }[];
+  readonly memberMappings: readonly {
+    readonly sourceAccountId: string;
+    readonly targetAccountId: string;
+  }[];
   readonly expectedRelease: WorkspaceBackupManifest['release'];
   readonly admission: WorkspaceBackupStageInput['admission'];
 }): Promise<WorkspaceSnapshotReport> {
@@ -457,7 +467,11 @@ export async function moveInWorkspaceBackup(input: {
         throw workspaceLifecycleConflict('Target MOVE Workspace is not in Restoring.');
       const root = join(input.dataRoot, 'workspaces', workspaceId);
       const targetDbPath = workspaceGenerationPath(root, workspaceId, 1);
-      const stageRoot = join(input.dataRoot, 'server/backups', `.move-in-${workspaceId}-${input.requestId}`);
+      const stageRoot = join(
+        input.dataRoot,
+        'server/backups',
+        `.move-in-${workspaceId}-${input.requestId}`
+      );
       try {
         await createPrivateMetadataDirectory(stageRoot);
         const candidate = join(stageRoot, 'workspaces', workspaceId);
@@ -715,7 +729,10 @@ export function createWorkspaceRestoreOperationImplementations(
   return {
     'workspace.recovery-finish': (input: SelectedInput, context: AdmittedOperationContext) =>
       invokeWorkspaceRecoveryOperation(() =>
-        finishWorkspaceRecoveryAtCore(workspaceSnapshotOperationPolicy(dependencies, context), input)
+        finishWorkspaceRecoveryAtCore(
+          workspaceSnapshotOperationPolicy(dependencies, context),
+          input
+        )
       ),
     'workspace.recovery-abandon': (input: SelectedInput, context: AdmittedOperationContext) =>
       invokeWorkspaceRecoveryOperation(() =>
