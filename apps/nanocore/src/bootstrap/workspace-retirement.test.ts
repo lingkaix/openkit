@@ -17,6 +17,7 @@ import { basename, dirname, isAbsolute, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Worker } from 'node:worker_threads';
 import { OPERATION_DEFINITIONS } from '@openkit/app-api-schemas';
+import { deriveEntityId } from '@openkit/protocol';
 import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createApp } from '../app.js';
@@ -39,7 +40,13 @@ import {
   getControlStoreWorkerClient,
   shutdownControlStoreWorkerClient,
 } from '../storage/control-store-worker-client.js';
-import { openCoreDb, openUserDb, openWorkspaceDb } from '../storage/db.js';
+import {
+  openAdmittedWorkspaceReadDb,
+  openCoreDb,
+  openUserDb,
+  openWorkspaceDb,
+  readWorkspaceLifecycle,
+} from '../storage/db.js';
 import { coreDbPath, userMemoryRoot, workspaceDbPath } from '../storage/fs-layout.js';
 import { applyMigrations, applyScopedMigrations } from '../storage/migrate.js';
 import { nativeProductScope } from '../storage/workspace-file-records.js';
@@ -47,8 +54,9 @@ import { verifyAndMigrateExistingScopedDatabases } from '../storage/workspace-st
 import { heldCommit, releaseCommit } from '../test-support/control-native-transport.js';
 import { testEntityId } from '../test-support/entity-ids.js';
 import { ensureLocalUser, FIXTURE_LOCAL_USER_ID } from '../test-support/local-user.js';
-import { ensureUserQuickChatWorkspace } from '../workspace-membership.js';
 import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
+import { ensureUserQuickChatWorkspace } from '../workspace-membership.js';
+import { getWorkspaceMember } from '../workspace-sharing.js';
 import { isScopeAdmitted } from './readiness.js';
 
 // Wrap the real native entry only to stop its actual FULL COMMIT before its reply.
@@ -159,11 +167,14 @@ async function fixture(fault: 'corrupt' | 'missing' | 'records', personal = fals
   );
   expect(isScopeAdmitted(dataRoot, 'workspace', workspaceId)).toBe(false);
   expect(isScopeAdmitted(dataRoot, 'workspace', siblingId)).toBe(true);
+  const published = readWorkspaceLifecycle(coreDb.sqlite, workspaceId);
+  expect(published).toMatchObject({ state: 'active', generation: 1 });
+  const revision = published!.revision;
   const request = {
     workspaceId,
     requestId: randomUUID(),
-    expectedRegistryRevision: 1,
-    confirmation: `retire-quarantined-workspace:${workspaceId}:1`,
+    expectedRegistryRevision: revision,
+    confirmation: `retire-quarantined-workspace:${workspaceId}:${revision}`,
   };
   const call = (operation: string, input: Record<string, unknown>, secret = admin.secret) =>
     app.request(`/api/app/operations/${operation}`, {
@@ -390,7 +401,7 @@ describe('retired registry consumers and retained Core migration', () => {
           retirement: {
             workspaceId: f.workspaceId,
             ownerUserId: FIXTURE_LOCAL_USER_ID,
-            registryRevision: 2,
+            registryRevision: f.request.expectedRegistryRevision + 1,
             status: 'retired',
             dataRetained: true,
             storageReclaimed: false,
@@ -476,7 +487,7 @@ describe('retired registry consumers and retained Core migration', () => {
         expect(replay.status, await replay.clone().text()).toBe(200);
         expect(await replay.json()).toMatchObject({
           retirement: {
-            registryRevision: 2,
+            registryRevision: f.request.expectedRegistryRevision + 1,
             status: 'retired',
             dataRetained: true,
             storageReclaimed: false,
@@ -591,7 +602,7 @@ describe('retired registry consumers and retained Core migration', () => {
         retirement: {
           workspaceId: f.workspaceId,
           ownerUserId: FIXTURE_LOCAL_USER_ID,
-          registryRevision: 2,
+          registryRevision: f.request.expectedRegistryRevision + 1,
           status: 'retired',
           dataRetained: true,
           storageReclaimed: false,
@@ -647,16 +658,46 @@ describe('retired registry consumers and retained Core migration', () => {
       f.coreDb.sqlite
         .prepare('SELECT status, revision FROM workspace_registry WHERE workspace_id = ?')
         .get(f.workspaceId)
-    ).toEqual({ status: 'active', revision: 1 });
+    ).toEqual({ status: 'active', revision: f.request.expectedRegistryRevision });
   });
 
-  it('retains an unpublished successor binding across Core reopen and a new authorized request', async () => {
+  it('retains the unpublished successor across reserve ACK loss and binds the User only at W1', async () => {
     const f = await fixture('missing', true);
     const response = await f.call('workspace.retire-quarantined', f.request);
     expect(response.status, await response.clone().text()).toBe(200);
     const retired = bytes(join(f.dataRoot, 'workspaces', f.workspaceId));
     const scope = nativeProductScope(f.dataRoot, { kind: 'server' });
     const database = `core:${coreDbPath(f.dataRoot)}`;
+    const reserved = deriveEntityId('ws', [
+      'personal-successor',
+      f.workspaceId,
+      FIXTURE_LOCAL_USER_ID,
+    ]);
+    expect(reserved).not.toBe(f.workspaceId);
+    const userBinding = (db = f.coreDb) =>
+      db.sqlite
+        .prepare('SELECT personal_workspace_id FROM users WHERE id = ?')
+        .pluck()
+        .get(FIXTURE_LOCAL_USER_ID);
+    const bindingBeforeReserve = userBinding();
+    const w1 = (db = f.coreDb) =>
+      db.sqlite
+        .prepare(`SELECT response_json FROM idempotency_requests
+        WHERE command_name = 'workspace.initialize' AND request_id = ?`)
+        .pluck()
+        .get(reserved.slice(3));
+    const readReservation = (db = f.coreDb) => ({
+      lifecycle: readWorkspaceLifecycle(db.sqlite, reserved),
+      member: getWorkspaceMember(db, reserved, FIXTURE_LOCAL_USER_ID),
+    });
+    const assertUnpublished = (db = f.coreDb) => {
+      expect(userBinding(db)).toBe(bindingBeforeReserve);
+      expect(w1(db)).toBeUndefined();
+      expect(() => openAdmittedWorkspaceReadDb(f.dataRoot, reserved).sqlite.close()).toThrow();
+      expect(existsSync(join(f.dataRoot, 'workspaces', reserved))).toBe(false);
+    };
+    expect([null, f.workspaceId]).toContain(bindingBeforeReserve);
+    expect(readReservation()).toEqual({ lifecycle: undefined, member: null });
     await getControlStoreWorkerClient().open({
       database,
       path: scope.path,
@@ -676,12 +717,22 @@ describe('retired registry consumers and retained Core migration', () => {
         userId: FIXTURE_LOCAL_USER_ID,
       })
     );
-    const reserved = f.coreDb.sqlite
-      .prepare('SELECT personal_workspace_id FROM users WHERE id = ?')
-      .pluck()
-      .get(FIXTURE_LOCAL_USER_ID) as string;
-    expect(reserved).not.toBe(f.workspaceId);
-    expect(existsSync(join(f.dataRoot, 'workspaces', reserved))).toBe(false);
+    const reservation = readReservation();
+    expect(reservation).toMatchObject({
+      lifecycle: {
+        state: 'restoring',
+        ownerId: FIXTURE_LOCAL_USER_ID,
+        generation: null,
+        revision: 1,
+      },
+      member: {
+        workspaceId: reserved,
+        userId: FIXTURE_LOCAL_USER_ID,
+        status: 'active',
+        isOwner: true,
+      },
+    });
+    assertUnpublished();
     expect(publication).not.toHaveBeenCalled();
     const post = posted.mock.calls.findLastIndex(
       ([message]) => (message as { database?: string }).database === database
@@ -703,21 +754,13 @@ describe('retired registry consumers and retained Core migration', () => {
         userId: FIXTURE_LOCAL_USER_ID,
       })
     ).rejects.toThrow();
-    expect(publication).toHaveBeenCalledTimes(1);
+    expect(publication).toHaveBeenCalledExactlyOnceWith(
+      FIXTURE_LOCAL_USER_ID,
+      expect.objectContaining({ workspaceId: reserved })
+    );
     publication.mockRestore();
-    const selectedId = f.coreDb.sqlite
-      .prepare('SELECT personal_workspace_id FROM users WHERE id = ?')
-      .pluck()
-      .get(FIXTURE_LOCAL_USER_ID) as string;
-    expect(selectedId).toMatch(/^ws_/);
-    expect(selectedId).toBe(reserved);
-    expect(selectedId).not.toBe(f.workspaceId);
-    expect(existsSync(join(f.dataRoot, 'workspaces', selectedId))).toBe(false);
-    expect(
-      f.coreDb.sqlite
-        .prepare('SELECT 1 FROM workspace_registry WHERE workspace_id = ?')
-        .get(selectedId)
-    ).toBeUndefined();
+    expect(readReservation()).toEqual(reservation);
+    assertUnpublished();
     expect(bytes(join(f.dataRoot, 'workspaces', f.workspaceId))).toEqual(retired);
 
     await shutdownControlStoreWorkerClient();
@@ -728,12 +771,8 @@ describe('retired registry consumers and retained Core migration', () => {
       if (coreDb.sqlite.open) coreDb.sqlite.close();
     });
     applyMigrations(coreDb);
-    expect(
-      coreDb.sqlite
-        .prepare('SELECT personal_workspace_id FROM users WHERE id = ?')
-        .pluck()
-        .get(FIXTURE_LOCAL_USER_ID)
-    ).toBe(selectedId);
+    expect(readReservation(coreDb)).toEqual(reservation);
+    assertUnpublished(coreDb);
     const store = new FsStore({ dataRoot: f.dataRoot });
     coreDb.sqlite.pragma('query_only = ON');
     // This is a new authorized request after the known pre-effect failure, not an inferred effect replay.
@@ -747,18 +786,22 @@ describe('retired registry consumers and retained Core migration', () => {
         .listWorkspaces()
         .filter(({ kind }) => kind === 'personal')
         .map(({ id }) => id)
-    ).toEqual([selectedId]);
-    expect(
-      coreDb.sqlite
-        .prepare('SELECT personal_workspace_id FROM users WHERE id = ?')
-        .pluck()
-        .get(FIXTURE_LOCAL_USER_ID)
-    ).toBe(selectedId);
+    ).toEqual([reserved]);
+    expect(userBinding(coreDb)).toBe(reserved);
+    expect(readReservation(coreDb)).toEqual({
+      lifecycle: expect.objectContaining({ state: 'active', generation: 1, revision: 2 }),
+      member: reservation.member,
+    });
+    expect(JSON.parse(w1(coreDb) as string)).toMatchObject({
+      workspaceId: reserved,
+      generation: 1,
+      revision: 2,
+    });
     expect(
       coreDb.sqlite
         .prepare('SELECT status, revision FROM workspace_registry WHERE workspace_id = ?')
         .get(f.workspaceId)
-    ).toEqual({ status: 'retired', revision: 2 });
+    ).toEqual({ status: 'retired', revision: f.request.expectedRegistryRevision + 1 });
     expect(existsSync(workspaceDbPath(f.dataRoot, f.workspaceId))).toBe(false);
     expect(bytes(join(f.dataRoot, 'workspaces', f.workspaceId))).toEqual(retired);
   });
@@ -845,11 +888,14 @@ describe('retired registry consumers and retained Core migration', () => {
       FsStore.validateFileAuthority(f.dataRoot)
     );
     expect(isScopeAdmitted(f.dataRoot, 'workspace', successorId)).toBe(false);
+    const successor = readWorkspaceLifecycle(f.coreDb.sqlite, successorId);
+    expect(successor).toMatchObject({ state: 'active', generation: 1, revision: 2 });
+    const successorRevision = successor!.revision;
     const second = await f.call('workspace.retire-quarantined', {
       workspaceId: successorId,
       requestId: randomUUID(),
-      expectedRegistryRevision: 1,
-      confirmation: `retire-quarantined-workspace:${successorId}:1`,
+      expectedRegistryRevision: successorRevision,
+      confirmation: `retire-quarantined-workspace:${successorId}:${successorRevision}`,
     });
     expect(second.status, await second.clone().text()).toBe(200);
     const successorBytes = bytes(join(f.dataRoot, 'workspaces', successorId));
@@ -881,12 +927,15 @@ describe('retired registry consumers and retained Core migration', () => {
         .map(({ id }) => id)
     ).toEqual([currentId]);
     expect(notebook.readRevision(notebook.publishedRevision())).toEqual(originalMemory);
-    for (const id of [f.workspaceId, successorId]) {
+    for (const [id, revision] of [
+      [f.workspaceId, f.request.expectedRegistryRevision],
+      [successorId, successorRevision],
+    ] as const) {
       expect(
         coreDb.sqlite
           .prepare('SELECT status, revision FROM workspace_registry WHERE workspace_id = ?')
           .get(id)
-      ).toEqual({ status: 'retired', revision: 2 });
+      ).toEqual({ status: 'retired', revision: revision + 1 });
       expect(existsSync(workspaceDbPath(f.dataRoot, id))).toBe(false);
     }
     expect(bytes(join(f.dataRoot, 'workspaces', f.workspaceId))).toEqual(retired);
