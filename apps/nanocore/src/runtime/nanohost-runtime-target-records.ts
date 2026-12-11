@@ -490,6 +490,28 @@ export function fenceNanoHostRuntimeTargetAfterRestart(
   );
 }
 
+/** True when a newer heartbeat or an unelapsed monotonic lease supersedes this expiry. */
+export function nanoHostLeaseStillHeld(
+  latestObservedAt: string,
+  input: {
+    readonly observedAt: string;
+    readonly expectedObservedAt?: string | undefined;
+    readonly leaseTtlMs?: number | undefined;
+  }
+): boolean {
+  if (input.expectedObservedAt !== undefined && latestObservedAt > input.expectedObservedAt) {
+    return true;
+  }
+  if (input.leaseTtlMs !== undefined) {
+    const lastMs = Date.parse(latestObservedAt);
+    const nowMs = Date.parse(input.observedAt);
+    if (Number.isFinite(lastMs) && Number.isFinite(nowMs) && nowMs - lastMs < input.leaseTtlMs) {
+      return true;
+    }
+  }
+  return false;
+}
+
 /** Transitions Host Online -> Unreachable (H1) on monotonic lease_ttl expiry after checking deadline & newer heartbeats. */
 export function expireNanoHostRuntimeTargetLease(
   owner: NanoHostRuntimeTargetDb,
@@ -512,23 +534,15 @@ export function expireNanoHostRuntimeTargetLease(
       if (currentState !== 'Online') {
         return { kind: 'idempotent', value: requireNanoHostRuntimeTarget(owner, input.targetId) };
       }
-      // A newer heartbeat or readiness observation supersedes this stale expiry timer.
+      // A newer heartbeat or an unelapsed lease supersedes this stale expiry timer.
       if (
-        input.expectedObservedAt !== undefined &&
-        current.observed_at > input.expectedObservedAt
+        nanoHostLeaseStillHeld(current.observed_at, {
+          observedAt: input.observedAt,
+          expectedObservedAt: input.expectedObservedAt,
+          leaseTtlMs: input.leaseTtlMs,
+        })
       ) {
         return { kind: 'idempotent', value: requireNanoHostRuntimeTarget(owner, input.targetId) };
-      }
-      if (input.leaseTtlMs !== undefined) {
-        const lastMs = Date.parse(current.observed_at);
-        const nowMs = Date.parse(input.observedAt);
-        if (
-          Number.isFinite(lastMs) &&
-          Number.isFinite(nowMs) &&
-          nowMs - lastMs < input.leaseTtlMs
-        ) {
-          return { kind: 'idempotent', value: requireNanoHostRuntimeTarget(owner, input.targetId) };
-        }
       }
       return { kind: 'proceed', evidence: current };
     },

@@ -779,7 +779,8 @@ function recordConnectionDeliveryReceipt(
   seen: SeenConnectionDeliveries,
   physicalConnection: object,
   occurrenceKey: string,
-  receipt: NanoHostConnectionDeliveryReceipt
+  receipt: NanoHostConnectionDeliveryReceipt,
+  settledFileExports?: Map<string, NanoHostConnectionDeliveryReceipt>
 ): void {
   let map = seen.get(physicalConnection);
   if (!map) {
@@ -787,6 +788,13 @@ function recordConnectionDeliveryReceipt(
     seen.set(physicalConnection, map);
   }
   map.set(occurrenceKey, receipt);
+  if (
+    occurrenceKey.startsWith('file.export:') &&
+    settledFileExports &&
+    !settledFileExports.has(occurrenceKey)
+  ) {
+    settledFileExports.set(occurrenceKey, receipt);
+  }
 }
 
 /** Exact immutable identity of one completely verified raw file result. */
@@ -922,6 +930,7 @@ export function createNanoHostSessionDispatch(
 ): NanoHostSessionDispatch {
   const pendingEffects = new Map<string, PendingNanoHostEffect>();
   const seenConnectionDeliveries: SeenConnectionDeliveries = new WeakMap();
+  const settledFileExports = new Map<string, NanoHostConnectionDeliveryReceipt>();
   const readyPhysicalConnections = new WeakMap<object, NanoHostPhysicalReadiness>();
   // A completed poll distinguishes a live connection from a poll-first successor.
   const completedEffectPollConnections = new WeakSet<object>();
@@ -933,6 +942,37 @@ export function createNanoHostSessionDispatch(
   let hostLeaseTimer: ReturnType<typeof setTimeout> | null = null;
   let activeLeaseTarget: NanoHostReadinessRuntimeTarget | null = null;
 
+  function scheduleHostLeaseTimer(delayMs: number, armedObservedAt: string): void {
+    if (hostLeaseTimer) clearTimeout(hostLeaseTimer);
+    hostLeaseTimer = setTimeout(() => {
+      hostLeaseTimer = null;
+      const target = activeLeaseTarget;
+      if (!target?.nativeStorage || lastHostHeartbeatObservedAt !== armedObservedAt) return;
+      const remaining = () => hostLeaseTtlMs - (performance.now() - lastHostHeartbeatMonoMs);
+      if (remaining() > 0) {
+        scheduleHostLeaseTimer(remaining(), armedObservedAt);
+        return;
+      }
+      const reschedule = () => {
+        if (lastHostHeartbeatObservedAt !== armedObservedAt) return;
+        scheduleHostLeaseTimer(Math.max(remaining(), 1), armedObservedAt);
+      };
+      void transitionAdmittedNanoHostRuntimeTarget(target.nativeStorage, {
+        kind: 'lease-expired',
+        targetId: target.targetId,
+        observedAt: new Date().toISOString(),
+        expectedObservedAt: armedObservedAt,
+        leaseTtlMs: hostLeaseTtlMs,
+      }).then(
+        (result) => {
+          if (result.state !== 'ready') reschedule();
+        },
+        () => reschedule()
+      );
+    }, delayMs);
+    hostLeaseTimer.unref?.();
+  }
+
   function refreshHostLeaseTimer(
     runtimeTarget: NanoHostReadinessRuntimeTarget,
     observedAt: string
@@ -940,24 +980,7 @@ export function createNanoHostSessionDispatch(
     activeLeaseTarget = runtimeTarget;
     lastHostHeartbeatMonoMs = performance.now();
     lastHostHeartbeatObservedAt = observedAt;
-    if (hostLeaseTimer) {
-      clearTimeout(hostLeaseTimer);
-    }
-    const armedObservedAt = observedAt;
-    hostLeaseTimer = setTimeout(() => {
-      hostLeaseTimer = null;
-      const target = activeLeaseTarget;
-      if (!target?.nativeStorage || lastHostHeartbeatObservedAt !== armedObservedAt) return;
-      if (performance.now() - lastHostHeartbeatMonoMs < hostLeaseTtlMs) return;
-      void transitionAdmittedNanoHostRuntimeTarget(target.nativeStorage, {
-        kind: 'lease-expired',
-        targetId: target.targetId,
-        observedAt: new Date().toISOString(),
-        expectedObservedAt: armedObservedAt,
-        leaseTtlMs: hostLeaseTtlMs,
-      }).catch(() => undefined);
-    }, hostLeaseTtlMs);
-    hostLeaseTimer.unref?.();
+    scheduleHostLeaseTimer(hostLeaseTtlMs, observedAt);
   }
   const requireImageDecidingStorage = () => {
     if (!input.settlePreparedImage)
@@ -1797,6 +1820,11 @@ export function createNanoHostSessionDispatch(
       const priorConnectionEffects = [...pendingEffects.values()].filter(
         (candidate) =>
           candidate.operation !== 'sandbox.create' &&
+          !(
+            candidate.operation === 'file.export' &&
+            candidate.originPhysicalEpoch !== undefined &&
+            candidate.originPhysicalEpoch === pollingPhysicalEpoch
+          ) &&
           !candidate.retirementInspection &&
           (candidate.resultOnlyGroup?.consumption ?? candidate.consumption)?.connection !==
             physicalConnection &&
@@ -2379,6 +2407,7 @@ export function createNanoHostSessionDispatch(
         readyPhysicalConnections,
         pendingEffects,
         seenConnectionDeliveries,
+        settledFileExports,
         physicalConnection,
         operation,
         result,
@@ -2415,6 +2444,7 @@ export function createNanoHostSessionDispatch(
         requireEffectReadiness,
         pendingEffects,
         seenConnectionDeliveries,
+        settledFileExports,
         physicalConnection,
         request
       );
@@ -2615,6 +2645,7 @@ async function settleNanoHostFileExport(
   assertCarriage: (physicalConnection: object) => NanoHostPhysicalReadiness,
   pendingEffects: PendingNanoHostEffects,
   seenConnectionDeliveries: SeenConnectionDeliveries,
+  settledFileExports: Map<string, NanoHostConnectionDeliveryReceipt>,
   physicalConnection: object,
   request: Request
 ): Promise<void> {
@@ -2634,7 +2665,30 @@ async function settleNanoHostFileExport(
   } else if (seenOnConnection) {
     throw effectTransportError(409, 'NanoHost file export cannot retry on one generation.');
   } else {
-    throw effectTransportError(409, 'NanoHost file export has no matching pending request.');
+    const settled = settledFileExports.get(key);
+    const fileResult = settled?.fileResult;
+    if (
+      fileResult &&
+      fileResult.byteLength === metadata.byteLength &&
+      fileResult.relativePath === metadata.relativePath &&
+      fileResult.sha256 === metadata.sha256 &&
+      fileResult.slot === metadata.slot
+    ) {
+      recordConnectionDeliveryReceipt(
+        seenConnectionDeliveries,
+        physicalConnection,
+        key,
+        settled,
+        settledFileExports
+      );
+      return;
+    }
+    throw effectTransportError(
+      409,
+      settled
+        ? 'NanoHost file export result conflicts with its original.'
+        : 'NanoHost file export has no matching pending request.'
+    );
   }
 
   const stage = () =>
@@ -2674,10 +2728,16 @@ async function settleNanoHostFileExport(
     await pending.consumeResult?.(result);
     assertOccurrence();
     removePendingEffectGroup(pendingEffects, 'file.export', pending);
-    recordConnectionDeliveryReceipt(seenConnectionDeliveries, physicalConnection, key, {
-      fileResult: metadata,
-      resultJson: JSON.stringify(metadata),
-    });
+    recordConnectionDeliveryReceipt(
+      seenConnectionDeliveries,
+      physicalConnection,
+      key,
+      {
+        fileResult: metadata,
+        resultJson: JSON.stringify(metadata),
+      },
+      settledFileExports
+    );
     recordNanoHostEffectAcceptance(request.headers);
     if (!pending.fileExportAbandoned) pending.resolve(result);
   });
@@ -2861,6 +2921,7 @@ async function settleNanoHostCorrelatedResult(
   readyPhysicalConnections: WeakMap<object, NanoHostPhysicalReadiness>,
   pendingEffects: PendingNanoHostEffects,
   seenConnectionDeliveries: SeenConnectionDeliveries,
+  settledFileExports: Map<string, NanoHostConnectionDeliveryReceipt>,
   physicalConnection: object,
   operation: NanoHostEffectOperation,
   result: Readonly<Record<string, unknown>>,
@@ -3156,6 +3217,23 @@ async function settleNanoHostCorrelatedResult(
       )
     )
       return;
+    if (operation === 'file.export') {
+      const settled = settledFileExports.get(key);
+      if (settled?.resultJson === resultJson) {
+        assertResultReadiness();
+        recordConnectionDeliveryReceipt(
+          seenConnectionDeliveries,
+          physicalConnection,
+          key,
+          { resultJson },
+          settledFileExports
+        );
+        return;
+      }
+      if (settled) {
+        throw effectTransportError(409, 'NanoHost file export result conflicts with its original.');
+      }
+    }
     throw new Error('NanoHost effect result does not match a pending request.');
   }
   if (!pending.accepted && !pending.resultOnlyGroup)
@@ -3367,9 +3445,13 @@ async function settleNanoHostCorrelatedResult(
     }
     assertOccurrence();
     removePendingEffectGroup(pendingEffects, operation, pending, false);
-    recordConnectionDeliveryReceipt(seenConnectionDeliveries, physicalConnection, key, {
-      resultJson,
-    });
+    recordConnectionDeliveryReceipt(
+      seenConnectionDeliveries,
+      physicalConnection,
+      key,
+      { resultJson },
+      settledFileExports
+    );
     pending.resolve(
       pending.resultOnlyGroup ? { kind: operation, result: callerResult } : callerResult
     );
