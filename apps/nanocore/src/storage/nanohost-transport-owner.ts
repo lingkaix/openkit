@@ -91,7 +91,7 @@ export interface AdmittedNanoHostTransportStorage {
     transport(input: ControlNanoHostTransportInput): Promise<ControlNanoHostTransportResult>;
     harnessLifecycle(
       input: z.output<typeof ControlHarnessLifecycleInputSchema.nanoHostLocal>
-    ): Promise<void>;
+    ): Promise<void | string>;
     transitionRuntimeTarget(
       kernel: NanoHostRuntimeTargetEpochKernel,
       original: NanoHostRuntimeTargetTransition

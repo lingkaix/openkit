@@ -6921,12 +6921,20 @@ function applyWorkerRetirementCoverage(
       : bytes === undefined
         ? ('inspect_unreadable' as const)
         : ('lost' as const);
+    const { requestId: stopRequestId, ...stopReceipt } = proof.stop;
     completeSandboxStopAtomicInTransaction(db.sqlite, {
       sandboxBindingRef: original.sandboxBindingRef,
       sandboxRuntimeId: placement.incarnationId,
       originPhysicalEpoch: original.originPhysicalEpoch,
       workspaceCleanupReadbackVerified: true,
-      proofKind: 'stopped_ack',
+      proofKind: stopReceipt.proofKind === 'exact' ? 'stopped_ack' : 'host_fence_or_watermark',
+      ...(stopReceipt.proofKind === 'exact'
+        ? {
+            stopRequestId,
+            receiptDigest: commandInputHash(stopReceipt),
+            workspaceStopJournalVerified: true,
+          }
+        : {}),
       storageSettlement: {
         storageRef: storage.storageRef,
         expectedRevision: storage.revision,

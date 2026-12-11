@@ -5,19 +5,22 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { getRequestListener } from '@hono/node-server';
 import { Hono } from 'hono';
-import { expect, it, onTestFinished } from 'vitest';
+import { expect, it, onTestFinished, vi } from 'vitest';
 import type { AuthVariables } from '../auth/middleware.js';
 import {
   createNanoHostTransportSessionAuthority,
   readNanoHostPhysicalConnectionContext,
 } from '../auth/nanohost-transport-session.js';
-import { openNanoHostTestOwner } from '../test-support/nanohost-owner.js';
+import { recordDurableOriginalCommitInTransaction } from '../storage/lifecycle-commit-p03.js';
 import {
   allocateSandboxInTransaction,
   settleAllocatedSandboxInTransaction,
 } from '../storage/sandbox-allocation-native.js';
 import { testEntityId } from '../test-support/entity-ids.js';
+import { openNanoHostTestOwner } from '../test-support/nanohost-owner.js';
+import { testNanoHostReadiness } from '../test-support/nanohost-readiness.js';
 import {
+  readTestNanoHostSandboxOriginEpoch,
   setTestNanoHostSandboxSlots,
   testVolumeAllocation,
 } from '../test-support/sandbox-volume-fixture.js';
@@ -25,8 +28,9 @@ import {
   createStockNanoHostPeer,
   TEST_CREATE_RECEIPT_STORE_ID,
 } from '../test-support/stock-nanohost-peer.js';
-import { testNanoHostReadiness } from '../test-support/nanohost-readiness.js';
 import { closeTestCoreDb, createTestCoreDb } from '../test-support/store.js';
+import * as attempts from './execution-attempts.js';
+import { bindCreateReceiptRecovery } from './nanohost-create-settlement.js';
 import {
   createNanoHostEffectRequest,
   nanoHostBackendSessionId,
@@ -53,6 +57,52 @@ const paths = {
   receiptPoll: '/api/nanohost/transport/receipts/poll',
   receiptReport: '/api/nanohost/transport/receipts/report',
 };
+
+it('rr-s1-commit-path h: acknowledges an all-settled Create page without reading Core', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'openkit-settled-receipt-'));
+  const coreDb = createTestCoreDb(root);
+  const native = openNanoHostTestOwner();
+  const readOpenAttempts = vi.spyOn(attempts, 'listOpenSchedulerExecutionAttempts');
+  onTestFinished(() => {
+    readOpenAttempts.mockRestore();
+    closeTestCoreDb(coreDb);
+    rmSync(root, { recursive: true, force: true });
+  });
+  const requestId = digestHex;
+  native.setup((sqlite) => {
+    recordDurableOriginalCommitInTransaction(sqlite, {
+      originalKey: `create-settle:${requestId}`,
+      ownerModule: 'Execution',
+      objectName: 'Sandbox',
+      requestId,
+      committedState: 'Ready',
+      intent: { requestId },
+      committedAt: '2026-11-21T00:00:00.000Z',
+    });
+  });
+  let nativeReads = 0;
+  const decision = await bindCreateReceiptRecovery(() => undefined)({
+    coreDb,
+    target: {
+      targetId: 'receipt-host',
+      identityId: 'receipt-host',
+      deploymentId: 'receipt-deployment',
+    },
+    currentPhysicalEpoch: epoch,
+    readNative: (read) => {
+      nativeReads++;
+      const result = native.storage.owner.read(read);
+      if (result.state !== 'ready') throw new Error('Test NanoHost reader unavailable.');
+      return result.value;
+    },
+    retained: [{ requestId, attemptId: 'settled-attempt' }],
+    seen: new Set(),
+    budget: 8,
+  });
+  expect(decision).toEqual({ ackRequestIds: [requestId], queries: [] });
+  expect(nativeReads).toBe(1);
+  expect(readOpenAttempts).not.toHaveBeenCalled();
+});
 
 async function createReceiptTransport() {
   const root = mkdtempSync(join(tmpdir(), 'openkit-create-receipt-'));
@@ -283,13 +333,7 @@ it('H2/P1 (lane C 13): a normal close and same-Epoch inventory reattach allow a 
     expect(allocated.status, allocated.body).toBe(204);
     await expect(pending).resolves.toMatchObject({ state: 'created', receiptPhysicalEpoch: epoch });
     expect(f.peer.providerCreateCalls()).toBe(1);
-    expect(
-      f.nanoHost.sqlite
-        .prepare(`SELECT origin_physical_epoch FROM sandbox_runtime_records
-      WHERE sandbox_runtime_id = ?`)
-        .pluck()
-        .get(residentId)
-    ).toBe(epoch);
+    expect(readTestNanoHostSandboxOriginEpoch(f.nanoHost.storage, residentId)).toBe(epoch);
   } finally {
     signal.abort();
   }

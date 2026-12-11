@@ -7,7 +7,10 @@ import {
   releaseWorkerStorageAttachment,
   type WorkerStorageTarget,
 } from '../runtime/worker-storage-binding-records.js';
-import { commitInSingleFileTransaction } from './lifecycle-commit-p03.js';
+import {
+  commitInSingleFileTransaction,
+  readDurableOriginalCommitByKey,
+} from './lifecycle-commit-p03.js';
 import { closeSandboxParticipantInTransaction } from './sandbox-participant-native.js';
 
 const DEFAULT_STOP_DEADLINE_MS = 60_000;
@@ -172,6 +175,10 @@ export function completeSandboxStopAtomicInTransaction(
     readonly originPhysicalEpoch?: string;
     readonly workspaceCleanupReadbackVerified: boolean;
     readonly proofKind: 'stopped_ack' | 'host_fence_or_watermark';
+    readonly stopRequestId?: string;
+    readonly receiptDigest?: string;
+    /** Only the existing retirement owner may supply its verified Workspace Stop journal. */
+    readonly workspaceStopJournalVerified?: boolean;
     readonly storageSettlement?: {
       readonly storageRef: string;
       readonly expectedRevision: number;
@@ -186,13 +193,17 @@ export function completeSandboxStopAtomicInTransaction(
   if (!input.workspaceCleanupReadbackVerified) {
     throw new Error('D14: Sandbox S12/S13 requires verified Workspace cleanup readback.');
   }
+  if ((input.stopRequestId === undefined) !== (input.receiptDigest === undefined)) {
+    throw new Error('Stop completion requires both the original request and receipt digest.');
+  }
   commitInSingleFileTransaction(
     sqlite,
     (db) => {
       const row = db
         .prepare(
           `SELECT sandbox_runtime_id AS sandboxRuntimeId, sandbox_binding_ref AS sandboxBindingRef,
-                  origin_physical_epoch AS originPhysicalEpoch, lifecycle_state AS lifecycleState
+                  origin_physical_epoch AS originPhysicalEpoch, lifecycle_state AS lifecycleState,
+                  stop_request_id AS stopRequestId
            FROM sandbox_runtime_records
            WHERE (? IS NOT NULL AND sandbox_runtime_id = ?)
               OR (? IS NULL AND sandbox_binding_ref = ?)`
@@ -208,12 +219,37 @@ export function completeSandboxStopAtomicInTransaction(
             readonly sandboxBindingRef: string;
             readonly originPhysicalEpoch: string;
             readonly lifecycleState: string;
+            readonly stopRequestId: string | null;
           }
         | undefined;
-      if (!row || row.lifecycleState === 'stopped') {
+      if (
+        !row ||
+        (input.originPhysicalEpoch && row.originPhysicalEpoch !== input.originPhysicalEpoch)
+      ) {
         return { kind: 'idempotent', value: undefined };
       }
-      if (input.originPhysicalEpoch && row.originPhysicalEpoch !== input.originPhysicalEpoch) {
+      const physicalStopRecorded = /^[0-9a-f]{64}$/.test(row.stopRequestId ?? '');
+      if (physicalStopRecorded && input.proofKind === 'stopped_ack' && !input.stopRequestId) {
+        throw new Error('StoppedAck must name the retained physical Stop.');
+      }
+      // A local fence/pin never carried the physical Stop. A real request cannot be replaced.
+      const workspaceProvedOriginal =
+        input.workspaceStopJournalVerified === true && !physicalStopRecorded;
+      if (
+        input.stopRequestId !== undefined &&
+        ((!workspaceProvedOriginal && input.stopRequestId !== row.stopRequestId) ||
+          input.sandboxBindingRef !== row.sandboxBindingRef)
+      ) {
+        throw new Error('Stop completion conflicts with the original Stop.');
+      }
+      const originalKey = `stop-complete:${input.stopRequestId ?? row.sandboxRuntimeId}`;
+      if (row.lifecycleState === 'stopped') {
+        if (
+          input.receiptDigest &&
+          readDurableOriginalCommitByKey(db, originalKey)?.receiptDigest !== input.receiptDigest
+        ) {
+          throw new Error('Stop completion conflicts with the retained Host receipt.');
+        }
         return { kind: 'idempotent', value: undefined };
       }
       const sandboxLocator = nanoHostSandboxId(row.sandboxRuntimeId);
@@ -228,7 +264,10 @@ export function completeSandboxStopAtomicInTransaction(
         readonly state: 'claimed' | 'closing';
       }>;
       const fromLost = row.lifecycleState === 'lost' || row.lifecycleState === 'failed';
-      return { kind: 'proceed', evidence: { row, sandboxLocator, closingMembers, fromLost } };
+      return {
+        kind: 'proceed',
+        evidence: { row, sandboxLocator, closingMembers, fromLost, originalKey },
+      };
     },
     ({ row, sandboxLocator, closingMembers, fromLost }) => {
       const versionEvidence = {
@@ -312,9 +351,10 @@ export function completeSandboxStopAtomicInTransaction(
       db.prepare(
         `UPDATE sandbox_runtime_records
          SET lifecycle_state = 'stopped', health_state = 'unknown', drain_state = 'draining',
-             cleanup_state = 'clean', whole_retirement_pinned = 0, updated_at = ?
+             cleanup_state = 'clean', whole_retirement_pinned = 0,
+             stop_request_id = COALESCE(?, stop_request_id), updated_at = ?
          WHERE sandbox_runtime_id = ? AND lifecycle_state = ?`
-      ).run(input.timestamp, row.sandboxRuntimeId, row.lifecycleState);
+      ).run(input.stopRequestId ?? null, input.timestamp, row.sandboxRuntimeId, row.lifecycleState);
 
       for (const member of closingMembers) {
         if (member.state === 'claimed') {
@@ -405,8 +445,10 @@ export function completeSandboxStopAtomicInTransaction(
         }
       }
     },
-    ({ row, fromLost }) => ({
-      originalKey: `stop-complete:${row.sandboxRuntimeId}`,
+    ({ row, fromLost, originalKey }) => ({
+      originalKey,
+      ...(input.stopRequestId ? { requestId: input.stopRequestId } : {}),
+      ...(input.receiptDigest ? { receiptDigest: input.receiptDigest } : {}),
       ownerModule: 'Execution' as const,
       objectName: 'Sandbox',
       edgeId: fromLost ? 'S13' : 'S12',

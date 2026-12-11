@@ -701,7 +701,7 @@ export const bindCreateReceiptRecovery =
     // C8 fast path: read the NanoHost ledger directly by original requestId BEFORE any attempt scan
     // or Workspace DB open (r27, standing rule: no sync Workspace DB open on settled receipts).
     const ackRequestIds: string[] = [];
-    const unackedRetained: typeof retained[number][] = [];
+    const unackedRetained: (typeof retained)[number][] = [];
     for (const key of retained) {
       try {
         const durableCommit = readNative((sqlite) =>
@@ -715,6 +715,10 @@ export const bindCreateReceiptRecovery =
         // Unreadable NanoHost ledger falls through to ordinary retained verification below.
       }
       unackedRetained.push(key);
+    }
+    // A nonempty settled page is an ACK, not a request to discover unrelated attempts.
+    if (retained.length > 0 && unackedRetained.length === 0) {
+      return { queries: [], ackRequestIds };
     }
     const queries: CreateReceiptRecoveryLookup[] = [];
     for (const attempt of budget > 0 ? listOpenSchedulerExecutionAttempts(coreDb) : []) {

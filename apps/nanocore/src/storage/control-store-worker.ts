@@ -2273,6 +2273,12 @@ function applyNanoHostOwnerMutation(
       )
         throw new ControlProductPreconditionError();
       const value = applyControlHarnessLifecycle({ sqlite }, mutation.input);
+      if (mutation.input.kind === 'sandbox.reserve-delete-repeat') {
+        if (typeof value !== 'string' || value === 'settled' || value === 'replayed') {
+          throw new ControlProductPreconditionError();
+        }
+        return { kind: mutation.kind, value };
+      }
       if (value !== null) throw new ControlProductPreconditionError();
       return { kind: mutation.kind, value };
     }
@@ -2679,40 +2685,62 @@ function applyNanoHostOwnerMutation(
       });
     }
     case 'worker-storage-binding': {
-      const reservation = mutation.reservation;
-      if (reservation) {
-        const { coreIdentity, ...original } = reservation;
-        return withNanoHostCore(owner, coreIdentity, (coreDb) => ({
-          kind: mutation.kind,
-          value: applyControlWorkerStorageBinding({ sqlite }, mutation.input, {
+      const { reservation, attachmentAuthority: authority } = mutation;
+      const original = reservation ?? authority;
+      if (original) {
+        return withNanoHostCore(owner, original.coreIdentity, (coreDb) => {
+          const attempt = requireSchedulerExecutionAttempt(coreDb, original.attemptId);
+          const workspace = readWorkspaceLifecycle(coreDb.sqlite, attempt.workspaceId);
+          const admitted = {
             coreDb,
-            // The Native dispatcher joins the two owners without an M6-to-M4 dependency.
-            pinOriginalReservation(binding) {
-              if (!binding.currentAgentSessionId || !binding.currentThreadId)
-                throw new ControlProductPreconditionError();
-              try {
-                pinNanoHostOriginalReservation({ sqlite }, coreDb, {
-                  ...original,
-                  workspaceId: binding.workspaceId,
-                  agentSessionId: binding.currentAgentSessionId,
-                  threadId: binding.currentThreadId,
-                  runtimeTargetId: binding.runtimeTargetId,
-                  attachment: {
-                    kind: 'attached',
-                    volumeId: binding.storageRef,
-                    volumeGeneration: binding.attachmentGeneration,
-                    storageRef: binding.storageRef,
-                    attachmentGeneration: binding.attachmentGeneration,
-                  },
-                });
-              } catch (error) {
-                if (error instanceof BackendSessionRefusal)
-                  throw new WorkerStorageBindingError('revision_conflict', error.message);
-                throw error;
-              }
-            },
-          }),
-        }));
+            attemptId: attempt.attemptId,
+            liveCreateAuthority:
+              attempt.phase === 'open' &&
+              attempt.backendId === 'nanohost' &&
+              attempt.terminalCause === null &&
+              attempt.deadline === null &&
+              workspace?.state === 'active',
+          };
+          if (!reservation) {
+            return {
+              kind: mutation.kind,
+              value: applyControlWorkerStorageBinding({ sqlite }, mutation.input, admitted),
+            };
+          }
+          return {
+            kind: mutation.kind,
+            value: applyControlWorkerStorageBinding({ sqlite }, mutation.input, {
+              ...admitted,
+              // The Native dispatcher joins the two owners without an M6-to-M4 dependency.
+              pinOriginalReservation(binding) {
+                if (!binding.currentAgentSessionId || !binding.currentThreadId)
+                  throw new ControlProductPreconditionError();
+                try {
+                  pinNanoHostOriginalReservation({ sqlite }, coreDb, {
+                    attemptId: reservation.attemptId,
+                    incarnationId: reservation.incarnationId,
+                    sandboxId: reservation.sandboxId,
+                    workspaceId: binding.workspaceId,
+                    agentSessionId: binding.currentAgentSessionId,
+                    threadId: binding.currentThreadId,
+                    runtimeTargetId: binding.runtimeTargetId,
+                    attachment: {
+                      kind: 'attached',
+                      volumeId: binding.storageRef,
+                      volumeGeneration: binding.attachmentGeneration,
+                      storageRef: binding.storageRef,
+                      attachmentGeneration: binding.attachmentGeneration,
+                    },
+                  });
+                } catch (error) {
+                  if (error instanceof BackendSessionRefusal)
+                    throw new WorkerStorageBindingError('revision_conflict', error.message);
+                  throw error;
+                }
+              },
+            }),
+          };
+        });
       }
       return {
         kind: mutation.kind,

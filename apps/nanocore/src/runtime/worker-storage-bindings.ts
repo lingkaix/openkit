@@ -10,7 +10,10 @@ import {
 } from '../storage/lifecycle-commit-p03.js';
 import { requireNanoHostObservation } from '../storage/nanohost-observation.js';
 import type { AdmittedNanoHostTransportStorage } from '../storage/nanohost-transport-owner.js';
-import { readCommittedAllocationByCreateKey } from '../storage/sandbox-allocation-read.js';
+import {
+  type OriginalAllocationReadbackKey,
+  readCommittedAllocationByCreateKey,
+} from '../storage/sandbox-allocation-read.js';
 import { nativeProductScope } from '../storage/workspace-file-records.js';
 import {
   getNanoHostRuntimeTarget,
@@ -28,6 +31,7 @@ import {
   wipeDeletedWorkspaceVolumes,
   workerStorageSchedulerRows,
 } from './worker-storage-binding-records.js';
+
 export { wipeDeletedWorkspaceVolumes };
 
 type WorkerStorageAttachmentCommand = Extract<
@@ -246,24 +250,23 @@ export function isProvedPreAllocationFailure(error: unknown): boolean {
 /** Executes a coupled V1 + Sandbox(Allocating) post via P03 original-key readback (A3). */
 async function publishAllocationWithReadback(
   coreDb: CoreDb,
-  _owner: AdmittedWorkerStorageAttachment | undefined,
   post: () => Promise<WorkerStorageBinding>,
-  key: {
-    readonly storageRef: string;
-    readonly createRequestId: string;
-    readonly sandboxRuntimeId: string;
-    readonly sandboxBindingRef: string;
-    readonly expectedGeneration: number;
-  }
+  key: OriginalAllocationReadbackKey
 ): Promise<WorkerStorageBinding> {
+  const readOriginal = () =>
+    requireNanoHostObservation(coreDb, (sqlite) => readCommittedAllocationByCreateKey(sqlite, key));
+  // A replay does not ask for a new reservation or a current allocation grant.
+  let original: ReturnType<typeof readOriginal> | undefined;
+  try {
+    original = readOriginal();
+  } catch {
+    // An unreadable owner is not proof of the original. Preserve normal admission for a new post.
+  }
+  if (original?.kind === 'committed') return original.value;
   const outcome = await executeRegisteredCommitWithReadback({
-    originalKey: `${key.storageRef}:${key.createRequestId}`,
+    originalKey: `create:${key.createRequestId}`,
     postRegisteredMutation: post,
-    // S-1 / A3: read back directly from durable SQLite by original key, never through the failed owner call.
-    readBackByOriginalKey: () =>
-      requireNanoHostObservation(coreDb, (sqlite) =>
-        readCommittedAllocationByCreateKey(sqlite, key)
-      ),
+    readBackByOriginalKey: readOriginal,
   });
   if (outcome.status === 'committed') {
     return outcome.committed;
@@ -285,34 +288,33 @@ export async function createAndReserveWorkerStorageAttachment(
 ): Promise<WorkerStorageBinding> {
   const { authorizeContributor, ...facts } = input;
   const snapshot = { ...structuredClone(facts), authorizeContributor };
-  const publish = await prepareAttachmentPublisher(coreDb, owner, authorizeContributor);
-  const storageRef = snapshot.storageRef ?? allocateEntityId('wst');
-  const now = snapshot.now ?? new Date().toISOString();
-  const admitted = admittedSelection(
-    { storageRef, workspaceId: snapshot.workspaceId, contributors: [], attachmentGeneration: 0 },
-    snapshot,
-    now,
-    1
-  );
   return publishAllocationWithReadback(
     coreDb,
-    owner,
-    () =>
-      publish(
+    async () => {
+      const publish = await prepareAttachmentPublisher(coreDb, owner, authorizeContributor);
+      const storageRef = snapshot.storageRef ?? allocateEntityId('wst');
+      const now = snapshot.now ?? new Date().toISOString();
+      const admitted = admittedSelection(
         {
-          ...admitted.input,
           storageRef,
-          expectedRevision: 1,
-          kind: 'create-and-reserve',
+          workspaceId: snapshot.workspaceId,
+          contributors: [],
+          attachmentGeneration: 0,
         },
+        snapshot,
+        now,
+        1
+      );
+      return publish(
+        { ...admitted.input, storageRef, expectedRevision: 1, kind: 'create-and-reserve' },
         null,
         admitted.contributors
-      ),
+      );
+    },
     {
-      storageRef,
-      createRequestId: snapshot.sandboxAllocation.createRequestId,
-      sandboxRuntimeId: snapshot.sandboxAllocation.sandboxRuntimeId,
-      sandboxBindingRef: snapshot.sandboxAllocation.sandboxBindingRef,
+      ...snapshot.sandboxAllocation,
+      ...(snapshot.storageRef !== undefined ? { storageRef: snapshot.storageRef } : {}),
+      runtimeTargetId: snapshot.runtimeTargetId,
       expectedGeneration: 1,
     }
   );
@@ -333,21 +335,23 @@ export async function reserveWorkerStorageAttachment(
 ): Promise<WorkerStorageBinding> {
   const { authorizeContributor, ...facts } = input;
   const snapshot = { ...structuredClone(facts), authorizeContributor };
-  const publish = await prepareAttachmentPublisher(coreDb, owner, authorizeContributor);
-  const binding = readAttachmentBinding(coreDb, snapshot.storageRef, owner);
-  const now = snapshot.now ?? new Date().toISOString();
-  const nextGeneration = binding.attachmentGeneration + 1;
-  const admitted = admittedSelection(binding, snapshot, now, nextGeneration);
   return publishAllocationWithReadback(
     coreDb,
-    owner,
-    () => publish({ ...admitted.input, kind: 'reserve-existing' }, binding, admitted.contributors),
+    async () => {
+      const publish = await prepareAttachmentPublisher(coreDb, owner, authorizeContributor);
+      const binding = readAttachmentBinding(coreDb, snapshot.storageRef, owner);
+      const now = snapshot.now ?? new Date().toISOString();
+      const admitted = admittedSelection(binding, snapshot, now, binding.attachmentGeneration + 1);
+      return publish(
+        { ...admitted.input, kind: 'reserve-existing' },
+        binding,
+        admitted.contributors
+      );
+    },
     {
+      ...snapshot.sandboxAllocation,
       storageRef: snapshot.storageRef,
-      createRequestId: snapshot.sandboxAllocation.createRequestId,
-      sandboxRuntimeId: snapshot.sandboxAllocation.sandboxRuntimeId,
-      sandboxBindingRef: snapshot.sandboxAllocation.sandboxBindingRef,
-      expectedGeneration: nextGeneration,
+      runtimeTargetId: snapshot.runtimeTargetId,
     }
   );
 }

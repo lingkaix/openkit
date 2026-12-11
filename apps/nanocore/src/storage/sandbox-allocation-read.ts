@@ -7,7 +7,9 @@ import {
 import { readDurableOriginalCommitByKey } from './lifecycle-commit-p03.js';
 
 export interface OriginalAllocationReadbackKey {
-  readonly storageRef: string;
+  readonly storageRef?: string;
+  readonly runtimeTargetId?: string;
+  readonly originPhysicalEpoch?: string;
   readonly createRequestId: string;
   readonly sandboxRuntimeId: string;
   readonly sandboxBindingRef: string;
@@ -75,8 +77,6 @@ export function readCommittedAllocationByCreateKey(
   key: OriginalAllocationReadbackKey
 ): OriginalKeyReadback<WorkerStorageBinding> {
   const original = readDurableOriginalCommitByKey(sqlite, `create:${key.createRequestId}`);
-  const binding = getWorkerStorageBinding({ sqlite }, { storageRef: key.storageRef });
-
   if (original) {
     try {
       const intent = JSON.parse(original.intentJson) as {
@@ -85,22 +85,33 @@ export function readCommittedAllocationByCreateKey(
         readonly createRequestId?: string;
         readonly storageRef?: string;
         readonly attachmentGeneration?: number;
+        readonly runtimeTargetId?: string;
+        readonly originPhysicalEpoch?: string;
+        readonly binding?: WorkerStorageBinding;
       };
       const intentMatches =
         intent.sandboxRuntimeId === key.sandboxRuntimeId &&
         intent.sandboxBindingRef === key.sandboxBindingRef &&
         intent.createRequestId === key.createRequestId &&
-        (intent.storageRef === undefined || intent.storageRef === key.storageRef) &&
+        (key.storageRef === undefined || intent.storageRef === key.storageRef) &&
+        (key.runtimeTargetId === undefined || intent.runtimeTargetId === key.runtimeTargetId) &&
+        (key.originPhysicalEpoch === undefined ||
+          intent.originPhysicalEpoch === key.originPhysicalEpoch) &&
         (intent.attachmentGeneration === undefined ||
           key.expectedGeneration === undefined ||
           intent.attachmentGeneration === key.expectedGeneration);
       if (!intentMatches) {
         return { kind: 'unknown', holdExit: 'allocation_original_key_conflict' };
       }
+      const binding =
+        intent.binding ??
+        (intent.storageRef &&
+          getWorkerStorageBinding({ sqlite }, { storageRef: intent.storageRef }));
       if (
         binding &&
-        (key.expectedGeneration === undefined ||
-          binding.attachmentGeneration === key.expectedGeneration)
+        binding.currentSandboxBindingRef === key.sandboxBindingRef &&
+        (intent.attachmentGeneration === undefined ||
+          binding.attachmentGeneration === intent.attachmentGeneration)
       ) {
         return { kind: 'committed', value: binding };
       }
@@ -114,6 +125,8 @@ export function readCommittedAllocationByCreateKey(
     createRequestId: key.createRequestId,
     sandboxRuntimeId: key.sandboxRuntimeId,
   });
+  const binding =
+    key.storageRef && getWorkerStorageBinding({ sqlite }, { storageRef: key.storageRef });
   if (!sandboxRow && (!binding || binding.currentSandboxBindingRef !== key.sandboxBindingRef)) {
     return { kind: 'verified_absent' };
   }

@@ -1857,6 +1857,11 @@ async fn run_sessions(
                                         ),
                                     })))
                                 }
+                                (_, Some((StopAdmission::InFlight, ..))) => {
+                                    // The original owns the mutation and publishes its result
+                                    // under this same request ID. Never execute a second Stop.
+                                    continue;
+                                }
                                 // A wrong-Epoch Delete has no effect: Core proves older-Epoch
                                 // absence by the qualified successor, never by a Stop here.
                                 _ if command.kind == RuntimeEffectKind::DeleteSandbox
@@ -1871,7 +1876,7 @@ async fn run_sessions(
                                     let res = execute_effect_command(coordinator, &mut command);
                                     if matches!(
                                         stop_admission,
-                                        Some((StopAdmission::First | StopAdmission::InFlight, ..))
+                                        Some((StopAdmission::First, ..))
                                     ) && let Ok(ExecutedEffectResult::Json(ref val)) = res
                                         && val.get("state").and_then(serde_json::Value::as_str)
                                             == Some("deleted")

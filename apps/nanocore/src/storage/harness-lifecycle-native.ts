@@ -206,15 +206,13 @@ export function applyControlHarnessLifecycle(
         });
         return null;
       case 'sandbox.reserve-delete-repeat': {
-        const eligible = listEligibleSandboxDeleteRepeats(owner.sqlite, {
-          runtimeTargetId: input.runtimeTargetId,
-          originPhysicalEpoch: input.originPhysicalEpoch,
-          now: input.timestamp,
-        });
-        const matched = eligible.find((row) => row.stopRequestId === input.stopRequestId);
-        if (!matched) return 'dispatch';
+        // Read without a cutoff: the deciding writer must see the original even at expiry.
+        const subject = listEligibleSandboxDeleteRepeats(owner.sqlite, input).find(
+          (row) => row.stopRequestId === input.stopRequestId
+        );
+        if (!subject) return 'inactive';
         const decision = reserveSandboxDeleteRepeatInTransaction(owner.sqlite, {
-          sandboxRuntimeId: matched.sandboxRuntimeId,
+          sandboxRuntimeId: subject.sandboxRuntimeId,
           deleteRepeatSupported: input.deleteRepeatSupported,
           now: input.timestamp,
         });

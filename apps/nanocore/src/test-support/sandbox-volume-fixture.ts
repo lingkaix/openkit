@@ -1,11 +1,6 @@
 import { createHash } from 'node:crypto';
 import { allocateEntityId } from '@openkit/protocol';
 import type Database from 'better-sqlite3';
-import type { CoreDb } from '../storage/db.js';
-import {
-  allocateSandboxInTransaction,
-  settleAllocatedSandboxInTransaction,
-} from '../storage/sandbox-allocation-native.js';
 import { createNanoHostHarnessRuntime } from '../runtime/nanohost-harness.js';
 import { getNanoHostRuntimeTarget } from '../runtime/nanohost-runtime-target-records.js';
 import {
@@ -14,6 +9,12 @@ import {
   reserveWorkerStorageAttachment,
 } from '../runtime/worker-storage-binding-records.js';
 import type { SandboxVolumeAllocationInput } from '../runtime/worker-storage-bindings.js';
+import type { CoreDb } from '../storage/db.js';
+import type { AdmittedNanoHostTransportStorage } from '../storage/nanohost-transport-owner.js';
+import {
+  allocateSandboxInTransaction,
+  settleAllocatedSandboxInTransaction,
+} from '../storage/sandbox-allocation-native.js';
 import { mutateAdmittedTestNanoHost } from './admitted-nanohost.js';
 
 /** One proposed original for a Native allocation. Retain this tuple if the same call is replayed. */
@@ -56,6 +57,23 @@ export function setTestNanoHostSandboxSlots(
     .prepare('UPDATE nanohost_runtime_targets SET slot_count = ? WHERE target_id = ? AND ready = 1')
     .run(slotCount, runtimeTargetId);
   if (updated.changes !== 1) throw new Error('Fixture capacity requires the exact Ready Host.');
+}
+
+/** Reads the original Epoch through the admitted NanoHost fixture owner. */
+export function readTestNanoHostSandboxOriginEpoch(
+  storage: AdmittedNanoHostTransportStorage,
+  sandboxRuntimeId: string
+): unknown {
+  const result = storage.owner.read((sqlite) =>
+    sqlite
+      .prepare(
+        'SELECT origin_physical_epoch FROM sandbox_runtime_records WHERE sandbox_runtime_id = ?'
+      )
+      .pluck()
+      .get(sandboxRuntimeId)
+  );
+  if (result.state !== 'ready') throw new Error('Test NanoHost reader unavailable.');
+  return result.value;
 }
 
 type HarnessInput = Parameters<typeof createNanoHostHarnessRuntime>[1];

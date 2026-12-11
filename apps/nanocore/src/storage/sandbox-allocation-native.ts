@@ -4,11 +4,13 @@ import { nanoHostSandboxId } from '../runtime/nanohost-effect-identity.js';
 import {
   markWorkerStorageAttachmentUnknown,
   releaseWorkerStorageAttachment,
+  type WorkerStorageBinding,
   WorkerStorageBindingError,
   type WorkerStorageTarget,
 } from '../runtime/worker-storage-binding-records.js';
 import {
   commitInSingleFileTransaction,
+  readDurableOriginalCommitByKey,
   registerHostLossCommitHook,
 } from './lifecycle-commit-p03.js';
 import { closeSandboxParticipantInTransaction } from './sandbox-participant-native.js';
@@ -46,6 +48,8 @@ export interface SandboxAllocationInput {
   readonly createRequestId: string;
   readonly storageRef?: string;
   readonly attachmentGeneration?: number;
+  readonly attemptId?: string;
+  readonly binding?: WorkerStorageBinding;
   readonly allocDeadlineAt: string;
   readonly maxActiveTurns: number;
   readonly timestamp: string;
@@ -182,6 +186,8 @@ export function allocateSandboxInTransaction(
         runtimeTargetId: input.runtimeTargetId,
         originPhysicalEpoch: input.originPhysicalEpoch,
         createRequestId: input.createRequestId,
+        ...(input.attemptId ? { attemptId: input.attemptId } : {}),
+        ...(input.binding ? { binding: input.binding } : {}),
         ...(input.storageRef ? { storageRef: input.storageRef } : {}),
         ...(input.attachmentGeneration !== undefined
           ? { attachmentGeneration: input.attachmentGeneration }
@@ -207,6 +213,7 @@ export function settleAllocatedSandboxInTransaction(
     readonly originPhysicalEpoch?: string;
     readonly outcome: 'ready' | 'stopping' | 'stopped' | 'lost';
     readonly liveAuthority?: boolean;
+    readonly attemptId?: string;
     readonly receiptDigest?: string;
     readonly idleExpiresAt?: string;
     readonly stopDeadlineAt?: string;
@@ -241,16 +248,27 @@ export function settleAllocatedSandboxInTransaction(
       if (input.outcome === 'ready' && input.runtimeTargetId) {
         const target = readRuntimeTargetForAllocation(db, input.runtimeTargetId);
         if (
-          target &&
-          (target.ready !== 1 ||
-            target.predecessorFenced !== 1 ||
-            target.physicalEpoch !== row.originPhysicalEpoch)
+          !target ||
+          target.ready !== 1 ||
+          target.freshEmpty !== 1 ||
+          target.predecessorFenced !== 1 ||
+          target.physicalEpoch !== row.originPhysicalEpoch
         ) {
           hostOnlineOnEpoch = false;
         }
       }
+      const original =
+        input.outcome === 'ready' && row.createRequestId
+          ? readDurableOriginalCommitByKey(db, `create:${row.createRequestId}`)
+          : null;
+      const originalAttempt = original
+        ? (JSON.parse(original.intentJson) as { attemptId?: string }).attemptId
+        : undefined;
       const effectiveOutcome =
-        input.outcome === 'ready' && (input.liveAuthority === false || !hostOnlineOnEpoch)
+        input.outcome === 'ready' &&
+        (input.liveAuthority === false ||
+          !hostOnlineOnEpoch ||
+          (originalAttempt !== undefined && originalAttempt !== input.attemptId))
           ? 'stopping'
           : input.outcome;
       return { kind: 'proceed', evidence: { row, effectiveOutcome } };
@@ -911,13 +929,13 @@ export function reserveSandboxDeleteRepeatInTransaction(
   );
 }
 
-/** Lists all Stopping Sandboxes still eligible for level-triggered delete_repeat on this Epoch (G4). */
+/** Lists Stopping Sandboxes on this Epoch. Omit the time to let the writer decide expiry (G4). */
 export function listEligibleSandboxDeleteRepeats(
   sqlite: Database.Database,
   input: {
     readonly runtimeTargetId: string;
     readonly originPhysicalEpoch: string;
-    readonly now: string;
+    readonly now?: string;
   }
 ): Array<{
   readonly sandboxRuntimeId: string;
@@ -938,7 +956,7 @@ export function listEligibleSandboxDeleteRepeats(
          AND (stop_deadline_at IS NULL OR stop_deadline_at > ?)
        ORDER BY created_at ASC`
     )
-    .all(input.runtimeTargetId, input.originPhysicalEpoch, input.now) as Array<{
+    .all(input.runtimeTargetId, input.originPhysicalEpoch, input.now ?? '') as Array<{
     readonly sandboxRuntimeId: string;
     readonly sandboxBindingRef: string;
     readonly stopRequestId: string;

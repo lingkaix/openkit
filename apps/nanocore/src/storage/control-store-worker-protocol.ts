@@ -852,6 +852,10 @@ export type NanoHostOwnerMutation =
   | {
       readonly kind: 'worker-storage-binding';
       readonly input: NanoHostLocalWorkerStorageInput;
+      readonly attachmentAuthority?: {
+        readonly attemptId: string;
+        readonly coreIdentity: string;
+      };
       readonly reservation?: {
         readonly attemptId: string;
         readonly coreIdentity: string;
@@ -897,7 +901,12 @@ const nanoHostOwnerResultSchema = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('begin-retirement'), value: z.null() }),
   z.strictObject({ kind: z.literal('stage-invalidation'), value: z.null() }),
   z.strictObject({ kind: z.literal('settle-invalidation'), value: z.null() }),
-  z.strictObject({ kind: z.literal('harness-lifecycle'), value: z.null() }),
+  z.strictObject({
+    kind: z.literal('harness-lifecycle'),
+    value: z
+      .enum(['dispatch', 'wait', 'result_only_fallback', 'expired_to_lost', 'inactive'])
+      .nullable(),
+  }),
   z.strictObject({
     kind: z.literal('harness-turn-lifecycle'),
     value: ControlHarnessLifecycleResultSchema,

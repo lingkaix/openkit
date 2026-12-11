@@ -81,7 +81,9 @@ export function recordDurableOriginalCommitInTransaction(
     ) {
       return;
     }
-    throw new Error(`Durable original commit key ${input.originalKey} conflicts with an existing commit.`);
+    throw new Error(
+      `Durable original commit key ${input.originalKey} conflicts with an existing commit.`
+    );
   }
   sqlite
     .prepare(
@@ -119,7 +121,10 @@ export function readDurableOriginalCommitByKey(
       .get(originalKey) as DurableOriginalCommitRecord | undefined;
     return row ?? null;
   } catch (error) {
-    if (error instanceof Error && /no such table: lifecycle_original_commits/i.test(error.message)) {
+    if (
+      error instanceof Error &&
+      /no such table: lifecycle_original_commits/i.test(error.message)
+    ) {
       return null;
     }
     throw error;
@@ -140,7 +145,7 @@ export function readDurableOriginalCommitByRequestId(
          FROM lifecycle_original_commits
          WHERE request_id = ?
          ORDER BY CASE
-           WHEN original_key LIKE 'create-settle:%' THEN 0
+           WHEN original_key LIKE 'create-settle:%' OR original_key LIKE 'stop-complete:%' THEN 0
            WHEN edge_id IS NOT NULL THEN 1
            ELSE 2
          END ASC, committed_at DESC
@@ -149,7 +154,10 @@ export function readDurableOriginalCommitByRequestId(
       .get(requestId) as DurableOriginalCommitRecord | undefined;
     return row ?? null;
   } catch (error) {
-    if (error instanceof Error && /no such table: lifecycle_original_commits/i.test(error.message)) {
+    if (
+      error instanceof Error &&
+      /no such table: lifecycle_original_commits/i.test(error.message)
+    ) {
       return null;
     }
     throw error;

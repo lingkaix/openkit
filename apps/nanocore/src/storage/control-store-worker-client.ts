@@ -801,7 +801,7 @@ export interface NanoHostOwnerBinding
           ControlHarnessLifecycleInput,
           { kind: 'sandbox.seal-stopped-ingress' | 'worker-retirement.cover' }
         >
-  ): Promise<void>;
+  ): Promise<void | Extract<ControlHarnessLifecycleResult, string>>;
   readonly harnessTurnLifecycle: AdmittedNanoHostHarnessTurnLifecycle;
   readonly releaseRefusal: import('./nanohost-transport-owner.js').NanoHostReleaseRefusal;
   readonly writeIdleHarnessDrain: WriteNanoHostIdleSandboxLifecycle;
@@ -4515,6 +4515,9 @@ class ControlStoreWorkerClient {
                     kind: 'worker-storage-binding',
                     input: original,
                     ...(reservation ? { reservation } : {}),
+                    ...(reserves || original.kind === 'activate'
+                      ? { attachmentAuthority: { attemptId, coreIdentity } }
+                      : {}),
                   },
                   verifyBeforePost
                 )
@@ -5092,7 +5095,10 @@ class ControlStoreWorkerClient {
               input.kind === 'worker-retirement.cover'
             )
               await writeHarnessTurn(input);
-            else await write({ kind: 'harness-lifecycle', input });
+            else {
+              const { value } = await write({ kind: 'harness-lifecycle', input });
+              return value ?? undefined;
+            }
           },
           workerImage: async (input) => {
             await write({ kind: 'worker-image', input });

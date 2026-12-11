@@ -1935,7 +1935,7 @@ export function createNanoHostSessionDispatch(
             // reserve the durable backoff window via Worker P03 owner and keep the original
             // Stopping pending eligible instead of dropping or rejecting on packet loss.
             const nowIso = new Date().toISOString();
-            const decisionKind: unknown = pollingReadiness.runtimeTarget.nativeStorage
+            const decisionKind = pollingReadiness.runtimeTarget.nativeStorage
               ? await pollingReadiness.runtimeTarget.nativeStorage.owner
                   .harnessLifecycle({
                     kind: 'sandbox.reserve-delete-repeat',
@@ -1945,10 +1945,10 @@ export function createNanoHostSessionDispatch(
                     deleteRepeatSupported: true,
                     timestamp: nowIso,
                   })
-                  .catch(() => 'dispatch')
-              : 'dispatch';
-            if (decisionKind !== 'expired_to_lost' && decisionKind !== 'result_only_fallback') {
-              if (decisionKind !== 'wait' && candidate.command) {
+                  .catch(() => 'wait' as const)
+              : 'result_only_fallback';
+            if (decisionKind === 'dispatch' || decisionKind === 'wait') {
+              if (decisionKind === 'dispatch' && candidate.command) {
                 candidate.accepted = false;
                 delete candidate.acceptedConnection;
               }

@@ -30,7 +30,8 @@ import type { ControlWorkerStorageInput } from './worker-storage-binding-codecs.
 /** Applies the binding CAS and coupled Sandbox(Allocating)/S1/S2/S3 transitions on the admitted NanoHost handle. */
 function applyLocalWorkerStorageBinding(
   owner: { readonly sqlite: Database.Database },
-  input: Exclude<ControlWorkerStorageInput, { kind: 'purge-pending' }>
+  input: Exclude<ControlWorkerStorageInput, { kind: 'purge-pending' }>,
+  admitted?: { readonly attemptId?: string; readonly liveCreateAuthority?: boolean }
 ) {
   assertControlProductWriter(owner.sqlite);
   switch (input.kind) {
@@ -54,6 +55,8 @@ function applyLocalWorkerStorageBinding(
             createRequestId: allocation.createRequestId,
             sandboxRuntimeId: allocation.sandboxRuntimeId,
             sandboxBindingRef: allocation.sandboxBindingRef,
+            runtimeTargetId: input.runtimeTargetId,
+            originPhysicalEpoch: allocation.originPhysicalEpoch,
           });
           if (priorCommit.kind === 'committed') {
             return { kind: 'idempotent', value: priorCommit.value };
@@ -85,6 +88,8 @@ function applyLocalWorkerStorageBinding(
             createRequestId: alloc.createRequestId,
             storageRef: binding.storageRef,
             attachmentGeneration: binding.attachmentGeneration,
+            binding,
+            ...(admitted?.attemptId ? { attemptId: admitted.attemptId } : {}),
             allocDeadlineAt: alloc.allocDeadlineAt,
             maxActiveTurns: alloc.maxActiveTurns,
             timestamp: now,
@@ -120,7 +125,8 @@ function applyLocalWorkerStorageBinding(
               ? { originPhysicalEpoch: input.createOriginPhysicalEpoch }
               : {}),
             outcome: input.divertToStopping ? 'stopping' : 'ready',
-            liveAuthority: !input.divertToStopping,
+            liveAuthority: !input.divertToStopping && (admitted?.liveCreateAuthority ?? true),
+            ...(admitted?.attemptId ? { attemptId: admitted.attemptId } : {}),
             ...(input.receiptDigest ? { receiptDigest: input.receiptDigest } : {}),
             ...(input.idleExpiresAt ? { idleExpiresAt: input.idleExpiresAt } : {}),
             timestamp: now,
@@ -239,6 +245,8 @@ export function applyControlWorkerStorageBinding(
   input: ControlWorkerStorageInput,
   admitted?: {
     readonly coreDb: CoreDb;
+    readonly attemptId?: string;
+    readonly liveCreateAuthority?: boolean;
     readonly pinOriginalReservation?: (binding: WorkerStorageBinding) => void;
   }
 ) {
@@ -250,7 +258,7 @@ export function applyControlWorkerStorageBinding(
     )
       throw new ControlProductPreconditionError();
     // Both writes are inside the same Native transaction. Never pin after replying to Reserve.
-    const binding = applyLocalWorkerStorageBinding(db, input);
+    const binding = applyLocalWorkerStorageBinding(db, input, admitted);
     if (
       binding.state !== 'attached' ||
       binding.storageRef !== input.storageRef ||
@@ -261,7 +269,7 @@ export function applyControlWorkerStorageBinding(
     admitted.pinOriginalReservation(binding);
     return binding;
   }
-  if (input.kind !== 'purge-pending') return applyLocalWorkerStorageBinding(db, input);
+  if (input.kind !== 'purge-pending') return applyLocalWorkerStorageBinding(db, input, admitted);
   assertControlProductWriter(db.sqlite);
   const coreDb = admitted?.coreDb;
   if (!coreDb || db.scope === 'core') throw new ControlProductPreconditionError();
