@@ -25,9 +25,8 @@ export async function seedDemoWorkspaceDataRoot(dataRoot) {
       import('../../apps/nanocore/dist/test-support/demo-store.js'),
       import('../../apps/nanocore/dist/storage/control-store-worker-client.js'),
     ]);
+  const { coreDb, userId, recordWorkspaceOwnerMembership } = await openDemoWorkspaceCore(dataRoot);
   try {
-    await seedDemoWorkspaceAuthority(dataRoot);
-    const userId = 'usr_00000000-0000-7000-8000-000000000001';
     const demo = createDemoWorkspaceForUser(userId);
     const store = new FsStore({ dataRoot });
     const timestamp = demo.workspace.createdAt;
@@ -100,8 +99,14 @@ export async function seedDemoWorkspaceDataRoot(dataRoot) {
           );
         },
       });
+      recordWorkspaceOwnerMembership({
+        coreDb,
+        ownerUserId: userId,
+        workspaceId: fixture.workspace.id,
+      });
     }
   } finally {
+    coreDb.sqlite.close();
     await shutdownControlStoreWorkerClient();
   }
 }
@@ -113,6 +118,21 @@ export async function seedDemoWorkspaceDataRoot(dataRoot) {
  * @returns {Promise<void>} Resolves after Core membership authority is durable.
  */
 export async function seedDemoWorkspaceAuthority(dataRoot) {
+  const { coreDb, userId, recordWorkspaceOwnerMembership } = await openDemoWorkspaceCore(dataRoot);
+  try {
+    for (const workspaceId of [
+      'ws_00000000-0000-7000-8000-000000000001',
+      'ws_7d54f339-a119-5221-bbbf-bfbf3e8a3f28',
+    ]) {
+      recordWorkspaceOwnerMembership({ coreDb, ownerUserId: userId, workspaceId });
+    }
+  } finally {
+    coreDb.sqlite.close();
+  }
+}
+
+/** Opens the canonical Core fixture before any Workspace generation is prepared. */
+async function openDemoWorkspaceCore(dataRoot) {
   const [
     { ensureLocalUser: ensureFixtureLocalUser },
     { openCoreDb },
@@ -122,19 +142,15 @@ export async function seedDemoWorkspaceAuthority(dataRoot) {
     import('../../apps/nanocore/dist/test-support/local-user.js'),
     import('../../apps/nanocore/dist/storage/db.js'),
     import('../../apps/nanocore/dist/storage/migrate.js'),
-    import('../../apps/nanocore/dist/workspace-membership.js'),
+    import('../../apps/nanocore/dist/test-support/workspace-membership.js'),
   ]);
   const coreDb = openCoreDb(dataRoot);
   try {
     applyMigrations(coreDb);
-    const localUserId = ensureFixtureLocalUser(coreDb);
-    for (const workspaceId of [
-      'ws_00000000-0000-7000-8000-000000000001',
-      'ws_7d54f339-a119-5221-bbbf-bfbf3e8a3f28',
-    ]) {
-      recordWorkspaceOwnerMembership({ coreDb, ownerUserId: localUserId, workspaceId });
-    }
-  } finally {
+    const userId = ensureFixtureLocalUser(coreDb);
+    return { coreDb, userId, recordWorkspaceOwnerMembership };
+  } catch (error) {
     coreDb.sqlite.close();
+    throw error;
   }
 }

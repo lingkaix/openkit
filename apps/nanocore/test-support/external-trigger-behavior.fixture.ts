@@ -33,7 +33,7 @@ import { ensureLocalUser } from '../src/test-support/local-user.js';
 import { operationRequest } from '../src/test-support/operation-request.js';
 import { resolveAgentEnvironmentPackage } from '../src/test-support/prepared-agent-environment.js';
 import { createTestStore } from '../src/test-support/store.js';
-import { recordWorkspaceOwnerMembership } from '../src/workspace-membership.js';
+import { recordWorkspaceOwnerMembership } from '../src/test-support/workspace-membership.js';
 
 /** Produces real source-poll lineage; only post-admission execution is outside the S1 subject. */
 export async function externalTriggerFixture() {

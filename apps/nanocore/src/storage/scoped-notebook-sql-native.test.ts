@@ -1490,7 +1490,9 @@ it.each(['user', 'server'] as const)(
 it('initializes fresh public Memory search with query-only Main owners without inventing a command receipt or replacing lost storage', async () => {
   const f = await fixture('user', true);
   const workspace = await f.input.store.createWorkspace('Fresh private query');
-  const { recordWorkspaceOwnerMembership } = await import('../workspace-membership.js');
+  const { recordWorkspaceOwnerMembership } = await import(
+    '../test-support/workspace-membership.js'
+  );
   recordWorkspaceOwnerMembership({
     coreDb: f.coreDb,
     workspaceId: workspace.id,

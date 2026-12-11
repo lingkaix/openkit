@@ -71,7 +71,7 @@ import {
   stockExactStopProof,
   TEST_NANOHOST_PHYSICAL_EPOCH,
 } from './src/test-support/stock-nanohost-peer.js';
-import { recordWorkspaceOwnerMembership } from './src/workspace-membership.js';
+import { recordWorkspaceOwnerMembership } from './src/test-support/workspace-membership.js';
 
 // openkit-test-platform: posix
 
