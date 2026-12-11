@@ -322,6 +322,23 @@ it('rr-s1-commit-path f: the registered G4 writer cannot grant another repeat at
   expect(sendCount()).toBe(1);
 });
 
+it('S2: deadline maintenance expires an allocation without a Host poll', async () => {
+  const f = await allocation('allocation-deadline-maintenance');
+  const originalVolume = f.volume();
+  const expire = (timestamp: string) =>
+    f.admitted.value.owner.harnessLifecycle({
+      kind: 'sandbox.expire-allocating',
+      runtimeTargetId: 'target',
+      timestamp,
+    });
+  await expire(settleAt);
+  expect(f.sandbox()).toMatchObject({ state: 'allocating' });
+  await expire('2026-11-21T00:05:00.000Z');
+  await f.owner.reopen();
+  expect(f.sandbox()).toMatchObject({ state: 'closing' });
+  expect(f.volume()).toEqual(originalVolume);
+});
+
 it('A6/S2: same-Epoch Create failure without StoppedAck retains the original Sandbox and Volume', async () => {
   const f = await allocation('stop-after-create');
   const attached = f.volume();

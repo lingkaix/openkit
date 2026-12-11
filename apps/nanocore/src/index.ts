@@ -728,7 +728,26 @@ const bootResult = await runBootPhases({
               }
             }
           },
-          native: () => recoveryRuntime.executionReconciler.runOnce(),
+          native: async () => {
+            try {
+              // Deadline maintenance is independent of Host polling. Empty polls must not
+              // take the Native writer and make concurrent Create preparation unreadable.
+              const targetId = runtimeConfigSnapshot?.openKitConfig.nanohost?.identityId;
+              if (targetId && nanoHostStorage.state === 'ready') {
+                const { owner } = nanoHostStorage.value;
+                const target = owner.readRuntimeTarget(targetId);
+                if (target.state === 'ready' && target.value?.ready) {
+                  await owner.harnessLifecycle({
+                    kind: 'sandbox.expire-allocating',
+                    runtimeTargetId: targetId,
+                    timestamp: new Date().toISOString(),
+                  });
+                }
+              }
+            } finally {
+              await recoveryRuntime.executionReconciler.runOnce();
+            }
+          },
         };
         return schedulerRestartRecoveryOutcome(schedulerRecovery.failedAttemptIds);
       },

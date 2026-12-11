@@ -1996,15 +1996,6 @@ export function createNanoHostSessionDispatch(
         }
       }
       assertPoll();
-      if (pollingReadiness.runtimeTarget.nativeStorage) {
-        void pollingReadiness.runtimeTarget.nativeStorage.owner
-          .harnessLifecycle({
-            kind: 'sandbox.expire-allocating',
-            runtimeTargetId: pollingReadiness.runtimeTarget.targetId,
-            timestamp: new Date().toISOString(),
-          })
-          .catch(() => undefined);
-      }
       const pending = selectCommandEffect(pendingEffects, operation);
       if (!pending) {
         completedEffectPollConnections.add(physicalConnection);
