@@ -86,7 +86,7 @@ CREATE TABLE `nanohost_runtime_targets` (
 	`observed_at` text NOT NULL,
 	`slot_count` integer NOT NULL,
 	`last_fresh_ready_at` text,
-	`vault_epoch_fence_json` text
+	`vault_epoch_fence_json` text, `lifecycle_state` text DEFAULT 'Unreachable' NOT NULL CHECK (`lifecycle_state` IN ('Online', 'Unreachable', 'Fenced')), `reattach_pending` integer DEFAULT 0 NOT NULL
 );
 --> statement-breakpoint
 CREATE TABLE `nanohost_physical_epochs` (

@@ -29,6 +29,22 @@ export const ControlRuntimeTargetInputSchema = z.discriminatedUnion('kind', [
     })
     .strict(),
   z.object({ kind: z.literal('restart'), ...observed }).strict(),
+  z
+    .object({
+      kind: z.literal('lease-expired'),
+      targetId: id,
+      ...observed,
+    })
+    .strict(),
+  z
+    .object({
+      kind: z.literal('fence'),
+      targetId: id,
+      physicalIsolationAttested: z.literal(true),
+      credentialRotationAttested: z.literal(true),
+      ...observed,
+    })
+    .strict(),
 ]);
 /** Exact internal message for the current target owner. */
 export type ControlRuntimeTargetInput = z.infer<typeof ControlRuntimeTargetInputSchema>;

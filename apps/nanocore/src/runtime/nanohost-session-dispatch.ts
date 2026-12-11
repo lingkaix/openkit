@@ -754,12 +754,34 @@ function canAdoptCleanupResult(
   );
 }
 
-/** One bounded completed result retained for exact duplicate recognition. */
-interface CompletedNanoHostEffect {
-  readonly requestId: string;
+/** Per-connection transport delivery receipt for same-connection duplicate detection only; never cross-connection state truth. */
+interface NanoHostConnectionDeliveryReceipt {
   readonly resultJson: string;
   readonly fileResult?: NanoHostFileResultIdentity;
-  redeliveredConnection?: object;
+}
+
+type SeenConnectionDeliveries = WeakMap<object, Map<string, NanoHostConnectionDeliveryReceipt>>;
+
+function getConnectionDeliveryReceipt(
+  seen: SeenConnectionDeliveries,
+  physicalConnection: object,
+  occurrenceKey: string
+): NanoHostConnectionDeliveryReceipt | undefined {
+  return seen.get(physicalConnection)?.get(occurrenceKey);
+}
+
+function recordConnectionDeliveryReceipt(
+  seen: SeenConnectionDeliveries,
+  physicalConnection: object,
+  occurrenceKey: string,
+  receipt: NanoHostConnectionDeliveryReceipt
+): void {
+  let map = seen.get(physicalConnection);
+  if (!map) {
+    map = new Map();
+    seen.set(physicalConnection, map);
+  }
+  map.set(occurrenceKey, receipt);
 }
 
 /** Exact immutable identity of one completely verified raw file result. */
@@ -892,7 +914,7 @@ export function createNanoHostSessionDispatch(
   holdFirstCarriage = false
 ): NanoHostSessionDispatch {
   const pendingEffects = new Map<string, PendingNanoHostEffect>();
-  const completedEffects = new Map<NanoHostEffectOperation, CompletedNanoHostEffect>();
+  const seenConnectionDeliveries: SeenConnectionDeliveries = new WeakMap();
   const readyPhysicalConnections = new WeakMap<object, NanoHostPhysicalReadiness>();
   // A completed poll distinguishes a live connection from a poll-first successor.
   const completedEffectPollConnections = new WeakSet<object>();
@@ -1133,8 +1155,6 @@ export function createNanoHostSessionDispatch(
             // New carriage needs the original Core decision and a Native settlement ACK.
             requireImageDecidingStorage();
           }
-          if ([...completedEffects.values()].some((completed) => completed.requestId === requestId))
-            throw new NanoHostEffectNotEnqueuedError(operation, requestId);
           const liveFileExport =
             operation === 'file.export' && request.input.purpose === 'artifact-submission';
           if (
@@ -1583,9 +1603,6 @@ export function createNanoHostSessionDispatch(
               expectation.kind
             ) ||
             !/^[0-9a-f]{64}$/.test(expectation.requestId) ||
-            [...completedEffects.values()].some(
-              (completed) => completed.requestId === expectation.requestId
-            ) ||
             (retained
               ? !canAdoptCleanupResult(expectations, expectation, retained)
               : (command && !command.resultOnlyGroup) ||
@@ -2233,31 +2250,49 @@ export function createNanoHostSessionDispatch(
       if (operation === 'sandbox.create') {
         const readiness = requireEffectReadiness(physicalConnection);
         const parsed = CreateReceiptLiveResultSchema.safeParse(result);
-        const pending = parsed.success
-          ? pendingEffects.get(effectOccurrenceKey(operation, parsed.data.requestId))
-          : undefined;
+        if (!parsed.success) {
+          throw effectTransportError(409, 'NanoHost Create result payload is invalid.');
+        }
+        const pending = pendingEffects.get(effectOccurrenceKey(operation, parsed.data.requestId));
+        const outcome = liveCreateReceiptOutcome(parsed.data);
         if (
-          !parsed.success ||
-          !pending?.accepted ||
-          pending.acceptedConnection !== physicalConnection ||
-          pending.requestId !== parsed.data.requestId
-        )
-          throw effectTransportError(409, 'NanoHost Create has no exact live result owner.');
-        await acceptCreateReceipt(
-          physicalConnection,
-          readiness,
-          pending,
-          liveCreateReceiptOutcome(parsed.data)
-        );
-        recordNanoHostEffectAcceptance(telemetryHeaders);
-        return;
+          pending?.accepted &&
+          pending.acceptedConnection === physicalConnection &&
+          pending.requestId === parsed.data.requestId
+        ) {
+          await acceptCreateReceipt(physicalConnection, readiness, pending, outcome);
+          recordNanoHostEffectAcceptance(telemetryHeaders);
+          return;
+        }
+        if (!pending && input.readCreateReceiptRecovery) {
+          const recovered = await input.readCreateReceiptRecovery({
+            coreDb: readiness.runtimeTarget.coreDb,
+            target: readiness.runtimeTarget,
+            currentPhysicalEpoch: readiness.physicalEpoch,
+            readNative: (read) =>
+              readRuntimeTargetOwner(readiness.runtimeTarget, ({ sqlite }) => read(sqlite)),
+            retained: [],
+            seen: new Set(),
+            budget: 64,
+          });
+          const matching = recovered.queries.find(
+            (query) => query.requestId === parsed.data.requestId
+          );
+          if (matching) {
+            await matching.accept(outcome);
+            assertCurrentCarriage(physicalConnection, readiness);
+            recordNanoHostEffectAcceptance(telemetryHeaders);
+            return;
+          }
+        }
+        throw effectTransportError(409, 'NanoHost Create has no exact live result owner.');
       }
       return settleNanoHostCorrelatedResult(
         input.coreDb,
         input.sessionAuthority,
         readyPhysicalConnections,
         pendingEffects,
-        completedEffects,
+        seenConnectionDeliveries,
         physicalConnection,
         operation,
         result,
@@ -2293,7 +2328,7 @@ export function createNanoHostSessionDispatch(
         input.fileAdmission,
         requireEffectReadiness,
         pendingEffects,
-        completedEffects,
+        seenConnectionDeliveries,
         physicalConnection,
         request
       );
@@ -2493,7 +2528,7 @@ async function settleNanoHostFileExport(
   fileAdmission: FileStorageAdmission | undefined,
   assertCarriage: (physicalConnection: object) => NanoHostPhysicalReadiness,
   pendingEffects: PendingNanoHostEffects,
-  completedEffects: Map<NanoHostEffectOperation, CompletedNanoHostEffect>,
+  seenConnectionDeliveries: SeenConnectionDeliveries,
   physicalConnection: object,
   request: Request
 ): Promise<void> {
@@ -2501,16 +2536,19 @@ async function settleNanoHostFileExport(
   const metadata = readFileDataHeaders(request.headers);
   const key = effectOccurrenceKey('file.export', metadata.requestId);
   const pending = pendingEffects.get(key);
-  const completed = completedEffects.get('file.export');
+  const seenOnConnection = getConnectionDeliveryReceipt(
+    seenConnectionDeliveries,
+    physicalConnection,
+    key
+  );
   if (pending) {
     requirePendingFileExport(pending, metadata);
     if (pending.originPhysicalEpoch !== readiness.physicalEpoch || pending.consumption)
       throw effectTransportError(409, 'NanoHost file export is already owned by another delivery.');
-  } else if (!completed?.fileResult || completed.requestId !== metadata.requestId) {
-    throw effectTransportError(409, 'NanoHost file export has no matching pending request.');
-  }
-  if (!pending && completed?.redeliveredConnection === physicalConnection) {
+  } else if (seenOnConnection) {
     throw effectTransportError(409, 'NanoHost file export cannot retry on one generation.');
+  } else {
+    throw effectTransportError(409, 'NanoHost file export has no matching pending request.');
   }
 
   const stage = () =>
@@ -2518,21 +2556,6 @@ async function settleNanoHostFileExport(
       dataRoot: coreDb?.dataRoot,
       admission: fileAdmission,
     });
-  if (!pending) {
-    const staged = await stage();
-    await removePrivateTree(staged.directory);
-    assertCarriage(physicalConnection);
-    if (!sameFileResult(completed?.fileResult, metadata))
-      throw effectTransportError(409, 'NanoHost file export duplicate conflicts.');
-    if (
-      !completed ||
-      completedEffects.get('file.export') !== completed ||
-      completed.redeliveredConnection === physicalConnection
-    )
-      throw effectTransportError(409, 'NanoHost file export original changed during replay.');
-    completed.redeliveredConnection = physicalConnection;
-    return;
-  }
 
   const assertOccurrence = () => {
     if (
@@ -2565,10 +2588,8 @@ async function settleNanoHostFileExport(
     await pending.consumeResult?.(result);
     assertOccurrence();
     removePendingEffectGroup(pendingEffects, 'file.export', pending);
-    completedEffects.set('file.export', {
+    recordConnectionDeliveryReceipt(seenConnectionDeliveries, physicalConnection, key, {
       fileResult: metadata,
-      redeliveredConnection: physicalConnection,
-      requestId: metadata.requestId,
       resultJson: JSON.stringify(metadata),
     });
     recordNanoHostEffectAcceptance(request.headers);
@@ -2753,7 +2774,7 @@ async function settleNanoHostCorrelatedResult(
   sessionAuthority: NanoHostTransportSessionAuthority,
   readyPhysicalConnections: WeakMap<object, NanoHostPhysicalReadiness>,
   pendingEffects: PendingNanoHostEffects,
-  completedEffects: Map<NanoHostEffectOperation, CompletedNanoHostEffect>,
+  seenConnectionDeliveries: SeenConnectionDeliveries,
   physicalConnection: object,
   operation: NanoHostEffectOperation,
   result: Readonly<Record<string, unknown>>,
@@ -2913,13 +2934,12 @@ async function settleNanoHostCorrelatedResult(
       throw error;
     }
   };
-  const completed = completedEffects.get(operation);
-  if (
-    journalResultKind &&
-    isExactEffectFailure &&
-    completed?.requestId === requestId &&
-    completed.redeliveredConnection === physicalConnection
-  )
+  const seenOnConnection = getConnectionDeliveryReceipt(
+    seenConnectionDeliveries,
+    physicalConnection,
+    key
+  );
+  if (journalResultKind && isExactEffectFailure && seenOnConnection !== undefined)
     throw effectTransportError(
       409,
       'NanoHost settled effect failure cannot repeat on one generation.'
@@ -2936,10 +2956,8 @@ async function settleNanoHostCorrelatedResult(
     (retirementResult || idleResultOnly) &&
     (await admitJournalResult(idleResultOnly, () => {}))
   ) {
-    completedEffects.set(operation, {
-      requestId,
+    recordConnectionDeliveryReceipt(seenConnectionDeliveries, physicalConnection, key, {
       resultJson,
-      redeliveredConnection: physicalConnection,
     });
     if (retirementResult && pending && pendingEffects.get(key) === pending) {
       removePendingEffectGroup(pendingEffects, operation, pending, false);
@@ -3016,12 +3034,9 @@ async function settleNanoHostCorrelatedResult(
         return;
       }
     }
-    if (completed?.requestId === requestId && completed.resultJson === resultJson) {
+    if (seenOnConnection && seenOnConnection.resultJson === resultJson) {
       assertResultReadiness();
-      if (
-        (operation === 'bridge.open' || isExactEffectFailure || isExactFileAbsence) &&
-        completed.redeliveredConnection === physicalConnection
-      ) {
+      if (operation === 'bridge.open' || isExactEffectFailure || isExactFileAbsence) {
         throw effectTransportError(
           409,
           isExactEffectFailure
@@ -3031,12 +3046,9 @@ async function settleNanoHostCorrelatedResult(
               : 'NanoHost sensitive bridge result cannot retry on one generation.'
         );
       }
-      if (operation === 'bridge.open' || isExactEffectFailure || isExactFileAbsence) {
-        completed.redeliveredConnection = physicalConnection;
-      }
       return;
     }
-    if (operation === 'sandbox.delete' && completed?.requestId === requestId) {
+    if (operation === 'sandbox.delete' && seenOnConnection) {
       throw effectTransportError(
         409,
         'NanoHost delete result conflicts with its completed outcome.'
@@ -3116,7 +3128,7 @@ async function settleNanoHostCorrelatedResult(
     if (
       journalResultKind &&
       isExactEffectFailure &&
-      completedEffects.get(operation)?.redeliveredConnection === physicalConnection
+      getConnectionDeliveryReceipt(seenConnectionDeliveries, physicalConnection, key) !== undefined
     )
       throw effectTransportError(
         409,
@@ -3186,9 +3198,7 @@ async function settleNanoHostCorrelatedResult(
       if (!readiness || requireCurrentReadiness(readiness) !== pending.originPhysicalEpoch)
         throw effectTransportError(409, 'NanoHost pending stop is outside the selected Epoch.');
       await removePendingEffectGroup(pendingEffects, operation, pending);
-      completedEffects.set(operation, {
-        redeliveredConnection: physicalConnection,
-        requestId,
+      recordConnectionDeliveryReceipt(seenConnectionDeliveries, physicalConnection, key, {
         resultJson,
       });
       recordResultCompletion = false;
@@ -3202,9 +3212,7 @@ async function settleNanoHostCorrelatedResult(
       await pending.consumeResult?.(resultBody);
       assertOccurrence();
       removePendingEffectGroup(pendingEffects, operation, pending, false);
-      completedEffects.set(operation, {
-        redeliveredConnection: physicalConnection,
-        requestId,
+      recordConnectionDeliveryReceipt(seenConnectionDeliveries, physicalConnection, key, {
         resultJson,
       });
       pending.reject(effectTransportError(500, 'NanoHost effect failed: effect_failed.'));
@@ -3273,12 +3281,8 @@ async function settleNanoHostCorrelatedResult(
     }
     assertOccurrence();
     removePendingEffectGroup(pendingEffects, operation, pending, false);
-    completedEffects.set(operation, {
-      requestId,
+    recordConnectionDeliveryReceipt(seenConnectionDeliveries, physicalConnection, key, {
       resultJson,
-      ...(operation === 'bridge.open' || isExactFileAbsence
-        ? { redeliveredConnection: physicalConnection }
-        : {}),
     });
     pending.resolve(
       pending.resultOnlyGroup ? { kind: operation, result: callerResult } : callerResult
@@ -5118,25 +5122,6 @@ async function stageFileExport(
   } finally {
     if (safeToRelease) reservation.release();
   }
-}
-
-/**
- * Returns whether a raw export is an exact already-complete duplicate.
- * @param left Previously completed identity, when present.
- * @param right Candidate redelivery identity.
- * @returns Whether every immutable field is identical.
- */
-function sameFileResult(
-  left: NanoHostFileResultIdentity | undefined,
-  right: NanoHostFileResultIdentity
-): boolean {
-  return Boolean(
-    left &&
-      left.byteLength === right.byteLength &&
-      left.relativePath === right.relativePath &&
-      left.sha256 === right.sha256 &&
-      left.slot === right.slot
-  );
 }
 
 /**

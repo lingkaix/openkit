@@ -1,9 +1,11 @@
 import { isDeepStrictEqual } from 'node:util';
+import { notifyHostLossInTransaction, verifyLifecycleGate } from '@openkit/protocol';
 import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import type Database from 'better-sqlite3';
 import type { z } from 'zod';
 import {
   mutateNanoHostRuntimeTarget,
+  type NanoHostLossEvent,
   type NanoHostRuntimeTargetRecord,
   retireNanoHostRuntimeTargetEpoch,
   writeNanoHostRuntimeTargetEpochState,
@@ -25,7 +27,6 @@ import {
   readTarget,
   type retainedTargetState,
   targetSelection,
-  vaultEpochFenceOccurrence,
 } from './nanohost-epoch-invalidation.js';
 import {
   NanoHostEpochPlacementSchema as epochPlacement,
@@ -78,6 +79,8 @@ function readRetirement(
   fence: ReturnType<typeof readEpochFence>
 ): NanoHostEpochPlacement | null {
   if (!target) return null;
+  // Core-only restart restarts the monotonic lease_ttl without triggering Host loss (H1, P1, r02).
+  if (input.kind === 'restart') return null;
   if (
     (input.kind === 'allocate' || input.kind === 'ready') &&
     (input.deploymentId !== target.deploymentId || input.identityId !== target.identityId)
@@ -85,8 +88,13 @@ function readRetirement(
     throw new RuntimeTargetRefusal(
       'NanoHost RuntimeTarget transition identity or deployment conflicts.'
     );
-  if (input.kind === 'allocate' && target.generation >= Number.MAX_SAFE_INTEGER)
-    throw new RuntimeTargetRefusal('NanoHost RuntimeTarget connection generation overflow.');
+  if (input.kind === 'allocate') {
+    if (target.generation >= Number.MAX_SAFE_INTEGER)
+      throw new RuntimeTargetRefusal('NanoHost RuntimeTarget connection generation overflow.');
+    if (target.lifecycleState === 'Online' && target.reattachPending === 1) {
+      return fence && fence.receipt?.disposition !== 'applied' ? fence.placement : null;
+    }
+  }
   if (input.kind === 'close') {
     if (
       input.closedGeneration > target.generation ||
@@ -105,6 +113,19 @@ function readRetirement(
     ) {
       throw new RuntimeTargetRefusal('The NanoHost RuntimeTarget generation cannot become ready.');
     }
+    if (
+      target.lifecycleState === 'Online' &&
+      target.reattachPending === 1 &&
+      target.physicalEpoch !== null &&
+      target.physicalEpoch !== input.physicalEpoch
+    ) {
+      return epochPlacement.parse({
+        deploymentId: target.deploymentId,
+        runtimeTargetId: target.targetId,
+        physicalEpoch: target.physicalEpoch,
+        generation: String(target.generation),
+      });
+    }
     return target.ready === 0 ? (fence?.placement ?? null) : null;
   }
   if (fence && fence.receipt?.disposition !== 'applied') {
@@ -113,7 +134,10 @@ function readRetirement(
   }
   if (!target.ready && !target.freshEmpty && target.physicalEpoch === null)
     return fence?.placement ?? null;
-  if (!target.ready || !target.freshEmpty || target.physicalEpoch === null)
+  if (
+    target.physicalEpoch === null ||
+    (!target.ready && !(target.lifecycleState === 'Online' && target.reattachPending === 1))
+  )
     throw new RuntimeTargetRefusal('NanoHost RuntimeTarget readiness facts conflict.');
   return epochPlacement.parse({
     deploymentId: target.deploymentId,
@@ -253,7 +277,8 @@ export function verifyNanoHostStagedEpochInvalidation(
 /** Closes readiness and retains the exact retiring placement before Core reserves its holder set. */
 export function beginNanoHostEpochRetirement(
   sqlite: Database.Database,
-  input: NanoHostEpochPlacement
+  input: NanoHostEpochPlacement,
+  onHostLoss?: (sqlite: Database.Database, loss: NanoHostLossEvent) => void
 ): void {
   assertControlProductWriter(sqlite);
   const placement = epochPlacement.parse(input);
@@ -270,15 +295,30 @@ export function beginNanoHostEpochRetirement(
     assertRetiringTarget(target, placement);
     return;
   }
+  const holdingEpoch =
+    target.ready === 1 || (target.lifecycleState === 'Online' && target.reattachPending === 1);
   if (
-    target.ready !== 1 ||
-    target.freshEmpty !== 1 ||
+    !holdingEpoch ||
     target.physicalEpoch !== placement.physicalEpoch ||
     (previous?.placement &&
       (previous.receipt?.disposition !== 'applied' ||
         previous.placement.generation === placement.generation))
   )
     throw new RuntimeTargetRefusal('NanoHost epoch retirement conflicts with the current target.');
+
+  if (target.lifecycleState === 'Online') {
+    verifyLifecycleGate({
+      ownerModule: 'Hosts',
+      object: 'Host',
+      edgeId: 'H1',
+      originalKey: placement.runtimeTargetId,
+      currentState: 'Online',
+      nextState: 'Unreachable',
+      expectedRevision: target.generation,
+      actualRevision: target.generation,
+      liveAuthority: true,
+    });
+  }
 
   const fence = {
     schemaVersion: 1,
@@ -302,6 +342,14 @@ export function beginNanoHostEpochRetirement(
     )
   )
     throw new RuntimeTargetRefusal('NanoHost epoch retirement lost its original target.');
+
+  const lossEvent = {
+    targetId: placement.runtimeTargetId,
+    lostPhysicalEpoch: placement.physicalEpoch,
+    observedAt: new Date().toISOString(),
+  };
+  if (onHostLoss) onHostLoss(sqlite, lossEvent);
+  else notifyHostLossInTransaction({ db: sqlite, ...lossEvent });
 }
 
 function replaceTargetState(
@@ -522,7 +570,14 @@ function assertNanoHostEpochTransition(
   retained: z.infer<typeof retainedTargetState> | null,
   input: ControlRuntimeTargetInput
 ): void {
-  if (!target || input.kind === 'close' || input.kind === 'restart') return;
+  if (
+    !target ||
+    input.kind === 'close' ||
+    input.kind === 'restart' ||
+    input.kind === 'lease-expired' ||
+    input.kind === 'fence'
+  )
+    return;
 
   const fence = retained?.placement;
   if (fence && retained?.receipt?.disposition !== 'applied')
@@ -532,7 +587,10 @@ function assertNanoHostEpochTransition(
       throw new RuntimeTargetRefusal('The invalidated NanoHost generation cannot become ready.');
     return;
   }
-  if (target.physicalEpoch !== null)
+  if (
+    target.physicalEpoch !== null &&
+    !(target.lifecycleState === 'Online' && target.reattachPending === 1)
+  )
     throw new RuntimeTargetRefusal(
       'The current NanoHost epoch must be fenced before invalidation.'
     );
@@ -541,7 +599,8 @@ function assertNanoHostEpochTransition(
 /** Applies one target occurrence, including the Host close/readiness projection, atomically. */
 export function applyNanoHostRuntimeTargetMutation(
   sqlite: Database.Database,
-  input: NanoHostRuntimeTargetTransition
+  input: NanoHostRuntimeTargetTransition,
+  onHostLoss?: (sqlite: Database.Database, loss: NanoHostLossEvent) => void
 ): StorageResult<'nanohost', ControlRuntimeTargetResult> {
   assertControlProductWriter(sqlite);
   const original = NanoHostRuntimeTargetTransitionSchema.parse(input);
@@ -554,7 +613,7 @@ export function applyNanoHostRuntimeTargetMutation(
 
   let fence = retained?.placement ?? null;
   const expectedFence = original.retirement ?? original.predecessor?.fence ?? null;
-  const closes = facts.kind === 'close' || facts.kind === 'restart';
+  const closes = facts.kind === 'close' || facts.kind === 'lease-expired' || facts.kind === 'fence';
   if (
     !matchesTransitionPredecessor(original, target) ||
     (!isDeepStrictEqual(fence, expectedFence) &&
@@ -564,9 +623,13 @@ export function applyNanoHostRuntimeTargetMutation(
   }
 
   let closedPlacement: NanoHostEpochPlacement | null = null;
+  let preRetiredEpoch: string | null = null;
   if (closes && target) {
-    const closingGeneration = facts.kind === 'restart' ? target.generation : facts.closedGeneration;
-    if (target.ready && closingGeneration === target.generation && original.retirement) {
+    const closingGeneration = facts.kind === 'close' ? facts.closedGeneration : target.generation;
+    const holdsEpoch =
+      target.ready === 1 || (target.lifecycleState === 'Online' && target.reattachPending === 1);
+    if (holdsEpoch && closingGeneration === target.generation && original.retirement) {
+      preRetiredEpoch = target.physicalEpoch;
       // Close readiness and retain the original coordinates for a later Vault owner pass.
       beginNanoHostEpochRetirement(sqlite, original.retirement);
       target = readTransitionTarget(sqlite, facts);
@@ -581,7 +644,20 @@ export function applyNanoHostRuntimeTargetMutation(
   }
 
   assertNanoHostEpochTransition(target, retained, facts);
-  const value = mutateNanoHostRuntimeTarget({ sqlite }, facts);
+  let lossFired = false;
+  const emitLoss = (loss: NanoHostLossEvent) => {
+    lossFired = true;
+    if (onHostLoss) onHostLoss(sqlite, loss);
+    else notifyHostLossInTransaction({ db: sqlite, ...loss });
+  };
+  const value = mutateNanoHostRuntimeTarget({ sqlite }, facts, emitLoss);
+  if (value && preRetiredEpoch !== null && !lossFired) {
+    emitLoss({
+      targetId: value.targetId,
+      lostPhysicalEpoch: preRetiredEpoch,
+      observedAt: facts.observedAt,
+    });
+  }
   if (value) {
     if (closedPlacement) recordPhysicalEpochClose(sqlite, closedPlacement);
     if (facts.kind === 'ready') recordPhysicalEpochReadiness(sqlite, facts, fence);

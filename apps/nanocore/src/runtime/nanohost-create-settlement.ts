@@ -23,7 +23,6 @@ import {
   hasGovernedWorkerTurnCleanup,
   readExecutionJournalInvocation,
   readExecutionJournalRoot,
-  readNanoHostCreateReservationState,
   readRetainedExecutionJournalIntent,
 } from './execution-journal.js';
 import type { ExecutionJournalIntent } from './execution-step-journal.js';
@@ -66,7 +65,6 @@ function consumptionIntent(
   original: ExecutionJournalIntent,
   outcome: CreateReceiptOutcome
 ): ExecutionJournalIntent {
-  const reservation = readNanoHostCreateReservationState(original.control, original.carriage);
   return {
     ...original,
     stepId: randomUUID(),
@@ -80,10 +78,7 @@ function consumptionIntent(
       invocationId: randomUUID(),
       inputRefs: [outcome.outcomeDigest],
       outputRefs: [],
-      // The write-ahead reference belongs to Create. Receipt consumption keeps its own carried authority.
-      authorityRefs: reservation
-        ? original.control.authorityRefs.slice(0, -1)
-        : original.control.authorityRefs,
+      authorityRefs: original.control.authorityRefs,
       fingerprint: createConsumptionFingerprint(
         original.control.fingerprint,
         outcome.outcomeDigest,
@@ -591,10 +586,6 @@ export async function retirePreGrantCreate(
     create.original.control.outputRefs.length !== 0
   )
     throw new Error('NanoHost Create pre-grant journal evidence conflicts.');
-  const reservation = readNanoHostCreateReservationState(
-    create.original.control,
-    create.original.carriage
-  );
   const binding = readNative((sqlite) =>
     getWorkerStorageBinding({ sqlite }, { storageRef: create.storageRef })
   );
@@ -605,17 +596,7 @@ export async function retirePreGrantCreate(
       binding.deploymentId !== anchor.deploymentId)
   )
     throw new Error('NanoHost Create pre-grant Volume lineage conflicts.');
-  const compatibleUnreservedState = binding
-    ? binding.state === 'idle' &&
-      binding.attachmentGeneration === create.generation - 1 &&
-      binding.contributors.every(
-        ({ attachmentGeneration }) => attachmentGeneration < create.generation
-      )
-    : create.generation === 1;
-  if (reservation === 'prepared' && !compatibleUnreservedState)
-    throw new Error('NanoHost Create pre-grant reservation history conflicts.');
-  // Missing or older Native evidence cannot discharge a recorded request. Even when Q has
-  // failed, its release still needs positive readback or the exact reservation to release.
+  // Volume V1 + Sandbox(Allocating) committed atomically before any Create journal entry (r01, r03).
   if (binding?.attachmentGeneration === create.generation && binding.state !== 'idle') {
     if (
       binding.state !== 'attached' ||
@@ -631,7 +612,7 @@ export async function retirePreGrantCreate(
         attachmentGeneration: binding.attachmentGeneration,
         expectedRevision: binding.revision,
         storageRef: binding.storageRef,
-        sandboxBindingRef: binding.currentSandboxBindingRef,
+        sandboxBindingRef: binding.currentSandboxBindingRef ?? anchor.sandboxBindingRef,
         cleanupProved: true,
         createOriginPhysicalEpoch: create.originPhysicalEpoch,
       },
@@ -643,8 +624,6 @@ export async function retirePreGrantCreate(
     let intent: ExecutionJournalIntent;
     try {
       intent = readRetainedExecutionJournalIntent(workspace, ref);
-      if (readNanoHostCreateReservationState(intent.control, intent.carriage) !== reservation)
-        throw new Error('NanoHost Create reservation changed before recovery settlement.');
     } finally {
       workspace.sqlite.close();
     }
@@ -655,7 +634,7 @@ export async function retirePreGrantCreate(
       'failed'
     );
   }
-  if (reservation !== 'prepared' && (!binding || binding.attachmentGeneration < create.generation))
+  if (!binding || binding.attachmentGeneration < create.generation)
     throw new Error('NanoHost Create pre-grant release is unproved.');
 }
 

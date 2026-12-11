@@ -325,3 +325,28 @@ export async function executeSingleCommitPath<
     committed,
   };
 }
+
+export interface HostLossTransactionEvent<DbHandle = unknown> {
+  readonly db: DbHandle;
+  readonly targetId: string;
+  readonly lostPhysicalEpoch: string | null;
+  readonly observedAt: string;
+}
+
+type HostLossCommitHook = (event: HostLossTransactionEvent<unknown>) => void;
+
+let registeredHostLossHook: HostLossCommitHook | null = null;
+
+/** Registers the Execution owner's atomic Sandbox quarantine hook for Host H1/H3/H4 transactions. */
+export function registerHostLossCommitHook<DbHandle>(
+  hook: (event: HostLossTransactionEvent<DbHandle>) => void
+): void {
+  registeredHostLossHook = hook as HostLossCommitHook;
+}
+
+/** Invokes the registered Execution Sandbox quarantine hook inside the active Host H1/H3/H4 transaction. */
+export function notifyHostLossInTransaction<DbHandle>(
+  event: HostLossTransactionEvent<DbHandle>
+): void {
+  registeredHostLossHook?.(event);
+}

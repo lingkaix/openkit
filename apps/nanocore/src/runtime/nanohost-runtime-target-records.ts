@@ -3,7 +3,7 @@ import {
   NanoHostRuntimeTargetStatusResponseSchema,
 } from '@openkit/app-api-schemas';
 import type { OpenKitNanoHostConfig } from '@openkit/config-schema';
-import { isEntityId } from '@openkit/protocol';
+import { isEntityId, verifyLifecycleGate, verifyObjectFactGate } from '@openkit/protocol';
 import type Database from 'better-sqlite3';
 import type { CoreMode } from '../config/mode.js';
 import type { NanoHostCoreReads } from '../storage/control-kernel-port.js';
@@ -11,6 +11,8 @@ import {
   type ControlRuntimeTargetInput,
   RuntimeTargetRefusal,
 } from '../storage/runtime-target-codecs.js';
+
+export type HostLifecycleState = 'Online' | 'Unreachable' | 'Fenced';
 
 /** Expected cleanup exclusion while the original physical stop remains unproved. */
 export class NanoHostCleanupFencePendingError extends Error {
@@ -146,22 +148,35 @@ interface NanoHostRuntimeTargetRow {
   readonly receipt_store_id: string | null;
   readonly observed_at: string;
   readonly slot_count: number;
+  readonly lifecycle_state?: HostLifecycleState;
+  readonly reattach_pending?: 0 | 1;
+}
+
+export interface NanoHostLossEvent {
+  readonly targetId: string;
+  readonly lostPhysicalEpoch: string | null;
+  readonly observedAt: string;
 }
 
 /** Applies one original target transition inside its owner's admitted transaction. */
 export function mutateNanoHostRuntimeTarget(
   owner: NanoHostRuntimeTargetDb,
-  input: ControlRuntimeTargetInput
+  input: ControlRuntimeTargetInput,
+  onHostLoss?: (loss: NanoHostLossEvent) => void
 ): NanoHostRuntimeTargetRecord | null {
   switch (input.kind) {
     case 'allocate':
       return allocateNanoHostRuntimeTargetConnectionGeneration(owner, input);
     case 'ready':
-      return upsertNanoHostRuntimeTarget(owner, input);
+      return upsertNanoHostRuntimeTarget(owner, input, onHostLoss);
     case 'close':
-      return recordNanoHostRuntimeTargetConnectionClose(owner, input);
+      return recordNanoHostRuntimeTargetConnectionClose(owner, input, onHostLoss);
     case 'restart':
       return fenceNanoHostRuntimeTargetAfterRestart(owner, input.observedAt);
+    case 'lease-expired':
+      return expireNanoHostRuntimeTargetLease(owner, input, onHostLoss);
+    case 'fence':
+      return fenceNanoHostRuntimeTargetOperator(owner, input, onHostLoss);
   }
 }
 
@@ -182,6 +197,12 @@ export function allocateNanoHostRuntimeTargetConnectionGeneration(
   owner: NanoHostRuntimeTargetDb,
   input: AllocateNanoHostRuntimeTargetConnectionGenerationInput
 ): NanoHostRuntimeTargetRecord {
+  verifyObjectFactGate({
+    ownerModule: 'Hosts',
+    object: 'Host',
+    originalKey: input.targetId,
+    liveAuthority: true,
+  });
   const existing = selectNanoHostRuntimeTarget(owner, input.targetId);
   if (!existing) {
     const configuredTarget = owner.sqlite
@@ -195,11 +216,14 @@ export function allocateNanoHostRuntimeTargetConnectionGeneration(
         `INSERT INTO nanohost_runtime_targets (
              target_id, identity_id, deployment_id, connection_generation,
              predecessor_fenced, ready, fresh_empty, physical_epoch, observed_at,
-             slot_count
-           ) VALUES (?, ?, ?, 1, 0, 0, 0, NULL, ?, 1)`
+             slot_count, lifecycle_state, reattach_pending
+           ) VALUES (?, ?, ?, 1, 0, 0, 0, NULL, ?, 1, 'Unreachable', 0)`
       )
       .run(input.targetId, input.identityId, input.deploymentId, input.observedAt);
   } else {
+    if (existing.lifecycle_state === 'Fenced') {
+      throw new RuntimeTargetRefusal('Fenced NanoHost RuntimeTarget cannot allocate connections.');
+    }
     if (
       existing.identity_id !== input.identityId ||
       existing.deployment_id !== input.deploymentId
@@ -212,16 +236,21 @@ export function allocateNanoHostRuntimeTargetConnectionGeneration(
       throw new RuntimeTargetRefusal('NanoHost RuntimeTarget connection generation overflow.');
     }
     const nextGeneration = existing.connection_generation + 1;
+    const preserveReattachEpoch =
+      existing.lifecycle_state === 'Online' && existing.reattach_pending === 1;
     const updated = owner.sqlite
       .prepare(
         `UPDATE nanohost_runtime_targets
            SET connection_generation = ?, predecessor_fenced = 0, ready = 0,
-               fresh_empty = 0, physical_epoch = NULL, observed_at = ?
+               fresh_empty = 0,
+               physical_epoch = CASE WHEN ? = 1 THEN physical_epoch ELSE NULL END,
+               observed_at = ?
            WHERE target_id = ? AND identity_id = ? AND deployment_id = ?
              AND connection_generation = ?`
       )
       .run(
         nextGeneration,
+        preserveReattachEpoch ? 1 : 0,
         input.observedAt,
         input.targetId,
         input.identityId,
@@ -246,9 +275,53 @@ export function allocateNanoHostRuntimeTargetConnectionGeneration(
  * @returns Current durable target projection after the monotone close projection.
  * @throws Error when the target is absent or close generations exceed durable high-water.
  */
+function projectNanoHostRuntimeTargetTransition(
+  owner: NanoHostRuntimeTargetDb,
+  params: {
+    readonly targetId: string;
+    readonly connectionGeneration: number;
+    readonly provePredecessorFenced: boolean;
+    readonly clearReadiness: boolean;
+    readonly clearPhysicalEpoch: boolean;
+    readonly updateObservedAt: boolean;
+    readonly observedAt: string;
+    readonly lifecycleState: HostLifecycleState;
+    readonly reattachPending: 0 | 1 | null;
+  }
+): number {
+  return owner.sqlite
+    .prepare(
+      `UPDATE nanohost_runtime_targets
+       SET predecessor_fenced = CASE
+             WHEN predecessor_fenced = 1 OR ? = 1 THEN 1
+             ELSE 0
+           END,
+           ready = CASE WHEN ? = 1 THEN 0 ELSE ready END,
+           fresh_empty = CASE WHEN ? = 1 THEN 0 ELSE fresh_empty END,
+           physical_epoch = CASE WHEN ? = 1 THEN NULL ELSE physical_epoch END,
+           observed_at = CASE WHEN ? = 1 THEN ? ELSE observed_at END,
+           lifecycle_state = ?,
+           reattach_pending = COALESCE(?, reattach_pending)
+       WHERE target_id = ? AND connection_generation = ?`
+    )
+    .run(
+      params.provePredecessorFenced ? 1 : 0,
+      params.clearReadiness ? 1 : 0,
+      params.clearReadiness ? 1 : 0,
+      params.clearPhysicalEpoch ? 1 : 0,
+      params.updateObservedAt ? 1 : 0,
+      params.observedAt,
+      params.lifecycleState,
+      params.reattachPending,
+      params.targetId,
+      params.connectionGeneration
+    ).changes;
+}
+
 export function recordNanoHostRuntimeTargetConnectionClose(
   owner: NanoHostRuntimeTargetDb,
-  input: RecordNanoHostRuntimeTargetConnectionCloseInput
+  input: RecordNanoHostRuntimeTargetConnectionCloseInput,
+  onHostLoss?: (loss: NanoHostLossEvent) => void
 ): NanoHostRuntimeTargetRecord {
   const current = selectNanoHostRuntimeTarget(owner, input.targetId);
   if (!current) {
@@ -268,59 +341,200 @@ export function recordNanoHostRuntimeTargetConnectionClose(
     (input.closedGeneration === current.connection_generation &&
       input.authoritativeGeneration === null);
   const closesCurrentGeneration = input.closedGeneration === current.connection_generation;
-  const projected = owner.sqlite
-    .prepare(
-      `UPDATE nanohost_runtime_targets
-       SET predecessor_fenced = CASE
-             WHEN predecessor_fenced = 1 OR ? = 1 THEN 1
-             ELSE 0
-           END,
-           ready = CASE WHEN ? = 1 THEN 0 ELSE ready END,
-           fresh_empty = CASE WHEN ? = 1 THEN 0 ELSE fresh_empty END,
-           physical_epoch = CASE WHEN ? = 1 THEN NULL ELSE physical_epoch END,
-           observed_at = CASE WHEN ? = 1 THEN ? ELSE observed_at END
-       WHERE target_id = ? AND connection_generation = ?`
-    )
-    .run(
-      provesPredecessorFenced ? 1 : 0,
-      closesCurrentGeneration ? 1 : 0,
-      closesCurrentGeneration ? 1 : 0,
-      closesCurrentGeneration ? 1 : 0,
-      closesCurrentGeneration ? 1 : 0,
-      input.observedAt,
-      input.targetId,
-      current.connection_generation
-    );
-  if (projected.changes !== 1) {
+  const currentState: HostLifecycleState = current.lifecycle_state ?? 'Unreachable';
+  const triggersHostLoss = closesCurrentGeneration && currentState === 'Online';
+  if (triggersHostLoss) {
+    verifyLifecycleGate({
+      ownerModule: 'Hosts',
+      object: 'Host',
+      edgeId: 'H1',
+      originalKey: input.targetId,
+      currentState: 'Online',
+      nextState: 'Unreachable',
+      expectedRevision: current.connection_generation,
+      actualRevision: current.connection_generation,
+      liveAuthority: true,
+    });
+  } else {
+    verifyObjectFactGate({
+      ownerModule: 'Hosts',
+      object: 'Host',
+      originalKey: input.targetId,
+      expectedRevision: current.connection_generation,
+      actualRevision: current.connection_generation,
+      liveAuthority: true,
+    });
+  }
+  const nextState: HostLifecycleState = triggersHostLoss ? 'Unreachable' : currentState;
+  const changes = projectNanoHostRuntimeTargetTransition(owner, {
+    targetId: input.targetId,
+    connectionGeneration: current.connection_generation,
+    provePredecessorFenced: provesPredecessorFenced,
+    clearReadiness: closesCurrentGeneration,
+    clearPhysicalEpoch: closesCurrentGeneration,
+    updateObservedAt: closesCurrentGeneration,
+    observedAt: input.observedAt,
+    lifecycleState: nextState,
+    reattachPending: closesCurrentGeneration ? 0 : null,
+  });
+  if (changes !== 1) {
     throw new RuntimeTargetRefusal(
       'NanoHost RuntimeTarget generation changed before close projection.'
     );
   }
+  if (triggersHostLoss) {
+    onHostLoss?.({
+      targetId: input.targetId,
+      lostPhysicalEpoch: current.physical_epoch,
+      observedAt: input.observedAt,
+    });
+  }
   return requireNanoHostRuntimeTarget(owner, input.targetId);
 }
 
-/** Fences the sole durable RuntimeTarget after process-local transport authority is lost. */
+/**
+ * Restarts the monotonic lease_ttl anchor and closes placement at Core boot without
+ * triggering H1 Host loss or wiping an Online Host's physical Epoch (H1, P1, r02).
+ */
 export function fenceNanoHostRuntimeTargetAfterRestart(
   owner: NanoHostRuntimeTargetDb,
   observedAt: string
 ): NanoHostRuntimeTargetRecord | null {
   const targets = owner.sqlite
     .prepare(
-      `SELECT target_id AS targetId, connection_generation AS connectionGeneration
+      `SELECT target_id AS targetId, connection_generation AS connectionGeneration,
+              lifecycle_state AS lifecycleState
        FROM nanohost_runtime_targets`
     )
-    .all() as Array<{ readonly connectionGeneration: number; readonly targetId: string }>;
+    .all() as Array<{
+    readonly connectionGeneration: number;
+    readonly lifecycleState?: HostLifecycleState;
+    readonly targetId: string;
+  }>;
   const target = targets[0];
   if (!target) return null;
   if (targets.length !== 1) {
     throw new RuntimeTargetRefusal('NanoHost restart found multiple configured RuntimeTargets.');
   }
-  return recordNanoHostRuntimeTargetConnectionClose(owner, {
-    authoritativeGeneration: null,
-    closedGeneration: target.connectionGeneration,
-    observedAt,
-    targetId: target.targetId,
+  verifyObjectFactGate({
+    ownerModule: 'Hosts',
+    object: 'Host',
+    originalKey: target.targetId,
+    expectedRevision: target.connectionGeneration,
+    actualRevision: target.connectionGeneration,
+    liveAuthority: true,
   });
+  const currentState: HostLifecycleState = target.lifecycleState ?? 'Unreachable';
+  const wasOnline = currentState === 'Online';
+  projectNanoHostRuntimeTargetTransition(owner, {
+    targetId: target.targetId,
+    connectionGeneration: target.connectionGeneration,
+    provePredecessorFenced: true,
+    clearReadiness: true,
+    clearPhysicalEpoch: !wasOnline,
+    updateObservedAt: true,
+    observedAt,
+    lifecycleState: currentState,
+    reattachPending: wasOnline ? 1 : 0,
+  });
+  return requireNanoHostRuntimeTarget(owner, target.targetId);
+}
+
+/** Transitions Host Online -> Unreachable (H1) on monotonic lease_ttl expiry. */
+export function expireNanoHostRuntimeTargetLease(
+  owner: NanoHostRuntimeTargetDb,
+  input: { readonly targetId: string; readonly observedAt: string },
+  onHostLoss?: (loss: NanoHostLossEvent) => void
+): NanoHostRuntimeTargetRecord {
+  const current = selectNanoHostRuntimeTarget(owner, input.targetId);
+  if (!current) {
+    throw new RuntimeTargetRefusal('NanoHost RuntimeTarget is not configured.');
+  }
+  const currentState: HostLifecycleState = current.lifecycle_state ?? 'Unreachable';
+  if (currentState !== 'Online') {
+    return requireNanoHostRuntimeTarget(owner, input.targetId);
+  }
+  verifyLifecycleGate({
+    ownerModule: 'Hosts',
+    object: 'Host',
+    edgeId: 'H1',
+    originalKey: input.targetId,
+    currentState: 'Online',
+    nextState: 'Unreachable',
+    expectedRevision: current.connection_generation,
+    actualRevision: current.connection_generation,
+    liveAuthority: true,
+  });
+  projectNanoHostRuntimeTargetTransition(owner, {
+    targetId: input.targetId,
+    connectionGeneration: current.connection_generation,
+    provePredecessorFenced: false,
+    clearReadiness: true,
+    clearPhysicalEpoch: true,
+    updateObservedAt: true,
+    observedAt: input.observedAt,
+    lifecycleState: 'Unreachable',
+    reattachPending: 0,
+  });
+  onHostLoss?.({
+    targetId: input.targetId,
+    lostPhysicalEpoch: current.physical_epoch,
+    observedAt: input.observedAt,
+  });
+  return requireNanoHostRuntimeTarget(owner, input.targetId);
+}
+
+/** Transitions Host Online -> Fenced (H3) or Unreachable -> Fenced (H4) on operator attestation. */
+export function fenceNanoHostRuntimeTargetOperator(
+  owner: NanoHostRuntimeTargetDb,
+  input: {
+    readonly targetId: string;
+    readonly physicalIsolationAttested: true;
+    readonly credentialRotationAttested: true;
+    readonly observedAt: string;
+  },
+  onHostLoss?: (loss: NanoHostLossEvent) => void
+): NanoHostRuntimeTargetRecord {
+  if (!input.physicalIsolationAttested || !input.credentialRotationAttested) {
+    throw new RuntimeTargetRefusal('Operator FenceHost requires physical and credential proof.');
+  }
+  const current = selectNanoHostRuntimeTarget(owner, input.targetId);
+  if (!current) {
+    throw new RuntimeTargetRefusal('NanoHost RuntimeTarget is not configured.');
+  }
+  const currentState: HostLifecycleState = current.lifecycle_state ?? 'Unreachable';
+  if (currentState === 'Fenced') {
+    return requireNanoHostRuntimeTarget(owner, input.targetId);
+  }
+  const edgeId = currentState === 'Online' ? 'H3' : 'H4';
+  verifyLifecycleGate({
+    ownerModule: 'Hosts',
+    object: 'Host',
+    edgeId,
+    originalKey: input.targetId,
+    currentState,
+    nextState: 'Fenced',
+    expectedRevision: current.connection_generation,
+    actualRevision: current.connection_generation,
+    liveAuthority: true,
+  });
+  projectNanoHostRuntimeTargetTransition(owner, {
+    targetId: input.targetId,
+    connectionGeneration: current.connection_generation,
+    provePredecessorFenced: true,
+    clearReadiness: true,
+    clearPhysicalEpoch: true,
+    updateObservedAt: true,
+    observedAt: input.observedAt,
+    lifecycleState: 'Fenced',
+    reattachPending: 0,
+  });
+  onHostLoss?.({
+    targetId: input.targetId,
+    lostPhysicalEpoch: current.physical_epoch,
+    observedAt: input.observedAt,
+  });
+  return requireNanoHostRuntimeTarget(owner, input.targetId);
 }
 
 /**
@@ -336,11 +550,15 @@ export function fenceNanoHostRuntimeTargetAfterRestart(
  */
 export function upsertNanoHostRuntimeTarget(
   owner: NanoHostRuntimeTargetDb,
-  input: UpsertNanoHostRuntimeTargetInput
+  input: UpsertNanoHostRuntimeTargetInput,
+  onHostLoss?: (loss: NanoHostLossEvent) => void
 ): NanoHostRuntimeTargetRecord {
   const existing = selectNanoHostRuntimeTarget(owner, input.targetId);
   if (!existing) {
     throw new RuntimeTargetRefusal('NanoHost RuntimeTarget must be allocated before readiness.');
+  }
+  if (existing.lifecycle_state === 'Fenced') {
+    throw new RuntimeTargetRefusal('Fenced NanoHost RuntimeTarget cannot return Online.');
   }
   if (input.identityId !== existing.identity_id) {
     throw new RuntimeTargetRefusal('NanoHost RuntimeTarget readiness identity does not match.');
@@ -370,11 +588,59 @@ export function upsertNanoHostRuntimeTarget(
     );
   }
 
+  const currentState: HostLifecycleState = existing.lifecycle_state ?? 'Unreachable';
+  const bootIdChangedOnReattach =
+    currentState === 'Online' &&
+    existing.physical_epoch !== null &&
+    existing.physical_epoch !== input.physicalEpoch;
+
+  if (bootIdChangedOnReattach) {
+    verifyLifecycleGate({
+      ownerModule: 'Hosts',
+      object: 'Host',
+      edgeId: 'H1',
+      originalKey: input.targetId,
+      currentState: 'Online',
+      nextState: 'Unreachable',
+      expectedRevision: existing.connection_generation,
+      actualRevision: input.connectionGeneration,
+      liveAuthority: true,
+    });
+    onHostLoss?.({
+      targetId: input.targetId,
+      lostPhysicalEpoch: existing.physical_epoch,
+      observedAt: input.observedAt,
+    });
+  }
+  if (currentState === 'Unreachable' || bootIdChangedOnReattach) {
+    verifyLifecycleGate({
+      ownerModule: 'Hosts',
+      object: 'Host',
+      edgeId: 'H2',
+      originalKey: input.targetId,
+      currentState: 'Unreachable',
+      nextState: 'Online',
+      expectedRevision: existing.connection_generation,
+      actualRevision: input.connectionGeneration,
+      liveAuthority: true,
+    });
+  } else {
+    verifyObjectFactGate({
+      ownerModule: 'Hosts',
+      object: 'Host',
+      originalKey: input.targetId,
+      expectedRevision: existing.connection_generation,
+      actualRevision: input.connectionGeneration,
+      liveAuthority: true,
+    });
+  }
+
   const update = owner.sqlite
     .prepare(
       `UPDATE nanohost_runtime_targets
          SET predecessor_fenced = ?, ready = ?, fresh_empty = ?, physical_epoch = ?, observed_at = ?,
-             last_fresh_ready_at = ?, receipt_store_id = ?
+             last_fresh_ready_at = ?, receipt_store_id = ?, lifecycle_state = 'Online',
+             reattach_pending = 0
          WHERE target_id = ? AND identity_id = ? AND deployment_id = ?
            AND connection_generation = ?`
     )
@@ -498,7 +764,7 @@ function selectNanoHostRuntimeTarget(
     .prepare(
       `SELECT target_id, identity_id, deployment_id, connection_generation,
               predecessor_fenced, ready, fresh_empty, physical_epoch, observed_at,
-              slot_count, receipt_store_id
+              slot_count, receipt_store_id, lifecycle_state, reattach_pending
        FROM nanohost_runtime_targets
        WHERE target_id = ?`
     )
@@ -522,9 +788,10 @@ function mapNanoHostRuntimeTargetRow(row: NanoHostRuntimeTargetRow): NanoHostRun
   if (!Number.isSafeInteger(row.slot_count) || row.slot_count < 1) {
     throw new RuntimeTargetRefusal('NanoHost RuntimeTarget slot count must be a positive integer.');
   }
+  const reattachHoldingEpoch = row.lifecycle_state === 'Online' && row.reattach_pending === 1;
   if (
     (row.ready === 1 && (!row.physical_epoch || !isEntityId('hepoch', row.physical_epoch))) ||
-    (row.ready === 0 && row.physical_epoch !== null) ||
+    (row.ready === 0 && row.physical_epoch !== null && !reattachHoldingEpoch) ||
     (row.receipt_store_id !== null && !/^[0-9a-f]{64}$/.test(row.receipt_store_id))
   ) {
     throw new RuntimeTargetRefusal(
@@ -576,9 +843,9 @@ export function retireNanoHostRuntimeTargetEpoch(
   return (
     owner.sqlite
       .prepare(
-        `UPDATE nanohost_runtime_targets SET ready=0,fresh_empty=0,physical_epoch=NULL,vault_epoch_fence_json=?
+        `UPDATE nanohost_runtime_targets SET ready=0,fresh_empty=0,physical_epoch=NULL,lifecycle_state='Unreachable',reattach_pending=0,vault_epoch_fence_json=?
      WHERE target_id=? AND deployment_id=? AND identity_id=? AND connection_generation=? AND physical_epoch=?
-       AND ready=1 AND fresh_empty=1 AND vault_epoch_fence_json IS ?`
+       AND (ready=1 OR reattach_pending=1) AND vault_epoch_fence_json IS ?`
       )
       .run(
         input.next,

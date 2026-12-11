@@ -1,4 +1,8 @@
-import { verifyLifecycleGate, verifyObjectFactGate } from '@openkit/protocol';
+import {
+  registerHostLossCommitHook,
+  verifyLifecycleGate,
+  verifyObjectFactGate,
+} from '@openkit/protocol';
 import type Database from 'better-sqlite3';
 
 export interface SandboxAllocationInput {
@@ -207,3 +211,111 @@ export function settleAllocatedSandboxInTransaction(
     )
     .run(input.timestamp, row.sandboxRuntimeId);
 }
+
+/**
+ * Atomically marks affected non-Stopped Sandboxes on a lost or fenced Host as Lost via
+ * S3 (Allocating -> Lost), S8 (Ready -> Lost), S9 (InUse -> Lost + J1 on Claimed members),
+ * or S10 (Stopping -> Lost) inside the same single-file Deployment transaction as H1/H3/H4.
+ */
+export function quarantineHostSandboxesOnLoss(
+  sqlite: Database.Database,
+  loss: {
+    readonly targetId: string;
+    readonly lostPhysicalEpoch: string | null;
+    readonly observedAt: string;
+  }
+): void {
+  const rows = sqlite
+    .prepare(
+      `SELECT s.sandbox_runtime_id AS sandboxRuntimeId,
+              s.sandbox_binding_ref AS sandboxBindingRef,
+              s.lifecycle_state AS lifecycleState,
+              s.drain_state AS drainState,
+              s.cleanup_state AS cleanupState,
+              EXISTS (
+                SELECT 1 FROM sandbox_participants p
+                WHERE p.sandbox_id = s.sandbox_runtime_id AND p.state <> 'disposed'
+              ) AS hasLiveParticipants,
+              EXISTS (
+                SELECT 1 FROM harness_instance_records h
+                WHERE h.sandbox_runtime_id = s.sandbox_runtime_id AND h.open_session_count > 0
+              ) AS hasOpenHarnesses
+       FROM sandbox_runtime_records s
+       WHERE s.runtime_target_id = ?
+         AND (? IS NULL OR s.origin_physical_epoch = ?)
+         AND s.lifecycle_state NOT IN ('lost', 'cleaned', 'stopped')`
+    )
+    .all(loss.targetId, loss.lostPhysicalEpoch, loss.lostPhysicalEpoch) as Array<{
+    readonly sandboxRuntimeId: string;
+    readonly sandboxBindingRef: string;
+    readonly lifecycleState: string;
+    readonly drainState: string;
+    readonly cleanupState: string;
+    readonly hasLiveParticipants: 0 | 1;
+    readonly hasOpenHarnesses: 0 | 1;
+  }>;
+
+  for (const row of rows) {
+    const mapped: { readonly edgeId: 'S3' | 'S8' | 'S9' | 'S10'; readonly fromState: string } =
+      row.lifecycleState === 'allocating'
+        ? { edgeId: 'S3', fromState: 'Allocating' }
+        : row.lifecycleState === 'closing' || row.drainState === 'draining'
+          ? { edgeId: 'S10', fromState: 'Stopping' }
+          : row.hasLiveParticipants === 1 || row.hasOpenHarnesses === 1
+            ? { edgeId: 'S9', fromState: 'InUse' }
+            : { edgeId: 'S8', fromState: 'Ready' };
+
+    verifyLifecycleGate({
+      ownerModule: 'Execution',
+      object: 'Sandbox',
+      edgeId: mapped.edgeId,
+      originalKey: row.sandboxRuntimeId,
+      currentState: mapped.fromState,
+      nextState: 'Lost',
+      liveAuthority: true,
+    });
+
+    sqlite
+      .prepare(
+        `UPDATE sandbox_runtime_records
+         SET lifecycle_state = 'lost', health_state = 'unknown', drain_state = 'draining',
+             cleanup_state = 'unknown', updated_at = ?
+         WHERE sandbox_runtime_id = ? AND lifecycle_state = ?`
+      )
+      .run(loss.observedAt, row.sandboxRuntimeId, row.lifecycleState);
+
+    if (mapped.edgeId === 'S9') {
+      const claimedMembers = sqlite
+        .prepare(
+          `SELECT participant_id AS participantId
+           FROM sandbox_participants
+           WHERE sandbox_id = ? AND state = 'claimed'`
+        )
+        .all(row.sandboxRuntimeId) as Array<{ readonly participantId: string }>;
+      for (const member of claimedMembers) {
+        verifyLifecycleGate({
+          ownerModule: 'Execution',
+          object: 'SandboxParticipant',
+          edgeId: 'J1',
+          originalKey: `${row.sandboxRuntimeId}:${member.participantId}`,
+          currentState: 'Claimed',
+          nextState: 'Closing',
+          liveAuthority: true,
+        });
+      }
+      if (claimedMembers.length > 0) {
+        sqlite
+          .prepare(
+            `UPDATE sandbox_participants
+             SET state = 'closing'
+             WHERE sandbox_id = ? AND state = 'claimed'`
+          )
+          .run(row.sandboxRuntimeId);
+      }
+    }
+  }
+}
+
+registerHostLossCommitHook<Database.Database>(({ db, targetId, lostPhysicalEpoch, observedAt }) => {
+  quarantineHostSandboxesOnLoss(db, { targetId, lostPhysicalEpoch, observedAt });
+});

@@ -27,6 +27,13 @@ const nanohostRuntimeTargets = sqliteTable('nanohost_runtime_targets', {
   slotCount: integer('slot_count').notNull(),
   /** Last accepted fresh-empty readiness boundary, retained across connection close. */
   lastFreshReadyAt: text('last_fresh_ready_at'),
+  /** Authoritative Host lifecycle state (Online, Unreachable, Fenced). */
+  lifecycleState: text('lifecycle_state')
+    .$type<'Online' | 'Unreachable' | 'Fenced'>()
+    .notNull()
+    .default('Unreachable'),
+  /** Whether P1 reattach inventory reconciliation is pending after Core boot. */
+  reattachPending: integer('reattach_pending', { mode: 'boolean' }).notNull().default(false),
 });
 
 /** Native Host closure and successor qualification for one physical Epoch of the target. */

@@ -106,6 +106,7 @@ export function readEpochFence(raw: string | null | undefined) {
 export const targetSelection = `SELECT target_id AS targetId, identity_id AS identityId,
   deployment_id AS deploymentId, physical_epoch AS physicalEpoch,
   connection_generation AS generation, ready, fresh_empty AS freshEmpty,
+  lifecycle_state AS lifecycleState, reattach_pending AS reattachPending,
   vault_epoch_fence_json AS epochFence FROM nanohost_runtime_targets`;
 
 export type EpochTargetRow = {
@@ -116,6 +117,8 @@ export type EpochTargetRow = {
   readonly generation: number;
   readonly ready: 0 | 1;
   readonly freshEmpty: 0 | 1;
+  readonly lifecycleState?: 'Online' | 'Unreachable' | 'Fenced';
+  readonly reattachPending?: 0 | 1;
   readonly epochFence: string | null;
 };
 
@@ -256,9 +259,13 @@ export async function transitionNanoHostRuntimeTarget(
   if (observed.value.state === 'committed') {
     return { state: 'ready', value: observed.value.result };
   }
-  // Transport closure belongs to Native. Allocation/readiness may still need the holder
-  // protocol, but a lost Vault reply cannot hold the authenticated close open.
-  if (transition.input.kind === 'close' || transition.input.kind === 'restart')
+  // Transport closure, Core-boot lease restart, lease expiry, and operator fencing belong to Native.
+  if (
+    transition.input.kind === 'close' ||
+    transition.input.kind === 'restart' ||
+    transition.input.kind === 'lease-expired' ||
+    transition.input.kind === 'fence'
+  )
     return await store.mutateRuntimeTarget(transition);
   const retirement = transition.retirement;
   if (retirement) {

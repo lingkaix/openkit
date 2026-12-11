@@ -2514,8 +2514,20 @@ impl EpochCoordinator {
                     resource_summary: None,
                 }),
                 Err(stage) if stopped.native_id.is_none() => {
-                    eprintln!("nanohost rejected Create stop re-proof failed: {stage}");
-                    Err(self.fence_unproved_stop())
+                    eprintln!("nanohost rejected Create stop re-proof pending: {stage}");
+                    let shared_host_dead = self
+                        .docker_ingress
+                        .as_ref()
+                        .is_none_or(|ingress| !ingress.is_live())
+                        || self
+                            .source_projection
+                            .as_ref()
+                            .is_none_or(|sources| sources.require_closed_gate().is_err());
+                    if shared_host_dead {
+                        Err(self.fence_unproved_stop())
+                    } else {
+                        pending(self)
+                    }
                 }
                 Err(_) => pending(self),
             };
@@ -2535,19 +2547,21 @@ impl EpochCoordinator {
             Ok(summary) => summary,
             Err(stage) => {
                 eprintln!("nanohost Sandbox stop pending: {stage}");
-                if Instant::now() >= deadline
-                    || self
-                        .docker_ingress
-                        .as_ref()
-                        .is_none_or(|ingress| !ingress.is_live())
+                let shared_host_dead = self
+                    .docker_ingress
+                    .as_ref()
+                    .is_none_or(|ingress| !ingress.is_live())
                     || self
                         .source_projection
                         .as_ref()
-                        .is_none_or(|sources| sources.require_closed_gate().is_err())
-                {
-                    // A terminal cutoff is not a pending result. Fence the original
-                    // Epoch without creating anything for the session to submit.
+                        .is_none_or(|sources| sources.require_closed_gate().is_err());
+                if shared_host_dead {
+                    // Shared runtime member or gate failed: whole-Host Epoch fault.
                     return Err(self.fence_unproved_stop());
+                }
+                // Keep only this instance's Docker ingress closed; Host keeps its Epoch (r02, S10).
+                if let Some(ingress) = self.docker_ingress.as_ref() {
+                    let _ = ingress.close(name);
                 }
                 return pending(self);
             }
@@ -4152,19 +4166,9 @@ impl EpochCoordinator {
         self.monitor.check_liveness()
     }
 
-    /// Waits for the monitor's terminal member event without owning child handles.
+    /// Waits for the monitor's terminal shared-Host member event without faulting on one instance.
     pub async fn wait(&self) -> EpochFault {
-        if let Some(deadline) = self
-            .admitted_incarnation()
-            .and_then(|original| original.stop_deadline)
-        {
-            tokio::select! {
-                fault = self.member_failure() => fault,
-                () = tokio::time::sleep_until(deadline.into()) => EpochFault::DeleteOutcomeUncertain,
-            }
-        } else {
-            self.member_failure().await
-        }
+        self.member_failure().await
     }
 
     /// Shares the monitor's fence decision so connect and admission can observe it
