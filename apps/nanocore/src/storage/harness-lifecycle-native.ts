@@ -36,6 +36,7 @@ import {
 } from './harness-lifecycle-codecs.js';
 import {
   listEligibleSandboxDeleteRepeats,
+  pinBusySurvivingSandboxesAtBootInTransaction,
   reserveSandboxDeleteRepeatInTransaction,
 } from './sandbox-allocation-native.js';
 import {
@@ -168,6 +169,9 @@ export function applyControlHarnessLifecycle(
         return null;
       case 'sandbox.fence':
         records.fenceNanoHostSandboxRuntime(owner, presentControlFacts(input));
+        return null;
+      case 'sandbox.pin-boot-busy':
+        pinBusySurvivingSandboxesAtBootInTransaction(owner.sqlite, { timestamp: input.timestamp });
         return null;
       case 'sandbox.reserve-delete-repeat': {
         const eligible = listEligibleSandboxDeleteRepeats(owner.sqlite, {

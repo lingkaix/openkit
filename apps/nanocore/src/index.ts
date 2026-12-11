@@ -618,6 +618,13 @@ const bootResult = await runBootPhases({
         });
         const recoveryRuntime = workerLifecycleRuntime;
         const recoveryInput = {
+          pinBusySurvivingSandboxes: async (timestamp) => {
+            if (nanoHostStorage.state !== 'ready') return;
+            await nanoHostStorage.value.owner.harnessLifecycle({
+              kind: 'sandbox.pin-boot-busy',
+              timestamp,
+            });
+          },
           readNanoHostPreEffectEvidence: (read) => {
             if (nanoHostStorage.state !== 'ready') return false;
             const proof = nanoHostStorage.value.owner.read(read);

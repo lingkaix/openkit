@@ -1,4 +1,8 @@
-import { verifyLifecycleGate, verifyObjectFactGate } from '@openkit/protocol';
+import {
+  LIFECYCLE_EDGE_CONTRACTS,
+  verifyLifecycleGate,
+  verifyObjectFactGate,
+} from '@openkit/protocol';
 import type Database from 'better-sqlite3';
 import {
   commitInSingleFileTransaction,
@@ -9,6 +13,7 @@ export interface ThreadBindingFact {
   readonly harnessKind: string;
   readonly sessionRef: string | null;
   readonly currentRun: string | null;
+  readonly participantClaimRef?: string | null;
   readonly priorRunReport?: {
     readonly runId: string;
     readonly harnessKind: string;
@@ -17,21 +22,69 @@ export interface ThreadBindingFact {
   } | null;
 }
 
-const TURN_EDGE_MAP = {
-  T2: { from: 'Queued', fromDb: 'pending', to: 'Failed', toDb: 'failed', terminal: true },
-  T3: { from: 'Queued', fromDb: 'pending', to: 'Cancelled', toDb: 'cancelled', terminal: true },
-  T4: { from: 'Running', fromDb: 'running', to: 'WaitingGate', toDb: 'waiting-gate', terminal: false },
-  T5: { from: 'WaitingGate', fromDb: 'waiting-gate', to: 'Running', toDb: 'running', terminal: false },
-  T6: { from: 'WaitingGate', fromDb: 'waiting-gate', to: 'Cancelling', toDb: 'cancelling', terminal: false },
-  T7: { from: 'WaitingGate', fromDb: 'waiting-gate', to: 'Failed', toDb: 'failed', terminal: true },
-  T9: { from: 'Running', fromDb: 'running', to: 'Completed', toDb: 'completed', terminal: true },
-  T10: { from: 'Running', fromDb: 'running', to: 'Failed', toDb: 'failed', terminal: true },
-  T11: { from: 'Running', fromDb: 'running', to: 'Interrupted', toDb: 'interrupted', terminal: true },
-  T12: { from: 'Running', fromDb: 'running', to: 'Cancelling', toDb: 'cancelling', terminal: false },
-  T13: { from: 'Cancelling', fromDb: 'cancelling', to: 'Cancelled', toDb: 'cancelled', terminal: true },
-} as const;
+export type WorkTurnLifecycleEdgeId =
+  | 'T2'
+  | 'T3'
+  | 'T4'
+  | 'T5'
+  | 'T6'
+  | 'T7'
+  | 'T9'
+  | 'T10'
+  | 'T11'
+  | 'T12'
+  | 'T13';
 
-export type WorkTurnLifecycleEdgeId = keyof typeof TURN_EDGE_MAP;
+function frozenTurnEdge(edgeId: string) {
+  return LIFECYCLE_EDGE_CONTRACTS.find((edge) => edge.object === 'Turn' && edge.id === edgeId);
+}
+
+function readTurnFrozenState(status: string, record: Record<string, unknown>): string {
+  if (status === 'running') {
+    if (record.lifecycleState === 'Waiting') return 'Waiting';
+    if (record.lifecycleState === 'Cancelling') return 'Cancelling';
+    return 'Running';
+  }
+  switch (status) {
+    case 'pending':
+      return 'Queued';
+    case 'completed':
+      return 'Completed';
+    case 'failed':
+      return 'Failed';
+    case 'cancelled':
+    case 'interrupted':
+      return 'Cancelled';
+    default:
+      return status;
+  }
+}
+
+function toTurnDbStatus(
+  frozenState: string,
+  publicStatus?: 'cancelled' | 'interrupted'
+): 'pending' | 'running' | 'completed' | 'failed' | 'cancelled' | 'interrupted' {
+  switch (frozenState) {
+    case 'Queued':
+      return 'pending';
+    case 'Running':
+    case 'Waiting':
+    case 'Cancelling':
+      return 'running';
+    case 'Completed':
+      return 'completed';
+    case 'Failed':
+      return 'failed';
+    case 'Cancelled':
+      return publicStatus ?? 'cancelled';
+    default:
+      throw new Error(`Unsupported frozen Turn state ${frozenState}.`);
+  }
+}
+
+function isTerminalTurnState(frozenState: string): boolean {
+  return frozenState === 'Completed' || frozenState === 'Failed' || frozenState === 'Cancelled';
+}
 
 function parseRecordObject(json: string): Record<string, unknown> {
   const parsed = JSON.parse(json) as unknown;
@@ -43,8 +96,8 @@ function parseRecordObject(json: string): Record<string, unknown> {
 
 /**
  * Admits a Queued Turn -> Running (T1) together with Thread.thread_binding in one Workspace transaction (r11).
- * - G1: revalidates selected harnessKind/sessionRef against delayed prior-run reports before commit.
- * - G2: enforces unique resident harness claim per Thread/session across a reservation batch.
+ * - G1: revalidates selected harnessKind/sessionRef against current thread_binding & delayed prior-run reports inside txn.
+ * - G2: enforces unique resident harness claim per Thread/session across a reservation batch (same-claim replay idempotent).
  */
 export function admitTurnWithThreadBindingInTransaction(
   sqlite: Database.Database,
@@ -55,6 +108,10 @@ export function admitTurnWithThreadBindingInTransaction(
     readonly expectedTurnRevision: number;
     readonly harnessKind: string;
     readonly sessionRef: string | null;
+    readonly participantClaimRef?: string | null;
+    readonly agentSessionId?: string | null;
+    readonly recordOverride?: Record<string, unknown>;
+    readonly skipThreadRevisionBump?: boolean;
     readonly liveAuthority: boolean;
     readonly timestamp: string;
   }
@@ -86,12 +143,20 @@ export function admitTurnWithThreadBindingInTransaction(
       if (!thread || !turn) {
         throw new Error('Turn T1 admission requires existing Thread and Turn rows.');
       }
-      if (thread.revision !== input.expectedThreadRevision || turn.revision !== input.expectedTurnRevision) {
+      if (
+        thread.revision !== input.expectedThreadRevision ||
+        turn.revision !== input.expectedTurnRevision
+      ) {
         throw new Error('Turn T1 admission revision conflict.');
       }
       const threadRecord = parseRecordObject(thread.recordJson);
       const binding = (threadRecord.threadBinding ?? null) as ThreadBindingFact | null;
-      if (turn.status === 'running' && binding?.currentRun === input.turnId) {
+      if (
+        turn.status === 'running' &&
+        binding?.currentRun === input.turnId &&
+        (input.participantClaimRef === undefined ||
+          binding.participantClaimRef === input.participantClaimRef)
+      ) {
         return {
           kind: 'idempotent',
           value: { threadRevision: thread.revision, turnRevision: turn.revision },
@@ -100,7 +165,19 @@ export function admitTurnWithThreadBindingInTransaction(
       if (turn.status !== 'pending') {
         throw new Error(`Turn T1 requires Queued (pending) state; observed ${turn.status}.`);
       }
-      // G1: revalidate selected harness_kind / session_ref against delayed prior-run reports.
+      // G1: revalidate selected harness_kind / session_ref against current thread_binding & delayed prior-run reports.
+      if (binding) {
+        if (binding.harnessKind !== input.harnessKind) {
+          throw new Error('G1: current thread binding conflicts with selected harnessKind.');
+        }
+        if (
+          binding.sessionRef !== null &&
+          input.sessionRef !== null &&
+          binding.sessionRef !== input.sessionRef
+        ) {
+          throw new Error('G1: current thread binding conflicts with selected sessionRef.');
+        }
+      }
       if (binding?.priorRunReport) {
         if (binding.priorRunReport.harnessKind !== input.harnessKind) {
           throw new Error('G1: delayed prior-run report conflicts with selected harnessKind.');
@@ -114,13 +191,10 @@ export function admitTurnWithThreadBindingInTransaction(
         }
       }
       // G2: enforce unique resident harness claim per Thread/session across a reservation batch.
-      if (binding?.currentRun && binding.currentRun !== input.turnId) {
-        throw new Error('G2: Thread already holds an active resident harness claim.');
-      }
       const competing = db
         .prepare(
           `SELECT id FROM control_turns
-           WHERE thread_id = ? AND id <> ? AND status IN ('running', 'waiting-gate', 'cancelling')
+           WHERE thread_id = ? AND id <> ? AND status = 'running'
            LIMIT 1`
         )
         .get(input.threadId, input.turnId) as { readonly id: string } | undefined;
@@ -158,36 +232,58 @@ export function admitTurnWithThreadBindingInTransaction(
     },
     (db, { thread, turn, threadRecord, binding }) => {
       const nextTurnRevision = turn.revision + 1;
-      const turnRecord = parseRecordObject(turn.recordJson);
+      const turnRecord = input.recordOverride
+        ? { ...input.recordOverride }
+        : parseRecordObject(turn.recordJson);
       turnRecord.status = 'running';
+      turnRecord.lifecycleState = 'Running';
       turnRecord.startedAt = turnRecord.startedAt ?? input.timestamp;
       const turnUpdated = db
         .prepare(
           `UPDATE control_turns
-           SET status = 'running', revision = ?, record_json = ?
+           SET status = 'running',
+               agent_session_id = CASE WHEN ? = 1 THEN ? ELSE agent_session_id END,
+               revision = ?, record_json = ?
            WHERE id = ? AND thread_id = ? AND status = 'pending' AND revision = ?`
         )
-        .run(nextTurnRevision, JSON.stringify(turnRecord), turn.id, thread.id, turn.revision);
+        .run(
+          input.agentSessionId !== undefined ? 1 : 0,
+          input.agentSessionId ?? null,
+          nextTurnRevision,
+          JSON.stringify(turnRecord),
+          turn.id,
+          thread.id,
+          turn.revision
+        );
       if (turnUpdated.changes !== 1) {
         throw new Error('Turn T1 admission changed concurrently.');
       }
-      const nextThreadRevision = thread.revision + 1;
-      const nextBinding: ThreadBindingFact = {
-        harnessKind: input.harnessKind,
-        sessionRef: input.sessionRef ?? binding?.sessionRef ?? null,
-        currentRun: turn.id,
-        ...(binding?.priorRunReport ? { priorRunReport: binding.priorRunReport } : {}),
-      };
-      threadRecord.threadBinding = nextBinding;
-      const threadUpdated = db
-        .prepare(
-          `UPDATE control_threads
+      const nextThreadRevision = input.skipThreadRevisionBump
+        ? thread.revision
+        : thread.revision + 1;
+      if (!input.skipThreadRevisionBump) {
+        const nextBinding: ThreadBindingFact = {
+          harnessKind: input.harnessKind,
+          sessionRef: input.sessionRef ?? binding?.sessionRef ?? null,
+          currentRun: turn.id,
+          ...(input.participantClaimRef !== undefined
+            ? { participantClaimRef: input.participantClaimRef }
+            : binding?.participantClaimRef !== undefined
+              ? { participantClaimRef: binding.participantClaimRef }
+              : {}),
+          ...(binding?.priorRunReport ? { priorRunReport: binding.priorRunReport } : {}),
+        };
+        threadRecord.threadBinding = nextBinding;
+        const threadUpdated = db
+          .prepare(
+            `UPDATE control_threads
            SET revision = ?, record_json = ?
            WHERE id = ? AND revision = ?`
-        )
-        .run(nextThreadRevision, JSON.stringify(threadRecord), thread.id, thread.revision);
-      if (threadUpdated.changes !== 1) {
-        throw new Error('Thread binding changed concurrently during Turn T1 admission.');
+          )
+          .run(nextThreadRevision, JSON.stringify(threadRecord), thread.id, thread.revision);
+        if (threadUpdated.changes !== 1) {
+          throw new Error('Thread binding changed concurrently during Turn T1 admission.');
+        }
       }
       return { threadRevision: nextThreadRevision, turnRevision: nextTurnRevision };
     },
@@ -241,7 +337,9 @@ export function updateThreadBindingConditionallyInTransaction(
         binding.currentRun !== input.expectedCurrentRun ||
         binding.harnessKind !== input.expectedHarnessKind
       ) {
-        throw new Error('Thread binding conditional update rejected: current_run or harness_kind mismatch.');
+        throw new Error(
+          'Thread binding conditional update rejected: current_run or harness_kind mismatch.'
+        );
       }
       if (binding.sessionRef === input.nextSessionRef) {
         return { kind: 'idempotent', value: thread.revision };
@@ -274,7 +372,9 @@ export function updateThreadBindingConditionallyInTransaction(
         },
       };
       const updated = db
-        .prepare(`UPDATE control_threads SET revision = ?, record_json = ? WHERE id = ? AND revision = ?`)
+        .prepare(
+          `UPDATE control_threads SET revision = ?, record_json = ? WHERE id = ? AND revision = ?`
+        )
         .run(nextRevision, JSON.stringify(record), thread.id, thread.revision);
       if (updated.changes !== 1) throw new Error('Thread binding update changed concurrently.');
       return nextRevision;
@@ -297,7 +397,9 @@ export function updateThreadBindingConditionallyInTransaction(
 
 /**
  * Single-owner History Turn lifecycle transition executor (r11, r13, T2-T7, T9-T13; T8 forbidden).
- * - G3: T13 (Cancelling -> Cancelled) commits directly on settled P4 I1 without requiring a Host.
+ * Uses ONLY the frozen LIFECYCLE_EDGE_CONTRACTS table from @openkit/protocol (no local edge map).
+ * - G1: preserves Thread.threadBinding.currentRun on terminal transitions so late prior-run reports match.
+ * - G3: T13 reads control_product_entries inside the transaction to verify no Open Item remains unsettled.
  */
 export function transitionTurnLifecycleInTransaction(
   sqlite: Database.Database,
@@ -307,19 +409,21 @@ export function transitionTurnLifecycleInTransaction(
     readonly edgeId: WorkTurnLifecycleEdgeId;
     readonly expectedTurnRevision: number;
     readonly liveAuthority: boolean;
-    /** Required true for T13 (G3: settled P4 I1 permits direct cancel without Host). */
+    readonly publicStatus?: 'cancelled' | 'interrupted';
+    readonly agentSessionId?: string | null;
+    readonly recordOverride?: Record<string, unknown>;
+    /** Optional caller hint for T13; the deciding transaction still checks durable Open Items (G3). */
     readonly p4Settled?: boolean;
     readonly terminalReason?: string;
     readonly timestamp: string;
   }
 ): { readonly turnRevision: number; readonly status: string } {
-  const edge = TURN_EDGE_MAP[input.edgeId];
-  if (!edge) {
+  const edge = frozenTurnEdge(input.edgeId);
+  if (!edge || edge.id === 'T1') {
     throw new Error(`Illegal Turn transition edge ${String(input.edgeId)} (T8 is removed in v3.1).`);
   }
-  if (input.edgeId === 'T13' && input.p4Settled !== true) {
-    throw new Error('G3: Turn T13 (Cancelling -> Cancelled) requires settled P4 I1.');
-  }
+  const toDb = toTurnDbStatus(edge.to, input.publicStatus);
+  const terminal = isTerminalTurnState(edge.to);
   return commitInSingleFileTransaction(
     sqlite,
     (db) => {
@@ -338,21 +442,44 @@ export function transitionTurnLifecycleInTransaction(
           }
         | undefined;
       if (!turn) throw new Error('Turn lifecycle transition requires an existing Turn row.');
-      if (turn.status === edge.toDb) {
+      const turnRecord = parseRecordObject(turn.recordJson);
+      const currentFrozen = readTurnFrozenState(turn.status, turnRecord);
+      if (currentFrozen === edge.to) {
         return { kind: 'idempotent', value: { turnRevision: turn.revision, status: turn.status } };
       }
-      if (turn.revision !== input.expectedTurnRevision || turn.status !== edge.fromDb) {
+      if (turn.revision !== input.expectedTurnRevision || currentFrozen !== edge.from) {
         throw new Error(
-          `Turn ${input.edgeId} precondition mismatch: expected ${edge.fromDb}@${input.expectedTurnRevision}, got ${turn.status}@${turn.revision}.`
+          `Turn ${input.edgeId} precondition mismatch: expected ${edge.from}@${input.expectedTurnRevision}, got ${currentFrozen}@${turn.revision}.`
         );
       }
-      return { kind: 'proceed', evidence: turn };
+      // G3: read durable Open Items in the deciding transaction instead of trusting caller flags alone.
+      if (edge.id === 'T13') {
+        const items = db
+          .prepare(
+            `SELECT read_metadata_json AS readMetadataJson
+             FROM control_product_entries
+             WHERE kind = 'item' AND turn_id = ? AND is_current = 1`
+          )
+          .all(turn.id) as Array<{ readonly readMetadataJson: string | null }>;
+        const hasOpenItem = items.some((row) => {
+          if (!row.readMetadataJson) return false;
+          const meta = parseRecordObject(row.readMetadataJson);
+          return meta.status === 'open' || meta.status === 'streaming';
+        });
+        if (hasOpenItem) {
+          throw new Error('G3: Turn T13 requires every Open Item to settle (I1/I2) before Cancelled.');
+        }
+        if (input.p4Settled === false) {
+          throw new Error('G3: Turn T13 (Cancelling -> Cancelled) requires settled P4 I1/I2.');
+        }
+      }
+      return { kind: 'proceed', evidence: { turn, turnRecord } };
     },
-    (turn) => {
+    ({ turn }) => {
       verifyLifecycleGate({
         ownerModule: 'History',
         object: 'Turn',
-        edgeId: input.edgeId,
+        edgeId: edge.id,
         originalKey: turn.id,
         currentState: edge.from,
         nextState: edge.to,
@@ -364,64 +491,53 @@ export function transitionTurnLifecycleInTransaction(
         liveAuthority: input.liveAuthority,
       });
     },
-    (db, turn) => {
+    (db, { turn, turnRecord }) => {
       const nextRevision = turn.revision + 1;
-      const turnRecord = parseRecordObject(turn.recordJson);
-      turnRecord.status = edge.toDb;
-      if (edge.terminal) {
-        turnRecord.completedAt = turnRecord.completedAt ?? input.timestamp;
+      const nextRecord = input.recordOverride ? { ...input.recordOverride } : { ...turnRecord };
+      nextRecord.status = toDb;
+      nextRecord.lifecycleState = edge.to;
+      if (terminal) {
+        nextRecord.completedAt = nextRecord.completedAt ?? input.timestamp;
         if (input.terminalReason) {
-          turnRecord.terminalReason = input.terminalReason;
+          nextRecord.terminalReason = input.terminalReason;
         }
       }
       const changed = db
         .prepare(
           `UPDATE control_turns
-           SET status = ?, revision = ?, record_json = ?
+           SET status = ?,
+               agent_session_id = CASE WHEN ? = 1 THEN ? ELSE agent_session_id END,
+               revision = ?, record_json = ?
            WHERE id = ? AND thread_id = ? AND status = ? AND revision = ?`
         )
         .run(
-          edge.toDb,
+          toDb,
+          input.agentSessionId !== undefined ? 1 : 0,
+          input.agentSessionId ?? null,
           nextRevision,
-          JSON.stringify(turnRecord),
+          JSON.stringify(nextRecord),
           turn.id,
           turn.threadId,
-          edge.fromDb,
+          turn.status,
           turn.revision
         );
       if (changed.changes !== 1) {
         throw new Error('Turn row changed concurrently during transition.');
       }
-      if (edge.terminal) {
-        const thread = db
-          .prepare(`SELECT revision, record_json AS recordJson FROM control_threads WHERE id = ?`)
-          .get(turn.threadId) as
-          | { readonly revision: number; readonly recordJson: string }
-          | undefined;
-        if (thread) {
-          const threadRecord = parseRecordObject(thread.recordJson);
-          const binding = (threadRecord.threadBinding ?? null) as ThreadBindingFact | null;
-          if (binding && binding.currentRun === turn.id) {
-            threadRecord.threadBinding = { ...binding, currentRun: null };
-            db.prepare(
-              `UPDATE control_threads SET revision = revision + 1, record_json = ? WHERE id = ? AND revision = ?`
-            ).run(JSON.stringify(threadRecord), turn.threadId, thread.revision);
-          }
-        }
-      }
-      return { turnRevision: nextRevision, status: edge.toDb };
+      // G1: preserve threadBinding.currentRun on terminal transitions so delayed prior-run reports match.
+      return { turnRevision: nextRevision, status: toDb };
     },
-    (turn, result) => ({
-      originalKey: `turn-edge:${turn.id}:${input.edgeId}`,
+    ({ turn }, result) => ({
+      originalKey: `turn-edge:${turn.id}:${edge.id}`,
       ownerModule: 'History' as const,
       objectName: 'Turn',
-      edgeId: input.edgeId,
+      edgeId: edge.id,
       requestId: turn.id,
       committedState: edge.to,
       intent: {
         threadId: turn.threadId,
         turnId: turn.id,
-        edgeId: input.edgeId,
+        edgeId: edge.id,
         status: result.status,
         turnRevision: result.turnRevision,
         ...(input.terminalReason ? { terminalReason: input.terminalReason } : {}),
@@ -432,8 +548,8 @@ export function transitionTurnLifecycleInTransaction(
 }
 
 /**
- * Single-owner History Item settlement (r12, I1/I2) + post-seal late_evidence indexing by call_id.
- * Never reopens a sealed Item or sealed Turn; post-seal replies record late_evidence only.
+ * Single-owner History Item settlement (r12, I1/I2: Open -> Complete | Incomplete) + post-seal
+ * late_evidence indexing by call_id. Never reopens a sealed Item or sealed Turn.
  */
 export function settleWorkItemInTransaction(
   sqlite: Database.Database,
@@ -467,12 +583,16 @@ export function settleWorkItemInTransaction(
           }
         | undefined;
       const currentStatus = entry?.readMetadataJson
-        ? ((parseRecordObject(entry.readMetadataJson).status as string | undefined) ?? 'streaming')
-        : 'streaming';
+        ? ((parseRecordObject(entry.readMetadataJson).status as string | undefined) ?? 'open')
+        : 'open';
       const turnSealed =
         turn !== undefined &&
         ['completed', 'failed', 'interrupted', 'cancelled'].includes(turn.status);
-      const itemSealed = currentStatus === 'completed' || currentStatus === 'failed';
+      const itemSealed =
+        currentStatus === 'completed' ||
+        currentStatus === 'failed' ||
+        currentStatus === 'complete' ||
+        currentStatus === 'incomplete';
       if (turnSealed || itemSealed) {
         if (input.callId) {
           return {
@@ -483,7 +603,7 @@ export function settleWorkItemInTransaction(
         return { kind: 'idempotent', value: 'replayed' as const };
       }
       if (!entry) {
-        throw new Error('Item I1/I2 settlement requires an existing Streaming Item entry.');
+        throw new Error('Item I1/I2 settlement requires an existing Open Item entry.');
       }
       return {
         kind: 'proceed',
@@ -496,25 +616,46 @@ export function settleWorkItemInTransaction(
           ownerModule: 'History',
           object: 'Item',
           originalKey: `${input.turnId}:${input.callId ?? input.itemId}`,
-          versionEvidence: { kind: 'revision', expected: entry?.revision ?? 1, actual: entry?.revision ?? 1 },
+          versionEvidence: {
+            kind: 'revision',
+            expected: entry?.revision ?? 1,
+            actual: entry?.revision ?? 1,
+          },
           liveAuthority: true,
         });
         return;
       }
-      verifyLifecycleGate({
-        ownerModule: 'History',
-        object: 'Item',
-        edgeId: input.outcome === 'completed' ? 'I1' : 'I2',
-        originalKey: `${input.turnId}:${input.itemId}`,
-        currentState: 'Streaming',
-        nextState: input.outcome === 'completed' ? 'Completed' : 'Failed',
-        versionEvidence: {
-          kind: 'revision',
-          expected: entry!.revision,
-          actual: entry!.revision,
-        },
-        liveAuthority: true,
-      });
+      if (input.outcome === 'completed') {
+        verifyLifecycleGate({
+          ownerModule: 'History',
+          object: 'Item',
+          edgeId: 'I1',
+          originalKey: `${input.turnId}:${input.itemId}`,
+          currentState: 'Open',
+          nextState: 'Complete',
+          versionEvidence: {
+            kind: 'revision',
+            expected: entry!.revision,
+            actual: entry!.revision,
+          },
+          liveAuthority: true,
+        });
+      } else {
+        verifyLifecycleGate({
+          ownerModule: 'History',
+          object: 'Item',
+          edgeId: 'I2',
+          originalKey: `${input.turnId}:${input.itemId}`,
+          currentState: 'Open',
+          nextState: 'Incomplete',
+          versionEvidence: {
+            kind: 'revision',
+            expected: entry!.revision,
+            actual: entry!.revision,
+          },
+          liveAuthority: true,
+        });
+      }
     },
     (db, { mode, entry }) => {
       if (mode === 'late_evidence') {
@@ -537,7 +678,7 @@ export function settleWorkItemInTransaction(
         return 'late_evidence' as const;
       }
       const meta = entry!.readMetadataJson ? parseRecordObject(entry!.readMetadataJson) : {};
-      meta.status = input.outcome;
+      meta.status = input.outcome === 'completed' ? 'complete' : 'incomplete';
       if (input.outcome === 'failed' && input.failureDisposition) {
         meta.failureDisposition = input.failureDisposition;
       }
@@ -562,7 +703,7 @@ export function settleWorkItemInTransaction(
             objectName: 'Item',
             edgeId: input.outcome === 'completed' ? 'I1' : 'I2',
             requestId: input.callId ?? input.itemId,
-            committedState: input.outcome === 'completed' ? 'Completed' : 'Failed',
+            committedState: input.outcome === 'completed' ? 'Complete' : 'Incomplete',
             intent: {
               turnId: input.turnId,
               itemId: input.itemId,
@@ -574,4 +715,22 @@ export function settleWorkItemInTransaction(
           }
         : null
   );
+}
+
+/** Returns the Worker-only History Turn/Item lifecycle owner adapter for control-store-products. */
+export function createWorkLifecycleOwner() {
+  return {
+    admitTurn: (
+      sqlite: Database.Database,
+      input: Parameters<typeof admitTurnWithThreadBindingInTransaction>[1]
+    ) => admitTurnWithThreadBindingInTransaction(sqlite, input),
+    transitionTurn: (
+      sqlite: Database.Database,
+      input: Parameters<typeof transitionTurnLifecycleInTransaction>[1]
+    ) => transitionTurnLifecycleInTransaction(sqlite, input),
+    settleItem: (
+      sqlite: Database.Database,
+      input: Parameters<typeof settleWorkItemInTransaction>[1]
+    ) => settleWorkItemInTransaction(sqlite, input),
+  };
 }

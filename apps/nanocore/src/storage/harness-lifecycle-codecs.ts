@@ -300,6 +300,12 @@ const harnessLifecycleInputSchema = z.discriminatedUnion('kind', [
     .strict(),
   z
     .object({
+      kind: z.literal('sandbox.pin-boot-busy'),
+      timestamp,
+    })
+    .strict(),
+  z
+    .object({
       kind: z.literal('result.acknowledge'),
       result,
       harnessBindingRef: identity,
@@ -318,6 +324,7 @@ const nanoHostLocalHarnessKinds = [
   'harness.drain',
   'sandbox.drain',
   'sandbox.fence',
+  'sandbox.pin-boot-busy',
   'sandbox.reserve-delete-repeat',
   'session-binding.open',
   'session-binding.initialize-check-versions',

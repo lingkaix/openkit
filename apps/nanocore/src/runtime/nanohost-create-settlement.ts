@@ -698,8 +698,26 @@ export const bindCreateReceiptRecovery =
     isRestartHeld?: (attemptId: string) => boolean
   ): ReadCreateReceiptRecovery =>
   async ({ coreDb, target, currentPhysicalEpoch, readNative, retained, seen, budget }) => {
+    // C8 fast path: read the NanoHost ledger directly by original requestId BEFORE any attempt scan
+    // or Workspace DB open (r27, standing rule: no sync Workspace DB open on settled receipts).
+    const ackRequestIds: string[] = [];
+    const unackedRetained: typeof retained[number][] = [];
+    for (const key of retained) {
+      try {
+        const durableCommit = readNative((sqlite) =>
+          readDurableOriginalCommitByRequestId(sqlite, key.requestId)
+        );
+        if (durableCommit?.originalKey.startsWith('create-settle:')) {
+          ackRequestIds.push(key.requestId);
+          continue;
+        }
+      } catch {
+        // Unreadable NanoHost ledger falls through to ordinary retained verification below.
+      }
+      unackedRetained.push(key);
+    }
     const queries: CreateReceiptRecoveryLookup[] = [];
-    for (const attempt of listOpenSchedulerExecutionAttempts(coreDb)) {
+    for (const attempt of budget > 0 ? listOpenSchedulerExecutionAttempts(coreDb) : []) {
       if (queries.length >= budget) break;
       if (isRestartHeld?.(attempt.attemptId)) continue;
       if (attempt.backendId !== 'nanohost' || attempt.deadline !== null) continue;
@@ -781,14 +799,8 @@ export const bindCreateReceiptRecovery =
           holdUnprovedCreate(coreDb, attempt, subject, currentPhysicalEpoch, status),
       });
     }
-    const ackRequestIds: string[] = [];
-    for (const key of retained) {
+    for (const key of unackedRetained) {
       try {
-        const durableCommit = readDurableOriginalCommitByRequestId(coreDb.sqlite, key.requestId);
-        if (durableCommit?.originalKey.startsWith('create-settle:')) {
-          ackRequestIds.push(key.requestId);
-          continue;
-        }
         const attempt = requireSchedulerExecutionAttempt(coreDb, key.attemptId);
         if (attempt.phase !== 'closed' || attempt.backendId !== 'nanohost') continue;
         const subject = readCreateReceiptSubject(coreDb, attempt, readNative, target);

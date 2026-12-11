@@ -2422,25 +2422,6 @@ export function createNanoHostSessionDispatch(
             recordNanoHostEffectAcceptance(telemetryHeaders);
             return;
           }
-          if (input.readCreateReceiptRecovery) {
-            const recovered = await input.readCreateReceiptRecovery({
-              coreDb: readiness.runtimeTarget.coreDb,
-              target: readiness.runtimeTarget,
-              currentPhysicalEpoch: readiness.physicalEpoch,
-              readNative: (read) =>
-                readRuntimeTargetOwner(readiness.runtimeTarget, ({ sqlite }) => read(sqlite)),
-              retained: [],
-              seen: new Set(),
-              budget: 8,
-            });
-            const match = recovered.queries.find((q) => q.requestId === parsed.data.requestId);
-            if (match) {
-              await match.accept(outcome);
-              assertCurrentCarriage(physicalConnection, readiness);
-              recordNanoHostEffectAcceptance(telemetryHeaders);
-              return;
-            }
-          }
           throw effectTransportError(
             409,
             'NanoHost late Create result requires Create receipt recovery reconciliation.'
