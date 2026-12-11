@@ -63,6 +63,7 @@ const CORE_TABLES = [
 const WORKSPACE_TABLES = [
   '__drizzle_migrations',
   'artifact_reviews',
+  'artifact_version_heads', // SUP-GROK18-CLASS-1212: the Workspace History CAS record.
   'audit_events',
   'backend_workspace_handles',
   'capability_calls',
@@ -480,6 +481,8 @@ describe('database setup', () => {
         'writer_hold', // D13/V3: unresolved proof is a writer hold, not terminal loss.
         'delete_request_id', // V5/V7/V8: keep the original delete and its bounded deadline.
         'delete_deadline_at',
+        'host_store_id', // V7 requires the original Volume's pinned Host store.
+        'delete_loss_reason', // V8 retains why absence could not be proved.
       ]);
       expect(listColumnNames({ sqlite }, 'nanohost_transport_tokens')).toEqual([
         'token_id',

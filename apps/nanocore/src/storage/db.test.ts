@@ -520,6 +520,7 @@ describe('scoped storage databases', () => {
       expect(tables).toEqual([
         '__drizzle_migrations',
         'artifact_reviews',
+        'artifact_version_heads', // SUP-GROK18-CLASS-1212: History owns the accepted version.
         'audit_events',
         'backend_workspace_handles',
         'capability_calls',
