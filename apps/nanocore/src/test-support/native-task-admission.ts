@@ -105,6 +105,10 @@ export async function createNativeTaskAdmissionFixture(
     /** Observes Native claims before the real idle attachment handback. */
     beforeIdleStorageRelease?: () => void;
     /** Uses stock pending/null native-handle replies on fresh session.open and first turn.start. */
+    /** Overrides the modeled Host result for an original writer inspection. */
+    inspectStorage?: (request: NanoHostSessionEffectRequest) => unknown;
+    /** Models a peer that cannot prove the requested native conversation on reopen. */
+    resumeEvidence?: 'missing' | 'different';
     /** Reports a settled, non-reusable terminal inspection on the original binding. */
     requireTerminalSessionClose?: () => boolean;
     /** Delegates only interrupt refusal to the receiving Harness under test. */
@@ -281,6 +285,8 @@ export async function createNativeTaskAdmissionFixture(
         }
         return result;
       }
+      if (request.kind === 'storage.inspect' && options.inspectStorage)
+        return options.inspectStorage(request);
       if (request.kind === 'image.acquire') return { digest: request.input.imageReference };
       if (request.kind === 'image.inspect')
         return {
@@ -698,7 +704,11 @@ export async function createNativeTaskAdmissionFixture(
                 {
                   state: 'open',
                   maxActiveTurns: command.body.maxActiveTurns,
-                  ...(resume == null ? pendingHandle : ready),
+                  ...(resume == null || options.resumeEvidence === 'missing'
+                    ? pendingHandle
+                    : options.resumeEvidence === 'different'
+                      ? { ...ready, nativeHandleDigest: 'e'.repeat(64) }
+                      : ready),
                   ...(options.workspaceGitBaseline
                     ? { workspaceGitBaseline: options.workspaceGitBaseline }
                     : {}),

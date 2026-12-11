@@ -216,40 +216,42 @@ async fn w1_older_stop_refuses_a_colliding_create_receipt() {
     assert_eq!(observe(&make_stop(original, EPOCH_ONE)), older_hold);
 }
 
-/// An older-Epoch DeleteSandbox on a successor stays pending and unproved.
-///
-/// Expected failure if the successor still proved the Stop (V-3): the answer would be
-/// `proofKind: epoch-fenced` or `state: deleted`. The session loop routes that command to
-/// `refuse_prior_epoch_stop` before any member or writer observation.
+/// R0-P11, Fault Tolerance: an older-Epoch Delete has no effect on the current writer.
 #[tokio::test]
-async fn older_epoch_delete_on_a_successor_stays_stop_pending_unproved() {
-    use crate::epoch_coordinator::RuntimeEffectKind;
-
-    let root = S6Root::new("older-epoch-stop-unproved");
-    let (coordinator, _) = EpochCoordinator::collection_fixture(&root.0);
-    let command = crate::PolledEffectCommand {
-        kind: RuntimeEffectKind::DeleteSandbox,
-        request_id: "a".repeat(64),
-        origin_physical_epoch: Some(EPOCH_ONE.into()),
-        input: json!({}),
-        file_data: None,
-        admission_failure: None,
-        trace_context: opentelemetry::Context::new(),
-    };
-    assert_ne!(
-        command.origin_physical_epoch.as_deref(),
-        Some(coordinator.physical_epoch())
+async fn older_epoch_delete_on_a_successor_fails_without_effect() {
+    const ORIGIN: &str = "hepoch_019af583-ffff-7abc-8123-456789abcdef";
+    const PATH: &str = "/api/nanohost/transport/effects/sandbox.delete";
+    let root = S6Root::new("older-epoch-delete-no-effect");
+    let (coordinator, worktree) = EpochCoordinator::collection_fixture_for(&root.0, VECTOR_NH_NAME);
+    let retained = worktree.join("retained.txt");
+    let bytes = b"keep the current writer's bytes\n";
+    fs::write(&retained, bytes).unwrap();
+    let create = create_command_for(&coordinator, VECTOR_SBXI, VECTOR_NH_NAME, 1, "storage-one", 1);
+    let mut command = delete_command_for(&create);
+    let request_id = command["requestId"].clone();
+    command["fixtureOriginEpoch"] = json!(ORIGIN);
+    let before = coordinator.inspect_storage("storage-one", 1);
+    assert!(before["attachment"].is_object());
+    let (outcome, readiness, results, _) =
+        run_scripted_host_session(&root, coordinator, vec![(PATH, command)], 1).await;
+    assert!(
+        outcome.is_ok(),
+        "wrong-Epoch Delete must not fault the successor: {outcome:?}"
     );
-    let crate::ExecutedEffectResult::Json(proof) = crate::refuse_prior_epoch_stop() else {
-        panic!("older-epoch Stop answer");
-    };
+    assert_ne!(readiness[0]["physicalEpoch"], ORIGIN);
     assert_eq!(
-        proof,
-        json!({
-            "state": "stop-pending",
-            "reasonCode": "older-epoch-stop-unproved",
-        })
+        results,
+        vec![(
+            format!("{PATH}/result"),
+            json!({"requestId": request_id, "failureCode": "effect_failed"}),
+        )]
     );
+    // Free-space counters are shared with other processes; compare only owned facts.
+    let after = test_store(&root.0.join("volumes")).inspect("storage-one", 1);
+    for field in ["state", "scopeDigest", "layoutDigest", "attachment", "targets"] {
+        assert_eq!(after[field], before[field], "wrong-Epoch Delete changed {field}");
+    }
+    assert_eq!(fs::read(retained).unwrap().as_slice(), bytes);
 }
 
 static NEXT_S6_ROOT: AtomicU64 = AtomicU64::new(0);
@@ -1135,20 +1137,26 @@ pub(super) async fn run_scripted_host_session_observing(
                                     None
                                 }
                             };
-                            if let Some(cmd) = next {
+                            if let Some(mut cmd) = next {
                                 let mut resp = http::Response::builder().status(200);
+                                // Test-only header override; it is not part of the command body.
+                                let scripted_origin = cmd
+                                    .as_object_mut()
+                                    .and_then(|object| object.remove("fixtureOriginEpoch"))
+                                    .and_then(|value| value.as_str().map(str::to_owned));
                                 if matches!(
                                     path.as_str(),
                                     "/api/nanohost/transport/effects/sandbox.create"
                                         | "/api/nanohost/transport/effects/sandbox.delete"
-                                ) && let Some(origin_epoch) = ready_req
-                                    .lock()
-                                    .unwrap()
-                                    .last()
-                                    .and_then(|r| r.get("physicalEpoch"))
-                                    .and_then(Value::as_str)
-                                    .map(str::to_owned)
-                                {
+                                ) && let Some(origin_epoch) = scripted_origin.or_else(|| {
+                                    ready_req
+                                        .lock()
+                                        .unwrap()
+                                        .last()
+                                        .and_then(|r| r.get("physicalEpoch"))
+                                        .and_then(Value::as_str)
+                                        .map(str::to_owned)
+                                }) {
                                     resp = resp
                                         .header("x-openkit-origin-physical-epoch", origin_epoch);
                                 }
