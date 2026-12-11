@@ -58,7 +58,7 @@ export function createNanoHostCoreReads(owner: {
       owner.read((sqlite) => {
         const size = pageLimit.parse(limit);
         const select =
-          "SELECT sandbox_binding_ref FROM sandbox_runtime_records WHERE drain_state = 'draining'";
+          "SELECT sandbox_binding_ref FROM sandbox_runtime_records WHERE drain_state = 'draining' AND lifecycle_state <> 'stopped'";
         const rows =
           after === null
             ? sqlite

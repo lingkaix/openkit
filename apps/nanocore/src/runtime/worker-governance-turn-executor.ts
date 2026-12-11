@@ -3466,7 +3466,9 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
             const result = this.readConsumedContainmentDelete(coreDb, placement, original);
             if (result !== 'consumed') return result;
             const resident = sqlite
-              .prepare('SELECT 1 FROM sandbox_runtime_records WHERE sandbox_binding_ref=?')
+              .prepare(
+                "SELECT 1 FROM sandbox_runtime_records WHERE sandbox_binding_ref=? AND lifecycle_state <> 'stopped'"
+              )
               .get(placement.sandboxBindingRef);
             return resident ? 'unproved' : 'consumed';
           },
@@ -3502,7 +3504,7 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
           (sqlite) =>
             sqlite
               .prepare(
-                'SELECT 1 FROM sandbox_runtime_records WHERE sandbox_binding_ref=? AND origin_physical_epoch=?'
+                "SELECT 1 FROM sandbox_runtime_records WHERE sandbox_binding_ref=? AND origin_physical_epoch=? AND lifecycle_state <> 'stopped'"
               )
               .get(sandboxBindingRef, anchor.originPhysicalEpoch),
           this.readNanoHostEnvironment

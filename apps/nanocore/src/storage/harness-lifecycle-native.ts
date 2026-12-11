@@ -52,7 +52,8 @@ import {
 const PARTICIPANT_OWNER: records.NanoHostParticipantOwner = {
   joinParticipant: (sqlite, input) => joinSandboxParticipantInTransaction(sqlite, input),
   closeParticipant: (sqlite, input) => closeSandboxParticipantInTransaction(sqlite, input),
-  withdrawP3Inspection: (sqlite, input) => withdrawOrContradictP3InspectionInTransaction(sqlite, input),
+  withdrawP3Inspection: (sqlite, input) =>
+    withdrawOrContradictP3InspectionInTransaction(sqlite, input),
   settleP3Operation: (sqlite, input) => settleP3UnknownOperationInTransaction(sqlite, input),
 };
 
@@ -362,7 +363,7 @@ function claimIdleSandboxDrain(
   const targets = owner.sqlite
     .prepare(`SELECT sandbox_runtime_id AS id, sandbox_binding_ref AS binding,
     sandbox_compatibility_key AS compatibility, origin_physical_epoch AS epoch, drain_state AS drainState
-    FROM sandbox_runtime_records WHERE runtime_target_id=?`)
+    FROM sandbox_runtime_records WHERE runtime_target_id=? AND lifecycle_state <> 'stopped'`)
     .all(input.runtimeTargetId) as Array<{
     id: string;
     binding: string;

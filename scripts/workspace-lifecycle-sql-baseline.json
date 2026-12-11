@@ -456,7 +456,7 @@
     },
     "apps/nanocore/src/storage/workspace-lifecycle.ts#readWorkspaceRuntimeCensus": {
       "opaque": 1,
-      "hash": "caa6316036a7c09f475ba6d976f583e0f2a1215766e66e16eb90996a254d8809"
+      "hash": "a0887bcd1fac8844b4ab77bf018617341d332c1bb11fc7b4608632a87c5386ac"
     },
     "apps/nanocore/src/storage/workspace-recovery-journal.ts#listRecoveryExecutions": {
       "opaque": 1,

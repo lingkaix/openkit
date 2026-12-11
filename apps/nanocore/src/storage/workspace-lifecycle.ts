@@ -413,12 +413,12 @@ function readWorkspaceRuntimeCensus(
               ON binding.harness_instance_id = harness.harness_instance_id
           )
           SELECT sandbox_runtime_id FROM sandbox_runtime_records sandbox
-          WHERE NOT EXISTS (
+          WHERE sandbox.lifecycle_state <> 'stopped' AND (NOT EXISTS (
             SELECT 1 FROM sandbox_owners o WHERE o.sandbox_runtime_id = sandbox.sandbox_runtime_id
           ) OR EXISTS (
             SELECT 1 FROM sandbox_owners o WHERE o.sandbox_runtime_id = sandbox.sandbox_runtime_id
               AND o.workspace_id = ?
-          )
+          ))
           UNION
           SELECT attempt_id FROM worker_backend_sessions WHERE workspace_id = ?
             AND (state <> 'cleaned' OR physical_cleaned_at IS NULL)
