@@ -19,6 +19,12 @@ export const ControlPrivateWorkspaceInputSchema = z.discriminatedUnion('action',
     at: z.string().datetime(),
   }),
   z.strictObject({
+    action: z.literal('activate'),
+    userId: UserIdSchema,
+    workspaceId: WorkspaceIdSchema,
+    at: z.string().datetime(),
+  }),
+  z.strictObject({
     action: z.literal('register-move'),
     userId: UserIdSchema,
     inventory: RestoreInventorySchema,

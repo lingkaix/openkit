@@ -5,7 +5,7 @@ import type {
   WorkspaceRegistryStatus,
 } from '@openkit/app-api-schemas';
 import type { PolicyDecision } from '@openkit/policy-kernel';
-import { allocateEntityId, verifyLifecycleGate } from '@openkit/protocol';
+import { allocateEntityId } from '@openkit/protocol';
 import { isCanonicalUserActive } from './auth/canonical-user-records.js';
 import {
   acceptWorkspaceMemberInDb,
@@ -861,7 +861,7 @@ export function insertInitialWorkspaceRegistry(
   workspaceId: string,
   ownerUserId: string,
   now: string,
-  publish = true
+  _publish = true
 ): void {
   requireOuterTransaction(core);
   const inserted = core.sqlite
@@ -872,30 +872,7 @@ export function insertInitialWorkspaceRegistry(
        ON CONFLICT(workspace_id) DO NOTHING`
     )
     .run(workspaceId, ownerUserId, now, now);
-  if (!inserted.changes) return;
-  if (!publish) {
-    invalidateWorkspaceLifecycleProjection(core.dataRoot, workspaceId);
-    return;
-  }
-  verifyLifecycleGate({
-    ownerModule: 'Workspace',
-    object: 'Workspace',
-    edgeId: 'W1',
-    originalKey: workspaceId,
-    currentState: 'Restoring',
-    nextState: 'Active',
-    versionEvidence: { kind: 'revision', expected: 1, actual: 1 },
-    liveAuthority: true,
-  });
-  // The first owner tuple publishes the already durable staged Workspace and the W1 selector together.
-  const published = core.sqlite
-    .prepare(
-      `UPDATE workspace_registry SET lifecycle_state = 'active', active_db_generation = 1
-       WHERE workspace_id = ? AND owner_user_id = ? AND lifecycle_state = 'restoring' AND active_db_generation IS NULL`
-    )
-    .run(workspaceId, ownerUserId);
-  if (published.changes !== 1) throw new Error('Fresh Workspace publication was contradicted.');
-  invalidateWorkspaceLifecycleProjection(core.dataRoot, workspaceId);
+  if (inserted.changes) invalidateWorkspaceLifecycleProjection(core.dataRoot, workspaceId);
 }
 
 /** Reads one Workspace registry row in any current lifecycle state. */

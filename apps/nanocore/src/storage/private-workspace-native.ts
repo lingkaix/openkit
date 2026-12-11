@@ -4,12 +4,18 @@ import {
   type ControlPrivateWorkspaceInput,
   ControlPrivateWorkspaceInputSchema,
 } from './private-workspace-codecs.js';
+import { recordWorkspaceOwnerMembership } from './workspace-owner-records.js';
 import {
-  bindPersonalWorkspaceInDb,
-  recordWorkspaceOwnerMembership,
-  reservePersonalWorkspaceInDb,
-} from './workspace-owner-records.js';
+  activateInitialWorkspaceInDb,
+  resolvePersonalWorkspaceReservation,
+} from './workspace-recovery-target-native.js';
 import { restoreInventoryCommand, restoreInventoryKey } from './workspace-restore-inventory.js';
+
+function reservePersonalWorkspaceInDb(core: CoreDb, userId: string): string {
+  const workspaceId = resolvePersonalWorkspaceReservation(core, userId);
+  recordWorkspaceOwnerMembership({ coreDb: core, ownerUserId: userId, workspaceId });
+  return workspaceId;
+}
 
 /** Applies exactly one original Core stage inside the existing savepoint and covering FULL commit. */
 export function applyControlPrivateWorkspaceInDb(
@@ -26,8 +32,7 @@ export function applyControlPrivateWorkspaceInDb(
 ): string | null {
   assertControlProductWriter(core.sqlite);
   const input = ControlPrivateWorkspaceInputSchema.parse(raw);
-  if (input.action === 'reserve')
-    return reservePersonalWorkspaceInDb(core, input.userId, setPersonalWorkspaceId);
+  if (input.action === 'reserve') return reservePersonalWorkspaceInDb(core, input.userId);
   if (input.action === 'register-move') {
     const { userId, inventory, memberUserIds } = input;
     if (inventory.predecessor !== null || inventory.generation !== 1 || inventory.candidate)
@@ -52,20 +57,23 @@ export function applyControlPrivateWorkspaceInDb(
     );
     return null;
   }
-  if (input.action === 'bind')
-    bindPersonalWorkspaceInDb(
-      core,
-      input.userId,
-      input.expectedWorkspaceId,
-      input.workspaceId,
-      new Date(input.at)
-    );
-  else
+  if (input.action === 'register') {
     recordWorkspaceOwnerMembership({
       coreDb: core,
       ownerUserId: input.userId,
       workspaceId: input.workspaceId,
       now: new Date(input.at),
     });
+    return null;
+  }
+  const { userId, workspaceId, at } = input;
+  if (
+    input.action === 'bind' &&
+    (input.expectedWorkspaceId !== workspaceId ||
+      resolvePersonalWorkspaceReservation(core, userId) !== workspaceId)
+  )
+    throw new Error('Current personal Workspace binding changed.');
+  if (activateInitialWorkspaceInDb(core, workspaceId, userId, at) && input.action === 'bind')
+    setPersonalWorkspaceId(core, userId, workspaceId);
   return null;
 }

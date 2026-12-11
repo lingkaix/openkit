@@ -327,10 +327,11 @@ export async function commitWorkspaceLifecycle(
       options.deleteAfter === undefined ? fact.deleteAfter : Number(options.deleteAfter);
     const now = new Date().toISOString();
     const workspaceRestore =
-      edgeId === 'W1' && options.receipt && fact.generation !== null
+      edgeId === 'W1' && options.receipt
         ? {
             workspaceId,
-            requestId: options.receipt.requestId,
+            ...options.receipt,
+            at: now,
             ownerId: fact.ownerId,
             actorId: options.actor?.userId ?? null,
             revision: fact.revision,
@@ -362,25 +363,29 @@ export async function commitWorkspaceLifecycle(
               },
             ]
           : []),
-        {
-          mode: 'run',
-          sql: `UPDATE workspace_registry
+        ...(!workspaceRestore
+          ? [
+              {
+                mode: 'run' as const,
+                sql: `UPDATE workspace_registry
           SET lifecycle_state = ?, active_db_generation = ?, delete_after = ?, revision = revision + 1, updated_at = ?
           WHERE workspace_id = ? AND lifecycle_state = ? AND revision = ?
             AND active_db_generation IS ? AND status = 'active'`,
-          parameters: [
-            to,
-            options.generation ?? fact.generation,
-            deleteAfter,
-            now,
-            workspaceId,
-            from,
-            fact.revision,
-            fact.generation,
-          ],
-          expectChanges: 1,
-        },
-        ...(options.receipt
+                parameters: [
+                  to,
+                  options.generation ?? fact.generation,
+                  deleteAfter,
+                  now,
+                  workspaceId,
+                  from,
+                  fact.revision,
+                  fact.generation,
+                ],
+                expectChanges: 1,
+              },
+            ]
+          : []),
+        ...(options.receipt && !workspaceRestore
           ? [
               {
                 mode: 'run' as const,
@@ -1256,6 +1261,12 @@ export async function reconcileWorkspaceLifecycles(
                   return false;
                 if (inventory.deadline > Date.now()) return false;
               }
+              if (
+                !inventory &&
+                fact.generation === null &&
+                getControlStoreWorkerClient().isWorkspaceInitializationPending(coreDb.dataRoot)
+              )
+                return false;
               if (fact.generation !== null) preflightWorkspaceGeneration(owner);
               if (inventory) await reapRestoreInventory(coreDb.dataRoot, inventory, false);
               await commitWorkspaceLifecycle(

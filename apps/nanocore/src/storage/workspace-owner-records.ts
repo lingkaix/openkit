@@ -1,4 +1,4 @@
-import { allocateEntityId, deriveEntityId, WorkspaceIdSchema } from '@openkit/protocol';
+import { deriveEntityId, WorkspaceIdSchema } from '@openkit/protocol';
 import { isCanonicalUserActive } from '../auth/canonical-user-records.js';
 import { insertInitialWorkspaceMember } from '../auth/identity-port.js';
 import { insertInitialWorkspaceRegistry } from '../workspace-sharing.js';
@@ -24,7 +24,7 @@ export interface RecordWorkspaceOwnerMembershipInput {
   ownerUserId: string;
   /** Current time override for deterministic tests. */
   now?: Date;
-  /** False leaves a fresh MOVE target in Restoring until W1 publishes generation 1. */
+  /** False identifies a fresh MOVE registration; both kinds remain Restoring until W1. */
   publish?: boolean;
   /** Additional initial target member ids for MOVE import. */
   memberUserIds?: readonly string[];
@@ -41,62 +41,6 @@ export function resolvePersonalWorkspaceIdInDb(
   return WorkspaceIdSchema.parse(
     row?.personal_workspace_id ?? deriveEntityId('ws', ['quick_chat', userId])
   );
-}
-
-/** Reserves the original successor before physical publication, on the deciding Core connection. */
-export function reservePersonalWorkspaceInDb(
-  core: CoreDb,
-  userId: string,
-  setPersonalWorkspaceId: (core: CoreDb, userId: string, workspaceId: string) => void
-): string {
-  return core.sqlite
-    .transaction(() => {
-      if (!isCanonicalUserActive(core, userId))
-        throw new Error('Personal workspace requires an active canonical user.');
-      const currentId = resolvePersonalWorkspaceIdInDb(core, userId);
-      const registry = core.sqlite
-        .prepare(
-          'SELECT status, owner_user_id AS ownerUserId FROM workspace_registry WHERE workspace_id = ?'
-        )
-        .get(currentId) as { status: string; ownerUserId: string } | undefined;
-      if (registry && registry.ownerUserId !== userId)
-        throw new Error('Personal Workspace ownership is contradictory.');
-      const membership = core.sqlite
-        .prepare('SELECT status FROM workspace_members WHERE workspace_id = ? AND user_id = ?')
-        .get(currentId, userId) as { status: string } | undefined;
-      if (membership?.status === 'removed') throw new WorkspaceOwnerMembershipRemovedError();
-      if (registry && membership?.status !== 'active')
-        throw new Error('Personal Workspace requires active owner membership.');
-      if (registry?.status === 'retired') {
-        const successor = allocateEntityId('ws');
-        setPersonalWorkspaceId(core, userId, successor);
-        return successor;
-      }
-      if (registry && registry.status !== 'active')
-        throw new Error('Personal Workspace requires an active registry.');
-      return currentId;
-    })
-    .immediate();
-}
-
-/** Binds only the still-selected physical home and joins its original registration tuple. */
-export function bindPersonalWorkspaceInDb(
-  core: CoreDb,
-  userId: string,
-  expectedWorkspaceId: string,
-  workspaceId: string,
-  now: Date
-): void {
-  core.sqlite
-    .transaction(() => {
-      if (
-        resolvePersonalWorkspaceIdInDb(core, userId) !== workspaceId ||
-        workspaceId !== expectedWorkspaceId
-      )
-        throw new Error('Current personal Workspace binding changed.');
-      recordWorkspaceOwnerMembership({ coreDb: core, ownerUserId: userId, workspaceId, now });
-    })
-    .immediate();
 }
 
 /**

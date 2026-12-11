@@ -144,6 +144,7 @@ import {
   discardStagedFiles,
   movePrivateTree,
   removePrivateTree,
+  syncCanonicalTreeAsync,
 } from '@openkit/storage';
 import { parse as parseJsonc } from 'jsonc-parser';
 import { ArtifactReviewError, type ControlReviewCommandInput } from '../artifact-review-codecs.js';
@@ -297,6 +298,7 @@ import {
   ControlStoreWorkerError,
   getControlStoreWorkerClient,
   nativeUserDatabasePath,
+  readWorkspaceLifecycleAtRoot,
 } from '../storage/control-store-worker-client.js';
 import {
   bindWorkspaceSqlite,
@@ -1753,7 +1755,8 @@ export class FsStore {
     initialNotebookSources?: Readonly<Record<string, string>>,
     fileWriteAdmission?: FileStorageAdmission,
     finalizeNativeWorkspace?: (stage: ImportWorkspaceStage) => void,
-    agentScopes?: readonly WorkspaceAgentBootstrap['scopes'][number][]
+    agentScopes?: readonly WorkspaceAgentBootstrap['scopes'][number][],
+    publishWorkspace?: () => Promise<void>
   ): Promise<void> {
     const dataRoot = this.dataRoot;
     if (!dataRoot) {
@@ -2096,6 +2099,10 @@ export class FsStore {
       };
       if (fileWriteAdmission) withCanonicalFileWriteAdmission(fileWriteAdmission, publishFiles);
       else publishFiles();
+      if (publishWorkspace) {
+        await this.verifyInitialWorkspaceGeneration(workspaceId);
+        await publishWorkspace();
+      }
       // Publication makes this exact, verified final scope eligible for native family admission.
       const native = this.nativeScope({ kind: 'workspace', workspaceId });
       await getControlStoreWorkerClient().open({
@@ -2111,6 +2118,15 @@ export class FsStore {
       rmSync(stagingRoot, { recursive: true, force: true });
       throw error;
     }
+  }
+
+  /** Verifies and synchronizes gen1 before the existing Core writer can select it. */
+  private async verifyInitialWorkspaceGeneration(workspaceId: string): Promise<void> {
+    const root = this.workspaceRootPath(workspaceId);
+    const scope = nativeProductScope(this.dataRoot!, { kind: 'workspace', workspaceId }, root, 1);
+    await syncCanonicalTreeAsync(root);
+    if (!readNativeProduct(scope, 'workspace', workspaceId))
+      throw new Error('First Workspace generation is unavailable.');
   }
 
   /** Writes only the independently file-owned Workspace configuration and Artifact families. */
@@ -2729,11 +2745,26 @@ export class FsStore {
    * @returns Existing or newly created personal Workspace.
    * @throws Error when the reserved id already belongs to another Workspace kind.
    */
-  public async ensureQuickChatWorkspace(userId: string): Promise<WorkspaceRecord> {
-    const workspaceId = quickChatWorkspaceIdForUser(userId, this.dataRoot);
+  public async ensureQuickChatWorkspace(
+    userId: string,
+    reservation?: { workspaceId: string; publish: () => Promise<void> }
+  ): Promise<WorkspaceRecord> {
+    const workspaceId =
+      reservation?.workspaceId ?? quickChatWorkspaceIdForUser(userId, this.dataRoot);
     this.assertWorkspacePublicationAcknowledged(workspaceId);
+    const existingRoot = this.dataRoot && existsSync(this.workspaceRootPath(workspaceId));
+    if (reservation && this.dataRoot) {
+      const fact = readWorkspaceLifecycleAtRoot(this.dataRoot, workspaceId);
+      if (!fact) throw new Error('Personal Workspace is not reserved.');
+      if (fact.generation !== null && !existingRoot)
+        throw new StoreRecordNotFoundError('Personal Workspace storage is unavailable.');
+      if (fact.state === 'restoring' && fact.generation === null && existingRoot) {
+        await this.verifyInitialWorkspaceGeneration(workspaceId);
+        await reservation.publish();
+      }
+    }
     const existing = this.dataRoot
-      ? existsSync(this.workspaceRootPath(workspaceId))
+      ? existingRoot
         ? this.getWorkspace(workspaceId)
         : undefined
       : this.workspaces.get(workspaceId);
@@ -2780,7 +2811,14 @@ export class FsStore {
         requestId: uuidv5(`openkit:personal-workspace-initialize:${workspaceId}`),
         producer: { kind: 'user', id: userId },
         instructionReference: `personal-workspace-initialize:${workspaceId}`,
-      }
+      },
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      reservation?.publish
     );
     this.workspaces.set(workspace.id, workspace);
     this.workspaceResources.set(workspace.id, createWorkspaceResources());
@@ -2791,7 +2829,11 @@ export class FsStore {
   /** Creates a fresh Workspace with native User attribution or the service-owned empty notebook seed. */
   public async createWorkspace(
     name: string,
-    notebookInitialization?: NotebookInitialization
+    notebookInitialization?: NotebookInitialization,
+    provisioning?: {
+      reserve: (workspaceId: string) => Promise<void>;
+      publish: (workspaceId: string) => Promise<void>;
+    }
   ): Promise<WorkspaceRecord> {
     const timestamp = now();
     const workspace: WorkspaceRecord = {
@@ -2808,6 +2850,7 @@ export class FsStore {
       updatedAt: timestamp,
     };
     const resources = createWorkspaceResources();
+    await provisioning?.reserve(workspace.id);
     await this.persistNewWorkspaceAtomically(
       emptyWorkspaceFileRecords(workspace),
       allocateEntityId('kb'),
@@ -2816,7 +2859,14 @@ export class FsStore {
         requestId: randomUUID(),
         producer: { kind: 'system', id: 'notebook-initializer', responsibleUserId: null },
         instructionReference: 'workspace.create:empty-notebook-seed',
-      }
+      },
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      provisioning ? () => provisioning.publish(workspace.id) : undefined
     );
     this.workspaces.set(workspace.id, workspace);
     this.workspaceResources.set(workspace.id, resources);

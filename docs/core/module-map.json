@@ -178,7 +178,8 @@
           "id": "P03",
           "path": "apps/nanocore/src/storage/control-store-worker-client.ts",
           "exports": [
-            "DatabasePort"
+            "DatabasePort",
+            "readWorkspaceLifecycleAtRoot"
           ]
         },
         {
@@ -263,6 +264,13 @@
             "removeWorkspaceDeletionMembersInDb",
             "removeWorkspaceDeletionMembersSql",
             "tombstoneWorkspaceMemberInDb"
+          ]
+        },
+        {
+          "id": "P26",
+          "path": "apps/nanocore/src/workspace-membership.ts",
+          "exports": [
+            "reserveWorkspaceOwnerMembership"
           ]
         }
       ]

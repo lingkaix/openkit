@@ -1,6 +1,7 @@
 import { realpathSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
+import { deriveEntityId, verifyLifecycleGate } from '@openkit/protocol';
 import { assertCanonicalDirectory } from '@openkit/storage';
 import { recordServerAuditEvent } from '../audit-events.js';
 import { insertInitialWorkspaceMember } from '../auth/identity-port.js';
@@ -25,7 +26,10 @@ import { type CoreDb, readWorkspaceLifecycle } from './db.js';
 import { readDataRootLayoutMarker } from './fs-layout.js';
 import type { WorkspaceBackupManifest } from './workspace-backup-bundle.js';
 import { validateWorkspaceMoveMapping } from './workspace-move-mapping.js';
-import { recordWorkspaceOwnerMembership } from './workspace-owner-records.js';
+import {
+  recordWorkspaceOwnerMembership,
+  resolvePersonalWorkspaceIdInDb,
+} from './workspace-owner-records.js';
 import type {
   WorkspaceRecoveryCliArgs,
   WorkspaceRecoveryCliReport,
@@ -50,6 +54,7 @@ import {
   ControlRecoveryTargetRegistrationInputSchema,
   ControlRecoveryTargetRegistrationResultSchema,
 } from './workspace-recovery-target-codecs.js';
+import { restoreInventoryKey } from './workspace-restore-inventory.js';
 
 /** Applies the whole original Core target registration/result tuple in its existing savepoint and FULL commit. */
 export function applyControlRecoveryTargetRegistration(
@@ -184,12 +189,127 @@ function pauseWorkspaceRestoreScheduling(
     cancelSchedulerAdmissionEntry(core, { workspaceId, queueEntryId: row.queue_entry_id });
 }
 
-/** Applies the Core effects that share the W1 selector and original result transaction. */
+/** Selects the verified generation and records its original W1 result in one Core transaction. */
+export function publishWorkspaceW1InDb(
+  { sqlite }: CoreDb,
+  input: ControlWorkspaceRestorePublication
+): void {
+  const { workspaceId, ownerId, generation, revision, requestId, inputHash, result, command, at } =
+    input;
+  const next = (generation ?? 0) + 1;
+  if (!sqlite.inTransaction || !Number.isSafeInteger(next) || next < 1)
+    throw new ControlProductPreconditionError();
+  verifyLifecycleGate({
+    ownerModule: 'Workspace',
+    object: 'Workspace',
+    edgeId: 'W1',
+    originalKey: workspaceId,
+    currentState: 'Restoring',
+    nextState: 'Active',
+    versionEvidence: { kind: 'revision', expected: revision, actual: revision },
+    liveAuthority: true,
+  });
+  const updated = sqlite
+    .prepare(`UPDATE workspace_registry
+    SET lifecycle_state = 'active', active_db_generation = ?, revision = revision + 1, updated_at = ?
+    WHERE workspace_id = ? AND owner_user_id = ? AND lifecycle_state = 'restoring' AND revision = ?
+      AND active_db_generation IS ? AND status = 'active' AND delete_after = 0
+      AND EXISTS (SELECT 1 FROM users WHERE id = ? AND status = 'active')
+      AND EXISTS (SELECT 1 FROM workspace_members WHERE workspace_id = ? AND user_id = ? AND status = 'active')
+      AND (? <> 'workspace.initialize' OR NOT EXISTS (SELECT 1 FROM idempotency_requests WHERE request_key = ?))`)
+    .run(
+      next,
+      at,
+      workspaceId,
+      ownerId,
+      revision,
+      generation,
+      ownerId,
+      workspaceId,
+      ownerId,
+      command,
+      restoreInventoryKey(workspaceId)
+    );
+  if (updated.changes !== 1) throw new ControlProductPreconditionError();
+  sqlite
+    .prepare(`INSERT INTO idempotency_requests
+    (request_key, command_name, request_id, scope_json, input_hash, response_kind, response_id, response_json, created_at, expires_at)
+    VALUES (?, ?, ?, ?, ?, 'storage-receipt', ?, ?, ?, ?)`)
+    .run(
+      JSON.stringify([command, workspaceId, requestId]),
+      command,
+      requestId,
+      JSON.stringify({ coreId: 'server', targetWorkspaceId: workspaceId }),
+      inputHash,
+      workspaceId,
+      result,
+      at,
+      input.expiresAt ?? null
+    );
+}
+
+/** Fresh init uses the Workspace identity as its stable W1 request key. */
+export function initialWorkspaceW1(
+  workspaceId: string,
+  ownerId: string,
+  revision: number,
+  at: string
+): ControlWorkspaceRestorePublication {
+  return {
+    workspaceId,
+    ownerId,
+    revision,
+    at,
+    generation: null,
+    actorId: null,
+    requestId: workspaceId.slice(3),
+    command: 'workspace.initialize',
+    expiresAt: new Date(Date.parse(at) + 7 * 24 * 60 * 60 * 1000).toISOString(),
+    inputHash: commandInputHash({ workspaceId, ownerId }),
+    result: JSON.stringify({ workspaceId, generation: 1, revision: revision + 1 }),
+  };
+}
+
+/** Retained retired homes and failed W3 candidates must not be re-used for a new W1. */
+export function resolvePersonalWorkspaceReservation(core: CoreDb, userId: string): string {
+  let id = resolvePersonalWorkspaceIdInDb(core, userId);
+  for (;;) {
+    const registry = getWorkspaceRegistryLifecycleFact(core, id);
+    if (!registry) return id;
+    if (registry.ownerUserId !== userId)
+      throw new Error('Personal Workspace ownership is contradictory.');
+    const selected = readWorkspaceLifecycle(core.sqlite, id);
+    if (
+      registry.status !== 'retired' &&
+      !(selected?.state === 'deleted' && selected.generation === null)
+    )
+      return id;
+    id = deriveEntityId('ws', ['personal-successor', id, userId]);
+  }
+}
+
+/** Publishes an init reservation; a selected generation is already past W1. */
+export function activateInitialWorkspaceInDb(
+  core: CoreDb,
+  workspaceId: string,
+  userId: string,
+  at: string
+): boolean {
+  const fact = readWorkspaceLifecycle(core.sqlite, workspaceId);
+  if (!fact || fact.ownerId !== userId)
+    throw new Error('Workspace is already owned by another user.');
+  if (fact.generation !== null) return false;
+  publishWorkspaceW1InDb(core, initialWorkspaceW1(workspaceId, userId, fact.revision, at));
+  return true;
+}
+
+/** Applies W1 and, for overwrite restores, its recurring, Scheduler and Audit effects. */
 export function applyWorkspaceRestorePublicationInDb(
   core: CoreDb,
   input: ControlWorkspaceRestorePublication
 ): void {
   assertControlProductWriter(core.sqlite);
+  if (input.generation === null) return publishWorkspaceW1InDb(core, input);
   const current = readWorkspaceLifecycle(core.sqlite, input.workspaceId);
   if (
     !core.sqlite.inTransaction ||
@@ -217,6 +337,7 @@ export function applyWorkspaceRestorePublicationInDb(
     workspaceId: input.workspaceId,
     now,
   });
+  publishWorkspaceW1InDb(core, input);
 }
 
 /** Rechecks current mapping before any unpublished target effect; no source account implies a grant. */

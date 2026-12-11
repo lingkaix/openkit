@@ -33,7 +33,10 @@ import {
 import { getControlStoreWorkerClient } from './storage/control-store-worker-client.js';
 import type { CoreDb, UserDb } from './storage/db.js';
 import { archiveWorkspace, unarchiveWorkspace } from './storage/workspace-lifecycle.js';
-import { publishWorkspaceOwnerMembership } from './workspace-membership.js';
+import {
+  publishWorkspaceOwnerMembership,
+  reserveWorkspaceOwnerMembership,
+} from './workspace-membership.js';
 import {
   readAuthorizedWorkspaceRelation,
   readAuthorizedWorkspaces,
@@ -135,20 +138,40 @@ async function createWorkspace(
       input: input,
       responseKind: 'workspace',
       execute: async (receipt) => {
+        const prepare = () =>
+          store.createWorkspace(
+            input.name,
+            {
+              requestId: input.requestId,
+              producer: { kind: 'user', id: actor.userId },
+              instructionReference: `workspace.create:${input.requestId}`,
+            },
+            coreDb
+              ? {
+                  reserve: (workspaceId) =>
+                    reserveWorkspaceOwnerMembership({
+                      coreDb,
+                      ownerUserId: actor.userId,
+                      workspaceId,
+                    }),
+                  publish: (workspaceId) =>
+                    publishWorkspaceOwnerMembership({
+                      coreDb,
+                      ownerUserId: actor.userId,
+                      workspaceId,
+                      reserved: true,
+                    }),
+                }
+              : undefined
+          );
         const workspace = WorkspaceRecordSchema.parse(
-          await store.createWorkspace(input.name, {
-            requestId: input.requestId,
-            producer: { kind: 'user', id: actor.userId },
-            instructionReference: `workspace.create:${input.requestId}`,
-          })
+          coreDb
+            ? await getControlStoreWorkerClient().runWorkspaceInitialization(
+                coreDb.dataRoot,
+                prepare
+              )
+            : await prepare()
         );
-        if (coreDb) {
-          await publishWorkspaceOwnerMembership({
-            coreDb,
-            ownerUserId: actor.userId,
-            workspaceId: workspace.id,
-          });
-        }
 
         if (store.getDataRoot() !== null) {
           const { responseKind, ...originalReceipt } = receipt;

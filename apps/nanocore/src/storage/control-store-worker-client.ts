@@ -495,6 +495,7 @@ import {
 } from './workspace-deletion-codecs.js';
 import { nativeProductScope } from './workspace-file-records.js';
 import { WorkspaceOwnerMembershipRemovedError } from './workspace-owner-records.js';
+export { readWorkspaceLifecycleAtRoot } from './db.js';
 import {
   type ControlRecoverySourceReactivationInput,
   ControlRecoverySourceReactivationInputSchema,
@@ -581,6 +582,9 @@ interface ControlWorkspaceLifecycleCall {
   readonly assertCurrent: () => void;
   readonly workspaceRestore:
     | import('./control-store-worker-protocol.js').ControlWorkspaceRestorePublication
+    | undefined;
+  readonly workspaceInitialization:
+    | Extract<ControlPrivateWorkspaceInput, { action: 'activate' | 'bind' }>
     | undefined;
 }
 const recoveryTargetRegistrationCall = Symbol('recovery-target-registration-call');
@@ -1853,6 +1857,35 @@ class ControlStoreWorkerClient {
     );
   }
 
+  private readonly workspaceInitializations = new Map<string, number>();
+
+  /** Holds initial registration through the W1 acknowledgement, not across restarts. */
+  public beginWorkspaceInitialization(dataRoot: string): () => void {
+    const key = resolve(dataRoot);
+    this.workspaceInitializations.set(key, (this.workspaceInitializations.get(key) ?? 0) + 1);
+    return () => {
+      const remaining = this.workspaceInitializations.get(key)! - 1;
+      if (remaining) this.workspaceInitializations.set(key, remaining);
+      else this.workspaceInitializations.delete(key);
+    };
+  }
+
+  public async runWorkspaceInitialization<T>(
+    dataRoot: string,
+    operation: () => Promise<T>
+  ): Promise<T> {
+    const release = this.beginWorkspaceInitialization(dataRoot);
+    try {
+      return await operation();
+    } finally {
+      release();
+    }
+  }
+
+  public isWorkspaceInitializationPending(dataRoot: string): boolean {
+    return this.workspaceInitializations.has(resolve(dataRoot));
+  }
+
   /** Serializes deletion-request admission for one Workspace. */
   public async runWorkspaceDeletionExclusive<T>(
     dataRoot: string,
@@ -2680,9 +2713,13 @@ class ControlStoreWorkerClient {
     const dataRoot = command.operation === 'open' ? command.dataRoot : physical?.command.dataRoot;
     const admission = dataRoot ? this.workspaceMutations(dataRoot) : undefined;
     if (recovery && 'kind' in recovery && recovery.kind === 'workspace-lifecycle') {
+      const matches = recovery.workspaceInitialization
+        ? command.operation === 'private-workspace' &&
+          isDeepStrictEqual(command.input, recovery.workspaceInitialization)
+        : command.operation === 'write' &&
+          isDeepStrictEqual(command.workspaceRestore, recovery.workspaceRestore);
       if (
-        command.operation !== 'write' ||
-        !isDeepStrictEqual(command.workspaceRestore, recovery.workspaceRestore) ||
+        !matches ||
         physical !== recovery.opening ||
         !dataRoot ||
         !this.ownsWorkspaceFreeze(dataRoot, recovery.workspaceId, recovery.freeze)
@@ -6801,7 +6838,8 @@ class ControlStoreWorkerClient {
     workspaceId: string,
     freeze: WorkspaceFrozenAdmission,
     assertCurrent: () => void,
-    workspaceRestore?: ControlWorkspaceLifecycleCall['workspaceRestore']
+    workspaceRestore?: ControlWorkspaceLifecycleCall['workspaceRestore'],
+    workspaceInitialization?: ControlWorkspaceLifecycleCall['workspaceInitialization']
   ): ControlWorkspaceLifecycleCall {
     const opening = this.openings.get(database);
     if (
@@ -6817,6 +6855,7 @@ class ControlStoreWorkerClient {
       freeze,
       assertCurrent,
       workspaceRestore,
+      workspaceInitialization,
     };
   }
 
@@ -9661,7 +9700,42 @@ class ControlStoreWorkerClient {
     input: ControlPrivateWorkspaceInput
   ): Promise<string | null> {
     try {
-      const reply = await this.request({ operation: 'private-workspace', database, input });
+      const post = (binding?: ControlWorkspaceLifecycleCall) =>
+        this.request(
+          { operation: 'private-workspace', database, input },
+          undefined,
+          undefined,
+          binding
+        );
+      let reply: Awaited<ReturnType<typeof post>>;
+      if (input.action === 'bind' || input.action === 'activate') {
+        const dataRoot = this.openings.get(database)?.command.dataRoot;
+        if (!dataRoot) throw new ControlStoreWorkerError('precondition', 'not-committed');
+        reply = await this.runWorkspaceDeletionExclusive(dataRoot, input.workspaceId, async () => {
+          const freeze = await this.tryFreezeWorkspaceAfterDrain(
+            dataRoot,
+            input.workspaceId,
+            async () => [],
+            () => []
+          );
+          if (freeze.status !== 'frozen')
+            throw new ControlStoreWorkerError('busy', 'not-committed');
+          try {
+            return await post(
+              this.bindWorkspaceLifecycleWrite(
+                database,
+                input.workspaceId,
+                freeze,
+                () => undefined,
+                undefined,
+                input
+              )
+            );
+          } finally {
+            freeze.release();
+          }
+        });
+      } else reply = await post();
       if (reply.operation !== 'private-workspace')
         throw new Error('Invalid private Workspace acknowledgement.');
       return reply.result;

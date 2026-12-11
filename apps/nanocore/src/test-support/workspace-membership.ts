@@ -1,6 +1,53 @@
-/** Shared test-support boundary for Workspace owner membership records. */
+import { existsSync } from 'node:fs';
+import { join } from 'node:path';
+import Database from 'better-sqlite3';
+import { bindWorkspaceSqlite, readWorkspaceLifecycle } from '../storage/db.js';
+import { ensureWorkspaceLayoutRoot, workspaceGenerationPath } from '../storage/fs-layout.js';
+import { applyScopedMigrations } from '../storage/migrate.js';
+import {
+  type RecordWorkspaceOwnerMembershipInput,
+  recordWorkspaceOwnerMembership as reserveWorkspaceOwnerMembership,
+} from '../storage/workspace-owner-records.js';
+import {
+  initialWorkspaceW1,
+  publishWorkspaceW1InDb,
+} from '../storage/workspace-recovery-target-native.js';
+
 export {
   type RecordWorkspaceOwnerMembershipInput,
-  recordWorkspaceOwnerMembership,
   WorkspaceOwnerMembershipRemovedError,
-} from '../workspace-membership.js';
+} from '../storage/workspace-owner-records.js';
+
+/** Synchronous private fixture setup: stage gen1, then call the same Core W1 writer as production. */
+export function recordWorkspaceOwnerMembership(input: RecordWorkspaceOwnerMembershipInput): void {
+  reserveWorkspaceOwnerMembership(input);
+  if (input.publish === false) return;
+  const { coreDb, workspaceId, ownerUserId } = input;
+  const read = () => readWorkspaceLifecycle(coreDb.sqlite, workspaceId);
+  const predecessor = read();
+  if (predecessor?.state !== 'restoring' || predecessor.generation !== null) return;
+  const root = join(coreDb.dataRoot, 'workspaces', workspaceId);
+  const path = workspaceGenerationPath(root, workspaceId, 1);
+  if (!existsSync(path)) {
+    ensureWorkspaceLayoutRoot(root);
+    const sqlite = new Database(path);
+    try {
+      applyScopedMigrations(bindWorkspaceSqlite(sqlite, coreDb.dataRoot, workspaceId));
+    } finally {
+      sqlite.close();
+    }
+  }
+  coreDb.sqlite
+    .transaction(() => {
+      publishWorkspaceW1InDb(
+        coreDb,
+        initialWorkspaceW1(
+          workspaceId,
+          ownerUserId,
+          predecessor.revision,
+          (input.now ?? new Date()).toISOString()
+        )
+      );
+    })
+    .immediate();
+}

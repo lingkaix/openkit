@@ -16,7 +16,7 @@ import {
 } from '../test-support/local-ai-temp-root.js';
 import { ensureLocalUser, FIXTURE_LOCAL_USER_ID } from '../test-support/local-user.js';
 import { closeTestCoreDb, createTestCoreDb, createTestWorkspaceDb } from '../test-support/store.js';
-import { recordWorkspaceOwnerMembership } from '../workspace-membership.js';
+import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import { activeLocalAiSupervisor, closeActiveLocalAiSupervisor } from './supervisor.js';
 import { forgetLoopbackFixture } from './supply.js';
 

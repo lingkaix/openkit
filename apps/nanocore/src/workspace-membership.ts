@@ -1,6 +1,9 @@
 import { isScopeAdmitted } from './bootstrap/readiness.js';
 import type { FsStore } from './lib/store.js';
-import { getControlStoreWorkerClient } from './storage/control-store-worker-client.js';
+import {
+  getControlStoreWorkerClient,
+  readWorkspaceLifecycleAtRoot,
+} from './storage/control-store-worker-client.js';
 import { type CoreDb, enterWorkspaceLifecycleTransition } from './storage/db.js';
 import type { ControlPrivateWorkspaceInput } from './storage/private-workspace-codecs.js';
 import { nativeProductScope } from './storage/workspace-file-records.js';
@@ -41,12 +44,27 @@ async function publishPrivateWorkspace(
   }
 }
 
-/** Awaits ordinary registration through the same Core owner; the command's User receipt remains later. */
-export async function publishWorkspaceOwnerMembership(
+/** Reserves ordinary ownership without admitting Workspace readers. */
+export async function reserveWorkspaceOwnerMembership(
   input: RecordWorkspaceOwnerMembershipInput
 ): Promise<void> {
   await publishPrivateWorkspace(input.coreDb, {
     action: 'register',
+    userId: input.ownerUserId,
+    workspaceId: input.workspaceId,
+    at: (input.now ?? new Date()).toISOString(),
+  });
+}
+
+/** Joins original registration and publishes the verified gen1 through the Core-owned W1 writer. */
+export async function publishWorkspaceOwnerMembership(
+  input: RecordWorkspaceOwnerMembershipInput & { readonly reserved?: true }
+): Promise<void> {
+  if (!input.reserved) await reserveWorkspaceOwnerMembership(input);
+  const fact = readWorkspaceLifecycleAtRoot(input.coreDb.dataRoot, input.workspaceId);
+  if (fact && fact.generation !== null) return;
+  await publishPrivateWorkspace(input.coreDb, {
+    action: 'activate',
     userId: input.ownerUserId,
     workspaceId: input.workspaceId,
     at: (input.now ?? new Date()).toISOString(),
@@ -64,7 +82,7 @@ export interface EnsureUserQuickChatWorkspaceInput {
 }
 
 /**
- * Ensures one active user's built-in personal Workspace before recording its owner relationship.
+ * Reserves owner membership and publishes the user's built-in personal Workspace through W1.
  *
  * @param input Canonical user, Core relationship store, and shared Workspace store.
  * @returns Resolves after provisioning, or without opening a known unavailable home whose Core ownership remains valid.
@@ -74,30 +92,37 @@ export interface EnsureUserQuickChatWorkspaceInput {
 export async function ensureUserQuickChatWorkspace(
   input: EnsureUserQuickChatWorkspaceInput
 ): Promise<void> {
-  // The native deciding section reserves one successor before physical publication can begin.
-  // Its covering ACK keeps concurrent and restarted callers on that same selected identity.
-  const workspaceId = await publishPrivateWorkspace(input.coreDb, {
-    action: 'reserve',
-    userId: input.userId,
-  });
-  if (!workspaceId) throw new Error('Personal Workspace reservation returned no identity.');
-  const registry = input.coreDb.sqlite
-    .prepare('SELECT owner_user_id AS ownerUserId FROM workspace_registry WHERE workspace_id = ?')
-    .get(workspaceId) as { ownerUserId: string } | undefined;
-  if (!isScopeAdmitted(input.coreDb.dataRoot, 'workspace', workspaceId)) {
-    if (registry?.ownerUserId !== input.userId)
-      throw new Error('Personal Workspace ownership is unavailable or contradictory.');
-    // Valid Core relationships permit authentication, but never replace a quarantined home.
-    return;
+  const release = getControlStoreWorkerClient().beginWorkspaceInitialization(input.coreDb.dataRoot);
+  try {
+    // The native deciding section reserves one successor before physical publication can begin.
+    // Its covering ACK keeps concurrent and restarted callers on that same selected identity.
+    const workspaceId = await publishPrivateWorkspace(input.coreDb, {
+      action: 'reserve',
+      userId: input.userId,
+    });
+    if (!workspaceId) throw new Error('Personal Workspace reservation returned no identity.');
+    const registry = input.coreDb.sqlite
+      .prepare('SELECT owner_user_id AS ownerUserId FROM workspace_registry WHERE workspace_id = ?')
+      .get(workspaceId) as { ownerUserId: string } | undefined;
+    if (!isScopeAdmitted(input.coreDb.dataRoot, 'workspace', workspaceId)) {
+      if (registry?.ownerUserId !== input.userId)
+        throw new Error('Personal Workspace ownership is unavailable or contradictory.');
+      // Valid Core relationships permit authentication, but never replace a quarantined home.
+      return;
+    }
+    await input.store.ensureQuickChatWorkspace(input.userId, {
+      workspaceId,
+      publish: async () => {
+        await publishPrivateWorkspace(input.coreDb, {
+          action: 'bind',
+          userId: input.userId,
+          expectedWorkspaceId: workspaceId,
+          workspaceId,
+          at: new Date().toISOString(),
+        });
+      },
+    });
+  } finally {
+    release();
   }
-  // An established home with missing storage is recovery, never fresh empty provisioning.
-  if (registry) input.store.getWorkspace(workspaceId);
-  const workspace = await input.store.ensureQuickChatWorkspace(input.userId);
-  await publishPrivateWorkspace(input.coreDb, {
-    action: 'bind',
-    userId: input.userId,
-    expectedWorkspaceId: workspaceId,
-    workspaceId: workspace.id,
-    at: new Date().toISOString(),
-  });
 }

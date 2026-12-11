@@ -2362,7 +2362,12 @@ export interface ControlWorkspaceRestorePublication {
   readonly ownerId: z.infer<typeof UserIdSchema>;
   readonly actorId: z.infer<typeof UserIdSchema> | null;
   readonly revision: number;
-  readonly generation: number;
+  readonly generation: number | null;
+  readonly command: string;
+  readonly inputHash: string;
+  readonly result: string;
+  readonly at: string;
+  readonly expiresAt?: string;
 }
 
 /** Raw SQL may not take over the writer's transaction or alter connection admission. */
