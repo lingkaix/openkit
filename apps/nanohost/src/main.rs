@@ -444,9 +444,10 @@ fn create_failure(evidence: StorageEvidence, storage: Option<serde_json::Value>)
 /// Classifies a no-Sandbox outcome from exact physical Volume evidence.
 fn inspect_create_failure(
     coordinator: &EpochCoordinator,
+    sandbox_id: &str,
     storage: &StorageAttachmentRequest,
 ) -> CreateOutcome {
-    if !coordinator.has_no_current_sandbox() {
+    if !coordinator.has_no_live_sandbox(sandbox_id) {
         return create_failure(StorageEvidence::Unusable, None);
     }
     let generation = storage.attachment_generation;
@@ -564,7 +565,7 @@ fn execute_create_command(
         }
         Err(_) => {
             coordinator.retire_unmaterialized_incarnation(&request);
-            return Ok(inspect_create_failure(coordinator, &storage));
+            return Ok(inspect_create_failure(coordinator, sandbox_id, &storage));
         }
     };
     if coordinator
@@ -578,12 +579,12 @@ fn execute_create_command(
             return Ok(create_failure(StorageEvidence::Unusable, None));
         }
         coordinator.retire_unmaterialized_incarnation(&request);
-        return Ok(inspect_create_failure(coordinator, &storage));
+        return Ok(inspect_create_failure(coordinator, sandbox_id, &storage));
     }
     if let epoch_coordinator::ReservedCreate::Rejected =
         coordinator.create_reserved_incarnation(&request, spec, policy, &mounts)?
     {
-        return Ok(inspect_create_failure(coordinator, &storage));
+        return Ok(inspect_create_failure(coordinator, sandbox_id, &storage));
     }
     let inspection =
         coordinator.inspect_storage(&storage.storage_ref, storage.attachment_generation);
@@ -709,7 +710,7 @@ fn execute_effect_command(
                 .as_u64()
                 .unwrap_or_default();
             let sandbox_id = string("sandboxId")?;
-            if !coordinator.has_live_bridge()
+            if !coordinator.has_live_incarnation_bridge(incarnation_id)
                 || openshell_address::incarnation_from_backend_binding(
                     string("backendSessionId")?,
                     string("packageSnapshotId")?,
@@ -729,9 +730,7 @@ fn execute_effect_command(
                 sandbox_id,
                 kind,
             );
-            let state = coordinator
-                .execute_lifecycle_effect(&request, None, None, Vec::new(), None)
-                .map_err(|_| "lifecycle effect failed")?;
+            let state = coordinator.execute_incarnation_bridge(incarnation_id, &request, None)?;
             Ok(ExecutedEffectResult::Json(sandbox_lifecycle_result(
                 command.kind,
                 sandbox_id,
@@ -746,7 +745,7 @@ fn execute_effect_command(
                 .as_u64()
                 .unwrap_or_default();
             let reference = coordinator
-                .can_start_incarnation_bridge()
+                .can_start_incarnation_bridge(incarnation_id)
                 .then(|| {
                     coordinator
                         .prove_incarnation(incarnation_id, Some(generation))
@@ -773,9 +772,9 @@ fn execute_effect_command(
                 sandbox_integration_binding_ref,
                 sandbox_binding_ref: string("sandboxBindingRef")?.to_string(),
             };
-            let state = coordinator
-                .execute_lifecycle_effect(&request, None, None, Vec::new(), Some(bootstrap))
-                .map_err(|_| "bridge.open failed or unknown")?;
+            let state = coordinator.execute_incarnation_bridge(
+                incarnation_id, &request, Some(bootstrap),
+            )?;
             Ok(ExecutedEffectResult::Json(serde_json::json!({
                 "accepted": true,
                 "integrationReady": true,
@@ -2060,6 +2059,18 @@ async fn run_sessions(
                                             OuterSessionOperation::CollectWorkspace
                                         }
                                     };
+                                    if matches!(command.kind,
+                                        RuntimeEffectKind::CreateSandbox
+                                            | RuntimeEffectKind::OpenBridge
+                                            | RuntimeEffectKind::CloseBridge
+                                            | RuntimeEffectKind::ImportReference
+                                            | RuntimeEffectKind::ExportFile
+                                    ) {
+                                        return Err(OuterSessionFailure::reconnect(
+                                            OuterSessionStage::Execute, operation, None,
+                                            error, Some(generation),
+                                        ));
+                                    }
                                     return Err(OuterSessionFailure::terminal(
                                         OuterSessionStage::Execute,
                                         operation,
