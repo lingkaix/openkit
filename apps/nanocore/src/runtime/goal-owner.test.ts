@@ -14,7 +14,23 @@ import { admitOperation } from '../operation-resolvers.js';
 import { createPendingRequestOperationImplementations } from '../pending-request-operations.js';
 import { applyControlAdmission } from '../storage/control-store-admission.js';
 import { getControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
-import { openCoreDb, openWorkspaceDb } from '../storage/db.js';
+import { openCoreDb, openWorkspaceDb, readWorkspaceLifecycle } from '../storage/db.js';
+import { transitionAdmittedNanoHostRuntimeTarget } from '../storage/nanohost-transport-owner.js';
+import {
+  allocateSandboxInTransaction,
+  settleAllocatedSandboxInTransaction,
+} from '../storage/sandbox-allocation-native.js';
+import { joinSandboxParticipantInTransaction } from '../storage/sandbox-participant-native.js';
+import {
+  beginSandboxStopInTransaction,
+  completeSandboxStopAtomicInTransaction,
+} from '../storage/sandbox-stop-atomic.js';
+import {
+  mutateAdmittedTestNanoHost,
+  openAdmittedTestNanoHost,
+  readAdmittedTestNanoHost,
+} from '../test-support/admitted-nanohost.js';
+import { testVolumeAllocation } from '../test-support/sandbox-volume-fixture.js';
 import { applyMigrations, applyScopedMigrations } from '../storage/migrate.js';
 import { createTestGatewayConfig } from '../test-support/agent-environment.js';
 import { testEntityId } from '../test-support/entity-ids.js';
@@ -35,7 +51,11 @@ import {
   raiseRecordedPendingRequest,
   respondRecordedApproval,
 } from './pending-request-flow.js';
-import { type PendingRequestRecord, readPendingRequest } from './pending-requests.js';
+import {
+  claimOrRefuseGrant,
+  type PendingRequestRecord,
+  readPendingRequest,
+} from './pending-requests.js';
 
 /** Initializes real native owners and closes the worker before deleting the private root. */
 function createPersistentStore(dataRoot: string) {
@@ -375,6 +395,308 @@ describe('Proposed Plan eligibility', () => {
     }
     return f;
   }
+
+  /** Starts one linked Task with real Store history, before any physical placement. */
+  async function runningChild() {
+    const f = await retainedFixture('goal_card_tasks');
+    const task = readGoalView(f.store, f.db, f.scope.goalId).tasks[0]!;
+    const actor = { kind: 'user' as const, id: f.human.actor.userId };
+    const agent = await f.store.createAgentSession({
+      id: testEntityId('as', 'goal-stopping-task'),
+      workspaceId: f.scope.workspaceId,
+      threadId: task.threadId,
+      agentId: 'goal-stop-worker',
+      status: 'ready',
+      message: null,
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+    });
+    const turn = await f.store.createTurn(
+      f.scope.workspaceId,
+      task.threadId,
+      'Run the linked Task',
+      actor,
+      undefined,
+      { executorKind: 'worker', agentId: agent.agentId }
+    );
+    // The card owns the Task Thread. This fixture supplies its Agent separately; it does not
+    // pretend that the ordinary Store terminal publisher holds a backend execution journal.
+    expect(turn.status).toBe('running');
+    expect(agent.threadId).toBe(turn.threadId);
+    return { ...f, task, turn, agent };
+  }
+
+  it('G3_/G7_ (lane-D 01): cancelling a running child never wakes a replacement coordinator', async () => {
+    const f = await runningChild();
+    try {
+      const prior = f.coordinator.coordinatorTurnId;
+      const at = () => new Date().toISOString();
+      await f.store.completeTurn(prior, { status: 'completed', completedAt: at() });
+      const coordinators = () =>
+        f.store
+          .listThreadTurns(f.scope.workspaceId, f.scope.threadId)
+          .map(({ id, status }) => ({ id, status }));
+      const original = [{ id: prior, status: 'completed' }];
+      expect(coordinators()).toEqual(original);
+      const read = () => readGoalView(f.store, f.db, f.scope.goalId).goal!;
+      const wake = () => considerGoal(f.store, f.db, f.scope.goalId);
+      const [cancel] = await Promise.allSettled([
+        executeGoalOperation(
+          'goal.cancel',
+          {
+            ...f.scope,
+            requestId: f.requestId(),
+            expectedRevision: read().changeRevision,
+            reason: 'Stop the Goal',
+          },
+          f.human,
+          f.store,
+          f.db,
+          {
+            wake: async () => {
+              await wake();
+            },
+          }
+        ),
+      ]);
+      expect
+        .soft(cancel.status, cancel.status === 'rejected' ? String(cancel.reason) : '')
+        .toBe('fulfilled');
+      expect
+        .soft(read())
+        .toMatchObject({ stopping: { reason: 'Stop the Goal' }, disposition: null });
+      expect.soft(coordinators()).toEqual(original);
+      await expect(wake()).resolves.toBeNull();
+      // The child can return normally while cancellation is pending. There was no physical placement.
+      await f.store.completeTurn(f.turn.id, { status: 'completed', completedAt: at() });
+      await f.store.updateAgentSession(f.agent.id, { status: 'closed', updatedAt: at() });
+      expect
+        .soft(read())
+        .toMatchObject({ disposition: { kind: 'cancelled', reason: 'Stop the Goal' } });
+      expect(coordinators()).toEqual(original);
+    } finally {
+      f.db.sqlite.close();
+    }
+  });
+
+  it('G4_/G7_ (lane-D 01): ordinary completion of the last coordinator commits Goal cancellation', async () => {
+    const f = await fixture();
+    try {
+      const read = () => readGoalView(f.store, f.db, f.scope.goalId);
+      expect(read().tasks).toEqual([]);
+      const reason = 'Stop after the coordinator finishes';
+      await executeGoalOperation(
+        'goal.cancel',
+        {
+          ...f.scope,
+          requestId: f.requestId(),
+          expectedRevision: read().goal!.changeRevision,
+          reason,
+        },
+        f.human,
+        f.store,
+        f.db
+      );
+      expect(read().goal).toMatchObject({ stopping: { reason }, disposition: null });
+      const completed = await f.store.completeTurn(f.coordinator.coordinatorTurnId, {
+        status: 'completed',
+        completedAt: new Date().toISOString(),
+      });
+      expect(completed.status).toBe('completed');
+      const cold = openWorkspaceDb(f.root, f.scope.workspaceId);
+      try {
+        expect(readGoalView(f.store, cold, f.scope.goalId).goal).toMatchObject({
+          disposition: { kind: 'cancelled', reason },
+        });
+      } finally {
+        cold.sqlite.close();
+      }
+    } finally {
+      f.db.sqlite.close();
+    }
+  });
+
+  it('K3/K7 (lane-D 03): card cancellation stays Stopping until the Task member and Agent settle', async () => {
+    const f = await runningChild();
+    const coreDb = openCoreDb(f.root);
+    try {
+      recordWorkspaceOwnerMembership({
+        coreDb,
+        workspaceId: f.scope.workspaceId,
+        ownerUserId: f.human.actor.userId,
+      });
+      const native = await openAdmittedTestNanoHost(coreDb);
+      const at = () => new Date().toISOString();
+      const epoch = 'hepoch_019af584-0000-7abc-8123-456789abcdef';
+      const host = {
+        targetId: 'task-stop-host',
+        identityId: 'task-stop-host',
+        deploymentId: 'fixture-deployment',
+      };
+      const admitted = await transitionAdmittedNanoHostRuntimeTarget(native.value, {
+        ...host,
+        kind: 'allocate',
+        observedAt: at(),
+      });
+      if (admitted.state !== 'ready' || !admitted.value)
+        throw new Error('Fixture Host is unavailable.');
+      expect(
+        await transitionAdmittedNanoHostRuntimeTarget(native.value, {
+          ...host,
+          kind: 'ready',
+          observedAt: at(),
+          connectionGeneration: admitted.value.connectionGeneration,
+          physicalEpoch: epoch,
+          receiptStoreId: 'b'.repeat(64),
+          freshEmpty: true,
+          predecessorFenced: true,
+          ready: true,
+        })
+      ).toMatchObject({ state: 'ready', value: { ready: true } });
+      const sandbox = testVolumeAllocation(epoch, at()).sandboxAllocation;
+      const { sandboxRuntimeId, sandboxBindingRef } = sandbox;
+      const participantId = testEntityId('sp', 'goal-task-cancel');
+      const dbGeneration = readWorkspaceLifecycle(coreDb.sqlite, f.scope.workspaceId)?.generation;
+      if (!dbGeneration) throw new Error('Fixture Workspace generation is unavailable.');
+      mutateAdmittedTestNanoHost(coreDb, (sqlite) => {
+        allocateSandboxInTransaction(sqlite, {
+          ...sandbox,
+          runtimeTargetId: host.targetId,
+          timestamp: at(),
+        });
+        settleAllocatedSandboxInTransaction(sqlite, {
+          sandboxBindingRef,
+          originPhysicalEpoch: epoch,
+          outcome: 'ready',
+          timestamp: at(),
+        });
+        joinSandboxParticipantInTransaction(sqlite, {
+          participantId,
+          workspaceId: f.scope.workspaceId,
+          dbGeneration,
+          sandboxRuntimeId,
+          agentSessionId: f.agent.id,
+          agentId: f.agent.agentId,
+          threadId: f.task.threadId,
+          turnId: f.turn.id,
+          runOccurrenceId: 'task-cancel-run',
+          taskId: f.task.threadId,
+          goalId: f.scope.goalId,
+          principalId: f.human.actor.userId,
+          role: 'worker',
+          sharingGroup: 'private-task',
+          exposureDigest: 'c'.repeat(64),
+          exposureVersion: '1',
+          physicalGroupId: 'task-cancel-group',
+          originalLaunchRef: 'task-cancel-original',
+          launchSpecDigest: 'd'.repeat(64),
+          originalPlacementRef: sandboxBindingRef,
+          attemptId: testEntityId('attempt', 'goal-task-cancel'),
+          agentSessionRuntimeBindingId: 'task-runtime-binding',
+          harnessInstanceId: 'task-harness',
+          harnessSequence: 1,
+          timestamp: at(),
+        });
+      });
+      const memberState = () =>
+        readAdmittedTestNanoHost(coreDb, (sqlite) =>
+          sqlite
+            .prepare('SELECT state FROM sandbox_participants WHERE participant_id = ?')
+            .pluck()
+            .get(participantId)
+        );
+      const readCard = () =>
+        listExportableGoalState(f.db).cards.find(({ cardId }) => cardId === f.card.cardId);
+      expect(memberState()).toBe('claimed');
+      const reason = 'Cancel this contribution';
+      await executeGoalOperation(
+        'goal.card.cancel',
+        {
+          ...f.scope,
+          cardId: f.card.cardId,
+          requestId: f.requestId(),
+          expectedRevision: readCard()!.revision,
+          reason,
+        },
+        f.human,
+        f.store,
+        f.db
+      );
+      // A cancellation request is not evidence of K7; the Turn and native member are still live.
+      expect.soft(readCard()).toMatchObject({ cancelled: false, stopping: expect.any(Object) });
+      await f.store.completeTurn(f.turn.id, { status: 'completed', completedAt: at() });
+      expect.soft(readCard()).toMatchObject({ cancelled: false, stopping: expect.any(Object) });
+      // Supply original member settlement only after the Workspace owner's Turn readback (L0).
+      expect(f.store.getTurnById(f.turn.id).status).toBe('completed');
+      mutateAdmittedTestNanoHost(coreDb, (sqlite) => {
+        beginSandboxStopInTransaction(sqlite, {
+          sandboxRuntimeId,
+          stopRequestId: 'e'.repeat(64),
+          timestamp: at(),
+        });
+        completeSandboxStopAtomicInTransaction(sqlite, {
+          sandboxRuntimeId,
+          sandboxBindingRef,
+          originPhysicalEpoch: epoch,
+          workspaceCleanupReadbackVerified: true,
+          proofKind: 'stopped_ack',
+          timestamp: at(),
+        });
+      });
+      expect(memberState()).toBe('disposed');
+      if (f.store.getAgentSession(f.agent.id).status !== 'closed') {
+        expect.soft(readCard()).toMatchObject({ cancelled: false, stopping: expect.any(Object) });
+        await f.store.updateAgentSession(f.agent.id, { status: 'closed', updatedAt: at() });
+      }
+      expect(f.store.getAgentSession(f.agent.id).status).toBe('closed');
+      expect(readCard()).toMatchObject({
+        cancelled: true,
+        cancellationReason: reason,
+        stopping: null,
+      });
+    } finally {
+      coreDb.sqlite.close();
+      f.db.sqlite.close();
+    }
+  });
+
+  it('G_2 (lane-D 06): a refused Gate persists Denied and never claims an effect or activates a Plan', async () => {
+    const f = await fixture();
+    try {
+      const proposed = await f.propose();
+      const id = proposed.pendingRequestId;
+      expect(readPendingRequest(f.db.sqlite, id)).toMatchObject({
+        state: 'pending',
+        claim: 'unclaimed',
+      });
+      const reason = 'The requested execution is no longer authorized.';
+      const decided = claimOrRefuseGrant(
+        f.db.sqlite,
+        id,
+        { kind: 'user', id: f.human.actor.userId },
+        new Date().toISOString(),
+        () => ({ outcome: 'refuse', reason }),
+        f.human.actor
+      );
+      expect(decided.applied).toBe('refused');
+      const cold = openWorkspaceDb(f.root, f.scope.workspaceId);
+      try {
+        expect(readGoalView(f.store, cold, f.scope.goalId).goal!.activePlanVersionId).toBeNull();
+        expect(readPendingRequest(cold.sqlite, id)).toMatchObject({
+          state: 'resolved',
+          resolution: 'denied',
+          claim: 'unclaimed',
+          executionCallId: null,
+          disposition: 'denied-not-executed',
+          dispositionReason: reason,
+        });
+      } finally {
+        cold.sqlite.close();
+      }
+    } finally {
+      f.db.sqlite.close();
+    }
+  });
 
   /** Captures the complete native tuple, including receipts and any attempted work publication. */
   function pendingGoalRows(db: ReturnType<typeof openWorkspaceDb>) {
