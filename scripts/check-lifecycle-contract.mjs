@@ -400,6 +400,137 @@ export function measureLifecycleSource(root) {
     const state = resolveConstText(initializer);
     return state === undefined ? undefined : { pair: false, state };
   };
+  const propertyName = (property) => {
+    const key = property.name;
+    return key && (ts.isIdentifier(key) || ts.isStringLiteralLike(key)) ? key.text : undefined;
+  };
+  const fileLocalInit = (ident) => {
+    if (!ident || !ts.isIdentifier(ident)) return undefined;
+    let scope = ident.parent;
+    while (scope) {
+      let found;
+      if (scope.statements) {
+        for (const statement of scope.statements) {
+          if (statement.getStart() >= ident.getStart()) break;
+          if (!ts.isVariableStatement(statement)) continue;
+          for (const declaration of statement.declarationList.declarations) {
+            if (
+              ts.isIdentifier(declaration.name) &&
+              declaration.name.text === ident.text &&
+              declaration.initializer
+            )
+              found = declaration.initializer;
+          }
+        }
+      }
+      if (found) return found;
+      scope = scope.parent;
+    }
+    return undefined;
+  };
+  const declaredObject = (node) => {
+    const value = unwrap(node);
+    if (!value) return undefined;
+    if (ts.isObjectLiteralExpression(value)) return value;
+    if (!ts.isIdentifier(value)) return undefined;
+    const literal = unwrap(fileLocalInit(value));
+    return literal && ts.isObjectLiteralExpression(literal) ? literal : undefined;
+  };
+  const pairText = (initializer) => {
+    const record = unwrap(initializer);
+    if (record && ts.isArrayLiteralExpression(record)) {
+      const from = literalText(record.elements[0]) ?? resolveConstText(record.elements[0]);
+      const to = literalText(record.elements[1]) ?? resolveConstText(record.elements[1]);
+      return from !== undefined && to !== undefined ? { from, to } : undefined;
+    }
+    if (record && ts.isObjectLiteralExpression(record)) {
+      const from =
+        literalText(objectProperty(record, 'from')) ??
+        resolveConstText(objectProperty(record, 'from'));
+      const to =
+        literalText(objectProperty(record, 'to')) ?? resolveConstText(objectProperty(record, 'to'));
+      const object =
+        literalText(objectProperty(record, 'object')) ??
+        resolveConstText(objectProperty(record, 'object'));
+      return from !== undefined && to !== undefined ? { from, to, object } : undefined;
+    }
+    return undefined;
+  };
+  const tuplesFromMap = (map, objectText) => {
+    const tuples = [];
+    for (const property of map.properties) {
+      if (!ts.isPropertyAssignment(property)) continue;
+      const id = propertyName(property);
+      const pair = id && pairText(property.initializer);
+      const object = objectText ?? pair?.object;
+      if (!id || !pair || !object) continue;
+      tuples.push([id, object, pair.from, pair.to]);
+    }
+    return tuples;
+  };
+  const indexedAccess = (node) => {
+    const access = unwrap(node);
+    if (!access || !ts.isElementAccessExpression(access)) return undefined;
+    const index = unwrap(access.argumentExpression);
+    const base = unwrap(access.expression);
+    if (!index || !ts.isIdentifier(index) || !base) return undefined;
+    return { index, base };
+  };
+  const indexedStateTuples = (argument) => {
+    argument = unwrap(argument);
+    if (!argument || !ts.isObjectLiteralExpression(argument)) return [];
+    const field = (name) => objectProperty(argument, name);
+    const edgeInit = unwrap(field('edgeId'));
+    if (!edgeInit || !ts.isIdentifier(edgeInit)) return [];
+    const objectText = literalText(field('object')) ?? resolveConstText(field('object'));
+    const current = unwrap(field('currentState'));
+    const next = unwrap(field('nextState'));
+    const alias =
+      current &&
+      next &&
+      ts.isPropertyAccessExpression(current) &&
+      ts.isPropertyAccessExpression(next) &&
+      ts.isIdentifier(current.expression) &&
+      ts.isIdentifier(next.expression) &&
+      current.expression.text === next.expression.text &&
+      current.name.text === 'from' &&
+      next.name.text === 'to';
+    if (alias) {
+      const access = indexedAccess(fileLocalInit(current.expression));
+      const map =
+        access && access.index.text === edgeInit.text ? declaredObject(access.base) : undefined;
+      return map ? tuplesFromMap(map, objectText) : [];
+    }
+    const left = unwrap(current);
+    const right = unwrap(next);
+    const indexText = (node) => {
+      const value = unwrap(node);
+      return value && (ts.isStringLiteralLike(value) || ts.isNumericLiteral(value))
+        ? value.text
+        : undefined;
+    };
+    const leftIndex =
+      left && ts.isElementAccessExpression(left) ? indexText(left.argumentExpression) : undefined;
+    const rightIndex =
+      right && ts.isElementAccessExpression(right)
+        ? indexText(right.argumentExpression)
+        : undefined;
+    if (leftIndex !== '0' || rightIndex !== '1') return [];
+    const leftBase = indexedAccess(left.expression);
+    const rightBase = indexedAccess(right.expression);
+    if (
+      !leftBase ||
+      !rightBase ||
+      leftBase.index.text !== edgeInit.text ||
+      rightBase.index.text !== edgeInit.text ||
+      !ts.isIdentifier(leftBase.base) ||
+      !ts.isIdentifier(rightBase.base) ||
+      leftBase.base.text !== rightBase.base.text
+    )
+      return [];
+    const map = declaredObject(leftBase.base);
+    return map ? tuplesFromMap(map, objectText) : [];
+  };
   for (const file of files) {
     const source = program.getSourceFile(file);
     const path = relative(root, file).replaceAll('\\', '/');
@@ -453,18 +584,21 @@ export function measureLifecycleSource(root) {
             [...constObjects(argument)].some((object) =>
               CONST_EDGE_ALLOWLIST.has(`${path}:${line(object)}`)
             );
-          const tuple = literalGateTuple(argument, resolveConstText);
-          if (!tuple) nonliteral++;
+          const direct = literalGateTuple(argument, resolveConstText);
+          const tuples = direct ? [direct] : indexedStateTuples(argument);
+          if (tuples.length === 0) nonliteral++;
           else {
-            literals++;
-            const expected = edges.get(tuple[0]);
-            if (
-              (!expected || expected.some((value, index) => value !== tuple[index])) &&
-              !allowlisted(node)
-            )
-              mismatches.push(
-                `${path}:${line(node)} gate literals: ${tuple.join(' ')}; expected ${expected?.join(' ') ?? 'known edge'}`
-              );
+            literals += tuples.length;
+            for (const tuple of tuples) {
+              const expected = edges.get(tuple[0]);
+              if (
+                (!expected || expected.some((value, index) => value !== tuple[index])) &&
+                !allowlisted(node)
+              )
+                mismatches.push(
+                  `${path}:${line(node)} gate literals: ${tuple.join(' ')}; expected ${expected?.join(' ') ?? 'known edge'}`
+                );
+            }
           }
           for (const object of constObjects(argument)) {
             if (allowlisted(object)) continue;

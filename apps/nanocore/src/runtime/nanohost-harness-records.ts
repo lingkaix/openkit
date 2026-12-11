@@ -32,6 +32,8 @@ import { requireNanoHostObservation } from '../storage/nanohost-observation.js';
 import {
   closeSandboxParticipantInTransaction,
   type JoinSandboxParticipantInput,
+  joinSandboxParticipantInTransaction,
+  settleP3UnknownOperationInTransaction,
   withdrawOrContradictP3InspectionInTransaction,
 } from '../storage/sandbox-participant-native.js';
 import {
@@ -79,6 +81,15 @@ export interface NanoHostParticipantOwner {
     }
   ) => 'settled' | 'replayed';
 }
+
+/** The SandboxParticipant owner. Callers pass this instead of calling the writers directly. */
+const nanoHostParticipantOwner: NanoHostParticipantOwner = {
+  joinParticipant: (sqlite, input) => joinSandboxParticipantInTransaction(sqlite, input),
+  closeParticipant: (sqlite, input) => closeSandboxParticipantInTransaction(sqlite, input),
+  withdrawP3Inspection: (sqlite, input) =>
+    withdrawOrContradictP3InspectionInTransaction(sqlite, input),
+  settleP3Operation: (sqlite, input) => settleP3UnknownOperationInTransaction(sqlite, input),
+};
 
 import {
   applyNanoHostWorkerSubmission,
@@ -424,7 +435,8 @@ export function requireReleasedLoginPredecessor(
       !warm &&
       native.sqlite
         .prepare(`SELECT 1 FROM sandbox_runtime_records WHERE runtime_target_id=?
-      AND origin_physical_epoch=? AND (sandbox_binding_ref=? OR sandbox_runtime_id=?) LIMIT 1`)
+      AND origin_physical_epoch=? AND lifecycle_state <> 'stopped'
+      AND (sandbox_binding_ref=? OR sandbox_runtime_id=?) LIMIT 1`)
         .get(
           domain.runtimeTargetId,
           domain.originPhysicalEpoch,
@@ -1591,14 +1603,14 @@ function claimRc2SandboxParticipant(
     typeof bindingId !== 'string'
   )
     throw new Error('Participant claim has no exact live launch authority.');
-  const residentBindings = owner.sqlite
-    .prepare(`SELECT b.agent_session_runtime_binding_id AS id
+  const joiningBinding = owner.sqlite
+    .prepare(`SELECT b.agent_session_id AS agentSessionId
     FROM agent_session_runtime_bindings b JOIN harness_instance_records h
       ON h.harness_instance_id = b.harness_instance_id
-    WHERE h.sandbox_runtime_id = ? LIMIT 2`)
-    .all(incarnationId) as { id: string }[];
-  if (residentBindings.length !== 1 || residentBindings[0]?.id !== bindingId)
-    throw new Error('Participant claim has no sole verified AgentSession binding.');
+    WHERE h.sandbox_runtime_id = ? AND b.agent_session_runtime_binding_id = ?`)
+    .get(incarnationId, bindingId) as { agentSessionId: string } | undefined;
+  if (!joiningBinding || joiningBinding.agentSessionId !== command.body.agentSessionId)
+    throw new Error('Participant claim binding does not match the joining member.');
   const placement = readNanoHostOriginalPlacementForSandbox(owner, {
     workspaceId: attempt.workspaceId,
     runtimeTargetId: backend.runtimeTargetId,
@@ -2092,7 +2104,7 @@ export function dispatchNanoHostHarnessOperation(
           harness.operation_id,
           harness.operation_sequence,
           now,
-          admitted?.participantOwner
+          admitted?.participantOwner ?? nanoHostParticipantOwner
         );
       else setHarnessUnknown(owner, harness.harness_instance_id, now);
       return null;
@@ -2264,7 +2276,7 @@ export function expireNanoHostHarnessQueuedOperation(
         expected.operationId,
         expected.sequence,
         input.timestamp,
-        participantOwner
+        participantOwner ?? nanoHostParticipantOwner
       );
       return;
     }
@@ -2283,9 +2295,10 @@ function withdrawUndispatchedInspection(
   timestamp: string,
   participantOwner?: NanoHostParticipantOwner
 ): void {
-  const withdraw =
-    participantOwner?.withdrawP3Inspection ?? withdrawOrContradictP3InspectionInTransaction;
-  withdraw(owner.sqlite, {
+  if (!participantOwner) {
+    throw new Error('Harness P3 settlement requires the admitted SandboxParticipant owner.');
+  }
+  participantOwner.withdrawP3Inspection(owner.sqlite, {
     harnessInstanceId: harness.harness_instance_id,
     operationId,
     sequence,
@@ -2324,8 +2337,10 @@ export function settleNanoHostHarnessOperation(
       throw new Error('NanoHost Harness retained result fingerprint conflicts.');
     const retained = harness.result_json ? readJsonObject(harness.result_json) : null;
     const isPriorReceipt =
-      ['idle', 'settled', 'queued', 'unknown'].includes(harness.operation_state) &&
-      retained?.operationId === input.result.operationId;
+      retained != null &&
+      ['idle', 'settled', 'queued'].includes(harness.operation_state) &&
+      retained.operationId === input.result.operationId &&
+      retained.disposition !== 'unknown';
     if (isPriorReceipt && retained) {
       const receipt = HarnessResultEnvelopeReaderSchema.parse(retained);
       // A queued or withdrawn successor leaves the predecessor's receipt without operation provenance.
@@ -2420,35 +2435,10 @@ export function settleNanoHostHarnessOperation(
         timestamp: input.timestamp,
       });
     }
+    const settlementOwner = participantOwner ?? nanoHostParticipantOwner;
     if (input.result.disposition === 'unknown' && harness.operation_state !== 'unknown') {
       setHarnessUnknown(owner, harness.harness_instance_id, input.timestamp);
-      const retainedUnknown = owner.sqlite
-        .prepare(`UPDATE harness_instance_records SET result_json = ?, result_fingerprint = ?
-          WHERE harness_instance_id = ? AND operation_state = 'unknown'
-            AND operation_id = ? AND operation_sequence = ?`)
-        .run(
-          resultJson,
-          sha256Hex(resultJson),
-          harness.harness_instance_id,
-          input.result.operationId,
-          input.result.sequence
-        );
-      if (retainedUnknown.changes !== 1)
-        throw new Error('NanoHost Harness unknown receipt changed concurrently.');
-    } else {
-      if (input.result.disposition === 'succeeded' && harness.operation_state === 'dispatched') {
-        projectSuccessfulResult(
-          owner,
-          harness,
-          input.result.body,
-          input.timestamp,
-          participantOwner
-        );
-      }
-      if (!participantOwner) {
-        throw new Error('Harness P3 settlement requires the admitted SandboxParticipant owner.');
-      }
-      participantOwner.settleP3Operation(owner.sqlite, {
+      const unknownOutcome = settlementOwner.settleP3Operation(owner.sqlite, {
         harnessInstanceId: harness.harness_instance_id,
         operationId: input.result.operationId,
         sequence: input.result.sequence,
@@ -2456,6 +2446,33 @@ export function settleNanoHostHarnessOperation(
         resultFingerprint: sha256Hex(resultJson),
         timestamp: input.timestamp,
       });
+      if (unknownOutcome === 'replayed') return 'replayed';
+    } else {
+      const lateSuccess =
+        input.result.disposition === 'succeeded' &&
+        (harness.operation_state === 'dispatched' || harness.operation_state === 'unknown');
+      const commandBody = readJsonObject(harness.command_body_json ?? '{}');
+      const namedBinding = typeof commandBody.agentSessionRuntimeBindingId === 'string';
+      const projectsWithoutBinding =
+        harness.operation === 'turn.steer' || harness.operation === 'harness.drain';
+      if (lateSuccess && (namedBinding || projectsWithoutBinding)) {
+        projectSuccessfulResult(
+          owner,
+          harness,
+          input.result.body,
+          input.timestamp,
+          participantOwner ?? nanoHostParticipantOwner
+        );
+      }
+      const settledOutcome = settlementOwner.settleP3Operation(owner.sqlite, {
+        harnessInstanceId: harness.harness_instance_id,
+        operationId: input.result.operationId,
+        sequence: input.result.sequence,
+        resultJson,
+        resultFingerprint: sha256Hex(resultJson),
+        timestamp: input.timestamp,
+      });
+      if (settledOutcome === 'replayed') return 'replayed';
     }
   } catch (error) {
     throw error;
@@ -2523,9 +2540,10 @@ function projectSuccessfulResult(
     if (warm) {
       if (body.childState !== 'absent')
         throw new Error('Warm member close must prove the original child stopped.');
-      const closeParticipant =
-        participantOwner?.closeParticipant ?? closeSandboxParticipantInTransaction;
-      closeParticipant(owner.sqlite, {
+      if (!participantOwner) {
+        throw new Error('Harness P3 settlement requires the admitted SandboxParticipant owner.');
+      }
+      participantOwner.closeParticipant(owner.sqlite, {
         sandboxRuntimeId: warm.incarnationId,
         participantId: warm.id,
         phase: 'dispose',
@@ -3658,7 +3676,8 @@ export function readNanoHostReadyBindingCleanup(
       storage.state === 'idle' &&
       storage.currentSandboxBindingRef === null &&
       !sqlite
-        .prepare('SELECT 1 FROM sandbox_runtime_records WHERE sandbox_binding_ref=?')
+        .prepare(`SELECT 1 FROM sandbox_runtime_records WHERE sandbox_binding_ref=?
+          AND lifecycle_state <> 'stopped'`)
         .get(session.sandboxBindingRef)
       ? digest
       : undefined;

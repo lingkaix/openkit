@@ -66,6 +66,7 @@ import {
   ControlProductPreconditionError,
 } from './control-store-product-records.js';
 import type { CoreDb, WorkspaceDb } from './db.js';
+import { readDurableOriginalCommitByKey } from './lifecycle-commit-p03.js';
 import { ServerOwnerAdmissionError } from './migrate.js';
 import {
   type NanoHostCleanupOccurrence,
@@ -97,6 +98,23 @@ const cleanupOnlyRecovery = z.strictObject({
   imageDecision: z.enum(['not-enqueued', 'result-consumed', 'origin-ended']).optional(),
 });
 type CleanupOnlyRecovery = z.output<typeof cleanupOnlyRecovery>;
+
+/** A verified stop-complete row is the delete. A present row that fails verification is not sent. */
+export function readVerifiedStopCompleteDelete(
+  sqlite: Database.Database,
+  deleteRequestId: string
+): boolean {
+  const stored = readDurableOriginalCommitByKey(sqlite, `stop-complete:${deleteRequestId}`);
+  if (stored === null) return false;
+  if (
+    stored.originalKey !== `stop-complete:${deleteRequestId}` ||
+    stored.requestId !== deleteRequestId ||
+    stored.committedState !== 'Stopped' ||
+    !/^sha256:[0-9a-f]{64}$/.test(stored.receiptDigest)
+  )
+    throw new ControlProductPreconditionError();
+  return true;
+}
 
 /** Reads the exact unused preparation and keeps unresolved prior claims inspectable. */
 export function readNanoHostCleanupOnly(
@@ -416,7 +434,7 @@ export function readNanoHostPreparationOccurrence(
         .prepare(`SELECT 1 FROM harness_instance_records h
         JOIN sandbox_runtime_records s ON s.sandbox_runtime_id=h.sandbox_runtime_id
         LEFT JOIN agent_session_runtime_bindings b ON h.harness_instance_id=b.harness_instance_id
-        WHERE s.sandbox_binding_ref=? AND (
+        WHERE s.sandbox_binding_ref=? AND s.lifecycle_state <> 'stopped' AND (
           b.agent_session_runtime_binding_id IS NOT NULL OR h.active_turn_count>0
           OR h.operation_state IN ('queued','dispatched','unknown')
         ) LIMIT 1`)
@@ -684,7 +702,7 @@ export function readUnenqueuedNanoHostCleanup(
       .prepare(`SELECT 1 FROM agent_session_runtime_bindings b
         JOIN harness_instance_records h ON h.harness_instance_id=b.harness_instance_id
         JOIN sandbox_runtime_records s ON s.sandbox_runtime_id=h.sandbox_runtime_id
-        WHERE s.sandbox_binding_ref=? AND (
+        WHERE s.sandbox_binding_ref=? AND s.lifecycle_state <> 'stopped' AND (
           (b.agent_session_runtime_binding_id<>? AND b.lifecycle_state IN ('opening','open','active'))
           OR b.current_attempt_id IS NOT NULL OR b.current_turn_id IS NOT NULL OR h.active_turn_count>0
         ) LIMIT 1`)

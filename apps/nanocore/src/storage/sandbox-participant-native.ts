@@ -136,6 +136,13 @@ export function settleP3UnknownOperationInTransaction(
     readonly timestamp: string;
   }
 ): 'settled' | 'replayed' {
+  let provisional = false;
+  try {
+    provisional =
+      (JSON.parse(input.resultJson) as { disposition?: unknown }).disposition === 'unknown';
+  } catch {
+    provisional = false;
+  }
   return commitInSingleFileTransaction(
     sqlite,
     (db) => {
@@ -163,8 +170,9 @@ export function settleP3UnknownOperationInTransaction(
         throw new Error('P3 late settlement does not match the exact original operation.');
       }
       if (
-        harness.operationState === 'settled' &&
-        harness.resultFingerprint === input.resultFingerprint
+        harness.resultFingerprint === input.resultFingerprint &&
+        (harness.operationState === 'settled' ||
+          (provisional && harness.operationState === 'unknown'))
       ) {
         return { kind: 'idempotent', value: 'replayed' as const };
       }
@@ -187,34 +195,52 @@ export function settleP3UnknownOperationInTransaction(
       });
     },
     (db, harness) => {
-      const changed = db
-        .prepare(
-          `UPDATE harness_instance_records
+      const changed = provisional
+        ? db
+            .prepare(
+              `UPDATE harness_instance_records
+           SET result_json = ?, result_fingerprint = ?, updated_at = ?
+           WHERE harness_instance_id = ? AND operation_state IN ('unknown', 'dispatched')
+             AND operation_id = ? AND operation_sequence = ?`
+            )
+            .run(
+              input.resultJson,
+              input.resultFingerprint,
+              input.timestamp,
+              harness.harnessInstanceId,
+              input.operationId,
+              input.sequence
+            )
+        : db
+            .prepare(
+              `UPDATE harness_instance_records
            SET operation_state = 'settled', result_json = ?, result_fingerprint = ?,
                next_sequence = MAX(next_sequence, ?), updated_at = ?
            WHERE harness_instance_id = ? AND operation_state IN ('unknown', 'dispatched')
              AND operation_id = ? AND operation_sequence = ?`
-        )
-        .run(
-          input.resultJson,
-          input.resultFingerprint,
-          input.sequence + 1,
-          input.timestamp,
-          harness.harnessInstanceId,
-          input.operationId,
-          input.sequence
-        );
+            )
+            .run(
+              input.resultJson,
+              input.resultFingerprint,
+              input.sequence + 1,
+              input.timestamp,
+              harness.harnessInstanceId,
+              input.operationId,
+              input.sequence
+            );
       if (changed.changes !== 1) {
         throw new Error('P3 slot changed concurrently during late settlement.');
       }
       return 'settled' as const;
     },
     (harness) => ({
-      originalKey: `p3-settle:${harness.harnessInstanceId}:${input.operationId}`,
+      originalKey: provisional
+        ? `p3-unknown:${harness.harnessInstanceId}:${input.operationId}`
+        : `p3-settle:${harness.harnessInstanceId}:${input.operationId}`,
       ownerModule: 'Execution' as const,
       objectName: 'SandboxParticipant',
       requestId: input.operationId,
-      committedState: 'settled',
+      committedState: provisional ? 'unknown' : 'settled',
       intent: {
         harnessInstanceId: harness.harnessInstanceId,
         operationId: input.operationId,

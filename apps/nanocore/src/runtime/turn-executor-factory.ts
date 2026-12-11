@@ -4630,7 +4630,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       session.sharedHarness.sandbox.sandboxBindingRef
     );
     const member = session.environmentPackage.scope.agentSessionId;
-    if ((requireOwn && resident.length !== 1) || resident.some((id) => id !== member)) {
+    if (requireOwn && !resident.includes(member)) {
       throw new WorkerGovernanceCapacityUnavailableError(
         'NanoHost rc2 has no free AgentSession participant place.'
       );

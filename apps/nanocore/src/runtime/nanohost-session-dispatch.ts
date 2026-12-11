@@ -810,10 +810,6 @@ function findSettledFileExport(
   | undefined {
   const exact = settled.get(settledFileExportKey(physicalEpoch, requestId));
   if (exact) return { receipt: exact, sameEpoch: true };
-  const suffix = `\u0000${requestId}`;
-  for (const [key, receipt] of settled) {
-    if (key.endsWith(suffix)) return { receipt, sameEpoch: false };
-  }
   return undefined;
 }
 

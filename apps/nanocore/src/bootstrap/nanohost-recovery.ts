@@ -50,6 +50,7 @@ import {
   readNanoHostPreparationOccurrence,
   readRestartUnusedNanoHostPreparation,
   readUnenqueuedNanoHostCleanup,
+  readVerifiedStopCompleteDelete,
 } from '../storage/nanohost-recovery-native.js';
 import type { StorageResult } from '../storage/storage-owner.js';
 
@@ -428,22 +429,29 @@ export async function cleanupNanoHostPreparation(
   let result: NanoHostClaimedCleanupResult;
   try {
     assertCurrent();
-    result = await dispatch(identity, {
-      target: before.target,
-      assertCurrent,
-      cleanupOnly: true,
-      captureReadOnly: true,
-      ...(occurrence ? { stopOccurrence: occurrence } : {}),
-      admit: (command) => {
-        assertCurrent();
-        if (!occurrence) throw new ControlProductPreconditionError();
-        const matchesOriginal =
-          (command.kind === occurrence.firstOperation &&
-            command.requestId === occurrence.firstRequestId) ||
-          (command.kind !== 'bridge.close' && command.requestId === occurrence.deleteRequestId);
-        if (!matchesOriginal) throw new ControlProductPreconditionError();
-      },
-    });
+    const storedDelete =
+      occurrence !== undefined &&
+      readNative((sqlite) => readVerifiedStopCompleteDelete(sqlite, occurrence.deleteRequestId));
+    result =
+      storedDelete && occurrence
+        ? { kind: 'deleted', requestId: occurrence.deleteRequestId }
+        : await dispatch(identity, {
+            target: before.target,
+            assertCurrent,
+            cleanupOnly: true,
+            captureReadOnly: true,
+            ...(occurrence ? { stopOccurrence: occurrence } : {}),
+            admit: (command) => {
+              assertCurrent();
+              if (!occurrence) throw new ControlProductPreconditionError();
+              const matchesOriginal =
+                (command.kind === occurrence.firstOperation &&
+                  command.requestId === occurrence.firstRequestId) ||
+                (command.kind !== 'bridge.close' &&
+                  command.requestId === occurrence.deleteRequestId);
+              if (!matchesOriginal) throw new ControlProductPreconditionError();
+            },
+          });
     if (result.kind !== 'deleted' || result.requestId !== occurrence.deleteRequestId)
       throw new ControlProductPreconditionError();
   } catch (error) {
