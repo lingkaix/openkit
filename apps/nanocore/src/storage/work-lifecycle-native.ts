@@ -9,6 +9,7 @@ import {
   readDurableOriginalCommitByKey,
   recordDurableOriginalCommitInTransaction,
 } from './lifecycle-commit-p03.js';
+import { retainedTurnAgent, writeAgentScopes } from './workspace-agent-native.js';
 
 export interface ThreadBindingFact {
   readonly harnessKind: string;
@@ -181,6 +182,9 @@ export function admitTurnWithThreadBindingInTransaction(
       if (turn.status !== 'pending') {
         throw new Error(`Turn T1 requires Queued (pending) state; observed ${turn.status}.`);
       }
+      const agent = retainedTurnAgent(db, parseRecordObject(turn.recordJson));
+      if (agent && (agent.fact.state !== 'Active' || agent.fact.active_turn_id !== turn.id))
+        throw new Error('Turn T1 requires the Agent slot already owned by this Queued Turn.');
       // G1: revalidate selected harness_kind / session_ref against current thread_binding & delayed prior-run reports.
       if (binding) {
         if (binding.harnessKind !== input.harnessKind) {
@@ -251,6 +255,9 @@ export function admitTurnWithThreadBindingInTransaction(
       const turnRecord = input.recordOverride
         ? { ...input.recordOverride }
         : parseRecordObject(turn.recordJson);
+      const retained = parseRecordObject(turn.recordJson);
+      if (retained.agentScope === undefined) delete turnRecord.agentScope;
+      else turnRecord.agentScope = retained.agentScope;
       turnRecord.status = 'running';
       turnRecord.lifecycleState = 'Running';
       turnRecord.startedAt = turnRecord.startedAt ?? input.timestamp;
@@ -522,6 +529,8 @@ export function transitionTurnLifecycleInTransaction(
     (db, { turn, turnRecord }) => {
       const nextRevision = turn.revision + 1;
       const nextRecord = input.recordOverride ? { ...input.recordOverride } : { ...turnRecord };
+      if (turnRecord.agentScope === undefined) delete nextRecord.agentScope;
+      else nextRecord.agentScope = turnRecord.agentScope;
       nextRecord.status = toDb;
       nextRecord.lifecycleState = edge.to;
       if (terminal) {
@@ -551,6 +560,18 @@ export function transitionTurnLifecycleInTransaction(
         );
       if (changed.changes !== 1) {
         throw new Error('Turn row changed concurrently during transition.');
+      }
+      if (terminal) {
+        const agent = retainedTurnAgent(db, turnRecord);
+        if (agent?.fact.active_turn_id === turn.id)
+          writeAgentScopes(db, agent.scopeThreadId, agent.workspaceId, {
+            ...agent.scopes,
+            [agent.scopeKey]: {
+              ...agent.fact,
+              active_turn_id: null,
+              revision: agent.fact.revision + 1,
+            },
+          });
       }
       // G1: preserve threadBinding.currentRun on terminal transitions so delayed prior-run reports match.
       return { turnRevision: nextRevision, status: toDb };

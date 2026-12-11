@@ -875,6 +875,8 @@ interface CreateTurnOptions {
   externallyInfluenced?: boolean;
   /** Actual initiating command facts committed with this admitted Turn, never a later receipt backfill. */
   commandReceipt?: IdempotentCommandReceipt;
+  /** Explicit scope selected by the admitting command, never by session health or Thread source. */
+  agentAdmission?: ControlProductMutation['agentAdmission'];
   /** Exact entry-owned response metadata, including a selected Worker's original conversation receipt. */
   commandReceiptResponse?: CommandRequestRecord['response'];
   /** Native internal-role admission facts retained on the existing Turn. */
@@ -6266,6 +6268,7 @@ export class FsStore {
           {
             kind: 'turn',
             expectedRevision: 0,
+            ...(options.agentAdmission ? { agentAdmission: options.agentAdmission } : {}),
             record: writeRetainedV1({
               ...turn,
               items: [],

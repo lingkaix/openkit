@@ -125,6 +125,15 @@ export const ControlProductMutationSchema = z
     kind: ControlProductKindSchema,
     expectedRevision: z.number().int().nonnegative(),
     record: z.record(z.string(), z.unknown()),
+    agentAdmission: z
+      .object({
+        threadId: z.string().min(1),
+        scopeKind: z.enum(['chat', 'task', 'goal']),
+        scopeRef: z.string().min(1),
+        originalKey: z.string().min(1).optional(),
+      })
+      .strict()
+      .optional(),
     requestedTurnState: z
       .enum(['Queued', 'Running', 'Waiting', 'Cancelling', 'Completed', 'Failed', 'Cancelled'])
       .optional(),

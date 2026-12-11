@@ -1048,6 +1048,7 @@ function applyNativeGoalMutation(
         {
           kind: 'turn',
           expectedRevision: 0,
+          agentAdmission: { threadId: goal.threadId, scopeKind: 'goal', scopeRef: goal.goalId },
           record: writeRetainedV1({
             id: nativeInput.proposalTurnId,
             owner,
@@ -1109,7 +1110,12 @@ function applyNativeGoalMutation(
       ],
       [],
       undefined,
-      { threadId: thread.id, scopeKind: 'goal', scopeRef: goalId }
+      {
+        threadId: thread.id,
+        scopeKind: 'goal',
+        scopeRef: goalId,
+        originalKey: nativeInput.receipt?.key,
+      }
     );
     const at = now();
     goal = {

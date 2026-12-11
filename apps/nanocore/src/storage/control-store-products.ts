@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { constants } from 'node:fs';
 import { type FileHandle, link, open, realpath, unlink } from 'node:fs/promises';
-import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
+import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { isMainThread } from 'node:worker_threads';
 import {
@@ -88,6 +88,11 @@ import { assertServerTurnEventLineage } from './server-turn-event-lineage.js';
 import { serverWorkUnavailable } from './server-work-command.js';
 import { threadSegmentUsage } from './thread-segmentation.js';
 import type { WorkLifecycleOwner, WorkTurnLifecycleEdgeId } from './work-lifecycle-native.js';
+import {
+  claimWorkspaceAgentTurn,
+  initialWorkspaceAgentScope,
+  type WorkspaceAgentAdmission,
+} from './workspace-agent-native.js';
 import {
   assertImmutableItemAttribution,
   assertTurnEventPayloadLineage,
@@ -324,11 +329,7 @@ function checkReplacement(
 }
 
 /** Supplied only by the admitting Workspace owner, never by a generic product packet. */
-interface InitialWorkspaceAgentScope {
-  readonly threadId: string;
-  readonly scopeKind: 'chat' | 'task' | 'goal';
-  readonly scopeRef: string;
-}
+type InitialWorkspaceAgentScope = WorkspaceAgentAdmission;
 
 /** Applies metadata in foreign-key order inside the worker's existing savepoint, without committing or publishing. */
 export function applyControlProducts(
@@ -666,8 +667,15 @@ function applyProducts(
         previous?.record,
         input.record
       ) as Record<string, unknown>;
-      if (kind === 'turn' && previous?.record.requiredFeatures !== undefined)
-        replacement.requiredFeatures = previous.record.requiredFeatures;
+      if (input.agentAdmission && (kind !== 'turn' || previous || owner.kind !== 'workspace'))
+        throw new ControlProductPreconditionError();
+      if (kind === 'turn') {
+        if (previous?.record.requiredFeatures !== undefined)
+          replacement.requiredFeatures = previous.record.requiredFeatures;
+        // Only the admitting History transaction may bind the Turn to an Agent.
+        if (stored?.agentScope === undefined) delete replacement.agentScope;
+        else replacement.agentScope = stored.agentScope;
+      }
       if (kind === 'thread') {
         // Only the History binding owner writes Thread.threadBinding.
         if (stored?.threadBinding === undefined) delete replacement.threadBinding;
@@ -694,24 +702,13 @@ function applyProducts(
         columns.status = record.status as string;
         if (initialAgentScope?.threadId === id) {
           if (previous || owner.kind !== 'workspace') throw new ControlProductPreconditionError();
-          // Use the admitted Workspace file, not a caller's generation hint.
-          const file = basename(sqlite.name).match(/^ws_(.+)\.gen_([1-9]\d*)\.sqlite$/);
-          const dbGeneration = Number(file?.[2]);
-          if (file?.[1] !== owner.workspaceId || !Number.isSafeInteger(dbGeneration))
-            throw new ControlProductPreconditionError();
-          const { scopeKind, scopeRef } = initialAgentScope;
-          const scopeKey = JSON.stringify([owner.workspaceId, dbGeneration, scopeKind, scopeRef]);
-          columns.agent_scopes_json = JSON.stringify({
-            [scopeKey]: {
-              workspaceId: owner.workspaceId,
-              dbGeneration,
-              scope_kind: scopeKind,
-              scope_ref: scopeRef,
-              state: 'Active',
-              revision: 1,
-              active_turn_id: null,
-            },
-          });
+          const { key, fact } = initialWorkspaceAgentScope(
+            sqlite,
+            owner.workspaceId,
+            initialAgentScope,
+            'Active'
+          );
+          columns.agent_scopes_json = JSON.stringify({ [key]: fact });
         }
       }
       if (kind === 'agent-session') {
@@ -763,6 +760,16 @@ function applyProducts(
           columns.status = status;
           if (input.requestedTurnState !== undefined) throw new ControlProductPreconditionError();
           delete replacement.lifecycleState;
+          if (input.agentAdmission) {
+            if (owner.kind !== 'workspace' || (status !== 'pending' && status !== 'running'))
+              throw new ControlProductPreconditionError();
+            replacement.agentScope = claimWorkspaceAgentTurn(
+              sqlite,
+              owner.workspaceId,
+              input.agentAdmission,
+              id
+            );
+          }
         } else if (input.requestedTurnState !== undefined || status !== previous.record.status) {
           if (!workOwner || (!input.requestedTurnState && id !== terminalTurnId))
             throw new ControlProductPreconditionError();

@@ -383,7 +383,8 @@
         "apps/nanocore/src/thread-timeline-digest.ts",
         "apps/nanocore/src/thread-timeline.ts",
         "apps/nanocore/src/turn-operation-implementations.ts",
-        "apps/nanocore/src/storage/work-lifecycle-native.ts"
+        "apps/nanocore/src/storage/work-lifecycle-native.ts",
+        "apps/nanocore/src/storage/workspace-agent-native.ts"
       ],
       "ports": [
         {

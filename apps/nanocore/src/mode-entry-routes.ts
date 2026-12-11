@@ -3731,6 +3731,7 @@ export function createConversationService({
         inputFileOptions = fileOptions,
         agentId = QUICK_CHAT_AGENT_ID
       ) => {
+        const mainThread = store.getThreadSegmentHistory(workspaceId, threadId)[0]!;
         const turn = await store.createTurn(
           workspaceId,
           threadId,
@@ -3742,6 +3743,12 @@ export function createConversationService({
             turnId: turnId ?? providerTurnId,
             agentId,
             executorKind: null,
+            agentAdmission: {
+              threadId: mainThread.id,
+              scopeKind: 'chat',
+              scopeRef: mainThread.id,
+              originalKey: commandReceipt.key,
+            },
             ...(chatInput.reasoningEffort !== undefined
               ? { reasoningEffort: chatInput.reasoningEffort }
               : {}),

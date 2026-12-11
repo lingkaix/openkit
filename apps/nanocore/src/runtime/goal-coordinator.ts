@@ -91,7 +91,12 @@ export async function considerGoal(
     'Consider current Goal records',
     { kind: 'user', id: actor.userId },
     undefined,
-    { turnId: allocateEntityId('tu'), executorKind: 'coordinator', agentId: 'goal-coordinator' }
+    {
+      turnId: allocateEntityId('tu'),
+      executorKind: 'coordinator',
+      agentId: 'goal-coordinator',
+      agentAdmission: { threadId: goal.threadId, scopeKind: 'goal', scopeRef: goal.goalId },
+    }
   );
   await recordGoalConsideredRevision(db, goal, turn.id);
   return turn;

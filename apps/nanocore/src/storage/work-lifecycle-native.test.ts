@@ -18,13 +18,14 @@ import {
   updateThreadBindingConditionallyInTransaction,
   type WorkTurnLifecycleEdgeId,
 } from './work-lifecycle-native.js';
+import { claimWorkspaceAgentTurn } from './workspace-agent-native.js';
 
 const now = '2026-11-21T00:00:00.000Z';
 const threadId = 'thread';
 
 function workspace(threadRecord = {}) {
   const root = mkdtempSync(join(tmpdir(), 'openkit-work-lifecycle-'));
-  const path = join(root, 'workspace.sqlite');
+  const path = join(root, 'ws_workspace.gen_1.sqlite');
   const open = () => {
     const sqlite = new Database(path);
     sqlite.pragma('foreign_keys = ON');
@@ -80,6 +81,56 @@ const admission = (turnId: string, expectedThreadRevision: number) => ({
   sessionRef: null,
   liveAuthority: true,
   timestamp: now,
+});
+
+it('T1 verifies the existing scoped Agent claim and only the owning terminal Turn releases it', () => {
+  const w = workspace();
+  const scope = {
+    threadId,
+    scopeKind: 'chat',
+    scopeRef: threadId,
+    originalKey: 'chat-request',
+  } as const;
+  const key = JSON.stringify(['workspace', 1, 'chat', threadId]);
+  const agent = () =>
+    JSON.parse(
+      w.db
+        .prepare('SELECT agent_scopes_json FROM control_threads WHERE id=?')
+        .pluck()
+        .get(threadId) as string
+    )[key];
+  w.db.transaction(() => {
+    const binding = claimWorkspaceAgentTurn(w.db, 'workspace', scope, 'first');
+    w.db
+      .prepare(`INSERT INTO control_turns (id, thread_id, status, schema_version, revision, record_json)
+      VALUES ('first', ?, 'pending', 1, 1, ?)`)
+      .run(threadId, JSON.stringify({ status: 'pending', agentScope: binding }));
+  })();
+  w.reopen();
+  expect(agent()).toMatchObject({ state: 'Active', revision: 1, active_turn_id: 'first' });
+  expect(() =>
+    w.db.transaction(() => claimWorkspaceAgentTurn(w.db, 'workspace', scope, 'second'))()
+  ).toThrow('free Turn slot');
+  w.db.exec(`INSERT INTO control_threads (id, workspace_id, status, schema_version, revision, record_json)
+    VALUES ('segment', 'workspace', 'active', 1, 1, '{}');
+    INSERT INTO control_turns (id, thread_id, status, schema_version, revision, record_json)
+    SELECT 'other', 'segment', status, schema_version, revision, record_json FROM control_turns WHERE id='first'`);
+  expect(() =>
+    admitTurnWithThreadBindingInTransaction(w.db, { ...admission('other', 1), threadId: 'segment' })
+  ).toThrow('already owned');
+  expect(w.turn('other')).toEqual({ status: 'pending', revision: 1 });
+  admitTurnWithThreadBindingInTransaction(w.db, admission('first', 1));
+  expect(agent()).toMatchObject({ revision: 1, active_turn_id: 'first' });
+  transitionTurnLifecycleInTransaction(w.db, {
+    threadId,
+    turnId: 'first',
+    edgeId: 'T9',
+    expectedTurnRevision: 2,
+    liveAuthority: true,
+    timestamp: now,
+  });
+  w.reopen();
+  expect(agent()).toMatchObject({ revision: 2, active_turn_id: null });
 });
 
 it('G1/SC-50+SC-67: after reopen T1 refuses a selection made before the prior run supplied its session', () => {

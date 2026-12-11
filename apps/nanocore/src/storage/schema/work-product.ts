@@ -163,3 +163,10 @@ export const controlProductEntries = sqliteTable(
     ),
   ]
 );
+
+/** Workspace-only owner columns. Server Thread storage does not have this projection. */
+export const workspaceThreadAgentScopes = sqliteTable('control_threads', {
+  id: text('id').primaryKey().notNull(),
+  workspaceId: text('workspace_id').notNull(),
+  scopesJson: text('agent_scopes_json').notNull(),
+});
