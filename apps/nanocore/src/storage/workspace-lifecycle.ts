@@ -18,7 +18,7 @@ import {
   isCurrentDeploymentAdministrator,
   requireCurrentDeploymentAdmin,
 } from '../auth/operation-authorizer.js';
-import type { FsStore } from '../lib/store.js';
+import { commandRequestExpiresAt, type FsStore } from '../lib/store.js';
 import { OperationError, WORKSPACE_ACCESS_DENIED } from '../operation-error.js';
 import {
   createWorkspaceDeletionClosure,
@@ -47,6 +47,7 @@ import {
 import { readDataRootLayoutMarker, workspaceDbPath } from './fs-layout.js';
 import { serverStoragePath } from './lifecycle-commit-p03.js';
 import { stoppedChatAgentScopes } from './workspace-agent-native.js';
+
 export type { Actor };
 export {
   getControlStoreWorkerClient,
@@ -55,6 +56,7 @@ export {
   readWorkspaceLifecycle,
   workspaceDbPath,
 };
+
 import {
   captureArchivedWorkspaceForDeletion,
   readBlockers,
@@ -65,9 +67,9 @@ import { nativeProductScope, WorkspaceSystemRecordSchema } from './workspace-fil
 import { type MoveW1Receipt, verifyMoveW1Receipt } from './workspace-move-receipt.js';
 import { listRecoveryExecutions } from './workspace-recovery-journal.js';
 import {
-  reapRestoreInventory,
   type RestoreInventory,
   RestoreInventorySchema,
+  reapRestoreInventory,
   restoreInventoryCommand,
   restoreInventoryKey,
 } from './workspace-restore-inventory.js';
@@ -391,7 +393,7 @@ export async function commitWorkspaceLifecycle(
                 mode: 'run' as const,
                 sql: `INSERT INTO idempotency_requests
             (request_key, command_name, request_id, scope_json, input_hash, response_kind, response_id, response_json, created_at, expires_at)
-            VALUES (?, ?, ?, ?, ?, 'storage-receipt', ?, ?, ?, NULL)`,
+            VALUES (?, ?, ?, ?, ?, 'storage-receipt', ?, ?, ?, ?)`,
                 parameters: [
                   JSON.stringify([options.receipt.command, workspaceId, options.receipt.requestId]),
                   options.receipt.command,
@@ -401,6 +403,7 @@ export async function commitWorkspaceLifecycle(
                   workspaceId,
                   options.receipt.result,
                   now,
+                  edgeId === 'W6' ? commandRequestExpiresAt(now) : null,
                 ],
                 expectChanges: 1,
               },
