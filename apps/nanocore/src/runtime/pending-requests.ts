@@ -789,6 +789,65 @@ export function preflightPendingRequest(
   return null;
 }
 
+/** Reads the retained Gate row version used by one History decision. */
+function retainedGateRevision(sqlite: Database.Database, requestId: string): number {
+  const row = sqlite
+    .prepare('SELECT schema_version AS schemaVersion FROM pending_requests WHERE request_id = ?')
+    .get(requestId) as { schemaVersion: unknown } | undefined;
+  if (!row) return 1;
+  return readRetainedV1(row, () =>
+    typeof row.schemaVersion === 'number' && Number.isSafeInteger(row.schemaVersion)
+      ? row.schemaVersion
+      : 1
+  );
+}
+
+/**
+ * History decision for G_2. The frozen result is Denied. Effect disposition and its reason stay separate fields.
+ */
+function commitDeniedGate(
+  sqlite: Database.Database,
+  requestId: string,
+  actor: PendingRequestActor,
+  now: string,
+  decisionContext: Actor | undefined,
+  disposition: 'denied-not-executed' | null,
+  reason: string | null
+): PendingRequestRecord | null {
+  const current = readPendingRequest(sqlite, requestId);
+  if (!current || current.state !== 'pending' || current.claim !== 'unclaimed') return null;
+  const revision = retainedGateRevision(sqlite, requestId);
+  verifyLifecycleGate({
+    ownerModule: 'History',
+    object: 'Gate',
+    edgeId: 'G_2',
+    originalKey: requestId,
+    currentState: 'Pending',
+    nextState: 'Denied',
+    versionEvidence: { kind: 'revision', expected: revision, actual: revision },
+    liveAuthority: true,
+  });
+  const result = sqlite
+    .prepare(
+      `UPDATE pending_requests
+       SET state = 'resolved', resolution = 'denied', deciding_actor_kind = ?, deciding_actor_id = ?,
+           decided_at = ?, deciding_actor_context_json = ?, claim = 'unclaimed', disposition = ?,
+           disposition_reason = ?, updated_at = ?
+       WHERE request_id = ? AND state = 'pending' AND claim = 'unclaimed'`
+    )
+    .run(
+      actor.kind,
+      actor.id,
+      now,
+      decisionContext ? JSON.stringify(decisionContext) : null,
+      disposition,
+      reason,
+      now,
+      requestId
+    );
+  return result.changes === 1 ? readPendingRequest(sqlite, requestId) : null;
+}
+
 /**
  * Records a denial and, when the approval governs a call, denied-not-executed.
  *
@@ -809,38 +868,18 @@ export function denyPendingRequest(
   const deny = sqlite.transaction(() => {
     const current = readPendingRequest(sqlite, requestId);
     if (!current || current.state !== 'pending' || current.claim !== 'unclaimed') return null;
-    // r18 (History / Gate): gate G_2 (Pending -> Denied) inside deciding transaction.
-    verifyLifecycleGate({
-      ownerModule: 'History',
-      object: 'Gate',
-      edgeId: 'G_2',
-      originalKey: requestId,
-      currentState: 'Pending',
-      nextState: 'Denied',
-      versionEvidence: { kind: 'revision', expected: 1, actual: 1 },
-      liveAuthority: true,
-    });
     const governsCall =
       (current.kind === 'approval' && current.serverId !== null) ||
       isCommandIntentApproval(current);
-    const result = sqlite
-      .prepare(
-        `UPDATE pending_requests
-         SET state = 'resolved', resolution = 'denied', deciding_actor_kind = ?, deciding_actor_id = ?,
-             decided_at = ?, deciding_actor_context_json = ?, claim = 'unclaimed', disposition = ?, disposition_reason = ?, updated_at = ?
-         WHERE request_id = ? AND state = 'pending' AND claim = 'unclaimed'`
-      )
-      .run(
-        actor.kind,
-        actor.id,
-        now,
-        decisionContext ? JSON.stringify(decisionContext) : null,
-        governsCall ? 'denied-not-executed' : null,
-        governsCall ? 'denied' : null,
-        now,
-        requestId
-      );
-    return result.changes === 1 ? readPendingRequest(sqlite, requestId) : null;
+    return commitDeniedGate(
+      sqlite,
+      requestId,
+      actor,
+      now,
+      decisionContext,
+      governsCall ? 'denied-not-executed' : null,
+      governsCall ? 'denied' : null
+    );
   });
   return deny();
 }
@@ -989,35 +1028,17 @@ export function claimOrRefuseGrant(
       return { applied: 'ended' as const, record: ended };
     }
     if (evaluation.outcome === 'refuse') {
-      verifyLifecycleGate({
-        ownerModule: 'History',
-        object: 'Gate',
-        edgeId: 'G_2',
-        originalKey: requestId,
-        currentState: 'Pending',
-        nextState: 'Denied',
-        versionEvidence: { kind: 'revision', expected: 1, actual: 1 },
-        liveAuthority: true,
-      });
-      const result = sqlite
-        .prepare(
-          `UPDATE pending_requests
-           SET state = 'resolved', resolution = 'granted', deciding_actor_kind = ?, deciding_actor_id = ?,
-               decided_at = ?, deciding_actor_context_json = ?, claim = 'unclaimed', disposition = 'denied-not-executed',
-               disposition_reason = ?, updated_at = ?
-           WHERE request_id = ? AND state = 'pending' AND claim = 'unclaimed'`
-        )
-        .run(
-          actor.kind,
-          actor.id,
-          now,
-          decisionContext ? JSON.stringify(decisionContext) : null,
-          evaluation.reason,
-          now,
-          requestId
-        );
-      const record = readPendingRequest(sqlite, requestId) ?? current;
-      return { applied: result.changes === 1 ? ('refused' as const) : ('lost' as const), record };
+      const denied = commitDeniedGate(
+        sqlite,
+        requestId,
+        actor,
+        now,
+        decisionContext,
+        'denied-not-executed',
+        evaluation.reason
+      );
+      const record = denied ?? readPendingRequest(sqlite, requestId) ?? current;
+      return { applied: denied ? ('refused' as const) : ('lost' as const), record };
     }
     verifyLifecycleGate({
       ownerModule: 'History',
@@ -2413,6 +2434,7 @@ function endPendingRequest(
   }
 ): PendingRequestRecord | null {
   if (!readPendingRequest(sqlite, requestId)) return null;
+  const revision = retainedGateRevision(sqlite, requestId);
   verifyLifecycleGate({
     ownerModule: 'History',
     object: 'Gate',
@@ -2420,7 +2442,7 @@ function endPendingRequest(
     originalKey: requestId,
     currentState: 'Pending',
     nextState: 'Denied',
-    versionEvidence: { kind: 'revision', expected: 1, actual: 1 },
+    versionEvidence: { kind: 'revision', expected: revision, actual: revision },
     liveAuthority: true,
   });
   const result = sqlite
