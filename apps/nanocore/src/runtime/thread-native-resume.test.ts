@@ -19,7 +19,7 @@ import { ensureLocalUser, FIXTURE_LOCAL_USER_ID } from '../test-support/local-us
 import { transitionTestNativeRuntimeTargetFields } from '../test-support/native-environment.js';
 import { createTestQueueEntry } from '../test-support/scheduler-admissions.js';
 import { createTestStore, disposeTestStore } from '../test-support/store.js';
-import { recordWorkspaceOwnerMembership } from '../workspace-membership.js';
+import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import { recordAgentEnvironmentPackageSnapshot } from './aep-snapshot-ledger.js';
 import { resolveAgentEnvironmentPackage } from './agent-environment.js';
 import type {

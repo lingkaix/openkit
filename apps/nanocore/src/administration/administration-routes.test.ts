@@ -27,7 +27,7 @@ import { operationRequest } from '../test-support/operation-request.js';
 import { observeRetainedItemBodies } from '../test-support/retained-body-observation.js';
 import { createTestServerWorkDemoStore } from '../test-support/server-work-store.js';
 import { shutdownTestStoreWorker } from '../test-support/store.js';
-import { recordWorkspaceOwnerMembership } from '../workspace-membership.js';
+import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import {
   ADMINISTRATION_TOOL_NAMES,
   type AdministrationEnvironmentTools,

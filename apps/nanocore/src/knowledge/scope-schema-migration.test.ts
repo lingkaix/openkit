@@ -10,7 +10,7 @@ import { serializeKnowledgePageFixture } from '../test-support/knowledge-page.js
 import { ensureLocalUser } from '../test-support/local-user.js';
 import { closeTestCoreDb, createTestCoreDb, createTestStore } from '../test-support/store.js';
 import { readTestWorkspaceNotebookSelection } from '../test-support/workspace-notebook.js';
-import { recordWorkspaceOwnerMembership } from '../workspace-membership.js';
+import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import { updateOkfFrontmatter } from './okf.js';
 import { previewNotebookSchema } from './scope-schema-migration.js';
 import { readSourcePointers } from './source-pointers.js';

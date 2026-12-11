@@ -47,7 +47,7 @@ import { createVaultGrant } from '../vault/vault-grants.js';
 import { createVaultReference } from '../vault/vault-references.js';
 import { createVaultUseAuditedBackend } from '../vault/vault-use-audited-backend.js';
 import { getVaultInjectionPlan } from '../vault-injection-plans.js';
-import { recordWorkspaceOwnerMembership } from '../workspace-membership.js';
+import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import { closeWorkspaceProductReadHandles, readProduct } from './control-store-product-records.js';
 import {
   getControlStoreWorkerClient,

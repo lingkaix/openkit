@@ -53,7 +53,7 @@ import {
   captureWorkspaceSourceFixture,
   readWorkspaceSourceFixture,
 } from '../test-support/workspace-source.js';
-import { recordWorkspaceOwnerMembership } from '../workspace-membership.js';
+import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import { commandRequestKey, FsStore } from './store.js';
 
 const LOCAL_ACTOR = { kind: 'user', id: 'usr_00000000-0000-7000-8000-000000000001' } as const;

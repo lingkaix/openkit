@@ -17,7 +17,7 @@ import {
 import { readWorkerRawOutput } from '../runtime/worker-raw-output.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
 import { closeTestCoreDb, createTestCoreDb } from '../test-support/store.js';
-import { recordWorkspaceOwnerMembership } from '../workspace-membership.js';
+import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import { ControlCapabilityCommandInputSchema } from './control-store-capability.js';
 import { getControlStoreWorkerClient } from './control-store-worker-client.js';
 import { openWorkspaceDb, type WorkspaceDb } from './db.js';

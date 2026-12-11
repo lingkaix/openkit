@@ -34,7 +34,7 @@ import {
   shutdownTestStoreWorker,
 } from '../test-support/store.js';
 import { readSandboxParticipantObservation } from '../test-support/u2-participant-observations.js';
-import { recordWorkspaceOwnerMembership } from '../workspace-membership.js';
+import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import { createNanoHostEffectRequest } from './nanohost-effect-identity.js';
 import { getNanoHostRuntimeTarget } from './nanohost-runtime-target-records.js';
 import {

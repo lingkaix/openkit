@@ -15,7 +15,7 @@ import { createApp } from './test-support/app.js';
 import { createDemoStore } from './test-support/demo-store.js';
 import { testEntityId } from './test-support/entity-ids.js';
 import { ensureLocalUser } from './test-support/local-user.js';
-import { recordWorkspaceOwnerMembership } from './workspace-membership.js';
+import { recordWorkspaceOwnerMembership } from './test-support/workspace-membership.js';
 
 /** Real authority and durable requests; every differing audience/admission fact is explicit. */
 async function fixture(

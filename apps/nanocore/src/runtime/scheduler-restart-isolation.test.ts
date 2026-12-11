@@ -12,7 +12,7 @@ import { ensureLocalUser, FIXTURE_LOCAL_USER_ID } from '../test-support/local-us
 import { submitTestNanoHostWorkerLease } from '../test-support/nanohost-worker-lease.js';
 import { schedulerFixtureInput } from '../test-support/scheduler-admissions.js';
 import { createTestCoreDb, disposeTestStore } from '../test-support/store.js';
-import { recordWorkspaceOwnerMembership } from '../workspace-membership.js';
+import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import * as attempts from './execution-attempt-records.js';
 import { closeSchedulerExecutionAttemptWithoutEffects } from './execution-attempts.js';
 

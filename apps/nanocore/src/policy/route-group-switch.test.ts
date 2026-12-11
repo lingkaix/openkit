@@ -42,7 +42,7 @@ import {
   createTestWorkspaceDb,
   disposeTestStore,
 } from '../test-support/store.js';
-import { recordWorkspaceOwnerMembership } from '../workspace-membership.js';
+import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import { readAdmittedPolicyDocument } from './configuration.js';
 import { listServerPermissionDecisions } from './permission-decisions.js';
 import { preparePolicyDocument, validatePolicyDocument } from './statements.js';

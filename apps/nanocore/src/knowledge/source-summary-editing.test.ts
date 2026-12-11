@@ -32,7 +32,7 @@ import { writeManagedThreadPolicyFixture } from '../test-support/resource-policy
 import { openTestServerWork } from '../test-support/server-work-store.js';
 import { retainTestServerWorkReader, shutdownTestStoreWorker } from '../test-support/store.js';
 import { readTestWorkspaceNotebookSelection } from '../test-support/workspace-notebook.js';
-import { recordWorkspaceOwnerMembership } from '../workspace-membership.js';
+import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import { prepareKnowledgeMaintenance } from './knowledge-agent-maintenance.js';
 import { KnowledgeNotebook } from './notebook.js';
 import { type NotebookUpdate, publishWorkspaceNotebook } from './notebook-publication.js';

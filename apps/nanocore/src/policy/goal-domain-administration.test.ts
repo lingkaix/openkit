@@ -56,7 +56,7 @@ import { recordTestExecutionAttempt } from '../test-support/execution-attempt.js
 import { ensureLocalUser } from '../test-support/local-user.js';
 import { withHumanMcpApproval } from '../test-support/mcp-tool-policy.js';
 import { createTestQueueEntry } from '../test-support/scheduler-admissions.js';
-import { recordWorkspaceOwnerMembership } from '../workspace-membership.js';
+import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import { createGoalDomainPolicyService } from './goal-domains.js';
 import { createGoalTaskPolicyService } from './goal-task-policy.js';
 import { PolicyInterception } from './interception.js';

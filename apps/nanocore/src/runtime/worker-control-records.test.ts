@@ -38,7 +38,7 @@ import { resolveAgentEnvironmentPackage } from '../test-support/prepared-agent-e
 import { schedulerFixtureInput } from '../test-support/scheduler-admissions.js';
 import { TEST_CREATE_RECEIPT_STORE_ID } from '../test-support/stock-nanohost-peer.js';
 import { admittedRootNanoHostFixture } from '../test-support/tail-port-a.js';
-import { recordWorkspaceOwnerMembership } from '../workspace-membership.js';
+import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import { recordAgentEnvironmentPackageSnapshot } from './aep-snapshot-ledger.js';
 import { markSchedulerExecutionAttemptClosing } from './execution-attempt-records.js';
 import {

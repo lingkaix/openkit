@@ -2,7 +2,7 @@ import { chmodSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { PENDING_PROJECTION_ROLES, pendingRequestItemId } from '../runtime/pending-requests.js';
-import { recordWorkspaceOwnerMembership } from '../storage/workspace-owner-records.js';
+import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import type { BootWalkFault } from '../test-support/b5-boot-recovery.js';
 import {
   ACTIVE_TURN_SQL,

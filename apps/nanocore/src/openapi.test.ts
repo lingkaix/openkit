@@ -43,7 +43,7 @@ import { createApp } from './test-support/app.js';
 import { testEntityId } from './test-support/entity-ids.js';
 import { ensureLocalUser } from './test-support/local-user.js';
 import { closeTestCoreDb, createTestCoreDb, createTestStore } from './test-support/store.js';
-import { recordWorkspaceOwnerMembership } from './workspace-membership.js';
+import { recordWorkspaceOwnerMembership } from './test-support/workspace-membership.js';
 import { listActiveWorkspaceIds } from './workspace-sharing.js';
 
 const OPENAPI_ROUTE_METHOD_SET = new Set<string>(

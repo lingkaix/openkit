@@ -26,7 +26,7 @@ import {
   FIXTURE_LOCAL_USER_ID as LOCAL_USER_ID,
 } from '../test-support/local-user.js';
 import { disposeTestStore } from '../test-support/store.js';
-import { recordWorkspaceOwnerMembership } from '../workspace-membership.js';
+import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import { prepareWorkspaceKnowledgeSelection } from './control-store-knowledge.js';
 import { closeWorkspaceProductReadHandles } from './control-store-product-records.js';
 import { openCoreDb, openWorkspaceDb } from './db.js';

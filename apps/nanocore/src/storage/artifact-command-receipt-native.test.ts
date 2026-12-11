@@ -15,7 +15,7 @@ import { OperationError } from '../operation-error.js';
 import { commandInputHash } from '../runtime/idempotent-command.js';
 import { createApp, createAppWithLocalIdentity } from '../test-support/app.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
-import { recordWorkspaceOwnerMembership } from '../workspace-membership.js';
+import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import { FileStorageAdmission } from './artifacts/file-admission.js';
 import { artifactFilePayloadPath } from './artifacts/file-records.js';
 import { shutdownControlStoreWorkerClient } from './control-store-worker-client.js';

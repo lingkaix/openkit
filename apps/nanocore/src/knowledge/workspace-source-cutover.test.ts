@@ -19,7 +19,7 @@ import { applyMigrations, applyScopedMigrations } from '../storage/migrate.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
 import { workspaceMembershipDecisionFixture } from '../test-support/resource-policy.js';
 import { readTestWorkspaceNotebookSelection } from '../test-support/workspace-notebook.js';
-import { recordWorkspaceOwnerMembership } from '../workspace-membership.js';
+import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import { acceptWorkspaceInvitation, createWorkspaceInvitation } from '../workspace-sharing.js';
 import { deriveManagedSourceAccess } from './managed-source-access.js';
 import { parseOkfDocument, validateOpenKitKnowledgeProfile } from './okf.js';

@@ -14,7 +14,7 @@ import { ensureLocalUser, FIXTURE_LOCAL_USER_ID } from '../test-support/local-us
 import { operationRequest } from '../test-support/operation-request.js';
 import { createPendingRequestFixture } from '../test-support/pending-request.js';
 import { closeTestCoreDb, createTestCoreDb, createTestStore } from '../test-support/store.js';
-import { recordWorkspaceOwnerMembership } from '../workspace-membership.js';
+import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import * as tokenStore from './access-token-store.js';
 import { createBetterAuth } from './better-auth.js';
 

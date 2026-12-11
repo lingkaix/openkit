@@ -14,7 +14,7 @@ import { recoverPendingRequestsAtBoot } from '../runtime/pending-request-flow.js
 import { createTestGatewayConfig } from '../test-support/agent-environment.js';
 import { createApp } from '../test-support/app.js';
 import { ensureLocalUser, FIXTURE_LOCAL_USER_ID } from '../test-support/local-user.js';
-import { recordWorkspaceOwnerMembership } from '../workspace-membership.js';
+import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import {
   getControlStoreWorkerClient,
   shutdownControlStoreWorkerClient,

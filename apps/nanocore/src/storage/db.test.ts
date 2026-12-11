@@ -22,7 +22,7 @@ import { acquireDataRootLock, DataRootLockError } from '../bootstrap/lock.js';
 import { startCapabilityCall } from '../capability/usage-ledger.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
 import { openTestNativeWorkspace } from '../test-support/store.js';
-import { recordWorkspaceOwnerMembership } from '../workspace-membership.js';
+import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import { FileStorageAdmission } from './artifacts/file-admission.js';
 import { CONTROL_STORE_BUDGET } from './control-store.js';
 import {

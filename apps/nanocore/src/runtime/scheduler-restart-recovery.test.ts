@@ -11,7 +11,7 @@ import {
   FIXTURE_LOCAL_USER_ID as LOCAL_USER_ID,
 } from '../test-support/local-user.js';
 import { shutdownTestStoreWorker } from '../test-support/store.js';
-import { recordWorkspaceOwnerMembership } from '../workspace-membership.js';
+import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 
 const fixtureDatabases: ReturnType<typeof openCoreDb>[] = [];
 vi.mock('better-sqlite3', async (load) => {

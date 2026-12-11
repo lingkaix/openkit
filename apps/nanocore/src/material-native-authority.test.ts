@@ -73,7 +73,7 @@ import { transitionTestNativeRuntimeTargetFields } from './test-support/native-e
 import { resolveAgentEnvironmentPackage } from './test-support/prepared-agent-environment.js';
 import { schedulerFixtureInput } from './test-support/scheduler-admissions.js';
 import { selectQueuedThreadMaterialRevision } from './workspace-materials.js';
-import { recordWorkspaceOwnerMembership } from './workspace-membership.js';
+import { recordWorkspaceOwnerMembership } from './test-support/workspace-membership.js';
 
 const schemaHandoffCut = vi.hoisted(() => ({
   gate: new Int32Array(new SharedArrayBuffer(Int32Array.BYTES_PER_ELEMENT)),

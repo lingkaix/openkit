@@ -11,7 +11,7 @@ import { openCoreDb } from './storage/db.js';
 import { workspaceDbPath } from './storage/fs-layout.js';
 import { applyMigrations } from './storage/migrate.js';
 import { createTestStore, disposeTestStore } from './test-support/store.js';
-import { recordWorkspaceOwnerMembership } from './workspace-membership.js';
+import { recordWorkspaceOwnerMembership } from './test-support/workspace-membership.js';
 
 it.each(['before-admission', 'after-admission'] as const)(
   'searches healthy authorized siblings without reading quarantined or unauthorized Workspaces (%s)',

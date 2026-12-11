@@ -19,7 +19,7 @@ import {
   getWorkspaceMaterialRevision,
   saveWorkspaceMaterialRevision,
 } from './workspace-materials.js';
-import { recordWorkspaceOwnerMembership } from './workspace-membership.js';
+import { recordWorkspaceOwnerMembership } from './test-support/workspace-membership.js';
 
 it('joins exact human annotations and corrections to ordinary transactional command replay', async () => {
   const root = mkdtempSync(join(tmpdir(), 'evaluation-judgement-api-'));

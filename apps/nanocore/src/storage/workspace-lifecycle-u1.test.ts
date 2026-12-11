@@ -74,10 +74,8 @@ import {
   captureWorkspaceSourceFixture,
   readWorkspaceSourceFixture,
 } from '../test-support/workspace-source.js';
-import {
-  ensureUserQuickChatWorkspace,
-  recordWorkspaceOwnerMembership,
-} from '../workspace-membership.js';
+import { ensureUserQuickChatWorkspace } from '../workspace-membership.js';
+import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import { FileStorageAdmission } from './artifacts/file-admission.js';
 import { commandRequestExpiresAt, commandRequestKey } from './command-request-records.js';
 import { shutdownControlStoreWorkerClient } from './control-store-worker-client.js';

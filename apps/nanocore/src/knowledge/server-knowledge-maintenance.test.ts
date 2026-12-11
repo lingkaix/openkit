@@ -22,7 +22,7 @@ import { applyMigrations } from '../storage/migrate.js';
 import { serializeKnowledgePageFixture } from '../test-support/knowledge-page.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
 import { openTestServerWork } from '../test-support/server-work-store.js';
-import { recordWorkspaceOwnerMembership } from '../workspace-membership.js';
+import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import { KnowledgeNotebook } from './notebook.js';
 import { attributedNotebookPageBytes } from './okf.js';
 import {

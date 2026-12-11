@@ -33,7 +33,7 @@ import { closeRevokedCredentialBindings } from './vault/vault-operation-implemen
 import { createVaultReference, revokeVaultReference } from './vault/vault-references.js';
 import { createVaultUnlockState } from './vault/vault-unlock-state.js';
 import { listVaultUseRecords } from './vault/vault-use-records.js';
-import { recordWorkspaceOwnerMembership } from './workspace-membership.js';
+import { recordWorkspaceOwnerMembership } from './test-support/workspace-membership.js';
 
 /** Observes the accepted Gateway owner references at each setup boundary. */
 type LiveSetupDependencies = Parameters<typeof setupResolver.resolveAgentSetup>[1] & {

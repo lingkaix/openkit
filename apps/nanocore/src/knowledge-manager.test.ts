@@ -51,7 +51,7 @@ import { notebookImportFixture } from './test-support/notebook-import.js';
 import { operationRequest } from './test-support/operation-request.js';
 import { readTestWorkspaceNotebookSelection } from './test-support/workspace-notebook.js';
 import { corruptTestWorkspaceNotebookCommit } from './test-support/workspace-notebook-corruption.js';
-import { recordWorkspaceOwnerMembership } from './workspace-membership.js';
+import { recordWorkspaceOwnerMembership } from './test-support/workspace-membership.js';
 
 const requestId = '00000000-0000-4000-8000-000000000111';
 const SYNTACTIC_PROPOSAL_SOURCE_REFERENCE =

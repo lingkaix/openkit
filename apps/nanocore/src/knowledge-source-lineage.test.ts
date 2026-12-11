@@ -27,7 +27,7 @@ import {
   FIXTURE_LOCAL_USER_ID as LOCAL_USER_ID,
 } from './test-support/local-user.js';
 import { readWorkspaceSourceFixture } from './test-support/workspace-source.js';
-import { recordWorkspaceOwnerMembership } from './workspace-membership.js';
+import { recordWorkspaceOwnerMembership } from './test-support/workspace-membership.js';
 
 const timestamp = '2026-10-19T00:00:00.000Z';
 

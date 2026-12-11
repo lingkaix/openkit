@@ -72,7 +72,7 @@ import {
   testVolumeAllocation,
 } from './test-support/sandbox-volume-fixture.js';
 import { createTestQueueEntry } from './test-support/scheduler-admissions.js';
-import { recordWorkspaceOwnerMembership } from './workspace-membership.js';
+import { recordWorkspaceOwnerMembership } from './test-support/workspace-membership.js';
 import { getWorkspaceInvitation, getWorkspaceMember } from './workspace-sharing.js';
 
 /** Inspects a verified W8 cut in an independent read-only database without opening surviving authority. */

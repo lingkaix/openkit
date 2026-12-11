@@ -30,7 +30,7 @@ import { submitTestNanoHostWorkerLease } from '../test-support/nanohost-worker-l
 import { schedulerFixtureInput } from '../test-support/scheduler-admissions.js';
 import { TEST_CREATE_RECEIPT_STORE_ID } from '../test-support/stock-nanohost-peer.js';
 import { createTestStore } from '../test-support/store.js';
-import { recordWorkspaceOwnerMembership } from '../workspace-membership.js';
+import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import { createAttemptAbandonmentStorage } from './attempt-abandonment.test-support.js';
 import {
   getControlStoreWorkerClient,

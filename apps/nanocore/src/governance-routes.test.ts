@@ -13,7 +13,7 @@ import { disposeTestStore } from './test-support/store.js';
 import { createVaultGrant } from './vault/vault-grants.js';
 import { createVaultReference } from './vault/vault-references.js';
 import { createVaultInjectionPlan } from './vault-injection-plans.js';
-import { recordWorkspaceOwnerMembership } from './workspace-membership.js';
+import { recordWorkspaceOwnerMembership } from './test-support/workspace-membership.js';
 
 it.each(['syntax', 'unknown-key'] as const)(
   'bounds %s retained evidence errors without changing source bytes',

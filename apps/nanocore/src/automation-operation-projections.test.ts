@@ -9,7 +9,7 @@ import { applyMigrations } from './storage/migrate.js';
 import { createApp, createLoopbackAppFetch } from './test-support/app.js';
 import { ensureLocalUser } from './test-support/local-user.js';
 import { createTestStore, disposeTestStore } from './test-support/store.js';
-import { recordWorkspaceOwnerMembership } from './workspace-membership.js';
+import { recordWorkspaceOwnerMembership } from './test-support/workspace-membership.js';
 
 it('projects the same durable lifecycle through HTTP and the derived Core Client', async () => {
   const root = mkdtempSync(join(tmpdir(), 'recurrence-projections-'));

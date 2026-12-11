@@ -25,7 +25,7 @@ import {
   disposeTestStore,
 } from '../test-support/store.js';
 import { readTestWorkspaceNotebookSelection } from '../test-support/workspace-notebook.js';
-import { recordWorkspaceOwnerMembership } from '../workspace-membership.js';
+import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import { receiveContextInfluence } from './context-influence.js';
 import {
   notebookWritingContextInfluence,

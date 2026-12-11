@@ -37,7 +37,7 @@ import {
   countAgentSessionRuntimeBindings,
   readSandboxParticipantObservation,
 } from '../test-support/u2-participant-observations.js';
-import { recordWorkspaceOwnerMembership } from '../workspace-membership.js';
+import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import { commandInputHash } from './idempotent-command.js';
 import { getWorkerStorageBinding } from './worker-storage-binding-records.js';
 

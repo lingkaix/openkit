@@ -50,7 +50,7 @@ import {
 } from '../test-support/native-environment.js';
 import { createNativeTaskAdmissionFixture } from '../test-support/native-task-admission.js';
 import { schedulerFixtureInput } from '../test-support/scheduler-admissions.js';
-import { recordWorkspaceOwnerMembership } from '../workspace-membership.js';
+import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import {
   listSchedulerExecutionAttemptsByTurnId,
   listSchedulerExecutionAttemptsForTurn,

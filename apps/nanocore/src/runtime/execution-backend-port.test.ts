@@ -35,7 +35,7 @@ import {
   recordTestNativeRuntimeTarget,
 } from '../test-support/native-environment.js';
 import { TEST_WORKER_RELEASE_IDENTITY } from '../test-support/release-identity.js';
-import { recordWorkspaceOwnerMembership } from '../workspace-membership.js';
+import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import * as attemptRecords from './execution-attempt-records.js';
 import { requireSchedulerExecutionAttempt } from './execution-attempt-records.js';
 import { createExecutionStepJournalReader } from './execution-journal.js';

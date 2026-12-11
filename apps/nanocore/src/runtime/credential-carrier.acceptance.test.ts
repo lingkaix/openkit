@@ -99,7 +99,7 @@ import { createVaultUnlockState } from '../vault/vault-unlock-state.js';
 import { listVaultUseRecords } from '../vault/vault-use-records.js';
 import { listVaultInjectionPlans } from '../vault-injection-plans.js';
 import * as receipts from '../vault-injection-receipts.js';
-import { recordWorkspaceOwnerMembership } from '../workspace-membership.js';
+import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import { readRuntimeCleanupView } from './administrator-cleanup-view.js';
 import {
   type ResolvedAgentEnvironmentRuntimeFileCredential,

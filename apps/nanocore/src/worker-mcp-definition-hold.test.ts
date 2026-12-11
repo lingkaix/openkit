@@ -42,7 +42,7 @@ import { createNativeTaskAdmissionFixture } from './test-support/native-task-adm
 import { operationRequest } from './test-support/operation-request.js';
 import { closeTestCoreDb, createTestCoreDb, createTestWorkspaceDb } from './test-support/store.js';
 import { registerWorkerMcpRoutes } from './worker-mcp-routes.js';
-import { recordWorkspaceOwnerMembership } from './workspace-membership.js';
+import { recordWorkspaceOwnerMembership } from './test-support/workspace-membership.js';
 
 type Tools = Awaited<ReturnType<Client['listTools']>>['tools'];
 

@@ -32,7 +32,7 @@ import {
   readEncryptedFileVaultText,
   writeEncryptedFileVaultJsonAtomically,
 } from '../vault/vault-encrypted-file-store.js';
-import { recordWorkspaceOwnerMembership } from '../workspace-membership.js';
+import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import { readControlKnowledgeHead } from './control-store-knowledge-heads.js';
 import { writeStorageJsonAtomically } from './data-root-backup.js';
 import { openCoreDb, openWorkspaceDb } from './db.js';

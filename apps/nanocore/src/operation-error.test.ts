@@ -13,7 +13,7 @@ import { applyMigrations } from './storage/migrate.js';
 import { createApp } from './test-support/app.js';
 import { ensureLocalUser } from './test-support/local-user.js';
 import { operationRequest } from './test-support/operation-request.js';
-import { recordWorkspaceOwnerMembership } from './workspace-membership.js';
+import { recordWorkspaceOwnerMembership } from './test-support/workspace-membership.js';
 
 it('frames native writer contention as the same safe HTTP and MCP storage failure', async () => {
   const dataRoot = mkdtempSync(join(tmpdir(), 'operation-contention-'));

@@ -10,7 +10,7 @@ import {
 } from '../capability/usage-ledger.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
 import { closeTestCoreDb, createTestCoreDb } from '../test-support/store.js';
-import { recordWorkspaceOwnerMembership } from '../workspace-membership.js';
+import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import {
   getControlStoreWorkerClient,
   shutdownControlStoreWorkerClient,

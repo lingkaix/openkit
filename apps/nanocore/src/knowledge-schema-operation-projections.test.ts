@@ -12,7 +12,7 @@ import { serializeKnowledgePageFixture } from './test-support/knowledge-page.js'
 import { ensureLocalUser } from './test-support/local-user.js';
 import { createTestCoreDb, createTestStore, disposeTestStore } from './test-support/store.js';
 import { readTestWorkspaceNotebookSelection } from './test-support/workspace-notebook.js';
-import { recordWorkspaceOwnerMembership } from './workspace-membership.js';
+import { recordWorkspaceOwnerMembership } from './test-support/workspace-membership.js';
 
 it('admits only a current human writer and refuses a stale schema preview base without effects', async () => {
   const dataRoot = mkdtempSync(join(tmpdir(), 'schema-preview-operation-'));

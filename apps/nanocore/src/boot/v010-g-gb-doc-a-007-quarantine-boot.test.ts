@@ -10,7 +10,7 @@ import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, it } from 'vitest';
 import { shutdownControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
 import { SECURITY_TRIGGER_OWNER } from '../storage/security-trigger-port.js';
-import { recordWorkspaceOwnerMembership } from '../storage/workspace-owner-records.js';
+import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
 import { closeTestCoreDb, createTestCoreDb, createTestStore } from '../test-support/store.js';
 

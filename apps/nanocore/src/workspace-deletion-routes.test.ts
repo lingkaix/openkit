@@ -115,10 +115,8 @@ import {
   workspaceDeletionStagingRelativePath,
   writeWorkspaceDeletionRequest,
 } from './workspace-deletion-request.js';
-import {
-  ensureUserQuickChatWorkspace,
-  recordWorkspaceOwnerMembership,
-} from './workspace-membership.js';
+import { ensureUserQuickChatWorkspace } from './workspace-membership.js';
+import { recordWorkspaceOwnerMembership } from './test-support/workspace-membership.js';
 import {
   beginWorkspaceDeletion,
   completeWorkspaceDeletion,

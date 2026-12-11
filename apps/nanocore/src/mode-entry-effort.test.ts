@@ -25,7 +25,7 @@ import {
   recordTestNativeRuntimeTarget,
 } from './test-support/native-environment.js';
 import { operationRequest } from './test-support/operation-request.js';
-import { recordWorkspaceOwnerMembership } from './workspace-membership.js';
+import { recordWorkspaceOwnerMembership } from './test-support/workspace-membership.js';
 
 /**
  * Waits until the exact attempt and worker checkpoint owners have finished selected-Worker closeout.

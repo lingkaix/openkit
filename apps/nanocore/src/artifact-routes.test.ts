@@ -44,7 +44,7 @@ import {
 } from './test-support/native-environment.js';
 import { operationRequest } from './test-support/operation-request.js';
 import { recordTestWorkspaceReviewMaterialization } from './test-support/workspace-sync.js';
-import { recordWorkspaceOwnerMembership } from './workspace-membership.js';
+import { recordWorkspaceOwnerMembership } from './test-support/workspace-membership.js';
 
 /** Uses the current exact raw import binding; JSON bytes remain a test input only. */
 function fileImportRequest(

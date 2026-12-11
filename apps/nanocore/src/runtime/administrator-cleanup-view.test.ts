@@ -44,7 +44,7 @@ import { ensureLocalUser } from '../test-support/local-user.js';
 import { schedulerFixtureInput } from '../test-support/scheduler-admissions.js';
 import { TEST_CREATE_RECEIPT_STORE_ID } from '../test-support/stock-nanohost-peer.js';
 import { transitionBackendSessionThroughOwner } from '../test-support/tail-port-a.js';
-import { recordWorkspaceOwnerMembership } from '../workspace-membership.js';
+import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import { readRuntimeCleanupView } from './administrator-cleanup-view.js';
 import { openNanoHostAgentSessionBinding } from './nanohost-harness.js';
 import {

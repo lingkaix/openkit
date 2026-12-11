@@ -43,7 +43,7 @@ import {
   shutdownTestStoreWorker,
 } from '../test-support/store.js';
 import { registerWorkerMcpRoutes } from '../worker-mcp-routes.js';
-import { recordWorkspaceOwnerMembership } from '../workspace-membership.js';
+import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import { FileStorageAdmission } from './artifacts/file-admission.js';
 import { closeWorkspaceProductReadHandles } from './control-store-product-records.js';
 import { shutdownControlStoreWorkerClient } from './control-store-worker-client.js';

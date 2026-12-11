@@ -17,7 +17,7 @@ import { operationRequest } from '../test-support/operation-request.js';
 import { createTestServerWorkStore } from '../test-support/server-work-store.js';
 import { shutdownTestStoreWorker } from '../test-support/store.js';
 import { readTestWorkspaceNotebookSelection } from '../test-support/workspace-notebook.js';
-import { recordWorkspaceOwnerMembership } from '../workspace-membership.js';
+import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import { currentServerMaintenanceActor } from './server-knowledge-maintenance.js';
 
 it('never borrows a stored administrator credential for scheduled Server maintenance', async () => {

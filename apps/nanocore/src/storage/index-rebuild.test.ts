@@ -41,7 +41,7 @@ import {
   captureWorkspaceSourceFixture,
   readWorkspaceSourceFixture,
 } from '../test-support/workspace-source.js';
-import { recordWorkspaceOwnerMembership } from '../workspace-membership.js';
+import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import { openControlStoreProductReadHandle } from './control-store-product-records.js';
 import { shutdownControlStoreWorkerClient } from './control-store-worker-client.js';
 import { type CoreDb, openCoreDb, openWorkspaceDb } from './db.js';

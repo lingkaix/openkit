@@ -62,7 +62,7 @@ import { recordTestExecutionAttempt } from '../test-support/execution-attempt.js
 import { ensureLocalUser, FIXTURE_LOCAL_USER_ID } from '../test-support/local-user.js';
 import { createTestQueueEntry } from '../test-support/scheduler-admissions.js';
 import { TEST_CREATE_RECEIPT_STORE_ID } from '../test-support/stock-nanohost-peer.js';
-import { recordWorkspaceOwnerMembership } from '../workspace-membership.js';
+import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import type { NanoHostCoreReads } from './control-kernel-port.js';
 import { controlStoreFor } from './control-store.js';
 import { shutdownControlStoreWorkerClient } from './control-store-worker-client.js';

@@ -37,7 +37,7 @@ import { notebookImportFixture } from './test-support/notebook-import.js';
 import { writeManagedThreadPolicyFixture } from './test-support/resource-policy.js';
 import { readTestWorkspaceNotebookSelection } from './test-support/workspace-notebook.js';
 import { captureWorkspaceSourceFixture } from './test-support/workspace-source.js';
-import { recordWorkspaceOwnerMembership } from './workspace-membership.js';
+import { recordWorkspaceOwnerMembership } from './test-support/workspace-membership.js';
 import * as workspaceSharing from './workspace-sharing.js';
 
 const NOW = '2026-10-15T00:00:00.000Z';

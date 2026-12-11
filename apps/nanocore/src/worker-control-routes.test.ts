@@ -98,7 +98,7 @@ import {
 import { resolveAgentEnvironmentPackage } from './test-support/prepared-agent-environment.js';
 import { schedulerFixtureInput } from './test-support/scheduler-admissions.js';
 import { closeTestCoreDb, createTestCoreDb, createTestStore } from './test-support/store.js';
-import { recordWorkspaceOwnerMembership } from './workspace-membership.js';
+import { recordWorkspaceOwnerMembership } from './test-support/workspace-membership.js';
 
 // The real client retry owner uses timers/promises; route tests control only its clock.
 vi.mock('node:timers/promises', async (original) => {

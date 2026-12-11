@@ -16,10 +16,8 @@ import { createApp } from './test-support/app.js';
 import { ensureLocalUser } from './test-support/local-user.js';
 import { operationRequest } from './test-support/operation-request.js';
 import { createTestStore } from './test-support/store.js';
-import {
-  ensureUserQuickChatWorkspace,
-  recordWorkspaceOwnerMembership,
-} from './workspace-membership.js';
+import { ensureUserQuickChatWorkspace } from './workspace-membership.js';
+import { recordWorkspaceOwnerMembership } from './test-support/workspace-membership.js';
 
 const ownedDatabases: Array<ReturnType<typeof openCoreDb>> = [];
 afterEach(() => {

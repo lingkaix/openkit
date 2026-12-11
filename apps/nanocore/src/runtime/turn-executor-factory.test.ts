@@ -375,7 +375,7 @@ import {
 } from '../vault-injection-receipts.js';
 import {
   recordWorkspaceOwnerMembership,
-} from '../workspace-membership.js';
+} from '../test-support/workspace-membership.js';
 import {
   recordAgentEnvironmentPackageSnapshot,
   requireAgentEnvironmentPackageSnapshot,

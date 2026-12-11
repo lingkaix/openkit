@@ -34,7 +34,7 @@ import {
   createTestStore,
   createTestWorkspaceDb,
 } from '../test-support/store.js';
-import { recordWorkspaceOwnerMembership } from '../workspace-membership.js';
+import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import type { ResolvedLogicalModel } from './logical-models.js';
 import type { OpenAICompatibleResponsesRequest } from './openai-compatible-client.js';
 import { PiAiGatewayClient } from './pi-ai-client.js';

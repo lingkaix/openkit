@@ -18,7 +18,7 @@ import {
   existingWorkspaceDeletionClosureRoot,
   verifyWorkspaceDeletionClosure,
 } from './workspace-deletion-evidence.js';
-import { recordWorkspaceOwnerMembership } from './workspace-membership.js';
+import { recordWorkspaceOwnerMembership } from './test-support/workspace-membership.js';
 
 it('verifies extended descriptive closure bytes after reopen while inventory and requirements stay exact', async () => {
   const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-closure-extensions-'));

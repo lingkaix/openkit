@@ -250,7 +250,7 @@ import { createVaultReference } from './vault/vault-references.js';
 import { createVaultUseRecord, listVaultUseRecords } from './vault/vault-use-records.js';
 import { createVaultInjectionPlan } from './vault-injection-plans.js';
 import { createVaultInjectionReceipt } from './vault-injection-receipts.js';
-import { recordWorkspaceOwnerMembership } from './workspace-membership.js';
+import { recordWorkspaceOwnerMembership } from './test-support/workspace-membership.js';
 
 /**
  * Computes the canonical S16 digest for exact UTF-8 Artifact content.

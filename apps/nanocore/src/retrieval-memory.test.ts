@@ -53,7 +53,7 @@ import { serializeKnowledgePageFixture } from './test-support/knowledge-page.js'
 import { notebookImportFixture } from './test-support/notebook-import.js';
 import { createTestServerWorkStore } from './test-support/server-work-store.js';
 import { createTestStore, shutdownTestStoreWorker } from './test-support/store.js';
-import { recordWorkspaceOwnerMembership } from './workspace-membership.js';
+import { recordWorkspaceOwnerMembership } from './test-support/workspace-membership.js';
 
 const aliceId = 'usr_00000000-0000-7000-8000-000000000001';
 const bobId = 'usr_00000000-0000-7000-8000-000000000002';

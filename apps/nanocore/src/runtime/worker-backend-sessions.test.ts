@@ -38,7 +38,7 @@ import { schedulerFixtureInput } from '../test-support/scheduler-admissions.js';
 import { TEST_CREATE_RECEIPT_STORE_ID } from '../test-support/stock-nanohost-peer.js';
 import { openTestNativeWorkspace } from '../test-support/store.js';
 import { transitionBackendSessionThroughOwner as transitionWorkerBackendSessionState } from '../test-support/tail-port-a.js';
-import { recordWorkspaceOwnerMembership } from '../workspace-membership.js';
+import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import { recordAgentEnvironmentPackageSnapshot } from './aep-snapshot-ledger.js';
 import * as attemptActionOwners from './execution-attempt-records.js';
 import { readCreateOrReservationOccurrence } from './nanohost-create-journal.js';

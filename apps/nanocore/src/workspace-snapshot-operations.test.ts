@@ -52,7 +52,7 @@ import {
   createTestSqliteError,
   setTestWorkspaceRevision,
 } from './test-support/store.js';
-import { recordWorkspaceOwnerMembership } from './workspace-membership.js';
+import { recordWorkspaceOwnerMembership } from './test-support/workspace-membership.js';
 import { getWorkspaceRegistryLifecycleFact, listWorkspaceMembers } from './workspace-sharing.js';
 
 const roots: string[] = [];

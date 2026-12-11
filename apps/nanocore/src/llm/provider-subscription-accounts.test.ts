@@ -74,7 +74,7 @@ import { createVaultUnlockState } from '../vault/vault-unlock-state.js';
 import { listVaultUseRecords } from '../vault/vault-use-records.js';
 import { createVaultInjectionPlan } from '../vault-injection-plans.js';
 import { createVaultInjectionReceipt } from '../vault-injection-receipts.js';
-import { recordWorkspaceOwnerMembership } from '../workspace-membership.js';
+import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import { dispatchLogicalModel } from './gateway-routes.js';
 import { resolveLogicalModel, resolveLogicalModelCatalog } from './logical-models.js';
 import { PiAiGatewayClient } from './pi-ai-client.js';

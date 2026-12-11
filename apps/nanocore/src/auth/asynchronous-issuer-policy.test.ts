@@ -21,7 +21,7 @@ import { ensureLocalUser } from '../test-support/local-user.js';
 import { admitTestNativeEnvironmentForRoot } from '../test-support/native-environment.js';
 import { createNativeTaskAdmissionFixture } from '../test-support/native-task-admission.js';
 import { createTestCoreDb, createTestStore, disposeTestStore } from '../test-support/store.js';
-import { recordWorkspaceOwnerMembership } from '../workspace-membership.js';
+import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import { createOpenKitAccessTokenRecord } from './access-token-store.js';
 import { createBetterAuth } from './better-auth.js';
 import { currentSchedulerAdmissionWorkspaceAuthority } from './operation-authorizer.js';

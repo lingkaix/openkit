@@ -8,7 +8,7 @@ import { shutdownControlStoreWorkerClient } from '../storage/control-store-worke
 import { ensureLocalUser } from '../test-support/local-user.js';
 import { managedThreadPolicy } from '../test-support/resource-policy.js';
 import { createTestCoreDb, createTestStore, disposeTestStore } from '../test-support/store.js';
-import { recordWorkspaceOwnerMembership } from '../workspace-membership.js';
+import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import { canDiscloseThreadToAudience, isThreadVisible } from './thread-visibility.js';
 
 describe('current managed Thread audience', () => {

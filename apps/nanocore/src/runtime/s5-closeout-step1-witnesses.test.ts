@@ -50,7 +50,7 @@ import {
   shutdownTestStoreWorker,
 } from '../test-support/store.js';
 import { requireTestNanoHostOwner } from '../test-support/tail-port-a.js';
-import { recordWorkspaceOwnerMembership } from '../workspace-membership.js';
+import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import {
   createSchedulerExecutionAttempt,
   requireSchedulerExecutionAttempt,

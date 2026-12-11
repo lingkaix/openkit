@@ -11,7 +11,7 @@ import { ensureLocalUser } from './test-support/local-user.js';
 import { operationRequest } from './test-support/operation-request.js';
 import { createTestStore, disposeTestStore } from './test-support/store.js';
 import { readThreadReadState } from './thread-read-state.js';
-import { recordWorkspaceOwnerMembership } from './workspace-membership.js';
+import { recordWorkspaceOwnerMembership } from './test-support/workspace-membership.js';
 
 const FIRST = 'it_00000000-0000-5000-8000-000000000001';
 const SECOND = 'it_00000000-0000-5000-8000-000000000002';

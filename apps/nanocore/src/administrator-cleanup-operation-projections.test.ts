@@ -87,7 +87,7 @@ import {
   readWorkspaceDeletionRequest,
   writeWorkspaceDeletionRequest,
 } from './workspace-deletion-request.js';
-import { recordWorkspaceOwnerMembership } from './workspace-membership.js';
+import { recordWorkspaceOwnerMembership } from './test-support/workspace-membership.js';
 import { beginWorkspaceDeletion } from './workspace-sharing.js';
 
 // The reader stays synchronous. This hook wakes it only after the Native SQLite COMMIT returns.

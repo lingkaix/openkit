@@ -59,7 +59,7 @@ import { testEntityId } from './test-support/entity-ids.js';
 import { submitTestNanoHostWorkerLease } from './test-support/nanohost-worker-lease.js';
 import { schedulerFixtureInput } from './test-support/scheduler-admissions.js';
 import { createTestStore } from './test-support/store.js';
-import { recordWorkspaceOwnerMembership } from './workspace-membership.js';
+import { recordWorkspaceOwnerMembership } from './test-support/workspace-membership.js';
 
 const OPERATION = 'administration.attempt-abandon';
 const PATH = `/api/app/operations/${OPERATION}`;

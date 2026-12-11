@@ -15,7 +15,7 @@ import {
 } from '../scheduler-records.js';
 import { testEntityId } from '../test-support/entity-ids.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
-import { recordWorkspaceOwnerMembership } from '../workspace-membership.js';
+import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import { admitCoreScheduler } from './control-store-admission.js';
 import { SchedulerAdmissionTransitionError } from './control-store-admission-codecs.js';
 import {

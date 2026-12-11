@@ -29,7 +29,7 @@ import { createApp } from '../test-support/app.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
 import { createTestServerWorkStore } from '../test-support/server-work-store.js';
 import { createTestStore, disposeTestStore } from '../test-support/store.js';
-import { recordWorkspaceOwnerMembership } from '../workspace-membership.js';
+import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import { readGoalView } from './goal-owner.js';
 
 it('uses native Goal knowledge ask and tell with fixed shared lineage and separate KM work', async () => {

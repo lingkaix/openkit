@@ -91,7 +91,7 @@ import {
   getVaultInjectionReceipt,
   listVaultInjectionReceipts,
 } from '../vault-injection-receipts.js';
-import { recordWorkspaceOwnerMembership } from '../workspace-membership.js';
+import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import { getWorkspaceMember } from '../workspace-sharing.js';
 import { createWorkspaceSharingOperationImplementations } from '../workspace-sharing-operations.js';
 import {

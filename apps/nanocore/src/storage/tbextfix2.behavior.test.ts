@@ -33,7 +33,7 @@ import {
 import { operationRequest } from '../test-support/operation-request.js';
 import { createTestQueueEntry } from '../test-support/scheduler-admissions.js';
 import { createTestCoreDb, disposeTestStore } from '../test-support/store.js';
-import { recordWorkspaceOwnerMembership } from '../workspace-membership.js';
+import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import { openWorkspaceDb, type WorkspaceDb } from './db.js';
 
 const cleanups: Array<() => Promise<void>> = [];

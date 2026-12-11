@@ -22,7 +22,7 @@ import {
   existingWorkspaceDeletionClosureRoot,
   verifyWorkspaceDeletionClosure,
 } from '../workspace-deletion-evidence.js';
-import { recordWorkspaceOwnerMembership } from '../workspace-membership.js';
+import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import { beginWorkspaceDeletion, getWorkspaceRegistryLifecycleFact } from '../workspace-sharing.js';
 import { shutdownControlStoreWorkerClient } from './control-store-worker-client.js';
 import { openCoreDb, openWorkspaceDb, type WorkspaceDb } from './db.js';

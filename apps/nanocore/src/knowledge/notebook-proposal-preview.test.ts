@@ -14,7 +14,7 @@ import { serializeKnowledgePageFixture } from '../test-support/knowledge-page.js
 import { ensureLocalUser } from '../test-support/local-user.js';
 import { writeManagedThreadPolicyFixture } from '../test-support/resource-policy.js';
 import { readTestWorkspaceNotebookSelection } from '../test-support/workspace-notebook.js';
-import { recordWorkspaceOwnerMembership } from '../workspace-membership.js';
+import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 
 it('previews every exact multi-page candidate byte with bounded paging and refuses changed authority or candidate tuples', async () => {
   const dataRoot = mkdtempSync(join(tmpdir(), 'proposal-preview-'));

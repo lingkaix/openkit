@@ -8,7 +8,7 @@ import { AutomationStore } from '../lib/automation-store.js';
 import { armCommit, armRollback, releaseCommit } from '../test-support/control-native-transport.js';
 import { testEntityId } from '../test-support/entity-ids.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
-import { recordWorkspaceOwnerMembership } from '../workspace-membership.js';
+import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import {
   getControlStoreWorkerClient,
   shutdownControlStoreWorkerClient,

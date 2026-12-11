@@ -34,7 +34,7 @@ import { ensureLocalUser } from '../test-support/local-user.js';
 import { operationRequest } from '../test-support/operation-request.js';
 import { openTestServerWork } from '../test-support/server-work-store.js';
 import { retainTestServerWorkReader, shutdownTestStoreWorker } from '../test-support/store.js';
-import { recordWorkspaceOwnerMembership } from '../workspace-membership.js';
+import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import type { AdministrationEnvironmentTools } from './administration-tools.js';
 
 type ModelResponse = Awaited<ReturnType<LLMGatewayProviderDispatcher['createResponses']>>;

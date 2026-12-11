@@ -21,7 +21,7 @@ import type { AdmittedOperationContext } from '../operation-contract.js';
 import { armCommit, releaseCommit } from '../test-support/control-native-transport.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
 import { createTestCoreDb, createTestStore } from '../test-support/store.js';
-import { recordWorkspaceOwnerMembership } from '../workspace-membership.js';
+import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import {
   acceptWorkspaceInvitation,
   createWorkspaceInvitation,

@@ -20,7 +20,7 @@ import { operationRequest } from './test-support/operation-request.js';
 import { remoteMcpInvocation } from './test-support/remote-mcp-invocation.js';
 import { disposeTestStore } from './test-support/store.js';
 import * as workerOwner from './worker-environments/worker-environment-operations.js';
-import { recordWorkspaceOwnerMembership } from './workspace-membership.js';
+import { recordWorkspaceOwnerMembership } from './test-support/workspace-membership.js';
 
 const digest = `sha256:${'b'.repeat(64)}`;
 const storageRef = 'wst_00000000-0000-7b39-9ec2-cb19893c9f63';

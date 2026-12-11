@@ -2111,7 +2111,7 @@ async function installLoginSharePolicy(
     '../config/administration-configuration.js'
   );
   const { RuntimeConfigFileService } = await import('../config/runtime-config-files.js');
-  const { recordWorkspaceOwnerMembership } = await import('../workspace-membership.js');
+  const { recordWorkspaceOwnerMembership } = await import('../test-support/workspace-membership.js');
   const personal = await f.store.ensureQuickChatWorkspace(FIXTURE_LOCAL_USER_ID);
   recordWorkspaceOwnerMembership({
     coreDb: f.coreDb,
@@ -2910,7 +2910,7 @@ async function installReviewedIssueMediationPolicy(
     '../config/administration-configuration.js'
   );
   const { RuntimeConfigFileService } = await import('../config/runtime-config-files.js');
-  const { recordWorkspaceOwnerMembership } = await import('../workspace-membership.js');
+  const { recordWorkspaceOwnerMembership } = await import('../test-support/workspace-membership.js');
   const personal = await f.store.ensureQuickChatWorkspace(FIXTURE_LOCAL_USER_ID);
   recordWorkspaceOwnerMembership({
     coreDb: f.coreDb,

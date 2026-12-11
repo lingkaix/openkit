@@ -47,10 +47,8 @@ import { verifyAndMigrateExistingScopedDatabases } from '../storage/workspace-st
 import { heldCommit, releaseCommit } from '../test-support/control-native-transport.js';
 import { testEntityId } from '../test-support/entity-ids.js';
 import { ensureLocalUser, FIXTURE_LOCAL_USER_ID } from '../test-support/local-user.js';
-import {
-  ensureUserQuickChatWorkspace,
-  recordWorkspaceOwnerMembership,
-} from '../workspace-membership.js';
+import { ensureUserQuickChatWorkspace } from '../workspace-membership.js';
+import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import { isScopeAdmitted } from './readiness.js';
 
 // Wrap the real native entry only to stop its actual FULL COMMIT before its reply.

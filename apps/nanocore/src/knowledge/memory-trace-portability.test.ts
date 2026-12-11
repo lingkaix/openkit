@@ -34,7 +34,7 @@ import {
 import { serializeKnowledgePageFixture } from '../test-support/knowledge-page.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
 import { notebookImportFixture } from '../test-support/notebook-import.js';
-import { recordWorkspaceOwnerMembership } from '../workspace-membership.js';
+import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import { readMemoryPage, saveMemoryPage } from './memory-lifecycle.js';
 import { KnowledgeNotebook } from './notebook.js';
 import { registerUserKnowledgeSource } from './scoped-knowledge-sources.js';

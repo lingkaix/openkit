@@ -47,7 +47,7 @@ import { loadWorkspaceFileRecords } from '../storage/workspace-file-records.js';
 import { recordTestExecutionAttempt } from '../test-support/execution-attempt.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
 import { createTestQueueEntry } from '../test-support/scheduler-admissions.js';
-import { recordWorkspaceOwnerMembership } from '../workspace-membership.js';
+import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import { createGoalTools } from './goal-coordinator.js';
 import { executeGoalOperation } from './goal-owner.js';
 import { readGoalTaskPolicyContext } from './goal-task-policy-context.js';

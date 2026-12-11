@@ -25,7 +25,7 @@ import { ensureLocalUser } from './test-support/local-user.js';
 import { retainPreparedTestNanoHostSubmission } from './test-support/nanohost-worker-lease.js';
 import { schedulerFixtureInput } from './test-support/scheduler-admissions.js';
 import { createTestStore, deleteTestAuthSession, disposeTestStore } from './test-support/store.js';
-import { recordWorkspaceOwnerMembership } from './workspace-membership.js';
+import { recordWorkspaceOwnerMembership } from './test-support/workspace-membership.js';
 
 describe('credential-current operation admission', () => {
   it('classifies a deleted AuthSession at repeated admission as unauthenticated', async () => {

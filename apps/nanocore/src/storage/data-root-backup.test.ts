@@ -47,7 +47,7 @@ import {
   createWorkspaceMaterial,
   saveWorkspaceMaterialRevision,
 } from '../workspace-materials.js';
-import { recordWorkspaceOwnerMembership } from '../workspace-membership.js';
+import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import { shutdownControlStoreWorkerClient } from './control-store-worker-client.js';
 import {
   assertBackupMatchesPredecessor,

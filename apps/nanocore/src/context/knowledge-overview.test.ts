@@ -14,7 +14,7 @@ import { createTestServerWorkStore } from '../test-support/server-work-store.js'
 import { shutdownTestStoreWorker } from '../test-support/store.js';
 import { readTestWorkspaceNotebookSelection } from '../test-support/workspace-notebook.js';
 import { publishTestWorkspaceNotebook } from '../test-support/workspace-notebook-publication.js';
-import { recordWorkspaceOwnerMembership } from '../workspace-membership.js';
+import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import {
   assertPortableKnowledgeOverview,
   KNOWLEDGE_OVERVIEW_BYTES,

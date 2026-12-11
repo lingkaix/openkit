@@ -55,7 +55,7 @@ import { createVaultGrant } from '../vault/vault-grants.js';
 import { createVaultReference, getVaultReference } from '../vault/vault-references.js';
 import { listVaultUseRecords } from '../vault/vault-use-records.js';
 import { listVaultInjectionReceipts } from '../vault-injection-receipts.js';
-import { recordWorkspaceOwnerMembership } from '../workspace-membership.js';
+import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import { recordAgentEnvironmentPackageSnapshot } from './aep-snapshot-ledger.js';
 import { resolveAgentEnvironmentPackage } from './agent-environment.js';
 import {

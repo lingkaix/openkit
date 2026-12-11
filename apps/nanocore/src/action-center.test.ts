@@ -44,7 +44,7 @@ import { ensureLocalUser } from './test-support/local-user.js';
 import { operationRequest } from './test-support/operation-request.js';
 import { schedulerFixtureInput } from './test-support/scheduler-admissions.js';
 import { recordTestWorkspaceReviewMaterialization } from './test-support/workspace-sync.js';
-import { recordWorkspaceOwnerMembership } from './workspace-membership.js';
+import { recordWorkspaceOwnerMembership } from './test-support/workspace-membership.js';
 
 const timestamp = '2026-05-31T00:00:00.000Z';
 

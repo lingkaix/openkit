@@ -12,7 +12,7 @@ import {
   createTestStore,
   disposeTestStore,
 } from './test-support/store.js';
-import { recordWorkspaceOwnerMembership } from './workspace-membership.js';
+import { recordWorkspaceOwnerMembership } from './test-support/workspace-membership.js';
 
 // RECEIPT-SHAPE step3: reads require a nonempty selector; display and bulk writes do not change.
 const root = mkdtempSync(join(tmpdir(), 'receipt-window-required-'));

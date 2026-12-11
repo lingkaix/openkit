@@ -26,7 +26,7 @@ import { testEntityId } from './test-support/entity-ids.js';
 import { ensureLocalUser } from './test-support/local-user.js';
 import { createTestServerWorkStore } from './test-support/server-work-store.js';
 import { shutdownTestStoreWorker } from './test-support/store.js';
-import { recordWorkspaceOwnerMembership } from './workspace-membership.js';
+import { recordWorkspaceOwnerMembership } from './test-support/workspace-membership.js';
 
 const { run } = vi.hoisted(() => ({ run: vi.fn() }));
 vi.mock('./internal-agents/knowledge-manager-agent.js', async (original) => ({

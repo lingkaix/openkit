@@ -51,7 +51,7 @@ import { resolveAgentEnvironmentPackage } from '../test-support/prepared-agent-e
 import { schedulerFixtureInput } from '../test-support/scheduler-admissions.js';
 import { createTestCoreDb } from '../test-support/store.js';
 import { recordTestWorkspaceReviewMaterialization } from '../test-support/workspace-sync.js';
-import { recordWorkspaceOwnerMembership } from '../workspace-membership.js';
+import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import { FileStorageAdmission } from './artifacts/file-admission.js';
 import {
   getControlStoreWorkerClient,

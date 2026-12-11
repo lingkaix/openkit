@@ -28,7 +28,7 @@ import { admitTestNativeEnvironmentForRoot } from '../test-support/native-enviro
 import { createNativeTaskAdmissionFixture } from '../test-support/native-task-admission.js';
 import { operationRequest } from '../test-support/operation-request.js';
 import { disposeTestStore, shutdownTestStoreWorker } from '../test-support/store.js';
-import { recordWorkspaceOwnerMembership } from '../workspace-membership.js';
+import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import * as schedulerOwners from './control-store-admission.js';
 import {
   getControlStoreWorkerClient,

@@ -13,7 +13,7 @@ import { createAppWithLocalIdentity as createApp } from '../test-support/app.js'
 import { ensureLocalUser } from '../test-support/local-user.js';
 import { operationRequest } from '../test-support/operation-request.js';
 import { createTestStore } from '../test-support/store.js';
-import { recordWorkspaceOwnerMembership } from '../workspace-membership.js';
+import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import { createOpenKitAccessTokenRecord } from './access-token-store.js';
 import { verifyOpenKitAccessTokenRecord } from './access-token-verification.js';
 import { ensureServerBootstrapToken } from './bootstrap-token.js';

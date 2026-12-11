@@ -17,7 +17,7 @@ import {
   createTestWorkspaceDb,
   disposeTestStore,
 } from '../test-support/store.js';
-import { recordWorkspaceOwnerMembership } from '../workspace-membership.js';
+import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import { createGoalDomainPolicyService } from './goal-domains.js';
 import { PolicyInterception } from './interception.js';
 import { EMPTY_POLICY_DOCUMENT, type PolicyProposal, preparePolicyDocument } from './statements.js';

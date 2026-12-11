@@ -28,7 +28,7 @@ import {
 import { operationRequest } from './test-support/operation-request.js';
 import { createTestServerWorkStore } from './test-support/server-work-store.js';
 import { shutdownTestStoreWorker } from './test-support/store.js';
-import { recordWorkspaceOwnerMembership } from './workspace-membership.js';
+import { recordWorkspaceOwnerMembership } from './test-support/workspace-membership.js';
 
 type Turn = ReturnType<FsStore['getTurnById']>;
 type Summary = Extract<Item, { type: 'context-summary' }>;

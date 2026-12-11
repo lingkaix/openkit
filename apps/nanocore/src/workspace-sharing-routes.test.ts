@@ -31,7 +31,7 @@ import { applyMigrations } from './storage/migrate.js';
 import { testEntityId } from './test-support/entity-ids.js';
 import { operationRequest } from './test-support/operation-request.js';
 import { workspaceMembershipDecisionFixture } from './test-support/resource-policy.js';
-import { recordWorkspaceOwnerMembership } from './workspace-membership.js';
+import { recordWorkspaceOwnerMembership } from './test-support/workspace-membership.js';
 import {
   getWorkspaceInvitation,
   getWorkspaceMember,

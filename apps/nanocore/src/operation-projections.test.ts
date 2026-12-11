@@ -75,7 +75,7 @@ import { schedulerFixtureInput } from './test-support/scheduler-admissions.js';
 import { createTestServerWorkDemoStore } from './test-support/server-work-store.js';
 import { shutdownTestStoreWorker } from './test-support/store.js';
 import { registerWorkerMcpRoutes } from './worker-mcp-routes.js';
-import { recordWorkspaceOwnerMembership } from './workspace-membership.js';
+import { recordWorkspaceOwnerMembership } from './test-support/workspace-membership.js';
 import { resolveWorkspaceMembershipRelation } from './workspace-sharing.js';
 
 // kernel.records.create calls lightAppsPort.createRecord. The port freezes the function it was built with, so a fault has to replace that port function.

@@ -69,10 +69,8 @@ import { readTestWorkspaceNotebookSelection } from './test-support/workspace-not
 import { createVaultReference } from './vault/vault-references.js';
 import { createVaultUnlockState } from './vault/vault-unlock-state.js';
 import { listVaultUseRecords } from './vault/vault-use-records.js';
-import {
-  ensureUserQuickChatWorkspace,
-  recordWorkspaceOwnerMembership,
-} from './workspace-membership.js';
+import { ensureUserQuickChatWorkspace } from './workspace-membership.js';
+import { recordWorkspaceOwnerMembership } from './test-support/workspace-membership.js';
 
 const EXPECTED_QUICK_CHAT_SYSTEM_PROMPT = BUILT_IN_SYSTEM_PROMPTS['quick-chat'];
 

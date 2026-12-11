@@ -84,7 +84,7 @@ import { createNativeTaskAdmissionFixture } from './test-support/native-task-adm
 import { operationRequest } from './test-support/operation-request.js';
 import { resolveAgentEnvironmentPackage } from './test-support/prepared-agent-environment.js';
 import { schedulerFixtureInput } from './test-support/scheduler-admissions.js';
-import { recordWorkspaceOwnerMembership } from './workspace-membership.js';
+import { recordWorkspaceOwnerMembership } from './test-support/workspace-membership.js';
 
 const fixtureGatewayRegistry = new ProviderRegistry([]);
 

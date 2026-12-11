@@ -46,7 +46,7 @@ import {
   getWorkspaceMaterialRevision,
   saveWorkspaceMaterialRevision,
 } from '../workspace-materials.js';
-import { recordWorkspaceOwnerMembership } from '../workspace-membership.js';
+import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import { resolveAgentEnvironmentPackage } from './agent-environment.js';
 import {
   dispatchOpenkitWorkTool,

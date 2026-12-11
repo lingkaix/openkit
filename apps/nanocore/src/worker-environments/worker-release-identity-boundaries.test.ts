@@ -29,10 +29,8 @@ import { createNativeTaskAdmissionFixture } from '../test-support/native-task-ad
 import { operationRequest } from '../test-support/operation-request.js';
 import { TEST_WORKER_RELEASE_IDENTITY } from '../test-support/release-identity.js';
 import { createTestCoreDb, disposeTestStore } from '../test-support/store.js';
-import {
-  ensureUserQuickChatWorkspace,
-  recordWorkspaceOwnerMembership,
-} from '../workspace-membership.js';
+import { ensureUserQuickChatWorkspace } from '../workspace-membership.js';
+import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 
 const imageDigest = `sha256:${'d'.repeat(64)}`;
 const mismatch = { sourceCommit: 'b'.repeat(40), releaseTag: null };

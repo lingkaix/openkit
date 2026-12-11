@@ -9,7 +9,7 @@ import { openCoreDb, openWorkspaceDb } from '../storage/db.js';
 import { applyMigrations, applyScopedMigrations } from '../storage/migrate.js';
 import { createMeasurementEffectFixture } from '../test-support/load-effect.fixture.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
-import { recordWorkspaceOwnerMembership } from '../workspace-membership.js';
+import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 
 it('keeps the real MCP Item and Turn unchanged when session DELETE resets during close', async () => {
   const dataRoot = mkdtempSync(join(tmpdir(), 'load-cleanup-outcome-'));

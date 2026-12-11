@@ -63,7 +63,7 @@ import { managedThreadPolicy } from '../test-support/resource-policy.js';
 import { schedulerFixtureInput } from '../test-support/scheduler-admissions.js';
 import { createTestCoreDb, openTestNativeWorkspace } from '../test-support/store.js';
 import { readTestWorkspaceNotebookSelection } from '../test-support/workspace-notebook.js';
-import { recordWorkspaceOwnerMembership } from '../workspace-membership.js';
+import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import {
   beginWorkspaceDeletion,
   completeWorkspaceDeletion,

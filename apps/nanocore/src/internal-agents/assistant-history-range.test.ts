@@ -16,7 +16,7 @@ import {
   FIXTURE_LOCAL_USER_ID as LOCAL_USER_ID,
 } from '../test-support/local-user.js';
 import { notebookImportFixture } from '../test-support/notebook-import.js';
-import { recordWorkspaceOwnerMembership } from '../workspace-membership.js';
+import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import {
   assertConversationRetrievalTraceReadable,
   createAssistantHistory,

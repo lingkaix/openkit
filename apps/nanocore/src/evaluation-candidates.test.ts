@@ -23,7 +23,7 @@ import { type CoreDb, openCoreDb, openWorkspaceDb, type WorkspaceDb } from './st
 import { applyMigrations, applyScopedMigrations } from './storage/migrate.js';
 import { ensureLocalUser } from './test-support/local-user.js';
 import { workspaceMembershipDecisionFixture } from './test-support/resource-policy.js';
-import { recordWorkspaceOwnerMembership } from './workspace-membership.js';
+import { recordWorkspaceOwnerMembership } from './test-support/workspace-membership.js';
 import { removeWorkspaceMember } from './workspace-sharing.js';
 
 const roots: string[] = [];

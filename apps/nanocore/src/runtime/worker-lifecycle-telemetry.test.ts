@@ -19,7 +19,7 @@ import {
 } from '../test-support/native-environment.js';
 import { TEST_WORKER_RELEASE_IDENTITY } from '../test-support/release-identity.js';
 import { createTestQueueEntry } from '../test-support/scheduler-admissions.js';
-import { recordWorkspaceOwnerMembership } from '../workspace-membership.js';
+import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import { DeterministicAgentPreparationError } from './agent-preparation-error.js';
 import { requireSchedulerExecutionAttempt } from './execution-attempt-records.js';
 import { createConfiguredWorkerLifecycleRuntime } from './turn-executor-factory.js';

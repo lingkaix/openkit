@@ -17,7 +17,7 @@ import { createDemoStore } from './test-support/demo-store.js';
 import { testEntityId } from './test-support/entity-ids.js';
 import { ensureLocalUser } from './test-support/local-user.js';
 import { remoteMcpInvocation } from './test-support/remote-mcp-invocation.js';
-import { recordWorkspaceOwnerMembership } from './workspace-membership.js';
+import { recordWorkspaceOwnerMembership } from './test-support/workspace-membership.js';
 
 const appId = '00000000-0000-4000-a000-000000000001';
 const recordId = '00000000-0000-4000-a000-000000000002';

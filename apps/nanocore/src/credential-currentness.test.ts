@@ -21,7 +21,7 @@ import {
   deleteTestAuthSession,
   disposeTestStore,
 } from './test-support/store.js';
-import { recordWorkspaceOwnerMembership } from './workspace-membership.js';
+import { recordWorkspaceOwnerMembership } from './test-support/workspace-membership.js';
 import { createWorkspaceOperationImplementations } from './workspace-operation-implementations.js';
 
 interface CredentialFixture {

@@ -15,7 +15,7 @@ import { admitTestNativeEnvironmentForRoot } from './test-support/native-environ
 import { createNativeTaskAdmissionFixture } from './test-support/native-task-admission.js';
 import { operationRequest } from './test-support/operation-request.js';
 import { createTestCoreDb, disposeTestStore } from './test-support/store.js';
-import { recordWorkspaceOwnerMembership } from './workspace-membership.js';
+import { recordWorkspaceOwnerMembership } from './test-support/workspace-membership.js';
 
 vi.mock('./runtime/agent-environment.js', async (importOriginal) => {
   const actual = await importOriginal<typeof import('./runtime/agent-environment.js')>();

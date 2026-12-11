@@ -9,7 +9,7 @@ import { createAppWithLocalIdentity as createApp } from '../test-support/app.js'
 import { ensureLocalUser, FIXTURE_LOCAL_USER_ID } from '../test-support/local-user.js';
 import { managedThreadPolicy } from '../test-support/resource-policy.js';
 import { createTestStore, disposeTestStore } from '../test-support/store.js';
-import { recordWorkspaceOwnerMembership } from '../workspace-membership.js';
+import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 
 describe('raw Workspace configuration Policy edits', () => {
   it('requires the confirmed request path to remove a boundary but permits an unchanged Policy sibling', async () => {

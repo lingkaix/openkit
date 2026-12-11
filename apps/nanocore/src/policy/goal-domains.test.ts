@@ -22,7 +22,7 @@ import {
   releaseCommit,
 } from '../test-support/control-native-transport.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
-import { recordWorkspaceOwnerMembership } from '../workspace-membership.js';
+import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import { createGoalDomainPolicyService, type GoalDomainStatement } from './goal-domains.js';
 import { createGoalTaskPolicyService } from './goal-task-policy.js';
 import { PolicyInterception } from './interception.js';

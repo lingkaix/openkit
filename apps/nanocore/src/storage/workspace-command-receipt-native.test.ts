@@ -18,6 +18,7 @@ import { createDemoStore } from '../test-support/demo-store.js';
 import { serializeKnowledgePageFixture } from '../test-support/knowledge-page.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
 import { operationRequest } from '../test-support/operation-request.js';
+import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import * as membership from '../workspace-membership.js';
 import { shutdownControlStoreWorkerClient } from './control-store-worker-client.js';
 import { openCoreDb, openUserDb, openWorkspaceDb } from './db.js';
@@ -199,7 +200,7 @@ async function fixture(kind: Kind, coldUser = false) {
   const coreDb = openCoreDb(dataRoot);
   applyMigrations(coreDb);
   const userId = ensureLocalUser(coreDb);
-  membership.recordWorkspaceOwnerMembership({
+  recordWorkspaceOwnerMembership({
     coreDb,
     workspaceId: selectedWorkspace,
     ownerUserId: userId,

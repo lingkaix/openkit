@@ -18,7 +18,7 @@ import { applyMigrations } from './storage/migrate.js';
 import { createAppWithLocalIdentity as createApp } from './test-support/app.js';
 import { ensureLocalUser } from './test-support/local-user.js';
 import { createTestStore, disposeTestStore } from './test-support/store.js';
-import { recordWorkspaceOwnerMembership } from './workspace-membership.js';
+import { recordWorkspaceOwnerMembership } from './test-support/workspace-membership.js';
 
 /** The real public catalog and Kernel owners share definition identity without implicit data migration. */
 it('imports, pins, activates and restores a reusable definition through public operations', async () => {

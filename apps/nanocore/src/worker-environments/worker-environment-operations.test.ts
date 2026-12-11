@@ -65,7 +65,7 @@ import { recordTestNativeRuntimeTarget } from '../test-support/native-environmen
 import { operationRequest } from '../test-support/operation-request.js';
 import { testVolumeAllocation } from '../test-support/sandbox-volume-fixture.js';
 import { schedulerFixtureInput } from '../test-support/scheduler-admissions.js';
-import { recordWorkspaceOwnerMembership } from '../workspace-membership.js';
+import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import {
   admittedWorkerStoragePurgeDecisions,
   createWorkerEnvironmentOperations,

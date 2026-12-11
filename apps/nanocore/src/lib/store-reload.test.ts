@@ -66,7 +66,7 @@ import {
   captureWorkspaceSourceFixture,
   readWorkspaceSourceFixture,
 } from '../test-support/workspace-source.js';
-import { recordWorkspaceOwnerMembership } from '../workspace-membership.js';
+import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import { FsStore } from './store.js';
 
 // Reopen and corruption fixtures must not race a retained worker handle.

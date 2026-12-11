@@ -13,7 +13,7 @@ import { ensureLocalUser } from '../test-support/local-user.js';
 import { createTestCoreDb, disposeTestStore } from '../test-support/store.js';
 import { markThreadRead, readThreadReceiptMembership } from '../thread-read-state.js';
 import { readThreadTimeline } from '../thread-timeline.js';
-import { recordWorkspaceOwnerMembership } from '../workspace-membership.js';
+import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import * as immutableOwner from './immutable-content.js';
 import type { ThreadTimelineSnapshot } from './workspace-file-records.js';
 

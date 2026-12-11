@@ -14,7 +14,7 @@ import {
 } from './storage/control-store-worker-client.js';
 import { ensureLocalUser } from './test-support/local-user.js';
 import { createTestCoreDb, createTestStore, disposeTestStore } from './test-support/store.js';
-import { recordWorkspaceOwnerMembership } from './workspace-membership.js';
+import { recordWorkspaceOwnerMembership } from './test-support/workspace-membership.js';
 
 const workspaceId = allocateEntityId('ws');
 const siblingId = allocateEntityId('ws');

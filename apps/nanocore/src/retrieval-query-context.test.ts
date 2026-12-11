@@ -52,7 +52,7 @@ import { shutdownTestStoreWorker } from './test-support/store.js';
 import { readTestWorkspaceNotebookSelection } from './test-support/workspace-notebook.js';
 import { corruptTestWorkspaceNotebookCommit } from './test-support/workspace-notebook-corruption.js';
 import { captureWorkspaceSourceFixture } from './test-support/workspace-source.js';
-import { recordWorkspaceOwnerMembership } from './workspace-membership.js';
+import { recordWorkspaceOwnerMembership } from './test-support/workspace-membership.js';
 
 const ACTOR = {
   kind: 'user',

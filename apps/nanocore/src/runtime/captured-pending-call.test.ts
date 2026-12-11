@@ -44,7 +44,7 @@ import { createEncryptedFileVaultBackend } from '../vault/vault-encrypted-file-b
 import { createVaultGrant } from '../vault/vault-grants.js';
 import { createVaultReference } from '../vault/vault-references.js';
 import * as workerMcpRoutes from '../worker-mcp-routes.js';
-import { recordWorkspaceOwnerMembership } from '../workspace-membership.js';
+import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import { recordAgentEnvironmentPackageSnapshot } from './aep-snapshot-ledger.js';
 import {
   admitCapturedPendingCall,

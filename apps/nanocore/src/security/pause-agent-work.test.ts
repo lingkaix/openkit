@@ -10,7 +10,7 @@ import { createApp } from '../test-support/app.js';
 import { createDemoStore, DEMO_WORKSPACE_ID } from '../test-support/demo-store.js';
 import { ensureLocalUser, FIXTURE_LOCAL_USER_ID } from '../test-support/local-user.js';
 import { closeTestCoreDb, createTestCoreDb } from '../test-support/store.js';
-import { recordWorkspaceOwnerMembership } from '../workspace-membership.js';
+import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 
 it('persists administrator pause/unpause, loads it at boot, raises R1, and keeps reads/configuration available', async () => {
   const root = mkdtempSync(join(tmpdir(), 'persistent-agent-pause-'));

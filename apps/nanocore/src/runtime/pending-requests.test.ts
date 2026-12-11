@@ -32,7 +32,7 @@ import {
 import { operationRequest } from '../test-support/operation-request.js';
 import { readRetainedBodyBytes } from '../test-support/retained-body-observation.js';
 import { createTestStore } from '../test-support/store.js';
-import { recordWorkspaceOwnerMembership } from '../workspace-membership.js';
+import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import { mcpToolArgumentsContentDigest } from './mcp-tool-schema-snapshots.js';
 import { TurnStartValidationError } from './orchestrator.js';
 import {

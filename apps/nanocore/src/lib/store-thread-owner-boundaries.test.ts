@@ -37,7 +37,7 @@ import {
   disposeTestStore,
   shutdownTestStoreWorker,
 } from '../test-support/store.js';
-import { recordWorkspaceOwnerMembership } from '../workspace-membership.js';
+import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import { FsStore } from './store.js';
 
 const actor = { kind: 'user', id: FIXTURE_LOCAL_USER_ID } as const;

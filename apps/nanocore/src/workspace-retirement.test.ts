@@ -66,7 +66,7 @@ import { workspaceMembershipDecisionFixture } from './test-support/resource-poli
 import { createTestQueueEntry } from './test-support/scheduler-admissions.js';
 import { createTestStore } from './test-support/store.js';
 import { createWorkspaceDeletionRequest } from './workspace-deletion-request.js';
-import { recordWorkspaceOwnerMembership } from './workspace-membership.js';
+import { recordWorkspaceOwnerMembership } from './test-support/workspace-membership.js';
 import { createWorkspaceInvitation } from './workspace-sharing.js';
 
 const OPERATION = 'workspace.retire-quarantined';

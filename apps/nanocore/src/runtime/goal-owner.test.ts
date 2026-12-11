@@ -43,7 +43,7 @@ import { testEntityId } from '../test-support/entity-ids.js';
 import { testGoalDomainProposal } from '../test-support/goal-domain.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
 import { testVolumeAllocation } from '../test-support/sandbox-volume-fixture.js';
-import { recordWorkspaceOwnerMembership } from '../workspace-membership.js';
+import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import { considerGoal, createGoalCoordinator, createGoalTools } from './goal-coordinator.js';
 import {
   advanceGoalRevision,

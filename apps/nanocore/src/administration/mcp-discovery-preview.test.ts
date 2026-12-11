@@ -26,7 +26,7 @@ import { getVaultGrant } from '../vault/vault-grants.js';
 import { createVaultUnlockState } from '../vault/vault-unlock-state.js';
 import { listVaultUseRecords } from '../vault/vault-use-records.js';
 import { listVaultInjectionReceipts } from '../vault-injection-receipts.js';
-import { recordWorkspaceOwnerMembership } from '../workspace-membership.js';
+import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 
 // F1 fault-owner adapter: the same real after-INSERT rollback seam as the sealed
 // standalone-Audit observer, scoped to this original preview identity and otherwise disarmed.

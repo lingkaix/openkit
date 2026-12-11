@@ -17,7 +17,7 @@ import {
   FIXTURE_LOCAL_USER_ID as LOCAL_USER_ID,
 } from './test-support/local-user.js';
 import { disposeTestStore } from './test-support/store.js';
-import { recordWorkspaceOwnerMembership } from './workspace-membership.js';
+import { recordWorkspaceOwnerMembership } from './test-support/workspace-membership.js';
 
 const corpus = JSON.parse(
   readFileSync(new URL('../../../tests/fixtures/large-context/cases.json', import.meta.url), 'utf8')

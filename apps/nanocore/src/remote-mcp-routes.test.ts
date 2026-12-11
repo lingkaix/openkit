@@ -52,7 +52,7 @@ import { schedulerFixtureInput } from './test-support/scheduler-admissions.js';
 import { createTestStore } from './test-support/store.js';
 import * as materialOwners from './workspace-materials.js';
 import { createWorkspaceMaterial, saveWorkspaceMaterialRevision } from './workspace-materials.js';
-import { recordWorkspaceOwnerMembership } from './workspace-membership.js';
+import { recordWorkspaceOwnerMembership } from './test-support/workspace-membership.js';
 
 interface PreparedRemoteBase {
   dataRoot: string;

@@ -25,7 +25,7 @@ import { createApp } from './test-support/app.js';
 import { ensureLocalUser, FIXTURE_LOCAL_USER_ID } from './test-support/local-user.js';
 import { operationRequest } from './test-support/operation-request.js';
 import { closeTestCoreDb, createTestCoreDb, createTestWorkspaceDb } from './test-support/store.js';
-import { recordWorkspaceOwnerMembership } from './workspace-membership.js';
+import { recordWorkspaceOwnerMembership } from './test-support/workspace-membership.js';
 
 const OTHER_USER_ID = 'usr_00000000-0000-73d4-904a-d4c4b905df7c';
 const STAMP = '2026-09-14T00:00:00.000Z';

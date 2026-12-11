@@ -233,7 +233,7 @@ import {
   registerWorkerMcpRoutes,
   reviewCapturedMcpPolicy,
 } from './worker-mcp-routes.js';
-import { recordWorkspaceOwnerMembership } from './workspace-membership.js';
+import { recordWorkspaceOwnerMembership } from './test-support/workspace-membership.js';
 import { resolveWorkspaceMembershipRelation } from './workspace-sharing.js';
 
 /** Supplies the MCP fixture's selected Worker and original request to the native command owner. */

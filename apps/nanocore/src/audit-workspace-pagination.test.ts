@@ -29,7 +29,7 @@ import {
   createTestStore,
   createTestWorkspaceDb,
 } from './test-support/store.js';
-import { recordWorkspaceOwnerMembership } from './workspace-membership.js';
+import { recordWorkspaceOwnerMembership } from './test-support/workspace-membership.js';
 
 const OWNER_ID = 'usr_00000000-0000-7000-8000-000000000001';
 const TOKEN_EXPIRY = '2999-01-01T00:00:00.000Z';

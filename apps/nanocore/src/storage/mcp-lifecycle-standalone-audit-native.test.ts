@@ -23,7 +23,7 @@ import { createMcpHttpStub } from '../test-support/mcp-http-stub.js';
 import { operationRequest } from '../test-support/operation-request.js';
 import { closeTestCoreDb, createTestCoreDb, createTestWorkspaceDb } from '../test-support/store.js';
 import { createVaultUnlockState } from '../vault/vault-unlock-state.js';
-import { recordWorkspaceOwnerMembership } from '../workspace-membership.js';
+import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import {
   ControlScalarTextSchema,
   commandInputHash,

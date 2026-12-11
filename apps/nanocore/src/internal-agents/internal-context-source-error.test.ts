@@ -25,7 +25,7 @@ import { serializeKnowledgePageFixture } from '../test-support/knowledge-page.js
 import { ensureLocalUser } from '../test-support/local-user.js';
 import { createTestServerWorkStore } from '../test-support/server-work-store.js';
 import { shutdownTestStoreWorker } from '../test-support/store.js';
-import { recordWorkspaceOwnerMembership } from '../workspace-membership.js';
+import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import { openAssistantTimeline } from './assistant-timeline.js';
 import { runInternalAgentLoop } from './internal-agent-loop.js';
 import { readInternalContextEvidence } from './internal-context-evidence.js';

@@ -33,7 +33,7 @@ import { operationRequest } from '../test-support/operation-request.js';
 import { createTestStore } from '../test-support/store.js';
 import { readTestWorkspaceNotebookSelection } from '../test-support/workspace-notebook.js';
 import { corruptTestWorkspaceNotebookCommit } from '../test-support/workspace-notebook-corruption.js';
-import { recordWorkspaceOwnerMembership } from '../workspace-membership.js';
+import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import {
   getControlStoreWorkerClient,
   shutdownControlStoreWorkerClient,

@@ -32,7 +32,7 @@ import {
 } from './test-support/native-environment.js';
 import { operationRequest } from './test-support/operation-request.js';
 import { initializeTestCore } from './test-support/store.js';
-import { recordWorkspaceOwnerMembership } from './workspace-membership.js';
+import { recordWorkspaceOwnerMembership } from './test-support/workspace-membership.js';
 
 /**
  * Creates a temporary NanoCore data root with one runtime config.

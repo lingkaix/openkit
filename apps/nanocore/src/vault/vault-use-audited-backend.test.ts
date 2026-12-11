@@ -41,7 +41,7 @@ import { resolveAgentEnvironmentPackage } from '../test-support/prepared-agent-e
 import { schedulerFixtureInput } from '../test-support/scheduler-admissions.js';
 import { getVaultInjectionPlan, listVaultInjectionPlans } from '../vault-injection-plans.js';
 import { listVaultInjectionReceipts } from '../vault-injection-receipts.js';
-import { recordWorkspaceOwnerMembership } from '../workspace-membership.js';
+import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import { createLockedVaultBackend, VaultBackendError } from './vault-backend.js';
 import { createEncryptedFileVaultBackend } from './vault-encrypted-file-backend.js';
 import { createVaultGrant, getVaultGrant, revokeVaultGrant } from './vault-grants.js';

@@ -8,7 +8,7 @@ import { FIXTURE_LOCAL_USER_ID } from '../test-support/local-user.js';
 import { traceMainIo, traceMainIoControls } from '../test-support/main-io-trace.js';
 import { createS5LiveCoreFixture } from '../test-support/native-task-admission.js';
 import { withStockNanoHostStopPeer } from '../test-support/stock-nanohost-peer.js';
-import { recordWorkspaceOwnerMembership } from '../workspace-membership.js';
+import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import { serverStoragePath } from './db.js';
 import { ControlHarnessLifecycleInputSchema } from './harness-lifecycle-codecs.js';
 

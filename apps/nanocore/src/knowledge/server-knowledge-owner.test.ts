@@ -11,7 +11,7 @@ import { openCoreDb } from '../storage/db.js';
 import { applyMigrations } from '../storage/migrate.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
 import { captureWorkspaceSourceFixture } from '../test-support/workspace-source.js';
-import { recordWorkspaceOwnerMembership } from '../workspace-membership.js';
+import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import { KnowledgeNotebook } from './notebook.js';
 import { parseOkfDocument, validateOpenKitKnowledgeProfile } from './okf.js';
 import {

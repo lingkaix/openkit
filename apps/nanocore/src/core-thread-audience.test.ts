@@ -19,7 +19,7 @@ import { recordTestExecutionAttempt } from './test-support/execution-attempt.js'
 import { ensureLocalUser } from './test-support/local-user.js';
 import { operationRequest } from './test-support/operation-request.js';
 import { schedulerFixtureInput } from './test-support/scheduler-admissions.js';
-import { recordWorkspaceOwnerMembership } from './workspace-membership.js';
+import { recordWorkspaceOwnerMembership } from './test-support/workspace-membership.js';
 
 const STAMP = '2026-09-14T00:00:00.000Z';
 const TOKEN_EXPIRY = '2999-01-01T00:00:00.000Z';

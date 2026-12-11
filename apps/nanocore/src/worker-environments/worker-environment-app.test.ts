@@ -53,10 +53,8 @@ import { createNativeTaskAdmissionFixture } from '../test-support/native-task-ad
 import { operationRequest } from '../test-support/operation-request.js';
 import { TEST_WORKER_RELEASE_IDENTITY } from '../test-support/release-identity.js';
 import { remoteMcpInvocation } from '../test-support/remote-mcp-invocation.js';
-import {
-  ensureUserQuickChatWorkspace,
-  recordWorkspaceOwnerMembership,
-} from '../workspace-membership.js';
+import { ensureUserQuickChatWorkspace } from '../workspace-membership.js';
+import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 
 const OWNER_SESSION_HEADER = 'x-openkit-worker-environment-owner-session';
 const AGENT_ID = 'agent_codex_host';

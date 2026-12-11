@@ -24,7 +24,7 @@ import { admitTestNativeEnvironmentForRoot } from './test-support/native-environ
 import { createNativeTaskAdmissionFixture } from './test-support/native-task-admission.js';
 import { operationRequest } from './test-support/operation-request.js';
 import { createTestCoreDb, disposeTestStore } from './test-support/store.js';
-import { recordWorkspaceOwnerMembership } from './workspace-membership.js';
+import { recordWorkspaceOwnerMembership } from './test-support/workspace-membership.js';
 
 // Freeze baseline: 3c346f074353ba0b8ee5bd9406b704746158e04c.
 // Intended placement: apps/nanocore/src/sec-report-e8.test.ts.

@@ -16,7 +16,7 @@ import {
 } from '../test-support/native-environment.js';
 import { schedulerFixtureInput } from '../test-support/scheduler-admissions.js';
 import { createTestCoreDb, disposeTestStore } from '../test-support/store.js';
-import { recordWorkspaceOwnerMembership } from '../workspace-membership.js';
+import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 
 it('seeds Native image defaults and target evidence on the admitted owner', async () => {
   const root = mkdtempSync(join(tmpdir(), 'openkit-test-native-owner-'));

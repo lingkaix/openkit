@@ -14,7 +14,7 @@ import { openCoreDb, openWorkspaceDb } from '../storage/db.js';
 import { applyMigrations } from '../storage/migrate.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
 import { createTestStore, disposeTestStore } from '../test-support/store.js';
-import { recordWorkspaceOwnerMembership } from '../workspace-membership.js';
+import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import { executeGoalOperation, readGoalView } from './goal-owner.js';
 import { projectApprovalEffect } from './pending-request-disclosure.js';
 import { readPendingRequest } from './pending-requests.js';

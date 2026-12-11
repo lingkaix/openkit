@@ -271,7 +271,7 @@ import {
   saveWorkspaceMaterialRevision,
   selectQueuedThreadMaterialRevision,
 } from '../workspace-materials.js';
-import { recordWorkspaceOwnerMembership } from '../workspace-membership.js';
+import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import * as snapshotLedger from './aep-snapshot-ledger.js';
 import { requireAgentEnvironmentPackageSnapshot } from './aep-snapshot-ledger.js';
 import type { ResolveAgentEnvironmentPackageInput } from './agent-environment.js';

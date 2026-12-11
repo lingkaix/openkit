@@ -41,7 +41,7 @@ import { recordTestNativeRuntimeTarget } from '../test-support/native-environmen
 import { createTestHarnessOnReadySandbox } from '../test-support/sandbox-volume-fixture.js';
 import { schedulerFixtureInput } from '../test-support/scheduler-admissions.js';
 import { readAdmittedTestNanoHostRefusing } from '../test-support/tail-port-a.js';
-import { recordWorkspaceOwnerMembership } from '../workspace-membership.js';
+import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import { EXECUTION_ATTEMPT_BUDGET_MS } from './execution-attempt-records.js';
 import {
   copyNanoHostMeasuredHarnessIdentity,

@@ -24,7 +24,7 @@ import {
   createTestCoreDb,
   openTestNativeWorkspace,
 } from '../test-support/store.js';
-import { recordWorkspaceOwnerMembership } from '../workspace-membership.js';
+import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import { PiAiGatewayClient } from './pi-ai-client.js';
 import type { RawModelOutputPosition } from './raw-provider-output.js';
 

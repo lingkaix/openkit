@@ -14,7 +14,7 @@ import { createDemoStore } from '../test-support/demo-store.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
 import { admitTestNativeEnvironmentForRoot } from '../test-support/native-environment.js';
 import { closeTestCoreDb, createTestCoreDb, disposeTestStore } from '../test-support/store.js';
-import { recordWorkspaceOwnerMembership } from '../workspace-membership.js';
+import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import { resolveAgentEnvironmentPackage } from './agent-environment.js';
 import { materializeWorkspaceRootsForTurn } from './turn-workspace-context.js';
 

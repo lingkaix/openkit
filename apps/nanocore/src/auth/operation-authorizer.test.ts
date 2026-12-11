@@ -57,7 +57,7 @@ import { workspaceMembershipDecisionFixture } from '../test-support/resource-pol
 import { schedulerFixtureInput } from '../test-support/scheduler-admissions.js';
 import { createTestStore } from '../test-support/store.js';
 import { createWorkerEnvironmentOperations } from '../worker-environments/worker-environment-operations.js';
-import { recordWorkspaceOwnerMembership } from '../workspace-membership.js';
+import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import {
   acceptWorkspaceInvitation,
   beginWorkspaceDeletion,

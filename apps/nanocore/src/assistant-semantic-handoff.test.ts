@@ -80,7 +80,7 @@ import { asPiAiGatewayClientDouble } from './test-support/pi-ai-gateway-client-d
 import { createTestQueueEntry } from './test-support/scheduler-admissions.js';
 import { createTestServerWorkStore } from './test-support/server-work-store.js';
 import { shutdownTestStoreWorker } from './test-support/store.js';
-import { recordWorkspaceOwnerMembership } from './workspace-membership.js';
+import { recordWorkspaceOwnerMembership } from './test-support/workspace-membership.js';
 
 // Storage 65: accepted queued work must not retain an invocation-owned Main reader.
 const queuedTaskReaders = vi.hoisted(() => ({

@@ -26,7 +26,7 @@ import { ensureLocalUser } from '../test-support/local-user.js';
 // Real native admission, Source publication, Storage and Notebook editor surround one role double.
 import { createTestServerWorkStore } from '../test-support/server-work-store.js';
 import { shutdownTestStoreWorker } from '../test-support/store.js';
-import { recordWorkspaceOwnerMembership } from '../workspace-membership.js';
+import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import {
   type KnowledgeMaintenanceDependencies,
   prepareKnowledgeMaintenance,

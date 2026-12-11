@@ -22,7 +22,7 @@ import {
   createWorkspaceDeletionRequest,
   readWorkspaceDeletionRequest,
 } from './workspace-deletion-request.js';
-import { recordWorkspaceOwnerMembership } from './workspace-membership.js';
+import { recordWorkspaceOwnerMembership } from './test-support/workspace-membership.js';
 
 const USER_IDS = {
   owner: testEntityId('usr', 'equal-owner'),

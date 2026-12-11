@@ -100,7 +100,7 @@ import {
   mutateQuiescentCheckpoint,
   TASK_DURABLE_ADMISSION_CASES,
 } from './test-support/task-durable-admission-case.js';
-import { recordWorkspaceOwnerMembership } from './workspace-membership.js';
+import { recordWorkspaceOwnerMembership } from './test-support/workspace-membership.js';
 
 /** Models an accepted completed Worker over real Core preparation without physical Native effects. */
 class CompletingTurnExecutor extends SimulatedTurnExecutor {

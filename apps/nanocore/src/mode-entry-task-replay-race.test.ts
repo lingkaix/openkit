@@ -26,7 +26,7 @@ import {
   createTestWorkspaceDb,
   disposeTestStore,
 } from './test-support/store.js';
-import { recordWorkspaceOwnerMembership } from './workspace-membership.js';
+import { recordWorkspaceOwnerMembership } from './test-support/workspace-membership.js';
 
 vi.mock('./runtime/agent-environment.js', async (importOriginal) => {
   const actual = await importOriginal<typeof import('./runtime/agent-environment.js')>();

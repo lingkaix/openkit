@@ -74,7 +74,7 @@ import {
   TEST_CREATE_RECEIPT_STORE_ID,
 } from '../test-support/stock-nanohost-peer.js';
 import { getVaultInjectionReceipt } from '../vault-injection-receipts.js';
-import { recordWorkspaceOwnerMembership } from '../workspace-membership.js';
+import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import {
   localCoreJournalIntent,
   sandboxReleaseRefusalExecutionId,

@@ -20,7 +20,7 @@ import {
 } from './test-support/native-environment.js';
 import { operationRequest } from './test-support/operation-request.js';
 import { createTestCoreDb, createTestWorkspaceDb, disposeTestStore } from './test-support/store.js';
-import { recordWorkspaceOwnerMembership } from './workspace-membership.js';
+import { recordWorkspaceOwnerMembership } from './test-support/workspace-membership.js';
 
 const WORKSPACE_ID = 'ws_00000000-0000-7000-8000-000000000001';
 const THREAD_ID = 'th_00000000-0000-7000-8000-000000000001';

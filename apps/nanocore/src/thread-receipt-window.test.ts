@@ -14,7 +14,7 @@ import {
   createTestStore,
   disposeTestStore,
 } from './test-support/store.js';
-import { recordWorkspaceOwnerMembership } from './workspace-membership.js';
+import { recordWorkspaceOwnerMembership } from './test-support/workspace-membership.js';
 
 // RECEIPT-SHAPE step1 operation contract: public routes, real producer and native FULL ACK.
 // Gray-box observations call originals; only deliberate authority/source faults are injected.

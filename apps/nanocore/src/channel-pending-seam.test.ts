@@ -58,7 +58,7 @@ import {
   managedThreadPolicy,
   workspaceMembershipDecisionFixture,
 } from './test-support/resource-policy.js';
-import { recordWorkspaceOwnerMembership } from './workspace-membership.js';
+import { recordWorkspaceOwnerMembership } from './test-support/workspace-membership.js';
 import { removeWorkspaceMember } from './workspace-sharing.js';
 
 // Intercept the real Worker's genuine post-commit enqueue ACK only. The

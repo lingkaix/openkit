@@ -20,7 +20,7 @@ import {
   FIXTURE_LOCAL_USER_ID as LOCAL_USER_ID,
 } from '../test-support/local-user.js';
 import { operationRequest } from '../test-support/operation-request.js';
-import { recordWorkspaceOwnerMembership } from '../workspace-membership.js';
+import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import { KnowledgeNotebook } from './notebook.js';
 import { remintPortableWorkspaceNotebookPages } from './notebook-workspace-portability.js';
 import { readWorkspaceNotebookSelection } from './notebook-workspace-selection.js';

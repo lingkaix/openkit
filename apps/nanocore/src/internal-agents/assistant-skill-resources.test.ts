@@ -25,7 +25,7 @@ import { applyMigrations } from '../storage/migrate.js';
 import { AssistantSkillAdmissionSchema } from '../storage/work-observations.js';
 import { testEntityId } from '../test-support/entity-ids.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
-import { recordWorkspaceOwnerMembership } from '../workspace-membership.js';
+import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import {
   AssistantSkillReadInputSchema,
   AssistantSkillResourceError,

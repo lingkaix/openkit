@@ -15,7 +15,7 @@ import {
   disposeTestStore,
 } from './test-support/store.js';
 import { markThreadRead, readThreadReadState } from './thread-read-state.js';
-import { recordWorkspaceOwnerMembership } from './workspace-membership.js';
+import { recordWorkspaceOwnerMembership } from './test-support/workspace-membership.js';
 
 // Dispatch acceptance: at most one complete history body traversal per receipt request.
 // Exact identities and refusal semantics: User-owned Read Receipts in

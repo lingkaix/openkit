@@ -32,7 +32,7 @@ import { createKnowledgeAnswerApp } from './test-support/knowledge-agent.js';
 import { serializeKnowledgePageFixture } from './test-support/knowledge-page.js';
 import { ensureLocalUser } from './test-support/local-user.js';
 import { readTestWorkspaceNotebookSelection } from './test-support/workspace-notebook.js';
-import { recordWorkspaceOwnerMembership } from './workspace-membership.js';
+import { recordWorkspaceOwnerMembership } from './test-support/workspace-membership.js';
 
 /** One real isolated Knowledge authority, with explicit membership rather than changed fixture defaults. */
 async function fixture(member = true, citedAnswer = false) {
