@@ -42,7 +42,10 @@ async fn older_epoch_delete_on_a_successor_fails_without_effect() {
     const ORIGIN: &str = "hepoch_019af583-ffff-7abc-8123-456789abcdef";
     const PATH: &str = "/api/nanohost/transport/effects/sandbox.delete";
     let root = S6Root::new("older-epoch-delete-no-effect");
-    let (coordinator, worktree) = EpochCoordinator::collection_fixture_for(&root.0, VECTOR_NH_NAME);
+    let (mut coordinator, worktree) =
+        EpochCoordinator::collection_fixture_for(&root.0, VECTOR_NH_NAME);
+    // A live member monitor, as in the other Host session witnesses; otherwise readiness fails.
+    coordinator.fixture_invalidation_reports(&root.0);
     let retained = worktree.join("retained.txt");
     let bytes = b"keep the current writer's bytes\n";
     fs::write(&retained, bytes).unwrap();
