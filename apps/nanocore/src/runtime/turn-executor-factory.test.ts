@@ -14702,9 +14702,12 @@ describe('createConfiguredTurnExecutor', () => {
             lifecycle_state = 'failed', health_state = 'unknown', drain_state = 'draining',
             cleanup_state = 'unknown' WHERE sandbox_runtime_id = ?`)
               .run(incarnation);
+            // A pre-witness session cannot have an original placement that names a physical Epoch.
             sqlite
               .prepare(
-                "UPDATE worker_backend_sessions SET origin_physical_epoch = 'pre-witness' WHERE attempt_id = ?"
+                `UPDATE worker_backend_sessions
+                 SET origin_physical_epoch = 'pre-witness', original_placement_json = NULL
+                 WHERE attempt_id = ?`
               )
               .run(first.attemptId);
           });
