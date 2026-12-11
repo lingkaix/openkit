@@ -5104,6 +5104,40 @@ class ControlStoreWorkerClient {
           },
           harnessLifecycle: async (input) => {
             if (
+              input.kind === 'sandbox.remove-by-binding' ||
+              input.kind === 'sandbox.remove-for-harness'
+            ) {
+              const original = structuredClone(input);
+              const reference = original.proof?.workspaceCleanupReceipts[0];
+              if (!reference) return 'incomplete';
+              const attemptId = reference.attemptId;
+              const retained = read((sqlite) =>
+                readers.getWorkerBackendSession({ sqlite }, attemptId)
+              );
+              if (
+                retained.state !== 'ready' ||
+                !retained.value ||
+                retained.value.workspaceId !== reference.receipt.step.execution.owner.workspaceId
+              )
+                return 'incomplete';
+              const value = await withCoreHold((coreIdentity) =>
+                withWorkspaceForAttempt(
+                  attemptId,
+                  async (workspaceIdentity) =>
+                    (
+                      await write({
+                        kind: 'harness-turn-lifecycle',
+                        input: original,
+                        coreIdentity,
+                        workspaceIdentity,
+                      })
+                    ).value
+                )
+              );
+              if (value === 'released' || value === 'incomplete') return value;
+              throw new ControlStoreWorkerError('integrity', 'unknown');
+            }
+            if (
               input.kind === 'session-binding.open' ||
               input.kind === 'runtime.create' ||
               input.kind === 'sandbox.seal-stopped-ingress' ||

@@ -78,6 +78,14 @@ export function nanoHostPhysicalCleanupFenceRef(
     : `worker-backend:${attempt.attemptId}:${cleanup.observedAt}`;
 }
 
+/** Reference the admitted writer resolves in the original pinned Workspace. */
+export const NanoHostWorkspaceCleanupProofSchema = z.strictObject({
+  kind: z.literal('workspace-cleaned'),
+  step: workspaceCleanupStepRef,
+  invocationId: z.string().min(1),
+});
+export type NanoHostWorkspaceCleanupProof = z.output<typeof NanoHostWorkspaceCleanupProofSchema>;
+
 /** Retained recovery and liveness proof for a submitted NanoHost lease. */
 export const NanoHostWorkerRecoveryState = z.strictObject({
   version: z.literal(1),
@@ -96,16 +104,9 @@ export const NanoHostWorkerRecoveryState = z.strictObject({
   cleanupOccurrence: NanoHostCleanupOccurrenceSchema.optional(),
   cleanupUnknownAt: nanoHostRecoveryClockSchema.optional(),
   physicalCleanup: nanoHostPhysicalCleanupSchema.optional(),
+  workspaceCleanup: NanoHostWorkspaceCleanupProofSchema.optional(),
 });
 export type NanoHostWorkerRecoveryState = z.output<typeof NanoHostWorkerRecoveryState>;
-
-/** Reference the admitted writer resolves in the original pinned Workspace. */
-export const NanoHostWorkspaceCleanupProofSchema = z.strictObject({
-  kind: z.literal('workspace-cleaned'),
-  step: workspaceCleanupStepRef,
-  invocationId: z.string().min(1),
-});
-export type NanoHostWorkspaceCleanupProof = z.output<typeof NanoHostWorkspaceCleanupProofSchema>;
 
 /** Private reference to an original Harness command, independently read by the deciding writer. */
 export const NanoHostHarnessCloseProofSchema = z.strictObject({

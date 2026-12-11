@@ -2284,8 +2284,20 @@ function applyNanoHostOwnerMutation(
       )
         throw new ControlProductPreconditionError();
       const value = applyControlHarnessLifecycle({ sqlite }, mutation.input);
+      if (
+        mutation.input.kind === 'sandbox.remove-by-binding' ||
+        mutation.input.kind === 'sandbox.remove-for-harness'
+      ) {
+        return { kind: mutation.kind, value: 'incomplete' };
+      }
       if (mutation.input.kind === 'sandbox.reserve-delete-repeat') {
-        if (typeof value !== 'string' || value === 'settled' || value === 'replayed') {
+        if (
+          typeof value !== 'string' ||
+          value === 'settled' ||
+          value === 'replayed' ||
+          value === 'released' ||
+          value === 'incomplete'
+        ) {
           throw new ControlProductPreconditionError();
         }
         return { kind: mutation.kind, value };
@@ -2296,12 +2308,51 @@ function applyNanoHostOwnerMutation(
     case 'harness-turn-lifecycle':
       return withNanoHostCore(owner, mutation.coreIdentity, (coreDb) => {
         const input = mutation.input;
-        const value =
+        if (
+          input.kind === 'sandbox.remove-by-binding' ||
+          input.kind === 'sandbox.remove-for-harness'
+        ) {
+          const workspaceId =
+            input.proof?.workspaceCleanupReceipts[0]?.receipt.step.execution.owner.workspaceId;
+          if (!mutation.workspaceIdentity || !workspaceId)
+            return { kind: mutation.kind, value: 'incomplete' };
+          const value = withCurrentPeerRead(
+            workspaceDbPath(coreDb.dataRoot, workspaceId),
+            mutation.workspaceIdentity,
+            (peer) =>
+              peer
+                .transaction(() =>
+                  applyControlHarnessLifecycle({ sqlite }, input, {
+                    coreDb,
+                    releaseWorkspace: bindWorkspaceSqlite(peer, coreDb.dataRoot, workspaceId),
+                    readReleaseHostProof: (sessions, proof) =>
+                      applyOriginalNanoHostRetirement(
+                        coreDb,
+                        { sqlite },
+                        {
+                          kind: 'sandbox.read-held-release',
+                          workspace: bindWorkspaceSqlite(peer, coreDb.dataRoot, workspaceId),
+                          sessions,
+                          proof,
+                        }
+                      ) ?? false,
+                  })
+                )
+                .deferred()
+          );
+          if (value !== 'released' && value !== 'incomplete')
+            throw new ControlProductPreconditionError();
+          return { kind: mutation.kind, value };
+        }
+        if (
           input.kind === 'sandbox.seal-stopped-ingress' ||
           input.kind === 'worker-retirement.cover' ||
           input.kind === 'sandbox.dispose-idle-members'
-            ? applyOriginalNanoHostRetirement(coreDb, { sqlite }, input)
-            : applyControlHarnessLifecycle({ sqlite }, input, { coreDb });
+        ) {
+          applyOriginalNanoHostRetirement(coreDb, { sqlite }, input);
+          return { kind: mutation.kind, value: null };
+        }
+        const value = applyControlHarnessLifecycle({ sqlite }, input, { coreDb });
         if (value === undefined) throw new ControlProductPreconditionError();
         return { kind: mutation.kind, value };
       });

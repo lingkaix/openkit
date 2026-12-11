@@ -68,6 +68,7 @@ import {
   ControlProductPreconditionError,
 } from './control-store-product-records.js';
 import type { CoreDb, WorkspaceDb } from './db.js';
+import { commitInSingleFileTransaction } from './lifecycle-commit-p03.js';
 import { ServerOwnerAdmissionError } from './migrate.js';
 import {
   type NanoHostCleanupOccurrence,
@@ -1025,7 +1026,22 @@ export function matchesNanoHostCleanupInspection(
     proof.step.execution.owner.workspaceId !== session.workspaceId
   )
     return false;
-  const inspection = readExecutionJournalInvocation(db, proof.step);
+  let inspection: ReturnType<typeof readExecutionJournalInvocation>;
+  try {
+    inspection = readExecutionJournalInvocation(db, proof.step);
+  } catch (error) {
+    // A missing root or step parses as an absent row, not a malformed retained invocation.
+    if (
+      error instanceof z.ZodError &&
+      error.issues.length === 1 &&
+      error.issues.some(
+        (issue) =>
+          issue.code === 'invalid_type' && issue.expected === 'object' && issue.path.length === 0
+      )
+    )
+      return false;
+    throw error;
+  }
   const { control, carriage } = inspection;
   return (
     inspection.state === state &&
@@ -1131,6 +1147,7 @@ export function readNanoHostRecoveryLease(sqlite: Database.Database, lease: Nano
   const {
     version: _version,
     physicalCleanup: _physicalCleanup,
+    workspaceCleanup: _workspaceCleanup,
     cleanupUnknownAt: _cleanupUnknownAt,
     cleanupOccurrence: _cleanupOccurrence,
     ...liveness
@@ -1705,39 +1722,47 @@ export function applyNanoHostRecoveryMutation(
       if (!proved || !verifyOriginalPlacement?.(session))
         throw new Error('NanoHost recovery cleanup has no exact original physical result.');
     }
-    return sqlite.transaction(() => {
-      const recovered =
-        input.toState === 'physical-cleaned' &&
-        input.cleanupResult &&
-        session.state === 'cleanup-failed';
-      if (recovered)
-        transitionWorkerBackendSessionState(owner, {
+    return commitInSingleFileTransaction(
+      sqlite,
+      () => ({ kind: 'proceed', evidence: null }),
+      () => {},
+      () => {
+        const recovered =
+          input.toState === 'physical-cleaned' &&
+          input.cleanupResult &&
+          session.state === 'cleanup-failed';
+        if (recovered)
+          transitionWorkerBackendSessionState(owner, {
+            ...key,
+            fromState: 'cleanup-failed',
+            toState: 'cleanup-pending',
+          });
+        const changed = transitionWorkerBackendSessionState(owner, {
           ...key,
-          fromState: 'cleanup-failed',
-          toState: 'cleanup-pending',
+          fromState: recovered ? 'cleanup-pending' : session.state,
+          toState: input.toState,
         });
-      const changed = transitionWorkerBackendSessionState(owner, {
-        ...key,
-        fromState: recovered ? 'cleanup-pending' : session.state,
-        toState: input.toState,
-      });
-      if (occurrence)
-        writeRecovery(sqlite, session, proof, { ...proof, cleanupOccurrence: occurrence });
-      if (input.toState === 'physical-cleaned') {
-        writeRecovery(sqlite, session, proof, {
-          ...proof,
-          physicalCleanup: {
-            observedAt,
-            connectionGeneration: target.connectionGeneration,
-            physicalEpoch: target.physicalEpoch!,
-            ...(input.cleanupResult?.kind === 'deleted'
-              ? { proofKind: 'cleanup-occurrence' as const }
+        if (occurrence)
+          writeRecovery(sqlite, session, proof, { ...proof, cleanupOccurrence: occurrence });
+        if (input.toState === 'physical-cleaned') {
+          writeRecovery(sqlite, session, proof, {
+            ...proof,
+            ...(input.cleanupResult?.kind === 'workspace-cleaned'
+              ? { workspaceCleanup: input.cleanupResult }
               : {}),
-          },
-        });
+            physicalCleanup: {
+              observedAt,
+              connectionGeneration: target.connectionGeneration,
+              physicalEpoch: target.physicalEpoch!,
+              ...(input.cleanupResult?.kind === 'deleted'
+                ? { proofKind: 'cleanup-occurrence' as const }
+                : {}),
+            },
+          });
+        }
+        return changed;
       }
-      return changed;
-    })();
+    );
   }
   if (input.kind === 'workspace-handoff') {
     if (attempt.phase === 'open' || !session.physicalCleanedAt)

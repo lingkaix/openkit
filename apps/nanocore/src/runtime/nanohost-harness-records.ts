@@ -849,30 +849,63 @@ export interface NanoHostHeldSandboxRelease {
     readonly sandboxId: string;
     readonly originPhysicalEpoch: string;
     readonly observingPhysicalEpoch: string;
+    readonly writerObservation?:
+      | {
+          readonly state: 'detached';
+          readonly storageRef: string;
+          readonly scopeDigest: string;
+          readonly attachmentGeneration: number;
+        }
+      | undefined;
   };
-  readonly workspaceCleanupReceipt: NanoHostWorkspaceCleanupProof;
+  readonly workspaceCleanupReceipts: readonly {
+    readonly attemptId: string;
+    readonly receipt: NanoHostWorkspaceCleanupProof;
+  }[];
+  readonly storageInspectionRequestId?: string | undefined;
+  readonly qualifiedFenceRef?: string | undefined;
 }
 
-/** Releases one original slot only when both receipts name that incarnation. */
+type HeldReleaseReadback = (
+  sandboxBindingRef: string,
+  proof: NanoHostHeldSandboxRelease
+) => false | { readonly storageOutcome?: 'available' | 'lost' | 'inspect_unreadable' };
+
+/** Releases one original slot only after the worker reads both deciding journals. */
 function releaseHeldSandbox(
   sqlite: Database.Database,
   row: { readonly sandboxRuntimeId?: string; readonly sandboxBindingRef: string },
-  proof: NanoHostHeldSandboxRelease | undefined
+  proof: NanoHostHeldSandboxRelease | undefined,
+  readBack: HeldReleaseReadback | undefined
 ): 'released' | 'incomplete' {
   const host = proof?.hostDeleteReceipt;
-  const workspace = proof?.workspaceCleanupReceipt;
   if (
+    !proof ||
     !host ||
-    !workspace ||
+    !readBack ||
     host.state !== 'deleted' ||
     !isEntityId('sbxi', host.incarnationId) ||
     (row.sandboxRuntimeId !== undefined && host.incarnationId !== row.sandboxRuntimeId) ||
     host.sandboxId !== nanoHostSandboxId(host.incarnationId) ||
     !isEntityId('hepoch', host.originPhysicalEpoch) ||
-    workspace.kind !== 'workspace-cleaned' ||
-    workspace.invocationId.length === 0
+    !isEntityId('hepoch', host.observingPhysicalEpoch) ||
+    (host.proofKind === 'exact' && host.originPhysicalEpoch !== host.observingPhysicalEpoch)
   )
     return 'incomplete';
+  const verified = readBack(row.sandboxBindingRef, proof);
+  if (!verified) return 'incomplete';
+  const binding = getWorkerStorageBindingForSandbox({ sqlite }, row);
+  const outcome = verified.storageOutcome;
+  if (
+    binding &&
+    (!outcome ||
+      (host.writerObservation &&
+        (host.writerObservation.storageRef !== binding.storageRef ||
+          host.writerObservation.scopeDigest !== binding.scopeDigest ||
+          host.writerObservation.attachmentGeneration !== binding.attachmentGeneration)))
+  )
+    return 'incomplete';
+  const { requestId, ...stop } = host;
   try {
     completeSandboxStopAtomicInTransaction(sqlite, {
       sandboxBindingRef: row.sandboxBindingRef,
@@ -880,9 +913,30 @@ function releaseHeldSandbox(
       originPhysicalEpoch: host.originPhysicalEpoch,
       workspaceCleanupReadbackVerified: true,
       proofKind: host.proofKind === 'exact' ? 'stopped_ack' : 'host_fence_or_watermark',
-      stopRequestId: host.requestId,
-      receiptDigest: commandInputHash(host),
-      workspaceStopJournalVerified: true,
+      ...(host.proofKind === 'exact'
+        ? {
+            stopRequestId: requestId,
+            receiptDigest: commandInputHash(stop),
+            workspaceStopJournalVerified: true,
+          }
+        : {}),
+      ...(binding && outcome
+        ? {
+            storageSettlement: {
+              storageRef: binding.storageRef,
+              expectedRevision: binding.revision,
+              attachmentGeneration: binding.attachmentGeneration,
+              outcome,
+              ...(outcome === 'available'
+                ? {
+                    initializedTargets: binding.targets
+                      .filter(({ active }) => active)
+                      .map((target) => ({ ...target, initialized: true })),
+                  }
+                : {}),
+            },
+          }
+        : {}),
       heldIncarnationId: host.incarnationId,
       timestamp: new Date().toISOString(),
     });
@@ -903,9 +957,12 @@ function releaseHeldSandbox(
 export function removeNanoHostSandboxRuntimeForHarness(
   owner: NanoHostHarnessDb,
   harnessInstanceId: string,
-  proof?: NanoHostHeldSandboxRelease
+  proof?: NanoHostHeldSandboxRelease,
+  readBack?: HeldReleaseReadback,
+  sandboxBindingRef?: string
 ): 'released' | 'incomplete' {
   requireIdentity(harnessInstanceId, 'Harness');
+  if (!proof || !readBack || !sandboxBindingRef) return 'incomplete';
   const row = owner.sqlite
     .prepare(
       'SELECT schema_version AS schemaVersion, sandbox_runtime_id AS sandboxRuntimeId FROM harness_instance_records WHERE harness_instance_id = ?'
@@ -917,8 +974,9 @@ export function removeNanoHostSandboxRuntimeForHarness(
   readRetainedV1(row, () => row);
   return releaseHeldSandbox(
     owner.sqlite,
-    { sandboxRuntimeId: row.sandboxRuntimeId, sandboxBindingRef: row.sandboxRuntimeId },
-    proof
+    { sandboxRuntimeId: row.sandboxRuntimeId, sandboxBindingRef },
+    proof,
+    readBack
   );
 }
 
@@ -926,10 +984,11 @@ export function removeNanoHostSandboxRuntimeForHarness(
 export function removeNanoHostSandboxRuntimeByBinding(
   owner: NanoHostHarnessDb,
   sandboxBindingRef: string,
-  proof?: NanoHostHeldSandboxRelease
+  proof?: NanoHostHeldSandboxRelease,
+  readBack?: HeldReleaseReadback
 ): 'released' | 'incomplete' {
   requireIdentity(sandboxBindingRef, 'Sandbox binding');
-  return releaseHeldSandbox(owner.sqlite, { sandboxBindingRef }, proof);
+  return releaseHeldSandbox(owner.sqlite, { sandboxBindingRef }, proof, readBack);
 }
 
 /**

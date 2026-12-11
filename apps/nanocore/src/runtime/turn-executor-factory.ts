@@ -16,6 +16,7 @@ import {
   type WorkerCredentialReceipt,
   type WorkerGovernanceBackendCapabilities,
 } from '@openkit/config-schema';
+import type { NanoHostClaimedCleanupResult, NanoHostCleanupCarriage } from '@openkit/protocol';
 import {
   allocateEntityId,
   isEntityId,
@@ -82,7 +83,10 @@ import {
 } from '../storage/db.js';
 import { createNanoHostCoreReads } from '../storage/nanohost-core-reads.js';
 import { requireNanoHostObservation } from '../storage/nanohost-observation.js';
-import { nanoHostPhysicalCleanupFenceRef } from '../storage/nanohost-recovery-codecs.js';
+import {
+  type NanoHostWorkspaceCleanupProof,
+  nanoHostPhysicalCleanupFenceRef,
+} from '../storage/nanohost-recovery-codecs.js';
 import {
   readNanoHostCleanupOnly,
   readNanoHostInitialImageDecision,
@@ -100,7 +104,6 @@ import {
 } from '../storage/native-thread-login.js';
 import type { StorageResult } from '../storage/storage-owner.js';
 import { readWorkObservations } from '../storage/work-observations.js';
-
 import {
   AgentSessionRecordSchema,
   assertCanonicalDirectory,
@@ -156,7 +159,11 @@ import {
   readExecutionJournalInvocation,
   readExecutionJournalRoot,
 } from './execution-journal.js';
-import { ExecutionReconciler, type IdleCleanupSelection } from './execution-reconciler.js';
+import {
+  ExecutionReconciler,
+  type IdleCleanupSelection,
+  readConsumedIdleDelete,
+} from './execution-reconciler.js';
 import type {
   ExecutionInvocation,
   ExecutionJournalIntent,
@@ -177,7 +184,6 @@ import {
   resolveNanoHostAttemptTokenBinding,
 } from './nanohost-attempt-records.js';
 import { readNanoHostWorkspaceCaptureAnchors } from './nanohost-capture-anchors.js';
-import type { NanoHostClaimedCleanupResult, NanoHostCleanupCarriage } from '@openkit/protocol';
 import {
   nanoHostHarnessCompatibilityKey,
   nanoHostSandboxCompatibilityKey,
@@ -192,6 +198,7 @@ import {
   nanoHostIncarnationIdFromBackendSessionId,
   nanoHostSandboxId,
   nanoHostSandboxIdFromBackendSessionId,
+  workerEnvironmentEffectRequestId,
 } from './nanohost-effect-identity.js';
 import {
   type AdmittedNanoHostHarnessTurnLifecycle,
@@ -436,7 +443,12 @@ type NanoHostLifecycleOwner = Pick<
     NanoHostOwnerBinding,
     'verifyCaptureAtGate'
   > &
-  Partial<Pick<NanoHostOwnerBinding, 'readWorkerCompletion' | 'commitCleanupOnly'>>;
+  Partial<
+    Pick<
+      NanoHostOwnerBinding,
+      'readWorkerCompletion' | 'commitCleanupOnly' | 'admitRetirementInspection'
+    >
+  >;
 
 export interface AdmittedNanoHostIdleSandbox {
   readonly writeIdleHarnessDrain: WriteNanoHostIdleSandboxLifecycle;
@@ -3790,7 +3802,8 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
   private async assertWorkspaceCaptureSettled(
     sandboxBindingRef: string | null,
     mode: 'settle' | 'verify-receipt' | 'require-source-absent' = 'settle',
-    boundary?: 'turn-end' | 'release' | 'successor' | 'launch'
+    boundary?: 'turn-end' | 'release' | 'successor' | 'launch',
+    releaseReceipts?: { attemptId: string; receipt: NanoHostWorkspaceCleanupProof }[]
   ): Promise<Set<string>> {
     const disposed = new Set<string>();
     if (!sandboxBindingRef) return disposed;
@@ -3828,6 +3841,16 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
           );
         if (boundary && hasAbandonedWorkspaceCapture(db, anchor, boundary))
           disposed.add(anchor.attemptId);
+        if (releaseReceipts) {
+          const original = readRetainedNanoHostSubmission(this.coreDb, anchor.attemptId);
+          const receipt =
+            original &&
+            this.readNanoHost(
+              ({ sqlite }) =>
+                readNanoHostRecoveryLease(sqlite, original.lease).proof.workspaceCleanup
+            );
+          if (receipt) releaseReceipts.push({ attemptId: anchor.attemptId, receipt });
+        }
       } catch (error) {
         throw new WorkspaceCaptureRecoveryRequired(
           'Original Workspace capture proof is unavailable; recovery is required.',
@@ -5003,7 +5026,6 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
           sandboxRuntimeId: sandbox.sandboxRuntimeId,
           ...(qualification ? { qualification } : {}),
         };
-      continue;
     }
     return evictionCandidate ?? 'capacity-saturated';
   }
@@ -5385,11 +5407,18 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
         : undefined
     );
     let cleanupRequired = eviction.closeCleanupRequired;
+    let stop: ReturnType<typeof readConsumedIdleDelete> = null;
     try {
-      const workspaceReadback = await this.assertWorkspaceCaptureSettled(
-        eviction.sandboxBindingRef
+      const workspaceCleanupReceipts: {
+        attemptId: string;
+        receipt: NanoHostWorkspaceCleanupProof;
+      }[] = [];
+      await this.assertWorkspaceCaptureSettled(
+        eviction.sandboxBindingRef,
+        'settle',
+        undefined,
+        workspaceCleanupReceipts
       );
-      let stopAcknowledged = false;
       if (eviction.priorEpoch) {
         const target = this.readIdleSandboxTarget(eviction.target.targetId);
         if (!isDeepStrictEqual(target, eviction.target))
@@ -5473,8 +5502,15 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
               }
             : undefined
         );
-        stopAcknowledged = proof?.kind === 'deleted' || proof?.kind === 'idle-deleted';
-        cleanupProved = true;
+        if (proof?.kind === 'idle-deleted') {
+          stop = this.readNanoHost((owner) => {
+            const creator = readNanoHostCreatorForSession(owner, eviction.retirementOwner);
+            const consumed =
+              creator && readConsumedIdleDelete(this.coreDb, eviction.retirementOwner, creator);
+            return consumed?.requestId === proof.requestId ? consumed : null;
+          });
+        }
+        cleanupProved ||= proof?.kind === 'deleted' || proof?.kind === 'idle-deleted';
       }
       if (
         eviction.priorEpoch &&
@@ -5502,27 +5538,56 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
           ? released
           : null;
       }
-      const releasedBinding = this.readNanoHost((owner) =>
-        getWorkerStorageBindingForSandbox(owner, {
-          sandboxBindingRef: eviction.sandboxBindingRef,
-        })
-      )
-        ? await this.releaseWorkerStorageForSandbox(
-            eviction.sandboxBindingRef,
-            {
-              workspaceCleanupReadbackVerified: workspaceReadback instanceof Set,
-              proofKind: stopAcknowledged ? 'stopped_ack' : undefined,
+      let storageInspectionRequestId: string | undefined;
+      if (
+        stop &&
+        originalStorageBinding &&
+        this.nanoHostOwner?.state === 'ready' &&
+        this.sessionDispatch
+      ) {
+        storageInspectionRequestId = workerEnvironmentEffectRequestId(
+          eviction.sandboxRuntimeId,
+          'storage.inspect'
+        );
+        const retirementInspection = await this.nanoHostOwner.value.admitRetirementInspection?.({
+          workspaceId: eviction.retirementOwner.workspaceId,
+          incarnationId: eviction.sandboxRuntimeId,
+          targetId: eviction.target.targetId,
+          originPhysicalEpoch: eviction.originPhysicalEpoch,
+          timestamp: new Date().toISOString(),
+        });
+        if (retirementInspection) {
+          await this.sessionDispatch.effect({
+            kind: 'storage.inspect',
+            requestId: storageInspectionRequestId,
+            retirementInspection,
+            input: {
+              storageRef: retirementInspection.storageRef,
+              attachmentGeneration: retirementInspection.attachmentGeneration,
             },
-            originalStorageBinding
-          )
-        : authorizedReplacementBinding
-          ? this.readNanoHost((owner) =>
-              getWorkerStorageBinding(owner, {
-                storageRef: authorizedReplacementBinding.storageRef,
-              })
-            )
-          : null;
-      await removeNanoHostSandboxRuntimeByBinding(this.harnessWriter(), eviction.sandboxBindingRef);
+          });
+        }
+      }
+      const decision = await removeNanoHostSandboxRuntimeByBinding(
+        this.harnessWriter(),
+        eviction.sandboxBindingRef,
+        stop
+          ? {
+              hostDeleteReceipt: stop.result,
+              workspaceCleanupReceipts,
+              ...(storageInspectionRequestId ? { storageInspectionRequestId } : {}),
+            }
+          : undefined
+      );
+      if (decision === 'incomplete') {
+        this.idleCleanup.onCommit();
+        throw new NanoHostCleanupFencePendingError();
+      }
+      const releasedBinding =
+        authorizedReplacementBinding &&
+        this.readNanoHost((owner) =>
+          getWorkerStorageBinding(owner, { storageRef: authorizedReplacementBinding.storageRef })
+        );
       this.forgetSharedSandbox(eviction.sandboxCompatibilityKey);
       return authorizedReplacementBinding &&
         releasedBinding &&
@@ -5554,7 +5619,8 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
               }
             : undefined
         );
-      this.forgetSharedSandbox(eviction.sandboxCompatibilityKey);
+      if (!(error instanceof NanoHostCleanupFencePendingError))
+        this.forgetSharedSandbox(eviction.sandboxCompatibilityKey);
       throw error;
     }
   }

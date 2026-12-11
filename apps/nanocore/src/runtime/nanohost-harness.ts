@@ -69,6 +69,10 @@ async function publishHarness(coreDb: CoreDb, input: ControlHarnessLifecycleInpu
 }
 
 type LocalHarnessWriter = Pick<AdmittedNanoHostTransportStorage['owner'], 'harnessLifecycle'>;
+type SandboxReleaseProof = Extract<
+  ControlHarnessLifecycleInput,
+  { kind: 'sandbox.remove-by-binding' }
+>['proof'];
 
 function publishLocalHarness(
   owner: CoreDb | LocalHarnessWriter,
@@ -90,23 +94,29 @@ export async function createNanoHostHarnessRuntime(
 /** Commits the sandbox.remove-for-harness tuple through the selected writer before returning. */
 export async function removeNanoHostSandboxRuntimeForHarness(
   writer: CoreDb | LocalHarnessWriter,
-  harnessInstanceId: Parameters<typeof Records.removeNanoHostSandboxRuntimeForHarness>[1]
-): Promise<void> {
-  await publishLocalHarness(writer, {
-    ...{ harnessInstanceId },
+  harnessInstanceId: Parameters<typeof Records.removeNanoHostSandboxRuntimeForHarness>[1],
+  proof?: SandboxReleaseProof
+): Promise<'released' | 'incomplete'> {
+  const decision = await publishLocalHarness(writer, {
+    harnessInstanceId,
     kind: 'sandbox.remove-for-harness',
+    ...(proof ? { proof } : {}),
   });
+  return decision === 'released' ? 'released' : 'incomplete';
 }
 
 /** Commits the sandbox.remove-by-binding tuple through the selected writer before returning. */
 export async function removeNanoHostSandboxRuntimeByBinding(
   writer: CoreDb | LocalHarnessWriter,
-  sandboxBindingRef: Parameters<typeof Records.removeNanoHostSandboxRuntimeByBinding>[1]
-): Promise<void> {
-  await publishLocalHarness(writer, {
-    ...{ sandboxBindingRef },
+  sandboxBindingRef: Parameters<typeof Records.removeNanoHostSandboxRuntimeByBinding>[1],
+  proof?: SandboxReleaseProof
+): Promise<'released' | 'incomplete'> {
+  const decision = await publishLocalHarness(writer, {
+    sandboxBindingRef,
     kind: 'sandbox.remove-by-binding',
+    ...(proof ? { proof } : {}),
   });
+  return decision === 'released' ? 'released' : 'incomplete';
 }
 
 /** Commits the harness.drain tuple through the selected writer before returning. */

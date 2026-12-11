@@ -120,10 +120,6 @@ import {
 } from './control-store-knowledge-heads.js';
 import type { ControlPendingPlan } from './control-store-pending-plan.js';
 import {
-  isWorkspaceAgentBootstrapRoot,
-  WorkspaceAgentBootstrapSchema,
-} from './workspace-agent-bootstrap-codec.js';
-import {
   CONTROL_PRODUCT_LIMITS,
   type ControlProductContentMount,
   type ControlProductEntrySchema,
@@ -275,6 +271,10 @@ import {
   ControlWorkerStorageRefusalSchema,
   ControlWorkerStorageResultSchema,
 } from './worker-storage-binding-codecs.js';
+import {
+  isWorkspaceAgentBootstrapRoot,
+  WorkspaceAgentBootstrapSchema,
+} from './workspace-agent-bootstrap-codec.js';
 import type { ControlWorkspaceApplyPlan } from './workspace-apply-plan-codecs.js';
 import type {
   ControlWorkspaceBackendHandoff,
@@ -737,6 +737,8 @@ const nanoHostHarnessTurnInput = ControlHarnessLifecycleInputSchema.refine(
         | 'runtime.create'
         | 'sandbox.seal-stopped-ingress'
         | 'sandbox.dispose-idle-members'
+        | 'sandbox.remove-by-binding'
+        | 'sandbox.remove-for-harness'
         | 'worker-retirement.cover'
         | 'harness.claim-idle-capture-drain';
     }
@@ -748,6 +750,8 @@ const nanoHostHarnessTurnInput = ControlHarnessLifecycleInputSchema.refine(
     input.kind === 'runtime.create' ||
     input.kind === 'sandbox.seal-stopped-ingress' ||
     input.kind === 'sandbox.dispose-idle-members' ||
+    input.kind === 'sandbox.remove-by-binding' ||
+    input.kind === 'sandbox.remove-for-harness' ||
     input.kind === 'worker-retirement.cover' ||
     input.kind === 'harness.claim-idle-capture-drain'
 );
@@ -805,6 +809,7 @@ export type NanoHostOwnerMutation =
       readonly kind: 'harness-turn-lifecycle';
       readonly input: z.output<typeof nanoHostHarnessTurnInput>;
       readonly coreIdentity: string;
+      readonly workspaceIdentity?: string;
     }
   | {
       readonly kind: 'sandbox-release-refusal-drain';
@@ -908,7 +913,14 @@ const nanoHostOwnerResultSchema = z.discriminatedUnion('kind', [
   z.strictObject({
     kind: z.literal('harness-lifecycle'),
     value: z
-      .enum(['dispatch', 'wait', 'result_only_fallback', 'expired_to_lost', 'inactive'])
+      .enum([
+        'dispatch',
+        'wait',
+        'result_only_fallback',
+        'expired_to_lost',
+        'inactive',
+        'incomplete',
+      ])
       .nullable(),
   }),
   z.strictObject({

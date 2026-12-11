@@ -5629,9 +5629,13 @@ interface WorkerRetirementCoverRequest {
 }
 
 /** Reads the append-only participant roster for the physical creator's placement. */
-function readRetirementMembers(db: NativeDb, original: WorkerBackendSessionRecord) {
+function readRetirementMembers(
+  db: NativeDb,
+  original: WorkerBackendSessionRecord,
+  runs?: ReadonlyMap<string, WorkerBackendSessionRecord>
+) {
   const placement = original.originalPlacement;
-  if (placement?.attachment.kind !== 'attached') return null;
+  if (!placement || (!runs && placement.attachment.kind !== 'attached')) return null;
   const attachment = placement.attachment;
   const rows = db.sqlite
     .prepare(`SELECT workspace_id, db_generation, sandbox_id, sandbox_incarnation,
@@ -5662,22 +5666,30 @@ function readRetirementMembers(db: NativeDb, original: WorkerBackendSessionRecor
     schema_version: number;
     state: 'claimed' | 'closing' | 'disposed';
   }[];
-  const creator = rows.find((row) => row.attempt_id === original.attemptId);
+  const creator = rows.find((row) =>
+    runs
+      ? row.agent_session_id === original.agentSessionId && row.thread_id === original.threadId
+      : row.attempt_id === original.attemptId
+  );
   if (
     !creator ||
     creator.agent_session_id !== original.agentSessionId ||
     creator.thread_id !== original.threadId ||
-    creator.turn_id !== original.turnId ||
+    (!runs && creator.turn_id !== original.turnId) ||
     rows.some(
       (row) =>
         row.workspace_id !== original.workspaceId ||
         row.db_generation !== placement.dbGeneration ||
         row.sandbox_id !== placement.sandboxId ||
         row.original_placement_ref !== `worker_backend_sessions:${original.attemptId}` ||
-        row.storage_ref !== attachment.storageRef ||
-        row.attachment_generation !== attachment.attachmentGeneration ||
-        row.volume_id !== attachment.volumeId ||
-        row.volume_generation !== attachment.volumeGeneration ||
+        (runs &&
+          (runs.get(row.attempt_id)?.agentSessionId !== row.agent_session_id ||
+            runs.get(row.attempt_id)?.threadId !== row.thread_id)) ||
+        (attachment.kind === 'attached' &&
+          (row.storage_ref !== attachment.storageRef ||
+            row.attachment_generation !== attachment.attachmentGeneration ||
+            row.volume_id !== attachment.volumeId ||
+            row.volume_generation !== attachment.volumeGeneration)) ||
         row.role !== 'worker' ||
         row.schema_version !== 1 ||
         !isEntityId('sp', row.participant_id) ||
@@ -7377,18 +7389,164 @@ function disposeIdleRetirementMembers(
 export function applyOriginalNanoHostRetirement(
   core: CoreDb,
   owner: NativeDb,
-  input: Extract<
-    ControlHarnessLifecycleInput,
-    {
-      kind:
-        | 'worker-retirement.cover'
-        | 'sandbox.seal-stopped-ingress'
-        | 'sandbox.dispose-idle-members';
-    }
-  >
-): null {
+  input:
+    | Extract<
+        ControlHarnessLifecycleInput,
+        {
+          kind:
+            | 'worker-retirement.cover'
+            | 'sandbox.seal-stopped-ingress'
+            | 'sandbox.dispose-idle-members';
+        }
+      >
+    | {
+        readonly kind: 'sandbox.read-held-release';
+        readonly workspace: WorkspaceDb;
+        readonly sessions: readonly WorkerBackendSessionRecord[];
+        readonly proof: Omit<
+          NonNullable<
+            Extract<ControlHarnessLifecycleInput, { kind: 'sandbox.remove-by-binding' }>['proof']
+          >,
+          'workspaceCleanupReceipts'
+        >;
+      }
+): null | false | { readonly storageOutcome?: 'available' | 'lost' | 'inspect_unreadable' } {
   assertControlProductWriter(owner.sqlite);
   switch (input.kind) {
+    case 'sandbox.read-held-release': {
+      const native = owner;
+      const { sqlite } = owner;
+      const { sessions, proof, workspace } = input;
+      const session = sessions[0];
+      const creator = session && readNanoHostCreatorForSession(native, session);
+      const host = proof.hostDeleteReceipt;
+      const placement = creator?.originalPlacement;
+      if (
+        !creator ||
+        !placement ||
+        placement.incarnationId !== host.incarnationId ||
+        placement.originalEpoch !== host.originPhysicalEpoch
+      )
+        return false;
+      const attempts = new Map(sessions.map((item) => [item.attemptId, item]));
+      if (!readRetirementMembers(owner, creator, attempts)) return false;
+      const covered =
+        host.proofKind === 'epoch-fenced' && proof.qualifiedFenceRef
+          ? sessions
+              .map((item) =>
+                readOriginalNanoHostRetirementProof(
+                  workspace,
+                  requireSchedulerExecutionAttempt(core, item.attemptId)
+                )
+              )
+              .find(
+                (item) =>
+                  item?.state === 'completed' &&
+                  item.proof.fenceRef === proof.qualifiedFenceRef &&
+                  item.proof.placementDigest === commandInputHash(placement)
+              )
+          : null;
+      const original =
+        host.proofKind === 'exact'
+          ? sessions.map((item) => readConsumedIdleDelete(core, item, creator)).find(Boolean)
+          : covered && {
+              result: covered.proof.stop,
+              observer: covered.proof.observer,
+            };
+      if (
+        !original ||
+        !isDeepStrictEqual(original.result, host) ||
+        original.observer.targetId !== placement.targetId ||
+        original.observer.deploymentId !== placement.deploymentId ||
+        original.observer.identityId !== placement.hostId ||
+        ('physicalEpoch' in original.observer &&
+          original.observer.physicalEpoch !== host.observingPhysicalEpoch)
+      )
+        return false;
+      if (covered) {
+        const create = readCreateOccurrence(
+          workspace,
+          requireSchedulerExecutionAttempt(core, creator.attemptId)
+        );
+        const fence =
+          create &&
+          readAppliedNanoHostPhysicalEpochFence(
+            core,
+            {
+              deploymentId: placement.deploymentId,
+              runtimeTargetId: placement.targetId,
+              physicalEpoch: placement.originalEpoch,
+              minimumGeneration: create.connectionGeneration,
+            },
+            covered.proof.fenceRef,
+            sqlite
+          );
+        if (
+          !fence ||
+          covered.proof.createRequestId !== create?.requestId ||
+          fence.fencedByEpoch !== host.observingPhysicalEpoch ||
+          host.observingPhysicalEpoch === host.originPhysicalEpoch
+        )
+          return false;
+      }
+      if (placement.attachment.kind === 'compute-only') return {};
+      const binding = getWorkerStorageBinding(native, placement.attachment);
+      if (
+        !binding ||
+        binding.currentSandboxBindingRef !== creator.sandboxBindingRef ||
+        binding.attachmentGeneration !== placement.attachment.attachmentGeneration ||
+        binding.workspaceId !== creator.workspaceId ||
+        !['attached', 'unknown'].includes(binding.state)
+      )
+        return false;
+      if (covered)
+        return binding.state === 'attached'
+          ? { storageOutcome: 'inspect_unreadable' as const }
+          : false;
+      const inspection =
+        proof.storageInspectionRequestId &&
+        readRetirementInspectionIntent(core, proof.storageInspectionRequestId);
+      if (!inspection) return false;
+      const { intent } = inspection;
+      if (
+        !host.writerObservation ||
+        intent.incarnationId !== host.incarnationId ||
+        intent.detachedStopDigest !==
+          detachedRetirementStopDigest({
+            stop: host,
+            observer: original.observer,
+          }) ||
+        intent.workspaceId !== binding.workspaceId ||
+        intent.storageRef !== binding.storageRef ||
+        intent.attachmentGeneration !== binding.attachmentGeneration ||
+        intent.revision !== binding.revision ||
+        intent.scopeDigest !== binding.scopeDigest ||
+        intent.layoutDigest !== binding.layoutDigest
+      )
+        return false;
+      const observed = readRetirementInspectionReceipt(core, inspection)?.result;
+      if (!observed || 'failureCode' in observed) return false;
+      if (observed.storageRef !== binding.storageRef || observed.attachment !== null) return false;
+      if (observed.state === 'missing') return { storageOutcome: 'lost' as const };
+      const targets = binding.targets.filter(({ active }) => active);
+      if (
+        observed.state !== 'available' ||
+        observed.scopeDigest !== binding.scopeDigest ||
+        observed.layoutDigest !== binding.layoutDigest ||
+        targets.length === 0 ||
+        observed.targets.length !== targets.length ||
+        !targets.every((wanted) =>
+          observed.targets.some(
+            (item) =>
+              item.initialized &&
+              item.target === wanted.target &&
+              item.volumeRef === wanted.volumeRef
+          )
+        )
+      )
+        return false;
+      return { storageOutcome: 'available' as const };
+    }
     case 'sandbox.dispose-idle-members':
       owner.sqlite.transaction(() => disposeIdleRetirementMembers(core, owner, input))();
       return null;

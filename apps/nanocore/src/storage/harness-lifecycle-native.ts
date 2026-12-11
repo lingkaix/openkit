@@ -35,6 +35,8 @@ import {
   ControlHarnessLifecycleInputSchema,
   HarnessLifecycleRefusal,
 } from './harness-lifecycle-codecs.js';
+import { commitInSingleFileTransaction } from './lifecycle-commit-p03.js';
+import { matchesNanoHostCleanupInspection } from './nanohost-recovery-native.js';
 import {
   expireAllocatingSandboxesInTransaction,
   listEligibleSandboxDeleteRepeats,
@@ -62,7 +64,15 @@ const PARTICIPANT_OWNER: records.NanoHostParticipantOwner = {
 export function applyControlHarnessLifecycle(
   owner: CoreDb | { readonly scope?: never; readonly sqlite: Database.Database },
   input: ControlHarnessLifecycleInput,
-  admitted?: { readonly coreDb: CoreDb; readonly idleSandbox?: NanoHostIdleSandboxAuthority }
+  admitted?: {
+    readonly coreDb: CoreDb;
+    readonly idleSandbox?: NanoHostIdleSandboxAuthority;
+    readonly releaseWorkspace?: ReturnType<typeof bindWorkspaceSqlite>;
+    readonly readReleaseHostProof?: (
+      originals: readonly NonNullable<ReturnType<typeof records.getWorkerBackendSession>>[],
+      proof: records.NanoHostHeldSandboxRelease
+    ) => false | { readonly storageOutcome?: 'available' | 'lost' | 'inspect_unreadable' };
+  }
 ) {
   assertControlProductWriter(owner.sqlite);
   if (
@@ -156,11 +166,57 @@ export function applyControlHarnessLifecycle(
         records.createNanoHostHarnessRuntime(owner, presentControlFacts(input));
         return null;
       case 'sandbox.remove-for-harness':
-        records.removeNanoHostSandboxRuntimeForHarness(owner, input.harnessInstanceId);
-        return null;
-      case 'sandbox.remove-by-binding':
-        records.removeNanoHostSandboxRuntimeByBinding(owner, input.sandboxBindingRef);
-        return null;
+      case 'sandbox.remove-by-binding': {
+        const workspace = admitted?.releaseWorkspace;
+        const readHost = admitted?.readReleaseHostProof;
+        const first = input.proof?.workspaceCleanupReceipts[0];
+        if (!first || !workspace?.sqlite.inTransaction || !readHost) return 'incomplete';
+        return commitInSingleFileTransaction(
+          owner.sqlite,
+          () => ({ kind: 'proceed', evidence: input }),
+          () => {},
+          (_, original) => {
+            const readBack = (bindingRef: string, proof: records.NanoHostHeldSandboxRelease) => {
+              const anchors = readNanoHostWorkspaceCaptureAnchors(owner, bindingRef);
+              const receipts = new Map(
+                proof.workspaceCleanupReceipts.map((x) => [x.attemptId, x.receipt])
+              );
+              if (
+                !anchors.length ||
+                anchors.length !== receipts.size ||
+                receipts.size !== proof.workspaceCleanupReceipts.length
+              )
+                return false;
+              const originals: NonNullable<ReturnType<typeof records.getWorkerBackendSession>>[] =
+                [];
+              for (const anchor of anchors) {
+                const session = records.getWorkerBackendSession(owner, anchor.attemptId);
+                const receipt = receipts.get(anchor.attemptId);
+                if (!session || !receipt || session.workspaceId !== workspace.workspaceId)
+                  return false;
+                if (!matchesNanoHostCleanupInspection(workspace, receipt, session, 'completed'))
+                  return false;
+                originals.push(session);
+              }
+              return readHost(originals, proof);
+            };
+            return original.kind === 'sandbox.remove-by-binding'
+              ? records.removeNanoHostSandboxRuntimeByBinding(
+                  owner,
+                  original.sandboxBindingRef,
+                  original.proof,
+                  readBack
+                )
+              : records.removeNanoHostSandboxRuntimeForHarness(
+                  owner,
+                  original.harnessInstanceId,
+                  original.proof,
+                  readBack,
+                  records.getWorkerBackendSession(owner, first.attemptId)?.sandboxBindingRef
+                );
+          }
+        );
+      }
       case 'harness.drain':
         records.drainNanoHostHarnessAdmission(owner, input);
         return null;

@@ -1,9 +1,29 @@
 import { SandboxPhysicalStopResultSchema } from '@openkit/protocol';
 import { HarnessResultEnvelopeReaderSchema } from '@openkit/worker-protocol';
 import { z } from 'zod';
+import { NanoHostWorkspaceCleanupProofSchema } from './nanohost-recovery-codecs.js';
 
 const identity = z.string().min(1);
 const timestamp = identity;
+const heldSandboxRelease = z.strictObject({
+  hostDeleteReceipt: SandboxPhysicalStopResultSchema.options[1],
+  workspaceCleanupReceipts: z
+    .array(
+      z.strictObject({
+        attemptId: identity,
+        receipt: NanoHostWorkspaceCleanupProofSchema,
+      })
+    )
+    .min(1),
+  storageInspectionRequestId: z
+    .string()
+    .regex(/^[a-f0-9]{64}$/)
+    .optional(),
+  qualifiedFenceRef: z
+    .string()
+    .regex(/^sha256:[0-9a-f]{64}$/)
+    .optional(),
+});
 
 const operation = z.enum([
   'session.open',
@@ -184,8 +204,16 @@ const harnessLifecycleInputSchema = z.discriminatedUnion('kind', [
     stop: SandboxPhysicalStopResultSchema,
     timestamp,
   }),
-  z.object({ kind: z.literal('sandbox.remove-for-harness'), harnessInstanceId: identity }).strict(),
-  z.object({ kind: z.literal('sandbox.remove-by-binding'), sandboxBindingRef: identity }).strict(),
+  z.strictObject({
+    kind: z.literal('sandbox.remove-for-harness'),
+    harnessInstanceId: identity,
+    proof: heldSandboxRelease.optional(),
+  }),
+  z.strictObject({
+    kind: z.literal('sandbox.remove-by-binding'),
+    sandboxBindingRef: identity,
+    proof: heldSandboxRelease.optional(),
+  }),
   z.object({ kind: z.literal('harness.drain'), harnessBindingRef: identity, timestamp }).strict(),
   z
     .object({
@@ -403,7 +431,7 @@ export const ControlHarnessLifecycleInputSchema = Object.assign(harnessLifecycle
 export const ControlHarnessLifecycleResultSchema = z.union([
   z.null(),
   z.number().int().nonnegative().safe(),
-  z.enum(['settled', 'replayed']),
+  z.enum(['settled', 'replayed', 'released', 'incomplete']),
   z.enum(['dispatch', 'wait', 'result_only_fallback', 'expired_to_lost', 'inactive']),
   command,
 ]);
