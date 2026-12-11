@@ -444,6 +444,8 @@ export async function releaseWorkerStorageAttachment(
     readonly storageRef: string;
     readonly createOriginPhysicalEpoch?: string;
     readonly initializedTargets?: readonly WorkerStorageTarget[];
+    readonly workspaceCleanupReadbackVerified?: boolean;
+    readonly proofKind?: 'stopped_ack' | 'host_fence_or_watermark';
   },
   admitted?: WriteNanoHostStorageRelease
 ): Promise<WorkerStorageBinding> {

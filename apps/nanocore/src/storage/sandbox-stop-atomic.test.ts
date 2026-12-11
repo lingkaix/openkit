@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import type Database from 'better-sqlite3';
 import { expect, it, onTestFinished } from 'vitest';
 import { nanoHostSandboxId } from '../runtime/nanohost-effect-identity.js';
+import { createConfiguredWorkerLifecycleRuntime } from '../runtime/turn-executor-factory.js';
 import {
   createWorkerStorageBinding,
   getWorkerStorageBinding,
@@ -14,6 +15,7 @@ import {
   mutateAdmittedTestNanoHost,
   openAdmittedTestNanoHost,
   readAdmittedTestNanoHost,
+  testNanoHostRecoveryJoins,
 } from '../test-support/admitted-nanohost.js';
 import { testEntityId } from '../test-support/entity-ids.js';
 import { shutdownControlStoreWorkerClient } from './control-store-worker-client.js';
@@ -40,7 +42,10 @@ import {
   settleP3UnknownOperationInTransaction,
   withdrawOrContradictP3InspectionInTransaction,
 } from './sandbox-participant-native.js';
-import { completeSandboxStopAtomicInTransaction } from './sandbox-stop-atomic.js';
+import {
+  beginSandboxStopInTransaction,
+  completeSandboxStopAtomicInTransaction,
+} from './sandbox-stop-atomic.js';
 
 const epoch = 'hepoch_019af584-0000-7abc-8123-456789abcdef';
 const now = '2026-11-21T00:00:00.000Z';
@@ -164,6 +169,8 @@ async function allocation(seed: string) {
       now: settleAt,
     });
   return {
+    core,
+    admitted,
     owner,
     sandboxRuntimeId,
     volume,
@@ -344,6 +351,49 @@ it('A8/SC-17: S12, J2 and V2 commit together after verified cleanup readback', a
     currentSandboxBindingRef: null,
     attachmentGeneration: before.volume.attachmentGeneration,
   });
+});
+
+it('8-05: proved factory cleanup returns only after Sandbox Stopped and Volume Ready', async () => {
+  const f = await allocation('proved-factory-cleanup');
+  f.owner.setup((sqlite) => {
+    settleAllocatedSandboxInTransaction(sqlite, {
+      sandboxBindingRef,
+      originPhysicalEpoch: epoch,
+      outcome: 'ready',
+      timestamp: now,
+    });
+    beginSandboxStopInTransaction(sqlite, {
+      sandboxBindingRef,
+      stopRequestId: 'original-stop',
+      timestamp: now,
+    });
+  });
+  const runtime = createConfiguredWorkerLifecycleRuntime({
+    coreDb: f.core,
+    env: {},
+    nanoHostRecovery: testNanoHostRecoveryJoins(f.admitted),
+  });
+  onTestFinished(() => runtime.executionReconciler.stop());
+  const { backend } = runtime.turnExecutor as unknown as {
+    backend: {
+      assertWorkspaceCaptureSettled(binding: string): Promise<Set<string>>;
+      finishProvedSandboxCleanup(
+        scope: {
+          sandboxBindingRef: string;
+          sandboxCompatibilityKey: string;
+          writerCleanupProved: true;
+        },
+        workspaceReadback: Set<string>
+      ): Promise<void>;
+    };
+  };
+  const workspaceReadback = await backend.assertWorkspaceCaptureSettled(sandboxBindingRef);
+  await backend.finishProvedSandboxCleanup(
+    { sandboxBindingRef, sandboxCompatibilityKey: 'compatibility', writerCleanupProved: true },
+    workspaceReadback
+  );
+  expect(f.sandbox()).toMatchObject({ state: 'stopped' });
+  expect(f.volume()).toMatchObject({ state: 'idle', currentSandboxBindingRef: null });
 });
 
 it('A9/D13: unreadable inspect preserves the writer; exact V3 loss cannot be released to Ready', async () => {
