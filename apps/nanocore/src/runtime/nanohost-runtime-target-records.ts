@@ -270,19 +270,20 @@ export function allocateNanoHostRuntimeTargetConnectionGeneration(
       } else {
         const nextGeneration = existing.connection_generation + 1;
         const preserveReattachEpoch =
-          existing.lifecycle_state === 'Online' && existing.reattach_pending === 1;
+          existing.lifecycle_state === 'Online' && existing.physical_epoch !== null;
         const updated = owner.sqlite
           .prepare(
             `UPDATE nanohost_runtime_targets
                SET connection_generation = ?, predecessor_fenced = 0, ready = 0,
                    fresh_empty = 0,
                    physical_epoch = CASE WHEN ? = 1 THEN physical_epoch ELSE NULL END,
-                   observed_at = ?
+                   reattach_pending = ?, observed_at = ?
                WHERE target_id = ? AND identity_id = ? AND deployment_id = ?
                  AND connection_generation = ?`
           )
           .run(
             nextGeneration,
+            preserveReattachEpoch ? 1 : 0,
             preserveReattachEpoch ? 1 : 0,
             input.observedAt,
             input.targetId,
@@ -653,8 +654,8 @@ export function fenceNanoHostRuntimeTargetOperator(
 /**
  * Records the configured NanoHost's current connection and readiness projection.
  *
- * Only the already-allocated exact current generation may become fresh-empty and
- * ready. This record is an admission gate; scheduler rows remain capacity authority.
+ * Only the already-allocated exact current generation may publish readiness.
+ * This record is an admission gate; scheduler rows remain capacity authority.
  *
  * @param owner Admitted NanoHost database handle.
  * @param input Configured identity and readiness observation.
@@ -697,11 +698,7 @@ export function upsertNanoHostRuntimeTarget(
       const currentState: HostLifecycleState = existing.lifecycle_state ?? 'Unreachable';
       const sameEpochReattach =
         currentState === 'Online' && existing.physical_epoch === input.physicalEpoch;
-      if (
-        !(sameEpochReattach
-          ? input.predecessorFenced && input.ready
-          : isReadyObservation(input))
-      ) {
+      if (!isNanoHostReadyObservation(input, sameEpochReattach)) {
         throw new RuntimeTargetRefusal('NanoHost RuntimeTarget readiness proof is incomplete.');
       }
       requireNanoHostPhysicalEpoch(input.physicalEpoch);
@@ -915,9 +912,19 @@ export function readConfiguredNanoHostRuntimeTargetStatus(input: {
   };
 }
 
-/** Returns whether one observation proves the configured readiness gate. */
-function isReadyObservation(input: UpsertNanoHostRuntimeTargetInput): boolean {
-  return input.predecessorFenced && input.ready && input.freshEmpty;
+/** A nonempty manifest can grant carriage only on the already admitted physical Epoch. */
+export function isNanoHostReadyObservation(
+  input: Pick<
+    UpsertNanoHostRuntimeTargetInput,
+    'predecessorFenced' | 'ready' | 'freshEmpty' | 'liveSandboxes' | 'liveMounts'
+  >,
+  sameEpoch: boolean
+): boolean {
+  if (!input.predecessorFenced || !input.ready) return false;
+  const { liveSandboxes, liveMounts } = input;
+  if (!liveSandboxes || !liveMounts) return input.freshEmpty && !liveSandboxes && !liveMounts;
+  const empty = liveSandboxes.length === 0 && liveMounts.length === 0;
+  return input.freshEmpty === empty && (empty || sameEpoch);
 }
 
 /** Selects one raw configured target row. */

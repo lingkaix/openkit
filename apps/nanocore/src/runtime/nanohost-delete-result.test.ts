@@ -268,18 +268,31 @@ async function createFixture(options?: {
         requestId: originalRequestId,
       });
     },
-    /** Admits a fresh physical Epoch without replacing the dispatcher's completed-result memory. */
-    async successor(physicalEpoch: string) {
-      await authority.closePhysicalConnection(physical!);
+    /** Admits a new physical connection without replacing the dispatcher. */
+    async successor(
+      physicalEpoch: string,
+      readiness: Record<string, unknown> = {},
+      closeBeforeAllocate?: boolean
+    ) {
+      if (closeBeforeAllocate !== false) await authority.closePhysicalConnection(physical!);
+      if (closeBeforeAllocate) {
+        await transitionAdmittedNanoHostRuntimeTarget(nativeStorage.value, {
+          kind: 'close',
+          targetId: target.targetId,
+          authoritativeGeneration: null,
+          closedGeneration: generation,
+          observedAt: new Date().toISOString(),
+        });
+      }
       client.destroy();
       physical = undefined;
       generation = await allocateGeneration();
       client = connectHttp2(origin);
       expect(
-        await post(
-          '/api/nanohost/transport/session/readiness',
-          testNanoHostReadiness(physicalEpoch, generation, 'b'.repeat(64))
-        )
+        await post('/api/nanohost/transport/session/readiness', {
+          ...testNanoHostReadiness(physicalEpoch, generation, 'b'.repeat(64)),
+          ...readiness,
+        })
       ).toEqual({
         status: 204,
         body: '',
@@ -515,6 +528,16 @@ it('H2/P1: readiness rejects missing inventory and a stale Host sequence without
   expect(incomplete.status).toBe(409);
   expect(JSON.parse(incomplete.body).message).toContain('inventories');
   expect(await f.post(path, { ...readiness, hostSequence: 2 })).toEqual({ status: 204, body: '' });
+});
+
+it.each([true, false])('H2/P1: reattaches an occupied Epoch (close first: %s)', async (close) => {
+  const f = await createFixture({});
+  await f.successor(
+    originEpoch,
+    { freshEmpty: false, liveSandboxes: [sandboxId], liveMounts: ['volume-test'] },
+    close
+  );
+  expect(await f.post(deletePath, {})).toEqual({ status: 204, body: '' });
 });
 
 describe('cleaned backend delete delivery discard', () => {

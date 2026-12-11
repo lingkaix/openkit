@@ -7,6 +7,7 @@ import type * as records from './nanohost-runtime-target-records.js';
 export {
   type AllocateNanoHostRuntimeTargetConnectionGenerationInput,
   getNanoHostRuntimeTarget,
+  isNanoHostReadyObservation,
   NanoHostCleanupFencePendingError,
   NanoHostHarnessOutageError,
   NanoHostPhysicalAuthorityUnavailableError,
@@ -70,6 +71,9 @@ export async function upsertNanoHostRuntimeTarget(
     freshEmpty: input.freshEmpty,
     physicalEpoch: input.physicalEpoch,
     receiptStoreId: input.receiptStoreId,
+    hostSequence: input.hostSequence,
+    liveSandboxes: input.liveSandboxes?.slice(),
+    liveMounts: input.liveMounts?.slice(),
   }))!;
 }
 

@@ -97,7 +97,8 @@ function readRetirement(
   if (input.kind === 'allocate') {
     if (target.generation >= Number.MAX_SAFE_INTEGER)
       throw new RuntimeTargetRefusal('NanoHost RuntimeTarget connection generation overflow.');
-    if (target.lifecycleState === 'Online' && target.reattachPending === 1) {
+    // Generation allocation fences transport authority, not a live Host Epoch.
+    if (target.lifecycleState === 'Online') {
       return fence && fence.receipt?.disposition !== 'applied' ? fence.placement : null;
     }
   }
@@ -622,10 +623,7 @@ function assertNanoHostEpochTransition(
       throw new RuntimeTargetRefusal('The invalidated NanoHost generation cannot become ready.');
     return;
   }
-  if (
-    target.physicalEpoch !== null &&
-    !(target.lifecycleState === 'Online' && target.reattachPending === 1)
-  )
+  if (target.physicalEpoch !== null && target.lifecycleState !== 'Online')
     throw new RuntimeTargetRefusal(
       'The current NanoHost epoch must be fenced before invalidation.'
     );

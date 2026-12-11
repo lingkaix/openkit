@@ -106,6 +106,7 @@ import {
 } from './nanohost-harness.js';
 import {
   getNanoHostRuntimeTarget,
+  isNanoHostReadyObservation,
   NanoHostCleanupFencePendingError,
   requireNanoHostPhysicalEpoch,
   requireStoredNanoHostPhysicalEpoch,
@@ -437,6 +438,8 @@ interface NanoHostReadinessRuntimeTarget {
 interface NanoHostPhysicalReadiness {
   readonly connectionGeneration: number;
   readonly deleteRepeatSupported: boolean;
+  readonly liveSandboxes: readonly string[];
+  readonly liveMounts: readonly string[];
   readonly physicalEpoch: string;
   readonly receiptStoreId: string;
   readonly runtimeTarget: NanoHostReadinessRuntimeTarget;
@@ -2220,18 +2223,6 @@ export function createNanoHostSessionDispatch(
           'NanoHost readiness requires Host-reported freshEmpty, predecessorFenced, and ready booleans.'
         );
       }
-      const pinnedTarget = readRuntimeTargetOwner(runtimeTarget, (owner) =>
-        getNanoHostRuntimeTarget(owner, runtimeTarget.targetId)
-      );
-      const sameEpochReattach =
-        pinnedTarget !== null && pinnedTarget.physicalEpoch === physicalEpoch;
-      if (
-        !readiness.predecessorFenced ||
-        !readiness.ready ||
-        (!sameEpochReattach && !readiness.freshEmpty)
-      ) {
-        throw effectTransportError(409, 'NanoHost reported unready or unfenced Host state.');
-      }
       if (
         typeof readiness.hostSequence !== 'number' ||
         !Number.isSafeInteger(readiness.hostSequence) ||
@@ -2269,9 +2260,6 @@ export function createNanoHostSessionDispatch(
         liveMounts: readiness.liveMounts,
         targetId: runtimeTarget.targetId,
       };
-      const pinned = pinnedTarget?.receiptStoreId;
-      if (pinned && pinned !== receiptStoreId)
-        throw effectTransportError(409, 'NanoHost RuntimeTarget receipt store does not match.');
       const native = runtimeTarget.nativeStorage;
       if (!native) {
         throw effectTransportError(503, 'NanoHost RuntimeTarget readiness is unavailable.');
@@ -2287,6 +2275,8 @@ export function createNanoHostSessionDispatch(
       const acceptedReadiness = {
         connectionGeneration,
         deleteRepeatSupported: readiness.deleteRepeat === true,
+        liveSandboxes: observation.liveSandboxes,
+        liveMounts: observation.liveMounts,
         physicalEpoch,
         receiptStoreId,
         runtimeTarget,
@@ -2892,11 +2882,12 @@ function assertCurrentReadiness(
     target.identityId !== readiness.runtimeTarget.identityId ||
     target.deploymentId !== readiness.runtimeTarget.deploymentId ||
     target.connectionGeneration !== readiness.connectionGeneration ||
-    !target.predecessorFenced ||
-    !target.ready ||
-    !target.freshEmpty ||
     target.physicalEpoch !== readiness.physicalEpoch ||
-    target.receiptStoreId !== readiness.receiptStoreId
+    target.receiptStoreId !== readiness.receiptStoreId ||
+    !isNanoHostReadyObservation(
+      { ...target, liveSandboxes: readiness.liveSandboxes, liveMounts: readiness.liveMounts },
+      true
+    )
   ) {
     throw new Error('NanoHost effect dispatch has no current physical Epoch authority.');
   }
