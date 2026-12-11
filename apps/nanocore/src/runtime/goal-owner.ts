@@ -394,7 +394,8 @@ export function readNativeGoalView(db: WorkspaceDb, goalId: string): GoalView {
 /** Current record availability and CAS belong to Goal, not the invocation join. */
 function requireOpen(goal: GoalRecord | null): GoalRecord {
   if (!goal) throw new GoalCommandError('not_found', 'Goal not found.', 404);
-  if (goal.disposition || goal.stopping) throw new GoalCommandError('goal_closed', 'The Goal has ended.');
+  if (goal.disposition || goal.stopping)
+    throw new GoalCommandError('goal_closed', 'The Goal has ended.');
   return goal;
 }
 /** Rejects a stale owning revision before any mutation. */
@@ -1344,15 +1345,17 @@ function applyNativeGoalMutation(
         nativeTurns(db, tid).some((turn) => !isSealedTurnTerminal(turn.status))
       );
       if (hasActiveWork) {
-        // Frozen G3_/G4_: enter durable Stopping while coordinator or child Turns are still active;
-        // G7_ (Stopping -> Cancelled) commits only once all active Turns become terminal.
+        // Frozen G3_/G4_: Stopping stores the target. The Turn terminal transaction chooses G5_/G6_/G7_.
+        const stopping = {
+          reason: input.reason,
+          actorId: context.actor.userId,
+          at: cancelAt,
+          target_terminal: 'Cancelled' as const,
+          cleanup_unresolved: false,
+        };
         saveGoal(db, {
           ...goal,
-          stopping: {
-            reason: input.reason,
-            actorId: context.actor.userId,
-            at: cancelAt,
-          },
+          stopping: stopping as NonNullable<GoalRecord['stopping']>,
         });
       } else {
         saveGoal(db, {
@@ -1711,8 +1714,7 @@ export function applyControlGoalCommand(
       verifyLifecycleGate({
         ownerModule: 'History',
         object: 'Goal',
-        edgeId:
-          nextGoalState === 'Completed' ? 'G5_' : nextGoalState === 'Failed' ? 'G6_' : 'G7_',
+        edgeId: nextGoalState === 'Completed' ? 'G5_' : nextGoalState === 'Failed' ? 'G6_' : 'G7_',
         originalKey: goalId,
         currentState: 'Stopping',
         nextState: nextGoalState,
@@ -1736,8 +1738,7 @@ export function applyControlGoalCommand(
       verifyLifecycleGate({
         ownerModule: 'History',
         object: 'Goal',
-        edgeId:
-          nextGoalState === 'Completed' ? 'G5_' : nextGoalState === 'Failed' ? 'G6_' : 'G7_',
+        edgeId: nextGoalState === 'Completed' ? 'G5_' : nextGoalState === 'Failed' ? 'G6_' : 'G7_',
         originalKey: goalId,
         currentState: 'Stopping',
         nextState: nextGoalState,
