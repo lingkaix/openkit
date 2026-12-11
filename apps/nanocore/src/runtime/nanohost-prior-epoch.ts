@@ -94,6 +94,7 @@ interface StorageInspectDispatch {
     readonly kind: 'storage.inspect';
     readonly requestId: string;
     readonly input: { readonly storageRef: string; readonly attachmentGeneration: number };
+    readonly beforeDelivery: () => () => void;
     readonly signal: AbortSignal;
   }): Promise<unknown>;
 }
@@ -126,6 +127,11 @@ export async function requireReleasedPriorEpochWriter(
         input: {
           storageRef: binding.storageRef,
           attachmentGeneration: binding.attachmentGeneration,
+        },
+        // The transport delivers a command only with an owner check; this admission must still be current.
+        beforeDelivery: () => {
+          assertCurrent();
+          return assertCurrent;
         },
         signal: AbortSignal.timeout(15_000),
       })
