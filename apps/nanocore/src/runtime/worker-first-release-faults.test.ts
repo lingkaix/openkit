@@ -1010,6 +1010,12 @@ async function faultFixture({
         await post('/api/nanohost/transport/session/readiness', {
           physicalEpoch,
           receiptStoreId: receiptStoreId ?? TEST_CREATE_RECEIPT_STORE_ID,
+          freshEmpty: true,
+          predecessorFenced: true,
+          ready: true,
+          hostSequence: generation,
+          liveSandboxes: [],
+          liveMounts: [],
         })
       ).toEqual({ status: 204, body: '' });
     },

@@ -446,6 +446,27 @@ it('P2: interleaved transport deliveries retain each exact duplicate after the n
   expect(consume).toHaveBeenCalledTimes(2);
 });
 
+it('H2/P1: readiness rejects missing inventory and a stale Host sequence without consuming the next sequence', async () => {
+  const f = await createFixture({});
+  const path = '/api/nanohost/transport/session/readiness';
+  const readiness = {
+    physicalEpoch: originEpoch,
+    receiptStoreId: 'b'.repeat(64),
+    ready: true,
+    freshEmpty: true,
+    predecessorFenced: true,
+    liveSandboxes: [],
+    liveMounts: [],
+  };
+  const stale = await f.post(path, { ...readiness, hostSequence: 1 });
+  expect(stale.status).toBe(409);
+  expect(JSON.parse(stale.body).message).toContain('hostSequence is stale');
+  const incomplete = await f.post(path, { ...readiness, hostSequence: 2, liveMounts: undefined });
+  expect(incomplete.status).toBe(409);
+  expect(JSON.parse(incomplete.body).message).toContain('inventories');
+  expect(await f.post(path, { ...readiness, hostSequence: 2 })).toEqual({ status: 204, body: '' });
+});
+
 describe('cleaned backend delete delivery discard', () => {
   it('discards a lost delete acknowledgement on a new Core boot without changing stores or blocking the next poll', async () => {
     const fixture = await createFixture();

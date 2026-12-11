@@ -18,12 +18,25 @@ import {
 import { testEntityId } from '../test-support/entity-ids.js';
 import { shutdownControlStoreWorkerClient } from './control-store-worker-client.js';
 import { openCoreDb } from './db.js';
+import { readDurableOriginalCommitByKey } from './lifecycle-commit-p03.js';
 import { applyMigrations } from './migrate.js';
 import { transitionAdmittedNanoHostRuntimeTarget } from './nanohost-transport-owner.js';
 import {
   allocateSandboxInTransaction,
+  pinBusySurvivingSandboxesAtBootInTransaction,
+  reserveSandboxDeleteRepeatInTransaction,
   resolveWorkerStorageWriterHoldInTransaction,
+  type SandboxDeleteRepeatDecision,
+  settleAllocatedSandboxInTransaction,
 } from './sandbox-allocation-native.js';
+import {
+  adoptIdleSandboxInTransaction,
+  bindIdleParticipantInTransaction,
+  closeSandboxParticipantInTransaction,
+  joinSandboxParticipantInTransaction,
+  settleP3UnknownOperationInTransaction,
+  withdrawOrContradictP3InspectionInTransaction,
+} from './sandbox-participant-native.js';
 import { completeSandboxStopAtomicInTransaction } from './sandbox-stop-atomic.js';
 
 const epoch = 'hepoch_019af584-0000-7abc-8123-456789abcdef';
@@ -286,4 +299,261 @@ it('A9/D13: unreadable inspect preserves the writer; exact V3 loss cannot be rel
     )
   ).toThrow('not releasable');
   expect(f.volume().state).toBe('unknown');
+});
+
+it('G4/SC-58: two lost Delete copies leave the original repeat eligible after reopen and backoff', async () => {
+  const f = await allocation('repeat-original');
+  const deadline = '2026-11-21T00:05:00.000Z';
+  const original = 'delete-original';
+  f.owner.setup((sqlite) =>
+    sqlite
+      .prepare(`UPDATE sandbox_runtime_records SET lifecycle_state = 'closing',
+    drain_state = 'draining', stop_request_id = ?, stop_deadline_at = ? WHERE sandbox_runtime_id = ?`)
+      .run(original, deadline, f.sandboxRuntimeId)
+  );
+  const reserve = (timestamp: string, deleteRepeatSupported = true) => {
+    let result!: SandboxDeleteRepeatDecision;
+    f.owner.setup((sqlite) => {
+      result = reserveSandboxDeleteRepeatInTransaction(sqlite, {
+        sandboxRuntimeId: f.sandboxRuntimeId,
+        deleteRepeatSupported,
+        now: timestamp,
+      });
+    });
+    return result;
+  };
+  const volumeBefore = f.volume();
+  let opportunity = now;
+  for (const repeatCount of [1, 2, 3]) {
+    const result = reserve(opportunity);
+    if (result.kind !== 'dispatch') throw new Error(`Expected dispatch, got ${result.kind}`);
+    expect(result).toMatchObject({
+      stopRequestId: original,
+      stopDeadlineAt: deadline,
+      repeatCount,
+    });
+    await f.owner.reopen();
+    expect(reserve(opportunity)).toEqual({ kind: 'wait', nextRepeatAt: result.nextRepeatAt });
+    opportunity = result.nextRepeatAt;
+  }
+  expect(reserve(opportunity, false)).toEqual({
+    kind: 'result_only_fallback',
+    reason: 'capability_absent',
+  });
+  expect(
+    f.owner.read((sqlite) =>
+      sqlite
+        .prepare(`SELECT delete_repeat_count, first_send_state
+    FROM sandbox_runtime_records WHERE sandbox_runtime_id = ?`)
+        .get(f.sandboxRuntimeId)
+    )
+  ).toEqual({ delete_repeat_count: 3, first_send_state: 'sent' });
+  expect(f.sandbox()).toMatchObject({ state: 'closing', stopDeadlineAt: deadline });
+  expect(f.volume()).toEqual(volumeBefore);
+});
+
+it('D17/SC-04: a first-carriage mismatch withdraws its slot, but a repeat requires exact late settlement', async () => {
+  const f = await allocation('p3-inspection');
+  f.owner.setup((sqlite) =>
+    settleAllocatedSandboxInTransaction(sqlite, {
+      sandboxBindingRef,
+      originPhysicalEpoch: epoch,
+      outcome: 'ready',
+      timestamp: now,
+    })
+  );
+  const slot = () =>
+    f.owner.read((sqlite) =>
+      sqlite
+        .prepare(`SELECT operation_state AS state,
+    operation_id AS operationId, drain_state AS drain, next_sequence AS nextSequence
+    FROM harness_instance_records WHERE harness_instance_id = 'harness'`)
+        .get()
+    );
+  const decide = (firstCarriage: boolean, operationId: string) =>
+    f.owner.setup((sqlite) =>
+      withdrawOrContradictP3InspectionInTransaction(sqlite, {
+        harnessInstanceId: 'harness',
+        operationId,
+        sequence: 7,
+        firstCarriage,
+        reason: 'roster mismatch',
+        timestamp: settleAt,
+      })
+    );
+  f.owner.setup((sqlite) =>
+    sqlite
+      .prepare(`INSERT INTO harness_instance_records (
+    harness_instance_id, sandbox_runtime_id, harness_binding_ref, harness_compatibility_key,
+    runtime_family, adapter_id, adapter_version, protocol_version, capabilities_json,
+    max_open_sessions, max_active_turns, open_session_count, active_turn_count,
+    lifecycle_state, drain_state, next_sequence, operation_state, operation_id,
+    operation_sequence, operation, created_at, updated_at
+  ) VALUES ('harness', ?, 'binding-harness', 'compatibility', 'codex', 'codex', '1', 1,
+    '{}', 8, 1, 0, 0, 'open', 'accepting', 7, 'queued', 'before-write', 7, 'session.inspect', ?, ?)`)
+      .run(f.sandboxRuntimeId, now, now)
+  );
+  decide(true, 'before-write');
+  expect(slot()).toEqual({ state: 'idle', operationId: null, drain: 'accepting', nextSequence: 7 });
+  // Seed the subsequent original after it was already sent, so its contradiction cannot withdraw it.
+  f.owner.setup((sqlite) =>
+    sqlite.exec(`UPDATE harness_instance_records SET operation_state = 'dispatched',
+    operation_id = 'sent-original', operation_sequence = 7, operation = 'session.inspect' WHERE harness_instance_id = 'harness'`)
+  );
+  decide(false, 'sent-original');
+  await f.owner.reopen();
+  expect(slot()).toEqual({
+    state: 'unknown',
+    operationId: 'sent-original',
+    drain: 'draining',
+    nextSequence: 7,
+  });
+  const settle = (sequence: number) =>
+    f.owner.setup((sqlite) =>
+      settleP3UnknownOperationInTransaction(sqlite, {
+        harnessInstanceId: 'harness',
+        operationId: 'sent-original',
+        sequence,
+        resultJson: '{}',
+        resultFingerprint: 'f'.repeat(64),
+        timestamp: settleAt,
+      })
+    );
+  expect(() => settle(8)).toThrow('exact original operation');
+  expect(slot()).toMatchObject({ state: 'unknown' });
+  settle(7);
+  expect(slot()).toEqual({
+    state: 'settled',
+    operationId: 'sent-original',
+    drain: 'draining',
+    nextSequence: 8,
+  });
+  expect(
+    f.owner.read((sqlite) =>
+      readDurableOriginalCommitByKey(sqlite, 'p3-settle:harness:sent-original')
+    )
+  ).toMatchObject({ receiptDigest: `sha256:${'f'.repeat(64)}` });
+});
+
+it('S4/S5/S7, J1/J2: BIND reuses the place; boot pins a busy original before whole teardown', async () => {
+  const f = await allocation('member-lifecycle');
+  const placement = {
+    workspaceId: 'workspace',
+    dbGeneration: 1,
+    sandboxRuntimeId: f.sandboxRuntimeId,
+  };
+  const first = testEntityId('sp', 'first-member');
+  const next = testEntityId('sp', 'next-member');
+  const join = (participantId: string) =>
+    f.owner.setup((sqlite) =>
+      joinSandboxParticipantInTransaction(sqlite, {
+        ...placement,
+        participantId,
+        agentSessionId: `session-${participantId}`,
+        agentId: 'agent',
+        threadId: 'thread',
+        turnId: 'run-a',
+        runOccurrenceId: 'run-a',
+        principalId: 'principal',
+        role: 'harness',
+        sharingGroup: 'group',
+        exposureDigest: 'digest',
+        exposureVersion: '1',
+        physicalGroupId: 'physical-group',
+        originalLaunchRef: `launch-${participantId}`,
+        launchSpecDigest: 'spec',
+        originalPlacementRef: 'placement',
+        attemptId: 'attempt-a',
+        agentSessionRuntimeBindingId: `binding-${participantId}`,
+        harnessInstanceId: `harness-${participantId}`,
+        harnessSequence: 1,
+        timestamp: settleAt,
+      })
+    );
+  const close = (participantId: string, phase: 'begin' | 'dispose') =>
+    f.owner.setup((sqlite) =>
+      closeSandboxParticipantInTransaction(sqlite, {
+        ...placement,
+        participantId,
+        phase,
+        timestamp: settleAt,
+      })
+    );
+  const readMember = (participantId: string) =>
+    f.owner.read((sqlite) =>
+      sqlite
+        .prepare(`SELECT state,
+    run_occurrence_id AS run FROM sandbox_participants WHERE participant_id = ?`)
+        .get(participantId)
+    );
+  const slot = () =>
+    f.owner.read((sqlite) =>
+      sqlite
+        .prepare(`SELECT membership_revision AS revision, whole_retirement_pinned AS pinned,
+    lifecycle_state AS state FROM sandbox_runtime_records WHERE sandbox_runtime_id = ?`)
+        .get(f.sandboxRuntimeId)
+    );
+  f.owner.setup((sqlite) =>
+    settleAllocatedSandboxInTransaction(sqlite, {
+      sandboxBindingRef,
+      originPhysicalEpoch: epoch,
+      outcome: 'ready',
+      timestamp: settleAt,
+    })
+  );
+  const adopt = (expectedStorageRevision: number, witness: boolean) =>
+    f.owner.setup((sqlite) =>
+      adoptIdleSandboxInTransaction(sqlite, {
+        sandboxRuntimeId: f.sandboxRuntimeId,
+        storageRef,
+        expectedStorageRevision,
+        expectedAttachmentGeneration: f.ticket().attachmentGeneration,
+        bootId: 'new-boot',
+        preBootOriginalCensusWitnessVerified: witness,
+        timestamp: settleAt,
+      })
+    );
+  // r14/admission.bind: do not rely on the pre-boot census after the selected Volume revision changed.
+  expect(() => adopt(f.ticket().expectedRevision + 1, false)).toThrow('revision_conflict');
+  expect(() => adopt(f.ticket().expectedRevision, false)).toThrow('census witness');
+  adopt(f.ticket().expectedRevision, true);
+  expect(
+    f.owner.read((sqlite) =>
+      sqlite
+        .prepare(`SELECT adoption_boot_id, adoption_membership_revision
+    FROM sandbox_runtime_records WHERE sandbox_runtime_id = ?`)
+        .get(f.sandboxRuntimeId)
+    )
+  ).toEqual({ adoption_boot_id: 'new-boot', adoption_membership_revision: 0 });
+  join(first);
+  join(first); // Exact retry must not charge the only place twice.
+  expect(() => join(next)).toThrow('capacity N is exhausted');
+  f.owner.setup((sqlite) =>
+    bindIdleParticipantInTransaction(sqlite, {
+      ...placement,
+      participantId: first,
+      turnId: 'run-b',
+      runOccurrenceId: 'run-b',
+      attemptId: 'attempt-b',
+      harnessSequence: 2,
+      timestamp: settleAt,
+    })
+  );
+  expect(readMember(first)).toEqual({ state: 'claimed', run: 'run-b' });
+  expect(slot()).toMatchObject({ revision: 1 });
+  close(first, 'begin');
+  expect(() => join(next)).toThrow('capacity N is exhausted');
+  close(first, 'dispose');
+  expect(slot()).toMatchObject({ state: 'open', pinned: 0 });
+  join(next);
+  f.owner.setup((sqlite) =>
+    expect(pinBusySurvivingSandboxesAtBootInTransaction(sqlite, { timestamp: settleAt })).toEqual([
+      f.sandboxRuntimeId,
+    ])
+  );
+  await f.owner.reopen();
+  expect(slot()).toMatchObject({ state: 'closing', pinned: 1 });
+  expect(readMember(next)).toMatchObject({ state: 'closing' });
+  close(next, 'dispose');
+  expect(slot()).toMatchObject({ state: 'closing', pinned: 1 });
 });
