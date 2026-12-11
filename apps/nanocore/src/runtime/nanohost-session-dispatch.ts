@@ -13,6 +13,7 @@ import {
   DOCKERFILE_INPUT_MAX_BYTES,
   WorkerCredentialBindingsSchema,
 } from '@openkit/config-schema';
+import type { NanoHostCleanupCarriage } from '@openkit/protocol';
 import {
   type ActorRef,
   ActorRefSchema,
@@ -43,8 +44,8 @@ import { OperationError, WorkerControlGatewayError } from '../operation-error.js
 import type { FileStorageAdmission } from '../storage/artifacts/file-admission.js';
 import { ControlStoreWorkerError } from '../storage/control-store-worker-error.js';
 import type { CoreDb } from '../storage/db.js';
-import { readNanoHostObservation } from '../storage/nanohost-observation-reader.js';
 import { readDurableOriginalCommitByRequestId } from '../storage/lifecycle-commit-p03.js';
+import { readNanoHostObservation } from '../storage/nanohost-observation-reader.js';
 import {
   type AdmittedNanoHostTransportStorage,
   afterAdmittedNanoHostAcknowledgement,
@@ -77,7 +78,6 @@ import {
   type ExecutionStepRef,
 } from './execution-step-journal.js';
 import { commandInputHash } from './idempotent-command.js';
-import type { NanoHostCleanupCarriage } from '@openkit/protocol';
 import {
   CREATE_RECEIPT_REPORT_MAX_BYTES,
   CreateReceiptLiveResultSchema,
@@ -155,6 +155,8 @@ const FILE_DATA_CHUNK_BYTES = 64 * 1024;
 const FILE_DATA_CONTENT_TYPE = 'application/octet-stream';
 const WORKSPACE_COLLECTION_POLL_MS = 240_000;
 const LIVE_FILE_EXPORT_WAIT_MS = 300_000;
+/** Failed H1 owner commits wait this long. An elapsed lease must not spin at 1 ms. */
+const HOST_LEASE_FAILURE_RETRY_MS = 1_000;
 /** Exact fixed metadata header names shared by import and export. */
 const FILE_DATA_HEADERS = {
   byteLength: 'x-openkit-byte-length',
@@ -775,12 +777,43 @@ function getConnectionDeliveryReceipt(
   return seen.get(physicalConnection)?.get(occurrenceKey);
 }
 
+function settledFileExportKey(physicalEpoch: string, requestId: string): string {
+  return `${physicalEpoch}\u0000${requestId}`;
+}
+
+function findSettledFileExport(
+  settled: Map<string, NanoHostConnectionDeliveryReceipt>,
+  physicalEpoch: string,
+  requestId: string
+):
+  | { readonly receipt: NanoHostConnectionDeliveryReceipt; readonly sameEpoch: boolean }
+  | undefined {
+  const exact = settled.get(settledFileExportKey(physicalEpoch, requestId));
+  if (exact) return { receipt: exact, sameEpoch: true };
+  const suffix = `\u0000${requestId}`;
+  for (const [key, receipt] of settled) {
+    if (key.endsWith(suffix)) return { receipt, sameEpoch: false };
+  }
+  return undefined;
+}
+
+function dropSettledFileExportEpoch(
+  settled: Map<string, NanoHostConnectionDeliveryReceipt>,
+  physicalEpoch: string
+): void {
+  const prefix = `${physicalEpoch}\u0000`;
+  for (const key of settled.keys()) {
+    if (key.startsWith(prefix)) settled.delete(key);
+  }
+}
+
 function recordConnectionDeliveryReceipt(
   seen: SeenConnectionDeliveries,
   physicalConnection: object,
   occurrenceKey: string,
   receipt: NanoHostConnectionDeliveryReceipt,
-  settledFileExports?: Map<string, NanoHostConnectionDeliveryReceipt>
+  settledFileExports?: Map<string, NanoHostConnectionDeliveryReceipt>,
+  physicalEpoch?: string
 ): void {
   let map = seen.get(physicalConnection);
   if (!map) {
@@ -788,12 +821,12 @@ function recordConnectionDeliveryReceipt(
     seen.set(physicalConnection, map);
   }
   map.set(occurrenceKey, receipt);
-  if (
-    occurrenceKey.startsWith('file.export:') &&
-    settledFileExports &&
-    !settledFileExports.has(occurrenceKey)
-  ) {
-    settledFileExports.set(occurrenceKey, receipt);
+  const requestId = occurrenceKey.startsWith('file.export:')
+    ? occurrenceKey.slice('file.export:'.length)
+    : undefined;
+  if (requestId && physicalEpoch && settledFileExports) {
+    const settledKey = settledFileExportKey(physicalEpoch, requestId);
+    if (!settledFileExports.has(settledKey)) settledFileExports.set(settledKey, receipt);
   }
 }
 
@@ -953,9 +986,10 @@ export function createNanoHostSessionDispatch(
         scheduleHostLeaseTimer(remaining(), armedObservedAt);
         return;
       }
-      const reschedule = () => {
+      const epochAtFire = currentReadiness?.physicalEpoch;
+      const retryAfterFailure = () => {
         if (lastHostHeartbeatObservedAt !== armedObservedAt) return;
-        scheduleHostLeaseTimer(Math.max(remaining(), 1), armedObservedAt);
+        scheduleHostLeaseTimer(HOST_LEASE_FAILURE_RETRY_MS, armedObservedAt);
       };
       void transitionAdmittedNanoHostRuntimeTarget(target.nativeStorage, {
         kind: 'lease-expired',
@@ -965,9 +999,29 @@ export function createNanoHostSessionDispatch(
         leaseTtlMs: hostLeaseTtlMs,
       }).then(
         (result) => {
-          if (result.state !== 'ready') reschedule();
+          if (lastHostHeartbeatObservedAt !== armedObservedAt) return;
+          const latest = result.state === 'ready' ? result.value : null;
+          if (latest?.physicalEpoch) {
+            const latestMs = Date.parse(latest.observedAt);
+            const elapsed = Number.isFinite(latestMs)
+              ? Math.max(0, Date.now() - latestMs)
+              : hostLeaseTtlMs;
+            const leaseRemaining = hostLeaseTtlMs - elapsed;
+            lastHostHeartbeatObservedAt = latest.observedAt;
+            lastHostHeartbeatMonoMs = performance.now() - elapsed;
+            scheduleHostLeaseTimer(
+              leaseRemaining > 0 ? leaseRemaining : HOST_LEASE_FAILURE_RETRY_MS,
+              latest.observedAt
+            );
+            return;
+          }
+          if (result.state !== 'ready') {
+            retryAfterFailure();
+            return;
+          }
+          if (epochAtFire) dropSettledFileExportEpoch(settledFileExports, epochAtFire);
         },
-        () => reschedule()
+        () => retryAfterFailure()
       );
     }, delayMs);
     hostLeaseTimer.unref?.();
@@ -2242,6 +2296,10 @@ export function createNanoHostSessionDispatch(
       requireAuthoritativeSession(input.sessionAuthority, physicalConnection);
       requireCurrentReadiness(acceptedReadiness);
       readyPhysicalConnections.set(physicalConnection, acceptedReadiness);
+      const previousEpoch = currentReadiness?.physicalEpoch;
+      if (previousEpoch && previousEpoch !== physicalEpoch) {
+        dropSettledFileExportEpoch(settledFileExports, previousEpoch);
+      }
       currentReadiness = acceptedReadiness;
       refreshHostLeaseTimer(runtimeTarget, observation.observedAt);
     },
@@ -2709,7 +2767,15 @@ async function settleNanoHostFileExport(
   } else if (seenOnConnection) {
     throw effectTransportError(409, 'NanoHost file export cannot retry on one generation.');
   } else {
-    const settled = settledFileExports.get(key);
+    const settledMatch = findSettledFileExport(
+      settledFileExports,
+      readiness.physicalEpoch,
+      metadata.requestId
+    );
+    if (settledMatch && !settledMatch.sameEpoch) {
+      throw effectTransportError(409, 'NanoHost file export result conflicts with its original.');
+    }
+    const settled = settledMatch?.receipt;
     const fileResult = settled?.fileResult;
     if (
       fileResult &&
@@ -2723,8 +2789,10 @@ async function settleNanoHostFileExport(
         physicalConnection,
         key,
         settled,
-        settledFileExports
+        settledFileExports,
+        readiness.physicalEpoch
       );
+      settledFileExports.delete(settledFileExportKey(readiness.physicalEpoch, metadata.requestId));
       return;
     }
     throw effectTransportError(
@@ -2780,7 +2848,8 @@ async function settleNanoHostFileExport(
         fileResult: metadata,
         resultJson: JSON.stringify(metadata),
       },
-      settledFileExports
+      settledFileExports,
+      readiness.physicalEpoch
     );
     recordNanoHostEffectAcceptance(request.headers);
     if (!pending.fileExportAbandoned) pending.resolve(result);
@@ -3261,8 +3330,16 @@ async function settleNanoHostCorrelatedResult(
       )
     )
       return;
-    if (operation === 'file.export') {
-      const settled = settledFileExports.get(key);
+    if (operation === 'file.export' && resultReadiness) {
+      const settledMatch = findSettledFileExport(
+        settledFileExports,
+        resultReadiness.physicalEpoch,
+        requestId
+      );
+      if (settledMatch && !settledMatch.sameEpoch) {
+        throw effectTransportError(409, 'NanoHost file export result conflicts with its original.');
+      }
+      const settled = settledMatch?.receipt;
       if (settled?.resultJson === resultJson) {
         assertResultReadiness();
         recordConnectionDeliveryReceipt(
@@ -3270,8 +3347,10 @@ async function settleNanoHostCorrelatedResult(
           physicalConnection,
           key,
           { resultJson },
-          settledFileExports
+          settledFileExports,
+          resultReadiness.physicalEpoch
         );
+        settledFileExports.delete(settledFileExportKey(resultReadiness.physicalEpoch, requestId));
         return;
       }
       if (settled) {
@@ -3494,7 +3573,8 @@ async function settleNanoHostCorrelatedResult(
       physicalConnection,
       key,
       { resultJson },
-      settledFileExports
+      settledFileExports,
+      operation === 'file.export' ? resultReadiness?.physicalEpoch : undefined
     );
     pending.resolve(
       pending.resultOnlyGroup ? { kind: operation, result: callerResult } : callerResult
