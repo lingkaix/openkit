@@ -1565,6 +1565,7 @@ describe('C-a composed snapshot App API', () => {
       expect(captured.status, await captured.clone().text()).toBe(200);
       await f.store.updateThread(workspaceId, DEMO_THREAD_ID, { name: 'Archived predecessor' });
       await archiveForRestore(f.app);
+      const archived = getWorkspaceRegistryLifecycleFact(f.coreDb, workspaceId);
       const root = join(f.dataRoot, 'workspaces', workspaceId);
       expect(workspaceDbPath(f.dataRoot, workspaceId)).toBe(
         workspaceGenerationPath(root, workspaceId, 1)
@@ -1599,15 +1600,14 @@ describe('C-a composed snapshot App API', () => {
           closedHost = host.worker.terminate();
         } else receive(value, host);
       });
-      try {
-        const interrupted = await request(f.app, 'workspace.backup-restore', input);
-        expect(lostCommitReply).toBe(true);
-        expect(interrupted.ok).toBe(false);
-      } finally {
-        posts.mockRestore();
-        replies.mockRestore();
-        await closedHost;
-      }
+      const interrupted = await request(f.app, 'workspace.backup-restore', input).finally(
+        async () => {
+          posts.mockRestore();
+          replies.mockRestore();
+          await closedHost;
+        }
+      );
+      expect(lostCommitReply).toBe(true);
       const receipt = () =>
         readWorkspaceLifecycleReceipt(
           { coreDb: f.coreDb, workspaceId },
@@ -1616,6 +1616,13 @@ describe('C-a composed snapshot App API', () => {
         );
       const original = receipt();
       expect(original).toEqual(expect.any(String));
+      // The original App request may succeed from the exact committed receipt, not a second W1.
+      expect(interrupted.status, await interrupted.clone().text()).toBe(200);
+      expect(await interrupted.json()).toEqual(JSON.parse(original!));
+      const published = getWorkspaceRegistryLifecycleFact(f.coreDb, workspaceId);
+      expect(published).toMatchObject({
+        registryRevision: archived!.registryRevision + 2, // W7 and W1 advance once each.
+      });
       const selected = workspaceDbPath(f.dataRoot, workspaceId);
       expect(selected).toBe(workspaceGenerationPath(root, workspaceId, 2));
       const selectedBytes = readFileSync(selected);
@@ -1627,6 +1634,7 @@ describe('C-a composed snapshot App API', () => {
       expect(replay.status, await replay.clone().text()).toBe(200);
       expect(await replay.json()).toEqual(JSON.parse(original!));
       expect(receipt()).toBe(original);
+      expect(getWorkspaceRegistryLifecycleFact(f.coreDb, workspaceId)).toEqual(published);
       expect(workspaceDbPath(f.dataRoot, workspaceId)).toBe(selected);
       expect(readFileSync(selected)).toEqual(selectedBytes);
       expect(store.getThread(workspaceId, DEMO_THREAD_ID).name).toBe('History in the backup');
