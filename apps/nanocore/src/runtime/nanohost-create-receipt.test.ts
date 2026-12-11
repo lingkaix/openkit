@@ -279,7 +279,8 @@ it('H2/P1 (lane C 13): a normal close and same-Epoch inventory reattach allow a 
   void pending.catch(() => undefined);
   try {
     const allocated = await f.peer.create();
-    expect(allocated.status, allocated.body).toBe(200);
+    // With the receipt reply enabled, the peer returns the result POST acknowledgement.
+    expect(allocated.status, allocated.body).toBe(204);
     await expect(pending).resolves.toMatchObject({ state: 'created', receiptPhysicalEpoch: epoch });
     expect(f.peer.providerCreateCalls()).toBe(1);
     expect(
