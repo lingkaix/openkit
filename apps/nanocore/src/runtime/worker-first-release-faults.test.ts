@@ -666,6 +666,12 @@ async function faultFixture({
     await post('/api/nanohost/transport/session/readiness', {
       physicalEpoch: PHYSICAL_EPOCH,
       receiptStoreId: receiptStoreId ?? TEST_CREATE_RECEIPT_STORE_ID,
+      freshEmpty: true,
+      predecessorFenced: true,
+      ready: true,
+      hostSequence: 1,
+      liveSandboxes: [],
+      liveMounts: [],
     })
   ).toEqual({ status: 204, body: '' });
   // The real dispatcher requires the exact pending Turn and initiating native command receipt.
