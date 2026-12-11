@@ -2854,12 +2854,12 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
     const runtimeTargets = this.readNanoHost(({ sqlite }) =>
       sqlite
         .prepare(
-          `SELECT predecessor_fenced AS predecessorFenced, ready, fresh_empty AS freshEmpty
+          `SELECT predecessor_fenced AS predecessorFenced, ready, physical_epoch AS physicalEpoch
          FROM nanohost_runtime_targets`
         )
         .all()
     ) as Array<{
-      readonly freshEmpty: 0 | 1;
+      readonly physicalEpoch: string | null;
       readonly predecessorFenced: 0 | 1;
       readonly ready: 0 | 1;
     }>;
@@ -2867,7 +2867,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       runtimeTargets.length !== 1 ||
       runtimeTargets[0]?.predecessorFenced !== 1 ||
       runtimeTargets[0].ready !== 1 ||
-      runtimeTargets[0].freshEmpty !== 1
+      !isEntityId('hepoch', runtimeTargets[0].physicalEpoch)
     ) {
       throw new WorkerGovernanceCapacityUnavailableError(
         'The configured NanoHost RuntimeTarget is not ready for admission.'
@@ -10134,33 +10134,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
 
   /** Reads current authenticated Epoch authority without changing admission state. */
   private readCurrentPhysicalEpoch(runtimeTargetId: string): string | null {
-    const target = this.readNanoHost(({ sqlite }) =>
-      sqlite
-        .prepare(
-          `SELECT predecessor_fenced AS predecessorFenced, ready,
-                fresh_empty AS freshEmpty, physical_epoch AS physicalEpoch
-         FROM nanohost_runtime_targets WHERE target_id = ?`
-        )
-        .get(runtimeTargetId)
-    ) as
-      | {
-          readonly freshEmpty: number;
-          readonly physicalEpoch: string | null;
-          readonly predecessorFenced: number;
-          readonly ready: number;
-        }
-      | undefined;
-    if (
-      !target ||
-      target.predecessorFenced !== 1 ||
-      target.ready !== 1 ||
-      target.freshEmpty !== 1 ||
-      !target.physicalEpoch ||
-      !isEntityId('hepoch', target.physicalEpoch)
-    ) {
-      return null;
-    }
-    return target.physicalEpoch;
+    return this.readIdleSandboxTarget(runtimeTargetId)?.physicalEpoch ?? null;
   }
 
   /** Requires one backend attempt's immutable origin to remain current. */

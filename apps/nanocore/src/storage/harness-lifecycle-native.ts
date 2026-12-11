@@ -83,7 +83,6 @@ export function applyControlHarnessLifecycle(
           if (
             !target?.ready ||
             !target.predecessorFenced ||
-            !target.freshEmpty ||
             target.identityId !== authority.target.identityId ||
             target.deploymentId !== authority.target.deploymentId ||
             target.connectionGeneration !== authority.target.connectionGeneration ||
