@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import type { Readable } from 'node:stream';
 import {
   type CommitArtifactFileVersionRequest,
@@ -324,12 +325,37 @@ export async function commitArtifactVersionCommand(
       responseId: (result) => result.artifact.id,
       execute: async (receipt) => {
         // A complete tuple without its receipt is an unknown result, including after a later head advance.
-        if (
-          store
-            .listArtifactVersions(metadata.workspaceId, metadata.artifactId)
-            .some((version) => version.turnId === turnId)
-        )
-          throw recovery('The request-owned Artifact version exists without its receipt.');
+        const owned = store
+          .listArtifactVersions(metadata.workspaceId, metadata.artifactId)
+          .find((version) => version.turnId === turnId);
+        if (owned) {
+          const digest =
+            input.command === 'artifact.version-file-commit'
+              ? input.metadata.contentDigest
+              : `sha256:${createHash('sha256').update(input.metadata.content.body, 'utf8').digest('hex')}`;
+          if (owned.contentDigest !== digest || owned.requestId !== metadata.requestId)
+            throw recovery('The request-owned Artifact version exists without its receipt.');
+          const result = store.getArtifactVersion(
+            metadata.workspaceId,
+            metadata.artifactId,
+            owned.artifactVersion
+          );
+          if (store.getDataRoot() !== null) {
+            const { responseKind: _responseKind, ...originalReceipt } = receipt;
+            await store.publishCommandReceipt({
+              ...originalReceipt,
+              command: input.command,
+              scope: {
+                actorId,
+                workspaceId: metadata.workspaceId,
+                threadId: metadata.threadId,
+                artifactId: metadata.artifactId,
+              },
+              response: { kind: 'artifact', id: result.artifact.id },
+            });
+          }
+          return result;
+        }
         store.assertArtifactVersionCommit(metadata);
         if (input.command === 'artifact.version-file-commit') {
           reservation = input.file.admission.reserve({

@@ -64,6 +64,12 @@ export const ControlItemAppendSchema = z
   .object({
     item: ItemSchema,
     category: ControlPublicationInputSchema.shape.category.optional(),
+    versionAdvance: z
+      .object({
+        commandKey: z.string().min(1),
+        digest: z.string().min(1),
+      })
+      .optional(),
   })
   .strict();
 export type ControlItemAppend = z.infer<typeof ControlItemAppendSchema>;

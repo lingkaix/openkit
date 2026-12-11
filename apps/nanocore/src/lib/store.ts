@@ -22,6 +22,7 @@ import {
   isRecordedItemFailure,
   prepareControlReadMetadata,
 } from '../storage/control-store-read-metadata.js';
+import { readDurableOriginalCommitByKey } from '../storage/lifecycle-commit-p03.js';
 import {
   StoredTaskSteerDispositionV1Schema,
   type TaskSteerDisposition,
@@ -33,7 +34,6 @@ import {
   threadSegmentHistory,
   threadSegmentUsage,
 } from '../storage/thread-segmentation.js';
-import { readDurableOriginalCommitByKey } from '../storage/lifecycle-commit-p03.js';
 import {
   type WorkspaceAgentBootstrap,
   WorkspaceAgentBootstrapSchema,
@@ -1209,6 +1209,9 @@ function workspaceTerminalTurnRecord(
 /**
  * Native product Store with immutable Storage history and independent file-owned resources.
  */
+/** Item ids whose next History append creates or advances an Artifact version. */
+const versionAdvanceItemMarks = new Map<string, { commandKey: string; digest: string }>();
+
 export class FsStore {
   // A failed post-rename sync leaves visible bytes uncertain and caches stale until ordinary reopen.
   private readonly unacknowledgedWorkspaces = new Set<string>();
@@ -4022,7 +4025,7 @@ export class FsStore {
     items: readonly Item[],
     planned = false,
     ownBody?: (path: string) => void,
-    versionAdvance = false
+    versionAdvance?: { readonly commandKey: string; readonly digest: string }
   ): Promise<ControlProductEntry[]> {
     const counts = new Map<string, number>();
     const entries: ControlProductEntry[] = [];
@@ -4041,6 +4044,10 @@ export class FsStore {
         continue;
       }
       const offset = counts.get(item.turnId) ?? 0;
+      const advance = versionAdvance ?? versionAdvanceItemMarks.get(item.id);
+      const retained = advance
+        ? { ...writeRetainedV1(item), versionAdvance: advance }
+        : writeRetainedV1(item);
       entries.push({
         kind: 'item',
         turnId: item.turnId,
@@ -4048,20 +4055,12 @@ export class FsStore {
         expectedRevision: 0,
         // A planned packet's descriptors are computed in memory; nothing is staged for a proof.
         ...(planned
-          ? plannedRetainedProductJson(
-              scope.contentMount,
-              scope.owner,
-              versionAdvance
-                ? { ...writeRetainedV1(item), versionAdvance: true }
-                : writeRetainedV1(item)
-            )
+          ? plannedRetainedProductJson(scope.contentMount, scope.owner, retained)
           : await prepareRetainedProductJson(
               scope.contentMount,
               scope.owner,
               join(dirname(dirname(scope.contentMount.root)), 'runtime', 'staging'),
-              versionAdvance
-                ? { ...writeRetainedV1(item), versionAdvance: true }
-                : writeRetainedV1(item),
+              retained,
               undefined,
               ownBody
             )),
@@ -7621,9 +7620,14 @@ export class FsStore {
         productOwner: scope.owner,
         contentMount: scope.contentMount,
       });
+      const advance = versionAdvanceItemMarks.get(item.id);
       return client.appendItem(
         database,
-        { item, ...(admission && { category: admission.category }) },
+        {
+          item,
+          ...(admission && { category: admission.category }),
+          ...(advance && { versionAdvance: advance }),
+        },
         mcpCall
       );
     }
@@ -8624,14 +8628,72 @@ export class FsStore {
           return published;
         }
       );
+    if (reference && this.dataRoot) {
+      listDirectoryNames(join(this.workspaceRootPath(artifact.workspaceId), 'artifacts'));
+      versionAdvanceItemMarks.set(reference.id, {
+        commandKey: artifact.lastMutationRequestId,
+        digest: artifact.contentDigest,
+      });
+      publishArtifactVersionRecord({
+        workspaceRoot: this.workspaceRootPath(artifact.workspaceId),
+        requestId: artifact.lastMutationRequestId,
+        requestStage: 'retain',
+        record: versionRecord,
+        reference: { id: reference.id, turnId: reference.turnId },
+        ...(filePayload ? { payloadPath: filePayload.path } : {}),
+      });
+    }
     if (reference) {
       const publication = admission
         ? this.publishSettledTurnItem(reference)
         : this.createItem(reference);
-      return publication.then(() => {
-        publishFiles();
-        return artifact;
-      });
+      return publication.then(
+        () => {
+          versionAdvanceItemMarks.delete(reference.id);
+          publishFiles();
+          if (this.dataRoot)
+            publishArtifactVersionRecord({
+              workspaceRoot: this.workspaceRootPath(artifact.workspaceId),
+              requestId: artifact.lastMutationRequestId,
+              requestStage: 'discard',
+            });
+          return artifact;
+        },
+        (error) => {
+          versionAdvanceItemMarks.delete(reference.id);
+          const committed =
+            this.items.has(reference.id) ||
+            (this.dataRoot !== null && this.findNativeOwner('item', reference.id) !== undefined);
+          if (committed) {
+            try {
+              this.artifacts.set(artifact.id, artifact);
+              this.refreshWorkspaceCounts(artifact.workspaceId);
+              this.persist(artifact.workspaceId, false, {
+                record: versionRecord,
+                ...(filePayload ? { payloadPath: filePayload.path } : {}),
+              });
+              this.artifactVersions.set(artifact.id, [versionRecord]);
+              if (this.dataRoot)
+                publishArtifactVersionRecord({
+                  workspaceRoot: this.workspaceRootPath(artifact.workspaceId),
+                  requestId: artifact.lastMutationRequestId,
+                  requestStage: 'discard',
+                });
+            } catch {
+              this.artifacts.delete(artifact.id);
+              this.artifactVersions.delete(artifact.id);
+              this.refreshWorkspaceCounts(artifact.workspaceId);
+            }
+          } else if (this.dataRoot) {
+            publishArtifactVersionRecord({
+              workspaceRoot: this.workspaceRootPath(artifact.workspaceId),
+              requestId: artifact.lastMutationRequestId,
+              requestStage: 'discard',
+            });
+          }
+          throw error;
+        }
+      );
     }
     if (submission) withCanonicalFileWriteAdmission(submission.fileAdmission, publishFiles);
     else publishFiles();
@@ -9232,6 +9294,18 @@ export class FsStore {
     this.assertArtifactVersionCommit(input);
     const current = this.getArtifact(input.workspaceId, input.artifactId);
     const command = input.command ?? 'artifact.version-commit';
+    const actorId = responsibleUserIdForActor(input.actor);
+    if (!actorId)
+      throw new ArtifactAuthorityError(
+        'invalid_request',
+        'The Artifact version command has no responsible user.'
+      );
+    const commandKey = commandRequestKey(command, input.requestId, {
+      actorId,
+      workspaceId: input.workspaceId,
+      threadId: input.threadId,
+      artifactId: input.artifactId,
+    });
     const turnId = deriveEntityId('tu', [
       input.actor,
       input.workspaceId,
@@ -9330,7 +9404,7 @@ export class FsStore {
               publishArtifactVersionRecord({
                 workspaceRoot,
                 record,
-                requestId: input.requestId,
+                requestId: commandKey,
                 requestStage: 'publish',
                 reference,
               });
@@ -9363,7 +9437,7 @@ export class FsStore {
           this.persist(input.workspaceId);
           publishArtifactVersionRecord({
             workspaceRoot,
-            requestId: input.requestId,
+            requestId: commandKey,
             requestStage: 'discard',
           });
           return structuredClone({
@@ -9379,20 +9453,23 @@ export class FsStore {
         publishArtifactVersionRecord({
           workspaceRoot,
           record,
-          requestId: input.requestId,
+          requestId: commandKey,
           requestStage: 'retain',
           reference,
           ...(payload?.path ? { payloadPath: payload.path } : {}),
         });
         const scope = this.nativeScope(turn.owner);
-        const entries = await this.prepareNativeItems(scope, [item], false, undefined, true);
+        const entries = await this.prepareNativeItems(scope, [item], false, undefined, {
+          commandKey,
+          digest: contentDigest,
+        });
         try {
           await this.commitNativeTerminalTurn(scope, turn, this.liveCaptureCoverage, [], entries);
         } catch (error) {
           if (error instanceof ControlStoreWorkerError && error.commit === 'not-committed') {
             publishArtifactVersionRecord({
               workspaceRoot,
-              requestId: input.requestId,
+              requestId: commandKey,
               requestStage: 'discard',
             });
             if (error.code === 'constraint')

@@ -159,16 +159,20 @@ export function stageArtifactVersionRecord(
 
 /** Request-keyed private directory. It is not a published Artifact version. */
 function artifactRequestStageRoot(workspaceRoot: string, requestId: string): string {
-  if (
-    requestId.length === 0 ||
-    requestId === '.' ||
-    requestId === '..' ||
-    requestId.includes('/') ||
-    requestId.includes('\\') ||
-    requestId.includes('\0')
-  )
+  if (requestId.length === 0)
     throw new Error('Artifact version staging requires the original request id.');
-  return join(workspaceRoot, 'runtime', 'artifact-requests', requestId);
+  // The command key includes the caller request id. That id may contain slashes and exceed one directory name.
+  const safe =
+    requestId.length <= 200 &&
+    requestId !== '.' &&
+    requestId !== '..' &&
+    !requestId.includes('/') &&
+    !requestId.includes('\\') &&
+    !requestId.includes('\0') &&
+    !requestId.includes('|') &&
+    !requestId.includes('&');
+  const segment = safe ? requestId : createHash('sha256').update(requestId).digest('hex');
+  return join(workspaceRoot, 'runtime', 'artifact-requests', segment);
 }
 
 /** Publishes one immutable later version, with its original and metadata in one staged directory. */

@@ -2082,7 +2082,11 @@ export function validateCanonicalLoad(
   if (record.state === 'resolved' && (!record.resolution || record.ending)) {
     return { requestId: record.requestId, reason: 'resolution' };
   }
-  if (record.state === 'ended' && (!record.ending || record.resolution)) {
+  if (
+    record.state === 'ended' &&
+    (!record.ending ||
+      (record.resolution && !(record.kind === 'approval' && record.resolution === 'denied')))
+  ) {
     return { requestId: record.requestId, reason: 'ending' };
   }
   if (record.claim === 'claimed' && record.disposition !== null) {
@@ -2390,7 +2394,7 @@ function endPendingRequest(
     liveAuthority: true,
   });
   const state = input.state ?? 'ended';
-  const resolution = state === 'resolved' ? 'denied' : null;
+  const resolution = state === 'resolved' || current.kind === 'approval' ? 'denied' : null;
   const reason = input.reason ?? input.event ?? (input.ending ? 'denied' : null);
   const result = sqlite
     .prepare(

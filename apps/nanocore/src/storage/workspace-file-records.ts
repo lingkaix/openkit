@@ -2399,38 +2399,68 @@ function publishOutstandingArtifactVersions(workspaceRoot: string, turns: readon
       if (next.length !== 1) break;
       const reference = next[0]!;
       let committed: ArtifactVersionRecord | undefined;
+      const turn = turns.find((candidate) => candidate.id === reference.turnId);
+      const actorId =
+        turn?.triggerActor.kind === 'user'
+          ? turn.triggerActor.id
+          : turn?.triggerActor.responsibleUserId;
+      const scope = [
+        `actorId=${actorId ?? ''}`,
+        `artifactId=${reference.artifactId}`,
+        `threadId=${reference.threadId}`,
+        `workspaceId=${reference.owner.kind === 'workspace' ? reference.owner.workspaceId : ''}`,
+      ]
+        .sort()
+        .join('&');
+      const stageIds = [
+        ...(actorId
+          ? [
+              `artifact.version-commit|${reference.lastMutationRequestId}|${scope}`,
+              `artifact.version-file-commit|${reference.lastMutationRequestId}|${scope}`,
+            ]
+          : []),
+        reference.lastMutationRequestId,
+      ];
+      let stageId = reference.lastMutationRequestId;
+      let publishedFromStage = false;
       try {
         committed = readArtifactVersionRecord(workspaceRoot, artifactId, reference.artifactVersion);
       } catch {
-        try {
-          publishArtifactVersionRecord({
-            workspaceRoot,
-            requestId: reference.lastMutationRequestId,
-            requestStage: 'publish',
-            reference: { id: reference.id, turnId: reference.turnId },
-          });
-          committed = readArtifactVersionRecord(
-            workspaceRoot,
-            artifactId,
-            reference.artifactVersion
-          );
-        } catch {
-          break;
+        for (const candidate of stageIds) {
+          try {
+            publishArtifactVersionRecord({
+              workspaceRoot,
+              requestId: candidate,
+              requestStage: 'publish',
+              reference: { id: reference.id, turnId: reference.turnId },
+            });
+            committed = readArtifactVersionRecord(
+              workspaceRoot,
+              artifactId,
+              reference.artifactVersion
+            );
+            stageId = candidate;
+            publishedFromStage = true;
+            break;
+          } catch {
+            committed = undefined;
+          }
         }
+        if (!committed) break;
       }
       if (
         committed.version.turnId !== reference.turnId ||
         committed.artifact.version !== reference.artifactVersion
       )
         break;
-      if (headVersion < committed.artifact.version)
+      if (publishedFromStage && headVersion < committed.artifact.version)
         writeArtifactDirectory(
           join(workspaceRoot, 'artifacts', artifactId),
           committed.artifact as Artifact
         );
       publishArtifactVersionRecord({
         workspaceRoot,
-        requestId: reference.lastMutationRequestId,
+        requestId: stageId,
         requestStage: 'discard',
       });
     }

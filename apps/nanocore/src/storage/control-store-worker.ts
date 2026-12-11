@@ -6829,11 +6829,14 @@ function receive(value: unknown, privateResultPort = false): void {
               const body = value.operation === 'item' ? preparedItem!.item : preparedEvent!.event;
               const turnId = body.turnId!;
               if (!plan.replay) {
+                const retainedBody = writeRetainedV1(body);
                 const content = await prepareRetainedProductJson(
                   owner.contentMount,
                   { kind: 'workspace', workspaceId: owner.scopeDb.workspaceId },
                   join(dirname(dirname(owner.path)), 'runtime', 'staging'),
-                  writeRetainedV1(body)
+                  value.operation === 'item' && value.input.versionAdvance
+                    ? { ...retainedBody, versionAdvance: value.input.versionAdvance }
+                    : retainedBody
                 );
                 const entries = [
                   {
