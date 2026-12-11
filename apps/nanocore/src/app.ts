@@ -1547,7 +1547,8 @@ export function createApp(options: CreateAppOptions = {}): Hono<{ Variables: Aut
     createProductionNanoHostSessionDispatch({
       readCreateReceiptRecovery: bindCreateReceiptRecovery(
         () => (nanoHostStorage.state === 'ready' ? nanoHostStorage.value.owner : undefined),
-        options.isRestartHeld
+        options.isRestartHeld,
+        (scope, input) => getControlStoreWorkerClient().journal(scope, input)
       ),
       readStorageBinding: readNanoHostInspectionBinding,
       fileAdmission,

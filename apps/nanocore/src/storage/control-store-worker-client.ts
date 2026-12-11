@@ -7659,11 +7659,14 @@ class ControlStoreWorkerClient {
       throw new ControlStoreWorkerError('owner-recovery-required', 'not-committed');
   }
 
-  /** Borrows the exact admitted Workspace for a protected Stop journal operation. */
+  /** Borrows the exact admitted Workspace for a protected receipt journal operation. */
   async #postOriginalWorkspaceStop(
     dataRoot: string,
     attempt: SchedulerExecutionAttemptRecord,
-    input: Extract<ControlExecutionJournalInput, { kind: 'retain-original-stop' }>
+    input: Extract<
+      ControlExecutionJournalInput,
+      { kind: 'retain-original-stop' | 'retain-original-create' }
+    >
   ): Promise<string> {
     const workspaceId = attempt.workspaceId;
     const owner = this.workspaceMutations(dataRoot);
@@ -7675,7 +7678,14 @@ class ControlStoreWorkerClient {
       const selected = await this.request({
         operation: 'core-journal',
         database: core,
-        input: { kind: 'read-original-stop-workspace', workspaceId, attemptId: attempt.attemptId },
+        input: {
+          kind:
+            input.kind === 'retain-original-create'
+              ? 'read-original-create-workspace'
+              : 'read-original-stop-workspace',
+          workspaceId,
+          attemptId: attempt.attemptId,
+        },
       });
       if (selected.operation !== 'core-journal' || !selected.result)
         throw new ControlStoreWorkerError('owner-recovery-required', 'not-committed');
@@ -7723,7 +7733,17 @@ class ControlStoreWorkerClient {
   }
 
   /** Mutates the existing Workspace journal and returns only after the outer FULL commit. */
-  async journal(database: string, input: ControlExecutionJournalInput): Promise<string> {
+  async journal(
+    database:
+      | string
+      | { readonly dataRoot: string; readonly attempt: SchedulerExecutionAttemptRecord },
+    input: ControlExecutionJournalInput
+  ): Promise<string> {
+    if (typeof database !== 'string') {
+      if (input.kind !== 'retain-original-create')
+        throw new ControlStoreWorkerError('invalid-request', 'not-committed');
+      return this.#postOriginalWorkspaceStop(database.dataRoot, database.attempt, input);
+    }
     const reply = await this.request({ operation: 'journal', database, input });
     return (reply as Extract<Success, { operation: 'journal' }>).resultJson;
   }
@@ -9205,9 +9225,16 @@ class ControlStoreWorkerClient {
     database: string,
     input: ControlCoreJournalInput | ControlCoreImageResult
   ): Promise<string | null> {
-    if (input.kind === 'read-original-stop-workspace')
+    if (
+      input.kind === 'read-original-stop-workspace' ||
+      input.kind === 'read-original-create-workspace'
+    )
       throw new ControlStoreWorkerError('precondition', 'not-committed');
     this.assertAccepting();
+    if (input.kind === 'read-original-allocation') {
+      const reply = await this.request({ operation: 'core-journal', database, input });
+      return (reply as Extract<Success, { operation: 'core-journal' }>).result;
+    }
     let release: (() => void) | undefined;
     let nativeRead: Opening | undefined;
     try {

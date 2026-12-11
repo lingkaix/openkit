@@ -1,3 +1,4 @@
+import { lstat } from 'node:fs/promises';
 import { isDeepStrictEqual } from 'node:util';
 import { allocateEntityId } from '@openkit/protocol';
 import type Database from 'better-sqlite3';
@@ -7,6 +8,7 @@ import {
   ControlStoreWorkerError,
   executeRegisteredCommitWithReadback,
   LifecycleCommitUnknownError,
+  serverStoragePath,
 } from '../storage/lifecycle-commit-p03.js';
 import { requireNanoHostObservation } from '../storage/nanohost-observation.js';
 import type { AdmittedNanoHostTransportStorage } from '../storage/nanohost-transport-owner.js';
@@ -263,10 +265,33 @@ async function publishAllocationWithReadback(
     // An unreadable owner is not proof of the original. Preserve normal admission for a new post.
   }
   if (original?.kind === 'committed') return original.value;
+  const file = await lstat(serverStoragePath(coreDb.dataRoot, 'nanohost')).catch(() => undefined);
   const outcome = await executeRegisteredCommitWithReadback({
     originalKey: `create:${key.createRequestId}`,
     postRegisteredMutation: post,
-    readBackByOriginalKey: readOriginal,
+    readBackByOriginalKey: async () => {
+      if (!file?.isFile() || file.nlink !== 1)
+        return { kind: 'unknown', holdExit: 'allocation_file_not_pinned' };
+      const { client, database } = await bindingWriter(coreDb);
+      const result = await client.coreJournal(database, {
+        kind: 'read-original-allocation',
+        ownerIdentity: `${file.dev}:${file.ino}`,
+        key: {
+          storageRef: key.storageRef,
+          runtimeTargetId: key.runtimeTargetId,
+          originPhysicalEpoch: key.originPhysicalEpoch,
+          createRequestId: key.createRequestId,
+          sandboxRuntimeId: key.sandboxRuntimeId,
+          sandboxBindingRef: key.sandboxBindingRef,
+          expectedGeneration: key.expectedGeneration,
+        },
+      });
+      const observed = result ? (JSON.parse(result) as ReturnType<typeof readOriginal>) : null;
+      // An ambiguous reply alone cannot prove that the original writer drained.
+      return observed?.kind === 'committed' || observed?.kind === 'unknown'
+        ? observed
+        : { kind: 'unknown', holdExit: 'allocation_commit_not_proved' };
+    },
   });
   if (outcome.status === 'committed') {
     return outcome.committed;
@@ -441,6 +466,7 @@ export async function releaseWorkerStorageAttachment(
     readonly now?: string;
     readonly sandboxBindingRef?: string | null;
     readonly sandboxStopPending?: boolean;
+    readonly receiptDigest?: string;
     readonly storageRef: string;
     readonly createOriginPhysicalEpoch?: string;
     readonly initializedTargets?: readonly WorkerStorageTarget[];
@@ -475,6 +501,7 @@ export async function markWorkerStorageAttachmentUnknown(
     readonly clearOccupant?: boolean;
     readonly expectedRevision: number;
     readonly hostLost?: boolean;
+    readonly receiptDigest?: string;
     readonly now?: string;
     readonly sandboxBindingRef?: string | null;
     readonly storageRef: string;

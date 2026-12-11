@@ -1,21 +1,38 @@
+import { randomBytes, randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import {
   canonicalJsonText,
+  compareCodeUnits,
   isEntityId,
   SandboxParticipantFrozenCensusKeySchema,
   SandboxPhysicalStopResultSchema,
 } from '@openkit/protocol';
+import type Database from 'better-sqlite3';
 import { z } from 'zod';
 import { commandInputHash } from '../storage/control-store-input.js';
 import type { WorkspaceDb } from '../storage/db.js';
+import { readDurableOriginalCommitByKey } from '../storage/lifecycle-commit-p03.js';
 import type { SchedulerExecutionAttemptRecord } from './execution-attempt-records.js';
 import {
+  applyControlExecutionJournal,
+  type ControlExecutionJournalInput,
+  encodeExecutionJournalValue,
   readExecutionJournalInvocation,
+  readExecutionJournalRoot,
   readRetainedExecutionJournalIntent,
   WORKSPACE_WORKER_TURN_EXECUTION_DEFINITION,
 } from './execution-journal.js';
 import type { ExecutionJournalIntent, ExecutionStepRef } from './execution-step-journal.js';
+import type { CreateReceiptOutcome } from './nanohost-create-receipt.js';
+import { nanoHostSandboxIdFromBackendSessionId } from './nanohost-effect-identity.js';
 import type { NanoHostSealedInspectionSlot } from './nanohost-harness-records.js';
+import { getWorkerBackendSession } from './worker-backend-session-records.js';
+import {
+  getWorkerStorageBinding,
+  type WorkerStorageBinding,
+} from './worker-storage-binding-records.js';
+
+type CreateOccurrence = NonNullable<ReturnType<typeof readCreateOccurrence>>;
 
 function readCreateJournalEntry(workspace: WorkspaceDb, attempt: SchedulerExecutionAttemptRecord) {
   const rows = workspace.sqlite
@@ -490,4 +507,266 @@ export function readOriginalNanoHostInspectionNoSend(
     wait,
     waitIntent: readRetainedExecutionJournalIntent(workspace, wait.ref),
   };
+}
+
+function consumptionIntent(
+  original: ExecutionJournalIntent,
+  outcome: CreateReceiptOutcome
+): ExecutionJournalIntent {
+  return {
+    ...original,
+    stepId: randomUUID(),
+    parentStepId: null,
+    parent: null,
+    inspectedStep: { execution: original.execution.ref, stepId: original.stepId },
+    control: {
+      ...original.control,
+      kind: 'consume-receipt',
+      target: null,
+      invocationId: randomUUID(),
+      inputRefs: [outcome.outcomeDigest],
+      outputRefs: [],
+      authorityRefs: original.control.authorityRefs.slice(0, 3),
+      fingerprint: createConsumptionFingerprint(
+        original.control.fingerprint,
+        outcome.outcomeDigest,
+        outcome.kind
+      ),
+      deadlineUnixNano: null,
+    },
+    span: {
+      ...original.span,
+      spanId: randomBytes(8).toString('hex'),
+      parentSpanId: original.execution.span.spanId,
+      startTimeUnixNano: BigInt(Date.now()) * 1_000_000n,
+      name: 'worker.consume-receipt',
+      links: [
+        {
+          traceId: original.span.traceId,
+          spanId: original.span.spanId,
+          flags: original.span.flags,
+          attributes: [],
+          droppedAttributesCount: 0,
+        },
+      ],
+    },
+  };
+}
+
+export function prepareCreateJournalConsumption(
+  workspace: WorkspaceDb,
+  create: CreateOccurrence,
+  outcome: CreateReceiptOutcome
+) {
+  const { ref } = create.original;
+  const original = readRetainedExecutionJournalIntent(workspace, ref);
+  const invocation = readExecutionJournalInvocation(workspace, ref);
+  const existing = readConsumption(workspace, original);
+  const state: 'completed' | 'failed' = outcome.kind === 'created' ? 'completed' : 'failed';
+  if (
+    readExecutionJournalRoot(workspace, ref.execution).phase === 'closed' &&
+    !readCreateSettlementDecision(workspace, invocation)
+  )
+    throw new Error('NanoHost Create journal closed without this receipt.');
+  const consume = existing
+    ? readRetainedExecutionJournalIntent(workspace, existing.ref)
+    : consumptionIntent(original, outcome);
+  if (
+    existing &&
+    (existing.carriage.requestId !== create.requestId ||
+      existing.control.attemptId !== create.original.control.attemptId ||
+      existing.control.inputRefs[0] !== outcome.outcomeDigest ||
+      existing.control.fingerprint !==
+        createConsumptionFingerprint(
+          original.control.fingerprint,
+          outcome.outcomeDigest,
+          outcome.kind
+        ) ||
+      (existing.state !== 'intent' &&
+        (existing.state !== 'completed' ||
+          existing.control.outputRefs[0] !== outcome.outcomeDigest)))
+  )
+    throw new Error('NanoHost Create receipt contradicts the retained disposition.');
+  return { original, invocation, existing, consume, state };
+}
+
+export function createStorageReceiptMatches(
+  binding: WorkerStorageBinding,
+  sandboxId: string,
+  outcome: CreateReceiptOutcome
+): boolean {
+  const priorAvailable =
+    outcome.kind === 'effect_failed' && outcome.storageEvidence.kind === 'prior_available';
+  const storage = {
+    storageRef: binding.storageRef,
+    attachmentGeneration: binding.attachmentGeneration - Number(priorAvailable),
+    layoutDigest: binding.layoutDigest,
+    scopeDigest: binding.scopeDigest,
+    targets: binding.targets
+      .map(({ active, initialized, target, volumeRef }) => ({
+        target,
+        volumeRef,
+        initialized: initialized || (!priorAvailable && active),
+      }))
+      .sort((left, right) => compareCodeUnits(left.target, right.target)),
+  };
+  const candidate =
+    outcome.kind === 'created'
+      ? { sandboxId, state: 'created', storage }
+      : {
+          failureCode: 'effect_failed',
+          storageEvidence:
+            priorAvailable || outcome.storageEvidence.kind === 'detached_available'
+              ? { kind: outcome.storageEvidence.kind, storage }
+              : outcome.storageEvidence,
+        };
+  return (
+    outcome.outcomeDigest === commandInputHash(candidate) &&
+    (!priorAvailable ||
+      (binding.attachmentGeneration > 1 && binding.targets.every(({ initialized }) => initialized)))
+  );
+}
+
+/** Consumes one exact Create on the admitted Workspace journal worker, before Core or Native writes. */
+export function retainOriginalCreateInWorkspace(
+  workspace: WorkspaceDb,
+  attempt: SchedulerExecutionAttemptRecord,
+  workspaceGeneration: number | null,
+  native: Database.Database,
+  verifyIntent: Parameters<typeof applyControlExecutionJournal>[2],
+  input: Extract<ControlExecutionJournalInput, { kind: 'retain-original-create' }>
+): string {
+  const originalRow = readDurableOriginalCommitByKey(native, `create:${input.requestId}`);
+  const retained =
+    originalRow &&
+    (JSON.parse(originalRow.intentJson) as {
+      attemptId?: string;
+      originPhysicalEpoch?: string;
+      sandboxRuntimeId?: string;
+      sandboxBindingRef?: string;
+      runtimeTargetId?: string;
+      storageRef?: string;
+      attachmentGeneration?: number;
+    });
+  const create = readCreateOccurrence(workspace, attempt);
+  const anchor = getWorkerBackendSession({ sqlite: native }, attempt.attemptId);
+  const placement = anchor?.originalPlacement;
+  if (
+    !create ||
+    !anchor ||
+    !placement ||
+    originalRow?.requestId !== input.requestId ||
+    originalRow.ownerModule !== 'Execution' ||
+    originalRow.objectName !== 'Sandbox' ||
+    originalRow.committedState !== 'Allocating' ||
+    retained?.attemptId !== attempt.attemptId ||
+    attempt.workspaceId !== workspace.workspaceId ||
+    attempt.turnId !== input.turnId ||
+    attempt.backendId !== 'nanohost' ||
+    attempt.operationId !== input.requestId ||
+    create.requestId !== input.requestId ||
+    create.identityId !== input.target.identityId ||
+    create.targetId !== input.target.targetId ||
+    anchor.workspaceId !== attempt.workspaceId ||
+    anchor.threadId !== attempt.threadId ||
+    anchor.turnId !== attempt.turnId ||
+    anchor.agentSessionId !== attempt.agentSessionId ||
+    anchor.packageSnapshotId !== create.packageSnapshotId ||
+    anchor.deploymentId !== input.target.deploymentId ||
+    anchor.runtimeTargetId !== input.target.targetId ||
+    anchor.originPhysicalEpoch !== create.originPhysicalEpoch ||
+    retained.originPhysicalEpoch !== create.originPhysicalEpoch ||
+    retained.sandboxBindingRef !== anchor.sandboxBindingRef ||
+    retained.sandboxRuntimeId !== placement.incarnationId ||
+    retained.runtimeTargetId !== input.target.targetId ||
+    retained.storageRef !== create.storageRef ||
+    retained.attachmentGeneration !== create.generation ||
+    workspaceGeneration === null ||
+    placement.dbGeneration !== workspaceGeneration ||
+    placement.hostId !== input.target.identityId ||
+    placement.targetId !== input.target.targetId ||
+    placement.originalEpoch !== create.originPhysicalEpoch ||
+    placement.sandboxId !== nanoHostSandboxIdFromBackendSessionId(anchor.backendSessionId) ||
+    placement.attachment.kind !== 'attached' ||
+    placement.attachment.storageRef !== create.storageRef ||
+    placement.attachment.attachmentGeneration !== create.generation
+  )
+    throw new Error('NanoHost Create receipt has no exact original placement.');
+  const sandboxId = nanoHostSandboxIdFromBackendSessionId(anchor.backendSessionId);
+  const binding = getWorkerStorageBinding({ sqlite: native }, { storageRef: create.storageRef });
+  if (
+    !binding ||
+    binding.attachmentGeneration !== create.generation ||
+    binding.currentSandboxBindingRef !== anchor.sandboxBindingRef ||
+    binding.runtimeTargetId !== anchor.runtimeTargetId ||
+    binding.deploymentId !== anchor.deploymentId ||
+    binding.workspaceId !== anchor.workspaceId ||
+    binding.currentAgentSessionId !== anchor.agentSessionId ||
+    binding.currentThreadId !== anchor.threadId ||
+    !createStorageReceiptMatches(binding, sandboxId, input.outcome)
+  )
+    throw new Error('NanoHost Create receipt contradicts its original Volume.');
+  const { original, invocation, existing, consume, state } = prepareCreateJournalConsumption(
+    workspace,
+    create,
+    input.outcome
+  );
+  const outputRefs = [input.outcome.outcomeDigest];
+  const settle = (
+    intent: ExecutionJournalIntent,
+    result: 'completed' | 'failed',
+    followup?: ExecutionJournalIntent
+  ) => {
+    const root = readExecutionJournalRoot(workspace, intent.execution.ref);
+    const now = BigInt(Date.now()) * 1_000_000n;
+    applyControlExecutionJournal(
+      workspace,
+      {
+        kind: 'settle',
+        inputJson: encodeExecutionJournalValue({
+          ref: { execution: root.ref, stepId: intent.stepId },
+          expectedExecutionRevision: root.revision,
+          state: result,
+          outputRefs,
+          span: {
+            ...intent.span,
+            endTimeUnixNano:
+              now < intent.span.startTimeUnixNano ? intent.span.startTimeUnixNano : now,
+            status: { code: result === 'completed' ? 'OK' : 'ERROR' },
+          },
+          nextPhase: root.phase,
+          terminalCause: root.terminalCause,
+          exclusionRefs: root.exclusionRefs,
+        }),
+        ...(followup ? { consumeIntentJson: encodeExecutionJournalValue(followup) } : {}),
+      },
+      verifyIntent
+    );
+  };
+  if (invocation.state === 'intent') {
+    settle(original, state, consume);
+  } else if (invocation.state === 'unknown' && invocation.control.outputRefs.length === 0) {
+    if (!existing)
+      applyControlExecutionJournal(
+        workspace,
+        { kind: 'intent', inputJson: encodeExecutionJournalValue(consume) },
+        verifyIntent
+      );
+  } else if (invocation.state !== state || invocation.control.outputRefs[0] !== outputRefs[0]) {
+    throw new Error('NanoHost Create result contradicts its original journal entry.');
+  }
+  if (existing?.state !== 'completed') settle(consume, 'completed');
+  if (
+    readCreateSettlementDecision(
+      workspace,
+      readExecutionJournalInvocation(workspace, invocation.ref)
+    ) !== input.outcome.kind
+  )
+    throw new Error('NanoHost Create consumption could not be read back.');
+  const { requestId, originPhysicalEpoch, storageRef, generation, connectionGeneration } = create;
+  return JSON.stringify({
+    anchor,
+    sandboxId,
+    create: { requestId, originPhysicalEpoch, storageRef, generation, connectionGeneration },
+  });
 }

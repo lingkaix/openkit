@@ -72,6 +72,7 @@ import {
   type SchedulerRetirementSelection,
   SchedulerRetirementSelectionSchema,
 } from './execution-step-journal.js';
+import { CreateReceiptOutcomeSchema } from './nanohost-create-receipt.js';
 import {
   createNanoHostEffectRequest,
   type NanoHostCreatorSession,
@@ -545,6 +546,18 @@ export function decodeExecutionJournalSpan(value: unknown): ExecutionJournalSpan
 /** Closed native transport for the existing journal owner; decimal JSON preserves exact typed integers. */
 export const ControlExecutionJournalInputSchema = z.discriminatedUnion('kind', [
   z.strictObject({
+    kind: z.literal('retain-original-create'),
+    attemptId: z.string().min(1),
+    turnId: z.string().min(1),
+    requestId: z.string().regex(/^[0-9a-f]{64}$/),
+    target: z.strictObject({
+      identityId: z.string().min(1),
+      deploymentId: z.string().min(1),
+      targetId: z.string().min(1),
+    }),
+    outcome: CreateReceiptOutcomeSchema,
+  }),
+  z.strictObject({
     kind: z.literal('retain-original-stop'),
     attemptId: z.string().min(1),
     turnId: z.string().min(1),
@@ -667,7 +680,7 @@ export function applyControlExecutionJournal(
   if (isMainThread || !db.sqlite.inTransaction)
     throw new Error('Workspace execution mutations require the native writer transaction.');
   const command = ControlExecutionJournalInputSchema.parse(value);
-  if (command.kind === 'retain-original-stop')
+  if (command.kind === 'retain-original-stop' || command.kind === 'retain-original-create')
     throw new Error('Guarded journal decision requires both admitted proof owners.');
   const input =
     command.kind === 'intent'

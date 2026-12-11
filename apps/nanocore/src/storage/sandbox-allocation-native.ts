@@ -239,10 +239,32 @@ export function settleAllocatedSandboxInTransaction(
             readonly createRequestId: string | null;
           }
         | undefined;
-      if (!row || row.lifecycleState !== 'allocating') {
+      if (
+        !row ||
+        (input.originPhysicalEpoch && row.originPhysicalEpoch !== input.originPhysicalEpoch)
+      ) {
         return { kind: 'idempotent', value: undefined };
       }
-      if (input.originPhysicalEpoch && row.originPhysicalEpoch !== input.originPhysicalEpoch) {
+      if (row.lifecycleState !== 'allocating') {
+        if (
+          input.receiptDigest &&
+          row.createRequestId &&
+          (row.lifecycleState === 'closing' || row.lifecycleState === 'lost')
+        ) {
+          const prior = readDurableOriginalCommitByKey(db, `create-settle:${row.sandboxRuntimeId}`);
+          if (!prior)
+            return {
+              kind: 'proceed',
+              evidence: {
+                row,
+                receiptOnly: true,
+                effectiveOutcome:
+                  row.lifecycleState === 'closing' ? ('stopping' as const) : ('lost' as const),
+              },
+            };
+          if (prior.receiptDigest !== input.receiptDigest)
+            throw new Error('NanoHost Create receipt conflicts with its retained settlement.');
+        }
         return { kind: 'idempotent', value: undefined };
       }
       let hostOnlineOnEpoch = true;
@@ -272,9 +294,10 @@ export function settleAllocatedSandboxInTransaction(
           (originalAttempt !== undefined && originalAttempt !== input.attemptId))
           ? 'stopping'
           : input.outcome;
-      return { kind: 'proceed', evidence: { row, effectiveOutcome } };
+      return { kind: 'proceed', evidence: { row, effectiveOutcome, receiptOnly: false } };
     },
-    ({ row, effectiveOutcome }) => {
+    ({ row, effectiveOutcome, receiptOnly }) => {
+      if (receiptOnly) return;
       const versionEvidence = {
         kind: 'generation' as const,
         expected: input.originPhysicalEpoch ?? row.originPhysicalEpoch,
@@ -340,7 +363,8 @@ export function settleAllocatedSandboxInTransaction(
         liveAuthority: true,
       });
     },
-    (db, { row, effectiveOutcome }) => {
+    (db, { row, effectiveOutcome, receiptOnly }) => {
+      if (receiptOnly) return;
       const nextLifecycle =
         effectiveOutcome === 'ready'
           ? 'open'
@@ -381,12 +405,13 @@ export function settleAllocatedSandboxInTransaction(
         row.sandboxRuntimeId
       );
     },
-    ({ row, effectiveOutcome }) => ({
+    ({ row, effectiveOutcome, receiptOnly }) => ({
       originalKey: `create-settle:${row.sandboxRuntimeId}`,
       ownerModule: 'Execution' as const,
       objectName: 'Sandbox',
-      edgeId:
-        effectiveOutcome === 'ready'
+      edgeId: receiptOnly
+        ? null
+        : effectiveOutcome === 'ready'
           ? 'S1'
           : effectiveOutcome === 'stopping'
             ? 'S2'

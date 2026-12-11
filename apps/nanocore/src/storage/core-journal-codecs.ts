@@ -441,6 +441,24 @@ export const ControlAttemptWorkspaceFileSchema = z.strictObject({
 
 export const ControlCoreJournalInputSchema = z.discriminatedUnion('kind', [
   z.strictObject({
+    kind: z.literal('read-original-allocation'),
+    ownerIdentity: z.string().regex(/^\d+:\d+$/),
+    key: z.strictObject({
+      storageRef: z.string().min(1).optional(),
+      runtimeTargetId: z.string().min(1).optional(),
+      originPhysicalEpoch: z.string().min(1).optional(),
+      createRequestId: z.string().min(1),
+      sandboxRuntimeId: z.string().min(1),
+      sandboxBindingRef: z.string().min(1),
+      expectedGeneration: z.number().int().safe().positive().optional(),
+    }),
+  }),
+  z.strictObject({
+    kind: z.literal('read-original-create-workspace'),
+    workspaceId: WorkspaceIdSchema,
+    attemptId: ExecutionAttemptIdSchema,
+  }),
+  z.strictObject({
     kind: z.literal('read-original-stop-workspace'),
     workspaceId: WorkspaceIdSchema,
     attemptId: ExecutionAttemptIdSchema,

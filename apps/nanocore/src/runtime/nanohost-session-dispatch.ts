@@ -2483,10 +2483,16 @@ export function createNanoHostSessionDispatch(
         }
         // S-1: late Create result finds its original durably by requestId in lifecycle_original_commits
         // (never via a process-local map or Workspace DB scan).
-        const durableOriginal = readRuntimeTargetOwner(readiness.runtimeTarget, ({ sqlite }) =>
-          readDurableOriginalCommitByRequestId(sqlite, parsed.data.requestId)
-        );
-        if (durableOriginal) {
+        const requestId = parsed.data.requestId;
+        const readOriginal = () =>
+          readRuntimeTargetOwner(readiness.runtimeTarget, ({ sqlite }) =>
+            readDurableOriginalCommitByRequestId(sqlite, requestId)
+          );
+        const durableOriginal = readOriginal();
+        if (
+          durableOriginal?.ownerModule === 'Execution' &&
+          durableOriginal.objectName === 'Sandbox'
+        ) {
           if (durableOriginal.originalKey.startsWith('create-settle:')) {
             if (durableOriginal.receiptDigest === outcome.outcomeDigest) {
               assertCurrentCarriage(physicalConnection, readiness);
@@ -2504,10 +2510,41 @@ export function createNanoHostSessionDispatch(
             recordNanoHostEffectAcceptance(telemetryHeaders);
             return;
           }
-          throw effectTransportError(
-            409,
-            'NanoHost late Create result requires Create receipt recovery reconciliation.'
-          );
+          if (
+            durableOriginal.originalKey === `create:${requestId}` &&
+            input.readCreateReceiptRecovery
+          ) {
+            const recovered = await input.readCreateReceiptRecovery({
+              coreDb: readiness.runtimeTarget.coreDb,
+              target: readiness.runtimeTarget,
+              currentPhysicalEpoch: readiness.physicalEpoch,
+              readNative: (read) =>
+                readRuntimeTargetOwner(readiness.runtimeTarget, ({ sqlite }) => read(sqlite)),
+              exactRequestId: requestId,
+              retained: [{ requestId }],
+              seen: new Set(),
+              budget: 1,
+            });
+            const subject = recovered.queries.length === 1 ? recovered.queries[0] : undefined;
+            if (subject?.requestId === requestId) {
+              assertCurrentCarriage(physicalConnection, readiness);
+              const failure = await subject.accept(outcome).then(
+                () => undefined,
+                (error: unknown) => ({ error })
+              );
+              const settled = readOriginal();
+              if (
+                settled?.originalKey.startsWith('create-settle:') &&
+                settled.receiptDigest === outcome.outcomeDigest
+              ) {
+                assertCurrentCarriage(physicalConnection, readiness);
+                recordNanoHostEffectAcceptance(telemetryHeaders);
+                return;
+              }
+              if (failure) throw failure.error;
+            }
+          }
+          throw effectTransportError(409, 'NanoHost late Create result has no durable settlement.');
         }
         throw effectTransportError(409, 'NanoHost Create has no exact live result owner.');
       }

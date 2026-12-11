@@ -1701,10 +1701,17 @@ function withCurrentPeerRead<Value>(
 /** Selects a registered original Workspace before its ordinary journal writer opens. */
 function readOriginalStopWorkspace(
   core: CoreDb,
-  input: Extract<ControlCoreJournalInput, { kind: 'read-original-stop-workspace' }>
+  input: Extract<
+    ControlCoreJournalInput,
+    { kind: 'read-original-stop-workspace' | 'read-original-create-workspace' }
+  >
 ): string {
   const attempt = requireSchedulerExecutionAttempt(core, input.attemptId);
-  if (attempt.phase !== 'closing' || attempt.workspaceId !== input.workspaceId)
+  if (
+    attempt.workspaceId !== input.workspaceId ||
+    (input.kind === 'read-original-stop-workspace' && attempt.phase !== 'closing') ||
+    (input.kind === 'read-original-create-workspace' && attempt.backendId !== 'nanohost')
+  )
     throw new ControlProductPreconditionError();
   const { path, ...file } = readActiveWorkspaceFile(core, input.workspaceId);
   return JSON.stringify(file);
@@ -2823,7 +2830,7 @@ function requestLanes(owner: OwnedDatabase, request: WriteCommand): ReadonlySet<
     pending(input.pending);
   };
   const journal = (input: Extract<WriteCommand, { operation: 'journal' }>['input']) => {
-    if (input.kind === 'retain-original-stop') {
+    if (input.kind === 'retain-original-stop' || input.kind === 'retain-original-create') {
       lanes.add(input.turnId);
       return;
     }
@@ -2874,7 +2881,12 @@ function requestLanes(owner: OwnedDatabase, request: WriteCommand): ReadonlySet<
         lanes.add(request.input.receipt.requestId);
       } else if (request.input.kind === 'retirement-inspection-intent') {
         lanes.add(request.input.incarnationId);
-      } else if (request.input.kind === 'read-original-stop-workspace') {
+      } else if (request.input.kind === 'read-original-allocation') {
+        lanes.add(request.input.key.createRequestId);
+      } else if (
+        request.input.kind === 'read-original-stop-workspace' ||
+        request.input.kind === 'read-original-create-workspace'
+      ) {
         if (owner.scopeDb?.scope !== 'core') throw new ControlProductPreconditionError();
         lanes.add(requireSchedulerExecutionAttempt(owner.scopeDb, request.input.attemptId).turnId);
       } else if (
@@ -3772,7 +3784,7 @@ const transactionHandlers: {
     const workspace = owner.scopeDb;
     const input = request.input;
     const resultJson =
-      input.kind === 'retain-original-stop'
+      input.kind === 'retain-original-stop' || input.kind === 'retain-original-create'
         ? (() => {
             if (!request.nanoHostPeers) throw new ControlProductPreconditionError();
             return withWorkspaceNanoHostProof(
@@ -4054,14 +4066,21 @@ const transactionHandlers: {
     if (owner.scopeDb?.scope !== 'core') throw new ControlProductPreconditionError();
     const db = owner.scopeDb;
     const journalInput = request.input;
+    const nativeIdentity =
+      journalInput.kind === 'read-original-allocation'
+        ? journalInput.ownerIdentity
+        : request.nanoHostOwnerIdentity;
     const result =
-      journalInput.kind === 'read-original-stop-workspace'
+      journalInput.kind === 'read-original-stop-workspace' ||
+      journalInput.kind === 'read-original-create-workspace'
         ? readOriginalStopWorkspace(db, journalInput)
-        : request.nanoHostOwnerIdentity
+        : nativeIdentity
           ? withCurrentPeerRead(
               serverStoragePath(db.dataRoot, 'nanohost'),
-              request.nanoHostOwnerIdentity,
+              nativeIdentity,
               (sqlite) => {
+                if (journalInput.kind === 'read-original-allocation')
+                  return applyControlCoreJournal(db, journalInput, undefined, undefined, sqlite);
                 const nanoHostReads = createNanoHostCoreReads({
                   read: (query) => {
                     try {

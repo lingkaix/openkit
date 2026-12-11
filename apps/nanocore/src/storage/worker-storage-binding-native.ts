@@ -143,14 +143,6 @@ function applyLocalWorkerStorageBinding(
         () => {},
         (sqlite) => {
           if (input.sandboxBindingRef && input.sandboxStopPending) {
-            settleAllocatedSandboxInTransaction(sqlite, {
-              sandboxBindingRef: input.sandboxBindingRef,
-              ...(input.createOriginPhysicalEpoch
-                ? { originPhysicalEpoch: input.createOriginPhysicalEpoch }
-                : {}),
-              outcome: 'stopping',
-              timestamp: now,
-            });
             const retained = getWorkerStorageBinding(owner, { storageRef: input.storageRef });
             if (!retained) {
               throw new WorkerStorageBindingError(
@@ -158,6 +150,22 @@ function applyLocalWorkerStorageBinding(
                 'Worker storage association was not found.'
               );
             }
+            if (
+              input.receiptDigest &&
+              (retained.revision !== input.expectedRevision ||
+                retained.attachmentGeneration !== input.attachmentGeneration ||
+                retained.currentSandboxBindingRef !== input.sandboxBindingRef)
+            )
+              throw new ControlProductPreconditionError();
+            settleAllocatedSandboxInTransaction(sqlite, {
+              sandboxBindingRef: input.sandboxBindingRef,
+              ...(input.createOriginPhysicalEpoch
+                ? { originPhysicalEpoch: input.createOriginPhysicalEpoch }
+                : {}),
+              ...(input.receiptDigest ? { receiptDigest: input.receiptDigest } : {}),
+              outcome: 'stopping',
+              timestamp: now,
+            });
             return retained;
           }
           if (input.sandboxBindingRef) {
@@ -227,6 +235,7 @@ function applyLocalWorkerStorageBinding(
             settleAllocatedSandboxInTransaction(sqlite, {
               sandboxBindingRef: sandboxRef,
               outcome: input.hostLost === true ? 'lost' : 'stopping',
+              ...(input.receiptDigest ? { receiptDigest: input.receiptDigest } : {}),
               timestamp: now,
             });
           }

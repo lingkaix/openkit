@@ -110,6 +110,7 @@ import {
   readOriginalNanoHostEffectCensus,
   readOriginalNanoHostInspectionNoSend,
   readOriginalNanoHostRetirementProof,
+  retainOriginalCreateInWorkspace,
 } from '../runtime/nanohost-create-journal.js';
 import {
   createNanoHostEffectRequest,
@@ -249,6 +250,7 @@ import {
 import { StoredEventV1Schema } from './retained-work-events-v1.js';
 import { StoredItemPayloadV1Schema } from './retained-work-items-v1.js';
 import type { NativeRuntimePolicyPublication } from './runtime-policy-publication.js';
+import { readCommittedAllocationByCreateKey } from './sandbox-allocation-read.js';
 import { completeSandboxStopAtomicInTransaction } from './sandbox-stop-atomic.js';
 import { recordContainmentGapInDb } from './security-canary-audit-native.js';
 import type {
@@ -5001,8 +5003,14 @@ export function applyControlCoreJournal(
   idleCleanupNative?: CoreDb['sqlite']
 ): string | null {
   assertControlProductWriter(db.sqlite);
+  if (input.kind === 'read-original-allocation') {
+    if (!idleCleanupNative) throw new CoreJournalRefusal('Allocation peer read is unavailable.');
+    return JSON.stringify(readCommittedAllocationByCreateKey(idleCleanupNative, input.key));
+  }
   if (input.kind === 'read-original-stop-workspace')
     throw new CoreJournalRefusal('Original Stop Workspace selection requires its worker entry.');
+  if (input.kind === 'read-original-create-workspace')
+    throw new CoreJournalRefusal('Original Create Workspace selection requires its worker entry.');
   if (input.kind === 'image-result') return applyControlCoreImageResult(db, input, nanoHost);
   if (input.kind === 'sandbox-release-refusal')
     throw new CoreJournalRefusal('Core Sandbox release refusal owner cannot create a fence.');
@@ -6016,9 +6024,23 @@ export function retainOriginalNanoHostStopInWorkspace(
   core: CoreDb,
   native: NativeDb['sqlite'],
   requireOriginalWorkspaceTurnOwner: Parameters<typeof applyOriginalWorkspaceStop>[2],
-  input: ControlExecutionJournalInput & { kind: 'retain-original-stop' }
+  input: Extract<
+    ControlExecutionJournalInput,
+    { kind: 'retain-original-stop' | 'retain-original-create' }
+  >
 ): string {
   const attempt = requireSchedulerExecutionAttempt(core, input.attemptId);
+  if (input.kind === 'retain-original-create') {
+    const generation = readWorkspaceLifecycle(core.sqlite, attempt.workspaceId)?.generation ?? null;
+    return retainOriginalCreateInWorkspace(
+      workspace,
+      attempt,
+      generation,
+      native,
+      requireOriginalWorkspaceTurnOwner,
+      input
+    );
+  }
   const proof = NanoHostRetirementProofSchema.parse(JSON.parse(input.proofJson));
   if (
     (attempt.phase !== 'closing' &&

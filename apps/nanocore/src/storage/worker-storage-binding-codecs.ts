@@ -136,6 +136,10 @@ export const ControlWorkerStorageInputSchema = z.discriminatedUnion('kind', [
       initializedTargets: z.array(target).optional(),
       sandboxBindingRef: z.string().nullable().optional(),
       sandboxStopPending: z.boolean().optional(),
+      receiptDigest: z
+        .string()
+        .regex(/^sha256:[0-9a-f]{64}$/)
+        .optional(),
       workspaceCleanupReadbackVerified: z.boolean().optional(),
       proofKind: z.enum(['stopped_ack', 'host_fence_or_watermark']).optional(),
     })
@@ -146,6 +150,10 @@ export const ControlWorkerStorageInputSchema = z.discriminatedUnion('kind', [
       kind: z.literal('mark-unknown'),
       clearOccupant: z.boolean().optional(),
       hostLost: z.boolean().optional(),
+      receiptDigest: z
+        .string()
+        .regex(/^sha256:[0-9a-f]{64}$/)
+        .optional(),
       sandboxBindingRef: z.string().nullable().optional(),
     })
     .strict(),

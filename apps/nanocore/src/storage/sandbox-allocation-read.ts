@@ -7,13 +7,13 @@ import {
 import { readDurableOriginalCommitByKey } from './lifecycle-commit-p03.js';
 
 export interface OriginalAllocationReadbackKey {
-  readonly storageRef?: string;
-  readonly runtimeTargetId?: string;
-  readonly originPhysicalEpoch?: string;
+  readonly storageRef?: string | undefined;
+  readonly runtimeTargetId?: string | undefined;
+  readonly originPhysicalEpoch?: string | undefined;
   readonly createRequestId: string;
   readonly sandboxRuntimeId: string;
   readonly sandboxBindingRef: string;
-  readonly expectedGeneration?: number;
+  readonly expectedGeneration?: number | undefined;
 }
 
 interface SandboxAllocationReadRow {
@@ -103,15 +103,16 @@ export function readCommittedAllocationByCreateKey(
       if (!intentMatches) {
         return { kind: 'unknown', holdExit: 'allocation_original_key_conflict' };
       }
-      const binding =
-        intent.binding ??
-        (intent.storageRef &&
-          getWorkerStorageBinding({ sqlite }, { storageRef: intent.storageRef }));
+      // A later revision of this Volume can share the same attachment generation.
+      const binding = intent.binding;
       if (
-        binding &&
+        original.committedState === 'Allocating' &&
+        original.requestId === key.createRequestId &&
+        binding?.state === 'attached' &&
+        binding.storageRef === intent.storageRef &&
+        binding.runtimeTargetId === intent.runtimeTargetId &&
         binding.currentSandboxBindingRef === key.sandboxBindingRef &&
-        (intent.attachmentGeneration === undefined ||
-          binding.attachmentGeneration === intent.attachmentGeneration)
+        binding.attachmentGeneration === intent.attachmentGeneration
       ) {
         return { kind: 'committed', value: binding };
       }

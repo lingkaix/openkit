@@ -1959,8 +1959,8 @@
           "kind": "typescript-schema",
           "symbol": "NanoHostRetirementProofSchema",
           "path": "apps/nanocore/src/runtime/nanohost-create-journal.ts",
-          "lineStart": 313,
-          "lineEnd": 313
+          "lineStart": 330,
+          "lineEnd": 330
         }
       ],
       "tests": []

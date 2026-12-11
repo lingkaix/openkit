@@ -225,7 +225,8 @@ getControlStoreWorkerClient().setFileStorageAdmission(dataRoot, fileAdmission);
 const nanoHostSessionDispatch = createProductionNanoHostSessionDispatch({
   readCreateReceiptRecovery: bindCreateReceiptRecovery(
     () => (nanoHostStorage.state === 'ready' ? nanoHostStorage.value.owner : undefined),
-    isRestartHeld
+    isRestartHeld,
+    (scope, input) => getControlStoreWorkerClient().journal(scope, input)
   ),
   readStorageBinding: readNanoHostInspectionBinding,
   fileAdmission,
