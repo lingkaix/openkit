@@ -323,6 +323,25 @@ describe('D0-2 identity-preserving MOVE target admission', () => {
     expect(readFileSync(keep, 'utf8')).toBe('pre-existing file');
     expect(readdirSync(targetRoot).sort()).toEqual(['db', 'keep']);
     expect(readdirSync(join(f.dataRoot, 'server', 'backups'))).toEqual([]);
+    await refuses(f, 'candidate-conflict');
+  });
+
+  it('W1 creates a fresh MOVE staging parent and replays the original imported result', async () => {
+    const f = await fixture();
+    expect(existsSync(join(f.dataRoot, 'server', 'backups'))).toBe(false);
+
+    const first = await runCli(f.argv, () => {}, f);
+    expect(first).toMatchObject({ command: 'move-in', disposition: 'imported', workspaceId });
+    await expect(runCli(f.argv, () => {}, f)).resolves.toEqual(first);
+  });
+
+  it('does not register a MOVE target if the staging parent is not a directory', async () => {
+    const f = await fixture();
+    const stagingParent = join(f.dataRoot, 'server', 'backups');
+    writeFileSync(stagingParent, 'existing file');
+
+    await refuses(f, 'recovery-required');
+    expect(rows(coreDbPath(f.dataRoot), 'workspace_registry')).toEqual([]);
   });
 
   it('uses the target server.fileReserveBytes for stopped MOVE admission', async () => {

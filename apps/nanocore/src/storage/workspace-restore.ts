@@ -6,6 +6,7 @@ import {
   WorkspaceSnapshotReportSchema,
 } from '@openkit/app-api-schemas';
 import { sha256CanonicalJson, sha256Hex } from '@openkit/protocol/digest';
+import { z } from 'zod';
 import {
   CanonicalPublicationError,
   copyVerifiedFile,
@@ -60,7 +61,10 @@ import {
 import { validateWorkspaceMoveMapping } from './workspace-move-mapping.js';
 import { recordWorkspaceOwnerMembership } from './workspace-owner-records.js';
 import type { WorkspaceRecoveryCliArgs } from './workspace-recovery-cli.js';
-import { WorkspaceRecoveryError } from './workspace-recovery-error.js';
+import {
+  WORKSPACE_RECOVERY_ERROR_CODES,
+  WorkspaceRecoveryError,
+} from './workspace-recovery-error.js';
 import {
   readRecoveryExecution,
   recoveryReport,
@@ -69,6 +73,14 @@ import {
 } from './workspace-recovery-journal.js';
 
 type WorkspaceSnapshotReport = import('zod').infer<typeof WorkspaceSnapshotReportSchema>;
+const moveRollbackReceipt = z.strictObject({ refusal: z.enum(WORKSPACE_RECOVERY_ERROR_CODES) });
+
+function parseRestoreReceipt(receipt: string): WorkspaceSnapshotReport {
+  const result: unknown = JSON.parse(receipt);
+  const rollback = moveRollbackReceipt.safeParse(result);
+  if (rollback.success) refuseRecovery(rollback.data.refusal);
+  return WorkspaceSnapshotReportSchema.parse(result);
+}
 
 function workspaceGenerationPath(workspaceRoot: string, workspaceId: string, generation: number) {
   if (!Number.isSafeInteger(generation) || generation < 1)
@@ -176,7 +188,7 @@ export async function restoreArchivedWorkspace(
     owned.currentAuthority();
     const replay = readReceipt();
     if (replay) {
-      const result = WorkspaceSnapshotReportSchema.parse(JSON.parse(replay));
+      const result = parseRestoreReceipt(replay);
       if (
         owned.sourceBundle &&
         result.capture?.manifestDigest !==
@@ -432,7 +444,7 @@ export async function moveInWorkspaceBackup(input: {
     const readReceipt = () =>
       readWorkspaceLifecycleReceipt(owner, 'workspace.backup-restore', input.requestId, inputHash);
     const replay = readReceipt();
-    if (replay) return WorkspaceSnapshotReportSchema.parse(JSON.parse(replay));
+    if (replay) return parseRestoreReceipt(replay);
 
     const existing = readWorkspaceLifecycle(coreDb.sqlite, workspaceId);
     if (existing) refuseRecovery('identity-collision');
@@ -455,6 +467,8 @@ export async function moveInWorkspaceBackup(input: {
     });
     if (mapping.disposition !== 'ready') refuseRecovery('mapping-refused');
 
+    const stagingParent = join(input.dataRoot, 'server', 'backups');
+    ensureCanonicalDirectory(stagingParent);
     recordWorkspaceOwnerMembership({
       coreDb,
       workspaceId,
@@ -469,11 +483,7 @@ export async function moveInWorkspaceBackup(input: {
         throw workspaceLifecycleConflict('Target MOVE Workspace is not in Restoring.');
       const root = join(input.dataRoot, 'workspaces', workspaceId);
       const targetDbPath = workspaceGenerationPath(root, workspaceId, 1);
-      const stageRoot = join(
-        input.dataRoot,
-        'server/backups',
-        `.move-in-${workspaceId}-${input.requestId}`
-      );
+      const stageRoot = join(stagingParent, `.move-in-${workspaceId}-${input.requestId}`);
       const created: { path: string; directory: boolean; identity: string; parent: string }[] = [];
       const remember = async (path: string, directory: boolean) => {
         const info = await entryInfo(path);
@@ -545,10 +555,11 @@ export async function moveInWorkspaceBackup(input: {
         const result = WorkspaceSnapshotReportSchema.parse({
           ...recoveryReport('move-in', 'imported', staged.report),
           droppedSourceMemberIds: mapping.droppedSourceMemberIds,
+          currentRevision: restoring.revision + 1,
           nextAction: 'none',
         });
         // Frozen W1 (Restoring -> Active) publishes generation 1 atomically with receipt readback.
-        const active = await commitWorkspaceLifecycle(owner, freeze, 'W1', restoring, {
+        await commitWorkspaceLifecycle(owner, freeze, 'W1', restoring, {
           generation: 1,
           receipt: {
             command: 'workspace.backup-restore',
@@ -558,17 +569,23 @@ export async function moveInWorkspaceBackup(input: {
           },
         });
         preflightWorkspaceGeneration(owner);
-        return WorkspaceSnapshotReportSchema.parse({
-          ...result,
-          currentRevision: active.revision,
-        });
+        return result;
       } catch (error) {
         const committed = readReceipt();
-        if (committed) return WorkspaceSnapshotReportSchema.parse(JSON.parse(committed));
+        if (committed) return parseRestoreReceipt(committed);
         const latest = readWorkspaceLifecycle(coreDb.sqlite, workspaceId);
         if (latest?.state === 'restoring' && latest.generation === null) {
           // Frozen W3 (Restoring -> Deleted) retires only this admission's unpublished bytes.
-          await commitWorkspaceLifecycle(owner, freeze, 'W3', latest);
+          const refusal =
+            error instanceof WorkspaceRecoveryError ? error.code : 'recovery-required';
+          await commitWorkspaceLifecycle(owner, freeze, 'W3', latest, {
+            receipt: {
+              command: 'workspace.backup-restore',
+              requestId: input.requestId,
+              inputHash,
+              result: JSON.stringify(moveRollbackReceipt.parse({ refusal })),
+            },
+          });
           for (const entry of created.reverse()) {
             try {
               await removeIdentifiedCanonicalEntry(entry, entry.parent);
@@ -616,7 +633,7 @@ export async function finishWorkspaceRecoveryAtCore(
     );
     if (receipt) {
       return WorkspaceSnapshotReportSchema.parse({
-        ...WorkspaceSnapshotReportSchema.parse(JSON.parse(receipt)),
+        ...parseRestoreReceipt(receipt),
         command: 'finish',
         selection: input.selection,
         nextAction: 'none',
@@ -801,7 +818,7 @@ export function createWorkspaceRestoreOperationImplementations(
           );
           if (receipt) {
             return WorkspaceSnapshotReportSchema.parse({
-              ...WorkspaceSnapshotReportSchema.parse(JSON.parse(receipt)),
+              ...parseRestoreReceipt(receipt),
               command: 'inspect',
               selection: input.selection,
             });
