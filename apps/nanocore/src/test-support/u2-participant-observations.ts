@@ -1,3 +1,4 @@
+import { getWorkerStorageBinding } from '../runtime/worker-storage-binding-records.js';
 import type { CoreDb } from '../storage/db.js';
 import { mutateAdmittedTestNanoHost, readAdmittedTestNanoHost } from './admitted-nanohost.js';
 
@@ -19,6 +20,51 @@ export async function withTestChargedParticipant(
     await probe();
   } finally {
     change('claimed', 'disposed');
+  }
+}
+
+/** Reads all three S13 retirement projections in one admitted Native snapshot. */
+export function readIdleRetirementObservation(
+  coreDb: CoreDb,
+  agentSessionId: string,
+  incarnationId: string,
+  storageRef: string
+) {
+  return readAdmittedTestNanoHost(coreDb, (sqlite) => ({
+    member: sqlite
+      .prepare(
+        'SELECT * FROM sandbox_participants WHERE sandbox_incarnation = ? AND agent_session_id = ?'
+      )
+      .get(incarnationId, agentSessionId),
+    storage: getWorkerStorageBinding({ sqlite }, { storageRef }),
+    runtime: sqlite
+      .prepare(
+        'SELECT sandbox_binding_ref FROM sandbox_runtime_records WHERE sandbox_runtime_id = ?'
+      )
+      .get(incarnationId),
+  }));
+}
+
+/** Refuses the selected Sandbox's row removal in the real Native writer transaction. */
+export async function withTestSandboxRemovalRefusal(
+  coreDb: CoreDb,
+  incarnationId: string,
+  probe: () => Promise<void>
+) {
+  const id = incarnationId.replaceAll("'", "''");
+  mutateAdmittedTestNanoHost(coreDb, (sqlite) =>
+    sqlite.exec(`
+    CREATE TRIGGER refuse_original_retirement_delete BEFORE DELETE ON sandbox_runtime_records
+    WHEN OLD.sandbox_runtime_id = '${id}'
+    BEGIN SELECT RAISE(ABORT, 'R0-P12 injected final retirement refusal'); END;
+  `)
+  );
+  try {
+    await probe();
+  } finally {
+    mutateAdmittedTestNanoHost(coreDb, (sqlite) =>
+      sqlite.exec('DROP TRIGGER refuse_original_retirement_delete')
+    );
   }
 }
 

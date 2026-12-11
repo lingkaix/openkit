@@ -91,9 +91,12 @@ export function stockReleasedWriterInspection(
     state: 'available',
     attachment: null,
     capacity: { availableBytes: 100, totalBytes: 200 },
-    targets: binding.targets
-      .filter(({ active }) => active)
-      .map(({ target, volumeRef, initialized }) => ({ target, volumeRef, initialized })),
+    // NanoHost reports the stored association, including targets inactive in the current image.
+    targets: binding.targets.map(({ target, volumeRef, initialized }) => ({
+      target,
+      volumeRef,
+      initialized,
+    })),
   };
 }
 

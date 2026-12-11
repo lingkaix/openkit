@@ -56,7 +56,10 @@ import {
 } from '../test-support/native-environment.js';
 import { createNativeTaskAdmissionFixture } from '../test-support/native-task-admission.js';
 import { createTestQueueEntry } from '../test-support/scheduler-admissions.js';
-import { stockReleasedWriterInspection } from '../test-support/stock-nanohost-peer.js';
+import {
+  stockCreateReceipt,
+  stockReleasedWriterInspection,
+} from '../test-support/stock-nanohost-peer.js';
 import {
   closeTestCoreDb,
   createTestCoreDb,
@@ -65,9 +68,11 @@ import {
 } from '../test-support/store.js';
 import {
   countAgentSessionRuntimeBindings,
+  readIdleRetirementObservation,
   readSandboxParticipantObservation,
   readSandboxRuntimeDrainState,
   withTestChargedParticipant,
+  withTestSandboxRemovalRefusal,
 } from '../test-support/u2-participant-observations.js';
 import { createVaultGrant, revokeVaultGrant } from '../vault/vault-grants.js';
 import { closeRevokedCredentialBindings } from '../vault/vault-operation-implementations.js';
@@ -249,6 +254,7 @@ interface Resources {
   readonly helper?: true;
   readonly mounted?: 'a' | 'b';
   readonly nativeEgress?: true;
+  readonly imageRef?: string;
 }
 /** A has the base Gateway model and no MCP server or credential. */
 const A: Resources = { model: A_MODEL };
@@ -270,7 +276,6 @@ async function createWarmSwitchFixture(
   options: {
     readonly mountedFiles?: true;
     readonly narrowMountedFile?: 'session' | 'agent';
-    readonly beforeIdleStorageRelease?: () => void;
     readonly helperGrantExpiresAt?: string;
   } = {}
 ) {
@@ -340,7 +345,7 @@ async function createWarmSwitchFixture(
       ...(options.narrowMountedFile === 'agent' && resources.mounted === 'b'
         ? { agentId: 'agent_codex_successor' }
         : {}),
-      imageRef: IMAGE,
+      imageRef: resources.imageRef ?? IMAGE,
       logicalModelId: resources.model,
       privateRoute: route,
       requiredCapabilities: ['trusted-worker-inference-relay'],
@@ -402,15 +407,65 @@ async function createWarmSwitchFixture(
   let configuration = snapshot(A);
   const interception = new PolicyInterception();
   const native = await createNativeTaskAdmissionFixture(coreDb, store, {
-    beforeIdleStorageRelease: options.beforeIdleStorageRelease,
     readRuntimeConfig: () => configuration,
     policyInterception: () => interception,
     vaultBackend: () => vault.backend(),
   });
   let ordinal = 0;
   const joins: Array<() => Promise<void>> = [];
+  /** Publishes one admission so a refusal can be inspected even when admission does not start. */
+  async function prepareAdmission(
+    name: string,
+    resources: Resources,
+    otherThread = false,
+    reuseAgentSessionId?: string
+  ) {
+    const admittedThreadId = otherThread
+      ? (await store.createThread(DEMO_WORKSPACE_ID, `Separate custody Thread ${name}`)).id
+      : threadId;
+    configuration = snapshot(resources);
+    const index = ordinal++;
+    const requestId = testEntityId('tu', `custody-${label}-request-${index}`).slice(3);
+    const triggerActor = { kind: 'user' as const, id: ownerUserId };
+    const entry = await createTestQueueEntry(coreDb, {
+      backendId: 'nanohost',
+      queueEntryId: `queue:custody-${label}-${index}`,
+      requestId,
+      requestedAgentId: configuration.agentManifests[0]!.id,
+      workspaceId: DEMO_WORKSPACE_ID,
+      threadId: admittedThreadId,
+      turnId: deriveEntityId('tu', [
+        JSON.stringify(triggerActor),
+        DEMO_WORKSPACE_ID,
+        admittedThreadId,
+        requestId,
+        null,
+      ]),
+      text: `Participant ${name} writes its Turn output.`,
+      triggerActor,
+    });
+    await publishAdmission(store, entry);
+    const agentSessionId = reuseAgentSessionId ?? testEntityId('as', `custody-${label}-${name}`);
+    return {
+      entry,
+      async run() {
+        // Admission owns the first error; keep the fixture's parallel execution join observed.
+        void native.executionFor(entry.turnId).execution.catch(() => undefined);
+        const admitted = await native.admitTurn(entry, {
+          attemptId: testEntityId('attempt', `custody-${label}-${name}`),
+          agentSessionId,
+          candidateAgentSessionId: agentSessionId,
+        });
+        joins.push(admitted.cleanup);
+        const token = native.executionFor(entry.turnId).workerControlToken;
+        if (!token) throw new Error(`Custody fixture has no route token for ${name}.`);
+        return { ...admitted, entry, agentSessionId, authorization: `Bearer ${token}` };
+      },
+    };
+  }
   return {
     coreDb,
+    prepareAdmission,
     get helperGrantId() {
       return helperGrantId;
     },
@@ -441,43 +496,7 @@ async function createWarmSwitchFixture(
       otherThread = false,
       reuseAgentSessionId?: string
     ) {
-      const admittedThreadId = otherThread
-        ? (await store.createThread(DEMO_WORKSPACE_ID, `Separate custody Thread ${name}`)).id
-        : threadId;
-      configuration = snapshot(resources);
-      const index = ordinal++;
-      const requestId = testEntityId('tu', `custody-${label}-request-${index}`).slice(3);
-      const triggerActor = { kind: 'user' as const, id: ownerUserId };
-      const entry = await createTestQueueEntry(coreDb, {
-        backendId: 'nanohost',
-        queueEntryId: `queue:custody-${label}-${index}`,
-        requestId,
-        requestedAgentId: configuration.agentManifests[0]!.id,
-        workspaceId: DEMO_WORKSPACE_ID,
-        threadId: admittedThreadId,
-        turnId: deriveEntityId('tu', [
-          JSON.stringify(triggerActor),
-          DEMO_WORKSPACE_ID,
-          admittedThreadId,
-          requestId,
-          null,
-        ]),
-        text: `Participant ${name} writes its Turn output.`,
-        triggerActor,
-      });
-      await publishAdmission(store, entry);
-      const agentSessionId = reuseAgentSessionId ?? testEntityId('as', `custody-${label}-${name}`);
-      // Admission owns the first error; keep the fixture's parallel execution join observed.
-      void native.executionFor(entry.turnId).execution.catch(() => undefined);
-      const admitted = await native.admitTurn(entry, {
-        attemptId: testEntityId('attempt', `custody-${label}-${name}`),
-        agentSessionId,
-        candidateAgentSessionId: agentSessionId,
-      });
-      joins.push(admitted.cleanup);
-      const token = native.executionFor(entry.turnId).workerControlToken;
-      if (!token) throw new Error(`Custody fixture has no route token for ${name}.`);
-      return { ...admitted, entry, agentSessionId, authorization: `Bearer ${token}` };
+      return (await prepareAdmission(name, resources, otherThread, reuseAgentSessionId)).run();
     },
     incarnationOf(attemptId: string) {
       const backend = readAdmittedTestNanoHost(coreDb, (sqlite) =>
@@ -636,7 +655,8 @@ describe('Astra custody mounted-file regressions', () => {
 /** Advances the admitted target and serves the original writer's detached state. */
 async function observeNextEpoch(
   f: Awaited<ReturnType<typeof createWarmSwitchFixture>>,
-  creatorAttemptId: string
+  creatorAttemptId: string,
+  inspect = stockReleasedWriterInspection
 ) {
   const { attachment, binding } = readAdmittedTestNanoHost(f.coreDb, (sqlite) => {
     const attachment = getWorkerBackendSession({ sqlite }, creatorAttemptId)?.originalPlacement
@@ -684,7 +704,7 @@ async function observeNextEpoch(
       if (request.kind !== 'storage.inspect')
         return carried ? dispatch(first, carried) : dispatch(request);
       inspections.push(request.input);
-      return stockReleasedWriterInspection(request, binding);
+      return inspect(request, binding);
     });
   return {
     inspections,
@@ -759,27 +779,36 @@ describe('Astra custody original retirement regressions', () => {
     }
   }, 60_000);
 
-  it('disposes the charged original member before prior-Epoch writer handback', async () => {
-    let stateAtHandback: string | undefined;
-    let readOriginal: () => string | undefined;
-    const f = await createWarmSwitchFixture('astra-original-handback', {
-      beforeIdleStorageRelease: () => {
-        stateAtHandback = readOriginal();
-      },
-    });
+  it('disposes the charged original member with prior-Epoch writer handback', async () => {
+    const f = await createWarmSwitchFixture('astra-original-handback');
     try {
       const a = await f.admit('a', A);
       await a.complete();
-      readOriginal = () => f.participant(a.agentSessionId)?.state;
-      expect(readOriginal()).toBe('claimed');
-      const observation = await observeNextEpoch(f, a.attempt.attemptId);
+      const incarnation = f.incarnationOf(a.attempt.attemptId);
+      const storageRef = f.store.getAgentSession(a.agentSessionId).retainedStorage!.storageRef;
+      const read = () =>
+        readIdleRetirementObservation(f.coreDb, a.agentSessionId, incarnation, storageRef);
+      const before = read();
+      expect(before).toMatchObject({
+        member: { state: 'claimed' },
+        storage: { state: 'attached' },
+      });
+      expect(before.runtime).toBeDefined();
+      const observation = await observeNextEpoch(f, a.attempt.attemptId, (request, binding) => {
+        // An inspection reply supplies evidence; it does not commit any of the Native changes.
+        expect(read()).toEqual(before);
+        return stockReleasedWriterInspection(request, binding);
+      });
       try {
-        await f.admit('c', B);
+        await f.admit('c', B, true);
         expect(observation.inspections).toEqual([observation.originalWriter]);
         expect(f.effects('sandbox.delete')).toEqual([]);
-        expect(stateAtHandback, 'the writer handback sees a charged original member').toBe(
-          'disposed'
-        );
+        const after = read();
+        expect(after).toMatchObject({
+          member: { state: 'disposed' },
+          storage: { state: 'idle', currentSandboxBindingRef: null },
+        });
+        expect(after.runtime).toBeUndefined();
       } finally {
         observation.restore();
       }
@@ -787,6 +816,188 @@ describe('Astra custody original retirement regressions', () => {
       await f.dispose();
     }
   }, 60_000);
+
+  it('R0-P12: a late Native retirement refusal rolls back member, writer and slot before retry', async () => {
+    const f = await createWarmSwitchFixture('astra-atomic-retirement');
+    try {
+      const a = await f.admit('a', A);
+      await a.complete();
+      const incarnation = f.incarnationOf(a.attempt.attemptId);
+      const storageRef = f.store.getAgentSession(a.agentSessionId).retainedStorage!.storageRef;
+      const read = () =>
+        readIdleRetirementObservation(f.coreDb, a.agentSessionId, incarnation, storageRef);
+      const before = read();
+      expect(before).toMatchObject({
+        member: { state: 'claimed' },
+        storage: { state: 'attached' },
+      });
+      expect(before.runtime).toBeDefined();
+      const observation = await observeNextEpoch(f, a.attempt.attemptId);
+      try {
+        const incoming = await f.prepareAdmission('next', B, true);
+        const createsBefore = f.effects('sandbox.create').length;
+        // Fail the slot removal, after the Native owner has tried to dispose the member and writer.
+        await withTestSandboxRemovalRefusal(f.coreDb, incarnation, async () => {
+          await expect(incoming.run()).rejects.toThrow();
+          expect(observation.inspections).toEqual([observation.originalWriter]);
+          expect(f.effects('sandbox.create')).toHaveLength(createsBefore);
+          expect(read(), 'a final-write refusal must leave no partial Native retirement').toEqual(
+            before
+          );
+        });
+        // A Native write refusal terminates that Turn's preparation. Retry the original
+        // retirement through a new Turn, without adopting or repeating the failed attempt.
+        expect(f.store.getTurnById(incoming.entry.turnId).status).toBe('failed');
+        const admitted = await f.admit('next-retry', B, true);
+        expect(f.incarnationOf(admitted.attempt.attemptId)).not.toBe(incarnation);
+        expect(observation.inspections).toEqual([
+          observation.originalWriter,
+          observation.originalWriter,
+        ]);
+        expect(f.effects('sandbox.create')).toHaveLength(createsBefore + 1);
+        expect(f.effects('sandbox.delete')).toEqual([]);
+        const after = read();
+        expect(after).toMatchObject({
+          member: { state: 'disposed' },
+          storage: { state: 'idle', currentSandboxBindingRef: null },
+        });
+        expect(after.runtime).toBeUndefined();
+        await admitted.complete();
+        expect(f.store.getTurnById(admitted.entry.turnId).status).toBe('completed');
+      } finally {
+        observation.restore();
+      }
+    } finally {
+      await f.dispose();
+    }
+  }, 60_000);
+
+  it.each(['matching retained targets', 'changed volumeRef', 'unknown extra target'] as const)(
+    'R0-P7: inspects active and inactive retained targets after an image layout change (%s)',
+    async (hostState) => {
+      const f = await createWarmSwitchFixture('astra-inactive-targets');
+      try {
+        const a = await f.admit('a', A);
+        await a.complete();
+        const storageRef = f.store.getAgentSession(a.agentSessionId).retainedStorage!.storageRef;
+        const readStorage = () =>
+          readAdmittedTestNanoHost(f.coreDb, (sqlite) =>
+            getWorkerStorageBinding({ sqlite }, { storageRef })
+          )!;
+        const original = readStorage();
+        const removedTarget = original.targets.find(({ target }) => target === '/sandbox')!;
+        expect(removedTarget).toMatchObject({ active: true, initialized: true });
+        const changedImage = `sha256:${'b'.repeat(64)}`;
+        const effect = f.native.sessionDispatch.effect.bind(f.native.sessionDispatch);
+        const image = vi
+          .spyOn(f.native.sessionDispatch, 'effect')
+          .mockImplementation(async (first: object, carried?: NanoHostSessionEffectRequest) => {
+            const request = carried ?? (first as NanoHostSessionEffectRequest);
+            const result = await (carried ? effect(first, carried) : effect(request));
+            if (request.input.imageDigest !== changedImage) return result;
+            if (request.kind === 'sandbox.create') {
+              // Create mounts only the active targets, but the Host receipt covers all stored volumes.
+              const storage = request.input.storage as {
+                storageRef: string;
+                targets: Array<{ target: string; volumeRef: string }>;
+              };
+              expect(storage.storageRef).toBe(storageRef);
+              expect(storage.targets.some(({ target }) => target === removedTarget.target)).toBe(
+                false
+              );
+              const { receiptPhysicalEpoch } = result as { receiptPhysicalEpoch: string };
+              return stockCreateReceipt(
+                {
+                  ...request.input,
+                  storage: {
+                    ...storage,
+                    targets: [
+                      ...storage.targets,
+                      { target: removedTarget.target, volumeRef: removedTarget.volumeRef },
+                    ],
+                  },
+                },
+                receiptPhysicalEpoch
+              ).consumer;
+            }
+            if (request.kind !== 'image.inspect') return result;
+            const facts = result as { storageLayout: { targets: Array<{ target: string }> } };
+            return {
+              ...facts,
+              storageLayout: {
+                ...facts.storageLayout,
+                targets: [
+                  ...facts.storageLayout.targets.filter(({ target }) => target !== '/sandbox'),
+                  { target: '/data' },
+                ],
+              },
+            };
+          });
+        const changed = await (async () => {
+          try {
+            const changed = await f.admit('changed', { ...A, imageRef: changedImage });
+            await changed.complete();
+            return changed;
+          } finally {
+            image.mockRestore();
+          }
+        })();
+        const retained = readStorage();
+        expect(retained.currentSandboxBindingRef).toBe(changed.attempt.bindingRef);
+        expect(retained.attachmentGeneration).toBe(original.attachmentGeneration + 1);
+        expect(retained.targets).toContainEqual({ ...removedTarget, active: false });
+        expect(retained.targets).toContainEqual(
+          expect.objectContaining({ target: '/data', active: true })
+        );
+        const incarnation = f.incarnationOf(changed.attempt.attemptId);
+        const observation = await observeNextEpoch(
+          f,
+          changed.attempt.attemptId,
+          (request, binding) => {
+            const reply = stockReleasedWriterInspection(request, binding);
+            const targets = reply.targets.toReversed();
+            if (hostState === 'changed volumeRef') {
+              const inactive = targets.find(({ target }) => target === '/sandbox')!;
+              inactive.volumeRef = `${inactive.volumeRef}-wrong`;
+            } else if (hostState === 'unknown extra target') {
+              targets.push({ target: '/foreign', volumeRef: 'foreign-volume', initialized: true });
+            }
+            return { ...reply, targets };
+          }
+        );
+        try {
+          const deletesBefore = f.effects('sandbox.delete').length;
+          const createsBefore = f.effects('sandbox.create').length;
+          const incoming = await f.prepareAdmission('next', A, true);
+          const [result] = await Promise.allSettled([incoming.run()] as const);
+          expect(observation.inspections).toEqual([observation.originalWriter]);
+          expect(f.effects('sandbox.delete')).toHaveLength(deletesBefore);
+          if (hostState === 'matching retained targets') {
+            expect(result.status, 'the exact retained target set releases the writer').toBe(
+              'fulfilled'
+            );
+            if (result.status === 'rejected') throw result.reason;
+            const admitted = result.value;
+            expect(f.incarnationOf(admitted.attempt.attemptId)).not.toBe(incarnation);
+            expect(f.effects('sandbox.create')).toHaveLength(createsBefore + 1);
+            expect(readStorage()).toMatchObject({ targets: retained.targets, state: 'idle' });
+            await admitted.complete();
+            expect(f.store.getTurnById(incoming.entry.turnId).status).toBe('completed');
+          } else {
+            expect(result.status).toBe('rejected');
+            expect(f.store.getTurnById(incoming.entry.turnId).status).toBe('pending');
+            expect(f.effects('sandbox.create')).toHaveLength(createsBefore);
+            expect(readStorage()).toEqual(retained);
+          }
+        } finally {
+          observation.restore();
+        }
+      } finally {
+        await f.dispose();
+      }
+    },
+    60_000
+  );
 
   it('reads B recovery effects under B and joins them to the exact retained A Create', async () => {
     const f = await createWarmSwitchFixture('astra-recovery-creator');
