@@ -49,6 +49,7 @@ import { admitTestNativeEnvironmentForRoot } from '../test-support/native-enviro
 import { createNativeTaskAdmissionFixture } from '../test-support/native-task-admission.js';
 import { operationRequest } from '../test-support/operation-request.js';
 import { TEST_WORKER_RELEASE_IDENTITY } from '../test-support/release-identity.js';
+import { testNanoHostReadiness } from '../test-support/nanohost-readiness.js';
 import { schedulerFixtureInput } from '../test-support/scheduler-admissions.js';
 import { TEST_CREATE_RECEIPT_STORE_ID } from '../test-support/stock-nanohost-peer.js';
 import {
@@ -291,10 +292,10 @@ async function createTransportWitnessFixture() {
     registerNanoHostSessionEffectRoutes({ app, dispatch });
     listener = getRequestListener(app.fetch);
     client = connectHttp2(origin);
-    return post('/api/nanohost/transport/session/readiness', {
-      physicalEpoch,
-      receiptStoreId: TEST_CREATE_RECEIPT_STORE_ID,
-    });
+    return post(
+      '/api/nanohost/transport/session/readiness',
+      testNanoHostReadiness(physicalEpoch, generation, TEST_CREATE_RECEIPT_STORE_ID)
+    );
   };
 
   const readiness = await boot();
@@ -422,10 +423,10 @@ async function createTransportWitnessFixture() {
       physical = undefined;
       generation = await allocateGeneration();
       client = connectHttp2(origin);
-      return post('/api/nanohost/transport/session/readiness', {
-        physicalEpoch,
-        receiptStoreId: TEST_CREATE_RECEIPT_STORE_ID,
-      });
+      return post(
+        '/api/nanohost/transport/session/readiness',
+        testNanoHostReadiness(physicalEpoch, generation, TEST_CREATE_RECEIPT_STORE_ID)
+      );
     },
     holdNextDeleteResultAck(payload: unknown) {
       heldAck = new Promise<void>((resolve) => {

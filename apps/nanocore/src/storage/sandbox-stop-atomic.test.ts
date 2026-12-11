@@ -18,7 +18,10 @@ import {
 import { testEntityId } from '../test-support/entity-ids.js';
 import { shutdownControlStoreWorkerClient } from './control-store-worker-client.js';
 import { openCoreDb } from './db.js';
-import { readDurableOriginalCommitByKey } from './lifecycle-commit-p03.js';
+import {
+  readDurableOriginalCommitByKey,
+  readDurableOriginalCommitByRequestId,
+} from './lifecycle-commit-p03.js';
 import { applyMigrations } from './migrate.js';
 import { transitionAdmittedNanoHostRuntimeTarget } from './nanohost-transport-owner.js';
 import {
@@ -160,8 +163,110 @@ async function allocation(seed: string) {
       createOriginPhysicalEpoch: epoch,
       now: settleAt,
     });
-  return { owner, sandboxRuntimeId, volume, ticket, sandbox, hold, pendingCreateCleanup };
+  return {
+    owner,
+    sandboxRuntimeId,
+    volume,
+    ticket,
+    sandbox,
+    hold,
+    pendingCreateCleanup,
+    reserveRepeat: (stopRequestId: string, timestamp: string) =>
+      admitted.value.owner.harnessLifecycle({
+        kind: 'sandbox.reserve-delete-repeat',
+        runtimeTargetId: target.targetId,
+        originPhysicalEpoch: epoch,
+        stopRequestId,
+        timestamp,
+        deleteRepeatSupported: true,
+      }),
+  };
 }
+
+it('rr-s1-commit-path e: binds Stop completion to the original request and retained Host digest', async () => {
+  const f = await allocation('stop-original-key');
+  const stopRequestId = 'a'.repeat(64);
+  const receiptDigest = `sha256:${'b'.repeat(64)}`;
+  const pending = {
+    sandboxRuntimeId: f.sandboxRuntimeId,
+    sandboxBindingRef,
+    originPhysicalEpoch: epoch,
+    workspaceCleanupReadbackVerified: true,
+    proofKind: 'stopped_ack' as const,
+    timestamp: settleAt,
+  };
+  f.owner.setup((sqlite) => {
+    sqlite
+      .prepare(`UPDATE sandbox_runtime_records SET lifecycle_state = 'closing',
+      drain_state = 'draining', stop_request_id = ?, stop_deadline_at = ?
+      WHERE sandbox_runtime_id = ?`)
+      .run(stopRequestId, settleAt, f.sandboxRuntimeId);
+  });
+  const complete = (key: string, digest: string) => {
+    const result = { ...pending, stopRequestId: key, receiptDigest: digest };
+    f.owner.setup((sqlite) => completeSandboxStopAtomicInTransaction(sqlite, result));
+  };
+  try {
+    complete('c'.repeat(64), receiptDigest);
+  } catch {
+    // Refusal can be explicit; the durable state must remain unchanged either way.
+  }
+  expect.soft(f.sandbox()).toMatchObject({ state: 'closing' });
+  complete(stopRequestId, receiptDigest);
+  await f.owner.reopen();
+  expect(f.sandbox()).toMatchObject({ state: 'stopped' });
+  const readStop = () =>
+    f.owner.read((sqlite) => readDurableOriginalCommitByRequestId(sqlite, stopRequestId));
+  const completed = readStop();
+  expect(completed).toMatchObject({
+    requestId: stopRequestId,
+    receiptDigest,
+    committedState: 'Stopped',
+  });
+  try {
+    complete(stopRequestId, `sha256:${'d'.repeat(64)}`);
+  } catch {
+    // An inconsistent replay cannot overwrite the original proof.
+  }
+  expect(readStop()).toEqual(completed);
+});
+
+it('rr-s1-commit-path f: the registered G4 writer cannot grant another repeat at the deadline', async () => {
+  const f = await allocation('stop-repeat-deadline');
+  const stopRequestId = 'e'.repeat(64);
+  const deadline = '2026-11-21T00:00:04.000Z';
+  f.owner.setup((sqlite) => {
+    sqlite
+      .prepare(`UPDATE sandbox_runtime_records SET lifecycle_state = 'closing',
+      drain_state = 'draining', first_send_state = 'sent', stop_request_id = ?, stop_deadline_at = ?
+      WHERE sandbox_runtime_id = ?`)
+      .run(stopRequestId, deadline, f.sandboxRuntimeId);
+  });
+  f.owner.setup((sqlite) => {
+    expect(
+      reserveSandboxDeleteRepeatInTransaction(sqlite, {
+        sandboxRuntimeId: f.sandboxRuntimeId,
+        deleteRepeatSupported: true,
+        now: settleAt,
+      })
+    ).toMatchObject({ kind: 'dispatch', stopRequestId });
+  });
+  const sendCount = () =>
+    f.owner.read((sqlite) =>
+      sqlite
+        .prepare(
+          'SELECT delete_repeat_count FROM sandbox_runtime_records WHERE sandbox_runtime_id = ?'
+        )
+        .pluck()
+        .get(f.sandboxRuntimeId)
+    );
+  expect(sendCount()).toBe(1);
+  await f.owner.reopen();
+  const [decision] = await Promise.allSettled([f.reserveRepeat(stopRequestId, deadline)]);
+  expect.soft(decision).toMatchObject({ status: 'fulfilled' });
+  expect.soft(f.sandbox()).toMatchObject({ state: 'lost', stopDeadlineAt: deadline });
+  expect(sendCount()).toBe(1);
+});
 
 it('A6/S2: same-Epoch Create failure without StoppedAck retains the original Sandbox and Volume', async () => {
   const f = await allocation('stop-after-create');

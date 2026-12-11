@@ -14,6 +14,7 @@ import { FileStorageAdmission } from '../storage/artifacts/file-admission.js';
 import { openAdmittedTestNanoHost } from '../test-support/admitted-nanohost.js';
 import { transitionTestNativeRuntimeTargetFields } from '../test-support/native-environment.js';
 import { TEST_CREATE_RECEIPT_STORE_ID } from '../test-support/stock-nanohost-peer.js';
+import { testNanoHostReadiness } from '../test-support/nanohost-readiness.js';
 import { createTestCoreDb, disposeTestStore } from '../test-support/store.js';
 import { createNanoHostSessionDispatch } from './nanohost-session-dispatch.js';
 import { removeNanoHostStagedExport } from './worker-governance-backend.js';
@@ -70,10 +71,13 @@ it('propagates completed export cleanup failure, preserves sibling bytes and per
     await dispatch.readiness!(
       physical,
       Buffer.from(
-        JSON.stringify({
-          physicalEpoch: 'hepoch_019af584-0000-7abc-8123-456789abcdef',
-          receiptStoreId: TEST_CREATE_RECEIPT_STORE_ID,
-        })
+        JSON.stringify(
+          testNanoHostReadiness(
+            'hepoch_019af584-0000-7abc-8123-456789abcdef',
+            1,
+            TEST_CREATE_RECEIPT_STORE_ID
+          )
+        )
       ),
       target
     );

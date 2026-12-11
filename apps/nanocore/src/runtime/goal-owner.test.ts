@@ -990,6 +990,31 @@ describe('Proposed Plan eligibility', () => {
       }
     }
   );
+  it('G1_/G3_/G7_: activates once and replays the terminal cancellation without advancing revision', async () => {
+    const f = await fixture();
+    try {
+      const plan = await f.propose();
+      await f.resolve(plan.pendingRequestId);
+      await f.consume(plan.pendingRequestId);
+      const active = readGoalView(f.store, f.db, f.scope.goalId).goal!;
+      expect(active.activePlanVersionId).toBe(plan.planVersionId);
+      const input = {
+        ...f.scope,
+        requestId: f.requestId(),
+        expectedRevision: active.changeRevision,
+        reason: 'Stop',
+      };
+      const cancel = () => executeGoalOperation('goal.cancel', input, f.human, f.store, f.db);
+      const cancelled = await cancel();
+      expect(cancelled.goal).toMatchObject({ disposition: { kind: 'cancelled', reason: 'Stop' } });
+      expect(cancelled.goal!.changeRevision).toBeGreaterThan(active.changeRevision);
+      expect(await cancel()).toEqual(cancelled);
+      expect(readGoalView(f.store, f.db, f.scope.goalId).goal).toEqual(cancelled.goal);
+    } finally {
+      f.db.sqlite.close();
+    }
+  });
+
   it('records cancellation-before-claim as denied-not-executed and never activates', async () => {
     const f = await fixture();
     try {

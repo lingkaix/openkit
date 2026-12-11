@@ -37,6 +37,7 @@ import { recordTestExecutionAttempt } from '../test-support/execution-attempt.js
 import { ensureLocalUser, FIXTURE_LOCAL_USER_ID } from '../test-support/local-user.js';
 import { recordTestNativeRuntimeTarget } from '../test-support/native-environment.js';
 import { TEST_WORKER_RELEASE_IDENTITY } from '../test-support/release-identity.js';
+import { testNanoHostReadiness } from '../test-support/nanohost-readiness.js';
 import {
   createTestQueueEntry,
   schedulerFixtureInput,
@@ -347,10 +348,10 @@ async function createStockS3TransportRoot(registerCleanup: (fn: () => Promise<vo
     registerNanoHostSessionEffectRoutes({ app, dispatch });
     listener = getRequestListener(app.fetch);
     client = connectHttp2(origin);
-    return post('/api/nanohost/transport/session/readiness', {
-      physicalEpoch,
-      receiptStoreId: RECEIPT_STORE_ID,
-    });
+    return post(
+      '/api/nanohost/transport/session/readiness',
+      testNanoHostReadiness(physicalEpoch, generation, RECEIPT_STORE_ID)
+    );
   }
 
   // Seed one canonical attempt; backend materialization runs after readiness establishes Epoch authority.

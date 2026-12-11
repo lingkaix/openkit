@@ -209,6 +209,7 @@ import {
   DEMO_WORKSPACE_ID,
 } from './test-support/demo-store.js';
 import { testEntityId } from './test-support/entity-ids.js';
+import { testNanoHostReadiness } from './test-support/nanohost-readiness.js';
 import { recordTestExecutionAttempt } from './test-support/execution-attempt.js';
 import { ensureLocalUser } from './test-support/local-user.js';
 import { createMcpHttpStub } from './test-support/mcp-http-stub.js';
@@ -1405,10 +1406,13 @@ describe('worker MCP routes', () => {
         await dispatch.readiness!(
           physical,
           Buffer.from(
-            JSON.stringify({
-              physicalEpoch: 'hepoch_019af584-0000-7abc-8123-456789abcdef',
-              receiptStoreId: TEST_CREATE_RECEIPT_STORE_ID,
-            })
+            JSON.stringify(
+              testNanoHostReadiness(
+                'hepoch_019af584-0000-7abc-8123-456789abcdef',
+                1,
+                TEST_CREATE_RECEIPT_STORE_ID
+              )
+            )
           ),
           { ...target, coreDb, nativeStorage: nativeStorage.value }
         );

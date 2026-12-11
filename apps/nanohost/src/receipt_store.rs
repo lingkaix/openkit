@@ -1223,6 +1223,43 @@ mod tests {
     }
 
     #[test]
+    fn rr_s1_commit_path_g_duplicate_stop_joins_pending_original_and_replays_its_proof() {
+        let fixture = Fixture::new();
+        let key = "a".repeat(64);
+        let scope = format!("sha256:{}", "b".repeat(64));
+        let digest = format!("sha256:{}", "c".repeat(64));
+        let mut store = fixture.open(EPOCH_1).unwrap();
+        let admit = |store: &mut ReceiptStore| {
+            store.admit_stop(&key, EPOCH_1, "sandbox-a", "incarnation-a", "volume-a", &scope, 1)
+        };
+        assert!(matches!(admit(&mut store).unwrap(), StopAdmission::First));
+        let committed = fs::read(store.record_path(&key)).unwrap();
+        assert!(matches!(admit(&mut store).unwrap(), StopAdmission::InFlight));
+        assert_eq!(fs::read(store.record_path(&key)).unwrap(), committed);
+        store.settle_stop(&key, &digest).unwrap();
+        assert!(matches!(
+            admit(&mut store).unwrap(),
+            StopAdmission::Replay { attachment_generation: 1, outcome_digest, .. }
+                if outcome_digest == digest
+        ));
+
+        // The store has classified the second caller. The production loop must honor that
+        // decision before the fallback that makes a second physical call. No Docker flow here.
+        let dispatch = include_str!("main.rs")
+            .split_once("let executed = match (&create_admission, &stop_admission)")
+            .expect("Stop dispatch match")
+            .1;
+        let before_mutation = dispatch
+            .split_once("execute_effect_command(coordinator, &mut command)")
+            .expect("physical Stop fallback")
+            .0;
+        assert!(
+            before_mutation.contains("StopAdmission::InFlight"),
+            "pending duplicate fell through to the physical Stop fallback"
+        );
+    }
+
+    #[test]
     fn retained_page_reaches_the_129th_key_without_retiring_any_other_key() {
         let fixture = Fixture::new();
         let epoch = EPOCH_1;

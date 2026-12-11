@@ -18,14 +18,17 @@ import { admitCoreScheduler } from '../storage/control-store-admission.js';
 import { shutdownControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
 import { type CoreDb, openCoreDb, openWorkspaceDb, serverStoragePath } from '../storage/db.js';
 import { applyMigrations, applyScopedMigrations } from '../storage/migrate.js';
+import { ControlStoreWorkerError } from '../storage/control-store-worker-error.js';
 import { openAdmittedTestNanoHost } from '../test-support/admitted-nanohost.js';
 import { testEntityId } from '../test-support/entity-ids.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
+import { testVolumeAllocation } from '../test-support/sandbox-volume-fixture.js';
 import { createTestQueueEntry } from '../test-support/scheduler-admissions.js';
 import { requireTestNanoHostOwner } from '../test-support/tail-port-a.js';
 import { recordWorkspaceOwnerMembership } from '../workspace-membership.js';
 import {
   createSchedulerExecutionAttempt,
+  markSchedulerExecutionAttemptClosing,
   requireSchedulerExecutionAttempt,
 } from './execution-attempt-records.js';
 import { stageSchedulerStartInput } from './scheduler-input-staging.js';
@@ -645,6 +648,112 @@ describe('Worker storage bindings', () => {
     }
   });
 
+  it('rr-s1-commit-path a: reads a lost allocation reply by the original key after the owner goes offline', async () => {
+    const coreDb = await createCoreDb();
+    const allocation = sandboxAllocation('owner_offline');
+    const input = {
+      ...reservation(undefined, 'owner_offline'),
+      storageRef: 'rr-allocation-owner-offline',
+      sandboxBindingRef: allocation.sandboxBindingRef,
+      sandboxAllocation: allocation,
+    };
+    const { owner } = await admitAttachmentFixture(coreDb, input);
+    const independent = new Database(serverStoragePath(coreDb.dataRoot, 'nanohost'), {
+      fileMustExist: true,
+      readonly: true,
+    });
+    onTestFinished(() => independent.close());
+    let committed: Awaited<ReturnType<typeof owner.write>> | undefined;
+    const write = vi.fn<typeof owner.write>(async (request, gate) => {
+      committed = await owner.write(request, gate);
+      await shutdownControlStoreWorkerClient();
+      throw new ControlStoreWorkerError('unavailable', 'unknown');
+    });
+    const read = vi.fn<typeof owner.read>(() => {
+      throw new Error('The original owner is offline.');
+    });
+    const [outcome] = await Promise.allSettled([
+      createAndReserveWorkerStorageAttachment(coreDb, input, { ...owner, read, write }),
+    ]);
+    expect(write).toHaveBeenCalledTimes(1);
+    expect(read).not.toHaveBeenCalled();
+    expect(
+      independent.prepare('SELECT create_request_id FROM sandbox_runtime_records').pluck().all()
+    ).toEqual([allocation.createRequestId]);
+    expect(committed).toMatchObject({ currentSandboxBindingRef: allocation.sandboxBindingRef });
+    expect(outcome).toEqual({ status: 'fulfilled', value: committed });
+  });
+
+  it('rr-s1-commit-path b: rejects Ready when the original grant is revoked after the caller check', async () => {
+    const coreDb = await createCoreDb();
+    const allocation = sandboxAllocation('ready_revoked');
+    const input = {
+      ...reservation(undefined, 'ready_revoked'),
+      sandboxBindingRef: allocation.sandboxBindingRef,
+      sandboxAllocation: allocation,
+    };
+    const { owner } = await admitAttachmentFixture(coreDb, input);
+    const allocated = await createAndReserveWorkerStorageAttachment(coreDb, input, owner);
+    let observedLive = false;
+    const write: typeof owner.write = (request, gate) =>
+      owner.write(request, {
+        ...gate,
+        verifyBeforePost(sqlite) {
+          const live = gate.verifyBeforePost?.(sqlite) ?? false;
+          if (!observedLive && live) {
+            observedLive = true;
+            markSchedulerExecutionAttemptClosing(coreDb, {
+              attemptId: owner.attemptId,
+              cause: 'test-revoked-before-ready',
+            });
+          }
+          return live;
+        },
+      });
+    await Promise.allSettled([
+      activateWorkerStorageAttachment(
+        coreDb,
+        {
+          storageRef: allocated.storageRef,
+          attachmentGeneration: allocated.attachmentGeneration,
+          expectedRevision: allocated.revision,
+          sandboxBindingRef: allocation.sandboxBindingRef,
+          createOriginPhysicalEpoch: allocation.originPhysicalEpoch,
+          targets: allocated.targets.map((target) => ({ ...target, initialized: true })),
+          receiptDigest: `sha256:${'a'.repeat(64)}`,
+        },
+        { ...owner, write }
+      ),
+    ]);
+    expect(observedLive).toBe(true);
+    expect(requireSchedulerExecutionAttempt(coreDb, owner.attemptId).phase).toBe('closing');
+    expect(readAllocatedSandbox(coreDb, allocation.sandboxRuntimeId)).not.toMatchObject({
+      state: 'open',
+    });
+  });
+
+  it('rr-s1-commit-path c: replays the original committed allocation after the attempt starts closing', async () => {
+    const coreDb = await createCoreDb();
+    const allocation = sandboxAllocation('replay_closing');
+    const input = {
+      ...reservation(undefined, 'replay_closing'),
+      storageRef: 'rr-allocation-replay-closing',
+      sandboxBindingRef: allocation.sandboxBindingRef,
+      sandboxAllocation: allocation,
+    };
+    const { owner } = await admitAttachmentFixture(coreDb, input);
+    const original = await createAndReserveWorkerStorageAttachment(coreDb, input, owner);
+    markSchedulerExecutionAttemptClosing(coreDb, {
+      attemptId: owner.attemptId,
+      cause: 'test-replay-after-closing',
+    });
+    expect(requireSchedulerExecutionAttempt(coreDb, owner.attemptId).phase).toBe('closing');
+    await expect(createAndReserveWorkerStorageAttachment(coreDb, input, owner)).resolves.toEqual(
+      original
+    );
+    expect(getWorkerStorageBinding(bindingDb(coreDb), input)).toEqual(original);
+  });
+
   it('preserves an attached shared work slot when the native owner admits its next contributor', async () => {
     const coreDb = await createCoreDb();
     try {
@@ -859,6 +968,7 @@ describe('Worker storage bindings', () => {
       const reserved = seedReservedStorage(bindingDb(coreDb), {
         ...selection(binding),
         agentSessionId: 'session_1',
+        sandboxBindingRef: 'sandbox_1',
         runtimeTargetId: 'target_1',
       });
       const attached = seedAttachedStorage(bindingDb(coreDb), {
@@ -1022,6 +1132,7 @@ describe('Worker storage bindings', () => {
       const reserved = seedReservedStorage(bindingDb(coreDb), {
         ...selection(binding),
         agentSessionId: 'session_1',
+        sandboxBindingRef: 'sandbox_1',
         runtimeTargetId: 'target_1',
       });
       const attached = seedAttachedStorage(bindingDb(coreDb), {
@@ -1186,6 +1297,11 @@ describe('Worker storage bindings', () => {
       const attachment = await admitAttachmentFixture(coreDb, selection(binding));
       const firstReservation = await attachment.reserve({
         ...selection(binding),
+        ...testVolumeAllocation(
+          attachment.owner.target.physicalEpoch,
+          NOW,
+          'sandbox_before_image_change'
+        ),
         agentSessionId: 'session_before_image_change',
         runtimeTargetId: 'target_1',
       });
@@ -1210,6 +1326,11 @@ describe('Worker storage bindings', () => {
 
       const changed = await attachment.reserve({
         ...selection(idle),
+        ...testVolumeAllocation(
+          attachment.owner.target.physicalEpoch,
+          NOW,
+          'sandbox_after_image_change'
+        ),
         agentSessionId: 'session_after_image_change',
         expectedRevision: idle.revision,
         layout: changedLayout,
@@ -1253,6 +1374,7 @@ describe('Worker storage bindings', () => {
       coreDb.sqlite.exec('PRAGMA query_only = ON');
       const reserved = await attachment.reserve({
         ...selection(binding),
+        ...testVolumeAllocation(attachment.owner.target.physicalEpoch, NOW),
         agentSessionId: 'session_1',
         runtimeTargetId: 'target_1',
       });

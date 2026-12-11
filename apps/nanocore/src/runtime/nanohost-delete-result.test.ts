@@ -17,6 +17,7 @@ import { shutdownControlStoreWorkerClient } from '../storage/control-store-worke
 import { openCoreDb } from '../storage/db.js';
 import { readDataRootLayoutMarker } from '../storage/fs-layout.js';
 import { applyMigrations } from '../storage/migrate.js';
+import { recordDurableOriginalCommitInTransaction } from '../storage/lifecycle-commit-p03.js';
 import { transitionAdmittedNanoHostRuntimeTarget } from '../storage/nanohost-transport-owner.js';
 import {
   mutateAdmittedTestNanoHost,
@@ -409,6 +410,64 @@ it('P2/SC-19 and SC-25: a late Create receipt is ACKed only after the original o
     saved.resolve();
     await reply?.catch(() => undefined);
   }
+});
+
+it('rr-s1-commit-path d: a cold late Create settles its original beyond the eight-attempt scan', async () => {
+  const original = 'f1'.repeat(32);
+  const digest = `sha256:${'f2'.repeat(32)}`;
+  const lookups = Array.from({ length: 9 }, (_, index) => ({
+    requestId: index === 8 ? original : index.toString(16).padStart(64, '0'),
+    attemptId: index === 8 ? leaseId : testEntityId('attempt', `other-create-${index}`),
+    originPhysicalEpoch: originEpoch,
+    sandboxId,
+    storageRef: 'original-volume',
+    attachmentGeneration: 1,
+    accept: vi.fn(async () => {}),
+    hold: async () => {},
+  }));
+  const f = await createFixture({
+    readCreateReceiptRecovery: async ({ retained, budget }) => ({
+      queries: retained.length
+        ? lookups.filter(({ requestId }) => retained.some((key) => key.requestId === requestId))
+        : lookups.slice(0, budget),
+      ackRequestIds: [],
+    }),
+  });
+  const subject = lookups[8]!;
+  subject.accept.mockImplementation(async () => {
+    mutateAdmittedTestNanoHost(f.coreDb, (sqlite) => {
+      recordDurableOriginalCommitInTransaction(sqlite, {
+        originalKey: `create-settle:${original}`,
+        ownerModule: 'Execution',
+        objectName: 'Sandbox',
+        requestId: original,
+        committedState: 'Ready',
+        intent: { requestId: original },
+        receiptDigest: digest,
+        committedAt: new Date().toISOString(),
+      });
+    });
+  });
+  mutateAdmittedTestNanoHost(f.coreDb, (sqlite) => {
+    recordDurableOriginalCommitInTransaction(sqlite, {
+      originalKey: `create:${original}`,
+      ownerModule: 'Execution',
+      objectName: 'Sandbox',
+      requestId: original,
+      committedState: 'Allocating',
+      intent: { requestId: original },
+      committedAt: new Date().toISOString(),
+    });
+  });
+  const route = '/api/nanohost/transport/effects/sandbox.create/result';
+  const result = await f.post(route, {
+    requestId: original,
+    state: 'created',
+    outcomeDigest: digest,
+  });
+  expect(result, result.body).toEqual({ status: 204, body: '' });
+  expect(subject.accept).toHaveBeenCalledTimes(1);
+  for (const decoy of lookups.slice(0, 8)) expect(decoy.accept).not.toHaveBeenCalled();
 });
 
 it('P2: interleaved transport deliveries retain each exact duplicate after the next completion', async () => {

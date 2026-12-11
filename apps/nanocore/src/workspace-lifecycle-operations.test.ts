@@ -669,6 +669,36 @@ it('refuses HTTP user.disable during closed product admission without disabling 
   }
 });
 
+it('W4/W5/W6: archive and unarchive keep the same Workspace generation and content', async () => {
+  const f = await fixture();
+  try {
+    const thread = await f.store.createThread(f.workspaceId, 'Before archive');
+    const before = readWorkspaceLifecycle(f.coreDb.sqlite, f.workspaceId)!;
+    const archive = await f.app.request(
+      ...operationRequest('workspace.archive', { workspaceId: f.workspaceId })
+    );
+    expect(archive.status, await archive.clone().text()).toBe(200);
+    const archived = readWorkspaceLifecycle(f.coreDb.sqlite, f.workspaceId)!;
+    expect(archived).toMatchObject({
+      state: 'archived',
+      generation: before.generation,
+      revision: before.revision + 2,
+    });
+    const reopen = await f.app.request(
+      ...operationRequest('workspace.unarchive', { workspaceId: f.workspaceId })
+    );
+    expect(reopen.status, await reopen.clone().text()).toBe(200);
+    expect(readWorkspaceLifecycle(f.coreDb.sqlite, f.workspaceId)).toMatchObject({
+      state: 'active',
+      generation: before.generation,
+      revision: archived.revision + 1,
+    });
+    expect(f.store.getThread(f.workspaceId, thread.id)).toEqual(thread);
+  } finally {
+    await f.close();
+  }
+});
+
 /** Deleted Workspace Recovery preserves identity; the shared report is not a portable import result. */
 it('lets the non-admin owner complete W8, retains private history and refuses reactivation', async () => {
   const ownerId = 'usr_00000000-0000-7000-8000-000000000001';
