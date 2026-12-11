@@ -75,7 +75,9 @@ export const ControlRuntimeTargetResultSchema = z
 /** Original row after covering FULL acknowledgement. */
 export type ControlRuntimeTargetResult = z.infer<typeof ControlRuntimeTargetResultSchema>;
 /** Only known target refusals cross the trusted private error projection. */
-export class RuntimeTargetRefusal extends Error {}
+export class RuntimeTargetRefusal extends Error {
+  static readonly staleHostSequence = 'NanoHost readiness hostSequence is stale.';
+}
 /** Exact domain refusal, never a raw SQLite failure. */
 export const ControlRuntimeTargetRefusalSchema = z
   .object({

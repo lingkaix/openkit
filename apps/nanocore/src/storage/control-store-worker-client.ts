@@ -4818,7 +4818,14 @@ class ControlStoreWorkerClient {
             return (await write({ kind: 'runtime-target', input: original }, undefined, owedClose))
               .value;
           } catch (error) {
-            if (owedClose) throw error; // Preserve the close writer's commit disposition.
+            if (
+              owedClose ||
+              (original.input.kind === 'ready' &&
+                error instanceof ControlStoreWorkerError &&
+                error.commit === 'not-committed' &&
+                error.domain?.code === 'runtime_target_refused')
+            )
+              throw error;
             return writeUnavailable(error);
           }
         },
@@ -4853,7 +4860,14 @@ class ControlStoreWorkerClient {
             database
           );
         } catch (error) {
-          if (owedClose) throw error;
+          if (
+            owedClose ||
+            (original.input.kind === 'ready' &&
+              error instanceof ControlStoreWorkerError &&
+              error.commit === 'not-committed' &&
+              error.domain?.code === 'runtime_target_refused')
+          )
+            throw error;
           return serverOwnerUnavailable(owner, error);
         } finally {
           delete opening.nanoHostTargetTransition;

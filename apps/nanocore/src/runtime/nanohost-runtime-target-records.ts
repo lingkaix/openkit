@@ -7,7 +7,10 @@ import { isEntityId, verifyLifecycleGate, verifyObjectFactGate } from '@openkit/
 import type Database from 'better-sqlite3';
 import type { CoreMode } from '../config/mode.js';
 import type { NanoHostCoreReads } from '../storage/control-kernel-port.js';
-import { commitInSingleFileTransaction } from '../storage/lifecycle-commit-p03.js';
+import {
+  commitInSingleFileTransaction,
+  readDurableOriginalCommitByKey,
+} from '../storage/lifecycle-commit-p03.js';
 import {
   type ControlRuntimeTargetInput,
   RuntimeTargetRefusal,
@@ -667,6 +670,7 @@ export function upsertNanoHostRuntimeTarget(
   input: UpsertNanoHostRuntimeTargetInput,
   onHostLoss?: (loss: NanoHostLossEvent) => void
 ): NanoHostRuntimeTargetRecord {
+  const sequenceKey = `host-seq:${input.targetId}:${input.physicalEpoch}:`;
   return commitInSingleFileTransaction(
     owner.sqlite,
     () => {
@@ -712,6 +716,16 @@ export function upsertNanoHostRuntimeTarget(
         throw new RuntimeTargetRefusal(
           'NanoHost RuntimeTarget physical Epoch changed within one ready generation.'
         );
+      }
+      if (input.hostSequence !== undefined) {
+        const last = readDurableOriginalCommitByKey(
+          owner.sqlite,
+          `${sequenceKey}1`,
+          `${sequenceKey}:` // ':' sorts after all decimal digits.
+        );
+        const watermark = last ? Number(last.originalKey.slice(sequenceKey.length)) : 0;
+        if (!Number.isSafeInteger(watermark) || input.hostSequence <= watermark)
+          throw new RuntimeTargetRefusal(RuntimeTargetRefusal.staleHostSequence);
       }
       const bootIdChangedOnReattach =
         currentState === 'Online' &&
@@ -809,7 +823,7 @@ export function upsertNanoHostRuntimeTarget(
     () =>
       input.hostSequence !== undefined
         ? {
-            originalKey: `host-seq:${input.targetId}:${input.physicalEpoch}:${input.hostSequence}`,
+            originalKey: `${sequenceKey}${input.hostSequence}`,
             ownerModule: 'Hosts' as const,
             objectName: 'Host',
             edgeId: 'H2',

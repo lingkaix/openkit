@@ -109,6 +109,42 @@ function restartTarget(owner: TargetOwner, observedAt: string) {
 }
 
 describe('durable NanoHost RuntimeTarget authority', () => {
+  it('H2: rejects a lower, never-used sequence after reopening the same Epoch', async () => {
+    const owner = openNanoHostTestOwner();
+    const coordinates = {
+      targetId,
+      deploymentId: 'deployment-test',
+      identityId: 'nanohost-test',
+      observedAt: '2026-08-10T00:00:00.000Z',
+    };
+    const observe = (connectionGeneration: number, physicalEpoch: string, hostSequence: number) =>
+      owner.transition({
+        ...coordinates,
+        kind: 'ready',
+        connectionGeneration,
+        physicalEpoch,
+        hostSequence,
+        freshEmpty: true,
+        predecessorFenced: true,
+        ready: true,
+        receiptStoreId: 'b'.repeat(64),
+        liveSandboxes: [],
+        liveMounts: [],
+      });
+    const first = await allocateTarget(owner, coordinates);
+    await observe(first.connectionGeneration, physicalEpochA, 9);
+    await observe(first.connectionGeneration, physicalEpochA, 100);
+    await owner.reopen();
+    const next = await allocateTarget(owner, coordinates);
+    await expect(observe(next.connectionGeneration, physicalEpochA, 98)).rejects.toThrow(
+      /hostSequence is stale/
+    );
+    expect(getNanoHostRuntimeTarget(owner, targetId)).toMatchObject({ ready: false });
+    await expect(observe(next.connectionGeneration, physicalEpochA, 101)).resolves.toMatchObject({
+      ready: true,
+    });
+  });
+
   it('accepts readiness only for an existing exact allocated generation and identity', async () => {
     const missing = openNanoHostTestOwner();
     await expect(

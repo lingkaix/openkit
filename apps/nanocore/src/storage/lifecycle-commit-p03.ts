@@ -105,10 +105,11 @@ export function recordDurableOriginalCommitInTransaction(
     );
 }
 
-/** Reads a durable original commit directly by original_key (never inferring from current rows, S-1). */
+/** Reads an exact key, or the greatest decimal-suffixed key in an inclusive common-prefix range. */
 export function readDurableOriginalCommitByKey(
   sqlite: Database.Database,
-  originalKey: string
+  originalKey: string,
+  throughKey = originalKey
 ): DurableOriginalCommitRecord | null {
   try {
     const row = sqlite
@@ -116,9 +117,10 @@ export function readDurableOriginalCommitByKey(
         `SELECT original_key AS originalKey, owner_module AS ownerModule, object_name AS objectName,
                 edge_id AS edgeId, request_id AS requestId, committed_state AS committedState,
                 intent_json AS intentJson, receipt_digest AS receiptDigest, committed_at AS committedAt
-         FROM lifecycle_original_commits WHERE original_key = ?`
+         FROM lifecycle_original_commits WHERE original_key BETWEEN ? AND ?
+         ORDER BY length(original_key) DESC, original_key DESC LIMIT 1`
       )
-      .get(originalKey) as DurableOriginalCommitRecord | undefined;
+      .get(originalKey, throughKey) as DurableOriginalCommitRecord | undefined;
     return row ?? null;
   } catch (error) {
     if (

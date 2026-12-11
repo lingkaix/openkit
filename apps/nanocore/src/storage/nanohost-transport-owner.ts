@@ -21,9 +21,10 @@ import {
   type NanoHostRuntimeTargetTransition,
   prepareNanoHostRuntimeTargetTransition,
 } from './nanohost-epoch-invalidation-native.js';
-import type {
-  ControlRuntimeTargetInput,
-  ControlRuntimeTargetResult,
+import {
+  type ControlRuntimeTargetInput,
+  type ControlRuntimeTargetResult,
+  RuntimeTargetRefusal,
 } from './runtime-target-codecs.js';
 import type { StorageResult } from './storage-owner.js';
 
@@ -140,8 +141,15 @@ export async function transitionAdmittedNanoHostRuntimeTarget(
   try {
     return await (owner.afterWorkerControlAcknowledgement?.(submit) ?? submit());
   } catch (error) {
-    if (error instanceof ControlStoreWorkerError && input.kind !== 'close')
+    if (error instanceof ControlStoreWorkerError && input.kind !== 'close') {
+      if (
+        error.commit === 'not-committed' &&
+        error.domain?.code === 'runtime_target_refused' &&
+        error.domain.message === RuntimeTargetRefusal.staleHostSequence
+      )
+        throw new RuntimeTargetRefusal(RuntimeTargetRefusal.staleHostSequence);
       return { state: 'unavailable', owner: 'nanohost', reason: 'recovery-required' };
+    }
     throw error;
   }
 }

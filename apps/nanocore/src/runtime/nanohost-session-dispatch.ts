@@ -974,7 +974,6 @@ export function createNanoHostSessionDispatch(
   const hostLeaseTtlMs = input.hostLeaseTtlMs ?? 60_000;
   let lastHostHeartbeatMonoMs = 0;
   let lastHostHeartbeatObservedAt: string | null = null;
-  const lastAcceptedHostSequence = new Map<string, number>();
   let hostLeaseTimer: ReturnType<typeof setTimeout> | null = null;
   let activeLeaseTarget: NanoHostReadinessRuntimeTarget | null = null;
 
@@ -2241,10 +2240,6 @@ export function createNanoHostSessionDispatch(
           'NanoHost readiness requires Host-reported liveSandboxes and liveMounts inventories.'
         );
       }
-      const prevHostSeq = lastAcceptedHostSequence.get(physicalEpoch) ?? 0;
-      if (readiness.hostSequence <= prevHostSeq) {
-        throw effectTransportError(409, 'NanoHost readiness hostSequence is stale.');
-      }
       const observation = {
         connectionGeneration,
         deploymentId: runtimeTarget.deploymentId,
@@ -2271,7 +2266,6 @@ export function createNanoHostSessionDispatch(
       if (applied.state !== 'ready' || !applied.value?.ready)
         throw effectTransportError(503, 'NanoHost RuntimeTarget readiness is unavailable.');
       requireAuthoritativeSession(input.sessionAuthority, physicalConnection);
-      lastAcceptedHostSequence.set(physicalEpoch, readiness.hostSequence);
       const acceptedReadiness = {
         connectionGeneration,
         deleteRepeatSupported: readiness.deleteRepeat === true,
