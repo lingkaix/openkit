@@ -431,9 +431,7 @@ export async function cleanupNanoHostPreparation(
     assertCurrent();
     const storedDelete =
       occurrence !== undefined &&
-      readNative((sqlite) =>
-        readVerifiedStopCompleteDelete(sqlite, occurrence.deleteRequestId, occurrence.physicalEpoch)
-      );
+      readVerifiedStopCompleteDelete(coreDb, occurrence.deleteRequestId, occurrence.physicalEpoch);
     result =
       storedDelete && occurrence
         ? { kind: 'deleted', requestId: occurrence.deleteRequestId }

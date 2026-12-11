@@ -9,6 +9,7 @@ import {
 } from '@openkit/protocol';
 import type Database from 'better-sqlite3';
 import { z } from 'zod';
+import { readCoreIdleDeleteReceipt } from '../runtime/core-journal-records.js';
 import {
   isSchedulerExecutionBusyRefusal,
   listSchedulerExecutionAttemptsByTurnId,
@@ -36,6 +37,7 @@ import {
   createNanoHostEffectRequest,
   createNanoHostInitialImageRequest,
   type NanoHostCreatorSession,
+  nanoHostSandboxId,
   nanoHostSandboxIdFromBackendSessionId,
 } from '../runtime/nanohost-effect-identity.js';
 import {
@@ -66,7 +68,6 @@ import {
   ControlProductPreconditionError,
 } from './control-store-product-records.js';
 import type { CoreDb, WorkspaceDb } from './db.js';
-import { readDurableOriginalCommitByKey } from './lifecycle-commit-p03.js';
 import { ServerOwnerAdmissionError } from './migrate.js';
 import {
   type NanoHostCleanupOccurrence,
@@ -99,33 +100,33 @@ const cleanupOnlyRecovery = z.strictObject({
 });
 type CleanupOnlyRecovery = z.output<typeof cleanupOnlyRecovery>;
 
-/** The original Delete is S12 stopped_ack for this request and Epoch. Any other row stays unknown. */
+/** The original Delete receipt, read by its original key. An S13 release proof stays unknown. */
 export function readVerifiedStopCompleteDelete(
-  sqlite: Database.Database,
+  db: CoreDb,
   deleteRequestId: string,
   physicalEpoch: string
 ): boolean {
-  const stored = readDurableOriginalCommitByKey(sqlite, `stop-complete:${deleteRequestId}`);
-  if (stored === null) return false;
-  let intent: { readonly proofKind?: unknown; readonly originPhysicalEpoch?: unknown } | null =
-    null;
   try {
-    const parsed = JSON.parse(stored.intentJson) as unknown;
-    if (typeof parsed === 'object' && parsed !== null)
-      intent = parsed as { readonly proofKind?: unknown; readonly originPhysicalEpoch?: unknown };
+    const original = readExecutionJournalInvocation(db, {
+      execution: { owner: { kind: 'server' }, executionId: `idle-cleanup:${deleteRequestId}` },
+      stepId: `effect:${deleteRequestId}`,
+    });
+    const receipt = readCoreIdleDeleteReceipt(db, original);
+    if (!receipt || !('state' in receipt.result) || receipt.result.state !== 'deleted')
+      return false;
+    if (receipt.result.proofKind !== 'exact') return false;
+    const { requestId, ...body } = receipt.result;
+    return (
+      requestId === deleteRequestId &&
+      receipt.observer.physicalEpoch === physicalEpoch &&
+      receipt.result.originPhysicalEpoch === physicalEpoch &&
+      receipt.result.observingPhysicalEpoch === physicalEpoch &&
+      receipt.result.sandboxId === nanoHostSandboxId(receipt.result.incarnationId) &&
+      original.control.outputRefs.at(-1) === commandInputHash(body)
+    );
   } catch {
-    intent = null;
+    return false;
   }
-  if (!intent) return false;
-  return (
-    stored.originalKey === `stop-complete:${deleteRequestId}` &&
-    stored.requestId === deleteRequestId &&
-    stored.committedState === 'Stopped' &&
-    stored.edgeId === 'S12' &&
-    intent.proofKind === 'stopped_ack' &&
-    intent.originPhysicalEpoch === physicalEpoch &&
-    /^sha256:[0-9a-f]{64}$/.test(stored.receiptDigest)
-  );
 }
 
 /** Reads the exact unused preparation and keeps unresolved prior claims inspectable. */
