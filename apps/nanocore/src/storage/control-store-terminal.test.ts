@@ -962,6 +962,43 @@ describe('complete native terminal owner', () => {
     }
   );
 
+  it.each([false, true])(
+    'commits a cancelled linked Task Turn without settling its Goal (Goal Stopping: %s)',
+    async (stopping) => {
+      const f = await emptyEvidenceTerminal('cancelled');
+      if (stopping) {
+        f.db.sqlite
+          .prepare(`UPDATE goals SET payload_json = json_set(payload_json, '$.stopping',
+        json_object('reason', 'Stop requested', 'actorId', json_extract(payload_json, '$.responsibleUserId'),
+                    'at', ?, 'target_terminal', 'Cancelled'))`)
+          .run(ts);
+      }
+      await f.client.products(f.database, {
+        products: [
+          {
+            kind: 'turn',
+            expectedRevision: 0,
+            record: { ...f.turn, status: 'pending', completedAt: null, durationMs: null },
+          },
+        ],
+        entries: [],
+      });
+      await expect(
+        f.client.terminal(f.database, {
+          ...f.input,
+          turn: { ...f.input.turn, expectedRevision: 1 },
+        })
+      ).resolves.toMatchObject({ turnId: f.turnId, replayed: false });
+      const fact = f.db.sqlite
+        .prepare('SELECT payload_json FROM task_turn_terminal_facts WHERE turn_id=?')
+        .pluck()
+        .get(f.turnId) as string;
+      expect(JSON.parse(fact)).toMatchObject({ id: f.turnId, status: 'cancelled' });
+      const goal = f.db.sqlite.prepare('SELECT payload_json FROM goals').pluck().get() as string;
+      expect(JSON.parse(goal)).toMatchObject({ disposition: null });
+    }
+  );
+
   it('publishes interruption with empty evidence and the complete original journal while retaining physical exclusion', async () => {
     const f = await emptyEvidenceTerminal('interrupted');
     const publication = await f.publication();

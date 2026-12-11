@@ -169,4 +169,5 @@ export const workspaceThreadAgentScopes = sqliteTable('control_threads', {
   id: text('id').primaryKey().notNull(),
   workspaceId: text('workspace_id').notNull(),
   scopesJson: text('agent_scopes_json').notNull(),
+  taskInstancesJson: text('task_instances_json').notNull(),
 });

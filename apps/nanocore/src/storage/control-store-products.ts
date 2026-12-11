@@ -94,6 +94,7 @@ import {
   taskAgentAdmission,
   type WorkspaceAgentAdmission,
 } from './workspace-agent-native.js';
+import { admitWorkspaceTask } from './workspace-task-native.js';
 import {
   assertImmutableItemAttribution,
   assertTurnEventPayloadLineage,
@@ -791,12 +792,10 @@ function applyProducts(
             if (admission) {
               if (status !== 'pending' && status !== 'running')
                 throw new ControlProductPreconditionError();
-              replacement.agentScope = claimWorkspaceAgentTurn(
-                sqlite,
-                owner.workspaceId,
-                admission,
-                id
-              );
+              const agent = claimWorkspaceAgentTurn(sqlite, owner.workspaceId, admission, id);
+              replacement.agentScope = agent;
+              if (admission.scopeKind === 'task')
+                admitWorkspaceTask(sqlite, owner.workspaceId, admission, agent.scopeKey);
             }
           }
         } else if (input.requestedTurnState !== undefined || status !== previous.record.status) {

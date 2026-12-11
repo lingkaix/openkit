@@ -3874,7 +3874,12 @@ const transactionHandlers: {
   goal(owner, _sqlite, request) {
     if (owner.scopeDb?.scope !== 'workspace' || !request.preparedGoal)
       throw new ControlProductPreconditionError();
-    const result = applyControlGoalCommand(owner.scopeDb, request.input, request.preparedGoal);
+    const result = applyControlGoalCommand(
+      owner.scopeDb,
+      request.input,
+      request.preparedGoal,
+      workLifecycleOwner
+    );
     return {
       version: CONTROL_WORKER_VERSION,
       id: request.id,

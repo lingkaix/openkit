@@ -390,9 +390,11 @@
         "apps/nanocore/src/thread-timeline.ts",
         "apps/nanocore/src/turn-operation-implementations.ts",
         "apps/nanocore/src/storage/work-lifecycle-native.ts",
+        "apps/nanocore/src/storage/work-turn-transition-native.ts",
         "apps/nanocore/src/storage/workspace-agent-native.ts",
         "apps/nanocore/src/storage/workspace-agent-transitions.ts",
-        "apps/nanocore/src/storage/workspace-agent-bootstrap.ts"
+        "apps/nanocore/src/storage/workspace-agent-bootstrap.ts",
+        "apps/nanocore/src/storage/workspace-task-native.ts"
       ],
       "ports": [
         {
@@ -602,7 +604,8 @@
         "apps/nanocore/src/storage/worker-storage-binding-codecs.ts",
         "apps/nanocore/src/storage/worker-storage-binding-native.ts",
         "apps/nanocore/src/storage/workspace-queue-inputs.ts",
-        "apps/nanocore/src/storage/sandbox-participant-native.ts"
+        "apps/nanocore/src/storage/sandbox-participant-native.ts",
+        "apps/nanocore/src/storage/task-execution-census.ts"
       ],
       "ports": [
         {
@@ -611,6 +614,11 @@
           "exports": [
             "ExecutionBackendPort"
           ]
+        },
+        {
+          "id": "P25",
+          "path": "apps/nanocore/src/storage/task-execution-census.ts",
+          "exports": ["readTaskWorkspaceExecutions"]
         }
       ]
     },
@@ -1170,6 +1178,12 @@
     {
       "from": "History",
       "to": "Files"
+    },
+    {
+      "from": "History",
+      "to": "Execution",
+      "importers": ["apps/nanocore/src/storage/workspace-task-native.ts"],
+      "targets": ["apps/nanocore/src/storage/task-execution-census.ts"]
     },
     {
       "from": "History",

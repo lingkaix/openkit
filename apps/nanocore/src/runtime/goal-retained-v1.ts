@@ -82,6 +82,11 @@ export const StoredGoalV1Schema = z
         reason: text,
         actorId: UserIdSchema,
         at: z.string(),
+        target_terminal: z.enum(['Completed', 'Failed', 'Cancelled']).optional(),
+        completion: z
+          .object({ candidate: StoredGoalCompletionCandidateV1Schema, pendingRequestId: id })
+          .strict()
+          .optional(),
       })
       .passthrough()
       .nullable()
@@ -132,6 +137,10 @@ export const StoredGoalCardV1Schema = z
     revision,
     cancelled: z.boolean(),
     cancellationReason: text.nullable(),
+    stopping: z
+      .object({ reason: text, at: z.string(), actorId: UserIdSchema })
+      .nullable()
+      .optional(),
     createdAt: z.string(),
     updatedAt: z.string(),
   })
@@ -197,12 +206,12 @@ const StoredTaskGitFailureV1Schema = z
     }
   });
 
-/** Minimal committed Task result; original Turn publication and lineage remain native checks. */
+/** A sealed Turn fact for a linked Task, not the Task owner's terminal decision. */
 export const StoredTaskTerminalFactV1Schema = z.object({
   id: TurnIdSchema,
   workspaceId: WorkspaceIdSchema,
   threadId: ThreadIdSchema,
-  status: z.enum(['completed', 'failed', 'interrupted']),
+  status: z.enum(['completed', 'failed', 'cancelled', 'interrupted']),
   error: z
     .object({
       explanation: StoredTaskGitFailureV1Schema.optional(),

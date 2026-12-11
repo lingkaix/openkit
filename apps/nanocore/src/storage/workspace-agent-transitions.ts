@@ -1,6 +1,6 @@
 import { verifyLifecycleGate } from '@openkit/protocol';
 import type Database from 'better-sqlite3';
-import { and, inArray, or, sql } from 'drizzle-orm';
+import { and, eq, inArray, or, sql } from 'drizzle-orm';
 import { drizzle } from 'drizzle-orm/better-sqlite3';
 import type { ControlAgentStart } from './control-store-product-records.js';
 import { ControlProductPreconditionError, readProduct } from './control-store-product-records.js';
@@ -8,7 +8,8 @@ import {
   readDurableOriginalCommitByKey,
   recordDurableOriginalCommitInTransaction,
 } from './lifecycle-commit-p03.js';
-import { controlTurns } from './schema/work-product.js';
+import { controlProductEntries, controlTurns } from './schema/work-product.js';
+import type { WorkLifecycleOwner, WorkTurnLifecycleEdgeId } from './work-lifecycle-native.js';
 import {
   agentScopeKey,
   chatAgentScopeThread,
@@ -90,5 +91,113 @@ export function startRetainedChatAgent(
     committedState: 'Active',
     intent,
     committedAt: input.timestamp,
+  });
+}
+
+export type ScopedAgentTurnOwner = Pick<
+  WorkLifecycleOwner,
+  'readTurnFrozenState' | 'transitionTurn'
+>;
+
+/** A1/A2 and the Turn edge run under the same Workspace transaction. */
+export function stopWorkspaceAgent(
+  sqlite: Database.Database,
+  workOwner: ScopedAgentTurnOwner | undefined,
+  input: {
+    workspaceId: string;
+    scopeKey: string;
+    threadId: string;
+    originalKey: string;
+    reason: string;
+    timestamp: string;
+  }
+): void {
+  const { workspaceId, threadId, scopeKey, timestamp } = input;
+  const scopes = readAgentScopes(sqlite, threadId, workspaceId);
+  const agent = scopes[scopeKey];
+  if (!agent || agent.state !== 'Active') return;
+  const activeTurnId = agent.active_turn_id;
+  const edgeId = activeTurnId ? 'A2' : 'A1';
+  const nextState = activeTurnId ? 'Stopping' : 'Stopped';
+  const originalKey = `agent-stop:${scopeKey}:${input.originalKey}`;
+  verifyLifecycleGate({
+    ownerModule: 'History',
+    object: 'Agent',
+    edgeId,
+    originalKey,
+    currentState: 'Active',
+    nextState,
+    liveAuthority: true,
+    versionEvidence: { kind: 'revision', expected: agent.revision, actual: agent.revision },
+  });
+  writeAgentScopes(sqlite, threadId, workspaceId, {
+    ...scopes,
+    [scopeKey]: { ...agent, state: nextState, revision: agent.revision + 1 },
+  });
+  recordDurableOriginalCommitInTransaction(sqlite, {
+    originalKey,
+    ownerModule: 'History',
+    objectName: 'Agent',
+    edgeId,
+    committedState: nextState,
+    intent: { scopeKey, activeTurnId, reason: input.reason },
+    committedAt: timestamp,
+  });
+  if (!activeTurnId || !workOwner) return;
+
+  const db = drizzle(sqlite);
+  const turn = db.select().from(controlTurns).where(eq(controlTurns.id, activeTurnId)).get();
+  if (!turn) throw new ControlProductPreconditionError();
+  const record = JSON.parse(turn.recordJson) as Record<string, unknown>;
+  const binding = record.agentScope as { scopeKey?: string; scopeThreadId?: string } | undefined;
+  if (binding?.scopeKey !== scopeKey || binding.scopeThreadId !== threadId)
+    throw new ControlProductPreconditionError();
+  const from = workOwner.readTurnFrozenState(turn.status, record);
+  let turnEdge: WorkTurnLifecycleEdgeId;
+  if (from === 'Queued') turnEdge = 'T3';
+  else if (from === 'Waiting') turnEdge = 'T7';
+  else if (from === 'Running') {
+    const items = db
+      .select()
+      .from(controlProductEntries)
+      .where(
+        and(
+          eq(controlProductEntries.turnId, turn.id),
+          eq(controlProductEntries.kind, 'item'),
+          eq(controlProductEntries.isCurrent, 1)
+        )
+      )
+      .all();
+    const effects: { itemId: string; effect: object }[] = [];
+    for (const item of items) {
+      if (!item.readMetadataJson) return; // A legacy gap cannot certify zero effects.
+      const { status, effect } = JSON.parse(item.readMetadataJson);
+      if (status !== 'in_progress' && status !== 'open' && status !== 'streaming') continue;
+      const { type } = JSON.parse(item.identityJson);
+      if (type !== 'tool-call' && type !== 'command-execution') continue;
+      if (effect?.kind === 'none') continue;
+      if (effect?.kind !== 'P3' && effect?.kind !== 'P4') return;
+      effects.push({ itemId: item.id, effect });
+    }
+    if (effects.length > 1) return;
+    const effect = effects[0];
+    // An incomplete Task effect ledger cannot establish zero external effects.
+    if (!effect && agent.scope_kind === 'task' && record.effectLedgerComplete !== true) return;
+    turnEdge = effect ? 'T12' : 'T11';
+    if (effect) {
+      record.cancel_reason = input.reason;
+      record.abort_deadline_at = new Date(Date.parse(timestamp) + 10_000).toISOString();
+      record.effectItemRef = effect;
+    }
+  } else return;
+  workOwner.transitionTurn(sqlite, {
+    threadId: turn.threadId,
+    turnId: turn.id,
+    edgeId: turnEdge,
+    expectedTurnRevision: turn.revision,
+    liveAuthority: true,
+    timestamp,
+    recordOverride: record,
+    terminalReason: input.reason,
   });
 }

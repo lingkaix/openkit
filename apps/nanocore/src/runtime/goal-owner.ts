@@ -72,6 +72,17 @@ import type { CoreDb, WorkspaceDb } from '../storage/db.js';
 import { workspaceDbPath } from '../storage/fs-layout.js';
 import { prepareRetainedProductJson } from '../storage/immutable-content.js';
 import { readPendingItemAssociations } from '../storage/thread-dashboard-records.js';
+import { agentScopeKey } from '../storage/workspace-agent-native.js';
+import {
+  type ScopedAgentTurnOwner,
+  stopWorkspaceAgent,
+} from '../storage/workspace-agent-transitions.js';
+import {
+  beginWorkspaceTaskStop,
+  captureTaskWorkspaceObligations,
+  readWorkspaceTasks,
+  isTaskTerminal,
+} from '../storage/workspace-task-native.js';
 import { nativeProductScope } from '../storage/workspace-file-records.js';
 import {
   type ControlGoalCommandInput,
@@ -81,7 +92,7 @@ import {
   ControlGoalInputSchema,
 } from './goal-codecs.js';
 import { GoalCommandError } from './goal-error.js';
-import { now } from './goal-native.js';
+import { advanceGoalForThread, now } from './goal-native.js';
 import {
   StoredGoalCardTaskV1Schema,
   StoredGoalCardV1Schema,
@@ -503,6 +514,7 @@ function readGoalDecisionDescriptors(
 
 /** Native-only preparation. SQL rechecks the Item descriptors and the approval decision set. */
 export interface PreparedControlGoalCommand {
+  readonly workOwner?: ScopedAgentTurnOwner;
   readonly pendingAdmission?: PreparedControlPendingCommand;
   readonly entries: readonly PreparedControlEntry[];
   readonly items: readonly {
@@ -608,9 +620,23 @@ export async function prepareControlGoalCommand(
       newDirectories
     );
   }
+  const stopRelated =
+    input.command.operation === 'goal.cancel' ||
+    input.command.operation === 'goal.card.cancel' ||
+    (input.command.operation === 'goal.completion.accept' && Boolean(args.pendingRequestId));
   return {
     entries,
     items,
+    ...(stopRelated
+      ? {
+          workOwner: await import('../storage/work-turn-transition-native.js').then(
+            ({ readTurnFrozenState, transitionTurnLifecycleInTransaction }) => ({
+              readTurnFrozenState,
+              transitionTurn: transitionTurnLifecycleInTransaction,
+            })
+          ),
+        }
+      : {}),
     ...(decisions ? { decisions } : {}),
     ...(pendingAdmission ? { pendingAdmission } : {}),
   };
@@ -856,15 +882,113 @@ function captureGoalDomain(
   };
 }
 
-/** Re-evaluates exact authority synchronously before CAS, with no Task effect. */
+/** Sends Stop to each original child Task, not to arbitrary work sharing a Thread. */
+function stopGoalTasks(
+  db: WorkspaceDb,
+  goal: GoalRecord,
+  workOwner: ScopedAgentTurnOwner | undefined,
+  input: { cardId?: string; reason: string; originalKey: string; timestamp: string; actor: Actor }
+): void {
+  for (const link of readNativeGoalView(db, goal.goalId).tasks) {
+    if (input.cardId && input.cardId !== link.cardId) continue;
+    for (const task of readWorkspaceTasks(db.sqlite, goal.workspaceId, link.threadId)) {
+      if (
+        task.parent.kind !== 'goal' ||
+        task.parent.goalId !== goal.goalId ||
+        task.parent.cardId !== link.cardId ||
+        isTaskTerminal(task) ||
+        task.state === 'Stopping'
+      )
+        continue;
+      beginWorkspaceTaskStop(db.sqlite, task, {
+        ...input,
+        target: 'Cancelled',
+        workspaceObligations: captureTaskWorkspaceObligations(db.sqlite, task),
+      });
+      for (const request of listThreadPendingRequests(db.sqlite, goal.workspaceId, task.threadId)) {
+        if (request.kind === 'approval' && request.state === 'pending')
+          denyPendingRequest(
+            db.sqlite,
+            request.requestId,
+            { kind: 'user', id: input.actor.userId },
+            input.timestamp,
+            input.actor
+          );
+      }
+      stopWorkspaceAgent(db.sqlite, workOwner, {
+        ...input,
+        workspaceId: goal.workspaceId,
+        threadId: task.threadId,
+        scopeKey: task.agentScopeKey,
+      });
+    }
+    advanceGoalForThread(db.sqlite, link.threadId, 'stop-barrier');
+  }
+}
+
+/** Stores the real target and stops the original coordinator and linked Tasks. */
+function stopGoal(
+  db: WorkspaceDb,
+  goal: GoalRecord,
+  workOwner: ScopedAgentTurnOwner | undefined,
+  stop: NonNullable<ReturnType<typeof StoredGoalV1Schema.parse>['stopping']>,
+  actor: Actor,
+  originalKey: string,
+  blocked = false
+): void {
+  const from = blocked || !goal.activePlanVersionId ? 'Blocked' : 'Active';
+  verifyLifecycleGate({
+    ownerModule: 'History',
+    object: 'Goal',
+    edgeId: from === 'Active' ? 'G3_' : 'G4_',
+    originalKey,
+    currentState: from,
+    nextState: 'Stopping',
+    liveAuthority: true,
+    versionEvidence: {
+      kind: 'revision',
+      expected: goal.changeRevision,
+      actual: goal.changeRevision,
+    },
+  });
+  saveGoal(db, { ...goal, stopping: stop });
+  invalidateGoalPendingRequests(
+    db.sqlite,
+    goal.goalId,
+    stop.reason,
+    { kind: 'user', id: actor.userId },
+    stop.at
+  );
+  stopWorkspaceAgent(db.sqlite, workOwner, {
+    workspaceId: goal.workspaceId,
+    threadId: goal.threadId,
+    scopeKey: agentScopeKey(db.sqlite, goal.workspaceId, 'goal', goal.goalId),
+    originalKey,
+    reason: stop.reason,
+    timestamp: stop.at,
+  });
+  stopGoalTasks(db, goal, workOwner, {
+    reason: stop.reason,
+    originalKey,
+    timestamp: stop.at,
+    actor,
+  });
+  // A legacy work Turn can schedule a later recheck. Its status never decides the barrier.
+  if (!nativeTurns(db, goal.threadId).some((turn) => !isSealedTurnTerminal(turn.status)))
+    advanceGoalForThread(db.sqlite, goal.threadId, 'stop-barrier');
+}
+
+/** Re-evaluates exact authority synchronously before CAS. */
 function consumeGrant(
   db: WorkspaceDb,
   goal: GoalRecord,
   request: PendingRequestRecord,
   input: ControlGoalCommandInput,
-  prepared: PreparedControlGoalCommand
+  prepared: PreparedControlGoalCommand,
+  workOwner?: ScopedAgentTurnOwner
 ): GoalRecord {
-  let reason: string | null = goal.disposition ? 'The Goal was cancelled or accepted.' : null;
+  let reason: string | null =
+    goal.disposition || goal.stopping ? 'The Goal is stopping or terminal.' : null;
   if (
     prepared.decisions?.contradictory ||
     validateCanonicalLoad(
@@ -988,16 +1112,7 @@ function consumeGrant(
               ? null
               : goal.proposedPlanVersionId,
         }
-      : {
-          ...goal,
-          disposition: {
-            kind: 'accepted',
-            candidate: StoredGoalCompletionCandidateV1Schema.parse(exact?.candidate),
-            pendingRequestId: request.requestId,
-            actorId: request.decidingActor!.id,
-            at: now(),
-          },
-        };
+      : goal;
   finishPendingExecution(
     db.sqlite,
     request.requestId,
@@ -1006,6 +1121,27 @@ function consumeGrant(
     { goalId: goal.goalId },
     now()
   );
+  if (exact?.operation === 'goal.completion.accept') {
+    stopGoal(
+      db,
+      goal,
+      workOwner,
+      {
+        reason: 'Goal completion approved.',
+        actorId: request.decidingActor!.id,
+        at: now(),
+        target_terminal: 'Completed',
+        completion: {
+          candidate: StoredGoalCompletionCandidateV1Schema.parse(exact.candidate),
+          pendingRequestId: request.requestId,
+        },
+      },
+      request.decidingActorContext!,
+      request.requestId,
+      true
+    );
+    return readRecord(db, 'goals', 'goal_id', goal.goalId, StoredGoalV1Schema)!;
+  }
   saveGoal(db, next);
   return next;
 }
@@ -1013,7 +1149,8 @@ function consumeGrant(
 function applyNativeGoalMutation(
   db: WorkspaceDb,
   nativeInput: ControlGoalCommandInput,
-  prepared: PreparedControlGoalCommand
+  prepared: PreparedControlGoalCommand,
+  workOwner?: ScopedAgentTurnOwner
 ): GoalView {
   const id = nativeInput.command.operation;
   const input = nativeInput.command.arguments as GoalArguments;
@@ -1172,7 +1309,7 @@ function applyNativeGoalMutation(
       request.disposition === 'approved-executed'
     )
       return readNativeGoalView(db, goalId);
-    goal = consumeGrant(db, goal, request, nativeInput, prepared);
+    goal = consumeGrant(db, goal, request, nativeInput, prepared, workOwner);
   } else {
     goal = requireOpen(readRecord(db, 'goals', 'goal_id', goalId, StoredGoalV1Schema));
     if (id === 'goal.intent.revise' && 'intent' in input && 'expectedRevision' in input) {
@@ -1226,22 +1363,30 @@ function applyNativeGoalMutation(
       if (!card || card.goalId !== goalId)
         throw new GoalCommandError('not_found', 'Card not found.', 404);
       checkRevision(card.revision, input.expectedRevision);
-      if (card.cancelled) throw new GoalCommandError('card_cancelled', 'Card has been cancelled.');
+      if (card.cancelled || card.stopping)
+        throw new GoalCommandError('card_cancelled', 'Card is stopping or cancelled.');
+      const at = now();
+      const linked =
+        id === 'goal.card.cancel' &&
+        readNativeGoalView(db, goalId).tasks.some((task) => task.cardId === card.cardId);
       const next =
         id === 'goal.card.cancel'
           ? {
               ...card,
-              cancelled: true,
-              cancellationReason: input.reason,
+              cancelled: !linked,
+              cancellationReason: linked ? null : input.reason,
+              ...(linked
+                ? { stopping: { reason: input.reason, at, actorId: context.actor.userId } }
+                : {}),
               revision: card.revision + 1,
-              updatedAt: now(),
+              updatedAt: at,
             }
           : {
               ...card,
               description: input.description,
               priority: input.priority,
               revision: card.revision + 1,
-              updatedAt: now(),
+              updatedAt: at,
             };
       db.sqlite
         .prepare('UPDATE goal_cards SET payload_json=?,schema_version=? WHERE card_id=?')
@@ -1250,6 +1395,14 @@ function applyNativeGoalMutation(
           writeRetainedV1({}).schemaVersion,
           card.cardId
         );
+      if (id === 'goal.card.cancel' && linked)
+        stopGoalTasks(db, goal, workOwner, {
+          cardId: card.cardId,
+          reason: input.reason,
+          timestamp: at,
+          originalKey: nativeInput.receipt!.key,
+          actor: context.actor,
+        });
     } else if (id === 'goal.plan.propose' && 'commitment' in input) {
       checkRevision(goal.changeRevision, input.expectedRevision);
       const commitment = StoredGoalCommitmentV1Schema.parse(input.commitment);
@@ -1342,47 +1495,18 @@ function applyNativeGoalMutation(
       );
     } else if (id === 'goal.cancel' && 'reason' in input) {
       checkRevision(goal.changeRevision, input.expectedRevision);
-      const cancelAt = now();
-      const linkedThreads = [
-        goal.threadId,
-        ...readNativeGoalView(db, goalId)
-          .tasks.filter((task) => !task.missing)
-          .map((task) => task.threadId),
-      ];
-      const hasActiveWork = linkedThreads.some((tid) =>
-        nativeTurns(db, tid).some((turn) => !isSealedTurnTerminal(turn.status))
-      );
-      if (hasActiveWork) {
-        // Frozen G3_/G4_: Stopping stores the target. The Turn terminal transaction chooses G5_/G6_/G7_.
-        const stopping = {
+      stopGoal(
+        db,
+        goal,
+        workOwner,
+        {
           reason: input.reason,
           actorId: context.actor.userId,
-          at: cancelAt,
-          target_terminal: 'Cancelled' as const,
-          cleanup_unresolved: false,
-        };
-        saveGoal(db, {
-          ...goal,
-          stopping: stopping as NonNullable<GoalRecord['stopping']>,
-        });
-      } else {
-        saveGoal(db, {
-          ...goal,
-          stopping: null,
-          disposition: {
-            kind: 'cancelled',
-            reason: input.reason,
-            actorId: context.actor.userId,
-            at: cancelAt,
-          },
-        });
-      }
-      invalidateGoalPendingRequests(
-        db.sqlite,
-        goalId,
-        'The Goal was cancelled.',
-        { kind: 'user', id: context.actor.userId },
-        cancelAt
+          at: now(),
+          target_terminal: 'Cancelled',
+        },
+        context.actor,
+        nativeInput.receipt!.key
       );
     } else if (id === 'goal.completion.accept' && 'candidate' in input && input.candidate) {
       if (!coordinatorTurn(context, db, goal))
@@ -1488,7 +1612,8 @@ function resolveNativeGoalApproval(
 export function applyControlGoalCommand(
   db: WorkspaceDb,
   value: ControlGoalInput,
-  prepared: PreparedControlGoalCommand = { entries: [], items: [] }
+  prepared: PreparedControlGoalCommand = { entries: [], items: [] },
+  workOwner?: ScopedAgentTurnOwner
 ): ControlGoalCommandResult {
   assertControlProductWriter(db.sqlite);
   const input = ControlGoalInputSchema.parse(value);
@@ -1651,7 +1776,7 @@ export function applyControlGoalCommand(
     ? new Map(readNativeGoalView(db, goalId).cards.map((card) => [card.cardId, card]))
     : new Map<string, GoalCard>();
   try {
-    view = applyNativeGoalMutation(db, input, prepared);
+    view = applyNativeGoalMutation(db, input, prepared, workOwner ?? prepared.workOwner);
   } catch (error) {
     if (!(error instanceof GoalCommandError) || error.code !== 'grant_conflict') throw error;
     return {

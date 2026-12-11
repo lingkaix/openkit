@@ -421,7 +421,7 @@ export function applyControlAdmission(
         'admission_conflict',
         'The immutable Plan bytes or digest are inconsistent.'
       );
-    if (goal.disposition || goal.stopping || card.cancelled)
+    if (goal.disposition || goal.stopping || card.cancelled || card.stopping)
       throw new GoalCommandError('goal_cancelled', 'Goal or card has ended.');
     if (
       goal.workspaceId !== db.workspaceId ||

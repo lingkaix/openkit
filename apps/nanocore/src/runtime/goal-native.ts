@@ -1,176 +1,145 @@
 import { readRetainedV1, verifyLifecycleGate, writeRetainedV1 } from '@openkit/protocol';
-import { StoredGoalPlanVersionV1Schema, StoredGoalV1Schema } from './goal-retained-v1.js';
+import type Database from 'better-sqlite3';
+import { eq, or } from 'drizzle-orm';
+import { drizzle } from 'drizzle-orm/better-sqlite3';
+import { goalCards, goalCardTasks, goals } from '../storage/schema/goals.js';
+import { agentScopeKey, readAgentScopes } from '../storage/workspace-agent-native.js';
+import {
+  isTaskTerminal,
+  readWorkspaceTasks,
+  type WorkspaceTask,
+} from '../storage/workspace-task-native.js';
+import { StoredGoalCardV1Schema, StoredGoalV1Schema } from './goal-retained-v1.js';
 
 /** Shared Goal clock. Each call reads the live process Date as an ISO timestamp. */
 export const now = () => new Date().toISOString();
-type GoalStopTarget = 'Completed' | 'Failed' | 'Cancelled';
-type GoalStopEdge = 'G5_' | 'G6_' | 'G7_';
+type StoredGoal = ReturnType<typeof StoredGoalV1Schema.parse>;
 
-/**
- * Advances Goals addressed by this Thread or linked to its ordinary Task, inside the source commit.
- * `stop-barrier` commits G5_, G6_, or G7_ from the stored Stopping facts, and does not bump other Goals.
- */
+function taskFacts(
+  sqlite: Database.Database,
+  goal: StoredGoal,
+  links: readonly (typeof goalCardTasks.$inferSelect)[]
+): WorkspaceTask[] | null {
+  const tasks: WorkspaceTask[] = [];
+  for (const link of links) {
+    readRetainedV1(link, () => undefined);
+    const linked = readWorkspaceTasks(sqlite, goal.workspaceId, link.threadId).filter(
+      (task) =>
+        task.parent.kind === 'goal' &&
+        task.parent.goalId === goal.goalId &&
+        task.parent.cardId === link.cardId
+    );
+    // The link is not proof of a Task's state. Missing rows or unterminated Tasks hold the barrier.
+    if (!linked.length || linked.some((task) => !isTaskTerminal(task) || !task.terminalReceiptKey))
+      return null;
+    tasks.push(...linked);
+  }
+  return tasks;
+}
+
+/** Advances only addressed Goals and card projections, consuming the actual Agent and Task owner facts. */
 export function advanceGoalForThread(
-  sqlite: import('better-sqlite3').Database,
+  sqlite: Database.Database,
   threadId: string,
   purpose: 'advance' | 'stop-barrier' = 'advance'
 ): void {
-  for (const row of sqlite
-    .prepare('SELECT schema_version AS schemaVersion FROM goal_card_tasks WHERE thread_id=?')
-    .all(threadId)) {
-    readRetainedV1(row, () => undefined);
-  }
-  for (const row of sqlite
-    .prepare(
-      `SELECT schema_version AS schemaVersion, goal_id, payload_json,
-              EXISTS(
-                SELECT 1 FROM control_turns t
-                WHERE t.status IN ('pending', 'running')
-                  AND (t.thread_id = goals.thread_id
-                    OR t.thread_id IN (SELECT thread_id FROM goal_card_tasks WHERE goal_id = goals.goal_id))
-              ) AS has_active_turn,
-              EXISTS(
-                SELECT 1 FROM control_agent_sessions s
-                WHERE s.thread_id = goals.thread_id
-                  AND s.status NOT IN ('closed', 'interrupted', 'failed')
-              ) AS agent_open,
-              EXISTS(
-                SELECT 1 FROM goal_card_tasks c
-                WHERE c.goal_id = goals.goal_id
-                  AND (
-                    NOT EXISTS (SELECT 1 FROM control_turns t WHERE t.thread_id = c.thread_id)
-                    OR EXISTS (
-                      SELECT 1 FROM control_turns t
-                      WHERE t.thread_id = c.thread_id
-                        AND t.status NOT IN ('completed', 'failed', 'interrupted', 'cancelled')
-                    )
-                  )
-              ) AS child_open,
-              EXISTS(
-                SELECT 1 FROM goal_card_tasks c
-                WHERE c.goal_id = goals.goal_id
-                  AND json_extract(c.payload_json, '$.cleanup_unresolved') = 1
-              ) AS child_cleanup,
-              (
-                SELECT json_object('schemaVersion', schema_version, 'payloadJson', payload_json)
-                FROM goal_plan_versions
-                WHERE plan_version_id = json_extract(goals.payload_json, '$.activePlanVersionId')
-              ) AS plan_row
-       FROM goals
-       WHERE thread_id=? OR goal_id IN (SELECT goal_id FROM goal_card_tasks WHERE thread_id=?)`
-    )
-    .all(threadId, threadId) as {
-    schemaVersion: unknown;
-    goal_id: string;
-    payload_json: string;
-    has_active_turn: number;
-    agent_open: number;
-    child_open: number;
-    child_cleanup: number;
-    plan_row: string | null;
-  }[]) {
-    const goal = readRetainedV1(row, () => StoredGoalV1Schema.parse(JSON.parse(row.payload_json)));
-    const barrier = goalStopBarrier(goal, row);
-    const settling = barrier !== null;
-    if (purpose === 'stop-barrier' && !settling) continue;
-    let nextGoal = { ...goal, changeRevision: goal.changeRevision + 1, updatedAt: now() };
-    if (barrier && goal.stopping) {
-      verifyLifecycleGate({
-        ownerModule: 'History',
-        object: 'Goal',
-        edgeId: barrier.edgeId,
-        originalKey: row.goal_id,
-        currentState: 'Stopping',
-        nextState: barrier.nextState,
-        versionEvidence: {
-          kind: 'revision',
-          expected: goal.changeRevision,
-          actual: goal.changeRevision,
-        },
-        liveAuthority: true,
-      });
-      nextGoal = { ...nextGoal, stopping: null, disposition: barrier.disposition };
+  const db = drizzle(sqlite);
+  const link = db.select().from(goalCardTasks).where(eq(goalCardTasks.threadId, threadId)).get();
+  if (link) readRetainedV1(link, () => undefined);
+  const addressed = db
+    .select()
+    .from(goals)
+    .where(or(eq(goals.threadId, threadId), link ? eq(goals.goalId, link.goalId) : undefined))
+    .all();
+  for (const row of addressed) {
+    const goal = readRetainedV1(row, () => StoredGoalV1Schema.parse(JSON.parse(row.payloadJson)));
+    const links = db
+      .select()
+      .from(goalCardTasks)
+      .where(eq(goalCardTasks.goalId, goal.goalId))
+      .all();
+    let cardChanged = false;
+    if (link?.goalId === goal.goalId) {
+      const cardRow = db.select().from(goalCards).where(eq(goalCards.cardId, link.cardId)).get();
+      const card =
+        cardRow &&
+        readRetainedV1(cardRow, () =>
+          StoredGoalCardV1Schema.parse(JSON.parse(cardRow.payloadJson))
+        );
+      if (
+        card?.stopping &&
+        taskFacts(
+          sqlite,
+          goal,
+          links.filter((entry) => entry.cardId === link.cardId)
+        )
+      ) {
+        db.update(goalCards)
+          .set({
+            payloadJson: JSON.stringify({
+              ...card,
+              cancelled: true,
+              cancellationReason: card.stopping.reason,
+              stopping: null,
+              revision: card.revision + 1,
+              updatedAt: now(),
+            }),
+          })
+          .where(eq(goalCards.cardId, card.cardId))
+          .run();
+        cardChanged = true;
+      }
     }
-    sqlite
-      .prepare('UPDATE goals SET payload_json=?,schema_version=? WHERE goal_id=?')
-      .run(JSON.stringify(nextGoal), writeRetainedV1({}).schemaVersion, row.goal_id);
+    const barrier = goalStopBarrier(sqlite, goal, links);
+    if (purpose === 'stop-barrier' && !barrier && !cardChanged) continue;
+    const next = {
+      ...goal,
+      changeRevision: goal.changeRevision + 1,
+      updatedAt: now(),
+      ...(barrier ? { stopping: null, disposition: barrier } : {}),
+    };
+    db.update(goals)
+      .set({ payloadJson: JSON.stringify(next), schemaVersion: writeRetainedV1({}).schemaVersion })
+      .where(eq(goals.goalId, goal.goalId))
+      .run();
   }
 }
 
-type StoredGoal = ReturnType<typeof StoredGoalV1Schema.parse>;
-
-/** Frozen G5_/G6_/G7_ from the Goal row written at Stopping. Returns null while the barrier is open. */
 function goalStopBarrier(
+  sqlite: Database.Database,
   goal: StoredGoal,
-  row: {
-    has_active_turn: number;
-    agent_open: number;
-    child_open: number;
-    child_cleanup: number;
-    plan_row: string | null;
-  }
-): {
-  edgeId: GoalStopEdge;
-  nextState: GoalStopTarget;
-  disposition: NonNullable<StoredGoal['disposition']>;
-} | null {
-  if (!goal.stopping || goal.disposition || row.has_active_turn !== 0) return null;
-  if (row.agent_open !== 0 || row.child_open !== 0) return null;
-  const cleanup =
-    row.child_cleanup !== 0 ||
-    (goal.stopping as { cleanup_unresolved?: unknown }).cleanup_unresolved === true;
-  const target = stopTarget(goal.stopping);
-  const edgeId: GoalStopEdge =
-    target === 'Failed' || cleanup ? 'G6_' : target === 'Completed' ? 'G5_' : 'G7_';
-  const nextState: GoalStopTarget =
-    edgeId === 'G6_' ? 'Failed' : edgeId === 'G5_' ? 'Completed' : 'Cancelled';
-  const disposition =
-    edgeId === 'G5_'
-      ? completedDisposition(goal, row.plan_row, goal.stopping.reason, goal.stopping.actorId)
-      : edgeId === 'G6_'
-        ? {
-            kind: 'failed' as const,
-            reason: goal.stopping.reason,
-            actorId: goal.stopping.actorId,
-            at: now(),
-          }
-        : {
-            kind: 'cancelled' as const,
-            reason: goal.stopping.reason,
-            actorId: goal.stopping.actorId,
-            at: now(),
-          };
-  return disposition ? { edgeId, nextState, disposition } : null;
-}
-
-function stopTarget(stopping: object): GoalStopTarget {
-  const value = (stopping as { target_terminal?: unknown }).target_terminal;
-  return value === 'Completed' || value === 'Failed' || value === 'Cancelled' ? value : 'Cancelled';
-}
-
-function completedDisposition(
-  goal: StoredGoal,
-  planRow: string | null,
-  reason: string,
-  actorId: string
-): NonNullable<StoredGoal['disposition']> | null {
-  if (!goal.activePlanVersionId || !planRow) return null;
-  const packed = JSON.parse(planRow) as { schemaVersion: unknown; payloadJson: string };
-  const plan = readRetainedV1(packed, () =>
-    StoredGoalPlanVersionV1Schema.parse(JSON.parse(packed.payloadJson))
-  );
-  return {
-    kind: 'accepted',
-    candidate: {
-      intentRevision: goal.intentRevision,
-      intent: goal.intent,
-      planVersionId: plan.planVersionId,
-      evidence: [],
-      unresolvedWork: [],
-      summary: reason,
+  links: readonly (typeof goalCardTasks.$inferSelect)[]
+) {
+  const stop = goal.stopping;
+  if (!stop?.target_terminal || goal.disposition) return null;
+  const scopeKey = agentScopeKey(sqlite, goal.workspaceId, 'goal', goal.goalId);
+  const agent = readAgentScopes(sqlite, goal.threadId, goal.workspaceId)[scopeKey];
+  if (agent?.state !== 'Stopped' || agent.active_turn_id !== null) return null;
+  const tasks = taskFacts(sqlite, goal, links);
+  if (!tasks) return null;
+  const unresolvedIds = [
+    ...new Set(tasks.flatMap((task) => (task.cleanup_unresolved ? task.unresolvedIds : []))),
+  ].sort();
+  const hasUnresolved = tasks.some((task) => task.cleanup_unresolved);
+  const next = hasUnresolved ? 'Failed' : stop.target_terminal;
+  if (next === 'Completed' && !stop.completion) return null;
+  const edgeId = next === 'Completed' ? 'G5_' : next === 'Failed' ? 'G6_' : 'G7_';
+  verifyLifecycleGate({
+    ownerModule: 'History',
+    object: 'Goal',
+    edgeId,
+    originalKey: goal.goalId,
+    currentState: 'Stopping',
+    nextState: next,
+    liveAuthority: true,
+    versionEvidence: {
+      kind: 'revision',
+      expected: goal.changeRevision,
+      actual: goal.changeRevision,
     },
-    pendingRequestId: plan.pendingRequestId,
-    actorId,
-    at: now(),
-  };
+  });
+  const base = { reason: stop.reason, actorId: stop.actorId, at: now() };
+  if (next === 'Failed') return { ...base, kind: 'failed' as const, unresolvedIds };
+  if (next === 'Cancelled') return { ...base, kind: 'cancelled' as const };
+  return { kind: 'accepted' as const, actorId: stop.actorId, at: base.at, ...stop.completion! };
 }
