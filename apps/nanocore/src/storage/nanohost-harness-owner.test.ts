@@ -596,7 +596,7 @@ it.each(['succeeded', 'unknown'] as const)(
   }
 );
 
-it('releases the original slot only when the caller holds both receipts', () => {
+it('8-05b: unretained Host and Workspace references do not release the original slot', () => {
   withHarnessOwner((owner) => {
     const incarnationId = testEntityId('sbxi', 'held-release');
     const workspaceId = testEntityId('ws', 'held-release');
@@ -664,23 +664,30 @@ it('releases the original slot only when the caller holds both receipts', () => 
       originPhysicalEpoch: physicalEpoch,
       observingPhysicalEpoch: physicalEpoch,
     };
+    // Both envelopes have plausible shapes, but no deciding owner committed either result.
+    const fabricated = {
+      hostDeleteReceipt,
+      workspaceCleanupReceipt,
+      workspaceCleanupReceipts: [
+        {
+          attemptId: testEntityId('attempt', 'unretained-held-release'),
+          receipt: workspaceCleanupReceipt,
+        },
+      ],
+    };
     expect(removeNanoHostSandboxRuntimeByBinding(owner, bindingRef)).toBe('incomplete');
     expect(lifecycle()).toBe('open');
     expect(binding()).toEqual({ agentSessionId: session.agentSessionId });
     expect(
       removeNanoHostSandboxRuntimeForHarness(owner, runtime.harnessInstanceId, {
+        ...fabricated,
         hostDeleteReceipt: { ...hostDeleteReceipt, incarnationId: testEntityId('sbxi', 'other') },
-        workspaceCleanupReceipt,
       })
     ).toBe('incomplete');
     expect(lifecycle()).toBe('open');
     expect(binding()).toEqual({ agentSessionId: session.agentSessionId });
-    expect(
-      removeNanoHostSandboxRuntimeByBinding(owner, bindingRef, {
-        hostDeleteReceipt,
-        workspaceCleanupReceipt,
-      })
-    ).toBe('released');
-    expect(lifecycle()).toBe('stopped');
+    expect(removeNanoHostSandboxRuntimeByBinding(owner, bindingRef, fabricated)).toBe('incomplete');
+    expect(lifecycle()).toBe('open');
+    expect(binding()).toEqual({ agentSessionId: session.agentSessionId });
   });
 });
