@@ -431,6 +431,7 @@
         "apps/nanocore/src/runtime/nanohost-effect-identity.ts",
         "apps/nanocore/src/runtime/nanohost-harness-records.ts",
         "apps/nanocore/src/runtime/nanohost-harness.ts",
+        "apps/nanocore/src/runtime/nanohost-prior-epoch.ts",
         "apps/nanocore/src/runtime/native-resume-selection.ts",
         "apps/nanocore/src/runtime/orchestrator.ts",
         "apps/nanocore/src/runtime/prepare-next-turn.ts",

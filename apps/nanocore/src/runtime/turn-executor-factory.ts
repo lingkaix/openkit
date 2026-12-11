@@ -196,7 +196,6 @@ import {
   nanoHostIncarnationIdFromBackendSessionId,
   nanoHostSandboxId,
   nanoHostSandboxIdFromBackendSessionId,
-  workerEnvironmentEffectRequestId,
 } from './nanohost-effect-identity.js';
 import {
   type AdmittedNanoHostHarnessTurnLifecycle,
@@ -238,6 +237,11 @@ import {
   settleNanoHostHarnessOperation,
   type WriteNanoHostIdleSandboxLifecycle,
 } from './nanohost-harness.js';
+import {
+  type PriorEpochQualification,
+  readPriorEpochQualification,
+  requireReleasedPriorEpochWriter,
+} from './nanohost-prior-epoch.js';
 import {
   getNanoHostRuntimeTarget,
   NanoHostCleanupFencePendingError,
@@ -294,10 +298,7 @@ import {
   requireWorkerCredentialCheckValues,
   type WorkerCredentialCheckValues,
 } from './worker-credential-guard.js';
-import {
-  parseNanoHostImageInspection,
-  requireStorageInspection,
-} from './worker-environment-runtime-effects.js';
+import { parseNanoHostImageInspection } from './worker-environment-runtime-effects.js';
 import type {
   NanoHostContextPackageImport,
   WorkerGovernanceAgentSessionContinuityDisposition,
@@ -1132,11 +1133,6 @@ interface NanoHostIdleSandboxEviction {
 }
 
 /** Applied origin-Epoch closure that covers the resident's Create and precedes the observer. */
-interface PriorEpochQualification {
-  readonly fenceRef: string;
-  readonly coveredGeneration: number;
-  readonly observingGeneration: number;
-}
 
 /** Original incoming admission coordinates for the first wider retirement intent. */
 type IncomingRetirementClaim = NonNullable<
@@ -3308,7 +3304,17 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
     if (carriage.target.physicalEpoch !== anchor.originPhysicalEpoch) {
       // A qualified successor proves the older-origin incarnation absent; no Delete is sent.
       const creator = this.readNanoHost((native) => readNanoHostCreatorForSession(native, anchor));
-      const qualification = creator && this.readPriorEpochQualification(creator, carriage.target);
+      const qualification =
+        creator &&
+        readPriorEpochQualification(
+          {
+            coreDb: this.coreDb,
+            readFence: readAppliedNanoHostPhysicalEpochFence,
+            readNanoHost: this.readNanoHost.bind(this),
+          },
+          creator,
+          carriage.target
+        );
       if (!qualification) throw new NanoHostCleanupFencePendingError();
       const attempt = requireSchedulerExecutionAttempt(this.coreDb, anchor.attemptId);
       if (attempt.fenceRef !== null && attempt.fenceRef !== qualification.fenceRef)
@@ -4924,7 +4930,15 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       return 'capacity-saturated';
     }
     const qualification = priorEpoch
-      ? this.readPriorEpochQualification(retirementOwner, target)
+      ? readPriorEpochQualification(
+          {
+            coreDb: this.coreDb,
+            readFence: readAppliedNanoHostPhysicalEpochFence,
+            readNanoHost: this.readNanoHost.bind(this),
+          },
+          retirementOwner,
+          target
+        )
       : undefined;
     if (qualification === null) return 'capacity-saturated';
     return {
@@ -4952,93 +4966,6 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       sandboxRuntimeId: sandbox.sandboxRuntimeId,
       ...(qualification ? { qualification } : {}),
     };
-  }
-
-  /**
-   * Reads the qualified replacement for one older-origin resident on its own target.
-   * The origin Epoch's closure must cover the resident's Create and precede the observer.
-   */
-  private readPriorEpochQualification(
-    creator: WorkerBackendSessionRecord,
-    observer: NanoHostIdleSandboxAuthority['target']
-  ): PriorEpochQualification | null {
-    if (
-      creator.originPhysicalEpoch === observer.physicalEpoch ||
-      creator.runtimeTargetId !== observer.targetId ||
-      creator.deploymentId !== observer.deploymentId
-    )
-      return null;
-    const fence = readAppliedNanoHostPhysicalEpochFence(
-      this.coreDb,
-      {
-        deploymentId: observer.deploymentId,
-        runtimeTargetId: observer.targetId,
-        physicalEpoch: creator.originPhysicalEpoch,
-        minimumGeneration: 1,
-      },
-      null
-    );
-    if (!fence || fence.coveredGeneration >= observer.connectionGeneration) return null;
-    const attempt = requireSchedulerExecutionAttempt(this.coreDb, creator.attemptId);
-    const { create } =
-      this.readNanoHost((owner) =>
-        readCreateReceiptSubject(this.coreDb, attempt, (read) => read(owner.sqlite), observer, true)
-      ) ?? {};
-    if (!create || create.connectionGeneration > fence.coveredGeneration) return null;
-    return {
-      fenceRef: fence.receipt.receiptDigest,
-      coveredGeneration: fence.coveredGeneration,
-      observingGeneration: observer.connectionGeneration,
-    };
-  }
-
-  /**
-   * Re-reads the original writer on the current Host before its attachment is released.
-   * Only an available Volume with no attachment and the same layout proves the writer gone.
-   */
-  private async requireReleasedPriorEpochWriter(
-    binding: WorkerStorageBinding,
-    eviction: NanoHostIdleSandboxEviction,
-    admissionAttemptId: string,
-    assertCurrent: () => void
-  ): Promise<void> {
-    if (!this.sessionDispatch) this.unavailableNanoHostRuntime();
-    const unproved = () =>
-      new WorkerGovernanceCapacityUnavailableError(
-        'Retained Worker storage has no released writer on the current NanoHost.'
-      );
-    // One read per incoming admission; a later admission reads again.
-    const requestId = workerEnvironmentEffectRequestId(
-      `prior-epoch-writer\0${eviction.sandboxRuntimeId}\0${admissionAttemptId}`,
-      'storage.inspect'
-    );
-    let observed: ReturnType<typeof requireStorageInspection>;
-    try {
-      observed = requireStorageInspection(
-        await this.sessionDispatch.effect({
-          kind: 'storage.inspect',
-          requestId,
-          input: {
-            storageRef: binding.storageRef,
-            attachmentGeneration: binding.attachmentGeneration,
-          },
-          signal: AbortSignal.timeout(15_000),
-        })
-      );
-    } catch {
-      throw unproved();
-    }
-    assertCurrent();
-    if (
-      observed.storageRef !== binding.storageRef ||
-      observed.state !== 'available' ||
-      observed.attachment !== null ||
-      observed.scopeDigest !== binding.scopeDigest ||
-      observed.layoutDigest !== binding.layoutDigest ||
-      // The Host keeps every stored target, including targets that a later layout made inactive.
-      !isDeepStrictEqual(volumeTargets(observed.targets), volumeTargets(binding.targets))
-    )
-      throw unproved();
   }
 
   /** Reads the exact incoming Core claim before retiring its resident. */
@@ -5284,10 +5211,10 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       // The eviction carries the qualified replacement; it is the physical proof.
       assertOriginal();
       if (storageAtObservation)
-        await this.requireReleasedPriorEpochWriter(
+        await requireReleasedPriorEpochWriter(
+          this.sessionDispatch ?? this.unavailableNanoHostRuntime(),
           storageAtObservation,
-          eviction,
-          admissionAttemptId,
+          { sandboxRuntimeId: eviction.sandboxRuntimeId, admissionAttemptId },
           assertOriginal
         );
       cleanupProved = true;
@@ -11780,11 +11707,4 @@ function inputCorrelation(input: ExecutionBackendCorrelation): ExecutionBackendC
     bindingRef: input.bindingRef,
     operationId: input.operationId,
   };
-}
-
-/** Order-free target and volume identities of one storage association, active or not. */
-function volumeTargets(
-  targets: readonly { readonly target: string; readonly volumeRef: string }[]
-): string[] {
-  return targets.map(({ target, volumeRef }) => `${target}\0${volumeRef}`).sort();
 }
