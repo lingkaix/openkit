@@ -1171,7 +1171,8 @@ export async function prepareControlReviewCommand(
   db: WorkspaceDb,
   value: ControlReviewCommandInput,
   mount: ControlProductContentMount | undefined,
-  newDirectories?: ControlContentPreparation
+  newDirectories?: ControlContentPreparation,
+  stagedRequestId?: string
 ): Promise<PreparedControlReviewCommand> {
   const input = ControlReviewCommandInputSchema.parse(value);
   if (input.mode === 'decide' && input.input.artifactOriginal) {
@@ -1182,7 +1183,8 @@ export async function prepareControlReviewCommand(
       artifact = readArtifactVersionRecord(
         workspaceRoot,
         input.input.artifactId,
-        input.input.artifactVersion
+        input.input.artifactVersion,
+        stagedRequestId
       ).artifact;
     } catch {
       throw reviewError('recovery_required', 'The reviewed Artifact original is unavailable.');
@@ -1223,6 +1225,7 @@ export async function prepareControlReviewCommand(
                 byteLength,
                 contentDigest: proof.contentDigest,
                 maximumBytes: materialApply ? MAX_ARTIFACT_MATERIAL_TEXT_BYTES : 2048,
+                ...(stagedRequestId ? { stagedRequestId } : {}),
               })
             : null;
       } catch {

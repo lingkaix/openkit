@@ -8621,13 +8621,47 @@ export class FsStore {
         throw error;
       }
     };
-    if (submission && reference)
+    if (submission && reference) {
+      const workspaceRoot = this.workspaceRootPath(artifact.workspaceId);
+      const stageId = submission.receipt.key;
+      withCanonicalFileWriteAdmission(submission.fileAdmission, () => {
+        publishArtifactVersionRecord({
+          workspaceRoot,
+          requestId: stageId,
+          requestStage: 'retain',
+          record: versionRecord,
+          reference: { id: reference.id, turnId: reference.turnId },
+          ...(filePayload?.path ? { payloadPath: filePayload.path } : {}),
+        });
+      });
+      const discardStage = () =>
+        publishArtifactVersionRecord({
+          workspaceRoot,
+          requestId: stageId,
+          requestStage: 'discard',
+        });
       return this.publishArtifactSubmission(artifact, versionRecord, reference, submission).then(
         (published) => {
-          withCanonicalFileWriteAdmission(submission.fileAdmission, publishFiles);
+          withCanonicalFileWriteAdmission(submission.fileAdmission, () => {
+            publishFiles();
+            discardStage();
+          });
           return published;
+        },
+        (error) => {
+          const unknown =
+            error instanceof ControlStoreWorkerError && error.commit === 'unknown';
+          if (!unknown) {
+            try {
+              withCanonicalFileWriteAdmission(submission.fileAdmission, discardStage);
+            } catch {
+              // The original refusal remains the result.
+            }
+          }
+          throw error;
         }
       );
+    }
     if (reference && this.dataRoot) {
       listDirectoryNames(join(this.workspaceRootPath(artifact.workspaceId), 'artifacts'));
       versionAdvanceItemMarks.set(reference.id, {

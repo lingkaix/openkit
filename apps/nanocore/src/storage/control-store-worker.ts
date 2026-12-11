@@ -6930,11 +6930,27 @@ function receive(value: unknown, privateResultPort = false): void {
               if (value.input.mode === 'decide' && value.input.input.artifactOriginal)
                 await prepareAfterPredecessors(owner, queued, earlier);
               if (owner.scopeDb?.scope !== 'workspace') throw new ControlProductPreconditionError();
+              let stagedRequestId: string | undefined;
+              if (value.input.mode === 'decide' && value.input.input.artifactOriginal) {
+                const artifactId = value.input.input.artifactId;
+                const artifactVersion = value.input.input.artifactVersion;
+                for (const prior of earlier) {
+                  if (prior.operation !== 'review' || prior.input.mode !== 'submit') continue;
+                  if (
+                    prior.input.artifact.id === artifactId &&
+                    prior.input.artifact.version === artifactVersion
+                  ) {
+                    stagedRequestId = prior.input.receipt.key;
+                    break;
+                  }
+                }
+              }
               preparedReview = await prepareControlReviewCommand(
                 owner.scopeDb,
                 value.input,
                 owner.contentMount,
-                newDirectories
+                newDirectories,
+                stagedRequestId
               );
             }
             if (value.operation === 'goal') {

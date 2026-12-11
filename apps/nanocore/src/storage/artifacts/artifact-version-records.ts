@@ -42,8 +42,28 @@ export function artifactVersionRecordPath(
   );
 }
 
-/** Reads only the selected retained record; no current-head or synthetic-history fallback exists. */
+/** Published bytes first, then the command-key stage while publication follows commit. */
 export function readArtifactVersionRecord(
+  workspaceRoot: string,
+  artifactId: string,
+  version: number,
+  stagedRequestId?: string
+): ArtifactVersionRecord {
+  if (!stagedRequestId)
+    return readPublishedArtifactVersionRecord(workspaceRoot, artifactId, version);
+  try {
+    return readPublishedArtifactVersionRecord(workspaceRoot, artifactId, version);
+  } catch {
+    try {
+      return readStagedArtifactVersionRecord(workspaceRoot, stagedRequestId);
+    } catch {
+      return readPublishedArtifactVersionRecord(workspaceRoot, artifactId, version);
+    }
+  }
+}
+
+/** Reads only the selected retained record; no current-head or synthetic-history fallback exists. */
+function readPublishedArtifactVersionRecord(
   workspaceRoot: string,
   artifactId: string,
   version: number
@@ -173,6 +193,30 @@ function artifactRequestStageRoot(workspaceRoot: string, requestId: string): str
     !requestId.includes('&');
   const segment = safe ? requestId : createHash('sha256').update(requestId).digest('hex');
   return join(workspaceRoot, 'runtime', 'artifact-requests', segment);
+}
+
+/** Reads one retained command-key stage before its version directory is published. */
+function readStagedArtifactVersionRecord(
+  workspaceRoot: string,
+  requestId: string
+): ArtifactVersionRecord {
+  const requestRoot = artifactRequestStageRoot(workspaceRoot, requestId);
+  const payloadPath = join(requestRoot, 'payload');
+  const raw = JSON.parse(readCanonicalTextFile(join(requestRoot, 'version-record.json'))) as {
+    artifact?: { content?: { format?: unknown } };
+  };
+  const payload =
+    raw?.artifact?.content?.format === 'file' ? null : readCanonicalFile(payloadPath);
+  const record = parseArtifactVersionDescriptor(raw, payload);
+  if (record.artifact.content.format === 'file') {
+    const measured = measureCanonicalFile(payloadPath);
+    if (
+      measured.contentDigest !== record.artifact.contentDigest ||
+      measured.byteLength !== record.artifact.content.byteLength
+    )
+      throw new Error('The retained Artifact original failed integrity verification.');
+  }
+  return record;
 }
 
 /** Publishes one immutable later version, with its original and metadata in one staged directory. */

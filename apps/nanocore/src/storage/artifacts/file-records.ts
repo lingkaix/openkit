@@ -1,5 +1,6 @@
+import { createHash } from 'node:crypto';
 import { closeSync, constants, createReadStream, fstatSync, openSync, readSync } from 'node:fs';
-import { dirname } from 'node:path';
+import { dirname, join } from 'node:path';
 import type { Readable } from 'node:stream';
 import { assertCanonicalDirectory, measureCanonicalFileDescriptor } from '@openkit/storage';
 import { resolveDataRootPath } from '../fs-layout.js';
@@ -65,6 +66,22 @@ export function readArtifactFilePayload(input: {
 /** Existing inline Material publication has a bounded text processor, independent of arbitrary-file admission. */
 export const MAX_ARTIFACT_MATERIAL_TEXT_BYTES = 16_777_216;
 
+/** Command-key stage payload. A safe id stays literal; every other key is its sha256. */
+function stagedArtifactPayloadPath(workspaceRoot: string, requestId: string): string {
+  const safe =
+    requestId.length > 0 &&
+    requestId.length <= 200 &&
+    requestId !== '.' &&
+    requestId !== '..' &&
+    !requestId.includes('/') &&
+    !requestId.includes('\\') &&
+    !requestId.includes('\0') &&
+    !requestId.includes('|') &&
+    !requestId.includes('&');
+  const segment = safe ? requestId : createHash('sha256').update(requestId).digest('hex');
+  return join(workspaceRoot, 'runtime', 'artifact-requests', segment, 'payload');
+}
+
 /** Reads a complete small UTF-8 original for text-only consumers. Larger or non-UTF-8 files have no inline representation; missing/corrupt originals still fail. BOM bytes are preserved in the exact text round trip. */
 export function readArtifactFileText(input: {
   readonly workspaceRoot: string;
@@ -73,6 +90,8 @@ export function readArtifactFileText(input: {
   readonly byteLength: number;
   readonly contentDigest: string;
   readonly maximumBytes: number;
+  /** Original command key whose private stage still holds the bytes before publication. */
+  readonly stagedRequestId?: string;
 }): string | null {
   if (
     !Number.isSafeInteger(input.maximumBytes) ||
@@ -80,12 +99,24 @@ export function readArtifactFileText(input: {
     input.maximumBytes > MAX_ARTIFACT_MATERIAL_TEXT_BYTES
   )
     throw new Error('Artifact text processor limit is invalid.');
-  const bytes = readArtifactFileBytes(input);
-  if (bytes === null) return null;
+  const decode = (stagedRequestId?: string) => {
+    const bytes = readArtifactFileBytes({ ...input, stagedRequestId });
+    if (bytes === null) return null;
+    try {
+      return new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes);
+    } catch {
+      return null;
+    }
+  };
+  if (!input.stagedRequestId) return decode();
   try {
-    return new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes);
+    return decode();
   } catch {
-    return null;
+    try {
+      return decode(input.stagedRequestId);
+    } catch {
+      return decode();
+    }
   }
 }
 
@@ -102,11 +133,12 @@ export function readArtifactFileBytes(input: {
   readonly byteLength: number;
   readonly contentDigest: string;
   readonly maximumBytes: number;
+  readonly stagedRequestId?: string;
 }): Buffer | null {
   if (!Number.isSafeInteger(input.maximumBytes) || input.maximumBytes < 0)
     throw new Error('Artifact byte reader limit is invalid.');
   if (input.byteLength > input.maximumBytes) return null;
-  const descriptor = openArtifactFilePayload(input);
+  const descriptor = openArtifactFilePayload(input, input.stagedRequestId);
   try {
     const before = fstatSync(descriptor, { bigint: true });
     const bytes = Buffer.alloc(input.byteLength);
@@ -137,14 +169,19 @@ export function readArtifactFileBytes(input: {
 }
 
 /** Verifies the owner path and original digest, retaining one descriptor on success. */
-function openArtifactFilePayload(input: {
-  readonly workspaceRoot: string;
-  readonly artifactId: string;
-  readonly version: number;
-  readonly byteLength: number;
-  readonly contentDigest: string;
-}): number {
-  const path = artifactFilePayloadPath(input.workspaceRoot, input.artifactId, input.version);
+function openArtifactFilePayload(
+  input: {
+    readonly workspaceRoot: string;
+    readonly artifactId: string;
+    readonly version: number;
+    readonly byteLength: number;
+    readonly contentDigest: string;
+  },
+  stagedRequestId?: string
+): number {
+  const path = stagedRequestId
+    ? stagedArtifactPayloadPath(input.workspaceRoot, stagedRequestId)
+    : artifactFilePayloadPath(input.workspaceRoot, input.artifactId, input.version);
   let parent = dirname(path);
   for (let level = 0; level < 5; level += 1) {
     assertCanonicalDirectory(parent);
