@@ -123,6 +123,7 @@ import {
   expireNanoHostSealedInspectionSlot,
   readIdleSandboxHarnesses,
   readNanoHostReadyBindingCleanup,
+  removeNanoHostSandboxRuntimeByBinding,
   sealRc2SandboxHarnessIngress,
   transitionNanoHostParticipantClaims,
 } from '../runtime/nanohost-harness-records.js';
@@ -7260,7 +7261,7 @@ function disposeIdleRetirementMembers(
     throw new ControlProductPreconditionError();
   const qualified = input.priorEpoch;
   if (qualified) {
-    // The qualified replacement is the physical proof; the writer is released separately.
+    // The qualified replacement is the physical proof; Core read the released writer first.
     const fence = readAppliedNanoHostPhysicalEpochFence(
       core,
       {
@@ -7297,30 +7298,40 @@ function disposeIdleRetirementMembers(
         .get(incarnationId)
     )
       throw new ControlProductPreconditionError();
-    return;
-  }
-  if (
-    roster.rows.some(
-      (member) => requireSchedulerExecutionAttempt(core, member.attempt_id).phase !== 'closed'
+  } else {
+    if (
+      roster.rows.some(
+        (member) => requireSchedulerExecutionAttempt(core, member.attempt_id).phase !== 'closed'
+      )
     )
-  )
-    throw new ControlProductPreconditionError();
-  transitionNanoHostParticipantClaims(
-    owner,
-    incarnationId,
-    roster.rows
-      .filter((member) => member.state === 'claimed')
-      .map((member) => member.participant_id),
-    'seal'
-  );
-  transitionNanoHostParticipantClaims(
-    owner,
-    incarnationId,
-    roster.rows
-      .filter((member) => member.state !== 'disposed')
-      .map((member) => member.participant_id),
-    'dispose'
-  );
+      throw new ControlProductPreconditionError();
+    transitionNanoHostParticipantClaims(
+      owner,
+      incarnationId,
+      roster.rows
+        .filter((member) => member.state === 'claimed')
+        .map((member) => member.participant_id),
+      'seal'
+    );
+    transitionNanoHostParticipantClaims(
+      owner,
+      incarnationId,
+      roster.rows
+        .filter((member) => member.state !== 'disposed')
+        .map((member) => member.participant_id),
+      'dispose'
+    );
+  }
+  if (!qualified) return;
+  // S13: member disposal, the Volume transition and the slot release commit together.
+  releaseWorkerStorageAttachment(owner, {
+    attachmentGeneration: storage.attachmentGeneration,
+    cleanupProved: true,
+    expectedRevision: storage.revision,
+    sandboxBindingRef: anchor.sandboxBindingRef,
+    storageRef: storage.storageRef,
+  });
+  removeNanoHostSandboxRuntimeByBinding(owner, anchor.sandboxBindingRef);
 }
 
 /** Decides the original S5 join with the Native writer and its pinned read-only Core peer. */

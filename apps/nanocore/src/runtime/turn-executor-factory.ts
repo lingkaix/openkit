@@ -5035,12 +5035,8 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       observed.attachment !== null ||
       observed.scopeDigest !== binding.scopeDigest ||
       observed.layoutDigest !== binding.layoutDigest ||
-      !isDeepStrictEqual(
-        observed.targets.map(({ target, volumeRef }) => ({ target, volumeRef })),
-        binding.targets
-          .filter((entry) => entry.active)
-          .map(({ target, volumeRef }) => ({ target, volumeRef }))
-      )
+      // The Host keeps every stored target, including targets that a later layout made inactive.
+      !isDeepStrictEqual(volumeTargets(observed.targets), volumeTargets(binding.targets))
     )
       throw unproved();
   }
@@ -5491,11 +5487,23 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       if (eviction.qualification) {
         const writer = this.harnessTurnLifecycle();
         if (!writer || !originalStorageBinding) throw new NanoHostCleanupFencePendingError();
+        // One Native transaction disposes the members, releases the writer and removes the slot.
         await writer.disposeIdleMembers({
           attemptId: eviction.retirementOwner.attemptId,
           expectedRevision: originalStorageBinding.revision,
           priorEpoch: eviction.qualification,
         });
+        this.forgetSharedSandbox(eviction.sandboxCompatibilityKey);
+        const released = this.readNanoHost((owner) =>
+          getWorkerStorageBinding(owner, { storageRef: originalStorageBinding.storageRef })
+        );
+        return authorizedReplacementBinding &&
+          released &&
+          released.storageRef === authorizedReplacementBinding.storageRef &&
+          released.attachmentGeneration === authorizedReplacementBinding.attachmentGeneration &&
+          released.revision === authorizedReplacementBinding.revision + 1
+          ? released
+          : null;
       }
       const releasedBinding = this.readNanoHost((owner) =>
         getWorkerStorageBindingForSandbox(owner, {
@@ -11772,4 +11780,11 @@ function inputCorrelation(input: ExecutionBackendCorrelation): ExecutionBackendC
     bindingRef: input.bindingRef,
     operationId: input.operationId,
   };
+}
+
+/** Order-free target and volume identities of one storage association, active or not. */
+function volumeTargets(
+  targets: readonly { readonly target: string; readonly volumeRef: string }[]
+): string[] {
+  return targets.map(({ target, volumeRef }) => `${target}\0${volumeRef}`).sort();
 }
