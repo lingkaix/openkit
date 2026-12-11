@@ -250,6 +250,8 @@ export function checkLifecycleTable(contract) {
 }
 
 const fields = ['edgeId', 'object', 'currentState', 'nextState'];
+/** work-lifecycle-native.ts:20 is the local Turn table Push 10 replaces. */
+const CONST_EDGE_ALLOWLIST = new Set(['apps/nanocore/src/storage/work-lifecycle-native.ts:20']);
 function unwrap(node) {
   while (
     node &&
@@ -263,7 +265,12 @@ function unwrap(node) {
   return node;
 }
 
-function literalGateTuple(argument) {
+function literalText(node) {
+  const current = unwrap(node);
+  return current && ts.isStringLiteralLike(current) ? current.text : undefined;
+}
+
+function literalGateTuple(argument, resolveConstText) {
   argument = unwrap(argument);
   if (!argument || !ts.isObjectLiteralExpression(argument)) return undefined;
   const values = new Map();
@@ -278,8 +285,8 @@ function literalGateTuple(argument) {
     // A spread or unknown computed key may override any preceding field.
     if (!known) values.clear();
     else {
-      const value = ts.isPropertyAssignment(property) && unwrap(property.initializer);
-      values.set(key.text, value && ts.isStringLiteralLike(value) ? value.text : undefined);
+      const initializer = ts.isPropertyAssignment(property) ? property.initializer : undefined;
+      values.set(key.text, literalText(initializer) ?? resolveConstText(initializer));
     }
   }
   const tuple = fields.map((field) => values.get(field));
@@ -309,6 +316,90 @@ export function measureLifecycleSource(root) {
   const mismatches = [];
   let literals = 0;
   let nonliteral = 0;
+  const objectProperty = (literal, name) => {
+    for (const property of literal.properties) {
+      if (!ts.isPropertyAssignment(property)) continue;
+      const key = property.name;
+      const text =
+        key && (ts.isIdentifier(key) || ts.isStringLiteralLike(key)) ? key.text : undefined;
+      if (text === name) return property.initializer;
+    }
+    return undefined;
+  };
+  const isConstAssertion = (node) => {
+    while (node && ts.isParenthesizedExpression(node)) node = node.expression;
+    if (!node || !ts.isAsExpression(node)) return false;
+    const type = node.type;
+    return (
+      type.kind === ts.SyntaxKind.ConstKeyword ||
+      (ts.isTypeReferenceNode(type) &&
+        ts.isIdentifier(type.typeName) &&
+        type.typeName.text === 'const')
+    );
+  };
+  const resolveAsserted = (node, asserted = false, seen = new Set()) => {
+    if (!node || seen.has(node)) return undefined;
+    seen.add(node);
+    while (
+      node &&
+      (ts.isParenthesizedExpression(node) ||
+        ts.isNonNullExpression(node) ||
+        ts.isSatisfiesExpression(node) ||
+        ts.isTypeAssertionExpression(node))
+    )
+      node = node.expression;
+    if (!node) return undefined;
+    if (ts.isAsExpression(node))
+      return resolveAsserted(node.expression, asserted || isConstAssertion(node), seen);
+    if (!asserted && ts.isIdentifier(node)) {
+      const declaration = symbol(node)?.declarations?.[0];
+      return declaration &&
+        ts.isVariableDeclaration(declaration) &&
+        isConstAssertion(declaration.initializer)
+        ? resolveAsserted(declaration.initializer, false, seen)
+        : undefined;
+    }
+    if (ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node)) {
+      const base = resolveAsserted(node.expression, asserted, seen);
+      if (!base || !ts.isObjectLiteralExpression(base)) return undefined;
+      const name = ts.isPropertyAccessExpression(node)
+        ? node.name.text
+        : literalText(node.argumentExpression);
+      const property = name && objectProperty(base, name);
+      return property ? resolveAsserted(property, true, seen) : undefined;
+    }
+    if (!asserted) return undefined;
+    return ts.isStringLiteralLike(node) ||
+      ts.isObjectLiteralExpression(node) ||
+      ts.isArrayLiteralExpression(node)
+      ? node
+      : undefined;
+  };
+  const resolveConstText = (node) => {
+    const resolved = node && resolveAsserted(node);
+    return resolved && ts.isStringLiteralLike(resolved) ? resolved.text : undefined;
+  };
+  const constObjects = (rootNode) => {
+    const found = new Set();
+    const visit = (child) => {
+      const resolved = resolveAsserted(child);
+      if (resolved && ts.isObjectLiteralExpression(resolved)) found.add(resolved);
+      ts.forEachChild(child, visit);
+    };
+    if (rootNode) visit(rootNode);
+    return found;
+  };
+  const edgeEntry = (initializer) => {
+    const record = unwrap(initializer);
+    if (record && ts.isObjectLiteralExpression(record)) {
+      const from = literalText(objectProperty(record, 'from'));
+      const to = literalText(objectProperty(record, 'to'));
+      if (from !== undefined && to !== undefined)
+        return { pair: true, object: literalText(objectProperty(record, 'object')), from, to };
+    }
+    const state = resolveConstText(initializer);
+    return state === undefined ? undefined : { pair: false, state };
+  };
   for (const file of files) {
     const source = program.getSourceFile(file);
     const path = relative(root, file).replaceAll('\\', '/');
@@ -356,15 +447,49 @@ export function measureLifecycleSource(root) {
               key: `${path}:${enclosing.name}`,
               location: `${path}:${line(node)}`,
             });
-          const tuple = literalGateTuple(node.arguments[0]);
+          const argument = node.arguments[0];
+          const allowlisted = (site) =>
+            CONST_EDGE_ALLOWLIST.has(`${path}:${line(site)}`) ||
+            [...constObjects(argument)].some((object) =>
+              CONST_EDGE_ALLOWLIST.has(`${path}:${line(object)}`)
+            );
+          const tuple = literalGateTuple(argument, resolveConstText);
           if (!tuple) nonliteral++;
           else {
             literals++;
             const expected = edges.get(tuple[0]);
-            if (!expected || expected.some((value, index) => value !== tuple[index]))
+            if (
+              (!expected || expected.some((value, index) => value !== tuple[index])) &&
+              !allowlisted(node)
+            )
               mismatches.push(
                 `${path}:${line(node)} gate literals: ${tuple.join(' ')}; expected ${expected?.join(' ') ?? 'known edge'}`
               );
+          }
+          for (const object of constObjects(argument)) {
+            if (allowlisted(object)) continue;
+            for (const property of object.properties) {
+              if (!ts.isPropertyAssignment(property)) continue;
+              const key = property.name;
+              const id =
+                key && (ts.isIdentifier(key) || ts.isStringLiteralLike(key)) ? key.text : undefined;
+              const edge = id && edges.get(id);
+              const entry = edge && edgeEntry(property.initializer);
+              if (!entry) continue;
+              const wrong = entry.pair
+                ? (entry.object !== undefined && entry.object !== edge[1]) ||
+                  entry.from !== edge[2] ||
+                  entry.to !== edge[3]
+                : entry.state !== edge[2] && entry.state !== edge[3];
+              if (wrong)
+                mismatches.push(
+                  `${path}:${line(property)} as const edge ${id}: ${
+                    entry.pair
+                      ? `${entry.object ?? edge[1]} ${entry.from} ${entry.to}`
+                      : entry.state
+                  }; expected ${edge.join(' ')}`
+                );
+            }
           }
         }
       }

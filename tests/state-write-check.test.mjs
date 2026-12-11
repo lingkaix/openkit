@@ -47,6 +47,40 @@ test('gate literals and production callers are counted independently', (t) => {
   );
 });
 
+test('a file-local as const edge map is checked against the frozen edge', (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'state-write-const-edge-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const put = (path, text) => {
+    const file = join(root, path);
+    mkdirSync(dirname(file), { recursive: true });
+    writeFileSync(file, text);
+  };
+  put('packages/gate.ts', 'export function verifyLifecycleGate(_input: unknown) {}');
+  put(
+    'packages/helper.ts',
+    `import { verifyLifecycleGate as gate } from './gate.js';
+    export const used = () => gate({
+      edgeId: 'G_2',
+      object: 'Gate',
+      currentState: ({G_2:'Approved'} as const).G_2,
+      nextState: 'Denied',
+    });`
+  );
+  put('apps/caller.ts', `import { used as run } from '../packages/helper.js'; run();`);
+  const pad = `${'//\n'.repeat(19)}export const bad = ({G_2:'Approved'} as const);\n`;
+  put(
+    'apps/nanocore/src/storage/work-lifecycle-native.ts',
+    `${pad}export const run = () => verifyLifecycleGate({
+      edgeId: 'G_2', object: 'Gate', currentState: bad.G_2, nextState: 'Denied' });`
+  );
+  const result = measureLifecycleSource(root);
+  assert.ok(result.mismatches.some((item) => item.includes('G_2 Gate Approved Denied')));
+  assert.equal(
+    result.mismatches.some((item) => item.includes('work-lifecycle-native')),
+    false
+  );
+});
+
 test('only SQL mutations outside the mapped owner count', () => {
   const sites = [];
   const stateWrites = new Map([['workspace_registry', { owner: 'Workspace', sites }]]);

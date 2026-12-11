@@ -25,6 +25,10 @@
       "object": "Task",
       "writes": 1
     },
+    "goal_cards": {
+      "object": "Task",
+      "writes": 0
+    },
     "goals": {
       "object": "Goal",
       "writes": 0
