@@ -204,7 +204,6 @@ export function publishArtifactVersionRecord(input: {
   try {
     stageArtifactVersionRecord(stage, record, input.payloadPath, input.reference);
     ensureCanonicalDirectory(dirname(dirname(path)));
-    ensureCanonicalDirectory(join(dirname(dirname(path)), 'versions'));
     publishCanonicalPath(stage, dirname(path));
   } finally {
     removePrivateTreeSync(stage);

@@ -2322,7 +2322,6 @@
       "apps/nanocore/src/storage/artifacts/artifact-version-records.ts|publishArtifactVersionRecord": 1,
       "apps/nanocore/src/storage/artifacts/artifact-version-records.ts|readArtifactVersionHistory": 1,
       "apps/nanocore/src/storage/artifacts/artifact-version-records.ts|readArtifactVersionRecord": 1,
-      "apps/nanocore/src/storage/artifacts/artifact-version-records.ts|rollbackArtifactVersionRecord": 1,
       "apps/nanocore/src/storage/artifacts/file-admission.ts|FileStorageAdmission": 1,
       "apps/nanocore/src/storage/artifacts/file-payload.ts|ArtifactPayloadCleanupError": 1,
       "apps/nanocore/src/storage/artifacts/file-payload.ts|StagedArtifactPayload": 1,

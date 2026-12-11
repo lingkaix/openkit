@@ -226,7 +226,6 @@ import {
   publishArtifactVersionRecord,
   readArtifactVersionHistory,
   readArtifactVersionRecord,
-  rollbackArtifactVersionRecord,
 } from '../storage/artifacts/artifact-version-records.js';
 import type { FileStorageAdmission } from '../storage/artifacts/file-admission.js';
 import {
@@ -5160,6 +5159,19 @@ export class FsStore {
     entries: ControlProductEntry[] = [],
     pending: readonly ControlPendingCommandInput[] = []
   ): Promise<void> {
+    if (this.dataRoot && this.findNativeOwner('turn', turn.id)) return;
+    await this.commitNativeTerminalTurn(scope, turn, captureCoverage, products, entries, pending);
+  }
+
+  /** Commits one born-terminal Turn and its Items in the existing Workspace History transaction. */
+  private async commitNativeTerminalTurn(
+    scope: NativeProductScope,
+    turn: Turn,
+    captureCoverage: CaptureCoverageBinding,
+    products: ControlProductMutation[],
+    entries: ControlProductEntry[] = [],
+    pending: readonly ControlPendingCommandInput[] = []
+  ): Promise<void> {
     if (scope.owner.kind === 'server') throw serverWorkUnavailable();
     const event = SseEventEnvelopeSchema.parse({
       protocolVersion: PROTOCOL_VERSION,
@@ -8423,16 +8435,24 @@ export class FsStore {
         throw error;
       }
     };
-    if (submission) withCanonicalFileWriteAdmission(submission.fileAdmission, publishFiles);
-    else publishFiles();
     if (submission && reference)
-      return this.publishArtifactSubmission(artifact, versionRecord, reference, submission);
+      return this.publishArtifactSubmission(artifact, versionRecord, reference, submission).then(
+        (published) => {
+          withCanonicalFileWriteAdmission(submission.fileAdmission, publishFiles);
+          return published;
+        }
+      );
     if (reference) {
       const publication = admission
         ? this.publishSettledTurnItem(reference)
         : this.createItem(reference);
-      return publication.then(() => artifact);
+      return publication.then(() => {
+        publishFiles();
+        return artifact;
+      });
     }
+    if (submission) withCanonicalFileWriteAdmission(submission.fileAdmission, publishFiles);
+    else publishFiles();
     return artifact;
   }
 
@@ -9100,6 +9120,13 @@ export class FsStore {
         const workspaceRoot = this.workspaceRootPath(input.workspaceId);
         const scope = this.nativeScope(turn.owner);
         const entries = await this.prepareNativeItems(scope, [item]);
+        try {
+          await this.commitNativeTerminalTurn(scope, turn, this.liveCaptureCoverage, [], entries);
+        } catch (error) {
+          if (!(error instanceof ControlStoreWorkerError && error.commit === 'not-committed'))
+            this.unacknowledgedWorkspaces.add(input.workspaceId);
+          this.throwArtifactTerminalFailure(error, input.workspaceId, input.threadId);
+        }
         const publishVersion = () =>
           publishArtifactVersionRecord({
             workspaceRoot,
@@ -9108,27 +9135,14 @@ export class FsStore {
             ...(payload ? { payloadPath: payload.path } : {}),
           });
         // File capacity is synchronous; no admission context spans native preparation or SQL.
-        if (fileAdmission) withCanonicalFileWriteAdmission(fileAdmission, publishVersion);
-        else publishVersion();
         try {
-          await this.createNativeTerminalTurn(scope, turn, this.liveCaptureCoverage, [], entries);
+          if (fileAdmission) withCanonicalFileWriteAdmission(fileAdmission, publishVersion);
+          else publishVersion();
         } catch (error) {
-          if (error instanceof ControlStoreWorkerError && error.commit === 'not-committed') {
-            try {
-              const compensate = () =>
-                rollbackArtifactVersionRecord(workspaceRoot, current.id, artifact.version);
-              if (fileAdmission) withCanonicalFileWriteAdmission(fileAdmission, compensate);
-              else compensate();
-            } catch (cleanupError) {
-              this.unacknowledgedWorkspaces.add(input.workspaceId);
-              throw new ArtifactPayloadCleanupError([error, cleanupError]);
-            }
-          } else {
-            // An uncertain native result retains the original version for ordinary recovery.
-            this.unacknowledgedWorkspaces.add(input.workspaceId);
-          }
-          this.throwArtifactTerminalFailure(error, input.workspaceId, input.threadId);
+          this.unacknowledgedWorkspaces.add(input.workspaceId);
+          throw error;
         }
+        await this.createNativeTerminalTurn(scope, turn, this.liveCaptureCoverage, [], entries);
         // A native ACK cannot be undone by a later file-head failure.
         const committed = readArtifactVersionRecord(workspaceRoot, current.id, artifact.version);
         this.artifacts.set(current.id, committed.artifact);
