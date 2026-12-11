@@ -113,6 +113,13 @@ function incompleteCapture(
     current.db.close();
   }
 }
+/** Abandons one incomplete or active local capture without touching moved-out lineage. */
+export function abandonWorkspaceCapture(
+  input: WorkspaceRecoverySelectedInput
+): WorkspaceRecoveryCliReport {
+  return incompleteCapture(input, 'abandon');
+}
+
 /** Projects an exact Core-owned recovery without opening or changing candidate bytes. */
 export function inspectWorkspaceRecoveryAtCore(
   core: CoreDb,

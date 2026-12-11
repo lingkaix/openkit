@@ -25,8 +25,10 @@ import {
   type WorkerStorageContributor,
   type WorkerStorageSelectionInput,
   type WorkerStorageTarget,
+  wipeDeletedWorkspaceVolumes,
   workerStorageSchedulerRows,
 } from './worker-storage-binding-records.js';
+export { wipeDeletedWorkspaceVolumes };
 
 type WorkerStorageAttachmentCommand = Extract<
   Parameters<ReturnType<typeof getControlStoreWorkerClient>['workerStorageBinding']>[1],

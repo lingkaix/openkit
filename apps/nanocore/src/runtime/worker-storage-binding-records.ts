@@ -849,7 +849,7 @@ export function markWorkerStorageAttachmentUnknown(
   );
 }
 
-/** Reserves an idle unreferenced association for one explicit whole-ref purge. */
+/** Reserves an idle unreferenced Volume for Host erasure (V5) or direct hostless deletion (V6). */
 export function markWorkerStoragePurgePending(
   owner: WorkerStorageBindingDb,
   input: {
@@ -858,6 +858,7 @@ export function markWorkerStoragePurgePending(
     readonly deleteRequestId?: string;
     readonly expectedRevision: number;
     readonly hasSurvivingReferences: () => boolean;
+    readonly hostless?: boolean;
     readonly now?: string;
     readonly storageRef: string;
   }
@@ -880,25 +881,44 @@ export function markWorkerStoragePurgePending(
           'Worker storage still has an attachment or surviving reference.'
         );
       }
-      return { kind: 'proceed', evidence: { binding, authorized } };
+      const isHostless = Boolean(input.hostless && binding.targets.every((t) => !t.initialized));
+      return { kind: 'proceed', evidence: { binding, authorized, isHostless } };
     },
-    ({ binding, authorized }) => {
-      verifyLifecycleGate({
-        ownerModule: 'Execution',
-        object: 'Volume',
-        edgeId: 'V5',
-        originalKey: binding.storageRef,
-        currentState: 'Ready',
-        nextState: 'Deleting',
-        versionEvidence: {
-          kind: 'revision',
-          expected: input.expectedRevision,
-          actual: binding.revision,
-        },
-        liveAuthority: authorized,
-      });
+    ({ binding, authorized, isHostless }) => {
+      if (isHostless) {
+        // Frozen v3.1 (V6): unmaterialized/hostless Volume deletes directly Ready -> Deleted.
+        verifyLifecycleGate({
+          ownerModule: 'Execution',
+          object: 'Volume',
+          edgeId: 'V6',
+          originalKey: binding.storageRef,
+          currentState: 'Ready',
+          nextState: 'Deleted',
+          versionEvidence: {
+            kind: 'revision',
+            expected: input.expectedRevision,
+            actual: binding.revision,
+          },
+          liveAuthority: authorized,
+        });
+      } else {
+        verifyLifecycleGate({
+          ownerModule: 'Execution',
+          object: 'Volume',
+          edgeId: 'V5',
+          originalKey: binding.storageRef,
+          currentState: 'Ready',
+          nextState: 'Deleting',
+          versionEvidence: {
+            kind: 'revision',
+            expected: input.expectedRevision,
+            actual: binding.revision,
+          },
+          liveAuthority: authorized,
+        });
+      }
     },
-    (_, { binding }) => {
+    (_, { binding, isHostless }) => {
       const now = input.now ?? new Date().toISOString();
       const deleteRequestId =
         input.deleteRequestId ?? `purge:${binding.storageRef}:${binding.revision}`;
@@ -908,17 +928,51 @@ export function markWorkerStoragePurgePending(
         .prepare(
           `UPDATE worker_storage_bindings
            SET revision = revision + 1,
-               state = 'purge-pending',
+               state = ?,
                delete_request_id = ?,
                delete_deadline_at = ?,
+               purged_at = ?,
                updated_at = ?
            WHERE storage_ref = ? AND revision = ? AND state = 'idle'`
         )
-        .run(deleteRequestId, deleteDeadlineAt, now, binding.storageRef, binding.revision);
+        .run(
+          isHostless ? 'purged' : 'purge-pending',
+          isHostless ? null : deleteRequestId,
+          isHostless ? null : deleteDeadlineAt,
+          isHostless ? now : null,
+          now,
+          binding.storageRef,
+          binding.revision
+        );
       if (changed.changes !== 1) throw revisionConflict();
       return requireWorkerStorageBinding(owner, input.storageRef);
     }
   );
+}
+
+/** Starts per-Volume deletion (V6 hostless, V5 materialized) for a Deleted Workspace after W8. */
+export function wipeDeletedWorkspaceVolumes(
+  owner: WorkerStorageBindingDb,
+  input: { readonly workspaceId: string; readonly now?: string }
+): number {
+  const bindings = listWorkerStorageBindings(owner, {
+    workspaceId: input.workspaceId,
+    authorizeContributor: () => true,
+  });
+  let wiped = 0;
+  for (const binding of bindings) {
+    if (binding.state !== 'idle') continue;
+    markWorkerStoragePurgePending(owner, {
+      storageRef: binding.storageRef,
+      expectedRevision: binding.revision,
+      authorizePurge: () => true,
+      hasSurvivingReferences: () => false,
+      hostless: binding.targets.every((target) => !target.initialized),
+      ...(input.now ? { now: input.now } : {}),
+    });
+    wiped += 1;
+  }
+  return wiped;
 }
 
 /** Settles one exact purge result without widening an uncertain result to success. */

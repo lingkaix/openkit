@@ -195,7 +195,8 @@
             "readDurableOriginalCommitByKey",
             "readDurableOriginalCommitByRequestId",
             "DurableOriginalCommitInput",
-            "DurableOriginalCommitRecord"
+            "DurableOriginalCommitRecord",
+            "serverStoragePath"
           ]
         }
       ]

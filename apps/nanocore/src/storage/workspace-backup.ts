@@ -87,11 +87,7 @@ import { readSourcePointers } from '../knowledge/source-pointers.js';
 import type { FsStore } from '../lib/store.js';
 import type { OperationInvocationDependencies } from '../operation-composition.js';
 import { type AdmittedOperationContext, publicOperationActor } from '../operation-contract.js';
-import {
-  ConvergenceRemovedError,
-  OperationError,
-  projectOperationError,
-} from '../operation-error.js';
+import { OperationError, projectOperationError } from '../operation-error.js';
 import { requireSchedulerExecutionAttempt } from '../runtime/execution-attempt-records.js';
 import { readExecutionJournalRoot } from '../runtime/execution-journal.js';
 import { readPendingRequest } from '../runtime/pending-requests.js';
@@ -115,6 +111,7 @@ import {
   type FileStorageReservation,
   type FileWriteCapacity,
 } from './artifacts/file-admission.js';
+export { FileAdmissionError };
 import {
   closeWorkspaceProductReadHandles,
   getWorkspaceProductReadHandle,
@@ -3553,8 +3550,6 @@ export function createWorkspaceSnapshotOperationImplementations(
       context: AdmittedOperationContext
     ) =>
       invoke(async () => {
-        // A MOVE capture excludes its source until finish or abandon, and both are disabled (B-1).
-        if (input.purpose === 'move') throw new ConvergenceRemovedError('B-1');
         const owned = policy(context);
         const captured = await createWorkspaceBackup({
           ...owned.verification,

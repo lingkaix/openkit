@@ -2,8 +2,9 @@ import { createHash } from 'node:crypto';
 import type { CommitOutcome, CoreOwnerModuleId, OriginalKeyReadback } from '@openkit/protocol';
 import type Database from 'better-sqlite3';
 import { ControlStoreWorkerError } from './control-store-worker-error.js';
+import { serverStoragePath } from './db.js';
 
-export { ControlStoreWorkerError };
+export { ControlStoreWorkerError, serverStoragePath };
 
 /** Durable original-key commit record written atomically inside the deciding P03 transaction (S-1). */
 export interface DurableOriginalCommitInput {

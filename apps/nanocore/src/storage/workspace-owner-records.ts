@@ -24,6 +24,10 @@ export interface RecordWorkspaceOwnerMembershipInput {
   ownerUserId: string;
   /** Current time override for deterministic tests. */
   now?: Date;
+  /** False leaves a fresh MOVE target in Restoring until W1 publishes generation 1. */
+  publish?: boolean;
+  /** Additional initial target member ids for MOVE import. */
+  memberUserIds?: readonly string[];
 }
 
 /** Reads the original derived-or-bound personal identity on the caller's actual Core connection. */
@@ -123,14 +127,24 @@ export function recordWorkspaceOwnerMembership(input: RecordWorkspaceOwnerMember
       if (existing && existing.status !== 'active')
         throw new Error('Workspace owner requires an active registry.');
 
-      insertInitialWorkspaceRegistry(input.coreDb, input.workspaceId, input.ownerUserId, now);
+      insertInitialWorkspaceRegistry(
+        input.coreDb,
+        input.workspaceId,
+        input.ownerUserId,
+        now,
+        input.publish ?? true
+      );
       insertInitialWorkspaceMember(
         input.coreDb,
         input.workspaceId,
         input.ownerUserId,
         now,
-        'owner'
+        input.publish === false ? 'move' : 'owner'
       );
+      for (const userId of new Set(input.memberUserIds ?? [])) {
+        if (userId === input.ownerUserId) continue;
+        insertInitialWorkspaceMember(input.coreDb, input.workspaceId, userId, now, 'move');
+      }
 
       const ownerMembership = input.coreDb.sqlite
         .prepare(

@@ -336,6 +336,13 @@ const harnessLifecycleInputSchema = z.discriminatedUnion('kind', [
     .strict(),
   z
     .object({
+      kind: z.literal('volume.wipe-deleted-workspace'),
+      workspaceId: identity,
+      timestamp,
+    })
+    .strict(),
+  z
+    .object({
       kind: z.literal('result.acknowledge'),
       result,
       harnessBindingRef: identity,
@@ -359,6 +366,7 @@ const nanoHostLocalHarnessKinds = [
   'sandbox.resolve-writer-hold',
   'sandbox.adopt-idle',
   'sandbox.reserve-delete-repeat',
+  'volume.wipe-deleted-workspace',
   'session-binding.open',
   'session-binding.initialize-check-versions',
   'session-binding.append-check-version',

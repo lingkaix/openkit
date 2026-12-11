@@ -6957,7 +6957,6 @@
       "apps/nanocore/src/operation-composition.ts|OperationInvocationDependencies": 1,
       "apps/nanocore/src/operation-contract.ts|AdmittedOperationContext": 1,
       "apps/nanocore/src/operation-contract.ts|publicOperationActor": 1,
-      "apps/nanocore/src/operation-error.ts|ConvergenceRemovedError": 1,
       "apps/nanocore/src/operation-error.ts|OperationError": 1,
       "apps/nanocore/src/operation-error.ts|projectOperationError": 1,
       "apps/nanocore/src/runtime/execution-attempt-records.ts|requireSchedulerExecutionAttempt": 1,
@@ -7337,8 +7336,7 @@
     },
     "apps/nanocore/src/storage/workspace-restore.ts": {
       "apps/nanocore/src/operation-composition.ts|OperationInvocationDependencies": 1,
-      "apps/nanocore/src/operation-contract.ts|AdmittedOperationContext": 1,
-      "apps/nanocore/src/operation-error-core.ts|ConvergenceRemovedError": 1
+      "apps/nanocore/src/operation-contract.ts|AdmittedOperationContext": 1
     },
     "apps/nanocore/src/storage/workspace-review-finish.ts": {
       "apps/nanocore/src/operation-error-core.ts|OperationError": 1,
@@ -10995,8 +10993,7 @@
     },
     "apps/nanocore/src/storage/workspace-restore.ts": {
       "apps/nanocore/src/operation-composition.ts": 1,
-      "apps/nanocore/src/operation-contract.ts": 1,
-      "apps/nanocore/src/operation-error-core.ts": 1
+      "apps/nanocore/src/operation-contract.ts": 1
     },
     "apps/nanocore/src/storage/workspace-review-finish.ts": {
       "apps/nanocore/src/operation-error-core.ts": 1

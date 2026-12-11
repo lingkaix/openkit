@@ -1,7 +1,11 @@
 import { randomUUID } from 'node:crypto';
 import { lstat, readdir, readFile, realpath } from 'node:fs/promises';
 import { dirname, join, resolve, sep } from 'node:path';
-import { allocateEntityId, verifyLifecycleGate } from '@openkit/protocol';
+import {
+  allocateEntityId,
+  LIFECYCLE_EDGE_CONTRACTS,
+  verifyLifecycleGate,
+} from '@openkit/protocol';
 import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import {
   copyVerifiedFile,
@@ -44,6 +48,15 @@ import {
   tryOpenImmutableArchivedWorkspaceDb,
 } from './db.js';
 import { readDataRootLayoutMarker, workspaceDbPath } from './fs-layout.js';
+import { serverStoragePath } from './lifecycle-commit-p03.js';
+export type { Actor };
+export {
+  getControlStoreWorkerClient,
+  isCanonicalUserActive,
+  readDataRootLayoutMarker,
+  readWorkspaceLifecycle,
+  workspaceDbPath,
+};
 import {
   captureArchivedWorkspaceForDeletion,
   readBlockers,
@@ -52,21 +65,20 @@ import {
 } from './workspace-backup.js';
 import { nativeProductScope, WorkspaceSystemRecordSchema } from './workspace-file-records.js';
 
-/** Workspace lifecycle changes use only the contract edges below. */
-const edges = {
-  W1: { from: 'restoring', to: 'active' },
-  W2: { from: 'restoring', to: 'archived' },
-  W3: { from: 'restoring', to: 'deleted' },
-  W4: { from: 'active', to: 'archiving' },
-  W5: { from: 'archiving', to: 'archived' },
-  W6: { from: 'archived', to: 'active' },
-  W7: { from: 'archived', to: 'restoring' },
-  W8: { from: 'archived', to: 'deleted' },
-  W9: { from: 'archiving', to: 'active' },
-} as const;
-
-type Edge = keyof typeof edges;
+type Edge = 'W1' | 'W2' | 'W3' | 'W4' | 'W5' | 'W6' | 'W7' | 'W8' | 'W9';
 type Fact = NonNullable<ReturnType<typeof readWorkspaceLifecycle>>;
+
+function resolveWorkspaceEdge(edgeId: Edge) {
+  const contract = LIFECYCLE_EDGE_CONTRACTS.find(
+    (entry) => entry.object === 'Workspace' && entry.id === edgeId
+  );
+  if (!contract) throw workspaceLifecycleConflict(`Unknown Workspace lifecycle edge ${edgeId}.`);
+  return {
+    contract,
+    from: contract.from.toLowerCase() as Fact['state'],
+    to: contract.to.toLowerCase() as Fact['state'],
+  };
+}
 
 interface LifecycleOwner {
   coreDb: CoreDb;
@@ -210,22 +222,15 @@ export async function commitWorkspaceLifecycle(
       admitWorkspaceLifecycle(owner, options.actor, edgeId === 'W4' && options.deleteAfter);
     if (edgeId === 'W8' && (!options.actor || !options.receipt))
       throw workspaceLifecycleConflict('Required Workspace deletion evidence is unavailable.');
-    const { from, to } = edges[edgeId];
+    const { contract, from, to } = resolveWorkspaceEdge(edgeId);
     if (fact.state !== from) throw workspaceLifecycleConflict('Workspace lifecycle changed.');
-    const WORKSPACE_GATE_STATE = {
-      restoring: 'Restoring',
-      active: 'Active',
-      archiving: 'Archiving',
-      archived: 'Archived',
-      deleted: 'Deleted',
-    } as const;
     verifyLifecycleGate({
       ownerModule: 'Workspace',
       object: 'Workspace',
-      edgeId,
+      edgeId: contract.id,
       originalKey: workspaceId,
-      currentState: WORKSPACE_GATE_STATE[from],
-      nextState: WORKSPACE_GATE_STATE[to],
+      currentState: contract.from,
+      nextState: contract.to,
       versionEvidence: {
         kind: 'revision',
         expected: fact.revision,
@@ -238,9 +243,10 @@ export async function commitWorkspaceLifecycle(
       (edgeId === 'W3' && fact.generation !== null)
     )
       throw workspaceLifecycleConflict('Workspace restore predecessor changed.');
+    const expectedNextGeneration = fact.generation === null ? 1 : fact.generation + 1;
     if (
       edgeId === 'W1' &&
-      (!options.receipt || fact.generation === null || options.generation !== fact.generation + 1)
+      (!options.receipt || options.generation !== expectedNextGeneration)
     )
       throw workspaceLifecycleConflict('Workspace restore generation changed.');
     if (edgeId === 'W6' && fact.deleteAfter)
@@ -521,6 +527,34 @@ function planArchiveChildCommands(owner: LifecycleOwner, actor: Actor, deleting:
   }
 }
 
+/** Reads the Workspace drain census from an existing read-only Workspace root. */
+export function readWorkspaceDrainCensusAtRoot(
+  coreDb: CoreDb,
+  dataRoot: string,
+  workspaceId: string
+): string[] {
+  const db = openWorkspaceReadDb(dataRoot, workspaceId);
+  try {
+    return readWorkspaceDrainCensus(db, coreDb);
+  } finally {
+    db.sqlite.close();
+  }
+}
+
+/** Plans native Goal closeout tuples from an existing read-only Workspace root. */
+export function planWorkspaceGoalStopsAtRoot(
+  owner: LifecycleOwner,
+  actor: Actor | undefined,
+  dataRoot: string
+) {
+  const reader = openWorkspaceReadDb(dataRoot, owner.workspaceId);
+  try {
+    return planWorkspaceGoalStops(owner, actor, reader);
+  } finally {
+    reader.sqlite.close();
+  }
+}
+
 /** Completes W5 from a closed drain and chains W8 for the original delete intent. */
 async function finishArchive(
   owner: LifecycleOwner,
@@ -537,12 +571,7 @@ async function finishArchive(
       return fact;
     if (!owner.store || readBlockers({ ...owner, store: owner.store, operation: 'capture' }).length)
       return fact;
-    const db = openWorkspaceReadDb(coreDb.dataRoot, workspaceId);
-    try {
-      if (readWorkspaceDrainCensus(db, coreDb).length) return fact;
-    } finally {
-      db.sqlite.close();
-    }
+    if (readWorkspaceDrainCensusAtRoot(coreDb, coreDb.dataRoot, workspaceId).length) return fact;
     await getControlStoreWorkerClient().checkpointWorkspaceForArchive(
       coreDb.dataRoot,
       workspaceId,
@@ -680,7 +709,7 @@ async function inspectRetiredWorkspace(
 }
 
 /** Verifies the final backup and retained closure before committing W8 and its audit receipt. */
-async function deleteArchived(
+export async function deleteArchived(
   owner: LifecycleOwner,
   freeze: WorkspaceFrozenAdmission,
   fact: Fact,
@@ -820,6 +849,19 @@ export async function reapDeletedWorkspace(
     syncCanonicalDirectory(
       dirname(dirname(dirname(workspaceDbPath(coreDb.dataRoot, workspaceId))))
     );
+    // Frozen D18 / r23: start per-Volume deletion (V6 hostless, V5 materialized) only after W8 commits.
+    try {
+      await getControlStoreWorkerClient().harnessLifecycle(
+        `server-owner:${serverStoragePath(coreDb.dataRoot, 'nanohost')}`,
+        {
+          kind: 'volume.wipe-deleted-workspace',
+          workspaceId,
+          timestamp: new Date().toISOString(),
+        }
+      );
+    } catch {
+      // NanoHost owner may be closed in offline or Workspace-only runs; Volume wipe resumes on next reap.
+    }
     return true;
   } catch {
     return false;
@@ -898,14 +940,7 @@ export async function archiveWorkspace(owner: LifecycleOwner, actor: Actor, dele
     );
     // Pending denial can advance Goal revisions. Read the current Goals after it commits.
     const goals = planned.commands.length
-      ? (() => {
-          const reader = openWorkspaceReadDb(owner.coreDb.dataRoot, owner.workspaceId);
-          try {
-            return planWorkspaceGoalStops(owner, actor, reader);
-          } finally {
-            reader.sqlite.close();
-          }
-        })()
+      ? planWorkspaceGoalStopsAtRoot(owner, actor, owner.coreDb.dataRoot)
       : planned.goals;
     await client.closeWorkspaceArchiveChildren(
       owner.coreDb.dataRoot,

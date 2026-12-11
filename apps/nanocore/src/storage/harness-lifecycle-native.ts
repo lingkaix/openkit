@@ -13,6 +13,7 @@ import { getNanoHostRuntimeTarget } from '../runtime/nanohost-runtime-target-rec
 import {
   getWorkerStorageBinding,
   resolveWorkerStorageWorkSlotRef,
+  wipeDeletedWorkspaceVolumes,
   workerStorageDefaultWorkSlotRef,
 } from '../runtime/worker-storage-bindings.js';
 
@@ -219,6 +220,11 @@ export function applyControlHarnessLifecycle(
         });
         return decision.kind;
       }
+      case 'volume.wipe-deleted-workspace':
+        return wipeDeletedWorkspaceVolumes(owner, {
+          workspaceId: input.workspaceId,
+          now: input.timestamp,
+        });
       case 'session-binding.open':
         if (
           admitted &&

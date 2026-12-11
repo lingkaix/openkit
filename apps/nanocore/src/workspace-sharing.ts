@@ -860,7 +860,8 @@ export function insertInitialWorkspaceRegistry(
   core: CoreDb,
   workspaceId: string,
   ownerUserId: string,
-  now: string
+  now: string,
+  publish = true
 ): void {
   requireOuterTransaction(core);
   const inserted = core.sqlite
@@ -872,6 +873,10 @@ export function insertInitialWorkspaceRegistry(
     )
     .run(workspaceId, ownerUserId, now, now);
   if (!inserted.changes) return;
+  if (!publish) {
+    invalidateWorkspaceLifecycleProjection(core.dataRoot, workspaceId);
+    return;
+  }
   verifyLifecycleGate({
     ownerModule: 'Workspace',
     object: 'Workspace',
