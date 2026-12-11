@@ -27,6 +27,13 @@ before(async () => {
     new URL('../../skills/openkit-secrets.mjs', import.meta.url),
     path.join(retainedCheckout, 'skills', 'openkit-secrets.mjs')
   );
+  // scripts/credential-patterns.mjs re-exports the NanoCore credential forms.
+  const knowledge = path.join(retainedCheckout, 'apps', 'nanocore', 'src', 'knowledge');
+  await fs.mkdir(knowledge, { recursive: true, mode: 0o700 });
+  await fs.copyFile(
+    new URL('../../apps/nanocore/src/knowledge/credential-patterns.mjs', import.meta.url),
+    path.join(knowledge, 'credential-patterns.mjs')
+  );
   await fs.mkdir(path.join(retainedCheckout, 'containers'), { mode: 0o700 });
   await fs.copyFile(
     new URL('../../containers/images.json', import.meta.url),
