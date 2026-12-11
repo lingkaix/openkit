@@ -33,6 +33,10 @@ import {
   getControlStoreWorkerClient,
   shutdownControlStoreWorkerClient,
 } from './storage/control-store-worker-client.js';
+import type {
+  ControlWorkerRequest,
+  ControlWorkspaceRestorePublication,
+} from './storage/control-store-worker-protocol.js';
 import { openWorkspaceReadDb } from './storage/db.js';
 import { coreDbPath, workspaceDbPath, workspaceGenerationPath } from './storage/fs-layout.js';
 import * as captureProtection from './storage/workspace-capture-protection.js';
@@ -57,6 +61,18 @@ import { getWorkspaceRegistryLifecycleFact, listWorkspaceMembers } from './works
 
 const roots: string[] = [];
 const workspaceId = DEMO_WORKSPACE_ID;
+
+/** W7 inventory can carry the same requestId; only the typed publication is W1. */
+function matchesRestoreW1(
+  restore: ControlWorkspaceRestorePublication | undefined,
+  requestId: string
+) {
+  return (
+    restore?.command === 'workspace.backup-restore' &&
+    restore.workspaceId === workspaceId &&
+    restore.requestId === requestId
+  );
+}
 
 /** Calls the frozen App API wire contract without deriving a path from candidate composition. */
 async function request(
@@ -1559,24 +1575,15 @@ describe('C-a composed snapshot App API', () => {
       };
       const receive = client.receive.bind(client);
       const postMessage = Worker.prototype.postMessage;
-      let writeId: unknown;
+      let writeId: number | undefined;
       let lostCommitReply = false;
       let closedHost: Promise<number> | undefined;
       const posts = vi.spyOn(Worker.prototype, 'postMessage').mockImplementation(function (
         this: Worker,
         ...args: Parameters<Worker['postMessage']>
       ) {
-        const [command] = args as [
-          {
-            id?: unknown;
-            operation?: string;
-            statements?: { parameters?: readonly unknown[] }[];
-          },
-        ];
-        if (
-          command.operation === 'write' &&
-          command.statements?.some(({ parameters }) => parameters?.includes(requestId))
-        )
+        const command = args[0] as ControlWorkerRequest;
+        if (command.operation === 'write' && matchesRestoreW1(command.workspaceRestore, requestId))
           writeId = command.id;
         return postMessage.apply(this, args);
       });
@@ -2010,7 +2017,13 @@ describe('C-a composed snapshot App API', () => {
       const queued = Promise.withResolvers<() => void>();
       const write = client.write.bind(client);
       vi.spyOn(client, 'write').mockImplementation(async (...args) => {
-        if (!args[1].some(({ parameters }) => parameters?.includes(requestId)))
+        const [, , recovery] = args;
+        if (
+          !recovery ||
+          !('kind' in recovery) ||
+          recovery.kind !== 'workspace-lifecycle' ||
+          !matchesRestoreW1(recovery.workspaceRestore, requestId)
+        )
           return write(...args);
         const release = await client.pauseForDataRootBackup(args[0]);
         const pending = write(...args);
@@ -2019,13 +2032,12 @@ describe('C-a composed snapshot App API', () => {
       });
       const posts = vi.spyOn(Worker.prototype, 'postMessage');
       const postedW1 = () =>
-        posts.mock.calls.some(
-          ([message]) =>
-            message.operation === 'write' &&
-            message.statements?.some(({ parameters }: { parameters?: unknown[] }) =>
-              parameters?.includes(requestId)
-            )
-        );
+        posts.mock.calls.some(([raw]) => {
+          const message = raw as ControlWorkerRequest;
+          return (
+            message.operation === 'write' && matchesRestoreW1(message.workspaceRestore, requestId)
+          );
+        });
       restoring = server.request('/api/app/operations/workspace.backup-restore', {
         method: 'POST',
         headers: {
