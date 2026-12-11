@@ -5210,12 +5210,27 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       };
       // The eviction carries the qualified replacement; it is the physical proof.
       assertOriginal();
+      // The Host read is a first write: the incoming attempt and its storage grant must still hold.
+      const assertAdmission = () => {
+        assertOriginal();
+        const attempt = requireSchedulerExecutionAttempt(this.coreDb, admissionAttemptId);
+        if (attempt.phase !== 'open' || attempt.turnId !== environmentPackage.scope.turnId)
+          throw new WorkerGovernanceCapacityUnavailableError(
+            'Idle Sandbox retirement has no current incoming admission.'
+          );
+        if (replacementSelection)
+          this.validateWorkerStorageSelection(
+            environmentPackage,
+            eviction.sandboxBindingRef,
+            replacementSelection
+          );
+      };
       if (storageAtObservation)
         await requireReleasedPriorEpochWriter(
           this.sessionDispatch ?? this.unavailableNanoHostRuntime(),
           storageAtObservation,
           { sandboxRuntimeId: eviction.sandboxRuntimeId, admissionAttemptId },
-          assertOriginal
+          assertAdmission
         );
       cleanupProved = true;
     }
