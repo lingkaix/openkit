@@ -686,6 +686,15 @@ it('8-05b: unretained Host and Workspace references do not release the original 
     ).toBe('incomplete');
     expect(lifecycle()).toBe('open');
     expect(binding()).toEqual({ agentSessionId: session.agentSessionId });
+    const { workspaceCleanupReceipt: _legacyReceipt, ...retainedProofShape } = fabricated;
+    expect(
+      removeNanoHostSandboxRuntimeByBinding(
+        owner,
+        bindingRef,
+        retainedProofShape as unknown as Parameters<typeof removeNanoHostSandboxRuntimeByBinding>[2]
+      )
+    ).toBe('incomplete');
+    expect(lifecycle()).toBe('open');
     expect(removeNanoHostSandboxRuntimeByBinding(owner, bindingRef, fabricated)).toBe('incomplete');
     expect(lifecycle()).toBe('open');
     expect(binding()).toEqual({ agentSessionId: session.agentSessionId });

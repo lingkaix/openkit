@@ -206,12 +206,14 @@ import {
   inspectCoreNanoHostTerminalRelease,
 } from '../storage/core-journal-native.js';
 import * as coreJournalNative from '../storage/core-journal-native.js';
+import { readDurableOriginalCommitByKey } from '../storage/lifecycle-commit-p03.js';
 import { refuseWorkerFinalEvidence } from '../storage/worker-control-final-status-codecs.js';
 import {
   openAdmittedWorkspaceReadDb,
   openCoreDb,
   openCoreReadDb,
   openWorkspaceDb,
+  openWorkspaceReadDb,
   serverStoragePath,
 } from '../storage/db.js';
 import {
@@ -228,6 +230,7 @@ import {
 } from '../storage/native-thread-login.js';
 import { readNanoHostPhysicalEpochHistory } from '../storage/nanohost-epoch-invalidation.js';
 import {
+  matchesNanoHostCleanupInspection,
   readNanoHostCleanupOnly,
   readNanoHostRecoveryLease,
 } from '../storage/nanohost-recovery-native.js';
@@ -334,6 +337,7 @@ import {
 import {
   postStockNanoHost,
   withStockIdleDeleteReception,
+  withStockNanoHostStopPeer,
   stockReleasedWriterInspection,
   stockCreateReceipt,
   stockExactStopProof,
@@ -395,6 +399,7 @@ import * as nativeAttemptOwners from './execution-attempts.js';
 import * as journalOwners from './execution-journal.js';
 import {
   createExecutionStepJournalReader,
+  retirementInspectionRef,
 } from './execution-journal.js';
 import {
   readConsumedIdleDelete,
@@ -473,6 +478,7 @@ import {
 import {
   PrepareAgentSessionForTurnInput,
 } from './types.js';
+import { readNanoHostCreatorForSession } from './worker-backend-session-records.js';
 import {
   getWorkerBackendSession,
   markWorkerBackendWorkspaceHandoffComplete,
@@ -2099,6 +2105,354 @@ function createConfiguredWorkerLifecycleRuntime(
 }
 
 describe('createConfiguredTurnExecutor', () => {
+  it('8-05b: one original Delete and every retained Workspace run authorize the exact slot release', async () => {
+    const coreDb = await createFactoryCoreDb();
+    const store = await createDemoStore({ dataRoot: coreDb.dataRoot });
+    const workspaceId = DEMO_WORKSPACE_ID;
+    const userId = ensureLocalUser(coreDb);
+    recordWorkspaceOwnerMembership({ coreDb, workspaceId, ownerUserId: userId });
+    const manifest = createTestAgentSetup({
+      imageRef: `sha256:${'a'.repeat(64)}`,
+      requiredCapabilities: ['trusted-worker-inference-relay'],
+    }).manifest;
+    const native = await createNativeTaskAdmissionFixture(coreDb, store, {
+      readRuntimeConfig: () =>
+        createInMemoryRuntimeConfigSnapshot({
+          ...loadRuntimeConfig(coreDb.dataRoot),
+          dataRoot: coreDb.dataRoot,
+          agentManifests: [manifest],
+          gatewayConfig: createTestGatewayConfig(),
+          providerRegistry: new ProviderRegistry([
+            {
+              id: 'agent-openrouter',
+              displayName: '8-05b retained cleanup',
+              kind: 'local',
+              models: ['openai/gpt-5.2'],
+            },
+          ]),
+        }),
+    });
+    onTestFinished(() => native.restore());
+    native.runtime.executionReconciler.stop();
+    const agentSessionId = testEntityId('as', 'held-release-original-member');
+    const run = async (label: string) => {
+      const attemptId = testEntityId('attempt', `held-release-${label}`);
+      const entry = await createTestQueueEntry(coreDb, {
+        backendId: 'nanohost',
+        queueEntryId: `queue:held-release-${label}`,
+        requestId: testEntityId('tu', `held-release-request-${label}`).slice(3),
+        requestedAgentId: manifest.id,
+        workspaceId,
+        threadId: DEMO_THREAD_ID,
+        turnId: testEntityId('tu', `held-release-${label}`),
+        text: `Original held run ${label}`,
+        triggerActor: { kind: 'user', id: userId },
+      });
+      await publishFactoryAdmission(store, entry);
+      const admitted = await native.admitTurn(entry, {
+        attemptId,
+        agentSessionId,
+        candidateAgentSessionId: agentSessionId,
+      });
+      onTestFinished(() => admitted.cleanup());
+      await admitted.complete();
+      expect(attempts.requireSchedulerExecutionAttempt(coreDb, attemptId).phase).toBe('closed');
+      return readAdmittedTestNanoHost(coreDb, (sqlite) =>
+        getWorkerBackendSession({ sqlite }, attemptId)
+      )!;
+    };
+    const creatorRun = await run('first');
+    const laterRun = await run('last');
+    const sandboxBindingRef = creatorRun.sandboxBindingRef;
+    expect(laterRun.sandboxBindingRef).toBe(sandboxBindingRef);
+    const creator = readAdmittedTestNanoHost(coreDb, (sqlite) =>
+      readNanoHostCreatorForSession({ sqlite }, creatorRun)
+    )!;
+    const incarnationId = nanoHostIncarnationIdFromBackendSessionId(creator.backendSessionId);
+    const census = () =>
+      readAdmittedTestNanoHost(coreDb, (sqlite) => ({
+        sandbox: sqlite
+          .prepare(
+            'SELECT lifecycle_state AS state FROM sandbox_runtime_records WHERE sandbox_runtime_id=?'
+          )
+          .get(incarnationId),
+        members: sqlite
+          .prepare(
+            'SELECT agent_session_id AS member, state FROM sandbox_participants WHERE sandbox_incarnation=?'
+          )
+          .all(incarnationId),
+        runs: sqlite
+          .prepare('SELECT attempt_id FROM worker_backend_sessions WHERE sandbox_binding_ref=?')
+          .pluck()
+          .all(sandboxBindingRef)
+          .sort(),
+      }));
+    const before = census();
+    expect(before.sandbox).toEqual({ state: 'open' });
+    expect(before.members).toEqual([expect.objectContaining({ member: agentSessionId })]);
+    expect(before.runs).toEqual([creatorRun.attemptId, laterRun.attemptId].sort());
+    const workspace = openWorkspaceReadDb(coreDb.dataRoot, workspaceId);
+    const workspaceCleanupReceipts = (() => {
+      try {
+        return [creatorRun, laterRun].map((original) => {
+          const rows = workspace.sqlite
+            .prepare(`SELECT execution_id AS executionId, step_id AS stepId,
+            json_extract(control_json, '$.invocationId') AS invocationId FROM control_execution_steps
+            WHERE state='completed' AND json_extract(control_json, '$.attemptId')=?
+            AND json_extract(control_json, '$.kind')='inspect-cleanup'`)
+            .all(original.attemptId) as {
+            executionId: string;
+            stepId: string;
+            invocationId: string;
+          }[];
+          const matches = rows
+            .map(({ executionId, stepId, invocationId }) => ({
+              kind: 'workspace-cleaned' as const,
+              step: {
+                execution: { owner: { kind: 'workspace' as const, workspaceId }, executionId },
+                stepId,
+              },
+              invocationId,
+            }))
+            .filter((receipt) =>
+              matchesNanoHostCleanupInspection(workspace, receipt, original, 'completed')
+            );
+          expect(matches).toHaveLength(1);
+          return { attemptId: original.attemptId, receipt: matches[0]! };
+        });
+      } finally {
+        workspace.sqlite.close();
+      }
+    })();
+    const originalVolume = readAdmittedTestNanoHost(coreDb, (sqlite) =>
+      getWorkerStorageBindingForSandbox({ sqlite }, creatorRun)
+    );
+    expect(originalVolume).toMatchObject({ state: 'attached' });
+    const volume = originalVolume!;
+    const backend = native.executor.executionBackend as unknown as {
+      sessionDispatch: NanoHostSessionDispatch;
+      durableBackendSessionIdentity(row: typeof creatorRun): WorkerGovernanceBackendSessionIdentity;
+      effect(
+        identity: WorkerGovernanceBackendSessionIdentity,
+        attemptId: string,
+        kind: 'sandbox.delete',
+        input: Record<string, unknown>,
+        epoch: string
+      ): Promise<unknown>;
+    };
+    const identity = backend.durableBackendSessionIdentity(creatorRun);
+    const subject = {
+      attemptId: creatorRun.attemptId,
+      sandboxId: nanoHostSandboxIdFromBackendSessionId(creator.backendSessionId),
+    };
+    const originalDelete = createNanoHostEffectRequest(
+      creator,
+      creatorRun.attemptId,
+      'sandbox.delete',
+      subject
+    );
+    mutateAdmittedTestNanoHost(coreDb, (sqlite) =>
+      beginSandboxStopInTransaction(sqlite, {
+        sandboxBindingRef,
+        stopRequestId: originalDelete.requestId!,
+        timestamp: new Date().toISOString(),
+      })
+    );
+    const target = readAdmittedTestNanoHost(coreDb, (sqlite) =>
+      getNanoHostRuntimeTarget({ sqlite }, creatorRun.runtimeTargetId)
+    )!;
+    expect(target.physicalEpoch).toBe(creatorRun.originPhysicalEpoch);
+    const owner = currentAdmittedTestNanoHostOwner(coreDb)!;
+    const { deleteReadback, storageInspectionRequestId } = await withStockNanoHostStopPeer(
+      coreDb,
+      { ...target, physicalEpoch: creatorRun.originPhysicalEpoch },
+      async (peer, connection) => {
+        const carry = async (
+          request: NanoHostSessionEffectRequest,
+          reply: Readonly<Record<string, unknown>>
+        ) => {
+          const controller = new AbortController();
+          const result = peer.effect({ ...request, signal: controller.signal });
+          let effectError: unknown;
+          void result.catch((error: unknown) => {
+            effectError = error;
+          });
+          const path = `/api/nanohost/transport/effects/${request.kind}`;
+          try {
+            const command = await vi.waitFor(async () => {
+              if (effectError) throw effectError;
+              const poll = await postStockNanoHost(connection, path, {});
+              expect(poll.status, `${request.kind}: ${poll.body}`).toBe(200);
+              return JSON.parse(poll.body);
+            });
+            expect(command).toMatchObject({ ...request.input, requestId: request.requestId });
+            const accepted = await postStockNanoHost(connection, `${path}/result`, reply);
+            expect(accepted.status, accepted.body).toBe(204);
+            return await result;
+          } finally {
+            controller.abort();
+            await result.catch(() => undefined);
+          }
+        };
+        const dispatchDelete = vi
+          .spyOn(backend.sessionDispatch, 'effect')
+          .mockImplementation(async (first, carried) => {
+            const request = carried ?? (first as NanoHostSessionEffectRequest);
+            expect(request.kind).toBe('sandbox.delete');
+            expect(request.requestId).toBe(originalDelete.requestId);
+            // The modeled Host has executed Delete. Rejoin the original result through its real H2 receiver.
+            const result = peer.expectResultOnly!([
+              {
+                kind: 'sandbox.delete',
+                requestId: request.requestId!,
+                originPhysicalEpoch: creatorRun.originPhysicalEpoch,
+              },
+            ]);
+            void result.catch(() => undefined);
+            const accepted = await postStockNanoHost(
+              connection,
+              '/api/nanohost/transport/effects/sandbox.delete/result',
+              {
+                requestId: request.requestId,
+                ...stockExactStopProof(request.input, creatorRun.originPhysicalEpoch),
+                writerObservation: {
+                  state: 'detached',
+                  storageRef: volume.storageRef,
+                  scopeDigest: volume.scopeDigest,
+                  attachmentGeneration: volume.attachmentGeneration,
+                },
+              }
+            );
+            expect(accepted.status, accepted.body).toBe(204);
+            return (await result).result;
+          });
+        try {
+          await backend.effect(
+            identity,
+            creatorRun.attemptId,
+            'sandbox.delete',
+            subject,
+            creatorRun.originPhysicalEpoch
+          );
+        } finally {
+          dispatchDelete.mockRestore();
+        }
+        const deleteReadback = readConsumedIdleDelete(coreDb, creatorRun, creator)!;
+        expect(deleteReadback).toMatchObject({
+          requestId: originalDelete.requestId,
+          observer: {
+            identityId: target.identityId,
+            connectionGeneration: target.connectionGeneration,
+            physicalEpoch: creatorRun.originPhysicalEpoch,
+          },
+          result: {
+            state: 'deleted',
+            incarnationId,
+            originPhysicalEpoch: creatorRun.originPhysicalEpoch,
+            observingPhysicalEpoch: creatorRun.originPhysicalEpoch,
+          },
+        });
+        // V2 needs the independently retained readback of this original detached writer.
+        const inspection = await owner.admitRetirementInspection({
+          workspaceId,
+          incarnationId,
+          targetId: creatorRun.runtimeTargetId,
+          originPhysicalEpoch: creatorRun.originPhysicalEpoch,
+          timestamp: new Date().toISOString(),
+        });
+        if (!inspection) throw new Error('The original detached writer did not admit inspection.');
+        // The normal Native read port is pinned during first carriage. Independently observe the
+        // same committed file through a read-only test connection, not a second writer.
+        const nativeRead = new Database(serverStoragePath(coreDb.dataRoot, 'nanohost'), {
+          readonly: true,
+          fileMustExist: true,
+        });
+        const request = {
+          kind: 'storage.inspect',
+          requestId: inspection.requestId,
+          input: { storageRef: volume.storageRef, attachmentGeneration: volume.attachmentGeneration },
+          retirementInspection: inspection,
+          beforeDelivery: () => () => {
+            // The real retirement-inspection admission is original-keyed; first carriage also
+            // rechecks that its exact observed Volume and Host are still current.
+            expect(getWorkerStorageBinding({ sqlite: nativeRead }, volume)).toMatchObject({
+              state: 'attached',
+              revision: inspection.revision,
+              attachmentGeneration: inspection.attachmentGeneration,
+              currentSandboxBindingRef: sandboxBindingRef,
+            });
+            expect(
+              getNanoHostRuntimeTarget({ sqlite: nativeRead }, creatorRun.runtimeTargetId)
+            ).toMatchObject(inspection.target);
+          },
+        };
+        try {
+          await carry(request, stockReleasedWriterInspection(request, volume));
+        } finally {
+          nativeRead.close();
+        }
+        return { deleteReadback, storageInspectionRequestId: inspection.requestId };
+      }
+    );
+    const inspectRef = retirementInspectionRef(storageInspectionRequestId);
+    expect(
+      await createExecutionStepJournalReader(coreDb, inspectRef.execution.owner).readInvocation(
+        inspectRef
+      )
+    ).toMatchObject({
+      state: 'completed',
+      carriage: { operation: 'storage.inspect', requestId: storageInspectionRequestId },
+    });
+    const held = census();
+    expect(held.sandbox).toMatchObject({ state: expect.stringMatching(/^(open|closing)$/) });
+    const command = {
+      kind: 'sandbox.remove-by-binding' as const,
+      sandboxBindingRef,
+      proof: {
+        hostDeleteReceipt: deleteReadback.result,
+        workspaceCleanupReceipts,
+        storageInspectionRequestId,
+      },
+    };
+    const wrongObserver = {
+      ...command,
+      proof: {
+        ...command.proof,
+        hostDeleteReceipt: {
+          ...deleteReadback.result,
+          observingPhysicalEpoch: testEntityId('hepoch', 'not-the-delete-observer'),
+        },
+      },
+    };
+    await expect(owner.harnessLifecycle(wrongObserver)).resolves.toBe('incomplete');
+    expect(census()).toEqual(held);
+    const lastRunOnly = {
+      ...command,
+      proof: { ...command.proof, workspaceCleanupReceipts: [workspaceCleanupReceipts[1]!] },
+    };
+    await expect(owner.harnessLifecycle(lastRunOnly)).resolves.toBe('incomplete');
+    expect(census()).toEqual(held);
+    await expect(owner.harnessLifecycle(command)).resolves.toBe('released');
+    const { requestId, ...normalizedDelete } = deleteReadback.result;
+    expect(
+      readAdmittedTestNanoHost(coreDb, (sqlite) =>
+        readDurableOriginalCommitByKey(sqlite, `stop-complete:${requestId}`)
+      )
+    ).toMatchObject({ edgeId: 'S12', requestId, receiptDigest: commandInputHash(normalizedDelete) });
+    expect(census()).toMatchObject({
+      sandbox: { state: 'stopped' },
+      members: [{ member: agentSessionId, state: 'disposed' }],
+      runs: before.runs,
+    });
+    expect(
+      readAdmittedTestNanoHost(coreDb, (sqlite) => getWorkerStorageBinding({ sqlite }, volume))
+    ).toMatchObject({
+      state: 'idle',
+      attachmentGeneration: volume.attachmentGeneration,
+      currentSandboxBindingRef: null,
+    });
+  });
+
   it('rr-host-census-slots: Core looks past an occupied unproved Stop to the idle live slot', async () => {
     const coreDb = await createFactoryCoreDb();
     const store = await createDemoStore({ dataRoot: coreDb.dataRoot });
