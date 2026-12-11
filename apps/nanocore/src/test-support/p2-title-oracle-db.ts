@@ -38,14 +38,15 @@ export function deleteTitleOracleThread(
 }
 
 /**
- * Installs an abort trigger on thread updates.
+ * Aborts title changes while allowing other Thread metadata updates.
  * The returned function drops the trigger and closes this connection.
  */
 export function abortTitleOracleThreadUpdates(dataRoot: string, workspaceId: string): () => void {
   const db = openWorkspaceDb(dataRoot, workspaceId);
   db.sqlite.exec(`
     CREATE TRIGGER p2_title_revision_conflict
-    BEFORE UPDATE ON control_threads
+    BEFORE UPDATE OF record_json ON control_threads
+    WHEN json_extract(OLD.record_json, '$.name') IS NOT json_extract(NEW.record_json, '$.name')
     BEGIN
       SELECT RAISE(ABORT, 'revision conflict');
     END;
