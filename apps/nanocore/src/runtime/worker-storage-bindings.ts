@@ -244,7 +244,7 @@ export function isProvedPreAllocationFailure(error: unknown): boolean {
 /** Executes a coupled V1 + Sandbox(Allocating) post via P03 original-key readback (A3). */
 async function publishAllocationWithReadback(
   coreDb: CoreDb,
-  owner: AdmittedWorkerStorageAttachment | undefined,
+  _owner: AdmittedWorkerStorageAttachment | undefined,
   post: () => Promise<WorkerStorageBinding>,
   key: {
     readonly storageRef: string;
@@ -257,11 +257,10 @@ async function publishAllocationWithReadback(
   const outcome = await executeRegisteredCommitWithReadback({
     originalKey: `${key.storageRef}:${key.createRequestId}`,
     postRegisteredMutation: post,
+    // S-1 / A3: read back directly from durable SQLite by original key, never through the failed owner call.
     readBackByOriginalKey: () =>
-      requireNanoHostObservation(
-        coreDb,
-        (sqlite) => readCommittedAllocationByCreateKey(sqlite, key),
-        owner?.read
+      requireNanoHostObservation(coreDb, (sqlite) =>
+        readCommittedAllocationByCreateKey(sqlite, key)
       ),
   });
   if (outcome.status === 'committed') {
@@ -378,6 +377,7 @@ export async function activateWorkerStorageAttachment(
     readonly createOriginPhysicalEpoch?: string;
     readonly divertToStopping?: boolean;
     readonly idleExpiresAt?: string;
+    readonly receiptDigest?: string;
     readonly targets: readonly WorkerStorageTarget[];
   },
   owner?: AdmittedWorkerStorageAttachment

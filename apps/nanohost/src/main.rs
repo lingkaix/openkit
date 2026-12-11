@@ -70,7 +70,7 @@ use openshell_sdk::SandboxSpec;
 use openshell_sdk::raw::proto::SandboxPolicy;
 use persistent_volume::{PersistentVolumeStore, StorageAttachmentRequest, StorageTargetBinding};
 use receipt_store::{
-    CreateAdmission, CreateOutcome, ReceiptStore, StorageEvidence, outcome_digest,
+    CreateAdmission, CreateOutcome, ReceiptStore, StopAdmission, StorageEvidence, outcome_digest,
 };
 use sandbox_bridge::{
     FILE_EFFECT_MAX_BYTES, FileEffectKind, FileEffectPresence, FileEffectRequest,
@@ -1740,20 +1740,118 @@ async fn run_sessions(
                             } else {
                                 None
                             };
-                            let executed = match create_admission {
-                                Some(CreateAdmission::Replay(ref outcome)) => {
+                            let stop_admission = if command.kind
+                                == RuntimeEffectKind::DeleteSandbox
+                                && command.origin_physical_epoch.as_deref()
+                                    == Some(coordinator.physical_epoch())
+                            {
+                                let incarnation = command
+                                    .input
+                                    .get("incarnationId")
+                                    .and_then(serde_json::Value::as_str);
+                                let sandbox_id = command
+                                    .input
+                                    .get("sandboxId")
+                                    .and_then(serde_json::Value::as_str);
+                                let origin = coordinator.physical_epoch();
+                                if let (Some(incarnation), Some(sandbox_id)) =
+                                    (incarnation, sandbox_id)
+                                {
+                                    let storage = coordinator
+                                        .stopped_storage(incarnation, origin)
+                                        .or_else(|| {
+                                            coordinator.admitted_storage(incarnation, origin)
+                                        })
+                                        .cloned();
+                                    if let Some(storage) = storage {
+                                        let admitted = receipt_store
+                                            .admit_stop(
+                                                &command.request_id,
+                                                origin,
+                                                sandbox_id,
+                                                incarnation,
+                                                &storage.storage_ref,
+                                                storage.attachment_generation,
+                                            )
+                                            .map_err(|_| {
+                                                OuterSessionFailure::terminal(
+                                                    OuterSessionStage::Execute,
+                                                    OuterSessionOperation::DeleteSandbox,
+                                                    Some(409),
+                                                    "sandbox Stop admission refused",
+                                                )
+                                            })?;
+                                        Some((
+                                            admitted,
+                                            storage,
+                                            sandbox_id.to_owned(),
+                                            incarnation.to_owned(),
+                                        ))
+                                    } else {
+                                        None
+                                    }
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            };
+                            let executed = match (&create_admission, &stop_admission) {
+                                (Some(CreateAdmission::Replay(outcome)), _) => {
                                     Ok(ExecutedEffectResult::Create(outcome.clone()))
+                                }
+                                (
+                                    _,
+                                    Some((
+                                        StopAdmission::Replay {
+                                            storage_ref,
+                                            attachment_generation,
+                                            ..
+                                        },
+                                        storage,
+                                        sandbox_id,
+                                        incarnation,
+                                    )),
+                                ) => {
+                                    // G5: return A's retained stop proof without touching G+1.
+                                    let origin = coordinator.physical_epoch();
+                                    Ok(ExecutedEffectResult::Json(serde_json::json!({
+                                        "state": "deleted",
+                                        "proofKind": "exact",
+                                        "sandboxId": sandbox_id,
+                                        "incarnationId": incarnation,
+                                        "originPhysicalEpoch": origin,
+                                        "observingPhysicalEpoch": origin,
+                                        "writerObservation": stopped_writer_projection(
+                                            storage_ref,
+                                            &storage.scope_digest,
+                                            *attachment_generation,
+                                        ),
+                                    })))
                                 }
                                 // A wrong-Epoch Delete has no effect: Core proves older-Epoch
                                 // absence by the qualified successor, never by a Stop here.
                                 _ if command.kind == RuntimeEffectKind::DeleteSandbox
-                                    && command.origin_physical_epoch.as_deref() != Some(coordinator.physical_epoch()) =>
+                                    && command.origin_physical_epoch.as_deref()
+                                        != Some(coordinator.physical_epoch()) =>
                                 {
                                     Ok(ExecutedEffectResult::Json(
                                         serde_json::json!({"failureCode": "effect_failed"}),
                                     ))
                                 }
-                                _ => execute_effect_command(coordinator, &mut command),
+                                _ => {
+                                    let res = execute_effect_command(coordinator, &mut command);
+                                    if matches!(stop_admission, Some((StopAdmission::First, ..)))
+                                        && let Ok(ExecutedEffectResult::Json(ref val)) = res
+                                        && val.get("state").and_then(serde_json::Value::as_str)
+                                            == Some("deleted")
+                                    {
+                                        let digest = outcome_digest(val);
+                                        let _ = receipt_store
+                                            .settle_stop(&command.request_id, &digest);
+                                    }
+                                    res
+                                }
                             };
                             let Some((mut command, executed)) = stage_stop_or_check_liveness(
                                 command,

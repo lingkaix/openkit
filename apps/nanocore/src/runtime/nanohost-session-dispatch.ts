@@ -44,6 +44,7 @@ import type { FileStorageAdmission } from '../storage/artifacts/file-admission.j
 import { ControlStoreWorkerError } from '../storage/control-store-worker-error.js';
 import type { CoreDb } from '../storage/db.js';
 import { readNanoHostObservation } from '../storage/nanohost-observation-reader.js';
+import { readDurableOriginalCommitByRequestId } from '../storage/lifecycle-commit-p03.js';
 import {
   type AdmittedNanoHostTransportStorage,
   afterAdmittedNanoHostAcknowledgement,
@@ -433,6 +434,7 @@ interface NanoHostReadinessRuntimeTarget {
 /** One process-local physical readiness observation, rechecked against its durable owner. */
 interface NanoHostPhysicalReadiness {
   readonly connectionGeneration: number;
+  readonly deleteRepeatSupported: boolean;
   readonly physicalEpoch: string;
   readonly receiptStoreId: string;
   readonly runtimeTarget: NanoHostReadinessRuntimeTarget;
@@ -930,17 +932,6 @@ export function createNanoHostSessionDispatch(
   const lastAcceptedHostSequence = new Map<string, number>();
   let hostLeaseTimer: ReturnType<typeof setTimeout> | null = null;
   let activeLeaseTarget: NanoHostReadinessRuntimeTarget | null = null;
-  const createResultIndex = new Map<
-    string,
-    {
-      readonly requestId: string;
-      readonly settle: (
-        physicalConnection: object,
-        readiness: NanoHostPhysicalReadiness,
-        outcome: CreateReceiptOutcome
-      ) => Promise<void>;
-    }
-  >();
 
   function refreshHostLeaseTimer(
     runtimeTarget: NanoHostReadinessRuntimeTarget,
@@ -1857,9 +1848,15 @@ export function createNanoHostSessionDispatch(
             original.consumeUnknown &&
             matchesCleanupTarget(original.cleanupTarget, pollingReadiness)
           ) {
-            // D16 (P1): hold only the affected Sandbox instance via consumeUnknown;
-            // never fence or close the whole Host connection or sibling instances.
-            await original.consumeUnknown().catch(() => undefined);
+            if (candidateOperation !== 'bridge.close' && pollingReadiness.deleteRepeatSupported) {
+              // G4 (r08): Host remains Online on origin_physical_epoch with delete_repeat capability;
+              // keep the Stopping original eligible for subsequent backoff repeat windows rather than
+              // permanently fencing or dropping it on retry-window packet loss.
+            } else {
+              // D16 (P1): hold only the affected Sandbox instance via consumeUnknown;
+              // never fence or close the whole Host connection or sibling instances.
+              await original.consumeUnknown().catch(() => undefined);
+            }
           }
           candidate.reject(unknown);
         }
@@ -2163,6 +2160,7 @@ export function createNanoHostSessionDispatch(
       lastAcceptedHostSequence.set(physicalEpoch, readiness.hostSequence);
       const acceptedReadiness = {
         connectionGeneration,
+        deleteRepeatSupported: readiness.deleteRepeat === true,
         physicalEpoch,
         receiptStoreId,
         runtimeTarget,
@@ -2342,24 +2340,36 @@ export function createNanoHostSessionDispatch(
           pending.requestId === parsed.data.requestId
         ) {
           await acceptCreateReceipt(physicalConnection, readiness, pending, outcome);
-          createResultIndex.set(parsed.data.requestId, {
-            requestId: parsed.data.requestId,
-            settle: (conn, ready, nextOutcome) =>
-              acceptCreateReceipt(conn, ready, pending, nextOutcome),
-          });
-          if (createResultIndex.size > 256) {
-            const oldestKey = createResultIndex.keys().next().value;
-            if (oldestKey !== undefined) createResultIndex.delete(oldestKey);
-          }
           recordNanoHostEffectAcceptance(telemetryHeaders);
           return;
         }
-        const indexed = createResultIndex.get(parsed.data.requestId);
-        if (indexed) {
-          await indexed.settle(physicalConnection, readiness, outcome);
-          assertCurrentCarriage(physicalConnection, readiness);
-          recordNanoHostEffectAcceptance(telemetryHeaders);
-          return;
+        // S-1: late Create result finds its original durably by requestId in lifecycle_original_commits
+        // (never via a process-local map or Workspace DB scan).
+        const durableOriginal = readRuntimeTargetOwner(readiness.runtimeTarget, ({ sqlite }) =>
+          readDurableOriginalCommitByRequestId(sqlite, parsed.data.requestId)
+        );
+        if (durableOriginal) {
+          if (durableOriginal.originalKey.startsWith('create-settle:')) {
+            if (durableOriginal.receiptDigest === outcome.outcomeDigest) {
+              assertCurrentCarriage(physicalConnection, readiness);
+              recordNanoHostEffectAcceptance(telemetryHeaders);
+              return;
+            }
+            throw effectTransportError(
+              409,
+              'NanoHost late Create result contradicts its durable settled receipt.'
+            );
+          }
+          if (pending?.requestId === parsed.data.requestId) {
+            await acceptCreateReceipt(physicalConnection, readiness, pending, outcome);
+            assertCurrentCarriage(physicalConnection, readiness);
+            recordNanoHostEffectAcceptance(telemetryHeaders);
+            return;
+          }
+          throw effectTransportError(
+            409,
+            'NanoHost late Create result requires Create receipt recovery reconciliation.'
+          );
         }
         throw effectTransportError(409, 'NanoHost Create has no exact live result owner.');
       }

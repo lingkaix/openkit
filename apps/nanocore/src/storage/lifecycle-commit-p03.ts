@@ -1,8 +1,152 @@
+import { createHash } from 'node:crypto';
 import type { CommitOutcome, CoreOwnerModuleId, OriginalKeyReadback } from '@openkit/protocol';
 import type Database from 'better-sqlite3';
 import { ControlStoreWorkerError } from './control-store-worker-error.js';
 
 export { ControlStoreWorkerError };
+
+/** Durable original-key commit record written atomically inside the deciding P03 transaction (S-1). */
+export interface DurableOriginalCommitInput {
+  readonly originalKey: string;
+  readonly ownerModule: CoreOwnerModuleId;
+  readonly objectName: string;
+  readonly edgeId?: string | null;
+  readonly requestId?: string | null;
+  readonly committedState: string;
+  readonly intent: Readonly<Record<string, unknown>>;
+  readonly receiptDigest?: string;
+  readonly committedAt: string;
+}
+
+export interface DurableOriginalCommitRecord {
+  readonly originalKey: string;
+  readonly ownerModule: string;
+  readonly objectName: string;
+  readonly edgeId: string | null;
+  readonly requestId: string | null;
+  readonly committedState: string;
+  readonly intentJson: string;
+  readonly receiptDigest: string;
+  readonly committedAt: string;
+}
+
+function digestOriginalCommit(intentJson: string, receiptDigest?: string): string {
+  if (receiptDigest && receiptDigest.length > 0) return receiptDigest;
+  return `sha256:${createHash('sha256').update(intentJson).digest('hex')}`;
+}
+
+/** Ensures the single-file durable original commit table exists on any Core/Workspace/NanoHost DB. */
+function ensureOriginalCommitLedger(sqlite: Database.Database): void {
+  sqlite.exec(
+    `CREATE TABLE IF NOT EXISTS lifecycle_original_commits (
+       original_key TEXT PRIMARY KEY NOT NULL,
+       owner_module TEXT NOT NULL,
+       object_name TEXT NOT NULL,
+       edge_id TEXT,
+       request_id TEXT,
+       committed_state TEXT NOT NULL,
+       intent_json TEXT NOT NULL,
+       receipt_digest TEXT NOT NULL,
+       committed_at TEXT NOT NULL
+     );
+     CREATE INDEX IF NOT EXISTS lifecycle_original_commits_request_idx
+       ON lifecycle_original_commits (request_id);`
+  );
+}
+
+/** Persists the durable original intent + receipt digest inside the active single-file transaction (S-1). */
+export function recordDurableOriginalCommitInTransaction(
+  sqlite: Database.Database,
+  input: DurableOriginalCommitInput
+): void {
+  ensureOriginalCommitLedger(sqlite);
+  const intentJson = JSON.stringify(input.intent);
+  const digest = digestOriginalCommit(intentJson, input.receiptDigest);
+  const existing = sqlite
+    .prepare(
+      `SELECT original_key AS originalKey, owner_module AS ownerModule, object_name AS objectName,
+              edge_id AS edgeId, request_id AS requestId, committed_state AS committedState,
+              intent_json AS intentJson, receipt_digest AS receiptDigest, committed_at AS committedAt
+       FROM lifecycle_original_commits WHERE original_key = ?`
+    )
+    .get(input.originalKey) as DurableOriginalCommitRecord | undefined;
+  if (existing) {
+    if (
+      existing.ownerModule === input.ownerModule &&
+      existing.objectName === input.objectName &&
+      existing.committedState === input.committedState &&
+      existing.intentJson === intentJson &&
+      existing.receiptDigest === digest
+    ) {
+      return;
+    }
+    throw new Error(`Durable original commit key ${input.originalKey} conflicts with an existing commit.`);
+  }
+  sqlite
+    .prepare(
+      `INSERT INTO lifecycle_original_commits (
+         original_key, owner_module, object_name, edge_id, request_id,
+         committed_state, intent_json, receipt_digest, committed_at
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    )
+    .run(
+      input.originalKey,
+      input.ownerModule,
+      input.objectName,
+      input.edgeId ?? null,
+      input.requestId ?? null,
+      input.committedState,
+      intentJson,
+      digest,
+      input.committedAt
+    );
+}
+
+/** Reads a durable original commit directly by original_key (never inferring from current rows, S-1). */
+export function readDurableOriginalCommitByKey(
+  sqlite: Database.Database,
+  originalKey: string
+): DurableOriginalCommitRecord | null {
+  try {
+    const row = sqlite
+      .prepare(
+        `SELECT original_key AS originalKey, owner_module AS ownerModule, object_name AS objectName,
+                edge_id AS edgeId, request_id AS requestId, committed_state AS committedState,
+                intent_json AS intentJson, receipt_digest AS receiptDigest, committed_at AS committedAt
+         FROM lifecycle_original_commits WHERE original_key = ?`
+      )
+      .get(originalKey) as DurableOriginalCommitRecord | undefined;
+    return row ?? null;
+  } catch (error) {
+    if (error instanceof Error && /no such table: lifecycle_original_commits/i.test(error.message)) {
+      return null;
+    }
+    throw error;
+  }
+}
+
+/** Looks up the durable original commit record by request_id (replaces process-local maps, S-1). */
+export function readDurableOriginalCommitByRequestId(
+  sqlite: Database.Database,
+  requestId: string
+): DurableOriginalCommitRecord | null {
+  try {
+    const row = sqlite
+      .prepare(
+        `SELECT original_key AS originalKey, owner_module AS ownerModule, object_name AS objectName,
+                edge_id AS edgeId, request_id AS requestId, committed_state AS committedState,
+                intent_json AS intentJson, receipt_digest AS receiptDigest, committed_at AS committedAt
+         FROM lifecycle_original_commits WHERE request_id = ? ORDER BY committed_at DESC LIMIT 1`
+      )
+      .get(requestId) as DurableOriginalCommitRecord | undefined;
+    return row ?? null;
+  } catch (error) {
+    if (error instanceof Error && /no such table: lifecycle_original_commits/i.test(error.message)) {
+      return null;
+    }
+    throw error;
+  }
+}
 
 /** Error raised when a P03 registered mutation reply was lost and original-key readback could not verify absence. */
 export class LifecycleCommitUnknownError extends Error {
@@ -21,14 +165,18 @@ export type SingleFileTransactionDecision<TEvidence, TResult> =
 
 /**
  * P03 single-file SQLite commit executor.
- * Ensures evidence read, fail-closed P01 gate verification, and durable state + intent/receipt write
- * happen atomically inside one single-file FULL SQLite transaction.
+ * Ensures evidence read, fail-closed P01 gate verification, and durable state + original intent/receipt
+ * write happen atomically inside one single-file FULL SQLite transaction (S-1).
  */
 export function commitInSingleFileTransaction<TEvidence, TResult>(
   sqlite: Database.Database,
   readEvidence: (sqlite: Database.Database) => SingleFileTransactionDecision<TEvidence, TResult>,
   verifyGate: (evidence: TEvidence) => void,
-  commitDurableState: (sqlite: Database.Database, evidence: TEvidence) => TResult
+  commitDurableState: (sqlite: Database.Database, evidence: TEvidence) => TResult,
+  recordOriginalCommit?: (
+    evidence: TEvidence,
+    result: TResult
+  ) => DurableOriginalCommitInput | null | undefined
 ): TResult {
   const run = (): TResult => {
     const decision = readEvidence(sqlite);
@@ -36,7 +184,14 @@ export function commitInSingleFileTransaction<TEvidence, TResult>(
       return decision.value;
     }
     verifyGate(decision.evidence);
-    return commitDurableState(sqlite, decision.evidence);
+    const result = commitDurableState(sqlite, decision.evidence);
+    if (recordOriginalCommit) {
+      const record = recordOriginalCommit(decision.evidence, result);
+      if (record) {
+        recordDurableOriginalCommitInTransaction(sqlite, record);
+      }
+    }
+    return result;
   };
   if (sqlite.inTransaction) {
     return run();

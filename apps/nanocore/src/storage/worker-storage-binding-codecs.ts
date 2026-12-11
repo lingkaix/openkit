@@ -122,6 +122,7 @@ export const ControlWorkerStorageInputSchema = z.discriminatedUnion('kind', [
       createOriginPhysicalEpoch: NanoHostPhysicalEpochSchema.optional(),
       divertToStopping: z.boolean().optional(),
       idleExpiresAt: z.string().optional(),
+      receiptDigest: z.string().min(1).optional(),
       sandboxBindingRef: identity,
       targets: z.array(target),
     })

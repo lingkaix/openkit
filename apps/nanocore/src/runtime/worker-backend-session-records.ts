@@ -1168,7 +1168,6 @@ export function pinNanoHostOriginalReservation(
       (input.attachment.volumeId !== input.attachment.storageRef ||
         input.attachment.volumeGeneration !== input.attachment.attachmentGeneration)) ||
     anchor.state !== 'materializing' ||
-    anchor.originalPlacement ||
     anchor.workspaceId !== input.workspaceId ||
     anchor.agentSessionId !== input.agentSessionId ||
     anchor.threadId !== input.threadId ||
@@ -1210,6 +1209,11 @@ export function pinNanoHostOriginalReservation(
     originalEpoch: anchor.originPhysicalEpoch,
   });
   validateOriginalPlacementBinding(placement, anchor);
+  if (anchor.originalPlacement) {
+    // S-1: idempotent retry accepts an identical originalPlacement end-to-end.
+    if (canonicalJsonText(anchor.originalPlacement) === canonicalJsonText(placement)) return;
+    throw new BackendSessionRefusal('Original Sandbox placement conflicts with its durable lease.');
+  }
   if (
     readNanoHostOriginalPlacementForSandbox(owner, {
       workspaceId: anchor.workspaceId,

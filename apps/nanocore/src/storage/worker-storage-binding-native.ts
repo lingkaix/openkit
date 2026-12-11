@@ -83,6 +83,7 @@ function applyLocalWorkerStorageBinding(
             sandboxCompatibilityKey: alloc.sandboxCompatibilityKey,
             imageDigest: alloc.imageDigest,
             createRequestId: alloc.createRequestId,
+            storageRef: binding.storageRef,
             allocDeadlineAt: alloc.allocDeadlineAt,
             maxActiveTurns: alloc.maxActiveTurns,
             timestamp: now,
@@ -118,6 +119,7 @@ function applyLocalWorkerStorageBinding(
               : {}),
             outcome: input.divertToStopping ? 'stopping' : 'ready',
             liveAuthority: !input.divertToStopping,
+            ...(input.receiptDigest ? { receiptDigest: input.receiptDigest } : {}),
             ...(input.idleExpiresAt ? { idleExpiresAt: input.idleExpiresAt } : {}),
             timestamp: now,
           });

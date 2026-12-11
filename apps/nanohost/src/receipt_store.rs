@@ -101,6 +101,16 @@ pub(crate) enum CreateAdmission {
     Replay(CreateOutcome),
 }
 
+/// Durable stop admission either authorizes first teardown or replays settled proof (r07, G5).
+pub(crate) enum StopAdmission {
+    First,
+    Replay {
+        storage_ref: String,
+        attachment_generation: u64,
+        outcome_digest: String,
+    },
+}
+
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct StoreIdentity {
@@ -299,6 +309,90 @@ impl ReceiptStore {
             }
             Err(error) => Err(error),
         }
+    }
+
+    /// Commits durable Stop retirement admission keyed by original tuple before mutation (r07, G5).
+    pub(crate) fn admit_stop(
+        &mut self,
+        request_id: &str,
+        origin_epoch: &str,
+        sandbox_id: &str,
+        incarnation_id: &str,
+        storage_ref: &str,
+        attachment_generation: u64,
+    ) -> io::Result<StopAdmission> {
+        self.check_identity()?;
+        if origin_epoch != self.identity.current_physical_epoch
+            || !hex_id(request_id)
+            || !valid_id(sandbox_id)
+            || !valid_id(incarnation_id)
+            || !valid_id(storage_ref)
+            || !(1..=9_007_199_254_740_991).contains(&attachment_generation)
+            || self.identity.retired_in_current_epoch.contains(request_id)
+            || !is_missing(&self.staging_path(request_id))?
+        {
+            return Err(invalid());
+        }
+        let record = ReceiptRecord {
+            schema_version: 1,
+            request_id: request_id.to_owned(),
+            operation: "sandbox.delete".to_owned(),
+            attempt_id: incarnation_id.to_owned(),
+            identity_id: self.identity.identity_id.clone(),
+            deployment_id: self.identity.deployment_id.clone(),
+            origin_physical_epoch: origin_epoch.to_owned(),
+            sandbox_id: sandbox_id.to_owned(),
+            storage_ref: storage_ref.to_owned(),
+            attachment_generation,
+            outcome: None,
+            extensions: serde_json::Map::new(),
+        };
+        match self.read_record(request_id) {
+            Ok(mut previous) => {
+                let outcome = previous.outcome.take();
+                previous.extensions.clear();
+                if previous != record {
+                    return Err(invalid());
+                }
+                match outcome {
+                    Some(CreateOutcome::Created { outcome_digest }) => Ok(StopAdmission::Replay {
+                        storage_ref: previous.storage_ref,
+                        attachment_generation: previous.attachment_generation,
+                        outcome_digest,
+                    }),
+                    None => Ok(StopAdmission::First),
+                    Some(CreateOutcome::EffectFailed { .. }) => Err(invalid()),
+                }
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                self.write_record(&record)?;
+                Ok(StopAdmission::First)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Persists proved Stop retirement evidence before replying on any connection (r07, G5).
+    pub(crate) fn settle_stop(&self, request_id: &str, outcome_digest: &str) -> io::Result<()> {
+        self.check_identity()?;
+        if self.identity.retired_in_current_epoch.contains(request_id) {
+            return Err(invalid());
+        }
+        let mut record = self.read_record(request_id)?;
+        let outcome = CreateOutcome::Created {
+            outcome_digest: outcome_digest.to_owned(),
+        };
+        if record.operation != "sandbox.delete"
+            || record.origin_physical_epoch != self.identity.current_physical_epoch
+            || !outcome.is_valid()
+        {
+            return Err(invalid());
+        }
+        if record.outcome.is_some() {
+            return Ok(());
+        }
+        record.outcome = Some(outcome);
+        self.write_record(&record)
     }
 
     /// Persists a proved outcome before the caller can publish it on any connection.
@@ -522,7 +616,7 @@ impl ReceiptStore {
         let record: ReceiptRecord = read_json(&self.record_path(key), Some(MAX_RECEIPT_BYTES))?;
         if record.schema_version != 1
             || record.request_id != key
-            || record.operation != "sandbox.create"
+            || (record.operation != "sandbox.create" && record.operation != "sandbox.delete")
             || record.identity_id != self.identity.identity_id
             || record.deployment_id != self.identity.deployment_id
             || !crate::nanocore_session::is_physical_epoch(&record.origin_physical_epoch)

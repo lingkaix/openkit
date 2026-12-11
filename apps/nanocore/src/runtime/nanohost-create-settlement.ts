@@ -396,6 +396,7 @@ async function applyCreateStorage(
       sandboxBindingRef: subject.anchor.sandboxBindingRef,
       targets: activeTargets,
       createOriginPhysicalEpoch: subject.create.originPhysicalEpoch,
+      receiptDigest: outcome.outcomeDigest,
       ...(liveAuthorized ? {} : { divertToStopping: true }),
     };
     if (recoveryStorage) {

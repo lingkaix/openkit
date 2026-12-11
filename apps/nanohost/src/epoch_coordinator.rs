@@ -2464,6 +2464,22 @@ impl EpochCoordinator {
         self.stop_selected_incarnation(id, origin, name, false)
     }
 
+    /// Projects the original storage tuple for an admitted incarnation before stop (r07, G5).
+    pub(crate) fn admitted_storage(
+        &self,
+        id: &str,
+        origin: &str,
+    ) -> Option<&StorageAttachmentRequest> {
+        if origin != self.physical_epoch {
+            return None;
+        }
+        self.incarnation_bindings()?
+            .admitted
+            .as_ref()
+            .filter(|entry| entry.id == id)
+            .map(|entry| &entry.storage)
+    }
+
     /// Projects the original storage tuple after the exact Stop returned a detach readback.
     pub(crate) fn stopped_storage(
         &self,

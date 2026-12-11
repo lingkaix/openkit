@@ -397,3 +397,17 @@ CREATE INDEX `worker_storage_contributors_audience_idx` ON `worker_storage_contr
 CREATE INDEX `worker_storage_contributors_generation_idx` ON `worker_storage_contributors` (`storage_ref`,`attachment_generation`);
 --> statement-breakpoint
 CREATE INDEX `worker_storage_contributors_slot_idx` ON `worker_storage_contributors` (`storage_ref`,`work_slot_ref`);
+--> statement-breakpoint
+CREATE TABLE `lifecycle_original_commits` (
+	`original_key` text PRIMARY KEY NOT NULL,
+	`owner_module` text NOT NULL,
+	`object_name` text NOT NULL,
+	`edge_id` text,
+	`request_id` text,
+	`committed_state` text NOT NULL,
+	`intent_json` text NOT NULL,
+	`receipt_digest` text NOT NULL,
+	`committed_at` text NOT NULL
+);
+--> statement-breakpoint
+CREATE INDEX `lifecycle_original_commits_request_idx` ON `lifecycle_original_commits` (`request_id`);

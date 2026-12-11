@@ -1584,7 +1584,7 @@ where
     let readiness_body = Bytes::from(format!(
         concat!(
             r#"{{"physicalEpoch":"{}","receiptStoreId":"{}","#,
-            r#""freshEmpty":true,"predecessorFenced":true,"ready":true,"#,
+            r#""freshEmpty":true,"predecessorFenced":true,"ready":true,"deleteRepeat":true,"#,
             r#""hostSequence":1,"liveSandboxes":[],"liveMounts":[]}}"#
         ),
         physical_epoch, receipt_store_id

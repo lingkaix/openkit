@@ -4,6 +4,7 @@ import {
   getWorkerStorageBinding,
   type WorkerStorageBinding,
 } from '../runtime/worker-storage-binding-records.js';
+import { readDurableOriginalCommitByKey } from './lifecycle-commit-p03.js';
 
 export interface OriginalAllocationReadbackKey {
   readonly storageRef: string;
@@ -65,35 +66,46 @@ export function isSandboxReadyByBinding(
 }
 
 /**
- * Reads back a coupled Volume(V1) + Sandbox(Allocating) commit by its original Create key.
- * Used for both idempotent retry inside the deciding transaction and original-key readback
- * after an unknown P03 Worker post (A3).
+ * Reads back a coupled Volume(V1) + Sandbox(Allocating) commit directly from its durable
+ * original commit record (lifecycle_original_commits) by original Create key (A3, S-1).
+ * Never infers commit solely from current Sandbox/Volume rows.
  */
 export function readCommittedAllocationByCreateKey(
   sqlite: Database.Database,
   key: OriginalAllocationReadbackKey
 ): OriginalKeyReadback<WorkerStorageBinding> {
+  const original = readDurableOriginalCommitByKey(sqlite, `create:${key.createRequestId}`);
+  const binding = getWorkerStorageBinding({ sqlite }, { storageRef: key.storageRef });
+
+  if (original) {
+    try {
+      const intent = JSON.parse(original.intentJson) as {
+        readonly sandboxRuntimeId?: string;
+        readonly sandboxBindingRef?: string;
+        readonly createRequestId?: string;
+        readonly storageRef?: string;
+      };
+      const intentMatches =
+        intent.sandboxRuntimeId === key.sandboxRuntimeId &&
+        intent.sandboxBindingRef === key.sandboxBindingRef &&
+        intent.createRequestId === key.createRequestId &&
+        (intent.storageRef === undefined || intent.storageRef === key.storageRef);
+      if (!intentMatches) {
+        return { kind: 'unknown', holdExit: 'allocation_original_key_conflict' };
+      }
+      if (binding) {
+        return { kind: 'committed', value: binding };
+      }
+      return { kind: 'unknown', holdExit: 'allocation_original_binding_missing' };
+    } catch {
+      return { kind: 'unknown', holdExit: 'allocation_original_record_unreadable' };
+    }
+  }
+
   const sandboxRow = selectSandboxRow(sqlite, {
     createRequestId: key.createRequestId,
     sandboxRuntimeId: key.sandboxRuntimeId,
   });
-  const binding = getWorkerStorageBinding({ sqlite }, { storageRef: key.storageRef });
-
-  const sandboxMatches =
-    sandboxRow !== undefined &&
-    sandboxRow.sandboxRuntimeId === key.sandboxRuntimeId &&
-    sandboxRow.sandboxBindingRef === key.sandboxBindingRef &&
-    sandboxRow.createRequestId === key.createRequestId;
-  const bindingMatches =
-    binding !== null &&
-    binding.state === 'attached' &&
-    binding.currentSandboxBindingRef === key.sandboxBindingRef &&
-    (key.expectedGeneration === undefined ||
-      binding.attachmentGeneration === key.expectedGeneration);
-
-  if (sandboxMatches && bindingMatches) {
-    return { kind: 'committed', value: binding };
-  }
   if (!sandboxRow && (!binding || binding.currentSandboxBindingRef !== key.sandboxBindingRef)) {
     return { kind: 'verified_absent' };
   }

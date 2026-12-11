@@ -38,6 +38,7 @@ export interface SandboxAllocationInput {
   readonly sandboxCompatibilityKey: string;
   readonly imageDigest: string;
   readonly createRequestId: string;
+  readonly storageRef?: string;
   readonly allocDeadlineAt: string;
   readonly maxActiveTurns: number;
   readonly timestamp: string;
@@ -157,7 +158,23 @@ export function allocateSandboxInTransaction(
         input.createRequestId,
         input.allocDeadlineAt
       );
-    }
+    },
+    () => ({
+      originalKey: `create:${input.createRequestId}`,
+      ownerModule: 'Execution' as const,
+      objectName: 'Sandbox',
+      requestId: input.createRequestId,
+      committedState: 'Allocating',
+      intent: {
+        sandboxRuntimeId: input.sandboxRuntimeId,
+        sandboxBindingRef: input.sandboxBindingRef,
+        runtimeTargetId: input.runtimeTargetId,
+        originPhysicalEpoch: input.originPhysicalEpoch,
+        createRequestId: input.createRequestId,
+        ...(input.storageRef ? { storageRef: input.storageRef } : {}),
+      },
+      committedAt: input.timestamp,
+    })
   );
 }
 
@@ -175,6 +192,7 @@ export function settleAllocatedSandboxInTransaction(
     readonly originPhysicalEpoch?: string;
     readonly outcome: 'ready' | 'stopping' | 'stopped' | 'lost';
     readonly liveAuthority?: boolean;
+    readonly receiptDigest?: string;
     readonly idleExpiresAt?: string;
     readonly stopDeadlineAt?: string;
     readonly timestamp: string;
@@ -186,7 +204,8 @@ export function settleAllocatedSandboxInTransaction(
       const row = db
         .prepare(
           `SELECT sandbox_runtime_id AS sandboxRuntimeId, lifecycle_state AS lifecycleState,
-                  origin_physical_epoch AS originPhysicalEpoch
+                  origin_physical_epoch AS originPhysicalEpoch,
+                  create_request_id AS createRequestId
            FROM sandbox_runtime_records WHERE sandbox_binding_ref = ?`
         )
         .get(input.sandboxBindingRef) as
@@ -194,6 +213,7 @@ export function settleAllocatedSandboxInTransaction(
             readonly sandboxRuntimeId: string;
             readonly lifecycleState: string;
             readonly originPhysicalEpoch: string;
+            readonly createRequestId: string | null;
           }
         | undefined;
       if (!row || row.lifecycleState !== 'allocating') {
@@ -312,7 +332,37 @@ export function settleAllocatedSandboxInTransaction(
         input.timestamp,
         row.sandboxRuntimeId
       );
-    }
+    },
+    ({ row, effectiveOutcome }) => ({
+      originalKey: `create-settle:${row.sandboxRuntimeId}`,
+      ownerModule: 'Execution' as const,
+      objectName: 'Sandbox',
+      edgeId:
+        effectiveOutcome === 'ready'
+          ? 'S1'
+          : effectiveOutcome === 'stopping'
+            ? 'S2'
+            : effectiveOutcome === 'stopped'
+              ? 'S12'
+              : 'S3',
+      requestId: row.createRequestId,
+      committedState:
+        effectiveOutcome === 'ready'
+          ? 'Ready'
+          : effectiveOutcome === 'stopping'
+            ? 'Stopping'
+            : effectiveOutcome === 'stopped'
+              ? 'Stopped'
+              : 'Lost',
+      intent: {
+        sandboxRuntimeId: row.sandboxRuntimeId,
+        sandboxBindingRef: input.sandboxBindingRef,
+        originPhysicalEpoch: row.originPhysicalEpoch,
+        outcome: effectiveOutcome,
+      },
+      ...(input.receiptDigest ? { receiptDigest: input.receiptDigest } : {}),
+      committedAt: input.timestamp,
+    })
   );
 }
 
@@ -861,4 +911,236 @@ export function abandonQuarantinedVolumeInTransaction(
       }
     }
   );
+}
+
+const DELETE_REPEAT_BASE_BACKOFF_MS = 500;
+const DELETE_REPEAT_MAX_BACKOFF_MS = 8_000;
+
+export type SandboxDeleteRepeatDecision =
+  | {
+      readonly kind: 'dispatch';
+      readonly sandboxRuntimeId: string;
+      readonly stopRequestId: string;
+      readonly repeatCount: number;
+      readonly nextRepeatAt: string;
+      readonly stopDeadlineAt: string;
+    }
+  | { readonly kind: 'wait'; readonly nextRepeatAt: string }
+  | { readonly kind: 'result_only_fallback'; readonly reason: 'capability_absent' | 'epoch_changed' }
+  | { readonly kind: 'expired_to_lost' }
+  | { readonly kind: 'inactive' };
+
+/**
+ * Reserves one durable delete_repeat send before wire write (r08, G4).
+ * Enforces Host Online on origin_physical_epoch, Host deleteRepeat capability (else Option A
+ * result-only fallback), stop_deadline_at (else S10 -> Lost), and capped backoff while keeping
+ * the original Stopping row eligible across subsequent windows after retry-window packet loss.
+ */
+export function reserveSandboxDeleteRepeatInTransaction(
+  sqlite: Database.Database,
+  input: {
+    readonly sandboxRuntimeId: string;
+    readonly deleteRepeatSupported: boolean;
+    readonly now: string;
+  }
+): SandboxDeleteRepeatDecision {
+  return commitInSingleFileTransaction(
+    sqlite,
+    (db) => {
+      const row = db
+        .prepare(
+          `SELECT sandbox_runtime_id AS sandboxRuntimeId, runtime_target_id AS runtimeTargetId,
+                  origin_physical_epoch AS originPhysicalEpoch, lifecycle_state AS lifecycleState,
+                  stop_request_id AS stopRequestId, stop_deadline_at AS stopDeadlineAt,
+                  delete_repeat_count AS deleteRepeatCount,
+                  delete_next_repeat_at AS deleteNextRepeatAt
+           FROM sandbox_runtime_records WHERE sandbox_runtime_id = ?`
+        )
+        .get(input.sandboxRuntimeId) as
+        | {
+            readonly sandboxRuntimeId: string;
+            readonly runtimeTargetId: string;
+            readonly originPhysicalEpoch: string;
+            readonly lifecycleState: string;
+            readonly stopRequestId: string | null;
+            readonly stopDeadlineAt: string | null;
+            readonly deleteRepeatCount: number;
+            readonly deleteNextRepeatAt: string | null;
+          }
+        | undefined;
+      if (!row || row.lifecycleState !== 'closing' || !row.stopRequestId) {
+        return { kind: 'idempotent', value: { kind: 'inactive' } as SandboxDeleteRepeatDecision };
+      }
+      if (row.stopDeadlineAt && Date.parse(input.now) >= Date.parse(row.stopDeadlineAt)) {
+        return {
+          kind: 'proceed',
+          evidence: {
+            mode: 'expire' as 'expire' | 'repeat',
+            row,
+            targetEpoch: row.originPhysicalEpoch,
+          },
+        };
+      }
+      if (!input.deleteRepeatSupported) {
+        return {
+          kind: 'idempotent',
+          value: {
+            kind: 'result_only_fallback',
+            reason: 'capability_absent',
+          } as SandboxDeleteRepeatDecision,
+        };
+      }
+      const target = db
+        .prepare(
+          `SELECT ready, predecessor_fenced AS predecessorFenced, physical_epoch AS physicalEpoch
+           FROM nanohost_runtime_targets WHERE target_id = ?`
+        )
+        .get(row.runtimeTargetId) as
+        | {
+            readonly ready: 0 | 1;
+            readonly predecessorFenced: 0 | 1;
+            readonly physicalEpoch: string | null;
+          }
+        | undefined;
+      if (
+        !target ||
+        target.ready !== 1 ||
+        target.predecessorFenced !== 1 ||
+        target.physicalEpoch !== row.originPhysicalEpoch
+      ) {
+        return {
+          kind: 'idempotent',
+          value: {
+            kind: 'result_only_fallback',
+            reason: 'epoch_changed',
+          } as SandboxDeleteRepeatDecision,
+        };
+      }
+      if (
+        row.deleteNextRepeatAt &&
+        Date.parse(input.now) < Date.parse(row.deleteNextRepeatAt)
+      ) {
+        return {
+          kind: 'idempotent',
+          value: { kind: 'wait', nextRepeatAt: row.deleteNextRepeatAt } as SandboxDeleteRepeatDecision,
+        };
+      }
+      return {
+        kind: 'proceed',
+        evidence: { mode: 'repeat' as const, row, targetEpoch: target.physicalEpoch },
+      };
+    },
+    ({ mode, row, targetEpoch }) => {
+      if (mode === 'expire') {
+        verifyLifecycleGate({
+          ownerModule: 'Execution',
+          object: 'Sandbox',
+          edgeId: 'S10',
+          originalKey: row.sandboxRuntimeId,
+          currentState: 'Stopping',
+          nextState: 'Lost',
+          versionEvidence: {
+            kind: 'generation',
+            expected: row.originPhysicalEpoch,
+            actual: targetEpoch,
+          },
+          liveAuthority: true,
+        });
+        return;
+      }
+      verifyObjectFactGate({
+        ownerModule: 'Execution',
+        object: 'Sandbox',
+        originalKey: row.sandboxRuntimeId,
+        versionEvidence: {
+          kind: 'generation',
+          expected: row.originPhysicalEpoch,
+          actual: targetEpoch,
+        },
+        liveAuthority: true,
+      });
+    },
+    (db, { mode, row }) => {
+      if (mode === 'expire') {
+        db.prepare(
+          `UPDATE sandbox_runtime_records
+           SET lifecycle_state = 'lost', health_state = 'unknown', drain_state = 'draining',
+               cleanup_state = 'unknown', updated_at = ?
+           WHERE sandbox_runtime_id = ? AND lifecycle_state = 'closing'`
+        ).run(input.now, row.sandboxRuntimeId);
+        return { kind: 'expired_to_lost' } as SandboxDeleteRepeatDecision;
+      }
+      const nextCount = row.deleteRepeatCount + 1;
+      const backoffMs = Math.min(
+        DELETE_REPEAT_BASE_BACKOFF_MS * 2 ** Math.min(row.deleteRepeatCount, 10),
+        DELETE_REPEAT_MAX_BACKOFF_MS
+      );
+      const stopDeadlineAt =
+        row.stopDeadlineAt ?? addIsoOffset(input.now, DEFAULT_STOP_DEADLINE_MS);
+      const candidateNextMs = Date.parse(input.now) + backoffMs;
+      const deadlineMs = Date.parse(stopDeadlineAt);
+      const nextRepeatAt = new Date(
+        Number.isFinite(deadlineMs) ? Math.min(candidateNextMs, deadlineMs) : candidateNextMs
+      ).toISOString();
+      db.prepare(
+        `UPDATE sandbox_runtime_records
+         SET delete_repeat_count = ?, delete_next_repeat_at = ?,
+             first_send_state = 'sent', stop_deadline_at = ?, updated_at = ?
+         WHERE sandbox_runtime_id = ? AND lifecycle_state = 'closing'
+           AND delete_repeat_count = ?`
+      ).run(
+        nextCount,
+        nextRepeatAt,
+        stopDeadlineAt,
+        input.now,
+        row.sandboxRuntimeId,
+        row.deleteRepeatCount
+      );
+      return {
+        kind: 'dispatch',
+        sandboxRuntimeId: row.sandboxRuntimeId,
+        stopRequestId: row.stopRequestId!,
+        repeatCount: nextCount,
+        nextRepeatAt,
+        stopDeadlineAt,
+      };
+    }
+  );
+}
+
+/** Lists all Stopping Sandboxes still eligible for level-triggered delete_repeat on this Epoch (G4). */
+export function listEligibleSandboxDeleteRepeats(
+  sqlite: Database.Database,
+  input: {
+    readonly runtimeTargetId: string;
+    readonly originPhysicalEpoch: string;
+    readonly now: string;
+  }
+): Array<{
+  readonly sandboxRuntimeId: string;
+  readonly sandboxBindingRef: string;
+  readonly stopRequestId: string;
+  readonly deleteRepeatCount: number;
+  readonly deleteNextRepeatAt: string | null;
+  readonly stopDeadlineAt: string | null;
+}> {
+  return sqlite
+    .prepare(
+      `SELECT sandbox_runtime_id AS sandboxRuntimeId, sandbox_binding_ref AS sandboxBindingRef,
+              stop_request_id AS stopRequestId, delete_repeat_count AS deleteRepeatCount,
+              delete_next_repeat_at AS deleteNextRepeatAt, stop_deadline_at AS stopDeadlineAt
+       FROM sandbox_runtime_records
+       WHERE runtime_target_id = ? AND origin_physical_epoch = ?
+         AND lifecycle_state = 'closing' AND stop_request_id IS NOT NULL
+         AND (stop_deadline_at IS NULL OR stop_deadline_at > ?)
+       ORDER BY created_at ASC`
+    )
+    .all(input.runtimeTargetId, input.originPhysicalEpoch, input.now) as Array<{
+    readonly sandboxRuntimeId: string;
+    readonly sandboxBindingRef: string;
+    readonly stopRequestId: string;
+    readonly deleteRepeatCount: number;
+    readonly deleteNextRepeatAt: string | null;
+    readonly stopDeadlineAt: string | null;
+  }>;
 }
