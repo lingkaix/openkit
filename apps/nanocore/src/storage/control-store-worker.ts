@@ -419,7 +419,6 @@ import {
   verifyNanoHostStagedEpochInvalidation,
 } from './nanohost-epoch-invalidation-native.js';
 import type { NanoHostEpochKernelReply } from './nanohost-epoch-kernel-codecs.js';
-import { readUntouchedNanoHostPreparation } from './nanohost-preparation-reuse.js';
 import {
   applyNanoHostCleanupOnlyMutation,
   applyNanoHostRecoveryMutation,
@@ -2794,7 +2793,7 @@ function requestLanes(owner: OwnedDatabase, request: WriteCommand): ReadonlySet<
     pending(input.pending);
   };
   const journal = (input: Extract<WriteCommand, { operation: 'journal' }>['input']) => {
-    if (input.kind === 'cancel-untouched-preparation' || input.kind === 'retain-original-stop') {
+    if (input.kind === 'retain-original-stop') {
       lanes.add(input.turnId);
       return;
     }
@@ -3745,27 +3744,7 @@ const transactionHandlers: {
                 )
             );
           })()
-        : input.kind === 'cancel-untouched-preparation'
-          ? (() => {
-              if (!request.nanoHostPeers) throw new ControlProductPreconditionError();
-              return withWorkspaceNanoHostProof(
-                workspace,
-                request.nanoHostPeers,
-                ({ core, native }) => {
-                  const decision = readUntouchedNanoHostPreparation(core, native, workspace, input);
-                  if (decision === 'cancelled') return 'true';
-                  if (!decision) return 'false';
-                  applyControlExecutionJournal(
-                    workspace,
-                    { kind: 'settle', inputJson: encodeExecutionJournalValue(decision) },
-                    requireOriginalWorkspaceTurnOwner,
-                    true
-                  );
-                  return 'true';
-                }
-              );
-            })()
-          : applyControlExecutionJournal(workspace, input, requireOriginalWorkspaceTurnOwner);
+        : applyControlExecutionJournal(workspace, input, requireOriginalWorkspaceTurnOwner);
     return {
       version: CONTROL_WORKER_VERSION,
       id: request.id,

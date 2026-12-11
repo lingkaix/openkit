@@ -5362,7 +5362,6 @@
       "apps/nanocore/src/runtime/execution-journal.ts|ControlExecutionJournalInput": 1,
       "apps/nanocore/src/runtime/execution-journal.ts|createExecutionStepJournalReader": 1,
       "apps/nanocore/src/runtime/execution-journal.ts|decodeExecutionJournalIntent": 1,
-      "apps/nanocore/src/runtime/execution-journal.ts|hasCancelledNanoHostPreparation": 1,
       "apps/nanocore/src/runtime/execution-journal.ts|readExecutionJournalInvocation": 1,
       "apps/nanocore/src/runtime/execution-journal.ts|readExecutionJournalRoot": 1,
       "apps/nanocore/src/runtime/execution-step-journal.ts|ExecutionStepKind": 1,
@@ -6067,7 +6066,6 @@
       "apps/nanocore/src/storage/nanohost-epoch-invalidation-native.ts|verifyNanoHostRetiringPlacement": 1,
       "apps/nanocore/src/storage/nanohost-epoch-invalidation-native.ts|verifyNanoHostStagedEpochInvalidation": 1,
       "apps/nanocore/src/storage/nanohost-epoch-kernel-codecs.ts|NanoHostEpochKernelReply": 1,
-      "apps/nanocore/src/storage/nanohost-preparation-reuse.ts|readUntouchedNanoHostPreparation": 1,
       "apps/nanocore/src/storage/nanohost-recovery-native.ts|NanoHostRecoveryRefusal": 1,
       "apps/nanocore/src/storage/nanohost-recovery-native.ts|applyNanoHostCleanupOnlyMutation": 1,
       "apps/nanocore/src/storage/nanohost-recovery-native.ts|applyNanoHostRecoveryMutation": 1,
@@ -6439,19 +6437,6 @@
       "apps/nanocore/src/storage/storage-owner.ts|StorageReceipt": 1,
       "apps/nanocore/src/storage/storage-owner.ts|StorageResult": 1,
       "apps/nanocore/src/storage/storage-owner.ts|StorageStatus": 1
-    },
-    "apps/nanocore/src/storage/nanohost-preparation-reuse.ts": {
-      "apps/nanocore/src/runtime/aep-snapshot-ledger.ts|agentSessionCompatibilityKeyFromPackage": 1,
-      "apps/nanocore/src/runtime/aep-snapshot-ledger.ts|findNamedAgentEnvironmentPackageSnapshot": 1,
-      "apps/nanocore/src/runtime/nanohost-compatibility.ts|nanoHostHarnessCompatibilityKey": 1,
-      "apps/nanocore/src/runtime/nanohost-compatibility.ts|nanoHostSandboxCompatibilityKey": 1,
-      "apps/nanocore/src/runtime/nanohost-runtime-target-records.ts|getNanoHostRuntimeTarget": 1,
-      "apps/nanocore/src/storage/control-store-product-records.ts|readProduct": 1,
-      "apps/nanocore/src/storage/db.ts|CoreDb": 1,
-      "apps/nanocore/src/storage/db.ts|WorkspaceDb": 1,
-      "apps/nanocore/src/storage/storage-owner.ts|storageRequestId": 1,
-      "apps/nanocore/src/storage/workspace-file-records.ts|AgentSessionRecordSchema": 1,
-      "apps/nanocore/src/storage/workspace-handoff-read.ts|requireCompleteBackendWorkspaceHandleHandoff": 1
     },
     "apps/nanocore/src/storage/nanohost-recovery-native.ts": {
       "apps/nanocore/src/runtime/nanohost-runtime-target-records.ts|NanoHostRuntimeTargetRecord": 1,
@@ -10555,7 +10540,6 @@
       "apps/nanocore/src/storage/nanohost-core-reads.ts": 1,
       "apps/nanocore/src/storage/nanohost-epoch-invalidation-native.ts": 1,
       "apps/nanocore/src/storage/nanohost-epoch-kernel-codecs.ts": 1,
-      "apps/nanocore/src/storage/nanohost-preparation-reuse.ts": 1,
       "apps/nanocore/src/storage/nanohost-recovery-native.ts": 1,
       "apps/nanocore/src/storage/nanohost-simulator-final.ts": 1,
       "apps/nanocore/src/storage/nanohost-submitted-lease.ts": 1,
@@ -10733,11 +10717,6 @@
     },
     "apps/nanocore/src/storage/nanohost-observation.ts": {
       "apps/nanocore/src/operation-error.ts": 1
-    },
-    "apps/nanocore/src/storage/nanohost-preparation-reuse.ts": {
-      "apps/nanocore/src/runtime/aep-snapshot-ledger.ts": 1,
-      "apps/nanocore/src/storage/workspace-file-records.ts": 1,
-      "apps/nanocore/src/storage/workspace-handoff-read.ts": 1
     },
     "apps/nanocore/src/storage/nanohost-recovery-native.ts": {
       "apps/nanocore/src/storage/workspace-handoff-read.ts": 1

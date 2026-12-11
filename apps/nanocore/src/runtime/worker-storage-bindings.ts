@@ -215,7 +215,19 @@ function readAttachmentBinding(
   return binding;
 }
 
-/** Creates and reserves the first attachment as one atomic native tuple; no idle partial association is published. */
+export interface SandboxVolumeAllocationInput {
+  readonly sandboxRuntimeId: string;
+  readonly sandboxBindingRef: string;
+  readonly sandboxIntegrationBindingRef: string;
+  readonly sandboxCompatibilityKey: string;
+  readonly originPhysicalEpoch: string;
+  readonly imageDigest: string;
+  readonly createRequestId: string;
+  readonly allocDeadlineAt: string;
+  readonly maxActiveTurns: number;
+}
+
+/** Creates and attaches the first Volume together with Sandbox(Allocating) in one atomic Deployment transaction. */
 export async function createAndReserveWorkerStorageAttachment(
   coreDb: CoreDb,
   input: Omit<
@@ -247,7 +259,7 @@ export async function createAndReserveWorkerStorageAttachment(
   );
 }
 
-/** Publishes the existing exact reserveWorkerStorageAttachment transition after its covering FULL acknowledgement. */
+/** Publishes the V1 (Ready -> Attached) Volume transition and optional Sandbox(Allocating) in one FULL transaction. */
 export async function reserveWorkerStorageAttachment(
   coreDb: CoreDb,
   input: WorkerStorageSelectionInput & {
@@ -255,6 +267,8 @@ export async function reserveWorkerStorageAttachment(
     readonly now?: string;
     readonly reuseWorkSlotRef?: string;
     readonly runtimeTargetId: string;
+    readonly sandboxBindingRef?: string;
+    readonly sandboxAllocation?: SandboxVolumeAllocationInput;
   },
   owner?: AdmittedWorkerStorageAttachment
 ): Promise<WorkerStorageBinding> {
@@ -372,13 +386,15 @@ export async function releaseWorkerStorageAttachment(
   return client.workerStorageBinding(database, { ...snapshot, kind: 'release' });
 }
 
-/** Publishes the existing exact markWorkerStorageAttachmentUnknown transition after its covering FULL acknowledgement. */
+/** Publishes the V3 (Attached -> Lost) Volume transition after its covering FULL acknowledgement. */
 export async function markWorkerStorageAttachmentUnknown(
   coreDb: CoreDb,
   input: {
     readonly attachmentGeneration: number;
+    readonly clearOccupant?: boolean;
     readonly expectedRevision: number;
     readonly now?: string;
+    readonly sandboxBindingRef?: string | null;
     readonly storageRef: string;
   },
   admitted?: WriteNanoHostStorageTransition

@@ -16,6 +16,8 @@ export * from './contracts-port.js';
 export * from './errors/error.js';
 export * from './errors/failure-explanation.js';
 export * from './events/envelope.js';
+export * from './lifecycle-commit.js';
+export * from './lifecycle-contract.js';
 export * from './models/actor.js';
 export * from './models/agent.js';
 export * from './models/approval.js';

@@ -927,14 +927,6 @@
       "projection": true
     },
     {
-      "id": "C-T8",
-      "kind": "contract",
-      "member": "T8",
-      "source": "docs/core/lifecycle-contract.json",
-      "writer": "Core Workspace Runtime",
-      "projection": true
-    },
-    {
       "id": "C-T9",
       "kind": "contract",
       "member": "T9",
@@ -5383,11 +5375,6 @@
     {
       "kind": "unmarked-contract",
       "id": "C-T7",
-      "source": "docs/core/lifecycle-contract.json"
-    },
-    {
-      "kind": "unmarked-contract",
-      "id": "C-T8",
       "source": "docs/core/lifecycle-contract.json"
     },
     {

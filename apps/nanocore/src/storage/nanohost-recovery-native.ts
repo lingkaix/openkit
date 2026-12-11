@@ -517,7 +517,7 @@ export function readNanoHostPreparationOccurrence(
   const retained = attachment.state === 'idle' && cleanup?.proof?.occurrence;
   if (
     !retained &&
-    (!['reserved', 'attached', 'unknown'].includes(attachment.state) ||
+    (!['attached', 'unknown'].includes(attachment.state) ||
       attachment.currentAgentSessionId !== session.agentSessionId ||
       attachment.currentThreadId !== session.threadId ||
       (attachment.currentSandboxBindingRef !== null &&

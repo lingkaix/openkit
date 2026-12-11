@@ -159,6 +159,7 @@ import type { WorkerEnvironmentStorageInspection } from '../runtime/worker-envir
 import {
   getWorkerStorageBinding,
   getWorkerStorageBindingForSandbox,
+  markWorkerStorageAttachmentUnknown,
   releaseWorkerStorageAttachment,
 } from '../runtime/worker-storage-binding-records.js';
 import { listWorkspaceReconciliationRecords } from '../runtime/workspace-reconciliation-read.js';
@@ -4749,11 +4750,12 @@ function requireUndeliveredRefusalSuccessor(
   if (
     session.state !== 'cleaned' &&
     (storage.attachmentGeneration !== reservedGeneration ||
-      storage.state !== 'reserved' ||
+      storage.state !== 'attached' ||
       storage.currentAgentSessionId !== attempt.agentSessionId ||
       storage.currentThreadId !== attempt.threadId ||
       storage.currentWorkSlotRef !== workSlotRef ||
-      storage.currentSandboxBindingRef !== null)
+      (storage.currentSandboxBindingRef !== null &&
+        storage.currentSandboxBindingRef !== attempt.bindingRef))
   )
     throw held('reservation');
 
@@ -6923,19 +6925,14 @@ function applyWorkerRetirementCoverage(
         initializedTargets: activeTargets.map((target) => ({ ...target, initialized: true })),
       });
     } else {
-      const detached = db.sqlite
-        .prepare(`UPDATE worker_storage_bindings SET state='unknown', revision=revision+1,
-        current_agent_session_id=NULL, current_thread_id=NULL, current_work_slot_ref=NULL,
-        current_sandbox_binding_ref=NULL, updated_at=? WHERE storage_ref=? AND revision=?
-        AND attachment_generation=? AND current_sandbox_binding_ref=? AND state IN ('attached','unknown')`)
-        .run(
-          observedAt,
-          storage.storageRef,
-          storage.revision,
-          storage.attachmentGeneration,
-          original.sandboxBindingRef
-        );
-      if (detached.changes !== 1) throw new ControlProductPreconditionError();
+      markWorkerStorageAttachmentUnknown(db, {
+        storageRef: storage.storageRef,
+        expectedRevision: storage.revision,
+        attachmentGeneration: storage.attachmentGeneration,
+        sandboxBindingRef: original.sandboxBindingRef,
+        clearOccupant: true,
+        now: observedAt,
+      });
     }
     db.sqlite
       .prepare(`DELETE FROM sandbox_runtime_records WHERE sandbox_runtime_id=?

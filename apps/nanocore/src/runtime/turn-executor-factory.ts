@@ -736,20 +736,8 @@ function createNanoHostWorkerLifecycleRuntime(
     nanoHostOwner?.state === 'ready' &&
     nanoHostOwner.value.readWorkerCompletion &&
     nanoHostOwner.value.commitCleanupOnly
-      ? async (attempt, authorize, now, finish, readyBinding, unenqueued) => {
-          if (
-            !finish &&
-            attempt.phase === 'closed' &&
-            attempt.terminalCause === 'turn-start-failed' &&
-            attempt.operationId === null &&
-            (await getControlStoreWorkerClient().cancelUntouchedPreparation(
-              coreDb.dataRoot,
-              attempt,
-              authorize
-            ))
-          )
-            return 'untouched-resident';
-          return cleanupNanoHostPreparation(
+      ? async (attempt, authorize, now, finish, readyBinding, unenqueued) =>
+          cleanupNanoHostPreparation(
             coreDb,
             {
               read: nanoHostOwner.value.read,
@@ -765,8 +753,7 @@ function createNanoHostWorkerLifecycleRuntime(
             finish,
             readyBinding,
             unenqueued
-          );
-        }
+          )
       : undefined;
   const turnExecutor =
     env.OPENKIT_INTERNAL_SELF_CHECK_EXECUTOR === '1'
@@ -1145,6 +1132,7 @@ interface LivePartialSandboxMaterialization {
   readonly expectedRevision: number;
   readonly attemptId: string;
   readonly originPhysicalEpoch: string;
+  readonly sandboxBindingRef: string;
   readonly sandboxId: string;
   readonly storageRef: string;
   deleteDispatched: boolean;
@@ -4327,8 +4315,9 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       pendingStorage.storageRef !== partial.storageRef ||
       pendingStorage.attachmentGeneration !== partial.attachmentGeneration ||
       pendingStorage.revision !== partial.expectedRevision ||
-      pendingStorage.state !== 'reserved' ||
-      pendingStorage.currentSandboxBindingRef !== null
+      pendingStorage.state !== 'attached' ||
+      (pendingStorage.currentSandboxBindingRef !== null &&
+        pendingStorage.currentSandboxBindingRef !== partial.sandboxBindingRef)
     ) {
       throw new Error(
         'NanoHost live partial storage reservation does not match cleanup ownership.'
@@ -4418,9 +4407,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       })
     ).filter(
       (binding) =>
-        (binding.state === 'reserved' ||
-          binding.state === 'attached' ||
-          binding.state === 'unknown') &&
+        (binding.state === 'attached' || binding.state === 'unknown') &&
         binding.currentAgentSessionId === session.agentSessionId &&
         binding.currentThreadId === session.threadId &&
         binding.deploymentId === session.deploymentId &&
@@ -6088,6 +6075,28 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
         if (recorded.state !== 'intent' || !recorded.control.authorityRefs.includes(requested))
           throw new Error('NanoHost Create reservation request is unavailable.');
         outbox = requestIntent;
+        const allocPredecessor = readReleasedSandboxRefusalPredecessor(
+          this.coreDb,
+          createAttempt,
+          attemptId
+        );
+        const allocSandboxIdentity = allocPredecessor
+          ? createHash('sha256').update(attemptId).digest('hex').slice(0, 24)
+          : sandboxCompatibilityKey.slice(0, 24);
+        const sandboxAllocation = {
+          sandboxRuntimeId: incarnationId,
+          sandboxBindingRef,
+          sandboxIntegrationBindingRef: `integration-binding-${allocSandboxIdentity}`,
+          sandboxCompatibilityKey,
+          originPhysicalEpoch,
+          imageDigest,
+          createRequestId: requestId,
+          allocDeadlineAt:
+            outbox.control.deadlineUnixNano !== null
+              ? new Date(Number(outbox.control.deadlineUnixNano / 1_000_000n)).toISOString()
+              : new Date(Date.now() + 300_000).toISOString(),
+          maxActiveTurns: this.configuredActiveTurnCapacity(),
+        };
         storageBinding = selectedChoice
           ? await reserveWorkerStorageAttachment(
               this.coreDb,
@@ -6106,6 +6115,8 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
                   ? { reuseWorkSlotRef: selectedChoice.reuseWorkSlotRef }
                   : {}),
                 runtimeTargetId: requireNanoHostRuntimeTargetId(identity),
+                sandboxAllocation,
+                sandboxBindingRef,
                 storageRef: selectedChoice.storageRef,
                 ...(selectedChoice.taskId === undefined ? {} : { taskId: selectedChoice.taskId }),
                 threadId: environmentPackage.scope.threadId,
@@ -6125,6 +6136,8 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
                 purpose: 'work',
                 responsibleUserId,
                 runtimeTargetId: requireNanoHostRuntimeTargetId(identity),
+                sandboxAllocation,
+                sandboxBindingRef,
                 ...(choice?.kind === 'fresh' ? { taskId: choice.taskId } : {}),
                 threadId: environmentPackage.scope.threadId,
                 workspaceId: environmentPackage.scope.workspaceId,
@@ -6164,6 +6177,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
             cleanupProved: true,
             createOriginPhysicalEpoch: originPhysicalEpoch,
             expectedRevision: storageBinding.revision,
+            sandboxBindingRef: storageBinding.currentSandboxBindingRef,
             storageRef: storageBinding.storageRef,
           },
           this.storageTransitionWriter()
@@ -6192,9 +6206,10 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       this.livePartialMaterializations.set(identity.packageSnapshotId, {
         attachmentGeneration: storageBinding.attachmentGeneration,
         deleteDispatched: false,
-        expectedRevision: storageBinding.revision,
+        expectedRevision: attachedStorage.revision,
         attemptId: attemptId,
         originPhysicalEpoch,
+        sandboxBindingRef,
         sandboxId,
         storageRef: storageBinding.storageRef,
       });
@@ -9603,7 +9618,9 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
                 storage.storageRef !== pin.attachment.storageRef ||
                 !('attachmentGeneration' in storage) ||
                 storage.attachmentGeneration !== pin.attachment.attachmentGeneration ||
-                native.liveStorage?.state !== 'reserved' ||
+                native.liveStorage?.state !== 'attached' ||
+                (native.liveStorage.currentSandboxBindingRef !== null &&
+                  native.liveStorage.currentSandboxBindingRef !== attempt.bindingRef) ||
                 native.liveStorage.attachmentGeneration !== pin.attachment.attachmentGeneration ||
                 native.liveStorage.workspaceId !== attempt.workspaceId ||
                 native.liveStorage.runtimeTargetId !== identity.runtimeTargetId ||

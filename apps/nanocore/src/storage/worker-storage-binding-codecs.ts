@@ -49,7 +49,7 @@ export const ControlWorkerStorageResultSchema = z
     revision,
     runtimeTargetId: identity,
     scopeDigest: identity,
-    state: z.enum(['idle', 'reserved', 'attached', 'unknown', 'purge-pending', 'purged']),
+    state: z.enum(['idle', 'attached', 'unknown', 'purge-pending', 'purged']),
     storageRef: identity,
     targets: z.array(target),
     updatedAt: identity,
@@ -71,10 +71,25 @@ const selected = {
   workspaceId: identity,
   authorizedContributorRefs: z.array(identity),
 };
+const sandboxAllocation = z
+  .object({
+    sandboxRuntimeId: identity,
+    sandboxBindingRef: identity,
+    sandboxIntegrationBindingRef: identity,
+    sandboxCompatibilityKey: identity,
+    originPhysicalEpoch: NanoHostPhysicalEpochSchema,
+    imageDigest: identity,
+    createRequestId: identity,
+    allocDeadlineAt: identity,
+    maxActiveTurns: revision,
+  })
+  .strict();
 const reservation = {
   agentSessionId: identity,
   reuseWorkSlotRef: identity.optional(),
   runtimeTargetId: identity,
+  sandboxBindingRef: identity.optional(),
+  sandboxAllocation: sandboxAllocation.optional(),
 };
 const exact = {
   ...clock,
@@ -119,7 +134,14 @@ export const ControlWorkerStorageInputSchema = z.discriminatedUnion('kind', [
       sandboxBindingRef: z.string().nullable().optional(),
     })
     .strict(),
-  z.object({ ...exact, kind: z.literal('mark-unknown') }).strict(),
+  z
+    .object({
+      ...exact,
+      kind: z.literal('mark-unknown'),
+      clearOccupant: z.boolean().optional(),
+      sandboxBindingRef: z.string().nullable().optional(),
+    })
+    .strict(),
   z
     .object({
       ...clock,

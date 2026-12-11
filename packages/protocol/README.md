@@ -109,3 +109,5 @@ Node callers use `@openkit/protocol/digest`: `sha256CanonicalJson` hashes new st
 The current live wire identity is `0.7.0`. Release-coupled Core Client admission compares that exact identity through the existing metadata response before sending effects; retained format markers and historical record values are independent.
 
 `isRecord` is a browser-safe non-null, non-array object guard for named-field access. It accepts class instances and does not replace schema, prototype, or authority validation.
+
+`src/lifecycle-contract.ts` and `src/lifecycle-commit.ts` expose the v3.1 19-object, 50-state, 70-edge transition graph, the single module-map writer assignment per object, precondition gate validation, and the post-commit effect and original-key readback runner ([lifecycle contract](../../docs/core/lifecycle-contract.json), [module map](../../docs/core/module-map.json)).

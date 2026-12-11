@@ -313,14 +313,15 @@ export async function settleCreateReceipt(input: {
   const binding = readNative((sqlite) =>
     getWorkerStorageBinding({ sqlite }, { storageRef: create.storageRef })
   );
-  if (binding?.attachmentGeneration === create.generation && binding.state === 'reserved') {
+  if (binding?.attachmentGeneration === create.generation && binding.state === 'attached') {
     if (
       binding.workspaceId !== anchor.workspaceId ||
       binding.runtimeTargetId !== anchor.runtimeTargetId ||
       binding.deploymentId !== anchor.deploymentId ||
       binding.currentAgentSessionId !== anchor.agentSessionId ||
       binding.currentThreadId !== anchor.threadId ||
-      binding.currentSandboxBindingRef !== null
+      (binding.currentSandboxBindingRef !== null &&
+        binding.currentSandboxBindingRef !== anchor.sandboxBindingRef)
     )
       throw new Error('NanoHost Create receipt Volume occupant conflicts.');
     await applyCreateStorage(input, binding, sameEpoch);
@@ -381,7 +382,11 @@ async function applyCreateStorage(
     !sameEpoch ||
     (outcome.kind === 'effect_failed' && outcome.storageEvidence.kind === 'unusable')
   ) {
-    await markWorkerStorageAttachmentUnknown(coreDb, exact, transition);
+    await markWorkerStorageAttachmentUnknown(
+      coreDb,
+      { ...exact, sandboxBindingRef: binding.currentSandboxBindingRef },
+      transition
+    );
   } else if (outcome.kind === 'created') {
     if (!subject.anchor.sandboxBindingRef)
       throw new Error('NanoHost Create receipt binding is unavailable.');
@@ -405,7 +410,9 @@ async function applyCreateStorage(
               current.bindingRef === activation.sandboxBindingRef &&
               retained?.revision === exact.expectedRevision &&
               retained.attachmentGeneration === exact.attachmentGeneration &&
-              retained.state === 'reserved'
+              retained.state === 'attached' &&
+              (retained.currentSandboxBindingRef === null ||
+                retained.currentSandboxBindingRef === activation.sandboxBindingRef)
             );
           },
         }
@@ -418,6 +425,7 @@ async function applyCreateStorage(
         ...exact,
         cleanupProved: true,
         createOriginPhysicalEpoch: subject.create.originPhysicalEpoch,
+        sandboxBindingRef: binding.currentSandboxBindingRef,
         ...(outcome.storageEvidence.kind === 'detached_available'
           ? { initializedTargets: activeTargets }
           : {}),
@@ -558,8 +566,7 @@ export function mayRetireCreateReceipt(
       binding.runtimeTargetId === subject.anchor.runtimeTargetId &&
       (binding.attachmentGeneration > subject.create.generation ||
         (binding.attachmentGeneration === subject.create.generation &&
-          binding.state !== 'reserved' &&
-          binding.currentSandboxBindingRef !== attempt.bindingRef))
+          (binding.state === 'idle' || binding.currentSandboxBindingRef !== attempt.bindingRef)))
     );
   } finally {
     workspace.sqlite.close();
@@ -611,10 +618,11 @@ export async function retirePreGrantCreate(
   // failed, its release still needs positive readback or the exact reservation to release.
   if (binding?.attachmentGeneration === create.generation && binding.state !== 'idle') {
     if (
-      binding.state !== 'reserved' ||
+      binding.state !== 'attached' ||
       binding.currentAgentSessionId !== anchor.agentSessionId ||
       binding.currentThreadId !== anchor.threadId ||
-      binding.currentSandboxBindingRef !== null
+      (binding.currentSandboxBindingRef !== null &&
+        binding.currentSandboxBindingRef !== anchor.sandboxBindingRef)
     )
       throw new Error('NanoHost Create pre-grant reservation conflicts.');
     await releaseWorkerStorageAttachment(
@@ -623,6 +631,7 @@ export async function retirePreGrantCreate(
         attachmentGeneration: binding.attachmentGeneration,
         expectedRevision: binding.revision,
         storageRef: binding.storageRef,
+        sandboxBindingRef: binding.currentSandboxBindingRef,
         cleanupProved: true,
         createOriginPhysicalEpoch: create.originPhysicalEpoch,
       },

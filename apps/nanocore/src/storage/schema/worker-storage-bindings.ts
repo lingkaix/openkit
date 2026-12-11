@@ -4,7 +4,6 @@ import { index, integer, sqliteTable, text, uniqueIndex } from 'drizzle-orm/sqli
 /** Closed lifecycle states for one private retained Worker storage association. */
 export type WorkerStorageBindingState =
   | 'idle'
-  | 'reserved'
   | 'attached'
   | 'unknown'
   | 'purge-pending'

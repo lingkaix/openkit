@@ -116,7 +116,6 @@ import {
   type ControlExecutionJournalInput,
   createExecutionStepJournalReader,
   decodeExecutionJournalIntent,
-  hasCancelledNanoHostPreparation,
   readExecutionJournalInvocation,
   readExecutionJournalRoot,
 } from '../runtime/execution-journal.js';
@@ -1249,9 +1248,7 @@ function isControlCapacityCommand(command: ControlWorkerCommand): boolean {
         )
       );
     case 'journal':
-      return (
-        command.input.kind === 'settle' || command.input.kind === 'cancel-untouched-preparation'
-      );
+      return command.input.kind === 'settle';
     default:
       return false;
   }
@@ -7620,69 +7617,6 @@ class ControlStoreWorkerClient {
         );
       }
       throw error;
-    }
-  }
-
-  /** Settles only the original unused release through the pinned Workspace journal writer. */
-  async cancelUntouchedPreparation(
-    dataRoot: string,
-    attempt: SchedulerExecutionAttemptRecord,
-    authorize: () => boolean
-  ): Promise<boolean> {
-    const scope = nativeProductScope(dataRoot, {
-      kind: 'workspace',
-      workspaceId: attempt.workspaceId,
-    });
-    const database = `workspace:${scope.path}`;
-    const command = {
-      database,
-      path: scope.path,
-      dataRoot,
-      create: false,
-      initialize: 'workspace' as const,
-      productOwner: scope.owner,
-      contentMount: scope.contentMount,
-    };
-    const lease = await this.admitWorkspaceWriter(command, true);
-    try {
-      await this.admitOpen(command, lease);
-      return await this.postWithNanoHostProof(database, dataRoot, async (nanoHostPeers) => {
-        const opening = this.openings.get(database);
-        if (!opening?.identity || !authorize())
-          throw new ControlStoreWorkerError('precondition', 'not-committed');
-        try {
-          const reply = await this.request({
-            operation: 'journal',
-            database,
-            input: {
-              kind: 'cancel-untouched-preparation',
-              attemptId: attempt.attemptId,
-              turnId: attempt.turnId,
-            },
-            nanoHostPeers,
-          });
-          if (reply.operation !== 'journal' || !['true', 'false'].includes(reply.resultJson))
-            throw new ControlStoreWorkerError('integrity', 'unknown');
-          return reply.resultJson === 'true';
-        } catch (error) {
-          if (!(error instanceof ControlStoreWorkerError) || error.commit !== 'unknown')
-            throw error;
-          if (opening.host.failed) await opening.host.exited.promise;
-          const workspace = openAdmittedWorkspaceReadDb(dataRoot, attempt.workspaceId);
-          try {
-            if (
-              readPhysicalDatabaseIdentity(workspace.sqlite.name).identity === opening.identity &&
-              hasCancelledNanoHostPreparation(workspace, attempt)
-            )
-              return true;
-          } finally {
-            workspace.sqlite.close();
-          }
-          throw error;
-        }
-      });
-    } finally {
-      lease?.release();
     }
   }
 

@@ -600,10 +600,10 @@
       ],
       "additionalSpecs": [
         {
-          "heading": "S5-6-COVER-JOIN",
+          "heading": "S12",
           "path": "docs/core/lifecycle-contract.json",
-          "lineStart": 1682,
-          "lineEnd": 1682
+          "lineStart": 643,
+          "lineEnd": 643
         }
       ]
     },
@@ -878,8 +878,8 @@
           "kind": "typescript-schema",
           "symbol": "export const workerStorageBindings",
           "path": "apps/nanocore/src/storage/schema/worker-storage-bindings.ts",
-          "lineStart": 14,
-          "lineEnd": 14
+          "lineStart": 13,
+          "lineEnd": 13
         }
       ],
       "tests": [
@@ -914,8 +914,8 @@
           "kind": "typescript-schema",
           "symbol": "export const workerStorageContributors",
           "path": "apps/nanocore/src/storage/schema/worker-storage-bindings.ts",
-          "lineStart": 76,
-          "lineEnd": 76
+          "lineStart": 75,
+          "lineEnd": 75
         }
       ],
       "tests": [
@@ -1494,8 +1494,8 @@
           "kind": "schema-field",
           "symbol": "workSlotRef: text",
           "path": "apps/nanocore/src/storage/schema/worker-storage-bindings.ts",
-          "lineStart": 98,
-          "lineEnd": 98
+          "lineStart": 97,
+          "lineEnd": 97
         }
       ],
       "tests": [
@@ -1889,10 +1889,10 @@
       "atomicObject": "A6",
       "ownerModule": "M7",
       "spec": {
-        "heading": "S5-EPOCH-G1",
+        "heading": "S13",
         "path": "docs/core/lifecycle-contract.json",
-        "lineStart": 1702,
-        "lineEnd": 1702
+        "lineStart": 659,
+        "lineEnd": 659
       },
       "schemaTypes": [
         {
@@ -1919,10 +1919,10 @@
       "atomicObject": "O28",
       "ownerModule": "M6",
       "spec": {
-        "heading": "S5-M6-REP",
+        "heading": "S12",
         "path": "docs/core/lifecycle-contract.json",
-        "lineStart": 1672,
-        "lineEnd": 1672
+        "lineStart": 643,
+        "lineEnd": 643
       },
       "schemaTypes": [
         {
@@ -1949,10 +1949,10 @@
       "atomicObject": "O35",
       "ownerModule": "M5",
       "spec": {
-        "heading": "S5-4-RELEASE-PROOF",
+        "heading": "S12",
         "path": "docs/core/lifecycle-contract.json",
-        "lineStart": 1622,
-        "lineEnd": 1622
+        "lineStart": 643,
+        "lineEnd": 643
       },
       "schemaTypes": [
         {
@@ -1972,10 +1972,10 @@
       "atomicObject": "O35",
       "ownerModule": "M5",
       "spec": {
-        "heading": "S5-7-NO-FINAL-EXIT",
+        "heading": "T13",
         "path": "docs/core/lifecycle-contract.json",
-        "lineStart": 1722,
-        "lineEnd": 1722
+        "lineStart": 1043,
+        "lineEnd": 1043
       },
       "schemaTypes": [
         {
@@ -2002,10 +2002,10 @@
       "atomicObject": "O09",
       "ownerModule": "M3",
       "spec": {
-        "heading": "S5-7-NO-FINAL-EXIT",
+        "heading": "T13",
         "path": "docs/core/lifecycle-contract.json",
-        "lineStart": 1722,
-        "lineEnd": 1722
+        "lineStart": 1043,
+        "lineEnd": 1043
       },
       "schemaTypes": [
         {

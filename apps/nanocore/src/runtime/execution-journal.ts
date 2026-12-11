@@ -545,11 +545,6 @@ export function decodeExecutionJournalSpan(value: unknown): ExecutionJournalSpan
 /** Closed native transport for the existing journal owner; decimal JSON preserves exact typed integers. */
 export const ControlExecutionJournalInputSchema = z.discriminatedUnion('kind', [
   z.strictObject({
-    kind: z.literal('cancel-untouched-preparation'),
-    attemptId: z.string().min(1),
-    turnId: z.string().min(1),
-  }),
-  z.strictObject({
     kind: z.literal('retain-original-stop'),
     attemptId: z.string().min(1),
     turnId: z.string().min(1),
@@ -716,7 +711,7 @@ export function applyControlExecutionJournal(
   if (isMainThread || !db.sqlite.inTransaction)
     throw new Error('Workspace execution mutations require the native writer transaction.');
   const command = ControlExecutionJournalInputSchema.parse(value);
-  if (command.kind === 'cancel-untouched-preparation' || command.kind === 'retain-original-stop')
+  if (command.kind === 'retain-original-stop')
     throw new Error('Guarded journal decision requires both admitted proof owners.');
   const input =
     command.kind === 'intent'

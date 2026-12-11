@@ -941,7 +941,6 @@
     "apps/nanocore/src/storage/control-store-worker-client.ts :: ControlStoreWorkerClient.bindWorkspaceRecovery :: multi-module-unit": 1,
     "apps/nanocore/src/storage/control-store-worker-client.ts :: ControlStoreWorkerClient.bootstrapConsume :: multi-module-unit": 1,
     "apps/nanocore/src/storage/control-store-worker-client.ts :: ControlStoreWorkerClient.bootstrapEnsure :: multi-module-unit": 1,
-    "apps/nanocore/src/storage/control-store-worker-client.ts :: ControlStoreWorkerClient.cancelUntouchedPreparation :: multi-module-unit": 1,
     "apps/nanocore/src/storage/control-store-worker-client.ts :: ControlStoreWorkerClient.capability :: multi-module-unit": 1,
     "apps/nanocore/src/storage/control-store-worker-client.ts :: ControlStoreWorkerClient.captureReadBarrier :: multi-module-unit": 1,
     "apps/nanocore/src/storage/control-store-worker-client.ts :: ControlStoreWorkerClient.checkUnregisteredFrozenWriter :: multi-module-unit": 1,
