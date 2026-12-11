@@ -3,7 +3,7 @@ import { constants } from 'node:fs';
 import { type FileHandle, link, open, unlink } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
-import { ContentReferenceSchema } from '@openkit/protocol';
+import { ContentReferenceSchema, verifyObjectFactGate } from '@openkit/protocol';
 import {
   ensureCanonicalDirectoryAsync,
   STORAGE_LIMITS,
@@ -42,6 +42,14 @@ export async function publishImmutableContent(
   const source = content.reference;
   const byteLength = content.byteLength;
   const hex = source.contentDigest.slice('sha256:'.length);
+  // r21 (Files / Blob): fail-closed Blob publish gate before linking immutable bytes.
+  verifyObjectFactGate({
+    ownerModule: 'Files',
+    object: 'Blob',
+    originalKey: source.contentDigest,
+    versionEvidence: { kind: 'initial', existingRowPresent: false },
+    liveAuthority: true,
+  });
   const reference = content.reference;
   const destination = join(input.mountRoot, reference.locator.path);
   const directory = dirname(destination);

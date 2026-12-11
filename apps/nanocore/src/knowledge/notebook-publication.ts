@@ -7,6 +7,7 @@ import {
   KnowledgeNotebookAdmissionSchema,
   type KnowledgeOwnerScope,
   parseReferenceScope,
+  verifyObjectFactGate,
 } from '@openkit/protocol';
 import { sha256Hex } from '@openkit/protocol/digest';
 import { prepareAuditEvent } from '../audit-events.js';
@@ -823,6 +824,19 @@ async function publishAdmittedNotebook(
           ? dependencies.notebook.publishedRevision()
           : await dependencies.notebook.publishedRevisionAsync();
       if (current !== request.baseRevision) throw new NotebookError('conflict', current);
+      // r22 (Knowledge / KnowledgePage): gate published_revision advance against exact baseRevision.
+      verifyObjectFactGate({
+        ownerModule: 'Knowledge',
+        object: 'KnowledgePage',
+        originalKey:
+          ownerScope.kind === 'workspace'
+            ? ownerScope.workspaceId
+            : ownerScope.kind === 'user'
+              ? ownerScope.userId
+              : 'server',
+        versionEvidence: { kind: 'generation', expected: request.baseRevision, actual: current },
+        liveAuthority: true,
+      });
       if (
         request.changes.length > 256 ||
         new Set(request.changes.map((change) => change.path)).size !== request.changes.length

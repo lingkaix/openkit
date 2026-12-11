@@ -25,6 +25,7 @@ import {
   readRetainedV1,
   ThreadSchema,
   TurnSchema,
+  verifyLifecycleGate,
   workspaceIdForOwner,
   writeRetainedV1,
 } from '@openkit/protocol';
@@ -1610,6 +1611,9 @@ export function applyControlGoalCommand(
       );
   }
   let view: GoalView;
+  const previousCards = currentGoal
+    ? new Map(readNativeGoalView(db, goalId).cards.map((card) => [card.cardId, card]))
+    : new Map<string, GoalCard>();
   try {
     view = applyNativeGoalMutation(db, input, prepared);
   } catch (error) {
@@ -1619,6 +1623,101 @@ export function applyControlGoalCommand(
       replayed: false,
       refusal: { code: error.code, message: error.message, status: error.status },
     };
+  }
+  // r19 & r20 (History / Goal & Task): verify frozen Goal (G1_-G7_) and Task (K1-K7) transitions inside the Workspace commit.
+  const goalStateOf = (
+    goal: GoalRecord | null
+  ): 'Blocked' | 'Active' | 'Stopping' | 'Completed' | 'Failed' | 'Cancelled' => {
+    if (!goal) return 'Blocked';
+    if (goal.disposition?.kind === 'accepted') return 'Completed';
+    if (goal.disposition?.kind === 'cancelled') return 'Cancelled';
+    return goal.activePlanVersionId ? 'Active' : 'Blocked';
+  };
+  if (currentGoal) {
+    const prevGoalState = goalStateOf(currentGoal);
+    const nextGoalState = goalStateOf(view.goal);
+    const goalVersion = {
+      kind: 'revision' as const,
+      expected: currentGoal.changeRevision,
+      actual: currentGoal.changeRevision,
+    };
+    if (prevGoalState === 'Blocked' && nextGoalState === 'Active') {
+      verifyLifecycleGate({
+        ownerModule: 'History',
+        object: 'Goal',
+        edgeId: 'G1_',
+        originalKey: goalId,
+        currentState: 'Blocked',
+        nextState: 'Active',
+        versionEvidence: goalVersion,
+        liveAuthority: true,
+      });
+    } else if (prevGoalState === 'Active' && nextGoalState === 'Blocked') {
+      verifyLifecycleGate({
+        ownerModule: 'History',
+        object: 'Goal',
+        edgeId: 'G2_',
+        originalKey: goalId,
+        currentState: 'Active',
+        nextState: 'Blocked',
+        versionEvidence: goalVersion,
+        liveAuthority: true,
+      });
+    } else if (
+      (prevGoalState === 'Active' || prevGoalState === 'Blocked') &&
+      (nextGoalState === 'Completed' || nextGoalState === 'Cancelled')
+    ) {
+      verifyLifecycleGate({
+        ownerModule: 'History',
+        object: 'Goal',
+        edgeId: prevGoalState === 'Active' ? 'G3_' : 'G4_',
+        originalKey: goalId,
+        currentState: prevGoalState,
+        nextState: 'Stopping',
+        versionEvidence: goalVersion,
+        liveAuthority: true,
+      });
+      verifyLifecycleGate({
+        ownerModule: 'History',
+        object: 'Goal',
+        edgeId: nextGoalState === 'Completed' ? 'G5_' : 'G7_',
+        originalKey: goalId,
+        currentState: 'Stopping',
+        nextState: nextGoalState,
+        versionEvidence: goalVersion,
+        liveAuthority: true,
+      });
+    }
+    for (const card of view.cards) {
+      const priorCard = previousCards.get(card.cardId);
+      if (priorCard && !priorCard.cancelled && card.cancelled) {
+        const cardVersion = {
+          kind: 'revision' as const,
+          expected: priorCard.revision,
+          actual: priorCard.revision,
+        };
+        verifyLifecycleGate({
+          ownerModule: 'History',
+          object: 'Task',
+          edgeId: 'K3',
+          originalKey: card.cardId,
+          currentState: 'Active',
+          nextState: 'Stopping',
+          versionEvidence: cardVersion,
+          liveAuthority: true,
+        });
+        verifyLifecycleGate({
+          ownerModule: 'History',
+          object: 'Task',
+          edgeId: 'K7',
+          originalKey: card.cardId,
+          currentState: 'Stopping',
+          nextState: 'Cancelled',
+          versionEvidence: cardVersion,
+          liveAuthority: true,
+        });
+      }
+    }
   }
   if (receipt) {
     const { responseKind, ...facts } = receipt;

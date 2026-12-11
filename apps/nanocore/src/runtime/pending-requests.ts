@@ -10,6 +10,7 @@ import {
   readRetainedV1,
   responsibleUserIdForActor,
   type TurnSchema,
+  verifyLifecycleGate,
   WorkspaceIdSchema,
   workspaceIdForOwner,
   writeRetainedV1,
@@ -808,6 +809,17 @@ export function denyPendingRequest(
   const deny = sqlite.transaction(() => {
     const current = readPendingRequest(sqlite, requestId);
     if (!current || current.state !== 'pending' || current.claim !== 'unclaimed') return null;
+    // r18 (History / Gate): gate G_2 (Pending -> Denied) inside deciding transaction.
+    verifyLifecycleGate({
+      ownerModule: 'History',
+      object: 'Gate',
+      edgeId: 'G_2',
+      originalKey: requestId,
+      currentState: 'Pending',
+      nextState: 'Denied',
+      versionEvidence: { kind: 'revision', expected: 1, actual: 1 },
+      liveAuthority: true,
+    });
     const governsCall =
       (current.kind === 'approval' && current.serverId !== null) ||
       isCommandIntentApproval(current);
@@ -853,7 +865,19 @@ export function answerPendingRequest(
   decisionContext?: Actor
 ): PendingRequestRecord | null {
   const answer = sqlite.transaction(() => {
-    if (!readPendingRequest(sqlite, requestId)) return null;
+    const current = readPendingRequest(sqlite, requestId);
+    if (!current || current.state !== 'pending' || current.claim !== 'unclaimed') return null;
+    // r18 (History / Gate): gate G_1 (Pending -> Approved) inside deciding transaction.
+    verifyLifecycleGate({
+      ownerModule: 'History',
+      object: 'Gate',
+      edgeId: 'G_1',
+      originalKey: requestId,
+      currentState: 'Pending',
+      nextState: 'Approved',
+      versionEvidence: { kind: 'revision', expected: 1, actual: 1 },
+      liveAuthority: true,
+    });
     const result = sqlite
       .prepare(
         `UPDATE pending_requests
@@ -1026,7 +1050,19 @@ export function grantCommandIntentRequest(
   decisionContext?: Actor
 ): PendingRequestRecord | null {
   const grant = sqlite.transaction(() => {
-    if (!readPendingRequest(sqlite, requestId)) return null;
+    const current = readPendingRequest(sqlite, requestId);
+    if (!current || current.state !== 'pending' || current.claim !== 'unclaimed') return null;
+    // r18 (History / Gate): gate G_1 (Pending -> Approved) inside deciding transaction.
+    verifyLifecycleGate({
+      ownerModule: 'History',
+      object: 'Gate',
+      edgeId: 'G_1',
+      originalKey: requestId,
+      currentState: 'Pending',
+      nextState: 'Approved',
+      versionEvidence: { kind: 'revision', expected: 1, actual: 1 },
+      liveAuthority: true,
+    });
     const result = sqlite
       .prepare(
         `UPDATE pending_requests

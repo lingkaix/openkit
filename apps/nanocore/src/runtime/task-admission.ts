@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import type { PolicyDecision } from '@openkit/policy-kernel';
-import { deriveEntityId, isSealedTurnTerminal, workspaceIdForOwner } from '@openkit/protocol';
+import { deriveEntityId, workspaceIdForOwner } from '@openkit/protocol';
 import { z } from 'zod';
 import type { Actor } from '../auth/identity.js';
 import { authorizeWorkspace, currentWorkspaceAuthority } from '../auth/operation-authorizer.js';
@@ -347,20 +347,9 @@ export function createCoordinatorTaskTool(options: {
                   workerDb.sqlite.close();
                 }
               })
-              .catch(async (error) => {
+              .catch((error) => {
+                // r19: deleted unowned async callback Turn terminal writer; History owns Turn/Task status.
                 rejectAccepted(error);
-                const ended = options.store
-                  .listThreadTurns(goal.workspaceId, threadId)
-                  .find((turn) => turn.id === turnId);
-                if (ended && !isSealedTurnTerminal(ended.status))
-                  await options.store.updateTurn(turnId, {
-                    status: 'failed',
-                    completedAt: new Date().toISOString(),
-                    error: {
-                      code: 'task_admission_failed',
-                      message: error instanceof Error ? error.message : 'Task admission failed.',
-                    },
-                  });
               });
             return await accepted;
           },

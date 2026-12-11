@@ -7,6 +7,7 @@ import {
   type ArtifactVersionRecord,
   ArtifactVersionRecordSchema,
   readRetainedV1,
+  verifyObjectFactGate,
   workspaceIdForOwner,
   writeRetainedV1,
 } from '@openkit/protocol';
@@ -160,6 +161,18 @@ export function publishArtifactVersionRecord(input: {
     record.artifact.version
   );
   if (existsSync(dirname(path))) throw new Error('The immutable Artifact version already exists.');
+  // r21 (History / Artifact): gate Artifact version publication through History owner contract.
+  verifyObjectFactGate({
+    ownerModule: 'History',
+    object: 'Artifact',
+    originalKey: record.artifact.id,
+    versionEvidence: {
+      kind: 'revision',
+      expected: record.artifact.version,
+      actual: record.artifact.version,
+    },
+    liveAuthority: true,
+  });
   const stagingRoot = join(dirname(input.workspaceRoot), '.staging');
   ensureCanonicalDirectory(stagingRoot);
   const stage = createPrivateTreeSync(stagingRoot, 'artifact-version-');

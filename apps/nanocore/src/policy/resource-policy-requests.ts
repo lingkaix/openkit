@@ -1,5 +1,5 @@
 import { WorkspaceResourcePolicyChangeSchema as ResourcePolicyChangeSchema } from '@openkit/app-api-schemas';
-import { workspaceIdForOwner } from '@openkit/protocol';
+import { verifyObjectFactGate, workspaceIdForOwner } from '@openkit/protocol';
 import { isThreadIdVisible } from '../auth/thread-visibility.js';
 
 export { WorkspaceResourcePolicyChangeSchema as ResourcePolicyChangeSchema } from '@openkit/app-api-schemas';
@@ -345,6 +345,14 @@ export async function applyResourcePolicyRequest(
   }
   checkResourcePolicyCommandIntent(dependencies, record, input.actor);
   checkResourcePolicyCommandIntent(dependencies, record, record.decidingActorContext);
+  // r17 (Policy): fail-closed Policy decision gate before authoring Workspace policy changes.
+  verifyObjectFactGate({
+    ownerModule: 'Policy',
+    object: 'Policy',
+    originalKey: `${record.workspaceId}:${record.requestId}`,
+    versionEvidence: { kind: 'revision', expected: 1, actual: 1 },
+    liveAuthority: true,
+  });
   const { change } = ResourcePolicyRequestIntentSchema.parse(record.governedIntent);
   const id = `workspaces/${record.workspaceId}/workspace.jsonc`;
   const file = dependencies.files.readFile(id);

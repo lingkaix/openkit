@@ -12,6 +12,7 @@ import {
   responsibleUserIdForActor,
   SseEventEnvelopeSchema,
   UserIdSchema,
+  verifyLifecycleGate,
   WorkOwnerSchema,
   writeRetainedV1,
 } from '@openkit/protocol';
@@ -664,6 +665,43 @@ function applyProducts(
         columns.workspace_id = record.workspaceId as string;
         columns.thread_id = record.threadId as string | null;
         columns.status = record.status as string;
+        if (previous) {
+          // r16: gate Agent lifecycle state transitions (A1-A4) inside the History product writer.
+          const toAgentState = (status: unknown): 'Active' | 'Stopping' | 'Stopped' =>
+            status === 'closed' || status === 'failed' || status === 'interrupted'
+              ? 'Stopped'
+              : status === 'degraded'
+                ? 'Stopping'
+                : 'Active';
+          const prevAgent = toAgentState(previous.record.status);
+          const nextAgent = toAgentState(record.status);
+          const agentEdge =
+            prevAgent === 'Active' && nextAgent === 'Stopped'
+              ? ('A1' as const)
+              : prevAgent === 'Active' && nextAgent === 'Stopping'
+                ? ('A2' as const)
+                : prevAgent === 'Stopping' && nextAgent === 'Stopped'
+                  ? ('A3' as const)
+                  : prevAgent === 'Stopped' && nextAgent === 'Active'
+                    ? ('A4' as const)
+                    : null;
+          if (agentEdge) {
+            verifyLifecycleGate({
+              ownerModule: 'History',
+              object: 'Agent',
+              edgeId: agentEdge,
+              originalKey: id,
+              currentState: prevAgent,
+              nextState: nextAgent,
+              versionEvidence: {
+                kind: 'revision',
+                expected: input.expectedRevision,
+                actual: previous.revision,
+              },
+              liveAuthority: true,
+            });
+          }
+        }
       }
       if (kind === 'turn') {
         columns.thread_id = record.threadId as string;
