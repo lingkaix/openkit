@@ -674,7 +674,7 @@
       "premises": ["PM1", "PM2", "PM4", "PM5", "PM6", "PM7"],
       "exit": {
         "deadline": "Next valid P1 reconciliation on Online Host or human FenceHost (H3/H4)",
-        "disposition": "S13 -> Stopped on complete original proof. The current NanoHost older-Epoch Stop limit (#1054) holds unproved originals and retains their data. It does not waive the prerequisites for FenceHost or Archived -> Deleted (W8)."
+        "disposition": "S13 -> Stopped on complete original proof. A qualified successor Epoch supplies the physical proof for an older-Epoch original; its retained writer stays charged until the current Host shows it released. It does not waive the prerequisites for FenceHost or Archived -> Deleted (W8)."
       }
     },
     {
@@ -1632,7 +1632,7 @@
           "id": "S5-M4-FENCE",
           "from": "Attempt closing, fence absent",
           "to": "Attempt closing with original M4 fence",
-          "guard": "An authenticated same-Epoch Stop or exact applied successor fence qualifies. A different fence or an unproved older Epoch holds; #1054 retains exclusions.",
+          "guard": "An authenticated same-Epoch Stop or a qualified successor qualifies: the applied origin closure covers the original Create generation and is below the observing connection generation. A different fence or an unqualified older Epoch holds.",
           "owner": "Core Compute Manager",
           "path": "runtime/execution-attempt-records.ts",
           "symbol": "commitClosingSchedulerAttemptFenceInDb",
@@ -1702,7 +1702,7 @@
           "id": "S5-EPOCH-G1",
           "from": "Admitted connection generation in an exact physical Epoch",
           "to": "Native Host closure and optional immutable successor qualification",
-          "guard": "Only the exact Host close advances the watermark. Staging, allocation and stale disconnect do not. Read by deployment, target and physical Epoch and require a positive covered generation. Only a distinct authenticated successor can record its qualification once. Closure does not depend on a Vault receipt and cannot authorize work, Sandbox Stop or writer release. Vault fences delegated holders separately, retaining its exact applied receipt and rejecting unsettled or overlapping authority.",
+          "guard": "Only the exact Host close advances the watermark. Staging, allocation and stale disconnect do not. Read by deployment, target and physical Epoch and require a positive covered generation. Only a distinct authenticated successor can record its qualification once. Closure does not depend on a Vault receipt and cannot authorize work or writer release. A qualification proves an older-Epoch Sandbox absent only with a ready observing target on the new Epoch, whose readiness follows the Host start barrier. Vault fences delegated holders separately, retaining its exact applied receipt and rejecting unsettled or overlapping authority.",
           "owner": "Native RuntimeTarget owner",
           "path": "storage/nanohost-epoch-invalidation-native.ts",
           "symbol": "applyNanoHostRuntimeTargetMutation",
