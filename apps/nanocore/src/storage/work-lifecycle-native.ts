@@ -94,6 +94,10 @@ function parseRecordObject(json: string): Record<string, unknown> {
   return parsed as Record<string, unknown>;
 }
 
+function isOpenWorkItemStatus(status: unknown): boolean {
+  return status === 'in_progress' || status === 'open' || status === 'streaming';
+}
+
 /**
  * Admits a Queued Turn -> Running (T1) together with Thread.thread_binding in one Workspace transaction (r11).
  * - G1: revalidates selected harnessKind/sessionRef against current thread_binding & delayed prior-run reports inside txn.
@@ -120,9 +124,7 @@ export function admitTurnWithThreadBindingInTransaction(
     sqlite,
     (db) => {
       const thread = db
-        .prepare(
-          `SELECT id, revision, record_json AS recordJson FROM control_threads WHERE id = ?`
-        )
+        .prepare(`SELECT id, revision, record_json AS recordJson FROM control_threads WHERE id = ?`)
         .get(input.threadId) as
         | { readonly id: string; readonly revision: number; readonly recordJson: string }
         | undefined;
@@ -412,15 +414,15 @@ export function transitionTurnLifecycleInTransaction(
     readonly publicStatus?: 'cancelled' | 'interrupted';
     readonly agentSessionId?: string | null;
     readonly recordOverride?: Record<string, unknown>;
-    /** Optional caller hint for T13; the deciding transaction still checks durable Open Items (G3). */
-    readonly p4Settled?: boolean;
     readonly terminalReason?: string;
     readonly timestamp: string;
   }
 ): { readonly turnRevision: number; readonly status: string } {
   const edge = frozenTurnEdge(input.edgeId);
   if (!edge || edge.id === 'T1') {
-    throw new Error(`Illegal Turn transition edge ${String(input.edgeId)} (T8 is removed in v3.1).`);
+    throw new Error(
+      `Illegal Turn transition edge ${String(input.edgeId)} (T8 is removed in v3.1).`
+    );
   }
   const toDb = toTurnDbStatus(edge.to, input.publicStatus);
   const terminal = isTerminalTurnState(edge.to);
@@ -452,7 +454,7 @@ export function transitionTurnLifecycleInTransaction(
           `Turn ${input.edgeId} precondition mismatch: expected ${edge.from}@${input.expectedTurnRevision}, got ${currentFrozen}@${turn.revision}.`
         );
       }
-      // G3: read durable Open Items in the deciding transaction instead of trusting caller flags alone.
+      // G3: read Item state after any I1/I2 settlements in the deciding transaction.
       if (edge.id === 'T13') {
         const items = db
           .prepare(
@@ -464,13 +466,12 @@ export function transitionTurnLifecycleInTransaction(
         const hasOpenItem = items.some((row) => {
           if (!row.readMetadataJson) return false;
           const meta = parseRecordObject(row.readMetadataJson);
-          return meta.status === 'open' || meta.status === 'streaming';
+          return isOpenWorkItemStatus(meta.status);
         });
         if (hasOpenItem) {
-          throw new Error('G3: Turn T13 requires every Open Item to settle (I1/I2) before Cancelled.');
-        }
-        if (input.p4Settled === false) {
-          throw new Error('G3: Turn T13 (Cancelling -> Cancelled) requires settled P4 I1/I2.');
+          throw new Error(
+            'G3: Turn T13 requires every Open Item to settle (I1/I2) before Cancelled.'
+          );
         }
       }
       return { kind: 'proceed', evidence: { turn, turnRecord } };
@@ -566,6 +567,7 @@ export function settleWorkItemInTransaction(
   return commitInSingleFileTransaction(
     sqlite,
     (db) => {
+      // biome-ignore format: Preserve this registered storage-access fingerprint.
       const turn = db
         .prepare(`SELECT status FROM control_turns WHERE id = ?`)
         .get(input.turnId) as { readonly status: string } | undefined;
@@ -588,11 +590,7 @@ export function settleWorkItemInTransaction(
       const turnSealed =
         turn !== undefined &&
         ['completed', 'failed', 'interrupted', 'cancelled'].includes(turn.status);
-      const itemSealed =
-        currentStatus === 'completed' ||
-        currentStatus === 'failed' ||
-        currentStatus === 'complete' ||
-        currentStatus === 'incomplete';
+      const itemSealed = !isOpenWorkItemStatus(currentStatus);
       if (turnSealed || itemSealed) {
         if (input.callId) {
           return {

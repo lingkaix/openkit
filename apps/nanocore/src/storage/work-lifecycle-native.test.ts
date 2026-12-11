@@ -10,8 +10,10 @@ import {
   readDurableOriginalCommitByKey,
   readDurableOriginalCommitByRequestId,
 } from './lifecycle-commit-p03.js';
+import { controlProductEntries } from './schema/work-product.js';
 import {
   admitTurnWithThreadBindingInTransaction,
+  settleWorkItemInTransaction,
   transitionTurnLifecycleInTransaction,
   updateThreadBindingConditionallyInTransaction,
   type WorkTurnLifecycleEdgeId,
@@ -172,6 +174,65 @@ it.each([
       edgeId,
       committedState: modelStatus,
     });
+  }
+);
+
+it.each([
+  ['completed', 'I1'],
+  ['failed', 'I2'],
+] as const)(
+  'T13: in_progress Item blocks cancellation until %s settles via %s',
+  (outcome, edgeId) => {
+    const w = workspace();
+    const turnId = 'turn';
+    const itemId = 'item';
+    w.seedTurn(turnId, 'running');
+    const turn = { threadId, turnId, liveAuthority: true, timestamp: now };
+    transitionTurnLifecycleInTransaction(w.db, {
+      ...turn,
+      edgeId: 'T12',
+      expectedTurnRevision: 1,
+    });
+    drizzle(w.db)
+      .insert(controlProductEntries)
+      .values({
+        kind: 'item',
+        turnId,
+        sequence: 1,
+        id: itemId,
+        revision: 1,
+        schemaVersion: 1,
+        contentJson: '{}',
+        identityJson: '{}',
+        readMetadataJson: JSON.stringify({ status: 'in_progress' }),
+      })
+      .run();
+    const cancel = { ...turn, edgeId: 'T13', expectedTurnRevision: 2 } as const;
+
+    expect(() => transitionTurnLifecycleInTransaction(w.db, cancel)).toThrow(
+      'requires every Open Item to settle'
+    );
+    expect(w.turn(turnId)).toEqual({ status: 'running', revision: 2 });
+    w.db.transaction(() => {
+      expect(
+        settleWorkItemInTransaction(w.db, {
+          turnId,
+          itemId,
+          outcome,
+          contentDigest: 'sha256:fixture',
+          timestamp: now,
+        })
+      ).toBe('settled');
+      expect(transitionTurnLifecycleInTransaction(w.db, cancel)).toEqual({
+        turnRevision: 3,
+        status: 'cancelled',
+      });
+    })();
+    w.reopen();
+    expect(readDurableOriginalCommitByKey(w.db, `item-settle:${turnId}:${itemId}`)).toMatchObject({
+      edgeId,
+    });
+    expect(w.turn(turnId)).toEqual({ status: 'cancelled', revision: 3 });
   }
 );
 
