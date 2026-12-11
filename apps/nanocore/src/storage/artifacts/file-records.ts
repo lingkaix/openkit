@@ -100,7 +100,10 @@ export function readArtifactFileText(input: {
   )
     throw new Error('Artifact text processor limit is invalid.');
   const decode = (stagedRequestId?: string) => {
-    const bytes = readArtifactFileBytes({ ...input, stagedRequestId });
+    const bytes = readArtifactFileBytes({
+      ...input,
+      ...(stagedRequestId === undefined ? {} : { stagedRequestId }),
+    });
     if (bytes === null) return null;
     try {
       return new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes);
