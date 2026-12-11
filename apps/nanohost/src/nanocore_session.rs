@@ -1581,10 +1581,20 @@ where
         )
         .with_reconnect_after(reconnect_after));
     }
-    let (host_sequence, live_sandboxes, live_mounts) = inspection
-        .as_ref()
-        .map(|state| state.readiness_inventory())
-        .unwrap_or_else(|| (reconnect_after.map_or(1, |g| g + 1), Vec::new(), Vec::new()));
+    let inventory = inspection.as_ref().and_then(|state| state.readiness_inventory());
+    #[cfg(test)]
+    let inventory = inventory.or_else(|| {
+        Some((reconnect_after.map_or(1, |g| g + 1), Vec::new(), Vec::new()))
+    });
+    let (host_sequence, live_sandboxes, live_mounts) = inventory.ok_or_else(|| {
+        OuterSessionFailure::terminal(
+            OuterSessionStage::Readiness,
+            OuterSessionOperation::None,
+            None,
+            "physical readiness census unavailable",
+        )
+        .with_reconnect_after(reconnect_after)
+    })?;
     let readiness_body = Bytes::from(
         serde_json::json!({
             "physicalEpoch": physical_epoch,

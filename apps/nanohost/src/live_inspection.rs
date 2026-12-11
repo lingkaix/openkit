@@ -172,26 +172,19 @@ impl InspectionState {
         host_sequence: u64,
         live_sandboxes: Vec<String>,
         live_mounts: Vec<String>,
-    ) {
-        if let Ok(mut guard) = self.readiness_inventory.lock() {
-            guard.host_sequence = host_sequence;
-            guard.live_sandboxes = live_sandboxes;
-            guard.live_mounts = live_mounts;
-        }
+    ) -> Result<(), &'static str> {
+        let mut guard = self.readiness_inventory.lock()
+            .map_err(|_| "Sandbox readiness observation unavailable")?;
+        *guard = ReadinessInventory { host_sequence, live_sandboxes, live_mounts };
+        Ok(())
     }
 
-    /// Reads the latest Host readiness inventory snapshot for session readiness emission (r15, H2).
-    pub(crate) fn readiness_inventory(&self) -> (u64, Vec<String>, Vec<String>) {
-        self.readiness_inventory
-            .lock()
-            .map(|guard| {
-                (
-                    guard.host_sequence.max(1),
-                    guard.live_sandboxes.clone(),
-                    guard.live_mounts.clone(),
-                )
-            })
-            .unwrap_or_else(|_| (1, Vec::new(), Vec::new()))
+    /// A missing or unreadable census cannot attest that the Epoch is empty.
+    pub(crate) fn readiness_inventory(&self) -> Option<(u64, Vec<String>, Vec<String>)> {
+        let guard = self.readiness_inventory.lock().ok()?;
+        (guard.host_sequence > 0).then(|| {
+            (guard.host_sequence, guard.live_sandboxes.clone(), guard.live_mounts.clone())
+        })
     }
 
     /// Publishes only the actual allocated connection after its complete ACK.

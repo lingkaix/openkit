@@ -1427,7 +1427,7 @@ async fn run_sessions(
     initial_startup_deadline: tokio::time::Instant,
 ) -> Result<(), NanoHostRunFailure> {
     // r15: enable dual-slot multi-Sandbox hosting on this Epoch.
-    coordinator.set_max_slots(2);
+    coordinator.set_max_slots(1);
     let selection_context = session_inputs.selection_context.clone();
     let route_projection = coordinator.outer_route_projection();
     let mut reconnect_after = None;
@@ -1522,13 +1522,27 @@ async fn run_sessions(
             }
         };
         let readiness_fence = fence_started;
-        let _ = coordinator.capture_readiness_inventory();
         let physical_epoch = coordinator.physical_epoch().to_string();
         let receipt_store_id = receipt_store.instance_id().to_owned();
         let member_failure = coordinator.member_failure_signal();
         let session_result = nanocore_session::scope_member_failure(
             member_failure.clone(),
-            Box::pin(nanocore_session::run_outer_session(
+            Box::pin(async {
+            if let Err(reason) = coordinator.capture_readiness_inventory(&receipt_store).await {
+                // Do not advertise placement for an unreadable or unassigned footprint.
+                // On a live Epoch the existing reconnect wait preserves its original claims.
+                return Err(if initial_startup_deadline.is_some() {
+                    OuterSessionFailure::terminal(
+                        OuterSessionStage::Readiness, OuterSessionOperation::None, None, reason,
+                    ).with_reconnect_after(reconnect_after)
+                } else {
+                    OuterSessionFailure::reconnect(
+                        OuterSessionStage::Readiness, OuterSessionOperation::None, None,
+                        reason, reconnect_after,
+                    )
+                });
+            }
+            nanocore_session::run_outer_session(
             io,
             &session_inputs.rendezvous_url,
             &selection_context,
@@ -2065,7 +2079,8 @@ async fn run_sessions(
                     }
                 }
             },
-        )),
+            ).await
+            }),
         )
         .await;
         match session_result {

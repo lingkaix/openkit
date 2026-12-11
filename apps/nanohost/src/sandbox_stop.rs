@@ -152,6 +152,21 @@ impl SourceProjection {
         })
     }
 
+    /// Takes the kernel's view of every projected Volume and credential source.
+    pub(crate) fn readiness_mounts(&self) -> Result<(PathBuf, BTreeSet<PathBuf>), &'static str> {
+        let root = self.root.clone();
+        in_mount_namespace(Some(&self.namespace), || {
+            require_read_only(&root)?;
+            let mut mounts = BTreeSet::new();
+            for (path, _) in mount_rows()? {
+                if path != root && path.starts_with(&root) && !mounts.insert(path) {
+                    return Err("Sandbox mount has stacked source projections");
+                }
+            }
+            Ok((root, mounts))
+        })
+    }
+
     /// Observes the kernel gate after any incomplete source operation.
     pub(crate) fn require_closed_gate(&self) -> Result<(), &'static str> {
         in_mount_namespace(Some(&self.namespace), || require_read_only(&self.root))
@@ -276,6 +291,7 @@ struct ContainerInspect {
     id: String,
     state: ContainerState,
     config: ContainerConfig,
+    mounts: Option<serde_json::Value>,
 }
 
 #[derive(Deserialize)]
@@ -302,6 +318,103 @@ impl ContainerState {
     }
 }
 
+/// Physical identity and mounts from a single private-daemon readback.
+pub(crate) struct ReadinessContainer {
+    pub name: String,
+    pub native_id: String,
+    pub workload: bool,
+    pub ready: bool,
+    pub mounts: serde_json::Value,
+}
+
+fn daemon_client(socket: &Path) -> Result<reqwest::Client, &'static str> {
+    reqwest::Client::builder()
+        .no_proxy()
+        .unix_socket(socket.to_path_buf())
+        .timeout(Duration::from_secs(20))
+        .build()
+        .map_err(|_| "Sandbox Docker census unavailable")
+}
+
+async fn daemon_inventory(client: &reqwest::Client) -> Result<Vec<Container>, &'static str> {
+    let response = client
+        .get("http://localhost/containers/json?all=1")
+        .send()
+        .await
+        .and_then(reqwest::Response::error_for_status)
+        .map_err(|_| "Sandbox Docker census unavailable")?;
+    let all: Vec<Container> = decode_census(response).await?;
+    let mut seen = BTreeSet::new();
+    if all.iter().any(|item| !container_id(&item.id) || !seen.insert(item.id.clone())) {
+        return Err("Sandbox Docker census contains invalid IDs");
+    }
+    Ok(all)
+}
+
+async fn inspect_container(
+    client: &reqwest::Client,
+    id: &str,
+) -> Result<Option<ContainerInspect>, &'static str> {
+    if !container_id(id) {
+        return Err("Sandbox Docker census contains invalid IDs");
+    }
+    let response = client
+        .get(format!("http://localhost/containers/{id}/json"))
+        .send()
+        .await
+        .map_err(|_| "Sandbox Docker member inspect unavailable")?;
+    if response.status() == http::StatusCode::NOT_FOUND {
+        return Ok(None);
+    }
+    let response = response
+        .error_for_status()
+        .map_err(|_| "Sandbox Docker member inspect unavailable")?;
+    let observed: ContainerInspect = decode_census(response).await?;
+    if observed.id != id {
+        return Err("Sandbox Docker inspect conflicts with the original");
+    }
+    Ok(Some(observed))
+}
+
+/// Enumerates every state on the private daemon; no labels are used to hide unknown footprints.
+pub(crate) async fn observe_readiness_containers(
+    socket: &Path,
+) -> Result<Vec<ReadinessContainer>, &'static str> {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let client = daemon_client(socket)?;
+        let listed = daemon_inventory(&client).await?;
+        let mut census = Vec::with_capacity(listed.len());
+        for item in listed {
+            let observed = inspect_container(&client, &item.id)
+                .await?
+                .ok_or("Sandbox Docker census changed during observation")?;
+            let labels = observed.config.labels.as_ref()
+                .filter(|labels| Some(*labels) == item.labels.as_ref())
+                .ok_or("Sandbox Docker census cannot attribute a container")?;
+            let text = |key: &str| labels.get(key).map(String::as_str);
+            let role = text("openshell.ai/isolation-role");
+            if text("openshell.ai/managed-by") != Some("openshell")
+                || text("openshell.ai/sandbox-namespace") != Some("default")
+                || !matches!(role, Some("identity" | "staging" | "sandbox" | "supervisor"))
+            {
+                return Err("Sandbox Docker census cannot attribute a container");
+            }
+            let mounts = observed.mounts.filter(serde_json::Value::is_array)
+                .ok_or("Sandbox Docker mount inventory unavailable")?;
+            census.push(ReadinessContainer {
+                name: text("openshell.ai/sandbox-name")
+                    .ok_or("Sandbox Docker name unavailable")?.to_owned(),
+                native_id: text("openshell.ai/sandbox-id")
+                    .ok_or("Sandbox Docker original unavailable")?.to_owned(),
+                workload: role == Some("sandbox"),
+                ready: observed.state.status == "running" && observed.state.pid > 0,
+                mounts,
+            });
+        }
+        Ok(census)
+    }).await.map_err(|_| "Sandbox Docker readiness census timed out")?
+}
+
 /// One complete Docker census and the original cgroups proved for its stop operation.
 pub(crate) struct StopContainers {
     client: reqwest::Client,
@@ -321,12 +434,7 @@ impl StopContainers {
         admitted: BTreeSet<String>,
         #[cfg(test)] fixture_cgroup_root: Option<&Path>,
     ) -> Result<Self, &'static str> {
-        let client = reqwest::Client::builder()
-            .no_proxy()
-            .unix_socket(socket.to_path_buf())
-            .timeout(Duration::from_secs(20))
-            .build()
-            .map_err(|_| "Sandbox Docker census unavailable")?;
+        let client = daemon_client(socket)?;
         let mut this = Self {
             client,
             ids: admitted,
@@ -372,20 +480,8 @@ impl StopContainers {
     }
 
     async fn inventory(&self) -> Result<BTreeSet<String>, &'static str> {
-        let response = self
-            .client
-            .get("http://localhost/containers/json?all=1")
-            .send()
-            .await
-            .and_then(reqwest::Response::error_for_status)
-            .map_err(|_| "Sandbox Docker census unavailable")?;
-        let all: Vec<Container> = decode_census(response).await?;
         let mut original = BTreeSet::new();
-        let mut seen = BTreeSet::new();
-        for item in all {
-            if !container_id(&item.id) || !seen.insert(item.id.clone()) {
-                return Err("Sandbox Docker census contains invalid IDs");
-            }
+        for item in daemon_inventory(&self.client).await? {
             if self.owns(item.labels.as_ref()) {
                 original.insert(item.id);
             } else if self.ids.contains(&item.id)
@@ -400,23 +496,10 @@ impl StopContainers {
     }
 
     async fn inspect(&self, id: &str) -> Result<Option<ContainerState>, &'static str> {
-        if !container_id(id) {
-            return Err("Sandbox Docker census contains invalid IDs");
-        }
-        let response = self
-            .client
-            .get(format!("http://localhost/containers/{id}/json"))
-            .send()
-            .await
-            .map_err(|_| "Sandbox Docker member inspect unavailable")?;
-        if response.status() == http::StatusCode::NOT_FOUND {
+        let Some(observed) = inspect_container(&self.client, id).await? else {
             return Ok(None);
-        }
-        let response = response
-            .error_for_status()
-            .map_err(|_| "Sandbox Docker member inspect unavailable")?;
-        let observed: ContainerInspect = decode_census(response).await?;
-        if observed.id != id || !self.owns(observed.config.labels.as_ref()) {
+        };
+        if !self.owns(observed.config.labels.as_ref()) {
             return Err("Sandbox Docker inspect conflicts with the original");
         }
         Ok(Some(observed.state))
@@ -889,6 +972,42 @@ mod tests {
         result
             .expect("bounded removal")
             .expect("exact exit permits the non-forced retry");
+    }
+
+    #[tokio::test]
+    async fn h2_does_not_hide_a_container_without_a_sandbox_owner() {
+        let root = std::env::temp_dir().join(format!("openkit-h2-census-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let path = root.join("docker.sock");
+        let listener = tokio::net::UnixListener::bind(&path).unwrap();
+        let peer = tokio::spawn(async move {
+            let listing = serde_json::json!([{"Id": CONTAINER, "Labels": {}}]);
+            let inspect = serde_json::json!({
+                "Id": CONTAINER, "Config": {"Labels": {}}, "Mounts": [],
+                "State": {"Pid": 0, "Status": "exited"}
+            });
+            let inspect_path = format!("/containers/{CONTAINER}/json");
+            for (route, body) in [("/containers/json?all=1", listing), (&inspect_path, inspect)] {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut request = Vec::new();
+                while !request.ends_with(b"\r\n\r\n") && request.len() < 4096 {
+                    request.push(stream.read_u8().await.unwrap());
+                }
+                assert!(request.starts_with(format!("GET {route} HTTP/1.1\r\n").as_bytes()));
+                let bytes = body.to_string();
+                let headers = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    bytes.len()
+                );
+                stream.write_all(headers.as_bytes()).await.unwrap();
+                stream.write_all(bytes.as_bytes()).await.unwrap();
+            }
+        });
+        let observed = observe_readiness_containers(&path).await;
+        peer.await.unwrap();
+        fs::remove_file(path).unwrap();
+        fs::remove_dir(root).unwrap();
+        assert_eq!(observed.err(), Some("Sandbox Docker census cannot attribute a container"));
     }
 
     #[tokio::test]

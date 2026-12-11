@@ -502,6 +502,30 @@ impl ReceiptStore {
         })
     }
 
+    /// Reconciles an Epoch-local admission with its durable first decision or ACK tombstone.
+    pub(crate) fn confirms_live_create(
+        &self,
+        request_id: &str,
+        attempt_id: &str,
+        sandbox_id: &str,
+        storage: &crate::persistent_volume::StorageAttachmentRequest,
+    ) -> bool {
+        match self.lookup(request_id) {
+            // ACK can unlink the receipt; the same Epoch still owns its exact reservation.
+            ("retired", None) => true,
+            ("settled", Some(record)) => {
+                record.operation == "sandbox.create"
+                    && record.origin_physical_epoch == self.identity.current_physical_epoch
+                    && record.attempt_id == attempt_id
+                    && record.sandbox_id == sandbox_id
+                    && record.storage_ref == storage.storage_ref
+                    && record.attachment_generation == storage.attachment_generation
+                    && matches!(record.outcome, Some(CreateOutcome::Created { .. }))
+            }
+            _ => false,
+        }
+    }
+
     fn lookup(&self, key: &str) -> (&'static str, Option<ReceiptRecord>) {
         if !hex_id(key) || !matches!(is_missing(&self.staging_path(key)), Ok(true)) {
             return ("unknown", None);
@@ -666,7 +690,7 @@ impl ReceiptStore {
         self.directory.sync_all()
     }
 
-    fn check_identity(&self) -> io::Result<()> {
+    pub(crate) fn check_identity(&self) -> io::Result<()> {
         if !is_missing(&self.root.join(IDENTITY_STAGING))?
             || read_json::<StoreIdentity>(&self.root.join(IDENTITY), None)? != self.identity
         {

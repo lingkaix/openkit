@@ -269,7 +269,7 @@ export function allocateNanoHostRuntimeTargetConnectionGeneration(
                  target_id, identity_id, deployment_id, connection_generation,
                  predecessor_fenced, ready, fresh_empty, physical_epoch, observed_at,
                  slot_count, lifecycle_state, reattach_pending
-               ) VALUES (?, ?, ?, 1, 0, 0, 0, NULL, ?, 2, 'Unreachable', 0)`
+               ) VALUES (?, ?, ?, 1, 0, 0, 0, NULL, ?, 1, 'Unreachable', 0)`
           )
           .run(input.targetId, input.identityId, input.deploymentId, input.observedAt);
       } else {
