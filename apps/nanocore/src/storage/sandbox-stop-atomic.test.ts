@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import type Database from 'better-sqlite3';
 import { expect, it, onTestFinished } from 'vitest';
 import { nanoHostSandboxId } from '../runtime/nanohost-effect-identity.js';
+import { getNanoHostRuntimeTarget } from '../runtime/nanohost-runtime-target-records.js';
 import { createConfiguredWorkerLifecycleRuntime } from '../runtime/turn-executor-factory.js';
 import {
   activateWorkerStorageAttachment,
@@ -19,6 +20,7 @@ import {
   testNanoHostRecoveryJoins,
 } from '../test-support/admitted-nanohost.js';
 import { testEntityId } from '../test-support/entity-ids.js';
+import { setTestNanoHostCensusNonempty } from '../test-support/sandbox-volume-fixture.js';
 import { shutdownControlStoreWorkerClient } from './control-store-worker-client.js';
 import { openCoreDb } from './db.js';
 import {
@@ -199,6 +201,41 @@ async function allocation(seed: string) {
       }),
   };
 }
+
+it('S1 s1-b: a ReadyAck reaches Ready on the Online Epoch after a nonempty reattach', async () => {
+  const f = await allocation('ready-after-nonempty-reattach');
+  const runtimeTargetId = 'target';
+  const receiptDigest = `sha256:${'a'.repeat(64)}`;
+  f.owner.setup((sqlite) => setTestNanoHostCensusNonempty(sqlite, runtimeTargetId, epoch));
+  expect(
+    f.owner.read((sqlite) => getNanoHostRuntimeTarget({ sqlite }, runtimeTargetId))
+  ).toMatchObject({
+    ready: true,
+    predecessorFenced: true,
+    physicalEpoch: epoch,
+    freshEmpty: false,
+  });
+  expect(f.sandbox()).toMatchObject({ state: 'allocating' });
+  f.owner.setup((sqlite) =>
+    settleAllocatedSandboxInTransaction(sqlite, {
+      sandboxBindingRef,
+      runtimeTargetId,
+      originPhysicalEpoch: epoch,
+      outcome: 'ready',
+      liveAuthority: true,
+      receiptDigest,
+      timestamp: settleAt,
+    })
+  );
+  expect(f.sandbox()).toMatchObject({ state: 'open' });
+  expect(
+    f.owner.read((sqlite) => readDurableOriginalCommitByRequestId(sqlite, 'original-create'))
+  ).toMatchObject({
+    edgeId: 'S1',
+    committedState: 'Ready',
+    receiptDigest,
+  });
+});
 
 it('rr-s1-commit-path e: binds Stop completion to the original request and retained Host digest', async () => {
   const f = await allocation('stop-original-key');

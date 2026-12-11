@@ -76,6 +76,20 @@ export function readTestNanoHostSandboxOriginEpoch(
   return result.value;
 }
 
+/** Stages the Online Host projection of an admitted nonempty same-Epoch census. */
+export function setTestNanoHostCensusNonempty(
+  sqlite: Database.Database,
+  targetId: string,
+  physicalEpoch: string
+): void {
+  const { changes } = sqlite
+    .prepare(`UPDATE nanohost_runtime_targets SET fresh_empty = 0
+      WHERE target_id = ? AND physical_epoch = ? AND lifecycle_state = 'Online'
+        AND ready = 1 AND predecessor_fenced = 1`)
+    .run(targetId, physicalEpoch);
+  if (changes !== 1) throw new Error('Fixture requires the exact Online Host Epoch.');
+}
+
 type HarnessInput = Parameters<typeof createNanoHostHarnessRuntime>[1];
 
 /** Test setup only: stage the real V1+Allocating and S1 owner writes before registering a Harness. */

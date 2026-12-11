@@ -273,7 +273,6 @@ export function settleAllocatedSandboxInTransaction(
         if (
           !target ||
           target.ready !== 1 ||
-          target.freshEmpty !== 1 ||
           target.predecessorFenced !== 1 ||
           target.physicalEpoch !== row.originPhysicalEpoch
         ) {
