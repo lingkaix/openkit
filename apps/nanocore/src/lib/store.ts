@@ -9037,99 +9037,6 @@ export class FsStore {
       );
   }
 
-  /** Writes the immutable version bytes before the History transaction. */
-  private stageArtifactVersionRequest(
-    workspaceRoot: string,
-    requestId: string,
-    record: ArtifactVersionRecord,
-    payloadPath: string | undefined,
-    turnId: string
-  ): void {
-    publishArtifactVersionRecord({
-      workspaceRoot,
-      record,
-      requestId,
-      requestStage: 'retain',
-      reference: { id: artifactReferenceItemId(record.artifact.id, turnId), turnId },
-      ...(payloadPath ? { payloadPath } : {}),
-    });
-  }
-
-  /** Drops one request stage after a rolled-back compare. */
-  private removeArtifactVersionRequest(workspaceRoot: string, requestId: string): void {
-    publishArtifactVersionRecord({
-      workspaceRoot,
-      requestId,
-      requestStage: 'discard',
-    });
-  }
-
-  /**
-   * Publishes the version directory and head from the request stage and the committed record.
-   * A committed request that is not yet published is published again. It is not quarantined.
-   */
-  private finishCommittedArtifactVersion(
-    input: CommitArtifactVersionInput,
-    workspaceRoot: string,
-    record: ArtifactVersionRecord,
-    turnId: string,
-    fileAdmission?: FileStorageAdmission
-  ): ReadArtifactVersionResponse {
-    const version = record.artifact.version;
-    const publish = () => {
-      let unpublished = false;
-      try {
-        readArtifactVersionRecord(workspaceRoot, record.artifact.id, version);
-      } catch {
-        unpublished = true;
-      }
-      if (unpublished) {
-        try {
-          publishArtifactVersionRecord({
-            workspaceRoot,
-            record,
-            requestId: input.requestId,
-            requestStage: 'publish',
-            reference: {
-              id: artifactReferenceItemId(record.artifact.id, turnId),
-              turnId,
-            },
-          });
-        } catch (error) {
-          if (!(error instanceof Error) || !error.message.includes('already exists'))
-            throw new ArtifactAuthorityError(
-              'recovery_required',
-              'The request-owned Artifact version already exists without a receipt.'
-            );
-        }
-      }
-      const committed = readArtifactVersionRecord(workspaceRoot, record.artifact.id, version);
-      if (committed.version.turnId !== turnId)
-        throw new ArtifactAuthorityError(
-          'recovery_required',
-          'The request-owned Artifact version already exists without a receipt.'
-        );
-      const prior = this.artifactVersions.get(record.artifact.id) ?? [];
-      this.artifacts.set(record.artifact.id, committed.artifact);
-      this.artifactVersions.set(
-        record.artifact.id,
-        prior.some((row) => row.artifact.version === version)
-          ? prior.map((row) => (row.artifact.version === version ? committed : row))
-          : [...prior, committed]
-      );
-      this.persist(input.workspaceId);
-      this.removeArtifactVersionRequest(workspaceRoot, input.requestId);
-      return committed;
-    };
-    const committed = fileAdmission
-      ? withCanonicalFileWriteAdmission(fileAdmission, publish)
-      : publish();
-    return structuredClone({
-      artifact: committed.artifact,
-      version: projectArtifactVersion(committed),
-    });
-  }
-
   /**
    * Commits one immutable next version and its completed Item-backed Core-local Turn.
    *
@@ -9229,28 +9136,85 @@ export class FsStore {
     if (this.dataRoot) {
       return this.protectArtifactReference(input.workspaceId, current.id, async () => {
         const workspaceRoot = this.workspaceRootPath(input.workspaceId);
-        if (committedTurn)
-          return this.finishCommittedArtifactVersion(
-            input,
+        const reference = { id: itemId, turnId };
+        const finishCommitted = () => {
+          const version = record.artifact.version;
+          let unpublished = false;
+          try {
+            readArtifactVersionRecord(workspaceRoot, record.artifact.id, version);
+          } catch {
+            unpublished = true;
+          }
+          if (unpublished) {
+            try {
+              publishArtifactVersionRecord({
+                workspaceRoot,
+                record,
+                requestId: input.requestId,
+                requestStage: 'publish',
+                reference,
+              });
+            } catch (error) {
+              if (!(error instanceof Error) || !error.message.includes('already exists'))
+                throw new ArtifactAuthorityError(
+                  'recovery_required',
+                  'The request-owned Artifact version already exists without a receipt.'
+                );
+            }
+          }
+          const committedRecord = readArtifactVersionRecord(
             workspaceRoot,
-            record,
-            turnId,
-            fileAdmission
+            record.artifact.id,
+            version
           );
-        this.stageArtifactVersionRequest(
+          if (committedRecord.version.turnId !== turnId)
+            throw new ArtifactAuthorityError(
+              'recovery_required',
+              'The request-owned Artifact version already exists without a receipt.'
+            );
+          const prior = this.artifactVersions.get(record.artifact.id) ?? [];
+          this.artifacts.set(record.artifact.id, committedRecord.artifact);
+          this.artifactVersions.set(
+            record.artifact.id,
+            prior.some((row) => row.artifact.version === version)
+              ? prior.map((row) => (row.artifact.version === version ? committedRecord : row))
+              : [...prior, committedRecord]
+          );
+          this.persist(input.workspaceId);
+          publishArtifactVersionRecord({
+            workspaceRoot,
+            requestId: input.requestId,
+            requestStage: 'discard',
+          });
+          return structuredClone({
+            artifact: committedRecord.artifact,
+            version: projectArtifactVersion(committedRecord),
+          });
+        };
+        const finish = () =>
+          fileAdmission
+            ? withCanonicalFileWriteAdmission(fileAdmission, finishCommitted)
+            : finishCommitted();
+        if (committedTurn) return finish();
+        publishArtifactVersionRecord({
           workspaceRoot,
-          input.requestId,
           record,
-          payload?.path,
-          turnId
-        );
+          requestId: input.requestId,
+          requestStage: 'retain',
+          reference,
+          ...(payload?.path ? { payloadPath: payload.path } : {}),
+        });
         const scope = this.nativeScope(turn.owner);
         const entries = await this.prepareNativeItems(scope, [item]);
         try {
           await this.commitNativeTerminalTurn(scope, turn, this.liveCaptureCoverage, [], entries);
         } catch (error) {
           if (error instanceof ControlStoreWorkerError && error.commit === 'not-committed') {
-            this.removeArtifactVersionRequest(workspaceRoot, input.requestId);
+            publishArtifactVersionRecord({
+              workspaceRoot,
+              requestId: input.requestId,
+              requestStage: 'discard',
+            });
             if (error.code === 'constraint')
               throw new ArtifactAuthorityError(
                 'conflict',
@@ -9260,13 +9224,7 @@ export class FsStore {
           }
           throw error;
         }
-        return this.finishCommittedArtifactVersion(
-          input,
-          workspaceRoot,
-          record,
-          turnId,
-          fileAdmission
-        );
+        return finish();
       });
     }
     const revisionCount = this.itemRevisions.length;
