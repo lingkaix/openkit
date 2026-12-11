@@ -2059,9 +2059,14 @@ async fn run_sessions(
                                             OuterSessionOperation::CollectWorkspace
                                         }
                                     };
-                                    if matches!(command.kind,
-                                        RuntimeEffectKind::CreateSandbox
-                                            | RuntimeEffectKind::OpenBridge
+                                    let scoped_create =
+                                        command.kind == RuntimeEffectKind::CreateSandbox
+                                            && command.input["incarnationId"].as_str()
+                                                .is_some_and(|id| {
+                                                    coordinator.has_create_sibling(id)
+                                                });
+                                    if scoped_create || matches!(command.kind,
+                                        RuntimeEffectKind::OpenBridge
                                             | RuntimeEffectKind::CloseBridge
                                             | RuntimeEffectKind::ImportReference
                                             | RuntimeEffectKind::ExportFile

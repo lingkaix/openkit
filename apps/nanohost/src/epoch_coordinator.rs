@@ -2432,12 +2432,18 @@ impl EpochCoordinator {
                 .find(|(_, inc)| {
                     inc.original_request == request.request_id()
                         && inc.attempt == request.attempt_lineage()
+                        && inc.native_id.is_none()
+                        && inc.stop_deadline.is_none()
                 })
                 .map(|(k, _)| k.clone())
         });
         let Some(id) = matching_id else { return };
         if self.live_sandboxes.get(&id).is_none_or(|row| {
-            row.sandbox.is_none() && row.credentials.is_none()
+            row.sandbox.is_none()
+                && row.credentials.is_none()
+                && row.bridge.is_none()
+                && row.bootstrap.is_none()
+                && row.providers.is_empty()
         }) {
             if let Some(bindings) = self.incarnation_bindings_mut() {
                 bindings.admitted_slots.remove(&id);
@@ -2469,6 +2475,13 @@ impl EpochCoordinator {
             attachment_generation: incarnation.storage.attachment_generation,
             stopped: incarnation.stop_deadline.is_some(),
         }
+    }
+
+    /// A scoped Create failure must not end an independent original on the same Epoch.
+    pub(crate) fn has_create_sibling(&self, incarnation_id: &str) -> bool {
+        self.incarnation_bindings().is_some_and(|bindings| {
+            bindings.admitted_slots.keys().any(|candidate| candidate != incarnation_id)
+        })
     }
 
     /// Creates the exact original once and binds its verified native object identity.
@@ -2556,10 +2569,7 @@ impl EpochCoordinator {
                         (loss, "sandbox Create provider result unproved")
                     }
                 };
-                let has_sibling = self.incarnation_bindings().is_some_and(|bindings| {
-                    bindings.admitted_slots.keys().any(|candidate| candidate != &id)
-                });
-                if has_sibling {
+                if self.has_create_sibling(&id) {
                     // Hold the uncertain writer without withdrawing an independent route.
                     if let Some(ingress) = &self.docker_ingress {
                         let _ = ingress.close(request.sandbox_id());
@@ -5245,11 +5255,31 @@ mod tests {
         };
         host.reserve_incarnation(a, &create_a, &storage("volume-a")).unwrap();
         host.reserve_incarnation(b, &create_b, &storage("volume-b")).unwrap();
+        let (client, _gateway) = crate::openshell_client::tests::create_gateway_fixture_for(
+            "ready-collection",
+            &b_name,
+            Some((b, host.physical_epoch())),
+        )
+        .await;
+        let stale = client.workspace("default").get_sandbox(&b_name).await.unwrap();
+        host.incarnation_bindings_mut().unwrap().admitted_slots.get_mut(b).unwrap()
+            .native_id = Some(format!("original-{}", stale.id));
+        let (bridge, route) = liveness_test_bridge();
+        let (bootstrap, _) = liveness_test_bootstrap(route);
+        let sibling = host.live_sandboxes.get_mut(b).unwrap();
+        sibling.bridge = Some(bridge);
+        sibling.bootstrap = Some(bootstrap);
+        assert_eq!(host.incarnation_id_for_name(&b_name), Some(b));
+        assert!(!host.stop_after_file_failure(&stale));
+        let original_b = &host.incarnation_bindings().unwrap().admitted_slots[b];
+        assert!(original_b.stop_deadline.is_none());
         host.retire_unmaterialized_incarnation(&create_a);
         assert!(!host.live_sandboxes.contains_key(a));
         assert!(host.live_sandboxes.contains_key(b));
         let original = host.admitted_storage(b, host.physical_epoch()).unwrap();
         assert_eq!(original.storage_ref, "volume-b");
+        let sibling = &host.live_sandboxes[b];
+        assert!(super::harness_bridge_is_live(sibling.bridge.as_ref(), sibling.bootstrap.as_ref()));
         drop(host);
         std::fs::remove_dir_all(root).unwrap();
     }
