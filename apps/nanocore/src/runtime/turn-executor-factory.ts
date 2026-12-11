@@ -4513,7 +4513,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
 
   private readIdleSandboxTarget(targetId: string): NanoHostIdleSandboxAuthority['target'] | null {
     const target = this.readNanoHost((owner) => getNanoHostRuntimeTarget(owner, targetId));
-    if (!target?.ready || !target.predecessorFenced || !target.freshEmpty || !target.physicalEpoch)
+    if (!target?.ready || !target.predecessorFenced || !target.physicalEpoch)
       return null;
     const { identityId, deploymentId, connectionGeneration, physicalEpoch } = target;
     return { targetId, identityId, deploymentId, connectionGeneration, physicalEpoch };
@@ -4660,6 +4660,10 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
     const target = this.readIdleSandboxTarget(runtimeTargetId);
     if (!target?.physicalEpoch) return 'capacity-saturated';
     const currentPhysicalEpoch = target.physicalEpoch;
+    const targetRecord = this.readNanoHost((owner) =>
+      getNanoHostRuntimeTarget(owner, runtimeTargetId)
+    );
+    const slotCapacity = Math.max(1, targetRecord?.slotCount ?? 2);
     if (sandboxes.length === 0) {
       // A known delete does not permit the same physical name to alias pending Core closeouts.
       return this.nonClosedSandboxAttempts(
@@ -4671,7 +4675,10 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
         ? 'capacity-saturated'
         : null;
     }
-    if (sandboxes.length !== 1) {
+    if (sandboxes.length < slotCapacity) {
+      return null;
+    }
+    if (sandboxes.length > slotCapacity) {
       return 'capacity-saturated';
     }
     const sandbox = sandboxes[0]!;

@@ -1918,6 +1918,15 @@ export function createNanoHostSessionDispatch(
         }
       }
       assertPoll();
+      if (pollingReadiness.runtimeTarget.nativeStorage) {
+        void pollingReadiness.runtimeTarget.nativeStorage.owner
+          .harnessLifecycle({
+            kind: 'sandbox.expire-allocating',
+            runtimeTargetId: pollingReadiness.runtimeTarget.targetId,
+            timestamp: new Date().toISOString(),
+          })
+          .catch(() => undefined);
+      }
       const pending = selectCommandEffect(pendingEffects, operation);
       if (!pending) {
         completedEffectPollConnections.add(physicalConnection);
@@ -2157,7 +2166,16 @@ export function createNanoHostSessionDispatch(
           'NanoHost readiness requires Host-reported freshEmpty, predecessorFenced, and ready booleans.'
         );
       }
-      if (!readiness.freshEmpty || !readiness.predecessorFenced || !readiness.ready) {
+      const pinnedTarget = readRuntimeTargetOwner(runtimeTarget, (owner) =>
+        getNanoHostRuntimeTarget(owner, runtimeTarget.targetId)
+      );
+      const sameEpochReattach =
+        pinnedTarget !== null && pinnedTarget.physicalEpoch === physicalEpoch;
+      if (
+        !readiness.predecessorFenced ||
+        !readiness.ready ||
+        (!sameEpochReattach && !readiness.freshEmpty)
+      ) {
         throw effectTransportError(409, 'NanoHost reported unready or unfenced Host state.');
       }
       if (
@@ -2197,9 +2215,7 @@ export function createNanoHostSessionDispatch(
         liveMounts: readiness.liveMounts,
         targetId: runtimeTarget.targetId,
       };
-      const pinned = readRuntimeTargetOwner(runtimeTarget, (owner) =>
-        getNanoHostRuntimeTarget(owner, runtimeTarget.targetId)
-      )?.receiptStoreId;
+      const pinned = pinnedTarget?.receiptStoreId;
       if (pinned && pinned !== receiptStoreId)
         throw effectTransportError(409, 'NanoHost RuntimeTarget receipt store does not match.');
       const native = runtimeTarget.nativeStorage;

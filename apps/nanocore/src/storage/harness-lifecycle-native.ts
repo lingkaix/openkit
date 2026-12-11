@@ -35,11 +35,14 @@ import {
   HarnessLifecycleRefusal,
 } from './harness-lifecycle-codecs.js';
 import {
+  expireAllocatingSandboxesInTransaction,
   listEligibleSandboxDeleteRepeats,
   pinBusySurvivingSandboxesAtBootInTransaction,
   reserveSandboxDeleteRepeatInTransaction,
+  resolveWorkerStorageWriterHoldInTransaction,
 } from './sandbox-allocation-native.js';
 import {
+  adoptIdleSandboxInTransaction,
   closeSandboxParticipantInTransaction,
   joinSandboxParticipantInTransaction,
   settleP3UnknownOperationInTransaction,
@@ -172,6 +175,33 @@ export function applyControlHarnessLifecycle(
         return null;
       case 'sandbox.pin-boot-busy':
         pinBusySurvivingSandboxesAtBootInTransaction(owner.sqlite, { timestamp: input.timestamp });
+        return null;
+      case 'sandbox.expire-allocating':
+        expireAllocatingSandboxesInTransaction(owner.sqlite, {
+          runtimeTargetId: input.runtimeTargetId,
+          now: input.timestamp,
+        });
+        return null;
+      case 'sandbox.resolve-writer-hold':
+        resolveWorkerStorageWriterHoldInTransaction(owner.sqlite, {
+          storageRef: input.storageRef,
+          expectedRevision: input.expectedRevision,
+          attachmentGeneration: input.attachmentGeneration,
+          sandboxBindingRef: input.sandboxBindingRef,
+          outcome: input.outcome,
+          timestamp: input.timestamp,
+        });
+        return null;
+      case 'sandbox.adopt-idle':
+        adoptIdleSandboxInTransaction(owner.sqlite, {
+          sandboxRuntimeId: input.sandboxRuntimeId,
+          storageRef: input.storageRef,
+          expectedStorageRevision: input.expectedStorageRevision,
+          expectedAttachmentGeneration: input.expectedAttachmentGeneration,
+          bootId: input.bootId,
+          preBootOriginalCensusWitnessVerified: input.preBootCensusWitnessed,
+          timestamp: input.timestamp,
+        });
         return null;
       case 'sandbox.reserve-delete-repeat': {
         const eligible = listEligibleSandboxDeleteRepeats(owner.sqlite, {

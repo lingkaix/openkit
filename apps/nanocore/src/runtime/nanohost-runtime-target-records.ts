@@ -264,7 +264,7 @@ export function allocateNanoHostRuntimeTargetConnectionGeneration(
                  target_id, identity_id, deployment_id, connection_generation,
                  predecessor_fenced, ready, fresh_empty, physical_epoch, observed_at,
                  slot_count, lifecycle_state, reattach_pending
-               ) VALUES (?, ?, ?, 1, 0, 0, 0, NULL, ?, 1, 'Unreachable', 0)`
+               ) VALUES (?, ?, ?, 1, 0, 0, 0, NULL, ?, 2, 'Unreachable', 0)`
           )
           .run(input.targetId, input.identityId, input.deploymentId, input.observedAt);
       } else {
@@ -694,7 +694,14 @@ export function upsertNanoHostRuntimeTarget(
       if (input.observedAt < existing.observed_at) {
         throw new RuntimeTargetRefusal('NanoHost RuntimeTarget readiness observation is stale.');
       }
-      if (!isReadyObservation(input)) {
+      const currentState: HostLifecycleState = existing.lifecycle_state ?? 'Unreachable';
+      const sameEpochReattach =
+        currentState === 'Online' && existing.physical_epoch === input.physicalEpoch;
+      if (
+        !(sameEpochReattach
+          ? input.predecessorFenced && input.ready
+          : isReadyObservation(input))
+      ) {
         throw new RuntimeTargetRefusal('NanoHost RuntimeTarget readiness proof is incomplete.');
       }
       requireNanoHostPhysicalEpoch(input.physicalEpoch);
@@ -709,7 +716,6 @@ export function upsertNanoHostRuntimeTarget(
           'NanoHost RuntimeTarget physical Epoch changed within one ready generation.'
         );
       }
-      const currentState: HostLifecycleState = existing.lifecycle_state ?? 'Unreachable';
       const bootIdChangedOnReattach =
         currentState === 'Online' &&
         existing.physical_epoch !== null &&
@@ -802,7 +808,26 @@ export function upsertNanoHostRuntimeTarget(
         );
       }
       return requireNanoHostRuntimeTarget(owner, input.targetId);
-    }
+    },
+    () =>
+      input.hostSequence !== undefined
+        ? {
+            originalKey: `host-seq:${input.targetId}:${input.physicalEpoch}:${input.hostSequence}`,
+            ownerModule: 'Hosts' as const,
+            objectName: 'Host',
+            edgeId: 'H2',
+            requestId: `${input.targetId}:${input.physicalEpoch}:${input.hostSequence}`,
+            committedState: 'Online',
+            intent: {
+              targetId: input.targetId,
+              physicalEpoch: input.physicalEpoch,
+              hostSequence: input.hostSequence,
+              liveSandboxes: input.liveSandboxes ?? [],
+              liveMounts: input.liveMounts ?? [],
+            },
+            committedAt: input.observedAt,
+          }
+        : null
   );
 }
 

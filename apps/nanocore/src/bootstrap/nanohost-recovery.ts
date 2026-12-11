@@ -446,11 +446,11 @@ export async function cleanupNanoHostPreparation(
           command.requestId === occurrence.firstRequestId;
         const isFollowupDelete =
           lastCommand?.kind === 'bridge.close' &&
-          command.kind === 'sandbox.delete' &&
+          command.kind !== 'bridge.close' &&
           command.requestId === occurrence.deleteRequestId;
         const isReopenedRepeatDelete =
           !canClaim &&
-          command.kind === 'sandbox.delete' &&
+          command.kind !== 'bridge.close' &&
           command.requestId === occurrence.deleteRequestId;
         if (!isFirst && !isFollowupDelete && !isReopenedRepeatDelete)
           throw new ControlProductPreconditionError();
@@ -459,7 +459,8 @@ export async function cleanupNanoHostPreparation(
     });
     if (
       result.kind !== 'deleted' ||
-      lastCommand?.kind !== 'sandbox.delete' ||
+      !lastCommand ||
+      lastCommand.kind === 'bridge.close' ||
       lastCommand.requestId !== result.requestId
     )
       throw new ControlProductPreconditionError();

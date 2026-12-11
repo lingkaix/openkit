@@ -306,6 +306,36 @@ const harnessLifecycleInputSchema = z.discriminatedUnion('kind', [
     .strict(),
   z
     .object({
+      kind: z.literal('sandbox.expire-allocating'),
+      runtimeTargetId: identity,
+      timestamp,
+    })
+    .strict(),
+  z
+    .object({
+      kind: z.literal('sandbox.resolve-writer-hold'),
+      storageRef: identity,
+      expectedRevision: z.number().int().positive().safe(),
+      attachmentGeneration: z.number().int().positive().safe(),
+      sandboxBindingRef: identity,
+      outcome: z.enum(['available', 'lost']),
+      timestamp,
+    })
+    .strict(),
+  z
+    .object({
+      kind: z.literal('sandbox.adopt-idle'),
+      sandboxRuntimeId: identity,
+      storageRef: identity,
+      expectedStorageRevision: z.number().int().positive().safe(),
+      expectedAttachmentGeneration: z.number().int().positive().safe(),
+      bootId: identity,
+      preBootCensusWitnessed: z.boolean(),
+      timestamp,
+    })
+    .strict(),
+  z
+    .object({
       kind: z.literal('result.acknowledge'),
       result,
       harnessBindingRef: identity,
@@ -325,6 +355,9 @@ const nanoHostLocalHarnessKinds = [
   'sandbox.drain',
   'sandbox.fence',
   'sandbox.pin-boot-busy',
+  'sandbox.expire-allocating',
+  'sandbox.resolve-writer-hold',
+  'sandbox.adopt-idle',
   'sandbox.reserve-delete-repeat',
   'session-binding.open',
   'session-binding.initialize-check-versions',
