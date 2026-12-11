@@ -9,8 +9,8 @@ import type { AdmittedNanoHostAttemptRecovery } from '../runtime/nanohost-attemp
 import {
   createNanoHostCleanupContinuation,
   type NanoHostClaimedCleanupResult,
-  type NanoHostCleanupClaim,
   type NanoHostCleanupCarriage,
+  type NanoHostCleanupClaim,
 } from '../runtime/nanohost-cleanup-continuation.js';
 import {
   readCreateReceiptSubject,
