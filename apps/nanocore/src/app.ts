@@ -569,6 +569,9 @@ function workerCoordinatorCandidates(
     });
 }
 
+/** Shared boot and standalone composition of the inspection's Volume reader. */
+export const readNanoHostInspectionBinding = getWorkerStorageBinding;
+
 type NanoHostAppStorage = StorageResult<
   'nanohost',
   AdmittedNanoHostTransportStorage & {
@@ -1546,6 +1549,7 @@ export function createApp(options: CreateAppOptions = {}): Hono<{ Variables: Aut
         () => (nanoHostStorage.state === 'ready' ? nanoHostStorage.value.owner : undefined),
         options.isRestartHeld
       ),
+      readStorageBinding: readNanoHostInspectionBinding,
       fileAdmission,
       nativeStorage: nanoHostStorage,
       ...(options.coreDb ? { coreDb: options.coreDb } : {}),

@@ -404,6 +404,22 @@ export type SettleNanoHostPreparedImage = (input: {
 export interface CreateNanoHostSessionDispatchInput {
   /** Existing journal owner for restart lookups and receipt retirement. */
   readonly readCreateReceiptRecovery?: ReadCreateReceiptRecovery;
+  /** Existing Volume reader on the inspection's admitted Native opening. */
+  readonly readStorageBinding?: (
+    owner: { readonly sqlite: CoreDb['sqlite'] },
+    input: { readonly storageRef: string }
+  ) =>
+    | (Pick<
+        RetirementInspectionIntent,
+        'revision' | 'attachmentGeneration' | 'scopeDigest' | 'layoutDigest'
+      > & {
+        readonly currentSandboxBindingRef: string | null;
+        readonly runtimeTargetId: string;
+        readonly deploymentId: string;
+        readonly targets: Readonly<RetirementInspectionIntent['targets']>;
+        readonly writerHold?: true;
+      })
+    | null;
   /** Existing server database used for preparation-image settlement and cleaned-delete correlation. */
   readonly coreDb?: CoreDb | undefined;
   /** Selected App/boot storage. A getter can expose the acknowledgement after construction. */
@@ -657,6 +673,7 @@ interface PendingNanoHostEffect {
   readonly operation: NanoHostEffectOperation;
   readonly preparingResultOnly?: true;
   readonly retirementInspection?: RetirementInspectionIntent;
+  settleWriterHold?: ReturnType<typeof captureWriterHoldInspection>;
   consumption?: NanoHostResultConsumption;
   readonly cleanupTarget?: NanoHostCleanupTarget;
   /** The cleanup right that admitted this command; a sealed incarnation rechecks it at delivery. */
@@ -2093,6 +2110,13 @@ export function createNanoHostSessionDispatch(
           pending.reject(new NanoHostEffectNotEnqueuedError(operation, requestId));
           return false;
         }
+        if (operation === 'storage.inspect') {
+          pending.settleWriterHold = captureWriterHoldInspection(
+            pollingReadiness,
+            originalCommand,
+            input.readStorageBinding
+          );
+        }
         // Set acceptance before the write. A failed native write can leave delivery uncertain.
         pending.accepted = true;
         pending.acceptedConnection = physicalConnection;
@@ -2848,6 +2872,64 @@ async function settleNanoHostFileExport(
   }
 }
 
+/** Captures a held attachment before inspecting it; a late result cannot select a newer hold. */
+function captureWriterHoldInspection(
+  readiness: NanoHostPhysicalReadiness,
+  command: Readonly<Record<string, unknown>>,
+  readStorageBinding: CreateNanoHostSessionDispatchInput['readStorageBinding']
+): ((result: unknown) => Promise<void>) | undefined {
+  const { runtimeTarget, physicalEpoch, connectionGeneration } = readiness;
+  const { targetId, deploymentId } = runtimeTarget;
+  const owner = runtimeTarget.nativeStorage?.owner;
+  const { storageRef, attachmentGeneration } = command;
+  if (!owner || !readStorageBinding || typeof storageRef !== 'string') return;
+  const read = owner.read((sqlite) => readStorageBinding({ sqlite }, { storageRef }));
+  const binding = read.state === 'ready' ? read.value : null;
+  if (
+    !binding?.writerHold ||
+    !binding.currentSandboxBindingRef ||
+    binding.attachmentGeneration !== attachmentGeneration ||
+    binding.runtimeTargetId !== targetId ||
+    binding.deploymentId !== deploymentId
+  )
+    return;
+  const sandboxBindingRef = binding.currentSandboxBindingRef;
+  return async (body) => {
+    const result = RetirementInspectionReceiptSchema.shape.result.safeParse(body);
+    if (!result.success || !('storageRef' in result.data)) return;
+    const observed = result.data;
+    if (observed.storageRef !== storageRef || observed.attachment !== null) return;
+    const retainedTargets = new Map(
+      binding.targets.map(({ target, volumeRef }) => [target, volumeRef])
+    );
+    const available =
+      observed.state === 'available' &&
+      observed.scopeDigest === binding.scopeDigest &&
+      observed.layoutDigest === binding.layoutDigest &&
+      observed.targets.length === retainedTargets.size &&
+      observed.targets.every(({ target, volumeRef, initialized }) => {
+        if (!initialized || retainedTargets.get(target) !== volumeRef) return false;
+        return retainedTargets.delete(target);
+      });
+    const missing =
+      observed.state === 'missing' &&
+      observed.scopeDigest === null &&
+      observed.layoutDigest === null &&
+      observed.targets.length === 0;
+    if (!available && !missing) return; // An unavailable or ambiguous read is not loss.
+    await owner.harnessLifecycle({
+      kind: 'sandbox.resolve-writer-hold',
+      storageRef,
+      expectedRevision: binding.revision,
+      attachmentGeneration: binding.attachmentGeneration,
+      sandboxBindingRef,
+      observer: { targetId, physicalEpoch, connectionGeneration },
+      outcome: available ? 'available' : 'lost',
+      timestamp: new Date().toISOString(),
+    });
+  };
+}
+
 /** Rechecks one process-local readiness observation against its durable current owner. */
 function requireCurrentReadiness(readiness: NanoHostPhysicalReadiness): string {
   const { runtimeTarget } = readiness;
@@ -3201,6 +3283,16 @@ async function settleNanoHostCorrelatedResult(
     (retirementResult || idleResultOnly) &&
     (await admitJournalResult(idleResultOnly, () => {}))
   ) {
+    if (
+      retirementResult &&
+      pending &&
+      pendingEffects.get(key) === pending &&
+      pending.settleWriterHold
+    ) {
+      assertResultReadiness();
+      await pending.settleWriterHold(resultBody);
+      assertResultReadiness();
+    }
     recordConnectionDeliveryReceipt(seenConnectionDeliveries, physicalConnection, key, {
       resultJson,
     });
@@ -3526,6 +3618,10 @@ async function settleNanoHostCorrelatedResult(
       resourceSummary === undefined ? resultBody : { ...resultBody, resourceSummary };
     await admitJournalResult(false, assertOccurrence);
     assertOccurrence();
+    if (pending.settleWriterHold) {
+      await pending.settleWriterHold(resultBody);
+      assertOccurrence();
+    }
     await pending.consumeResult?.(callerResult);
     // A live original keeps its journal consumer. A pinned result-only adopter adds only the Native ACK.
     const adopter = pending.resultOnlyGroup?.expectations.find(

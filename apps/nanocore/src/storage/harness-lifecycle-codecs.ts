@@ -319,6 +319,11 @@ const harnessLifecycleInputSchema = z.discriminatedUnion('kind', [
       attachmentGeneration: z.number().int().positive().safe(),
       sandboxBindingRef: identity,
       outcome: z.enum(['available', 'lost']),
+      observer: z.strictObject({
+        targetId: identity,
+        physicalEpoch: identity,
+        connectionGeneration: z.number().int().positive().safe(),
+      }),
       timestamp,
     })
     .strict(),

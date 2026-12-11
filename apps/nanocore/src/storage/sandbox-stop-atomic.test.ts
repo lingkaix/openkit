@@ -179,6 +179,15 @@ async function allocation(seed: string) {
     sandbox,
     hold,
     pendingCreateCleanup,
+    resolveHeld: (connectionGeneration: number) =>
+      admitted.value.owner.harnessLifecycle({
+        kind: 'sandbox.resolve-writer-hold',
+        ...ticket(),
+        sandboxBindingRef,
+        observer: { targetId: target.targetId, physicalEpoch: epoch, connectionGeneration },
+        outcome: 'lost',
+        timestamp: settleAt,
+      }),
     reserveRepeat: (stopRequestId: string, timestamp: string) =>
       admitted.value.owner.harnessLifecycle({
         kind: 'sandbox.reserve-delete-repeat',
@@ -470,6 +479,8 @@ it('A9/D13: unreadable inspect preserves the writer; exact V3 loss cannot be rel
   });
   expect(f.hold()).toBe(1);
   const held = f.volume();
+  await expect(f.resolveHeld(2)).rejects.toThrow();
+  expect(f.volume()).toEqual(held);
   const resolve = (attachmentGeneration: number) =>
     f.owner.setup((sqlite) =>
       resolveWorkerStorageWriterHoldInTransaction(sqlite, {

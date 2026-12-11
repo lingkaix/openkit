@@ -74,6 +74,7 @@ export interface WorkerStorageBinding {
   readonly targets: readonly WorkerStorageTarget[];
   readonly updatedAt: string;
   readonly workspaceId: string;
+  readonly writerHold?: true;
 }
 
 /** Current owner check for one historical or proposed contributor. */
@@ -140,6 +141,7 @@ interface WorkerStorageBindingRow {
   updated_at: string;
   working_directory: string;
   workspace_id: string;
+  writer_hold?: 0 | 1;
 }
 
 interface WorkerStorageContributorRow {
@@ -1263,6 +1265,7 @@ function bindingFromRow(
     targets,
     updatedAt: row.updated_at,
     workspaceId: row.workspace_id,
+    ...(row.state === 'attached' && row.writer_hold === 1 ? { writerHold: true } : {}),
   };
 }
 

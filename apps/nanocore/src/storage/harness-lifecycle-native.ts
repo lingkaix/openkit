@@ -185,13 +185,18 @@ export function applyControlHarnessLifecycle(
         });
         return null;
       case 'sandbox.resolve-writer-hold':
-        resolveWorkerStorageWriterHoldInTransaction(owner.sqlite, {
-          storageRef: input.storageRef,
-          expectedRevision: input.expectedRevision,
-          attachmentGeneration: input.attachmentGeneration,
-          sandboxBindingRef: input.sandboxBindingRef,
-          outcome: input.outcome,
-          timestamp: input.timestamp,
+        resolveWorkerStorageWriterHoldInTransaction(owner.sqlite, input, (binding) => {
+          const { observer } = input;
+          const target = getNanoHostRuntimeTarget(owner, binding.runtimeTargetId);
+          if (
+            !target?.ready ||
+            !target.predecessorFenced ||
+            target.deploymentId !== binding.deploymentId ||
+            target.targetId !== observer.targetId ||
+            target.physicalEpoch !== observer.physicalEpoch ||
+            target.connectionGeneration !== observer.connectionGeneration
+          )
+            throw new Error('D13 inspection observer changed.');
         });
         return null;
       case 'sandbox.adopt-idle':

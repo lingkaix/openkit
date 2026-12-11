@@ -16,6 +16,7 @@ import {
   prepareCommunicationOwner,
   prepareNanoHostOwner,
   prepareServerWorkOwner,
+  readNanoHostInspectionBinding,
   restoreWorkspaceDeletionMutationAdmission,
   settlePreparedNanoHostImage,
 } from './app.js';
@@ -226,6 +227,7 @@ const nanoHostSessionDispatch = createProductionNanoHostSessionDispatch({
     () => (nanoHostStorage.state === 'ready' ? nanoHostStorage.value.owner : undefined),
     isRestartHeld
   ),
+  readStorageBinding: readNanoHostInspectionBinding,
   fileAdmission,
   get coreDb() {
     return coreDb;

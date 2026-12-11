@@ -2,6 +2,7 @@ import { verifyLifecycleGate, verifyObjectFactGate } from '@openkit/protocol';
 import type Database from 'better-sqlite3';
 import { nanoHostSandboxId } from '../runtime/nanohost-effect-identity.js';
 import {
+  getWorkerStorageBinding,
   markWorkerStorageAttachmentUnknown,
   releaseWorkerStorageAttachment,
   type WorkerStorageBinding,
@@ -694,28 +695,22 @@ export function resolveWorkerStorageWriterHoldInTransaction(
     readonly outcome: 'available' | 'lost';
     readonly initializedTargets?: readonly WorkerStorageTarget[];
     readonly timestamp: string;
-  }
+  },
+  verifyObserver?: (binding: WorkerStorageBinding) => void
 ): void {
   commitInSingleFileTransaction(
     sqlite,
     (db) => {
-      const row = db
-        .prepare(
-          `SELECT writer_hold AS writerHold, state
-           FROM worker_storage_bindings WHERE storage_ref = ?`
-        )
-        .get(input.storageRef) as
-        | { readonly writerHold: 0 | 1; readonly state: string }
-        | undefined;
-      if (!row || row.state !== 'attached' || row.writerHold !== 1) {
+      const binding = getWorkerStorageBinding({ sqlite: db }, input);
+      if (!binding?.writerHold) {
         throw new WorkerStorageBindingError(
           'storage_fenced',
           'Worker storage does not hold an active D13 writer hold.'
         );
       }
-      return { kind: 'proceed', evidence: row };
+      return { kind: 'proceed', evidence: binding };
     },
-    () => {},
+    (binding) => verifyObserver?.(binding),
     (db) => {
       if (input.outcome === 'available') {
         releaseWorkerStorageAttachment(
