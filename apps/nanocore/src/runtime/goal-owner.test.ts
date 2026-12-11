@@ -508,11 +508,30 @@ describe('Proposed Plan eligibility', () => {
     }
   });
 
-  it('G3_/G7_ (lane-D 01): cancelling a running child never wakes a replacement coordinator', async () => {
+  it('G3_/G7_ (lane-D 01): Goal cancellation waits for the child K7 and never wakes a replacement', async () => {
     const f = await runningChild();
     try {
+      const member = await taskMember(f);
+      const boot = taskBoot(f, member.coreDb);
       const prior = f.coordinator.coordinatorTurnId;
       const at = () => new Date().toISOString();
+      // An outstanding effect keeps the child Turn live through the Stop request.
+      const call = await f.store.createItem({
+        id: allocateEntityId('it'),
+        owner: f.turn.owner,
+        threadId: f.turn.threadId,
+        turnId: f.turn.id,
+        type: 'tool-call',
+        status: 'in_progress',
+        server: 'fixture',
+        tool: 'external-effect',
+        arguments: null,
+        result: null,
+        error: null,
+        createdAt: at(),
+        completedAt: null,
+        durationMs: null,
+      });
       await f.store.completeTurn(prior, { status: 'completed', completedAt: at() });
       const coordinators = () =>
         f.store
@@ -521,6 +540,8 @@ describe('Proposed Plan eligibility', () => {
       const original = [{ id: prior, status: 'completed' }];
       expect(coordinators()).toEqual(original);
       const read = () => readGoalView(f.store, f.db, f.scope.goalId).goal!;
+      const task = (db = f.db) =>
+        Object.values(JSON.parse(retainedThread(db, f.task.threadId)?.task_instances_json ?? '{}'));
       const wake = () => considerGoal(f.store, f.db, f.scope.goalId);
       const [cancel] = await Promise.allSettled([
         executeGoalOperation(
@@ -549,13 +570,65 @@ describe('Proposed Plan eligibility', () => {
         .toMatchObject({ stopping: { reason: 'Stop the Goal' }, disposition: null });
       expect.soft(coordinators()).toEqual(original);
       await expect(wake()).resolves.toBeNull();
-      // The child can return normally while cancellation is pending. There was no physical placement.
-      await f.store.completeTurn(f.turn.id, { status: 'completed', completedAt: at() });
+      await f.store.updateItem(call.id, { status: 'completed', completedAt: at(), durationMs: 0 });
+      await expect(
+        f.store.completeTurn(f.turn.id, { status: 'cancelled', completedAt: at() })
+      ).resolves.toMatchObject({ status: 'cancelled' });
       await f.store.updateAgentSession(f.agent.id, { status: 'closed', updatedAt: at() });
-      expect
-        .soft(read())
-        .toMatchObject({ disposition: { kind: 'cancelled', reason: 'Stop the Goal' } });
+      expect(f.store.getTurnById(f.turn.id).status).toBe('cancelled');
+      expect(f.store.getAgentSession(f.agent.id).status).toBe('closed');
+      const scopeKey = JSON.stringify([
+        f.scope.workspaceId,
+        member.dbGeneration,
+        'task',
+        f.task.threadId,
+      ]);
+      expect(readAgentScope(f.db, f.task.threadId, scopeKey)).toMatchObject({
+        state: 'Stopped',
+        active_turn_id: null,
+      });
+      await boot();
+      expect(member.readJ2()).toBeNull();
+      expect(task()).toMatchObject([
+        { state: 'Stopping', target_terminal: 'Cancelled', terminalReceiptKey: null },
+      ]);
+      expect(read()).toMatchObject({ stopping: { reason: 'Stop the Goal' }, disposition: null });
       expect(coordinators()).toEqual(original);
+
+      // Commit the actual Native Stop and deliver its original member receipt through boot.
+      member.disposeMember();
+      expect(member.memberState()).toBe('disposed');
+      const j2 = member.readJ2();
+      expect(j2).toMatchObject({ originalKey: member.originalKey, committedState: 'Disposed' });
+      expect(JSON.parse(j2!.intentJson)).toMatchObject({
+        workspaceId: f.scope.workspaceId,
+        dbGeneration: member.dbGeneration,
+        participantId: member.participantId,
+        taskId: f.task.threadId,
+        wholeStopOriginalKey: `stop-complete:${'e'.repeat(64)}`,
+      });
+      await boot();
+      const cold = openWorkspaceDb(f.root, f.scope.workspaceId);
+      try {
+        const k7Key = `task-terminal:${f.task.threadId}`;
+        expect(task(cold)).toMatchObject([{ state: 'Cancelled', terminalReceiptKey: k7Key }]);
+        const k7 = readDurableOriginalCommitByKey(cold.sqlite, k7Key);
+        expect(k7).toMatchObject({ edgeId: 'K7', committedState: 'Cancelled' });
+        const cancelled = readGoalView(f.store, cold, f.scope.goalId).goal;
+        expect(cancelled).toMatchObject({
+          stopping: null,
+          disposition: { kind: 'cancelled', reason: 'Stop the Goal' },
+        });
+        member.disposeMember();
+        await boot();
+        await expect(wake()).resolves.toBeNull();
+        expect(member.readJ2()).toEqual(j2);
+        expect(readDurableOriginalCommitByKey(cold.sqlite, k7Key)).toEqual(k7);
+        expect(read()).toEqual(cancelled);
+        expect(coordinators()).toEqual(original);
+      } finally {
+        cold.sqlite.close();
+      }
     } finally {
       f.db.sqlite.close();
     }
