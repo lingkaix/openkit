@@ -226,6 +226,7 @@ import {
 import {
   NATIVE_THREAD_LOGIN_FEATURE,
 } from '../storage/native-thread-login.js';
+import { readNanoHostPhysicalEpochHistory } from '../storage/nanohost-epoch-invalidation.js';
 import {
   readNanoHostCleanupOnly,
   readNanoHostRecoveryLease,
@@ -4869,11 +4870,10 @@ describe('createConfiguredTurnExecutor', () => {
       },
     };
     try {
-      mutateAdmittedTestNanoHost(coreDb, (sqlite) => sqlite
-        .prepare(`INSERT INTO nanohost_runtime_targets (target_id, identity_id, deployment_id,
-        connection_generation, predecessor_fenced, ready, fresh_empty, physical_epoch, receipt_store_id, observed_at, slot_count)
-        VALUES ('target_thread_root', 'identity_thread_root', 'deployment_thread_root', 1, 1, 1, 1, ?, '${TEST_CREATE_RECEIPT_STORE_ID}', ?, 1)`)
-        .run(TEST_NANOHOST_PHYSICAL_EPOCH, new Date().toISOString()));
+      await recordTestNativeRuntimeTarget(coreDb, 'target_thread_root', {
+        identityId: 'identity_thread_root',
+        deploymentId: 'deployment_thread_root',
+      });
       const runtime = createConfiguredWorkerLifecycleRuntime({
         releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
         coreDb,
@@ -4954,11 +4954,10 @@ describe('createConfiguredTurnExecutor', () => {
         },
       };
       try {
-        mutateAdmittedTestNanoHost(coreDb, (sqlite) => sqlite
-          .prepare(`INSERT INTO nanohost_runtime_targets (target_id, identity_id, deployment_id,
-        connection_generation, predecessor_fenced, ready, fresh_empty, physical_epoch, receipt_store_id, observed_at, slot_count)
-        VALUES ('target_thread_root', 'identity_thread_root', 'deployment_thread_root', 1, 1, 1, 1, ?, '${TEST_CREATE_RECEIPT_STORE_ID}', ?, 1)`)
-          .run(TEST_NANOHOST_PHYSICAL_EPOCH, new Date().toISOString()));
+        await recordTestNativeRuntimeTarget(coreDb, 'target_thread_root', {
+          identityId: 'identity_thread_root',
+          deploymentId: 'deployment_thread_root',
+        });
         const runtime = createConfiguredWorkerLifecycleRuntime({
           releaseIdentity: core,
           coreDb,
@@ -14686,7 +14685,9 @@ describe('createConfiguredTurnExecutor', () => {
         // This is Host process loss, not Core adoption of the outside peer's old bindings.
         outside.bindings.clear();
         outside.integrationBindingRef = undefined;
-        await close(former);
+        // The successor's allocation can fence Vault holders without an admitted Host close.
+        // In that cut, the origin's Native closure watermark must not advance.
+        if (guard !== 'watermark') await close(former);
         if (guard === 'foreign') {
           // The baseline target owner allocates only one configured target. Supply an
           // independently qualified target B as fixture input to A's admission path.
@@ -14709,14 +14710,6 @@ describe('createConfiguredTurnExecutor', () => {
             physicalEpoch: epochC,
           });
         }
-        if (guard === 'watermark')
-          mutateAdmittedTestNanoHost(coreDb, (sqlite) =>
-            sqlite
-              .prepare(
-                'UPDATE nanohost_physical_epochs SET closed_up_to_generation = ? WHERE runtime_target_id = ? AND physical_epoch = ?'
-              )
-              .run(former.connectionGeneration - 1, former.targetId, former.physicalEpoch)
-          );
         let successor = guard === 'foreign' ? former : await allocate(former);
         if (secondHost === 'ready') {
           const b = await transitionTestNativeRuntimeTargetFields(
@@ -14753,6 +14746,18 @@ describe('createConfiguredTurnExecutor', () => {
         } else if (guard !== 'foreign') {
           await transitionTestNativeRuntimeTargetFields('ready', coreDb, ready);
           writerReleasedBy ??= epochC;
+        }
+        if (guard === 'watermark') {
+          const originHistory = readAdmittedTestNanoHost(coreDb, (sqlite) =>
+            readNanoHostPhysicalEpochHistory(sqlite, {
+              deploymentId: former.deploymentId,
+              runtimeTargetId: former.targetId,
+              physicalEpoch: former.physicalEpoch!,
+            })
+          );
+          expect(originHistory).not.toBeNull();
+          expect(originHistory!.closedUpToGeneration).toBeLessThan(former.connectionGeneration);
+          expect(originHistory!.fenceProofRef).toBeNull();
         }
         if (replay) {
           // Cut after Host readiness and detachment, before Core asks to use the old Volume.
