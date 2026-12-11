@@ -7,11 +7,13 @@ import {
 } from '@openkit/app-api-schemas';
 import { sha256CanonicalJson, sha256Hex } from '@openkit/protocol/digest';
 import {
+  CanonicalPublicationError,
   copyVerifiedFile,
   createPrivateMetadataDirectory,
   ensureCanonicalDirectory,
   publishCanonicalPath,
   removeAuthoredFileSync,
+  removeIdentifiedCanonicalEntry,
   removePrivateTree,
   syncCanonicalDirectory,
 } from '@openkit/storage';
@@ -83,14 +85,17 @@ export type WorkspaceTargetRecoveryInput = TargetArgs & {
 const RESTORE_PREDECESSOR_REQUIRED =
   'Workspace restore requires an Archived predecessor without pending deletion.';
 
-async function entryExists(path: string): Promise<boolean> {
+async function entryInfo(path: string) {
   try {
-    await lstat(path);
-    return true;
+    return await lstat(path);
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false;
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
     throw error;
   }
+}
+
+async function entryExists(path: string): Promise<boolean> {
+  return !!(await entryInfo(path));
 }
 
 async function listRelativeFiles(
@@ -424,12 +429,9 @@ export async function moveInWorkspaceBackup(input: {
 
   return withRecoveryRoot(input.dataRoot, async (coreDb) => {
     const owner = { coreDb, workspaceId };
-    const replay = readWorkspaceLifecycleReceipt(
-      owner,
-      'workspace.backup-restore',
-      input.requestId,
-      inputHash
-    );
+    const readReceipt = () =>
+      readWorkspaceLifecycleReceipt(owner, 'workspace.backup-restore', input.requestId, inputHash);
+    const replay = readReceipt();
     if (replay) return WorkspaceSnapshotReportSchema.parse(JSON.parse(replay));
 
     const existing = readWorkspaceLifecycle(coreDb.sqlite, workspaceId);
@@ -472,8 +474,32 @@ export async function moveInWorkspaceBackup(input: {
         'server/backups',
         `.move-in-${workspaceId}-${input.requestId}`
       );
+      const created: { path: string; directory: boolean; identity: string; parent: string }[] = [];
+      const remember = async (path: string, directory: boolean) => {
+        const info = await entryInfo(path);
+        const parent = await entryInfo(dirname(path));
+        if (!info || !parent) refuseRecovery('candidate-conflict');
+        created.push({
+          path,
+          directory,
+          identity: `${info.dev}:${info.ino}`,
+          parent: `${parent.dev}:${parent.ino}`,
+        });
+      };
+      let ownsStage = false;
+      const ensureTargetDirectory = async (path: string): Promise<void> => {
+        if (path === dirname(root) || (await entryExists(path))) {
+          ensureCanonicalDirectory(path);
+          return;
+        }
+        await ensureTargetDirectory(dirname(path));
+        await createPrivateMetadataDirectory(path);
+        await remember(path, true);
+        syncCanonicalDirectory(dirname(path));
+      };
       try {
         await createPrivateMetadataDirectory(stageRoot);
+        ownsStage = true;
         const candidate = join(stageRoot, 'workspaces', workspaceId);
         ensureCanonicalDirectory(dirname(candidate));
         const staged = await stageWorkspaceBackup({
@@ -492,7 +518,7 @@ export async function moveInWorkspaceBackup(input: {
         for (const entry of files) {
           if (entry.path === 'db/workspace.sqlite') continue;
           const destination = join(root, entry.path);
-          ensureCanonicalDirectory(dirname(destination));
+          await ensureTargetDirectory(dirname(destination));
           await copyVerifiedFile({
             sourcePath: join(candidate, entry.path),
             destinationPath: destination,
@@ -501,11 +527,20 @@ export async function moveInWorkspaceBackup(input: {
             maxBytes: entry.bytes,
             mode: entry.mode,
           });
+          await remember(destination, false);
           syncCanonicalDirectory(dirname(destination));
         }
-        ensureCanonicalDirectory(dirname(targetDbPath));
-        publishCanonicalPath(join(candidate, 'db', 'workspace.sqlite'), targetDbPath);
-        syncCanonicalDirectory(dirname(targetDbPath));
+        await ensureTargetDirectory(dirname(targetDbPath));
+        for (const suffix of ['', '-wal', '-shm', '-journal']) {
+          if (await entryExists(targetDbPath + suffix)) refuseRecovery('candidate-conflict');
+        }
+        try {
+          publishCanonicalPath(join(candidate, 'db', 'workspace.sqlite'), targetDbPath);
+        } catch (error) {
+          if (error instanceof CanonicalPublicationError) await remember(targetDbPath, false);
+          throw error;
+        }
+        await remember(targetDbPath, false);
 
         const result = WorkspaceSnapshotReportSchema.parse({
           ...recoveryReport('move-in', 'imported', staged.report),
@@ -528,15 +563,25 @@ export async function moveInWorkspaceBackup(input: {
           currentRevision: active.revision,
         });
       } catch (error) {
+        const committed = readReceipt();
+        if (committed) return WorkspaceSnapshotReportSchema.parse(JSON.parse(committed));
         const latest = readWorkspaceLifecycle(coreDb.sqlite, workspaceId);
         if (latest?.state === 'restoring' && latest.generation === null) {
-          // Frozen W3 (Restoring -> Deleted) retires an unpublished fresh target cleanly.
+          // Frozen W3 (Restoring -> Deleted) retires only this admission's unpublished bytes.
           await commitWorkspaceLifecycle(owner, freeze, 'W3', latest);
+          for (const entry of created.reverse()) {
+            try {
+              await removeIdentifiedCanonicalEntry(entry, entry.parent);
+              syncCanonicalDirectory(dirname(entry.path));
+            } catch (cleanupError) {
+              const code = (cleanupError as NodeJS.ErrnoException).code;
+              if (code !== 'ENOENT' && code !== 'ENOTEMPTY') throw cleanupError;
+            }
+          }
         }
-        await removePrivateTree(root).catch(() => undefined);
         throw error;
       } finally {
-        await removePrivateTree(stageRoot);
+        if (ownsStage) await removePrivateTree(stageRoot);
       }
     });
   });

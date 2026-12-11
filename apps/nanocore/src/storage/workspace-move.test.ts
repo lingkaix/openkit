@@ -307,6 +307,24 @@ function refuseMemberCommit(dataRoot: string) {
 }
 
 describe('D0-2 identity-preserving MOVE target admission', () => {
+  it('W3 preserves pre-existing target files and reaps only the failed MOVE candidate', async () => {
+    const f = await fixture();
+    const targetRoot = join(f.dataRoot, 'workspaces', workspaceId);
+    const targetDb = join(targetRoot, 'db', `ws_${workspaceId}.gen_1.sqlite`);
+    mkdirSync(dirname(targetDb), { recursive: true });
+    mkdirSync(join(f.dataRoot, 'server', 'backups'), { recursive: true });
+    writeFileSync(targetDb, 'pre-existing database');
+    const keep = join(targetRoot, 'keep');
+    writeFileSync(keep, 'pre-existing file');
+
+    await refuses(f, 'candidate-conflict');
+
+    expect(readFileSync(targetDb, 'utf8')).toBe('pre-existing database');
+    expect(readFileSync(keep, 'utf8')).toBe('pre-existing file');
+    expect(readdirSync(targetRoot).sort()).toEqual(['db', 'keep']);
+    expect(readdirSync(join(f.dataRoot, 'server', 'backups'))).toEqual([]);
+  });
+
   it('uses the target server.fileReserveBytes for stopped MOVE admission', async () => {
     const f = await fixture();
     mkdirSync(join(f.dataRoot, 'config'), { recursive: true });
