@@ -371,6 +371,7 @@ it.each(['register', 'activate'] as const)(
     }
     expect((await response).status).toBe(201);
     expect(post.mock.calls.map(([, input]) => input.action)).toEqual(['register', 'activate']);
+    post.mockRestore(); // Only the original initialization should pause at FULL/ACK.
     expect(read(f, workspaceId)).toMatchObject({ state: 'active', generation: 1 });
     expect(
       f.store.getCommandRequest('workspace.create', requestId, { userId: f.userId })
