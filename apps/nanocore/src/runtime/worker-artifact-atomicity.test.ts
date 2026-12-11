@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { cpSync, existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -13,13 +13,19 @@ import { FsStore } from '../lib/store.js';
 import { closeRetrievalServices } from '../retrieval-service.js';
 import { FileStorageAdmission } from '../storage/artifacts/file-admission.js';
 import { artifactFilePayloadPath } from '../storage/artifacts/file-records.js';
+import {
+  commandRequestKey,
+  getCommandRequestRecordFromDb,
+} from '../storage/command-request-records.js';
 import { controlStoreFor } from '../storage/control-store.js';
 import {
   getControlStoreWorkerClient,
   shutdownControlStoreWorkerClient,
 } from '../storage/control-store-worker-client.js';
-import { openCoreDb, openWorkspaceDb } from '../storage/db.js';
+import { openCoreDb, openWorkspaceDb, openWorkspaceReadDb } from '../storage/db.js';
 import { applyMigrations } from '../storage/migrate.js';
+import { nativeProductScope, readNativeProductEntries } from '../storage/workspace-file-records.js';
+import { verifyAndMigrateExistingScopedDatabases } from '../storage/workspace-storage-migration.js';
 import {
   openAdmittedTestNanoHost,
   reopenAdmittedTestNanoHost,
@@ -275,6 +281,115 @@ it('acknowledges the complete Artifact, native reference, Review and one origina
     readFileSync(artifactFilePayloadPath(join(f.dataRoot, 'workspaces', f.workspace.id), id, 1))
   ).toEqual(f.bytes);
 });
+
+it('expected-red rr-artifact-version-commit Worker-v1: recovers original bytes after Review, Item and receipt COMMIT but before Files publication', async () => {
+  const f = await fixture();
+  const requestId = randomUUID();
+  const artifactId = f.id(requestId);
+  const workspaceId = f.workspace.id;
+  const key = commandRequestKey('artifact.submit', requestId, {
+    workspaceId,
+    threadId: f.thread.id,
+    turnId: f.turn.id,
+    packageSnapshotId: f.environmentPackage.snapshotId,
+  });
+  const payloadPath = (root: string) =>
+    artifactFilePayloadPath(join(root, 'workspaces', workspaceId), artifactId, 1);
+  const references = (root: string) =>
+    readNativeProductEntries(nativeProductScope(root, f.turn.owner), f.turn.id, 'item').filter(
+      ({ value }) => value.type === 'artifact-reference'
+    );
+  const receipt = (db: typeof f.workspaceDb) =>
+    getCommandRequestRecordFromDb(db, key, new Date().toISOString());
+  const owner = getControlStoreWorkerClient();
+  const review = owner.review.bind(owner);
+  let inputHash: string | undefined;
+  const publication = vi.spyOn(owner, 'review').mockImplementation((database, input) => {
+    if (input.mode === 'submit' && input.receipt.requestId === requestId) {
+      expect(input.receipt.key).toBe(key);
+      inputHash = input.receipt.inputHash;
+      Atomics.store(f.state, 0, 1);
+    }
+    return review(database, input);
+  });
+  const crashRoot = mkdtempSync(join(tmpdir(), 'worker-artifact-after-commit-'));
+  const submitted = Promise.allSettled([f.submit(requestId)]);
+  try {
+    let committedReceipt: ReturnType<typeof receipt>;
+    let committedReferences: ReturnType<typeof references>;
+    let committedReview: ReturnType<typeof getArtifactReview>;
+    try {
+      await Promise.race([
+        vi.waitFor(() => expect(Atomics.load(f.state, 1)).toBe(1), { timeout: 5_000 }),
+        submitted.then(([result]) => {
+          if (result?.status === 'rejected') throw result.reason;
+          throw new Error('Worker submission settled without holding the original native COMMIT.');
+        }),
+      ]);
+      expect(Atomics.load(f.state, 3)).toBe(0);
+      committedReceipt = receipt(f.workspaceDb);
+      expect(committedReceipt).toMatchObject({
+        key,
+        command: 'artifact.submit',
+        requestId,
+        inputHash,
+        response: { kind: 'artifact', id: artifactId },
+      });
+      committedReview = getArtifactReview(f.workspaceDb, artifactId, 1);
+      expect(committedReview).toMatchObject({
+        sourceThreadId: f.thread.id,
+        sourceTurnId: f.turn.id,
+      });
+      committedReferences = references(f.dataRoot);
+      expect(committedReferences).toMatchObject([
+        { value: { artifactId, artifactVersion: 1, lastMutationRequestId: requestId } },
+      ]);
+      expect(existsSync(payloadPath(f.dataRoot))).toBe(false);
+      // Freeze the stopped owner's durable image before forwarding ACK to the fixture producer.
+      // It can finish and clean up only its live root, never the crash image used below.
+      cpSync(f.dataRoot, crashRoot, { recursive: true });
+      expect(Atomics.load(f.state, 3)).toBe(0);
+    } finally {
+      f.release();
+      await submitted;
+      await f.drain();
+      publication.mockRestore();
+    }
+    await shutdownControlStoreWorkerClient();
+    const assertOriginalTuple = () => {
+      const coldDb = openWorkspaceReadDb(crashRoot, workspaceId);
+      try {
+        expect(receipt(coldDb)).toEqual(committedReceipt);
+        expect(getArtifactReview(coldDb, artifactId, 1)).toEqual(committedReview);
+      } finally {
+        coldDb.sqlite.close();
+      }
+      expect(references(crashRoot)).toEqual(committedReferences);
+    };
+    expect(existsSync(payloadPath(crashRoot))).toBe(false);
+    expect(
+      existsSync(
+        join(crashRoot, 'workspaces', workspaceId, 'artifacts', artifactId, 'artifact.json')
+      )
+    ).toBe(false);
+    assertOriginalTuple();
+    await verifyAndMigrateExistingScopedDatabases(crashRoot, () =>
+      FsStore.validateFileAuthority(crashRoot)
+    );
+    const reopened = new FsStore({ dataRoot: crashRoot });
+    expect(reopened.getArtifact(workspaceId, artifactId)).toMatchObject({
+      id: artifactId,
+      version: 1,
+      lastMutationRequestId: requestId,
+      contentDigest: `sha256:${createHash('sha256').update(f.bytes).digest('hex')}`,
+    });
+    expect(readFileSync(payloadPath(crashRoot))).toEqual(f.bytes);
+    assertOriginalTuple();
+    expect(f.captureArtifact).toHaveBeenCalledTimes(1);
+  } finally {
+    rmSync(crashRoot, { recursive: true, force: true });
+  }
+}, 30_000);
 
 it.each(['artifact_reviews', 'idempotency_requests'] as const)(
   'leaves no new tuple or orphan Item after an abort at %s',
