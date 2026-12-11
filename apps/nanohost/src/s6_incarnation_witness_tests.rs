@@ -37,8 +37,20 @@ const EPOCH_ONE: &str = "hepoch_019af584-8888-7abc-8123-456789abcdef";
 const WORKER_ENTRY_MARKER: &[u8] = b"OPENKIT_WORKER_SHIM_ENTRY_V1\n";
 
 /// R0-P11, Fault Tolerance: an older-Epoch Delete has no effect on the current writer.
-#[tokio::test]
-async fn older_epoch_delete_on_a_successor_fails_without_effect() {
+#[test]
+fn older_epoch_delete_on_a_successor_fails_without_effect() {
+    // The scripted Host session needs the large fixture stack, as in the other session witnesses.
+    on_create_fixture_stack(|| {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(4)
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(older_epoch_delete_on_a_successor_body());
+    });
+}
+
+async fn older_epoch_delete_on_a_successor_body() {
     const ORIGIN: &str = "hepoch_019af583-ffff-7abc-8123-456789abcdef";
     const PATH: &str = "/api/nanohost/transport/effects/sandbox.delete";
     let root = S6Root::new("older-epoch-delete-no-effect");
