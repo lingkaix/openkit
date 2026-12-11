@@ -11,12 +11,14 @@ import {
   commitInSingleFileTransaction,
   registerHostLossCommitHook,
 } from './lifecycle-commit-p03.js';
+import { closeSandboxParticipantInTransaction } from './sandbox-participant-native.js';
 
 export {
   isSandboxReadyByBinding,
   type OriginalAllocationReadbackKey,
   readCommittedAllocationByCreateKey,
 } from './sandbox-allocation-read.js';
+
 import {
   beginSandboxStopInTransaction,
   completeSandboxStopAtomicInTransaction,
@@ -507,7 +509,7 @@ export function quarantineHostSandboxesOnLoss(
       }
     },
     (db, plan) => {
-      for (const { row, sandboxLocator, claimedMembers } of plan) {
+      for (const { row, claimedMembers } of plan) {
         db.prepare(
           `UPDATE sandbox_runtime_records
            SET lifecycle_state = 'lost', health_state = 'unknown', drain_state = 'draining',
@@ -515,12 +517,13 @@ export function quarantineHostSandboxesOnLoss(
            WHERE sandbox_runtime_id = ? AND lifecycle_state = ?`
         ).run(loss.observedAt, row.sandboxRuntimeId, row.lifecycleState);
 
-        if (claimedMembers.length > 0) {
-          db.prepare(
-            `UPDATE sandbox_participants
-             SET state = 'closing'
-             WHERE sandbox_id = ? AND sandbox_incarnation = ? AND state = 'claimed'`
-          ).run(sandboxLocator, row.sandboxRuntimeId);
+        for (const member of claimedMembers) {
+          closeSandboxParticipantInTransaction(db, {
+            sandboxRuntimeId: row.sandboxRuntimeId,
+            participantId: member.participantId,
+            phase: 'begin',
+            timestamp: loss.observedAt,
+          });
         }
       }
     }

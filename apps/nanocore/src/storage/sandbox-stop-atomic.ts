@@ -8,6 +8,7 @@ import {
   type WorkerStorageTarget,
 } from '../runtime/worker-storage-binding-records.js';
 import { commitInSingleFileTransaction } from './lifecycle-commit-p03.js';
+import { closeSandboxParticipantInTransaction } from './sandbox-participant-native.js';
 
 const DEFAULT_STOP_DEADLINE_MS = 60_000;
 
@@ -115,7 +116,7 @@ export function beginSandboxStopInTransaction(
         });
       }
     },
-    (db, { row, sandboxLocator, claimedMembers }) => {
+    (db, { row, claimedMembers }) => {
       const stopDeadlineAt =
         input.stopDeadlineAt ?? addIsoOffset(input.timestamp, DEFAULT_STOP_DEADLINE_MS);
       db.prepare(
@@ -133,12 +134,13 @@ export function beginSandboxStopInTransaction(
         row.sandboxRuntimeId,
         row.lifecycleState
       );
-      if (claimedMembers.length > 0) {
-        db.prepare(
-          `UPDATE sandbox_participants
-           SET state = 'closing'
-           WHERE sandbox_id = ? AND sandbox_incarnation = ? AND state = 'claimed'`
-        ).run(sandboxLocator, row.sandboxRuntimeId);
+      for (const member of claimedMembers) {
+        closeSandboxParticipantInTransaction(db, {
+          sandboxRuntimeId: row.sandboxRuntimeId,
+          participantId: member.participantId,
+          phase: 'begin',
+          timestamp: input.timestamp,
+        });
       }
     },
     ({ row, edge }) => ({
@@ -306,7 +308,7 @@ export function completeSandboxStopAtomicInTransaction(
         });
       }
     },
-    (db, { row, sandboxLocator, closingMembers }) => {
+    (db, { row, closingMembers }) => {
       db.prepare(
         `UPDATE sandbox_runtime_records
          SET lifecycle_state = 'stopped', health_state = 'unknown', drain_state = 'draining',
@@ -314,12 +316,21 @@ export function completeSandboxStopAtomicInTransaction(
          WHERE sandbox_runtime_id = ? AND lifecycle_state = ?`
       ).run(input.timestamp, row.sandboxRuntimeId, row.lifecycleState);
 
-      if (closingMembers.length > 0) {
-        db.prepare(
-          `UPDATE sandbox_participants
-           SET state = 'disposed'
-           WHERE sandbox_id = ? AND sandbox_incarnation = ? AND state IN ('claimed', 'closing')`
-        ).run(sandboxLocator, row.sandboxRuntimeId);
+      for (const member of closingMembers) {
+        if (member.state === 'claimed') {
+          closeSandboxParticipantInTransaction(db, {
+            sandboxRuntimeId: row.sandboxRuntimeId,
+            participantId: member.participantId,
+            phase: 'begin',
+            timestamp: input.timestamp,
+          });
+        }
+        closeSandboxParticipantInTransaction(db, {
+          sandboxRuntimeId: row.sandboxRuntimeId,
+          participantId: member.participantId,
+          phase: 'dispose',
+          timestamp: input.timestamp,
+        });
       }
 
       const storage = input.storageSettlement;

@@ -155,13 +155,26 @@ function applyLocalWorkerStorageBinding(
             return retained;
           }
           if (input.sandboxBindingRef) {
+            if (
+              input.workspaceCleanupReadbackVerified === undefined ||
+              input.proofKind === undefined
+            ) {
+              const retained = getWorkerStorageBinding(owner, { storageRef: input.storageRef });
+              if (!retained) {
+                throw new WorkerStorageBindingError(
+                  'not_found',
+                  'Worker storage association was not found.'
+                );
+              }
+              return retained;
+            }
             completeSandboxStopAtomicInTransaction(sqlite, {
               sandboxBindingRef: input.sandboxBindingRef,
               ...(input.createOriginPhysicalEpoch
                 ? { originPhysicalEpoch: input.createOriginPhysicalEpoch }
                 : {}),
-              workspaceCleanupReadbackVerified: input.workspaceCleanupReadbackVerified ?? true,
-              proofKind: input.proofKind ?? 'stopped_ack',
+              workspaceCleanupReadbackVerified: input.workspaceCleanupReadbackVerified,
+              proofKind: input.proofKind,
               storageSettlement: {
                 storageRef: input.storageRef,
                 expectedRevision: input.expectedRevision,

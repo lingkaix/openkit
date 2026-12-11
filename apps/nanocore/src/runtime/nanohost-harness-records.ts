@@ -29,8 +29,10 @@ import { commandInputHash } from '../storage/control-store-input.js';
 import { readProduct } from '../storage/control-store-product-records.js';
 import { type CoreDb, readWorkspaceLifecycle, type WorkspaceDb } from '../storage/db.js';
 import { requireNanoHostObservation } from '../storage/nanohost-observation.js';
-import type {
-  JoinSandboxParticipantInput,
+import {
+  closeSandboxParticipantInTransaction,
+  type JoinSandboxParticipantInput,
+  withdrawOrContradictP3InspectionInTransaction,
 } from '../storage/sandbox-participant-native.js';
 import {
   beginSandboxStopInTransaction,
@@ -77,6 +79,7 @@ export interface NanoHostParticipantOwner {
     }
   ) => 'settled' | 'replayed';
 }
+
 import {
   applyNanoHostWorkerSubmission,
   type NanoHostRecoveryLease,
@@ -1633,13 +1636,6 @@ function claimRc2SandboxParticipant(
     !storage.currentWorkSlotRef
   )
     throw new Error('Participant claim has no original attached placement.');
-  if (
-    owner.sqlite
-      .prepare(`SELECT 1 FROM sandbox_participants WHERE workspace_id = ?
-    AND db_generation = ? AND sandbox_incarnation = ? AND state IN ('claimed', 'closing') LIMIT 1`)
-      .get(attempt.workspaceId, workspace.generation, incarnationId)
-  )
-    throw new Error('NanoHost rc2 already has a charged participant.');
 
   const admission = requireSchedulerExecutionAttemptAdmissionContext(coreDb, attempt.attemptId);
   const principalId = responsibleUserIdForActor(admission.triggerActor);
@@ -1805,17 +1801,20 @@ export function transitionNanoHostParticipantClaims(
   owner: NanoHostHarnessDb,
   incarnationId: string,
   ids: readonly string[],
-  transition: 'seal' | 'dispose'
+  transition: 'seal' | 'dispose',
+  timestamp: string
 ): void {
   if (!owner.sqlite.inTransaction)
     throw new Error('NanoHost participant transition requires its Native write transaction.');
-  const [from, to] = transition === 'seal' ? ['claimed', 'closing'] : ['closing', 'disposed'];
-  const changed = owner.sqlite
-    .prepare(`UPDATE sandbox_participants SET state=?
-    WHERE sandbox_incarnation=? AND state=? AND participant_id IN (SELECT value FROM json_each(?))`)
-    .run(to, incarnationId, from, JSON.stringify(ids));
-  if (changed.changes !== ids.length)
-    throw new Error('NanoHost participant set changed before transition.');
+  const phase = transition === 'seal' ? 'begin' : 'dispose';
+  for (const participantId of ids) {
+    closeSandboxParticipantInTransaction(owner.sqlite, {
+      sandboxRuntimeId: incarnationId,
+      participantId,
+      phase,
+      timestamp,
+    });
+  }
 }
 
 /** Seals the exact sole claim. The queued slot stays correlated until its Workspace acknowledgement. */
@@ -1836,12 +1835,13 @@ export function sealRc2SandboxHarnessIngress(
     expectedClaim?: { participantId: string; originalLaunchRef: string };
     /** Exact charged claims selected by the writer from the verified frozen roster. */
     frozenClaimedIds?: readonly string[];
+    timestamp: string;
   }
 ): void {
   if (!owner.sqlite.inTransaction)
     throw new Error('NanoHost ingress requires its Native write transaction.');
   const seal = (ids: readonly string[]) =>
-    transitionNanoHostParticipantClaims(owner, input.incarnationId, ids, 'seal');
+    transitionNanoHostParticipantClaims(owner, input.incarnationId, ids, 'seal', input.timestamp);
   if (input.frozenClaimedIds) {
     seal(input.frozenClaimedIds);
     return;
@@ -1956,13 +1956,14 @@ export function expireNanoHostSealedInspectionSlot(
     !isDeepStrictEqual(readNanoHostSealedInspectionSlot(owner, claim), expected)
   )
     throw new Error('NanoHost sealed inspection no longer matches its original no-send proof.');
-  withdrawUndispatchedInspection(
-    owner,
-    requireHarness(owner, expected.harnessInstanceId),
-    expected.operationId,
-    expected.sequence,
-    timestamp
-  );
+  withdrawOrContradictP3InspectionInTransaction(owner.sqlite, {
+    harnessInstanceId: expected.harnessInstanceId,
+    operationId: expected.operationId,
+    sequence: expected.sequence,
+    firstCarriage: true,
+    reason: 'sealed_inspection_no_send',
+    timestamp,
+  });
 }
 
 /** Observes pending dispatch for one current Integration on the admitted Native reader. */
@@ -2093,7 +2094,7 @@ export function dispatchNanoHostHarnessOperation(
           now,
           admitted?.participantOwner
         );
-      else setHarnessUnknown(owner, harness.harness_instance_id, now, 'queued');
+      else setHarnessUnknown(owner, harness.harness_instance_id, now);
       return null;
     }
     if (
@@ -2267,7 +2268,7 @@ export function expireNanoHostHarnessQueuedOperation(
       );
       return;
     }
-    setHarnessUnknown(owner, harness.harness_instance_id, input.timestamp, 'queued');
+    setHarnessUnknown(owner, harness.harness_instance_id, input.timestamp);
   } catch (error) {
     throw error;
   }
@@ -2282,26 +2283,16 @@ function withdrawUndispatchedInspection(
   timestamp: string,
   participantOwner?: NanoHostParticipantOwner
 ): void {
-  if (participantOwner) {
-    participantOwner.withdrawP3Inspection(owner.sqlite, {
-      harnessInstanceId: harness.harness_instance_id,
-      operationId,
-      sequence,
-      firstCarriage: true,
-      reason: 'undispatched_inspection_expiry',
-      timestamp,
-    });
-    return;
-  }
-  const removed = owner.sqlite
-    .prepare(`UPDATE harness_instance_records
-      SET operation_state='idle', operation=NULL, operation_id=NULL, operation_sequence=NULL,
-          command_body_json=NULL, command_fingerprint=NULL, updated_at=?
-      WHERE harness_instance_id=? AND operation_state='queued' AND operation='session.inspect'
-        AND operation_id=? AND operation_sequence=? AND next_sequence=?`)
-    .run(timestamp, harness.harness_instance_id, operationId, sequence, sequence);
-  if (removed.changes !== 1) throw new Error('NanoHost queued inspection changed before expiry.');
-  // The predecessor's settled result and sequence stay available for exact readback.
+  const withdraw =
+    participantOwner?.withdrawP3Inspection ?? withdrawOrContradictP3InspectionInTransaction;
+  withdraw(owner.sqlite, {
+    harnessInstanceId: harness.harness_instance_id,
+    operationId,
+    sequence,
+    firstCarriage: true,
+    reason: 'undispatched_inspection_expiry',
+    timestamp,
+  });
 }
 
 /**
@@ -2392,7 +2383,7 @@ export function settleNanoHostHarnessOperation(
       throw new Error('NanoHost Harness result replay conflicts with the settled result.');
     }
     if (
-      harness.operation_state !== 'dispatched' ||
+      !['dispatched', 'unknown'].includes(harness.operation_state) ||
       harness.operation_id !== input.result.operationId ||
       harness.operation_sequence !== input.result.sequence ||
       !harness.operation
@@ -2429,7 +2420,7 @@ export function settleNanoHostHarnessOperation(
         timestamp: input.timestamp,
       });
     }
-    if (input.result.disposition === 'unknown') {
+    if (input.result.disposition === 'unknown' && harness.operation_state !== 'unknown') {
       setHarnessUnknown(owner, harness.harness_instance_id, input.timestamp);
       const retainedUnknown = owner.sqlite
         .prepare(`UPDATE harness_instance_records SET result_json = ?, result_fingerprint = ?
@@ -2445,7 +2436,7 @@ export function settleNanoHostHarnessOperation(
       if (retainedUnknown.changes !== 1)
         throw new Error('NanoHost Harness unknown receipt changed concurrently.');
     } else {
-      if (input.result.disposition === 'succeeded') {
+      if (input.result.disposition === 'succeeded' && harness.operation_state === 'dispatched') {
         projectSuccessfulResult(
           owner,
           harness,
@@ -2532,16 +2523,14 @@ function projectSuccessfulResult(
     if (warm) {
       if (body.childState !== 'absent')
         throw new Error('Warm member close must prove the original child stopped.');
-      if (participantOwner) {
-        participantOwner.closeParticipant(owner.sqlite, {
-          sandboxRuntimeId: warm.incarnationId,
-          participantId: warm.id,
-          phase: 'dispose',
-          timestamp,
-        });
-      } else {
-        transitionNanoHostParticipantClaims(owner, warm.incarnationId, [warm.id], 'dispose');
-      }
+      const closeParticipant =
+        participantOwner?.closeParticipant ?? closeSandboxParticipantInTransaction;
+      closeParticipant(owner.sqlite, {
+        sandboxRuntimeId: warm.incarnationId,
+        participantId: warm.id,
+        phase: 'dispose',
+        timestamp,
+      });
     }
     const removed = owner.sqlite
       .prepare(
@@ -4044,25 +4033,24 @@ function requireHarnessResult(
 function setHarnessUnknown(
   owner: NanoHostHarnessDb,
   harnessInstanceId: string,
-  timestamp: string,
-  fromState: 'queued' | 'dispatched' = 'dispatched'
+  timestamp: string
 ): void {
   const harness = requireHarness(owner, harnessInstanceId);
   const warm =
     harness.operation === 'session.close'
       ? readWarmClosingParticipant(owner, harnessInstanceId, requireHarnessCloseCommand(harness))
       : undefined;
-  const update = owner.sqlite
-    .prepare(
-      `UPDATE harness_instance_records
-       SET operation_state = 'unknown', lifecycle_state = 'failed',
-           drain_state = 'draining', updated_at = ?
-       WHERE harness_instance_id = ? AND operation_state = ?`
-    )
-    .run(timestamp, harnessInstanceId, fromState);
-  if (update.changes !== 1) {
+  if (!harness.operation_id || harness.operation_sequence == null) {
     throw new Error('NanoHost Harness unknown cleanup transition changed concurrently.');
   }
+  withdrawOrContradictP3InspectionInTransaction(owner.sqlite, {
+    harnessInstanceId,
+    operationId: harness.operation_id,
+    sequence: harness.operation_sequence,
+    firstCarriage: false,
+    reason: 'harness_unknown',
+    timestamp,
+  });
   // An unknown member close stops admission, but no physical cleanup was sent by the close.
   if (warm) drainNanoHostSandboxAdmission(owner, warm);
   else

@@ -90,7 +90,6 @@ import {
   readConsumedIdleDelete,
   readIdleDeleteAuthority,
 } from '../runtime/execution-reconciler.js';
-import { completeSandboxStopAtomicInTransaction } from './sandbox-stop-atomic.js';
 import type {
   EndedExecutionStep,
   ExecutionInvocationCarriage,
@@ -250,6 +249,7 @@ import {
 import { StoredEventV1Schema } from './retained-work-events-v1.js';
 import { StoredItemPayloadV1Schema } from './retained-work-items-v1.js';
 import type { NativeRuntimePolicyPublication } from './runtime-policy-publication.js';
+import { completeSandboxStopAtomicInTransaction } from './sandbox-stop-atomic.js';
 import { recordContainmentGapInDb } from './security-canary-audit-native.js';
 import type {
   ControlStandaloneAuditInput,
@@ -7199,6 +7199,7 @@ function sealStoppedSandboxIngress(
             .map((member) => member.participant_id),
         }
       : {}),
+    timestamp: input.timestamp,
   });
   if (input.noSendInspection && recorded) {
     const member = readOriginalWorkerRetirementMemberClaim(owner, anchor);
@@ -7303,13 +7304,15 @@ function disposeIdleRetirementMembers(
     )
       throw new ControlProductPreconditionError();
     if (!qualified) {
+      const timestamp = new Date().toISOString();
       transitionNanoHostParticipantClaims(
         owner,
         incarnationId,
         roster.rows
           .filter((member) => member.state === 'claimed')
           .map((member) => member.participant_id),
-        'seal'
+        'seal',
+        timestamp
       );
       transitionNanoHostParticipantClaims(
         owner,
@@ -7317,7 +7320,8 @@ function disposeIdleRetirementMembers(
         roster.rows
           .filter((member) => member.state !== 'disposed')
           .map((member) => member.participant_id),
-        'dispose'
+        'dispose',
+        timestamp
       );
       return;
     }

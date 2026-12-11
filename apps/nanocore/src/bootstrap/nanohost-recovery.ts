@@ -2,7 +2,6 @@ import { isDeepStrictEqual } from 'node:util';
 import type {
   NanoHostClaimedCleanupResult,
   NanoHostCleanupCarriage,
-  NanoHostCleanupCommand,
   NanoHostCleanupTarget,
 } from '@openkit/protocol';
 import { findNamedAgentEnvironmentPackageSnapshot } from '../runtime/aep-snapshot-ledger.js';
@@ -422,7 +421,6 @@ export async function cleanupNanoHostPreparation(
   } else if (!occurrence) {
     throw new ControlProductPreconditionError();
   }
-  let lastCommand: NanoHostCleanupCommand | undefined;
   const assertCurrent = () => {
     if (!authorize() || !isDeepStrictEqual(observe(), before))
       throw new ControlProductPreconditionError();
@@ -439,30 +437,14 @@ export async function cleanupNanoHostPreparation(
       admit: (command) => {
         assertCurrent();
         if (!occurrence) throw new ControlProductPreconditionError();
-        const isFirst =
-          canClaim &&
-          lastCommand === undefined &&
-          command.kind === occurrence.firstOperation &&
-          command.requestId === occurrence.firstRequestId;
-        const isFollowupDelete =
-          lastCommand?.kind === 'bridge.close' &&
-          command.kind !== 'bridge.close' &&
-          command.requestId === occurrence.deleteRequestId;
-        const isReopenedRepeatDelete =
-          !canClaim &&
-          command.kind !== 'bridge.close' &&
-          command.requestId === occurrence.deleteRequestId;
-        if (!isFirst && !isFollowupDelete && !isReopenedRepeatDelete)
-          throw new ControlProductPreconditionError();
-        lastCommand = command;
+        const matchesOriginal =
+          (command.kind === occurrence.firstOperation &&
+            command.requestId === occurrence.firstRequestId) ||
+          (command.kind !== 'bridge.close' && command.requestId === occurrence.deleteRequestId);
+        if (!matchesOriginal) throw new ControlProductPreconditionError();
       },
     });
-    if (
-      result.kind !== 'deleted' ||
-      !lastCommand ||
-      lastCommand.kind === 'bridge.close' ||
-      lastCommand.requestId !== result.requestId
-    )
+    if (result.kind !== 'deleted' || result.requestId !== occurrence.deleteRequestId)
       throw new ControlProductPreconditionError();
   } catch (error) {
     if (canClaim && !(error instanceof ControlProductPreconditionError))
