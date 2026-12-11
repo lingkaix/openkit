@@ -29,12 +29,12 @@ import { commandInputHash } from '../storage/control-store-input.js';
 import { readProduct } from '../storage/control-store-product-records.js';
 import { type CoreDb, readWorkspaceLifecycle, type WorkspaceDb } from '../storage/db.js';
 import { requireNanoHostObservation } from '../storage/nanohost-observation.js';
+import type { NanoHostWorkspaceCleanupProof } from '../storage/nanohost-recovery-codecs.js';
 import {
   closeSandboxParticipantInTransaction,
   type JoinSandboxParticipantInput,
   withdrawOrContradictP3InspectionInTransaction,
 } from '../storage/sandbox-participant-native.js';
-import type { NanoHostWorkspaceCleanupProof } from '../storage/nanohost-recovery-codecs.js';
 import {
   beginSandboxStopInTransaction,
   completeSandboxStopAtomicInTransaction,
@@ -2093,9 +2093,11 @@ export function dispatchNanoHostHarnessOperation(
   input: DispatchNanoHostHarnessOperationInput,
   admitted?: {
     readonly owner: NanoHostHarnessDb;
-    readonly participantOwner?: NanoHostParticipantOwner;
+    readonly participantOwner: NanoHostParticipantOwner;
   }
 ): NanoHostHarnessCommand | null {
+  if (!admitted?.participantOwner)
+    throw new Error('Harness P3 settlement requires the admitted SandboxParticipant owner.');
   const owner = admitted?.owner ?? coreDb;
   try {
     const integration = selectNanoHostHarnessDispatch(
@@ -2290,8 +2292,10 @@ export function dispatchNanoHostHarnessOperation(
 export function expireNanoHostHarnessQueuedOperation(
   owner: NanoHostHarnessDb,
   input: ExpireNanoHostHarnessQueuedOperationInput,
-  participantOwner?: NanoHostParticipantOwner
+  participantOwner: NanoHostParticipantOwner
 ): void {
+  if (!participantOwner)
+    throw new Error('Harness P3 settlement requires the admitted SandboxParticipant owner.');
   try {
     const harness = requireHarnessByBinding(owner, input.harnessBindingRef);
     if (harness.operation_state !== 'queued') {
@@ -2361,9 +2365,11 @@ function withdrawUndispatchedInspection(
 export function settleNanoHostHarnessOperation(
   coreDb: CoreDb,
   input: SettleNanoHostHarnessOperationInput,
-  admittedOwner?: NanoHostHarnessDb,
-  participantOwner?: NanoHostParticipantOwner
+  admittedOwner: NanoHostHarnessDb | undefined,
+  participantOwner: NanoHostParticipantOwner
 ): 'settled' | 'replayed' {
+  if (!participantOwner)
+    throw new Error('Harness P3 settlement requires the admitted SandboxParticipant owner.');
   input = { ...input, result: HarnessResultEnvelopeReaderSchema.parse(input.result) };
   const owner = admittedOwner ?? coreDb;
   if (admittedOwner && !owner.sqlite.inTransaction)
@@ -2477,9 +2483,6 @@ export function settleNanoHostHarnessOperation(
         harnessBindingRef: harness.harness_binding_ref,
         timestamp: input.timestamp,
       });
-    }
-    if (!participantOwner) {
-      throw new Error('Harness P3 settlement requires the admitted SandboxParticipant owner.');
     }
     const settlementOwner = participantOwner;
     if (input.result.disposition === 'unknown' && harness.operation_state !== 'unknown') {

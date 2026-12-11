@@ -94,6 +94,7 @@ import { createAppWithLocalIdentity as createApp } from './test-support/app.js';
 import { testEntityId } from './test-support/entity-ids.js';
 import { serializeKnowledgePageFixture } from './test-support/knowledge-page.js';
 import { ensureLocalUser } from './test-support/local-user.js';
+import { testNanoHostParticipantOwner } from './test-support/nanohost-harness.js';
 import { submitTestNanoHostWorkerLease } from './test-support/nanohost-worker-lease.js';
 import { recordTestNativeRuntimeTarget } from './test-support/native-environment.js';
 import { operationRequest } from './test-support/operation-request.js';
@@ -828,7 +829,7 @@ it.each([
         const command = dispatchNanoHostHarnessOperation(
           coreDb,
           { sandboxIntegrationBindingRef: 'integration-binding-deletion-idle' },
-          { owner }
+          { owner, participantOwner: testNanoHostParticipantOwner }
         )!;
         expect(command).not.toBeNull();
         settleNanoHostHarnessOperation(
@@ -850,7 +851,8 @@ it.each([
               },
             },
           },
-          owner
+          owner,
+          testNanoHostParticipantOwner
         );
       });
       const path = join(

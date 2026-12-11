@@ -306,6 +306,7 @@ import {
   queueTestPreparedHarnessOperation,
   recordTestExecutionAttempt,
 } from '../test-support/execution-attempt.js';
+import { testNanoHostParticipantOwner } from '../test-support/nanohost-harness.js';
 import {
   ensureLocalUser,
 } from '../test-support/local-user.js';
@@ -2038,7 +2039,10 @@ const dispatchNanoHostHarnessOperation = (
   const owner = currentAdmittedTestNanoHostOwner(coreDb);
   return owner
     ? owner.harnessTurnLifecycle.dispatch(input)
-    : harnessRecords.dispatchNanoHostHarnessOperation(coreDb, input);
+    : harnessRecords.dispatchNanoHostHarnessOperation(coreDb, input, {
+        owner: coreDb,
+        participantOwner: testNanoHostParticipantOwner,
+      });
 };
 const queueNanoHostHarnessOperation = (
   coreDb: ReturnType<typeof openCoreDb>,
@@ -2056,7 +2060,8 @@ const settleNanoHostHarnessOperation = (
   harnessRecords.settleNanoHostHarnessOperation(
     coreDb,
     input,
-    currentAdmittedTestNanoHostOwner(coreDb)?.harnessTurnLifecycle
+    currentAdmittedTestNanoHostOwner(coreDb)?.harnessTurnLifecycle,
+    testNanoHostParticipantOwner
   );
 const transitionWorkerBackendSessionState = async (
   coreDb: ReturnType<typeof openCoreDb>,

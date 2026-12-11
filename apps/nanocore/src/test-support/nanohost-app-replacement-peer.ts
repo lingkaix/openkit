@@ -28,6 +28,7 @@ import { createNanoHostCoreReads } from '../storage/nanohost-core-reads.js';
 import { transitionAdmittedNanoHostRuntimeTarget } from '../storage/nanohost-transport-owner.js';
 import { nativeProductScope } from '../storage/workspace-file-records.js';
 import { openAdmittedTestNanoHost, reopenAdmittedTestNanoHost } from './admitted-nanohost.js';
+import { testNanoHostParticipantOwner } from './nanohost-harness.js';
 import { createTestHarnessOnReadySandbox } from './sandbox-volume-fixture.js';
 
 const [root, successorPort] = process.argv.slice(2);
@@ -168,7 +169,10 @@ registerNanoHostSessionSemanticRoutes({
       // This fixture carries only idle polls. Use the original binding and queue
       // lookup on the admitted reader, which refuses any actual dispatch write.
       const observed = nativeStorage.value.owner.read((sqlite) =>
-        dispatchNanoHostHarnessOperation(coreDb, query, { owner: { sqlite } })
+        dispatchNanoHostHarnessOperation(coreDb, query, {
+          owner: { sqlite },
+          participantOwner: testNanoHostParticipantOwner,
+        })
       );
       assert.equal(observed.state, 'ready');
       assert.equal(observed.value, null, 'the resident Harness has no queued work');

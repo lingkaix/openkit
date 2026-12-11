@@ -14,6 +14,7 @@ import {
   readCoreHarnessConsumption,
   recordCoreHarnessConsumption,
 } from '../runtime/core-journal-records.js';
+import { nanoHostSandboxId } from '../runtime/nanohost-effect-identity.js';
 import {
   acknowledgeNanoHostHarnessResult,
   copyNanoHostMeasuredHarnessIdentity,
@@ -31,12 +32,12 @@ import {
   removeNanoHostSandboxRuntimeForHarness,
   settleNanoHostHarnessOperation,
 } from '../runtime/nanohost-harness-records.js';
-import { nanoHostSandboxId } from '../runtime/nanohost-effect-identity.js';
 import {
   allocateNanoHostRuntimeTargetConnectionGeneration,
   upsertNanoHostRuntimeTarget,
 } from '../runtime/nanohost-runtime-target-records.js';
 import { testEntityId } from '../test-support/entity-ids.js';
+import { testNanoHostParticipantOwner } from '../test-support/nanohost-harness.js';
 import { TEST_CREATE_RECEIPT_STORE_ID } from '../test-support/stock-nanohost-peer.js';
 import { openCoreDb } from './db.js';
 import { applyMigrations } from './migrate.js';
@@ -332,7 +333,9 @@ it('settles the original session-open result on Native and consumes it only on C
       };
       const settle = () =>
         owner.sqlite
-          .transaction(() => settleNanoHostHarnessOperation(core, input, owner))
+          .transaction(() =>
+            settleNanoHostHarnessOperation(core, input, owner, testNanoHostParticipantOwner)
+          )
           .immediate();
       expect(settle()).toBe('settled');
       expect(settle()).toBe('replayed');
@@ -449,7 +452,7 @@ it('observes a queued Harness command read-only and leaves it for deciding dispa
           dispatchNanoHostHarnessOperation(
             core,
             { sandboxIntegrationBindingRef, now: () => timestamp },
-            { owner }
+            { owner, participantOwner: testNanoHostParticipantOwner }
           )
         )
         .immediate()
@@ -515,7 +518,7 @@ it.each(['succeeded', 'unknown'] as const)(
             return dispatchNanoHostHarnessOperation(
               core,
               { sandboxIntegrationBindingRef, now: () => timestamp },
-              { owner }
+              { owner, participantOwner: testNanoHostParticipantOwner }
             )!;
           })
           .immediate();
@@ -533,7 +536,9 @@ it.each(['succeeded', 'unknown'] as const)(
         const input = { sandboxIntegrationBindingRef, timestamp, result };
         const settle = () =>
           owner.sqlite
-            .transaction(() => settleNanoHostHarnessOperation(core, input, owner))
+            .transaction(() =>
+              settleNanoHostHarnessOperation(core, input, owner, testNanoHostParticipantOwner)
+            )
             .immediate();
         const before = owner.sqlite.serialize();
         expect(() => settle()).toThrow('idle close requires its original Core');
@@ -565,7 +570,9 @@ it.each(['succeeded', 'unknown'] as const)(
         expect(settle()).toBe('settled');
         reopenReadOnly();
         expect(
-          owner.sqlite.transaction(() => settleNanoHostHarnessOperation(core, input, owner))()
+          owner.sqlite.transaction(() =>
+            settleNanoHostHarnessOperation(core, input, owner, testNanoHostParticipantOwner)
+          )()
         ).toBe('replayed');
         expect(readCoreHarnessConsumption(core, key)).toBe(consumer);
         expect(readNanoHostThreadAgentSessionBinding(owner, sibling)).toEqual({
