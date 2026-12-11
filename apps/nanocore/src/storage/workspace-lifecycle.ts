@@ -792,6 +792,16 @@ async function inspectRetiredWorkspace(
   };
 }
 
+function unprovedWorkspaceDeletionStorage(): never {
+  throw new OperationError(
+    'recovery_required',
+    'Worker storage absence cannot be proved and the retained cleanup scope is unverified. Inspect with administration.cleanup-read. ' +
+      'Repair ledger-read faults before retrying. worker-environment.purge is available only while the Workspace is Active and existing contributor and idle-storage checks pass. ' +
+      'Use workspace.unarchive when eligible to reopen the Workspace. Other retained-target cleanup is unavailable until the after-v0.1.0 #817 lifecycle.',
+    409
+  );
+}
+
 /** Verifies the final backup and retained closure before committing W8 and its audit receipt. */
 export async function deleteArchived(
   owner: LifecycleOwner,
@@ -825,6 +835,15 @@ export async function deleteArchived(
         'MOVE retirement requires the exact signed target W1 receipt.'
       );
   }
+  const readLiveVolumes = () =>
+    getControlStoreWorkerClient().readWorkspaceStorageCleanupCensus(dataRoot, workspaceId) ??
+    unprovedWorkspaceDeletionStorage();
+  const readVolumes = deletion.offlineMove?.readVolumeRefs ?? readLiveVolumes;
+  const volumeRefs = await readVolumes();
+  const assertSameVolumes = (current: string[]) => {
+    if (current.length !== volumeRefs.length || current.some((ref, i) => ref !== volumeRefs[i]))
+      unprovedWorkspaceDeletionStorage();
+  };
   const location = await inspectRetiredWorkspace(dataRoot, workspaceId);
   if (!location) throw workspaceLifecycleConflict('Workspace removal location is unavailable.');
   const backupId = allocateEntityId('wsbak');
@@ -874,9 +893,6 @@ export async function deleteArchived(
     },
   });
   if (!closure) throw workspaceLifecycleConflict('Workspace retention closure is unavailable.');
-  const volumeRefs = deletion.offlineMove
-    ? await deletion.offlineMove.readVolumeRefs()
-    : readWorkspaceRuntimeCensus(owner, true).volumes;
   const result = deletionResult.parse({
     volumeRefs,
     ...(move ? { move } : {}),
@@ -899,8 +915,12 @@ export async function deleteArchived(
     expectedBytes: selected.bytes,
     expectedSha256: selected.sha256,
   });
+  assertSameVolumes(await readVolumes());
   const deleted = await commitWorkspaceLifecycle(owner, freeze, 'W8', fact, {
     ...(actor ? { actor } : {}),
+    ...(!deletion.offlineMove
+      ? { currentAuthority: () => assertSameVolumes(readLiveVolumes()) }
+      : {}),
     receipt: {
       command: 'workspace.lifecycle-delete',
       requestId,

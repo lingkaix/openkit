@@ -12,7 +12,7 @@ import {
   type WorkerCheckpointRecord,
 } from './worker-checkpoints.js';
 import { isTerminalWorkerTurnStage } from './worker-stage.js';
-import { listWorkerStorageBindings } from './worker-storage-binding-records.js';
+import { readWorkspaceStorageCleanupCensus } from './worker-storage-binding-records.js';
 
 type ReadCheckpointReceipts = () => readonly {
   readonly requestId: string;
@@ -197,9 +197,7 @@ export function prepareNativeExecutionEvidence(sqlite: WorkspaceDb['sqlite']) {
     );
   return Object.assign(read, {
     readVolumeRefs: (workspaceId: string) =>
-      listWorkerStorageBindings({ sqlite }, { workspaceId, authorizeContributor: () => true })
-        .map((volume) => volume.storageRef)
-        .sort(),
+      readWorkspaceStorageCleanupCensus({ sqlite }, workspaceId),
   });
 }
 

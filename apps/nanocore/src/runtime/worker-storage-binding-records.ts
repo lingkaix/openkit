@@ -303,6 +303,14 @@ export function isWorkspaceWorkerStorageProvedAbsent(
   owner: WorkerStorageBindingDb,
   workspaceId: string
 ): boolean {
+  return readWorkspaceStorageCleanupCensus(owner, workspaceId)?.length === 0;
+}
+
+/** Reads the exact detached Volume scope W8 may retain for post-commit cleanup. */
+export function readWorkspaceStorageCleanupCensus(
+  owner: WorkerStorageBindingDb,
+  workspaceId: string
+): string[] | undefined {
   requireIdentity(workspaceId, 'Workspace');
   return owner.sqlite.transaction(() => {
     const rows = owner.sqlite
@@ -311,21 +319,34 @@ export function isWorkspaceWorkerStorageProvedAbsent(
          WHERE workspace_id = ?`
       )
       .all(workspaceId) as WorkerStorageBindingRow[];
+    const retained: string[] = [];
     for (const row of rows) {
       const binding = bindingFromRow(owner, row);
       if (
-        binding.state !== 'purged' ||
-        binding.purgedAt === null ||
-        !Number.isFinite(Date.parse(binding.purgedAt)) ||
+        binding.state === 'attached' ||
+        row.writer_hold !== 0 ||
         binding.currentAgentSessionId !== null ||
         binding.currentThreadId !== null ||
         binding.currentWorkSlotRef !== null ||
         binding.currentSandboxBindingRef !== null
       )
-        return false;
+        return undefined;
+      if (binding.state === 'purged') {
+        if (!binding.purgedAt || !Number.isFinite(Date.parse(binding.purgedAt))) return undefined;
+        continue;
+      }
+      if (
+        binding.state === 'purge-pending' &&
+        (!binding.deleteRequestId ||
+          !binding.deleteDeadlineAt ||
+          !Number.isFinite(Date.parse(binding.deleteDeadlineAt)))
+      )
+        return undefined;
+      if (binding.state === 'unknown' && !binding.deleteLossReason) return undefined;
+      retained.push(binding.storageRef);
     }
     // Orphaned or cross-Workspace lineage cannot make an incomplete census look empty.
-    return !owner.sqlite
+    const orphan = owner.sqlite
       .prepare(
         `SELECT 1 FROM worker_storage_contributors AS contributor
          LEFT JOIN worker_storage_bindings AS binding ON binding.storage_ref = contributor.storage_ref
@@ -334,6 +355,7 @@ export function isWorkspaceWorkerStorageProvedAbsent(
          LIMIT 1`
       )
       .get(workspaceId, workspaceId);
+    return orphan ? undefined : retained.sort();
   })();
 }
 

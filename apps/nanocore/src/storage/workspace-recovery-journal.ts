@@ -416,8 +416,10 @@ export async function withRecoveryRoot<T>(
         assertCurrent,
         readVolumeRefs(workspaceId) {
           assertCurrent();
-          return withStoppedWorkspaceTaskEvidence(dataRoot, ownedLock, (evidence) =>
-            evidence.readVolumeRefs(workspaceId)
+          return withStoppedWorkspaceTaskEvidence(
+            dataRoot,
+            ownedLock,
+            (evidence) => evidence.readVolumeRefs(workspaceId) ?? refuseRecovery('safety-unproved')
           );
         },
       }

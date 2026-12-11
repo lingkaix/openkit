@@ -627,6 +627,11 @@
           "id": "P25",
           "path": "apps/nanocore/src/storage/task-execution-census.ts",
           "exports": ["readTaskWorkspaceExecutions"]
+        },
+        {
+          "id": "P27",
+          "path": "apps/nanocore/src/runtime/worker-storage-binding-records.ts",
+          "exports": ["readWorkspaceStorageCleanupCensus"]
         }
       ]
     },

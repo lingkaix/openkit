@@ -5383,7 +5383,6 @@
       "apps/nanocore/src/runtime/worker-image-settlements-records.ts|WorkerImageSettlementConflict": 1,
       "apps/nanocore/src/runtime/worker-storage-binding-records.ts|WorkerStorageBinding": 1,
       "apps/nanocore/src/runtime/worker-storage-binding-records.ts|WorkerStorageBindingError": 1,
-      "apps/nanocore/src/runtime/worker-storage-binding-records.ts|isWorkspaceWorkerStorageProvedAbsent": 1,
       "apps/nanocore/src/runtime/worker-storage-bindings.ts|WriteNanoHostStorageAttachment": 1,
       "apps/nanocore/src/runtime/worker-storage-bindings.ts|WriteNanoHostStoragePurge": 1,
       "apps/nanocore/src/runtime/worker-storage-bindings.ts|WriteNanoHostStorageRelease": 1,

@@ -147,7 +147,7 @@ import type { getWorkerBackendSession } from '../runtime/worker-backend-session-
 import type { ControlWorkerRejectedEvidence } from '../runtime/worker-control-rejected-evidence-codecs.js';
 import { WorkerImageSettlementConflict } from '../runtime/worker-image-settlements-records.js';
 import {
-  isWorkspaceWorkerStorageProvedAbsent,
+  readWorkspaceStorageCleanupCensus,
   type WorkerStorageBinding,
   WorkerStorageBindingError,
 } from '../runtime/worker-storage-binding-records.js';
@@ -3386,15 +3386,15 @@ class ControlStoreWorkerClient {
     );
   }
 
-  /** Checks complete Worker storage absence on the admitted NanoHost reader. */
-  provesWorkspaceWorkerStorageAbsent(dataRoot: string, workspaceId: string): boolean {
+  /** Reads an owner-proved W8 cleanup scope; unavailable evidence never means an empty scope. */
+  readWorkspaceStorageCleanupCensus(dataRoot: string, workspaceId: string): string[] | undefined {
     try {
       const evidence = this.readAdmittedNanoHost(dataRoot, (sqlite) =>
-        isWorkspaceWorkerStorageProvedAbsent({ sqlite }, workspaceId)
+        readWorkspaceStorageCleanupCensus({ sqlite }, workspaceId)
       );
-      return evidence.state === 'ready' && evidence.value;
+      return evidence.state === 'ready' ? evidence.value : undefined;
     } catch {
-      return false;
+      return undefined;
     }
   }
 

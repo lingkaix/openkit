@@ -3059,6 +3059,7 @@ function entrypointSnapshotMaintenance(
     ensureCanonicalDirectory,
     readDataRootLayoutMarker,
     reconcileWorkspaceLifecycles,
+    settleWorkspaceDeletionVolume: undefined,
     runWorkspaceSnapshotMaintenance,
   };
   const javascript = transpileModule(`const input = ${argument.getText(source)};`, {
