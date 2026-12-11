@@ -22,6 +22,7 @@ import type { StorageContent } from '@openkit/storage';
 import type Database from 'better-sqlite3';
 import { z } from 'zod';
 import { assertItemDeltaSequence, ItemDeltaProtocolError } from '../lib/item-delta-validation.js';
+import { advanceGoalForThread } from '../runtime/goal-native.js';
 import type { CommandRequestResponse } from '../lib/store.js';
 import {
   createExecutionStepJournalReader,
@@ -718,7 +719,9 @@ function applyProducts(
         columns.status = record.status as string;
         if (previous) {
           // r16: resolve frozen Agent transitions (A1-A4) directly from LIFECYCLE_EDGE_CONTRACTS (no local remap or health derivation).
-          const toAgentState = (rec: Record<string, unknown>): 'Active' | 'Stopping' | 'Stopped' => {
+          const toAgentState = (
+            rec: Record<string, unknown>
+          ): 'Active' | 'Stopping' | 'Stopped' => {
             if (rec.lifecycleState === 'Stopping') return 'Stopping';
             const status = rec.status;
             return status === 'closed' || status === 'failed' || status === 'interrupted'
@@ -3455,6 +3458,11 @@ export function applyControlTerminal(
   // Both original receipts and Audits share the outer terminal transaction, including refusal.
   const interruptResponse = applyTerminalReceipt(db, input, input.interruptCommand ?? null);
   const execution = applyTerminalExecution(db, input);
+  if (
+    db.scope === 'workspace' &&
+    ['completed', 'failed', 'interrupted', 'cancelled'].includes(String(turn.status))
+  )
+    advanceGoalForThread(db.sqlite, String(turn.threadId), 'stop-barrier');
   const current = readProduct(db.sqlite, input.owner, 'turn', String(turn.id));
   if (!current) throw new ControlProductPreconditionError();
   return {

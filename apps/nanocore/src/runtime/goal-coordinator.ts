@@ -75,6 +75,7 @@ export async function considerGoal(
   if (
     !goal ||
     goal.disposition ||
+    goal.stopping ||
     goal.changeRevision <= goal.consideredRevision ||
     store
       .listThreadTurns(goal.workspaceId, goal.threadId)

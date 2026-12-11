@@ -3,10 +3,14 @@ import { StoredGoalV1Schema } from './goal-retained-v1.js';
 
 /** Shared Goal clock. Each call reads the live process Date as an ISO timestamp. */
 export const now = () => new Date().toISOString();
-/** Advances Goals addressed by this Thread or linked to its ordinary Task, inside the source commit. */
+/**
+ * Advances Goals addressed by this Thread or linked to its ordinary Task, inside the source commit.
+ * `stop-barrier` commits G7_ only when Stopping has no active Turn, and does not bump other Goals.
+ */
 export function advanceGoalForThread(
   sqlite: import('better-sqlite3').Database,
-  threadId: string
+  threadId: string,
+  purpose: 'advance' | 'stop-barrier' = 'advance'
 ): void {
   for (const row of sqlite
     .prepare('SELECT schema_version AS schemaVersion FROM goal_card_tasks WHERE thread_id=?')
@@ -32,9 +36,11 @@ export function advanceGoalForThread(
     has_active_turn: number;
   }[]) {
     const goal = readRetainedV1(row, () => StoredGoalV1Schema.parse(JSON.parse(row.payload_json)));
+    const settling = Boolean(goal.stopping && !goal.disposition && row.has_active_turn === 0);
+    if (purpose === 'stop-barrier' && !settling) continue;
     let nextGoal = { ...goal, changeRevision: goal.changeRevision + 1, updatedAt: now() };
     // G7_: settle durable Stopping -> Cancelled only after coordinator and all child Turns are terminal.
-    if (goal.stopping && !goal.disposition && row.has_active_turn === 0) {
+    if (settling && goal.stopping) {
       verifyLifecycleGate({
         ownerModule: 'History',
         object: 'Goal',
