@@ -85,21 +85,24 @@ export function applyAppMigrations(
   sqlite: SetupDb['sqlite'],
   beforePendingMigration?: () => void
 ): void {
+  const migrationsFolder = findMigrationsFolder('app');
+  assertSupportedNativeLedger(sqlite, 'app', migrationsFolder);
   if (hasPendingAppMigrations(sqlite)) beforePendingMigration?.();
-  applyNativeScopeMigrations(sqlite, 'app', findMigrationsFolder('app'));
+  applyNativeScopeMigrations(sqlite, 'app', migrationsFolder);
 }
 
 /**
  * Refuses unsupported retained journal identities before migration or ordinary scope use.
  *
- * Every actual row must name a timestamp in this binary's exact scope journal. Supported
- * sparse histories remain valid. A ledger that already has a row must match the shipped baseline hash.
+ * Every actual row must name a timestamp in the selected scope journal. Supported sparse
+ * histories remain valid. A ledger that already has a row must contain exactly one 0000 row
+ * whose created_at and hash equal that journal's baseline. An empty ledger stays the fresh path.
  * This read-only admission neither creates a ledger nor upgrades or repairs its contents.
  *
  * @param sqlite Existing or genuinely fresh scope connection.
  * @param scope Exact physical ownership scope supplied by its opening owner.
  * @param migrationsFolder Optional scope journal folder for explicit setup callers.
- * @throws BootConfigError when the journal is missing, a predecessor ledger exists, or a retained identity is unsupported.
+ * @throws BootConfigError when the journal is missing, a predecessor ledger exists, a retained identity is unsupported, or an existing baseline hash does not match.
  */
 export function assertSupportedNativeLedger(
   sqlite: SetupDb['sqlite'],
@@ -115,12 +118,14 @@ export function assertSupportedNativeLedger(
   }
   if (!hasSqliteTable(sqlite, NATIVE_LEDGER_TABLE)) return;
   const supported = new Set(journal.entries.map((entry) => entry.when));
+  let retainedRows = 0;
   const rows = sqlite
     .prepare(`SELECT created_at FROM ${NATIVE_LEDGER_TABLE}`)
     .iterate() as Iterable<{
     created_at: number | string | null;
   }>;
   for (const row of rows) {
+    retainedRows += 1;
     if (!supported.has(Number(row.created_at))) {
       throw new BootConfigError(
         `migration_unsupported_${scope}`,
@@ -128,16 +133,19 @@ export function assertSupportedNativeLedger(
       );
     }
   }
+  if (retainedRows === 0) return;
+  assertNativeBaseline(sqlite, scope, migrationsFolder);
 }
 
-/** Requires the exact shipped baseline row before portable storage replaces live authority. */
+/** Requires the selected journal's index-zero row before portable storage replaces live authority. */
 export function assertNativeBaseline(
   sqlite: Database.Database,
-  scope: StorageMigrationScope
+  scope: NativeMigrationScope,
+  migrationsFolder?: string
 ): void {
-  const folder = findMigrationsFolder(scope);
+  const folder = migrationsFolder ?? findMigrationsFolder(scope);
   const baseline = readJournal(folder).entries[0];
-  if (baseline?.tag !== '0000_baseline')
+  if (!baseline || (migrationsFolder === undefined && baseline.tag !== '0000_baseline'))
     throw new BootConfigError(
       'migration_failed',
       `Missing frozen ${scope} baseline at index zero.`
@@ -241,7 +249,7 @@ export function listAppliedMigrationIds(coreDb: CoreDb): string[] {
 
 /**
  * Applies one scope's native Drizzle Kit journal through its synchronous SQLite dialect.
- * When the ledger already has a row, the baseline hash must match the shipped baseline.
+ * Admission refuses a stale selected-journal baseline before WAL or migration SQL.
  *
  * @param sqlite Open SQLite connection.
  * @param scope Journal scope.
@@ -274,12 +282,6 @@ export function applyNativeScopeMigrations(
           .prepare(`SELECT created_at FROM ${NATIVE_LEDGER_TABLE} ORDER BY created_at DESC LIMIT 1`)
           .get() as { created_at: number | string } | undefined)
       : undefined;
-    if (
-      latest &&
-      (scope === 'core' || scope === 'user' || scope === 'workspace' || scope === 'app') &&
-      migrationsFolder === findMigrationsFolder(scope)
-    )
-      assertNativeBaseline(sqlite, scope);
     const statements = migrations.flatMap((migration, migrationIndex) =>
       !latest || Number(latest.created_at) < migration.folderMillis
         ? migration.sql.map((text, index) => ({

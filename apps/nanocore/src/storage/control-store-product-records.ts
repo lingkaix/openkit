@@ -977,6 +977,7 @@ export function openControlStoreProductReadHandle(
   }
   const sqlite = borrowed ?? new Database(path, { readonly: true, fileMustExist: true });
   try {
+    if (!borrowed) sqlite.pragma('query_only = ON');
     assertSupportedNativeLedger(sqlite, owner.kind === 'server' ? 'core' : 'workspace');
     if (
       borrowed &&
@@ -991,7 +992,6 @@ export function openControlStoreProductReadHandle(
   if (!borrowed) {
     try {
       sqlite.pragma('busy_timeout = 5');
-      sqlite.pragma('query_only = ON');
       ownMainScopeReadHandle(sqlite);
     } catch (error) {
       sqlite.close();

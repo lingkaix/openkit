@@ -277,10 +277,10 @@ function openOwnedSqlite(
   const sqlite = openSqliteConnection(path, options);
   try {
     if (busyTimeoutMs !== 5) sqlite.pragma(`busy_timeout = ${busyTimeoutMs}`);
-    assertSupportedNativeLedger(sqlite, scope);
-    // Apply durability only after the exact retained journal is supported.
+    // A read-only open cannot rewrite the file. Admission still runs before any WAL switch.
     if (options.readonly) sqlite.pragma('query_only = ON');
-    else configureOwnedSqlite(sqlite);
+    assertSupportedNativeLedger(sqlite, scope);
+    if (!options.readonly) configureOwnedSqlite(sqlite);
     return sqlite;
   } catch (error) {
     sqlite.close();
