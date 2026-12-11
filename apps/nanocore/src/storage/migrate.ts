@@ -93,7 +93,7 @@ export function applyAppMigrations(
  * Refuses unsupported retained journal identities before migration or ordinary scope use.
  *
  * Every actual row must name a timestamp in this binary's exact scope journal. Supported
- * sparse histories remain valid; the recorded SQL hash is informational, as in Drizzle.
+ * sparse histories remain valid. A ledger that already has a row must match the shipped baseline hash.
  * This read-only admission neither creates a ledger nor upgrades or repairs its contents.
  *
  * @param sqlite Existing or genuinely fresh scope connection.
@@ -241,12 +241,13 @@ export function listAppliedMigrationIds(coreDb: CoreDb): string[] {
 
 /**
  * Applies one scope's native Drizzle Kit journal through its synchronous SQLite dialect.
+ * When the ledger already has a row, the baseline hash must match the shipped baseline.
  *
  * @param sqlite Open SQLite connection.
  * @param scope Journal scope.
  * @param migrationsFolder Optional explicit journal folder; product paths are discovered when omitted.
  * @param knowledgeTransfer Prepared immutable facts bound to this exact Workspace connection.
- * @throws BootConfigError when the journal or a referenced SQL file is missing, or apply fails.
+ * @throws BootConfigError when the journal or a referenced SQL file is missing, the baseline hash does not match, or apply fails.
  */
 export function applyNativeScopeMigrations(
   sqlite: Database.Database,
@@ -273,6 +274,12 @@ export function applyNativeScopeMigrations(
           .prepare(`SELECT created_at FROM ${NATIVE_LEDGER_TABLE} ORDER BY created_at DESC LIMIT 1`)
           .get() as { created_at: number | string } | undefined)
       : undefined;
+    if (
+      latest &&
+      (scope === 'core' || scope === 'user' || scope === 'workspace' || scope === 'app') &&
+      migrationsFolder === findMigrationsFolder(scope)
+    )
+      assertNativeBaseline(sqlite, scope);
     const statements = migrations.flatMap((migration, migrationIndex) =>
       !latest || Number(latest.created_at) < migration.folderMillis
         ? migration.sql.map((text, index) => ({
