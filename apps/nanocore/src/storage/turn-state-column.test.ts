@@ -4,12 +4,7 @@ import { drizzle } from 'drizzle-orm/better-sqlite3';
 import { migrate } from 'drizzle-orm/better-sqlite3/migrator';
 import { expect, it, onTestFinished } from 'vitest';
 import { projectTurnStatus, TurnStateSchema } from './retained-work-metadata-v1.js';
-import {
-  controlAgentSessions,
-  controlThreads,
-  controlTurns,
-  controlWorkspaces,
-} from './schema/work-product.js';
+import { controlThreads, controlTurns, controlWorkspaces } from './schema/work-product.js';
 import {
   admitTurnWithThreadBindingInTransaction,
   transitionTurnLifecycleInTransaction,
@@ -34,24 +29,13 @@ function baseline(kind: 'workspace' | 'services/server-work') {
     db.insert(controlThreads)
       .values({ ...metadata, id, workspaceId, status: 'active' })
       .run();
-  if (workspaceId)
-    db.insert(controlAgentSessions)
-      .values({ ...metadata, id: 'session', workspaceId, threadId: 'thread', status: 'ready' })
-      .run();
-  function insert(
-    status: string,
-    id: string,
-    record = {},
-    threadId = 'thread',
-    agentSessionId: string | null = null
-  ) {
+  function insert(status: string, id: string, record = {}, threadId = 'thread') {
     db.insert(controlTurns)
       .values({
         ...metadata,
         id,
         threadId,
         status,
-        agentSessionId,
         recordJson: JSON.stringify(record),
       })
       .run();
@@ -63,15 +47,18 @@ for (const kind of ['workspace', 'services/server-work'] as const) {
   it.each(['Queued', 'Running', 'Waiting', 'Cancelling'])(
     `${kind} reserves a Thread for %s and excludes a second live admission`,
     (state) => {
-      const { insert } = baseline(kind);
+      const { insert, sqlite } = baseline(kind);
       insert('Completed', 'past');
       insert('Failed', 'failed');
       insert('Cancelled', 'cancelled', { terminalReason: 'interrupted' });
-      insert(state, 'live', {}, 'thread', kind === 'workspace' ? 'session' : null);
+      insert(state, 'live');
       expect(() => insert('Queued', 'second')).toThrow(/UNIQUE.*thread_id/);
-      expect(() => insert('Running', 'third', {}, 'other', 'session')).toThrow(
-        kind === 'workspace' ? /UNIQUE.*agent_session_id/ : /CHECK/
-      );
+      // F3 leaves the live Turn exclusion with its Thread and launch evidence with T1.
+      expect(
+        (sqlite.pragma('table_info(control_turns)') as { name: string }[]).map(
+          (column) => column.name
+        )
+      ).not.toContain('agent_session_id');
       insert('Waiting', 'independent', {}, 'other');
     }
   );
@@ -90,7 +77,7 @@ for (const kind of ['workspace', 'services/server-work'] as const) {
 }
 
 it.each(['T11', 'T13'] as const)(
-  '%s replays the original public outcome with one frozen Turn and one launch reference',
+  '%s replays the original public outcome with one frozen Turn and the reentered run',
   (terminal) => {
     const { sqlite, db, insert } = baseline('workspace');
     insert('Queued', 'turn');
@@ -107,7 +94,6 @@ it.each(['T11', 'T13'] as const)(
         expectedThreadRevision,
         harnessKind: 'codex',
         sessionRef: null,
-        agentSessionId: 'session',
         participantClaimRef: `claim-${expectedTurnRevision}`,
       });
     const first = admit(1, 1);
@@ -133,9 +119,10 @@ it.each(['T11', 'T13'] as const)(
     expect(sealed).toMatchObject({
       status: 'Cancelled',
       revision: revision + 1,
-      agentSessionId: 'session',
     });
     const record = JSON.parse(sealed.recordJson);
+    expect(record.runOccurrenceId).toEqual(expect.any(String));
+    expect(record.runOccurrenceId).not.toBe(common.turnId);
     for (const key of ['status', 'lifecycleState', 'agentSessionId'])
       expect(record).not.toHaveProperty(key);
     expect(outcome.status).toBe(terminal === 'T11' ? 'interrupted' : 'cancelled');

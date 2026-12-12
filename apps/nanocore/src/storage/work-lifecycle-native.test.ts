@@ -254,13 +254,17 @@ it('T5/T1: a requeued Turn has a distinct run binding without replacing its firs
   w.reopen();
   expect(w.turn('turn')).toEqual({ status: 'Running', revision: restarted.turnRevision });
   expect(readDurableOriginalCommitByKey(w.db, firstKey)).toEqual(original);
-  expect(
-    readDurableOriginalCommitByKey(w.db, `turn-admit:turn:${queued.turnRevision}`)
-  ).toMatchObject({
-    edgeId: 'T1',
-    committedState: 'Running',
+  const next = readDurableOriginalCommitByKey(w.db, `turn-admit:turn:${queued.turnRevision}`);
+  expect(next).toMatchObject({ edgeId: 'T1', committedState: 'Running' });
+  expect(JSON.parse(original!.intentJson)).toMatchObject({
+    participantClaimRef: 'original-claim',
+    runOccurrenceId: oldBinding.currentRun,
   });
-  expect(w.binding()).toMatchObject({ participantClaimRef: 'next-claim' });
+  expect(JSON.parse(next!.intentJson)).toMatchObject({
+    participantClaimRef: 'next-claim',
+    runOccurrenceId: w.binding().currentRun,
+  });
+  expect(w.binding()).not.toHaveProperty('participantClaimRef');
   expect(w.binding().currentRun).not.toBe(oldBinding.currentRun);
 });
 

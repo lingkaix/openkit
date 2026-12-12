@@ -47,3 +47,36 @@ it('portable Turn and Thread snapshots omit local runtime authority and preserve
   expect(portableWorkRecord(record)).toEqual({ id: 'thread', description: 'keep' });
   expect(record.threadBinding.sessionRef).toBe('digest');
 });
+
+it('requires coverage from a published context slot even before T1 and reconciles both owners', () => {
+  const run = {
+    threadId: 'thread',
+    turnId: 'turn',
+    launchId: 'launch',
+    packageSnapshotId: 'snapshot',
+  };
+  const trace = {
+    threadId: 'thread',
+    turnId: 'turn',
+    agentSessionId: 'launch',
+    packageSnapshotId: 'snapshot',
+  };
+  const path = 'threads/thread/turns/turn/context-package.json';
+  // Only the publication coordinates and slot selection enter this coverage check.
+  const publication = {
+    threadId: trace.threadId,
+    turnId: trace.turnId,
+    agentSessionId: trace.agentSessionId,
+    snapshotId: trace.packageSnapshotId,
+    snapshot: { workspace: { inputs: [{ materialization: { slotId: 'context' } }] } },
+  } as Parameters<typeof assertWorkerTraceCoverage>[1][number];
+  const check = (runs: (typeof run)[]) =>
+    assertWorkerTraceCoverage(runs, [publication], [[path, trace]]);
+  expect(() => check([])).not.toThrow();
+  expect(() => assertWorkerTraceCoverage([], [publication], [])).toThrow(/coverage/);
+  expect(() => check([run])).not.toThrow();
+  // The trace matches the publication. Overwriting a conflicting T1 would incorrectly accept it.
+  for (const field of ['threadId', 'launchId', 'packageSnapshotId'] as const) {
+    expect(() => check([{ ...run, [field]: 'other' }])).toThrow(/coverage/);
+  }
+});
