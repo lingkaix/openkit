@@ -45,11 +45,12 @@ export const ACP_V2_FEATURES = [
   /** `PromptResponse.messageId`, correlated with the `user_message` update of that input. */
   'session/prompt.messageId',
   'session/cancel',
-  /** `state_update` with `state`: idle or active foreground. */
+  /** `state_update.state`: running, requires_action, idle or unknown (visibility lost). */
   'state_update.state',
   /** `state_update.stopReason`, a sibling of `state` on an idle update. */
   'state_update.stopReason',
-  /** `state_update.background`: work that continues after the foreground is idle. */
+  /** `state_update.background`: a snapshot of independent work; any state can carry it, and
+   * an omitted or null list is unreported, not empty. */
   'state_update.background',
   'agent_message',
   'agent_thought',
@@ -139,7 +140,8 @@ export interface AcpV2Quirks {
  *   `capabilities.session`. `session/new` needs the working directory and the client MCP set,
  *   which arrive with the Turn input, so a new binding may return a pending handle and create
  *   the native session at the first `startTurn`. A resume proves the original handle at open
- *   with `session/resume` (full MCP set again) and never falls back to pending or a new session.
+ *   with `session/resume` (the full MCP set for this resume, which can be empty; never the
+ *   authorization of an earlier Turn) and never falls back to pending or a new session.
  *   No replay; the current state snapshot still applies. A later Turn whose working directory or
  *   MCP set differs from the session's is refused before any native effect.
  * - `startTurn` sends `session/prompt` with the Core Turn id as idempotencyKey. It calls
@@ -152,15 +154,22 @@ export interface AcpV2Quirks {
  *   attempt for Harness cleanup: never report it as not accepted and never resend it on the
  *   idempotencyKey alone.
  * - `interrupt` first checks that the target is still the current foreground work, because
- *   `session/cancel` also cancels a successor and a received prompt that is not yet inserted.
- *   It resolves only when the target is proved stopped: a proved natural end, an idle cancelled
- *   with none of the target's work left in `background`, or a proved host stop. Otherwise the
- *   cleanup duty stays. `interruptRequested` freezes when the terminal is correlated; a later
- *   request never rewrites the result. Existing example: `deepseek.ts` interrupt and `turn.ts`
- *   terminal correlation.
- * - `close` revokes the binding, sends `session/close`, ends the dedicated host and keeps the
- *   retained native data. A successful `session/close` proves none of the other three; each is
- *   proved separately (`deepseek.ts` closes the session and the process separately).
+ *   `session/cancel` cancels the foreground that is current when the cancel arrives and the
+ *   prompts received before it that are not yet inserted; a stale cancel can hit a successor. A
+ *   prompt received after the cancel can still run, so its later start proves nothing about the
+ *   target. `interrupt` resolves only when the target is proved stopped: a proved natural end,
+ *   an idle cancelled whose reported `background` holds none of the target's work (an omitted
+ *   or null list is not that proof), or a proved host stop. A `state` of unknown proves neither
+ *   stop nor running. Otherwise the cleanup duty stays. The driver attributes a cancelled
+ *   reason with the frozen `interruptRequested`: it freezes when the terminal is correlated,
+ *   and a later request never rewrites the result. Existing example: `deepseek.ts` interrupt
+ *   and `turn.ts` terminal correlation.
+ * - `close` revokes the binding, sends `session/close` for an established ACP session, ends the
+ *   dedicated host and keeps the retained native data. A successful `session/close` proves none
+ *   of the other three; each is proved separately (`deepseek.ts` closes the session and the
+ *   process separately). A pending binding can close before its first Turn: when the driver has
+ *   proved that no session was created, it skips `session/close` and still revokes the binding
+ *   and ends a started host. A missing session id alone does not prove that no session exists.
  * - `steer` exists only when the profile measures exact-turn-steer as native; each delivery
  *   result is checked, and without support there is no native contact.
  */
