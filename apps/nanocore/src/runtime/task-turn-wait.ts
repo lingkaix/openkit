@@ -22,6 +22,14 @@ export async function waitForTerminalWorkerTask(
       if (task.state === 'Completed') return { stopReason: 'completed', diagnosticsSummary: null };
       if (task.state === 'Cancelled')
         return { stopReason: 'aborted', diagnosticsSummary: task.terminalReason };
+      // A bounded worker Turn completed even when the Task did not reach its objective.
+      if (
+        task.state === 'Failed' &&
+        task.target_terminal === 'Failed' &&
+        !task.cleanup_unresolved &&
+        (task.terminalReason === 'length' || task.terminalReason === 'budget_exhausted')
+      )
+        return { stopReason: task.terminalReason, diagnosticsSummary: null };
       if (task.state === 'Failed')
         return {
           stopReason: 'error',
