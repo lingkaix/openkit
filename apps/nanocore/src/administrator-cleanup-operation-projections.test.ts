@@ -41,10 +41,7 @@ import {
   writeExecutionJournalIntent,
 } from './runtime/execution-journal.js';
 import type { ExecutionInvocation, ExecutionJournalRef } from './runtime/execution-step-journal.js';
-import {
-  openNanoHostAgentSessionBinding,
-  removeNanoHostSandboxRuntimeByBinding,
-} from './runtime/nanohost-harness.js';
+import { openNanoHostAgentSessionBinding } from './runtime/nanohost-harness.js';
 import { getWorkerBackendSession } from './runtime/worker-backend-session-records.js';
 import { createWorkerStorageBinding } from './runtime/worker-storage-binding-records.js';
 import {
@@ -56,7 +53,12 @@ import {
   getControlStoreWorkerClient,
   shutdownControlStoreWorkerClient,
 } from './storage/control-store-worker-client.js';
-import { type CoreDb, openCoreDb, serverStoragePath } from './storage/db.js';
+import {
+  type CoreDb,
+  openCoreDb,
+  readWorkspaceLifecycle,
+  serverStoragePath,
+} from './storage/db.js';
 import { readDataRootLayoutMarker, workspaceDbPath } from './storage/fs-layout.js';
 import { applyMigrations } from './storage/migrate.js';
 import {
@@ -67,6 +69,7 @@ import {
 } from './storage/nanohost-epoch-invalidation-native.js';
 import { transitionAdmittedNanoHostRuntimeTarget } from './storage/nanohost-transport-owner.js';
 import type { ControlRuntimeTargetInput } from './storage/runtime-target-codecs.js';
+import { archiveWorkspace } from './storage/workspace-lifecycle.js';
 import { verifyAndMigrateExistingScopedDatabases } from './storage/workspace-storage-migration.js';
 import {
   openAdmittedTestNanoHost,
@@ -74,20 +77,21 @@ import {
 } from './test-support/admitted-nanohost.js';
 import { createDemoStore } from './test-support/demo-store.js';
 import { testEntityId } from './test-support/entity-ids.js';
+import { recordTestExecutionAttempt } from './test-support/execution-attempt.js';
+import { ensureLocalUser } from './test-support/local-user.js';
 import {
   createTestHarnessOnReadySandbox,
   setTestNanoHostSandboxSlots,
+  stopTestReadySandbox,
 } from './test-support/sandbox-volume-fixture.js';
-import { recordTestExecutionAttempt } from './test-support/execution-attempt.js';
-import { ensureLocalUser } from './test-support/local-user.js';
 import { schedulerFixtureInput } from './test-support/scheduler-admissions.js';
 import { TEST_CREATE_RECEIPT_STORE_ID } from './test-support/stock-nanohost-peer.js';
+import { recordWorkspaceOwnerMembership } from './test-support/workspace-membership.js';
 import {
   createWorkspaceDeletionRequest,
   readWorkspaceDeletionRequest,
   writeWorkspaceDeletionRequest,
 } from './workspace-deletion-request.js';
-import { recordWorkspaceOwnerMembership } from './test-support/workspace-membership.js';
 import { beginWorkspaceDeletion } from './workspace-sharing.js';
 
 // The reader stays synchronous. This hook wakes it only after the Native SQLite COMMIT returns.
@@ -158,7 +162,7 @@ const SOURCES = [
   'workspace-registry',
   'execution-attempt',
   'backend-session',
-  'agent-session-binding',
+  'harness-handle',
   'sandbox-runtime',
   'worker-storage',
 ];
@@ -386,7 +390,7 @@ async function populateRuntime(f: Fixture, execution: ReturnType<typeof attempt>
     sandboxBindingRef: 'sandbox_binding_cleanup',
     sandboxCompatibilityKey: 'd'.repeat(64),
     sandboxIntegrationBindingRef: 'integration_cleanup',
-    sandboxRuntimeId: 'sandbox_cleanup',
+    sandboxRuntimeId: testEntityId('sbxi', 'sandbox_cleanup'),
     runtimeTargetId: TARGET,
     timestamp: CREATED,
   });
@@ -416,7 +420,7 @@ async function populateRuntime(f: Fixture, execution: ReturnType<typeof attempt>
         execution.agentSessionId,
         execution.inputRef,
         deploymentId,
-        PRIVATE,
+        testEntityId('sbxi', 'sandbox_cleanup'),
         targetId,
         EPOCH,
         JSON.stringify({ imageRef: `registry.example/${PRIVATE}` }),
@@ -430,6 +434,8 @@ async function populateRuntime(f: Fixture, execution: ReturnType<typeof attempt>
       { sqlite },
       {
         deploymentId,
+        // The retained public row sorts before the contributed V1 attachment.
+        storageRef: 'wst_00000000-0000-7000-8000-000000000001',
         layout: {
           family: 'worker',
           version: '1',
@@ -764,7 +770,22 @@ it('discovers the exact Sandbox hold from Core after the Native resident is gone
   expect(payload).toEqual(expected);
   expect(snapshot(f.coreDb)).toEqual(before);
 
-  await removeNanoHostSandboxRuntimeByBinding(f.nanoHostStorage.value.owner, oldBinding);
+  seedNanoHost(f, (sqlite) => {
+    stopTestReadySandbox(sqlite, {
+      sandboxRuntimeId,
+      sandboxBindingRef: oldBinding,
+      originPhysicalEpoch: EPOCH,
+      timestamp: CHANGED,
+    });
+    // Inject loss of the stopped Native record. The Core hold must still be discoverable.
+    expect(
+      sqlite
+        .prepare(
+          "DELETE FROM sandbox_runtime_records WHERE sandbox_runtime_id=? AND lifecycle_state='stopped'"
+        )
+        .run(sandboxRuntimeId).changes
+    ).toBe(1);
+  });
   await shutdownControlStoreWorkerClient();
   f.coreDb.sqlite.close();
   const cold = openCoreDb(f.dataRoot);
@@ -799,6 +820,7 @@ it('discovers the exact Sandbox hold from Core after the Native resident is gone
   });
   expect(ready).toMatchObject({ ready: true, freshEmpty: true, physicalEpoch: newEpoch });
   const newBinding = 'replacement-sandbox-binding';
+  const successorId = testEntityId('sbxi', 'replacement');
   await createTestHarnessOnReadySandbox(cold, nanoHostStorage.value.owner, {
     adapterId: 'pi',
     adapterVersion: '1',
@@ -810,12 +832,12 @@ it('discovers the exact Sandbox hold from Core after the Native resident is gone
     sandboxBindingRef: newBinding,
     sandboxCompatibilityKey: 'd'.repeat(64),
     sandboxIntegrationBindingRef: 'replacement-integration',
-    sandboxRuntimeId,
+    sandboxRuntimeId: successorId,
     runtimeTargetId: target.targetId,
     timestamp: CHANGED,
   });
   expect(nativeRuntimes(cold)).toEqual([
-    { runtimeId: sandboxRuntimeId, bindingRef: newBinding, epoch: newEpoch },
+    { runtimeId: successorId, bindingRef: newBinding, epoch: newEpoch },
   ]);
   const reused = snapshot(cold);
   await expect(invoke(id, {}, { kind: 'public', actor: f.actor })).resolves.toEqual(expected);
@@ -1271,7 +1293,7 @@ describe('administrator cleanup public operation composition', () => {
     const ready = bounded(await response.json());
     const nativeSources = [
       'backend-session',
-      'agent-session-binding',
+      'harness-handle',
       'sandbox-runtime',
       'worker-storage',
     ];
@@ -1360,7 +1382,15 @@ describe('administrator cleanup public operation composition', () => {
     const { execution, storage, quarantinedId } = await populate(f);
     const result = bounded(await f.native());
     expect(result.items.map((item) => item.source)).toEqual(SOURCES);
-    expect(result.incomplete).toBe(false);
+    expect(result.sources.filter((source) => source.incomplete)).toEqual([
+      {
+        source: 'worker-storage',
+        availability: 'unavailable',
+        incomplete: true,
+        reasons: ['source_unavailable'],
+      },
+    ]);
+    expect(result.incomplete).toBe(true);
     expect(result.items[0]).toMatchObject({
       source: 'workspace-deletion',
       target: { workspaceId: 'ws_00000000-0000-7000-8000-000000000001', requestId: REQUEST },
@@ -1373,7 +1403,7 @@ describe('administrator cleanup public operation composition', () => {
       target: { kind: 'workspace-registry', workspaceId: quarantinedId },
       state: {
         registryStatus: 'active',
-        registryRevision: 1,
+        registryRevision: readWorkspaceLifecycle(f.coreDb.sqlite, quarantinedId)!.revision,
         quarantineCheck: 'database',
         retirement: null,
       },
@@ -1557,13 +1587,17 @@ describe('administrator cleanup public operation composition', () => {
 
   it('observes a deleting Workspace without opening its content gate or changing any source', async () => {
     const f = await fixture();
+    const workspaceId = 'ws_00000000-0000-7000-8000-000000000001';
+    await archiveWorkspace({ workspaceId, coreDb: f.coreDb, store: f.store }, f.actor, false);
+    const archived = readWorkspaceLifecycle(f.coreDb.sqlite, workspaceId)!;
+    expect(archived.state).toBe('archived');
     const { request } = await populate(f);
     f.coreDb.sqlite.transaction(() =>
       beginWorkspaceDeletion({
         coreDb: f.coreDb,
         workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
         originalOwnerUserId: 'usr_00000000-0000-7000-8000-000000000001',
-        expectedRegistryRevision: 1,
+        expectedRegistryRevision: archived.revision,
       })
     )();
     // Deliberate partial owner facts exercise read-only unknown evidence; no producer emits this pair.
@@ -1658,7 +1692,15 @@ describe('administrator cleanup public operation composition', () => {
       state: { physicalEpochRelation: 'unknown' },
       evidence: { kind: 'unknown', reason: 'stale' },
     });
-    expect(result.incomplete).toBe(false);
+    expect(result.sources.filter((source) => source.incomplete)).toEqual([
+      {
+        source: 'worker-storage',
+        availability: 'unavailable',
+        incomplete: true,
+        reasons: ['source_unavailable'],
+      },
+    ]);
+    expect(result.incomplete).toBe(true);
   });
 
   it('applies one stable 100-item count bound across deletion and runtime sources', async () => {
@@ -1829,8 +1871,16 @@ describe('administrator cleanup public operation composition', () => {
       }))
     );
     expect(Buffer.byteLength(JSON.stringify(result), 'utf8')).toBeLessThan(262144);
-    expect(result.sources.every((source) => source.reasons.length === 0)).toBe(true);
-    expect(result.incomplete).toBe(false);
+
+    expect(result.sources.filter((source) => source.incomplete)).toEqual([
+      {
+        source: 'worker-storage',
+        availability: 'unavailable',
+        incomplete: true,
+        reasons: ['source_unavailable'],
+      },
+    ]);
+    expect(result.incomplete).toBe(true);
   });
 
   it('preserves coherent current owner facts during a concurrent source transition', async () => {
@@ -1846,7 +1896,7 @@ describe('administrator cleanup public operation composition', () => {
     let transition: ReturnType<typeof writer.backendSession> | undefined;
     try {
       const fault = vi.spyOn(f.nativeSqlite, 'prepare').mockImplementation((sql: string) => {
-        if (!transition && /\bFROM\s+agent_session_runtime_bindings\b/i.test(sql)) {
+        if (!transition && /\bFROM\s+harness_residency\b/i.test(sql)) {
           // The reader has already observed the original backend row in its Native snapshot.
           transition = writer.backendSession({
             kind: 'transition',
