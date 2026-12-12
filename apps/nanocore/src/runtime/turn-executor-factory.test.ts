@@ -1,3 +1,4 @@
+import { testNanoHostReadiness } from '../test-support/nanohost-readiness.js';
 import {
   createTestServerThread,
   createTestServerWorkStore,
@@ -24851,10 +24852,9 @@ describe('inert initial private Login exchange through the concrete backend sess
         if (!dispatch.readiness) throw new Error('Actual dispatcher readiness is unavailable.');
         await dispatch.readiness(
           physical,
-          Buffer.from(JSON.stringify({
-            physicalEpoch: target.physicalEpoch,
-            receiptStoreId: TEST_CREATE_RECEIPT_STORE_ID,
-          })),
+          Buffer.from(JSON.stringify(testNanoHostReadiness(
+            target.physicalEpoch!, target.connectionGeneration + 1, TEST_CREATE_RECEIPT_STORE_ID
+          ))),
           admittedReadinessTarget({
             coreDb,
             targetId: target.targetId,
@@ -25318,7 +25318,10 @@ describe('inert initial private Login exchange through the concrete backend sess
             );
             expect(getVaultGrant(coreDb, issued.grantId)?.status).toBe('revoked');
             expect(getVaultGrant(coreDb, secondGrant.grantId)?.status).toBe('active');
-            expect(store.listThreadAgentSessions(input.workspaceId, input.threadId)).toEqual([]);
+            expect(readAdmittedTestNanoHost(coreDb, (sqlite) => sqlite
+              .prepare('SELECT agent_session_id FROM participant_launches WHERE workspace_id=? AND thread_id=?')
+              .all(input.workspaceId, input.threadId))).toEqual([]);
+            expect(threadProof(coreDb, input)).toBeNull();
             expect(listVaultInjectionReceipts(coreDb)).toEqual([]);
             alternate = {
               grantId: secondGrant.grantId,
@@ -25469,9 +25472,22 @@ describe('inert initial private Login exchange through the concrete backend sess
                 .get(wire.harnessInstanceId))
             ).toEqual({ operationId: wire.operationId, state: 'dispatched' });
             expect(!startupSettled && runtime.isTurnExecutionActive(admission.turnId)).toBe(true);
-            expect(store.getAgentSession(pkg.scope.agentSessionId).sessionCompatibilityKey).toBe(
-              agentSessionCompatibilityKeyFromPackage(pkg)
-            );
+            expect(originalLaunch(coreDb,pkg.scope)).toMatchObject({
+              launchId:pkg.scope.agentSessionId, packageSnapshotId:pkg.snapshotId,
+            });
+            const handles = readAdmittedTestNanoHost(coreDb, (sqlite) => sqlite
+              .prepare(`SELECT h.harness_compatibility_key AS harnessCompatibilityKey,
+                b.agent_session_compatibility_key AS launchKey
+                FROM harness_handles b JOIN harness_instance_records h USING (harness_instance_id)
+                WHERE b.harness_instance_id=? AND b.agent_session_id=? AND b.workspace_id=? AND b.thread_id=?`)
+              .all(wire.harnessInstanceId, pkg.scope.agentSessionId, input.workspaceId, input.threadId)) as
+              { harnessCompatibilityKey: string; launchKey: string }[];
+            expect(handles).toHaveLength(1);
+            expect(handles[0]!.launchKey).toBe(deriveNanoHostAgentSessionCompatibilityKey({
+              adapterId: pkg.agent.runtimeKind, adapterVersion: pkg.agent.runtimeVersion,
+              harnessCompatibilityKey: handles[0]!.harnessCompatibilityKey,
+              sessionCompatibilityKey: agentSessionCompatibilityKeyFromPackage(pkg), threadId: input.threadId,
+            }));
             for (const referenceId of [login.referenceId, alternate.referenceId]) {
               expect(getVaultReference(coreDb, referenceId)?.currentVersion).toBe(1);
               expect(vault.backend().listReferences({ referenceId })[0]?.currentVersion).toBe(1);
