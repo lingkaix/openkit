@@ -47,10 +47,7 @@ import { transitionBackendSessionThroughOwner } from '../test-support/tail-port-
 import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import { readAllOwnerMembershipRows } from '../test-support/workspace-membership-location.js';
 import { readRuntimeCleanupView } from './administrator-cleanup-view.js';
-import {
-  createNanoHostHarnessRuntime,
-  openNanoHostAgentSessionBinding,
-} from './nanohost-harness.js';
+import { createNanoHostHarnessRuntime, openNanoHostHarnessHandle } from './nanohost-harness.js';
 import {
   getWorkerBackendSession,
   recordWorkerBackendSessionMaterializing,
@@ -308,7 +305,7 @@ async function populate(coreDb: CoreDb, sandboxId = testEntityId('sbxi', 'sandbo
     nativeFixture(coreDb).storage.value.owner,
     sandbox(sandboxId)
   );
-  await openNanoHostAgentSessionBinding(nativeFixture(coreDb).storage.value.owner, {
+  await openNanoHostHarnessHandle(nativeFixture(coreDb).storage.value.owner, {
     bindingCompatibilityKey: 'b'.repeat(64),
     agentSessionId: execution.agentSessionId!,
     harnessHandleId: 'binding_cleanup',

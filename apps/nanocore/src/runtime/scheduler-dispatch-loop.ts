@@ -69,7 +69,7 @@ import {
 } from './orchestrator.js';
 import { recurringTurnPublicationIssue } from './recurring-turn-publication.js';
 import { readScheduledAdmissionText } from './scheduler-dispatch-input.js';
-import type { PrepareAgentSessionForTurnInput, TurnExecutor } from './types.js';
+import type { PrepareLaunchForTurnInput, TurnExecutor } from './types.js';
 import {
   WorkerGovernanceCapacityUnavailableError,
   WorkerInputRecoveryRequiredError,
@@ -604,7 +604,7 @@ async function dispatchSchedulerAdmission(
       setup.manifest,
       entry.workspaceRoots
     );
-    if (!input.turnExecutor.prepareAgentSessionForTurn)
+    if (!input.turnExecutor.prepareLaunchForTurn)
       throw new Error('Configured executor has no AgentSession preparation owner.');
     // Both boundaries use the same existing classified denial for this one attempt.
     const authorityDenial = new TurnStartValidationError(
@@ -618,7 +618,7 @@ async function dispatchSchedulerAdmission(
     const freshAgentSessionId = (input.createAgentSessionId ?? (() => allocateEntityId('as')))();
     const turnInput = readScheduledAdmissionText(input.coreDb, entry);
     if (turnInput === null) throw new WorkerInputRecoveryRequiredError();
-    const preparation: PrepareAgentSessionForTurnInput = {
+    const preparation: PrepareLaunchForTurnInput = {
       attemptId: attempt.attemptId,
       agentSetup: setup,
       freshAgentSessionId,
@@ -633,7 +633,7 @@ async function dispatchSchedulerAdmission(
       ...(workspaceSourceRefs ? { workspaceSourceRefs } : {}),
     };
     const prepared = await Promise.race([
-      input.turnExecutor.prepareAgentSessionForTurn(input.store, preparation),
+      input.turnExecutor.prepareLaunchForTurn(input.store, preparation),
       expiration.promise,
     ]);
     await bindSchedulerExecutionAttemptSession(input.coreDb, {
@@ -641,7 +641,7 @@ async function dispatchSchedulerAdmission(
       agentSessionId: prepared.agentSessionId,
     });
     const committed = await Promise.race([
-      input.turnExecutor.commitPreparedAgentSessionForTurn?.(input.store, {
+      input.turnExecutor.commitPreparedLaunchForTurn?.(input.store, {
         attemptId: attempt.attemptId,
         prepared,
         preparation,
@@ -657,7 +657,7 @@ async function dispatchSchedulerAdmission(
         'Worker preparation deadline expired.',
         409
       );
-    if (prepared.replacementRequired && !input.turnExecutor.commitPreparedAgentSessionForTurn)
+    if (prepared.replacementRequired && !input.turnExecutor.commitPreparedLaunchForTurn)
       throw new Error('Configured executor has no AgentSession replacement owner.');
     const loginDeparture = committed?.kind === 'login-departure' ? committed : undefined;
     const loginSelection = loginDeparture?.harnessLoginSelection ?? prepared.harnessLoginSelection;

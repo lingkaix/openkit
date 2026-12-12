@@ -731,7 +731,7 @@ describe('worker.list operation', () => {
       mode: 'server',
       store,
     });
-    const usageSpy = vi.spyOn(usageLedger, 'readLatestCurrentAgentSessionLlmUsage');
+    const usageSpy = vi.spyOn(usageLedger, 'readLatestCurrentLaunchLlmUsage');
 
     try {
       const ownerRes = await ownerApp.request(

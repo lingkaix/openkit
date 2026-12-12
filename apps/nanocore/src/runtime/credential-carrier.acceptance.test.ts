@@ -1919,7 +1919,7 @@ describe('credential carrier slice 1: Core acceptance', () => {
       });
       const beforeEffects = native.effects.length;
       const resolve = vi.spyOn(f.vault.backend(), 'resolve');
-      const preparation = native.executor.prepareAgentSessionForTurn!(f.store, {
+      const preparation = native.executor.prepareLaunchForTurn!(f.store, {
         agentSetup: nextSetup,
         freshAgentSessionId: nextAgentSessionId,
         requestId: nextRequestId,

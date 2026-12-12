@@ -17,18 +17,18 @@ export {
   type ExpireNanoHostHarnessQueuedOperationInput,
   type FenceNanoHostSandboxRuntimeInput,
   hasRc2SandboxParticipantClaim,
-  type InspectNanoHostAgentSessionContinuityInput,
-  inspectNanoHostAgentSessionContinuity,
+  type InspectNanoHostHarnessContinuityInput,
+  inspectNanoHostHarnessContinuity,
   listNanoHostMeasuredHarnessIdentities,
   type MarkNanoHostHarnessOperationUnknownInput,
   NANO_HOST_HARNESS_OPERATIONS,
   NANO_HOST_HARNESS_RESULT_BUDGET_MS,
-  type NanoHostAgentSessionContinuityInspection,
   type NanoHostHarnessCommand,
+  type NanoHostHarnessContinuityInspection,
   type NanoHostHarnessOperation,
   type NanoHostHarnessResult,
   type NanoHostHarnessResultSettlement,
-  type OpenNanoHostAgentSessionBindingInput,
+  type OpenNanoHostHarnessHandleInput,
   type PreparedNanoHostHarnessOperation,
   type PrepareNanoHostHarnessOperationInput,
   prepareNanoHostHarnessOperation,
@@ -39,7 +39,7 @@ export {
   readNanoHostIdleCloseAuthority,
   readNanoHostMeasuredHarnessIdentity,
   readNanoHostPreBindCensus,
-  readNanoHostThreadAgentSessionBinding,
+  readNanoHostThreadHandleLaunch,
   readUnboundNanoHostRetiredResident,
   readWarmClosingParticipant,
   type SettleNanoHostHarnessOperationInput,
@@ -145,9 +145,9 @@ export async function fenceNanoHostSandboxRuntime(
 }
 
 /** Commits the session-binding.open tuple through the selected writer before returning. */
-export async function openNanoHostAgentSessionBinding(
+export async function openNanoHostHarnessHandle(
   writer: CoreDb | LocalHarnessWriter,
-  input: Parameters<typeof Records.openNanoHostAgentSessionBinding>[1]
+  input: Parameters<typeof Records.openNanoHostHarnessHandle>[1]
 ): Promise<void> {
   await publishLocalHarness(writer, { ...input, kind: 'session-binding.open' });
 }

@@ -7,7 +7,7 @@ import {
   appendNanoHostRuntimeCheckVersion,
   createNanoHostHarnessRuntime,
   initializeNanoHostRuntimeCheckVersions,
-  openNanoHostAgentSessionBinding,
+  openNanoHostHarnessHandle,
 } from '../runtime/nanohost-harness.js';
 import { testEntityId } from '../test-support/entity-ids.js';
 import { openNanoHostTestOwner } from '../test-support/nanohost-owner.js';
@@ -124,7 +124,7 @@ async function fixture() {
   } as const;
   nanoHost.setup((sqlite) => prepareTestReadySandbox(sqlite, runtime));
   await createNanoHostHarnessRuntime(nanoHost.storage.owner, runtime);
-  await openNanoHostAgentSessionBinding(nanoHost.storage.owner, {
+  await openNanoHostHarnessHandle(nanoHost.storage.owner, {
     ...identity,
     bindingCompatibilityKey: 'b'.repeat(64),
     effectiveSetupGeneration: 1,

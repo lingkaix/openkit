@@ -340,7 +340,7 @@ async function retainRuntimeFences(f: {
       preparationInput: { admission: entry },
     });
     // The original preparation tuple, committed through the same owner commands production uses
-    // before any storage post (commitPreparedAgentSessionForTurn on an admitted NanoHost owner).
+    // before any storage post (commitPreparedLaunchForTurn on an admitted NanoHost owner).
     const agentSessionId = testEntityId('as', `retirement-${state}`);
     const preparation = {
       attemptId,

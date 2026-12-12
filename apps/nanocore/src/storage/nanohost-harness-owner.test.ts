@@ -22,11 +22,11 @@ import {
   hasQueuedNanoHostHarnessOperation,
   inspectNanoHostIdleCloseConsumption,
   listNanoHostMeasuredHarnessIdentities,
-  openNanoHostAgentSessionBinding,
+  openNanoHostHarnessHandle,
   prepareNanoHostHarnessOperation,
   queueNanoHostHarnessOperation,
   readNanoHostMeasuredHarnessIdentity,
-  readNanoHostThreadAgentSessionBinding,
+  readNanoHostThreadHandleLaunch,
   removeNanoHostSandboxRuntimeByBinding,
   removeNanoHostSandboxRuntimeForHarness,
   settleNanoHostHarnessOperation,
@@ -159,10 +159,10 @@ it('keeps measured lineage after exact Sandbox removal without removing a siblin
     write(() => {
       registerHarness(owner, retiredRuntime);
       registerHarness(owner, runtimeFacts('sibling'));
-      openNanoHostAgentSessionBinding(owner, retiredSession);
-      openNanoHostAgentSessionBinding(owner, siblingSession);
+      openNanoHostHarnessHandle(owner, retiredSession);
+      openNanoHostHarnessHandle(owner, siblingSession);
     });
-    expect(readNanoHostThreadAgentSessionBinding(owner, retiredSession)).toEqual({
+    expect(readNanoHostThreadHandleLaunch(owner, retiredSession)).toEqual({
       agentSessionId: retiredSession.agentSessionId,
     });
 
@@ -175,8 +175,8 @@ it('keeps measured lineage after exact Sandbox removal without removing a siblin
     // The lookup must fail closed on ambiguous handles. JOIN owns resident exclusion.
     expect(() =>
       write(() => {
-        openNanoHostAgentSessionBinding(owner, conflictingSession);
-        readNanoHostThreadAgentSessionBinding(owner, retiredSession);
+        openNanoHostHarnessHandle(owner, conflictingSession);
+        readNanoHostThreadHandleLaunch(owner, retiredSession);
       })
     ).toThrow('NanoHost Harness already has a current AgentSession for this Thread.');
     expect(
@@ -185,11 +185,11 @@ it('keeps measured lineage after exact Sandbox removal without removing a siblin
 
     write(() => stopTestReadySandbox(owner.sqlite, retiredRuntime));
     reopenReadOnly();
-    expect(readNanoHostThreadAgentSessionBinding(owner, retiredSession)).toBeNull();
+    expect(readNanoHostThreadHandleLaunch(owner, retiredSession)).toBeNull();
     expect(readNanoHostMeasuredHarnessIdentity(owner, retiredSession.harnessHandleId)).toBe(
       imageDigest
     );
-    expect(readNanoHostThreadAgentSessionBinding(owner, siblingSession)).toEqual({
+    expect(readNanoHostThreadHandleLaunch(owner, siblingSession)).toEqual({
       agentSessionId: siblingSession.agentSessionId,
     });
     expect(owner.sqlite.pragma('foreign_key_check')).toEqual([]);
@@ -210,7 +210,7 @@ it('returns the last genuine A-B-A binding after Sandbox removal and reopen', ()
       owner.sqlite
         .transaction(() => {
           registerHarness(owner, runtime);
-          openNanoHostAgentSessionBinding(owner, {
+          openNanoHostHarnessHandle(owner, {
             ...session,
             harnessInstanceId: runtime.harnessInstanceId,
             timestamp: boundAt,
@@ -240,8 +240,8 @@ it('refuses a contradicting live digest copy and leaves an exact copy idempotent
           ...runtimeFacts('sibling'),
           imageDigest: otherDigest,
         });
-        openNanoHostAgentSessionBinding(owner, original);
-        openNanoHostAgentSessionBinding(owner, sibling);
+        openNanoHostHarnessHandle(owner, original);
+        openNanoHostHarnessHandle(owner, sibling);
       })
       .immediate();
     const before = owner.sqlite.serialize();
@@ -287,7 +287,7 @@ it('settles the original session-open result on Native and consumes it only on C
       const command = owner.sqlite
         .transaction(() => {
           registerHarness(owner, { ...runtime, maxActiveTurns: 1 });
-          openNanoHostAgentSessionBinding(owner, session);
+          openNanoHostHarnessHandle(owner, session);
           const prepared = prepareNanoHostHarnessOperation(
             core,
             {
@@ -515,8 +515,8 @@ it.each(['succeeded', 'unknown'] as const)(
         const command = owner.sqlite
           .transaction(() => {
             registerHarness(owner, runtime);
-            openNanoHostAgentSessionBinding(owner, session);
-            openNanoHostAgentSessionBinding(owner, sibling);
+            openNanoHostHarnessHandle(owner, session);
+            openNanoHostHarnessHandle(owner, sibling);
             const request = {
               harnessInstanceId: runtime.harnessInstanceId,
               operation: 'session.close' as const,
@@ -593,7 +593,7 @@ it.each(['succeeded', 'unknown'] as const)(
           )()
         ).toBe('replayed');
         expect(readCoreHarnessConsumption(core, key)).toBe(consumer);
-        expect(readNanoHostThreadAgentSessionBinding(owner, sibling)).toEqual({
+        expect(readNanoHostThreadHandleLaunch(owner, sibling)).toEqual({
           agentSessionId: sibling.agentSessionId,
         });
         const occupancy = owner.sqlite
@@ -635,7 +635,7 @@ it('8-05b: unretained Host and Workspace references do not release the original 
     owner.sqlite
       .transaction(() => {
         registerHarness(owner, runtime);
-        openNanoHostAgentSessionBinding(owner, session);
+        openNanoHostHarnessHandle(owner, session);
       })
       .immediate();
     const lifecycle = () =>
@@ -643,7 +643,7 @@ it('8-05b: unretained Host and Workspace references do not release the original 
         .prepare('SELECT lifecycle_state FROM sandbox_runtime_records WHERE sandbox_runtime_id = ?')
         .pluck()
         .get(incarnationId);
-    const binding = () => readNanoHostThreadAgentSessionBinding(owner, { workspaceId, threadId });
+    const binding = () => readNanoHostThreadHandleLaunch(owner, { workspaceId, threadId });
     const workspaceCleanupReceipt = {
       kind: 'workspace-cleaned' as const,
       step: {

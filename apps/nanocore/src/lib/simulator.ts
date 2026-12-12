@@ -49,10 +49,10 @@ import {
 } from '../runtime/pending-requests.js';
 import type {
   ApprovalDecision,
-  CommitPreparedAgentSessionForTurnInput,
+  CommitPreparedLaunchForTurnInput,
   HumanResponseCommandRuntimeContext,
-  PrepareAgentSessionForTurnInput,
-  PreparedAgentSessionForTurn,
+  PreparedLaunchForTurn,
+  PrepareLaunchForTurnInput,
   RuntimeCapabilities,
   RuntimeEventFamily,
   RuntimeItemDeltaKind,
@@ -290,10 +290,10 @@ export class SimulatedTurnExecutor implements TurnExecutor, ExecutionBackend {
   }
 
   /** The simulator has no resident process. Each attempt gets its own launch. */
-  public async prepareAgentSessionForTurn(
+  public async prepareLaunchForTurn(
     _store: FsStore,
-    input: PrepareAgentSessionForTurnInput
-  ): Promise<PreparedAgentSessionForTurn> {
+    input: PrepareLaunchForTurnInput
+  ): Promise<PreparedLaunchForTurn> {
     const compatibilityKeyFor = (agentSessionId: string) =>
       resolveSessionCompatibilityKey({
         agentSessionId,
@@ -316,15 +316,15 @@ export class SimulatedTurnExecutor implements TurnExecutor, ExecutionBackend {
       });
     return {
       agentSessionId: input.freshAgentSessionId,
-      currentAgentSession: null,
+      currentResident: null,
       replacementRequired: false,
       sessionCompatibilityKey: compatibilityKeyFor(input.freshAgentSessionId),
     };
   }
   /** Confirms the frozen launch tuple before dispatch. */
-  public async commitPreparedAgentSessionForTurn(
+  public async commitPreparedLaunchForTurn(
     _store: FsStore,
-    input: CommitPreparedAgentSessionForTurnInput
+    input: CommitPreparedLaunchForTurnInput
   ): Promise<SchedulerWorkerStorageChoice | undefined> {
     const { prepared, preparation } = input;
     const compatibilityKeyFor = (agentSessionId: string) =>
@@ -388,7 +388,7 @@ export class SimulatedTurnExecutor implements TurnExecutor, ExecutionBackend {
     }
     if (
       prepared.replacementRequired ||
-      prepared.currentAgentSession !== null ||
+      prepared.currentResident !== null ||
       prepared.agentSessionId !== preparation.freshAgentSessionId ||
       compatibilityKeyFor(prepared.agentSessionId) !== prepared.sessionCompatibilityKey
     ) {

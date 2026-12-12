@@ -10,7 +10,7 @@ import { commandRequestExpiresAt, commandRequestKey } from '../lib/store.js';
 import { ProviderRegistry } from '../providers/registry.js';
 import { requireSchedulerExecutionAttempt } from '../runtime/execution-attempt-records.js';
 import { commandInputHash } from '../runtime/idempotent-command.js';
-import { inspectNanoHostAgentSessionContinuity } from '../runtime/nanohost-harness-records.js';
+import { inspectNanoHostHarnessContinuity } from '../runtime/nanohost-harness-records.js';
 import { getWorkerBackendSession } from '../runtime/worker-backend-sessions.js';
 import type { WorkerGovernanceBackend } from '../runtime/worker-governance-backend.js';
 import { getWorkerStorageBinding } from '../runtime/worker-storage-bindings.js';
@@ -155,7 +155,7 @@ it('rolls back the Factory idle receipt and completion together on a late SQL re
     expect(binding.currentSandboxBindingRef).toBeTruthy();
     expect(
       readAdmittedTestNanoHost(coreDb, (sqlite) =>
-        inspectNanoHostAgentSessionContinuity(
+        inspectNanoHostHarnessContinuity(
           coreDb,
           {
             agentSessionId,
@@ -228,11 +228,11 @@ it('rolls back the Factory idle receipt and completion together on a late SQL re
     });
     const before = native.effects.length;
     const backend = native.executor.executionBackend as WorkerGovernanceBackend;
-    if (!backend.prepareAgentSessionContinuity) throw new Error('Continuity owner is unavailable.');
-    const retire = backend.prepareAgentSessionContinuity.bind(backend);
+    if (!backend.prepareHarnessContinuity) throw new Error('Continuity owner is unavailable.');
+    const retire = backend.prepareHarnessContinuity.bind(backend);
     const errors: unknown[] = [];
     const observe = vi
-      .spyOn(backend, 'prepareAgentSessionContinuity')
+      .spyOn(backend, 'prepareHarnessContinuity')
       .mockImplementation(async (input) => {
         try {
           return await retire(input);

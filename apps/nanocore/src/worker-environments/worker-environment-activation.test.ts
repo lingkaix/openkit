@@ -18,7 +18,7 @@ import type { RuntimeConfigManager } from '../config/runtime-config.js';
 import type { RuntimeConfigFileService } from '../config/runtime-config-files.js';
 import type { FsStore } from '../lib/store.js';
 import { commandInputHash } from '../runtime/idempotent-command.js';
-import { openNanoHostAgentSessionBinding } from '../runtime/nanohost-harness.js';
+import { openNanoHostHarnessHandle } from '../runtime/nanohost-harness.js';
 import { readAdmittedWorkerImageEnvironment } from '../runtime/worker-image-settlements.js';
 import {
   getWorkerStorageBindingForSandbox,
@@ -966,7 +966,7 @@ async function createResidentFixture(): Promise<ResidentFixture> {
     bindingCompatibilityKey: 'd'.repeat(64),
     effectiveSetupGeneration: 1,
   };
-  await openNanoHostAgentSessionBinding(owner, handle);
+  await openNanoHostHarnessHandle(owner, handle);
   mutateAdmittedTestNanoHost(coreDb, (sqlite) =>
     joinTestHarnessRun(sqlite, {
       ...handle,

@@ -27,7 +27,7 @@ import {
   importWorkspaceCapabilityUsageLedger,
   listWorkspaceCapabilityCalls,
   listWorkspaceUsageRecords,
-  readLatestCurrentAgentSessionLlmUsage,
+  readLatestCurrentLaunchLlmUsage,
   recordUsage,
   recoverRunningCapabilityCalls,
   startCapabilityCall,
@@ -1394,7 +1394,7 @@ describe('capability usage ledger', () => {
       });
 
       expect(
-        readLatestCurrentAgentSessionLlmUsage(workspaceDb, {
+        readLatestCurrentLaunchLlmUsage(workspaceDb, {
           agentSessionId: 'as_00000000-0000-777a-9b6e-9393a5c0d8cf',
           threadId: 'th_00000000-0000-7000-8000-000000000001',
           workspaceId: 'ws_00000000-0000-7000-8000-000000000001',

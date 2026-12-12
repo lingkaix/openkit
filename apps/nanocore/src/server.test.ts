@@ -130,9 +130,9 @@ import { createNanoHostSessionDispatch } from './runtime/nanohost-session-dispat
 import * as productTurnStart from './runtime/product-turn-start.js';
 import { runSchedulerDispatchLoop } from './runtime/scheduler-dispatch-loop.js';
 import type {
-  CommitPreparedAgentSessionForTurnInput,
-  PrepareAgentSessionForTurnInput,
-  PreparedAgentSessionForTurn,
+  CommitPreparedLaunchForTurnInput,
+  PreparedLaunchForTurn,
+  PrepareLaunchForTurnInput,
   TurnCommandRuntimeContext,
   TurnExecutor,
   TurnStartRuntimeContext,
@@ -1526,11 +1526,11 @@ class FakeTurnExecutor implements TurnExecutor {
    * @param input Static AEP inputs for the future Turn.
    * @returns Fresh or reusable AgentSession identity and compatibility key.
    */
-  public prepareAgentSessionForTurn(
+  public prepareLaunchForTurn(
     store: FsStore,
-    input: PrepareAgentSessionForTurnInput
-  ): Promise<PreparedAgentSessionForTurn> {
-    return this.continuity.prepareAgentSessionForTurn(store, input);
+    input: PrepareLaunchForTurnInput
+  ): Promise<PreparedLaunchForTurn> {
+    return this.continuity.prepareLaunchForTurn(store, input);
   }
 
   /**
@@ -1539,11 +1539,11 @@ class FakeTurnExecutor implements TurnExecutor {
    * @param store Store mutated when a predecessor must close.
    * @param input Prepared decision retained after lease acquisition.
    */
-  public commitPreparedAgentSessionForTurn(
+  public commitPreparedLaunchForTurn(
     store: FsStore,
-    input: CommitPreparedAgentSessionForTurnInput
-  ): ReturnType<SimulatedTurnExecutor['commitPreparedAgentSessionForTurn']> {
-    return this.continuity.commitPreparedAgentSessionForTurn(store, input);
+    input: CommitPreparedLaunchForTurnInput
+  ): ReturnType<SimulatedTurnExecutor['commitPreparedLaunchForTurn']> {
+    return this.continuity.commitPreparedLaunchForTurn(store, input);
   }
 
   /**

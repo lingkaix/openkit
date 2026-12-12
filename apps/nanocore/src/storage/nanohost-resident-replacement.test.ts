@@ -179,10 +179,10 @@ it.each([
           return actual;
         });
       const backend = native.executor.executionBackend as WorkerGovernanceBackend;
-      const prepare = backend.prepareAgentSessionContinuity!;
+      const prepare = backend.prepareHarnessContinuity!;
       let retirementAttempted = false;
       const predecessorSpy = vi
-        .spyOn(backend, 'prepareAgentSessionContinuity')
+        .spyOn(backend, 'prepareHarnessContinuity')
         .mockImplementation(async (input) => {
           if (input.reuseAllowed) return prepare.call(backend, input);
           retirementAttempted = true;

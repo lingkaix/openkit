@@ -42,8 +42,8 @@ import {
   disposeTestStore,
   shutdownTestStoreWorker,
 } from '../test-support/store.js';
-import { registerWorkerMcpRoutes } from '../worker-mcp-routes.js';
 import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
+import { registerWorkerMcpRoutes } from '../worker-mcp-routes.js';
 import { FileStorageAdmission } from './artifacts/file-admission.js';
 import { closeWorkspaceProductReadHandles } from './control-store-product-records.js';
 import { shutdownControlStoreWorkerClient } from './control-store-worker-client.js';
@@ -489,12 +489,12 @@ it('uses reader opens through the first real simulator execution and retains its
     workspaceCwd: null,
     workspaceRoots: [],
   };
-  const prepared = await executor.prepareAgentSessionForTurn(f.store, preparation);
+  const prepared = await executor.prepareLaunchForTurn(f.store, preparation);
   bindSchedulerExecutionAttemptSession(f.coreDb, {
     attemptId: attempt.attemptId,
     agentSessionId: prepared.agentSessionId,
   });
-  await executor.commitPreparedAgentSessionForTurn(f.store, {
+  await executor.commitPreparedLaunchForTurn(f.store, {
     attemptId: attempt.attemptId,
     preparation,
     prepared,

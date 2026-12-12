@@ -61,7 +61,7 @@ it.each(faults)('holds %s and dispatches the healthy FIFO sibling', async (hold)
     await recordTestNativeRuntimeTarget(coreDb);
     const executor = new SimulatedTurnExecutor({ coreDb });
     const starts = vi.spyOn(executor, 'startTurn');
-    const preparations = vi.spyOn(executor, 'prepareAgentSessionForTurn');
+    const preparations = vi.spyOn(executor, 'prepareLaunchForTurn');
     const publish = async (workspaceId: string, name: string) => {
       const thread = await store.createThread(workspaceId, name);
       const requestId = randomUUID();

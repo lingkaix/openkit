@@ -12,7 +12,7 @@ import { expect, it, onTestFinished } from 'vitest';
 import { commandInputHash } from '../runtime/idempotent-command.js';
 import {
   createNanoHostHarnessRuntime,
-  openNanoHostAgentSessionBinding,
+  openNanoHostHarnessHandle,
 } from '../runtime/nanohost-harness-records.js';
 import {
   allocateNanoHostRuntimeTargetConnectionGeneration,
@@ -352,7 +352,7 @@ it('matches only the original materialized RuntimeTarget generation for a first 
       };
       prepareTestReadySandbox(sqlite, harness);
       createNanoHostHarnessRuntime({ sqlite }, harness);
-      openNanoHostAgentSessionBinding(
+      openNanoHostHarnessHandle(
         { sqlite },
         {
           bindingCompatibilityKey: 'd'.repeat(64),

@@ -10,7 +10,7 @@ import {
   claimNanoHostIdleSandboxDrain,
   createNanoHostHarnessRuntime,
   drainNanoHostHarnessAdmission,
-  openNanoHostAgentSessionBinding,
+  openNanoHostHarnessHandle,
   restoreNanoHostSandboxAdmissionIfSafe,
 } from '../runtime/nanohost-harness.js';
 import { recordWorkerBackendSessionMaterializing } from '../runtime/worker-backend-sessions.js';
@@ -300,7 +300,7 @@ async function fixture(capture = false, drain = true, idle = false) {
     bindings: [],
   };
   if (idle)
-    await openNanoHostAgentSessionBinding(owner, {
+    await openNanoHostHarnessHandle(owner, {
       bindingCompatibilityKey: 'b'.repeat(64),
       agentSessionId,
       harnessHandleId: 'restore-session-binding',

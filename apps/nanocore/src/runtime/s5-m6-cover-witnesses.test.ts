@@ -36,8 +36,8 @@ import {
 } from './execution-attempt-records.js';
 import {
   createNanoHostHarnessRuntime,
-  openNanoHostAgentSessionBinding,
-  readNanoHostThreadAgentSessionBinding,
+  openNanoHostHarnessHandle,
+  readNanoHostThreadHandleLaunch,
 } from './nanohost-harness.js';
 import {
   type AdmittedWorkerStorageAttachment,
@@ -228,10 +228,7 @@ async function createM6Root(registerCleanup: (fn: () => Promise<void>) => void, 
     },
     readThreadBinding(threadId: string) {
       return readAdmittedTestNanoHost(coreDb, (db) =>
-        readNanoHostThreadAgentSessionBinding(
-          { sqlite: db },
-          { workspaceId: DEMO_WORKSPACE_ID, threadId }
-        )
+        readNanoHostThreadHandleLaunch({ sqlite: db }, { workspaceId: DEMO_WORKSPACE_ID, threadId })
       );
     },
   };
@@ -266,7 +263,7 @@ describe('S5 Step 2: M6 cover, participant census, P4 four-guard audit, and purg
         sandboxRuntimeId: 'sandbox-runtime-s5-peer',
         timestamp: NOW,
       });
-      await openNanoHostAgentSessionBinding(root.harnessWriter(), {
+      await openNanoHostHarnessHandle(root.harnessWriter(), {
         bindingCompatibilityKey: '3'.repeat(64),
         agentSessionId: sessionA,
         harnessHandleId: 'binding-peer-a',
@@ -276,7 +273,7 @@ describe('S5 Step 2: M6 cover, participant census, P4 four-guard audit, and purg
         timestamp: NOW,
         workspaceId: DEMO_WORKSPACE_ID,
       });
-      await openNanoHostAgentSessionBinding(root.harnessWriter(), {
+      await openNanoHostHarnessHandle(root.harnessWriter(), {
         bindingCompatibilityKey: '4'.repeat(64),
         agentSessionId: sessionB,
         harnessHandleId: 'binding-peer-b',
@@ -607,7 +604,7 @@ describe('S5 Step 2: M6 cover, participant census, P4 four-guard audit, and purg
         sandboxRuntimeId: 'sandbox-runtime-s5-atomic',
         timestamp: NOW,
       });
-      await openNanoHostAgentSessionBinding(root.harnessWriter(), {
+      await openNanoHostHarnessHandle(root.harnessWriter(), {
         bindingCompatibilityKey: '7'.repeat(64),
         agentSessionId: sessionA,
         harnessHandleId: 'binding-s5-atomic',

@@ -43,7 +43,7 @@ import {
   createSchedulerExecutionAttempt,
   requireSchedulerExecutionAttempt,
 } from './execution-attempt-records.js';
-import { openNanoHostAgentSessionBinding } from './nanohost-harness.js';
+import { openNanoHostHarnessHandle } from './nanohost-harness.js';
 import { getSchedulerPreparationClaims } from './scheduler-dispatch-loop.js';
 import { getWorkerBackendSession } from './worker-backend-sessions.js';
 import { getWorkerCheckpoint, listExportableWorkerCheckpoints } from './worker-checkpoints.js';
@@ -142,7 +142,7 @@ async function failedStart(entry: 'conversation' | 'direct', provenance = false)
       stagingDirectoryRef: `server/runtime/worker-backend-sessions/${pkg.snapshotId}`,
       transientProviderInstanceId: null,
     }),
-    prepareAgentSessionContinuity: async () => 'absent',
+    prepareHarnessContinuity: async () => 'absent',
     materialize: async (_pkg, context) => {
       await context!.beforeMaterialization!();
       materialized.resolve();
@@ -1094,7 +1094,7 @@ describe('checkpoint-owned never-submitted failed start', () => {
             runtimeTargetId: anchor.runtimeTargetId,
             timestamp: f.attempt.createdAt,
           });
-          await openNanoHostAgentSessionBinding(nativeStorage.owner, {
+          await openNanoHostHarnessHandle(nativeStorage.owner, {
             harnessHandleId: 'pending-binding',
             harnessInstanceId: 'harness',
             agentSessionId: f.attempt.agentSessionId!,

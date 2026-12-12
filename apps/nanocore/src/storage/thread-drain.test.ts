@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { drizzle } from 'drizzle-orm/better-sqlite3';
 import { expect, it } from 'vitest';
-import { openNanoHostAgentSessionBinding } from '../runtime/nanohost-harness.js';
+import { openNanoHostHarnessHandle } from '../runtime/nanohost-harness.js';
 import {
   mutateAdmittedTestNanoHost,
   openAdmittedTestNanoHost,
@@ -97,7 +97,7 @@ it('S12 clears both Harness counts with the last binding and replays the same St
       runtimeTargetId: 'target',
       timestamp,
     });
-    await openNanoHostAgentSessionBinding(writer, {
+    await openNanoHostHarnessHandle(writer, {
       bindingCompatibilityKey: 'b'.repeat(64),
       agentSessionId: testEntityId('as', 'thread-stop'),
       harnessHandleId: 'binding',

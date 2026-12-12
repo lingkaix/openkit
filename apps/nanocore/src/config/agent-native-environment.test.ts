@@ -11,7 +11,7 @@ import type { AuthVariables } from '../auth/middleware.js';
 import { registerOperationJsonRoutes } from '../operation-json-routes.js';
 import {
   createNanoHostHarnessRuntime,
-  openNanoHostAgentSessionBinding,
+  openNanoHostHarnessHandle,
   prepareNanoHostHarnessOperation,
 } from '../runtime/nanohost-harness-records.js';
 import {
@@ -233,7 +233,7 @@ describe('Agent public native environment administration', () => {
     const environment = f.service.view(actor, f.fileId).desired;
     expect(() =>
       f.native.setup((sqlite) =>
-        openNanoHostAgentSessionBinding(
+        openNanoHostHarnessHandle(
           { sqlite },
           {
             agentSessionId: 'as_00000000-0000-7000-8000-000000000004',
@@ -266,7 +266,7 @@ describe('Agent public native environment administration', () => {
           nativeEnvironment: { agentId: 'agent_native', ...environment },
           timestamp: now,
         };
-        openNanoHostAgentSessionBinding({ sqlite }, handle);
+        openNanoHostHarnessHandle({ sqlite }, handle);
         joinSandboxParticipantInTransaction(sqlite, {
           ...handle,
           sandboxRuntimeId: runtime.sandboxRuntimeId,

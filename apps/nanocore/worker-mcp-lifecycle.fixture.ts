@@ -874,7 +874,7 @@ export async function assertCapturedOutcome(
     const preparationFailure = new Error('Transient pending outcome preparation failure');
     const preparationFault = transientPreparation
       ? vi
-          .spyOn(workerLifecycleRuntime.turnExecutor, 'prepareAgentSessionForTurn')
+          .spyOn(workerLifecycleRuntime.turnExecutor, 'prepareLaunchForTurn')
           .mockRejectedValue(preparationFailure)
       : undefined;
     const providerFault =

@@ -310,7 +310,7 @@ export function applyControlHarnessLifecycle(
           records.isNanoHostHarnessIngressClosed(admitted.coreDb, owner, input.harnessInstanceId)
         )
           throw new Error('NanoHost Harness is not accepting new work.');
-        records.openNanoHostAgentSessionBinding(owner, presentControlFacts(input));
+        records.openNanoHostHarnessHandle(owner, presentControlFacts(input));
         return null;
       case 'measured-identity.copy':
         records.copyNanoHostMeasuredHarnessIdentity(owner, input);

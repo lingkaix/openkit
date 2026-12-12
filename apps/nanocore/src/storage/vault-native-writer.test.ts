@@ -5,7 +5,7 @@ import { allocateEntityId } from '@openkit/protocol';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   createNanoHostHarnessRuntime,
-  openNanoHostAgentSessionBinding,
+  openNanoHostHarnessHandle,
 } from '../runtime/nanohost-harness.js';
 import { openAdmittedTestNanoHost } from '../test-support/admitted-nanohost.js';
 import { TEST_CREATE_RECEIPT_STORE_ID } from '../test-support/stock-nanohost-peer.js';
@@ -250,7 +250,7 @@ describe('Vault credential writer native transitions', () => {
         runtimeTargetId: target.targetId,
         timestamp: clock,
       });
-      await openNanoHostAgentSessionBinding(admitted.owner, {
+      await openNanoHostHarnessHandle(admitted.owner, {
         bindingCompatibilityKey: 'b'.repeat(64),
         agentSessionId,
         harnessHandleId: 'writer-session-binding',

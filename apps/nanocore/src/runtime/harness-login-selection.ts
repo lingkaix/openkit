@@ -48,7 +48,7 @@ import {
   requireSchedulerExecutionAttempt,
 } from './execution-attempt-records.js';
 import { selectThreadNativeResumeSource } from './native-resume-selection.js';
-import type { PrepareAgentSessionForTurnInput } from './types.js';
+import type { PrepareLaunchForTurnInput } from './types.js';
 import { getWorkerBackendSession } from './worker-backend-session-records.js';
 import {
   assertCredentialGrantShapeMatchesDeclaration,
@@ -154,7 +154,7 @@ export function assertPreparedHarnessLoginThread(
   if (!isDeepStrictEqual(current, expected)) throw unavailable();
 }
 
-function readLogin(coreDb: CoreDb, input: PrepareAgentSessionForTurnInput): HarnessLoginThreadRead {
+function readLogin(coreDb: CoreDb, input: PrepareLaunchForTurnInput): HarnessLoginThreadRead {
   const db = openAdmittedWorkspaceReadDb(coreDb.dataRoot, workspaceIdForOwner(input.turn.owner));
   try {
     return readHarnessLoginThread(db, input.turn.threadId);
@@ -175,7 +175,7 @@ function unavailable(): TurnStartValidationError {
 /** Candidate reads start with a reviewed grant for this exact execution, never User inventory. */
 function candidates(
   coreDb: CoreDb,
-  input: PrepareAgentSessionForTurnInput,
+  input: PrepareLaunchForTurnInput,
   declaration: AgentEnvironmentCredentialDeclaration,
   sessionIds: readonly string[],
   threadLogin: NativeThreadLogin | null,
@@ -288,7 +288,7 @@ function candidates(
 /** Freezes one target after predecessor terminality and before metadata AEP planning. */
 export function prepareHarnessLoginSelection(
   coreDb: CoreDb,
-  input: PrepareAgentSessionForTurnInput,
+  input: PrepareLaunchForTurnInput,
   predecessor: AgentEnvironmentPackage | null,
   refreshBusy: (referenceId: string) => boolean,
   now: string
@@ -443,7 +443,7 @@ export function prepareHarnessLoginSelection(
 /** Revalidates the selected identity and current account evidence; never runs the selector again. */
 export function assertPreparedHarnessLoginSelection(
   coreDb: CoreDb,
-  input: PrepareAgentSessionForTurnInput,
+  input: PrepareLaunchForTurnInput,
   selection: PreparedHarnessLoginSelection,
   agentSessionId: string,
   refreshBusy: (referenceId: string) => boolean,

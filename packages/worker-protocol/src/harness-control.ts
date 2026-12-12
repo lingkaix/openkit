@@ -120,7 +120,7 @@ export const HarnessRuntimeEnvironmentSchema = z
   )
   .refine((value) => Object.keys(value).length <= 128);
 
-const AgentSessionSelectorShape = {
+const HarnessSessionSelectorShape = {
   agentSessionId: AgentSessionIdSchema,
   harnessHandleId: HarnessIdentitySchema,
 };
@@ -128,7 +128,7 @@ const AgentSessionSelectorShape = {
 /** `session.open` fields NanoCore queues; the two loopback credentials are minted at dispatch. */
 const HarnessSessionOpenQueuedBodyCoreSchema = z
   .object({
-    ...AgentSessionSelectorShape,
+    ...HarnessSessionSelectorShape,
     adapterId: HarnessIdentitySchema,
     maxActiveTurns: z.number().int().positive().max(Number.MAX_SAFE_INTEGER).optional(),
     nativeEnvironment: NativeEnvironmentValuesSchema.optional(),
@@ -143,7 +143,7 @@ const HarnessSessionOpenQueuedBodyCoreSchema = z
 /** `turn.start` fields NanoCore queues; the three upstream route tokens are minted at dispatch. */
 const HarnessTurnStartQueuedBodyCoreSchema = z
   .object({
-    ...AgentSessionSelectorShape,
+    ...HarnessSessionSelectorShape,
     aepRef: HarnessIdentitySchema,
     contextPackageId: HarnessIdentitySchema,
     contextRef: HarnessIdentitySchema,
@@ -184,7 +184,7 @@ const HarnessTurnStartBodyCoreSchema = HarnessTurnStartQueuedBodyCoreSchema.exte
 /** Reference-only retained instruction; text is materialized from the original Item at dispatch. */
 export const HarnessTurnSteerQueuedBodySchema = z
   .object({
-    ...AgentSessionSelectorShape,
+    ...HarnessSessionSelectorShape,
     workspaceId: WorkspaceIdSchema,
     threadId: ThreadIdSchema,
     turnId: TurnIdSchema,
@@ -212,7 +212,7 @@ export const HarnessTurnSteerBodySchema = HarnessTurnSteerQueuedBodySchema.exten
 export type HarnessTurnSteerBody = z.infer<typeof HarnessTurnSteerBodySchema>;
 
 /** Exact `session.inspect` and `session.close` body. */
-const HarnessSessionSelectorBodyCoreSchema = z.object(AgentSessionSelectorShape).strict();
+const HarnessSessionSelectorBodyCoreSchema = z.object(HarnessSessionSelectorShape).strict();
 const HarnessPreBindObservationSchema = z.strictObject({
   bootId: HarnessIdentitySchema,
   participantId: HarnessIdentitySchema,
@@ -233,7 +233,7 @@ const HarnessPreBindObservationSchema = z.strictObject({
 /** Exact `turn.interrupt` body; the purpose is never inferred and has one value. */
 const HarnessTurnInterruptBodyCoreSchema = z
   .object({
-    ...AgentSessionSelectorShape,
+    ...HarnessSessionSelectorShape,
     leaseId: HarnessIdentitySchema,
     purpose: z.literal('interrupt'),
     turnId: TurnIdSchema,

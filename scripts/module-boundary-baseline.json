@@ -193,7 +193,7 @@
     "apps/nanocore/src/agents/workspace-workers.ts": {
       "apps/nanocore/src/auth/operation-authorizer.ts|isCurrentDeploymentAdministrator": 1,
       "apps/nanocore/src/auth/thread-visibility.ts|isThreadVisible": 1,
-      "apps/nanocore/src/capability/usage-ledger.ts|readLatestCurrentAgentSessionLlmUsage": 1,
+      "apps/nanocore/src/capability/usage-ledger.ts|readLatestCurrentLaunchLlmUsage": 1,
       "apps/nanocore/src/lib/store.ts|FsStore": 1,
       "apps/nanocore/src/lib/store.ts|StoreRecordNotFoundError": 1,
       "apps/nanocore/src/operation-composition.ts|OperationInvocationDependencies": 1,
@@ -3311,7 +3311,7 @@
       "apps/nanocore/src/runtime/execution-attempt-records.ts|readSchedulerRetirementSelectionContext": 1,
       "apps/nanocore/src/runtime/execution-attempt-records.ts|requireSchedulerExecutionAttempt": 1,
       "apps/nanocore/src/runtime/native-resume-selection.ts|selectThreadNativeResumeSource": 1,
-      "apps/nanocore/src/runtime/types.ts|PrepareAgentSessionForTurnInput": 1,
+      "apps/nanocore/src/runtime/types.ts|PrepareLaunchForTurnInput": 1,
       "apps/nanocore/src/runtime/worker-backend-session-records.ts|getWorkerBackendSession": 1,
       "apps/nanocore/src/runtime/worker-governance-backend.ts|WorkerGovernanceNativeResume": 1,
       "apps/nanocore/src/storage/control-store-product-records.ts|readProduct": 1,
@@ -3404,7 +3404,7 @@
       "apps/nanocore/src/storage/db.ts|WorkspaceDb": 1,
       "apps/nanocore/src/storage/db.ts|readWorkspaceLifecycle": 1,
       "apps/nanocore/src/storage/nanohost-observation.ts|requireNanoHostObservation": 1,
-      "apps/nanocore/src/storage/workspace-file-records.ts|AgentSessionRetainedStorageSchema": 1
+      "apps/nanocore/src/storage/workspace-file-records.ts|LaunchRetainedStorageSchema": 1
     },
     "apps/nanocore/src/runtime/nanohost-harness.ts": {
       "apps/nanocore/src/runtime/nanohost-runtime-target-records.ts|NanoHostRuntimeTargetRecord": 1,
@@ -4191,7 +4191,7 @@
       "apps/nanocore/src/storage/nanohost-observation.ts|requireNanoHostObservation": 1,
       "apps/nanocore/src/storage/work-observations.ts|readWorkObservationTurnBinding": 1,
       "apps/nanocore/src/storage/work-observations.ts|readWorkspaceObservationCutoff": 1,
-      "apps/nanocore/src/storage/workspace-file-records.ts|AgentSessionRetainedStorageSchema": 1,
+      "apps/nanocore/src/storage/workspace-file-records.ts|LaunchRetainedStorageSchema": 1,
       "apps/nanocore/src/telemetry.ts|withLifecycleStageTelemetry": 1,
       "apps/nanocore/src/vault-injection-plans.ts|getVaultInjectionPlan": 1,
       "apps/nanocore/src/vault-injection-receipts.ts|CreateVaultInjectionReceiptInput": 1,

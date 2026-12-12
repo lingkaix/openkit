@@ -106,9 +106,9 @@ import { readOriginalNanoHostEffectCensus } from './nanohost-create-journal.js';
 import { readCreateReceiptSubject } from './nanohost-create-settlement.js';
 import { nanoHostIncarnationIdFromBackendSessionId } from './nanohost-effect-identity.js';
 import {
-  inspectNanoHostAgentSessionContinuity,
+  inspectNanoHostHarnessContinuity,
   NANO_HOST_HARNESS_RESULT_BUDGET_MS,
-  readNanoHostThreadAgentSessionBinding,
+  readNanoHostThreadHandleLaunch,
 } from './nanohost-harness-records.js';
 import { getNanoHostRuntimeTarget } from './nanohost-runtime-target.js';
 import type { NanoHostSessionEffectRequest } from './nanohost-session-dispatch.js';
@@ -774,7 +774,7 @@ describe('Astra custody original retirement regressions', () => {
       expect(f.participant(a.agentSessionId)?.state).toBe('disposed');
       expect(
         readAdmittedTestNanoHost(f.coreDb, (sqlite) =>
-          readNanoHostThreadAgentSessionBinding({ sqlite }, a.entry)
+          readNanoHostThreadHandleLaunch({ sqlite }, a.entry)
         )?.agentSessionId
       ).toBe(b.agentSessionId);
       await revokeVaultGrant(f.coreDb, { grantId });
@@ -1060,7 +1060,7 @@ describe('Astra custody original retirement regressions', () => {
               };
               const continuity = vi.spyOn(
                 f.native.executor.executionBackend!,
-                'prepareAgentSessionContinuity'
+                'prepareHarnessContinuity'
               );
               const creates = f.effects('sandbox.create').length;
               const requester =
@@ -1439,7 +1439,7 @@ describe('custody warm participant switch witnesses', () => {
       const incarnation = fixture.incarnationOf(a.attempt.attemptId);
       await a.complete();
       const { binding, session } = readAdmittedTestNanoHost(fixture.coreDb, (sqlite) => ({
-        binding: inspectNanoHostAgentSessionContinuity(
+        binding: inspectNanoHostHarnessContinuity(
           fixture.coreDb,
           {
             workspaceId: a.entry.workspaceId,

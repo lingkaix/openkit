@@ -32,7 +32,7 @@ import {
 import {
   createNanoHostHarnessRuntime,
   deriveNanoHostBindingCompatibilityKey,
-  openNanoHostAgentSessionBinding,
+  openNanoHostHarnessHandle,
 } from '../runtime/nanohost-harness.js';
 import { readScheduledAdmissionText } from '../runtime/scheduler-dispatch-input.js';
 import {
@@ -612,7 +612,7 @@ describe('D0-3 actual next-boot admission', () => {
           imageDigest: `sha256:${'f'.repeat(64)}`,
           timestamp: now,
         });
-        await openNanoHostAgentSessionBinding(native.owner, {
+        await openNanoHostHarnessHandle(native.owner, {
           bindingCompatibilityKey: deriveNanoHostBindingCompatibilityKey({
             adapterId,
             adapterVersion,

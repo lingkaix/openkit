@@ -2080,12 +2080,12 @@ describe('SimulatedTurnExecutor', () => {
       workspaceCwd: null,
       workspaceRoots: [],
     };
-    const firstPrepared = await executor.prepareAgentSessionForTurn(store, firstPreparation);
+    const firstPrepared = await executor.prepareLaunchForTurn(store, firstPreparation);
     bindSchedulerExecutionAttemptSession(coreDb, {
       attemptId: firstAttempt.attemptId,
       agentSessionId: firstPrepared.agentSessionId,
     });
-    await executor.commitPreparedAgentSessionForTurn(store, {
+    await executor.commitPreparedLaunchForTurn(store, {
       attemptId: firstAttempt.attemptId,
       preparation: firstPreparation,
       prepared: firstPrepared,
@@ -2153,12 +2153,12 @@ describe('SimulatedTurnExecutor', () => {
       workspaceCwd: null,
       workspaceRoots: [],
     };
-    const selectedPrepared = await executor.prepareAgentSessionForTurn(store, selectedPreparation);
+    const selectedPrepared = await executor.prepareLaunchForTurn(store, selectedPreparation);
     bindSchedulerExecutionAttemptSession(coreDb, {
       attemptId: selectedAttempt.attemptId,
       agentSessionId: selectedPrepared.agentSessionId,
     });
-    await executor.commitPreparedAgentSessionForTurn(store, {
+    await executor.commitPreparedLaunchForTurn(store, {
       attemptId: selectedAttempt.attemptId,
       preparation: selectedPreparation,
       prepared: selectedPrepared,
@@ -2274,12 +2274,12 @@ describe('SimulatedTurnExecutor', () => {
       workspaceCwd: null,
       workspaceRoots: [],
     };
-    const artifactPrepared = await executor.prepareAgentSessionForTurn(store, artifactPreparation);
+    const artifactPrepared = await executor.prepareLaunchForTurn(store, artifactPreparation);
     bindSchedulerExecutionAttemptSession(coreDb, {
       attemptId: artifactAttempt.attemptId,
       agentSessionId: artifactPrepared.agentSessionId,
     });
-    await executor.commitPreparedAgentSessionForTurn(store, {
+    await executor.commitPreparedLaunchForTurn(store, {
       attemptId: artifactAttempt.attemptId,
       preparation: artifactPreparation,
       prepared: artifactPrepared,
@@ -2468,7 +2468,7 @@ describe('SimulatedTurnExecutor', () => {
       throw new Error('Governed remote Git fixture has no controlled peer.');
     }
     const executor = native.executor;
-    const prepareSpy = vi.spyOn(executor, 'prepareAgentSessionForTurn');
+    const prepareSpy = vi.spyOn(executor, 'prepareLaunchForTurn');
     const startSpy = vi.mocked(executor.startTurn);
     const closeouts = vi.spyOn(productTurnStart, 'observeTurnAdmission');
 
@@ -2549,7 +2549,7 @@ describe('SimulatedTurnExecutor', () => {
       commit: REMOTE_GIT_COMMIT,
       url: REMOTE_GIT_URL,
     });
-    const prepareSpy = vi.spyOn(executor, 'prepareAgentSessionForTurn');
+    const prepareSpy = vi.spyOn(executor, 'prepareLaunchForTurn');
     const startSpy = vi.spyOn(executor, 'startTurn');
     try {
       let thrown: unknown;
@@ -2654,7 +2654,7 @@ describe('SimulatedTurnExecutor', () => {
         vaultGrantRef,
         true
       );
-      const prepareSpy = vi.spyOn(executor, 'prepareAgentSessionForTurn');
+      const prepareSpy = vi.spyOn(executor, 'prepareLaunchForTurn');
       const startSpy = vi.spyOn(executor, 'startTurn');
       const turnsBefore = structuredClone(
         store.listThreadTurns(

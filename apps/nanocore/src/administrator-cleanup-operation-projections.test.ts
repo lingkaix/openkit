@@ -41,7 +41,7 @@ import {
   writeExecutionJournalIntent,
 } from './runtime/execution-journal.js';
 import type { ExecutionInvocation, ExecutionJournalRef } from './runtime/execution-step-journal.js';
-import { openNanoHostAgentSessionBinding } from './runtime/nanohost-harness.js';
+import { openNanoHostHarnessHandle } from './runtime/nanohost-harness.js';
 import { getWorkerBackendSession } from './runtime/worker-backend-session-records.js';
 import { createWorkerStorageBinding } from './runtime/worker-storage-binding-records.js';
 import {
@@ -394,7 +394,7 @@ async function populateRuntime(f: Fixture, execution: ReturnType<typeof attempt>
     runtimeTargetId: TARGET,
     timestamp: CREATED,
   });
-  await openNanoHostAgentSessionBinding(f.nanoHostStorage.value.owner, {
+  await openNanoHostHarnessHandle(f.nanoHostStorage.value.owner, {
     bindingCompatibilityKey: 'b'.repeat(64),
     agentSessionId: execution.agentSessionId!,
     harnessHandleId: 'binding_cleanup',

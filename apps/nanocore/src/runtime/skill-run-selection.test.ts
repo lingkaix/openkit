@@ -114,7 +114,7 @@ async function fixture(explicitSetupVersion = true) {
   await admitTestNativeEnvironmentForRoot(coreDb, manifest);
   await recordTestNativeRuntimeTarget(coreDb);
   const executor = new SimulatedTurnExecutor({ coreDb });
-  const prepare = vi.spyOn(executor, 'prepareAgentSessionForTurn');
+  const prepare = vi.spyOn(executor, 'prepareLaunchForTurn');
   const submit = vi.spyOn(executor, 'submit');
   const app = createApp({
     dataRoot,

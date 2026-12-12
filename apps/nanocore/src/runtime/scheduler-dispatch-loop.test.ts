@@ -85,10 +85,10 @@ import {
   runSchedulerRestartRecovery,
 } from './scheduler-restart-recovery.js';
 import type {
-  CommitPreparedAgentSessionForTurnInput,
-  PrepareAgentSessionForTurnInput,
-  PreparedAgentSessionForTurn,
-  PreparedCurrentAgentSession,
+  CommitPreparedLaunchForTurnInput,
+  PreparedLaunchForTurn,
+  PrepareLaunchForTurnInput,
+  ReleasedResident,
   TurnStartRuntimeContext,
 } from './types';
 import { recordWorkerBackendSessionMaterializing } from './worker-backend-sessions';
@@ -141,13 +141,13 @@ class RecordingTurnExecutor extends SimulatedTurnExecutor {
 
   /** Only the executor models a released resident. The Store owns no Worker identities. */
   public resident?: Pick<
-    PreparedCurrentAgentSession,
+    ReleasedResident,
     'agentId' | 'id' | 'threadId' | 'sessionCompatibilityKey'
   >;
-  public async prepareAgentSessionForTurn(
+  public async prepareLaunchForTurn(
     _store: FsStore,
-    input: PrepareAgentSessionForTurnInput
-  ): Promise<PreparedAgentSessionForTurn> {
+    input: PrepareLaunchForTurnInput
+  ): Promise<PreparedLaunchForTurn> {
     this.prepareCalls.push({ threadId: input.turn.threadId, turnId: input.turn.id });
     const current = this.resident?.threadId === input.turn.threadId ? this.resident : undefined;
     const resolveKey = (agentSessionId: string) =>
@@ -173,21 +173,21 @@ class RecordingTurnExecutor extends SimulatedTurnExecutor {
 
     if (current) {
       const sessionCompatibilityKey = resolveKey(current.id);
-      const currentAgentSession = { id: current.id, agentId: current.agentId };
+      const currentResident = { id: current.id, agentId: current.agentId };
       if (
         current.agentId === input.agentSetup.manifest.id &&
         current.sessionCompatibilityKey === sessionCompatibilityKey
       ) {
         return {
           agentSessionId: current.id,
-          currentAgentSession,
+          currentResident,
           replacementRequired: false,
           sessionCompatibilityKey,
         };
       }
       return {
         agentSessionId: input.freshAgentSessionId,
-        currentAgentSession,
+        currentResident,
         replacementRequired: true,
         sessionCompatibilityKey: resolveKey(input.freshAgentSessionId),
       };
@@ -195,19 +195,19 @@ class RecordingTurnExecutor extends SimulatedTurnExecutor {
 
     return {
       agentSessionId: input.freshAgentSessionId,
-      currentAgentSession: null,
+      currentResident: null,
       replacementRequired: false,
       sessionCompatibilityKey: resolveKey(input.freshAgentSessionId),
     };
   }
 
   /** Commits only an exact prepared replacement after scheduler dispatch. */
-  public async commitPreparedAgentSessionForTurn(
+  public async commitPreparedLaunchForTurn(
     _store: FsStore,
-    input: CommitPreparedAgentSessionForTurnInput
+    input: CommitPreparedLaunchForTurnInput
   ): Promise<undefined> {
     if (input.prepared.replacementRequired) {
-      const predecessor = input.prepared.currentAgentSession;
+      const predecessor = input.prepared.currentResident;
       if (!predecessor) throw new Error('Prepared replacement has no predecessor.');
       if (this.resident?.id !== predecessor.id)
         throw new Error('Prepared predecessor changed before commit.');
@@ -1261,9 +1261,9 @@ describe('scheduler dispatch loop', () => {
               409
             )
           : new Error(`Shared ${outcome} failure`);
-      const prepare = executor.prepareAgentSessionForTurn.bind(executor);
+      const prepare = executor.prepareLaunchForTurn.bind(executor);
       let preparations = 0;
-      executor.prepareAgentSessionForTurn = async (ownerStore, preparation) => {
+      executor.prepareLaunchForTurn = async (ownerStore, preparation) => {
         preparations += 1;
         if (outcome !== 'acquisition') await gate.promise;
         if (outcome === 'transient' || outcome === 'deterministic') throw failure;
@@ -1505,7 +1505,7 @@ describe('scheduler dispatch loop', () => {
       const gate = Promise.withResolvers<void>();
       const failure = new Error('FOREIGN-PRIVATE preparation diagnostics');
       let preparations = 0;
-      executor.prepareAgentSessionForTurn = async () => {
+      executor.prepareLaunchForTurn = async () => {
         preparations += 1;
         await gate.promise;
         throw failure;
@@ -1688,7 +1688,7 @@ describe('scheduler dispatch loop', () => {
           return carried ? effect(requestOrConnection, carried) : effect(request);
         }
       );
-    const prepare = vi.spyOn(native.executor, 'prepareAgentSessionForTurn');
+    const prepare = vi.spyOn(native.executor, 'prepareLaunchForTurn');
     const admit = (entry: typeof firstEntry, label: string) => {
       const agentSessionId = testEntityId('as', `image_fifo_${label}`);
       return native.admitTurn(entry, {
@@ -1779,8 +1779,8 @@ describe('scheduler dispatch loop', () => {
       const returned = Promise.withResolvers<void>();
       const heldTurnId = testEntityId('tu', 'preparation_deadline_held');
       const readyTurnId = testEntityId('tu', 'preparation_deadline_ready');
-      const prepare = executor.prepareAgentSessionForTurn.bind(executor);
-      executor.prepareAgentSessionForTurn = async (owner, input) => {
+      const prepare = executor.prepareLaunchForTurn.bind(executor);
+      executor.prepareLaunchForTurn = async (owner, input) => {
         if (input.turn.id !== heldTurnId) return prepare(owner, input);
         entered.resolve();
         await gate.promise;
@@ -1909,9 +1909,9 @@ describe('scheduler dispatch loop', () => {
       const manifest = agentManifest();
       const gate = Promise.withResolvers<void>();
       const entered = Promise.withResolvers<void>();
-      const prepare = executor.prepareAgentSessionForTurn.bind(executor);
+      const prepare = executor.prepareLaunchForTurn.bind(executor);
       let preparations = 0;
-      executor.prepareAgentSessionForTurn = async (ownerStore, preparation) => {
+      executor.prepareLaunchForTurn = async (ownerStore, preparation) => {
         preparations += 1;
         if (preparation.turn.id === testEntityId('tu', 'turn_claim_first')) {
           entered.resolve();
@@ -2080,8 +2080,8 @@ describe('scheduler dispatch loop', () => {
           })
         );
         if (failureStage === 'queue-race') {
-          const prepare = turnExecutor.prepareAgentSessionForTurn.bind(turnExecutor);
-          turnExecutor.prepareAgentSessionForTurn = async (ownerStore, preparation) => {
+          const prepare = turnExecutor.prepareLaunchForTurn.bind(turnExecutor);
+          turnExecutor.prepareLaunchForTurn = async (ownerStore, preparation) => {
             expect(preparation.turn.id).toBe(testEntityId('tu', 'turn_foreign_race'));
             const prepared = await prepare(ownerStore, preparation);
             cancelSchedulerAdmissionEntry(coreDb, {
@@ -2173,9 +2173,9 @@ describe('scheduler dispatch loop', () => {
         'ws_00000000-0000-7000-8000-000000000001',
         'Later Thread'
       );
-      const prepare = turnExecutor.prepareAgentSessionForTurn.bind(turnExecutor);
+      const prepare = turnExecutor.prepareLaunchForTurn.bind(turnExecutor);
       let ownQueueEntryId = '';
-      turnExecutor.prepareAgentSessionForTurn = async (ownerStore, preparation) => {
+      turnExecutor.prepareLaunchForTurn = async (ownerStore, preparation) => {
         const prepared = await prepare(ownerStore, preparation);
         const own = listSchedulerAdmissionEntriesForWorkspace(coreDb, {
           workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
@@ -2281,7 +2281,7 @@ describe('scheduler dispatch loop', () => {
           throw failure;
         };
       } else {
-        turnExecutor.prepareAgentSessionForTurn = async (_store, preparation) => {
+        turnExecutor.prepareLaunchForTurn = async (_store, preparation) => {
           expect(preparation.turn.id).toBe(testEntityId('tu', 'turn_other_failure'));
           throw failure;
         };
@@ -2388,9 +2388,9 @@ describe('scheduler dispatch loop', () => {
       const thread = await store.createThread(workspace.id, 'Later Foreign Thread');
       const requestId = '00000000-0000-4000-8000-00000000f126';
       const privateText = 'FOREIGN-PRIVATE queue_later_foreign';
-      const prepare = turnExecutor.prepareAgentSessionForTurn.bind(turnExecutor);
+      const prepare = turnExecutor.prepareLaunchForTurn.bind(turnExecutor);
       let ownPreparationRan = false;
-      turnExecutor.prepareAgentSessionForTurn = async (ownerStore, preparation) => {
+      turnExecutor.prepareLaunchForTurn = async (ownerStore, preparation) => {
         expect(workspaceIdForOwner(preparation.turn.owner)).toBe(
           'ws_00000000-0000-7000-8000-000000000001'
         );
@@ -2499,7 +2499,7 @@ describe('scheduler dispatch loop', () => {
       const turnExecutor = await RecordingTurnExecutor.create(coreDb, separateHandle);
       const manifest = agentManifest();
       const failure = new TurnStartValidationError('recovery_required', 'Own commit failed', 503);
-      turnExecutor.commitPreparedAgentSessionForTurn = async (_store, input) => {
+      turnExecutor.commitPreparedLaunchForTurn = async (_store, input) => {
         expect(['open', 'closing']).toContain(
           executionAttempts(coreDb).find((attempt) => attempt.attempt_id === input.attemptId)?.phase
         );
@@ -2575,7 +2575,7 @@ describe('scheduler dispatch loop', () => {
           throw failure;
         };
       } else {
-        turnExecutor.prepareAgentSessionForTurn = async () => {
+        turnExecutor.prepareLaunchForTurn = async () => {
           throw failure;
         };
       }
@@ -2752,7 +2752,7 @@ describe('scheduler dispatch loop', () => {
         'The active predecessor requires recovery before replacement.',
         409
       );
-      turnExecutor.prepareAgentSessionForTurn = async () => {
+      turnExecutor.prepareLaunchForTurn = async () => {
         throw failure;
       };
       const snapshot = createInMemoryRuntimeConfigSnapshot({
@@ -2841,8 +2841,8 @@ describe('scheduler dispatch loop', () => {
       });
       const turnExecutor = await RecordingTurnExecutor.create(coreDb, separateHandle);
       const manifest = agentManifest();
-      const prepare = turnExecutor.prepareAgentSessionForTurn.bind(turnExecutor);
-      turnExecutor.prepareAgentSessionForTurn = async (ownerStore, preparation) => {
+      const prepare = turnExecutor.prepareLaunchForTurn.bind(turnExecutor);
+      turnExecutor.prepareLaunchForTurn = async (ownerStore, preparation) => {
         const prepared = await prepare(ownerStore, preparation);
         coreDb.sqlite
           .prepare(
@@ -2907,7 +2907,7 @@ describe('scheduler dispatch loop', () => {
     const turnExecutor = await RecordingTurnExecutor.create(coreDb);
     const manifest = agentManifest();
     const failure = new Error('Own transient preparation failure');
-    turnExecutor.prepareAgentSessionForTurn = async () => {
+    turnExecutor.prepareLaunchForTurn = async () => {
       throw failure;
     };
     const cancel = vi
@@ -3109,8 +3109,8 @@ describe('scheduler dispatch loop', () => {
       };
       const acquire = attemptCommands.createSchedulerExecutionAttempt;
       const acquired = vi.spyOn(attemptCommands, 'createSchedulerExecutionAttempt');
-      const prepare = executor.prepareAgentSessionForTurn.bind(executor);
-      const prepared = vi.spyOn(executor, 'prepareAgentSessionForTurn');
+      const prepare = executor.prepareLaunchForTurn.bind(executor);
+      const prepared = vi.spyOn(executor, 'prepareLaunchForTurn');
       const submit = vi.spyOn(executor, 'submit');
       if (stage === 'queued') deny();
       if (stage === 'attempt-acquisition')
@@ -3341,15 +3341,15 @@ describe('scheduler dispatch loop', () => {
           )
           .run(new Date().toISOString(), 'token_admin_race');
       if (revocationStage === 'prepare') {
-        const original = turnExecutor.prepareAgentSessionForTurn.bind(turnExecutor);
-        turnExecutor.prepareAgentSessionForTurn = async (...args) => {
+        const original = turnExecutor.prepareLaunchForTurn.bind(turnExecutor);
+        turnExecutor.prepareLaunchForTurn = async (...args) => {
           const prepared = await original(...args);
           revoke();
           return prepared;
         };
       } else {
-        const original = turnExecutor.commitPreparedAgentSessionForTurn.bind(turnExecutor);
-        turnExecutor.commitPreparedAgentSessionForTurn = async (...args) => {
+        const original = turnExecutor.commitPreparedLaunchForTurn.bind(turnExecutor);
+        turnExecutor.commitPreparedLaunchForTurn = async (...args) => {
           const committed = await original(...args);
           revoke();
           return committed;
@@ -3441,7 +3441,7 @@ describe('scheduler dispatch loop', () => {
         threadId: 'th_00000000-0000-7000-8000-000000000001',
       };
       turnExecutor.resident = predecessor;
-      const commit = vi.spyOn(turnExecutor, 'commitPreparedAgentSessionForTurn');
+      const commit = vi.spyOn(turnExecutor, 'commitPreparedLaunchForTurn');
       try {
         await setup(coreDb, store);
         const candidate = await createTestQueueEntry(coreDb, {
@@ -3735,7 +3735,7 @@ describe('scheduler dispatch loop', () => {
       workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
     });
     const turnExecutor = await RecordingTurnExecutor.create(coreDb);
-    turnExecutor.commitPreparedAgentSessionForTurn = async () => {
+    turnExecutor.commitPreparedLaunchForTurn = async () => {
       throw new Error('prepared AgentSession changed');
     };
 

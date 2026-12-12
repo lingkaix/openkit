@@ -37,9 +37,9 @@ import { raiseRecordedPendingRequest } from './runtime/pending-request-flow.js';
 import * as productTurnOwners from './runtime/product-turn-start.js';
 import { startSchedulerDispatchRetryService } from './runtime/scheduler-dispatch-service.js';
 import type {
-  CommitPreparedAgentSessionForTurnInput,
-  PrepareAgentSessionForTurnInput,
-  PreparedAgentSessionForTurn,
+  CommitPreparedLaunchForTurnInput,
+  PreparedLaunchForTurn,
+  PrepareLaunchForTurnInput,
   TurnCommandRuntimeContext,
   TurnExecutor,
   TurnStartRuntimeContext,
@@ -123,13 +123,13 @@ class RecordingTurnExecutor implements TurnExecutor {
    * @param input Static AEP inputs for the future Turn.
    * @returns Fresh AgentSession identity and compatibility key.
    */
-  public async prepareAgentSessionForTurn(
+  public async prepareLaunchForTurn(
     _store: FsStore,
-    input: PrepareAgentSessionForTurnInput
-  ): Promise<PreparedAgentSessionForTurn> {
+    input: PrepareLaunchForTurnInput
+  ): Promise<PreparedLaunchForTurn> {
     if (!this.executionBackend)
       throw new Error('Recording fixture has no configured Core backend.');
-    return this.executionBackend.prepareAgentSessionForTurn(_store, input);
+    return this.executionBackend.prepareLaunchForTurn(_store, input);
   }
 
   /**
@@ -138,13 +138,13 @@ class RecordingTurnExecutor implements TurnExecutor {
    * @param _store Store mutated by replacement commits; unused here.
    * @param _input Prepared decision retained after lease acquisition.
    */
-  public async commitPreparedAgentSessionForTurn(
+  public async commitPreparedLaunchForTurn(
     _store: FsStore,
-    _input: CommitPreparedAgentSessionForTurnInput
+    _input: CommitPreparedLaunchForTurnInput
   ): Promise<void> {
     if (!this.executionBackend)
       throw new Error('Recording fixture has no configured Core backend.');
-    await this.executionBackend.commitPreparedAgentSessionForTurn(_store, _input);
+    await this.executionBackend.commitPreparedLaunchForTurn(_store, _input);
   }
 
   /**
@@ -1074,7 +1074,7 @@ describe('generic turn routes', () => {
         // A recoverable catalog gap cannot make an independent input-bound refusal retryable.
         manifest.models.preferredLogicalModelId = 'unavailable-model';
       }
-      const prepare = vi.spyOn(executor, 'prepareAgentSessionForTurn');
+      const prepare = vi.spyOn(executor, 'prepareLaunchForTurn');
       if (failure === 'transient') {
         // Identical text is not evidence of deterministic manifest resolution failure.
         prepare.mockRejectedValue(
@@ -1683,7 +1683,7 @@ describe('Core Turn durable admission response', () => {
       );
       const admissions = vi.spyOn(productTurnOwners, 'observeTurnAdmission');
       const workerLoops = vi.spyOn(workerLoopOwners, 'runWorkerTurnLoop');
-      const prepare = vi.spyOn(executor, 'prepareAgentSessionForTurn');
+      const prepare = vi.spyOn(executor, 'prepareLaunchForTurn');
       const requestId = '00000000-0000-4000-8000-000000000992';
 
       const scope = { workspaceId: DEMO_WORKSPACE_ID, threadId: DEMO_THREAD_ID };

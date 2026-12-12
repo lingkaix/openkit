@@ -150,7 +150,7 @@ describe('Turn-owned conversation originals', () => {
     const setup = createTestAgentSetup();
     const executor = new SimulatedTurnExecutor({ coreDb: state.coreDb });
     const prepare = vi
-      .spyOn(executor, 'prepareAgentSessionForTurn')
+      .spyOn(executor, 'prepareLaunchForTurn')
       .mockRejectedValue(new WorkerGovernanceCapacityUnavailableError());
     const app = createApp(
       await confirmContextDefaultsForApp({
@@ -229,7 +229,7 @@ describe('Turn-owned conversation originals', () => {
     await state.store.updateTurn(prior.id, { status: 'completed', completedAt: at });
     const setup = createTestAgentSetup();
     const executor = new SimulatedTurnExecutor({ coreDb: state.coreDb });
-    const prepare = vi.spyOn(executor, 'prepareAgentSessionForTurn');
+    const prepare = vi.spyOn(executor, 'prepareLaunchForTurn');
     const app = createApp(
       await confirmContextDefaultsForApp({
         coreDb: state.coreDb,
@@ -271,7 +271,7 @@ describe('Turn-owned conversation originals', () => {
     const setup = createTestAgentSetup();
     const executor = new SimulatedTurnExecutor({ coreDb: state.coreDb });
     const start = vi
-      .spyOn(executor, 'prepareAgentSessionForTurn')
+      .spyOn(executor, 'prepareLaunchForTurn')
       .mockRejectedValue(new WorkerGovernanceCapacityUnavailableError());
     const app = createApp(
       await confirmContextDefaultsForApp({
@@ -558,7 +558,7 @@ describe('Turn-owned conversation originals', () => {
       });
       const observed: Array<{ inventory: unknown; bytes: Buffer[]; turnInput: string }> = [];
       const prepare = vi
-        .spyOn(executor, 'prepareAgentSessionForTurn')
+        .spyOn(executor, 'prepareLaunchForTurn')
         .mockImplementation(async (_store, preparation) => {
           observed.push({
             inventory: preparation.turn.fileInputs,

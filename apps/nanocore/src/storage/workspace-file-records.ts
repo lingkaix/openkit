@@ -249,7 +249,7 @@ export const KnowledgeSourceRecordSchema = KnowledgeSourceSchema.extend({
   updatedAt: CanonicalTimestampSchema,
 }).strip();
 /** Original attachment provenance; an absent generation remains unknown and grants no authority. */
-export const AgentSessionRetainedStorageSchema = z
+export const LaunchRetainedStorageSchema = z
   .object({
     storageRef: WorkerStorageTargetIdSchema,
     workSlotRef: z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/),

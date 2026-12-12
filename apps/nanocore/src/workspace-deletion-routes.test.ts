@@ -44,7 +44,7 @@ import {
   NANO_HOST_HEARTBEAT_BUDGET_MS,
   nanoHostStartupDeadline,
 } from './runtime/nanohost-attempt-clocks.js';
-import { openNanoHostAgentSessionBinding } from './runtime/nanohost-harness.js';
+import { openNanoHostHarnessHandle } from './runtime/nanohost-harness.js';
 import {
   dispatchNanoHostHarnessOperation,
   prepareNanoHostHarnessOperation,
@@ -596,7 +596,7 @@ it('refuses direct Active deletion without disturbing an occupied Worker run', a
       agentSessionId: sessionId,
       timestamp,
     };
-    await openNanoHostAgentSessionBinding(writer, handle);
+    await openNanoHostHarnessHandle(writer, handle);
     const turnId = testEntityId('tu', 'deletion-busy');
     const attemptId = testEntityId('attempt', 'deletion-busy');
     mutateAdmittedTestNanoHost(coreDb, (sqlite) => {
@@ -860,7 +860,7 @@ it.each([
         threadId: thread.id,
         workspaceId: workspace.id,
       };
-      await openNanoHostAgentSessionBinding(nanoHostStorage.value.owner, { ...binding, timestamp });
+      await openNanoHostHarnessHandle(nanoHostStorage.value.owner, { ...binding, timestamp });
       const { harnessInstanceId, ...sessionOpen } = binding;
       mutateAdmittedTestNanoHost(coreDb, (sqlite) => {
         joinTestHarnessRun(sqlite, {

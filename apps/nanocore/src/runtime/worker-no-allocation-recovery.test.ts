@@ -119,7 +119,7 @@ const backend = {
     dynamicCapabilities: [],
   }),
   validatePackage: async () => [],
-  prepareAgentSessionContinuity: async () => 'absent',
+  prepareHarnessContinuity: async () => 'absent',
   planSession: (pkg) => ({
     agentSessionId: pkg.scope.agentSessionId, backendKind: 'openshell',
     backendSessionId: testEntityId('sbxi', pkg.snapshotId), deploymentId: target.deploymentId,
@@ -549,9 +549,9 @@ const runtime = createConfiguredWorkerLifecycleRuntime({
   nanoHostRecovery: testNanoHostRecoveryJoins(nanoHostStorage),
 });
 let remainingBusyRefusals = busySiblingFirst ? 1 : 0;
-if (remainingBusyRefusals > 0 && runtime.turnExecutor.prepareAgentSessionForTurn) {
-  const originalPrepare = runtime.turnExecutor.prepareAgentSessionForTurn.bind(runtime.turnExecutor);
-  runtime.turnExecutor.prepareAgentSessionForTurn = async (...args) => {
+if (remainingBusyRefusals > 0 && runtime.turnExecutor.prepareLaunchForTurn) {
+  const originalPrepare = runtime.turnExecutor.prepareLaunchForTurn.bind(runtime.turnExecutor);
+  runtime.turnExecutor.prepareLaunchForTurn = async (...args) => {
     if (remainingBusyRefusals > 0) {
       remainingBusyRefusals -= 1;
       throw new WorkerGovernanceCapacityUnavailableError();

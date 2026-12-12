@@ -81,7 +81,7 @@ describe('scheduler dispatch service', () => {
     const recordingExecutor = new RecordingTurnExecutor({ coreDb });
     const failure = new Error('Transient AgentSession preparation failure');
     const turnExecutor: TurnExecutor = recordingExecutor;
-    turnExecutor.prepareAgentSessionForTurn = async () => {
+    turnExecutor.prepareLaunchForTurn = async () => {
       throw failure;
     };
     const manifest = createTestAgentSetup().manifest;

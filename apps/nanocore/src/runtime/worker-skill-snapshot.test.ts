@@ -549,7 +549,7 @@ describe('exact retained Worker Skill delivery', () => {
       describeCapabilities: backendCall,
       validatePackage: backendCall,
       planSession: backendCall,
-      prepareAgentSessionContinuity: backendCall,
+      prepareHarnessContinuity: backendCall,
       cleanupSession: backendCall,
       materialize: backendCall,
       prepareLaunch: backendCall,
@@ -561,7 +561,7 @@ describe('exact retained Worker Skill delivery', () => {
     };
     const executor = new WorkerGovernanceTurnExecutor({ backend, coreDb });
     await expect(
-      executor.prepareAgentSessionForTurn(store, {
+      executor.prepareLaunchForTurn(store, {
         agentSetup,
         freshAgentSessionId: allocateEntityId('as'),
         requestId: null,

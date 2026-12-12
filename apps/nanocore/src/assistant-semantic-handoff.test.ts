@@ -288,7 +288,7 @@ async function fixture(
   await recordTestNativeRuntimeTarget(coreDb);
   // Capacity is the external held boundary. Readiness and queued admission use their real owners.
   const preparation = vi
-    .spyOn(executor, 'prepareAgentSessionForTurn')
+    .spyOn(executor, 'prepareLaunchForTurn')
     .mockRejectedValue(new WorkerGovernanceCapacityUnavailableError());
   const launches = vi.spyOn(executor, 'startTurn');
   const provider = asPiAiGatewayClientDouble({

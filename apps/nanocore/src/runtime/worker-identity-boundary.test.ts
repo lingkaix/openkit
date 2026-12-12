@@ -31,7 +31,7 @@ async function fixture() {
   const read = vi.fn(() => {
     throw new Error('Fixture backend is unavailable.');
   });
-  const backend = { readThreadAgentSessionBinding: read } as unknown as WorkerGovernanceBackend;
+  const backend = { readThreadHandleLaunch: read } as unknown as WorkerGovernanceBackend;
   const executor = new WorkerGovernanceTurnExecutor({ backend });
   const input = {
     agentSetup: createTestAgentSetup(),
@@ -55,7 +55,7 @@ describe('Worker identity admission', () => {
   ])('refuses an invalid reserved identity before the first backend contact: %s', async (id) => {
     const f = await fixture();
     await expect(
-      f.executor.prepareAgentSessionForTurn(f.store, { ...f.input, freshAgentSessionId: id })
+      f.executor.prepareLaunchForTurn(f.store, { ...f.input, freshAgentSessionId: id })
     ).rejects.toMatchObject({
       code: 'recovery_required',
       message: 'The reserved AgentSession identity is invalid.',
@@ -66,7 +66,7 @@ describe('Worker identity admission', () => {
 
   it('admits the canonical kind to the existing backend readiness check', async () => {
     const f = await fixture();
-    await expect(f.executor.prepareAgentSessionForTurn(f.store, f.input)).rejects.toMatchObject({
+    await expect(f.executor.prepareLaunchForTurn(f.store, f.input)).rejects.toMatchObject({
       code: 'recovery_required',
     });
     expect(f.read).toHaveBeenCalledExactlyOnceWith({

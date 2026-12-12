@@ -145,8 +145,8 @@ import {
   recordMcpToolSchemaSnapshot,
 } from './runtime/mcp-tool-schema-snapshots.js';
 import {
-  openNanoHostAgentSessionBinding,
-  readNanoHostThreadAgentSessionBinding,
+  openNanoHostHarnessHandle,
+  readNanoHostThreadHandleLaunch,
 } from './runtime/nanohost-harness.js';
 import {
   createNanoHostSessionDispatch,
@@ -318,10 +318,10 @@ function admitMcpRun(coreDb: ReturnType<typeof openCoreDb>, pkg: AgentEnvironmen
 /** Observes the admitted physical binding for a suite-owned Thread fixture. */
 function readFixtureThreadBinding(
   coreDb: ReturnType<typeof openCoreDb>,
-  input: Parameters<typeof readNanoHostThreadAgentSessionBinding>[1]
+  input: Parameters<typeof readNanoHostThreadHandleLaunch>[1]
 ) {
   return readAdmittedTestNanoHost(coreDb, (sqlite) =>
-    readNanoHostThreadAgentSessionBinding({ sqlite }, input)
+    readNanoHostThreadHandleLaunch({ sqlite }, input)
   );
 }
 
@@ -2374,7 +2374,7 @@ describe('worker MCP routes', () => {
           timestamp,
         }));
         for (const binding of bindingInputs.slice(0, 3))
-          await openNanoHostAgentSessionBinding(nativeStorage.value.owner, binding);
+          await openNanoHostHarnessHandle(nativeStorage.value.owner, binding);
         const [peerSession, , , foreignSession] = sessions as [
           (typeof sessions)[number],
           (typeof sessions)[number],
@@ -2787,7 +2787,7 @@ describe('worker MCP routes', () => {
           binding.harnessInstanceId = nextCommand.harnessInstanceId;
           binding.agentSessionId = testEntityId('as', `successor-${turn.id}`);
           binding.harnessHandleId = `next_${binding.harnessHandleId}`;
-          await openNanoHostAgentSessionBinding(nativeStorage.value.owner, binding);
+          await openNanoHostHarnessHandle(nativeStorage.value.owner, binding);
           claimPeer(index, turn.id);
         }
         const target = await recordTestNativeRuntimeTarget(coreDb);
@@ -2809,7 +2809,7 @@ describe('worker MCP routes', () => {
           runtimeTargetId: target.targetId,
           timestamp,
         });
-        await openNanoHostAgentSessionBinding(nativeStorage.value.owner, bindingInputs[3]!);
+        await openNanoHostHarnessHandle(nativeStorage.value.owner, bindingInputs[3]!);
         expect(
           readFixtureThreadBinding(coreDb, {
             workspaceId,

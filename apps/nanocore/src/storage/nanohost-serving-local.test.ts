@@ -12,7 +12,7 @@ import { expect, it } from 'vitest';
 import { listNanoHostTransportTokenRecords } from '../auth/nanohost-transport-token-store.js';
 import {
   createNanoHostHarnessRuntime,
-  openNanoHostAgentSessionBinding,
+  openNanoHostHarnessHandle,
 } from '../runtime/nanohost-harness.js';
 import { readNanoHostMeasuredHarnessIdentity } from '../runtime/nanohost-harness-records.js';
 import {
@@ -351,7 +351,7 @@ it('uses the admitted FULL worker for Harness bindings and holds an old lifecycl
       const executor = runtime.turnExecutor as unknown as {
         readonly backend: WorkerGovernanceBackend;
       };
-      return () => executor.backend.readThreadAgentSessionBinding?.(selector);
+      return () => executor.backend.readThreadHandleLaunch?.(selector);
     };
     const closed = readThreadBinding({
       state: 'unavailable',
@@ -387,7 +387,7 @@ it('uses the admitted FULL worker for Harness bindings and holds an old lifecycl
       harnessInstanceId,
       timestamp: target.observedAt,
     };
-    await openNanoHostAgentSessionBinding(owner, binding);
+    await openNanoHostHarnessHandle(owner, binding);
     expect(readOriginal()).toEqual({ agentSessionId: binding.agentSessionId });
     await worker.closeServerOwner(root, 'nanohost');
     expect(readOriginal).toThrow(
@@ -396,7 +396,7 @@ it('uses the admitted FULL worker for Harness bindings and holds an old lifecycl
         status: 503,
       })
     );
-    await expect(openNanoHostAgentSessionBinding(owner, binding)).rejects.toMatchObject({
+    await expect(openNanoHostHarnessHandle(owner, binding)).rejects.toMatchObject({
       commit: 'not-committed',
     });
     const reopened = await bind();

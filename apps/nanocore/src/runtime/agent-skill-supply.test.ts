@@ -111,7 +111,7 @@ describe('release-declared catalog Skill supply', () => {
         describeCapabilities: unexpectedBackendCall,
         validatePackage: unexpectedBackendCall,
         planSession: unexpectedBackendCall,
-        prepareAgentSessionContinuity: unexpectedBackendCall,
+        prepareHarnessContinuity: unexpectedBackendCall,
         cleanupSession: unexpectedBackendCall,
         materialize: unexpectedBackendCall,
         prepareLaunch: unexpectedBackendCall,
@@ -126,7 +126,7 @@ describe('release-declared catalog Skill supply', () => {
         coreDb,
       });
       const failure = await executor
-        .prepareAgentSessionForTurn(store, {
+        .prepareLaunchForTurn(store, {
           agentSetup,
           freshAgentSessionId: 'as_00000000-0000-7754-ade8-f02f25e307a0',
           requestId: null,

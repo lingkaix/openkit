@@ -208,7 +208,7 @@ async function fixture(
       version: '0.0.63',
     }),
     validatePackage: async () => [],
-    prepareAgentSessionContinuity: async () => 'absent',
+    prepareHarnessContinuity: async () => 'absent',
     inspectMaterializationCapacity: () =>
       physicalCapacityAvailable ? 'available' : 'capacity-saturated',
     planSession: (aep) => ({

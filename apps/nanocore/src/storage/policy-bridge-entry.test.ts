@@ -19,7 +19,7 @@ import { resolveAgentEnvironmentPackage } from '../runtime/agent-environment.js'
 import { requireHarnessLoginBinding } from '../runtime/harness-login-authority.js';
 import {
   createNanoHostHarnessRuntime,
-  openNanoHostAgentSessionBinding,
+  openNanoHostHarnessHandle,
   prepareNanoHostHarnessOperation,
   queueNanoHostHarnessOperation,
 } from '../runtime/nanohost-harness.js';
@@ -525,7 +525,7 @@ async function fixture(options?: { readonly loginReplacementRefusal?: boolean })
     runtimeTargetId: target.targetId,
     timestamp,
   });
-  await openNanoHostAgentSessionBinding(nanoHost, {
+  await openNanoHostHarnessHandle(nanoHost, {
     bindingCompatibilityKey: 'b'.repeat(64),
     agentSessionId,
     harnessHandleId: bindingId,

@@ -250,7 +250,7 @@ export interface SandboxTurnWorkspaceAdmission {
 }
 
 /** Exact product and desired-runtime inputs for AgentSession continuity inspection or close. */
-export interface WorkerGovernanceAgentSessionContinuityInput {
+export interface WorkerGovernanceHarnessContinuityInput {
   /** AgentSession identity on the newly acquired admission lease during post-dispatch commit. */
   readonly admissionAgentSessionId?: string;
   /** Newly acquired execution attempt ignored only after exact lineage validation. */
@@ -298,7 +298,7 @@ export interface WorkerGovernanceStorageRevisionAdvance {
 }
 
 /** Result of inspecting or closing one exact AgentSession runtime binding. */
-export type WorkerGovernanceAgentSessionContinuityDisposition =
+export type WorkerGovernanceHarnessContinuityDisposition =
   | 'reusable'
   | 'replacement-required'
   /** Desired sandbox/harness identity or physical Epoch does not match the surviving idle row. */
@@ -1235,7 +1235,7 @@ export interface WorkerGovernanceBackend extends ExecutionBackend {
    *
    * An absent method or a null row means this Thread currently has no native binding.
    */
-  readThreadAgentSessionBinding?(input: {
+  readThreadHandleLaunch?(input: {
     readonly threadId: string;
     readonly workspaceId: string;
   }): { readonly agentSessionId: string } | null;
@@ -1245,9 +1245,9 @@ export interface WorkerGovernanceBackend extends ExecutionBackend {
    *
    * An absent method means the backend cannot prove either reusable or absent durable continuity.
    */
-  prepareAgentSessionContinuity?(
-    input: WorkerGovernanceAgentSessionContinuityInput
-  ): Promise<WorkerGovernanceAgentSessionContinuityDisposition>;
+  prepareHarnessContinuity?(
+    input: WorkerGovernanceHarnessContinuityInput
+  ): Promise<WorkerGovernanceHarnessContinuityDisposition>;
 
   /**
    * Destroys one exact durable physical identity without process-local session state.

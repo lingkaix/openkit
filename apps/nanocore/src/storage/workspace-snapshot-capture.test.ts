@@ -1883,7 +1883,7 @@ describe('C-a frozen scheduler pre-post ordering', () => {
       const open = vi.spyOn(databaseOwner, 'openWorkspaceDb');
       const read = vi.spyOn(databaseOwner, 'openWorkspaceReadDb');
       const migrate = vi.spyOn(migrationOwner, 'applyScopedMigrations');
-      const prepare = vi.spyOn(executor, 'prepareAgentSessionForTurn');
+      const prepare = vi.spyOn(executor, 'prepareLaunchForTurn');
       const start = vi.spyOn(executor, 'startTurn');
       const backend = (['submit', 'inspect', 'cancel', 'release'] as const).map((method) =>
         vi.spyOn(executor, method)
@@ -2034,7 +2034,7 @@ describe('C-a observational cross-Workspace scheduler probes', () => {
       });
       return db;
     });
-    const prepare = vi.spyOn(executor, 'prepareAgentSessionForTurn');
+    const prepare = vi.spyOn(executor, 'prepareLaunchForTurn');
     const start = vi.spyOn(executor, 'startTurn');
     const backend = (['submit', 'inspect', 'cancel', 'release'] as const).map((method) =>
       vi.spyOn(executor, method)

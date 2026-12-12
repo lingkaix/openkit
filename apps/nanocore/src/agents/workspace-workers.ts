@@ -13,7 +13,7 @@ import {
   isWorkspaceOperationAuthorized,
 } from '../auth/operation-authorizer.js';
 import { isThreadVisible } from '../auth/thread-visibility.js';
-import { readLatestCurrentAgentSessionLlmUsage } from '../capability/usage-ledger.js';
+import { readLatestCurrentLaunchLlmUsage } from '../capability/usage-ledger.js';
 import type { FsStore } from '../lib/store.js';
 import { StoreRecordNotFoundError } from '../lib/store.js';
 import type { OperationInvocationDependencies } from '../operation-composition.js';
@@ -289,7 +289,7 @@ function projectLastUsedModel(input: {
   if (!threadId) {
     return { kind: 'unavailable' };
   }
-  const usage = readLatestCurrentAgentSessionLlmUsage(input.workspaceDb, {
+  const usage = readLatestCurrentLaunchLlmUsage(input.workspaceDb, {
     agentSessionId: input.session.id,
     threadId,
     workspaceId: input.workspaceId,

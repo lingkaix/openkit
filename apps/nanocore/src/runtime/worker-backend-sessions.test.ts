@@ -48,7 +48,7 @@ import { recordWorkspaceOwnerMembership } from '../test-support/workspace-member
 import { recordAgentEnvironmentPackageSnapshot } from './aep-snapshot-ledger.js';
 import * as attemptActionOwners from './execution-attempt-records.js';
 import { readCreateOrReservationOccurrence } from './nanohost-create-journal.js';
-import { openNanoHostAgentSessionBinding } from './nanohost-harness.js';
+import { openNanoHostHarnessHandle } from './nanohost-harness.js';
 import {
   getNanoHostRuntimeTarget,
   mutateNanoHostRuntimeTarget,
@@ -477,7 +477,7 @@ async function prepareBackendLaunch(
     sandboxRuntimeId: identity.backendSessionId,
     timestamp,
   });
-  await openNanoHostAgentSessionBinding(owner, {
+  await openNanoHostHarnessHandle(owner, {
     bindingCompatibilityKey: 'e'.repeat(64),
     agentSessionId: identity.agentSessionId,
     harnessHandleId,

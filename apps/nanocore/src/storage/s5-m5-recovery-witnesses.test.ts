@@ -25,7 +25,7 @@ import {
 
 import { readOriginalNanoHostEffectCensus } from '../runtime/nanohost-create-journal.js';
 import { bindCreateReceiptRecovery } from '../runtime/nanohost-create-settlement.js';
-import { readNanoHostThreadAgentSessionBinding } from '../runtime/nanohost-harness.js';
+import { readNanoHostThreadHandleLaunch } from '../runtime/nanohost-harness.js';
 import { getNanoHostRuntimeTarget } from '../runtime/nanohost-runtime-target-records.js';
 import {
   createNanoHostSessionDispatch,
@@ -485,7 +485,7 @@ describe('S5 Step 3: M5 recovery, product close, Holds-89 A/B/C/D/D-early/E, R1/
           await vi.waitFor(
             () => {
               const liveBinding = readAdmittedTestNanoHost(live.coreDb, (db) =>
-                readNanoHostThreadAgentSessionBinding(
+                readNanoHostThreadHandleLaunch(
                   { sqlite: db },
                   { workspaceId: DEMO_WORKSPACE_ID, threadId: DEMO_THREAD_ID }
                 )
@@ -541,7 +541,7 @@ describe('S5 Step 3: M5 recovery, product close, Holds-89 A/B/C/D/D-early/E, R1/
           await vi.waitFor(
             () => {
               const liveBinding = readAdmittedTestNanoHost(live.coreDb, (db) =>
-                readNanoHostThreadAgentSessionBinding(
+                readNanoHostThreadHandleLaunch(
                   { sqlite: db },
                   { workspaceId: DEMO_WORKSPACE_ID, threadId: DEMO_THREAD_ID }
                 )

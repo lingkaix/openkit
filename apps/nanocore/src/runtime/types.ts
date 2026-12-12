@@ -197,15 +197,15 @@ export interface TurnExecutor {
   readonly itemDeltaKinds?: readonly RuntimeItemDeltaKind[];
 
   /** Previews exact AgentSession reuse or replacement without Store or backend effects. */
-  prepareAgentSessionForTurn?(
+  prepareLaunchForTurn?(
     store: FsStore,
-    input: PrepareAgentSessionForTurnInput
-  ): Promise<PreparedAgentSessionForTurn>;
+    input: PrepareLaunchForTurnInput
+  ): Promise<PreparedLaunchForTurn>;
 
   /** Revalidates a prepared AgentSession decision after lease acquisition and commits replacement. */
-  commitPreparedAgentSessionForTurn?(
+  commitPreparedLaunchForTurn?(
     store: FsStore,
-    input: CommitPreparedAgentSessionForTurnInput
+    input: CommitPreparedLaunchForTurnInput
   ): Promise<SchedulerWorkerStorageChoice | CommittedHarnessLoginPreparation | undefined>;
 
   /**
@@ -253,7 +253,7 @@ export interface TurnExecutor {
 }
 
 /** Static future-Turn inputs required for pre-lease AgentSession preparation. */
-export interface PrepareAgentSessionForTurnInput {
+export interface PrepareLaunchForTurnInput {
   /** Transient exact Login proposal; not part of retained or public shapes. */
   readonly harnessLoginSelection?: PreparedHarnessLoginSelection;
   /** Exact attempt persisted before preparation effects. */
@@ -283,12 +283,12 @@ export interface PrepareAgentSessionForTurnInput {
 }
 
 /** Exact released participant and immutable package compared again after dispatch. */
-export type PreparedCurrentAgentSession = NonNullable<
+export type ReleasedResident = NonNullable<
   ReturnType<typeof import('./nanohost-attempt-records.js').readReleasedResident>
 >;
 
 /** Runtime-owned AgentSession identity and exact key accepted before lease acquisition. */
-export interface PreparedAgentSessionForTurn {
+export interface PreparedLaunchForTurn {
   /** Transient exact Login proposal; not part of retained or public shapes. */
   readonly harnessLoginSelection?: PreparedHarnessLoginSelection;
   /** Reused or fresh AgentSession id authorized for the future Turn. */
@@ -296,7 +296,7 @@ export interface PreparedAgentSessionForTurn {
   /** Exact authored or native-continuation selection captured before slot planning. */
   readonly workerStorageChoice?: SchedulerWorkerStorageChoice;
   /** Current predecessor snapshot, or null when the Thread had no current AgentSession. */
-  readonly currentAgentSession: Pick<PreparedCurrentAgentSession, 'agentId' | 'id'> | null;
+  readonly currentResident: Pick<ReleasedResident, 'agentId' | 'id'> | null;
   /** Whether post-dispatch commit must close the current predecessor before starting the Turn. */
   readonly replacementRequired: boolean;
   /** Exact SessionCompatibilityKey that the lease and final AEP must retain. */
@@ -304,13 +304,13 @@ export interface PreparedAgentSessionForTurn {
 }
 
 /** Post-dispatch input for exact AgentSession revalidation and replacement commit. */
-export interface CommitPreparedAgentSessionForTurnInput {
+export interface CommitPreparedLaunchForTurnInput {
   /** Exact scheduler attempt acquired from the prepared identity and key. */
   readonly attemptId: string;
   /** Read-only decision and compare-and-set token produced before dispatch. */
-  readonly prepared: PreparedAgentSessionForTurn;
+  readonly prepared: PreparedLaunchForTurn;
   /** Original static inputs whose compatibility key must remain unchanged. */
-  readonly preparation: PrepareAgentSessionForTurnInput;
+  readonly preparation: PrepareLaunchForTurnInput;
 }
 
 /** Carries the original Login proposal after its own predecessor departure ACK. */

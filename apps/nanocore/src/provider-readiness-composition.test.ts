@@ -126,7 +126,7 @@ async function fixture(supply: 'local' | 'api-key' | 'subscription' = 'local') {
   const productAdmission = vi.spyOn(productTurns, 'startProductTurn');
   const executor = new SimulatedTurnExecutor({ coreDb });
   const prepare = vi
-    .spyOn(executor, 'prepareAgentSessionForTurn')
+    .spyOn(executor, 'prepareLaunchForTurn')
     .mockRejectedValue(new WorkerGovernanceCapacityUnavailableError());
   const execute = vi.spyOn(executor, 'startTurn');
   const app = createApp({

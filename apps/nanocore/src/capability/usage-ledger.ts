@@ -761,7 +761,7 @@ export function listServerUsageRecords(
 }
 
 /** Latest current-session LLM usage joined to a family=llm capability call. */
-export interface CurrentAgentSessionLlmUsage {
+export interface CurrentLaunchLlmUsage {
   /** Capability call that attributed the usage. */
   readonly capabilityCallId: string;
   /** Last attributed logical model id. */
@@ -779,14 +779,14 @@ export interface CurrentAgentSessionLlmUsage {
  * @param input Exact Workspace, Thread, and current AgentSession lineage.
  * @returns Latest matching usage, or null when attribution is absent.
  */
-export function readLatestCurrentAgentSessionLlmUsage(
+export function readLatestCurrentLaunchLlmUsage(
   workspaceDb: WorkspaceDb,
   input: {
     readonly agentSessionId: string;
     readonly threadId: string;
     readonly workspaceId: string;
   }
-): CurrentAgentSessionLlmUsage | null {
+): CurrentLaunchLlmUsage | null {
   const row = workspaceDb.sqlite
     .prepare(
       `SELECT

@@ -2225,7 +2225,7 @@ describe('mode command failure diagnostics', () => {
       const actual = await vi.importActual<typeof import('./runtime/agent-environment.js')>(
         './runtime/agent-environment.js'
       );
-      vi.spyOn(executor, 'prepareAgentSessionForTurn').mockImplementation(async (_store, input) => {
+      vi.spyOn(executor, 'prepareLaunchForTurn').mockImplementation(async (_store, input) => {
         actual.resolveSessionCompatibilityKey({
           ...input,
           agentSessionId: input.freshAgentSessionId,
@@ -2462,7 +2462,7 @@ describe('exact Task Agent selection', () => {
       ownerUserId: 'usr_00000000-0000-7000-8000-000000000001',
     });
     const prepare = vi
-      .spyOn(executor, 'prepareAgentSessionForTurn')
+      .spyOn(executor, 'prepareLaunchForTurn')
       .mockRejectedValue(new WorkerGovernanceCapacityUnavailableError());
     const requestId = '0190f4c8-0000-7000-8000-000000000133';
     const scope = {
@@ -3081,7 +3081,7 @@ describe('route B queued Task receipts', () => {
           )
         );
       const prepare = vi
-        .spyOn(executor, 'prepareAgentSessionForTurn')
+        .spyOn(executor, 'prepareLaunchForTurn')
         .mockRejectedValue(new WorkerGovernanceCapacityUnavailableError());
       try {
         const response = await post(app);
@@ -3167,9 +3167,9 @@ describe('route B queued Task receipts', () => {
       });
       const entered = Promise.withResolvers<void>();
       const release = Promise.withResolvers<void>();
-      const originalPrepare = executor.prepareAgentSessionForTurn.bind(executor);
+      const originalPrepare = executor.prepareLaunchForTurn.bind(executor);
       const prepare = vi
-        .spyOn(executor, 'prepareAgentSessionForTurn')
+        .spyOn(executor, 'prepareLaunchForTurn')
         .mockImplementation(async (...args) => {
           entered.resolve();
           await release.promise;

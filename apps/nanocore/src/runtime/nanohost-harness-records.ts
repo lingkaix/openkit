@@ -98,7 +98,7 @@ import {
   type readNanoHostCleanupOnly,
 } from '../storage/nanohost-recovery-native.js';
 import { readRetainedNanoHostSubmission } from '../storage/nanohost-submitted-lease.js';
-import { AgentSessionRetainedStorageSchema } from '../storage/workspace-file-records.js';
+import { LaunchRetainedStorageSchema } from '../storage/workspace-file-records.js';
 import { findNamedAgentEnvironmentPackageSnapshotAtDataRoot } from './aep-snapshot-ledger.js';
 import {
   inspectCoreHarnessConsumption,
@@ -173,10 +173,8 @@ export function requireReleasedLoginPredecessor(
   requireHarnessLoginBinding(db, context, now, owner);
   const native = owner ?? db;
   const source = prepared.session;
-  const retained = AgentSessionRetainedStorageSchema.safeParse(source.retainedStorage).data;
-  const attached = AgentSessionRetainedStorageSchema.safeParse(
-    prepared.successor.retainedStorage
-  ).data;
+  const retained = LaunchRetainedStorageSchema.safeParse(source.retainedStorage).data;
+  const attached = LaunchRetainedStorageSchema.safeParse(prepared.successor.retainedStorage).data;
   const predecessor = prepared.predecessor;
   const anchor = getWorkerBackendSession(native, predecessor.attemptId);
   const successorStorage = successor.extensions.openkit as
@@ -532,7 +530,7 @@ export interface CreateNanoHostHarnessRuntimeInput {
 }
 
 /** Input for opening one Core AgentSession binding on the current Harness. */
-export interface OpenNanoHostAgentSessionBindingInput {
+export interface OpenNanoHostHarnessHandleInput {
   /** Existing binding's admitted package projection; application is acknowledged separately. */
   readonly nativeEnvironment?:
     | {
@@ -638,7 +636,7 @@ export interface FenceNanoHostSandboxRuntimeInput {
 }
 
 /** Exact current-owner inputs for one read-only AgentSession continuity inspection. */
-export interface InspectNanoHostAgentSessionContinuityInput {
+export interface InspectNanoHostHarnessContinuityInput {
   readonly admissionAgentSessionId?: string;
   readonly admissionAttemptId?: string;
   /** No desired key means proof-only inspection cannot establish reuse. */
@@ -649,7 +647,7 @@ export interface InspectNanoHostAgentSessionContinuityInput {
 }
 
 /** Durable private binding selected for reuse or exact local close. */
-export interface NanoHostAgentSessionContinuityInspection {
+export interface NanoHostHarnessContinuityInspection {
   readonly agentSessionId: string;
   readonly harnessHandleId: string;
   readonly harnessBindingRef: string;
@@ -1125,11 +1123,11 @@ export function fenceNanoHostSandboxRuntime(
  * A null result proves that neither a binding nor a conflicting live lease exists for the
  * AgentSession. Post-dispatch inspection may ignore only the exact newly acquired admission lease.
  */
-export function inspectNanoHostAgentSessionContinuity(
+export function inspectNanoHostHarnessContinuity(
   coreDb: CoreDb,
-  input: InspectNanoHostAgentSessionContinuityInput,
+  input: InspectNanoHostHarnessContinuityInput,
   owner?: NanoHostHarnessDb
-): NanoHostAgentSessionContinuityInspection | null {
+): NanoHostHarnessContinuityInspection | null {
   requireIdentity(input.agentSessionId, 'AgentSession');
   requireIdentity(input.threadId, 'Thread');
   requireIdentity(input.workspaceId, 'Workspace');
@@ -1290,7 +1288,7 @@ export function inspectNanoHostAgentSessionContinuity(
 }
 
 /** Reads the sole native AgentSession occupying one Workspace Thread, if any. */
-export function readNanoHostThreadAgentSessionBinding(
+export function readNanoHostThreadHandleLaunch(
   owner: NanoHostHarnessDb,
   input: {
     readonly threadId: string;
@@ -1318,9 +1316,9 @@ export function readNanoHostThreadAgentSessionBinding(
  * Opens a pending native binding, copies its measured digest and consumes open-session capacity
  * in the caller's owner transaction.
  */
-export function openNanoHostAgentSessionBinding(
+export function openNanoHostHarnessHandle(
   owner: NanoHostHarnessDb,
-  input: OpenNanoHostAgentSessionBindingInput
+  input: OpenNanoHostHarnessHandleInput
 ): void {
   requireIdentity(input.agentSessionId, 'AgentSession');
   requireIdentity(input.harnessHandleId, 'AgentSession runtime binding');

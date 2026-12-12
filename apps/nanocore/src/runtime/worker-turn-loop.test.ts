@@ -48,7 +48,7 @@ import * as attempts from './execution-attempt-records.js';
 import { commandInputHash } from './idempotent-command.js';
 import {
   createNanoHostHarnessRuntime,
-  openNanoHostAgentSessionBinding,
+  openNanoHostHarnessHandle,
 } from './nanohost-harness-records.js';
 import {
   allocateNanoHostRuntimeTargetConnectionGeneration,
@@ -1621,7 +1621,7 @@ it.each([
             timestamp: at,
             workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
           };
-          openNanoHostAgentSessionBinding(owner, handle);
+          openNanoHostHarnessHandle(owner, handle);
           const attemptId = testEntityId('attempt', 'cancel-occupied');
           const turnId = 'tu_00000000-0000-7952-9279-bc2b017e274b';
           joinTestHarnessRun(owner.sqlite, {

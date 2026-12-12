@@ -69,7 +69,7 @@ import {
 } from './harness-login-authority.js';
 import {
   fenceNanoHostSandboxRuntime,
-  openNanoHostAgentSessionBinding,
+  openNanoHostHarnessHandle,
   prepareNanoHostHarnessOperation,
 } from './nanohost-harness.js';
 import { getNanoHostRuntimeTarget } from './nanohost-runtime-target.js';
@@ -343,7 +343,7 @@ async function fixture(
     runtimeTargetId: target.targetId,
     timestamp,
   });
-  await openNanoHostAgentSessionBinding(nativeStorage.owner, {
+  await openNanoHostHarnessHandle(nativeStorage.owner, {
     bindingCompatibilityKey: 'b'.repeat(64),
     agentSessionId,
     harnessHandleId: bindingId,

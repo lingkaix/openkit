@@ -85,7 +85,7 @@ import { resolveNanoHostAttemptTokenBinding } from './nanohost-attempt-records.j
 import { TurnStartValidationError } from './orchestrator.js';
 import type { PublicNetworkConfiguration } from './public-network-grants.js';
 import { createConfiguredWorkerLifecycleRuntime } from './turn-executor-factory.js';
-import type { PrepareAgentSessionForTurnInput } from './types.js';
+import type { PrepareLaunchForTurnInput } from './types.js';
 
 const USER_TRIGGER_ACTOR = {
   kind: 'user',
@@ -3099,10 +3099,10 @@ describe('public network AEP admission', () => {
     const preview = runtime.turnExecutor as unknown as {
       previewAgentEnvironmentPackage: (
         id: string,
-        input: PrepareAgentSessionForTurnInput
+        input: PrepareLaunchForTurnInput
       ) => ReturnType<typeof resolveAgentEnvironmentPackageMetadata>;
     };
-    const input: PrepareAgentSessionForTurnInput = {
+    const input: PrepareLaunchForTurnInput = {
       agentSetup,
       freshAgentSessionId: 'as_00000000-0000-76ac-93aa-e38a291394eb',
       requestId: null,

@@ -1982,7 +1982,7 @@ describe('WorkerGovernanceTurnExecutor', () => {
     expect(readFrozenSchedulerInput(dataRoot, scope, entry.inputRef)).toBeNull();
     const backend = new FakeWorkerGovernanceBackend();
     const executor = new WorkerGovernanceTurnExecutor({ backend, coreDb });
-    const prepare = vi.spyOn(executor, 'prepareAgentSessionForTurn');
+    const prepare = vi.spyOn(executor, 'prepareLaunchForTurn');
     const attempt = attempts.requireSchedulerExecutionAttempt(coreDb, attemptId);
     const reopenedStore = new FsStore({ dataRoot });
     await expect(
@@ -2165,7 +2165,7 @@ describe('WorkerGovernanceTurnExecutor', () => {
   it('refuses the r35 host-dir source during AEP preparation with zero backend dispatch', async () => {
     const fixture = await createWorkerContextExecutorFixture('r35-host-dir');
     const backend = new FakeWorkerGovernanceBackend();
-    Object.assign(backend, { prepareAgentSessionContinuity: async () => 'absent' as const });
+    Object.assign(backend, { prepareHarnessContinuity: async () => 'absent' as const });
     const executor = new WorkerGovernanceTurnExecutor({
       // Keep the existing deterministic fixture clock across the native owner boundary.
       now: () => new Date().toISOString(),
@@ -2196,7 +2196,7 @@ describe('WorkerGovernanceTurnExecutor', () => {
     });
     try {
       await expect(
-        executor.prepareAgentSessionForTurn(fixture.store, {
+        executor.prepareLaunchForTurn(fixture.store, {
           agentSetup: createTestAgentSetup(),
           freshAgentSessionId: fixture.agentSessionId,
           requestId: fixture.requestId,
@@ -2210,7 +2210,7 @@ describe('WorkerGovernanceTurnExecutor', () => {
       expect(backend.calls).toEqual([]);
       const commit = 'a'.repeat(40);
       await expect(
-        executor.prepareAgentSessionForTurn(fixture.store, {
+        executor.prepareLaunchForTurn(fixture.store, {
           agentSetup: createTestAgentSetup(),
           freshAgentSessionId: fixture.agentSessionId,
           requestId: fixture.requestId,
@@ -2797,8 +2797,8 @@ describe('WorkerGovernanceTurnExecutor', () => {
         }
       );
       const backend = Object.assign(new FakeWorkerGovernanceBackend(), {
-        prepareAgentSessionContinuity: inspect,
-        readThreadAgentSessionBinding: (scope: { threadId: string }) =>
+        prepareHarnessContinuity: inspect,
+        readThreadHandleLaunch: (scope: { threadId: string }) =>
           visible && scope.threadId === threadId
             ? { agentSessionId: scenario === 'wrong launch' ? freshId : launchId }
             : null,
@@ -2819,7 +2819,7 @@ describe('WorkerGovernanceTurnExecutor', () => {
           return freshKey;
         },
       });
-      const prepared = executor.prepareAgentSessionForTurn(store, preparation);
+      const prepared = executor.prepareLaunchForTurn(store, preparation);
       if (scenario === 'occupied' || scenario === 'wrong launch') {
         await expect(prepared).rejects.toMatchObject({ code: 'recovery_required' });
         expect(inspect).not.toHaveBeenCalled();
@@ -2840,14 +2840,14 @@ describe('WorkerGovernanceTurnExecutor', () => {
         if (scenario === 'absent' || scenario === 'foreign Thread') {
           expect(result).toMatchObject({
             agentSessionId: freshId,
-            currentAgentSession: null,
+            currentResident: null,
             replacementRequired: false,
           });
           expect(actions).toEqual(['fresh-preview']);
         } else if (scenario === 'reuse') {
           expect(result).toMatchObject({
             agentSessionId: launchId,
-            currentAgentSession: {
+            currentResident: {
               id: launchId,
               runId: testEntityId('attempt', prior.turnId),
               agentId: 'agent_codex_host',
@@ -2863,12 +2863,12 @@ describe('WorkerGovernanceTurnExecutor', () => {
             agentSessionId: freshId,
             replacementRequired: true,
             sessionCompatibilityKey: freshKey,
-            currentAgentSession: { id: launchId, state: 'claimed' },
+            currentResident: { id: launchId, state: 'claimed' },
           });
           expect(actions).toEqual(['proof', 'inspect', 'fresh-preview']);
           const attemptId = testEntityId('attempt', turn.id);
           acquireCommitFixtureAttempt(coreDb, preparation, attemptId);
-          const commit = executor.commitPreparedAgentSessionForTurn(store, {
+          const commit = executor.commitPreparedLaunchForTurn(store, {
             attemptId,
             preparation,
             prepared: result,
@@ -2909,14 +2909,14 @@ describe('WorkerGovernanceTurnExecutor', () => {
       const resolveResident = vi.fn(() => residentSlot);
       const inspectContinuity = vi.fn(async () => 'absent' as const);
       const backend = new FakeWorkerGovernanceBackend();
-      Object.assign(backend, { prepareAgentSessionContinuity: inspectContinuity });
+      Object.assign(backend, { prepareHarnessContinuity: inspectContinuity });
       const executor = new WorkerGovernanceTurnExecutor({
         // Keep the existing deterministic fixture clock across the native owner boundary.
         now: () => new Date().toISOString(),
         backend,
         resolveResidentWorkerStorageWorkSlotRef: resolveResident,
       });
-      await executor.prepareAgentSessionForTurn(store, {
+      await executor.prepareLaunchForTurn(store, {
         agentSetup: createTestAgentSetup(),
         freshAgentSessionId: testEntityId('as', 'as_storage_choice_preview'),
         requestId: '00000000-0000-4000-8000-00000000b002',
@@ -2971,7 +2971,7 @@ describe('WorkerGovernanceTurnExecutor', () => {
       );
       const backend = new FakeWorkerGovernanceBackend();
       Object.assign(backend, {
-        prepareAgentSessionContinuity: async () => 'absent' as const,
+        prepareHarnessContinuity: async () => 'absent' as const,
       });
       const agentSetup = createTestAgentSetup();
       const agentSessionId = testEntityId('as', 'as_preview_launch_key');
@@ -2988,7 +2988,7 @@ describe('WorkerGovernanceTurnExecutor', () => {
       );
       const workspaceCwd = null;
       const workspaceRoots: [] = [];
-      const prepared = await executor.prepareAgentSessionForTurn(store, {
+      const prepared = await executor.prepareLaunchForTurn(store, {
         agentSetup,
         freshAgentSessionId: agentSessionId,
         requestId: '00000000-0000-4000-8000-00000000b001',
@@ -4909,7 +4909,7 @@ describe('WorkerGovernanceTurnExecutor', () => {
         'Continue without native proof'
       );
       const backend = new FakeWorkerGovernanceBackend();
-      backend.prepareAgentSessionContinuity = async () => 'absent';
+      backend.prepareHarnessContinuity = async () => 'absent';
       const executor = new WorkerGovernanceTurnExecutor({
         // Keep the existing deterministic fixture clock across the native owner boundary.
         now: () => new Date().toISOString(),
@@ -4926,12 +4926,12 @@ describe('WorkerGovernanceTurnExecutor', () => {
         turnInput: 'Continue without native proof',
         workspaceRoots: [],
       };
-      const prepared = await executor.prepareAgentSessionForTurn(store, input);
+      const prepared = await executor.prepareLaunchForTurn(store, input);
       expect(prepared.agentSessionId).toBe(input.freshAgentSessionId);
       expect(prepared.workerStorageChoice).toBeUndefined();
       acquireCommitFixtureAttempt(coreDb, input, 'attempt_00000000-0000-7013-9cb3-2da0ca46ed8e');
       expect(
-        await executor.commitPreparedAgentSessionForTurn(store, {
+        await executor.commitPreparedLaunchForTurn(store, {
           prepared,
           preparation: input,
           attemptId: 'attempt_00000000-0000-7013-9cb3-2da0ca46ed8e',
@@ -4996,7 +4996,7 @@ describe('WorkerGovernanceTurnExecutor', () => {
       const restarted = new FsStore({ dataRoot: coreDb.dataRoot });
       const backend = new FakeWorkerGovernanceBackend();
       const inspect = vi.fn(async () => 'absent' as const);
-      Object.assign(backend, { prepareAgentSessionContinuity: inspect });
+      Object.assign(backend, { prepareHarnessContinuity: inspect });
       const executor = new WorkerGovernanceTurnExecutor({
         // Keep the existing deterministic fixture clock across the native owner boundary.
         now: () => new Date().toISOString(),
@@ -5022,7 +5022,7 @@ describe('WorkerGovernanceTurnExecutor', () => {
         taskId: null,
       };
       try {
-        const prepared = await executor.prepareAgentSessionForTurn(restarted, {
+        const prepared = await executor.prepareLaunchForTurn(restarted, {
           agentSetup: createTestAgentSetup(),
           freshAgentSessionId: testEntityId('as', 'as_retained_next'),
           requestId: null,
@@ -5152,7 +5152,7 @@ describe('WorkerGovernanceTurnExecutor', () => {
       }
       const backend = new FakeWorkerGovernanceBackend();
       const inspect = vi.fn(async () => 'absent' as const);
-      Object.assign(backend, { prepareAgentSessionContinuity: inspect });
+      Object.assign(backend, { prepareHarnessContinuity: inspect });
       const executor = new WorkerGovernanceTurnExecutor({
         // Keep the existing deterministic fixture clock across the native owner boundary.
         now: () => new Date().toISOString(),
@@ -5184,7 +5184,7 @@ describe('WorkerGovernanceTurnExecutor', () => {
                   violation === 'different-slot' ? 'different' : retainedStorage.workSlotRef,
               };
       await expect(
-        executor.prepareAgentSessionForTurn(store, {
+        executor.prepareLaunchForTurn(store, {
           agentSetup: createTestAgentSetup(),
           freshAgentSessionId: testEntityId('as', 'as_choice_next'),
           requestId: null,
@@ -5246,8 +5246,8 @@ describe('WorkerGovernanceTurnExecutor', () => {
       let refused = false;
       const effects: string[] = [];
       const backend = Object.assign(new FakeWorkerGovernanceBackend(), {
-        readThreadAgentSessionBinding: () => (visible ? { agentSessionId: launchId } : null),
-        prepareAgentSessionContinuity: async (input: { readonly reuseAllowed: boolean }) => {
+        readThreadHandleLaunch: () => (visible ? { agentSessionId: launchId } : null),
+        prepareHarnessContinuity: async (input: { readonly reuseAllowed: boolean }) => {
           if (input.reuseAllowed)
             return refused
               ? ('sandbox-replacement-required' as const)
@@ -16592,7 +16592,7 @@ async function readCommitFixtureEnvironment(coreDb: CoreDb) {
 /** Acquires Core exclusion before the production commit binds its exact Native preparation. */
 function acquireCommitFixtureAttempt(
   db: CoreDb,
-  preparation: Parameters<WorkerGovernanceTurnExecutor['prepareAgentSessionForTurn']>[1],
+  preparation: Parameters<WorkerGovernanceTurnExecutor['prepareLaunchForTurn']>[1],
   attemptId: string,
   now?: () => string
 ): void {

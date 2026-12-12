@@ -54,7 +54,7 @@ import {
   readGoalView,
 } from './goal-owner.js';
 import { commandInputHash } from './idempotent-command.js';
-import { openNanoHostAgentSessionBinding } from './nanohost-harness.js';
+import { openNanoHostHarnessHandle } from './nanohost-harness.js';
 import {
   admitIfIdle,
   raiseRecordedPendingRequest,
@@ -763,7 +763,7 @@ describe('Proposed Plan eligibility', () => {
       runtimeTargetId: host.targetId,
       timestamp: at(),
     });
-    await openNanoHostAgentSessionBinding(native.value.owner, {
+    await openNanoHostHarnessHandle(native.value.owner, {
       agentSessionId: f.agent.id,
       bindingCompatibilityKey: 'c'.repeat(64),
       harnessHandleId: 'task-runtime-binding',

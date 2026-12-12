@@ -6,7 +6,7 @@ import { expect, it, onTestFinished, vi } from 'vitest';
 import { nonClosedSandboxAttempts } from '../runtime/idle-cleanup-records.js';
 import {
   createNanoHostHarnessRuntime,
-  openNanoHostAgentSessionBinding,
+  openNanoHostHarnessHandle,
 } from '../runtime/nanohost-harness.js';
 import { createConfiguredWorkerLifecycleRuntime } from '../runtime/turn-executor-factory.js';
 import { createWorkerEnvironmentRuntimeEffects } from '../runtime/worker-environment-runtime-effects.js';
@@ -119,17 +119,15 @@ it('lists an admitted empty Worker inventory and treats an empty RuntimeTarget a
     }).turnExecutor as WorkerGovernanceTurnExecutor;
   const executor = runtime({ owner: { state: 'ready', value: native.value.owner } });
   const backend = executor.executionBackend as WorkerGovernanceBackend;
-  await expect(backend.prepareAgentSessionContinuity!(continuity)).resolves.toBe('absent');
+  await expect(backend.prepareHarnessContinuity!(continuity)).resolves.toBe('absent');
   await expect(
-    backend.prepareAgentSessionContinuity!({ ...continuity, reuseAllowed: false })
+    backend.prepareHarnessContinuity!({ ...continuity, reuseAllowed: false })
   ).resolves.toBe('absent');
   const unavailable = runtime({
     owner: { state: 'unavailable', owner: 'nanohost', reason: 'missing' },
   });
   await expect(
-    (unavailable.executionBackend as WorkerGovernanceBackend).prepareAgentSessionContinuity!(
-      continuity
-    )
+    (unavailable.executionBackend as WorkerGovernanceBackend).prepareHarnessContinuity!(continuity)
   ).rejects.toMatchObject({ code: 'operation_storage_unavailable', status: 503 });
 
   await createNanoHostHarnessRuntime(native.value.owner, {
@@ -148,7 +146,7 @@ it('lists an admitted empty Worker inventory and treats an empty RuntimeTarget a
     timestamp: placement.observedAt,
   });
   const harnessHandleId = 'idle-agent-session-binding';
-  await openNanoHostAgentSessionBinding(native.value.owner, {
+  await openNanoHostHarnessHandle(native.value.owner, {
     workspaceId,
     threadId: continuity.threadId,
     agentSessionId: continuity.agentSessionId,
@@ -162,7 +160,7 @@ it('lists an admitted empty Worker inventory and treats an empty RuntimeTarget a
   const corePrepare = vi.spyOn(coreDb.sqlite, 'prepare');
   try {
     await expect(
-      backend.prepareAgentSessionContinuity!({
+      backend.prepareHarnessContinuity!({
         ...continuity,
         reuseAllowed: false,
         recordNativeHandleDigest,

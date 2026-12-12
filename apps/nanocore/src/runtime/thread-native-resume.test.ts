@@ -217,7 +217,7 @@ it.each([
           version: '0.0.63',
         }),
         validatePackage: async () => [],
-        prepareAgentSessionContinuity: async () => 'absent',
+        prepareHarnessContinuity: async () => 'absent',
         planSession: (pkg) => ({
           agentSessionId: pkg.scope.agentSessionId,
           backendKind: 'openshell',
@@ -259,7 +259,7 @@ it.each([
         adapter: 'opencode',
       });
       if (!resumes) {
-        const prepared = await executor.prepareAgentSessionForTurn(store, {
+        const prepared = await executor.prepareLaunchForTurn(store, {
           turn: store.getTurnById(turn.id),
           turnInput: 'Try OpenCode again',
           freshAgentSessionId: agentSessionId,

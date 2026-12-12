@@ -145,7 +145,7 @@ async function fixture(kind: SupplyCase) {
     release: vi.fn().mockRejectedValue(new Error('Unexpected backend release.')),
   };
   const prepare = vi
-    .fn<NonNullable<TurnExecutor['prepareAgentSessionForTurn']>>()
+    .fn<NonNullable<TurnExecutor['prepareLaunchForTurn']>>()
     .mockRejectedValue(new WorkerGovernanceCapacityUnavailableError());
   const execute = vi.fn<TurnExecutor['startTurn']>().mockResolvedValue(undefined);
   const executor: TurnExecutor = {
@@ -159,7 +159,7 @@ async function fixture(kind: SupplyCase) {
       workspaceKnowledgeEditing: true,
     },
     eventFamilies: ['turn.started'],
-    prepareAgentSessionForTurn: prepare,
+    prepareLaunchForTurn: prepare,
     startTurn: execute,
     interruptTurn: vi.fn().mockResolvedValue(undefined),
   };
@@ -517,7 +517,7 @@ describe('scheduler to orchestrator readiness handoff', () => {
           );
         return {
           agentSessionId: input.freshAgentSessionId,
-          currentAgentSession: null,
+          currentResident: null,
           replacementRequired: false,
           sessionCompatibilityKey: `sha256:${'a'.repeat(64)}`,
         };

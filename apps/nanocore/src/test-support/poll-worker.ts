@@ -1,4 +1,4 @@
-import { openNanoHostAgentSessionBinding } from '../runtime/nanohost-harness.js';
+import { openNanoHostHarnessHandle } from '../runtime/nanohost-harness.js';
 import { getWorkerStorageBindingForSandbox } from '../runtime/worker-storage-binding-records.js';
 import type { CoreSchedulerQueueEntry } from '../scheduler-records.js';
 import type { CoreDb } from '../storage/db.js';
@@ -86,7 +86,7 @@ export async function startTestPollWorker(
         }
       : undefined
   );
-  await openNanoHostAgentSessionBinding(writer, {
+  await openNanoHostHarnessHandle(writer, {
     bindingCompatibilityKey: 'b'.repeat(64),
     agentSessionId,
     harnessHandleId: handleId,
