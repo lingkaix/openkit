@@ -1030,6 +1030,10 @@ export function authorizeWorkspace(
   workspaceId: string,
   access: Pick<PublicOperationAccess, 'mutating' | 'policyOperation'> & {
     readonly authentication?: PublicOperationAccess['authentication'];
+    readonly diagnoseOwnedScope?: {
+      readonly ownerUserId: string;
+      readonly assertAdmitted: () => void;
+    };
   }
 ): AuthorizedWorkspace | null {
   const input = readProductAuthorizationInput(
@@ -1042,15 +1046,28 @@ export function authorizeWorkspace(
   );
   try {
     const decision = evaluatePolicyKernel(input);
-    return decision.effect === 'allow'
-      ? {
-          workspaceId,
-          isOwner: input.target.kind === 'workspace' && input.target.membership === 'owner',
-        }
-      : null;
+    if (decision.effect === 'allow') {
+      return {
+        workspaceId,
+        isOwner: input.target.kind === 'workspace' && input.target.membership === 'owner',
+      };
+    }
   } catch {
     return null;
   }
+  const { credential, activeUser } = input.facts;
+  // Core ownership can identify an unavailable scope to its owner without granting membership.
+  if (
+    access.diagnoseOwnedScope?.ownerUserId === actor.userId &&
+    input.target.kind === 'workspace' &&
+    input.target.active &&
+    activeUser &&
+    credential.current &&
+    credential.workspaceBound &&
+    !(access.mutating && credential.readOnly)
+  )
+    access.diagnoseOwnedScope.assertAdmitted();
+  return null;
 }
 
 /** Audience is checked after selected-Workspace authority and before addressed content. */

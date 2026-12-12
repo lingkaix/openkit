@@ -470,6 +470,7 @@ export async function admitOperation(
           break;
       }
       if (entry.kind === 'worker' && workspaceId !== entry.lineage.workspaceId) throw denied();
+      const lifecycle = readWorkspaceLifecycle(coreDb.sqlite, workspaceId);
       const authorized =
         entry.kind === 'worker'
           ? currentWorkerLineageWorkspaceAuthority(
@@ -481,7 +482,17 @@ export async function admitOperation(
               definition.policyOperation,
               true
             )
-          : authorizeWorkspace(coreDb, entry.actor, workspaceId, definition);
+          : authorizeWorkspace(coreDb, entry.actor, workspaceId, {
+              ...definition,
+              ...(entry.kind === 'public' &&
+                lifecycle?.generation != null && {
+                  diagnoseOwnedScope: {
+                    ownerUserId: lifecycle.ownerId,
+                    assertAdmitted: () =>
+                      assertScopeAdmitted(coreDb.dataRoot, 'workspace', workspaceId),
+                  },
+                }),
+            });
       if (
         definition.scope.kind === 'actor-quick-chat-workspace' &&
         (!authorized || typeof authorized === 'string' || !authorized.isOwner)
@@ -504,7 +515,6 @@ export async function admitOperation(
         if (!authorized) throw denied();
       }
       // Scope diagnosis follows credential eligibility, before unreadable Thread history can mask it.
-      const lifecycle = readWorkspaceLifecycle(coreDb.sqlite, workspaceId);
       if (lifecycle?.state === 'deleted' && definition.target.kind !== 'workspace-deletion')
         throw denied();
       if (lifecycle?.state !== 'deleted')
