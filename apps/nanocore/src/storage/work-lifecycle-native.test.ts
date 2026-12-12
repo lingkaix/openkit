@@ -122,7 +122,7 @@ it('T1 verifies the existing scoped Agent claim and only the owning terminal Tur
   expect(() =>
     admitTurnWithThreadBindingInTransaction(w.db, { ...admission('other', 1), threadId: 'segment' })
   ).toThrow('already owned');
-  expect(w.turn('other')).toEqual({ status: 'pending', revision: 1 });
+  expect(w.turn('other')).toEqual({ status: 'Queued', revision: 1 });
   admitTurnWithThreadBindingInTransaction(w.db, admission('first', 1));
   expect(agent()).toMatchObject({ revision: 1, active_turn_id: 'first' });
   transitionTurnLifecycleInTransaction(w.db, {
@@ -154,7 +154,7 @@ it('G1/SC-50+SC-67: after reopen T1 refuses a selection made before the prior ru
   });
   w.reopen();
   expect(() => admitTurnWithThreadBindingInTransaction(w.db, stale)).toThrow('revision conflict');
-  expect(w.turn('next')).toEqual({ status: 'pending', revision: 1 });
+  expect(w.turn('next')).toEqual({ status: 'Queued', revision: 1 });
   expect(w.binding()).toMatchObject({ currentRun: 'prior', sessionRef: 'sx' });
   expect(readDurableOriginalCommitByRequestId(w.db, 'next')).toBeNull();
 });
@@ -186,7 +186,7 @@ it('G1/T1: a fresh Thread revision cannot repair the reservation’s stale null 
       })
     )
     .toThrow(/session|selection|reservation/i);
-  expect(w.turn('next')).toEqual({ status: 'pending', revision: 1 });
+  expect(w.turn('next')).toEqual({ status: 'Queued', revision: 1 });
   expect(w.binding()).toEqual(retained);
   expect(readDurableOriginalCommitByRequestId(w.db, 'next')).toBeNull();
 });
@@ -218,7 +218,7 @@ it('T1/K3: a Queued Turn cannot activate after its exact Task stops admitting wo
   w.reopen();
   expect(readWorkspaceTasks(w.db, 'workspace', threadId)).toMatchObject([{ state: 'Stopping' }]);
   expect(() => admitTurnWithThreadBindingInTransaction(w.db, admission('next', 1))).toThrow(/Task/);
-  expect(w.turn('next')).toEqual({ status: 'pending', revision: 1 });
+  expect(w.turn('next')).toEqual({ status: 'Queued', revision: 1 });
   expect(readDurableOriginalCommitByRequestId(w.db, 'next')).toBeNull();
 });
 
@@ -244,7 +244,7 @@ it('T5/T1: a requeued Turn has a distinct run binding without replacing its firs
     });
   const waiting = transition('T4', first.turnRevision);
   const queued = transition('T5', waiting.turnRevision);
-  expect(w.turn('turn')).toEqual({ status: 'pending', revision: queued.turnRevision });
+  expect(w.turn('turn')).toEqual({ status: 'Queued', revision: queued.turnRevision });
   expect(queued.turnRevision).toBe(first.turnRevision + 2);
   const restarted = admitTurnWithThreadBindingInTransaction(w.db, {
     ...admission('turn', first.threadRevision),
@@ -252,7 +252,7 @@ it('T5/T1: a requeued Turn has a distinct run binding without replacing its firs
     participantClaimRef: 'next-claim',
   });
   w.reopen();
-  expect(w.turn('turn')).toEqual({ status: 'running', revision: restarted.turnRevision });
+  expect(w.turn('turn')).toEqual({ status: 'Running', revision: restarted.turnRevision });
   expect(readDurableOriginalCommitByKey(w.db, firstKey)).toEqual(original);
   expect(
     readDurableOriginalCommitByKey(w.db, `turn-admit:turn:${queued.turnRevision}`)
@@ -283,7 +283,13 @@ it('T11/L0: interruption retains the exact Running admission rather than requeue
   } as const;
   const result = transitionTurnLifecycleInTransaction(w.db, interrupt);
   w.reopen();
-  expect(w.turn('turn')).toEqual({ revision: first.turnRevision + 1, status: 'interrupted' });
+  expect(w.turn('turn')).toEqual({ revision: first.turnRevision + 1, status: 'Cancelled' });
+  expect(
+    w.db
+      .prepare("SELECT json_extract(record_json, '$.terminalReason') FROM control_turns WHERE id=?")
+      .pluck()
+      .get('turn')
+  ).toBe('interrupted');
   expect(transitionTurnLifecycleInTransaction(w.db, interrupt)).toEqual(result);
   expect(readDurableOriginalCommitByKey(w.db, 'turn-admit:turn:1')).toEqual(admitted);
   expect(w.binding()).toEqual(binding);
@@ -297,12 +303,12 @@ it('T1/S-1: binding rollback is atomic and the original admission survives later
   expect(() => admitTurnWithThreadBindingInTransaction(w.db, admission('first', 1))).toThrow(
     'fixture binding publication failed'
   );
-  expect(w.turn('first')).toEqual({ status: 'pending', revision: 1 });
+  expect(w.turn('first')).toEqual({ status: 'Queued', revision: 1 });
   expect(readDurableOriginalCommitByRequestId(w.db, 'first')).toBeNull();
   w.db.exec('DROP TRIGGER refuse_thread_binding');
   admitTurnWithThreadBindingInTransaction(w.db, admission('first', 1));
   w.reopen();
-  expect(w.turn('first')).toEqual({ status: 'running', revision: 2 });
+  expect(w.turn('first')).toEqual({ status: 'Running', revision: 2 });
   expect(w.binding()).toMatchObject({ currentRun: 'first', harnessKind: 'codex' });
   const retained = readDurableOriginalCommitByRequestId(w.db, 'first');
   expect(retained).toMatchObject({
@@ -325,7 +331,7 @@ it('T1/S-1: binding rollback is atomic and the original admission survives later
     timestamp: '2026-11-21T00:00:01.000Z',
   });
   w.reopen();
-  expect(w.turn('first')).toEqual({ status: 'completed', revision: 3 });
+  expect(w.turn('first')).toEqual({ status: 'Completed', revision: 3 });
   expect(readDurableOriginalCommitByKey(w.db, 'turn-admit:first:1')).toEqual(retained);
 });
 
@@ -351,7 +357,10 @@ it.each([
     expect(() =>
       transitionTurnLifecycleInTransaction(w.db, { ...input, expectedTurnRevision: 2 })
     ).toThrow('precondition mismatch');
-    expect(w.turn(turnId)).toEqual({ status: from, revision: 1 });
+    expect(w.turn(turnId)).toEqual({
+      status: from === 'pending' ? 'Queued' : 'Running',
+      revision: 1,
+    });
     expect(transitionTurnLifecycleInTransaction(w.db, input)).toEqual({ turnRevision: 2, status });
     w.reopen();
     expect(transitionTurnLifecycleInTransaction(w.db, input)).toEqual({ turnRevision: 2, status });
@@ -375,5 +384,5 @@ it('v3.1 removes T8: a Running Turn cannot take the retired edge', () => {
       timestamp: now,
     })
   ).toThrow('T8 is removed');
-  expect(w.turn('turn')).toEqual({ status: 'running', revision: 1 });
+  expect(w.turn('turn')).toEqual({ status: 'Running', revision: 1 });
 });

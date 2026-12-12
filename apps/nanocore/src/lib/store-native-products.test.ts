@@ -300,29 +300,26 @@ describe('native Store authority and immutable closure', () => {
       const revision = (table: 'control_threads' | 'control_turns', id: string) =>
         db.sqlite.prepare(`SELECT revision FROM ${table} WHERE id = ?`).pluck().get(id) as number;
       const turnFact = () =>
-        db.sqlite
-          .prepare(`SELECT revision, status,
-        json_extract(record_json, '$.lifecycleState') AS state FROM control_turns WHERE id = ?`)
-          .get(turn.id);
+        db.sqlite.prepare('SELECT revision, status FROM control_turns WHERE id = ?').get(turn.id);
       // Run the deciding production writers on the Store's real Workspace. The Gate UI is not needed.
       const first = admitTurnWithThreadBindingInTransaction(db.sqlite, {
         ...original,
         expectedTurnRevision: revision('control_turns', turn.id),
         expectedThreadRevision: revision('control_threads', thread.id),
       });
-      expect(turnFact()).toMatchObject({ state: 'Running', revision: first.turnRevision });
+      expect(turnFact()).toMatchObject({ status: 'Running', revision: first.turnRevision });
       const waiting = transitionTurnLifecycleInTransaction(db.sqlite, {
         ...original,
         edgeId: 'T4',
         expectedTurnRevision: first.turnRevision,
       });
-      expect(turnFact()).toMatchObject({ state: 'Waiting', revision: waiting.turnRevision });
+      expect(turnFact()).toMatchObject({ status: 'Waiting', revision: waiting.turnRevision });
       const queued = transitionTurnLifecycleInTransaction(db.sqlite, {
         ...original,
         edgeId: 'T5',
         expectedTurnRevision: waiting.turnRevision,
       });
-      expect(turnFact()).toMatchObject({ state: 'Queued', revision: queued.turnRevision });
+      expect(turnFact()).toMatchObject({ status: 'Queued', revision: queued.turnRevision });
       const secondInput = {
         ...original,
         timestamp: '2026-11-21T00:00:01.000Z',
@@ -332,7 +329,7 @@ describe('native Store authority and immutable closure', () => {
       const second = admitTurnWithThreadBindingInTransaction(db.sqlite, secondInput);
       expect(second.turnRevision).toBe(queued.turnRevision + 1);
       const committed = turnFact();
-      expect(committed).toMatchObject({ state: 'Running', status: 'running' });
+      expect(committed).toMatchObject({ status: 'Running', revision: second.turnRevision });
       expect(admitTurnWithThreadBindingInTransaction(db.sqlite, secondInput)).toEqual(second);
       expect(turnFact()).toEqual(committed);
       for (const [key, edgeId, state] of [

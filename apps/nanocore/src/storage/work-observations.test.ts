@@ -1755,12 +1755,11 @@ process.kill(process.pid, 'SIGKILL');`
 
     const finalRow = readTurnRow(f.owner.turnId);
     const finalParsed = JSON.parse(finalRow.record_json) as {
-      status: string;
       requiredFeatures?: string[];
       observationCounter?: Record<string, unknown>;
     };
-    expect(finalRow.status).toBe('completed');
-    expect(finalParsed.status).toBe('completed');
+    expect(finalRow.status).toBe('Completed');
+    expect(finalParsed).not.toHaveProperty('status');
     expect(finalParsed.requiredFeatures).toContain('openkit.work-observations.v1');
     expect(finalRow.revision).toBeGreaterThan(afterFirstObs.revision);
     expect(

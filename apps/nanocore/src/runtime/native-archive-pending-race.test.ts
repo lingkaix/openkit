@@ -948,10 +948,10 @@ describe('native standalone archive and concurrent Pending raise', () => {
         expect(
           f.reader.sqlite
             .prepare(
-              "SELECT id, status FROM control_turns WHERE thread_id=? AND status IN ('pending','running')"
+              "SELECT id, status FROM control_turns WHERE thread_id=? AND status IN ('Queued','Running','Waiting','Cancelling')"
             )
             .all(f.thread.id)
-        ).toEqual([{ id: winningTurn.id, status: 'running' }]);
+        ).toEqual([{ id: winningTurn.id, status: 'Running' }]);
         winningThread = structuredClone(f.store.getThread(f.workspace.id, f.thread.id));
         beforeRelease = committedRows(f.reader);
       } finally {

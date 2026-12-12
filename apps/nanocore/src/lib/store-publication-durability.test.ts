@@ -574,7 +574,14 @@ describe('Store publishes only persisted record candidates', () => {
     const wakePendingOutcomes = pendingFlow.wakePendingOutcomes;
     vi.spyOn(pendingFlow, 'wakePendingOutcomes').mockImplementation(async (...args) => {
       const turn = args[2];
-      expect(JSON.parse(record(f, 'control_turns', turn.id)).status).toBe('completed');
+      const db = openWorkspaceDb(f.root, f.workspace.id);
+      try {
+        expect(
+          db.sqlite.prepare('SELECT status FROM control_turns WHERE id=?').pluck().get(turn.id)
+        ).toBe('Completed');
+      } finally {
+        db.sqlite.close();
+      }
       expect(existsSync(feedbackFilePath(f.store, turn))).toBe(true);
       publications.push('terminal');
       await wakePendingOutcomes(...args);

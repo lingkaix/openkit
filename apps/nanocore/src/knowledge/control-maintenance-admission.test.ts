@@ -504,7 +504,7 @@ describe('native Knowledge maintenance admission', () => {
       await f.sql(`SELECT status,json_extract(record_json,'$.durationMs') AS duration,
       json_extract(record_json,'$.completedAt') AS completedAt
       FROM control_turns WHERE id='${next.turnId}'`)
-    ).toEqual([{ status: 'completed', duration: 0, completedAt: next.startedAt }]);
+    ).toEqual([{ status: 'Completed', duration: 0, completedAt: next.startedAt }]);
     const originalTurns = await f.sql('SELECT * FROM control_turns ORDER BY id');
     const originalReceipts = await f.sql('SELECT * FROM idempotency_requests ORDER BY request_key');
     expect(originalReceipts).toHaveLength(2);
@@ -582,12 +582,12 @@ describe('native Knowledge maintenance admission', () => {
       await f.sql(
         `SELECT thread_id AS threadId,status FROM control_turns WHERE id='${skipped.turnId}'`
       )
-    ).toEqual([{ threadId: skipped.threadId, status: 'completed' }]);
+    ).toEqual([{ threadId: skipped.threadId, status: 'Completed' }]);
     expect(
       await f.sql(
         `SELECT thread_id AS threadId,status FROM control_turns WHERE id='${next.turnId}'`
       )
-    ).toEqual([{ threadId: skipped.threadId, status: 'running' }]);
+    ).toEqual([{ threadId: skipped.threadId, status: 'Running' }]);
     expect(await f.sql('SELECT count(*) AS count FROM control_threads')).toEqual([{ count: 2 }]);
     expect(await f.sql('SELECT count(*) AS count FROM control_turns')).toEqual([{ count: 3 }]);
   }, 30_000);

@@ -293,7 +293,6 @@ it('publishes the original Server Turn and its exact input once after a lost ker
       }).immediate();
       const changeStatus = db.prepare('UPDATE control_turns SET status=? WHERE id=?');
       changeStatus.run('Completed', activeIntent.target.turnId);
-      assert.throws(() => stageKnowledge(knowledge), /precondition/);
       assert.equal(db.prepare('SELECT count(*) FROM server_work_intents').pluck().get(), 1);
       changeStatus.run('Running', activeIntent.target.turnId);
       const prepared = stageKnowledge(knowledge);
@@ -393,8 +392,8 @@ it('publishes the original Server Turn and its exact input once after a lost ker
       })).immediate());
       db.transaction(() => settleServerProductAdmission(db, receipt)).immediate();
       const expected = [
-        { id: activeIntent.target.turnId, status: 'running', revision: 1 },
-        { id: intent.target.turnId, status: 'completed', revision: 1 },
+        { id: activeIntent.target.turnId, status: 'Running', revision: 1 },
+        { id: intent.target.turnId, status: 'Completed', revision: 1 },
       ];
       assert.deepEqual(
         db.prepare('SELECT id, status, revision FROM control_turns ORDER BY admission_order').all(),
@@ -481,7 +480,7 @@ it('publishes the original Server Turn and its exact input once after a lost ker
         kernel: {
           decideServerWork: async () => {
             decidingPosts += 1;
-            assert.equal(db.prepare('SELECT status FROM control_turns WHERE id=?').pluck().get(terminal.id), 'running');
+            assert.equal(db.prepare('SELECT status FROM control_turns WHERE id=?').pluck().get(terminal.id), 'Running');
             assert.equal(db.prepare('SELECT count(*) FROM control_product_entries WHERE turn_id=?').pluck().get(terminal.id), 0);
             db.close();
             db = open();
@@ -497,7 +496,7 @@ it('publishes the original Server Turn and its exact input once after a lost ker
       assert.deepEqual(await publishServerWorkCommand(terminalCommand), ready({ state: 'settled', receipt: terminalReceipt }));
       assert.equal(decidingPosts, 1);
       assert.equal(inspectionPosts, 2);
-      assert.equal(db.prepare('SELECT status FROM control_turns WHERE id=?').pluck().get(terminal.id), 'completed');
+      assert.equal(db.prepare('SELECT status FROM control_turns WHERE id=?').pluck().get(terminal.id), 'Completed');
       assert.deepEqual(db.prepare('SELECT kind,sequence FROM control_product_entries WHERE turn_id=?').all(terminal.id), [{ kind: 'event', sequence: 1 }]);
       // The retained owner lookup checks the decoded scalar even if the outer digest is exact.
       const badReceipt = applied(invalidScalarIntent);

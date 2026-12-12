@@ -699,7 +699,7 @@ describe('complete native terminal owner', () => {
     try {
       expect(
         cold.sqlite.prepare('SELECT status,revision FROM control_turns WHERE id=?').get(f.turnId)
-      ).toEqual({ status: 'completed', revision: 2 });
+      ).toEqual({ status: 'Completed', revision: 2 });
       expect(
         cold.sqlite.prepare('SELECT count(*) AS n FROM control_product_entries').get()
       ).toEqual({ n: 1 });
@@ -787,7 +787,7 @@ describe('complete native terminal owner', () => {
       });
       expect(
         f.db.sqlite.prepare('SELECT status,revision FROM control_turns WHERE id=?').get(f.turnId)
-      ).toEqual({ status: 'completed', revision: 2 });
+      ).toEqual({ status: 'Completed', revision: 2 });
       expect(f.db.sqlite.prepare('SELECT count(*) AS n FROM idempotency_requests').get()).toEqual({
         n: 1,
       });
@@ -1017,8 +1017,12 @@ describe('complete native terminal owner', () => {
       },
     });
     expect(
-      f.db.sqlite.prepare('SELECT status FROM control_turns WHERE id=?').get(f.turnId)
-    ).toEqual({ status: 'interrupted' });
+      f.db.sqlite
+        .prepare(
+          "SELECT status, json_extract(record_json, '$.terminalReason') AS terminalReason FROM control_turns WHERE id=?"
+        )
+        .get(f.turnId)
+    ).toEqual({ status: 'Cancelled', terminalReason: 'interrupted' });
     expect(f.goal.revision()).toBe(1);
     for (const table of [
       'control_turns',
@@ -1081,7 +1085,7 @@ describe('complete native terminal owner', () => {
     expect(result.reap).toEqual({ id: `turn.reap:${f.turnId}`, sequence: 1 });
     expect(
       f.db.sqlite.prepare('SELECT status FROM control_turns WHERE id=?').get(f.turnId)
-    ).toEqual({ status: 'completed' });
+    ).toEqual({ status: 'Completed' });
     expect(f.db.sqlite.prepare('SELECT count(*) AS n FROM control_product_entries').get()).toEqual({
       n: 1,
     });
