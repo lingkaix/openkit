@@ -43,6 +43,7 @@ import {
   type NanoHostTransportSessionAuthority,
   readNanoHostPhysicalConnectionContext,
 } from '../auth/nanohost-transport-session.js';
+import { withWorkerWorkspaceMembership } from '../auth/workspace-membership-worker-read.js';
 import { OperationError, WorkerControlGatewayError } from '../operation-error.js';
 import type { FileStorageAdmission } from '../storage/artifacts/file-admission.js';
 import { ControlStoreWorkerError } from '../storage/control-store-worker-error.js';
@@ -888,7 +889,10 @@ export interface RegisterNanoHostSessionSemanticRoutesInput {
     | ((
         command: NanoHostHarnessCommand,
         signal?: AbortSignal,
-        setLaunchCheck?: (check: (adoptionContradicted?: boolean) => void) => void
+        setLaunchCheck?: (
+          check: (adoptionContradicted?: boolean) => void,
+          workspaceId?: string
+        ) => void
       ) => NanoHostHarnessCommand | null | Promise<NanoHostHarnessCommand | null>)
     | undefined;
   /** Live runtime owner that advances the exact settled Harness operation. */
@@ -4075,7 +4079,10 @@ export function registerNanoHostSessionSemanticRoutes(
                   sandboxBindingRef,
                 }));
           const committedAt = performance.now();
-          const launch: { check?: (adoptionContradicted?: boolean) => void } = {};
+          const launch: {
+            check?: (adoptionContradicted?: boolean) => void;
+            workspaceId?: string;
+          } = {};
           if (command) {
             if (!input.harnessCommandDispatched)
               throw new Error('NanoHost Harness native delivery admission is unavailable.');
@@ -4085,8 +4092,9 @@ export function registerNanoHostSessionSemanticRoutes(
               command = await input.harnessCommandDispatched(
                 selectedCommand,
                 request.signal,
-                (check) => {
+                (check, workspaceId) => {
                   launch.check = check;
+                  if (workspaceId) launch.workspaceId = workspaceId;
                 }
               );
             } catch (error) {
@@ -4211,9 +4219,17 @@ export function registerNanoHostSessionSemanticRoutes(
             outgoing.end(wire);
             return RESPONSE_ALREADY_SENT;
           };
-          return refusal
-            ? await refusal.withCarriage(sandboxIntegrationBindingRef, sandboxBindingRef, handoff)
-            : handoff(false);
+          const carry = () =>
+            refusal
+              ? refusal.withCarriage(sandboxIntegrationBindingRef, sandboxBindingRef, handoff)
+              : handoff(false);
+          return launch.workspaceId
+            ? await withWorkerWorkspaceMembership(
+                input.coreDb,
+                { mode: 'workspace', workspaceId: launch.workspaceId },
+                carry
+              )
+            : await carry();
         }
         const result = HarnessResultEnvelopeReaderSchema.parse(value);
         if (input.nativeStorage && !nativeHarness)

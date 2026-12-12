@@ -30,6 +30,7 @@ import {
   type NanoHostTransportListener,
   resolveNanoHostTransportListener,
 } from './auth/nanohost-transport-session.js';
+import { withWorkerWorkspaceMembership } from './auth/workspace-membership-worker-read.js';
 import {
   recordBootAuditEvent,
   recordBootStartAuditEvent,
@@ -593,6 +594,12 @@ const bootResult = await runBootPhases({
           readRuntimeConfig: () => runtimeConfigManager.current(),
           nanoHostSessionDispatch,
           nanoHostRecovery: {
+            readWithWorkspaceMembership: (workspaceId, read) =>
+              withWorkerWorkspaceMembership(
+                recoveryCoreDb,
+                { mode: 'workspace', workspaceId },
+                read
+              ),
             owner:
               nanoHostStorage.state === 'ready'
                 ? { state: 'ready', value: nanoHostStorage.value.owner }

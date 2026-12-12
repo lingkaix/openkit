@@ -502,6 +502,11 @@ export interface CreateConfiguredTurnExecutorOptions {
         readonly harnessTurnLifecycle?: AdmittedNanoHostHarnessTurnLifecycle;
         readonly idleSandbox?: AdmittedNanoHostIdleSandbox;
         readonly advanceIdleCleanup?: (selection: IdleCleanupSelection) => Promise<void>;
+        /** Runs a pre-bind grant read with current membership from the Workspace owner. */
+        readonly readWithWorkspaceMembership?: <T>(
+          workspaceId: string,
+          read: () => T
+        ) => Promise<T>;
         /** Attempts held by boot recovery, shared by admission and idle cleanup. */
         readonly isRestartHeld?: (attemptId: string) => boolean;
       }
@@ -561,7 +566,7 @@ export interface ConfiguredWorkerLifecycleRuntime {
   readonly acceptNanoHostHarnessCommand: (
     command: NanoHostHarnessCommand,
     signal?: AbortSignal,
-    setLaunchCheck?: (check: (adoptionContradicted?: boolean) => void) => void
+    setLaunchCheck?: (check: (adoptionContradicted?: boolean) => void, workspaceId?: string) => void
   ) => Promise<NanoHostHarnessCommand | null>;
   /** Advances one exact live producer after its durable Harness result settles. */
   readonly acceptNanoHostHarnessResult: (
@@ -732,7 +737,8 @@ function createNanoHostWorkerLifecycleRuntime(
     nanoHostRecovery?.harnessTurnLifecycle,
     nanoHostRecovery?.writeStorageAttachment,
     nanoHostRecovery?.idleSandbox,
-    nanoHostRecovery?.isRestartHeld
+    nanoHostRecovery?.isRestartHeld,
+    nanoHostRecovery?.readWithWorkspaceMembership
   );
   const advanceIdleCleanup = async (selection: IdleCleanupSelection): Promise<void> => {
     if (nanoHostRecovery?.advanceIdleCleanup)
@@ -969,6 +975,7 @@ interface PendingNanoHostHarnessOperation {
   };
   readonly preBind?: {
     readonly prepared: PreparedNanoHostHarnessOperation;
+    readonly workspaceId: string;
     readonly assertCurrent: () => void;
     carried: boolean;
     contradicted: boolean;
@@ -1337,7 +1344,10 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
     private readonly admittedHarnessTurn?: AdmittedNanoHostHarnessTurnLifecycle,
     private readonly writeStorageAttachment?: WriteNanoHostStorageAttachment,
     private readonly admittedIdleSandbox?: AdmittedNanoHostIdleSandbox,
-    private readonly isRestartHeld?: (attemptId: string) => boolean
+    private readonly isRestartHeld?: (attemptId: string) => boolean,
+    private readonly readWithWorkspaceMembership?: NonNullable<
+      CreateConfiguredTurnExecutorOptions['nanoHostRecovery']
+    >['readWithWorkspaceMembership']
   ) {}
 
   private unavailableNanoHostRuntime(): never {
@@ -1506,7 +1516,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
   public async acceptHarnessCommand(
     command: NanoHostHarnessCommand,
     signal?: AbortSignal,
-    setLaunchCheck?: (check: (adoptionContradicted?: boolean) => void) => void
+    setLaunchCheck?: (check: (adoptionContradicted?: boolean) => void, workspaceId?: string) => void
   ): Promise<NanoHostHarnessCommand | null> {
     const bindingId = command.body.agentSessionRuntimeBindingId;
     const session = [...this.sessions.values()].find(
@@ -1535,23 +1545,28 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
         (harness) => harness.harnessInstanceId === command.harnessInstanceId
       );
     if (pending.preBind) {
-      const { prepared, assertCurrent } = pending.preBind;
+      const preBind = pending.preBind;
+      const { prepared, assertCurrent, workspaceId } = preBind;
       if (!isDeepStrictEqual(prepared.command, command))
         throw new Error('NanoHost pre-bind inspection conflicts with its original command.');
       pending.operationId = command.operationId;
-      try {
-        assertCurrent();
-      } catch (error) {
-        this.failHarnessDelivery(command, error);
-        return null;
+      if (setLaunchCheck) {
+        setLaunchCheck((adoptionContradicted) => {
+          assertCurrent();
+          // A failed native write after this handoff may have reached the original member.
+          preBind.carried = true;
+          preBind.contradicted ||= adoptionContradicted === true;
+        }, workspaceId);
+      } else {
+        try {
+          if (this.readWithWorkspaceMembership)
+            await this.readWithWorkspaceMembership(workspaceId, assertCurrent);
+          else assertCurrent();
+        } catch (error) {
+          this.failHarnessDelivery(command, error);
+          return null;
+        }
       }
-      const preBind = pending.preBind;
-      setLaunchCheck?.((adoptionContradicted) => {
-        assertCurrent();
-        // A failed native write after this handoff may have reached the original member.
-        preBind.carried = true;
-        preBind.contradicted ||= adoptionContradicted === true;
-      });
       return command;
     }
     const idleClose = pending.coreIdleClose;
@@ -2162,7 +2177,12 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       if (pending.sequence !== result.sequence || pending.operation !== 'session.inspect')
         throw new Error('NanoHost pre-bind inspection result conflicts with its original command.');
       try {
-        pending.preBind.assertCurrent();
+        if (this.readWithWorkspaceMembership)
+          await this.readWithWorkspaceMembership(
+            pending.preBind.workspaceId,
+            pending.preBind.assertCurrent
+          );
+        else pending.preBind.assertCurrent();
         if (pending.preBind.contradicted || result.disposition !== 'succeeded')
           throw new Error('NanoHost pre-bind inspect was unproved.');
         pending.resolve(parseHarnessResultBody('session.inspect', result));
@@ -4746,46 +4766,52 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
           ? readNanoHostPreBindCensus(owner, { sandboxBindingRef: bindingRef })
           : null;
       });
-      const bindingRef = selected?.sandbox.sandboxBindingRef;
-      if (bindingRef) {
+      if (
+        selected?.sandbox.sandboxCompatibilityKey === sandboxCompatibilityKey &&
+        selected.binding &&
+        selected.target
+      ) {
+        const { sandbox, binding, target, rows } = selected;
+        const bindingRef = sandbox.sandboxBindingRef;
+        if (sandbox.stopRequestId === `stop-adoption-unproved:${sandbox.sandboxRuntimeId}`)
+          throw new WorkerGovernanceCapacityUnavailableError(
+            'The original Sandbox is held after idle adoption was refused.',
+            'placement'
+          );
+        // Validate the selected Volume revision before any witness can be queued.
         if (
-          selected?.sandbox.sandboxCompatibilityKey === sandboxCompatibilityKey &&
-          selected.binding &&
-          selected.target
+          choice?.kind === 'selected' &&
+          (choice.expectedRevision !== binding.revision ||
+            choice.storageRef !== binding.storageRef ||
+            choice.purpose !== 'work' ||
+            (choice.reuseWorkSlotRef && choice.reuseWorkSlotRef !== binding.currentWorkSlotRef))
+        )
+          throw new WorkerStorageBindingError(
+            'revision_conflict',
+            'Original adopted Volume changed.'
+          );
+        const workspaceId = environmentPackage.scope.workspaceId;
+        const currentAudience = binding.contributors.every.bind(
+          binding.contributors,
+          this.workerStorageAudienceAuthorizer(environmentPackage)
+        );
+        // Leave ineligible residents to the existing capacity and retirement paths.
+        if (
+          binding.state === 'attached' &&
+          !binding.writerHold &&
+          binding.workspaceId === environmentPackage.scope.workspaceId &&
+          binding.currentSandboxBindingRef === bindingRef &&
+          target.ready &&
+          target.predecessorFenced &&
+          sandbox.physicalEpoch === target.physicalEpoch &&
+          sandbox.healthState === 'ready' &&
+          sandbox.lifecycleState === 'open' &&
+          sandbox.drainState === 'accepting' &&
+          sandbox.cleanupState === 'clean' &&
+          (this.readWithWorkspaceMembership
+            ? await this.readWithWorkspaceMembership(workspaceId, currentAudience)
+            : currentAudience())
         ) {
-          const { sandbox, binding, target, rows } = selected;
-          if (sandbox.stopRequestId === `stop-adoption-unproved:${sandbox.sandboxRuntimeId}`)
-            throw new WorkerGovernanceCapacityUnavailableError(
-              'The original Sandbox is held after idle adoption was refused.',
-              'placement'
-            );
-          // Volume revision and work-slot audience are checked before constructing P3.
-          if (
-            choice?.kind === 'selected' &&
-            (choice.expectedRevision !== binding.revision ||
-              choice.storageRef !== binding.storageRef ||
-              choice.purpose !== 'work' ||
-              (choice.reuseWorkSlotRef && choice.reuseWorkSlotRef !== binding.currentWorkSlotRef))
-          )
-            throw new WorkerStorageBindingError(
-              'revision_conflict',
-              'Original adopted Volume changed.'
-            );
-          if (!binding.contributors.every(this.workerStorageAudienceAuthorizer(environmentPackage)))
-            throw new NanoHostCleanupFencePendingError();
-          if (
-            binding.state !== 'attached' ||
-            binding.writerHold ||
-            binding.workspaceId !== environmentPackage.scope.workspaceId ||
-            binding.currentSandboxBindingRef !== bindingRef ||
-            !target.ready ||
-            sandbox.physicalEpoch !== target.physicalEpoch ||
-            sandbox.healthState !== 'ready' ||
-            sandbox.lifecycleState !== 'open' ||
-            sandbox.drainState !== 'accepting' ||
-            sandbox.cleanupState !== 'clean'
-          )
-            throw new NanoHostCleanupFencePendingError();
           const bootId = executionJournalProcessWitness();
           const receipts: { participantId: string; operationId: string; sequence: number }[] = [];
           const lifecycle = this.harnessTurnLifecycle();
@@ -4823,6 +4849,10 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
             workerStorageBinding: binding,
           };
           const restoredHarnesses: NanoHostSharedHarness[] = [];
+          const originalMembers: Array<{
+            member: (typeof rows)[number];
+            inspection: NanoHostAgentSessionContinuityInspection & { nativeHandleDigest: string };
+          }> = [];
           try {
             for (const member of rows) {
               if (
@@ -4847,6 +4877,32 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
                 nativeHandleDigest: member.nativeHandleDigest,
                 reusable: false,
               };
+              try {
+                // Validate every retained package before queueing any read-only witness.
+                const original = this.readDurableAgentSession(inspection);
+                const provenance = this.requireDurableAgentSessionProvenance(
+                  original.environmentPackage,
+                  original.attemptId,
+                  original.historical
+                );
+                if (
+                  !original.ownerAdmitted ||
+                  provenance.sandboxBindingRef !== bindingRef ||
+                  provenance.harnessInstanceId !== inspection.harnessInstanceId ||
+                  provenance.agentSessionRuntimeBindingId !==
+                    inspection.agentSessionRuntimeBindingId ||
+                  provenance.nativeHandleDigest !== inspection.nativeHandleDigest
+                )
+                  throw new NanoHostCleanupFencePendingError();
+              } catch {
+                throw new WorkerGovernanceCapacityUnavailableError(
+                  'The original Sandbox member proof is unavailable before adoption.',
+                  'placement'
+                );
+              }
+              originalMembers.push({ member, inspection });
+            }
+            for (const { member, inspection } of originalMembers) {
               await this.withHarnessOperationSlot(inspection.harnessInstanceId, async () => {
                 const admittedUnixMs = Date.now();
                 const deadlineMonotonicMs = performance.now() + NANO_HOST_HARNESS_RESULT_BUDGET_MS;
@@ -4895,7 +4951,9 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
                     throw new NanoHostCleanupFencePendingError();
                   return current;
                 };
-                const current = assertCurrent();
+                const current = this.readWithWorkspaceMembership
+                  ? await this.readWithWorkspaceMembership(workspaceId, assertCurrent)
+                  : assertCurrent();
                 const body = {
                   agentSessionId: inspection.agentSessionId,
                   agentSessionRuntimeBindingId: inspection.agentSessionRuntimeBindingId,
@@ -4930,7 +4988,13 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
                   admittedUnixMs,
                   deadlineUnixMs: admittedUnixMs + NANO_HOST_HARNESS_RESULT_BUDGET_MS,
                   deadlineMonotonicMs,
-                  preBind: { prepared, assertCurrent, carried: false, contradicted: false },
+                  preBind: {
+                    prepared,
+                    workspaceId,
+                    assertCurrent,
+                    carried: false,
+                    contradicted: false,
+                  },
                 };
                 const closeOwner = { inspection, pending };
                 if (this.agentSessionCloseOwners.has(inspection.agentSessionRuntimeBindingId))
@@ -5006,7 +5070,8 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
               });
             }
             await writer.harnessLifecycle(publish);
-          } catch {
+          } catch (error) {
+            if (error instanceof WorkerGovernanceCapacityUnavailableError) throw error;
             await writer.harnessLifecycle({
               ...publish,
               witness: { ...witness, receipts: [], unproved: true },

@@ -96,6 +96,7 @@ import {
   readCurrentWorkspacePolicy,
   requireAdministratorOperation,
 } from './auth/operation-authorizer.js';
+import { withWorkerWorkspaceMembership } from './auth/workspace-membership-worker-read.js';
 import { createBootReadinessSnapshot, scopeAdmissionFailures } from './bootstrap/readiness.js';
 import { restoreWorkspaceRetirementAdmission } from './bootstrap/workspace-recovery.js';
 import { composeWorkspaceMcpCatalog } from './catalog/resource-catalog.js';
@@ -1860,6 +1861,12 @@ export function createApp(options: CreateAppOptions = {}): Hono<{ Variables: Aut
           ...(vaultUnlockState ? { vaultBackend: () => vaultUnlockState.backend() } : {}),
           nanoHostSessionDispatch,
           nanoHostRecovery: {
+            readWithWorkspaceMembership: (workspaceId, read) =>
+              withWorkerWorkspaceMembership(
+                options.coreDb,
+                { mode: 'workspace', workspaceId },
+                read
+              ),
             owner:
               nanoHostStorage.state === 'ready'
                 ? { state: 'ready', value: nanoHostStorage.value.owner }
