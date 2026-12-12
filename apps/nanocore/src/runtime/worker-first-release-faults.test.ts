@@ -6,6 +6,7 @@ import { connect, constants, createServer } from 'node:http2';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { Worker as NativeWorker } from 'node:worker_threads';
 import { getRequestListener } from '@hono/node-server';
 import { compareCodeUnits } from '@openkit/protocol';
 import { buildWorkerCanonicalTerminalEventRecord } from '@openkit/worker-protocol';
@@ -78,6 +79,7 @@ import {
   stockCreateReceipt,
   TEST_CREATE_RECEIPT_STORE_ID,
 } from '../test-support/stock-nanohost-peer.js';
+import { readT1CrashMember } from '../test-support/t1-crash-member.js';
 import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import { getVaultInjectionReceipt } from '../vault-injection-receipts.js';
 import {
@@ -334,6 +336,7 @@ async function faultFixture({
   receiptStoreId,
   wireCreate = false,
   priorVolume = false,
+  crashRoot,
   registerCleanup = onTestFinished,
 }: {
   alignFixtureWall?: boolean;
@@ -353,10 +356,12 @@ async function faultFixture({
   wireCreate?: boolean;
   /** Seeds a released G=1 binding before the real scheduler reserves it for Create. */
   priorVolume?: boolean;
+  /** Only the SIGKILL child retains its real data root for a different process to reopen. */
+  crashRoot?: string;
   registerCleanup?: ((cleanup: () => Promise<void>) => void) | undefined;
 } = {}) {
   if (orderReleaseRefusalRecycle) vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
-  const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-first-release-fault-'));
+  const dataRoot = crashRoot ?? mkdtempSync(join(tmpdir(), 'openkit-first-release-fault-'));
   const requestId = randomUUID();
   const coreDb = openCoreDb(dataRoot);
   // Register before awaited setup so failure cannot remove a live native writer's root.
@@ -686,6 +691,7 @@ async function faultFixture({
     workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
     threadId: 'th_00000000-0000-7000-8000-000000000001',
   };
+  const commandName = crashRoot ? 'task.start' : 'turn.start';
   await store.createTurn(
     'ws_00000000-0000-7000-8000-000000000001',
     'th_00000000-0000-7000-8000-000000000001',
@@ -698,8 +704,8 @@ async function faultFixture({
       status: 'pending',
       executorKind: 'worker',
       commandReceipt: {
-        key: commandRequestKey('turn.start', requestId, scope),
-        command: 'turn.start',
+        key: commandRequestKey(commandName, requestId, scope),
+        command: commandName,
         requestId,
         scope,
         inputHash: commandInputHash({ input: 'Exercise a bounded worker fault' }),
@@ -4559,6 +4565,78 @@ async function _s3CompleteFailedCreate(
     await cold.close();
     throw error;
   }
+}
+
+// This child never unwinds the real Core call at the selected point. The parent kills Core
+// and its SQLite writer together, then opens the same files under a new Boot owner.
+const crashChildRoot = process.env.OPENKIT_TEST_T1_CRASH_ROOT;
+const crashChildCut = process.env.OPENKIT_TEST_T1_CRASH_CUT;
+if (crashChildRoot && (crashChildCut === 'reserved' || crashChildCut === 'carried')) {
+  it('stages the T1 subprocess fault boundary', async () => {
+    const offered = Promise.withResolvers<void>();
+    const post = NativeWorker.prototype.postMessage;
+    const hold = vi.spyOn(NativeWorker.prototype, 'postMessage').mockImplementation(function (
+      this: NativeWorker,
+      ...args: Parameters<NativeWorker['postMessage']>
+    ) {
+      const frame = args[0];
+      if (
+        crashChildCut === 'reserved' &&
+        frame?.operation === 'journal' &&
+        frame.input?.kind === 'admit-sandbox-turn' &&
+        frame.input.reservation.turnId === testEntityId('tu', 'fault-turn')
+      ) {
+        offered.resolve();
+        return;
+      }
+      return Reflect.apply(post, this, args);
+    });
+    const f = await faultFixture({ crashRoot: crashChildRoot, useLayoutDeploymentId: true });
+    const attemptId = testEntityId('attempt', 'fault-lease');
+    const turnId = testEntityId('tu', 'fault-turn');
+    const readMember = () =>
+      readAdmittedTestNanoHost(f.coreDb, (sqlite) => readT1CrashMember(sqlite, attemptId));
+    if (crashChildCut === 'reserved') {
+      await Promise.race([
+        offered.promise,
+        f.running.then(() => {
+          throw new Error('No T1 submission followed the original Native reservation.');
+        }),
+      ]);
+    } else {
+      await vi.waitFor(() => expect(readMember()?.slot).toBe('queued'), {
+        timeout: 20_000,
+      });
+      await f.dispatch('session.open'); // Actual H2 response crosses the wire. Never post a result.
+    }
+    const member = readMember();
+    expect(member).toMatchObject({
+      state: 'claimed',
+      taskId: expect.any(String),
+      slot: crashChildCut === 'reserved' ? 'idle' : 'dispatched',
+    });
+    const { workspaceId, threadId } = requireSchedulerExecutionAttempt(f.coreDb, attemptId);
+    const scope = openWorkspaceReadDb(crashChildRoot, workspaceId);
+    let t1: ReturnType<typeof readDurableOriginalCommitByRequestId>;
+    try {
+      t1 = readDurableOriginalCommitByRequestId(scope.sqlite, turnId);
+      if (crashChildCut === 'reserved') expect(t1).toBeNull();
+      else expect(t1).toMatchObject({ edgeId: 'T1', committedState: 'Running' });
+    } finally {
+      scope.sqlite.close();
+    }
+    const marker = join(crashChildRoot, 't1-crash-cut.json');
+    writeFileSync(
+      `${marker}.tmp`,
+      JSON.stringify({ attemptId, turnId, threadId, workspaceId, member, t1 })
+    );
+    renameSync(`${marker}.tmp`, marker);
+    try {
+      await new Promise<never>(() => {});
+    } finally {
+      hold.mockRestore();
+    }
+  }, 100_000);
 }
 
 /** One design section 3 `ReceiptRecord` as the Host reports it; `outcome: null` is admitted. */

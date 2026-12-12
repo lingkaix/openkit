@@ -287,6 +287,7 @@ import {
 } from '../test-support/entity-ids.js';
 import { allocateSandboxInTransaction, pinBusySurvivingSandboxesAtBootInTransaction, settleAllocatedSandboxInTransaction } from '../storage/sandbox-allocation-native.js';
 import { beginSandboxStopInTransaction } from '../storage/sandbox-stop-atomic.js';
+import { SandboxTurnAdmissionSchema } from '../storage/sandbox-turn-admission-codecs.js';
 import { retainedTurnAgent } from '../storage/workspace-agent-native.js';
 import {
   createTestHarnessOnReadySandbox,
@@ -2447,7 +2448,8 @@ describe('createConfiguredTurnExecutor', () => {
   async function arrangeD17Restart(
     adoptionPoll: 'exact' | 'first-mismatch' | 'repeat-mismatch',
     observeAdoptionFirstPoll?: (reply: { status: number; body: string }) => void,
-    places?: number
+    places?: number,
+    afterAdoptionReceipt?: () => Promise<void>
   ) {
     const coreDb = await createFactoryCoreDb();
     const store = await createDemoStore({ dataRoot: coreDb.dataRoot });
@@ -2468,6 +2470,7 @@ describe('createConfiguredTurnExecutor', () => {
     const options = {
       adoptionPoll,
       ...(observeAdoptionFirstPoll ? { observeAdoptionFirstPoll } : {}),
+      ...(afterAdoptionReceipt ? { afterAdoptionReceipt } : {}),
       readRuntimeConfig: () =>
         createInMemoryRuntimeConfigSnapshot({
           ...config,
@@ -2687,6 +2690,235 @@ describe('createConfiguredTurnExecutor', () => {
       workspace.sqlite.close();
     }
   });
+
+  it('SC-05/D17: an accepted old-Epoch inspect cannot authorize adoption or BIND after a new H2', async () => {
+    const nextEpoch = 'hepoch_019af584-0001-7abc-8123-456789abcdef';
+    const attemptId = testEntityId('attempt', 'd17-epoch-race');
+    let advance!: () => Promise<void>;
+    let advanced = false;
+    const f = await arrangeD17Restart('exact', undefined, 1, () => advance());
+    const { incarnationId, originalEpoch, targetId } = f.originalAnchor!.originalPlacement!;
+    const currentTarget = () =>
+      readAdmittedTestNanoHost(f.coreDb, (sqlite) =>
+        getNanoHostRuntimeTarget({ sqlite }, targetId)
+      );
+    const adoption = () =>
+      readAdmittedTestNanoHost(f.coreDb, (sqlite) =>
+        sqlite
+          .prepare(`SELECT adoption_boot_id AS boot, adoption_membership_revision AS revision
+        FROM sandbox_runtime_records WHERE sandbox_runtime_id=?`)
+          .get(incarnationId)
+      );
+    const originalMember = readAdmittedTestNanoHost(
+      f.coreDb,
+      (sqlite) =>
+        sqlite
+          .prepare('SELECT participant_id FROM sandbox_participants WHERE sandbox_incarnation=?')
+          .pluck()
+          .get(incarnationId) as string
+    );
+    advance = async () => {
+      expect(f.restarted.adoptionCarriages).toMatchObject([
+        { firstStatus: 200, resultStatus: 204 },
+      ]);
+      expect(adoption()).toEqual({ boot: null, revision: null });
+      const old = currentTarget()!;
+      expect(old.physicalEpoch).toBe(originalEpoch);
+      const allocated = await transitionTestNativeRuntimeTargetFields('allocate', f.coreDb, {
+        identityId: old.identityId,
+        deploymentId: old.deploymentId,
+        targetId,
+        observedAt: new Date().toISOString(),
+      });
+      // A rebooted daemon reports an empty census, not the old process on the new Epoch.
+      await withStockNanoHostStopPeer(
+        f.coreDb,
+        { ...allocated, physicalEpoch: nextEpoch },
+        async () => {
+          expect(currentTarget()).toMatchObject({
+            ready: true,
+            physicalEpoch: nextEpoch,
+            connectionGeneration: old.connectionGeneration + 1,
+          });
+          advanced = true;
+        }
+      );
+    };
+    const entry = await f.makeEntry('epoch-change');
+    const outcome = await f.restarted
+      .admitTurn(entry, {
+        attemptId,
+        agentSessionId: f.agentSessionId,
+        candidateAgentSessionId: testEntityId('as', 'd17-epoch-race-candidate'),
+      })
+      .then(
+        (admitted) => ({ admitted }),
+        (error: unknown) => ({ error })
+      );
+    if ('admitted' in outcome) onTestFinished(outcome.admitted.cleanup);
+    expect(advanced, 'The real replacement H2 must reach Online before checking adoption.').toBe(
+      true
+    );
+    expect(adoption()).toEqual({ boot: null, revision: null });
+    expect(
+      readAdmittedTestNanoHost(f.coreDb, (sqlite) =>
+        readDurableOriginalCommitByKey(sqlite, `participant-bind:${originalMember}:${attemptId}`)
+      )
+    ).toBeNull();
+    const db = openWorkspaceReadDb(f.coreDb.dataRoot, f.workspaceId);
+    try {
+      // A fresh placement is allowed; no committed T1 can use the old incarnation.
+      const t1 = db.sqlite
+        .prepare(`SELECT intent_json FROM lifecycle_original_commits
+        WHERE edge_id='T1' AND request_id=?`)
+        .all(entry.turnId);
+      expect(JSON.stringify(t1)).not.toContain(incarnationId);
+    } finally {
+      db.sqlite.close();
+    }
+  }, 120_000);
+
+  it('L0/G1/G2: cross-DB replay retains one exact T1 and a delayed older-run report cannot rewrite the Thread', async () => {
+    const writer = getControlStoreWorkerClient();
+    const journal = writer.journal.bind(writer);
+    const firstAttemptId = testEntityId('attempt', 'd17-original-attempt');
+    let delayed: Parameters<typeof journal> | undefined;
+    const hold = vi.spyOn(writer, 'journal').mockImplementation(async (...args) => {
+      if (
+        args[1].kind === 'record-sandbox-turn-session' &&
+        args[1].reservation.attemptId === firstAttemptId
+      ) {
+        delayed = args;
+        return 'null';
+      }
+      return journal(...args);
+    });
+    onTestFinished(() => {
+      hold.mockRestore();
+    });
+    const f = await arrangeD17Restart('exact', undefined, 1);
+    hold.mockRestore();
+    const original = f.originalAnchor!;
+    const entry = await f.makeEntry('cross-db-replay');
+    const attemptId = testEntityId('attempt', 't1-cross-db-replay');
+    const successor = await f.restarted.admitTurn(entry, {
+      attemptId,
+      agentSessionId: f.agentSessionId,
+      candidateAgentSessionId: testEntityId('as', 't1-cross-db-replay-candidate'),
+    });
+    onTestFinished(successor.cleanup);
+    const workspace = <T>(read: (db: ReturnType<typeof openWorkspaceReadDb>['sqlite']) => T) => {
+      const scoped = openWorkspaceReadDb(f.coreDb.dataRoot, f.workspaceId);
+      try {
+        return read(scoped.sqlite);
+      } finally {
+        scoped.sqlite.close();
+      }
+    };
+    const t1For = (turnId: string) =>
+      workspace((sqlite) => {
+        const row = sqlite
+          .prepare(`SELECT original_key AS key FROM lifecycle_original_commits
+        WHERE edge_id='T1' AND request_id=?`)
+          .all(turnId) as { key: string }[];
+        expect(row).toHaveLength(1);
+        return readDurableOriginalCommitByKey(sqlite, row[0]!.key)!;
+      });
+    const receipt = t1For(entry.turnId);
+    const intent = JSON.parse(receipt.intentJson);
+    const reservation = SandboxTurnAdmissionSchema.parse(intent.sandboxAdmission);
+    const prior = t1For(original.turnId);
+    const previous = SandboxTurnAdmissionSchema.parse(
+      JSON.parse(prior.intentJson).sandboxAdmission
+    );
+    const native = () =>
+      readAdmittedTestNanoHost(f.coreDb, (sqlite) => ({
+        member: sqlite
+          .prepare(`SELECT participant_id, state, run_occurrence_id
+        FROM sandbox_participants WHERE sandbox_incarnation=? ORDER BY participant_id`)
+          .all(reservation.incarnationId),
+        revision: sqlite
+          .prepare(`SELECT membership_revision FROM sandbox_runtime_records
+        WHERE sandbox_runtime_id=?`)
+          .pluck()
+          .get(reservation.incarnationId),
+        claim: readDurableOriginalCommitByKey(
+          sqlite,
+          `participant-run:${attemptId}:${reservation.operationId}`
+        ),
+        previousReport: readDurableOriginalCommitByKey(
+          sqlite,
+          `participant-run-session:${previous.attemptId}`
+        ),
+      }));
+    const thread = () =>
+      workspace(
+        (sqlite) =>
+          sqlite
+            .prepare('SELECT revision, record_json FROM control_threads WHERE id=?')
+            .get(entry.threadId) as { revision: number; record_json: string }
+      );
+    const before = native();
+    const beforeThread = thread();
+    expect(JSON.parse(beforeThread.record_json).threadBinding).toMatchObject({
+      currentRun: attemptId,
+    });
+    expect(before.member).toEqual([
+      {
+        participant_id: intent.sandboxParticipantId,
+        state: 'claimed',
+        run_occurrence_id: attemptId,
+      },
+    ]);
+    expect(before.claim).toMatchObject({ committedState: 'Claimed' });
+    expect(before.previousReport).toMatchObject({ committedState: 'SessionReported' });
+    const locator = (attempt: string) => ({
+      dataRoot: f.coreDb.dataRoot,
+      attempt: attempts.requireSchedulerExecutionAttempt(f.coreDb, attempt),
+    });
+    const replay = (input = reservation) =>
+      writer.journal(locator(attemptId), {
+        kind: 'admit-sandbox-turn',
+        reservation: input,
+      });
+    expect(JSON.parse(await replay())).toEqual({
+      threadRevision: intent.threadRevision,
+      turnRevision: intent.turnRevision,
+    });
+    const changedSession =
+      reservation.requestedSession === null ? `sha256:${'d'.repeat(64)}` : null;
+    await expect(replay({ ...reservation, requestedSession: changedSession })).rejects.toThrow();
+    const { digest } = JSON.parse(before.previousReport!.intentJson) as { digest: string };
+    const older = `turn-session-report:${previous.attemptId}`;
+    const history = () => workspace((sqlite) => readDurableOriginalCommitByKey(sqlite, older));
+    expect(history()).toBeNull();
+    expect(delayed?.[1]).toEqual({
+      kind: 'record-sandbox-turn-session',
+      reservation: previous,
+      digest,
+    });
+    await expect(journal(...delayed!)).resolves.toBe('null');
+    const retained = history();
+    expect(retained).toMatchObject({ committedState: 'SessionReported' });
+    expect(JSON.parse(retained!.intentJson)).toMatchObject({
+      runId: previous.attemptId,
+      sessionRef: `sha256:${digest}`,
+    });
+    await expect(journal(...delayed!)).resolves.toBe('null');
+    await expect(
+      journal(delayed![0], {
+        kind: 'record-sandbox-turn-session',
+        reservation: previous,
+        digest: digest === 'e'.repeat(64) ? 'f'.repeat(64) : 'e'.repeat(64),
+      })
+    ).rejects.toThrow();
+    expect(history()).toEqual(retained);
+    expect(t1For(entry.turnId)).toEqual(receipt);
+    expect(thread()).toEqual(beforeThread);
+    expect(native()).toEqual(before);
+    expect(f.restarted.executor.launches).toBe(1);
+    await successor.complete();
+  }, 120_000);
 
   it('D17: first queued admission witnesses the retained idle member before warm binding', async () => {
     const { coreDb, originalAnchor, agentSessionId, makeEntry, restarted } =

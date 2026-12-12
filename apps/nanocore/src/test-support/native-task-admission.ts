@@ -131,6 +131,8 @@ export async function createNativeTaskAdmissionFixture(
     adoptionPoll?: 'exact' | 'first-mismatch' | 'repeat-mismatch';
     /** Observes the actual first poll reply before the modeled Host posts the inspect result. */
     observeAdoptionFirstPoll?: (reply: { status: number; body: string }) => void;
+    /** Fault window after the exact inspect result ACK and before the adopter resumes. */
+    afterAdoptionReceipt?: () => Promise<void>;
     /** Holds the covering Native ACK of an ordinary Harness queue before waking the peer. */
     afterHarnessQueue?: (command: harnessOwner.NanoHostHarnessCommand) => void | Promise<void>;
     /** Delegates only interrupt refusal to the receiving Harness under test. */
@@ -793,6 +795,7 @@ export async function createNativeTaskAdmissionFixture(
               ...(repeatStatus ? { repeatStatus } : {}),
               resultStatus: receipt.status,
             });
+            await options.afterAdoptionReceipt?.();
           },
           {
             releaseIdentity,
