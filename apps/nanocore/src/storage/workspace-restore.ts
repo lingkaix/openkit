@@ -78,6 +78,7 @@ import {
 import {
   finishRecoveryExecution,
   listRecoveryExecutions,
+  type OfflineRecoveryAuthority,
   readRecoveryExecution,
   recoveryReport,
   refuseRecovery,
@@ -1052,7 +1053,7 @@ export async function abandonWorkspaceRecoveryAtCore(
   owned: Pick<
     ReturnType<typeof workspaceSnapshotOperationPolicy>,
     'dataRoot' | 'coreDb' | 'currentAuthority'
-  > & { readonly actor?: Actor },
+  > & { readonly actor?: Actor; readonly offline?: OfflineRecoveryAuthority },
   input: {
     readonly workspaceId: string;
     readonly selection:
@@ -1129,11 +1130,8 @@ export async function abandonWorkspaceRecoveryAtCore(
       });
     }
     if (input.selection.kind === 'capture') {
-      const report = abandonWorkspaceCapture({
-        dataRoot,
-        workspaceId: input.workspaceId,
-        selection: input.selection,
-      });
+      owned.currentAuthority();
+      const report = abandonWorkspaceCapture(coreDb, { ...input, dataRoot }, owned.offline);
       return WorkspaceSnapshotReportSchema.parse(report);
     }
     throw workspaceLifecycleConflict('Workspace is not in Restoring state.');

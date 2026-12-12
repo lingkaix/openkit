@@ -16,6 +16,8 @@ import type {
   WorkspaceRecoverySelection,
 } from './workspace-recovery-cli.js';
 import {
+  finishRecoveryExecution,
+  type OfflineRecoveryAuthority,
   openRecoveryDatabase,
   type RecoveryExecution,
   readRecoveryExecution,
@@ -114,11 +116,50 @@ function incompleteCapture(
     current.db.close();
   }
 }
-/** Abandons one incomplete or active local capture without touching moved-out lineage. */
+// A stopped MOVE has a Core admission and no Workspace capture row.
+function stoppedMoveRevision(core: CoreDb, row: RecoveryExecution): number | undefined {
+  const capture = row.proof.input;
+  if (
+    capture.command !== 'capture' ||
+    capture.purpose !== 'move' ||
+    capture.source.kind !== 'stopped-data-root'
+  )
+    return undefined;
+  const archived = readWorkspaceLifecycleAtRoot(core.dataRoot, row.workspace_id);
+  if (archived?.state !== 'archived' || archived.generation === null)
+    refuseRecovery('recovery-required');
+  return archived.revision;
+}
+
+/** Resolves the capture owner under the Workspace freeze before changing either store. */
 export function abandonWorkspaceCapture(
-  input: WorkspaceRecoverySelectedInput
+  core: CoreDb,
+  input: WorkspaceRecoverySelectedInput,
+  offline?: OfflineRecoveryAuthority
 ): WorkspaceRecoveryCliReport {
-  return incompleteCapture(input, 'abandon');
+  if (input.selection.kind !== 'capture' || resolve(core.dataRoot) !== resolve(input.dataRoot))
+    refuseRecovery('recovery-required');
+  const { backupId } = input.selection;
+  const row = readRecoveryExecution(core, backupId);
+  if (row && row.workspace_id !== input.workspaceId) refuseRecovery('recovery-required');
+  if (!row) return incompleteCapture(input, 'abandon');
+  const revision = stoppedMoveRevision(core, row);
+  if (revision === undefined) return incompleteCapture(input, 'abandon');
+  // Only the stopped operator owns the root lock for this Core decision.
+  if (!offline) refuseRecovery('recovery-required');
+  if (row.state === 'abandoned' && row.proof.result.disposition === 'abandoned')
+    return row.proof.result;
+  if (row.state !== 'prepared') refuseRecovery('request-conflict');
+  const report = {
+    ...row.proof.result,
+    command: 'abandon' as const,
+    disposition: 'abandoned' as const,
+    selection: input.selection,
+    currentRevision: revision,
+    nextAction: 'none' as const,
+  };
+  finishRecoveryExecution(core, backupId, 'abandoned', report);
+  return report;
 }
 
 /** Projects an exact Core-owned recovery without opening or changing candidate bytes. */
@@ -157,21 +198,10 @@ export async function inspectWorkspaceRecovery(
     const selected = readRecoveryExecution(core, id);
     if (!selected) return incompleteCapture(input, 'inspect');
     if (input.selection.kind !== 'capture') return inspectWorkspaceRecoveryAtCore(core, input);
-    const capture = selected.proof.input;
-    if (
-      capture.command === 'capture' &&
-      capture.purpose === 'move' &&
-      capture.source.kind === 'stopped-data-root'
-    ) {
-      // Stopped MOVE preparation retains its proof in Core without a Workspace capture row.
-      const archived = readWorkspaceLifecycleAtRoot(core.dataRoot, input.workspaceId);
-      if (archived?.state !== 'archived' || archived.generation === null)
-        refuseRecovery('recovery-required');
-      return inspectWorkspaceRecoveryAtCore(core, input, {
-        revision: archived.revision,
-        movedOut: false,
-      });
-    }
+    if (selected.workspace_id !== input.workspaceId) refuseRecovery('recovery-required');
+    const revision = stoppedMoveRevision(core, selected);
+    if (revision !== undefined)
+      return inspectWorkspaceRecoveryAtCore(core, input, { revision, movedOut: false });
     const current = source(input.dataRoot, input.workspaceId);
     try {
       return inspectWorkspaceRecoveryAtCore(core, input, {

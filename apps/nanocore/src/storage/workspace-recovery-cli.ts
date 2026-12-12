@@ -15,7 +15,7 @@ import {
 } from './workspace-backup.js';
 import { inspectWorkspaceRecovery } from './workspace-move.js';
 import type { WorkspaceMoveMemberMapping } from './workspace-move-mapping.js';
-import { movePublicKeyPin, type MoveTarget, type MoveW1Receipt } from './workspace-move-receipt.js';
+import { type MoveTarget, type MoveW1Receipt, movePublicKeyPin } from './workspace-move-receipt.js';
 import { WorkspaceRecoveryError } from './workspace-recovery-error.js';
 import { recoveryReport, withRecoveryRoot } from './workspace-recovery-journal.js';
 import {
@@ -318,9 +318,9 @@ export async function runWorkspaceRecoveryCli(
     return result;
   }
   if (args.command === 'abandon') {
-    const result = await withRecoveryRoot(args.dataRoot, (coreDb) =>
+    const result = await withRecoveryRoot(args.dataRoot, (coreDb, _admission, _readTask, offline) =>
       abandonWorkspaceRecoveryAtCore(
-        { coreDb, dataRoot: args.dataRoot, currentAuthority: () => undefined },
+        { coreDb, dataRoot: args.dataRoot, currentAuthority: offline.assertCurrent, offline },
         { workspaceId: args.workspaceId, selection: args.selection }
       )
     );
