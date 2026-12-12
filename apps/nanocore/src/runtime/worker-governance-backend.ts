@@ -315,7 +315,10 @@ export type WorkerGovernanceAgentSessionContinuityDisposition =
 /** Signals that existing scheduler admission must remain queued for physical runtime capacity. */
 export class WorkerGovernanceCapacityUnavailableError extends Error {
   /** Preserves the product-safe capacity or readiness reason while retaining scheduler queue semantics. */
-  public constructor(message = 'Worker runtime capacity is saturated.') {
+  public constructor(
+    message = 'Worker runtime capacity is saturated.',
+    readonly scope: 'backend' | 'placement' = 'backend'
+  ) {
     super(message);
     this.name = 'WorkerGovernanceCapacityUnavailableError';
   }

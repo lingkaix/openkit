@@ -54,6 +54,7 @@ import {
   settleP3UnknownOperationInTransaction,
   withdrawOrContradictP3InspectionInTransaction,
 } from './sandbox-participant-native.js';
+import { beginSandboxStopInTransaction } from './sandbox-stop-atomic.js';
 
 const PARTICIPANT_OWNER: records.NanoHostParticipantOwner = {
   joinParticipant: (sqlite, input) => joinSandboxParticipantInTransaction(sqlite, input),
@@ -258,15 +259,24 @@ export function applyControlHarnessLifecycle(
         });
         return null;
       case 'sandbox.adopt-idle':
-        adoptIdleSandboxInTransaction(owner.sqlite, {
-          sandboxRuntimeId: input.sandboxRuntimeId,
-          storageRef: input.storageRef,
-          expectedStorageRevision: input.expectedStorageRevision,
-          expectedAttachmentGeneration: input.expectedAttachmentGeneration,
-          bootId: input.bootId,
-          preBootOriginalCensusWitnessVerified: input.preBootCensusWitnessed,
-          timestamp: input.timestamp,
-        });
+        adoptIdleSandboxInTransaction(
+          owner.sqlite,
+          {
+            sandboxRuntimeId: input.sandboxRuntimeId,
+            storageRef: input.storageRef,
+            expectedStorageRevision: input.expectedStorageRevision,
+            expectedAttachmentGeneration: input.expectedAttachmentGeneration,
+            bootId: input.bootId,
+            witness: input.witness,
+            timestamp: input.timestamp,
+          },
+          () =>
+            beginSandboxStopInTransaction(owner.sqlite, {
+              sandboxRuntimeId: input.sandboxRuntimeId,
+              stopRequestId: `stop-adoption-unproved:${input.sandboxRuntimeId}`,
+              timestamp: input.timestamp,
+            })
+        );
         return null;
       case 'sandbox.reserve-delete-repeat': {
         // Read without a cutoff: the deciding writer must see the original even at expiry.

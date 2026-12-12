@@ -4,8 +4,16 @@ import fs, { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { WorkerEnvironmentStorageChoice } from '@openkit/app-api-schemas';
-import { ActorRefSchema, deriveEntityId, workspaceIdForOwner } from '@openkit/protocol';
-import { buildWorkerCanonicalTerminalEventRecord as terminalEvent } from '@openkit/worker-protocol';
+import {
+  ActorRefSchema,
+  allocateEntityId,
+  deriveEntityId,
+  workspaceIdForOwner,
+} from '@openkit/protocol';
+import {
+  HarnessCommandBodySchemas,
+  buildWorkerCanonicalTerminalEventRecord as terminalEvent,
+} from '@openkit/worker-protocol';
 import { expect, vi } from 'vitest';
 import { createApp, createDefaultWorkerControlGateway, prepareNanoHostOwner } from '../app.js';
 import {
@@ -19,6 +27,7 @@ import { listOpenSchedulerExecutionAttempts } from '../runtime/execution-attempt
 import { createExecutionStepJournalReader } from '../runtime/execution-journal.js';
 import type { ExecutionJournalRef } from '../runtime/execution-step-journal.js';
 import { runIdempotentCommand } from '../runtime/idempotent-command.js';
+import { nanoHostSandboxId } from '../runtime/nanohost-effect-identity.js';
 import * as harnessOwner from '../runtime/nanohost-harness.js';
 import { getNanoHostRuntimeTarget } from '../runtime/nanohost-runtime-target-records.js';
 import type {
@@ -118,6 +127,8 @@ export async function createNativeTaskAdmissionFixture(
     resumeEvidence?: 'missing' | 'different';
     /** Reports a settled, non-reusable terminal inspection on the original binding. */
     requireTerminalSessionClose?: () => boolean;
+    /** Carries the idle member's pre-bind inspection through the actual H2 poll and result routes. */
+    adoptionPoll?: 'exact' | 'first-mismatch' | 'repeat-mismatch';
     /** Delegates only interrupt refusal to the receiving Harness under test. */
     interruptRefusal?: (
       command: harnessOwner.NanoHostHarnessCommand
@@ -637,6 +648,14 @@ export async function createNativeTaskAdmissionFixture(
   };
   // Owner ACKs only wake the peer; native dispatch still selects and validates every command.
   let available = Promise.withResolvers<void>();
+  const adoptionCarriages: {
+    harnessInstanceId: string;
+    operationId: string;
+    sequence: number;
+    firstStatus: number;
+    repeatStatus?: number;
+    resultStatus?: number;
+  }[] = [];
   // Snapshot the callable, not a mutable spy object left by an overlapping peer.
   const queueOwner = harnessOwner.queueNanoHostHarnessOperation;
   const resultOwner = harnessOwner.acknowledgeNanoHostHarnessResult;
@@ -654,6 +673,135 @@ export async function createNativeTaskAdmissionFixture(
     if (!stopped && args[0] === coreDb && args[1].operation === 'turn.interrupt')
       await options.beforeStaleInterruptPoll?.();
     const sequence = await queueOperation(...args);
+    if (
+      !stopped &&
+      args[0] === coreDb &&
+      options.adoptionPoll &&
+      args[1].operation === 'session.inspect'
+    ) {
+      const command = args[1].prepared.command;
+      const body = HarnessCommandBodySchemas['session.inspect'].parse(command.body);
+      if (body.adoption) {
+        const { roster } = body.adoption;
+        const resident = bindings.get(command.harnessInstanceId)?.get(body.agentSessionId);
+        if (
+          !resident ||
+          !['open', 'completed'].includes(resident.state) ||
+          !resident.nativeHandleReady
+        )
+          throw new Error('The original Harness peer has no live idle session to inspect.');
+        const { sandbox, target, storage } = readAdmittedTestNanoHost(coreDb, (sqlite) => {
+          const sandbox = sqlite
+            .prepare(`SELECT s.sandbox_runtime_id AS incarnationId,
+            s.sandbox_binding_ref AS bindingRef, s.sandbox_integration_binding_ref AS integrationRef,
+            s.runtime_target_id AS targetId FROM sandbox_runtime_records s
+            JOIN harness_instance_records h ON h.sandbox_runtime_id=s.sandbox_runtime_id
+            WHERE h.harness_instance_id=?`)
+            .get(command.harnessInstanceId) as {
+            incarnationId: string;
+            bindingRef: string;
+            integrationRef: string;
+            targetId: string;
+          };
+          return {
+            sandbox,
+            target: getNanoHostRuntimeTarget({ sqlite }, sandbox.targetId),
+            storage: getWorkerStorageBindingForSandbox(
+              { sqlite },
+              { sandboxBindingRef: sandbox.bindingRef }
+            ),
+          };
+        });
+        if (!target?.physicalEpoch || !storage)
+          throw new Error('The original Harness peer has no current Host and writer.');
+        const releaseIdentity = options.releaseIdentity ?? TEST_WORKER_RELEASE_IDENTITY;
+        const headers = {
+          'x-openkit-integration-binding': sandbox.integrationRef,
+          'x-openkit-sandbox-binding': sandbox.bindingRef,
+        };
+        const extra = { harnessInstanceId: 'unlisted-harness', nextSequence: 1 };
+        const path = '/worker-control/harness/poll';
+        await withStockNanoHostStopPeer(
+          coreDb,
+          { ...target, physicalEpoch: target.physicalEpoch },
+          async (_dispatch, client) => {
+            const firstMismatch = options.adoptionPoll === 'first-mismatch';
+            const poll = { schemaVersion: 2, releaseIdentity, harnesses: roster };
+            const first = await postStockNanoHost(
+              client,
+              path,
+              {
+                ...poll,
+                harnesses: firstMismatch ? [...roster, extra] : roster,
+              },
+              headers
+            );
+            expect(first.status, first.body).toBe(firstMismatch ? 204 : 200);
+            const proof = {
+              harnessInstanceId: command.harnessInstanceId,
+              operationId: command.operationId,
+              sequence: command.sequence,
+              firstStatus: first.status,
+            };
+            if (firstMismatch) {
+              adoptionCarriages.push(proof);
+              return;
+            }
+            expect(JSON.parse(first.body)).toEqual(command);
+            let repeatStatus: number | undefined;
+            if (options.adoptionPoll === 'repeat-mismatch') {
+              const repeated = await postStockNanoHost(
+                client,
+                path,
+                {
+                  ...poll,
+                  harnesses: [...roster, extra],
+                },
+                headers
+              );
+              expect(repeated).toEqual(first);
+              repeatStatus = repeated.status;
+            }
+            const receipt = await postStockNanoHost(
+              client,
+              '/worker-control/harness/result',
+              {
+                schemaVersion: 2,
+                harnessInstanceId: command.harnessInstanceId,
+                operationId: command.operationId,
+                sequence: command.sequence,
+                disposition: 'succeeded',
+                body: {
+                  state: 'open',
+                  cleanupState: 'clean',
+                  childState: 'running',
+                  nativeHandleState: 'ready',
+                  nativeHandleDigest: 'a'.repeat(64),
+                },
+              },
+              headers
+            );
+            expect(receipt.status, receipt.body).toBe(204);
+            adoptionCarriages.push({
+              ...proof,
+              ...(repeatStatus ? { repeatStatus } : {}),
+              resultStatus: receipt.status,
+            });
+          },
+          {
+            releaseIdentity,
+            sandboxId: nanoHostSandboxId(sandbox.incarnationId),
+            liveMounts: [storage.storageRef],
+            slotCount: target.slotCount,
+            nativeHarnessLifecycle: harnessWriter,
+            harnessCommandDispatched: runtime.acceptNanoHostHarnessCommand,
+            harnessResultSettled: runtime.acceptNanoHostHarnessResult,
+            harnessCommandDeliveryFailed: runtime.failNanoHostHarnessDelivery,
+          }
+        );
+        return sequence;
+      }
+    }
     if (!stopped && args[0] === coreDb) available.resolve();
     return sequence;
   };
@@ -805,7 +953,7 @@ export async function createNativeTaskAdmissionFixture(
                 binding.state,
                 {
                   state: options.requireTerminalSessionClose?.() ? 'failed' : 'open',
-                  childState: 'absent',
+                  childState: options.adoptionPoll ? 'running' : 'absent',
                   cleanupState: 'clean',
                   ...ready,
                 },
@@ -998,6 +1146,7 @@ export async function createNativeTaskAdmissionFixture(
     }
   });
   return {
+    adoptionCarriages,
     stockCreatePeer,
     outside,
     steerCalls,
@@ -1033,6 +1182,7 @@ export async function createNativeTaskAdmissionFixture(
       if (!configuration) throw new Error('Native admission requires its runtime configuration.');
       const { workspaceId, threadId, turnId } = entry;
       const turn = executionFor(turnId);
+      let selected = entry.queueEntryId;
       const dispatch = runSchedulerDispatchLoop({
         coreDb,
         store,
@@ -1044,7 +1194,15 @@ export async function createNativeTaskAdmissionFixture(
         workspaceConfigs: configuration.workspaceConfigs,
         workspaceMcpServerCatalogs: configuration.workspaceMcpServerCatalogs,
         maxDispatches: 1,
-        createAttemptId: () => input.attemptId,
+        ...(options.adoptionPoll
+          ? {
+              onDispatchAttribution: (queueEntryId: string | null) => {
+                selected = queueEntryId ?? entry.queueEntryId;
+              },
+            }
+          : {}),
+        createAttemptId: () =>
+          selected === entry.queueEntryId ? input.attemptId : allocateEntityId('attempt'),
         createAgentSessionId: () => input.candidateAgentSessionId,
       });
       const cleanup = async () => {
@@ -1057,8 +1215,9 @@ export async function createNativeTaskAdmissionFixture(
         await Promise.race([
           turn.launched.promise,
           dispatch.then((result) => {
-            if (!result.startedTurns.length)
+            if (!result.startedTurns.length) {
               throw new Error('Native admission returned without its Turn.');
+            }
             return turn.launched.promise;
           }),
         ]);

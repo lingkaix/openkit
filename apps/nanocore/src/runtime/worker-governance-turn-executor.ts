@@ -2385,6 +2385,9 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
         this.previewAgentEnvironmentPackage(agentSessionId, input)
       );
     } catch (cause) {
+      if (cause instanceof WorkerGovernanceCapacityUnavailableError) throw cause;
+      if (cause instanceof WorkerStorageBindingError && cause.code === 'revision_conflict')
+        throw new TurnStartValidationError(cause.code, cause.message, 409);
       // Keep the public cause finite: native names, messages and decoder values can contain secrets.
       const errorClass =
         cause instanceof WorkerNativeProofValidationError
@@ -6180,7 +6183,7 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
           const target = getNanoHostRuntimeTarget({ sqlite }, current.session.runtimeTargetId);
           if (
             !target?.ready ||
-            !target.freshEmpty ||
+            (target.physicalEpoch !== current.session.originPhysicalEpoch && !target.freshEmpty) ||
             !target.predecessorFenced ||
             target.deploymentId !== current.session.deploymentId ||
             !isDeepStrictEqual(current.session, lifecycle.session)

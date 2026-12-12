@@ -765,7 +765,13 @@ async function dispatchSchedulerAdmission(
         cause: 'backend-busy',
         requeue: true,
       });
-      return { startedTurns: [], terminalResult: { status: 'queued', reason: 'backend-busy' } };
+      return {
+        startedTurns: [],
+        terminalResult: {
+          status: 'queued',
+          reason: error.scope === 'placement' ? 'recovery-required' : 'backend-busy',
+        },
+      };
     }
     await requireWorkerFailureClose(
       input.coreDb,
@@ -783,7 +789,10 @@ async function dispatchSchedulerAdmission(
         requestId: entry.requestId,
         outcome: 'failed',
         completedAt: input.now?.() ?? new Date().toISOString(),
-        errorCode: 'worker_preparation_failed',
+        errorCode:
+          error instanceof TurnStartValidationError && error.code === 'revision_conflict'
+            ? error.code
+            : 'worker_preparation_failed',
         message: error instanceof Error ? error.message : 'Worker preparation failed.',
       });
     throw error;

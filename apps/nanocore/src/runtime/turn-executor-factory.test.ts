@@ -281,7 +281,7 @@ import {
 import {
   testEntityId,
 } from '../test-support/entity-ids.js';
-import { allocateSandboxInTransaction, settleAllocatedSandboxInTransaction } from '../storage/sandbox-allocation-native.js';
+import { allocateSandboxInTransaction, pinBusySurvivingSandboxesAtBootInTransaction, settleAllocatedSandboxInTransaction } from '../storage/sandbox-allocation-native.js';
 import { beginSandboxStopInTransaction } from '../storage/sandbox-stop-atomic.js';
 import {
   createTestHarnessOnReadySandbox,
@@ -2105,6 +2105,217 @@ function createConfiguredWorkerLifecycleRuntime(
 }
 
 describe('createConfiguredTurnExecutor', () => {
+  async function arrangeD17Restart(adoptionPoll: 'exact' | 'first-mismatch' | 'repeat-mismatch') {
+    const coreDb = await createFactoryCoreDb();
+    const store = await createDemoStore({ dataRoot: coreDb.dataRoot });
+    const ownerUserId = ensureLocalUser(coreDb);
+    const workspaceId = DEMO_WORKSPACE_ID;
+    recordWorkspaceOwnerMembership({ coreDb, workspaceId, ownerUserId });
+    const manifest = createTestAgentSetup({
+      imageRef: `sha256:${'a'.repeat(64)}`,
+      requiredCapabilities: ['trusted-worker-inference-relay'],
+    }).manifest;
+    const freshManifest = createTestAgentSetup({
+      agentId: 'agent_codex_fresh_slot',
+      imageRef: `sha256:${'c'.repeat(64)}`,
+      requiredCapabilities: ['trusted-worker-inference-relay'],
+    }).manifest;
+    await admitTestNativeEnvironmentForRoot(coreDb, freshManifest);
+    const options = {
+      adoptionPoll,
+      readRuntimeConfig: () =>
+        createInMemoryRuntimeConfigSnapshot({
+          ...loadRuntimeConfig(coreDb.dataRoot),
+          agentManifests: [manifest, freshManifest],
+          gatewayConfig: createTestGatewayConfig(),
+          providerRegistry: new ProviderRegistry([
+            {
+              id: 'agent-openrouter',
+              displayName: 'D17 proof',
+              kind: 'local',
+              models: ['openai/gpt-5.2'],
+            },
+          ]),
+        }),
+    };
+    const makeEntry = async (seed: string, freshThreadId?: string) => {
+      const entry = await createTestQueueEntry(coreDb, {
+        backendId: 'nanohost',
+        queueEntryId: `queue:d17:${seed}`,
+        requestId: testEntityId('tu', `d17-request-${seed}`).slice(3),
+        requestedAgentId: freshThreadId ? freshManifest.id : manifest.id,
+        workspaceId,
+        threadId: freshThreadId ?? DEMO_THREAD_ID,
+        turnId: testEntityId('tu', `d17-turn-${seed}`),
+        ...(freshThreadId
+          ? { workerStorageChoice: { kind: 'fresh', goalId: null, taskId: null } }
+          : {}),
+        text: `Use the ${seed} binding.`,
+        triggerActor: { kind: 'user', id: ownerUserId },
+      });
+      await publishFactoryAdmission(store, entry);
+      return entry;
+    };
+    const agentSessionId = testEntityId('as', 'd17-original-session');
+    const firstAttemptId = testEntityId('attempt', 'd17-original-attempt');
+    const first = await createNativeTaskAdmissionFixture(coreDb, store, options);
+    onTestFinished(async () => {
+      await first.restore();
+    });
+    const original = await first.admitTurn(await makeEntry('original'), {
+      attemptId: firstAttemptId,
+      agentSessionId,
+      candidateAgentSessionId: agentSessionId,
+    });
+    onTestFinished(original.cleanup);
+    await original.complete();
+    const originalAnchor = readAdmittedTestNanoHost(coreDb, (sqlite) =>
+      getWorkerBackendSession({ sqlite }, firstAttemptId)
+    );
+    expect(originalAnchor?.originalPlacement).toBeDefined();
+    await first.restore();
+    const restarted = await createNativeTaskAdmissionFixture(coreDb, store, options, first.outside);
+    onTestFinished(async () => {
+      await restarted.restore();
+    });
+    return {
+      coreDb,
+      store,
+      workspaceId,
+      originalAnchor,
+      firstAttemptId,
+      agentSessionId,
+      makeEntry,
+      restarted,
+    };
+  }
+
+  it('D17: first queued admission witnesses the retained idle member before warm binding', async () => {
+    const { coreDb, originalAnchor, agentSessionId, makeEntry, restarted } =
+      await arrangeD17Restart('exact');
+    const secondAttemptId = testEntityId('attempt', 'd17-successor-attempt');
+    const successor = await restarted.admitTurn(await makeEntry('successor'), {
+      attemptId: secondAttemptId,
+      agentSessionId,
+      candidateAgentSessionId: testEntityId('as', 'd17-new-candidate'),
+    });
+    onTestFinished(successor.cleanup);
+    const beforeFinish = readAdmittedTestNanoHost(coreDb, (sqlite) => ({
+      session: getWorkerBackendSession({ sqlite }, secondAttemptId),
+      adoption: sqlite
+        .prepare(`SELECT adoption_boot_id AS bootId, adoption_membership_revision AS revision
+        FROM sandbox_runtime_records WHERE sandbox_runtime_id=?`)
+        .get(originalAnchor!.originalPlacement!.incarnationId),
+    }));
+    expect(beforeFinish.session?.sandboxBindingRef).toBe(originalAnchor?.sandboxBindingRef);
+    expect(beforeFinish.adoption).toMatchObject({ bootId: expect.any(String), revision: 1 });
+    expect(restarted.effects.filter((effect) => effect.kind === 'sandbox.create')).toHaveLength(1);
+    expect(restarted.adoptionCarriages).toEqual([
+      expect.objectContaining({ firstStatus: 200, resultStatus: 204 }),
+    ]);
+    await successor.complete();
+  });
+
+  it.each(['first-mismatch', 'repeat-mismatch'] as const)(
+    'D17: a %s pins only the original and admits an independent fresh slot',
+    async (adoptionPoll) => {
+      const {
+        coreDb,
+        store,
+        workspaceId,
+        originalAnchor,
+        firstAttemptId,
+        agentSessionId,
+        makeEntry,
+        restarted,
+      } = await arrangeD17Restart(adoptionPoll);
+      const { incarnationId, targetId: runtimeTargetId } = originalAnchor!.originalPlacement!;
+      mutateAdmittedTestNanoHost(coreDb, (sqlite) =>
+        setTestNanoHostSandboxSlots(sqlite, runtimeTargetId, 2)
+      );
+      const attemptId = testEntityId('attempt', 'd17-refused-warm');
+      await expect(
+        restarted.admitTurn(await makeEntry('refused-warm'), {
+          attemptId,
+          agentSessionId,
+          candidateAgentSessionId: testEntityId('as', 'd17-refused-candidate'),
+        })
+      ).rejects.toThrow('Native admission returned without its Turn.');
+      const slots = () =>
+        readAdmittedTestNanoHost(coreDb, (sqlite) =>
+          sqlite
+            .prepare(`SELECT
+        sandbox_runtime_id AS id, sandbox_binding_ref AS bindingRef, lifecycle_state AS state,
+        whole_retirement_pinned AS pinned, adoption_boot_id AS adoption
+        FROM sandbox_runtime_records WHERE runtime_target_id=? AND lifecycle_state<>'stopped'
+        ORDER BY sandbox_runtime_id`)
+            .all(runtimeTargetId)
+        );
+      const held = {
+        id: incarnationId,
+        bindingRef: originalAnchor!.sandboxBindingRef,
+        state: 'closing',
+        pinned: 1,
+        adoption: null,
+      };
+      expect(slots()).toEqual([held]);
+      const isRepeat = adoptionPoll === 'repeat-mismatch';
+      expect(restarted.adoptionCarriages).toEqual([
+        expect.objectContaining(
+          isRepeat
+            ? { firstStatus: 200, repeatStatus: 200, resultStatus: 204 }
+            : { firstStatus: 204 }
+        ),
+      ]);
+      const { harnessInstanceId, operationId, sequence } = restarted.adoptionCarriages[0]!;
+      expect(
+        readAdmittedTestNanoHost(coreDb, (sqlite) =>
+          sqlite
+            .prepare(`SELECT
+        operation_state AS state, operation_id AS operationId, next_sequence AS nextSequence
+        FROM harness_instance_records WHERE harness_instance_id=?`)
+            .get(harnessInstanceId)
+        )
+      ).toEqual(
+        isRepeat
+          ? { state: 'settled', operationId, nextSequence: sequence + 1 }
+          : { state: 'idle', operationId: null, nextSequence: sequence }
+      );
+      expect(attempts.requireSchedulerExecutionAttempt(coreDb, attemptId)).toMatchObject({
+        phase: 'closed',
+        bindingRef: null,
+      });
+      const freshThread = await store.createThread(workspaceId, 'Independent D17 selection');
+      const freshAttempt = testEntityId('attempt', 'd17-independent-attempt');
+      const freshSession = testEntityId('as', 'd17-independent-session');
+      const fresh = await restarted.admitTurn(await makeEntry('independent', freshThread.id), {
+        attemptId: freshAttempt,
+        agentSessionId: freshSession,
+        candidateAgentSessionId: freshSession,
+      });
+      onTestFinished(fresh.cleanup);
+      const anchor = readAdmittedTestNanoHost(coreDb, (sqlite) =>
+        getWorkerBackendSession({ sqlite }, freshAttempt)
+      );
+      expect(anchor?.originalPlacement).toMatchObject({
+        targetId: runtimeTargetId,
+        originalEpoch: originalAnchor!.originPhysicalEpoch,
+      });
+      expect(anchor?.originalPlacement?.incarnationId).not.toBe(incarnationId);
+      expect(slots()).toHaveLength(2);
+      expect(slots()).toContainEqual(held);
+      expect(
+        readAdmittedTestNanoHost(coreDb, (sqlite) =>
+          getWorkerBackendSession({ sqlite }, firstAttemptId)
+        )
+      ).toEqual(originalAnchor);
+      expect(restarted.effects.filter((effect) => effect.kind === 'sandbox.create')).toHaveLength(
+        2
+      );
+      await fresh.complete();
+    }
+  );
+
   it('8-05b: one original Delete and every retained Workspace run authorize the exact slot release', async () => {
     const coreDb = await createFactoryCoreDb();
     const store = await createDemoStore({ dataRoot: coreDb.dataRoot });
@@ -2534,6 +2745,115 @@ describe('createConfiguredTurnExecutor', () => {
     });
     expect(slots()).toEqual(before);
     expect(native.effects).toHaveLength(effects);
+  });
+
+  it('SC-63 busy predicate: boot pins an exact live run, not the same Claimed participant after run settlement', async () => {
+    const coreDb = await createFactoryCoreDb();
+    const store = await createDemoStore({ dataRoot: coreDb.dataRoot });
+    const ownerUserId = ensureLocalUser(coreDb);
+    const workspaceId = DEMO_WORKSPACE_ID;
+    recordWorkspaceOwnerMembership({ coreDb, workspaceId, ownerUserId });
+    const manifest = createTestAgentSetup({
+      imageRef: `sha256:${'a'.repeat(64)}`,
+      requiredCapabilities: ['trusted-worker-inference-relay'],
+    }).manifest;
+    const native = await createNativeTaskAdmissionFixture(coreDb, store, {
+      readRuntimeConfig: () =>
+        createInMemoryRuntimeConfigSnapshot({
+          ...loadRuntimeConfig(coreDb.dataRoot),
+          agentManifests: [manifest],
+          gatewayConfig: createTestGatewayConfig(),
+          providerRegistry: new ProviderRegistry([
+            {
+              id: 'agent-openrouter',
+              displayName: 'Boot binding fixture',
+              kind: 'local',
+              models: ['openai/gpt-5.2'],
+            },
+          ]),
+        }),
+    });
+    onTestFinished(async () => {
+      await native.restore();
+    });
+    const turnId = testEntityId('tu', 'boot-pin-live-run');
+    const attemptId = testEntityId('attempt', 'boot-pin-live-run');
+    const agentSessionId = testEntityId('as', 'boot-pin-live-run');
+    const entry = await createTestQueueEntry(coreDb, {
+      backendId: 'nanohost',
+      queueEntryId: 'queue:boot-pin-live-run',
+      requestId: testEntityId('tu', 'boot-pin-live-run-request').slice(3),
+      requestedAgentId: manifest.id,
+      workspaceId,
+      threadId: DEMO_THREAD_ID,
+      turnId,
+      text: 'Keep the exact native run open.',
+      triggerActor: { kind: 'user', id: ownerUserId },
+    });
+    await publishFactoryAdmission(store, entry);
+    const run = await native.admitTurn(entry, {
+      attemptId,
+      agentSessionId,
+      candidateAgentSessionId: agentSessionId,
+    });
+    onTestFinished(async () => {
+      await run.cleanup();
+    });
+    const readBack = () =>
+      readAdmittedTestNanoHostSettled(coreDb, (sqlite) => {
+        const backend = getWorkerBackendSession({ sqlite }, attemptId)!;
+        const incarnation = backend.originalPlacement?.incarnationId;
+        expect(incarnation).toBeDefined();
+        const member = sqlite
+          .prepare(`SELECT participant_id AS id, state FROM sandbox_participants
+        WHERE sandbox_incarnation = ? AND agent_session_id = ?`)
+          .get(incarnation, agentSessionId);
+        const binding = sqlite
+          .prepare(`SELECT current_turn_id AS turn, current_attempt_id AS attempt
+        FROM agent_session_runtime_bindings WHERE agent_session_id = ?`)
+          .get(agentSessionId);
+        return { incarnation, member, binding, image: sqlite.serialize() };
+      });
+    const boot = (cut: Awaited<ReturnType<typeof readBack>>) => {
+      // Reopen an exact stopped Native image on disk so SQLite can open its WAL-mode header.
+      const root = mkdtempSync(join(tmpdir(), 'boot-pin-image-'));
+      const path = join(root, 'nanohost.sqlite');
+      writeFileSync(path, cut.image);
+      const sqlite = new Database(path, { fileMustExist: true });
+      try {
+        const pinned = sqlite
+          .transaction(() =>
+            pinBusySurvivingSandboxesAtBootInTransaction(sqlite, {
+              timestamp: new Date().toISOString(),
+            })
+          )
+          .immediate();
+        return {
+          pinned,
+          sandbox: sqlite
+            .prepare(`SELECT lifecycle_state AS state, whole_retirement_pinned AS pinned
+            FROM sandbox_runtime_records WHERE sandbox_runtime_id = ?`)
+            .get(cut.incarnation),
+        };
+      } finally {
+        sqlite.close();
+        rmSync(root, { recursive: true, force: true });
+      }
+    };
+    expect(store.getTurnById(turnId).status).toBe('running');
+    const busy = await readBack();
+    expect(busy.member).toMatchObject({ id: expect.any(String), state: 'claimed' });
+    expect(busy.binding).toEqual({ turn: turnId, attempt: attemptId });
+    expect(boot(busy)).toEqual({
+      pinned: [busy.incarnation],
+      sandbox: { state: 'closing', pinned: 1 },
+    });
+    await run.complete();
+    const idle = await readBack();
+    expect(idle.incarnation).toBe(busy.incarnation);
+    expect(idle.member).toEqual(busy.member);
+    expect(idle.binding).toEqual({ turn: null, attempt: null });
+    expect(boot(idle)).toEqual({ pinned: [], sandbox: { state: 'open', pinned: 0 } });
   });
 
   it('exposes NanoHost as the sole production runtime selector', () => {

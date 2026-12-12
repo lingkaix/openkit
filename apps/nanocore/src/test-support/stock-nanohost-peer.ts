@@ -17,6 +17,7 @@ import {
   type NanoHostSessionDispatch,
   type NanoHostSessionEffectRequest,
   registerNanoHostSessionEffectRoutes,
+  registerNanoHostSessionSemanticRoutes,
 } from '../runtime/nanohost-session-dispatch.js';
 import type { WorkerStorageBinding } from '../runtime/worker-storage-binding-records.js';
 import { commandInputHash } from '../storage/control-store-input.js';
@@ -106,13 +107,15 @@ type StockReply = { readonly status: number; readonly body: string };
 export async function postStockNanoHost(
   client: ClientHttp2Session | undefined,
   path: string,
-  body: Readonly<Record<string, unknown>>
+  body: Readonly<Record<string, unknown>>,
+  requestHeaders?: Readonly<Record<string, string>>
 ): Promise<StockReply> {
   if (!client) throw new Error('Stock NanoHost peer has no H2 connection.');
   const stream = client.request({
     ':method': 'POST',
     ':path': path,
     'content-type': 'application/json',
+    ...requestHeaders,
   });
   const response = once(stream, 'response');
   stream.end(JSON.stringify(body));
@@ -135,7 +138,19 @@ export async function withStockNanoHostStopPeer<T>(
     dispatch: NanoHostSessionDispatch,
     client: ClientHttp2Session,
     reconnect: (successor: StockStopObserver) => Promise<ClientHttp2Session>
-  ) => Promise<T>
+  ) => Promise<T>,
+  harness?: Pick<
+    Parameters<typeof registerNanoHostSessionSemanticRoutes>[0],
+    | 'harnessCommandDispatched'
+    | 'harnessCommandDeliveryFailed'
+    | 'harnessResultSettled'
+    | 'nativeHarnessLifecycle'
+    | 'releaseIdentity'
+  > & {
+    readonly sandboxId: string;
+    readonly liveMounts: readonly string[];
+    readonly slotCount: number;
+  }
 ): Promise<T> {
   const sessionAuthority = createNanoHostTransportSessionAuthority();
   const nativeStorage = currentAdmittedTestNanoHostStorage(coreDb);
@@ -147,6 +162,16 @@ export async function withStockNanoHostStopPeer<T>(
   });
   const app = new Hono<{ Variables: AuthVariables }>();
   registerNanoHostSessionEffectRoutes({ app, dispatch });
+  if (harness) {
+    registerNanoHostSessionSemanticRoutes({
+      app,
+      coreDb,
+      dispatch,
+      nativeStorage: { state: 'ready', value: nativeStorage },
+      nanoHostConfig: observer,
+      ...harness,
+    });
+  }
   const listener = getRequestListener(app.fetch);
   let currentObserver = observer;
   let physical = Promise.withResolvers<object>();
@@ -194,13 +219,14 @@ export async function withStockNanoHostStopPeer<T>(
         JSON.stringify({
           physicalEpoch: next.physicalEpoch,
           receiptStoreId: TEST_CREATE_RECEIPT_STORE_ID,
-          freshEmpty: true,
+          freshEmpty: !harness,
           predecessorFenced: true,
           ready: true,
           deleteRepeat: true,
           hostSequence: Math.max(next.connectionGeneration, (sequence ?? 0) + 1),
-          liveSandboxes: [],
-          liveMounts: [],
+          liveSandboxes: harness ? [harness.sandboxId] : [],
+          liveMounts: harness?.liveMounts ?? [],
+          ...(harness ? { slotCount: harness.slotCount } : {}),
         })
       ),
       { ...next, nativeStorage, coreDb }

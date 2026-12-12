@@ -370,7 +370,19 @@ const harnessLifecycleInputSchema = z.discriminatedUnion('kind', [
       expectedStorageRevision: z.number().int().positive().safe(),
       expectedAttachmentGeneration: z.number().int().positive().safe(),
       bootId: identity,
-      preBootCensusWitnessed: z.boolean(),
+      witness: z.strictObject({
+        membershipRevision: z.number().int().nonnegative().safe(),
+        originPhysicalEpoch: identity,
+        connectionGeneration: z.number().int().positive().safe(),
+        unproved: z.literal(true).optional(),
+        receipts: z.array(
+          z.strictObject({
+            participantId: identity,
+            operationId: z.string().regex(/^[a-f0-9]{64}$/),
+            sequence: z.number().int().nonnegative().safe(),
+          })
+        ),
+      }),
       timestamp,
     })
     .strict(),

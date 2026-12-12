@@ -32,7 +32,6 @@ import { transitionAdmittedNanoHostRuntimeTarget } from './nanohost-transport-ow
 import {
   allocateSandboxInTransaction,
   markSandboxStopLostInTransaction,
-  pinBusySurvivingSandboxesAtBootInTransaction,
   reserveSandboxDeleteRepeatInTransaction,
   resolveWorkerStorageWriterHoldInTransaction,
   type SandboxDeleteRepeatDecision,
@@ -59,6 +58,45 @@ const now = '2026-11-21T00:00:00.000Z';
 const settleAt = '2026-11-21T00:00:01.000Z';
 const storageRef = 'original-volume';
 const sandboxBindingRef = 'original-sandbox-binding';
+
+it('D17: validates the attached Volume before checking the original H2 witness', async () => {
+  const f = await allocation('d17-exact-adoption');
+  f.owner.setup((sqlite) =>
+    settleAllocatedSandboxInTransaction(sqlite, {
+      sandboxBindingRef,
+      originPhysicalEpoch: epoch,
+      outcome: 'ready',
+      timestamp: settleAt,
+    })
+  );
+  const input = {
+    sandboxRuntimeId: f.sandboxRuntimeId,
+    storageRef,
+    expectedStorageRevision: f.ticket().expectedRevision,
+    expectedAttachmentGeneration: f.ticket().attachmentGeneration,
+    bootId: 'd17-exact-boot',
+    witness: {
+      membershipRevision: 0,
+      originPhysicalEpoch: epoch,
+      connectionGeneration: 1,
+      receipts: [],
+    },
+    timestamp: settleAt,
+  };
+  const adopt = (request: typeof input) =>
+    f.owner.setup((sqlite) => adoptIdleSandboxInTransaction(sqlite, request));
+  const wrongConnection = { ...input, witness: { ...input.witness, connectionGeneration: 2 } };
+  expect(() =>
+    adopt({ ...wrongConnection, expectedStorageRevision: input.expectedStorageRevision + 1 })
+  ).toThrow('revision_conflict');
+  expect(() => adopt(wrongConnection)).toThrow('census witness');
+  adopt(input);
+  expect(
+    f.owner.read((sqlite) =>
+      readDurableOriginalCommitByKey(sqlite, `sandbox-adopt:${f.sandboxRuntimeId}:${input.bootId}`)
+    )
+  ).toMatchObject({ objectName: 'Sandbox', committedState: 'Ready' });
+});
 
 async function allocation(seed: string) {
   const root = mkdtempSync(join(tmpdir(), 'openkit-sandbox-stop-'));
@@ -808,7 +846,7 @@ it.each(['queued', 'dispatched'] as const)(
   }
 );
 
-it('S4/S5/S7, J1/J2: BIND reuses the place; boot pins a busy original before whole teardown', async () => {
+it('S4/S5/S7, J1/J2: BIND reuses the place; J2 cannot undo an original whole Stop', async () => {
   const f = await allocation('member-lifecycle');
   const placement = {
     workspaceId: 'workspace',
@@ -919,10 +957,13 @@ it('S4/S5/S7, J1/J2: BIND reuses the place; boot pins a busy original before who
   close(first, 'dispose');
   expect(slot()).toMatchObject({ state: 'open', pinned: 0 });
   join(next);
+  // Claimed alone is not boot-busy (D4/D17); use the real S7 owner for this teardown cut.
   f.owner.setup((sqlite) =>
-    expect(pinBusySurvivingSandboxesAtBootInTransaction(sqlite, { timestamp: settleAt })).toEqual([
-      f.sandboxRuntimeId,
-    ])
+    beginSandboxStopInTransaction(sqlite, {
+      sandboxRuntimeId: f.sandboxRuntimeId,
+      stopRequestId: 'member-lifecycle-whole-stop',
+      timestamp: settleAt,
+    })
   );
   await f.owner.reopen();
   expect(slot()).toMatchObject({ state: 'closing', pinned: 1 });

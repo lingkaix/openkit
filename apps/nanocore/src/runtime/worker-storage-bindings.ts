@@ -167,7 +167,6 @@ async function prepareAttachmentPublisher(
               const current = getNanoHostRuntimeTarget(owner, target.targetId);
               if (
                 !current?.ready ||
-                !current.freshEmpty ||
                 !current.predecessorFenced ||
                 current.connectionGeneration !== target.connectionGeneration ||
                 current.deploymentId !== target.deploymentId ||

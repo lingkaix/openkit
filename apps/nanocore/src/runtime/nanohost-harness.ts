@@ -38,6 +38,7 @@ export {
   readNanoHostHarnessCloseReceiver,
   readNanoHostIdleCloseAuthority,
   readNanoHostMeasuredHarnessIdentity,
+  readNanoHostPreBindCensus,
   readNanoHostThreadAgentSessionBinding,
   readUnboundNanoHostRetiredResident,
   readWarmClosingParticipant,

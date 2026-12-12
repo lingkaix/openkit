@@ -1366,7 +1366,7 @@ export function readNanoHostPhysicalCleanupReceipt(
     !receipt ||
     receipt.observedAt !== session.physicalCleanedAt ||
     !target?.ready ||
-    !target.freshEmpty ||
+    (target.physicalEpoch !== session.originPhysicalEpoch && !target.freshEmpty) ||
     !target.predecessorFenced ||
     !target.physicalEpoch ||
     !isEntityId('hepoch', target.physicalEpoch) ||
@@ -1559,7 +1559,7 @@ export function applyNanoHostRecoveryMutation(
       !target ||
       !isDeepStrictEqual(target, input.target) ||
       !target.ready ||
-      !target.freshEmpty ||
+      (target.physicalEpoch !== session.originPhysicalEpoch && !target.freshEmpty) ||
       !target.predecessorFenced ||
       !target.physicalEpoch ||
       !isEntityId('hepoch', target.physicalEpoch) ||

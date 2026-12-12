@@ -629,7 +629,7 @@ export function expireAllocatingSandboxesInTransaction(
 
 /**
  * Boot S7 PIN (r13): pins whole_retirement_pinned = 1 and transitions every busy surviving
- * Sandbox (with Claimed/Closing participants or open harnesses) via S7 -> Stopping + J1
+ * Sandbox (with a live run, closing participant or unsettled accepted call) via S7 + J1
  * before any new BIND/JOIN/J2 can run on this boot.
  */
 export function pinBusySurvivingSandboxesAtBootInTransaction(
@@ -645,12 +645,17 @@ export function pinBusySurvivingSandboxesAtBootInTransaction(
            EXISTS (
              SELECT 1 FROM sandbox_participants p
              WHERE p.sandbox_incarnation = s.sandbox_runtime_id
-               AND p.state IN ('claimed', 'closing')
+               AND p.state = 'closing'
            )
            OR EXISTS (
              SELECT 1 FROM harness_instance_records h
              WHERE h.sandbox_runtime_id = s.sandbox_runtime_id
-               AND h.open_session_count > 0
+               AND (h.active_turn_count > 0 OR h.operation_state IN ('dispatched', 'unknown')
+                 OR EXISTS (
+                   SELECT 1 FROM agent_session_runtime_bindings b
+                   WHERE b.harness_instance_id = h.harness_instance_id
+                     AND (b.current_turn_id IS NOT NULL OR b.current_attempt_id IS NOT NULL)
+                 ))
            )
          )`
     )

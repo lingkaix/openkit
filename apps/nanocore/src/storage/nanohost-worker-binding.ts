@@ -88,7 +88,6 @@ export function inspectNanoHostWorkerBinding(
     session.physicalCleanedAt === null &&
     session.workspaceHandoffState === 'complete' &&
     !!target?.ready &&
-    target.freshEmpty &&
     target.predecessorFenced &&
     target.deploymentId === session.deploymentId &&
     target.physicalEpoch === session.originPhysicalEpoch;

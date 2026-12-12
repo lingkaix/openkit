@@ -296,7 +296,6 @@ function requireCoreImageTarget(
   if (
     !admitted?.predecessorFenced ||
     !admitted.ready ||
-    !admitted.freshEmpty ||
     admitted.targetId !== target.targetId ||
     admitted.identityId !== target.identityId ||
     admitted.deploymentId !== target.deploymentId ||
@@ -556,7 +555,6 @@ export function requireCoreNanoHostMaterializationPreparation(
   if (
     !target?.predecessorFenced ||
     !target.ready ||
-    !target.freshEmpty ||
     target.targetId !== input.target.targetId ||
     target.identityId !== input.target.identityId ||
     target.deploymentId !== input.target.deploymentId ||

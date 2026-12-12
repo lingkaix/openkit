@@ -367,13 +367,12 @@ export function recordWorkerBackendSessionMaterializing(
     const runtimeTarget = owner.sqlite
       .prepare(
         `SELECT deployment_id AS deploymentId, predecessor_fenced AS predecessorFenced,
-                ready, fresh_empty AS freshEmpty, physical_epoch AS physicalEpoch
+                ready, physical_epoch AS physicalEpoch
          FROM nanohost_runtime_targets WHERE target_id = ?`
       )
       .get(input.identity.runtimeTargetId) as
       | {
           readonly deploymentId: string;
-          readonly freshEmpty: 0 | 1;
           readonly physicalEpoch: string | null;
           readonly predecessorFenced: 0 | 1;
           readonly ready: 0 | 1;
@@ -384,7 +383,6 @@ export function recordWorkerBackendSessionMaterializing(
       runtimeTarget.deploymentId !== input.identity.deploymentId ||
       runtimeTarget.predecessorFenced !== 1 ||
       runtimeTarget.ready !== 1 ||
-      runtimeTarget.freshEmpty !== 1 ||
       !runtimeTarget.physicalEpoch ||
       !isEntityId('hepoch', runtimeTarget.physicalEpoch)
     ) {
@@ -749,7 +747,6 @@ function readCurrentSubmitPlacement(
 
   const target = getNanoHostRuntimeTarget(owner, session.runtimeTargetId);
   return target?.ready &&
-    target.freshEmpty &&
     target.predecessorFenced &&
     target.identityId === expected.identityId &&
     target.deploymentId === session.deploymentId &&

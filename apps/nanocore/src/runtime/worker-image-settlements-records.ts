@@ -176,7 +176,6 @@ export function settleAdmittedWorkerImageInTransaction(
   if (
     !current ||
     !current.ready ||
-    !current.freshEmpty ||
     !current.predecessorFenced ||
     current.deploymentId !== target.deploymentId ||
     current.identityId !== target.identityId ||

@@ -54,6 +54,7 @@ import { FsStore } from '../lib/store.js';
 import { OperationError } from '../operation-error.js';
 import { readNanoHostReadyBindingCleanup } from '../runtime/nanohost-harness-records.js';
 import {
+  findSchedulerAdmissionForTurn,
   requireSchedulerExecutionAttemptAdmissionContext,
   type SchedulerWorkerStorageChoice,
 } from '../scheduler-records.js';
@@ -233,6 +234,7 @@ import {
   readIdleSandboxHarnesses,
   readNanoHostHarnessCloseReceiver,
   readNanoHostIdleCloseAuthority,
+  readNanoHostPreBindCensus,
   readNanoHostThreadAgentSessionBinding,
   readUnboundNanoHostRetiredResident,
   readWarmClosingParticipant,
@@ -554,7 +556,7 @@ export interface ConfiguredWorkerLifecycleRuntime {
   readonly acceptNanoHostHarnessCommand: (
     command: NanoHostHarnessCommand,
     signal?: AbortSignal,
-    setLaunchCheck?: (check: () => void) => void
+    setLaunchCheck?: (check: (adoptionContradicted?: boolean) => void) => void
   ) => Promise<NanoHostHarnessCommand | null>;
   /** Advances one exact live producer after its durable Harness result settles. */
   readonly acceptNanoHostHarnessResult: (
@@ -957,6 +959,12 @@ interface PendingNanoHostHarnessOperation {
     readonly memberHandoff?: true;
     readonly successorAttemptId?: string;
     prepared?: PreparedNanoHostHarnessOperation;
+  };
+  readonly preBind?: {
+    readonly prepared: PreparedNanoHostHarnessOperation;
+    readonly assertCurrent: () => void;
+    carried: boolean;
+    contradicted: boolean;
   };
   /** Original native descriptors and raw carriage stay with this existing live waiter. */
   journal?: {
@@ -1491,7 +1499,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
   public async acceptHarnessCommand(
     command: NanoHostHarnessCommand,
     signal?: AbortSignal,
-    setLaunchCheck?: (check: () => void) => void
+    setLaunchCheck?: (check: (adoptionContradicted?: boolean) => void) => void
   ): Promise<NanoHostHarnessCommand | null> {
     const bindingId = command.body.agentSessionRuntimeBindingId;
     const session = [...this.sessions.values()].find(
@@ -1519,6 +1527,26 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       [...this.sharedHarnesses.values()].find(
         (harness) => harness.harnessInstanceId === command.harnessInstanceId
       );
+    if (pending.preBind) {
+      const { prepared, assertCurrent } = pending.preBind;
+      if (!isDeepStrictEqual(prepared.command, command))
+        throw new Error('NanoHost pre-bind inspection conflicts with its original command.');
+      pending.operationId = command.operationId;
+      try {
+        assertCurrent();
+      } catch (error) {
+        this.failHarnessDelivery(command, error);
+        return null;
+      }
+      const preBind = pending.preBind;
+      setLaunchCheck?.((adoptionContradicted) => {
+        assertCurrent();
+        // A failed native write after this handoff may have reached the original member.
+        preBind.carried = true;
+        preBind.contradicted ||= adoptionContradicted === true;
+      });
+      return command;
+    }
     const idleClose = pending.coreIdleClose;
     if (idleClose) {
       const prepared = idleClose.prepared;
@@ -1973,6 +2001,30 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       : undefined;
     const pending = session?.pendingHarnessOperation ?? closeOwner?.pending;
     if (!pending) return;
+    if (pending.preBind && closeOwner) {
+      const { prepared, carried } = pending.preBind;
+      const timestamp = new Date().toISOString();
+      const transition = carried
+        ? markNanoHostHarnessOperationUnknown(this.harnessWriter(), {
+            harnessBindingRef: closeOwner.inspection.harnessBindingRef,
+            operationId: prepared.command.operationId,
+            timestamp,
+          })
+        : expireNanoHostHarnessQueuedOperation(this.harnessWriter(), {
+            harnessBindingRef: closeOwner.inspection.harnessBindingRef,
+            timestamp,
+            expectedInspection: {
+              operationId: prepared.command.operationId,
+              sequence: prepared.command.sequence,
+            },
+          });
+      void transition.then(
+        () => pending.reject(new NanoHostCleanupFencePendingError()),
+        (error: unknown) =>
+          pending.reject(error instanceof Error ? error : new NanoHostCleanupFencePendingError())
+      );
+      return;
+    }
     if (
       pending.closeDeparture?.expectedReferenceId !== undefined &&
       pending.closeDeparture.expectedReferenceId !== null
@@ -2092,6 +2144,21 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       )
         throw new Error('NanoHost Login close settlement clock conflicts.');
       pending.closeDeparture.completedAt = settlement.completedAt;
+    }
+    if (pending.preBind) {
+      if (pending.sequence !== result.sequence || pending.operation !== 'session.inspect')
+        throw new Error('NanoHost pre-bind inspection result conflicts with its original command.');
+      try {
+        pending.preBind.assertCurrent();
+        if (pending.preBind.contradicted || result.disposition !== 'succeeded')
+          throw new Error('NanoHost pre-bind inspect was unproved.');
+        pending.resolve(parseHarnessResultBody('session.inspect', result));
+      } catch (error) {
+        pending.reject(
+          error instanceof Error ? error : new Error('NanoHost pre-bind inspect failed.')
+        );
+      }
+      return;
     }
     if (pending.coreIdleClose) {
       if (
@@ -2542,13 +2609,8 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       }
       return existing;
     }
-    const retained = this.readNanoHost(({ sqlite }) =>
-      sqlite
-        .prepare(
-          `SELECT 1 FROM sandbox_runtime_records
-           WHERE sandbox_compatibility_key = ? AND lifecycle_state <> 'stopped'`
-        )
-        .get(sandboxCompatibilityKey)
+    const retained = this.readNanoHost((owner) =>
+      readNanoHostPreBindCensus(owner, { sandboxCompatibilityKey })
     );
     if (!retained) return null;
     // Restart = interrupt + hold: its resources stay occupied until the rebuilt recovery decides.
@@ -4653,6 +4715,303 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
     // A held Worker Control restore can only refuse registration. Report the existing unavailable
     // result here, before any dispatch commit, Workspace intent or Sandbox effect exists to unwind.
     if (this.workerControlGateway?.restoreHeld()) return 'capacity-saturated';
+    const incoming = findSchedulerAdmissionForTurn(this.coreDb, environmentPackage.scope);
+    const choice = incoming?.workerStorageChoice;
+    const sandboxCompatibilityKey = nanoHostSandboxCompatibilityKey(environmentPackage);
+    if (
+      incoming &&
+      choice?.kind !== 'fresh' &&
+      environmentPackage.credentials.declarations.length === 0 &&
+      this.nanoHostOwner?.state === 'ready' &&
+      !this.sharedSandboxes.has(sandboxCompatibilityKey)
+    ) {
+      const selected = this.readNanoHost((owner) => {
+        if (choice?.kind !== 'selected')
+          return readNanoHostPreBindCensus(owner, { sandboxCompatibilityKey });
+        const bindingRef = getWorkerStorageBinding(owner, choice)?.currentSandboxBindingRef;
+        return bindingRef
+          ? readNanoHostPreBindCensus(owner, { sandboxBindingRef: bindingRef })
+          : null;
+      });
+      const bindingRef = selected?.sandbox.sandboxBindingRef;
+      if (bindingRef) {
+        if (
+          selected?.sandbox.sandboxCompatibilityKey === sandboxCompatibilityKey &&
+          selected.binding &&
+          selected.target
+        ) {
+          const { sandbox, binding, target, rows } = selected;
+          if (sandbox.stopRequestId === `stop-adoption-unproved:${sandbox.sandboxRuntimeId}`)
+            throw new WorkerGovernanceCapacityUnavailableError(
+              'The original Sandbox is held after idle adoption was refused.',
+              'placement'
+            );
+          // Volume revision and work-slot audience are checked before constructing P3.
+          if (
+            choice?.kind === 'selected' &&
+            (choice.expectedRevision !== binding.revision ||
+              choice.storageRef !== binding.storageRef ||
+              choice.purpose !== 'work' ||
+              (choice.reuseWorkSlotRef && choice.reuseWorkSlotRef !== binding.currentWorkSlotRef))
+          )
+            throw new WorkerStorageBindingError(
+              'revision_conflict',
+              'Original adopted Volume changed.'
+            );
+          if (!binding.contributors.every(this.workerStorageAudienceAuthorizer(environmentPackage)))
+            throw new NanoHostCleanupFencePendingError();
+          if (
+            binding.state !== 'attached' ||
+            binding.writerHold ||
+            binding.workspaceId !== environmentPackage.scope.workspaceId ||
+            binding.currentSandboxBindingRef !== bindingRef ||
+            !target.ready ||
+            sandbox.physicalEpoch !== target.physicalEpoch ||
+            sandbox.healthState !== 'ready' ||
+            sandbox.lifecycleState !== 'open' ||
+            sandbox.drainState !== 'accepting' ||
+            sandbox.cleanupState !== 'clean'
+          )
+            throw new NanoHostCleanupFencePendingError();
+          const bootId = executionJournalProcessWitness();
+          const receipts: { participantId: string; operationId: string; sequence: number }[] = [];
+          const lifecycle = this.harnessTurnLifecycle();
+          const witness = {
+            membershipRevision: sandbox.membershipRevision,
+            originPhysicalEpoch: sandbox.physicalEpoch,
+            connectionGeneration: target.connectionGeneration,
+            receipts,
+          };
+          const publish = {
+            kind: 'sandbox.adopt-idle' as const,
+            sandboxRuntimeId: sandbox.sandboxRuntimeId,
+            storageRef: binding.storageRef,
+            expectedStorageRevision: binding.revision,
+            expectedAttachmentGeneration: binding.attachmentGeneration,
+            bootId,
+            witness,
+            timestamp: new Date().toISOString(),
+          };
+          const writer = this.nanoHostOwner.value;
+          const restoredSandbox: NanoHostSharedSandbox = {
+            bridgeOpen: rows.length > 0,
+            oneShotCredentials: false,
+            providerComparisonValues: null,
+            writerCleanupProved: false,
+            imageDigest: sandbox.imageDigest,
+            maxActiveTurns: sandbox.maxActiveTurns,
+            originPhysicalEpoch: sandbox.physicalEpoch,
+            runtimeTargetId: sandbox.runtimeTargetId,
+            sandboxBindingRef: bindingRef,
+            sandboxId: nanoHostSandboxId(sandbox.sandboxRuntimeId),
+            sandboxCompatibilityKey,
+            sandboxIntegrationBindingRef: sandbox.sandboxIntegrationBindingRef,
+            sandboxRuntimeId: sandbox.sandboxRuntimeId,
+            workerStorageBinding: binding,
+          };
+          const restoredHarnesses: NanoHostSharedHarness[] = [];
+          try {
+            for (const member of rows) {
+              if (
+                member.participantState !== 'claimed' ||
+                member.activeTurnCount !== 0 ||
+                member.currentTurnId !== null ||
+                member.lifecycleState !== 'open' ||
+                !member.nativeHandleDigest ||
+                !member.harnessInstanceId ||
+                !member.harnessBindingRef ||
+                !member.harnessCompatibilityKey ||
+                !member.agentSessionId ||
+                !member.agentSessionRuntimeBindingId
+              )
+                throw new NanoHostCleanupFencePendingError();
+              const inspection = {
+                agentSessionId: member.agentSessionId,
+                agentSessionRuntimeBindingId: member.agentSessionRuntimeBindingId,
+                harnessInstanceId: member.harnessInstanceId,
+                harnessBindingRef: member.harnessBindingRef,
+                harnessCompatibilityKey: member.harnessCompatibilityKey,
+                nativeHandleDigest: member.nativeHandleDigest,
+                reusable: false,
+              };
+              await this.withHarnessOperationSlot(inspection.harnessInstanceId, async () => {
+                const admittedUnixMs = Date.now();
+                const deadlineMonotonicMs = performance.now() + NANO_HOST_HARNESS_RESULT_BUDGET_MS;
+                const assertCurrent = () => {
+                  const current = this.readNanoHost((owner) =>
+                    readNanoHostPreBindCensus(owner, { sandboxBindingRef: bindingRef })
+                  );
+                  const queued = findSchedulerAdmissionForTurn(
+                    this.coreDb,
+                    environmentPackage.scope
+                  );
+                  const preparing = listSchedulerExecutionAttemptsForTurn(
+                    this.coreDb,
+                    environmentPackage.scope
+                  ).find(
+                    (attempt) =>
+                      attempt.queueEntryId === incoming.queueEntryId && attempt.phase === 'open'
+                  );
+                  if (
+                    !current ||
+                    !isDeepStrictEqual(current.sandbox, sandbox) ||
+                    !isDeepStrictEqual(current.binding, binding) ||
+                    current.target?.connectionGeneration !== target.connectionGeneration ||
+                    current.target?.physicalEpoch !== target.physicalEpoch ||
+                    !current.target?.ready ||
+                    !isDeepStrictEqual(
+                      current.rows.map(
+                        ({ operationState: _, nextSequence: _sequence, ...row }) => row
+                      ),
+                      rows.map(({ operationState: _, nextSequence: _sequence, ...row }) => row)
+                    ) ||
+                    Date.now() >= admittedUnixMs + NANO_HOST_HARNESS_RESULT_BUDGET_MS ||
+                    performance.now() >= deadlineMonotonicMs ||
+                    queued?.queueEntryId !== incoming.queueEntryId ||
+                    !preparing ||
+                    preparing.disposition !== 'not_accepted' ||
+                    preparing.operationId !== null ||
+                    preparing.deadline !== null ||
+                    !currentScheduledTurnWorkspaceAuthority(
+                      this.coreDb,
+                      environmentPackage.scope,
+                      'runtime.launch',
+                      true
+                    )
+                  )
+                    throw new NanoHostCleanupFencePendingError();
+                  return current;
+                };
+                const current = assertCurrent();
+                const body = {
+                  agentSessionId: inspection.agentSessionId,
+                  agentSessionRuntimeBindingId: inspection.agentSessionRuntimeBindingId,
+                  adoption: {
+                    bootId,
+                    membershipRevision: sandbox.membershipRevision,
+                    physicalEpoch: sandbox.physicalEpoch,
+                    connectionGeneration: target.connectionGeneration,
+                    participantId: member.participantId,
+                    admissionRef: incoming.queueEntryId,
+                    roster: current.rows.map(({ harnessInstanceId, nextSequence }) => ({
+                      harnessInstanceId,
+                      nextSequence,
+                    })),
+                  },
+                };
+                const prepared = this.prepareHarnessOperation({
+                  body,
+                  harnessInstanceId: inspection.harnessInstanceId,
+                  operation: 'session.inspect',
+                  timestamp: new Date().toISOString(),
+                });
+                const result = Promise.withResolvers<Readonly<Record<string, unknown>>>();
+                void result.promise.catch(() => {});
+                const pending: PendingNanoHostHarnessOperation = {
+                  operation: 'session.inspect',
+                  sequence: prepared.command.sequence,
+                  operationId: null,
+                  resolve: result.resolve,
+                  reject: result.reject,
+                  timeout: null,
+                  admittedUnixMs,
+                  deadlineUnixMs: admittedUnixMs + NANO_HOST_HARNESS_RESULT_BUDGET_MS,
+                  deadlineMonotonicMs,
+                  preBind: { prepared, assertCurrent, carried: false, contradicted: false },
+                };
+                const closeOwner = { inspection, pending };
+                if (this.agentSessionCloseOwners.has(inspection.agentSessionRuntimeBindingId))
+                  throw new NanoHostCleanupFencePendingError();
+                this.agentSessionCloseOwners.set(
+                  inspection.agentSessionRuntimeBindingId,
+                  closeOwner
+                );
+                try {
+                  await queueNanoHostHarnessOperation(
+                    this.coreDb,
+                    {
+                      prepared,
+                      body,
+                      harnessInstanceId: inspection.harnessInstanceId,
+                      operation: 'session.inspect',
+                      timestamp: new Date().toISOString(),
+                    },
+                    lifecycle
+                  );
+                  this.armHarnessOperationTimeout(
+                    pending,
+                    inspection.harnessBindingRef,
+                    () =>
+                      this.agentSessionCloseOwners.get(inspection.agentSessionRuntimeBindingId) ===
+                      closeOwner,
+                    () =>
+                      this.agentSessionCloseOwners.delete(inspection.agentSessionRuntimeBindingId)
+                  );
+                  const observed = await result.promise;
+                  if (
+                    observed.state !== 'open' ||
+                    observed.cleanupState !== 'clean' ||
+                    observed.childState !== 'running' ||
+                    observed.nativeHandleState !== 'ready' ||
+                    observed.nativeHandleDigest !== member.nativeHandleDigest
+                  )
+                    throw new NanoHostCleanupFencePendingError();
+                  receipts.push({
+                    participantId: member.participantId,
+                    operationId: prepared.command.operationId,
+                    sequence: prepared.command.sequence,
+                  });
+                } finally {
+                  if (pending.timeout) clearTimeout(pending.timeout);
+                  if (
+                    this.agentSessionCloseOwners.get(inspection.agentSessionRuntimeBindingId) ===
+                    closeOwner
+                  )
+                    this.agentSessionCloseOwners.delete(inspection.agentSessionRuntimeBindingId);
+                }
+              });
+              restoredHarnesses.push({
+                adapterId: member.adapterId,
+                adapterVersion: member.adapterVersion,
+                harnessCompatibilityKey: inspection.harnessCompatibilityKey,
+                harnessBindingRef: inspection.harnessBindingRef,
+                harnessInstanceId: inspection.harnessInstanceId,
+                maxActiveTurns: member.maxActiveTurns,
+                sandbox: restoredSandbox,
+                bindings: new Map([
+                  [
+                    inspection.agentSessionId,
+                    {
+                      agentSessionCompatibilityKey: member.agentSessionCompatibilityKey,
+                      agentSessionRuntimeBindingId: inspection.agentSessionRuntimeBindingId,
+                      nativeHandleDigest: member.nativeHandleDigest,
+                      nextTurnSequence: member.nextTurnSequence,
+                      runtimeCredentialValues: null,
+                    },
+                  ],
+                ]),
+              });
+            }
+            await writer.harnessLifecycle(publish);
+          } catch {
+            await writer.harnessLifecycle({
+              ...publish,
+              witness: { ...witness, receipts: [], unproved: true },
+            });
+            throw new WorkerGovernanceCapacityUnavailableError(
+              'The original Sandbox is held after idle adoption was refused.',
+              'placement'
+            );
+          }
+          this.sharedSandboxes.set(sandboxCompatibilityKey, restoredSandbox);
+          for (const harness of restoredHarnesses)
+            this.sharedHarnesses.set(
+              nanoHostSharedHarnessMapKey(sandboxCompatibilityKey, harness.harnessCompatibilityKey),
+              harness
+            );
+        }
+      }
+    }
     // Compatible live residents share only the authored aggregate capacity. Closing Turns
     // retain their live reservation through output collection and the complete handoff.
     const eviction = this.inspectIncompatibleIdleSandbox(environmentPackage);
@@ -11500,14 +11859,15 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
           if (retainedResult) {
             // The exact Core result stays available for result-only recovery. Expiry
             // ends this caller's wait; it cannot turn observed execution into non-execution.
-          } else if (dispatchedId) {
+          } else if (dispatchedId && (!pending.preBind || pending.preBind.carried)) {
             await markNanoHostHarnessOperationUnknown(this.harnessWriter(), {
               harnessBindingRef,
               operationId: dispatchedId,
               timestamp: new Date().toISOString(),
             });
           } else if (pending.sequence !== null) {
-            const prepared = pending.journal?.prepared?.command;
+            const prepared =
+              pending.preBind?.prepared.command ?? pending.journal?.prepared?.command;
             await expireNanoHostHarnessQueuedOperation(this.harnessWriter(), {
               harnessBindingRef,
               timestamp: new Date().toISOString(),

@@ -1,4 +1,9 @@
 import { isEntityId, verifyLifecycleGate, verifyObjectFactGate } from '@openkit/protocol';
+import { sha256Hex } from '@openkit/protocol/digest';
+import {
+  HarnessResultEnvelopeReaderSchema,
+  parseHarnessResultBody,
+} from '@openkit/worker-protocol';
 import type Database from 'better-sqlite3';
 import { sql } from 'drizzle-orm';
 import { drizzle } from 'drizzle-orm/better-sqlite3';
@@ -1069,10 +1074,22 @@ export function adoptIdleSandboxInTransaction(
     readonly expectedStorageRevision?: number;
     readonly expectedAttachmentGeneration?: number;
     readonly bootId: string;
-    readonly preBootOriginalCensusWitnessVerified: boolean;
+    readonly preBootOriginalCensusWitnessVerified?: boolean;
+    readonly witness?: {
+      readonly membershipRevision: number;
+      readonly originPhysicalEpoch: string;
+      readonly connectionGeneration: number;
+      readonly unproved?: true | undefined;
+      readonly receipts: readonly {
+        readonly participantId: string;
+        readonly operationId: string;
+        readonly sequence: number;
+      }[];
+    };
     readonly timestamp: string;
-  }
-): { readonly adoptionBootId: string; readonly adoptionMembershipRevision: number } {
+  },
+  pinUnproved?: () => void
+): { readonly adoptionBootId: string; readonly adoptionMembershipRevision: number } | null {
   const sandboxLocator = nanoHostSandboxId(input.sandboxRuntimeId);
   return commitInSingleFileTransaction(
     sqlite,
@@ -1140,16 +1157,11 @@ export function adoptIdleSandboxInTransaction(
           throw new Error('revision_conflict: attached Volume failed pre-witness adoption check.');
         }
       }
-      // Step 2: require pre-boot original-census witness before first JOIN/BIND.
-      if (!input.preBootOriginalCensusWitnessVerified) {
-        throw new Error(
-          'Idle Sandbox adoption requires verified pre-boot original-census witness.'
-        );
-      }
-      // Step 3: re-read Host Epoch at publication inside the deciding transaction.
+      // Recheck the exact H2 observation after verifying the Volume revision.
       const target = db
         .prepare(
-          `SELECT ready, predecessor_fenced AS predecessorFenced, physical_epoch AS physicalEpoch
+          `SELECT ready, predecessor_fenced AS predecessorFenced, physical_epoch AS physicalEpoch,
+                  connection_generation AS connectionGeneration
            FROM nanohost_runtime_targets WHERE target_id = ?`
         )
         .get(sandbox.runtimeTargetId) as
@@ -1157,6 +1169,7 @@ export function adoptIdleSandboxInTransaction(
             readonly ready: 0 | 1;
             readonly predecessorFenced: 0 | 1;
             readonly physicalEpoch: string | null;
+            readonly connectionGeneration: number;
           }
         | undefined;
       if (
@@ -1167,30 +1180,116 @@ export function adoptIdleSandboxInTransaction(
       ) {
         throw new Error('Idle Sandbox adoption requires an Online Host on origin_physical_epoch.');
       }
-      const activeMembers = db
-        .prepare(
-          `SELECT COUNT(*) AS count FROM sandbox_participants
-           WHERE sandbox_id = ? AND sandbox_incarnation = ? AND state IN ('claimed', 'closing')`
-        )
-        .get(sandboxLocator, input.sandboxRuntimeId) as { readonly count: number };
-      if (activeMembers.count !== 0) {
-        throw new Error('Busy Sandbox cannot be adopted as idle (must be pinned S7 at boot).');
-      }
-      if (
-        sandbox.adoptionBootId === input.bootId &&
-        sandbox.adoptionMembershipRevision === sandbox.membershipRevision
-      ) {
+      if (sandbox.adoptionBootId === input.bootId && sandbox.adoptionMembershipRevision !== null) {
+        if (input.witness?.unproved) return { kind: 'idempotent', value: null };
         return {
           kind: 'idempotent',
           value: {
-            adoptionBootId: sandbox.adoptionBootId,
+            adoptionBootId: input.bootId,
             adoptionMembershipRevision: sandbox.adoptionMembershipRevision,
           },
         };
       }
-      return { kind: 'proceed', evidence: { sandbox } };
+      const roster = db
+        .prepare(`SELECT p.participant_id AS participantId, p.state,
+        p.agent_session_id AS agentSessionId, p.agent_session_runtime_binding_id AS bindingId,
+        p.harness_instance_id AS harnessId, h.operation, h.operation_state AS operationState,
+        h.operation_id AS operationId, h.operation_sequence AS sequence,
+        h.command_body_json AS command, h.result_json AS result, h.result_fingerprint AS fingerprint,
+        b.lifecycle_state AS bindingState, b.current_turn_id AS activeTurn,
+        b.native_handle_digest AS nativeHandleDigest
+        FROM sandbox_participants p
+        LEFT JOIN harness_instance_records h ON h.harness_instance_id=p.harness_instance_id
+          AND h.sandbox_runtime_id=p.sandbox_incarnation
+        LEFT JOIN agent_session_runtime_bindings b ON b.harness_instance_id=p.harness_instance_id
+          AND b.agent_session_runtime_binding_id=p.agent_session_runtime_binding_id
+          AND b.agent_session_id=p.agent_session_id
+        WHERE p.sandbox_id=? AND p.sandbox_incarnation=? AND p.state IN ('claimed','closing')`)
+        .all(sandboxLocator, input.sandboxRuntimeId) as {
+        participantId: string;
+        state: string;
+        agentSessionId: string;
+        bindingId: string;
+        harnessId: string;
+        operation: string | null;
+        operationState: string | null;
+        operationId: string | null;
+        sequence: number | null;
+        command: string | null;
+        result: string | null;
+        fingerprint: string | null;
+        bindingState: string | null;
+        activeTurn: string | null;
+        nativeHandleDigest: string | null;
+      }[];
+      const invalid = 'Idle Sandbox adoption requires verified pre-boot original-census witness.';
+      const witness = input.witness;
+      if (!witness) {
+        if (!input.preBootOriginalCensusWitnessVerified || roster.length) throw new Error(invalid);
+      } else {
+        const receipts = new Map(
+          witness.receipts.map((receipt) => [receipt.participantId, receipt])
+        );
+        if (
+          witness.membershipRevision !== sandbox.membershipRevision ||
+          witness.originPhysicalEpoch !== sandbox.originPhysicalEpoch ||
+          witness.connectionGeneration !== target.connectionGeneration
+        )
+          throw new Error(invalid);
+        if (witness.unproved) {
+          if (!pinUnproved || witness.receipts.length > 0) throw new Error(invalid);
+          return { kind: 'proceed', evidence: { sandbox, pin: true } };
+        }
+        if (receipts.size !== witness.receipts.length || receipts.size !== roster.length)
+          throw new Error(invalid);
+        for (const member of roster) {
+          const receipt = receipts.get(member.participantId);
+          if (
+            !receipt ||
+            member.state !== 'claimed' ||
+            member.bindingState !== 'open' ||
+            member.activeTurn !== null ||
+            member.operation !== 'session.inspect' ||
+            member.operationState !== 'settled' ||
+            receipt.operationId !== member.operationId ||
+            receipt.sequence !== member.sequence ||
+            !member.command ||
+            !member.result ||
+            sha256Hex(member.result) !== member.fingerprint
+          )
+            throw new Error(invalid);
+          const command = JSON.parse(member.command);
+          const result = HarnessResultEnvelopeReaderSchema.parse(JSON.parse(member.result));
+          if (
+            command.adoption?.bootId !== input.bootId ||
+            command.adoption?.participantId !== member.participantId ||
+            command.adoption?.membershipRevision !== witness.membershipRevision ||
+            command.adoption?.connectionGeneration !== witness.connectionGeneration ||
+            command.adoption?.physicalEpoch !== witness.originPhysicalEpoch ||
+            command.agentSessionId !== member.agentSessionId ||
+            command.agentSessionRuntimeBindingId !== member.bindingId ||
+            result.disposition !== 'succeeded' ||
+            result.operationId !== receipt.operationId ||
+            result.sequence !== receipt.sequence ||
+            result.harnessInstanceId !== member.harnessId
+          )
+            throw new Error(invalid);
+          const body = parseHarnessResultBody('session.inspect', result);
+          if (
+            body.state !== 'open' ||
+            body.cleanupState !== 'clean' ||
+            body.childState !== 'running' ||
+            body.nativeHandleState !== 'ready' ||
+            !member.nativeHandleDigest ||
+            body.nativeHandleDigest !== member.nativeHandleDigest
+          )
+            throw new Error(invalid);
+        }
+      }
+      return { kind: 'proceed', evidence: { sandbox, pin: false } };
     },
-    ({ sandbox }) => {
+    ({ sandbox, pin }) => {
+      if (pin) return;
       verifyObjectFactGate({
         ownerModule: 'Execution',
         object: 'Sandbox',
@@ -1203,7 +1302,11 @@ export function adoptIdleSandboxInTransaction(
         liveAuthority: true,
       });
     },
-    (db, { sandbox }) => {
+    (db, { sandbox, pin }) => {
+      if (pin) {
+        pinUnproved!();
+        return null;
+      }
       const updated = db
         .prepare(
           `UPDATE sandbox_runtime_records
@@ -1225,17 +1328,19 @@ export function adoptIdleSandboxInTransaction(
         adoptionMembershipRevision: sandbox.membershipRevision,
       };
     },
-    ({ sandbox }, result) => ({
-      originalKey: `sandbox-adopt:${sandbox.sandboxRuntimeId}:${input.bootId}`,
-      ownerModule: 'Execution' as const,
-      objectName: 'Sandbox',
-      committedState: 'Ready',
-      intent: {
-        sandboxRuntimeId: sandbox.sandboxRuntimeId,
-        bootId: result.adoptionBootId,
-        adoptionMembershipRevision: result.adoptionMembershipRevision,
-      },
-      committedAt: input.timestamp,
-    })
+    ({ sandbox }, result) =>
+      result && {
+        originalKey: `sandbox-adopt:${sandbox.sandboxRuntimeId}:${input.bootId}`,
+        ownerModule: 'Execution' as const,
+        objectName: 'Sandbox',
+        committedState: 'Ready',
+        intent: {
+          sandboxRuntimeId: sandbox.sandboxRuntimeId,
+          bootId: result.adoptionBootId,
+          adoptionMembershipRevision: result.adoptionMembershipRevision,
+          ...(input.witness ? { receipts: input.witness.receipts } : {}),
+        },
+        committedAt: input.timestamp,
+      }
   );
 }

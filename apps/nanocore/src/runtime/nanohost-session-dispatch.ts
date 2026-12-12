@@ -28,7 +28,10 @@ import {
   movePrivateTree,
   removePrivateTree,
 } from '@openkit/storage';
-import { HarnessResultEnvelopeReaderSchema } from '@openkit/worker-protocol';
+import {
+  HarnessCommandBodySchemas,
+  HarnessResultEnvelopeReaderSchema,
+} from '@openkit/worker-protocol';
 import type { Context as TelemetryContext } from '@opentelemetry/api';
 import type { Context, Hono } from 'hono';
 import { createScanner } from 'jsonc-parser';
@@ -885,7 +888,7 @@ export interface RegisterNanoHostSessionSemanticRoutesInput {
     | ((
         command: NanoHostHarnessCommand,
         signal?: AbortSignal,
-        setLaunchCheck?: (check: () => void) => void
+        setLaunchCheck?: (check: (adoptionContradicted?: boolean) => void) => void
       ) => NanoHostHarnessCommand | null | Promise<NanoHostHarnessCommand | null>)
     | undefined;
   /** Live runtime owner that advances the exact settled Harness operation. */
@@ -3861,6 +3864,11 @@ export function registerNanoHostSessionSemanticRoutes(
   const failDelivery = async (command: NanoHostHarnessCommand) => {
     const delivery = deliveries.get(command.harnessInstanceId);
     if (delivery?.command.operationId === command.operationId) releaseDelivery(delivery);
+    if (command.operation === 'session.inspect' && command.body.adoption) {
+      // The existing waiter knows whether a first-send right was actually handed off.
+      input.harnessCommandDeliveryFailed?.(command);
+      return;
+    }
     try {
       const pending = await pendingDelivery(command);
       if (!pending) return;
@@ -4067,7 +4075,7 @@ export function registerNanoHostSessionSemanticRoutes(
                   sandboxBindingRef,
                 }));
           const committedAt = performance.now();
-          const launch: { check?: () => void } = {};
+          const launch: { check?: (adoptionContradicted?: boolean) => void } = {};
           if (command) {
             if (!input.harnessCommandDispatched)
               throw new Error('NanoHost Harness native delivery admission is unavailable.');
@@ -4096,15 +4104,32 @@ export function registerNanoHostSessionSemanticRoutes(
             return context.body(null, 204);
           await checkHarnessCarriage();
           const handed = command;
+          const preBind =
+            handed.operation === 'session.inspect'
+              ? HarnessCommandBodySchemas['session.inspect'].parse(handed.body).adoption
+              : undefined;
+          const adoptionContradicted =
+            preBind !== undefined &&
+            (!progress ||
+              progress.size !== preBind.roster.length ||
+              preBind.roster.some(
+                ({ harnessInstanceId, nextSequence }) =>
+                  progress.get(harnessInstanceId) !== nextSequence
+              ));
+          if (adoptionContradicted && !delivery) {
+            await failDelivery(handed);
+            return context.body(null, 204);
+          }
           const handoff = (fenced: boolean): Response => {
             if (fenced) return context.body(null, 204);
             if (cancelled() || (delivery && deliveries.get(handed.harnessInstanceId) !== delivery))
               return context.body(null, 204);
             if (refusal) input.dispatch.assertHarnessHandoff?.(physicalConnection);
             try {
-              launch.check?.();
+              launch.check?.(adoptionContradicted);
             } catch {
               // This writer emitted no bytes. An earlier carriage, if any, remains unknown.
+              if (preBind) void failDelivery(handed);
               return context.body(null, 204);
             }
             const wire = JSON.stringify(handed);

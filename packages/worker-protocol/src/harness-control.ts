@@ -213,6 +213,22 @@ export type HarnessTurnSteerBody = z.infer<typeof HarnessTurnSteerBodySchema>;
 
 /** Exact `session.inspect` and `session.close` body. */
 const HarnessSessionSelectorBodyCoreSchema = z.object(AgentSessionSelectorShape).strict();
+const HarnessPreBindObservationSchema = z.strictObject({
+  bootId: HarnessIdentitySchema,
+  participantId: HarnessIdentitySchema,
+  membershipRevision: z.number().int().nonnegative().safe(),
+  connectionGeneration: z.number().int().positive().safe(),
+  physicalEpoch: HarnessIdentitySchema,
+  admissionRef: HarnessIdentitySchema,
+  roster: z
+    .array(
+      z.strictObject({
+        harnessInstanceId: HarnessIdentitySchema,
+        nextSequence: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER),
+      })
+    )
+    .min(1),
+});
 
 /** Exact `turn.interrupt` body; the purpose is never inferred and has one value. */
 const HarnessTurnInterruptBodyCoreSchema = z
@@ -255,7 +271,9 @@ export type HarnessTurnInterruptBody = z.infer<typeof HarnessTurnInterruptBodySc
 export const HarnessCommandBodySchemas = {
   'harness.drain': HarnessDrainBodySchema,
   'session.close': HarnessSessionSelectorBodySchema,
-  'session.inspect': HarnessSessionSelectorBodySchema,
+  'session.inspect': HarnessSessionSelectorBodySchema.extend({
+    adoption: HarnessPreBindObservationSchema.optional(),
+  }),
   'session.open': HarnessSessionOpenBodySchema,
   'turn.interrupt': HarnessTurnInterruptBodySchema,
   'turn.start': HarnessTurnStartBodySchema,
