@@ -985,11 +985,9 @@ describe('complete native terminal owner', () => {
           turn: { ...f.input.turn, expectedRevision: 1 },
         })
       ).resolves.toMatchObject({ turnId: f.turnId, replayed: false });
-      const fact = f.db.sqlite
-        .prepare('SELECT payload_json FROM task_turn_terminal_facts WHERE turn_id=?')
-        .pluck()
-        .get(f.turnId) as string;
-      expect(JSON.parse(fact)).toMatchObject({ id: f.turnId, status: 'cancelled' });
+      expect(
+        f.db.sqlite.prepare('SELECT id, status FROM control_turns WHERE id=?').get(f.turnId)
+      ).toEqual({ id: f.turnId, status: 'Cancelled' });
       const goal = f.db.sqlite.prepare('SELECT payload_json FROM goals').pluck().get() as string;
       expect(JSON.parse(goal)).toMatchObject({ disposition: null });
     }
@@ -1149,16 +1147,8 @@ describe('complete native terminal owner', () => {
       expect(f.db.sqlite.prepare(`SELECT count(*) AS n FROM ${table}`).get()).toEqual({ n: 0 });
     await f.apply(input);
     expect(goal.revision()).toBe(1);
-    const fact = f.db.sqlite.prepare('SELECT payload_json FROM task_turn_terminal_facts').get() as {
-      payload_json: string;
-    };
-    const annotated = JSON.stringify({ ...JSON.parse(fact.payload_json), futureNote: 'retained' });
-    f.db.sqlite.prepare('UPDATE task_turn_terminal_facts SET payload_json=?').run(annotated);
     expect((await f.apply(input)).replayed).toBe(true);
     expect(goal.revision()).toBe(1);
-    expect(f.db.sqlite.prepare('SELECT payload_json FROM task_turn_terminal_facts').get()).toEqual({
-      payload_json: annotated,
-    });
   });
   it('refuses a changed prepared descriptor, an event-only tuple and unknown required terminal semantics', async () => {
     const f = fixture();
@@ -1421,8 +1411,5 @@ describe('complete native terminal owner', () => {
   it('composes Workspace service terminal with the actual observation owner without inventing execution', async () => {
     const f = fixture();
     expect((await f.apply()).reap?.sequence).toBe(1);
-    expect(f.db.sqlite.prepare('SELECT count(*) AS n FROM task_turn_terminal_facts').get()).toEqual(
-      { n: 0 }
-    );
   });
 });

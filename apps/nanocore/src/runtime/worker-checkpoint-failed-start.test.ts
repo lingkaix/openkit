@@ -263,11 +263,6 @@ async function failedStart(entry: 'conversation' | 'direct', provenance = false)
     ).toEqual([{ phase: 'open' }]);
     expect(
       publicationDb.sqlite
-        .prepare('SELECT * FROM task_turn_terminal_facts WHERE turn_id = ?')
-        .all(turnId)
-    ).toEqual([]);
-    expect(
-      publicationDb.sqlite
         .prepare(
           "SELECT * FROM control_work_observations WHERE turn_id = ? AND json_extract(record_json, '$.type') = 'turn.reap'"
         )

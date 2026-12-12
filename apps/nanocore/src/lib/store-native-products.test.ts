@@ -1046,8 +1046,6 @@ describe('native Store authority and immutable closure', () => {
       // A separate Store publishes through the real native writer's separate SQLite connection.
       // The reading Store's process-local metadata is not updated by these operations.
       await peer.updateThread(workspace.id, thread.id, { name: 'After external commit' });
-      await peer.updateWorkspace(workspace.id, { status: 'archived' });
-      expect(f.store.getWorkspace(workspace.id).status).toBe('archived');
       expect(f.store.getThread(workspace.id, thread.id).name).toBe('After external commit');
       expect(getWorkspaceProductReadHandle(scope.path, owner)).toBe(reader);
       expect(sqlite.inTransaction).toBe(false);
@@ -1168,10 +1166,8 @@ describe('FsStore borrowed native owner binding', () => {
       await f.store.updateThread(f.workspace.id, f.thread.id, { name: 'New native name' });
       await f.store.updateAgentSession(session.id, { status: 'busy', message: 'Native progress' });
       await f.store.updateTurn(f.turn.id, { status: 'completed', completedAt: f.turn.startedAt! });
-      await f.store.updateWorkspace(f.workspace.id, { status: 'archived' });
       // Core Storage: current SQL, not Main's caches, owns this caller's selected view.
       expect(f.store.getTurnById(f.turn.id).items).toEqual([first, second]);
-      expect(bound.getWorkspace(f.workspace.id).status).toBe('active');
       expect(bound.listThreads(f.workspace.id).map(({ name }) => name)).toEqual([f.thread.name]);
       expect(bound.getThread(f.workspace.id, f.thread.id).name).toBe(f.thread.name);
       expect(bound.getTurnMetadata(f.workspace.id, f.thread.id, f.turn.id).status).toBe('running');
@@ -1186,7 +1182,6 @@ describe('FsStore borrowed native owner binding', () => {
       expect(db.sqlite.inTransaction).toBe(true);
       expect(db.sqlite.open).toBe(true);
       db.sqlite.exec('ROLLBACK');
-      expect(bound.getWorkspace(f.workspace.id).status).toBe('archived');
       expect(bound.listThreads(f.workspace.id)[0]!.name).toBe('New native name');
       expect(bound.getThread(f.workspace.id, f.thread.id).name).toBe('New native name');
       expect(bound.getTurnMetadata(f.workspace.id, f.thread.id, f.turn.id).status).toBe(

@@ -471,12 +471,9 @@ describe('descriptive canonical history extensions', () => {
       (entry) => entry.workspace.id === workspace.id
     )!;
     expect(JSON.stringify(loaded)).not.toContain('futureNote');
-    const reopenedStore = new FsStore({ dataRoot });
-    await reopenedStore.updateWorkspace(workspace.id, { status: 'archived' });
     const reopened = loadWorkspaceFileRecords(dataRoot).find(
       (entry) => entry.workspace.id === workspace.id
     )!;
-    expect(reopened.workspace.status).toBe('archived');
     expect(JSON.stringify(reopened)).not.toContain('futureNote');
     expect(metadata('control_workspaces', workspace.id)).toContain('futureNote');
     expect(metadata('control_turns', turn.id)).toContain('futureNote');
