@@ -118,6 +118,8 @@ async function retainCompletedTaskFixture(
     'workspace_work_inputs',
     'idempotency_requests',
     'audit_events',
+    // P04 membership lives in the Workspace generation; the re-import must keep the owner member.
+    'workspace_members',
   ].map((table) => ({
     table,
     rows: db.sqlite.prepare(`SELECT * FROM ${table}`).all() as Record<
