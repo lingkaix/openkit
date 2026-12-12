@@ -4,7 +4,10 @@ import type {
   PrepareWorkerEnvironmentRequest,
   PrepareWorkerEnvironmentResponse,
   WORKER_ENVIRONMENT_OPERATION_DEFINITIONS,
+  WorkerEnvironmentAccepted,
+  WorkerEnvironmentPreparationView,
 } from '@openkit/app-api-schemas';
+import type { ProductTurn } from '@openkit/protocol';
 import type { Actor } from '../auth/identity.js';
 import { DeploymentAdminRequiredError } from '../auth/operation-authorizer.js';
 import { RuntimeConfigFileServiceError } from '../config/runtime-config-files.js';
@@ -20,6 +23,15 @@ import {
 /** Joins public definitions to the same retained-storage, preparation and activation owners used by administration. */
 export function createWorkerEnvironmentOperationImplementations(dependencies: {
   readonly operations: WorkerEnvironmentOperations | null;
+  readonly observe?: (
+    actor: Actor,
+    input: { workspaceId: string; threadId: string; turnId: string },
+    turn: ProductTurn
+  ) => WorkerEnvironmentPreparationView | undefined;
+  readonly accept?: (
+    context: { actor: Actor },
+    request: Extract<PrepareWorkerEnvironmentRequest, { mode: 'prepare' }>
+  ) => Promise<WorkerEnvironmentAccepted>;
   readonly prepare?: (
     context: { actor: Actor },
     request: PrepareWorkerEnvironmentRequest
@@ -125,9 +137,9 @@ export function createWorkerEnvironmentOperationImplementations(dependencies: {
     // Fixed internal modes preserve the canonical command and retained receipt normalization.
     'worker-environment.prepare': (input, context) =>
       run(
-        dependencies.prepare
+        dependencies.accept
           ? () =>
-              dependencies.prepare!(
+              dependencies.accept!(
                 { actor: publicOperationActor(context) },
                 { ...input, replaceNow: input.replaceNow ?? null, mode: 'prepare' }
               )

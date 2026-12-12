@@ -232,7 +232,7 @@ async function operation(id, input = {}, retain = true) {
   const url = `${appOrigin}/api/app/operations/${id}`;
   const request = {
     method: 'POST',
-    signal: AbortSignal.timeout(id === 'worker-environment.prepare' ? 900_000 : 120_000),
+    signal: AbortSignal.timeout(120_000),
     headers: {
       'content-type': 'application/json',
       ...(bearer ? { authorization: `Bearer ${bearer}` } : {}),
@@ -256,7 +256,27 @@ async function operation(id, input = {}, retain = true) {
       status: response.status,
       code: data.code,
     });
+  if (id === 'worker-environment.prepare') assert.equal(response.status, 202);
   return data;
+}
+
+/** Observe one original request; no observation can issue another prepare. */
+async function observePreparation(accepted, threadId, requestId, retain = true) {
+  assert.deepEqual(Object.keys(accepted).sort(), ['turnId', 'workspaceId']);
+  const selector = { ...accepted, threadId };
+  const turn = await until(
+    'Worker image preparation',
+    () => operation('turn.read', selector, retain),
+    (value) => value.preparation?.state !== 'pending',
+    15 * 60 * 1000
+  );
+  assert.equal(turn.id, accepted.turnId);
+  assert.equal(turn.threadId, threadId);
+  assert.equal(turn.owner?.workspaceId, accepted.workspaceId);
+  assert.equal(turn.preparation?.state, 'resolved');
+  assert.equal(turn.status, 'completed');
+  assert.equal(turn.preparation.result.requestId, requestId);
+  return turn.preparation.result;
 }
 
 /** Poll only read operations under a finite observation deadline. */
@@ -810,9 +830,10 @@ async function run() {
     });
     const w1 = await workspace('Golden path W1 before activation');
     const file = await operation('runtime.file-read', { id: 'agents/pi.agent.jsonc' });
-    const prepared = await operation('worker-environment.prepare', {
+    const preparationRequestId = randomUUID();
+    const accepted = await operation('worker-environment.prepare', {
       administrationThreadId: administration.receivingThreadId,
-      requestId: randomUUID(),
+      requestId: preparationRequestId,
       target: { kind: 'agent', agentId: 'agent_pi' },
       configuration: { fileId: file.file.id, expectedRevision: file.file.revision },
       declaration: {
@@ -821,6 +842,11 @@ async function run() {
         pullPolicy: 'if-not-present',
       },
     });
+    const prepared = await observePreparation(
+      accepted,
+      administration.receivingThreadId,
+      preparationRequestId
+    );
     await operation('worker-environment.activate', {
       requestId: randomUUID(),
       confirmation: prepared.activationConfirmation,
@@ -1067,6 +1093,54 @@ async function checkTurnCaptureRetry() {
   }
 }
 
+/** Prove that the deployment client observes only the accepted Turn and stops on uncertainty. */
+async function checkPreparationObservation() {
+  const original = globalThis.fetch;
+  const handle = { workspaceId: 'fixture-workspace', turnId: 'fixture-turn' };
+  const threadId = 'fixture-thread';
+  const requestId = randomUUID();
+  const result = { requestId, activationConfirmation: 'fixture confirmation' };
+  const states = ['pending', 'resolved', 'recovery-required'];
+  const reads = [];
+  try {
+    globalThis.fetch = async (url, init) => {
+      const id = new URL(url).pathname.split('/').at(-1);
+      const input = JSON.parse(init.body);
+      reads.push(id);
+      if (id === 'worker-environment.prepare') {
+        assert.equal(input.requestId, requestId);
+        return Response.json(handle, { status: 202 });
+      }
+      assert.equal(id, 'turn.read');
+      assert.deepEqual(input, { ...handle, threadId });
+      const state = states.shift();
+      return Response.json({
+        id: handle.turnId,
+        threadId,
+        owner: { kind: 'workspace', workspaceId: handle.workspaceId },
+        status: state === 'resolved' ? 'completed' : state === 'pending' ? 'running' : 'failed',
+        preparation: state === 'resolved' ? { state, result } : { state },
+      });
+    };
+    const accepted = await operation(
+      'worker-environment.prepare',
+      { administrationThreadId: threadId, requestId },
+      false
+    );
+    assert.deepEqual(await observePreparation(accepted, threadId, requestId, false), result);
+    await assert.rejects(
+      observePreparation(accepted, threadId, requestId, false),
+      /recovery-required/
+    );
+    assert.deepEqual(reads, ['worker-environment.prepare', 'turn.read', 'turn.read', 'turn.read']);
+    console.log(
+      'Golden path preparation self-check PASS: 202, original Turn, pending, resolved, recovery required'
+    );
+  } finally {
+    globalThis.fetch = original;
+  }
+}
+
 /** Admit the actual public-record oracle against stable non-product targets. */
 async function selfCheck() {
   const realFetch = globalThis.fetch;
@@ -1210,6 +1284,7 @@ async function selfCheck() {
 
 const mode = process.argv[2];
 if (mode === 'self-check') {
+  await checkPreparationObservation();
   await checkTurnCaptureRetry();
   await checkDownloadRetry();
   await selfCheck();

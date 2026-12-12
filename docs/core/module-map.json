@@ -309,6 +309,11 @@
           "exports": ["NanoHostDesiredObjectsOwner", "bindNanoHostDesiredObjects"]
         },
         {
+          "id": "P74",
+          "path": "apps/nanocore/src/storage/command-request-codecs.ts",
+          "exports": ["SchedulerCredentialRefSchema"]
+        },
+        {
           "id": "P77",
           "path": "apps/nanocore/src/storage/control-store.ts",
           "exports": ["controlStoreDriverFailure"]
@@ -459,7 +464,11 @@
         {
           "id": "P57",
           "path": "apps/nanocore/src/auth/operation-authorizer.ts",
-          "exports": ["isWorkspaceOperationAuthorized", "canPublishScheduledEvent"]
+          "exports": [
+            "isWorkspaceOperationAuthorized",
+            "canPublishScheduledEvent",
+            "currentSchedulerAdmissionWorkspaceAuthority"
+          ]
         },
         {
           "id": "P05",
@@ -570,6 +579,11 @@
         "apps/nanocore/src/storage/workspace-terminal-publication.ts"
       ],
       "ports": [
+        {
+          "id": "P75",
+          "path": "apps/nanocore/src/storage/control-store-server-work-authority.ts",
+          "exports": ["resolveCurrentServerWorkActor"]
+        },
         {
           "id": "P56",
           "path": "apps/nanocore/src/runtime/goal-task-policy-context.ts",

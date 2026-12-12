@@ -24,11 +24,11 @@ import {
 } from '../test-support/admitted-nanohost.js';
 import { heldCommit, releaseCommit } from '../test-support/control-native-transport.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
+import { testNanoHostReadiness } from '../test-support/nanohost-readiness.js';
 import {
   recordTestNativeRuntimeTarget,
   transitionTestNativeRuntimeTargetFields,
 } from '../test-support/native-environment.js';
-import { testNanoHostReadiness } from '../test-support/nanohost-readiness.js';
 import { TEST_WORKER_RELEASE_IDENTITY } from '../test-support/release-identity.js';
 import {
   createTestServerThread,
@@ -387,6 +387,60 @@ async function preparationFixture() {
 }
 
 describe('ordinary preparation adapter controls before journal wiring', () => {
+  it('restart mid-pull keeps the original image receiver through an empty successor poll', async () => {
+    const f = await preparationFixture();
+    const actor: ExecutionStepControl['actor'] = { kind: 'user', id: ensureLocalUser(f.db) };
+    const store = await createTestServerWorkStore(f.db);
+    const thread = await createTestServerThread(store, f.db, 'Image restart', 'conversation');
+    const turn = await store.createServerTurn(thread.id, 'Prepare the authored image.', actor);
+    const candidate = {
+      artifactId: identity.authoredArtifactId,
+      artifactVersion: 1 as const,
+      contentDigest: identity.authoredContentDigest,
+    };
+    const image = { kind: 'reference' as const, pullPolicy: 'never' as const, ref: imageDigest };
+    const first = f.effects.prepareImage({
+      actor,
+      workId: turn.id,
+      authorize: () => true,
+      candidate,
+      image,
+    });
+    void first.catch(() => undefined);
+    const sent = await vi.waitFor(
+      async () => {
+        const command = await f.dispatch.poll(f.physical, 'image.acquire');
+        if (!command || typeof command.requestId !== 'string')
+          throw new Error('Acquisition not delivered.');
+        return command.requestId;
+      },
+      { timeout: 5000 }
+    );
+    await f.reopen();
+    const recovered = f.effects.recoverImageEffect({
+      operation: 'image.acquire',
+      candidate,
+      image,
+    });
+    void recovered.catch(() => undefined);
+    await vi.waitFor(
+      () =>
+        expect(
+          f.db.sqlite.prepare('SELECT state FROM control_execution_steps').get()
+        ).toMatchObject({ state: 'unknown' }),
+      { timeout: 5000 }
+    );
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(await f.dispatch.poll(f.physical, 'image.acquire')).toBeNull();
+    await f.dispatch.result(f.physical, 'image.acquire', { requestId: sent, digest: imageDigest });
+    await expect(recovered).resolves.toMatchObject({ digest: imageDigest });
+    expect(readSettlement(f.db, sent)).toMatchObject({
+      operation: 'image.acquire',
+      outcome: { kind: 'success', imageDigest },
+    });
+    expect(await f.dispatch.poll(f.physical, 'image.acquire')).toBeNull();
+  }, 20000);
+
   it('commits intent before native image.acquire delivery and preserves receipt controls', async () => {
     const f = await preparationFixture();
     // Bind real caller provenance through Server history without creating a Workspace database.

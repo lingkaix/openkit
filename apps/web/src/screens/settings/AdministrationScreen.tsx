@@ -785,13 +785,16 @@ function EnvironmentPreparation({
       : null;
   const prepare = useMutation({
     mutationKey: ['settings', 'administration', 'prepare-worker-environment'],
-    mutationFn: (input: CandidateInput) => {
+    mutationFn: async (input: CandidateInput) => {
       if (input.mode === 'prepare') {
         const { mode: _mode, ...request } = input;
-        return client.operations['worker-environment.prepare'](request);
+        const accepted = await client.operations['worker-environment.prepare'](request);
+        if (accepted.workspaceId !== administrationWorkspaceId)
+          throw new Error('Preparation Workspace changed.');
+        return { accepted };
       }
       const { mode: _mode, ...request } = input;
-      return client.operations['worker-environment.recover'](request);
+      return { recovered: await client.operations['worker-environment.recover'](request) };
     },
     onSettled: () => {
       if (administrationWorkspaceId && administrationThreadId) {
@@ -820,8 +823,74 @@ function EnvironmentPreparation({
     },
     select: (mutation) => mutation.state.variables as CandidateInput | undefined,
   });
-  const directCandidate = prepare.data ? preparedCandidateFromResponse(prepare.data) : null;
-  const displayedCandidate = directCandidate ?? candidate;
+  const currentAttempt =
+    prepare.variables?.administrationThreadId === administrationThreadId &&
+    administrationVisible &&
+    !candidateHidden;
+  const accepted =
+    currentAttempt && prepare.data?.accepted?.workspaceId === administrationWorkspaceId
+      ? prepare.data?.accepted
+      : undefined;
+  const observation = useQuery({
+    queryKey: [
+      'settings',
+      'administration',
+      'preparation',
+      accepted?.workspaceId,
+      administrationThreadId,
+      accepted?.turnId,
+    ],
+    enabled: !!accepted && !!administrationThreadId && !disconnected,
+    queryFn: async ({ signal }) => {
+      if (!accepted || !administrationThreadId) throw new Error('Missing preparation Turn.');
+      const turn = await client.operations['turn.read']({
+        ...accepted,
+        threadId: administrationThreadId,
+      });
+      signal.throwIfAborted();
+      if (
+        turn.id !== accepted.turnId ||
+        turn.threadId !== administrationThreadId ||
+        turn.owner.kind !== 'workspace' ||
+        turn.owner.workspaceId !== accepted.workspaceId ||
+        !turn.preparation ||
+        (turn.preparation.state === 'resolved' &&
+          (turn.status !== 'completed' ||
+            turn.preparation.result.requestId !== prepare.variables?.requestId))
+      )
+        throw new Error('Preparation observation unavailable.');
+      return turn.preparation;
+    },
+    retry: false,
+    refetchInterval: (query) =>
+      query.state.status === 'success' && query.state.data?.state === 'pending' ? 1000 : false,
+  });
+  const observed = accepted && !observation.isError ? observation.data : undefined;
+  const preparing =
+    prepare.isPending ||
+    Boolean(accepted && (observation.isPending || observed?.state === 'pending'));
+  const resolved =
+    observed?.state === 'resolved'
+      ? observed.result
+      : currentAttempt
+        ? prepare.data?.recovered
+        : undefined;
+  const displayedCandidate = resolved
+    ? preparedCandidateFromResponse(resolved)
+    : accepted
+      ? observed?.state === 'recovery-required' &&
+        candidate?.kind === 'authored' &&
+        sameCandidateRef(candidate.recoverFrom, observed.authoredCandidate)
+        ? candidate
+        : null
+      : candidate;
+  useEffect(() => {
+    if (accepted && administrationThreadId && observed && observed.state !== 'pending') {
+      void queryClient.invalidateQueries({
+        queryKey: chatKeys.items(accepted.workspaceId, administrationThreadId),
+      });
+    }
+  }, [accepted, administrationThreadId, observed, queryClient]);
   const sameSource =
     displayedCandidate && prepareInput
       ? candidateMatchesInput(displayedCandidate, prepareInput)
@@ -841,7 +910,7 @@ function EnvironmentPreparation({
       candidateBlocked ||
       candidateHidden ||
       !prepareInput ||
-      prepare.isPending ||
+      preparing ||
       sameSource ||
       preparationAttempted
     )
@@ -855,7 +924,7 @@ function EnvironmentPreparation({
       candidateHidden ||
       recoveryAttempted ||
       !administrationThreadId ||
-      prepare.isPending
+      preparing
     )
       return;
     prepare.mutate({
@@ -889,7 +958,7 @@ function EnvironmentPreparation({
                 label="Server Agent configuration"
                 items={agentFiles.map((file) => ({ id: file.id, label: file.path }))}
                 selectedKey={selectedFileId}
-                isDisabled={prepare.isPending}
+                isDisabled={preparing}
                 onSelectionChange={(key) => setSelectedFileId(String(key))}
               />
               <Picker
@@ -899,7 +968,7 @@ function EnvironmentPreparation({
                   { id: 'now', label: 'Replace current Thread now' },
                 ]}
                 selectedKey={replaceMode}
-                isDisabled={prepare.isPending}
+                isDisabled={preparing}
                 onSelectionChange={(key) => setReplaceMode(key === 'now' ? 'now' : 'later')}
               />
             </div>
@@ -942,7 +1011,7 @@ function EnvironmentPreparation({
                     label: thread.name ?? thread.id,
                   }))}
                   selectedKey={selectedThreadId}
-                  isDisabled={prepare.isPending || threads.isLoading}
+                  isDisabled={preparing || threads.isLoading}
                   onSelectionChange={(key) => setSelectedThreadId(String(key))}
                 />
               )}
@@ -951,7 +1020,7 @@ function EnvironmentPreparation({
                 <textarea
                   aria-label="Successor Turn prompt"
                   value={prompt}
-                  disabled={prepare.isPending}
+                  disabled={preparing}
                   onChange={(event) => setPrompt(event.target.value)}
                   placeholder="Write the exact prompt for the ordinary successor Turn"
                   rows={3}
@@ -965,8 +1034,18 @@ function EnvironmentPreparation({
               Start the private administration conversation before preparing an environment.
             </p>
           ) : null}
-          {prepare.isError ? (
-            <InlineAlert message="Preparation did not produce a resolved candidate. Inspect the private Thread for a recoverable authored candidate." />
+          {prepare.isError || (accepted && observation.isError) ? (
+            <InlineAlert
+              message="Preparation outcome unavailable. Inspect the private Thread before taking another action."
+              {...(accepted ? { onRetry: () => void observation.refetch() } : {})}
+            />
+          ) : observed?.state === 'failed' ? (
+            <InlineAlert message="Worker environment preparation failed. Inspect the private Turn." />
+          ) : observed?.state === 'recovery-required' && !displayedCandidate ? (
+            <InlineAlert
+              message="Preparation requires recovery. Inspect the original authored candidate."
+              onRetry={onRetryCandidate}
+            />
           ) : null}
           <div className="flex justify-end">
             <Button
@@ -974,7 +1053,7 @@ function EnvironmentPreparation({
                 candidateBlocked ||
                 candidateHidden ||
                 disconnected ||
-                prepare.isPending ||
+                preparing ||
                 !prepareInput ||
                 sameSource ||
                 preparationAttempted ||
@@ -982,7 +1061,7 @@ function EnvironmentPreparation({
               }
               onPress={submitPrepare}
             >
-              {prepare.isPending ? 'Preparing…' : 'Prepare candidate'}
+              {preparing ? 'Preparing…' : 'Prepare candidate'}
             </Button>
           </div>
         </>
@@ -1023,14 +1102,14 @@ function EnvironmentPreparation({
             disabled={
               candidateBlocked ||
               disconnected ||
-              prepare.isPending ||
+              preparing ||
               !administrationThreadId ||
               recoveryAttempted
             }
             onRecover={() => submitRecovery(displayedCandidate)}
           />
         )
-      ) : candidateHidden || candidateLoading || candidateError ? null : (
+      ) : accepted || preparing || candidateHidden || candidateLoading || candidateError ? null : (
         <div className="rounded-ok border border-border bg-sunken p-3">
           <p className="text-sm font-bold text-fg-strong">No environment candidate</p>
           <p className="mt-1 text-xs text-fg-muted">

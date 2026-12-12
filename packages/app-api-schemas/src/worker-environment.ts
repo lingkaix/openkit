@@ -4,6 +4,7 @@ import {
   RequestIdSchema,
   ThreadIdSchema,
   TimestampSchema,
+  TurnIdSchema,
   UserIdSchema,
   WorkerStorageTargetIdSchema,
   WorkspaceIdSchema,
@@ -433,6 +434,27 @@ export const PrepareWorkerEnvironmentResponseSchema = z
       });
     }
   });
+
+/** Direct preparation receipt. The caller already holds the administration Thread id. */
+export const WorkerEnvironmentAcceptedSchema = z.strictObject({
+  workspaceId: WorkspaceIdSchema,
+  turnId: TurnIdSchema,
+});
+export type WorkerEnvironmentAccepted = z.infer<typeof WorkerEnvironmentAcceptedSchema>;
+
+/** Current private projection, not an execution or activation authority. */
+export const WorkerEnvironmentPreparationViewSchema = z.discriminatedUnion('state', [
+  z.strictObject({ state: z.literal('pending') }),
+  z.strictObject({ state: z.literal('resolved'), result: PrepareWorkerEnvironmentResponseSchema }),
+  z.strictObject({ state: z.literal('failed') }),
+  z.strictObject({
+    state: z.literal('recovery-required'),
+    authoredCandidate: WorkerEnvironmentCandidateRefSchema,
+  }),
+]);
+export type WorkerEnvironmentPreparationView = z.infer<
+  typeof WorkerEnvironmentPreparationViewSchema
+>;
 
 /** Human-confirmed activation of one exact prepared environment candidate. */
 export const ActivateWorkerEnvironmentRequestSchema = z

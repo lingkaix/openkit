@@ -1,11 +1,14 @@
 /** Bounded Worker release stage through the existing preparation and activation owners. */
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 import {
   ActivateWorkerEnvironmentRequestSchema,
   ActivateWorkerEnvironmentResponseSchema,
   AppUpdatePreflightResponseSchema,
   PrepareWorkerEnvironmentResponseSchema,
+  WorkerEnvironmentAcceptedSchema,
+  WorkerEnvironmentPreparationViewSchema,
   WorkerEnvironmentPrepareInputSchema,
 } from '@openkit/app-api-schemas';
 import { NanoHostPhysicalEpochSchema } from '@openkit/protocol';
@@ -286,7 +289,7 @@ export async function updateWorkerEnvironment(target, params, evidenceDir, io) {
         const output = await io.call(operation, structuredClone(input));
         return admit(
           operation === 'worker-environment.prepare'
-            ? PrepareWorkerEnvironmentResponseSchema.strip()
+            ? WorkerEnvironmentAcceptedSchema.strip()
             : ActivateWorkerEnvironmentResponseSchema.strip(),
           output,
           `${operation === 'worker-environment.prepare' ? 'preparation' : 'activation'} observation invalid; inspection required`
@@ -298,9 +301,48 @@ export async function updateWorkerEnvironment(target, params, evidenceDir, io) {
         );
       }
     };
-    const prepared = await once(evidenceDir, 'prepare', request, () =>
+    const accepted = await once(evidenceDir, 'prepare', request, () =>
       callEffect('worker-environment.prepare', request)
     );
+    result.accepted = accepted;
+    const selector = { ...accepted, threadId: request.administrationThreadId };
+    const deadline = Date.now() + 30 * 60 * 1000;
+    let prepared;
+    while (Date.now() < deadline) {
+      const turn = await io.call('turn.read', selector);
+      requireFact(
+        turn?.id === selector.turnId &&
+          turn.threadId === selector.threadId &&
+          turn.owner?.kind === 'workspace' &&
+          turn.owner.workspaceId === selector.workspaceId,
+        'preparation Turn changed; inspection required'
+      );
+      const invalid = 'preparation observation invalid; inspection required';
+      // Keep the same descriptive-field projection as the original candidate reader.
+      const view =
+        turn.preparation?.state === 'resolved'
+          ? {
+              state: 'resolved',
+              result: admit(
+                PrepareWorkerEnvironmentResponseSchema.strip(),
+                turn.preparation.result,
+                invalid
+              ),
+            }
+          : admit(WorkerEnvironmentPreparationViewSchema, turn.preparation, invalid);
+      if (view.state === 'pending') {
+        await delay(1000);
+        continue;
+      }
+      if (view.state === 'recovery-required') result.authoredCandidate = view.authoredCandidate;
+      requireFact(
+        view.state === 'resolved' && turn.status === 'completed',
+        'preparation did not resolve; inspect the original Turn'
+      );
+      prepared = view.result;
+      break;
+    }
+    requireFact(prepared, 'observation stopped; inspect the original preparation Turn');
     result.prepared = prepared;
     requireFact(
       prepared.requestId === request.requestId &&

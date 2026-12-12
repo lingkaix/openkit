@@ -680,7 +680,11 @@ export interface CommandRequestResponse {
   id: string;
   /** Bounded receipt metadata allowed only for `conversation.submit`. */
   conversationMetadata?: ConversationCommandReceiptMetadata;
-  /** Completed Task steer result; native dispatch evidence stays with its existing Harness owner. */
+  /** Only a directly accepted preparation has this key. Explicit null identifies local mode. */
+  credentialRef?: Extract<
+    CommandReceipt,
+    { command: 'worker_environment.prepare' }
+  >['response']['credentialRef'];
 }
 
 /**
@@ -7369,12 +7373,16 @@ export class FsStore {
    * @returns Updated Item.
    * @throws Error when the Item does not exist, identity would change, or a post-terminal write is not admitted.
    */
-  public async updateItem(itemId: string, input: Partial<Item>): Promise<Item> {
+  public async updateItem(
+    itemId: string,
+    input: Partial<Item>,
+    expectedStatus?: Item['status']
+  ): Promise<Item> {
     const args = [itemId, input] as const;
     const item = this.workspaceItemById(args[0]);
     if (!item) throw new StoreRecordNotFoundError(`Item not found: ${args[0]}`);
     return this.publishTurn(item.owner, [item.turnId], args, (owned) =>
-      this.updateItemPublication(...owned)
+      this.updateItemPublication(...owned, undefined, expectedStatus)
     );
   }
 
@@ -7382,7 +7390,8 @@ export class FsStore {
   private async updateItemPublication(
     itemId: string,
     input: Partial<Item>,
-    admission?: Pick<ControlPublicationInput, 'category'>
+    admission?: Pick<ControlPublicationInput, 'category'>,
+    expectedStatus?: Item['status']
   ): Promise<Item> {
     let item = this.workspaceItemById(itemId);
 
@@ -7397,6 +7406,8 @@ export class FsStore {
     const current = turn.items.find((candidate) => candidate.id === itemId);
     if (!current) throw new StoreRecordNotFoundError(`Item not found: ${itemId}`);
     item = StoredItemPayloadV1Schema.parse(current);
+    if (expectedStatus !== undefined && item.status !== expectedStatus)
+      throw new Error('Item status changed before publication.');
     let patch: Partial<Item> = input;
     if (isSealedTurnTerminal(turn.status)) {
       if (admission?.category === 'display-projection-refresh') {

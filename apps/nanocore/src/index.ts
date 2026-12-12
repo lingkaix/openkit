@@ -183,6 +183,7 @@ let nanoHostServer: ReturnType<typeof serve> | null = null;
 let workerMcpGateway: ReturnType<typeof createDefaultWorkerMcpGateway> | undefined;
 let codexResetMaintenance: ReturnType<typeof setInterval> | undefined;
 const processShutdownAbort = new AbortController();
+const directAdministrationTurns: { workspaceId: string; threadId: string; turnId: string }[] = [];
 let shutdownCompletion: Promise<void> | undefined;
 let bootReadiness = computeBootReadinessSnapshot({ bootId });
 let releaseIdentity: ReturnType<typeof readReleaseIdentity> | undefined;
@@ -579,7 +580,9 @@ const bootResult = await runBootPhases({
         discardAbandonedWorkspaceStaging(dataRoot);
         sharedStore ??= new FsStore({ dataRoot });
         await recoverServerKnowledgeManagerTurns(sharedStore);
-        await recoverWorkspaceAssistantTurns(sharedStore);
+        await recoverWorkspaceAssistantTurns(sharedStore, (turn) =>
+          directAdministrationTurns.push(turn)
+        );
         const recoveryStore = sharedStore;
         bootWorkerControlGateway = createDefaultWorkerControlGateway(
           recoveryCoreDb,
@@ -950,6 +953,8 @@ let settleWorkspaceDeletionVolume:
   | ((workspaceId: string, storageRef: string) => Promise<boolean>)
   | undefined;
 const app = createApp({
+  directAdministrationTurns,
+  shutdownSignal: processShutdownAbort.signal,
   installDeletedWorkspaceVolumeSettler: (settle) => {
     settleWorkspaceDeletionVolume = settle;
   },

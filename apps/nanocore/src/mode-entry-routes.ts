@@ -2821,7 +2821,10 @@ function taskModeEvidenceForTurn(
 }
 
 /** Closes orphaned command-owned Assistant Turns before boot opens product admission. */
-export async function recoverWorkspaceAssistantTurns(store: FsStore): Promise<void> {
+export async function recoverWorkspaceAssistantTurns(
+  store: FsStore,
+  onDirect?: (input: { workspaceId: string; threadId: string; turnId: string }) => void
+): Promise<void> {
   const dataRoot = store.getDataRoot();
   // The census stays outside every Workspace boundary: an untrustworthy list stops Boot.
   for (const workspaceId of store.listAdmittedWorkspaceIds()) {
@@ -2851,6 +2854,15 @@ export async function recoverWorkspaceAssistantTurns(store: FsStore): Promise<vo
           )
             continue;
           const { activeTurn } = store.readThreadNavigationFacts(workspaceId, thread.id);
+          // A direct administration operation is not an orphaned Assistant run.
+          if (
+            thread.entryPath === 'administration' &&
+            activeTurn?.status === 'running' &&
+            !activeTurn.agentId
+          ) {
+            onDirect?.({ workspaceId, threadId: thread.id, turnId: activeTurn.id });
+            continue;
+          }
           // Scheduled, Pending-outcome and governed Worker Turns have separate recovery owners.
           if (
             !activeTurn ||

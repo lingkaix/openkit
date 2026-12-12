@@ -10,7 +10,7 @@ import {
 } from '../models/turn.js';
 
 /** Strict release-coupled Turn read with accepted package delivery evidence. */
-const StrictTurnReadProjectionSchema = TurnRecordSchema.extend({
+export const StrictTurnReadProjectionSchema = TurnRecordSchema.extend({
   error: ProductTurnErrorSchema.nullable(),
   contextPackageDigest: z
     .string()

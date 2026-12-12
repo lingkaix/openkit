@@ -95,6 +95,7 @@ type CommandRequestRow = {
   readonly responseKind: CommandRequestResponseKind;
   readonly responseId: string;
   readonly responseJson: string | null;
+  readonly preparationOpen?: number;
   readonly createdAt: string;
   readonly expiresAt: string | null;
 };
@@ -121,8 +122,27 @@ export const COMMAND_REQUEST_SELECT = APP_COMMAND_REQUEST_SELECT.replace(
   'SELECT\n  schema_version AS schemaVersion,\n'
 );
 
+// A direct acceptance stays live only while its *own* v1 Artifact commit points
+// to the open publication Turn. A later Turn on the same Thread cannot pin it.
+const OPEN_PREPARATION = `(command_name='worker_environment.prepare' AND response_kind='artifact'
+  AND response_json IS NOT NULL AND EXISTS (
+    SELECT 1 FROM artifact_version_heads a JOIN control_turns t ON t.id=a.turn_id
+    WHERE a.artifact_id=idempotency_requests.response_id AND a.accepted_version_id=1
+      AND instr(a.command_key, 'artifact.submit|' || idempotency_requests.request_id || '|')=1
+      AND a.thread_id=t.thread_id AND t.thread_id=json_extract(idempotency_requests.scope_json,'$.threadId')
+      AND json_extract(t.record_json,'$.triggerActor.kind')='user'
+  AND json_extract(t.record_json,'$.agentId') IS NULL
+  AND json_extract(t.record_json,'$.owner.workspaceId')=json_extract(idempotency_requests.scope_json,'$.workspaceId')
+  AND json_extract(t.record_json,'$.triggerActor.id')=json_extract(idempotency_requests.scope_json,'$.actorId')
+      AND t.status IN ('Queued','Running','Waiting','Cancelling')))`;
+const WORKSPACE_RECEIPT_SELECT = COMMAND_REQUEST_SELECT.replace(
+  'SELECT\n',
+  `SELECT\n  ${OPEN_PREPARATION} AS preparationOpen,\n`
+);
+
 /** The owning database selects the versioned Core row or the separately versioned native App row. */
 function commandRequestSelect(db: CommandRequestDb): string {
+  if (db.scope === 'workspace') return WORKSPACE_RECEIPT_SELECT;
   return db.scope === 'app' ? APP_COMMAND_REQUEST_SELECT : COMMAND_REQUEST_SELECT;
 }
 
@@ -764,10 +784,7 @@ export function writeCommandRequestRecordInDb(
   const previousResponseKind: string | undefined = previous?.responseKind;
   if (previousResponseKind === 'storage-receipt') throw new ControlProductPreconditionError();
   if (previous && db.scope !== 'app') readRetainedV1(previous, () => undefined);
-  let responseJson =
-    response.conversationMetadata === undefined
-      ? null
-      : JSON.stringify(response.conversationMetadata);
+  const values = commandRequestValues(record);
   if (
     previous?.responseJson &&
     previous.command === record.command &&
@@ -779,10 +796,9 @@ export function writeCommandRequestRecordInDb(
     const retained =
       db.scope === 'app' ? decodeCommandRequestPayloadV1(previous) : mapCommandRequestRow(previous);
     if (JSON.stringify(retained.response) === JSON.stringify(response))
-      responseJson = previous.responseJson;
-  }
-  const values = commandRequestValues(record);
-  values.response_json = responseJson;
+      values.response_json = previous.responseJson;
+    else if (previous.preparationOpen) throw new ControlProductPreconditionError();
+  } else if (previous?.preparationOpen) throw new ControlProductPreconditionError();
   const columns = Object.keys(values).filter(
     (column) => db.scope !== 'app' || column !== 'schema_version'
   ) as (keyof typeof values)[];
@@ -930,7 +946,7 @@ export function getCommandRequestRecordFromDb(
   const record =
     db.scope === 'app' ? decodeCommandRequestPayloadV1(row) : mapCommandRequestRow(row);
   assertCommandRequestDbOwner(db, record.scope);
-  if (record.expiresAt !== null && record.expiresAt <= referenceTime) {
+  if (!row.preparationOpen && record.expiresAt !== null && record.expiresAt <= referenceTime) {
     if (db.scope === 'app') {
       throw new KernelCommandError(
         'recovery_required',
@@ -1164,16 +1180,16 @@ export function listCommandRequestRecords(
       return (
         db.sqlite
           .prepare(
-            `${COMMAND_REQUEST_SELECT} WHERE response_kind <> 'storage-receipt' ORDER BY created_at ASC, request_key ASC`
+            `${commandRequestSelect(db)} WHERE response_kind <> 'storage-receipt' ORDER BY created_at ASC, request_key ASC`
           )
           .all() as CommandRequestRow[]
-      )
-        .map((row) => {
-          const record = mapCommandRequestRow(row);
-          assertCommandRequestDbOwner(db, record.scope);
-          return record;
-        })
-        .filter((record) => record.expiresAt === null || record.expiresAt > referenceTime);
+      ).flatMap((row) => {
+        const record = mapCommandRequestRow(row);
+        assertCommandRequestDbOwner(db, record.scope);
+        return row.preparationOpen || record.expiresAt === null || record.expiresAt > referenceTime
+          ? [record]
+          : [];
+      });
     } finally {
       if (reader) reader.close();
       else db.sqlite.close();
@@ -1338,7 +1354,7 @@ export function pruneControlAdmissionReceipts(
   const scope =
     owner.kind === 'server'
       ? "json_extract(scope_json,'$.coreId')='server' AND json_extract(scope_json,'$.workspaceId') IS NULL"
-      : "json_extract(scope_json,'$.workspaceId')=? AND json_extract(scope_json,'$.coreId') IS NULL";
+      : `json_extract(scope_json,'$.workspaceId')=? AND json_extract(scope_json,'$.coreId') IS NULL AND NOT ${OPEN_PREPARATION}`;
   sqlite
     .prepare(
       `DELETE FROM idempotency_requests WHERE schema_version=1 AND expires_at IS NOT NULL AND expires_at<=? AND ${scope} AND json_extract(scope_json,'$.userId') IS NULL AND json_extract(scope_json,'$.appId') IS NULL`

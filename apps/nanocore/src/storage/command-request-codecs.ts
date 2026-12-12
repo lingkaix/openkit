@@ -1,6 +1,8 @@
 import {
+  AccessTokenIdSchema,
   ArtifactIdSchema,
   ArtifactReviewIdSchema,
+  AuthenticationSessionIdSchema,
   InvitationIdSchema,
   KnowledgeReviewIdSchema,
   KnowledgeSourceIdSchema,
@@ -26,6 +28,12 @@ import type {
   CommandRequestScope,
   ConversationCommandReceiptMetadata,
 } from '../lib/store.js';
+
+/** Exact original authentication credential, never a replacement principal or secret. */
+export const SchedulerCredentialRefSchema = z.discriminatedUnion('kind', [
+  z.object({ kind: z.literal('token'), id: AccessTokenIdSchema }).strict(),
+  z.object({ kind: z.literal('session'), id: AuthenticationSessionIdSchema }).strict(),
+]);
 
 /** Exact physical owner selected by one command request scope. */
 export type CommandRequestOwner =
@@ -169,17 +177,14 @@ export function normalizeCommandRequestResponse(
   command: CommandRequestName,
   response: CommandRequestResponse
 ): CommandRequestResponse {
-  if (Object.keys(response).some((key) => !['kind', 'id', 'conversationMetadata'].includes(key)))
-    throw new Error('Command receipt response contains unsupported fields.');
   if (!Object.hasOwn(COMMAND_RESPONSE_ID_SCHEMAS, response.kind))
     throw new Error('Command receipt response kind is unsupported.');
   COMMAND_RESPONSE_ID_SCHEMAS[response.kind]?.parse(response.id);
-  if (response.conversationMetadata === undefined) return { kind: response.kind, id: response.id };
-  if (command !== 'conversation.submit')
-    throw new Error('Only conversation.submit may store extra command receipt metadata.');
-  const parsed = StoredConversationMetadataV1Schema.safeParse(response.conversationMetadata);
-  if (!parsed.success) throw new Error('conversation.submit command receipt metadata is invalid.');
-  return { kind: response.kind, id: response.id, conversationMetadata: parsed.data };
+  const { kind, id, ...fields } = response;
+  if (!Object.keys(fields).length) return { kind, id };
+  if (command === 'worker_environment.prepare' && kind !== 'artifact')
+    throw new Error('Invalid preparation receipt pointer.');
+  return { kind, id, ...commandMetadata(command, fields) };
 }
 
 /** Reads only the retained metadata core before exact response-pointer validation. */
@@ -191,8 +196,32 @@ export function readConversationMetadata(json: string): ConversationCommandRecei
 
 /** Selects the closed metadata family from its retained command identity before pointer normalization. */
 export function readCommandResponseMetadata(command: CommandRequestName, json: string) {
-  if (command !== 'conversation.submit') throw new Error('Unsupported command response metadata.');
-  return { conversationMetadata: readConversationMetadata(json) };
+  return commandMetadata(command, json);
+}
+
+/** Only these commands have a closed extension. Conversation's stored shape predates the wrapper. */
+function commandMetadata(
+  command: CommandRequestName,
+  input: string | Pick<CommandRequestResponse, 'credentialRef' | 'conversationMetadata'>
+) {
+  switch (command) {
+    case 'conversation.submit': {
+      if (typeof input === 'string')
+        return { conversationMetadata: readConversationMetadata(input) };
+      const parsed = z
+        .strictObject({ conversationMetadata: StoredConversationMetadataV1Schema })
+        .safeParse(input);
+      if (!parsed.success)
+        throw new Error('conversation.submit command receipt metadata is invalid.');
+      return parsed.data;
+    }
+    case 'worker_environment.prepare':
+      return z
+        .strictObject({ credentialRef: SchedulerCredentialRefSchema.nullable() })
+        .parse(typeof input === 'string' ? JSON.parse(input) : input);
+    default:
+      throw new Error('Unsupported command response metadata.');
+  }
 }
 
 /** One serialization owner for current scoped writes and native command composition. */
@@ -210,9 +239,11 @@ export function commandRequestValues(record: CommandRequestRecord) {
     response_kind: response.kind,
     response_id: response.id,
     response_json:
-      response.conversationMetadata === undefined
-        ? null
-        : JSON.stringify(response.conversationMetadata),
+      response.credentialRef !== undefined
+        ? JSON.stringify({ credentialRef: response.credentialRef })
+        : response.conversationMetadata === undefined
+          ? null
+          : JSON.stringify(response.conversationMetadata),
     created_at: record.createdAt,
     expires_at: record.expiresAt,
   };

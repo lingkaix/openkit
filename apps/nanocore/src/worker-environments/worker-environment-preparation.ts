@@ -4,10 +4,12 @@ import {
   PrepareWorkerEnvironmentRequestSchema,
   type PrepareWorkerEnvironmentResponse,
   PrepareWorkerEnvironmentResponseSchema,
+  type WorkerEnvironmentAccepted,
   type WorkerEnvironmentAuthoredCandidateArtifact,
   WorkerEnvironmentAuthoredCandidateArtifactSchema,
   type WorkerEnvironmentCandidateRef,
   type WorkerEnvironmentConfiguration,
+  type WorkerEnvironmentPreparationView,
   type WorkerEnvironmentReplaceNow,
   type WorkerEnvironmentResolvedCandidateArtifact,
   WorkerEnvironmentResolvedCandidateArtifactSchema,
@@ -50,6 +52,7 @@ import type {
   WorkerEnvironmentRuntimeEffects,
 } from '../runtime/worker-environment-runtime-effects.js';
 import { WorkerReleaseIncompatibleError } from '../runtime/worker-release-identity.js';
+import { commandInputHash } from '../storage/control-store-input.js';
 import type { CoreDb } from '../storage/db.js';
 import { WorkerEnvironmentOperationError } from './worker-environment-operations.js';
 
@@ -78,6 +81,17 @@ export interface DeriveWorkerEnvironmentAffectedStorageInput {
 
 /** Dependencies for immutable Worker environment preparation. */
 export interface CreateWorkerEnvironmentPreparationInput {
+  /** Rehydrate through the original scheduler credential owner, never from userId alone. */
+  readonly resumeActor?: (
+    workspaceId: string,
+    userId: string,
+    credentialRef: Exclude<
+      NonNullable<ReturnType<FsStore['getCommandRequest']>>['response']['credentialRef'],
+      undefined
+    >
+  ) => Actor | null;
+  /** The process owns background work until shutdown, independently of the HTTP request. */
+  readonly shutdown?: AbortSignal;
   /** Existing Core owner used by the canonical linked permission/Audit recorder. */
   readonly coreDb: CoreDb;
   /** Rechecks the current usable deployment-administrator authority or throws. */
@@ -121,6 +135,22 @@ export interface ReadWorkerEnvironmentResolvedCandidate {
 
 /** Immutable preparation service shared by public and private administration entry points. */
 export interface WorkerEnvironmentPreparation {
+  /** Accept one direct operation; the publication Turn owns its continuation. */
+  accept(
+    context: { actor: Actor },
+    request: Extract<PrepareWorkerEnvironmentRequest, { mode: 'prepare' }>
+  ): Promise<WorkerEnvironmentAccepted>;
+  /** Read the exact result in an authorized administration Turn. */
+  observe(
+    actor: Actor,
+    input: { workspaceId: string; threadId: string; turnId: string },
+    turn?: ReturnType<FsStore['getTurn']>
+  ): WorkerEnvironmentPreparationView | undefined;
+  /** Resume an original direct Turn discovered by boot, without admitting new work. */
+  resume(
+    input: { workspaceId: string; threadId: string; turnId: string },
+    hostReady?: Promise<void>
+  ): Promise<void>;
   /** Creates or recovers one exact authored/resolved candidate pair. */
   prepare(
     context: WorkerEnvironmentPreparationContext,
@@ -348,87 +378,466 @@ export function createWorkerEnvironmentPreparation(
     });
   }
 
-  return {
-    async prepare(context, unsafeRequest) {
-      const request = PrepareWorkerEnvironmentRequestSchema.parse(unsafeRequest);
-      dependencies.requireCurrentAdministrator(context.actor);
-      const workspaceId = dependencies.privateWorkspaceIdForUser(context.actor.userId);
-      requireAdministrationThread(dependencies.store, workspaceId, request.administrationThreadId);
-      const investigationRefusal = requireInvestigationGrant(context, request, workspaceId);
-      if (investigationRefusal) await investigationRefusal;
+  const { store } = dependencies;
+  type Publication = ReturnType<FsStore['getTurn']>;
+  type Admission = { workspaceId: string; threadId: string; turnId: string };
+  type Authored = {
+    artifact: TurnOutputCandidateArtifact;
+    body: WorkerEnvironmentAuthoredCandidateArtifact;
+  };
+  type Direct = Authored & { turn: Publication };
+  type Outcome =
+    | {
+        id: string;
+        accepted: WorkerEnvironmentAccepted;
+        completion?: Promise<PrepareWorkerEnvironmentResponse>;
+      }
+    | { id: string; result: PrepareWorkerEnvironmentResponse };
 
-      const response = await runIdempotentCommand({
-        command: 'worker_environment.prepare',
-        execute: async (receipt) => {
-          dependencies.requireCurrentAdministrator(context.actor);
-          const currentInvestigationRefusal = requireInvestigationGrant(
-            context,
-            request,
-            workspaceId
-          );
-          if (currentInvestigationRefusal) await currentInvestigationRefusal;
-          const response = await (request.mode === 'prepare'
-            ? executeInitialPreparation(context, request, workspaceId)
-            : executeRecovery(context, request, workspaceId));
-          if (dependencies.store.getDataRoot() !== null) {
-            const { responseKind, ...originalReceipt } = receipt;
-            await dependencies.store.publishCommandReceipt({
-              ...originalReceipt,
-              command: 'worker_environment.prepare',
-              scope: {
-                actorId: context.actor.userId,
-                threadId: request.administrationThreadId,
-                workspaceId,
-              },
-              response: { kind: 'artifact', id: response.resolvedCandidate.artifactId },
-            });
-          }
-          return response;
-        },
-        inflightCommands,
-        input: request,
-        replay: (record) => {
-          if (record.response.kind !== 'artifact') {
-            throw recoveryRequired('Preparation receipt does not identify a resolved candidate.');
-          }
-          const resolvedArtifact = requireArtifactById(
-            dependencies.store,
-            workspaceId,
-            record.response.id
-          );
-          const pair = readCandidatePair(context.actor, candidateRef(resolvedArtifact));
-          return responseFromCandidate(
+  function scopeOf(actorId: string, workspaceId: string, threadId: string) {
+    return { actorId, workspaceId, threadId };
+  }
+
+  function readAuthored(workspaceId: string, artifactId: string): Authored {
+    const value = requireArtifactById(store, workspaceId, artifactId);
+    const artifact = requireCandidateArtifact(store, workspaceId, candidateRef(value), 'authored');
+    const body = parseCandidateBody(
+      artifact,
+      WorkerEnvironmentAuthoredCandidateArtifactSchema,
+      'authored'
+    );
+    return { artifact, body };
+  }
+
+  /** Identify only a direct preparation. Neither Item display text nor a user-provided id proves ownership. */
+  function directSource(workspaceId: string, turn: Publication): Direct | undefined {
+    if (turn.triggerActor.kind !== 'user' || turn.agentId) return;
+    const threadId = turn.threadId;
+    const userId = turn.triggerActor.id;
+    for (const item of turn.items) {
+      if (item.type !== 'artifact-reference' || item.artifactVersion !== 1) continue;
+      const requestId = item.lastMutationRequestId;
+      if (
+        turn.id !== preparationTurnId(userId, threadId, requestId) ||
+        item.artifactId !== authoredArtifactId(workspaceId, threadId, requestId)
+      )
+        continue;
+      const value = readAuthored(workspaceId, item.artifactId);
+      const { origin } = value.artifact;
+      if (
+        origin.requestId !== requestId ||
+        origin.turnId !== turn.id ||
+        origin.threadId !== threadId
+      )
+        throw candidateConflict('Preparation lineage changed.');
+      return { ...value, turn };
+    }
+  }
+
+  /** B belongs to this observation only when the original request published it. */
+  function readResult(actor: Actor, source: Direct) {
+    const { artifact, turn } = source;
+    const workspaceId = artifact.workspaceId;
+    const id = resolvedArtifactId(candidateRef(artifact));
+    if (
+      !turn.items.some(
+        (item) =>
+          item.type === 'artifact-reference' && item.artifactId === id && item.artifactVersion === 1
+      )
+    )
+      return;
+    const resolved = requireTurnOutputArtifact(
+      requireArtifactById(store, workspaceId, id),
+      'resolved'
+    );
+    if (
+      resolved.origin.requestId !== artifact.origin.requestId ||
+      resolved.origin.turnId !== turn.id ||
+      resolved.origin.threadId !== turn.threadId
+    )
+      throw candidateConflict('Preparation result origin changed.');
+    const pair = readCandidatePair(actor, candidateRef(resolved));
+    return responseFromCandidate(
+      artifact.origin.requestId,
+      pair.authoredCandidate,
+      pair.resolvedCandidate,
+      resolved.createdAt,
+      pair.resolved
+    );
+  }
+
+  function observe(
+    actor: Actor,
+    input: Admission,
+    detail?: Publication
+  ): WorkerEnvironmentPreparationView | undefined {
+    const { workspaceId, threadId, turnId } = input;
+    const turn = detail ?? store.getTurn(workspaceId, threadId, turnId);
+    const source = directSource(workspaceId, turn);
+    if (!source) return;
+    try {
+      dependencies.requireCurrentAdministrator(actor);
+    } catch (cause) {
+      throw new OperationError(
+        'deployment_admin_required',
+        'Current deployment administrator authority is required.',
+        403,
+        { cause }
+      );
+    }
+    requirePrivateHome(actor, workspaceId, source.artifact);
+    if (!isSealedTurnTerminal(turn.status)) return { state: 'pending' };
+    if (turn.status === 'completed') {
+      const result = readResult(actor, source);
+      if (result) return { state: 'resolved', result };
+    }
+    if (turn.status === 'failed' && turn.error?.code !== 'recovery_required')
+      return { state: 'failed' };
+    return { state: 'recovery-required', authoredCandidate: candidateRef(source.artifact) };
+  }
+
+  function replayAcceptance(
+    actor: Actor,
+    workspaceId: string,
+    threadId: string,
+    requestId: string,
+    id: string
+  ) {
+    const turnId = preparationTurnId(actor.userId, threadId, requestId);
+    requirePrivateTurn(actor, workspaceId, threadId, turnId, true);
+    const turn = store.getTurn(workspaceId, threadId, turnId);
+    const marker = turn.items.find((item) => item.id === dispatchItemId(turnId));
+    if (marker?.type !== 'status' || marker.causationId !== requestId)
+      throw recoveryRequired('Preparation dispatch proof is missing.');
+    const source = directSource(workspaceId, turn);
+    if (!source || source.artifact.id !== id || source.artifact.origin.requestId !== requestId)
+      throw recoveryRequired('Preparation acceptance is inconsistent.');
+    return { id, accepted: { workspaceId, turnId } };
+  }
+
+  async function run(
+    context: WorkerEnvironmentPreparationContext,
+    unsafeRequest: PrepareWorkerEnvironmentRequest
+  ): Promise<Outcome> {
+    const request = PrepareWorkerEnvironmentRequestSchema.parse(unsafeRequest);
+    dependencies.requireCurrentAdministrator(context.actor);
+    const workspaceId = dependencies.privateWorkspaceIdForUser(context.actor.userId);
+    const threadId = request.administrationThreadId;
+    requireAdministrationThread(store, workspaceId, threadId);
+    const denial = requireInvestigationGrant(context, request, workspaceId);
+    if (denial) await denial;
+    const scope = scopeOf(context.actor.userId, workspaceId, threadId);
+    const direct = request.mode === 'prepare' && !context.administrationTurnId;
+    const outcome = await runIdempotentCommand<Outcome>({
+      command: 'worker_environment.prepare',
+      requestId: request.requestId,
+      scope,
+      store,
+      inflightCommands,
+      input: request,
+      responseKind: 'artifact',
+      responseId: (outcome) => outcome.id,
+      replay: (record) => {
+        if (record.response.kind !== 'artifact')
+          throw recoveryRequired('Preparation receipt does not identify a candidate.');
+        const { id } = record.response;
+        if (direct) {
+          if (record.response.credentialRef === undefined) throw new IdempotencyKeyConflictError();
+          return replayAcceptance(context.actor, workspaceId, threadId, request.requestId, id);
+        }
+        if (record.response.credentialRef !== undefined) throw new IdempotencyKeyConflictError();
+        const resolved = requireArtifactById(store, workspaceId, id);
+        const pair = readCandidatePair(context.actor, candidateRef(resolved));
+        return {
+          id,
+          result: responseFromCandidate(
             request.requestId,
             pair.authoredCandidate,
             pair.resolvedCandidate,
-            resolvedArtifact.createdAt,
+            resolved.createdAt,
             pair.resolved
+          ),
+        };
+      },
+      execute: async ({ responseKind, ...original }) => {
+        const { actor } = context;
+        dependencies.requireCurrentAdministrator(actor);
+        const refusal = requireInvestigationGrant(context, request, workspaceId);
+        if (refusal) await refusal;
+        const receipt = { ...original, command: 'worker_environment.prepare' as const, scope };
+        let result: PrepareWorkerEnvironmentResponse;
+        if (request.mode === 'recover')
+          result = await executeRecovery(context, request, workspaceId);
+        else {
+          const source = await publishAuthored(context, request, workspaceId);
+          if (direct) {
+            const { turn, artifact } = source;
+            const id = artifact.id;
+            const credentialRef =
+              actor.kind === 'local'
+                ? null
+                : {
+                    kind: actor.kind,
+                    id: actor.kind === 'session' ? actor.sessionId : actor.tokenId,
+                  };
+            if (credentialRef && !credentialRef.id)
+              throw recoveryRequired('A durable initiating credential is required.');
+            let publicationError: unknown;
+            try {
+              dependencies.requireCurrentAdministrator(actor);
+              requirePrivateHome(actor, workspaceId, artifact);
+              requireRunningAdministrationTurn(store, workspaceId, threadId, turn.id);
+              await store.publishCommandReceipt({
+                ...receipt,
+                response: {
+                  kind: 'artifact',
+                  id,
+                  credentialRef: credentialRef
+                    ? { kind: credentialRef.kind, id: credentialRef.id! }
+                    : null,
+                },
+              });
+            } catch (error) {
+              publicationError = error;
+            }
+            // Verify the original durable binding even when the receipt write returned success.
+            // An unknown commit cannot authorize dispatch or be treated as a rollback.
+            const prior = store.getCommandRequest(receipt.command, request.requestId, scope);
+            if (
+              !prior ||
+              prior.inputHash !== receipt.inputHash ||
+              prior.response.id !== id ||
+              prior.response.kind !== 'artifact' ||
+              prior.response.credentialRef === undefined ||
+              prior.response.credentialRef?.kind !== credentialRef?.kind ||
+              prior.response.credentialRef?.id !== credentialRef?.id
+            ) {
+              if (
+                !(
+                  publicationError instanceof Error &&
+                  'commit' in publicationError &&
+                  publicationError.commit === 'unknown'
+                )
+              )
+                await failDirect(turn, true);
+              throw publicationError ?? recoveryRequired('Missing durable preparation acceptance.');
+            }
+            const accepted = replayAcceptance(actor, workspaceId, threadId, request.requestId, id);
+            const completion = continueDirect(actor, source);
+            void completion.catch(() => {}); // The publication Turn owns the outcome, not the HTTP caller.
+            return { ...accepted, completion };
+          }
+          result = await prepareAndPublish(
+            context,
+            request.requestId,
+            workspaceId,
+            source.artifact,
+            source.body,
+            source.turn
           );
-        },
-        requestId: request.requestId,
-        responseId: (result) => result.resolvedCandidate.artifactId,
-        responseKind: 'artifact',
-        scope: {
-          actorId: context.actor.userId,
-          threadId: request.administrationThreadId,
-          workspaceId,
-        },
-        store: dependencies.store,
-      });
-      readCandidatePair(context.actor, response.resolvedCandidate);
-      return response;
-    },
+        }
+        const id = result.resolvedCandidate.artifactId;
+        if (store.getDataRoot() !== null)
+          await store.publishCommandReceipt({ ...receipt, response: { kind: 'artifact', id } });
+        return { id, result };
+      },
+    });
+    dependencies.requireCurrentAdministrator(context.actor);
+    if ('accepted' in outcome)
+      requirePrivateTurn(context.actor, workspaceId, threadId, outcome.accepted.turnId, true);
+    else readCandidatePair(context.actor, outcome.result.resolvedCandidate);
+    return outcome;
+  }
 
+  return {
+    async accept(context, request) {
+      const outcome = await run(context, request);
+      if (!('accepted' in outcome)) throw new IdempotencyKeyConflictError();
+      return outcome.accepted;
+    },
+    async prepare(context, request) {
+      const outcome = await run(context, request);
+      if ('result' in outcome) return outcome.result;
+      if (outcome.completion) return outcome.completion;
+      const view = observe(context.actor, {
+        ...outcome.accepted,
+        threadId: request.administrationThreadId,
+      });
+      if (view?.state === 'resolved') return view.result;
+      throw recoveryRequired('Preparation has not resolved.');
+    },
+    observe,
+    resume,
     readResolved(context, resolvedCandidate) {
       return readCandidatePair(context.actor, resolvedCandidate);
     },
   };
 
-  async function executeInitialPreparation(
+  /** Close only an owned direct Turn. An uncertain delivery is not a failed Host result. */
+  async function failDirect(turn: Publication, unknown: boolean, cause?: unknown) {
+    if (dependencies.shutdown?.aborted) return;
+    const current = store.getTurn(workspaceIdForOwner(turn.owner), turn.threadId, turn.id);
+    if (current.status !== 'running') return;
+    await store.updateTurn(turn.id, {
+      status: 'failed',
+      completedAt: now(),
+      error: unknown
+        ? {
+            code: 'recovery_required',
+            message: 'Inspect the original Worker environment preparation.',
+          }
+        : cause instanceof WorkerReleaseIncompatibleError
+          ? { code: cause.code, message: cause.message }
+          : { code: 'effect_failed', message: 'Worker environment preparation failed.' },
+    });
+  }
+
+  async function continueDirect(actor: Actor, source: Direct, settlement?: { result: unknown }) {
+    const { turn, artifact, body } = source;
+    const workspaceId = artifact.workspaceId;
+    try {
+      dependencies.shutdown?.throwIfAborted();
+      dependencies.requireCurrentAdministrator(actor);
+      requirePrivateHome(actor, workspaceId, artifact);
+      requireRunningAdministrationTurn(store, workspaceId, turn.threadId, turn.id);
+      requireCurrentBaseline(actor, body);
+      if (!settlement) {
+        // This existing status Item describes preparation for first carriage, not Host success.
+        await store.updateItem(
+          dispatchItemId(turn.id),
+          {
+            status: 'completed',
+            completedAt: now(),
+            summary: 'Worker image dispatch admitted.',
+          },
+          'in_progress'
+        );
+      }
+      return await prepareAndPublish(
+        { actor },
+        artifact.origin.requestId,
+        workspaceId,
+        artifact,
+        body,
+        turn,
+        settlement
+      );
+    } catch (error) {
+      dependencies.shutdown?.throwIfAborted();
+      const current = store.getTurn(workspaceId, turn.threadId, turn.id);
+      // A lost B acknowledgement may leave only closeout. Do not republish the Artifact.
+      if (
+        current.items.some(
+          (item) =>
+            item.type === 'artifact-reference' &&
+            item.artifactId === resolvedArtifactId(candidateRef(artifact))
+        )
+      ) {
+        const result = readResult(actor, { ...source, turn: current });
+        if (result) {
+          if (current.status === 'running')
+            await store.updateTurn(turn.id, {
+              status: 'completed',
+              completedAt: result.preparedAt,
+            });
+          return result;
+        }
+      }
+      await failDirect(
+        turn,
+        !(
+          error instanceof WorkerReleaseIncompatibleError ||
+          (error instanceof WorkerEnvironmentOperationError &&
+            !['recovery_required', 'effect_failed'].includes(error.code))
+        ),
+        error
+      );
+      throw error;
+    }
+  }
+
+  /** Resume from the original owner only. A result-only wait cannot enter the command sender. */
+  async function resume(input: Admission, hostReady?: Promise<void>): Promise<void> {
+    if (dependencies.shutdown?.aborted) return;
+    const { threadId, turnId, workspaceId } = input;
+    const turn = store.getTurn(workspaceId, threadId, turnId);
+    if (turn.status !== 'running' || turn.triggerActor.kind !== 'user' || turn.agentId) return;
+    const marker = turn.items.find((item) => item.id === dispatchItemId(turn.id));
+    if (
+      !marker ||
+      marker.type !== 'status' ||
+      !marker.causationId ||
+      turn.id !== preparationTurnId(turn.triggerActor.id, threadId, marker.causationId)
+    )
+      return;
+    try {
+      const source = directSource(workspaceId, turn);
+      if (!source) throw recoveryRequired('Missing preparation source.');
+      const { artifact, body } = source;
+      const requestId = artifact.origin.requestId;
+      const scope = scopeOf(turn.triggerActor.id, workspaceId, threadId);
+      const record = store.getCommandRequest('worker_environment.prepare', requestId, scope);
+      const { configuration, declaration, replaceNow, target } = body;
+      const request = PrepareWorkerEnvironmentRequestSchema.parse({
+        mode: 'prepare',
+        configuration,
+        declaration,
+        replaceNow,
+        target,
+        administrationThreadId: threadId,
+        requestId,
+      });
+      if (
+        !record ||
+        record.response.kind !== 'artifact' ||
+        record.response.id !== artifact.id ||
+        record.response.credentialRef === undefined ||
+        record.inputHash !== commandInputHash(request)
+      )
+        throw recoveryRequired('Missing exact preparation acceptance.');
+      // A sealed B needs only local closeout. For any Host work, keep only the key
+      // across the readiness boundary and reread the original proof and authority.
+      const hasResult = turn.items.some(
+        (item) =>
+          item.type === 'artifact-reference' &&
+          item.artifactId === resolvedArtifactId(candidateRef(artifact))
+      );
+      if (!hasResult && hostReady) return hostReady.then(() => resume(input));
+      const actor = dependencies.resumeActor?.(
+        workspaceId,
+        turn.triggerActor.id,
+        record.response.credentialRef
+      );
+      if (hasResult) {
+        if (!actor) throw recoveryRequired('Preparation authority unavailable.');
+        const existing = readResult(actor, source);
+        if (!existing) throw recoveryRequired('Missing preparation result.');
+        await store.updateTurn(turn.id, { status: 'completed', completedAt: existing.preparedAt });
+        return;
+      }
+      let settlement: { result: unknown } | undefined;
+      if (marker.status === 'completed') {
+        const image = materializeRuntimeImage(body.declaration);
+        settlement = {
+          result: await dependencies.runtimeEffects.recoverImageEffect({
+            candidate: candidateRef(artifact),
+            image,
+            operation: image.kind === 'build' ? 'image.build' : 'image.acquire',
+          }),
+        };
+      } else if (marker.status !== 'in_progress') throw recoveryRequired('Invalid dispatch proof.');
+      if (!actor) throw recoveryRequired('Preparation authority unavailable.');
+      await continueDirect(actor, source, settlement);
+    } catch {
+      await failDirect(turn, true);
+    }
+  }
+
+  async function publishAuthored(
     context: WorkerEnvironmentPreparationContext,
     request: Extract<PrepareWorkerEnvironmentRequest, { readonly mode: 'prepare' }>,
     workspaceId: string
-  ): Promise<PrepareWorkerEnvironmentResponse> {
+  ): Promise<Direct> {
     const declaration = requireExactAuthoredImage(request.declaration);
     const authoredId = authoredArtifactId(
       workspaceId,
@@ -450,24 +859,7 @@ export function createWorkerEnvironmentPreparation(
         throw new IdempotencyKeyConflictError();
       }
       requirePrivateHome(context.actor, workspaceId, artifact);
-      const existingResolved = findArtifact(
-        dependencies.store,
-        workspaceId,
-        resolvedArtifactId(candidateRef(artifact))
-      );
-      if (existingResolved) {
-        const pair = readCandidatePair(context.actor, candidateRef(existingResolved));
-        return responseFromCandidate(
-          request.requestId,
-          pair.authoredCandidate,
-          pair.resolvedCandidate,
-          existingResolved.createdAt,
-          pair.resolved
-        );
-      }
-      throw recoveryRequired(
-        'The authored candidate exists without a resolved candidate; use explicit recovery.'
-      );
+      throw recoveryRequired('The request-owned Artifact has no valid preparation receipt.');
     }
 
     // An unchanged selection may still need exact non-secret default admission. Validate its
@@ -488,6 +880,7 @@ export function createWorkerEnvironmentPreparation(
     });
     const turn = await resolvePublicationTurn(context, {
       causationId: null,
+      direct: !context.administrationTurnId,
       requestId: request.requestId,
       threadId: request.administrationThreadId,
       workspaceId,
@@ -509,14 +902,7 @@ export function createWorkerEnvironmentPreparation(
       dependencies.requireCurrentAdministrator(context.actor);
       requirePrivateHome(context.actor, workspaceId, authoredArtifact);
       await dependencies.store.createArtifact(authoredArtifact);
-      return prepareAndPublish(
-        context,
-        request.requestId,
-        workspaceId,
-        authoredArtifact,
-        authored,
-        turn
-      );
+      return { artifact: authoredArtifact, body: authored, turn };
     });
   }
 
@@ -543,6 +929,7 @@ export function createWorkerEnvironmentPreparation(
         'Recovery requires a fresh request id distinct from the authored request.'
       );
     }
+    requireRecoverableSourceTurn(context, workspaceId, authoredArtifact);
     const resolvedId = resolvedArtifactId(request.recoverFrom);
     const existingResolved = findArtifact(dependencies.store, workspaceId, resolvedId);
     if (existingResolved) {
@@ -556,7 +943,6 @@ export function createWorkerEnvironmentPreparation(
       );
     }
 
-    requireRecoverableSourceTurn(context, workspaceId, authoredArtifact);
     requireCurrentBaseline(context.actor, authored);
     const turn = await resolvePublicationTurn(context, {
       causationId: authoredArtifact.origin.requestId,
@@ -568,8 +954,9 @@ export function createWorkerEnvironmentPreparation(
       const refusal = requireInvestigationGrant(context, request, workspaceId);
       if (refusal) await refusal;
       const runtimeImage = materializeRuntimeImage(authored.declaration);
+      let result: unknown;
       try {
-        await dependencies.runtimeEffects.recoverImageEffect({
+        result = await dependencies.runtimeEffects.recoverImageEffect({
           candidate: request.recoverFrom,
           image: runtimeImage,
           operation: runtimeImage.kind === 'build' ? 'image.build' : 'image.acquire',
@@ -586,7 +973,8 @@ export function createWorkerEnvironmentPreparation(
         workspaceId,
         authoredArtifact,
         authored,
-        turn
+        turn,
+        { result }
       );
     });
   }
@@ -597,7 +985,8 @@ export function createWorkerEnvironmentPreparation(
     workspaceId: string,
     authoredArtifact: TurnOutputCandidateArtifact,
     authored: WorkerEnvironmentAuthoredCandidateArtifact,
-    publicationTurn: ReturnType<FsStore['getTurn']>
+    publicationTurn: ReturnType<FsStore['getTurn']>,
+    settlement?: { result: unknown }
   ): Promise<PrepareWorkerEnvironmentResponse> {
     const authoredRef = candidateRef(authoredArtifact);
     requirePrivateTurn(
@@ -607,14 +996,30 @@ export function createWorkerEnvironmentPreparation(
       publicationTurn.id,
       true
     );
+    dependencies.shutdown?.throwIfAborted();
+    requireRunningAdministrationTurn(
+      store,
+      workspaceId,
+      publicationTurn.threadId,
+      publicationTurn.id
+    );
     let image: PreparedWorkerEnvironmentImage;
     try {
       image = await dependencies.runtimeEffects.prepareImage({
+        ...(settlement ? { settlement } : {}),
         actor: { kind: 'user', id: context.actor.userId },
         workId: publicationTurn.id,
         authorize: () => {
           try {
+            dependencies.shutdown?.throwIfAborted();
+            requireRunningAdministrationTurn(
+              store,
+              workspaceId,
+              publicationTurn.threadId,
+              publicationTurn.id
+            );
             dependencies.requireCurrentAdministrator(context.actor);
+            requireCurrentBaseline(context.actor, authored);
             const policy = readInvestigationPolicy(
               context,
               publicationTurn.threadId,
@@ -669,6 +1074,13 @@ export function createWorkerEnvironmentPreparation(
       true
     );
     requireCurrentBaseline(context.actor, authored);
+    dependencies.shutdown?.throwIfAborted();
+    requireRunningAdministrationTurn(
+      store,
+      workspaceId,
+      publicationTurn.threadId,
+      publicationTurn.id
+    );
     const resolvedBody = WorkerEnvironmentResolvedCandidateArtifactSchema.parse({
       affectedStorage: authored.affectedStorage,
       authoredCandidate: authoredRef,
@@ -711,6 +1123,7 @@ export function createWorkerEnvironmentPreparation(
     input: {
       readonly causationId: string | null;
       readonly requestId: string;
+      readonly direct?: boolean;
       readonly threadId: string;
       readonly workspaceId: string;
     }
@@ -743,13 +1156,19 @@ export function createWorkerEnvironmentPreparation(
       { turnId, startedAt: now() }
     );
     await dependencies.store.createItem({
-      ...(input.causationId ? { causationId: input.causationId } : {}),
-      completedAt: turn.startedAt,
+      ...(input.direct
+        ? { causationId: input.requestId }
+        : input.causationId
+          ? { causationId: input.causationId }
+          : {}),
+      completedAt: input.direct ? null : turn.startedAt,
       createdAt: turn.startedAt ?? now(),
-      id: deriveEntityId('it', ['worker_environment_prepare', turn.id]),
+      id: dispatchItemId(turn.id),
       level: 'info',
-      status: 'completed',
-      summary: 'Worker environment preparation request accepted.',
+      status: input.direct ? 'in_progress' : 'completed',
+      summary: input.direct
+        ? 'Preparing Worker image dispatch.'
+        : 'Worker environment preparation request accepted.',
       threadId: input.threadId,
       title: 'Preparing Worker environment',
       turnId: turn.id,
@@ -1144,6 +1563,11 @@ function resolvedArtifactId(authored: WorkerEnvironmentCandidateRef): string {
     authored.artifactVersion,
     authored.contentDigest,
   ]);
+}
+
+/** Original id of the request-owned preparation status Item. */
+function dispatchItemId(turnId: string) {
+  return deriveEntityId('it', ['worker_environment_prepare', turnId]);
 }
 
 /** Deterministic direct administration Turn identity for one preparation request. */

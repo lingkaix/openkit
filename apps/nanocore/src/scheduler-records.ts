@@ -64,10 +64,8 @@ const StoredSchedulerWorkspaceRootV1Schema = z.discriminatedUnion('sourceKind', 
 
 export { SchedulerAdmissionTransitionError } from './storage/control-store-admission-codecs.js';
 
-import {
-  SchedulerAdmissionTransitionError,
-  SchedulerCredentialRefSchema,
-} from './storage/control-store-admission-codecs.js';
+import { SchedulerCredentialRefSchema } from './storage/command-request-codecs.js';
+import { SchedulerAdmissionTransitionError } from './storage/control-store-admission-codecs.js';
 
 /** Compares the addressed admission state inside the attempt owner's existing Core transaction. */
 export function transitionClaimedSchedulerAdmission(

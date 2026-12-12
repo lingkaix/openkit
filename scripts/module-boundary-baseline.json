@@ -1212,7 +1212,6 @@
       "apps/nanocore/src/storage/workspace-file-records.ts|readNativeProductPages": 1
     },
     "apps/nanocore/src/context/worker-source-read.ts": {
-      "apps/nanocore/src/auth/operation-authorizer.ts|currentSchedulerAdmissionWorkspaceAuthority": 1,
       "apps/nanocore/src/auth/thread-visibility.ts|canDiscloseThreadToAudience": 1,
       "apps/nanocore/src/auth/thread-visibility.ts|isArtifactVisible": 1,
       "apps/nanocore/src/auth/thread-visibility.ts|isThreadIdVisible": 1,
@@ -3130,7 +3129,6 @@
       "apps/nanocore/src/storage/db.ts|WorkspaceDb": 1
     },
     "apps/nanocore/src/runtime/execution-attempt-records.ts": {
-      "apps/nanocore/src/auth/operation-authorizer.ts|currentSchedulerAdmissionWorkspaceAuthority": 1,
       "apps/nanocore/src/storage/access-token-revocation-records.ts|revokeRunBoundAccessTokensInDb": 1,
       "apps/nanocore/src/storage/control-kernel-port.ts|ExecutionGrant": 1,
       "apps/nanocore/src/storage/db.ts|CoreDb": 1
@@ -3305,7 +3303,6 @@
       "apps/nanocore/src/agents/setup-resolver.ts|ResolvedAgentSetup": 1,
       "apps/nanocore/src/auth/canonical-user-records.ts|isCanonicalUserActive": 1,
       "apps/nanocore/src/auth/operation-authorizer.ts|currentScheduledTurnWorkspaceAuthority": 1,
-      "apps/nanocore/src/auth/operation-authorizer.ts|currentSchedulerAdmissionWorkspaceAuthority": 1,
       "apps/nanocore/src/operation-contract.ts|HarnessLoginReplacement": 1,
       "apps/nanocore/src/runtime/aep-snapshot-ledger.ts|requireAgentEnvironmentPackageSnapshot": 1,
       "apps/nanocore/src/runtime/execution-attempt-records.ts|readSchedulerRetirementSelectionContext": 1,
@@ -3484,7 +3481,6 @@
     },
     "apps/nanocore/src/runtime/openkit-work-mcp.ts": {
       "apps/nanocore/src/artifact-authority.ts|ArtifactAuthorityError": 1,
-      "apps/nanocore/src/auth/operation-authorizer.ts|currentSchedulerAdmissionWorkspaceAuthority": 1,
       "apps/nanocore/src/auth/thread-visibility.ts|isThreadIdVisible": 1,
       "apps/nanocore/src/context/pdf-source-representation.ts|searchPdfSourceSnapshot": 1,
       "apps/nanocore/src/context/worker-context-authorities.ts|createWorkerContextPackageAuthorityReader": 1,
@@ -3711,7 +3707,6 @@
       "apps/nanocore/src/agents/setup-resolver.ts|readSupportedAgentSetupFeatures": 1,
       "apps/nanocore/src/agents/setup-resolver.ts|resolveAgentSetup": 1,
       "apps/nanocore/src/artifact-reviews.ts|deriveArtifactReviewWorkerRequestId": 1,
-      "apps/nanocore/src/auth/operation-authorizer.ts|currentSchedulerAdmissionWorkspaceAuthority": 1,
       "apps/nanocore/src/auth/thread-visibility.ts|canDiscloseThreadToAudience": 1,
       "apps/nanocore/src/auth/thread-visibility.ts|isThreadIdVisible": 1,
       "apps/nanocore/src/bootstrap/readiness.ts|isScopeAdmitted": 1,
@@ -3736,7 +3731,6 @@
       "apps/nanocore/src/storage/control-kernel-port.ts|WorkInputRef": 1
     },
     "apps/nanocore/src/runtime/scheduler-restart-recovery.ts": {
-      "apps/nanocore/src/auth/operation-authorizer.ts|currentSchedulerAdmissionWorkspaceAuthority": 1,
       "apps/nanocore/src/bootstrap/phases.ts|BootPhaseOutcome": 1,
       "apps/nanocore/src/bootstrap/readiness.ts|isScopeAdmitted": 1,
       "apps/nanocore/src/lib/store.ts|FsStore": 1,
@@ -3790,7 +3784,6 @@
     "apps/nanocore/src/runtime/turn-executor-factory.ts": {
       "apps/nanocore/src/artifact-authority.ts|ArtifactAuthorityError": 1,
       "apps/nanocore/src/auth/operation-authorizer.ts|currentScheduledTurnWorkspaceAuthority": 1,
-      "apps/nanocore/src/auth/operation-authorizer.ts|currentSchedulerAdmissionWorkspaceAuthority": 1,
       "apps/nanocore/src/auth/operation-authorizer.ts|currentWorkerLineageWorkspaceAuthority": 1,
       "apps/nanocore/src/auth/operation-authorizer.ts|readCurrentWorkspacePolicy": 1,
       "apps/nanocore/src/auth/thread-visibility.ts|canDiscloseThreadToAudience": 1,
@@ -4077,7 +4070,6 @@
       "apps/nanocore/src/agents/setup-resolver.ts|readSupportedAgentSetupFeatures": 1,
       "apps/nanocore/src/api-errors.ts|publishedErrorMessage": 1,
       "apps/nanocore/src/artifact-authority.ts|ArtifactAuthorityError": 1,
-      "apps/nanocore/src/auth/operation-authorizer.ts|currentSchedulerAdmissionWorkspaceAuthority": 1,
       "apps/nanocore/src/auth/operation-authorizer.ts|currentWorkerLineageWorkspaceAuthority": 1,
       "apps/nanocore/src/auth/operation-authorizer.ts|readCurrentWorkspacePolicy": 1,
       "apps/nanocore/src/auth/thread-visibility.ts|canDiscloseThreadToAudience": 1,
@@ -4673,7 +4665,6 @@
     "apps/nanocore/src/storage/control-store-admission.ts": {
       "apps/nanocore/src/audit-events.ts|prepareAuditEvent": 1,
       "apps/nanocore/src/audit-events.ts|prepareAuditEventStatement": 1,
-      "apps/nanocore/src/auth/operation-authorizer.ts|currentSchedulerAdmissionWorkspaceAuthority": 1,
       "apps/nanocore/src/auth/operation-authorizer.ts|currentWorkerLineageWorkspaceAuthority": 1,
       "apps/nanocore/src/auth/operation-authorizer.ts|currentWorkspaceAuthority": 1,
       "apps/nanocore/src/knowledge/notebook.ts|NotebookError": 1,
@@ -5432,7 +5423,6 @@
       "apps/nanocore/src/runtime/execution-journal.ts|inspectRepairReservationStep": 1,
       "apps/nanocore/src/runtime/execution-journal.ts|readExecutionJournalInvocation": 1,
       "apps/nanocore/src/storage/control-kernel-port.ts|RepairCallIntent": 1,
-      "apps/nanocore/src/storage/control-store-server-work-authority.ts|resolveCurrentServerWorkActor": 1,
       "apps/nanocore/src/storage/db.ts|CoreDb": 1,
       "apps/nanocore/src/storage/fs-layout.ts|readDataRootLayoutMarker": 1,
       "apps/nanocore/src/storage/runtime-policy-publication.ts|NativeRuntimePolicyPublication": 1,

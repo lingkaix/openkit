@@ -332,6 +332,50 @@ const effects = (f) =>
 const activations = (f) =>
   f.calls.filter(({ operation }) => operation === 'worker-environment.activate');
 
+test('observes the accepted Turn without repeating preparation or activating on uncertain delivery', async (t) => {
+  const f = await fixture(t);
+  const call = f.io.call;
+  const accepted = {
+    workspaceId: 'ws_0190f4c8-0000-7000-8000-000000000001',
+    turnId: 'tu_0190f4c8-0000-7000-8000-000000000002',
+  };
+  const authoredCandidate = {
+    artifactId: 'ar_0190f4c8-0000-7000-8000-000000000005',
+    artifactVersion: 1,
+    contentDigest: revision,
+  };
+  const sequence = [];
+  f.io.call = async (operation, input) => {
+    if (operation === 'worker-environment.prepare') {
+      sequence.push(operation);
+      assert.equal(input.requestId, f.p.prepare.requestId);
+      return accepted;
+    }
+    if (operation !== 'turn.read') return call(operation, input);
+    sequence.push(operation);
+    assert.deepEqual(input, { ...accepted, threadId: f.p.prepare.administrationThreadId });
+    const pending = sequence.length === 2;
+    return {
+      id: accepted.turnId,
+      threadId: input.threadId,
+      owner: { kind: 'workspace', workspaceId: accepted.workspaceId },
+      status: pending ? 'running' : 'failed',
+      preparation: pending
+        ? { state: 'pending' }
+        : { state: 'recovery-required', authoredCandidate },
+    };
+  };
+  await assert.rejects(run(f), /preparation did not resolve/);
+  assert.deepEqual(sequence, ['worker-environment.prepare', 'turn.read', 'turn.read']);
+  assert.deepEqual(activations(f), []);
+  const evidence = JSON.parse(
+    await fs.readFile(path.join(f.evidence, 'worker-result.json'), 'utf8')
+  );
+  assert.deepEqual(evidence.accepted, accepted);
+  assert.deepEqual(evidence.authoredCandidate, authoredCandidate);
+  assert.equal(evidence.prepared, undefined);
+});
+
 for (const platform of Object.keys(children)) {
   test(`prepares exact published registry index and activates the ${platform} child through real schemas`, async (t) => {
     const f = await fixture(t, platform);

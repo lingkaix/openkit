@@ -85,6 +85,7 @@ import {
 } from './auth/nanohost-transport-token-store.js';
 import {
   authorizeWorkspace,
+  currentSchedulerAdmissionWorkspaceAuthority,
   currentWorkspaceAuthority,
   DeploymentAdminRequiredError,
   evaluateOwnedUserOperation,
@@ -299,7 +300,10 @@ import {
   CommunicationWriterCommandSchema,
   CommunicationWriterReplySchema,
 } from './storage/communication-writer.js';
-import { verifyOrdinaryServerGatewayAuthority } from './storage/control-store-server-work-authority.js';
+import {
+  resolveCurrentServerWorkActor,
+  verifyOrdinaryServerGatewayAuthority,
+} from './storage/control-store-server-work-authority.js';
 import {
   type CommunicationOwnerBinding,
   type ControlStorePublicationGuard,
@@ -664,6 +668,9 @@ export interface CreateAppOptions {
   /** Boot admits public enrollment through the acknowledged Core and Native writers. */
   enableNanoHostEnrollment?: boolean;
 
+  /** Boot census of active private direct Turns awaiting their native receiver. */
+  directAdministrationTurns?: readonly { workspaceId: string; threadId: string; turnId: string }[];
+  shutdownSignal?: AbortSignal;
   /** Optional dispatcher bound to the same process-local NanoHost session authority. */
   nanoHostSessionDispatch?: NanoHostSessionDispatch;
   installDeletedWorkspaceVolumeSettler?: (
@@ -1614,6 +1621,32 @@ export function createApp(options: CreateAppOptions = {}): Hono<{ Variables: Aut
   const workerEnvironmentPreparation = options.coreDb
     ? createWorkerEnvironmentPreparation({
         coreDb: options.coreDb,
+        ...(options.shutdownSignal ? { shutdown: options.shutdownSignal } : {}),
+        resumeActor: (workspaceId, userId, credentialRef) => {
+          if (credentialRef === null && mode !== 'local') return null;
+          const triggerActor = { kind: 'user' as const, id: userId };
+          const actor = resolveCurrentServerWorkActor(
+            options.coreDb!,
+            triggerActor,
+            credentialRef?.id ?? null
+          );
+          if (!actor || actor.kind !== (credentialRef?.kind ?? 'local')) return null;
+          const serverAdminTokenId = actor.kind === 'session' ? actor.adminTokenId : actor.tokenId;
+          return currentSchedulerAdmissionWorkspaceAuthority(
+            options.coreDb!,
+            {
+              workspaceId,
+              triggerActor,
+              serverAdminTokenId: serverAdminTokenId ?? null,
+              credentialRef,
+            },
+            'thread.read',
+            true,
+            { mutating: false }
+          )
+            ? actor
+            : null;
+        },
         readPolicy: () => runtimeConfigManager.current().openKitConfig.policy?.mediation,
         store: sharedStore,
         inflightCommands,
@@ -2714,6 +2747,31 @@ export function createApp(options: CreateAppOptions = {}): Hono<{ Variables: Aut
   };
   registerWorkerMcpRoutes(workerMcpRouteInput);
 
+  // Close committed results even without a Host. Only image work waits for
+  // authenticated readiness, never the readiness response for an image result.
+  if (workerEnvironmentPreparation && options.directAdministrationTurns?.length) {
+    const ready = Promise.withResolvers<void>();
+    app.use('/api/nanohost/transport/session/readiness', async (context, next) => {
+      await next();
+      if (context.res.status === 204 && !options.shutdownSignal?.aborted) ready.resolve();
+    });
+    for (const turn of options.directAdministrationTurns) {
+      void workerEnvironmentPreparation
+        .resume(turn, ready.promise)
+        .catch(() => console.error('Worker environment resumption failed.', turn.turnId));
+    }
+  }
+  const workerEnvironmentServices = {
+    operations: workerEnvironmentOperations,
+    ...(workerEnvironmentPreparation
+      ? {
+          prepare: workerEnvironmentPreparation.prepare,
+          accept: workerEnvironmentPreparation.accept,
+          observe: workerEnvironmentPreparation.observe,
+        }
+      : {}),
+    ...(workerEnvironmentActivation ? { activate: workerEnvironmentActivation.activate } : {}),
+  };
   registerNanoHostSessionSemanticRoutes({
     app,
     releaseIdentity,
@@ -3635,11 +3693,7 @@ export function createApp(options: CreateAppOptions = {}): Hono<{ Variables: Aut
     ...(vaultUnlockState ? { vaultUnlockState } : {}),
     administrationServices,
     appUpdateServices,
-    workerEnvironmentServices: {
-      operations: workerEnvironmentOperations,
-      ...(workerEnvironmentPreparation ? { prepare: workerEnvironmentPreparation.prepare } : {}),
-      ...(workerEnvironmentActivation ? { activate: workerEnvironmentActivation.activate } : {}),
-    },
+    workerEnvironmentServices,
     closeMcpCredentialGrants,
     closeWorkspaceMcpSessions: (workspaceId) => workerMcpGateway.closeWorkspace(workspaceId),
     closeServerMcpSessions: async (workspaceId, mcpId) => {
@@ -3710,11 +3764,7 @@ export function createApp(options: CreateAppOptions = {}): Hono<{ Variables: Aut
     ...(vaultUnlockState ? { vaultUnlockState } : {}),
     administrationServices,
     appUpdateServices,
-    workerEnvironmentServices: {
-      operations: workerEnvironmentOperations,
-      ...(workerEnvironmentPreparation ? { prepare: workerEnvironmentPreparation.prepare } : {}),
-      ...(workerEnvironmentActivation ? { activate: workerEnvironmentActivation.activate } : {}),
-    },
+    workerEnvironmentServices,
     closeMcpCredentialGrants,
     closeWorkspaceMcpSessions: (workspaceId) => workerMcpGateway.closeWorkspace(workspaceId),
     closeServerMcpSessions: async (workspaceId, mcpId) => {

@@ -17669,7 +17669,7 @@
         "tags": [
           "worker-environment"
         ],
-        "summary": "Prepare an immutable Worker environment candidate without applying it.",
+        "summary": "Accept preparation without applying it. Observe the original administration Turn with turn.read.",
         "security": [
           {
             "bearerAuth": []
@@ -17700,8 +17700,8 @@
           }
         },
         "responses": {
-          "200": {
-            "description": "Prepare an immutable Worker environment candidate without applying it.",
+          "202": {
+            "description": "Accept preparation without applying it. Observe the original administration Turn with turn.read.",
             "content": {
               "application/json": {
                 "schema": {
@@ -94466,6 +94466,385 @@
                 "type": "null"
               }
             ]
+          },
+          "preparation": {
+            "oneOf": [
+              {
+                "type": "object",
+                "properties": {
+                  "state": {
+                    "type": "string",
+                    "const": "pending"
+                  }
+                },
+                "required": [
+                  "state"
+                ],
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "state": {
+                    "type": "string",
+                    "const": "resolved"
+                  },
+                  "result": {
+                    "type": "object",
+                    "properties": {
+                      "activationConfirmation": {
+                        "type": "string",
+                        "minLength": 1
+                      },
+                      "affectedStorage": {
+                        "maxItems": 1000,
+                        "type": "array",
+                        "items": {
+                          "type": "object",
+                          "properties": {
+                            "expectedRevision": {
+                              "type": "integer",
+                              "exclusiveMinimum": 0,
+                              "maximum": 9007199254740991
+                            },
+                            "storageRef": {
+                              "type": "string",
+                              "pattern": "^wst_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                            }
+                          },
+                          "required": [
+                            "expectedRevision",
+                            "storageRef"
+                          ],
+                          "additionalProperties": false
+                        }
+                      },
+                      "authoredCandidate": {
+                        "type": "object",
+                        "properties": {
+                          "artifactId": {
+                            "type": "string",
+                            "pattern": "^ar_[0-9a-f]{8}-[0-9a-f]{4}-[57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                          },
+                          "artifactVersion": {
+                            "type": "number",
+                            "const": 1
+                          },
+                          "contentDigest": {
+                            "type": "string",
+                            "pattern": "^sha256:[a-f0-9]{64}$"
+                          }
+                        },
+                        "required": [
+                          "artifactId",
+                          "artifactVersion",
+                          "contentDigest"
+                        ],
+                        "additionalProperties": false
+                      },
+                      "configuration": {
+                        "type": "object",
+                        "properties": {
+                          "expectedRevision": {
+                            "type": "string",
+                            "pattern": "^sha256:[a-f0-9]{64}$"
+                          },
+                          "fileId": {
+                            "type": "string",
+                            "pattern": "^agents\\/[A-Za-z0-9._-]+\\.agent\\.jsonc$"
+                          }
+                        },
+                        "required": [
+                          "expectedRevision",
+                          "fileId"
+                        ],
+                        "additionalProperties": false
+                      },
+                      "image": {
+                        "type": "object",
+                        "properties": {
+                          "digest": {
+                            "type": "string",
+                            "pattern": "^sha256:[a-f0-9]{64}$"
+                          },
+                          "environmentDefaults": {
+                            "type": "object",
+                            "properties": {
+                              "defaultsDigest": {
+                                "type": "string",
+                                "pattern": "^sha256:[a-f0-9]{64}$"
+                              },
+                              "names": {
+                                "maxItems": 128,
+                                "type": "array",
+                                "items": {
+                                  "type": "string",
+                                  "maxLength": 128,
+                                  "pattern": "^[A-Za-z_][A-Za-z0-9_]*$"
+                                }
+                              },
+                              "classification": {
+                                "type": "string",
+                                "const": "unadmitted"
+                              }
+                            },
+                            "required": [
+                              "defaultsDigest",
+                              "names",
+                              "classification"
+                            ],
+                            "additionalProperties": false
+                          },
+                          "platform": {
+                            "type": "object",
+                            "properties": {
+                              "architecture": {
+                                "type": "string",
+                                "minLength": 1
+                              },
+                              "os": {
+                                "type": "string",
+                                "minLength": 1
+                              }
+                            },
+                            "required": [
+                              "architecture",
+                              "os"
+                            ],
+                            "additionalProperties": false
+                          },
+                          "storageLayout": {
+                            "type": "object",
+                            "properties": {
+                              "family": {
+                                "anyOf": [
+                                  {
+                                    "type": "string",
+                                    "minLength": 1
+                                  },
+                                  {
+                                    "type": "null"
+                                  }
+                                ]
+                              },
+                              "version": {
+                                "anyOf": [
+                                  {
+                                    "type": "string",
+                                    "minLength": 1
+                                  },
+                                  {
+                                    "type": "null"
+                                  }
+                                ]
+                              },
+                              "uid": {
+                                "type": "integer",
+                                "minimum": 0,
+                                "maximum": 9007199254740991
+                              },
+                              "gid": {
+                                "type": "integer",
+                                "minimum": 0,
+                                "maximum": 9007199254740991
+                              },
+                              "workingDirectory": {
+                                "type": "string",
+                                "minLength": 1,
+                                "format": "starts_with",
+                                "pattern": "^\\/.*"
+                              },
+                              "targets": {
+                                "minItems": 1,
+                                "type": "array",
+                                "items": {
+                                  "type": "object",
+                                  "properties": {
+                                    "target": {
+                                      "type": "string",
+                                      "minLength": 1,
+                                      "format": "starts_with",
+                                      "pattern": "^\\/.*"
+                                    }
+                                  },
+                                  "required": [
+                                    "target"
+                                  ],
+                                  "additionalProperties": false
+                                }
+                              }
+                            },
+                            "required": [
+                              "family",
+                              "version",
+                              "uid",
+                              "gid",
+                              "workingDirectory",
+                              "targets"
+                            ],
+                            "additionalProperties": false
+                          }
+                        },
+                        "required": [
+                          "digest",
+                          "platform",
+                          "storageLayout"
+                        ],
+                        "additionalProperties": false
+                      },
+                      "preparedAt": {
+                        "type": "string",
+                        "minLength": 1
+                      },
+                      "replaceNow": {
+                        "anyOf": [
+                          {
+                            "type": "object",
+                            "properties": {
+                              "prompt": {
+                                "type": "string",
+                                "minLength": 1
+                              },
+                              "threadId": {
+                                "type": "string",
+                                "pattern": "^th_[0-9a-f]{8}-[0-9a-f]{4}-[57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                              },
+                              "workspaceId": {
+                                "type": "string",
+                                "pattern": "^ws_[0-9a-f]{8}-[0-9a-f]{4}-[57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                              }
+                            },
+                            "required": [
+                              "prompt",
+                              "threadId",
+                              "workspaceId"
+                            ],
+                            "additionalProperties": false
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ]
+                      },
+                      "requestId": {
+                        "type": "string",
+                        "format": "uuid",
+                        "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+                      },
+                      "resolvedCandidate": {
+                        "type": "object",
+                        "properties": {
+                          "artifactId": {
+                            "type": "string",
+                            "pattern": "^ar_[0-9a-f]{8}-[0-9a-f]{4}-[57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                          },
+                          "artifactVersion": {
+                            "type": "number",
+                            "const": 1
+                          },
+                          "contentDigest": {
+                            "type": "string",
+                            "pattern": "^sha256:[a-f0-9]{64}$"
+                          }
+                        },
+                        "required": [
+                          "artifactId",
+                          "artifactVersion",
+                          "contentDigest"
+                        ],
+                        "additionalProperties": false
+                      },
+                      "target": {
+                        "type": "object",
+                        "properties": {
+                          "agentId": {
+                            "type": "string",
+                            "minLength": 1
+                          },
+                          "kind": {
+                            "type": "string",
+                            "const": "agent"
+                          }
+                        },
+                        "required": [
+                          "agentId",
+                          "kind"
+                        ],
+                        "additionalProperties": false
+                      }
+                    },
+                    "required": [
+                      "activationConfirmation",
+                      "affectedStorage",
+                      "authoredCandidate",
+                      "configuration",
+                      "image",
+                      "preparedAt",
+                      "replaceNow",
+                      "requestId",
+                      "resolvedCandidate",
+                      "target"
+                    ],
+                    "additionalProperties": false
+                  }
+                },
+                "required": [
+                  "state",
+                  "result"
+                ],
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "state": {
+                    "type": "string",
+                    "const": "failed"
+                  }
+                },
+                "required": [
+                  "state"
+                ],
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "state": {
+                    "type": "string",
+                    "const": "recovery-required"
+                  },
+                  "authoredCandidate": {
+                    "type": "object",
+                    "properties": {
+                      "artifactId": {
+                        "type": "string",
+                        "pattern": "^ar_[0-9a-f]{8}-[0-9a-f]{4}-[57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                      },
+                      "artifactVersion": {
+                        "type": "number",
+                        "const": 1
+                      },
+                      "contentDigest": {
+                        "type": "string",
+                        "pattern": "^sha256:[a-f0-9]{64}$"
+                      }
+                    },
+                    "required": [
+                      "artifactId",
+                      "artifactVersion",
+                      "contentDigest"
+                    ],
+                    "additionalProperties": false
+                  }
+                },
+                "required": [
+                  "state",
+                  "authoredCandidate"
+                ],
+                "additionalProperties": false
+              }
+            ]
           }
         },
         "required": [
@@ -163214,298 +163593,18 @@
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "type": "object",
         "properties": {
-          "activationConfirmation": {
+          "workspaceId": {
             "type": "string",
-            "minLength": 1
+            "pattern": "^ws_[0-9a-f]{8}-[0-9a-f]{4}-[57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
           },
-          "affectedStorage": {
-            "maxItems": 1000,
-            "type": "array",
-            "items": {
-              "type": "object",
-              "properties": {
-                "expectedRevision": {
-                  "type": "integer",
-                  "exclusiveMinimum": 0,
-                  "maximum": 9007199254740991
-                },
-                "storageRef": {
-                  "type": "string",
-                  "pattern": "^wst_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
-                }
-              },
-              "required": [
-                "expectedRevision",
-                "storageRef"
-              ],
-              "additionalProperties": false
-            }
-          },
-          "authoredCandidate": {
-            "type": "object",
-            "properties": {
-              "artifactId": {
-                "type": "string",
-                "pattern": "^ar_[0-9a-f]{8}-[0-9a-f]{4}-[57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
-              },
-              "artifactVersion": {
-                "type": "number",
-                "const": 1
-              },
-              "contentDigest": {
-                "type": "string",
-                "pattern": "^sha256:[a-f0-9]{64}$"
-              }
-            },
-            "required": [
-              "artifactId",
-              "artifactVersion",
-              "contentDigest"
-            ],
-            "additionalProperties": false
-          },
-          "configuration": {
-            "type": "object",
-            "properties": {
-              "expectedRevision": {
-                "type": "string",
-                "pattern": "^sha256:[a-f0-9]{64}$"
-              },
-              "fileId": {
-                "type": "string",
-                "pattern": "^agents\\/[A-Za-z0-9._-]+\\.agent\\.jsonc$"
-              }
-            },
-            "required": [
-              "expectedRevision",
-              "fileId"
-            ],
-            "additionalProperties": false
-          },
-          "image": {
-            "type": "object",
-            "properties": {
-              "digest": {
-                "type": "string",
-                "pattern": "^sha256:[a-f0-9]{64}$"
-              },
-              "environmentDefaults": {
-                "type": "object",
-                "properties": {
-                  "defaultsDigest": {
-                    "type": "string",
-                    "pattern": "^sha256:[a-f0-9]{64}$"
-                  },
-                  "names": {
-                    "maxItems": 128,
-                    "type": "array",
-                    "items": {
-                      "type": "string",
-                      "maxLength": 128,
-                      "pattern": "^[A-Za-z_][A-Za-z0-9_]*$"
-                    }
-                  },
-                  "classification": {
-                    "type": "string",
-                    "const": "unadmitted"
-                  }
-                },
-                "required": [
-                  "defaultsDigest",
-                  "names",
-                  "classification"
-                ],
-                "additionalProperties": false
-              },
-              "platform": {
-                "type": "object",
-                "properties": {
-                  "architecture": {
-                    "type": "string",
-                    "minLength": 1
-                  },
-                  "os": {
-                    "type": "string",
-                    "minLength": 1
-                  }
-                },
-                "required": [
-                  "architecture",
-                  "os"
-                ],
-                "additionalProperties": false
-              },
-              "storageLayout": {
-                "type": "object",
-                "properties": {
-                  "family": {
-                    "anyOf": [
-                      {
-                        "type": "string",
-                        "minLength": 1
-                      },
-                      {
-                        "type": "null"
-                      }
-                    ]
-                  },
-                  "version": {
-                    "anyOf": [
-                      {
-                        "type": "string",
-                        "minLength": 1
-                      },
-                      {
-                        "type": "null"
-                      }
-                    ]
-                  },
-                  "uid": {
-                    "type": "integer",
-                    "minimum": 0,
-                    "maximum": 9007199254740991
-                  },
-                  "gid": {
-                    "type": "integer",
-                    "minimum": 0,
-                    "maximum": 9007199254740991
-                  },
-                  "workingDirectory": {
-                    "type": "string",
-                    "minLength": 1,
-                    "format": "starts_with",
-                    "pattern": "^\\/.*"
-                  },
-                  "targets": {
-                    "minItems": 1,
-                    "type": "array",
-                    "items": {
-                      "type": "object",
-                      "properties": {
-                        "target": {
-                          "type": "string",
-                          "minLength": 1,
-                          "format": "starts_with",
-                          "pattern": "^\\/.*"
-                        }
-                      },
-                      "required": [
-                        "target"
-                      ],
-                      "additionalProperties": false
-                    }
-                  }
-                },
-                "required": [
-                  "family",
-                  "version",
-                  "uid",
-                  "gid",
-                  "workingDirectory",
-                  "targets"
-                ],
-                "additionalProperties": false
-              }
-            },
-            "required": [
-              "digest",
-              "platform",
-              "storageLayout"
-            ],
-            "additionalProperties": false
-          },
-          "preparedAt": {
+          "turnId": {
             "type": "string",
-            "minLength": 1
-          },
-          "replaceNow": {
-            "anyOf": [
-              {
-                "type": "object",
-                "properties": {
-                  "prompt": {
-                    "type": "string",
-                    "minLength": 1
-                  },
-                  "threadId": {
-                    "type": "string",
-                    "pattern": "^th_[0-9a-f]{8}-[0-9a-f]{4}-[57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
-                  },
-                  "workspaceId": {
-                    "type": "string",
-                    "pattern": "^ws_[0-9a-f]{8}-[0-9a-f]{4}-[57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
-                  }
-                },
-                "required": [
-                  "prompt",
-                  "threadId",
-                  "workspaceId"
-                ],
-                "additionalProperties": false
-              },
-              {
-                "type": "null"
-              }
-            ]
-          },
-          "requestId": {
-            "type": "string",
-            "format": "uuid",
-            "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
-          },
-          "resolvedCandidate": {
-            "type": "object",
-            "properties": {
-              "artifactId": {
-                "type": "string",
-                "pattern": "^ar_[0-9a-f]{8}-[0-9a-f]{4}-[57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
-              },
-              "artifactVersion": {
-                "type": "number",
-                "const": 1
-              },
-              "contentDigest": {
-                "type": "string",
-                "pattern": "^sha256:[a-f0-9]{64}$"
-              }
-            },
-            "required": [
-              "artifactId",
-              "artifactVersion",
-              "contentDigest"
-            ],
-            "additionalProperties": false
-          },
-          "target": {
-            "type": "object",
-            "properties": {
-              "agentId": {
-                "type": "string",
-                "minLength": 1
-              },
-              "kind": {
-                "type": "string",
-                "const": "agent"
-              }
-            },
-            "required": [
-              "agentId",
-              "kind"
-            ],
-            "additionalProperties": false
+            "pattern": "^tu_[0-9a-f]{8}-[0-9a-f]{4}-[57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
           }
         },
         "required": [
-          "activationConfirmation",
-          "affectedStorage",
-          "authoredCandidate",
-          "configuration",
-          "image",
-          "preparedAt",
-          "replaceNow",
-          "requestId",
-          "resolvedCandidate",
-          "target"
+          "workspaceId",
+          "turnId"
         ],
         "additionalProperties": false
       },
@@ -186521,5 +186620,5 @@
       }
     }
   },
-  "x-openkit-source-digest": "sha256:2743421f7c99b9ada811f900a29c12a354442667dbad172fb3f456569bddc0fe"
+  "x-openkit-source-digest": "sha256:4466e746f67fb6668b2b4518c7ffe553bc09a60f338fdf6957ed4017bcd96835"
 }

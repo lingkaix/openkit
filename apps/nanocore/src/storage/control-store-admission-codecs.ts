@@ -4,13 +4,11 @@ import {
   UpdateAutomationRequestSchema,
 } from '@openkit/app-api-schemas';
 import {
-  AccessTokenIdSchema,
   ActorRefSchema,
   ApprovalRequestIdSchema,
   ArtifactIdSchema,
   AuditEventIdSchema,
   AuditEventSchema,
-  AuthenticationSessionIdSchema,
   canonicalIdentifierName,
   KnowledgeOwnerScopeSchema,
   ReasoningEffortSchema,
@@ -32,6 +30,7 @@ import {
 } from '../runtime/goal-retained-v1.js';
 import { ControlPendingCommandInputSchema } from '../runtime/pending-request-codecs.js';
 import type { CoreSchedulerQueueEntry } from '../scheduler-records.js';
+import { SchedulerCredentialRefSchema } from './command-request-codecs.js';
 import {
   CONTROL_PRODUCT_LIMITS,
   ControlProductEntrySchema,
@@ -385,16 +384,26 @@ const syncReviewReceipt = z.strictObject({
 });
 
 /** The three original environment commands keep their exact Thread or storage-reference provenance. */
+const environmentArtifactReceipt = {
+  ...receiptBase,
+  scope: z.strictObject({
+    actorId: UserIdSchema,
+    threadId: ThreadIdSchema,
+    workspaceId: WorkspaceIdSchema,
+  }),
+  response: z.strictObject({ kind: z.literal('artifact'), id: ArtifactIdSchema }),
+};
 const environmentReceipt = z.discriminatedUnion('command', [
   z.strictObject({
-    ...receiptBase,
-    command: z.enum(['worker_environment.prepare', 'worker_environment.activate']),
-    scope: z.strictObject({
-      actorId: UserIdSchema,
-      threadId: ThreadIdSchema,
-      workspaceId: WorkspaceIdSchema,
+    ...environmentArtifactReceipt,
+    command: z.literal('worker_environment.prepare'),
+    response: environmentArtifactReceipt.response.extend({
+      credentialRef: SchedulerCredentialRefSchema.nullable().optional(),
     }),
-    response: z.strictObject({ kind: z.literal('artifact'), id: ArtifactIdSchema }),
+  }),
+  z.strictObject({
+    ...environmentArtifactReceipt,
+    command: z.literal('worker_environment.activate'),
   }),
   z.strictObject({
     ...receiptBase,
@@ -596,11 +605,6 @@ export const ControlCommandReceiptAdmissionSchema = z.discriminatedUnion('stage'
 ]);
 export type ControlCommandReceiptAdmission = z.infer<typeof ControlCommandReceiptAdmissionSchema>;
 
-/** Exact original authentication credential, never a replacement principal or secret. */
-export const SchedulerCredentialRefSchema = z.discriminatedUnion('kind', [
-  z.object({ kind: z.literal('token'), id: AccessTokenIdSchema }).strict(),
-  z.object({ kind: z.literal('session'), id: AuthenticationSessionIdSchema }).strict(),
-]);
 /** Original scheduler transition failure, shared without importing a publisher. */
 export class SchedulerAdmissionTransitionError extends Error {
   /** Preserves the original definite admission refusal reason. */

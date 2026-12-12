@@ -25,6 +25,7 @@ export function createTurnOperationImplementations(
     | 'turnStartServices'
     | 'turnExecutor'
     | 'conversationService'
+    | 'workerEnvironmentServices'
   >
 ) {
   return {
@@ -72,14 +73,23 @@ export function createTurnOperationImplementations(
         throw classifiedTurnFailure(error, 'not_found') ?? error;
       }
     },
-    'turn.read': async (input) => {
+    'turn.read': async (input, context) => {
       try {
-        return await readTurn(
+        const detail = readTurn(
           dependencies.store!,
           dependencies.coreDb,
           dependencies.repositoryWorkspaceDb!,
           input
         );
+        const preparation =
+          context.kind === 'public'
+            ? dependencies.workerEnvironmentServices?.observe?.(
+                publicOperationActor(context),
+                input,
+                detail
+              )
+            : undefined;
+        return preparation ? { ...detail, preparation } : detail;
       } catch (error) {
         if (error instanceof StoreRecordNotFoundError)
           throw new OperationError('not_found', error.message, 404, { cause: error });

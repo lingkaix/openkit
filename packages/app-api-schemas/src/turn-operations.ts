@@ -1,15 +1,25 @@
 import {
   InterruptTurnRequestSchema,
   ProductTurnSchema,
+  StrictTurnReadProjectionSchema,
   SubmitTurnInputRequestSchema,
   ThreadIdSchema,
   TurnIdSchema,
-  TurnReadProjectionSchema,
   WorkspaceIdSchema,
 } from '@openkit/protocol';
 import { z } from 'zod';
 import { SubmitTurnFeedbackRequestSchema, TurnFeedbackResponseSchema } from './feedback.js';
 import type { OperationDefinition } from './operation-contract.js';
+
+import { WorkerEnvironmentPreparationViewSchema } from './worker-environment.js';
+
+/** Only the authorized App read can disclose a preparation result. */
+export const AppTurnReadProjectionSchema = z.intersection(
+  StrictTurnReadProjectionSchema.extend({
+    preparation: WorkerEnvironmentPreparationViewSchema.optional(),
+  }),
+  ProductTurnSchema
+);
 
 /** Credentials already used by the public Workspace, Thread and Turn families. */
 const publicCredentials = [
@@ -84,7 +94,7 @@ export const TURN_OPERATION_DEFINITIONS = {
     successStatus: 200,
     description: 'Read one Turn in its visible Thread.',
     inputSchema: z.object({ ...threadSelector, turnId: TurnIdSchema }).strict(),
-    outputSchema: TurnReadProjectionSchema,
+    outputSchema: AppTurnReadProjectionSchema,
     credentials: publicCredentials,
     scope: { kind: 'body-workspace', field: 'workspaceId' },
     target: {

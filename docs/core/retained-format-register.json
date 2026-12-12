@@ -313,6 +313,16 @@
       "gapOrLimit": "Historical command/result interpretation has no complete qualified corpus."
     },
     {
+      "family": "Direct Worker environment preparation acceptance",
+      "predecessorLocation": "Personal Workspace database: idempotency_requests, control_turns, control_product_entries, artifact_version_heads",
+      "predecessorOwner": "docs/core/protocol.md, Idempotency",
+      "class": "canonical replay authority",
+      "versionMarkerOrIdentity": "SQL schema_version 1; worker_environment.prepare scope, requestId and input hash; exact authored Artifact v1 and original publication Turn",
+      "readerBoundary": "C/storage/command-request-codecs.ts accepts only credentialRef for this metadata extension. Explicit null means local. Token and session IDs use SchedulerCredentialRef. Revalidate the original credential; never infer current authority from the receipt. Only the exact open publication Turn pins receipt expiry.",
+      "fixtureSources": "C/worker-environments/worker-environment-app.test.ts",
+      "gapOrLimit": "Fresh installation. No portable authority or migration from a prerelease completed-result receipt."
+    },
+    {
       "family": "User command and Thread read receipts",
       "predecessorLocation": "`users/<userId>/db/user.sqlite`",
       "predecessorOwner": "docs/core/protocol.md; legacy:docs/specs/20260909-thread_visibility_and_sharing.md",

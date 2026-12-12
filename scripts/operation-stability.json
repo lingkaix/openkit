@@ -1435,7 +1435,7 @@
     "worker-environment.prepare": {
       "stability": "settled",
       "state": "active",
-      "digest": "sha256:ce8d9da41d5316e4188a0aea9d343582184dcf943cd44446bcff6ddadc032ed3"
+      "digest": "sha256:6a898e02b7534ba025e00a87c27ec54ac33070153f2f2d20584d8137b33e4664"
     },
     "worker-environment.purge": {
       "stability": "release-coupled",

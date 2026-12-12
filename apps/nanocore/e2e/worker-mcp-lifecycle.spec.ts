@@ -22,8 +22,9 @@ import type {
   GetWorkspaceCatalogResponse,
   ListWorkspaceAuditEventsResponse,
   ListWorkspacePermissionDecisionsResponse,
-  PrepareWorkerEnvironmentResponse,
   RuntimeConfigFileReadResponse,
+  WorkerEnvironmentAccepted,
+  WorkerEnvironmentPreparationView,
 } from '@openkit/app-api-schemas';
 import {
   ListHumanAttentionResponseSchema,
@@ -1591,7 +1592,7 @@ async function prepareAndActivateEnvironment(
   const file = await publicOperation<RuntimeConfigFileReadResponse>(app, 'runtime.file-read', {
     id: 'agents/codex.agent.jsonc',
   });
-  const pending = publicOperation<PrepareWorkerEnvironmentResponse>(
+  const pending = publicOperation<WorkerEnvironmentAccepted>(
     app,
     'worker-environment.prepare',
     {
@@ -1604,9 +1605,23 @@ async function prepareAndActivateEnvironment(
       replaceNow: null,
       requestId: randomUUID(),
       target: { agentId: 'agent_codex_host', kind: 'agent' },
-    }
+    },
+    202
   );
-  const prepared = await settlePendingImage(host, pending, true);
+  const accepted = await settlePendingImage(host, pending, true);
+  const deadline = performance.now() + 30_000;
+  let detail: { preparation?: WorkerEnvironmentPreparationView };
+  do {
+    detail = await publicOperation(app, 'turn.read', {
+      ...accepted,
+      threadId: administrationThreadId,
+    });
+    if (detail.preparation?.state !== 'pending') break;
+    await sleep(50);
+  } while (performance.now() < deadline);
+  if (detail.preparation?.state !== 'resolved')
+    throw new Error('Worker preparation did not resolve.');
+  const prepared = detail.preparation.result;
   assert.equal(prepared.image.digest, smokeImageDigest);
   const activation = publicOperation(app, 'worker-environment.activate', {
     affectedStorage: prepared.affectedStorage,

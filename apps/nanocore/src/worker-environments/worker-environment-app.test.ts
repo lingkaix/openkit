@@ -6,11 +6,18 @@ import type {
   ActivateWorkerEnvironmentResponse,
   PrepareWorkerEnvironmentResponse,
 } from '@openkit/app-api-schemas';
-import { AuthoredAgentConfigSchema } from '@openkit/config-schema';
+import {
+  AuthoredAgentConfigSchema,
+  EMPTY_BUILD_CONTEXT_DIGEST,
+  EMPTY_BUILD_CONTEXT_REF,
+} from '@openkit/config-schema';
 import { deriveEntityId } from '@openkit/protocol';
 import { parse } from 'jsonc-parser';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { createOpenKitAccessTokenRecord } from '../auth/access-token-store.js';
+import {
+  createOpenKitAccessTokenRecord,
+  revokeOpenKitAccessTokenRecord,
+} from '../auth/access-token-store.js';
 import { createBetterAuth } from '../auth/better-auth.js';
 import type { BetterAuthServer } from '../auth/middleware.js';
 import { createRuntimeConfigManager } from '../config/runtime-config.js';
@@ -30,6 +37,7 @@ import * as schedulerDispatch from '../runtime/scheduler-dispatch-loop.js';
 import type { WorkerGovernanceBackend } from '../runtime/worker-governance-backend.js';
 import { getWorkerStorageBindingForSandbox } from '../runtime/worker-storage-bindings.js';
 import { listSchedulerAdmissionEntriesForWorkspace } from '../scheduler-records.js';
+import { getCommandRequestRecordFromDb } from '../storage/command-request-records.js';
 import {
   getControlStoreWorkerClient,
   shutdownControlStoreWorkerClient,
@@ -55,6 +63,7 @@ import { TEST_WORKER_RELEASE_IDENTITY } from '../test-support/release-identity.j
 import { remoteMcpInvocation } from '../test-support/remote-mcp-invocation.js';
 import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import { ensureUserQuickChatWorkspace } from '../workspace-membership.js';
+import * as preparationOwner from './worker-environment-preparation.js';
 
 const OWNER_SESSION_HEADER = 'x-openkit-worker-environment-owner-session';
 const AGENT_ID = 'agent_codex_host';
@@ -192,6 +201,314 @@ function writeReloadableModelCatalog(dataRoot: string): void {
 }
 
 describe('Worker environment App composition', () => {
+  it.each([
+    'live',
+    'lost receipt ACK',
+    'lost B ACK',
+    'restart build',
+    'restart after B',
+    'revoked before dispatch',
+    'missing receipt',
+    'restart',
+    'revoked',
+    'before dispatch',
+    'indeterminate',
+    'failed',
+  ] as const)(
+    'accepts before the image reply, recovers a lost HTTP ACK and rechecks access on turn.read (%s)',
+    async (scenario) => {
+      const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-prepare-accepted-'));
+      const coreDb = openCoreDb(dataRoot);
+      const release = Promise.withResolvers<void>();
+      let first: Promise<Response> | undefined;
+      const stopping = new AbortController();
+      const beforeDispatch = [
+        'before dispatch',
+        'revoked before dispatch',
+        'missing receipt',
+      ].includes(scenario);
+      const revoked = scenario.startsWith('revoked');
+      const operation = scenario === 'restart build' ? 'image.build' : 'image.acquire';
+      const dockerfile = 'FROM scratch\n';
+      const owner = vi.spyOn(preparationOwner, 'createWorkerEnvironmentPreparation');
+      try {
+        applyMigrations(coreDb);
+        const userId = await createCanonicalUser(coreDb);
+        const store = new FsStore({ dataRoot });
+        await ensureUserQuickChatWorkspace({ coreDb, store, userId });
+        const { id: workspaceId } = await store.ensureQuickChatWorkspace(userId);
+        const { id: threadId } = await store.createThread(
+          workspaceId,
+          'Administration',
+          testEntityId('th', 'prepare-observe'),
+          'administration',
+          { privateOwnerUserId: userId, visibility: 'private' }
+        );
+        const token = (admin: boolean) =>
+          createOpenKitAccessTokenRecord(coreDb, {
+            expiresAt: '2999-01-01T00:00:00.000Z',
+            ownerUserId: userId,
+            scope: admin ? 'server-admin' : 'workspace',
+            workspaceIds: admin ? [] : [workspaceId],
+          });
+        const { secret: administrator, tokenId } = token(true);
+        const member = token(false).secret;
+        const agentPath = join(dataRoot, 'config', CONFIGURATION_FILE_ID);
+        const content = readFileSync(agentPath, 'utf8');
+        const request = {
+          administrationThreadId: threadId,
+          configuration: {
+            expectedRevision: contentRevision(content),
+            fileId: CONFIGURATION_FILE_ID,
+          },
+          declaration:
+            scenario === 'restart build'
+              ? {
+                  arguments: {},
+                  contextDigest: EMPTY_BUILD_CONTEXT_DIGEST,
+                  contextRef: EMPTY_BUILD_CONTEXT_REF,
+                  egress: [{ host: 'registry.example.com', port: 443 }],
+                  input: {
+                    content: dockerfile,
+                    digest: contentRevision(dockerfile),
+                    kind: 'dockerfile',
+                  },
+                  kind: 'build',
+                  layerLimit: 8,
+                  outputLimitBytes: 1_000_000,
+                  timeLimitSeconds: 120,
+                }
+              : DECLARATION,
+          requestId: randomUUID(),
+          target: { agentId: AGENT_ID, kind: 'agent' },
+        };
+        const effects = vi.fn(async (req: NanoHostSessionEffectRequest) => {
+          if (req.kind === operation) {
+            await release.promise;
+            if (scenario === 'indeterminate' || (stopping.signal.aborted && !beforeDispatch))
+              throw new Error('Lost image transport.');
+            return { digest: IMAGE_DIGEST };
+          }
+          if (req.kind === 'image.inspect')
+            return {
+              ...IMAGE_INSPECTION,
+              releaseIdentity:
+                scenario === 'failed'
+                  ? { ...TEST_WORKER_RELEASE_IDENTITY, releaseTag: 'different-release' }
+                  : TEST_WORKER_RELEASE_IDENTITY,
+            };
+          throw new Error(`Unexpected effect: ${req.kind}`);
+        });
+        const nanoHostStorage = await openTestNativeImagePeer(coreDb);
+        const compose = (store: FsStore, shutdownSignal: AbortSignal) =>
+          createApp({
+            shutdownSignal,
+            releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
+            runtimeConfigManager: createRuntimeConfigManager({ dataRoot }),
+            auth: noSessionAuth(),
+            coreDb,
+            dataRoot,
+            mode: 'server',
+            nanoHostStorage,
+            nanoHostSessionDispatch: createNanoHostDispatch(coreDb, effects),
+            store,
+          });
+        if (scenario === 'lost receipt ACK') {
+          const publish = store.publishCommandReceipt.bind(store);
+          vi.spyOn(store, 'publishCommandReceipt').mockImplementationOnce(async (receipt) => {
+            await publish(receipt);
+            throw Object.assign(new Error('Lost acceptance reply'), { commit: 'unknown' });
+          });
+        }
+        if (scenario === 'lost B ACK') {
+          const create = store.createArtifact.bind(store);
+          const publish = vi.spyOn(store, 'createArtifact').mockImplementation(async (...args) => {
+            const result = await create(...args);
+            if (publish.mock.calls.length === 2)
+              throw Object.assign(new Error('Lost B reply'), { commit: 'unknown' });
+            return result;
+          });
+        }
+        if (beforeDispatch) {
+          vi.spyOn(store, 'updateItem').mockImplementationOnce(async () => {
+            stopping.abort();
+            throw new Error('Core stopped before dispatch');
+          });
+        }
+        let app = compose(store, stopping.signal);
+        const invoke = (
+          name: 'worker-environment.prepare' | 'turn.read',
+          body: unknown,
+          secret = administrator
+        ) =>
+          app.request(
+            ...operationRequest(
+              name,
+              {},
+              {
+                method: 'POST',
+                headers: { authorization: `Bearer ${secret}`, 'content-type': 'application/json' },
+                body: JSON.stringify(body),
+              }
+            )
+          );
+        let ack: Response | undefined;
+        first = Promise.resolve(invoke('worker-environment.prepare', request)).then((response) => {
+          ack = response;
+          return response;
+        });
+        await vi.waitFor(() => expect(ack?.status).toBe(202), { timeout: 5000 });
+        const [turn] = store.listThreadTurns(workspaceId, threadId);
+        const handle = { workspaceId, turnId: turn!.id };
+        const scope = { actorId: userId, workspaceId, threadId };
+        const receipt = store.getCommandRequest(
+          'worker_environment.prepare',
+          request.requestId,
+          scope
+        );
+        expect(receipt?.response.credentialRef).toEqual({ kind: 'token', id: tokenId });
+        const atExpiry = () => {
+          const db = openWorkspaceReadDb(dataRoot, workspaceId);
+          try {
+            return getCommandRequestRecordFromDb(db, receipt!.key, receipt!.expiresAt!);
+          } finally {
+            db.sqlite.close();
+          }
+        };
+        expect(atExpiry()?.response.id).toBe(receipt!.response.id);
+        // Drop the first body; only the original request is available to the caller.
+        const replay = await invoke('worker-environment.prepare', request);
+        expect(replay.status).toBe(202);
+        expect(await replay.json()).toEqual(handle);
+        const read = () => invoke('turn.read', { ...handle, threadId });
+        expect(await (await read()).json()).toMatchObject({ preparation: { state: 'pending' } });
+        expect(
+          (
+            await invoke('worker-environment.prepare', {
+              ...request,
+              declaration: { kind: 'reference', ref: 'other:v1', pullPolicy: 'if-not-present' },
+            })
+          ).status
+        ).toBe(409);
+        const closeout = scenario === 'restart after B';
+        if (closeout) {
+          vi.spyOn(store, 'updateTurn').mockImplementationOnce(async () => {
+            stopping.abort();
+            throw new Error('Core stopped after durable B');
+          });
+        }
+        if (
+          closeout ||
+          scenario === 'restart' ||
+          scenario === 'restart build' ||
+          revoked ||
+          beforeDispatch
+        ) {
+          if (beforeDispatch) {
+            expect(effects).not.toHaveBeenCalled();
+          } else if (closeout) {
+            release.resolve();
+            await vi.waitFor(() => expect(stopping.signal.aborted).toBe(true), { timeout: 5000 });
+            expect(store.listArtifacts(workspaceId)).toHaveLength(2);
+          } else {
+            await vi.waitFor(() => expect(effects).toHaveBeenCalledTimes(1));
+            stopping.abort();
+          }
+          release.resolve();
+          if (revoked) revokeOpenKitAccessTokenRecord(coreDb, tokenId);
+          const fresh = new FsStore({ dataRoot });
+          if (scenario === 'missing receipt')
+            vi.spyOn(fresh, 'getCommandRequest').mockReturnValueOnce(null);
+          app = compose(fresh, new AbortController().signal);
+          const runtime = owner.mock.calls.at(-1)![0].runtimeEffects;
+          const original = vi
+            .spyOn(runtime, 'recoverImageEffect')
+            .mockResolvedValue({ digest: IMAGE_DIGEST });
+          const service = owner.mock.results.at(-1)!
+            .value as preparationOwner.WorkerEnvironmentPreparation;
+          await service.resume(
+            { ...handle, threadId },
+            closeout ? new Promise<void>(() => {}) : Promise.resolve()
+          );
+          if (beforeDispatch || closeout) expect(original).not.toHaveBeenCalled();
+          else
+            expect(original).toHaveBeenCalledExactlyOnceWith(
+              expect.objectContaining({
+                candidate: expect.objectContaining({ artifactId: receipt!.response.id }),
+                operation,
+              })
+            );
+          if (revoked || scenario === 'missing receipt') {
+            expect(effects).toHaveBeenCalledTimes(beforeDispatch ? 0 : 1);
+            expect(fresh.getTurn(workspaceId, threadId, handle.turnId).status).toBe('failed');
+            expect(fresh.listArtifacts(workspaceId)).toHaveLength(1);
+            return;
+          }
+        } else release.resolve();
+        if (scenario === 'failed') {
+          await vi.waitFor(
+            async () =>
+              expect(await (await read()).json()).toMatchObject({
+                status: 'failed',
+                preparation: { state: 'failed' },
+                error: { code: 'worker_release_incompatible' },
+              }),
+            { timeout: 5000 }
+          );
+          expect(store.listArtifacts(workspaceId)).toHaveLength(1);
+          return;
+        }
+        if (scenario === 'indeterminate') {
+          await vi.waitFor(
+            async () =>
+              expect(await (await read()).json()).toMatchObject({
+                status: 'failed',
+                preparation: {
+                  state: 'recovery-required',
+                  authoredCandidate: { artifactId: receipt!.response.id },
+                },
+              }),
+            { timeout: 5000 }
+          );
+          expect(effects).toHaveBeenCalledTimes(1);
+          return;
+        }
+        await vi.waitFor(
+          async () =>
+            expect(await (await read()).json()).toMatchObject({
+              status: 'completed',
+              preparation: {
+                state: 'resolved',
+                result: {
+                  requestId: request.requestId,
+                  activationConfirmation: expect.any(String),
+                  resolvedCandidate: { artifactVersion: 1 },
+                },
+              },
+            }),
+          { timeout: 5000 }
+        );
+        expect(atExpiry()).toBeNull();
+        const denied = await invoke('turn.read', { ...handle, threadId }, member);
+        expect(denied.status).toBe(403);
+        expect(await denied.text()).not.toContain('activationConfirmation');
+        expect(await (await invoke('worker-environment.prepare', request)).json()).toEqual(handle);
+        expect(store.listThreadTurns(workspaceId, threadId)).toHaveLength(1);
+        expect(effects.mock.calls.map(([effect]) => effect.kind)).toEqual([
+          operation,
+          'image.inspect',
+        ]);
+        expect(readFileSync(agentPath, 'utf8')).toBe(content);
+      } finally {
+        release.resolve();
+        await first;
+        owner.mockRestore();
+        coreDb.sqlite.close();
+      }
+    },
+    20000
+  );
+
   it.each([false, true])(
     'prepares and activates confirmed defaults with already-pinned=%s, replays, and denies non-admin entry',
     async (alreadyPinned) => {

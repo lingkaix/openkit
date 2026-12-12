@@ -1,6 +1,5 @@
 import { describe, expect, it } from 'vitest';
 import { StartTaskModeRequestSchema } from './task-mode.js';
-
 import {
   ActivateWorkerEnvironmentRequestSchema,
   ActivateWorkerEnvironmentResponseSchema,
@@ -20,6 +19,7 @@ import {
   workerEnvironmentActivationConfirmation,
   workerEnvironmentPurgeConfirmation,
 } from './worker-environment.js';
+import { WORKER_ENVIRONMENT_OPERATION_DEFINITIONS } from './worker-environment-operations.js';
 
 const STORAGE_REF = 'wst_01890f3e-0000-7000-8000-000000000001';
 const DIGEST = `sha256:${'b'.repeat(64)}`;
@@ -59,6 +59,22 @@ const environment = {
 };
 
 describe('Worker environment App API schemas', () => {
+  it('acknowledges only the original preparation handle and keeps explicit recovery synchronous', () => {
+    const command = WORKER_ENVIRONMENT_OPERATION_DEFINITIONS['worker-environment.prepare'];
+    const recovery = WORKER_ENVIRONMENT_OPERATION_DEFINITIONS['worker-environment.recover'];
+    const accepted = {
+      workspaceId: 'ws_00000000-0000-7833-8092-d4e24322c840',
+      turnId: 'tu_00000000-0000-7833-8092-d4e24322c841',
+    };
+    expect(command.successStatus).toBe(202);
+    expect(command.outputSchema.parse(accepted)).toEqual(accepted);
+    expect(
+      command.outputSchema.safeParse({ ...accepted, activationConfirmation: 'not prepared' })
+        .success
+    ).toBe(false);
+    expect(recovery.successStatus ?? 200).toBe(200);
+    expect(recovery.outputSchema.safeParse(accepted).success).toBe(false);
+  });
   it('requires an exact idle-stop request without purge, cancellation or replacement authority', () => {
     const request = { requestId: REQUEST_ID, storageRef: STORAGE_REF, expectedRevision: 4 };
     expect(IdleStopWorkerEnvironmentRequestSchema.parse(request)).toEqual(request);
