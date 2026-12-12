@@ -420,7 +420,9 @@ export const WorkspaceResourcePolicyDocumentV1Schema = PolicyDocumentV1Schema.sa
 /** Exact admitted process; direct human requests explicitly have no Turn. */
 export const PolicySubjectV1Schema = z
   .object({
+    /** Direct Task mediation names the selected Worker Agent. */
     principal: PolicyPrincipalV1Schema,
+    /** The original delegating human, or null for standing authority. */
     onBehalfOf: UserIdSchema.nullable(),
     actor: PolicyActorV1Schema,
     process: z

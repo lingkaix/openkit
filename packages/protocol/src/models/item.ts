@@ -77,7 +77,8 @@ const BaseItemSchema = z.object({
 export const UserMessageItemSchema = BaseItemSchema.extend({
   type: z.literal('user-message'),
   actor: ActorRefSchema,
-  text: z.string().min(1),
+  // Turn attachments and Artifact references are verified at submission.
+  text: z.string(),
 });
 
 /**

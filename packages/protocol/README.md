@@ -13,6 +13,8 @@ The TypeScript and Zod schemas in this package are the machine-readable source o
 
 An AgentSession has a required, non-null Thread ID for its lifetime. The Workspace owner verifies that the Thread exists in the selected Workspace.
 
+A user-message Item preserves the submitted text, including an empty string. The receiving Turn owns file inputs and History records the selected Artifact versions. A Policy subject for a direct Task names the Worker Agent as principal and the original delegating human in `onBehalfOf`.
+
 ## Scope
 
 - Core protocol records, commands, events, errors, and conformance fixtures.
