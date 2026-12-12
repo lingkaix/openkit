@@ -55,6 +55,7 @@ import { applyMigrations } from './storage/migrate.js';
 import { verifyAndMigrateExistingScopedDatabases } from './storage/workspace-storage-migration.js';
 import {
   currentAdmittedTestNanoHostOwner,
+  mutateAdmittedTestNanoHost,
   readAdmittedTestNanoHost,
   reopenAdmittedTestNanoHost,
 } from './test-support/admitted-nanohost.js';
@@ -63,7 +64,12 @@ import { recordTestExecutionAttempt } from './test-support/execution-attempt.js'
 import { ensureLocalUser, FIXTURE_LOCAL_USER_ID } from './test-support/local-user.js';
 import { recordTestNativeRuntimeTarget } from './test-support/native-environment.js';
 import { workspaceMembershipDecisionFixture } from './test-support/resource-policy.js';
+import {
+  setTestNanoHostSandboxSlots,
+  testVolumeAllocation,
+} from './test-support/sandbox-volume-fixture.js';
 import { createTestQueueEntry } from './test-support/scheduler-admissions.js';
+import { TEST_NANOHOST_PHYSICAL_EPOCH } from './test-support/stock-nanohost-peer.js';
 import { createTestStore } from './test-support/store.js';
 import {
   readPublishedWorkspaceRevision,
@@ -301,6 +307,10 @@ async function retainRuntimeFences(f: {
   readonly workspaceId: string;
 }) {
   const target = await recordTestNativeRuntimeTarget(f.coreDb, 'retirement-target');
+  // Three earlier Turns each hold one Sandbox allocation on this Host.
+  mutateAdmittedTestNanoHost(f.coreDb, (sqlite) =>
+    setTestNanoHostSandboxSlots(sqlite, target.targetId, 3)
+  );
   const nanoHost = currentAdmittedTestNanoHostOwner(f.coreDb);
   if (!nanoHost) throw new Error('Retirement fixture has no admitted NanoHost owner.');
   const layout = {
@@ -312,7 +322,7 @@ async function retainRuntimeFences(f: {
     platform: { architecture: 'amd64', os: 'linux' },
     targets: [{ target: '/workspace' }],
   };
-  for (const state of ['reserved', 'attached', 'unknown']) {
+  for (const state of ['allocating', 'attached', 'unknown']) {
     // Each storage association comes from an earlier Turn's own attempt, as production writes it:
     // reservation and activation bound to that attempt, the uncertain-contact fence on the admitted owner.
     const entry = await createTestQueueEntry(f.coreDb, {
@@ -363,9 +373,19 @@ async function retainRuntimeFences(f: {
           );
         },
       };
+      // The Volume reservation and its Sandbox(Allocating) row commit together
+      // (worker-storage-binding-codecs.ts reservation, worker-storage-binding-native.ts).
+      const { sandboxAllocation, sandboxBindingRef } = testVolumeAllocation(
+        TEST_NANOHOST_PHYSICAL_EPOCH,
+        NOW,
+        undefined,
+        testEntityId('sbxi', `retirement-${state}`)
+      );
       const reserved = await createAndReserveWorkerStorageAttachment(
         f.coreDb,
         {
+          sandboxAllocation,
+          sandboxBindingRef,
           agentSessionId,
           authorizeContributor: () => true,
           deploymentId: target.deploymentId,
@@ -385,7 +405,8 @@ async function retainRuntimeFences(f: {
           {
             attachmentGeneration: reserved.attachmentGeneration,
             expectedRevision: reserved.revision,
-            sandboxBindingRef: 'retained-sandbox',
+            sandboxBindingRef,
+            createOriginPhysicalEpoch: TEST_NANOHOST_PHYSICAL_EPOCH,
             storageRef: reserved.storageRef,
             targets: reserved.targets.map((target) => ({ ...target, initialized: true })),
             now: NOW,
@@ -449,8 +470,10 @@ async function retainRuntimeFences(f: {
   const states = readAdmittedTestNanoHost(f.coreDb, (sqlite) =>
     sqlite.prepare('SELECT state FROM worker_storage_bindings ORDER BY rowid').pluck().all()
   );
-  expect(states, 'precondition: the actual reserved, attached and unknown associations').toEqual([
-    'reserved',
+  // Create publishes the Volume Attached with its Sandbox Allocating (S1/V1); activation opens the
+  // Sandbox; the third association is fenced unknown.
+  expect(states, 'precondition: the actual allocating, attached and unknown associations').toEqual([
+    'attached',
     'attached',
     'unknown',
   ]);
@@ -820,7 +843,7 @@ describe('retained-only quarantine retirement: native operation and Core authori
       await expectRetired(f, response);
       expect(registry(f)).toMatchObject({
         status: 'retired',
-        revision: 2,
+        revision: f.request.expectedRegistryRevision + 1,
         owner_user_id: FIXTURE_LOCAL_USER_ID,
       });
       expect(

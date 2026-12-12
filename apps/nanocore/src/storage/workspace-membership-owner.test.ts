@@ -7,6 +7,7 @@ import { setImmediate as nextTurn } from 'node:timers/promises';
 import type { Worker } from 'node:worker_threads';
 import { afterEach, expect, it, vi } from 'vitest';
 import { disableCanonicalUser } from '../auth/user-lifecycle.js';
+import { withWorkspaceMembershipWriteTransaction } from '../auth/workspace-membership-native.js';
 import { FsStore, quickChatWorkspaceIdForUser } from '../lib/store.js';
 import { createAppWithLocalIdentity } from '../test-support/app.js';
 import { armCommit, releaseCommit } from '../test-support/control-native-transport.js';
@@ -391,32 +392,36 @@ it.each(['register', 'activate'] as const)(
   }
 );
 
-it('rolls back a late member INSERT failure before any Workspace preparation or W1', async () => {
+it('keeps W1 unpublished when the gen_1 initial member INSERT fails, then retries on the original request', async () => {
   const f = fixture();
   const requestId = randomUUID();
-  const faultDb = openCoreDb(f.root);
-  handles.push(faultDb);
   let workspaceId!: string;
-  const post = atPrivateStage('register', (id) => {
+  // P04: the initial owner row is written in the gen_1 Workspace DB just before W1
+  // (private-workspace-native.ts activate -> activateInitialWorkspaceInDb). Inject the fault there.
+  const onGeneration = (sql: string) =>
+    withWorkspaceMembershipWriteTransaction(f.root, workspaceId, 1, (db) => db.exec(sql));
+  const post = atPrivateStage('activate', (id) => {
     expect(id).toBeDefined();
     workspaceId = id!;
-    faultDb.sqlite.exec(`CREATE TRIGGER refuse_fixture_initial_member BEFORE INSERT ON workspace_members
+    onGeneration(`CREATE TRIGGER refuse_fixture_initial_member BEFORE INSERT ON workspace_members
       WHEN NEW.workspace_id='${workspaceId}' BEGIN SELECT RAISE(ABORT, 'injected late member failure'); END`);
   });
   const response = await createWorkspace(f, 'Interrupted owner registration', requestId);
   expect(response.ok).toBe(false);
-  expect(post.mock.calls.map(([, input]) => input.action)).toEqual(['register']);
-  expect(getWorkspaceRegistryFact(f.coreDb, workspaceId)).toBeNull();
+  expect(post.mock.calls.map(([, input]) => input.action)).toEqual(['register', 'activate']);
+  // An unpublished registry reservation may remain; W1 and every success receipt stay absent.
+  expect(read(f, workspaceId)?.generation ?? null).toBeNull();
   expect(getWorkspaceMember(f.coreDb, workspaceId, f.userId)).toBeNull();
-  expect(existsSync(join(f.root, 'workspaces', workspaceId))).toBe(false);
   expect(w1Receipt(f, workspaceId)).toBeUndefined();
   expect(f.store.getCommandRequest('workspace.create', requestId, { userId: f.userId })).toBeNull();
   post.mockRestore();
-  faultDb.sqlite.exec('DROP TRIGGER refuse_fixture_initial_member');
+  onGeneration('DROP TRIGGER refuse_fixture_initial_member');
   expect((await createWorkspace(f, 'Interrupted owner registration', requestId)).status).toBe(201);
   const receipt = f.store.getCommandRequest('workspace.create', requestId, { userId: f.userId });
   expect(receipt?.response).toMatchObject({ kind: 'workspace', id: expect.any(String) });
   const committed = receipt!.response!.id;
+  // The retry joins the original request identity; the failed attempt's reservation stays unpublished.
+  expect(read(f, workspaceId)?.generation ?? null).toBeNull();
   expect(resolveWorkspaceMembershipRelation(f.coreDb, committed, f.userId)).toBe('owner');
   expect(read(f, committed)).toMatchObject({ state: 'active', generation: 1 });
 });

@@ -35,7 +35,10 @@ import {
 } from '../test-support/workspace-membership-location.js';
 import { getWorkspaceInvitation, getWorkspaceMember } from '../workspace-sharing.js';
 import { FileStorageAdmission } from './artifacts/file-admission.js';
-import { shutdownControlStoreWorkerClient } from './control-store-worker-client.js';
+import {
+  getControlStoreWorkerClient,
+  shutdownControlStoreWorkerClient,
+} from './control-store-worker-client.js';
 import { inventoryRegularFiles, writeHotDataRootBackup } from './data-root-backup.js';
 import { type CoreDb, openCoreDb } from './db.js';
 import { coreDbPath, readDataRootLayoutMarker, workspaceDbPath } from './fs-layout.js';
@@ -325,15 +328,44 @@ async function refuses(f: Awaited<ReturnType<typeof fixture>>, code: string, arg
   expect(String(error)).not.toContain(f.root);
 }
 
-/** A real SQLite trigger makes member registration fail inside the actual Core transaction. */
-function refuseMemberCommit(dataRoot: string) {
-  const db = new Database(coreDbPath(dataRoot), { fileMustExist: true });
-  try {
-    db.exec(`CREATE TRIGGER d0_refuse_members BEFORE INSERT ON workspace_members
-    WHEN NEW.workspace_id='${workspaceId}' BEGIN SELECT RAISE(ABORT,'D0_MEMBER_COMMIT_FAULT'); END`);
-  } finally {
-    db.close();
-  }
+/**
+ * P04: MOVE seeds target members in the candidate generation through the Storage Worker
+ * (`workspace-restore.ts` -> `seedMovedWorkspaceMembershipInDb`). A real SQLite trigger in that
+ * candidate makes the seed fail inside the actual Worker transaction.
+ */
+function refuseCandidateMemberSeed() {
+  const client = getControlStoreWorkerClient();
+  const post = client.coreSharing.bind(client);
+  const candidates = new Set<string>();
+  const spy = vi.spyOn(client, 'coreSharing').mockImplementation(async (database, input) => {
+    const command = input as { command: string; candidateDbPath?: string };
+    if (command.command === 'workspace.membership.seed-move' && command.candidateDbPath) {
+      candidates.add(command.candidateDbPath);
+      const db = new Database(command.candidateDbPath, { fileMustExist: true });
+      try {
+        db.exec(`CREATE TRIGGER IF NOT EXISTS d0_refuse_members BEFORE INSERT ON workspace_members
+        WHEN NEW.workspace_id='${workspaceId}' BEGIN SELECT RAISE(ABORT,'D0_MEMBER_SEED_FAULT'); END`);
+      } finally {
+        db.close();
+      }
+    }
+    return post(database, input);
+  });
+  return {
+    seeds: () => [...candidates],
+    release() {
+      spy.mockRestore();
+      for (const path of candidates) {
+        if (!existsSync(path)) continue;
+        const db = new Database(path, { fileMustExist: true });
+        try {
+          db.exec('DROP TRIGGER IF EXISTS d0_refuse_members');
+        } finally {
+          db.close();
+        }
+      }
+    },
+  };
 }
 
 describe('D0-2 identity-preserving MOVE target admission', () => {
@@ -656,17 +688,31 @@ describe('D0-2 identity-preserving MOVE target admission', () => {
     expect(rows(coreDbPath(f.dataRoot), 'workspace_members')).toEqual([]);
   }, 120_000);
 
-  it('WM 438–441: deferred MOVE never reaches member registration, even on exact finish', async () => {
+  /** Frozen W3: a failed import into an absent target commits terminal Deleted under the original key. */
+  function expectMoveW3(f: Awaited<ReturnType<typeof fixture>>, seeds: readonly string[]) {
+    expect(
+      rows(coreDbPath(f.dataRoot), 'workspace_registry').map((row) => {
+        const r = row as Record<string, unknown>;
+        return [r.workspace_id, r.lifecycle_state, r.active_db_generation];
+      })
+    ).toEqual([[workspaceId, 'deleted', null]]);
+    expect(
+      rows(coreDbPath(f.dataRoot), 'idempotency_requests')
+        .map((row) => row as Record<string, unknown>)
+        .filter((row) => row.command_name === 'workspace.backup-restore')
+        .map((row) => [row.request_id, JSON.parse(String(row.response_json))])
+    ).toEqual([[f.requestId, { refusal: 'recovery-required' }]]);
+    expect(existsSync(join(f.dataRoot, 'workspaces', workspaceId))).toBe(false);
+    expect(seeds.length).toBe(1);
+    expect(seeds.filter((path) => existsSync(path))).toEqual([]);
+  }
+
+  it('WM 438–441: a failed candidate member seed refuses publication and replays on the original key', async () => {
     const f = await fixture();
-    refuseMemberCommit(f.dataRoot);
-    await expect(runCli(f.argv, () => {}, f)).rejects.toMatchObject({
-      code: 'recovery-required',
-      message: expect.stringContaining('openkit-restore workspace abandon'),
-    });
-    const registry = () => rows(coreDbPath(f.dataRoot), 'workspace_registry');
-    const members = () => rows(coreDbPath(f.dataRoot), 'workspace_members');
-    expect(registry()).toEqual([]);
-    expect(members()).toEqual([]);
+    const fault = refuseCandidateMemberSeed();
+    await refuses(f, 'recovery-required');
+    fault.release();
+    expectMoveW3(f, fault.seeds());
     const select = [
       '--data-root',
       f.dataRoot,
@@ -675,32 +721,17 @@ describe('D0-2 identity-preserving MOVE target admission', () => {
       '--request-id',
       f.requestId,
     ];
-    await expect(runCli(['inspect', ...select], () => {}, f)).resolves.toMatchObject({
-      command: 'inspect',
-      disposition: 'quarantined',
-      workspaceId,
-      selection: { kind: 'admission', requestId: f.requestId },
-      nextAction: 'abandon',
-    });
-    const core = new Database(coreDbPath(f.dataRoot), { fileMustExist: true });
-    try {
-      core.exec('DROP TRIGGER d0_refuse_members');
-    } finally {
-      core.close();
-    }
-    await expect(runCli(['finish', ...select], () => {}, f)).rejects.toMatchObject({
-      code: 'recovery-required',
-      message: expect.stringContaining('openkit-restore workspace abandon'),
-    });
-    expect(registry()).toEqual([]);
-    expect(members()).toEqual([]);
-    expect(existsSync(join(f.dataRoot, 'workspaces', workspaceId))).toBe(false);
+    // The exact request replays its committed refusal; finish cannot publish the reaped candidate.
+    await refuses(f, 'recovery-required');
+    await refuses(f, 'recovery-required', ['finish', ...select]);
+    expectMoveW3(f, fault.seeds());
   }, 120_000);
 
-  it('WM 441: abandon closes an owned unregistered candidate before a later finish can publish', async () => {
+  it('WM 441: after W3 neither abandon nor a later finish or fresh request can publish', async () => {
     const f = await fixture();
-    refuseMemberCommit(f.dataRoot);
+    const fault = refuseCandidateMemberSeed();
     await refuses(f, 'recovery-required');
+    fault.release();
     const select = [
       '--data-root',
       f.dataRoot,
@@ -709,19 +740,15 @@ describe('D0-2 identity-preserving MOVE target admission', () => {
       '--request-id',
       f.requestId,
     ];
-    await expect(runCli(['abandon', ...select], () => {}, f)).resolves.toMatchObject({
-      command: 'abandon',
-      disposition: 'abandoned',
-      workspaceId,
-      nextAction: 'none',
-    });
-    await refuses(f, 'request-conflict', ['finish', ...select]);
-    await expect(runCli(['inspect', ...select], () => {}, f)).resolves.toMatchObject({
-      disposition: 'abandoned',
-      selection: { kind: 'admission', requestId: f.requestId },
-    });
-    expect(existsSync(join(f.dataRoot, 'workspaces', workspaceId))).toBe(false);
-    expect(rows(coreDbPath(f.dataRoot), 'workspace_registry')).toEqual([]);
-    expect(rows(coreDbPath(f.dataRoot), 'workspace_members')).toEqual([]);
+    await refuses(f, 'recovery-required', ['abandon', ...select]);
+    await refuses(f, 'recovery-required', ['finish', ...select]);
+    await refuses(f, 'recovery-required', ['inspect', ...select]);
+    // Deleted is terminal: the identity cannot be reused by a new request.
+    await refuses(
+      f,
+      'identity-collision',
+      f.argv.map((value) => (value === f.requestId ? randomUUID() : value))
+    );
+    expectMoveW3(f, fault.seeds());
   }, 120_000);
 });
