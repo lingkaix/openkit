@@ -677,6 +677,7 @@
         "apps/nanocore/src/storage/external-trigger-admissions.ts",
         "apps/nanocore/src/storage/harness-lifecycle-codecs.ts",
         "apps/nanocore/src/storage/harness-lifecycle-native.ts",
+        "apps/nanocore/src/storage/nanohost-retirement-native.ts",
         "apps/nanocore/src/storage/nanohost-recovery-codecs.ts",
         "apps/nanocore/src/storage/nanohost-recovery-native.ts",
         "apps/nanocore/src/storage/nanohost-simulator-final.ts",

@@ -236,6 +236,12 @@ import {
   verifyNanoHostTerminalDrainAndRevocation,
 } from './nanohost-recovery-native.js';
 import {
+  idleRetirementMemberIds,
+  indexRetirementSessions,
+  matchesDetachedRetirementTargets,
+  readHeldRetirementStop,
+} from './nanohost-retirement-native.js';
+import {
   type NanoHostWorkerFinalDecision,
   nanoHostWorkerFinalDecisionFingerprint,
   readRetainedNanoHostSubmission,
@@ -7345,24 +7351,9 @@ function disposeIdleRetirementMembers(
       throw new ControlProductPreconditionError();
     if (!qualified) {
       const timestamp = new Date().toISOString();
-      transitionNanoHostParticipantClaims(
-        owner,
-        incarnationId,
-        roster.rows
-          .filter((member) => member.state === 'claimed')
-          .map((member) => member.participant_id),
-        'seal',
-        timestamp
-      );
-      transitionNanoHostParticipantClaims(
-        owner,
-        incarnationId,
-        roster.rows
-          .filter((member) => member.state !== 'disposed')
-          .map((member) => member.participant_id),
-        'dispose',
-        timestamp
-      );
+      const { claimed, retained } = idleRetirementMemberIds(roster.rows);
+      transitionNanoHostParticipantClaims(owner, incarnationId, claimed, 'seal', timestamp);
+      transitionNanoHostParticipantClaims(owner, incarnationId, retained, 'dispose', timestamp);
       return;
     }
   }
@@ -7426,31 +7417,25 @@ export function applyOriginalNanoHostRetirement(
         placement.originalEpoch !== host.originPhysicalEpoch
       )
         return false;
-      const attempts = new Map(sessions.map((item) => [item.attemptId, item]));
+      const attempts = indexRetirementSessions(sessions);
       if (!readRetirementMembers(owner, creator, attempts)) return false;
-      const covered =
-        host.proofKind === 'epoch-fenced' && proof.qualifiedFenceRef
-          ? sessions
-              .map((item) =>
-                readOriginalNanoHostRetirementProof(
-                  workspace,
-                  requireSchedulerExecutionAttempt(core, item.attemptId)
-                )
-              )
-              .find(
-                (item) =>
-                  item?.state === 'completed' &&
-                  item.proof.fenceRef === proof.qualifiedFenceRef &&
-                  item.proof.placementDigest === commandInputHash(placement)
-              )
-          : null;
-      const original =
-        host.proofKind === 'exact'
-          ? sessions.map((item) => readConsumedIdleDelete(core, item, creator)).find(Boolean)
-          : covered && {
-              result: covered.proof.stop,
-              observer: covered.proof.observer,
-            };
+      const { covered, original } = readHeldRetirementStop(
+        {
+          core,
+          workspace,
+          sessions,
+          creator,
+          placement,
+          proofKind: host.proofKind,
+          qualifiedFenceRef: proof.qualifiedFenceRef,
+        },
+        {
+          requireAttempt: requireSchedulerExecutionAttempt,
+          readRetirementProof: readOriginalNanoHostRetirementProof,
+          readConsumedDelete: readConsumedIdleDelete,
+          hashPlacement: commandInputHash,
+        }
+      );
       if (
         !original ||
         !isDeepStrictEqual(original.result, host) ||
@@ -7526,27 +7511,17 @@ export function applyOriginalNanoHostRetirement(
       if (!observed || 'failureCode' in observed) return false;
       if (observed.storageRef !== binding.storageRef || observed.attachment !== null) return false;
       if (observed.state === 'missing') return { storageOutcome: 'lost' as const };
-      const targets = binding.targets.filter(({ active }) => active);
       if (
         observed.state !== 'available' ||
         observed.scopeDigest !== binding.scopeDigest ||
         observed.layoutDigest !== binding.layoutDigest ||
-        targets.length === 0 ||
-        observed.targets.length !== targets.length ||
-        !targets.every((wanted) =>
-          observed.targets.some(
-            (item) =>
-              item.initialized &&
-              item.target === wanted.target &&
-              item.volumeRef === wanted.volumeRef
-          )
-        )
+        !matchesDetachedRetirementTargets(binding.targets, observed.targets)
       )
         return false;
       return { storageOutcome: 'available' as const };
     }
     case 'sandbox.dispose-idle-members':
-      owner.sqlite.transaction(() => disposeIdleRetirementMembers(core, owner, input))();
+      owner.sqlite.transaction(disposeIdleRetirementMembers)(core, owner, input);
       return null;
     case 'worker-retirement.cover': {
       const read = () =>
@@ -7630,7 +7605,7 @@ export function applyOriginalNanoHostRetirement(
       return null;
     }
     case 'sandbox.seal-stopped-ingress':
-      owner.sqlite.transaction(() => sealStoppedSandboxIngress(core, owner, input))();
+      owner.sqlite.transaction(sealStoppedSandboxIngress)(core, owner, input);
       return null;
   }
 }
