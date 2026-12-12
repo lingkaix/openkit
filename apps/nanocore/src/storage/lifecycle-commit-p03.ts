@@ -47,31 +47,11 @@ function digestOriginalCommit(intentJson: string, receiptDigest?: string): strin
   return `sha256:${createHash('sha256').update(intentJson).digest('hex')}`;
 }
 
-/** Ensures the single-file durable original commit table exists on any Core/Workspace/NanoHost DB. */
-function ensureOriginalCommitLedger(sqlite: Database.Database): void {
-  sqlite.exec(
-    `CREATE TABLE IF NOT EXISTS lifecycle_original_commits (
-       original_key TEXT PRIMARY KEY NOT NULL,
-       owner_module TEXT NOT NULL,
-       object_name TEXT NOT NULL,
-       edge_id TEXT,
-       request_id TEXT,
-       committed_state TEXT NOT NULL,
-       intent_json TEXT NOT NULL,
-       receipt_digest TEXT NOT NULL,
-       committed_at TEXT NOT NULL
-     );
-     CREATE INDEX IF NOT EXISTS lifecycle_original_commits_request_idx
-       ON lifecycle_original_commits (request_id);`
-  );
-}
-
 /** Persists the durable original intent + receipt digest inside the active single-file transaction (S-1). */
 export function recordDurableOriginalCommitInTransaction(
   sqlite: Database.Database,
   input: DurableOriginalCommitInput
 ): void {
-  ensureOriginalCommitLedger(sqlite);
   const intentJson = JSON.stringify(input.intent);
   const digest = digestOriginalCommit(intentJson, input.receiptDigest);
   const existing = sqlite
@@ -122,26 +102,16 @@ export function readDurableOriginalCommitByKey(
   originalKey: string,
   throughKey = originalKey
 ): DurableOriginalCommitRecord | null {
-  try {
-    const row = sqlite
-      .prepare(
-        `SELECT original_key AS originalKey, owner_module AS ownerModule, object_name AS objectName,
+  const row = sqlite
+    .prepare(
+      `SELECT original_key AS originalKey, owner_module AS ownerModule, object_name AS objectName,
                 edge_id AS edgeId, request_id AS requestId, committed_state AS committedState,
                 intent_json AS intentJson, receipt_digest AS receiptDigest, committed_at AS committedAt
          FROM lifecycle_original_commits WHERE original_key BETWEEN ? AND ?
          ORDER BY length(original_key) DESC, original_key DESC LIMIT 1`
-      )
-      .get(originalKey, throughKey) as DurableOriginalCommitRecord | undefined;
-    return row ?? null;
-  } catch (error) {
-    if (
-      error instanceof Error &&
-      /no such table: lifecycle_original_commits/i.test(error.message)
-    ) {
-      return null;
-    }
-    throw error;
-  }
+    )
+    .get(originalKey, throughKey) as DurableOriginalCommitRecord | undefined;
+  return row ?? null;
 }
 
 /** Looks up the durable original commit record by request_id (replaces process-local maps, S-1). */
@@ -149,10 +119,9 @@ export function readDurableOriginalCommitByRequestId(
   sqlite: Database.Database,
   requestId: string
 ): DurableOriginalCommitRecord | null {
-  try {
-    const row = sqlite
-      .prepare(
-        `SELECT original_key AS originalKey, owner_module AS ownerModule, object_name AS objectName,
+  const row = sqlite
+    .prepare(
+      `SELECT original_key AS originalKey, owner_module AS ownerModule, object_name AS objectName,
                 edge_id AS edgeId, request_id AS requestId, committed_state AS committedState,
                 intent_json AS intentJson, receipt_digest AS receiptDigest, committed_at AS committedAt
          FROM lifecycle_original_commits
@@ -163,18 +132,9 @@ export function readDurableOriginalCommitByRequestId(
            ELSE 2
          END ASC, committed_at DESC
          LIMIT 1`
-      )
-      .get(requestId) as DurableOriginalCommitRecord | undefined;
-    return row ?? null;
-  } catch (error) {
-    if (
-      error instanceof Error &&
-      /no such table: lifecycle_original_commits/i.test(error.message)
-    ) {
-      return null;
-    }
-    throw error;
-  }
+    )
+    .get(requestId) as DurableOriginalCommitRecord | undefined;
+  return row ?? null;
 }
 
 /** Error raised when a P03 registered mutation reply was lost and original-key readback could not verify absence. */

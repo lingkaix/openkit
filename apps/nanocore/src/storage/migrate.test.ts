@@ -88,6 +88,7 @@ const WORKSPACE_TABLES = [
   'idempotency_requests',
   'knowledge_notebook_heads',
   'knowledge_notebook_proposals',
+  'lifecycle_original_commits',
   'mcp_tool_schema_snapshots',
   'pending_requests',
   'permission_decisions',

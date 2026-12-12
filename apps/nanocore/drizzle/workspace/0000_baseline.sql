@@ -298,6 +298,20 @@ CREATE TABLE `knowledge_notebook_proposals` (
   CONSTRAINT `knowledge_notebook_proposals_reviews_check` CHECK (json_valid(`reviews_json`) AND json_type(`reviews_json`) = 'array')
 );
 --> statement-breakpoint
+CREATE TABLE `lifecycle_original_commits` (
+  `original_key` text PRIMARY KEY NOT NULL,
+  `owner_module` text NOT NULL,
+  `object_name` text NOT NULL,
+  `edge_id` text,
+  `request_id` text,
+  `committed_state` text NOT NULL,
+  `intent_json` text NOT NULL,
+  `receipt_digest` text NOT NULL,
+  `committed_at` text NOT NULL
+);
+--> statement-breakpoint
+CREATE INDEX `lifecycle_original_commits_request_idx` ON `lifecycle_original_commits` (`request_id`);
+--> statement-breakpoint
 CREATE TABLE `mcp_tool_schema_snapshots` (
 	`snapshot_id` text PRIMARY KEY NOT NULL,
 	`workspace_id` text NOT NULL,
