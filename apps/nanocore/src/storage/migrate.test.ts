@@ -449,8 +449,6 @@ describe('database setup', () => {
         'revision',
         'attachment_generation',
         'state',
-        'current_agent_session_id',
-        'current_thread_id',
         'current_work_slot_ref',
         'current_sandbox_binding_ref',
         'created_at',
