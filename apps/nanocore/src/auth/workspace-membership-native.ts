@@ -174,14 +174,24 @@ export function readWorkspaceMembershipSnapshotInWorker(
   try {
     const sqlite = getOrOpenWorkerReadHandle(dataRoot, workspaceId, generation);
     if (!sqlite) return null;
-    const members =
-      selection === undefined
-        ? readWorkspaceMembershipRowsFromSqlite(sqlite, workspaceId)
-        : readSelectedMemberRows(sqlite, workspaceId, selection);
     const invitations =
       selection === undefined
         ? readWorkspaceInvitationRowsFromSqlite(sqlite, workspaceId)
         : readSelectedInvitationRows(sqlite, workspaceId, selection);
+    // Accept rechecks the selected invitation's current inviter authority.
+    const inviterUserId = selection?.invitationId
+      ? invitations.find((row) => row.invitation_id === selection.invitationId)?.inviter_user_id
+      : undefined;
+    const members =
+      selection === undefined
+        ? readWorkspaceMembershipRowsFromSqlite(sqlite, workspaceId)
+        : readSelectedMemberRows(
+            sqlite,
+            workspaceId,
+            inviterUserId
+              ? { ...selection, memberUserIds: [...(selection.memberUserIds ?? []), inviterUserId] }
+              : selection
+          );
     const snapshot: WorkspaceMembershipSnapshot = {
       dataRoot,
       workspaceId,

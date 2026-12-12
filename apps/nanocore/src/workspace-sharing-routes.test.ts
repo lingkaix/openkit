@@ -1,8 +1,15 @@
+import { fork } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
+import { once } from 'node:events';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { OPERATION_DEFINITIONS, WorkspaceSharingErrorSchema } from '@openkit/app-api-schemas';
+import { fileURLToPath } from 'node:url';
+import {
+  OPERATION_DEFINITIONS,
+  WorkspaceInvitationMutationResponseSchema,
+  WorkspaceSharingErrorSchema,
+} from '@openkit/app-api-schemas';
 import { createCoreClient } from '@openkit/core-client';
 import * as policyKernel from '@openkit/policy-kernel';
 import { PROTOCOL_VERSION } from '@openkit/protocol';
@@ -29,6 +36,7 @@ import type { CoreDb } from './storage/db.js';
 import { openCoreDb, workspaceDbPath } from './storage/db.js';
 import { applyMigrations } from './storage/migrate.js';
 import { testEntityId } from './test-support/entity-ids.js';
+import type { MembershipMainRequest } from './test-support/membership-main-peer.js';
 import { operationRequest } from './test-support/operation-request.js';
 import { workspaceMembershipDecisionFixture } from './test-support/resource-policy.js';
 import {
@@ -251,6 +259,66 @@ async function acceptPlacementFixtureInvite(fixture: RouteFixture) {
 }
 
 describe('Membership placement (P04)', () => {
+  it('accepts an ordinary member’s invitation through a separate Main and the real Worker', async () => {
+    const fixture = await createFixture(false);
+    await shutdownControlStoreWorkerClient();
+    const peer = fork(
+      fileURLToPath(new URL('./test-support/membership-main-peer.ts', import.meta.url)),
+      [fixture.coreDb.dataRoot],
+      { execArgv: ['--import', 'tsx'], stdio: ['ignore', 'inherit', 'inherit', 'ipc'] }
+    );
+    const exited = once(peer, 'exit');
+    async function request(command: MembershipMainRequest) {
+      const pending = once(peer, 'message', { signal: AbortSignal.timeout(30_000) });
+      peer.send(command);
+      const [reply] = await Promise.race([
+        pending,
+        exited.then((exit) => {
+          throw new Error(`Membership Main exited: ${JSON.stringify(exit)}`);
+        }),
+      ]);
+      if (reply.error) throw new Error(reply.error);
+      return reply.result;
+    }
+
+    const ownerId = fixture.actorState.current.userId;
+    const memberId = 'usr_00000000-0000-7a9e-8345-2bce44a3dce0';
+    const inviteeId = 'usr_00000000-0000-7609-aed5-db4b5c95e76c';
+    const controlId = 'usr_00000000-0000-7b43-8df8-fd24a5ccdbe8';
+    async function inviteAndAccept(inviterId: string, inviteeUserId: string, inviteeEmail: string) {
+      const created = await request({
+        kind: 'invitation',
+        userId: inviterId,
+        operation: 'workspace.invitation-create',
+        selectors: { workspaceId: fixture.workspaceId },
+        body: { inviteeEmail, requestId: randomUUID() },
+      });
+      expect(created.status, JSON.stringify(created.body)).toBe(201);
+      const { invitation } = WorkspaceInvitationMutationResponseSchema.parse(created.body);
+      const accepted = await request({
+        kind: 'invitation',
+        userId: inviteeUserId,
+        operation: 'workspace.my-invitation-accept',
+        selectors: { invitationId: invitation.invitationId },
+        body: { expectedRevision: invitation.revision, requestId: randomUUID() },
+      });
+      expect.soft(accepted.status, JSON.stringify(accepted.body)).toBe(200);
+      expect.soft(accepted.body).toMatchObject({
+        invitation: { effectiveStatus: 'accepted', inviterUserId: inviterId, inviteeUserId },
+      });
+    }
+
+    try {
+      await inviteAndAccept(ownerId, memberId, 'invitee@example.com');
+      await inviteAndAccept(memberId, inviteeId, 'editor@example.com');
+      await inviteAndAccept(ownerId, controlId, 'viewer@example.com');
+      await request({ kind: 'stop-worker' });
+    } finally {
+      if (peer.exitCode === null && peer.signalCode === null) peer.kill('SIGKILL');
+      await exited;
+    }
+  }, 120_000);
+
   it('replays original invite acceptance from the same Workspace transaction as membership', async () => {
     const f = await createFixture(false);
     const { accept, invitation, input, inviteeId, result } = await acceptPlacementFixtureInvite(f);
