@@ -879,7 +879,7 @@ describe('remote MCP App endpoint', () => {
         const mcp = await f.call('openkit_call', { operation, input }, token.secret);
         expect(mcp.isError).toBe(true);
         expect(JSON.parse(mcp.content[0].text)).toMatchObject({ code: 'product_work_unavailable' });
-        expect(f.automationStore.listAuthorizedAutomations([DEMO_WORKSPACE_ID])).toEqual([
+        expect(await f.automationStore.listAuthorizedAutomations([DEMO_WORKSPACE_ID])).toEqual([
           automation,
         ]);
         expect(requireSchedulerAdmissionEntry(f.coreDb, 'queue_b9_retry')).toEqual(beforeRetry);
@@ -924,7 +924,7 @@ describe('remote MCP App endpoint', () => {
       ] as const) {
         const denied = await f.call('openkit_call', { operation, input }, readonly.secret);
         expect(denied.isError).toBe(true);
-        expect(f.automationStore.getAutomation(automation.id)).toEqual(automation);
+        expect(await f.automationStore.getAutomation(automation.id)).toEqual(automation);
       }
       const deleted = await f.call(
         'openkit_call',
@@ -933,10 +933,10 @@ describe('remote MCP App endpoint', () => {
       );
       expect(deleted.isError).not.toBe(true);
       expect(JSON.parse(deleted.content[0].text)).toBeNull();
-      expect(f.automationStore.listAuthorizedAutomations([DEMO_WORKSPACE_ID])).toEqual([
-        f.automationStore.getAutomation(automation.id),
+      expect(await f.automationStore.listAuthorizedAutomations([DEMO_WORKSPACE_ID])).toEqual([
+        await f.automationStore.getAutomation(automation.id),
       ]);
-      expect(f.automationStore.getAutomation(automation.id)).toMatchObject({
+      expect(await f.automationStore.getAutomation(automation.id)).toMatchObject({
         status: 'deleted',
         actor: automation.actor,
         revision: 2,
@@ -961,7 +961,7 @@ describe('remote MCP App endpoint', () => {
         token.secret
       );
       expect(revoked.status).toBe(401);
-      expect(f.automationStore.getAutomation(retained.id)).toEqual(retained);
+      expect(await f.automationStore.getAutomation(retained.id)).toEqual(retained);
     } finally {
       f.coreDb.sqlite.close();
     }

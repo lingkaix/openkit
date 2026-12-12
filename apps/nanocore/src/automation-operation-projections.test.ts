@@ -40,7 +40,10 @@ it('projects the same durable lifecycle through HTTP and the derived Core Client
       prompt: 'Summarize work',
     });
     expect(responses[0]!.status).toBe(201);
-    expect(automationStore.getAutomation(record.id)).toEqual(record);
+    expect(await automationStore.getAutomation(record.id)).toEqual({
+      ...record,
+      authorization: null,
+    });
     expect(
       await client.operations['automation.update']({
         automationId: record.id,
@@ -55,7 +58,7 @@ it('projects the same durable lifecycle through HTTP and the derived Core Client
     expect(deleted.headers.get('content-type')).toBeNull();
     expect(await deleted.text()).toBe('');
     expect(deleted.headers.get('cache-control')).toBe('no-store');
-    expect(automationStore.getAutomation(record.id).status).toBe('deleted');
+    expect((await automationStore.getAutomation(record.id)).status).toBe('deleted');
   } finally {
     coreDb.sqlite.close();
     await disposeTestStore(root);

@@ -2,14 +2,15 @@ import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
-import { listServerAuditEvents } from './audit-events.js';
+import { listWorkspaceAuditEvents } from './audit-events.js';
 import { createAutomationOperationImplementations } from './automation-operations.js';
 import { AutomationStore } from './lib/automation-store.js';
-import { type CoreDb, openCoreDb } from './storage/db.js';
+import { type CoreDb, openCoreDb, openWorkspaceDb } from './storage/db.js';
 import { applyMigrations } from './storage/migrate.js';
 import { createApp } from './test-support/app.js';
 import { testEntityId } from './test-support/entity-ids.js';
 import { ensureLocalUser } from './test-support/local-user.js';
+import { queueTestOccurrence } from './test-support/scheduling.js';
 import { createTestStore, disposeTestStore } from './test-support/store.js';
 import { recordWorkspaceOwnerMembership } from './test-support/workspace-membership.js';
 
@@ -95,10 +96,10 @@ describe('fixed-interval automation operations', () => {
     expect(edited.status).toBe(200);
     expect(await edited.json()).toMatchObject({ revision: 4, prompt: 'Updated input' });
     expect((await request('delete', { automationId: schedule.id })).status).toBe(204);
-    expect(await (await request('list', {})).json()).toEqual({
-      items: [automationStore.getAutomation(schedule.id)],
-    });
-    expect(automationStore.getAutomation(schedule.id).status).toBe('deleted');
+    const { authorization, ...deleted } = await automationStore.getAutomation(schedule.id);
+    expect(authorization).toBeNull();
+    expect(await (await request('list', {})).json()).toEqual({ items: [deleted] });
+    expect(deleted.status).toBe('deleted');
   });
 
   it('rejects cron, short cadence, actor substitution, missing target, stale revision and invalid resume', async () => {
@@ -166,8 +167,16 @@ describe('fixed-interval automation operations', () => {
 });
 
 it('paginates lossless ranges directly and joins accepted-but-queued truth without exposing host roots', async () => {
-  const { request, input, automationStore, setTime } = await fixture();
-  const schedule = await (await request('create', { ...input, intervalSeconds: 3600 })).json();
+  const { request, input, automationStore, store, db, setTime } = await fixture();
+  const schedule = await (
+    await request('create', {
+      ...input,
+      agentId: 'worker',
+      profileId: 'default',
+      modelId: 'openai/gpt-5.2',
+      intervalSeconds: 3600,
+    })
+  ).json();
   expect(
     (
       await request('update', {
@@ -180,17 +189,7 @@ it('paginates lossless ranges directly and joins accepted-but-queued truth witho
   ).toBe(200);
   setTime('2026-10-16T01:00:00.000Z');
   const [occurrence] = await automationStore.collectScanCandidates('2026-10-16T01:00:00.000Z');
-  await automationStore.commitAttempt(occurrence!.id, 2, {
-    kind: 'ready',
-    payload: {
-      backendId: 'private-backend',
-      requestedAgentId: 'worker',
-      profileRef: 'provider/main',
-      modelId: 'model',
-      workspaceCwd: '/private/core/working',
-      workspaceRoots: [],
-    },
-  });
+  await queueTestOccurrence(automationStore, store, occurrence!);
   const first = await request('history', { automationId: schedule.id, limit: 1 });
   expect(first.status).toBe(200);
   const firstPage = await first.json();
@@ -201,13 +200,13 @@ it('paginates lossless ranges directly and joins accepted-but-queued truth witho
         record: {
           state: 'admission-accepted',
           schedulerStatus: 'queued',
-          resolvedSelection: { agentId: 'worker', profileId: 'provider/main', modelId: 'model' },
+          resolvedSelection: { agentId: 'worker', profileId: 'default', modelId: 'openai/gpt-5.2' },
         },
       },
     ],
     nextBefore: '2026-10-16T01:00:00.000Z',
   });
-  expect(JSON.stringify(firstPage)).not.toContain('/private/core/working');
+  expect(JSON.stringify(firstPage)).not.toContain(db.dataRoot);
   expect(JSON.stringify(firstPage)).not.toContain('private-backend');
   const secondPage = await (
     await request('history', { automationId: schedule.id, limit: 1, before: firstPage.nextBefore })
@@ -258,9 +257,14 @@ it('attributes a member edit to the actual caller while preserving the responsib
     context
   );
   expect(edited.actor).toEqual(schedule.actor);
-  expect(
-    listServerAuditEvents(db)
-      .filter(({ action }) => action === 'recurring.schedule.edit')
-      .map(({ actor }) => actor)
-  ).toEqual([{ kind: 'user', id: localUserId }]);
+  const workspaceDb = openWorkspaceDb(db.dataRoot, input.workspaceId);
+  try {
+    expect(
+      listWorkspaceAuditEvents(workspaceDb, input.workspaceId)
+        .filter(({ action }) => action === 'recurring.schedule.edit')
+        .map(({ actor }) => actor)
+    ).toEqual([{ kind: 'user', id: localUserId }]);
+  } finally {
+    workspaceDb.sqlite.close();
+  }
 });

@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Hono } from 'hono';
 import { describe, expect, it } from 'vitest';
-import { listServerAuditEvents } from './audit-events.js';
+import { listWorkspaceAuditEvents } from './audit-events.js';
 import {
   createOpenKitAccessTokenRecord,
   revokeOpenKitAccessTokenRecord,
@@ -100,6 +100,14 @@ describe('execution operation authority', () => {
             return db;
           },
         });
+        const readAudit = () => {
+          const db = openWorkspaceDb(dataRoot, DEMO_WORKSPACE_ID);
+          try {
+            return listWorkspaceAuditEvents(db, DEMO_WORKSPACE_ID);
+          } finally {
+            db.sqlite.close();
+          }
+        };
         const memberEdit = await app.request(
           ...operationRequest('automation.update', {
             automationId: automation.id,
@@ -108,7 +116,7 @@ describe('execution operation authority', () => {
           })
         );
         expect(memberEdit.status, await memberEdit.clone().text()).toBe(200);
-        const edited = automationStore.getAutomation(automation.id);
+        const edited = await automationStore.getAutomation(automation.id);
         expect(edited).toMatchObject({
           name: 'Edited by Workspace owner',
           revision: 2,
@@ -116,8 +124,7 @@ describe('execution operation authority', () => {
           actor: automation.actor,
         });
         expect(
-          listServerAuditEvents(coreDb).find((event) => event.action === 'recurring.schedule.edit')
-            ?.actor
+          readAudit().find((event) => event.action === 'recurring.schedule.edit')?.actor
         ).toEqual({ kind: 'user', id: localUserId });
         const queueBefore = requireSchedulerAdmissionEntry(coreDb, 'queue_admin');
         const privateDenied = await app.request(
@@ -128,7 +135,7 @@ describe('execution operation authority', () => {
         );
         expect(privateDenied.status).toBe(404);
         expect(requireSchedulerAdmissionEntry(coreDb, 'queue_admin')).toEqual(queueBefore);
-        expect(automationStore.getAutomation(automation.id)).toEqual(edited);
+        expect(await automationStore.getAutomation(automation.id)).toEqual(edited);
         const token = createOpenKitAccessTokenRecord(coreDb, {
           ownerUserId: localUserId,
           scope: 'server-admin',
@@ -146,7 +153,9 @@ describe('execution operation authority', () => {
                 tokenWorkspaceIds: [],
               };
         const listed = await app.request(...operationRequest('automation.list', {}));
-        await expect(listed.json()).resolves.toEqual({ items: [edited] });
+        const { authorization, ...projection } = edited;
+        expect(authorization).toBeNull();
+        await expect(listed.json()).resolves.toEqual({ items: [projection] });
         const queueList = await app.request(
           ...operationRequest('scheduler.list', { workspaceId: DEMO_WORKSPACE_ID })
         );
@@ -169,7 +178,7 @@ describe('execution operation authority', () => {
           })
         );
         expect(retried.status).toBe(200);
-        const updated = automationStore.getAutomation(automation.id);
+        const updated = await automationStore.getAutomation(automation.id);
         const retriedRow = requireSchedulerAdmissionEntry(coreDb, 'queue_admin');
         revokeOpenKitAccessTokenRecord(coreDb, token.record.tokenId);
         const deletion = await app.request(
@@ -177,18 +186,16 @@ describe('execution operation authority', () => {
         );
         expect(deletion.status).toBe(kind === 'token' ? 403 : 204);
         if (kind === 'session') {
-          expect(automationStore.getAutomation(automation.id)).toMatchObject({
+          expect(await automationStore.getAutomation(automation.id)).toMatchObject({
             status: 'deleted',
             responsibleUserId: testEntityId('usr', 'user_other'),
             actor: automation.actor,
           });
           expect(
-            listServerAuditEvents(coreDb).find(
-              (event) => event.action === 'recurring.schedule.delete'
-            )?.actor
+            readAudit().find((event) => event.action === 'recurring.schedule.delete')?.actor
           ).toEqual({ kind: 'user', id: localUserId });
         } else {
-          expect(automationStore.getAutomation(automation.id)).toEqual(updated);
+          expect(await automationStore.getAutomation(automation.id)).toEqual(updated);
         }
         const cancelled = await app.request(
           ...operationRequest('scheduler.cancel', {
