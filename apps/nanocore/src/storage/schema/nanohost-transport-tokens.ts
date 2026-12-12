@@ -8,7 +8,7 @@ export const nanohostIntegrationIdentities = sqliteTable('nanohost_integration_i
   /** Configured integration identity id. */
   identityId: text('identity_id').primaryKey().notNull(),
   /** Deployment binding for the configured identity. */
-  deploymentId: text('deployment_id').notNull().unique(),
+  deploymentId: text('deployment_id').notNull(),
   /** Identity lifecycle status. */
   status: text('status').$type<NanoHostIntegrationIdentityStatus>().notNull(),
   /** Creation timestamp. */

@@ -1,4 +1,6 @@
 import type Database from 'better-sqlite3';
+import { sql } from 'drizzle-orm';
+import { drizzle } from 'drizzle-orm/better-sqlite3';
 import { recordServerAuditEvent } from '../audit-events.js';
 import { OperationError } from '../operation-error.js';
 import { assertControlProductWriter } from '../storage/control-store-products.js';
@@ -196,78 +198,48 @@ function enrollNanoHostTransportIdentity(
   sqlite: Database.Database,
   input: Extract<ControlNanoHostTransportInput, { kind: 'enroll' }>['record']
 ): NanoHostTransportTokenRecord {
-  return sqlite.transaction(() => {
+  // The Native writer admits this tuple only inside its transaction.
+  const db = drizzle(sqlite);
+  const { ownerNanoHostIdentityId, deploymentId } = input;
+  const exact = db.get<{ status: string }>(sql`
+    SELECT status FROM nanohost_integration_identities
+    WHERE identity_id = ${ownerNanoHostIdentityId} AND deployment_id = ${deploymentId}`);
+  if (!exact) {
+    const history = db.get(sql`
+      SELECT 1 FROM nanohost_transport_tokens
+      WHERE owner_nanohost_identity_id = ${ownerNanoHostIdentityId} AND deployment_id = ${deploymentId}
+      LIMIT 1`);
+    if (history) {
+      throw new Error(
+        'NanoHost enrollment conflicts with retained token history for this identity and deployment.'
+      );
+    }
     const now = (input.now ?? new Date()).toISOString();
-    const rows = sqlite
-      .prepare(
-        `SELECT identity_id, deployment_id, status
-         FROM nanohost_integration_identities
-         WHERE identity_id = ? OR deployment_id = ?`
-      )
-      .all(input.ownerNanoHostIdentityId, input.deploymentId) as Array<{
-      deployment_id: string;
-      identity_id: string;
-      status: string;
-    }>;
-    const retainedTokenHistory = sqlite
-      .prepare(
-        `SELECT COUNT(*) AS count
-         FROM nanohost_transport_tokens
-         WHERE owner_nanohost_identity_id = ? OR deployment_id = ?`
-      )
-      .get(input.ownerNanoHostIdentityId, input.deploymentId) as { count: number };
-    if (rows.length === 0 && Number(retainedTokenHistory.count) > 0) {
-      throw new Error(
-        'NanoHost enrollment conflicts with an existing identity or deployment binding.'
-      );
-    }
-
-    if (rows.length === 0) {
-      sqlite
-        .prepare(
-          `INSERT INTO nanohost_integration_identities (
-            identity_id, deployment_id, status, created_at
-          ) VALUES (?, ?, 'active', ?)`
-        )
-        .run(input.ownerNanoHostIdentityId, input.deploymentId, now);
-      return createNanoHostTransportTokenRecord(sqlite, input);
-    }
-
-    const exact = rows[0];
-    if (
-      rows.length !== 1 ||
-      !exact ||
-      exact.identity_id !== input.ownerNanoHostIdentityId ||
-      exact.deployment_id !== input.deploymentId
-    ) {
-      throw new Error(
-        'NanoHost enrollment conflicts with an existing identity or deployment binding.'
-      );
-    }
-    if (exact.status === 'active') {
-      throw new Error('Configured NanoHost identity is already enrolled.');
-    }
-    if (exact.status !== 'decommissioned') {
-      throw new Error(
-        'NanoHost enrollment requires the exact decommissioned identity and deployment pair.'
-      );
-    }
-
-    const reactivated = sqlite
-      .prepare(
-        `UPDATE nanohost_integration_identities
-         SET status = 'active', decommissioned_at = NULL
-         WHERE identity_id = ? AND deployment_id = ? AND status = 'decommissioned'`
-      )
-      .run(input.ownerNanoHostIdentityId, input.deploymentId);
-    if (reactivated.changes !== 1) {
-      throw new Error(
-        'NanoHost enrollment could not reactivate the exact decommissioned identity.'
-      );
-    }
-
+    db.run(sql`
+      INSERT INTO nanohost_integration_identities (identity_id, deployment_id, status, created_at)
+      VALUES (${ownerNanoHostIdentityId}, ${deploymentId}, 'active', ${now})`);
     return createNanoHostTransportTokenRecord(sqlite, input);
-  })();
+  }
+
+  if (exact.status === 'active') {
+    throw new Error('Configured NanoHost identity is already enrolled.');
+  }
+  if (exact.status !== 'decommissioned') {
+    throw new Error(
+      'NanoHost enrollment requires the exact decommissioned identity and deployment pair.'
+    );
+  }
+
+  const reactivated = db.run(sql`
+    UPDATE nanohost_integration_identities
+    SET status = 'active', decommissioned_at = NULL
+    WHERE identity_id = ${ownerNanoHostIdentityId} AND deployment_id = ${deploymentId}
+      AND status = 'decommissioned'`);
+  if (reactivated.changes !== 1) {
+    throw new Error('NanoHost enrollment could not reactivate the exact decommissioned identity.');
+  }
+
+  return createNanoHostTransportTokenRecord(sqlite, input);
 }
 
 function isNanoHostTransportIdentityActive(

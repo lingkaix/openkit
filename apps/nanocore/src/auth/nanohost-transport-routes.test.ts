@@ -358,7 +358,16 @@ describe('NanoHost enrollment uses the Data Root deployment ID', () => {
           const readiness = await postStockNanoHost(
             client,
             '/api/nanohost/transport/session/readiness',
-            { physicalEpoch, receiptStoreId: TEST_CREATE_RECEIPT_STORE_ID }
+            {
+              physicalEpoch,
+              receiptStoreId: TEST_CREATE_RECEIPT_STORE_ID,
+              freshEmpty: true,
+              predecessorFenced: true,
+              ready: true,
+              hostSequence: 1,
+              liveSandboxes: [],
+              liveMounts: [],
+            }
           );
           expect(readiness).toEqual({ status: 204, body: '' });
         });
@@ -2229,6 +2238,14 @@ describe('NanoHost transport App API safe-sink routes', () => {
           '2026-01-01T00:00:00.000Z',
           '2026-02-01T00:00:00.000Z'
         );
+      // A sibling identity can share the deployment. Fail the first Token write explicitly.
+      nativeFixtures.get(coreDb)!.sqlite.exec(
+        `CREATE TRIGGER test_fail_nanohost_enrollment
+         BEFORE INSERT ON nanohost_transport_tokens
+         BEGIN
+           SELECT RAISE(ABORT, 'forced enrollment database failure');
+         END`
+      );
       const foreignCompanion = [
         'token_id=tok_00000000-0000-7655-8cd1-7eb19d1529c7',
         'issuance_generation=1',

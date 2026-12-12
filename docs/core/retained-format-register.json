@@ -268,9 +268,9 @@
       "predecessorOwner": "NanoHost extension physical owner (C/storage/nanohost-store-descriptor.ts); NanoHost runtime integration semantic owner; I; L; legacy:docs/specs/20260802-nanohost_runtime_and_transport.md",
       "class": "canonical identity lifecycle and hash-only transport authority",
       "versionMarkerOrIdentity": "J(extensions/nanohost); scalar columns; closed nanohost-transport type/scope, no independent payload marker",
-      "readerBoundary": "C/storage/schema/nanohost-transport-tokens.ts defines identity lifecycle, hash, owner and rotation lineage; current admission stays with C/auth/nanohost-transport-token-store.ts",
-      "fixtureSources": "C/auth/nanohost-transport-token-store.test.ts",
-      "gapOrLimit": "Dedicated integration fields remain in the NanoHost extension database. No raw transport material or independent row-major selector is stored here."
+      "readerBoundary": "C/storage/schema/nanohost-transport-tokens.ts keeps identity_id as the primary key. Multiple identities may share the Data Root deployment_id. C/auth/nanohost-transport-native.ts checks the exact identity and deployment for enrollment and token history. An active pair or orphaned history for that pair blocks enrollment. Only the exact decommissioned pair can reactivate. C/auth/nanohost-transport-token-store.ts checks the active pair at admission.",
+      "fixtureSources": "C/storage/nanohost-enrollment-key.test.ts, C/auth/nanohost-transport-token-store.test.ts, C/auth/nanohost-transport-routes.test.ts",
+      "gapOrLimit": "The extension stores hash-only transport metadata. Deployment alone selects no Host. The configured default still determines the enrollment and runtime-target operations."
     },
     {
       "family": "Notification attention and delivery attempts",
