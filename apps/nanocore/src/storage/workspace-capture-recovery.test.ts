@@ -1,23 +1,15 @@
 // openkit-test-platform: posix
 import { randomUUID } from 'node:crypto';
-import {
-  chmodSync,
-  existsSync,
-  lstatSync,
-  mkdirSync,
-  mkdtempSync,
-  readFileSync,
-  rmSync,
-  writeFileSync,
-} from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { Worker } from 'node:worker_threads';
 import { allocateEntityId } from '@openkit/protocol';
+import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { isScopeAdmitted } from '../bootstrap/readiness.js';
 import { restoreWorkspaceRecoveryAdmission } from '../bootstrap/workspace-recovery.js';
 import { openAdmittedTestNanoHost } from '../test-support/admitted-nanohost.js';
+import { archiveTestWorkspaceForOfflineMove } from '../test-support/archived-workspace.js';
 import { createDemoStore, DEMO_WORKSPACE_ID } from '../test-support/demo-store.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
 import { createTestCoreDb } from '../test-support/store.js';
@@ -27,16 +19,12 @@ import {
   getControlStoreWorkerClient,
   shutdownControlStoreWorkerClient,
 } from './control-store-worker-client.js';
-import { type CoreDb, openWorkspaceDb, type WorkspaceDb } from './db.js';
+import { type CoreDb, openWorkspaceDb, type WorkspaceDb, workspaceDbPath } from './db.js';
 import { readDataRootLayoutMarker } from './fs-layout.js';
 import { applyScopedMigrations } from './migrate.js';
-import {
-  createWorkspaceBackup,
-  inspectWorkspaceSnapshot,
-  readWorkspaceRecoveryBlockers,
-  WORKSPACE_BACKUP_POLICY,
-} from './workspace-backup.js';
+import { createWorkspaceBackup, WORKSPACE_BACKUP_POLICY } from './workspace-backup.js';
 import { inspectCapture, protectCapture } from './workspace-capture-protection.js';
+import { inspectWorkspaceRecoveryAtCore } from './workspace-move.js';
 import * as recovery from './workspace-recovery-journal.js';
 
 const roots: string[] = [];
@@ -85,8 +73,8 @@ function fixture(competing = false) {
 
 /** Local Hot Capture and Source Seal retain exclusion across explicit recovery and native publication. */
 describe('retained capture exclusion rejoin', () => {
-  it('hands the original live MOVE fence to exact recovery only after capture Worker exit', async () => {
-    const root = mkdtempSync(join(tmpdir(), 'live-source-capture-rejoin-'));
+  it('W4–W5: hands stopped-root MOVE preparation to exact recovery only after the Root lock is released', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'stopped-source-capture-rejoin-'));
     roots.push(root);
     const dataRoot = join(root, 'source');
     const store = await createDemoStore({ dataRoot });
@@ -94,173 +82,92 @@ describe('retained capture exclusion rejoin', () => {
     handles.push(coreDb);
     await openAdmittedTestNanoHost(coreDb);
     const workspaceId = DEMO_WORKSPACE_ID;
-    const userId = ensureLocalUser(coreDb);
-    recordWorkspaceOwnerMembership({ coreDb, workspaceId, ownerUserId: userId });
-    const db = openWorkspaceDb(dataRoot, workspaceId);
-    handles.push(db);
-    const source = {
-      kind: 'live-workspace' as const,
-      dataRoot,
-      coreDb,
-      store,
-      actor: { kind: 'local' as const, userId },
-    };
+    const ownerId = ensureLocalUser(coreDb);
+    recordWorkspaceOwnerMembership({ coreDb, workspaceId, ownerUserId: ownerId });
+    await archiveTestWorkspaceForOfflineMove({ coreDb, store, workspaceId, ownerId });
     const stagingParent = join(root, 'staging');
     mkdirSync(stagingParent);
-    const verification = {
+    const backupId = allocateEntityId('wsbak');
+    const bundleRoot = join(root, 'move');
+    const selection = { kind: 'capture' as const, backupId };
+    const inspect = (selected = selection) =>
+      recovery.withRecoveryRoot(dataRoot, async (core) =>
+        inspectWorkspaceRecoveryAtCore(core, { dataRoot, workspaceId, selection: selected })
+      );
+    const sourceDb = workspaceDbPath(dataRoot, workspaceId);
+    const bytes = readFileSync(sourceDb);
+
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    let signal!: () => void;
+    const entered = new Promise<void>((resolve) => {
+      signal = resolve;
+    });
+    const admission = new FileStorageAdmission(root, () => 0n);
+    // Pause an actual source copy while preparation owns the Root lock, before W5.
+    const backup = Database.prototype.backup;
+    const copy = vi.spyOn(Database.prototype, 'backup').mockImplementation(async function (
+      this: Database.Database,
+      ...args: Parameters<typeof backup>
+    ) {
+      if (this.name === coreDb.sqlite.name) {
+        signal();
+        await held;
+      }
+      return backup.apply(this, args);
+    });
+    const pending = createWorkspaceBackup({
       ...WORKSPACE_BACKUP_POLICY,
       stagingParent,
-      admission: new FileStorageAdmission(root, () => 0n),
-      expectedRelease: {
-        version: '0.1.0-live-source-rejoin',
-        buildId: 'live-source-rejoin-oracle',
-      },
-    };
-    const captureId = allocateEntityId('wsbak');
-    const bundleRoot = join(dataRoot, 'server/backups/workspaces', workspaceId, captureId);
-    const selected = { captureId };
-    const census = () =>
-      readWorkspaceRecoveryBlockers({ ...source, workspaceId, operation: 'move-out' }, selected);
-    const resume = () =>
-      recovery.resumeWorkspaceCaptureOwner(coreDb, workspaceId, captureId, census);
-    const owned = { ...source, currentAuthority: () => {}, verification };
-    const input = { workspaceId, backupId: captureId };
-    let worker: Worker | undefined;
-    let allowExit!: () => void;
-    const exitAllowed = new Promise<void>((resolve) => {
-      allowExit = resolve;
-    });
-    let signalExit!: () => void;
-    const exitRequested = new Promise<void>((resolve) => {
-      signalExit = resolve;
-    });
-    const terminate = Worker.prototype.terminate;
-    const holdExit = vi.spyOn(Worker.prototype, 'terminate').mockImplementation(async function (
-      this: Worker
-    ) {
-      worker = this;
-      signalExit();
-      await exitAllowed;
-      return terminate.call(this);
-    });
-    const capturing = createWorkspaceBackup({
-      ...verification,
-      source,
+      admission,
+      source: { kind: 'stopped-data-root', dataRoot },
       workspaceId,
-      backupId: captureId,
+      backupId,
       purpose: 'move',
       expectedSourceDeploymentId: readDataRootLayoutMarker(dataRoot).deploymentId,
+      expectedRelease: { version: '0.1.0-stopped-source-rejoin', buildId: 'stopped-source-rejoin' },
       bundleRoot,
     });
+    // Observe an early rejection instead of waiting forever for a cut it cannot reach.
     try {
-      await exitRequested;
-      expect(worker!.threadId).not.toBe(-1);
-      expect(
-        getControlStoreWorkerClient().enterWorkspaceMutation(dataRoot, workspaceId)
-      ).toBeNull();
-      let beforeExit: string;
-      try {
-        beforeExit = resume().status;
-      } catch {
-        beforeExit = 'refused';
-      }
-      expect(beforeExit).not.toBe('frozen');
+      await Promise.race([
+        entered,
+        pending.then(() => {
+          throw new Error('MOVE completed before the held copy.');
+        }),
+      ]);
+      await expect(inspect()).rejects.toMatchObject({ code: 'root-locked' });
+      expect(recovery.readRecoveryExecution(coreDb, backupId)).toBeUndefined();
+      expect(existsSync(join(bundleRoot, 'seal.json'))).toBe(false);
     } finally {
-      allowExit();
-      holdExit.mockRestore();
-      await capturing;
+      release();
+      copy.mockRestore();
+      await pending;
     }
-    const captured = await capturing;
-    expect(worker!.threadId).toBe(-1);
+    const captured = await pending;
     expect(captured.disposition).toBe('prepared');
-    expect(existsSync(join(bundleRoot, 'seal.json'))).toBe(false);
-    expect(getControlStoreWorkerClient().enterWorkspaceMutation(dataRoot, workspaceId)).toBeNull();
-    expect(
-      getControlStoreWorkerClient().enterWorkspaceLatePublisher(
-        dataRoot,
-        workspaceId,
-        'worker-turn-closeout'
-      )
-    ).toBeNull();
-    expect(isScopeAdmitted(dataRoot, 'workspace', workspaceId)).toBe(false);
-    expect(
-      readWorkspaceRecoveryBlockers({ ...source, workspaceId }, { captureId: randomUUID() })
-    ).toEqual([{ kind: 'unavailable', reason: 'unavailable', actions: [] }]);
-    expect(census()).toEqual([]);
-    const freeze = resume();
-    expect(freeze.status).toBe('frozen');
-    if (freeze.status !== 'frozen')
-      throw new Error('Expected the original live capture exclusion.');
-    const foreign = getControlStoreWorkerClient().tryFreezeWorkspace(
-      join(dataRoot, 'foreign-native-scope'),
+    const retained = recovery.readRecoveryExecution(coreDb, backupId);
+    expect(retained?.proof.manifest).toEqual(captured.manifest);
+    await expect(
+      inspect({ kind: 'capture', backupId: allocateEntityId('wsbak') })
+    ).rejects.toThrow();
+    const first = await inspect();
+    expect(first).toMatchObject({
+      disposition: 'prepared',
       workspaceId,
-      () => []
-    );
-    if (foreign.status !== 'frozen') throw new Error('Expected an unrelated freeze.');
-    try {
-      await expect(inspectWorkspaceSnapshot(input, owned)).rejects.toThrow();
-      await expect(inspectWorkspaceSnapshot(input, owned, foreign)).rejects.toThrow();
-      await expect(
-        inspectWorkspaceSnapshot({ ...input, backupId: allocateEntityId('wsbak') }, owned, freeze)
-      ).rejects.toThrow();
-      const inspected = await inspectWorkspaceSnapshot(input, owned, freeze);
-      expect(inspected.disposition).toBe('staged');
-      expect(inspected.manifest.purpose).toBe('move');
-      expect(inspected.report.manifestDigest).toBe(captured.report.manifestDigest);
-      // Local Hot Capture step 4 requires exact pooled bytes, not a manifest-only inspection.
-      const entry = captured.manifest.inventory[0]!;
-      const object = join(
-        dataRoot,
-        'server/backups/workspaces',
-        workspaceId,
-        'objects',
-        entry.sha256.slice(7)
-      );
-      const original = readFileSync(object);
-      const originalMode = lstatSync(object).mode & 0o777;
-      chmodSync(object, originalMode | 0o200);
-      try {
-        writeFileSync(object, Buffer.from('damaged retained object'));
-        await expect(inspectWorkspaceSnapshot(input, owned, freeze)).rejects.toThrow();
-      } finally {
-        try {
-          writeFileSync(object, original);
-        } finally {
-          chmodSync(object, originalMode);
-        }
-      }
-    } finally {
-      foreign.release();
-      freeze.release();
-    }
-    await expect(inspectWorkspaceSnapshot(input, owned, freeze)).rejects.toThrow();
-    const retry = resume();
-    if (retry.status !== 'frozen') throw new Error('Expected an explicit selected-capture retry.');
-    freeze.release();
-    expect(getControlStoreWorkerClient().ownsWorkspaceFreeze(dataRoot, workspaceId, retry)).toBe(
-      true
-    );
-    retry.release();
-    // An unrelated retained publication is still a blocker for the selected capture.
-    protectCapture(db, workspaceId, randomUUID());
-    expect(census()).not.toEqual([]);
-    let competing: string;
-    try {
-      competing = resume().status;
-    } catch {
-      competing = 'refused';
-    }
-    expect(competing).not.toBe('frozen');
-    expect(getControlStoreWorkerClient().enterWorkspaceMutation(dataRoot, workspaceId)).toBeNull();
-    expect(
-      getControlStoreWorkerClient().enterWorkspaceLatePublisher(
-        dataRoot,
-        workspaceId,
-        'worker-turn-closeout'
-      )
-    ).toBeNull();
+      selection,
+      capture: { manifestDigest: captured.report.manifestDigest },
+    });
+    expect(await inspect()).toEqual(first);
+    expect(recovery.readRecoveryExecution(coreDb, backupId)).toEqual(retained);
+    expect(readFileSync(sourceDb)).toEqual(bytes);
+    expect(existsSync(join(bundleRoot, 'seal.json'))).toBe(false);
+    restoreWorkspaceRecoveryAdmission(coreDb);
     expect(isScopeAdmitted(dataRoot, 'workspace', workspaceId)).toBe(false);
-  }, 30_000);
+    expect(getControlStoreWorkerClient().enterWorkspaceMutation(dataRoot, workspaceId)).toBeNull();
+  }, 120_000);
 
   it('refuses ambiguous active captures without inspecting blockers or weakening protection', () => {
     const f = fixture(true);

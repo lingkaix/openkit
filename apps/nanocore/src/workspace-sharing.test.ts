@@ -131,6 +131,10 @@ describe('Workspace sharing lifecycle', () => {
       'removed'
     );
 
+    const revision = readPublishedWorkspaceRevision(
+      coreDb,
+      'ws_00000000-0000-7978-8378-5b5c5e93f76d'
+    );
     expect(
       listAuthorizedWorkspaceRegistryFacts(coreDb, 'usr_00000000-0000-7609-aed5-db4b5c95e76c')
     ).toEqual([
@@ -138,7 +142,7 @@ describe('Workspace sharing lifecycle', () => {
         isOwner: false,
         membershipRevision: 1,
         ownerUserId: 'usr_00000000-0000-7011-88df-c2b1e8466b6f',
-        registryRevision: 1,
+        registryRevision: revision,
         workspaceId: 'ws_00000000-0000-7978-8378-5b5c5e93f76d',
       },
     ]);
@@ -173,7 +177,7 @@ describe('Workspace sharing lifecycle', () => {
     ).toEqual({
       administratorMembershipStatus: 'active',
       ownerUserId: 'usr_00000000-0000-7011-88df-c2b1e8466b6f',
-      registryRevision: 1,
+      registryRevision: revision,
       workspaceId: 'ws_00000000-0000-7978-8378-5b5c5e93f76d',
     });
 
@@ -736,13 +740,23 @@ describe('Workspace sharing lifecycle', () => {
       kind: 'transferred',
       registry: {
         ownerUserId: 'usr_00000000-0000-7b43-8df8-fd24a5ccdbe8',
-        registryRevision: 2,
+        registryRevision: registryRevision + 1,
         workspaceId: 'ws_00000000-0000-7978-8378-5b5c5e93f76d',
       },
     });
     expect(listWorkspaceMembers(coreDb, 'ws_00000000-0000-7978-8378-5b5c5e93f76d')).toMatchObject([
-      { isOwner: false, userId: 'usr_00000000-0000-7011-88df-c2b1e8466b6f' },
-      { isOwner: true, revision: 1, userId: 'usr_00000000-0000-7b43-8df8-fd24a5ccdbe8' },
+      {
+        isOwner: false,
+        revision: 1,
+        status: 'active',
+        userId: 'usr_00000000-0000-7011-88df-c2b1e8466b6f',
+      },
+      {
+        isOwner: true,
+        revision: 1,
+        status: 'active',
+        userId: 'usr_00000000-0000-7b43-8df8-fd24a5ccdbe8',
+      },
     ]);
     expect(
       mutate(coreDb, () =>
@@ -764,7 +778,7 @@ describe('Workspace sharing lifecycle', () => {
       kind: 'unchanged',
       registry: {
         ownerUserId: 'usr_00000000-0000-7b43-8df8-fd24a5ccdbe8',
-        registryRevision: 2,
+        registryRevision: registryRevision + 1,
         workspaceId: 'ws_00000000-0000-7978-8378-5b5c5e93f76d',
       },
     });
@@ -784,7 +798,10 @@ describe('Workspace sharing lifecycle', () => {
           workspaceId: 'ws_00000000-0000-7978-8378-5b5c5e93f76d',
         })
       )
-    ).toMatchObject({ kind: 'revision_conflict', registry: { registryRevision: 2 } });
+    ).toMatchObject({
+      kind: 'revision_conflict',
+      registry: { registryRevision: registryRevision + 1 },
+    });
   });
 
   it('performs only the two bounded administrator recovery actions with registry CAS', () => {
@@ -824,7 +841,7 @@ describe('Workspace sharing lifecycle', () => {
       recovery: {
         administratorMembershipStatus: 'active',
         ownerUserId: 'usr_00000000-0000-7011-88df-c2b1e8466b6f',
-        registryRevision: 2,
+        registryRevision: originalRevision + 1,
         workspaceId: 'ws_00000000-0000-7b7f-bc69-8dfda4d7e144',
       },
     });
@@ -844,7 +861,7 @@ describe('Workspace sharing lifecycle', () => {
       recovery: {
         administratorMembershipStatus: 'active',
         ownerUserId: 'usr_00000000-0000-7011-88df-c2b1e8466b6f',
-        registryRevision: 2,
+        registryRevision: originalRevision + 1,
         workspaceId: 'ws_00000000-0000-7b7f-bc69-8dfda4d7e144',
       },
     });
@@ -859,7 +876,10 @@ describe('Workspace sharing lifecycle', () => {
           workspaceId: 'ws_00000000-0000-7b7f-bc69-8dfda4d7e144',
         })
       )
-    ).toMatchObject({ kind: 'revision_conflict', recovery: { registryRevision: 2 } });
+    ).toMatchObject({
+      kind: 'revision_conflict',
+      recovery: { registryRevision: originalRevision + 1 },
+    });
     expect(
       mutate(coreDb, () =>
         recoverWorkspaceAccess({
@@ -876,7 +896,7 @@ describe('Workspace sharing lifecycle', () => {
       recovery: {
         administratorMembershipStatus: 'active',
         ownerUserId: 'usr_00000000-0000-768a-8658-44c33d82c1f5',
-        registryRevision: 2,
+        registryRevision: otherRevision + 1,
         workspaceId: 'ws_00000000-0000-7b70-9226-5a63046ecd09',
       },
     });
@@ -891,7 +911,7 @@ describe('Workspace sharing lifecycle', () => {
           workspaceId: 'ws_00000000-0000-7b70-9226-5a63046ecd09',
         })
       )
-    ).toMatchObject({ kind: 'unchanged', recovery: { registryRevision: 2 } });
+    ).toMatchObject({ kind: 'unchanged', recovery: { registryRevision: otherRevision + 1 } });
   });
 
   it('revokes a pending invitation before recovery reactivates its administrator membership', () => {

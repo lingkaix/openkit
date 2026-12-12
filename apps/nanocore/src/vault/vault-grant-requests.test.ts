@@ -460,7 +460,8 @@ it.each(['denied', 'withdrawn'] as const)(
       });
       const record = (await list.json()).items[0];
       expect(record.grantId).toBeNull();
-      expect(record.resolution ?? record.ending).toBe(ending);
+      expect(record.resolution).toBe('denied');
+      if (ending === 'withdrawn') expect(record.ending).toBe('withdrawn');
       expect(record.delivery).toBe('delivered');
     } finally {
       await f.cleanup();
@@ -2111,7 +2112,9 @@ async function installLoginSharePolicy(
     '../config/administration-configuration.js'
   );
   const { RuntimeConfigFileService } = await import('../config/runtime-config-files.js');
-  const { recordWorkspaceOwnerMembership } = await import('../test-support/workspace-membership.js');
+  const { recordWorkspaceOwnerMembership } = await import(
+    '../test-support/workspace-membership.js'
+  );
   const personal = await f.store.ensureQuickChatWorkspace(FIXTURE_LOCAL_USER_ID);
   recordWorkspaceOwnerMembership({
     coreDb: f.coreDb,
@@ -2910,7 +2913,9 @@ async function installReviewedIssueMediationPolicy(
     '../config/administration-configuration.js'
   );
   const { RuntimeConfigFileService } = await import('../config/runtime-config-files.js');
-  const { recordWorkspaceOwnerMembership } = await import('../test-support/workspace-membership.js');
+  const { recordWorkspaceOwnerMembership } = await import(
+    '../test-support/workspace-membership.js'
+  );
   const personal = await f.store.ensureQuickChatWorkspace(FIXTURE_LOCAL_USER_ID);
   recordWorkspaceOwnerMembership({
     coreDb: f.coreDb,

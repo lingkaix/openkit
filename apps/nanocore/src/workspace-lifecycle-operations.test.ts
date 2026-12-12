@@ -201,7 +201,7 @@ it('allows the administrator recovery-state read through a closed mutation gate 
         workspaceId: f.workspaceId,
         ownerUserId: 'usr_00000000-0000-7000-8000-000000000001',
         administratorMembershipStatus: null,
-        registryRevision: 1,
+        registryRevision: f.registryRevision,
       },
     });
     const beforeRegistry = f.coreDb.sqlite.prepare('SELECT * FROM workspace_registry').all();
@@ -1604,7 +1604,7 @@ it('lets a non-owner member transfer ownership and replay after another member t
     expect(transferred.workspace).toMatchObject({
       ownerUserId: testEntityId('usr', 'member'),
       isOwner: true,
-      registryRevision: 2,
+      registryRevision: f.registryRevision + 1,
     });
     const returned = await f.invoke(
       'workspace.ownership-transfer',
@@ -1621,13 +1621,13 @@ it('lets a non-owner member transfer ownership and replay after another member t
     );
     expect(returned.workspace).toMatchObject({
       ownerUserId: 'usr_00000000-0000-7000-8000-000000000001',
-      registryRevision: 3,
+      registryRevision: f.registryRevision + 2,
     });
     const replay = await f.invoke('workspace.ownership-transfer', first, actor);
     expect(replay.workspace).toMatchObject({
       ownerUserId: 'usr_00000000-0000-7000-8000-000000000001',
       isOwner: false,
-      registryRevision: 3,
+      registryRevision: f.registryRevision + 2,
     });
     expect(
       f.coreDb.sqlite

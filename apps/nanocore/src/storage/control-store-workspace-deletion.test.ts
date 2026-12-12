@@ -325,7 +325,7 @@ function expectComplete(f: Awaited<ReturnType<typeof fixture>>) {
     workspace_id: f.workspaceId,
     owner_user_id: f.actorId,
     status: 'deleted',
-    revision: 3,
+    revision: f.begin.expectedRegistryRevision + 2,
   });
   expect(tuple.members.find((row) => row.user_id === f.actorId)).toEqual(
     f.before.members.find((row) => row.user_id === f.actorId)
@@ -354,7 +354,7 @@ function expectComplete(f: Awaited<ReturnType<typeof fixture>>) {
     workspaceId: f.workspaceId,
     requestId: f.complete.request.requestId,
     resource: `workspace:${f.workspaceId}`,
-    resourceRevision: 3,
+    resourceRevision: f.begin.expectedRegistryRevision + 2,
     outcome: 'succeeded',
   });
   const receipts = tuple.receipts.filter((record) => record.key === f.key);
@@ -386,7 +386,7 @@ describe('native Core Workspace deletion tuple', () => {
       registry: expect.objectContaining({
         ...(f.before.registry as object),
         status: 'deleting',
-        revision: 2,
+        revision: f.begin.expectedRegistryRevision + 1,
         updated_at: expect.any(String),
       }),
     });
@@ -484,7 +484,10 @@ describe('native Core Workspace deletion tuple', () => {
     try {
       await client.workspaceDeletion(f.database, f.begin, frozen);
       const before = f.snapshot();
-      expect(before.registry).toMatchObject({ status: 'deleting', revision: 2 });
+      expect(before.registry).toMatchObject({
+        status: 'deleting',
+        revision: f.begin.expectedRegistryRevision + 1,
+      });
       const resume = await client.pauseForDataRootBackup(f.database);
       const { Worker } = await import('node:worker_threads');
       // Observes the real transport; does not replace a handler, acknowledgement, or SQL effect.
@@ -728,7 +731,10 @@ describe('S4P W2 — M2 deletion failure after first child rolls back all famili
 
     await f.client.workspaceDeletion(f.database, f.complete, f.freeze);
     const afterA = f.snapshot();
-    expect(afterA.registry).toMatchObject({ status: 'deleted', revision: 3 });
+    expect(afterA.registry).toMatchObject({
+      status: 'deleted',
+      revision: f.begin.expectedRegistryRevision + 2,
+    });
     expect(afterA.schedules).toEqual([]);
     expect(afterA.occurrences).toEqual([]);
     expect(afterA.ranges).toEqual([]);

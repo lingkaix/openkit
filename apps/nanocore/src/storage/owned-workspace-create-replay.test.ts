@@ -488,21 +488,26 @@ it('keeps the genuinely missing User database absent until original Workspace an
   const original = await first(f);
   observed.measuring = false;
   expect(f.effects).toHaveLength(2);
-  const [workspace, membership] = f.effects;
-  expect(workspace).toMatchObject({
-    kind: 'workspace',
-    workspaceId: original.body.id,
-    userFileExists: false,
-    userOpenOffers: 0,
-  });
-  expect(membership).toMatchObject({ kind: 'membership', workspaceId: original.body.id });
-  expect(membership!.order).toBeGreaterThan(workspace!.order);
-  expect(membership!.coreMembershipAcks).toBeGreaterThan(0);
+  for (const kind of ['workspace', 'membership']) {
+    expect(f.effects.filter((effect) => effect.kind === kind)).toMatchObject([
+      { workspaceId: original.body.id, userFileExists: false, userOpenOffers: 0 },
+    ]);
+  }
+  const privateInput = (frame: Frame) =>
+    frame.message.input as { workspaceId?: string; action?: string } | undefined;
+  const commits = acks('private-workspace', f.coreKey).filter(
+    ({ request }) => privateInput(request)?.workspaceId === original.body.id
+  );
+  expect(commits.map(({ request }) => privateInput(request)?.action)).toEqual([
+    'register',
+    'activate',
+  ]);
+  const [registration, publication] = commits;
+  expect(registration!.reply.order).toBeLessThan(publication!.request.order);
   const firstOpen = posts('open', f.database)[0]!;
-  expect(membership!.membershipAckOrder).not.toBeNull();
-  expect(firstOpen.order).toBeGreaterThan(membership!.membershipAckOrder!);
+  expect(firstOpen.order).toBeGreaterThan(publication!.reply.order);
   for (const actual of observed.readers)
-    expect(actual.order).toBeGreaterThan(membership!.membershipAckOrder!);
+    expect(actual.order).toBeGreaterThan(publication!.reply.order);
   expect(firstOpen.message).toMatchObject({ path: f.path, create: true, initialize: 'user' });
   actualReaders(f.path, original.receipt);
   await f.client.close(f.database);

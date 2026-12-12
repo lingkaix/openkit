@@ -60,3 +60,8 @@ export function readPublishedWorkspaceRevision(coreDb: CoreDb, workspaceId: stri
   }
   return selected.revision;
 }
+
+/** Retains complete Core receipts in commit order, including setup W1 receipts. */
+export function readCoreTestReceipts(coreDb: CoreDb) {
+  return coreDb.sqlite.prepare('SELECT * FROM idempotency_requests ORDER BY rowid').all();
+}

@@ -32,6 +32,7 @@ import { testEntityId } from './test-support/entity-ids.js';
 import { operationRequest } from './test-support/operation-request.js';
 import { workspaceMembershipDecisionFixture } from './test-support/resource-policy.js';
 import {
+  readCoreTestReceipts,
   readPublishedWorkspaceRevision,
   recordWorkspaceOwnerMembership,
 } from './test-support/workspace-membership.js';
@@ -80,6 +81,7 @@ interface RouteFixture {
   workspaceId: string;
   /** Selected revision before any route mutation. */
   registryRevision: number;
+  initialReceipts: ReturnType<typeof readCoreTestReceipts>;
   /** Second Workspace used for lineage denial. */
   foreignWorkspaceId: string;
 }
@@ -198,6 +200,7 @@ async function createFixture(): Promise<RouteFixture> {
     store,
     workspaceId,
     registryRevision: readPublishedWorkspaceRevision(coreDb, workspaceId),
+    initialReceipts: readCoreTestReceipts(coreDb),
   };
 }
 
@@ -618,9 +621,10 @@ describe('Workspace sharing routes', () => {
       subjectJson: JSON.stringify({ kind: 'user', id: 'usr_00000000-0000-7a9e-8345-2bce44a3dce0' }),
       workspaceId: fixture.workspaceId,
     });
-    expect(
-      fixture.coreDb.sqlite.prepare('SELECT COUNT(*) AS count FROM idempotency_requests').get()
-    ).toEqual({ count: 1 });
+    expect(readCoreTestReceipts(fixture.coreDb)).toEqual([
+      ...fixture.initialReceipts,
+      expect.objectContaining({ request_id: requestId }),
+    ]);
   });
 
   it('writes only a receipt for an exact no-op and returns typed revision conflicts', async () => {
@@ -664,14 +668,18 @@ describe('Workspace sharing routes', () => {
     expect(
       fixture.coreDb.sqlite.prepare('SELECT COUNT(*) AS count FROM audit_events').get()
     ).toEqual({ count: 0 });
-    expect(
-      fixture.coreDb.sqlite.prepare('SELECT COUNT(*) AS count FROM idempotency_requests').get()
-    ).toEqual({ count: 1 });
+    expect(readCoreTestReceipts(fixture.coreDb)).toEqual([
+      ...fixture.initialReceipts,
+      expect.objectContaining({ request_id: '00000000-0000-4000-8000-000000000002' }),
+    ]);
     expect(conflict.status).toBe(409);
     await expect(conflict.json()).resolves.toMatchObject({
       code: 'revision_conflict',
       details: {
-        current: { registryRevision: 1, ownerUserId: 'usr_00000000-0000-7011-88df-c2b1e8466b6f' },
+        current: {
+          registryRevision: fixture.registryRevision,
+          ownerUserId: 'usr_00000000-0000-7011-88df-c2b1e8466b6f',
+        },
         resource: 'workspace',
       },
     });
@@ -881,13 +889,16 @@ describe('Workspace sharing routes', () => {
       recovery: {
         administratorMembershipStatus: null,
         ownerUserId: 'usr_00000000-0000-7011-88df-c2b1e8466b6f',
-        registryRevision: 1,
+        registryRevision: fixture.registryRevision,
         workspaceId: fixture.workspaceId,
       },
     });
     expect(recovered.status).toBe(200);
     await expect(recovered.json()).resolves.toMatchObject({
-      recovery: { administratorMembershipStatus: 'active', registryRevision: 2 },
+      recovery: {
+        administratorMembershipStatus: 'active',
+        registryRevision: fixture.registryRevision + 1,
+      },
     });
     expect(disabled.status).toBe(200);
     expect(disabledNoOp.status).toBe(200);
@@ -1017,9 +1028,11 @@ describe('Workspace sharing routes', () => {
       { action: 'workspace.invitation.accept' },
       { action: 'workspace.invitation.create' },
     ]);
-    expect(
-      fixture.coreDb.sqlite.prepare('SELECT COUNT(*) AS count FROM idempotency_requests').get()
-    ).toEqual({ count: 2 });
+    expect(readCoreTestReceipts(fixture.coreDb)).toEqual([
+      ...fixture.initialReceipts,
+      expect.objectContaining({ request_id: '00000000-0000-4000-8000-000000120001' }),
+      expect.objectContaining({ request_id: '00000000-0000-4000-8000-000000120002' }),
+    ]);
   });
 
   it('native sharing owner rechecks current membership after opening the writer', async () => {
@@ -1108,13 +1121,11 @@ describe('Workspace sharing routes', () => {
           'SELECT owner_user_id AS ownerUserId, revision FROM workspace_registry WHERE workspace_id = ?'
         )
         .get(fixture.workspaceId)
-    ).toEqual({ ownerUserId: ownerId, revision: 1 });
+    ).toEqual({ ownerUserId: ownerId, revision: fixture.registryRevision });
     expect(
       fixture.coreDb.sqlite.prepare('SELECT COUNT(*) AS count FROM audit_events').get()
     ).toEqual({ count: 0 });
-    expect(
-      fixture.coreDb.sqlite.prepare('SELECT COUNT(*) AS count FROM idempotency_requests').get()
-    ).toEqual({ count: 0 });
+    expect(readCoreTestReceipts(fixture.coreDb)).toEqual(fixture.initialReceipts);
 
     fixture.coreDb.sqlite.exec('DROP TRIGGER refuse_sharing_receipt');
     const retried = await request();
@@ -1129,13 +1140,17 @@ describe('Workspace sharing routes', () => {
           'SELECT owner_user_id AS ownerUserId, revision FROM workspace_registry WHERE workspace_id = ?'
         )
         .get(fixture.workspaceId)
-    ).toEqual({ ownerUserId: editorId, revision: 2 });
+    ).toEqual({ ownerUserId: editorId, revision: fixture.registryRevision + 1 });
     expect(
       fixture.coreDb.sqlite.prepare('SELECT COUNT(*) AS count FROM audit_events').get()
     ).toEqual({ count: 1 });
-    expect(
-      fixture.coreDb.sqlite.prepare('SELECT COUNT(*) AS count FROM idempotency_requests').get()
-    ).toEqual({ count: 1 });
+    expect(readCoreTestReceipts(fixture.coreDb)).toEqual([
+      ...fixture.initialReceipts,
+      expect.objectContaining({
+        command_name: 'workspace.ownership.transfer',
+        request_id: input.requestId,
+      }),
+    ]);
   });
 
   it('native sharing owner rechecks deployment-admin recovery after opening the writer', async () => {

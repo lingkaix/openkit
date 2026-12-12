@@ -42,6 +42,7 @@ import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest
 import { restoreWorkspaceDeletionMutationAdmission } from '../app.js';
 import { createBetterAuth } from '../auth/better-auth.js';
 import { disableCanonicalUser } from '../auth/user-lifecycle.js';
+import { acquireDataRootLock, DataRootLockError } from '../bootstrap/lock.js';
 import { isScopeAdmitted, scopeAdmissionFailures } from '../bootstrap/readiness.js';
 import { restoreWorkspaceRecoveryAdmission } from '../bootstrap/workspace-recovery.js';
 import { startCapabilityCall } from '../capability/usage-ledger.js';
@@ -91,6 +92,7 @@ import {
   reopenAdmittedTestNanoHost,
 } from '../test-support/admitted-nanohost.js';
 import { createTestGatewayConfig } from '../test-support/agent-environment.js';
+import { archiveTestWorkspaceForOfflineMove } from '../test-support/archived-workspace.js';
 import { createDemoStore, DEMO_THREAD_ID, DEMO_WORKSPACE_ID } from '../test-support/demo-store.js';
 import { recordTestExecutionAttempt } from '../test-support/execution-attempt.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
@@ -139,7 +141,7 @@ import {
   withVerifiedWorkspaceBackupBundle,
   withVerifiedWorkspaceSnapshotSource,
 } from './workspace-backup-bundle.js';
-import { abandonCapture, inspectCapture, protectCapture } from './workspace-capture-protection.js';
+import { inspectCapture, protectCapture } from './workspace-capture-protection.js';
 import {
   ensureCanonicalDirectory,
   nativeProductScope,
@@ -147,6 +149,7 @@ import {
   readNativeTurnHistory,
 } from './workspace-file-records.js';
 import { reconcileWorkspaceLifecycles } from './workspace-lifecycle.js';
+import * as recoveryJournal from './workspace-recovery-journal.js';
 import { finishRecoveryExecution, readRecoveryExecution } from './workspace-recovery-journal.js';
 
 const namespaceSyncFault = vi.hoisted(() => ({
@@ -718,6 +721,19 @@ async function fixture() {
 }
 type Fixture = Awaited<ReturnType<typeof fixture>>;
 
+async function archivedMoveInput(f: Fixture) {
+  await archiveTestWorkspaceForOfflineMove({ ...f, workspaceId });
+  // The live Archive is a separate operation, not part of the stopped-root capture.
+  captureWorkerProbe.workers.length = 0;
+  const input = f.input();
+  return {
+    ...input,
+    purpose: 'move' as const,
+    source: { kind: 'stopped-data-root' as const, dataRoot: f.dataRoot },
+    bundleRoot: join(f.root, input.backupId),
+  };
+}
+
 /** Advances the real private producer's clock without constructing or rewriting a successful seal. */
 function captureDay(day: number): Date {
   const iso = `2099-01-${String(day).padStart(2, '0')}T12:00:00.000Z`;
@@ -732,7 +748,10 @@ function captureDay(day: number): Date {
 }
 
 /** Each refusal must settle while its blocker remains unresolved, without elapsed-time polling. */
-async function refusal(f: Fixture, input = f.input()) {
+async function refusal(f: Fixture, input = f.input(), alreadyClosed = false) {
+  const gateClosed = () =>
+    getControlStoreWorkerClient().isWorkspaceMutationClosed(f.dataRoot, workspaceId);
+  expect(gateClosed()).toBe(alreadyClosed);
   const before = tree(f.workspaceRoot);
   const result = await createWorkspaceBackup(input).then(
     () => null,
@@ -741,15 +760,13 @@ async function refusal(f: Fixture, input = f.input()) {
   expect(result).toMatchObject({ code: 'workspace_blocked' });
   expect(tree(f.workspaceRoot)).toEqual(before);
   expect(existsSync(join(input.bundleRoot, 'seal.json'))).toBe(false);
-  const db = openWorkspaceDb(f.dataRoot, workspaceId);
+  const db = openWorkspaceReadDb(f.dataRoot, workspaceId);
   try {
     expect(inspectCapture(db, workspaceId, input.backupId)).toBeNull();
   } finally {
     db.sqlite.close();
   }
-  expect(getControlStoreWorkerClient().isWorkspaceMutationClosed(f.dataRoot, workspaceId)).toBe(
-    false
-  );
+  expect(gateClosed()).toBe(alreadyClosed);
   return result;
 }
 
@@ -1077,16 +1094,10 @@ describe('C-a snapshot authoritative blockers', () => {
           f.coreDb.sqlite.pragma('ignore_check_constraints = OFF');
         }
       } else {
-        await shutdownControlStoreWorkerClient();
-        const move = await createWorkspaceBackup({
-          ...f.input(),
-          source: { kind: 'stopped-data-root', dataRoot: f.dataRoot },
-          bundleRoot: join(f.root, 'stopped-move'),
-          purpose: 'move',
-        });
+        db.sqlite.close();
+        const move = await createWorkspaceBackup(await archivedMoveInput(f));
         expect(move.disposition).toBe('prepared');
         finishRecoveryExecution(f.coreDb, move.manifest.backupId, 'abandoned');
-        abandonCapture(db, workspaceId, move.manifest.backupId);
         await reopenAdmittedTestNanoHost(f.coreDb);
         // A fresh Store reads the stopped capture's retained Core scalar authority.
         source = {
@@ -1118,7 +1129,11 @@ describe('C-a snapshot authoritative blockers', () => {
       expect(readBlockers({ ...source, workspaceId })).toEqual(
         expect.arrayContaining([unavailable])
       );
-      await refusal({ ...f, store: source.store }, { ...f.input(), source });
+      await refusal(
+        { ...f, store: source.store },
+        { ...f.input(), source },
+        family === 'recovery-admission'
+      );
     },
     120_000
   );
@@ -1397,7 +1412,7 @@ describe('C-a manual recovery closure after restart', () => {
         status: 'active',
         scheduledAt: due,
       });
-      const input = { ...f.input(), purpose: 'move' as const };
+      const input = kind === 'prepared-MOVE' ? await archivedMoveInput(f) : f.input();
       if (kind === 'prepared-MOVE') {
         const captured = await createWorkspaceBackup(input);
         expect(captured.disposition).toBe('prepared');
@@ -1424,7 +1439,8 @@ describe('C-a manual recovery closure after restart', () => {
       );
       const beforePin = inspectCapture(inspectDb, workspaceId, input.backupId);
       inspectDb.sqlite.close();
-      expect(beforePin).toMatchObject({ state: 'active' });
+      if (kind === 'prepared-MOVE') expect(beforePin).toBeNull();
+      else expect(beforePin).toMatchObject({ state: 'active' });
       await shutdownControlStoreWorkerClient();
       f.coreDb.sqlite.close();
       const coreDb = openCoreDb(f.dataRoot);
@@ -3641,194 +3657,79 @@ describe('C-b original-byte acquisition protection', () => {
 });
 
 describe('C-a independent sealed generations', () => {
-  it('natively prepares MOVE through the parent bridge while Main and capture Worker Core connections are query-only', async () => {
-    const f = await fixture();
-    const input = { ...f.input(), purpose: 'move' as const };
-    const sourceFile = join(f.workspaceRoot, 'files', 'native-core-bridge.txt');
-    const sourceBytes = Buffer.from('Exact retained MOVE source bytes for the Core bridge.');
-    mkdirSync(dirname(sourceFile), { recursive: true });
-    writeFileSync(sourceFile, sourceBytes);
-    const ordinaryCoreRefusals: string[] = [];
-    captureWorkerProbe.observe = (message) => {
-      if (message.kind === 'ordinary-core-readonly')
-        ordinaryCoreRefusals.push((message as typeof message & { code: string }).code);
-    };
-    captureWorkerProbe.script = `
-      const selectedCore = ${JSON.stringify(f.coreDb.sqlite.name)};
-      const prepareCore = Database.prototype.prepare;
-      Database.prototype.prepare = function(sql, ...args) {
-        if (this.name === selectedCore) this.pragma('query_only = ON');
-        const statement = prepareCore.call(this, sql, ...args);
-        if (this.name === selectedCore && /INSERT INTO control_executions/.test(sql)) {
-          const run = statement.run.bind(statement);
-          statement.run = function(...values) {
-            try { return run(...values); }
-            catch (error) { observe('ordinary-core-readonly', { code: error.code }); throw error; }
-          };
+  it.each(['acknowledged', 'interrupted'] as const)(
+    'W4–W5: retains exact stopped-root MOVE preparation when the owner is %s',
+    async (outcome) => {
+      const f = await fixture();
+      const sourceFile = join(f.workspaceRoot, 'files', 'offline-move-retained.txt');
+      const sourceBytes = Buffer.from('Exact bytes owned by the Archived source.');
+      mkdirSync(dirname(sourceFile), { recursive: true });
+      writeFileSync(sourceFile, sourceBytes);
+      const input = await archivedMoveInput(f);
+      const databasePath = workspaceDbPath(f.dataRoot, workspaceId);
+      const before = readFileSync(databasePath);
+      f.coreDb.sqlite.pragma('query_only = ON');
+      const prepare = recoveryJournal.prepareRecoveryExecution;
+      const hold = vi
+        .spyOn(recoveryJournal, 'prepareRecoveryExecution')
+        .mockImplementation((owner, id, candidate, proof) => {
+          expect(owner.sqlite).not.toBe(f.coreDb.sqlite);
+          expect(id).toBe(input.backupId);
+          expect(candidate).toBe(input.bundleRoot);
+          expect(() => acquireDataRootLock(f.dataRoot, { bootId: randomUUID() })).toThrow(
+            DataRootLockError
+          );
+          prepare(owner, id, candidate, proof);
+          expect(readRecoveryExecution(f.coreDb, id)?.proof).toEqual(proof);
+          if (outcome === 'interrupted')
+            throw new Error('Interrupted after offline prepare COMMIT.');
+        });
+      try {
+        if (outcome === 'acknowledged') {
+          const prepared = await createWorkspaceBackup(input);
+          expect(prepared).toMatchObject({
+            disposition: 'prepared',
+            manifest: { backupId: input.backupId },
+          });
+        } else {
+          // Stopped-root W5 has a synchronous owner and no capture Worker ACK.
+          await expect(createWorkspaceBackup(input)).rejects.toMatchObject({
+            code: 'invalid-database',
+          });
         }
-        return statement;
-      };
-    `;
-    f.coreDb.sqlite.pragma('query_only = ON');
-    const post = vi.spyOn(Worker.prototype, 'postMessage');
-    const outcome = await createWorkspaceBackup(input).then(
-      (result) => ({ result }),
-      (error: unknown) => ({ error })
-    );
-    // OLD executes its actual Core INSERT in the capture Worker and reports SQLite's refusal.
-    expect(ordinaryCoreRefusals).toEqual([]);
-    if ('error' in outcome) throw outcome.error;
-    expect(outcome.result.disposition).toBe('prepared');
-    const frames = post.mock.calls
-      .map(([frame]) => frame)
-      .filter(
-        (frame) =>
-          frame?.operation === 'recovery-target-preparation' &&
-          frame.input?.kind === 'source-prepare'
-      );
-    expect(frames).toHaveLength(1);
-    expect(frames[0]!.database).toBe(`core:${f.coreDb.sqlite.name}`);
-    expect(frames[0]!.input).toMatchObject({
-      admissionId: input.backupId,
-      workspaceId,
-      authority: { mode: 'source' },
-      file: {
-        byteLength: expect.any(Number),
-        mediaType: 'application/json',
-        reference: {
-          contentDigest: expect.stringMatching(/^sha256:[0-9a-f]{64}$/),
-          locator: {
-            ownerScope: { kind: 'server' },
-            mount: 'backend-evidence',
-            path: expect.stringMatching(/^sha256\/[0-9a-f]{64}$/),
-          },
-        },
-      },
-    });
-    expect(JSON.stringify(frames)).not.toContain('"manifest":');
-    expect(JSON.stringify(frames)).not.toContain(sourceBytes.toString());
-    const retained = readRecoveryExecution(f.coreDb, input.backupId);
-    expect(retained).toMatchObject({
-      admission_id: input.backupId,
-      workspace_id: workspaceId,
-      state: 'prepared',
-      revision: 1,
-      proof: { input: { command: 'capture', source: { kind: 'live-workspace' } } },
-    });
-    expect(existsSync(join(input.bundleRoot, 'seal.json'))).toBe(false);
-    expect(readFileSync(sourceFile)).toEqual(sourceBytes);
-    expect(
-      getControlStoreWorkerClient().enterWorkspaceMutation(f.dataRoot, workspaceId)
-    ).toBeNull();
-    await shutdownControlStoreWorkerClient();
-    f.coreDb.sqlite.close();
-    const reopened = openCoreDb(f.dataRoot);
-    databaseHandles.push(reopened);
-    expect(readRecoveryExecution(reopened, input.backupId)).toEqual(retained);
-  }, 120_000);
-
-  it('keeps the real capture Worker waiting for source preparation ACK and preserves its committed proof after ACK loss', async () => {
-    const f = await fixture();
-    const input = { ...f.input(), purpose: 'move' as const };
-    const sourceFile = join(f.workspaceRoot, 'files', 'held-core-bridge.txt');
-    const sourceBytes = Buffer.from('Exact source bytes survive the capture bridge ACK loss.');
-    mkdirSync(dirname(sourceFile), { recursive: true });
-    writeFileSync(sourceFile, sourceBytes);
-    const post = vi.spyOn(Worker.prototype, 'postMessage');
-    let selectedWorker: Worker | undefined;
-    let arrived!: () => void;
-    const committed = new Promise<void>((resolve) => {
-      arrived = resolve;
-    });
-    captureWorkerProbe.onNativeMessage = (worker, value) => {
-      const reply = value as { id?: number; status?: string; operation?: string } | undefined;
-      const request = post.mock.calls.find(
-        ([frame]) =>
-          frame?.operation === 'recovery-target-preparation' &&
-          frame.input?.kind === 'source-prepare' &&
-          frame.input?.admissionId === input.backupId
-      )?.[0];
-      if (
-        reply?.status !== 'ok' ||
-        reply.operation !== 'recovery-target-preparation' ||
-        !request ||
-        reply.id !== request.id ||
-        selectedWorker
-      )
-        return false;
-      selectedWorker = worker;
-      arrived();
-      return true;
-    };
-    let continued = false;
-    const pending = createWorkspaceBackup(input).then(
-      (result) => {
-        continued = true;
-        return { result };
-      },
-      (error: unknown) => {
-        continued = true;
-        return { error };
+        expect(hold).toHaveBeenCalledTimes(1);
+      } finally {
+        hold.mockRestore();
       }
-    );
-    try {
-      await Promise.race([
-        committed,
-        pending.then(() => {
-          throw new Error('The real capture Worker completed before its native Core ACK.');
-        }),
-      ]);
-      expect(continued).toBe(false);
       const retained = readRecoveryExecution(f.coreDb, input.backupId);
       expect(retained).toMatchObject({
+        admission_id: input.backupId,
+        workspace_id: workspaceId,
         state: 'prepared',
         revision: 1,
-        proof: { input: { command: 'capture', source: { kind: 'live-workspace' } } },
+        proof: {
+          input: { command: 'capture', source: input.source },
+          result: { disposition: 'prepared' },
+        },
       });
-      const db = openWorkspaceDb(f.dataRoot, workspaceId);
-      try {
-        expect(inspectCapture(db, workspaceId, input.backupId)).toMatchObject({ state: 'active' });
-      } finally {
-        db.sqlite.close();
-      }
-      expect(existsSync(join(input.bundleRoot, 'manifest.json'))).toBe(true);
+      expect(JSON.parse(readFileSync(join(input.bundleRoot, 'manifest.json'), 'utf8'))).toEqual(
+        retained!.proof.manifest
+      );
       expect(existsSync(join(input.bundleRoot, 'seal.json'))).toBe(false);
-      expect(
-        getControlStoreWorkerClient().enterWorkspaceMutation(f.dataRoot, workspaceId)
-      ).toBeNull();
-      await selectedWorker!.terminate();
-      const outcome = await pending;
-      expect(outcome).toMatchObject({ error: expect.any(Error) });
-      expect(
-        post.mock.calls.filter(
-          ([frame]) =>
-            frame?.operation === 'recovery-target-preparation' &&
-            frame.input?.kind === 'source-prepare' &&
-            frame.input?.admissionId === input.backupId
-        )
-      ).toHaveLength(1);
-      expect(readRecoveryExecution(f.coreDb, input.backupId)).toEqual(retained);
-      expect(existsSync(join(input.bundleRoot, 'manifest.json'))).toBe(true);
-      expect(existsSync(join(input.bundleRoot, 'seal.json'))).toBe(false);
-      expect(
-        getControlStoreWorkerClient().enterWorkspaceMutation(f.dataRoot, workspaceId)
-      ).toBeNull();
-      await shutdownControlStoreWorkerClient();
+      expect(readFileSync(sourceFile)).toEqual(sourceBytes);
+      expect(readFileSync(databasePath)).toEqual(before);
+      expect(captureWorkerProbe.workers).toHaveLength(0);
       f.coreDb.sqlite.close();
       const reopened = openCoreDb(f.dataRoot);
       databaseHandles.push(reopened);
       expect(readRecoveryExecution(reopened, input.backupId)).toEqual(retained);
-      expect(readFileSync(sourceFile)).toEqual(sourceBytes);
       restoreWorkspaceRecoveryAdmission(reopened);
       expect(
-        getControlStoreWorkerClient().enterWorkspaceMutation(db.dataRoot, workspaceId)
+        getControlStoreWorkerClient().enterWorkspaceMutation(f.dataRoot, workspaceId)
       ).toBeNull();
-    } finally {
-      captureWorkerProbe.onNativeMessage = undefined;
-      if (selectedWorker && selectedWorker.threadId !== -1) await selectedWorker.terminate();
-      await pending;
-    }
-  }, 120_000);
+    },
+    120_000
+  );
 
   it.each(['closed-writer', 'restart'] as const)(
     'creates a brand-new capture after %s without a warming mutation',
@@ -3879,10 +3780,10 @@ describe('C-a independent sealed generations', () => {
     120_000
   );
 
-  it('retains MOVE admission closure after the active capture pin commits but its acknowledgement is lost', async () => {
+  it('retains the live BACKUP pin after it commits but its acknowledgement is lost', async () => {
     const f = await fixture();
-    // Keep the admitted Workspace writer: dropping it selects a different capture-worker path.
-    const input = { ...f.input(), purpose: 'move' as const };
+    // Live BACKUP owns a capture pin. Archived MOVE must not write one.
+    const input = f.input();
     let calls = 0;
     const client = getControlStoreWorkerClient();
     const originalPin = client.pinWorkspaceCapture.bind(client);
@@ -3910,12 +3811,6 @@ describe('C-a independent sealed generations', () => {
       pin.mockRestore();
     }
     expect(calls).toBe(1);
-    expect(getControlStoreWorkerClient().isWorkspaceMutationClosed(f.dataRoot, workspaceId)).toBe(
-      true
-    );
-    expect(
-      getControlStoreWorkerClient().enterWorkspaceMutation(f.dataRoot, workspaceId)
-    ).toBeNull();
     expect(existsSync(join(input.bundleRoot, 'seal.json'))).toBe(false);
     const db = openWorkspaceReadDb(f.dataRoot, workspaceId);
     databaseHandles.push(db);
@@ -3925,6 +3820,9 @@ describe('C-a independent sealed generations', () => {
       state: 'active',
       endedAt: null,
     });
+    // Live BACKUP releases its process freeze on exit. Recovery reconstructs it from the pin.
+    restoreWorkspaceRecoveryAdmission(f.coreDb);
+    expect(client.enterWorkspaceMutation(f.dataRoot, workspaceId)).toBeNull();
     // Ordinary reads preserve quarantine; only the exact selected census omits its own pin.
     expect(readBlockers({ ...f, workspaceId })).toEqual([unavailable]);
     expect(

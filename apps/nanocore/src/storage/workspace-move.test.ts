@@ -535,11 +535,15 @@ describe('D0-2 identity-preserving MOVE target admission', () => {
         );
       }
       const before = rows(coreDbPath(f.dataRoot), 'workspace_registry');
+      const workspaceDirs = () =>
+        readdirSync(join(f.dataRoot, 'workspaces'))
+          .filter((name) => name.startsWith('ws_'))
+          .sort();
+      const beforeDirs = workspaceDirs();
+      expect(beforeDirs).toEqual([workspaceId]);
       await refuses(f, 'identity-collision');
       expect(rows(coreDbPath(f.dataRoot), 'workspace_registry')).toEqual(before);
-      expect(
-        readdirSync(join(f.dataRoot, 'workspaces')).filter((name) => name.startsWith('ws_'))
-      ).toEqual(collision === 'registry' ? [] : [workspaceId]);
+      expect(workspaceDirs()).toEqual(beforeDirs);
     },
     120_000
   );

@@ -37,15 +37,16 @@ import { FsStore } from '../lib/store.js';
 import { WORKSPACE_WORKER_TURN_EXECUTION_DEFINITION } from '../runtime/execution-journal.js';
 import type { ExecutionJournalSpan } from '../runtime/execution-step-journal.js';
 import { openAdmittedTestNanoHost } from '../test-support/admitted-nanohost.js';
+import { archiveTestWorkspaceForOfflineMove } from '../test-support/archived-workspace.js';
 import { createDemoStore, DEMO_THREAD_ID, DEMO_WORKSPACE_ID } from '../test-support/demo-store.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
+import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import { captureWorkspaceSourceFixture } from '../test-support/workspace-source.js';
 import {
   bindThreadMaterial,
   createWorkspaceMaterial,
   saveWorkspaceMaterialRevision,
 } from '../workspace-materials.js';
-import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import { FileStorageAdmission } from './artifacts/file-admission.js';
 import { openControlStoreProductReadHandle } from './control-store-product-records.js';
 import { shutdownControlStoreWorkerClient } from './control-store-worker-client.js';
@@ -790,8 +791,19 @@ describe('D0-1: capture complete stopped authority', () => {
 
   it('WM 410–412: MOVE preparation has no seal and does not mark source authority moved-out', async () => {
     const f = await fixture();
+    await refusal({ ...inputFor(f), purpose: 'move' }, 'workspace-unavailable');
+    const coreDb = openCoreDb(f.dataRoot);
+    try {
+      await openAdmittedTestNanoHost(coreDb);
+      await archiveTestWorkspaceForOfflineMove({ ...f, coreDb, workspaceId });
+    } finally {
+      coreDb.sqlite.close();
+    }
     const input = { ...inputFor(f), purpose: 'move' as const };
+    const path = workspaceDbPath(f.dataRoot, workspaceId);
+    const before = readFileSync(path);
     const result = await requiredCapture(input);
+    expect(readFileSync(path)).toEqual(before);
     expect(result).toMatchObject({
       purpose: 'move',
       disposition: 'prepared',
@@ -805,7 +817,7 @@ describe('D0-1: capture complete stopped authority', () => {
     try {
       expect(reader.get('workspace', workspaceId)).toMatchObject({
         revision: f.revision,
-        record: { status: 'active' },
+        record: { status: 'active' }, // Core owns the Archived lifecycle; this is retained product content.
       });
     } finally {
       reader.close();
@@ -816,8 +828,10 @@ describe('D0-1: capture complete stopped authority', () => {
     });
     try {
       expect(
-        core.prepare('SELECT status FROM workspace_registry WHERE workspace_id=?').get(workspaceId)
-      ).toEqual({ status: 'active' });
+        core
+          .prepare('SELECT status, lifecycle_state FROM workspace_registry WHERE workspace_id=?')
+          .get(workspaceId)
+      ).toEqual({ status: 'active', lifecycle_state: 'archived' });
     } finally {
       core.close();
     }

@@ -1043,6 +1043,7 @@ async function prepareColdTerminalReleaseAttempt(prefix: string) {
     grant,
     native,
     client,
+    revision,
     retire,
   };
 }
@@ -1170,7 +1171,7 @@ describe('S4P W1 — M2 cold writer and historical cleanup admission', () => {
         f.coreDb.sqlite
           .prepare('SELECT status, revision FROM workspace_registry WHERE workspace_id = ?')
           .get(f.workspaceId)
-      ).toEqual({ status: 'active', revision: 1 });
+      ).toEqual({ status: 'active', revision: f.revision });
 
       const opensBefore = posted('open', f.workspaceKey).length;
       const beforeExclusions = readExecutionJournalRoot(f.coreDb, f.grant.execution).exclusionRefs;
@@ -1208,7 +1209,10 @@ describe('S4P W1 — M2 cold writer and historical cleanup admission', () => {
 
       observation.releaseCoreSharing?.();
       const retired = await retiring;
-      expect(retired.retirement).toMatchObject({ status: 'retired', registryRevision: 2 });
+      expect(retired.retirement).toMatchObject({
+        status: 'retired',
+        registryRevision: f.revision + 1,
+      });
 
       await shutdownControlStoreWorkerClient();
       restoreWorkspaceRetirementAdmission({ coreDb: f.coreDb });
@@ -1287,7 +1291,10 @@ describe('S4P W1 — M2 cold writer and historical cleanup admission', () => {
         []
       );
       const retired = (await inFlightRetire) as Awaited<ReturnType<typeof racing.retire>>;
-      expect(retired.retirement).toMatchObject({ status: 'retired', registryRevision: 2 });
+      expect(retired.retirement).toMatchObject({
+        status: 'retired',
+        registryRevision: racing.revision + 1,
+      });
     } finally {
       observation.releaseTerminalRelease?.();
       await inFlightRelease.catch(() => {});

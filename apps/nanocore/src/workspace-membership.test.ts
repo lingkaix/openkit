@@ -14,11 +14,11 @@ import { createAppWithLocalIdentity as createApp } from './test-support/app.js';
 import { serializeKnowledgePageFixture } from './test-support/knowledge-page.js';
 import { ensureLocalUser } from './test-support/local-user.js';
 import { operationRequest } from './test-support/operation-request.js';
+import { recordWorkspaceOwnerMembership } from './test-support/workspace-membership.js';
 import {
   ensureUserQuickChatWorkspace,
   WorkspaceOwnerMembershipRemovedError,
 } from './workspace-membership.js';
-import { recordWorkspaceOwnerMembership } from './test-support/workspace-membership.js';
 import {
   listActiveWorkspaceIdsForActor,
   resolveWorkspaceMembershipRelation,
@@ -324,7 +324,7 @@ describe('workspace membership foundation', () => {
       expect(response.status).toBe(201);
       expect(registry).toEqual({
         owner_user_id: 'usr_00000000-0000-7011-88df-c2b1e8466b6f',
-        revision: 1,
+        revision: 2, // W1 advances the Restoring reservation's registry revision from 1.
         status: 'active',
         workspace_id: workspace.id,
       });

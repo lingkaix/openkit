@@ -56,8 +56,8 @@ import { operationRequest } from '../test-support/operation-request.js';
 import { workspaceMembershipDecisionFixture } from '../test-support/resource-policy.js';
 import { schedulerFixtureInput } from '../test-support/scheduler-admissions.js';
 import { createTestStore } from '../test-support/store.js';
-import { createWorkerEnvironmentOperations } from '../worker-environments/worker-environment-operations.js';
 import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
+import { createWorkerEnvironmentOperations } from '../worker-environments/worker-environment-operations.js';
 import {
   acceptWorkspaceInvitation,
   beginWorkspaceDeletion,
@@ -2423,11 +2423,14 @@ describe('central Workspace operation authorizer', () => {
       expect(fixture.administrationHandlerReads()).toBe(0);
       expect(fixture.store.listWorkspaces()).toEqual(beforeWorkspaces);
       expect(fixture.store.listCommandRequests()).toEqual(beforeReceipts);
-      expect(
-        registeredWorkspaceOwner(
-          quickChatWorkspaceIdForUser('usr_00000000-0000-7241-80d8-0d46cb74b40d')
-        )
-      ).toBeUndefined();
+      const userId = 'usr_00000000-0000-7241-80d8-0d46cb74b40d';
+      const reserved = quickChatWorkspaceIdForUser(userId);
+      expect(registeredWorkspaceOwner(reserved)).toBe(userId);
+      expect(readWorkspaceLifecycle(fixture.coreDb.sqlite, reserved)).toMatchObject({
+        state: 'restoring',
+        revision: 1,
+        generation: null,
+      });
     } finally {
       provision.mockRestore();
     }

@@ -467,7 +467,7 @@ async function expectRetired(f: Fixture, response: Response) {
     retirement: {
       workspaceId: f.workspaceId,
       ownerUserId: FIXTURE_LOCAL_USER_ID,
-      registryRevision: 2,
+      registryRevision: f.request.expectedRegistryRevision + 1,
       status: 'retired',
       dataRetained: true,
       storageReclaimed: false,
@@ -512,7 +512,10 @@ describe('retained-only quarantine retirement: native operation and Core authori
       audit: rows(f, 'audit_events'),
       receipts: rows(f, 'idempotency_requests'),
     };
-    expect(committed.registry).toMatchObject({ status: 'retired', revision: 2 });
+    expect(committed.registry).toMatchObject({
+      status: 'retired',
+      revision: f.request.expectedRegistryRevision + 1,
+    });
     expect(
       committed.audit.filter((row) => (row as { action: string }).action === OPERATION)
     ).toHaveLength(1);
@@ -670,7 +673,10 @@ describe('retained-only quarantine retirement: native operation and Core authori
         audit: rows(f, 'audit_events'),
         receipts: rows(f, 'idempotency_requests'),
       };
-      expect(tuple.registry).toMatchObject({ status: 'retired', revision: 2 });
+      expect(tuple.registry).toMatchObject({
+        status: 'retired',
+        revision: f.request.expectedRegistryRevision + 1,
+      });
       expect(
         tuple.audit.filter((row) => (row as { action: string }).action === OPERATION)
       ).toHaveLength(1);
@@ -725,12 +731,13 @@ describe('retained-only quarantine retirement: native operation and Core authori
 
   it('CONTROL: current administrator and member reach baseline authority and the healthy sibling makes progress', async () => {
     const f = await fixture();
+    const siblingRevision = readPublishedWorkspaceRevision(f.coreDb, f.siblingId);
     const response = await f.call('workspace.access-recovery-read', { workspaceId: f.siblingId });
     expect(response.status).toBe(200);
     expect(await response.json()).toMatchObject({
       recovery: {
         workspaceId: f.siblingId,
-        registryRevision: 1,
+        registryRevision: siblingRevision,
         ownerUserId: FIXTURE_LOCAL_USER_ID,
       },
     });
@@ -904,6 +911,7 @@ describe('retained-only quarantine retirement: native operation and Core authori
   it('collapses duplicate delivery, retains the original audit/receipt, and conflicts on changed input or a second request', async () => {
     const f = await fixture();
     const beforeAudit = rows(f, 'audit_events');
+    const beforeReceipts = rows(f, 'idempotency_requests');
     const responses = await Promise.all([
       f.call(OPERATION, f.request),
       f.call(OPERATION, f.request),
@@ -915,8 +923,11 @@ describe('retained-only quarantine retirement: native operation and Core authori
     expect(JSON.stringify(audit.at(-1))).toContain(f.workspaceId);
     expect(JSON.stringify(audit.at(-1))).toContain(f.request.requestId);
     expect(JSON.stringify(audit.at(-1))).toContain(f.admin.record.ownerUserId);
-    expect(rows(f, 'idempotency_requests')).toHaveLength(1);
     const receipts = rows(f, 'idempotency_requests');
+    expect(receipts).toEqual([
+      ...beforeReceipts,
+      expect.objectContaining({ command_name: OPERATION, request_id: f.request.requestId }),
+    ]);
     await expectRetired(f, await f.call(OPERATION, f.request));
     await expectRefused(
       await f.call(OPERATION, {
@@ -943,7 +954,10 @@ describe('retained-only quarantine retirement: native operation and Core authori
     );
     expect(rows(f, 'audit_events')).toEqual(audit);
     expect(rows(f, 'idempotency_requests')).toEqual(receipts);
-    expect(registry(f)).toMatchObject({ revision: 2, status: 'retired' });
+    expect(registry(f)).toMatchObject({
+      revision: f.request.expectedRegistryRevision + 1,
+      status: 'retired',
+    });
   });
 
   it.each([
@@ -954,21 +968,31 @@ describe('retained-only quarantine retirement: native operation and Core authori
   ] as const)('fails closed on %s instead of applying retirement again', async (fault) => {
     const f = await fixture();
     await expectRetired(f, await f.call(OPERATION, f.request));
-    if (fault === 'missing-receipt') f.coreDb.sqlite.exec('DELETE FROM idempotency_requests');
-    if (fault === 'missing-audit') f.coreDb.sqlite.exec('DELETE FROM audit_events');
+    if (fault === 'missing-receipt')
+      f.coreDb.sqlite
+        .prepare('DELETE FROM idempotency_requests WHERE command_name = ? AND request_id = ?')
+        .run(OPERATION, f.request.requestId);
+    if (fault === 'missing-audit')
+      f.coreDb.sqlite
+        .prepare('DELETE FROM audit_events WHERE action = ? AND request_id = ?')
+        .run(OPERATION, f.request.requestId);
     if (fault === 'contradictory-registry')
       f.coreDb.sqlite
         .prepare('UPDATE workspace_registry SET revision = revision + 1 WHERE workspace_id = ?')
         .run(f.workspaceId);
     if (fault === 'expired-receipt')
-      f.coreDb.sqlite.exec(
-        "UPDATE idempotency_requests SET expires_at = '2000-01-01T00:00:00.000Z'"
-      );
+      f.coreDb.sqlite
+        .prepare(
+          "UPDATE idempotency_requests SET expires_at = '2000-01-01T00:00:00.000Z' WHERE command_name = ? AND request_id = ?"
+        )
+        .run(OPERATION, f.request.requestId);
     const before = registry(f);
     const audit = rows(f, 'audit_events');
+    const receipts = rows(f, 'idempotency_requests');
     await expectRefused(await f.call(OPERATION, f.request), 409, 'recovery_required');
     expect(registry(f)).toEqual(before);
     expect(rows(f, 'audit_events')).toEqual(audit);
+    expect(rows(f, 'idempotency_requests')).toEqual(receipts);
   });
 
   it.each(['audit_events', 'idempotency_requests'] as const)(
@@ -1017,6 +1041,7 @@ describe('retained-only quarantine retirement: native operation and Core authori
         f.workspaceId,
         'worker-turn-closeout'
       )!;
+      const beforeReceipts = rows(f, 'idempotency_requests');
       let settled = false;
       const pending = Promise.resolve(f.call(OPERATION, f.request)).then((response) => {
         settled = true;
@@ -1033,7 +1058,10 @@ describe('retained-only quarantine retirement: native operation and Core authori
           }
         );
         expect(settled).toBe(false);
-        expect(registry(f)).toMatchObject({ status: 'active', revision: 1 });
+        expect(registry(f)).toMatchObject({
+          status: 'active',
+          revision: f.request.expectedRegistryRevision,
+        });
         const siblingLeave = getControlStoreWorkerClient().enterWorkspaceMutation(
           f.dataRoot,
           f.siblingId
@@ -1046,7 +1074,7 @@ describe('retained-only quarantine retirement: native operation and Core authori
         if (outcome === 'revoke') revokeOpenKitAccessTokenRecord(f.coreDb, f.admin.tokenId);
         if (outcome === 'revision')
           f.coreDb.sqlite
-            .prepare('UPDATE workspace_registry SET revision = 2 WHERE workspace_id = ?')
+            .prepare('UPDATE workspace_registry SET revision = revision + 1 WHERE workspace_id = ?')
             .run(f.workspaceId);
         leavePublisher();
         const response = await pending;
@@ -1059,9 +1087,9 @@ describe('retained-only quarantine retirement: native operation and Core authori
           );
           expect(registry(f)).toMatchObject({
             status: 'active',
-            revision: outcome === 'revision' ? 2 : 1,
+            revision: f.request.expectedRegistryRevision + Number(outcome === 'revision'),
           });
-          expect(rows(f, 'idempotency_requests')).toEqual([]);
+          expect(rows(f, 'idempotency_requests')).toEqual(beforeReceipts);
         }
       } finally {
         leave();
@@ -1096,13 +1124,13 @@ describe('retained-only quarantine retirement: native operation and Core authori
           status === 'active'
             ? {
                 registryStatus: 'active',
-                registryRevision: 1,
+                registryRevision: f.request.expectedRegistryRevision,
                 quarantineCheck: 'database',
                 retirement: null,
               }
             : {
                 registryStatus: 'retired',
-                registryRevision: 2,
+                registryRevision: f.request.expectedRegistryRevision + 1,
                 retirement: { dataRetained: true, storageReclaimed: false },
               },
       });
