@@ -21,7 +21,10 @@ import {
   archiveWorkspace,
   deleteWorkspaceGeneration,
 } from '../../apps/nanocore/dist/storage/workspace-lifecycle.js';
-import { recordWorkspaceOwnerMembership } from '../../apps/nanocore/dist/workspace-membership.js';
+import {
+  publishWorkspaceOwnerMembership,
+  reserveWorkspaceOwnerMembership,
+} from '../../apps/nanocore/dist/workspace-membership.js';
 import { observeInitialMaintenance } from './nanocore-maintenance-observer.mjs';
 
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '../..');
@@ -181,11 +184,16 @@ async function seedWorkspaceDeletion(dataRoot) {
     }
     const localUserId = await ensureLocalUser(coreDb);
     const store = new FsStore({ dataRoot });
-    const workspace = await store.createWorkspace('Deletion recovery smoke');
-    recordWorkspaceOwnerMembership({
-      coreDb,
-      ownerUserId: localUserId,
-      workspaceId: workspace.id,
+    const workspace = await store.createWorkspace('Deletion recovery smoke', undefined, {
+      reserve: (workspaceId) =>
+        reserveWorkspaceOwnerMembership({ coreDb, ownerUserId: localUserId, workspaceId }),
+      publish: (workspaceId) =>
+        publishWorkspaceOwnerMembership({
+          coreDb,
+          ownerUserId: localUserId,
+          workspaceId,
+          reserved: true,
+        }),
     });
     const admitted = await prepareNanoHostOwner(coreDb, { enabled: () => true });
     if (admitted.state !== 'ready') {

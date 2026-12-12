@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
-import { existsSync, readdirSync, unlinkSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdtempSync, rmSync } from 'node:fs';
 import { lstat, readdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import Database from 'better-sqlite3';
 import { afterEach, expect, it } from 'vitest';
@@ -24,6 +25,35 @@ function sortWorkspaceMemberRows(
   });
 }
 
+/** Reads one generation copy so the live Workspace directory keeps its original files. */
+function readCopiedGenerationMembers(path: string): Array<Record<string, unknown>> {
+  const directory = mkdtempSync(join(tmpdir(), 'openkit-member-census-'));
+  const copyPath = join(directory, 'generation.sqlite');
+  try {
+    copyFileSync(path, copyPath);
+    for (const suffix of ['-wal', '-shm']) {
+      if (existsSync(`${path}${suffix}`)) copyFileSync(`${path}${suffix}`, `${copyPath}${suffix}`);
+    }
+    const db = new Database(copyPath, { readonly: true, fileMustExist: true });
+    try {
+      if (
+        !db
+          .prepare(
+            "SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'workspace_members'"
+          )
+          .get()
+      ) {
+        return [];
+      }
+      return db.prepare('SELECT * FROM workspace_members').all() as Array<Record<string, unknown>>;
+    } finally {
+      db.close();
+    }
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+}
+
 /** Reads membership from each selected Workspace generation. `skipIds` are faulted files. */
 function readWorkspaceMemberSnapshot(dataRoot: string, skipIds: readonly string[] = []): unknown[] {
   const server = new Database(join(dataRoot, 'server', 'db', 'core.sqlite'), {
@@ -40,34 +70,7 @@ function readWorkspaceMemberSnapshot(dataRoot: string, skipIds: readonly string[
       if (skipIds.includes(id)) continue;
       const path = publishedWorkspaceDatabasePath(dataRoot, id);
       if (!existsSync(path)) continue;
-      const directory = dirname(path);
-      const present = new Set(readdirSync(directory));
-      const db = new Database(path, { readonly: true, fileMustExist: true });
-      try {
-        if (
-          !db
-            .prepare(
-              "SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'workspace_members'"
-            )
-            .get()
-        ) {
-          continue;
-        }
-        rows.push(
-          ...(db.prepare('SELECT * FROM workspace_members').all() as Array<Record<string, unknown>>)
-        );
-      } finally {
-        db.close();
-        for (const suffix of ['-wal', '-shm']) {
-          const name = `${basename(path)}${suffix}`;
-          if (present.has(name)) continue;
-          try {
-            unlinkSync(join(directory, name));
-          } catch {
-            // The sidecar was already removed with the generation file.
-          }
-        }
-      }
+      rows.push(...readCopiedGenerationMembers(path));
     }
     return sortWorkspaceMemberRows(rows);
   } finally {
