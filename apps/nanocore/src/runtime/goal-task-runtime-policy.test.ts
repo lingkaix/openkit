@@ -713,9 +713,8 @@ describe('Goal-domain Task consumers', () => {
     expect(pending).toHaveLength(1);
     const record = pending[0]!;
     expect(record).toMatchObject({ state: 'pending', kind: 'approval' });
-    const principal = standalone
-      ? { kind: 'human', id: f.actor.userId }
-      : { kind: 'agent', id: f.agentId };
+    const principal = { kind: 'agent', id: f.agentId };
+    const onBehalfOf = standalone ? f.actor.userId : null;
     expect(
       mcp.decisions().find((decision) => decision.decisionId === record.policyDecisionId)
     ).toMatchObject({
@@ -723,7 +722,7 @@ describe('Goal-domain Task consumers', () => {
       mediation: {
         subject: {
           principal,
-          onBehalfOf: null,
+          onBehalfOf,
           actor: { kind: 'agent', id: f.agentId, responsibleUserId: f.actor.userId },
           responsibleHumanId: f.actor.userId,
         },
@@ -822,7 +821,7 @@ describe('Goal-domain Task consumers', () => {
       mediation: {
         subject: {
           principal,
-          onBehalfOf: null,
+          onBehalfOf,
           responsibleHumanId: f.actor.userId,
         },
       },
