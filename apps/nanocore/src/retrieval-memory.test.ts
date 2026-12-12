@@ -103,7 +103,6 @@ async function fixture(imported = false, withServerWork = true) {
         knowledge: [],
         itemRevisions: [],
         artifacts: [],
-        agentSessions: [],
         turnEvents: [],
         ...notebookImportFixture({
           workspaceId: importedWorkspaceId,

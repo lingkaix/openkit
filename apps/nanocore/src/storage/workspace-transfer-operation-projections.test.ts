@@ -73,7 +73,6 @@ async function fixture(getBootReadiness?: () => BootReadinessSnapshot) {
     turns: [],
     itemRevisions: [],
     artifacts: [],
-    agentSessions: [],
     turnEvents: [],
   });
   recordWorkspaceOwnerMembership({

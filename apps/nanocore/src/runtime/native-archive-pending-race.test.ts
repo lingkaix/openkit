@@ -943,7 +943,7 @@ describe('native standalone archive and concurrent Pending raise', () => {
           'Competing Turn admitted before archive closeout',
           { kind: 'user', id: userId },
           null,
-          { agentId: null, agentSessionId: null }
+          { agentId: null }
         );
         expect(
           f.reader.sqlite
@@ -1086,7 +1086,7 @@ describe('native standalone archive and concurrent Pending raise', () => {
         'Fresh work after archive must be refused',
         { kind: 'user', id: userId },
         null,
-        { agentId: null, agentSessionId: null }
+        { agentId: null }
       )
     ).rejects.toThrow();
     await expect(f.store.updateTurn(closeout.id, { status: 'failed' })).rejects.toThrow();

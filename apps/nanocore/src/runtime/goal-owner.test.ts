@@ -1201,7 +1201,6 @@ describe('Proposed Plan eligibility', () => {
       knowledge: [],
       itemRevisions: [],
       artifacts: [],
-      agentSessions: [],
       turnEvents: [],
       agentScopes: [{ threadId, scopeKind: 'chat' as const, scopeRef: threadId }],
       notebookInitialization: {
@@ -2487,7 +2486,8 @@ describe('Public Goal command publication', () => {
         status: 'completed',
         triggerActor: { kind: 'user', id: caller.actor.userId },
       });
-      expect(turn.agentSessionId).toBeUndefined();
+      expect(turn).not.toHaveProperty('agentSessionId');
+      expect(store.getTurnLineage(turn)?.launchId).toBeNull();
       const replay = await executeGoalOperation('goal.plan.propose', input, caller, store, db);
       expect(replay.versions).toHaveLength(1);
       expect(store.listThreadTurns(ws.id, goal.threadId)).toHaveLength(1);

@@ -1910,7 +1910,6 @@ describe('HP19 orphaned Administration conversation recovery', () => {
       null,
       {
         agentId: null,
-        agentSessionId: null,
         executorKind: 'person',
         externallyInfluenced: true,
         triggerSource: {
