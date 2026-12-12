@@ -4,8 +4,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { WorkerEnvironmentImageDeclarationSchema } from '@openkit/app-api-schemas';
 import { EMPTY_BUILD_CONTEXT_DIGEST, EMPTY_BUILD_CONTEXT_REF } from '@openkit/config-schema';
+import { canonicalJsonText as canonicalJson } from '@openkit/protocol';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { canonicalJson } from './context/worker-context-package.js';
 import { createFilesystemSnapshotManifest } from './runtime/filesystem-workspace-sync.js';
 import {
   createNanoHostEffectRequest,

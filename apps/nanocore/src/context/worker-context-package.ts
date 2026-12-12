@@ -13,6 +13,7 @@ import {
   type ActorRef,
   AgentSessionIdSchema,
   ArtifactReferenceSchema,
+  canonicalJsonText,
   compareCodeUnits,
   ItemIdSchema,
   KnowledgeBaseIdSchema,
@@ -1043,7 +1044,7 @@ export function createWorkerContextPackageFiles(
       return metadata;
     });
   assertUnique(
-    sourceFiles.map((entry) => canonicalJson(entry.source)),
+    sourceFiles.map((entry) => canonicalJsonText(entry.source)),
     'original source identity'
   );
   assertUnique(
@@ -1073,7 +1074,7 @@ export function createWorkerContextPackageFiles(
   };
   const packageFile: WorkerContextPackageFile = {
     path: 'package.json',
-    bytes: Buffer.from(canonicalJson(manifest), 'utf8'),
+    bytes: Buffer.from(canonicalJsonText(manifest), 'utf8'),
   };
   if (packageFile.bytes.byteLength > maxMetadataBytes)
     throw new Error('Worker Context Package metadata exceeds its byte bound.');
@@ -1094,7 +1095,7 @@ export function createWorkerContextPackageFiles(
     ...(sourceFiles.length ? { sourceFiles, sourceFileInputs } : {}),
     packageRootDigest: sha256(
       Buffer.from(
-        canonicalJson(workerContextPackageDeliveryInventory(fileInventory, sourceFiles)),
+        canonicalJsonText(workerContextPackageDeliveryInventory(fileInventory, sourceFiles)),
         'utf8'
       )
     ),
@@ -1450,7 +1451,7 @@ export function createWorkerContextPackageTrace(
   return {
     ...traceWithoutDigest,
     contextPackageDigest: `ctxpkg_sha256_${sha256Hex(
-      Buffer.from(canonicalJson(traceWithoutDigest), 'utf8')
+      Buffer.from(canonicalJsonText(traceWithoutDigest), 'utf8')
     )}`,
   };
 }
@@ -1463,7 +1464,7 @@ export function createWorkerContextPackagePolicyDigest(input: {
 }): string {
   return sha256(
     Buffer.from(
-      canonicalJson({
+      canonicalJsonText({
         backendKind: input.backendKind,
         packageSnapshotId: input.packageSnapshotId,
         requiredCapabilities: [...input.requiredCapabilities],
@@ -1628,7 +1629,7 @@ export function parseWorkerContextPackageTrace(
     const manifest = JSON.parse(text);
     if (
       !WorkerContextPackageManifestSchema.safeParse(manifest).success ||
-      text !== canonicalJson(manifest)
+      text !== canonicalJsonText(manifest)
     ) {
       throw new Error('Worker Context Package manifest is malformed.');
     }
@@ -1660,7 +1661,7 @@ export function parseWorkerContextPackageTrace(
   const { contextPackageDigest, ...traceWithoutDigest } = retained;
   if (
     contextPackageDigest !==
-    `ctxpkg_sha256_${sha256Hex(Buffer.from(canonicalJson(traceWithoutDigest), 'utf8'))}`
+    `ctxpkg_sha256_${sha256Hex(Buffer.from(canonicalJsonText(traceWithoutDigest), 'utf8'))}`
   ) {
     throw new Error('Worker Context Package trace digest mismatch.');
   }
@@ -1690,7 +1691,7 @@ export function serializeWorkerContextPackageTrace(trace: WorkerContextPackageTr
       readonly retainedTrace: Record<string, unknown>;
     }
   ).retainedTrace;
-  return canonicalJson(
+  return canonicalJsonText(
     Object.fromEntries(
       Object.entries(retained).filter(
         ([key]) => !traceManifestFields.some((field) => field === key)
@@ -2281,7 +2282,7 @@ function* verifyPackageFilesSteps(
     const parsedManifest = WorkerContextPackageManifestSchema.safeParse(originalManifest);
     if (
       !parsedManifest.success ||
-      manifestBytes.toString('utf8') !== canonicalJson(originalManifest)
+      manifestBytes.toString('utf8') !== canonicalJsonText(originalManifest)
     ) {
       throw new Error('Worker Context Package manifest is malformed.');
     }
@@ -2311,7 +2312,7 @@ function* verifyPackageFilesSteps(
     }
     return sha256(
       Buffer.from(
-        canonicalJson(
+        canonicalJsonText(
           workerContextPackageDeliveryInventory(trace.fileInventory, trace.sourceFiles)
         ),
         'utf8'
@@ -2525,7 +2526,7 @@ function assertTraceShape(value: unknown): asserts value is WorkerContextPackage
     'original source inventory'
   );
   assertUnique(
-    (trace.sourceFiles ?? []).map((entry) => canonicalJson(entry.source)),
+    (trace.sourceFiles ?? []).map((entry) => canonicalJsonText(entry.source)),
     'original source identity'
   );
   const sourcePaths = new Set<string>();
@@ -2941,31 +2942,6 @@ function compareMaterialIdentity(
 /** Orders exact strings by UTF-8 byte value. */
 function compareBytewise(left: string, right: string): number {
   return Buffer.compare(Buffer.from(left, 'utf8'), Buffer.from(right, 'utf8'));
-}
-
-/**
- * Serializes Context Package JSON with the owner's recursive object-key ordering.
- *
- * @param value JSON data whose original representation must remain integrity attributable.
- * @returns Exact canonical JSON text with array order preserved.
- */
-export function canonicalJson(value: unknown): string {
-  return JSON.stringify(sortCanonicalValue(value));
-}
-
-/** Recursively sorts object keys while preserving array order. */
-function sortCanonicalValue(value: unknown): unknown {
-  if (Array.isArray(value)) {
-    return value.map(sortCanonicalValue);
-  }
-  if (value && typeof value === 'object') {
-    return Object.fromEntries(
-      Object.entries(value as Record<string, unknown>)
-        .sort(([left], [right]) => compareCodeUnits(left, right))
-        .map(([key, entry]) => [key, sortCanonicalValue(entry)])
-    );
-  }
-  return value;
 }
 
 /** Computes a canonical public SHA-256 digest. */

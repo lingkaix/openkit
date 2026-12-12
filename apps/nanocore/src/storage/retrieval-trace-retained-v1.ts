@@ -61,6 +61,18 @@ const excludedPage = z.object({
     'budget_exceeded',
     'source_unavailable',
   ]),
+  // Diagnostic evidence only. A missing detail stays absent on export.
+  eligibilityReason: z
+    .enum([
+      'parse_invalid',
+      'scope_conformance_failed',
+      'validation_errors',
+      'state_not_selected',
+      'active_conflict_unresolved',
+      'review_state_ineligible',
+      'reference_proof_missing_or_mismatch',
+    ])
+    .optional(),
 });
 const selectionValues = z.array(z.string().min(1).regex(/\S/)).min(1);
 const knowledge = z.object({

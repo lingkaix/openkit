@@ -175,7 +175,6 @@
     "apps/nanocore/src/context/bounded-source-view.ts :: cursorBinding :: digest-framing": 1,
     "apps/nanocore/src/context/pdf-source-representation.ts :: pdfSourceRetrievalDocument :: digest-framing": 1,
     "apps/nanocore/src/context/pdf-source-representation.ts :: searchPdfSourceSnapshot :: digest-framing": 1,
-    "apps/nanocore/src/context/worker-context-package.ts :: canonicalJson :: canonical-json": 1,
     "apps/nanocore/src/conversation-file-routes.ts :: submitConversationFiles.assertAuthorized :: auth-code:workspace_access_denied": 1,
     "apps/nanocore/src/evaluation-candidates.ts :: admit :: auth-code:workspace_access_denied": 1,
     "apps/nanocore/src/evaluation-judgement-operations.ts :: createEvaluationJudgementOperationImplementations.withWorkspace :: auth-code:workspace_access_denied": 2,
