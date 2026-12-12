@@ -4,7 +4,7 @@ import { isDeepStrictEqual } from 'node:util';
 import type { WorkspaceInvitation, WorkspaceMember } from '@openkit/app-api-schemas';
 import { allocateEntityId, verifyObjectFactGate } from '@openkit/protocol';
 import type Database from 'better-sqlite3';
-import { and, asc, desc, eq, gt, inArray, isNotNull, or } from 'drizzle-orm';
+import { and, asc, desc, eq, gt, inArray, isNotNull, or, sql } from 'drizzle-orm';
 import { drizzle } from 'drizzle-orm/better-sqlite3';
 import {
   commitInSingleFileTransaction,
@@ -445,6 +445,42 @@ function recordWorkspaceCommandReceiptInDb(
     );
 }
 
+function revokePendingWorkspaceInvitation(
+  sqlite: Database.Database,
+  workspaceId: string,
+  inviteeUserId: string,
+  now: Date
+): void {
+  const pending = drizzle(sqlite)
+    .select({
+      invitationId: workspaceInvitations.invitationId,
+      revision: workspaceInvitations.revision,
+    })
+    .from(workspaceInvitations)
+    .where(
+      and(
+        eq(workspaceInvitations.workspaceId, workspaceId),
+        eq(workspaceInvitations.inviteeUserId, inviteeUserId),
+        eq(workspaceInvitations.status, 'pending')
+      )
+    )
+    .get();
+  if (!pending) return;
+
+  const result = writeWorkspaceInvitationInWorkspaceDb(sqlite, {
+    action: 'revoke',
+    workspaceId,
+    invitationId: pending.invitationId,
+    expectedRevision: pending.revision,
+    now,
+    // An expired invitation still occupies the unique pending slot.
+    allowExpired: true,
+  });
+  if (result.kind !== 'revoked') {
+    throw new Error('Could not revoke the current pending Workspace invitation.');
+  }
+}
+
 /**
  * Identity P04 Writer 2 (Member): admits a fresh member or re-admits a removed tombstone
  * inside the caller's Workspace DB transaction with real state/revision gate verification.
@@ -469,13 +505,12 @@ export function admitWorkspaceMemberInWorkspaceDb(
     .get(input.workspaceId, input.userId) as WorkspaceMemberRowData | undefined;
 
   if (input.revokePendingInvites) {
-    wsSqlite
-      .prepare(
-        `UPDATE workspace_invitations
-         SET status = 'revoked', revoked_at = ?, revision = revision + 1, updated_at = ?
-         WHERE workspace_id = ? AND invitee_user_id = ? AND status = 'pending'`
-      )
-      .run(input.nowIso, input.nowIso, input.workspaceId, input.userId);
+    revokePendingWorkspaceInvitation(
+      wsSqlite,
+      input.workspaceId,
+      input.userId,
+      new Date(input.nowIso)
+    );
   }
 
   if (!existing) {
@@ -615,6 +650,7 @@ export function writeWorkspaceInvitationInWorkspaceDb(
         readonly invitationId: string;
         readonly expectedRevision: number;
         readonly now: Date;
+        readonly allowExpired?: boolean;
         readonly receipt?: Omit<WorkspaceReceiptCommitInput, 'responseId'>;
       }
 ): WorkspaceInvitationWriteResult {
@@ -671,14 +707,7 @@ export function writeWorkspaceInvitationInWorkspaceDb(
     if (existingMember?.status === 'active') {
       return { kind: 'denied' };
     }
-    // Atomically revoke any prior pending invitation for the same invitee before inserting the new one.
-    wsSqlite
-      .prepare(
-        `UPDATE workspace_invitations
-         SET status = 'revoked', revoked_at = ?, revision = revision + 1, updated_at = ?
-         WHERE workspace_id = ? AND invitee_user_id = ? AND status = 'pending'`
-      )
-      .run(nowIso, nowIso, input.workspaceId, input.inviteeUserId);
+    revokePendingWorkspaceInvitation(wsSqlite, input.workspaceId, input.inviteeUserId, input.now);
     const invitationId = allocateEntityId('inv');
     verifyObjectFactGate({
       ownerModule: 'Identity',
@@ -844,7 +873,11 @@ export function writeWorkspaceInvitationInWorkspaceDb(
     .get(input.invitationId, input.workspaceId) as WorkspaceInvitationRowData | undefined;
   if (!existing) return { kind: 'denied' };
   const projected = projectWorkspaceInvitationRow(existing, input.now);
-  if (projected.effectiveStatus !== 'pending' || existing.revision !== input.expectedRevision) {
+  if (
+    existing.status !== 'pending' ||
+    (!input.allowExpired && projected.effectiveStatus !== 'pending') ||
+    existing.revision !== input.expectedRevision
+  ) {
     return classifyInvitationFailureInDb(existing, input.expectedRevision, input.now);
   }
   verifyObjectFactGate({
@@ -858,14 +891,26 @@ export function writeWorkspaceInvitationInWorkspaceDb(
     },
     liveAuthority: true,
   });
-  const changed = wsSqlite
-    .prepare(
-      `UPDATE workspace_invitations
-       SET status = 'revoked', revoked_at = ?, revision = revision + 1, updated_at = ?
-       WHERE invitation_id = ? AND workspace_id = ?
-         AND status = 'pending' AND julianday(expires_at) > julianday(?) AND revision = ?`
+  const changed = drizzle(wsSqlite)
+    .update(workspaceInvitations)
+    .set({
+      status: 'revoked',
+      revokedAt: nowIso,
+      revision: sql`${workspaceInvitations.revision} + 1`,
+      updatedAt: nowIso,
+    })
+    .where(
+      and(
+        eq(workspaceInvitations.invitationId, input.invitationId),
+        eq(workspaceInvitations.workspaceId, input.workspaceId),
+        eq(workspaceInvitations.status, 'pending'),
+        eq(workspaceInvitations.revision, input.expectedRevision),
+        input.allowExpired
+          ? undefined
+          : sql`julianday(${workspaceInvitations.expiresAt}) > julianday(${nowIso})`
+      )
     )
-    .run(nowIso, nowIso, input.invitationId, input.workspaceId, nowIso, input.expectedRevision);
+    .run();
   if (changed.changes !== 1) {
     return classifyInvitationFailureInDb(existing, input.expectedRevision, input.now);
   }
