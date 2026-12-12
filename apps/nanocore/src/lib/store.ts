@@ -288,7 +288,6 @@ import {
   type ControlPublicationInput,
   type ControlTerminalTransition,
   checkControlItemAppend,
-  controlTerminalTaskTurn,
   eventAgreesWithSealedTurnOutcome,
   eventConflictsWithSealedTurnOutcome,
   loadControlTerminalOwners,
@@ -4300,7 +4299,7 @@ export class FsStore {
    * record and Items that the publication would post. It stages no content and writes nothing;
    * the Workspace writer still rechecks the same dependencies when the publication commits.
    *
-   * It then reads, on the writer's exact Turn record, the Task terminal fact through the Task owner
+   * It then reads, on the writer's exact Turn record, the Task link and its Goal through the Task owner
    * and, on the planned terminal (descriptors computed in memory), the reap row's bound through the
    * observation owner.
    *
@@ -4362,11 +4361,10 @@ export class FsStore {
       input,
       true
     );
-    const taskTurn = controlTerminalTaskTurn(terminal);
     const { task, observations } = await loadControlTerminalOwners();
     const db = openWorkspaceReadDb(this.dataRoot, workspaceId);
     try {
-      task.prepareTaskTerminalFact(db, taskTurn);
+      task.readTaskThreadGoal(db, threadId);
       // The serialized reap row the same terminal would append, on the observation owner's bound.
       // A new Turn has no observation row yet, so its reap names no call and fits by construction.
       if (existing)
@@ -6817,7 +6815,7 @@ export class FsStore {
    * writing: the preparation `completeWorkspaceTurn` runs before its writer. It then reads the
    * terminal's retained dependencies through their owners on the writer's exact Turn record: the
    * reap dependency and the serialized reap row's bound through the native observation owner, and
-   * the Task terminal fact through the Task owner, both as the terminal writer loads them. A Boot walk proves them before it stages
+   * the Task link and its Goal through the Task owner, both as the terminal writer loads them. A Boot walk proves them before it stages
    * the first terminal; the terminal transaction reads both again.
    *
    * @returns The Turn record the terminal posts, as a delivery proof in the same transaction
@@ -6838,7 +6836,6 @@ export class FsStore {
       workspaceTerminalTurnRecord(history.metadata, patch, turn),
       owner
     );
-    const taskTurn = controlTerminalTaskTurn(terminal);
     const { observations, task } = await loadControlTerminalOwners();
     const db = openWorkspaceReadDb(this.dataRoot, workspaceId);
     try {
@@ -6849,7 +6846,7 @@ export class FsStore {
         { threadId, turnId, reason: turn.status, inferredBy: 'native-terminal-publication' },
         String(turn.completedAt)
       );
-      task.prepareTaskTerminalFact(db, taskTurn);
+      task.readTaskThreadGoal(db, threadId);
     } finally {
       db.sqlite.close();
     }

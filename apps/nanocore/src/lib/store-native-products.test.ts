@@ -632,7 +632,7 @@ describe('native Store authority and immutable closure', () => {
         expect(f.store.getTurnEventsForExport(f.turn.id)).toEqual(events);
       }
       const tables =
-        'control_turns control_threads control_agent_sessions control_product_entries control_executions control_execution_steps control_work_observations task_turn_terminal_facts runtime_evidence idempotency_requests audit_events'.split(
+        'control_turns control_threads control_agent_sessions control_product_entries control_executions control_execution_steps control_work_observations runtime_evidence idempotency_requests audit_events'.split(
           ' '
         );
       const snapshot = () => ({

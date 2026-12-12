@@ -462,8 +462,6 @@ CREATE TABLE `staged_workspace_reviews` (
 	PRIMARY KEY(`workspace_id`,`review_id`)
 );
 --> statement-breakpoint
-CREATE TABLE task_turn_terminal_facts (turn_id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, payload_json TEXT NOT NULL, `schema_version` integer DEFAULT 1 NOT NULL);
---> statement-breakpoint
 CREATE TABLE `thread_material_bindings` (
 	`workspace_id` text NOT NULL,
 	`thread_id` text NOT NULL,

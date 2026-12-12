@@ -419,36 +419,6 @@
       ]
     },
     {
-      "id": "task_turn_terminal_facts",
-      "name": "task_turn_terminal_facts",
-      "kind": "durable-object",
-      "atomicObject": "A2",
-      "ownerModule": "M3",
-      "spec": {
-        "heading": "Completion Disposition",
-        "path": "legacy:docs/specs/20261002-goal.md",
-        "lineStart": 155,
-        "lineEnd": 155
-      },
-      "schemaTypes": [
-        {
-          "kind": "sql-ddl",
-          "symbol": "task_turn_terminal_facts",
-          "path": "apps/nanocore/drizzle/workspace/0000_baseline.sql",
-          "lineStart": 463,
-          "lineEnd": 463
-        }
-      ],
-      "tests": [
-        {
-          "path": "apps/nanocore/src/runtime/task-terminal-fact.test.ts",
-          "lineStart": 70,
-          "lineEnd": 70,
-          "name": "writes v1 and recovers the result while preserving descriptive fact bytes"
-        }
-      ]
-    },
-    {
       "id": "server_work_intents",
       "name": "server_work_intents",
       "kind": "durable-object",

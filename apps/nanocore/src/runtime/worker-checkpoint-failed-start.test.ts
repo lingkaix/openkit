@@ -83,7 +83,6 @@ function nativeTerminalRows(workspaceDb: WorkspaceDb) {
       'control_agent_sessions',
       'control_product_entries',
       'control_work_observations',
-      'task_turn_terminal_facts',
       'control_executions',
       'control_execution_steps',
       'runtime_evidence',

@@ -64,7 +64,6 @@ import {
   requireCoordinatorGoal,
 } from './goal-owner.js';
 import { StoredGoalV1Schema } from './goal-retained-v1.js';
-import { recoverTaskTerminalFacts } from './task-terminal-fact.js';
 
 /** Marker admission uses only ordinary Threads and Turns; no queue, timer or run record exists. */
 export async function considerGoal(
@@ -1011,7 +1010,6 @@ export function createGoalCoordinator(options: GoalCoordinatorOptions) {
     for (const workspace of options.store.listWorkspaces()) {
       const db = options.openWorkspace(workspace.id);
       try {
-        await recoverTaskTerminalFacts(options.store, db);
         await deliverTaskRetirements(db);
         for (const row of db.sqlite
           .prepare('SELECT schema_version AS schemaVersion,payload_json FROM goals')

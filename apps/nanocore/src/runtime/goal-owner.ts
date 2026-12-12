@@ -100,7 +100,6 @@ import {
   StoredGoalCompletionCandidateV1Schema,
   StoredGoalPlanVersionV1Schema,
   StoredGoalV1Schema,
-  StoredTaskTerminalFactV1Schema,
 } from './goal-retained-v1.js';
 import {
   commandInputHash,
@@ -337,7 +336,6 @@ export function listExportableGoalState(db: WorkspaceDb) {
     cards: readFamily('goal_cards', StoredGoalCardV1Schema),
     versions: readFamily('goal_plan_versions', StoredGoalPlanVersionV1Schema),
     tasks: readFamily('goal_card_tasks', StoredGoalCardTaskV1Schema),
-    terminalFacts: readFamily('task_turn_terminal_facts', StoredTaskTerminalFactV1Schema),
   };
 }
 

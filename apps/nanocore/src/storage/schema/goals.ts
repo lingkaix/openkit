@@ -45,11 +45,3 @@ export const goalCardTasks = sqliteTable(
   },
   (table) => [index('goal_tasks_goal').on(table.goalId)]
 );
-/** Minimal Task-owned terminal fact commits before canonical Turn file publication. */
-export const taskTurnTerminalFacts = sqliteTable('task_turn_terminal_facts', {
-  /** Retained JSON payload format; native DDL versions scalar columns separately. */
-  schemaVersion: integer('schema_version').notNull().default(writeRetainedV1({}).schemaVersion),
-  turnId: text('turn_id').primaryKey(),
-  threadId: text('thread_id').notNull(),
-  payloadJson: text('payload_json').notNull(),
-});

@@ -1,8 +1,6 @@
 import {
   AccessTokenIdSchema,
   ThreadIdSchema,
-  TimestampSchema,
-  TurnIdSchema,
   UserIdSchema,
   WorkspaceIdSchema,
 } from '@openkit/protocol';
@@ -170,55 +168,3 @@ export const StoredGoalCardTaskV1Schema = z
     cardRevision: revision,
   })
   .strip();
-
-/** Task terminal error evidence keeps its original closed diagnostic boundary. */
-const StoredTaskGitFailureV1Schema = z
-  .object({
-    code: z.enum([
-      'git_fetch_failed',
-      'git_fetch_tls_failed',
-      'git_fetch_transport_failed',
-      'git_fetch_http_refused',
-    ]),
-    stage: z.literal('workspace_materialization'),
-    operation: z.literal('git.fetch'),
-    dependency: z.literal('git_remote'),
-    producer: z.literal('worker-shim'),
-    observedAt: z.iso.datetime({ precision: 3 }).length(24),
-    basis: z.literal('direct_observation'),
-    subprocess: z.enum(['exit', 'signal', 'spawn', 'timeout']),
-    httpStatus: z.union([z.literal(401), z.literal(403), z.null()]),
-    enforcement: z.literal('unavailable'),
-    evidence: z
-      .object({ availability: z.literal('partial'), outputTruncated: z.boolean() })
-      .strict(),
-  })
-  .strict()
-  .superRefine((value, context) => {
-    if ((value.code === 'git_fetch_http_refused') !== (value.httpStatus !== null)) {
-      context.addIssue({ code: 'custom', message: 'HTTP refusal requires its observed status.' });
-    }
-    if (value.code !== 'git_fetch_transport_failed' && value.subprocess !== 'exit') {
-      context.addIssue({
-        code: 'custom',
-        message: 'Classification requires a completed failed fetch.',
-      });
-    }
-  });
-
-/** A sealed Turn fact for a linked Task, not the Task owner's terminal decision. */
-export const StoredTaskTerminalFactV1Schema = z.object({
-  id: TurnIdSchema,
-  workspaceId: WorkspaceIdSchema,
-  threadId: ThreadIdSchema,
-  status: z.enum(['completed', 'failed', 'cancelled', 'interrupted']),
-  error: z
-    .object({
-      explanation: StoredTaskGitFailureV1Schema.optional(),
-      code: z.string().min(1).nullable(),
-      message: z.string().min(1),
-    })
-    .nullable(),
-  completedAt: TimestampSchema.nullable(),
-  durationMs: z.number().int().nonnegative().nullable(),
-});

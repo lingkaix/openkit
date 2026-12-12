@@ -319,10 +319,5 @@ export function controlPendingPlanInputs(
         )
         .all(threadId)
     : sqlite.prepare('SELECT * FROM goals ORDER BY goal_id').all();
-  const facts = scoped
-    ? sqlite
-        .prepare('SELECT * FROM task_turn_terminal_facts WHERE thread_id=? ORDER BY turn_id')
-        .all(threadId)
-    : sqlite.prepare('SELECT * FROM task_turn_terminal_facts ORDER BY turn_id').all();
-  return commandInputHash({ rows, turns, items, threads, tasks, goals, facts });
+  return commandInputHash({ rows, turns, items, threads, tasks, goals });
 }

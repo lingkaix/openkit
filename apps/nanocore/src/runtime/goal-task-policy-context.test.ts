@@ -77,7 +77,7 @@ import {
   pendingRequestSystemActor,
   readPendingRequest,
 } from './pending-requests.js';
-import { recordTaskTerminalFact } from './task-terminal-fact.js';
+import { applyTaskTerminalInTransaction } from './task-terminal-fact.js';
 import { upsertWorkerCheckpoint } from './worker-checkpoints.js';
 
 /** Rebuilds a stopped private fixture through native history admission, without claiming a live Worker outcome. */
@@ -108,7 +108,6 @@ async function retainCompletedTaskFixture(
     'goal_cards',
     'goal_plan_versions',
     'goal_card_tasks',
-    'task_turn_terminal_facts',
     'artifact_reviews',
     // Retained Git/schema bytes must keep their exact native SQL selection and Proposal lineage.
     'knowledge_notebook_heads',
@@ -200,7 +199,7 @@ async function retainCompletedTaskFixture(
                   .run(...Object.values(row));
               }
             }
-            recordTaskTerminalFact(target, historical);
+            applyTaskTerminalInTransaction(target, historical);
           })();
         } finally {
           target.sqlite.close();

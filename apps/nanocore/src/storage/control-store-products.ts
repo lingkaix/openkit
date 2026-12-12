@@ -3332,14 +3332,6 @@ function assertTerminalItemCoverage(
     throw new ControlProductPreconditionError();
 }
 
-/**
- * The Turn a Workspace terminal hands to the Task owner: the decoded terminal record without
- * Items. A Boot walk derives the same Turn to prove the Task fact before its first terminal.
- */
-export function controlTerminalTaskTurn(turn: Record<string, unknown>) {
-  return { ...StoredTurnV1Schema.parse(turn), items: [] };
-}
-
 /** Applies the complete terminal tuple in its caller's active savepoint. It never commits, publishes or acknowledges. */
 export function applyControlTerminal(
   db: CoreDb | WorkspaceDb,
@@ -3369,6 +3361,8 @@ export function applyControlTerminal(
     throw new ControlProductPreconditionError();
   const turn = decode('turn', input.turn.record, input.owner);
   const previous = readProduct(db.sqlite, input.owner, 'turn', String(turn.id));
+  const replayed =
+    previous !== undefined && !['pending', 'running'].includes(String(previous.record.status));
   // Manual Artifact publication creates an already-completed Core-local Turn only on an idle Thread.
   // Check the actual native rows in this transaction; a Main preflight cannot exclude a competing admission.
   if (
@@ -3430,7 +3424,7 @@ export function applyControlTerminal(
   applyProducts(
     db.sqlite,
     input.owner,
-    previous && !['pending', 'running'].includes(String(previous.record.status))
+    replayed
       ? [input.turn]
       : [...input.products.filter((product) => !archives.includes(product)), input.turn],
     preparation.entries,
@@ -3512,7 +3506,7 @@ export function applyControlTerminal(
   // Both original receipts and Audits share the outer terminal transaction, including refusal.
   const interruptResponse = applyTerminalReceipt(db, input, input.interruptCommand ?? null);
   const execution = applyTerminalExecution(db, input);
-  if (db.scope === 'workspace') {
+  if (db.scope === 'workspace' && !replayed) {
     const event = preparation.entries
       .map(
         (entry) =>
@@ -3521,9 +3515,9 @@ export function applyControlTerminal(
           }
       )
       .find(({ data }) => data?.type === 'turn-completed');
-    terminalOwners.task.recordTaskTerminalFact(
+    terminalOwners.task.applyTaskTerminalInTransaction(
       db,
-      controlTerminalTaskTurn(turn),
+      { ...StoredTurnV1Schema.parse(turn), items: [] },
       execution ? event?.data?.stopReason : undefined
     );
   }
@@ -3537,8 +3531,7 @@ export function applyControlTerminal(
   return {
     turnId: String(turn.id),
     revision: current.revision,
-    replayed:
-      previous !== undefined && !['pending', 'running'].includes(String(previous.record.status)),
+    replayed,
     reap: reap ? { id: reap.id, sequence: reap.seq } : null,
     response: response ?? interruptResponse,
     execution,

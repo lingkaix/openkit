@@ -34,7 +34,7 @@ import { executeGoalOperation, readGoalView } from '../runtime/goal-owner.js';
 import { readGoalTaskPolicyContext } from '../runtime/goal-task-policy-context.js';
 import { commandInputHash } from '../runtime/idempotent-command.js';
 import { readPendingRequest } from '../runtime/pending-requests.js';
-import { recordTaskTerminalFact } from '../runtime/task-terminal-fact.js';
+import { applyTaskTerminalInTransaction } from '../runtime/task-terminal-fact.js';
 import { upsertWorkerCheckpoint } from '../runtime/worker-checkpoints.js';
 import type { SchedulerExecutionLineage } from '../scheduler-records.js';
 import { applyControlAdmission } from '../storage/control-store-admission.js';
@@ -95,7 +95,6 @@ async function retainCompletedTaskFixture(
     'goal_cards',
     'goal_plan_versions',
     'goal_card_tasks',
-    'task_turn_terminal_facts',
     // Retained Git/schema bytes must keep their exact native SQL selection and Proposal lineage.
     'knowledge_notebook_heads',
     'knowledge_notebook_proposals',
@@ -182,7 +181,7 @@ async function retainCompletedTaskFixture(
                   .run(...Object.values(row));
               }
             }
-            recordTaskTerminalFact(target, historical);
+            applyTaskTerminalInTransaction(target, historical);
           })();
         } finally {
           target.sqlite.close();

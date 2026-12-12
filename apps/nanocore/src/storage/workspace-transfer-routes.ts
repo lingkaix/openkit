@@ -392,7 +392,7 @@ function collectWorkspaceExportRows(
       runtimeEvidence: [],
       usageRecords: [],
       vaultUseRecords: [],
-      goalState: { goals: [], cards: [], versions: [], tasks: [], terminalFacts: [] },
+      goalState: { goals: [], cards: [], versions: [], tasks: [] },
       workerCheckpoints: [],
       workspaceApplyPlans: [],
       workspaceApplyResults: [],

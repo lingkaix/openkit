@@ -2295,7 +2295,6 @@
       "apps/nanocore/src/storage/control-store-products.ts|ControlPublicationInput": 1,
       "apps/nanocore/src/storage/control-store-products.ts|ControlTerminalTransition": 1,
       "apps/nanocore/src/storage/control-store-products.ts|checkControlItemAppend": 1,
-      "apps/nanocore/src/storage/control-store-products.ts|controlTerminalTaskTurn": 1,
       "apps/nanocore/src/storage/control-store-products.ts|eventAgreesWithSealedTurnOutcome": 1,
       "apps/nanocore/src/storage/control-store-products.ts|eventConflictsWithSealedTurnOutcome": 1,
       "apps/nanocore/src/storage/control-store-products.ts|loadControlTerminalOwners": 1,
@@ -3924,7 +3923,6 @@
       "apps/nanocore/src/storage/retained-work-items-v1.ts|TaskSteerDisposition": 1
     },
     "apps/nanocore/src/runtime/task-terminal-fact.ts": {
-      "apps/nanocore/src/lib/store.ts|FsStore": 1,
       "apps/nanocore/src/storage/db.ts|WorkspaceDb": 1
     },
     "apps/nanocore/src/runtime/task-turn-wait.ts": {
@@ -9475,9 +9473,6 @@
       "apps/nanocore/src/lib/store.ts": 1,
       "apps/nanocore/src/operation-contract.ts": 1,
       "apps/nanocore/src/operation-error.ts": 1
-    },
-    "apps/nanocore/src/runtime/task-terminal-fact.ts": {
-      "apps/nanocore/src/lib/store.ts": 1
     },
     "apps/nanocore/src/runtime/task-turn-wait.ts": {
       "apps/nanocore/src/lib/store.ts": 1

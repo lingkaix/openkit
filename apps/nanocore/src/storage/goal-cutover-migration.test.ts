@@ -28,13 +28,7 @@ describe('fresh Goal baseline', () => {
         'steering_terminal_outcomes',
       ])
         expect(names).not.toContain(name);
-      for (const name of [
-        'goals',
-        'goal_cards',
-        'goal_plan_versions',
-        'goal_card_tasks',
-        'task_turn_terminal_facts',
-      ])
+      for (const name of ['goals', 'goal_cards', 'goal_plan_versions', 'goal_card_tasks'])
         expect(names).toContain(name);
       expect(names).toContain('pending_requests');
       expect(names).toContain('worker_turn_checkpoints');

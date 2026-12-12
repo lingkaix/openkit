@@ -549,7 +549,6 @@ describe('scoped storage databases', () => {
         'resolved_agent_setups',
         'runtime_evidence',
         'staged_workspace_reviews',
-        'task_turn_terminal_facts',
         'thread_material_bindings',
         'usage_records',
         'vault_use_records',

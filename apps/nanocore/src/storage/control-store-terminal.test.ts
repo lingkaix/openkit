@@ -574,7 +574,6 @@ async function emptyEvidenceTerminal(status: 'failed' | 'cancelled' | 'interrupt
         'control_turns',
         'control_product_entries',
         'control_work_observations',
-        'task_turn_terminal_facts',
         'runtime_evidence',
         'idempotency_requests',
         'audit_events',
@@ -835,7 +834,6 @@ describe('complete native terminal owner', () => {
       'control_turns',
       'control_product_entries',
       'control_work_observations',
-      'task_turn_terminal_facts',
       'runtime_evidence',
       'idempotency_requests',
       'audit_events',
@@ -890,7 +888,6 @@ describe('complete native terminal owner', () => {
         'control_turns',
         'control_product_entries',
         'control_work_observations',
-        'task_turn_terminal_facts',
         'runtime_evidence',
         'idempotency_requests',
         'audit_events',
@@ -1028,7 +1025,6 @@ describe('complete native terminal owner', () => {
       'control_turns',
       'control_product_entries',
       'control_work_observations',
-      'task_turn_terminal_facts',
       'idempotency_requests',
       'audit_events',
     ])
@@ -1142,7 +1138,6 @@ describe('complete native terminal owner', () => {
     await expect(f.apply(input, 'rollback')).rejects.toThrow('outer rollback');
     expect(goal.revision()).toBe(0);
     for (const table of [
-      'task_turn_terminal_facts',
       'control_work_observations',
       'control_product_entries',
       'idempotency_requests',

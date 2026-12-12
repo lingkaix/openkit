@@ -130,7 +130,6 @@ export const WORKSPACE_EXPORT_PORTABLE_WORKSPACE_SQLITE_TABLES = [
   'goal_cards',
   'goal_plan_versions',
   'goal_card_tasks',
-  'task_turn_terminal_facts',
   'artifact_reviews',
   'artifact_version_heads',
   'evaluation_candidate_sets',
