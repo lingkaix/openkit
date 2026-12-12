@@ -224,12 +224,11 @@ function createGoalDomainPolicyReadOwner(deps: GoalDomainPolicyDependencies) {
       throw new GoalDomainUnavailable(
         'Goal domain requires the exact completed joint human approval.'
       );
-    const view = readNativeGoalView(db, source.goalId);
+    const view = readNativeGoalView(db, source.goalId, 'use');
     const version = view.versions.find((item) => item.planVersionId === source.planVersionId);
     if (
       !view.goal ||
       view.goal.workspaceId !== workspaceId ||
-      view.goal.disposition !== null ||
       view.goal.threadId !== request.threadId ||
       view.goal.activePlanVersionId !== source.planVersionId ||
       !version ||

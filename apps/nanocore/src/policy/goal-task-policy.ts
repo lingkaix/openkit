@@ -122,10 +122,9 @@ export function createGoalTaskPolicyService(deps: {
     }) {
       if (!deps.domains) throw new Error('Goal Task Policy domain is unavailable.');
       const workspaceId = input.workspaceDb.workspaceId;
-      const goal = readNativeGoalView(input.workspaceDb, input.goalId).goal;
+      const goal = readNativeGoalView(input.workspaceDb, input.goalId, 'use').goal;
       if (
         !goal ||
-        goal.disposition ||
         goal.workspaceId !== workspaceId ||
         goal.responsibleUserId !== input.responsibleHumanId ||
         goal.activePlanVersionId !== input.planVersionId

@@ -432,20 +432,14 @@ export function readGoalTaskPolicyContext(input: {
   const link = readTaskLink(db, lineage.threadId);
   const original = requiredTaskTurn({ coreDb, db, lineage });
   if (!original) return null;
-  const view = link ? readNativeGoalView(db, link.goalId) : null;
+  const view = link ? readNativeGoalView(db, link.goalId, { useCardId: link.cardId }) : null;
   const goal = view?.goal ?? null;
-  const card = view?.cards.find((value) => value.cardId === link?.cardId);
   const plan = view?.versions.find((value) => value.planVersionId === link?.planVersionId);
   if (
     link &&
     (!goal ||
       goal.goalId !== link.goalId ||
       goal.workspaceId !== lineage.workspaceId ||
-      goal.disposition ||
-      !card ||
-      card.goalId !== goal.goalId ||
-      card.cancelled ||
-      (input.requireActiveTask && (goal.stopping || card.stopping)) ||
       !plan ||
       plan.goalId !== goal.goalId ||
       goal.activePlanVersionId !== plan.planVersionId ||

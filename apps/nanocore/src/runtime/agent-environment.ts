@@ -413,7 +413,7 @@ function physicalThreadAccess(
       | { thread_id: string; goal_id: string; card_id: string; payload_json: string }
       | undefined;
     const link = row ? GoalTaskLinkSchema.parse(JSON.parse(row.payload_json)) : null;
-    const goal = link ? readNativeGoalView(db, link.goalId).goal : null;
+    const goal = link ? readNativeGoalView(db, link.goalId, { useCardId: link.cardId }).goal : null;
     if (
       link &&
       (!row ||
@@ -422,7 +422,6 @@ function physicalThreadAccess(
         link.cardId !== row.card_id ||
         !goal ||
         goal.workspaceId !== workspaceId ||
-        goal.disposition ||
         goal.activePlanVersionId !== link.planVersionId)
     )
       throw new Error('Current Goal Task Policy responsibility is unavailable.');

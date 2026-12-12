@@ -198,6 +198,20 @@ function readRecord<T>(
     .get(id) as { schemaVersion: unknown; payload_json: string } | undefined;
   return row ? readRetainedV1(row, () => schema.parse(JSON.parse(row.payload_json))) : null;
 }
+/**
+ * Stopping ends use immediately. Terminal disposition waits for retirement proof.
+ * @param goal Current Goal from the Workspace owner.
+ * @param card Current card when the use is bound to a Task.
+ * @returns Whether the lifecycle still permits use, not a grant of permission.
+ */
+function goalAllowsUse(goal: GoalRecord, card?: GoalCard): boolean {
+  return (
+    goal.disposition === null &&
+    !goal.stopping &&
+    (!card || (card.goalId === goal.goalId && !card.cancelled && !card.stopping))
+  );
+}
+
 /** Goal eligibility stays with its effect owner before either public approval surface records a grant. */
 export function checkGoalCommandIntent(
   sqlite: WorkspaceDb['sqlite'],
@@ -214,8 +228,7 @@ export function checkGoalCommandIntent(
   );
   if (
     !goal ||
-    goal.disposition ||
-    goal.stopping ||
+    !goalAllowsUse(goal) ||
     goal.workspaceId !== request.workspaceId ||
     goal.threadId !== request.threadId ||
     goal.responsibleUserId !== request.responsibleUserId
@@ -343,8 +356,18 @@ export function listExportableGoalState(db: WorkspaceDb) {
 export function readGoalView(_store: FsStore, db: WorkspaceDb, goalId: string): GoalView {
   return readNativeGoalView(db, goalId);
 }
-/** Derives admission and state from ordinary native Task Turns, without file or cache fallback. */
-export function readNativeGoalView(db: WorkspaceDb, goalId: string): GoalView {
+/**
+ * Reads the original native Goal. History remains visible after use ends.
+ * @param db Owning Workspace.
+ * @param goalId Exact Goal identity.
+ * @param purpose Select current Goal or card authority for use, or the complete historical view.
+ * @returns The selected Goal view, empty when the requested authority is unavailable.
+ */
+export function readNativeGoalView(
+  db: WorkspaceDb,
+  goalId: string,
+  purpose: 'history' | 'use' | { readonly useCardId: string } = 'history'
+): GoalView {
   const goal = readRecord(db, 'goals', 'goal_id', goalId, StoredGoalV1Schema);
   if (!goal) return { goal: null, cards: [], versions: [], tasks: [], requests: [] };
   const rows = <T>(table: string, schema: z.ZodType<T>) =>
@@ -358,9 +381,16 @@ export function readNativeGoalView(db: WorkspaceDb, goalId: string): GoalView {
         payload_json: string;
       }[]
     ).map((row) => readRetainedV1(row, () => schema.parse(JSON.parse(row.payload_json))));
+  const cards = rows('goal_cards', StoredGoalCardV1Schema).map((row) => GoalCardSchema.parse(row));
+  if (purpose !== 'history') {
+    const card =
+      purpose === 'use' ? undefined : cards.find((row) => row.cardId === purpose.useCardId);
+    if ((purpose !== 'use' && !card) || !goalAllowsUse(goal, card))
+      return { goal: null, cards: [], versions: [], tasks: [], requests: [] };
+  }
   return {
     goal: GoalRecordSchema.parse(goal),
-    cards: rows('goal_cards', StoredGoalCardV1Schema).map((row) => GoalCardSchema.parse(row)),
+    cards,
     versions: rows('goal_plan_versions', StoredGoalPlanVersionV1Schema)
       .map((row) => GoalPlanVersionSchema.parse(row))
       .sort((a, b) => a.sequence - b.sequence),
@@ -403,8 +433,7 @@ export function readNativeGoalView(db: WorkspaceDb, goalId: string): GoalView {
 /** Current record availability and CAS belong to Goal, not the invocation join. */
 function requireOpen(goal: GoalRecord | null): GoalRecord {
   if (!goal) throw new GoalCommandError('not_found', 'Goal not found.', 404);
-  if (goal.disposition || goal.stopping)
-    throw new GoalCommandError('goal_closed', 'The Goal has ended.');
+  if (!goalAllowsUse(goal)) throw new GoalCommandError('goal_closed', 'The Goal has ended.');
   return goal;
 }
 /** Rejects a stale owning revision before any mutation. */
@@ -415,19 +444,29 @@ function checkRevision(actual: number, expected: number): void {
       'The record changed; read its current revision.'
     );
 }
-/** Refuses model-selected Coordinator identity, Thread, actor, or terminal Turn. */
+/** Verifies Coordinator identity and returns a live Turn only for current work. */
 function coordinatorTurn(
   context: GoalOwnerContext,
   db: WorkspaceDb,
-  goal: GoalRecord
+  goal: GoalRecord,
+  native?: ControlGoalCommandInput
 ): Turn | null {
   if (!context.coordinatorTurnId) return null;
   const turn = nativeTurn(db, context.coordinatorTurnId);
+  // Stop can retire the Coordinator between Main admission and the native claim.
+  // Only consumeGrant may record the refusal; no live Turn is returned for it.
+  const command = native?.command;
+  const refusalOnly =
+    native?.grantAdmission &&
+    command &&
+    (command.operation === 'goal.plan.approve' || command.operation === 'goal.completion.accept') &&
+    command.arguments.pendingRequestId === native.grantAdmission.requestId &&
+    !goalAllowsUse(goal);
   if (
     workspaceIdForOwner(turn.owner) !== goal.workspaceId ||
     turn.threadId !== goal.threadId ||
     turn.agentId !== 'goal-coordinator' ||
-    turn.status !== 'running' ||
+    (!refusalOnly && turn.status !== 'running') ||
     context.actor.userId !== goal.responsibleUserId
   )
     throw new GoalCommandError(
@@ -435,7 +474,7 @@ function coordinatorTurn(
       'Coordinator Turn authority is unavailable.',
       403
     );
-  return turn;
+  return refusalOnly ? null : turn;
 }
 /** Validates the exact live Coordinator binding before a read can supply shared Goal input. */
 export function requireCoordinatorGoal(
@@ -984,8 +1023,7 @@ function consumeGrant(
   prepared: PreparedControlGoalCommand,
   workOwner?: ScopedAgentTurnOwner
 ): GoalRecord {
-  let reason: string | null =
-    goal.disposition || goal.stopping ? 'The Goal is stopping or terminal.' : null;
+  let reason: string | null = goalAllowsUse(goal) ? null : 'The Goal is stopping or terminal.';
   if (
     prepared.decisions?.contradictory ||
     validateCanonicalLoad(
@@ -1297,7 +1335,7 @@ function applyNativeGoalMutation(
     // A new explicit publication attempt uses the committed outcome without consuming the grant again or restoring an obsolete Plan pointer.
     if (
       id === 'goal.plan.approve' &&
-      !goal.disposition &&
+      goalAllowsUse(goal) &&
       goal.activePlanVersionId === request.governedIntent.planVersionId &&
       request.state === 'resolved' &&
       request.resolution === 'granted' &&
@@ -1668,7 +1706,7 @@ export function applyControlGoalCommand(
       ('threadId' in args && currentGoal.threadId !== args.threadId))
   )
     throw new GoalCommandError('not_found', 'Goal not found.', 404);
-  if (currentGoal) coordinatorTurn(input.context, db, currentGoal);
+  if (currentGoal) coordinatorTurn(input.context, db, currentGoal, input);
   const receipt = input.receipt;
   if (receipt && input.context.assistantHandoff)
     throw new GoalCommandError(
@@ -2358,7 +2396,7 @@ export async function executeGoalOperation<K extends GoalOperationId>(
   }
   if (services.goalDomain && result.goal) {
     try {
-      if (result.goal.disposition) {
+      if (!goalAllowsUse(result.goal)) {
         await services.goalDomain.forActor(context.actor, db).close({
           workspaceId: input.workspaceId,
           goalId,

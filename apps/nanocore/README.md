@@ -4,6 +4,8 @@
 
 NanoHost reserves a fresh Sandbox for a credential-dependent run and does not reuse it. Uncertain credential exposure does not permit warm reuse; see [Vault](../../docs/core/vault.md).
 
+A Goal loses authority to use its domain, Tools and human replies when it enters Stopping. A stopping or cancelled card cannot authorize its Task. Policy withdrawal and terminal disposition may follow later. The Goal owner retains committed results and records a grant invalidated before claim as denied and not executed.
+
 Worker Codex Login delivery, refresh, replacement, and automatic quarantine are unavailable when their native deciding authority cannot be checked. Manual Login quarantine and other locally authorized Vault operations retain their existing Policy and Audit checks.
 
 Knowledge answer integration fixtures must satisfy the accepted answer-sufficiency rule. `knowledge-manager.test.ts` checks a one-term title match and a two-term body match without changing answer assertions. The native Goal fixture asks about the seeded index rather than claiming that an empty notebook contains Goal facts.
