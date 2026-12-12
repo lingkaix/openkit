@@ -232,6 +232,7 @@ import {
   createNativeTaskAdmissionFixture,
 } from '../test-support/native-task-admission.js';
 import { operationRequest } from '../test-support/operation-request.js';
+import { stageTestResidentWorker } from '../test-support/poll-worker.js';
 import { resolveAgentEnvironmentPackage } from '../test-support/prepared-agent-environment.js';
 import { TEST_WORKER_RELEASE_IDENTITY } from '../test-support/release-identity.js';
 import { writeManagedThreadPolicyFixture } from '../test-support/resource-policy.js';
@@ -256,7 +257,7 @@ import {
   TEST_NANOHOST_PHYSICAL_EPOCH,
 } from '../test-support/stock-nanohost-peer.js';
 import { closeTestCoreDb, createTestWorkspaceDb } from '../test-support/store.js';
-import { admitTestThreadRun } from '../test-support/thread-session-report.js';
+import { admitTestThreadRun, admitTestWorkerTurn } from '../test-support/thread-session-report.js';
 import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import { admitPlacementTestMember } from '../test-support/workspace-membership-location.js';
 import { readTestWorkspaceNotebookSelection } from '../test-support/workspace-notebook.js';
@@ -300,6 +301,7 @@ import type { ExecutionJournalRef } from './execution-step-journal.js';
 import { readGoalTaskPolicyContext, requiredTaskTurn } from './goal-task-policy-context.js';
 import { commandInputHash, type IdempotentCommandReceipt } from './idempotent-command.js';
 import { nanoHostStartupDeadline } from './nanohost-attempt-clocks.js';
+import { readResidentWorker } from './nanohost-attempt-records.js';
 import { createNanoHostInitialImageRequest } from './nanohost-effect-identity.js';
 import { getNanoHostRuntimeTarget } from './nanohost-runtime-target-records.js';
 import {
@@ -354,6 +356,7 @@ import {
   WorkerNativeProofValidationError,
 } from './worker-governance-backend.js';
 import {
+  agentSessionCompatibilityKeyFromPackage,
   beginWorkerTurnJournalStep,
   endWorkerTurnJournalStep,
   prepareWorkerTurnContextPackage,
@@ -962,6 +965,41 @@ async function prepareFixtureStorageAttachment(
   } satisfies AdmittedWorkerStorageAttachment;
 }
 
+async function closeModeledParticipantAttempt(coreDb: CoreDb, turnId: string) {
+  const attemptId = testEntityId('attempt', turnId);
+  const operation = attempts.recordSchedulerExecutionOperation(coreDb, {
+    attemptId,
+    operationId: `submit:${turnId}`,
+    submission: true,
+  });
+  attempts.acceptSchedulerExecutionObservation(coreDb, {
+    ...attempts.schedulerExecutionCorrelation(operation),
+    disposition: 'accepted',
+    execution: 'pending',
+    fenceRef: null,
+    outcomeRef: null,
+  });
+  const closing = attempts.markSchedulerExecutionAttemptClosing(coreDb, {
+    attemptId,
+    cause: 'turn-completed',
+  });
+  const proof = {
+    terminalHandoff: true,
+    output: true,
+    evidence: true,
+    outsideWorkspaceCollection: true,
+    integrationDrain: true,
+    routesRevoked: true,
+  } as const;
+  const correlation = attempts.schedulerExecutionCorrelation(closing);
+  const released = await new FakeWorkerGovernanceBackend().release({ ...correlation, proof });
+  attempts.closeSchedulerExecutionAttemptWithFence(coreDb, {
+    correlation,
+    proof,
+    fenceRef: released.fenceRef!,
+  });
+}
+
 /** A Workspace run becomes a native resume source only after its conditional report. */
 async function recordEarlierWorkerRun(
   coreDb: CoreDb,
@@ -1100,46 +1138,82 @@ async function recordNativeResumeFixturePackage(
   }
 }
 
-/**
- * Binds one running Turn and busy AgentSession to a live worker-control package.
- *
- * @param store Product store that owns the Turn and AgentSession.
- * @param gateway Shared worker-control gateway that owns the live package.
- * @param turn Running Turn to bind.
- * @param registeredTurnId Optional gateway Turn lineage used by mismatch checks.
- * @returns Bound AgentSession and package identities.
- */
 async function bindInterruptAttempt(
+  coreDb: CoreDb,
   store: FsStore,
   gateway: WorkerControlGateway,
-  turn: ReturnType<typeof createAssignedTurn>,
-  registeredTurnId = turn.id
-): Promise<{ readonly agentSessionId: string; readonly packageSnapshotId: string }> {
-  const agentSessionId = testEntityId('as', `as_interrupt_${turn.id}`);
+  scenario = 'active'
+) {
+  const workspaceId = 'ws_00000000-0000-7000-8000-000000000001';
+  const threadId = 'th_00000000-0000-7000-8000-000000000001';
+  recordWorkspaceOwnerMembership({ coreDb, workspaceId, ownerUserId: LOCAL_USER_ID });
+  const turn = await store.createTurn(
+    workspaceId,
+    threadId,
+    'Keep the one-shot worker running',
+    { kind: 'user', id: LOCAL_USER_ID },
+    null,
+    { status: 'pending', executorKind: 'worker', agentId: 'agent_codex_host' }
+  );
+  const agentSessionId = testEntityId('as', turn.id);
   const packageSnapshotId = `aepsnap_interrupt_${turn.id}`;
-  await store.createAgentSession({
-    agentId: 'agent_codex_host',
-    createdAt: turn.startedAt ?? '2026-08-12T00:00:00.000Z',
-    environmentPackageSnapshotId: packageSnapshotId,
-    id: agentSessionId,
-    message: null,
-    status: 'busy',
-    threadId: turn.threadId,
-    updatedAt: turn.startedAt ?? '2026-08-12T00:00:00.000Z',
-    workspaceId: workspaceIdForOwner(turn.owner),
-  });
-  await store.updateTurn(turn.id, { agentSessionId });
-  gateway.registerSession({
-    scope: {
+  const attemptId = testEntityId('attempt', turn.id);
+  if (scenario !== 'missing-participant') {
+    await stageTestResidentWorker(coreDb, {
+      workspaceId,
+      threadId,
+      turnId: turn.id,
+      principalId: LOCAL_USER_ID,
+      agentId: 'agent_codex_host',
       agentSessionId,
-      requestId: null,
-      threadId: turn.threadId,
-      turnId: registeredTurnId,
-      workspaceId: workspaceIdForOwner(turn.owner),
-    },
-    snapshotId: packageSnapshotId,
-  } as AgentEnvironmentPackage);
-  return { agentSessionId, packageSnapshotId };
+      packageSnapshotId,
+      occupied: scenario !== 'released-participant',
+    });
+    admitTestWorkerTurn(store, turn, agentSessionId, {
+      attemptId,
+      harnessKind: 'codex',
+      environmentPackageSnapshotId: packageSnapshotId,
+    });
+    const operation = attempts.recordSchedulerExecutionOperation(coreDb, {
+      attemptId,
+      operationId: `submit:${turn.id}`,
+      submission: true,
+    });
+    attempts.acceptSchedulerExecutionObservation(coreDb, {
+      ...attempts.schedulerExecutionCorrelation(operation),
+      disposition: 'accepted',
+      execution: 'pending',
+      fenceRef: null,
+      outcomeRef: null,
+    });
+    if (scenario === 'terminal-turn')
+      await store.updateTurn(turn.id, {
+        completedAt: new Date().toISOString(),
+        status: 'interrupted',
+      });
+  }
+  if (scenario !== 'missing-package-snapshot')
+    gateway.registerSession({
+      scope: {
+        agentSessionId: scenario === 'wrong-launch' ? testEntityId('as', 'other') : agentSessionId,
+        requestId: null,
+        threadId,
+        turnId: scenario === 'lineage-mismatch' ? testEntityId('tu', 'other') : turn.id,
+        workspaceId,
+      },
+      snapshotId:
+        scenario === 'package-snapshot-mismatch' ? `${packageSnapshotId}_other` : packageSnapshotId,
+    } as AgentEnvironmentPackage);
+  return {
+    turn,
+    attemptId,
+    agentSessionId,
+    packageSnapshotId,
+    readParticipant: () =>
+      readAdmittedTestNanoHost(coreDb, (sqlite) =>
+        readResidentWorker(sqlite, { workspaceId, threadId })
+      ),
+  };
 }
 
 /**
@@ -2704,773 +2778,190 @@ describe('WorkerGovernanceTurnExecutor', () => {
     }
   });
 
-  it('reuses compatible continuity without previewing a fresh AgentSession target', async () => {
-    const coreDb = openCommitFixtureCore();
-    const store = await createDemoStore({ dataRoot: coreDb.dataRoot });
-    recordWorkspaceOwnerMembership({
-      coreDb,
-      ownerUserId: LOCAL_USER_ID,
-      workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
-    });
-    const turn = await createAssignedTurn(
-      store,
-      'ws_00000000-0000-7000-8000-000000000001',
-      'th_00000000-0000-7000-8000-000000000001',
-      'Reuse current continuity'
-    );
-    const currentCompatibilityKey = `sha256:${'a'.repeat(64)}`;
-    await store.createAgentSession({
-      agentId: 'agent_codex_host',
-      createdAt: '2026-08-21T00:00:00.000Z',
-      environmentPackageSnapshotId: 'aepsnap-current-continuity',
-      id: 'as_00000000-0000-791f-a5ab-b76cfc7ea9a6',
-      retainedStorage: {
-        storageRef: 'wst_00000000-0000-7ac8-9f6c-13552db6aa87',
-        workSlotRef: workerStorageDefaultWorkSlotRef(
-          workspaceIdForOwner(turn.owner),
-          turn.threadId
-        ),
-      },
-      message: null,
-      policySnapshotId: 'worker_turn_launch_policy',
-      sessionCompatibilityKey: currentCompatibilityKey,
-      status: 'idle',
-      threadId: turn.threadId,
-      updatedAt: '2026-08-21T00:00:00.000Z',
-      workspaceId: workspaceIdForOwner(turn.owner),
-      workspaceRoots: [],
-    });
-    await recordNativeResumeFixturePackage(
-      coreDb,
-      store,
-      'as_00000000-0000-791f-a5ab-b76cfc7ea9a6'
-    );
-    const backend = new FakeWorkerGovernanceBackend();
-    const prepareContinuity = vi.fn(async () => 'reusable' as const);
-    Object.assign(backend, { prepareAgentSessionContinuity: prepareContinuity });
-    const executor = new WorkerGovernanceTurnExecutor({
-      // Keep the existing deterministic fixture clock across the native owner boundary.
-      now: () => new Date().toISOString(),
-      backend,
-      coreDb,
-    });
-    const preview = vi.fn((agentSessionId: string) => {
-      if (agentSessionId !== 'as_00000000-0000-791f-a5ab-b76cfc7ea9a6') {
-        throw new Error('Fresh target must not be previewed for compatible reuse.');
-      }
-      return currentCompatibilityKey;
-    });
-    Object.assign(executor, { previewAgentSessionCompatibilityKey: preview });
-
-    await expect(
-      executor.prepareAgentSessionForTurn(store, {
-        agentSetup: createTestAgentSetup(),
-        freshAgentSessionId: 'as_00000000-0000-70e6-b62c-84b76dd2d61f',
-        requestId: 'req-reuse-continuity',
-        turn,
-        turnInput: 'Reuse current continuity',
-        workspaceRoots: [],
-      })
-    ).resolves.toEqual({
-      agentSessionId: 'as_00000000-0000-791f-a5ab-b76cfc7ea9a6',
-      currentAgentSession: {
-        agentId: 'agent_codex_host',
-        id: 'as_00000000-0000-791f-a5ab-b76cfc7ea9a6',
-        policySnapshotId: 'worker_turn_launch_policy',
-        sessionCompatibilityKey: currentCompatibilityKey,
-        stale: false,
-        status: 'idle',
-        updatedAt: '2026-08-21T00:00:00.000Z',
-      },
-      replacementRequired: false,
-      sessionCompatibilityKey: currentCompatibilityKey,
-    });
-    expect(preview).toHaveBeenCalledTimes(1);
-    expect(prepareContinuity).toHaveBeenCalledTimes(2);
-    expect(prepareContinuity.mock.calls[0]?.[0]).not.toHaveProperty('environmentPackage');
-    expect(prepareContinuity.mock.calls[1]?.[0]).toHaveProperty('environmentPackage');
-    expect(prepareContinuity).toHaveBeenCalledWith(expect.objectContaining({ reuseAllowed: true }));
-  });
-
-  it('previews a fresh target before closing runtime-incompatible continuity', async () => {
-    const coreDb = openCommitFixtureCore();
-    const store = await createDemoStore({ dataRoot: coreDb.dataRoot });
-    recordWorkspaceOwnerMembership({
-      coreDb,
-      ownerUserId: LOCAL_USER_ID,
-      workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
-    });
-    const turn = await createAssignedTurn(
-      store,
-      'ws_00000000-0000-7000-8000-000000000001',
-      'th_00000000-0000-7000-8000-000000000001',
-      'Replace current continuity'
-    );
-    const currentCompatibilityKey = `sha256:${'b'.repeat(64)}`;
-    await store.createAgentSession({
-      agentId: 'agent_codex_host',
-      createdAt: '2026-08-21T00:00:00.000Z',
-      environmentPackageSnapshotId: 'aepsnap-runtime-incompatible',
-      id: 'as_00000000-0000-7cba-9aba-f054b08da113',
-      message: null,
-      policySnapshotId: 'worker_turn_launch_policy',
-      sessionCompatibilityKey: currentCompatibilityKey,
-      status: 'idle',
-      threadId: turn.threadId,
-      updatedAt: '2026-08-21T00:00:00.000Z',
-      workspaceId: workspaceIdForOwner(turn.owner),
-      workspaceRoots: [],
-    });
-    await recordNativeResumeFixturePackage(
-      coreDb,
-      store,
-      'as_00000000-0000-7cba-9aba-f054b08da113'
-    );
-    const backend = new FakeWorkerGovernanceBackend();
-    const prepareContinuity = vi.fn(async () => 'replacement-required' as const);
-    Object.assign(backend, { prepareAgentSessionContinuity: prepareContinuity });
-    const executor = new WorkerGovernanceTurnExecutor({
-      // Keep the existing deterministic fixture clock across the native owner boundary.
-      now: () => new Date().toISOString(),
-      backend,
-      coreDb,
-    });
-    Object.assign(executor, {
-      previewAgentSessionCompatibilityKey: (agentSessionId: string) => {
-        if (agentSessionId === 'as_00000000-0000-79f4-a228-8748c8f8333f') {
-          throw new Error('Fresh target preview failed.');
-        }
-        return currentCompatibilityKey;
-      },
-    });
-
-    await expect(
-      executor.prepareAgentSessionForTurn(store, {
-        agentSetup: createTestAgentSetup(),
-        freshAgentSessionId: 'as_00000000-0000-79f4-a228-8748c8f8333f',
-        requestId: 'req-runtime-incompatible',
-        turn,
-        turnInput: 'Replace current continuity',
-        workspaceRoots: [],
-      })
-    ).rejects.toThrow('Fresh target preview failed.');
-    expect(prepareContinuity).toHaveBeenCalledTimes(2);
-    expect(prepareContinuity.mock.calls[0]?.[0]).not.toHaveProperty('environmentPackage');
-    expect(prepareContinuity.mock.calls[1]?.[0]).toHaveProperty('environmentPackage');
-    expect(prepareContinuity).toHaveBeenCalledWith(expect.objectContaining({ reuseAllowed: true }));
-    expect(store.getAgentSession('as_00000000-0000-7cba-9aba-f054b08da113').status).toBe('idle');
-  });
-
-  it.each(['normal'] as const)(
-    'orders replacement after fresh compatibility and runtime revalidation: %s',
-    async (order) => {
+  it.each([
+    'reuse',
+    'preview failure',
+    'replacement-required',
+    'sandbox-replacement-required',
+    'refused close',
+    'surviving handle',
+    'occupied',
+    'wrong launch',
+    'foreign Thread',
+    'absent',
+    'missing attachment',
+  ] as const)(
+    'previews and revalidates the released participant before replacement: %s',
+    async (scenario) => {
       const coreDb = openCommitFixtureCore();
       const store = await createDemoStore({ dataRoot: coreDb.dataRoot });
-      recordWorkspaceOwnerMembership({
-        coreDb,
-        ownerUserId: LOCAL_USER_ID,
-        workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
-      });
-      const turn = await createAssignedTurn(
-        store,
-        'ws_00000000-0000-7000-8000-000000000001',
-        'th_00000000-0000-7000-8000-000000000001',
-        'Commit current replacement'
+      const workspaceId = 'ws_00000000-0000-7000-8000-000000000001';
+      const threadId = 'th_00000000-0000-7000-8000-000000000001';
+      recordWorkspaceOwnerMembership({ coreDb, workspaceId, ownerUserId: LOCAL_USER_ID });
+      const launchId = testEntityId('as', 'predecessor');
+      const prior = await recordEarlierWorkerRun(coreDb, store, launchId);
+      const currentKey = agentSessionCompatibilityKeyFromPackage(prior.environmentPackage);
+      const freshId = testEntityId('as', 'successor');
+      const current = () =>
+        readAdmittedTestNanoHost(coreDb, (sqlite) => readResidentWorker(sqlite, prior));
+      if (scenario !== 'absent') {
+        await stageTestResidentWorker(coreDb, {
+          workspaceId,
+          threadId,
+          principalId: LOCAL_USER_ID,
+          agentId: 'agent_codex_host',
+          agentSessionId: launchId,
+          turnId: prior.turnId,
+          packageSnapshotId: prior.environmentPackage.snapshotId,
+          occupied: scenario === 'occupied',
+          attachStorage: scenario !== 'missing attachment',
+        });
+      }
+      if (scenario !== 'absent' && scenario !== 'occupied')
+        await closeModeledParticipantAttempt(coreDb, prior.turnId);
+      const activeThread =
+        scenario === 'foreign Thread'
+          ? (await store.createThread(workspaceId, 'Independent work')).id
+          : threadId;
+      const turnInput = 'Continue Worker';
+      const turn = await store.createTurn(
+        workspaceId,
+        activeThread,
+        turnInput,
+        { kind: 'user', id: LOCAL_USER_ID },
+        null,
+        { agentId: 'agent_codex_host', executorKind: 'worker', status: 'pending' }
       );
-      const currentCompatibilityKey = `sha256:${'c'.repeat(64)}`;
-      const freshCompatibilityKey = `sha256:${'d'.repeat(64)}`;
-      const predecessorId = 'as_00000000-0000-75a9-97fd-a29b9a328dc9';
-      await store.createAgentSession({
-        agentId: 'agent_codex_host',
-        createdAt: '2026-08-21T00:00:00.000Z',
-        id: predecessorId,
-        message: null,
-        policySnapshotId: 'worker_turn_launch_policy',
-        sessionCompatibilityKey: `sha256:${'e'.repeat(64)}`,
-        status: 'idle',
-        threadId: turn.threadId,
-        updatedAt: '2026-08-21T00:00:00.000Z',
-        workspaceId: workspaceIdForOwner(turn.owner),
-      });
-      const events: string[] = [];
-      const inspected = Promise.withResolvers<void>();
-      const continueInspection = Promise.withResolvers<void>();
-      let committing = false;
-      const backend = new FakeWorkerGovernanceBackend();
-      Object.assign(backend, {
-        prepareAgentSessionContinuity: vi.fn(async (input: { readonly reuseAllowed: boolean }) => {
-          if (committing && order !== 'normal') {
-            inspected.resolve();
-            if (order === 'expiry first') await continueInspection.promise;
-            return 'absent' as const;
-          }
-          events.push(input.reuseAllowed ? 'runtime-inspect' : 'runtime-close');
-          return input.reuseAllowed ? ('replacement-required' as const) : ('closed' as const);
-        }),
-      });
-      const executor = new WorkerGovernanceTurnExecutor({
-        fileAdmission: new FileStorageAdmission(coreDb.dataRoot, () => 0n),
-        backend,
-        coreDb,
-        readNanoHostEnvironment: await readCommitFixtureEnvironment(coreDb),
-        now: () => '2026-08-21T00:00:05.000Z',
-      });
-      Object.assign(executor, {
-        previewAgentSessionCompatibilityKey: (agentSessionId: string) => {
-          if (agentSessionId === 'as_00000000-0000-711f-a15e-8795d586ac33') {
-            events.push('fresh-preview');
-            return freshCompatibilityKey;
-          }
-          return currentCompatibilityKey;
-        },
-      });
       const preparation = {
         agentSetup: createTestAgentSetup(),
-        freshAgentSessionId: 'as_00000000-0000-711f-a15e-8795d586ac33',
+        freshAgentSessionId: freshId,
         requestId: 'req-commit-replacement',
         turn,
-        turnInput: 'Commit current replacement',
+        turnInput,
         workspaceCwd: null,
         workspaceRoots: [],
       };
-      const prepared = await executor.prepareAgentSessionForTurn(store, preparation);
-      const historyBeforeCommit = store.listThreadTurns(
-        workspaceIdForOwner(turn.owner),
-        turn.threadId
-      );
-
-      expect(store.getAgentSession(predecessorId).status).toBe('idle');
-      const attemptId = 'attempt_00000000-0000-74a5-b1b6-1b22c61c5626';
-      acquireCommitFixtureAttempt(coreDb, preparation, attemptId);
-      const sweep = () =>
-        runSchedulerRecoveryMaintenance(coreDb, {
-          store,
-          executionBackend: executor.executionBackend,
-          now: () => new Date(Date.now() + 3 * 60 * 60 * 1000).toISOString(),
-          projectRecoveredTurn: async () => ({ status: 'failed' }),
-        });
-      const enteredWrite = Promise.withResolvers<void>();
-      const continueWrite = Promise.withResolvers<void>();
-      const update = store.updateAgentSession.bind(store);
-      const write = vi.spyOn(store, 'updateAgentSession');
-      if (order === 'publication first')
-        write.mockImplementationOnce(async (...args) => {
-          enteredWrite.resolve();
-          await continueWrite.promise;
-          return update(...args);
-        });
-      committing = true;
-      const commit = executor.commitPreparedAgentSessionForTurn(store, {
-        attemptId,
-        prepared,
-        preparation,
-      });
-      const result = commit.catch((error: unknown) => error);
-      try {
-        if (order === 'expiry first') {
-          await waitForCommitFixtureHook(inspected.promise, commit, 'continuity inspection');
-          await sweep();
-          expect(attempts.requireSchedulerExecutionAttempt(coreDb, attemptId)).toMatchObject({
-            phase: 'closed',
-            disposition: 'not_accepted',
-            operationId: null,
-            terminalCause: 'preparation-deadline',
-          });
-          continueInspection.resolve();
-          expect(await result).toMatchObject({ code: 'worker_preparation_failed' });
-          expect(write).not.toHaveBeenCalled();
-          expect(store.getAgentSession(predecessorId).status).toBe('idle');
-          return;
-        }
-        if (order === 'publication first') {
-          await waitForCommitFixtureHook(enteredWrite.promise, commit, 'Session publication');
-          const expiryStarted = Promise.withResolvers<void>();
-          const mark = nativeExecutionAttempts.markSchedulerExecutionAttemptClosing;
-          const closing = vi
-            .spyOn(nativeExecutionAttempts, 'markSchedulerExecutionAttemptClosing')
-            .mockImplementationOnce((...args) => {
-              expiryStarted.resolve();
-              return mark(...args);
-            });
-          const expiring = sweep();
-          try {
-            await waitForCommitFixtureHook(expiryStarted.promise, expiring, 'expiry');
-            expect(attempts.requireSchedulerExecutionAttempt(coreDb, attemptId).phase).toBe('open');
-            expect(store.getAgentSession(predecessorId).status).toBe('idle');
-          } finally {
-            continueWrite.resolve();
-            await expiring;
-            closing.mockRestore();
+      const before = store.listThreadTurns(workspaceId, threadId);
+      const actions: string[] = [];
+      let visible = scenario !== 'absent';
+      const inspect = vi.fn(
+        async (input: {
+          agentSessionId: string;
+          reuseAllowed: boolean;
+          environmentPackage?: unknown;
+        }) => {
+          if (input.agentSessionId === freshId) return 'absent' as const;
+          expect(input.agentSessionId).toBe(launchId);
+          if (input.reuseAllowed) {
+            actions.push(input.environmentPackage ? 'inspect' : 'proof');
+            if (scenario === 'reuse' || scenario === 'missing attachment')
+              return 'reusable' as const;
+            return scenario === 'sandbox-replacement-required'
+              ? ('sandbox-replacement-required' as const)
+              : ('replacement-required' as const);
           }
-          expect(attempts.requireSchedulerExecutionAttempt(coreDb, attemptId).phase).toBe('closed');
-        } else {
-          await commit;
-          expect(events.indexOf('fresh-preview')).toBeLessThan(events.indexOf('runtime-close'));
-        }
-
-        expect(store.getAgentSession(predecessorId)).toMatchObject({
-          status: 'closed',
-          updatedAt: '2026-08-21T00:00:05.000Z',
-        });
-        expect(store.listThreadTurns(workspaceIdForOwner(turn.owner), turn.threadId)).toEqual(
-          historyBeforeCommit
-        );
-      } finally {
-        continueInspection.resolve();
-        continueWrite.resolve();
-        await result;
-        write.mockRestore();
-      }
-    }
-  );
-
-  it('selects a fresh AgentSession without local close for restart-unproved Sandbox continuity', async () => {
-    const coreDb = openCommitFixtureCore();
-    const store = await createDemoStore({ dataRoot: coreDb.dataRoot });
-    recordWorkspaceOwnerMembership({
-      coreDb,
-      ownerUserId: LOCAL_USER_ID,
-      workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
-    });
-    const turn = await createAssignedTurn(
-      store,
-      'ws_00000000-0000-7000-8000-000000000001',
-      'th_00000000-0000-7000-8000-000000000001',
-      'Replace restart continuity'
-    );
-    const currentCompatibilityKey = `sha256:${'1'.repeat(64)}`;
-    const freshCompatibilityKey = `sha256:${'2'.repeat(64)}`;
-    await store.createAgentSession({
-      agentId: 'agent_codex_host',
-      createdAt: '2026-09-06T00:00:00.000Z',
-      id: 'as_00000000-0000-7fc2-9af3-27b4c5ffdc57',
-      message: null,
-      policySnapshotId: 'worker_turn_launch_policy',
-      sessionCompatibilityKey: currentCompatibilityKey,
-      status: 'idle',
-      threadId: turn.threadId,
-      updatedAt: '2026-09-06T00:00:00.000Z',
-      workspaceId: workspaceIdForOwner(turn.owner),
-    });
-    const backend = new FakeWorkerGovernanceBackend();
-    let finishRetirement!: () => void;
-    const retirement = new Promise<void>((resolve) => {
-      finishRetirement = resolve;
-    });
-    let retirementEntered!: () => void;
-    const enteredRetirement = new Promise<void>((resolve) => {
-      retirementEntered = resolve;
-    });
-    const continuity = vi.fn(async (input: { readonly reuseAllowed: boolean }) => {
-      if (input.reuseAllowed) return 'sandbox-replacement-required' as const;
-      retirementEntered();
-      await retirement;
-      return 'closed' as const;
-    });
-    Object.assign(backend, { prepareAgentSessionContinuity: continuity });
-    const executor = new WorkerGovernanceTurnExecutor({
-      fileAdmission: new FileStorageAdmission(coreDb.dataRoot, () => 0n),
-      backend,
-      coreDb,
-      readNanoHostEnvironment: await readCommitFixtureEnvironment(coreDb),
-      now: () => '2026-09-06T00:00:01.000Z',
-    });
-    Object.assign(executor, {
-      previewAgentSessionCompatibilityKey: (agentSessionId: string) =>
-        agentSessionId === 'as_00000000-0000-7fc2-9af3-27b4c5ffdc57'
-          ? currentCompatibilityKey
-          : freshCompatibilityKey,
-    });
-    const preparation = {
-      agentSetup: createTestAgentSetup(),
-      freshAgentSessionId: 'as_00000000-0000-7a6e-a184-d07865d6aefc',
-      requestId: 'req-restart-unproved',
-      turn,
-      turnInput: 'Replace restart continuity',
-      workspaceCwd: null,
-      workspaceRoots: [],
-    };
-    const historyBefore = store.listThreadTurns(workspaceIdForOwner(turn.owner), turn.threadId);
-
-    const prepared = await executor.prepareAgentSessionForTurn(store, preparation);
-    expect(prepared).toMatchObject({
-      agentSessionId: 'as_00000000-0000-7a6e-a184-d07865d6aefc',
-      replacementRequired: true,
-      sessionCompatibilityKey: freshCompatibilityKey,
-    });
-    acquireCommitFixtureAttempt(
-      coreDb,
-      preparation,
-      'attempt_00000000-0000-7823-97bd-21129e482327'
-    );
-    const committed = executor.commitPreparedAgentSessionForTurn(store, {
-      attemptId: 'attempt_00000000-0000-7823-97bd-21129e482327',
-      prepared,
-      preparation,
-    });
-    await waitForCommitFixtureHook(enteredRetirement, committed, 'retirement');
-
-    expect(continuity).toHaveBeenCalledTimes(4);
-    expect(continuity.mock.calls.map(([input]) => input.reuseAllowed)).toEqual([
-      true,
-      true,
-      true,
-      false,
-    ]);
-    expect(store.getAgentSession('as_00000000-0000-7fc2-9af3-27b4c5ffdc57').status).toBe('idle');
-    expect(() => store.getAgentSession('as_00000000-0000-7a6e-a184-d07865d6aefc')).toThrow();
-    finishRetirement();
-    await committed;
-    expect(store.getAgentSession('as_00000000-0000-7fc2-9af3-27b4c5ffdc57')).toMatchObject({
-      status: 'closed',
-      updatedAt: '2026-09-06T00:00:01.000Z',
-    });
-    expect(() => store.getAgentSession('as_00000000-0000-7a6e-a184-d07865d6aefc')).toThrow();
-    expect(store.listThreadTurns(workspaceIdForOwner(turn.owner), turn.threadId)).toEqual(
-      historyBefore
-    );
-  });
-
-  it.each(['failed', 'interrupted', 'closed'] as const)(
-    'retires a %s predecessor binding after admission without rewriting Core history',
-    async (status) => {
-      const coreDb = openCommitFixtureCore();
-      const store = await createDemoStore({ dataRoot: coreDb.dataRoot });
-      recordWorkspaceOwnerMembership({
-        coreDb,
-        ownerUserId: LOCAL_USER_ID,
-        workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
-      });
-      const turn = await createAssignedTurn(
-        store,
-        'ws_00000000-0000-7000-8000-000000000001',
-        'th_00000000-0000-7000-8000-000000000001',
-        'Admit successor after terminal'
-      );
-      const predecessorCompatibilityKey = `sha256:${'a'.repeat(64)}`;
-      const freshCompatibilityKey = `sha256:${'b'.repeat(64)}`;
-      await store.createAgentSession({
-        agentId: 'agent_codex_host',
-        createdAt: '2026-08-20T00:00:00.000Z',
-        id: 'as_00000000-0000-76e6-8620-bbbc702707cb',
-        message: null,
-        policySnapshotId: 'worker_turn_launch_policy',
-        sessionCompatibilityKey: predecessorCompatibilityKey,
-        status: 'failed',
-        threadId: turn.threadId,
-        updatedAt: '2026-08-20T00:00:00.000Z',
-        workspaceId: workspaceIdForOwner(turn.owner),
-      });
-      await store.createAgentSession({
-        agentId: 'agent_codex_host',
-        createdAt: '2026-08-21T00:00:00.000Z',
-        id: 'as_00000000-0000-7fab-94ef-b9e0d894e72e',
-        message: null,
-        policySnapshotId: 'worker_turn_launch_policy',
-        sessionCompatibilityKey: predecessorCompatibilityKey,
-        status,
-        threadId: turn.threadId,
-        updatedAt: '2026-08-21T00:00:00.000Z',
-        workspaceId: workspaceIdForOwner(turn.owner),
-      });
-      const events: string[] = [];
-      let finishClose!: () => void;
-      const closeGate = new Promise<void>((resolve) => {
-        finishClose = resolve;
-      });
-      let closeEntered!: () => void;
-      const enteredClose = new Promise<void>((resolve) => {
-        closeEntered = resolve;
-      });
-      const continuity = vi.fn(
-        async (input: { readonly agentSessionId: string; readonly reuseAllowed: boolean }) => {
-          events.push(
-            input.reuseAllowed ? `inspect:${input.agentSessionId}` : `close:${input.agentSessionId}`
-          );
-          if (input.agentSessionId !== 'as_00000000-0000-7fab-94ef-b9e0d894e72e') {
-            throw new Error('Fresh identity must not inspect the blocking Thread binding.');
-          }
-          if (input.reuseAllowed) return 'replacement-required' as const;
-          closeEntered();
-          await closeGate;
+          actions.push('retire');
+          if (scenario === 'refused close') return 'replacement-required' as const;
+          if (scenario !== 'surviving handle') visible = false;
           return 'closed' as const;
         }
       );
-      const backend = new FakeWorkerGovernanceBackend();
-      Object.assign(backend, {
-        prepareAgentSessionContinuity: continuity,
-        readThreadAgentSessionBinding: (input: {
-          readonly threadId: string;
-          readonly workspaceId: string;
-        }) =>
-          input.threadId === turn.threadId && input.workspaceId === workspaceIdForOwner(turn.owner)
-            ? { agentSessionId: 'as_00000000-0000-7fab-94ef-b9e0d894e72e' }
+      const backend = Object.assign(new FakeWorkerGovernanceBackend(), {
+        prepareAgentSessionContinuity: inspect,
+        readThreadAgentSessionBinding: (scope: { threadId: string }) =>
+          visible && scope.threadId === threadId
+            ? { agentSessionId: scenario === 'wrong launch' ? freshId : launchId }
             : null,
       });
       const executor = new WorkerGovernanceTurnExecutor({
-        fileAdmission: new FileStorageAdmission(coreDb.dataRoot, () => 0n),
+        coreDb,
         backend,
-        coreDb,
+        fileAdmission: new FileStorageAdmission(coreDb.dataRoot, () => 0n),
         readNanoHostEnvironment: await readCommitFixtureEnvironment(coreDb),
-        now: () => '2026-09-17T00:00:01.000Z',
-      });
-      Object.assign(executor, {
-        previewAgentSessionCompatibilityKey: (agentSessionId: string) =>
-          agentSessionId === 'as_00000000-0000-707a-86f5-c13a3ae6100e'
-            ? freshCompatibilityKey
-            : predecessorCompatibilityKey,
-      });
-      const preparation = {
-        agentSetup: createTestAgentSetup(),
-        freshAgentSessionId: 'as_00000000-0000-707a-86f5-c13a3ae6100e',
-        requestId: 'req-terminal-predecessor',
-        turn,
-        turnInput: 'Admit successor after terminal',
-        workspaceCwd: null,
-        workspaceRoots: [],
-      };
-      const historyBefore = store.listThreadTurns(workspaceIdForOwner(turn.owner), turn.threadId);
-      const prepared = await executor.prepareAgentSessionForTurn(store, preparation);
-      expect(prepared).toMatchObject({
-        agentSessionId: 'as_00000000-0000-707a-86f5-c13a3ae6100e',
-        currentAgentSession: { id: 'as_00000000-0000-7fab-94ef-b9e0d894e72e', status },
-        replacementRequired: true,
-        sessionCompatibilityKey: freshCompatibilityKey,
-      });
-      acquireCommitFixtureAttempt(
-        coreDb,
-        preparation,
-        'attempt_00000000-0000-7548-b3ef-e2dc1ffdc7cd'
-      );
-      const committed = executor.commitPreparedAgentSessionForTurn(store, {
-        attemptId: 'attempt_00000000-0000-7548-b3ef-e2dc1ffdc7cd',
-        prepared,
-        preparation,
-      });
-      await waitForCommitFixtureHook(enteredClose, committed, 'predecessor close');
-      expect(events).toEqual([
-        'inspect:as_00000000-0000-7fab-94ef-b9e0d894e72e',
-        'inspect:as_00000000-0000-7fab-94ef-b9e0d894e72e',
-        'inspect:as_00000000-0000-7fab-94ef-b9e0d894e72e',
-        'close:as_00000000-0000-7fab-94ef-b9e0d894e72e',
-      ]);
-      expect(store.getAgentSession('as_00000000-0000-7fab-94ef-b9e0d894e72e').status).toBe(status);
-      expect(store.getAgentSession('as_00000000-0000-76e6-8620-bbbc702707cb').status).toBe(
-        'failed'
-      );
-      expect(() => store.getAgentSession('as_00000000-0000-707a-86f5-c13a3ae6100e')).toThrow();
-      finishClose();
-      await committed;
-      expect(store.getAgentSession('as_00000000-0000-7fab-94ef-b9e0d894e72e')).toMatchObject({
-        status,
-        updatedAt: '2026-08-21T00:00:00.000Z',
-      });
-      expect(store.getAgentSession('as_00000000-0000-76e6-8620-bbbc702707cb').status).toBe(
-        'failed'
-      );
-      expect(() => store.getAgentSession('as_00000000-0000-707a-86f5-c13a3ae6100e')).toThrow();
-      expect(store.listThreadTurns(workspaceIdForOwner(turn.owner), turn.threadId)).toEqual(
-        historyBefore
-      );
-    }
-  );
-
-  it.each([
-    {
-      name: 'active Turn',
-      expected: 'thread_busy',
-      setup: 'active' as const,
-    },
-    {
-      name: 'foreign Thread',
-      expected: null,
-      setup: 'foreign' as const,
-    },
-    {
-      name: 'refused close',
-      expected: 'The worker backend did not retire predecessor AgentSession continuity.',
-      setup: 'refused' as const,
-    },
-    {
-      name: 'absent binding',
-      expected: null,
-      setup: 'absent' as const,
-    },
-  ])(
-    'keeps the uniqueness barrier for a $name predecessor binding',
-    async ({ expected, setup }) => {
-      const coreDb = openCommitFixtureCore();
-      const store = await createDemoStore({ dataRoot: coreDb.dataRoot });
-      recordWorkspaceOwnerMembership({
-        coreDb,
-        ownerUserId: LOCAL_USER_ID,
-        workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
-      });
-      const predecessorTurn = await createAssignedTurn(
-        store,
-        'ws_00000000-0000-7000-8000-000000000001',
-        'th_00000000-0000-7000-8000-000000000001',
-        'Terminal predecessor work'
-      );
-      await store.createThread(
-        workspaceIdForOwner(predecessorTurn.owner),
-        'Foreign thread',
-        testEntityId('th', 'th_00000000-0000-78ce-b458-8347d12d1da2')
-      );
-      // These rows inspect a historical binding; its preceding Turn has already ended.
-      // The active row deliberately retains its conflicting live setup for owner adjudication.
-      if (setup !== 'active')
-        await store.completeTurn(predecessorTurn.id, {
-          status: 'completed',
-          completedAt: '2026-08-21T00:00:00.000Z',
-        });
-      if (setup === 'active') {
-        const refusedTurnId = testEntityId('tu', 'tu_active_barrier_refused');
-        try {
-          await expect(
-            createAssignedTurn(
-              store,
-              workspaceIdForOwner(predecessorTurn.owner),
-              predecessorTurn.threadId,
-              'Keep predecessor barrier',
-              refusedTurnId
-            )
-          ).rejects.toMatchObject({
-            code: expected,
-            status: 409,
-          });
-          expect(() => store.getTurnById(refusedTurnId)).toThrow();
-          expect(
-            store.listThreadTurns(
-              workspaceIdForOwner(predecessorTurn.owner),
-              predecessorTurn.threadId
-            )
-          ).toEqual([predecessorTurn]);
-        } finally {
-          coreDb.sqlite.close();
-        }
-        return;
-      }
-      const turn = await createAssignedTurn(
-        store,
-        'ws_00000000-0000-7000-8000-000000000001',
-        'th_00000000-0000-7000-8000-000000000001',
-        'Keep predecessor barrier'
-      );
-      const foreignTurn = await createAssignedTurn(
-        store,
-        'ws_00000000-0000-7000-8000-000000000001',
-        testEntityId('th', 'th_00000000-0000-78ce-b458-8347d12d1da2'),
-        'Foreign thread work'
-      );
-      await store.createAgentSession({
-        agentId: 'agent_codex_host',
-        createdAt: '2026-08-21T00:00:00.000Z',
-        id: 'as_00000000-0000-7c02-b5f7-4874fb86e258',
-        message: null,
-        policySnapshotId: 'worker_turn_launch_policy',
-        sessionCompatibilityKey: `sha256:${'c'.repeat(64)}`,
-        status: 'failed',
-        threadId: turn.threadId,
-        updatedAt: '2026-08-21T00:00:00.000Z',
-        workspaceId: workspaceIdForOwner(turn.owner),
-      });
-      await store.createAgentSession({
-        agentId: 'agent_codex_host',
-        createdAt: '2026-08-21T00:00:00.000Z',
-        id: 'as_00000000-0000-7d42-80d7-a2a6e6461331',
-        message: null,
-        policySnapshotId: 'worker_turn_launch_policy',
-        sessionCompatibilityKey: `sha256:${'c'.repeat(64)}`,
-        status: 'failed',
-        threadId: foreignTurn.threadId,
-        updatedAt: '2026-08-21T00:00:00.000Z',
-        workspaceId: workspaceIdForOwner(turn.owner),
-      });
-      const inspected = new Set<string>();
-      const continuity = vi.fn(
-        async (input: { readonly agentSessionId: string; readonly reuseAllowed: boolean }) => {
-          inspected.add(input.agentSessionId);
-          if (input.agentSessionId === 'as_00000000-0000-7d42-80d7-a2a6e6461331') {
-            throw new Error('Foreign Thread binding must not be closed.');
-          }
-          if (!input.reuseAllowed) {
-            return setup === 'refused' ? ('replacement-required' as const) : ('closed' as const);
-          }
-          return input.agentSessionId === 'as_00000000-0000-7c02-b5f7-4874fb86e258'
-            ? ('replacement-required' as const)
-            : ('absent' as const);
-        }
-      );
-      const backend = new FakeWorkerGovernanceBackend();
-      Object.assign(backend, {
-        prepareAgentSessionContinuity: continuity,
-        readThreadAgentSessionBinding: (input: {
-          readonly threadId: string;
-          readonly workspaceId: string;
-        }) =>
-          setup === 'foreign' ||
-          setup === 'absent' ||
-          input.threadId !== turn.threadId ||
-          input.workspaceId !== workspaceIdForOwner(turn.owner)
-            ? null
-            : { agentSessionId: 'as_00000000-0000-7c02-b5f7-4874fb86e258' },
-      });
-      const executor = new WorkerGovernanceTurnExecutor({
-        // Keep the existing deterministic fixture clock across the native owner boundary.
         now: () => new Date().toISOString(),
-        fileAdmission: new FileStorageAdmission(coreDb.dataRoot, () => 0n),
-        backend,
-        coreDb,
-        readNanoHostEnvironment: await readCommitFixtureEnvironment(coreDb),
       });
+      const freshKey = `sha256:${'a'.repeat(64)}`;
       Object.assign(executor, {
-        previewAgentSessionCompatibilityKey: () => `sha256:${'d'.repeat(64)}`,
+        previewAgentSessionCompatibilityKey: (id: string) => {
+          if (id === launchId) return currentKey;
+          actions.push('fresh-preview');
+          if (scenario === 'preview failure') throw new Error('Fresh target preview failed.');
+          return freshKey;
+        },
       });
-      const preparation = {
-        agentSetup: createTestAgentSetup(),
-        freshAgentSessionId: 'as_00000000-0000-71ae-8648-806573339092',
-        requestId: 'req-terminal-barrier',
-        turn,
-        turnInput: 'Keep predecessor barrier',
-        workspaceCwd: null,
-        workspaceRoots: [],
-      };
-      if (expected && setup !== 'refused') {
-        await expect(executor.prepareAgentSessionForTurn(store, preparation)).rejects.toThrow(
-          expected
+      const prepared = executor.prepareAgentSessionForTurn(store, preparation);
+      if (scenario === 'occupied' || scenario === 'wrong launch') {
+        await expect(prepared).rejects.toMatchObject({ code: 'recovery_required' });
+        expect(inspect).not.toHaveBeenCalled();
+      } else if (scenario === 'preview failure' || scenario === 'missing attachment') {
+        await expect(prepared).rejects.toThrow(
+          scenario === 'preview failure'
+            ? 'Fresh target preview failed.'
+            : 'no proven retained-storage attachment'
         );
+        expect(actions).toEqual(
+          scenario === 'preview failure'
+            ? ['proof', 'inspect', 'fresh-preview']
+            : ['proof', 'inspect']
+        );
+        expect(current()).toMatchObject({ id: launchId, state: 'claimed', occupiedTurnId: null });
       } else {
-        const prepared = await executor.prepareAgentSessionForTurn(store, preparation);
-        if (setup === 'foreign' || setup === 'absent') {
-          expect(prepared).toMatchObject({
-            agentSessionId: 'as_00000000-0000-71ae-8648-806573339092',
+        const result = await prepared;
+        if (scenario === 'absent' || scenario === 'foreign Thread') {
+          expect(result).toMatchObject({
+            agentSessionId: freshId,
             currentAgentSession: null,
             replacementRequired: false,
           });
-          expect(inspected.has('as_00000000-0000-7c02-b5f7-4874fb86e258')).toBe(false);
+          expect(actions).toEqual(['fresh-preview']);
+        } else if (scenario === 'reuse') {
+          expect(result).toMatchObject({
+            agentSessionId: launchId,
+            currentAgentSession: {
+              id: launchId,
+              runId: testEntityId('attempt', prior.turnId),
+              agentId: 'agent_codex_host',
+              state: 'claimed',
+              sessionCompatibilityKey: currentKey,
+            },
+            replacementRequired: false,
+            sessionCompatibilityKey: currentKey,
+          });
+          expect(actions).toEqual(['proof', 'inspect']);
         } else {
-          acquireCommitFixtureAttempt(
-            coreDb,
+          expect(result).toMatchObject({
+            agentSessionId: freshId,
+            replacementRequired: true,
+            sessionCompatibilityKey: freshKey,
+            currentAgentSession: { id: launchId, state: 'claimed' },
+          });
+          expect(actions).toEqual(['proof', 'inspect', 'fresh-preview']);
+          const attemptId = testEntityId('attempt', turn.id);
+          acquireCommitFixtureAttempt(coreDb, preparation, attemptId);
+          const commit = executor.commitPreparedAgentSessionForTurn(store, {
+            attemptId,
             preparation,
-            'attempt_00000000-0000-7148-b694-bdb11088fcb7'
-          );
-          await expect(
-            executor.commitPreparedAgentSessionForTurn(store, {
-              attemptId: 'attempt_00000000-0000-7148-b694-bdb11088fcb7',
-              prepared,
-              preparation,
-            })
-          ).rejects.toThrow(expected);
+            prepared: result,
+          });
+          if (scenario === 'refused close' || scenario === 'surviving handle') {
+            await expect(commit).rejects.toThrow(
+              scenario === 'refused close'
+                ? 'did not retire predecessor'
+                : 'predecessor handle was not removed'
+            );
+            expect(visible).toBe(true);
+          } else {
+            await commit;
+            expect(visible).toBe(false);
+            expect(
+              attempts.requireSchedulerExecutionAttempt(coreDb, attemptId).agentSessionId
+            ).toBe(freshId);
+          }
+          expect(actions.slice(-2)).toEqual(['inspect', 'retire']);
         }
       }
-      expect(inspected.has('as_00000000-0000-7d42-80d7-a2a6e6461331')).toBe(false);
-      expect(store.getAgentSession('as_00000000-0000-7c02-b5f7-4874fb86e258').status).toBe(
-        'failed'
-      );
-      expect(store.getAgentSession('as_00000000-0000-7d42-80d7-a2a6e6461331').status).toBe(
-        'failed'
-      );
+      expect(store.listThreadTurns(workspaceId, threadId)).toEqual(before);
+      expect(store.getTurnLineage(turn)?.launchId).toBeNull();
     }
   );
 
@@ -3785,45 +3276,13 @@ describe('WorkerGovernanceTurnExecutor', () => {
   it('delegates exactly one same-attempt interrupt to the backend without owning terminal lifecycle', async () => {
     const coreDb = openCommitFixtureCore();
     const store = await createDemoStore({ dataRoot: coreDb.dataRoot });
-    recordWorkspaceOwnerMembership({
-      coreDb,
-      ownerUserId: LOCAL_USER_ID,
-      workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
-    });
-    const turn = await createAssignedTurn(
-      store,
-      'ws_00000000-0000-7000-8000-000000000001',
-      'th_00000000-0000-7000-8000-000000000001',
-      'Keep the one-shot worker running'
-    );
     const backend = interruptibleBackend();
-    const workerControlGateway = new WorkerControlGateway({
-      now: () => '2026-08-12T00:00:00.000Z',
-    });
-    const { agentSessionId, packageSnapshotId } = await bindInterruptAttempt(
+    const workerControlGateway = new WorkerControlGateway();
+    const { turn, attemptId, packageSnapshotId, readParticipant } = await bindInterruptAttempt(
+      coreDb,
       store,
-      workerControlGateway,
-      turn
+      workerControlGateway
     );
-    await recordExecutorAttempt(coreDb, {
-      agentSessionId,
-      packageSnapshotId,
-      sandboxBindingRef: `lease-binding:${turn.id}`,
-      threadId: turn.threadId,
-      turnId: turn.id,
-    });
-    const operation = attempts.recordSchedulerExecutionOperation(coreDb, {
-      attemptId: testEntityId('attempt', `lease_${turn.id}`),
-      operationId: `submit:${turn.id}`,
-      submission: true,
-    });
-    attempts.acceptSchedulerExecutionObservation(coreDb, {
-      ...attempts.schedulerExecutionCorrelation(operation),
-      disposition: 'accepted',
-      execution: 'pending',
-      fenceRef: null,
-      outcomeRef: null,
-    });
     const cancel = vi.spyOn(backend, 'cancel');
     const executor = new WorkerGovernanceTurnExecutor({
       // Keep the existing deterministic fixture clock across the native owner boundary.
@@ -3834,96 +3293,68 @@ describe('WorkerGovernanceTurnExecutor', () => {
       workerControlGateway,
     });
     const turnBeforeInterrupt = store.getTurnById(turn.id);
-    const sessionBeforeInterrupt = store.getAgentSession(agentSessionId);
+    const participantBeforeInterrupt = readParticipant();
     const eventsBeforeInterrupt = store.getTurnEvents(turn.id);
 
     await executor.interruptTurn(store, turn.id, { requestId: 'req_interrupt_exact' });
 
     expect(cancel).toHaveBeenCalledExactlyOnceWith(
       attempts.schedulerExecutionCorrelation(
-        attempts.requireSchedulerExecutionAttempt(
-          coreDb,
-          testEntityId('attempt', `lease_${turn.id}`)
-        )
+        attempts.requireSchedulerExecutionAttempt(coreDb, attemptId)
       )
     );
     expect(backend.interruptTurn).not.toHaveBeenCalled();
-    expect(
-      attempts.requireSchedulerExecutionAttempt(coreDb, testEntityId('attempt', `lease_${turn.id}`))
-    ).toMatchObject({
+    expect(attempts.requireSchedulerExecutionAttempt(coreDb, attemptId)).toMatchObject({
       phase: 'closing',
       terminalCause: 'turn-cancelled',
     });
     await expect(executor.interruptTurn(store, turn.id)).rejects.toThrow(
-      'Turn cancellation is already owned or has no live attempt.'
+      'Turn has no live worker attempt'
     );
     expect(cancel).toHaveBeenCalledTimes(1);
     expect(workerControlGateway.getSessionSnapshot(packageSnapshotId)).not.toHaveProperty(
       'commands'
     );
     expect(store.getTurnById(turn.id)).toEqual(turnBeforeInterrupt);
-    expect(store.getAgentSession(agentSessionId)).toEqual(sessionBeforeInterrupt);
+    expect(readParticipant()).toEqual(participantBeforeInterrupt);
     expect(store.getTurnEvents(turn.id)).toEqual(eventsBeforeInterrupt);
     expect(backend.calls).toEqual([]);
   });
 
   it.each([
-    'missing-agent-session',
-    'stale-agent-session',
+    'missing-participant',
+    'released-participant',
     'terminal-turn',
     'lineage-mismatch',
+    'wrong-launch',
     'missing-package-snapshot',
     'package-snapshot-mismatch',
-  ])('fails closed for %s interrupt without reaching the backend', async (failureMode) => {
-    const store = await createDemoStore();
-    const turn = await createAssignedTurn(
-      store,
-      'ws_00000000-0000-7000-8000-000000000001',
-      'th_00000000-0000-7000-8000-000000000001',
-      `Reject ${failureMode} interrupt`
-    );
+  ])('fails closed for %s interrupt without reaching the backend', async (scenario) => {
+    const coreDb = openCommitFixtureCore();
+    const store = await createDemoStore({ dataRoot: coreDb.dataRoot });
     const workerControlGateway = new WorkerControlGateway();
     const backend = interruptibleBackend();
-    const executor = new WorkerGovernanceTurnExecutor({
-      // Keep the existing deterministic fixture clock across the native owner boundary.
-      now: () => new Date().toISOString(),
-      backend,
+    const cancel = vi.spyOn(backend, 'cancel');
+    const executor = new WorkerGovernanceTurnExecutor({ coreDb, backend, workerControlGateway });
+    const { turn, attemptId } = await bindInterruptAttempt(
+      coreDb,
+      store,
       workerControlGateway,
-    });
-
-    if (failureMode !== 'missing-agent-session') {
-      const { agentSessionId } = await bindInterruptAttempt(
-        store,
-        workerControlGateway,
-        turn,
-        failureMode === 'lineage-mismatch' ? `${turn.id}_other` : turn.id
-      );
-      if (failureMode === 'stale-agent-session') {
-        await store.updateAgentSession(agentSessionId, { stale: true });
-      }
-      if (failureMode === 'terminal-turn') {
-        await store.updateTurn(turn.id, {
-          completedAt: '2026-08-12T00:01:00.000Z',
-          status: 'interrupted',
-        });
-      }
-      if (failureMode === 'missing-package-snapshot') {
-        await store.updateAgentSession(agentSessionId, { environmentPackageSnapshotId: null });
-      }
-      if (failureMode === 'package-snapshot-mismatch') {
-        await store.updateAgentSession(agentSessionId, {
-          environmentPackageSnapshotId: `aepsnap_interrupt_${turn.id}_other`,
-        });
-      }
-    }
-    const turnBeforeInterrupt = store.getTurnById(turn.id);
-
+      scenario
+    );
+    const before = store.getTurnById(turn.id);
     await expect(
-      executor.interruptTurn(store, turn.id, { requestId: `req_${failureMode}` })
-    ).rejects.toThrow();
-
+      executor.interruptTurn(store, turn.id, { requestId: `req_${scenario}` })
+    ).rejects.toThrow(
+      ['missing-participant', 'released-participant', 'terminal-turn'].includes(scenario)
+        ? 'Turn has no live worker attempt'
+        : 'Turn worker lineage is not live and exact'
+    );
     expect(backend.interruptTurn).not.toHaveBeenCalled();
-    expect(store.getTurnById(turn.id)).toEqual(turnBeforeInterrupt);
+    expect(cancel).not.toHaveBeenCalled();
+    expect(store.getTurnById(turn.id)).toEqual(before);
+    if (scenario !== 'missing-participant')
+      expect(attempts.requireSchedulerExecutionAttempt(coreDb, attemptId).phase).toBe('open');
   });
 
   it.each([
@@ -5898,58 +5329,6 @@ describe('WorkerGovernanceTurnExecutor', () => {
       expect(backend.calls).toEqual([]);
     }
   );
-
-  it('refuses a reusable runtime ready proof without attachment provenance even before digest handoff', async () => {
-    const store = await createDemoStore();
-    const turn = await createAssignedTurn(
-      store,
-      'ws_00000000-0000-7000-8000-000000000001',
-      'th_00000000-0000-7000-8000-000000000001',
-      'Continue'
-    );
-    const backend = new FakeWorkerGovernanceBackend();
-    Object.assign(backend, { prepareAgentSessionContinuity: async () => 'reusable' as const });
-    const executor = new WorkerGovernanceTurnExecutor({
-      // Keep the existing deterministic fixture clock across the native owner boundary.
-      now: () => new Date().toISOString(),
-      backend,
-    });
-    const input = {
-      agentSetup: createTestAgentSetup(),
-      freshAgentSessionId: testEntityId('as', 'as_unrecorded_ready_next'),
-      requestId: null,
-      turn,
-      turnInput: 'Continue',
-      workspaceCwd: null,
-      workspaceRoots: [],
-    };
-    const sessionCompatibilityKey = (
-      executor as unknown as {
-        previewAgentSessionCompatibilityKey(id: string, preparation: typeof input): string;
-      }
-    ).previewAgentSessionCompatibilityKey(testEntityId('as', 'as_unrecorded_ready'), input);
-    await store.createAgentSession({
-      id: testEntityId('as', 'as_unrecorded_ready'),
-      agentId: input.agentSetup.manifest.id,
-      workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
-      threadId: 'th_00000000-0000-7000-8000-000000000001',
-      status: 'idle',
-      message: null,
-      policySnapshotId: 'worker_turn_launch_policy',
-      sessionCompatibilityKey,
-      createdAt: '2026-10-03T00:00:00.000Z',
-      updatedAt: '2026-10-03T00:00:00.000Z',
-    });
-    // Reusable disposition proves an already-ready runtime binding; Core handoff may still be absent.
-    await expect(executor.prepareAgentSessionForTurn(store, input)).rejects.toMatchObject({
-      code: 'recovery_required',
-    });
-    expect(store.getAgentSession(testEntityId('as', 'as_unrecorded_ready'))).toMatchObject({
-      nativeHandleDigest: null,
-      retainedStorage: null,
-    });
-    expect(backend.calls).toEqual([]);
-  });
 
   it.each([false, true])(
     'reconstructs the same proof source and nondefault slot after restart without rebasing caller revision: explicit=%s',
@@ -17758,20 +17137,6 @@ afterEach(async () => {
   await closeRetrievalServices();
   for (const db of commitFixtureDbs.splice(0)) db.sqlite.close();
 });
-
-/** Surfaces a refused product operation if it ends before the fixture's synchronization hook. */
-async function waitForCommitFixtureHook(
-  entered: Promise<void>,
-  operation: Promise<unknown>,
-  hook: string
-): Promise<void> {
-  await Promise.race([
-    entered,
-    operation.then(() => {
-      throw new Error(`Operation completed before the fixture reached ${hook}.`);
-    }),
-  ]);
-}
 
 /** Opens the ordinary authority required by commit-only fixture consumers. */
 function openCommitFixtureCore(): CoreDb {

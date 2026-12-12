@@ -1,4 +1,5 @@
 import { openNanoHostAgentSessionBinding } from '../runtime/nanohost-harness.js';
+import { getWorkerStorageBindingForSandbox } from '../runtime/worker-storage-binding-records.js';
 import type { CoreSchedulerQueueEntry } from '../scheduler-records.js';
 import type { CoreDb } from '../storage/db.js';
 import { mutateAdmittedTestNanoHost, openAdmittedTestNanoHost } from './admitted-nanohost.js';
@@ -27,6 +28,7 @@ export async function startTestPollWorker(
     generation: number;
     timestamp: string;
     inventoryOnly?: boolean;
+    attachStorage?: boolean;
   }
 ) {
   const { agentId, agentSessionId, principalId, packageSnapshotId, attemptId, timestamp } = input;
@@ -48,21 +50,42 @@ export async function startTestPollWorker(
   const harnessInstanceId = `harness:${turnId}`;
   const handleId = `handle:${turnId}`;
   const imageDigest = `sha256:${'f'.repeat(64)}`;
-  await createTestHarnessOnReadySandbox(db, writer, {
-    adapterId: 'codex',
-    adapterVersion: '0.153.4',
-    harnessBindingRef: `harness-binding:${turnId}`,
-    harnessCompatibilityKey: 'd'.repeat(64),
-    harnessInstanceId,
-    imageDigest,
-    originPhysicalEpoch: target.physicalEpoch!,
-    sandboxBindingRef: `binding:${turnId}`,
-    sandboxCompatibilityKey: 'a'.repeat(64),
-    sandboxIntegrationBindingRef: `integration:${turnId}`,
-    sandboxRuntimeId,
-    runtimeTargetId: target.targetId,
-    timestamp,
-  });
+  await createTestHarnessOnReadySandbox(
+    db,
+    writer,
+    {
+      adapterId: 'codex',
+      adapterVersion: '0.153.4',
+      harnessBindingRef: `harness-binding:${turnId}`,
+      harnessCompatibilityKey: 'd'.repeat(64),
+      harnessInstanceId,
+      imageDigest,
+      originPhysicalEpoch: target.physicalEpoch!,
+      sandboxBindingRef: `binding:${turnId}`,
+      sandboxCompatibilityKey: 'a'.repeat(64),
+      sandboxIntegrationBindingRef: `integration:${turnId}`,
+      sandboxRuntimeId,
+      runtimeTargetId: target.targetId,
+      timestamp,
+    },
+    input.attachStorage
+      ? {
+          workspaceId,
+          threadId,
+          responsibleUserId: principalId,
+          agentSessionId,
+          layout: {
+            family: 'openkit-worker',
+            version: '1',
+            uid: 1000,
+            gid: 1000,
+            workingDirectory: '/tmp/openkit-bootstrap',
+            platform: { architecture: 'amd64', os: 'linux' },
+            targets: [{ target: '/sandbox' }, { target: '/workspace' }],
+          },
+        }
+      : undefined
+  );
   await openNanoHostAgentSessionBinding(writer, {
     agentSessionCompatibilityKey: 'b'.repeat(64),
     agentSessionId,
@@ -85,7 +108,21 @@ export async function startTestPollWorker(
     now: () => timestamp,
   });
   mutateAdmittedTestNanoHost(db, (sqlite) => {
+    const volume = input.attachStorage
+      ? getWorkerStorageBindingForSandbox({ sqlite }, { sandboxBindingRef: `binding:${turnId}` })
+      : null;
+    if (input.attachStorage && !volume?.currentWorkSlotRef)
+      throw new Error('Missing test participant storage.');
     testNanoHostParticipantOwner.joinParticipant(sqlite, {
+      ...(volume
+        ? {
+            volumeId: volume.storageRef,
+            storageRef: volume.storageRef,
+            workSlotRef: volume.currentWorkSlotRef,
+            attachmentGeneration: volume.attachmentGeneration,
+            volumeGeneration: volume.attachmentGeneration,
+          }
+        : {}),
       workspaceId,
       dbGeneration: input.generation,
       sandboxRuntimeId,
@@ -137,6 +174,7 @@ export async function stageTestResidentWorker(
     turnId?: string;
     packageSnapshotId?: string;
     occupied?: boolean;
+    attachStorage?: boolean;
   }
 ) {
   const timestamp = new Date().toISOString();
