@@ -6,9 +6,9 @@ import {
   ADMINISTRATOR_CLEANUP_MAX_ENTRIES,
   ADMINISTRATOR_CLEANUP_SOURCE_OWNERS,
   ADMINISTRATOR_CLEANUP_SOURCES,
-  AdministratorCleanupAgentSessionBindingItemSchema,
   AdministratorCleanupBackendSessionItemSchema,
   AdministratorCleanupExecutionAttemptItemSchema,
+  AdministratorCleanupHarnessHandleItemSchema,
   AdministratorCleanupItemSchema,
   AdministratorCleanupReadResponseSchema,
   AdministratorCleanupSandboxRuntimeItemSchema,
@@ -27,7 +27,7 @@ const SOURCES = [
   'workspace-registry',
   'execution-attempt',
   'backend-session',
-  'agent-session-binding',
+  'harness-handle',
   'sandbox-runtime',
   'worker-storage',
 ] as const;
@@ -36,7 +36,7 @@ const OWNERS = {
   'workspace-registry': 'docs/specs/20260715-multi_user_workspace_system.md',
   'execution-attempt': 'docs/specs/20260703-durable_scheduler_design.md',
   'backend-session': 'docs/specs/20260802-nanohost_runtime_and_transport.md',
-  'agent-session-binding': 'docs/specs/20260802-nanohost_runtime_and_transport.md',
+  'harness-handle': 'docs/specs/20260802-nanohost_runtime_and_transport.md',
   'sandbox-runtime': 'docs/specs/20260802-nanohost_runtime_and_transport.md',
   'worker-storage': 'docs/specs/20260910-persistent_worker_volumes.md',
 } as const;
@@ -89,15 +89,15 @@ const branches = {
       physicalEpochRelation: 'unknown',
     },
   },
-  'agent-session-binding': {
+  'harness-handle': {
     target: {
-      kind: 'agent-session-binding',
-      agentSessionRuntimeBindingId: 'binding_cleanup',
-      agentSessionId: 'as_00000000-0000-717d-94a2-aa8860a99044',
+      kind: 'harness-handle',
+      harnessHandleId: 'binding_cleanup',
+      launchId: 'as_00000000-0000-717d-94a2-aa8860a99044',
       workspaceId: 'ws_00000000-0000-740d-a2ee-b63efda55617',
       threadId: 'th_00000000-0000-7465-ae7a-1254b7992131',
     },
-    state: { lifecycleState: 'closing', cleanupState: 'unknown' },
+    state: { participantState: 'closing', turnOccupied: true, cleanupState: 'unknown' },
   },
   'sandbox-runtime': {
     target: {
@@ -213,7 +213,7 @@ describe('administrator cleanup shared schemas', () => {
     ['workspace-registry', AdministratorCleanupWorkspaceRegistryItemSchema],
     ['execution-attempt', AdministratorCleanupExecutionAttemptItemSchema],
     ['backend-session', AdministratorCleanupBackendSessionItemSchema],
-    ['agent-session-binding', AdministratorCleanupAgentSessionBindingItemSchema],
+    ['harness-handle', AdministratorCleanupHarnessHandleItemSchema],
     ['sandbox-runtime', AdministratorCleanupSandboxRuntimeItemSchema],
     ['worker-storage', AdministratorCleanupWorkerStorageItemSchema],
   ] as const)('preserves the exact %s branch and nullable source timestamp', (source, schema) => {
@@ -360,12 +360,9 @@ describe('administrator cleanup shared schemas', () => {
     ],
     ['backend-session', 'workspaceHandoffState', ['pending', 'complete']],
     ['backend-session', 'physicalEpochRelation', ['same', 'different', 'unknown']],
-    [
-      'agent-session-binding',
-      'lifecycleState',
-      ['opening', 'open', 'active', 'closing', 'closed', 'failed'],
-    ],
-    ['agent-session-binding', 'cleanupState', ['clean', 'pending', 'unknown']],
+    ['harness-handle', 'participantState', [null, 'claimed', 'closing']],
+    ['harness-handle', 'turnOccupied', [true, false]],
+    ['harness-handle', 'cleanupState', ['clean', 'pending', 'unknown']],
     ['sandbox-runtime', 'lifecycleState', ['open', 'failed']],
     ['sandbox-runtime', 'healthState', ['ready', 'unknown']],
     ['sandbox-runtime', 'drainState', ['accepting', 'draining']],
