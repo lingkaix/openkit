@@ -2,7 +2,8 @@ import type { AGENT_OPERATION_DEFINITIONS } from '@openkit/app-api-schemas';
 import { StoreRecordNotFoundError } from '../lib/store.js';
 import type { OperationInvocationDependencies } from '../operation-composition.js';
 import type { FamilyImplementations } from '../operation-contract.js';
-import { OperationError } from '../operation-error.js';
+import { OperationError, WORKSPACE_ACCESS_DENIED } from '../operation-error.js';
+import { publishRetainedAgentStart } from '../storage/workspace-agent-publication.js';
 
 /** Joins candidate-first Agent reads and health refresh to the existing live Workspace catalog owner. */
 export function createAgentOperationImplementations({ store }: OperationInvocationDependencies) {
@@ -18,9 +19,12 @@ export function createAgentOperationImplementations({ store }: OperationInvocati
   };
   return {
     'agent.start': async ({ workspaceId, scopeKey, requestId, expectedRevision }, context) => {
-      if (context.kind !== 'public')
-        throw new OperationError('workspace_access_denied', 'Workspace access denied.', 403);
-      await owner.startRetainedAgent(
+      if (context.kind !== 'public') {
+        const { code, message, status } = WORKSPACE_ACCESS_DENIED;
+        throw new OperationError(code, message, status);
+      }
+      const started = await publishRetainedAgentStart(
+        owner,
         workspaceId,
         {
           scopeKey,
@@ -33,6 +37,12 @@ export function createAgentOperationImplementations({ store }: OperationInvocati
           await context.recheckAdmission?.();
         }
       );
+      if (!started)
+        throw new OperationError(
+          'agent_start_conflict',
+          'Chat Agent cannot start at this revision.',
+          409
+        );
       return { scopeKey, state: 'Active' as const, revision: expectedRevision + 1 };
     },
     'agent.list': (_input, context) => {

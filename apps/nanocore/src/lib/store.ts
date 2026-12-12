@@ -413,6 +413,7 @@ import {
   writeWorkspaceFileRecords,
 } from '../storage/workspace-file-records.js';
 import { isTargetIssuedEffectAuthority } from '../storage/workspace-import-authority.js';
+import { publishNativeTerminalTurn } from '../storage/workspace-terminal-publication.js';
 import { getWorkspaceRegistryLifecycleFact } from '../workspace-sharing.js';
 import { artifactReferenceItemId } from './artifact-reference-id.js';
 
@@ -3899,43 +3900,6 @@ export class FsStore {
     return nativeProductScope(this.dataRoot, owner);
   }
 
-  /** Delivers an authorized chat A4 decision through the existing Workspace writer. */
-  public async startRetainedAgent(
-    workspaceId: string,
-    input: NonNullable<
-      Parameters<ReturnType<typeof getControlStoreWorkerClient>['products']>[1]['agentStart']
-    >,
-    recheck: () => void | Promise<void>
-  ): Promise<void> {
-    const release = this.enterWorkspaceMutation(workspaceId);
-    try {
-      const scope = this.nativeScope({ kind: 'workspace', workspaceId });
-      const client = getControlStoreWorkerClient();
-      const database = `workspace:${scope.path}`;
-      await client.open({
-        database,
-        path: scope.path,
-        dataRoot: this.dataRoot!,
-        create: false,
-        initialize: 'workspace',
-        productOwner: scope.owner,
-        contentMount: scope.contentMount,
-      });
-      await recheck();
-      await client.products(database, { products: [], entries: [], agentStart: input });
-    } catch (error) {
-      if (error instanceof ControlStoreWorkerError && error.code === 'precondition')
-        throw new OperationError(
-          'agent_start_conflict',
-          'Chat Agent cannot start at this revision.',
-          409
-        );
-      throw error;
-    } finally {
-      release();
-    }
-  }
-
   /** Sends one complete conditional tuple; cache publication must follow its FULL COMMIT acknowledgement. */
   private async writeNativeProducts(
     scope: NativeProductScope,
@@ -5346,82 +5310,21 @@ export class FsStore {
     captureCoverage: CaptureCoverageBinding,
     products: ControlProductMutation[],
     entries: ControlProductEntry[] = [],
-    pending: readonly ControlPendingCommandInput[] = []
-  ): Promise<void> {
-    await this.commitNativeTerminalTurn(scope, turn, captureCoverage, products, entries, pending);
-  }
-
-  /** Commits one born-terminal Turn and its Items in the existing Workspace History transaction. */
-  private async commitNativeTerminalTurn(
-    scope: NativeProductScope,
-    turn: Turn,
-    captureCoverage: CaptureCoverageBinding,
-    products: ControlProductMutation[],
-    entries: ControlProductEntry[] = [],
     pending: readonly ControlPendingCommandInput[] = [],
     artifactReceipt?: ControlTerminalTransition['artifactReceipt']
   ): Promise<void> {
-    if (scope.owner.kind === 'server') throw serverWorkUnavailable();
-    const event = SseEventEnvelopeSchema.parse({
-      protocolVersion: PROTOCOL_VERSION,
-      workspaceId: scope.owner.workspaceId,
-      threadId: turn.threadId,
-      turnId: turn.id,
-      requestId: null,
-      timestamp: turn.completedAt,
-      sequence: 1,
-      event: 'turn.completed',
-      data: {
-        type: 'turn-completed',
-        stopReason:
-          turn.status === 'completed'
-            ? 'completed'
-            : turn.status === 'failed'
-              ? 'error'
-              : 'aborted',
-        turn,
-      },
-    });
-    entries.push({
-      kind: 'event',
-      turnId: turn.id,
-      sequence: 1,
-      expectedRevision: 0,
-      ...(await prepareRetainedProductJson(
-        scope.contentMount,
-        scope.owner,
-        join(dirname(dirname(scope.contentMount.root)), 'runtime', 'staging'),
-        writeRetainedV1(event)
-      )),
-    });
-    const client = getControlStoreWorkerClient();
-    const database = `workspace:${scope.path}`;
-    await client.open({
-      database,
-      path: scope.path,
-      dataRoot: this.dataRoot!,
-      create: false,
-      initialize: 'workspace',
-      productOwner: scope.owner,
-      contentMount: scope.contentMount,
-    });
-    await client.terminal(database, {
-      owner: scope.owner,
-      turn: {
-        kind: 'turn',
-        expectedRevision: 0,
-        record: writeRetainedV1({ ...turn, items: [], captureCoverage }),
-      },
+    const event = await publishNativeTerminalTurn(
+      this.dataRoot!,
+      getControlStoreWorkerClient(),
+      prepareRetainedProductJson,
+      scope,
+      turn,
+      captureCoverage,
       products,
       entries,
-      pending: [...pending],
-      ...(artifactReceipt && { artifactReceipt }),
-      reap: { reason: turn.status, inferredBy: 'native-terminal-creation' },
-      evidence: [],
-      evidenceContent: [],
-      command: null,
-      execution: null,
-    });
+      pending,
+      artifactReceipt
+    );
     this.acknowledgedTurnEvents.set(event, structuredClone(event));
   }
 
@@ -9582,7 +9485,7 @@ export class FsStore {
               expiresAt: originalReceipt?.expiresAt ?? commandRequestExpiresAt(createdAt),
               response: { kind: 'artifact' as const, id: artifact.id },
             };
-            await this.commitNativeTerminalTurn(
+            await this.createNativeTerminalTurn(
               nativeScope,
               turn,
               this.liveCaptureCoverage,

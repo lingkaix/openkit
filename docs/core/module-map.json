@@ -474,7 +474,8 @@
         "apps/nanocore/src/storage/workspace-agent-transitions.ts",
         "apps/nanocore/src/storage/workspace-agent-bootstrap.ts",
         "apps/nanocore/src/storage/workspace-task-native.ts",
-        "apps/nanocore/src/storage/work-turn-admission-read.ts"
+        "apps/nanocore/src/storage/work-turn-admission-read.ts",
+        "apps/nanocore/src/storage/workspace-terminal-publication.ts"
       ],
       "ports": [
         {
@@ -523,6 +524,11 @@
           "id": "P46",
           "path": "apps/nanocore/src/storage/work-turn-admission-read.ts",
           "exports": ["captureSandboxTurnRunningRead", "readQueuedSandboxTurn"]
+        },
+        {
+          "id": "P49",
+          "path": "apps/nanocore/src/storage/workspace-terminal-publication.ts",
+          "exports": ["publishNativeTerminalTurn"]
         }
       ]
     },
@@ -774,6 +780,7 @@
         "apps/nanocore/src/storage/workspace-deletion-native.ts",
         "apps/nanocore/src/storage/workspace-export.ts",
         "apps/nanocore/src/storage/workspace-file-records.ts",
+        "apps/nanocore/src/storage/workspace-agent-publication.ts",
         "apps/nanocore/src/storage/workspace-import-authority.ts",
         "apps/nanocore/src/storage/workspace-lifecycle.ts",
         "apps/nanocore/src/storage/workspace-move-mapping.ts",
@@ -822,6 +829,11 @@
           "id": "P09",
           "path": "apps/nanocore/src/storage/workspace-port.ts",
           "exports": ["WorkspacePort"]
+        },
+        {
+          "id": "P50",
+          "path": "apps/nanocore/src/storage/workspace-agent-publication.ts",
+          "exports": ["publishRetainedAgentStart"]
         }
       ]
     },
@@ -1253,7 +1265,7 @@
         {
           "id": "P34",
           "path": "apps/nanocore/src/operation-error.ts",
-          "exports": ["IdempotencyKeyConflictError"]
+          "exports": ["IdempotencyKeyConflictError", "WORKSPACE_ACCESS_DENIED"]
         },
         {
           "id": "P20",
@@ -1390,7 +1402,10 @@
       "from": "Workspace",
       "to": "History",
       "importers": ["apps/nanocore/src/lib/store.ts"],
-      "targets": ["apps/nanocore/src/storage/workspace-task-native.ts"]
+      "targets": [
+        "apps/nanocore/src/storage/workspace-task-native.ts",
+        "apps/nanocore/src/storage/workspace-terminal-publication.ts"
+      ]
     },
     {
       "from": "Workspace",
@@ -1455,6 +1470,12 @@
     {
       "from": "Channels",
       "to": "Contracts"
+    },
+    {
+      "from": "Supply",
+      "to": "Workspace",
+      "importers": ["apps/nanocore/src/agents/agent-operations.ts"],
+      "targets": ["apps/nanocore/src/storage/workspace-agent-publication.ts"]
     },
     {
       "from": "Supply",

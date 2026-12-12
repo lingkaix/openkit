@@ -54,6 +54,7 @@ import {
 import { readDataRootLayoutMarker, workspaceDbPath, workspaceGenerationPath } from './fs-layout.js';
 import { serverStoragePath } from './lifecycle-commit-p03.js';
 import { stoppedChatAgentScopes } from './workspace-agent-native.js';
+import { publishRetainedAgentStart } from './workspace-agent-publication.js';
 
 export type { Actor };
 export {
@@ -1261,7 +1262,8 @@ export async function unarchiveWorkspace(owner: LifecycleOwner, actor: Actor) {
             });
           if (!mayActivate()) continue;
           try {
-            await store.startRetainedAgent(
+            await publishRetainedAgentStart(
+              store,
               workspaceId,
               {
                 scopeKey: agent.scopeKey,
