@@ -1599,21 +1599,22 @@ where
         )
         .with_reconnect_after(reconnect_after)
     })?;
-    let readiness_body = Bytes::from(
-        serde_json::json!({
-            "physicalEpoch": physical_epoch,
-            "receiptStoreId": receipt_store_id,
-            "freshEmpty": inventory.live_sandboxes.is_empty() && inventory.live_mounts.is_empty(),
-            "predecessorFenced": true,
-            "ready": true,
-            "deleteRepeat": true,
-            "hostSequence": inventory.host_sequence,
-            "slotCount": inventory.slot_count,
-            "liveSandboxes": inventory.live_sandboxes,
-            "liveMounts": inventory.live_mounts,
-        })
-        .to_string(),
-    );
+    let mut readiness = serde_json::json!({
+        "physicalEpoch": physical_epoch,
+        "receiptStoreId": receipt_store_id,
+        "freshEmpty": inventory.live_sandboxes.is_empty() && inventory.live_mounts.is_empty(),
+        "predecessorFenced": true,
+        "ready": true,
+        "deleteRepeat": true,
+        "hostSequence": inventory.host_sequence,
+        "liveSandboxes": inventory.live_sandboxes,
+        "liveMounts": inventory.live_mounts,
+    });
+    // Core treats an omitted slot count as the original single-slot capacity.
+    if inventory.slot_count > 1 {
+        readiness["slotCount"] = serde_json::json!(inventory.slot_count);
+    }
+    let readiness_body = Bytes::from(readiness.to_string());
     let authorization_secret = match presentation {
         CredentialPresentationOutcome::Presented { secret, .. } if secret.starts_with("okt_") => {
             secret
