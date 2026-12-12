@@ -1,7 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
 import {
   existsSync,
-  mkdirSync,
   mkdtempSync,
   readdirSync,
   readFileSync,
@@ -72,8 +71,9 @@ import { ensureLocalUser } from './test-support/local-user.js';
 import { transitionTestNativeRuntimeTargetFields } from './test-support/native-environment.js';
 import { resolveAgentEnvironmentPackage } from './test-support/prepared-agent-environment.js';
 import { schedulerFixtureInput } from './test-support/scheduler-admissions.js';
-import { selectQueuedThreadMaterialRevision } from './workspace-materials.js';
+import { admitTestWorkerTurn } from './test-support/thread-session-report.js';
 import { recordWorkspaceOwnerMembership } from './test-support/workspace-membership.js';
+import { selectQueuedThreadMaterialRevision } from './workspace-materials.js';
 
 const schemaHandoffCut = vi.hoisted(() => ({
   gate: new Int32Array(new SharedArrayBuffer(Int32Array.BYTES_PER_ELEMENT)),
@@ -565,25 +565,15 @@ async function preparedMaterial(
     reviewContext: null,
   });
   const actor = { kind: 'user', id: f.userId } as const;
-  const created = await f.store.createTurn(f.workspace.id, f.thread.id, workerRequest, actor);
-  const agentSessionId = allocateEntityId('as');
-  const timestamp = created.startedAt!;
-  const now = () => timestamp;
   const agentSetup = createTestAgentSetup();
-  await f.store.createAgentSession({
-    id: agentSessionId,
+  const queued = await f.store.createTurn(f.workspace.id, f.thread.id, workerRequest, actor, null, {
+    status: 'pending',
+    executorKind: 'worker',
     agentId: agentSetup.manifest.id,
-    workspaceId: f.workspace.id,
-    threadId: f.thread.id,
-    status: 'ready',
-    message: null,
-    createdAt: timestamp,
-    updatedAt: timestamp,
   });
-  const turn = await f.store.updateTurn(created.id, {
-    agentId: agentSetup.manifest.id,
-    agentSessionId,
-  });
+  const agentSessionId = allocateEntityId('as');
+  const timestamp = queued.startedAt!;
+  const now = () => timestamp;
   const target = await transitionTestNativeRuntimeTargetFields('allocate', f.coreDb, {
     deploymentId: 'fixture-deployment',
     identityId: 'fixture-host',
@@ -602,22 +592,22 @@ async function preparedMaterial(
     backendId: 'nanohost',
     triggerActor: actor,
     profileRef: 'profile_worker',
-    queueEntryId: `queue_${turn.id}`,
+    queueEntryId: `queue_${queued.id}`,
     requestId,
     requestedAgentId: agentSetup.manifest.id,
     threadId: f.thread.id,
-    turnId: turn.id,
-    inputRef: schedulerFixtureInput(f.workspace.id, turn.id, workerRequest),
+    turnId: queued.id,
+    inputRef: schedulerFixtureInput(f.workspace.id, queued.id, workerRequest),
     workspaceId: f.workspace.id,
     now,
   });
   const attemptId = allocateEntityId('attempt');
-  const bindingRef = `fixture-binding:${turn.id}`;
+  const bindingRef = `fixture-binding:${queued.id}`;
   recordTestExecutionAttempt(f.coreDb, {
     entry,
     attemptId,
     agentSessionId,
-    inputRef: `aepsnap_${turn.id}_${agentSessionId}`,
+    inputRef: `aepsnap_${queued.id}_${agentSessionId}`,
     bindingRef,
     sessionCompatibilityKey: 'fixture-context',
     now,
@@ -631,7 +621,7 @@ async function preparedMaterial(
     requestInputHash: commandInputHash({}),
     stage: 'preparing',
     threadId: f.thread.id,
-    turnId: turn.id,
+    turnId: queued.id,
     workspaceId: f.workspace.id,
     diagnosticsSummary: createWorkerCheckpointContextDiagnostics({
       contextDigest: commandInputHash(workerRequest),
@@ -651,7 +641,7 @@ async function preparedMaterial(
       requestId,
       workspaceId: f.workspace.id,
       threadId: f.thread.id,
-      turnId: turn.id,
+      turnId: queued.id,
     },
     admission
   );
@@ -663,7 +653,7 @@ async function preparedMaterial(
     backend: { kind: 'openshell' },
     createdAt: timestamp,
     requestId,
-    turn,
+    turn: queued,
     turnInput: workerRequest,
     workspaceCwd: '/workspace',
     workspaceRoots: [],
@@ -671,9 +661,10 @@ async function preparedMaterial(
   });
   const environmentPackage = {
     ...resolvedPackage,
-    scope: { ...resolvedPackage.scope, itemId: deriveEntityId('it', ['task-user', turn.id]) },
+    scope: { ...resolvedPackage.scope, itemId: deriveEntityId('it', ['task-user', queued.id]) },
   };
-  await f.store.updateAgentSession(agentSessionId, {
+  const turn = admitTestWorkerTurn(f.store, queued, agentSessionId, {
+    attemptId,
     environmentPackageSnapshotId: environmentPackage.snapshotId,
   });
   await f.store.createItem({
@@ -689,7 +680,7 @@ async function preparedMaterial(
     completedAt: timestamp,
   });
   await recordAgentEnvironmentPackageSnapshot(f.db, { environmentPackage, createdAt: timestamp });
-  const backendSessionId = `fixture-session-${agentSessionId}`;
+  const backendSessionId = allocateEntityId('sbxi');
   await recordWorkerBackendSessionMaterializing(f.coreDb, {
     identity: {
       agentSessionId,
@@ -707,6 +698,7 @@ async function preparedMaterial(
     sandboxBindingRef: bindingRef,
     now,
   });
+  expect(turn.startedAt).toBe(timestamp);
   const snapshots = buildWorkspaceInputSnapshots({
     backendKind: 'openshell',
     backendCapabilities: environmentPackage.backend.requiredCapabilities,
@@ -779,13 +771,21 @@ it('refuses first strict S39 acceptance until its original native backend handof
     workspaceDb: f.db,
   });
   expect(
-    authorities.readAgentEnvironmentPackage(f.workspace.id, p.environmentPackage.snapshotId)
+    authorities.readAgentEnvironmentPackage(
+      f.workspace.id,
+      p.environmentPackage.snapshotId,
+      p.environmentPackage.scope.agentSessionId
+    )
   ).toMatchObject({
     snapshotId: p.environmentPackage.snapshotId,
-    scope: { agentSessionId: p.turn.agentSessionId, turnId: p.turn.id },
+    scope: { agentSessionId: p.environmentPackage.scope.agentSessionId, turnId: p.turn.id },
   });
   expect(
-    authorities.readBackendHandoff(f.workspace.id, p.environmentPackage.snapshotId)
+    authorities.readBackendHandoff(
+      f.workspace.id,
+      p.environmentPackage.snapshotId,
+      p.environmentPackage.scope.agentSessionId
+    )
   ).toBeNull();
   const tracePath = join(
     p.preparedContext.workspaceRoot,
@@ -809,7 +809,7 @@ it('refuses first strict S39 acceptance until its original native backend handof
   const accepted = await p.accept();
   expect(p.verify()).toEqual(accepted);
   expect(accepted).toMatchObject({
-    agentSessionId: p.turn.agentSessionId,
+    agentSessionId: p.environmentPackage.scope.agentSessionId,
     packageSnapshotId: p.environmentPackage.snapshotId,
     materialSelections: [{ materialId: p.materialId, revisionId: p.revisionId }],
   });
@@ -1046,7 +1046,7 @@ it.each(['retired opening', 'late Native handoff change'] as const)(
   }
 );
 
-it('recomputes schema impact when an absent named AEP becomes unreadable in another real retained Session', async () => {
+it('recomputes schema impact when the selected launch AEP goes missing', async () => {
   const p = await preparedMaterial({ includeArtifact: true });
   const { f } = p;
   const accepted = await p.accept();
@@ -1061,14 +1061,18 @@ it('recomputes schema impact when an absent named AEP becomes unreadable in anot
       originalDigest: p.selectedArtifact!.contentDigest,
     })
   );
-  // This pre-existing reader must stay live even when a new retained Session is added later.
+  // Re-read the named launch at application even when preview succeeded.
   const liveAuthorities = createWorkerContextPackageAuthorityReader({
     coreDb: f.coreDb,
     store: f.store,
     workspaceDb: f.db,
   });
   const namedAep = () =>
-    liveAuthorities.readAgentEnvironmentPackage(f.workspace.id, accepted.packageSnapshotId);
+    liveAuthorities.readAgentEnvironmentPackage(
+      f.workspace.id,
+      accepted.packageSnapshotId,
+      accepted.agentSessionId
+    );
   expect(namedAep()).toMatchObject({ snapshotId: accepted.packageSnapshotId });
   const projection = () =>
     readVerifiedThreadWorkerContextTraces({
@@ -1081,22 +1085,6 @@ it('recomputes schema impact when an absent named AEP becomes unreadable in anot
     { startedAt: p.turn.startedAt, trace: accepted, verification: 'strict' },
   ]);
 
-  // The negative named lookup must belong to a real retained Session. This Session has no
-  // accepted worker Turn and claims no AEP, admission, backend acceptance or delivery.
-  const otherThread = await f.store.createThread(f.workspace.id, 'Named AEP absence owner');
-  const otherSession = await f.store.createAgentSession({
-    id: allocateEntityId('as'),
-    agentId: p.environmentPackage.agent.agentId,
-    workspaceId: f.workspace.id,
-    threadId: otherThread.id,
-    status: 'ready',
-    message: null,
-    createdAt: p.turn.startedAt!,
-    updatedAt: p.turn.startedAt!,
-  });
-  expect(f.store.listWorkspaceAgentSessions(f.workspace.id).map((session) => session.id)).toEqual(
-    expect.arrayContaining([accepted.agentSessionId, otherSession.id])
-  );
   const originalAepPath = join(
     agentSessionsRoot(f.db),
     accepted.agentSessionId,
@@ -1104,17 +1092,10 @@ it('recomputes schema impact when an absent named AEP becomes unreadable in anot
     `${accepted.packageSnapshotId}.json`
   );
   const originalAepBytes = readFileSync(originalAepPath);
-  const absentAepPath = join(
-    agentSessionsRoot(f.db),
-    otherSession.id,
-    'aep-snapshots',
-    `${accepted.packageSnapshotId}.json`
-  );
-  expect(existsSync(absentAepPath)).toBe(false);
   expect(p.verify()).toEqual(accepted);
 
   const { select, selected, reviewed, requestId, apply, workspaceRoot } =
-    await prepareMaterialSchemaApplication(p, 'Real strict S39 named AEP absence.');
+    await prepareMaterialSchemaApplication(p, 'Real strict S39 named AEP corruption.');
   expect(reviewed.inventoryComplete).toBe(true);
   expect(reviewed.dependencyInventory.every((row) => row.complete)).toBe(true);
   const historyRoot = join(workspaceRoot, 'knowledge', 'schema', 'history');
@@ -1136,24 +1117,22 @@ it('recomputes schema impact when an absent named AEP becomes unreadable in anot
       historyPaths.push(path);
       if (injections === 0) {
         injections += 1;
-        // Deliberate invalid-file fault AFTER genuine first acceptance and complete preview.
-        // These bytes are not offered as a valid duplicate AEP or fabricated package lineage.
-        mkdirSync(dirname(absentAepPath), { recursive: true });
-        writeFileSync(absentAepPath, '{}');
+        // Damage only the selected launch after the first complete preview.
+        rmSync(originalAepPath);
       }
     }
     return forPath.call(this, path);
   });
   onTestFinished(() => {
     forecast.mockRestore();
-    rmSync(absentAepPath, { force: true });
+    writeFileSync(originalAepPath, originalAepBytes);
   });
   try {
     const [outcome] = await Promise.allSettled([apply()]);
     expect(injections).toBe(1);
     expect(historyPaths.length).toBeGreaterThan(0);
     // The first physical forecast contains each original history destination once. Once the
-    // changed absence is proved, recomputation must refuse before another physical forecast.
+    // changed package is proved, recomputation must refuse before another physical forecast.
     expect(new Set(historyPaths).size).toBe(historyPaths.length);
     expect(namedAep()).toBeNull();
     expect(() => p.verify()).toThrow(/AEP mismatch/);
@@ -1190,11 +1169,12 @@ it('recomputes schema impact when an absent named AEP becomes unreadable in anot
         (row) => row.requestId === requestId
       )
     ).toEqual([]);
-    expect(readFileSync(originalAepPath)).toEqual(originalAepBytes);
+    expect(existsSync(originalAepPath)).toBe(false);
   } finally {
     forecast.mockRestore();
-    rmSync(absentAepPath, { force: true });
+    writeFileSync(originalAepPath, originalAepBytes);
   }
+  expect(readFileSync(originalAepPath)).toEqual(originalAepBytes);
   expect(namedAep()).toMatchObject({ snapshotId: accepted.packageSnapshotId });
   expect(p.verify()).toEqual(accepted);
   expect(projection()).toEqual([
