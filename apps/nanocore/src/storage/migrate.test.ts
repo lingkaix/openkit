@@ -96,6 +96,8 @@ const WORKSPACE_TABLES = [
   'staged_workspace_reviews',
   'thread_material_bindings',
   'usage_records',
+  'vault_grants',
+  'vault_references',
   'vault_use_records',
   'worker_output_manifests',
   'worker_turn_checkpoints',
@@ -736,6 +738,8 @@ describe('database setup', () => {
         'idempotency_requests',
         'permission_decisions',
         'thread_read_receipts',
+        'vault_grants',
+        'vault_references',
       ]);
       // The additive User family retains the existing Audit home and idempotent schema.
       expect(

@@ -1,4 +1,44 @@
 -- OpenKit v0.2.0 fresh-root workspace baseline.
+CREATE TABLE `vault_grants` (
+	`grant_id` text PRIMARY KEY NOT NULL,
+	`issuance` text NOT NULL CONSTRAINT `vault_grants_issuance_check` CHECK (`issuance` IN ('target', 'imported-history')),
+	`vault_reference_id` text NOT NULL,
+	`reference_scope` text CHECK (`reference_scope` IN ('server','user','workspace')),
+	`reference_owner_id` text,
+	`reference_generation` integer CHECK (`reference_generation` > 0),
+	`subject_summary` text,
+	`target_agent_id` text,
+	`target_agent_session_id` text,
+	`target_capability_id` text,
+	`allowed_injection_paths` text NOT NULL,
+	`lifetime` text NOT NULL,
+	`policy_decision_id` text,
+	`approval_id` text,
+	`status` text NOT NULL,
+	`created_at` text NOT NULL,
+	`expires_at` text,
+	`schema_version` integer DEFAULT 1 NOT NULL,
+	CHECK (`issuance` = 'imported-history' OR (`reference_scope` IS NOT NULL AND `reference_owner_id` IS NOT NULL AND `reference_generation` IS NOT NULL))
+);
+--> statement-breakpoint
+CREATE TABLE `vault_references` (
+	`reference_id` text PRIMARY KEY NOT NULL,
+	`display_name` text NOT NULL,
+	`secret_kind` text NOT NULL,
+	`backend_kind` text NOT NULL,
+	`backend_locator` text,
+	`status` text NOT NULL,
+	`current_version` integer NOT NULL CHECK (`current_version` > 0 OR (`current_version` = 0 AND `status` IN ('unbound','revoked') AND `backend_locator` IS NULL)),
+	`created_at` text NOT NULL,
+	`updated_at` text NOT NULL
+, `login_provider` text, `login_account_id` text, `login_quarantined` integer, `login_observations_json` text, `credential_writer_json` text);
+--> statement-breakpoint
+CREATE INDEX `vault_grants_lifetime_idx` ON `vault_grants` (`lifetime`,`status`);
+--> statement-breakpoint
+CREATE INDEX `vault_grants_reference_idx` ON `vault_grants` (`vault_reference_id`,`status`);
+--> statement-breakpoint
+CREATE INDEX `vault_references_backend_idx` ON `vault_references` (`backend_kind`,`status`);
+--> statement-breakpoint
 CREATE TABLE `artifact_reviews` (
 	`workspace_id` text NOT NULL,
 	`review_id` text NOT NULL,
