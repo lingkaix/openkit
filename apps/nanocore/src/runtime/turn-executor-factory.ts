@@ -39,6 +39,8 @@ import {
   workerObservationSourceRelativePath,
   workerSessionInputPaths,
 } from '@openkit/worker-protocol';
+import { sql } from 'drizzle-orm';
+import { drizzle } from 'drizzle-orm/better-sqlite3';
 import { ArtifactAuthorityError } from '../artifact-authority.js';
 import {
   currentScheduledTurnWorkspaceAuthority,
@@ -52,7 +54,10 @@ import { isScopeAdmitted } from '../bootstrap/readiness.js';
 import { SimulatedTurnExecutor } from '../lib/simulator.js';
 import { FsStore } from '../lib/store.js';
 import { OperationError } from '../operation-error.js';
-import { readNanoHostReadyBindingCleanup } from '../runtime/nanohost-harness-records.js';
+import {
+  hasStoppedParticipantRun,
+  readNanoHostReadyBindingCleanup,
+} from '../runtime/nanohost-harness-records.js';
 import {
   findSchedulerAdmissionForTurn,
   requireSchedulerExecutionAttemptAdmissionContext,
@@ -1130,7 +1135,9 @@ interface NanoHostSharedSandbox {
 /** One incompatible resident Sandbox whose complete private occupancy is proved idle. */
 interface NanoHostIdleSandboxEviction {
   readonly bindings: Array<
-    NanoHostAgentSessionContinuityInspection & { readonly lifecycleState: string }
+    NanoHostAgentSessionContinuityInspection & {
+      readonly participantState: 'claimed' | 'closing' | null;
+    }
   >;
   readonly bridgeOpen: boolean;
   readonly closeAgentSessions: boolean;
@@ -1796,25 +1803,18 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
         }
       }
       const currentBinding = this.readNanoHost(({ sqlite }) =>
-        sqlite
-          .prepare(`SELECT h.schema_version AS schemaVersion, b.schema_version AS bindingSchemaVersion,
+        drizzle(
+          sqlite
+        ).get(sql`SELECT h.schema_version AS schemaVersion, b.schema_version AS bindingSchemaVersion,
           h.lifecycle_state AS harnessState,
           h.drain_state AS harnessDrain, s.lifecycle_state AS sandboxState,
           s.health_state AS sandboxHealth, s.drain_state AS sandboxDrain, s.cleanup_state AS sandboxCleanup
-          FROM harness_instance_records h JOIN agent_session_runtime_bindings b
+          FROM harness_instance_records h JOIN harness_handles b
             ON b.harness_instance_id = h.harness_instance_id
           JOIN sandbox_runtime_records s ON s.sandbox_runtime_id = h.sandbox_runtime_id
-          WHERE h.harness_instance_id = ? AND h.harness_binding_ref = ? AND h.operation_id = ? AND h.operation_sequence = ?
-            AND h.operation_state = 'dispatched' AND b.agent_session_runtime_binding_id = ?
-            AND b.agent_session_id = ?`)
-          .get(
-            command.harnessInstanceId,
-            child.carriage.bindingRef,
-            command.operationId,
-            command.sequence,
-            prepared.command.body.agentSessionRuntimeBindingId,
-            prepared.command.body.agentSessionId
-          )
+          WHERE h.harness_instance_id = ${command.harnessInstanceId} AND h.harness_binding_ref = ${child.carriage.bindingRef} AND h.operation_id = ${command.operationId} AND h.operation_sequence = ${command.sequence}
+            AND h.operation_state = 'dispatched' AND b.harness_handle_id = ${prepared.command.body.agentSessionRuntimeBindingId}
+            AND b.agent_session_id = ${prepared.command.body.agentSessionId}`)
       ) as
         | {
             schemaVersion: unknown;
@@ -3299,17 +3299,15 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
     >
   ): Promise<void> {
     const bindings = this.readNanoHost(({ sqlite }) =>
-      sqlite
-        .prepare(`
+      drizzle(sqlite).all(sql`
       SELECT b.agent_session_id AS agentSessionId,
-        b.agent_session_runtime_binding_id AS agentSessionRuntimeBindingId,
+        b.harness_handle_id AS agentSessionRuntimeBindingId,
         h.harness_instance_id AS harnessInstanceId, h.harness_binding_ref AS harnessBindingRef,
         h.harness_compatibility_key AS harnessCompatibilityKey, b.native_handle_digest AS nativeHandleDigest
-      FROM agent_session_runtime_bindings b JOIN harness_instance_records h ON h.harness_instance_id = b.harness_instance_id
+      FROM harness_handles b JOIN harness_instance_records h ON h.harness_instance_id = b.harness_instance_id
       JOIN sandbox_runtime_records s ON s.sandbox_runtime_id = h.sandbox_runtime_id
-      WHERE s.sandbox_binding_ref = ? AND b.native_handle_state = 'ready'
+      WHERE s.sandbox_binding_ref = ${bindingRef} AND b.native_handle_state = 'ready'
     `)
-        .all(bindingRef)
     ) as Array<Omit<NanoHostAgentSessionContinuityInspection, 'reusable'>>;
     for (const binding of bindings) {
       const candidates = [...this.sessions.values()].filter(
@@ -3476,7 +3474,13 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
     recovery?.carriage.assertCurrent();
     const attemptId = this.requireAttemptId(identity.packageSnapshotId);
     const session = this.sessions.get(identity.packageSnapshotId);
-    const anchor = this.readNanoHost((native) => getWorkerBackendSession(native, attemptId));
+    const { anchor, stopped } = this.readNanoHost((native) => {
+      const anchor = getWorkerBackendSession(native, attemptId);
+      return {
+        anchor,
+        stopped: options?.wholeSandbox && anchor && hasStoppedParticipantRun(native, anchor),
+      };
+    });
     const closed =
       anchor && requireSchedulerExecutionAttempt(this.coreDb, attemptId).phase === 'closed';
     if (closed && options?.wholeSandbox && !recovery && !this.findDurableSandboxBinding(identity)) {
@@ -3506,6 +3510,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
     }
     const durableSandbox = this.findDurableSandboxBinding(identity);
     if (closed && options?.wholeSandbox && !options.failedCloseout && !recovery && durableSandbox) {
+      if (stopped && durableSandbox.lifecycleState === 'stopped') return;
       const bindingRef = durableSandbox.sandboxBindingRef;
       this.requireRc2SoleParticipantStop(identity.agentSessionId, bindingRef);
       await drainNanoHostSandboxAdmission(this.harnessWriter(), {
@@ -3631,9 +3636,9 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
           attempt.operationId === null &&
           attempt.deadline === null &&
           !this.readNanoHost(({ sqlite }) =>
-            sqlite
-              .prepare('SELECT 1 FROM agent_session_runtime_bindings WHERE current_attempt_id = ?')
-              .get(attemptId)
+            drizzle(sqlite).get(
+              sql`SELECT 1 FROM harness_residency WHERE occupied_attempt_id = ${attemptId}`
+            )
           ) &&
           this.readNanoHost(
             ({ sqlite }) =>
@@ -4859,7 +4864,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
                 member.participantState !== 'claimed' ||
                 member.activeTurnCount !== 0 ||
                 member.currentTurnId !== null ||
-                member.lifecycleState !== 'open' ||
+                member.cleanupState !== 'clean' ||
                 !member.nativeHandleDigest ||
                 !member.harnessInstanceId ||
                 !member.harnessBindingRef ||
@@ -5149,16 +5154,14 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
     }
   }
 
-  /** Reads retained bindings in the original incarnation across all its Harnesses. */
+  /** A closed handle can leave a Closing participant awaiting whole Stop. */
   private retainedSandboxAgentSessions(sandboxBindingRef: string): string[] {
     return this.readNanoHost(({ sqlite }) =>
-      sqlite
-        .prepare(`SELECT b.agent_session_id FROM agent_session_runtime_bindings b
-          JOIN harness_instance_records h ON h.harness_instance_id = b.harness_instance_id
-          JOIN sandbox_runtime_records s ON s.sandbox_runtime_id = h.sandbox_runtime_id
-          WHERE s.sandbox_binding_ref = ?`)
-        .pluck()
-        .all(sandboxBindingRef)
+      drizzle(sqlite)
+        .values<string[]>(sql`SELECT p.agent_session_id FROM participant_launches p
+          JOIN sandbox_runtime_records s ON s.sandbox_runtime_id=p.sandbox_incarnation
+          WHERE s.sandbox_binding_ref=${sandboxBindingRef} AND p.state IN ('claimed','closing')`)
+        .flat()
     ) as string[];
   }
 
@@ -5334,14 +5337,12 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
         !priorEpoch
       ) {
         const activeBindings = this.readNanoHost(({ sqlite }) =>
-          sqlite
-            .prepare(`
-        SELECT b.current_attempt_id AS attemptId, b.agent_session_runtime_binding_id AS bindingId
-        FROM agent_session_runtime_bindings b JOIN harness_instance_records h
+          drizzle(sqlite).all(sql`
+        SELECT b.occupied_attempt_id AS attemptId, b.harness_handle_id AS bindingId
+        FROM harness_residency b JOIN harness_instance_records h
           ON h.harness_instance_id = b.harness_instance_id
-        WHERE h.sandbox_runtime_id = ? AND b.lifecycle_state = 'active'
+        WHERE h.sandbox_runtime_id = ${sandbox.sandboxRuntimeId} AND b.occupied_turn_id IS NOT NULL
       `)
-            .all(sandbox.sandboxRuntimeId)
         ) as Array<{ attemptId: string; bindingId: string }>;
         const nativeActive = harnesses.reduce(
           (count, harness) => count + harness.activeTurnCount,
@@ -5379,16 +5380,10 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
         if (selectedHarness) {
           if (selectedHarness.activeTurnCount >= selectedHarness.maxActiveTurns) continue;
           const retainedThread = this.readNanoHost(({ sqlite }) =>
-            sqlite
-              .prepare(`
-          SELECT 1 FROM agent_session_runtime_bindings
-          WHERE harness_instance_id = ? AND workspace_id = ? AND thread_id = ? AND lifecycle_state <> 'closed'
+            drizzle(sqlite).get(sql`
+          SELECT 1 FROM harness_handles
+          WHERE harness_instance_id = ${selectedHarness.harnessInstanceId} AND workspace_id = ${environmentPackage.scope.workspaceId} AND thread_id = ${environmentPackage.scope.threadId}
         `)
-              .get(
-                selectedHarness.harnessInstanceId,
-                environmentPackage.scope.workspaceId,
-                environmentPackage.scope.threadId
-              )
           );
           if (
             !retainedThread &&
@@ -5422,25 +5417,21 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       )
         continue;
       const bindings = this.readNanoHost(({ sqlite }) =>
-        sqlite
-          .prepare(
-            `SELECT b.agent_session_id AS agentSessionId,
-                b.agent_session_runtime_binding_id AS agentSessionRuntimeBindingId,
+        drizzle(sqlite).all(sql`SELECT b.agent_session_id AS agentSessionId,
+                b.harness_handle_id AS agentSessionRuntimeBindingId,
                 b.harness_instance_id AS harnessInstanceId,
                 h.harness_binding_ref AS harnessBindingRef,
                 h.harness_compatibility_key AS harnessCompatibilityKey,
-                b.lifecycle_state AS lifecycleState,
-                b.current_turn_id AS currentTurnId,
-                b.current_attempt_id AS currentAttemptId,
+                b.participant_state AS participantState,
+                b.occupied_turn_id AS currentTurnId,
+                b.occupied_attempt_id AS currentAttemptId,
                 b.cleanup_state AS cleanupState,
                 b.native_handle_state AS nativeHandleState,
                 b.native_handle_digest AS nativeHandleDigest
-         FROM agent_session_runtime_bindings b
+         FROM harness_residency b
          JOIN harness_instance_records h ON h.harness_instance_id = b.harness_instance_id
-         WHERE h.sandbox_runtime_id = ?
-         ORDER BY b.agent_session_runtime_binding_id`
-          )
-          .all(sandbox.sandboxRuntimeId)
+         WHERE h.sandbox_runtime_id = ${sandbox.sandboxRuntimeId}
+         ORDER BY b.harness_handle_id`)
       ) as Array<{
         readonly agentSessionId: string;
         readonly agentSessionRuntimeBindingId: string;
@@ -5450,7 +5441,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
         readonly harnessBindingRef: string;
         readonly harnessCompatibilityKey: string;
         readonly harnessInstanceId: string;
-        readonly lifecycleState: string;
+        readonly participantState: 'claimed' | 'closing' | null;
         readonly nativeHandleState: string;
         readonly nativeHandleDigest: string | null;
       }>;
@@ -5460,8 +5451,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
             binding.currentTurnId !== null ||
             binding.currentAttemptId !== null ||
             (!priorEpoch &&
-              binding.lifecycleState !== 'closed' &&
-              (binding.lifecycleState !== 'open' ||
+              (binding.participantState !== 'claimed' ||
                 binding.cleanupState !== 'clean' ||
                 this.agentSessionCloseOwners.has(binding.agentSessionRuntimeBindingId)))
         )
@@ -5538,7 +5528,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
             harnessBindingRef: binding.harnessBindingRef,
             harnessCompatibilityKey: binding.harnessCompatibilityKey,
             harnessInstanceId: binding.harnessInstanceId,
-            lifecycleState: binding.lifecycleState,
+            participantState: binding.participantState,
             nativeHandleDigest:
               binding.nativeHandleState === 'ready' ? binding.nativeHandleDigest : null,
             reusable: false,
@@ -5844,10 +5834,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       (provedPredecessor !== undefined &&
         !eviction.priorEpoch &&
         !eviction.closeCleanupRequired &&
-        eviction.bindings.every(
-          (binding) =>
-            binding.lifecycleState === 'closed' || this.hasProcessLocalAgentSession(binding)
-        ));
+        eviction.bindings.every((binding) => this.hasProcessLocalAgentSession(binding)));
     for (const binding of eviction.bindings)
       await this.handoffDurableAgentSessionProof(binding, undefined, eviction);
     const current = this.inspectIncompatibleIdleSandbox(environmentPackage, forceRetirement);
@@ -5920,7 +5907,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
           harnessInstanceId: binding.harnessInstanceId,
           harnessBindingRef: binding.harnessBindingRef,
           harnessCompatibilityKey: binding.harnessCompatibilityKey,
-          lifecycleState: binding.lifecycleState,
+          participantState: binding.participantState,
           nativeHandleDigest: binding.nativeHandleDigest,
         })),
         ...(originalStorageBinding
@@ -5961,7 +5948,6 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
         isScopeAdmitted(this.coreDb.dataRoot, 'workspace', eviction.retirementOwner.workspaceId)
       ) {
         for (const binding of eviction.bindings) {
-          if (binding.lifecycleState === 'closed') continue;
           try {
             await this.closeDurableAgentSession(
               binding,
@@ -7238,14 +7224,8 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
         workspaceId: session.environmentPackage.scope.workspaceId,
       });
       const retainedBinding = this.readNanoHost(({ sqlite }) =>
-        sqlite
-          .prepare(`SELECT runtime_env_check_versions_json AS versions
-        FROM agent_session_runtime_bindings WHERE agent_session_runtime_binding_id=? AND harness_instance_id=? AND agent_session_id=?`)
-          .get(
-            session.agentSessionRuntimeBindingId,
-            session.harnessInstanceId,
-            session.environmentPackage.scope.agentSessionId
-          )
+        drizzle(sqlite).get(sql`SELECT runtime_env_check_versions_json AS versions
+        FROM harness_handles WHERE harness_handle_id=${session.agentSessionRuntimeBindingId} AND harness_instance_id=${session.harnessInstanceId} AND agent_session_id=${session.environmentPackage.scope.agentSessionId}`)
       ) as { versions: string | null } | undefined;
       if (!retainedBinding) throw new Error('Original credential binding lineage is unavailable.');
       await initializeNanoHostRuntimeCheckVersions(this.harnessWriter(), {
@@ -7775,15 +7755,9 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
     try {
       const values = await this.restoreCollectionRuntimeCredentials(session, db);
       const row = this.readNanoHost(({ sqlite }) =>
-        sqlite
-          .prepare(`SELECT schema_version AS schemaVersion,
-        runtime_env_check_versions_json AS versions FROM agent_session_runtime_bindings
-        WHERE agent_session_runtime_binding_id=? AND harness_instance_id=? AND agent_session_id=?`)
-          .get(
-            session.agentSessionRuntimeBindingId,
-            session.harnessInstanceId,
-            session.environmentPackage.scope.agentSessionId
-          )
+        drizzle(sqlite).get(sql`SELECT schema_version AS schemaVersion,
+        runtime_env_check_versions_json AS versions FROM harness_handles
+        WHERE harness_handle_id=${session.agentSessionRuntimeBindingId} AND harness_instance_id=${session.harnessInstanceId} AND agent_session_id=${session.environmentPackage.scope.agentSessionId}`)
       ) as { schemaVersion: unknown; versions: string } | undefined;
       if (!row) throw new Error('Original credential binding lineage is unavailable.');
       readRetainedV1(row, () => row);
@@ -8117,32 +8091,21 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
     const native =
       attempt.operationId === submissionId && anchor
         ? (this.readNanoHost(({ sqlite }) =>
-            sqlite
-              .prepare(`
+            drizzle(sqlite).get(sql`
         SELECT s.sandbox_runtime_id AS incarnationId
-        FROM agent_session_runtime_bindings b
+        FROM harness_residency b
         JOIN harness_instance_records h ON h.harness_instance_id = b.harness_instance_id
         JOIN sandbox_runtime_records s ON s.sandbox_runtime_id = h.sandbox_runtime_id
         JOIN nanohost_runtime_targets r ON r.target_id = s.runtime_target_id
-        JOIN worker_backend_sessions w ON w.attempt_id = b.current_attempt_id
-        WHERE b.agent_session_id = ? AND b.current_attempt_id = ? AND b.current_turn_id = ?
-          AND b.workspace_id = ? AND b.thread_id = ? AND b.lifecycle_state = 'active'
-          AND w.package_snapshot_id = ? AND w.agent_session_id = b.agent_session_id
-          AND w.workspace_id = b.workspace_id AND w.thread_id = b.thread_id AND w.turn_id = b.current_turn_id
-          AND s.runtime_target_id = ? AND s.origin_physical_epoch = ?
+        JOIN worker_backend_sessions w ON w.attempt_id = b.occupied_attempt_id
+        WHERE b.agent_session_id = ${attempt.agentSessionId} AND b.occupied_attempt_id = ${attempt.attemptId} AND b.occupied_turn_id = ${attempt.turnId}
+          AND b.workspace_id = ${attempt.workspaceId} AND b.thread_id = ${attempt.threadId} AND b.occupied_turn_id IS NOT NULL
+          AND w.package_snapshot_id = ${attempt.inputRef} AND w.agent_session_id = b.agent_session_id
+          AND w.workspace_id = b.workspace_id AND w.thread_id = b.thread_id AND w.turn_id = b.occupied_turn_id
+          AND s.runtime_target_id = ${anchor.runtimeTargetId} AND s.origin_physical_epoch = ${anchor.originPhysicalEpoch}
           AND r.physical_epoch = s.origin_physical_epoch AND r.ready = 1
           AND h.lifecycle_state = 'open' AND h.active_turn_count > 0 AND s.lifecycle_state = 'open'
       `)
-              .get(
-                attempt.agentSessionId,
-                attempt.attemptId,
-                attempt.turnId,
-                attempt.workspaceId,
-                attempt.threadId,
-                attempt.inputRef,
-                anchor.runtimeTargetId,
-                anchor.originPhysicalEpoch
-              )
           ) as { incarnationId: string } | undefined)
         : undefined;
     const nativeAccepted =
@@ -8323,16 +8286,17 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       await this.cleanupSession(identity, { failedCloseout: true });
     }
     const resident = this.readNanoHost(({ sqlite }) =>
-      sqlite
-        .prepare(`SELECT b.lifecycle_state AS lifecycleState, b.cleanup_state AS cleanupState,
-      b.current_turn_id AS turnId, b.current_attempt_id AS attemptId, h.lifecycle_state AS harnessState,
+      drizzle(
+        sqlite
+      ).get(sql`SELECT b.run_end_at AS endedAt, b.run_occurrence_id AS runId, b.cleanup_state AS cleanupState,
+      b.occupied_turn_id AS turnId, b.occupied_attempt_id AS attemptId, h.lifecycle_state AS harnessState,
       h.drain_state AS drainState, s.cleanup_state AS sandboxCleanup
-      FROM agent_session_runtime_bindings b JOIN harness_instance_records h ON h.harness_instance_id = b.harness_instance_id
-      JOIN sandbox_runtime_records s ON s.sandbox_runtime_id = h.sandbox_runtime_id WHERE b.agent_session_id = ?`)
-        .get(attempt.agentSessionId)
+      FROM harness_residency b JOIN harness_instance_records h ON h.harness_instance_id = b.harness_instance_id
+      JOIN sandbox_runtime_records s ON s.sandbox_runtime_id = h.sandbox_runtime_id WHERE b.agent_session_id = ${attempt.agentSessionId}`)
     ) as
       | {
-          lifecycleState: string;
+          endedAt: string | null;
+          runId: string | null;
           cleanupState: string;
           turnId: string | null;
           attemptId: string | null;
@@ -8343,7 +8307,8 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       | undefined;
     if (
       resident &&
-      (!['open', 'closed'].includes(resident.lifecycleState) ||
+      (resident.runId !== attempt.attemptId ||
+        !resident.endedAt ||
         resident.cleanupState !== 'clean' ||
         resident.turnId !== null ||
         resident.attemptId !== null ||
@@ -8373,24 +8338,16 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
     const session = this.sessions.get(packageSnapshotId);
     if (!session) return undefined;
     return this.readNanoHost(({ sqlite }) =>
-      sqlite
-        .prepare(`SELECT b.schema_version AS bindingVersion,h.schema_version AS harnessVersion,
+      drizzle(
+        sqlite
+      ).get(sql`SELECT b.schema_version AS bindingVersion,h.schema_version AS harnessVersion,
       h.lifecycle_state AS lifecycle,h.drain_state AS drain,
       h.operation_state AS state,h.result_fingerprint AS fingerprint,
       CASE WHEN length(CAST(h.result_json AS BLOB))<=65536 THEN h.result_json ELSE NULL END AS result,
       h.result_json IS NOT NULL AS hasResult
-      FROM agent_session_runtime_bindings b JOIN harness_instance_records h ON h.harness_instance_id=b.harness_instance_id
-      WHERE b.agent_session_runtime_binding_id=? AND b.harness_instance_id=? AND b.agent_session_id=?
-        AND b.workspace_id=? AND b.thread_id=? AND b.current_turn_id=? AND b.current_attempt_id=? AND b.lifecycle_state='active'`)
-        .get(
-          session.agentSessionRuntimeBindingId,
-          session.harnessInstanceId,
-          session.environmentPackage.scope.agentSessionId,
-          target.workspaceId,
-          target.threadId,
-          target.turnId,
-          session.attemptId
-        )
+      FROM harness_residency b JOIN harness_instance_records h ON h.harness_instance_id=b.harness_instance_id
+      WHERE b.harness_handle_id=${session.agentSessionRuntimeBindingId} AND b.harness_instance_id=${session.harnessInstanceId} AND b.agent_session_id=${session.environmentPackage.scope.agentSessionId}
+        AND b.workspace_id=${target.workspaceId} AND b.thread_id=${target.threadId} AND b.occupied_turn_id=${target.turnId} AND b.occupied_attempt_id=${session.attemptId} AND b.occupied_turn_id IS NOT NULL`)
     ) as
       | {
           bindingVersion: number;
@@ -9041,17 +8998,9 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
     const row = (await this.afterWorkerControlAcknowledgement(
       () =>
         this.readNanoHost(({ sqlite }) =>
-          sqlite
-            .prepare(
-              'SELECT schema_version AS schemaVersion, runtime_env_check_versions_json AS versions FROM agent_session_runtime_bindings WHERE agent_session_runtime_binding_id = ? AND harness_instance_id = ? AND agent_session_id = ? AND workspace_id = ? AND thread_id = ?'
-            )
-            .get(
-              session.agentSessionRuntimeBindingId,
-              session.harnessInstanceId,
-              session.environmentPackage.scope.agentSessionId,
-              session.environmentPackage.scope.workspaceId,
-              session.environmentPackage.scope.threadId
-            )
+          drizzle(sqlite).get(
+            sql`SELECT schema_version AS schemaVersion, runtime_env_check_versions_json AS versions FROM harness_handles WHERE harness_handle_id = ${session.agentSessionRuntimeBindingId} AND harness_instance_id = ${session.harnessInstanceId} AND agent_session_id = ${session.environmentPackage.scope.agentSessionId} AND workspace_id = ${session.environmentPackage.scope.workspaceId} AND thread_id = ${session.environmentPackage.scope.threadId}`
+          )
         ),
       signal
     )) as { schemaVersion: unknown; versions: string | null } | undefined;
@@ -9346,19 +9295,11 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
     const digests = (await this.afterWorkerControlAcknowledgement(
       () =>
         this.readNanoHost(({ sqlite }) =>
-          sqlite
-            .prepare(
-              `SELECT inference_loopback_credential_digest AS inference, capability_loopback_credential_digest AS capability
-         FROM agent_session_runtime_bindings WHERE agent_session_runtime_binding_id = ?
-           AND harness_instance_id = ? AND agent_session_id = ? AND workspace_id = ? AND thread_id = ?`
-            )
-            .get(
-              session.agentSessionRuntimeBindingId,
-              session.harnessInstanceId,
-              session.environmentPackage.scope.agentSessionId,
-              session.environmentPackage.scope.workspaceId,
-              session.environmentPackage.scope.threadId
-            )
+          drizzle(
+            sqlite
+          ).get(sql`SELECT inference_loopback_credential_digest AS inference, capability_loopback_credential_digest AS capability
+         FROM harness_handles WHERE harness_handle_id = ${session.agentSessionRuntimeBindingId}
+           AND harness_instance_id = ${session.harnessInstanceId} AND agent_session_id = ${session.environmentPackage.scope.agentSessionId} AND workspace_id = ${session.environmentPackage.scope.workspaceId} AND thread_id = ${session.environmentPackage.scope.threadId}`)
         ),
       signal
     )) as { inference: string | null; capability: string | null } | undefined;
@@ -10192,24 +10133,15 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
             const binding =
               anchor &&
               this.readNanoHost(({ sqlite }) =>
-                sqlite
-                  .prepare(`SELECT 1
-              FROM agent_session_runtime_bindings b JOIN harness_instance_records h
+                drizzle(sqlite).get(sql`SELECT 1
+              FROM harness_residency b JOIN harness_instance_records h
                 ON h.harness_instance_id=b.harness_instance_id
               JOIN sandbox_runtime_records s ON s.sandbox_runtime_id=h.sandbox_runtime_id
-              WHERE b.agent_session_id=? AND b.workspace_id=? AND b.thread_id=?
-                AND s.runtime_target_id=? AND s.origin_physical_epoch=?
-                AND s.sandbox_binding_ref=? AND b.lifecycle_state IN ('open','closed')
-                AND b.cleanup_state='clean' AND b.current_turn_id IS NULL
-                AND b.current_attempt_id IS NULL AND h.operation_state IN ('idle','settled')`)
-                  .get(
-                    anchor.agentSessionId,
-                    anchor.workspaceId,
-                    anchor.threadId,
-                    identity.runtimeTargetId,
-                    originPhysicalEpoch,
-                    cleanupTarget.sandboxBindingRef
-                  )
+              WHERE b.agent_session_id=${anchor.agentSessionId} AND b.workspace_id=${anchor.workspaceId} AND b.thread_id=${anchor.threadId}
+                AND s.runtime_target_id=${identity.runtimeTargetId} AND s.origin_physical_epoch=${originPhysicalEpoch}
+                AND s.sandbox_binding_ref=${cleanupTarget.sandboxBindingRef} AND b.run_occurrence_id=${other.attemptId} AND b.run_end_at IS NOT NULL
+                AND b.cleanup_state='clean' AND b.occupied_turn_id IS NULL
+                AND b.occupied_attempt_id IS NULL AND h.operation_state IN ('idle','settled')`)
               );
             // This exact live owner's map removal follows acknowledged session.close. A missing
             // SQL row alone supplies no close proof; keep this handle through its release fence.
@@ -10839,9 +10771,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       workspaceDb?.sqlite.close();
     }
     const attachment = this.readNanoHost(({ sqlite }) =>
-      sqlite
-        .prepare(
-          `SELECT b.agent_session_runtime_binding_id AS agentSessionRuntimeBindingId,
+      drizzle(sqlite).get(sql`SELECT b.harness_handle_id AS agentSessionRuntimeBindingId,
               b.agent_session_compatibility_key AS agentSessionCompatibilityKey,
               b.workspace_id AS workspaceId, b.thread_id AS threadId,
               b.native_handle_state AS nativeHandleState, b.native_handle_digest AS nativeHandleDigest,
@@ -10852,13 +10782,11 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
               s.sandbox_binding_ref AS sandboxBindingRef, s.runtime_target_id AS runtimeTargetId,
               s.origin_physical_epoch AS originPhysicalEpoch,
               t.deployment_id AS deploymentId
-       FROM agent_session_runtime_bindings b
+       FROM harness_handles b
        JOIN harness_instance_records h ON h.harness_instance_id = b.harness_instance_id
        JOIN sandbox_runtime_records s ON s.sandbox_runtime_id = h.sandbox_runtime_id
        JOIN nanohost_runtime_targets t ON t.target_id = s.runtime_target_id
-       WHERE b.agent_session_id = ?`
-        )
-        .get(environmentPackage.scope.agentSessionId)
+       WHERE b.agent_session_id = ${environmentPackage.scope.agentSessionId}`)
     ) as
       | {
           agentSessionRuntimeBindingId: string;
@@ -11015,31 +10943,24 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
         AND a.input_ref = ? AND a.binding_ref = ? AND q.backend_id = 'nanohost'
     `);
     return this.readNanoHost(({ sqlite }) => {
-      const anchors = sqlite
-        .prepare(`SELECT schema_version AS schemaVersion, attempt_id AS attemptId,
+      const anchors = drizzle(
+        sqlite
+      ).all(sql`SELECT schema_version AS schemaVersion, attempt_id AS attemptId,
           workspace_id AS workspaceId, thread_id AS threadId,
           turn_id AS turnId, package_snapshot_id AS packageSnapshotId,
           sandbox_binding_ref AS sandboxBindingRef, runtime_target_id AS runtimeTargetId,
           origin_physical_epoch AS originPhysicalEpoch,
           worker_route_binding_json AS routeBinding, worker_recovery_json AS recovery
-          FROM worker_backend_sessions a WHERE agent_session_id = ?
-          AND ((a.sandbox_binding_ref=? AND a.origin_physical_epoch=?) OR (? IS NULL AND EXISTS (
-            SELECT 1 FROM agent_session_runtime_bindings b
+          FROM worker_backend_sessions a WHERE agent_session_id = ${inspection.agentSessionId}
+          AND ((a.sandbox_binding_ref=${retirement?.sandboxBindingRef ?? null} AND a.origin_physical_epoch=${retirement?.originPhysicalEpoch ?? null}) OR (${retirement?.sandboxBindingRef ?? null} IS NULL AND EXISTS (
+            SELECT 1 FROM harness_handles b
             JOIN harness_instance_records h ON h.harness_instance_id=b.harness_instance_id
             JOIN sandbox_runtime_records s ON s.sandbox_runtime_id=h.sandbox_runtime_id
-            WHERE b.agent_session_runtime_binding_id=? AND b.harness_instance_id=?
+            WHERE b.harness_handle_id=${inspection.agentSessionRuntimeBindingId} AND b.harness_instance_id=${inspection.harnessInstanceId}
             AND b.agent_session_id=a.agent_session_id AND b.workspace_id=a.workspace_id AND b.thread_id=a.thread_id
             AND s.sandbox_binding_ref=a.sandbox_binding_ref AND s.runtime_target_id=a.runtime_target_id
             AND s.origin_physical_epoch=a.origin_physical_epoch)))
-          ORDER BY created_at DESC, attempt_id DESC`)
-        .iterate(
-          inspection.agentSessionId,
-          retirement?.sandboxBindingRef ?? null,
-          retirement?.originPhysicalEpoch ?? null,
-          retirement?.sandboxBindingRef ?? null,
-          inspection.agentSessionRuntimeBindingId,
-          inspection.harnessInstanceId
-        ) as NodeJS.Iterator<
+          ORDER BY created_at DESC, attempt_id DESC`) as Array<
         Pick<
           WorkerBackendSessionRecord,
           | 'attemptId'

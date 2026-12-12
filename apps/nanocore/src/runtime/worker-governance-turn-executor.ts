@@ -28,6 +28,8 @@ import {
   workspaceIdForOwner,
 } from '@openkit/protocol';
 import { workerSessionInputPaths } from '@openkit/worker-protocol';
+import { sql } from 'drizzle-orm';
+import { drizzle } from 'drizzle-orm/better-sqlite3';
 import { readSupportedAgentSetupFeatures } from '../agents/setup-resolver.js';
 import { publishedErrorMessage } from '../api-errors.js';
 import { ArtifactAuthorityError } from '../artifact-authority.js';
@@ -3226,13 +3228,11 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
         coreDb,
         (sqlite) => {
           for (const anchor of cleanups.values()) {
-            const members = sqlite
-              .prepare(`SELECT b.agent_session_id AS agentSessionId,
+            const members = drizzle(sqlite).all(sql`SELECT b.agent_session_id AS agentSessionId,
           b.schema_version AS schemaVersion, h.schema_version AS harnessSchemaVersion
-          FROM agent_session_runtime_bindings b
+          FROM harness_handles b
           JOIN harness_instance_records h ON h.harness_instance_id=b.harness_instance_id
-          WHERE h.sandbox_runtime_id=?`)
-              .all(nanoHostIncarnationIdFromBackendSessionId(anchor.backendSessionId)) as {
+          WHERE h.sandbox_runtime_id=${nanoHostIncarnationIdFromBackendSessionId(anchor.backendSessionId)}`) as {
               agentSessionId: string;
               schemaVersion: unknown;
               harnessSchemaVersion: unknown;

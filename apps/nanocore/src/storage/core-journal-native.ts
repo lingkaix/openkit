@@ -21,6 +21,7 @@ import {
 } from '@openkit/worker-protocol';
 import type Database from 'better-sqlite3';
 import { sql } from 'drizzle-orm';
+import { drizzle } from 'drizzle-orm/better-sqlite3';
 import type { z } from 'zod';
 import { auditEventFromRow, recordServerAuditEvent } from '../audit-events.js';
 import { requireCurrentDeploymentAdmin } from '../auth/access-token-store.js';
@@ -2510,32 +2511,18 @@ function provesCurrentVolumeAttachment(
       ? null
       : readNanoHostWorkerLease({ sqlite }, grant, attempt);
   return (
-    sqlite
-      .prepare(
-        `SELECT 1
+    drizzle(sqlite).get(sql`SELECT 1
        FROM sandbox_runtime_records s
-       WHERE s.sandbox_binding_ref = @sandboxBindingRef AND s.runtime_target_id = @targetId
-         AND s.origin_physical_epoch = @epoch
-         AND s.sandbox_runtime_id = @incarnationId
-         AND (s.sandbox_binding_ref = @grantBindingRef OR EXISTS (
+       WHERE s.sandbox_binding_ref = ${sandboxBindingRef} AND s.runtime_target_id = ${session.runtimeTargetId}
+         AND s.origin_physical_epoch = ${session.originPhysicalEpoch}
+         AND s.sandbox_runtime_id = ${nanoHostIncarnationIdFromBackendSessionId(session.backendSessionId)}
+         AND (s.sandbox_binding_ref = ${session.sandboxBindingRef} OR EXISTS (
            SELECT 1 FROM harness_instance_records h
-           JOIN agent_session_runtime_bindings b ON b.harness_instance_id = h.harness_instance_id
-           WHERE h.sandbox_runtime_id = s.sandbox_runtime_id AND h.harness_instance_id = @harnessId
-             AND b.agent_session_id = @agentSessionId AND b.workspace_id = @workspaceId
-             AND b.thread_id = @threadId AND b.schema_version = 1 AND h.schema_version = 1
-         ))`
-      )
-      .get({
-        agentSessionId: attempt.agentSessionId,
-        workspaceId: attempt.workspaceId,
-        threadId: attempt.threadId,
-        harnessId: route?.binding.harnessInstanceId ?? null,
-        grantBindingRef: session.sandboxBindingRef,
-        sandboxBindingRef,
-        targetId: session.runtimeTargetId,
-        epoch: session.originPhysicalEpoch,
-        incarnationId: nanoHostIncarnationIdFromBackendSessionId(session.backendSessionId),
-      }) !== undefined
+           JOIN harness_handles b ON b.harness_instance_id = h.harness_instance_id
+           WHERE h.sandbox_runtime_id = s.sandbox_runtime_id AND h.harness_instance_id = ${route?.binding.harnessInstanceId ?? null}
+             AND b.agent_session_id = ${attempt.agentSessionId} AND b.workspace_id = ${attempt.workspaceId}
+             AND b.thread_id = ${attempt.threadId} AND b.schema_version = 1 AND h.schema_version = 1
+         ))`) !== undefined
   );
 }
 
@@ -4228,15 +4215,15 @@ export function reserveCoreIdleCleanupInDb(
       nanoHost
     ).some((active) => !refusal || active.attemptId !== attempt.attemptId) ||
     (!refusal &&
-      native
-        .prepare(`SELECT 1 FROM harness_instance_records h WHERE h.sandbox_runtime_id = ?
+      drizzle(
+        native
+      ).get(sql`SELECT 1 FROM harness_instance_records h WHERE h.sandbox_runtime_id = ${resident.id}
         AND (h.schema_version <> 1 OR h.active_turn_count <> 0
-          OR (h.harness_instance_id IS NOT ? AND h.operation_state NOT IN ('idle', 'settled'))
-          OR EXISTS (SELECT 1 FROM agent_session_runtime_bindings b
+          OR (h.harness_instance_id IS NOT ${warmClose} AND h.operation_state NOT IN ('idle', 'settled'))
+          OR EXISTS (SELECT 1 FROM harness_residency b
             WHERE b.harness_instance_id = h.harness_instance_id
-            AND (b.schema_version <> 1 OR b.current_turn_id IS NOT NULL
-              OR b.current_attempt_id IS NOT NULL))) LIMIT 1`)
-        .get(resident.id, warmClose))
+            AND (b.schema_version <> 1 OR b.occupied_turn_id IS NOT NULL
+              OR b.occupied_attempt_id IS NOT NULL))) LIMIT 1`))
   )
     throw new CoreJournalRefusal('Core idle cleanup resident is stale or has live work.');
 
@@ -4693,10 +4680,8 @@ function requireUndeliveredRefusalSuccessor(
       .prepare(`SELECT 1 FROM worker_control_records WHERE package_snapshot_id=? UNION ALL
       SELECT 1 FROM worker_control_sequence_fingerprints WHERE package_snapshot_id=?`)
       .get(attempt.inputRef, attempt.inputRef) ||
-    native
-      .prepare(`SELECT 1 FROM agent_session_runtime_bindings
-      WHERE current_attempt_id=? OR current_turn_id=? OR agent_session_id=?`)
-      .get(attemptId, attempt.turnId, attempt.agentSessionId) ||
+    drizzle(native).get(sql`SELECT 1 FROM harness_residency
+      WHERE occupied_attempt_id=${attemptId} OR occupied_turn_id=${attempt.turnId} OR agent_session_id=${attempt.agentSessionId}`) ||
     native
       .prepare(
         "SELECT 1 FROM sandbox_runtime_records WHERE sandbox_binding_ref=? AND lifecycle_state NOT IN ('allocating', 'stopped')"
@@ -5644,14 +5629,14 @@ function readRetirementMembers(
   const placement = original.originalPlacement;
   if (!placement || (!runs && placement.attachment.kind !== 'attached')) return null;
   const attachment = placement.attachment;
-  const rows = db.sqlite
-    .prepare(`SELECT workspace_id, db_generation, sandbox_id, sandbox_incarnation,
+  const rows = drizzle(
+    db.sqlite
+  ).all(sql`SELECT workspace_id, db_generation, sandbox_id, sandbox_incarnation,
       participant_id, original_launch_ref, original_placement_ref, attempt_id, role, thread_id,
-      turn_id, agent_session_id, work_slot_ref, principal_id, agent_session_runtime_binding_id,
+      turn_id, agent_session_id, work_slot_ref, principal_id, harness_handle_id,
       harness_instance_id, harness_sequence, volume_id, volume_generation, storage_ref,
       attachment_generation, state, schema_version
-      FROM sandbox_participants WHERE sandbox_incarnation=? ORDER BY participant_id`)
-    .all(placement.incarnationId) as {
+      FROM participant_launches WHERE sandbox_incarnation=${placement.incarnationId} ORDER BY participant_id`) as {
     workspace_id: string;
     db_generation: number;
     sandbox_id: string;

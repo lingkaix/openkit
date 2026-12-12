@@ -1,5 +1,7 @@
 import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
+import { sql } from 'drizzle-orm';
+import { drizzle } from 'drizzle-orm/better-sqlite3';
 import { requireSchedulerExecutionAttempt } from '../runtime/execution-attempt-records.js';
 import { getNanoHostRuntimeTarget } from '../runtime/nanohost-runtime-target-records.js';
 import {
@@ -90,11 +92,9 @@ function requireIdleCaptureAttachment(
   const placement = creator?.originalPlacement;
   const liveMember =
     placement &&
-    proof.native
-      .prepare(`SELECT 1 FROM agent_session_runtime_bindings b
+    drizzle(proof.native).get(sql`SELECT 1 FROM harness_handles b
        JOIN harness_instance_records h ON h.harness_instance_id=b.harness_instance_id
-       WHERE b.agent_session_id=? AND b.workspace_id=? AND b.thread_id=? AND h.sandbox_runtime_id=?`)
-      .get(anchor.agentSessionId, anchor.workspaceId, anchor.threadId, placement.incarnationId);
+       WHERE b.agent_session_id=${anchor.agentSessionId} AND b.workspace_id=${anchor.workspaceId} AND b.thread_id=${anchor.threadId} AND h.sandbox_runtime_id=${placement.incarnationId}`);
   if (
     !creator ||
     !placement ||

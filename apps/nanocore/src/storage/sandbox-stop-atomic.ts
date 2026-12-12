@@ -363,14 +363,6 @@ export function completeSandboxStopAtomicInTransaction(
          WHERE sandbox_runtime_id = ? AND lifecycle_state = ?`
       ).run(input.stopRequestId ?? null, input.timestamp, row.sandboxRuntimeId, row.lifecycleState);
 
-      // A covered whole Stop ends every continuity binding in this exact incarnation.
-      drizzle(db).run(sql`DELETE FROM agent_session_runtime_bindings
-        WHERE harness_instance_id IN (SELECT harness_instance_id FROM harness_instance_records
-          WHERE sandbox_runtime_id = ${row.sandboxRuntimeId})`);
-      drizzle(db).run(sql`UPDATE harness_instance_records SET open_session_count = 0,
-        active_turn_count = 0, updated_at = ${input.timestamp}
-        WHERE sandbox_runtime_id = ${row.sandboxRuntimeId}`);
-
       for (const member of closingMembers) {
         if (member.state === 'claimed') {
           closeSandboxParticipantInTransaction(db, {
@@ -388,6 +380,13 @@ export function completeSandboxStopAtomicInTransaction(
           timestamp: input.timestamp,
         });
       }
+      // A covered whole Stop ends every continuity binding in this exact incarnation.
+      drizzle(db).run(sql`DELETE FROM harness_handles
+        WHERE harness_instance_id IN (SELECT harness_instance_id FROM harness_instance_records
+          WHERE sandbox_runtime_id = ${row.sandboxRuntimeId})`);
+      drizzle(db).run(sql`UPDATE harness_instance_records SET open_session_count = 0,
+        active_turn_count = 0, updated_at = ${input.timestamp}
+        WHERE sandbox_runtime_id = ${row.sandboxRuntimeId}`);
 
       const storage = input.storageSettlement;
       if (storage) {

@@ -111,6 +111,7 @@ import {
   type FileStorageReservation,
   type FileWriteCapacity,
 } from './artifacts/file-admission.js';
+import { readSingleFileSnapshot } from './lifecycle-commit-p03.js';
 
 export { FileAdmissionError };
 
@@ -262,7 +263,7 @@ function readNativeWorkspaceObstructions(
   requirePurged: boolean
 ) {
   const result = getControlStoreWorkerClient().readAdmittedNanoHost(core.dataRoot, (sqlite) =>
-    sqlite.transaction(() => {
+    readSingleFileSnapshot(sqlite, () => {
       const sessionIds = sqlite
         .prepare(
           "SELECT attempt_id FROM worker_backend_sessions WHERE workspace_id=? AND (state<>'cleaned' OR physical_cleaned_at IS NULL)"
@@ -288,11 +289,9 @@ function readNativeWorkspaceObstructions(
         if (!binding) throw new Error('Missing storage authority.');
         return binding;
       });
-      const bindings = sqlite
-        .prepare(
-          'SELECT schema_version AS schemaVersion,agent_session_id AS id,thread_id AS threadId FROM agent_session_runtime_bindings WHERE workspace_id=?'
-        )
-        .all(workspaceId) as { schemaVersion: number; id: string; threadId: string }[];
+      const bindings = drizzle(sqlite).all(
+        sql`SELECT schema_version AS schemaVersion,agent_session_id AS id,thread_id AS threadId FROM harness_handles WHERE workspace_id=${workspaceId}`
+      ) as { schemaVersion: number; id: string; threadId: string }[];
       for (const row of bindings) readRetainedV1(row, () => undefined);
       // A terminal Core row alone does not prove release of a submitted Native placement.
       const unproved = (
@@ -314,7 +313,7 @@ function readNativeWorkspaceObstructions(
         );
       });
       return { sessions, storage, bindings, unproved };
-    })()
+    })
   );
   if (result.state !== 'ready')
     throw new Error('NanoHost Workspace cleanup evidence is unavailable.');

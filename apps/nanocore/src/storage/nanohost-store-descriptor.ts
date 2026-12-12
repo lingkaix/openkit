@@ -2,8 +2,8 @@
 export const nanoHostStoreDescriptor = {
   owner: 'nanohost',
   requiredTables: [
-    'agent_session_runtime_binding_image_digests',
-    'agent_session_runtime_bindings',
+    'harness_handle_image_digests',
+    'harness_handles',
     'harness_instance_records',
     'nanohost_integration_identities',
     'nanohost_physical_epochs',

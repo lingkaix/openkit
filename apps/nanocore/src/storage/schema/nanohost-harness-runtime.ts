@@ -1,5 +1,4 @@
 import { writeRetainedV1 } from '@openkit/protocol';
-import { sql } from 'drizzle-orm';
 import {
   index,
   integer,
@@ -137,17 +136,17 @@ export const harnessInstanceRecords = sqliteTable(
   ]
 );
 
-/** Private Core AgentSession-to-Harness continuity projection. */
-export const agentSessionRuntimeBindings = sqliteTable(
-  'agent_session_runtime_bindings',
+/** Native handle and immutable launch identity. The participant owns occupancy. */
+export const harnessHandles = sqliteTable(
+  'harness_handles',
   {
     /** Retained JSON payload format; native DDL versions scalar columns separately. */
     schemaVersion: integer('schema_version').notNull().default(writeRetainedV1({}).schemaVersion),
     /** Stable private binding identity. */
-    agentSessionRuntimeBindingId: text('agent_session_runtime_binding_id').primaryKey().notNull(),
+    agentSessionRuntimeBindingId: text('harness_handle_id').primaryKey().notNull(),
     /** Owning Harness identity. */
     harnessInstanceId: text('harness_instance_id').notNull(),
-    /** Exact Core AgentSession identity. */
+    /** Exact launch identity. */
     agentSessionId: text('agent_session_id').notNull(),
     /** Exact Workspace lineage. */
     workspaceId: text('workspace_id').notNull(),
@@ -161,15 +160,9 @@ export const agentSessionRuntimeBindings = sqliteTable(
     nativeHandleState: text('native_handle_state').notNull(),
     /** Product-safe digest of the restricted native handle. */
     nativeHandleDigest: text('native_handle_digest'),
-    /** Binding lifecycle state. */
-    lifecycleState: text('lifecycle_state').notNull(),
-    /** Active Turn identity, when present. */
-    currentTurnId: text('current_turn_id'),
-    /** Active Turn execution lease, when present. */
-    currentAttemptId: text('current_attempt_id'),
-    /** Next sequential Turn number for this exact AgentSession binding. */
+    /** Next sequential Turn number for this handle. */
     nextTurnSequence: integer('next_turn_sequence').notNull(),
-    /** AgentSession-local cleanup proof. */
+    /** Handle-local cleanup proof. */
     cleanupState: text('cleanup_state').notNull(),
     /** Creation timestamp. */
     createdAt: text('created_at').notNull(),
@@ -192,23 +185,17 @@ export const agentSessionRuntimeBindings = sqliteTable(
     runtimeEnvCheckVersionsJson: text('runtime_env_check_versions_json'),
   },
   (table) => [
-    uniqueIndex('agent_session_runtime_bindings_session_idx').on(table.agentSessionId),
-    uniqueIndex('agent_session_runtime_bindings_current_thread_idx')
-      .on(table.workspaceId, table.threadId)
-      .where(sql`${table.lifecycleState} NOT IN ('closed', 'failed')`),
-    index('agent_session_runtime_bindings_harness_idx').on(
-      table.harnessInstanceId,
-      table.lifecycleState
-    ),
+    uniqueIndex('harness_handles_launch_idx').on(table.agentSessionId),
+    index('harness_handles_harness_idx').on(table.harnessInstanceId),
   ]
 );
 
 /** Binding-time copy of measured harness identity that survives Sandbox projection deletion. */
-export const agentSessionRuntimeBindingImageDigests = sqliteTable(
-  'agent_session_runtime_binding_image_digests',
+export const harnessHandleImageDigests = sqliteTable(
+  'harness_handle_image_digests',
   {
-    /** Exact AgentSession runtime binding whose digest was copied. */
-    agentSessionRuntimeBindingId: text('agent_session_runtime_binding_id').notNull(),
+    /** Exact Harness handle whose digest was copied. */
+    agentSessionRuntimeBindingId: text('harness_handle_id').notNull(),
     /** Measured sandbox image digest copied as a value at binding time. */
     imageDigest: text('image_digest').notNull(),
     /** Timestamp of the immutable copy. */

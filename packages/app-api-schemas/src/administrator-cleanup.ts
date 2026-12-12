@@ -24,7 +24,7 @@ export const ADMINISTRATOR_CLEANUP_SOURCES = [
   'workspace-registry',
   'execution-attempt',
   'backend-session',
-  'agent-session-binding',
+  'harness-handle',
   'sandbox-runtime',
   'worker-storage',
 ] as const;
@@ -40,7 +40,7 @@ export const ADMINISTRATOR_CLEANUP_SOURCE_OWNERS = {
   'workspace-registry': 'docs/specs/20260715-multi_user_workspace_system.md',
   'execution-attempt': 'docs/specs/20260703-durable_scheduler_design.md',
   'backend-session': 'docs/specs/20260802-nanohost_runtime_and_transport.md',
-  'agent-session-binding': 'docs/specs/20260802-nanohost_runtime_and_transport.md',
+  'harness-handle': 'docs/specs/20260802-nanohost_runtime_and_transport.md',
   'sandbox-runtime': 'docs/specs/20260802-nanohost_runtime_and_transport.md',
   'worker-storage': 'docs/specs/20260910-persistent_worker_volumes.md',
 } as const;
@@ -188,18 +188,19 @@ export const AdministratorCleanupBackendSessionItemSchema = cleanupItemSchema(
   }
 );
 
-/** AgentSession-local lifecycle and cleanup observations, excluding restricted native state. */
-export const AdministratorCleanupAgentSessionBindingItemSchema = cleanupItemSchema(
-  'agent-session-binding',
+/** Harness handle occupancy and cleanup observations, excluding restricted native state. */
+export const AdministratorCleanupHarnessHandleItemSchema = cleanupItemSchema(
+  'harness-handle',
   {
-    kind: z.literal('agent-session-binding'),
-    agentSessionRuntimeBindingId: opaqueId,
-    agentSessionId: AgentSessionIdSchema,
+    kind: z.literal('harness-handle'),
+    harnessHandleId: opaqueId,
+    launchId: AgentSessionIdSchema,
     workspaceId: WorkspaceIdSchema,
     threadId: ThreadIdSchema,
   },
   {
-    lifecycleState: z.enum(['opening', 'open', 'active', 'closing', 'closed', 'failed']),
+    participantState: z.enum(['claimed', 'closing']).nullable(),
+    turnOccupied: z.boolean(),
     cleanupState: z.enum(['clean', 'pending', 'unknown']),
   }
 );
@@ -243,7 +244,7 @@ export const AdministratorCleanupItemSchema = z.discriminatedUnion('source', [
   AdministratorCleanupWorkspaceRegistryItemSchema,
   AdministratorCleanupExecutionAttemptItemSchema,
   AdministratorCleanupBackendSessionItemSchema,
-  AdministratorCleanupAgentSessionBindingItemSchema,
+  AdministratorCleanupHarnessHandleItemSchema,
   AdministratorCleanupSandboxRuntimeItemSchema,
   AdministratorCleanupWorkerStorageItemSchema,
 ]);
@@ -348,9 +349,9 @@ export type AdministratorCleanupExecutionAttemptItem = z.infer<
 export type AdministratorCleanupBackendSessionItem = z.infer<
   typeof AdministratorCleanupBackendSessionItemSchema
 >;
-/** Safe projection of one AgentSession runtime binding. */
-export type AdministratorCleanupAgentSessionBindingItem = z.infer<
-  typeof AdministratorCleanupAgentSessionBindingItemSchema
+/** Safe projection of one Harness handle. */
+export type AdministratorCleanupHarnessHandleItem = z.infer<
+  typeof AdministratorCleanupHarnessHandleItemSchema
 >;
 /** Safe projection of one Sandbox runtime record. */
 export type AdministratorCleanupSandboxRuntimeItem = z.infer<

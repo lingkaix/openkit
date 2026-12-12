@@ -1,12 +1,12 @@
-CREATE TABLE `agent_session_runtime_binding_image_digests` (
-	`agent_session_runtime_binding_id` text NOT NULL,
+CREATE TABLE `harness_handle_image_digests` (
+	`harness_handle_id` text NOT NULL,
 	`image_digest` text NOT NULL,
 	`copied_at` text NOT NULL,
-	PRIMARY KEY (`agent_session_runtime_binding_id`, `image_digest`)
+	PRIMARY KEY (`harness_handle_id`, `image_digest`)
 );
 --> statement-breakpoint
-CREATE TABLE `agent_session_runtime_bindings` (
-	`agent_session_runtime_binding_id` text PRIMARY KEY NOT NULL,
+CREATE TABLE `harness_handles` (
+	`harness_handle_id` text PRIMARY KEY NOT NULL,
 	`harness_instance_id` text NOT NULL REFERENCES `harness_instance_records`(`harness_instance_id`) ON DELETE CASCADE,
 	`agent_session_id` text NOT NULL,
 	`workspace_id` text NOT NULL,
@@ -15,9 +15,6 @@ CREATE TABLE `agent_session_runtime_bindings` (
 	`effective_setup_generation` integer NOT NULL,
 	`native_handle_state` text NOT NULL,
 	`native_handle_digest` text,
-	`lifecycle_state` text NOT NULL,
-	`current_turn_id` text,
-	`current_attempt_id` text,
 	`next_turn_sequence` integer NOT NULL,
 	`cleanup_state` text NOT NULL,
 	`created_at` text NOT NULL,
@@ -28,9 +25,9 @@ CREATE TABLE `agent_session_runtime_bindings` (
 	`inference_loopback_credential_digest` text,
 	`capability_loopback_credential_digest` text,
 	`runtime_env_check_versions_json` text, `schema_version` integer DEFAULT 1 NOT NULL,
-	CONSTRAINT `agent_session_runtime_bindings_loopback_digest_check` CHECK ((`inference_loopback_credential_digest` IS NULL) = (`capability_loopback_credential_digest` IS NULL) AND (`inference_loopback_credential_digest` IS NULL OR `inference_loopback_credential_digest` <> `capability_loopback_credential_digest`)),
-	CONSTRAINT `agent_session_runtime_bindings_setup_generation_check` CHECK (`effective_setup_generation` >= 1),
-	CONSTRAINT `agent_session_runtime_bindings_turn_sequence_check` CHECK (`next_turn_sequence` >= 0)
+	CONSTRAINT `harness_handles_loopback_digest_check` CHECK ((`inference_loopback_credential_digest` IS NULL) = (`capability_loopback_credential_digest` IS NULL) AND (`inference_loopback_credential_digest` IS NULL OR `inference_loopback_credential_digest` <> `capability_loopback_credential_digest`)),
+	CONSTRAINT `harness_handles_setup_generation_check` CHECK (`effective_setup_generation` >= 1),
+	CONSTRAINT `harness_handles_turn_sequence_check` CHECK (`next_turn_sequence` >= 0)
 );
 --> statement-breakpoint
 CREATE TABLE `harness_instance_records` (
@@ -126,11 +123,11 @@ CREATE TABLE `sandbox_participants` (
 	`sandbox_id` text NOT NULL,
 	`sandbox_incarnation` text NOT NULL,
 	`participant_id` text NOT NULL,
-	`agent_session_id` text NOT NULL,
 	`agent_id` text NOT NULL,
 	`thread_id` text NOT NULL,
 	`turn_id` text NOT NULL,
 	`run_occurrence_id` text NOT NULL,
+	`turn_occupied` integer DEFAULT 0 NOT NULL CHECK (`turn_occupied` IN (0, 1)),
 	`task_id` text,
 	`goal_id` text,
 	`principal_id` text NOT NULL,
@@ -148,7 +145,7 @@ CREATE TABLE `sandbox_participants` (
 	`storage_ref` text,
 	`attachment_generation` integer,
 	`work_slot_ref` text,
-	`agent_session_runtime_binding_id` text NOT NULL,
+	`harness_handle_id` text NOT NULL,
 	`harness_instance_id` text NOT NULL,
 	`harness_sequence` integer NOT NULL,
 	`state` text NOT NULL CHECK (`state` IN ('claimed', 'closing', 'disposed')),
@@ -342,13 +339,33 @@ CREATE TABLE `worker_storage_contributors` (
 	CONSTRAINT `worker_storage_contributors_purpose_check` CHECK (`purpose` IN ('work', 'independent-review'))
 );
 --> statement-breakpoint
-CREATE UNIQUE INDEX `agent_session_runtime_bindings_current_thread_idx`
-ON `agent_session_runtime_bindings` (`workspace_id`,`thread_id`)
-WHERE `lifecycle_state` NOT IN ('closed','failed');
+CREATE INDEX harness_handles_harness_idx ON harness_handles (harness_instance_id);
 --> statement-breakpoint
-CREATE INDEX `agent_session_runtime_bindings_harness_idx` ON `agent_session_runtime_bindings` (`harness_instance_id`,`lifecycle_state`);
+CREATE INDEX sandbox_participants_thread_idx ON sandbox_participants(workspace_id,db_generation,thread_id,state);
 --> statement-breakpoint
-CREATE UNIQUE INDEX `agent_session_runtime_bindings_session_idx` ON `agent_session_runtime_bindings` (`agent_session_id`);
+CREATE INDEX sandbox_participants_handle_idx ON sandbox_participants(harness_handle_id,harness_instance_id,state);
+--> statement-breakpoint
+CREATE VIEW participant_launches AS
+ SELECT p.*, json_extract(c.intent_json,'$.launchId') AS agent_session_id
+ FROM sandbox_participants p LEFT JOIN lifecycle_original_commits c
+ ON c.original_key='participant-join:'||p.original_launch_ref;
+--> statement-breakpoint
+CREATE VIEW harness_residency AS
+  SELECT b.*, p.participant_id, p.run_occurrence_id, e.committed_at AS run_end_at, p.state AS participant_state, p.db_generation, p.sandbox_incarnation,
+    CASE WHEN p.turn_occupied = 1 THEN p.turn_id END AS occupied_turn_id,
+    CASE WHEN p.turn_occupied = 1 THEN p.attempt_id END AS occupied_attempt_id
+  FROM harness_handles b
+  LEFT JOIN sandbox_participants p ON p.harness_handle_id=b.harness_handle_id
+    AND p.harness_instance_id=b.harness_instance_id AND p.workspace_id=b.workspace_id AND p.thread_id=b.thread_id
+    AND p.state IN ('claimed','closing')
+  LEFT JOIN lifecycle_original_commits e
+    ON e.original_key='participant-run-end:'||p.run_occurrence_id||':'||p.participant_id
+    AND e.object_name='SandboxParticipant' AND e.committed_state='Released'
+    AND json_extract(e.intent_json,'$.incarnationId')=p.sandbox_incarnation
+    AND json_extract(e.intent_json,'$.dbGeneration')=p.db_generation
+    AND json_extract(e.intent_json,'$.workspaceId')=p.workspace_id;
+--> statement-breakpoint
+CREATE UNIQUE INDEX `harness_handles_launch_idx` ON `harness_handles` (`agent_session_id`);
 --> statement-breakpoint
 CREATE UNIQUE INDEX `harness_instance_records_binding_idx` ON `harness_instance_records` (`harness_binding_ref`);
 --> statement-breakpoint

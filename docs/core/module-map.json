@@ -773,6 +773,7 @@
           "path": "apps/nanocore/src/storage/task-execution-census.ts",
           "exports": [
             "readTaskWorkspaceExecutions",
+            "readTaskNativeExecution",
             "readTaskIngressProof",
             "readTaskRetirementAddressesForJ2",
             "readTaskRetirementAddressesForHarnessClose",

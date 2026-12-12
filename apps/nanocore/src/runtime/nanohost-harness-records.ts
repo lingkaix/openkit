@@ -21,6 +21,8 @@ import {
   parseHarnessResultBody,
 } from '@openkit/worker-protocol';
 import type Database from 'better-sqlite3';
+import { sql } from 'drizzle-orm';
+import { drizzle } from 'drizzle-orm/better-sqlite3';
 import { z } from 'zod';
 import type { HarnessLoginReplacement } from '../operation-contract.js';
 import { TurnStartValidationError } from '../operation-error.js';
@@ -38,6 +40,7 @@ import {
   type bindIdleParticipantInTransaction,
   closeSandboxParticipantInTransaction,
   type JoinSandboxParticipantInput,
+  type settleParticipantRun,
   withdrawOrContradictP3InspectionInTransaction,
 } from '../storage/sandbox-participant-native.js';
 import {
@@ -55,6 +58,7 @@ import type { SandboxTurnAdmission } from '../storage/sandbox-turn-admission-cod
 
 /** Worker-injected SandboxParticipant & P3 slot owner callbacks (keeps P08 native writers Worker-only). */
 export interface NanoHostParticipantOwner {
+  readonly settleParticipantRun: typeof settleParticipantRun;
   readonly bindParticipant?: typeof bindIdleParticipantInTransaction;
   readonly joinParticipant: (
     sqlite: Database.Database,
@@ -211,20 +215,18 @@ export function requireReleasedLoginPredecessor(
   )
     refuse();
   const bindings = z.array(z.object({ bindingId: z.string(), sessionId: z.string() })).parse(
-    native.sqlite
-      .prepare(
-        `SELECT agent_session_runtime_binding_id AS bindingId, agent_session_id AS sessionId
-     FROM agent_session_runtime_bindings WHERE workspace_id=? AND thread_id=?`
-      )
-      .all(context.workspaceId, context.threadId)
+    drizzle(
+      native.sqlite
+    ).all(sql`SELECT harness_handle_id AS bindingId, agent_session_id AS sessionId
+     FROM harness_handles WHERE workspace_id=${context.workspaceId} AND thread_id=${context.threadId}`)
   );
   if (
     bindings.length !== 1 ||
     bindings[0]!.bindingId !== context.agentSessionRuntimeBindingId ||
     bindings[0]!.sessionId !== context.agentSessionId ||
-    native.sqlite
-      .prepare('SELECT 1 FROM agent_session_runtime_bindings WHERE agent_session_id=? LIMIT 1')
-      .get(source.id)
+    drizzle(native.sqlite).get(
+      sql`SELECT 1 FROM harness_handles WHERE agent_session_id=${source.id} LIMIT 1`
+    )
   )
     refuse();
   const warm = attached.attachmentGeneration === retained.attachmentGeneration;
@@ -267,31 +269,21 @@ export function requireReleasedLoginPredecessor(
       originPhysicalEpoch: z.string(),
     })
     .parse(
-      native.sqlite
-        .prepare(
-          `SELECT s.sandbox_binding_ref AS sandboxBindingRef, s.sandbox_runtime_id AS sandboxRuntimeId,
+      drizzle(
+        native.sqlite
+      ).get(sql`SELECT s.sandbox_binding_ref AS sandboxBindingRef, s.sandbox_runtime_id AS sandboxRuntimeId,
       s.sandbox_compatibility_key AS sandboxKey,
       h.harness_compatibility_key AS harnessKey, s.runtime_target_id AS runtimeTargetId,
       s.origin_physical_epoch AS originPhysicalEpoch, EXISTS (
-        SELECT 1 FROM sandbox_participants p WHERE p.sandbox_incarnation=s.sandbox_runtime_id
-        AND p.db_generation=? AND p.workspace_id=b.workspace_id AND p.thread_id=b.thread_id
-        AND p.agent_session_id=? AND p.original_placement_ref=? AND p.storage_ref=?
-        AND p.attachment_generation=? AND p.work_slot_ref=? AND p.state='disposed'
+        SELECT 1 FROM participant_launches p WHERE p.sandbox_incarnation=s.sandbox_runtime_id
+        AND p.db_generation=${placement.dbGeneration} AND p.workspace_id=b.workspace_id AND p.thread_id=b.thread_id
+        AND p.agent_session_id=${source.id} AND p.original_placement_ref=${placement.originalPlacementRef} AND p.storage_ref=${retained.storageRef}
+        AND p.attachment_generation=${retained.attachmentGeneration} AND p.work_slot_ref=${retained.workSlotRef} AND p.state='disposed'
         AND p.schema_version=1
-      ) AS predecessorDisposed FROM agent_session_runtime_bindings b
+      ) AS predecessorDisposed FROM harness_handles b
       JOIN harness_instance_records h ON h.harness_instance_id=b.harness_instance_id
       JOIN sandbox_runtime_records s ON s.sandbox_runtime_id=h.sandbox_runtime_id
-      WHERE b.agent_session_runtime_binding_id=?`
-        )
-        .get(
-          placement.dbGeneration,
-          source.id,
-          placement.originalPlacementRef,
-          retained.storageRef,
-          retained.attachmentGeneration,
-          retained.workSlotRef,
-          context.agentSessionRuntimeBindingId
-        )
+      WHERE b.harness_handle_id=${context.agentSessionRuntimeBindingId}`)
     );
   if (
     physical.sandboxKey !== nanoHostSandboxCompatibilityKey(successor) ||
@@ -1062,17 +1054,19 @@ export function readUnboundNanoHostRetiredResident(
   sandboxBindingRef: string,
   workspaceId: string
 ): { readonly originPhysicalEpoch: string } | undefined {
-  return owner.sqlite
-    .prepare(`SELECT s.origin_physical_epoch AS originPhysicalEpoch FROM sandbox_runtime_records s
-      WHERE s.sandbox_binding_ref=? AND s.lifecycle_state='open' AND s.drain_state='accepting'
+  return drizzle(
+    owner.sqlite
+  ).get(sql`SELECT s.origin_physical_epoch AS originPhysicalEpoch FROM sandbox_runtime_records s
+      WHERE s.sandbox_binding_ref=${sandboxBindingRef} AND s.lifecycle_state='open' AND s.drain_state='accepting'
       AND EXISTS (SELECT 1 FROM sandbox_participants p WHERE p.sandbox_incarnation=s.sandbox_runtime_id
-        AND p.workspace_id=? AND p.state='disposed')
+        AND p.workspace_id=${workspaceId} AND p.state='disposed')
       AND NOT EXISTS (SELECT 1 FROM sandbox_participants p WHERE p.sandbox_incarnation=s.sandbox_runtime_id
         AND p.state IN ('claimed', 'closing'))
       AND NOT EXISTS (SELECT 1 FROM harness_instance_records h WHERE h.sandbox_runtime_id=s.sandbox_runtime_id
         AND (h.active_turn_count<>0 OR h.open_session_count<>0 OR EXISTS (
-          SELECT 1 FROM agent_session_runtime_bindings b WHERE b.harness_instance_id=h.harness_instance_id)))`)
-    .get(sandboxBindingRef, workspaceId) as { readonly originPhysicalEpoch: string } | undefined;
+          SELECT 1 FROM harness_handles b WHERE b.harness_instance_id=h.harness_instance_id)))`) as
+    | { readonly originPhysicalEpoch: string }
+    | undefined;
 }
 
 /**
@@ -1189,16 +1183,16 @@ export function inspectNanoHostAgentSessionContinuity(
       .get(input.agentSessionId, input.admissionAttemptId ?? null, input.admissionAttemptId ?? null)
   );
   const read = (sqlite: NanoHostHarnessDb['sqlite']) =>
-    sqlite
-      .prepare(
-        `SELECT b.schema_version AS schemaVersion, h.schema_version AS harnessSchemaVersion,
-              b.agent_session_runtime_binding_id AS agentSessionRuntimeBindingId,
+    drizzle(
+      sqlite
+    ).get(sql`SELECT b.schema_version AS schemaVersion, h.schema_version AS harnessSchemaVersion,
+              b.harness_handle_id AS agentSessionRuntimeBindingId,
               b.workspace_id AS workspaceId, b.thread_id AS threadId,
               b.agent_session_compatibility_key AS agentSessionCompatibilityKey,
               b.native_handle_state AS nativeHandleState,
               b.native_handle_digest AS nativeHandleDigest,
-              b.lifecycle_state AS bindingLifecycleState,
-              b.current_turn_id AS currentTurnId, b.current_attempt_id AS currentAttemptId,
+              b.participant_state AS participantState,
+              b.occupied_turn_id AS currentTurnId, b.occupied_attempt_id AS currentAttemptId,
               b.cleanup_state AS bindingCleanupState,
               h.harness_instance_id AS harnessInstanceId,
               h.harness_binding_ref AS harnessBindingRef,
@@ -1212,12 +1206,10 @@ export function inspectNanoHostAgentSessionContinuity(
               s.health_state AS sandboxHealthState,
               s.drain_state AS sandboxDrainState,
               s.cleanup_state AS sandboxCleanupState
-       FROM agent_session_runtime_bindings b
+       FROM harness_residency b
        JOIN harness_instance_records h ON h.harness_instance_id = b.harness_instance_id
        JOIN sandbox_runtime_records s ON s.sandbox_runtime_id = h.sandbox_runtime_id
-       WHERE b.agent_session_id = ?`
-      )
-      .get(input.agentSessionId) as
+       WHERE b.agent_session_id = ${input.agentSessionId}`) as
       | {
           readonly schemaVersion: unknown;
           readonly harnessSchemaVersion: unknown;
@@ -1226,7 +1218,7 @@ export function inspectNanoHostAgentSessionContinuity(
           readonly agentSessionCompatibilityKey: string;
           readonly agentSessionRuntimeBindingId: string;
           readonly bindingCleanupState: string;
-          readonly bindingLifecycleState: string;
+          readonly participantState: string | null;
           readonly currentAttemptId: string | null;
           readonly currentTurnId: string | null;
           readonly harnessBindingRef: string;
@@ -1280,7 +1272,7 @@ export function inspectNanoHostAgentSessionContinuity(
     row.sandboxDrainState !== 'accepting' ||
     row.sandboxCleanupState !== 'clean' ||
     row.bindingCleanupState === 'unknown' ||
-    !['open', 'opening', 'closing'].includes(row.bindingLifecycleState)
+    row.participantState !== 'claimed'
   ) {
     throw new Error('NanoHost AgentSession durable binding is not safe for reuse or local close.');
   }
@@ -1297,7 +1289,6 @@ export function inspectNanoHostAgentSessionContinuity(
     nativeHandleDigest: nativeHandleReady ? row.nativeHandleDigest : null,
     reusable:
       row.agentSessionCompatibilityKey === expectedRuntimeCompatibilityKey &&
-      row.bindingLifecycleState === 'open' &&
       row.bindingCleanupState === 'clean' &&
       row.currentTurnId === null &&
       row.currentAttemptId === null &&
@@ -1315,13 +1306,11 @@ export function readNanoHostThreadAgentSessionBinding(
 ): { readonly agentSessionId: string } | null {
   requireIdentity(input.workspaceId, 'Workspace');
   requireIdentity(input.threadId, 'Thread');
-  const rows = owner.sqlite
-    .prepare(
-      `SELECT schema_version AS schemaVersion, agent_session_id AS agentSessionId
-       FROM agent_session_runtime_bindings
-       WHERE workspace_id = ? AND thread_id = ?`
-    )
-    .all(input.workspaceId, input.threadId) as Array<{
+  const rows = drizzle(
+    owner.sqlite
+  ).all(sql`SELECT schema_version AS schemaVersion, agent_session_id AS agentSessionId
+       FROM harness_handles
+       WHERE workspace_id = ${input.workspaceId} AND thread_id = ${input.threadId}`) as Array<{
     readonly schemaVersion: unknown;
     readonly agentSessionId: string;
   }>;
@@ -1370,39 +1359,13 @@ export function openNanoHostAgentSessionBinding(
         nativeEnvironment: { agentId: input.nativeEnvironment.agentId, ...record },
       };
     }
-    const threadBinding = owner.sqlite
-      .prepare(
-        `SELECT 1 FROM agent_session_runtime_bindings
-         WHERE workspace_id = ? AND thread_id = ? LIMIT 1`
-      )
-      .get(input.workspaceId, input.threadId);
-    if (threadBinding) {
-      throw new Error('NanoHost Harness already has a current AgentSession for this Thread.');
-    }
-    owner.sqlite
-      .prepare(
-        `INSERT INTO agent_session_runtime_bindings (
-           agent_session_runtime_binding_id, harness_instance_id, agent_session_id,
+    drizzle(owner.sqlite).run(sql`INSERT INTO harness_handles (
+           harness_handle_id, harness_instance_id, agent_session_id,
            workspace_id, thread_id, agent_session_compatibility_key,
            effective_setup_generation, native_handle_state, native_handle_digest,
-           lifecycle_state, current_turn_id, current_attempt_id, next_turn_sequence, cleanup_state,
+           next_turn_sequence, cleanup_state,
            created_at, updated_at, image_digest, native_environment_json, schema_version
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', NULL, 'opening', NULL, NULL, 0, 'clean', ?, ?, ?, ?, ?)`
-      )
-      .run(
-        input.agentSessionRuntimeBindingId,
-        input.harnessInstanceId,
-        input.agentSessionId,
-        input.workspaceId,
-        input.threadId,
-        input.agentSessionCompatibilityKey,
-        input.effectiveSetupGeneration,
-        input.timestamp,
-        input.timestamp,
-        measuredImageDigest,
-        input.nativeEnvironment ? JSON.stringify(input.nativeEnvironment) : null,
-        writeRetainedV1({}).schemaVersion
-      );
+         ) VALUES (${input.agentSessionRuntimeBindingId}, ${input.harnessInstanceId}, ${input.agentSessionId}, ${input.workspaceId}, ${input.threadId}, ${input.agentSessionCompatibilityKey}, ${input.effectiveSetupGeneration}, 'pending', NULL, 0, 'clean', ${input.timestamp}, ${input.timestamp}, ${measuredImageDigest}, ${input.nativeEnvironment ? JSON.stringify(input.nativeEnvironment) : null}, ${writeRetainedV1({}).schemaVersion})`);
     persistCopiedMeasuredHarnessIdentity(
       owner,
       input.agentSessionRuntimeBindingId,
@@ -1443,13 +1406,11 @@ export function copyNanoHostMeasuredHarnessIdentity(
   if (!/^sha256:[0-9a-f]{64}$/.test(input.imageDigest)) {
     throw new Error('NanoHost image digest is invalid.');
   }
-  const row = owner.sqlite
-    .prepare(
-      `SELECT schema_version AS schemaVersion, image_digest AS imageDigest
-       FROM agent_session_runtime_bindings
-       WHERE agent_session_runtime_binding_id = ?`
-    )
-    .get(input.agentSessionRuntimeBindingId) as
+  const row = drizzle(
+    owner.sqlite
+  ).get(sql`SELECT schema_version AS schemaVersion, image_digest AS imageDigest
+       FROM harness_handles
+       WHERE harness_handle_id = ${input.agentSessionRuntimeBindingId}`) as
     | { readonly schemaVersion: unknown; readonly imageDigest: string | null }
     | undefined;
   if (!row) {
@@ -1460,14 +1421,10 @@ export function copyNanoHostMeasuredHarnessIdentity(
     throw new Error('NanoHost measured harness identity conflicts with the live binding.');
   }
   if (!row.imageDigest) {
-    const updated = owner.sqlite
-      .prepare(
-        `UPDATE agent_session_runtime_bindings
-         SET image_digest = ?, updated_at = ?
-         WHERE agent_session_runtime_binding_id = ?
-           AND image_digest IS NULL`
-      )
-      .run(input.imageDigest, input.timestamp, input.agentSessionRuntimeBindingId);
+    const updated = drizzle(owner.sqlite).run(sql`UPDATE harness_handles
+         SET image_digest = ${input.imageDigest}, updated_at = ${input.timestamp}
+         WHERE harness_handle_id = ${input.agentSessionRuntimeBindingId}
+           AND image_digest IS NULL`);
     if (updated.changes !== 1) {
       throw new Error('NanoHost measured harness identity changed concurrently.');
     }
@@ -1493,27 +1450,21 @@ export function readNanoHostMeasuredHarnessIdentity(
   agentSessionRuntimeBindingId: string
 ): string | null {
   requireIdentity(agentSessionRuntimeBindingId, 'AgentSession runtime binding');
-  const row = owner.sqlite
-    .prepare(
-      `SELECT schema_version AS schemaVersion, image_digest AS imageDigest
-       FROM agent_session_runtime_bindings
-       WHERE agent_session_runtime_binding_id = ?`
-    )
-    .get(agentSessionRuntimeBindingId) as
+  const row = drizzle(
+    owner.sqlite
+  ).get(sql`SELECT schema_version AS schemaVersion, image_digest AS imageDigest
+       FROM harness_handles
+       WHERE harness_handle_id = ${agentSessionRuntimeBindingId}`) as
     | { readonly schemaVersion: unknown; readonly imageDigest: string | null }
     | undefined;
   if (row) readRetainedV1(row, () => row);
   if (typeof row?.imageDigest === 'string' && /^sha256:[0-9a-f]{64}$/.test(row.imageDigest)) {
     return row.imageDigest;
   }
-  const copied = owner.sqlite
-    .prepare(
-      `SELECT image_digest AS imageDigest
-       FROM agent_session_runtime_binding_image_digests
-       WHERE agent_session_runtime_binding_id = ?
-       ORDER BY rowid DESC`
-    )
-    .get(agentSessionRuntimeBindingId) as { readonly imageDigest: string } | undefined;
+  const copied = drizzle(owner.sqlite).get(sql`SELECT image_digest AS imageDigest
+       FROM harness_handle_image_digests
+       WHERE harness_handle_id = ${agentSessionRuntimeBindingId}
+       ORDER BY rowid DESC`) as { readonly imageDigest: string } | undefined;
   if (copied && /^sha256:[0-9a-f]{64}$/.test(copied.imageDigest)) {
     return copied.imageDigest;
   }
@@ -1532,14 +1483,10 @@ export function listNanoHostMeasuredHarnessIdentities(
   agentSessionRuntimeBindingId: string
 ): readonly string[] {
   requireIdentity(agentSessionRuntimeBindingId, 'AgentSession runtime binding');
-  const rows = owner.sqlite
-    .prepare(
-      `SELECT image_digest AS imageDigest
-       FROM agent_session_runtime_binding_image_digests
-       WHERE agent_session_runtime_binding_id = ?
-       ORDER BY image_digest`
-    )
-    .all(agentSessionRuntimeBindingId) as Array<{ readonly imageDigest: string }>;
+  const rows = drizzle(owner.sqlite).all(sql`SELECT image_digest AS imageDigest
+       FROM harness_handle_image_digests
+       WHERE harness_handle_id = ${agentSessionRuntimeBindingId}
+       ORDER BY image_digest`) as Array<{ readonly imageDigest: string }>;
   return rows
     .map((row) => row.imageDigest)
     .filter((digest) => /^sha256:[0-9a-f]{64}$/.test(digest));
@@ -1795,12 +1742,12 @@ function claimRc2SandboxParticipant(
     typeof bindingId !== 'string'
   )
     throw new Error('Participant claim has no exact live launch authority.');
-  const joiningBinding = owner.sqlite
-    .prepare(`SELECT b.agent_session_id AS agentSessionId
-    FROM agent_session_runtime_bindings b JOIN harness_instance_records h
+  const joiningBinding = drizzle(owner.sqlite).get(sql`SELECT b.agent_session_id AS agentSessionId
+    FROM harness_handles b JOIN harness_instance_records h
       ON h.harness_instance_id = b.harness_instance_id
-    WHERE h.sandbox_runtime_id = ? AND b.agent_session_runtime_binding_id = ?`)
-    .get(incarnationId, bindingId) as { agentSessionId: string } | undefined;
+    WHERE h.sandbox_runtime_id = ${incarnationId} AND b.harness_handle_id = ${bindingId}`) as
+    | { agentSessionId: string }
+    | undefined;
   if (!joiningBinding || joiningBinding.agentSessionId !== command.body.agentSessionId)
     throw new Error('Participant claim binding does not match the joining member.');
   const placement = readNanoHostOriginalPlacementForSandbox(owner, {
@@ -1957,23 +1904,16 @@ export function hasRc2SandboxParticipantClaim(
     originalLaunchRef?: string;
   }
 ): boolean {
-  const rows = owner.sqlite
-    .prepare(`SELECT participant_id AS participantId, schema_version AS schemaVersion
-        FROM sandbox_participants WHERE workspace_id = ? AND db_generation = ?
-        AND sandbox_id = ? AND sandbox_incarnation = ? AND agent_session_id = ?
-        AND agent_session_runtime_binding_id = ? AND harness_instance_id = ? AND state = 'claimed'
-        AND (? IS NULL OR original_launch_ref = ?) LIMIT 2`)
-    .all(
-      subject.workspaceId,
-      subject.dbGeneration,
-      nanoHostSandboxId(subject.incarnationId),
-      subject.incarnationId,
-      subject.agentSessionId,
-      subject.bindingId,
-      subject.harnessInstanceId,
-      subject.originalLaunchRef ?? null,
-      subject.originalLaunchRef ?? null
-    ) as { participantId: string; schemaVersion: unknown }[];
+  const rows = drizzle(
+    owner.sqlite
+  ).all(sql`SELECT participant_id AS participantId, schema_version AS schemaVersion
+        FROM participant_launches WHERE workspace_id = ${subject.workspaceId} AND db_generation = ${subject.dbGeneration}
+        AND sandbox_id = ${nanoHostSandboxId(subject.incarnationId)} AND sandbox_incarnation = ${subject.incarnationId} AND agent_session_id = ${subject.agentSessionId}
+        AND harness_handle_id = ${subject.bindingId} AND harness_instance_id = ${subject.harnessInstanceId} AND state = 'claimed'
+        AND (${subject.originalLaunchRef ?? null} IS NULL OR original_launch_ref = ${subject.originalLaunchRef ?? null}) LIMIT 2`) as {
+    participantId: string;
+    schemaVersion: unknown;
+  }[];
   const row = rows[0];
   return (
     rows.length === 1 && !!row && readRetainedV1(row, () => isEntityId('sp', row.participantId))
@@ -2003,16 +1943,16 @@ export function readWarmClosingParticipant(
   harnessId: string,
   body: Readonly<Record<string, unknown>>
 ) {
-  return owner.sqlite
-    .prepare(`SELECT p.participant_id AS id, p.sandbox_incarnation AS incarnationId,
+  return drizzle(
+    owner.sqlite
+  ).get(sql`SELECT p.participant_id AS id, p.sandbox_incarnation AS incarnationId,
       s.sandbox_binding_ref AS sandboxBindingRef, s.origin_physical_epoch AS originPhysicalEpoch,
       h.operation_id AS operationId, h.operation_state AS operationState
-    FROM sandbox_participants p JOIN harness_instance_records h ON h.harness_instance_id=p.harness_instance_id
+    FROM participant_launches p JOIN harness_instance_records h ON h.harness_instance_id=p.harness_instance_id
     JOIN sandbox_runtime_records s ON s.sandbox_runtime_id=h.sandbox_runtime_id AND s.sandbox_runtime_id=p.sandbox_incarnation
-    WHERE h.harness_instance_id=? AND p.agent_session_id=? AND p.agent_session_runtime_binding_id=?
+    WHERE h.harness_instance_id=${harnessId} AND p.agent_session_id=${body.agentSessionId} AND p.harness_handle_id=${body.agentSessionRuntimeBindingId}
     AND p.state='closing' AND p.schema_version=1 AND h.drain_state='draining' AND h.active_turn_count=0
-    AND s.lifecycle_state='open' AND s.drain_state='accepting' AND s.cleanup_state='clean'`)
-    .get(harnessId, body.agentSessionId, body.agentSessionRuntimeBindingId) as
+    AND s.lifecycle_state='open' AND s.drain_state='accepting' AND s.cleanup_state='clean'`) as
     | {
         id: string;
         incarnationId: string;
@@ -2091,27 +2031,13 @@ export function sealRc2SandboxHarnessIngress(
     !readRetainedV1(claim, () => isEntityId('sp', claim.participantId))
   )
     throw new Error('NanoHost ingress has no durable sole participant.');
-  const match = owner.sqlite
-    .prepare(`SELECT 1 FROM sandbox_participants WHERE participant_id=?
-    AND workspace_id=? AND db_generation=? AND sandbox_id=? AND sandbox_incarnation=?
-    AND attempt_id=? AND agent_session_id=? AND thread_id=? AND turn_id=?
-    AND original_placement_ref=? AND storage_ref=? AND attachment_generation=?
-    AND work_slot_ref=? AND role='worker'`)
-    .get(
-      claim.participantId,
-      input.workspaceId,
-      input.dbGeneration,
-      nanoHostSandboxId(input.incarnationId),
-      input.incarnationId,
-      input.creatorAttemptId,
-      input.agentSessionId,
-      input.threadId,
-      input.turnId,
-      input.placementRef,
-      input.storageRef,
-      input.generation,
-      input.workSlotRef
-    );
+  const match = drizzle(
+    owner.sqlite
+  ).get(sql`SELECT 1 FROM participant_launches WHERE participant_id=${claim.participantId}
+    AND workspace_id=${input.workspaceId} AND db_generation=${input.dbGeneration} AND sandbox_id=${nanoHostSandboxId(input.incarnationId)} AND sandbox_incarnation=${input.incarnationId}
+    AND attempt_id=${input.creatorAttemptId} AND agent_session_id=${input.agentSessionId} AND thread_id=${input.threadId} AND turn_id=${input.turnId}
+    AND original_placement_ref=${input.placementRef} AND storage_ref=${input.storageRef} AND attachment_generation=${input.generation}
+    AND work_slot_ref=${input.workSlotRef} AND role='worker'`);
   if (
     !match ||
     (input.expectedClaim &&
@@ -2417,30 +2343,19 @@ export function dispatchNanoHostHarnessOperation(
       }
     }
     if (harness.operation === 'session.open') {
-      const bound = owner.sqlite
-        .prepare(
-          `UPDATE agent_session_runtime_bindings
-           SET inference_loopback_credential_digest = ?, capability_loopback_credential_digest = ?,
-               updated_at = ?
-           WHERE agent_session_runtime_binding_id = ? AND harness_instance_id = ?
-             AND agent_session_id = ? AND lifecycle_state = 'opening'
+      const bound = drizzle(owner.sqlite).run(sql`UPDATE harness_handles
+           SET inference_loopback_credential_digest = ${requireSha256(
+             durableBody.inferenceLoopbackCredentialHash,
+             'inference loopback credential hash'
+           )}, capability_loopback_credential_digest = ${requireSha256(
+             durableBody.capabilityLoopbackCredentialHash,
+             'capability loopback credential hash'
+           )},
+               updated_at = ${now}
+           WHERE harness_handle_id = ${body.agentSessionRuntimeBindingId} AND harness_instance_id = ${harness.harness_instance_id}
+             AND agent_session_id = ${body.agentSessionId} AND next_turn_sequence=0 AND native_environment_applied=0
              AND inference_loopback_credential_digest IS NULL
-             AND capability_loopback_credential_digest IS NULL`
-        )
-        .run(
-          requireSha256(
-            durableBody.inferenceLoopbackCredentialHash,
-            'inference loopback credential hash'
-          ),
-          requireSha256(
-            durableBody.capabilityLoopbackCredentialHash,
-            'capability loopback credential hash'
-          ),
-          now,
-          body.agentSessionRuntimeBindingId,
-          harness.harness_instance_id,
-          body.agentSessionId
-        );
+             AND capability_loopback_credential_digest IS NULL`);
       if (bound.changes !== 1) {
         throw new Error('NanoHost AgentSession loopback credentials were already delivered.');
       }
@@ -2767,7 +2682,7 @@ function projectSuccessfulResult(
   body: Readonly<Record<string, unknown>>,
   resultFingerprint: string,
   timestamp: string,
-  participantOwner?: NanoHostParticipantOwner
+  participantOwner: NanoHostParticipantOwner
 ): void {
   const command = readJsonObject(harness.command_body_json ?? '{}');
   if (harness.operation === 'turn.steer') {
@@ -2793,19 +2708,40 @@ function projectSuccessfulResult(
     }
     throw new Error('NanoHost Harness operation has no AgentSession binding.');
   }
-  const retainedBinding = owner.sqlite
-    .prepare(`SELECT schema_version AS schemaVersion FROM agent_session_runtime_bindings
-    WHERE agent_session_runtime_binding_id = ? AND harness_instance_id = ?`)
-    .get(bindingId, harness.harness_instance_id);
-  if (retainedBinding) readRetainedV1(retainedBinding, () => retainedBinding);
+  const retainedBinding = drizzle(
+    owner.sqlite
+  ).get(sql`SELECT schema_version AS schemaVersion FROM harness_handles
+    WHERE harness_handle_id = ${bindingId} AND harness_instance_id = ${harness.harness_instance_id}`);
+  if (!retainedBinding) throw new Error('NanoHost Harness result handle is missing.');
+  readRetainedV1(retainedBinding, () => retainedBinding);
+  if (
+    harness.operation === 'turn.start' ||
+    harness.operation === 'turn.interrupt' ||
+    harness.operation === 'session.close' ||
+    (harness.operation === 'session.inspect' && command.adoption === undefined)
+  ) {
+    participantOwner.settleParticipantRun(owner.sqlite, {
+      incarnationId: harness.sandbox_runtime_id,
+      timestamp,
+      originalKey: `p3-settle:${harness.harness_instance_id}:${harness.operation_id}`,
+      harnessId: harness.harness_instance_id,
+      handleId: bindingId,
+      sequence: harness.operation_sequence!,
+      result:
+        harness.operation === 'turn.start'
+          ? {
+              operation: harness.operation,
+              turnId: requireIdentity(command.turnId, 'Turn'),
+              attemptId: requireIdentity(command.leaseId, 'attempt'),
+            }
+          : { operation: harness.operation, cleanupState: body.cleanupState, state: body.state },
+    });
+  }
   if (harness.operation === 'session.close') {
     const warm = readWarmClosingParticipant(owner, harness.harness_instance_id, command);
     if (warm) {
       if (body.childState !== 'absent')
         throw new Error('Warm member close must prove the original child stopped.');
-      if (!participantOwner) {
-        throw new Error('Harness P3 settlement requires the admitted SandboxParticipant owner.');
-      }
       participantOwner.closeParticipant(owner.sqlite, {
         sandboxRuntimeId: warm.incarnationId,
         participantId: warm.id,
@@ -2820,26 +2756,14 @@ function projectSuccessfulResult(
         timestamp,
       });
     }
-    const removed = owner.sqlite
-      .prepare(
-        `DELETE FROM agent_session_runtime_bindings
-         WHERE agent_session_runtime_binding_id = ? AND harness_instance_id = ?
-         RETURNING current_turn_id AS currentTurnId`
-      )
-      .get(bindingId, harness.harness_instance_id) as { currentTurnId: string | null } | undefined;
-    if (!removed) {
-      throw new Error('NanoHost AgentSession close binding is missing.');
-    }
-    // A failed Turn inspection can leave the binding holding its Turn slot until this close.
-    const releasedTurns = removed.currentTurnId === null ? 0 : 1;
-    const released = owner.sqlite
-      .prepare(
-        `UPDATE harness_instance_records
-         SET open_session_count = open_session_count - 1, active_turn_count = active_turn_count - ?,
-             drain_state = CASE WHEN ?=1 THEN 'accepting' ELSE drain_state END
-         WHERE harness_instance_id = ? AND open_session_count > 0 AND active_turn_count >= ?`
-      )
-      .run(releasedTurns, Number(!!warm), harness.harness_instance_id, releasedTurns);
+    const removed = drizzle(owner.sqlite).run(sql`DELETE FROM harness_handles
+         WHERE harness_handle_id = ${bindingId} AND harness_instance_id = ${harness.harness_instance_id}
+`);
+    if (removed.changes !== 1) throw new Error('Harness handle changed before close.');
+    const released = drizzle(owner.sqlite).run(sql`UPDATE harness_instance_records
+      SET open_session_count=open_session_count-1,
+      drain_state=CASE WHEN ${Number(!!warm)}=1 THEN 'accepting' ELSE drain_state END
+      WHERE harness_instance_id=${harness.harness_instance_id} AND open_session_count>0`);
     if (released.changes !== 1) {
       throw new Error('NanoHost AgentSession close capacity changed concurrently.');
     }
@@ -2853,93 +2777,17 @@ function projectSuccessfulResult(
   }
   const nativeHandleState = body.nativeHandleState;
   const nativeHandleDigest = body.nativeHandleDigest;
-  const bindingState = owner.sqlite
-    .prepare(
-      `SELECT lifecycle_state AS lifecycleState FROM agent_session_runtime_bindings
-       WHERE agent_session_runtime_binding_id = ? AND harness_instance_id = ?`
-    )
-    .get(bindingId, harness.harness_instance_id) as { readonly lifecycleState: string } | undefined;
-  if (!bindingState) {
-    throw new Error('NanoHost Harness result binding is missing.');
-  }
   if (harness.operation === 'turn.start') {
-    const started = owner.sqlite
-      .prepare(
-        `UPDATE agent_session_runtime_bindings
-         SET lifecycle_state = 'active', current_turn_id = ?, current_attempt_id = ?, native_environment_applied = 1,
-             native_handle_state = ?, native_handle_digest = ?,
-             next_turn_sequence = next_turn_sequence + 1, updated_at = ?
-         WHERE agent_session_runtime_binding_id = ? AND harness_instance_id = ?
-           AND lifecycle_state IN ('open', 'opening') AND next_turn_sequence = ?`
-      )
-      .run(
-        command.turnId,
-        command.leaseId,
-        nativeHandleState,
-        nativeHandleDigest,
-        timestamp,
-        bindingId,
-        harness.harness_instance_id,
-        command.turnSequence
-      );
-    const occupied = owner.sqlite
-      .prepare(
-        'UPDATE harness_instance_records SET active_turn_count = active_turn_count + 1 WHERE harness_instance_id = ? AND active_turn_count < max_active_turns'
-      )
-      .run(harness.harness_instance_id);
-    if (started.changes !== 1 || occupied.changes !== 1) {
-      throw new Error('NanoHost Harness active-Turn capacity changed before start settlement.');
-    }
+    const started = drizzle(owner.sqlite).run(sql`UPDATE harness_handles
+         SET native_environment_applied = 1, native_handle_state = ${nativeHandleState}, native_handle_digest = ${nativeHandleDigest},
+             next_turn_sequence = next_turn_sequence + 1, updated_at = ${timestamp}
+         WHERE harness_handle_id = ${bindingId} AND harness_instance_id = ${harness.harness_instance_id} AND next_turn_sequence = ${command.turnSequence}`);
+    if (started.changes !== 1) throw new Error('Harness handle changed before start settlement.');
     return;
   }
-  // A resident host keeps running after its Turn, so the Turn barrier is the binding leaving
-  // `active` with clean disposable state: settled `open`, or `failed` because the host ended.
-  // A failed binding without clean state keeps its Turn slot until `session.close`.
-  if (
-    harness.operation === 'session.inspect' &&
-    bindingState.lifecycleState === 'active' &&
-    body.cleanupState === 'clean' &&
-    (body.state === 'open' || body.state === 'failed')
-  ) {
-    const inspected = owner.sqlite
-      .prepare(
-        `UPDATE agent_session_runtime_bindings
-         SET lifecycle_state = ?, current_turn_id = NULL, current_attempt_id = NULL,
-             native_handle_state = ?, native_handle_digest = ?, cleanup_state = 'clean', updated_at = ?
-         WHERE agent_session_runtime_binding_id = ? AND harness_instance_id = ?`
-      )
-      .run(
-        body.state,
-        nativeHandleState,
-        nativeHandleDigest,
-        timestamp,
-        bindingId,
-        harness.harness_instance_id
-      );
-    const released = owner.sqlite
-      .prepare(
-        'UPDATE harness_instance_records SET active_turn_count = active_turn_count - 1 WHERE harness_instance_id = ? AND active_turn_count > 0'
-      )
-      .run(harness.harness_instance_id);
-    if (inspected.changes !== 1 || released.changes !== 1) {
-      throw new Error('NanoHost Harness terminal inspection capacity changed concurrently.');
-    }
-    return;
-  }
-  owner.sqlite
-    .prepare(
-      `UPDATE agent_session_runtime_bindings
-       SET lifecycle_state = ?, native_handle_state = ?, native_handle_digest = ?, updated_at = ?
-       WHERE agent_session_runtime_binding_id = ? AND harness_instance_id = ?`
-    )
-    .run(
-      harness.operation === 'session.open' ? 'open' : body.state,
-      nativeHandleState,
-      nativeHandleDigest,
-      timestamp,
-      bindingId,
-      harness.harness_instance_id
-    );
+  drizzle(owner.sqlite).run(sql`UPDATE harness_handles
+       SET native_handle_state = ${nativeHandleState}, native_handle_digest = ${nativeHandleDigest}, cleanup_state=coalesce(${body.cleanupState ?? null},cleanup_state), updated_at = ${timestamp}
+       WHERE harness_handle_id = ${bindingId} AND harness_instance_id = ${harness.harness_instance_id}`);
 }
 
 /** Validates operation lineage against the current binding and Turn lease owners. */
@@ -2957,36 +2805,27 @@ function requireOperationLineage(
     operation === 'session.inspect' && body.adoption !== undefined
       ? HarnessCommandBodySchemas['session.inspect'].parse(body).adoption
       : undefined;
-  const binding = owner.sqlite
-    .prepare(
-      `SELECT schema_version AS schemaVersion, agent_session_id AS agentSessionId, workspace_id AS workspaceId,
-              thread_id AS threadId, lifecycle_state AS lifecycleState,
-              current_turn_id AS currentTurnId, current_attempt_id AS currentAttemptId,
+  const binding = drizzle(
+    owner.sqlite
+  ).get(sql`SELECT schema_version AS schemaVersion, agent_session_id AS agentSessionId, workspace_id AS workspaceId,
+              thread_id AS threadId, participant_state AS participantState,
+              occupied_turn_id AS currentTurnId, occupied_attempt_id AS currentAttemptId,
               next_turn_sequence AS nextTurnSequence, native_environment_json AS nativeEnvironment,
               agent_session_compatibility_key AS compatibilityKey,
-              EXISTS(SELECT 1 FROM sandbox_participants p
+              EXISTS(SELECT 1 FROM participant_launches p
                 JOIN sandbox_runtime_records s ON s.sandbox_runtime_id=p.sandbox_incarnation
                 JOIN nanohost_runtime_targets t ON t.target_id=s.runtime_target_id
-                WHERE p.participant_id=? AND p.harness_instance_id=b.harness_instance_id
+                WHERE p.participant_id=${preBind?.participantId ?? null} AND p.harness_instance_id=b.harness_instance_id
                   AND p.agent_session_id=b.agent_session_id AND p.state='claimed'
-                  AND p.agent_session_runtime_binding_id=b.agent_session_runtime_binding_id
-                  AND p.workspace_id=b.workspace_id AND s.origin_physical_epoch=?
-                  AND s.membership_revision=? AND s.whole_retirement_pinned=0
+                  AND p.harness_handle_id=b.harness_handle_id
+                  AND p.workspace_id=b.workspace_id AND s.origin_physical_epoch=${preBind?.physicalEpoch ?? null}
+                  AND s.membership_revision=${preBind?.membershipRevision ?? null} AND s.whole_retirement_pinned=0
                   AND s.lifecycle_state='open' AND s.drain_state='accepting'
                   AND t.ready=1 AND t.predecessor_fenced=1
-                  AND t.physical_epoch=s.origin_physical_epoch AND t.connection_generation=?
+                  AND t.physical_epoch=s.origin_physical_epoch AND t.connection_generation=${preBind?.connectionGeneration ?? null}
               ) AS eligiblePreBind
-       FROM agent_session_runtime_bindings b
-       WHERE agent_session_runtime_binding_id = ? AND harness_instance_id = ?`
-    )
-    .get(
-      preBind?.participantId ?? null,
-      preBind?.physicalEpoch ?? null,
-      preBind?.membershipRevision ?? null,
-      preBind?.connectionGeneration ?? null,
-      body.agentSessionRuntimeBindingId,
-      harness.harness_instance_id
-    ) as
+       FROM harness_residency b
+       WHERE harness_handle_id = ${body.agentSessionRuntimeBindingId} AND harness_instance_id = ${harness.harness_instance_id}`) as
     | {
         readonly schemaVersion: unknown;
         readonly agentSessionId: string;
@@ -2994,7 +2833,7 @@ function requireOperationLineage(
         readonly currentTurnId: string | null;
         readonly workspaceId: string;
         readonly threadId: string;
-        readonly lifecycleState: string;
+        readonly participantState: string | null;
         readonly nextTurnSequence: number;
         readonly nativeEnvironment: string | null;
         readonly compatibilityKey: string;
@@ -3021,7 +2860,7 @@ function requireOperationLineage(
   if (operation === 'turn.interrupt' || operation === 'turn.steer') {
     if (
       harness.active_turn_count < 1 ||
-      binding.lifecycleState !== 'active' ||
+      binding.participantState !== 'claimed' ||
       binding.currentTurnId !== body.turnId ||
       binding.currentAttemptId !== body.leaseId
     ) {
@@ -3099,7 +2938,7 @@ function requireOperationLineage(
       binding.eligiblePreBind !== 1 ||
       admission.backendId !== 'nanohost' ||
       !['queued', 'admitted'].includes(admission.status) ||
-      binding.lifecycleState !== 'open' ||
+      binding.participantState !== 'claimed' ||
       binding.currentAttemptId !== null ||
       binding.currentTurnId !== null
     )
@@ -3136,7 +2975,8 @@ function requireOperationLineage(
     binding.workspaceId !== body.workspaceId ||
     binding.threadId !== body.threadId ||
     binding.nextTurnSequence !== body.turnSequence ||
-    !['open', 'opening'].includes(binding.lifecycleState)
+    binding.participantState !== 'claimed' ||
+    binding.currentTurnId !== null
   ) {
     throw new Error('NanoHost Harness Turn admission conflicts with binding or capacity.');
   }
@@ -3310,19 +3150,18 @@ export function readNanoHostIdleCloseAuthority(
   const harness = requireHarnessByBinding(owner, input.harnessBindingRef);
   if (harness.harness_instance_id !== input.harnessInstanceId)
     throw new Error('NanoHost idle close Harness binding conflicts.');
-  const binding = owner.sqlite
-    .prepare(`SELECT schema_version AS schemaVersion, workspace_id AS workspaceId,
-      thread_id AS threadId, agent_session_id AS agentSessionId, lifecycle_state AS lifecycleState,
-      current_turn_id AS currentTurnId, current_attempt_id AS currentAttemptId
-      FROM agent_session_runtime_bindings
-      WHERE agent_session_runtime_binding_id = ? AND harness_instance_id = ?`)
-    .get(input.agentSessionRuntimeBindingId, harness.harness_instance_id) as
+  const binding = drizzle(
+    owner.sqlite
+  ).get(sql`SELECT schema_version AS schemaVersion, workspace_id AS workspaceId,
+      thread_id AS threadId, agent_session_id AS agentSessionId,
+      occupied_turn_id AS currentTurnId, occupied_attempt_id AS currentAttemptId
+      FROM harness_residency
+      WHERE harness_handle_id = ${input.agentSessionRuntimeBindingId} AND harness_instance_id = ${harness.harness_instance_id}`) as
     | {
         schemaVersion: unknown;
         workspaceId: string;
         threadId: string;
         agentSessionId: string;
-        lifecycleState: string;
         currentTurnId: string | null;
         currentAttemptId: string | null;
       }
@@ -3331,12 +3170,7 @@ export function readNanoHostIdleCloseAuthority(
   readRetainedV1(binding, () => binding);
   if (binding.agentSessionId !== input.agentSessionId)
     throw new Error('NanoHost idle close AgentSession binding conflicts.');
-  if (
-    binding.currentTurnId !== null ||
-    binding.currentAttemptId !== null ||
-    !['opening', 'open', 'failed'].includes(binding.lifecycleState)
-  )
-    return null;
+  if (binding.currentTurnId !== null || binding.currentAttemptId !== null) return null;
   const attempts = coreDb.sqlite
     .prepare(`SELECT schema_version AS schemaVersion, phase FROM scheduler_execution_attempts
       WHERE agent_session_id = ?`)
@@ -3465,12 +3299,12 @@ function readHarnessConsumerContext(
       throw new Error('NanoHost Harness consumer command is missing.');
     command = readJsonObject(harness.command_body_json);
   }
-  const binding = owner.sqlite
-    .prepare(`SELECT schema_version AS schemaVersion, workspace_id AS workspaceId,
+  const binding = drizzle(
+    owner.sqlite
+  ).get(sql`SELECT schema_version AS schemaVersion, workspace_id AS workspaceId,
       thread_id AS threadId, agent_session_id AS agentSessionId
-      FROM agent_session_runtime_bindings
-      WHERE agent_session_runtime_binding_id = ? AND harness_instance_id = ?`)
-    .get(command.agentSessionRuntimeBindingId, harness.harness_instance_id) as
+      FROM harness_handles
+      WHERE harness_handle_id = ${command.agentSessionRuntimeBindingId} AND harness_instance_id = ${harness.harness_instance_id}`) as
     | {
         readonly schemaVersion: unknown;
         readonly workspaceId: string;
@@ -3796,11 +3630,9 @@ export function requireNanoHostLoginRemoval(
     throw new Error('Native Login removal owner conflicts.');
   // Reference equality alone cannot distinguish old A -> new A: a successor makes late removal ambiguous.
   if (
-    owner.sqlite
-      .prepare(
-        'SELECT 1 FROM agent_session_runtime_bindings WHERE workspace_id=? AND thread_id=? LIMIT 1'
-      )
-      .get(input.workspaceId, input.threadId)
+    drizzle(owner.sqlite).get(
+      sql`SELECT 1 FROM harness_handles WHERE workspace_id=${input.workspaceId} AND thread_id=${input.threadId} LIMIT 1`
+    )
   )
     throw new Error('Native Login removal has a successor consumer.');
   return input.completedAt;
@@ -3979,27 +3811,25 @@ export function readNanoHostReadyBindingCleanup(
     retained,
   });
   if (proof && proof.readyBindingProof !== digest) return;
-  const bindings = sqlite
-    .prepare(`SELECT b.agent_session_runtime_binding_id AS bindingId,
+  const bindings = drizzle(sqlite).all(sql`SELECT b.harness_handle_id AS bindingId,
       b.agent_session_id AS agentSessionId, b.workspace_id AS workspaceId, b.thread_id AS threadId,
       b.native_handle_digest AS nativeHandleDigest, b.native_handle_state AS nativeHandleState,
-      b.lifecycle_state AS lifecycle, b.cleanup_state AS cleanupState,
-      b.current_turn_id AS currentTurn, b.current_attempt_id AS currentAttempt,
+      b.participant_state AS participantState, b.cleanup_state AS cleanupState,
+      b.occupied_turn_id AS currentTurn, b.occupied_attempt_id AS currentAttempt,
       h.harness_instance_id AS harnessId, h.harness_binding_ref AS harnessBindingRef,
       h.active_turn_count AS activeTurns, s.runtime_target_id AS targetId,
       s.sandbox_binding_ref AS sandboxBinding, s.origin_physical_epoch AS originEpoch
-    FROM agent_session_runtime_bindings b
+    FROM harness_residency b
     JOIN harness_instance_records h ON h.harness_instance_id=b.harness_instance_id
     JOIN sandbox_runtime_records s ON s.sandbox_runtime_id=h.sandbox_runtime_id
-    WHERE s.sandbox_binding_ref=? OR b.agent_session_id=? LIMIT 2`)
-    .all(session.sandboxBindingRef, session.agentSessionId) as Array<{
+    WHERE s.sandbox_binding_ref=${session.sandboxBindingRef} OR b.agent_session_id=${session.agentSessionId} LIMIT 2`) as Array<{
     bindingId: string;
     agentSessionId: string;
     workspaceId: string;
     threadId: string;
     nativeHandleDigest: string | null;
     nativeHandleState: string;
-    lifecycle: string;
+    participantState: string | null;
     cleanupState: string;
     currentTurn: string | null;
     currentAttempt: string | null;
@@ -4031,7 +3861,7 @@ export function readNanoHostReadyBindingCleanup(
     binding.threadId !== session.threadId ||
     binding.nativeHandleState !== 'ready' ||
     binding.nativeHandleDigest !== product.nativeHandleDigest ||
-    binding.lifecycle !== 'open' ||
+    binding.participantState !== 'claimed' ||
     binding.cleanupState !== 'clean' ||
     binding.currentTurn !== null ||
     binding.currentAttempt !== null ||
@@ -4562,16 +4392,12 @@ function persistCopiedMeasuredHarnessIdentity(
   source: 'binding' | 'copy'
 ): void {
   // Rebinding a digest inserts it at the end of the retained row order, even at the same clock.
-  owner.sqlite
-    .prepare(
-      `INSERT INTO agent_session_runtime_binding_image_digests (
-         agent_session_runtime_binding_id, image_digest, copied_at
-       ) VALUES (?, ?, ?)
-       ON CONFLICT (agent_session_runtime_binding_id, image_digest) DO UPDATE
+  drizzle(owner.sqlite).run(sql`INSERT INTO harness_handle_image_digests (
+         harness_handle_id, image_digest, copied_at
+       ) VALUES (${agentSessionRuntimeBindingId}, ${imageDigest}, ${timestamp})
+       ON CONFLICT (harness_handle_id, image_digest) DO UPDATE
        SET rowid = excluded.rowid, copied_at = excluded.copied_at
-       WHERE ? = 1`
-    )
-    .run(agentSessionRuntimeBindingId, imageDigest, timestamp, source === 'binding' ? 1 : 0);
+       WHERE ${source === 'binding' ? 1 : 0} = 1`);
 }
 
 /** Reads the live Sandbox digest so the binding can copy it as a value. */
@@ -4656,25 +4482,19 @@ export function restoreIdleSandboxDrainRecords(
   sandboxRuntimeId: string,
   requireIdleBindings: boolean
 ): void {
-  const restored = owner.sqlite
-    .prepare(`UPDATE sandbox_runtime_records SET drain_state = 'accepting'
-    WHERE sandbox_runtime_id = ? AND lifecycle_state = 'open' AND health_state = 'ready'
+  const restored = drizzle(
+    owner.sqlite
+  ).run(sql`UPDATE sandbox_runtime_records SET drain_state = 'accepting'
+    WHERE sandbox_runtime_id = ${sandboxRuntimeId} AND lifecycle_state = 'open' AND health_state = 'ready'
       AND cleanup_state = 'clean' AND NOT EXISTS (
-        SELECT 1 FROM harness_instance_records WHERE sandbox_runtime_id = ?
+        SELECT 1 FROM harness_instance_records WHERE sandbox_runtime_id = ${sandboxRuntimeId}
           AND (lifecycle_state <> 'open' OR operation_state IN ('queued', 'dispatched', 'unknown')
-            OR (?=1 AND (active_turn_count<>0 OR drain_state<>'draining')))
-      ) AND (?=0 OR NOT EXISTS (
-        SELECT 1 FROM agent_session_runtime_bindings b
+            OR (${Number(requireIdleBindings)}=1 AND (active_turn_count<>0 OR drain_state<>'draining')))
+      ) AND (${Number(requireIdleBindings)}=0 OR NOT EXISTS (
+        SELECT 1 FROM harness_residency b
         JOIN harness_instance_records h ON h.harness_instance_id=b.harness_instance_id
-        WHERE h.sandbox_runtime_id=? AND (b.current_attempt_id IS NOT NULL OR b.current_turn_id IS NOT NULL)
-      ))`)
-    .run(
-      sandboxRuntimeId,
-      sandboxRuntimeId,
-      Number(requireIdleBindings),
-      Number(requireIdleBindings),
-      sandboxRuntimeId
-    );
+        WHERE h.sandbox_runtime_id=${sandboxRuntimeId} AND (b.occupied_attempt_id IS NOT NULL OR b.occupied_turn_id IS NOT NULL)
+      ))`);
   if (restored.changes === 1)
     owner.sqlite
       .prepare(`UPDATE harness_instance_records
@@ -4687,8 +4507,7 @@ export function readNanoHostPreBindCensus(
   owner: NanoHostHarnessDb,
   selection: { readonly sandboxBindingRef: string } | { readonly sandboxCompatibilityKey: string }
 ) {
-  const rows = owner.sqlite
-    .prepare(`SELECT sandbox_runtime_id AS sandboxRuntimeId,
+  const rows = drizzle(owner.sqlite).all(sql`SELECT sandbox_runtime_id AS sandboxRuntimeId,
     sandbox_binding_ref AS sandboxBindingRef,
     sandbox_compatibility_key AS sandboxCompatibilityKey, origin_physical_epoch AS physicalEpoch,
     sandbox_integration_binding_ref AS sandboxIntegrationBindingRef, runtime_target_id AS runtimeTargetId,
@@ -4702,24 +4521,20 @@ export function readNanoHostPreBindCensus(
       'adapterVersion', h.adapter_version, 'maxActiveTurns', h.max_active_turns,
       'activeTurnCount', h.active_turn_count, 'operationState', h.operation_state,
       'nextSequence', h.next_sequence, 'agentSessionId', b.agent_session_id,
-      'agentSessionRuntimeBindingId', b.agent_session_runtime_binding_id,
+      'agentSessionRuntimeBindingId', b.harness_handle_id,
       'agentSessionCompatibilityKey', b.agent_session_compatibility_key,
       'nativeHandleDigest', b.native_handle_digest, 'nextTurnSequence', b.next_turn_sequence,
-      'lifecycleState', b.lifecycle_state, 'currentTurnId', b.current_turn_id,
+      'cleanupState', b.cleanup_state, 'currentTurnId', b.occupied_turn_id,
       'nativeEnvironment', b.native_environment_json) ORDER BY p.participant_id)
-      FROM sandbox_participants p
+      FROM participant_launches p
       LEFT JOIN harness_instance_records h ON h.harness_instance_id=p.harness_instance_id
         AND h.sandbox_runtime_id=p.sandbox_incarnation
-      LEFT JOIN agent_session_runtime_bindings b ON b.agent_session_runtime_binding_id=p.agent_session_runtime_binding_id
+      LEFT JOIN harness_residency b ON b.harness_handle_id=p.harness_handle_id
         AND b.agent_session_id=p.agent_session_id AND b.harness_instance_id=p.harness_instance_id
       WHERE p.sandbox_incarnation=s.sandbox_runtime_id AND p.state IN ('claimed','closing')
     ) AS roster
     FROM sandbox_runtime_records s
-    WHERE lifecycle_state<>'stopped' AND (sandbox_binding_ref=? OR sandbox_compatibility_key=?) LIMIT 2`)
-    .all(
-      'sandboxBindingRef' in selection ? selection.sandboxBindingRef : null,
-      'sandboxCompatibilityKey' in selection ? selection.sandboxCompatibilityKey : null
-    ) as Array<{
+    WHERE lifecycle_state<>'stopped' AND (sandbox_binding_ref=${'sandboxBindingRef' in selection ? selection.sandboxBindingRef : null} OR sandbox_compatibility_key=${'sandboxCompatibilityKey' in selection ? selection.sandboxCompatibilityKey : null}) LIMIT 2`) as Array<{
     sandboxRuntimeId: string;
     sandboxBindingRef: string;
     sandboxCompatibilityKey: string;
@@ -4763,7 +4578,7 @@ export function readNanoHostPreBindCensus(
       agentSessionCompatibilityKey: string;
       nativeHandleDigest: string | null;
       nextTurnSequence: number;
-      lifecycleState: string;
+      cleanupState: string;
       currentTurnId: string | null;
       nativeEnvironment: string | null;
     }>,
@@ -4772,8 +4587,7 @@ export function readNanoHostPreBindCensus(
 
 /** Reads the existing idle cohort and the exact member close that can widen to physical cleanup. */
 export function readIdleSandboxHarnesses(owner: NanoHostHarnessDb, sandboxRuntimeId: string) {
-  const rows = owner.sqlite
-    .prepare(`SELECT h.harness_instance_id AS harnessInstanceId,
+  const rows = drizzle(owner.sqlite).all(sql`SELECT h.harness_instance_id AS harnessInstanceId,
       h.harness_binding_ref AS harnessBindingRef, h.harness_compatibility_key AS harnessCompatibilityKey,
       h.schema_version AS schemaVersion, h.lifecycle_state AS lifecycleState, h.drain_state AS drainState,
       h.active_turn_count AS activeTurnCount, h.operation_state AS operationState,
@@ -4781,20 +4595,19 @@ export function readIdleSandboxHarnesses(owner: NanoHostHarnessDb, sandboxRuntim
       h.max_open_sessions AS maxOpenSessions, h.operation, h.operation_id AS operationId,
       json_extract(h.result_json, '$.disposition') AS disposition,
       json_extract(h.result_json, '$.body.reasonCode') AS reason,
-      EXISTS(SELECT 1 FROM agent_session_runtime_bindings any_binding WHERE any_binding.harness_instance_id=h.harness_instance_id) AS hasBinding,
-      EXISTS(SELECT 1 FROM agent_session_runtime_bindings b
+      EXISTS(SELECT 1 FROM harness_handles any_binding WHERE any_binding.harness_instance_id=h.harness_instance_id) AS hasBinding,
+      EXISTS(SELECT 1 FROM harness_handles b
         WHERE b.harness_instance_id=h.harness_instance_id
         AND b.agent_session_id=json_extract(h.command_body_json,'$.agentSessionId')
-        AND b.agent_session_runtime_binding_id=json_extract(h.command_body_json,'$.agentSessionRuntimeBindingId')) AS bound,
-      EXISTS(SELECT 1 FROM sandbox_participants p
+        AND b.harness_handle_id=json_extract(h.command_body_json,'$.agentSessionRuntimeBindingId')) AS bound,
+      EXISTS(SELECT 1 FROM participant_launches p
         WHERE p.sandbox_incarnation=h.sandbox_runtime_id AND p.harness_instance_id=h.harness_instance_id
         AND p.agent_session_id=json_extract(h.command_body_json,'$.agentSessionId')
-        AND p.agent_session_runtime_binding_id=json_extract(h.command_body_json,'$.agentSessionRuntimeBindingId')
+        AND p.harness_handle_id=json_extract(h.command_body_json,'$.agentSessionRuntimeBindingId')
         AND p.schema_version=1 AND p.state='closing'
         AND NOT EXISTS(SELECT 1 FROM sandbox_participants peer WHERE peer.sandbox_incarnation=p.sandbox_incarnation
           AND peer.participant_id<>p.participant_id AND peer.state IN ('claimed','closing'))) AS warmMember
-      FROM harness_instance_records h WHERE h.sandbox_runtime_id=? ORDER BY h.harness_instance_id`)
-    .all(sandboxRuntimeId) as Array<{
+      FROM harness_instance_records h WHERE h.sandbox_runtime_id=${sandboxRuntimeId} ORDER BY h.harness_instance_id`) as Array<{
     harnessInstanceId: string;
     harnessBindingRef: string;
     harnessCompatibilityKey: string;
@@ -4863,16 +4676,16 @@ export function claimIdleSandboxDrainRecords(
     WHERE sandbox_runtime_id=? AND (?=1 OR (lifecycle_state='open' AND health_state='ready'
       AND cleanup_state='clean' AND drain_state=CASE WHEN ?=0 THEN 'accepting' ELSE 'draining' END))`)
     .run(timestamp, sandboxRuntimeId, absent, Number(alreadyDraining));
-  const harnessUpdate = owner.sqlite
-    .prepare(`UPDATE harness_instance_records SET drain_state='draining',updated_at=?
-    WHERE sandbox_runtime_id=? AND active_turn_count=0 AND (?=1 OR harness_instance_id=? OR (
-      operation_state IN ('idle','settled') AND ((lifecycle_state='open' AND (drain_state='accepting' OR (?=1 AND drain_state='draining')))
+  const harnessUpdate = drizzle(
+    owner.sqlite
+  ).run(sql`UPDATE harness_instance_records SET drain_state='draining',updated_at=${timestamp}
+    WHERE sandbox_runtime_id=${sandboxRuntimeId} AND active_turn_count=0 AND (${absent}=1 OR harness_instance_id=${warm} OR (
+      operation_state IN ('idle','settled') AND ((lifecycle_state='open' AND (drain_state='accepting' OR (${Number(alreadyDraining)}=1 AND drain_state='draining')))
       OR (lifecycle_state='failed' AND drain_state='draining' AND ((operation='session.close'
       AND operation_state='settled' AND json_extract(result_json,'$.disposition')='refused'
       AND json_extract(result_json,'$.body.reasonCode')='cleanup_required')
-      OR (open_session_count=0 AND NOT EXISTS (SELECT 1 FROM agent_session_runtime_bindings b
-        WHERE b.harness_instance_id=harness_instance_records.harness_instance_id)))))))`)
-    .run(timestamp, sandboxRuntimeId, absent, warm, Number(alreadyDraining));
+      OR (open_session_count=0 AND NOT EXISTS (SELECT 1 FROM harness_handles b
+        WHERE b.harness_instance_id=harness_instance_records.harness_instance_id)))))))`);
   return sandboxUpdate.changes === 1 && (physicalAbsent || harnessUpdate.changes >= 1);
 }
 
@@ -4889,23 +4702,15 @@ export function claimIdleCaptureDrainRecord(
   }
 ): boolean {
   return (
-    owner.sqlite
-      .prepare(`UPDATE harness_instance_records SET drain_state='draining'
-    WHERE harness_binding_ref=? AND harness_instance_id=? AND lifecycle_state='open' AND operation_state IN ('idle','settled')
-    AND EXISTS (SELECT 1 FROM agent_session_runtime_bindings b
+    drizzle(owner.sqlite).run(sql`UPDATE harness_instance_records SET drain_state='draining'
+    WHERE harness_binding_ref=${input.harnessBindingRef} AND harness_instance_id=${input.harnessInstanceId} AND lifecycle_state='open' AND operation_state IN ('idle','settled')
+    AND EXISTS (SELECT 1 FROM harness_residency b
       WHERE b.harness_instance_id=harness_instance_records.harness_instance_id
-      AND b.agent_session_runtime_binding_id=? AND b.agent_session_id=?
-      AND b.current_attempt_id IS NULL AND b.current_turn_id IS NULL)
+      AND b.harness_handle_id=${input.agentSessionRuntimeBindingId} AND b.agent_session_id=${input.agentSessionId}
+      AND b.occupied_attempt_id IS NULL AND b.occupied_turn_id IS NULL)
     AND sandbox_runtime_id IN (SELECT sandbox_runtime_id FROM sandbox_runtime_records
-    WHERE sandbox_binding_ref=? AND origin_physical_epoch=? AND lifecycle_state='open' AND health_state='ready' AND cleanup_state='clean')`)
-      .run(
-        input.harnessBindingRef,
-        input.harnessInstanceId,
-        input.agentSessionRuntimeBindingId,
-        input.agentSessionId,
-        input.sandboxBindingRef,
-        input.originPhysicalEpoch
-      ).changes === 1
+    WHERE sandbox_binding_ref=${input.sandboxBindingRef} AND origin_physical_epoch=${input.originPhysicalEpoch} AND lifecycle_state='open' AND health_state='ready' AND cleanup_state='clean')`)
+      .changes === 1
   );
 }
 
@@ -4922,15 +4727,31 @@ export function writeHarnessEnvCheckVersions(
   next: string | null
 ): boolean {
   return (
-    owner.sqlite
-      .prepare(`UPDATE agent_session_runtime_bindings SET runtime_env_check_versions_json=?
-    WHERE agent_session_runtime_binding_id=? AND harness_instance_id=? AND agent_session_id=? AND runtime_env_check_versions_json IS ?`)
-      .run(
-        next,
-        input.agentSessionRuntimeBindingId,
-        input.harnessInstanceId,
-        input.agentSessionId,
-        input.expectedVersionsJson
-      ).changes === 1
+    drizzle(owner.sqlite).run(sql`UPDATE harness_handles SET runtime_env_check_versions_json=${next}
+    WHERE harness_handle_id=${input.agentSessionRuntimeBindingId} AND harness_instance_id=${input.harnessInstanceId} AND agent_session_id=${input.agentSessionId} AND runtime_env_check_versions_json IS ${input.expectedVersionsJson}`)
+      .changes === 1
   );
+}
+
+/** A terminal Task may ask for whole Stop again after cleanup already covered its original run. */
+export function hasStoppedParticipantRun(
+  owner: NanoHostHarnessDb,
+  anchor: NonNullable<ReturnType<typeof getWorkerBackendSession>>
+): boolean {
+  if (anchor.state !== 'cleaned' || !anchor.physicalCleanedAt) return false;
+  return !!drizzle(owner.sqlite).get(sql`SELECT 1 FROM participant_launches p
+ JOIN sandbox_runtime_records s ON s.sandbox_runtime_id=p.sandbox_incarnation
+ JOIN lifecycle_original_commits j ON j.original_key='participant-close:'||p.participant_id||':J2'
+ JOIN lifecycle_original_commits c ON c.original_key=json_extract(j.intent_json,'$.wholeStopOriginalKey')
+ WHERE p.workspace_id=${anchor.workspaceId} AND p.thread_id=${anchor.threadId}
+   AND p.run_occurrence_id=${anchor.attemptId} AND p.turn_id=${anchor.turnId}
+   AND p.agent_session_id=${anchor.agentSessionId} AND p.state='disposed' AND p.turn_occupied=0
+   AND s.sandbox_binding_ref=${anchor.sandboxBindingRef} AND s.origin_physical_epoch=${anchor.originPhysicalEpoch}
+   AND s.runtime_target_id=${anchor.runtimeTargetId} AND s.lifecycle_state='stopped'
+   AND j.committed_state='Disposed' AND json_extract(j.intent_json,'$.runOccurrenceId')=p.run_occurrence_id
+   AND json_extract(j.intent_json,'$.sandboxRuntimeId')=p.sandbox_incarnation
+   AND c.object_name='Sandbox' AND c.committed_state='Stopped' AND c.edge_id IN ('S12','S13')
+   AND json_extract(c.intent_json,'$.sandboxRuntimeId')=s.sandbox_runtime_id
+   AND json_extract(c.intent_json,'$.sandboxBindingRef')=s.sandbox_binding_ref
+   AND json_extract(c.intent_json,'$.originPhysicalEpoch')=s.origin_physical_epoch`);
 }

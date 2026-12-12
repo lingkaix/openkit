@@ -9,6 +9,8 @@ import {
   isProtectedNativeEnvironmentName,
   NativeEnvironmentRecordSchema,
 } from '@openkit/worker-protocol';
+import { sql } from 'drizzle-orm';
+import { drizzle } from 'drizzle-orm/better-sqlite3';
 import { applyEdits, modify, type ParseError, parse } from 'jsonc-parser';
 import type { Actor } from '../auth/identity.js';
 import {
@@ -77,15 +79,15 @@ export function createAgentNativeEnvironmentService(input: {
       const { desired, defaults, rows } = observe((sqlite) => {
         const desired = resolveFromSnapshot(sqlite, manifest);
         const defaults = readAdmittedWorkerImageEnvironment({ sqlite }, desired.imageDigest)!;
-        const rows = sqlite
-          .prepare(`SELECT b.schema_version AS schemaVersion, h.schema_version AS harnessSchemaVersion, b.workspace_id AS workspaceId, b.thread_id AS threadId, b.lifecycle_state AS lifecycleState, b.cleanup_state AS cleanupState, h.lifecycle_state AS harnessState, s.lifecycle_state AS sandboxState, t.ready AS targetReady, t.physical_epoch AS physicalEpoch, s.origin_physical_epoch AS originEpoch,
-        b.native_environment_json AS environment, b.native_environment_applied AS applied FROM agent_session_runtime_bindings b JOIN harness_instance_records h ON h.harness_instance_id = b.harness_instance_id LEFT JOIN sandbox_runtime_records s ON s.sandbox_runtime_id = h.sandbox_runtime_id LEFT JOIN nanohost_runtime_targets t ON t.target_id = s.runtime_target_id WHERE b.native_environment_json IS NOT NULL`)
-          .all() as {
+        const rows = drizzle(
+          sqlite
+        ).all(sql`SELECT b.schema_version AS schemaVersion, h.schema_version AS harnessSchemaVersion, b.workspace_id AS workspaceId, b.thread_id AS threadId, b.participant_state AS participantState, b.cleanup_state AS cleanupState, h.lifecycle_state AS harnessState, s.lifecycle_state AS sandboxState, t.ready AS targetReady, t.physical_epoch AS physicalEpoch, s.origin_physical_epoch AS originEpoch,
+        b.native_environment_json AS environment, b.native_environment_applied AS applied FROM harness_residency b JOIN harness_instance_records h ON h.harness_instance_id = b.harness_instance_id LEFT JOIN sandbox_runtime_records s ON s.sandbox_runtime_id = h.sandbox_runtime_id LEFT JOIN nanohost_runtime_targets t ON t.target_id = s.runtime_target_id WHERE b.native_environment_json IS NOT NULL`) as {
           schemaVersion: unknown;
           harnessSchemaVersion: unknown;
           workspaceId: string;
           threadId: string;
-          lifecycleState: string;
+          participantState: string | null;
           cleanupState: string;
           harnessState: string;
           sandboxState: string | null;
@@ -116,7 +118,7 @@ export function createAgentNativeEnvironmentService(input: {
         if (record.agentId !== manifest.id) return [];
         const environment = NativeEnvironmentRecordSchema.parse(record);
         const state =
-          !['open', 'active', 'opening'].includes(row.lifecycleState) ||
+          row.participantState !== 'claimed' ||
           row.cleanupState !== 'clean' ||
           row.harnessState !== 'open' ||
           row.sandboxState !== 'open' ||

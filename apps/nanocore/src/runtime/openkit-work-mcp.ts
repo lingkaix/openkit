@@ -16,6 +16,8 @@ import {
   responsibleUserIdForActor,
   workspaceIdForOwner,
 } from '@openkit/protocol';
+import { sql } from 'drizzle-orm';
+import { drizzle } from 'drizzle-orm/better-sqlite3';
 import type { z } from 'zod';
 import { ArtifactAuthorityError } from '../artifact-authority.js';
 import { assertArtifactReviewPublication } from '../artifact-reviews.js';
@@ -285,25 +287,23 @@ export async function dispatchOpenkitWorkTool(
       requireNanoHostObservation(
         input.coreDb,
         (sqlite) =>
-          sqlite
-            .prepare(`
-      SELECT peer.agent_session_runtime_binding_id AS bindingId,
+          drizzle(sqlite).all(sql`
+      SELECT peer.harness_handle_id AS bindingId,
              peer.agent_session_id AS agentSessionId, peer.workspace_id AS workspaceId,
              peer.thread_id AS threadId, peer_harness.adapter_id AS runtime
-      FROM agent_session_runtime_bindings caller
+      FROM harness_residency caller
       JOIN harness_instance_records caller_harness ON caller_harness.harness_instance_id = caller.harness_instance_id
       JOIN sandbox_runtime_records physical ON physical.sandbox_runtime_id = caller_harness.sandbox_runtime_id
       JOIN nanohost_runtime_targets target ON target.target_id = physical.runtime_target_id
       JOIN harness_instance_records peer_harness ON peer_harness.sandbox_runtime_id = caller_harness.sandbox_runtime_id
-      JOIN agent_session_runtime_bindings peer ON peer.harness_instance_id = peer_harness.harness_instance_id
-      WHERE caller.workspace_id = ? AND caller.thread_id = ? AND caller.agent_session_id = ?
-        AND caller.current_turn_id = ? AND caller.lifecycle_state = 'active' AND caller.current_attempt_id IS NOT NULL
+      JOIN harness_handles peer ON peer.harness_instance_id = peer_harness.harness_instance_id
+      WHERE caller.workspace_id = ${scope.workspaceId} AND caller.thread_id = ${scope.threadId} AND caller.agent_session_id = ${scope.agentSessionId}
+        AND caller.occupied_turn_id = ${scope.turnId} AND caller.occupied_turn_id IS NOT NULL AND caller.occupied_attempt_id IS NOT NULL
         AND target.ready=1 AND target.fresh_empty=1 AND target.predecessor_fenced=1
         AND target.physical_epoch=physical.origin_physical_epoch
         AND peer.agent_session_id <> caller.agent_session_id
-      ORDER BY peer.agent_session_runtime_binding_id
-    `)
-            .all(scope.workspaceId, scope.threadId, scope.agentSessionId, scope.turnId) as Array<{
+      ORDER BY peer.harness_handle_id
+    `) as Array<{
             bindingId: string;
             agentSessionId: string;
             workspaceId: string;

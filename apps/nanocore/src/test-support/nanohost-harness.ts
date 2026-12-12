@@ -5,12 +5,14 @@ import {
   closeSandboxParticipantInTransaction,
   joinSandboxParticipantInTransaction,
   settleP3UnknownOperationInTransaction,
+  settleParticipantRun,
   withdrawOrContradictP3InspectionInTransaction,
 } from '../storage/sandbox-participant-native.js';
 import { reopenAdmittedTestNanoHost } from './admitted-nanohost.js';
 
 /** The same SandboxParticipant owner the Harness lifecycle assembly passes. */
 export const testNanoHostParticipantOwner: NanoHostParticipantOwner = {
+  settleParticipantRun,
   joinParticipant: (sqlite, input) => joinSandboxParticipantInTransaction(sqlite, input),
   closeParticipant: (sqlite, input) => closeSandboxParticipantInTransaction(sqlite, input),
   withdrawP3Inspection: (sqlite, input) =>

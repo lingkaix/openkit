@@ -565,8 +565,8 @@ describe('database setup', () => {
         'updated_at',
         'schema_version',
       ]);
-      expect(listColumnNames({ sqlite }, 'agent_session_runtime_bindings')).toEqual([
-        'agent_session_runtime_binding_id',
+      expect(listColumnNames({ sqlite }, 'harness_handles')).toEqual([
+        'harness_handle_id',
         'harness_instance_id',
         'agent_session_id',
         'workspace_id',
@@ -575,9 +575,6 @@ describe('database setup', () => {
         'effective_setup_generation',
         'native_handle_state',
         'native_handle_digest',
-        'lifecycle_state',
-        'current_turn_id',
-        'current_attempt_id',
         'next_turn_sequence',
         'cleanup_state',
         'created_at',
@@ -590,8 +587,8 @@ describe('database setup', () => {
         'runtime_env_check_versions_json',
         'schema_version',
       ]);
-      expect(listColumnNames({ sqlite }, 'agent_session_runtime_binding_image_digests')).toEqual([
-        'agent_session_runtime_binding_id',
+      expect(listColumnNames({ sqlite }, 'harness_handle_image_digests')).toEqual([
+        'harness_handle_id',
         'image_digest',
         'copied_at',
       ]);

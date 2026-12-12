@@ -31,7 +31,7 @@ import {
 const runtimeSources = [
   'execution-attempt',
   'backend-session',
-  'agent-session-binding',
+  'harness-handle',
   'sandbox-runtime',
   'worker-storage',
 ] as const;
@@ -74,9 +74,9 @@ const sourceSelects: Record<Exclude<RuntimeSource, 'execution-attempt'>, string>
     state, workspace_handoff_state, physical_cleaned_at, updated_at, runtime_target_id,
     origin_physical_epoch, deployment_id
     FROM worker_backend_sessions ORDER BY attempt_id LIMIT ?`,
-  'agent-session-binding': `SELECT agent_session_runtime_binding_id, agent_session_id,
-    workspace_id, thread_id, lifecycle_state, cleanup_state, updated_at
-    FROM agent_session_runtime_bindings ORDER BY agent_session_runtime_binding_id LIMIT ?`,
+  'harness-handle': `SELECT harness_handle_id, agent_session_id,
+    workspace_id, thread_id, participant_state, occupied_turn_id, cleanup_state, updated_at
+    FROM harness_residency ORDER BY harness_handle_id LIMIT ?`,
   'sandbox-runtime': `SELECT sandbox_runtime_id, runtime_target_id, lifecycle_state,
     health_state, drain_state, cleanup_state, updated_at, origin_physical_epoch
     FROM sandbox_runtime_records ORDER BY sandbox_runtime_id LIMIT ?`,
@@ -406,15 +406,19 @@ function projectKnownFields(
       }
       break;
     }
-    case 'agent-session-binding':
+    case 'harness-handle':
       target = {
         kind: source,
-        agentSessionRuntimeBindingId: row.agent_session_runtime_binding_id,
-        agentSessionId: row.agent_session_id,
+        harnessHandleId: row.harness_handle_id,
+        launchId: row.agent_session_id,
         workspaceId: row.workspace_id,
         threadId: row.thread_id,
       };
-      state = { lifecycleState: row.lifecycle_state, cleanupState: row.cleanup_state };
+      state = {
+        participantState: row.participant_state,
+        turnOccupied: row.occupied_turn_id !== null,
+        cleanupState: row.cleanup_state,
+      };
       if (row.cleanup_state === 'unknown') reason = 'unavailable';
       // updated_at dates a row transition; it is not a separate session.close proof timestamp.
       break;

@@ -6,6 +6,8 @@ import {
   workspaceIdForOwner,
 } from '@openkit/protocol';
 import { sha256Hex } from '@openkit/protocol/digest';
+import { sql } from 'drizzle-orm';
+import { drizzle } from 'drizzle-orm/better-sqlite3';
 import type { z } from 'zod';
 import { publishedErrorMessage } from '../api-errors.js';
 import type { Actor } from '../auth/identity.js';
@@ -571,15 +573,13 @@ async function removeOwnCancelledPreparation(
     const native = getControlStoreWorkerClient().readAdmittedNanoHost(
       input.coreDb.dataRoot,
       (sqlite) =>
-        sqlite
-          .prepare(`
-    SELECT 1 FROM worker_backend_sessions WHERE turn_id = @turn
-    UNION ALL SELECT 1 FROM worker_control_records WHERE turn_id = @turn
-    UNION ALL SELECT 1 FROM worker_control_rejected_evidence WHERE turn_id = @turn
-    UNION ALL SELECT 1 FROM worker_control_sequence_fingerprints WHERE turn_id = @turn
-    UNION ALL SELECT 1 FROM agent_session_runtime_bindings WHERE current_turn_id = @turn
+        drizzle(sqlite).get(sql`
+    SELECT 1 FROM worker_backend_sessions WHERE turn_id = ${checkpoint.turnId}
+    UNION ALL SELECT 1 FROM worker_control_records WHERE turn_id = ${checkpoint.turnId}
+    UNION ALL SELECT 1 FROM worker_control_rejected_evidence WHERE turn_id = ${checkpoint.turnId}
+    UNION ALL SELECT 1 FROM worker_control_sequence_fingerprints WHERE turn_id = ${checkpoint.turnId}
+    UNION ALL SELECT 1 FROM harness_residency WHERE occupied_turn_id = ${checkpoint.turnId}
       LIMIT 1`)
-          .get({ turn: checkpoint.turnId })
     );
     if (native.state !== 'ready' || native.value) return false;
   } catch {

@@ -1,5 +1,7 @@
 import type { AgentEnvironmentPackage } from '@openkit/config-schema';
 import type Database from 'better-sqlite3';
+import { sql } from 'drizzle-orm';
+import { drizzle } from 'drizzle-orm/better-sqlite3';
 import type { z } from 'zod';
 import type { BootNanoHostRecovery } from '../bootstrap/nanohost-recovery.js';
 import type { UndeliveredRefusalSuccessorSchema } from '../storage/core-journal-codecs.js';
@@ -203,10 +205,8 @@ function hasNanoHostAttemptNoExecutionEvidence(
       .prepare(`SELECT 1 FROM worker_control_records
       WHERE turn_id = ? AND (? IS NULL OR package_snapshot_id = ?) LIMIT 1`)
       .get(attempt.turnId, attempt.inputRef, attempt.inputRef) ||
-    sqlite
-      .prepare(`SELECT 1 FROM agent_session_runtime_bindings
-      WHERE agent_session_id = ? OR current_turn_id = ? OR current_attempt_id = ? LIMIT 1`)
-      .get(attempt.agentSessionId, attempt.turnId, attempt.attemptId)
+    drizzle(sqlite).get(sql`SELECT 1 FROM harness_residency
+      WHERE agent_session_id = ${attempt.agentSessionId} OR occupied_turn_id = ${attempt.turnId} OR occupied_attempt_id = ${attempt.attemptId} LIMIT 1`)
   );
 }
 

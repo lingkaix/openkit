@@ -1,5 +1,7 @@
 import { isEntityId, readRetainedV1 } from '@openkit/protocol';
 import type Database from 'better-sqlite3';
+import { sql } from 'drizzle-orm';
+import { drizzle } from 'drizzle-orm/better-sqlite3';
 import { requireAgentEnvironmentPackageSnapshot } from '../runtime/aep-snapshot-ledger.js';
 import {
   isSandboxReleaseRefusalFenced,
@@ -53,12 +55,14 @@ import {
   closeSandboxParticipantInTransaction,
   joinSandboxParticipantInTransaction,
   settleP3UnknownOperationInTransaction,
+  settleParticipantRun,
   withdrawOrContradictP3InspectionInTransaction,
 } from './sandbox-participant-native.js';
 import { beginSandboxStopInTransaction } from './sandbox-stop-atomic.js';
 
 const PARTICIPANT_OWNER: records.NanoHostParticipantOwner = {
   bindParticipant: bindIdleParticipantInTransaction,
+  settleParticipantRun,
   joinParticipant: (sqlite, input) => joinSandboxParticipantInTransaction(sqlite, input),
   closeParticipant: (sqlite, input) => closeSandboxParticipantInTransaction(sqlite, input),
   withdrawP3Inspection: (sqlite, input) =>
@@ -494,21 +498,19 @@ function claimIdleSandboxDrain(
       .get(input.sandboxBindingRef)
   )
     refuse();
-  const bindings = owner.sqlite
-    .prepare(`SELECT b.agent_session_id AS agentSessionId,
-    b.agent_session_runtime_binding_id AS agentSessionRuntimeBindingId, b.harness_instance_id AS harnessInstanceId,
+  const bindings = drizzle(owner.sqlite).all(sql`SELECT b.agent_session_id AS agentSessionId,
+    b.harness_handle_id AS agentSessionRuntimeBindingId, b.harness_instance_id AS harnessInstanceId,
     h.harness_binding_ref AS harnessBindingRef,h.harness_compatibility_key AS harnessCompatibilityKey,
-    b.lifecycle_state AS lifecycleState,b.current_turn_id AS currentTurnId,b.current_attempt_id AS currentAttemptId,
+    b.participant_state AS participantState,b.occupied_turn_id AS currentTurnId,b.occupied_attempt_id AS currentAttemptId,
     b.cleanup_state AS cleanupState,b.native_handle_state AS nativeHandleState,b.native_handle_digest AS nativeHandleDigest
-    FROM agent_session_runtime_bindings b JOIN harness_instance_records h ON h.harness_instance_id=b.harness_instance_id
-    WHERE h.sandbox_runtime_id=?`)
-    .all(input.sandboxRuntimeId) as Array<{
+    FROM harness_residency b JOIN harness_instance_records h ON h.harness_instance_id=b.harness_instance_id
+    WHERE h.sandbox_runtime_id=${input.sandboxRuntimeId}`) as Array<{
     agentSessionId: string;
     agentSessionRuntimeBindingId: string;
     harnessInstanceId: string;
     harnessBindingRef: string;
     harnessCompatibilityKey: string;
-    lifecycleState: string;
+    participantState: string | null;
     currentTurnId: string | null;
     currentAttemptId: string | null;
     cleanupState: string;
@@ -530,14 +532,13 @@ function claimIdleSandboxDrain(
       expected.harnessInstanceId !== binding.harnessInstanceId ||
       expected.harnessBindingRef !== binding.harnessBindingRef ||
       expected.harnessCompatibilityKey !== binding.harnessCompatibilityKey ||
-      expected.lifecycleState !== binding.lifecycleState ||
+      expected.participantState !== binding.participantState ||
       expected.nativeHandleDigest !==
         (binding.nativeHandleState === 'ready' ? binding.nativeHandleDigest : null) ||
       binding.currentTurnId !== null ||
       binding.currentAttemptId !== null ||
       (!input.physicalAbsent &&
-        binding.lifecycleState !== 'closed' &&
-        (binding.lifecycleState !== 'open' || binding.cleanupState !== 'clean'))
+        (binding.participantState !== 'claimed' || binding.cleanupState !== 'clean'))
     )
       refuse();
     if (
@@ -612,11 +613,11 @@ function claimIdleCaptureDrain(
   owner: { readonly sqlite: Database.Database } = coreDb
 ): void {
   // The binding is Native and the closed attempt is Core: compare both inside the deciding commit.
-  const binding = owner.sqlite
-    .prepare(`SELECT workspace_id AS workspaceId, thread_id AS threadId FROM agent_session_runtime_bindings
-    WHERE agent_session_runtime_binding_id=? AND agent_session_id=? AND harness_instance_id=?
-    AND current_attempt_id IS NULL AND current_turn_id IS NULL`)
-    .get(input.agentSessionRuntimeBindingId, input.agentSessionId, input.harnessInstanceId) as
+  const binding = drizzle(
+    owner.sqlite
+  ).get(sql`SELECT workspace_id AS workspaceId, thread_id AS threadId FROM harness_residency
+    WHERE harness_handle_id=${input.agentSessionRuntimeBindingId} AND agent_session_id=${input.agentSessionId} AND harness_instance_id=${input.harnessInstanceId}
+    AND occupied_attempt_id IS NULL AND occupied_turn_id IS NULL`) as
     | { workspaceId: string; threadId: string }
     | undefined;
   const closed =
@@ -632,25 +633,18 @@ function claimIdleCaptureDrain(
     return;
   }
   const workspace = readWorkspaceLifecycle(coreDb.sqlite, binding.workspaceId);
-  const participant = owner.sqlite
-    .prepare(`SELECT p.participant_id AS id, p.sandbox_incarnation AS incarnationId
-    FROM sandbox_participants p JOIN sandbox_runtime_records s ON s.sandbox_runtime_id=p.sandbox_incarnation
-    WHERE s.sandbox_binding_ref=? AND s.origin_physical_epoch=? AND s.drain_state='accepting'
+  const participant = drizzle(
+    owner.sqlite
+  ).get(sql`SELECT p.participant_id AS id, p.sandbox_incarnation AS incarnationId
+    FROM participant_launches p JOIN sandbox_runtime_records s ON s.sandbox_runtime_id=p.sandbox_incarnation
+    WHERE s.sandbox_binding_ref=${input.sandboxBindingRef} AND s.origin_physical_epoch=${input.originPhysicalEpoch} AND s.drain_state='accepting'
     AND s.lifecycle_state='open' AND s.health_state='ready' AND s.cleanup_state='clean'
-    AND p.workspace_id=? AND p.db_generation=? AND p.thread_id=? AND p.agent_session_id=?
-    AND p.harness_instance_id=? AND p.agent_session_runtime_binding_id=? AND p.state='claimed' AND p.schema_version=1
+    AND p.workspace_id=${binding.workspaceId} AND p.db_generation=${workspace?.generation ?? null} AND p.thread_id=${binding.threadId} AND p.agent_session_id=${input.agentSessionId}
+    AND p.harness_instance_id=${input.harnessInstanceId} AND p.harness_handle_id=${input.agentSessionRuntimeBindingId} AND p.state='claimed' AND p.schema_version=1
     AND NOT EXISTS (SELECT 1 FROM sandbox_participants peer WHERE peer.sandbox_incarnation=p.sandbox_incarnation
-      AND peer.participant_id<>p.participant_id AND peer.state IN ('claimed','closing'))`)
-    .get(
-      input.sandboxBindingRef,
-      input.originPhysicalEpoch,
-      binding.workspaceId,
-      workspace?.generation ?? null,
-      binding.threadId,
-      input.agentSessionId,
-      input.harnessInstanceId,
-      input.agentSessionRuntimeBindingId
-    ) as { id: string; incarnationId: string } | undefined;
+      AND peer.participant_id<>p.participant_id AND peer.state IN ('claimed','closing'))`) as
+    | { id: string; incarnationId: string }
+    | undefined;
   const anchor = records.getWorkerBackendSession(owner, input.attemptId);
   const residentStorage = records.getWorkerStorageBindingForSandbox(owner, {
     sandboxBindingRef: input.sandboxBindingRef,
@@ -756,10 +750,10 @@ function publishRuntimeCheckVersion(
     { kind: 'session-binding.initialize-check-versions' | 'session-binding.append-check-version' }
   >
 ): void {
-  const row = owner.sqlite
-    .prepare(`SELECT schema_version AS schemaVersion,runtime_env_check_versions_json AS versions
-    FROM agent_session_runtime_bindings WHERE agent_session_runtime_binding_id=? AND harness_instance_id=? AND agent_session_id=?`)
-    .get(input.agentSessionRuntimeBindingId, input.harnessInstanceId, input.agentSessionId) as
+  const row = drizzle(
+    owner.sqlite
+  ).get(sql`SELECT schema_version AS schemaVersion,runtime_env_check_versions_json AS versions
+    FROM harness_handles WHERE harness_handle_id=${input.agentSessionRuntimeBindingId} AND harness_instance_id=${input.harnessInstanceId} AND agent_session_id=${input.agentSessionId}`) as
     | { schemaVersion: unknown; versions: string | null }
     | undefined;
   if (!row || row.versions !== input.expectedVersionsJson)

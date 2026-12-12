@@ -87,8 +87,8 @@ export const SECURITY_TRIGGER_TABLES = [
 
 /** NanoHost extension tables. */
 export const NANOHOST_TABLES = [
-  'agent_session_runtime_binding_image_digests',
-  'agent_session_runtime_bindings',
+  'harness_handle_image_digests',
+  'harness_handles',
   'harness_instance_records',
   'nanohost_integration_identities',
   'nanohost_runtime_targets',

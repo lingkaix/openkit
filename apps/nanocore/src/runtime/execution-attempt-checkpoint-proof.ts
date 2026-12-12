@@ -1,3 +1,5 @@
+import { sql } from 'drizzle-orm';
+import { drizzle } from 'drizzle-orm/better-sqlite3';
 import { listSchedulerAdmissionLineage } from '../scheduler-records.js';
 import { getControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
 import type { CoreDb, WorkspaceDb } from '../storage/db.js';
@@ -170,30 +172,25 @@ function classifyExecutionEvidence(input: {
 
 /** A native row for the exact attempt defeats absence even if its retained Turn link disagrees. */
 export function prepareNativeExecutionEvidence(sqlite: WorkspaceDb['sqlite']) {
-  const evidence = sqlite.prepare(`
-    SELECT 1 FROM worker_backend_sessions
-      WHERE turn_id = @turn OR (@lease IS NOT NULL AND attempt_id = @lease)
-    UNION ALL SELECT 1 FROM worker_control_records
-      WHERE turn_id = @turn OR (@session IS NOT NULL AND agent_session_id = @session)
-    UNION ALL SELECT 1 FROM worker_control_rejected_evidence
-      WHERE turn_id = @turn OR (@session IS NOT NULL AND agent_session_id = @session)
-    UNION ALL SELECT 1 FROM worker_control_sequence_fingerprints
-      WHERE turn_id = @turn OR (@session IS NOT NULL AND agent_session_id = @session)
-    UNION ALL SELECT 1 FROM agent_session_runtime_bindings
-      WHERE current_turn_id = @turn
-         OR (@session IS NOT NULL AND agent_session_id = @session)
-         OR (@lease IS NOT NULL AND current_attempt_id = @lease)
-    UNION ALL SELECT 1 FROM sandbox_runtime_records
-      WHERE @binding IS NOT NULL AND sandbox_binding_ref = @binding
-    LIMIT 1`);
+  const db = drizzle(sqlite);
   const read = (turn: string, leases: readonly SchedulerExecutionAttemptRecord[]): boolean =>
     (leases.length ? leases : [undefined]).some((lease) =>
-      evidence.get({
-        turn,
-        binding: lease?.bindingRef ?? null,
-        lease: lease?.attemptId ?? null,
-        session: lease?.agentSessionId ?? null,
-      })
+      db.get(sql`
+    SELECT 1 FROM worker_backend_sessions
+      WHERE turn_id = ${turn} OR (${lease?.attemptId ?? null} IS NOT NULL AND attempt_id = ${lease?.attemptId ?? null})
+    UNION ALL SELECT 1 FROM worker_control_records
+      WHERE turn_id = ${turn} OR (${lease?.agentSessionId ?? null} IS NOT NULL AND agent_session_id = ${lease?.agentSessionId ?? null})
+    UNION ALL SELECT 1 FROM worker_control_rejected_evidence
+      WHERE turn_id = ${turn} OR (${lease?.agentSessionId ?? null} IS NOT NULL AND agent_session_id = ${lease?.agentSessionId ?? null})
+    UNION ALL SELECT 1 FROM worker_control_sequence_fingerprints
+      WHERE turn_id = ${turn} OR (${lease?.agentSessionId ?? null} IS NOT NULL AND agent_session_id = ${lease?.agentSessionId ?? null})
+    UNION ALL SELECT 1 FROM harness_residency
+      WHERE occupied_turn_id = ${turn}
+         OR (${lease?.agentSessionId ?? null} IS NOT NULL AND agent_session_id = ${lease?.agentSessionId ?? null})
+         OR (${lease?.attemptId ?? null} IS NOT NULL AND occupied_attempt_id = ${lease?.attemptId ?? null})
+    UNION ALL SELECT 1 FROM sandbox_runtime_records
+      WHERE ${lease?.bindingRef ?? null} IS NOT NULL AND sandbox_binding_ref = ${lease?.bindingRef ?? null}
+    LIMIT 1`)
     );
   return Object.assign(read, {
     readVolumeRefs: (workspaceId: string) =>

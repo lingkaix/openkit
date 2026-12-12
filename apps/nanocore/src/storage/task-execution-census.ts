@@ -2,7 +2,7 @@ import type Database from 'better-sqlite3';
 import { inArray, sql } from 'drizzle-orm';
 import { drizzle } from 'drizzle-orm/better-sqlite3';
 import { z } from 'zod';
-import { readDurableOriginalCommitByKey } from './lifecycle-commit-p03.js';
+import { readDurableOriginalCommitByKey, readSingleFileSnapshot } from './lifecycle-commit-p03.js';
 import { controlExecutions } from './schema/execution-journal.js';
 
 export { readSandboxTurnAdmission, readSandboxTurnSession } from './sandbox-turn-admission.js';
@@ -255,4 +255,25 @@ export function readTaskRetirementAddressesForJ2(
     addresses.set(key, address);
   }
   return [...addresses.values()];
+}
+
+/** Observe the attempt and all Native Turn effects in one acknowledged snapshot. */
+export function readTaskNativeExecution(
+  sqlite: Database.Database,
+  turnId: string,
+  preEffect: () => boolean
+) {
+  return readSingleFileSnapshot(
+    sqlite,
+    () =>
+      !preEffect() ||
+      Boolean(
+        drizzle(sqlite).get(sql`SELECT 1 FROM worker_backend_sessions WHERE turn_id = ${turnId}
+                UNION ALL SELECT 1 FROM worker_control_records WHERE turn_id = ${turnId}
+                UNION ALL SELECT 1 FROM worker_control_rejected_evidence WHERE turn_id = ${turnId}
+                UNION ALL SELECT 1 FROM worker_control_sequence_fingerprints WHERE turn_id = ${turnId}
+                UNION ALL SELECT 1 FROM harness_residency WHERE occupied_turn_id = ${turnId}
+                LIMIT 1`)
+      )
+  );
 }

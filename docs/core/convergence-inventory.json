@@ -764,8 +764,8 @@
       ]
     },
     {
-      "id": "agent_session_runtime_bindings",
-      "name": "agent_session_runtime_bindings",
+      "id": "harness_handles",
+      "name": "harness_handles",
       "kind": "durable-object",
       "atomicObject": "A4",
       "ownerModule": "M6",
@@ -778,7 +778,7 @@
       "schemaTypes": [
         {
           "kind": "typescript-schema",
-          "symbol": "export const agentSessionRuntimeBindings",
+          "symbol": "export const harnessHandles",
           "path": "apps/nanocore/src/storage/schema/nanohost-harness-runtime.ts",
           "lineStart": 129,
           "lineEnd": 129
@@ -794,8 +794,8 @@
       ]
     },
     {
-      "id": "agent_session_runtime_binding_image_digests",
-      "name": "agent_session_runtime_binding_image_digests",
+      "id": "harness_handle_image_digests",
+      "name": "harness_handle_image_digests",
       "kind": "durable-object",
       "atomicObject": "A4",
       "ownerModule": "M6",
@@ -816,7 +816,7 @@
       "schemaTypes": [
         {
           "kind": "typescript-schema",
-          "symbol": "export const agentSessionRuntimeBindingImageDigests",
+          "symbol": "export const harnessHandleImageDigests",
           "path": "apps/nanocore/src/storage/schema/nanohost-harness-runtime.ts",
           "lineStart": 195,
           "lineEnd": 195

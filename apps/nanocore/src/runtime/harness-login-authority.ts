@@ -2,6 +2,8 @@ import { isDeepStrictEqual } from 'node:util';
 import { AgentEnvironmentPackageSchema } from '@openkit/config-schema';
 import { readRetainedV1 } from '@openkit/protocol';
 import type Database from 'better-sqlite3';
+import { sql } from 'drizzle-orm';
+import { drizzle } from 'drizzle-orm/better-sqlite3';
 import { z } from 'zod';
 import { OperationError } from '../operation-error.js';
 import { openControlStoreProductReadHandle } from '../storage/control-store-product-records.js';
@@ -247,11 +249,10 @@ function readHarnessLoginBinding(
   input: HarnessLoginContext,
   now: string
 ): string | null {
-  const row = sqlite
-    .prepare(`SELECT b.schema_version AS schemaVersion,
+  const row = drizzle(sqlite).get(sql`SELECT b.schema_version AS schemaVersion,
   h.schema_version AS harnessVersion,
   b.agent_session_id AS agentSessionId, b.workspace_id AS workspaceId, b.thread_id AS threadId,
-  b.lifecycle_state AS bindingState, b.current_turn_id AS turnId, b.current_attempt_id AS leaseId,
+  b.participant_state AS participantState, b.occupied_turn_id AS turnId, b.occupied_attempt_id AS leaseId,
   b.next_turn_sequence AS nextSequence, b.cleanup_state AS bindingCleanup,
   h.lifecycle_state AS harnessState, h.drain_state AS harnessDrain,
   h.operation_state AS operationState, h.operation, h.command_body_json AS command,
@@ -259,18 +260,17 @@ function readHarnessLoginBinding(
   s.runtime_target_id AS targetId, s.origin_physical_epoch AS physicalEpoch,
   s.lifecycle_state AS sandboxState, s.health_state AS sandboxHealth,
   s.drain_state AS sandboxDrain, s.cleanup_state AS sandboxCleanup
-  FROM agent_session_runtime_bindings b
+  FROM harness_residency b
   JOIN harness_instance_records h ON h.harness_instance_id=b.harness_instance_id
   JOIN sandbox_runtime_records s ON s.sandbox_runtime_id=h.sandbox_runtime_id
-  WHERE b.agent_session_runtime_binding_id=?`)
-    .get(input.agentSessionRuntimeBindingId) as
+  WHERE b.harness_handle_id=${input.agentSessionRuntimeBindingId}`) as
     | {
         schemaVersion: number;
         harnessVersion: number;
         agentSessionId: string;
         workspaceId: string;
         threadId: string;
-        bindingState: string;
+        participantState: string | null;
         turnId: string | null;
         leaseId: string | null;
         nextSequence: number;
@@ -314,13 +314,13 @@ function readHarnessLoginBinding(
   )
     return null;
   const active =
-    row.bindingState === 'active' &&
+    row.participantState === 'claimed' &&
     row.turnId === input.turnId &&
     row.leaseId === input.leaseId &&
     row.nextSequence === input.turnSequence + 1;
   if (!active) {
     if (
-      !['open', 'opening'].includes(row.bindingState) ||
+      row.participantState !== 'claimed' ||
       row.operation !== 'turn.start' ||
       row.operationState !== 'dispatched' ||
       row.nextSequence !== input.turnSequence ||

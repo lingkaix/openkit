@@ -8,7 +8,7 @@
     "administration.cleanup-read": {
       "stability": "settled",
       "state": "active",
-      "digest": "sha256:d4fab8d5f65c1d9f991e95b821b0a1f5f89606c03386e3d25999c9c4a6aab62c"
+      "digest": "sha256:81a0e1a7dedf9fcbe637e76d2c5087d728e67cde66babbc2b2838b2ba4128739"
     },
     "administration.configuration-apply": {
       "stability": "settled",

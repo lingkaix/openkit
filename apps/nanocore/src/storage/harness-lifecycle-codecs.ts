@@ -125,7 +125,7 @@ const harnessLifecycleInputSchema = z.discriminatedUnion('kind', [
             harnessInstanceId: identity,
             harnessBindingRef: identity,
             harnessCompatibilityKey: identity,
-            lifecycleState: identity,
+            participantState: z.enum(['claimed', 'closing']).nullable(),
             nativeHandleDigest: identity.nullable(),
           })
           .strict()

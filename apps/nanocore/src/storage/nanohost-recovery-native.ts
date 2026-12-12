@@ -8,6 +8,8 @@ import {
   readRetainedV1,
 } from '@openkit/protocol';
 import type Database from 'better-sqlite3';
+import { sql } from 'drizzle-orm';
+import { drizzle } from 'drizzle-orm/better-sqlite3';
 import { z } from 'zod';
 import { readCoreIdleDeleteReceipt } from '../runtime/core-journal-records.js';
 import {
@@ -177,11 +179,9 @@ export function readNanoHostCleanupOnly(
       .prepare(`SELECT 1 FROM worker_control_records WHERE turn_id=? AND package_snapshot_id=?
       UNION ALL SELECT 1 FROM worker_control_sequence_fingerprints WHERE turn_id=? AND package_snapshot_id=? LIMIT 1`)
       .get(attempt.turnId, attempt.inputRef, attempt.turnId, attempt.inputRef) ||
-    sqlite
-      .prepare(
-        `SELECT 1 FROM agent_session_runtime_bindings WHERE current_attempt_id=? OR current_turn_id=? LIMIT 1`
-      )
-      .get(attempt.attemptId, attempt.turnId)
+    drizzle(sqlite).get(
+      sql`SELECT 1 FROM harness_residency WHERE occupied_attempt_id=${attempt.attemptId} OR occupied_turn_id=${attempt.turnId} LIMIT 1`
+    )
   )
     return null;
   const proof = row.proof ? cleanupOnlyRecovery.safeParse(JSON.parse(row.proof)) : null;
@@ -272,8 +272,7 @@ export function readRestartUnusedNanoHostPreparation(
   const siblings = listSchedulerExecutionAttemptsByTurnId(core, session.turnId);
   const attemptIndex = siblings.findIndex((row) => row.attemptId === attempt.attemptId);
   const readSubmittedSibling = core.sqlite.prepare('SELECT 1 FROM control_executions WHERE id=?');
-  const readSiblingBinding = sqlite.prepare(`SELECT 1 FROM agent_session_runtime_bindings
-    WHERE current_attempt_id=? OR agent_session_id=? LIMIT 1`);
+  const native = drizzle(sqlite);
   if (
     siblings.some(
       (sibling, index) =>
@@ -286,22 +285,24 @@ export function readRestartUnusedNanoHostPreparation(
           sibling.fenceRef !== null ||
           readSubmittedSibling.get(sibling.attemptId) ||
           getWorkerBackendSession({ sqlite }, sibling.attemptId) ||
-          readSiblingBinding.get(sibling.attemptId, sibling.agentSessionId))
+          native.get(
+            sql`SELECT 1 FROM harness_residency WHERE occupied_attempt_id=${sibling.attemptId} OR agent_session_id=${sibling.agentSessionId} LIMIT 1`
+          ))
     )
   )
     return;
   // Workspace ordering already excludes incoming image and storage effects. Verify retained
   // occupants independently, because a reservation under the same Session could still conflict.
-  const residents = sqlite
-    .prepare(`SELECT b.workspace_id AS workspaceId, b.thread_id AS threadId,
+  const residents = drizzle(
+    sqlite
+  ).all(sql`SELECT b.workspace_id AS workspaceId, b.thread_id AS threadId,
       s.sandbox_runtime_id AS sandboxRuntimeId, s.sandbox_binding_ref AS bindingRef,
       s.runtime_target_id AS targetId, s.origin_physical_epoch AS originPhysicalEpoch
-    FROM agent_session_runtime_bindings b
+    FROM harness_residency b
     JOIN harness_instance_records h ON h.harness_instance_id=b.harness_instance_id
     JOIN sandbox_runtime_records s ON s.sandbox_runtime_id=h.sandbox_runtime_id
-    WHERE b.agent_session_id=? AND b.current_attempt_id IS NULL AND b.current_turn_id IS NULL
-      AND b.lifecycle_state='open' AND h.active_turn_count=0 LIMIT 2`)
-    .all(session.agentSessionId) as {
+    WHERE b.agent_session_id=${session.agentSessionId} AND b.occupied_attempt_id IS NULL AND b.occupied_turn_id IS NULL
+      AND b.participant_state='claimed' AND h.active_turn_count=0 LIMIT 2`) as {
     workspaceId: string;
     threadId: string;
     sandboxRuntimeId: string;
@@ -371,10 +372,8 @@ export function readRestartUnusedNanoHostPreparation(
   )
     return;
   if (
-    sqlite
-      .prepare(`SELECT 1 FROM agent_session_runtime_bindings
-      WHERE current_attempt_id=? OR current_turn_id=? OR (?=0 AND agent_session_id=?) LIMIT 1`)
-      .get(session.attemptId, session.turnId, residents.length, session.agentSessionId) ||
+    drizzle(sqlite).get(sql`SELECT 1 FROM harness_residency
+      WHERE occupied_attempt_id=${session.attemptId} OR occupied_turn_id=${session.turnId} OR (${residents.length}=0 AND agent_session_id=${session.agentSessionId}) LIMIT 1`) ||
     sqlite
       .prepare(`SELECT 1 FROM ${currentReservations}
       WHERE v.current_work_slot_ref IS NOT NULL AND (
@@ -453,15 +452,13 @@ export function readNanoHostPreparationOccurrence(
       !isDeepStrictEqual(root.exclusionRefs, [attempt.attemptId, attempt.bindingRef]) ||
       original.state !== 'completed' ||
       target.physicalEpoch !== session.originPhysicalEpoch ||
-      sqlite
-        .prepare(`SELECT 1 FROM harness_instance_records h
+      drizzle(sqlite).get(sql`SELECT 1 FROM harness_instance_records h
         JOIN sandbox_runtime_records s ON s.sandbox_runtime_id=h.sandbox_runtime_id
-        LEFT JOIN agent_session_runtime_bindings b ON h.harness_instance_id=b.harness_instance_id
-        WHERE s.sandbox_binding_ref=? AND s.lifecycle_state <> 'stopped' AND (
-          b.agent_session_runtime_binding_id IS NOT NULL OR h.active_turn_count>0
+        LEFT JOIN harness_handles b ON h.harness_instance_id=b.harness_instance_id
+        WHERE s.sandbox_binding_ref=${session.sandboxBindingRef} AND s.lifecycle_state <> 'stopped' AND (
+          b.harness_handle_id IS NOT NULL OR h.active_turn_count>0
           OR h.operation_state IN ('queued','dispatched','unknown')
         ) LIMIT 1`)
-        .get(session.sandboxBindingRef)
     )
       return;
   }
@@ -694,11 +691,9 @@ export function hasExclusiveNanoHostCleanupOnly(
         session.agentSessionId,
         session.backendSessionId
       ) &&
-    !sqlite
-      .prepare(`SELECT 1 FROM agent_session_runtime_bindings
-      WHERE agent_session_id=? AND lifecycle_state IN ('open','opening','active')
-      AND agent_session_runtime_binding_id IS NOT ? LIMIT 1`)
-      .get(session.agentSessionId, originalBindingId ?? null)
+    !drizzle(sqlite).get(sql`SELECT 1 FROM harness_handles
+      WHERE agent_session_id=${session.agentSessionId}
+      AND harness_handle_id IS NOT ${originalBindingId ?? null} LIMIT 1`)
   );
 }
 
@@ -721,15 +716,13 @@ export function readUnenqueuedNanoHostCleanup(
     target.physicalEpoch !== refusal.physicalEpoch ||
     target.connectionGeneration !== refusal.connectionGeneration ||
     !hasExclusiveNanoHostCleanupOnly(sqlite, session, refusal.runtimeBindingId) ||
-    sqlite
-      .prepare(`SELECT 1 FROM agent_session_runtime_bindings b
+    drizzle(sqlite).get(sql`SELECT 1 FROM harness_residency b
         JOIN harness_instance_records h ON h.harness_instance_id=b.harness_instance_id
         JOIN sandbox_runtime_records s ON s.sandbox_runtime_id=h.sandbox_runtime_id
-        WHERE s.sandbox_binding_ref=? AND s.lifecycle_state <> 'stopped' AND (
-          (b.agent_session_runtime_binding_id<>? AND b.lifecycle_state IN ('opening','open','active'))
-          OR b.current_attempt_id IS NOT NULL OR b.current_turn_id IS NOT NULL OR h.active_turn_count>0
+        WHERE s.sandbox_binding_ref=${session.sandboxBindingRef} AND s.lifecycle_state <> 'stopped' AND (
+          (b.harness_handle_id<>${refusal.runtimeBindingId} )
+          OR b.occupied_attempt_id IS NOT NULL OR b.occupied_turn_id IS NOT NULL OR h.active_turn_count>0
         ) LIMIT 1`)
-      .get(session.sandboxBindingRef, refusal.runtimeBindingId)
   )
     return;
   const digest = commandInputHash({
@@ -739,26 +732,15 @@ export function readUnenqueuedNanoHostCleanup(
   });
   if (proof?.readyBindingProof === digest) return digest;
   if (proof || session.state !== 'materialized') return;
-  return sqlite
-    .prepare(`SELECT 1 FROM agent_session_runtime_bindings b
+  return drizzle(sqlite).get(sql`SELECT 1 FROM harness_residency b
       JOIN harness_instance_records h ON h.harness_instance_id=b.harness_instance_id
       JOIN sandbox_runtime_records s ON s.sandbox_runtime_id=h.sandbox_runtime_id
-      WHERE b.agent_session_runtime_binding_id=? AND h.harness_instance_id=?
-        AND b.agent_session_id=? AND b.workspace_id=? AND b.thread_id=?
-        AND b.lifecycle_state='open' AND b.cleanup_state='clean'
-        AND b.current_attempt_id IS NULL AND b.current_turn_id IS NULL
+      WHERE b.harness_handle_id=${refusal.runtimeBindingId} AND h.harness_instance_id=${refusal.harnessInstanceId}
+        AND b.agent_session_id=${session.agentSessionId} AND b.workspace_id=${session.workspaceId} AND b.thread_id=${session.threadId}
+        AND b.participant_state='claimed' AND b.cleanup_state='clean'
+        AND b.occupied_attempt_id IS NULL AND b.occupied_turn_id IS NULL
         AND h.active_turn_count=0 AND h.operation_state NOT IN ('queued','dispatched','unknown')
-        AND s.sandbox_binding_ref=? AND s.runtime_target_id=? AND s.origin_physical_epoch=?`)
-    .get(
-      refusal.runtimeBindingId,
-      refusal.harnessInstanceId,
-      session.agentSessionId,
-      session.workspaceId,
-      session.threadId,
-      session.sandboxBindingRef,
-      session.runtimeTargetId,
-      session.originPhysicalEpoch
-    )
+        AND s.sandbox_binding_ref=${session.sandboxBindingRef} AND s.runtime_target_id=${session.runtimeTargetId} AND s.origin_physical_epoch=${session.originPhysicalEpoch}`)
     ? digest
     : undefined;
 }
@@ -1456,38 +1438,31 @@ export function verifyNanoHostTerminalDrainAndRevocation(
   // Historical route hashes remain evidence. Live route authorization requires the current open
   // Core phase and launching Native placement, both revoked for this exact retained tuple.
   if (
-    sqlite
-      .prepare(`SELECT 1 FROM agent_session_runtime_bindings
-        WHERE current_attempt_id = ? OR current_turn_id = ? LIMIT 1`)
-      .get(attempt.attemptId, attempt.turnId) ||
+    drizzle(sqlite).get(sql`SELECT 1 FROM harness_residency
+        WHERE occupied_attempt_id = ${attempt.attemptId} OR occupied_turn_id = ${attempt.turnId} LIMIT 1`) ||
     sqlite
       .prepare(`SELECT 1 FROM harness_instance_records WHERE harness_instance_id = ?
         AND operation_id = ? AND operation_state IN ('queued', 'dispatched', 'unknown')`)
       .get(native.binding.harnessInstanceId, native.binding.harnessOperationId)
   )
     return false;
-  const resident = sqlite
-    .prepare(`SELECT b.schema_version AS bindingVersion, h.schema_version AS harnessVersion,
-      (b.workspace_id = @workspaceId AND b.thread_id = @threadId AND
-       b.harness_instance_id = @harnessInstanceId AND
-       b.current_turn_id IS NULL AND b.current_attempt_id IS NULL AND
-       b.lifecycle_state IN ('open', 'closed') AND b.cleanup_state = 'clean' AND
+  const resident = drizzle(
+    sqlite
+  ).get(sql`SELECT b.schema_version AS bindingVersion, h.schema_version AS harnessVersion,
+      (b.workspace_id = ${attempt.workspaceId} AND b.thread_id = ${attempt.threadId} AND
+       b.harness_instance_id = ${native.binding.harnessInstanceId} AND
+       b.occupied_turn_id IS NULL AND b.occupied_attempt_id IS NULL AND
+       b.run_occurrence_id=${attempt.attemptId} AND b.run_end_at IS NOT NULL AND b.cleanup_state = 'clean' AND
        h.lifecycle_state = 'open' AND h.drain_state = 'accepting' AND
-       s.runtime_target_id = @targetId AND s.origin_physical_epoch = @physicalEpoch AND
+       s.runtime_target_id = ${native.session.runtimeTargetId} AND s.origin_physical_epoch = ${native.session.originPhysicalEpoch} AND
        s.lifecycle_state = 'open' AND s.health_state = 'ready' AND
        s.drain_state = 'accepting' AND s.cleanup_state = 'clean') AS clean
-      FROM agent_session_runtime_bindings b
+      FROM harness_residency b
       LEFT JOIN harness_instance_records h ON h.harness_instance_id = b.harness_instance_id
       LEFT JOIN sandbox_runtime_records s ON s.sandbox_runtime_id = h.sandbox_runtime_id
-      WHERE b.agent_session_id = @agentSessionId`)
-    .get({
-      workspaceId: attempt.workspaceId,
-      threadId: attempt.threadId,
-      agentSessionId: attempt.agentSessionId,
-      harnessInstanceId: native.binding.harnessInstanceId,
-      targetId: native.session.runtimeTargetId,
-      physicalEpoch: native.session.originPhysicalEpoch,
-    }) as { bindingVersion: unknown; harnessVersion: unknown; clean: number | null } | undefined;
+      WHERE b.agent_session_id = ${attempt.agentSessionId}`) as
+    | { bindingVersion: unknown; harnessVersion: unknown; clean: number | null }
+    | undefined;
   if (!resident) return true;
   if (resident.clean !== 1) return false;
   return readRetainedV1({ schemaVersion: resident.bindingVersion }, () =>

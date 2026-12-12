@@ -66,7 +66,7 @@ export function sealTaskParticipantIngress(
       }>(sql`SELECT p.participant_id AS participantId, p.original_launch_ref AS launchRef,
       p.sandbox_incarnation AS incarnationId, p.run_occurrence_id AS runOccurrenceId,
       p.turn_id AS turnId, p.harness_instance_id AS harnessId,
-      p.agent_session_runtime_binding_id AS bindingId, p.harness_sequence AS harnessSequence, p.state,
+      p.harness_handle_id AS bindingId, p.harness_sequence AS harnessSequence, p.state,
       s.origin_physical_epoch AS epoch, s.membership_revision AS revision, h.identity_id AS hostId,
       s.runtime_target_id AS hostTargetId
       FROM sandbox_participants p LEFT JOIN sandbox_runtime_records s ON s.sandbox_runtime_id = p.sandbox_incarnation
@@ -250,10 +250,9 @@ function retireNeverSentSandboxParticipant(
         (${member.reservedSequence ?? -1} = next_sequence AND operation_state IN ('idle', 'settled')
           AND (operation_id IS NULL OR operation_id <> ${member.launchRef}))
       )
-      AND EXISTS (SELECT 1 FROM agent_session_runtime_bindings b
-        WHERE b.agent_session_runtime_binding_id = ${member.bindingId}
-          AND b.harness_instance_id = ${member.harnessId} AND b.lifecycle_state = 'opening'
-          AND b.current_turn_id IS NULL AND b.current_attempt_id IS NULL
+      AND EXISTS (SELECT 1 FROM harness_handles b
+        WHERE b.harness_handle_id = ${member.bindingId}
+          AND b.harness_instance_id = ${member.harnessId} AND b.next_turn_sequence = 0 AND b.native_environment_applied=0
           AND b.native_handle_state IN ('none', 'pending') AND b.native_handle_digest IS NULL
           AND b.inference_loopback_credential_digest IS NULL AND b.capability_loopback_credential_digest IS NULL)
     RETURNING next_sequence AS sequence`);
@@ -321,7 +320,7 @@ export function retireUnusedSandboxTurnReservation(
     bindingId: string;
   }>(sql`SELECT participant_id AS participantId, sandbox_incarnation AS incarnationId,
       original_launch_ref AS launchRef, harness_instance_id AS harnessId,
-      agent_session_runtime_binding_id AS bindingId FROM sandbox_participants
+      harness_handle_id AS bindingId FROM sandbox_participants
     WHERE workspace_id=${address.workspaceId} AND db_generation=${address.dbGeneration}
       AND thread_id=${address.threadId} AND turn_id=${address.turnId}
       AND attempt_id=${address.attemptId} AND run_occurrence_id=${address.attemptId}
@@ -678,27 +677,7 @@ export function joinSandboxParticipantInTransaction(
       const original = readDurableOriginalCommitByKey(db, originalKey);
       if (original) {
         const intent = JSON.parse(original.intentJson);
-        const retainedSpec =
-          intent.specDigest ??
-          drizzle(db).get<{ spec: string }>(sql`SELECT json_object(
-            'participantId', participant_id, 'workspaceId', workspace_id,
-            'dbGeneration', db_generation, 'sandboxRuntimeId', sandbox_incarnation,
-            'agentSessionId', agent_session_id, 'agentId', agent_id, 'threadId', thread_id,
-            'turnId', turn_id, 'runOccurrenceId', run_occurrence_id, 'taskId', task_id,
-            'goalId', goal_id, 'principalId', principal_id, 'role', role,
-            'sharingGroup', sharing_group, 'exposureDigest', exposure_digest,
-            'exposureVersion', exposure_version, 'physicalGroupId', physical_group_id,
-            'originalLaunchRef', original_launch_ref, 'launchSpecDigest', launch_spec_digest,
-            'originalPlacementRef', original_placement_ref, 'attemptId', attempt_id,
-            'volumeId', volume_id, 'volumeGeneration', volume_generation, 'storageRef', storage_ref,
-            'attachmentGeneration', attachment_generation, 'workSlotRef', work_slot_ref,
-            'agentSessionRuntimeBindingId', agent_session_runtime_binding_id,
-            'harnessInstanceId', harness_instance_id, 'harnessSequence', harness_sequence
-          ) AS spec FROM sandbox_participants WHERE original_launch_ref = ${input.originalLaunchRef}`);
-        const retainedDigest =
-          typeof retainedSpec === 'string'
-            ? retainedSpec
-            : retainedSpec && sha256CanonicalJson(JSON.parse(retainedSpec.spec));
+        const retainedDigest = intent.specDigest;
         if (
           original.ownerModule !== 'Execution' ||
           original.objectName !== 'SandboxParticipant' ||
@@ -756,12 +735,13 @@ export function joinSandboxParticipantInTransaction(
       ) {
         throw new Error('Sandbox is not open and accepting a new participant JOIN.');
       }
-      const competing = drizzle(db).get(sql`SELECT 1 FROM sandbox_participants
-        WHERE workspace_id=${input.workspaceId} AND db_generation=${input.dbGeneration}
-          AND thread_id=${input.threadId} AND state IN ('claimed', 'closing') AND (
-            agent_session_id=${input.agentSessionId} OR harness_instance_id=${input.harnessInstanceId}
-            OR agent_session_runtime_binding_id=${input.agentSessionRuntimeBindingId}
-          )`);
+      // A new launch, handle or incarnation cannot replace an unreleased resident.
+      const competing = drizzle(db).get(sql`SELECT 1 FROM sandbox_participants p
+        WHERE p.workspace_id=${input.workspaceId} AND p.db_generation=${input.dbGeneration}
+          AND p.thread_id=${input.threadId} AND p.state IN ('claimed','closing') AND (
+            p.harness_instance_id=${input.harnessInstanceId} OR p.harness_handle_id=${input.agentSessionRuntimeBindingId}
+            OR (p.role IN ('worker','harness') AND ${input.role} IN ('worker','harness'))
+          ) LIMIT 1`);
       if (competing) throw new Error('SandboxParticipant JOIN conflicts with a resident claim.');
       const target = db
         .prepare(
@@ -827,48 +807,15 @@ export function joinSandboxParticipantInTransaction(
       });
     },
     (db, { sandbox, transitionedToInUse }) => {
-      db.prepare(
-        `INSERT INTO sandbox_participants (
+      drizzle(db).run(sql`INSERT INTO sandbox_participants (
            workspace_id, db_generation, sandbox_id, sandbox_incarnation, participant_id,
-           agent_session_id, agent_id, thread_id, turn_id, run_occurrence_id,
+           agent_id, thread_id, turn_id, run_occurrence_id,
            task_id, goal_id, principal_id, role, sharing_group, exposure_digest, exposure_version,
            physical_group_id, original_launch_ref, launch_spec_digest, original_placement_ref,
            attempt_id, volume_id, volume_generation, storage_ref, attachment_generation,
-           work_slot_ref, agent_session_runtime_binding_id, harness_instance_id, harness_sequence,
+           work_slot_ref, harness_handle_id, harness_instance_id, harness_sequence,
            state, schema_version
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'claimed', 1)`
-      ).run(
-        input.workspaceId,
-        input.dbGeneration,
-        sandboxLocator,
-        input.sandboxRuntimeId,
-        input.participantId,
-        input.agentSessionId,
-        input.agentId,
-        input.threadId,
-        input.turnId,
-        input.runOccurrenceId,
-        input.taskId ?? null,
-        input.goalId ?? null,
-        input.principalId,
-        input.role,
-        input.sharingGroup,
-        input.exposureDigest,
-        input.exposureVersion,
-        input.physicalGroupId,
-        input.originalLaunchRef,
-        input.launchSpecDigest,
-        input.originalPlacementRef,
-        input.attemptId,
-        input.volumeId ?? null,
-        input.volumeGeneration ?? null,
-        input.storageRef ?? null,
-        input.attachmentGeneration ?? null,
-        input.workSlotRef ?? null,
-        input.agentSessionRuntimeBindingId,
-        input.harnessInstanceId,
-        input.harnessSequence
-      );
+         ) VALUES (${input.workspaceId}, ${input.dbGeneration}, ${sandboxLocator}, ${input.sandboxRuntimeId}, ${input.participantId}, ${input.agentId}, ${input.threadId}, ${input.turnId}, ${input.runOccurrenceId}, ${input.taskId ?? null}, ${input.goalId ?? null}, ${input.principalId}, ${input.role}, ${input.sharingGroup}, ${input.exposureDigest}, ${input.exposureVersion}, ${input.physicalGroupId}, ${input.originalLaunchRef}, ${input.launchSpecDigest}, ${input.originalPlacementRef}, ${input.attemptId}, ${input.volumeId ?? null}, ${input.volumeGeneration ?? null}, ${input.storageRef ?? null}, ${input.attachmentGeneration ?? null}, ${input.workSlotRef ?? null}, ${input.agentSessionRuntimeBindingId}, ${input.harnessInstanceId}, ${input.harnessSequence}, 'claimed', 1)`);
       const nextRevision = sandbox.membershipRevision + 1;
       const updated = db
         .prepare(
@@ -894,11 +841,109 @@ export function joinSandboxParticipantInTransaction(
         participantId: input.participantId,
         turnId: input.turnId,
         membershipRevision: result.membershipRevision,
+        launchId: input.agentSessionId,
         specDigest,
       },
       committedAt: timestamp,
     })
   );
+}
+
+/** Charge one successful start or release that exact run under its P3 or physical proof. */
+export function settleParticipantRun(
+  sqlite: Database.Database,
+  proof: { incarnationId: string; timestamp: string; originalKey: string } & (
+    | { participantId: string }
+    | {
+        harnessId: string;
+        handleId: string;
+        sequence: number;
+        result:
+          | { operation: 'turn.start'; turnId: string; attemptId: string }
+          | {
+              operation: 'session.close' | 'turn.interrupt' | 'session.inspect';
+              state?: unknown;
+              cleanupState?: unknown;
+            };
+      }
+  )
+) {
+  if (!sqlite.inTransaction)
+    throw new Error('Run settlement requires the Native owner transaction.');
+  const result = 'result' in proof ? proof.result : null;
+  if (
+    result?.operation === 'turn.interrupt' ||
+    (result?.operation === 'session.inspect' &&
+      (result.cleanupState !== 'clean' || (result.state !== 'open' && result.state !== 'failed')))
+  )
+    return;
+  const db = drizzle(sqlite);
+  const selector =
+    'participantId' in proof
+      ? sql`participant_id=${proof.participantId}`
+      : sql`harness_instance_id=${proof.harnessId} AND harness_handle_id=${proof.handleId} AND harness_sequence<=${proof.sequence}`;
+  const rows = db.all<{
+    workspaceId: string;
+    generation: number;
+    member: string;
+    run: string;
+    thread: string;
+    turn: string;
+    harness: string;
+    occupied: number;
+    state: string;
+  }>(sql`
+    SELECT workspace_id AS workspaceId,db_generation AS generation,participant_id AS member,
+      run_occurrence_id AS run,thread_id AS thread,turn_id AS turn,harness_instance_id AS harness,turn_occupied AS occupied,state
+    FROM sandbox_participants WHERE sandbox_incarnation=${proof.incarnationId}
+      AND sandbox_id=${nanoHostSandboxId(proof.incarnationId)} AND ${selector}
+      AND state IN ('claimed','closing') AND attempt_id=run_occurrence_id LIMIT 2`);
+  const member = rows[0];
+  const start = result?.operation === 'turn.start' ? result : undefined;
+  if (!member && !start) return;
+  if (
+    !member ||
+    rows.length !== 1 ||
+    (start &&
+      (member.state !== 'claimed' ||
+        member.run !== start.attemptId ||
+        member.turn !== start.turnId))
+  )
+    throw new Error('Harness result has no sole original participant run.');
+  const originalKey = `participant-run-end:${member.run}:${member.member}`;
+  if (start && (member.occupied || readDurableOriginalCommitByKey(sqlite, originalKey)))
+    throw new Error('This participant run already started or ended.');
+  if (!start && !member.occupied) return;
+  const changed = db.run(sql`UPDATE sandbox_participants SET turn_occupied=${start ? 1 : 0}
+    WHERE workspace_id=${member.workspaceId} AND db_generation=${member.generation}
+      AND sandbox_id=${nanoHostSandboxId(proof.incarnationId)} AND sandbox_incarnation=${proof.incarnationId}
+      AND participant_id=${member.member} AND run_occurrence_id=${member.run} AND attempt_id=${member.run}
+      AND turn_id=${member.turn} AND state=${member.state} AND turn_occupied=${member.occupied}`);
+  const counted =
+    db.run(sql`UPDATE harness_instance_records SET active_turn_count=active_turn_count+${start ? 1 : -1}
+     WHERE harness_instance_id=${member.harness} AND sandbox_runtime_id=${proof.incarnationId}
+       AND ${start ? sql`active_turn_count<max_active_turns` : sql`active_turn_count>0`}`);
+  if (changed.changes !== 1 || counted.changes !== 1)
+    throw new Error('Harness run capacity changed before settlement.');
+  if (!start)
+    recordDurableOriginalCommitInTransaction(sqlite, {
+      originalKey,
+      ownerModule: 'Execution',
+      objectName: 'SandboxParticipant',
+      requestId: member.run,
+      committedState: 'Released',
+      committedAt: proof.timestamp,
+      intent: {
+        workspaceId: member.workspaceId,
+        dbGeneration: member.generation,
+        incarnationId: proof.incarnationId,
+        participantId: member.member,
+        runOccurrenceId: member.run,
+        turnId: member.turn,
+        threadId: member.thread,
+        cover: proof.originalKey,
+      },
+    });
 }
 
 /**
@@ -994,24 +1039,10 @@ export function bindIdleParticipantInTransaction(
       });
     },
     (db) => {
-      const updated = db
-        .prepare(
-          `UPDATE sandbox_participants
-           SET turn_id = ?, run_occurrence_id = ?, attempt_id = ?, harness_sequence = ?
-           WHERE workspace_id = ? AND db_generation = ? AND sandbox_id = ?
-             AND sandbox_incarnation = ? AND participant_id = ? AND state = 'claimed'`
-        )
-        .run(
-          input.turnId,
-          input.runOccurrenceId,
-          input.attemptId,
-          input.harnessSequence,
-          input.workspaceId,
-          input.dbGeneration,
-          sandboxLocator,
-          input.sandboxRuntimeId,
-          input.participantId
-        );
+      const updated = drizzle(db).run(sql`UPDATE sandbox_participants
+           SET turn_id = ${input.turnId}, run_occurrence_id = ${input.runOccurrenceId}, attempt_id = ${input.attemptId}, harness_sequence = ${input.harnessSequence}
+           WHERE workspace_id = ${input.workspaceId} AND db_generation = ${input.dbGeneration} AND sandbox_id = ${sandboxLocator}
+             AND sandbox_incarnation = ${input.sandboxRuntimeId} AND participant_id = ${input.participantId} AND state = 'claimed' AND turn_occupied=0 AND harness_sequence < ${input.harnessSequence}`);
       if (updated.changes !== 1) {
         throw new Error('Participant BIND failed because participant row changed concurrently.');
       }
@@ -1215,24 +1246,22 @@ export function closeSandboxParticipantInTransaction(
       }
     },
     (db, { sandbox, workspaceId, dbGeneration, edgeId, willReturnToReady }) => {
+      if (edgeId === 'J2') {
+        const originalKey = input.wholeStopOriginalKey ?? input.cover?.originalKey;
+        if (originalKey)
+          settleParticipantRun(db, {
+            participantId: input.participantId,
+            incarnationId: input.sandboxRuntimeId,
+            timestamp: input.timestamp,
+            originalKey,
+          });
+      }
       const fromState = edgeId === 'J1' ? 'claimed' : 'closing';
       const toState = edgeId === 'J1' ? 'closing' : 'disposed';
-      const changed = db
-        .prepare(
-          `UPDATE sandbox_participants
-           SET state = ?
-           WHERE workspace_id = ? AND db_generation = ? AND sandbox_id = ?
-             AND sandbox_incarnation = ? AND participant_id = ? AND state = ?`
-        )
-        .run(
-          toState,
-          workspaceId,
-          dbGeneration,
-          sandboxLocator,
-          input.sandboxRuntimeId,
-          input.participantId,
-          fromState
-        );
+      const changed = drizzle(db).run(sql`UPDATE sandbox_participants
+           SET state = ${toState}
+           WHERE workspace_id = ${workspaceId} AND db_generation = ${dbGeneration} AND sandbox_id = ${sandboxLocator}
+             AND sandbox_incarnation = ${input.sandboxRuntimeId} AND participant_id = ${input.participantId} AND state = ${fromState} AND (${toState}='closing' OR turn_occupied=0)`);
       if (changed.changes !== 1) {
         throw new Error('SandboxParticipant row changed concurrently during close.');
       }
@@ -1413,22 +1442,20 @@ export function adoptIdleSandboxInTransaction(
           },
         };
       }
-      const roster = db
-        .prepare(`SELECT p.participant_id AS participantId, p.state,
-        p.agent_session_id AS agentSessionId, p.agent_session_runtime_binding_id AS bindingId,
+      const roster = drizzle(db).all(sql`SELECT p.participant_id AS participantId, p.state,
+        b.agent_session_id AS agentSessionId, p.harness_handle_id AS bindingId,
         p.harness_instance_id AS harnessId, h.operation, h.operation_state AS operationState,
         h.operation_id AS operationId, h.operation_sequence AS sequence,
         h.command_body_json AS command, h.result_json AS result, h.result_fingerprint AS fingerprint,
-        b.lifecycle_state AS bindingState, b.current_turn_id AS activeTurn,
+        p.turn_occupied AS occupied,
         b.native_handle_digest AS nativeHandleDigest
         FROM sandbox_participants p
         LEFT JOIN harness_instance_records h ON h.harness_instance_id=p.harness_instance_id
           AND h.sandbox_runtime_id=p.sandbox_incarnation
-        LEFT JOIN agent_session_runtime_bindings b ON b.harness_instance_id=p.harness_instance_id
-          AND b.agent_session_runtime_binding_id=p.agent_session_runtime_binding_id
-          AND b.agent_session_id=p.agent_session_id
-        WHERE p.sandbox_id=? AND p.sandbox_incarnation=? AND p.state IN ('claimed','closing')`)
-        .all(sandboxLocator, input.sandboxRuntimeId) as {
+        LEFT JOIN harness_handles b ON b.harness_instance_id=p.harness_instance_id
+          AND b.harness_handle_id=p.harness_handle_id
+
+        WHERE p.sandbox_id=${sandboxLocator} AND p.sandbox_incarnation=${input.sandboxRuntimeId} AND p.state IN ('claimed','closing')`) as {
         participantId: string;
         state: string;
         agentSessionId: string;
@@ -1441,8 +1468,7 @@ export function adoptIdleSandboxInTransaction(
         command: string | null;
         result: string | null;
         fingerprint: string | null;
-        bindingState: string | null;
-        activeTurn: string | null;
+        occupied: number;
         nativeHandleDigest: string | null;
       }[];
       const invalid = 'Idle Sandbox adoption requires verified pre-boot original-census witness.';
@@ -1470,8 +1496,7 @@ export function adoptIdleSandboxInTransaction(
           if (
             !receipt ||
             member.state !== 'claimed' ||
-            member.bindingState !== 'open' ||
-            member.activeTurn !== null ||
+            member.occupied !== 0 ||
             member.operation !== 'session.inspect' ||
             member.operationState !== 'settled' ||
             receipt.operationId !== member.operationId ||

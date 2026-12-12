@@ -15,6 +15,7 @@ import {
   syncCanonicalDirectory,
 } from '@openkit/storage';
 import { sql } from 'drizzle-orm';
+import { drizzle } from 'drizzle-orm/better-sqlite3';
 import { z } from 'zod';
 import type { Actor } from '../auth/identity.js';
 import { invalidateWorkspaceMembershipSnapshot } from '../auth/identity-port.js';
@@ -53,7 +54,7 @@ import {
   tryOpenImmutableArchivedWorkspaceDb,
 } from './db.js';
 import { readDataRootLayoutMarker, workspaceDbPath, workspaceGenerationPath } from './fs-layout.js';
-import { serverStoragePath } from './lifecycle-commit-p03.js';
+import { readSingleFileSnapshot, serverStoragePath } from './lifecycle-commit-p03.js';
 import { stoppedChatAgentScopes, workspaceAgentsToDrain } from './workspace-agent-native.js';
 import { publishRetainedAgentStart } from './workspace-agent-publication.js';
 
@@ -588,15 +589,15 @@ function readWorkspaceRuntimeCensus(
 ): { incarnations: string[]; liveSandboxes: string[]; volumes: string[] } {
   const { coreDb, workspaceId } = owner;
   const native = getControlStoreWorkerClient().readAdmittedNanoHost(coreDb.dataRoot, (sqlite) =>
-    sqlite.transaction(() => ({
+    readSingleFileSnapshot(sqlite, () => ({
       incarnations: sqlite
         .prepare(
           'SELECT attempt_id FROM worker_backend_sessions WHERE workspace_id = ? ORDER BY attempt_id'
         )
         .pluck()
         .all(workspaceId) as string[],
-      liveSandboxes: sqlite
-        .prepare(`
+      liveSandboxes: drizzle(sqlite)
+        .values<string[]>(sql`
           WITH sandbox_owners AS (
             SELECT sandbox.sandbox_runtime_id, session.workspace_id
             FROM sandbox_runtime_records sandbox JOIN worker_backend_sessions session
@@ -605,7 +606,7 @@ function readWorkspaceRuntimeCensus(
               AND session.origin_physical_epoch = sandbox.origin_physical_epoch
             UNION
             SELECT harness.sandbox_runtime_id, binding.workspace_id
-            FROM harness_instance_records harness JOIN agent_session_runtime_bindings binding
+            FROM harness_instance_records harness JOIN harness_handles binding
               ON binding.harness_instance_id = harness.harness_instance_id
           )
           SELECT sandbox_runtime_id FROM sandbox_runtime_records sandbox
@@ -613,15 +614,14 @@ function readWorkspaceRuntimeCensus(
             SELECT 1 FROM sandbox_owners o WHERE o.sandbox_runtime_id = sandbox.sandbox_runtime_id
           ) OR EXISTS (
             SELECT 1 FROM sandbox_owners o WHERE o.sandbox_runtime_id = sandbox.sandbox_runtime_id
-              AND o.workspace_id = ?
+              AND o.workspace_id = ${workspaceId}
           ))
           UNION
-          SELECT attempt_id FROM worker_backend_sessions WHERE workspace_id = ?
+          SELECT attempt_id FROM worker_backend_sessions WHERE workspace_id = ${workspaceId}
             AND (state <> 'cleaned' OR physical_cleaned_at IS NULL)
           ORDER BY 1
         `)
-        .pluck()
-        .all(workspaceId, workspaceId) as string[],
+        .flat(),
       volumes: sqlite
         .prepare(
           deleting
@@ -630,7 +630,7 @@ function readWorkspaceRuntimeCensus(
         )
         .pluck()
         .all(workspaceId) as string[],
-    }))()
+    }))
   );
   if (native.state !== 'ready')
     throw workspaceLifecycleConflict('Workspace runtime census is unavailable.');

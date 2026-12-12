@@ -172393,7 +172393,7 @@
                   "properties": {
                     "source": {
                       "type": "string",
-                      "const": "agent-session-binding"
+                      "const": "harness-handle"
                     },
                     "sourceOwner": {
                       "type": "string",
@@ -172404,13 +172404,13 @@
                       "properties": {
                         "kind": {
                           "type": "string",
-                          "const": "agent-session-binding"
+                          "const": "harness-handle"
                         },
-                        "agentSessionRuntimeBindingId": {
+                        "harnessHandleId": {
                           "type": "string",
                           "minLength": 1
                         },
-                        "agentSessionId": {
+                        "launchId": {
                           "type": "string",
                           "pattern": "^as_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
                         },
@@ -172425,8 +172425,8 @@
                       },
                       "required": [
                         "kind",
-                        "agentSessionRuntimeBindingId",
-                        "agentSessionId",
+                        "harnessHandleId",
+                        "launchId",
                         "workspaceId",
                         "threadId"
                       ],
@@ -172435,16 +172435,22 @@
                     "state": {
                       "type": "object",
                       "properties": {
-                        "lifecycleState": {
-                          "type": "string",
-                          "enum": [
-                            "opening",
-                            "open",
-                            "active",
-                            "closing",
-                            "closed",
-                            "failed"
+                        "participantState": {
+                          "anyOf": [
+                            {
+                              "type": "string",
+                              "enum": [
+                                "claimed",
+                                "closing"
+                              ]
+                            },
+                            {
+                              "type": "null"
+                            }
                           ]
+                        },
+                        "turnOccupied": {
+                          "type": "boolean"
                         },
                         "cleanupState": {
                           "type": "string",
@@ -172456,7 +172462,8 @@
                         }
                       },
                       "required": [
-                        "lifecycleState",
+                        "participantState",
+                        "turnOccupied",
                         "cleanupState"
                       ],
                       "additionalProperties": false
@@ -172523,13 +172530,13 @@
                               "properties": {
                                 "kind": {
                                   "type": "string",
-                                  "const": "agent-session-binding"
+                                  "const": "harness-handle"
                                 },
-                                "agentSessionRuntimeBindingId": {
+                                "harnessHandleId": {
                                   "type": "string",
                                   "minLength": 1
                                 },
-                                "agentSessionId": {
+                                "launchId": {
                                   "type": "string",
                                   "pattern": "^as_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
                                 },
@@ -172544,8 +172551,8 @@
                               },
                               "required": [
                                 "kind",
-                                "agentSessionRuntimeBindingId",
-                                "agentSessionId",
+                                "harnessHandleId",
+                                "launchId",
                                 "workspaceId",
                                 "threadId"
                               ],
@@ -172577,13 +172584,13 @@
                           "properties": {
                             "kind": {
                               "type": "string",
-                              "const": "agent-session-binding"
+                              "const": "harness-handle"
                             },
-                            "agentSessionRuntimeBindingId": {
+                            "harnessHandleId": {
                               "type": "string",
                               "minLength": 1
                             },
-                            "agentSessionId": {
+                            "launchId": {
                               "type": "string",
                               "pattern": "^as_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
                             },
@@ -172598,8 +172605,8 @@
                           },
                           "required": [
                             "kind",
-                            "agentSessionRuntimeBindingId",
-                            "agentSessionId",
+                            "harnessHandleId",
+                            "launchId",
                             "workspaceId",
                             "threadId"
                           ],
@@ -173110,7 +173117,7 @@
                     "workspace-registry",
                     "execution-attempt",
                     "backend-session",
-                    "agent-session-binding",
+                    "harness-handle",
                     "sandbox-runtime",
                     "worker-storage"
                   ]

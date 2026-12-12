@@ -18,6 +18,8 @@ import {
   isSealedTurnTerminal,
   workspaceIdForOwner,
 } from '@openkit/protocol';
+import { sql } from 'drizzle-orm';
+import { drizzle } from 'drizzle-orm/better-sqlite3';
 import { applyEdits, modify, type ParseError, parse } from 'jsonc-parser';
 import type { Actor } from '../auth/identity.js';
 import { isWorkspaceOperationAuthorized } from '../auth/operation-authorizer.js';
@@ -454,18 +456,16 @@ function deriveResidentGroup(
   return observeWorkerEnvironment(
     dependencies.coreDb,
     (sqlite) => {
-      const selectedRows = sqlite
-        .prepare(
-          `SELECT b.thread_id AS threadId, b.current_turn_id AS turnId,
+      const selectedRows = drizzle(
+        sqlite
+      ).all(sql`SELECT b.thread_id AS threadId, b.occupied_turn_id AS turnId,
               s.sandbox_runtime_id AS sandboxRuntimeId,
               s.sandbox_binding_ref AS sandboxBindingRef
-       FROM agent_session_runtime_bindings b
+       FROM harness_residency b
        JOIN harness_instance_records h ON h.harness_instance_id = b.harness_instance_id
        JOIN sandbox_runtime_records s ON s.sandbox_runtime_id = h.sandbox_runtime_id
-       WHERE b.workspace_id = ? AND b.thread_id = ?
-         AND b.lifecycle_state NOT IN ('closed', 'failed')`
-        )
-        .all(replaceNow.workspaceId, replaceNow.threadId) as Array<{
+       WHERE b.workspace_id = ${replaceNow.workspaceId} AND b.thread_id = ${replaceNow.threadId}
+         AND b.participant_state='claimed'`) as Array<{
         readonly sandboxBindingRef: string;
         readonly sandboxRuntimeId: string;
         readonly threadId: string;
@@ -475,17 +475,15 @@ function deriveResidentGroup(
         throw unavailable('The selected Thread has no unique resident Worker environment.');
       }
       const selected = selectedRows[0]!;
-      const memberRows = sqlite
-        .prepare(
-          `SELECT b.workspace_id AS workspaceId, b.thread_id AS threadId,
-              b.current_turn_id AS turnId
-       FROM agent_session_runtime_bindings b
+      const memberRows = drizzle(
+        sqlite
+      ).all(sql`SELECT b.workspace_id AS workspaceId, b.thread_id AS threadId,
+              b.occupied_turn_id AS turnId
+       FROM harness_residency b
        JOIN harness_instance_records h ON h.harness_instance_id = b.harness_instance_id
-       WHERE h.sandbox_runtime_id = ?
-         AND b.lifecycle_state NOT IN ('closed', 'failed')
-       ORDER BY b.thread_id, b.agent_session_runtime_binding_id`
-        )
-        .all(selected.sandboxRuntimeId) as Array<{
+       WHERE h.sandbox_runtime_id = ${selected.sandboxRuntimeId}
+         AND b.participant_state IS NOT NULL
+       ORDER BY b.thread_id, b.harness_handle_id`) as Array<{
         readonly threadId: string;
         readonly turnId: string | null;
         readonly workspaceId: string;

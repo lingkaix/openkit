@@ -636,9 +636,7 @@ export function pinBusySurvivingSandboxesAtBootInTransaction(
   sqlite: Database.Database,
   input: { readonly timestamp: string }
 ): string[] {
-  const busyRows = sqlite
-    .prepare(
-      `SELECT DISTINCT s.sandbox_runtime_id AS sandboxRuntimeId
+  const busyRows = drizzle(sqlite).all(sql`SELECT DISTINCT s.sandbox_runtime_id AS sandboxRuntimeId
        FROM sandbox_runtime_records s
        WHERE s.lifecycle_state = 'open'
          AND (
@@ -652,14 +650,12 @@ export function pinBusySurvivingSandboxesAtBootInTransaction(
              WHERE h.sandbox_runtime_id = s.sandbox_runtime_id
                AND (h.active_turn_count > 0 OR h.operation_state IN ('dispatched', 'unknown')
                  OR EXISTS (
-                   SELECT 1 FROM agent_session_runtime_bindings b
+                   SELECT 1 FROM harness_residency b
                    WHERE b.harness_instance_id = h.harness_instance_id
-                     AND (b.current_turn_id IS NOT NULL OR b.current_attempt_id IS NOT NULL)
+                     AND (b.occupied_turn_id IS NOT NULL OR b.occupied_attempt_id IS NOT NULL)
                  ))
            )
-         )`
-    )
-    .all() as Array<{ readonly sandboxRuntimeId: string }>;
+         )`) as Array<{ readonly sandboxRuntimeId: string }>;
   for (const row of busyRows) {
     beginSandboxStopInTransaction(sqlite, {
       sandboxRuntimeId: row.sandboxRuntimeId,

@@ -215,6 +215,7 @@ import {
 } from './storage/control-store-worker-client.js';
 import type { CoreDb, WorkspaceDb } from './storage/db.js';
 import { resolveDataRootPath } from './storage/fs-layout.js';
+import { readTaskNativeExecution } from './storage/task-execution-census.js';
 import {
   ObservationCollectionStoppedError,
   readWorkspaceObservationCutoff,
@@ -2078,23 +2079,13 @@ async function recoverSessionlessTaskAdmission(input: {
   const nativeExecution = getControlStoreWorkerClient().readAdmittedNanoHost(
     input.coreDb.dataRoot,
     (sqlite) =>
-      sqlite
-        .transaction(
-          () =>
-            (attempt !== undefined &&
-              !hasNanoHostAttemptPreEffectProof(input.coreDb, attempt.attemptId, { sqlite })) ||
-            Boolean(
-              sqlite
-                .prepare(`SELECT 1 FROM worker_backend_sessions WHERE turn_id = @turn
-                UNION ALL SELECT 1 FROM worker_control_records WHERE turn_id = @turn
-                UNION ALL SELECT 1 FROM worker_control_rejected_evidence WHERE turn_id = @turn
-                UNION ALL SELECT 1 FROM worker_control_sequence_fingerprints WHERE turn_id = @turn
-                UNION ALL SELECT 1 FROM agent_session_runtime_bindings WHERE current_turn_id = @turn
-                LIMIT 1`)
-                .get({ turn: input.turnId })
-            )
-        )
-        .deferred()
+      readTaskNativeExecution(
+        sqlite,
+        input.turnId,
+        () =>
+          attempt === undefined ||
+          hasNanoHostAttemptPreEffectProof(input.coreDb, attempt.attemptId, { sqlite })
+      )
   );
   if (nativeExecution.state !== 'ready')
     throw directTaskModeRecoveryError('The sessionless Task NanoHost evidence is unavailable.');

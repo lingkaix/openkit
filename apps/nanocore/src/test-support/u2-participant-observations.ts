@@ -1,3 +1,5 @@
+import { sql } from 'drizzle-orm';
+import { drizzle } from 'drizzle-orm/better-sqlite3';
 import { getWorkerStorageBinding } from '../runtime/worker-storage-binding-records.js';
 import type { CoreDb } from '../storage/db.js';
 import { mutateAdmittedTestNanoHost, readAdmittedTestNanoHost } from './admitted-nanohost.js';
@@ -31,11 +33,9 @@ export function readIdleRetirementObservation(
   storageRef: string
 ) {
   return readAdmittedTestNanoHost(coreDb, (sqlite) => ({
-    member: sqlite
-      .prepare(
-        'SELECT * FROM sandbox_participants WHERE sandbox_incarnation = ? AND agent_session_id = ?'
-      )
-      .get(incarnationId, agentSessionId),
+    member: drizzle(sqlite).get(
+      sql`SELECT * FROM participant_launches WHERE sandbox_incarnation = ${incarnationId} AND agent_session_id = ${agentSessionId}`
+    ),
     storage: getWorkerStorageBinding({ sqlite }, { storageRef }),
     runtime: sqlite
       .prepare(
@@ -104,7 +104,7 @@ export function countAgentSessionRuntimeBindings(coreDb: CoreDb): number {
   return readAdmittedTestNanoHost(
     coreDb,
     (sqlite) =>
-      sqlite.prepare('SELECT COUNT(*) AS count FROM agent_session_runtime_bindings').get() as {
+      drizzle(sqlite).get(sql`SELECT COUNT(*) AS count FROM harness_handles`) as {
         count: number;
       }
   ).count;

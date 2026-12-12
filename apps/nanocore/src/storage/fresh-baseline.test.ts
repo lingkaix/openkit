@@ -45,8 +45,8 @@ const k8Tables = {
     'workspace_registry',
   ],
   'extensions/nanohost': [
-    'agent_session_runtime_binding_image_digests',
-    'agent_session_runtime_bindings',
+    'harness_handle_image_digests',
+    'harness_handles',
     'harness_instance_records',
     'lifecycle_original_commits', // P03: original intent, committed state, and receipt readback.
     'nanohost_integration_identities',

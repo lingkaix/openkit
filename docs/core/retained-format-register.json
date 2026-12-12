@@ -210,12 +210,12 @@
       "gapOrLimit": "An external event uses the occurrence row for deduplication. The original event key and source Turn remain available through the W8 closure. W1 restores scheduling history without activation or physical claims."
     },
     {
-      "family": "Worker runtime bindings, backend sessions, storage contributors, image settlements and control records",
-      "predecessorLocation": "`server/extensions/nanohost/state.sqlite`: `agent_session_runtime_bindings`, `agent_session_runtime_binding_image_digests`, `harness_instance_records`, `sandbox_runtime_records`, `worker_backend_sessions`, `worker_storage_bindings`, `worker_storage_contributors`, `worker_image_settlements`, `worker_control_records`, `worker_control_rejected_evidence`, `worker_control_sequence_fingerprints`; predecessor `server/db/core.sqlite`",
+      "family": "Worker participants, Harness handles, backend sessions, storage contributors, image settlements and control records",
+      "predecessorLocation": "`server/extensions/nanohost/state.sqlite`: `sandbox_participants`, `harness_handles`, `harness_handle_image_digests`, `harness_instance_records`, `sandbox_runtime_records`, `worker_backend_sessions`, `worker_storage_bindings`, `worker_storage_contributors`, `worker_image_settlements`, `worker_control_records`, `worker_control_rejected_evidence`, `worker_control_sequence_fingerprints`; predecessor `server/db/core.sqlite`",
       "predecessorOwner": "L; legacy:docs/specs/20260802-nanohost_runtime_and_transport.md; V",
       "class": "canonical authority and lineage",
-      "versionMarkerOrIdentity": "schema_version 1 on owned Harness, binding, backend-session, image-settlement and accepted control JSON; J(extensions/nanohost) on scalar Sandbox, contributor, fingerprint and rejection relations",
-      "readerBoundary": "C/runtime/{nanohost-harness-records,worker-storage-binding-records,worker-backend-session-records,worker-image-settlements-records,worker-control-records}.ts check marked payloads before decoding; effect admission stays exact",
+      "versionMarkerOrIdentity": "schema_version 1 on owned Harness, handle, participant, backend-session, image-settlement and accepted control JSON; J(extensions/nanohost) on scalar Sandbox, contributor, fingerprint and rejection relations",
+      "readerBoundary": "C/runtime/{nanohost-harness-records,worker-storage-binding-records,worker-backend-session-records,worker-image-settlements-records,worker-control-records}.ts check marked payloads before decoding; C/storage/sandbox-participant-native.ts charges the current run only at successful start. The original JOIN pins the launch ID. The run-end original pins the first release time and cover through later BIND and process retirement",
       "fixtureSources": "C/runtime/{worker-storage-bindings,worker-backend-sessions,worker-control-records}.test.ts; C/storage/migrate.test.ts",
       "gapOrLimit": "Scalar rows have no independent payload-major marker. Populated current-row migration does not prove native history readability."
     },

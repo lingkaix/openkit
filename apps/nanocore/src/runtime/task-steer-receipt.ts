@@ -1,5 +1,7 @@
 import type { Item } from '@openkit/protocol';
 import { sha256Hex } from '@openkit/protocol/digest';
+import { sql } from 'drizzle-orm';
+import { drizzle } from 'drizzle-orm/better-sqlite3';
 import { boundedJsonText } from '../bounded-read-text.js';
 import type { FsStore } from '../lib/store.js';
 import { projectOperationError } from '../operation-error.js';
@@ -66,19 +68,19 @@ export function readTaskSteerState(
         const observed = getControlStoreWorkerClient().readAdmittedNanoHost(
           live.coreDb.dataRoot,
           (sqlite) =>
-            sqlite
-              .prepare(`SELECT h.schema_version AS version,h.operation,h.operation_state AS state,
+            drizzle(
+              sqlite
+            ).get(sql`SELECT h.schema_version AS version,h.operation,h.operation_state AS state,
           h.command_body_json AS command,h.result_json AS result,
-          b.current_attempt_id AS attempt,b.agent_session_runtime_binding_id AS binding,b.agent_session_id AS session,
+          b.occupied_attempt_id AS attempt,b.harness_handle_id AS binding,b.agent_session_id AS session,
           b.next_turn_sequence AS sequence
-          FROM agent_session_runtime_bindings b
+          FROM harness_residency b
           JOIN harness_instance_records h ON h.harness_instance_id=b.harness_instance_id
           JOIN sandbox_runtime_records s ON s.sandbox_runtime_id=h.sandbox_runtime_id
           JOIN nanohost_runtime_targets t ON t.target_id=s.runtime_target_id
-          WHERE b.workspace_id=? AND b.thread_id=? AND b.current_turn_id=? AND b.lifecycle_state='active'
+          WHERE b.workspace_id=${workspaceId} AND b.thread_id=${threadId} AND b.occupied_turn_id=${item.turnId} AND b.occupied_turn_id IS NOT NULL
             AND t.ready=1 AND t.fresh_empty=1 AND t.predecessor_fenced=1
-            AND t.physical_epoch=s.origin_physical_epoch AND h.lifecycle_state='open'`)
-              .get(workspaceId, threadId, item.turnId) as
+            AND t.physical_epoch=s.origin_physical_epoch AND h.lifecycle_state='open'`) as
               | {
                   version: number;
                   operation: string;

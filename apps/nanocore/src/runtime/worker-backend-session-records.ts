@@ -3,6 +3,8 @@ import type { AgentEnvironmentPackage } from '@openkit/config-schema';
 import { canonicalJsonText, isEntityId, readRetainedV1, writeRetainedV1 } from '@openkit/protocol';
 import { sha256Hex } from '@openkit/protocol/digest';
 import type Database from 'better-sqlite3';
+import { sql } from 'drizzle-orm';
+import { drizzle } from 'drizzle-orm/better-sqlite3';
 import { z } from 'zod';
 import { recordServerAuditEvent } from '../audit-events.js';
 import type { ExecutionGrant } from '../storage/control-kernel-port.js';
@@ -879,33 +881,22 @@ export function bindNanoHostWorkerRoutes(
     !readCurrentSubmitPlacement(owner, grant, placement, 'launching')
   )
     throw new BackendSessionRefusal('Native Worker route binding has no current submission.');
-  const row = owner.sqlite
-    .prepare(`
+  const row = drizzle(owner.sqlite).get(sql`
     SELECT h.schema_version AS schemaVersion, h.command_body_json AS body,
-           h.command_fingerprint AS fingerprint, b.agent_session_runtime_binding_id AS bindingId
+           h.command_fingerprint AS fingerprint, b.harness_handle_id AS bindingId
     FROM harness_instance_records AS h
-    JOIN agent_session_runtime_bindings AS b ON b.harness_instance_id = h.harness_instance_id
+    JOIN harness_residency AS b ON b.harness_instance_id = h.harness_instance_id
     JOIN sandbox_runtime_records AS s ON s.sandbox_runtime_id = h.sandbox_runtime_id
-    WHERE h.harness_instance_id = ?
+    WHERE h.harness_instance_id = ${command.harnessInstanceId}
       AND h.lifecycle_state = 'open' AND h.drain_state = 'accepting'
       AND h.operation = 'turn.start' AND h.operation_state = 'queued'
-      AND h.operation_id = ? AND h.operation_sequence = ?
-      AND b.workspace_id = ? AND b.thread_id = ? AND b.agent_session_id = ?
-      AND b.schema_version = 1 AND b.lifecycle_state IN ('open', 'opening')
-      AND s.runtime_target_id = ? AND s.origin_physical_epoch = ?
+      AND h.operation_id = ${command.operationId} AND h.operation_sequence = ${command.sequence}
+      AND b.workspace_id = ${placement.workspaceId} AND b.thread_id = ${placement.threadId} AND b.agent_session_id = ${placement.agentSessionId}
+      AND b.schema_version = 1 AND b.participant_state='claimed' AND b.occupied_turn_id IS NULL AND b.run_occurrence_id=${grant.attemptId}
+      AND s.runtime_target_id = ${placement.runtimeTargetId} AND s.origin_physical_epoch = ${placement.physicalEpoch}
       AND s.lifecycle_state = 'open' AND s.health_state = 'ready'
       AND s.drain_state = 'accepting' AND s.cleanup_state = 'clean'
-  `)
-    .get(
-      command.harnessInstanceId,
-      command.operationId,
-      command.sequence,
-      placement.workspaceId,
-      placement.threadId,
-      placement.agentSessionId,
-      placement.runtimeTargetId,
-      placement.physicalEpoch
-    ) as
+  `) as
     | { schemaVersion: unknown; body: string | null; fingerprint: string | null; bindingId: string }
     | undefined;
   const bodyJson = row?.body;

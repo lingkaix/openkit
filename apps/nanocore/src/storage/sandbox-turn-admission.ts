@@ -52,7 +52,7 @@ export function readSandboxTurnAdmission(sqlite: Database.Database, input: Sandb
       AND p.attempt_id=${input.attemptId} AND p.run_occurrence_id=${input.attemptId}
       AND p.participant_id=${original.participantId} AND p.sandbox_incarnation=${input.incarnationId}
       AND p.harness_instance_id=${input.harnessInstanceId} AND p.harness_sequence=${input.sequence}
-      AND p.agent_session_runtime_binding_id=${input.bindingId} AND p.state='claimed'
+      AND p.harness_handle_id=${input.bindingId} AND p.state='claimed'
       AND a.sandbox_runtime_id=p.sandbox_incarnation
       AND NOT EXISTS (
         SELECT 1 FROM sandbox_participants peer
@@ -89,12 +89,12 @@ export function readIdleParticipantForRun(sqlite: Database.Database, input: Sand
   return drizzle(sqlite).get<{ participantId: string; attemptId: string }>(sql`
     SELECT p.participant_id AS participantId, p.attempt_id AS attemptId
     FROM sandbox_participants p
-    JOIN agent_session_runtime_bindings b ON b.agent_session_runtime_binding_id=p.agent_session_runtime_binding_id
+    JOIN harness_handles b ON b.harness_handle_id=p.harness_handle_id
     WHERE p.workspace_id=${input.workspaceId} AND p.db_generation=${input.dbGeneration}
       AND p.thread_id=${input.threadId} AND p.sandbox_incarnation=${input.incarnationId}
-      AND p.harness_instance_id=${input.harnessInstanceId} AND p.agent_session_runtime_binding_id=${input.bindingId}
-      AND p.state='claimed' AND b.lifecycle_state='open' AND b.cleanup_state='clean'
-      AND b.current_attempt_id IS NULL AND b.current_turn_id IS NULL
+      AND p.harness_instance_id=${input.harnessInstanceId} AND p.harness_handle_id=${input.bindingId}
+      AND p.state='claimed' AND b.cleanup_state='clean' AND p.turn_occupied=0
+      AND b.harness_instance_id=p.harness_instance_id AND b.workspace_id=p.workspace_id AND b.thread_id=p.thread_id
       AND (${input.requestedSession} IS NULL OR ${input.requestedSession} = 'sha256:' || b.native_handle_digest)`);
 }
 
@@ -129,7 +129,7 @@ export function recordSandboxTurnSession(
   const member = drizzle(sqlite).get<{ runId: string; participantId: string }>(sql`
     SELECT run_occurrence_id AS runId, participant_id AS participantId FROM sandbox_participants
     WHERE harness_instance_id=${input.harnessInstanceId}
-      AND agent_session_runtime_binding_id=${input.bindingId} AND state IN ('claimed', 'closing')`);
+      AND harness_handle_id=${input.bindingId} AND state IN ('claimed', 'closing')`);
   if (!member) return;
   const registration = drizzle(sqlite).get<{ intentJson: string }>(sql`
     SELECT intent_json AS intentJson FROM lifecycle_original_commits
