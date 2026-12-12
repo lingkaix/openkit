@@ -1,4 +1,5 @@
 // openkit-test-platform: posix
+
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { createHash, randomUUID } from 'node:crypto';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
@@ -30,6 +31,8 @@ import { createTestAgentSetup } from '../test-support/agent-environment.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
 import { resolveAgentEnvironmentPackage } from '../test-support/prepared-agent-environment.js';
 import { createTestStore } from '../test-support/store.js';
+import { admitTestWorkerTurn } from '../test-support/thread-session-report.js';
+import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import { FileStorageAdmission } from './artifacts/file-admission.js';
 import { artifactFilePayloadPath } from './artifacts/file-records.js';
 import type { ControlProductTransition } from './control-store-product-records.js';
@@ -216,7 +219,7 @@ afterEach(async () => {
 });
 
 /** Shared Store setup produces valid Workspaces, Threads and Turns before fault admission. */
-async function fixture() {
+async function fixture(worker = false) {
   const root = mkdtempSync(join(tmpdir(), 'native-fifo-'));
   roots.push(root);
   const shared = new SharedArrayBuffer(128 + 512 * 512);
@@ -230,7 +233,16 @@ async function fixture() {
   const lanes: Lane[] = [];
   for (const workspaceId of [workspace.id, workspace.id, other.id]) {
     const thread = await store.createThread(workspaceId, 'Independent Turn');
-    const turn = await store.createTurn(workspaceId, thread.id, 'Input', actor);
+    const turn = await store.createTurn(
+      workspaceId,
+      thread.id,
+      'Input',
+      actor,
+      null,
+      worker && !lanes.length
+        ? { status: 'pending', agentId: 'agent_codex_host', executorKind: 'worker' }
+        : {}
+    );
     const scope = nativeProductScope(root, turn.owner);
     const database = `workspace:${scope.path}`;
     await client.open({
@@ -609,7 +621,7 @@ describe('native FIFO dependency and poisoned-drain crossings', () => {
 });
 
 it('prepares an exact native Review decision after its queued Artifact submission commits', async () => {
-  const f = await fixture();
+  const f = await fixture(true);
   const [lane, sibling] = f.lanes as [Lane, Lane, Lane];
   if (lane.turn.owner.kind !== 'workspace') throw new Error('Workspace Turn required.');
   const workspaceId = lane.turn.owner.workspaceId;
@@ -623,6 +635,7 @@ it('prepares an exact native Review decision after its queued Artifact submissio
       scope: { kind: 'server' },
       knowledgeBaseId: allocateEntityId('kb'),
     });
+    recordWorkspaceOwnerMembership({ coreDb, workspaceId, ownerUserId: userId });
     const agentSetup = createTestAgentSetup();
     const { admitTestNativeEnvironmentForRoot } = await import(
       '../test-support/native-environment.js'
@@ -640,19 +653,8 @@ it('prepares an exact native Review decision after its queued Artifact submissio
       workspaceCwd: '/workspace/output',
       workspaceRoots: [],
     });
-    await f.store.createAgentSession({
-      id: environmentPackage.scope.agentSessionId,
-      workspaceId,
-      threadId: lane.turn.threadId,
-      agentId: environmentPackage.agent.agentId,
-      status: 'ready',
-      message: null,
-      createdAt: lane.turn.startedAt!,
-      updatedAt: lane.turn.startedAt!,
-    });
-    await f.store.updateTurn(lane.turn.id, {
-      agentId: environmentPackage.agent.agentId,
-      agentSessionId: environmentPackage.scope.agentSessionId,
+    admitTestWorkerTurn(f.store, lane.turn, environmentPackage.scope.agentSessionId, {
+      environmentPackageSnapshotId: environmentPackage.snapshotId,
     });
     db = openWorkspaceDb(f.root, workspaceId);
     const bytes = Buffer.from('Exact queued Review original.\n');

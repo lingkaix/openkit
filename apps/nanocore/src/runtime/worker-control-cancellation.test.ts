@@ -8,7 +8,6 @@ import { Hono } from 'hono';
 import { afterEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 import { createDefaultWorkerControlGateway } from '../app.js';
 import type { AuthVariables } from '../auth/middleware.js';
-
 import { shutdownControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
 import { openCoreDb, openWorkspaceDb } from '../storage/db.js';
 import { readDataRootLayoutMarker } from '../storage/fs-layout.js';
@@ -37,6 +36,7 @@ import { resolveAgentEnvironmentPackage } from '../test-support/prepared-agent-e
 import { TEST_WORKER_RELEASE_IDENTITY } from '../test-support/release-identity.js';
 import { createTestQueueEntry } from '../test-support/scheduler-admissions.js';
 import { TEST_CREATE_RECEIPT_STORE_ID } from '../test-support/stock-nanohost-peer.js';
+import { admitTestWorkerTurn } from '../test-support/thread-session-report.js';
 import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import { recordAgentEnvironmentPackageSnapshot } from './aep-snapshot-ledger.js';
 import {
@@ -89,14 +89,16 @@ async function createFixture() {
     workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
     ownerUserId: 'usr_00000000-0000-7000-8000-000000000001',
   });
-  const turn = await store.createTurn(
+  let turn = await store.createTurn(
     'ws_00000000-0000-7000-8000-000000000001',
     'th_00000000-0000-7000-8000-000000000001',
     'Cancel one exact worker Turn',
     {
       kind: 'user',
       id: 'usr_00000000-0000-7000-8000-000000000001',
-    }
+    },
+    null,
+    { status: 'pending', agentId: 'agent_codex_host', executorKind: 'worker' }
   );
   const environmentPackage = AgentEnvironmentPackageSchema.parse(
     await resolveAgentEnvironmentPackage({
@@ -112,17 +114,9 @@ async function createFixture() {
       workspaceRoots: [],
     })
   );
-  await store.createAgentSession({
-    id: environmentPackage.scope.agentSessionId,
-    agentId: environmentPackage.agent.agentId,
-    workspaceId: workspaceIdForOwner(turn.owner),
-    threadId: turn.threadId,
-    status: 'busy',
-    message: null,
-    createdAt: now,
-    updatedAt: now,
+  turn = admitTestWorkerTurn(store, turn, environmentPackage.scope.agentSessionId, {
+    environmentPackageSnapshotId: environmentPackage.snapshotId,
   });
-  await store.updateTurn(turn.id, { agentSessionId: environmentPackage.scope.agentSessionId });
   const workspaceDb = openWorkspaceDb(dataRoot, workspaceIdForOwner(turn.owner));
   applyScopedMigrations(workspaceDb);
   await recordAgentEnvironmentPackageSnapshot(workspaceDb, { createdAt: now, environmentPackage });

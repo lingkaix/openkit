@@ -48,6 +48,7 @@ import { createDemoStore } from '../test-support/demo-store.js';
 import { testEntityId } from '../test-support/entity-ids.js';
 import { resolveAgentEnvironmentPackage } from '../test-support/prepared-agent-environment.js';
 import { admittedWorkerControlRecorders } from '../test-support/tail-port-a.js';
+import { admitTestWorkerTurn } from '../test-support/thread-session-report.js';
 import { recordAgentEnvironmentPackageSnapshot } from './aep-snapshot-ledger.js';
 import {
   hashWorkerRouteToken,
@@ -76,7 +77,7 @@ async function createWorkerControlFixture(
 }> {
   const store = await createDemoStore(dataRoot ? { dataRoot } : {});
   if (dataRoot) store.setLiveCaptureCoverage({ scope: 'server', value: captureValue });
-  const turn = await store.createTurn(
+  let turn = await store.createTurn(
     'ws_00000000-0000-7000-8000-000000000001',
     'th_00000000-0000-7000-8000-000000000001',
     'Control worker',
@@ -85,7 +86,16 @@ async function createWorkerControlFixture(
       id: 'usr_00000000-0000-7000-8000-000000000001',
     },
     null,
-    { turnId: testEntityId('tu', `tu_control_${suffix}`) }
+    {
+      ...(dataRoot
+        ? {
+            status: 'pending' as const,
+            agentId: 'agent_codex_host',
+            executorKind: 'worker' as const,
+          }
+        : {}),
+      turnId: testEntityId('tu', `tu_control_${suffix}`),
+    }
   );
   const agentSetup = createTestAgentSetup({ adapter });
   // Codex uses the retained 0.153.4 rollout fixture; the other fixtures use their current pinned formats.
@@ -111,17 +121,9 @@ async function createWorkerControlFixture(
   });
 
   if (dataRoot) {
-    await store.createAgentSession({
-      id: testEntityId('as', `as_control_${suffix}`),
-      agentId: environmentPackage.agent.agentId,
-      workspaceId: workspaceIdForOwner(turn.owner),
-      threadId: turn.threadId,
-      status: 'busy',
-      message: null,
-      createdAt: turn.startedAt!,
-      updatedAt: turn.startedAt!,
+    turn = admitTestWorkerTurn(store, turn, environmentPackage.scope.agentSessionId, {
+      environmentPackageSnapshotId: environmentPackage.snapshotId,
     });
-    await store.updateTurn(turn.id, { agentSessionId: testEntityId('as', `as_control_${suffix}`) });
     const workspaceDb = openWorkspaceDb(dataRoot, workspaceIdForOwner(turn.owner));
     try {
       // Production retains this exact launch package before any native observation is admitted.

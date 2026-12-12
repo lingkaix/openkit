@@ -33,6 +33,8 @@ import {
 import { createTestAgentSetup } from '../test-support/agent-environment.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
 import { resolveAgentEnvironmentPackage } from '../test-support/prepared-agent-environment.js';
+import { admitTestWorkerTurn } from '../test-support/thread-session-report.js';
+import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import {
   createExecutionStepJournalReader,
   WORKSPACE_WORKER_TURN_EXECUTION_DEFINITION,
@@ -117,10 +119,18 @@ async function fixture() {
   let store = new FsStore({ dataRoot });
   const workspace = await store.createWorkspace('Submission');
   const thread = await store.createThread(workspace.id, 'Worker output');
-  const turn = await store.createTurn(workspace.id, thread.id, 'Produce report', {
-    kind: 'user',
-    id: userId,
-  });
+  recordWorkspaceOwnerMembership({ coreDb, workspaceId: workspace.id, ownerUserId: userId });
+  let turn = await store.createTurn(
+    workspace.id,
+    thread.id,
+    'Produce report',
+    {
+      kind: 'user',
+      id: userId,
+    },
+    null,
+    { status: 'pending', agentId: 'agent_codex_host', executorKind: 'worker' }
+  );
   const environmentPackage = await resolveAgentEnvironmentPackage({
     coreDb,
     agentSetup: createTestAgentSetup(),
@@ -133,19 +143,8 @@ async function fixture() {
     workspaceCwd: '/workspace/output',
     workspaceRoots: [],
   });
-  await store.createAgentSession({
-    id: environmentPackage.scope.agentSessionId,
-    workspaceId: workspace.id,
-    threadId: thread.id,
-    agentId: environmentPackage.agent.agentId,
-    status: 'ready',
-    message: null,
-    createdAt: turn.startedAt!,
-    updatedAt: turn.startedAt!,
-  });
-  await store.updateTurn(turn.id, {
-    agentId: environmentPackage.agent.agentId,
-    agentSessionId: environmentPackage.scope.agentSessionId,
+  turn = admitTestWorkerTurn(store, turn, environmentPackage.scope.agentSessionId, {
+    environmentPackageSnapshotId: environmentPackage.snapshotId,
   });
   let workspaceDb = openWorkspaceDb(dataRoot, workspace.id);
   workspaceDb.sqlite.function('fixture_submission_writer', (kind) => {

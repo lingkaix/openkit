@@ -38,6 +38,7 @@ import { resolveAgentEnvironmentPackage } from '../test-support/prepared-agent-e
 import { schedulerFixtureInput } from '../test-support/scheduler-admissions.js';
 import { TEST_CREATE_RECEIPT_STORE_ID } from '../test-support/stock-nanohost-peer.js';
 import { admittedRootNanoHostFixture } from '../test-support/tail-port-a.js';
+import { admitTestWorkerTurn } from '../test-support/thread-session-report.js';
 import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import { recordAgentEnvironmentPackageSnapshot } from './aep-snapshot-ledger.js';
 import { markSchedulerExecutionAttemptClosing } from './execution-attempt-records.js';
@@ -685,11 +686,13 @@ async function nativeReceiver(
     >;
   const store = await createDemoStore({ dataRoot: root });
   store.setLiveCaptureCoverage({ scope: 'server', value: captureValue });
-  const turn = await store.createTurn(
+  let turn = await store.createTurn(
     'ws_00000000-0000-7000-8000-000000000001',
     'th_00000000-0000-7000-8000-000000000001',
     'Native receiver',
-    { kind: 'user', id: 'usr_00000000-0000-7000-8000-000000000001' }
+    { kind: 'user', id: 'usr_00000000-0000-7000-8000-000000000001' },
+    null,
+    { status: 'pending', agentId: 'agent_codex_host', executorKind: 'worker' }
   );
   const agentSessionId = testEntityId('as', 'ret2-native');
   const pkg = await resolveAgentEnvironmentPackage({
@@ -706,17 +709,9 @@ async function nativeReceiver(
   pkg.observability.evidence = { ...pkg.observability.evidence };
   delete pkg.observability.evidence.nativeLogMaxBytes;
   if (bound !== null) pkg.observability.evidence.nativeLogMaxBytes = bound;
-  await store.createAgentSession({
-    id: agentSessionId,
-    agentId: pkg.agent.agentId,
-    workspaceId: pkg.scope.workspaceId,
-    threadId: turn.threadId,
-    status: 'busy',
-    message: null,
-    createdAt: turn.startedAt!,
-    updatedAt: turn.startedAt!,
+  turn = admitTestWorkerTurn(store, turn, pkg.scope.agentSessionId, {
+    environmentPackageSnapshotId: pkg.snapshotId,
   });
-  await store.updateTurn(turn.id, { agentSessionId });
   const db = openWorkspaceDb(root, pkg.scope.workspaceId);
   applyScopedMigrations(db);
   await recordAgentEnvironmentPackageSnapshot(db, {
@@ -1174,7 +1169,7 @@ async function nativeImageBinding(
           identity: {
             agentSessionId: bindingLineage.agentSessionId,
             backendKind: f.pkg.backend.preferred,
-            backendSessionId: 'nh-ret2-image',
+            backendSessionId: testEntityId('sbxi', 'ret2-image'),
             deploymentId: target.deploymentId,
             packageSnapshotId: bindingLineage.packageSnapshotId,
             runtimeTargetId: target.targetId,

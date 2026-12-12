@@ -21,6 +21,7 @@ import { createDemoStore } from '../test-support/demo-store.js';
 import { testEntityId } from '../test-support/entity-ids.js';
 import { resolveAgentEnvironmentPackage } from '../test-support/prepared-agent-environment.js';
 import { observeRetainedItemBodies } from '../test-support/retained-body-observation.js';
+import { admitTestWorkerTurn } from '../test-support/thread-session-report.js';
 import { createWorkspaceMaterial, saveWorkspaceMaterialRevision } from '../workspace-materials.js';
 import { recordAgentEnvironmentPackageSnapshot } from './aep-snapshot-ledger.js';
 import { WorkerControlGateway } from './worker-control-gateway.js';
@@ -67,14 +68,16 @@ async function createTranscriptFixture(
   const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-worker-transcript-'));
   const store = await createDemoStore({ dataRoot });
   await beforeSource?.(store);
-  const turn = await store.createTurn(
+  let turn = await store.createTurn(
     'ws_00000000-0000-7000-8000-000000000001',
     'th_00000000-0000-7000-8000-000000000001',
     'Import transcript',
     {
       kind: 'user',
       id: 'usr_00000000-0000-7000-8000-000000000001',
-    }
+    },
+    null,
+    { status: 'pending', agentId: 'agent_codex_host', executorKind: 'worker' }
   );
   const environmentPackage = await resolveAgentEnvironmentPackage({
     agentSetup: createTestAgentSetup(),
@@ -90,20 +93,8 @@ async function createTranscriptFixture(
     workspaceCwd: '/workspace/repo',
     workspaceRoots: [],
   });
-  await store.createAgentSession({
-    id: environmentPackage.scope.agentSessionId,
-    workspaceId: environmentPackage.scope.workspaceId,
-    threadId: turn.threadId,
-    agentId: environmentPackage.agent.agentId,
+  turn = admitTestWorkerTurn(store, turn, environmentPackage.scope.agentSessionId, {
     environmentPackageSnapshotId: environmentPackage.snapshotId,
-    status: 'busy',
-    message: null,
-    createdAt: environmentPackage.createdAt,
-    updatedAt: environmentPackage.createdAt,
-  });
-  await store.updateTurn(turn.id, {
-    agentId: environmentPackage.agent.agentId,
-    agentSessionId: 'as_00000000-0000-73fb-927c-5d84e16d5481',
   });
   const workspaceDb = openWorkspaceDb(dataRoot, 'ws_00000000-0000-7000-8000-000000000001');
   applyScopedMigrations(workspaceDb);

@@ -23,7 +23,6 @@ import { WorkerControlClient } from '../../../packages/worker-shim/src/control-c
 import { LIFECYCLE_DEFAULTS } from '../../../packages/worker-shim/src/lifecycle-deadline.js';
 import { WorkerTranscriptWriter } from '../../../packages/worker-shim/src/transcript.js';
 import { createDefaultWorkerControlGateway } from './app.js';
-
 import { SimulatedTurnExecutor } from './lib/simulator.js';
 import { recordAgentEnvironmentPackageSnapshot } from './runtime/aep-snapshot-ledger.js';
 import * as attemptActionOwners from './runtime/execution-attempt-records.js';
@@ -32,7 +31,6 @@ import {
   requireNanoHostExecutionAttempt,
   resolveNanoHostAttemptTokenBinding,
 } from './runtime/nanohost-attempt-records.js';
-
 import {
   getWorkerBackendSession,
   recordWorkerBackendSessionMaterializing,
@@ -98,6 +96,7 @@ import {
 import { resolveAgentEnvironmentPackage } from './test-support/prepared-agent-environment.js';
 import { schedulerFixtureInput } from './test-support/scheduler-admissions.js';
 import { closeTestCoreDb, createTestCoreDb, createTestStore } from './test-support/store.js';
+import { admitTestWorkerTurn } from './test-support/thread-session-report.js';
 import { recordWorkspaceOwnerMembership } from './test-support/workspace-membership.js';
 
 // The real client retry owner uses timers/promises; route tests control only its clock.
@@ -237,7 +236,9 @@ async function createWorkerControlRouteFixture(
     {
       kind: 'user',
       id: 'usr_00000000-0000-7000-8000-000000000001',
-    }
+    },
+    null,
+    captureOn ? { status: 'pending', agentId: 'agent_codex_host', executorKind: 'worker' } : {}
   );
   const environmentPackage = AgentEnvironmentPackageSchema.parse(
     await resolveAgentEnvironmentPackage({
@@ -275,6 +276,10 @@ async function createWorkerControlRouteFixture(
       },
     })
   );
+  if (captureOn)
+    admitTestWorkerTurn(store, turn, environmentPackage.scope.agentSessionId, {
+      environmentPackageSnapshotId: environmentPackage.snapshotId,
+    });
   const gateway = new WorkerControlGateway({
     createToken: () => 'token_control_route_1',
     now: () => '2026-06-16T00:00:02.000Z',
@@ -1667,17 +1672,6 @@ describe('worker control routes', () => {
     ensureLocalUser(coreDb);
     const fixture = await createWorkerControlRouteFixture([], coreDb, true);
     const { environmentPackage, lineage, store } = fixture;
-    await store.createAgentSession({
-      id: lineage.agentSessionId,
-      agentId: environmentPackage.agent.agentId,
-      workspaceId: lineage.workspaceId,
-      threadId: lineage.threadId,
-      status: 'busy',
-      message: null,
-      createdAt: environmentPackage.createdAt,
-      updatedAt: environmentPackage.createdAt,
-    });
-    await store.updateTurn(lineage.turnId, { agentSessionId: lineage.agentSessionId });
     recordWorkspaceOwnerMembership({
       coreDb,
       workspaceId: lineage.workspaceId,
@@ -1974,17 +1968,6 @@ describe('worker control routes', () => {
         lineage,
         suffix
       );
-      await store.createAgentSession({
-        id: lineage.agentSessionId,
-        agentId: environmentPackage.agent.agentId,
-        workspaceId: lineage.workspaceId,
-        threadId: lineage.threadId,
-        status: 'busy',
-        message: null,
-        createdAt: environmentPackage.createdAt,
-        updatedAt: environmentPackage.createdAt,
-      });
-      await store.updateTurn(lineage.turnId, { agentSessionId: lineage.agentSessionId });
       const workspace = openWorkspaceDb(dataRoot, lineage.workspaceId);
       onTestFinished(() => workspace.sqlite.close());
       await appendWorkObservation(workspace, {
