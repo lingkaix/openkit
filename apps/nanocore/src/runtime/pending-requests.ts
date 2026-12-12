@@ -1611,6 +1611,14 @@ export function isReadyOutcome(record: PendingRequestRecord): boolean {
   return isFinalOutcome(record);
 }
 
+/** The Workspace outcome CHECK binds resolution and ending to one Gate decision. */
+function gateState(record: PendingRequestRecord): 'Pending' | 'Approved' | 'Denied' {
+  if (record.state === 'pending') return 'Pending';
+  if (record.state === 'ended' || record.resolution === 'denied') return 'Denied';
+  if (record.resolution === 'granted' || record.resolution === 'answered') return 'Approved';
+  return 'Pending';
+}
+
 /**
  * Returns whether the record has a final outcome.
  *
@@ -1618,9 +1626,9 @@ export function isReadyOutcome(record: PendingRequestRecord): boolean {
  * @returns True for an answer, denial, ending, recorded agent grant, or a command-intent grant.
  */
 export function isFinalOutcome(record: PendingRequestRecord): boolean {
-  if (record.state === 'ended') return true;
-  if (record.state !== 'resolved' || record.resolution === null) return false;
-  if (record.resolution === 'denied' || record.resolution === 'answered') return true;
+  const decision = gateState(record);
+  if (decision === 'Pending') return false;
+  if (decision === 'Denied' || record.resolution === 'answered') return true;
   if (isCommandIntentApproval(record)) return true;
   return record.disposition !== null;
 }
@@ -2647,11 +2655,12 @@ function systemEndedDenied(record: PendingRequestRecord): boolean {
 }
 
 function approvalStatusForRecord(record: PendingRequestRecord): ApprovalRequest['status'] {
+  const decision = gateState(record);
+  if (decision === 'Pending') return 'pending';
+  if (decision === 'Approved') return 'granted';
   if (record.ending === 'withdrawn') return 'withdrawn';
   if (record.ending === 'invalidated') return 'expired';
-  if (record.resolution === 'granted') return 'granted';
-  if (record.resolution === 'denied') return 'denied';
-  return 'pending';
+  return 'denied';
 }
 
 /** Orders current Pending outcomes by their existing readiness time and exact request identity. */

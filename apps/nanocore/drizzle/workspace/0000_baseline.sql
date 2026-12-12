@@ -364,10 +364,18 @@ CREATE TABLE "pending_requests" (
   read_goal_id text,
   CONSTRAINT `pending_requests_kind_check` CHECK (`kind` IN ('approval', 'user-input')),
   CONSTRAINT `pending_requests_requester_kind_check` CHECK (`requester_kind` IN ('worker', 'assistant', 'coordinator', 'person', 'automation')),
-  CONSTRAINT `pending_requests_state_check` CHECK (`state` IN ('pending', 'resolved', 'ended')),
-  CONSTRAINT `pending_requests_resolution_check` CHECK (`resolution` IS NULL OR `resolution` IN ('granted', 'denied', 'answered')),
+  CONSTRAINT `pending_requests_outcome_check` CHECK (
+    (state = 'pending' AND resolution IS NULL AND ending IS NULL)
+    OR (state = 'resolved' AND ending IS NULL AND (
+      (kind = 'approval' AND (resolution IS 'granted' OR resolution IS 'denied'))
+      OR (kind = 'user-input' AND resolution IS 'answered')
+    ))
+    OR (state = 'ended' AND (ending IS 'withdrawn' OR ending IS 'invalidated') AND (
+      (kind = 'approval' AND resolution IS 'denied')
+      OR (kind = 'user-input' AND resolution IS NULL)
+    ))
+  ),
   CONSTRAINT `pending_requests_deciding_actor_kind_check` CHECK (`deciding_actor_kind` IS NULL OR `deciding_actor_kind` IN ('user', 'system')),
-  CONSTRAINT `pending_requests_ending_check` CHECK (`ending` IS NULL OR `ending` IN ('withdrawn', 'invalidated')),
   CONSTRAINT `pending_requests_ending_actor_kind_check` CHECK (`ending_actor_kind` IS NULL OR `ending_actor_kind` IN ('user', 'system')),
   CONSTRAINT `pending_requests_claim_check` CHECK (`claim` IN ('unclaimed', 'claimed', 'finished')),
   CONSTRAINT `pending_requests_disposition_check` CHECK (`disposition` IS NULL OR `disposition` IN ('approved-executed', 'denied-not-executed', 'execution-error', 'outcome-unknown')),
