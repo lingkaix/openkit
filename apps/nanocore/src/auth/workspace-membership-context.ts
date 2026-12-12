@@ -138,6 +138,7 @@ export interface WorkspaceMembershipSyncWriter {
       readonly nowIso: string;
       readonly allowRejoin: boolean;
       readonly revokePendingInvites?: boolean;
+      readonly recoveryReceipt?: WorkspaceMembershipReceiptInput;
     }
   ): { readonly member: WorkspaceMember; readonly changed: boolean };
   removeMember(

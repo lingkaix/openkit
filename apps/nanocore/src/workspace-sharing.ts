@@ -126,6 +126,8 @@ export interface RecoverWorkspaceAccessInput extends WorkspaceMutationInput {
   administratorUserId: string;
   /** Current registry revision supplied by the caller. */
   expectedRegistryRevision: number;
+  /** Exact Workspace admission already committed for this Core command key. */
+  membershipAdmitted?: boolean;
 }
 
 /** Input for the active-to-deleting Workspace registry transition. */
@@ -620,7 +622,7 @@ export function recoverWorkspaceAccess(
       ? recovery.ownerUserId === input.administratorUserId &&
         recovery.administratorMembershipStatus === 'active'
       : recovery.administratorMembershipStatus === 'active';
-  if (alreadyRecovered) {
+  if (alreadyRecovered && !input.membershipAdmitted) {
     return { kind: 'unchanged', recovery };
   }
   if (!fenceRegistry(input.coreDb, input.workspaceId, input.expectedRegistryRevision)) {
@@ -635,15 +637,18 @@ export function recoverWorkspaceAccess(
       ? input.administratorUserId
       : recovery.ownerUserId;
   // L0 step 1: admit/restore admin membership and revoke pending admin invites in Workspace DB first.
-  requireWorkspaceMembershipWriter().admitMember(input.coreDb.dataRoot, generation, {
-    workspaceId: input.workspaceId,
-    userId: input.administratorUserId,
-    ownerUserId,
-    invitationId: null,
-    nowIso,
-    allowRejoin: true,
-    revokePendingInvites: true,
-  });
+  if (!input.membershipAdmitted) {
+    requireWorkspaceMembershipWriter().admitMember(input.coreDb.dataRoot, generation, {
+      workspaceId: input.workspaceId,
+      userId: input.administratorUserId,
+      ownerUserId,
+      invitationId: null,
+      nowIso,
+      allowRejoin: true,
+      revokePendingInvites: true,
+      ...(input.workspaceReceipt && { recoveryReceipt: input.workspaceReceipt }),
+    });
+  }
   // L0 step 2: CAS Core workspace_registry owner & revision while holding the Workspace exclusive gate.
   const changed = input.coreDb.sqlite
     .prepare(

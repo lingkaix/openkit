@@ -27,6 +27,7 @@ const sharingReceiptCommands = [
   'workspace.invitation.revoke',
   'workspace.member.remove',
   'workspace.leave',
+  'workspace.access.recover',
 ];
 const sharingReceiptParameters = sharingReceiptCommands.map(() => '?').join(', ');
 
@@ -240,6 +241,7 @@ export interface WorkspaceReceiptCommitInput {
   readonly inputHash: string;
   readonly responseKind: string;
   readonly responseId: string;
+  readonly responseJson?: string;
   readonly createdAt: string;
   readonly expiresAt: string;
 }
@@ -301,7 +303,7 @@ function recordWorkspaceCommandReceiptInDb(
       `INSERT INTO idempotency_requests (
         request_key, command_name, request_id, scope_json, input_hash,
         response_kind, response_id, response_json, created_at, expires_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(request_key) DO NOTHING`
     )
     .run(
@@ -312,6 +314,7 @@ function recordWorkspaceCommandReceiptInDb(
       receipt.inputHash,
       receipt.responseKind,
       receipt.responseId,
+      receipt.responseJson ?? null,
       receipt.createdAt,
       receipt.expiresAt
     );
@@ -1006,7 +1009,8 @@ export function reconcileRestoredWorkspaceMembershipInDb(
         receipt.response_id !== null &&
         (receipt.response_kind === 'workspace_invitation'
           ? predecessorInviteById.has(receipt.response_id)
-          : receipt.response_kind === 'workspace_member' &&
+          : (receipt.response_kind === 'workspace_member' ||
+              receipt.response_kind === 'workspace_recovery_admission') &&
             predecessorMemberByUser.has(receipt.response_id));
       if (!effectRetained) continue;
       const previous = readWorkspaceCommandReceiptInDb(candidateSqlite, receipt.request_key);
@@ -1114,8 +1118,22 @@ export function registerWorkspaceMembershipNativeWorker(): void {
         writeWorkspaceInvitationInWorkspaceDb(wsSqlite, input)
       ),
     admitMember: (dataRoot, generation, input) =>
-      withWorkspaceMembershipWriteTransaction(dataRoot, input.workspaceId, generation, (wsSqlite) =>
-        admitWorkspaceMemberInWorkspaceDb(wsSqlite, input)
+      withWorkspaceMembershipWriteTransaction(
+        dataRoot,
+        input.workspaceId,
+        generation,
+        (wsSqlite) => {
+          const admitted = admitWorkspaceMemberInWorkspaceDb(wsSqlite, input);
+          if (input.recoveryReceipt) {
+            recordWorkspaceCommandReceiptInDb(wsSqlite, {
+              ...input.recoveryReceipt,
+              responseKind: 'workspace_recovery_admission',
+              responseId: input.userId,
+              responseJson: JSON.stringify({ revision: admitted.member.revision }),
+            });
+          }
+          return admitted;
+        }
       ),
     removeMember: (dataRoot, generation, input) =>
       withWorkspaceMembershipWriteTransaction(dataRoot, input.workspaceId, generation, (wsSqlite) =>

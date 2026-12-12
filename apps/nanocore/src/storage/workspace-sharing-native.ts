@@ -58,6 +58,19 @@ import {
   ControlCoreSharingSchema,
 } from './workspace-sharing-codecs.js';
 
+type WorkspaceOnlySharing = Extract<
+  ControlCoreSharing,
+  {
+    command:
+      | 'workspace.invitation.create'
+      | 'workspace.invitation.accept'
+      | 'workspace.invitation.decline'
+      | 'workspace.invitation.revoke'
+      | 'workspace.member.remove'
+      | 'workspace.leave';
+  }
+>;
+
 /** Workspace-only sharing mutations store their idempotency receipt exclusively in Workspace DB. */
 function isWorkspaceOnlySharingCommand(command: ControlCoreSharing['command']): boolean {
   return (
@@ -72,24 +85,14 @@ function isWorkspaceOnlySharingCommand(command: ControlCoreSharing['command']): 
 
 function readPriorWorkspaceSharingReceipt(
   db: CoreDb,
-  input: Extract<
-    ControlCoreSharing,
-    {
-      command:
-        | 'workspace.invitation.create'
-        | 'workspace.invitation.accept'
-        | 'workspace.invitation.decline'
-        | 'workspace.invitation.revoke'
-        | 'workspace.member.remove'
-        | 'workspace.leave';
-    }
-  >
+  input: WorkspaceOnlySharing | Extract<ControlCoreSharing, { command: 'workspace.access.recover' }>
 ): {
   readonly command: string;
   readonly requestId: string;
   readonly scope: Record<string, string>;
   readonly inputHash: string;
   readonly response: { readonly kind: string; readonly id: string };
+  readonly responseJson: string | null;
 } | null {
   const targetWorkspaceId =
     'workspaceId' in input
@@ -112,6 +115,7 @@ function readPriorWorkspaceSharingReceipt(
     scope: JSON.parse(row.scope_json) as Record<string, string>,
     inputHash: row.input_hash,
     response: { kind: row.response_kind, id: row.response_id ?? '' },
+    responseJson: row.response_json,
   };
 }
 
@@ -195,15 +199,14 @@ function domainFailure(
       throw new Error('Unexpected successful Workspace sharing result.');
   }
 }
-/** Refuses an effect-owned Audit without its original receipt, rather than replaying the effect. */
-function requireNoAudit(
+function hasSharingAudit(
   db: CoreDb,
   action: string,
   actorId: string,
   requestId: string,
   resource?: string,
   workspaceId?: string
-): void {
+): boolean {
   const predicates = ['request_id = ?', 'action = ?', "outcome = 'succeeded'"];
   const values = [requestId, action];
   if (resource) {
@@ -214,12 +217,16 @@ function requireNoAudit(
     predicates.push('workspace_id = ?');
     values.push(workspaceId);
   }
-  const found = db.sqlite
+  return db.sqlite
     .prepare(`SELECT * FROM audit_events WHERE ${predicates.join(' AND ')}`)
     .all(...values)
     .map(readAuditEventRowV1)
     .some(({ actor }) => actor?.kind === 'user' && actor.id === actorId);
-  if (found)
+}
+
+/** Refuses an effect-owned Audit without its original receipt. */
+function requireNoAudit(...input: Parameters<typeof hasSharingAudit>): void {
+  if (hasSharingAudit(...input))
     throw new OperationError(
       'recovery_required',
       'The command effect exists without its matching receipt.',
@@ -238,6 +245,7 @@ function audit(
     summary: string;
     workspaceId: string;
     subjectId?: string;
+    now?: Date;
   }
 ): void {
   recordServerAuditEvent({
@@ -251,12 +259,61 @@ function audit(
     resourceRevision: input.resourceRevision,
     summary: input.summary,
     workspaceId: input.workspaceId,
+    ...(input.now && { now: input.now }),
     ...(input.subjectId && input.subjectId !== input.actorId
       ? { subject: { kind: 'user' as const, id: input.subjectId } }
       : {}),
   });
 }
-/** Selects a retained original result without producing another effect or Audit. */
+
+const sharingAuditSummaries: Record<WorkspaceOnlySharing['command'], string> = {
+  'workspace.invitation.create': 'Workspace invitation created.',
+  'workspace.invitation.accept': 'Workspace invitation accepted.',
+  'workspace.invitation.decline': 'Workspace invitation declined.',
+  'workspace.invitation.revoke': 'Workspace invitation revoked.',
+  'workspace.member.remove': 'Workspace member removed.',
+  'workspace.leave': 'Workspace member left.',
+};
+
+/** Completes the original Core Audit from the committed Workspace effect and request. */
+function settleSharingAudit(
+  db: CoreDb,
+  input: WorkspaceOnlySharing,
+  result: ControlCoreSharingResult
+) {
+  if (result.kind !== 'invitation' && result.kind !== 'member') return recovery();
+  const action = input.command;
+  const { requestId, createdAt } = input.receipt;
+  const { userId: actorId } = input.actor;
+  const { workspaceId } = result.value;
+  const resource =
+    result.kind === 'invitation'
+      ? `workspace-invitation:${result.value.invitationId}`
+      : `workspace-member:${workspaceId}:${result.value.userId}`;
+  if (hasSharingAudit(db, action, actorId, requestId, resource, workspaceId)) return;
+  const resourceRevision =
+    'expectedRevision' in input.request ? input.request.expectedRevision + 1 : 1;
+  if (result.value.revision < resourceRevision) return recovery();
+  const subjectId =
+    result.kind === 'member'
+      ? result.value.userId
+      : action === 'workspace.invitation.create' || action === 'workspace.invitation.revoke'
+        ? result.value.inviteeUserId
+        : undefined;
+  audit(db, {
+    action,
+    actorId,
+    requestId,
+    resource,
+    resourceRevision,
+    workspaceId,
+    ...(subjectId && { subjectId }),
+    summary: sharingAuditSummaries[action],
+    now: new Date(createdAt),
+  });
+}
+
+/** Selects the retained result without producing another Workspace effect. */
 function replay(
   db: CoreDb,
   input: Exclude<
@@ -463,21 +520,7 @@ export function applyControlCoreSharing(
   )
     throw new ControlProductPreconditionError();
   const prior = isWorkspaceOnlySharingCommand(command)
-    ? readPriorWorkspaceSharingReceipt(
-        db,
-        input as Extract<
-          ControlCoreSharing,
-          {
-            command:
-              | 'workspace.invitation.create'
-              | 'workspace.invitation.accept'
-              | 'workspace.invitation.decline'
-              | 'workspace.invitation.revoke'
-              | 'workspace.member.remove'
-              | 'workspace.leave';
-          }
-        >
-      )
+    ? readPriorWorkspaceSharingReceipt(db, input as WorkspaceOnlySharing)
     : getCommandRequestRecordFromDb(db, receipt.key, receipt.createdAt);
   // The public admission may precede other queued Core commands; use current native facts again.
   if (command === 'workspace.access.recover') {
@@ -539,7 +582,10 @@ export function applyControlCoreSharing(
       prior.response.kind !== expectedKind
     )
       return recovery();
-    return replay(db, input, prior.response.id);
+    const result = replay(db, input, prior.response.id);
+    if (isWorkspaceOnlySharingCommand(command))
+      settleSharingAudit(db, input as WorkspaceOnlySharing, result);
+    return result;
   }
   if (
     input.command === 'workspace.invitation.create' ||
@@ -592,16 +638,6 @@ export function applyControlCoreSharing(
       });
       if (created.kind !== 'created') return domainFailure(created);
       const invitation = created.invitation;
-      audit(db, {
-        action: command,
-        actorId,
-        requestId: request.requestId,
-        resource: `workspace-invitation:${invitation.invitationId}`,
-        resourceRevision: invitation.revision,
-        subjectId: invitation.inviteeUserId,
-        summary: 'Workspace invitation created.',
-        workspaceId: input.workspaceId,
-      });
       result = { kind: 'invitation', value: invitation };
       break;
     }
@@ -678,23 +714,6 @@ export function applyControlCoreSharing(
       )
         return domainFailure(transitioned);
       const invitation = transitioned.invitation;
-      audit(db, {
-        action: command,
-        actorId,
-        requestId: request.requestId,
-        resource: `workspace-invitation:${invitation.invitationId}`,
-        resourceRevision: invitation.revision,
-        ...(command === 'workspace.invitation.revoke'
-          ? { subjectId: invitation.inviteeUserId }
-          : {}),
-        summary:
-          command === 'workspace.invitation.accept'
-            ? 'Workspace invitation accepted.'
-            : command === 'workspace.invitation.decline'
-              ? 'Workspace invitation declined.'
-              : 'Workspace invitation revoked.',
-        workspaceId: invitation.workspaceId,
-      });
       result = { kind: 'invitation', value: invitation };
       break;
     }
@@ -735,17 +754,6 @@ export function applyControlCoreSharing(
               workspaceReceipt,
             });
       if (changed.kind !== 'removed') return domainFailure(changed);
-      audit(db, {
-        action: command,
-        actorId,
-        requestId: request.requestId,
-        resource: `workspace-member:${input.workspaceId}:${input.memberUserId}`,
-        resourceRevision: changed.member.revision,
-        subjectId: input.memberUserId,
-        summary:
-          command === 'workspace.leave' ? 'Workspace member left.' : 'Workspace member removed.',
-        workspaceId: input.workspaceId,
-      });
       result = { kind: 'member', value: changed.member };
       break;
     }
@@ -796,12 +804,29 @@ export function applyControlCoreSharing(
         input.workspaceId,
         actorId
       )?.ownerUserId;
+      const stage = readPriorWorkspaceSharingReceipt(db, input);
+      if (stage && stage.inputHash !== receipt.inputHash) throw new IdempotencyKeyConflictError();
+      if (stage) {
+        const member = getWorkspaceMember(db, input.workspaceId, actorId);
+        if (
+          stage.command !== command ||
+          stage.requestId !== receipt.requestId ||
+          !isDeepStrictEqual(stage.scope, expectedScope) ||
+          stage.response.kind !== 'workspace_recovery_admission' ||
+          stage.response.id !== actorId ||
+          member?.status !== 'active' ||
+          stage.responseJson !== JSON.stringify({ revision: member.revision })
+        )
+          return recovery();
+      }
       const changed = recoverWorkspaceAccess({
         coreDb: db,
         workspaceId: input.workspaceId,
         administratorUserId: actorId,
         action: input.request.action,
         expectedRegistryRevision: input.request.expectedRegistryRevision,
+        workspaceReceipt,
+        membershipAdmitted: stage !== null,
       });
       if (changed.kind !== 'recovered' && changed.kind !== 'unchanged')
         return domainFailure(changed);
@@ -824,7 +849,9 @@ export function applyControlCoreSharing(
       break;
     }
   }
-  if (!isWorkspaceOnlySharingCommand(command)) {
+  if (isWorkspaceOnlySharingCommand(command)) {
+    settleSharingAudit(db, input as WorkspaceOnlySharing, result);
+  } else {
     const id =
       result.kind === 'invitation'
         ? result.value.invitationId
