@@ -862,7 +862,7 @@ export function reconcileRestoredWorkspaceMembershipInDb(
     readonly workspaceId: string;
     readonly ownerUserId: string;
     readonly dataRoot: string;
-    readonly predecessorGeneration: number | null;
+    readonly predecessorGeneration: number;
     readonly predecessorMembers: readonly WorkspaceMemberRowData[];
     readonly predecessorInvitations: readonly WorkspaceInvitationRowData[];
     readonly nowIso: string;
@@ -937,13 +937,15 @@ export function reconcileRestoredWorkspaceMembershipInDb(
     );
     for (const m of candidateMembers) {
       if (!predecessorMemberByUser.has(m.user_id) && m.status === 'active') {
-        removeWorkspaceMemberInWorkspaceDb(candidateSqlite, {
+        const removed = removeWorkspaceMemberInWorkspaceDb(candidateSqlite, {
           workspaceId: input.workspaceId,
           ownerUserId: input.ownerUserId,
           memberUserId: m.user_id,
           expectedRevision: m.revision,
           nowIso: input.nowIso,
         });
+        if (removed.kind !== 'removed')
+          throw new Error('Restored Workspace candidate has an unproved active membership.');
       }
     }
     for (const pred of input.predecessorMembers) {
@@ -979,7 +981,6 @@ export function reconcileRestoredWorkspaceMembershipInDb(
     if (ownerRow?.status !== 'active') {
       throw new Error('Restored Workspace candidate lacks an active current owner membership.');
     }
-    if (input.predecessorGeneration === null) return;
     const source = getOrOpenWorkerReadHandle(
       input.dataRoot,
       input.workspaceId,

@@ -371,15 +371,22 @@ export function applyControlCoreSharing(
   }
   if (input.command === 'workspace.membership.reconcile-restore') {
     const lifecycle = readWorkspaceLifecycle(db.sqlite, input.targetWorkspaceId);
-    if (!lifecycle) throw new ControlProductPreconditionError();
-    const predecessor =
-      lifecycle.generation !== null
-        ? readWorkspaceMembershipSnapshotInWorker(
-            db.dataRoot,
-            input.targetWorkspaceId,
-            lifecycle.generation
-          )
-        : null;
+    if (lifecycle?.state !== 'restoring' || lifecycle.generation === null)
+      throw new ControlProductPreconditionError();
+    closeWorkspaceMembershipReaderHandle(db.dataRoot, input.targetWorkspaceId);
+    const predecessor = readWorkspaceMembershipSnapshotInWorker(
+      db.dataRoot,
+      input.targetWorkspaceId,
+      lifecycle.generation
+    );
+    if (
+      !predecessor?.members.some(
+        (member) => member.user_id === lifecycle.ownerId && member.status === 'active'
+      )
+    ) {
+      closeWorkspaceMembershipReaderHandle(db.dataRoot, input.targetWorkspaceId);
+      throw new ControlProductPreconditionError();
+    }
     const candidateSqlite = openWorkspaceGenerationSqliteForWorker(input.candidateDbPath, {
       readonly: false,
       busyTimeoutMs: 5000,
@@ -390,8 +397,8 @@ export function applyControlCoreSharing(
         ownerUserId: lifecycle.ownerId,
         dataRoot: db.dataRoot,
         predecessorGeneration: lifecycle.generation,
-        predecessorMembers: predecessor?.members ?? [],
-        predecessorInvitations: predecessor?.invitations ?? [],
+        predecessorMembers: predecessor.members,
+        predecessorInvitations: predecessor.invitations,
         nowIso: input.nowIso,
       });
       if (candidateSqlite.pragma('journal_mode = DELETE', { simple: true }) !== 'delete')
