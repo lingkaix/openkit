@@ -711,7 +711,7 @@ export function retireQuarantinedWorkspaceRegistry(input: {
   return requireWorkspaceRegistryLifecycleFact(input.coreDb, input.workspaceId);
 }
 
-/** Moves one exact active owner registry into the deleting state. */
+/** Begins deletion for the exact owner and revision of an Archived Workspace. */
 export function beginWorkspaceDeletion(
   input: BeginWorkspaceDeletionInput
 ): WorkspaceRegistryLifecycleFact {
@@ -720,6 +720,7 @@ export function beginWorkspaceDeletion(
   if (
     !registry ||
     registry.status !== 'active' ||
+    readWorkspaceLifecycle(input.coreDb.sqlite, input.workspaceId)?.state !== 'archived' ||
     registry.ownerUserId !== input.originalOwnerUserId ||
     registry.registryRevision !== input.expectedRegistryRevision
   ) {
@@ -741,7 +742,7 @@ export function beginWorkspaceDeletion(
   return requireWorkspaceRegistryLifecycleFact(input.coreDb, input.workspaceId);
 }
 
-/** Completes one exact deleting registry in Core (§4 order: Workspace DB file is reaped after W8). */
+/** Completes deletion for the exact deleting registry of an Archived Workspace. */
 export function completeWorkspaceDeletion(
   input: CompleteWorkspaceDeletionInput
 ): WorkspaceRegistryLifecycleFact {
@@ -750,6 +751,7 @@ export function completeWorkspaceDeletion(
   if (
     !registry ||
     registry.status !== 'deleting' ||
+    readWorkspaceLifecycle(input.coreDb.sqlite, input.workspaceId)?.state !== 'archived' ||
     registry.ownerUserId !== input.originalOwnerUserId ||
     registry.registryRevision !== input.expectedRegistryRevision
   ) {
