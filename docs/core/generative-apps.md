@@ -58,7 +58,7 @@ A Light App MAY have fixed operations when optimization, repeatability, or sensi
 
 Agents may create, revise, select, and use these resources through admitted catalog and execution operations. Resource availability, selection, and execution authority remain distinct. Publishing or installing a Plugin MUST NOT grant permissions, automatically inject it into every agent, execute installation hooks, or turn its code into trusted NanoCore code. Fixed operations identify their inputs, outputs, implementation revision, targets, and effects; stale or missing bindings remain explicit.
 
-Internal Core roles may consume selected behavior resources only through their trusted entry-path assembly and existing capability rules. Loading a Skill supplies context; invoking MCP or CLI has an effect and needs an admitted execution path. Plugin content cannot expand the running role's tools, scope, audience, or budget. Heavy computation and script execution retain their existing runtime boundary; no internal role becomes a Worker or gains an AgentSession merely to understand a Light App.
+Internal Core roles may consume selected behavior resources only through their trusted entry-path assembly and existing capability rules. Loading a Skill supplies context; invoking MCP or CLI has an effect and needs an admitted execution path. Plugin content cannot expand the running role's tools, scope, audience, or budget. Heavy computation and script execution retain their existing runtime boundary; no internal role becomes a Worker or gains a Sandbox participant merely to understand a Light App.
 
 ## Presentation And Interaction
 

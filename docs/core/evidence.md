@@ -17,7 +17,7 @@ Audit records are stable projections used to explain what happened, who or what 
 
 ### Audit Purpose
 
-OpenKit coordinates human users, automations, agents, AgentSessions, vault references, capability calls, permissions, sandbox modes, files, artifacts, and knowledge.
+OpenKit coordinates human users, automations, agents, Worker launches, vault references, capability calls, permissions, sandbox modes, files, artifacts, and knowledge.
 
 Audit gives Core a durable way to answer safety, debugging, review, and governance questions without requiring every product surface to replay raw item logs.
 
@@ -39,7 +39,7 @@ Audit events may be derived from:
 - capability calls
 - permission decisions
 - vault reference use
-- AgentSession lifecycle events
+- Worker admission and release events
 - sandbox lifecycle events
 - execution-substrate epoch lifecycle events
 - knowledge lifecycle events
@@ -59,7 +59,7 @@ Core MUST write or enqueue an audit event for:
 - approval decisions
 - Workspace invitation, membership, role, ownership-transfer, recovery, and deletion decisions
 - user disable, deletion, and credential-revocation decisions
-- AgentSession lifecycle changes
+- Sandbox participant state changes
 - sandbox lifecycle changes
 - execution-substrate epoch invalidation, and the readiness that returns that substrate's capacity
 - knowledge entry creation, archival, supersession, or injection
@@ -97,7 +97,7 @@ Minimum stable areas include:
 - optional turn ID
 - optional item ID
 - optional agent ID
-- optional AgentSession ID
+- optional Worker launch ID
 - optional capability call ID
 - optional permission decision ID
 - optional invitation or membership ID
@@ -140,12 +140,12 @@ Decision Trace is a derived read-only view over retained identifier edges, with 
 - Audit records MUST NOT store secret values, raw provider payloads, sensitive sandbox internals, or unrestricted file contents.
 - Audit MUST remain a governance projection over core activity, not a second user conversation log.
 - Product surfaces MUST NOT claim complete audit coverage when an implementation intentionally omits an audit producer class.
-- Audit events SHOULD retain stable links back to item IDs, capability call IDs, permission decision IDs, vault reference IDs, AgentSession IDs, or related core records when those records exist.
+- Audit events SHOULD retain stable links back to item IDs, capability call IDs, permission decision IDs, vault reference IDs, Worker launch IDs, or related core records when those records exist.
 - Auditable shared mutations and terminal human decisions MUST preserve the winning actor reference, responsible user when applicable, target resource, request ID, outcome, and timestamp.
 - Membership, ownership, credential, and permission changes MUST be auditable even when the affected user later becomes disabled, removed, or deleted.
 - Core MUST own durable audit projection; adapters, bridges, gateways, and agents may only provide metadata or source events.
 - An execution substrate's own private failure or diagnostic record is a source input, never the durable audit projection, and MUST NOT be treated as an audit record or as authority for a recovery, readiness, or capacity decision.
-- An audit record for an execution-substrate epoch boundary MUST NOT make private substrate identity a product-visible field or substitute for AgentSession identity.
+- An audit record for an execution-substrate epoch boundary MUST NOT make private substrate identity a product-visible field or substitute for Worker launch identity.
 
 ## Usage And Metering
 
@@ -178,7 +178,7 @@ Typical ownership areas include:
 - item ID
 - capability call ID
 - agent ID
-- AgentSession ID
+- Worker launch ID
 
 Concrete usage schema fields belong in protocol specs and audit or usage specs, not in this core concept document.
 
@@ -194,7 +194,7 @@ Concrete usage schema fields belong in protocol specs and audit or usage specs, 
 
 Agent-capability-mediated calls are the current owner boundary for OpenKit usage records.
 
-The gateway projection should be able to explain what resources were consumed by a capability call and which workspace, thread, turn, item, agent, and AgentSession caused that consumption.
+The gateway projection should be able to explain what resources were consumed by a capability call and which workspace, thread, turn, item, agent, and Worker launch caused that consumption.
 
 Agent capability usage units should be explicit.
 
@@ -219,7 +219,7 @@ Preferred attribution order:
 1. capability call
 2. item
 3. turn
-4. AgentSession
+4. Worker launch
 5. thread
 6. workspace
 
@@ -249,7 +249,7 @@ Metering does not store secret values, raw provider payloads, unrestricted file 
 - Cost projections MUST derive from measured usage plus explicit pricing or allocation inputs; provider-reported monetary values MUST NOT be presented as a full pricing or allocation projection on their own.
 - Metering records MUST NOT store secret values, raw provider payloads, unrestricted file contents, or backend-private runtime handles.
 - Retries and replay MUST NOT double count the same measured consumption when the producer declares an idempotent identity.
-- New measurement families SHOULD preserve attribution to workspace, thread, turn, item, AgentSession, capability call, user, automation, or external effect when those scopes are provable.
+- New measurement families SHOULD preserve attribution to workspace, thread, turn, item, Worker launch, capability call, user, automation, or external effect when those scopes are provable.
 
 ### Metering Abstract Realization Notes
 
@@ -271,7 +271,7 @@ The resolved setting is a system-level effective setting resolved across `server
 
 Operational telemetry is optional, potentially incomplete diagnostic information; it never becomes product state, permission, audit or acceptance authority ([Architecture](architecture.md#observation-and-agent-assisted-improvement)). Telemetry is never an authority for work state. Execution history retains lifecycle timing, outcomes and failed checks through the existing work-data owners; operational spans are projections of those facts, journal correlation identifiers grant no execution, access or cleanup authority, and telemetry loss cannot erase work history or determine retry ([Fault Tolerance](fault-tolerance.md#durable-execution)).
 
-Runtime-private task graphs, retries, and telemetry remain private unless an owning document promotes a stable projection ([Core Concepts](core-concepts.md#turn), [Runtime Model](runtime-model.md#turn)). Execution metadata belongs on the turn, AgentSession, item payloads, artifact records, approval records, or implementation telemetry ([Runtime Model](runtime-model.md#turn)). Dropping or disabling the diagnostic sink changes no retained work record, and product work remains functional when telemetry capture is disabled, local diagnostic files are deleted, a Collector is absent, or export fails.
+Runtime-private task graphs, retries, and telemetry remain private unless an owning document promotes a stable projection ([Core Concepts](core-concepts.md#turn), [Runtime Model](runtime-model.md#turn)). Execution metadata belongs on the turn, original admission, item payloads, artifact records, approval records, or implementation telemetry ([Runtime Model](runtime-model.md#turn)). Dropping or disabling the diagnostic sink changes no retained work record, and product work remains functional when telemetry capture is disabled, local diagnostic files are deleted, a Collector is absent, or export fails.
 
 ## Relationships To Other Core Aspects
 

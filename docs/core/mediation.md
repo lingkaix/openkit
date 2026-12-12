@@ -17,7 +17,7 @@ Agents may need LLM providers, MCP servers, tools, network access, external APIs
 
 Mediation gives Core a stable model for defining, invoking, supplying, routing, transforming, authorizing, metering, rate-limiting, and auditing those calls.
 
-For worker execution, it is part of the broader agent supply domain: `agent-supply.md` declares what a worker agent may need, `mediation.md` governs the runtime capability paths supplied during execution, and `runtime-model.md` records the live or resumable execution handle that consumes those paths. Internal Core roles have no worker AgentSession; this document governs their exact Tool projection, admission boundary, and operation invocation seam.
+For worker execution, it is part of the broader agent supply domain: `agent-supply.md` declares what a worker agent may need, `mediation.md` governs the runtime capability paths supplied during execution, and `runtime-model.md` records the live or resumable execution handle that consumes those paths. Internal Core roles have no Worker launch; this document governs their exact Tool projection, admission boundary, and operation invocation seam.
 
 ## Principles
 
@@ -133,7 +133,7 @@ Typical record areas include:
 - workspace ID
 - thread ID
 - turn ID
-- AgentSession ID
+- Worker launch ID
 - capability ID or route
 - request ID
 - upstream provider or service summary
@@ -310,7 +310,7 @@ Only the repair role may use this kernel evidence path. A denial makes zero prov
 
 - Mediation MUST NOT be conflated with server capability flags or agent supply declarations.
 - Capability mediation responsibilities MUST NOT own, inspect, authorize, synthesize, retry, or reinterpret worker-control traffic; choose models; decide provider fallback; own rate limits; decide tool visibility or capability availability; persist sensitive responses; own credentials, metering, or usage attribution; decide permission policy; own product or workflow state; or implement business logic. A shared outer transport or process may carry the separately authenticated control plane without transferring those responsibilities.
-- Gateway-mediated calls SHOULD preserve workspace, thread, turn, item, agent, AgentSession, capability-call, request, usage, vault-reference, transformer, and error context where practical.
+- Gateway-mediated calls SHOULD preserve workspace, thread, turn, item, agent, Worker launch, capability-call, request, usage, vault-reference, transformer, and error context where practical.
 - Secret values MUST NOT appear in prompts, item payloads, context packages, audit records, usage records, or normal workspace files through the capability path.
 - Product-visible capability calls MUST produce or be referenced by item-backed events.
 - A disabled capability plane MUST expose no routes and MUST fail closed rather than infer access from worker supply, network reachability, or control connectivity.

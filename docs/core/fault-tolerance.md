@@ -5,7 +5,7 @@ status: Accepted
 
 This document owns the OpenKit fault model, durable execution, the correctness properties that every aspect keeps under failure, the two planes of the execution environment, the rules for fencing, release, replacement, unknown outcomes, suspicion and occupancy, the exit of every hold, the collection-before-loss principle, the proportional recovery policy, and the explicit limits of what OpenKit can guarantee.
 
-This document does not own command identity and replay, Turn lifecycle, AgentSession replacement, capability call outcomes, storage formats, retention, backup procedure, approval delivery, Vault injection, or provider retry algorithms. Those owners keep their concrete rules; this document states the shared policy they realize and the limits they disclose.
+This document does not own command identity and replay, Turn lifecycle, Worker replacement, capability call outcomes, storage formats, retention, backup procedure, approval delivery, Vault injection, or provider retry algorithms. Those owners keep their concrete rules; this document states the shared policy they realize and the limits they disclose.
 
 ## Purpose
 
@@ -88,7 +88,7 @@ Core owns the decisions and records them through its durable storage owners. Aro
 | Plane | Facts | Truth | During a doubt | Repair |
 | --- | --- | --- | --- | --- |
 | Decision | Turn, attempt, desired state, grants, draining and other latches | Core | The environment gets no new authority. | None needed |
-| Decision | Exclusion: one live attempt for a Thread, one live Worker for an AgentSession, one holder of a work slot, one Volume writer, Host capacity | Core claims | The claim stays, charged to its own incarnation. | Proof of release, or proved replacement of a wider unit |
+| Decision | Exclusion: one live attempt for a Thread, one resident Harness per Thread, one holder of a work slot, one Volume writer, Host capacity | Core claims | The claim stays, charged to its own incarnation. | Proof of release, or proved replacement of a wider unit |
 | Decision | Effects and receipts | The gate that does the effect | An effect at a Core gate is refused. An unknown effect holds. | Read-back by the original key; never a new key |
 | Observation | Work in progress: processes, working bytes, transcripts | The environment | It continues to the end of what was authorized. It starts nothing new. | Offered on return; see [Acceptance Boundary](#acceptance-boundary) |
 | Observation | Liveness, inventory, usage, progress | The producer | It is stale. | The next full report replaces it. |
@@ -245,7 +245,7 @@ Definite nonacceptance with no outstanding effects permits attempt closure and e
 
 A lifetime bound covers only its documented writer domain after the last possible start, including renewal or resumption. Use monotonic elapsed time while live and the original absolute deadline across restart. If the elapsed bound cannot be proved, hold dispatch that depends on that bound. A kill acknowledgement, missing list entry, clock jump, or reconnect supplies insufficient proof of termination.
 
-An authorized administrator may abandon enumerated missing handoffs only for fenced scopes. Compare-and-set the original execution revision and commit the proof, abandonment decision and surviving exclusions together. Later inspection may release only the references newly covered by proof. Keep unfenced references after logical closure and enforce them at claim and placement. Release a Turn, Thread, or AgentSession exclusion only when every writer covered by it is fenced. A volume still writable by an unfenced predecessor blocks reuse of that volume. A proved-disjoint destination may proceed once old publishers are fenced. Hold the encompassing scope when the affected writers cannot be bounded. Track remote cleanup independently.
+An authorized administrator may abandon enumerated missing handoffs only for fenced scopes. Compare-and-set the original execution revision and commit the proof, abandonment decision and surviving exclusions together. Later inspection may release only the references newly covered by proof. Keep unfenced references after logical closure and enforce them at claim and placement. Release a Turn, Thread, or participant exclusion only when every writer covered by it is fenced. A volume still writable by an unfenced predecessor blocks reuse of that volume. A proved-disjoint destination may proceed once old publishers are fenced. Hold the encompassing scope when the affected writers cannot be bounded. Track remote cleanup independently.
 
 ### Result Classes
 

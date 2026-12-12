@@ -22,9 +22,9 @@ Client / Channel <-> Core
 Core / Adapter   <-> Agent Runtime
 ```
 
-`Client / Channel <-> Core` is product protocol communication. It carries Workspace, Thread, Turn, Item, Approval, Artifact, and product-safe runtime-availability events. It does not expose AgentSession identity or lifecycle to an ordinary client.
+`Client / Channel <-> Core` is product protocol communication. It carries Workspace, Thread, Turn, Item, Approval, Artifact, and product-safe runtime-availability events. It does not expose native handle identity or lifecycle to an ordinary client.
 
-`Core / Adapter <-> Agent Runtime` is agent control communication. It initializes AgentSessions, starts turns, interrupts work, receives agent events, coordinates workspace and artifact movement, and brokers capabilities.
+`Core / Adapter <-> Agent Runtime` is agent control communication. It initializes Workers, starts turns, interrupts work, receives agent events, coordinates workspace and artifact movement, and brokers capabilities.
 
 These layers may use different transports. They share the same core concepts, but they are not the same wire protocol.
 
@@ -90,9 +90,9 @@ Client -> Core: read workspace resources
 Client -> Core: list, create, read, or re-enter threads
 ```
 
-In this flow, Threads, Turns, Items, Artifacts, Knowledge records, and AgentSessions belong to the selected Workspace.
+In this flow, Threads, Turns, Items, Artifacts, and Knowledge records belong to the selected Workspace.
 
-Thread selection brings the user or channel into a durable work container. It does not imply that an AgentSession already exists.
+Thread selection brings the user or channel into a durable work container. It does not imply that a Worker is resident.
 
 ## Common Channel Contract
 
@@ -206,7 +206,7 @@ Transport bindings MUST preserve command idempotency semantics from `docs/core/p
 
 Communication owns retry placement and transport failure handling, not the idempotency ledger definition.
 
-If an HTTP request, SSE reconnect, bridge retry, agent retry, or client retry repeats the same command with the same `requestId`, Core must not create duplicate turns, items, approvals, artifacts, knowledge records, or AgentSessions.
+If an HTTP request, SSE reconnect, bridge retry, agent retry, or client retry repeats the same command with the same `requestId`, Core must not create duplicate turns, items, approvals, artifacts, knowledge records, or Worker launches.
 
 Transport-specific retry behavior is allowed only when the semantic command result remains idempotent.
 
@@ -244,7 +244,6 @@ Streams have separate cursor scopes by stream kind.
 | Workspace stream | `(workspaceId, sequence)` | Conceptual cursor scope |
 | Thread stream | `(workspaceId, threadId, sequence)` | Conceptual cursor scope |
 | Turn stream | `(workspaceId, threadId, turnId, sequence)` | Conceptual cursor scope |
-| Internal or operator AgentSession stream | `(workspaceId, agentSessionId, sequence)` | Conceptual cursor scope; never ordinary App API discovery or navigation |
 
 Concrete live stream availability belongs in protocol and communication specs.
 
@@ -320,9 +319,9 @@ The adapter chooses a transport binding for each plane based on the owning `Agen
 ## Agent Communication Directions
 
 Communication with agents has three directions, each with one standard interface:
-- **Downward, NanoCore to worker.** NanoCore controls a worker through the worker-control contract: it opens, inspects, and closes an AgentSession, starts and interrupts a Turn, and drains the Harness. The Harness inside the Sandbox maps those operations onto the runtime's own native interface. ACP is used only where a runtime's native interface is ACP. NanoCore controls agents; it is not an agent harness.
+- **Downward, NanoCore to worker.** NanoCore controls a worker through the worker-control contract: it opens, inspects, and closes a Harness handle, starts and interrupts a Turn, and drains the Harness. The Harness inside the Sandbox maps those operations onto the runtime's own native interface. ACP is used only where a runtime's native interface is ACP. NanoCore controls agents; it is not an agent harness.
 - **Upward, worker to NanoCore.** A worker reaches Core operations and NanoCore-managed integrated external systems as MCP tools that NanoCore serves through its gateway and that the runtime loads as MCP servers. A runtime that cannot speak MCP is not supported. A worker's approval and user-input requests use the same path, and the tool returns a pending result at once. Model inference keeps its own governed inference route, and worker-control traffic keeps the worker-control contract; neither becomes an MCP tool.
-- **Between workers.** Workers never communicate directly, and no worker holds a control edge to another. Delegated work is a tree whose control edges, such as dispatch, answer, and cancel, run only between a parent and its child through Core. A worker may read, and only read, a bounded, product-safe projection of Core's records about the other AgentSessions in its own Sandbox, through NanoCore-served tools. The projection never exposes AgentSession identity or native runtime state, co-residency neither widens it nor changes shared-Sandbox admission, and the read creates no control edge. Same-Sandbox relatedness is an interim boundary, replaced when relatedness must cross Sandboxes or depend on permissions.
+- **Between workers.** Workers never communicate directly, and no worker holds a control edge to another. Delegated work is a tree whose control edges, such as dispatch, answer, and cancel, run only between a parent and its child through Core. A worker may read, and only read, a bounded, product-safe projection of Core's records about the other participants in its own Sandbox, through NanoCore-served tools. The projection never exposes native handle identity or native runtime state, co-residency neither widens it nor changes shared-Sandbox admission, and the read creates no control edge. Same-Sandbox relatedness is an interim boundary, replaced when relatedness must cross Sandboxes or depend on permissions.
 
 The tool surface a worker sees changes only at a Turn boundary, never inside a Turn.
 
@@ -330,7 +329,7 @@ Inside the Sandbox, the worker's own configuration and tools, including MCP serv
 
 ## Control Plane
 
-The control plane starts AgentSessions, starts turns, interrupts turns, receives agent events, and tracks lifecycle state.
+The control plane starts Workers, starts turns, interrupts turns, receives agent events, and tracks lifecycle state.
 
 Governed workers use one authenticated end-to-end worker-control contract. A transport intermediary MAY carry that contract over a shared connection, but it MUST preserve the worker-control identity, ordering, correlation, replay, and failure semantics and MUST NOT create an alternative worker-control contract or authority.
 
@@ -378,7 +377,7 @@ Agents should use standard local interfaces where possible, such as OpenAI-compa
 
 Vault credentials should be injected outside the agent's prompt context and should not become visible to agent memory, files, manifests, or item payloads.
 
-Capability calls should carry audit metadata such as AgentSession ID, workspace ID, thread ID, turn ID, and request ID where practical.
+Capability calls should carry audit metadata such as Worker launch ID, workspace ID, thread ID, turn ID, and request ID where practical.
 
 Detailed gateway semantics belong to `docs/core/mediation.md`.
 
@@ -438,7 +437,7 @@ Audit records should be able to answer:
 
 - which workspace initiated the action
 - which thread and turn caused it
-- which AgentSession executed it
+- which Worker launch executed it
 - which capability or external resource was used
 - whether a vault reference was used
 - which transformer or policy path applied

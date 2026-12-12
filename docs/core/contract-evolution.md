@@ -283,7 +283,7 @@ The table mirrors `REQUIRED_FEATURE_REGISTRY` and the package test keeps them al
 | `openkit.knowledge-git-notebook.v1` | active | Notebook Git revisions own page content, exact-base publication and retained history. |
 | `openkit.knowledge-owner-scope.v1` | active | Knowledge records retain exact User, Workspace or Server ownership and source restrictions. |
 | `openkit.thread-visibility.v1` | active | Thread records require explicit private or Workspace audience and exact private ownership. |
-| `session.concurrent-turns` | active | A Harness may process active Turns concurrently only across distinct single-flight AgentSessions and Threads. |
+| `session.concurrent-turns` | active | A Harness may process active Turns concurrently only across distinct single-flight Sandbox participants and Threads. |
 | `vault.injection.query-param` | active | Vault injection may place secret references into query parameters. |
 | `workspace.generative-kernel.v1` | active | Workspace export includes Light App identity, admitted definitions, native records, and app-local audit. |
 | `workspace.generative-ui.native-v1` | active | Workspace export includes immutable native Generative UI presentations and their Item references. |
@@ -296,7 +296,7 @@ The table mirrors `REQUIRED_FEATURE_REGISTRY` and the package test keeps them al
 
 The `worker.harness-login.v1` marker gates the closed Workspace-bound `runtime-token`/`codex-login` requirement and the corresponding current-version harness Login semantics. Retained setup evidence preserves only its visibility discriminator, requirement identity, grant identity, and fixed consumer; it carries no credential material or live declaration identifier. Unknown captured feature names remain evidence, not current launch support. Registering this marker neither enables a Worker capability nor certifies native activation.
 
-The `session.concurrent-turns` identifier describes a Harness capability and never authorizes more than one active Turn in one AgentSession or Thread. The current scheduler does not grant this capability.
+The `session.concurrent-turns` identifier describes a Harness capability and never authorizes more than one active Turn in one Sandbox participant or Thread. The current scheduler does not grant this capability.
 
 Writers emit `workspace.generative-kernel.v1` and `workspace.generative-ui.native-v1` only when the corresponding portable families are present. The native UI marker does not admit HTML delegates, saved-view lifecycles, or executable Plugin resources.
 

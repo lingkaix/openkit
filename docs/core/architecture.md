@@ -114,7 +114,7 @@ Product operation through an App, Skill or API remains separate from an external
 
 ## Internal Core Roles
 
-Core may use lightweight internal roles for coordination. These roles remain inside Core, are not Agent Runtime entries, are not worker-agent supply, and are not user-selectable worker execution tools. A role whose owning contract admits direct conversation MAY appear as a product conversation target, but the selection addresses the Core role and never exposes or creates a worker Agent, AgentSession, Harness, Sandbox, or native process.
+Core may use lightweight internal roles for coordination. These roles remain inside Core, are not Agent Runtime entries, are not worker-agent supply, and are not user-selectable worker execution tools. A role whose owning contract admits direct conversation MAY appear as a product conversation target, but the selection addresses the Core role and never exposes or creates a worker Agent, Sandbox participant, Harness, Sandbox, or native process.
 
 | Role | Stable responsibility | Prohibited ownership |
 | --- | --- | --- |
@@ -130,7 +130,7 @@ Internal roles may produce decisions or proposals only through normal Core servi
 
 NanoCore MUST own one interception mechanism at its mediation boundaries, with Policy-bound observe, advise, gate and transform participants. A participant may be an agent, deterministic engine, model, external service or human; its output cannot create authority. Existing effect owners and the final Policy Kernel check remain decisive. The [BWM support decision](legacy:docs/decisions/20261018-bwm_support_and_information_consolidation.md) records the design.
 
-Product target selection and runtime placement are independent. A product surface may select an internal role, Agent supply and profile, logical model preference, and Thread or explicit new-work action. Core alone resolves that intent to Core-local execution or worker placement; product surfaces do not select Provider routes, AgentSessions, Harnesses, Sandboxes, RuntimeTargets, or native processes.
+Product target selection and runtime placement are independent. A product surface may select an internal role, Agent supply and profile, logical model preference, and Thread or explicit new-work action. Core alone resolves that intent to Core-local execution or worker placement; product surfaces do not select Provider routes, Sandbox participants, Harnesses, Sandboxes, RuntimeTargets, or native processes.
 
 ## Boundaries And Non-Goals
 
@@ -151,16 +151,16 @@ Product target selection and runtime placement are independent. A product surfac
 - Adding an agent runtime MUST NOT add runtime-specific product, workflow, policy, governance, or canonical-schema branches to Core.
 - Internal Core roles MUST remain inside the coordination plane and MUST NOT maintain private product or workflow state.
 - Directly addressing an admitted internal role MUST remain a Core-local conversation projection and MUST NOT convert that role into worker Agent supply or runtime placement.
-- Role, Agent, AgentSession, Harness, and Sandbox MUST remain independent axes; co-location or a shared physical binding transfers no identity or authority among them.
+- Role, Agent, Sandbox participant, Harness, and Sandbox MUST remain independent axes; co-location or a shared physical binding transfers no identity or authority among them.
 - The NanoCore-user, NanoCore-NanoHost, and NanoCore-Worker-Agent interaction boundaries MUST remain stable while the internal Agent loop, internal-role assembly, Goal scheduling, Goal worker pinning, and placement remain private changeable NanoCore strategies; those strategies MUST NOT leak role or Goal semantics or runtime identities across those edges.
 - Workspace services MUST expose governed Core contracts and MUST NOT expose raw storage, credentials, provider clients, sandbox control, or adapter internals.
-- Deployment placement, storage backend, and release artifacts MUST NOT change the Core semantics of workspace, thread, turn, item, artifact, approval, agent, AgentSession, knowledge, vault, audit, or usage. This includes their ownership, policy authority, review semantics, trust boundaries, audit meaning, and usage attribution.
+- Deployment placement, storage backend, and release artifacts MUST NOT change the Core semantics of workspace, thread, turn, item, artifact, approval, agent, Worker launch, knowledge, vault, audit, or usage. This includes their ownership, policy authority, review semantics, trust boundaries, audit meaning, and usage attribution.
 - A part inside a Sandbox MUST NOT be the only proof of a stop or of an absence.
 - The environment provider and the Worker Shim MUST converge on desired state from Core and MUST NOT become a second source of admission, placement or lifecycle truth.
 
 ## Relationships To Other Core Aspects
 
-Core Concepts owns the shared product objects and identifier semantics; Identity owns actors, authentication, and membership; Work Model owns user-facing work meaning and, through Agent Workflow, workflow progression; Runtime Model and AgentSession own execution lifecycle and continuity; Communication owns command, event, streaming, and transport bindings; Storage owns persistence and data-source boundaries.
+Core Concepts owns the shared product objects and identifier semantics; Identity owns actors, authentication, and membership; Work Model owns user-facing work meaning and, through Agent Workflow, workflow progression; Runtime Model owns execution lifecycle and continuity; Communication owns command, event, streaming, and transport bindings; Storage owns persistence and data-source boundaries.
 
 Agent Supply owns selectable agent profiles and readiness; Mediation owns governed runtime capability supply; Policy, Sandbox, and Vault own authorization, containment, and credential boundaries; Knowledge and Evidence own their respective workspace services and records.
 

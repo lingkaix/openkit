@@ -29,13 +29,13 @@ Authored composition precedes resolution. One Server-supplied Agent Manifest may
 
 Agent catalogs are workspace-visible selection surfaces, not runtime launch manifests.
 
-Skills are independently versioned behavior resources: their exact content and provenance must remain selectable, comparable, and recoverable independently of a distribution package. Agent Plugins supplies a public packaging and declaration format for grouped Skill and MCP installation and management; a package is not another authored setup or runtime authority. Import changes catalog availability, while explicit setup selection and current authorization decide what reaches a worker. Selected internal Core roles may consume these same behavior resources through trusted entry-path assembly; they do not become worker supply or acquire an AgentSession. Loading Skill context and invoking MCP or CLI are distinct, and the latter requires an admitted capability or execution path under [Mediation](mediation.md). Catalog presence cannot widen a running role's fixed Tool set, scope, or authority. Resolution preserves exact component versions and source membership, and native adaptation cannot activate undeclared package behavior or bypass the governed MCP route.
+Skills are independently versioned behavior resources: their exact content and provenance must remain selectable, comparable, and recoverable independently of a distribution package. Agent Plugins supplies a public packaging and declaration format for grouped Skill and MCP installation and management; a package is not another authored setup or runtime authority. Import changes catalog availability, while explicit setup selection and current authorization decide what reaches a worker. Selected internal Core roles may consume these same behavior resources through trusted entry-path assembly; they do not become worker supply or acquire a Sandbox participant. Loading Skill context and invoking MCP or CLI are distinct, and the latter requires an admitted capability or execution path under [Mediation](mediation.md). Catalog presence cannot widen a running role's fixed Tool set, scope, or authority. Resolution preserves exact component versions and source membership, and native adaptation cannot activate undeclared package behavior or bypass the governed MCP route.
 
 Agent Manifests should describe required supply without embedding secret values, absolute local paths, provider-native payloads, or adapter-private launch details.
 
 Runtime capability access belongs to `mediation.md`; agent supply may declare which capability categories an agent needs, but it does not own agent capability routing, gateway projection, or metering semantics.
 
-AgentSessions materialize resolved supply into live or resumable runtime continuity; agent supply does not own session lifecycle.
+[Runtime Model](runtime-model.md#worker-continuity) owns Worker continuity. Each launch uses its resolved supply.
 
 ## Scope
 
@@ -229,7 +229,7 @@ Examples:
 
 ## Resolution
 
-Core selects exactly one current `AgentManifest`, one Workspace binding when present, one nested profile, and applicable User preference before starting an AgentSession. Those authored inputs form one composed authored setup. Catalogs, grants, policy, request context, runtime proof, and materialization then resolve references, validate, or restrict that setup; they never supply a missing authored requirement or create another setup authority.
+Core selects exactly one current `AgentManifest`, one Workspace binding when present, one nested profile, and applicable User preference before starting a Worker. Those authored inputs form one composed authored setup. Catalogs, grants, policy, request context, runtime proof, and materialization then resolve references, validate, or restrict that setup; they never supply a missing authored requirement or create another setup authority.
 
 Conceptual layers:
 
@@ -243,7 +243,7 @@ one selected AgentManifest plus Workspace binding, nested profile, and User pref
   -> immutable launch package
 ```
 
-The resolved result is captured in one immutable launch package used to initialize an AgentSession.
+The resolved result is captured in one immutable launch package used to initialize a Worker.
 
 `Agent Environment Package` (AEP) is the name of that immutable launch package in its current realization for the first-party resource platform. An AEP is a resolved, immutable record that binds one exact worker launch to its lineage, runtime, Workspace inputs, supplied resources, governed access, and backend requirements. An AEP is an output of resolution and is never an authored setup. A material change to supply, Policy, Workspace inputs, or the request produces a new AEP. An external platform MAY consume another representation of the same launch package, and that representation MUST preserve the same authority chain. The [Core owners decision](legacy:docs/decisions/20261116-core_owners_for_vision_mechanisms.md) records why Core names this term.
 
@@ -255,7 +255,7 @@ Materialization converts the immutable launch package into a governed runtime en
 
 Generated native files are outputs, not the canonical agent setup source.
 
-Core should be able to explain which setup source and resolution inputs produced an AgentSession, even if the runtime-native materialization is adapter-specific.
+Core should be able to explain which setup source and resolution inputs produced a Worker launch, even if the runtime-native materialization is adapter-specific.
 
 ## Workspace Repository Supply
 

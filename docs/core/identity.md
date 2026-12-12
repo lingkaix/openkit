@@ -45,7 +45,7 @@ User is also the subject of personal persistent preferences. A personal Agent, p
 
 `Role` is a named membership or policy grouping. Role semantics belong to permission policy.
 
-`AuthSession` is a client or login session. OpenKit-authored records must not call this concept just `Session`, to avoid collision with `AgentSession` and other session-like concepts.
+`AuthSession` is a client or login session. OpenKit-authored records must not call this concept just `Session`, to avoid collision with `ChannelSession` and other session-like concepts.
 
 `Token` is a credential used by a client, integration, automation, agent, or bridge to authenticate to Core or another OpenKit service.
 
@@ -175,7 +175,7 @@ The canonical owner must also have active membership. Ownership is stored once a
 - Workspace owner transfer MUST preserve workspace identity and history.
 - Workspace-scoped human, agent, automation, and integration actions MUST preserve an `ActorRef` when attribution is required to explain who or what caused them.
 - Credential scope, token binding, applicable membership or a currently usable administrator credential, and current permission MUST be evaluated at request time. For an ordinary caller, no one fact is sufficient by itself. The administrator eligibility rule does not make a revoked, expired, or read-only credential sufficient, and it does not skip a per-effect authority object.
-- OpenKit-authored prose and concept names MUST use `AuthSession`, `AgentSession`, `ChannelSession`, or another prefixed term instead of the bare word Session. Audit `credentialKind` and the request actor's `kind` use the wire values `local`, `session`, and `token`. The value `session` is the syntax-required AuthSession discriminator defined with those values in `docs/core/evidence.md`. It does not name a bare Session concept.
+- OpenKit-authored prose and concept names MUST use `AuthSession`, `ChannelSession`, or another prefixed term instead of the bare word Session. Audit `credentialKind` and the request actor's `kind` use the wire values `local`, `session`, and `token`. The value `session` is the syntax-required AuthSession discriminator defined with those values in `docs/core/evidence.md`. It does not name a bare Session concept.
 - Raw token secret material MUST NOT be exposed after issuance through identity records, item payloads, audit records, or protocol summaries.
 - Automation and integration identities MUST remain distinguishable from trigger sources.
 - A User preference MUST remain attributable to one User and, when Workspace-dependent, one Workspace; it MUST NOT mutate or impersonate Workspace-shared or Server configuration.

@@ -133,7 +133,7 @@ Subject context may include:
 - deployment administrator
 - agent
 - profile
-- AgentSession
+- Worker launch
 - automation
 - runtime mediation service
 - external integration
@@ -155,7 +155,7 @@ Examples:
 - use vault reference
 - read knowledge
 - write proposed knowledge
-- start AgentSession
+- start a Worker
 - approve escalation
 
 ## Resource
@@ -189,7 +189,7 @@ Examples:
 - current membership status and Policy facts
 - token scope and Workspace binding
 - agent identity
-- AgentSession status
+- participant state and current Turn occupancy
 - turn status
 - approval state
 - requested sandbox mode
