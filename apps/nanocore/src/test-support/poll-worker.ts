@@ -1,4 +1,3 @@
-import { nanoHostBackendSessionId } from '../runtime/nanohost-effect-identity.js';
 import { openNanoHostAgentSessionBinding } from '../runtime/nanohost-harness.js';
 import type { CoreSchedulerQueueEntry } from '../scheduler-records.js';
 import type { CoreDb } from '../storage/db.js';
@@ -64,7 +63,7 @@ export async function startTestPollWorker(
     attemptId,
     target,
     imageDigest,
-    backendSessionId: nanoHostBackendSessionId(sandboxRuntimeId, packageSnapshotId),
+    backendSessionId: sandboxRuntimeId,
     now: () => timestamp,
   });
   mutateAdmittedTestNanoHost(db, (sqlite) => {

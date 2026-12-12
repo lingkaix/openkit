@@ -48,7 +48,6 @@ import { schedulerFixtureInput } from '../test-support/scheduler-admissions.js';
 import { readAdmittedTestNanoHostRefusing } from '../test-support/tail-port-a.js';
 import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import { EXECUTION_ATTEMPT_BUDGET_MS } from './execution-attempt-records.js';
-import { nanoHostBackendSessionId } from './nanohost-effect-identity.js';
 import {
   copyNanoHostMeasuredHarnessIdentity,
   createNanoHostHarnessRuntime,
@@ -4604,7 +4603,7 @@ async function seedSubmittedAttempt(
     identity: {
       agentSessionId: testEntityId('as', `agent-session-${index}`),
       backendKind: 'openshell',
-      backendSessionId: nanoHostBackendSessionId(incarnation, `package-snapshot-${index}`),
+      backendSessionId: incarnation,
       deploymentId: 'deployment-a1',
       packageSnapshotId: `package-snapshot-${index}`,
       runtimeTargetId: 'nanohost-a1',
