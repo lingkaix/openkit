@@ -4,7 +4,7 @@ import { and, eq } from 'drizzle-orm';
 import { drizzle } from 'drizzle-orm/better-sqlite3';
 import { readGoalState } from '../runtime/goal-native.js';
 import { getWorkspaceProductReadHandle } from './control-store-product-records.js';
-import type { WorkspaceDb } from './db.js';
+import type { WorkspaceDb } from './lifecycle-commit-p03.js';
 import { readDurableOriginalCommitByKey } from './lifecycle-commit-p03.js';
 import type { SandboxTurnAdmission } from './sandbox-turn-admission-codecs.js';
 import { controlThreads, controlTurns } from './schema/work-product.js';
