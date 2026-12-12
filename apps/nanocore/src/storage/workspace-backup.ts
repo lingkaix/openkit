@@ -1218,7 +1218,6 @@ function graph(
       const workspace = reader.get('workspace', workspaceId);
       if (!workspace || workspace.record.id !== workspaceId) refuse('invalid-database');
       if (
-        workspace.record.status !== 'active' ||
         db
           .prepare(
             "SELECT json_extract(record_json, '$.movedOut') FROM control_workspaces WHERE id=?"

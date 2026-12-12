@@ -173,7 +173,6 @@ function fixture() {
       schemaVersion: 1,
       id: owner.workspaceId,
       kind: 'general',
-      status: 'active',
       createdAt: ts,
       updatedAt: ts,
     })

@@ -318,6 +318,7 @@ import {
   resolveDataRootPath,
   workspaceDbPath,
   workspaceGenerationPath,
+  workspaceProductStatus,
 } from '../storage/fs-layout.js';
 import {
   pendingPlanStagePath,
@@ -3231,6 +3232,7 @@ export class FsStore {
       };
       return {
         ...system,
+        status: workspaceProductStatus(root, workspaceId),
         name: config.workspace.name,
         get counts() {
           return readCounts();
@@ -3319,10 +3321,11 @@ export class FsStore {
     input: {
       name?: WorkspaceRecord['name'] | undefined;
       kind?: WorkspaceRecord['kind'] | undefined;
-      status?: WorkspaceRecord['status'] | undefined;
     }
   ): Promise<WorkspaceRecord> {
     const scope = this.dataRoot ? this.nativeScope({ kind: 'workspace', workspaceId }) : undefined;
+    if ('status' in input)
+      throw new Error('Use the Workspace lifecycle owner to archive or unarchive.');
     const previous = scope ? readNativeProduct(scope, 'workspace', workspaceId) : undefined;
     const workspace = {
       ...this.getWorkspace(workspaceId),
@@ -3332,7 +3335,6 @@ export class FsStore {
       ...workspace,
       name: input.name ?? workspace.name,
       kind: input.kind ?? workspace.kind,
-      status: input.status ?? workspace.status,
       updatedAt: now(),
     };
     if (this.dataRoot) {

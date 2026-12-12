@@ -19,8 +19,9 @@ import { KernelCommandError } from '../generative-kernel/errors.js';
 import { shutdownControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
 import { openWorkspaceDb } from '../storage/db.js';
 import { applyScopedMigrations } from '../storage/migrate.js';
-import { createDemoStore } from '../test-support/demo-store.js';
+import { createDemoStore, DEMO_WORKSPACE_ID } from '../test-support/demo-store.js';
 import { testEntityId } from '../test-support/entity-ids.js';
+import { publishLocalTestWorkspace } from '../test-support/store.js';
 import {
   type GenerativeUiCommandContext,
   getGenerativePresentation,
@@ -83,6 +84,7 @@ async function createContext(requestId = randomUUID()): Promise<
 > {
   const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-generative-ui-'));
   const store = await createDemoStore({ dataRoot });
+  publishLocalTestWorkspace(dataRoot, DEMO_WORKSPACE_ID);
   const workspaceDb = openWorkspaceDb(dataRoot, 'ws_00000000-0000-7000-8000-000000000001');
   applyScopedMigrations(workspaceDb);
   return {

@@ -24,15 +24,15 @@ import { openCoreDb, openUserDb, openWorkspaceDb } from '../storage/db.js';
 import { workspaceDbPath } from '../storage/fs-layout.js';
 import { applyMigrations, applyScopedMigrations } from '../storage/migrate.js';
 import { settleStagedServerWorkCommand } from '../storage/server-work-command.js';
-import { ensureLocalUser } from '../test-support/local-user.js';
+import { ensureLocalUser, FIXTURE_LOCAL_USER_ID } from '../test-support/local-user.js';
 import { openTestServerWork } from '../test-support/server-work-store.js';
-import { initializeTestCore } from '../test-support/store.js';
+import { initializeTestCore, publishLocalTestWorkspace } from '../test-support/store.js';
 import { scanDailyKnowledgeMaintenance } from './knowledge-maintenance-schedule.js';
 import { NotebookError } from './notebook.js';
 import { runUserMemoryMaintenanceCommand } from './user-memory-agent-maintenance.js';
 
 const timestamp = '2026-10-20T12:00:00.000Z';
-const userId = allocateEntityId('usr');
+const userId = FIXTURE_LOCAL_USER_ID;
 
 /** Runs the actual owner on a real worker connection; test setup finishes before native writing starts. */
 function fixture(kind: 'workspace' | 'user' = 'workspace') {
@@ -43,6 +43,7 @@ function fixture(kind: 'workspace' | 'user' = 'workspace') {
   const db = openWorkspaceDb(root, workspaceId);
   applyScopedMigrations(db);
   db.sqlite.close();
+  publishLocalTestWorkspace(root, workspaceId);
   const require = createRequire(import.meta.url);
   const loader = pathToFileURL(require.resolve('tsx/esm/api')).href;
   const modules = {
@@ -64,7 +65,7 @@ function fixture(kind: 'workspace' | 'user' = 'workspace') {
       db.sqlite.transaction(() => applyControlProducts(db.sqlite,
         {kind:'workspace', workspaceId:workerData.workspaceId}, [{kind:'workspace',expectedRevision:0,record:{
           schemaVersion:1,id:workerData.workspaceId,kind:workerData.kind === 'user' ? 'personal' : 'general',
-          status:'active',createdAt:workerData.timestamp,updatedAt:workerData.timestamp
+          createdAt:workerData.timestamp,updatedAt:workerData.timestamp
         }}], [])).immediate();
       parentPort.on('message', ({ id, action, input, sql }) => {
         try {

@@ -20,10 +20,19 @@ function metadata() {
 }
 
 /** Workspace system metadata; authored configuration and other families keep their current owners. */
-export const controlWorkspaces = sqliteTable('control_workspaces', {
-  id: text('id').primaryKey().notNull(),
-  ...metadata(),
-});
+export const controlWorkspaces = sqliteTable(
+  'control_workspaces',
+  {
+    id: text('id').primaryKey().notNull(),
+    ...metadata(),
+  },
+  (table) => [
+    check(
+      'control_workspaces_metadata_check',
+      sql`json_type(${table.recordJson}, '$.status') IS NULL`
+    ),
+  ]
+);
 
 /** Workspace and Server Thread metadata; a Server Thread has no invented Workspace. */
 export const controlThreads = sqliteTable(

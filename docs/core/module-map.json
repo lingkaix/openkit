@@ -228,7 +228,12 @@
         {
           "id": "P40",
           "path": "apps/nanocore/src/storage/fs-layout.ts",
-          "exports": ["workspaceDbPath", "workspaceGenerationPath"]
+          "exports": [
+            "workspaceDbPath",
+            "workspaceGenerationPath",
+            "isActiveWorkspaceGeneration",
+            "workspaceProductStatus"
+          ]
         }
       ]
     },

@@ -205,7 +205,7 @@ CREATE TABLE `control_workspaces` (
   `id` text PRIMARY KEY NOT NULL,
   `schema_version` integer NOT NULL CHECK (`schema_version` = 1),
   `revision` integer NOT NULL CHECK (`revision` > 0),
-  `record_json` text NOT NULL CHECK (json_valid(`record_json`))
+  `record_json` text NOT NULL CHECK (json_valid(`record_json`) AND json_type(`record_json`, '$.status') IS NULL)
 );
 --> statement-breakpoint
 CREATE TABLE `evaluation_candidate_sets` (

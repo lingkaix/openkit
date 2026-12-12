@@ -94,6 +94,7 @@ export const StoredWorkspaceV1Schema = z
     schemaVersion: z.literal(RETAINED_FORMAT_VERSION),
     ...StoredWorkspacePayloadV1Shape,
   })
+  .omit({ status: true })
   .strip();
 
 /** Retained fetch observations keep their original classification predicates and descriptive tolerance. */

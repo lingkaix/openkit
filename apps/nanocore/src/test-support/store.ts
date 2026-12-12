@@ -33,6 +33,8 @@ import { readDurableOriginalCommitByKey } from '../storage/lifecycle-commit-p03.
 import { applyMigrations, applyScopedMigrations } from '../storage/migrate.js';
 import { vaultInjectionReceipts } from '../storage/schema/index.js';
 import { nativeProductScope } from '../storage/workspace-file-records.js';
+import { ensureLocalUser } from './local-user.js';
+import { recordWorkspaceOwnerMembership } from './workspace-membership.js';
 
 export { closeWorkspaceProductReadHandles, shutdownControlStoreWorkerClient };
 
@@ -495,4 +497,14 @@ export function setTestTurnTriggerActor(
       restore.close();
     }
   };
+}
+
+/** Publish the local fixture's selected Workspace before testing a native writer. */
+export function publishLocalTestWorkspace(dataRoot: string, workspaceId: string): void {
+  const coreDb = createTestCoreDb(dataRoot);
+  try {
+    recordWorkspaceOwnerMembership({ coreDb, workspaceId, ownerUserId: ensureLocalUser(coreDb) });
+  } finally {
+    closeTestCoreDb(coreDb);
+  }
 }

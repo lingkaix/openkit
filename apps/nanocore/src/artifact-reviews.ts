@@ -56,7 +56,7 @@ import {
 } from './storage/control-store-products.js';
 import { getControlStoreWorkerClient } from './storage/control-store-worker-client.js';
 import type { WorkspaceDb } from './storage/db.js';
-import { resolveDataRootPath } from './storage/fs-layout.js';
+import { isActiveWorkspaceGeneration, resolveDataRootPath } from './storage/fs-layout.js';
 import { projectTurnEventRequestId } from './storage/retained-work-events-v1.js';
 import type { artifactReviews } from './storage/schema/artifact-reviews.js';
 import { nativeProductScope } from './storage/workspace-file-records.js';
@@ -1350,7 +1350,7 @@ export function applyControlReviewCommand(
     throw new IdempotencyKeyConflictError();
   const owner = { kind: 'workspace' as const, workspaceId: db.workspaceId };
   const workspace = readProduct(db.sqlite, owner, 'workspace', db.workspaceId);
-  if (workspace?.record.status !== 'active')
+  if (!workspace || !isActiveWorkspaceGeneration(db.dataRoot, db.workspaceId, db.sqlite.name))
     throw reviewError('stale', 'Review Workspace is unavailable.');
   let responseId: string;
   let result: ControlReviewCommandResult;

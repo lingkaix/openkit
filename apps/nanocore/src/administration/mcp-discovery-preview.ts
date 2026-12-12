@@ -21,7 +21,7 @@ import {
   ControlStoreWorkerError,
   getControlStoreWorkerClient,
 } from '../storage/control-store-worker-client.js';
-import { resolveDataRootPath } from '../storage/fs-layout.js';
+import { isActiveWorkspaceGeneration, resolveDataRootPath } from '../storage/fs-layout.js';
 import { isTargetIssuedEffectAuthority } from '../storage/workspace-import-authority.js';
 import { isCurrentServerMcpMaterial } from '../vault/server-mcp-authority.js';
 import { recordVaultAuditEvent as recordServerAuditEvent } from '../vault/vault-admin-audit-events.js';
@@ -59,10 +59,9 @@ export async function previewMcpDiscovery(
     const current = () => {
       currentAdmin();
       if (workspaceId) {
-        const workspace = dependencies.store?.getWorkspace(workspaceId);
         if (
-          !workspace ||
-          workspace.status !== 'active' ||
+          !isActiveWorkspaceGeneration(dataRoot, workspaceId) ||
+          !dependencies.store?.getWorkspace(workspaceId) ||
           !authorizeWorkspace(coreDb, actor, workspaceId, {
             policyOperation: 'workspace.read',
             mutating: false,

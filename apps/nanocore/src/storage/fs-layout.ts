@@ -487,7 +487,7 @@ export function workspaceFileDbPath(workspaceRoot: string, workspaceId: string):
 type WorkspaceGenerationReader = (
   dataRoot: string,
   workspaceId: string
-) => { readonly generation: number | null } | undefined;
+) => { readonly generation: number | null; readonly state: string } | undefined;
 
 let readSelectedWorkspaceGeneration: WorkspaceGenerationReader | undefined;
 
@@ -496,6 +496,41 @@ export function bindWorkspaceGenerationReader(read: WorkspaceGenerationReader): 
   if (readSelectedWorkspaceGeneration && readSelectedWorkspaceGeneration !== read)
     throw new Error('Workspace generation reader already has an owner.');
   readSelectedWorkspaceGeneration = read;
+}
+
+/**
+ * The public two-value view describes the selected Workspace. A private image has
+ * no published lifecycle. This projection never authorizes use of the Workspace.
+ */
+export function workspaceProductStatus(
+  workspaceRoot: string,
+  workspaceId: string
+): 'active' | 'archived' {
+  const dataRoot = dirname(dirname(workspaceRoot));
+  return workspaceRoot === join(dataRoot, 'workspaces', workspaceId) &&
+    readSelectedWorkspaceGeneration?.(dataRoot, workspaceId)?.state === 'archived'
+    ? 'archived'
+    : 'active';
+}
+
+/** Check the Core selection at the point of use, including the generation of a borrowed file. */
+export function isActiveWorkspaceGeneration(
+  dataRoot: string,
+  workspaceId: string,
+  databasePath?: string
+) {
+  const current = readSelectedWorkspaceGeneration?.(dataRoot, workspaceId);
+  return (
+    current?.state === 'active' &&
+    current.generation !== null &&
+    (databasePath === undefined ||
+      resolve(databasePath) ===
+        workspaceGenerationPath(
+          resolve(dataRoot, 'workspaces', workspaceId),
+          workspaceId,
+          current.generation
+        ))
+  );
 }
 
 /** Interprets a missing registry only for private provisioning or an isolated portable image. */

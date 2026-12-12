@@ -20,7 +20,11 @@ import {
   isControlWorkerReply,
 } from '../storage/control-store-worker-protocol.js';
 import { createDemoStore, DEMO_THREAD_ID, DEMO_WORKSPACE_ID } from '../test-support/demo-store.js';
-import { closeTestCoreDb, createTestWorkspaceDb } from '../test-support/store.js';
+import {
+  closeTestCoreDb,
+  createTestWorkspaceDb,
+  publishLocalTestWorkspace,
+} from '../test-support/store.js';
 import {
   type GenerativeUiCommandContext,
   listExportableGenerativePresentations,
@@ -143,6 +147,7 @@ describe('native Generative UI publication', () => {
     interception.gate = new SharedArrayBuffer(5 * Int32Array.BYTES_PER_ELEMENT);
     const gate = new Int32Array(interception.gate);
     const store = await createDemoStore({ dataRoot });
+    publishLocalTestWorkspace(dataRoot, DEMO_WORKSPACE_ID);
     const workspaceDb = createTestWorkspaceDb(dataRoot, DEMO_WORKSPACE_ID);
     const requestId = randomUUID();
     const context: GenerativeUiCommandContext = {
@@ -274,6 +279,7 @@ describe('native Generative UI publication', () => {
     interception.gate = new SharedArrayBuffer(5 * Int32Array.BYTES_PER_ELEMENT);
     const gate = new Int32Array(interception.gate);
     const store = await createDemoStore({ dataRoot });
+    publishLocalTestWorkspace(dataRoot, DEMO_WORKSPACE_ID);
     const workspaceDb = createTestWorkspaceDb(dataRoot, DEMO_WORKSPACE_ID);
     const requestId = randomUUID();
     const context: GenerativeUiCommandContext = {

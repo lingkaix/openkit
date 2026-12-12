@@ -124,7 +124,7 @@ import {
 } from './control-store-worker-client.js';
 import type { CoreDb, UserDb, WorkspaceDb } from './db.js';
 import { insertExternalTriggerAdmission } from './external-trigger-admissions.js';
-import { readDataRootLayoutMarker } from './fs-layout.js';
+import { isActiveWorkspaceGeneration, readDataRootLayoutMarker } from './fs-layout.js';
 import {
   applyNativeRecurringWork,
   findRecurringAutomationFromDb,
@@ -917,7 +917,8 @@ function admitKnowledgeWork(
       ? readProduct(db.sqlite, owner, 'workspace', owner.workspaceId)
       : undefined;
   if (
-    (owner.kind === 'workspace' && workspace?.record.status !== 'active') ||
+    (db.scope === 'workspace' &&
+      (!workspace || !isActiveWorkspaceGeneration(db.dataRoot, db.workspaceId, db.sqlite.name))) ||
     (input.ownerScope.kind === 'user' &&
       input.purpose === 'maintenance' &&
       workspace?.record.kind !== 'personal')

@@ -23,7 +23,7 @@ import {
   prepareControlItemAppend,
 } from '../storage/control-store-products.js';
 import type { WorkspaceDb } from '../storage/db.js';
-import { workspaceDbPath } from '../storage/fs-layout.js';
+import { isActiveWorkspaceGeneration, workspaceDbPath } from '../storage/fs-layout.js';
 import { prepareRetainedProductJson } from '../storage/immutable-content.js';
 import {
   ControlGenerativePresentationSchema,
@@ -81,7 +81,8 @@ export async function prepareControlGenerativePresentation(
     !['pending', 'running'].includes(String(head.record.status)) ||
     !thread ||
     thread.record.status === 'archived' ||
-    workspace?.record.status !== 'active'
+    !workspace ||
+    !isActiveWorkspaceGeneration(db.dataRoot, db.workspaceId, db.sqlite.name)
   )
     throw new ControlProductPreconditionError();
   const messages = JSON.stringify(p.messages);

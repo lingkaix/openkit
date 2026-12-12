@@ -201,6 +201,7 @@ import {
   workspaceDbPath,
   workspaceFileDbPath,
   workspaceGenerationPath,
+  workspaceProductStatus,
 } from './fs-layout.js';
 import { isPendingPlanStageName, readImmutableProductJson } from './immutable-content.js';
 import { StoredServerEventV1Schema } from './retained-server-work-v1.js';
@@ -2579,6 +2580,7 @@ export function loadWorkspace(
   );
   const workspace = WorkspaceRecordSchema.parse({
     ...workspaceRecord,
+    status: workspaceProductStatus(workspaceRoot, workspaceId),
     name: workspaceConfig.workspace.name,
     counts: {
       threadCount: threads.length,
@@ -2670,7 +2672,7 @@ export function writeWorkspaceConfiguration(
  * @returns System-owned Workspace record without editable or derived fields.
  */
 export function projectWorkspaceSystemRecord(workspace: WorkspaceRecord) {
-  const { name: _name, counts: _counts, ...record } = workspace;
+  const { name: _name, counts: _counts, status: _status, ...record } = workspace;
   const known = WorkspaceSystemRecordSchema.parse(record);
   return preserveDescriptiveRecord(record, known, known) as typeof known;
 }
