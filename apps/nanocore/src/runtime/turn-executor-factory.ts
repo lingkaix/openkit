@@ -8201,10 +8201,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
             !preparation.proof &&
             attempt.terminalCause === 'restart-interrupted' &&
             attempt.deadline === null &&
-            attempt.disposition === 'accepted' &&
-            !this.coreDb.sqlite
-              .prepare('SELECT 1 FROM control_executions WHERE id=?')
-              .get(attempt.attemptId)
+            attempt.disposition === 'accepted'
           ) {
             return (
               drizzle(owner.sqlite).get<{ released: number }>(

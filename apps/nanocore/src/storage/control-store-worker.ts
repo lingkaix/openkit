@@ -2383,13 +2383,18 @@ function applyNanoHostOwnerMutation(
                 retireUnusedSandboxTurnReservation(
                   sqlite,
                   { ...attempt, dbGeneration: file.generation, timestamp: input.timestamp },
-                  (revision) =>
+                  (reservation) =>
                     workLifecycleOwner.wasSandboxTurnNeverAdmitted(
                       workspace,
                       attempt.turnId,
                       attempt.threadId,
-                      revision
-                    )
+                      reservation.expectedTurnRevision
+                    ) &&
+                    // Closing fences new grants. Check the original before recording the BIND release.
+                    (reservation.kind === 'join' ||
+                      !coreDb.sqlite
+                        .prepare('SELECT 1 FROM control_executions WHERE id=?')
+                        .get(attempt.attemptId))
                 )
               )
               .deferred()

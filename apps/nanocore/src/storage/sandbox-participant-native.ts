@@ -19,7 +19,10 @@ import {
   readIdleParticipantForRun,
   readParticipantRunReservation,
 } from './sandbox-turn-admission.js';
-import { SandboxTurnAdmissionSchema } from './sandbox-turn-admission-codecs.js';
+import {
+  type SandboxTurnAdmission,
+  SandboxTurnAdmissionSchema,
+} from './sandbox-turn-admission-codecs.js';
 
 const DEFAULT_IDLE_TTL_MS = 300_000;
 
@@ -311,7 +314,7 @@ export function retireUnusedSandboxTurnReservation(
     readonly dbGeneration: number;
     readonly timestamp: string;
   },
-  neverAdmitted: (revision: number) => boolean
+  neverAdmitted: (reservation: SandboxTurnAdmission) => boolean
 ): boolean {
   if (!db.inTransaction)
     throw new Error('Boot reservation cleanup requires its Native transaction.');
@@ -343,7 +346,7 @@ export function retireUnusedSandboxTurnReservation(
     original.incarnationId !== member.incarnationId ||
     original.harnessInstanceId !== member.harnessId ||
     original.bindingId !== member.bindingId ||
-    !neverAdmitted(original.expectedTurnRevision)
+    !neverAdmitted(original)
   )
     return false;
   if (original.kind === 'bind') {
