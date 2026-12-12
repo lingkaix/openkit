@@ -43,6 +43,7 @@ import { FileStorageAdmission } from './src/storage/artifacts/file-admission.js'
 import { shutdownControlStoreWorkerClient } from './src/storage/control-store-worker-client.js';
 import { openCoreDb, openWorkspaceDb } from './src/storage/db.js';
 import { applyMigrations } from './src/storage/migrate.js';
+import { readThreadResumeProof } from './src/storage/work-turn-admission-read.js';
 import {
   readAdmittedTestNanoHostSettled,
   testNanoHostRecoveryJoins,
@@ -67,9 +68,10 @@ import { observeNativeTaskStartup } from './src/test-support/native-task-admissi
 import { operationRequest } from './src/test-support/operation-request.js';
 import { TEST_WORKER_RELEASE_IDENTITY } from './src/test-support/release-identity.js';
 import {
+  createStockDetachedWriterHost,
   stockCreateReceipt,
-  stockExactStopProof,
   TEST_NANOHOST_PHYSICAL_EPOCH,
+  withStockIdleDeleteReception,
 } from './src/test-support/stock-nanohost-peer.js';
 import { recordWorkspaceOwnerMembership } from './src/test-support/workspace-membership.js';
 
@@ -244,6 +246,7 @@ export async function assertCapturedOutcome(
   let liveCaptureCount = 0;
   const sandboxSessionRoot = join(dataRoot, 'sandbox-sessions');
   let liveFilePath = '';
+  const detachedHost = createStockDetachedWriterHost(coreDb);
   const nanoHostSessionDispatch: NanoHostSessionDispatch = {
     async effect(
       requestOrConnection: object,
@@ -326,8 +329,9 @@ export async function assertCapturedOutcome(
         };
       }
       if (request.kind === 'bridge.close') return { state: 'closed' };
+      if (request.kind === 'storage.inspect') return detachedHost.inspect(request);
       if (request.kind === 'sandbox.delete') {
-        return stockExactStopProof(request.input, TEST_NANOHOST_PHYSICAL_EPOCH);
+        return detachedHost.deleted(request, TEST_NANOHOST_PHYSICAL_EPOCH);
       }
       throw new Error(`Unexpected NanoHost effect: ${request.kind}`);
     },
@@ -353,7 +357,7 @@ export async function assertCapturedOutcome(
     readRuntimeConfig: () => runtimeConfigManager.current(),
     env: {},
     nanoHostRecovery: testNanoHostRecoveryJoins(nanoHostStorage),
-    nanoHostSessionDispatch,
+    nanoHostSessionDispatch: withStockIdleDeleteReception(coreDb, nanoHostSessionDispatch),
     store,
     workerControlGateway,
   });
@@ -383,7 +387,7 @@ export async function assertCapturedOutcome(
     coreDb,
     dataRoot,
     nanoHostStorage,
-    nanoHostSessionDispatch,
+    nanoHostSessionDispatch: withStockIdleDeleteReception(coreDb, nanoHostSessionDispatch),
     runtimeConfigManager,
     store,
     workerControlGateway,
@@ -478,12 +482,13 @@ export async function assertCapturedOutcome(
     );
   };
   const driveTask = async (blocked: boolean) => {
-    if (blocked) {
+    {
       const opened = await dispatchNext('session.open');
+      if (!blocked) expect(opened.command.body.resume).toMatchObject({ digest: 'b'.repeat(64) });
       await settle(opened, {
         maxActiveTurns: opened.command.body.maxActiveTurns,
-        nativeHandleDigest: null,
-        nativeHandleState: 'pending',
+        nativeHandleDigest: blocked ? null : 'b'.repeat(64),
+        nativeHandleState: blocked ? 'pending' : 'ready',
         state: 'open',
       });
     }
@@ -796,7 +801,19 @@ export async function assertCapturedOutcome(
     }
     expect(durableTurn.status).toBe('completed');
     if ('outcome' in firstTask) expect(firstTask.outcome).toBe('accepted');
-    expect(store.getAgentSession(firstRun.agentSessionId).status).toBe('idle');
+    expect(store.getTurnLineage(durableTurn)?.launchId).toBe(firstRun.agentSessionId);
+    const history = openWorkspaceDb(dataRoot, workspaceIdForOwner(durableTurn.owner));
+    try {
+      expect(
+        readThreadResumeProof(history.sqlite, history.workspaceId, durableTurn.threadId)
+      ).toMatchObject({
+        turnId: durableTurn.id,
+        launchId: firstRun.agentSessionId,
+        nativeHandleDigest: 'b'.repeat(64),
+      });
+    } finally {
+      history.sqlite.close();
+    }
     expect(
       store
         .listCommandRequests()
@@ -1029,9 +1046,9 @@ export async function assertCapturedOutcome(
           }
         )
       );
-      const [userResponse, resumed] = await Promise.all([user, driveTask(false)]);
+      const userResponse = await user;
       expect(userResponse.status, await userResponse.clone().text()).toBe(202);
-      continuation = resumed;
+      continuation = await driveTask(false);
       const delivered = readPendingRequest(reviewDb.sqlite, repositoryApprovalId!)!;
       expect(delivered.delivery).toBe('delivered');
       expect(delivered).toMatchObject({
@@ -1069,7 +1086,7 @@ export async function assertCapturedOutcome(
     }
     expect(responded.status, await responded.clone().text()).toBe(200);
     expect(store.getTurnById(firstTask.turn.id).status).toBe('completed');
-    expect(continuation.agentSessionId).toBe(firstRun.agentSessionId);
+    expect(continuation.agentSessionId).not.toBe(firstRun.agentSessionId);
     const replay = await app.request(
       ...operationRequest(
         'approval.respond',
