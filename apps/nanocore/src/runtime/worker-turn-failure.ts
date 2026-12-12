@@ -106,7 +106,7 @@ export async function rejectAfterWorkerJournal(
 /** Input for idempotently projecting one governed-worker terminal outcome. */
 export interface TerminalizeGovernedWorkerTurnInput {
   /** AgentSession created for the worker, when its write completed. */
-  readonly agentSessionId: string | null;
+  readonly launchId: string | null;
   /** Canonical terminal completion timestamp. */
   readonly completedAt: string;
   /** Stable product diagnostic code. */
@@ -503,7 +503,7 @@ async function readTerminalPublication(
 ): Promise<TerminalTurnPublication | undefined> {
   if (input.publication) return input.publication;
   const dataRoot = input.store.getDataRoot();
-  if (!dataRoot || (!input.agentSessionId && !input.attemptId)) return undefined;
+  if (!dataRoot || (!input.launchId && !input.attemptId)) return undefined;
   const workspaceDb = openAdmittedWorkspaceReadDb(dataRoot, workspaceIdForOwner(turn.owner));
   try {
     if (!workspaceDb.db.get(sql`SELECT 1 FROM control_executions WHERE work_id=${input.turnId}`))

@@ -142,7 +142,7 @@ async function seedMcpBootItem(input: {
           dirname(dirname(workspaceDb.sqlite.name)),
           'runtime',
           'agent-sessions',
-          environmentPackage.scope.agentSessionId,
+          environmentPackage.scope.launchId,
           'aep-snapshots'
         ),
         { force: true, recursive: true }
@@ -150,7 +150,7 @@ async function seedMcpBootItem(input: {
     }
     const call = await startCapabilityCall({
       agentId: 'agent_codex',
-      agentSessionId: environmentPackage.scope.agentSessionId,
+      launchId: environmentPackage.scope.launchId,
       authorityActor: turn.triggerActor,
       callId: input.callId,
       capabilityId: input.capabilityId ?? 'mcp.call-tool',
@@ -176,7 +176,7 @@ async function seedMcpBootItem(input: {
     if (input.nullSnapshotLineage) {
       workspaceDb.sqlite
         .prepare(
-          'UPDATE capability_calls SET agent_session_id = NULL, package_snapshot_id = NULL WHERE call_id = ?'
+          'UPDATE capability_calls SET launch_id = NULL, package_snapshot_id = NULL WHERE call_id = ?'
         )
         .run(call.id);
     }
@@ -333,7 +333,7 @@ describe('post-terminal write admission', () => {
     const store = await createDemoStore({ dataRoot });
     const turn = await seedTurn(store);
     const input = {
-      agentSessionId: 'as_00000000-0000-7b5a-a83a-78d4ea18d1f1',
+      launchId: 'as_00000000-0000-7b5a-a83a-78d4ea18d1f1',
       completedAt: COMPLETED_AT,
       errorCode: 'worker_governance_turn_failed',
       message: 'Worker failed.',
@@ -375,7 +375,7 @@ describe('post-terminal write admission', () => {
       });
       const call = await startCapabilityCall({
         agentId: 'agent_codex',
-        agentSessionId: environmentPackage.scope.agentSessionId,
+        launchId: environmentPackage.scope.launchId,
         authorityActor: turn.triggerActor,
         callId: 'cap_00000000-0000-7093-9d26-a0fb6e745bde',
         capabilityId: 'mcp.call-tool',
@@ -416,7 +416,7 @@ describe('post-terminal write admission', () => {
     try {
       const call = await startCapabilityCall({
         agentId: 'agent_codex',
-        agentSessionId: 'as_00000000-0000-775f-b465-57ce886fa280',
+        launchId: 'as_00000000-0000-775f-b465-57ce886fa280',
         authorityActor: conflictTurn.triggerActor,
         callId: 'cap_00000000-0000-7e5e-b47c-e8154829070d',
         capabilityId: 'mcp.call-tool',

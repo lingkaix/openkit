@@ -70,11 +70,11 @@ export interface ReadRuntimeCleanupViewInput {
 
 /** Only known state and opaque target columns enter the projection, never private payloads. */
 const sourceSelects: Record<Exclude<RuntimeSource, 'execution-attempt'>, string> = {
-  'backend-session': `SELECT attempt_id, workspace_id, thread_id, turn_id, agent_session_id,
+  'backend-session': `SELECT attempt_id, workspace_id, thread_id, turn_id, launch_id,
     state, workspace_handoff_state, physical_cleaned_at, updated_at, runtime_target_id,
     origin_physical_epoch, deployment_id
     FROM worker_backend_sessions ORDER BY attempt_id LIMIT ?`,
-  'harness-handle': `SELECT harness_handle_id, agent_session_id,
+  'harness-handle': `SELECT harness_handle_id, launch_id,
     workspace_id, thread_id, participant_state, occupied_turn_id, cleanup_state, updated_at
     FROM harness_residency ORDER BY harness_handle_id LIMIT ?`,
   'sandbox-runtime': `SELECT sandbox_runtime_id, runtime_target_id, lifecycle_state,
@@ -284,7 +284,7 @@ function projectAttempt(attempt: SchedulerExecutionAttemptRecord) {
     workspace_id: attempt.workspaceId,
     thread_id: attempt.threadId,
     turn_id: attempt.turnId,
-    agent_session_id: attempt.agentSessionId,
+    launch_id: attempt.launchId,
     phase: attempt.phase,
     disposition: attempt.disposition,
     updated_at: attempt.updatedAt,
@@ -372,7 +372,7 @@ function projectKnownFields(
         workspaceId: row.workspace_id,
         threadId: row.thread_id,
         turnId: row.turn_id,
-        agentSessionId: row.agent_session_id,
+        launchId: row.launch_id,
       };
       state = { phase: row.phase, disposition: row.disposition };
       if (row.disposition === 'unknown') reason = 'unavailable';
@@ -385,7 +385,7 @@ function projectKnownFields(
         workspaceId: row.workspace_id,
         threadId: row.thread_id,
         turnId: row.turn_id,
-        agentSessionId: row.agent_session_id,
+        launchId: row.launch_id,
       };
       state = {
         state: row.state,
@@ -410,7 +410,7 @@ function projectKnownFields(
       target = {
         kind: source,
         harnessHandleId: row.harness_handle_id,
-        launchId: row.agent_session_id,
+        launchId: row.launch_id,
         workspaceId: row.workspace_id,
         threadId: row.thread_id,
       };

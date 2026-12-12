@@ -69,7 +69,7 @@ const NON_APP_API_ROUTE_PATTERNS = [
 ];
 const CANONICAL_PATH_PARAMETER_REFS: Record<string, string> = {
   agentId: '#/components/schemas/AgentId',
-  agentSessionId: '#/components/schemas/AgentSessionId',
+  launchId: '#/components/schemas/LaunchId',
   artifactId: '#/components/schemas/ArtifactId',
   threadId: '#/components/schemas/ThreadId',
   turnId: '#/components/schemas/TurnId',
@@ -200,16 +200,16 @@ describe('app api openapi projection', () => {
       'properties.activeSession'
     );
     expect(JSON.stringify(document.components.schemas['thread.dashboard.output'])).not.toContain(
-      'agentSessionId'
+      'launchId'
     );
     expect(JSON.stringify(document.components.schemas['conversation.submit.output'])).not.toContain(
-      'agentSessionId'
+      'launchId'
     );
     expect(JSON.stringify(document.components.schemas['task.start.output'])).not.toContain(
-      'agentSessionId'
+      'launchId'
     );
     expect(JSON.stringify(document.components.schemas['evidence.runtime-list.output'])).toContain(
-      'agentSessionId'
+      'launchId'
     );
     expect(JSON.stringify(document)).not.toContain('"staleSessions"');
     expect(JSON.stringify(document)).not.toContain('restartRuntimeConfigStaleSession');
@@ -657,7 +657,7 @@ describe('app api openapi projection', () => {
     const capabilityUsage = CapabilityUsageResponseSchema.parse({
       capabilityCalls: [
         {
-          agentSessionId: null,
+          launchId: null,
           capabilityId: 'llm.responses',
           completedAt: '2026-07-05T00:00:02.000Z',
           errorCode: null,

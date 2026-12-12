@@ -8,7 +8,7 @@ CREATE TABLE `harness_handle_image_digests` (
 CREATE TABLE `harness_handles` (
 	`harness_handle_id` text PRIMARY KEY NOT NULL,
 	`harness_instance_id` text NOT NULL REFERENCES `harness_instance_records`(`harness_instance_id`) ON DELETE CASCADE,
-	`agent_session_id` text NOT NULL,
+	`launch_id` text NOT NULL,
 	`workspace_id` text NOT NULL,
 	`thread_id` text NOT NULL,
 	`binding_compatibility_key` text NOT NULL,
@@ -184,7 +184,7 @@ CREATE TABLE `worker_backend_sessions` (
 	`workspace_id` text NOT NULL,
 	`thread_id` text NOT NULL,
 	`turn_id` text NOT NULL,
-	`agent_session_id` text NOT NULL,
+	`launch_id` text NOT NULL,
 	`package_snapshot_id` text NOT NULL,
 	`backend_kind` text NOT NULL,
 	`deployment_id` text NOT NULL,
@@ -219,7 +219,7 @@ CREATE TABLE `worker_control_records` (
 	`workspace_id` text NOT NULL,
 	`thread_id` text NOT NULL,
 	`turn_id` text NOT NULL,
-	`agent_session_id` text NOT NULL,
+	`launch_id` text NOT NULL,
 	`package_snapshot_id` text NOT NULL,
 	`request_id` text,
 	`operation` text NOT NULL,
@@ -227,7 +227,7 @@ CREATE TABLE `worker_control_records` (
 	`sequence` integer,
 	`record_json` text NOT NULL,
 	`accepted_at` text NOT NULL, `schema_version` integer DEFAULT 1 NOT NULL,
-	PRIMARY KEY(`agent_session_id`, `package_snapshot_id`, `operation`, `record_key`)
+	PRIMARY KEY(`launch_id`, `package_snapshot_id`, `operation`, `record_key`)
 );
 --> statement-breakpoint
 CREATE TABLE `worker_control_rejected_evidence` (
@@ -235,7 +235,7 @@ CREATE TABLE `worker_control_rejected_evidence` (
 	`workspace_id` text NOT NULL,
 	`thread_id` text NOT NULL,
 	`turn_id` text NOT NULL,
-	`agent_session_id` text NOT NULL,
+	`launch_id` text NOT NULL,
 	`package_snapshot_id` text NOT NULL,
 	`request_id` text,
 	`route` text NOT NULL,
@@ -250,14 +250,14 @@ CREATE TABLE `worker_control_sequence_fingerprints` (
 	`workspace_id` text NOT NULL,
 	`thread_id` text NOT NULL,
 	`turn_id` text NOT NULL,
-	`agent_session_id` text NOT NULL,
+	`launch_id` text NOT NULL,
 	`package_snapshot_id` text NOT NULL,
 	`request_id` text,
 	`operation` text NOT NULL,
 	`sequence` integer NOT NULL,
 	`fingerprint` text NOT NULL,
 	`accepted_at` text NOT NULL,
-	PRIMARY KEY(`agent_session_id`, `package_snapshot_id`, `operation`, `sequence`)
+	PRIMARY KEY(`launch_id`, `package_snapshot_id`, `operation`, `sequence`)
 );
 --> statement-breakpoint
 CREATE TABLE `worker_image_settlements` (
@@ -329,7 +329,7 @@ CREATE TABLE `worker_storage_contributors` (
 	`workspace_id` text NOT NULL,
 	`responsible_user_id` text NOT NULL,
 	`thread_id` text NOT NULL,
-	`reservation_agent_session_id` text,
+	`reservation_launch_id` text,
 	`goal_id` text,
 	`task_id` text,
 	`purpose` text NOT NULL,
@@ -346,7 +346,7 @@ CREATE INDEX sandbox_participants_thread_idx ON sandbox_participants(workspace_i
 CREATE INDEX sandbox_participants_handle_idx ON sandbox_participants(harness_handle_id,harness_instance_id,state);
 --> statement-breakpoint
 CREATE VIEW participant_launches AS
- SELECT p.*, json_extract(c.intent_json,'$.launchId') AS agent_session_id
+ SELECT p.*, json_extract(c.intent_json,'$.launchId') AS launch_id
  FROM sandbox_participants p LEFT JOIN lifecycle_original_commits c
  ON c.original_key='participant-join:'||p.original_launch_ref;
 --> statement-breakpoint
@@ -365,7 +365,7 @@ CREATE VIEW harness_residency AS
     AND json_extract(e.intent_json,'$.dbGeneration')=p.db_generation
     AND json_extract(e.intent_json,'$.workspaceId')=p.workspace_id;
 --> statement-breakpoint
-CREATE UNIQUE INDEX `harness_handles_launch_idx` ON `harness_handles` (`agent_session_id`);
+CREATE UNIQUE INDEX `harness_handles_launch_idx` ON `harness_handles` (`launch_id`);
 --> statement-breakpoint
 CREATE UNIQUE INDEX `harness_instance_records_binding_idx` ON `harness_instance_records` (`harness_binding_ref`);
 --> statement-breakpoint
@@ -383,7 +383,7 @@ CREATE INDEX `sandbox_runtime_records_target_idx` ON `sandbox_runtime_records` (
 --> statement-breakpoint
 CREATE INDEX `worker_backend_sessions_backend_session_idx` ON `worker_backend_sessions` (`backend_session_id`);
 --> statement-breakpoint
-CREATE INDEX `worker_backend_sessions_lineage_idx` ON `worker_backend_sessions` (`workspace_id`,`thread_id`,`turn_id`,`agent_session_id`,`package_snapshot_id`);
+CREATE INDEX `worker_backend_sessions_lineage_idx` ON `worker_backend_sessions` (`workspace_id`,`thread_id`,`turn_id`,`launch_id`,`package_snapshot_id`);
 --> statement-breakpoint
 CREATE UNIQUE INDEX `worker_backend_sessions_package_idx` ON `worker_backend_sessions` (`package_snapshot_id`);
 --> statement-breakpoint
@@ -395,11 +395,11 @@ CREATE INDEX `worker_backend_sessions_state_idx` ON `worker_backend_sessions` (`
 --> statement-breakpoint
 CREATE UNIQUE INDEX `worker_backend_sessions_transient_provider_idx` ON `worker_backend_sessions` (`transient_provider_instance_id`) WHERE `transient_provider_instance_id` IS NOT NULL;
 --> statement-breakpoint
-CREATE INDEX `worker_control_records_scope_idx` ON `worker_control_records` (`workspace_id`,`thread_id`,`turn_id`,`agent_session_id`,`package_snapshot_id`,`operation`,`record_key`);
+CREATE INDEX `worker_control_records_scope_idx` ON `worker_control_records` (`workspace_id`,`thread_id`,`turn_id`,`launch_id`,`package_snapshot_id`,`operation`,`record_key`);
 --> statement-breakpoint
-CREATE INDEX `worker_control_rejected_evidence_scope_idx` ON `worker_control_rejected_evidence` (`workspace_id`,`thread_id`,`turn_id`,`agent_session_id`,`package_snapshot_id`,`operation`,`error_code`);
+CREATE INDEX `worker_control_rejected_evidence_scope_idx` ON `worker_control_rejected_evidence` (`workspace_id`,`thread_id`,`turn_id`,`launch_id`,`package_snapshot_id`,`operation`,`error_code`);
 --> statement-breakpoint
-CREATE INDEX `worker_control_sequence_fingerprints_scope_idx` ON `worker_control_sequence_fingerprints` (`workspace_id`,`thread_id`,`turn_id`,`agent_session_id`,`package_snapshot_id`,`operation`,`sequence`);
+CREATE INDEX `worker_control_sequence_fingerprints_scope_idx` ON `worker_control_sequence_fingerprints` (`workspace_id`,`thread_id`,`turn_id`,`launch_id`,`package_snapshot_id`,`operation`,`sequence`);
 --> statement-breakpoint
 CREATE UNIQUE INDEX `worker_storage_bindings_current_sandbox_idx` ON `worker_storage_bindings` (`current_sandbox_binding_ref`);
 --> statement-breakpoint
@@ -409,7 +409,7 @@ CREATE INDEX `worker_storage_bindings_workspace_idx` ON `worker_storage_bindings
 --> statement-breakpoint
 CREATE INDEX `worker_storage_contributors_audience_idx` ON `worker_storage_contributors` (`workspace_id`,`responsible_user_id`,`thread_id`);
 --> statement-breakpoint
-CREATE UNIQUE INDEX `worker_storage_contributors_reservation_idx` ON `worker_storage_contributors` (`storage_ref`,`attachment_generation`) WHERE `reservation_agent_session_id` IS NOT NULL;
+CREATE UNIQUE INDEX `worker_storage_contributors_reservation_idx` ON `worker_storage_contributors` (`storage_ref`,`attachment_generation`) WHERE `reservation_launch_id` IS NOT NULL;
 --> statement-breakpoint
 CREATE INDEX `worker_storage_contributors_generation_idx` ON `worker_storage_contributors` (`storage_ref`,`attachment_generation`);
 --> statement-breakpoint

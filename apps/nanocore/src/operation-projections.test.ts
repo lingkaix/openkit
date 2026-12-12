@@ -560,7 +560,7 @@ async function operationProjections(f: Awaited<ReturnType<typeof operationFixtur
   });
   const environmentPackage = await resolveAgentEnvironmentPackage({
     captureCoverage: { scope: 'server', value: 'off' },
-    agentSessionId: 'as_00000000-0000-7dd2-9c72-030c3ef6118f',
+    launchId: 'as_00000000-0000-7dd2-9c72-030c3ef6118f',
     agentSetup: createTestAgentSetup(),
     backend: { kind: 'openshell' },
     createdAt: new Date().toISOString(),
@@ -570,7 +570,7 @@ async function operationProjections(f: Awaited<ReturnType<typeof operationFixtur
     workspaceCwd: '/workspace',
     workspaceRoots: [],
   });
-  admitTestWorkerTurn(f.store, turn, environmentPackage.scope.agentSessionId, {
+  admitTestWorkerTurn(f.store, turn, environmentPackage.scope.launchId, {
     attemptId: testEntityId('attempt', 'lease_operation'),
     environmentPackageSnapshotId: environmentPackage.snapshotId,
   });
@@ -599,7 +599,7 @@ async function operationProjections(f: Awaited<ReturnType<typeof operationFixtur
   recordTestExecutionAttempt(f.coreDb, {
     entry,
     attemptId: testEntityId('attempt', 'lease_operation'),
-    agentSessionId: 'as_00000000-0000-7dd2-9c72-030c3ef6118f',
+    launchId: 'as_00000000-0000-7dd2-9c72-030c3ef6118f',
     inputRef: environmentPackage.snapshotId,
     bindingRef: 'binding_operation',
     sessionCompatibilityKey: 'operation-projection-session',
@@ -704,7 +704,7 @@ describe('operation projection cutover', () => {
                   workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
                   threadId: 'th_00000000-0000-7000-8000-000000000001',
                   turnId: 'tu_00000000-0000-7772-b181-2e0959d2eeb3',
-                  agentSessionId: 'as_00000000-0000-73ba-ba74-ff17bfabd390',
+                  launchId: 'as_00000000-0000-73ba-ba74-ff17bfabd390',
                 },
               },
               name,
@@ -1143,7 +1143,7 @@ describe('operation projection cutover', () => {
           workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
           threadId: 'th_00000000-0000-7000-8000-000000000001',
           turnId: 'tu_00000000-0000-7f0b-950b-062b02380791',
-          agentSessionId: testEntityId('as', 'session_wrong'),
+          launchId: testEntityId('as', 'session_wrong'),
           packageSnapshotId: 'package_wrong',
         },
       };
@@ -1546,7 +1546,7 @@ describe('Workspace Thread Turn projection cutover', () => {
           turnRead ??= result;
           expect(result).toEqual(turnRead);
           expect(result).toMatchObject({ id: turn.id, contextPackageDigest: null });
-          expect(result).not.toHaveProperty('agentSessionId');
+          expect(result).not.toHaveProperty('launchId');
         }
         const before = f.store.listThreads('ws_00000000-0000-7000-8000-000000000001').length;
         for (const project of Object.values(projections)) {

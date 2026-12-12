@@ -211,7 +211,7 @@ describe('normalized Turn failure cause', () => {
         workspaceId: 'ws_00000000-0000-78c8-b187-86e7b47012bf',
         threadId: 'th_00000000-0000-7a09-9d23-e6a0be04b0de',
         turnId: 'tu_00000000-0000-7285-81af-9881e8673872',
-        agentSessionId: 'as_00000000-0000-7cdd-bdd1-9b4637990c65',
+        launchId: 'as_00000000-0000-7cdd-bdd1-9b4637990c65',
         packageSnapshotId: 'package-cause',
       };
       writeFileSync(
@@ -352,7 +352,7 @@ describe('normalized Turn failure cause', () => {
           // Reuse an isolated native home; the boundary probe launches no process.
           mkdirSync(join(stateRoot, 'dsh-home'), { recursive: true });
           const native = (await deepseekResidentAdapter.openSession({
-            agentSessionId: lineage.agentSessionId,
+            launchId: lineage.launchId,
             controlRoot: join(root, 'control'),
             stateRoot,
             environment: {},
@@ -433,7 +433,7 @@ describe('normalized Turn failure cause', () => {
           const opened = await captureBoundaryResident(
             testCase.adapter,
             root,
-            lineage.agentSessionId,
+            lineage.launchId,
             testCase.requestTiming
           );
           native = opened.session;
@@ -537,13 +537,13 @@ describe('normalized Turn failure cause', () => {
 async function captureBoundaryResident(
   adapter: string,
   root: string,
-  agentSessionId: string,
+  launchId: string,
   timing: string
 ) {
   const stateRoot = join(root, 'native');
   mkdirSync(join(stateRoot, 'dsh-home'), { recursive: true });
   const open = {
-    agentSessionId,
+    launchId,
     stateRoot,
     controlRoot: join(root, 'control'),
     environment: {},
@@ -722,7 +722,7 @@ async function e8Admission(bound: unknown, value: 'on' | 'off' = 'on', publishNa
     workspaceId: 'ws_00000000-0000-78c8-b187-86e7b47012bf',
     threadId: 'th_00000000-0000-7a09-9d23-e6a0be04b0de',
     turnId: 'tu_00000000-0000-7285-81af-9881e8673872',
-    agentSessionId: 'as_00000000-0000-7cdd-bdd1-9b4637990c65',
+    launchId: 'as_00000000-0000-7cdd-bdd1-9b4637990c65',
     packageSnapshotId: 'e8-package',
   };
   const packagePath = join(root, 'package.json');
@@ -909,7 +909,7 @@ it.each([false, true])(
       workspaceId: 'ws_00000000-0000-7ac9-b7d9-236a01857edc',
       threadId: 'th_00000000-0000-730e-88b8-d76794f39a2f',
       turnId: 'tu_00000000-0000-7e49-8268-e35715b55d0c',
-      agentSessionId: 'as_00000000-0000-75b0-a387-3019b80ed6d1',
+      launchId: 'as_00000000-0000-75b0-a387-3019b80ed6d1',
       packageSnapshotId: 'pkg_w7',
     };
     const packagePath = join(root, 'package.json');

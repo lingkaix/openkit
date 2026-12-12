@@ -179,8 +179,8 @@ describe('U2 participant admission witnesses', () => {
       const firstSessionId = testEntityId('as', 'u2-rc2-sole-a');
       first = await fixture.native.admitTurn(firstEntry, {
         attemptId: testEntityId('attempt', 'u2-rc2-sole-a'),
-        agentSessionId: firstSessionId,
-        candidateAgentSessionId: firstSessionId,
+        launchId: firstSessionId,
+        candidateLaunchId: firstSessionId,
       });
       const resident = observeResidentWorker(fixture.coreDb, firstEntry);
       expect(resident).toMatchObject({ id: firstSessionId, turnId: firstEntry.turnId });
@@ -194,7 +194,7 @@ describe('U2 participant admission witnesses', () => {
       const original = readSandboxParticipantObservation(fixture.coreDb).rows;
       expect(original).toEqual([
         expect.objectContaining({
-          agent_session_id: firstSessionId,
+          launch_id: firstSessionId,
           attempt_id: first.attempt.attemptId,
           workspace_id: DEMO_WORKSPACE_ID,
           db_generation: expect.any(Number),
@@ -231,7 +231,7 @@ describe('U2 participant admission witnesses', () => {
         workspaceMcpServerCatalogs: fixture.configuration.workspaceMcpServerCatalogs,
         maxDispatches: 1,
         createAttemptId: () => testEntityId('attempt', 'u2-rc2-sole-b'),
-        createAgentSessionId: () => testEntityId('as', 'u2-rc2-sole-b'),
+        createLaunchId: () => testEntityId('as', 'u2-rc2-sole-b'),
       });
       expect(result.startedTurns).toEqual([]);
       expect(result.terminalResult).toMatchObject({ status: 'queued' });
@@ -255,8 +255,8 @@ describe('U2 participant admission witnesses', () => {
       const firstEntry = await createU2Entry(fixture, 0, 'Hold the only participant place.');
       first = await fixture.native.admitTurn(firstEntry, {
         attemptId: testEntityId('attempt', 'u2-n1-0'),
-        agentSessionId: testEntityId('as', 'u2-n1-0'),
-        candidateAgentSessionId: testEntityId('as', 'u2-n1-0'),
+        launchId: testEntityId('as', 'u2-n1-0'),
+        candidateLaunchId: testEntityId('as', 'u2-n1-0'),
       });
       const secondEntry = await createU2Entry(
         fixture,
@@ -276,7 +276,7 @@ describe('U2 participant admission witnesses', () => {
         workspaceMcpServerCatalogs: fixture.configuration.workspaceMcpServerCatalogs,
         maxDispatches: 1,
         createAttemptId: () => testEntityId('attempt', 'u2-n1-1'),
-        createAgentSessionId: () => testEntityId('as', 'u2-n1-1'),
+        createLaunchId: () => testEntityId('as', 'u2-n1-1'),
       });
       const result = await dispatch;
       expect(result.startedTurns).toEqual([]);
@@ -302,8 +302,8 @@ describe('U2 participant admission witnesses', () => {
       await first.complete();
       const retry = await fixture.native.admitTurn(secondEntry, {
         attemptId: testEntityId('attempt', 'u2-n1-1-retry'),
-        agentSessionId: testEntityId('as', 'u2-n1-1-retry'),
-        candidateAgentSessionId: testEntityId('as', 'u2-n1-1-retry'),
+        launchId: testEntityId('as', 'u2-n1-1-retry'),
+        candidateLaunchId: testEntityId('as', 'u2-n1-1-retry'),
       });
       expect(retry.attempt.disposition).toBe('accepted');
       await retry.cleanup();
@@ -325,8 +325,8 @@ describe('U2 participant admission witnesses', () => {
         const firstSessionId = testEntityId('as', 'u2-n2-0');
         first = await fixture.native.admitTurn(firstEntry, {
           attemptId: testEntityId('attempt', 'u2-n2-0'),
-          agentSessionId: firstSessionId,
-          candidateAgentSessionId: firstSessionId,
+          launchId: firstSessionId,
+          candidateLaunchId: firstSessionId,
         });
         const resident = observeResidentWorker(fixture.coreDb, firstEntry);
         expect(resident).toMatchObject({ id: firstSessionId, turnId: firstEntry.turnId });
@@ -357,7 +357,7 @@ describe('U2 participant admission witnesses', () => {
           workspaceMcpServerCatalogs: fixture.configuration.workspaceMcpServerCatalogs,
           maxDispatches: 1,
           createAttemptId: () => testEntityId('attempt', 'u2-n2-1'),
-          createAgentSessionId: () => testEntityId('as', 'u2-n2-1'),
+          createLaunchId: () => testEntityId('as', 'u2-n2-1'),
         });
         const secondWork = fixture.native.executionFor(secondEntry.turnId);
         let secondStarted = false;

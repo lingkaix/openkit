@@ -179,7 +179,7 @@ async function fixture(
       threadId: null,
       goalId: null,
       turnId: null,
-      agentSessionId: null,
+      launchId: null,
       backendType: null,
       sourceKind: 'test',
       summary: 'Retained hold',
@@ -341,11 +341,11 @@ async function retainRuntimeFences(f: {
     });
     // The original preparation tuple, committed through the same owner commands production uses
     // before any storage post (commitPreparedLaunchForTurn on an admitted NanoHost owner).
-    const agentSessionId = testEntityId('as', `retirement-${state}`);
+    const launchId = testEntityId('as', `retirement-${state}`);
     const preparation = {
       attemptId,
-      agentSessionId,
-      inputRef: `aepsnap_${entry.turnId}_${agentSessionId}`,
+      launchId,
+      inputRef: `aepsnap_${entry.turnId}_${launchId}`,
       bindingRef: `attempt-binding:${attemptId}`,
     };
     try {
@@ -369,7 +369,7 @@ async function retainRuntimeFences(f: {
             current.bindingRef !== null &&
             current.bindingRef === original.bindingRef &&
             current.inputRef === preparation.inputRef &&
-            current.agentSessionId === preparation.agentSessionId
+            current.launchId === preparation.launchId
           );
         },
       };
@@ -386,7 +386,7 @@ async function retainRuntimeFences(f: {
         {
           sandboxAllocation,
           sandboxBindingRef,
-          agentSessionId,
+          launchId,
           authorizeContributor: () => true,
           deploymentId: target.deploymentId,
           layout,
@@ -451,7 +451,7 @@ async function retainRuntimeFences(f: {
   recordTestExecutionAttempt(f.coreDb, {
     entry,
     attemptId: testEntityId('attempt', 'retirement-attempt'),
-    agentSessionId: testEntityId('as', 'retirement-session'),
+    launchId: testEntityId('as', 'retirement-session'),
     inputRef: 'retained-package',
     bindingRef: 'retained-binding',
     sessionCompatibilityKey: 'b'.repeat(64),

@@ -111,7 +111,6 @@ import {
   WorkspaceConfigSchema,
 } from '@openkit/config-schema';
 import {
-  AgentSessionIdSchema,
   type ArtifactSchema,
   type ArtifactVersionRecord,
   ArtifactVersionRecordSchema,
@@ -120,6 +119,7 @@ import {
   ItemTypeSchema,
   isSealedTurnTerminal,
   KnowledgeNotebookPageSchema,
+  LaunchIdSchema,
   PermissionDecisionIdSchema,
   PolicyDecisionV1Schema,
   readRetainedV1,
@@ -3798,7 +3798,7 @@ const StoredAgentEnvironmentSnapshotV1Schema = z
     workspaceId: WorkspaceIdSchema,
     turnId: TurnIdSchema,
     threadId: ThreadIdSchema,
-    agentSessionId: AgentSessionIdSchema,
+    launchId: LaunchIdSchema,
     agentId: z.string().min(1),
     packageId: z.string().min(1),
     runtimeKind: z.string().min(1),
@@ -3913,14 +3913,14 @@ export function listExportableAgentEnvironmentPackageSnapshots(
  *
  * @param workspaceDb Workspace that owns the snapshot.
  * @param path Canonical snapshot file path.
- * @param agentSessionId Parent AgentSession directory name.
+ * @param launchId Parent AgentSession directory name.
  * @param snapshotId Snapshot file name without extension.
  * @returns Validated snapshot record.
  */
 export function readSnapshotRecord(
   workspaceDb: Pick<WorkspaceDb, 'workspaceId'>,
   path: string,
-  agentSessionId: string,
+  launchId: string,
   snapshotId: string
 ): AgentEnvironmentPackageSnapshotReadRecord {
   if (!lstatSync(path).isFile()) {
@@ -3939,7 +3939,7 @@ export function readSnapshotRecord(
     throw cause;
   }
 
-  if (record.agentSessionId !== agentSessionId || record.snapshotId !== snapshotId) {
+  if (record.launchId !== launchId || record.snapshotId !== snapshotId) {
     throw new Error(`Agent environment package snapshot path mismatch: ${snapshotId}`);
   }
 
@@ -3991,7 +3991,7 @@ export function validateSnapshotRecord(
   const record: AgentEnvironmentPackageSnapshotRecord = { ...parsed, snapshot };
 
   assertWorkspaceOwner(workspaceDb, record.workspaceId);
-  assertPathSegment(record.agentSessionId, 'AgentSession id');
+  assertPathSegment(record.launchId, 'AgentSession id');
   assertPathSegment(record.snapshotId, 'snapshot id');
 
   if (
@@ -3999,7 +3999,7 @@ export function validateSnapshotRecord(
     record.workspaceId !== snapshot.scope.workspaceId ||
     record.turnId !== snapshot.scope.turnId ||
     record.threadId !== snapshot.scope.threadId ||
-    record.agentSessionId !== snapshot.scope.agentSessionId ||
+    record.launchId !== snapshot.scope.launchId ||
     record.agentId !== snapshot.agent.agentId ||
     record.packageId !== snapshot.packageId ||
     record.runtimeKind !== snapshot.agent.runtimeKind ||

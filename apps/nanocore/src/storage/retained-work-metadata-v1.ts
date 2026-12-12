@@ -287,7 +287,7 @@ export const StoredTurnRowV1Schema = StoredTurnV1Schema.omit({
 }).extend({
   status: z.never().optional(),
   lifecycleState: z.never().optional(),
-  agentSessionId: z.never().optional(),
+  launchId: z.never().optional(),
   agentScope: z.object({ scopeKey: z.string().min(1), scopeThreadId: ThreadIdSchema }).optional(),
   runOccurrenceId: z.string().min(1).optional(),
   cancel_reason: z.string().min(1).optional(),

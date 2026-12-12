@@ -120,7 +120,7 @@ export const ControlStandaloneAuditInputSchema = z
         event.actor === null &&
         event.subject === null &&
         event.agentId === null &&
-        event.agentSessionId === null &&
+        event.launchId === null &&
         event.resource === null &&
         event.resourceRevision === null &&
         event.authentication === undefined &&
@@ -139,7 +139,7 @@ export const ControlStandaloneAuditInputSchema = z
         event.workspaceId === canaryLineage.workspaceId &&
         event.threadId === canaryLineage.threadId &&
         event.turnId === canaryLineage.turnId &&
-        event.agentSessionId === canaryLineage.agentSessionId &&
+        event.launchId === canaryLineage.launchId &&
         event.agentId !== null &&
         event.actor?.kind === 'agent' &&
         event.actor.id === event.agentId &&
@@ -207,7 +207,7 @@ export const ControlStandaloneAuditInputSchema = z
         event.actor === null &&
         event.subject === null &&
         event.agentId === null &&
-        event.agentSessionId === null &&
+        event.launchId === null &&
         event.authentication === undefined &&
         event.policyInvocation === undefined &&
         event.policyWriteOutcome === undefined &&
@@ -236,7 +236,7 @@ export const ControlStandaloneAuditInputSchema = z
         event.actor === null &&
         event.subject === null &&
         event.agentId === null &&
-        event.agentSessionId === null &&
+        event.launchId === null &&
         event.authentication === undefined &&
         event.category === 'system' &&
         event.outcome === 'succeeded' &&
@@ -305,7 +305,7 @@ export const ControlStandaloneAuditInputSchema = z
         event.vaultGrantId === null &&
         event.subject === null &&
         event.agentId === null &&
-        event.agentSessionId === null &&
+        event.launchId === null &&
         event.resourceRevision === null &&
         event.errorCode === null &&
         event.authentication === undefined &&
@@ -334,7 +334,7 @@ export const ControlStandaloneAuditInputSchema = z
         event.resourceRevision === null &&
         event.subject === null &&
         event.agentId === null &&
-        event.agentSessionId === null &&
+        event.launchId === null &&
         event.errorCode === null &&
         event.policyInvocation === undefined &&
         event.policyWriteOutcome === undefined &&
@@ -356,7 +356,7 @@ export const ControlStandaloneAuditInputSchema = z
         event.itemId !== null ||
         event.capabilityCallId !== null ||
         event.agentId !== null ||
-        event.agentSessionId !== null ||
+        event.launchId !== null ||
         event.subject !== null ||
         event.resourceRevision !== null ||
         event.errorCode !== null ||

@@ -40,7 +40,7 @@ export const runtimeEvidence = sqliteTable(
     /** Goal task lineage when available. */
     taskId: text('task_id'),
     /** AgentSession lineage when available. */
-    agentSessionId: text('agent_session_id'),
+    launchId: text('launch_id'),
     /** Worker backend type when known. */
     backendType: text('backend_type'),
     /** Worker backend version when known. */
@@ -110,7 +110,7 @@ export const runtimeEvidence = sqliteTable(
       table.createdAt,
       table.runtimeEvidenceId
     ),
-    index('runtime_evidence_agent_session_idx').on(table.workspaceId, table.agentSessionId),
+    index('runtime_evidence_agent_launch_idx').on(table.workspaceId, table.launchId),
     index('runtime_evidence_phase_idx').on(table.phase, table.outcome),
   ]
 );

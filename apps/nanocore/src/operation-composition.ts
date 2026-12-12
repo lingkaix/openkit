@@ -226,7 +226,7 @@ export interface OperationInvocationDependencies {
     /** Observes durable admission so the command owner can publish its receipt before dispatch. */
     readonly onTurnCreated?: (
       turn: ReturnType<FsStore['getTurnById']>,
-      agentSessionId: string | null
+      launchId: string | null
     ) => void;
   }) => Promise<ReturnType<FsStore['getTurnById']>>;
   /** Existing NanoHost lifecycle and configured RuntimeTarget observation owner inputs. */

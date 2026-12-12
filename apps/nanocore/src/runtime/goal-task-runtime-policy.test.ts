@@ -420,7 +420,7 @@ describe('Goal Coordinator missing Task grant routing', () => {
         workspaceId: f.scope.workspaceId,
         threadId: mcp.turn.threadId,
         turnId: mcp.turn.id,
-        agentSessionId: f.store.getTurnLineage(f.store.getTurnById(mcp.turn.id))!.launchId!,
+        launchId: f.store.getTurnLineage(f.store.getTurnById(mcp.turn.id))!.launchId!,
         packageSnapshotId: mcp.packageSnapshotId,
       },
       expectedPolicyRevision: f.services.goalDomain.currentRevision(),
@@ -1289,8 +1289,8 @@ it.each([
           input: input.prompt,
           agentId: input.requestedAgentId,
         },
-        onTurnCreated: (turn, agentSessionId) => {
-          input.onTurnCreated(turn, agentSessionId);
+        onTurnCreated: (turn, launchId) => {
+          input.onTurnCreated(turn, launchId);
           checkpointAtAdmission.push(
             listThreadWorkerCheckpoints(db, scope.workspaceId, input.threadId)[0]
           );

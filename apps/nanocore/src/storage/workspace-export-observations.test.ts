@@ -105,7 +105,7 @@ describe('work observation portable closure', () => {
         const environmentPackage = await resolveAgentEnvironmentPackage({
           captureCoverage: { scope: 'workspace', value: 'off' },
           agentSetup,
-          agentSessionId: 'as_00000000-0000-73ad-ab4c-ebd551f7a576',
+          launchId: 'as_00000000-0000-73ad-ab4c-ebd551f7a576',
           triggerActor: turn.triggerActor,
           backend: { kind: 'openshell' },
           requestId: 'portable-runtime',
@@ -133,7 +133,7 @@ describe('work observation portable closure', () => {
         const attempt = recordTestExecutionAttempt(coreDb, {
           entry,
           attemptId: testEntityId('attempt', turn.id),
-          agentSessionId: environmentPackage.scope.agentSessionId,
+          launchId: environmentPackage.scope.launchId,
           inputRef: environmentPackage.snapshotId,
           bindingRef: `binding:${turn.id}`,
           sessionCompatibilityKey: 'fixture',
@@ -144,7 +144,7 @@ describe('work observation portable closure', () => {
           { agentId: agentSetup.manifest.id },
           { journalIntents: prepareWorkerTurnJournalIntents(db, environmentPackage, attempt, null) }
         );
-        expect(store.getTurnLineage(turn)?.launchId).toBe(environmentPackage.scope.agentSessionId);
+        expect(store.getTurnLineage(turn)?.launchId).toBe(environmentPackage.scope.launchId);
         for (const [index, corr] of [undefined, 'explicit-runtime-group'].entries()) {
           await appendWorkObservation(db, {
             ...owner,
@@ -244,7 +244,7 @@ describe('work observation portable closure', () => {
           ]);
         }
         const terminal = await terminalizeGovernedWorkerTurn({
-          agentSessionId: environmentPackage.scope.agentSessionId,
+          launchId: environmentPackage.scope.launchId,
           completedAt: turn.startedAt!,
           errorCode: 'worker_governance_restart_recovery',
           message: 'Worker execution was interrupted during NanoCore restart recovery.',

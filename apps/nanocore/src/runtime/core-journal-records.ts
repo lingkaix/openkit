@@ -253,8 +253,8 @@ export function recordCoreIdleHarnessConsumptionInDb(
   const { key, consumer, observedAt } = input;
   const occupied = db.sqlite
     .prepare(`SELECT 1 FROM scheduler_execution_attempts
-      WHERE agent_session_id=? AND (schema_version IS NOT 1 OR phase IS NOT 'closed') LIMIT 1`)
-    .get(consumer.agentSessionId);
+      WHERE launch_id=? AND (schema_version IS NOT 1 OR phase IS NOT 'closed') LIMIT 1`)
+    .get(consumer.launchId);
   if (occupied) throw new CoreJournalRefusal('Idle Harness consumption has a live Core attempt.');
   const expected = { key, consumer };
   if (!isDeepStrictEqual(readOriginal(expected), expected))

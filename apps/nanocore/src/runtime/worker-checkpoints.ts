@@ -714,7 +714,7 @@ function recordTerminalCheckpointEvidence(
   recordWorkspaceAuditEvent({
     action: 'worker.checkpoint.terminal',
     actor: authorityActor,
-    agentSessionId: checkpoint.workerSessionId,
+    launchId: checkpoint.workerSessionId,
     requestId: checkpoint.requestId,
     category: 'system',
     now: new Date(checkpoint.updatedAt),
@@ -743,7 +743,7 @@ function recordTerminalCheckpointRuntimeUsage(
 ): void {
   const now = new Date(checkpoint.updatedAt);
   const call = startCapabilityCall({
-    agentSessionId: checkpoint.workerSessionId,
+    launchId: checkpoint.workerSessionId,
     authorityActor,
     callId: deriveEntityId('cap', ['runtime', checkpoint.checkpointId]),
     capabilityId: 'runtime.worker_turn',
@@ -878,7 +878,7 @@ function acknowledgedCollectedTaskCheckpoint(
     evidence.turnId !== input.turnId ||
     evidence.goalId !== null ||
     evidence.taskId !== null ||
-    evidence.agentSessionId !== sessionId ||
+    evidence.launchId !== sessionId ||
     evidence.summary !== `Worker checkpoint terminal: ${stage}.` ||
     evidence.stopReason !== stopReason
   ) {

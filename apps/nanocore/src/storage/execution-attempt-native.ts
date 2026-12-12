@@ -38,7 +38,7 @@ export function applyControlExecutionAttempt(
         attempt.workspaceId !== lineage.workspaceId ||
         attempt.threadId !== lineage.threadId ||
         attempt.turnId !== lineage.turnId ||
-        attempt.agentSessionId !== lineage.agentSessionId ||
+        attempt.launchId !== lineage.launchId ||
         attempt.inputRef !== lineage.packageSnapshotId
       )
         throw new ControlProductPreconditionError();
@@ -71,7 +71,7 @@ export function applyControlExecutionAttempt(
     case 'bind-session':
       return records.bindSchedulerExecutionAttemptSession(db, {
         attemptId: input.attemptId,
-        agentSessionId: input.agentSessionId,
+        launchId: input.launchId,
         ...now,
       });
     case 'finalize-input':
@@ -140,7 +140,7 @@ export function controlExecutionAttemptLanes(
               : input.attemptId
         );
   lanes.add(row.turnId);
-  if ('agentSessionId' in row && row.agentSessionId) lanes.add(`session:${row.agentSessionId}`);
-  if (input.kind === 'bind-session') lanes.add(`session:${input.agentSessionId}`);
+  if ('launchId' in row && row.launchId) lanes.add(`session:${row.launchId}`);
+  if (input.kind === 'bind-session') lanes.add(`session:${input.launchId}`);
   return lanes;
 }

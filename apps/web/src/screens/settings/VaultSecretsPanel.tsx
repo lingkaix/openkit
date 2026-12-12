@@ -59,7 +59,7 @@ export function VaultSecretsPanel({ workspaceId }: { readonly workspaceId: strin
               vaultReferenceId,
               status,
               targetAgentId,
-              targetAgentSessionId,
+              targetLaunchId,
               targetCapabilityId,
               allowedInjectionPaths,
               lifetime,
@@ -71,8 +71,8 @@ export function VaultSecretsPanel({ workspaceId }: { readonly workspaceId: strin
               vaultReferenceId: redactSecretShapedText(vaultReferenceId),
               status,
               targetAgentId: targetAgentId === null ? null : redactSecretShapedText(targetAgentId),
-              targetAgentSessionId:
-                targetAgentSessionId === null ? null : redactSecretShapedText(targetAgentSessionId),
+              targetLaunchId:
+                targetLaunchId === null ? null : redactSecretShapedText(targetLaunchId),
               targetCapabilityId:
                 targetCapabilityId === null ? null : redactSecretShapedText(targetCapabilityId),
               allowedInjectionPaths: allowedInjectionPaths.map(redactSecretShapedText),
@@ -337,7 +337,7 @@ export function VaultSecretsPanel({ workspaceId }: { readonly workspaceId: strin
             {grant.grantId} · {grant.vaultReferenceId} · {grant.status}
           </p>
           <p>Agent: {grant.targetAgentId ?? 'Unrestricted'}</p>
-          <p>Session constraint: {grant.targetAgentSessionId === null ? 'None' : 'Restricted'}</p>
+          <p>Session constraint: {grant.targetLaunchId === null ? 'None' : 'Restricted'}</p>
           <p>Capability: {grant.targetCapabilityId ?? 'Unrestricted'}</p>
           <p>Visibility: {grant.allowedInjectionPaths.join(', ')}</p>
           <p>Lifetime: {grant.lifetime}</p>

@@ -55,7 +55,7 @@ export interface CreateVaultUseAuditedBackendInput {
   /** Injection receipt id when available. */
   readonly receiptId?: string;
   /** AgentSession id when available. */
-  readonly agentSessionId?: string;
+  readonly launchId?: string;
   /** Capability call id when available. */
   readonly capabilityCallId?: string;
   /** Linked audit event id when available. */
@@ -284,7 +284,7 @@ class VaultUseAuditedBackend implements AuditedVaultBackend {
       if (
         input.planId !== undefined ||
         grant.targetAgentId !== null ||
-        grant.targetAgentSessionId !== null ||
+        grant.targetLaunchId !== null ||
         grant.targetCapabilityId !== null ||
         grant.lifetime !== 'workspace'
       ) {
@@ -305,7 +305,7 @@ class VaultUseAuditedBackend implements AuditedVaultBackend {
           ).snapshot
         );
         if (
-          snapshot.scope.agentSessionId !== input.agentSessionId ||
+          snapshot.scope.launchId !== input.launchId ||
           snapshot.scope.workspaceId !== input.workspaceId ||
           !isDeepStrictEqual(snapshot.scope.triggerActor, input.actor)
         )
@@ -343,7 +343,7 @@ class VaultUseAuditedBackend implements AuditedVaultBackend {
     const auditEventId = this.auditEventId();
 
     await createVaultUseRecord(this.input.db, {
-      agentSessionId: this.input.agentSessionId ?? null,
+      launchId: this.input.launchId ?? null,
       auditEventId,
       backendKind: this.kind,
       capabilityCallId: this.input.capabilityCallId ?? null,
@@ -365,7 +365,7 @@ class VaultUseAuditedBackend implements AuditedVaultBackend {
       const event = {
         action: 'vault.resolve',
         ...(this.input.actor ? { actor: this.input.actor } : {}),
-        agentSessionId: this.input.agentSessionId ?? null,
+        launchId: this.input.launchId ?? null,
         auditEventId,
         capabilityCallId: this.input.capabilityCallId ?? null,
         category: 'system' as const,

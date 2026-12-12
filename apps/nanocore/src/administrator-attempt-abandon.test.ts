@@ -176,7 +176,7 @@ async function attemptAbandonmentFixture(options: FixtureOptions = {}) {
     triggerActor: actor,
     workspaceInputIds: [],
   });
-  const { turnId, threadId, agentSessionId } = pkg.scope;
+  const { turnId, threadId, launchId } = pkg.scope;
   const admission = createSchedulerAdmissionEntry(coreDb, {
     backendId: 'nanohost',
     queueEntryId: `queue-attempt-abandon-${randomUUID()}`,
@@ -200,7 +200,7 @@ async function attemptAbandonmentFixture(options: FixtureOptions = {}) {
     `workspace:${workspaceId}`,
     `thread:${threadId}`,
     `turn:${turnId}`,
-    `session:${agentSessionId}`,
+    `session:${launchId}`,
     VOLUME_SCOPE,
   ];
   const attempt = submitTestNanoHostWorkerLease(
@@ -208,7 +208,7 @@ async function attemptAbandonmentFixture(options: FixtureOptions = {}) {
     admission,
     bindingRef,
     {
-      agentSessionId,
+      launchId,
       packageSnapshotId: pkg.snapshotId,
       workerControlTokenHash: 'a'.repeat(64),
       workerInferenceTokenHash: 'b'.repeat(64),
@@ -267,7 +267,7 @@ async function attemptAbandonmentFixture(options: FixtureOptions = {}) {
     });
   }
   if (failedExport) {
-    admitTestWorkerTurn(store, store.getTurnById(turnId), agentSessionId, {
+    admitTestWorkerTurn(store, store.getTurnById(turnId), launchId, {
       attemptId: attempt.attemptId,
       environmentPackageSnapshotId: pkg.snapshotId,
     });
@@ -278,7 +278,7 @@ async function attemptAbandonmentFixture(options: FixtureOptions = {}) {
         workspaceId,
         threadId,
         turnId,
-        agentSessionId,
+        launchId,
         packageSnapshotId: pkg.snapshotId,
         requestId: null,
       },
@@ -525,7 +525,7 @@ async function attemptAbandonmentFixture(options: FixtureOptions = {}) {
   const evidenceInvocation = readExecutionJournalInvocation(workspace, evidenceRef);
   const evidenceHandoffRef = `workspace-step/v1:${workspaceId}:${workspaceExecutionId}:${evidence.stepId}`;
   expect(evidenceInvocation.carriage.operation).toBe('worker.collect.transcript');
-  const omittedScopeRef = `session:${agentSessionId}`;
+  const omittedScopeRef = `session:${launchId}`;
   const remainingScopeRefs = [omittedScopeRef, VOLUME_SCOPE] as const;
   const request = {
     attemptId: attempt.attemptId,

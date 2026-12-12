@@ -146,12 +146,12 @@ export async function cleanupNanoHostPreparation(
       try {
         const actual = requireSchedulerExecutionAttempt(coreDb, attempt.attemptId);
         const pkg =
-          attempt.agentSessionId &&
+          attempt.launchId &&
           attempt.inputRef &&
           findNamedAgentEnvironmentPackageSnapshot(
             workspace,
             attempt.workspaceId,
-            attempt.agentSessionId,
+            attempt.launchId,
             attempt.inputRef
           )?.snapshot;
         if (!isDeepStrictEqual(actual, attempt) || !pkg)
@@ -207,8 +207,8 @@ export async function cleanupNanoHostPreparation(
         coreDb.sqlite
           .prepare(`SELECT 1 FROM scheduler_execution_attempts
           WHERE attempt_id<>? AND phase<>'closed' AND
-            (turn_id=? OR agent_session_id=? OR binding_ref=?) LIMIT 1`)
-          .get(attempt.attemptId, attempt.turnId, attempt.agentSessionId, attempt.bindingRef) ||
+            (turn_id=? OR launch_id=? OR binding_ref=?) LIMIT 1`)
+          .get(attempt.attemptId, attempt.turnId, attempt.launchId, attempt.bindingRef) ||
         (unenqueued
           ? !readUnenqueuedNanoHostCleanup(sqlite, actual, original, target, unenqueued)
           : !readyBinding && !hasExclusiveNanoHostCleanupOnly(sqlite, original.session))
@@ -220,7 +220,7 @@ export async function cleanupNanoHostPreparation(
           const pkg = findNamedAgentEnvironmentPackageSnapshot(
             workspace,
             actual.workspaceId,
-            original.session.agentSessionId,
+            original.session.launchId,
             original.session.packageSnapshotId
           );
           if (
@@ -306,7 +306,7 @@ export async function cleanupNanoHostPreparation(
         if (
           binding.state !== 'attached' ||
           binding.currentSandboxBindingRef !== attempt.bindingRef ||
-          binding.currentAgentSessionId !== attempt.agentSessionId ||
+          binding.reservationLaunchId !== attempt.launchId ||
           binding.currentThreadId !== attempt.threadId
         )
           throw new ControlProductPreconditionError();
@@ -340,7 +340,7 @@ export async function cleanupNanoHostPreparation(
       const pkg = findNamedAgentEnvironmentPackageSnapshot(
         workspace,
         workspace.workspaceId,
-        initial.session.agentSessionId,
+        initial.session.launchId,
         initial.session.packageSnapshotId
       )?.snapshot;
       if (!pkg) throw new ControlProductPreconditionError();
@@ -477,7 +477,7 @@ function cleanupIdentity(
 ): WorkerGovernanceBackendSessionIdentity {
   if (session.backendKind !== 'openshell') throw new ControlProductPreconditionError();
   return {
-    agentSessionId: session.agentSessionId,
+    launchId: session.launchId,
     backendKind: session.backendKind,
     backendSessionId: session.backendSessionId,
     deploymentId: session.deploymentId,

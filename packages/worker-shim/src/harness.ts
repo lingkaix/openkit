@@ -145,7 +145,7 @@ interface HarnessSession {
    * so the binding and its Harness hold their capacity until wider cleanup proves safety.
    */
   activeTurn: ActiveTurn | null;
-  readonly agentSessionId: string;
+  readonly launchId: string;
   readonly bindingId: string;
   readonly hostManagedLogin: boolean;
   cleanupState: 'clean' | 'pending' | 'unknown';
@@ -300,16 +300,14 @@ class ResidentRuntime {
     if (
       !adapter ||
       (this.adapterId !== null && this.adapterId !== body.adapterId) ||
-      !isEntityId('as', body.agentSessionId)
+      !isEntityId('as', body.launchId)
     ) {
       throw harnessError('unsupported');
     }
     const threadKey = `${this.sandboxRoot}\0${body.threadId}`;
     if (
       this.sessions.has(body.harnessHandleId) ||
-      [...this.sessions.values()].some(
-        (session) => session.agentSessionId === body.agentSessionId
-      ) ||
+      [...this.sessions.values()].some((session) => session.launchId === body.launchId) ||
       LIVE_THREAD_BINDINGS.has(threadKey)
     ) {
       throw harnessError('conflict');
@@ -344,7 +342,7 @@ class ResidentRuntime {
     let closeResident: (() => Promise<void>) | undefined;
     try {
       try {
-        this.integration.registerSessionLoopback(body.agentSessionId, {
+        this.integration.registerSessionLoopback(body.launchId, {
           capabilityCredential: body.capabilityLoopbackCredential,
           inferenceCredential: body.inferenceLoopbackCredential,
           ...(adapter.inferenceRuntimeHintMapping
@@ -357,7 +355,7 @@ class ResidentRuntime {
       }
       const controlRoot = resolve(sessionDirectory, 'native-control');
       const stateRoot = join(this.runtimeRoot(body.threadId, body.adapterId), 'native');
-      const inputPaths = workerSessionInputPaths(body.agentSessionId);
+      const inputPaths = workerSessionInputPaths(body.launchId);
       await rm(sessionDirectory, { force: true, recursive: true });
       await mkdir(controlRoot, { mode: 0o700, recursive: true });
       await mkdir(stateRoot, { mode: 0o700, recursive: true });
@@ -382,9 +380,7 @@ class ResidentRuntime {
         this.mapSandboxPath(inputPaths.packagePath),
         body
       );
-      const credentialAgentPath = await this.integration.openCredentialAgentSocket(
-        body.agentSessionId
-      );
+      const credentialAgentPath = await this.integration.openCredentialAgentSocket(body.launchId);
       const initialPackage: unknown = JSON.parse(
         await readFile(this.mapSandboxPath(inputPaths.packagePath), 'utf8')
       );
@@ -399,7 +395,7 @@ class ResidentRuntime {
       // close fails keeps the Thread reserved and drains this Harness.
       const resident = await adapter
         .openSession({
-          agentSessionId: body.agentSessionId,
+          launchId: body.launchId,
           controlRoot,
           environment: {
             ...residentEnvironment(
@@ -465,7 +461,7 @@ class ResidentRuntime {
       if (admission && !admission.isCurrent()) throw harnessError('stale');
       const session: HarnessSession = {
         activeTurn: null,
-        agentSessionId: body.agentSessionId,
+        launchId: body.launchId,
         bindingId: body.harnessHandleId,
         hostManagedLogin,
         cleanupState: 'clean',
@@ -513,7 +509,7 @@ class ResidentRuntime {
         state: 'open',
       };
     } catch (error) {
-      if (loopbackRegistered) this.integration.destroySessionLoopback(body.agentSessionId);
+      if (loopbackRegistered) this.integration.destroySessionLoopback(body.launchId);
       let refusal = error;
       if (
         closeResident &&
@@ -571,7 +567,7 @@ class ResidentRuntime {
       throw harnessError('busy', 'agentSession.activeTurn');
     if (this.activeTurnCount() >= this.maxActiveTurns)
       throw harnessError('busy', 'harness.activeTurns');
-    const inputPaths = workerSessionInputPaths(session.agentSessionId);
+    const inputPaths = workerSessionInputPaths(session.launchId);
     const packagePath = this.mapSandboxPath(inputPaths.packagePath);
     if (
       body.workspaceId !== session.workspaceId ||
@@ -647,7 +643,7 @@ class ResidentRuntime {
         environment: this.environment,
         integration: this.integration,
         lineage: {
-          agentSessionId: session.agentSessionId,
+          launchId: session.launchId,
           packageSnapshotId: body.packageSnapshotId,
           threadId: session.threadId,
           turnId: body.turnId,
@@ -870,13 +866,13 @@ class ResidentRuntime {
       await session.closeResident();
     } catch {
       // The host may still hold the conversation: revoke its routes and fence the Harness.
-      this.integration.destroySessionLoopback(session.agentSessionId);
+      this.integration.destroySessionLoopback(session.launchId);
       this.fenceSession(session);
       throw harnessError('cleanup_required');
     }
-    this.integration.destroySessionLoopback(session.agentSessionId);
+    this.integration.destroySessionLoopback(session.launchId);
     session.credentialValues.length = 0;
-    await rm(this.mapSandboxPath(workerSessionInputPaths(session.agentSessionId).root), {
+    await rm(this.mapSandboxPath(workerSessionInputPaths(session.launchId).root), {
       force: true,
       recursive: true,
     });
@@ -958,7 +954,7 @@ class ResidentRuntime {
 
   /** Stores one ready reference under its AgentSession id, atomically and privately. */
   private async storeReference(session: HarnessSession, reference: Uint8Array): Promise<void> {
-    const path = this.referencePath(session.agentSessionId, session.threadId, this.adapterId!);
+    const path = this.referencePath(session.launchId, session.threadId, this.adapterId!);
     await mkdir(dirname(path), { mode: 0o700, recursive: true });
     const staging = `${path}.${randomBytes(8).toString('hex')}.tmp`;
     await writeFile(staging, reference, { mode: 0o600 });
@@ -966,8 +962,8 @@ class ResidentRuntime {
   }
 
   /** Retained reference slot of one AgentSession, outside the disposable control root. */
-  private referencePath(agentSessionId: string, threadId: string, adapterId: string): string {
-    return join(this.runtimeRoot(threadId, adapterId), 'agent-session-references', agentSessionId);
+  private referencePath(launchId: string, threadId: string, adapterId: string): string {
+    return join(this.runtimeRoot(threadId, adapterId), 'agent-session-references', launchId);
   }
 
   /** Projects the canonical Thread/runtime root into the injected filesystem in tests. */
@@ -993,7 +989,7 @@ class ResidentRuntime {
   private async cleanTurnInputs(session: HarnessSession): Promise<void> {
     session.cleanupState = 'pending';
     try {
-      const inputRoot = this.mapSandboxPath(workerSessionInputPaths(session.agentSessionId).root);
+      const inputRoot = this.mapSandboxPath(workerSessionInputPaths(session.launchId).root);
       await Promise.all(
         ['config', 'context', 'supply'].map((slot) =>
           rm(resolve(inputRoot, slot), { force: true, recursive: true })
@@ -1042,7 +1038,7 @@ class ResidentRuntime {
         body: JSON.stringify({
           ...fields,
           kind,
-          agentSessionId: session.agentSessionId,
+          launchId: session.launchId,
           harnessHandleId: session.bindingId,
           workspaceId: session.workspaceId,
           threadId: session.threadId,
@@ -1063,15 +1059,12 @@ class ResidentRuntime {
   }
 
   /** Reads one exact binding and rejects a sibling identity. */
-  private requireSession(body: {
-    agentSessionId: string;
-    harnessHandleId: string;
-  }): HarnessSession {
+  private requireSession(body: { launchId: string; harnessHandleId: string }): HarnessSession {
     const session = this.sessions.get(body.harnessHandleId);
     if (!session) {
       throw harnessError('missing');
     }
-    if (session.agentSessionId !== body.agentSessionId) {
+    if (session.launchId !== body.launchId) {
       throw harnessError('conflict');
     }
     return session;
@@ -1203,7 +1196,7 @@ function sameWorkerStart(original: WorkerShimStart, next: WorkerShimStart): bool
   return (
     original.workerId === next.workerId &&
     original.adapterId === next.adapterId &&
-    original.agentSessionId === next.agentSessionId &&
+    original.launchId === next.launchId &&
     original.workSlotRef === next.workSlotRef &&
     original.resume?.locator === next.resume?.locator &&
     original.resume?.digest === next.resume?.digest
@@ -1305,7 +1298,7 @@ export class WorkerShim implements WorkerShimPort {
         workerId: worker.workerId,
         workSlotRef: worker.workSlotRef,
         adapterId: body.adapterId,
-        agentSessionId: body.agentSessionId,
+        launchId: body.launchId,
         resume: body.resume,
       })
     )
@@ -1315,7 +1308,7 @@ export class WorkerShim implements WorkerShimPort {
       stopScope: adapter.stop ?? { kind: 'best-effort' },
       runtime: new ResidentRuntime(this.options),
       selector: {
-        agentSessionId: body.agentSessionId,
+        launchId: body.launchId,
         harnessHandleId: body.harnessHandleId,
       },
       opened: false,
@@ -1376,7 +1369,7 @@ export class WorkerShim implements WorkerShimPort {
           entry.stopped ||
           entry.state !== 'running' ||
           parsed.data.turnId !== original.turnId ||
-          parsed.data.agentSessionId !== entry.selector.agentSessionId ||
+          parsed.data.launchId !== entry.selector.launchId ||
           parsed.data.harnessHandleId !== entry.selector.harnessHandleId
         )
           return 'refused';
@@ -1448,7 +1441,7 @@ export class WorkerShim implements WorkerShimPort {
           parsed.data.turnId !== original.turnId ||
           parsed.data.inputItemId !== original.inputRef ||
           parsed.data.inputDigest !== original.payloadDigest ||
-          parsed.data.agentSessionId !== entry.selector.agentSessionId ||
+          parsed.data.launchId !== entry.selector.launchId ||
           parsed.data.harnessHandleId !== entry.selector.harnessHandleId
         )
           return 'refused';

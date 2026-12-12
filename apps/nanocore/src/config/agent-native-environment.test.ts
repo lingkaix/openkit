@@ -236,7 +236,7 @@ describe('Agent public native environment administration', () => {
         openNanoHostHarnessHandle(
           { sqlite },
           {
-            agentSessionId: 'as_00000000-0000-7000-8000-000000000004',
+            launchId: 'as_00000000-0000-7000-8000-000000000004',
             harnessHandleId: 'binding-wrong-image',
             bindingCompatibilityKey: 'c'.repeat(64),
             effectiveSetupGeneration: 1,
@@ -256,7 +256,7 @@ describe('Agent public native environment administration', () => {
     for (const row of [thread, hidden])
       f.native.setup((sqlite) => {
         const handle = {
-          agentSessionId: testEntityId('as', `as_${row.id.slice(3)}`),
+          launchId: testEntityId('as', `as_${row.id.slice(3)}`),
           harnessHandleId: `binding-${row.id}`,
           bindingCompatibilityKey: 'c'.repeat(64),
           effectiveSetupGeneration: 1,
@@ -300,7 +300,7 @@ describe('Agent public native environment administration', () => {
     const body = {
       adapterId: 'pi',
       bindingCompatibilityKey: 'c'.repeat(64),
-      agentSessionId: testEntityId('as', `as_${thread.id.slice(3)}`),
+      launchId: testEntityId('as', `as_${thread.id.slice(3)}`),
       harnessHandleId: `binding-${thread.id}`,
       effectiveSetupGeneration: 1,
       resume: null,

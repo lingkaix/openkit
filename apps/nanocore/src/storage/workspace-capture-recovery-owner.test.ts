@@ -151,7 +151,7 @@ async function fixture(bytes = Buffer.from('original captured work\n')) {
   const attempt = recordTestExecutionAttempt(coreDb, {
     entry,
     attemptId: testEntityId('attempt', 'capture-recovery-owner'),
-    agentSessionId: pkg.scope.agentSessionId,
+    launchId: pkg.scope.launchId,
     inputRef: pkg.snapshotId,
     bindingRef: 'capture-owner-binding',
     sessionCompatibilityKey: 'fixture',
@@ -178,7 +178,7 @@ async function fixture(bytes = Buffer.from('original captured work\n')) {
       ),
       deploymentId: target.deploymentId,
       runtimeTargetId: target.targetId,
-      agentSessionId: pkg.scope.agentSessionId,
+      launchId: pkg.scope.launchId,
       workspaceId: db.workspaceId,
       threadId: pkg.scope.threadId,
       responsibleUserId: userId,
@@ -208,7 +208,7 @@ async function fixture(bytes = Buffer.from('original captured work\n')) {
   const workSlot = (pkg.extensions.openkit as { workerStorage: { workSlotRef: string } })
     .workerStorage.workSlotRef;
   expect(binding.currentWorkSlotRef).toBe(workSlot);
-  admitTestWorkerTurn(store, queued, pkg.scope.agentSessionId, {
+  admitTestWorkerTurn(store, queued, pkg.scope.launchId, {
     attemptId: attempt.attemptId,
     environmentPackageSnapshotId: pkg.snapshotId,
     retainedStorage: {
@@ -226,7 +226,7 @@ async function fixture(bytes = Buffer.from('original captured work\n')) {
     backendVersion: null,
     backendLineage: { kind: 'reference', imageRef: 'worker:test' },
     identity: {
-      agentSessionId: pkg.scope.agentSessionId,
+      launchId: pkg.scope.launchId,
       packageSnapshotId: pkg.snapshotId,
       backendKind: pkg.backend.preferred,
       backendSessionId,
@@ -247,7 +247,7 @@ async function fixture(bytes = Buffer.from('original captured work\n')) {
     workspaceId: db.workspaceId,
     threadId: pkg.scope.threadId,
     turnId: pkg.scope.turnId,
-    agentSessionId: pkg.scope.agentSessionId,
+    launchId: pkg.scope.launchId,
     packageSnapshotId: pkg.snapshotId,
     storageRef: binding.storageRef,
     scopeDigest: binding.scopeDigest,

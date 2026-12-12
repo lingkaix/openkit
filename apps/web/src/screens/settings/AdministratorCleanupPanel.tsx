@@ -34,7 +34,6 @@ const FIELD_LABELS: Record<string, string> = {
   attemptId: 'Attempt ID',
   threadId: 'Thread ID',
   turnId: 'Turn ID',
-  agentSessionId: 'AgentSession ID',
   harnessHandleId: 'Harness handle ID',
   launchId: 'Launch ID',
   participantState: 'Participant state',

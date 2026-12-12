@@ -104,7 +104,7 @@ async function createFixture() {
     await resolveAgentEnvironmentPackage({
       captureCoverage: store.getTurnCaptureCoverage(turn.id)!,
       agentSetup: createTestAgentSetup(),
-      agentSessionId: testEntityId('as', 'as_cancellation'),
+      launchId: testEntityId('as', 'as_cancellation'),
       backend: { kind: 'openshell' },
       createdAt: new Date(Date.parse(now) - 6_000).toISOString(),
       requestId: 'req_cancellation',
@@ -114,7 +114,7 @@ async function createFixture() {
       workspaceRoots: [],
     })
   );
-  turn = admitTestWorkerTurn(store, turn, environmentPackage.scope.agentSessionId, {
+  turn = admitTestWorkerTurn(store, turn, environmentPackage.scope.launchId, {
     environmentPackageSnapshotId: environmentPackage.snapshotId,
   });
   const workspaceDb = openWorkspaceDb(dataRoot, workspaceIdForOwner(turn.owner));
@@ -140,7 +140,7 @@ async function createFixture() {
     entry,
     BINDING,
     {
-      agentSessionId: environmentPackage.scope.agentSessionId,
+      launchId: environmentPackage.scope.launchId,
       packageSnapshotId: environmentPackage.snapshotId,
       workerCapabilityTokenHash: hashWorkerRouteToken(CAPABILITY_TOKEN),
       workerControlTokenHash: hashWorkerRouteToken(CONTROL_TOKEN),
@@ -161,7 +161,7 @@ async function createFixture() {
       .run(deploymentId, JSON.stringify({ imageRef: image.ref }), ATTEMPT_ID);
   });
   const lineage: WorkerControlLineage = {
-    agentSessionId: environmentPackage.scope.agentSessionId,
+    launchId: environmentPackage.scope.launchId,
     packageSnapshotId: environmentPackage.snapshotId,
     requestId: environmentPackage.scope.requestId,
     threadId: turn.threadId,
@@ -412,7 +412,7 @@ async function _expectFirstCleanup(
   );
   const { identity, target } = boot.cleanup.mock.calls[0]![0];
   expect(identity).toEqual({
-    agentSessionId: backend.agentSessionId,
+    launchId: backend.launchId,
     backendKind: backend.backendKind,
     backendSessionId: backend.backendSessionId,
     deploymentId: backend.deploymentId,
@@ -560,7 +560,7 @@ function expectOneFinal(
     workspace_id: fixture.lineage.workspaceId,
     thread_id: fixture.lineage.threadId,
     turn_id: fixture.lineage.turnId,
-    agent_session_id: fixture.lineage.agentSessionId,
+    launch_id: fixture.lineage.launchId,
     package_snapshot_id: fixture.lineage.packageSnapshotId,
     request_id: fixture.lineage.requestId,
     record_key: '8',
@@ -810,7 +810,7 @@ describe('Core cancellation-only final admission', () => {
         'workspaceId',
         'threadId',
         'turnId',
-        'agentSessionId',
+        'launchId',
         'packageSnapshotId',
         'requestId',
       ] as const) {

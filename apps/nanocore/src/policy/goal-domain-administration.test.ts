@@ -264,7 +264,7 @@ async function fixture(options: { readonly extendedDomain?: boolean } = {}) {
       reviewContext: null,
     });
     const turnInput = serializeStructuredWorkerDelegationRequest(request);
-    const agentSessionId = allocateEntityId('as');
+    const launchId = allocateEntityId('as');
     const fixtureSessionStartedAt247 = new Date().toISOString();
     const turn = await store.createTurn(
       workspace.id,
@@ -312,13 +312,13 @@ async function fixture(options: { readonly extendedDomain?: boolean } = {}) {
     const attempt = recordTestExecutionAttempt(coreDb, {
       entry,
       attemptId: allocateEntityId('attempt'),
-      agentSessionId,
+      launchId,
       inputRef: 'issue-package',
       bindingRef: `issue-binding:${requestId}`,
       sessionCompatibilityKey: 'issue-review',
       now: () => new Date().toISOString(),
     });
-    admitTestWorkerTurn(store, turn, agentSessionId, {
+    admitTestWorkerTurn(store, turn, launchId, {
       attemptId: attempt.attemptId,
       environmentPackageSnapshotId: 'issue-package',
     });
@@ -330,14 +330,14 @@ async function fixture(options: { readonly extendedDomain?: boolean } = {}) {
       requestInputHash: commandInputHash({ input: turnInput }),
       stage: 'running_worker',
       iteration: 0,
-      workerSessionId: agentSessionId,
+      workerSessionId: launchId,
       contextDigest: commandInputHash(request),
     });
     const taskLineage: SchedulerExecutionLineage = {
       workspaceId: workspace.id,
       threadId: thread.id,
       turnId: turn.id,
-      agentSessionId,
+      launchId,
       packageSnapshotId: 'issue-package',
     };
     return { thread, turn, taskLineage };

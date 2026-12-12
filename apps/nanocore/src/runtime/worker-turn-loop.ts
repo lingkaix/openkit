@@ -95,7 +95,7 @@ export interface WorkerTurnLoopStartWorkerInput {
   /** Await this exact binding before acknowledging admission or entering execution. */
   readonly onAdmitted: (
     turn: z.infer<typeof TurnSchema>,
-    agentSessionId: string | null
+    launchId: string | null
   ) => void | Promise<void>;
 }
 
@@ -295,7 +295,7 @@ export async function runWorkerTurnLoop(
         input.startWorker({
           turnId: turn.turnId,
           prepared,
-          onAdmitted: async (created, agentSessionId) => {
+          onAdmitted: async (created, launchId) => {
             admissionObserved = true;
             const checkpoint = readWorkerCheckpoint(
               input.workspaceDb,
@@ -316,7 +316,7 @@ export async function runWorkerTurnLoop(
               created.id !== turn.turnId ||
               workspaceIdForOwner(created.owner) !== input.workspaceId ||
               created.threadId !== input.threadId ||
-              (admission.attempt?.agentSessionId ?? null) !== agentSessionId ||
+              (admission.attempt?.launchId ?? null) !== launchId ||
               admission.admission.inputRef.digest !==
                 sha256Hex(serializeStructuredWorkerDelegationRequest(prepared.delegationRequest)) ||
               !checkpoint ||
@@ -336,7 +336,7 @@ export async function runWorkerTurnLoop(
                 409
               );
             }
-            if (agentSessionId !== null) {
+            if (launchId !== null) {
               const bound = await getControlStoreWorkerClient().workspaceCapability(
                 input.workspaceDb,
                 {
@@ -347,7 +347,7 @@ export async function runWorkerTurnLoop(
                     threadId: input.threadId,
                     turnId: turn.turnId,
                     requestId: input.requestId,
-                    agentSessionId,
+                    launchId,
                     now: input.now?.() ?? new Date().toISOString(),
                   },
                 }
@@ -359,7 +359,7 @@ export async function runWorkerTurnLoop(
                   409
                 );
             }
-            workerSessionId = agentSessionId;
+            workerSessionId = launchId;
           },
         })
       )
@@ -612,7 +612,7 @@ export async function bindWorkerCheckpointToPreparedSession(input: {
   readonly threadId: string;
   readonly turnId: string;
   readonly requestId: string | null;
-  readonly agentSessionId: string;
+  readonly launchId: string;
   readonly attemptId: string;
 }): Promise<void> {
   const checkpoint = readWorkerCheckpoint(
@@ -629,7 +629,7 @@ export async function bindWorkerCheckpointToPreparedSession(input: {
     attempt.workspaceId !== input.workspaceId ||
     attempt.threadId !== input.threadId ||
     attempt.turnId !== input.turnId ||
-    attempt.agentSessionId !== input.agentSessionId
+    attempt.launchId !== input.launchId
   )
     throw new TurnStartValidationError(
       'recovery_required',
@@ -644,7 +644,7 @@ export async function bindWorkerCheckpointToPreparedSession(input: {
       threadId: input.threadId,
       turnId: input.turnId,
       requestId: input.requestId,
-      agentSessionId: input.agentSessionId,
+      launchId: input.launchId,
       now: new Date().toISOString(),
     },
   });

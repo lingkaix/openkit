@@ -172,7 +172,7 @@ export function createResourcePolicyOperationImplementations(
         if (
           worker &&
           (!turn ||
-            launchForTurn(db.sqlite, turn) !== context.lineage.agentSessionId ||
+            launchForTurn(db.sqlite, turn) !== context.lineage.launchId ||
             !turn.agentId ||
             isSealedTurnTerminal(turn.status))
         )
@@ -202,7 +202,7 @@ export function createResourcePolicyOperationImplementations(
           requesterKind: worker ? ('worker' as const) : ('person' as const),
           responsibleUserId,
           agentId: turn?.agentId ?? null,
-          agentSessionId: worker ? context.lineage.agentSessionId : null,
+          launchId: worker ? context.lineage.launchId : null,
           now,
         };
         const duplicate = preflightPendingRequest(db.sqlite, {

@@ -685,7 +685,7 @@ const verifiedWorkspaceStop = Symbol('verified-workspace-stop');
 export function applyOriginalWorkspaceStop(
   db: WorkspaceDb,
   value: Extract<ControlExecutionJournalInput, { kind: 'intent' | 'settle' }>,
-  verifyIntent: (db: WorkspaceDb, intent: ExecutionJournalIntent, agentSessionId: string) => void
+  verifyIntent: (db: WorkspaceDb, intent: ExecutionJournalIntent, launchId: string) => void
 ): string {
   return applyControlExecutionJournal(db, value, verifyIntent, undefined, verifiedWorkspaceStop);
 }
@@ -694,7 +694,7 @@ export function applyOriginalWorkspaceStop(
 export function applyControlExecutionJournal(
   db: WorkspaceDb,
   value: ControlExecutionJournalInput,
-  verifyIntent: (db: WorkspaceDb, intent: ExecutionJournalIntent, agentSessionId: string) => void,
+  verifyIntent: (db: WorkspaceDb, intent: ExecutionJournalIntent, launchId: string) => void,
   verifiedUntouchedPreparation?: true,
   authority?: typeof verifiedWorkspaceStop
 ): string {
@@ -741,14 +741,14 @@ export function applyControlExecutionJournal(
   });
   const record = {
     owner: JSON.parse(turn.record_json).owner,
-    agentSessionId:
+    launchId:
       run?.launch.launchId ??
       readMaterializationLaunch(db.sqlite, workId) ??
       ('execution' in input && input.control.kind === 'materialize'
         ? input.control.authorityRefs[1]
         : null),
   };
-  if (!isDeepStrictEqual(record.owner, ref.owner) || !record.agentSessionId)
+  if (!isDeepStrictEqual(record.owner, ref.owner) || !record.launchId)
     throw new Error('Workspace execution requires its actual Worker binding.');
   const roots = db.sqlite
     .prepare('SELECT id FROM control_executions WHERE work_id=?')
@@ -757,7 +757,7 @@ export function applyControlExecutionJournal(
     throw new Error('Workspace execution root conflicts.');
   if (command.kind === 'intent') {
     const intent = input as ExecutionJournalIntent;
-    verifyIntent(db, intent, record.agentSessionId);
+    verifyIntent(db, intent, record.launchId);
     return encodeExecutionJournalValue(
       writeExecutionJournalIntent(db, intent, undefined, authority)
     );
@@ -782,12 +782,7 @@ export function applyControlExecutionJournal(
   const ended = settleExecutionJournalStep(
     db,
     settlement.observedChild
-      ? observedWorkspaceChildSettlement(
-          db,
-          settlement,
-          settlement.observedChild,
-          record.agentSessionId
-        )
+      ? observedWorkspaceChildSettlement(db, settlement, settlement.observedChild, record.launchId)
       : settlement,
     authority
   );
@@ -815,7 +810,7 @@ function observedWorkspaceChildSettlement(
   db: WorkspaceDb,
   settlement: ExecutionJournalSettlement,
   original: NonNullable<ExecutionJournalSettlement['observedChild']>,
-  agentSessionId: string
+  launchId: string
 ): ExecutionJournalSettlement {
   const stored = storedStep(db, settlement.ref);
   const { root, row, control, invocation, span } = stored;
@@ -828,7 +823,7 @@ function observedWorkspaceChildSettlement(
     settlement.expectedExecutionRevision > root.revision ||
     (control.operationId !== null && !observedWorkspaceChildKinds.has(control.kind)) ||
     control.attemptId === null ||
-    !isDeepStrictEqual(control.authorityRefs, [root.workId, agentSessionId, control.attemptId]) ||
+    !isDeepStrictEqual(control.authorityRefs, [root.workId, launchId, control.attemptId]) ||
     !isDeepStrictEqual(control, original.control) ||
     !isDeepStrictEqual(invocation.parent, original.parent) ||
     !isDeepStrictEqual(invocation.carriage, original.carriage) ||
@@ -1217,7 +1212,7 @@ export function readUnusedWorkerTurnJournal(
         !isDeepStrictEqual(control.inputRefs, [attempt.turnId, pkg.snapshotId]) ||
         !isDeepStrictEqual(control.authorityRefs, [
           attempt.turnId,
-          attempt.agentSessionId,
+          attempt.launchId,
           attempt.attemptId,
         ]) ||
         control.physicalFenceRefs.length !== 0 ||

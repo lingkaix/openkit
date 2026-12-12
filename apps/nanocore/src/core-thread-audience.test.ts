@@ -160,7 +160,7 @@ async function createCoreAudienceFixture() {
         authorizationContext: {
           threadId: turn.threadId,
           turnId: turn.id,
-          agentSessionId: null,
+          launchId: null,
           agentId: 'agent_fixture',
           responsibleUserId: turn.triggerActor.id,
           packageDigest: null,
@@ -187,7 +187,7 @@ async function createCoreAudienceFixture() {
   recordTestExecutionAttempt(coreDb, {
     entry,
     attemptId: testEntityId('attempt', `lease_${approvalTurn.id}`),
-    agentSessionId: testEntityId('as', `as_${approvalTurn.id}`),
+    launchId: testEntityId('as', `as_${approvalTurn.id}`),
     inputRef: `pkg_${approvalTurn.id}`,
     bindingRef: `binding_${approvalTurn.id}`,
     sessionCompatibilityKey: 'audience-fixture',

@@ -797,7 +797,7 @@ async function prepareColdTerminalReleaseAttempt(prefix: string) {
     triggerActor: { kind: 'user', id: ownerUserId },
     workspaceInputIds: [],
   });
-  const { turnId, threadId, agentSessionId } = pkg.scope;
+  const { turnId, threadId, launchId } = pkg.scope;
   const admission = createSchedulerAdmissionEntry(coreDb, {
     backendId: 'nanohost',
     queueEntryId: `w1-cold-${randomUUID()}`,
@@ -838,7 +838,7 @@ async function prepareColdTerminalReleaseAttempt(prefix: string) {
     admission,
     `w1-binding-${randomUUID()}`,
     {
-      agentSessionId,
+      launchId,
       packageSnapshotId: pkg.snapshotId,
       workerControlTokenHash: 'a'.repeat(64),
       workerInferenceTokenHash: 'b'.repeat(64),

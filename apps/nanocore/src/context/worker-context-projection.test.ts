@@ -117,7 +117,7 @@ describe('worker Context Package read projection', () => {
       null,
       { status: 'pending', agentId: 'agent_codex_host', executorKind: 'worker' }
     );
-    const agentSessionId = 'as_00000000-0000-7000-8000-000000000004';
+    const launchId = 'as_00000000-0000-7000-8000-000000000004';
     const itemId = 'it_00000000-0000-7000-8000-000000000003';
     const requestId = 'material_compact_trace';
     const request = structuredRequestText('Read the selected revision.');
@@ -148,13 +148,13 @@ describe('worker Context Package read projection', () => {
         admission: new FileStorageAdmission(dataRoot, () => 0n),
       });
       const contextInput = buildWorkerContextPackageWorkspaceInput({
-        agentSessionId,
+        launchId,
         threadId: thread.id,
         turnId: queued.id,
         packageRootDigest: files.packageRootDigest,
       });
       const unresolved = await resolveAgentEnvironmentPackage({
-        agentSessionId,
+        launchId,
         agentSetup: createTestAgentSetup(),
         backend: { kind: 'openshell' },
         captureCoverage: { scope: 'server', value: 'off' },
@@ -171,11 +171,11 @@ describe('worker Context Package read projection', () => {
         workspace: { ...unresolved.workspace, inputs: [contextInput] },
       });
       const packageSnapshotId = environmentPackage.snapshotId;
-      const turn = admitTestWorkerTurn(store, queued, agentSessionId, {
+      const turn = admitTestWorkerTurn(store, queued, launchId, {
         environmentPackageSnapshotId: packageSnapshotId,
       });
       const fullTrace = createWorkerContextPackageTrace({
-        agentSessionId,
+        launchId,
         excludedItems: [],
         goalId: 'goal_history',
         taskId: 'task_history',
@@ -198,7 +198,7 @@ describe('worker Context Package read projection', () => {
           workspaceId,
           threadId: thread.id,
           turnId: turn.id,
-          agentSessionId,
+          launchId,
           packageSnapshotId,
           backendKind: 'openshell',
           backendSessionId: 'sandbox_projection',

@@ -542,9 +542,7 @@ export function createGoalTools(input: {
             )
             .filter(
               (attempt) =>
-                attempt.phase !== 'closed' &&
-                attempt.agentSessionId !== null &&
-                attempt.inputRef !== null
+                attempt.phase !== 'closed' && attempt.launchId !== null && attempt.inputRef !== null
             );
           if (attempts.length !== 1)
             throw new OperationError(
@@ -563,7 +561,7 @@ export function createGoalTools(input: {
                 workspaceId: goal.workspaceId,
                 threadId: attempt.threadId,
                 turnId: attempt.turnId,
-                agentSessionId: attempt.agentSessionId!,
+                launchId: attempt.launchId!,
                 packageSnapshotId: attempt.inputRef!,
               },
               expectedPolicyRevision: parsed.data.expectedPolicyRevision,

@@ -20,15 +20,15 @@ export function nonClosedSandboxAttempts(
   owner: { readonly sqlite: Database.Database }
 ): Array<{ attemptId: string; deadline: string | null }> {
   const sessions = owner.sqlite
-    .prepare(`SELECT attempt_id AS attemptId, agent_session_id AS agentSessionId, backend_session_id AS backendSessionId
+    .prepare(`SELECT attempt_id AS attemptId, launch_id AS launchId, backend_session_id AS backendSessionId
       FROM worker_backend_sessions WHERE runtime_target_id=? AND origin_physical_epoch=?`)
     .all(runtimeTargetId, originPhysicalEpoch) as Array<{
     attemptId: string;
-    agentSessionId: string;
+    launchId: string;
     backendSessionId: string;
   }>;
   const active = coreDb.sqlite.prepare(`
-    SELECT a.attempt_id AS attemptId, a.agent_session_id AS agentSessionId, a.deadline, q.backend_id AS backendId,
+    SELECT a.attempt_id AS attemptId, a.launch_id AS launchId, a.deadline, q.backend_id AS backendId,
       (a.phase <> 'closed' AND NOT (a.phase = 'open' AND a.operation_id IS NULL
         AND a.deadline IS NULL AND a.workspace_id = ? AND a.thread_id = ?
         AND a.turn_id = ? AND a.input_ref IS ?)) AS blocksCleanup
@@ -43,7 +43,7 @@ export function nonClosedSandboxAttempts(
         incarnationId === undefined ||
         nanoHostIncarnationIdFromBackendSessionId(row.backendSessionId) === incarnationId
     )
-    .flatMap(({ attemptId, agentSessionId }) => {
+    .flatMap(({ attemptId, launchId }) => {
       const attempt = active.get(
         environmentPackage.scope.workspaceId,
         environmentPackage.scope.threadId,
@@ -53,13 +53,13 @@ export function nonClosedSandboxAttempts(
       ) as
         | {
             attemptId: string;
-            agentSessionId: string | null;
+            launchId: string | null;
             deadline: string | null;
             backendId: string;
             blocksCleanup: 0 | 1;
           }
         | undefined;
-      if (!attempt || attempt.backendId !== backendId || attempt.agentSessionId !== agentSessionId)
+      if (!attempt || attempt.backendId !== backendId || attempt.launchId !== launchId)
         throw new Error('NanoHost cleanup lacks the original Core backend admission.');
       return attempt.blocksCleanup ? [{ attemptId, deadline: attempt.deadline }] : [];
     });

@@ -73,7 +73,7 @@ async function fixture(withLaunch = false) {
       threadId: sourceTurn.threadId,
       turnId: sourceTurn.id,
       agentId: sourceTurn.agentId ?? (sourceSession ? 'agent_demo' : null),
-      agentSessionId: sourceSession,
+      launchId: sourceSession,
       family,
       operation: family === 'llm' ? 'responses.create' : 'mcp.call-tool',
       capabilityId: family === 'llm' ? 'llm.responses' : 'mcp.call-tool',
@@ -312,7 +312,7 @@ describe('Recorded per-run timeline environment', () => {
       { category: 'llm', unit: 'tokens', source: 'gateway-observed', quantity: 7 },
     ]);
     // Two distinct call records share one recorded launch identifier. The ledger must qualify by Turn.
-    expect(own.context.agentSessionId).toBe(f.sessionId);
+    expect(own.context.launchId).toBe(f.sessionId);
     await f.store.completeTurn(f.turn.id, {
       status: 'completed',
       completedAt: new Date().toISOString(),
@@ -330,7 +330,7 @@ describe('Recorded per-run timeline environment', () => {
         throw new Error('Environment fixture successor Turn publication failed', { cause });
       });
     const otherCall = await f.call({ turn: later });
-    expect(otherCall.context.agentSessionId).toBe(own.context.agentSessionId);
+    expect(otherCall.context.launchId).toBe(own.context.launchId);
     await f.usage(otherCall, [
       { category: 'llm', unit: 'tokens', source: 'gateway-observed', quantity: 97 },
     ]);

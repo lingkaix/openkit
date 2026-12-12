@@ -17,7 +17,7 @@ interface RuntimeEvidenceRow {
   readonly turn_id: string | null;
   readonly goal_id: string | null;
   readonly task_id: string | null;
-  readonly agent_session_id: string | null;
+  readonly launch_id: string | null;
   readonly backend_type: string | null;
   readonly backend_version: string | null;
   readonly placement: RuntimeEvidenceRecord['placement'];
@@ -62,7 +62,7 @@ export interface RecordWorkerRuntimeProvenanceEvidenceInput {
   /** Outer OpenKit turn id. */
   turnId: string;
   /** Outer worker AgentSession id. */
-  agentSessionId: string;
+  launchId: string;
   /** Governance backend family. */
   backendType: string;
   /** Governance backend version. */
@@ -88,7 +88,7 @@ export interface RecordWorkerRuntimeProvenanceEvidenceInput {
 /** Input for one normalized physical worker backend teardown record. */
 export interface RecordWorkerBackendTeardownEvidenceInput {
   /** AgentSession whose backend resources were torn down. */
-  readonly agentSessionId: string;
+  readonly launchId: string;
   /** Governance backend family. */
   readonly backendType: string;
   /** Governance backend version when reported. */
@@ -129,7 +129,7 @@ export function recordWorkerRuntimeProvenanceEvidence(
     turnId: input.turnId,
     goalId: null,
     taskId: null,
-    agentSessionId: input.agentSessionId,
+    launchId: input.launchId,
     backendType: input.backendType,
     backendVersion: input.backendVersion,
     placement: input.placement,
@@ -193,7 +193,7 @@ export function recordWorkerBackendTeardownEvidence(
     turnId: input.turnId,
     goalId: checkpointLineage?.goal_id ?? null,
     taskId: checkpointLineage?.task_id ?? null,
-    agentSessionId: input.agentSessionId,
+    launchId: input.launchId,
     backendType: input.backendType,
     backendVersion: input.backendVersion,
     placement: input.placement,
@@ -258,7 +258,7 @@ export function recordWorkerCheckpointRuntimeEvidence(
     turnId: checkpoint.turnId,
     goalId: checkpoint.goalId,
     taskId: checkpoint.taskId,
-    agentSessionId: checkpoint.workerSessionId,
+    launchId: checkpoint.workerSessionId,
     backendType: checkpoint.workerSessionId ? 'openshell' : null,
     backendVersion: null,
     placement: 'local',
@@ -315,7 +315,7 @@ export function recordMaterializationRuntimeEvidence(
     goalId: null,
     taskId: null,
     // Materialization retains a native worker handle, not a logical AgentSession owner.
-    agentSessionId: null,
+    launchId: null,
     backendType: record.backendKind,
     backendVersion: materializationBackendVersion(record),
     placement: 'unknown',
@@ -542,7 +542,7 @@ function runtimeEvidenceFromRow(row: RuntimeEvidenceRow): RuntimeEvidenceRecord 
     turnId: row.turn_id,
     goalId: row.goal_id,
     taskId: row.task_id,
-    agentSessionId: row.agent_session_id,
+    launchId: row.launch_id,
     backendType: row.backend_type,
     backendVersion: row.backend_version,
     placement: row.placement,
@@ -603,7 +603,7 @@ function insertRuntimeEvidence(
         turn_id,
         goal_id,
         task_id,
-        agent_session_id,
+        launch_id,
         backend_type,
         backend_version,
         placement,
@@ -643,7 +643,7 @@ function insertRuntimeEvidence(
       record.turnId,
       record.goalId,
       record.taskId,
-      record.agentSessionId,
+      record.launchId,
       record.backendType,
       record.backendVersion,
       record.placement,

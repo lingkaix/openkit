@@ -823,7 +823,7 @@ async function createReferenceCascade(
     targetPath: `/openkit/secrets/${suffix}`,
   });
   await createVaultInjectionReceipt(fixture.coreDb, {
-    agentSessionId: testEntityId('as', `session_${suffix}`),
+    launchId: testEntityId('as', `session_${suffix}`),
     backendSummary: `encrypted-file:${referenceId}:v1`,
     grantId,
     injectedAt: DEFAULT_TIME,
@@ -3898,7 +3898,7 @@ describe('ProviderSubscriptionAccountManager', () => {
       expect(row).toMatchObject({
         actor_json: null,
         agent_id: null,
-        agent_session_id: null,
+        launch_id: null,
         capability_call_id: null,
         category: 'system',
         item_id: null,
@@ -4013,7 +4013,7 @@ describe('ProviderSubscriptionAccountManager', () => {
     );
     for (const use of vaultUseRows) {
       expect(use).toEqual({
-        agentSessionId: null,
+        launchId: null,
         auditEventId: expect.stringMatching(/^aud_/),
         backendKind: 'encrypted-file',
         capabilityCallId: null,
@@ -5380,7 +5380,7 @@ async function createObservedInferenceRouteFixture(
         privateRoute: { providerProfileId: 'observed-provider', providerModel },
         requiredCapabilities: ['trusted-worker-inference-relay'],
       }),
-      agentSessionId: 'as_00000000-0000-73a6-ad6e-94db2c0fc59a',
+      launchId: 'as_00000000-0000-73a6-ad6e-94db2c0fc59a',
       backend: { kind: 'openshell' },
       createdAt: DEFAULT_TIME,
       requestId: 'req_observed_worker',
@@ -5412,7 +5412,7 @@ async function createObservedInferenceRouteFixture(
     recordTestExecutionAttempt(fixture.coreDb, {
       entry,
       attemptId: 'attempt_00000000-0000-78e7-a1a8-e35549517347',
-      agentSessionId: environmentPackage.scope.agentSessionId,
+      launchId: environmentPackage.scope.launchId,
       inputRef: environmentPackage.snapshotId,
       bindingRef: 'lease-binding:observed',
       sessionCompatibilityKey: 'observed-inference',

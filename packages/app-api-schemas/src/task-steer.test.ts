@@ -36,14 +36,7 @@ describe('task.steer operation boundary', () => {
     expect(definition.inputSchema.parse({ ...request, input: 'é'.repeat(8192) }).input).toBe(
       'é'.repeat(8192)
     );
-    for (const key of [
-      'actor',
-      'agentSessionId',
-      'modelId',
-      'effort',
-      'environment',
-      'attachments',
-    ]) {
+    for (const key of ['actor', 'launchId', 'modelId', 'effort', 'environment', 'attachments']) {
       expect(
         definition.inputSchema.safeParse({ ...request, [key]: 'inapplicable' }).success,
         key

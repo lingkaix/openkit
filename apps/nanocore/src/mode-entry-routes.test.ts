@@ -134,7 +134,7 @@ class CompletingTurnExecutor extends SimulatedTurnExecutor {
     input: string
   ): Promise<void> {
     const coreDb = this.fixtureOptions.coreDb;
-    if (!coreDb || !context.attemptId || !context.agentSessionId)
+    if (!coreDb || !context.attemptId || !context.launchId)
       throw new Error('Worker fixture lacks exact Core preparation.');
     const turn = store.getTurnById(turnId);
     const db = openWorkspaceDb(coreDb.dataRoot, workspaceIdForOwner(turn.owner));
@@ -147,12 +147,12 @@ class CompletingTurnExecutor extends SimulatedTurnExecutor {
         threadId: turn.threadId,
         turnId,
         requestId: context.requestId ?? null,
-        agentSessionId: context.agentSessionId,
+        launchId: context.launchId,
         attemptId: context.attemptId,
       });
       const environmentPackage = await resolveAgentEnvironmentPackage({
         coreDb,
-        agentSessionId: context.agentSessionId,
+        launchId: context.launchId,
         agentSetup: context.agentSetup!,
         backend: { kind: 'openshell' },
         createdAt: new Date().toISOString(),
@@ -180,7 +180,7 @@ class CompletingTurnExecutor extends SimulatedTurnExecutor {
         backendLineage: { imageRef: environmentPackage.runtime.image.ref, kind: 'reference' },
         backendVersion: null,
         identity: {
-          agentSessionId: context.agentSessionId,
+          launchId: context.launchId,
           backendKind: 'openshell',
           backendSessionId: testEntityId('sbxi', environmentPackage.snapshotId),
           deploymentId: target.deploymentId,
@@ -195,7 +195,7 @@ class CompletingTurnExecutor extends SimulatedTurnExecutor {
       await markWorkerBackendWorkspaceHandoffComplete(coreDb, {
         attemptId: backendSession.attemptId,
       });
-      admitTestWorkerTurn(store, turn, context.agentSessionId, {
+      admitTestWorkerTurn(store, turn, context.launchId, {
         attemptId: context.attemptId,
         environmentPackageSnapshotId: environmentPackage.snapshotId,
       });
@@ -840,7 +840,7 @@ describe('conversation.submit worker storage choice', () => {
       threadId: thread.id,
       agentId: workerSetup.manifest.id,
       principalId: ensureLocalUser(coreDb!),
-      agentSessionId: 'as_00000000-0000-713e-88a7-b182503728ab',
+      launchId: 'as_00000000-0000-713e-88a7-b182503728ab',
     });
     const app = createApp({
       coreDb: coreDb!,
@@ -1346,7 +1346,7 @@ describe('conversation.submit worker acceptance wait', () => {
         turnId: workerTurn!.id,
       };
       const currentAttempt = listSchedulerExecutionAttemptsForTurn(coreDb, workerScope).find(
-        (attempt) => attempt.agentSessionId === store.getTurnLineage(workerTurn!)?.launchId
+        (attempt) => attempt.launchId === store.getTurnLineage(workerTurn!)?.launchId
       );
       expect(
         currentAttempt,
@@ -1354,7 +1354,7 @@ describe('conversation.submit worker acceptance wait', () => {
       ).toBeDefined();
       expect(executor.checkpointAtLaunch).toMatchObject({
         stage: 'running_worker',
-        workerSessionId: currentAttempt!.agentSessionId,
+        workerSessionId: currentAttempt!.launchId,
         stopReason: null,
       });
       // Artifact history and pinned Context input resolve v1 after the current head advances (S16).
@@ -1615,7 +1615,7 @@ describe('conversation.submit worker acceptance wait', () => {
       const [attempt] = listSchedulerExecutionAttemptsForTurn(coreDb, workerScope);
       expect(attempt).toMatchObject({
         phase: 'open',
-        agentSessionId: store.getTurnLineage(running)?.launchId,
+        launchId: store.getTurnLineage(running)?.launchId,
       });
 
       const writer = openCoreDb(dataRoot);
@@ -1806,9 +1806,9 @@ describe('conversation.submit worker acceptance wait', () => {
           turnId: original.turn.id,
         });
         expect(attempts).toHaveLength(1);
-        expect(attempts[0]?.agentSessionId).toBeTruthy();
+        expect(attempts[0]?.launchId).toBeTruthy();
         expect(store.getTurnLineage(store.getTurnById(original.turn.id))?.launchId).toBe(
-          attempts[0]?.agentSessionId
+          attempts[0]?.launchId
         );
       } finally {
         await completion?.catch(() => undefined);
@@ -1985,7 +1985,7 @@ describe('conversation.submit worker acceptance wait', () => {
         );
         expect(checkpoint).toMatchObject({
           requestId,
-          workerSessionId: executor.nativeLineage!.agentSessionId,
+          workerSessionId: executor.nativeLineage!.launchId,
         });
         expect(attempts).toEqual([expect.objectContaining({ phase: 'closing' })]);
         expect(executor.releaseResults).not.toContainEqual(
@@ -2228,7 +2228,7 @@ describe('mode command failure diagnostics', () => {
       vi.spyOn(executor, 'prepareLaunchForTurn').mockImplementation(async (_store, input) => {
         actual.resolveSessionCompatibilityKey({
           ...input,
-          agentSessionId: input.freshAgentSessionId,
+          launchId: input.freshLaunchId,
           triggerActor: input.turn.triggerActor,
           coreDb,
           readNanoHostEnvironment: nanoHostStorage.value.owner.read,
@@ -3089,7 +3089,7 @@ describe('route B queued Task receipts', () => {
         const accepted = await response.json();
         const turn = accepted.turn;
         expect(turn).toMatchObject({ status: 'pending' });
-        expect(turn).not.toHaveProperty('agentSessionId');
+        expect(turn).not.toHaveProperty('launchId');
         expect(store.getTurnLineage(store.getTurnById(turn.id))?.launchId).toBeNull();
         const queued = listQueuedSchedulerAdmissionEntries(coreDb);
         expect(queued).toHaveLength(1);
@@ -3252,7 +3252,7 @@ describe('route B queued Task receipts', () => {
             }).toMatchObject({
               phase: 'closed',
               disposition: 'not_accepted',
-              agent_session_id: null,
+              launch_id: null,
               input_ref: null,
               binding_ref: null,
               operation_id: null,
@@ -3339,7 +3339,7 @@ describe('route B queued Task receipts', () => {
               try {
                 nativeWrite
                   ?.prepare(`INSERT INTO worker_control_sequence_fingerprints
-                    (workspace_id, thread_id, turn_id, agent_session_id, package_snapshot_id,
+                    (workspace_id, thread_id, turn_id, launch_id, package_snapshot_id,
                      request_id, operation, sequence, fingerprint, accepted_at)
                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
                   .run(

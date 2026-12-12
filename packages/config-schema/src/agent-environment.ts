@@ -3,9 +3,9 @@ import { createHash } from 'node:crypto';
 import { isIP } from 'node:net';
 import {
   ActorRefSchema,
-  AgentSessionIdSchema,
   AuditEventIdSchema,
   ItemIdSchema,
+  LaunchIdSchema,
   ReasoningEffortSchema,
   ThreadIdSchema,
   TurnIdSchema,
@@ -193,7 +193,7 @@ export const AgentEnvironmentScopeSchema = z
     threadId: ThreadIdSchema,
     turnId: TurnIdSchema,
     itemId: ItemIdSchema.nullable().optional(),
-    agentSessionId: AgentSessionIdSchema,
+    launchId: LaunchIdSchema,
     triggerActor: ActorRefSchema,
     requestId: z.string().min(1).nullable().optional(),
   })

@@ -26,7 +26,7 @@ export interface RecordWorkspaceSyncReviewInput {
   /** Producing Worker actor and work lineage, captured by the runtime owner. */
   readonly producer?: Pick<
     AuditEvent,
-    'actor' | 'agentId' | 'agentSessionId' | 'requestId' | 'threadId' | 'turnId'
+    'actor' | 'agentId' | 'launchId' | 'requestId' | 'threadId' | 'turnId'
   >;
   /** Public workspace synchronization review item. */
   readonly item: WorkspaceSyncReviewItem;
@@ -145,7 +145,7 @@ export function recordWorkspaceSyncReview(
     threadId: null,
     goalId: null,
     turnId: null,
-    agentSessionId: null,
+    launchId: null,
     backendType: null,
     sourceKind: 'workspace-sync-review',
     summary: workspaceReviewAuditSummary(changeSet),

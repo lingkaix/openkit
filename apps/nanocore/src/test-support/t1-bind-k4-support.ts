@@ -83,7 +83,7 @@ export interface SavedT1BindCrashCut {
   readonly pid: number;
   readonly workspaceId: string;
   readonly threadId: string;
-  readonly agentSessionId: string;
+  readonly launchId: string;
   readonly firstTurnId: string;
   readonly firstAttemptId: string;
   readonly turnId: string;
@@ -197,13 +197,13 @@ export async function stageT1BindCrashSubprocess(root: string): Promise<never> {
     return entry;
   };
 
-  const agentSessionId = testEntityId('as', 'c4-warm-session');
+  const launchId = testEntityId('as', 'c4-warm-session');
   const firstAttemptId = testEntityId('attempt', 'c4-first-attempt');
   const firstEntry = await makeEntry('first');
   const first = await native.admitTurn(firstEntry, {
     attemptId: firstAttemptId,
-    agentSessionId,
-    candidateAgentSessionId: agentSessionId,
+    launchId,
+    candidateLaunchId: launchId,
   });
   await first.complete();
 
@@ -232,8 +232,8 @@ export async function stageT1BindCrashSubprocess(root: string): Promise<never> {
 
   const pendingSecond = native.admitTurn(secondEntry, {
     attemptId: secondAttemptId,
-    agentSessionId,
-    candidateAgentSessionId: testEntityId('as', 'c4-second-unused-candidate'),
+    launchId,
+    candidateLaunchId: testEntityId('as', 'c4-second-unused-candidate'),
   });
   void pendingSecond.catch(() => undefined);
 
@@ -275,7 +275,7 @@ export async function stageT1BindCrashSubprocess(root: string): Promise<never> {
     pid: process.pid,
     workspaceId: DEMO_WORKSPACE_ID,
     threadId: DEMO_THREAD_ID,
-    agentSessionId,
+    launchId,
     firstTurnId: firstEntry.turnId,
     firstAttemptId,
     turnId: secondEntry.turnId,
@@ -416,8 +416,8 @@ export async function verifyC4PostBootWarmReuse(root: string, saved: SavedT1Bind
     const thirdAttemptId = testEntityId('attempt', 'c4-third-warm-attempt');
     const third = await restarted.admitTurn(entry3, {
       attemptId: thirdAttemptId,
-      agentSessionId: saved.agentSessionId,
-      candidateAgentSessionId: testEntityId('as', 'c4-third-unused-candidate'),
+      launchId: saved.launchId,
+      candidateLaunchId: testEntityId('as', 'c4-third-unused-candidate'),
     });
     const thirdBind = readAdmittedTestNanoHost(coreDb, (sqlite) => ({
       bindReceipt: readDurableOriginalCommitByKey(
@@ -744,8 +744,8 @@ export async function runC5EndToEndGateT5K4Witness(root: string) {
     const sessionA2 = testEntityId('as', 'c5-arm-a-post-t5-session');
     const admittedA2 = await native.admitTurn(entryA2, {
       attemptId: attemptA2,
-      agentSessionId: sessionA2,
-      candidateAgentSessionId: sessionA2,
+      launchId: sessionA2,
+      candidateLaunchId: sessionA2,
     });
     await admittedA2.complete();
 
@@ -771,8 +771,8 @@ export async function runC5EndToEndGateT5K4Witness(root: string) {
     try {
       const unexpectedC = await native.admitTurn(entryC2, {
         attemptId: attemptC2,
-        agentSessionId: sessionC2,
-        candidateAgentSessionId: sessionC2,
+        launchId: sessionC2,
+        candidateLaunchId: sessionC2,
       });
       await unexpectedC.cleanup();
     } catch (error) {
@@ -855,8 +855,8 @@ export async function runC5EndToEndGateT5K4Witness(root: string) {
     try {
       const unexpected = await nativeAfterK4.admitTurn(entryB2, {
         attemptId: attemptB2,
-        agentSessionId: sessionB2,
-        candidateAgentSessionId: sessionB2,
+        launchId: sessionB2,
+        candidateLaunchId: sessionB2,
       });
       await unexpected.cleanup();
     } catch (error) {

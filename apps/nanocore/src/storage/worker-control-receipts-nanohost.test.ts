@@ -16,7 +16,7 @@ import {
 import { listWorkerControlRejectedEvidenceForWorkspace } from '../runtime/worker-control-rejected-evidence.js';
 
 const lineage: WorkerLineage = {
-  agentSessionId: 'as_00000000-0000-7e3a-a966-bbf1c9a21fcc',
+  launchId: 'as_00000000-0000-7e3a-a966-bbf1c9a21fcc',
   packageSnapshotId: 'aepsnap_events_1',
   requestId: 'req_events_1',
   threadId: 'th_00000000-0000-7ccc-992e-e88b1e35ca99',
@@ -65,7 +65,7 @@ it('reopens exact Worker receipts and keeps evidence scoped to their original ow
       // Seed the existing worker-entry rejection tuple for the owner-local reader.
       sqlite
         .prepare(`INSERT INTO worker_control_rejected_evidence (
-        rejection_id, workspace_id, thread_id, turn_id, agent_session_id, package_snapshot_id,
+        rejection_id, workspace_id, thread_id, turn_id, launch_id, package_snapshot_id,
         request_id, route, operation, error_code, http_status, message, rejected_at
       ) VALUES (?, ?, ?, ?, ?, ?, ?, 'worker-control', 'event_append', 'lineage-mismatch', 403,
         'Worker control lineage did not match.', ?)`)
@@ -74,7 +74,7 @@ it('reopens exact Worker receipts and keeps evidence scoped to their original ow
           lineage.workspaceId,
           lineage.threadId,
           lineage.turnId,
-          lineage.agentSessionId,
+          lineage.launchId,
           lineage.packageSnapshotId,
           lineage.requestId,
           acceptedAt

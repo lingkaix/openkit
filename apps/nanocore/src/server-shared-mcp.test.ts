@@ -279,7 +279,7 @@ async function fixture() {
     const pkg = await resolveAgentEnvironmentPackage({
       coreDb,
       agentSetup: setup,
-      agentSessionId: testEntityId('as', `shared-mcp-${turn.id}`),
+      launchId: testEntityId('as', `shared-mcp-${turn.id}`),
       backend: { kind: 'openshell' },
       captureCoverage: { scope: 'server', value: 'off' },
       readNanoHostEnvironment: nanoHostStorage.value.owner.read,
@@ -311,7 +311,7 @@ async function fixture() {
       sandboxBindingRef: bindingRef,
     });
     const attempt = submitTestNanoHostWorkerLease(coreDb, admission, bindingRef, registration);
-    admitTestWorkerTurn(store, turn, pkg.scope.agentSessionId, {
+    admitTestWorkerTurn(store, turn, pkg.scope.launchId, {
       attemptId: attempt.attemptId,
       environmentPackageSnapshotId: pkg.snapshotId,
     });
@@ -741,7 +741,7 @@ describe('Server-shared MCP through governed Worker routes', () => {
         workspaceId: scope.workspaceId,
         threadId: scope.threadId,
         turnId: scope.turnId,
-        agentSessionId: scope.agentSessionId,
+        launchId: scope.launchId,
         packageSnapshotId: snapshotId,
         requestId: scope.requestId,
       },
@@ -861,14 +861,14 @@ describe('Server-shared MCP through governed Worker routes', () => {
     ).toBe(true);
     const uses = f.coreDb.sqlite
       .prepare(
-        'SELECT owner_scope, workspace_id, grant_id, audit_event_id, agent_session_id, capability_call_id FROM vault_use_records WHERE outcome = ?'
+        'SELECT owner_scope, workspace_id, grant_id, audit_event_id, launch_id, capability_call_id FROM vault_use_records WHERE outcome = ?'
       )
       .all('succeeded') as {
       owner_scope: string;
       workspace_id: string | null;
       grant_id: string;
       audit_event_id: string | null;
-      agent_session_id: string;
+      launch_id: string;
       capability_call_id: string;
     }[];
     expect(uses.length).toBeGreaterThanOrEqual(2);
@@ -885,9 +885,7 @@ describe('Server-shared MCP through governed Worker routes', () => {
       db.sqlite.prepare('SELECT * FROM audit_events').all()
     ) as Record<string, unknown>[];
     for (const use of uses) {
-      const worker = workers.find(
-        (entry) => entry.pkg.scope.agentSessionId === use.agent_session_id
-      )!;
+      const worker = workers.find((entry) => entry.pkg.scope.launchId === use.launch_id)!;
       expect(worker).toBeDefined();
       const audit = audits.find((entry) => entry.audit_event_id === use.audit_event_id);
       expect(audit).toMatchObject({
@@ -1173,7 +1171,7 @@ describe('Server-shared MCP through governed Worker routes', () => {
             capabilityCallId: settled.executionCallId,
             actor: { kind: 'user', id: approvingUserId },
             workspaceId: worker.workspaceId,
-            agentSessionId: worker.pkg.scope.agentSessionId,
+            launchId: worker.pkg.scope.launchId,
           }),
         ])
       );
@@ -1512,7 +1510,7 @@ describe.skipIf(process.platform === 'win32')(
           grantId: f.grant.grantId,
           ownerScope: 'workspace',
           workspaceId: f.workspaceId,
-          agentSessionId: f.worker.pkg.scope.agentSessionId,
+          launchId: f.worker.pkg.scope.launchId,
           planId: expect.any(String),
           capabilityCallId: expect.any(String),
           auditEventId: expect.any(String),
@@ -1527,7 +1525,7 @@ describe.skipIf(process.platform === 'win32')(
           action: 'vault.resolve',
           actor: { kind: 'user', id: FIXTURE_LOCAL_USER_ID },
           workspaceId: f.workspaceId,
-          agentSessionId: use.agentSessionId,
+          launchId: use.launchId,
           capabilityCallId: use.capabilityCallId,
           vaultGrantId: use.grantId,
           resource: `vault:${use.vaultReferenceId}`,

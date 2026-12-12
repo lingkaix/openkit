@@ -150,9 +150,9 @@ class RecordingTurnExecutor extends SimulatedTurnExecutor {
   ): Promise<PreparedLaunchForTurn> {
     this.prepareCalls.push({ threadId: input.turn.threadId, turnId: input.turn.id });
     const current = this.resident?.threadId === input.turn.threadId ? this.resident : undefined;
-    const resolveKey = (agentSessionId: string) =>
+    const resolveKey = (launchId: string) =>
       resolveSessionCompatibilityKey({
-        agentSessionId,
+        launchId,
         coreDb: this.fixtureCore,
         agentSetup: input.agentSetup,
         backend: { kind: 'openshell' },
@@ -179,25 +179,25 @@ class RecordingTurnExecutor extends SimulatedTurnExecutor {
         current.sessionCompatibilityKey === sessionCompatibilityKey
       ) {
         return {
-          agentSessionId: current.id,
+          launchId: current.id,
           currentResident,
           replacementRequired: false,
           sessionCompatibilityKey,
         };
       }
       return {
-        agentSessionId: input.freshAgentSessionId,
+        launchId: input.freshLaunchId,
         currentResident,
         replacementRequired: true,
-        sessionCompatibilityKey: resolveKey(input.freshAgentSessionId),
+        sessionCompatibilityKey: resolveKey(input.freshLaunchId),
       };
     }
 
     return {
-      agentSessionId: input.freshAgentSessionId,
+      launchId: input.freshLaunchId,
       currentResident: null,
       replacementRequired: false,
-      sessionCompatibilityKey: resolveKey(input.freshAgentSessionId),
+      sessionCompatibilityKey: resolveKey(input.freshLaunchId),
     };
   }
 
@@ -215,7 +215,7 @@ class RecordingTurnExecutor extends SimulatedTurnExecutor {
     }
     attemptRecords.finalizeSchedulerExecutionAttemptInput(this.fixtureCore, {
       attemptId: input.attemptId,
-      inputRef: `aepsnap_${input.preparation.turn.id}_${input.prepared.agentSessionId}`,
+      inputRef: `aepsnap_${input.preparation.turn.id}_${input.prepared.launchId}`,
       bindingRef: `attempt-binding:${input.attemptId}`,
     });
     return undefined;
@@ -1690,11 +1690,11 @@ describe('scheduler dispatch loop', () => {
       );
     const prepare = vi.spyOn(native.executor, 'prepareLaunchForTurn');
     const admit = (entry: typeof firstEntry, label: string) => {
-      const agentSessionId = testEntityId('as', `image_fifo_${label}`);
+      const launchId = testEntityId('as', `image_fifo_${label}`);
       return native.admitTurn(entry, {
         attemptId: testEntityId('attempt', `image_fifo_${label}`),
-        agentSessionId,
-        candidateAgentSessionId: agentSessionId,
+        launchId,
+        candidateLaunchId: launchId,
       });
     };
     const first = admit(firstEntry, 'first');
@@ -2802,7 +2802,7 @@ describe('scheduler dispatch loop', () => {
           runSchedulerDispatchLoop({
             agentManifests: [manifest],
             coreDb,
-            createAgentSessionId: () => testEntityId('as', 'as_cancelled_followup'),
+            createLaunchId: () => testEntityId('as', 'as_cancelled_followup'),
             createAttemptId: () => 'attempt_00000000-0000-72af-8c2e-1e6ef35d16c4',
 
             gatewayConfig: createTestGatewayConfig(),
@@ -3131,7 +3131,7 @@ describe('scheduler dispatch loop', () => {
           gatewayConfig: createTestGatewayConfig(),
           agentManifests: [agentManifest()],
           coreDb,
-          createAgentSessionId: () => testEntityId('as', `session_activated_policy_${stage}`),
+          createLaunchId: () => testEntityId('as', `session_activated_policy_${stage}`),
           createAttemptId: () => testEntityId('attempt', `attempt_activated_policy_${stage}`),
           maxDispatches: 1,
           providerRegistry: localProviderRegistry(),
@@ -3251,7 +3251,7 @@ describe('scheduler dispatch loop', () => {
           gatewayConfig: createTestGatewayConfig(),
           agentManifests: [agentManifest()],
           coreDb,
-          createAgentSessionId: () => testEntityId('as', 'as_revoked_dispatch'),
+          createLaunchId: () => testEntityId('as', 'as_revoked_dispatch'),
           createAttemptId: () => 'attempt_00000000-0000-7123-9ea9-95893b159388',
 
           maxDispatches: 1,
@@ -3360,7 +3360,7 @@ describe('scheduler dispatch loop', () => {
           gatewayConfig: createTestGatewayConfig(),
           agentManifests: [agentManifest()],
           coreDb,
-          createAgentSessionId: () => testEntityId('as', 'as_admin_race'),
+          createLaunchId: () => testEntityId('as', 'as_admin_race'),
           createAttemptId: () => 'attempt_00000000-0000-7c1c-bfd4-b3a6b6a9345c',
 
           maxDispatches: 1,
@@ -3414,7 +3414,7 @@ describe('scheduler dispatch loop', () => {
             'queue_replacement_blocker'
           ),
           attemptId: 'attempt_00000000-0000-7a86-a6a6-2a2a8154b10b',
-          agentSessionId: testEntityId('as', 'as_replacement_blocker'),
+          launchId: testEntityId('as', 'as_replacement_blocker'),
           inputRef: 'aepsnap_lease_replacement_blocker',
           bindingRef: 'attempt-binding:lease_replacement_blocker',
           sessionCompatibilityKey: `sha256:${'b'.repeat(64)}`,
@@ -3464,7 +3464,7 @@ describe('scheduler dispatch loop', () => {
             gatewayConfig: createTestGatewayConfig(),
             agentManifests: [agentManifest()],
             coreDb,
-            createAgentSessionId: () => testEntityId('as', 'as_replacement_successor'),
+            createLaunchId: () => testEntityId('as', 'as_replacement_successor'),
             createAttemptId: () => 'attempt_00000000-0000-7ff4-8557-71fde470b861',
 
             maxDispatches: 1,
@@ -3520,7 +3520,7 @@ describe('scheduler dispatch loop', () => {
       const result = await runSchedulerDispatchLoop({
         gatewayConfig: createTestGatewayConfig(),
         coreDb,
-        createAgentSessionId: () => testEntityId('as', 'as_loop_1'),
+        createLaunchId: () => testEntityId('as', 'as_loop_1'),
         createAttemptId: () => 'attempt_00000000-0000-7a8c-94ac-65fe1fadecf1',
 
         maxDispatches: 1,
@@ -3568,7 +3568,7 @@ describe('scheduler dispatch loop', () => {
       expect(turnExecutor.calls).toEqual([
         {
           context: {
-            agentSessionId: testEntityId('as', 'as_loop_1'),
+            launchId: testEntityId('as', 'as_loop_1'),
             agentSetup: expectedSetup,
             requestId: '00000000-0000-4000-8000-00000000d201',
             attemptId: 'attempt_00000000-0000-7a8c-94ac-65fe1fadecf1',
@@ -3622,7 +3622,7 @@ describe('scheduler dispatch loop', () => {
       const blocker = recordTestExecutionAttempt(coreDb, {
         entry: schedulerRecords.requireSchedulerAdmissionEntry(coreDb, 'queue_busy_active'),
         attemptId: 'attempt_00000000-0000-706c-8647-6dad21690cd7',
-        agentSessionId: testEntityId('as', 'as_busy_active'),
+        launchId: testEntityId('as', 'as_busy_active'),
         inputRef: 'aepsnap_lease_busy_active',
         bindingRef: 'attempt-binding:lease_busy_active',
         sessionCompatibilityKey: `sha256:${'b'.repeat(64)}`,
@@ -3667,7 +3667,7 @@ describe('scheduler dispatch loop', () => {
         gatewayConfig: createTestGatewayConfig(),
         agentManifests: [agentManifest()],
         coreDb,
-        createAgentSessionId: () => testEntityId('as', 'as_later_dispatchable'),
+        createLaunchId: () => testEntityId('as', 'as_later_dispatchable'),
         createAttemptId: () => 'attempt_00000000-0000-7ac0-ad21-841055513cdc',
 
         maxDispatches: 1,
@@ -3762,7 +3762,7 @@ describe('scheduler dispatch loop', () => {
           gatewayConfig: createTestGatewayConfig(),
           agentManifests: [agentManifest()],
           coreDb,
-          createAgentSessionId: () => testEntityId('as', 'as_commit_failed'),
+          createLaunchId: () => testEntityId('as', 'as_commit_failed'),
           createAttemptId: () => 'attempt_00000000-0000-70d0-899e-247d127f901d',
 
           maxDispatches: 1,
@@ -3820,7 +3820,7 @@ describe('scheduler dispatch loop', () => {
 
       const setup = createTestAgentSetup();
       const sessionCompatibilityKey = resolveSessionCompatibilityKey({
-        agentSessionId: testEntityId('as', 'as_live_continuity'),
+        launchId: testEntityId('as', 'as_live_continuity'),
         agentSetup: setup,
         backend: { kind: 'openshell' },
         requestId: fixtureRequestId('req_continuity_live'),
@@ -3852,7 +3852,7 @@ describe('scheduler dispatch loop', () => {
         gatewayConfig: createTestGatewayConfig(),
         agentManifests: [setup.manifest],
         coreDb,
-        createAgentSessionId: () => testEntityId('as', 'as_fresh_continuity'),
+        createLaunchId: () => testEntityId('as', 'as_fresh_continuity'),
         createAttemptId: () => 'attempt_00000000-0000-7caa-ba8c-5f2dc3830e32',
 
         maxDispatches: 1,
@@ -3870,10 +3870,10 @@ describe('scheduler dispatch loop', () => {
           (attempt) => attempt.attempt_id === 'attempt_00000000-0000-7caa-ba8c-5f2dc3830e32'
         )
       ).toMatchObject({
-        agent_session_id: testEntityId('as', 'as_live_continuity'),
+        launch_id: testEntityId('as', 'as_live_continuity'),
       });
       expect(turnExecutor.calls[0]?.context).toMatchObject({
-        agentSessionId: testEntityId('as', 'as_live_continuity'),
+        launchId: testEntityId('as', 'as_live_continuity'),
         agentSetup: setup,
         attemptId: 'attempt_00000000-0000-7caa-ba8c-5f2dc3830e32',
         sessionCompatibilityKey,
@@ -3990,10 +3990,10 @@ describe('scheduler dispatch loop', () => {
       expect(attempts).toHaveLength(2);
       expect(new Set(attempts.map((attempt) => attempt.attempt_id)).size).toBe(2);
       expect(new Set(attempts.map((attempt) => attempt.turn_id)).size).toBe(2);
-      const launches = turnExecutor.calls.map((call) => call.context?.agentSessionId);
+      const launches = turnExecutor.calls.map((call) => call.context?.launchId);
       expect(launches).toEqual([expect.any(String), expect.any(String)]);
       expect(new Set(launches).size).toBe(2);
-      expect(attempts.map((a) => a.agent_session_id)).toEqual(launches);
+      expect(attempts.map((a) => a.launch_id)).toEqual(launches);
     } finally {
       coreDb.sqlite.close();
     }
@@ -4031,7 +4031,7 @@ describe('scheduler dispatch loop', () => {
       const result = await runSchedulerDispatchLoop({
         gatewayConfig: createTestGatewayConfig(),
         coreDb,
-        createAgentSessionId: () => testEntityId('as', 'as_setup_ledger'),
+        createLaunchId: () => testEntityId('as', 'as_setup_ledger'),
         createAttemptId: () => 'attempt_00000000-0000-7884-9382-36d53997207b',
 
         dependencies: { providerCredentialResolver: () => 'test-key' },
@@ -4096,7 +4096,7 @@ describe('scheduler dispatch loop', () => {
         await terminalizeGovernedWorkerTurn({
           store: owner,
           turnId,
-          agentSessionId: null,
+          launchId: null,
           requestId: context!.requestId!,
           outcome: 'failed',
           completedAt: '2026-07-05T00:00:03.000Z',
@@ -4126,7 +4126,7 @@ describe('scheduler dispatch loop', () => {
         runSchedulerDispatchLoop({
           gatewayConfig: createTestGatewayConfig(),
           coreDb,
-          createAgentSessionId: () => testEntityId('as', 'as_terminal_busy'),
+          createLaunchId: () => testEntityId('as', 'as_terminal_busy'),
           createAttemptId: () => 'attempt_00000000-0000-71f0-b376-c879918fc38e',
           maxDispatches: 1,
           providerRegistry: localProviderRegistry(),
@@ -4185,7 +4185,7 @@ describe('scheduler dispatch loop', () => {
           turnId: attempt.turnId,
         };
         const registration = {
-          agentSessionId: attempt.agentSessionId!,
+          launchId: attempt.launchId!,
           packageSnapshotId: attempt.inputRef!,
           workerControlTokenHash: 'a'.repeat(64),
           workerInferenceTokenHash: 'b'.repeat(64),
@@ -4195,7 +4195,7 @@ describe('scheduler dispatch loop', () => {
           backendLineage: { imageRef: 'openkit/worker-codex:dev', kind: 'reference' },
           backendVersion: null,
           identity: {
-            agentSessionId: registration.agentSessionId,
+            launchId: registration.launchId,
             packageSnapshotId: registration.packageSnapshotId,
             backendKind: 'openshell',
             backendSessionId: 'fixture-lost-worker-submit',
@@ -4247,7 +4247,7 @@ describe('scheduler dispatch loop', () => {
         runSchedulerDispatchLoop({
           gatewayConfig: createTestGatewayConfig(),
           coreDb,
-          createAgentSessionId: () => testEntityId('as', 'as_loop_failed'),
+          createLaunchId: () => testEntityId('as', 'as_loop_failed'),
           createAttemptId: () => 'attempt_00000000-0000-7183-99eb-6319956c61b9',
 
           maxDispatches: 1,
@@ -4275,7 +4275,7 @@ describe('scheduler dispatch loop', () => {
             {
               sandboxBindingRef: closedAttempt.bindingRef!,
               lineage: {
-                agentSessionId: testEntityId('as', 'as_loop_failed'),
+                launchId: testEntityId('as', 'as_loop_failed'),
                 packageSnapshotId: closedAttempt.inputRef!,
                 threadId: 'th_00000000-0000-7000-8000-000000000001',
                 turnId: testEntityId('tu', 'turn_loop_failed'),
@@ -4306,7 +4306,7 @@ describe('scheduler dispatch loop', () => {
         coreDb,
         'attempt_00000000-0000-7b13-9b8b-0f01dab3ae69'
       );
-      if (!context?.agentSessionId) {
+      if (!context?.launchId) {
         throw new Error('Expected scheduler-owned AgentSession lineage.');
       }
       const target = await seedBackendRuntimeTarget(coreDb);
@@ -4314,7 +4314,7 @@ describe('scheduler dispatch loop', () => {
         backendLineage: { imageRef: 'openkit/worker-codex:dev', kind: 'reference' },
         backendVersion: '0.0.99',
         identity: {
-          agentSessionId: context.agentSessionId,
+          launchId: context.launchId,
           backendKind: 'openshell',
           backendSessionId: `openkit-${testEntityId('as', 'as_cleanup_pending')}`,
           deploymentId: target.deploymentId,
@@ -4351,7 +4351,7 @@ describe('scheduler dispatch loop', () => {
         coreDb,
         lease.attemptId,
         {
-          agentSessionId: context.agentSessionId,
+          launchId: context.launchId,
           packageSnapshotId: lease.inputRef!,
           workerControlTokenHash: 'a'.repeat(64),
           workerInferenceTokenHash: 'b'.repeat(64),
@@ -4397,7 +4397,7 @@ describe('scheduler dispatch loop', () => {
           gatewayConfig: createTestGatewayConfig(),
           agentManifests: [agentManifest()],
           coreDb,
-          createAgentSessionId: () => testEntityId('as', 'as_cleanup_pending'),
+          createLaunchId: () => testEntityId('as', 'as_cleanup_pending'),
           createAttemptId: () => 'attempt_00000000-0000-7b13-9b8b-0f01dab3ae69',
 
           maxDispatches: 1,

@@ -35,9 +35,9 @@ import { DEMO_WORKSPACE_ID, seedDemoWorkspace } from '../test-support/demo-store
 import { testEntityId } from '../test-support/entity-ids.js';
 import { recordTestExecutionAttempt } from '../test-support/execution-attempt.js';
 import { ensureLocalUser, FIXTURE_LOCAL_USER_ID } from '../test-support/local-user.js';
+import { testNanoHostReadiness } from '../test-support/nanohost-readiness.js';
 import { recordTestNativeRuntimeTarget } from '../test-support/native-environment.js';
 import { TEST_WORKER_RELEASE_IDENTITY } from '../test-support/release-identity.js';
-import { testNanoHostReadiness } from '../test-support/nanohost-readiness.js';
 import {
   createTestQueueEntry,
   schedulerFixtureInput,
@@ -358,7 +358,7 @@ async function createStockS3TransportRoot(registerCleanup: (fn: () => Promise<vo
   const attemptId = testEntityId('attempt', 's5_step1_transport');
   const threadId = testEntityId('th', 's5_step1_transport');
   const turnId = testEntityId('tu', 's5_step1_transport');
-  const agentSessionId = testEntityId('as', 's5_step1_transport');
+  const launchId = testEntityId('as', 's5_step1_transport');
   const packageSnapshotId = 'aepsnap_s5_step1';
   const backendSessionId = `${SBXI_ONE}-backend`;
   const entry = createSchedulerAdmissionEntry(coreDb, {
@@ -376,7 +376,7 @@ async function createStockS3TransportRoot(registerCleanup: (fn: () => Promise<vo
   recordTestExecutionAttempt(coreDb, {
     entry,
     attemptId,
-    agentSessionId,
+    launchId,
     inputRef: packageSnapshotId,
     bindingRef: SBXI_ONE,
     sessionCompatibilityKey: 'fixture-s5-step1',
@@ -388,7 +388,7 @@ async function createStockS3TransportRoot(registerCleanup: (fn: () => Promise<vo
       backendLineage: { kind: 'reference', imageRef: 'worker:test' },
       backendVersion: '0.0.99',
       identity: {
-        agentSessionId,
+        launchId,
         backendKind: 'openshell',
         backendSessionId,
         deploymentId: target.deploymentId,
@@ -429,7 +429,7 @@ async function createStockS3TransportRoot(registerCleanup: (fn: () => Promise<vo
     coreDb,
     target,
     attemptId,
-    agentSessionId,
+    launchId,
     backendSessionId,
     packageSnapshotId,
     deleteInput,
@@ -464,7 +464,7 @@ describe('S5 Step 1: original proof, M6 representation (L2 boundary), R2, C1b/C4
     async (registerCleanup) => {
       const root = await createNativeStorageRoot(registerCleanup, 'r2a');
       const reserved = await root.createAndReserve({
-        agentSessionId: testEntityId('as', 's5_r2a_orig'),
+        launchId: testEntityId('as', 's5_r2a_orig'),
         authorizeContributor: () => true,
         deploymentId: root.deploymentId,
         layout: STORAGE_LAYOUT,
@@ -571,7 +571,7 @@ describe('S5 Step 1: original proof, M6 representation (L2 boundary), R2, C1b/C4
     async (registerCleanup) => {
       const root = await createNativeStorageRoot(registerCleanup, 'r2b');
       const gen1Reserved = await root.createAndReserve({
-        agentSessionId: testEntityId('as', 's5_r2b_gen1'),
+        launchId: testEntityId('as', 's5_r2b_gen1'),
         authorizeContributor: () => true,
         deploymentId: root.deploymentId,
         layout: STORAGE_LAYOUT,
@@ -601,7 +601,7 @@ describe('S5 Step 1: original proof, M6 representation (L2 boundary), R2, C1b/C4
       });
       // Successor reserves and activates G+1 = 2 before the dead caller could observe G=1's ACK.
       const gen2Reserved = await root.reserve({
-        agentSessionId: testEntityId('as', 's5_r2b_gen2'),
+        launchId: testEntityId('as', 's5_r2b_gen2'),
         authorizeContributor: () => true,
         expectedRevision: gen1Released.revision,
         layout: STORAGE_LAYOUT,
@@ -674,7 +674,7 @@ describe('S5 Step 1: original proof, M6 representation (L2 boundary), R2, C1b/C4
       const root = await createNativeStorageRoot(registerCleanup, 'c1b');
       const missingRef = allocateEntityId('wst');
       const intact = await root.createAndReserve({
-        agentSessionId: testEntityId('as', 's5_c1b_intact'),
+        launchId: testEntityId('as', 's5_c1b_intact'),
         authorizeContributor: () => true,
         deploymentId: root.deploymentId,
         layout: STORAGE_LAYOUT,
@@ -751,7 +751,7 @@ describe('S5 Step 1: original proof, M6 representation (L2 boundary), R2, C1b/C4
     async (registerCleanup) => {
       const root = await createNativeStorageRoot(registerCleanup, 'c4b');
       const reserved = await root.createAndReserve({
-        agentSessionId: testEntityId('as', 's5_c4b_quarantine'),
+        launchId: testEntityId('as', 's5_c4b_quarantine'),
         authorizeContributor: () => true,
         deploymentId: root.deploymentId,
         layout: STORAGE_LAYOUT,
@@ -792,7 +792,7 @@ describe('S5 Step 1: original proof, M6 representation (L2 boundary), R2, C1b/C4
         attachmentGeneration: 1,
         revision: 4,
         currentSandboxBindingRef: null,
-        currentAgentSessionId: null,
+        reservationLaunchId: null,
         currentThreadId: null,
         currentWorkSlotRef: null,
       });

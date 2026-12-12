@@ -1,7 +1,7 @@
 import {
-  AgentSessionIdSchema,
   CapabilityCallIdSchema,
   isEntityId,
+  LaunchIdSchema,
   ThreadIdSchema,
   TurnIdSchema,
   WorkspaceIdSchema,
@@ -48,7 +48,7 @@ export const WorkerLineageSchema = z
     workspaceId: WorkspaceIdSchema,
     threadId: ThreadIdSchema,
     turnId: TurnIdSchema,
-    agentSessionId: AgentSessionIdSchema,
+    launchId: LaunchIdSchema,
     packageSnapshotId: WorkerOpaqueIdSchema,
     requestId: WorkerOpaqueIdSchema.nullable().optional(),
   })
@@ -1053,23 +1053,23 @@ export type WorkerErrorEnvelope = z.infer<typeof WorkerErrorEnvelopeSchema>;
 /**
  * Derives the closed AEP and Context input slots owned by one admitted AgentSession.
  *
- * @param agentSessionId Exact internal identity, without a lossy path transformation.
+ * @param launchId Exact internal identity, without a lossy path transformation.
  * @returns Stable absolute input paths and file-effect slot-relative paths.
  * @throws Error when the identity is missing or is not a canonical path segment.
  */
-export function workerSessionInputPaths(agentSessionId: string | undefined) {
-  if (!isEntityId('as', agentSessionId)) {
+export function workerSessionInputPaths(launchId: string | undefined) {
+  if (!isEntityId('as', launchId)) {
     throw new Error('Worker inputs require a canonical AgentSession identity.');
   }
-  const root = `/openkit/sessions/${agentSessionId}`;
+  const root = `/openkit/sessions/${launchId}`;
   return {
     root,
     packagePath: `${root}/config/package.json`,
     contextRoot: `${root}/context`,
     supplyRoot: `${root}/supply/inputs`,
-    packageRelativePath: `${agentSessionId}/config/package.json`,
-    contextRelativePath: `${agentSessionId}/context`,
-    supplyRelativePath: `${agentSessionId}/supply/inputs`,
+    packageRelativePath: `${launchId}/config/package.json`,
+    contextRelativePath: `${launchId}/context`,
+    supplyRelativePath: `${launchId}/supply/inputs`,
   };
 }
 

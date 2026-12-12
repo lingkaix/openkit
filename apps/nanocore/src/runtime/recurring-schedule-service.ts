@@ -163,7 +163,7 @@ export function validatePollSource(
     !isDeepStrictEqual(occurrence.snapshot.actor, source.triggerActor) ||
     recurringCanonicalTurnPublicationIssue(entry, turn) ||
     turn?.status !== 'running' ||
-    session?.id !== source.agentSessionId ||
+    session?.id !== source.launchId ||
     session.environmentPackageSnapshotId !== source.packageSnapshotId ||
     session.agentId !== turn.agentId ||
     !canPublishScheduledEvent(coreDb, input.store, source)
@@ -268,7 +268,7 @@ async function publishOriginal(input: Publication, r: RecurringOccurrence, now: 
               workspaceId,
               threadId: pollEntry.threadId,
               turnId: pollEntry.turnId,
-              agentSessionId: resident.id,
+              launchId: resident.id,
               packageSnapshotId: resident.environmentPackageSnapshotId,
               triggerActor: actor,
             }

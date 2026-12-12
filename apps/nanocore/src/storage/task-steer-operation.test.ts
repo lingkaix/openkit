@@ -40,11 +40,11 @@ async function fixture(terminal = false, pending = false) {
     null,
     terminal ? {} : { status: 'pending', agentId: 'codex-worker', executorKind: 'worker' }
   );
-  const agentSessionId = allocateEntityId('as');
+  const launchId = allocateEntityId('as');
   const timestamp = new Date().toISOString();
   if (terminal) await store.updateTurn(turn.id, { status: 'completed', completedAt: timestamp });
   else if (!pending) {
-    turn = admitTestWorkerTurn(store, turn, agentSessionId, {
+    turn = admitTestWorkerTurn(store, turn, launchId, {
       environmentPackageSnapshotId: 'original-package',
     });
   }

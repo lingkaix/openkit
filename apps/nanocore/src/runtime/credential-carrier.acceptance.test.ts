@@ -143,7 +143,7 @@ async function fixture(
   const targetPath = `/sandbox/${randomUUID()}/${randomUUID()}`;
   const referenceId = testEntityId('vault', randomUUID());
   const grantId = testEntityId('grant', randomUUID());
-  const agentSessionId = testEntityId('as', randomUUID());
+  const launchId = testEntityId('as', randomUUID());
   const vault = createVaultUnlockState({
     backendKind: 'encrypted-file',
     storeDir: join(root, 'vault'),
@@ -174,7 +174,7 @@ async function fixture(
     ownerScope,
     ...(ownerScope === 'workspace' ? { workspaceId: DEMO_WORKSPACE_ID } : {}),
     lifetime: 'agent-session',
-    targetAgentSessionId: agentSessionId,
+    targetLaunchId: launchId,
     allowedInjectionPaths,
   });
   let turn: Awaited<ReturnType<typeof store.createTurn>>;
@@ -285,8 +285,8 @@ async function fixture(
     recordTestExecutionAttempt(coreDb, {
       entry,
       attemptId,
-      agentSessionId,
-      inputRef: `aepsnap_${turn.id}_${agentSessionId}`,
+      launchId,
+      inputRef: `aepsnap_${turn.id}_${launchId}`,
       bindingRef: sandboxBindingRef,
       sessionCompatibilityKey: 'synthetic-static-file',
       now: () => new Date().toISOString(),
@@ -332,7 +332,7 @@ async function fixture(
       captureCoverage: { scope: 'server', value: 'off' },
       coreDb,
       agentSetup,
-      agentSessionId,
+      launchId,
       backend: { kind: 'openshell' },
       turn,
       triggerActor: turn.triggerActor,
@@ -350,7 +350,7 @@ async function fixture(
     targetPath,
     referenceId,
     grantId,
-    agentSessionId,
+    launchId,
     vault,
     turn,
     entry,
@@ -489,14 +489,14 @@ async function start(
   if (f.helper) {
     admitted = await native.admitTurn(f.entry, {
       attemptId: f.attemptId,
-      agentSessionId: f.agentSessionId,
-      candidateAgentSessionId: f.agentSessionId,
+      launchId: f.launchId,
+      candidateLaunchId: f.launchId,
     });
     execution = admitted.execution;
   } else {
     execution = native.executor.startTurn(f.store, f.turn.id, f.turnInput ?? 'Use synthetic file', {
       agentSetup: f.agentSetup,
-      agentSessionId: f.agentSessionId,
+      launchId: f.launchId,
       attemptId: f.attemptId,
       sandboxBindingRef: f.sandboxBindingRef,
       triggerActor: f.turn.triggerActor,
@@ -1326,7 +1326,7 @@ describe('credential carrier slice 1: Core acceptance', () => {
     expect(retainedReceipts.length).toBe(1);
     expect(retainedReceipts[0]?.grantId === f.grantId).toBe(true);
     expect(
-      retainedReceipts[0]?.agentSessionId === f.agentSessionId &&
+      retainedReceipts[0]?.launchId === f.launchId &&
         retainedReceipts[0]?.attemptId === f.attemptId,
       'receipt does not retain the exact approved authority and consuming attempt'
     ).toBe(true);
@@ -1552,8 +1552,8 @@ describe('credential carrier slice 1: Core acceptance', () => {
     recordTestExecutionAttempt(f.coreDb, {
       entry: taskEntry,
       attemptId: taskAttemptId,
-      agentSessionId: f.agentSessionId,
-      inputRef: `aepsnap_${taskTurn.id}_${f.agentSessionId}`,
+      launchId: f.launchId,
+      inputRef: `aepsnap_${taskTurn.id}_${f.launchId}`,
       bindingRef: f.sandboxBindingRef,
       sessionCompatibilityKey: 'synthetic-static-file',
       now: () => new Date().toISOString(),
@@ -1610,7 +1610,7 @@ describe('credential carrier slice 1: Core acceptance', () => {
     expect(retainedReceipts.length).toBe(1);
     expect(retainedReceipts[0]?.grantId === f.grantId).toBe(true);
     expect(
-      retainedReceipts[0]?.agentSessionId === f.agentSessionId &&
+      retainedReceipts[0]?.launchId === f.launchId &&
         retainedReceipts[0]?.attemptId === taskAttemptId,
       'receipt does not retain the exact approved authority and consuming goal-linked attempt'
     ).toBe(true);
@@ -1739,7 +1739,7 @@ describe('credential carrier slice 1: Core acceptance', () => {
           {
             tokenFamily: 'capability',
           }
-        ).scope.agentSessionId === f.agentSessionId,
+        ).scope.launchId === f.launchId,
         'precondition: original binding must authorize its own route'
       ).toBe(true);
       native.peerFaults.failSandboxDelete = fails;
@@ -1787,7 +1787,7 @@ describe('credential carrier slice 1: Core acceptance', () => {
         workspaceId: DEMO_WORKSPACE_ID,
         threadId: f.turn.threadId,
       });
-      expect(f.store.getTurnLineage(f.turn)?.launchId).toBe(f.agentSessionId);
+      expect(f.store.getTurnLineage(f.turn)?.launchId).toBe(f.launchId);
       // S5-7-NO-FINAL-EXIT: an unproved whole Stop revokes routing, not the Turn's outcome.
       if (fails) {
         expect(f.store.getTurnById(f.turn.id)).toMatchObject({ status: 'running' });
@@ -1863,14 +1863,14 @@ describe('credential carrier slice 1: Core acceptance', () => {
         });
         expect(storage).toBeNull();
       }
-      const nextAgentSessionId = testEntityId('as', randomUUID());
+      const nextLaunchId = testEntityId('as', randomUUID());
       const nextGrantId = testEntityId('grant', randomUUID());
       await createVaultGrant(f.coreDb, {
         grantId: nextGrantId,
         vaultReferenceId: f.referenceId,
         ownerScope: 'server',
         lifetime: 'agent-session',
-        targetAgentSessionId: nextAgentSessionId,
+        targetLaunchId: nextLaunchId,
         allowedInjectionPaths: ['runtime-file'],
       });
       const nextThread = await f.store.createThread(
@@ -1921,7 +1921,7 @@ describe('credential carrier slice 1: Core acceptance', () => {
       const resolve = vi.spyOn(f.vault.backend(), 'resolve');
       const preparation = native.executor.prepareLaunchForTurn!(f.store, {
         agentSetup: nextSetup,
-        freshAgentSessionId: nextAgentSessionId,
+        freshLaunchId: nextLaunchId,
         requestId: nextRequestId,
         turn: nextTurn,
         turnInput: 'Use synthetic file',
@@ -1937,8 +1937,7 @@ describe('credential carrier slice 1: Core acceptance', () => {
             .items.filter((item) => item.source === 'sandbox-runtime')
             .map((item) => item.state)
         ).toEqual(sandboxes.map((item) => item.state));
-      } else
-        await expect(preparation).resolves.toMatchObject({ agentSessionId: nextAgentSessionId });
+      } else await expect(preparation).resolves.toMatchObject({ launchId: nextLaunchId });
       expect(native.effects.length).toBe(beforeEffects);
       expect(resolve).not.toHaveBeenCalled();
       expect(receipts.listVaultInjectionReceipts(f.coreDb)).toHaveLength(1);
@@ -1976,7 +1975,7 @@ describe('typed native helper admission owner boundaries', () => {
         const preview = resolveAgentEnvironmentPackageMetadata({
           coreDb: f.coreDb,
           agentSetup: f.agentSetup,
-          agentSessionId: f.agentSessionId,
+          launchId: f.launchId,
           backend: { kind: 'openshell' },
           turn: f.turn,
           triggerActor: f.turn.triggerActor,
@@ -2129,7 +2128,7 @@ it.each(['other', 'empty', 'vault'] as const)(
     const userId = ensureLocalUser(coreDb);
     const store = await createDemoStore({ dataRoot: root });
     recordWorkspaceOwnerMembership({ coreDb, ownerUserId: userId, workspaceId: DEMO_WORKSPACE_ID });
-    const agentSessionId = testEntityId('as', randomUUID());
+    const launchId = testEntityId('as', randomUUID());
     const referenceId = testEntityId('vault', randomUUID());
     const grantId = testEntityId('grant', randomUUID());
     const vault = createVaultUnlockState({
@@ -2172,7 +2171,7 @@ it.each(['other', 'empty', 'vault'] as const)(
         vaultReferenceId: referenceId,
         ownerScope: 'server',
         targetAgentId: setup.manifest.id,
-        targetAgentSessionId: agentSessionId,
+        targetLaunchId: launchId,
         lifetime: 'agent-session',
         allowedInjectionPaths: ['runtime-token'],
       });
@@ -2200,7 +2199,7 @@ it.each(['other', 'empty', 'vault'] as const)(
       const nanoHostStorage = await admitTestNativeEnvironmentForRoot(coreDb, setup.manifest);
       const run = dispatch.runSchedulerDispatchLoop;
       vi.spyOn(dispatch, 'runSchedulerDispatchLoop').mockImplementation((input) =>
-        run({ ...input, createAgentSessionId: () => agentSessionId })
+        run({ ...input, createLaunchId: () => launchId })
       );
       const manager = createRuntimeConfigManager({
         dataRoot: root,
@@ -2332,7 +2331,7 @@ it.each(['other', 'empty', 'vault'] as const)(
               });
               execution = native!.executionFor(turnId);
               await execution.execution;
-              return { workerSessionId: agentSessionId };
+              return { workerSessionId: launchId };
             },
             awaitWorker: () => ({ stopReason: 'completed' }),
           });
@@ -2347,7 +2346,7 @@ it.each(['other', 'empty', 'vault'] as const)(
         `Bearer ${native.executor.capabilityToken}`,
         { tokenFamily: 'capability' }
       );
-      expect(pkg.scope).toMatchObject({ turnId, threadId: DEMO_THREAD_ID, agentSessionId });
+      expect(pkg.scope).toMatchObject({ turnId, threadId: DEMO_THREAD_ID, launchId });
       const plan = listVaultInjectionPlans(coreDb).find(
         (value) => value.packageSnapshotId === pkg.snapshotId && value.grantId === grantId
       );
@@ -2397,7 +2396,7 @@ it.each(['other', 'empty', 'vault'] as const)(
         expect(resolve).toHaveBeenCalledTimes(1);
         expect(listVaultUseRecords(coreDb).length).toBe(usesBefore + 1);
         expect(receipts.listVaultInjectionReceipts(coreDb)).toEqual([
-          expect.objectContaining({ planId: plan!.planId, grantId, agentSessionId }),
+          expect.objectContaining({ planId: plan!.planId, grantId, launchId }),
         ]);
       } else {
         expect(response.status).toBe(403);

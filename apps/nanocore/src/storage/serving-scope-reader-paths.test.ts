@@ -482,7 +482,7 @@ it('uses reader opens through the first real simulator execution and retains its
   const preparation = {
     attemptId: attempt.attemptId,
     agentSetup,
-    freshAgentSessionId: allocateEntityId('as'),
+    freshLaunchId: allocateEntityId('as'),
     requestId,
     turn: f.store.getTurnById(turn.id),
     turnInput: text,
@@ -492,7 +492,7 @@ it('uses reader opens through the first real simulator execution and retains its
   const prepared = await executor.prepareLaunchForTurn(f.store, preparation);
   bindSchedulerExecutionAttemptSession(f.coreDb, {
     attemptId: attempt.attemptId,
-    agentSessionId: prepared.agentSessionId,
+    launchId: prepared.launchId,
   });
   await executor.commitPreparedLaunchForTurn(f.store, {
     attemptId: attempt.attemptId,
@@ -506,7 +506,7 @@ it('uses reader opens through the first real simulator execution and retains its
   await throughFullCommit(() =>
     executor.startTurn(f.store, turn.id, text, {
       attemptId: attempt.attemptId,
-      agentSessionId: prepared.agentSessionId,
+      launchId: prepared.launchId,
       sessionCompatibilityKey: prepared.sessionCompatibilityKey,
       agentSetup,
       requestId,

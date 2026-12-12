@@ -111,7 +111,7 @@ it.each(faults)('holds %s and dispatches the healthy FIFO sibling', async (hold)
     const heldAttempt = recordTestExecutionAttempt(coreDb, {
       entry: held,
       attemptId: allocateEntityId('attempt'),
-      agentSessionId: allocateEntityId('as'),
+      launchId: allocateEntityId('as'),
       inputRef: 'scope-held-input',
       bindingRef: 'scope-held-binding',
       sessionCompatibilityKey: 'scope-held-compatible',
@@ -152,7 +152,7 @@ it.each(faults)('holds %s and dispatches the healthy FIFO sibling', async (hold)
     }
     let deletedAfterClaim = false;
     const input = {
-      createAgentSessionId: () => {
+      createLaunchId: () => {
         if (hold === 'missing input after claim' && !deletedAfterClaim) {
           expect(requireSchedulerAdmissionEntry(coreDb, first.queueEntryId).status).toBe(
             'admitted'

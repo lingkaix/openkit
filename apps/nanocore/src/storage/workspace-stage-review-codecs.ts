@@ -29,7 +29,7 @@ export const ControlWorkspaceStageReviewSchema = z
         producer: AuditEventSchema.pick({
           actor: true,
           agentId: true,
-          agentSessionId: true,
+          launchId: true,
           requestId: true,
           threadId: true,
           turnId: true,

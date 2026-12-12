@@ -344,7 +344,7 @@
         }
       ]
     },
-    "agentSessionId": {
+    "launchId": {
       "default": null,
       "anyOf": [
         {
@@ -1185,7 +1185,7 @@
     "actor",
     "subject",
     "agentId",
-    "agentSessionId",
+    "launchId",
     "category",
     "action",
     "resource",

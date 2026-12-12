@@ -168,7 +168,7 @@ async function fixture(
       },
     });
     await schedules.settle(occurrence, { kind: 'accepted', at: instant });
-    const agentSessionId = allocateEntityId('as');
+    const launchId = allocateEntityId('as');
     const turn = await store.createTurn(
       workspace.id,
       thread.id,
@@ -186,7 +186,7 @@ async function fixture(
     const environmentPackage = await resolveAgentEnvironmentPackage({
       coreDb: db,
       agentSetup,
-      agentSessionId,
+      launchId,
       triggerActor: schedule.actor,
       userId,
       backend: { kind: 'openshell' },
@@ -200,7 +200,7 @@ async function fixture(
     const attempt = recordTestExecutionAttempt(db, {
       entry,
       attemptId: testEntityId('attempt', entry.turnId),
-      agentSessionId,
+      launchId,
       inputRef: packageSnapshotId,
       bindingRef: `binding:${entry.turnId}`,
       sessionCompatibilityKey: 'sha256:fixture',
@@ -213,7 +213,7 @@ async function fixture(
       await store.updateTurn(entry.turnId, { agentId: manifest.id }, { journalIntents });
       await startTestPollWorker(db, entry, {
         agentId: manifest.id,
-        agentSessionId,
+        launchId,
         principalId: userId,
         packageSnapshotId,
         attemptId: attempt.attemptId,
@@ -227,7 +227,7 @@ async function fixture(
       workspaceId: workspace.id,
       threadId: thread.id,
       turnId: entry.turnId,
-      agentSessionId,
+      launchId,
       packageSnapshotId,
       triggerActor: schedule.actor,
       environmentPackage,
@@ -469,7 +469,7 @@ describe('bounded scheduled poll event admission', () => {
         expect(readScheduledAdmissionText(f.db, replay.entry)).toBe(f.dependencies.input);
         expect(replay.admission.sourceTurnId).toBe(f.source.turnId);
         expect(replay.turn.status).toBe('pending');
-        expect(replay.turn).not.toHaveProperty('agentSessionId');
+        expect(replay.turn).not.toHaveProperty('launchId');
         expect(createTurn).toHaveBeenCalledTimes(2);
         expect(queueCount(f.db)).toBe(before + 2);
       } finally {
@@ -699,7 +699,7 @@ describe('bounded scheduled poll event admission', () => {
         goalId: null,
         taskId: null,
       });
-      expect(result.turn).not.toHaveProperty('agentSessionId');
+      expect(result.turn).not.toHaveProperty('launchId');
       expect(result.turn.items).toEqual([]);
       expect(result.entry.triggerActor).toEqual(f.schedule.actor);
       expect(result.admission.sourceTurnId).toBe(f.source.turnId);
@@ -803,7 +803,7 @@ describe('bounded scheduled poll event admission', () => {
     recordTestExecutionAttempt(f.coreDb, {
       entry: first.entry,
       attemptId: testEntityId('attempt', first.turn.id),
-      agentSessionId: sessionId,
+      launchId: sessionId,
       inputRef: 'snapshot_unknown_case',
       bindingRef: 'binding:unknown-case',
       sessionCompatibilityKey: 'sha256:fixture',
@@ -1058,12 +1058,12 @@ describe('bounded scheduled poll event admission', () => {
         throw new Error('Poll principal membership was not removed.');
     }
     if (reason === 'stale-package') source = { ...source, packageSnapshotId: 'stale-package' };
-    if (reason === 'stale-session') source = { ...source, agentSessionId: allocateEntityId('as') };
+    if (reason === 'stale-session') source = { ...source, launchId: allocateEntityId('as') };
     if (reason === 'ended-turn')
       await terminalizeGovernedWorkerTurn({
         store: f.store,
         turnId: source.turnId,
-        agentSessionId: source.agentSessionId,
+        launchId: source.launchId,
         requestId: 'req_external_poll',
         outcome: 'interrupted',
         completedAt: '2026-10-18T00:01:00.000Z',

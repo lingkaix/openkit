@@ -357,7 +357,7 @@ function expectOriginal(
     authentication: { credentialKind: 'local', credentialId: null },
     subject: null,
     agentId: null,
-    agentSessionId: null,
+    launchId: null,
     category: 'system',
     action: ACTION,
     resource: `data-source-catalog:${id}`,

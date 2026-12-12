@@ -22,7 +22,7 @@ const grant = {
   vaultReferenceId: 'vault_00000000-0000-7665-b682-3d8ade3ac72a',
   status: 'active',
   targetAgentId: 'agent_review',
-  targetAgentSessionId: null,
+  targetLaunchId: null,
   targetCapabilityId: null,
   allowedInjectionPaths: ['gateway-only'],
   lifetime: 'workspace',
@@ -260,9 +260,7 @@ describe('Vault secret administration', () => {
       })
     );
     await waitFor(() => expect(operations['vault.grant-create']).toHaveBeenCalled());
-    expect(operations['vault.grant-create'].mock.calls[0][0]).not.toHaveProperty(
-      'targetAgentSessionId'
-    );
+    expect(operations['vault.grant-create'].mock.calls[0][0]).not.toHaveProperty('targetLaunchId');
     await userEvent.type(screen.getByLabelText('Grant expiry (UTC)'), '2098-01-01T00:00:00.000Z');
     await userEvent.click(
       screen.getByRole('button', {
@@ -271,7 +269,7 @@ describe('Vault secret administration', () => {
     );
     await waitFor(() => expect(operations['vault.grant-narrow']).toHaveBeenCalled());
     expect(operations['vault.grant-narrow'].mock.calls[0][0].constraints).not.toHaveProperty(
-      'targetAgentSessionId'
+      'targetLaunchId'
     );
   });
 });

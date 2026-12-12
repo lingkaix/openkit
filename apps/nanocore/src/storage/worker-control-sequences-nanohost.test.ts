@@ -22,7 +22,7 @@ const original: WorkerControlSequenceRecorderInput = {
     workspaceId: 'fixture-workspace',
     threadId: 'fixture-thread',
     turnId: 'fixture-turn',
-    agentSessionId: 'fixture-session',
+    launchId: 'fixture-session',
     packageSnapshotId: 'fixture-package',
     requestId: 'fixture-request',
   },
@@ -57,7 +57,7 @@ it('reopens NanoHost fingerprints and isolates exact replay, refusal and stream 
   const rows = () =>
     sqlite
       .prepare(
-        'SELECT * FROM worker_control_sequence_fingerprints ORDER BY agent_session_id, package_snapshot_id, operation, sequence'
+        'SELECT * FROM worker_control_sequence_fingerprints ORDER BY launch_id, package_snapshot_id, operation, sequence'
       )
       .all();
 
@@ -72,7 +72,7 @@ it('reopens NanoHost fingerprints and isolates exact replay, refusal and stream 
     workspace_id: original.lineage.workspaceId,
     thread_id: original.lineage.threadId,
     turn_id: original.lineage.turnId,
-    agent_session_id: original.lineage.agentSessionId,
+    launch_id: original.lineage.launchId,
     package_snapshot_id: original.lineage.packageSnapshotId,
     request_id: original.lineage.requestId,
     operation: original.operation,
@@ -115,11 +115,11 @@ it('reopens NanoHost fingerprints and isolates exact replay, refusal and stream 
     sqlite
       .prepare(
         `UPDATE worker_control_sequence_fingerprints SET fingerprint = ?
-         WHERE agent_session_id = ? AND package_snapshot_id = ? AND operation = ? AND sequence = ?`
+         WHERE launch_id = ? AND package_snapshot_id = ? AND operation = ? AND sequence = ?`
       )
       .run(
         malformed.fingerprint,
-        later.lineage.agentSessionId,
+        later.lineage.launchId,
         later.lineage.packageSnapshotId,
         later.operation,
         later.sequence
@@ -135,7 +135,7 @@ it('reopens NanoHost fingerprints and isolates exact replay, refusal and stream 
 
   for (const independent of [
     { ...older, operation: 'heartbeat' },
-    { ...older, lineage: { ...older.lineage, agentSessionId: 'fixture-other-session' } },
+    { ...older, lineage: { ...older.lineage, launchId: 'fixture-other-session' } },
     { ...older, lineage: { ...older.lineage, packageSnapshotId: 'fixture-other-package' } },
   ]) {
     expect(accept(independent)).toEqual({

@@ -57,7 +57,7 @@ it.each([
     // Route the actual native host to the synthetic provider without replacing ACP or native work.
     const adapter: WorkerResidentAdapter = {
       async openSession(input) {
-        expect(readdirSync(join(sandboxRoot, 'worktrees', input.agentSessionId))).toEqual([]);
+        expect(readdirSync(join(sandboxRoot, 'worktrees', input.launchId))).toEqual([]);
         const resident = await deepseekResidentAdapter.openSession({
           ...input,
           loopback: { ...input.loopback, inferenceBaseUrl: inference.url },
@@ -74,9 +74,9 @@ it.each([
     };
     const integration = {
       ready: Promise.resolve(),
-      async openCredentialAgentSocket(agentSessionId: string): Promise<string> {
+      async openCredentialAgentSocket(launchId: string): Promise<string> {
         // Opaque component address only; this fixture binds no socket.
-        return join(tmpdir(), `openkit-component-agent-${agentSessionId}.sock`);
+        return join(tmpdir(), `openkit-component-agent-${launchId}.sock`);
       },
       registerSessionLoopback: () => undefined,
       destroySessionLoopback: () => undefined,
@@ -114,7 +114,7 @@ it.each([
         sequence: sequence++,
       });
     const selector = (id: string) => ({
-      agentSessionId: id,
+      launchId: id,
       harnessHandleId: `binding-${id}`,
     });
     const open = (id: string, resume: { locator: string; digest: string } | null) => {
@@ -125,7 +125,7 @@ it.each([
         join(config, 'package.json'),
         JSON.stringify({
           scope: {
-            agentSessionId: id,
+            launchId: id,
             threadId: 'th_00000000-0000-730e-88b8-d76794f39a2f',
             workspaceId: 'ws_00000000-0000-7ac9-b7d9-236a01857edc',
           },
@@ -219,7 +219,7 @@ it.each([
           observability: { captureCoverage: { scope: 'server', value: 'off' } },
           runtime: { command: { argv: ['openkit-worker-shim'], workingDirectory: sandboxRoot } },
           scope: {
-            agentSessionId: id,
+            launchId: id,
             threadId: 'th_00000000-0000-730e-88b8-d76794f39a2f',
             turnId,
             workspaceId: 'ws_00000000-0000-7ac9-b7d9-236a01857edc',

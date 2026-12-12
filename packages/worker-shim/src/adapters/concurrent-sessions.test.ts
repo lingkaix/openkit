@@ -257,7 +257,7 @@ it.each(['codex', 'pi', 'opencode', 'deepseek'] as const)(
           [state, control, work, home].map((path) => mkdir(path, { recursive: true }))
         );
         const openInput: WorkerResidentOpenInput = {
-          agentSessionId: `session-${name}`,
+          launchId: `session-${name}`,
           stateRoot: state,
           controlRoot: control,
           environment: {
@@ -372,7 +372,7 @@ it.each(['codex', 'pi', 'opencode', 'deepseek'] as const)(
         const successorCredential = credential('inference-a-successor');
         const successor = await adapters.codex!.openSession({
           ...openInputs[0]!,
-          agentSessionId: 'session-a-successor',
+          launchId: 'session-a-successor',
           controlRoot,
           resumeReference: retainedHandle.reference,
           loopback: {

@@ -38,7 +38,7 @@ const roots: string[] = [];
 const threadId = 'th_00000000-0000-7000-8000-000000000001';
 const turnId = 'tu_00000000-0000-7000-8000-000000000002';
 const itemId = 'it_00000000-0000-7000-8000-000000000003';
-const agentSessionId = 'as_00000000-0000-7000-8000-000000000004';
+const launchId = 'as_00000000-0000-7000-8000-000000000004';
 const actor = { kind: 'user' as const, id: 'usr_00000000-0000-7000-8000-000000000001' };
 const startedAt = '2026-10-18T00:00:00.000Z';
 const requestId = 'context-digest-reference';
@@ -175,12 +175,12 @@ async function deliveryAuthorities(
     id: turnId,
     owner: { kind: 'workspace', workspaceId: workspaceId },
     threadId,
-    agentSessionId,
+    launchId,
     startedAt,
     triggerActor: actor,
   };
   const unresolved = await resolveAgentEnvironmentPackage({
-    agentSessionId,
+    launchId,
     agentSetup: createTestAgentSetup(),
     backend: { kind: 'openshell' },
     captureCoverage: { scope: 'server', value: 'off' },
@@ -200,7 +200,7 @@ async function deliveryAuthorities(
     workspaceRoots: [],
   });
   const contextInput = buildWorkerContextPackageWorkspaceInput({
-    agentSessionId,
+    launchId,
     threadId,
     turnId,
     packageRootDigest: files.packageRootDigest,
@@ -211,7 +211,7 @@ async function deliveryAuthorities(
     workspace: { ...unresolved.workspace, inputs: [contextInput] },
   });
   const trace = createWorkerContextPackageTrace({
-    agentSessionId,
+    launchId,
     excludedItems: [],
     goalId: 'goal_history',
     taskId: 'task_history',
@@ -229,7 +229,7 @@ async function deliveryAuthorities(
     readAdmission: () => ({ workspaceId, threadId, turnId, requestId, status: 'admitted' }),
     readAgentEnvironmentPackage: () => environmentPackage,
     readAgentSession: () => ({
-      id: agentSessionId,
+      id: launchId,
       workspaceId,
       threadId,
       environmentPackageSnapshotId: environmentPackage.snapshotId,
@@ -239,7 +239,7 @@ async function deliveryAuthorities(
       workspaceId,
       threadId,
       turnId,
-      agentSessionId,
+      launchId,
       packageSnapshotId: environmentPackage.snapshotId,
       backendKind: 'openshell',
       backendSessionId: 'sandbox_history',

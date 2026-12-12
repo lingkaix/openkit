@@ -352,11 +352,11 @@ export class SandboxIntegrationClient {
   /**
    * Registers one AgentSession's two session loopback credentials delivered by `session.open`.
    *
-   * @param agentSessionId Exact AgentSession the credentials belong to.
+   * @param launchId Exact AgentSession the credentials belong to.
    * @param credentials The inference and capability loopback credentials.
    */
   public registerSessionLoopback(
-    agentSessionId: string,
+    launchId: string,
     credentials: {
       readonly capabilityCredential: string;
       readonly inferenceCredential: string;
@@ -371,7 +371,7 @@ export class SandboxIntegrationClient {
     ) {
       throw new Error('Sandbox Integration requires two distinct session loopback credentials.');
     }
-    if (this.loopbackSessions.has(agentSessionId)) {
+    if (this.loopbackSessions.has(launchId)) {
       throw new Error('Sandbox Integration AgentSession loopback is already registered.');
     }
     for (const session of this.loopbackSessions.values()) {
@@ -383,7 +383,7 @@ export class SandboxIntegrationClient {
         throw new Error('Sandbox Integration session loopback credential is already in use.');
       }
     }
-    this.loopbackSessions.set(agentSessionId, {
+    this.loopbackSessions.set(launchId, {
       capabilityCredential,
       inferenceCredential,
       ...(credentials.inferenceRuntimeHintMapping
@@ -397,14 +397,14 @@ export class SandboxIntegrationClient {
   /**
    * Destroys one AgentSession's loopback credentials at `session.close`, cutting any request.
    *
-   * @param agentSessionId Exact closed AgentSession.
+   * @param launchId Exact closed AgentSession.
    */
-  public destroySessionLoopback(agentSessionId: string): void {
-    const session = this.loopbackSessions.get(agentSessionId);
+  public destroySessionLoopback(launchId: string): void {
+    const session = this.loopbackSessions.get(launchId);
     if (!session) {
       return;
     }
-    this.loopbackSessions.delete(agentSessionId);
+    this.loopbackSessions.delete(launchId);
     void session.agent?.then((agent) => agent.close()).catch(() => undefined);
     for (const request of session.inflight) {
       request.abort();
@@ -416,11 +416,11 @@ export class SandboxIntegrationClient {
   /**
    * Binds the three distinct upstream route tokens of one AgentSession's active Turn.
    *
-   * @param agentSessionId AgentSession whose loopback requests the Turn now authorizes.
+   * @param launchId AgentSession whose loopback requests the Turn now authorizes.
    * @param tokens The Turn's upstream worker-control, inference, and capability tokens.
    */
   public bindTurnRouteTokens(
-    agentSessionId: string,
+    launchId: string,
     tokens: {
       readonly capabilityToken: string;
       readonly controlToken: string;
@@ -428,7 +428,7 @@ export class SandboxIntegrationClient {
     },
     helper?: CredentialHelperTurnBinding
   ): void {
-    const session = this.loopbackSessions.get(agentSessionId);
+    const session = this.loopbackSessions.get(launchId);
     if (!session) {
       throw new Error('Sandbox Integration AgentSession loopback is not registered.');
     }
@@ -455,7 +455,7 @@ export class SandboxIntegrationClient {
       : undefined;
     if (
       binding &&
-      (binding.lineage.agentSessionId !== agentSessionId ||
+      (binding.lineage.launchId !== launchId ||
         typeof binding.registerCredentialValues !== 'function')
     )
       throw new Error('Credential unavailable.');
@@ -469,12 +469,12 @@ export class SandboxIntegrationClient {
   }
 
   /** Opens only this AgentSession's socket; every request still requires a current Turn. */
-  public async openCredentialAgentSocket(agentSessionId: string): Promise<string> {
-    const session = this.loopbackSessions.get(agentSessionId);
+  public async openCredentialAgentSocket(launchId: string): Promise<string> {
+    const session = this.loopbackSessions.get(launchId);
     if (!session) throw new Error('Credential unavailable.');
     const call = async (command: WorkerCredentialHelperCommand) => {
       const turn = session.turn;
-      if (!turn?.helper || turn.draining || this.loopbackSessions.get(agentSessionId) !== session)
+      if (!turn?.helper || turn.draining || this.loopbackSessions.get(launchId) !== session)
         throw new Error('Credential unavailable.');
       const abort = new AbortController();
       const signal = AbortSignal.any([abort.signal, AbortSignal.timeout(30_000)]);
@@ -531,7 +531,7 @@ export class SandboxIntegrationClient {
       },
     });
     const agent = await session.agent;
-    if (this.loopbackSessions.get(agentSessionId) !== session) {
+    if (this.loopbackSessions.get(launchId) !== session) {
       await agent.close();
       throw new Error('Credential unavailable.');
     }
@@ -586,15 +586,12 @@ export class SandboxIntegrationClient {
    * Starts the Turn barrier: refuses new loopback requests, waits at most `timeoutMs` for the
    * in-flight ones, then cuts the rest so their results never reach the runtime.
    *
-   * @param agentSessionId AgentSession whose bound Turn reached its barrier.
+   * @param launchId AgentSession whose bound Turn reached its barrier.
    * @param timeoutMs Drain bound; the owner's value is {@link SANDBOX_TURN_DRAIN_MS}.
    * @returns The number of requests that were cut.
    */
-  public async drainTurn(
-    agentSessionId: string,
-    timeoutMs = SANDBOX_TURN_DRAIN_MS
-  ): Promise<number> {
-    const session = this.loopbackSessions.get(agentSessionId);
+  public async drainTurn(launchId: string, timeoutMs = SANDBOX_TURN_DRAIN_MS): Promise<number> {
+    const session = this.loopbackSessions.get(launchId);
     if (!session?.turn) {
       return 0;
     }
@@ -616,10 +613,10 @@ export class SandboxIntegrationClient {
   /**
    * Clears one AgentSession's Turn route tokens after its barrier.
    *
-   * @param agentSessionId AgentSession whose Turn ended.
+   * @param launchId AgentSession whose Turn ended.
    */
-  public clearTurnRouteTokens(agentSessionId: string): void {
-    const session = this.loopbackSessions.get(agentSessionId);
+  public clearTurnRouteTokens(launchId: string): void {
+    const session = this.loopbackSessions.get(launchId);
     if (!session) {
       return;
     }

@@ -7,6 +7,6 @@ export function makeVaultHistoryInert(sqlite: Database.Database): void {
     login_observations_json=NULL, credential_writer_json=NULL;
     UPDATE vault_grants SET issuance='imported-history', status='revoked',
     reference_scope=NULL, reference_owner_id=NULL, reference_generation=NULL,
-    subject_summary=NULL, target_agent_id=NULL, target_agent_session_id=NULL,
+    subject_summary=NULL, target_agent_id=NULL, target_launch_id=NULL,
     target_capability_id=NULL, policy_decision_id=NULL, approval_id=NULL;`);
 }

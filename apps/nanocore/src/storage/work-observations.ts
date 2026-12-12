@@ -571,7 +571,7 @@ export function requireRetainedObservation<
 type ObservationStopSelector = {
   threadId: string;
   turnId: string;
-  agentSessionId?: string | null;
+  launchId?: string | null;
 };
 
 /** Rechecks a cutoff in the already-admitted owner snapshot before agent contact. */
@@ -588,8 +588,8 @@ export function readAdmittedObservationCutoff(
     if (!candidate) return undefined;
     const { turn } = readWorkObservationTurnBinding(db, input);
     if (
-      input.agentSessionId != null &&
-      input.agentSessionId !==
+      input.launchId != null &&
+      input.launchId !==
         readTurnSandboxRun(db.sqlite, { ...input, workspaceId: db.workspaceId })?.launch.launchId
     )
       throw new Error('recovery_required: observation cutoff worker lineage mismatch');
@@ -800,7 +800,7 @@ export function readControlWorkObservationTurnBinding(
 
   const threadMetadata: unknown = JSON.parse(threadRow.metadata);
   const turnMetadata = JSON.parse(turnRow.metadata);
-  if (Object.hasOwn(turnMetadata, 'status') || Object.hasOwn(turnMetadata, 'agentSessionId'))
+  if (Object.hasOwn(turnMetadata, 'status') || Object.hasOwn(turnMetadata, 'launchId'))
     throw new Error('recovery_required: duplicate Turn binding');
   turnMetadata.status = projectTurnStatus(
     TurnStateSchema.parse(turnRow.status),

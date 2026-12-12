@@ -514,7 +514,7 @@ export function requireCoreNanoHostMaterializationPreparation(
     attempt.workspaceId !== input.workspaceId ||
     attempt.threadId !== input.threadId ||
     attempt.turnId !== input.turnId ||
-    attempt.agentSessionId !== input.agentSessionId ||
+    attempt.launchId !== input.launchId ||
     attempt.inputRef !== input.inputRef ||
     attempt.bindingRef !== input.bindingRef
   )
@@ -582,9 +582,8 @@ export function admitNanoHostFirstSubmissionInDb(
   return coreDb.sqlite.transaction(() => {
     const attempt = requireSchedulerExecutionAttempt(coreDb, input.attemptId);
     const admission = requireSchedulerExecutionAttemptAdmissionContext(coreDb, input.attemptId);
-    const { attemptId, agentSessionId, inputRef, bindingRef, workspaceId, threadId, turnId } =
-      attempt;
-    if (attempt.backendId !== 'nanohost' || !agentSessionId || !inputRef || !bindingRef)
+    const { attemptId, launchId, inputRef, bindingRef, workspaceId, threadId, turnId } = attempt;
+    if (attempt.backendId !== 'nanohost' || !launchId || !inputRef || !bindingRef)
       throw new ExecutionAttemptRefusal('Submission has no finalized package or assigned binding.');
     const operationId = commandInputHash({ attemptId, inputRef, operation: 'submit' });
     const execution = { owner: { kind: 'server' as const }, executionId: attemptId };
@@ -637,7 +636,7 @@ export function admitNanoHostFirstSubmissionInDb(
       resource: { attributes: [], droppedAttributesCount: 0 },
     };
     const storage = admission.workerStorageChoice;
-    const placement = { ...input.placement, workspaceId, threadId, agentSessionId };
+    const placement = { ...input.placement, workspaceId, threadId, launchId };
     const proposal: ExecutionJournalIntent = {
       execution: {
         ref: execution,
@@ -648,7 +647,7 @@ export function admitNanoHostFirstSubmissionInDb(
           `workspace:${workspaceId}`,
           `thread:${threadId}`,
           `turn:${turnId}`,
-          `session:${agentSessionId}`,
+          `session:${launchId}`,
           ...(storage?.kind === 'selected' ? [storage.storageRef] : []),
         ],
         span: rootSpan,
@@ -724,7 +723,7 @@ export function admitNanoHostFirstSubmissionInDb(
           const pkg = findNamedAgentEnvironmentPackageSnapshot(
             workspace,
             workspaceId,
-            agentSessionId,
+            launchId,
             inputRef
           )?.snapshot;
           if (pkg?.scope.turnId !== turnId || pkg.scope.threadId !== threadId) return false;
@@ -748,7 +747,7 @@ export function admitNanoHostFirstSubmissionInDb(
 
 type FailedStartCoordinates = Pick<
   SchedulerExecutionAttemptRecord,
-  'attemptId' | 'queueEntryId' | 'agentSessionId' | 'inputRef' | 'bindingRef'
+  'attemptId' | 'queueEntryId' | 'launchId' | 'inputRef' | 'bindingRef'
 >;
 
 /** Closes the exact never-submitted attempt only after its pinned peer evidence agrees. */
@@ -766,7 +765,7 @@ export function closeNanoHostFailedStartInDb(
       attempt.backendId !== 'nanohost' ||
       admission.status !== 'admitted' ||
       attempt.queueEntryId !== input.queueEntryId ||
-      attempt.agentSessionId !== input.agentSessionId ||
+      attempt.launchId !== input.launchId ||
       attempt.inputRef !== input.inputRef ||
       attempt.bindingRef !== input.bindingRef ||
       attempt.disposition !== 'not_accepted' ||
@@ -785,7 +784,7 @@ export function closeNanoHostFailedStartInDb(
         JOIN scheduler_execution_attempts AS original ON original.attempt_id = ?
         WHERE other.attempt_id <> original.attempt_id AND (
           (other.turn_id = original.turn_id AND other.rowid > original.rowid) OR
-          (other.agent_session_id = original.agent_session_id AND other.phase <> 'closed')
+          (other.launch_id = original.launch_id AND other.phase <> 'closed')
         ) LIMIT 1`)
       .get(attempt.attemptId);
     const grantRoot = db.sqlite
@@ -908,14 +907,14 @@ function hasExactNativeWorkerFinal(
     .prepare(`SELECT operation, schema_version AS schemaVersion,
     record_json AS recordJson, accepted_at AS acceptedAt
     FROM worker_control_records
-    WHERE workspace_id=? AND thread_id=? AND turn_id=? AND agent_session_id=?
+    WHERE workspace_id=? AND thread_id=? AND turn_id=? AND launch_id=?
       AND package_snapshot_id=? AND request_id IS ? AND record_key=? AND sequence=?
       AND operation IN ('final_status', 'event_append') LIMIT 3`)
     .all(
       lineage.workspaceId,
       lineage.threadId,
       lineage.turnId,
-      lineage.agentSessionId,
+      lineage.launchId,
       lineage.packageSnapshotId,
       lineage.requestId ?? null,
       String(sequence),
@@ -1341,7 +1340,7 @@ function hasOriginalSubmissionPlacement(
   lineage: {
     readonly workspaceId: string;
     readonly threadId: string;
-    readonly agentSessionId: string;
+    readonly launchId: string;
   },
   session: NanoHostAcceptedFinalProof['session']
 ): boolean {
@@ -1370,7 +1369,7 @@ function hasOriginalSubmissionPlacement(
     connectionGeneration: Number(grant.generation),
     workspaceId: lineage.workspaceId,
     threadId: lineage.threadId,
-    agentSessionId: lineage.agentSessionId,
+    launchId: lineage.launchId,
   };
   return (
     submit.control.authorityRefs.length === 2 &&
@@ -1447,13 +1446,13 @@ export function inspectAcceptedNanoHostFinalInDb(
             .prepare(`SELECT record_key AS recordKey, sequence, schema_version AS schemaVersion,
           record_json AS recordJson, accepted_at AS acceptedAt
           FROM worker_control_records
-          WHERE workspace_id=? AND thread_id=? AND turn_id=? AND agent_session_id=?
+          WHERE workspace_id=? AND thread_id=? AND turn_id=? AND launch_id=?
             AND package_snapshot_id=? AND request_id IS ? AND operation='final_status'`)
             .all(
               expected.workspaceId,
               expected.threadId,
               expected.turnId,
-              expected.agentSessionId,
+              expected.launchId,
               expected.packageSnapshotId,
               expected.requestId ?? null
             ) as {
@@ -1472,10 +1471,10 @@ export function inspectAcceptedNanoHostFinalInDb(
             .prepare(`SELECT workspace_id AS workspaceId, thread_id AS threadId, turn_id AS turnId,
           request_id AS requestId, record_key AS recordKey, schema_version AS schemaVersion,
           record_json AS recordJson, accepted_at AS acceptedAt FROM worker_control_records
-          WHERE agent_session_id=? AND package_snapshot_id=? AND operation='event_append'
+          WHERE launch_id=? AND package_snapshot_id=? AND operation='event_append'
             AND sequence=?`)
             .all(
-              expected.agentSessionId,
+              expected.launchId,
               expected.packageSnapshotId,
               sequence
             ) as (NativeLineageColumns & {
@@ -1535,13 +1534,9 @@ export function inspectAcceptedNanoHostFinalInDb(
           const receipts = sqlite
             .prepare(`SELECT workspace_id AS workspaceId, thread_id AS threadId, turn_id AS turnId,
           request_id AS requestId FROM worker_control_sequence_fingerprints
-          WHERE agent_session_id=? AND package_snapshot_id=? AND sequence=?
+          WHERE launch_id=? AND package_snapshot_id=? AND sequence=?
             AND operation IN ('final_status', 'event_append')`)
-            .all(
-              expected.agentSessionId,
-              expected.packageSnapshotId,
-              sequence
-            ) as NativeLineageColumns[];
+            .all(expected.launchId, expected.packageSnapshotId, sequence) as NativeLineageColumns[];
           if (
             receipts.length !== 2 ||
             !receipts.every((row) => hasNativeLineageColumns(row, expected))
@@ -1610,18 +1605,18 @@ export function hasSurvivingNanoHostFinalEvidence(
   const original = readRetainedNanoHostSubmission(db, attemptId);
   if (!original) return true;
   const lineage = nanoHostWorkerLineage(original);
-  const { agentSessionId, packageSnapshotId } = lineage;
+  const { launchId, packageSnapshotId } = lineage;
   const terminal = (column: string) => `CASE WHEN json_valid(${column})
     THEN json_extract(${column}, '$.event.type') END IN ('turn.completed', 'turn.failed')`;
   if (
     sqlite
       .prepare(`SELECT 1 FROM worker_control_records
-      WHERE agent_session_id=? AND package_snapshot_id=?
+      WHERE launch_id=? AND package_snapshot_id=?
         AND (operation='final_status' OR (operation='event_append' AND ${terminal('record_json')}))
       UNION ALL SELECT 1 FROM worker_control_sequence_fingerprints
-      WHERE agent_session_id=? AND package_snapshot_id=?
+      WHERE launch_id=? AND package_snapshot_id=?
         AND (operation='final_status' OR (operation='event_append' AND ${terminal('fingerprint')}))`)
-      .get(agentSessionId, packageSnapshotId, agentSessionId, packageSnapshotId)
+      .get(launchId, packageSnapshotId, launchId, packageSnapshotId)
   )
     return true;
   const { grant } = original.lease;
@@ -2005,7 +2000,7 @@ function readTerminalReleaseWorkspace(
       !isDeepStrictEqual(ended.control.actor, admission.triggerActor) ||
       !isDeepStrictEqual(ended.control.authorityRefs, [
         grant.turnId,
-        attempt.agentSessionId,
+        attempt.launchId,
         grant.attemptId,
       ]) ||
       invocation.carriage.operation !== operation ||
@@ -2406,7 +2401,7 @@ function provesSelectedVolumeRelease(
     session.workspaceId !== attempt.workspaceId ||
     session.threadId !== attempt.threadId ||
     session.turnId !== grant.turnId ||
-    session.agentSessionId !== attempt.agentSessionId ||
+    session.launchId !== attempt.launchId ||
     session.packageSnapshotId !== grant.inputRef ||
     session.sandboxBindingRef !== grant.bindingRef
   )
@@ -2418,7 +2413,7 @@ function provesSelectedVolumeRelease(
   const pkg = findNamedAgentEnvironmentPackageSnapshot(
     workspace,
     attempt.workspaceId,
-    attempt.agentSessionId,
+    attempt.launchId,
     grant.inputRef
   )?.snapshot;
   const memberWorkSlotRef = (
@@ -2428,12 +2423,12 @@ function provesSelectedVolumeRelease(
   const originalScopeMatches =
     turn?.threadId === attempt.threadId &&
     run?.reservation.attemptId === attempt.attemptId &&
-    run.launch.launchId === attempt.agentSessionId &&
+    run.launch.launchId === attempt.launchId &&
     turn.agentId === admission.requestedAgentId &&
     run.launch.packageSnapshotId === grant.inputRef &&
     pkg?.scope.turnId === grant.turnId &&
     pkg.scope.threadId === attempt.threadId &&
-    pkg.scope.agentSessionId === attempt.agentSessionId &&
+    pkg.scope.launchId === attempt.launchId &&
     pkg.agent.agentId === admission.requestedAgentId &&
     isDeepStrictEqual(pkg.scope.triggerActor, admission.triggerActor) &&
     !!memberWorkSlotRef &&
@@ -2512,7 +2507,7 @@ function provesCurrentVolumeAttachment(
            SELECT 1 FROM harness_instance_records h
            JOIN harness_handles b ON b.harness_instance_id = h.harness_instance_id
            WHERE h.sandbox_runtime_id = s.sandbox_runtime_id AND h.harness_instance_id = ${route?.binding.harnessInstanceId ?? null}
-             AND b.agent_session_id = ${attempt.agentSessionId} AND b.workspace_id = ${attempt.workspaceId}
+             AND b.launch_id = ${attempt.launchId} AND b.workspace_id = ${attempt.workspaceId}
              AND b.thread_id = ${attempt.threadId} AND b.schema_version = 1 AND h.schema_version = 1
          ))`) !== undefined
   );
@@ -2548,7 +2543,7 @@ export function releaseCoreNanoHostTerminalInDb(
     `workspace:${attempt.workspaceId}`,
     `thread:${attempt.threadId}`,
     `turn:${attempt.turnId}`,
-    `session:${attempt.agentSessionId}`,
+    `session:${attempt.launchId}`,
     ...(volume ? [volume] : []),
   ];
   if (
@@ -3043,7 +3038,7 @@ function readCoreNanoHostUnsubmittedRelease(
       `workspace:${attempt.workspaceId}`,
       `thread:${attempt.threadId}`,
       `turn:${attempt.turnId}`,
-      `session:${attempt.agentSessionId}`,
+      `session:${attempt.launchId}`,
     ]) ||
     db.sqlite.prepare('SELECT 1 FROM control_executions WHERE id=?').get(attempt.attemptId)
   )
@@ -3057,7 +3052,7 @@ function readCoreNanoHostUnsubmittedRelease(
   const pkg = findNamedAgentEnvironmentPackageSnapshot(
     workspace,
     attempt.workspaceId,
-    session.agentSessionId,
+    session.launchId,
     session.packageSnapshotId
   );
   if (
@@ -3100,7 +3095,7 @@ function readCoreNanoHostUnsubmittedRelease(
           evidence.id === workerBackendTeardownEvidenceId(session.packageSnapshotId) &&
           evidence.phase === 'teardown' &&
           evidence.turnId === attempt.turnId &&
-          evidence.agentSessionId === attempt.agentSessionId &&
+          evidence.launchId === attempt.launchId &&
           evidence.outcome === 'succeeded' &&
           evidence.completedAt === receipt.observedAt
       )
@@ -3134,7 +3129,7 @@ function readCoreNanoHostUnsubmittedRelease(
           evidence.id === workerBackendTeardownEvidenceId(session.packageSnapshotId) &&
           evidence.phase === 'teardown' &&
           evidence.turnId === attempt.turnId &&
-          evidence.agentSessionId === attempt.agentSessionId &&
+          evidence.launchId === attempt.launchId &&
           evidence.outcome === 'succeeded' &&
           evidence.completedAt === receipt.observedAt
       )
@@ -3242,7 +3237,7 @@ export function hasClosedNanoHostImageRefusalRelease(
               `workspace:${attempt.workspaceId}`,
               `thread:${attempt.threadId}`,
               `turn:${attempt.turnId}`,
-              `session:${attempt.agentSessionId}`,
+              `session:${attempt.launchId}`,
             ],
           },
           readers
@@ -3464,7 +3459,7 @@ function readCoreNanoHostSubmittedUnknownReleaseProof(
     !teardown ||
     teardown.phase !== 'teardown' ||
     teardown.turnId !== attempt.turnId ||
-    teardown.agentSessionId !== attempt.agentSessionId ||
+    teardown.launchId !== attempt.launchId ||
     teardown.outcome !== 'succeeded' ||
     teardown.completedAt !== physical.observedAt
   )
@@ -3564,7 +3559,7 @@ function readCoreNanoHostSubmittedUnknownReleaseProof(
       !isDeepStrictEqual(ended.control.actor, admission.triggerActor) ||
       !isDeepStrictEqual(ended.control.authorityRefs, [
         attempt.turnId,
-        attempt.agentSessionId,
+        attempt.launchId,
         attempt.attemptId,
       ]) ||
       carriage.bindingRef !== attempt.bindingRef ||
@@ -3628,7 +3623,7 @@ function readCoreNanoHostPreparationReleaseProof(
     !teardown ||
     teardown.phase !== 'teardown' ||
     teardown.turnId !== attempt.turnId ||
-    teardown.agentSessionId !== attempt.agentSessionId ||
+    teardown.launchId !== attempt.launchId ||
     teardown.outcome !== 'succeeded' ||
     teardown.completedAt !== cleanup.observedAt
   )
@@ -3689,7 +3684,7 @@ export function releaseCoreNanoHostRecoveryInDb(
     `workspace:${attempt.workspaceId}`,
     `thread:${attempt.threadId}`,
     `turn:${attempt.turnId}`,
-    `session:${attempt.agentSessionId}`,
+    `session:${attempt.launchId}`,
     ...(volume ? [volume] : []),
   ];
   const firstCause = attempt.terminalCause;
@@ -3900,7 +3895,7 @@ export function releaseCoreNanoHostRecoveryInDb(
           workspaceId: attempt.workspaceId,
           threadId: attempt.threadId,
           turnId: attempt.turnId,
-          agentSessionId: attempt.agentSessionId,
+          launchId: attempt.launchId,
           resource: grant.execution.executionId,
           resourceRevision: root.revision,
           category: 'system',
@@ -3989,7 +3984,7 @@ export function readContainmentEvidenceHandoff(
     owner: { kind: 'server' },
     threadId: event.threadId,
     turnId: event.turnId,
-    agentSessionId: event.agentSessionId,
+    launchId: event.launchId,
     goalId: null,
     backendType: evidence.backendType,
     sourceKind: evidence.sourceKind,
@@ -4011,7 +4006,7 @@ type ContainmentAuditEvidence = Extract<
 >;
 type ContainmentEvidenceFacts = Pick<
   ServerEvidenceBundleRecord,
-  'id' | 'threadId' | 'turnId' | 'agentSessionId' | 'summary' | 'createdAt'
+  'id' | 'threadId' | 'turnId' | 'launchId' | 'summary' | 'createdAt'
 > &
   Pick<
     ContainmentAuditEvidence,
@@ -4035,7 +4030,7 @@ function appendContainmentEvidenceHandoff(
     workspaceId: null,
     threadId: facts.threadId,
     turnId: facts.turnId,
-    agentSessionId: facts.agentSessionId,
+    launchId: facts.launchId,
     resource: `evidence:${facts.id}`,
     summary: facts.summary,
     now,
@@ -4111,7 +4106,7 @@ export function reserveCoreIdleCleanupInDb(
   const anchor = getWorkerBackendSession(nanoHost, input.attemptId);
   const target = getNanoHostRuntimeTarget(nanoHost, input.identity.runtimeTargetId);
   const identity = anchor && {
-    agentSessionId: anchor.agentSessionId,
+    launchId: anchor.launchId,
     backendKind: anchor.backendKind,
     backendSessionId: anchor.backendSessionId,
     deploymentId: anchor.deploymentId,
@@ -4143,7 +4138,7 @@ export function reserveCoreIdleCleanupInDb(
     anchor.workspaceId !== attempt.workspaceId ||
     anchor.threadId !== attempt.threadId ||
     anchor.turnId !== attempt.turnId ||
-    anchor.agentSessionId !== attempt.agentSessionId ||
+    anchor.launchId !== attempt.launchId ||
     anchor.packageSnapshotId !== attempt.inputRef ||
     anchor.sandboxBindingRef !== attempt.bindingRef ||
     anchor.originPhysicalEpoch !== input.originPhysicalEpoch ||
@@ -4161,7 +4156,7 @@ export function reserveCoreIdleCleanupInDb(
     input.package.workspaceId !== anchor.workspaceId ||
     input.package.threadId !== anchor.threadId ||
     input.package.turnId !== anchor.turnId ||
-    input.package.agentSessionId !== anchor.agentSessionId ||
+    input.package.launchId !== anchor.launchId ||
     input.package.snapshotId !== anchor.packageSnapshotId ||
     !isDeepStrictEqual(input.package.triggerActor, admission.triggerActor) ||
     !isDeepStrictEqual(intent.control.actor, admission.triggerActor)
@@ -4293,7 +4288,7 @@ export function reserveCoreIdleCleanupInDb(
       incoming.workspaceId !== claim.workspaceId ||
       incoming.threadId !== claim.threadId ||
       incoming.turnId !== claim.turnId ||
-      incoming.agentSessionId !== claim.agentSessionId ||
+      incoming.launchId !== claim.launchId ||
       incoming.phase !== 'open' ||
       incoming.disposition !== 'not_accepted' ||
       incoming.operationId !== null ||
@@ -4338,7 +4333,7 @@ function requireReleaseRefusalHandoff(
     anchor.workspaceId !== attempt.workspaceId ||
     anchor.threadId !== attempt.threadId ||
     anchor.turnId !== attempt.turnId ||
-    anchor.agentSessionId !== attempt.agentSessionId ||
+    anchor.launchId !== attempt.launchId ||
     anchor.packageSnapshotId !== attempt.inputRef ||
     anchor.sandboxBindingRef !== attempt.bindingRef ||
     workspace.dataRoot !== db.dataRoot
@@ -4452,7 +4447,7 @@ export function detachSandboxReleaseRefusalInDb(
   const snapshot = findNamedAgentEnvironmentPackageSnapshot(
     workspace,
     anchor.workspaceId,
-    anchor.agentSessionId,
+    anchor.launchId,
     anchor.packageSnapshotId
   )?.snapshot;
   const { launch } = readOriginalTurnRun(
@@ -4470,14 +4465,14 @@ export function detachSandboxReleaseRefusalInDb(
     !storage ||
     storage.state !== 'attached' ||
     storage.storageRef !== expected.storageRef ||
-    launch.launchId !== anchor.agentSessionId ||
+    launch.launchId !== anchor.launchId ||
     launch.packageSnapshotId !== anchor.packageSnapshotId ||
     launch.retainedStorage.storageRef !== expected.storageRef ||
     launch.retainedStorage.workSlotRef !== expected.workSlotRef ||
     storage.workspaceId !== anchor.workspaceId ||
     storage.runtimeTargetId !== anchor.runtimeTargetId ||
     storage.deploymentId !== anchor.deploymentId ||
-    storage.currentAgentSessionId !== anchor.agentSessionId ||
+    storage.reservationLaunchId !== anchor.launchId ||
     storage.currentThreadId !== anchor.threadId ||
     snapshot?.scope.turnId !== anchor.turnId ||
     snapshot.scope.threadId !== anchor.threadId ||
@@ -4565,7 +4560,7 @@ function requireUndeliveredRefusalSuccessor(
     attempt.backendId !== 'nanohost' ||
     !attempt.operationId ||
     !attempt.inputRef ||
-    !attempt.agentSessionId ||
+    !attempt.launchId ||
     attempt.disposition !== 'unknown' ||
     attempt.deadline !== null ||
     (attempt.phase === 'open'
@@ -4583,17 +4578,17 @@ function requireUndeliveredRefusalSuccessor(
     order.physicalEpoch !== prior.originPhysicalEpoch ||
     predecessor.bindingRef !== prior.sandboxBindingRef ||
     predecessor.inputRef !== prior.packageSnapshotId ||
-    predecessor.agentSessionId !== attempt.agentSessionId ||
+    predecessor.launchId !== attempt.launchId ||
     prior.workspaceId !== attempt.workspaceId ||
     prior.threadId !== attempt.threadId ||
     prior.turnId !== attempt.turnId ||
-    prior.agentSessionId !== attempt.agentSessionId ||
+    prior.launchId !== attempt.launchId ||
     !session ||
     session.backendKind !== 'openshell' ||
     session.workspaceId !== attempt.workspaceId ||
     session.threadId !== attempt.threadId ||
     session.turnId !== attempt.turnId ||
-    session.agentSessionId !== attempt.agentSessionId ||
+    session.launchId !== attempt.launchId ||
     session.packageSnapshotId !== attempt.inputRef ||
     session.sandboxBindingRef !== attempt.bindingRef ||
     session.sandboxBindingRef === prior.sandboxBindingRef ||
@@ -4674,7 +4669,7 @@ function requireUndeliveredRefusalSuccessor(
       SELECT 1 FROM worker_control_sequence_fingerprints WHERE package_snapshot_id=?`)
       .get(attempt.inputRef, attempt.inputRef) ||
     drizzle(native).get(sql`SELECT 1 FROM harness_residency
-      WHERE occupied_attempt_id=${attemptId} OR occupied_turn_id=${attempt.turnId} OR agent_session_id=${attempt.agentSessionId}`) ||
+      WHERE occupied_attempt_id=${attemptId} OR occupied_turn_id=${attempt.turnId} OR launch_id=${attempt.launchId}`) ||
     native
       .prepare(
         "SELECT 1 FROM sandbox_runtime_records WHERE sandbox_binding_ref=? AND lifecycle_state NOT IN ('allocating', 'stopped')"
@@ -4691,7 +4686,7 @@ function requireUndeliveredRefusalSuccessor(
   const snapshot = findNamedAgentEnvironmentPackageSnapshot(
     workspace,
     workspaceId,
-    attempt.agentSessionId,
+    attempt.launchId,
     attempt.inputRef
   )?.snapshot;
   const workSlotRef = (
@@ -4708,7 +4703,7 @@ function requireUndeliveredRefusalSuccessor(
     snapshot.agent.agentId !== admission.requestedAgentId ||
     !isDeepStrictEqual(snapshot.scope.triggerActor, admission.triggerActor) ||
     run?.reservation.attemptId !== predecessor.attemptId ||
-    run.launch.launchId !== attempt.agentSessionId ||
+    run.launch.launchId !== attempt.launchId ||
     run.launch.packageSnapshotId !== prior.packageSnapshotId ||
     !retained ||
     reservedGeneration === null ||
@@ -4732,7 +4727,7 @@ function requireUndeliveredRefusalSuccessor(
     session.state !== 'cleaned' &&
     (storage.attachmentGeneration !== reservedGeneration ||
       storage.state !== 'attached' ||
-      storage.currentAgentSessionId !== attempt.agentSessionId ||
+      storage.reservationLaunchId !== attempt.launchId ||
       storage.currentThreadId !== attempt.threadId ||
       storage.currentWorkSlotRef !== workSlotRef ||
       (storage.currentSandboxBindingRef !== null &&
@@ -5268,7 +5263,7 @@ function applyContainmentJournal(
         id: actionGapId,
         threadId: null,
         turnId: null,
-        agentSessionId: null,
+        launchId: null,
         backendType: null,
         sourceKind: 'security-containment-gap',
         summary:
@@ -5301,7 +5296,7 @@ function applyContainmentJournal(
       id: evidenceId,
       threadId: null,
       turnId: null,
-      agentSessionId: null,
+      launchId: null,
       backendType: null,
       sourceKind: 'security-containment-review',
       summary:
@@ -5622,7 +5617,7 @@ function readRetirementMembers(
     db.sqlite
   ).all(sql`SELECT workspace_id, db_generation, sandbox_id, sandbox_incarnation,
       participant_id, original_launch_ref, original_placement_ref, attempt_id, role, thread_id,
-      turn_id, agent_session_id, work_slot_ref, principal_id, harness_handle_id,
+      turn_id, launch_id, work_slot_ref, principal_id, harness_handle_id,
       harness_instance_id, harness_sequence, volume_id, volume_generation, storage_ref,
       attachment_generation, state, schema_version
       FROM participant_launches WHERE sandbox_incarnation=${placement.incarnationId} ORDER BY participant_id`) as {
@@ -5637,7 +5632,7 @@ function readRetirementMembers(
     role: string;
     thread_id: string;
     turn_id: string;
-    agent_session_id: string;
+    launch_id: string;
     work_slot_ref: string;
     principal_id: string;
     storage_ref: string;
@@ -5649,12 +5644,12 @@ function readRetirementMembers(
   }[];
   const creator = rows.find((row) =>
     runs
-      ? row.agent_session_id === original.agentSessionId && row.thread_id === original.threadId
+      ? row.launch_id === original.launchId && row.thread_id === original.threadId
       : row.attempt_id === original.attemptId
   );
   if (
     !creator ||
-    creator.agent_session_id !== original.agentSessionId ||
+    creator.launch_id !== original.launchId ||
     creator.thread_id !== original.threadId ||
     (!runs && creator.turn_id !== original.turnId) ||
     rows.some(
@@ -5664,7 +5659,7 @@ function readRetirementMembers(
         row.sandbox_id !== placement.sandboxId ||
         row.original_placement_ref !== `worker_backend_sessions:${original.attemptId}` ||
         (runs &&
-          (runs.get(row.attempt_id)?.agentSessionId !== row.agent_session_id ||
+          (runs.get(row.attempt_id)?.launchId !== row.launch_id ||
             runs.get(row.attempt_id)?.threadId !== row.thread_id)) ||
         (attachment.kind === 'attached' &&
           (row.storage_ref !== attachment.storageRef ||
@@ -5703,7 +5698,7 @@ export function readOriginalWorkerRetirementMemberClaim(
   const creator = readNanoHostCreatorForSession(db, session);
   const roster = creator && readRetirementMembers(db, creator);
   const member = roster?.rows.filter(
-    (row) => row.agent_session_id === session.agentSessionId && row.thread_id === session.threadId
+    (row) => row.launch_id === session.launchId && row.thread_id === session.threadId
   );
   if (member?.length !== 1) return null;
   const original = member[0]!;
@@ -5749,7 +5744,7 @@ export function readOriginalWorkerRetirementPin(
     ) ||
     !roster.rows.some(
       (row) =>
-        row.agent_session_id === session.agentSessionId &&
+        row.launch_id === session.launchId &&
         row.thread_id === session.threadId &&
         (row.attempt_id === creator.attemptId
           ? row.work_slot_ref === volume.currentWorkSlotRef
@@ -5797,7 +5792,7 @@ function readRetirementCreate(
           creator.workspaceId !== attempt.workspaceId ||
           creator.threadId !== attempt.threadId ||
           creator.turnId !== attempt.turnId ||
-          creator.agentSessionId !== attempt.agentSessionId ||
+          creator.launchId !== attempt.launchId ||
           creator.sandboxBindingRef !== attempt.bindingRef ||
           creator.deploymentId !== target.deploymentId ||
           creator.runtimeTargetId !== target.targetId ||
@@ -6687,7 +6682,7 @@ export function receiveRetirementInspectionInDb(
 function readWorkerRetirementCoverage(
   db: NativeDb,
   request: WorkerRetirementCoverRequest,
-  agentSessionId?: string
+  launchId?: string
 ) {
   const { retirementKey, physicalKey } = coordinate(request);
   const rows = db.sqlite
@@ -6735,7 +6730,7 @@ function readWorkerRetirementCoverage(
         JSON.parse(member.recordJson) as {
           participant_id: string;
           work_slot_ref: string;
-          agent_session_id?: string;
+          launch_id?: string;
           disposition?: string;
         }
     );
@@ -6748,11 +6743,7 @@ function readWorkerRetirementCoverage(
       (membership && participant.disposition !== 'disposed')
     )
       throw new ControlProductPreconditionError();
-    if (
-      membership && agentSessionId
-        ? participant.agent_session_id === agentSessionId
-        : id === claim.participantId
-    ) {
+    if (membership && launchId ? participant.launch_id === launchId : id === claim.participantId) {
       if (workSlotRef !== undefined) throw new ControlProductPreconditionError();
       workSlotRef = participant.work_slot_ref;
     }
@@ -6797,7 +6788,7 @@ export function readOriginalWorkerRetirementCover(
     memberDigests: _members,
     ...request
   } = stored;
-  const cover = readWorkerRetirementCoverage(db, request, attempt.agentSessionId ?? undefined);
+  const cover = readWorkerRetirementCoverage(db, request, attempt.launchId ?? undefined);
   if (!cover) return null;
   const acknowledgement = NanoHostWorkerRetirementCoveredSchema.parse({
     kind: 'worker-retirement-covered',
@@ -6892,7 +6883,7 @@ function applyWorkerRetirementCoverage(
       !roster.rows.some(
         (member) =>
           member.thread_id === storage.currentThreadId &&
-          member.agent_session_id === storage.currentAgentSessionId &&
+          member.launch_id === storage.reservationLaunchId &&
           member.work_slot_ref === storage.currentWorkSlotRef
       ) ||
       db.sqlite
@@ -7037,7 +7028,7 @@ function sealStoppedSandboxIngress(
   const generation = readWorkspaceLifecycle(coreDb.sqlite, attempt.workspaceId)?.generation;
   if (
     generation == null ||
-    anchor.agentSessionId !== attempt.agentSessionId ||
+    anchor.launchId !== attempt.launchId ||
     anchor.threadId !== attempt.threadId ||
     anchor.turnId !== attempt.turnId ||
     anchor.sandboxBindingRef !== attempt.bindingRef ||
@@ -7209,7 +7200,7 @@ function sealStoppedSandboxIngress(
     workspaceId: attempt.workspaceId,
     dbGeneration: placement.dbGeneration,
     creatorAttemptId: creator.attemptId,
-    agentSessionId: creator.agentSessionId,
+    launchId: creator.launchId,
     threadId: creator.threadId,
     turnId: creator.turnId,
     placementRef: `worker_backend_sessions:${creator.attemptId}`,
@@ -7246,7 +7237,7 @@ function disposeIdleRetirementMembers(
     attempt.phase !== 'closed' ||
     attempt.bindingRef !== anchor.sandboxBindingRef ||
     attempt.inputRef !== anchor.packageSnapshotId ||
-    attempt.agentSessionId !== anchor.agentSessionId ||
+    attempt.launchId !== anchor.launchId ||
     attempt.workspaceId !== anchor.workspaceId ||
     attempt.threadId !== anchor.threadId ||
     attempt.turnId !== anchor.turnId

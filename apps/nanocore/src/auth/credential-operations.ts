@@ -295,7 +295,7 @@ export function createCommunicationCredentialOperationImplementations(
           workspaceId: run.workspaceId,
           threadId: run.threadId,
           turnId: run.turnId,
-          agentSessionId: run.agentSessionId,
+          launchId: run.launchId,
           status:
             turn && ['completed', 'failed', 'interrupted'].includes(turn.status)
               ? 'closing'

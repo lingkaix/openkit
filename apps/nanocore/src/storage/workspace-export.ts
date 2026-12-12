@@ -1481,7 +1481,7 @@ export function portableWorkRecord<T extends object>(record: T): T {
     'priorRunReport',
     'currentRun',
     'runOccurrenceId',
-    'agentSessionId',
+    'launchId',
     'storageLocator',
     'retainedStorage',
     'nativeHandleDigest',

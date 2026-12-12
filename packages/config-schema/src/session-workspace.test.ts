@@ -21,7 +21,7 @@ function packageFixture(overrides: Record<string, unknown> = {}) {
     packageId: 'aepkg_demo',
     snapshotId: 'aepsnap_demo',
     scope: {
-      agentSessionId: 'as_00000000-0000-7860-9e37-d1a60b30c856',
+      launchId: 'as_00000000-0000-7860-9e37-d1a60b30c856',
       threadId: 'th_00000000-0000-7000-8000-000000000001',
       turnId: 'tu_00000000-0000-77e3-bfde-66477d556f64',
     },
@@ -121,9 +121,9 @@ describe('session workspace layout schema', () => {
     // Concurrency And Slot Hygiene forbids automatic cleanup inside retained volumes.
     expect(turnSlots.length).toBeGreaterThan(0);
     for (const slot of turnSlots) {
-      expect(
-        slot.path.startsWith(`/openkit/sessions/${environmentPackage.scope.agentSessionId}/`)
-      ).toBe(true);
+      expect(slot.path.startsWith(`/openkit/sessions/${environmentPackage.scope.launchId}/`)).toBe(
+        true
+      );
     }
   });
 
@@ -166,21 +166,21 @@ describe('session workspace layout schema', () => {
   });
 
   it('keeps generated output slots private to each admitted AgentSession', () => {
-    for (const agentSessionId of [
+    for (const launchId of [
       'as_00000000-0000-75c4-8f9b-15087ed5df6e',
       'as_00000000-0000-7740-893b-01cca0bea5fd',
     ]) {
       const planned = planSessionWorkspaceMaterialization({
         environmentPackage: packageFixture({
           scope: {
-            agentSessionId,
+            launchId,
             threadId: 'th_00000000-0000-7000-8000-000000000001',
             turnId: 'tu_00000000-0000-77e3-bfde-66477d556f64',
           },
         }),
       });
       expect(planned.layout.slots.find((slot) => slot.id === 'turn-output')?.path).toBe(
-        `/openkit/sessions/${agentSessionId}/outputs`
+        `/openkit/sessions/${launchId}/outputs`
       );
     }
   });
@@ -189,33 +189,28 @@ describe('session workspace layout schema', () => {
     const roots = [
       'as_00000000-0000-75c4-8f9b-15087ed5df6e',
       'as_00000000-0000-7740-893b-01cca0bea5fd',
-    ].map((agentSessionId) => {
+    ].map((launchId) => {
       const planned = planSessionWorkspaceMaterialization({
         environmentPackage: packageFixture({
           scope: {
-            agentSessionId,
+            launchId,
             threadId: 'th_00000000-0000-7000-8000-000000000001',
             turnId: 'tu_00000000-0000-77e3-bfde-66477d556f64',
           },
         }),
       });
       expect(planned.layout.slots.find((slot) => slot.id === 'context')?.path).toBe(
-        `/openkit/sessions/${agentSessionId}/context`
+        `/openkit/sessions/${launchId}/context`
       );
       return planned.layout.control.contextRoot;
     });
     expect(new Set(roots).size).toBe(2);
-    for (const agentSessionId of [
-      '../as_00000000-0000-75c4-8f9b-15087ed5df6e',
-      'as:a',
-      'as?a',
-      '',
-    ]) {
+    for (const launchId of ['../as_00000000-0000-75c4-8f9b-15087ed5df6e', 'as:a', 'as?a', '']) {
       expect(() =>
         planSessionWorkspaceMaterialization({
           environmentPackage: packageFixture({
             scope: {
-              agentSessionId,
+              launchId,
               threadId: 'th_00000000-0000-7000-8000-000000000001',
               turnId: 'tu_00000000-0000-77e3-bfde-66477d556f64',
             },
@@ -608,7 +603,7 @@ describe('session workspace planner', () => {
         environmentPackage: packageFixture({ policy }),
       });
       const existingSession = {
-        agentSessionId: 'as_00000000-0000-754f-9277-4058a2a883d1',
+        launchId: 'as_00000000-0000-754f-9277-4058a2a883d1',
         compatibilityKey: initial.compatibilityKey.digest,
         status: 'idle' as const,
       };
@@ -638,7 +633,7 @@ describe('session workspace planner', () => {
         expect(reusable.compatibilityKey.digest).toBe(initial.compatibilityKey.digest);
         expect(reusable.decision).toEqual({
           kind: 'reuse',
-          agentSessionId: existingSession.agentSessionId,
+          launchId: existingSession.launchId,
         });
         const replacement = planSessionWorkspaceMaterialization({
           environmentPackage: packageFixture({
@@ -665,7 +660,7 @@ describe('session workspace planner', () => {
     const reusable = planSessionWorkspaceMaterialization({
       environmentPackage: packageFixture(),
       existingSession: {
-        agentSessionId: 'as_00000000-0000-754f-9277-4058a2a883d1',
+        launchId: 'as_00000000-0000-754f-9277-4058a2a883d1',
         compatibilityKey: planned.compatibilityKey.digest,
         status: 'idle',
       },
@@ -673,7 +668,7 @@ describe('session workspace planner', () => {
     const replacement = planSessionWorkspaceMaterialization({
       environmentPackage: packageFixture({ policy: { snapshotId: 'policy_2' } }),
       existingSession: {
-        agentSessionId: 'as_00000000-0000-754f-9277-4058a2a883d1',
+        launchId: 'as_00000000-0000-754f-9277-4058a2a883d1',
         compatibilityKey: planned.compatibilityKey.digest,
         status: 'idle',
       },
@@ -681,7 +676,7 @@ describe('session workspace planner', () => {
 
     expect(reusable.decision).toEqual({
       kind: 'reuse',
-      agentSessionId: 'as_00000000-0000-754f-9277-4058a2a883d1',
+      launchId: 'as_00000000-0000-754f-9277-4058a2a883d1',
     });
     expect(replacement.decision).toEqual({
       kind: 'replace',

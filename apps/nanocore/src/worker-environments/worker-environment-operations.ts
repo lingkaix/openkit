@@ -525,7 +525,7 @@ export function createWorkerEnvironmentOperations(
                   throw purgeRevisionConflict();
                 if (
                   current.currentSandboxBindingRef !== null ||
-                  current.currentAgentSessionId !== null ||
+                  current.reservationLaunchId !== null ||
                   current.currentThreadId !== null ||
                   current.currentWorkSlotRef !== null ||
                   hasSurvivingWork(dependencies, current)
@@ -554,7 +554,10 @@ export function createWorkerEnvironmentOperations(
                 outcome = 'unknown';
               } else {
                 const result = await dependencies.runtimeEffects.purgeStorage(effect);
-                outcome = result.storageRef === storageRef && result.state === 'purged' ? 'purged' : 'unknown';
+                outcome =
+                  result.storageRef === storageRef && result.state === 'purged'
+                    ? 'purged'
+                    : 'unknown';
               }
             } catch {
               outcome = 'unknown';

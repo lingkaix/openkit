@@ -174,7 +174,7 @@ async function createEnvironmentPackage(): Promise<AgentEnvironmentPackage> {
         },
       },
       agentSetup: createTestAgentSetup(),
-      agentSessionId: 'as_00000000-0000-7b98-8803-ea4242ad797b',
+      launchId: 'as_00000000-0000-7b98-8803-ea4242ad797b',
       triggerActor: { kind: 'user', id: 'usr_00000000-0000-7000-8000-000000000001' },
       backend: {
         kind: 'openshell',
@@ -223,7 +223,7 @@ async function fixture() {
     db.workspaceId,
     'runtime',
     'agent-sessions',
-    environmentPackage.scope.agentSessionId,
+    environmentPackage.scope.launchId,
     'aep-snapshots',
     `${environmentPackage.snapshotId}.json`
   );

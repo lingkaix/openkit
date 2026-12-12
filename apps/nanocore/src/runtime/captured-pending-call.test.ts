@@ -180,7 +180,7 @@ async function fixture(
   const environmentPackage: AgentEnvironmentPackage = await resolveAgentEnvironmentPackage({
     coreDb,
     captureCoverage: { scope: 'server', value: 'off' },
-    agentSessionId: 'as_00000000-0000-7be5-8407-bc63f27c8ec0',
+    launchId: 'as_00000000-0000-7be5-8407-bc63f27c8ec0',
     agentSetup: setup,
     backend: { kind: 'openshell' },
     createdAt: '2026-10-15T00:00:00.000Z',
@@ -197,7 +197,7 @@ async function fixture(
       environmentPackage,
       createdAt: turn.startedAt,
     });
-    admitTestWorkerTurn(store, turn, environmentPackage.scope.agentSessionId, {
+    admitTestWorkerTurn(store, turn, environmentPackage.scope.launchId, {
       environmentPackageSnapshotId: environmentPackage.snapshotId,
     });
   }
@@ -285,7 +285,7 @@ async function fixture(
     requestItemId: 'it_00000000-0000-74e7-bec8-70d5a20db395',
     kind: 'approval',
     requesterKind: 'worker',
-    ...(createVault ? { agentSessionId: environmentPackage.scope.agentSessionId } : {}),
+    ...(createVault ? { launchId: environmentPackage.scope.launchId } : {}),
     agentId: 'agent_demo',
     responsibleUserId: 'usr_00000000-0000-7000-8000-000000000001',
     call: {
@@ -300,7 +300,7 @@ async function fixture(
       authorizationContext: {
         threadId: 'th_00000000-0000-7000-8000-000000000001',
         turnId: turn.id,
-        agentSessionId: createVault ? environmentPackage.scope.agentSessionId : null,
+        launchId: createVault ? environmentPackage.scope.launchId : null,
         agentId: 'agent_demo',
         responsibleUserId: 'usr_00000000-0000-7000-8000-000000000001',
         packageDigest: createVault ? environmentPackage.snapshotId : null,
@@ -583,7 +583,7 @@ describe('captured pending MCP schema identity at grant', () => {
       expect(readAdmittedPolicyDocument(f.coreDb, document)).toEqual(document);
     };
     await admit();
-    admitTestWorkerTurn(f.store, f.store.getTurnById(scope.turnId), scope.agentSessionId, {
+    admitTestWorkerTurn(f.store, f.store.getTurnById(scope.turnId), scope.launchId, {
       attemptId: testEntityId('attempt', 'captured-current-policy'),
       environmentPackageSnapshotId: f.environmentPackage.snapshotId,
     });
@@ -601,7 +601,7 @@ describe('captured pending MCP schema identity at grant', () => {
     const attempt = recordTestExecutionAttempt(f.coreDb, {
       entry,
       attemptId: testEntityId('attempt', 'captured-current-policy'),
-      agentSessionId: scope.agentSessionId,
+      launchId: scope.launchId,
       inputRef: f.environmentPackage.snapshotId,
       bindingRef: 'captured-policy-binding',
       sessionCompatibilityKey: 'captured-policy',

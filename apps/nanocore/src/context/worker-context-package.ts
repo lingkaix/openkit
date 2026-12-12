@@ -11,12 +11,12 @@ import {
 import type { AgentEnvironmentPackage } from '@openkit/config-schema';
 import {
   type ActorRef,
-  AgentSessionIdSchema,
   ArtifactReferenceSchema,
   canonicalJsonText,
   compareCodeUnits,
   ItemIdSchema,
   KnowledgeBaseIdSchema,
+  LaunchIdSchema,
   MaterialIdSchema,
   MaterialReferenceSchema,
   MaterialRevisionIdSchema,
@@ -283,7 +283,7 @@ export const WorkerContextPackageManifestSchema = z.object({
 const WorkerContextPackageTraceSchema = WorkerContextPackageManifestSchema.omit({
   contextBudgetTokens: true,
 }).extend({
-  agentSessionId: AgentSessionIdSchema,
+  launchId: LaunchIdSchema,
   contextPackageDigest: ContextPackageDigestSchema,
   excludedItems: z.array(z.object({ itemId: ItemIdSchema, reason: ExclusionReasonSchema })),
   goalId: IdSchema.nullable(),
@@ -511,7 +511,7 @@ export interface WorkerContextPackageTrace {
   /** Goal Task identity for Goal workers, otherwise null. */
   readonly taskId: string | null;
   /** Exact accepted AgentSession. */
-  readonly agentSessionId: string;
+  readonly launchId: string;
   /** Exact accepted AEP snapshot. */
   readonly packageSnapshotId: string;
   /** Same-Turn immutable request Item. */
@@ -600,7 +600,7 @@ export interface WorkerContextPackageAuthorityReader {
     readonly workspaceId: string;
     readonly threadId: string;
     readonly turnId: string;
-    readonly agentSessionId: string;
+    readonly launchId: string;
     readonly packageSnapshotId: string;
     readonly backendKind: string;
     readonly backendSessionId: string;
@@ -818,7 +818,7 @@ export interface CreateWorkerContextPackageFilesInput {
 /** Input for creating one immutable trace. */
 export interface CreateWorkerContextPackageTraceInput {
   /** Accepted AgentSession. */
-  readonly agentSessionId: string;
+  readonly launchId: string;
   /** Accepted AEP snapshot. */
   readonly packageSnapshotId: string;
   /** Owning mode-command request. */
@@ -1342,7 +1342,7 @@ export function workerContextPackageDeliveryInventory(
 
 /** Builds the exact generated AEP input for one prepared complete live Context input. */
 export function buildWorkerContextPackageWorkspaceInput(input: {
-  readonly agentSessionId: string;
+  readonly launchId: string;
   readonly threadId: string;
   readonly turnId: string;
   readonly packageRootDigest: string;
@@ -1363,7 +1363,7 @@ export function buildWorkerContextPackageWorkspaceInput(input: {
       kind: 'generated',
       pathRef: `threads/${input.threadId}/turns/${input.turnId}/context-package`,
     },
-    target: workerSessionInputPaths(input.agentSessionId).contextRoot,
+    target: workerSessionInputPaths(input.launchId).contextRoot,
   };
 }
 
@@ -1404,7 +1404,7 @@ export function createWorkerContextPackageTrace(
   }
   const traceWithoutDigest = {
     ...(packageFiles.reporting ? { reporting: packageFiles.reporting } : {}),
-    agentSessionId: input.agentSessionId,
+    launchId: input.launchId,
     contextPackageId: packageFiles.contextPackageId,
     excludedItems: input.excludedItems
       .map((item) => ({
@@ -2016,11 +2016,11 @@ function* verifyWorkerContextPackagePortableOwnersSteps(
   const environmentPackage = yield* authorities.readAgentEnvironmentPackage(
     trace.workspaceId,
     trace.packageSnapshotId,
-    trace.agentSessionId
+    trace.launchId
   );
   const packageRootDigest = yield* verifyPackageFilesSteps(input.workspaceRoot, trace);
   const expectedInput = buildWorkerContextPackageWorkspaceInput({
-    agentSessionId: trace.agentSessionId,
+    launchId: trace.launchId,
     packageRootDigest,
     threadId: trace.threadId,
     turnId: trace.turnId,
@@ -2037,7 +2037,7 @@ function* verifyWorkerContextPackagePortableOwnersSteps(
     environmentPackage.scope.workspaceId !== trace.workspaceId ||
     environmentPackage.scope.threadId !== trace.threadId ||
     environmentPackage.scope.turnId !== trace.turnId ||
-    environmentPackage.scope.agentSessionId !== trace.agentSessionId ||
+    environmentPackage.scope.launchId !== trace.launchId ||
     environmentPackage.scope.requestId !== trace.requestId ||
     environmentPackage.scope.itemId !== trace.workerRequestItemId ||
     contextInputs?.length !== 1 ||
@@ -2083,7 +2083,7 @@ function* verifyWorkerContextPackagePortableOwnersSteps(
     const handoff = yield* authorities.readBackendHandoff(
       trace.workspaceId,
       trace.packageSnapshotId,
-      trace.agentSessionId
+      trace.launchId
     );
     if (
       !handoff ||
@@ -2091,7 +2091,7 @@ function* verifyWorkerContextPackagePortableOwnersSteps(
       handoff.workspaceId !== trace.workspaceId ||
       handoff.threadId !== trace.threadId ||
       handoff.turnId !== trace.turnId ||
-      handoff.agentSessionId !== trace.agentSessionId ||
+      handoff.launchId !== trace.launchId ||
       handoff.packageSnapshotId !== trace.packageSnapshotId
     ) {
       throw new Error('Worker Context Package backend handoff mismatch.');
@@ -2333,7 +2333,7 @@ function assertTraceShape(value: unknown): asserts value is WorkerContextPackage
     [trace.threadId, 'Thread id'],
     [trace.turnId, 'Turn id'],
     [trace.requestId, 'Request id'],
-    [trace.agentSessionId, 'AgentSession id'],
+    [trace.launchId, 'AgentSession id'],
     [trace.packageSnapshotId, 'AEP snapshot id'],
     [trace.contextPackageId, 'Context Package id'],
     [trace.workerRequestItemId, 'Worker request Item id'],

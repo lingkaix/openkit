@@ -256,7 +256,7 @@ export async function requestGatewayDecision(
             actor: context.authorityActor!,
             capabilityCallId: input.ledger.call.id,
             ...(context.workspaceId ? { consumerWorkspaceId: context.workspaceId } : {}),
-            ...(context.agentSessionId ? { agentSessionId: context.agentSessionId } : {}),
+            ...(context.launchId ? { launchId: context.launchId } : {}),
           }
         );
         active();

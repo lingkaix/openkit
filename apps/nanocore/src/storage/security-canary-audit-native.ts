@@ -59,7 +59,7 @@ export function prepareSecurityCanaryAuditInDb(
   const original = findNamedAgentEnvironmentPackageSnapshotAtDataRoot(
     coreDb.dataRoot,
     lineage.workspaceId,
-    lineage.agentSessionId,
+    lineage.launchId,
     lineage.packageSnapshotId
   )?.snapshot;
   if (!original) return refuse();
@@ -69,7 +69,7 @@ export function prepareSecurityCanaryAuditInDb(
     scope.workspaceId !== lineage.workspaceId ||
     scope.threadId !== lineage.threadId ||
     scope.turnId !== lineage.turnId ||
-    scope.agentSessionId !== lineage.agentSessionId ||
+    scope.launchId !== lineage.launchId ||
     (scope.requestId ?? null) !== (lineage.requestId ?? null) ||
     !isDeepStrictEqual(scope.triggerActor, admission.triggerActor)
   )
@@ -115,14 +115,14 @@ export function prepareSecurityCanaryAuditInDb(
   // no UUID derivation, caller-request expansion, new table, counter or writer.
   const rows = coreDb.sqlite
     .prepare(`SELECT * FROM audit_events
-    WHERE action=? AND workspace_id=? AND thread_id=? AND turn_id=? AND agent_session_id=?
+    WHERE action=? AND workspace_id=? AND thread_id=? AND turn_id=? AND launch_id=?
       AND resource=? AND resource_revision IS NULL LIMIT 2`)
     .all(
       SECURITY_CANARY_AUDIT_FACT.action,
       scope.workspaceId,
       scope.threadId,
       scope.turnId,
-      scope.agentSessionId,
+      scope.launchId,
       SECURITY_CANARY_AUDIT_FACT.resource
     );
   if (rows.length > 1) return refuse();

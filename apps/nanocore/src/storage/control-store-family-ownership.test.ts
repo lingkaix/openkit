@@ -170,7 +170,7 @@ function admission(f: ReturnType<typeof fixture>, record = receipt(f.scope)): Co
       actor: null,
       subject: null,
       agentId: null,
-      agentSessionId: null,
+      launchId: null,
       category: 'command',
       action: record.command,
       resource: null,

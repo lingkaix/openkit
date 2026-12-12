@@ -70,7 +70,7 @@ import {
 import { acceptWorkerControlSequence } from './worker-control-sequences.js';
 
 const lineage: WorkerLineage = {
-  agentSessionId: 'as_00000000-0000-7e3a-a966-bbf1c9a21fcc',
+  launchId: 'as_00000000-0000-7e3a-a966-bbf1c9a21fcc',
   packageSnapshotId: 'aepsnap_events_1',
   requestId: 'req_events_1',
   threadId: 'th_00000000-0000-7ccc-992e-e88b1e35ca99',
@@ -125,7 +125,7 @@ async function submitJournalLease(
     entry,
     input.binding,
     {
-      agentSessionId: lineage.agentSessionId,
+      launchId: lineage.launchId,
       packageSnapshotId: lineage.packageSnapshotId,
       workerCapabilityTokenHash: hashWorkerRouteToken(`capability:${input.suffix}`),
       workerControlTokenHash: hashWorkerRouteToken(`control:${input.suffix}`),
@@ -269,7 +269,7 @@ describe('worker control accepted event records', () => {
       { ...lineage, workspaceId: 'ws_00000000-0000-734b-bd0c-14f97b7a79e8' },
       { ...lineage, threadId: 'th_00000000-0000-7bcd-b2ee-62461f26417e' },
       { ...lineage, turnId: 'tu_00000000-0000-7fa0-af79-2182b18f7840' },
-      { ...lineage, agentSessionId: 'as_00000000-0000-7644-b75e-e0ae1ac7e602' },
+      { ...lineage, launchId: 'as_00000000-0000-7644-b75e-e0ae1ac7e602' },
       { ...lineage, packageSnapshotId: 'aepsnap_events_other' },
       { ...lineage, requestId: null },
     ];
@@ -309,7 +309,7 @@ describe('worker control accepted event records', () => {
 
     const nullRequestLineage = {
       ...lineage,
-      agentSessionId: 'as_00000000-0000-732f-9aef-8202afffc559',
+      launchId: 'as_00000000-0000-732f-9aef-8202afffc559',
       packageSnapshotId: 'aepsnap_events_null_request',
       requestId: null,
     };
@@ -694,11 +694,11 @@ async function nativeReceiver(
     null,
     { status: 'pending', agentId: 'agent_codex_host', executorKind: 'worker' }
   );
-  const agentSessionId = testEntityId('as', 'ret2-native');
+  const launchId = testEntityId('as', 'ret2-native');
   const pkg = await resolveAgentEnvironmentPackage({
     captureCoverage: store.getTurnCaptureCoverage(turn.id)!,
     agentSetup: createTestAgentSetup(),
-    agentSessionId,
+    launchId,
     triggerActor: { kind: 'user', id: 'usr_00000000-0000-7000-8000-000000000001' },
     backend: { kind: 'openshell' },
     turn,
@@ -709,7 +709,7 @@ async function nativeReceiver(
   pkg.observability.evidence = { ...pkg.observability.evidence };
   delete pkg.observability.evidence.nativeLogMaxBytes;
   if (bound !== null) pkg.observability.evidence.nativeLogMaxBytes = bound;
-  turn = admitTestWorkerTurn(store, turn, pkg.scope.agentSessionId, {
+  turn = admitTestWorkerTurn(store, turn, pkg.scope.launchId, {
     environmentPackageSnapshotId: pkg.snapshotId,
   });
   const db = openWorkspaceDb(root, pkg.scope.workspaceId);
@@ -728,7 +728,7 @@ async function nativeReceiver(
   const selectedLineage = {
     ...owner,
     workspaceId: pkg.scope.workspaceId,
-    agentSessionId,
+    launchId,
     requestId: 'req_ret2',
     packageSnapshotId: pkg.snapshotId,
   };
@@ -1133,7 +1133,7 @@ async function nativeImageBinding(
   const attempt = recordTestExecutionAttempt(coreDb, {
     entry,
     attemptId,
-    agentSessionId: bindingLineage.agentSessionId,
+    launchId: bindingLineage.launchId,
     inputRef: bindingLineage.packageSnapshotId,
     bindingRef: 'lease-binding:ret2-image',
     sessionCompatibilityKey: 'ret2-image',
@@ -1167,7 +1167,7 @@ async function nativeImageBinding(
           backendLineage: { kind: 'reference', imageRef },
           backendVersion: '0.0.99',
           identity: {
-            agentSessionId: bindingLineage.agentSessionId,
+            launchId: bindingLineage.launchId,
             backendKind: f.pkg.backend.preferred,
             backendSessionId: testEntityId('sbxi', 'ret2-image'),
             deploymentId: target.deploymentId,
@@ -1190,7 +1190,7 @@ async function nativeImageBinding(
     workspaceId: bindingLineage.workspaceId,
     threadId: bindingLineage.threadId,
     turnId: bindingLineage.turnId,
-    agentSessionId: bindingLineage.agentSessionId,
+    launchId: bindingLineage.launchId,
     packageSnapshotId: bindingLineage.packageSnapshotId,
     backendLineage: { imageRef },
   });
@@ -1275,7 +1275,7 @@ it.each(['missing', 'foreign-package', 'foreign-session', 'non-digest'] as const
           ...f.lineage,
           ...(binding === 'foreign-package' ? { packageSnapshotId: 'aep_foreign_image' } : {}),
           ...(binding === 'foreign-session'
-            ? { agentSessionId: testEntityId('as', 'foreign-image') }
+            ? { launchId: testEntityId('as', 'foreign-image') }
             : {}),
         }
       );

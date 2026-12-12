@@ -105,7 +105,7 @@ export function adjudicateNanoHostUnitFScenario(
   const observations = { ...contract };
   const lineage = evidence?.lineage;
   const lineageComplete = [
-    lineage?.agentSessionId,
+    lineage?.launchId,
     lineage?.backendSessionId,
     lineage?.attemptId,
     lineage?.turnId,
@@ -174,8 +174,7 @@ export function adjudicateNanoHostUnitFScenario(
     },
     id,
     lineage: {
-      agentSession:
-        typeof lineage?.agentSessionId === 'string' ? digest(lineage.agentSessionId) : null,
+      agentSession: typeof lineage?.launchId === 'string' ? digest(lineage.launchId) : null,
       backendSession:
         typeof lineage?.backendSessionId === 'string' ? digest(lineage.backendSessionId) : null,
       attempt: typeof lineage?.attemptId === 'string' ? digest(lineage.attemptId) : null,
@@ -658,7 +657,7 @@ async function waitForTaskLineage(task) {
       throw new Error('Unit F Task AEP does not bind the exact image and Git workspace.');
     }
     return {
-      agentSessionId: record.agentSessionId,
+      launchId: record.launchId,
       packageSnapshotId: record.snapshotId,
       requestId,
       threadId: record.threadId,
@@ -693,8 +692,8 @@ async function readNanoCoreOwnerSnapshot(config, lineage) {
     try {
       const store = new FsStore({ dataRoot: input.dataRoot });
       const turn = store.getTurn(input.lineage.workspaceId, input.lineage.threadId, input.lineage.turnId);
-      if (store.getTurnLineage(turn)?.launchId !== input.lineage.agentSessionId) throw new Error('Turn launch differs from the original attempt.');
-      const attempts = listSchedulerExecutionAttemptsForTurn(coreDb, input.lineage).filter((row) => row.agentSessionId === input.lineage.agentSessionId && row.inputRef === input.lineage.packageSnapshotId).map((row) => requireNanoHostExecutionAttempt(coreDb, row.attemptId));
+      if (store.getTurnLineage(turn)?.launchId !== input.lineage.launchId) throw new Error('Turn launch differs from the original attempt.');
+      const attempts = listSchedulerExecutionAttemptsForTurn(coreDb, input.lineage).filter((row) => row.launchId === input.lineage.launchId && row.inputRef === input.lineage.packageSnapshotId).map((row) => requireNanoHostExecutionAttempt(coreDb, row.attemptId));
       const backends = attempts.map((attempt) => getWorkerBackendSession(coreDb, attempt.attemptId)).filter(Boolean);
       const runtimeTarget = backends.length === 1 && typeof backends[0].runtimeTargetId === 'string' ? getNanoHostRuntimeTarget(coreDb, backends[0].runtimeTargetId) : null;
       const events = listWorkerControlAcceptedEvents(coreDb, input.lineage);
@@ -708,8 +707,8 @@ async function readNanoCoreOwnerSnapshot(config, lineage) {
       }
       const finalStatus = acceptedFinalStatus ? { ...acceptedFinalStatus, sequence: terminalEvents[0].sequence } : null;
       const runtimeEvidence = listWorkspaceRuntimeEvidence(workspaceDb, input.lineage.workspaceId).filter((row) => row.turnId === input.lineage.turnId);
-      const capabilityCalls = listWorkspaceCapabilityCalls(workspaceDb, input.lineage.workspaceId).filter((row) => row.turnId === input.lineage.turnId && row.agentSessionId === input.lineage.agentSessionId && row.packageSnapshotId === input.lineage.packageSnapshotId);
-      const usageRecords = listWorkspaceUsageRecords(workspaceDb, input.lineage.workspaceId).filter((row) => row.turnId === input.lineage.turnId && row.agentSessionId === input.lineage.agentSessionId);
+      const capabilityCalls = listWorkspaceCapabilityCalls(workspaceDb, input.lineage.workspaceId).filter((row) => row.turnId === input.lineage.turnId && row.launchId === input.lineage.launchId && row.packageSnapshotId === input.lineage.packageSnapshotId);
+      const usageRecords = listWorkspaceUsageRecords(workspaceDb, input.lineage.workspaceId).filter((row) => row.turnId === input.lineage.turnId && row.launchId === input.lineage.launchId);
       const items = store.listThreadItems(input.lineage.workspaceId, input.lineage.threadId).filter((row) => row.turnId === input.lineage.turnId);
       const artifacts = store.listArtifacts(input.lineage.workspaceId).filter((row) => row.turnId === input.lineage.turnId);
       const fingerprint = (row) => createHash('sha256').update(JSON.stringify(row)).digest('hex');
@@ -1143,8 +1142,8 @@ function requireOwnerTuple(snapshot, lineage) {
   if (
     snapshot.attempts?.length !== 1 ||
     snapshot.backends?.length !== 1 ||
-    snapshot.attempts[0].agentSessionId !== lineage.agentSessionId ||
-    snapshot.backends[0].agentSessionId !== lineage.agentSessionId ||
+    snapshot.attempts[0].launchId !== lineage.launchId ||
+    snapshot.backends[0].launchId !== lineage.launchId ||
     snapshot.attempts[0].inputRef !== lineage.packageSnapshotId ||
     snapshot.backends[0].packageSnapshotId !== lineage.packageSnapshotId
   ) {
@@ -1842,7 +1841,7 @@ export async function sequenceNanoHostF1(ports) {
     }
     result = {
       lineage: {
-        agentSessionId: lineage.agentSessionId,
+        launchId: lineage.launchId,
         backendSessionId: beforeTuple.backend.backendSessionId,
         attemptId: beforeTuple.attempt.attemptId,
         turnId: lineage.turnId,
@@ -2107,7 +2106,7 @@ export async function sequenceNanoHostBlockedCreate(scenarioId, ports) {
     await ports.runDockerSmoke();
     return {
       lineage: {
-        agentSessionId: lineage.agentSessionId,
+        launchId: lineage.launchId,
         backendSessionId: tuple.backend.backendSessionId,
         attemptId: tuple.attempt.attemptId,
         turnId: lineage.turnId,

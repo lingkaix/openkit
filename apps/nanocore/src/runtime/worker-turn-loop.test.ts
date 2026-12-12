@@ -569,7 +569,7 @@ function admittedWorker(
   coreDb: CoreDb,
   store: import('../lib/store.js').FsStore,
   requestId: string,
-  agentSessionId: string,
+  launchId: string,
   actorId = 'usr_00000000-0000-7000-8000-000000000001',
   requestActor?: import('../auth/identity.js').Actor,
   hooks: {
@@ -603,8 +603,8 @@ function admittedWorker(
     const attempt = recordTestExecutionAttempt(coreDb, {
       entry,
       attemptId: testEntityId('attempt', `loop:${turnId}`),
-      agentSessionId,
-      inputRef: `aepsnap_${turnId}_${agentSessionId}`,
+      launchId,
+      inputRef: `aepsnap_${turnId}_${launchId}`,
       bindingRef: `worker-loop:${turnId}`,
       sessionCompatibilityKey: 'sha256:fixture',
       now: () => timestamp,
@@ -617,8 +617,8 @@ function admittedWorker(
       null,
       { turnId, agentId: manifest.id, status: 'pending', executorKind: 'worker' }
     );
-    await onAdmitted(admitted, agentSessionId);
-    await hooks.observe?.(admitted, agentSessionId);
+    await onAdmitted(admitted, launchId);
+    await hooks.observe?.(admitted, launchId);
     if (hooks.nativeRecovery) {
       const setup = createTestAgentSetup();
       const native = await openAdmittedTestNanoHost(coreDb);
@@ -640,7 +640,7 @@ function admittedWorker(
           });
         const environmentPackage = await resolveAgentEnvironmentPackage({
           coreDb,
-          agentSessionId,
+          launchId,
           agentSetup: setup,
           readNanoHostEnvironment: native.value.owner.read,
           captureCoverage: { scope: 'server', value: 'off' },
@@ -683,7 +683,7 @@ function admittedWorker(
             coreDb,
             {
               identity: {
-                agentSessionId,
+                launchId,
                 backendKind: 'openshell',
                 backendSessionId,
                 deploymentId: target.deploymentId,
@@ -734,7 +734,7 @@ function admittedWorker(
             noOutstandingEffects: true,
           });
           await hooks.execute?.(turnId);
-          return { workerSessionId: agentSessionId };
+          return { workerSessionId: launchId };
         }
         const submitted = attempts.recordSchedulerExecutionOperation(coreDb, {
           attemptId: attempt.attemptId,
@@ -757,7 +757,7 @@ function admittedWorker(
         });
         await endWorkerTurnMaterialization(store, db, turnId, 'completed', [backendSessionId]);
         db.sqlite.transaction(() =>
-          admitTestThreadRun(db, threadId, turnId, agentSessionId, {
+          admitTestThreadRun(db, threadId, turnId, launchId, {
             attemptId: attempt.attemptId,
             environmentPackageSnapshotId: environmentPackage.snapshotId,
             retainedStorage: {
@@ -772,7 +772,7 @@ function admittedWorker(
       }
     }
     await hooks.execute?.(turnId);
-    return { workerSessionId: agentSessionId };
+    return { workerSessionId: launchId };
   };
 }
 
@@ -915,7 +915,7 @@ it.each(['authority-denial', 'restart-cleanup', 'incomplete-lease'] as const)(
                 await terminalizeGovernedWorkerTurn({
                   store,
                   turnId,
-                  agentSessionId: sessionId,
+                  launchId: sessionId,
                   requestId: 'req_interrupted',
                   completedAt: at,
                   outcome: 'interrupted',
@@ -943,7 +943,7 @@ it.each(['authority-denial', 'restart-cleanup', 'incomplete-lease'] as const)(
       const [original] = attempts.listSchedulerExecutionAttemptsForTurn(coreDb, checkpoint);
       const lineage = {
         ...checkpoint,
-        agentSessionId: sessionId,
+        launchId: sessionId,
         packageSnapshotId: original!.inputRef!,
       };
       const readFinal = () =>
@@ -971,7 +971,7 @@ it.each(['authority-denial', 'restart-cleanup', 'incomplete-lease'] as const)(
             toState: 'cleaned',
           });
           expect(cleaned).toMatchObject({
-            agentSessionId: sessionId,
+            launchId: sessionId,
             packageSnapshotId: original!.inputRef,
             physicalCleanedAt: expect.any(String),
           });
@@ -1007,7 +1007,7 @@ it.each(['authority-denial', 'restart-cleanup', 'incomplete-lease'] as const)(
       }
       if (failure === 'incomplete-lease')
         coreDb.sqlite
-          .prepare('UPDATE scheduler_execution_attempts SET agent_session_id=? WHERE turn_id=?')
+          .prepare('UPDATE scheduler_execution_attempts SET launch_id=? WHERE turn_id=?')
           .run('as_00000000-0000-7099-938c-16baf0c1baa4', checkpoint.turnId);
       await shutdownControlStoreWorkerClient();
       workspaceDb.sqlite.close();
@@ -1559,7 +1559,7 @@ it.each([
         recordTestExecutionAttempt(coreDb, {
           entry: requireSchedulerAdmissionEntry(coreDb, row.id),
           attemptId: 'attempt_00000000-0000-752d-b6ea-948c6ffce000',
-          agentSessionId: 'as_00000000-0000-7c9b-868b-c8bf0628ce98',
+          launchId: 'as_00000000-0000-7c9b-868b-c8bf0628ce98',
           inputRef: 'aepsnap_refusal',
           bindingRef: 'attempt-binding:refusal',
           sessionCompatibilityKey: `sha256:${'b'.repeat(64)}`,
@@ -1613,7 +1613,7 @@ it.each([
           createNanoHostHarnessRuntime(owner, runtime);
           const handle = {
             bindingCompatibilityKey: 'b'.repeat(64),
-            agentSessionId: 'as_00000000-0000-7c9b-868b-c8bf0628ce98',
+            launchId: 'as_00000000-0000-7c9b-868b-c8bf0628ce98',
             harnessHandleId: 'as-binding',
             effectiveSetupGeneration: 1,
             harnessInstanceId: 'harness',
@@ -1647,7 +1647,7 @@ it.each([
         writeNanoHostFixture(coreDb, ({ sqlite }) =>
           sqlite
             .prepare(`INSERT INTO worker_backend_sessions (
-        attempt_id, workspace_id, thread_id, turn_id, agent_session_id, package_snapshot_id, backend_kind, deployment_id,
+        attempt_id, workspace_id, thread_id, turn_id, launch_id, package_snapshot_id, backend_kind, deployment_id,
         backend_session_id, staging_directory_ref, workspace_handoff_state, state, created_at, updated_at, origin_physical_epoch
         ) VALUES ('lease_refusal', 'ws_00000000-0000-7000-8000-000000000001', 'th_00000000-0000-7000-8000-000000000001', 'tu_00000000-0000-7952-9279-bc2b017e274b', 'as_00000000-0000-7c9b-868b-c8bf0628ce98', 'aepsnap_refusal', 'openshell', 'deployment',
         'backend', 'staging', 'pending', 'materializing', ?, ?, ?)`)
@@ -1657,7 +1657,7 @@ it.each([
         writeNanoHostFixture(coreDb, ({ sqlite }) =>
           sqlite
             .prepare(`INSERT INTO worker_control_records (
-        workspace_id, thread_id, turn_id, agent_session_id, package_snapshot_id, request_id, operation, record_key, sequence, record_json, accepted_at
+        workspace_id, thread_id, turn_id, launch_id, package_snapshot_id, request_id, operation, record_key, sequence, record_json, accepted_at
         ) VALUES ('ws_00000000-0000-7000-8000-000000000001', 'th_00000000-0000-7000-8000-000000000001', 'tu_00000000-0000-7952-9279-bc2b017e274b', 'as_00000000-0000-7c9b-868b-c8bf0628ce98', 'aepsnap_refusal', 'req_refusal', 'observe', 'key', 1, '{}', ?)`)
             .run(at)
         );

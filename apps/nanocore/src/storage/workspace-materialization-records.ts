@@ -135,7 +135,7 @@ export function recordWorkspaceMaterializationRecord(
     threadId: null,
     goalId: null,
     turnId: null,
-    agentSessionId: null,
+    launchId: null,
     backendType: parsed.backendKind,
     sourceKind: 'workspace-materialization',
     summary: `Workspace materialization recorded: strategy ${parsed.strategy}, backend ${parsed.backendKind}`,

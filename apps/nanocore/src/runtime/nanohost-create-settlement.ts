@@ -90,7 +90,7 @@ export function readCreateReceiptSubject(
         anchor.workspaceId !== attempt.workspaceId ||
         anchor.threadId !== attempt.threadId ||
         anchor.turnId !== attempt.turnId ||
-        anchor.agentSessionId !== attempt.agentSessionId ||
+        anchor.launchId !== attempt.launchId ||
         anchor.sandboxBindingRef !== attempt.bindingRef ||
         anchor.packageSnapshotId !== attempt.inputRef
       )
@@ -112,7 +112,7 @@ export function readCreateReceiptSubject(
       anchor.workspaceId !== attempt.workspaceId ||
       anchor.threadId !== attempt.threadId ||
       anchor.turnId !== attempt.turnId ||
-      anchor.agentSessionId !== attempt.agentSessionId ||
+      anchor.launchId !== attempt.launchId ||
       anchor.sandboxBindingRef !== attempt.bindingRef ||
       anchor.packageSnapshotId !== create.packageSnapshotId ||
       anchor.deploymentId !== target.deploymentId ||
@@ -144,7 +144,7 @@ export function readCreateReceiptSubject(
         ? findNamedAgentEnvironmentPackageSnapshot(
             workspace,
             workspace.workspaceId,
-            anchor.agentSessionId,
+            anchor.launchId,
             anchor.packageSnapshotId
           )?.snapshot
         : undefined;
@@ -260,7 +260,7 @@ async function applyAcknowledgedCreate(input: NativeCreateSettlement): Promise<v
       binding.workspaceId !== anchor.workspaceId ||
       binding.runtimeTargetId !== anchor.runtimeTargetId ||
       binding.deploymentId !== anchor.deploymentId ||
-      binding.currentAgentSessionId !== anchor.agentSessionId ||
+      binding.reservationLaunchId !== anchor.launchId ||
       binding.currentThreadId !== anchor.threadId ||
       binding.currentSandboxBindingRef !== anchor.sandboxBindingRef
     )
@@ -532,7 +532,7 @@ export async function retirePreGrantCreate(
   if (binding?.attachmentGeneration === create.generation && binding.state !== 'idle') {
     if (
       binding.state !== 'attached' ||
-      binding.currentAgentSessionId !== anchor.agentSessionId ||
+      binding.reservationLaunchId !== anchor.launchId ||
       binding.currentThreadId !== anchor.threadId ||
       (binding.currentSandboxBindingRef !== null &&
         binding.currentSandboxBindingRef !== anchor.sandboxBindingRef)
@@ -598,7 +598,7 @@ function hasAppliedLiveCreate(
     binding.workspaceId !== anchor.workspaceId ||
     binding.runtimeTargetId !== anchor.runtimeTargetId ||
     binding.deploymentId !== anchor.deploymentId ||
-    binding.currentAgentSessionId !== anchor.agentSessionId ||
+    binding.reservationLaunchId !== anchor.launchId ||
     binding.currentThreadId !== anchor.threadId ||
     binding.currentSandboxBindingRef !== anchor.sandboxBindingRef
   )

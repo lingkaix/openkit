@@ -100,7 +100,7 @@ async function allocation(seed: string, maxActiveTurns = 1) {
       {
         ...facts,
         sandboxBindingRef,
-        agentSessionId: 'session',
+        launchId: 'session',
         expectedRevision: volume.revision,
         authorizeContributor: () => true,
       }
@@ -143,7 +143,7 @@ function spec(f: Awaited<ReturnType<typeof allocation>>, id: string) {
     dbGeneration: 1,
     sandboxRuntimeId: f.sandboxRuntimeId,
     participantId: testEntityId('sp', id),
-    agentSessionId: id,
+    launchId: id,
     agentId: 'agent',
     threadId: 'thread',
     turnId: 'turn-' + id,

@@ -58,7 +58,7 @@ const PendingAuthorizationContextSchema = z
   .object({
     threadId: ThreadIdSchema,
     turnId: TurnIdSchema,
-    agentSessionId: z.string().min(1).nullable(),
+    launchId: z.string().min(1).nullable(),
     agentId: z.string().min(1).nullable(),
     responsibleUserId: z.string().min(1),
     packageDigest: z.string().nullable(),
@@ -77,7 +77,7 @@ const NativeRaisePendingRequestSchema = z
     kind: z.enum(['approval', 'user-input']),
     requesterKind: z.enum(['worker', 'assistant', 'coordinator', 'person', 'automation']),
     agentId: z.string().min(1).nullable().optional(),
-    agentSessionId: z.string().min(1).nullable().optional(),
+    launchId: z.string().min(1).nullable().optional(),
     responsibleUserId: z.string().min(1),
     call: z
       .object({
@@ -111,7 +111,7 @@ const NativeRaisePendingRequestSchema = z
   .transform((value): RaisePendingRequestInput => {
     const {
       agentId,
-      agentSessionId,
+      launchId,
       call,
       governedIntent,
       assistantHandoff,
@@ -123,7 +123,7 @@ const NativeRaisePendingRequestSchema = z
     return {
       ...required,
       ...(agentId !== undefined ? { agentId } : {}),
-      ...(agentSessionId !== undefined ? { agentSessionId } : {}),
+      ...(launchId !== undefined ? { launchId } : {}),
       ...(call !== undefined ? { call } : {}),
       ...(governedIntent !== undefined ? { governedIntent } : {}),
       ...(assistantHandoff !== undefined ? { assistantHandoff } : {}),

@@ -468,7 +468,7 @@ describe('turn event routes', () => {
     const events = parseSseEvents(await response.text());
 
     expect(response.status).toBe(200);
-    expect(JSON.stringify(events)).not.toContain('agentSessionId');
+    expect(JSON.stringify(events)).not.toContain('launchId');
     expect(JSON.stringify(events)).not.toContain('agent-session-updated');
     expect(JSON.stringify(events)).not.toContain('agent.session.updated');
     expect(events.map((event) => SseEventEnvelopeSchema.parse(event).event)).toEqual([

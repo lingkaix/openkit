@@ -121,7 +121,7 @@ const backend = {
   validatePackage: async () => [],
   prepareHarnessContinuity: async () => 'absent',
   planSession: (pkg) => ({
-    agentSessionId: pkg.scope.agentSessionId, backendKind: 'openshell',
+    launchId: pkg.scope.launchId, backendKind: 'openshell',
     backendSessionId: testEntityId('sbxi', pkg.snapshotId), deploymentId: target.deploymentId,
     packageSnapshotId: pkg.snapshotId, runtimeTargetId: target.targetId,
     stagingDirectoryRef: 'server/runtime/worker-backend-sessions/' + pkg.snapshotId,
@@ -282,7 +282,7 @@ async function stoppedOriginalWorker() {
       executionBackend: native,
       projectRecoveredTurn: async (subject) => {
         const turn = await terminalizeGovernedWorkerTurn({
-          agentSessionId: subject.agentSessionId,
+          launchId: subject.launchId,
           completedAt: new Date().toISOString(),
           errorCode: 'worker_governance_restart_recovery',
           message: 'Worker execution stopped during scheduler recovery.',
@@ -660,7 +660,7 @@ async function _stoppedAnchoredWorker(
   await admitTestNativeEnvironmentForRoot(coreDb, setup.manifest);
 
   let predecessorAttemptId: string | null = null;
-  let predecessorAgentSessionId: string | null = null;
+  let predecessorLaunchId: string | null = null;
   if (options.residentFirst) {
     await shutdownTestStoreWorker();
     const providerRegistry = new ProviderRegistry([
@@ -706,12 +706,12 @@ async function _stoppedAnchoredWorker(
         triggerActor: actor,
       });
       predecessorAttemptId = testEntityId('attempt', 'hp16-resident-predecessor');
-      predecessorAgentSessionId = testEntityId('as', 'hp16-resident-shared');
+      predecessorLaunchId = testEntityId('as', 'hp16-resident-shared');
       await (
         await native.admitTurn(residentEntry, {
           attemptId: predecessorAttemptId,
-          agentSessionId: predecessorAgentSessionId,
-          candidateAgentSessionId: predecessorAgentSessionId,
+          launchId: predecessorLaunchId,
+          candidateLaunchId: predecessorLaunchId,
         })
       ).complete();
       expect(
@@ -722,7 +722,7 @@ async function _stoppedAnchoredWorker(
           })
         )
       ).toMatchObject({
-        id: predecessorAgentSessionId,
+        id: predecessorLaunchId,
         runId: predecessorAttemptId,
         state: 'claimed',
         occupiedTurnId: null,
@@ -970,7 +970,7 @@ async function _stoppedAnchoredWorker(
         const anchored = 'state' in subject;
         const observationStopped = subject.terminalCause === 'observation_limit_reached';
         const result = await terminalizeGovernedWorkerTurn({
-          agentSessionId: subject.agentSessionId,
+          launchId: subject.launchId,
           completedAt: new Date().toISOString(),
           errorCode: observationStopped
             ? 'observation_limit_reached'
@@ -1072,7 +1072,7 @@ async function _stoppedAnchoredWorker(
     originalRoot,
     originalSteps,
     predecessorAttemptId,
-    predecessorAgentSessionId,
+    predecessorLaunchId,
     get coreDb() {
       return coreDb;
     },

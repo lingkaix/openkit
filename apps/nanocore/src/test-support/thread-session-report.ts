@@ -13,7 +13,7 @@ export function admitTestThreadRun(
   db: WorkspaceDb,
   threadId: string,
   turnId: string,
-  agentSessionId: string,
+  launchId: string,
   launch: {
     attemptId?: string;
     harnessKind?: string;
@@ -45,7 +45,7 @@ export function admitTestThreadRun(
   const admitted = admitTurnWithThreadBindingInTransaction(db.sqlite, {
     ...reservation,
     launch: {
-      launchId: agentSessionId,
+      launchId: launchId,
       packageSnapshotId: session.environmentPackageSnapshotId,
       retainedStorage: session.retainedStorage,
     },

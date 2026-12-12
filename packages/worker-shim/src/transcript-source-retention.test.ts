@@ -11,7 +11,7 @@ const lineage: WorkerLineage = {
   workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
   threadId: 'th_00000000-0000-7000-8000-000000000001',
   turnId: 'tu_00000000-0000-7000-8000-000000000001',
-  agentSessionId: 'as_00000000-0000-7000-8000-000000000001',
+  launchId: 'as_00000000-0000-7000-8000-000000000001',
   packageSnapshotId: 'aep_source_retention',
 };
 

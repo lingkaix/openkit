@@ -359,7 +359,7 @@ describe('B12 bootstrap credential admission', () => {
             workspaceId: 'ws_00000000-0000-796a-8af7-97608a790532',
             threadId: 'th_00000000-0000-7264-9729-c1391de4f71e',
             turnId: 'tu_00000000-0000-721a-a80b-ea39a8900478',
-            agentSessionId: 'as_00000000-0000-7645-9bc1-276baec9cf48',
+            launchId: 'as_00000000-0000-7645-9bc1-276baec9cf48',
             packageSnapshotId: 'package_test',
           },
         },

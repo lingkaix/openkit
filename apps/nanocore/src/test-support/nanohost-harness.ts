@@ -69,7 +69,7 @@ export function joinTestHarnessRun(
     Parameters<typeof joinSandboxParticipantInTransaction>[1],
     | 'workspaceId'
     | 'threadId'
-    | 'agentSessionId'
+    | 'launchId'
     | 'attemptId'
     | 'turnId'
     | 'sandboxRuntimeId'

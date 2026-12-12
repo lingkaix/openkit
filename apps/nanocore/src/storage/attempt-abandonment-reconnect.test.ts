@@ -66,7 +66,7 @@ it('replays the original committed abandonment while the next Host generation is
       triggerActor: { kind: 'user', id: userId },
       workspaceInputIds: [],
     });
-    const { turnId, threadId, agentSessionId } = pkg.scope;
+    const { turnId, threadId, launchId } = pkg.scope;
     const admission = createSchedulerAdmissionEntry(coreDb, {
       backendId: 'nanohost',
       queueEntryId: `reconnect-${randomUUID()}`,
@@ -109,7 +109,7 @@ it('replays the original committed abandonment while the next Host generation is
       admission,
       `reconnect-binding-${randomUUID()}`,
       {
-        agentSessionId,
+        launchId,
         packageSnapshotId: pkg.snapshotId,
         workerControlTokenHash: 'a'.repeat(64),
         workerInferenceTokenHash: 'b'.repeat(64),
@@ -395,7 +395,7 @@ it('S4P W3 — refuses cold attempt-abandonment Workspace open without a phantom
       triggerActor: { kind: 'user', id: userId },
       workspaceInputIds: [],
     });
-    const { turnId, threadId, agentSessionId } = pkg.scope;
+    const { turnId, threadId, launchId } = pkg.scope;
     const admission = createSchedulerAdmissionEntry(coreDb, {
       backendId: 'nanohost',
       queueEntryId: `cold-abandon-${randomUUID()}`,
@@ -436,7 +436,7 @@ it('S4P W3 — refuses cold attempt-abandonment Workspace open without a phantom
       admission,
       `cold-abandon-binding-${randomUUID()}`,
       {
-        agentSessionId,
+        launchId,
         packageSnapshotId: pkg.snapshotId,
         workerControlTokenHash: 'a'.repeat(64),
         workerInferenceTokenHash: 'b'.repeat(64),

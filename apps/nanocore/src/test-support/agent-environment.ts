@@ -194,7 +194,7 @@ export async function recordTestAgentEnvironmentPackage(
       ...(input.coreDb ? { coreDb: input.coreDb } : {}),
       captureCoverage: { scope: 'server', value: 'off' },
       agentSetup: createTestAgentSetup(),
-      agentSessionId: testEntityId('as', `as_${input.suffix}`),
+      launchId: testEntityId('as', `as_${input.suffix}`),
       triggerActor: input.triggerActor,
       backend: {
         kind: 'openshell',

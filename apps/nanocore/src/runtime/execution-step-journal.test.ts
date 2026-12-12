@@ -423,7 +423,7 @@ describe('persisted execution journal contracts', () => {
       const workspaceId = testEntityId('ws', 'final-intake');
       const threadId = testEntityId('th', 'final-intake');
       const turnId = testEntityId('tu', 'final-intake');
-      const agentSessionId = testEntityId('as', 'final-intake');
+      const launchId = testEntityId('as', 'final-intake');
       const tokenHash = 'c'.repeat(64);
       const sandboxBindingRef = 'sandbox-final-intake';
       const packageSnapshotId = 'package-final-intake';
@@ -445,7 +445,7 @@ describe('persisted execution journal contracts', () => {
         entry,
         sandboxBindingRef,
         {
-          agentSessionId,
+          launchId,
           packageSnapshotId,
           workerControlTokenHash: tokenHash,
           workerCapabilityTokenHash: 'd'.repeat(64),
@@ -461,7 +461,7 @@ describe('persisted execution journal contracts', () => {
         workspaceId,
         threadId,
         turnId,
-        agentSessionId,
+        launchId,
         packageSnapshotId,
         requestId: null,
       };
@@ -750,7 +750,7 @@ describe('persisted execution journal contracts', () => {
       triggerActor,
       workspaceInputIds: [],
     });
-    const { threadId, turnId, agentSessionId } = pkg.scope;
+    const { threadId, turnId, launchId } = pkg.scope;
     const requestId = pkg.scope.requestId ?? null;
     const admission = createSchedulerAdmissionEntry(f.db, {
       backendId: 'nanohost',
@@ -768,7 +768,7 @@ describe('persisted execution journal contracts', () => {
       admission,
       'canary-original-sandbox',
       {
-        agentSessionId,
+        launchId,
         packageSnapshotId: pkg.snapshotId,
         workerControlTokenHash: 'a'.repeat(64),
         workerInferenceTokenHash: 'b'.repeat(64),
@@ -780,7 +780,7 @@ describe('persisted execution journal contracts', () => {
       workspaceId,
       threadId,
       turnId,
-      agentSessionId,
+      launchId,
       requestId,
       packageSnapshotId: pkg.snapshotId,
     };
@@ -791,7 +791,7 @@ describe('persisted execution journal contracts', () => {
       workspaceId,
       threadId,
       turnId,
-      agentSessionId,
+      launchId,
       itemId: pkg.scope.itemId ?? null,
       requestId: RequestIdSchema.safeParse(requestId).data ?? null,
       agentId: pkg.agent.agentId,
@@ -969,7 +969,7 @@ describe('persisted execution journal contracts', () => {
       triggerActor: actor,
       workspaceInputIds: [],
     });
-    const { turnId, threadId, agentSessionId } = pkg.scope;
+    const { turnId, threadId, launchId } = pkg.scope;
     if (store) {
       onTestFinished(shutdownControlStoreWorkerClient);
       await store.createThread(workspaceId, 'Original Worker final', threadId);
@@ -993,7 +993,7 @@ describe('persisted execution journal contracts', () => {
       entry,
       bindingRef,
       {
-        agentSessionId,
+        launchId,
         packageSnapshotId: pkg.snapshotId,
         workerControlTokenHash: 'a'.repeat(64),
         workerInferenceTokenHash: 'b'.repeat(64),
@@ -1013,7 +1013,7 @@ describe('persisted execution journal contracts', () => {
           workspaceId,
           threadId,
           turnId,
-          agentSessionId,
+          launchId,
           packageSnapshotId: pkg.snapshotId,
           requestId: null,
         },
@@ -1594,7 +1594,7 @@ describe('persisted execution journal contracts', () => {
       const workspaceId = testEntityId('ws', 'recovery-release');
       const threadId = testEntityId('th', 'recovery-release');
       const turnId = testEntityId('tu', 'recovery-release');
-      const agentSessionId = testEntityId('as', 'recovery-release');
+      const launchId = testEntityId('as', 'recovery-release');
       const userId = ensureLocalUser(f.db);
       const triggerActor = { kind: 'user' as const, id: userId };
       recordWorkspaceOwnerMembership({ coreDb: f.db, workspaceId, ownerUserId: userId });
@@ -1613,7 +1613,7 @@ describe('persisted execution journal contracts', () => {
         entry,
         'recovery-original-binding',
         {
-          agentSessionId,
+          launchId,
           packageSnapshotId: 'recovery-original-input',
           workerControlTokenHash: 'a'.repeat(64),
           workerInferenceTokenHash: 'b'.repeat(64),
@@ -1840,7 +1840,7 @@ describe('persisted execution journal contracts', () => {
       triggerActor,
       workspaceInputIds: ['repo'],
     });
-    const { agentSessionId, threadId, turnId } = pkg.scope;
+    const { launchId, threadId, turnId } = pkg.scope;
     const createdAt = '2026-11-20T08:00:00.000Z';
     const observedAt = '2026-11-20T08:00:05.000Z';
     const firstDeadline = '2026-11-20T10:00:05.000Z';
@@ -1864,7 +1864,7 @@ describe('persisted execution journal contracts', () => {
       now,
     });
     createSchedulerExecutionAttempt(f.db, { entry, attemptId, preparationInput: {}, now });
-    bindSchedulerExecutionAttemptSession(f.db, { attemptId, agentSessionId, now });
+    bindSchedulerExecutionAttemptSession(f.db, { attemptId, launchId, now });
     const attempt = finalizeSchedulerExecutionAttemptInput(f.db, {
       attemptId,
       inputRef,
@@ -1933,7 +1933,7 @@ describe('persisted execution journal contracts', () => {
         f.db,
         {
           identity: {
-            agentSessionId,
+            launchId,
             backendKind: physical.backendKind,
             backendSessionId: physical.workerSessionId,
             deploymentId: placement.deploymentId,
@@ -1990,7 +1990,7 @@ describe('persisted execution journal contracts', () => {
     const sessionOpenOperation = commandInputHash({
       attemptId,
       operation: 'session.open',
-      body: { agentSessionId, threadId, workspaceId },
+      body: { launchId, threadId, workspaceId },
     });
     const pending = recordSchedulerExecutionOperation(f.db, {
       attemptId,
@@ -2022,7 +2022,7 @@ describe('persisted execution journal contracts', () => {
       state: 'admitted-now',
       attempt: {
         attemptId,
-        agentSessionId,
+        launchId,
         inputRef,
         bindingRef,
         operationId,
@@ -2042,7 +2042,7 @@ describe('persisted execution journal contracts', () => {
         `workspace:${workspaceId}`,
         `thread:${threadId}`,
         `turn:${turnId}`,
-        `session:${agentSessionId}`,
+        `session:${launchId}`,
       ],
     });
     expect(await f.reader.readEndedSteps(execution)).toMatchObject([
@@ -2395,9 +2395,9 @@ describe('persisted execution journal contracts', () => {
       null,
       { agentId: 'agent_codex_host', executorKind: 'worker', status: 'pending' }
     );
-    const agentSessionId = allocateEntityId('as');
+    const launchId = allocateEntityId('as');
     const attemptId = allocateEntityId('attempt');
-    admitTestWorkerTurn(store, turn, agentSessionId, { attemptId });
+    admitTestWorkerTurn(store, turn, launchId, { attemptId });
     const db = openWorkspaceDb(f.root, workspace.id);
     onTestFinished(() => db.sqlite.close());
 
@@ -2428,7 +2428,7 @@ describe('persisted execution journal contracts', () => {
           operationId: draft.carriage.requestId,
           attemptId,
           actor,
-          authorityRefs: [turn.id, agentSessionId, attemptId],
+          authorityRefs: [turn.id, launchId, attemptId],
         },
         carriage: { ...draft.carriage, operation, bindingRef: 'original-binding' },
       };
@@ -2670,7 +2670,7 @@ describe('persisted execution journal contracts', () => {
     const workspaceId = testEntityId('ws', 'idle-reservation');
     const threadId = testEntityId('th', 'idle-reservation');
     const turnId = f.execution.workId;
-    const agentSessionId = testEntityId('as', 'idle-reservation');
+    const launchId = testEntityId('as', 'idle-reservation');
     const userId = ensureLocalUser(f.db);
     const actor = { kind: 'user' as const, id: userId };
     recordWorkspaceOwnerMembership({ coreDb: f.db, workspaceId, ownerUserId: userId });
@@ -2691,7 +2691,7 @@ describe('persisted execution journal contracts', () => {
       entry,
       sandboxBindingRef,
       {
-        agentSessionId,
+        launchId,
         packageSnapshotId,
         workerControlTokenHash: 'a'.repeat(64),
         workerInferenceTokenHash: 'b'.repeat(64),
@@ -2706,7 +2706,7 @@ describe('persisted execution journal contracts', () => {
     const target = getNanoHostRuntimeTarget(native, `test-target-${turnId}`)!;
     const originPhysicalEpoch = target.physicalEpoch!;
     const identity = {
-      agentSessionId,
+      launchId,
       backendKind: 'openshell' as const,
       backendSessionId: nanoHostBackendSessionId(incarnationId, packageSnapshotId),
       deploymentId: target.deploymentId,
@@ -2810,7 +2810,7 @@ describe('persisted execution journal contracts', () => {
           ],
           inputRefs: [
             packageSnapshotId,
-            agentSessionId,
+            launchId,
             sandboxBindingRef,
             sandboxBindingRef,
             originPhysicalEpoch,
@@ -2830,7 +2830,7 @@ describe('persisted execution journal contracts', () => {
           workspaceId,
           threadId,
           turnId,
-          agentSessionId,
+          launchId,
           snapshotId: packageSnapshotId,
           triggerActor: actor,
         },
@@ -2943,7 +2943,7 @@ describe('persisted execution journal contracts', () => {
     });
     bindSchedulerExecutionAttemptSession(f.db, {
       attemptId: sibling.attemptId,
-      agentSessionId: siblingSession,
+      launchId: siblingSession,
     });
     const prepared = finalizeSchedulerExecutionAttemptInput(f.db, {
       attemptId: sibling.attemptId,
@@ -2960,7 +2960,7 @@ describe('persisted execution journal contracts', () => {
           lineage: { workspaceId: siblingWorkspace, threadId: siblingThread, turnId: siblingTurn },
           identity: {
             ...bridge.input.identity,
-            agentSessionId: siblingSession,
+            launchId: siblingSession,
             packageSnapshotId: 'sibling-package',
             backendSessionId: nanoHostBackendSessionId(incarnationId, 'sibling-package'),
             stagingDirectoryRef: 'sibling-staging',
@@ -3158,7 +3158,7 @@ describe('persisted execution journal contracts', () => {
     vi.setSystemTime(new Date(startedAt));
     const { f, attempt } = schedulerGrantFixture(startedAt);
     const admission = requireSchedulerExecutionAttemptAdmissionContext(f.db, attempt.attemptId);
-    const agentSessionId = testEntityId('as', 'materialization-claim');
+    const launchId = testEntityId('as', 'materialization-claim');
     const inputRef = 'original-materialization-package';
     const bindingRef = 'original-materialization-binding';
     const native = openNanoHostTestOwner();
@@ -3189,7 +3189,7 @@ describe('persisted execution journal contracts', () => {
       workspaceId: attempt.workspaceId,
       threadId: attempt.threadId,
       turnId: attempt.turnId,
-      agentSessionId,
+      launchId,
       inputRef,
       bindingRef,
       target,
@@ -3202,7 +3202,7 @@ describe('persisted execution journal contracts', () => {
         })
       )();
     expect(() => read()).toThrow('Native materialization has no exact original Core claim.');
-    bindSchedulerExecutionAttemptSession(f.db, { attemptId: attempt.attemptId, agentSessionId });
+    bindSchedulerExecutionAttemptSession(f.db, { attemptId: attempt.attemptId, launchId });
     finalizeSchedulerExecutionAttemptInput(f.db, {
       attemptId: attempt.attemptId,
       inputRef,
@@ -3263,15 +3263,15 @@ describe('persisted execution journal contracts', () => {
   it('closes only the original failed start with positive retained no-effect proof', () => {
     const { f, attempt } = schedulerGrantFixture();
     const native = openNanoHostTestOwner();
-    const agentSessionId = testEntityId('as', 'failed-start-claim');
-    bindSchedulerExecutionAttemptSession(f.db, { attemptId: attempt.attemptId, agentSessionId });
+    const launchId = testEntityId('as', 'failed-start-claim');
+    bindSchedulerExecutionAttemptSession(f.db, { attemptId: attempt.attemptId, launchId });
     const original = requireSchedulerExecutionAttempt(f.db, attempt.attemptId);
     const input = {
       attemptId: original.attemptId,
       queueEntryId: original.queueEntryId,
       inputRef: original.inputRef,
       bindingRef: original.bindingRef,
-      agentSessionId,
+      launchId,
     };
     const close = (readNative: boolean) =>
       f.db.sqlite
@@ -3309,17 +3309,17 @@ describe('persisted execution journal contracts', () => {
       requestedAgentId: 'agent_worker',
     });
     const successor = createSchedulerExecutionAttempt(f.db, { entry: next, preparationInput: {} });
-    bindSchedulerExecutionAttemptSession(f.db, { attemptId: successor.attemptId, agentSessionId });
+    bindSchedulerExecutionAttemptSession(f.db, { attemptId: successor.attemptId, launchId });
     expect(() => close(true)).toThrow('Failed-start closure has competing execution authority.');
     expect(requireSchedulerExecutionAttempt(f.db, successor.attemptId).phase).toBe('open');
   });
 
   it('keeps the scheduler scope held after a fenced logical close', () => {
     const { f, attempt, proposal: draft, reserve } = schedulerGrantFixture();
-    const agentSessionId = testEntityId('as', 'orphan-audit');
+    const launchId = testEntityId('as', 'orphan-audit');
     const inputRef = 'original-orphan-package';
     const bindingRef = 'original-orphan-binding';
-    bindSchedulerExecutionAttemptSession(f.db, { attemptId: attempt.attemptId, agentSessionId });
+    bindSchedulerExecutionAttemptSession(f.db, { attemptId: attempt.attemptId, launchId });
     finalizeSchedulerExecutionAttemptInput(f.db, {
       attemptId: attempt.attemptId,
       inputRef,
@@ -3403,9 +3403,9 @@ describe('persisted execution journal contracts', () => {
     const contender = (key: string) => {
       const grant = schedulerGrantFixture(undefined, { f, key, exclusionRefs: [slot] });
       const { attemptId } = grant.attempt;
-      const agentSessionId = testEntityId('as', key);
+      const launchId = testEntityId('as', key);
       const session = { sandboxIncarnationId: testEntityId('sbxi', key), connectionGeneration: 1 };
-      bindSchedulerExecutionAttemptSession(f.db, { attemptId, agentSessionId });
+      bindSchedulerExecutionAttemptSession(f.db, { attemptId, launchId });
       finalizeSchedulerExecutionAttemptInput(f.db, {
         attemptId,
         inputRef: `${key}-input`,
@@ -3414,7 +3414,7 @@ describe('persisted execution journal contracts', () => {
       const worker = {
         workerId: testEntityId('wkr', key),
         adapterId: 'codex',
-        agentSessionId,
+        launchId,
         workSlotRef: `${key}-work-slot`,
         resume: null,
       };
@@ -3524,7 +3524,7 @@ describe('persisted execution journal contracts', () => {
     });
     bindSchedulerExecutionAttemptSession(f.db, {
       attemptId: attempt.attemptId,
-      agentSessionId: testEntityId('as', 'original-submission'),
+      launchId: testEntityId('as', 'original-submission'),
     });
     finalizeSchedulerExecutionAttemptInput(f.db, {
       attemptId: attempt.attemptId,
@@ -3692,10 +3692,10 @@ describe('persisted execution journal contracts', () => {
     expect(() =>
       bindSchedulerExecutionAttemptSession(f.db, {
         attemptId: attempt.attemptId,
-        agentSessionId: session,
+        launchId: session,
       })
     ).toThrow('Selected AgentSession has an unresolved writer.');
-    expect(requireSchedulerExecutionAttempt(f.db, attempt.attemptId).agentSessionId).toBeNull();
+    expect(requireSchedulerExecutionAttempt(f.db, attempt.attemptId).launchId).toBeNull();
   });
 
   it('uses independent original input obligations for equal bytes and reopens their linked proofs', () => {
@@ -4366,7 +4366,7 @@ describe('persisted execution journal contracts', () => {
       consumer: {
         workspaceId: attempt.workspaceId,
         threadId: attempt.threadId,
-        agentSessionId: testEntityId('as', 'idle-consumption'),
+        launchId: testEntityId('as', 'idle-consumption'),
         harnessHandleId: 'idle-agent-session-binding',
       },
       observedAt: '2026-11-20T08:00:01.000Z',
@@ -4415,7 +4415,7 @@ describe('persisted execution journal contracts', () => {
     readOriginal.mockReturnValue(verified);
     bindSchedulerExecutionAttemptSession(f.db, {
       attemptId: attempt.attemptId,
-      agentSessionId: verified.consumer.agentSessionId,
+      launchId: verified.consumer.launchId,
     });
     expect(() => acknowledge()).toThrow('Idle Harness consumption has a live Core attempt.');
     markSchedulerExecutionAttemptClosing(f.db, {

@@ -308,7 +308,7 @@ export interface LifecycleStageContext {
   readonly turnId?: string;
   readonly threadId?: string;
   readonly workspaceId?: string;
-  readonly agentSessionId?: string;
+  readonly launchId?: string;
   readonly packageSnapshotId?: string;
   /** A rejected delivery wait does not prove native non-receipt or failure. */
   readonly rejectionOutcome?: LifecycleOutcome;
@@ -350,7 +350,7 @@ export function withLifecycleStageTelemetry<T>(
           ...(stage.turnId ? { 'openkit.turn.id': stage.turnId } : {}),
           ...(stage.threadId ? { 'openkit.thread.id': stage.threadId } : {}),
           ...(stage.workspaceId ? { 'openkit.workspace.id': stage.workspaceId } : {}),
-          ...(stage.agentSessionId ? { 'openkit.agent.session.id': stage.agentSessionId } : {}),
+          ...(stage.launchId ? { 'openkit.agent.session.id': stage.launchId } : {}),
           ...(stage.packageSnapshotId
             ? { 'openkit.package.snapshot.id': stage.packageSnapshotId }
             : {}),

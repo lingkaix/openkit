@@ -297,7 +297,7 @@ async function fixture(repositoryCount = 1, distinctIssuer = false) {
   const environmentPackage = await resolveAgentEnvironmentPackage({
     coreDb,
     agentSetup: setup,
-    agentSessionId: sessionId,
+    launchId: sessionId,
     backend: { kind: 'openshell' },
     captureCoverage: { scope: 'server', value: 'off' },
     requestId: randomUUID(),
@@ -470,7 +470,7 @@ describe('finite delegated Worker Git-read application', () => {
       failureEvidence: {
         snapshotId: f.retained.snapshotId,
         snapshotDigest: f.retained.contentDigest,
-        agentSessionId: f.retained.agentSessionId,
+        launchId: f.retained.launchId,
         repositoryInputId: 'repository-0',
       },
     });

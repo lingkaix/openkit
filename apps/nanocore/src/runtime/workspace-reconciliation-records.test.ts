@@ -64,7 +64,7 @@ describe('workspace reconciliation records', () => {
           workspaceId: db.workspaceId,
           threadId: testEntityId('th', 'capture-receipt'),
           turnId: testEntityId('tu', 'capture-receipt'),
-          agentSessionId: testEntityId('as', 'capture-receipt'),
+          launchId: testEntityId('as', 'capture-receipt'),
           storageRef: testEntityId('wst', 'capture-receipt'),
           scopeDigest: workerStorageScopeDigest(db.workspaceId),
           attachmentGeneration: 1,
@@ -94,7 +94,7 @@ describe('workspace reconciliation records', () => {
         const attempt = recordTestExecutionAttempt(coreDb, {
           entry,
           attemptId: testEntityId('attempt', 'capture-receipt'),
-          agentSessionId: identity.agentSessionId,
+          launchId: identity.launchId,
           inputRef: identity.packageSnapshotId,
           bindingRef: 'lease-binding:capture-receipt',
           sessionCompatibilityKey: 'fixture',
@@ -135,7 +135,7 @@ describe('workspace reconciliation records', () => {
                   backendVersion: '0.0.99',
                   backendLineage: { kind: 'reference', imageRef: 'worker:test' },
                   identity: {
-                    agentSessionId: identity.agentSessionId,
+                    launchId: identity.launchId,
                     packageSnapshotId: identity.packageSnapshotId,
                     backendKind: 'openshell',
                     backendSessionId,

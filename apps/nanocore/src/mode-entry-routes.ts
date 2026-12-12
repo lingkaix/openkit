@@ -1164,7 +1164,7 @@ async function publishCheckpointNeverSubmittedFailure(input: TaskCheckpointOwner
   await terminalizeGovernedWorkerTurn({
     store: input.store,
     turnId: turn.id,
-    agentSessionId: input.checkpoint.workerSessionId,
+    launchId: input.checkpoint.workerSessionId,
     requestId: input.checkpoint.requestId,
     completedAt: turn.completedAt ?? new Date().toISOString(),
     outcome: 'failed',
@@ -1551,7 +1551,7 @@ async function classifyTaskCheckpoint(input: TaskCheckpointOwners): Promise<'com
       'The Task was interrupted by a NanoCore restart; its resources stay held.'
     );
   const attempt = attempts[0];
-  if (checkpoint.workerSessionId === null && attempts.length <= 1 && !attempt?.agentSessionId) {
+  if (checkpoint.workerSessionId === null && attempts.length <= 1 && !attempt?.launchId) {
     const entries = input.coreDb.sqlite
       .prepare('SELECT queue_entry_id AS id FROM scheduler_admission_entries WHERE turn_id = ?')
       .all(checkpoint.turnId) as { id: string }[];
@@ -1567,7 +1567,7 @@ async function classifyTaskCheckpoint(input: TaskCheckpointOwners): Promise<'com
       return 'complete';
     }
   }
-  if (attempts.length !== 1 || !attempt || attempt.agentSessionId !== checkpoint.workerSessionId) {
+  if (attempts.length !== 1 || !attempt || attempt.launchId !== checkpoint.workerSessionId) {
     return clearStaleDirectTaskCheckpointWithoutExactAttempt(input, attempts);
   }
   let admission: ReturnType<typeof requireSchedulerExecutionAttemptAdmissionContext>;
@@ -2001,7 +2001,7 @@ async function recoverSessionlessTaskAdmission(input: {
     (attempt &&
       (attempt.queueEntryId !== admission.queueEntryId ||
         attempt.backendId !== admission.backendId ||
-        attempt.agentSessionId !== null ||
+        attempt.launchId !== null ||
         attempt.phase === 'closing' ||
         attempt.disposition !== 'not_accepted' ||
         attempt.operationId !== null ||
@@ -2245,7 +2245,7 @@ async function clearStaleDirectTaskCheckpointWithoutExactAttempt(
   if (
     leftoverAttempt &&
     checkpoint.workerSessionId !== null &&
-    leftoverAttempt.agentSessionId !== checkpoint.workerSessionId
+    leftoverAttempt.launchId !== checkpoint.workerSessionId
   ) {
     throw directTaskModeRecoveryError('The boot Task checkpoint has no exact execution attempt.');
   }
@@ -2987,7 +2987,7 @@ export function createConversationService({
     readonly assertFileInputAdmission?: () => void;
     readonly onTurnCreated?: (
       turn: z.infer<typeof TurnSchema>,
-      agentSessionId: string | null
+      launchId: string | null
     ) => void | Promise<void>;
   }) => Promise<z.infer<typeof TurnSchema>>;
   readonly goalServices?: () => GoalOwnerServices;
@@ -4353,7 +4353,7 @@ export function createConversationService({
                 requestedAgentId: agentId!,
                 reservedTurnId: turnId,
                 ...(workerStorageChoice ? { workerStorageChoice } : {}),
-                onTurnCreated: async (created, agentSessionId) => {
+                onTurnCreated: async (created, launchId) => {
                   if (
                     pendingWorker &&
                     !['pending', 'running'].includes(store.getTurnById(created.id).status)
@@ -4363,7 +4363,7 @@ export function createConversationService({
                       'The Worker claim was interrupted before execution. Submit a new request.',
                       409
                     );
-                  await onAdmitted(created, agentSessionId);
+                  await onAdmitted(created, launchId);
                   const createdAt = created.startedAt ?? new Date().toISOString();
                   for (const artifact of artifacts) {
                     await store.createItem({
@@ -4444,7 +4444,7 @@ export function createConversationService({
                 await terminalizeGovernedWorkerTurn({
                   store,
                   turnId: pendingWorker.id,
-                  agentSessionId: null,
+                  launchId: null,
                   requestId: chatInput.requestId,
                   outcome: 'failed',
                   completedAt: new Date().toISOString(),
@@ -5573,8 +5573,8 @@ export function createConversationService({
                     requestedAgentId: delegation.taskDecision!.worker.agentId,
                     ...(proposed.modelId ? { modelId: proposed.modelId } : {}),
                     reservedTurnId,
-                    onTurnCreated: async (created, agentSessionId) => {
-                      await onAdmitted(created, agentSessionId);
+                    onTurnCreated: async (created, launchId) => {
+                      await onAdmitted(created, launchId);
                       const taskDb = repositoryWorkspaceDb(targetWorkspaceId);
                       try {
                         verifyAcceptedTurnLineage({
@@ -5888,7 +5888,7 @@ export function createConversationService({
                   workspaceId: workspaceIdForOwner(turn.owner),
                   authorityActor: turn.triggerActor,
                   agentId: QUICK_CHAT_AGENT_ID,
-                  agentSessionId: null,
+                  launchId: null,
                   capabilityId: 'inference.local.quick_chat',
                   family: 'llm',
                   operation: 'quick_chat',
@@ -6018,7 +6018,7 @@ export function createTaskStartOperation({
     readonly workerStorageChoice?: SchedulerWorkerStorageChoice;
     readonly onTurnCreated?: (
       turn: z.infer<typeof TurnSchema>,
-      agentSessionId: string | null
+      launchId: string | null
     ) => void | Promise<void>;
   }) => Promise<z.infer<typeof TurnSchema>>;
   readonly workerCoordinatorCandidates: (
@@ -6287,8 +6287,8 @@ export function createTaskStartOperation({
                 requestedAgentId: taskDecision.worker.agentId,
                 reservedTurnId: turnId,
                 ...(workerStorageChoice ? { workerStorageChoice } : {}),
-                onTurnCreated: async (created, agentSessionId) => {
-                  await onAdmitted(created, agentSessionId);
+                onTurnCreated: async (created, launchId) => {
+                  await onAdmitted(created, launchId);
                   const workspaceDb = repositoryWorkspaceDb(workspaceId);
                   try {
                     verifyAcceptedTurnLineage({

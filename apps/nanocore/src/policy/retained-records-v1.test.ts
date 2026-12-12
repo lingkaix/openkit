@@ -40,7 +40,7 @@ const auditRow = {
   actor_json: '{"kind":"user","id":"usr_00000000-0000-7000-8000-000000000001","note":"annotation"}',
   subject_json: null,
   agent_id: null,
-  agent_session_id: null,
+  launch_id: null,
   category: 'approval',
   action: 'permission.decision',
   resource: 'permission:tool.use',

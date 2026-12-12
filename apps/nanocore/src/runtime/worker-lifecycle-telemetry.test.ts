@@ -130,7 +130,7 @@ describe('current Worker lifecycle telemetry', () => {
       'openkit.turn.id': run.turn.id,
       'openkit.thread.id': DEMO_THREAD_ID,
       'openkit.workspace.id': DEMO_WORKSPACE_ID,
-      'openkit.agent.session.id': run.agentSessionId,
+      'openkit.agent.session.id': run.launchId,
     });
     expect(span.duration[0] + span.duration[1] / 1e9).toBeGreaterThan(0);
     expect(
@@ -293,7 +293,7 @@ async function createFixture() {
         actor
       );
       const turn = await store.updateTurn(created.id, { agentId: agentSetup.manifest.id });
-      const agentSessionId = testEntityId('as', `telemetry-${turn.id}`);
+      const launchId = testEntityId('as', `telemetry-${turn.id}`);
       const now = () => new Date().toISOString();
       const entry = await createTestQueueEntry(coreDb, {
         backendId: 'nanohost',
@@ -311,8 +311,8 @@ async function createFixture() {
       const attempt = recordTestExecutionAttempt(coreDb, {
         entry,
         attemptId: testEntityId('attempt', `telemetry-${turn.id}`),
-        agentSessionId,
-        inputRef: `aepsnap_${turn.id}_${agentSessionId}`,
+        launchId,
+        inputRef: `aepsnap_${turn.id}_${launchId}`,
         bindingRef: `binding:${turn.id}`,
         sessionCompatibilityKey: 'fixture-compatibility',
         now,
@@ -321,7 +321,7 @@ async function createFixture() {
       const outcome = executor
         .startTurn(store, turn.id, REQUEST_CANARY, {
           attemptId: attempt.attemptId,
-          agentSessionId,
+          launchId,
           agentSetup,
           requestId: entry.requestId,
           triggerActor: actor,
@@ -332,7 +332,7 @@ async function createFixture() {
           () => undefined,
           (error: unknown) => error
         );
-      return { turn, agentSessionId, attemptId: attempt.attemptId, settled, outcome };
+      return { turn, launchId, attemptId: attempt.attemptId, settled, outcome };
     },
   };
 }

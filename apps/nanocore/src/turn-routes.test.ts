@@ -175,10 +175,10 @@ class RecordingTurnExecutor implements TurnExecutor {
     turnId: string,
     context: TurnStartRuntimeContext
   ): Promise<void> {
-    if (!this.coreDb || !this.executionBackend || !context.attemptId || !context.agentSessionId)
+    if (!this.coreDb || !this.executionBackend || !context.attemptId || !context.launchId)
       throw new Error('Modeled Turn has no exact Core preparation.');
     const turn = store.getTurnById(turnId);
-    admitTestWorkerTurn(store, turn, context.agentSessionId, { attemptId: context.attemptId });
+    admitTestWorkerTurn(store, turn, context.launchId, { attemptId: context.attemptId });
     const attempt = await recordSchedulerExecutionOperation(this.coreDb, {
       attemptId: context.attemptId,
       operationId: `recording:${turnId}`,
@@ -706,7 +706,7 @@ describe('generic turn routes', () => {
     const body = await response.json();
 
     expect(response.status).toBe(200);
-    expect(JSON.stringify(body)).not.toContain('agentSessionId');
+    expect(JSON.stringify(body)).not.toContain('launchId');
     expect(JSON.stringify(body)).not.toContain(launchId);
     expect(store.getTurnLineage(turn)?.launchId).toBe(launchId);
   });

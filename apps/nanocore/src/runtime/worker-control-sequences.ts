@@ -53,7 +53,7 @@ export function acceptWorkerControlSequence(
         workspace_id,
         thread_id,
         turn_id,
-        agent_session_id,
+        launch_id,
         package_snapshot_id,
         request_id,
         operation,
@@ -68,7 +68,7 @@ export function acceptWorkerControlSequence(
       input.lineage.workspaceId,
       input.lineage.threadId,
       input.lineage.turnId,
-      input.lineage.agentSessionId,
+      input.lineage.launchId,
       input.lineage.packageSnapshotId,
       input.lineage.requestId ?? null,
       input.operation,
@@ -171,19 +171,19 @@ function inspectWorkerControlSequence(
         owner.sqlite
           .prepare(`
         SELECT 1 FROM worker_control_sequence_fingerprints
-        WHERE agent_session_id=? AND package_snapshot_id=? AND operation='event_append'
+        WHERE launch_id=? AND package_snapshot_id=? AND operation='event_append'
         AND CASE WHEN json_valid(fingerprint) THEN json_extract(fingerprint,'$.observationOmitted') END = 1
         LIMIT 1
       `)
-          .get(input.lineage.agentSessionId, input.lineage.packageSnapshotId))) &&
+          .get(input.lineage.launchId, input.lineage.packageSnapshotId))) &&
     (
       owner.sqlite
         .prepare(`
       SELECT COUNT(*) AS count FROM worker_control_sequence_fingerprints
-      WHERE agent_session_id=? AND package_snapshot_id=? AND operation='event_append'
+      WHERE launch_id=? AND package_snapshot_id=? AND operation='event_append'
         AND sequence >= 0 AND sequence < ?
     `)
-        .get(input.lineage.agentSessionId, input.lineage.packageSnapshotId, input.sequence) as {
+        .get(input.lineage.launchId, input.lineage.packageSnapshotId, input.sequence) as {
         count: number;
       }
     ).count !== input.sequence
@@ -218,14 +218,14 @@ export function matchesAcceptedWorkerControlSequence(
       `
       SELECT fingerprint
       FROM worker_control_sequence_fingerprints
-      WHERE agent_session_id = ?
+      WHERE launch_id = ?
         AND package_snapshot_id = ?
         AND operation = ?
         AND sequence = ?
       `
     )
     .get(
-      input.lineage.agentSessionId,
+      input.lineage.launchId,
       input.lineage.packageSnapshotId,
       input.operation,
       input.sequence
@@ -260,14 +260,14 @@ function hasObservationAtAnotherPosition(
     owner.sqlite
       .prepare(`
     SELECT 1 FROM worker_control_sequence_fingerprints
-    WHERE agent_session_id=? AND package_snapshot_id=? AND operation='event_append' AND sequence<>?
+    WHERE launch_id=? AND package_snapshot_id=? AND operation='event_append' AND sequence<>?
       AND CASE WHEN json_valid(fingerprint) THEN json_extract(fingerprint,'$.event.type') END = ?
       AND CASE WHEN json_valid(fingerprint) THEN json_extract(fingerprint,'$.event.data.observationId') END = ?
       AND CASE WHEN json_valid(fingerprint) THEN json_extract(fingerprint,'$.event.data.chunkIndex') END IS ?
     LIMIT 1
   `)
       .get(
-        input.lineage.agentSessionId,
+        input.lineage.launchId,
         input.lineage.packageSnapshotId,
         input.sequence,
         event.type,
@@ -293,12 +293,12 @@ function highestAcceptedSequence(
       `
       SELECT MAX(sequence) AS highest
       FROM worker_control_sequence_fingerprints
-      WHERE agent_session_id = ?
+      WHERE launch_id = ?
         AND package_snapshot_id = ?
         AND operation = ?
       `
     )
-    .get(input.lineage.agentSessionId, input.lineage.packageSnapshotId, input.operation) as
+    .get(input.lineage.launchId, input.lineage.packageSnapshotId, input.operation) as
     | { highest: number | null }
     | undefined;
 

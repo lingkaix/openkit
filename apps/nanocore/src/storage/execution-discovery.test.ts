@@ -357,13 +357,13 @@ describe('Core execution candidate discovery', () => {
         }
       );
       const attemptId = testEntityId('attempt', 'pending_selection');
-      const agentSessionId = testEntityId('as', 'pending_selection');
+      const launchId = testEntityId('as', 'pending_selection');
       const packageSnapshotId = 'aepsnap_pending_selection';
       const sandboxBindingRef = 'sandbox-binding:pending-selection';
       const prepared = recordTestExecutionAttempt(db, {
         entry,
         attemptId,
-        agentSessionId,
+        launchId,
         inputRef: packageSnapshotId,
         bindingRef: sandboxBindingRef,
         sessionCompatibilityKey: 'pending-selection',
@@ -459,7 +459,7 @@ describe('Core execution candidate discovery', () => {
       const incarnationId = testEntityId('sbxi', 'discovery');
       const sandboxId = nanoHostSandboxId(incarnationId);
       const identity = {
-        agentSessionId,
+        launchId,
         backendKind: 'openshell' as const,
         backendSessionId: nanoHostBackendSessionId(incarnationId, packageSnapshotId),
         deploymentId: target.deploymentId,
@@ -506,12 +506,12 @@ describe('Core execution candidate discovery', () => {
           // Its subsequent selection reads the actual admitted record through the owner codec.
           writer
             .prepare(`INSERT INTO worker_backend_sessions (
-          attempt_id, workspace_id, thread_id, turn_id, agent_session_id, package_snapshot_id,
+          attempt_id, workspace_id, thread_id, turn_id, launch_id, package_snapshot_id,
           backend_kind, deployment_id, backend_version, backend_session_id, runtime_target_id,
           origin_physical_epoch, backend_lineage_json, sandbox_binding_ref, staging_directory_ref,
           workspace_handoff_state, state, created_at, updated_at
         ) VALUES (
-          @attemptId, @workspaceId, @threadId, @turnId, @agentSessionId, @packageSnapshotId,
+          @attemptId, @workspaceId, @threadId, @turnId, @launchId, @packageSnapshotId,
           @backendKind, @deploymentId, 'fixture', @backendSessionId, @runtimeTargetId,
           @originPhysicalEpoch, @backendLineage, @sandboxBindingRef, @stagingDirectoryRef,
           'complete', 'cleanup-pending', @createdAt, @createdAt

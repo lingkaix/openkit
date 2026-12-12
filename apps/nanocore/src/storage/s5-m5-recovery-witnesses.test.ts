@@ -1027,7 +1027,7 @@ async function createS5ColdCoreRecovery(
     store,
     projectRecoveredTurn: async (subject: {
       attemptId: string;
-      agentSessionId: string | null;
+      launchId: string | null;
       turnId: string;
       terminalCause?: string | null;
     }) => {
@@ -1036,7 +1036,7 @@ async function createS5ColdCoreRecovery(
       const original = store.getTurnById(subject.turnId);
       const alreadyFailed = original.status === 'failed' && original.error && original.completedAt;
       const result = await terminalizeGovernedWorkerTurn({
-        agentSessionId: subject.agentSessionId,
+        launchId: subject.launchId,
         completedAt: alreadyFailed ? original.completedAt! : new Date().toISOString(),
         errorCode:
           (alreadyFailed ? original.error?.code : null) ?? 'worker_governance_restart_recovery',

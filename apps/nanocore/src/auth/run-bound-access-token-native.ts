@@ -54,7 +54,7 @@ function originalSupply(db: CoreDb, plan: VaultInjectionPlanRecord) {
     !reference ||
     grant.issuance !== 'target' ||
     grant.lifetime !== 'agent-session' ||
-    !grant.targetAgentSessionId ||
+    !grant.targetLaunchId ||
     !grant.targetAgentId ||
     grant.targetCapabilityId !== null ||
     grant.allowedInjectionPaths.length !== 1 ||
@@ -70,12 +70,11 @@ function originalSupply(db: CoreDb, plan: VaultInjectionPlanRecord) {
     return null;
   const rows = db.sqlite
     .prepare(`SELECT attempt_id AS id FROM scheduler_execution_attempts
-    WHERE agent_session_id=? AND phase='open' LIMIT 2`)
-    .all(grant.targetAgentSessionId) as { id: string }[];
+    WHERE launch_id=? AND phase='open' LIMIT 2`)
+    .all(grant.targetLaunchId) as { id: string }[];
   if (rows.length !== 1) return null;
   const attempt = requireSchedulerExecutionAttempt(db, rows[0]!.id);
-  const packageSnapshotId =
-    attempt.inputRef ?? `aepsnap_${attempt.turnId}_${attempt.agentSessionId}`;
+  const packageSnapshotId = attempt.inputRef ?? `aepsnap_${attempt.turnId}_${attempt.launchId}`;
   if (
     plan.packageSnapshotId !== packageSnapshotId ||
     plan.planId !== `plan_${packageSnapshotId}_${DECLARATION_ID}`
@@ -107,12 +106,12 @@ function originalSupply(db: CoreDb, plan: VaultInjectionPlanRecord) {
   )
     return null;
   const userId = responsibleUserIdForActor(admission.triggerActor);
-  if (!userId || !isCanonicalUserActive(db, userId) || !attempt.agentSessionId) return null;
+  if (!userId || !isCanonicalUserActive(db, userId) || !attempt.launchId) return null;
   const lineage: WorkerLineage = {
     workspaceId: attempt.workspaceId,
     threadId: attempt.threadId,
     turnId: attempt.turnId,
-    agentSessionId: attempt.agentSessionId,
+    launchId: attempt.launchId,
     packageSnapshotId,
     requestId: admission.requestId,
   };
@@ -247,7 +246,7 @@ function confirmedSource(
   const original = findNamedAgentEnvironmentPackageSnapshotAtDataRoot(
     db.dataRoot,
     subject.lineage.workspaceId,
-    subject.lineage.agentSessionId,
+    subject.lineage.launchId,
     subject.lineage.packageSnapshotId
   )?.snapshot;
   if (
@@ -257,7 +256,7 @@ function confirmedSource(
     original.scope.workspaceId !== subject.lineage.workspaceId ||
     original.scope.threadId !== subject.lineage.threadId ||
     original.scope.turnId !== subject.lineage.turnId ||
-    original.scope.agentSessionId !== subject.lineage.agentSessionId ||
+    original.scope.launchId !== subject.lineage.launchId ||
     (original.scope.requestId ?? null) !== (subject.lineage.requestId ?? null) ||
     responsibleUserIdForActor(original.scope.triggerActor) !== subject.responsibleUserId ||
     !isDeepStrictEqual(
@@ -275,7 +274,7 @@ function confirmedSource(
     !receipt ||
     receipt.planId !== subject.planId ||
     receipt.grantId !== subject.grantId ||
-    receipt.agentSessionId !== subject.lineage.agentSessionId ||
+    receipt.launchId !== subject.lineage.launchId ||
     receipt.capabilityCallId !== null ||
     receipt.revocationStatus !== 'active' ||
     (receipt.expiresAt !== null && receipt.expiresAt <= new Date().toISOString())
@@ -444,6 +443,6 @@ export function verifyRunBoundSensorInDb(
     event.workspaceId === lineage.workspaceId &&
     event.threadId === lineage.threadId &&
     event.turnId === lineage.turnId &&
-    event.agentSessionId === lineage.agentSessionId
+    event.launchId === lineage.launchId
   );
 }

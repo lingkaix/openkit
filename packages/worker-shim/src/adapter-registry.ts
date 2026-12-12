@@ -167,7 +167,7 @@ export interface WorkerHostManagedLogin {
 /** Input to open one resident native binding for one AgentSession. */
 export interface WorkerResidentOpenInput {
   /** Exact Core AgentSession identity. */
-  readonly agentSessionId: string;
+  readonly launchId: string;
   /** Disposable AgentSession-private control root below `/openkit`. */
   readonly controlRoot: string;
   /**

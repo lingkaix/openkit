@@ -148,7 +148,7 @@ export async function closeRevokedCredentialBindings(
             .filter((grant) => grant.vaultReferenceId === target.referenceId)
             .map((grant) => grant.grantId)
     );
-    const agentSessionIds = new Set<string>();
+    const launchIds = new Set<string>();
     const unacknowledged = [];
     let missingSession = false;
     let gatewayExposure = false;
@@ -175,14 +175,14 @@ export async function closeRevokedCredentialBindings(
           continue;
       }
       const released = evidence.receiptId && getVaultInjectionReceipt(coreDb, evidence.receiptId);
-      if (!evidence.agentSessionId) {
+      if (!evidence.launchId) {
         missingSession = true;
         continue;
       }
-      agentSessionIds.add(evidence.agentSessionId);
+      launchIds.add(evidence.launchId);
       if ('useId' in evidence && !released)
         unacknowledged.push({
-          agentSessionId: evidence.agentSessionId,
+          launchId: evidence.launchId,
           planId: evidence.planId,
           grantId: evidence.grantId,
         });
@@ -198,12 +198,12 @@ export async function closeRevokedCredentialBindings(
         else if (gatewayExposure) throw new Error('Gateway credential revocation is unavailable.');
       })(),
       (async () => {
-        if (agentSessionIds.size > 0) {
+        if (launchIds.size > 0) {
           if (!dependencies.store || !dependencies.turnExecutor?.revokeCredentialBindings)
             throw new Error('Runtime credential revocation is unavailable.');
           await dependencies.turnExecutor.revokeCredentialBindings(
             dependencies.store,
-            [...agentSessionIds],
+            [...launchIds],
             'grant',
             { grantIds: [...grantIds], unacknowledged }
           );
@@ -686,7 +686,7 @@ export function createVaultOperationImplementations(
           context.harnessLoginRefresh ||
           context.harnessLoginReplacement ||
           context.lineage.packageSnapshotId !== original.snapshotId ||
-          context.lineage.agentSessionId !== original.scope.agentSessionId ||
+          context.lineage.launchId !== original.scope.launchId ||
           context.lineage.turnId !== original.scope.turnId
         )
           throw new OperationError(
@@ -940,7 +940,7 @@ export function createVaultOperationImplementations(
           if (
             caller &&
             context.kind === 'worker' &&
-            (original.scope.agentSessionId !== context.lineage.agentSessionId ||
+            (original.scope.launchId !== context.lineage.launchId ||
               original.scope.threadId !== context.lineage.threadId ||
               !selected(caller.credentials.declarations))
           )
@@ -965,14 +965,14 @@ export function createVaultOperationImplementations(
             )
               return false;
           }
-          scopes.set(plan.planId, original.scope.agentSessionId);
+          scopes.set(plan.planId, original.scope.launchId);
           return true;
         });
         const receipts = listExportableVaultInjectionReceipts(
           coreDb,
           plans.map((plan) => plan.planId)
         ).filter(
-          (receipt) => (!caller && !goal) || receipt.agentSessionId === scopes.get(receipt.planId)
+          (receipt) => (!caller && !goal) || receipt.launchId === scopes.get(receipt.planId)
         );
         return { plans, receipts };
       };
@@ -1533,7 +1533,7 @@ export function createVaultOperationImplementations(
       expiresAt?: string | undefined;
       injectionPath?: 'gateway-only' | 'runtime-env' | 'runtime-file' | undefined;
       targetAgentId?: string | undefined;
-      targetAgentSessionId?: string | undefined;
+      targetLaunchId?: string | undefined;
       targetCapabilityId?: string | undefined;
     },
     c: AdmittedOperationContext,
@@ -1549,7 +1549,7 @@ export function createVaultOperationImplementations(
       expiresAt?: string | undefined;
       injectionPath?: 'gateway-only' | 'runtime-env' | 'runtime-file' | undefined;
       targetAgentId?: string | undefined;
-      targetAgentSessionId?: string | undefined;
+      targetLaunchId?: string | undefined;
       targetCapabilityId?: string | undefined;
     },
     c: AdmittedOperationContext,
@@ -1565,7 +1565,7 @@ export function createVaultOperationImplementations(
       expiresAt?: string | undefined;
       injectionPath?: 'gateway-only' | 'runtime-env' | 'runtime-file' | undefined;
       targetAgentId?: string | undefined;
-      targetAgentSessionId?: string | undefined;
+      targetLaunchId?: string | undefined;
       targetCapabilityId?: string | undefined;
     },
     c: AdmittedOperationContext,
@@ -1716,7 +1716,7 @@ export function createVaultOperationImplementations(
             workspaceId,
             allowedInjectionPaths: [input.injectionPath ?? 'gateway-only'],
             targetAgentId: input.targetAgentId ?? null,
-            targetAgentSessionId: input.targetAgentSessionId ?? null,
+            targetLaunchId: input.targetLaunchId ?? null,
             targetCapabilityId: input.targetCapabilityId ?? null,
             lifetime: 'workspace',
             subjectSummary:
@@ -1831,8 +1831,8 @@ export function createVaultOperationImplementations(
           plan.packageSnapshotId === context.lineage.packageSnapshotId &&
           plan.packageSnapshotId === replacement.context.packageSnapshotId &&
           plan.grantId === result.grantId &&
-          result.agentSessionId === context.lineage.agentSessionId &&
-          result.agentSessionId === replacement.context.agentSessionId
+          result.launchId === context.lineage.launchId &&
+          result.launchId === replacement.context.launchId
         )
       )
         throw new OperationError(
@@ -2594,7 +2594,7 @@ function vaultRequesterForContext(context: AdmittedOperationContext): VaultBindi
           workspaceId: context.lineage.workspaceId,
           threadId: context.lineage.threadId,
           turnId: context.lineage.turnId,
-          agentSessionId: context.lineage.agentSessionId,
+          launchId: context.lineage.launchId,
           packageSnapshotId: context.lineage.packageSnapshotId,
         },
       }

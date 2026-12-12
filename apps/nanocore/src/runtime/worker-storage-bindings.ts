@@ -348,7 +348,7 @@ export async function createAndReserveWorkerStorageAttachment(
 export async function reserveWorkerStorageAttachment(
   coreDb: CoreDb,
   input: WorkerStorageSelectionInput & {
-    readonly agentSessionId: string;
+    readonly launchId: string;
     readonly now?: string;
     readonly reuseWorkSlotRef?: string;
     readonly runtimeTargetId: string;

@@ -164,7 +164,7 @@ async function allocation(seed: string, maxActiveTurns = 1) {
       {
         ...facts,
         sandboxBindingRef,
-        agentSessionId: 'session',
+        launchId: 'session',
         expectedRevision: volume.revision,
         authorizeContributor: () => true,
       }
@@ -784,7 +784,7 @@ it.each(['idle', 'queued', 'dispatched', 'unknown'] as const)(
         );
       sqlite
         .prepare(`INSERT INTO harness_handles (
-      harness_handle_id, harness_instance_id, agent_session_id, workspace_id,
+      harness_handle_id, harness_instance_id, launch_id, workspace_id,
       thread_id, binding_compatibility_key, effective_setup_generation, native_handle_state,
       next_turn_sequence, cleanup_state, created_at, updated_at, image_digest
     ) VALUES ('binding', 'harness', 'session', 'workspace', 'thread', 'compatible', 1, 'none',
@@ -794,7 +794,7 @@ it.each(['idle', 'queued', 'dispatched', 'unknown'] as const)(
         ...address,
         sandboxRuntimeId: f.sandboxRuntimeId,
         participantId,
-        agentSessionId: 'session',
+        launchId: 'session',
         agentId: 'agent',
         turnId: 'turn',
         runOccurrenceId: 'run',
@@ -892,7 +892,7 @@ it.each(['changed spec', 'competing resident'] as const)(
       dbGeneration: 1,
       sandboxRuntimeId: f.sandboxRuntimeId,
       participantId: testEntityId('sp', 'exact-resident'),
-      agentSessionId: 'session',
+      launchId: 'session',
       agentId: 'agent',
       threadId: 'thread',
       turnId: 'queued-turn',
@@ -967,7 +967,7 @@ it('S4/S5/S7, J1/J2: BIND reuses the place; J2 cannot undo an original whole Sto
       joinSandboxParticipantInTransaction(sqlite, {
         ...placement,
         participantId,
-        agentSessionId: `session-${participantId}`,
+        launchId: `session-${participantId}`,
         agentId: 'agent',
         threadId: `thread-${participantId}`,
         turnId: 'run-a',

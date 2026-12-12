@@ -41,7 +41,7 @@ export function recordTestExecutionAttempt(
   input: {
     readonly entry: CoreSchedulerQueueEntry;
     readonly attemptId: string;
-    readonly agentSessionId: string;
+    readonly launchId: string;
     readonly inputRef: string;
     readonly bindingRef: string;
     /** Retained by callers that use the same fixture input to prepare Native placement. */
@@ -61,7 +61,7 @@ export function recordTestExecutionAttempt(
   });
   bindSchedulerExecutionAttemptSession(coreDb, {
     attemptId: attempt.attemptId,
-    agentSessionId: input.agentSessionId,
+    launchId: input.launchId,
     now: input.now,
   });
   const prepared = finalizeSchedulerExecutionAttemptInput(coreDb, {

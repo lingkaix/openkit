@@ -46,7 +46,7 @@ it('recovers the reported launch, package and attachment after a new run superse
     const environmentPackage = await resolveAgentEnvironmentPackage({
       coreDb,
       agentSetup,
-      agentSessionId: id,
+      launchId: id,
       triggerActor: actor,
       backend: { kind: 'openshell' },
       turn,

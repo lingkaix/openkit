@@ -165,7 +165,7 @@ export const ControlGoalCommandInputSchema = z
         turnId: TurnIdSchema,
         triggerActor: ActorRefSchema,
         agentId: z.literal('quick-chat'),
-        agentSessionId: z.null(),
+        launchId: z.null(),
         sourceHash: z.string().min(1),
       })
       .strict()

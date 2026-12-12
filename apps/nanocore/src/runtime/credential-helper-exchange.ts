@@ -243,7 +243,7 @@ export function createCredentialHelperHandler(input: {
             workspaceId: original.scope.workspaceId!,
             threadId: original.scope.threadId,
             turnId: command.lineage.turnId,
-            agentSessionId: original.scope.agentSessionId,
+            launchId: original.scope.launchId,
             packageSnapshotId: original.snapshotId,
           },
           requestId,

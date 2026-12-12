@@ -417,7 +417,7 @@ export function registerWorkerMcpRoutes(input: RegisterWorkerMcpRoutesInput): vo
         try {
           call = await startCapabilityCall({
             agentId: environmentPackage.agent.agentId,
-            agentSessionId: environmentPackage.scope.agentSessionId,
+            launchId: environmentPackage.scope.launchId,
             authorityActor: environmentPackage.scope.triggerActor,
             callId,
             capabilityId: 'mcp.list-servers',
@@ -718,7 +718,7 @@ export function registerWorkerMcpRoutes(input: RegisterWorkerMcpRoutesInput): vo
                           workspaceId: scope.workspaceId,
                           threadId: scope.threadId,
                           turnId: scope.turnId,
-                          agentSessionId: scope.agentSessionId,
+                          launchId: scope.launchId,
                           packageSnapshotId: environmentPackage.snapshotId,
                           requestId: scope.requestId ?? null,
                         },
@@ -728,7 +728,7 @@ export function registerWorkerMcpRoutes(input: RegisterWorkerMcpRoutesInput): vo
                           workspaceId: scope.workspaceId,
                           threadId: scope.threadId,
                           turnId: scope.turnId,
-                          agentSessionId: scope.agentSessionId,
+                          launchId: scope.launchId,
                           agentId: environmentPackage.agent.agentId,
                           itemId: scope.itemId ?? null,
                           requestId: RequestIdSchema.safeParse(scope.requestId).data ?? null,
@@ -752,7 +752,7 @@ export function registerWorkerMcpRoutes(input: RegisterWorkerMcpRoutesInput): vo
                           workspaceId: scope.workspaceId,
                           threadId: scope.threadId,
                           turnId: scope.turnId,
-                          agentSessionId: scope.agentSessionId,
+                          launchId: scope.launchId,
                           packageSnapshotId: environmentPackage.snapshotId,
                           requestId: scope.requestId ?? null,
                         },
@@ -1488,7 +1488,7 @@ async function reconcileWorkspaceMcpItems(
         `SELECT
            schema_version,
            agent_id,
-           agent_session_id,
+           launch_id,
            call_id,
            completed_at,
            error_code,
@@ -1652,7 +1652,7 @@ async function callWorkerMcpTool(input: WorkerMcpToolCallInput) {
         kind: 'approval',
         requesterKind: 'worker',
         agentId: effect.agentId,
-        agentSessionId: input.environmentPackage.scope.agentSessionId,
+        launchId: input.environmentPackage.scope.launchId,
         responsibleUserId: effect.responsibleUserId,
         call: {
           serverId: input.serverId,
@@ -1666,7 +1666,7 @@ async function callWorkerMcpTool(input: WorkerMcpToolCallInput) {
           authorizationContext: {
             threadId: effect.threadId,
             turnId: input.environmentPackage.scope.turnId,
-            agentSessionId: input.environmentPackage.scope.agentSessionId,
+            launchId: input.environmentPackage.scope.launchId,
             agentId: effect.agentId,
             responsibleUserId: effect.responsibleUserId,
             packageDigest: input.environmentPackage.snapshotId,
@@ -1761,7 +1761,7 @@ async function callWorkerMcpTool(input: WorkerMcpToolCallInput) {
       const replay = reader.sqlite
         .prepare(
           `SELECT
-           schema_version, workspace_id, thread_id, turn_id, item_id, agent_id, agent_session_id,
+           schema_version, workspace_id, thread_id, turn_id, item_id, agent_id, launch_id,
            package_snapshot_id, capability_id, family, operation, provider_ref, service_ref, status
          FROM capability_calls
          WHERE call_id = ?`
@@ -1770,7 +1770,7 @@ async function callWorkerMcpTool(input: WorkerMcpToolCallInput) {
         | {
             schema_version: number;
             agent_id: string;
-            agent_session_id: string;
+            launch_id: string;
             capability_id: string;
             family: string;
             item_id: string | null;
@@ -1791,7 +1791,7 @@ async function callWorkerMcpTool(input: WorkerMcpToolCallInput) {
           !isDeepStrictEqual(replay, {
             schema_version: 1,
             agent_id: input.environmentPackage.agent.agentId,
-            agent_session_id: input.environmentPackage.scope.agentSessionId,
+            launch_id: input.environmentPackage.scope.launchId,
             capability_id: 'mcp.call-tool',
             family: 'mcp',
             item_id: replay.item_id,
@@ -2631,7 +2631,7 @@ export async function reviewCapturedMcpPolicy(input: {
     !record.serverId ||
     !record.toolName ||
     !record.packageDigest ||
-    !record.agentSessionId ||
+    !record.launchId ||
     !record.canonicalArgumentsJson ||
     !input.catalog
   )
@@ -2653,7 +2653,7 @@ export async function reviewCapturedMcpPolicy(input: {
   const snapshot = findNamedAgentEnvironmentPackageSnapshot(
     workspaceDb,
     record.workspaceId,
-    record.agentSessionId,
+    record.launchId,
     record.packageDigest
   );
   if (!snapshot) return null;
@@ -2906,7 +2906,7 @@ function currentMcpPolicyAuthority(
         kind: 'agent',
         userId: responsibleHumanId,
         agentId: input.environmentPackage.agent.agentId,
-        processId: scope.agentSessionId,
+        processId: scope.launchId,
       },
     })
   );
@@ -3205,7 +3205,7 @@ function mcpCapabilityFrame(input: {
       workspaceId: scope.workspaceId,
       threadId: scope.threadId,
       turnId: scope.turnId,
-      agentSessionId: scope.agentSessionId,
+      launchId: scope.launchId,
       triggerActor: scope.triggerActor,
     },
     agent: { agentId: agent.agentId },
@@ -3256,7 +3256,7 @@ async function recordMcpToolUseDecision(
     action: 'tool.use',
     auditActor: input.environmentPackage.scope.triggerActor,
     contextSummary: {
-      agentSessionId: input.environmentPackage.scope.agentSessionId,
+      launchId: input.environmentPackage.scope.launchId,
       capabilityCallId: call.id,
       ...(grantedApproval ? { grantedPermissionDecisionId: grantedApproval.decisionId } : {}),
       packageSnapshotId: input.environmentPackage.snapshotId,
@@ -3595,7 +3595,7 @@ async function ensureMcpDefinitionReview(
     kind: 'approval',
     requesterKind: 'worker',
     agentId: input.environmentPackage.agent.agentId,
-    agentSessionId: scope.agentSessionId,
+    launchId: scope.launchId,
     responsibleUserId,
     governedIntent: intent,
     approval: {
@@ -3836,7 +3836,7 @@ async function startMcpCapabilityCall(input: {
   );
   const callInput: StartCapabilityCallInput = {
     agentId: input.environmentPackage.agent.agentId,
-    agentSessionId: input.environmentPackage.scope.agentSessionId,
+    launchId: input.environmentPackage.scope.launchId,
     authorityActor: input.environmentPackage.scope.triggerActor,
     callId: input.callId ?? deriveEntityId('cap', name),
     capabilityId: input.capabilityId,
@@ -4002,7 +4002,7 @@ function hasCurrentMcpWorkspaceAuthority(
         workspaceId: environmentPackage.scope.workspaceId,
         threadId: environmentPackage.scope.threadId,
         turnId: environmentPackage.scope.turnId,
-        agentSessionId: environmentPackage.scope.agentSessionId,
+        launchId: environmentPackage.scope.launchId,
         packageSnapshotId: environmentPackage.snapshotId,
         triggerActor: environmentPackage.scope.triggerActor,
       },

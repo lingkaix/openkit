@@ -160,7 +160,7 @@ describe('protocol schemas', () => {
       items: [],
       status: 'running' as const,
       error: null,
-      agentSessionId: 'as_00000000-0000-7860-9e37-d1a60b30c856',
+      launchId: 'as_00000000-0000-7860-9e37-d1a60b30c856',
       configVersion: null,
       startedAt: '2026-04-15T00:00:00Z',
       completedAt: null,
@@ -189,7 +189,7 @@ describe('protocol schemas', () => {
     ]) {
       const parsed = ProductSseEventEnvelopeSchema.parse({ ...envelope, ...turnEvent });
 
-      expect(parsed.data).not.toHaveProperty('turn.agentSessionId');
+      expect(parsed.data).not.toHaveProperty('turn.launchId');
     }
 
     const retired = {
@@ -814,16 +814,16 @@ describe('protocol schemas', () => {
       items: [],
       status: 'running' as const,
       error: null,
-      agentSessionId: 'as_00000000-0000-7860-9e37-d1a60b30c856',
+      launchId: 'as_00000000-0000-7860-9e37-d1a60b30c856',
       configVersion: null,
       startedAt: '2026-04-15T00:00:00Z',
       completedAt: null,
       durationMs: null,
     };
 
-    expect(TurnSchema.parse(turn)).not.toHaveProperty('agentSessionId');
+    expect(TurnSchema.parse(turn)).not.toHaveProperty('launchId');
     const ordinaryTurn = ProductTurnSchema.parse(turn);
-    expect(ordinaryTurn).not.toHaveProperty('agentSessionId');
+    expect(ordinaryTurn).not.toHaveProperty('launchId');
     expect(
       JSON.stringify(
         TurnReadProjectionSchema.parse({
@@ -831,7 +831,7 @@ describe('protocol schemas', () => {
           contextPackageDigest: null,
         })
       )
-    ).not.toContain('agentSessionId');
+    ).not.toContain('launchId');
 
     const malformedTurn = {
       ...turn,

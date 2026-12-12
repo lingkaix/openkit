@@ -334,7 +334,7 @@ function admission(f: Awaited<ReturnType<typeof fixture>>) {
     actor: { kind: 'user', id: f.userId },
     subject: null,
     agentId: 'ag_synthetic_native',
-    agentSessionId: null,
+    launchId: null,
     category: 'system',
     action: 'catalog.skill-candidate-submit.admit',
     resource: `skill:${f.input.skillId}@${f.digest}`,

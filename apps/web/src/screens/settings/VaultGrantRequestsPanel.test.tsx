@@ -35,7 +35,7 @@ const request: VaultGrantRequestView = {
   responsibleUserId: USER_ID,
   requesterKind: 'person',
   agentId: null,
-  agentSessionId: null,
+  launchId: null,
   terms,
   state: 'pending',
   resolution: null,

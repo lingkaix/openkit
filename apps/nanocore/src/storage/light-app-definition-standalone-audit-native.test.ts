@@ -366,7 +366,7 @@ function audit(f: Fixture) {
     actor: { kind: 'user', id: f.userId },
     subject: null,
     agentId: null,
-    agentSessionId: null,
+    launchId: null,
     category: 'system',
     action: f.c.operation,
     resource: f.resource,

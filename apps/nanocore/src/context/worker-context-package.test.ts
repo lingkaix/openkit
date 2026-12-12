@@ -233,7 +233,7 @@ async function createEnvironmentPackage(
 ): Promise<AgentEnvironmentPackage> {
   const unresolved = await resolveAgentEnvironmentPackage({
     captureCoverage: { scope: 'server', value: 'off' },
-    agentSessionId: 'as_00000000-0000-77fe-a8c9-41ee91fa0b94',
+    launchId: 'as_00000000-0000-77fe-a8c9-41ee91fa0b94',
     agentSetup: createTestAgentSetup(),
     triggerActor: { kind: 'user', id: 'usr_00000000-0000-7000-8000-000000000001' },
     backend: {
@@ -267,7 +267,7 @@ async function createEnvironmentPackage(
       ...unresolved.workspace,
       inputs: [
         buildWorkerContextPackageWorkspaceInput({
-          agentSessionId: 'as_00000000-0000-77fe-a8c9-41ee91fa0b94',
+          launchId: 'as_00000000-0000-77fe-a8c9-41ee91fa0b94',
           packageRootDigest: packageFiles.packageRootDigest,
           threadId: packageFiles.threadId,
           turnId: packageFiles.turnId,
@@ -346,7 +346,7 @@ async function createAcceptedFixture(
   }
   const environmentPackage = await createEnvironmentPackage(packageFiles, requestId);
   const trace = createWorkerContextPackageTrace({
-    agentSessionId: 'as_00000000-0000-77fe-a8c9-41ee91fa0b94',
+    launchId: 'as_00000000-0000-77fe-a8c9-41ee91fa0b94',
     excludedItems: [
       { itemId: 'it_00000000-0000-7c65-bb19-0a17869ca8da', reason: 'policy_excluded' },
     ],
@@ -475,7 +475,7 @@ async function createAcceptedFixture(
       workspaceId: 'ws_00000000-0000-7990-bde7-4411160ea0db',
     }),
     readBackendHandoff: () => ({
-      agentSessionId: 'as_00000000-0000-77fe-a8c9-41ee91fa0b94',
+      launchId: 'as_00000000-0000-77fe-a8c9-41ee91fa0b94',
       backendKind: 'openshell',
       backendSessionId: 'sandbox_context',
       packageSnapshotId: environmentPackage.snapshotId,
@@ -540,7 +540,7 @@ async function createAcceptedFixture(
     ],
     readThreadParent: () => null,
     readTurn: () => ({
-      agentSessionId: 'as_00000000-0000-77fe-a8c9-41ee91fa0b94',
+      launchId: 'as_00000000-0000-77fe-a8c9-41ee91fa0b94',
       id: turnId,
       startedAt: TURN_STARTED_AT,
       threadId,
@@ -573,10 +573,10 @@ async function createImportedHistoryFixture(
   const accepted = await createAcceptedFixture(workspaceRoot);
   const requestId = `import-lineage:sha256:${'a'.repeat(64)}`;
   const packageSnapshotId = 'aepsnap_imported_ws_context_1';
-  const agentSessionId = 'as_00000000-0000-7f31-8c50-7698630923dd';
+  const launchId = 'as_00000000-0000-7f31-8c50-7698630923dd';
   const historicalWorkerSessionId = `import-history-worker_${packageSnapshotId}`;
   const importedTrace = createWorkerContextPackageTrace({
-    agentSessionId,
+    launchId,
     excludedItems: accepted.trace.excludedItems,
     goalId: accepted.trace.goalId,
     materialExclusions: accepted.trace.materialExclusions,
@@ -597,14 +597,14 @@ async function createImportedHistoryFixture(
     snapshotId: packageSnapshotId,
     scope: {
       ...sourceEnvironmentPackage.scope,
-      agentSessionId,
+      launchId,
       requestId,
     },
     workspace: {
       ...sourceEnvironmentPackage.workspace,
       inputs: sourceEnvironmentPackage.workspace.inputs.map((input) => ({
         ...input,
-        target: `/openkit/sessions/${agentSessionId}/context`,
+        target: `/openkit/sessions/${launchId}/context`,
       })),
     },
   };
@@ -627,7 +627,7 @@ async function createImportedHistoryFixture(
   const workspaceMaterializationRecord = {
     ...sourceMaterialization,
     id: trace.workspaceMaterializationRecordId,
-    materializedRootRef: `/openkit/sessions/${agentSessionId}/context`,
+    materializedRootRef: `/openkit/sessions/${launchId}/context`,
     inputSnapshotId: trace.workspaceInputSnapshotId,
     packageSnapshotId,
     policyDigest: createWorkerContextPackagePolicyDigest({
@@ -650,7 +650,7 @@ async function createImportedHistoryFixture(
       readAgentEnvironmentPackage: () => environmentPackage,
       readAgentSession: () => ({
         environmentPackageSnapshotId: packageSnapshotId,
-        id: agentSessionId,
+        id: launchId,
         stale: true,
         threadId: trace.threadId,
         workspaceId: trace.workspaceId,
@@ -661,7 +661,7 @@ async function createImportedHistoryFixture(
       },
       readTurn: (...args) => {
         const turn = accepted.authorities.readTurn(...args);
-        return turn ? { ...turn, agentSessionId } : null;
+        return turn ? { ...turn, launchId } : null;
       },
       readWorkspaceInputSnapshot: () => workspaceInputSnapshot,
       readWorkspaceImportedFrom: () => ({
@@ -1043,7 +1043,7 @@ describe('worker Context Package owner', () => {
     );
     expect(
       buildWorkerContextPackageWorkspaceInput({
-        agentSessionId: 'as_00000000-0000-77fe-a8c9-41ee91fa0b94',
+        launchId: 'as_00000000-0000-77fe-a8c9-41ee91fa0b94',
         packageRootDigest: first.packageRootDigest,
         threadId: 'th_00000000-0000-7ba9-ab4a-4397e62aa2e5',
         turnId: 'tu_00000000-0000-71df-9e29-90f5b5578e47',
@@ -1152,7 +1152,7 @@ describe('worker Context Package owner', () => {
     );
 
     const traceInput = {
-      agentSessionId: 'as_00000000-0000-77fe-a8c9-41ee91fa0b94',
+      launchId: 'as_00000000-0000-77fe-a8c9-41ee91fa0b94',
       excludedItems: [],
       goalId: null,
       knowledgeExclusions: [],
@@ -1440,7 +1440,7 @@ describe('worker Context Package owner', () => {
     ).toBe(serializeWorkerContextPackageTrace(fixture.trace));
 
     const conflicting = createWorkerContextPackageTrace({
-      agentSessionId: 'as_00000000-0000-77fe-a8c9-41ee91fa0b94',
+      launchId: 'as_00000000-0000-77fe-a8c9-41ee91fa0b94',
       excludedItems: [],
       goalId: 'goal_context',
       packageFiles: fixture.packageFiles,
@@ -1466,7 +1466,7 @@ describe('worker Context Package owner', () => {
       reason,
     }));
     const trace = createWorkerContextPackageTrace({
-      agentSessionId: fixture.trace.agentSessionId,
+      launchId: fixture.trace.launchId,
       excludedItems,
       goalId: fixture.trace.goalId,
       knowledgeExclusions: fixture.trace.knowledgeExclusions,
@@ -1633,7 +1633,7 @@ describe('worker Context Package owner', () => {
 
       const retained = JSON.parse(readFileSync(join(turnRoot, 'context-package.json'), 'utf8'));
       expect(retained).toMatchObject({
-        agentSessionId: fixture.trace.agentSessionId,
+        launchId: fixture.trace.launchId,
         excludedItems: fixture.trace.excludedItems,
         knowledgeExclusions: fixture.trace.knowledgeExclusions,
         knowledgeSelectionInput: fixture.trace.knowledgeSelectionInput,
@@ -1948,9 +1948,7 @@ describe('worker Context Package owner', () => {
             ...fixture.authorities,
             readTurn: (...args) => {
               const turn = fixture.authorities.readTurn(...args);
-              return turn
-                ? { ...turn, agentSessionId: 'as_00000000-0000-7436-9246-ac6dd3ca3fe4' }
-                : null;
+              return turn ? { ...turn, launchId: 'as_00000000-0000-7436-9246-ac6dd3ca3fe4' } : null;
             },
           }),
       ],
@@ -3030,7 +3028,7 @@ describe('portable Context owner steps', () => {
     const expected: { name: string; args: unknown[] }[] = [
       { name: 'readTurn', args: turnArgs },
       { name: 'readAdmission', args: turnArgs },
-      { name: 'readAgentSession', args: [trace.workspaceId, trace.agentSessionId] },
+      { name: 'readAgentSession', args: [trace.workspaceId, trace.launchId] },
       { name: 'readThreadItems', args: [trace.workspaceId, trace.threadId] },
       { name: 'readThreadParent', args: [trace.workspaceId, trace.threadId] },
       {
@@ -3169,7 +3167,7 @@ describe('portable Context owner steps', () => {
     const expected: { name: string; args: unknown[] }[] = [
       { name: 'readWorkspaceImportedFrom', args: [trace.workspaceId] },
       { name: 'readTurn', args: [trace.workspaceId, trace.threadId, trace.turnId] },
-      { name: 'readAgentSession', args: [trace.workspaceId, trace.agentSessionId] },
+      { name: 'readAgentSession', args: [trace.workspaceId, trace.launchId] },
       { name: 'readThreadItems', args: [trace.workspaceId, trace.threadId] },
       { name: 'readAgentEnvironmentPackage', args: [trace.workspaceId, trace.packageSnapshotId] },
       {

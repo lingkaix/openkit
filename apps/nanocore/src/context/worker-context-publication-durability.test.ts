@@ -174,7 +174,7 @@ const workspaceId = 'ws_00000000-0000-7000-8000-000000000001';
 const threadId = 'th_00000000-0000-7000-8000-000000000001';
 const turnId = 'tu_00000000-0000-7000-8000-000000000001';
 const itemId = 'it_00000000-0000-7000-8000-000000000001';
-const agentSessionId = 'as_00000000-0000-7000-8000-000000000001';
+const launchId = 'as_00000000-0000-7000-8000-000000000001';
 const startedAt = '2026-07-18T00:00:00.000Z';
 const requestId = 'publication-request';
 
@@ -223,7 +223,7 @@ async function fixture() {
     id: turnId,
     owner: { kind: 'workspace' as const, workspaceId },
     threadId,
-    agentSessionId,
+    launchId,
     items: [],
     status: 'running',
     error: null,
@@ -235,7 +235,7 @@ async function fixture() {
   };
   const unresolved = await resolveAgentEnvironmentPackage({
     captureCoverage: { scope: 'server', value: 'off' },
-    agentSessionId,
+    launchId,
     agentSetup: createTestAgentSetup(),
     triggerActor: actor,
     backend: { kind: 'openshell' },
@@ -246,7 +246,7 @@ async function fixture() {
     workspaceRoots: [],
   });
   const contextInput = buildWorkerContextPackageWorkspaceInput({
-    agentSessionId,
+    launchId,
     packageRootDigest: packageFiles.packageRootDigest,
     threadId,
     turnId,
@@ -257,7 +257,7 @@ async function fixture() {
     workspace: { ...unresolved.workspace, inputs: [contextInput] },
   });
   const trace = createWorkerContextPackageTrace({
-    agentSessionId,
+    launchId,
     excludedItems: [],
     goalId: 'goal_publication',
     taskId: 'task_publication',
@@ -312,7 +312,7 @@ async function fixture() {
     readAdmission: () => ({ workspaceId, threadId, turnId, requestId, status: 'admitted' }),
     readAgentEnvironmentPackage: () => environmentPackage,
     readAgentSession: () => ({
-      id: agentSessionId,
+      id: launchId,
       workspaceId,
       threadId,
       environmentPackageSnapshotId: environmentPackage.snapshotId,
@@ -322,7 +322,7 @@ async function fixture() {
       workspaceId,
       threadId,
       turnId,
-      agentSessionId,
+      launchId,
       packageSnapshotId: environmentPackage.snapshotId,
       backendKind: 'openshell',
       backendSessionId: 'sandbox_publication',

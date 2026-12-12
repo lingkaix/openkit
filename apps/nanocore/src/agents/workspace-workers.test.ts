@@ -144,7 +144,7 @@ async function createCurrentWorker(
         turnId: turn.id,
         principalId: 'usr_00000000-0000-7000-8000-000000000001',
         agentId: input.agentId,
-        agentSessionId: input.sessionId,
+        launchId: input.sessionId,
         packageSnapshotId,
         occupied: input.occupied ?? true,
       });
@@ -210,7 +210,7 @@ async function recordWorkerPackage(
         status: 'enabled',
       },
       agentSetup: setup,
-      agentSessionId: input.sessionId,
+      launchId: input.sessionId,
       backend: { kind: 'openshell' },
       requestId: `req_${input.turnId}`,
       triggerActor: { kind: 'user', id: 'usr_00000000-0000-7000-8000-000000000001' },
@@ -282,7 +282,7 @@ async function recordSessionLlmUsage(
 ): Promise<void> {
   const call = await startCapabilityCall({
     agentId: input.agentId,
-    agentSessionId: input.sessionId,
+    launchId: input.sessionId,
     authorityActor: { kind: 'user', id: 'usr_00000000-0000-7000-8000-000000000001' },
     callId: input.callId,
     capabilityId: 'llm.responses',
@@ -798,7 +798,7 @@ describe('worker.list operation', () => {
         recordedAt: '2026-09-17T02:01:00.000Z',
       });
       expect(usageSpy).toHaveBeenCalledWith(expect.anything(), {
-        agentSessionId: session.id,
+        launchId: session.id,
         threadId: thread.id,
         workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
       });

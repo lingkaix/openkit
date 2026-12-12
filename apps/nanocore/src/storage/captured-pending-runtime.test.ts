@@ -456,7 +456,7 @@ async function workerFixture() {
     coreDb: g.coreDb,
     captureCoverage: coverage!,
     agentSetup: setup,
-    agentSessionId: allocateEntityId('as'),
+    launchId: allocateEntityId('as'),
     triggerActor: turn.triggerActor,
     backend: { kind: 'openshell' },
     createdAt: new Date().toISOString(),
@@ -472,7 +472,7 @@ async function workerFixture() {
     workspaceId,
     threadId: thread.id,
     turnId: turn.id,
-    agentSessionId: environmentPackage.scope.agentSessionId,
+    launchId: environmentPackage.scope.launchId,
     packageSnapshotId: environmentPackage.snapshotId,
     requestId: environmentPackage.scope.requestId,
   };
@@ -527,7 +527,7 @@ async function workerFixture() {
     requireSchedulerAdmissionEntry(g.coreDb, queueEntryId),
     binding,
     {
-      agentSessionId: lineage.agentSessionId,
+      launchId: lineage.launchId,
       packageSnapshotId: environmentPackage.snapshotId,
       workerControlTokenHash: hashWorkerRouteToken(secrets.control),
       workerCapabilityTokenHash: hashWorkerRouteToken(secrets.capability),
@@ -539,14 +539,14 @@ async function workerFixture() {
     environmentPackage,
     createdAt: environmentPackage.createdAt,
   });
-  admitTestWorkerTurn(g.store, turn, lineage.agentSessionId, {
+  admitTestWorkerTurn(g.store, turn, lineage.launchId, {
     attemptId,
     environmentPackageSnapshotId: environmentPackage.snapshotId,
   });
   expect(attempt).toMatchObject({
     queueEntryId: entry.queueEntryId,
     phase: 'open',
-    agentSessionId: lineage.agentSessionId,
+    launchId: lineage.launchId,
     inputRef: environmentPackage.snapshotId,
     bindingRef: binding,
   });
@@ -774,7 +774,7 @@ async function capturedFixture() {
       state: 'pending',
       kind: 'approval',
       responsibleUserId: human,
-      agentSessionId: w.lineage.agentSessionId,
+      launchId: w.lineage.launchId,
       packageDigest: w.environmentPackage.snapshotId,
       serverId: 'fixture-native',
       toolName: nativeTool.name,

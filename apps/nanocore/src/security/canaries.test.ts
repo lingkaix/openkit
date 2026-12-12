@@ -10,7 +10,7 @@ import {
 type MonitorState = 'off' | 'on' | 'stopping';
 type BorrowedAep = {
   snapshotId: string;
-  scope: { workspaceId: string; threadId: string; turnId: string; agentSessionId: string };
+  scope: { workspaceId: string; threadId: string; turnId: string; launchId: string };
   supply: {
     mcpServers: {
       id: string;
@@ -58,7 +58,7 @@ const borrowed = (): BorrowedAep => ({
     workspaceId: 'ws-fixture',
     threadId: 'th-fixture',
     turnId: 'tu-fixture',
-    agentSessionId: 'as-fixture',
+    launchId: 'as-fixture',
   },
   supply: { mcpServers: [structuredClone(SUPPLY)] },
 });
@@ -165,7 +165,7 @@ describe('E12 source-only inert canary descriptor and exact borrowed selection',
     const aep = borrowed();
     aep.snapshotId = '';
     assert.deepEqual(classify(aep), { refuse: false, observe: false });
-    for (const field of ['workspaceId', 'threadId', 'turnId', 'agentSessionId'] as const) {
+    for (const field of ['workspaceId', 'threadId', 'turnId', 'launchId'] as const) {
       const missing = borrowed();
       missing.scope[field] = '';
       assert.deepEqual(classify(missing), { refuse: false, observe: false });

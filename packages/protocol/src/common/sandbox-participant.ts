@@ -1,6 +1,6 @@
 import { z } from 'zod';
 import {
-  AgentSessionIdSchema,
+  LaunchIdSchema,
   SandboxIncarnationIdSchema,
   SandboxParticipantIdSchema,
   WorkspaceIdSchema,
@@ -125,7 +125,7 @@ const LaunchCommand = SandboxParticipantSubjectSchema.extend({
   launchSpecDigest: DiskDigest,
   // A locator in a command, not a physical observation.
   physicalGroupId: Ref,
-  agentSessionId: AgentSessionIdSchema,
+  launchId: LaunchIdSchema,
   agentId: Ref,
   threadId: Ref,
   turnId: Ref,

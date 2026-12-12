@@ -317,7 +317,7 @@ export function readBoundedThreadDashboard(input: Parameters<typeof readThreadDa
               pkg?.snapshot.scope.workspaceId === workspaceId &&
               pkg.snapshot.scope.threadId === threadId &&
               pkg.snapshot.scope.turnId === turnId &&
-              pkg.snapshot.scope.agentSessionId === launch.launchId
+              pkg.snapshot.scope.launchId === launch.launchId
             ) {
               modelId = pkg.snapshot.llm.preferredLogicalModelId;
               modelSource = 'package-preference';

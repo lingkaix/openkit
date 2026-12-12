@@ -144,32 +144,32 @@ function harnessFor(
       schemaVersion: 2,
       sequence: sequence++,
     });
-  const selector = (agentSessionId: string) => ({
-    agentSessionId,
-    harnessHandleId: `binding-${agentSessionId}`,
+  const selector = (launchId: string) => ({
+    launchId,
+    harnessHandleId: `binding-${launchId}`,
   });
   const open = (
-    agentSessionId: string,
+    launchId: string,
     resume: { digest: string; locator: string } | null = null,
     threadId = 'th_00000000-0000-730e-88b8-d76794f39a2f'
   ) => {
-    const config = join(sandboxRoot, 'sessions', agentSessionId, 'config');
+    const config = join(sandboxRoot, 'sessions', launchId, 'config');
     mkdirSync(config, { recursive: true });
     writeFileSync(
       join(config, 'package.json'),
       JSON.stringify({
-        scope: { agentSessionId, threadId, workspaceId: workspaceId },
+        scope: { launchId, threadId, workspaceId: workspaceId },
         workspace: { root: sandboxRoot, inputs: [] },
         extensions: { openkit: { sessionWorkspace: { layout: { slots: [] } } } },
       })
     );
     return send('session.open', {
-      ...selector(agentSessionId),
+      ...selector(launchId),
       adapterId: 'pi',
       bindingCompatibilityKey: DIGEST,
-      capabilityLoopbackCredential: credential(`capability-${agentSessionId}`),
+      capabilityLoopbackCredential: credential(`capability-${launchId}`),
       effectiveSetupGeneration: 1,
-      inferenceLoopbackCredential: credential(`inference-${agentSessionId}`),
+      inferenceLoopbackCredential: credential(`inference-${launchId}`),
       resume,
       threadId,
       workspaceId,
@@ -178,12 +178,12 @@ function harnessFor(
   const run = async (
     turnId: string,
     sequence: number,
-    agentSessionId = 'as_00000000-0000-7f03-8682-76a52604a84a',
+    launchId = 'as_00000000-0000-7f03-8682-76a52604a84a',
     servers: string[] = [],
     capture: 'on' | 'off' = 'off',
     threadId = 'th_00000000-0000-730e-88b8-d76794f39a2f'
   ) => {
-    const config = join(sandboxRoot, 'sessions', agentSessionId, 'config');
+    const config = join(sandboxRoot, 'sessions', launchId, 'config');
     mkdirSync(config, { recursive: true });
     writeFileSync(
       join(config, 'package.json'),
@@ -239,7 +239,7 @@ function harnessFor(
           command: { argv: ['openkit-worker-shim'], workingDirectory: sandboxRoot },
         },
         scope: {
-          agentSessionId: agentSessionId,
+          launchId: launchId,
           threadId,
           turnId,
           workspaceId,
@@ -249,11 +249,11 @@ function harnessFor(
       })
     );
     return send('turn.start', {
-      ...selector(agentSessionId),
+      ...selector(launchId),
       aepRef: join(config, 'package.json'),
       capabilityToken: credential(`capability-token-${turnId}`),
       contextPackageId: `ctxpkg_${turnId}`,
-      contextRef: join(sandboxRoot, 'sessions', agentSessionId, 'context'),
+      contextRef: join(sandboxRoot, 'sessions', launchId, 'context'),
       deadline: '2099-01-01T00:00:00.000Z',
       inferenceToken: credential(`inference-token-${turnId}`),
       leaseId: `lease-${turnId}`,

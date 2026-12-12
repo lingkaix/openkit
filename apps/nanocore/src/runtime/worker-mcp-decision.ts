@@ -28,15 +28,15 @@ import { findNamedAgentEnvironmentPackageSnapshot } from './aep-snapshot-ledger.
 export function decidedMcpParentItemId(
   workspaceDb: WorkspaceDb,
   workspaceId: string,
-  row: { readonly agent_session_id: string | null; readonly package_snapshot_id: string | null }
+  row: { readonly launch_id: string | null; readonly package_snapshot_id: string | null }
 ):
   | { readonly kind: 'decided'; readonly parentItemId: string | null }
   | { readonly kind: 'no-snapshot-named' }
   | { readonly kind: 'snapshot-unreadable' } {
-  if (!row.agent_session_id || !row.package_snapshot_id) {
+  if (!row.launch_id || !row.package_snapshot_id) {
     return { kind: 'no-snapshot-named' };
   }
-  if (!isAddressableSnapshotLineage(row.agent_session_id, row.package_snapshot_id)) {
+  if (!isAddressableSnapshotLineage(row.launch_id, row.package_snapshot_id)) {
     return { kind: 'snapshot-unreadable' };
   }
   let snapshot: ReturnType<typeof findNamedAgentEnvironmentPackageSnapshot>;
@@ -44,7 +44,7 @@ export function decidedMcpParentItemId(
     snapshot = findNamedAgentEnvironmentPackageSnapshot(
       workspaceDb,
       workspaceId,
-      row.agent_session_id,
+      row.launch_id,
       row.package_snapshot_id
     );
   } catch (error) {
@@ -71,21 +71,21 @@ export function decidedMcpParentItemId(
  * A lineage that is not a single path segment cannot name a file, so it reads as unreadable rather
  * than throwing out of the path assertion inside the finder.
  *
- * @param agentSessionId Stored AgentSession lineage.
+ * @param launchId Stored AgentSession lineage.
  * @param snapshotId Stored AEP snapshot lineage.
  * @returns True when both values are single path segments.
  */
-function isAddressableSnapshotLineage(agentSessionId: string, snapshotId: string): boolean {
+function isAddressableSnapshotLineage(launchId: string, snapshotId: string): boolean {
   const addressable = (value: string): boolean =>
     value !== '.' && value !== '..' && !/[/\\\0]/.test(value);
-  return addressable(agentSessionId) && addressable(snapshotId);
+  return addressable(launchId) && addressable(snapshotId);
 }
 
 /** Ledger fields that own the product-safe terminal MCP Item publication. */
 export interface DecidedMcpPublicationRow {
   readonly schema_version: number;
   agent_id: string | null;
-  agent_session_id: string | null;
+  launch_id: string | null;
   call_id: string;
   completed_at: string;
   error_code: string | null;
@@ -176,7 +176,7 @@ export function isAlreadyDecidedWorkerMcpItem(
     row.thread_id !== scope.threadId ||
     row.turn_id !== scope.turnId ||
     row.agent_id !== environmentPackage.agent.agentId ||
-    row.agent_session_id !== scope.agentSessionId ||
+    row.launch_id !== scope.launchId ||
     row.package_snapshot_id !== environmentPackage.snapshotId ||
     row.item_id !== item.id ||
     !row.started_at ||

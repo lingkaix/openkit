@@ -331,7 +331,7 @@ function expectOriginal(
     actor: { kind: 'user', id: userId },
     subject: null,
     agentId: null,
-    agentSessionId: null,
+    launchId: null,
     category: 'system',
     action,
     resource: `app-update:${requestId}`,

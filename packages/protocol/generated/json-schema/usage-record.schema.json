@@ -92,7 +92,7 @@
         }
       ]
     },
-    "agentSessionId": {
+    "launchId": {
       "default": null,
       "anyOf": [
         {
@@ -205,7 +205,7 @@
     "capabilityCallId",
     "requestId",
     "agentId",
-    "agentSessionId",
+    "launchId",
     "sourceIds",
     "category",
     "unit",

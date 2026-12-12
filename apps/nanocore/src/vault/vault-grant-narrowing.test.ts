@@ -113,13 +113,13 @@ describe('Vault grant narrowing', () => {
     const { db, grant: original, reference, workspaceId } = await fixture();
     try {
       const agentId = randomUUID();
-      const agentSessionId = allocateEntityId('as');
+      const launchId = allocateEntityId('as');
       const result = await narrowVaultGrant(db, {
         grantId: original.grantId,
         replacementGrantId: allocateEntityId('grant'),
         constraints: {
           targetAgentId: agentId,
-          targetAgentSessionId: agentSessionId,
+          targetLaunchId: launchId,
           targetCapabilityId: 'mcp.call-tool',
           allowedInjectionPaths: ['gateway-only'],
           expiresAt: '2099-01-01T00:00:00.000Z',
@@ -134,14 +134,14 @@ describe('Vault grant narrowing', () => {
         approvalId: original.approvalId,
         policyDecisionId: original.policyDecisionId,
         targetAgentId: agentId,
-        targetAgentSessionId: agentSessionId,
+        targetLaunchId: launchId,
         targetCapabilityId: 'mcp.call-tool',
         allowedInjectionPaths: ['gateway-only'],
       });
       const input = {
         environmentPackage: {
           snapshotId: randomUUID(),
-          scope: { workspaceId, agentSessionId },
+          scope: { workspaceId, launchId },
           agent: { agentId },
         },
         operation: 'mcp.call-tool' as const,

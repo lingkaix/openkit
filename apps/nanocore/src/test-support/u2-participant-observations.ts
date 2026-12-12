@@ -28,13 +28,13 @@ export async function withTestChargedParticipant(
 /** Reads all three S13 retirement projections in one admitted Native snapshot. */
 export function readIdleRetirementObservation(
   coreDb: CoreDb,
-  agentSessionId: string,
+  launchId: string,
   incarnationId: string,
   storageRef: string
 ) {
   return readAdmittedTestNanoHost(coreDb, (sqlite) => ({
     member: drizzle(sqlite).get(
-      sql`SELECT * FROM participant_launches WHERE sandbox_incarnation = ${incarnationId} AND agent_session_id = ${agentSessionId}`
+      sql`SELECT * FROM participant_launches WHERE sandbox_incarnation = ${incarnationId} AND launch_id = ${launchId}`
     ),
     storage: getWorkerStorageBinding({ sqlite }, { storageRef }),
     runtime: sqlite

@@ -567,7 +567,7 @@ describe('database setup', () => {
       expect(listColumnNames({ sqlite }, 'harness_handles')).toEqual([
         'harness_handle_id',
         'harness_instance_id',
-        'agent_session_id',
+        'launch_id',
         'workspace_id',
         'thread_id',
         'binding_compatibility_key',
@@ -596,7 +596,7 @@ describe('database setup', () => {
         'workspace_id',
         'thread_id',
         'turn_id',
-        'agent_session_id',
+        'launch_id',
         'package_snapshot_id',
         'backend_kind',
         'deployment_id',
@@ -650,7 +650,7 @@ describe('database setup', () => {
       sqlite
         .prepare(
           `INSERT INTO worker_backend_sessions (
-             attempt_id, workspace_id, thread_id, turn_id, agent_session_id,
+             attempt_id, workspace_id, thread_id, turn_id, launch_id,
              package_snapshot_id, backend_kind, deployment_id, backend_version,
              worker_image, placement,
              backend_session_id, origin_physical_epoch, staging_directory_ref, transient_provider_instance_id,
@@ -864,7 +864,7 @@ describe('database setup', () => {
         'turn_id',
         'item_id',
         'agent_id',
-        'agent_session_id',
+        'launch_id',
         'request_id',
         'source_ids_json',
         'capability_id',
@@ -895,7 +895,7 @@ describe('database setup', () => {
         'capability_call_id',
         'request_id',
         'agent_id',
-        'agent_session_id',
+        'launch_id',
         'source_ids_json',
         'category',
         'unit',

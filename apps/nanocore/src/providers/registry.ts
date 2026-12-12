@@ -46,7 +46,7 @@ export interface ProviderCredentialUseContext {
   /** Existing consuming Workspace audience when available. */
   readonly consumerWorkspaceId?: string;
   /** Existing consuming AgentSession when available. */
-  readonly agentSessionId?: string;
+  readonly launchId?: string;
   /** Existing capability call correlation when available. */
   readonly capabilityCallId?: string;
 }

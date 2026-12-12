@@ -379,7 +379,7 @@ describe('MCP definition review through real Pending and native admission', () =
       );
       expect(pkg.scope).toMatchObject({ workspaceId, threadId, turnId: turn.id });
       expect(controller.store.getTurnLineage(controller.store.getTurnById(turn.id))?.launchId).toBe(
-        pkg.scope.agentSessionId
+        pkg.scope.launchId
       );
       return { turn, pkg };
     };
@@ -589,7 +589,7 @@ describe('MCP definition review through real Pending and native admission', () =
         approvalKind: 'permission',
         requesterKind: 'worker',
         agentId: b.pkg.agent.agentId,
-        agentSessionId: b.pkg.scope.agentSessionId,
+        launchId: b.pkg.scope.launchId,
         responsibleUserId: actor.id,
         raisingTurnId: b.turn.id,
         claim: 'unclaimed',
@@ -851,7 +851,7 @@ describe('MCP definition review through real Pending and native admission', () =
           requesterKind: original.requesterKind,
           responsibleUserId: original.responsibleUserId,
           agentId: original.agentId,
-          agentSessionId: original.agentSessionId,
+          launchId: original.launchId,
           governedIntent: fault.intent,
           approval: {
             kind: 'permission',

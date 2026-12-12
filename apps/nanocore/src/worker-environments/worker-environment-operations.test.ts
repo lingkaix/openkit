@@ -189,7 +189,7 @@ async function createFixture(
     coreDb,
     {
       ...allocation,
-      agentSessionId: testEntityId('as', 'session_1'),
+      launchId: testEntityId('as', 'session_1'),
       authorizeContributor: () => true,
       deploymentId: 'deployment_1',
       layout: LAYOUT,
@@ -343,7 +343,7 @@ async function prepareConcurrentContributor(fixture: Fixture): Promise<() => Pro
     fixture.coreDb,
     {
       ...testVolumeAllocation(owner.target.physicalEpoch, NOW, 'sandbox_status'),
-      agentSessionId: testEntityId('as', 'session_status'),
+      launchId: testEntityId('as', 'session_status'),
       authorizeContributor: () => true,
       expectedRevision: fixture.binding.revision,
       layout: LAYOUT,
@@ -1065,7 +1065,7 @@ describe('Worker environment operations', () => {
           fixture.coreDb,
           {
             ...testVolumeAllocation(attachment.target.physicalEpoch, NOW, 'purge_revision_race'),
-            agentSessionId: testEntityId('as', 'purge-revision-race'),
+            launchId: testEntityId('as', 'purge-revision-race'),
             authorizeContributor: () => true,
             expectedRevision: baseline.revision,
             layout: baseline.layout,
@@ -1452,7 +1452,7 @@ describe('Worker environment operations', () => {
       fixture.coreDb,
       {
         ...testVolumeAllocation(owner.target.physicalEpoch, NOW, 'sandbox-binding-sibling'),
-        agentSessionId: testEntityId('as', 'session_sibling_hp28'),
+        launchId: testEntityId('as', 'session_sibling_hp28'),
         authorizeContributor: () => true,
         deploymentId: 'deployment_1',
         layout: LAYOUT,
@@ -2162,7 +2162,7 @@ describe('HP28 pending Worker environment purge recovery', () => {
       fixture.coreDb,
       {
         ...testVolumeAllocation(owner.target.physicalEpoch, NOW, 'sandbox_hp28_second'),
-        agentSessionId: testEntityId('as', 'session_hp28_second'),
+        launchId: testEntityId('as', 'session_hp28_second'),
         authorizeContributor: () => true,
         deploymentId: 'deployment_1',
         layout: LAYOUT,
@@ -2434,7 +2434,7 @@ describe('HP28 pending Worker environment purge recovery', () => {
         fixture.coreDb,
         {
           ...testVolumeAllocation(owner.target.physicalEpoch, NOW, `sandbox_hp28_${defect}`),
-          agentSessionId: testEntityId('as', `session_hp28_${defect}`),
+          launchId: testEntityId('as', `session_hp28_${defect}`),
           authorizeContributor: () => true,
           expectedRevision: fixture.binding.revision,
           layout: narrowedLayout,

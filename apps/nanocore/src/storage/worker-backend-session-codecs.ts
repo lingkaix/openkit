@@ -23,7 +23,7 @@ const buildLineage = z.object({
 });
 const identity = z
   .object({
-    agentSessionId: z.string(),
+    launchId: z.string(),
     backendKind: z.string(),
     backendSessionId: SandboxIncarnationIdSchema,
     deploymentId: z.string(),
@@ -94,7 +94,7 @@ export const ControlBackendSessionResultSchema = z.object({
   workspaceId: z.string(),
   threadId: z.string(),
   turnId: z.string(),
-  agentSessionId: z.string(),
+  launchId: z.string(),
   packageSnapshotId: z.string(),
   backendKind: z.string(),
   deploymentId: z.string(),

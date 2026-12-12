@@ -1,9 +1,9 @@
 import { z } from 'zod';
 import {
   AgentIdSchema,
-  AgentSessionIdSchema,
   CapabilityCallIdSchema,
   ItemIdSchema,
+  LaunchIdSchema,
   RequestIdSchema,
   ThreadIdSchema,
   TurnIdSchema,
@@ -165,7 +165,7 @@ const capabilityCallFieldsSchema = z.object({
   turnId: TurnIdSchema.nullable(),
   itemId: ItemIdSchema.nullable().default(null),
   agentId: AgentIdSchema.nullable().default(null),
-  agentSessionId: AgentSessionIdSchema.nullable(),
+  launchId: LaunchIdSchema.nullable(),
   packageSnapshotId: z.string().min(1).nullable().default(null),
   schemaSnapshotId: z.string().min(1).nullable().default(null),
   runtimeOriginRef: z

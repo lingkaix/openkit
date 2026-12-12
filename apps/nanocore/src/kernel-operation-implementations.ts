@@ -45,7 +45,7 @@ export function createKernelOperationImplementations(
           if (
             !userId ||
             !turn.agentId ||
-            dependencies.store!.getTurnLineage(turn)?.launchId !== context.lineage.agentSessionId
+            dependencies.store!.getTurnLineage(turn)?.launchId !== context.lineage.launchId
           )
             throw new KernelCommandError('access_denied', 'Workspace access denied.');
           // The responsible human's Thread grants never substitute for the executing Agent.
@@ -53,7 +53,7 @@ export function createKernelOperationImplementations(
             kind: 'agent',
             userId,
             agentId: turn.agentId,
-            processId: context.lineage.agentSessionId,
+            processId: context.lineage.launchId,
           };
         }
         const response = {

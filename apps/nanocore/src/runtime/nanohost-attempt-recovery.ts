@@ -93,7 +93,7 @@ function assertSessionMatchesAttempt(
   session: WorkerBackendSessionRecord,
   row: Pick<
     SchedulerExecutionAttemptRecord,
-    'attemptId' | 'workspaceId' | 'threadId' | 'turnId' | 'agentSessionId' | 'inputRef'
+    'attemptId' | 'workspaceId' | 'threadId' | 'turnId' | 'launchId' | 'inputRef'
   >
 ): void {
   if (
@@ -101,7 +101,7 @@ function assertSessionMatchesAttempt(
     session.workspaceId !== row.workspaceId ||
     session.threadId !== row.threadId ||
     session.turnId !== row.turnId ||
-    session.agentSessionId !== row.agentSessionId ||
+    session.launchId !== row.launchId ||
     session.packageSnapshotId !== row.inputRef
   ) {
     throw new Error(
@@ -121,7 +121,7 @@ function assertEnvironmentPackageMatchesSession(
     scope.workspaceId !== session.workspaceId ||
     scope.threadId !== session.threadId ||
     scope.turnId !== session.turnId ||
-    scope.agentSessionId !== session.agentSessionId ||
+    scope.launchId !== session.launchId ||
     environmentPackage.backend.preferred !== session.backendKind ||
     !runtimeImageMatchesBackendLineage(environmentPackage.runtime.image, session.backendLineage)
   ) {
@@ -206,7 +206,7 @@ function hasNanoHostAttemptNoExecutionEvidence(
       WHERE turn_id = ? AND (? IS NULL OR package_snapshot_id = ?) LIMIT 1`)
       .get(attempt.turnId, attempt.inputRef, attempt.inputRef) ||
     drizzle(sqlite).get(sql`SELECT 1 FROM harness_residency
-      WHERE agent_session_id = ${attempt.agentSessionId} OR occupied_turn_id = ${attempt.turnId} OR occupied_attempt_id = ${attempt.attemptId} LIMIT 1`)
+      WHERE launch_id = ${attempt.launchId} OR occupied_turn_id = ${attempt.turnId} OR occupied_attempt_id = ${attempt.attemptId} LIMIT 1`)
   );
 }
 

@@ -764,7 +764,7 @@ describe('Proposed Plan eligibility', () => {
       timestamp: at(),
     });
     await openNanoHostHarnessHandle(native.value.owner, {
-      agentSessionId: f.agent.id,
+      launchId: f.agent.id,
       bindingCompatibilityKey: 'c'.repeat(64),
       harnessHandleId: 'task-runtime-binding',
       effectiveSetupGeneration: 1,
@@ -779,7 +779,7 @@ describe('Proposed Plan eligibility', () => {
         workspaceId: f.scope.workspaceId,
         dbGeneration,
         sandboxRuntimeId,
-        agentSessionId: f.agent.id,
+        launchId: f.agent.id,
         agentId: f.agent.agentId,
         threadId: f.task.threadId,
         turnId: f.turn.id,
@@ -1403,7 +1403,7 @@ describe('Proposed Plan eligibility', () => {
           claim: 'unclaimed',
           ...(decision === 'granted' ? { disposition: null } : {}),
           requesterKind: f.pending.requesterKind,
-          agentSessionId: f.pending.agentSessionId,
+          launchId: f.pending.launchId,
           agentId: f.pending.agentId,
           governedIntent: f.pending.governedIntent,
           decidingActor: { kind: 'user', id: f.human.actor.userId },
@@ -2479,7 +2479,7 @@ describe('Public Goal command publication', () => {
       expect(request).toMatchObject({
         requesterKind: 'coordinator',
         agentId: 'goal-coordinator',
-        agentSessionId: null,
+        launchId: null,
         responsibleUserId: 'usr_00000000-0000-7000-8000-000000000001',
         state: 'pending',
       });
@@ -2489,7 +2489,7 @@ describe('Public Goal command publication', () => {
         status: 'completed',
         triggerActor: { kind: 'user', id: caller.actor.userId },
       });
-      expect(turn).not.toHaveProperty('agentSessionId');
+      expect(turn).not.toHaveProperty('launchId');
       expect(store.getTurnLineage(turn)?.launchId).toBeNull();
       const replay = await executeGoalOperation('goal.plan.propose', input, caller, store, db);
       expect(replay.versions).toHaveLength(1);

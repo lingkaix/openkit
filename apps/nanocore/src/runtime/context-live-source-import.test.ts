@@ -158,9 +158,9 @@ it('streams a complete admitted Turn ZIP into the live Context input without ret
       JSON.parse(readFileSync(join(contextRoot, 'sources/turn-inputs/0.txt'), 'utf8'))
     ).toMatchObject({ status: 'unavailable', reason: 'unsupported' });
 
-    const agentSessionId = allocateEntityId('as');
+    const launchId = allocateEntityId('as');
     const base = await resolveAgentEnvironmentPackage({
-      agentSessionId,
+      launchId,
       agentSetup: createTestAgentSetup(),
       backend: { kind: 'openshell' },
       captureCoverage: { scope: 'server', value: 'off' },
@@ -173,7 +173,7 @@ it('streams a complete admitted Turn ZIP into the live Context input without ret
       workspaceRoots: [],
     });
     const contextInput = buildWorkerContextPackageWorkspaceInput({
-      agentSessionId,
+      launchId,
       threadId: thread.id,
       turnId: turn.id,
       packageRootDigest: files.packageRootDigest,
@@ -214,7 +214,7 @@ it('streams a complete admitted Turn ZIP into the live Context input without ret
       ],
     };
     const imports = await prepareNanoHostContextPackageImports(environmentPackage, context);
-    const prefix = `${agentSessionId}/context/`;
+    const prefix = `${launchId}/context/`;
     const originalPath = `originals/537853f1b6f6c248c79ca42e5951b2902388a09005126d1ebf57eab7f566d40b`;
     const raw = imports.find(
       (entry) => entry.slot === 'context' && entry.relativePath === `${prefix}${originalPath}`

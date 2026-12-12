@@ -13,7 +13,7 @@ import {
 const workspaceId = allocateEntityId('ws');
 const grantId = allocateEntityId('grant');
 const vaultReferenceId = allocateEntityId('vault');
-const agentSessionId = allocateEntityId('as');
+const launchId = allocateEntityId('as');
 const capabilityCallId = allocateEntityId('cap');
 const auditEventId = allocateEntityId('aud');
 const policyDecisionId = allocateEntityId('pd');
@@ -28,7 +28,7 @@ const validGrant = {
   userId: null,
   subjectSummary: 'Codex worker runtime environment',
   targetAgentId: 'agent_codex',
-  targetAgentSessionId: agentSessionId,
+  targetLaunchId: launchId,
   targetCapabilityId: null,
   allowedInjectionPaths: ['runtime-env'],
   lifetime: 'agent-session' as const,
@@ -59,7 +59,7 @@ const validReceipt = {
   receiptId: 'rcpt_1',
   planId: 'plan_1',
   grantId,
-  agentSessionId,
+  launchId,
   capabilityCallId,
   backendSummary: 'Injected into worker runtime env',
   injectedAt: timestamp,

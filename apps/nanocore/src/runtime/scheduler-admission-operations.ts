@@ -224,7 +224,7 @@ export function createSchedulerAdmissionOperationImplementations(
           await terminalizeGovernedWorkerTurn({
             store,
             turnId: cancelled.turnId,
-            agentSessionId: null,
+            launchId: null,
             requestId: cancelled.requestId,
             completedAt: new Date().toISOString(),
             outcome: 'cancelled',

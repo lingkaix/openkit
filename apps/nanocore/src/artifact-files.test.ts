@@ -198,7 +198,7 @@ describe('exact Artifact file import and download', () => {
     const publication = reopened.getTurn(state.workspace.id, thread.id, turnId);
     expect(publication).toMatchObject({ status: 'completed', triggerActor: actor });
     expect(publication.agentId ?? null).toBeNull();
-    expect(publication.agentSessionId ?? null).toBeNull();
+    expect(publication.launchId ?? null).toBeNull();
     expect(publication.items).toContainEqual(
       expect.objectContaining({
         id: deriveEntityId('it', [artifactId, turnId]),

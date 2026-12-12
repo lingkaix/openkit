@@ -116,7 +116,7 @@ export type WorkerControlHeartbeatStatus = ProtocolWorkerControlHeartbeatStatus;
  */
 export interface WorkerControlRegistration {
   /** AgentSession registered with the control gateway. */
-  agentSessionId: string;
+  launchId: string;
   /** Package snapshot registered with the control gateway. */
   packageSnapshotId: string;
   /** Live-memory worker-control token delivered through the fixed bootstrap boundary. */
@@ -233,7 +233,7 @@ export interface WorkerControlSessionSnapshot {
   /** Turn currently executing inside the worker. */
   turnId: string;
   /** AgentSession that owns the sandbox-local worker process. */
-  agentSessionId: string;
+  launchId: string;
   /** Agent Environment Package snapshot that authorized the worker process. */
   packageSnapshotId: string;
   /** Latest heartbeat snapshot, if any. */
@@ -671,7 +671,7 @@ export class WorkerControlGateway {
 
     this.unregisterSession(environmentPackage.snapshotId);
     const snapshot: WorkerControlSessionSnapshot = {
-      agentSessionId: environmentPackage.scope.agentSessionId,
+      launchId: environmentPackage.scope.launchId,
       artifacts: [],
       capabilitySummaries: [],
       events: [],
@@ -700,7 +700,7 @@ export class WorkerControlGateway {
     this.sessionsBySnapshotId.set(environmentPackage.snapshotId, state);
 
     return {
-      agentSessionId: environmentPackage.scope.agentSessionId,
+      launchId: environmentPackage.scope.launchId,
       packageSnapshotId: environmentPackage.snapshotId,
       token,
       workerCapabilityToken,
@@ -803,7 +803,7 @@ export class WorkerControlGateway {
       cloneCanonicalEventRecord(WorkerCanonicalEventRecordReaderSchema.parse(event))
     );
     const snapshot: WorkerControlSessionSnapshot = {
-      agentSessionId: input.lineage.agentSessionId,
+      launchId: input.lineage.launchId,
       artifacts: [...(input.artifacts ?? [])].map((artifact) => ({ ...artifact })),
       capabilitySummaries: [...(input.capabilitySummaries ?? [])].map((summary) =>
         cloneCapabilitySummary(WorkerCapabilityCallSummaryReaderSchema.parse(summary))
@@ -1859,13 +1859,13 @@ export class WorkerControlGateway {
   /** Lists only live credential coordinates; event bodies and hashes remain in this owner. */
   public listCredentialRuns(): Pick<
     WorkerControlSessionSnapshot,
-    'workspaceId' | 'threadId' | 'turnId' | 'agentSessionId' | 'packageSnapshotId' | 'registeredAt'
+    'workspaceId' | 'threadId' | 'turnId' | 'launchId' | 'packageSnapshotId' | 'registeredAt'
   >[] {
     return [...this.sessionsBySnapshotId.values()].map(({ snapshot }) => ({
       workspaceId: snapshot.workspaceId,
       threadId: snapshot.threadId,
       turnId: snapshot.turnId,
-      agentSessionId: snapshot.agentSessionId,
+      launchId: snapshot.launchId,
       packageSnapshotId: snapshot.packageSnapshotId,
       registeredAt: snapshot.registeredAt,
     }));
@@ -1890,14 +1890,12 @@ export class WorkerControlGateway {
   /**
    * Reads a product-safe live session snapshot by AgentSession id.
    *
-   * @param agentSessionId AgentSession id bound to the worker.
+   * @param launchId AgentSession id bound to the worker.
    * @returns Session snapshot, or null when no session is registered.
    */
-  public getSessionSnapshotByAgentSessionId(
-    agentSessionId: string
-  ): WorkerControlSessionSnapshot | null {
+  public getSessionSnapshotByLaunchId(launchId: string): WorkerControlSessionSnapshot | null {
     for (const state of this.sessionsBySnapshotId.values()) {
-      if (state.snapshot.agentSessionId === agentSessionId) {
+      if (state.snapshot.launchId === launchId) {
         return cloneSnapshot(state.snapshot);
       }
     }
@@ -2348,7 +2346,7 @@ function lineageFromEnvironmentPackage(
   environmentPackage: AgentEnvironmentPackage
 ): WorkerControlLineage {
   return {
-    agentSessionId: environmentPackage.scope.agentSessionId,
+    launchId: environmentPackage.scope.launchId,
     packageSnapshotId: environmentPackage.snapshotId,
     requestId: environmentPackage.scope.requestId,
     threadId: environmentPackage.scope.threadId,
@@ -2369,7 +2367,7 @@ function sameLineage(left: WorkerControlLineage, right: WorkerControlLineage): b
     left.workspaceId === right.workspaceId &&
     left.threadId === right.threadId &&
     left.turnId === right.turnId &&
-    left.agentSessionId === right.agentSessionId &&
+    left.launchId === right.launchId &&
     left.packageSnapshotId === right.packageSnapshotId &&
     (left.requestId ?? null) === (right.requestId ?? null)
   );
@@ -2566,7 +2564,7 @@ function sameSessionLineage(left: WorkerControlLineage, right: WorkerControlLine
     left.workspaceId === right.workspaceId &&
     left.threadId === right.threadId &&
     left.turnId === right.turnId &&
-    left.agentSessionId === right.agentSessionId &&
+    left.launchId === right.launchId &&
     left.packageSnapshotId === right.packageSnapshotId
   );
 }

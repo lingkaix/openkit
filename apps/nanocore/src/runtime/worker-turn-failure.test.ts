@@ -116,7 +116,7 @@ async function seedHistoricalEvent(
 /** Runs the shared governed-worker failure projection. */
 async function projectFailure(store: FsStore) {
   return await terminalizeGovernedWorkerTurn({
-    agentSessionId: 'as_00000000-0000-770e-a08d-6c9479c1d1f5',
+    launchId: 'as_00000000-0000-770e-a08d-6c9479c1d1f5',
     completedAt: '2026-07-15T00:01:00.000Z',
     errorCode: 'worker_governance_restart_recovery',
     message: 'Worker execution stopped during NanoCore restart recovery.',
@@ -130,7 +130,7 @@ async function projectFailure(store: FsStore) {
 /** Runs the shared governed-worker interruption projection. */
 async function projectInterruption(store: FsStore) {
   return await terminalizeGovernedWorkerTurn({
-    agentSessionId: 'as_00000000-0000-770e-a08d-6c9479c1d1f5',
+    launchId: 'as_00000000-0000-770e-a08d-6c9479c1d1f5',
     completedAt: '2026-07-15T00:01:00.000Z',
     errorCode: 'worker_governance_restart_recovery',
     message: 'Worker execution was interrupted during NanoCore restart recovery.',
@@ -179,7 +179,7 @@ describe('governed worker turn failure projection', () => {
       evidence: { availability: 'partial', outputTruncated: false },
     } as const;
     await terminalizeGovernedWorkerTurn({
-      agentSessionId: 'as_00000000-0000-770e-a08d-6c9479c1d1f5',
+      launchId: 'as_00000000-0000-770e-a08d-6c9479c1d1f5',
       completedAt: '2026-09-22T00:00:01.000Z',
       errorCode: 'worker_governance_turn_failed',
       message: 'Repository HTTP refusal; attribution unavailable.',
@@ -496,7 +496,7 @@ describe('governed worker turn failure projection', () => {
 
       await expect(
         terminalizeGovernedWorkerTurn({
-          agentSessionId: 'as_00000000-0000-770e-a08d-6c9479c1d1f5',
+          launchId: 'as_00000000-0000-770e-a08d-6c9479c1d1f5',
           completedAt,
           errorCode,
           message: originalError.message,

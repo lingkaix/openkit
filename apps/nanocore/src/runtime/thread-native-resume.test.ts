@@ -110,7 +110,7 @@ it.each([
         ? await resolveAgentEnvironmentPackage({
             coreDb,
             agentSetup: createTestAgentSetup({ agentId: oldAgentId!, adapter: oldAdapter }),
-            agentSessionId: oldSessionId,
+            launchId: oldSessionId,
             triggerActor: actor,
             backend: { kind: 'openshell' },
             turn: oldTurn,
@@ -169,7 +169,7 @@ it.each([
         null,
         { status: 'pending', agentId: 'agent_opencode_server', executorKind: 'worker' }
       );
-      const agentSessionId = testEntityId('as', 'resume-next-opencode');
+      const launchId = testEntityId('as', 'resume-next-opencode');
       const attemptId = testEntityId('attempt', 'resume-next-attempt');
       const bindingRef = `fixture-binding:${turn.id}`;
       const target = await transitionTestNativeRuntimeTargetFields('allocate', coreDb, {
@@ -200,8 +200,8 @@ it.each([
       recordTestExecutionAttempt(coreDb, {
         entry,
         attemptId,
-        agentSessionId,
-        inputRef: `aepsnap_${turn.id}_${agentSessionId}`,
+        launchId,
+        inputRef: `aepsnap_${turn.id}_${launchId}`,
         bindingRef,
         sessionCompatibilityKey: 'fixture-compatibility',
         now: () => '2026-10-17T15:03:00.000Z',
@@ -219,9 +219,9 @@ it.each([
         validatePackage: async () => [],
         prepareHarnessContinuity: async () => 'absent',
         planSession: (pkg) => ({
-          agentSessionId: pkg.scope.agentSessionId,
+          launchId: pkg.scope.launchId,
           backendKind: 'openshell',
-          backendSessionId: testEntityId('sbxi', pkg.scope.agentSessionId),
+          backendSessionId: testEntityId('sbxi', pkg.scope.launchId),
           deploymentId: 'deployment_fake_executor',
           packageSnapshotId: pkg.snapshotId,
           runtimeTargetId: 'runtime-target-test',
@@ -262,7 +262,7 @@ it.each([
         const prepared = await executor.prepareLaunchForTurn(store, {
           turn: store.getTurnById(turn.id),
           turnInput: 'Try OpenCode again',
-          freshAgentSessionId: agentSessionId,
+          freshLaunchId: launchId,
           triggerActor: actor,
           agentSetup,
           workspaceCwd: '/workspace',
@@ -272,7 +272,7 @@ it.each([
       }
       await expect(
         executor.startTurn(store, turn.id, 'Try OpenCode again', {
-          agentSessionId,
+          launchId,
           attemptId,
           sandboxBindingRef: bindingRef,
           requestId: entry.requestId,

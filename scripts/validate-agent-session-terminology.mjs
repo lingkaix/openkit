@@ -362,8 +362,8 @@ test('classifies canonical names and encoded identifiers without false positives
   const allowed = [
     'AgentSession',
     'AgentSessions',
-    'agentSessionId',
-    'agent_session_id',
+    'launchId',
+    'launch_id',
     'AuthSession',
     'WorkerBackendSession',
     'NanoHost transport session',

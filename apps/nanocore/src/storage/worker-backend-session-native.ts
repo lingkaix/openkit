@@ -56,18 +56,18 @@ export function controlBackendSessionLanes(db: CoreDb, input: ControlBackendSess
   const row =
     input.kind === 'materializing'
       ? db.sqlite
-          .prepare(`SELECT turn_id, agent_session_id FROM scheduler_execution_attempts
+          .prepare(`SELECT turn_id, launch_id FROM scheduler_execution_attempts
         WHERE binding_ref = ? ORDER BY created_at DESC, attempt_id DESC LIMIT 1`)
           .get(input.sandboxBindingRef)
       : db.sqlite
-          .prepare(`SELECT turn_id, agent_session_id FROM scheduler_execution_attempts
+          .prepare(`SELECT turn_id, launch_id FROM scheduler_execution_attempts
         WHERE attempt_id = ?`)
           .get(input.attemptId);
-  const actual = row as { turn_id: string; agent_session_id: string | null } | undefined;
+  const actual = row as { turn_id: string; launch_id: string | null } | undefined;
   const lanes = new Set<string>();
   if (actual) {
     lanes.add(actual.turn_id);
-    if (actual.agent_session_id) lanes.add(`session:${actual.agent_session_id}`);
+    if (actual.launch_id) lanes.add(`session:${actual.launch_id}`);
   }
   return lanes;
 }

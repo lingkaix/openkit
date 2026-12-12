@@ -96,12 +96,10 @@ describe('native policy.write bounded Coordinator variant', () => {
 
   it('refuses replacement identity, lineage, grant authority and descriptive resource inputs', () => {
     const invalid = [
-      ...['goalId', 'workspaceId', 'turnId', 'agentSessionId', 'actor', 'taskLineage'].map(
-        (key) => ({
-          ...bounded,
-          [key]: 'model-selected',
-        })
-      ),
+      ...['goalId', 'workspaceId', 'turnId', 'launchId', 'actor', 'taskLineage'].map((key) => ({
+        ...bounded,
+        [key]: 'model-selected',
+      })),
       { ...bounded, grant: { ...grant, author: { kind: 'agent', id: 'other-worker' } } },
       { ...bounded, grant: { ...grant, effect: 'require_approval' } },
       { ...bounded, grant: { ...grant, scope: { ...grant.scope, resources: [] } } },

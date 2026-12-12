@@ -50,8 +50,8 @@ import { recordTestNativeRuntimeTarget } from '../test-support/native-environmen
 import { resolveAgentEnvironmentPackage } from '../test-support/prepared-agent-environment.js';
 import { schedulerFixtureInput } from '../test-support/scheduler-admissions.js';
 import { createTestCoreDb } from '../test-support/store.js';
-import { recordTestWorkspaceReviewMaterialization } from '../test-support/workspace-sync.js';
 import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
+import { recordTestWorkspaceReviewMaterialization } from '../test-support/workspace-sync.js';
 import { FileStorageAdmission } from './artifacts/file-admission.js';
 import {
   getControlStoreWorkerClient,
@@ -130,7 +130,7 @@ async function createNativeStageReviewFixture(name: string) {
     coreDb,
     captureCoverage: { scope: 'server', value: 'off' },
     agentSetup,
-    agentSessionId: testEntityId('as', `stage_review_${name}`),
+    launchId: testEntityId('as', `stage_review_${name}`),
     triggerActor: actor,
     backend: { kind: 'openshell' },
     requestId,
@@ -163,7 +163,7 @@ async function createNativeStageReviewFixture(name: string) {
   recordTestExecutionAttempt(coreDb, {
     entry,
     attemptId: testEntityId('attempt', `stage_review_${name}`),
-    agentSessionId: environmentPackage.scope.agentSessionId,
+    launchId: environmentPackage.scope.launchId,
     inputRef: environmentPackage.snapshotId,
     bindingRef: `stage-review:${name}`,
     sessionCompatibilityKey: 'fixture-stage-review',
@@ -435,7 +435,7 @@ async function createNativeStageReviewFixture(name: string) {
               : environmentPackage.scope.triggerActor.responsibleUserId,
         },
         agentId: environmentPackage.agent.agentId,
-        agentSessionId: environmentPackage.scope.agentSessionId,
+        launchId: environmentPackage.scope.launchId,
         requestId: fixture.requestId,
         threadId: environmentPackage.scope.threadId,
         turnId: environmentPackage.scope.turnId,
@@ -451,7 +451,7 @@ async function createNativeStageReviewFixture(name: string) {
         threadId: null,
         goalId: null,
         turnId: null,
-        agentSessionId: null,
+        launchId: null,
         backendType: null,
         sourceKind: 'workspace-sync-review',
         summary: `Workspace review staged: ${record.changeSet.changedPaths.length} changed path, strategy filesystem`,

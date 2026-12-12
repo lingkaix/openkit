@@ -370,7 +370,7 @@ describe('Workspace freeze public contract', () => {
             attemptId: allocateEntityId('attempt'),
             threadId,
             turnId,
-            agentSessionId: null,
+            launchId: null,
           },
           actions: [],
         },

@@ -351,7 +351,7 @@ function approvalRaise(
       authorizationContext: {
         threadId: 'th_00000000-0000-7000-8000-000000000001',
         turnId,
-        agentSessionId: null,
+        launchId: null,
         agentId: 'agent_demo',
         responsibleUserId: 'usr_00000000-0000-7000-8000-000000000001',
         packageDigest: null,
@@ -3062,7 +3062,7 @@ describe('pending requests', () => {
           authorizationContext: {
             threadId: other.id,
             turnId: otherTurn.id,
-            agentSessionId: null,
+            launchId: null,
             agentId: 'agent_demo',
             responsibleUserId: 'usr_00000000-0000-7000-8000-000000000001',
             packageDigest: null,

@@ -309,7 +309,7 @@ describe('security trigger service journal and off gate', () => {
             workspaceId: process.workspaceId,
             threadId: process.threadId,
             turnId: process.turnId,
-            agentSessionId: allocateEntityId('as'),
+            launchId: allocateEntityId('as'),
             packageSnapshotId: 'original-package',
           },
         }),

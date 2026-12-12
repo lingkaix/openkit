@@ -44,7 +44,7 @@ const original: WorkerBackendSessionRecord = {
   workspaceId: 'fixture-workspace',
   threadId: 'fixture-thread-a',
   turnId: 'fixture-turn-a',
-  agentSessionId: 'fixture-agent-session-a',
+  launchId: 'fixture-agent-session-a',
   packageSnapshotId: 'fixture-package-a',
   backendKind: 'nanohost',
   deploymentId: 'fixture-deployment',
@@ -72,7 +72,7 @@ const sibling: WorkerBackendSessionRecord = {
   attemptId: 'fixture-attempt-b',
   threadId: 'fixture-thread-b',
   turnId: 'fixture-turn-b',
-  agentSessionId: 'fixture-agent-session-b',
+  launchId: 'fixture-agent-session-b',
   packageSnapshotId: 'fixture-package-b',
   backendLineage: { imageRef: `sha256:${'f'.repeat(64)}` },
   sandboxBindingRef: 'fixture-sandbox-binding-b',
@@ -84,13 +84,13 @@ const sibling: WorkerBackendSessionRecord = {
 /** Seeds physical evidence using the extension schema without creating a Core attempt. */
 function seedNativeSessions(sqlite: Database.Database) {
   const insert = sqlite.prepare(`INSERT INTO worker_backend_sessions (
-    attempt_id, workspace_id, thread_id, turn_id, agent_session_id, package_snapshot_id,
+    attempt_id, workspace_id, thread_id, turn_id, launch_id, package_snapshot_id,
     backend_kind, deployment_id, backend_version, runtime_target_id, origin_physical_epoch,
     backend_lineage_json, sandbox_binding_ref, backend_session_id, staging_directory_ref,
     transient_provider_instance_id, workspace_handoff_state, state, physical_cleaned_at,
     created_at, updated_at
   ) VALUES (
-    @attemptId, @workspaceId, @threadId, @turnId, @agentSessionId, @packageSnapshotId,
+    @attemptId, @workspaceId, @threadId, @turnId, @launchId, @packageSnapshotId,
     @backendKind, @deploymentId, @backendVersion, @runtimeTargetId, @originPhysicalEpoch,
     @backendLineageJson, @sandboxBindingRef, @backendSessionId, @stagingDirectoryRef,
     @transientProviderInstanceId, @workspaceHandoffState, @state, @physicalCleanedAt,
@@ -257,7 +257,7 @@ it('matches only the original materialized RuntimeTarget generation for a first 
   const expected = {
     workspaceId: original.workspaceId,
     threadId: original.threadId,
-    agentSessionId: original.agentSessionId,
+    launchId: original.launchId,
     runtimeTargetId: original.runtimeTargetId,
     deploymentId: original.deploymentId,
     physicalEpoch: original.originPhysicalEpoch,
@@ -314,7 +314,7 @@ it('matches only the original materialized RuntimeTarget generation for a first 
     deadline: grant.deadline,
     threadId: expected.threadId,
     workspaceId: expected.workspaceId,
-    agentSessionId: expected.agentSessionId,
+    launchId: expected.launchId,
     harnessHandleId: bindingId,
     workerControlTokenHash: 'a'.repeat(64),
     inferenceTokenHash: 'b'.repeat(64),
@@ -356,7 +356,7 @@ it('matches only the original materialized RuntimeTarget generation for a first 
         { sqlite },
         {
           bindingCompatibilityKey: 'd'.repeat(64),
-          agentSessionId: expected.agentSessionId,
+          launchId: expected.launchId,
           harnessHandleId: bindingId,
           effectiveSetupGeneration: 1,
           harnessInstanceId: command.harnessInstanceId,
@@ -368,7 +368,7 @@ it('matches only the original materialized RuntimeTarget generation for a first 
       joinTestHarnessRun(sqlite, {
         workspaceId: expected.workspaceId,
         threadId: expected.threadId,
-        agentSessionId: expected.agentSessionId,
+        launchId: expected.launchId,
         attemptId: grant.attemptId,
         turnId: grant.turnId,
         sandboxRuntimeId: original.backendSessionId,

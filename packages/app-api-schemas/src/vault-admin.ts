@@ -1,6 +1,6 @@
 import {
   AgentIdSchema,
-  AgentSessionIdSchema,
+  LaunchIdSchema,
   VaultReferenceIdSchema,
   WorkspaceIdSchema,
 } from '@openkit/protocol';
@@ -182,7 +182,7 @@ const WorkspaceVaultGrantTargets = {
   targetAgentId: AgentIdSchema.superRefine((value, ctx) =>
     addRawSecretIssues(value, ctx, [])
   ).optional(),
-  targetAgentSessionId: AgentSessionIdSchema.superRefine((value, ctx) =>
+  targetLaunchId: LaunchIdSchema.superRefine((value, ctx) =>
     addRawSecretIssues(value, ctx, [])
   ).optional(),
   targetCapabilityId: z.enum(['mcp.list-tools', 'mcp.call-tool']).optional(),

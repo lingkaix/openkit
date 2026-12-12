@@ -1704,7 +1704,7 @@ describe('workspace export verifier', () => {
     };
     const workerPackage = await resolveAgentEnvironmentPackage({
       captureCoverage: { scope: 'server', value: 'off' },
-      agentSessionId: 'as_00000000-0000-7b98-8803-ea4242ad797b',
+      launchId: 'as_00000000-0000-7b98-8803-ea4242ad797b',
       agentSetup,
       backend: { kind: 'openshell' },
       requestId: 'req_1',
@@ -1774,7 +1774,7 @@ describe('workspace export verifier', () => {
           workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
           turnId: 'tu_00000000-0000-7b5c-9add-c4bfc5a04575',
           threadId: 'th_00000000-0000-7267-800d-a65e1b6a22d7',
-          agentSessionId: 'as_00000000-0000-7b98-8803-ea4242ad797b',
+          launchId: 'as_00000000-0000-7b98-8803-ea4242ad797b',
           agentId: 'agent_codex_host',
           packageId: workerPackage.packageId,
           runtimeKind: 'codex',

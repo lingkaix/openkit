@@ -296,7 +296,7 @@ export function assertTaskModeRuntimeProvenance(input) {
     calls.every(
       (call) =>
         call.threadId === transcriptEvidence.threadId &&
-        call.agentSessionId === transcriptEvidence.agentSessionId
+        call.launchId === transcriptEvidence.launchId
     ),
     'Worker Gateway calls did not match the authoritative runtime evidence lineage.'
   );
@@ -365,7 +365,7 @@ export function assertTaskModeRuntimeProvenance(input) {
  * Validates the trusted Task worker AEP used by the real provenance test.
  *
  * @param {{ aepRead: Record<string, any>, expectedGitCommit: string, expectedGitUrl: string, expectedImageRef: string, expectedProviderId: string, packageSnapshotId: string, turnId: string }} input AEP assertion input.
- * @returns {{ agentSessionId: string, backendKind: string, controlMode: string, imageRef: string, modelId: string, providerId: string, runtimeKind: string, snapshotId: string }} Product-safe AEP summary.
+ * @returns {{ launchId: string, backendKind: string, controlMode: string, imageRef: string, modelId: string, providerId: string, runtimeKind: string, snapshotId: string }} Product-safe AEP summary.
  */
 export function assertTaskModeAgentEnvironment(input) {
   assertNoRuntimeProvenanceLeak(input.aepRead);
@@ -433,7 +433,7 @@ export function assertTaskModeAgentEnvironment(input) {
     'Task Mode AEP Git source is incorrect.'
   );
   return {
-    agentSessionId: record.agentSessionId,
+    launchId: record.launchId,
     backendKind: record.backendKind,
     controlMode: snapshot.control.mode,
     imageRef: snapshot.runtime.image.ref,

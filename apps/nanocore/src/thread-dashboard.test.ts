@@ -937,8 +937,8 @@ describe('thread dashboard app API', () => {
         executorKind: 'worker',
       }
     );
-    const agentSessionId = testEntityId('as', queued.id);
-    const turn = admitTestWorkerTurn(store, queued, agentSessionId);
+    const launchId = testEntityId('as', queued.id);
+    const turn = admitTestWorkerTurn(store, queued, launchId);
     const artifact = await store.createArtifact({
       id: 'ar_00000000-0000-7ac7-b330-01ee34662a73',
       workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
@@ -977,7 +977,7 @@ describe('thread dashboard app API', () => {
     expect(res.status).toBe(200);
     const body = (await res.json()) as Record<string, unknown>;
     expect(body).not.toHaveProperty('activeSession');
-    expect(JSON.stringify(body)).not.toContain('agentSessionId');
+    expect(JSON.stringify(body)).not.toContain('launchId');
     expect(body).toMatchObject({
       thread: {
         id: thread.id,

@@ -689,7 +689,7 @@ export async function createNativeTaskAdmissionFixture(
       const body = HarnessCommandBodySchemas['session.inspect'].parse(command.body);
       if (body.adoption) {
         const { roster } = body.adoption;
-        const resident = bindings.get(command.harnessInstanceId)?.get(body.agentSessionId);
+        const resident = bindings.get(command.harnessInstanceId)?.get(body.launchId);
         if (
           !resident ||
           !['open', 'completed'].includes(resident.state) ||
@@ -858,9 +858,8 @@ export async function createNativeTaskAdmissionFixture(
               commandSettled = true;
               continue;
             }
-            const agentSessionId = command.body.agentSessionId;
-            if (typeof agentSessionId !== 'string')
-              throw new Error('Native command lacks Session.');
+            const launchId = command.body.launchId;
+            if (typeof launchId !== 'string') throw new Error('Native command lacks Session.');
             if (options.actualWorker) {
               turn = executions.get(String(command.body.turnId));
               const result = await options.actualWorker.handle(wire, integrationRef);
@@ -882,7 +881,7 @@ export async function createNativeTaskAdmissionFixture(
                   throw new Error('Actual Worker start lacks its unique entered Core execution.');
                 const product = turn.ownerStore.getTurnById(String(command.body.turnId));
                 turn.lineage = {
-                  agentSessionId,
+                  launchId,
                   packageSnapshotId: String(command.body.packageSnapshotId),
                   requestId: turn.context?.requestId ?? null,
                   workspaceId: workspaceIdForOwner(product.owner),
@@ -906,10 +905,10 @@ export async function createNativeTaskAdmissionFixture(
               harness = new Map();
               bindings.set(command.harnessInstanceId, harness);
             }
-            let binding = harness.get(agentSessionId);
+            let binding = harness.get(launchId);
             if (!binding && command.operation === 'session.open') {
               binding = { state: 'new', turnId: null, nativeHandleReady: false };
-              harness.set(agentSessionId, binding);
+              harness.set(launchId, binding);
             }
             if (!binding) throw new Error('Native command lacks its opened Session.');
             turn = executions.get(String(command.body.turnId ?? binding.turnId));
@@ -995,7 +994,7 @@ export async function createNativeTaskAdmissionFixture(
                 throw new Error('Native command lacks its actual Turn execution.');
               const product = turn.ownerStore.getTurnById(turnId);
               const nativeLineage: Lineage = {
-                agentSessionId,
+                launchId,
                 packageSnapshotId: String(command.body.packageSnapshotId),
                 requestId: turn.context?.requestId ?? null,
                 workspaceId: workspaceIdForOwner(product.owner),
@@ -1184,7 +1183,7 @@ export async function createNativeTaskAdmissionFixture(
      */
     async admitTurn(
       entry: ReturnType<typeof createSchedulerAdmissionEntry>,
-      input: { attemptId: string; agentSessionId: string; candidateAgentSessionId: string }
+      input: { attemptId: string; launchId: string; candidateLaunchId: string }
     ) {
       const configuration = options.readRuntimeConfig?.();
       if (!configuration) throw new Error('Native admission requires its runtime configuration.');
@@ -1211,7 +1210,7 @@ export async function createNativeTaskAdmissionFixture(
           : {}),
         createAttemptId: () =>
           selected === entry.queueEntryId ? input.attemptId : allocateEntityId('attempt'),
-        createAgentSessionId: () => input.candidateAgentSessionId,
+        createLaunchId: () => input.candidateLaunchId,
       });
       const cleanup = async () => {
         turn.completion.resolve();
@@ -1235,7 +1234,7 @@ export async function createNativeTaskAdmissionFixture(
             workspaceId,
             threadId,
             turnId,
-            agentSessionId: input.agentSessionId,
+            launchId: input.launchId,
             phase: 'open',
             disposition: 'accepted',
           });

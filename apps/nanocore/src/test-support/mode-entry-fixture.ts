@@ -953,7 +953,7 @@ export const independentTasksAdmissionOwnership: () => Promise<void> = async () 
       queuedDb.sqlite.close();
     }
     expect(second.state).toBe('queued');
-    expect(second.turn.agentSessionId ?? null).toBeNull();
+    expect(second.turn.launchId ?? null).toBeNull();
     expect(executor.launches).toBe(1);
     expect(listQueuedSchedulerAdmissionEntries(coreDb)).toEqual([
       expect.objectContaining({ turnId: second.turn.id, status: 'queued' }),

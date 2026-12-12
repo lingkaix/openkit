@@ -121,9 +121,9 @@ export function readIdleParticipantForRun(sqlite: Database.Database, input: Sand
   return drizzle(sqlite).get<{
     participantId: string;
     attemptId: string;
-    agentSessionId: string;
+    launchId: string;
   }>(sql`
-    SELECT p.participant_id AS participantId, p.attempt_id AS attemptId, b.agent_session_id AS agentSessionId
+    SELECT p.participant_id AS participantId, p.attempt_id AS attemptId, b.launch_id AS launchId
     FROM sandbox_participants p
     JOIN harness_handles b ON b.harness_handle_id=p.harness_handle_id
     WHERE p.workspace_id=${input.workspaceId} AND p.db_generation=${input.dbGeneration}

@@ -419,7 +419,7 @@ async function fixture() {
   resource.workspace = workspace;
   const timestamp = new Date().toISOString();
   const now = () => timestamp;
-  const agentSessionId = allocateEntityId('as');
+  const launchId = allocateEntityId('as');
   const admission = createSchedulerAdmissionEntry(core, {
     backendId: 'nanohost',
     queueEntryId: `queue:${turn.id}`,
@@ -436,8 +436,8 @@ async function fixture() {
   const attempt = recordTestExecutionAttempt(core, {
     entry: admission,
     attemptId: allocateEntityId('attempt'),
-    agentSessionId,
-    inputRef: `aepsnap_${turn.id}_${agentSessionId}`,
+    launchId,
+    inputRef: `aepsnap_${turn.id}_${launchId}`,
     bindingRef: sandboxBindingRef,
     sessionCompatibilityKey: 'b'.repeat(64),
     now,
@@ -523,7 +523,7 @@ async function fixture() {
   const pkg = await resolveAgentEnvironmentPackage({
     coreDb: core,
     agentSetup: setup,
-    agentSessionId,
+    launchId,
     backend: { kind: 'openshell' },
     captureCoverage: { scope: 'server', value: 'off' },
     turn,
@@ -578,7 +578,7 @@ async function fixture() {
   });
   await openNanoHostHarnessHandle(nanoHost, {
     bindingCompatibilityKey: 'b'.repeat(64),
-    agentSessionId,
+    launchId,
     harnessHandleId: bindingId,
     effectiveSetupGeneration: 1,
     harnessInstanceId,
@@ -594,7 +594,7 @@ async function fixture() {
     now,
   });
   const lineage = {
-    agentSessionId,
+    launchId,
     harnessHandleId: bindingId,
     workspaceId,
     threadId: thread.id,
@@ -657,7 +657,7 @@ async function fixture() {
         ownerScope: 'workspace',
         workspaceId,
         actor: pkg.scope.triggerActor,
-        agentSessionId,
+        launchId,
         grantId: grant.grantId,
         planId: plan.planId,
         receiptId,
@@ -726,7 +726,7 @@ async function fixture() {
           receiptId,
           planId: plan.planId,
           grantId: grant.grantId,
-          agentSessionId,
+          launchId,
           backendSummary: 'Modeled placement completed; real governed receipt.',
           injectedAt: new Date().toISOString(),
           expiresAt: grant.expiresAt,

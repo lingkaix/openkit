@@ -178,7 +178,7 @@ export async function createMeasurementEffectFixture(input: {
         const aep = await resolveAgentEnvironmentPackage({
           coreDb: input.coreDb,
           agentSetup: setup,
-          agentSessionId: protocol.allocateEntityId('as'),
+          launchId: protocol.allocateEntityId('as'),
           backend: { kind: 'openshell' },
           createdAt: turn.startedAt!,
           requestId: commandRequestId,
@@ -212,7 +212,7 @@ export async function createMeasurementEffectFixture(input: {
         const attempt = await recordTestExecutionAttempt(input.coreDb, {
           entry: admission,
           attemptId: protocol.allocateEntityId('attempt'),
-          agentSessionId: aep.scope.agentSessionId,
+          launchId: aep.scope.launchId,
           inputRef: aep.snapshotId,
           bindingRef: `r1603:${turn.id}`,
           sessionCompatibilityKey: 'r1603-echo',

@@ -38,7 +38,7 @@ export const ControlWorkerStorageResultSchema = z
     attachmentGeneration: revision,
     contributors: z.array(contributor),
     createdAt: identity,
-    currentAgentSessionId: z.string().nullable(),
+    reservationLaunchId: z.string().nullable(),
     currentSandboxBindingRef: z.string().nullable(),
     currentThreadId: z.string().nullable(),
     currentWorkSlotRef: z.string().nullable(),
@@ -89,7 +89,7 @@ const sandboxAllocation = z
   })
   .strict();
 const reservation = {
-  agentSessionId: identity,
+  launchId: identity,
   reuseWorkSlotRef: identity.optional(),
   runtimeTargetId: identity,
   sandboxBindingRef: identity,

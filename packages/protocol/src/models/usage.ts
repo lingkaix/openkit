@@ -1,9 +1,9 @@
 import { z } from 'zod';
 import {
   AgentIdSchema,
-  AgentSessionIdSchema,
   CapabilityCallIdSchema,
   ItemIdSchema,
+  LaunchIdSchema,
   RequestIdSchema,
   ThreadIdSchema,
   TurnIdSchema,
@@ -42,7 +42,7 @@ export const UsageRecordSchema = z.object({
   capabilityCallId: CapabilityCallIdSchema.nullable().default(null),
   requestId: RequestIdSchema.nullable().default(null),
   agentId: AgentIdSchema.nullable().default(null),
-  agentSessionId: AgentSessionIdSchema.nullable().default(null),
+  launchId: LaunchIdSchema.nullable().default(null),
   sourceIds: z.array(z.string().min(1)).default([]),
   category: z.enum(['llm', 'tool', 'runtime', 'storage', 'network']).default('runtime'),
   unit: UsageUnitSchema,

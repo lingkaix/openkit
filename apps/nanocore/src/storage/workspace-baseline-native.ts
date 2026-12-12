@@ -71,13 +71,13 @@ function continueUnfinishedBaseline(
   if (
     !predecessor ||
     predecessor.inputRef !== original.packageSnapshotId ||
-    predecessor.agentSessionId !== original.agentSessionId ||
+    predecessor.launchId !== original.launchId ||
     attempt.phase !== 'open' ||
     attempt.deadline !== null ||
     attempt.workspaceId !== identity.workspaceId ||
     attempt.threadId !== identity.threadId ||
     attempt.turnId !== identity.turnId ||
-    attempt.agentSessionId !== identity.agentSessionId ||
+    attempt.launchId !== identity.launchId ||
     attempt.inputRef !== identity.packageSnapshotId ||
     anchor.sandboxBindingRef !== attempt.bindingRef ||
     nanoHostIncarnationIdFromBackendSessionId(anchor.backendSessionId) !== identity.sandboxId
@@ -94,7 +94,7 @@ function continueUnfinishedBaseline(
     hold.scopeDigest !== identity.scopeDigest ||
     hold.runtimeTargetId !== anchor.runtimeTargetId ||
     hold.deploymentId !== anchor.deploymentId ||
-    hold.currentAgentSessionId !== identity.agentSessionId ||
+    hold.reservationLaunchId !== identity.launchId ||
     hold.currentThreadId !== identity.threadId ||
     hold.currentWorkSlotRef !== identity.workSlot ||
     hold.attachmentGeneration !== identity.attachmentGeneration

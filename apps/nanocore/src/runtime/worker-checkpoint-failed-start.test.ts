@@ -133,7 +133,7 @@ async function failedStart(entry: 'conversation' | 'direct', provenance = false)
     }),
     validatePackage: async () => [],
     planSession: (pkg) => ({
-      agentSessionId: pkg.scope.agentSessionId,
+      launchId: pkg.scope.launchId,
       backendKind: 'openshell',
       backendSessionId: testEntityId('sbxi', pkg.snapshotId),
       deploymentId: target.deploymentId,
@@ -310,7 +310,7 @@ async function failedStart(entry: 'conversation' | 'direct', provenance = false)
   ).toBe('pending');
   // Frozen T1: the materializer fails before the run reservation, so the Turn stays Queued.
   expect(store.getTurnById(turnId).status).toBe('pending');
-  expect(store.getTurnLineage(store.getTurnById(turnId))?.launchId).toBe(attempt.agentSessionId);
+  expect(store.getTurnLineage(store.getTurnById(turnId))?.launchId).toBe(attempt.launchId);
   await shutdownControlStoreWorkerClient();
   coreDb.sqlite.close();
   coreDb = openCoreDb(dataRoot);
@@ -559,14 +559,14 @@ describe('checkpoint-owned never-submitted failed start', () => {
       expect((f.pkg.snapshot.extensions.openkit as { turnInput: string }).turnInput).toBe(
         workerInputWithKnowledgeOverview(
           f.store.getTurnById(f.turnId).items.find((item) => item.type === 'user-message')!.text,
-          f.attempt.agentSessionId!
+          f.attempt.launchId!
         )
       );
       const core = f.coreDb.sqlite.serialize();
       await expect(f.classify()).resolves.toBe('complete');
       expect(f.store.getTurnById(f.turnId).status).toBe('failed');
       expect(f.store.getTurnLineage(f.store.getTurnById(f.turnId))?.launchId).toBe(
-        f.attempt.agentSessionId
+        f.attempt.launchId
       );
       expect(
         getWorkerCheckpoint(
@@ -615,7 +615,7 @@ describe('checkpoint-owned never-submitted failed start', () => {
             join(
               dirname(dirname(f.workspaceDb.sqlite.name)),
               'runtime/agent-sessions',
-              f.attempt.agentSessionId!,
+              f.attempt.launchId!,
               'aep-snapshots',
               `${f.attempt.inputRef}.json`
             ),
@@ -633,7 +633,7 @@ describe('checkpoint-owned never-submitted failed start', () => {
         }
         expect(f.store.getTurnById(f.turnId).status, String(failure)).toBe('failed');
         expect(f.store.getTurnLineage(f.store.getTurnById(f.turnId))?.launchId).toBe(
-          f.attempt.agentSessionId
+          f.attempt.launchId
         );
         expect(
           getWorkerCheckpoint(
@@ -658,7 +658,7 @@ describe('checkpoint-owned never-submitted failed start', () => {
               join(
                 dirname(dirname(f.workspaceDb.sqlite.name)),
                 'runtime/agent-sessions',
-                f.attempt.agentSessionId!,
+                f.attempt.launchId!,
                 'aep-snapshots',
                 `${f.attempt.inputRef}.json`
               ),
@@ -738,7 +738,7 @@ describe('checkpoint-owned never-submitted failed start', () => {
           await terminalizeGovernedWorkerTurn({
             store: f.store,
             turnId: f.turnId,
-            agentSessionId: f.attempt.agentSessionId,
+            launchId: f.attempt.launchId,
             requestId: f.checkpoint.requestId,
             completedAt: new Date().toISOString(),
             outcome: 'failed',
@@ -834,7 +834,7 @@ describe('checkpoint-owned never-submitted failed start', () => {
           }
           expect(f.store.getTurnById(f.turnId).status).toBe('failed');
           expect(f.store.getTurnLineage(f.store.getTurnById(f.turnId))?.launchId).toBe(
-            f.attempt.agentSessionId
+            f.attempt.launchId
           );
           expect(
             f.store.getTurnEvents(f.turnId).filter((event) => event.event === 'turn.completed')
@@ -874,7 +874,7 @@ describe('checkpoint-owned never-submitted failed start', () => {
             expect(nativeTerminalRows(f.workspaceDb)).toEqual(before);
             expect(f.store.getTurnById(f.turnId).status).toBe('pending');
             expect(f.store.getTurnLineage(f.store.getTurnById(f.turnId))?.launchId).toBe(
-              f.attempt.agentSessionId
+              f.attempt.launchId
             );
             expect(f.store.getTurnEvents(f.turnId)).toEqual(beforeEvents);
           } finally {
@@ -1059,7 +1059,7 @@ describe('checkpoint-owned never-submitted failed start', () => {
           row.attempt_id = testEntityId('attempt', 'later-attempt');
           if (gap === 'later-busy-equal-time') {
             row.terminal_cause = 'backend-busy';
-            row.agent_session_id = null;
+            row.launch_id = null;
             row.input_ref = null;
             row.binding_ref = null;
           } else row.created_at = new Date(Date.now() + 1000).toISOString();
@@ -1097,7 +1097,7 @@ describe('checkpoint-owned never-submitted failed start', () => {
           await openNanoHostHarnessHandle(nativeStorage.owner, {
             harnessHandleId: 'pending-binding',
             harnessInstanceId: 'harness',
-            agentSessionId: f.attempt.agentSessionId!,
+            launchId: f.attempt.launchId!,
             workspaceId: f.attempt.workspaceId,
             threadId: f.checkpoint.threadId,
             effectiveSetupGeneration: 1,
@@ -1108,8 +1108,8 @@ describe('checkpoint-owned never-submitted failed start', () => {
             await seedAdmittedTestNanoHost(f.coreDb, (sqlite) => {
               const result = sqlite
                 .prepare(`UPDATE harness_handles SET native_handle_state='ready',
-                native_handle_digest=? WHERE harness_handle_id=? AND agent_session_id=?`)
-                .run('a'.repeat(64), 'pending-binding', f.attempt.agentSessionId);
+                native_handle_digest=? WHERE harness_handle_id=? AND launch_id=?`)
+                .run('a'.repeat(64), 'pending-binding', f.attempt.launchId);
               expect(result.changes).toBe(1);
             });
           }
@@ -1178,7 +1178,7 @@ describe('checkpoint-owned never-submitted failed start', () => {
           await terminalizeGovernedWorkerTurn({
             store: f.store,
             turnId: f.turnId,
-            agentSessionId: f.attempt.agentSessionId,
+            launchId: f.attempt.launchId,
             requestId: f.checkpoint.requestId,
             completedAt: new Date().toISOString(),
             outcome: 'failed',
@@ -1210,12 +1210,12 @@ describe('checkpoint-owned never-submitted failed start', () => {
           await seedAdmittedTestNanoHost(f.coreDb, (sqlite) => {
             sqlite
               .prepare(
-                `INSERT INTO worker_control_records (workspace_id, thread_id, turn_id, agent_session_id, package_snapshot_id, request_id, operation, record_key, record_json, accepted_at) VALUES ('ws_00000000-0000-7000-8000-000000000001', ?, ?, ?, ?, ?, 'final_status', 'original-final', '{}', ?)`
+                `INSERT INTO worker_control_records (workspace_id, thread_id, turn_id, launch_id, package_snapshot_id, request_id, operation, record_key, record_json, accepted_at) VALUES ('ws_00000000-0000-7000-8000-000000000001', ?, ?, ?, ?, ?, 'final_status', 'original-final', '{}', ?)`
               )
               .run(
                 f.checkpoint.threadId,
                 f.turnId,
-                f.attempt.agentSessionId,
+                f.attempt.launchId,
                 f.attempt.inputRef,
                 f.checkpoint.requestId,
                 f.attempt.createdAt

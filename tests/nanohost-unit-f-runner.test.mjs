@@ -76,7 +76,7 @@ const publicIdentity = {
 const privateAttemptId = 'attempt-0198-full-unique-id';
 const instrumentDigest = digest('unit-f-runner-instrument');
 const privateLineage = Object.freeze({
-  agentSessionId: 'agent-session-full-unique-id',
+  launchId: 'agent-session-full-unique-id',
   backendSessionId: 'backend-session-full-unique-id',
   attemptId: 'lease-full-unique-id',
   turnId: 'turn-full-unique-id',
@@ -560,7 +560,7 @@ test('sequences one complete F1 restart and derives lineage and proof from owner
   const result = await sequenceNanoHostF1(fixture.ports);
 
   assert.deepEqual(result.lineage, {
-    agentSessionId: fixture.lineage.agentSessionId,
+    launchId: fixture.lineage.launchId,
     backendSessionId: 'backend-f1',
     attemptId: 'lease-f1',
     turnId: fixture.lineage.turnId,
@@ -721,7 +721,7 @@ function sequencedBlockedFixture(scenarioId) {
     targetId: 'runtime-target-unit-f',
   };
   const lineage = {
-    agentSessionId: 'agent-session-blocked',
+    launchId: 'agent-session-blocked',
     packageSnapshotId: 'snapshot-blocked',
     requestId: 'task-request-unit-f',
     threadId: 'thread-blocked',
@@ -773,7 +773,7 @@ function sequencedBlockedFixture(scenarioId) {
   const ownerBefore = {
     backends: [
       {
-        agentSessionId: lineage.agentSessionId,
+        launchId: lineage.launchId,
         backendSessionId,
         packageSnapshotId: lineage.packageSnapshotId,
         runtimeTargetId: runtimeTarget.targetId,
@@ -782,7 +782,7 @@ function sequencedBlockedFixture(scenarioId) {
     ],
     attempts: [
       {
-        agentSessionId: lineage.agentSessionId,
+        launchId: lineage.launchId,
         attemptId: 'lease-blocked',
         inputRef: lineage.packageSnapshotId,
         phase: 'closing',
@@ -1058,7 +1058,7 @@ for (const scenarioId of ['F2', 'F3', 'F4']) {
         : fixture.actions.find((action) => action.startsWith('signal:'));
 
     assert.deepEqual(result.lineage, {
-      agentSessionId: fixture.lineage.agentSessionId,
+      launchId: fixture.lineage.launchId,
       backendSessionId: fixture.backendSessionId,
       attemptId: 'lease-blocked',
       turnId: fixture.lineage.turnId,
@@ -1554,7 +1554,7 @@ test('does not start a first-fence successor when cleanup proof fails', async ()
 
 function f1ContinuationEvidence() {
   const lineage = {
-    agentSessionId: 'agent-session-f1',
+    launchId: 'agent-session-f1',
     packageSnapshotId: 'snapshot-f1',
     requestId: 'request-f1',
   };
@@ -1592,7 +1592,7 @@ function f1ContinuationEvidence() {
   const snapshot = (sequences, attemptSequence, projectionOwners, overrides = {}) => ({
     backends: [
       {
-        agentSessionId: lineage.agentSessionId,
+        launchId: lineage.launchId,
         backendSessionId: 'backend-f1',
         packageSnapshotId: lineage.packageSnapshotId,
       },
@@ -1601,7 +1601,7 @@ function f1ContinuationEvidence() {
     finalStatus: null,
     attempts: [
       {
-        agentSessionId: lineage.agentSessionId,
+        launchId: lineage.launchId,
         lastWorkerSequence: attemptSequence,
         attemptId: 'lease-f1',
         phase: 'open',
@@ -1661,7 +1661,7 @@ function f1ContinuationEvidence() {
     finalStatus: { sequence: 5, status: 'completed' },
     attempts: [
       {
-        agentSessionId: lineage.agentSessionId,
+        launchId: lineage.launchId,
         lastWorkerSequence: 1,
         attemptId: 'lease-f1',
         phase: 'open',
@@ -1963,7 +1963,7 @@ test('adjudicates the exact four Unit F scenarios and one aggregate from complet
   for (const scenario of result.scenarios) {
     assert.deepEqual(scenario.observations, contracts[scenario.id]);
     assert.equal(scenario.baseline.pre, scenario.baseline.post);
-    assert.equal(scenario.lineage.agentSession, digest(privateLineage.agentSessionId));
+    assert.equal(scenario.lineage.agentSession, digest(privateLineage.launchId));
     assert.equal(scenario.lineage.backendSession, digest(privateLineage.backendSessionId));
     assert.equal(scenario.lineage.attempt, digest(privateLineage.attemptId));
     assert.equal(scenario.lineage.turn, digest(privateLineage.turnId));

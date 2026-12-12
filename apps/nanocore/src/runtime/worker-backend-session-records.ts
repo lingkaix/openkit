@@ -131,7 +131,7 @@ export function workerBackendImageIdentity(lineage: WorkerBackendLineage): strin
 
 /** Pre-effect identity owned by one execution attempt and RuntimeTarget. */
 export interface WorkerBackendSessionIdentity {
-  readonly agentSessionId: string;
+  readonly launchId: string;
   readonly backendKind: string;
   readonly backendSessionId: string;
   readonly deploymentId: string;
@@ -152,7 +152,7 @@ export interface WorkerBackendSessionRecord {
   /** Turn lineage id. */
   readonly turnId: string;
   /** AgentSession lineage id. */
-  readonly agentSessionId: string;
+  readonly launchId: string;
   /** Agent environment package snapshot id. */
   readonly packageSnapshotId: string;
   /** Physical backend family. */
@@ -257,7 +257,7 @@ interface WorkerBackendSessionRow {
   readonly workspace_id: string;
   readonly thread_id: string;
   readonly turn_id: string;
-  readonly agent_session_id: string;
+  readonly launch_id: string;
   readonly package_snapshot_id: string;
   readonly backend_kind: string;
   readonly deployment_id: string;
@@ -283,7 +283,7 @@ interface WorkerBackendSessionAttemptRow {
   readonly workspace_id: string;
   readonly thread_id: string;
   readonly turn_id: string;
-  readonly agent_session_id: string;
+  readonly launch_id: string;
   readonly input_ref: string;
   readonly phase: string;
   readonly deadline: string | null;
@@ -301,7 +301,7 @@ type MaterializingNanoHostAttempt = Pick<
   | 'workspaceId'
   | 'threadId'
   | 'turnId'
-  | 'agentSessionId'
+  | 'launchId'
   | 'inputRef'
   | 'bindingRef'
   | 'phase'
@@ -396,7 +396,7 @@ export function recordWorkerBackendSessionMaterializing(
       (original.backendId !== 'nanohost' ||
         original.bindingRef !== input.sandboxBindingRef ||
         original.operationId !== null ||
-        !original.agentSessionId ||
+        !original.launchId ||
         !original.inputRef)
     )
       throw new BackendSessionRefusal('Native materialization has no exact Core preparation.');
@@ -407,7 +407,7 @@ export function recordWorkerBackendSessionMaterializing(
           workspace_id: original.workspaceId,
           thread_id: original.threadId,
           turn_id: original.turnId,
-          agent_session_id: original.agentSessionId!,
+          launch_id: original.launchId!,
           input_ref: original.inputRef!,
           phase: original.phase,
           deadline: original.deadline,
@@ -418,17 +418,17 @@ export function recordWorkerBackendSessionMaterializing(
       : (() => {
           // A shared binding is not an attempt selector. Require the exact live materializing member.
           const matches = coreDb.sqlite
-            .prepare(`SELECT attempt_id, workspace_id, thread_id, turn_id, agent_session_id,
+            .prepare(`SELECT attempt_id, workspace_id, thread_id, turn_id, launch_id,
               input_ref, phase, deadline, heartbeat_deadline, startup_deadline, last_accepted_heartbeat_at
               FROM scheduler_execution_attempts WHERE binding_ref=? AND workspace_id=?
-              AND thread_id=? AND turn_id=? AND agent_session_id=? AND input_ref=? AND phase='open'
+              AND thread_id=? AND turn_id=? AND launch_id=? AND input_ref=? AND phase='open'
               LIMIT 2`)
             .all(
               input.sandboxBindingRef,
               input.lineage.workspaceId,
               input.lineage.threadId,
               input.lineage.turnId,
-              input.identity.agentSessionId,
+              input.identity.launchId,
               input.identity.packageSnapshotId
             ) as WorkerBackendSessionAttemptRow[];
           return matches.length === 1 ? matches[0] : undefined;
@@ -489,7 +489,7 @@ export function recordWorkerBackendSessionMaterializing(
     owner.sqlite
       .prepare(
         `INSERT INTO worker_backend_sessions (
-           attempt_id, workspace_id, thread_id, turn_id, agent_session_id,
+           attempt_id, workspace_id, thread_id, turn_id, launch_id,
            package_snapshot_id, backend_kind, deployment_id, backend_version,
            backend_session_id, runtime_target_id, origin_physical_epoch, backend_lineage_json, sandbox_binding_ref,
            staging_directory_ref, transient_provider_instance_id,
@@ -501,7 +501,7 @@ export function recordWorkerBackendSessionMaterializing(
         input.lineage.workspaceId,
         input.lineage.threadId,
         input.lineage.turnId,
-        input.identity.agentSessionId,
+        input.identity.launchId,
         input.identity.packageSnapshotId,
         input.identity.backendKind,
         input.identity.deploymentId,
@@ -521,7 +521,7 @@ export function recordWorkerBackendSessionMaterializing(
       pinNanoHostOriginalReservation(owner, coreDb, {
         attemptId,
         workspaceId: lease.workspace_id,
-        agentSessionId: lease.agent_session_id,
+        launchId: lease.launch_id,
         threadId: lease.thread_id,
         runtimeTargetId: input.identity.runtimeTargetId,
         incarnationId: computeOnly.incarnationId,
@@ -670,7 +670,7 @@ export function markWorkerBackendWorkspaceHandoffComplete(
 export interface NanoHostSubmissionPlacement {
   readonly workspaceId: string;
   readonly threadId: string;
-  readonly agentSessionId: string;
+  readonly launchId: string;
   readonly runtimeTargetId: string;
   readonly identityId: string;
   readonly deploymentId: string;
@@ -728,7 +728,7 @@ function readCurrentSubmitPlacement(
     session.packageSnapshotId !== grant.inputRef ||
     session.sandboxBindingRef !== grant.bindingRef ||
     session.turnId !== grant.turnId ||
-    session.agentSessionId !== expected.agentSessionId ||
+    session.launchId !== expected.launchId ||
     session.threadId !== expected.threadId ||
     session.workspaceId !== expected.workspaceId ||
     session.runtimeTargetId !== expected.runtimeTargetId ||
@@ -813,7 +813,7 @@ export function readNanoHostWorkerLease(
   lineage: {
     readonly workspaceId: string;
     readonly threadId: string;
-    readonly agentSessionId: string;
+    readonly launchId: string;
   }
 ) {
   const session = getWorkerBackendSession(owner, grant.attemptId);
@@ -821,7 +821,7 @@ export function readNanoHostWorkerLease(
     !session ||
     session.workspaceId !== lineage.workspaceId ||
     session.threadId !== lineage.threadId ||
-    session.agentSessionId !== lineage.agentSessionId
+    session.launchId !== lineage.launchId
   )
     return null;
   const binding = readNanoHostWorkerRouteBinding(owner, grant);
@@ -881,7 +881,7 @@ export function bindNanoHostWorkerRoutes(
       AND h.lifecycle_state = 'open' AND h.drain_state = 'accepting'
       AND h.operation = 'turn.start' AND h.operation_state = 'queued'
       AND h.operation_id = ${command.operationId} AND h.operation_sequence = ${command.sequence}
-      AND b.workspace_id = ${placement.workspaceId} AND b.thread_id = ${placement.threadId} AND b.agent_session_id = ${placement.agentSessionId}
+      AND b.workspace_id = ${placement.workspaceId} AND b.thread_id = ${placement.threadId} AND b.launch_id = ${placement.launchId}
       AND b.schema_version = 1 AND b.participant_state='claimed' AND b.occupied_turn_id IS NULL AND b.run_occurrence_id=${grant.attemptId}
       AND s.runtime_target_id = ${placement.runtimeTargetId} AND s.origin_physical_epoch = ${placement.physicalEpoch}
       AND s.lifecycle_state = 'open' AND s.health_state = 'ready'
@@ -902,7 +902,7 @@ export function bindNanoHostWorkerRoutes(
     body.deadline !== grant.deadline ||
     body.workspaceId !== placement.workspaceId ||
     body.threadId !== placement.threadId ||
-    body.agentSessionId !== placement.agentSessionId ||
+    body.launchId !== placement.launchId ||
     body.harnessHandleId !== row.bindingId
   )
     throw new BackendSessionRefusal(
@@ -1001,7 +1001,7 @@ function selectWorkerBackendSession(
 
 /** Returns the canonical worker backend session select projection. */
 function workerBackendSessionSelectSql(): string {
-  return `SELECT schema_version AS schemaVersion, attempt_id, workspace_id, thread_id, turn_id, agent_session_id,
+  return `SELECT schema_version AS schemaVersion, attempt_id, workspace_id, thread_id, turn_id, launch_id,
                  package_snapshot_id, backend_kind, deployment_id, backend_version,
                  backend_session_id, runtime_target_id, origin_physical_epoch, backend_lineage_json, sandbox_binding_ref,
                  staging_directory_ref, transient_provider_instance_id, workspace_handoff_state,
@@ -1018,7 +1018,7 @@ function attemptMatchesInput(
     lease.workspace_id === input.lineage.workspaceId &&
     lease.thread_id === input.lineage.threadId &&
     lease.turn_id === input.lineage.turnId &&
-    lease.agent_session_id === input.identity.agentSessionId &&
+    lease.launch_id === input.identity.launchId &&
     lease.input_ref === input.identity.packageSnapshotId
   );
 }
@@ -1033,7 +1033,7 @@ function workerBackendSessionMatchesInput(
     record.workspaceId === input.lineage.workspaceId &&
     record.threadId === input.lineage.threadId &&
     record.turnId === input.lineage.turnId &&
-    record.agentSessionId === input.identity.agentSessionId &&
+    record.launchId === input.identity.launchId &&
     record.packageSnapshotId === input.identity.packageSnapshotId &&
     record.backendKind === input.identity.backendKind &&
     record.deploymentId === input.identity.deploymentId &&
@@ -1056,7 +1056,7 @@ function mapWorkerBackendSessionRow(row: WorkerBackendSessionRow): WorkerBackend
     workspaceId: row.workspace_id,
     threadId: row.thread_id,
     turnId: row.turn_id,
-    agentSessionId: row.agent_session_id,
+    launchId: row.launch_id,
     packageSnapshotId: row.package_snapshot_id,
     backendKind: row.backend_kind,
     deploymentId: row.deployment_id,
@@ -1115,7 +1115,7 @@ export function pinNanoHostOriginalReservation(
   input: {
     readonly attemptId: string;
     readonly workspaceId: string;
-    readonly agentSessionId: string;
+    readonly launchId: string;
     readonly threadId: string;
     readonly runtimeTargetId: string;
     readonly incarnationId: string;
@@ -1129,14 +1129,14 @@ export function pinNanoHostOriginalReservation(
   const anchor = requireWorkerBackendSession(owner, input.attemptId);
   const attempt = coreDb.sqlite
     .prepare(`SELECT 1 FROM scheduler_execution_attempts WHERE attempt_id = ? AND phase = 'open'
-      AND workspace_id = ? AND thread_id = ? AND turn_id = ? AND agent_session_id = ?
+      AND workspace_id = ? AND thread_id = ? AND turn_id = ? AND launch_id = ?
       AND binding_ref = ? AND input_ref = ?`)
     .get(
       anchor.attemptId,
       anchor.workspaceId,
       anchor.threadId,
       anchor.turnId,
-      anchor.agentSessionId,
+      anchor.launchId,
       anchor.sandboxBindingRef,
       anchor.packageSnapshotId
     );
@@ -1147,7 +1147,7 @@ export function pinNanoHostOriginalReservation(
         input.attachment.volumeGeneration !== input.attachment.attachmentGeneration)) ||
     anchor.state !== 'materializing' ||
     anchor.workspaceId !== input.workspaceId ||
-    anchor.agentSessionId !== input.agentSessionId ||
+    anchor.launchId !== input.launchId ||
     anchor.threadId !== input.threadId ||
     anchor.runtimeTargetId !== input.runtimeTargetId
   )
@@ -1363,7 +1363,7 @@ export function retireOrphanWorkerBackendSession(
     workspaceId: session.workspaceId,
     threadId: session.threadId,
     turnId: session.turnId,
-    agentSessionId: session.agentSessionId,
+    launchId: session.launchId,
   });
   return session;
 }

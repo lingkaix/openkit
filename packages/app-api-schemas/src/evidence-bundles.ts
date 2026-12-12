@@ -1,9 +1,4 @@
-import {
-  AgentSessionIdSchema,
-  ThreadIdSchema,
-  TurnIdSchema,
-  WorkspaceIdSchema,
-} from '@openkit/protocol';
+import { LaunchIdSchema, ThreadIdSchema, TurnIdSchema, WorkspaceIdSchema } from '@openkit/protocol';
 import { z } from 'zod';
 
 /** Product-safe reference to evidence material included in an evidence bundle. */
@@ -22,7 +17,7 @@ export const EvidenceBundleRecordSchema = z
     threadId: ThreadIdSchema.nullable(),
     goalId: z.string().min(1).nullable(),
     turnId: TurnIdSchema.nullable(),
-    agentSessionId: AgentSessionIdSchema.nullable(),
+    launchId: LaunchIdSchema.nullable(),
     backendType: z.string().min(1).nullable(),
     sourceKind: z.string().min(1),
     summary: z.string().min(1),

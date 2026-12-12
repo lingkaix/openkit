@@ -82,7 +82,7 @@ function workerAuthority(dataRoot: string, turnId: string) {
   recordTestExecutionAttempt(coreDb, {
     entry,
     attemptId: testEntityId('attempt', 'lease_test'),
-    agentSessionId: testEntityId('as', 'session_demo'),
+    launchId: testEntityId('as', 'session_demo'),
     inputRef: 'package_test',
     bindingRef: 'binding_test',
     sessionCompatibilityKey: 'generative-test',
@@ -136,7 +136,7 @@ describe('openkit-generative MCP', () => {
         workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
         threadId: 'th_00000000-0000-7000-8000-000000000001',
         turnId: turn.id,
-        agentSessionId: testEntityId('as', 'session_demo'),
+        launchId: testEntityId('as', 'session_demo'),
         triggerActor: { kind: 'user' as const, id: 'usr_00000000-0000-7000-8000-000000000001' },
       },
     };
@@ -275,7 +275,7 @@ describe('openkit-generative MCP', () => {
         workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
         threadId: 'th_00000000-0000-7000-8000-000000000001',
         turnId: turn.id,
-        agentSessionId: testEntityId('as', 'session_demo'),
+        launchId: testEntityId('as', 'session_demo'),
         triggerActor: { kind: 'user' as const, id: 'usr_00000000-0000-7000-8000-000000000001' },
       },
     };

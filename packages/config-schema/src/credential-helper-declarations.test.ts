@@ -63,7 +63,7 @@ function gatewayPackage(declarations: unknown[] = []) {
       workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
       threadId: THREAD,
       turnId: TURN,
-      agentSessionId: SESSION,
+      launchId: SESSION,
       triggerActor: { kind: 'user', id: 'usr_00000000-0000-7e68-be9b-ac7521cb7be0' },
     },
     agent: {

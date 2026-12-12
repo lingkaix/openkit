@@ -24,7 +24,7 @@ export interface PromptCacheKeyScope {
   /** Thread that owns the request, when known. */
   readonly threadId?: string;
   /** AgentSession that owns the request, when known. */
-  readonly agentSessionId?: string;
+  readonly launchId?: string;
   /** Client or app session that owns the request, when known. */
   readonly sessionId?: string;
 }
@@ -158,7 +158,7 @@ interface MutableOpenKitMetadataScope {
   promptCacheKey?: string;
   workspaceId?: string;
   threadId?: string;
-  agentSessionId?: string;
+  launchId?: string;
   sessionId?: string;
 }
 
@@ -177,7 +177,7 @@ function readOpenKitMetadataScope(metadata: unknown): OpenKitMetadataScope {
   const promptCacheKey = readNonEmptyString(record.promptCacheKey);
   const workspaceId = readNonEmptyString(record.workspaceId);
   const threadId = readNonEmptyString(record.threadId);
-  const agentSessionId = readNonEmptyString(record.agentSessionId);
+  const launchId = readNonEmptyString(record.launchId);
   const sessionId = readNonEmptyString(record.sessionId);
   const output: MutableOpenKitMetadataScope = {};
 
@@ -190,8 +190,8 @@ function readOpenKitMetadataScope(metadata: unknown): OpenKitMetadataScope {
   if (threadId) {
     output.threadId = threadId;
   }
-  if (agentSessionId) {
-    output.agentSessionId = agentSessionId;
+  if (launchId) {
+    output.launchId = launchId;
   }
   if (sessionId) {
     output.sessionId = sessionId;
@@ -206,7 +206,7 @@ function mergeStableScope(
 ): PromptCacheKeyScope {
   const workspaceId = callerScope.workspaceId ?? metadataScope.workspaceId;
   const threadId = callerScope.threadId ?? metadataScope.threadId;
-  const agentSessionId = callerScope.agentSessionId ?? metadataScope.agentSessionId;
+  const launchId = callerScope.launchId ?? metadataScope.launchId;
   const sessionId = callerScope.sessionId ?? metadataScope.sessionId;
   const output: MutableOpenKitMetadataScope = {};
 
@@ -216,8 +216,8 @@ function mergeStableScope(
   if (threadId) {
     output.threadId = threadId;
   }
-  if (agentSessionId) {
-    output.agentSessionId = agentSessionId;
+  if (launchId) {
+    output.launchId = launchId;
   }
   if (sessionId) {
     output.sessionId = sessionId;
@@ -227,7 +227,7 @@ function mergeStableScope(
 }
 
 function hasStableScope(scope: PromptCacheKeyScope): boolean {
-  return Boolean(scope.workspaceId ?? scope.threadId ?? scope.agentSessionId ?? scope.sessionId);
+  return Boolean(scope.workspaceId ?? scope.threadId ?? scope.launchId ?? scope.sessionId);
 }
 
 function derivePromptCacheKey(
@@ -239,7 +239,7 @@ function derivePromptCacheKey(
   const digest = sha256CanonicalJson({
     ...(hint ? { promptCacheKey: hint } : {}),
     accountSlotId: provider.accountSlotId ?? null,
-    agentSessionId: scope.agentSessionId ?? null,
+    launchId: scope.launchId ?? null,
     model,
     providerId: provider.id,
     sessionId: scope.sessionId ?? null,

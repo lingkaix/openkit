@@ -411,7 +411,7 @@ export async function fixture(
         )
       )();
     const prompt = serializeStructuredWorkerDelegationRequest(request);
-    const agentSessionId = testEntityId('as', requestId);
+    const launchId = testEntityId('as', requestId);
     const sessionStartedAt = new Date().toISOString();
     let turn = await store.createTurn(
       workspace.id,
@@ -473,7 +473,7 @@ export async function fixture(
     });
     const environmentInput: Parameters<typeof resolveAgentEnvironmentPackage>[0] = {
       captureCoverage: { scope: 'server', value: 'off' },
-      agentSessionId,
+      launchId,
       agentSetup: createTestAgentSetup({
         agentId,
         mcpIds: ['issues'],
@@ -545,7 +545,7 @@ export async function fixture(
     const attempt = recordTestExecutionAttempt(coreDb, {
       entry,
       attemptId: testEntityId('attempt', requestId),
-      agentSessionId,
+      launchId,
       inputRef: planned.snapshotId,
       bindingRef: `binding_${requestId}`,
       sessionCompatibilityKey: 'fixture',
@@ -553,7 +553,7 @@ export async function fixture(
       operationId: `operation_${requestId}`,
     });
     let environmentPackage = await resolveAgentEnvironmentPackage(environmentInput);
-    turn = admitTestWorkerTurn(store, turn, agentSessionId, {
+    turn = admitTestWorkerTurn(store, turn, launchId, {
       attemptId: attempt.attemptId,
       environmentPackageSnapshotId: environmentPackage.snapshotId,
     });
@@ -574,7 +574,7 @@ export async function fixture(
       requestInputHash: commandInputHash({ input: prompt }),
       stage: 'running_worker',
       iteration: 0,
-      workerSessionId: agentSessionId,
+      workerSessionId: launchId,
       contextDigest: commandInputHash(request),
     });
     await recordAgentEnvironmentPackageSnapshot(db, {
@@ -671,7 +671,7 @@ export async function fixture(
       const followupRequestId = randomUUID();
       environmentPackage = await resolveAgentEnvironmentPackage({
         captureCoverage: { scope: 'server', value: 'off' },
-        agentSessionId: followupSessionId,
+        launchId: followupSessionId,
         agentSetup: createTestAgentSetup({
           agentId,
           mcpIds: ['issues'],
@@ -706,7 +706,7 @@ export async function fixture(
       const followupAttempt = recordTestExecutionAttempt(coreDb, {
         entry: followupEntry,
         attemptId: testEntityId('attempt', `${requestId}:continuation`),
-        agentSessionId: followupSessionId,
+        launchId: followupSessionId,
         inputRef: environmentPackage.snapshotId,
         bindingRef: `continuation-binding:${requestId}`,
         sessionCompatibilityKey: 'fixture',

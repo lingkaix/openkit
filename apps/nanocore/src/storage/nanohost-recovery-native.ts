@@ -93,7 +93,7 @@ import {
 const currentReservations = `worker_storage_bindings AS v
   LEFT JOIN worker_storage_contributors AS c
     ON c.storage_ref = v.storage_ref AND c.attachment_generation = v.attachment_generation
-    AND c.workspace_id = v.workspace_id AND c.reservation_agent_session_id IS NOT NULL AND c.work_slot_ref = v.current_work_slot_ref`;
+    AND c.workspace_id = v.workspace_id AND c.reservation_launch_id IS NOT NULL AND c.work_slot_ref = v.current_work_slot_ref`;
 
 /** The original cleanup-only claim stays on its materialization anchor without creating a lease. */
 const cleanupOnlyRecovery = z.strictObject({
@@ -157,7 +157,7 @@ export function readNanoHostCleanupOnly(
     session.workspaceId !== attempt.workspaceId ||
     session.threadId !== attempt.threadId ||
     session.turnId !== attempt.turnId ||
-    session.agentSessionId !== attempt.agentSessionId ||
+    session.launchId !== attempt.launchId ||
     session.packageSnapshotId !== attempt.inputRef ||
     session.sandboxBindingRef !== attempt.bindingRef ||
     ![
@@ -229,7 +229,7 @@ export function readRestartUnusedNanoHostPreparation(
     pkg.scope.workspaceId !== session.workspaceId ||
     pkg.scope.threadId !== session.threadId ||
     pkg.scope.turnId !== session.turnId ||
-    pkg.scope.agentSessionId !== session.agentSessionId ||
+    pkg.scope.launchId !== session.launchId ||
     pkg.backend.preferred !== session.backendKind ||
     !isDeepStrictEqual(session.backendLineage, expectedBackendLineage) ||
     !journal ||
@@ -241,8 +241,8 @@ export function readRestartUnusedNanoHostPreparation(
     core.sqlite
       .prepare(`SELECT 1 FROM scheduler_execution_attempts
         WHERE attempt_id<>? AND phase<>'closed'
-          AND (turn_id=? OR agent_session_id=? OR binding_ref=?) LIMIT 1`)
-      .get(attempt.attemptId, session.turnId, session.agentSessionId, session.sandboxBindingRef) ||
+          AND (turn_id=? OR launch_id=? OR binding_ref=?) LIMIT 1`)
+      .get(attempt.attemptId, session.turnId, session.launchId, session.sandboxBindingRef) ||
     core.sqlite
       .prepare(
         'SELECT 1 FROM scheduler_admission_entries WHERE turn_id=? AND queue_entry_id<>? LIMIT 1'
@@ -285,7 +285,7 @@ export function readRestartUnusedNanoHostPreparation(
           readSubmittedSibling.get(sibling.attemptId) ||
           getWorkerBackendSession({ sqlite }, sibling.attemptId) ||
           native.get(
-            sql`SELECT 1 FROM harness_residency WHERE occupied_attempt_id=${sibling.attemptId} OR agent_session_id=${sibling.agentSessionId} LIMIT 1`
+            sql`SELECT 1 FROM harness_residency WHERE occupied_attempt_id=${sibling.attemptId} OR launch_id=${sibling.launchId} LIMIT 1`
           ))
     )
   )
@@ -300,7 +300,7 @@ export function readRestartUnusedNanoHostPreparation(
     FROM harness_residency b
     JOIN harness_instance_records h ON h.harness_instance_id=b.harness_instance_id
     JOIN sandbox_runtime_records s ON s.sandbox_runtime_id=h.sandbox_runtime_id
-    WHERE b.agent_session_id=${session.agentSessionId} AND b.occupied_attempt_id IS NULL AND b.occupied_turn_id IS NULL
+    WHERE b.launch_id=${session.launchId} AND b.occupied_attempt_id IS NULL AND b.occupied_turn_id IS NULL
       AND b.participant_state='claimed' AND h.active_turn_count=0 LIMIT 2`) as {
     workspaceId: string;
     threadId: string;
@@ -315,13 +315,13 @@ export function readRestartUnusedNanoHostPreparation(
     resident &&
     (sqlite
       .prepare(`SELECT attempt_id AS id FROM worker_backend_sessions
-    WHERE sandbox_binding_ref=? AND workspace_id=? AND thread_id=? AND agent_session_id=?
+    WHERE sandbox_binding_ref=? AND workspace_id=? AND thread_id=? AND launch_id=?
       AND runtime_target_id=? AND deployment_id=? AND origin_physical_epoch=? AND state='cleaned' LIMIT 2`)
       .all(
         resident.bindingRef,
         session.workspaceId,
         session.threadId,
-        session.agentSessionId,
+        session.launchId,
         session.runtimeTargetId,
         session.deploymentId,
         session.originPhysicalEpoch
@@ -345,7 +345,7 @@ export function readRestartUnusedNanoHostPreparation(
         .prepare(`SELECT 1 FROM sandbox_runtime_records WHERE sandbox_binding_ref=? AND sandbox_runtime_id<>?
         UNION ALL SELECT 1 FROM worker_backend_sessions WHERE sandbox_binding_ref=? AND attempt_id<>? AND attempt_id<>?
         UNION ALL SELECT 1 FROM ${currentReservations} WHERE v.current_sandbox_binding_ref=?
-          AND (c.reservation_agent_session_id IS NOT ? OR v.state<>'attached') LIMIT 1`)
+          AND (c.reservation_launch_id IS NOT ? OR v.state<>'attached') LIMIT 1`)
         .get(
           session.sandboxBindingRef,
           resident!.sandboxRuntimeId,
@@ -353,7 +353,7 @@ export function readRestartUnusedNanoHostPreparation(
           session.attemptId,
           predecessor![0]!.id,
           session.sandboxBindingRef,
-          session.agentSessionId
+          session.launchId
         )
     )
       return;
@@ -372,15 +372,15 @@ export function readRestartUnusedNanoHostPreparation(
     return;
   if (
     drizzle(sqlite).get(sql`SELECT 1 FROM harness_residency
-      WHERE occupied_attempt_id=${session.attemptId} OR occupied_turn_id=${session.turnId} OR (${residents.length}=0 AND agent_session_id=${session.agentSessionId}) LIMIT 1`) ||
+      WHERE occupied_attempt_id=${session.attemptId} OR occupied_turn_id=${session.turnId} OR (${residents.length}=0 AND launch_id=${session.launchId}) LIMIT 1`) ||
     sqlite
       .prepare(`SELECT 1 FROM ${currentReservations}
       WHERE v.current_work_slot_ref IS NOT NULL AND (
-        (v.workspace_id = ? AND c.reservation_agent_session_id IS NULL) OR
-        (c.reservation_agent_session_id = ? AND (v.state <> 'attached'
+        (v.workspace_id = ? AND c.reservation_launch_id IS NULL) OR
+        (c.reservation_launch_id = ? AND (v.state <> 'attached'
           OR v.current_sandbox_binding_ref IS NULL OR v.current_sandbox_binding_ref IS NOT ?))
       ) LIMIT 1`)
-      .get(session.workspaceId, session.agentSessionId, resident?.bindingRef ?? null)
+      .get(session.workspaceId, session.launchId, resident?.bindingRef ?? null)
   )
     return;
   return { ...original, target };
@@ -520,7 +520,7 @@ export function readNanoHostPreparationOccurrence(
       (binding.attachmentGeneration === Number(generation) &&
         binding.state !== 'idle' &&
         (binding.state !== 'unknown' ||
-          binding.currentAgentSessionId !== session.agentSessionId ||
+          binding.reservationLaunchId !== session.launchId ||
           binding.currentThreadId !== session.threadId ||
           binding.currentSandboxBindingRef !== null))
     )
@@ -559,7 +559,7 @@ export function readNanoHostPreparationOccurrence(
   if (
     !retained &&
     (!['attached', 'unknown'].includes(attachment.state) ||
-      attachment.currentAgentSessionId !== session.agentSessionId ||
+      attachment.reservationLaunchId !== session.launchId ||
       attachment.currentThreadId !== session.threadId ||
       (attachment.currentSandboxBindingRef !== null &&
         attachment.currentSandboxBindingRef !== session.sandboxBindingRef))
@@ -683,15 +683,15 @@ export function hasExclusiveNanoHostCleanupOnly(
     !sqlite
       .prepare(`SELECT 1 FROM worker_backend_sessions WHERE attempt_id<>?
     AND state NOT IN ('physical-cleaned','cleaned') AND
-    (sandbox_binding_ref=? OR agent_session_id=? OR backend_session_id=?) LIMIT 1`)
+    (sandbox_binding_ref=? OR launch_id=? OR backend_session_id=?) LIMIT 1`)
       .get(
         session.attemptId,
         session.sandboxBindingRef,
-        session.agentSessionId,
+        session.launchId,
         session.backendSessionId
       ) &&
     !drizzle(sqlite).get(sql`SELECT 1 FROM harness_handles
-      WHERE agent_session_id=${session.agentSessionId}
+      WHERE launch_id=${session.launchId}
       AND harness_handle_id IS NOT ${originalBindingId ?? null} LIMIT 1`)
   );
 }
@@ -735,7 +735,7 @@ export function readUnenqueuedNanoHostCleanup(
       JOIN harness_instance_records h ON h.harness_instance_id=b.harness_instance_id
       JOIN sandbox_runtime_records s ON s.sandbox_runtime_id=h.sandbox_runtime_id
       WHERE b.harness_handle_id=${refusal.runtimeBindingId} AND h.harness_instance_id=${refusal.harnessInstanceId}
-        AND b.agent_session_id=${session.agentSessionId} AND b.workspace_id=${session.workspaceId} AND b.thread_id=${session.threadId}
+        AND b.launch_id=${session.launchId} AND b.workspace_id=${session.workspaceId} AND b.thread_id=${session.threadId}
         AND b.participant_state='claimed' AND b.cleanup_state='clean'
         AND b.occupied_attempt_id IS NULL AND b.occupied_turn_id IS NULL
         AND h.active_turn_count=0 AND h.operation_state NOT IN ('queued','dispatched','unknown')
@@ -908,9 +908,9 @@ export function applyNanoHostCleanupOnlyMutation(
         .get(session.sandboxBindingRef) ||
       sqlite
         .prepare(`SELECT 1 FROM ${currentReservations} WHERE v.current_work_slot_ref IS NOT NULL
-          AND ((v.workspace_id = ? AND c.reservation_agent_session_id IS NULL)
-            OR c.reservation_agent_session_id = ?) LIMIT 1`)
-        .get(session.workspaceId, session.agentSessionId)
+          AND ((v.workspace_id = ? AND c.reservation_launch_id IS NULL)
+            OR c.reservation_launch_id = ?) LIMIT 1`)
+        .get(session.workspaceId, session.launchId)
     )
       throw new Error('Image preparation still has a possible Worker effect.');
     transitionWorkerBackendSessionState(owner, {
@@ -1199,8 +1199,8 @@ export function readAdmittedNanoHostAttempt(
   sqlite: Database.Database,
   attempt: SchedulerExecutionAttemptRecord
 ) {
-  const { attemptId, agentSessionId, inputRef, bindingRef, operationId } = attempt;
-  if (!operationId || !agentSessionId || !inputRef || !bindingRef || !attempt.deadline)
+  const { attemptId, launchId, inputRef, bindingRef, operationId } = attempt;
+  if (!operationId || !launchId || !inputRef || !bindingRef || !attempt.deadline)
     throw new ServerOwnerAdmissionError('recovery-required');
   const grant = readKernelSchedulerGrantInDb(
     core,
@@ -1209,7 +1209,7 @@ export function readAdmittedNanoHostAttempt(
   );
   if (!grant?.deadline || grant.backendId !== 'nanohost')
     throw new ServerOwnerAdmissionError('recovery-required');
-  const lease = { grant, attempt: { ...attempt, agentSessionId, inputRef, bindingRef } };
+  const lease = { grant, attempt: { ...attempt, launchId, inputRef, bindingRef } };
   return { lease, ...readNanoHostRecoveryLease(sqlite, lease) };
 }
 
@@ -1290,7 +1290,7 @@ export function applyNanoHostWorkerSubmission(
     observedAt >= lease.grant.deadline ||
     placement.workspaceId !== lease.attempt.workspaceId ||
     placement.threadId !== lease.attempt.threadId ||
-    placement.agentSessionId !== lease.attempt.agentSessionId
+    placement.launchId !== lease.attempt.launchId
   )
     throw new Error('NanoHost submission has no current original startup authority.');
   // A caught Native refusal may never leave launch, route hashes or liveness partially published.
@@ -1493,7 +1493,7 @@ export function verifyNanoHostTerminalDrainAndRevocation(
       FROM harness_residency b
       LEFT JOIN harness_instance_records h ON h.harness_instance_id = b.harness_instance_id
       LEFT JOIN sandbox_runtime_records s ON s.sandbox_runtime_id = h.sandbox_runtime_id
-      WHERE b.agent_session_id = ${attempt.agentSessionId}`) as
+      WHERE b.launch_id = ${attempt.launchId}`) as
     | { bindingVersion: unknown; harnessVersion: unknown; clean: number | null }
     | undefined;
   if (!resident) return true;

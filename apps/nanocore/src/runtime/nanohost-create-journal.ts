@@ -671,7 +671,7 @@ export function retainOriginalCreateInWorkspace(
     anchor.workspaceId !== attempt.workspaceId ||
     anchor.threadId !== attempt.threadId ||
     anchor.turnId !== attempt.turnId ||
-    anchor.agentSessionId !== attempt.agentSessionId ||
+    anchor.launchId !== attempt.launchId ||
     anchor.packageSnapshotId !== create.packageSnapshotId ||
     anchor.deploymentId !== input.target.deploymentId ||
     anchor.runtimeTargetId !== input.target.targetId ||
@@ -703,7 +703,7 @@ export function retainOriginalCreateInWorkspace(
     binding.runtimeTargetId !== anchor.runtimeTargetId ||
     binding.deploymentId !== anchor.deploymentId ||
     binding.workspaceId !== anchor.workspaceId ||
-    binding.currentAgentSessionId !== anchor.agentSessionId ||
+    binding.reservationLaunchId !== anchor.launchId ||
     binding.currentThreadId !== anchor.threadId ||
     !createStorageReceiptMatches(binding, sandboxId, input.outcome)
   )

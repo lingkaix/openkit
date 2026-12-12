@@ -117,7 +117,7 @@ describe('turn workspace context', () => {
     );
     const pkg = await resolveAgentEnvironmentPackage({
       agentSetup,
-      agentSessionId: 'as_00000000-0000-7c67-b2b1-57b016d05568',
+      launchId: 'as_00000000-0000-7c67-b2b1-57b016d05568',
       triggerActor: turn.triggerActor,
       backend: { kind: 'openshell' },
       createdAt: '2026-10-10T00:00:00.000Z',
@@ -173,7 +173,7 @@ describe('turn workspace context', () => {
     );
     const environmentPackage = await resolveAgentEnvironmentPackage({
       agentSetup: { ...agentSetup, manifest },
-      agentSessionId: 'as_00000000-0000-7dc7-b48e-63a78132fa1d',
+      launchId: 'as_00000000-0000-7dc7-b48e-63a78132fa1d',
       triggerActor: turn.triggerActor,
       backend: { kind: 'openshell' },
       createdAt: '2026-08-22T00:01:00.000Z',
@@ -273,7 +273,7 @@ describe('turn workspace context', () => {
     const materialize = (selected: WorkspaceDataSourceCatalog) =>
       resolveAgentEnvironmentPackage({
         agentSetup: { ...setup, manifest },
-        agentSessionId: 'as_00000000-0000-7dc7-b48e-63a78132fa1d',
+        launchId: 'as_00000000-0000-7dc7-b48e-63a78132fa1d',
         triggerActor: turn.triggerActor,
         backend: { kind: 'openshell' },
         createdAt: '2026-08-22T00:01:00.000Z',

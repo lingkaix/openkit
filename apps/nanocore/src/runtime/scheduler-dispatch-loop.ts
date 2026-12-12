@@ -91,7 +91,7 @@ export interface RunSchedulerDispatchLoopInput
   agentManifests: AgentManifest[];
   coreDb: CoreDb;
   callerQueueEntryId?: string;
-  createAgentSessionId?: () => string;
+  createLaunchId?: () => string;
   createAttemptId?: () => string;
   dependencies?: StartTurnDependencies;
   maxDispatches?: number;
@@ -112,7 +112,7 @@ export interface RunSchedulerDispatchLoopInput
     workspaceId: string;
     catalog: WorkspaceMcpServerCatalog;
   }[];
-  onTurnCreated?: (turn: z.infer<typeof TurnSchema>, agentSessionId: string) => void;
+  onTurnCreated?: (turn: z.infer<typeof TurnSchema>, launchId: string) => void;
   onDispatchAttribution?: (queueEntryId: string | null) => void;
 }
 
@@ -615,13 +615,13 @@ async function dispatchSchedulerAdmission(
     // Attempt creation awaited the native owner; policy may have changed before Host work.
     assertAgentWorkNotPaused(input.agentWorkPaused?.());
     if (!currentSchedulerDispatchAuthority(input, entry, sourceThreadId)) throw authorityDenial;
-    const freshAgentSessionId = (input.createAgentSessionId ?? (() => allocateEntityId('as')))();
+    const freshLaunchId = (input.createLaunchId ?? (() => allocateEntityId('as')))();
     const turnInput = readScheduledAdmissionText(input.coreDb, entry);
     if (turnInput === null) throw new WorkerInputRecoveryRequiredError();
     const preparation: PrepareLaunchForTurnInput = {
       attemptId: attempt.attemptId,
       agentSetup: setup,
-      freshAgentSessionId,
+      freshLaunchId,
       requestId: entry.requestId,
       turn: input.store.getTurnById(entry.turnId),
       turnInput,
@@ -638,7 +638,7 @@ async function dispatchSchedulerAdmission(
     ]);
     await bindSchedulerExecutionAttemptSession(input.coreDb, {
       attemptId: attempt.attemptId,
-      agentSessionId: prepared.agentSessionId,
+      launchId: prepared.launchId,
     });
     const committed = await Promise.race([
       input.turnExecutor.commitPreparedLaunchForTurn?.(input.store, {
@@ -706,7 +706,7 @@ async function dispatchSchedulerAdmission(
       },
       attemptId: attempt.attemptId,
       ...(predecessor ? { continueRunningWorkerTurn: true } : {}),
-      agentSessionId: prepared.agentSessionId,
+      launchId: prepared.launchId,
       agentId: entry.requestedAgentId,
       agentManifests: input.agentManifests,
       agentSetupLedger: {
@@ -819,7 +819,7 @@ async function dispatchSchedulerAdmission(
         store: input.store,
         turnId: turn.id,
         attemptId: current.attemptId,
-        agentSessionId: current.agentSessionId,
+        launchId: current.launchId,
         requestId: entry.requestId,
         outcome: 'failed',
         completedAt: input.now?.() ?? new Date().toISOString(),

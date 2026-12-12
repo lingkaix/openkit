@@ -1,7 +1,7 @@
 import {
-  AgentSessionIdSchema,
   ExecutionAttemptIdSchema,
   entityIdPattern,
+  LaunchIdSchema,
   RecurringOccurrenceIdSchema,
   RequestIdSchema,
   ThreadIdSchema,
@@ -99,14 +99,14 @@ export const WorkspaceBlockerSchema = z.discriminatedUnion('kind', [
       attemptId: ExecutionAttemptIdSchema,
       threadId: ThreadIdSchema,
       turnId: TurnIdSchema,
-      agentSessionId: AgentSessionIdSchema.nullable(),
+      launchId: LaunchIdSchema.nullable(),
     }),
   }),
   z.strictObject({
     kind: z.literal('worker-residency'),
     ...details,
     reference: z.union([
-      z.strictObject({ agentSessionId: AgentSessionIdSchema }),
+      z.strictObject({ launchId: LaunchIdSchema }),
       z.strictObject({ storageRef: WorkerStorageTargetIdSchema }),
     ]),
   }),

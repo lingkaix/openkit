@@ -516,7 +516,7 @@ describe('scheduler to orchestrator readiness handoff', () => {
             'subscription_account_logged_out'
           );
         return {
-          agentSessionId: input.freshAgentSessionId,
+          launchId: input.freshLaunchId,
           currentResident: null,
           replacementRequired: false,
           sessionCompatibilityKey: `sha256:${'a'.repeat(64)}`,

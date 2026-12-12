@@ -69,7 +69,7 @@ function records(owner: (typeof owners)[number]) {
         threadId,
         turnId,
         itemId: item.id,
-        agentSessionId: null,
+        launchId: null,
         capabilityId: 'llm.responses',
         status: 'succeeded',
         summary: null,

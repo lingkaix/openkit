@@ -277,7 +277,7 @@ function recordMcpWorkerLineage(
   const submittedAttempt = recordTestExecutionAttempt(coreDb, {
     entry,
     attemptId: testEntityId('attempt', `lease_${scope.turnId}`),
-    agentSessionId: scope.agentSessionId,
+    launchId: scope.launchId,
     inputRef: environmentPackage.snapshotId,
     bindingRef: `binding_${scope.turnId}`,
     sessionCompatibilityKey: 'fixture-compatibility',
@@ -296,11 +296,11 @@ function recordMcpWorkerLineage(
 }
 
 function admitMcpRun(coreDb: ReturnType<typeof openCoreDb>, pkg: AgentEnvironmentPackage) {
-  const { workspaceId, threadId, turnId, agentSessionId } = pkg.scope;
+  const { workspaceId, threadId, turnId, launchId } = pkg.scope;
   const db = openWorkspaceDb(coreDb.dataRoot, workspaceId);
   try {
     db.sqlite.transaction(() =>
-      admitTestThreadRun(db, threadId, turnId, agentSessionId, {
+      admitTestThreadRun(db, threadId, turnId, launchId, {
         attemptId: testEntityId('attempt', `lease_${turnId}`),
         environmentPackageSnapshotId: pkg.snapshotId,
         retainedStorage: {
@@ -421,7 +421,7 @@ describe('worker MCP routes', () => {
       };
       const environmentPackage = await resolveAgentEnvironmentPackage({
         captureCoverage: { scope: 'server', value: 'off' },
-        agentSessionId: testEntityId('as', 'mcp-schema-usage'),
+        launchId: testEntityId('as', 'mcp-schema-usage'),
         agentSetup: createTestAgentSetup({ mcpIds: ['echo'] }),
         backend: { kind: 'openshell' },
         createdAt: '2026-11-01T00:00:00.000Z',
@@ -605,7 +605,7 @@ describe('worker MCP routes', () => {
         'Call mediated echo',
         { kind: 'user', id: userId }
       );
-      const agentSessionId = testEntityId('as', 'i16_route');
+      const launchId = testEntityId('as', 'i16_route');
       await store.updateTurn(turn.id, {
         agentId: 'agent_codex_host',
         status: 'running',
@@ -679,7 +679,7 @@ describe('worker MCP routes', () => {
       });
       const environmentPackage = await resolveAgentEnvironmentPackage({
         captureCoverage: { scope: 'server', value: 'off' },
-        agentSessionId,
+        launchId,
         agentSetup: createTestAgentSetup({ mcpIds: ['echo', 'echo-approval'] }),
         backend: { kind: 'openshell' },
         createdAt: new Date().toISOString(),
@@ -1283,7 +1283,7 @@ describe('worker MCP routes', () => {
       );
       const pkg = await resolveAgentEnvironmentPackage({
         captureCoverage: { scope: 'server', value: 'off' },
-        agentSessionId: testEntityId('as', 'as_capture_wait'),
+        launchId: testEntityId('as', 'as_capture_wait'),
         agentSetup: createTestAgentSetup(),
         backend: { kind: 'openshell' },
         createdAt: '2026-10-05T00:00:00.000Z',
@@ -1348,7 +1348,7 @@ describe('worker MCP routes', () => {
           purpose: 'artifact-submission',
           submissionRequestId: 'capture-wait',
           turnId: turn.id,
-          agentSessionId: pkg.scope.agentSessionId,
+          launchId: pkg.scope.launchId,
           packageSnapshotId: pkg.snapshotId,
           leaseId: testEntityId('attempt', `lease_${turn.id}`),
           backendSessionId: testEntityId('sbxi', 'capture_wait'),
@@ -1572,7 +1572,7 @@ describe('worker MCP routes', () => {
     );
     const environmentPackage = await resolveAgentEnvironmentPackage({
       captureCoverage: { scope: 'server', value: 'off' },
-      agentSessionId: testEntityId('as', 'as_mcp_era'),
+      launchId: testEntityId('as', 'as_mcp_era'),
       agentSetup: createTestAgentSetup(),
       backend: { kind: 'openshell' },
       createdAt: '2026-09-03T00:00:00.000Z',
@@ -1755,7 +1755,7 @@ describe('worker MCP routes', () => {
         'work_artifact_submit',
       ]);
       const artifactTool = workTools.find((tool) => tool.name === 'work_artifact_submit')!;
-      const eligibleRoot = `/openkit/sessions/${environmentPackage.scope.agentSessionId}/outputs`;
+      const eligibleRoot = `/openkit/sessions/${environmentPackage.scope.launchId}/outputs`;
       expect(artifactTool.description).toContain(
         'Before writing, choose one of the exact eligible roots appended to this Tool description and write the file inside it.'
       );
@@ -2365,7 +2365,7 @@ describe('worker MCP routes', () => {
           );
         const bindingInputs = sessions.map((session, index) => ({
           bindingCompatibilityKey: 'c'.repeat(64),
-          agentSessionId: session.id,
+          launchId: session.id,
           harnessHandleId: `binding_${threads[index]!.name}`,
           effectiveSetupGeneration: 1,
           harnessInstanceId: index === 3 ? 'harness_foreign' : callerCommand.harnessInstanceId,
@@ -2512,10 +2512,10 @@ describe('worker MCP routes', () => {
                       ...binding,
                       turnId,
                       sandboxRuntimeId,
-                      attemptId: testEntityId('attempt', binding.agentSessionId),
+                      attemptId: testEntityId('attempt', binding.launchId),
                       agentId: 'agent_codex_host',
                       harnessSequence: 1,
-                      originalLaunchRef: binding.agentSessionId,
+                      originalLaunchRef: binding.launchId,
                     });
                   }
                   return query(snapshot);
@@ -2597,7 +2597,7 @@ describe('worker MCP routes', () => {
         };
         expect(before.requests).toHaveLength(1);
         expect(before.bindings).toEqual(
-          sessions.map((session, index) => (index === 3 ? null : { agentSessionId: session.id }))
+          sessions.map((session, index) => (index === 3 ? null : { launchId: session.id }))
         );
         const tools = (await client.listTools()).tools;
         expect(tools.map((tool) => tool.name)).toEqual([
@@ -2628,7 +2628,7 @@ describe('worker MCP routes', () => {
           name: 'work_peer_list',
           arguments: {
             future: 'additive-canary',
-            agentSessionId: foreignSession.id,
+            launchId: foreignSession.id,
             requestId: '00000000-0000-4000-8000-000000000256',
             prompt: 'additive-canary',
             questions: [
@@ -2662,7 +2662,7 @@ describe('worker MCP routes', () => {
           'withdrawn',
         ]);
         expect(JSON.stringify(listed)).not.toMatch(/as_native_|binding_|additive-canary/);
-        expect(JSON.stringify(listed)).not.toContain(firstPackage.scope.agentSessionId);
+        expect(JSON.stringify(listed)).not.toContain(firstPackage.scope.launchId);
         const callsBefore = new Set(
           listWorkspaceCapabilityCalls(workspaceDb, workspaceId).map((call) => call.id)
         );
@@ -2700,7 +2700,7 @@ describe('worker MCP routes', () => {
         ).toEqual(expect.arrayContaining(['assistant-message', 'plan', 'tool-call', 'status']));
         expect(next.structuredContent!.nextCursor).toBeNull();
         expect(JSON.stringify([read, next])).not.toMatch(
-          /agentSessionId|as_native_|native-state-canary|restricted-evidence-canary|restricted-raw-canary|additive-canary|credential/
+          /launchId|as_native_|native-state-canary|restricted-evidence-canary|restricted-raw-canary|additive-canary|credential/
         );
         for (const session of sessions)
           expect(JSON.stringify([listed, read, next])).not.toContain(session.id);
@@ -2720,7 +2720,7 @@ describe('worker MCP routes', () => {
           readCalls.every(
             (call) =>
               call.turnId === caller.id &&
-              call.agentSessionId === firstPackage.scope.agentSessionId &&
+              call.launchId === firstPackage.scope.launchId &&
               call.packageSnapshotId === firstPackage.snapshotId
           )
         ).toBe(true);
@@ -2785,7 +2785,7 @@ describe('worker MCP routes', () => {
         for (const [index, turn] of [peer, protectedTurn, queued].entries()) {
           const binding = bindingInputs[index]!;
           binding.harnessInstanceId = nextCommand.harnessInstanceId;
-          binding.agentSessionId = testEntityId('as', `successor-${turn.id}`);
+          binding.launchId = testEntityId('as', `successor-${turn.id}`);
           binding.harnessHandleId = `next_${binding.harnessHandleId}`;
           await openNanoHostHarnessHandle(nativeStorage.value.owner, binding);
           claimPeer(index, turn.id);
@@ -2815,7 +2815,7 @@ describe('worker MCP routes', () => {
             workspaceId,
             threadId: threads[3]!.id,
           })
-        ).toEqual({ agentSessionId: foreignSession.id });
+        ).toEqual({ launchId: foreignSession.id });
         claimPeer(3, testEntityId('tu', 'foreign-peer'));
         const beforeAudience = {
           ...before,
@@ -2844,7 +2844,7 @@ describe('worker MCP routes', () => {
           `Bearer ${native.executor.capabilityToken}`,
           { tokenFamily: 'capability' }
         );
-        expect(currentPackage.scope.agentSessionId).not.toBe(firstPackage.scope.agentSessionId);
+        expect(currentPackage.scope.launchId).not.toBe(firstPackage.scope.launchId);
         expect(currentPackage.scope.turnId).toBe(successor.id);
         expect(currentPackage.snapshotId).not.toBe(firstPackage.snapshotId);
         expect(
@@ -2857,7 +2857,7 @@ describe('worker MCP routes', () => {
           laterClient.callTool({ name: 'work_peer_read', arguments: { handle: foreignSession.id } })
         ).rejects.toMatchObject({ data: { code: 'peer_not_found' } });
         expect(laterPeers.filter((entry) => !('title' in entry))).toHaveLength(0);
-        expect(JSON.stringify(laterPeers)).not.toContain(firstPackage.scope.agentSessionId);
+        expect(JSON.stringify(laterPeers)).not.toContain(firstPackage.scope.launchId);
         expect(
           (
             await laterClient.callTool({
@@ -2982,7 +2982,7 @@ describe('worker MCP routes', () => {
         mutateAdmittedTestNanoHost(coreDb, (sqlite) => {
           const { changes } = sqlite
             .prepare(`DELETE FROM harness_handles
-            WHERE harness_handle_id = ? AND agent_session_id = ?
+            WHERE harness_handle_id = ? AND launch_id = ?
               AND workspace_id = ? AND thread_id = ?
               AND native_handle_state = 'pending' AND native_environment_applied = 0
               AND next_turn_sequence = 0 AND NOT EXISTS (
@@ -2990,7 +2990,7 @@ describe('worker MCP routes', () => {
                   AND (r.occupied_attempt_id IS NOT NULL OR r.occupied_turn_id IS NOT NULL))`)
             .run(
               bindingInputs[2]!.harnessHandleId,
-              bindingInputs[2]!.agentSessionId,
+              bindingInputs[2]!.launchId,
               workspaceId,
               threads[2]!.id
             );
@@ -3152,7 +3152,7 @@ describe('worker MCP routes', () => {
           workspaceId,
           threadId,
           turnId: turn.id,
-          agentSessionId: authenticated.scope.agentSessionId,
+          launchId: authenticated.scope.launchId,
           packageSnapshotId: authenticated.snapshotId,
         });
         // Prior source contract bytes, not the candidate descriptor or digest exports.
@@ -3315,7 +3315,7 @@ describe('worker MCP routes', () => {
           workspaceId,
           threadId,
           turnId: turn.id,
-          agentSessionId: original.scope.agentSessionId,
+          launchId: original.scope.launchId,
           packageSnapshotId: original.snapshotId,
         });
         const expectedActor = {
@@ -3359,7 +3359,7 @@ describe('worker MCP routes', () => {
             turnId: turn.id,
             itemId: original.scope.itemId ?? null,
             agentId: original.agent.agentId,
-            agentSessionId: original.scope.agentSessionId,
+            launchId: original.scope.launchId,
             requestId: requestId.success ? requestId.data : null,
             actor: { ...expectedActor, responsibleUserId: actorResponsibility },
             subject: { ...expectedActor, responsibleUserId: subjectResponsibility },
@@ -3617,7 +3617,7 @@ describe('worker MCP routes', () => {
           workspaceId,
           threadId,
           turnId: turn.id,
-          agentSessionId: original.scope.agentSessionId,
+          launchId: original.scope.launchId,
           packageSnapshotId: original.snapshotId,
         });
         const digest = 'sha256:86b1f3a320ba7463e0a7618d375e624964cbf6a1767533c683431ce7774db036';
@@ -4108,7 +4108,7 @@ describe('worker MCP routes', () => {
                   workspaceId,
                   threadId,
                   turnId: turn.id,
-                  agentSessionId: original.scope.agentSessionId,
+                  launchId: original.scope.launchId,
                   packageSnapshotId: original.snapshotId,
                   requestId: original.scope.requestId ?? null,
                 },
@@ -5118,7 +5118,7 @@ describe('worker MCP routes', () => {
         expect(allowed).toHaveLength(1);
         expect(allowed[0]).toMatchObject({
           status: 'succeeded',
-          agentSessionId: environmentPackage.scope.agentSessionId,
+          launchId: environmentPackage.scope.launchId,
           packageSnapshotId: environmentPackage.snapshotId,
         });
         const echoUsage = () =>
@@ -6190,7 +6190,7 @@ describe('worker MCP routes', () => {
     };
     let environmentPackage = await resolveAgentEnvironmentPackage({
       captureCoverage: { scope: 'server', value: 'off' },
-      agentSessionId: testEntityId('as', 'as_mcp_failures'),
+      launchId: testEntityId('as', 'as_mcp_failures'),
       agentSetup: createTestAgentSetup({
         mcpIds: [
           'echo',
@@ -6774,7 +6774,7 @@ describe('worker MCP routes', () => {
       );
       environmentPackage = await resolveAgentEnvironmentPackage({
         captureCoverage: { scope: 'server', value: 'off' },
-        agentSessionId: testEntityId('as', 'as_mcp_denied'),
+        launchId: testEntityId('as', 'as_mcp_denied'),
         agentSetup: createTestAgentSetup({ mcpIds: ['echo'] }),
         backend: { kind: 'openshell' },
         createdAt: '2026-09-03T00:01:00.000Z',
@@ -6976,7 +6976,7 @@ describe('worker MCP routes', () => {
           const environmentPackage = await resolveAgentEnvironmentPackage({
             coreDb,
             agentSetup: createTestAgentSetup(),
-            agentSessionId: launchId,
+            launchId: launchId,
             backend: { kind: 'openshell' },
             requestId: `req_mcp_${suffix}`,
             createdAt: turn.startedAt!,
@@ -7001,7 +7001,7 @@ describe('worker MCP routes', () => {
             workspaceId,
             threadId: thread.id,
             turnId: turn.id,
-            agentSessionId: launchId,
+            launchId: launchId,
             snapshotId: environmentPackage.snapshotId,
           });
           packages.push(environmentPackage);
@@ -7010,7 +7010,7 @@ describe('worker MCP routes', () => {
             workspaceId,
             authorityActor: turn.triggerActor,
             agentId: turn.agentId!,
-            agentSessionId: launchId,
+            launchId: launchId,
             callId: testEntityId('cap', `cap_mcp_${suffix}`),
             itemId: testEntityId('it', `it_mcp_${suffix}`),
             capabilityId: 'mcp.call-tool',
@@ -7050,7 +7050,7 @@ describe('worker MCP routes', () => {
             snapshotLedger.findNamedAgentEnvironmentPackageSnapshot(
               workspaceDb,
               workspaceId,
-              selected.scope.agentSessionId,
+              selected.scope.launchId,
               selected.snapshotId
             )
           ).toMatchObject({ snapshotId: selected.snapshotId, turnId: selected.scope.turnId });
@@ -7073,7 +7073,7 @@ describe('worker MCP routes', () => {
               expect.objectContaining({
                 id: calls[index]!.id,
                 status: 'succeeded',
-                agentSessionId: pkg.scope.agentSessionId,
+                launchId: pkg.scope.launchId,
                 threadId: pkg.scope.threadId,
                 turnId: pkg.scope.turnId,
                 packageSnapshotId: pkg.snapshotId,
@@ -7253,7 +7253,7 @@ describe('worker MCP routes', () => {
       const environmentPackage = await resolveAgentEnvironmentPackage({
         coreDb,
         agentSetup: createTestAgentSetup(),
-        agentSessionId: launchId,
+        launchId: launchId,
         backend: { kind: 'openshell' },
         requestId: 'req_mcp_recovery',
         createdAt: turn.startedAt!,
@@ -7271,11 +7271,11 @@ describe('worker MCP routes', () => {
         workspaceId,
         threadId: turn.threadId,
         turnId: turn.id,
-        agentSessionId: launchId,
+        launchId: launchId,
       });
       const call = await startCapabilityCall({
         agentId: turn.agentId!,
-        agentSessionId: launchId,
+        launchId: launchId,
         authorityActor: turn.triggerActor,
         callId: testEntityId('cap', 'cap_mcp_recovery'),
         capabilityId: 'mcp.call-tool',
@@ -7440,7 +7440,7 @@ describe('worker MCP routes', () => {
       let activeCatalog = catalog;
       let environmentPackage = await resolveAgentEnvironmentPackage({
         captureCoverage: { scope: 'server', value: 'off' },
-        agentSessionId: testEntityId('as', 'as_mcp_vault'),
+        launchId: testEntityId('as', 'as_mcp_vault'),
         agentSetup: createTestAgentSetup({ mcpIds: ['http-echo'] }),
         backend: { kind: 'openshell' },
         createdAt: '2026-09-03T00:00:00.000Z',
@@ -7911,7 +7911,7 @@ describe('worker MCP routes', () => {
         };
         environmentPackage = await resolveAgentEnvironmentPackage({
           captureCoverage: { scope: 'server', value: 'off' },
-          agentSessionId: testEntityId('as', 'as_mcp_vault'),
+          launchId: testEntityId('as', 'as_mcp_vault'),
           agentSetup: createTestAgentSetup({ mcpIds: ['http-echo'] }),
           backend: { kind: 'openshell' },
           createdAt: '2026-09-03T00:01:00.000Z',
@@ -7986,7 +7986,7 @@ describe('worker MCP routes', () => {
           );
         environmentPackage = await resolveAgentEnvironmentPackage({
           captureCoverage: { scope: 'server', value: 'off' },
-          agentSessionId: testEntityId('as', 'as_mcp_rebound'),
+          launchId: testEntityId('as', 'as_mcp_rebound'),
           agentSetup: createTestAgentSetup({ mcpIds: ['http-echo'] }),
           backend: { kind: 'openshell' },
           createdAt: new Date().toISOString(),
@@ -8735,8 +8735,8 @@ async function createMcpCommitFixture(
     const candidate = allocateEntityId('as');
     const admitted = await native.admitTurn(entry, {
       attemptId: allocateEntityId('attempt'),
-      agentSessionId: candidate,
-      candidateAgentSessionId: candidate,
+      launchId: candidate,
+      candidateLaunchId: candidate,
     });
     environmentPackage = admitted.pkg;
     recurringCleanup = async () => {
@@ -8754,7 +8754,7 @@ async function createMcpCommitFixture(
 
     environmentPackage = await resolveAgentEnvironmentPackage({
       captureCoverage: { scope: 'server', value: 'off' },
-      agentSessionId: testEntityId('as', 'mcp-commit'),
+      launchId: testEntityId('as', 'mcp-commit'),
       agentSetup: createTestAgentSetup({ mcpIds: ['echo'] }),
       backend: { kind: 'openshell' },
       createdAt: '2026-10-24T00:00:00.000Z',
@@ -10867,7 +10867,7 @@ describe('MCP commit crash boundaries', () => {
         if (original) {
           expect(original).toMatchObject({
             packageSnapshotId: f.environmentPackage.snapshotId,
-            agentSessionId: f.environmentPackage.scope.agentSessionId,
+            launchId: f.environmentPackage.scope.launchId,
             turnId: f.environmentPackage.scope.turnId,
             id: deriveEntityId('cap', [
               'mcp',

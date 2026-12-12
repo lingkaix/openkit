@@ -1,6 +1,6 @@
 import {
-  AgentSessionIdSchema,
   ExecutionAttemptIdSchema,
+  LaunchIdSchema,
   ThreadIdSchema,
   TimestampSchema,
   TurnIdSchema,
@@ -153,7 +153,7 @@ export const AdministratorCleanupExecutionAttemptItemSchema = cleanupItemSchema(
     workspaceId: WorkspaceIdSchema,
     threadId: ThreadIdSchema,
     turnId: TurnIdSchema,
-    agentSessionId: AgentSessionIdSchema.nullable(),
+    launchId: LaunchIdSchema.nullable(),
   },
   {
     phase: z.enum(['open', 'closing', 'closed']),
@@ -170,7 +170,7 @@ export const AdministratorCleanupBackendSessionItemSchema = cleanupItemSchema(
     workspaceId: WorkspaceIdSchema,
     threadId: ThreadIdSchema,
     turnId: TurnIdSchema,
-    agentSessionId: AgentSessionIdSchema,
+    launchId: LaunchIdSchema,
   },
   {
     state: z.enum([
@@ -194,7 +194,7 @@ export const AdministratorCleanupHarnessHandleItemSchema = cleanupItemSchema(
   {
     kind: z.literal('harness-handle'),
     harnessHandleId: opaqueId,
-    launchId: AgentSessionIdSchema,
+    launchId: LaunchIdSchema,
     workspaceId: WorkspaceIdSchema,
     threadId: ThreadIdSchema,
   },

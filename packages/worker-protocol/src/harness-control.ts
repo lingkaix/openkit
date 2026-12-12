@@ -1,10 +1,10 @@
 import {
-  AgentSessionIdSchema,
   ExecutionAttemptIdSchema,
   entityIdPattern,
   GitFailureExplanationReaderSchema,
   GitFailureExplanationSchema,
   ItemIdSchema,
+  LaunchIdSchema,
   ThreadIdSchema,
   TurnIdSchema,
   WorkspaceIdSchema,
@@ -99,7 +99,7 @@ export const HarnessRouteCredentialSchema = z.string().regex(/^[A-Za-z0-9_-]{43}
 
 /** Resume pair recorded for the predecessor AgentSession: its id and its accepted handle digest. */
 export const HarnessResumeSchema = z
-  .object({ digest: HarnessSha256HexSchema, locator: AgentSessionIdSchema })
+  .object({ digest: HarnessSha256HexSchema, locator: LaunchIdSchema })
   .strict();
 
 /** Resume pair carried by `session.open`. */
@@ -121,7 +121,7 @@ export const HarnessRuntimeEnvironmentSchema = z
   .refine((value) => Object.keys(value).length <= 128);
 
 const HarnessSessionSelectorShape = {
-  agentSessionId: AgentSessionIdSchema,
+  launchId: LaunchIdSchema,
   harnessHandleId: HarnessIdentitySchema,
 };
 
@@ -592,7 +592,7 @@ const WorkerShimStartSchema = z
   .object({
     workerId: WorkerShimWorkerIdSchema,
     adapterId: HarnessIdentitySchema,
-    agentSessionId: AgentSessionIdSchema,
+    launchId: LaunchIdSchema,
     workSlotRef: HarnessIdentitySchema,
     resume: HarnessResumeSchema.nullable(),
   })

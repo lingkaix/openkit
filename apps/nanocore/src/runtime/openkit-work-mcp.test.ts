@@ -150,7 +150,7 @@ async function submissionFixture(turnInputs: Buffer[] = []) {
     agentSetup,
     readNanoHostEnvironment: native.value.owner.read,
     captureCoverage: { scope: 'server', value: 'off' },
-    agentSessionId: 'as_00000000-0000-75c5-83d7-1a74418e3a38',
+    launchId: 'as_00000000-0000-75c5-83d7-1a74418e3a38',
     triggerActor: queued.triggerActor,
     userId: 'usr_00000000-0000-7000-8000-000000000001',
     backend: { kind: 'openshell' },
@@ -160,7 +160,7 @@ async function submissionFixture(turnInputs: Buffer[] = []) {
     workspaceCwd: '/workspace/output',
     workspaceRoots: [],
   });
-  const turn = admitTestWorkerTurn(store, queued, environmentPackage.scope.agentSessionId, {
+  const turn = admitTestWorkerTurn(store, queued, environmentPackage.scope.launchId, {
     environmentPackageSnapshotId: environmentPackage.snapshotId,
   });
   const workspaceDb = openWorkspaceDb(dataRoot, 'ws_00000000-0000-7000-8000-000000000001');
@@ -1217,7 +1217,7 @@ async function sourceToolFixture(
   recordTestExecutionAttempt(fixture.coreDb, {
     entry,
     attemptId: allocateEntityId('attempt'),
-    agentSessionId: scope.agentSessionId,
+    launchId: scope.launchId,
     inputRef: fixture.environmentPackage.snapshotId,
     bindingRef: 'binding_source_read',
     sessionCompatibilityKey: 'fixture-compatibility',
@@ -1227,7 +1227,7 @@ async function sourceToolFixture(
     workspaceId: scope.workspaceId,
     threadId: scope.threadId,
     turnId: scope.turnId,
-    agentSessionId: scope.agentSessionId,
+    launchId: scope.launchId,
     packageSnapshotId: fixture.environmentPackage.snapshotId,
     sourceFiles: [source],
     knowledgeSelections: files.knowledgeSelections,

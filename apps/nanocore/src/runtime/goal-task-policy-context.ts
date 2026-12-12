@@ -472,7 +472,7 @@ export function readGoalTaskPolicyContext(input: {
     const attempts = listSchedulerExecutionAttemptsForTurn(coreDb, scope).filter(
       (attempt) =>
         attempt.queueEntryId === admission.queueEntryId &&
-        attempt.agentSessionId === scope.agentSessionId &&
+        attempt.launchId === scope.launchId &&
         attempt.inputRef === scope.packageSnapshotId
     );
     const attempt = attempts[0];
@@ -499,7 +499,7 @@ export function readGoalTaskPolicyContext(input: {
       attempt.backendId !== admission.backendId ||
       (isSealedTurnTerminal(turn.status) && attempt.disposition !== 'accepted') ||
       (attempt.phase === 'closed' && attempt.disposition === 'not_accepted') ||
-      launchForTurn(db.sqlite, turn) !== scope.agentSessionId ||
+      launchForTurn(db.sqlite, turn) !== scope.launchId ||
       turn.agentId !== admission.requestedAgentId ||
       !isDeepStrictEqual(turn.triggerActor, admission.triggerActor) ||
       initiatingItem.id !== initiatingItemId ||
@@ -518,8 +518,7 @@ export function readGoalTaskPolicyContext(input: {
       (checkpoint
         ? checkpoint.requestId !== admission.requestId ||
           (link && checkpoint.requestInputHash !== commandInputHash({ input: turnInput })) ||
-          (checkpoint.workerSessionId !== null &&
-            checkpoint.workerSessionId !== scope.agentSessionId)
+          (checkpoint.workerSessionId !== null && checkpoint.workerSessionId !== scope.launchId)
         : isSealedTurnTerminal(turn.status) &&
           (attempt.phase !== 'closed' || attempt.disposition !== 'accepted' || !attempt.fenceRef))
     )
@@ -536,20 +535,20 @@ export function readGoalTaskPolicyContext(input: {
   const originalAttempts = listSchedulerExecutionAttemptsForTurn(coreDb, original).filter(
     (attempt) =>
       attempt.queueEntryId === original.queueEntryId &&
-      attempt.agentSessionId === launchForTurn(db.sqlite, originalTurn) &&
+      attempt.launchId === launchForTurn(db.sqlite, originalTurn) &&
       attempt.inputRef
   );
   const originalAttempt = originalAttempts[0];
   if (
     !originalAttempt ||
     originalAttempts.length !== 1 ||
-    !originalAttempt.agentSessionId ||
+    !originalAttempt.launchId ||
     !originalAttempt.inputRef
   )
     throw unavailable();
   const source =
     originalTurn.id === addressedTurn.id &&
-    originalAttempt.agentSessionId === lineage.agentSessionId &&
+    originalAttempt.launchId === lineage.launchId &&
     originalAttempt.inputRef === lineage.packageSnapshotId
       ? current
       : readWorkerSource(
@@ -557,7 +556,7 @@ export function readGoalTaskPolicyContext(input: {
             workspaceId: lineage.workspaceId,
             threadId: lineage.threadId,
             turnId: original.turnId,
-            agentSessionId: originalAttempt.agentSessionId,
+            launchId: originalAttempt.launchId,
             packageSnapshotId: originalAttempt.inputRef,
           },
           originalTurn
@@ -616,7 +615,7 @@ export function readGoalTaskPolicyContext(input: {
     (environment.scope.workspaceId !== lineage.workspaceId ||
       environment.scope.threadId !== lineage.threadId ||
       environment.scope.turnId !== original.turnId ||
-      environment.scope.agentSessionId !== originalAttempt.agentSessionId ||
+      environment.scope.launchId !== originalAttempt.launchId ||
       environment.agent.agentId !== source.admission.requestedAgentId ||
       (conversationSelection &&
         (environment.scope.requestId !== source.admission.requestId ||

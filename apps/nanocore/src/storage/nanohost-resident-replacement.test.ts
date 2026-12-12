@@ -110,14 +110,14 @@ it.each([
         return {
           entry,
           attemptId: testEntityId('attempt', `resident-${label}`),
-          agentSessionId: testEntityId('as', `resident-${label}`),
+          launchId: testEntityId('as', `resident-${label}`),
         };
       };
       const first = await publish('original', manifests[0]!.id);
       await (
         await native.admitTurn(first.entry, {
           ...first,
-          candidateAgentSessionId: first.agentSessionId,
+          candidateLaunchId: first.launchId,
         })
       ).complete();
       const resident = () =>
@@ -141,7 +141,7 @@ it.each([
       const original = resident()!;
       const admissionHistory = originalRun(first);
       expect(admissionHistory.launch).toMatchObject({
-        launchId: first.agentSessionId,
+        launchId: first.launchId,
         retainedStorage: original.retainedStorage,
       });
       const history = store.getTurnEvents(first.entry.turnId);
@@ -159,8 +159,7 @@ it.each([
       const compatible = scenario === 'compatible';
       const second = await publish('successor', manifests[compatible ? 0 : 1]!.id);
       const effectCount = native.effects.length;
-      const commands: Array<{ operation: string; hasResume: boolean; agentSessionId: unknown }> =
-        [];
+      const commands: Array<{ operation: string; hasResume: boolean; launchId: unknown }> = [];
       const unknownClose = scenario === 'unknown close';
       if (unknownClose) native.peerFaults.failSandboxDelete = true;
       const receive = native.runtime.acceptNanoHostHarnessCommand;
@@ -172,7 +171,7 @@ it.each([
             commands.push({
               operation: actual.operation,
               hasResume: actual.body.resume != null,
-              agentSessionId: actual.body.agentSessionId,
+              launchId: actual.body.launchId,
             });
           if (unknownClose && actual?.operation === 'session.close')
             throw new Error('Fixture loses the original close result after dispatch.');
@@ -189,7 +188,7 @@ it.each([
           if (scenario === 'claim mismatch')
             return prepare.call(backend, { ...input, admissionAttemptId: first.attemptId });
           if (scenario === 'binding mismatch')
-            return prepare.call(backend, { ...input, agentSessionId: second.agentSessionId });
+            return prepare.call(backend, { ...input, launchId: second.launchId });
           if (scenario === 'attachment generation changed') {
             expect(
               mutateAdmittedTestNanoHost(coreDb, (sqlite) =>
@@ -204,11 +203,11 @@ it.each([
           return prepare.call(backend, input);
         });
       try {
-        const agentSessionId = compatible ? first.agentSessionId : second.agentSessionId;
+        const launchId = compatible ? first.launchId : second.launchId;
         const admission = native.admitTurn(second.entry, {
           ...second,
-          agentSessionId,
-          candidateAgentSessionId: second.agentSessionId,
+          launchId,
+          candidateLaunchId: second.launchId,
         });
         const retiredEffects = () =>
           native!.effects
@@ -219,7 +218,7 @@ it.each([
           expect(store.getTurnById(second.entry.turnId)).toMatchObject({
             status: 'completed',
           });
-          expect(originalRun(second).launch.launchId).toBe(agentSessionId);
+          expect(originalRun(second).launch.launchId).toBe(launchId);
           if (compatible) {
             expect(retirementAttempted).toBe(false);
             expect(commands.some(({ operation }) => operation === 'session.close')).toBe(false);
@@ -233,13 +232,13 @@ it.each([
             const opened = commands.findIndex(({ operation }) => operation === 'session.open');
             expect(closed).toBeGreaterThanOrEqual(0);
             expect(opened).toBeGreaterThan(closed);
-            expect(commands[closed]?.agentSessionId).toBe(first.agentSessionId);
-            expect(commands[opened]).toMatchObject({ agentSessionId, hasResume: false });
+            expect(commands[closed]?.launchId).toBe(first.launchId);
+            expect(commands[opened]).toMatchObject({ launchId, hasResume: false });
             expect(
               readAdmittedTestNanoHost(coreDb, (sqlite) =>
                 sqlite
-                  .prepare('SELECT 1 FROM harness_handles WHERE agent_session_id=?')
-                  .get(first.agentSessionId)
+                  .prepare('SELECT 1 FROM harness_handles WHERE launch_id=?')
+                  .get(first.launchId)
               )
             ).toBeUndefined();
           }
@@ -251,7 +250,7 @@ it.each([
               {
                 operation: 'session.close',
                 hasResume: false,
-                agentSessionId: first.agentSessionId,
+                launchId: first.launchId,
               },
             ]);
             expect(commands.some(({ operation }) => operation === 'session.open')).toBe(false);
@@ -262,8 +261,8 @@ it.each([
                 FROM sandbox_runtime_records s JOIN harness_instance_records h
                   ON h.sandbox_runtime_id=s.sandbox_runtime_id
                 JOIN harness_handles b ON b.harness_instance_id=h.harness_instance_id
-                WHERE b.agent_session_id=?`)
-                  .get(first.agentSessionId)
+                WHERE b.launch_id=?`)
+                  .get(first.launchId)
               )
             ).toEqual({ drain: 'draining', operation: 'unknown' });
           } else {
@@ -281,9 +280,7 @@ it.each([
         expect(store.getTurnEvents(first.entry.turnId)).toEqual(history);
         expect(requireSchedulerExecutionAttempt(coreDb, first.attemptId)).toEqual(originalAttempt);
         expect(originalRun(first)).toEqual(admissionHistory);
-        expect(resident()?.id).toBe(
-          scenario === 'switch agent' ? second.agentSessionId : first.agentSessionId
-        );
+        expect(resident()?.id).toBe(scenario === 'switch agent' ? second.launchId : first.launchId);
       } finally {
         predecessorSpy.mockRestore();
         commandSpy.mockRestore();

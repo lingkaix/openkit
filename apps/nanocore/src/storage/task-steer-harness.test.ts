@@ -43,8 +43,8 @@ import {
 import { TEST_WORKER_RELEASE_IDENTITY } from '../test-support/release-identity.js';
 import { createTestQueueEntry } from '../test-support/scheduler-admissions.js';
 import { disposeTestStore } from '../test-support/store.js';
-import { createThreadOperationImplementations } from '../thread-operation-implementations.js';
 import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
+import { createThreadOperationImplementations } from '../thread-operation-implementations.js';
 import { getControlStoreWorkerClient } from './control-store-worker-client.js';
 import { openCoreDb, openWorkspaceDb } from './db.js';
 import { applyMigrations } from './migrate.js';
@@ -130,12 +130,12 @@ async function fixture(
     undefined,
     { turnId, status: 'pending', agentId: manifest.id, executorKind: 'worker' }
   );
-  const agentSessionId = allocateEntityId('as');
+  const launchId = allocateEntityId('as');
   const admitted = await native
     .admitTurn(entry, {
       attemptId: testEntityId('attempt', `steer-${turnId}`),
-      agentSessionId,
-      candidateAgentSessionId: agentSessionId,
+      launchId,
+      candidateLaunchId: launchId,
     })
     .catch((cause) => {
       throw new Error('Fixture exact native admission failed.', { cause });

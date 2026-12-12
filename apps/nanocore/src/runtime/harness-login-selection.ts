@@ -83,7 +83,7 @@ export interface PreparedHarnessLoginSelection {
   /** Exact Thread revision in the admitted Workspace database generation. */
   readonly thread: HarnessLoginThreadRead;
   /** Workspace ACK read-back from this preparation's own predecessor close. */
-  readonly departure?: HarnessLoginDeparture & { readonly agentSessionId: string };
+  readonly departure?: HarnessLoginDeparture & { readonly launchId: string };
   readonly predecessorGrantId: string | null;
   /** Captured from this composition only; later configuration and quota cannot reconstruct it. */
   readonly preferenceSkip?: HarnessLoginPreferenceSkip;
@@ -213,7 +213,7 @@ function candidates(
       !grant.allowedInjectionPaths.includes('runtime-token') ||
       grant.targetCapabilityId !== null ||
       (grant.targetAgentId !== null && grant.targetAgentId !== input.agentSetup.manifest.id) ||
-      (grant.targetAgentSessionId !== null && !sessionIds.includes(grant.targetAgentSessionId)) ||
+      (grant.targetLaunchId !== null && !sessionIds.includes(grant.targetLaunchId)) ||
       (grant.expiresAt !== null && grant.expiresAt <= now)
     )
       return [];
@@ -233,7 +233,7 @@ function candidates(
       assertCredentialGrantShapeMatchesDeclaration(
         {
           agentId: input.agentSetup.manifest.id,
-          agentSessionId: grant.targetAgentSessionId ?? sessionIds[0]!,
+          launchId: grant.targetLaunchId ?? sessionIds[0]!,
           workspaceId,
           responsibleUserId,
           now: () => now,
@@ -330,9 +330,7 @@ export function prepareHarnessLoginSelection(
     coreDb,
     input,
     authored,
-    predecessor
-      ? [input.freshAgentSessionId, predecessor.scope.agentSessionId]
-      : [input.freshAgentSessionId],
+    predecessor ? [input.freshLaunchId, predecessor.scope.launchId] : [input.freshLaunchId],
     threadLogin,
     refreshBusy,
     now
@@ -340,8 +338,8 @@ export function prepareHarnessLoginSelection(
   // Only the actual predecessor's exact grant may retain a Session-scoped selection.
   const selectable = rows.filter(
     ({ grant }) =>
-      grant.targetAgentSessionId === null ||
-      grant.targetAgentSessionId === input.freshAgentSessionId ||
+      grant.targetLaunchId === null ||
+      grant.targetLaunchId === input.freshLaunchId ||
       grant.grantId === previous?.vaultGrantId
   );
   const byReference = new Map<string, (typeof selectable)[number]>();
@@ -445,7 +443,7 @@ export function assertPreparedHarnessLoginSelection(
   coreDb: CoreDb,
   input: PrepareLaunchForTurnInput,
   selection: PreparedHarnessLoginSelection,
-  agentSessionId: string,
+  launchId: string,
   refreshBusy: (referenceId: string) => boolean,
   now: string
 ): void {
@@ -453,7 +451,7 @@ export function assertPreparedHarnessLoginSelection(
     coreDb,
     input,
     selection.authored,
-    [agentSessionId],
+    [launchId],
     selection.departure?.postLogin ?? selection.threadLogin,
     refreshBusy,
     now
@@ -515,7 +513,7 @@ function readLoginSuccessor(db: WorkspaceDb, pkg: AgentEnvironmentPackage) {
   const run = readTurnSandboxRun(db.sqlite, pkg.scope);
   if (
     !run ||
-    run.launch.launchId !== pkg.scope.agentSessionId ||
+    run.launch.launchId !== pkg.scope.launchId ||
     run.launch.packageSnapshotId !== pkg.snapshotId
   )
     throw unavailable();
@@ -533,7 +531,7 @@ export interface HarnessLoginReplacementRead {
   readonly successor: ReturnType<typeof readLoginSuccessor>;
   readonly packages: readonly ReturnType<typeof requireAgentEnvironmentPackageSnapshot>[];
   readonly predecessor: {
-    readonly agentSessionId: string;
+    readonly launchId: string;
     readonly packageSnapshotId: string;
     readonly declarationId: string;
     readonly planId: string;
@@ -556,7 +554,7 @@ export function readHarnessLoginPredecessor(
   const threadRevision = readHarnessLoginThread(db, pkg.scope.threadId).revision;
   const source = selectThreadNativeResumeSource(
     pkg.scope.threadId,
-    pkg.scope.agentSessionId,
+    pkg.scope.launchId,
     {
       agentId: pkg.agent.agentId,
       runtimeKind: pkg.agent.runtimeKind,
@@ -594,7 +592,7 @@ export function readHarnessLoginPredecessor(
     original.consumer !== declaration.consumer ||
     original.id !== declaration.id ||
     original.requirementId !== declaration.requirementId ||
-    old.scope.agentSessionId !== source.id ||
+    old.scope.launchId !== source.id ||
     old.scope.workspaceId !== db.workspaceId ||
     old.scope.threadId !== pkg.scope.threadId
   )
@@ -621,12 +619,12 @@ export function readHarnessLoginPredecessor(
       (previousReceiptId !== undefined || receipt.revocationStatus === 'active') &&
       receipt.planId === planId &&
       receipt.grantId === original.vaultGrantId &&
-      receipt.agentSessionId === source.id &&
+      receipt.launchId === source.id &&
       db.sqlite
         .prepare(
           `SELECT 1 FROM vault_use_records u JOIN audit_events a ON a.audit_event_id=u.audit_event_id
        WHERE u.owner_scope='workspace' AND u.workspace_id=? AND u.vault_reference_id=?
-       AND u.grant_id=? AND u.plan_id=? AND u.receipt_id=? AND u.agent_session_id=? AND u.outcome='succeeded'
+       AND u.grant_id=? AND u.plan_id=? AND u.receipt_id=? AND u.launch_id=? AND u.outcome='succeeded'
        AND a.workspace_id=? AND a.action='vault.resolve' AND a.outcome='succeeded' LIMIT 1`
         )
         .get(
@@ -644,7 +642,7 @@ export function readHarnessLoginPredecessor(
   let selectedAttempt: string | undefined;
   const attempts = coreDb.sqlite
     .prepare(
-      'SELECT attempt_id AS attemptId FROM scheduler_execution_attempts WHERE agent_session_id=? ORDER BY attempt_id'
+      'SELECT attempt_id AS attemptId FROM scheduler_execution_attempts WHERE launch_id=? ORDER BY attempt_id'
     )
     .all(source.id);
   for (const row of attempts) {
@@ -679,7 +677,7 @@ export function readHarnessLoginPredecessor(
       backend.packageSnapshotId
     );
     if (
-      record.snapshot.scope.agentSessionId !== source.id ||
+      record.snapshot.scope.launchId !== source.id ||
       record.snapshot.scope.threadId !== source.threadId ||
       record.snapshot.scope.turnId !== attempt.turnId ||
       record.snapshotId !== attempt.inputRef ||
@@ -708,7 +706,7 @@ export function readHarnessLoginPredecessor(
     successor,
     packages: [...packages.values()],
     predecessor: {
-      agentSessionId: source.id,
+      launchId: source.id,
       packageSnapshotId: old.snapshotId,
       declarationId: original.id,
       planId,
@@ -787,7 +785,7 @@ export function assertPreparedHarnessLoginReplacement(
     plan.injectionVisibility !== 'runtime-token' ||
     receipt.planId !== plan.planId ||
     receipt.grantId !== grant.grantId ||
-    receipt.agentSessionId !== prepared.session.id ||
+    receipt.launchId !== prepared.session.id ||
     receipt.receiptId !== prepared.predecessor.receiptId ||
     warm ||
     grant.vaultReferenceId !== prepared.predecessor.referenceId ||
@@ -795,7 +793,7 @@ export function assertPreparedHarnessLoginReplacement(
       ? receipt.revocationStatus !== 'revoked' ||
         successorReceipt.planId !== `plan_${pkg.snapshotId}_${successorDeclaration.id}` ||
         successorReceipt.grantId !== successorDeclaration.vaultGrantId ||
-        successorReceipt.agentSessionId !== pkg.scope.agentSessionId ||
+        successorReceipt.launchId !== pkg.scope.launchId ||
         successorReceipt.revocationStatus !== 'active'
       : receipt.revocationStatus !== 'active') ||
     declaration.vaultGrantId !== grant.grantId ||
@@ -810,7 +808,7 @@ export function assertPreparedHarnessLoginReplacement(
     !db.sqlite
       .prepare(`SELECT 1 FROM vault_use_records u JOIN audit_events a ON a.audit_event_id=u.audit_event_id
       WHERE u.owner_scope='workspace' AND u.workspace_id=? AND u.vault_reference_id=? AND u.grant_id=?
-      AND u.plan_id=? AND u.receipt_id=? AND u.agent_session_id=? AND u.outcome='succeeded'
+      AND u.plan_id=? AND u.receipt_id=? AND u.launch_id=? AND u.outcome='succeeded'
       AND a.workspace_id=? AND a.action='vault.resolve' AND a.outcome='succeeded' LIMIT 1`)
       .get(
         db.workspaceId,
@@ -838,7 +836,7 @@ export function assertCurrentSchedulerRetirementSelection(
       readonly workspaceId: string;
       readonly threadId: string;
       readonly turnId: string;
-      readonly agentSessionId?: string;
+      readonly launchId?: string;
     };
     readonly warmHandoff?: boolean;
     /** Native whole-Sandbox seal: reads the current revision of B's selected storage, which need not be the retired Sandbox's storage. */
@@ -881,7 +879,7 @@ export function assertCurrentSchedulerRetirementSelection(
     selection.workspaceId !== attempt.workspaceId ||
     selection.threadId !== attempt.threadId ||
     selection.turnId !== attempt.turnId ||
-    selection.agentSessionId !== attempt.agentSessionId ||
+    selection.launchId !== attempt.launchId ||
     selection.packageSnapshotId !== attempt.inputRef ||
     selection.agentId !== entry.requestedAgentId ||
     (input.expectedBackendId !== undefined && attempt.backendId !== input.expectedBackendId) ||
@@ -893,8 +891,8 @@ export function assertCurrentSchedulerRetirementSelection(
       (selection.workspaceId !== input.expectedScope.workspaceId ||
         selection.threadId !== input.expectedScope.threadId ||
         selection.turnId !== input.expectedScope.turnId ||
-        (input.expectedScope.agentSessionId !== undefined &&
-          selection.agentSessionId !== input.expectedScope.agentSessionId)))
+        (input.expectedScope.launchId !== undefined &&
+          selection.launchId !== input.expectedScope.launchId)))
   )
     refuse('Successor retirement selection changed before admission.');
 
@@ -957,7 +955,7 @@ export function assertCurrentSchedulerRetirementSelection(
         workspaceId: selection.workspaceId,
         threadId: selection.threadId,
         turnId: selection.turnId,
-        agentSessionId: selection.agentSessionId,
+        launchId: selection.launchId,
         triggerActor: entry.triggerActor,
       },
       snapshotId: selection.packageSnapshotId,

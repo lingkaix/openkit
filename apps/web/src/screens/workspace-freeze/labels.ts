@@ -66,13 +66,13 @@ export function workspaceBlockerReferenceLabel(blocker: WorkspaceBlocker): strin
         `Attempt ${blocker.reference.attemptId}`,
         `Thread ${blocker.reference.threadId}`,
         `Turn ${blocker.reference.turnId}`,
-        blocker.reference.agentSessionId
-          ? `AgentSession ${blocker.reference.agentSessionId}`
+        blocker.reference.launchId
+          ? `AgentSession ${blocker.reference.launchId}`
           : 'Prelaunch attempt',
       ].join(' · ');
     case 'worker-residency':
-      return 'agentSessionId' in blocker.reference
-        ? `AgentSession ${blocker.reference.agentSessionId}`
+      return 'launchId' in blocker.reference
+        ? `AgentSession ${blocker.reference.launchId}`
         : `Storage ${blocker.reference.storageRef}`;
     case 'pending-request':
       return `Thread ${blocker.reference.threadId}, Request ${blocker.reference.pendingRequestId}`;

@@ -30,7 +30,7 @@ const attempt: Awaited<ReturnType<AdmitNanoHostSubmission>>['attempt'] = {
   workspaceId: 'workspace',
   threadId: 'thread',
   turnId: 'turn',
-  agentSessionId: 'session',
+  launchId: 'session',
   queueEntryId: 'queue',
   preparationInputJson: '{}',
   terminalCause: null,

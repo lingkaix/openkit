@@ -62,14 +62,14 @@ function chatRequest(
 }
 
 describe('PromptCacheKeyResolver', () => {
-  it.each(['workspaceId', 'threadId', 'agentSessionId', 'sessionId'] as const)(
+  it.each(['workspaceId', 'threadId', 'launchId', 'sessionId'] as const)(
     'keeps trusted %s when public metadata conflicts',
     (field) => {
       const resolver = new PromptCacheKeyResolver({ randomId: () => 'fallback' });
       const scope = {
         workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
         threadId: 'th_00000000-0000-7000-8000-000000000001',
-        agentSessionId: 'trusted-agent-session',
+        launchId: 'trusted-agent-session',
         sessionId: 'trusted-session',
       };
       const baseline = resolver.withPromptCacheKey(providerConfig(), responsesRequest(), scope);
@@ -84,14 +84,14 @@ describe('PromptCacheKeyResolver', () => {
     }
   );
 
-  it.each(['workspaceId', 'threadId', 'agentSessionId', 'sessionId'] as const)(
+  it.each(['workspaceId', 'threadId', 'launchId', 'sessionId'] as const)(
     'uses advisory %s when the trusted caller omits it',
     (field) => {
       const resolver = new PromptCacheKeyResolver({ randomId: () => 'fallback' });
       const scope = {
         workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
         threadId: 'th_00000000-0000-7000-8000-000000000001',
-        agentSessionId: 'trusted-agent-session',
+        launchId: 'trusted-agent-session',
         sessionId: 'trusted-session',
       };
       const { [field]: advisoryValue, ...partialScope } = scope;
@@ -212,7 +212,7 @@ describe('PromptCacheKeyResolver', () => {
           openkit: {
             workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
             threadId: 'th_00000000-0000-7000-8000-000000000001',
-            agentSessionId: 'session_demo',
+            launchId: 'session_demo',
           },
         },
       })
@@ -224,7 +224,7 @@ describe('PromptCacheKeyResolver', () => {
           openkit: {
             workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
             threadId: 'th_00000000-0000-7000-8000-000000000001',
-            agentSessionId: 'session_demo',
+            launchId: 'session_demo',
           },
         },
       })
@@ -247,7 +247,7 @@ describe('PromptCacheKeyResolver', () => {
         provider,
         responsesRequest({ model: index === 1 ? 'gpt-5.2' : 'gpt-5.1' }),
         {
-          agentSessionId: 'session_demo',
+          launchId: 'session_demo',
           threadId: 'th_00000000-0000-7000-8000-000000000001',
           workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
         }

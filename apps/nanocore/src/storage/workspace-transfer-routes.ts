@@ -1027,7 +1027,7 @@ export function assertWorkerTraceCoverage(
     string,
     Pick<
       ReturnType<typeof parseWorkerContextPackageTrace>,
-      'turnId' | 'threadId' | 'agentSessionId' | 'packageSnapshotId'
+      'turnId' | 'threadId' | 'launchId' | 'packageSnapshotId'
     >,
   ])[]
 ) {
@@ -1046,13 +1046,13 @@ export function assertWorkerTraceCoverage(
     if (
       prior &&
       (prior.threadId !== pkg.threadId ||
-        prior.launchId !== pkg.agentSessionId ||
+        prior.launchId !== pkg.launchId ||
         prior.packageSnapshotId !== pkg.snapshotId)
     )
       refuse();
     expected.set(pkg.turnId, {
       threadId: pkg.threadId,
-      launchId: pkg.agentSessionId,
+      launchId: pkg.launchId,
       packageSnapshotId: pkg.snapshotId,
     });
   }
@@ -1062,7 +1062,7 @@ export function assertWorkerTraceCoverage(
       !owner ||
       path !== `threads/${trace.threadId}/turns/${trace.turnId}/context-package.json` ||
       trace.threadId !== owner.threadId ||
-      trace.agentSessionId !== owner.launchId ||
+      trace.launchId !== owner.launchId ||
       trace.packageSnapshotId !== owner.packageSnapshotId
     )
       refuse();

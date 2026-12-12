@@ -197,7 +197,7 @@ function acceptedContextPackageRootDigest(
     workspaceInput.kind !== 'generated' ||
     workspaceInput.access !== 'read-only' ||
     workspaceInput.target !==
-      workerSessionInputPaths(environmentPackage.scope.agentSessionId).contextRoot ||
+      workerSessionInputPaths(environmentPackage.scope.launchId).contextRoot ||
     'mount' in workspaceInput ||
     workspaceInput.source.kind !== 'generated' ||
     workspaceInput.source.pathRef !== `threads/${threadId}/turns/${turnId}/context-package` ||

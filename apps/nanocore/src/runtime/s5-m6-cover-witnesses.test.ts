@@ -265,7 +265,7 @@ describe('S5 Step 2: M6 cover, participant census, P4 four-guard audit, and purg
       });
       await openNanoHostHarnessHandle(root.harnessWriter(), {
         bindingCompatibilityKey: '3'.repeat(64),
-        agentSessionId: sessionA,
+        launchId: sessionA,
         harnessHandleId: 'binding-peer-a',
         effectiveSetupGeneration: 1,
         harnessInstanceId: harnessId,
@@ -275,7 +275,7 @@ describe('S5 Step 2: M6 cover, participant census, P4 four-guard audit, and purg
       });
       await openNanoHostHarnessHandle(root.harnessWriter(), {
         bindingCompatibilityKey: '4'.repeat(64),
-        agentSessionId: sessionB,
+        launchId: sessionB,
         harnessHandleId: 'binding-peer-b',
         effectiveSetupGeneration: 1,
         harnessInstanceId: harnessId,
@@ -285,7 +285,7 @@ describe('S5 Step 2: M6 cover, participant census, P4 four-guard audit, and purg
       });
 
       const reserved = await root.createAndReserve({
-        agentSessionId: sessionA,
+        launchId: sessionA,
         authorizeContributor: () => true,
         deploymentId: root.deploymentId,
         layout: STORAGE_LAYOUT,
@@ -316,7 +316,7 @@ describe('S5 Step 2: M6 cover, participant census, P4 four-guard audit, and purg
         workspaceId: DEMO_WORKSPACE_ID,
       });
       expect(shared.contributors).toHaveLength(2);
-      expect(root.readThreadBinding(threadB)?.agentSessionId).toBe(sessionB);
+      expect(root.readThreadBinding(threadB)?.launchId).toBe(sessionB);
       return { root, shared, threadB, initialized };
     },
     async ({ root, shared, threadB, initialized }) => {
@@ -350,7 +350,7 @@ describe('S5 Step 2: M6 cover, participant census, P4 four-guard audit, and purg
       const threadA = testEntityId('th', 's5_m6_hist_a');
       const threadB = testEntityId('th', 's5_m6_hist_b');
       const reserved = await root.createAndReserve({
-        agentSessionId: testEntityId('as', 's5_m6_hist_a'),
+        launchId: testEntityId('as', 's5_m6_hist_a'),
         authorizeContributor: () => true,
         deploymentId: root.deploymentId,
         layout: STORAGE_LAYOUT,
@@ -422,7 +422,7 @@ describe('S5 Step 2: M6 cover, participant census, P4 four-guard audit, and purg
     async (registerCleanup) => {
       const root = await createM6Root(registerCleanup, 'p4-no-idle');
       const reserved = await root.createAndReserve({
-        agentSessionId: testEntityId('as', 's5_m6_p4_noidle'),
+        launchId: testEntityId('as', 's5_m6_p4_noidle'),
         authorizeContributor: () => true,
         deploymentId: root.deploymentId,
         layout: STORAGE_LAYOUT,
@@ -474,7 +474,7 @@ describe('S5 Step 2: M6 cover, participant census, P4 four-guard audit, and purg
     async (registerCleanup) => {
       const root = await createM6Root(registerCleanup, 'p4-quarantine');
       const reserved = await root.createAndReserve({
-        agentSessionId: testEntityId('as', 's5_m6_p4_q'),
+        launchId: testEntityId('as', 's5_m6_p4_q'),
         authorizeContributor: () => true,
         deploymentId: root.deploymentId,
         layout: STORAGE_LAYOUT,
@@ -507,13 +507,13 @@ describe('S5 Step 2: M6 cover, participant census, P4 four-guard audit, and purg
       expect(detached).toMatchObject({
         state: 'unknown',
         currentSandboxBindingRef: null,
-        currentAgentSessionId: null,
+        reservationLaunchId: null,
         currentThreadId: null,
         currentWorkSlotRef: null,
       });
       await expect(
         root.reserve({
-          agentSessionId: testEntityId('as', 's5_m6_p4_q_next'),
+          launchId: testEntityId('as', 's5_m6_p4_q_next'),
           authorizeContributor: () => true,
           expectedRevision: detached.revision,
           layout: STORAGE_LAYOUT,
@@ -546,7 +546,7 @@ describe('S5 Step 2: M6 cover, participant census, P4 four-guard audit, and purg
     async (registerCleanup) => {
       const root = await createM6Root(registerCleanup, 'p4-unactivated');
       const reserved = await root.createAndReserve({
-        agentSessionId: testEntityId('as', 's5_m6_p4_unact'),
+        launchId: testEntityId('as', 's5_m6_p4_unact'),
         authorizeContributor: () => true,
         deploymentId: root.deploymentId,
         layout: STORAGE_LAYOUT,
@@ -606,7 +606,7 @@ describe('S5 Step 2: M6 cover, participant census, P4 four-guard audit, and purg
       });
       await openNanoHostHarnessHandle(root.harnessWriter(), {
         bindingCompatibilityKey: '7'.repeat(64),
-        agentSessionId: sessionA,
+        launchId: sessionA,
         harnessHandleId: 'binding-s5-atomic',
         effectiveSetupGeneration: 1,
         harnessInstanceId: 'harness-s5-m6-atomic',
@@ -615,7 +615,7 @@ describe('S5 Step 2: M6 cover, participant census, P4 four-guard audit, and purg
         workspaceId: DEMO_WORKSPACE_ID,
       });
       const reserved = await root.createAndReserve({
-        agentSessionId: sessionA,
+        launchId: sessionA,
         authorizeContributor: () => true,
         deploymentId: root.deploymentId,
         layout: STORAGE_LAYOUT,
@@ -661,7 +661,7 @@ describe('S5 Step 2: M6 cover, participant census, P4 four-guard audit, and purg
     try {
       const root = await createM6Root((fn) => cleanups.push(fn), 'purge-controls');
       const reserved = await root.createAndReserve({
-        agentSessionId: testEntityId('as', 's5_m6_purge'),
+        launchId: testEntityId('as', 's5_m6_purge'),
         authorizeContributor: () => true,
         deploymentId: root.deploymentId,
         layout: STORAGE_LAYOUT,

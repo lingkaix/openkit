@@ -95,7 +95,7 @@ it('V1/V2: a shared slot keeps the reservation contributor of only the attached 
     purpose: 'work' as const,
     authorizeContributor: () => true,
     threadId: 'first',
-    agentSessionId: 'session-1',
+    launchId: 'session-1',
     sandboxBindingRef: 'sandbox-1',
     now,
   };
@@ -119,10 +119,10 @@ it('V1/V2: a shared slot keeps the reservation contributor of only the attached 
   const shared = admitWorkerStorageContributor(owner, second);
   expect(shared.contributors).toHaveLength(2);
   expect(shared.contributors[1]?.workSlotRef).toBe(attached.currentWorkSlotRef);
-  expect(shared).toMatchObject({ currentThreadId: 'first', currentAgentSessionId: 'session-1' });
+  expect(shared).toMatchObject({ currentThreadId: 'first', reservationLaunchId: 'session-1' });
   expect(() =>
     owner.sqlite.exec(
-      `UPDATE worker_storage_contributors SET reservation_agent_session_id = 'second' WHERE thread_id = 'second'`
+      `UPDATE worker_storage_contributors SET reservation_launch_id = 'second' WHERE thread_id = 'second'`
     )
   ).toThrow('UNIQUE');
   const idle = releaseWorkerStorageAttachment(owner, {
@@ -134,7 +134,7 @@ it('V1/V2: a shared slot keeps the reservation contributor of only the attached 
   });
   expect(idle).toMatchObject({
     currentThreadId: null,
-    currentAgentSessionId: null,
+    reservationLaunchId: null,
     currentSandboxBindingRef: null,
   });
   reserveWorkerStorageAttachment(owner, {
@@ -142,12 +142,12 @@ it('V1/V2: a shared slot keeps the reservation contributor of only the attached 
     storageRef,
     expectedRevision: idle.revision,
     threadId: 'third',
-    agentSessionId: 'session-3',
+    launchId: 'session-3',
     sandboxBindingRef: 'sandbox-2',
   });
   expect(getWorkerStorageBinding(owner, { storageRef })).toMatchObject({
     currentThreadId: 'third',
-    currentAgentSessionId: 'session-3',
+    reservationLaunchId: 'session-3',
     currentSandboxBindingRef: 'sandbox-2',
   });
   owner.sqlite.exec('DELETE FROM worker_storage_contributors WHERE attachment_generation = 2');

@@ -2850,7 +2850,7 @@ export async function prepareControlTerminal(
       row.workspace_id !== input.owner.workspaceId ||
       row.thread_id !== turn.threadId ||
       row.turn_id !== turn.id ||
-      row.agent_session_id !== evidenceLaunch(db, input) ||
+      row.launch_id !== evidenceLaunch(db, input) ||
       z
         .array(z.string())
         .parse(JSON.parse(String(row.required_features_json)))
@@ -3348,7 +3348,7 @@ export function applyControlTerminal(
       record.workspaceId !== input.owner.workspaceId ||
       record.threadId !== turn.threadId ||
       record.turnId !== turn.id ||
-      record.agentSessionId !== evidenceLaunch(db, input) ||
+      record.launchId !== evidenceLaunch(db, input) ||
       record.requiredFeatures.some(
         (feature) => !['runtime.evidence.v1', 'worker.runtime-provenance.v1'].includes(feature)
       )

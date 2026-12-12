@@ -323,7 +323,7 @@ async function fixture(
     inferenceCredential,
     open: async (resume = null, env = {}) => {
       const session = await adapter.openSession({
-        agentSessionId: 'session-a',
+        launchId: 'session-a',
         controlRoot: join(dirs.root, 'control'),
         environment: {
           HOME: dirs.home,
@@ -389,7 +389,7 @@ function turnInput(
     },
     runtimeProvenance: {
       lineage: {
-        agentSessionId: 'session-a',
+        launchId: 'session-a',
         packageSnapshotId: 'package-1',
         threadId: 'th_00000000-0000-730e-88b8-d76794f39a2f',
         turnId: overrides.turnId ?? 'tu_00000000-0000-7e49-8268-e35715b55d0c',
@@ -458,7 +458,7 @@ export default function (pi) {
       workspaceId: 'ws_00000000-0000-7ac9-b7d9-236a01857edc',
       threadId: 'th_00000000-0000-730e-88b8-d76794f39a2f',
       turnId: 'tu_00000000-0000-7e49-8268-e35715b55d0c',
-      agentSessionId: 'as_00000000-0000-7cdd-bdd1-9b4637990c65',
+      launchId: 'as_00000000-0000-7cdd-bdd1-9b4637990c65',
       packageSnapshotId: 'package-1',
     };
     const packagePath = join(f.dirs.root, 'package.json');
@@ -932,7 +932,7 @@ describe('Pi resume proof', () => {
     });
     const open = (reference: string) =>
       adapter.openSession({
-        agentSessionId: 'session-a',
+        launchId: 'session-a',
         controlRoot: join(dirs.root, 'control'),
         environment: { HOME: dirs.home, PATH: process.env.PATH ?? '' },
         loopback: {
@@ -1008,7 +1008,7 @@ describe('Pi resume proof', () => {
     const inferenceCredential = credential();
     await expect(
       registered.openSession({
-        agentSessionId: 'session-a',
+        launchId: 'session-a',
         controlRoot: join(dirs.root, 'control'),
         environment: {
           DECOY_SECRET: inferenceCredential,
@@ -1056,7 +1056,7 @@ describe('Pi resume proof', () => {
       inferenceCredential?: string;
     }) =>
       adapter.openSession({
-        agentSessionId: 'session-a',
+        launchId: 'session-a',
         controlRoot: join(dirs.root, 'control'),
         environment: { HOME: dirs.home, PATH: process.env.PATH ?? '' },
         loopback: {
@@ -1111,7 +1111,7 @@ process.on('SIGTERM', () => {}); setInterval(() => {}, 1000);`;
       ? createPiResidentAdapterWithClock(adapterOptions, clock)
       : createPiResidentAdapter(adapterOptions);
     return adapter.openSession({
-      agentSessionId: 'session-a',
+      launchId: 'session-a',
       controlRoot: join(dirs.root, 'control'),
       environment: { HOME: dirs.home, PATH: process.env.PATH ?? '' },
       loopback: {
@@ -1318,7 +1318,7 @@ ${
       ? createPiResidentAdapterWithClock(adapterOptions, options.clock)
       : createPiResidentAdapter(adapterOptions);
     return adapter.openSession({
-      agentSessionId: 'session-a',
+      launchId: 'session-a',
       controlRoot: join(dirs.root, 'control'),
       environment: { HOME: dirs.home, PATH: process.env.PATH ?? '' },
       loopback: {
@@ -1420,7 +1420,7 @@ describe('Pi controlled channel faults', () => {
       inferenceCredential: credential(),
     };
     const session = await adapter.openSession({
-      agentSessionId: 'session-a',
+      launchId: 'session-a',
       controlRoot: join(dirs.root, 'control'),
       environment: {
         HOME: dirs.home,
@@ -3070,7 +3070,7 @@ describe('Pi resident host', () => {
       hostCommand: [process.execPath, script],
     });
     const session = await adapter.openSession({
-      agentSessionId: 'session-a',
+      launchId: 'session-a',
       controlRoot: join(dirs.root, 'control'),
       environment: { HOME: dirs.home, PATH: process.env.PATH ?? '' },
       loopback: {
@@ -3124,7 +3124,7 @@ describe('Pi resident host', () => {
       });
       const open = () =>
         adapter.openSession({
-          agentSessionId: 'session-a',
+          launchId: 'session-a',
           controlRoot: join(dirs.root, 'control'),
           environment: { HOME: dirs.home, PATH: process.env.PATH ?? '', TMPDIR: dirs.root },
           loopback: {

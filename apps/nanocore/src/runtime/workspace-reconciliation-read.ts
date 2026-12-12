@@ -46,7 +46,7 @@ export function listWorkspaceReconciliationRecords(
 interface WorkspaceCaptureGateAnchor {
   readonly attemptId: string;
   readonly workspaceId: string;
-  readonly agentSessionId: string;
+  readonly launchId: string;
   readonly packageSnapshotId: string;
   readonly backendSessionId: string;
   readonly sandboxBindingRef: string;
@@ -67,7 +67,7 @@ export function matchesCompletedWorkspaceCaptureRecovery(
     record.retentionDecision === 'teardown-backend' &&
     record.finishedAt === receipt.result.collectedAt &&
     record.workspaceId === identity.workspaceId &&
-    [anchor.attemptId, anchor.agentSessionId, anchor.packageSnapshotId].every((id) =>
+    [anchor.attemptId, anchor.launchId, anchor.packageSnapshotId].every((id) =>
       record.affectedRecordIds.includes(id)
     ) &&
     summary.attemptId === anchor.attemptId &&
@@ -122,7 +122,7 @@ export function verifyWorkspaceCaptureAtGateInDb(
     const identity = WorkspaceCollectionIdentitySchema.parse(recorded);
     if (
       identity.workspaceId !== anchor.workspaceId ||
-      identity.agentSessionId !== anchor.agentSessionId ||
+      identity.launchId !== anchor.launchId ||
       identity.packageSnapshotId !== anchor.packageSnapshotId ||
       identity.collectionId !== collectionId ||
       (boundary === 'successor' &&

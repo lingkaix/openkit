@@ -59,7 +59,7 @@ export interface WorkerStorageBinding {
   readonly contributors: readonly WorkerStorageContributor[];
   readonly createdAt: string;
   /** Original reservation contributor, not a roster of all Sandbox members. */
-  readonly currentAgentSessionId: string | null;
+  readonly reservationLaunchId: string | null;
   readonly currentSandboxBindingRef: string | null;
   readonly currentThreadId: string | null;
   readonly currentWorkSlotRef: string | null;
@@ -157,7 +157,7 @@ interface WorkerStorageContributorRow {
   created_at: string;
   goal_id: string | null;
   purpose: WorkerStorageContributor['purpose'];
-  reservation_agent_session_id: string | null;
+  reservation_launch_id: string | null;
   responsible_user_id: string;
   storage_ref: string;
   task_id: string | null;
@@ -325,7 +325,7 @@ export function readWorkspaceStorageCleanupCensus(
       if (
         binding.state === 'attached' ||
         row.writer_hold !== 0 ||
-        binding.currentAgentSessionId !== null ||
+        binding.reservationLaunchId !== null ||
         binding.currentThreadId !== null ||
         binding.currentWorkSlotRef !== null ||
         binding.currentSandboxBindingRef !== null
@@ -397,7 +397,7 @@ export function authorizeAttachedWorkerStorageReplacement(
 export function reserveWorkerStorageAttachment(
   owner: WorkerStorageBindingDb,
   input: WorkerStorageSelectionInput & {
-    readonly agentSessionId: string;
+    readonly launchId: string;
     readonly now?: string;
     readonly reuseWorkSlotRef?: string;
     readonly runtimeTargetId: string;
@@ -502,7 +502,7 @@ export function reserveWorkerStorageAttachment(
           'Worker storage reservation changed concurrently.'
         );
       }
-      insertContributor(owner, contributor, requireIdentity(input.agentSessionId, 'AgentSession'));
+      insertContributor(owner, contributor, requireIdentity(input.launchId, 'AgentSession'));
       return requireWorkerStorageBinding(owner, input.storageRef);
     }
   );
@@ -1184,13 +1184,13 @@ function assertAdmission(binding: WorkerStorageBinding, input: WorkerStorageSele
 function insertContributor(
   owner: WorkerStorageBindingDb,
   contributor: WorkerStorageContributor,
-  reservationAgentSessionId: string | null = null
+  reservationLaunchId: string | null = null
 ): void {
   owner.sqlite
     .prepare(
       `INSERT INTO worker_storage_contributors (
          contributor_ref, storage_ref, attachment_generation, workspace_id, responsible_user_id,
-         thread_id, goal_id, task_id, purpose, work_slot_ref, created_at, reservation_agent_session_id
+         thread_id, goal_id, task_id, purpose, work_slot_ref, created_at, reservation_launch_id
        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
     )
     .run(
@@ -1205,7 +1205,7 @@ function insertContributor(
       contributor.purpose,
       contributor.workSlotRef,
       contributor.createdAt,
-      reservationAgentSessionId
+      reservationLaunchId
     );
 }
 
@@ -1274,12 +1274,11 @@ function bindingFromRow(
       : rows.find(
           (item) =>
             item.attachment_generation === row.attachment_generation &&
-            item.reservation_agent_session_id !== null
+            item.reservation_launch_id !== null
         );
   if (
     row.current_work_slot_ref !== null &&
-    (!reservation?.reservation_agent_session_id ||
-      reservation.work_slot_ref !== row.current_work_slot_ref)
+    (!reservation?.reservation_launch_id || reservation.work_slot_ref !== row.current_work_slot_ref)
   )
     throw new WorkerStorageBindingError('storage_fenced', 'Worker storage reservation is invalid.');
   const contributors = rows.map(contributorFromRow);
@@ -1290,7 +1289,7 @@ function bindingFromRow(
     attachmentGeneration: row.attachment_generation,
     contributors,
     createdAt: row.created_at,
-    currentAgentSessionId: reservation?.reservation_agent_session_id ?? null,
+    reservationLaunchId: reservation?.reservation_launch_id ?? null,
     currentSandboxBindingRef: row.current_sandbox_binding_ref,
     currentThreadId: reservation?.thread_id ?? null,
     currentWorkSlotRef: row.current_work_slot_ref,

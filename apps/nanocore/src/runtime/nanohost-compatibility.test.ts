@@ -40,7 +40,7 @@ const packageFor = (
     runtime: { image: { kind: 'reference', ref: 'openkit/worker:test' } },
     schemaVersion: 1,
     scope: {
-      agentSessionId: testEntityId('as', `agent-session-${turnId}`),
+      launchId: testEntityId('as', `agent-session-${turnId}`),
       threadId: testEntityId('th', `thread-${turnId}`),
       triggerActor: {
         kind: 'user',
@@ -105,7 +105,7 @@ const packageFor = (
 describe('Sandbox compatibility with unprovable required inputs', () => {
   it('refuses a missing isolation identity', () => {
     const pkg = packageFor('a');
-    pkg.scope.agentSessionId = '';
+    pkg.scope.launchId = '';
     expect(() => nanoHostSandboxCompatibilityKey(pkg)).toThrow(
       'exact AgentSession and Thread identities'
     );
@@ -134,7 +134,7 @@ describe('Sandbox compatibility with unprovable required inputs', () => {
     const first = packageFor('a');
     const successorId = testEntityId('as', 'successor');
     const next = JSON.parse(
-      JSON.stringify(first).replaceAll(first.scope.agentSessionId, successorId)
+      JSON.stringify(first).replaceAll(first.scope.launchId, successorId)
     ) as AgentEnvironmentPackage;
     next.snapshotId = 'successor-package';
     expect(nanoHostSandboxCompatibilityKey(first)).toBe(nanoHostSandboxCompatibilityKey(next));

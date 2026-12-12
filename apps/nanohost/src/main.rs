@@ -887,7 +887,7 @@ fn execute_effect_command(
                     || [
                         "submissionRequestId",
                         "turnId",
-                        "agentSessionId",
+                        "launchId",
                         "packageSnapshotId",
                         "leaseId",
                         "backendSessionId",

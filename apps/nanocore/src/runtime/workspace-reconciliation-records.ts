@@ -136,7 +136,7 @@ function originalCaptureIdentity(
     retained.scope.workspaceId !== anchor.workspaceId ||
     retained.scope.threadId !== anchor.threadId ||
     retained.scope.turnId !== anchor.turnId ||
-    retained.scope.agentSessionId !== anchor.agentSessionId ||
+    retained.scope.launchId !== anchor.launchId ||
     retained.backend.preferred !== anchor.backendKind
   )
     throw new Error('Workspace capture original package or backend lineage conflicts.');
@@ -155,7 +155,7 @@ function originalCaptureIdentity(
   if (
     !turn ||
     turn.threadId !== anchor.threadId ||
-    launch.launchId !== anchor.agentSessionId ||
+    launch.launchId !== anchor.launchId ||
     launch.packageSnapshotId !== anchor.packageSnapshotId ||
     turn.agentId !== retained.agent.agentId ||
     !original ||
@@ -167,7 +167,7 @@ function originalCaptureIdentity(
     workspaceId: anchor.workspaceId,
     threadId: anchor.threadId,
     turnId: anchor.turnId,
-    agentSessionId: anchor.agentSessionId,
+    launchId: anchor.launchId,
     packageSnapshotId: anchor.packageSnapshotId,
     storageRef: original.storageRef,
     workSlot: original.workSlotRef,
@@ -202,7 +202,7 @@ export async function hasPendingWorkspaceCapture(
         | 'backendSessionId'
         | 'runtimeTargetId'
         | 'originPhysicalEpoch'
-        | 'agentSessionId'
+        | 'launchId'
         | 'sandboxBindingRef'
       >
     >,
@@ -242,7 +242,7 @@ export async function hasPendingWorkspaceCapture(
           'backendSessionId',
           'runtimeTargetId',
           'originPhysicalEpoch',
-          'agentSessionId',
+          'launchId',
           'sandboxBindingRef',
         ] as const
       ).some((key) => anchor[key] !== undefined && owner[key] !== anchor[key])
@@ -355,7 +355,7 @@ export async function hasPendingWorkspaceCapture(
         bundle.workspaceId !== identity.workspaceId ||
         bundle.threadId !== identity.threadId ||
         bundle.turnId !== identity.turnId ||
-        bundle.agentSessionId !== identity.agentSessionId ||
+        bundle.launchId !== identity.launchId ||
         bundle.backendType !== fullOwner!.backendKind ||
         bundle.sourceKind !== 'workspace-capture-raw' ||
         !['collected', 'verified'].includes(bundle.importStatus) ||

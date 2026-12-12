@@ -16,7 +16,7 @@ type NanoHostCaptureAnchorHint = Pick<
   | 'backendSessionId'
   | 'runtimeTargetId'
   | 'originPhysicalEpoch'
-  | 'agentSessionId'
+  | 'launchId'
   | 'sandboxBindingRef'
 >;
 
@@ -29,7 +29,7 @@ export function readNanoHostWorkspaceCaptureAnchors(
     .prepare(`SELECT schema_version AS schemaVersion, attempt_id AS attemptId,
       workspace_id AS workspaceId, package_snapshot_id AS packageSnapshotId,
       backend_session_id AS backendSessionId, runtime_target_id AS runtimeTargetId,
-      origin_physical_epoch AS originPhysicalEpoch, agent_session_id AS agentSessionId,
+      origin_physical_epoch AS originPhysicalEpoch, launch_id AS launchId,
       sandbox_binding_ref AS sandboxBindingRef FROM worker_backend_sessions ORDER BY attempt_id`)
     .all() as Array<NanoHostCaptureAnchorHint & { schemaVersion: unknown }>;
   for (const anchor of anchors) {

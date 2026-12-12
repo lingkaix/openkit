@@ -202,7 +202,7 @@ export class WorkerNativeProofValidationError extends Error {
   /** Only admitted record ids and well-formed physical Epochs may accompany operator diagnosis. */
   public readonly diagnostic:
     | {
-        readonly proofAgentSessionId: string;
+        readonly proofLaunchId: string;
         readonly packageSnapshotId: string;
         readonly attemptId: string;
         readonly originPhysicalEpoch: string | null;
@@ -229,7 +229,7 @@ export interface WorkerGovernanceBackendSessionIdentity {
   /** Data-root deployment that exclusively owns the gateway artifacts. */
   readonly deploymentId: string;
   /** AgentSession lineage used to derive the exact sandbox id. */
-  readonly agentSessionId: string;
+  readonly launchId: string;
   /** Immutable package lineage used to derive cleanup-owned resources. */
   readonly packageSnapshotId: string;
   /** Physical backend family. */
@@ -252,13 +252,13 @@ export interface SandboxTurnWorkspaceAdmission {
 /** Exact product and desired-runtime inputs for AgentSession continuity inspection or close. */
 export interface WorkerGovernanceHarnessContinuityInput {
   /** AgentSession identity on the newly acquired admission lease during post-dispatch commit. */
-  readonly admissionAgentSessionId?: string;
+  readonly admissionLaunchId?: string;
   /** Newly acquired execution attempt ignored only after exact lineage validation. */
   readonly admissionAttemptId?: string;
   /** Commits the successor attempt's input and binding write-ahead before any retirement effect. */
   readonly beforeRetirementEffect?: (residentBindingRef?: string) => Promise<void>;
   /** Current Core AgentSession identity. */
-  readonly agentSessionId: string;
+  readonly launchId: string;
   /** Desired compatibility key; absent for proof-only inspection before package planning. */
   readonly sessionCompatibilityKey?: string;
   /** Current secret-free desired package required to prove existing-binding reuse or retire a Sandbox; absence and package-free close need no supply proof. */
@@ -445,7 +445,7 @@ export async function prepareNanoHostContextPackageImports(
   environmentPackage: AgentEnvironmentPackage,
   context: WorkerGovernanceMaterializationContext
 ): Promise<NanoHostContextPackageImport[]> {
-  const inputPaths = workerSessionInputPaths(environmentPackage.scope.agentSessionId);
+  const inputPaths = workerSessionInputPaths(environmentPackage.scope.launchId);
   const expectedInputId = `context_${environmentPackage.scope.turnId}`;
   const candidates = environmentPackage.workspace.inputs.filter(
     (input) => input.id === expectedInputId
@@ -604,7 +604,7 @@ async function prepareWorkerSupplyImports(
   if (!dataRoot) {
     throw new Error('Worker supply imports require a data root.');
   }
-  const inputPaths = workerSessionInputPaths(environmentPackage.scope.agentSessionId);
+  const inputPaths = workerSessionInputPaths(environmentPackage.scope.launchId);
   const selected = skills.map((skill) => {
     const digest = skill.integrity?.sha256;
     if (!digest || !skill.inventory) {
@@ -963,12 +963,12 @@ export function resolveNanoHostExportPath(
     return { relativePath, slot: slot.id };
   }
   if (slot.id === 'turn-output') {
-    const { root } = workerSessionInputPaths(environmentPackage.scope.agentSessionId);
+    const { root } = workerSessionInputPaths(environmentPackage.scope.launchId);
     if (slot.path !== `${root}/outputs`) {
       throw new Error('NanoHost output export has no exact admitted AgentSession slot.');
     }
     return {
-      relativePath: `${environmentPackage.scope.agentSessionId}/outputs/${relativePath}`,
+      relativePath: `${environmentPackage.scope.launchId}/outputs/${relativePath}`,
       slot: slot.id,
     };
   }
@@ -1238,7 +1238,7 @@ export interface WorkerGovernanceBackend extends ExecutionBackend {
   readThreadHandleLaunch?(input: {
     readonly threadId: string;
     readonly workspaceId: string;
-  }): { readonly agentSessionId: string } | null;
+  }): { readonly launchId: string } | null;
 
   /**
    * Proves exact retained continuity against the current desired package or closes the predecessor after scheduler admission.
@@ -1593,8 +1593,7 @@ export function openShellFilesystemGrantsFromPackagePolicy(
         access: rule.access,
         path:
           rule.id === 'openkit-context-package' &&
-          rule.workerPath ===
-            workerSessionInputPaths(environmentPackage.scope.agentSessionId).contextRoot
+          rule.workerPath === workerSessionInputPaths(environmentPackage.scope.launchId).contextRoot
             ? '/openkit/sessions'
             : rule.workerPath,
       },

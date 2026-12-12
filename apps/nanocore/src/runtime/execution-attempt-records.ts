@@ -72,7 +72,7 @@ export type SchedulerExecutionAttemptRecord = z.infer<typeof AttemptSchema>;
 const attemptSelect = `SELECT attempt.schema_version AS schemaVersion, attempt.attempt_id AS attemptId,
   attempt.queue_entry_id AS queueEntryId, admission.backend_id AS backendId,
   attempt.workspace_id AS workspaceId, attempt.thread_id AS threadId, attempt.turn_id AS turnId,
-  attempt.agent_session_id AS agentSessionId, attempt.input_ref AS inputRef,
+  attempt.launch_id AS launchId, attempt.input_ref AS inputRef,
   attempt.binding_ref AS bindingRef, attempt.phase, attempt.disposition,
   attempt.operation_id AS operationId, attempt.deadline, attempt.terminal_cause AS terminalCause,
   attempt.created_at AS createdAt,
@@ -277,7 +277,7 @@ export function readReleasedSandboxRefusalPredecessor(
       attempt.fenceRef?.startsWith('sandbox-release-refusal:') &&
       attempt.inputRef !== null &&
       attempt.bindingRef !== null &&
-      attempt.agentSessionId !== null
+      attempt.launchId !== null
   );
   if (!predecessor) return null;
   const later = attempts.slice(attempts.indexOf(predecessor) + 1);
@@ -461,7 +461,7 @@ export function bindSchedulerExecutionAttemptSession(
   coreDb: CoreDb,
   input: {
     readonly attemptId: string;
-    readonly agentSessionId: string;
+    readonly launchId: string;
     readonly now?: () => string;
   }
 ): SchedulerExecutionAttemptRecord {
@@ -470,22 +470,22 @@ export function bindSchedulerExecutionAttemptSession(
       const attempt = requireSchedulerExecutionAttempt(coreDb, input.attemptId);
       if (
         attempt.phase !== 'open' ||
-        (attempt.agentSessionId !== null && attempt.agentSessionId !== input.agentSessionId)
+        (attempt.launchId !== null && attempt.launchId !== input.launchId)
       )
         throw new ExecutionAttemptRefusal('Attempt AgentSession ownership changed.');
       if (
         kernelSchedulerScopeIsHeld(
           coreDb,
-          [`session:${input.agentSessionId}`, input.agentSessionId],
+          [`session:${input.launchId}`, input.launchId],
           attempt.attemptId
         )
       )
         throw new ExecutionAttemptRefusal('Selected AgentSession has an unresolved writer.');
-      if (attempt.agentSessionId === input.agentSessionId) return attempt;
+      if (attempt.launchId === input.launchId) return attempt;
       const updated = coreDb.sqlite
-        .prepare(`UPDATE scheduler_execution_attempts SET agent_session_id = ?
-    WHERE attempt_id = ? AND phase = 'open' AND agent_session_id IS ?`)
-        .run(input.agentSessionId, attempt.attemptId, attempt.agentSessionId);
+        .prepare(`UPDATE scheduler_execution_attempts SET launch_id = ?
+    WHERE attempt_id = ? AND phase = 'open' AND launch_id IS ?`)
+        .run(input.launchId, attempt.attemptId, attempt.launchId);
       if (updated.changes !== 1)
         throw new ExecutionAttemptRefusal('Attempt lost its AgentSession binding race.');
       recordLifecycle(coreDb, attempt, {
@@ -504,7 +504,7 @@ export interface RetirementSelectionPackageInput {
     readonly workspaceId: string;
     readonly threadId: string;
     readonly turnId: string;
-    readonly agentSessionId: string;
+    readonly launchId: string;
   };
   readonly agent: { readonly agentId: string };
   readonly backend: { readonly requiredCapabilities: readonly string[] };
@@ -550,7 +550,7 @@ export function buildSchedulerRetirementSelection(
     workspaceId: pkg.scope.workspaceId,
     threadId: pkg.scope.threadId,
     turnId: pkg.scope.turnId,
-    agentSessionId: pkg.scope.agentSessionId,
+    launchId: pkg.scope.launchId,
     packageSnapshotId: pkg.snapshotId,
     agentId: pkg.agent.agentId,
     workSlotRef,
@@ -615,7 +615,7 @@ export function assertLaunchPackageMatchesRetirementSelection(
     selection.workspaceId !== pkg.scope.workspaceId ||
     selection.threadId !== pkg.scope.threadId ||
     selection.turnId !== pkg.scope.turnId ||
-    selection.agentSessionId !== pkg.scope.agentSessionId ||
+    selection.launchId !== pkg.scope.launchId ||
     selection.packageSnapshotId !== pkg.snapshotId ||
     selection.agentId !== pkg.agent.agentId ||
     selection.workSlotRef !== workSlotRef ||
@@ -648,7 +648,7 @@ export function finalizeSchedulerExecutionAttemptInput(
       const attempt = requireSchedulerExecutionAttempt(coreDb, input.attemptId);
       if (
         attempt.phase !== 'open' ||
-        !attempt.agentSessionId ||
+        !attempt.launchId ||
         (attempt.inputRef && attempt.inputRef !== input.inputRef) ||
         (attempt.bindingRef && attempt.bindingRef !== input.bindingRef)
       )
@@ -664,7 +664,7 @@ export function finalizeSchedulerExecutionAttemptInput(
           selection.workspaceId !== attempt.workspaceId ||
           selection.threadId !== attempt.threadId ||
           selection.turnId !== attempt.turnId ||
-          selection.agentSessionId !== attempt.agentSessionId ||
+          selection.launchId !== attempt.launchId ||
           selection.packageSnapshotId !== input.inputRef ||
           selection.agentId !== entry.requestedAgentId
         )
@@ -729,7 +729,7 @@ export function recordSchedulerExecutionOperation(
         !currentSchedulerAdmissionWorkspaceAuthority(coreDb, entry, 'runtime.launch', true)
       )
         throw new ExecutionAttemptRefusal('Execution authority was revoked before the operation.');
-      if (input.submission && (!attempt.agentSessionId || !attempt.inputRef || !attempt.bindingRef))
+      if (input.submission && (!attempt.launchId || !attempt.inputRef || !attempt.bindingRef))
         throw new ExecutionAttemptRefusal(
           'Submission has no finalized package or assigned binding.'
         );

@@ -959,7 +959,7 @@ it.each(['workspace', 'server', 'revoked-agent'] as const)(
         `Bearer ${native.executor.capabilityToken}`,
         { tokenFamily: 'capability' }
       );
-      const sessionId = pkg.scope.agentSessionId;
+      const sessionId = pkg.scope.launchId;
       expect(pkg.scope).toMatchObject({
         workspaceId: source.workspaceId,
         threadId: source.threadId,
@@ -990,7 +990,7 @@ it.each(['workspace', 'server', 'revoked-agent'] as const)(
       expect(response.structuredContent).toMatchObject({
         requesterKind: 'worker',
         agentId: 'agent_codex_host',
-        agentSessionId: sessionId,
+        launchId: sessionId,
         raisingTurnId: turn.id,
         terms,
         grantId: null,
@@ -1163,19 +1163,17 @@ it.each(['workspace', 'server', 'revoked-agent'] as const)(
         { tokenFamily: 'capability' }
       );
       expect(laterTurn.id).not.toBe(turn.id);
-      expect(laterPackage.scope.agentSessionId).not.toBe(sessionId);
+      expect(laterPackage.scope.launchId).not.toBe(sessionId);
       const closes = commands.mock.calls
         .map(([command]) => command)
         .filter(
-          (command) =>
-            command.operation === 'session.close' && command.body.agentSessionId === sessionId
+          (command) => command.operation === 'session.close' && command.body.launchId === sessionId
         );
       // Frozen J2: the old member is closed exactly, or covered by one qualified whole release.
       const opened = commands.mock.calls
         .map(([command]) => command)
         .filter(
-          (command) =>
-            command.operation === 'session.open' && command.body.agentSessionId === sessionId
+          (command) => command.operation === 'session.open' && command.body.launchId === sessionId
         );
       expect(opened).toHaveLength(1);
       const [oldAttempt] = (await readAdmittedTestNanoHostSettled(f.coreDb, (sqlite) =>
@@ -1183,7 +1181,7 @@ it.each(['workspace', 'server', 'revoked-agent'] as const)(
           .prepare(
             `SELECT w.attempt_id AS attemptId, h.sandbox_runtime_id AS incarnationId
             FROM worker_backend_sessions w, harness_instance_records h
-            WHERE w.agent_session_id=? AND h.harness_instance_id=?`
+            WHERE w.launch_id=? AND h.harness_instance_id=?`
           )
           .all(sessionId, opened[0]!.harnessInstanceId)
       )) as { attemptId: string; incarnationId: string }[];
@@ -1250,7 +1248,7 @@ it.each(['workspace', 'server', 'revoked-agent'] as const)(
       }
       expect(native.executor.launches).toBe(2);
       expect(f.store.getTurnLineage(turn)?.launchId).toBe(sessionId);
-      expect(f.store.getTurnLineage(laterTurn)?.launchId).toBe(laterPackage.scope.agentSessionId);
+      expect(f.store.getTurnLineage(laterTurn)?.launchId).toBe(laterPackage.scope.launchId);
       expect(laterPackage.scope).toMatchObject({
         workspaceId: source.workspaceId,
         threadId: source.threadId,
@@ -1273,12 +1271,12 @@ it.each(['workspace', 'server', 'revoked-agent'] as const)(
           {
             approvalRequestId: request.approvalRequestId,
             grantId: issued.grantId,
-            agentSessionId: sessionId,
+            launchId: sessionId,
             raisingTurnId: turn.id,
           },
         ],
       });
-      expect(observeResidentWorker(f.coreDb, source)?.id).toBe(laterPackage.scope.agentSessionId);
+      expect(observeResidentWorker(f.coreDb, source)?.id).toBe(laterPackage.scope.launchId);
       expect(grantRows(f.coreDb, source)).toHaveLength(2);
     } finally {
       try {
@@ -1849,7 +1847,7 @@ it('issues an explicitly Worker-visible GitHub grant with exact Agent and AgentS
       lifetime: 'workspace',
       injectionPath: 'runtime-env',
       targetAgentId: 'agent_codex_host',
-      targetAgentSessionId: allocateEntityId('as'),
+      targetLaunchId: allocateEntityId('as'),
       expiresAt: '2099-01-01T00:00:00.000Z',
     };
     const raised = await f.send('vault.grant-request', {
@@ -1872,7 +1870,7 @@ it('issues an explicitly Worker-visible GitHub grant with exact Agent and AgentS
     expect(getVaultGrant(f.coreDb, result.grantId)).toMatchObject({
       allowedInjectionPaths: ['runtime-env'],
       targetAgentId: terms.targetAgentId,
-      targetAgentSessionId: terms.targetAgentSessionId,
+      targetLaunchId: terms.targetLaunchId,
       targetCapabilityId: null,
       expiresAt: terms.expiresAt,
     });
@@ -2363,7 +2361,7 @@ describe('governed User Login Workspace sharing', () => {
           lifetime: 'workspace',
           allowedInjectionPaths: ['runtime-token'],
           targetAgentId: f.terms.targetAgentId,
-          targetAgentSessionId: null,
+          targetLaunchId: null,
           targetCapabilityId: null,
           expiresAt: f.terms.expiresAt,
           approvalId: request.approvalRequestId,
@@ -2851,7 +2849,7 @@ it.each(['live', 'revoked-agent'] as const)(
         responsibleUserId: f.owner.id,
         raisingTurnId: turn.id,
         agentId: pkg.agent.agentId,
-        agentSessionId: pkg.scope.agentSessionId,
+        launchId: pkg.scope.launchId,
         state: 'pending',
         grantId: null,
         terms: f.terms,
@@ -2869,7 +2867,7 @@ it.each(['live', 'revoked-agent'] as const)(
           kind: 'agent' as const,
           userId: f.owner.id,
           agentId: pkg.agent.agentId,
-          processId: pkg.scope.agentSessionId,
+          processId: pkg.scope.launchId,
         };
         const policy = managedThreadPolicy({
           ...f.command,

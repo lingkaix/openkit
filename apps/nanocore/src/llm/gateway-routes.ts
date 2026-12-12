@@ -170,7 +170,7 @@ interface PublicLlmGatewayLineage {
   /** Agent lineage when available. */
   agentId?: string;
   /** AgentSession lineage when available. */
-  agentSessionId?: string;
+  launchId?: string;
   /** Client-supplied request id used for durable idempotency. */
   requestId?: string;
   /** Workspace source ids attributed to the call. */
@@ -285,7 +285,7 @@ async function startPublicLlmGatewayCallOnOwner(
   const { lineage } = input;
   const callInput = {
     agentId: lineage?.agentId ?? null,
-    agentSessionId: lineage?.agentSessionId ?? null,
+    launchId: lineage?.launchId ?? null,
     authorityActor: input.authorityActor,
     authentication: input.authentication,
     capabilityId: `llm.${input.endpoint}`,
@@ -609,14 +609,14 @@ function readPublicLlmGatewayLineage(metadata: unknown): PublicLlmGatewayLineage
   const turnId = readPublicGatewayString(record.turnId);
   const itemId = readPublicGatewayString(record.itemId);
   const agentId = readPublicGatewayString(record.agentId);
-  const agentSessionId = readPublicGatewayString(record.agentSessionId);
+  const launchId = readPublicGatewayString(record.launchId);
   const requestId = readPublicGatewayString(record.requestId);
   const sourceIds = readPublicGatewayStringArray(record.sourceIds);
 
   return {
     workspaceId,
     ...(agentId ? { agentId } : {}),
-    ...(agentSessionId ? { agentSessionId } : {}),
+    ...(launchId ? { launchId } : {}),
     ...(itemId ? { itemId } : {}),
     ...(requestId ? { requestId } : {}),
     ...(sourceIds ? { sourceIds } : {}),
@@ -957,7 +957,7 @@ async function startWorkerInferenceCall(input: {
       initializeRaw: true,
 
       agentId: environmentPackage.agent.agentId,
-      agentSessionId: scope.agentSessionId,
+      launchId: scope.launchId,
       authorityActor: scope.triggerActor,
       capabilityId: `llm.${input.endpoint}`,
       family: 'llm',
@@ -1003,9 +1003,9 @@ async function startWorkerInferenceCall(input: {
 const WORKER_INFERENCE_FORBIDDEN_FIELDS = [
   'access_token',
   'agentId',
-  'agentSessionId',
+  'launchId',
   'agent_id',
-  'agent_session_id',
+  'launch_id',
   'apiKey',
   'api_key',
   'authorization',
@@ -1967,7 +1967,7 @@ export function registerWorkerInferenceRoutes({
     workspaceId: string;
     threadId: string;
     turnId: string;
-    agentSessionId: string;
+    launchId: string;
     packageSnapshotId: string;
   }) => Promise<void>;
   readonly onRawOutputStop?: (
@@ -2078,7 +2078,7 @@ export function registerWorkerInferenceRoutes({
                 workspaceId: environmentPackage.scope.workspaceId,
                 threadId: environmentPackage.scope.threadId,
                 turnId: environmentPackage.scope.turnId,
-                agentSessionId: environmentPackage.scope.agentSessionId,
+                launchId: environmentPackage.scope.launchId,
                 packageSnapshotId: environmentPackage.snapshotId,
                 triggerActor: environmentPackage.scope.triggerActor,
               },
@@ -2152,7 +2152,7 @@ export function registerWorkerInferenceRoutes({
             workspaceId: scope.workspaceId,
             threadId: scope.threadId,
             turnId: scope.turnId,
-            agentSessionId: scope.agentSessionId,
+            launchId: scope.launchId,
             packageSnapshotId: environmentPackage.snapshotId,
           }).catch(() => undefined);
       };
@@ -2970,7 +2970,7 @@ export async function dispatchLogicalModel<T>(input: {
         actor: callContext.authorityActor,
         capabilityCallId: input.ledger!.call.id,
         ...(callContext.workspaceId ? { consumerWorkspaceId: callContext.workspaceId } : {}),
-        ...(callContext.agentSessionId ? { agentSessionId: callContext.agentSessionId } : {}),
+        ...(callContext.launchId ? { launchId: callContext.launchId } : {}),
       }
     : undefined;
   const providers = new Map<string, ResolvedLLMProviderConfig>();

@@ -22,7 +22,7 @@ const digest = 'a'.repeat(64);
 const sessionOpen = {
   adapterId: 'pi',
   bindingCompatibilityKey: digest,
-  agentSessionId: 'as_00000000-0000-7b98-8803-ea4242ad797b',
+  launchId: 'as_00000000-0000-7b98-8803-ea4242ad797b',
   harnessHandleId: 'asrb_1',
   capabilityLoopbackCredential: credential('c'),
   effectiveSetupGeneration: 1,
@@ -34,7 +34,7 @@ const sessionOpen = {
 
 const turnStart = {
   aepRef: '/openkit/sessions/as_00000000-0000-7b98-8803-ea4242ad797b/config/package.json',
-  agentSessionId: 'as_00000000-0000-7b98-8803-ea4242ad797b',
+  launchId: 'as_00000000-0000-7b98-8803-ea4242ad797b',
   harnessHandleId: 'asrb_1',
   capabilityToken: credential('c'),
   contextPackageId: 'ctxpkg_tu_1',
@@ -69,7 +69,7 @@ describe('staged Worker Shim poll codecs', () => {
   const worker = {
     workerId: key.workerId,
     adapterId: 'pi',
-    agentSessionId: sessionOpen.agentSessionId,
+    launchId: sessionOpen.launchId,
     workSlotRef: 'slot-1',
     resume: { locator: 'as_00000000-0000-700c-ad9c-2f2b80087807', digest },
   };
@@ -462,7 +462,7 @@ describe('private Harness command bodies', () => {
 
   it('accepts only the interrupt purpose', () => {
     const body = {
-      agentSessionId: 'as_00000000-0000-7b98-8803-ea4242ad797b',
+      launchId: 'as_00000000-0000-7b98-8803-ea4242ad797b',
       harnessHandleId: 'asrb_1',
       leaseId: 'lease_1',
       purpose: 'interrupt',
@@ -732,7 +732,7 @@ describe('exact Harness effect instructions', () => {
   it('refuses additions and unowned authority before forwarding', () => {
     const schema = HarnessQueuedCommandBodySchemas['session.inspect'];
     const core = {
-      agentSessionId: 'as_00000000-0000-7b98-8803-ea4242ad797b',
+      launchId: 'as_00000000-0000-7b98-8803-ea4242ad797b',
       harnessHandleId: 'asrb_1',
     };
     expect(schema.safeParse({ ...core, note: 'ignored' }).success).toBe(false);
@@ -897,7 +897,7 @@ describe('private live-steer carriage', () => {
   it('queues references only and materializes bounded exact user text on the live exchange', () => {
     expect(HarnessOperationSchema.safeParse('turn.steer').success).toBe(true);
     const queued = {
-      agentSessionId: turnStart.agentSessionId,
+      launchId: turnStart.launchId,
       harnessHandleId: turnStart.harnessHandleId,
       workspaceId: turnStart.workspaceId,
       threadId: turnStart.threadId,

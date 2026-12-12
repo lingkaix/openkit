@@ -173,7 +173,7 @@ async function captureAllWriters(f: Awaited<ReturnType<typeof fixture>>) {
   const environmentPackage = await resolveAgentEnvironmentPackage({
     coreDb: f.coreDb,
     captureCoverage: { scope: 'server', value: 'on' },
-    agentSessionId: launchId,
+    launchId: launchId,
     agentSetup: setup,
     backend: { kind: 'openshell' },
     createdAt: f.turn.startedAt!,
@@ -224,7 +224,7 @@ async function captureAllWriters(f: Awaited<ReturnType<typeof fixture>>) {
     entry,
     bindingRef,
     {
-      agentSessionId: launchId,
+      launchId: launchId,
       packageSnapshotId: environmentPackage.snapshotId,
       workerCapabilityTokenHash: hashWorkerRouteToken(raw.cap),
       workerControlTokenHash: hashWorkerRouteToken(raw.ctl),
@@ -249,7 +249,7 @@ async function captureAllWriters(f: Awaited<ReturnType<typeof fixture>>) {
   const lineage = {
     workspaceId: f.db.workspaceId,
     ...f.owner,
-    agentSessionId: launchId,
+    launchId: launchId,
     packageSnapshotId: environmentPackage.snapshotId,
     requestId: 'observer-names',
   };
@@ -289,7 +289,7 @@ async function captureAllWriters(f: Awaited<ReturnType<typeof fixture>>) {
     },
   });
   const terminal = await terminalizeGovernedWorkerTurn({
-    agentSessionId: launchId,
+    launchId: launchId,
     completedAt: new Date().toISOString(),
     errorCode: 'worker_governance_restart_recovery',
     message: 'Worker execution was interrupted during NanoCore restart recovery.',

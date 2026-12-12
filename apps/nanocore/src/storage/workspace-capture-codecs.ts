@@ -15,7 +15,7 @@ export const WorkspaceCaptureAnchorSchema = ControlBackendSessionResultSchema.pi
   workspaceId: true,
   threadId: true,
   turnId: true,
-  agentSessionId: true,
+  launchId: true,
   packageSnapshotId: true,
   backendKind: true,
   backendSessionId: true,

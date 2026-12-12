@@ -1,7 +1,7 @@
 import {
-  AgentSessionIdSchema,
   ArtifactIdSchema,
   AssistantHandoffSchema,
+  LaunchIdSchema,
   PolicyDocumentV1Schema,
   PolicyWriteProposalV1Schema,
   RequestIdSchema,
@@ -204,7 +204,7 @@ export const ConfigurationCandidateArtifactSchema = z.discriminatedUnion('target
     ...CandidateFields,
     failureEvidence: z
       .object({
-        agentSessionId: AgentSessionIdSchema,
+        launchId: LaunchIdSchema,
         snapshotId: z.string().min(1),
         snapshotDigest: z.string().regex(/^[0-9a-f]{64}$/),
         repositoryInputId: z.string().min(1),

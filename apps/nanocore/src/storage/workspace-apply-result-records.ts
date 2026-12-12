@@ -124,7 +124,7 @@ export function recordWorkspaceApplyResult(
       threadId: null,
       goalId: null,
       turnId: null,
-      agentSessionId: null,
+      launchId: null,
       backendType: null,
       sourceKind: 'workspace-apply-result',
       summary: workspaceApplyAuditSummary(result),

@@ -26,7 +26,7 @@ CREATE TABLE `audit_events` (
 	`capability_call_id` text,
 	`request_id` text,
 	`agent_id` text,
-	`agent_session_id` text,
+	`launch_id` text,
 	`category` text NOT NULL,
 	`action` text NOT NULL,
 	`resource` text,
@@ -161,7 +161,7 @@ CREATE TABLE `scheduler_execution_attempts` (
   `workspace_id` text NOT NULL,
   `thread_id` text NOT NULL,
   `turn_id` text NOT NULL,
-  `agent_session_id` text,
+  `launch_id` text,
   `input_ref` text,
   `binding_ref` text,
   `phase` text NOT NULL CHECK (`phase` IN ('open','closing','closed')),
@@ -221,7 +221,7 @@ CREATE TABLE `vault_grants` (
 	`user_id` text,
 	`subject_summary` text,
 	`target_agent_id` text,
-	`target_agent_session_id` text,
+	`target_launch_id` text,
 	`target_capability_id` text,
 	`allowed_injection_paths` text NOT NULL,
 	`lifetime` text NOT NULL,
@@ -259,7 +259,7 @@ CREATE TABLE `vault_injection_receipts` (
 	`grant_scope` text NOT NULL CHECK (`grant_scope` IN ('server','user','workspace')),
 	`grant_owner_id` text NOT NULL,
 	`grant_generation` integer NOT NULL CHECK (`grant_generation` > 0),
-	`agent_session_id` text,
+	`launch_id` text,
 	`capability_call_id` text,
 	`backend_summary` text NOT NULL,
 	`injected_at` text NOT NULL,
@@ -298,7 +298,7 @@ CREATE TABLE `vault_use_records` (
 	`grant_id` text,
 	`plan_id` text,
 	`receipt_id` text,
-	`agent_session_id` text,
+	`launch_id` text,
 	`capability_call_id` text,
 	`outcome` text NOT NULL,
 	`failure_code` text,
@@ -415,9 +415,9 @@ CREATE INDEX `scheduler_admission_entries_workspace_idx` ON `scheduler_admission
 --> statement-breakpoint
 CREATE INDEX `scheduler_execution_attempts_deadline_idx` ON `scheduler_execution_attempts` (`phase`, `deadline`);
 --> statement-breakpoint
-CREATE INDEX `scheduler_execution_attempts_lineage_idx` ON `scheduler_execution_attempts` (`workspace_id`, `thread_id`, `turn_id`, `agent_session_id`, `input_ref`);
+CREATE INDEX `scheduler_execution_attempts_lineage_idx` ON `scheduler_execution_attempts` (`workspace_id`, `thread_id`, `turn_id`, `launch_id`, `input_ref`);
 --> statement-breakpoint
-CREATE UNIQUE INDEX `scheduler_execution_attempts_live_session_idx` ON `scheduler_execution_attempts` (`agent_session_id`) WHERE `phase` <> 'closed' AND `agent_session_id` IS NOT NULL;
+CREATE UNIQUE INDEX `scheduler_execution_attempts_live_launch_idx` ON `scheduler_execution_attempts` (`launch_id`) WHERE `phase` <> 'closed' AND `launch_id` IS NOT NULL;
 --> statement-breakpoint
 CREATE UNIQUE INDEX `scheduler_execution_attempts_live_thread_idx` ON `scheduler_execution_attempts` (`workspace_id`, `thread_id`) WHERE `phase` <> 'closed';
 --> statement-breakpoint
@@ -447,7 +447,7 @@ CREATE INDEX `vault_injection_receipts_grant_idx` ON `vault_injection_receipts` 
 --> statement-breakpoint
 CREATE INDEX `vault_injection_receipts_plan_idx` ON `vault_injection_receipts` (`plan_id`,`revocation_status`);
 --> statement-breakpoint
-CREATE INDEX `vault_injection_receipts_session_idx` ON `vault_injection_receipts` (`agent_session_id`,`revocation_status`);
+CREATE INDEX `vault_injection_receipts_launch_idx` ON `vault_injection_receipts` (`launch_id`,`revocation_status`);
 --> statement-breakpoint
 CREATE INDEX `vault_references_writer_idx` ON `vault_references` (`reference_id`) WHERE `credential_writer_json` IS NOT NULL;
 --> statement-breakpoint
@@ -455,7 +455,7 @@ CREATE INDEX `vault_references_backend_idx` ON `vault_references` (`backend_kind
 --> statement-breakpoint
 CREATE INDEX `vault_references_owner_idx` ON `vault_references` (`owner_scope`,`workspace_id`,`user_id`,`status`);
 --> statement-breakpoint
-CREATE INDEX `vault_use_records_actor_idx` ON `vault_use_records` (`agent_session_id`,`capability_call_id`);
+CREATE INDEX `vault_use_records_actor_idx` ON `vault_use_records` (`launch_id`,`capability_call_id`);
 --> statement-breakpoint
 CREATE INDEX `vault_use_records_owner_idx` ON `vault_use_records` (`owner_scope`,`workspace_id`,`outcome`);
 --> statement-breakpoint

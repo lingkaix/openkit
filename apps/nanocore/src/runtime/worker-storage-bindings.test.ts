@@ -276,7 +276,7 @@ async function admitAttachmentFixture(
 /** Supplies the original reservation tuple for either a fixture seed or the API under test. */
 function reservation(workspaceId = 'ws_00000000-0000-73c3-900f-8d310e4ba201', seed = 'fixture') {
   return {
-    agentSessionId: `session_${seed}`,
+    launchId: `session_${seed}`,
     authorizeContributor: allowContributor,
     deploymentId: 'deployment_1',
     layout: LAYOUT,
@@ -292,7 +292,7 @@ function reservation(workspaceId = 'ws_00000000-0000-73c3-900f-8d310e4ba201', se
 function seedReservation(
   coreDb: CoreDb,
   input: ReturnType<typeof reservation>,
-  sandboxBindingRef = `storage-record-fixture:${input.agentSessionId}`
+  sandboxBindingRef = `storage-record-fixture:${input.launchId}`
 ) {
   const owner = bindingDb(coreDb);
   return owner.sqlite
@@ -355,7 +355,7 @@ describe('Worker storage bindings', () => {
     let admission: ReturnType<typeof admitCoreScheduler> | undefined;
     try {
       const reserved = seedReservation(coreDb, {
-        agentSessionId: testEntityId('as', 'purge-reference-race'),
+        launchId: testEntityId('as', 'purge-reference-race'),
         authorizeContributor: allowContributor,
         deploymentId: 'deployment_1',
         layout: LAYOUT,
@@ -522,7 +522,7 @@ describe('Worker storage bindings', () => {
 
     expect(allocated).toMatchObject({
       attachmentGeneration: 1,
-      currentAgentSessionId: 'session_atomic',
+      reservationLaunchId: 'session_atomic',
       currentSandboxBindingRef: allocation.sandboxBindingRef,
       contributors: [{ attachmentGeneration: 1, threadId: 'thread_atomic' }],
       revision: 2,
@@ -565,7 +565,7 @@ describe('Worker storage bindings', () => {
     const allocation = sandboxAllocation('native_owner');
     const input = {
       ...selection(binding),
-      agentSessionId: 'session_native_owner',
+      launchId: 'session_native_owner',
       runtimeTargetId: 'target_1',
       sandboxBindingRef: allocation.sandboxBindingRef,
       sandboxAllocation: allocation,
@@ -584,7 +584,7 @@ describe('Worker storage bindings', () => {
     const allocated = await reserve(input);
     expect(allocated).toMatchObject({
       attachmentGeneration: binding.attachmentGeneration + 1,
-      currentAgentSessionId: 'session_native_owner',
+      reservationLaunchId: 'session_native_owner',
       currentSandboxBindingRef: allocation.sandboxBindingRef,
       revision: binding.revision + 1,
       state: 'attached',
@@ -802,7 +802,7 @@ describe('Worker storage bindings', () => {
       let authorityChecks = 0;
       const input = {
         ...selection(binding),
-        agentSessionId: 'session_revoked',
+        launchId: 'session_revoked',
         authorizeContributor: () => {
           authorityChecks += 1;
           return false;
@@ -877,7 +877,7 @@ describe('Worker storage bindings', () => {
       await expect(
         reserveWorkerStorageAttachment(coreDb, {
           ...selection(original),
-          agentSessionId: 'session_unknown_version',
+          launchId: 'session_unknown_version',
           runtimeTargetId: original.runtimeTargetId,
         })
       ).rejects.toThrow('Unsupported retained record format.');
@@ -946,7 +946,7 @@ describe('Worker storage bindings', () => {
       })!;
       const input = {
         ...selection(binding),
-        agentSessionId: 'session_1',
+        launchId: 'session_1',
         runtimeTargetId: 'target_1',
       };
       const { owner } = await admitAttachmentFixture(coreDb, input);
@@ -967,7 +967,7 @@ describe('Worker storage bindings', () => {
       const binding = createBinding(coreDb);
       const reserved = seedReservedStorage(bindingDb(coreDb), {
         ...selection(binding),
-        agentSessionId: 'session_1',
+        launchId: 'session_1',
         sandboxBindingRef: 'sandbox_1',
         runtimeTargetId: 'target_1',
       });
@@ -1045,7 +1045,7 @@ describe('Worker storage bindings', () => {
 
       const reserved = seedReservedStorage(bindingDb(coreDb), {
         ...selection(binding),
-        agentSessionId: 'session_1',
+        launchId: 'session_1',
         runtimeTargetId: 'target_1',
       });
       expect(
@@ -1072,7 +1072,7 @@ describe('Worker storage bindings', () => {
       const binding = createBinding(coreDb);
       const reserved = seedReservedStorage(bindingDb(coreDb), {
         ...selection(binding),
-        agentSessionId: 'session_1',
+        launchId: 'session_1',
         runtimeTargetId: 'target_1',
       });
       const attached = seedAttachedStorage(bindingDb(coreDb), {
@@ -1131,7 +1131,7 @@ describe('Worker storage bindings', () => {
       const binding = createBinding(coreDb);
       const reserved = seedReservedStorage(bindingDb(coreDb), {
         ...selection(binding),
-        agentSessionId: 'session_1',
+        launchId: 'session_1',
         sandboxBindingRef: 'sandbox_1',
         runtimeTargetId: 'target_1',
       });
@@ -1179,13 +1179,13 @@ describe('Worker storage bindings', () => {
       coreDb.sqlite.exec('PRAGMA query_only = ON');
       const first = await attachment.reserve({
         ...selection(binding),
-        agentSessionId: 'session_1',
+        launchId: 'session_1',
         runtimeTargetId: 'target_1',
       });
       await expect(
         attachment.reserve({
           ...selection(binding),
-          agentSessionId: 'session_competing',
+          launchId: 'session_competing',
           runtimeTargetId: 'target_1',
         })
       ).rejects.toThrow();
@@ -1231,7 +1231,7 @@ describe('Worker storage bindings', () => {
       });
       const successor = await attachment.reserve({
         ...selection(idle),
-        agentSessionId: 'session_2',
+        launchId: 'session_2',
         runtimeTargetId: 'target_1',
         threadId: 'thread_2',
       });
@@ -1241,7 +1241,7 @@ describe('Worker storage bindings', () => {
       await expect(
         attachment.reserve({
           ...selection(successor),
-          agentSessionId: 'session_3',
+          launchId: 'session_3',
           reuseWorkSlotRef: first.currentWorkSlotRef!,
           runtimeTargetId: 'target_1',
           threadId: 'thread_3',
@@ -1263,7 +1263,7 @@ describe('Worker storage bindings', () => {
       });
       const transferred = await attachment.reserve({
         ...selection(successorIdle),
-        agentSessionId: 'session_3',
+        launchId: 'session_3',
         reuseWorkSlotRef: first.currentWorkSlotRef!,
         runtimeTargetId: 'target_1',
         threadId: 'thread_3',
@@ -1302,7 +1302,7 @@ describe('Worker storage bindings', () => {
           NOW,
           'sandbox_before_image_change'
         ),
-        agentSessionId: 'session_before_image_change',
+        launchId: 'session_before_image_change',
         runtimeTargetId: 'target_1',
       });
       const firstAttachment = await attachment.activate({
@@ -1331,7 +1331,7 @@ describe('Worker storage bindings', () => {
           NOW,
           'sandbox_after_image_change'
         ),
-        agentSessionId: 'session_after_image_change',
+        launchId: 'session_after_image_change',
         expectedRevision: idle.revision,
         layout: changedLayout,
         runtimeTargetId: 'target_1',
@@ -1375,7 +1375,7 @@ describe('Worker storage bindings', () => {
       const reserved = await attachment.reserve({
         ...selection(binding),
         ...testVolumeAllocation(attachment.owner.target.physicalEpoch, NOW),
-        agentSessionId: 'session_1',
+        launchId: 'session_1',
         runtimeTargetId: 'target_1',
       });
       const owner = requireTestNanoHostOwner(coreDb);

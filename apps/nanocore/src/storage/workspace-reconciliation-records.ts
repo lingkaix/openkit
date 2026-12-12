@@ -37,7 +37,7 @@ export type WorkspaceCaptureAnchor = Pick<
   | 'workspaceId'
   | 'threadId'
   | 'turnId'
-  | 'agentSessionId'
+  | 'launchId'
   | 'packageSnapshotId'
   | 'backendKind'
   | 'backendSessionId'
@@ -151,7 +151,7 @@ export function recordWorkspaceCaptureRecovery(
     identity.workspaceId !== anchor.workspaceId ||
     identity.threadId !== anchor.threadId ||
     identity.turnId !== anchor.turnId ||
-    identity.agentSessionId !== anchor.agentSessionId ||
+    identity.launchId !== anchor.launchId ||
     identity.packageSnapshotId !== anchor.packageSnapshotId ||
     identity.scopeDigest !== workerStorageScopeDigest(anchor.workspaceId) ||
     identity.sandboxId !== incarnationId ||
@@ -186,7 +186,7 @@ export function recordWorkspaceCaptureRecovery(
     const old = prior.backendHandleSummary;
     if (
       prior.workspaceId !== identity.workspaceId ||
-      ![anchor.attemptId, anchor.agentSessionId, anchor.packageSnapshotId].every((id) =>
+      ![anchor.attemptId, anchor.launchId, anchor.packageSnapshotId].every((id) =>
         prior.affectedRecordIds.includes(id)
       ) ||
       old.attemptId !== summary.attemptId ||
@@ -222,7 +222,7 @@ export function recordWorkspaceCaptureRecovery(
         workspaceId: identity.workspaceId,
         threadId: identity.threadId,
         turnId: identity.turnId,
-        agentSessionId: identity.agentSessionId,
+        launchId: identity.launchId,
         goalId: null,
         backendType: anchor.backendKind,
         sourceKind: 'workspace-capture-raw',
@@ -246,7 +246,7 @@ export function recordWorkspaceCaptureRecovery(
       triggerReason: 'backend_takeover',
       affectedRecordIds: [
         anchor.attemptId,
-        anchor.agentSessionId,
+        anchor.launchId,
         anchor.packageSnapshotId,
         ...materializations.map((record) => record.id),
       ],

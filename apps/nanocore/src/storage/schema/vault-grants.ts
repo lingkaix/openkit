@@ -49,7 +49,7 @@ export const vaultGrants = sqliteTable(
     /** Target agent id when applicable. */
     targetAgentId: text('target_agent_id'),
     /** Target AgentSession id when applicable. */
-    targetAgentSessionId: text('target_agent_session_id'),
+    targetLaunchId: text('target_launch_id'),
     /** Target capability id when applicable. */
     targetCapabilityId: text('target_capability_id'),
     /** JSON array of allowed non-secret injection path classes. */

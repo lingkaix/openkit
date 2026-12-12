@@ -19,7 +19,7 @@ export function readRetainedNanoHostSubmission(
   const attempt = requireSchedulerExecutionAttempt(coreDb, attemptId);
   if (
     attempt.backendId !== 'nanohost' ||
-    !attempt.agentSessionId ||
+    !attempt.launchId ||
     !attempt.inputRef ||
     !attempt.bindingRef ||
     !attempt.deadline ||
@@ -51,7 +51,7 @@ export function readRetainedNanoHostSubmission(
       grant,
       attempt: {
         ...attempt,
-        agentSessionId: attempt.agentSessionId,
+        launchId: attempt.launchId,
         inputRef: attempt.inputRef,
         bindingRef: attempt.bindingRef,
       },

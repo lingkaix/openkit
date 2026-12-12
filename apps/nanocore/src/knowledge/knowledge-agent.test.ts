@@ -691,7 +691,7 @@ it('keeps real Workspace and Server selections distinct while reading exact page
       },
     },
   });
-  expect(work.agentSessionId).toBeUndefined();
+  expect(work.launchId).toBeUndefined();
   expect(work.items.filter((item) => item.type === 'tool-call').map((item) => item.tool)).toEqual([
     'knowledge.retrieval',
     'knowledge.page.read',
@@ -750,7 +750,7 @@ it('binds Worker dispatch to its package Workspace and shared audience, refusing
   const environmentPackage = await resolveAgentEnvironmentPackage({
     coreDb: f.coreDb,
     agentSetup: createTestAgentSetup(),
-    agentSessionId: allocateEntityId('as'),
+    launchId: allocateEntityId('as'),
     triggerActor: f.actor,
     backend: { kind: 'openshell' },
     createdAt: new Date().toISOString(),
@@ -759,7 +759,7 @@ it('binds Worker dispatch to its package Workspace and shared audience, refusing
     workspaceCwd: '/workspace',
     workspaceRoots: [],
   });
-  admitTestWorkerTurn(f.store, turn, environmentPackage.scope.agentSessionId, {
+  admitTestWorkerTurn(f.store, turn, environmentPackage.scope.launchId, {
     environmentPackageSnapshotId: environmentPackage.snapshotId,
   });
   let step = 0;

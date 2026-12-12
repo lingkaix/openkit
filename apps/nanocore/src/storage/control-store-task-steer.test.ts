@@ -105,7 +105,7 @@ async function fixture() {
       actor,
       subject: null,
       agentId: null,
-      agentSessionId: null,
+      launchId: null,
       category: 'command',
       action: 'task.steer',
       resource: `turn:${turn.id}`,

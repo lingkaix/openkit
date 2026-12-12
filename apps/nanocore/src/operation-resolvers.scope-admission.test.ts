@@ -183,7 +183,7 @@ describe('administrator attempt-abandonment scoped admission', () => {
     const attempt = createSchedulerExecutionAttempt(coreDb, { entry, preparationInput: {} });
     bindSchedulerExecutionAttemptSession(coreDb, {
       attemptId: attempt.attemptId,
-      agentSessionId: testEntityId('as', 'attempt-abandonment-admission'),
+      launchId: testEntityId('as', 'attempt-abandonment-admission'),
     });
     finalizeSchedulerExecutionAttemptInput(coreDb, {
       attemptId: attempt.attemptId,

@@ -322,7 +322,7 @@ describe('Worker environment runtime effects', () => {
       attachmentGeneration: 2,
       contributors: [],
       createdAt: '2026-09-11T00:00:00.000Z',
-      currentAgentSessionId: null,
+      reservationLaunchId: null,
       currentSandboxBindingRef: null,
       currentThreadId: null,
       currentWorkSlotRef: null,

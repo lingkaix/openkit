@@ -191,33 +191,31 @@ export function requireReleasedLoginPredecessor(
     successorStorage?.workerStorage?.workSlotRef !== attached.workSlotRef ||
     attached.attachmentGeneration < retained.attachmentGeneration ||
     source.runId !== predecessor.attemptId ||
-    source.id !== predecessor.agentSessionId ||
+    source.id !== predecessor.launchId ||
     source.workspaceId !== context.workspaceId ||
     source.threadId !== context.threadId ||
     source.nativeHandleDigest !== replacement.nativeResume.digest ||
     source.id !== replacement.nativeResume.locator ||
     predecessor.receiptId !== replacement.previousReceiptId ||
-    prepared.successor.id !== context.agentSessionId ||
-    successor.scope.agentSessionId !== context.agentSessionId ||
+    prepared.successor.id !== context.launchId ||
+    successor.scope.launchId !== context.launchId ||
     successor.scope.workspaceId !== context.workspaceId ||
     successor.scope.threadId !== context.threadId ||
     successor.scope.turnId !== context.turnId ||
     successor.snapshotId !== context.packageSnapshotId ||
-    context.agentSessionId === source.id
+    context.launchId === source.id
   )
     refuse();
   const bindings = z.array(z.object({ bindingId: z.string(), sessionId: z.string() })).parse(
-    drizzle(
-      native.sqlite
-    ).all(sql`SELECT harness_handle_id AS bindingId, agent_session_id AS sessionId
+    drizzle(native.sqlite).all(sql`SELECT harness_handle_id AS bindingId, launch_id AS sessionId
      FROM harness_handles WHERE workspace_id=${context.workspaceId} AND thread_id=${context.threadId}`)
   );
   if (
     bindings.length !== 1 ||
     bindings[0]!.bindingId !== context.harnessHandleId ||
-    bindings[0]!.sessionId !== context.agentSessionId ||
+    bindings[0]!.sessionId !== context.launchId ||
     drizzle(native.sqlite).get(
-      sql`SELECT 1 FROM harness_handles WHERE agent_session_id=${source.id} LIMIT 1`
+      sql`SELECT 1 FROM harness_handles WHERE launch_id=${source.id} LIMIT 1`
     )
   )
     refuse();
@@ -269,7 +267,7 @@ export function requireReleasedLoginPredecessor(
       s.origin_physical_epoch AS originPhysicalEpoch, EXISTS (
         SELECT 1 FROM participant_launches p WHERE p.sandbox_incarnation=s.sandbox_runtime_id
         AND p.db_generation=${placement.dbGeneration} AND p.workspace_id=b.workspace_id AND p.thread_id=b.thread_id
-        AND p.agent_session_id=${source.id} AND p.original_placement_ref=${placement.originalPlacementRef} AND p.storage_ref=${retained.storageRef}
+        AND p.launch_id=${source.id} AND p.original_placement_ref=${placement.originalPlacementRef} AND p.storage_ref=${retained.storageRef}
         AND p.attachment_generation=${retained.attachmentGeneration} AND p.work_slot_ref=${retained.workSlotRef} AND p.state='disposed'
         AND p.schema_version=1
       ) AS predecessorDisposed FROM harness_handles b
@@ -340,7 +338,7 @@ export function requireReleasedLoginPredecessor(
     .parse(
       db.sqlite
         .prepare(
-          'SELECT attempt_id AS attemptId FROM scheduler_execution_attempts WHERE agent_session_id=? ORDER BY attempt_id'
+          'SELECT attempt_id AS attemptId FROM scheduler_execution_attempts WHERE launch_id=? ORDER BY attempt_id'
         )
         .all(source.id)
     );
@@ -351,7 +349,7 @@ export function requireReleasedLoginPredecessor(
       attempt.phase !== 'closed' ||
       attempt.workspaceId !== context.workspaceId ||
       attempt.threadId !== context.threadId ||
-      attempt.agentSessionId !== source.id
+      attempt.launchId !== source.id
     )
       refuse();
     const domain = getWorkerBackendSession(native, attemptId);
@@ -374,13 +372,13 @@ export function requireReleasedLoginPredecessor(
       domain.transientProviderInstanceId !== null ||
       domain.workspaceId !== context.workspaceId ||
       domain.threadId !== context.threadId ||
-      domain.agentSessionId !== source.id ||
+      domain.launchId !== source.id ||
       domain.turnId !== attempt.turnId ||
       domain.packageSnapshotId !== attempt.inputRef ||
       domain.sandboxBindingRef !== attempt.bindingRef ||
       pkg.scope.workspaceId !== domain.workspaceId ||
       pkg.scope.threadId !== domain.threadId ||
-      pkg.scope.agentSessionId !== domain.agentSessionId ||
+      pkg.scope.launchId !== domain.launchId ||
       pkg.scope.turnId !== domain.turnId ||
       pkg.scope.requestId !== admission.requestId ||
       !isDeepStrictEqual(pkg.scope.triggerActor, admission.triggerActor) ||
@@ -454,7 +452,7 @@ export function requireReleasedLoginPredecessor(
     .parse(
       native.sqlite
         .prepare(
-          'SELECT attempt_id AS attemptId FROM worker_backend_sessions WHERE agent_session_id=? ORDER BY attempt_id'
+          'SELECT attempt_id AS attemptId FROM worker_backend_sessions WHERE launch_id=? ORDER BY attempt_id'
         )
         .all(source.id)
     );
@@ -541,7 +539,7 @@ export interface OpenNanoHostHarnessHandleInput {
       }
     | undefined;
   readonly bindingCompatibilityKey: string;
-  readonly agentSessionId: string;
+  readonly launchId: string;
   readonly harnessHandleId: string;
   readonly effectiveSetupGeneration: number;
   readonly harnessInstanceId: string;
@@ -637,18 +635,18 @@ export interface FenceNanoHostSandboxRuntimeInput {
 
 /** Exact current-owner inputs for one read-only AgentSession continuity inspection. */
 export interface InspectNanoHostHarnessContinuityInput {
-  readonly admissionAgentSessionId?: string;
+  readonly admissionLaunchId?: string;
   readonly admissionAttemptId?: string;
   /** No desired key means proof-only inspection cannot establish reuse. */
   readonly sessionCompatibilityKey?: string;
-  readonly agentSessionId: string;
+  readonly launchId: string;
   readonly threadId: string;
   readonly workspaceId: string;
 }
 
 /** Durable private binding selected for reuse or exact local close. */
 export interface NanoHostHarnessContinuityInspection {
-  readonly agentSessionId: string;
+  readonly launchId: string;
   readonly harnessHandleId: string;
   readonly harnessBindingRef: string;
   readonly harnessCompatibilityKey: string;
@@ -1128,27 +1126,27 @@ export function inspectNanoHostHarnessContinuity(
   input: InspectNanoHostHarnessContinuityInput,
   owner?: NanoHostHarnessDb
 ): NanoHostHarnessContinuityInspection | null {
-  requireIdentity(input.agentSessionId, 'AgentSession');
+  requireIdentity(input.launchId, 'AgentSession');
   requireIdentity(input.threadId, 'Thread');
   requireIdentity(input.workspaceId, 'Workspace');
   const hasAdmissionLease = input.admissionAttemptId !== undefined;
-  if (hasAdmissionLease !== (input.admissionAgentSessionId !== undefined)) {
+  if (hasAdmissionLease !== (input.admissionLaunchId !== undefined)) {
     throw new Error('NanoHost AgentSession inspection requires complete admission lease lineage.');
   }
-  if (input.admissionAttemptId && input.admissionAgentSessionId) {
+  if (input.admissionAttemptId && input.admissionLaunchId) {
     requireIdentity(input.admissionAttemptId, 'execution attempt');
-    requireIdentity(input.admissionAgentSessionId, 'Admission AgentSession');
+    requireIdentity(input.admissionLaunchId, 'Admission AgentSession');
     const admissionLease = coreDb.sqlite
       .prepare(
         `SELECT workspace_id AS workspaceId, thread_id AS threadId,
-                agent_session_id AS agentSessionId
+                launch_id AS launchId
          FROM scheduler_execution_attempts
          WHERE attempt_id = ?
            AND phase <> 'closed'`
       )
       .get(input.admissionAttemptId) as
       | {
-          readonly agentSessionId: string;
+          readonly launchId: string;
           readonly threadId: string;
           readonly workspaceId: string;
         }
@@ -1157,7 +1155,7 @@ export function inspectNanoHostHarnessContinuity(
       !admissionLease ||
       admissionLease.workspaceId !== input.workspaceId ||
       admissionLease.threadId !== input.threadId ||
-      admissionLease.agentSessionId !== input.admissionAgentSessionId
+      admissionLease.launchId !== input.admissionLaunchId
     ) {
       throw new Error('NanoHost AgentSession admission lease lineage changed concurrently.');
     }
@@ -1166,12 +1164,12 @@ export function inspectNanoHostHarnessContinuity(
     coreDb.sqlite
       .prepare(
         `SELECT 1 FROM scheduler_execution_attempts
-         WHERE agent_session_id = ?
+         WHERE launch_id = ?
            AND phase <> 'closed'
            AND (? IS NULL OR attempt_id <> ?)
          LIMIT 1`
       )
-      .get(input.agentSessionId, input.admissionAttemptId ?? null, input.admissionAttemptId ?? null)
+      .get(input.launchId, input.admissionAttemptId ?? null, input.admissionAttemptId ?? null)
   );
   const read = (sqlite: NanoHostHarnessDb['sqlite']) =>
     drizzle(
@@ -1200,7 +1198,7 @@ export function inspectNanoHostHarnessContinuity(
        FROM harness_residency b
        JOIN harness_instance_records h ON h.harness_instance_id = b.harness_instance_id
        JOIN sandbox_runtime_records s ON s.sandbox_runtime_id = h.sandbox_runtime_id
-       WHERE b.agent_session_id = ${input.agentSessionId}`) as
+       WHERE b.launch_id = ${input.launchId}`) as
       | {
           readonly schemaVersion: unknown;
           readonly harnessSchemaVersion: unknown;
@@ -1272,7 +1270,7 @@ export function inspectNanoHostHarnessContinuity(
     typeof row.nativeHandleDigest === 'string' &&
     /^[0-9a-f]{64}$/.test(row.nativeHandleDigest);
   return {
-    agentSessionId: input.agentSessionId,
+    launchId: input.launchId,
     harnessHandleId: row.harnessHandleId,
     harnessBindingRef: row.harnessBindingRef,
     harnessCompatibilityKey: row.harnessCompatibilityKey,
@@ -1294,22 +1292,22 @@ export function readNanoHostThreadHandleLaunch(
     readonly threadId: string;
     readonly workspaceId: string;
   }
-): { readonly agentSessionId: string } | null {
+): { readonly launchId: string } | null {
   requireIdentity(input.workspaceId, 'Workspace');
   requireIdentity(input.threadId, 'Thread');
   const rows = drizzle(
     owner.sqlite
-  ).all(sql`SELECT schema_version AS schemaVersion, agent_session_id AS agentSessionId
+  ).all(sql`SELECT schema_version AS schemaVersion, launch_id AS launchId
        FROM harness_handles
        WHERE workspace_id = ${input.workspaceId} AND thread_id = ${input.threadId}`) as Array<{
     readonly schemaVersion: unknown;
-    readonly agentSessionId: string;
+    readonly launchId: string;
   }>;
   if (rows.length > 1) {
     throw new Error('NanoHost Harness already has a current AgentSession for this Thread.');
   }
   const row = rows[0];
-  return row ? readRetainedV1(row, () => ({ agentSessionId: row.agentSessionId })) : null;
+  return row ? readRetainedV1(row, () => ({ launchId: row.launchId })) : null;
 }
 
 /**
@@ -1320,7 +1318,7 @@ export function openNanoHostHarnessHandle(
   owner: NanoHostHarnessDb,
   input: OpenNanoHostHarnessHandleInput
 ): void {
-  requireIdentity(input.agentSessionId, 'AgentSession');
+  requireIdentity(input.launchId, 'AgentSession');
   requireIdentity(input.harnessHandleId, 'AgentSession runtime binding');
   requireIdentity(input.harnessInstanceId, 'Harness');
   requireIdentity(input.workspaceId, 'Workspace');
@@ -1351,12 +1349,12 @@ export function openNanoHostHarnessHandle(
       };
     }
     drizzle(owner.sqlite).run(sql`INSERT INTO harness_handles (
-           harness_handle_id, harness_instance_id, agent_session_id,
+           harness_handle_id, harness_instance_id, launch_id,
            workspace_id, thread_id, binding_compatibility_key,
            effective_setup_generation, native_handle_state, native_handle_digest,
            next_turn_sequence, cleanup_state,
            created_at, updated_at, image_digest, native_environment_json, schema_version
-         ) VALUES (${input.harnessHandleId}, ${input.harnessInstanceId}, ${input.agentSessionId}, ${input.workspaceId}, ${input.threadId}, ${input.bindingCompatibilityKey}, ${input.effectiveSetupGeneration}, 'pending', NULL, 0, 'clean', ${input.timestamp}, ${input.timestamp}, ${measuredImageDigest}, ${input.nativeEnvironment ? JSON.stringify(input.nativeEnvironment) : null}, ${writeRetainedV1({}).schemaVersion})`);
+         ) VALUES (${input.harnessHandleId}, ${input.harnessInstanceId}, ${input.launchId}, ${input.workspaceId}, ${input.threadId}, ${input.bindingCompatibilityKey}, ${input.effectiveSetupGeneration}, 'pending', NULL, 0, 'clean', ${input.timestamp}, ${input.timestamp}, ${measuredImageDigest}, ${input.nativeEnvironment ? JSON.stringify(input.nativeEnvironment) : null}, ${writeRetainedV1({}).schemaVersion})`);
     persistCopiedMeasuredHarnessIdentity(
       owner,
       input.harnessHandleId,
@@ -1713,11 +1711,11 @@ function claimRc2SandboxParticipant(
     !backend ||
     !isEntityId('sbxi', incarnationId) ||
     attempt.phase !== 'open' ||
-    !attempt.agentSessionId ||
-    attempt.agentSessionId !== command.body.agentSessionId ||
+    !attempt.launchId ||
+    attempt.launchId !== command.body.launchId ||
     attempt.inputRef !== claim.packageSnapshotId ||
     backend.packageSnapshotId !== claim.packageSnapshotId ||
-    backend.agentSessionId !== attempt.agentSessionId ||
+    backend.launchId !== attempt.launchId ||
     backend.workspaceId !== attempt.workspaceId ||
     backend.threadId !== attempt.threadId ||
     backend.turnId !== attempt.turnId ||
@@ -1733,13 +1731,13 @@ function claimRc2SandboxParticipant(
     typeof bindingId !== 'string'
   )
     throw new Error('Participant claim has no exact live launch authority.');
-  const joiningBinding = drizzle(owner.sqlite).get(sql`SELECT b.agent_session_id AS agentSessionId
+  const joiningBinding = drizzle(owner.sqlite).get(sql`SELECT b.launch_id AS launchId
     FROM harness_handles b JOIN harness_instance_records h
       ON h.harness_instance_id = b.harness_instance_id
     WHERE h.sandbox_runtime_id = ${incarnationId} AND b.harness_handle_id = ${bindingId}`) as
-    | { agentSessionId: string }
+    | { launchId: string }
     | undefined;
-  if (!joiningBinding || joiningBinding.agentSessionId !== command.body.agentSessionId)
+  if (!joiningBinding || joiningBinding.launchId !== command.body.launchId)
     throw new Error('Participant claim binding does not match the joining member.');
   const placement = readNanoHostOriginalPlacementForSandbox(owner, {
     workspaceId: attempt.workspaceId,
@@ -1797,7 +1795,7 @@ function claimRc2SandboxParticipant(
   const pkg = findNamedAgentEnvironmentPackageSnapshotAtDataRoot(
     coreDb.dataRoot,
     attempt.workspaceId,
-    attempt.agentSessionId,
+    attempt.launchId,
     claim.packageSnapshotId
   )?.snapshot;
   const openkit = pkg?.extensions.openkit as
@@ -1852,7 +1850,7 @@ function claimRc2SandboxParticipant(
     workspaceId: attempt.workspaceId,
     dbGeneration: workspace.generation,
     sandboxRuntimeId: incarnationId,
-    agentSessionId: attempt.agentSessionId,
+    launchId: attempt.launchId,
     agentId: claim.agentId,
     threadId: attempt.threadId,
     turnId: attempt.turnId,
@@ -1889,7 +1887,7 @@ export function hasRc2SandboxParticipantClaim(
     workspaceId: string;
     dbGeneration: number;
     incarnationId: string;
-    agentSessionId: string;
+    launchId: string;
     bindingId: string;
     harnessInstanceId: string;
     originalLaunchRef?: string;
@@ -1899,7 +1897,7 @@ export function hasRc2SandboxParticipantClaim(
     owner.sqlite
   ).all(sql`SELECT participant_id AS participantId, schema_version AS schemaVersion
         FROM participant_launches WHERE workspace_id = ${subject.workspaceId} AND db_generation = ${subject.dbGeneration}
-        AND sandbox_incarnation = ${subject.incarnationId} AND agent_session_id = ${subject.agentSessionId}
+        AND sandbox_incarnation = ${subject.incarnationId} AND launch_id = ${subject.launchId}
         AND harness_handle_id = ${subject.bindingId} AND harness_instance_id = ${subject.harnessInstanceId} AND state = 'claimed'
         AND (${subject.originalLaunchRef ?? null} IS NULL OR original_launch_ref = ${subject.originalLaunchRef ?? null}) LIMIT 2`) as {
     participantId: string;
@@ -1941,7 +1939,7 @@ export function readWarmClosingParticipant(
       h.operation_id AS operationId, h.operation_state AS operationState
     FROM participant_launches p JOIN harness_instance_records h ON h.harness_instance_id=p.harness_instance_id
     JOIN sandbox_runtime_records s ON s.sandbox_runtime_id=h.sandbox_runtime_id AND s.sandbox_runtime_id=p.sandbox_incarnation
-    WHERE h.harness_instance_id=${harnessId} AND p.agent_session_id=${body.agentSessionId} AND p.harness_handle_id=${body.harnessHandleId}
+    WHERE h.harness_instance_id=${harnessId} AND p.launch_id=${body.launchId} AND p.harness_handle_id=${body.harnessHandleId}
     AND p.state='closing' AND p.schema_version=1 AND h.drain_state='draining' AND h.active_turn_count=0
     AND s.lifecycle_state='open' AND s.drain_state='accepting' AND s.cleanup_state='clean'`) as
     | {
@@ -1984,7 +1982,7 @@ export function sealRc2SandboxHarnessIngress(
     workspaceId: string;
     dbGeneration: number;
     creatorAttemptId: string;
-    agentSessionId: string;
+    launchId: string;
     threadId: string;
     turnId: string;
     placementRef: string;
@@ -2026,7 +2024,7 @@ export function sealRc2SandboxHarnessIngress(
     owner.sqlite
   ).get(sql`SELECT 1 FROM participant_launches WHERE participant_id=${claim.participantId}
     AND workspace_id=${input.workspaceId} AND db_generation=${input.dbGeneration} AND sandbox_incarnation=${input.incarnationId}
-    AND attempt_id=${input.creatorAttemptId} AND agent_session_id=${input.agentSessionId} AND thread_id=${input.threadId} AND turn_id=${input.turnId}
+    AND attempt_id=${input.creatorAttemptId} AND launch_id=${input.launchId} AND thread_id=${input.threadId} AND turn_id=${input.turnId}
     AND original_placement_ref=${input.placementRef} AND storage_ref=${input.storageRef} AND attachment_generation=${input.generation}
     AND work_slot_ref=${input.workSlotRef} AND role='worker'`);
   if (
@@ -2297,7 +2295,7 @@ export function dispatchNanoHostHarnessOperation(
             deploymentId: target.deploymentId,
             workspaceId: attempt.workspaceId,
             threadId: attempt.threadId,
-            agentSessionId: attempt.agentSessionId,
+            launchId: attempt.launchId,
           },
           sessionCompatibilityKey,
           command: {
@@ -2344,7 +2342,7 @@ export function dispatchNanoHostHarnessOperation(
            )},
                updated_at = ${now}
            WHERE harness_handle_id = ${body.harnessHandleId} AND harness_instance_id = ${harness.harness_instance_id}
-             AND agent_session_id = ${body.agentSessionId} AND next_turn_sequence=0 AND native_environment_applied=0
+             AND launch_id = ${body.launchId} AND next_turn_sequence=0 AND native_environment_applied=0
              AND inference_loopback_credential_digest IS NULL
              AND capability_loopback_credential_digest IS NULL`);
       if (bound.changes !== 1) {
@@ -2798,7 +2796,7 @@ function requireOperationLineage(
       : undefined;
   const binding = drizzle(
     owner.sqlite
-  ).get(sql`SELECT schema_version AS schemaVersion, agent_session_id AS agentSessionId, workspace_id AS workspaceId,
+  ).get(sql`SELECT schema_version AS schemaVersion, launch_id AS launchId, workspace_id AS workspaceId,
               thread_id AS threadId, participant_state AS participantState,
               occupied_turn_id AS currentTurnId, occupied_attempt_id AS currentAttemptId,
               next_turn_sequence AS nextTurnSequence, native_environment_json AS nativeEnvironment,
@@ -2807,7 +2805,7 @@ function requireOperationLineage(
                 JOIN sandbox_runtime_records s ON s.sandbox_runtime_id=p.sandbox_incarnation
                 JOIN nanohost_runtime_targets t ON t.target_id=s.runtime_target_id
                 WHERE p.participant_id=${preBind?.participantId ?? null} AND p.harness_instance_id=b.harness_instance_id
-                  AND p.agent_session_id=b.agent_session_id AND p.state='claimed'
+                  AND p.launch_id=b.launch_id AND p.state='claimed'
                   AND p.harness_handle_id=b.harness_handle_id
                   AND p.workspace_id=b.workspace_id AND s.origin_physical_epoch=${preBind?.physicalEpoch ?? null}
                   AND s.membership_revision=${preBind?.membershipRevision ?? null} AND s.whole_retirement_pinned=0
@@ -2819,7 +2817,7 @@ function requireOperationLineage(
        WHERE harness_handle_id = ${body.harnessHandleId} AND harness_instance_id = ${harness.harness_instance_id}`) as
     | {
         readonly schemaVersion: unknown;
-        readonly agentSessionId: string;
+        readonly launchId: string;
         readonly currentAttemptId: string | null;
         readonly currentTurnId: string | null;
         readonly workspaceId: string;
@@ -2832,7 +2830,7 @@ function requireOperationLineage(
       }
     | undefined;
   if (binding) readRetainedV1(binding, () => binding);
-  if (!binding || binding.agentSessionId !== body.agentSessionId) {
+  if (!binding || binding.launchId !== body.launchId) {
     throw new Error('NanoHost Harness AgentSession binding lineage conflicts.');
   }
   if (operation === 'session.open') {
@@ -2860,13 +2858,13 @@ function requireOperationLineage(
     const lease = coreDb.sqlite
       .prepare(
         `SELECT workspace_id AS workspaceId, thread_id AS threadId, turn_id AS turnId,
-                agent_session_id AS agentSessionId, input_ref AS inputRef,
+                launch_id AS launchId, input_ref AS inputRef,
                 phase
          FROM scheduler_execution_attempts WHERE attempt_id = ?`
       )
       .get(body.leaseId) as
       | {
-          readonly agentSessionId: string;
+          readonly launchId: string;
           readonly inputRef: string;
           readonly phase: string;
           readonly threadId: string;
@@ -2879,25 +2877,19 @@ function requireOperationLineage(
           .prepare(
             `SELECT 1 FROM worker_control_records
              WHERE workspace_id = ? AND thread_id = ? AND turn_id = ?
-               AND agent_session_id = ? AND package_snapshot_id = ?
+               AND launch_id = ? AND package_snapshot_id = ?
                AND operation = 'final_status' LIMIT 1`
           )
-          .get(
-            lease.workspaceId,
-            lease.threadId,
-            lease.turnId,
-            lease.agentSessionId,
-            lease.inputRef
-          )
+          .get(lease.workspaceId, lease.threadId, lease.turnId, lease.launchId, lease.inputRef)
       : null;
     // The immutable backend session preserves the admitted AEP after a sibling replaces
     // the Harness command cell. Keep the same exact-package guard, not a last-command guess.
     const launch = owner.sqlite
       .prepare(`
       SELECT package_snapshot_id AS packageSnapshotId FROM worker_backend_sessions
-      WHERE attempt_id = ? AND agent_session_id = ? AND workspace_id = ? AND thread_id = ? AND turn_id = ?
+      WHERE attempt_id = ? AND launch_id = ? AND workspace_id = ? AND thread_id = ? AND turn_id = ?
     `)
-      .get(body.leaseId, body.agentSessionId, binding.workspaceId, binding.threadId, body.turnId) as
+      .get(body.leaseId, body.launchId, binding.workspaceId, binding.threadId, body.turnId) as
       | { packageSnapshotId: string }
       | undefined;
     if (
@@ -2908,7 +2900,7 @@ function requireOperationLineage(
       lease.workspaceId !== binding.workspaceId ||
       lease.threadId !== binding.threadId ||
       lease.turnId !== body.turnId ||
-      lease.agentSessionId !== body.agentSessionId ||
+      lease.launchId !== body.launchId ||
       launch?.packageSnapshotId !== lease.inputRef ||
       acceptedFinal ||
       (operation === 'turn.steer' &&
@@ -2974,7 +2966,7 @@ function requireOperationLineage(
   const lease = coreDb.sqlite
     .prepare(
       `SELECT workspace_id AS workspaceId, thread_id AS threadId, turn_id AS turnId,
-              agent_session_id AS agentSessionId, input_ref AS inputRef,
+              launch_id AS launchId, input_ref AS inputRef,
               phase
        FROM scheduler_execution_attempts WHERE attempt_id = ?`
     )
@@ -2983,7 +2975,7 @@ function requireOperationLineage(
         readonly workspaceId: string;
         readonly threadId: string;
         readonly turnId: string;
-        readonly agentSessionId: string;
+        readonly launchId: string;
         readonly inputRef: string;
         readonly phase: string;
       }
@@ -2994,7 +2986,7 @@ function requireOperationLineage(
     lease.workspaceId !== body.workspaceId ||
     lease.threadId !== body.threadId ||
     lease.turnId !== body.turnId ||
-    lease.agentSessionId !== body.agentSessionId ||
+    lease.launchId !== body.launchId ||
     lease.inputRef !== body.packageSnapshotId
   ) {
     throw new Error('NanoHost Harness Turn lease lineage conflicts.');
@@ -3112,7 +3104,7 @@ const harnessConsumerSchema = z.union([
     .object({
       workspaceId: z.string().min(1).max(512),
       threadId: z.string().min(1).max(512),
-      agentSessionId: z.string().min(1).max(512),
+      launchId: z.string().min(1).max(512),
       harnessHandleId: z.string().min(1).max(512),
     })
     .strict(),
@@ -3128,14 +3120,14 @@ export function readNanoHostIdleCloseAuthority(
   input: {
     readonly harnessInstanceId: string;
     readonly harnessBindingRef: string;
-    readonly agentSessionId: string;
+    readonly launchId: string;
     readonly harnessHandleId: string;
   },
   owner: NanoHostHarnessDb = coreDb
 ): {
   readonly workspaceId: string;
   readonly threadId: string;
-  readonly agentSessionId: string;
+  readonly launchId: string;
   readonly harnessHandleId: string;
 } | null {
   const harness = requireHarnessByBinding(owner, input.harnessBindingRef);
@@ -3144,7 +3136,7 @@ export function readNanoHostIdleCloseAuthority(
   const binding = drizzle(
     owner.sqlite
   ).get(sql`SELECT schema_version AS schemaVersion, workspace_id AS workspaceId,
-      thread_id AS threadId, agent_session_id AS agentSessionId,
+      thread_id AS threadId, launch_id AS launchId,
       occupied_turn_id AS currentTurnId, occupied_attempt_id AS currentAttemptId
       FROM harness_residency
       WHERE harness_handle_id = ${input.harnessHandleId} AND harness_instance_id = ${harness.harness_instance_id}`) as
@@ -3152,20 +3144,20 @@ export function readNanoHostIdleCloseAuthority(
         schemaVersion: unknown;
         workspaceId: string;
         threadId: string;
-        agentSessionId: string;
+        launchId: string;
         currentTurnId: string | null;
         currentAttemptId: string | null;
       }
     | undefined;
   if (!binding) return null;
   readRetainedV1(binding, () => binding);
-  if (binding.agentSessionId !== input.agentSessionId)
+  if (binding.launchId !== input.launchId)
     throw new Error('NanoHost idle close AgentSession binding conflicts.');
   if (binding.currentTurnId !== null || binding.currentAttemptId !== null) return null;
   const attempts = coreDb.sqlite
     .prepare(`SELECT schema_version AS schemaVersion, phase FROM scheduler_execution_attempts
-      WHERE agent_session_id = ?`)
-    .all(binding.agentSessionId) as { schemaVersion: unknown; phase: string }[];
+      WHERE launch_id = ?`)
+    .all(binding.launchId) as { schemaVersion: unknown; phase: string }[];
   for (const attempt of attempts) {
     readRetainedV1(attempt, () => attempt);
     if (!['open', 'closing', 'closed'].includes(attempt.phase))
@@ -3175,7 +3167,7 @@ export function readNanoHostIdleCloseAuthority(
   return {
     workspaceId: requireIdentity(binding.workspaceId, 'idle Workspace'),
     threadId: requireIdentity(binding.threadId, 'idle Thread'),
-    agentSessionId: binding.agentSessionId,
+    launchId: binding.launchId,
     harnessHandleId: input.harnessHandleId,
   };
 }
@@ -3231,7 +3223,7 @@ function idleHarnessConsumer(
     {
       harnessInstanceId: harness.harness_instance_id,
       harnessBindingRef: harness.harness_binding_ref,
-      agentSessionId: requireIdentity(command.agentSessionId, 'close AgentSession'),
+      launchId: requireIdentity(command.launchId, 'close AgentSession'),
       harnessHandleId: requireIdentity(command.harnessHandleId, 'close binding'),
     },
     owner
@@ -3254,13 +3246,13 @@ export function readNanoHostHarnessCloseReceiver(
   input: {
     readonly harnessInstanceId: string;
     readonly harnessBindingRef: string;
-    readonly agentSessionId: string;
+    readonly launchId: string;
     readonly harnessHandleId: string;
   },
   owner?: NanoHostHarnessDb
 ): { readonly workspaceId: string; readonly threadId: string } {
   const command = requireDurableHarnessBody('session.close', {
-    agentSessionId: input.agentSessionId,
+    launchId: input.launchId,
     harnessHandleId: input.harnessHandleId,
   });
   const read = (owner: NanoHostHarnessDb) => {
@@ -3290,17 +3282,17 @@ function readHarnessConsumerContext(
   const binding = drizzle(
     owner.sqlite
   ).get(sql`SELECT schema_version AS schemaVersion, workspace_id AS workspaceId,
-      thread_id AS threadId, agent_session_id AS agentSessionId
+      thread_id AS threadId, launch_id AS launchId
       FROM harness_handles
       WHERE harness_handle_id = ${command.harnessHandleId} AND harness_instance_id = ${harness.harness_instance_id}`) as
     | {
         readonly schemaVersion: unknown;
         readonly workspaceId: string;
         readonly threadId: string;
-        readonly agentSessionId: string;
+        readonly launchId: string;
       }
     | undefined;
-  if (!binding || binding.agentSessionId !== command.agentSessionId)
+  if (!binding || binding.launchId !== command.launchId)
     throw new Error('NanoHost Harness consumer binding is missing or stale.');
   readRetainedV1(binding, () => binding);
   return { workspaceId: binding.workspaceId, threadId: binding.threadId };
@@ -3422,7 +3414,7 @@ export function readNanoHostRecoveredHarnessClose(
   const command = requireHarnessCloseCommand(harness);
   if (
     operationId !== harnessOperationId(harness, 'session.close', sequence, command) ||
-    command.agentSessionId !== attempt.agentSessionId
+    command.launchId !== attempt.launchId
   )
     return null;
   const steps = workspace.sqlite
@@ -3549,7 +3541,7 @@ export function requireNanoHostLoginRemoval(
   input: {
     readonly workspaceId: string;
     readonly threadId: string;
-    readonly agentSessionId: string;
+    readonly launchId: string;
     readonly harnessHandleId: string;
     readonly harnessInstanceId: string;
     readonly runtimeTargetId: string;
@@ -3605,7 +3597,7 @@ export function requireNanoHostLoginRemoval(
   // Successful close deletes the binding. Its receiver-owned scope was captured before that deletion.
   const context = receipt.retained.consumerContext;
   if (
-    command.agentSessionId !== input.agentSessionId ||
+    command.launchId !== input.launchId ||
     command.harnessHandleId !== input.harnessHandleId ||
     !context ||
     typeof context !== 'object' ||
@@ -3657,12 +3649,12 @@ export function readNanoHostReadyBindingCleanup(
     (attempt.phase !== 'closed' &&
       core.sqlite
         .prepare(`SELECT 1 FROM scheduler_execution_attempts WHERE attempt_id<>?
-        AND phase<>'closed' AND (turn_id=? OR agent_session_id=? OR binding_ref=?
+        AND phase<>'closed' AND (turn_id=? OR launch_id=? OR binding_ref=?
           OR (workspace_id=? AND thread_id=?)) LIMIT 1`)
         .get(
           attempt.attemptId,
           attempt.turnId,
-          attempt.agentSessionId,
+          attempt.launchId,
           attempt.bindingRef,
           attempt.workspaceId,
           attempt.threadId
@@ -3676,13 +3668,8 @@ export function readNanoHostReadyBindingCleanup(
     sqlite
       .prepare(`SELECT 1 FROM worker_backend_sessions WHERE attempt_id<>?
       AND state NOT IN ('physical-cleaned','cleaned')
-      AND (sandbox_binding_ref=? OR agent_session_id=? OR backend_session_id=?) LIMIT 1`)
-      .get(
-        attempt.attemptId,
-        session.sandboxBindingRef,
-        session.agentSessionId,
-        session.backendSessionId
-      )
+      AND (sandbox_binding_ref=? OR launch_id=? OR backend_session_id=?) LIMIT 1`)
+      .get(attempt.attemptId, session.sandboxBindingRef, session.launchId, session.backendSessionId)
   )
     return;
 
@@ -3716,7 +3703,7 @@ export function readNanoHostReadyBindingCleanup(
     !retained?.attachmentGeneration ||
     product.packageSnapshotId !== pkg.snapshotId ||
     product.runId !== session.attemptId ||
-    product.launchId !== session.agentSessionId ||
+    product.launchId !== session.launchId ||
     pkg.snapshotId !== session.packageSnapshotId ||
     pkg.scope.threadId !== session.threadId ||
     pkg.scope.workspaceId !== session.workspaceId ||
@@ -3800,7 +3787,7 @@ export function readNanoHostReadyBindingCleanup(
   });
   if (proof && proof.readyBindingProof !== digest) return;
   const bindings = drizzle(sqlite).all(sql`SELECT b.harness_handle_id AS bindingId,
-      b.agent_session_id AS agentSessionId, b.workspace_id AS workspaceId, b.thread_id AS threadId,
+      b.launch_id AS launchId, b.workspace_id AS workspaceId, b.thread_id AS threadId,
       b.native_handle_digest AS nativeHandleDigest, b.native_handle_state AS nativeHandleState,
       b.participant_state AS participantState, b.cleanup_state AS cleanupState,
       b.occupied_turn_id AS currentTurn, b.occupied_attempt_id AS currentAttempt,
@@ -3810,9 +3797,9 @@ export function readNanoHostReadyBindingCleanup(
     FROM harness_residency b
     JOIN harness_instance_records h ON h.harness_instance_id=b.harness_instance_id
     JOIN sandbox_runtime_records s ON s.sandbox_runtime_id=h.sandbox_runtime_id
-    WHERE s.sandbox_binding_ref=${session.sandboxBindingRef} OR b.agent_session_id=${session.agentSessionId} LIMIT 2`) as Array<{
+    WHERE s.sandbox_binding_ref=${session.sandboxBindingRef} OR b.launch_id=${session.launchId} LIMIT 2`) as Array<{
     bindingId: string;
-    agentSessionId: string;
+    launchId: string;
     workspaceId: string;
     threadId: string;
     nativeHandleDigest: string | null;
@@ -3844,7 +3831,7 @@ export function readNanoHostReadyBindingCleanup(
     receipt ||
     bindings.length !== 1 ||
     !binding ||
-    binding.agentSessionId !== session.agentSessionId ||
+    binding.launchId !== session.launchId ||
     binding.workspaceId !== session.workspaceId ||
     binding.threadId !== session.threadId ||
     binding.nativeHandleState !== 'ready' ||
@@ -3860,7 +3847,7 @@ export function readNanoHostReadyBindingCleanup(
     binding.originEpoch !== session.originPhysicalEpoch ||
     storage.state !== 'attached' ||
     storage.currentSandboxBindingRef !== session.sandboxBindingRef ||
-    storage.currentAgentSessionId !== session.agentSessionId ||
+    storage.reservationLaunchId !== session.launchId ||
     storage.currentThreadId !== session.threadId ||
     storage.currentWorkSlotRef !== retained.workSlotRef ||
     !readConsumedNanoHostSessionOpen(
@@ -3870,7 +3857,7 @@ export function readNanoHostReadyBindingCleanup(
         harnessInstanceId: binding.harnessId,
         harnessBindingRef: bindingRef,
         harnessHandleId: binding.bindingId,
-        agentSessionId: session.agentSessionId,
+        launchId: session.launchId,
         nativeHandleDigest: product.nativeHandleDigest,
         attemptId: attempt.attemptId,
         preparationId: attempt.operationId,
@@ -3898,7 +3885,7 @@ function readConsumedNanoHostSessionOpen(
     readonly harnessInstanceId: string;
     readonly harnessBindingRef: string;
     readonly harnessHandleId: string;
-    readonly agentSessionId: string;
+    readonly launchId: string;
     readonly nativeHandleDigest: string;
     readonly attemptId: string;
     readonly preparationId: string;
@@ -3926,7 +3913,7 @@ function readConsumedNanoHostSessionOpen(
     return false;
   const body = requireDurableHarnessBody('session.open', readJsonObject(harness.command_body_json));
   if (
-    body.agentSessionId !== input.agentSessionId ||
+    body.launchId !== input.launchId ||
     body.harnessHandleId !== input.harnessHandleId ||
     commandInputHash({ attemptId: input.attemptId, operation: 'session.open', body }) !==
       input.preparationId
@@ -3958,7 +3945,7 @@ export function readConsumedNanoHostHarnessResult(
   readonly operations: readonly NanoHostHarnessOperation[];
   readonly receiver: { readonly workspaceId: string; readonly threadId: string } | null;
   readonly close: {
-    readonly agentSessionId: string;
+    readonly launchId: string;
     readonly harnessHandleId: string;
   } | null;
 } | null {
@@ -4033,7 +4020,7 @@ export function readConsumedNanoHostHarnessResult(
     };
   }
   let close: {
-    readonly agentSessionId: string;
+    readonly launchId: string;
     readonly harnessHandleId: string;
   } | null = null;
   if (harness.operation_id === incoming.operationId && harness.operation === 'session.close') {
@@ -4047,7 +4034,7 @@ export function readConsumedNanoHostHarnessResult(
       readJsonObject(harness.command_body_json)
     );
     close = {
-      agentSessionId: requireIdentity(command.agentSessionId, 'consumer AgentSession'),
+      launchId: requireIdentity(command.launchId, 'consumer AgentSession'),
       harnessHandleId: requireIdentity(command.harnessHandleId, 'consumer binding'),
     };
   }
@@ -4505,7 +4492,7 @@ export function readNanoHostPreBindCensus(
       'harnessCompatibilityKey', h.harness_compatibility_key, 'adapterId', h.adapter_id,
       'adapterVersion', h.adapter_version, 'maxActiveTurns', h.max_active_turns,
       'activeTurnCount', h.active_turn_count, 'operationState', h.operation_state,
-      'nextSequence', h.next_sequence, 'agentSessionId', b.agent_session_id,
+      'nextSequence', h.next_sequence, 'launchId', b.launch_id,
       'harnessHandleId', b.harness_handle_id,
       'bindingCompatibilityKey', b.binding_compatibility_key,
       'nativeHandleDigest', b.native_handle_digest, 'nextTurnSequence', b.next_turn_sequence,
@@ -4515,7 +4502,7 @@ export function readNanoHostPreBindCensus(
       LEFT JOIN harness_instance_records h ON h.harness_instance_id=p.harness_instance_id
         AND h.sandbox_runtime_id=p.sandbox_incarnation
       LEFT JOIN harness_residency b ON b.harness_handle_id=p.harness_handle_id
-        AND b.agent_session_id=p.agent_session_id AND b.harness_instance_id=p.harness_instance_id
+        AND b.launch_id=p.launch_id AND b.harness_instance_id=p.harness_instance_id
       WHERE p.sandbox_incarnation=s.sandbox_runtime_id AND p.state IN ('claimed','closing')
     ) AS roster
     FROM sandbox_runtime_records s
@@ -4558,7 +4545,7 @@ export function readNanoHostPreBindCensus(
       activeTurnCount: number;
       operationState: string;
       nextSequence: number;
-      agentSessionId: string | null;
+      launchId: string | null;
       harnessHandleId: string | null;
       bindingCompatibilityKey: string;
       nativeHandleDigest: string | null;
@@ -4583,11 +4570,11 @@ export function readIdleSandboxHarnesses(owner: NanoHostHarnessDb, sandboxRuntim
       EXISTS(SELECT 1 FROM harness_handles any_binding WHERE any_binding.harness_instance_id=h.harness_instance_id) AS hasBinding,
       EXISTS(SELECT 1 FROM harness_handles b
         WHERE b.harness_instance_id=h.harness_instance_id
-        AND b.agent_session_id=json_extract(h.command_body_json,'$.agentSessionId')
+        AND b.launch_id=json_extract(h.command_body_json,'$.launchId')
         AND b.harness_handle_id=json_extract(h.command_body_json,'$.harnessHandleId')) AS bound,
       EXISTS(SELECT 1 FROM participant_launches p
         WHERE p.sandbox_incarnation=h.sandbox_runtime_id AND p.harness_instance_id=h.harness_instance_id
-        AND p.agent_session_id=json_extract(h.command_body_json,'$.agentSessionId')
+        AND p.launch_id=json_extract(h.command_body_json,'$.launchId')
         AND p.harness_handle_id=json_extract(h.command_body_json,'$.harnessHandleId')
         AND p.schema_version=1 AND p.state='closing'
         AND NOT EXISTS(SELECT 1 FROM sandbox_participants peer WHERE peer.sandbox_incarnation=p.sandbox_incarnation
@@ -4681,7 +4668,7 @@ export function claimIdleCaptureDrainRecord(
     readonly harnessBindingRef: string;
     readonly harnessInstanceId: string;
     readonly harnessHandleId: string;
-    readonly agentSessionId: string;
+    readonly launchId: string;
     readonly sandboxBindingRef: string;
     readonly originPhysicalEpoch: string;
   }
@@ -4691,7 +4678,7 @@ export function claimIdleCaptureDrainRecord(
     WHERE harness_binding_ref=${input.harnessBindingRef} AND harness_instance_id=${input.harnessInstanceId} AND lifecycle_state='open' AND operation_state IN ('idle','settled')
     AND EXISTS (SELECT 1 FROM harness_residency b
       WHERE b.harness_instance_id=harness_instance_records.harness_instance_id
-      AND b.harness_handle_id=${input.harnessHandleId} AND b.agent_session_id=${input.agentSessionId}
+      AND b.harness_handle_id=${input.harnessHandleId} AND b.launch_id=${input.launchId}
       AND b.occupied_attempt_id IS NULL AND b.occupied_turn_id IS NULL)
     AND sandbox_runtime_id IN (SELECT sandbox_runtime_id FROM sandbox_runtime_records
     WHERE sandbox_binding_ref=${input.sandboxBindingRef} AND origin_physical_epoch=${input.originPhysicalEpoch} AND lifecycle_state='open' AND health_state='ready' AND cleanup_state='clean')`)
@@ -4706,14 +4693,14 @@ export function writeHarnessEnvCheckVersions(
   input: {
     readonly harnessHandleId: string;
     readonly harnessInstanceId: string;
-    readonly agentSessionId: string;
+    readonly launchId: string;
     readonly expectedVersionsJson: string | null;
   },
   next: string | null
 ): boolean {
   return (
     drizzle(owner.sqlite).run(sql`UPDATE harness_handles SET runtime_env_check_versions_json=${next}
-    WHERE harness_handle_id=${input.harnessHandleId} AND harness_instance_id=${input.harnessInstanceId} AND agent_session_id=${input.agentSessionId} AND runtime_env_check_versions_json IS ${input.expectedVersionsJson}`)
+    WHERE harness_handle_id=${input.harnessHandleId} AND harness_instance_id=${input.harnessInstanceId} AND launch_id=${input.launchId} AND runtime_env_check_versions_json IS ${input.expectedVersionsJson}`)
       .changes === 1
   );
 }
@@ -4730,7 +4717,7 @@ export function hasStoppedParticipantRun(
  JOIN lifecycle_original_commits c ON c.original_key=json_extract(j.intent_json,'$.wholeStopOriginalKey')
  WHERE p.workspace_id=${anchor.workspaceId} AND p.thread_id=${anchor.threadId}
    AND p.run_occurrence_id=${anchor.attemptId} AND p.turn_id=${anchor.turnId}
-   AND p.agent_session_id=${anchor.agentSessionId} AND p.state='disposed' AND p.turn_occupied=0
+   AND p.launch_id=${anchor.launchId} AND p.state='disposed' AND p.turn_occupied=0
    AND s.sandbox_binding_ref=${anchor.sandboxBindingRef} AND s.origin_physical_epoch=${anchor.originPhysicalEpoch}
    AND s.runtime_target_id=${anchor.runtimeTargetId} AND s.lifecycle_state='stopped'
    AND j.committed_state='Disposed' AND json_extract(j.intent_json,'$.runOccurrenceId')=p.run_occurrence_id

@@ -265,7 +265,7 @@ describe('vault use audited backend', () => {
       ]);
       expect(auditRow).toMatchObject({
         action: 'vault.resolve',
-        agent_session_id: null,
+        launch_id: null,
         audit_event_id: records[0]?.auditEventId,
         capability_call_id: 'cap_00000000-0000-7289-8845-faf171b19b16',
         category: 'system',
@@ -540,7 +540,7 @@ describe('vault use audited backend', () => {
             failureCode: null,
             usedAt: '2026-07-05T01:00:10.500Z',
             capabilityCallId: null,
-            agentSessionId: null,
+            launchId: null,
           }),
         ]);
         const audits = workspaceDb.sqlite
@@ -828,7 +828,7 @@ describe('reviewed Workspace grant to User Login material boundary', () => {
         id: f.ownerId,
       });
       await f.store.updateTurn(turn.id, { agentId: 'agent_codex_host' });
-      const agentSessionId = allocateEntityId('as');
+      const launchId = allocateEntityId('as');
       const entry = createSchedulerAdmissionEntry(f.coreDb, {
         backendId: 'nanohost',
         queueEntryId: `queue:${turn.id}`,
@@ -844,8 +844,8 @@ describe('reviewed Workspace grant to User Login material boundary', () => {
       const attempt = recordTestExecutionAttempt(f.coreDb, {
         entry,
         attemptId: allocateEntityId('attempt'),
-        agentSessionId,
-        inputRef: `aepsnap_${turn.id}_${agentSessionId}`,
+        launchId,
+        inputRef: `aepsnap_${turn.id}_${launchId}`,
         bindingRef: `binding:${randomUUID()}`,
         sessionCompatibilityKey: 'reviewed-login-policy-preparation',
         now: () => new Date().toISOString(),
@@ -890,7 +890,7 @@ describe('reviewed Workspace grant to User Login material boundary', () => {
         coreDb: f.coreDb,
         captureCoverage: { scope: 'server', value: 'off' },
         agentSetup: setup,
-        agentSessionId,
+        launchId,
         backend: { kind: 'openshell' },
         turn,
         triggerActor: turn.triggerActor,
@@ -907,7 +907,7 @@ describe('reviewed Workspace grant to User Login material boundary', () => {
         workspaceId,
         threadId: f.threadId,
         turnId: turn.id,
-        agentSessionId,
+        launchId,
       });
       expect(pkg.snapshotId).toBe(attempt.inputRef);
       expect(pkg.credentials.declarations).toEqual(setup.manifest.sandbox!.credentialDeclarations);

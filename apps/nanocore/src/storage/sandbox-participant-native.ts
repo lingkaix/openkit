@@ -403,7 +403,7 @@ export function retireUnusedSandboxTurnReservation(
     const idle = readIdleParticipantForRun(db, original);
     if (
       idle?.participantId !== member.participantId ||
-      idle.agentSessionId !== address.agentSessionId ||
+      idle.launchId !== address.launchId ||
       member.sequence !== original.sequence ||
       !drizzle(db).get(sql`SELECT 1 FROM harness_instance_records
         WHERE harness_instance_id=${member.harnessId} AND sandbox_runtime_id=${member.incarnationId}
@@ -691,7 +691,7 @@ export interface JoinSandboxParticipantInput {
   readonly workspaceId: string;
   readonly dbGeneration: number;
   readonly sandboxRuntimeId: string;
-  readonly agentSessionId: string;
+  readonly launchId: string;
   readonly agentId: string;
   readonly threadId: string;
   readonly turnId: string;
@@ -910,7 +910,7 @@ export function joinSandboxParticipantInTransaction(
         participantId: input.participantId,
         turnId: input.turnId,
         membershipRevision: result.membershipRevision,
-        launchId: input.agentSessionId,
+        launchId: input.launchId,
         specDigest,
       },
       committedAt: timestamp,
@@ -1482,7 +1482,7 @@ export function adoptIdleSandboxInTransaction(
         };
       }
       const roster = drizzle(db).all(sql`SELECT p.participant_id AS participantId, p.state,
-        b.agent_session_id AS agentSessionId, p.harness_handle_id AS bindingId,
+        b.launch_id AS launchId, p.harness_handle_id AS bindingId,
         p.harness_instance_id AS harnessId, h.operation, h.operation_state AS operationState,
         h.operation_id AS operationId, h.operation_sequence AS sequence,
         h.command_body_json AS command, h.result_json AS result, h.result_fingerprint AS fingerprint,
@@ -1497,7 +1497,7 @@ export function adoptIdleSandboxInTransaction(
         WHERE p.sandbox_incarnation=${input.sandboxRuntimeId} AND p.state IN ('claimed','closing')`) as {
         participantId: string;
         state: string;
-        agentSessionId: string;
+        launchId: string;
         bindingId: string;
         harnessId: string;
         operation: string | null;
@@ -1553,7 +1553,7 @@ export function adoptIdleSandboxInTransaction(
             command.adoption?.membershipRevision !== witness.membershipRevision ||
             command.adoption?.connectionGeneration !== witness.connectionGeneration ||
             command.adoption?.physicalEpoch !== witness.originPhysicalEpoch ||
-            command.agentSessionId !== member.agentSessionId ||
+            command.launchId !== member.launchId ||
             command.harnessHandleId !== member.bindingId ||
             result.disposition !== 'succeeded' ||
             result.operationId !== receipt.operationId ||

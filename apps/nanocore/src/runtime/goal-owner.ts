@@ -2203,7 +2203,7 @@ export async function executeGoalOperation<K extends GoalOperationId>(
         turnId: source.id,
         triggerActor: source.triggerActor,
         agentId: 'quick-chat',
-        agentSessionId: null,
+        launchId: null,
         sourceHash: context.assistantHandoff.sourceHash,
       };
     }

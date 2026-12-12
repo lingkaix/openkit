@@ -21,7 +21,7 @@ export async function startTestPollWorker(
   entry: CoreSchedulerQueueEntry,
   input: {
     agentId: string;
-    agentSessionId: string;
+    launchId: string;
     principalId: string;
     packageSnapshotId: string;
     attemptId: string;
@@ -31,7 +31,7 @@ export async function startTestPollWorker(
     attachStorage?: boolean;
   }
 ) {
-  const { agentId, agentSessionId, principalId, packageSnapshotId, attemptId, timestamp } = input;
+  const { agentId, launchId, principalId, packageSnapshotId, attemptId, timestamp } = input;
   const { workspaceId, threadId, turnId } = entry;
   const target = await recordTestNativeRuntimeTarget(
     db,
@@ -73,7 +73,7 @@ export async function startTestPollWorker(
           workspaceId,
           threadId,
           responsibleUserId: principalId,
-          agentSessionId,
+          launchId,
           layout: {
             family: 'openkit-worker',
             version: '1',
@@ -88,7 +88,7 @@ export async function startTestPollWorker(
   );
   await openNanoHostHarnessHandle(writer, {
     bindingCompatibilityKey: 'b'.repeat(64),
-    agentSessionId,
+    launchId,
     harnessHandleId: handleId,
     effectiveSetupGeneration: 1,
     harnessInstanceId,
@@ -127,7 +127,7 @@ export async function startTestPollWorker(
       dbGeneration: input.generation,
       sandboxRuntimeId,
       participantId: testEntityId('sp', turnId),
-      agentSessionId,
+      launchId,
       agentId,
       threadId,
       turnId,
@@ -170,7 +170,7 @@ export async function stageTestResidentWorker(
     threadId: string;
     agentId: string;
     principalId: string;
-    agentSessionId: string;
+    launchId: string;
     turnId?: string;
     packageSnapshotId?: string;
     occupied?: boolean;
@@ -178,7 +178,7 @@ export async function stageTestResidentWorker(
   }
 ) {
   const timestamp = new Date().toISOString();
-  const turnId = input.turnId ?? testEntityId('tu', input.agentSessionId);
+  const turnId = input.turnId ?? testEntityId('tu', input.launchId);
   const attemptId = testEntityId('attempt', turnId);
   const packageSnapshotId = input.packageSnapshotId ?? `aepsnap_${turnId}`;
   const entry = await createTestQueueEntry(db, {
@@ -195,7 +195,7 @@ export async function stageTestResidentWorker(
   recordTestExecutionAttempt(db, {
     entry,
     attemptId,
-    agentSessionId: input.agentSessionId,
+    launchId: input.launchId,
     inputRef: packageSnapshotId,
     bindingRef: `binding:${turnId}`,
     sessionCompatibilityKey: 'sha256:fixture',

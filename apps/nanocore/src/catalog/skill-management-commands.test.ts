@@ -191,7 +191,7 @@ describe('native Skill management command evidence', () => {
       threadId: null,
       goalId: null,
       turnId: null,
-      agentSessionId: null,
+      launchId: null,
       backendType: null,
       sourceKind: 'skill-comparison',
       summary: 'Retained Skill input.',
@@ -242,7 +242,7 @@ describe('native Skill management command evidence', () => {
     const snapshot = await resolveAgentEnvironmentPackage({
       captureCoverage: { scope: 'server', value: 'off' },
       agentSetup: createTestAgentSetup({ skillIds: ['management-example'] }),
-      agentSessionId: allocateEntityId('as'),
+      launchId: allocateEntityId('as'),
       backend: { kind: 'openshell' },
       coreDb: f.coreDb,
       createdAt: '2026-10-16T00:00:00.000Z',

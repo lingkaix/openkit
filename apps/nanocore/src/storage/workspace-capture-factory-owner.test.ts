@@ -79,7 +79,7 @@ it('rolls back the Factory idle receipt and completion together on a late SQL re
       ]),
     });
     const attemptId = testEntityId('attempt', 'factory-idle-atomic-rollback');
-    const agentSessionId = testEntityId('as', 'factory-idle-atomic-rollback');
+    const launchId = testEntityId('as', 'factory-idle-atomic-rollback');
     const turnInput = 'Complete original work before an idle capture.';
     const entry = await createTestQueueEntry(coreDb, {
       backendId: 'nanohost',
@@ -126,8 +126,8 @@ it('rolls back the Factory idle receipt and completion together on a late SQL re
     });
     admitted = await native.admitTurn(entry, {
       attemptId,
-      agentSessionId,
-      candidateAgentSessionId: agentSessionId,
+      launchId,
+      candidateLaunchId: launchId,
     });
     await admitted.complete();
     const endedTurn = store.getTurnById(entry.turnId);
@@ -145,7 +145,7 @@ it('rolls back the Factory idle receipt and completion together on a late SQL re
       turnId: endedTurn.id,
     })!.launch;
     expect(launch).toMatchObject({
-      launchId: agentSessionId,
+      launchId: launchId,
       packageSnapshotId: anchor.packageSnapshotId,
     });
     expect(launch.retainedStorage.attachmentGeneration).toBeGreaterThan(0);
@@ -158,7 +158,7 @@ it('rolls back the Factory idle receipt and completion together on a late SQL re
         inspectNanoHostHarnessContinuity(
           coreDb,
           {
-            agentSessionId,
+            launchId,
             threadId: entry.threadId,
             workspaceId: entry.workspaceId,
           },
@@ -242,12 +242,12 @@ it('rolls back the Factory idle receipt and completion together on a late SQL re
         }
       });
     try {
-      const nextAgentSessionId = testEntityId('as', 'factory-idle-capture-successor');
+      const nextLaunchId = testEntityId('as', 'factory-idle-capture-successor');
       await expect(
         native.admitTurn(nextEntry, {
           attemptId: testEntityId('attempt', 'factory-idle-capture-successor'),
-          agentSessionId: nextAgentSessionId,
-          candidateAgentSessionId: nextAgentSessionId,
+          launchId: nextLaunchId,
+          candidateLaunchId: nextLaunchId,
         })
       ).rejects.toMatchObject({ code: 'recovery_required' });
     } finally {
@@ -279,7 +279,7 @@ it('rolls back the Factory idle receipt and completion together on a late SQL re
       retentionDecision: 'retain-backend',
       backendHandleSummary: {
         identity: {
-          agentSessionId,
+          launchId,
           packageSnapshotId: admitted.pkg.snapshotId,
           storageRef: binding.storageRef,
           attachmentGeneration: launch.retainedStorage.attachmentGeneration,

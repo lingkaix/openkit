@@ -758,13 +758,11 @@ describe.skipIf(process.env.OPENKIT_E2E_REAL_CODEX !== '1')(
             (value) => value.grantId === issued.grantId
           );
           expect(receipts.length).toBeGreaterThanOrEqual(1);
-          expect(receipts.every((value) => value.agentSessionId !== null)).toBe(true);
+          expect(receipts.every((value) => value.launchId !== null)).toBe(true);
           const proof = readThreadResumeProof(workspaceDb, workspace.id, thread.id);
           expect(proof?.turnId).toBe(result.turn.id);
           expect(proof?.nativeHandleDigest).toMatch(/^[a-f0-9]{64}$/);
-          expect(receipts.some(({ agentSessionId }) => agentSessionId === proof?.launchId)).toBe(
-            true
-          );
+          expect(receipts.some(({ launchId }) => launchId === proof?.launchId)).toBe(true);
           const packageId = native.executor.nativeLineage?.packageSnapshotId;
           if (!packageId)
             throw new Error('Actual native execution has no original package lineage.');
@@ -1189,9 +1187,7 @@ async function actualWorkerComponent(input: {
   let pipe: ReturnType<typeof harnessPipe> | undefined;
   let transport: Awaited<ReturnType<typeof connectCoreH2>> | undefined;
   let exited: Promise<number | null> | undefined;
-  let actualConsumer:
-    | { turnId: string; agentSessionId: string; packageSnapshotId: string }
-    | undefined;
+  let actualConsumer: { turnId: string; launchId: string; packageSnapshotId: string } | undefined;
   const releaseEvidence: Array<{ useAndAuditCommitted: boolean }> = [];
   let preparedImage: Awaited<ReturnType<typeof inspectSelectedLocalImage>> | undefined;
   const imageWork = new Set<Promise<unknown>>();
@@ -1306,7 +1302,7 @@ async function actualWorkerComponent(input: {
                   use.grantId === input.grantId &&
                   use.workspaceId === input.workspaceId &&
                   use.materialVersion === value.materialGeneration &&
-                  use.agentSessionId !== null &&
+                  use.launchId !== null &&
                   use.planId !== null &&
                   (use.receiptId === null || use.receiptId === value.receiptId)
               );
@@ -1330,17 +1326,17 @@ async function actualWorkerComponent(input: {
                 return (
                   plan.packageSnapshotId === consumer.packageSnapshotId &&
                   snapshot.scope.turnId === consumer.turnId &&
-                  snapshot.scope.agentSessionId === consumer.agentSessionId &&
+                  snapshot.scope.launchId === consumer.launchId &&
                   snapshot.scope.workspaceId === input.workspaceId &&
                   snapshot.scope.threadId === input.threadId &&
-                  snapshot.scope.agentSessionId === use.agentSessionId &&
+                  snapshot.scope.launchId === use.launchId &&
                   audit?.outcome === 'succeeded' &&
                   audit.vaultGrantId === input.grantId &&
-                  audit.agentSessionId === use.agentSessionId &&
+                  audit.launchId === use.launchId &&
                   (!receipt ||
                     (receipt.grantId === input.grantId &&
                       receipt.planId === use.planId &&
-                      receipt.agentSessionId === use.agentSessionId))
+                      receipt.launchId === use.launchId))
                 );
               });
             }
@@ -1702,14 +1698,14 @@ async function actualWorkerComponent(input: {
       handle: async (command: NanoHostHarnessCommand) => {
         if (!pipe) throw new Error('Actual Worker Harness pipe is not connected.');
         if (command.operation === 'turn.start') {
-          const { turnId, agentSessionId, packageSnapshotId } = command.body;
+          const { turnId, launchId, packageSnapshotId } = command.body;
           if (
             typeof turnId !== 'string' ||
-            typeof agentSessionId !== 'string' ||
+            typeof launchId !== 'string' ||
             typeof packageSnapshotId !== 'string'
           )
             throw new Error('Actual Worker Turn command lacks canonical lineage.');
-          actualConsumer = { turnId, agentSessionId, packageSnapshotId };
+          actualConsumer = { turnId, launchId, packageSnapshotId };
         }
         return pipe.handle(command);
       },

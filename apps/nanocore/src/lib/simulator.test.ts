@@ -12,9 +12,9 @@ import {
 } from '@openkit/app-api-schemas';
 import type { AgentEnvironmentPackage, WorkspaceDataSourceCatalog } from '@openkit/config-schema';
 import {
-  AgentSessionIdSchema,
   allocateEntityId,
   deriveEntityId,
+  LaunchIdSchema,
   workspaceIdForOwner,
 } from '@openkit/protocol';
 import type { WorkerContextPackageTrace } from '@openkit/worker-protocol';
@@ -382,11 +382,11 @@ describe('SimulatedTurnExecutor', () => {
           )
           .some((item) => item.turnId === turn.id && item.type === 'user-input-request')
       ).toBe(true);
-      expect(storedTurn).not.toHaveProperty('agentSessionId');
+      expect(storedTurn).not.toHaveProperty('launchId');
       expect(store.getTurnLineage(storedTurn)?.launchId).toBe(
-        AgentSessionIdSchema.parse(
+        LaunchIdSchema.parse(
           coreDb.sqlite
-            .prepare('SELECT agent_session_id FROM scheduler_execution_attempts WHERE turn_id=?')
+            .prepare('SELECT launch_id FROM scheduler_execution_attempts WHERE turn_id=?')
             .pluck()
             .get(turn.id)
         )
@@ -667,7 +667,7 @@ describe('SimulatedTurnExecutor', () => {
     try {
       await expect(
         executor.startTurn(store, turn.id, 'Reject a mismatched lease key', {
-          agentSessionId: 'as_00000000-0000-7387-ba49-b05a73884e0c',
+          launchId: 'as_00000000-0000-7387-ba49-b05a73884e0c',
           agentSetup,
           requestId: '0190f4c8-0000-7000-8000-000000000220',
           sessionCompatibilityKey: `sha256:${'f'.repeat(64)}`,
@@ -768,11 +768,9 @@ describe('SimulatedTurnExecutor', () => {
         ).toEqual({ phase: 'closed' });
       });
       const storedFirstTurn = store.getTurnById(first.turn.id);
-      const agentSessionId = AgentSessionIdSchema.parse(
-        store.getTurnLineage(storedFirstTurn)?.launchId
-      );
+      const launchId = LaunchIdSchema.parse(store.getTurnLineage(storedFirstTurn)?.launchId);
       expect(storedFirstTurn.status).toBe('completed');
-      expect(storedFirstTurn).not.toHaveProperty('agentSessionId');
+      expect(storedFirstTurn).not.toHaveProperty('launchId');
 
       const secondResponse = await app.request(
         ...operationRequest(
@@ -804,32 +802,32 @@ describe('SimulatedTurnExecutor', () => {
           'th_00000000-0000-7000-8000-000000000001'
         )
         .find((turn) => turn.id !== first.turn.id && turn.agentId === 'agent_codex_host');
-      const secondId = AgentSessionIdSchema.parse(
+      const secondId = LaunchIdSchema.parse(
         secondTurn && store.getTurnLineage(secondTurn)?.launchId
       );
-      expect(secondId).not.toBe(agentSessionId);
+      expect(secondId).not.toBe(launchId);
       expect.soft(secondTurn).toMatchObject({
         status: 'completed',
       });
       const leases = coreDb.sqlite
         .prepare(
-          `SELECT agent_session_id AS agentSessionId, attempt_id AS leaseId, turn_id AS turnId
+          `SELECT launch_id AS launchId, attempt_id AS leaseId, turn_id AS turnId
            FROM scheduler_execution_attempts
            WHERE turn_id IN (?, ?)
            ORDER BY turn_id`
         )
         .all(first.turn.id, secondTurn?.id ?? 'missing') as Array<{
-        agentSessionId: string;
+        launchId: string;
         leaseId: string;
         turnId: string;
       }>;
       expect.soft(leases).toHaveLength(2);
       expect
-        .soft(new Set(leases.map((lease) => lease.agentSessionId)))
-        .toEqual(new Set([agentSessionId, secondId]));
-      expect(new Map(leases.map((l) => [l.turnId, l.agentSessionId]))).toEqual(
+        .soft(new Set(leases.map((lease) => lease.launchId)))
+        .toEqual(new Set([launchId, secondId]));
+      expect(new Map(leases.map((l) => [l.turnId, l.launchId]))).toEqual(
         new Map([
-          [first.turn.id, agentSessionId],
+          [first.turn.id, launchId],
           [acceptedSecond.turn.id, secondId],
         ])
       );
@@ -928,11 +926,9 @@ describe('SimulatedTurnExecutor', () => {
         ).toEqual({ phase: 'closed' });
       });
       const storedFirstTurn = store.getTurnById(first.turn.id);
-      const predecessorId = AgentSessionIdSchema.parse(
-        store.getTurnLineage(storedFirstTurn)?.launchId
-      );
+      const predecessorId = LaunchIdSchema.parse(store.getTurnLineage(storedFirstTurn)?.launchId);
       expect(storedFirstTurn.status).toBe('completed');
-      expect(storedFirstTurn).not.toHaveProperty('agentSessionId');
+      expect(storedFirstTurn).not.toHaveProperty('launchId');
 
       const workspaceDb = openWorkspaceDb(
         coreDb.dataRoot,
@@ -944,7 +940,7 @@ describe('SimulatedTurnExecutor', () => {
           'ws_00000000-0000-7000-8000-000000000001'
         );
         const predecessorSnapshot = firstSnapshots.find(
-          (record) => record.agentSessionId === predecessorId
+          (record) => record.launchId === predecessorId
         );
         expect(predecessorSnapshot?.snapshot.runtime.image).toMatchObject({
           kind: 'reference',
@@ -982,7 +978,7 @@ describe('SimulatedTurnExecutor', () => {
             'th_00000000-0000-7000-8000-000000000001'
           )
           .find((turn) => turn.id !== first.turn.id && turn.agentId === 'agent_codex_host');
-        const successorId = AgentSessionIdSchema.parse(
+        const successorId = LaunchIdSchema.parse(
           secondTurn && store.getTurnLineage(secondTurn)?.launchId
         );
         expect.soft(secondTurn?.status, JSON.stringify(secondTurn ?? null)).toBe('completed');
@@ -996,9 +992,7 @@ describe('SimulatedTurnExecutor', () => {
           workspaceDb,
           'ws_00000000-0000-7000-8000-000000000001'
         );
-        const successorSnapshot = laterSnapshots.find(
-          (record) => record.agentSessionId === successorId
-        );
+        const successorSnapshot = laterSnapshots.find((record) => record.launchId === successorId);
         expect.soft(successorSnapshot?.snapshot.runtime.image).toMatchObject({
           kind: 'reference',
           ref: imageRefB,
@@ -1008,7 +1002,7 @@ describe('SimulatedTurnExecutor', () => {
         // Backend sessions are retained by the admitted NanoHost journal, not Core.
         const predecessorBackends = readAdmittedTestNanoHost(coreDb, (sqlite) =>
           sqlite
-            .prepare(`SELECT state FROM worker_backend_sessions WHERE agent_session_id = ?`)
+            .prepare(`SELECT state FROM worker_backend_sessions WHERE launch_id = ?`)
             .all(predecessorId)
         ) as Array<{ state: string }>;
         expect
@@ -1021,35 +1015,35 @@ describe('SimulatedTurnExecutor', () => {
         const liveCurrentBindings = readAdmittedTestNanoHost(coreDb, (sqlite) =>
           sqlite
             .prepare(
-              `SELECT agent_session_id AS agentSessionId, state
+              `SELECT launch_id AS launchId, state
                FROM worker_backend_sessions
                WHERE workspace_id = 'ws_00000000-0000-7000-8000-000000000001'
                  AND thread_id = 'th_00000000-0000-7000-8000-000000000001'
                  AND state NOT IN ('cleaned', 'physical-cleaned')`
             )
             .all()
-        ) as Array<{ agentSessionId: string; state: string }>;
+        ) as Array<{ launchId: string; state: string }>;
         expect
           .soft(
-            liveCurrentBindings.filter((row) => row.agentSessionId === predecessorId),
+            liveCurrentBindings.filter((row) => row.launchId === predecessorId),
             JSON.stringify(liveCurrentBindings)
           )
           .toEqual([]);
 
         const leases = coreDb.sqlite
           .prepare(
-            `SELECT agent_session_id AS agentSessionId, attempt_id AS leaseId, turn_id AS turnId
+            `SELECT launch_id AS launchId, attempt_id AS leaseId, turn_id AS turnId
              FROM scheduler_execution_attempts
              WHERE turn_id IN (?, ?)
              ORDER BY turn_id`
           )
           .all(first.turn.id, secondTurn?.id ?? 'missing') as Array<{
-          agentSessionId: string;
+          launchId: string;
           leaseId: string;
           turnId: string;
         }>;
         expect.soft(leases, JSON.stringify(leases)).toHaveLength(2);
-        expect.soft(new Set(leases.map((lease) => lease.agentSessionId)).size).toBe(2);
+        expect.soft(new Set(leases.map((lease) => lease.launchId)).size).toBe(2);
         expect.soft(new Set(leases.map((lease) => lease.leaseId)).size).toBe(2);
         expect.soft(new Set(leases.map((lease) => lease.turnId)).size).toBe(2);
       } finally {
@@ -1692,7 +1686,7 @@ describe('SimulatedTurnExecutor', () => {
           raisingTurnId: workerTurn.id,
           requestItemId: question.id,
           agentId: workerTurn.agentId,
-          agentSessionId: AgentSessionIdSchema.parse(store.getTurnLineage(workerTurn)?.launchId),
+          launchId: LaunchIdSchema.parse(store.getTurnLineage(workerTurn)?.launchId),
         });
       } finally {
         pendingDb.sqlite.close();
@@ -2073,7 +2067,7 @@ describe('SimulatedTurnExecutor', () => {
     const firstPreparation = {
       attemptId: firstAttempt.attemptId,
       agentSetup: firstAgentSetup,
-      freshAgentSessionId: allocateEntityId('as'),
+      freshLaunchId: allocateEntityId('as'),
       requestId: null,
       turn: store.getTurnById(firstTurn.id),
       turnInput: 'Use the default agent',
@@ -2083,7 +2077,7 @@ describe('SimulatedTurnExecutor', () => {
     const firstPrepared = await executor.prepareLaunchForTurn(store, firstPreparation);
     bindSchedulerExecutionAttemptSession(coreDb, {
       attemptId: firstAttempt.attemptId,
-      agentSessionId: firstPrepared.agentSessionId,
+      launchId: firstPrepared.launchId,
     });
     await executor.commitPreparedLaunchForTurn(store, {
       attemptId: firstAttempt.attemptId,
@@ -2092,13 +2086,13 @@ describe('SimulatedTurnExecutor', () => {
     });
     await executor.startTurn(store, firstTurn.id, 'Use the default agent', {
       attemptId: firstAttempt.attemptId,
-      agentSessionId: firstPrepared.agentSessionId,
+      launchId: firstPrepared.launchId,
       sessionCompatibilityKey: firstPrepared.sessionCompatibilityKey,
       agentSetup: firstAgentSetup,
       triggerActor: firstTurn.triggerActor,
       workspaceRoots: [],
     });
-    expect(store.getTurnLineage(firstTurn)?.launchId).toBe(firstPrepared.agentSessionId);
+    expect(store.getTurnLineage(firstTurn)?.launchId).toBe(firstPrepared.launchId);
     const selectedAgentSetup = createTestAgentSetup({
       agentId: 'agent_manifest_selected',
       provider: null,
@@ -2146,7 +2140,7 @@ describe('SimulatedTurnExecutor', () => {
     const selectedPreparation = {
       attemptId: selectedAttempt.attemptId,
       agentSetup: selectedAgentSetup,
-      freshAgentSessionId: allocateEntityId('as'),
+      freshLaunchId: allocateEntityId('as'),
       requestId: null,
       turn: store.getTurnById(turn.id),
       turnInput: 'Use the selected agent',
@@ -2156,7 +2150,7 @@ describe('SimulatedTurnExecutor', () => {
     const selectedPrepared = await executor.prepareLaunchForTurn(store, selectedPreparation);
     bindSchedulerExecutionAttemptSession(coreDb, {
       attemptId: selectedAttempt.attemptId,
-      agentSessionId: selectedPrepared.agentSessionId,
+      launchId: selectedPrepared.launchId,
     });
     await executor.commitPreparedLaunchForTurn(store, {
       attemptId: selectedAttempt.attemptId,
@@ -2165,7 +2159,7 @@ describe('SimulatedTurnExecutor', () => {
     });
     await executor.startTurn(store, turn.id, 'Use the selected agent', {
       attemptId: selectedAttempt.attemptId,
-      agentSessionId: selectedPrepared.agentSessionId,
+      launchId: selectedPrepared.launchId,
       sessionCompatibilityKey: selectedPrepared.sessionCompatibilityKey,
       agentSetup: selectedAgentSetup,
       triggerActor: turn.triggerActor,
@@ -2176,10 +2170,10 @@ describe('SimulatedTurnExecutor', () => {
       agentId: selectedAgentSetup.manifest.id,
       agentProfileId: 'review',
     });
-    expect(store.getTurnLineage(turn)?.launchId).toBe(selectedPrepared.agentSessionId);
-    expect(selectedPrepared.agentSessionId).not.toBe(firstPrepared.agentSessionId);
+    expect(store.getTurnLineage(turn)?.launchId).toBe(selectedPrepared.launchId);
+    expect(selectedPrepared.launchId).not.toBe(firstPrepared.launchId);
     expect(store.getTurnById(firstTurn.id).agentId).toBe('agent_codex_host');
-    expect(store.getTurnLineage(firstTurn)?.launchId).toBe(firstPrepared.agentSessionId);
+    expect(store.getTurnLineage(firstTurn)?.launchId).toBe(firstPrepared.launchId);
   });
 
   it('fails closed when the resolved agent setup is missing', async () => {
@@ -2208,13 +2202,13 @@ describe('SimulatedTurnExecutor', () => {
 
     await expect(
       executor.startTurn(store, turn.id, 'Missing setup', {
-        agentSessionId: allocateEntityId('as'),
+        launchId: allocateEntityId('as'),
         requestId: null,
         triggerActor: turn.triggerActor,
         workspaceRoots: [],
       })
     ).rejects.toThrow('Simulator execution requires one resolved agent setup.');
-    expect(store.getTurnById(turn.id)).not.toHaveProperty('agentSessionId');
+    expect(store.getTurnById(turn.id)).not.toHaveProperty('launchId');
     expect(store.getTurnLineage(turn)?.launchId).toBeNull();
   });
 
@@ -2267,7 +2261,7 @@ describe('SimulatedTurnExecutor', () => {
     const artifactPreparation = {
       attemptId: artifactAttempt.attemptId,
       agentSetup: agentSetup,
-      freshAgentSessionId: allocateEntityId('as'),
+      freshLaunchId: allocateEntityId('as'),
       requestId: artifactRequestId,
       turn: store.getTurnById(turn.id),
       turnInput: 'Create one simulator Artifact',
@@ -2277,7 +2271,7 @@ describe('SimulatedTurnExecutor', () => {
     const artifactPrepared = await executor.prepareLaunchForTurn(store, artifactPreparation);
     bindSchedulerExecutionAttemptSession(coreDb, {
       attemptId: artifactAttempt.attemptId,
-      agentSessionId: artifactPrepared.agentSessionId,
+      launchId: artifactPrepared.launchId,
     });
     await executor.commitPreparedLaunchForTurn(store, {
       attemptId: artifactAttempt.attemptId,
@@ -2286,7 +2280,7 @@ describe('SimulatedTurnExecutor', () => {
     });
     await executor.startTurn(store, turn.id, 'Create one simulator Artifact', {
       attemptId: artifactAttempt.attemptId,
-      agentSessionId: artifactPrepared.agentSessionId,
+      launchId: artifactPrepared.launchId,
       sessionCompatibilityKey: artifactPrepared.sessionCompatibilityKey,
       agentSetup,
       requestId: artifactRequestId,
@@ -2489,7 +2483,7 @@ describe('SimulatedTurnExecutor', () => {
           }
         )
       );
-      const turn = (await turnResponse.json()) as { agentSessionId?: string; id?: string };
+      const turn = (await turnResponse.json()) as { launchId?: string; id?: string };
       expect(turnResponse.status, JSON.stringify(turn)).toBe(202);
       expect(closeouts).toHaveBeenCalledOnce();
       await executor.launched.promise;

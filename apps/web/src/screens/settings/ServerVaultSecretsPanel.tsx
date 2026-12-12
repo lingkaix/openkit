@@ -97,7 +97,7 @@ export function ServerVaultSecretsPanel() {
               vaultReferenceId,
               status,
               targetAgentId,
-              targetAgentSessionId,
+              targetLaunchId,
               targetCapabilityId,
               expiresAt,
               approvalId,
@@ -107,9 +107,7 @@ export function ServerVaultSecretsPanel() {
               vaultReferenceId: redactSecretShapedText(vaultReferenceId),
               status,
               targetAgentId: targetAgentId ? redactSecretShapedText(targetAgentId) : null,
-              targetAgentSessionId: targetAgentSessionId
-                ? redactSecretShapedText(targetAgentSessionId)
-                : null,
+              targetLaunchId: targetLaunchId ? redactSecretShapedText(targetLaunchId) : null,
               targetCapabilityId: targetCapabilityId
                 ? redactSecretShapedText(targetCapabilityId)
                 : null,
@@ -358,9 +356,7 @@ export function ServerVaultSecretsPanel() {
                 {grant.vaultReferenceId} · {grant.status} · gateway-only · server
               </p>
               <p>Agent: {grant.targetAgentId ?? 'Unrestricted'}</p>
-              <p>
-                Session constraint: {grant.targetAgentSessionId === null ? 'None' : 'Restricted'}
-              </p>
+              <p>Session constraint: {grant.targetLaunchId === null ? 'None' : 'Restricted'}</p>
               <p>
                 Capability: {grant.targetCapabilityId ?? 'Unrestricted'} · expiry:{' '}
                 {grant.expiresAt ?? 'No time bound'}

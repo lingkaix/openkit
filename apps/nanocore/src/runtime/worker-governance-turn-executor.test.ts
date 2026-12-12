@@ -414,7 +414,7 @@ function openTestWorkspaceDb(coreDb: CoreDb): WorkspaceDb {
 async function recordExecutorAttempt(
   coreDb: CoreDb,
   input: {
-    readonly agentSessionId: string;
+    readonly launchId: string;
     readonly packageSnapshotId: string;
     readonly sandboxBindingRef: string;
     readonly threadId: string;
@@ -456,7 +456,7 @@ async function recordExecutorAttempt(
   recordTestExecutionAttempt(coreDb, {
     entry,
     attemptId: testEntityId('attempt', `lease_${input.turnId}`),
-    agentSessionId: input.agentSessionId,
+    launchId: input.launchId,
     inputRef: input.packageSnapshotId,
     bindingRef: input.sandboxBindingRef,
     sessionCompatibilityKey: 'fixture-compatibility',
@@ -579,7 +579,7 @@ async function createAdmittedModeledWorkerExecutor(
           connectionGeneration: target.value.connectionGeneration,
           workspaceId: anchor.workspaceId,
           threadId: anchor.threadId,
-          agentSessionId: anchor.agentSessionId,
+          launchId: anchor.launchId,
         };
         retainPreparedTestNanoHostSubmission(coreDb, {
           admission: entry,
@@ -594,7 +594,7 @@ async function createAdmittedModeledWorkerExecutor(
         coreDb,
         attemptId,
         {
-          agentSessionId: anchor.agentSessionId,
+          launchId: anchor.launchId,
           packageSnapshotId: anchor.packageSnapshotId,
           workerControlTokenHash: 'a'.repeat(64),
           workerInferenceTokenHash: 'b'.repeat(64),
@@ -696,7 +696,7 @@ function observeAcceptedCloseoutFault(
         workspaceId: attempt.workspaceId,
         threadId: attempt.threadId,
         turnId: attempt.turnId,
-        agentSessionId: attempt.agentSessionId,
+        launchId: attempt.launchId,
         bindingRef: attempt.bindingRef,
         inputRef: attempt.inputRef,
         operationId: attempt.operationId,
@@ -729,9 +729,7 @@ function observeAcceptedCloseoutFault(
       for (const _ of ['retry', 'replay']) {
         await expect(resume()).resolves.toBe('completed');
         expect(store.getTurnById(turnId)).toMatchObject({ status: 'completed' });
-        expect(store.getTurnLineage(store.getTurnById(turnId))?.launchId).toBe(
-          pkg.scope.agentSessionId
-        );
+        expect(store.getTurnLineage(store.getTurnById(turnId))?.launchId).toBe(pkg.scope.launchId);
         expect(terminalEvents()).toEqual([
           expect.objectContaining({ data: expect.objectContaining({ stopReason: 'completed' }) }),
         ]);
@@ -747,7 +745,7 @@ async function startWithExecutorAttempt(
   executor: WorkerGovernanceTurnExecutor,
   store: FsStore,
   turn: ReturnType<FsStore['getTurnById']>,
-  agentSessionId: string,
+  launchId: string,
   admittedAt: string,
   input: string,
   context: NonNullable<Parameters<WorkerGovernanceTurnExecutor['startTurn']>[3]>
@@ -755,8 +753,8 @@ async function startWithExecutorAttempt(
   const sandboxBindingRef = `lease-binding:${turn.id}`;
   await recordExecutorAttempt(coreDb, {
     admittedAt,
-    agentSessionId,
-    packageSnapshotId: `aepsnap_${turn.id}_${agentSessionId}`,
+    launchId,
+    packageSnapshotId: `aepsnap_${turn.id}_${launchId}`,
     sandboxBindingRef,
     threadId: turn.threadId,
     turnId: turn.id,
@@ -767,7 +765,7 @@ async function startWithExecutorAttempt(
   });
   return executor.startTurn(store, turn.id, input, {
     ...context,
-    agentSessionId,
+    launchId,
     attemptId: testEntityId('attempt', `lease_${turn.id}`),
     sandboxBindingRef,
   });
@@ -885,10 +883,10 @@ async function createAssignedTurn(
 function releasedFixtureVolume(
   coreDb: CoreDb,
   target: AdmittedWorkerStorageAttachment['target'],
-  agentSessionId: string,
+  launchId: string,
   threadId: string
 ) {
-  const sandboxRuntimeId = testEntityId('sbxi', agentSessionId);
+  const sandboxRuntimeId = testEntityId('sbxi', launchId);
   const runtime = {
     adapterId: 'codex',
     adapterVersion: '0.153.4',
@@ -909,7 +907,7 @@ function releasedFixtureVolume(
       workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
       threadId,
       responsibleUserId: LOCAL_USER_ID,
-      agentSessionId,
+      launchId,
       layout: {
         family: 'openkit-worker',
         version: '1',
@@ -1018,7 +1016,7 @@ async function recordEarlierWorkerRun(
     coreDb,
     captureCoverage: { scope: 'server', value: 'off' },
     agentSetup: createTestAgentSetup(),
-    agentSessionId: launchId,
+    launchId: launchId,
     backend: { kind: 'openshell' },
     createdAt: turn.startedAt!,
     triggerActor: actor,
@@ -1099,7 +1097,7 @@ async function bindInterruptAttempt(
     null,
     { status: 'pending', executorKind: 'worker', agentId: 'agent_codex_host' }
   );
-  const agentSessionId = testEntityId('as', turn.id);
+  const launchId = testEntityId('as', turn.id);
   const packageSnapshotId = `aepsnap_interrupt_${turn.id}`;
   const attemptId = testEntityId('attempt', turn.id);
   if (scenario !== 'missing-participant') {
@@ -1109,11 +1107,11 @@ async function bindInterruptAttempt(
       turnId: turn.id,
       principalId: LOCAL_USER_ID,
       agentId: 'agent_codex_host',
-      agentSessionId,
+      launchId,
       packageSnapshotId,
       occupied: scenario !== 'released-participant',
     });
-    admitTestWorkerTurn(store, turn, agentSessionId, {
+    admitTestWorkerTurn(store, turn, launchId, {
       attemptId,
       harnessKind: 'codex',
       environmentPackageSnapshotId: packageSnapshotId,
@@ -1139,7 +1137,7 @@ async function bindInterruptAttempt(
   if (scenario !== 'missing-package-snapshot')
     gateway.registerSession({
       scope: {
-        agentSessionId: scenario === 'wrong-launch' ? testEntityId('as', 'other') : agentSessionId,
+        launchId: scenario === 'wrong-launch' ? testEntityId('as', 'other') : launchId,
         requestId: null,
         threadId,
         turnId: scenario === 'lineage-mismatch' ? testEntityId('tu', 'other') : turn.id,
@@ -1151,7 +1149,7 @@ async function bindInterruptAttempt(
   return {
     turn,
     attemptId,
-    agentSessionId,
+    launchId,
     packageSnapshotId,
     readParticipant: () =>
       readAdmittedTestNanoHost(coreDb, (sqlite) =>
@@ -1339,12 +1337,12 @@ async function createWorkerContextExecutorFixture(
     type: 'assistant-message',
     owner: { kind: 'workspace', workspaceId: workspaceIdForOwner(turn.owner) },
   });
-  const agentSessionId = testEntityId('as', `as_context_${name}`);
+  const launchId = testEntityId('as', `as_context_${name}`);
   const sandboxBindingRef = `lease-binding:context-${name}`;
   await recordExecutorAttempt(coreDb, {
     admittedAt: options.attemptAdmittedAt ?? new Date().toISOString(),
-    agentSessionId,
-    packageSnapshotId: `aepsnap_${turn.id}_${agentSessionId}`,
+    launchId,
+    packageSnapshotId: `aepsnap_${turn.id}_${launchId}`,
     requestId,
     sandboxBindingRef,
     threadId: turn.threadId,
@@ -1438,7 +1436,7 @@ async function createWorkerContextExecutorFixture(
     'context-package'
   );
   return {
-    agentSessionId,
+    launchId,
     contextItemId,
     coreDb,
     get notebook() {
@@ -1485,8 +1483,8 @@ it.each(['ordinary', 'task', 'unresolved', 'contradictory'] as const)(
       workspaceId: workspaceIdForOwner(fixture.turn.owner),
       threadId: fixture.turn.threadId,
       turnId: fixture.turn.id,
-      agentSessionId: fixture.agentSessionId,
-      packageSnapshotId: `aepsnap_${fixture.turn.id}_${fixture.agentSessionId}`,
+      launchId: fixture.launchId,
+      packageSnapshotId: `aepsnap_${fixture.turn.id}_${fixture.launchId}`,
     };
     try {
       const input = { coreDb: fixture.coreDb, db, lineage };
@@ -1560,7 +1558,7 @@ async function prepareNullKnowledgeTaskContext(name: string, turnId: string) {
         fixture.turn.id
       )!,
       {
-        agentSessionId: testEntityId('as', 'as_00000000-0000-77fe-a8c9-41ee91fa0b94'),
+        launchId: testEntityId('as', 'as_00000000-0000-77fe-a8c9-41ee91fa0b94'),
         requestId: fixture.requestId,
         threadId: fixture.turn.threadId,
         turnId: fixture.turn.id,
@@ -1628,7 +1626,7 @@ async function createWorkspaceChangeIngressFixture(name: string, strategy: 'git'
   );
   const executor = new WorkerGovernanceTurnExecutor({
     backend: new FakeWorkerGovernanceBackend(),
-    createAgentSessionId: () => testEntityId('as', `as_ingress_${name}`),
+    createLaunchId: () => testEntityId('as', `as_ingress_${name}`),
     environmentBackend: {
       kind: 'openshell',
     },
@@ -1637,7 +1635,7 @@ async function createWorkspaceChangeIngressFixture(name: string, strategy: 'git'
   const environmentPackage = {
     agent: { agentId: turn.agentId },
     scope: {
-      agentSessionId: testEntityId('as', `as_ingress_${name}`),
+      launchId: testEntityId('as', `as_ingress_${name}`),
       triggerActor: turn.triggerActor,
       requestId,
       threadId: turn.threadId,
@@ -1944,14 +1942,14 @@ describe('WorkerGovernanceTurnExecutor', () => {
       triggerActor,
       requestedAgentId: 'agent_codex_host',
     });
-    const agentSessionId = testEntityId('as', 'as_frozen_worker_delivery');
+    const launchId = testEntityId('as', 'as_frozen_worker_delivery');
     const attemptId = testEntityId('attempt', 'frozen-worker-delivery');
     const sandboxBindingRef = 'fixture-original-delivery-binding';
     recordTestExecutionAttempt(coreDb, {
       entry,
       attemptId,
-      agentSessionId,
-      inputRef: `aepsnap_${turn.id}_${agentSessionId}`,
+      launchId,
+      inputRef: `aepsnap_${turn.id}_${launchId}`,
       bindingRef: sandboxBindingRef,
       sessionCompatibilityKey: 'fixture-original-delivery-compatibility',
       now: () => '2026-07-15T00:00:02.000Z',
@@ -1988,7 +1986,7 @@ describe('WorkerGovernanceTurnExecutor', () => {
     await expect(
       executor.startTurn(reopenedStore, turn.id, PENDING_WORKER_TRIGGER_INPUT, {
         attemptId,
-        agentSessionId,
+        launchId,
         agentSetup: createTestAgentSetup(),
         requestId,
         sandboxBindingRef,
@@ -2092,7 +2090,7 @@ describe('WorkerGovernanceTurnExecutor', () => {
           throw new Error('Expected release fence was not reached.');
         }),
       ]);
-      expect(originalRun(coreDb, original.turn)?.launch.launchId).toBe(lineage.agentSessionId);
+      expect(originalRun(coreDb, original.turn)?.launch.launchId).toBe(lineage.launchId);
       const db = openTestWorkspaceDb(coreDb);
       try {
         expect(
@@ -2152,7 +2150,7 @@ describe('WorkerGovernanceTurnExecutor', () => {
       expect(attempt).toHaveLength(1);
       expect(attempt[0]).toMatchObject({ phase: 'closed', fenceRef: expect.any(String) });
       expect(native.executor.launches).toBe(1);
-      expect(originalRun(coreDb, original.turn)?.launch.launchId).toBe(attempt[0]!.agentSessionId);
+      expect(originalRun(coreDb, original.turn)?.launch.launchId).toBe(attempt[0]!.launchId);
     } finally {
       permitFence.resolve();
       native.executor.completion.resolve();
@@ -2198,7 +2196,7 @@ describe('WorkerGovernanceTurnExecutor', () => {
       await expect(
         executor.prepareLaunchForTurn(fixture.store, {
           agentSetup: createTestAgentSetup(),
-          freshAgentSessionId: fixture.agentSessionId,
+          freshLaunchId: fixture.launchId,
           requestId: fixture.requestId,
           turn: fixture.turn,
           turnInput: fixture.workerRequest,
@@ -2212,7 +2210,7 @@ describe('WorkerGovernanceTurnExecutor', () => {
       await expect(
         executor.prepareLaunchForTurn(fixture.store, {
           agentSetup: createTestAgentSetup(),
-          freshAgentSessionId: fixture.agentSessionId,
+          freshLaunchId: fixture.launchId,
           requestId: fixture.requestId,
           turn: fixture.turn,
           turnInput: fixture.workerRequest,
@@ -2242,7 +2240,7 @@ describe('WorkerGovernanceTurnExecutor', () => {
             ],
           },
         })
-      ).resolves.toMatchObject({ agentSessionId: fixture.agentSessionId });
+      ).resolves.toMatchObject({ launchId: fixture.launchId });
       expect(backend.calls).toEqual([]);
     } finally {
       fixture.coreDb.sqlite.close();
@@ -2305,7 +2303,7 @@ describe('WorkerGovernanceTurnExecutor', () => {
         backend,
         coreDb: f.coreDb,
         cleanupPreparation: modeledPreparationCleanup(f.coreDb, backend),
-        createAgentSessionId: () => f.agentSessionId,
+        createLaunchId: () => f.launchId,
         now: () => '2026-07-15T00:00:03.000Z',
         ...testWorkerExecutorNanoHostJoins(
           await admitTestNativeEnvironmentForRoot(f.coreDb, createTestAgentSetup().manifest)
@@ -2315,7 +2313,7 @@ describe('WorkerGovernanceTurnExecutor', () => {
         const error = await executor
           .startTurn(f.store, f.turn.id, f.workerRequest, {
             attemptId: testEntityId('attempt', `lease_${f.turn.id}`),
-            agentSessionId: f.agentSessionId,
+            launchId: f.launchId,
             agentSetup: createTestAgentSetup(),
             requestId: f.requestId,
             sandboxBindingRef: f.sandboxBindingRef,
@@ -2385,7 +2383,7 @@ describe('WorkerGovernanceTurnExecutor', () => {
       fileAdmission: new FileStorageAdmission(fixture.coreDb.dataRoot, () => 0n),
       backend,
       coreDb: fixture.coreDb,
-      createAgentSessionId: () => fixture.agentSessionId,
+      createLaunchId: () => fixture.launchId,
       now: () => '2026-07-15T00:00:03.000Z',
     });
     const failedPublication = vi
@@ -2397,7 +2395,7 @@ describe('WorkerGovernanceTurnExecutor', () => {
       const failure = await executor
         .startTurn(fixture.store, fixture.turn.id, fixture.workerRequest, {
           attemptId: testEntityId('attempt', `lease_${fixture.turn.id}`),
-          agentSessionId: fixture.agentSessionId,
+          launchId: fixture.launchId,
           agentSetup: createTestAgentSetup(),
           requestId: fixture.requestId,
           sandboxBindingRef: fixture.sandboxBindingRef,
@@ -2489,7 +2487,7 @@ describe('WorkerGovernanceTurnExecutor', () => {
           ? new TurnStartValidationError('preparation_refused', 'Fixed preparation refusal.', 403)
           : scenario === 'native-proof'
             ? new WorkerNativeProofValidationError('package-binding-lineage/attachment-target', {
-                proofAgentSessionId: testEntityId('as', 'as_original_proof'),
+                proofLaunchId: testEntityId('as', 'as_original_proof'),
                 packageSnapshotId: 'snapshot_original_proof',
                 attemptId: 'attempt_00000000-0000-796a-82fb-183d3b0a7399',
                 originPhysicalEpoch: 'hepoch_019af584-0000-7abc-8123-456789abcdef',
@@ -2531,7 +2529,7 @@ describe('WorkerGovernanceTurnExecutor', () => {
       try {
         const input = {
           agentSetup: createTestAgentSetup(),
-          freshAgentSessionId: testEntityId('as', 'as_capacity_cause'),
+          freshLaunchId: testEntityId('as', 'as_capacity_cause'),
           requestId: 'request_capacity_cause',
           turn,
           turnInput: 'Capacity inspection',
@@ -2544,7 +2542,7 @@ describe('WorkerGovernanceTurnExecutor', () => {
             executor as unknown as {
               requireMaterializationCapacity(id: string, preparation: typeof input): Promise<void>;
             }
-          ).requireMaterializationCapacity(input.freshAgentSessionId, input);
+          ).requireMaterializationCapacity(input.freshLaunchId, input);
         } catch (error) {
           refusal = error;
         }
@@ -2583,10 +2581,10 @@ describe('WorkerGovernanceTurnExecutor', () => {
           workspaceId: workspaceIdForOwner(turn.owner),
           threadId: turn.threadId,
           agentId: input.agentSetup.manifest.id,
-          agentSessionId: input.freshAgentSessionId,
+          launchId: input.freshLaunchId,
           ...(scenario === 'native-proof'
             ? {
-                proofAgentSessionId: testEntityId('as', 'as_original_proof'),
+                proofLaunchId: testEntityId('as', 'as_original_proof'),
                 packageSnapshotId: 'snapshot_original_proof',
                 attemptId: 'attempt_00000000-0000-796a-82fb-183d3b0a7399',
                 originPhysicalEpoch: 'hepoch_019af584-0000-7abc-8123-456789abcdef',
@@ -2648,7 +2646,7 @@ describe('WorkerGovernanceTurnExecutor', () => {
           const authority = operationAuthorizer.currentWorkerLineageWorkspaceAuthority(
             f.coreDb,
             {
-              agentSessionId: f.agentSessionId,
+              launchId: f.launchId,
               packageSnapshotId: attempt.inputRef!,
               threadId: f.turn.threadId,
               turnId: f.turn.id,
@@ -2662,8 +2660,8 @@ describe('WorkerGovernanceTurnExecutor', () => {
             expect(attempt).toMatchObject({
               phase: 'open',
               disposition: 'unknown',
-              agentSessionId: f.agentSessionId,
-              inputRef: `aepsnap_${f.turn.id}_${f.agentSessionId}`,
+              launchId: f.launchId,
+              inputRef: `aepsnap_${f.turn.id}_${f.launchId}`,
             });
             expect(attempt.operationId).toEqual(expect.any(String));
             expect(attempt.preparationInputJson).toEqual(expect.any(String));
@@ -2684,7 +2682,7 @@ describe('WorkerGovernanceTurnExecutor', () => {
       await expect(
         runtime.turnExecutor.startTurn(f.store, f.turn.id, f.workerRequest, {
           attemptId: testEntityId('attempt', `lease_${f.turn.id}`),
-          agentSessionId: f.agentSessionId,
+          launchId: f.launchId,
           agentSetup: createTestAgentSetup({
             requiredCapabilities: ['trusted-worker-inference-relay'],
           }),
@@ -2740,7 +2738,7 @@ describe('WorkerGovernanceTurnExecutor', () => {
           threadId,
           principalId: LOCAL_USER_ID,
           agentId: 'agent_codex_host',
-          agentSessionId: launchId,
+          launchId: launchId,
           turnId: prior.turnId,
           packageSnapshotId: prior.environmentPackage.snapshotId,
           occupied: scenario === 'occupied',
@@ -2764,7 +2762,7 @@ describe('WorkerGovernanceTurnExecutor', () => {
       );
       const preparation = {
         agentSetup: createTestAgentSetup(),
-        freshAgentSessionId: freshId,
+        freshLaunchId: freshId,
         requestId: 'req-commit-replacement',
         turn,
         turnInput,
@@ -2776,12 +2774,12 @@ describe('WorkerGovernanceTurnExecutor', () => {
       let visible = scenario !== 'absent';
       const inspect = vi.fn(
         async (input: {
-          agentSessionId: string;
+          launchId: string;
           reuseAllowed: boolean;
           environmentPackage?: unknown;
         }) => {
-          if (input.agentSessionId === freshId) return 'absent' as const;
-          expect(input.agentSessionId).toBe(launchId);
+          if (input.launchId === freshId) return 'absent' as const;
+          expect(input.launchId).toBe(launchId);
           if (input.reuseAllowed) {
             actions.push(input.environmentPackage ? 'inspect' : 'proof');
             if (scenario === 'reuse' || scenario === 'missing attachment')
@@ -2800,7 +2798,7 @@ describe('WorkerGovernanceTurnExecutor', () => {
         prepareHarnessContinuity: inspect,
         readThreadHandleLaunch: (scope: { threadId: string }) =>
           visible && scope.threadId === threadId
-            ? { agentSessionId: scenario === 'wrong launch' ? freshId : launchId }
+            ? { launchId: scenario === 'wrong launch' ? freshId : launchId }
             : null,
       });
       const executor = new WorkerGovernanceTurnExecutor({
@@ -2839,14 +2837,14 @@ describe('WorkerGovernanceTurnExecutor', () => {
         const result = await prepared;
         if (scenario === 'absent' || scenario === 'foreign Thread') {
           expect(result).toMatchObject({
-            agentSessionId: freshId,
+            launchId: freshId,
             currentResident: null,
             replacementRequired: false,
           });
           expect(actions).toEqual(['fresh-preview']);
         } else if (scenario === 'reuse') {
           expect(result).toMatchObject({
-            agentSessionId: launchId,
+            launchId: launchId,
             currentResident: {
               id: launchId,
               runId: testEntityId('attempt', prior.turnId),
@@ -2860,7 +2858,7 @@ describe('WorkerGovernanceTurnExecutor', () => {
           expect(actions).toEqual(['proof', 'inspect']);
         } else {
           expect(result).toMatchObject({
-            agentSessionId: freshId,
+            launchId: freshId,
             replacementRequired: true,
             sessionCompatibilityKey: freshKey,
             currentResident: { id: launchId, state: 'claimed' },
@@ -2883,9 +2881,9 @@ describe('WorkerGovernanceTurnExecutor', () => {
           } else {
             await commit;
             expect(visible).toBe(false);
-            expect(
-              attempts.requireSchedulerExecutionAttempt(coreDb, attemptId).agentSessionId
-            ).toBe(freshId);
+            expect(attempts.requireSchedulerExecutionAttempt(coreDb, attemptId).launchId).toBe(
+              freshId
+            );
           }
           expect(actions.slice(-2)).toEqual(['inspect', 'retire']);
         }
@@ -2918,7 +2916,7 @@ describe('WorkerGovernanceTurnExecutor', () => {
       });
       await executor.prepareLaunchForTurn(store, {
         agentSetup: createTestAgentSetup(),
-        freshAgentSessionId: testEntityId('as', 'as_storage_choice_preview'),
+        freshLaunchId: testEntityId('as', 'as_storage_choice_preview'),
         requestId: '00000000-0000-4000-8000-00000000b002',
         turn,
         turnInput: 'Inspect the repository',
@@ -2974,13 +2972,13 @@ describe('WorkerGovernanceTurnExecutor', () => {
         prepareHarnessContinuity: async () => 'absent' as const,
       });
       const agentSetup = createTestAgentSetup();
-      const agentSessionId = testEntityId('as', 'as_preview_launch_key');
+      const launchId = testEntityId('as', 'as_preview_launch_key');
       const executor = await createAdmittedModeledWorkerExecutor(
         {
           fileAdmission: new FileStorageAdmission(coreDb.dataRoot, () => 0n),
           backend,
           coreDb,
-          createAgentSessionId: () => agentSessionId,
+          createLaunchId: () => launchId,
           now: () => '2026-08-21T12:00:00.000Z',
         },
         true,
@@ -2990,7 +2988,7 @@ describe('WorkerGovernanceTurnExecutor', () => {
       const workspaceRoots: [] = [];
       const prepared = await executor.prepareLaunchForTurn(store, {
         agentSetup,
-        freshAgentSessionId: agentSessionId,
+        freshLaunchId: launchId,
         requestId: '00000000-0000-4000-8000-00000000b001',
         turn,
         turnInput,
@@ -3000,8 +2998,8 @@ describe('WorkerGovernanceTurnExecutor', () => {
       const sandboxBindingRef = `lease-binding:${turn.id}`;
       await recordExecutorAttempt(coreDb, {
         admittedAt: '2026-08-21T11:59:59.000Z',
-        agentSessionId,
-        packageSnapshotId: `aepsnap_${turn.id}_${agentSessionId}`,
+        launchId,
+        packageSnapshotId: `aepsnap_${turn.id}_${launchId}`,
         requestId: '00000000-0000-4000-8000-00000000b001',
         sandboxBindingRef,
         threadId: turn.threadId,
@@ -3012,7 +3010,7 @@ describe('WorkerGovernanceTurnExecutor', () => {
       await expect(
         executor.startTurn(store, turn.id, turnInput, {
           attemptId: testEntityId('attempt', `lease_${turn.id}`),
-          agentSessionId: prepared.agentSessionId,
+          launchId: prepared.launchId,
           agentSetup,
           requestId: '00000000-0000-4000-8000-00000000b001',
           sandboxBindingRef,
@@ -3109,13 +3107,13 @@ describe('WorkerGovernanceTurnExecutor', () => {
           readAdmittedTestNanoHost(f.coreDb, (sqlite) =>
             sqlite
               .prepare(`SELECT * FROM worker_control_records
-        WHERE workspace_id = ? AND thread_id = ? AND turn_id = ? AND agent_session_id = ?
+        WHERE workspace_id = ? AND thread_id = ? AND turn_id = ? AND launch_id = ?
           AND package_snapshot_id = ? AND request_id IS ? AND operation = 'final_status'`)
               .get(
                 f.lineage.workspaceId,
                 f.lineage.threadId,
                 f.lineage.turnId,
-                f.lineage.agentSessionId,
+                f.lineage.launchId,
                 f.lineage.packageSnapshotId,
                 f.lineage.requestId
               )
@@ -3164,13 +3162,13 @@ describe('WorkerGovernanceTurnExecutor', () => {
     async ({ reasonCode, owner }) => {
       const f = await launchFinalReviewWorker(`interrupt_${reasonCode}_${owner}`);
       const requestId = '00000000-0000-4000-8000-000000000292';
-      const { workspaceId, threadId, turnId, agentSessionId } = f.lineage;
+      const { workspaceId, threadId, turnId, launchId } = f.lineage;
       const refusal = Object.assign(
         new Error(`NanoHost Harness turn.interrupt refused: ${reasonCode}.`),
         {
           reasonCode,
           harnessInterrupt: {
-            agentSessionId,
+            launchId,
             turnId,
             leaseId: owner === 'different lease' ? 'different-lease' : f.attemptId,
           },
@@ -3321,7 +3319,7 @@ describe('WorkerGovernanceTurnExecutor', () => {
           return '{private-transcript-payload\n';
         }
         const lineage: WorkerLineage = {
-          agentSessionId: environmentPackage.scope.agentSessionId,
+          launchId: environmentPackage.scope.launchId,
           packageSnapshotId: environmentPackage.snapshotId,
           requestId: environmentPackage.scope.requestId,
           threadId: environmentPackage.scope.threadId,
@@ -3365,7 +3363,7 @@ describe('WorkerGovernanceTurnExecutor', () => {
           fileAdmission: new FileStorageAdmission(coreDb.dataRoot, () => 0n),
           backend,
           coreDb,
-          createAgentSessionId: () => testEntityId('as', `as_governance_live_events_${mode}`),
+          createLaunchId: () => testEntityId('as', `as_governance_live_events_${mode}`),
           environmentBackend: {
             kind: 'openshell',
           },
@@ -3439,7 +3437,7 @@ describe('WorkerGovernanceTurnExecutor', () => {
   it('submits one live Artifact proposal through the accepted Context Package trace', async () => {
     const fixture = await createWorkerContextExecutorFixture('artifact-review');
     const {
-      agentSessionId,
+      launchId,
       coreDb,
       material,
       materialContentDigest,
@@ -3498,7 +3496,7 @@ describe('WorkerGovernanceTurnExecutor', () => {
         fileAdmission: new FileStorageAdmission(coreDb.dataRoot, () => 0n),
         backend,
         coreDb,
-        createAgentSessionId: () => agentSessionId,
+        createLaunchId: () => launchId,
         environmentBackend: {
           kind: 'openshell',
         },
@@ -3511,7 +3509,7 @@ describe('WorkerGovernanceTurnExecutor', () => {
     try {
       await executor.startTurn(store, turn.id, workerRequest, {
         attemptId: testEntityId('attempt', `lease_${turn.id}`),
-        agentSessionId,
+        launchId,
         agentSetup: createTestAgentSetup(),
         requestId,
         sandboxBindingRef,
@@ -3624,7 +3622,7 @@ describe('WorkerGovernanceTurnExecutor', () => {
           workspaceId: pkg.scope.workspaceId,
           threadId: pkg.scope.threadId,
           turnId: pkg.scope.turnId,
-          agentSessionId: pkg.scope.agentSessionId,
+          launchId: pkg.scope.launchId,
           requestId: pkg.scope.requestId,
           packageSnapshotId: pkg.snapshotId,
         },
@@ -3703,7 +3701,7 @@ describe('WorkerGovernanceTurnExecutor', () => {
       fileAdmission: new FileStorageAdmission(f.coreDb.dataRoot, () => 0n),
       backend,
       coreDb: f.coreDb,
-      createAgentSessionId: () => f.agentSessionId,
+      createLaunchId: () => f.launchId,
       environmentBackend: { kind: 'openshell' },
       now: () => '2026-07-15T00:00:03.000Z',
     });
@@ -3711,7 +3709,7 @@ describe('WorkerGovernanceTurnExecutor', () => {
       await expect(
         executor.startTurn(f.store, f.turn.id, f.workerRequest, {
           attemptId: testEntityId('attempt', `lease_${f.turn.id}`),
-          agentSessionId: f.agentSessionId,
+          launchId: f.launchId,
           agentSetup: createTestAgentSetup(),
           requestId: f.requestId,
           sandboxBindingRef: f.sandboxBindingRef,
@@ -3773,7 +3771,7 @@ describe('WorkerGovernanceTurnExecutor', () => {
       fileAdmission: new FileStorageAdmission(coreDb.dataRoot, () => 0n),
       backend,
       coreDb,
-      createAgentSessionId: () => testEntityId('as', 'as_governance_stale_publication_1'),
+      createLaunchId: () => testEntityId('as', 'as_governance_stale_publication_1'),
       environmentBackend: {
         kind: 'openshell',
       },
@@ -3917,11 +3915,11 @@ describe('WorkerGovernanceTurnExecutor', () => {
       'th_00000000-0000-7000-8000-000000000001',
       'Finish already admitted work'
     );
-    const agentSessionId = allocateEntityId('as');
+    const launchId = allocateEntityId('as');
     const requestId = randomUUID();
     await recordExecutorAttempt(coreDb, {
-      agentSessionId,
-      packageSnapshotId: `aepsnap_${turn.id}_${agentSessionId}`,
+      launchId,
+      packageSnapshotId: `aepsnap_${turn.id}_${launchId}`,
       requestId,
       sandboxBindingRef: `lease-binding:${turn.id}`,
       threadId: turn.threadId,
@@ -3987,7 +3985,7 @@ describe('WorkerGovernanceTurnExecutor', () => {
         fileAdmission: new FileStorageAdmission(dataRoot, () => 0n),
         backend,
         coreDb,
-        createAgentSessionId: () => agentSessionId,
+        createLaunchId: () => launchId,
         environmentBackend: { kind: 'openshell' },
         now: () => '2026-07-15T00:00:03.000Z',
       },
@@ -3996,7 +3994,7 @@ describe('WorkerGovernanceTurnExecutor', () => {
     try {
       await executor.startTurn(store, turn.id, 'Finish already admitted work', {
         attemptId: testEntityId('attempt', `lease_${turn.id}`),
-        agentSessionId,
+        launchId,
         sandboxBindingRef: `lease-binding:${turn.id}`,
         agentSetup: createTestAgentSetup(),
         requestId,
@@ -4005,7 +4003,7 @@ describe('WorkerGovernanceTurnExecutor', () => {
       });
       expect(transcript).toHaveBeenCalledOnce();
       expect(store.getTurnById(turn.id).status).toBe('completed');
-      expect(store.getTurnLineage(turn)?.launchId).toBe(agentSessionId);
+      expect(store.getTurnLineage(turn)?.launchId).toBe(launchId);
       const terminals = posts.mock.calls
         .map(([message]) => message)
         .filter((message) => message.operation === 'terminal');
@@ -4065,7 +4063,7 @@ describe('WorkerGovernanceTurnExecutor', () => {
       'Do not publish fenced output'
     );
     await recordExecutorAttempt(coreDb, {
-      agentSessionId: testEntityId('as', 'as_governance_deletion_fence_1'),
+      launchId: testEntityId('as', 'as_governance_deletion_fence_1'),
       packageSnapshotId: `aepsnap_${turn.id}_${testEntityId('as', 'as_governance_deletion_fence_1')}`,
       requestId: '00000000-0000-4000-8000-000000000236',
       sandboxBindingRef: `lease-binding:${turn.id}`,
@@ -4128,7 +4126,7 @@ describe('WorkerGovernanceTurnExecutor', () => {
       fileAdmission: new FileStorageAdmission(coreDb.dataRoot, () => 0n),
       backend,
       coreDb,
-      createAgentSessionId: () => testEntityId('as', 'as_governance_deletion_fence_1'),
+      createLaunchId: () => testEntityId('as', 'as_governance_deletion_fence_1'),
       environmentBackend: { kind: 'openshell' },
       now: () => '2026-07-15T00:00:03.000Z',
     });
@@ -4143,7 +4141,7 @@ describe('WorkerGovernanceTurnExecutor', () => {
       await expect(
         executor.startTurn(store, turn.id, 'Do not publish fenced output', {
           attemptId: testEntityId('attempt', `lease_${turn.id}`),
-          agentSessionId: testEntityId('as', 'as_governance_deletion_fence_1'),
+          launchId: testEntityId('as', 'as_governance_deletion_fence_1'),
           sandboxBindingRef: `lease-binding:${turn.id}`,
           agentSetup: createTestAgentSetup(),
           requestId: '00000000-0000-4000-8000-000000000236',
@@ -4286,7 +4284,7 @@ describe('WorkerGovernanceTurnExecutor', () => {
         fileAdmission: new FileStorageAdmission(coreDb.dataRoot, () => 0n),
         backend,
         coreDb,
-        createAgentSessionId: () => testEntityId('as', 'as_governance_1'),
+        createLaunchId: () => testEntityId('as', 'as_governance_1'),
         environmentBackend: {
           kind: 'openshell',
         },
@@ -4429,7 +4427,7 @@ describe('WorkerGovernanceTurnExecutor', () => {
       )
     ).toEqual([
       expect.objectContaining({
-        agentSessionId: testEntityId('as', 'as_governance_1'),
+        launchId: testEntityId('as', 'as_governance_1'),
         backendType: 'openshell',
         backendVersion: '0.0.63',
         outcome: 'succeeded',
@@ -4458,7 +4456,7 @@ describe('WorkerGovernanceTurnExecutor', () => {
       snapshotId: `aepsnap_${turn.id}_${testEntityId('as', 'as_governance_1')}`,
       workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
       turnId: turn.id,
-      agentSessionId: testEntityId('as', 'as_governance_1'),
+      launchId: testEntityId('as', 'as_governance_1'),
       agentId: 'agent_opencode_host',
     });
 
@@ -4512,7 +4510,7 @@ describe('WorkerGovernanceTurnExecutor', () => {
           }),
           backend: new FakeWorkerGovernanceBackend(),
           coreDb,
-          createAgentSessionId: () => testEntityId('as', 'as_failure_log'),
+          createLaunchId: () => testEntityId('as', 'as_failure_log'),
           environmentBackend: { kind: 'openshell' },
           now: () => '2026-07-15T00:00:03.000Z',
         },
@@ -4591,13 +4589,13 @@ describe('WorkerGovernanceTurnExecutor', () => {
         'th_00000000-0000-7000-8000-000000000001',
         'Observe failed worker status'
       );
-      const agentSessionId = testEntityId('as', 'as_failed_status_1');
-      const packageSnapshotId = `aepsnap_${turn.id}_${agentSessionId}`;
+      const launchId = testEntityId('as', 'as_failed_status_1');
+      const packageSnapshotId = `aepsnap_${turn.id}_${launchId}`;
       const sandboxBindingRef = 'lease-binding:failed-status';
       // Scheduler dispatch carries the admission request into the Turn start, as production does.
       const requestId = '00000000-0000-4000-8000-000000000253';
       await recordExecutorAttempt(coreDb, {
-        agentSessionId,
+        launchId,
         packageSnapshotId,
         requestId,
         sandboxBindingRef,
@@ -4623,7 +4621,7 @@ describe('WorkerGovernanceTurnExecutor', () => {
                   workspaceId: workspaceIdForOwner(turn.owner),
                   threadId: turn.threadId,
                   turnId: turn.id,
-                  agentSessionId,
+                  launchId,
                   packageSnapshotId:
                     inference === 'other-package' || inference === 'unsupported-other-package'
                       ? 'aepsnap_other'
@@ -4680,7 +4678,7 @@ describe('WorkerGovernanceTurnExecutor', () => {
           },
           backend,
           coreDb,
-          createAgentSessionId: () => agentSessionId,
+          createLaunchId: () => launchId,
           environmentBackend: {
             kind: 'openshell',
           },
@@ -4692,7 +4690,7 @@ describe('WorkerGovernanceTurnExecutor', () => {
       await expect(
         executor.startTurn(store, turn.id, 'Observe failed worker status', {
           attemptId: testEntityId('attempt', `lease_${turn.id}`),
-          agentSessionId,
+          launchId,
           agentSetup: createTestAgentSetup(),
           requestId,
           sandboxBindingRef,
@@ -4769,7 +4767,7 @@ describe('WorkerGovernanceTurnExecutor', () => {
         'th_00000000-0000-7000-8000-000000000001',
         'Check command identity'
       );
-      const agentSessionId = testEntityId('as', `as_command_id_${outcome}`);
+      const launchId = testEntityId('as', `as_command_id_${outcome}`);
       const requestId = 'human-approved-readonly-goal-step-20260917-th7';
       const backend = new FakeWorkerGovernanceBackend();
       const executor = await createAdmittedModeledWorkerExecutor(
@@ -4786,7 +4784,7 @@ describe('WorkerGovernanceTurnExecutor', () => {
             : {}),
           backend,
           coreDb,
-          createAgentSessionId: () => agentSessionId,
+          createLaunchId: () => launchId,
           environmentBackend: { kind: 'openshell' },
           now: () => '2026-07-15T00:00:03.000Z',
         },
@@ -4798,7 +4796,7 @@ describe('WorkerGovernanceTurnExecutor', () => {
           executor,
           store,
           turn,
-          agentSessionId,
+          launchId,
           '2026-07-15T00:00:03.000Z',
           'Check command identity',
           {
@@ -4810,7 +4808,7 @@ describe('WorkerGovernanceTurnExecutor', () => {
         );
         expect(backend.lastPackage?.scope.requestId).toBe(requestId);
         expect(backend.planSession(backend.lastPackage!).backendSessionId).toBe(
-          `openkit-${agentSessionId}`
+          `openkit-${launchId}`
         );
         expect(store.getTurnById(turn.id).status).toBe(outcome);
         const events = store
@@ -4842,12 +4840,12 @@ describe('WorkerGovernanceTurnExecutor', () => {
       'th_00000000-0000-7000-8000-000000000001',
       'Interrupt a resident worker'
     );
-    const agentSessionId = testEntityId('as', 'as_retained_1');
+    const launchId = testEntityId('as', 'as_retained_1');
     const sandboxBindingRef = 'lease-binding:retained';
     await recordExecutorAttempt(coreDb, {
       requestId: '00000000-0000-4000-8000-000000000256',
-      agentSessionId,
-      packageSnapshotId: `aepsnap_${turn.id}_${agentSessionId}`,
+      launchId,
+      packageSnapshotId: `aepsnap_${turn.id}_${launchId}`,
       sandboxBindingRef,
       threadId: turn.threadId,
       turnId: turn.id,
@@ -4863,7 +4861,7 @@ describe('WorkerGovernanceTurnExecutor', () => {
         }),
         backend,
         coreDb,
-        createAgentSessionId: () => agentSessionId,
+        createLaunchId: () => launchId,
         now: () => '2026-07-15T00:00:03.000Z',
       },
       'publish'
@@ -4872,7 +4870,7 @@ describe('WorkerGovernanceTurnExecutor', () => {
     try {
       await executor.startTurn(store, turn.id, 'Interrupt a resident worker', {
         attemptId: testEntityId('attempt', `lease_${turn.id}`),
-        agentSessionId,
+        launchId,
         agentSetup: createTestAgentSetup(),
         requestId: '00000000-0000-4000-8000-000000000256',
         sandboxBindingRef,
@@ -4884,7 +4882,7 @@ describe('WorkerGovernanceTurnExecutor', () => {
         error: { code: 'worker_governance_turn_cancelled' },
         status: 'interrupted',
       });
-      expect(store.getTurnLineage(turn)?.launchId).toBe(agentSessionId);
+      expect(store.getTurnLineage(turn)?.launchId).toBe(launchId);
       expect(backend.calls.at(-1)).toBe('cleanupSession');
     } finally {
       coreDb.sqlite.close();
@@ -4920,14 +4918,14 @@ describe('WorkerGovernanceTurnExecutor', () => {
       });
       const input = {
         agentSetup: createTestAgentSetup(),
-        freshAgentSessionId: testEntityId('as', 'as_unproved_next'),
+        freshLaunchId: testEntityId('as', 'as_unproved_next'),
         requestId: null,
         turn,
         turnInput: 'Continue without native proof',
         workspaceRoots: [],
       };
       const prepared = await executor.prepareLaunchForTurn(store, input);
-      expect(prepared.agentSessionId).toBe(input.freshAgentSessionId);
+      expect(prepared.launchId).toBe(input.freshLaunchId);
       expect(prepared.workerStorageChoice).toBeUndefined();
       acquireCommitFixtureAttempt(coreDb, input, 'attempt_00000000-0000-7013-9cb3-2da0ca46ed8e');
       expect(
@@ -5024,7 +5022,7 @@ describe('WorkerGovernanceTurnExecutor', () => {
       try {
         const prepared = await executor.prepareLaunchForTurn(restarted, {
           agentSetup: createTestAgentSetup(),
-          freshAgentSessionId: testEntityId('as', 'as_retained_next'),
+          freshLaunchId: testEntityId('as', 'as_retained_next'),
           requestId: null,
           turn,
           turnInput: 'Continue',
@@ -5062,7 +5060,7 @@ describe('WorkerGovernanceTurnExecutor', () => {
                 threadId: 'th_00000000-0000-7000-8000-000000000001',
                 workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
                 authorizeContributor: () => true,
-                agentSessionId: testEntityId('as', 'as_retained_next'),
+                launchId: testEntityId('as', 'as_retained_next'),
                 runtimeTargetId: 'target_retained',
                 ...testVolumeAllocation(target.physicalEpoch, new Date().toISOString()),
               },
@@ -5082,7 +5080,7 @@ describe('WorkerGovernanceTurnExecutor', () => {
             threadId: 'th_00000000-0000-7000-8000-000000000001',
             workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
             authorizeContributor: () => true,
-            agentSessionId: testEntityId('as', 'as_other_live'),
+            launchId: testEntityId('as', 'as_other_live'),
             runtimeTargetId: 'target_retained',
             ...testVolumeAllocation(target.physicalEpoch, new Date().toISOString()),
           },
@@ -5101,7 +5099,7 @@ describe('WorkerGovernanceTurnExecutor', () => {
               threadId: 'th_00000000-0000-7000-8000-000000000001',
               workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
               authorizeContributor: () => true,
-              agentSessionId: testEntityId('as', 'as_retained_next'),
+              launchId: testEntityId('as', 'as_retained_next'),
               runtimeTargetId: 'target_retained',
               ...testVolumeAllocation(target.physicalEpoch, new Date().toISOString()),
             },
@@ -5186,7 +5184,7 @@ describe('WorkerGovernanceTurnExecutor', () => {
       await expect(
         executor.prepareLaunchForTurn(store, {
           agentSetup: createTestAgentSetup(),
-          freshAgentSessionId: testEntityId('as', 'as_choice_next'),
+          freshLaunchId: testEntityId('as', 'as_choice_next'),
           requestId: null,
           turn,
           turnInput: 'Continue',
@@ -5235,7 +5233,7 @@ describe('WorkerGovernanceTurnExecutor', () => {
         threadId,
         principalId: LOCAL_USER_ID,
         agentId: 'agent_codex_host',
-        agentSessionId: launchId,
+        launchId: launchId,
         turnId: predecessor.turnId,
         packageSnapshotId: predecessor.environmentPackage.snapshotId,
       });
@@ -5246,7 +5244,7 @@ describe('WorkerGovernanceTurnExecutor', () => {
       let refused = false;
       const effects: string[] = [];
       const backend = Object.assign(new FakeWorkerGovernanceBackend(), {
-        readThreadHandleLaunch: () => (visible ? { agentSessionId: launchId } : null),
+        readThreadHandleLaunch: () => (visible ? { launchId: launchId } : null),
         prepareHarnessContinuity: async (input: { readonly reuseAllowed: boolean }) => {
           if (input.reuseAllowed)
             return refused
@@ -5276,7 +5274,7 @@ describe('WorkerGovernanceTurnExecutor', () => {
         const result = await materialize(pkg, context);
         const attempt = attempts
           .listSchedulerExecutionAttemptsForTurn(coreDb, pkg.scope)
-          .find((row) => row.phase === 'open' && row.agentSessionId === pkg.scope.agentSessionId);
+          .find((row) => row.phase === 'open' && row.launchId === pkg.scope.launchId);
         const choice = context?.workerStorageChoice;
         if (!attempt || !context?.sandboxBindingRef || choice?.kind !== 'selected')
           throw new Error('Successor has no original selected attachment.');
@@ -5308,7 +5306,7 @@ describe('WorkerGovernanceTurnExecutor', () => {
               context.sandboxBindingRef,
               backend.planSession(pkg).backendSessionId
             ),
-            agentSessionId: pkg.scope.agentSessionId,
+            launchId: pkg.scope.launchId,
             authorizeContributor,
             layout: reserved.layout,
             responsibleUserId: LOCAL_USER_ID,
@@ -5346,7 +5344,7 @@ describe('WorkerGovernanceTurnExecutor', () => {
         const attempt = attempts
           .listSchedulerExecutionAttemptsForTurn(coreDb, pkg.scope)
           .find((a) => a.phase === 'open')!;
-        admitTestWorkerTurn(store, store.getTurnById(pkg.scope.turnId), pkg.scope.agentSessionId, {
+        admitTestWorkerTurn(store, store.getTurnById(pkg.scope.turnId), pkg.scope.launchId, {
           attemptId: attempt.attemptId,
           harnessKind: 'codex',
           environmentPackageSnapshotId: pkg.snapshotId,
@@ -5463,7 +5461,7 @@ describe('WorkerGovernanceTurnExecutor', () => {
           });
           expect(visible).toBe(false);
           expect(store.getTurnLineage(store.getTurnById(entry.turnId))?.launchId).toBe(
-            backend.lastPackage!.scope.agentSessionId
+            backend.lastPackage!.scope.launchId
           );
           expect(effects).toEqual(['predecessor-close-refused', 'sandbox-retirement']);
           expect(backend.calls.filter((call) => call === 'submit')).toHaveLength(1);
@@ -5531,7 +5529,7 @@ describe('WorkerGovernanceTurnExecutor', () => {
     // The Native peer's accepted ready proof is real: the Harness result carries this digest.
     const digest = 'a'.repeat(64);
     const registrations: ReturnType<WorkerControlGateway['registerSession']>[] = [];
-    const opens: { agentSessionId: unknown; resume: unknown }[] = [];
+    const opens: { launchId: unknown; resume: unknown }[] = [];
     const f = await launchFinalReviewWorker(
       'resume_first',
       async (coreDb) => {
@@ -5558,7 +5556,7 @@ describe('WorkerGovernanceTurnExecutor', () => {
             async (command) => {
               const wire = await accept(command);
               if (wire?.operation === 'session.open')
-                opens.push({ agentSessionId: wire.body.agentSessionId, resume: wire.body.resume });
+                opens.push({ launchId: wire.body.launchId, resume: wire.body.resume });
               return wire;
             }
           );
@@ -5568,15 +5566,15 @@ describe('WorkerGovernanceTurnExecutor', () => {
     try {
       await f.admitted.complete();
       expect(reportedLaunch(f.coreDb, f.turn.threadId)).toMatchObject({
-        launchId: f.agentSessionId,
+        launchId: f.launchId,
         nativeHandleDigest: digest,
       });
       // The first binding of a Thread starts a new native conversation.
-      expect(opens).toEqual([{ agentSessionId: f.agentSessionId, resume: null }]);
+      expect(opens).toEqual([{ launchId: f.launchId, resume: null }]);
       // Task completion stops its participant. The next launch resumes the reported pair.
       const successorId = testEntityId('as', 'as_resume_successor');
       const successor = await admitNativeSuccessorTurn(f, {
-        agentSessionId: successorId,
+        launchId: successorId,
         requestId: '00000000-0000-4000-8000-000000000262',
         text: 'Resume turn 2',
       });
@@ -5595,7 +5593,7 @@ describe('WorkerGovernanceTurnExecutor', () => {
             authorization: `Bearer ${current.workerControlToken}`,
             lineage,
           })
-        ).toMatchObject({ turnId: successor.entry.turnId, agentSessionId: successorId });
+        ).toMatchObject({ turnId: successor.entry.turnId, launchId: successorId });
         expect(registrations).toHaveLength(2);
         for (const key of [
           'workerControlTokenHash',
@@ -5609,8 +5607,8 @@ describe('WorkerGovernanceTurnExecutor', () => {
         await successor.admitted.cleanup();
       }
       expect(opens.at(-1)).toEqual({
-        agentSessionId: successorId,
-        resume: { digest, locator: f.agentSessionId },
+        launchId: successorId,
+        resume: { digest, locator: f.launchId },
       });
       expect(reportedLaunch(f.coreDb, f.turn.threadId)).toMatchObject({
         launchId: successorId,
@@ -5826,11 +5824,11 @@ describe('WorkerGovernanceTurnExecutor', () => {
         'th_00000000-0000-7000-8000-000000000001',
         'Wait for durable worker completion'
       );
-      const agentSessionId = testEntityId('as', 'as_completion_gate_1');
-      const packageSnapshotId = `aepsnap_${turn.id}_${agentSessionId}`;
+      const launchId = testEntityId('as', 'as_completion_gate_1');
+      const packageSnapshotId = `aepsnap_${turn.id}_${launchId}`;
       const sandboxBindingRef = 'lease-binding:completion-gate';
       await recordExecutorAttempt(coreDb, {
-        agentSessionId,
+        launchId,
         packageSnapshotId,
         requestId,
         sandboxBindingRef,
@@ -5864,7 +5862,7 @@ describe('WorkerGovernanceTurnExecutor', () => {
         awaitWorkerCompletion,
         backend,
         coreDb,
-        createAgentSessionId: () => agentSessionId,
+        createLaunchId: () => launchId,
         environmentBackend: {
           kind: 'openshell',
         },
@@ -5872,7 +5870,7 @@ describe('WorkerGovernanceTurnExecutor', () => {
       });
       const execution = executor.startTurn(store, turn.id, 'Wait for durable worker completion', {
         attemptId: testEntityId('attempt', `lease_${turn.id}`),
-        agentSessionId,
+        launchId,
         agentSetup: createTestAgentSetup(),
         requestId,
         sandboxBindingRef,
@@ -5991,7 +5989,7 @@ describe('WorkerGovernanceTurnExecutor', () => {
             )
           ).toEqual(readback);
           expect(store.getTurnById(turn.id)).toMatchObject({ status: 'running' });
-          expect(store.getTurnLineage(turn)?.launchId).toBe(agentSessionId);
+          expect(store.getTurnLineage(turn)?.launchId).toBe(launchId);
           expect(
             attempts.requireSchedulerExecutionAttempt(coreDb, session.attemptId)
           ).toMatchObject({
@@ -6047,7 +6045,7 @@ describe('WorkerGovernanceTurnExecutor', () => {
 
         const expectCompleted = () => {
           expect(store.getTurnById(turn.id)).toMatchObject({ status: 'completed' });
-          expect(store.getTurnLineage(turn)?.launchId).toBe(agentSessionId);
+          expect(store.getTurnLineage(turn)?.launchId).toBe(launchId);
           expect(readSession()).toMatchObject({ state: 'cleaned' });
           expect(terminalEvents()).toEqual([
             expect.objectContaining({
@@ -6118,7 +6116,7 @@ describe('WorkerGovernanceTurnExecutor', () => {
         for (const byte of [17, 34, 51])
           expect(history).not.toContain(Buffer.alloc(32, byte).toString('base64url'));
       }
-      expect(durableStore.getTurnLineage(turn)?.launchId).toBe(agentSessionId);
+      expect(durableStore.getTurnLineage(turn)?.launchId).toBe(launchId);
       expect(durableStore.getTurnById(turn.id)).toMatchObject({
         status: turnStatus,
       });
@@ -6136,7 +6134,7 @@ describe('WorkerGovernanceTurnExecutor', () => {
       }
       if (stopReason === 'aborted') {
         expect(durableStore.getTurnById(turn.id).status).toBe('interrupted');
-        expect(durableStore.getTurnLineage(turn)?.launchId).toBe(agentSessionId);
+        expect(durableStore.getTurnLineage(turn)?.launchId).toBe(launchId);
       }
       expect(
         durableStore.getTurnEvents(turn.id).find((event) => event.event === 'turn.completed')
@@ -6328,7 +6326,7 @@ describe('WorkerGovernanceTurnExecutor', () => {
         fileAdmission: new FileStorageAdmission(coreDb.dataRoot, () => 0n),
         backend,
         coreDb,
-        createAgentSessionId: () => testEntityId('as', 'as_governance_provenance_success_1'),
+        createLaunchId: () => testEntityId('as', 'as_governance_provenance_success_1'),
         environmentBackend: {
           kind: 'openshell',
         },
@@ -6579,7 +6577,7 @@ describe('WorkerGovernanceTurnExecutor', () => {
         fileAdmission: new FileStorageAdmission(coreDb.dataRoot, () => 0n),
         backend,
         coreDb,
-        createAgentSessionId: () => testEntityId('as', `as_governance_provenance_${failure}_1`),
+        createLaunchId: () => testEntityId('as', `as_governance_provenance_${failure}_1`),
         environmentBackend: {
           kind: 'openshell',
         },
@@ -6770,7 +6768,7 @@ describe('WorkerGovernanceTurnExecutor', () => {
         fileAdmission: new FileStorageAdmission(coreDb.dataRoot, () => 0n),
         coreDb,
         backend,
-        createAgentSessionId: () => testEntityId('as', 'as_governance_relay_1'),
+        createLaunchId: () => testEntityId('as', 'as_governance_relay_1'),
         environmentBackend: {
           kind: 'openshell',
         },
@@ -6962,7 +6960,7 @@ describe('WorkerGovernanceTurnExecutor', () => {
       .mockResolvedValue([fixture.record]);
     const executor = new WorkerGovernanceTurnExecutor({
       backend,
-      createAgentSessionId: () => testEntityId('as', 'as_git_without_core_db_1'),
+      createLaunchId: () => testEntityId('as', 'as_git_without_core_db_1'),
       environmentBackend: {
         kind: 'openshell',
       },
@@ -7058,7 +7056,7 @@ describe('WorkerGovernanceTurnExecutor', () => {
         fileAdmission: new FileStorageAdmission(coreDb.dataRoot, () => 0n),
         backend,
         coreDb,
-        createAgentSessionId: () => testEntityId('as', 'as_actor_scope_1'),
+        createLaunchId: () => testEntityId('as', 'as_actor_scope_1'),
         environmentBackend: {
           kind: 'openshell',
         },
@@ -7233,7 +7231,7 @@ describe('WorkerGovernanceTurnExecutor', () => {
             responsibleUserId: 'usr_00000000-0000-7000-8000-000000000001',
           },
           agentId: fixture.environmentPackage.agent.agentId,
-          agentSessionId: fixture.environmentPackage.scope.agentSessionId,
+          launchId: fixture.environmentPackage.scope.launchId,
           requestId: fixture.environmentPackage.scope.requestId,
           threadId: fixture.environmentPackage.scope.threadId,
           turnId: fixture.environmentPackage.scope.turnId,
@@ -7539,11 +7537,11 @@ describe('WorkerGovernanceTurnExecutor', () => {
       'th_00000000-0000-7000-8000-000000000001',
       'Fail missing-target handoff'
     );
-    const agentSessionId = testEntityId('as', 'as_failed_closeout_1');
-    const packageSnapshotId = `aepsnap_${turn.id}_${agentSessionId}`;
+    const launchId = testEntityId('as', 'as_failed_closeout_1');
+    const packageSnapshotId = `aepsnap_${turn.id}_${launchId}`;
     const sandboxBindingRef = 'lease-binding:failed-closeout';
     await recordExecutorAttempt(coreDb, {
-      agentSessionId,
+      launchId,
       packageSnapshotId,
       sandboxBindingRef,
       threadId: turn.threadId,
@@ -7561,7 +7559,7 @@ describe('WorkerGovernanceTurnExecutor', () => {
       // This failure concerns closeout before a Worker final owns the outcome.
       backend,
       coreDb,
-      createAgentSessionId: () => agentSessionId,
+      createLaunchId: () => launchId,
       environmentBackend: {
         kind: 'openshell',
       },
@@ -7572,7 +7570,7 @@ describe('WorkerGovernanceTurnExecutor', () => {
       await expect(
         executor.startTurn(store, turn.id, 'Fail missing-target handoff', {
           attemptId: testEntityId('attempt', `lease_${turn.id}`),
-          agentSessionId,
+          launchId,
           agentSetup: createTestAgentSetup(),
           requestId: '00000000-0000-4000-8000-000000000257',
           sandboxBindingRef,
@@ -7669,7 +7667,7 @@ describe('WorkerGovernanceTurnExecutor', () => {
         fileAdmission: new FileStorageAdmission(coreDb.dataRoot, () => 0n),
         backend,
         coreDb,
-        createAgentSessionId: () => testEntityId('as', 'as_sandbox_access_1'),
+        createLaunchId: () => testEntityId('as', 'as_sandbox_access_1'),
         environmentBackend: {
           kind: 'openshell',
         },
@@ -7781,7 +7779,7 @@ describe('WorkerGovernanceTurnExecutor', () => {
         fileAdmission: new FileStorageAdmission(coreDb.dataRoot, () => 0n),
         backend,
         coreDb,
-        createAgentSessionId: () => testEntityId('as', 'as_fetch_failure'),
+        createLaunchId: () => testEntityId('as', 'as_fetch_failure'),
         environmentBackend: { kind: 'openshell' },
         now: () => '2026-06-16T00:00:00.000Z',
       });
@@ -7931,7 +7929,7 @@ describe('WorkerGovernanceTurnExecutor', () => {
         fileAdmission: new FileStorageAdmission(coreDb.dataRoot, () => 0n),
         backend,
         coreDb,
-        createAgentSessionId: () => testEntityId('as', 'as_teardown_fail_1'),
+        createLaunchId: () => testEntityId('as', 'as_teardown_fail_1'),
         environmentBackend: {
           kind: 'openshell',
         },
@@ -8003,7 +8001,7 @@ describe('WorkerGovernanceTurnExecutor', () => {
         fileAdmission: new FileStorageAdmission(coreDb.dataRoot, () => 0n),
         backend,
         coreDb,
-        createAgentSessionId: () => testEntityId('as', 'as_teardown_retry_1'),
+        createLaunchId: () => testEntityId('as', 'as_teardown_retry_1'),
         environmentBackend: {
           kind: 'openshell',
         },
@@ -8144,7 +8142,7 @@ describe('WorkerGovernanceTurnExecutor', () => {
         fileAdmission: new FileStorageAdmission(coreDb.dataRoot, () => 0n),
         backend,
         coreDb,
-        createAgentSessionId: () => testEntityId('as', 'as_cleanup_status_1'),
+        createLaunchId: () => testEntityId('as', 'as_cleanup_status_1'),
         environmentBackend: {
           kind: 'openshell',
         },
@@ -8246,7 +8244,7 @@ describe('WorkerGovernanceTurnExecutor', () => {
       'Fail workspace storage open'
     );
     await recordExecutorAttempt(coreDb, {
-      agentSessionId: testEntityId('as', 'as_workspace_open_fail_1'),
+      launchId: testEntityId('as', 'as_workspace_open_fail_1'),
       packageSnapshotId: `aepsnap_${turn.id}_as_workspace_open_fail_1`,
       sandboxBindingRef: `lease-binding:${turn.id}`,
       threadId: turn.threadId,
@@ -8267,7 +8265,7 @@ describe('WorkerGovernanceTurnExecutor', () => {
       fileAdmission: new FileStorageAdmission(coreDb.dataRoot, () => 0n),
       backend: new FakeWorkerGovernanceBackend(),
       coreDb,
-      createAgentSessionId: () => testEntityId('as', 'as_workspace_open_fail_1'),
+      createLaunchId: () => testEntityId('as', 'as_workspace_open_fail_1'),
       environmentBackend: {
         kind: 'openshell',
       },
@@ -8277,7 +8275,7 @@ describe('WorkerGovernanceTurnExecutor', () => {
       await expect(
         executor.startTurn(store, turn.id, 'Fail workspace storage open', {
           attemptId: testEntityId('attempt', `lease_${turn.id}`),
-          agentSessionId: testEntityId('as', 'as_workspace_open_fail_1'),
+          launchId: testEntityId('as', 'as_workspace_open_fail_1'),
           sandboxBindingRef: `lease-binding:${turn.id}`,
           agentSetup: createTestAgentSetup(),
           requestId: '00000000-0000-4000-8000-000000000208',
@@ -8368,7 +8366,7 @@ describe('WorkerGovernanceTurnExecutor', () => {
       fileAdmission: new FileStorageAdmission(coreDb.dataRoot, () => 0n),
       backend: new FakeWorkerGovernanceBackend(),
       coreDb,
-      createAgentSessionId: () => testEntityId('as', 'as_workspace_close_fail_1'),
+      createLaunchId: () => testEntityId('as', 'as_workspace_close_fail_1'),
       environmentBackend: {
         kind: 'openshell',
       },
@@ -8456,7 +8454,7 @@ describe('WorkerGovernanceTurnExecutor', () => {
         fileAdmission: new FileStorageAdmission(coreDb.dataRoot, () => 0n),
         coreDb,
         backend,
-        createAgentSessionId: () => testEntityId('as', 'as_completed_turn_persistence_fail_1'),
+        createLaunchId: () => testEntityId('as', 'as_completed_turn_persistence_fail_1'),
         environmentBackend: {
           kind: 'openshell',
         },
@@ -8519,7 +8517,7 @@ describe('WorkerGovernanceTurnExecutor', () => {
       fileAdmission: new FileStorageAdmission(coreDb.dataRoot, () => 0n),
       coreDb,
       backend,
-      createAgentSessionId: () => testEntityId('as', 'as_falsey_rejection_1'),
+      createLaunchId: () => testEntityId('as', 'as_falsey_rejection_1'),
       environmentBackend: {
         kind: 'openshell',
       },
@@ -8591,7 +8589,7 @@ describe('WorkerGovernanceTurnExecutor', () => {
       fileAdmission: new FileStorageAdmission(coreDb.dataRoot, () => 0n),
       coreDb,
       backend: new FakeWorkerGovernanceBackend(),
-      createAgentSessionId: () => testEntityId('as', 'as_terminal_notify_fail_1'),
+      createLaunchId: () => testEntityId('as', 'as_terminal_notify_fail_1'),
       environmentBackend: {
         kind: 'openshell',
       },
@@ -8698,7 +8696,7 @@ describe('WorkerGovernanceTurnExecutor', () => {
         fileAdmission: new FileStorageAdmission(coreDb.dataRoot, () => 0n),
         coreDb,
         backend,
-        createAgentSessionId: () => testEntityId('as', `as_${failurePoint}_fail_1`),
+        createLaunchId: () => testEntityId('as', `as_${failurePoint}_fail_1`),
         environmentBackend: {
           kind: 'openshell',
         },
@@ -8775,7 +8773,7 @@ describe('WorkerGovernanceTurnExecutor', () => {
       fileAdmission: new FileStorageAdmission(coreDb.dataRoot, () => 0n),
       coreDb,
       backend: new FakeWorkerGovernanceBackend(),
-      createAgentSessionId: () => testEntityId('as', 'as_setup_fail_1'),
+      createLaunchId: () => testEntityId('as', 'as_setup_fail_1'),
       environmentBackend: {
         kind: 'openshell',
       },
@@ -8809,7 +8807,7 @@ describe('WorkerGovernanceTurnExecutor', () => {
     expect(durableStore.getTurnById(turn.id)).toMatchObject({
       agentId: 'agent_codex_host',
       agentProfileId: 'default',
-      agentSessionId: testEntityId('as', 'as_setup_fail_1'),
+      launchId: testEntityId('as', 'as_setup_fail_1'),
       status: 'failed',
     });
     expect(
@@ -8877,7 +8875,7 @@ describe('WorkerGovernanceTurnExecutor', () => {
             workSlot: (aep.extensions.openkit as { workerStorage: { workSlotRef: string } })
               .workerStorage.workSlotRef,
             collectionId: 'baseline',
-            agentSessionId: aep.scope.agentSessionId,
+            launchId: aep.scope.launchId,
             threadId: aep.scope.threadId,
             turnId: aep.scope.turnId,
             packageSnapshotId: aep.snapshotId,
@@ -8915,7 +8913,7 @@ describe('WorkerGovernanceTurnExecutor', () => {
           fileAdmission: new FileStorageAdmission(coreDb.dataRoot, () => 0n),
           backend,
           coreDb,
-          createAgentSessionId: () => testEntityId('as', 'as_source_ref_1'),
+          createLaunchId: () => testEntityId('as', 'as_source_ref_1'),
           environmentBackend: {
             kind: 'openshell',
           },
@@ -8949,7 +8947,7 @@ describe('WorkerGovernanceTurnExecutor', () => {
           expect(attempt).toMatchObject({
             phase: 'open',
             disposition: 'unknown',
-            agent_session_id: aep.scope.agentSessionId,
+            launch_id: aep.scope.launchId,
             input_ref: aep.snapshotId,
           });
           expect(attempt!.operation_id).toEqual(expect.any(String));
@@ -8965,7 +8963,7 @@ describe('WorkerGovernanceTurnExecutor', () => {
               }),
             })
           );
-          expect(boundSession).toBe(aep.scope.agentSessionId);
+          expect(boundSession).toBe(aep.scope.launchId);
           expect(authority).toBeTruthy();
         });
         return launch(...args);
@@ -9126,7 +9124,7 @@ describe('WorkerGovernanceTurnExecutor', () => {
       fileAdmission: new FileStorageAdmission(fixture.coreDb.dataRoot, () => 0n),
       backend,
       coreDb: fixture.coreDb,
-      createAgentSessionId: () => fixture.agentSessionId,
+      createLaunchId: () => fixture.launchId,
       environmentBackend: { kind: 'openshell' },
       now: () => '2026-07-15T00:00:03.000Z',
     });
@@ -9134,7 +9132,7 @@ describe('WorkerGovernanceTurnExecutor', () => {
       await expect(
         executor.startTurn(fixture.store, fixture.turn.id, fixture.workerRequest, {
           attemptId: testEntityId('attempt', `lease_${fixture.turn.id}`),
-          agentSessionId: fixture.agentSessionId,
+          launchId: fixture.launchId,
           agentSetup: createTestAgentSetup(),
           requestId: fixture.requestId,
           sandboxBindingRef: fixture.sandboxBindingRef,
@@ -9189,7 +9187,7 @@ describe('WorkerGovernanceTurnExecutor', () => {
         fileAdmission: new FileStorageAdmission(fixture.coreDb.dataRoot, () => 0n),
         backend,
         coreDb: fixture.coreDb,
-        createAgentSessionId: () => fixture.agentSessionId,
+        createLaunchId: () => fixture.launchId,
         environmentBackend: { kind: 'openshell' },
         now: () => '2026-07-15T00:00:03.000Z',
         ...testWorkerExecutorNanoHostJoins(storage),
@@ -9198,7 +9196,7 @@ describe('WorkerGovernanceTurnExecutor', () => {
       try {
         const started = executor.startTurn(fixture.store, fixture.turn.id, fixture.workerRequest, {
           attemptId,
-          agentSessionId: fixture.agentSessionId,
+          launchId: fixture.launchId,
           agentSetup: createTestAgentSetup(),
           requestId: fixture.requestId,
           sandboxBindingRef: fixture.sandboxBindingRef,
@@ -9256,7 +9254,7 @@ describe('WorkerGovernanceTurnExecutor', () => {
         fileAdmission: new FileStorageAdmission(fixture.coreDb.dataRoot, () => 0n),
         backend,
         coreDb: fixture.coreDb,
-        createAgentSessionId: () => fixture.agentSessionId,
+        createLaunchId: () => fixture.launchId,
         environmentBackend: { kind: 'openshell' },
         now: () => new Date().toISOString(),
       },
@@ -9266,7 +9264,7 @@ describe('WorkerGovernanceTurnExecutor', () => {
     try {
       await executor.startTurn(fixture.store, fixture.turn.id, fixture.workerRequest, {
         attemptId: testEntityId('attempt', `lease_${fixture.turn.id}`),
-        agentSessionId: fixture.agentSessionId,
+        launchId: fixture.launchId,
         agentSetup: createTestAgentSetup(),
         requestId: fixture.requestId,
         sandboxBindingRef: fixture.sandboxBindingRef,
@@ -9301,7 +9299,7 @@ describe('WorkerGovernanceTurnExecutor', () => {
       );
       expect(backend.lastPackage?.extensions?.openkit?.turnInput).toContain(fixture.workerRequest);
       expect(backend.lastPackage?.extensions?.openkit?.turnInput).toContain(
-        `${workerSessionInputPaths(fixture.agentSessionId).contextRoot}/knowledge-overview.md`
+        `${workerSessionInputPaths(fixture.launchId).contextRoot}/knowledge-overview.md`
       );
       expect(backend.lastPackage?.extensions?.openkit?.turnInput).toContain('knowledge_ask');
     } finally {
@@ -9372,7 +9370,7 @@ describe('WorkerGovernanceTurnExecutor', () => {
         fileAdmission,
         backend,
         coreDb: fixture.coreDb,
-        createAgentSessionId: () => fixture.agentSessionId,
+        createLaunchId: () => fixture.launchId,
         environmentBackend: {
           kind: 'openshell',
         },
@@ -9385,7 +9383,7 @@ describe('WorkerGovernanceTurnExecutor', () => {
     try {
       await executor.startTurn(fixture.store, fixture.turn.id, workerRequest, {
         attemptId: testEntityId('attempt', `lease_${fixture.turn.id}`),
-        agentSessionId: fixture.agentSessionId,
+        launchId: fixture.launchId,
         agentSetup: createTestAgentSetup(),
         requestId: fixture.requestId,
         sandboxBindingRef: fixture.sandboxBindingRef,
@@ -9609,7 +9607,7 @@ describe('WorkerGovernanceTurnExecutor', () => {
           fileAdmission: new FileStorageAdmission(fixture.coreDb.dataRoot, () => 0n),
           backend,
           coreDb: fixture.coreDb,
-          createAgentSessionId: () => fixture.agentSessionId,
+          createLaunchId: () => fixture.launchId,
           now: () => now,
         },
         true
@@ -9617,7 +9615,7 @@ describe('WorkerGovernanceTurnExecutor', () => {
       const start = () =>
         executor.startTurn(fixture.store, fixture.turn.id, triggerInput, {
           attemptId: testEntityId('attempt', `lease_${fixture.turn.id}`),
-          agentSessionId: fixture.agentSessionId,
+          launchId: fixture.launchId,
           agentSetup: createTestAgentSetup(),
           requestId: fixture.requestId,
           sandboxBindingRef: fixture.sandboxBindingRef,
@@ -9729,7 +9727,7 @@ describe('WorkerGovernanceTurnExecutor', () => {
           fixture.turn.id
         )!,
         {
-          agentSessionId: fixture.agentSessionId,
+          launchId: fixture.launchId,
           requestId: fixture.requestId,
           threadId: fixture.turn.threadId,
           turnId: fixture.turn.id,
@@ -9767,7 +9765,7 @@ describe('WorkerGovernanceTurnExecutor', () => {
             fixture.turn.id
           )!,
           {
-            agentSessionId: fixture.agentSessionId,
+            launchId: fixture.launchId,
             requestId: fixture.requestId,
             threadId: fixture.turn.threadId,
             turnId: fixture.turn.id,
@@ -9853,7 +9851,7 @@ describe('WorkerGovernanceTurnExecutor', () => {
       kind: 'agent' as const,
       userId: LOCAL_USER_ID,
       agentId: fixture.turn.agentId!,
-      processId: fixture.agentSessionId,
+      processId: fixture.launchId,
     };
     const actualPrepare = materialSourceReader.prepareMaterialSourceInput;
     let revoked = false;
@@ -9880,7 +9878,7 @@ describe('WorkerGovernanceTurnExecutor', () => {
         fixture.store,
         getWorkerCheckpoint(workspaceDb, workspaceId, fixture.turn.threadId, fixture.turn.id)!,
         {
-          agentSessionId: fixture.agentSessionId,
+          launchId: fixture.launchId,
           requestId: fixture.requestId,
           threadId: fixture.turn.threadId,
           turnId: fixture.turn.id,
@@ -10021,7 +10019,7 @@ describe('WorkerGovernanceTurnExecutor', () => {
               kind: 'agent',
               userId: LOCAL_USER_ID,
               agentId: fixture.turn.agentId!,
-              processId: fixture.agentSessionId,
+              processId: fixture.launchId,
             })
           ).toBe(false);
         }
@@ -10051,7 +10049,7 @@ describe('WorkerGovernanceTurnExecutor', () => {
           fixture.store,
           getWorkerCheckpoint(workspaceDb, workspaceId, fixture.turn.threadId, fixture.turn.id)!,
           {
-            agentSessionId: fixture.agentSessionId,
+            launchId: fixture.launchId,
             requestId: fixture.requestId,
             threadId: fixture.turn.threadId,
             turnId: fixture.turn.id,
@@ -10121,7 +10119,7 @@ describe('WorkerGovernanceTurnExecutor', () => {
           fixture.turn.id
         )!,
         {
-          agentSessionId: fixture.agentSessionId,
+          launchId: fixture.launchId,
           requestId: fixture.requestId,
           threadId: fixture.turn.threadId,
           turnId: fixture.turn.id,
@@ -10161,7 +10159,7 @@ describe('WorkerGovernanceTurnExecutor', () => {
       maxContextTokens: 8_000,
     });
     const {
-      agentSessionId,
+      launchId,
       coreDb,
       material,
       requestId,
@@ -10204,7 +10202,7 @@ describe('WorkerGovernanceTurnExecutor', () => {
         fileAdmission: new FileStorageAdmission(coreDb.dataRoot, () => 0n),
         backend,
         coreDb,
-        createAgentSessionId: () => agentSessionId,
+        createLaunchId: () => launchId,
         environmentBackend: {
           kind: 'openshell',
         },
@@ -10217,7 +10215,7 @@ describe('WorkerGovernanceTurnExecutor', () => {
     try {
       await executor.startTurn(store, turn.id, workerRequest, {
         attemptId: testEntityId('attempt', `lease_${turn.id}`),
-        agentSessionId,
+        launchId,
         agentSetup: createTestAgentSetup(),
         requestId,
         sandboxBindingRef,
@@ -10385,7 +10383,7 @@ describe('WorkerGovernanceTurnExecutor', () => {
           fixture.store,
           getWorkerCheckpoint(workspaceDb, workspaceId, fixture.turn.threadId, fixture.turn.id)!,
           {
-            agentSessionId: fixture.agentSessionId,
+            launchId: fixture.launchId,
             requestId: fixture.requestId,
             threadId: fixture.turn.threadId,
             turnId: fixture.turn.id,
@@ -10518,7 +10516,7 @@ describe('WorkerGovernanceTurnExecutor', () => {
         fixture.store,
         getWorkerCheckpoint(workspaceDb, workspaceId, fixture.turn.threadId, fixture.turn.id)!,
         {
-          agentSessionId: fixture.agentSessionId,
+          launchId: fixture.launchId,
           requestId: fixture.requestId,
           threadId: fixture.turn.threadId,
           turnId: fixture.turn.id,
@@ -10611,7 +10609,7 @@ describe('WorkerGovernanceTurnExecutor', () => {
         fixture.store,
         getWorkerCheckpoint(workspaceDb, workspaceId, fixture.turn.threadId, fixture.turn.id)!,
         {
-          agentSessionId: fixture.agentSessionId,
+          launchId: fixture.launchId,
           requestId: fixture.requestId,
           threadId: fixture.turn.threadId,
           turnId: fixture.turn.id,
@@ -10672,7 +10670,7 @@ describe('WorkerGovernanceTurnExecutor', () => {
         fixture.store,
         getWorkerCheckpoint(workspaceDb, workspaceId, fixture.turn.threadId, fixture.turn.id)!,
         {
-          agentSessionId: fixture.agentSessionId,
+          launchId: fixture.launchId,
           requestId: fixture.requestId,
           threadId: fixture.turn.threadId,
           turnId: fixture.turn.id,
@@ -10711,7 +10709,7 @@ describe('WorkerGovernanceTurnExecutor', () => {
         fileAdmission: new FileStorageAdmission(fixture.coreDb.dataRoot, () => 0n),
         backend,
         coreDb: fixture.coreDb,
-        createAgentSessionId: () => fixture.agentSessionId,
+        createLaunchId: () => fixture.launchId,
         environmentBackend: { kind: 'openshell' },
         now: () => new Date().toISOString(),
       },
@@ -10722,7 +10720,7 @@ describe('WorkerGovernanceTurnExecutor', () => {
     try {
       await executor.startTurn(fixture.store, fixture.turn.id, fixture.workerRequest, {
         attemptId: testEntityId('attempt', `lease_${fixture.turn.id}`),
-        agentSessionId: fixture.agentSessionId,
+        launchId: fixture.launchId,
         agentSetup: createTestAgentSetup(),
         requestId: fixture.requestId,
         sandboxBindingRef: fixture.sandboxBindingRef,
@@ -11051,7 +11049,7 @@ describe('WorkerGovernanceTurnExecutor', () => {
         fixture.workerRequest,
         {
           attemptId: testEntityId('attempt', `lease_${fixture.turn.id}`),
-          agentSessionId: fixture.agentSessionId,
+          launchId: fixture.launchId,
           agentSetup: setup,
           requestId: fixture.requestId,
           sandboxBindingRef: fixture.sandboxBindingRef,
@@ -11380,10 +11378,10 @@ describe('WorkerGovernanceTurnExecutor', () => {
             turnId,
           });
           expect(digest).toBe(trace.contextPackageDigest);
-          expect(trace.agentSessionId).toBe(fixture.store.getTurnLineage(turn)?.launchId);
+          expect(trace.launchId).toBe(fixture.store.getTurnLineage(turn)?.launchId);
           const run = originalRun(fixture.coreDb, turn);
           expect(run?.launch).toMatchObject({
-            launchId: trace.agentSessionId,
+            launchId: trace.launchId,
             packageSnapshotId: trace.packageSnapshotId,
           });
           const aep = requireAgentEnvironmentPackageSnapshot(
@@ -11395,7 +11393,7 @@ describe('WorkerGovernanceTurnExecutor', () => {
             workspaceId,
             threadId: turn.threadId,
             turnId,
-            agentSessionId: trace.agentSessionId,
+            launchId: trace.launchId,
           });
           const leases = attempts.listSchedulerExecutionAttemptsForTurn(fixture.coreDb, {
             workspaceId,
@@ -11404,7 +11402,7 @@ describe('WorkerGovernanceTurnExecutor', () => {
           });
           expect(leases).toHaveLength(1);
           expect(leases[0]).toMatchObject({
-            agentSessionId: trace.agentSessionId,
+            launchId: trace.launchId,
             inputRef: trace.packageSnapshotId,
           });
           const backendSession = readAdmittedTestNanoHost(fixture.coreDb, (sqlite) =>
@@ -11414,7 +11412,7 @@ describe('WorkerGovernanceTurnExecutor', () => {
             workspaceId,
             threadId: turn.threadId,
             turnId,
-            agentSessionId: trace.agentSessionId,
+            launchId: trace.launchId,
             packageSnapshotId: trace.packageSnapshotId,
             workspaceHandoffState: 'complete',
           });
@@ -11448,7 +11446,7 @@ describe('WorkerGovernanceTurnExecutor', () => {
             aepBytes: readFileSync(
               join(
                 agentSessionsRoot(db),
-                trace.agentSessionId,
+                trace.launchId,
                 'aep-snapshots',
                 `${trace.packageSnapshotId}.json`
               )
@@ -11947,7 +11945,7 @@ describe('WorkerGovernanceTurnExecutor', () => {
       fileAdmission: new FileStorageAdmission(fixture.coreDb.dataRoot, () => 0n),
       backend,
       coreDb: fixture.coreDb,
-      createAgentSessionId: () => fixture.agentSessionId,
+      createLaunchId: () => fixture.launchId,
       environmentBackend: {
         kind: 'openshell',
       },
@@ -11958,7 +11956,7 @@ describe('WorkerGovernanceTurnExecutor', () => {
       await expect(
         executor.startTurn(fixture.store, fixture.turn.id, fixture.workerRequest, {
           attemptId: testEntityId('attempt', `lease_${fixture.turn.id}`),
-          agentSessionId: fixture.agentSessionId,
+          launchId: fixture.launchId,
           agentSetup: createTestAgentSetup(),
           requestId: fixture.requestId,
           sandboxBindingRef: fixture.sandboxBindingRef,
@@ -12064,12 +12062,12 @@ describe('WorkerGovernanceTurnExecutor', () => {
       'th_00000000-0000-7000-8000-000000000001',
       'Run with scheduler binding'
     );
-    const agentSessionId = testEntityId('as', 'as_governance_binding_1');
+    const launchId = testEntityId('as', 'as_governance_binding_1');
     const sandboxBindingRef = 'lease-binding:executor_1';
     await recordExecutorAttempt(coreDb, {
       requestId: '00000000-0000-4000-8000-000000000214',
-      agentSessionId,
-      packageSnapshotId: `aepsnap_${turn.id}_${agentSessionId}`,
+      launchId,
+      packageSnapshotId: `aepsnap_${turn.id}_${launchId}`,
       sandboxBindingRef,
       threadId: turn.threadId,
       turnId: turn.id,
@@ -12080,7 +12078,7 @@ describe('WorkerGovernanceTurnExecutor', () => {
         fileAdmission: new FileStorageAdmission(coreDb.dataRoot, () => 0n),
         backend,
         coreDb,
-        createAgentSessionId: () => testEntityId('as', 'as_unexpected_random_1'),
+        createLaunchId: () => testEntityId('as', 'as_unexpected_random_1'),
         environmentBackend: {
           kind: 'openshell',
         },
@@ -12091,7 +12089,7 @@ describe('WorkerGovernanceTurnExecutor', () => {
 
     await executor.startTurn(store, turn.id, 'Run with scheduler binding', {
       attemptId: testEntityId('attempt', `lease_${turn.id}`),
-      agentSessionId,
+      launchId,
       agentSetup: createTestAgentSetup(),
       requestId: '00000000-0000-4000-8000-000000000214',
       sandboxBindingRef,
@@ -12100,9 +12098,7 @@ describe('WorkerGovernanceTurnExecutor', () => {
     });
 
     expect(backend.lastContext?.sandboxBindingRef).toBe('lease-binding:executor_1');
-    expect(backend.lastPackage?.scope.agentSessionId).toBe(
-      testEntityId('as', 'as_governance_binding_1')
-    );
+    expect(backend.lastPackage?.scope.launchId).toBe(testEntityId('as', 'as_governance_binding_1'));
     expect(backend.lastPackage?.snapshotId).toBe(
       `aepsnap_${turn.id}_${testEntityId('as', 'as_governance_binding_1')}`
     );
@@ -12144,11 +12140,11 @@ describe('WorkerGovernanceTurnExecutor', () => {
         actor
       );
       await store.updateTurn(turn.id, { agentId: 'agent_codex_host' });
-      const agentSessionId = testEntityId('as', 'as_admin_worker_effect');
+      const launchId = testEntityId('as', 'as_admin_worker_effect');
       const sandboxBindingRef = 'lease-binding:admin-worker-effect';
       await recordExecutorAttempt(coreDb, {
-        agentSessionId,
-        packageSnapshotId: `aepsnap_${turn.id}_${agentSessionId}`,
+        launchId,
+        packageSnapshotId: `aepsnap_${turn.id}_${launchId}`,
         sandboxBindingRef,
         requestId: '00000000-0000-4000-8000-000000000237',
         threadId: turn.threadId,
@@ -12183,7 +12179,7 @@ describe('WorkerGovernanceTurnExecutor', () => {
       try {
         const execution = executor.startTurn(store, turn.id, 'Run as nonmember administrator', {
           attemptId: testEntityId('attempt', `lease_${turn.id}`),
-          agentSessionId,
+          launchId,
           agentSetup: createTestAgentSetup(),
           requestId: '00000000-0000-4000-8000-000000000237',
           sandboxBindingRef,
@@ -12224,11 +12220,11 @@ describe('WorkerGovernanceTurnExecutor', () => {
       'th_00000000-0000-7000-8000-000000000001',
       'Do not materialize stale work'
     );
-    const agentSessionId = testEntityId('as', 'as_prematerialize_authority_1');
+    const launchId = testEntityId('as', 'as_prematerialize_authority_1');
     const sandboxBindingRef = 'lease-binding:prematerialize-authority';
     await recordExecutorAttempt(coreDb, {
-      agentSessionId,
-      packageSnapshotId: `aepsnap_${turn.id}_${agentSessionId}`,
+      launchId,
+      packageSnapshotId: `aepsnap_${turn.id}_${launchId}`,
       sandboxBindingRef,
       threadId: turn.threadId,
       turnId: turn.id,
@@ -12241,7 +12237,7 @@ describe('WorkerGovernanceTurnExecutor', () => {
       fileAdmission: new FileStorageAdmission(coreDb.dataRoot, () => 0n),
       backend,
       coreDb,
-      createAgentSessionId: () => agentSessionId,
+      createLaunchId: () => launchId,
       environmentBackend: {
         kind: 'openshell',
       },
@@ -12252,7 +12248,7 @@ describe('WorkerGovernanceTurnExecutor', () => {
       await expect(
         executor.startTurn(store, turn.id, 'Do not materialize stale work', {
           attemptId: testEntityId('attempt', `lease_${turn.id}`),
-          agentSessionId,
+          launchId,
           agentSetup: createTestAgentSetup(),
           requestId: '00000000-0000-4000-8000-000000000249',
           sandboxBindingRef,
@@ -12298,12 +12294,12 @@ describe('WorkerGovernanceTurnExecutor', () => {
       'th_00000000-0000-7000-8000-000000000001',
       'Anchor before effect'
     );
-    const agentSessionId = testEntityId('as', 'as_anchor_order_1');
-    const packageSnapshotId = `aepsnap_${turn.id}_${agentSessionId}`;
+    const launchId = testEntityId('as', 'as_anchor_order_1');
+    const packageSnapshotId = `aepsnap_${turn.id}_${launchId}`;
     const sandboxBindingRef = 'lease-binding:anchor-order';
     await recordExecutorAttempt(coreDb, {
       requestId: '00000000-0000-4000-8000-000000000250',
-      agentSessionId,
+      launchId,
       packageSnapshotId,
       sandboxBindingRef,
       threadId: turn.threadId,
@@ -12318,7 +12314,7 @@ describe('WorkerGovernanceTurnExecutor', () => {
           getWorkerBackendSession({ sqlite }, testEntityId('attempt', `lease_${turn.id}`))
         )
       ).toMatchObject({
-        backendSessionId: `openkit-${agentSessionId}`,
+        backendSessionId: `openkit-${launchId}`,
         packageSnapshotId,
         state: 'materializing',
       });
@@ -12329,7 +12325,7 @@ describe('WorkerGovernanceTurnExecutor', () => {
         fileAdmission: new FileStorageAdmission(coreDb.dataRoot, () => 0n),
         backend,
         coreDb,
-        createAgentSessionId: () => agentSessionId,
+        createLaunchId: () => launchId,
         environmentBackend: {
           kind: 'openshell',
         },
@@ -12341,7 +12337,7 @@ describe('WorkerGovernanceTurnExecutor', () => {
     try {
       await executor.startTurn(store, turn.id, 'Anchor before effect', {
         attemptId: testEntityId('attempt', `lease_${turn.id}`),
-        agentSessionId,
+        launchId,
         agentSetup: createTestAgentSetup(),
         requestId: '00000000-0000-4000-8000-000000000250',
         sandboxBindingRef,
@@ -12370,7 +12366,7 @@ describe('WorkerGovernanceTurnExecutor', () => {
   ] as const)(
     'records materialize-after-effect failure when %s',
     async (description, failTeardown, expectedState, releaseInterrupted) => {
-      const { coreDb, store, turn, agentSessionId, requestId, sandboxBindingRef, workerRequest } =
+      const { coreDb, store, turn, launchId, requestId, sandboxBindingRef, workerRequest } =
         await createWorkerContextExecutorFixture('materialize-after-effect');
       const attemptId = testEntityId('attempt', `lease_${turn.id}`);
       const setup = createTestAgentSetup({
@@ -12644,7 +12640,7 @@ describe('WorkerGovernanceTurnExecutor', () => {
         }
         const start = runtime.turnExecutor.startTurn(store, turn.id, workerRequest, {
           attemptId,
-          agentSessionId,
+          launchId,
           agentSetup: setup,
           requestId,
           sandboxBindingRef,
@@ -12712,7 +12708,7 @@ describe('WorkerGovernanceTurnExecutor', () => {
           expect(original?.proof?.physicalCleanup?.observedAt).toEqual(expect.any(String));
           const firstTurn = store.getTurnById(turn.id);
           const firstLaunch = store.getTurnLineage(firstTurn)?.launchId;
-          expect(firstLaunch).toBe(agentSessionId);
+          expect(firstLaunch).toBe(launchId);
           expect(firstTurn.status).toBe('failed');
           const claim = readExecutionJournalRoot(coreDb, {
             owner: { kind: 'server' },
@@ -12792,7 +12788,7 @@ describe('WorkerGovernanceTurnExecutor', () => {
                 `workspace:${attempt.workspaceId}`,
                 `thread:${attempt.threadId}`,
                 `turn:${attempt.turnId}`,
-                `session:${attempt.agentSessionId}`,
+                `session:${attempt.launchId}`,
               ],
             };
             const inspect = (fenceRef = input.fenceRef) => {
@@ -12850,7 +12846,7 @@ describe('WorkerGovernanceTurnExecutor', () => {
                 workspaceId: attempt.workspaceId,
                 threadId: attempt.threadId,
                 runtimeTargetId: placement.targetId,
-                agentSessionId: successorId,
+                launchId: successorId,
                 authorizeContributor: successor.authorizeContributor,
               },
               successor
@@ -12859,7 +12855,7 @@ describe('WorkerGovernanceTurnExecutor', () => {
               // V1: the new writer is attached to its own Allocating Sandbox.
               state: 'attached',
               attachmentGeneration: 2,
-              currentAgentSessionId: successorId,
+              reservationLaunchId: successorId,
               currentSandboxBindingRef: allocation.sandboxBindingRef,
               currentThreadId: attempt.threadId,
             });
@@ -12916,7 +12912,7 @@ describe('WorkerGovernanceTurnExecutor', () => {
     const grantId = 'grant_00000000-0000-7d98-b1e4-8d2f442e5137';
     const f = await launchFinalReviewWorker(
       'vault_reuse',
-      async (coreDb, _store, _turn, agentSessionId) => {
+      async (coreDb, _store, _turn, launchId) => {
         const vault = createVaultUnlockState({
           backendKind: 'encrypted-file',
           storeDir: join(coreDb.dataRoot, 'server', 'vault'),
@@ -12943,7 +12939,7 @@ describe('WorkerGovernanceTurnExecutor', () => {
           lifetime: 'agent-session',
           ownerScope: 'server',
           policyDecisionId: 'pd_00000000-0000-74a7-97bd-a31e71c87579',
-          targetAgentSessionId: agentSessionId,
+          targetLaunchId: launchId,
           vaultReferenceId: referenceId,
           now: () => timestamp,
         });
@@ -12975,7 +12971,7 @@ describe('WorkerGovernanceTurnExecutor', () => {
     try {
       await f.admitted.complete();
       expect(listVaultInjectionReceipts(f.coreDb)).toEqual([
-        expect.objectContaining({ agentSessionId: f.agentSessionId, grantId }),
+        expect.objectContaining({ launchId: f.launchId, grantId }),
       ]);
       const deliveredImports = imports();
       expect(deliveredImports).toHaveLength(1);
@@ -12985,8 +12981,8 @@ describe('WorkerGovernanceTurnExecutor', () => {
       let refused: unknown;
       try {
         await admitNativeSuccessorTurn(f, {
-          agentSessionId: f.agentSessionId,
-          candidateAgentSessionId: testEntityId('as', 'as_vault_reuse_candidate'),
+          launchId: f.launchId,
+          candidateLaunchId: testEntityId('as', 'as_vault_reuse_candidate'),
           requestId: '00000000-0000-4000-8000-000000000272',
           text: 'Vault reuse 2',
         });
@@ -13039,7 +13035,7 @@ describe('WorkerGovernanceTurnExecutor', () => {
         lifetime: 'turn',
         ownerScope: 'server',
         policyDecisionId: 'pd_00000000-0000-74a7-97bd-a31e71c87579',
-        targetAgentSessionId: testEntityId('as', 'as_governance_vault_1'),
+        targetLaunchId: testEntityId('as', 'as_governance_vault_1'),
         vaultReferenceId: 'vault_00000000-0000-7d14-9747-33948cb59d1e',
         now: () => timestamp,
       });
@@ -13149,7 +13145,7 @@ describe('WorkerGovernanceTurnExecutor', () => {
             }
             return interception;
           },
-          createAgentSessionId: () => testEntityId('as', 'as_governance_vault_1'),
+          createLaunchId: () => testEntityId('as', 'as_governance_vault_1'),
           cleanupPreparation: modeledPreparationCleanup(coreDb, backend),
           readRuntimeConfig: () => configuration,
           environmentBackend: {
@@ -13177,11 +13173,11 @@ describe('WorkerGovernanceTurnExecutor', () => {
             dependencies
           );
           const requestId = '00000000-0000-4000-8000-000000000215';
-          const agentSessionId = testEntityId('as', 'as_governance_vault_1');
-          const packageSnapshotId = `aepsnap_${turn.id}_${agentSessionId}`;
+          const launchId = testEntityId('as', 'as_governance_vault_1');
+          const packageSnapshotId = `aepsnap_${turn.id}_${launchId}`;
           await recordExecutorAttempt(coreDb, {
             admittedAt: timestamp,
-            agentSessionId,
+            launchId,
             packageSnapshotId,
             sandboxBindingRef: `lease-binding:${turn.id}`,
             requestId,
@@ -13191,7 +13187,7 @@ describe('WorkerGovernanceTurnExecutor', () => {
             workspaceId,
             turnInput: 'Run GitHub MCP in OpenShell',
           });
-          admitTestWorkerTurn(store, turn, agentSessionId, {
+          admitTestWorkerTurn(store, turn, launchId, {
             attemptId,
             environmentPackageSnapshotId: packageSnapshotId,
             harnessKind: 'codex',
@@ -13215,7 +13211,7 @@ describe('WorkerGovernanceTurnExecutor', () => {
                   workspaceId,
                   threadId: turn.threadId,
                   turnId: turn.id,
-                  agentSessionId,
+                  launchId,
                   packageSnapshotId,
                   triggerActor: turn.triggerActor,
                 },
@@ -13341,7 +13337,7 @@ describe('WorkerGovernanceTurnExecutor', () => {
         ]);
         expect(listVaultInjectionReceipts(coreDb)).toEqual([
           expect.objectContaining({
-            agentSessionId: testEntityId('as', 'as_governance_vault_1'),
+            launchId: testEntityId('as', 'as_governance_vault_1'),
             grantId: 'grant_00000000-0000-7d98-b1e4-8d2f442e5137',
           }),
         ]);
@@ -13424,7 +13420,7 @@ describe('WorkerGovernanceTurnExecutor', () => {
         grantId: 'grant_00000000-0000-79cb-b598-745f38b7a39a',
         lifetime: 'agent-session',
         ownerScope: 'server',
-        targetAgentSessionId: testEntityId('as', 'as_governance_runtime_file_1'),
+        targetLaunchId: testEntityId('as', 'as_governance_runtime_file_1'),
         vaultReferenceId: 'vault_00000000-0000-72d1-b90a-e14fea8ea955',
         now: () => timestamp,
       });
@@ -13454,7 +13450,7 @@ describe('WorkerGovernanceTurnExecutor', () => {
           coreDb,
           policyInterception: () => interception,
           readRuntimeConfig: () => loadRuntimeConfig(dataRoot),
-          createAgentSessionId: () => testEntityId('as', 'as_governance_runtime_file_1'),
+          createLaunchId: () => testEntityId('as', 'as_governance_runtime_file_1'),
           environmentBackend: {
             kind: 'openshell',
           },
@@ -13589,7 +13585,7 @@ describe('WorkerGovernanceTurnExecutor', () => {
         ]);
         expect(listVaultInjectionReceipts(coreDb)).toEqual([
           expect.objectContaining({
-            agentSessionId: testEntityId('as', 'as_governance_runtime_file_1'),
+            launchId: testEntityId('as', 'as_governance_runtime_file_1'),
             grantId: 'grant_00000000-0000-79cb-b598-745f38b7a39a',
           }),
         ]);
@@ -13634,7 +13630,7 @@ describe('WorkerGovernanceTurnExecutor', () => {
         grantId: 'grant_00000000-0000-72fc-8ecb-f139d907c974',
         lifetime: 'agent-session',
         ownerScope: 'server',
-        targetAgentSessionId: testEntityId('as', 'as_governance_runtime_env_1'),
+        targetLaunchId: testEntityId('as', 'as_governance_runtime_env_1'),
         vaultReferenceId: 'vault_00000000-0000-718f-ad48-e0181e23673d',
         now: () => timestamp,
       });
@@ -13677,7 +13673,7 @@ describe('WorkerGovernanceTurnExecutor', () => {
           fileAdmission: new FileStorageAdmission(coreDb.dataRoot, () => 0n),
           backend,
           coreDb,
-          createAgentSessionId: () => testEntityId('as', 'as_governance_runtime_env_1'),
+          createLaunchId: () => testEntityId('as', 'as_governance_runtime_env_1'),
           environmentBackend: {
             kind: 'openshell',
           },
@@ -13740,7 +13736,7 @@ describe('WorkerGovernanceTurnExecutor', () => {
         ]);
         expect(listVaultInjectionReceipts(coreDb)).toEqual([
           expect.objectContaining({
-            agentSessionId: testEntityId('as', 'as_governance_runtime_env_1'),
+            launchId: testEntityId('as', 'as_governance_runtime_env_1'),
             grantId: 'grant_00000000-0000-72fc-8ecb-f139d907c974',
             injectedAt: '2026-07-05T00:00:10.000Z',
           }),
@@ -14067,7 +14063,7 @@ function turnRuntimeSessionMeta(
 /** Builds authoritative runtime provenance lineage from a materialized AEP. */
 function turnRuntimeLineage(environmentPackage: AgentEnvironmentPackage): WorkerLineage {
   return {
-    agentSessionId: environmentPackage.scope.agentSessionId,
+    launchId: environmentPackage.scope.launchId,
     packageSnapshotId: environmentPackage.snapshotId,
     requestId: environmentPackage.scope.requestId ?? null,
     threadId: environmentPackage.scope.threadId,
@@ -14190,10 +14186,9 @@ class FakeWorkerGovernanceBackend implements WorkerGovernanceBackend {
 
   public planSession(environmentPackage: AgentEnvironmentPackage) {
     return {
-      agentSessionId: environmentPackage.scope.agentSessionId,
+      launchId: environmentPackage.scope.launchId,
       backendKind: 'openshell' as const,
-      backendSessionId:
-        this.sandboxName ?? testEntityId('sbxi', environmentPackage.scope.agentSessionId),
+      backendSessionId: this.sandboxName ?? testEntityId('sbxi', environmentPackage.scope.launchId),
       deploymentId: 'deployment_fake_executor',
       packageSnapshotId: environmentPackage.snapshotId,
       runtimeTargetId: 'runtime-target-test',
@@ -14245,7 +14240,7 @@ class FakeWorkerGovernanceBackend implements WorkerGovernanceBackend {
       requiredCapabilities: environmentPackage.backend.requiredCapabilities,
       ...(this.materializationStatus ? { backendStatus: this.materializationStatus } : {}),
       sandbox: {
-        name: this.sandboxName ?? testEntityId('sbxi', environmentPackage.scope.agentSessionId),
+        name: this.sandboxName ?? testEntityId('sbxi', environmentPackage.scope.launchId),
         source: 'openkit/worker-codex:dev',
         state: 'created' as const,
       },
@@ -14410,7 +14405,7 @@ class FakeWorkerGovernanceBackend implements WorkerGovernanceBackend {
           workspaceId: this.lastPackage.scope.workspaceId,
           threadId: this.lastPackage.scope.threadId,
           turnId: this.lastPackage.scope.turnId,
-          agentSessionId: this.lastPackage.scope.agentSessionId,
+          launchId: this.lastPackage.scope.launchId,
           packageSnapshotId: this.lastPackage.snapshotId,
           requestId: this.lastPackage.scope.requestId,
         },
@@ -14549,7 +14544,7 @@ describe('credential carrier neutral placement acceptance', () => {
         vaultReferenceId: referenceId,
         ownerScope: 'server',
         lifetime: 'agent-session',
-        targetAgentSessionId: fixture.agentSessionId,
+        targetLaunchId: fixture.launchId,
         allowedInjectionPaths: ['runtime-file'],
         now: () => timestamp,
       });
@@ -14787,7 +14782,7 @@ describe('credential carrier neutral placement acceptance', () => {
           coreDb: fixture.coreDb,
           policyInterception: () => interception,
           readRuntimeConfig: () => readConfiguration(),
-          createAgentSessionId: () => fixture.agentSessionId,
+          createLaunchId: () => fixture.launchId,
           environmentBackend: { kind: 'openshell' },
           now: () => timestamp,
           vaultBackend: () => vault.backend(),
@@ -14826,7 +14821,7 @@ describe('credential carrier neutral placement acceptance', () => {
         await executor
           .startTurn(fixture.store, fixture.turn.id, fixture.workerRequest, {
             attemptId: testEntityId('attempt', `lease_${fixture.turn.id}`),
-            agentSessionId: fixture.agentSessionId,
+            launchId: fixture.launchId,
             agentSetup,
             requestId: fixture.requestId,
             sandboxBindingRef: fixture.sandboxBindingRef,
@@ -15094,7 +15089,7 @@ it.each(['unchanged', 'other-grant-revoked'] as const)(
           vaultReferenceId: credential.referenceId,
           ownerScope: 'server',
           lifetime: 'agent-session',
-          targetAgentSessionId: fixture.agentSessionId,
+          targetLaunchId: fixture.launchId,
           allowedInjectionPaths: ['runtime-file'],
           now: () => timestamp,
         });
@@ -15115,7 +15110,7 @@ it.each(['unchanged', 'other-grant-revoked'] as const)(
           policyInterception: () => interception,
           readRuntimeConfig: () => loadRuntimeConfig(fixture.coreDb.dataRoot),
           fileAdmission: new FileStorageAdmission(fixture.coreDb.dataRoot, () => 0n),
-          createAgentSessionId: () => fixture.agentSessionId,
+          createLaunchId: () => fixture.launchId,
           environmentBackend: { kind: 'openshell' },
           now: () => timestamp,
           vaultBackend: () => vault.backend(),
@@ -15127,7 +15122,7 @@ it.each(['unchanged', 'other-grant-revoked'] as const)(
       await executor
         .startTurn(fixture.store, fixture.turn.id, fixture.workerRequest, {
           attemptId: testEntityId('attempt', `lease_${fixture.turn.id}`),
-          agentSessionId: fixture.agentSessionId,
+          launchId: fixture.launchId,
           agentSetup,
           requestId: fixture.requestId,
           sandboxBindingRef: fixture.sandboxBindingRef,
@@ -15195,9 +15190,9 @@ describe('credential carrier unified Vault operation acceptance', () => {
         queuedTurn: true,
         attemptAdmittedAt: '2026-07-15T00:00:01.000Z',
       });
-      admitTestWorkerTurn(fixture.store, fixture.turn, fixture.agentSessionId, {
+      admitTestWorkerTurn(fixture.store, fixture.turn, fixture.launchId, {
         attemptId: testEntityId('attempt', `lease_${fixture.turn.id}`),
-        environmentPackageSnapshotId: `aepsnap_${fixture.turn.id}_${fixture.agentSessionId}`,
+        environmentPackageSnapshotId: `aepsnap_${fixture.turn.id}_${fixture.launchId}`,
         harnessKind: 'codex',
       });
       const timestamp = '2026-07-15T00:00:03.000Z';
@@ -15424,7 +15419,7 @@ describe('credential carrier unified Vault operation acceptance', () => {
           fileAdmission: new FileStorageAdmission(fixture.coreDb.dataRoot, () => 0n),
           policyInterception: () => interception,
           readRuntimeConfig: () => manager.current(),
-          createAgentSessionId: () => fixture.agentSessionId,
+          createLaunchId: () => fixture.launchId,
           environmentBackend: { kind: 'openshell' },
           now: () => timestamp,
           vaultBackend: () => vault.backend(),
@@ -15541,7 +15536,7 @@ describe('credential carrier unified Vault operation acceptance', () => {
       try {
         execution = executor.startTurn(fixture.store, fixture.turn.id, fixture.workerRequest, {
           attemptId: testEntityId('attempt', `lease_${fixture.turn.id}`),
-          agentSessionId: fixture.agentSessionId,
+          launchId: fixture.launchId,
           agentSetup,
           requestId: fixture.requestId,
           sandboxBindingRef: fixture.sandboxBindingRef,
@@ -16306,7 +16301,7 @@ describe('retained-record failure publication', () => {
       fileAdmission: new FileStorageAdmission(fixture.coreDb.dataRoot, () => 0n),
       backend,
       coreDb: fixture.coreDb,
-      createAgentSessionId: () => fixture.agentSessionId,
+      createLaunchId: () => fixture.launchId,
       environmentBackend: { kind: 'openshell' },
       now: () => '2026-07-18T01:00:06.000Z',
     });
@@ -16314,7 +16309,7 @@ describe('retained-record failure publication', () => {
       const caught = await executor
         .startTurn(fixture.store, fixture.turn.id, fixture.workerRequest, {
           attemptId: testEntityId('attempt', `lease_${fixture.turn.id}`),
-          agentSessionId: fixture.agentSessionId,
+          launchId: fixture.launchId,
           agentSetup: createTestAgentSetup(),
           requestId: fixture.requestId,
           sandboxBindingRef: fixture.sandboxBindingRef,
@@ -16374,7 +16369,7 @@ describe('retained-record failure publication', () => {
         fileAdmission: new FileStorageAdmission(fixture.coreDb.dataRoot, () => 0n),
         backend,
         coreDb: fixture.coreDb,
-        createAgentSessionId: () => fixture.agentSessionId,
+        createLaunchId: () => fixture.launchId,
         environmentBackend: { kind: 'openshell' } as const,
         now: () => '2026-07-18T01:00:06.000Z',
       };
@@ -16430,7 +16425,7 @@ describe('retained-record failure publication', () => {
       try {
         const start = executor.startTurn(fixture.store, fixture.turn.id, fixture.workerRequest, {
           attemptId: testEntityId('attempt', `lease_${fixture.turn.id}`),
-          agentSessionId: fixture.agentSessionId,
+          launchId: fixture.launchId,
           agentSetup: createTestAgentSetup(),
           requestId: fixture.requestId,
           sandboxBindingRef: fixture.sandboxBindingRef,
@@ -16532,7 +16527,7 @@ describe('retained-record failure publication', () => {
       fileAdmission: new FileStorageAdmission(fixture.coreDb.dataRoot, () => 0n),
       backend,
       coreDb: fixture.coreDb,
-      createAgentSessionId: () => fixture.agentSessionId,
+      createLaunchId: () => fixture.launchId,
       environmentBackend: { kind: 'openshell' },
       now: () => '2026-07-18T01:00:06.000Z',
     });
@@ -16540,7 +16535,7 @@ describe('retained-record failure publication', () => {
       await expect(
         executor.startTurn(fixture.store, fixture.turn.id, fixture.workerRequest, {
           attemptId: testEntityId('attempt', `lease_${fixture.turn.id}`),
-          agentSessionId: fixture.agentSessionId,
+          launchId: fixture.launchId,
           agentSetup: createTestAgentSetup(),
           requestId: fixture.requestId,
           sandboxBindingRef: fixture.sandboxBindingRef,
@@ -16642,7 +16637,7 @@ async function assertNativePreSubmissionFault(fault: NativePreSubmissionFault): 
     testFinished = true;
   });
   const fixture = await createWorkerContextExecutorFixture(`native-${fault}`, { queuedTurn: true });
-  const { coreDb, store, turn, agentSessionId } = fixture;
+  const { coreDb, store, turn, launchId } = fixture;
   const attemptId = testEntityId('attempt', `lease_${turn.id}`);
   const readyDigest = fault === 'ready-before-export' ? 'c'.repeat(64) : null;
   let injected = false;
@@ -16790,9 +16785,9 @@ async function assertNativePreSubmissionFault(fault: NativePreSubmissionFault): 
     readAdmittedTestNanoHost(coreDb, (sqlite) =>
       sqlite
         .prepare(
-          "SELECT native_handle_digest AS digest FROM harness_handles WHERE agent_session_id=? AND native_handle_state='ready'"
+          "SELECT native_handle_digest AS digest FROM harness_handles WHERE launch_id=? AND native_handle_state='ready'"
         )
-        .all(agentSessionId)
+        .all(launchId)
     );
   const baseline = readyDigest
     ? vi
@@ -16807,7 +16802,7 @@ async function assertNativePreSubmissionFault(fault: NativePreSubmissionFault): 
           expect(readyHandle()).toEqual([{ digest: readyDigest }]);
           expect(reportedLaunch(coreDb, turn.threadId)).toMatchObject({
             turnId: turn.id,
-            launchId: agentSessionId,
+            launchId: launchId,
             nativeHandleDigest: readyDigest,
           });
           injected = true;
@@ -16866,7 +16861,7 @@ async function assertNativePreSubmissionFault(fault: NativePreSubmissionFault): 
         sandboxId: sandboxCreated.input.sandboxId as string,
         workSlot: storage.workSlotRef,
         collectionId: 'baseline',
-        agentSessionId,
+        launchId,
         threadId: turn.threadId,
         turnId: turn.id,
         packageSnapshotId: materialization.packageSnapshotId,
@@ -16912,7 +16907,7 @@ async function assertNativePreSubmissionFault(fault: NativePreSubmissionFault): 
         .all() as { identity: string }[];
       expect(cursors).toHaveLength(1);
       expect(JSON.parse(cursors[0]!.identity)).toMatchObject({
-        agentSessionId,
+        launchId,
         threadId: turn.threadId,
         turnId: turn.id,
         workspaceId: workspaceIdForOwner(turn.owner),
@@ -16952,7 +16947,7 @@ async function assertNativePreSubmissionFault(fault: NativePreSubmissionFault): 
   const running = runtime.turnExecutor
     .startTurn(store, turn.id, fixture.workerRequest, {
       attemptId,
-      agentSessionId,
+      launchId,
       requestId: fixture.requestId,
       sandboxBindingRef: fixture.sandboxBindingRef,
       triggerActor: turn.triggerActor,
@@ -17140,7 +17135,7 @@ async function assertNativePreSubmissionFault(fault: NativePreSubmissionFault): 
       expect(readyHandle()).toEqual([{ digest: readyDigest }]);
       expect(reportedLaunch(coreDb, turn.threadId)).toMatchObject({
         turnId: turn.id,
-        launchId: agentSessionId,
+        launchId: launchId,
         nativeHandleDigest: readyDigest,
       });
       // This T1 has effects. Idle maintenance cannot release it without the original fence.
@@ -17156,7 +17151,7 @@ async function assertNativePreSubmissionFault(fault: NativePreSubmissionFault): 
         expect(readyHandle()).toEqual([{ digest: readyDigest }]);
         expect(reportedLaunch(coreDb, turn.threadId)).toMatchObject({
           turnId: turn.id,
-          launchId: agentSessionId,
+          launchId: launchId,
           nativeHandleDigest: readyDigest,
         });
       }
@@ -17231,7 +17226,7 @@ async function assertNativePreSubmissionFault(fault: NativePreSubmissionFault): 
             `workspace:${attempt.workspaceId}`,
             `thread:${attempt.threadId}`,
             `turn:${attempt.turnId}`,
-            `session:${attempt.agentSessionId}`,
+            `session:${attempt.launchId}`,
           ])
         );
       }
@@ -17320,8 +17315,8 @@ async function assertNativePreSubmissionFault(fault: NativePreSubmissionFault): 
 async function admitNativeSuccessorTurn(
   f: NativeFinalReviewWorkerFixture,
   input: {
-    agentSessionId: string;
-    candidateAgentSessionId?: string;
+    launchId: string;
+    candidateLaunchId?: string;
     requestId: string;
     text: string;
   }
@@ -17370,8 +17365,8 @@ async function admitNativeSuccessorTurn(
   const attemptId = testEntityId('attempt', `lease_${turnId}`);
   const admitted = await f.native.admitTurn(entry, {
     attemptId,
-    agentSessionId: input.agentSessionId,
-    candidateAgentSessionId: input.candidateAgentSessionId ?? input.agentSessionId,
+    launchId: input.launchId,
+    candidateLaunchId: input.candidateLaunchId ?? input.launchId,
   });
   return { entry, attemptId, admitted };
 }
@@ -17381,7 +17376,7 @@ type FinalReviewWorkerPreparation = (
   coreDb: CoreDb,
   store: FsStore,
   turn: ReturnType<FsStore['getTurnById']>,
-  agentSessionId: string
+  launchId: string
 ) => Promise<{
   agentSetup: ReturnType<typeof createTestAgentSetup>;
   vaultBackend?: ConstructorParameters<typeof WorkerGovernanceTurnExecutor>[0]['vaultBackend'];
@@ -17394,10 +17389,10 @@ type FinalReviewWorkerFixture = {
   coreDb: CoreDb;
   store: FsStore;
   turn: ReturnType<FsStore['getTurnById']>;
-  agentSessionId: string;
+  launchId: string;
   attemptId: string;
   lineage: {
-    agentSessionId: string;
+    launchId: string;
     packageSnapshotId: string;
     requestId: string;
     threadId: string;
@@ -17524,18 +17519,18 @@ async function launchFinalReviewWorker(
       requestId
     );
   }
-  const agentSessionId = testEntityId('as', `as_review_${suffix}`);
+  const launchId = testEntityId('as', `as_review_${suffix}`);
   const attemptId = testEntityId('attempt', `lease_${turn.id}`);
   const sandboxBindingRef = `lease-binding:${turn.id}`;
   const lineage = {
-    agentSessionId,
-    packageSnapshotId: `aepsnap_${turn.id}_${agentSessionId}`,
+    launchId,
+    packageSnapshotId: `aepsnap_${turn.id}_${launchId}`,
     requestId,
     threadId: turn.threadId,
     turnId: turn.id,
     workspaceId: workspaceIdForOwner(turn.owner),
   };
-  const prepared = prepare ? await prepare(coreDb, store, turn, agentSessionId) : undefined;
+  const prepared = prepare ? await prepare(coreDb, store, turn, launchId) : undefined;
   if (options.realNative) {
     if (!prepared || !turn.triggerActor)
       throw new Error('Real native setup requires its actual admitted agent setup and actor.');
@@ -17610,8 +17605,8 @@ async function launchFinalReviewWorker(
     const admitted = await native
       .admitTurn(entry, {
         attemptId,
-        agentSessionId,
-        candidateAgentSessionId: agentSessionId,
+        launchId,
+        candidateLaunchId: launchId,
       })
       .catch(async (error: unknown) => {
         await native.restore();
@@ -17626,7 +17621,7 @@ async function launchFinalReviewWorker(
       !actualLineage ||
       !actualToken ||
       !launchContext ||
-      actualLineage.agentSessionId !== agentSessionId ||
+      actualLineage.launchId !== launchId ||
       actualLineage.packageSnapshotId !== admitted.pkg.snapshotId
     ) {
       await admitted.cleanup();
@@ -17648,7 +17643,7 @@ async function launchFinalReviewWorker(
       coreDb,
       store,
       turn,
-      agentSessionId,
+      launchId,
       attemptId: admitted.attempt.attemptId,
       lineage: actualLineage,
       gateway: native.workerControlGateway,
@@ -17731,7 +17726,7 @@ async function launchFinalReviewWorker(
     executor,
     store,
     turn,
-    agentSessionId,
+    launchId,
     new Date().toISOString(),
     'Exercise worker closeout',
     {
@@ -17761,7 +17756,7 @@ async function launchFinalReviewWorker(
     coreDb,
     store,
     turn,
-    agentSessionId,
+    launchId,
     attemptId,
     lineage,
     gateway,
@@ -17973,7 +17968,7 @@ function coreHelperVerifySignature(
 async function coreHelperCredentialData(
   coreDb: CoreDb,
   turn: ReturnType<FsStore['getTurnById']>,
-  agentSessionId: string,
+  launchId: string,
   input: {
     material: string;
     helper?: unknown;
@@ -18022,7 +18017,7 @@ async function coreHelperCredentialData(
     vaultReferenceId: referenceId,
     ownerScope: 'workspace',
     workspaceId,
-    targetAgentSessionId: agentSessionId,
+    targetLaunchId: launchId,
     allowedInjectionPaths: [visibility],
     lifetime: 'agent-session',
     expiresAt: input.expiresAt ?? null,
@@ -18189,8 +18184,8 @@ describe('Core credential helpers through the actual App and durable fake-backen
     });
     const fixture = await launchFinalReviewWorker(
       'native-git-ingress',
-      async (coreDb, _store, turn, agentSessionId) => {
-        data = await coreHelperCredentialData(coreDb, turn, agentSessionId, {
+      async (coreDb, _store, turn, launchId) => {
+        data = await coreHelperCredentialData(coreDb, turn, launchId, {
           material: JSON.stringify(credential),
           requiredCapabilities: ['trusted-worker-inference-relay'],
           helper: { protocol: 'git', scheme: 'https', host: 'opaque-target', path: 'scope' },
@@ -18304,7 +18299,7 @@ describe('Core credential helpers through the actual App and durable fake-backen
       bridge.emit('connection', socket);
       await integration.ready;
       const capabilityCredential = 'C'.repeat(43);
-      integration.registerSessionLoopback(fixture.agentSessionId, {
+      integration.registerSessionLoopback(fixture.launchId, {
         capabilityCredential,
         inferenceCredential: 'I'.repeat(43),
       });
@@ -18325,7 +18320,7 @@ describe('Core credential helpers through the actual App and durable fake-backen
         },
       };
       // Direct future API: OLD transpiles the extra argument and ignores it, then returns real 404.
-      integration.bindTurnRouteTokens(fixture.agentSessionId, tokens, binding);
+      integration.bindTurnRouteTokens(fixture.launchId, tokens, binding);
       let publishedBytes = 0;
       let excluded = false;
       const capture = new NativeRuntimeCapture({
@@ -18395,7 +18390,7 @@ describe('Core credential helpers through the actual App and durable fake-backen
         expect.objectContaining({
           receiptId: JSON.parse(first.body).receiptId,
           attemptId: fixture.attemptId,
-          agentSessionId: fixture.agentSessionId,
+          launchId: fixture.launchId,
           exposureClass: 'guest-direct-bytes',
           exposureEndedAt: null,
         })
@@ -18406,7 +18401,7 @@ describe('Core credential helpers through the actual App and durable fake-backen
       expect(
         use?.grantId === data.grantId &&
           use?.vaultReferenceId === data.referenceId &&
-          use?.agentSessionId === fixture.agentSessionId &&
+          use?.launchId === fixture.launchId &&
           use?.outcome === 'succeeded' &&
           use?.materialVersion === 1
       ).toBe(true);
@@ -18491,20 +18486,20 @@ describe('Core credential helpers through the actual App and durable fake-backen
       const inflight = native(command);
       await vi.waitFor(() => expect(held !== undefined).toBe(true), { timeout: 10_000 });
       expect(receivedBytes).toBe(0);
-      expect(await integration.drainTurn(fixture.agentSessionId, 50)).toBe(1);
+      expect(await integration.drainTurn(fixture.launchId, 50)).toBe(1);
       const cut = await inflight;
       expect(cut.cut || cut.status >= 400).toBe(true);
       expect(cut.body.includes(password)).toBe(false);
       hold = false;
-      integration.clearTurnRouteTokens(fixture.agentSessionId);
-      integration.bindTurnRouteTokens(fixture.agentSessionId, tokens);
+      integration.clearTurnRouteTokens(fixture.launchId);
+      integration.bindTurnRouteTokens(fixture.launchId, tokens);
       const beforeUnbound = wire.length;
       const unbound = await native(command);
       expect(unbound.cut || unbound.status >= 400).toBe(true);
       expect(unbound.body.includes(password)).toBe(false);
       expect(wire.length).toBe(beforeUnbound);
-      integration.clearTurnRouteTokens(fixture.agentSessionId);
-      integration.bindTurnRouteTokens(fixture.agentSessionId, tokens, {
+      integration.clearTurnRouteTokens(fixture.launchId);
+      integration.bindTurnRouteTokens(fixture.launchId, tokens, {
         ...binding,
         registerCredentialValues: () => {
           throw new Error('Synthetic unavailable collector.');
@@ -18513,8 +18508,8 @@ describe('Core credential helpers through the actual App and durable fake-backen
       const unavailable = await native(command);
       expect(unavailable.cut || unavailable.status >= 400).toBe(true);
       expect(unavailable.body.includes(password)).toBe(false);
-      integration.clearTurnRouteTokens(fixture.agentSessionId);
-      integration.bindTurnRouteTokens(fixture.agentSessionId, tokens, binding);
+      integration.clearTurnRouteTokens(fixture.launchId);
+      integration.bindTurnRouteTokens(fixture.launchId, tokens, binding);
       const resolutions = resolve.mock.calls.length;
       await revokeVaultGrant(fixture.coreDb, { grantId: data.grantId });
       const revoked = await native(command);
@@ -18522,7 +18517,7 @@ describe('Core credential helpers through the actual App and durable fake-backen
       expect(revoked.body.includes(password)).toBe(false);
       expect(resolve.mock.calls.length).toBe(resolutions);
       const beforeClose = wire.length;
-      integration.destroySessionLoopback(fixture.agentSessionId);
+      integration.destroySessionLoopback(fixture.launchId);
       const closed = await native(command);
       expect(closed.status).toBe(401);
       expect(wire.length).toBe(beforeClose);
@@ -18758,20 +18753,20 @@ describe('Core credential helpers through the actual App and durable fake-backen
       const clusterUrl = `https://127.0.0.1:${kubeAddress.port}`;
       fixture = await launchFinalReviewWorker(
         'native-six',
-        async (coreDb, _store, turn, agentSessionId) => {
-          gitData = await coreHelperCredentialData(coreDb, turn, agentSessionId, {
+        async (coreDb, _store, turn, launchId) => {
+          gitData = await coreHelperCredentialData(coreDb, turn, launchId, {
             declarationId: 'native_git',
             material: JSON.stringify({ username: 'synthetic-user', password: gitPassword }),
             helper: { protocol: 'git', scheme: 'https', host: 'opaque-target', path: 'scope' },
           });
           vault = gitData.vault;
-          dockerData = await coreHelperCredentialData(coreDb, turn, agentSessionId, {
+          dockerData = await coreHelperCredentialData(coreDb, turn, launchId, {
             declarationId: 'native_docker',
             sharedVault: vault,
             material: JSON.stringify({ Username: 'synthetic-user', Secret: dockerSecret }),
             helper: { protocol: 'docker', serverUrl: registryAuthority },
           });
-          awsData = await coreHelperCredentialData(coreDb, turn, agentSessionId, {
+          awsData = await coreHelperCredentialData(coreDb, turn, launchId, {
             declarationId: 'native_aws',
             sharedVault: vault,
             material: JSON.stringify({
@@ -18782,7 +18777,7 @@ describe('Core credential helpers through the actual App and durable fake-backen
             }),
             helper: { protocol: 'aws' },
           });
-          kubeData = await coreHelperCredentialData(coreDb, turn, agentSessionId, {
+          kubeData = await coreHelperCredentialData(coreDb, turn, launchId, {
             declarationId: 'native_kubernetes',
             sharedVault: vault,
             material: JSON.stringify({
@@ -18795,7 +18790,7 @@ describe('Core credential helpers through the actual App and durable fake-backen
             }),
             helper: { protocol: 'kubernetes', apiVersion: 'client.authentication.k8s.io/v1' },
           });
-          googleData = await coreHelperCredentialData(coreDb, turn, agentSessionId, {
+          googleData = await coreHelperCredentialData(coreDb, turn, launchId, {
             declarationId: 'native_google',
             sharedVault: vault,
             material: JSON.stringify({
@@ -18811,7 +18806,7 @@ describe('Core credential helpers through the actual App and durable fake-backen
               subjectTokenType: googleTokenType,
             },
           });
-          sshData = await coreHelperCredentialData(coreDb, turn, agentSessionId, {
+          sshData = await coreHelperCredentialData(coreDb, turn, launchId, {
             declarationId: 'native_ssh',
             sharedVault: vault,
             material: sshMaterial,
@@ -18913,7 +18908,7 @@ describe('Core credential helpers through the actual App and durable fake-backen
       bridge.emit('connection', socket);
       await integration.ready;
       const capabilityCredential = 'D'.repeat(43);
-      integration.registerSessionLoopback(current.agentSessionId, {
+      integration.registerSessionLoopback(current.launchId, {
         capabilityCredential,
         inferenceCredential: 'J'.repeat(43),
       });
@@ -18933,7 +18928,7 @@ describe('Core credential helpers through the actual App and durable fake-backen
         capabilityToken: 'unused-six-capability',
         inferenceToken: 'unused-six-inference',
       };
-      integration.bindTurnRouteTokens(current.agentSessionId, tokens, binding);
+      integration.bindTurnRouteTokens(current.launchId, tokens, binding);
       const env = {
         ...baseEnv,
         OPENKIT_CREDENTIAL_HELPER_URL: new URL(
@@ -19125,7 +19120,7 @@ describe('Core credential helpers through the actual App and durable fake-backen
       });
       expect(google.code).toBe(0);
       expect(google.stdout === googleToken).toBe(true);
-      const agentSocket = await integration.openCredentialAgentSocket(current.agentSessionId);
+      const agentSocket = await integration.openCredentialAgentSocket(current.launchId);
       writeFileSync(join(root, 'ssh-public'), `ssh-ed25519 ${keyBlob} synthetic\n`);
       const sshEnv = { ...baseEnv, SSH_AUTH_SOCK: agentSocket };
       const identities = await run('ssh-add', ['-L'], sshEnv);
@@ -19171,7 +19166,7 @@ describe('Core credential helpers through the actual App and durable fake-backen
             (use) =>
               use.grantId === data.grantId &&
               use.vaultReferenceId === data.referenceId &&
-              use.agentSessionId === current.agentSessionId &&
+              use.launchId === current.launchId &&
               use.materialVersion === 1 &&
               use.outcome === 'succeeded' &&
               audits.some((audit) => audit.id === use.auditEventId)
@@ -19275,11 +19270,11 @@ describe('Core credential helpers through the actual App and durable fake-backen
       expect(revokedSign.code).toBeGreaterThan(0);
       expect(materialResolve.mock.calls.length).toBe(beforeDenied);
       const beforeBarrier = wire.length;
-      expect(await integration.drainTurn(current.agentSessionId, 50)).toBe(0);
+      expect(await integration.drainTurn(current.launchId, 50)).toBe(0);
       const barred = await run('ssh-add', ['-T', join(root, 'ssh-public')], sshEnv);
       expect(barred.code).toBeGreaterThan(0);
       expect(wire.length).toBe(beforeBarrier);
-      integration.destroySessionLoopback(current.agentSessionId);
+      integration.destroySessionLoopback(current.launchId);
       const closed = await run('ssh-add', ['-L'], sshEnv);
       expect(closed.code).toBeGreaterThan(0);
       expect(wire.length).toBe(beforeBarrier);
@@ -19329,8 +19324,8 @@ describe('Core credential helpers through the actual App and durable fake-backen
       const material = JSON.stringify(scenario.credential);
       const fixture = await launchFinalReviewWorker(
         `helper-${scenario.protocol}`,
-        async (coreDb, _store, turn, agentSessionId) => {
-          data = await coreHelperCredentialData(coreDb, turn, agentSessionId, {
+        async (coreDb, _store, turn, launchId) => {
+          data = await coreHelperCredentialData(coreDb, turn, launchId, {
             material,
             helper: scenario.helper,
           });
@@ -19421,7 +19416,7 @@ describe('Core credential helpers through the actual App and durable fake-backen
         await coreHelperRefused(
           await post(scenario.command, 'core-helper', {
             ...fixture.lineage,
-            agentSessionId: testEntityId('as', 'wrong-helper-session'),
+            launchId: testEntityId('as', 'wrong-helper-session'),
           }),
           ...scenario.privateValues
         );
@@ -19489,8 +19484,8 @@ describe('Core credential helpers through the actual App and durable fake-backen
       });
       const fixture = await launchFinalReviewWorker(
         `helper-expiry-${earlier}`,
-        async (coreDb, _store, turn, agentSessionId) => {
-          data = await coreHelperCredentialData(coreDb, turn, agentSessionId, {
+        async (coreDb, _store, turn, launchId) => {
+          data = await coreHelperCredentialData(coreDb, turn, launchId, {
             material,
             helper: { protocol: 'aws' },
             expiresAt: grantExpiry,
@@ -19598,8 +19593,8 @@ describe('Core credential helpers through the actual App and durable fake-backen
       });
       const fixture = await launchFinalReviewWorker(
         `helper-sign-${algorithm}-${flags}`,
-        async (coreDb, _store, turn, agentSessionId) => {
-          data = await coreHelperCredentialData(coreDb, turn, agentSessionId, {
+        async (coreDb, _store, turn, launchId) => {
+          data = await coreHelperCredentialData(coreDb, turn, launchId, {
             material,
             ssh: true,
           });
@@ -19712,7 +19707,7 @@ describe('Core credential helpers through the actual App and durable fake-backen
           const use = added[0]!;
           expect(use.vaultReferenceId === data.referenceId).toBe(true);
           expect(use.grantId === data.grantId).toBe(true);
-          expect(use.agentSessionId === fixture.agentSessionId).toBe(true);
+          expect(use.launchId === fixture.launchId).toBe(true);
           expect(use.outcome === 'succeeded').toBe(true);
           expect(use.materialVersion === 1).toBe(true);
           expect(use.planId).toBeTruthy();

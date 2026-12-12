@@ -8,7 +8,7 @@ CREATE TABLE `vault_grants` (
 	`reference_generation` integer CHECK (`reference_generation` > 0),
 	`subject_summary` text,
 	`target_agent_id` text,
-	`target_agent_session_id` text,
+	`target_launch_id` text,
 	`target_capability_id` text,
 	`allowed_injection_paths` text NOT NULL,
 	`lifetime` text NOT NULL,
@@ -102,7 +102,7 @@ CREATE TABLE `audit_events` (
 	`capability_call_id` text,
 	`request_id` text,
 	`agent_id` text,
-	`agent_session_id` text,
+	`launch_id` text,
 	`category` text NOT NULL,
 	`action` text NOT NULL,
 	`resource` text,
@@ -135,7 +135,7 @@ CREATE TABLE `capability_calls` (
 	`turn_id` text,
 	`item_id` text,
 	`agent_id` text,
-	`agent_session_id` text,
+	`launch_id` text,
 	`request_id` text,
 	`source_ids_json` text NOT NULL DEFAULT '[]',
 	`capability_id` text NOT NULL,
@@ -216,7 +216,7 @@ CREATE TABLE `control_turns` (
   `thread_id` text NOT NULL REFERENCES `control_threads` (`id`),
   `status` text NOT NULL CHECK (`status` IN ('Queued', 'Running', 'Waiting', 'Cancelling', 'Completed', 'Failed', 'Cancelled'))
     CHECK (`status` <> 'Cancelled' OR (json_type(`record_json`, '$.terminalReason') IS 'text' AND length(json_extract(`record_json`, '$.terminalReason')) > 0))
-    CHECK (json_type(`record_json`, '$.status') IS NULL AND json_type(`record_json`, '$.lifecycleState') IS NULL AND json_type(`record_json`, '$.agentSessionId') IS NULL),
+    CHECK (json_type(`record_json`, '$.status') IS NULL AND json_type(`record_json`, '$.lifecycleState') IS NULL AND json_type(`record_json`, '$.launchId') IS NULL),
   `schema_version` integer NOT NULL CHECK (`schema_version` = 1),
   `revision` integer NOT NULL CHECK (`revision` > 0),
   `record_json` text NOT NULL CHECK (json_valid(`record_json`))
@@ -254,7 +254,7 @@ CREATE TABLE `evidence_bundles` (
   `thread_id` text,
   `goal_id` text,
   `turn_id` text,
-  `agent_session_id` text,
+  `launch_id` text,
   `backend_type` text,
   `source_kind` text NOT NULL,
   `summary` text NOT NULL,
@@ -364,7 +364,7 @@ CREATE TABLE "pending_requests" (
   `kind` text NOT NULL,
   `requester_kind` text NOT NULL,
   `agent_id` text,
-  `agent_session_id` text,
+  `launch_id` text,
   `responsible_user_id` text NOT NULL,
   `state` text NOT NULL,
   `resolution` text,
@@ -470,7 +470,7 @@ CREATE TABLE `runtime_evidence` (
   `turn_id` text,
   `goal_id` text,
   `task_id` text,
-  `agent_session_id` text,
+  `launch_id` text,
   `backend_type` text,
   `backend_version` text,
   `placement` text NOT NULL,
@@ -575,7 +575,7 @@ CREATE TABLE `usage_records` (
 	`capability_call_id` text,
 	`request_id` text,
 	`agent_id` text,
-	`agent_session_id` text,
+	`launch_id` text,
 	`source_ids_json` text NOT NULL DEFAULT '[]',
 	`category` text NOT NULL,
 	`unit` text NOT NULL,
@@ -597,7 +597,7 @@ CREATE TABLE `vault_use_records` (
 	`grant_id` text,
 	`plan_id` text,
 	`receipt_id` text,
-	`agent_session_id` text,
+	`launch_id` text,
 	`capability_call_id` text,
 	`outcome` text NOT NULL,
 	`failure_code` text,
@@ -948,7 +948,7 @@ CREATE INDEX `resolved_agent_setups_agent_idx` ON `resolved_agent_setups` (`work
 --> statement-breakpoint
 CREATE INDEX `resolved_agent_setups_turn_idx` ON `resolved_agent_setups` (`workspace_id`,`turn_id`);
 --> statement-breakpoint
-CREATE INDEX `runtime_evidence_agent_session_idx` ON `runtime_evidence` (`workspace_id`, `agent_session_id`);
+CREATE INDEX `runtime_evidence_agent_launch_idx` ON `runtime_evidence` (`workspace_id`, `launch_id`);
 --> statement-breakpoint
 CREATE INDEX `runtime_evidence_phase_idx` ON `runtime_evidence` (`phase`, `outcome`);
 --> statement-breakpoint
@@ -970,7 +970,7 @@ CREATE INDEX `usage_records_capability_call_idx` ON `usage_records` (`capability
 --> statement-breakpoint
 CREATE INDEX `usage_records_workspace_idx` ON `usage_records` (`workspace_id`,`category`,`recorded_at`);
 --> statement-breakpoint
-CREATE INDEX `vault_use_records_actor_idx` ON `vault_use_records` (`agent_session_id`,`capability_call_id`);
+CREATE INDEX `vault_use_records_actor_idx` ON `vault_use_records` (`launch_id`,`capability_call_id`);
 --> statement-breakpoint
 CREATE INDEX `vault_use_records_owner_idx` ON `vault_use_records` (`owner_scope`,`workspace_id`,`outcome`);
 --> statement-breakpoint

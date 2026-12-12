@@ -1576,7 +1576,7 @@ function apply(
 function requireOriginalWorkspaceTurnOwner(
   db: WorkspaceDb,
   intent: ExecutionJournalIntent,
-  agentSessionId: string
+  launchId: string
 ): void {
   const { control, carriage, execution } = intent;
   if (
@@ -1599,12 +1599,8 @@ function requireOriginalWorkspaceTurnOwner(
     if (
       attempt.workspaceId !== db.workspaceId ||
       attempt.turnId !== execution.workId ||
-      attempt.agentSessionId !== agentSessionId ||
-      !isDeepStrictEqual(control.authorityRefs, [
-        execution.workId,
-        agentSessionId,
-        attempt.attemptId,
-      ])
+      attempt.launchId !== launchId ||
+      !isDeepStrictEqual(control.authorityRefs, [execution.workId, launchId, attempt.attemptId])
     )
       throw new Error('Workspace intent does not name the original Worker launch.');
     if (existing.length === 0) return;
@@ -1622,8 +1618,8 @@ function requireOriginalWorkspaceTurnOwner(
       attempt.phase !== 'open' ||
       attempt.turnId !== execution.workId ||
       attempt.workspaceId !== db.workspaceId ||
-      attempt.agentSessionId !== agentSessionId ||
-      prior.agentSessionId !== agentSessionId ||
+      attempt.launchId !== launchId ||
+      prior.launchId !== launchId ||
       !attempt.inputRef ||
       !control.inputRefs.includes(attempt.inputRef) ||
       carriage.bindingRef !== attempt.bindingRef ||
@@ -1862,7 +1858,7 @@ function requireNanoHostFinalCommitment(
                     lineage.workspaceId !== input.identity.workspaceId ||
                     lineage.threadId !== input.identity.threadId ||
                     lineage.turnId !== input.identity.turnId ||
-                    lineage.agentSessionId !== input.identity.agentSessionId ||
+                    lineage.launchId !== input.identity.launchId ||
                     lineage.packageSnapshotId !== input.identity.packageSnapshotId
                   )
                     return undefined;
@@ -1924,7 +1920,7 @@ function requireNanoHostMaterialization(
   const row = coreDb.sqlite
     .prepare(
       `SELECT attempt_id AS attemptId, phase FROM scheduler_execution_attempts
-      WHERE workspace_id=? AND thread_id=? AND turn_id=? AND agent_session_id=?
+      WHERE workspace_id=? AND thread_id=? AND turn_id=? AND launch_id=?
         AND input_ref=? AND binding_ref=?
       ORDER BY (phase = 'open') DESC LIMIT 1`
     )
@@ -1932,7 +1928,7 @@ function requireNanoHostMaterialization(
       workspaceId,
       threadId,
       turnId,
-      input.identity.agentSessionId,
+      input.identity.launchId,
       input.identity.packageSnapshotId,
       input.sandboxBindingRef
     ) as { attemptId: string; phase: string } | undefined;
@@ -1950,7 +1946,7 @@ function requireNanoHostMaterialization(
 /** Resolves only the granted submission retained by the current Core attempt owner. */
 function requireNanoHostRecoveryLease(core: CoreDb, attemptId: string) {
   const attempt = requireSchedulerExecutionAttempt(core, attemptId);
-  const { operationId, inputRef, bindingRef, agentSessionId } = attempt;
+  const { operationId, inputRef, bindingRef, launchId } = attempt;
   const grant =
     operationId &&
     readKernelSchedulerGrantInDb(
@@ -1958,9 +1954,9 @@ function requireNanoHostRecoveryLease(core: CoreDb, attemptId: string) {
       { owner: { kind: 'server' }, executionId: attempt.attemptId },
       operationId
     );
-  if (!grant || !grant.deadline || !inputRef || !bindingRef || !agentSessionId)
+  if (!grant || !grant.deadline || !inputRef || !bindingRef || !launchId)
     throw new ServerOwnerAdmissionError('recovery-required');
-  return { grant, attempt: { ...attempt, agentSessionId, inputRef, bindingRef } };
+  return { grant, attempt: { ...attempt, launchId, inputRef, bindingRef } };
 }
 
 /** Decides a recovery close only for the exact observation pinned by the Native opening. */
@@ -2705,8 +2701,8 @@ function applyNanoHostOwnerMutation(
           core.sqlite
             .prepare(`SELECT 1 FROM scheduler_execution_attempts
             WHERE attempt_id<>? AND phase<>'closed' AND
-              (turn_id=? OR agent_session_id=? OR binding_ref=?) LIMIT 1`)
-            .get(attempt.attemptId, attempt.turnId, attempt.agentSessionId, attempt.bindingRef)
+              (turn_id=? OR launch_id=? OR binding_ref=?) LIMIT 1`)
+            .get(attempt.attemptId, attempt.turnId, attempt.launchId, attempt.bindingRef)
         )
           throw new ControlProductPreconditionError();
         return withCurrentPeerRead(
@@ -2719,7 +2715,7 @@ function applyNanoHostOwnerMutation(
                 const pkg = findNamedAgentEnvironmentPackageSnapshot(
                   workspace,
                   attempt.workspaceId,
-                  session.agentSessionId,
+                  session.launchId,
                   session.packageSnapshotId
                 );
                 if (
@@ -2836,7 +2832,7 @@ function applyNanoHostOwnerMutation(
                       evidence.phase === 'teardown' &&
                       evidence.id === workerBackendTeardownEvidenceId(session.packageSnapshotId) &&
                       evidence.turnId === attempt.turnId &&
-                      evidence.agentSessionId === session.agentSessionId &&
+                      evidence.launchId === session.launchId &&
                       evidence.outcome === 'succeeded' &&
                       evidence.completedAt === session.physicalCleanedAt
                   )
@@ -2888,7 +2884,7 @@ function applyNanoHostOwnerMutation(
               ...admitted,
               // The Native dispatcher joins the two owners without an M6-to-M4 dependency.
               pinOriginalReservation(binding) {
-                if (!binding.currentAgentSessionId || !binding.currentThreadId)
+                if (!binding.reservationLaunchId || !binding.currentThreadId)
                   throw new ControlProductPreconditionError();
                 try {
                   pinNanoHostOriginalReservation({ sqlite }, coreDb, {
@@ -2896,7 +2892,7 @@ function applyNanoHostOwnerMutation(
                     incarnationId: reservation.incarnationId,
                     sandboxId: reservation.sandboxId,
                     workspaceId: binding.workspaceId,
-                    agentSessionId: binding.currentAgentSessionId,
+                    launchId: binding.reservationLaunchId,
                     threadId: binding.currentThreadId,
                     runtimeTargetId: binding.runtimeTargetId,
                     attachment: {
@@ -3033,7 +3029,7 @@ function requestLanes(owner: OwnedDatabase, request: WriteCommand): ReadonlySet<
     case 'worker-control-heartbeat':
     case 'worker-control-final-status':
       lanes.add(request.input.lineage.turnId);
-      lanes.add(`session:${request.input.lineage.agentSessionId}`);
+      lanes.add(`session:${request.input.lineage.launchId}`);
       break;
     case 'core-journal':
       if (request.input.kind === 'idle-delete-result') {
@@ -3069,7 +3065,7 @@ function requestLanes(owner: OwnedDatabase, request: WriteCommand): ReadonlySet<
         lanes.add('security-containment');
         if (request.input.kind === 'containment-intent') {
           lanes.add(request.input.lineage.turnId);
-          lanes.add(`session:${request.input.lineage.agentSessionId}`);
+          lanes.add(`session:${request.input.lineage.launchId}`);
         }
       } else if (request.input.kind === 'image-abandon' || request.input.kind === 'image-result') {
         if (!owner.scopeDb) throw new ControlProductPreconditionError();
@@ -3110,7 +3106,7 @@ function requestLanes(owner: OwnedDatabase, request: WriteCommand): ReadonlySet<
     case 'nanohost-owner':
       if (request.mutation.kind === 'backend-session-materialize') {
         lanes.add(request.mutation.input.lineage.turnId);
-        lanes.add(`session:${request.mutation.input.identity.agentSessionId}`);
+        lanes.add(`session:${request.mutation.input.identity.launchId}`);
       } else if (
         request.mutation.kind === 'backend-session' ||
         request.mutation.kind === 'recovery-classification' ||
@@ -3121,7 +3117,7 @@ function requestLanes(owner: OwnedDatabase, request: WriteCommand): ReadonlySet<
         const session = getWorkerBackendSession({ sqlite: owner.sqlite }, attemptId);
         if (session) {
           lanes.add(session.turnId);
-          lanes.add(`session:${session.agentSessionId}`);
+          lanes.add(`session:${session.launchId}`);
         }
       }
       break;
@@ -3136,12 +3132,9 @@ function requestLanes(owner: OwnedDatabase, request: WriteCommand): ReadonlySet<
     case 'nanohost-first-submission':
     case 'nanohost-terminal-release': {
       const core = requireCurrentKernelOpening(owner, request.openingRequestId);
-      const { turnId, agentSessionId } = requireSchedulerExecutionAttempt(
-        core,
-        request.input.attemptId
-      );
+      const { turnId, launchId } = requireSchedulerExecutionAttempt(core, request.input.attemptId);
       lanes.add(turnId);
-      if (agentSessionId) lanes.add(`session:${agentSessionId}`);
+      if (launchId) lanes.add(`session:${launchId}`);
       break;
     }
     case 'execution-attempt': {
@@ -3221,15 +3214,15 @@ function requestLanes(owner: OwnedDatabase, request: WriteCommand): ReadonlySet<
       if (isUserPolicyCommand(input)) break;
       const addCall = (callId: string) => {
         const call = owner.sqlite
-          .prepare('SELECT turn_id, agent_session_id FROM capability_calls WHERE call_id=?')
+          .prepare('SELECT turn_id, launch_id FROM capability_calls WHERE call_id=?')
           .get(callId) as
           | {
               turn_id: string | null;
-              agent_session_id: string | null;
+              launch_id: string | null;
             }
           | undefined;
         if (call?.turn_id) lanes.add(call.turn_id);
-        if (call?.agent_session_id) lanes.add(`session:${call.agent_session_id}`);
+        if (call?.launch_id) lanes.add(`session:${call.launch_id}`);
       };
       if (
         input.kind === 'finish' ||
@@ -3243,7 +3236,7 @@ function requestLanes(owner: OwnedDatabase, request: WriteCommand): ReadonlySet<
       if (input.kind === 'participant-audit') {
         if (input.event.capabilityCallId) addCall(input.event.capabilityCallId);
         if (input.event.turnId) lanes.add(input.event.turnId);
-        if (input.event.agentSessionId) lanes.add(`session:${input.event.agentSessionId}`);
+        if (input.event.launchId) lanes.add(`session:${input.event.launchId}`);
         const process = input.event.policyInvocation?.subject.process;
         if (process) lanes.add(process.turnId);
         break;
@@ -3271,8 +3264,8 @@ function requestLanes(owner: OwnedDatabase, request: WriteCommand): ReadonlySet<
                           input.decision.contextSummary)
                         : input;
       if (typeof context?.turnId === 'string') lanes.add(context.turnId);
-      if (context && 'agentSessionId' in context && typeof context.agentSessionId === 'string')
-        lanes.add(`session:${context.agentSessionId}`);
+      if (context && 'launchId' in context && typeof context.launchId === 'string')
+        lanes.add(`session:${context.launchId}`);
       break;
     }
     case 'journal':
@@ -4000,7 +3993,7 @@ const transactionHandlers: {
                     !proof?.retainedStorage ||
                     !attempt.inputRef ||
                     attempt.backendId !== 'nanohost' ||
-                    !attempt.agentSessionId ||
+                    !attempt.launchId ||
                     attempt.workspaceId !== reservation.workspaceId ||
                     attempt.threadId !== reservation.threadId ||
                     attempt.turnId !== reservation.turnId
@@ -4019,7 +4012,7 @@ const transactionHandlers: {
                     workLifecycleOwner.admitTurn(workspace.sqlite, {
                       ...reservation,
                       launch: {
-                        launchId: attempt.agentSessionId,
+                        launchId: attempt.launchId,
                         packageSnapshotId: attempt.inputRef,
                         retainedStorage: proof.retainedStorage,
                       },
@@ -5222,7 +5215,7 @@ const transactionHandlers: {
     const row = request.input;
     sqlite
       .prepare(`INSERT INTO worker_control_rejected_evidence (
-    rejection_id, workspace_id, thread_id, turn_id, agent_session_id,
+    rejection_id, workspace_id, thread_id, turn_id, launch_id,
     package_snapshot_id, request_id, route, operation, error_code,
     http_status, message, rejected_at
   ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
@@ -5231,7 +5224,7 @@ const transactionHandlers: {
         row.workspaceId,
         row.threadId,
         row.turnId,
-        row.agentSessionId,
+        row.launchId,
         row.packageSnapshotId,
         row.requestId,
         row.route,
@@ -5305,7 +5298,7 @@ const transactionHandlers: {
     const pkg = findNamedAgentEnvironmentPackageSnapshot(
       owner.scopeDb,
       input.workspaceId,
-      input.agentSessionId,
+      input.launchId,
       input.packageSnapshotId
     )?.snapshot;
     if (

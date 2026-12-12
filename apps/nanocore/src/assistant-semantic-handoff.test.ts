@@ -854,7 +854,7 @@ describe('Assistant semantic Task handoff', () => {
       expect(receiving.id).not.toBe(f.thread.id);
       const worker = f.store.getTurnById(admission!.turnId);
       expect(worker).toMatchObject({ agentId: f.selected.manifest.id, status: 'pending' });
-      expect(worker.agentSessionId ?? null).toBeNull();
+      expect(worker.launchId ?? null).toBeNull();
       // Receiving work must be usable by the existing query-scoped evidence owner after reopen.
       expect.soft(isThreadId(receiving.id)).toBe(true);
       expect.soft(isTurnId(worker.id)).toBe(true);
@@ -913,7 +913,7 @@ describe('Assistant semantic Task handoff', () => {
         reopened,
         getWorkerCheckpoint(f.workspaceDb, f.workspace.id, receiving.id, worker.id)!,
         {
-          agentSessionId: allocateEntityId('as'),
+          launchId: allocateEntityId('as'),
           workerRequest: originalInput,
           requestId: admission!.requestId,
           workspaceId: f.workspace.id,
@@ -974,7 +974,7 @@ describe('Assistant semantic Task handoff', () => {
             f.workspaceDb,
             reopened,
             getWorkerCheckpoint(f.workspaceDb, f.workspace.id, receiving.id, worker.id)!,
-            { ...sourceBinding, agentSessionId: allocateEntityId('as') },
+            { ...sourceBinding, launchId: allocateEntityId('as') },
             f.fileAdmission
           )
         ).resolves.toMatchObject({ knowledgeSelectionInput: prepared.knowledgeSelectionInput });

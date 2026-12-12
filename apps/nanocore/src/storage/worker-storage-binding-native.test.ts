@@ -29,7 +29,7 @@ it('P2/SC-36: holds an unproved Volume across reopen while disjoint V1 can proce
     targets: [{ target: '/workspace' }],
   };
   const factsFor = (scope: string) => ({
-    agentSessionId: `session-${scope}`,
+    launchId: `session-${scope}`,
     authorizeContributor: () => true,
     deploymentId: 'fixture-deployment',
     expectedRevision: 1,
@@ -134,10 +134,10 @@ it('P2/SC-36: holds an unproved Volume across reopen while disjoint V1 can proce
       { sqlite },
       { ...attachment, cleanupProved: true, expectedRevision: retained.revision, now: held.now }
     );
-    expect(idle).toMatchObject({ currentAgentSessionId: null, state: 'idle' });
+    expect(idle).toMatchObject({ reservationLaunchId: null, state: 'idle' });
     const successorFacts = {
       ...held,
-      agentSessionId: 'session-successor',
+      launchId: 'session-successor',
       expectedRevision: idle.revision,
       threadId: 'thread-successor',
     };
@@ -163,7 +163,7 @@ it('P2/SC-36: holds an unproved Volume across reopen while disjoint V1 can proce
     );
     expect(successor).toMatchObject({
       attachmentGeneration: retained.attachmentGeneration + 1,
-      currentAgentSessionId: successorFacts.agentSessionId,
+      reservationLaunchId: successorFacts.launchId,
       state: 'attached',
       targets: retained.targets,
     });

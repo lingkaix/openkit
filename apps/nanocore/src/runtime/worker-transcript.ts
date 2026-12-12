@@ -330,7 +330,7 @@ export function prepareWorkerArtifact(input: {
   if (
     !sourceTurn ||
     sourceAgentId !== environmentPackage.agent.agentId ||
-    launchForTurn(workspaceDb.sqlite, sourceTurn) !== environmentPackage.scope.agentSessionId
+    launchForTurn(workspaceDb.sqlite, sourceTurn) !== environmentPackage.scope.launchId
   ) {
     throw transcriptError('recovery_required', 'The canonical source Turn assignment is invalid.');
   }
@@ -525,7 +525,7 @@ function matchesPackageLineage(
     record.workspaceId === environmentPackage.scope.workspaceId &&
     record.threadId === environmentPackage.scope.threadId &&
     record.turnId === environmentPackage.scope.turnId &&
-    record.agentSessionId === environmentPackage.scope.agentSessionId &&
+    record.launchId === environmentPackage.scope.launchId &&
     record.packageSnapshotId === environmentPackage.snapshotId &&
     (record.requestId ?? null) === (environmentPackage.scope.requestId ?? null)
   );

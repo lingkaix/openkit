@@ -318,7 +318,7 @@ describe('MCP changed-definition exposure through real Core and native capture',
         });
         expect(packageB.scope).toMatchObject({ workspaceId, threadId, turnId: turnB.id });
         expect(store.getTurnLineage(store.getTurnById(turnB.id))?.launchId).toBe(
-          packageB.scope.agentSessionId
+          packageB.scope.launchId
         );
         const listB = await taskApp.request('/api/worker-capabilities/mcp/echo', {
           method: 'POST',

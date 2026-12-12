@@ -51,7 +51,7 @@ export const capabilityCalls = sqliteTable(
     /** Agent lineage when available. */
     agentId: text('agent_id'),
     /** AgentSession lineage when available. */
-    agentSessionId: text('agent_session_id'),
+    launchId: text('launch_id'),
     /** Agent Environment Package snapshot that authorized the call. */
     packageSnapshotId: text('package_snapshot_id'),
     /** Schema snapshot used to validate a schema-bound call. */
@@ -137,7 +137,7 @@ export const usageRecords = sqliteTable(
     /** Agent lineage when available. */
     agentId: text('agent_id'),
     /** AgentSession lineage when available. */
-    agentSessionId: text('agent_session_id'),
+    launchId: text('launch_id'),
     /** Immutable responsible-user attribution for this measurement. */
     responsibleUserId: text('responsible_user_id'),
     /** Workspace data source ids attributed to this measurement. */

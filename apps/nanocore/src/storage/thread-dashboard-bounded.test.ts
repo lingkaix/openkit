@@ -248,7 +248,7 @@ it('projects only the last recorded environment observation and admitted model w
       turnId: turn.id,
       goalId: null,
       taskId: null,
-      agentSessionId: null,
+      launchId: null,
       backendType: 'private-backend-marker',
       backendVersion: null,
       placement: 'local' as const,
@@ -550,7 +550,7 @@ it('uses the exact retained package model preference and refuses a package from 
         agentId: pkg.agent.agentId,
       }
     );
-    admitTestWorkerTurn(f.store, queued, pkg.scope.agentSessionId, {
+    admitTestWorkerTurn(f.store, queued, pkg.scope.launchId, {
       environmentPackageSnapshotId: pkg.snapshotId,
     });
     const result = await f.read();

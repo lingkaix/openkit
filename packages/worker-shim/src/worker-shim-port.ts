@@ -11,7 +11,7 @@ export interface WorkerShimSession {
 export interface WorkerShimStart {
   readonly workerId: string;
   readonly adapterId: string;
-  readonly agentSessionId: string;
+  readonly launchId: string;
   readonly workSlotRef: string;
   readonly resume: { readonly locator: string; readonly digest: string } | null;
 }

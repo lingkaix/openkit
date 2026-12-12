@@ -79,7 +79,7 @@ export const controlTurns = sqliteTable(
     ),
     check(
       'control_turns_metadata_check',
-      sql`json_type(${table.recordJson}, '$.status') IS NULL AND json_type(${table.recordJson}, '$.lifecycleState') IS NULL AND json_type(${table.recordJson}, '$.agentSessionId') IS NULL`
+      sql`json_type(${table.recordJson}, '$.status') IS NULL AND json_type(${table.recordJson}, '$.lifecycleState') IS NULL AND json_type(${table.recordJson}, '$.launchId') IS NULL`
     ),
     uniqueIndex('control_turns_active_thread_idx')
       .on(table.threadId)

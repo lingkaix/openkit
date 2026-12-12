@@ -100,7 +100,7 @@ export async function prepareCapturedPendingCall(input: {
       snapshotId: record.packageDigest ?? '',
       scope: {
         workspaceId: record.workspaceId,
-        agentSessionId: record.agentSessionId ?? '',
+        launchId: record.launchId ?? '',
         triggerActor: { kind: 'user' as const, id: input.actor.userId },
       },
       agent: { agentId: record.agentId ?? '' },
@@ -172,7 +172,7 @@ export async function admitCapturedPendingCall(
     threadId: record.threadId,
     turnId: record.raisingTurnId,
     agentId: record.agentId,
-    agentSessionId: record.agentSessionId,
+    launchId: record.launchId,
     packageSnapshotId: record.packageDigest,
     schemaSnapshotId: record.schemaSnapshotId,
     authorityActor: { kind: 'user', id: record.responsibleUserId },
@@ -558,7 +558,7 @@ function credentialsStillValid(
         {
           environmentPackage: {
             snapshotId: record.packageDigest ?? '',
-            scope: { workspaceId: record.workspaceId, agentSessionId: record.agentSessionId ?? '' },
+            scope: { workspaceId: record.workspaceId, launchId: record.launchId ?? '' },
             agent: { agentId: record.agentId ?? '' },
           },
           operation: 'mcp.call-tool',

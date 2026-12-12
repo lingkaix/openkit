@@ -35,7 +35,7 @@ async function fixture() {
   const executor = new WorkerGovernanceTurnExecutor({ backend });
   const input = {
     agentSetup: createTestAgentSetup(),
-    freshAgentSessionId: 'as_01890f3e-0000-7000-8000-000000000001',
+    freshLaunchId: 'as_01890f3e-0000-7000-8000-000000000001',
     requestId: 'worker-identity-boundary',
     turn,
     turnInput: 'Prepare one Worker',
@@ -55,7 +55,7 @@ describe('Worker identity admission', () => {
   ])('refuses an invalid reserved identity before the first backend contact: %s', async (id) => {
     const f = await fixture();
     await expect(
-      f.executor.prepareLaunchForTurn(f.store, { ...f.input, freshAgentSessionId: id })
+      f.executor.prepareLaunchForTurn(f.store, { ...f.input, freshLaunchId: id })
     ).rejects.toMatchObject({
       code: 'recovery_required',
       message: 'The reserved AgentSession identity is invalid.',
@@ -82,14 +82,14 @@ describe('private Worker HTTP lineage', () => {
     workspaceId: `ws_${uuid}`,
     threadId: `th_${uuid}`,
     turnId: `tu_${uuid}`,
-    agentSessionId: `as_${uuid}`,
+    launchId: `as_${uuid}`,
     packageSnapshotId: 'opaque-package',
   };
   it.each([
     ['workspaceId', 'ws'],
     ['threadId', 'th'],
     ['turnId', 'tu'],
-    ['agentSessionId', 'as'],
+    ['launchId', 'as'],
   ] as const)('validates the named %s before route authority lookup', (field, kind) => {
     expect(WorkerControlLineageRequestSchema.safeParse(lineage).success).toBe(true);
     for (const invalid of [

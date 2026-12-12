@@ -188,7 +188,7 @@ export interface ResolveAgentEnvironmentPackageInput {
   /** Complete manifest and provider selection resolved before materialization. */
   agentSetup: ResolvedAgentSetup;
   /** AgentSession id that the package will govern. */
-  agentSessionId: string;
+  launchId: string;
   /** Exact preparation snapshot for an ordered same-Turn successor. */
   packageSnapshotId?: string;
   /** Container backend target for the package. */
@@ -375,7 +375,7 @@ function parseAgentEnvironmentPlanningFields(
 function physicalThreadAccess(
   input: Pick<
     ResolveAgentEnvironmentPackageInput,
-    'coreDb' | 'readRuntimeConfig' | 'turn' | 'agentSessionId'
+    'coreDb' | 'readRuntimeConfig' | 'turn' | 'launchId'
   >,
   agentId: string,
   userId: string | null
@@ -437,7 +437,7 @@ function physicalThreadAccess(
       kind: 'agent' as const,
       userId: responsible,
       agentId,
-      processId: input.agentSessionId,
+      processId: input.launchId,
     };
     return {
       network: isThreadVisible(store, thread, responsible, false, 'network.egress', actor),
@@ -543,7 +543,7 @@ function resolveOpenShellAgentEnvironmentPackage(
         workspaceCatalog: input.workspaceMcpServerCatalog ?? { schemaVersion: 1, servers: [] },
       })
     : input.workspaceMcpServerCatalog;
-  const snapshotId = input.packageSnapshotId ?? `aepsnap_${input.turn.id}_${input.agentSessionId}`;
+  const snapshotId = input.packageSnapshotId ?? `aepsnap_${input.turn.id}_${input.launchId}`;
   const physical = physicalThreadAccess(input, agent.agentId, responsibleUserId);
   const publicGrants = physical.network
     ? sandboxAccess.network.filter(
@@ -567,7 +567,7 @@ function resolveOpenShellAgentEnvironmentPackage(
             input.coreDb,
             {
               ...lineage,
-              agentSessionId: input.agentSessionId,
+              launchId: input.launchId,
               packageSnapshotId: snapshotId,
             },
             'runtime.launch',
@@ -595,11 +595,9 @@ function resolveOpenShellAgentEnvironmentPackage(
     input.workerStorageWorkSlotRef ??
     workerStorageDefaultWorkSlotRef(workspaceIdForOwner(input.turn.owner), input.turn.threadId);
   const workingDirectory = `${workspaceRoot}/worktrees/${workSlotRef}`;
-  const packageId = `aepkg_${input.turn.id}_${input.agentSessionId}`;
+  const packageId = `aepkg_${input.turn.id}_${input.launchId}`;
   const createdAt = input.createdAt ?? new Date().toISOString();
-  const { packagePath: workerPackagePath, contextRoot } = workerSessionInputPaths(
-    input.agentSessionId
-  );
+  const { packagePath: workerPackagePath, contextRoot } = workerSessionInputPaths(input.launchId);
   const runtimeProvenanceRequired = requiredCapabilities.includes(
     WORKER_RUNTIME_PROVENANCE_FEATURE
   );
@@ -648,7 +646,7 @@ function resolveOpenShellAgentEnvironmentPackage(
     manifest.runtime.adapter,
     workspaceIdForOwner(input.turn.owner),
     input.coreDb?.dataRoot,
-    input.agentSessionId,
+    input.launchId,
     input.turn.skillSelections
   );
   const capturePaths = workerTurnCapturePaths(
@@ -667,7 +665,7 @@ function resolveOpenShellAgentEnvironmentPackage(
   const preparedContextPackage = input.preparedContextPackage
     ? requirePreparedWorkerContextPackage(
         input.turn,
-        input.agentSessionId,
+        input.launchId,
         input.workspaceRoots,
         input.preparedContextPackage
       )
@@ -709,7 +707,7 @@ function resolveOpenShellAgentEnvironmentPackage(
   ];
   const credentialArtifacts = resolveWorkerCredentialDeclarations({
     agentId: agent.agentId,
-    agentSessionId: input.agentSessionId,
+    launchId: input.launchId,
     declarations: physical.vault ? sandboxAccess.credentialDeclarations : [],
     ...(input.coreDb ? { coreDb: input.coreDb } : {}),
     now: () => createdAt,
@@ -749,7 +747,7 @@ function resolveOpenShellAgentEnvironmentPackage(
         workspaceId: workspaceIdForOwner(input.turn.owner),
         threadId: input.turn.threadId,
         turnId: input.turn.id,
-        agentSessionId: input.agentSessionId,
+        launchId: input.launchId,
         triggerActor,
         requestId: input.requestId ?? null,
       },
@@ -1173,7 +1171,7 @@ function sha256Digest(value: string): string {
  */
 function requirePreparedWorkerContextPackage(
   turn: Turn,
-  agentSessionId: string,
+  launchId: string,
   workspaceRoots: readonly MaterializedWorkspaceRoot[],
   contextPackage: PreparedWorkerContextPackage
 ): PreparedWorkerContextPackage {
@@ -1187,7 +1185,7 @@ function requirePreparedWorkerContextPackage(
     root.id !== expectedId ||
     root.sourceKind !== 'materialized-dir' ||
     root.access !== 'read-only' ||
-    root.workerPath !== workerSessionInputPaths(agentSessionId).contextRoot
+    root.workerPath !== workerSessionInputPaths(launchId).contextRoot
   ) {
     throw new Error(`Prepared Context Package root does not match worker Turn ${turn.id}.`);
   }
@@ -1315,7 +1313,7 @@ export function assertRunSkillSelectionsIncluded(
  * @param adapter Runtime adapter that will consume the supply.
  * @param workspaceId Workspace owning the Skill catalog.
  * @param dataRoot Core data root containing the catalog.
- * @param agentSessionId Exact AgentSession identity owning the supply input paths.
+ * @param launchId Exact AgentSession identity owning the supply input paths.
  * @param runSelections Exact run input from the canonical Turn, without any catalog mutation.
  * @returns Catalog-resolved Skill supply entries.
  * @throws DeterministicAgentPreparationError when the adapter has no declared filesystem Skill form.
@@ -1326,7 +1324,7 @@ function resolveWorkerSkillSupply(
   adapter: string,
   workspaceId: string,
   dataRoot: string | undefined,
-  agentSessionId: string,
+  launchId: string,
   runSelections: z.infer<typeof TurnSchema>['skillSelections']
 ) {
   assertRunSkillSelectionsIncluded(skills, runSelections);
@@ -1339,7 +1337,7 @@ function resolveWorkerSkillSupply(
     .filter(([, forms]) => forms.includes('skill-filesystem-copy'))
     .map(([id]) => id);
   const catalog = loadWorkspaceResourceCatalog(dataRoot, workspaceId);
-  const { supplyRoot } = workerSessionInputPaths(agentSessionId);
+  const { supplyRoot } = workerSessionInputPaths(launchId);
   const selected = skills.map((skill) => {
     const skillId = skill.id;
     const entry = catalog.skills.entries.find((item) => item.id === skillId);
@@ -1488,7 +1486,7 @@ interface ResolveWorkerCredentialDeclarationsInput {
   /** Agent receiving the credential injection. */
   readonly agentId: string;
   /** AgentSession receiving the credential injection. */
-  readonly agentSessionId: string;
+  readonly launchId: string;
   /** Core database that stores vault metadata and injection records. */
   readonly coreDb?: CoreDb;
   /** Credential declarations requested for this package. */
@@ -1588,7 +1586,7 @@ function resolveWorkerCredentialDeclarations(
             coreDb,
             {
               ...turnLineage,
-              agentSessionId: input.agentSessionId,
+              launchId: input.launchId,
               packageSnapshotId: input.packageSnapshotId,
             },
             'vault.use',
@@ -1598,7 +1596,7 @@ function resolveWorkerCredentialDeclarations(
       input.credentialResolution === 'materialize'
         ? listSchedulerExecutionAttemptsForTurn(coreDb, turnLineage).filter(
             (lease) =>
-              lease.agentSessionId === input.agentSessionId &&
+              lease.launchId === input.launchId &&
               lease.inputRef === input.packageSnapshotId &&
               !isSchedulerExecutionBusyRefusal(lease)
           )
@@ -1700,7 +1698,7 @@ function resolveWorkerCredentialDeclarations(
         declaration.visibility === 'runtime-file' && declaration.id !== 'security_honey_inbound'
           ? null
           : await createVaultUseAuditedBackend({
-              agentSessionId: input.agentSessionId,
+              launchId: input.launchId,
               backend: vaultBackend,
               db: coreDb,
               grantId: grant.grantId,
@@ -1746,7 +1744,7 @@ function resolveWorkerCredentialDeclarations(
         );
       }
       input.credentialReceiptSink?.({
-        agentSessionId: input.agentSessionId,
+        launchId: input.launchId,
         backendSummary: injection.backendSummary,
         expiresAt: grant.expiresAt,
         grantId: grant.grantId,

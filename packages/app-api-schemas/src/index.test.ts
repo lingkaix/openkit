@@ -1830,7 +1830,7 @@ describe('app api schemas', () => {
             grantId: 'grant_00000000-0000-7c9a-b1a6-5332fc0a70f3',
             planId: null,
             receiptId: null,
-            agentSessionId: null,
+            launchId: null,
             capabilityCallId: null,
             outcome: 'succeeded',
             failureCode: null,
@@ -1856,7 +1856,7 @@ describe('app api schemas', () => {
             grantId: null,
             planId: null,
             receiptId: null,
-            agentSessionId: null,
+            launchId: null,
             capabilityCallId: null,
             outcome: 'succeeded',
             failureCode: null,
@@ -2121,7 +2121,7 @@ describe('app api schemas', () => {
           turnId: 'tu_00000000-0000-77e3-bfde-66477d556f64',
           itemId: 'it_00000000-0000-7d53-9abb-fba003a3df39',
           agentId: 'assistant',
-          agentSessionId: 'as_00000000-0000-78be-889a-02eee50dd060',
+          launchId: 'as_00000000-0000-78be-889a-02eee50dd060',
           packageSnapshotId: 'aepsnap_demo',
           runtimeOriginRef: `rto_${'a'.repeat(24)}`,
           runtimeCacheLineageRef: `rcl_${'b'.repeat(24)}`,
@@ -2149,7 +2149,7 @@ describe('app api schemas', () => {
           turnId: 'tu_00000000-0000-77e3-bfde-66477d556f64',
           itemId: 'it_00000000-0000-7d53-9abb-fba003a3df39',
           agentId: 'assistant',
-          agentSessionId: 'as_00000000-0000-78be-889a-02eee50dd060',
+          launchId: 'as_00000000-0000-78be-889a-02eee50dd060',
           sourceIds: ['repo_default'],
           requestId,
           capabilityCallId: 'cap_00000000-0000-7d4f-884e-ab4fdf8dc968',
@@ -2213,7 +2213,7 @@ describe('app api schemas', () => {
       threadId: 'th_00000000-0000-7000-8000-000000000001',
       goalId: 'goal_demo',
       turnId: 'tu_00000000-0000-77e3-bfde-66477d556f64',
-      agentSessionId: null,
+      launchId: null,
       backendType: null,
       sourceKind: 'workspace-apply-result',
       summary: 'Workspace apply evidence is ready for review.',
@@ -2285,7 +2285,7 @@ describe('app api schemas', () => {
       turnId: 'tu_00000000-0000-77e3-bfde-66477d556f64',
       goalId: 'goal_demo',
       taskId: 'task_demo',
-      agentSessionId: 'as_00000000-0000-78be-889a-02eee50dd060',
+      launchId: 'as_00000000-0000-78be-889a-02eee50dd060',
       backendType: 'openshell',
       backendVersion: null,
       placement: 'local',
@@ -3029,7 +3029,7 @@ describe('app api schemas', () => {
         workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
         threadId: 'th_00000000-0000-7000-8000-000000000001',
         turnId: 'tu_00000000-0000-77e3-bfde-66477d556f64',
-        agentSessionId: 'as_00000000-0000-7860-9e37-d1a60b30c856',
+        launchId: 'as_00000000-0000-7860-9e37-d1a60b30c856',
       },
       agent: {
         agentId: 'agent_codex',
@@ -3045,7 +3045,7 @@ describe('app api schemas', () => {
       workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
       turnId: 'tu_00000000-0000-77e3-bfde-66477d556f64',
       threadId: 'th_00000000-0000-7000-8000-000000000001',
-      agentSessionId: 'as_00000000-0000-7860-9e37-d1a60b30c856',
+      launchId: 'as_00000000-0000-7860-9e37-d1a60b30c856',
       agentId: 'agent_codex',
       packageId: 'aepkg_1',
       runtimeKind: 'coder',
@@ -3231,12 +3231,12 @@ describe('app api schemas', () => {
   });
 
   it('keeps AgentSession identity out of ordinary Action Center schemas', () => {
-    expect(appApiSchemas.HumanAttentionRowSchema.shape).not.toHaveProperty('agentSessionId');
+    expect(appApiSchemas.HumanAttentionRowSchema.shape).not.toHaveProperty('launchId');
     expect(appApiSchemas.WorkerControlRejectionHumanAttentionSourceSchema.shape).not.toHaveProperty(
-      'agentSessionId'
+      'launchId'
     );
     expect(appApiSchemas.ExecutionAttemptHumanAttentionSourceSchema.shape).not.toHaveProperty(
-      'agentSessionId'
+      'launchId'
     );
   });
 
@@ -3249,7 +3249,7 @@ describe('app api schemas', () => {
       items: [],
       status: 'running' as const,
       error: null,
-      agentSessionId: 'as_00000000-0000-7271-8ba3-bea82b217022',
+      launchId: 'as_00000000-0000-7271-8ba3-bea82b217022',
       configVersion: null,
       startedAt: timestamp,
       completedAt: null,
@@ -3336,21 +3336,17 @@ describe('app api schemas', () => {
     ).toBe(false);
     expect(dashboard.viewerUserId).toBe('usr_00000000-0000-7000-8000-000000000001');
     expect(dashboard.participants[0]?.displayName).toBe('Simon');
-    expect(jsonContainsKey(dashboard, 'agentSessionId')).toBe(false);
-    expect(jsonContainsKey(chat, 'agentSessionId')).toBe(false);
-    expect(jsonContainsKey(task, 'agentSessionId')).toBe(false);
+    expect(jsonContainsKey(dashboard, 'launchId')).toBe(false);
+    expect(jsonContainsKey(chat, 'launchId')).toBe(false);
+    expect(jsonContainsKey(task, 'launchId')).toBe(false);
     expect(
-      jsonContainsKey(z.toJSONSchema(appApiSchemas.ThreadDashboardResponseSchema), 'agentSessionId')
+      jsonContainsKey(z.toJSONSchema(appApiSchemas.ThreadDashboardResponseSchema), 'launchId')
     ).toBe(false);
-    expect(
-      jsonContainsKey(z.toJSONSchema(SubmitConversationResponseSchema), 'agentSessionId')
-    ).toBe(false);
-    expect(jsonContainsKey(z.toJSONSchema(StartTaskModeResponseSchema), 'agentSessionId')).toBe(
+    expect(jsonContainsKey(z.toJSONSchema(SubmitConversationResponseSchema), 'launchId')).toBe(
       false
     );
-    expect(jsonContainsKey(z.toJSONSchema(RuntimeEvidenceRecordSchema), 'agentSessionId')).toBe(
-      true
-    );
+    expect(jsonContainsKey(z.toJSONSchema(StartTaskModeResponseSchema), 'launchId')).toBe(false);
+    expect(jsonContainsKey(z.toJSONSchema(RuntimeEvidenceRecordSchema), 'launchId')).toBe(true);
   });
 
   it('accepts setup diagnostics and runtime config reload responses', () => {
@@ -4790,7 +4786,7 @@ describe('app api schemas', () => {
             vaultGrantId: null,
             requestId: '00000000-0000-4000-8000-000000000001',
             agentId: null,
-            agentSessionId: null,
+            launchId: null,
             category: 'system',
             action: 'server.config.update',
             resource: 'server:runtime-config',
@@ -4821,7 +4817,7 @@ describe('app api schemas', () => {
             vaultGrantId: null,
             requestId: '00000000-0000-4000-8000-000000000001',
             agentId: null,
-            agentSessionId: null,
+            launchId: null,
             category: 'system',
             action: 'goal.create',
             resource: 'goal:goal_1',
@@ -4850,7 +4846,7 @@ describe('app api schemas', () => {
             grantId: 'grant_00000000-0000-7fe9-9377-b84721e910b4',
             planId: null,
             receiptId: null,
-            agentSessionId: 'as_00000000-0000-7b98-8803-ea4242ad797b',
+            launchId: 'as_00000000-0000-7b98-8803-ea4242ad797b',
             capabilityCallId: null,
             outcome: 'succeeded',
             failureCode: null,
@@ -4874,7 +4870,7 @@ describe('app api schemas', () => {
             grantId: null,
             planId: null,
             receiptId: null,
-            agentSessionId: null,
+            launchId: null,
             capabilityCallId: null,
             outcome: 'failed',
             failureCode: 'backend-locked',

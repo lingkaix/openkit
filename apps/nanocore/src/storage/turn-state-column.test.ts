@@ -58,7 +58,7 @@ for (const kind of ['workspace', 'services/server-work'] as const) {
         (sqlite.pragma('table_info(control_turns)') as { name: string }[]).map(
           (column) => column.name
         )
-      ).not.toContain('agent_session_id');
+      ).not.toContain('launch_id');
       insert('Waiting', 'independent', {}, 'other');
     }
   );
@@ -68,7 +68,7 @@ for (const kind of ['workspace', 'services/server-work'] as const) {
     for (const record of [
       { status: 'running' },
       { lifecycleState: 'Running' },
-      { agentSessionId: null },
+      { launchId: null },
     ]) {
       expect(() => insert('Running', 'bad', record)).toThrow(/CHECK/);
     }
@@ -123,7 +123,7 @@ it.each(['T11', 'T13'] as const)(
     const record = JSON.parse(sealed.recordJson);
     expect(record.runOccurrenceId).toEqual(expect.any(String));
     expect(record.runOccurrenceId).not.toBe(common.turnId);
-    for (const key of ['status', 'lifecycleState', 'agentSessionId'])
+    for (const key of ['status', 'lifecycleState', 'launchId'])
       expect(record).not.toHaveProperty(key);
     expect(outcome.status).toBe(terminal === 'T11' ? 'interrupted' : 'cancelled');
     expect(projectTurnStatus(TurnStateSchema.parse(sealed.status), record.terminalReason)).toBe(

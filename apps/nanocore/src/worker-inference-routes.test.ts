@@ -524,7 +524,7 @@ async function createWorkerInferenceRouteFixture(
     await resolveAgentEnvironmentPackage({
       captureCoverage: store.getTurnCaptureCoverage(turn.id)!,
       agentSetup,
-      agentSessionId: trustedRelay
+      launchId: trustedRelay
         ? 'as_00000000-0000-72a4-a75d-bbe733e57f67'
         : 'as_00000000-0000-7560-ba81-ac4d1a3c3153',
       backend: {
@@ -598,7 +598,7 @@ async function createWorkerInferenceRouteFixture(
           entry,
           sandboxBindingRef,
           {
-            agentSessionId: environmentPackage.scope.agentSessionId,
+            launchId: environmentPackage.scope.launchId,
             packageSnapshotId: environmentPackage.snapshotId,
             workerCapabilityTokenHash: hashWorkerRouteToken(workerCapabilityToken),
             workerControlTokenHash: hashWorkerRouteToken(workerControlToken),
@@ -609,7 +609,7 @@ async function createWorkerInferenceRouteFixture(
       : recordTestExecutionAttempt(appCoreDb, {
           entry,
           attemptId: testEntityId('attempt', `lease_${turn.id}`),
-          agentSessionId: environmentPackage.scope.agentSessionId,
+          launchId: environmentPackage.scope.launchId,
           inputRef: environmentPackage.snapshotId,
           bindingRef: sandboxBindingRef,
           sessionCompatibilityKey: 'fixture-compatibility',
@@ -2028,7 +2028,7 @@ describe('worker inference routes', () => {
           .prepare(
             `SELECT request_id AS requestId, workspace_id AS workspaceId,
                     thread_id AS threadId, turn_id AS turnId, agent_id AS agentId,
-                    agent_session_id AS agentSessionId, provider_ref AS providerRef,
+                    launch_id AS launchId, provider_ref AS providerRef,
                     capability_id AS capabilityId, operation, status
              FROM capability_calls
              ORDER BY started_at ASC, call_id ASC`
@@ -2043,7 +2043,7 @@ describe('worker inference routes', () => {
         expect(calls).toEqual([
           expect.objectContaining({
             agentId: fixture.environmentPackage.agent.agentId,
-            agentSessionId: fixture.environmentPackage.scope.agentSessionId,
+            launchId: fixture.environmentPackage.scope.launchId,
             capabilityId: 'llm.responses',
             operation: 'responses',
             providerRef: null,
@@ -2427,7 +2427,7 @@ describe('worker inference routes', () => {
     const aliases = [
       { provider_id: 'agent-openrouter' },
       { workspaceId: scope.workspaceId },
-      { agent_session_id: scope.agentSessionId },
+      { launch_id: scope.launchId },
       { package_snapshot_id: fixture.environmentPackage.snapshotId },
       { request_id: scope.requestId },
       { metadata: { openkit: { routeId: 'nanocore-gateway' } } },
@@ -2525,7 +2525,7 @@ describe('worker inference routes', () => {
     unhydrated.workerControlGateway.unregisterSession(unhydrated.environmentPackage.snapshotId);
     unhydrated.workerControlGateway.restoreSession({
       lineage: {
-        agentSessionId: scope.agentSessionId,
+        launchId: scope.launchId,
         packageSnapshotId: unhydrated.environmentPackage.snapshotId,
         requestId: scope.requestId ?? null,
         threadId: scope.threadId,
@@ -3869,7 +3869,7 @@ describe('Worker Turn admitted limits', () => {
             errorCode: failed ? 'gateway_logical_model_unavailable' : null,
             providerRef: null,
             turnId: f.environmentPackage.scope.turnId,
-            agentSessionId: f.environmentPackage.scope.agentSessionId,
+            launchId: f.environmentPackage.scope.launchId,
             packageSnapshotId: f.environmentPackage.snapshotId,
           });
           const entries = calls[0]?.extensions?.['openkit.gateway/routeLineage']?.entries;

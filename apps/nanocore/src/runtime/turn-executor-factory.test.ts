@@ -876,7 +876,7 @@ function bindNanoHostWorkerLineage(
     recordTestExecutionAttempt(coreDb, {
       entry: admittedEntry,
       attemptId: input.attemptId,
-      agentSessionId: environmentPackage.scope.agentSessionId,
+      launchId: environmentPackage.scope.launchId,
       inputRef: environmentPackage.snapshotId,
       bindingRef: input.sandboxBindingRef,
       sessionCompatibilityKey: (
@@ -893,7 +893,7 @@ function bindNanoHostWorkerLineage(
               workspaceId: environmentPackage.scope.workspaceId,
               threadId: environmentPackage.scope.threadId,
               turnId: environmentPackage.scope.turnId,
-              agentSessionId: environmentPackage.scope.agentSessionId,
+              launchId: environmentPackage.scope.launchId,
               packageSnapshotId: environmentPackage.snapshotId,
               agentId: environmentPackage.agent.agentId,
               workSlotRef,
@@ -1007,7 +1007,7 @@ async function submitTestNanoHostTurn(
   }
   // Production retains the original submission decision as a Core journal grant
   // (`owner.firstSubmission`); the admitted Harness `turn.start` requires it.
-  const { queueEntryId, workspaceId, threadId, agentSessionId } =
+  const { queueEntryId, workspaceId, threadId, launchId } =
     attempts.requireSchedulerExecutionAttempt(coreDb, attempt.attemptId);
   const admission = attemptActionOwners.requireSchedulerAdmissionEntry(coreDb, queueEntryId);
   const placement = readAdmittedTestNanoHost(coreDb, (sqlite) => {
@@ -1015,7 +1015,7 @@ async function submitTestNanoHostTurn(
     const target = session?.runtimeTargetId
       ? getNanoHostRuntimeTarget({ sqlite }, session.runtimeTargetId)
       : null;
-    if (!session || !target || !agentSessionId)
+    if (!session || !target || !launchId)
       throw new Error('Fixture submission requires the original Native placement.');
     return {
       runtimeTargetId: target.targetId,
@@ -1025,7 +1025,7 @@ async function submitTestNanoHostTurn(
       connectionGeneration: target.connectionGeneration,
       workspaceId,
       threadId,
-      agentSessionId,
+      launchId,
     };
   });
   retainPreparedTestNanoHostSubmission(coreDb, {
@@ -1218,7 +1218,7 @@ async function anchorNanoHostMaterialization(
   mutateAdmittedTestNanoHost(coreDb, (sqlite) => sqlite
     .prepare(
       `INSERT INTO worker_backend_sessions (
-         attempt_id, workspace_id, thread_id, turn_id, agent_session_id,
+         attempt_id, workspace_id, thread_id, turn_id, launch_id,
          package_snapshot_id, backend_kind, deployment_id, backend_version,
          backend_session_id, runtime_target_id, origin_physical_epoch,
          backend_lineage_json, sandbox_binding_ref, staging_directory_ref,
@@ -1232,7 +1232,7 @@ async function anchorNanoHostMaterialization(
       environmentPackage.scope.workspaceId,
       environmentPackage.scope.threadId,
       environmentPackage.scope.turnId,
-      identity.agentSessionId,
+      identity.launchId,
       identity.packageSnapshotId,
       identity.backendKind,
       identity.deploymentId,
@@ -1298,7 +1298,7 @@ async function markTestWorkerStorageUnknown(
 async function attachNanoHostStorageFixture(
   coreDb: Awaited<ReturnType<typeof createFactoryCoreDb>>,
   input: {
-    readonly agentSessionId: string;
+    readonly launchId: string;
     readonly deploymentId: string;
     readonly runtimeTargetId: string;
     readonly sandboxBindingRef: string;
@@ -1327,7 +1327,7 @@ async function attachNanoHostStorageFixture(
     const reserved = await createAndReserveWorkerStorageAttachment(
       coreDb,
       {
-        agentSessionId: input.agentSessionId,
+        launchId: input.launchId,
         authorizeContributor: () => true,
         deploymentId: input.deploymentId,
         layout,
@@ -1462,7 +1462,7 @@ async function completeNanoHostPackage(input: {
   const { agentSetup, ...packageInput } = input;
   const base = await resolveAgentEnvironmentPackage({
     captureCoverage: { scope: 'server', value: 'off' },
-    agentSessionId: String(input.scope.agentSessionId ?? testEntityId('as', 'as_factory_fixture')),
+    launchId: String(input.scope.launchId ?? testEntityId('as', 'as_factory_fixture')),
     agentSetup: agentSetup ?? createTestAgentSetup(),
     backend: { kind: 'openshell' },
     createdAt: '2026-08-21T00:00:00.000Z',
@@ -1542,7 +1542,7 @@ async function admitFactoryRetirementSuccessor(
       ...resident.scope,
       requestId: testEntityId('tu', `${label}_request`).slice(3),
       turnId: testEntityId('tu', label),
-      agentSessionId: testEntityId('as', label),
+      launchId: testEntityId('as', label),
     },
   });
   const scope = environmentPackage.scope;
@@ -1553,7 +1553,7 @@ async function admitFactoryRetirementSuccessor(
     attemptId: admissionAttemptId,
     sandboxBindingRef: `lease-binding:${label}`,
   });
-  return { environmentPackage, admissionAttemptId, admissionAgentSessionId: scope.agentSessionId };
+  return { environmentPackage, admissionAttemptId, admissionLaunchId: scope.launchId };
 }
 
 /** Seeds an already accepted retained slot as an explicit starting fact of continuity fixtures. */
@@ -1574,7 +1574,7 @@ function seedAcceptedRetainedSlot(
       sandboxId: 'historical-sandbox',
       workSlot,
       collectionId: 'baseline',
-      agentSessionId: environmentPackage.scope.agentSessionId,
+      launchId: environmentPackage.scope.launchId,
       threadId: environmentPackage.scope.threadId,
       turnId: environmentPackage.scope.turnId,
       packageSnapshotId: environmentPackage.snapshotId,
@@ -1653,7 +1653,7 @@ async function retainFixtureOriginalCreate(
     expect(getWorkerBackendSession({ sqlite }, attemptId)).toMatchObject({ backendSessionId, sandboxBindingRef: bindingRef });
     pinNanoHostOriginalReservation({ sqlite }, coreDb, {
       attemptId, workspaceId: attempt.workspaceId, threadId: attempt.threadId,
-      agentSessionId: attempt.agentSessionId!, runtimeTargetId: storage.runtimeTargetId,
+      launchId: attempt.launchId!, runtimeTargetId: storage.runtimeTargetId,
       incarnationId, sandboxId,
       attachment: {
         kind: 'attached', storageRef: storage.storageRef, volumeId: storage.storageRef,
@@ -1821,7 +1821,7 @@ async function failLivePartialSandboxActivation(
       image: { kind: 'reference', pullPolicy: 'if-not-present', ref: 'openkit/worker:test' },
     },
     scope: {
-      agentSessionId: testEntityId('as', `as_${label}`),
+      launchId: testEntityId('as', `as_${label}`),
       threadId: testEntityId('th', `thread_${label}`),
       turnId: testEntityId('tu', `turn_${label}`),
       workspaceId: testEntityId('ws', `ws_${label}`),
@@ -1949,7 +1949,7 @@ async function prepareNonmemberAdminWorkerStorage(label: string) {
   const workspaceId = testEntityId('ws', `workspace_${label}`);
   const environmentPackage = await completeNanoHostPackage({
     scope: {
-      agentSessionId: testEntityId('as', `as_${label}`),
+      launchId: testEntityId('as', `as_${label}`),
       threadId: testEntityId('th', `thread_${label}`),
       turnId: testEntityId('tu', `turn_${label}`),
       triggerActor: { kind: 'user', id: adminUserId },
@@ -2524,7 +2524,7 @@ describe('createConfiguredTurnExecutor', () => {
       await publishFactoryAdmission(store, entry);
       return entry;
     };
-    const agentSessionId = testEntityId('as', 'd17-original-session');
+    const launchId = testEntityId('as', 'd17-original-session');
     const firstAttemptId = testEntityId('attempt', 'd17-original-attempt');
     const first = await createNativeTaskAdmissionFixture(coreDb, store, options);
     onTestFinished(async () => {
@@ -2532,8 +2532,8 @@ describe('createConfiguredTurnExecutor', () => {
     });
     const original = await first.admitTurn(await makeEntry('original'), {
       attemptId: firstAttemptId,
-      agentSessionId,
-      candidateAgentSessionId: agentSessionId,
+      launchId,
+      candidateLaunchId: launchId,
     });
     onTestFinished(original.cleanup);
     await original.complete();
@@ -2552,7 +2552,7 @@ describe('createConfiguredTurnExecutor', () => {
       workspaceId,
       originalAnchor,
       firstAttemptId,
-      agentSessionId,
+      launchId,
       makeEntry,
       restarted,
     };
@@ -2605,8 +2605,8 @@ describe('createConfiguredTurnExecutor', () => {
     expect(before.members).toMatchObject([{ state: 'claimed', run: f.firstAttemptId }]);
     const successor = await f.restarted.admitTurn(entry, {
       attemptId,
-      agentSessionId: f.agentSessionId,
-      candidateAgentSessionId: testEntityId('as', 'd17-successor-t1-alternate'),
+      launchId: f.launchId,
+      candidateLaunchId: testEntityId('as', 'd17-successor-t1-alternate'),
     });
     onTestFinished(successor.cleanup);
     expect(polls).toHaveLength(1);
@@ -2676,8 +2676,8 @@ describe('createConfiguredTurnExecutor', () => {
     await expect(
       f.restarted.admitTurn(entry, {
         attemptId: testEntityId('attempt', 'd17-stale-t1'),
-        agentSessionId: f.agentSessionId,
-        candidateAgentSessionId: testEntityId('as', 'd17-stale-t1-no-replacement'),
+        launchId: f.launchId,
+        candidateLaunchId: testEntityId('as', 'd17-stale-t1-no-replacement'),
       })
     ).rejects.toThrow();
     expect(f.restarted.adoptionCarriages).toEqual([]);
@@ -2754,8 +2754,8 @@ describe('createConfiguredTurnExecutor', () => {
     const outcome = await f.restarted
       .admitTurn(entry, {
         attemptId,
-        agentSessionId: f.agentSessionId,
-        candidateAgentSessionId: testEntityId('as', 'd17-epoch-race-candidate'),
+        launchId: f.launchId,
+        candidateLaunchId: testEntityId('as', 'd17-epoch-race-candidate'),
       })
       .then(
         (admitted) => ({ admitted }),
@@ -2809,8 +2809,8 @@ describe('createConfiguredTurnExecutor', () => {
     const attemptId = testEntityId('attempt', 't1-cross-db-replay');
     const successor = await f.restarted.admitTurn(entry, {
       attemptId,
-      agentSessionId: f.agentSessionId,
-      candidateAgentSessionId: testEntityId('as', 't1-cross-db-replay-candidate'),
+      launchId: f.launchId,
+      candidateLaunchId: testEntityId('as', 't1-cross-db-replay-candidate'),
     });
     onTestFinished(successor.cleanup);
     const workspace = <T>(read: (db: ReturnType<typeof openWorkspaceReadDb>['sqlite']) => T) => {
@@ -2929,13 +2929,13 @@ describe('createConfiguredTurnExecutor', () => {
   }, 120_000);
 
   it('D17: first queued admission witnesses the retained idle member before warm binding', async () => {
-    const { coreDb, originalAnchor, agentSessionId, makeEntry, restarted } =
+    const { coreDb, originalAnchor, launchId, makeEntry, restarted } =
       await arrangeD17Restart('exact');
     const secondAttemptId = testEntityId('attempt', 'd17-successor-attempt');
     const successor = await restarted.admitTurn(await makeEntry('successor'), {
       attemptId: secondAttemptId,
-      agentSessionId,
-      candidateAgentSessionId: testEntityId('as', 'd17-new-candidate'),
+      launchId,
+      candidateLaunchId: testEntityId('as', 'd17-new-candidate'),
     });
     onTestFinished(successor.cleanup);
     const beforeFinish = readAdmittedTestNanoHost(coreDb, (sqlite) => ({
@@ -2963,7 +2963,7 @@ describe('createConfiguredTurnExecutor', () => {
         workspaceId,
         originalAnchor,
         firstAttemptId,
-        agentSessionId,
+        launchId,
         makeEntry,
         restarted,
       } = await arrangeD17Restart(adoptionPoll);
@@ -2975,8 +2975,8 @@ describe('createConfiguredTurnExecutor', () => {
       await expect(
         restarted.admitTurn(await makeEntry('refused-warm'), {
           attemptId,
-          agentSessionId,
-          candidateAgentSessionId: testEntityId('as', 'd17-refused-candidate'),
+          launchId,
+          candidateLaunchId: testEntityId('as', 'd17-refused-candidate'),
         })
       ).rejects.toThrow('Native admission returned without its Turn.');
       const slots = () =>
@@ -3028,8 +3028,8 @@ describe('createConfiguredTurnExecutor', () => {
       const freshSession = testEntityId('as', 'd17-independent-session');
       const fresh = await restarted.admitTurn(await makeEntry('independent', freshThread.id), {
         attemptId: freshAttempt,
-        agentSessionId: freshSession,
-        candidateAgentSessionId: freshSession,
+        launchId: freshSession,
+        candidateLaunchId: freshSession,
       });
       onTestFinished(fresh.cleanup);
       const anchor = readAdmittedTestNanoHost(coreDb, (sqlite) =>
@@ -3083,7 +3083,7 @@ describe('createConfiguredTurnExecutor', () => {
     });
     onTestFinished(() => native.restore());
     native.runtime.executionReconciler.stop();
-    const agentSessionId = testEntityId('as', 'held-release-original-member');
+    const launchId = testEntityId('as', 'held-release-original-member');
     const run = async (label: string) => {
       const attemptId = testEntityId('attempt', `held-release-${label}`);
       const entry = await createTestQueueEntry(coreDb, {
@@ -3100,8 +3100,8 @@ describe('createConfiguredTurnExecutor', () => {
       await publishFactoryAdmission(store, entry);
       const admitted = await native.admitTurn(entry, {
         attemptId,
-        agentSessionId,
-        candidateAgentSessionId: agentSessionId,
+        launchId,
+        candidateLaunchId: launchId,
       });
       onTestFinished(() => admitted.cleanup());
       await admitted.complete();
@@ -3127,7 +3127,7 @@ describe('createConfiguredTurnExecutor', () => {
           .get(incarnationId),
         members: sqlite
           .prepare(
-            'SELECT agent_session_id AS member, state FROM sandbox_participants WHERE sandbox_incarnation=?'
+            'SELECT launch_id AS member, state FROM sandbox_participants WHERE sandbox_incarnation=?'
           )
           .all(incarnationId),
         runs: sqlite
@@ -3138,7 +3138,7 @@ describe('createConfiguredTurnExecutor', () => {
       }));
     const before = census();
     expect(before.sandbox).toEqual({ state: 'open' });
-    expect(before.members).toEqual([expect.objectContaining({ member: agentSessionId })]);
+    expect(before.members).toEqual([expect.objectContaining({ member: launchId })]);
     expect(before.runs).toEqual([creatorRun.attemptId, laterRun.attemptId].sort());
     const workspace = openWorkspaceReadDb(coreDb.dataRoot, workspaceId);
     const workspaceCleanupReceipts = (() => {
@@ -3390,7 +3390,7 @@ describe('createConfiguredTurnExecutor', () => {
     ).toMatchObject({ edgeId: 'S12', requestId, receiptDigest: commandInputHash(normalizedDelete) });
     expect(census()).toMatchObject({
       sandbox: { state: 'stopped' },
-      members: [{ member: agentSessionId, state: 'disposed' }],
+      members: [{ member: launchId, state: 'disposed' }],
       runs: before.runs,
     });
     expect(
@@ -3424,7 +3424,7 @@ describe('createConfiguredTurnExecutor', () => {
     onTestFinished(async () => { await native.restore(); });
     const turnId = testEntityId('tu', 'slot-traversal-idle');
     const attemptId = testEntityId('attempt', 'slot-traversal-idle');
-    const agentSessionId = testEntityId('as', 'slot-traversal-idle');
+    const launchId = testEntityId('as', 'slot-traversal-idle');
     const entry = await createTestQueueEntry(coreDb, {
       backendId: 'nanohost', queueEntryId: 'queue:slot-traversal-idle',
       requestId: testEntityId('tu', 'slot-traversal-request').slice(3), requestedAgentId: manifest.id,
@@ -3432,7 +3432,7 @@ describe('createConfiguredTurnExecutor', () => {
       triggerActor: { kind: 'user', id: ownerUserId },
     });
     await publishFactoryAdmission(store, entry);
-    const idle = await native.admitTurn(entry, { attemptId, agentSessionId, candidateAgentSessionId: agentSessionId });
+    const idle = await native.admitTurn(entry, { attemptId, launchId, candidateLaunchId: launchId });
     onTestFinished(async () => { await idle.cleanup(); });
     await idle.complete();
     expect(attempts.requireSchedulerExecutionAttempt(coreDb, attemptId).phase).toBe('closed');
@@ -3516,7 +3516,7 @@ describe('createConfiguredTurnExecutor', () => {
     });
     const turnId = testEntityId('tu', 'boot-pin-live-run');
     const attemptId = testEntityId('attempt', 'boot-pin-live-run');
-    const agentSessionId = testEntityId('as', 'boot-pin-live-run');
+    const launchId = testEntityId('as', 'boot-pin-live-run');
     const entry = await createTestQueueEntry(coreDb, {
       backendId: 'nanohost',
       queueEntryId: 'queue:boot-pin-live-run',
@@ -3531,8 +3531,8 @@ describe('createConfiguredTurnExecutor', () => {
     await publishFactoryAdmission(store, entry);
     const run = await native.admitTurn(entry, {
       attemptId,
-      agentSessionId,
-      candidateAgentSessionId: agentSessionId,
+      launchId,
+      candidateLaunchId: launchId,
     });
     onTestFinished(async () => {
       await run.cleanup();
@@ -3544,12 +3544,12 @@ describe('createConfiguredTurnExecutor', () => {
         expect(incarnation).toBeDefined();
         const member = sqlite
           .prepare(`SELECT participant_id AS id, state FROM participant_launches
-        WHERE sandbox_incarnation = ? AND agent_session_id = ?`)
-          .get(incarnation, agentSessionId);
+        WHERE sandbox_incarnation = ? AND launch_id = ?`)
+          .get(incarnation, launchId);
         const binding = sqlite
           .prepare(`SELECT occupied_turn_id AS turn, occupied_attempt_id AS attempt
-        FROM harness_residency WHERE agent_session_id = ? AND sandbox_incarnation = ? AND run_occurrence_id = ?`)
-          .get(agentSessionId, incarnation, attemptId);
+        FROM harness_residency WHERE launch_id = ? AND sandbox_incarnation = ? AND run_occurrence_id = ?`)
+          .get(launchId, incarnation, attemptId);
         return { incarnation, member, binding, image: sqlite.serialize() };
       });
     const boot = (cut: Awaited<ReturnType<typeof readBack>>) => {
@@ -3682,7 +3682,7 @@ describe('createConfiguredTurnExecutor', () => {
       );
 
       const identity: WorkerGovernanceBackendSessionIdentity = {
-        agentSessionId: testEntityId('as', 'as_effect_carriage'),
+        launchId: testEntityId('as', 'as_effect_carriage'),
         backendKind: 'openshell',
         backendSessionId: nanoHostBackendSessionId(
           testEntityId('sbxi', 'effect-carriage'),
@@ -3808,7 +3808,7 @@ describe('createConfiguredTurnExecutor', () => {
         ready: true,
       });
       const identity: WorkerGovernanceBackendSessionIdentity = {
-        agentSessionId: testEntityId('as', 'as_epoch_race'),
+        launchId: testEntityId('as', 'as_epoch_race'),
         backendKind: 'openshell',
         backendSessionId: 'backend-epoch-race',
         deploymentId,
@@ -3820,7 +3820,7 @@ describe('createConfiguredTurnExecutor', () => {
       mutateAdmittedTestNanoHost(coreDb, (sqlite) => sqlite
         .prepare(
           `INSERT INTO worker_backend_sessions (
-             attempt_id, workspace_id, thread_id, turn_id, agent_session_id,
+             attempt_id, workspace_id, thread_id, turn_id, launch_id,
              package_snapshot_id, backend_kind, deployment_id, backend_session_id,
              runtime_target_id, origin_physical_epoch, backend_lineage_json,
              sandbox_binding_ref, staging_directory_ref, workspace_handoff_state,
@@ -3830,7 +3830,7 @@ describe('createConfiguredTurnExecutor', () => {
              'sandbox-binding-epoch-race', ?, 'pending', 'materializing', ?, ?)`
         )
         .run(
-          identity.agentSessionId,
+          identity.launchId,
           identity.packageSnapshotId,
           identity.deploymentId,
           identity.backendSessionId,
@@ -3843,7 +3843,7 @@ describe('createConfiguredTurnExecutor', () => {
         ));
       const epochPackage = await completeNanoHostPackage({
         scope: {
-          agentSessionId: identity.agentSessionId,
+          launchId: identity.launchId,
           workspaceId: 'ws_00000000-0000-75f7-b25a-09c4b172778e',
           threadId: 'th_00000000-0000-7f4f-88a5-4b398f8f889d',
           turnId: testEntityId('tu', 'turn_epoch_race'),
@@ -3942,7 +3942,7 @@ describe('createConfiguredTurnExecutor', () => {
       await expect(
         runtime.turnExecutor.prepareLaunchForTurn?.(store, {
           agentSetup: createTestAgentSetup(),
-          freshAgentSessionId: 'as_00000000-0000-7d6e-a3d8-9e0d90e77ae0',
+          freshLaunchId: 'as_00000000-0000-7d6e-a3d8-9e0d90e77ae0',
           requestId: 'req-missing-runtime-target',
           turn,
           turnInput: turn.input,
@@ -3992,7 +3992,7 @@ describe('createConfiguredTurnExecutor', () => {
       if (held) {
         const packageBeforeRestore = await completeNanoHostPackage({
           scope: {
-            agentSessionId: testEntityId('as', 'before-held-restore'),
+            launchId: testEntityId('as', 'before-held-restore'),
             threadId,
             turnId: testEntityId('tu', 'before-held-restore'),
             workspaceId,
@@ -4049,8 +4049,8 @@ describe('createConfiguredTurnExecutor', () => {
         if (!held) {
           admitted = await native.admitTurn(entry, {
             attemptId,
-            agentSessionId: sessionId,
-            candidateAgentSessionId: sessionId,
+            launchId: sessionId,
+            candidateLaunchId: sessionId,
           });
           expect(native.effects.length).toBeGreaterThan(0);
           expect(registration).toHaveBeenCalled();
@@ -4087,7 +4087,7 @@ describe('createConfiguredTurnExecutor', () => {
           workspaceMcpServerCatalogs: configuration.workspaceMcpServerCatalogs,
           maxDispatches: 1,
           createAttemptId: () => attemptId,
-          createAgentSessionId: () => sessionId,
+          createLaunchId: () => sessionId,
         }).catch((error: unknown) => error);
         expect(native.effects).toHaveLength(0);
         expect(commands).not.toHaveBeenCalled();
@@ -4151,7 +4151,7 @@ describe('createConfiguredTurnExecutor', () => {
       await expect(
         backend.prepareHarnessContinuity?.({
           sessionCompatibilityKey: `sha256:${'f'.repeat(64)}`,
-          agentSessionId: 'as_00000000-0000-75cf-8a90-5e33ce6f37f4',
+          launchId: 'as_00000000-0000-75cf-8a90-5e33ce6f37f4',
           reuseAllowed: true,
           threadId: 'th_00000000-0000-7000-8000-000000000001',
           workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
@@ -4166,7 +4166,7 @@ describe('createConfiguredTurnExecutor', () => {
   });
 
   it('does not close a predecessor or acquire a lease while RuntimeTarget is unready', async () => {
-    const { coreDb, store, agentSessionId, firstAttemptId, originalAnchor, restarted, makeEntry } =
+    const { coreDb, store, launchId, firstAttemptId, originalAnchor, restarted, makeEntry } =
       await arrangeD17Restart('exact');
     const entry = await makeEntry('unready');
     const turn = store.getTurnById(entry.turnId);
@@ -4174,8 +4174,8 @@ describe('createConfiguredTurnExecutor', () => {
       sqlite.prepare(`SELECT r.participant_state, r.run_occurrence_id, r.native_handle_state,
         r.occupied_turn_id, h.operation_state, h.next_sequence
         FROM harness_residency r JOIN harness_instance_records h USING (harness_instance_id)
-        WHERE r.agent_session_id=? AND r.workspace_id=? AND r.thread_id=?`)
-        .get(agentSessionId, entry.workspaceId, entry.threadId));
+        WHERE r.launch_id=? AND r.workspace_id=? AND r.thread_id=?`)
+        .get(launchId, entry.workspaceId, entry.threadId));
     const before = readResident();
     expect(before).toMatchObject({
       participant_state:'claimed', run_occurrence_id:firstAttemptId, occupied_turn_id:null,
@@ -4188,7 +4188,7 @@ describe('createConfiguredTurnExecutor', () => {
     const effects = restarted.effects.length;
     await expect(restarted.executor.prepareLaunchForTurn(store,{
       agentSetup:createTestAgentSetup({imageRef:`sha256:${'a'.repeat(64)}`,requiredCapabilities:['trusted-worker-inference-relay']}),
-      freshAgentSessionId:testEntityId('as','unready-candidate'), requestId:entry.requestId,
+      freshLaunchId:testEntityId('as','unready-candidate'), requestId:entry.requestId,
       turn, turnInput:turn.input, workspaceRoots:[],
     })).rejects.toBeInstanceOf(WorkerGovernanceCapacityUnavailableError);
     expect(readResident()).toEqual(before);
@@ -4277,7 +4277,7 @@ describe('createConfiguredTurnExecutor', () => {
             workspaceId: testEntityId('ws', 'harness-deadline'),
             threadId: testEntityId('th', 'harness-deadline'),
             turnId: testEntityId('tu', 'harness-deadline'),
-            agentSessionId: testEntityId('as', 'harness-deadline'),
+            launchId: testEntityId('as', 'harness-deadline'),
           },
           snapshotId: 'snapshot-harness-deadline',
         });
@@ -4400,14 +4400,14 @@ describe('createConfiguredTurnExecutor', () => {
       await expect(
         runtime.turnExecutor.prepareLaunchForTurn?.(store, {
           agentSetup: createTestAgentSetup(),
-          freshAgentSessionId: 'as_00000000-0000-7ef6-8585-a46fb4284ef8',
+          freshLaunchId: 'as_00000000-0000-7ef6-8585-a46fb4284ef8',
           requestId: 'req-ready-runtime-target',
           turn,
           turnInput: turn.input,
           workspaceRoots: [],
         })
       ).resolves.toEqual({
-        agentSessionId: 'as_00000000-0000-7ef6-8585-a46fb4284ef8',
+        launchId: 'as_00000000-0000-7ef6-8585-a46fb4284ef8',
         currentResident: null,
         replacementRequired: false,
         sessionCompatibilityKey: expect.stringMatching(/^sha256:[0-9a-f]{64}$/),
@@ -4445,12 +4445,12 @@ describe('createConfiguredTurnExecutor', () => {
         );
       },
       beforeFinalStatus: async ({ coreDb: core, environmentPackage: pkg }) => {
-        const { workspaceId, threadId, turnId, agentSessionId } = pkg.scope;
+        const { workspaceId, threadId, turnId, launchId } = pkg.scope;
         const participant = observeResidentWorker(core, pkg.scope)!;
-        expect(participant).toMatchObject({ id: agentSessionId, occupiedTurnId: turnId });
+        expect(participant).toMatchObject({ id: launchId, occupiedTurnId: turnId });
         const db = openWorkspaceDb(core.dataRoot, workspaceId);
         historyDb = db;
-        run = db.sqlite.transaction(() => admitTestThreadRun(db, threadId, turnId, agentSessionId, {
+        run = db.sqlite.transaction(() => admitTestThreadRun(db, threadId, turnId, launchId, {
           attemptId: participant.runId!, environmentPackageSnapshotId: pkg.snapshotId,
           retainedStorage: participant.retainedStorage!,
         }))();
@@ -4554,7 +4554,7 @@ describe('createConfiguredTurnExecutor', () => {
     await expect(
       backend.prepareHarnessContinuity!({
         ...successor,
-        agentSessionId: original.scope.agentSessionId,
+        launchId: original.scope.launchId,
         threadId: original.scope.threadId,
         workspaceId: original.scope.workspaceId,
         reuseAllowed: false,
@@ -4585,7 +4585,7 @@ describe('createConfiguredTurnExecutor', () => {
     options: {
       scope?: Pick<
         AgentEnvironmentPackage['scope'],
-        'workspaceId' | 'threadId' | 'agentSessionId' | 'turnId'
+        'workspaceId' | 'threadId' | 'launchId' | 'turnId'
       >;
       attemptId?: string;
       agentSetup?: ReturnType<typeof createTestAgentSetup>;
@@ -4688,7 +4688,7 @@ describe('createConfiguredTurnExecutor', () => {
     const readyDigest = 'a'.repeat(64);
     const workspaceId = options.scope?.workspaceId ?? testEntityId('ws', `workspace_${label}`);
     const threadId = options.scope?.threadId ?? testEntityId('th', `thread_${label}`);
-    const agentSessionId = options.scope?.agentSessionId ?? testEntityId('as', `as_${label}`);
+    const launchId = options.scope?.launchId ?? testEntityId('as', `as_${label}`);
     seedTestNativeRuntimeTargetRow(coreDb, {
       targetId: `target_${label}`,
       identityId: `identity_${label}`,
@@ -4798,7 +4798,7 @@ describe('createConfiguredTurnExecutor', () => {
         },
       },
       scope: {
-        agentSessionId,
+        launchId,
         threadId,
         turnId: options.scope?.turnId ?? testEntityId('tu', `turn_${label}`),
         workspaceId,
@@ -5002,14 +5002,14 @@ describe('createConfiguredTurnExecutor', () => {
     expect(
       readAdmittedTestNanoHost(coreDb, (sqlite) => sqlite
         .prepare(
-          `SELECT agent_session_id AS agentSessionId, native_handle_digest AS digest
+          `SELECT launch_id AS launchId, native_handle_digest AS digest
            FROM harness_handles`
         )
         .all())
     ).toEqual(
       options.wholeSandboxCleanup || options.oneShotExposedStop
         ? []
-        : [{ agentSessionId, digest: readyDigest }]
+        : [{ launchId, digest: readyDigest }]
     );
     return {
       runtime,
@@ -5135,7 +5135,7 @@ describe('createConfiguredTurnExecutor', () => {
             vaultReferenceId: referenceId,
             ownerScope: 'server',
             lifetime: 'agent-session',
-            targetAgentSessionId: pkg.scope.agentSessionId,
+            targetLaunchId: pkg.scope.launchId,
             allowedInjectionPaths: ['backend-provider'],
           });
           ownerStage = 'turn-create';
@@ -5149,7 +5149,7 @@ describe('createConfiguredTurnExecutor', () => {
               turnId: pkg.scope.turnId,
               executorKind: 'worker',
               agentId: pkg.agent.agentId,
-              agentSessionId: pkg.scope.agentSessionId,
+              launchId: pkg.scope.launchId,
               captureCoverage: { scope: 'server', value: 'on' },
             }
           );
@@ -5679,11 +5679,11 @@ describe('createConfiguredTurnExecutor', () => {
         undefined,
         { turnId: entry.turnId, status: 'pending', executorKind: 'worker' }
       );
-      const agentSessionId = testEntityId('as', randomUUID());
+      const launchId = testEntityId('as', randomUUID());
       admission = f.admitTurn(entry, {
         attemptId: testEntityId('attempt', randomUUID()),
-        agentSessionId,
-        candidateAgentSessionId: agentSessionId,
+        launchId,
+        candidateLaunchId: launchId,
       });
       void admission.catch(() => {});
       const wire = await Promise.race([
@@ -5778,7 +5778,7 @@ describe('createConfiguredTurnExecutor', () => {
       expect(create).toBeDefined();
       expect(deletes[0]!.input.sandboxId).toBe(create!.input.sandboxId);
       expect(store.getTurnById(entry.turnId)).toMatchObject({ status: 'running' });
-      expect(originalLaunch(coreDb, entry).launchId).toBe(agentSessionId);
+      expect(originalLaunch(coreDb, entry).launchId).toBe(launchId);
       expect(observeResidentWorker(coreDb, entry)).toBeNull();
       expect(attempts.requireSchedulerExecutionAttempt(coreDb, originalAttemptId)).toMatchObject({
         phase: 'closing', disposition: 'accepted', fenceRef: null,
@@ -5894,7 +5894,7 @@ describe('createConfiguredTurnExecutor', () => {
         configurePackage: async (pkg, coreDb) => {
           core = coreDb;
           store = new FsStore({ dataRoot: coreDb.dataRoot });
-          const { workspaceId, threadId, turnId, agentSessionId, triggerActor } = pkg.scope;
+          const { workspaceId, threadId, turnId, launchId, triggerActor } = pkg.scope;
           const turn = await store.createTurn(
             workspaceId,
             threadId,
@@ -5934,7 +5934,7 @@ describe('createConfiguredTurnExecutor', () => {
             vaultReferenceId: referenceId,
             ownerScope: 'server',
             lifetime: 'agent-session',
-            targetAgentSessionId: agentSessionId,
+            targetLaunchId: launchId,
             allowedInjectionPaths: ['runtime-file'],
           });
           createSchedulerAdmissionEntry(coreDb, {
@@ -5951,7 +5951,7 @@ describe('createConfiguredTurnExecutor', () => {
           resolution = {
             coreDb,
             captureCoverage: { scope: 'server', value: 'on' },
-            agentSessionId,
+            launchId,
             agentSetup: createTestAgentSetup({
               agentId: pkg.agent.agentId,
               credentialDeclarations: [
@@ -5979,7 +5979,7 @@ describe('createConfiguredTurnExecutor', () => {
           pkg.vault = preview.vault;
           pkg.control = preview.control;
           pkg.observability.captureCoverage = { scope: 'server', value: 'on' };
-          const outputRoot = `${workerSessionInputPaths(agentSessionId).root}/outputs`;
+          const outputRoot = `${workerSessionInputPaths(launchId).root}/outputs`;
           output = `${outputRoot}/${randomUUID()}`;
           pkg.workspace.outputs = [
             {
@@ -6041,10 +6041,10 @@ describe('createConfiguredTurnExecutor', () => {
           };
         },
         beforeFinalStatus: async ({ backend, environmentPackage: pkg, turnExecutor }) => {
-          const {workspaceId,threadId,turnId,agentSessionId} = pkg.scope;
+          const {workspaceId,threadId,turnId,launchId} = pkg.scope;
           const resident = readAdmittedTestNanoHost(core,(sqlite) => readResidentWorker(sqlite,{workspaceId,threadId}));
           expect(resident?.runId).toBe(testEntityId('attempt',`lease_${label}`));
-          workspaceDb.sqlite.transaction(()=>admitTestThreadRun(workspaceDb,threadId,turnId,agentSessionId,{
+          workspaceDb.sqlite.transaction(()=>admitTestThreadRun(workspaceDb,threadId,turnId,launchId,{
             environmentPackageSnapshotId:pkg.snapshotId,
             attemptId: resident!.runId!,
             retainedStorage: resident!.retainedStorage!,
@@ -6480,8 +6480,8 @@ describe('createConfiguredTurnExecutor', () => {
         await publishFactoryAdmission(store, firstEntry);
         first = await native.admitTurn(firstEntry, {
           attemptId: testEntityId('attempt', `unproved-${bound}-0`),
-          agentSessionId: firstSessionId,
-          candidateAgentSessionId: firstSessionId,
+          launchId: firstSessionId,
+          candidateLaunchId: firstSessionId,
         });
         const storage = readAdmittedTestNanoHost(coreDb, (sqlite) => getWorkerStorageBinding({ sqlite },
           originalLaunch(coreDb, firstEntry).retainedStorage
@@ -6520,7 +6520,7 @@ describe('createConfiguredTurnExecutor', () => {
           workspaceMcpServerCatalogs: configuration.workspaceMcpServerCatalogs,
           maxDispatches: 1,
           createAttemptId: () => testEntityId('attempt', `unproved-${bound}-1`),
-          createAgentSessionId: () => testEntityId('as', `unproved-${bound}-1`),
+          createLaunchId: () => testEntityId('as', `unproved-${bound}-1`),
         });
         // A regression must fail on observed acceptance, not hang on uncompleted work.
         const unexpectedStart = native.executionFor(secondTurnId).launched.promise.then(() => {
@@ -6665,7 +6665,7 @@ describe('createConfiguredTurnExecutor', () => {
             expect(command.sequence).toBe(commands.at(-1)!.sequence + 1);
           const wire = await accept(command);
           const {
-            agentSessionId,
+            launchId,
             harnessHandleId,
             turnId,
             leaseId,
@@ -6675,7 +6675,7 @@ describe('createConfiguredTurnExecutor', () => {
           commands.push({
             ...wire,
             body: {
-              agentSessionId,
+              launchId,
               harnessHandleId,
               turnId,
               leaseId,
@@ -6725,7 +6725,7 @@ describe('createConfiguredTurnExecutor', () => {
       /** Publishes ordinary work with the first binding's actual, currently revisioned association. */
       const entryFor = async (index: number, thread = index, selectCurrentStorage = true) => {
         const attemptId = testEntityId('attempt', `bound_${bound}_${index}`);
-        const agentSessionId = testEntityId('as', `bound_${bound}_${index}`);
+        const launchId = testEntityId('as', `bound_${bound}_${index}`);
         const storage = selectCurrentStorage && cohort.length
           ? readAdmittedTestNanoHost(coreDb, (sqlite) => getWorkerStorageBinding({ sqlite },
               originalLaunch(coreDb, cohort[0]!.pkg.scope).retainedStorage
@@ -6755,7 +6755,7 @@ describe('createConfiguredTurnExecutor', () => {
             : {}),
         });
         await publishFactoryAdmission(store, entry);
-        return { entry, attemptId, agentSessionId, candidateAgentSessionId: agentSessionId };
+        return { entry, attemptId, launchId, candidateLaunchId: launchId };
       };
       const occupancy = () =>
         readAdmittedTestNanoHost(coreDb, (sqlite) => sqlite
@@ -6775,13 +6775,13 @@ describe('createConfiguredTurnExecutor', () => {
               (c) => c.operation === 'turn.start' && c.body.turnId === input.entry.turnId
             )?.body
           ).toMatchObject({
-            agentSessionId: input.agentSessionId,
+            launchId: input.launchId,
             leaseId: input.attemptId,
             packageSnapshotId: admitted.pkg.snapshotId,
           });
           expect(
             backend.readThreadHandleLaunch?.({ workspaceId, threadId: input.entry.threadId })
-          ).toMatchObject({ agentSessionId: input.agentSessionId });
+          ).toMatchObject({ launchId: input.launchId });
         }
         const first = cohort[0]!;
         expect(occupancy()).toEqual({ count: 1, active: 1 });
@@ -6850,7 +6850,7 @@ describe('createConfiguredTurnExecutor', () => {
         const beforeExports = native.effects.filter((e) => e.kind === 'file.export').length;
         livePackage.control.transcript = {
           ...transcript,
-          eventsPath: `${workerSessionInputPaths(first.pkg.scope.agentSessionId).root}/outputs/events.jsonl`,
+          eventsPath: `${workerSessionInputPaths(first.pkg.scope.launchId).root}/outputs/events.jsonl`,
         };
         try {
           await expect(backend.collectTranscript!(first.pkg.snapshotId, true)).rejects.toThrow(
@@ -6905,7 +6905,7 @@ describe('createConfiguredTurnExecutor', () => {
         ).toMatchObject({ phase: 'closed', fenceRef: expect.any(String) });
         expect(await backend.inspectMaterializationCapacity?.(first.pkg)).toBe('available');
         const resident = observeResidentWorker(coreDb, first.pkg.scope)!;
-        expect(resident).toMatchObject({ id: first.pkg.scope.agentSessionId, occupiedTurnId: null });
+        expect(resident).toMatchObject({ id: first.pkg.scope.launchId, occupiedTurnId: null });
         const prior = threadProof(coreDb, first.pkg.scope);
         expect(prior?.launchId).toBe(resident.id);
         // Preparation refusal and failed-final recovery are independent lifecycle
@@ -6945,13 +6945,13 @@ describe('createConfiguredTurnExecutor', () => {
                   SELECT 1 FROM worker_storage_contributors AS c
                   WHERE c.storage_ref=worker_storage_bindings.storage_ref
                     AND c.attachment_generation=worker_storage_bindings.attachment_generation
-                    AND c.reservation_agent_session_id=?)`)
+                    AND c.reservation_launch_id=?)`)
                 .run(resident.id));
             }
             throw refusal;
           });
           try {
-            const rejected = native.admitTurn(incoming.entry, { ...incoming, agentSessionId: resident.id });
+            const rejected = native.admitTurn(incoming.entry, { ...incoming, launchId: resident.id });
             await expect(rejected).rejects.toSatisfy((error:unknown) =>
               error instanceof AggregateError && error.errors[0] === refusal
             );
@@ -7035,7 +7035,7 @@ describe('createConfiguredTurnExecutor', () => {
         // multi-Thread accounting is checked by the harness-record owner at both exact bounds.
         const last = await native.admitTurn(incoming.entry, {
           ...incoming,
-          agentSessionId: resident.id,
+          launchId: resident.id,
         });
         cohort.push(last);
         expect(store.getTurnById(first.pkg.scope.turnId).status).toBe('completed');
@@ -7299,7 +7299,7 @@ describe('createConfiguredTurnExecutor', () => {
     });
     const commands = vi.spyOn(native.runtime, 'acceptNanoHostHarnessCommand');
     const registration = vi.spyOn(native.workerControlGateway, 'registerSession');
-    const agentSessionId = testEntityId('as', 'as_skill_pre_effect');
+    const launchId = testEntityId('as', 'as_skill_pre_effect');
     let resident: ReturnType<typeof observeResidentWorker>;
     let storage: ReturnType<typeof listWorkerStorageBindings> = [];
     let originalTurn: ReturnType<FsStore['getTurnById']> | undefined;
@@ -7324,10 +7324,10 @@ describe('createConfiguredTurnExecutor', () => {
         await publishFactoryAdmission(store, entry);
         const admission = {
           attemptId,
-          agentSessionId,
-          candidateAgentSessionId: testEntityId('as', `skill_pre_effect_${label}`),
+          launchId,
+          candidateLaunchId: testEntityId('as', `skill_pre_effect_${label}`),
         };
-        if (label === 'resident') admission.candidateAgentSessionId = agentSessionId;
+        if (label === 'resident') admission.candidateLaunchId = launchId;
         if (label === 'corrupt') {
           const { version } = importWorkspaceSkill({
             activate: true,
@@ -7404,7 +7404,7 @@ describe('createConfiguredTurnExecutor', () => {
         try {
           await admitted.complete();
           expect(store.getTurnById(turnId).status).toBe('completed');
-          expect(originalLaunch(coreDb, entry).launchId).toBe(agentSessionId);
+          expect(originalLaunch(coreDb, entry).launchId).toBe(launchId);
           if (label === 'resident') {
             resident = observeResidentWorker(coreDb, entry);
             originalTurn = structuredClone(store.getTurnById(turnId));
@@ -7414,7 +7414,7 @@ describe('createConfiguredTurnExecutor', () => {
               admitted.pkg.snapshotId
             );
             expect(resident).toMatchObject({
-              id: agentSessionId, occupiedTurnId: null,
+              id: launchId, occupiedTurnId: null,
               nativeHandleDigest: expect.any(String),
               retainedStorage: expect.any(Object),
             });
@@ -7534,12 +7534,12 @@ describe('createConfiguredTurnExecutor', () => {
           );
         },
         beforeFinalStatus: async ({ coreDb, backend, environmentPackage: pkg }) => {
-          const { workspaceId, threadId, turnId, agentSessionId, requestId } = pkg.scope;
+          const { workspaceId, threadId, turnId, launchId, requestId } = pkg.scope;
           const lineage = {
             workspaceId,
             threadId,
             turnId,
-            agentSessionId,
+            launchId,
             requestId,
             packageSnapshotId: pkg.snapshotId,
           };
@@ -8121,7 +8121,7 @@ describe('createConfiguredTurnExecutor', () => {
             ? await completeNanoHostPackage({
                 scope: {
                   ...original,
-                  agentSessionId: testEntityId('as', 'capture_collection_successor'),
+                  launchId: testEntityId('as', 'capture_collection_successor'),
                   turnId: testEntityId('tu', 'capture_collection_successor'),
                 },
                 snapshotId: 'snapshot_capture_collection_successor',
@@ -8153,12 +8153,12 @@ describe('createConfiguredTurnExecutor', () => {
               : backend.prepareHarnessContinuity!({
                   ...(successor
                     ? {
-                        admissionAgentSessionId: successor.scope.agentSessionId,
+                        admissionLaunchId: successor.scope.launchId,
                         admissionAttemptId,
                       }
                     : {}),
                   sessionCompatibilityKey: sessionCompatibilityDigest(f.environmentPackage),
-                  agentSessionId: f.environmentPackage.scope.agentSessionId,
+                  launchId: f.environmentPackage.scope.launchId,
                   environmentPackage: successor ?? f.environmentPackage,
                   reuseAllowed: false,
                   threadId: f.environmentPackage.scope.threadId,
@@ -8574,7 +8574,7 @@ describe('createConfiguredTurnExecutor', () => {
       });
     onTestFinished(() => injected.mockRestore());
     const attemptId = testEntityId('attempt', 'capture_insert_rollback');
-    const agentSessionId = testEntityId('as', 'capture_insert_rollback');
+    const launchId = testEntityId('as', 'capture_insert_rollback');
     const entry = await createTestQueueEntry(coreDb, {
       backendId: 'nanohost',
       queueEntryId: `queue:${attemptId}`,
@@ -8589,8 +8589,8 @@ describe('createConfiguredTurnExecutor', () => {
     await publishFactoryAdmission(store, entry);
     admitted = await native.admitTurn(entry, {
       attemptId,
-      agentSessionId,
-      candidateAgentSessionId: agentSessionId,
+      launchId,
+      candidateLaunchId: launchId,
     });
     expect(admitted.pkg.workspace.inputs).toEqual([]);
     const launch = originalLaunch(coreDb, admitted.pkg.scope);
@@ -8703,7 +8703,7 @@ describe('createConfiguredTurnExecutor', () => {
         launch.retainedStorage
       ))!;
       const siblingAttemptId = testEntityId('attempt', 'capture_concurrent_sibling');
-      const siblingAgentSessionId = testEntityId('as', 'capture_concurrent_sibling');
+      const siblingLaunchId = testEntityId('as', 'capture_concurrent_sibling');
       const siblingEntry = await createTestQueueEntry(coreDb, {
         backendId: 'nanohost',
         queueEntryId: `queue:${siblingAttemptId}`,
@@ -8748,7 +8748,7 @@ describe('createConfiguredTurnExecutor', () => {
         const successor = await admitFactoryRetirementSuccessor(coreDb, store, pkg, label);
         const result = await backend.prepareHarnessContinuity!({
           ...successor,
-          agentSessionId: pkg.scope.agentSessionId,
+          launchId: pkg.scope.launchId,
           threadId: pkg.scope.threadId,
           workspaceId: pkg.scope.workspaceId,
           reuseAllowed: false,
@@ -8807,7 +8807,7 @@ describe('createConfiguredTurnExecutor', () => {
           workspaceMcpServerCatalogs: configuration.workspaceMcpServerCatalogs,
           maxDispatches: 1,
           createAttemptId: () => testEntityId('attempt', 'capture_held_refusal'),
-          createAgentSessionId: () => testEntityId('as', 'capture_held_refusal'),
+          createLaunchId: () => testEntityId('as', 'capture_held_refusal'),
         });
         expect(deferred).toMatchObject({
           startedTurns: [],
@@ -8844,8 +8844,8 @@ describe('createConfiguredTurnExecutor', () => {
         concurrentArmed = false;
         void native.executionFor(siblingEntry.turnId).execution.catch(() => undefined);
         await expect(native.admitTurn(siblingEntry, {
-          attemptId: siblingAttemptId, agentSessionId: siblingAgentSessionId,
-          candidateAgentSessionId: siblingAgentSessionId,
+          attemptId: siblingAttemptId, launchId: siblingLaunchId,
+          candidateLaunchId: siblingLaunchId,
         })).rejects.toMatchObject({ code: 'revision_conflict' });
         expect(turnStarts()).toBe(beforeLaunch);
         const currentEntry = await createTestQueueEntry(coreDb, {
@@ -8868,8 +8868,8 @@ describe('createConfiguredTurnExecutor', () => {
         void native.executionFor(currentEntry.turnId).execution.catch(() => undefined);
         concurrentSibling = await native.admitTurn(currentEntry, {
           attemptId: testEntityId('attempt', 'capture_concurrent_current'),
-          agentSessionId: currentSessionId,
-          candidateAgentSessionId: currentSessionId,
+          launchId: currentSessionId,
+          candidateLaunchId: currentSessionId,
         });
         expect(turnStarts()).toBe(beforeLaunch + 1);
         await concurrentSibling.complete();
@@ -8926,7 +8926,7 @@ describe('createConfiguredTurnExecutor', () => {
       const completedTurn = store.getTurnById(entry.turnId);
       expect(completedTurn.status).toBe('completed');
       const idle = harnessRecords.inspectNanoHostHarnessContinuity(coreDb, {
-        agentSessionId,
+        launchId,
         threadId: entry.threadId,
         workspaceId: entry.workspaceId,
       });
@@ -8965,7 +8965,7 @@ describe('createConfiguredTurnExecutor', () => {
       try {
         await expect(
           backend.prepareHarnessContinuity!({
-            agentSessionId,
+            launchId,
             threadId: entry.threadId,
             workspaceId: entry.workspaceId,
             ...successor,
@@ -9071,8 +9071,8 @@ describe('createConfiguredTurnExecutor', () => {
             native
               .admitTurn(incomingEntry, {
                 attemptId: nextAttemptId,
-                agentSessionId: testEntityId('as', 'capture_partial_fresh_epoch'),
-                candidateAgentSessionId: testEntityId('as', 'capture_partial_fresh_epoch'),
+                launchId: testEntityId('as', 'capture_partial_fresh_epoch'),
+                candidateLaunchId: testEntityId('as', 'capture_partial_fresh_epoch'),
               })
               .then((admission) => {
                 incoming.admission = admission;
@@ -9217,7 +9217,7 @@ describe('createConfiguredTurnExecutor', () => {
     );
     expect(readAdmittedTestNanoHost(coreDb, (sqlite) => getWorkerBackendSession({ sqlite }, attemptId))).toMatchObject({
       attemptId,
-      agentSessionId,
+      launchId,
       packageSnapshotId: admitted.pkg.snapshotId,
       workspaceId: DEMO_WORKSPACE_ID,
       threadId: DEMO_THREAD_ID,
@@ -9250,7 +9250,7 @@ describe('createConfiguredTurnExecutor', () => {
     const bundle = listStoredWorkspaceEvidenceBundles(db, DEMO_WORKSPACE_ID).find(
       (value) =>
         value.turnId === entry.turnId &&
-        value.agentSessionId === agentSessionId &&
+        value.launchId === launchId &&
         value.contentDigests.includes(digest)
     );
     expect(bundle).toMatchObject({
@@ -9522,7 +9522,7 @@ describe('createConfiguredTurnExecutor', () => {
     const store = await createDemoStore({ dataRoot: coreDb.dataRoot });
     workspaceId = DEMO_WORKSPACE_ID;
     recordWorkspaceOwnerMembership({ coreDb, workspaceId, ownerUserId });
-    const agentSessionId = testEntityId('as', 'collection-versions');
+    const launchId = testEntityId('as', 'collection-versions');
     const setup = createTestAgentSetup({
       imageRef: `sha256:${'a'.repeat(64)}`,
       requiredCapabilities: ['trusted-worker-inference-relay'],
@@ -9552,7 +9552,7 @@ describe('createConfiguredTurnExecutor', () => {
       ownerScope: 'workspace',
       workspaceId,
       targetAgentId: setup.manifest.id,
-      targetAgentSessionId: agentSessionId,
+      targetLaunchId: launchId,
       allowedInjectionPaths: ['runtime-env'],
       lifetime: 'workspace',
     });
@@ -9607,12 +9607,12 @@ describe('createConfiguredTurnExecutor', () => {
       beforeSubmit
     ) => {
       const result = nativeVault(db, kind, record, beforeSubmit);
-      const receipt = record as { readonly grantId?: string; readonly agentSessionId?: string };
+      const receipt = record as { readonly grantId?: string; readonly launchId?: string };
       if (
         db === coreDb &&
         kind === 'receipt-create' &&
         receipt.grantId === grantId &&
-        receipt.agentSessionId === agentSessionId
+        receipt.launchId === launchId
       ) {
         void result.then(() => receiptSettled.resolve(), receiptSettled.reject);
       }
@@ -9640,8 +9640,8 @@ describe('createConfiguredTurnExecutor', () => {
       await publishFactoryAdmission(store, entry);
       const turn = await native.admitTurn(entry, {
         attemptId: testEntityId('attempt', `collection-versions-${label}`),
-        agentSessionId,
-        candidateAgentSessionId: agentSessionId,
+        launchId,
+        candidateLaunchId: launchId,
       });
       admitted.push(turn);
       await native.waitForStartup(turnId);
@@ -9673,7 +9673,7 @@ describe('createConfiguredTurnExecutor', () => {
         expect.objectContaining({
           planId: originalPlan!.planId,
           grantId,
-          agentSessionId: real.environmentPackage.scope.agentSessionId,
+          launchId: real.environmentPackage.scope.launchId,
         })
       );
       // Current version moves to 8 while the original one-shot Sandbox is still live.
@@ -9701,7 +9701,7 @@ describe('createConfiguredTurnExecutor', () => {
             vaultReferenceId: referenceId,
             materialVersion: 7,
             outcome: 'succeeded',
-            agentSessionId: real.environmentPackage.scope.agentSessionId,
+            launchId: real.environmentPackage.scope.launchId,
           }),
         ]);
       }
@@ -9750,7 +9750,7 @@ describe('createConfiguredTurnExecutor', () => {
             vaultReferenceId: referenceId,
             materialVersion: 7,
             outcome: 'succeeded',
-            agentSessionId: real.environmentPackage.scope.agentSessionId,
+            launchId: real.environmentPackage.scope.launchId,
           });
       }
       for (const versions of [
@@ -9876,9 +9876,9 @@ describe('createConfiguredTurnExecutor', () => {
         readAdmittedTestNanoHost(f.coreDb, (sqlite) =>
           sqlite
             .prepare(
-              "SELECT participant_id FROM participant_launches WHERE agent_session_id = ? AND state IN ('claimed', 'closing')"
+              "SELECT participant_id FROM participant_launches WHERE launch_id = ? AND state IN ('claimed', 'closing')"
             )
-            .all(agentSessionId)
+            .all(launchId)
         );
       expect(resident()).toEqual([]);
       await expect(admit('successor')).rejects.toThrow(/participant run reservation/i);
@@ -10204,7 +10204,7 @@ describe('createConfiguredTurnExecutor', () => {
       const independent = await completeNanoHostPackage({
         scope: {
           ...environmentPackage.scope,
-          agentSessionId: testEntityId('as', 'missing_skill_independent'),
+          launchId: testEntityId('as', 'missing_skill_independent'),
           threadId: testEntityId('th', 'missing_skill_independent'),
           turnId: testEntityId('tu', 'missing_skill_independent'),
           workspaceId: testEntityId('ws', 'missing_skill_independent'),
@@ -10250,7 +10250,7 @@ describe('createConfiguredTurnExecutor', () => {
       );
       const input = {
         agentSetup: createTestAgentSetup(),
-        freshAgentSessionId: independent.scope.agentSessionId,
+        freshLaunchId: independent.scope.launchId,
         requestId: 'request_missing_skill_independent',
         turn,
         turnInput: 'Prepare an independent Worker.',
@@ -10259,7 +10259,7 @@ describe('createConfiguredTurnExecutor', () => {
       } satisfies PrepareLaunchForTurnInput;
       const executor = runtime.turnExecutor as WorkerGovernanceTurnExecutor;
       const expected = {
-        agentSessionId: independent.scope.agentSessionId,
+        launchId: independent.scope.launchId,
         currentResident: null,
         replacementRequired: false,
       };
@@ -10438,7 +10438,7 @@ describe('createConfiguredTurnExecutor', () => {
         const wire = await accept(command);
         // Keep credentials out of the retained command observation.
         const {
-          agentSessionId,
+          launchId,
           harnessHandleId,
           turnId,
           leaseId,
@@ -10449,7 +10449,7 @@ describe('createConfiguredTurnExecutor', () => {
         commands.push({
           ...wire,
           body: {
-            agentSessionId,
+            launchId,
             harnessHandleId,
             turnId,
             leaseId,
@@ -10458,7 +10458,7 @@ describe('createConfiguredTurnExecutor', () => {
             nativeEnvironment,
           },
         });
-        if (!sharedAdapters && wire.operation === 'session.open' && agentSessionId === nextId) {
+        if (!sharedAdapters && wire.operation === 'session.open' && launchId === nextId) {
           predecessorAtOpen = threadProof(coreDb, {workspaceId, threadId: initialThreadId});
           closeAtOpen = results.find(
             (result) =>
@@ -10543,7 +10543,7 @@ describe('createConfiguredTurnExecutor', () => {
           : index
             ? nextId
             : originalId;
-        const agentSessionId = reusesSession ? originalId : candidateId;
+        const launchId = reusesSession ? originalId : candidateId;
         const selectedStorage =
           sharedAdapters && index
             ? readAdmittedTestNanoHost(coreDb, (sqlite) => getWorkerStorageBinding({ sqlite }, predecessorStorage!))
@@ -10580,8 +10580,8 @@ describe('createConfiguredTurnExecutor', () => {
           : null;
         const pendingAdmission = native.admitTurn(entry, {
           attemptId,
-          agentSessionId,
-          candidateAgentSessionId: candidateId,
+          launchId,
+          candidateLaunchId: candidateId,
         });
         if (index && widerRetirement) {
           if (!originalStorage || !originalPackage)
@@ -10612,9 +10612,9 @@ describe('createConfiguredTurnExecutor', () => {
         try {
           expect(store.getTurnById(turnId)).toMatchObject({ status: 'running' });
           const launch = originalLaunch(coreDb, entry);
-          expect(launch).toMatchObject({launchId: agentSessionId, packageSnapshotId: pkg.snapshotId});
+          expect(launch).toMatchObject({launchId: launchId, packageSnapshotId: pkg.snapshotId});
           launches.push(launch);
-          expect(pkg.scope).toMatchObject({ agentSessionId, turnId, requestId: entry.requestId });
+          expect(pkg.scope).toMatchObject({ launchId, turnId, requestId: entry.requestId });
           if (sharedAdapters) {
             expect(pkg.scope).toMatchObject({
               threadId,
@@ -10628,14 +10628,14 @@ describe('createConfiguredTurnExecutor', () => {
           }
           packages.set(attemptId, pkg.snapshotId);
           const opened = commands.find(
-            (c) => c.operation === 'session.open' && c.body.agentSessionId === agentSessionId
+            (c) => c.operation === 'session.open' && c.body.launchId === launchId
           )!;
           const started = commands.find(
             (c) => c.operation === 'turn.start' && c.body.turnId === turnId
           )!;
           expect(opened.body.harnessHandleId).toEqual(expect.any(String));
           expect(started.body).toMatchObject({
-            agentSessionId,
+            launchId,
             harnessHandleId: opened.body.harnessHandleId,
             turnId,
             leaseId: attemptId,
@@ -10726,7 +10726,7 @@ describe('createConfiguredTurnExecutor', () => {
                 originalPackage.supply.mcpServers.length + 1
               );
             expect(observeResidentWorker(coreDb, entry)).toMatchObject({
-              id: agentSessionId, occupiedTurnId: turnId,
+              id: launchId, occupiedTurnId: turnId,
             });
           } else if (!originalPackage) originalPackage = pkg;
           if (localClose) {
@@ -10773,9 +10773,9 @@ describe('createConfiguredTurnExecutor', () => {
             fenceRef: expect.any(String),
           });
           const resident = observeResidentWorker(coreDb, entry)!;
-          expect(threadProof(coreDb, entry)).toMatchObject({turnId, launchId:agentSessionId, nativeHandleDigest:'a'.repeat(64)});
+          expect(threadProof(coreDb, entry)).toMatchObject({turnId, launchId:launchId, nativeHandleDigest:'a'.repeat(64)});
           expect(resident).toMatchObject({
-            id: agentSessionId, occupiedTurnId: null,
+            id: launchId, occupiedTurnId: null,
             nativeHandleDigest: 'a'.repeat(64),
             retainedStorage: expect.any(Object),
           });
@@ -10799,10 +10799,10 @@ describe('createConfiguredTurnExecutor', () => {
             ? ['session.open', 'session.inspect', 'turn.start']
             : ['session.open', 'session.inspect', 'session.close', 'turn.start']
         ).toContain(command.operation);
-        expect(sessionIds).toContain(command.body.agentSessionId);
+        expect(sessionIds).toContain(command.body.launchId);
         const started = commands.find(
           (c) =>
-            c.operation === 'turn.start' && c.body.agentSessionId === command.body.agentSessionId
+            c.operation === 'turn.start' && c.body.launchId === command.body.launchId
         )!;
         expect(command.harnessInstanceId).toBe(started.harnessInstanceId);
         expect(command.body.harnessHandleId).toBe(
@@ -10821,7 +10821,7 @@ describe('createConfiguredTurnExecutor', () => {
         expect(
           commands.find((command) => command.operation === 'session.close')!.body
         ).toMatchObject({
-          agentSessionId: originalId,
+          launchId: originalId,
           harnessHandleId: commands[0]!.body.harnessHandleId,
         });
       expect(new Set(commands.map((command) => command.operationId)).size).toBe(commands.length);
@@ -10930,7 +10930,7 @@ describe('createConfiguredTurnExecutor', () => {
     try {
       const environmentPackage = await completeNanoHostPackage({
         scope: {
-          agentSessionId: testEntityId('as', 'as_cold_slot_absent'),
+          launchId: testEntityId('as', 'as_cold_slot_absent'),
           threadId: 'th_00000000-0000-7d65-8e5e-41063cbfcd4f',
           turnId: testEntityId('tu', 'turn_cold_slot_absent'),
           workspaceId: 'ws_00000000-0000-74d8-aece-4769474f6ae5',
@@ -11095,7 +11095,7 @@ describe('createConfiguredTurnExecutor', () => {
         ...readRuntimeConfig(),
         maxDispatches: 1,
         createAttemptId: () => testEntityId('attempt', `selected_slot_${entry.turnId}`),
-        createAgentSessionId: () => testEntityId('as', `selected_slot_${entry.turnId}`),
+        createLaunchId: () => testEntityId('as', `selected_slot_${entry.turnId}`),
       });
     const run = async (entry: Awaited<ReturnType<typeof entryFor>>, expectedSessionId?: string) => {
       const work = native.executionFor(entry.turnId);
@@ -11130,13 +11130,13 @@ describe('createConfiguredTurnExecutor', () => {
         threadId: entry.threadId,
         turnId: entry.turnId,
         requestId: entry.requestId,
-        agentSessionId: sessionId,
+        launchId: sessionId,
       });
       const start = commands.mock.calls.find(
         ([command]) => command.operation === 'turn.start' && command.body.turnId === entry.turnId
       )![0];
       expect(start.body).toMatchObject({
-        agentSessionId: sessionId,
+        launchId: sessionId,
         leaseId: attempt.attemptId,
         packageSnapshotId: pkg.snapshotId,
       });
@@ -11277,7 +11277,7 @@ describe('createConfiguredTurnExecutor', () => {
       expect(new Set(startAuthorities).size).toBe(3);
       expect(
         readAdmittedThreadHandleLaunch(coreDb, { workspaceId, threadId: a })
-      ).toEqual({ agentSessionId: first.session.launchId });
+      ).toEqual({ launchId: first.session.launchId });
 
       const freshChoice = { kind: 'fresh' as const, goalId: null, taskId: null };
       const conflict = await entryFor('fresh_conflict', a, freshChoice);
@@ -11332,7 +11332,7 @@ describe('createConfiguredTurnExecutor', () => {
       for (const { session } of [prior, first, fresh, unrelated]) {
         const open = commands.mock.calls.find(
           ([command]) =>
-            command.operation === 'session.open' && command.body.agentSessionId === session.id
+            command.operation === 'session.open' && command.body.launchId === session.id
         )![0];
         expect(open.body).toMatchObject({ resume: null });
       }
@@ -11405,7 +11405,7 @@ describe('createConfiguredTurnExecutor', () => {
         timestamp: '2026-08-21T00:00:00.000Z',
       });
       const nonProjectingIdentity: WorkerGovernanceBackendSessionIdentity = {
-        agentSessionId: testEntityId('as', 'as_lookup_none'),
+        launchId: testEntityId('as', 'as_lookup_none'),
         backendKind: 'openshell',
         backendSessionId: nanoHostBackendSessionId(otherIncarnation, 'aepsnap_lookup_none'),
         deploymentId: 'deployment_lookup',
@@ -11434,7 +11434,7 @@ describe('createConfiguredTurnExecutor', () => {
       const ambiguousAgent = testEntityId('as', 'as_lookup_ambiguous');
       await openNanoHostHarnessHandle(coreDb, {
         bindingCompatibilityKey: 'e'.repeat(64),
-        agentSessionId: ambiguousAgent,
+        launchId: ambiguousAgent,
         harnessHandleId: 'binding-lookup-dup',
         effectiveSetupGeneration: 1,
         harnessInstanceId: 'harness-lookup-dup',
@@ -11448,7 +11448,7 @@ describe('createConfiguredTurnExecutor', () => {
       })?.sandboxBindingRef).toBe('sandbox-binding-lookup-a');
       expect(backend.findDurableSandboxBinding({
         ...nonProjectingIdentity,
-        agentSessionId: ambiguousAgent,
+        launchId: ambiguousAgent,
         backendSessionId: nanoHostBackendSessionId(originalIncarnation, 'aepsnap_lookup_ambiguous'),
         packageSnapshotId: 'aepsnap_lookup_ambiguous',
         stagingDirectoryRef: 'server/runtime/worker-backend-sessions/aepsnap_lookup_ambiguous',
@@ -11472,7 +11472,7 @@ describe('createConfiguredTurnExecutor', () => {
       mutateAdmittedTestNanoHost(coreDb, (sqlite) => sqlite
         .prepare(
           `INSERT INTO worker_backend_sessions (
-             attempt_id, workspace_id, thread_id, turn_id, agent_session_id,
+             attempt_id, workspace_id, thread_id, turn_id, launch_id,
              package_snapshot_id, backend_kind, deployment_id, backend_session_id,
              runtime_target_id, origin_physical_epoch, backend_lineage_json, sandbox_binding_ref,
              staging_directory_ref, workspace_handoff_state, state, created_at, updated_at
@@ -11489,7 +11489,7 @@ describe('createConfiguredTurnExecutor', () => {
         .run('2026-08-21T00:00:00.000Z', '2026-08-21T00:00:00.000Z'));
       const workerIdentity: WorkerGovernanceBackendSessionIdentity = {
         ...nonProjectingIdentity,
-        agentSessionId: testEntityId('as', 'as_lookup_worker'),
+        launchId: testEntityId('as', 'as_lookup_worker'),
         backendSessionId: nanoHostBackendSessionId(testEntityId('sbxi', 'lookup_worker'), 'aepsnap_lookup_worker'),
         packageSnapshotId: 'aepsnap_lookup_worker',
         stagingDirectoryRef: 'server/runtime/worker-backend-sessions/aepsnap_lookup_worker',
@@ -11519,7 +11519,7 @@ describe('createConfiguredTurnExecutor', () => {
       });
       await openNanoHostHarnessHandle(coreDb, {
         bindingCompatibilityKey: 'e'.repeat(64),
-        agentSessionId: testEntityId('as', 'as_lookup_agent'),
+        launchId: testEntityId('as', 'as_lookup_agent'),
         harnessHandleId: 'binding-lookup-agent',
         effectiveSetupGeneration: 1,
         harnessInstanceId: 'harness-lookup-agent',
@@ -11529,7 +11529,7 @@ describe('createConfiguredTurnExecutor', () => {
       });
       const agentIdentity: WorkerGovernanceBackendSessionIdentity = {
         ...nonProjectingIdentity,
-        agentSessionId: testEntityId('as', 'as_lookup_agent'),
+        launchId: testEntityId('as', 'as_lookup_agent'),
         backendSessionId: nanoHostBackendSessionId(testEntityId('sbxi', 'lookup_agent'), 'aepsnap_lookup_agent'),
         packageSnapshotId: 'aepsnap_lookup_agent',
         stagingDirectoryRef: 'server/runtime/worker-backend-sessions/aepsnap_lookup_agent',
@@ -11685,7 +11685,7 @@ describe('createConfiguredTurnExecutor', () => {
           runtime: { image: { kind: 'reference', ref: 'openkit/worker:test' } },
           schemaVersion: 1,
           scope: {
-            agentSessionId: testEntityId('as', `agent-session-${turnId}`),
+            launchId: testEntityId('as', `agent-session-${turnId}`),
             threadId: testEntityId('th', `thread-${turnId}`),
             triggerActor: {
               kind: 'user',
@@ -11825,7 +11825,7 @@ describe('createConfiguredTurnExecutor', () => {
         : { ownerScope: 'workspace' as const, workspaceId };
       const referenceId = testEntityId('vault', label);
       const grantId = testEntityId('grant', label);
-      const agentSessionId = testEntityId('as', label);
+      const launchId = testEntityId('as', label);
       const attemptId = testEntityId('attempt', label);
       const secret = 'private-runtime-revocation-canary';
       const vaultUnlockState = createVaultUnlockState({
@@ -11854,7 +11854,7 @@ describe('createConfiguredTurnExecutor', () => {
         ...owner,
         allowedInjectionPaths: ['runtime-env'],
         lifetime: serverReference ? 'agent-session' : 'workspace',
-        ...(serverReference ? { targetAgentSessionId: agentSessionId } : {}),
+        ...(serverReference ? { targetLaunchId: launchId } : {}),
       });
       const setup = createTestAgentSetup({
         requiredCapabilities: ['trusted-worker-inference-relay'],
@@ -12010,8 +12010,8 @@ describe('createConfiguredTurnExecutor', () => {
           });
           const admission = native.admitTurn(entry, {
             attemptId,
-            agentSessionId,
-            candidateAgentSessionId: agentSessionId,
+            launchId,
+            candidateLaunchId: launchId,
           });
           void admission.catch(() => undefined);
           let revocation: Promise<Response> | undefined;
@@ -12159,7 +12159,7 @@ describe('createConfiguredTurnExecutor', () => {
             });
             expect(claims()).toEqual(originalClaims.map(({ id }) => ({ id, state: 'disposed' })));
             expect(sandboxByBinding(sibling.sandboxBindingRef)).toEqual(readySibling);
-            expect(originalLaunch(coreDb, entry).launchId).toBe(agentSessionId);
+            expect(originalLaunch(coreDb, entry).launchId).toBe(launchId);
             expect(observeResidentWorker(coreDb, entry)).toBeNull();
             expect(JSON.stringify(await response.json())).not.toContain(secret);
           } finally {
@@ -12172,13 +12172,13 @@ describe('createConfiguredTurnExecutor', () => {
         }
         admitted = await native.admitTurn(entry, {
           attemptId,
-          agentSessionId,
-          candidateAgentSessionId: agentSessionId,
+          launchId,
+          candidateLaunchId: launchId,
         });
         await vi.waitFor(() => expect(listVaultInjectionReceipts(coreDb)).toHaveLength(1));
         const receipts = listVaultInjectionReceipts(coreDb);
         expect(receipts).toEqual([
-          expect.objectContaining({ grantId, agentSessionId, revocationStatus: 'active' }),
+          expect.objectContaining({ grantId, launchId, revocationStatus: 'active' }),
         ]);
         const opened = await commands.mock.results.find(
           (result, index) =>
@@ -12206,7 +12206,7 @@ describe('createConfiguredTurnExecutor', () => {
         if (idle) {
           await admitted.complete();
           expect(observeResidentWorker(coreDb, entry)).toBeNull();
-        } else expect(observeResidentWorker(coreDb, entry)).toMatchObject({ id: agentSessionId, occupiedTurnId: entry.turnId });
+        } else expect(observeResidentWorker(coreDb, entry)).toMatchObject({ id: launchId, occupiedTurnId: entry.turnId });
         // Terminal cleanup of an exposed runtime-env Sandbox stops it (M7) before revocation.
         expect(
           [...native.outside.bindings.values()].flatMap((sessions) => [...sessions.values()])
@@ -12221,7 +12221,7 @@ describe('createConfiguredTurnExecutor', () => {
           const storage = readAdmittedTestNanoHost(coreDb, (sqlite) => getWorkerStorageBinding({ sqlite },
             originalLaunch(coreDb, entry).retainedStorage
           ))!;
-          const siblingAgentSessionId = testEntityId('as', `${label}-sibling`);
+          const siblingLaunchId = testEntityId('as', `${label}-sibling`);
           const siblingAttemptId = testEntityId('attempt', `${label}-sibling`);
           const siblingEntry = await createTestQueueEntry(coreDb, {
             ...entry,
@@ -12254,7 +12254,7 @@ describe('createConfiguredTurnExecutor', () => {
             workspaceMcpServerCatalogs: configuration.workspaceMcpServerCatalogs,
             maxDispatches: 1,
             createAttemptId: () => siblingAttemptId,
-            createAgentSessionId: () => siblingAgentSessionId,
+            createLaunchId: () => siblingLaunchId,
           });
           // The original's unresolved writer holds the Workspace and the selected storage. The
           // sibling stays queued in FIFO order without an attempt (durable Scheduler design, Queue
@@ -12265,8 +12265,8 @@ describe('createConfiguredTurnExecutor', () => {
           });
           expect(native.effects).toHaveLength(beforeAdmissionEffects);
           expect(
-            listVaultInjectionReceipts(coreDb).map((receipt) => receipt.agentSessionId)
-          ).toEqual([agentSessionId]);
+            listVaultInjectionReceipts(coreDb).map((receipt) => receipt.launchId)
+          ).toEqual([launchId]);
           expect(observeResidentWorker(coreDb, siblingEntry)).toBeNull();
           const backend = native.executor.executionBackend as WorkerGovernanceBackend;
           const collect = backend.collectTranscript.bind(backend);
@@ -12302,8 +12302,8 @@ describe('createConfiguredTurnExecutor', () => {
                     readAdmittedTestNanoHost(coreDb, (sqlite) => sqlite
                       .prepare(`SELECT b.harness_handle_id
               FROM harness_handles b
-              WHERE b.agent_session_id = ?`)
-                      .get(agentSessionId))
+              WHERE b.launch_id = ?`)
+                      .get(launchId))
                   ).toBeUndefined();
                   // The one-shot stop has removed the live binding before this publication (M7).
                   firstCloseoutPaused.resolve();
@@ -12320,19 +12320,19 @@ describe('createConfiguredTurnExecutor', () => {
             expect(
               readAdmittedTestNanoHost(coreDb, (sqlite) => sqlite
                 .prepare(`SELECT h.sandbox_runtime_id AS sandboxRuntimeId,
-            b.agent_session_id AS agentSessionId FROM harness_handles b
+            b.launch_id AS launchId FROM harness_handles b
             JOIN harness_instance_records h ON h.harness_instance_id = b.harness_instance_id
-            ORDER BY b.agent_session_id`)
+            ORDER BY b.launch_id`)
                 .all())
             ).toEqual(
-              expect.arrayContaining([{ sandboxRuntimeId: expect.any(String), agentSessionId }])
+              expect.arrayContaining([{ sandboxRuntimeId: expect.any(String), launchId }])
             );
             expect(
               readAdmittedTestNanoHost(coreDb, (sqlite) => sqlite.prepare('SELECT COUNT(*) AS count FROM sandbox_runtime_records').get())
             ).toEqual({ count: 1 });
             const originalReceipts = listVaultInjectionReceipts(coreDb);
-            expect(originalReceipts.map((receipt) => receipt.agentSessionId).sort()).toEqual([
-              agentSessionId,
+            expect(originalReceipts.map((receipt) => receipt.launchId).sort()).toEqual([
+              launchId,
             ]);
             firstCloseout = admitted.complete();
             void firstCloseout.then(
@@ -12425,7 +12425,7 @@ describe('createConfiguredTurnExecutor', () => {
                 phase: 'closed',
                 fenceRef: expect.any(String),
               });
-            expect(originalLaunch(coreDb, entry).launchId).toBe(agentSessionId);
+            expect(originalLaunch(coreDb, entry).launchId).toBe(launchId);
             expect(observeResidentWorker(coreDb, siblingEntry)).toBeNull();
             expect(store.getTurnLineage(store.getTurnById(siblingEntry.turnId))?.launchId).toBeNull();
             expect(JSON.stringify(await response.json())).not.toContain(secret);
@@ -12452,7 +12452,7 @@ describe('createConfiguredTurnExecutor', () => {
           const materialize = backend.materialize.bind(backend);
           const failure = new Error('Controlled failure after backend anchor publication.');
           let failedAtPublishedAnchor = false;
-          let publishedAgentSessionId = '';
+          let publishedLaunchId = '';
           const preparation = vi
             .spyOn(backend, 'materialize')
             .mockImplementationOnce(async (pkg, context) =>
@@ -12462,12 +12462,12 @@ describe('createConfiguredTurnExecutor', () => {
                   await context?.beforeMaterialization?.(identity);
                   const row = readAdmittedTestNanoHost(coreDb, (sqlite) =>
                     getWorkerBackendSession({ sqlite }, failedAttemptId)
-                  ) as { agentSessionId?: string; packageSnapshotId?: string } | undefined;
-                  publishedAgentSessionId = row?.agentSessionId ?? '';
+                  ) as { launchId?: string; packageSnapshotId?: string } | undefined;
+                  publishedLaunchId = row?.launchId ?? '';
                   // A later turn gets its own session. It does not enter the stopped resident (M7).
-                  expect(publishedAgentSessionId).not.toBe('');
-                  expect(publishedAgentSessionId).not.toBe(agentSessionId);
-                  expect(row?.packageSnapshotId).toContain(publishedAgentSessionId);
+                  expect(publishedLaunchId).not.toBe('');
+                  expect(publishedLaunchId).not.toBe(launchId);
+                  expect(row?.packageSnapshotId).toContain(publishedLaunchId);
                   failedAtPublishedAnchor = true;
                   throw failure;
                 },
@@ -12479,8 +12479,8 @@ describe('createConfiguredTurnExecutor', () => {
             try {
               await native.admitTurn(later, {
                 attemptId: failedAttemptId,
-                agentSessionId,
-                candidateAgentSessionId: testEntityId('as', `${label}-unused`),
+                launchId,
+                candidateLaunchId: testEntityId('as', `${label}-unused`),
               });
             } catch (error) {
               laterError = error;
@@ -12493,13 +12493,13 @@ describe('createConfiguredTurnExecutor', () => {
             preparation.mockRestore();
           }
           expect(failedAtPublishedAnchor).toBe(true);
-          expect(store.getTurnLineage(store.getTurnById(later.turnId))?.launchId).toBe(publishedAgentSessionId);
+          expect(store.getTurnLineage(store.getTurnById(later.turnId))?.launchId).toBe(publishedLaunchId);
           const db = openWorkspaceReadDb(coreDb.dataRoot, workspaceId);
           try {
             expect(readPublishedTurnRun(db.sqlite, later)).toBeNull();
           } finally { db.sqlite.close(); }
           expect(attempts.requireSchedulerExecutionAttempt(coreDb, failedAttemptId)).toMatchObject({
-            agentSessionId: publishedAgentSessionId,
+            launchId: publishedLaunchId,
             phase: 'closed',
             disposition: 'not_accepted',
             operationId: null,
@@ -12573,7 +12573,7 @@ describe('createConfiguredTurnExecutor', () => {
                   ? { referenceId, requestId: testEntityId('tu', `${label}-revoke`).slice(3) }
                   : { workspaceId, ...(route === 'reference' ? { referenceId } : { grantId }) }),
                 ...(route === 'narrow'
-                  ? { constraints: { targetAgentSessionId: agentSessionId } }
+                  ? { constraints: { targetLaunchId: launchId } }
                   : {}),
               }),
             }
@@ -12689,7 +12689,7 @@ describe('createConfiguredTurnExecutor', () => {
           if (binding === 'busy')
             expect(store.getTurnById(entry.turnId).status).toBe('interrupted');
         }
-        expect(originalLaunch(coreDb, entry).launchId).toBe(agentSessionId);
+        expect(originalLaunch(coreDb, entry).launchId).toBe(launchId);
         expect(JSON.stringify(await response.json())).not.toContain(secret);
       } finally {
         if (originalBackendSessionId !== undefined)
@@ -12731,11 +12731,11 @@ describe('createConfiguredTurnExecutor', () => {
         null,
         { turnId: testEntityId('tu', 'turn_factory_interrupt'), status:'pending', executorKind:'worker', agentId:'agent_codex_host' }
       );
-      const agentSessionId = testEntityId('as', 'as_factory_interrupt');
+      const launchId = testEntityId('as', 'as_factory_interrupt');
       const packageSnapshotId = 'aepsnap_factory_interrupt';
       const db = openWorkspaceDb(coreDb.dataRoot, workspaceIdForOwner(turn.owner));
       try {
-        db.sqlite.transaction(() => admitTestThreadRun(db,turn.threadId,turn.id,agentSessionId,{
+        db.sqlite.transaction(() => admitTestThreadRun(db,turn.threadId,turn.id,launchId,{
           environmentPackageSnapshotId:packageSnapshotId,
           retainedStorage:{storageRef:testEntityId('wst',turn.id),workSlotRef:'worker',attachmentGeneration:1},
         }))();
@@ -12743,7 +12743,7 @@ describe('createConfiguredTurnExecutor', () => {
       const priorPackageSnapshotId = `${packageSnapshotId}_prior`;
       workerControlGateway.registerSession({
         scope: {
-          agentSessionId,
+          launchId,
           requestId: null,
           threadId: turn.threadId,
           turnId: turn.id,
@@ -12753,7 +12753,7 @@ describe('createConfiguredTurnExecutor', () => {
       } as AgentEnvironmentPackage);
       workerControlGateway.registerSession({
         scope: {
-          agentSessionId,
+          launchId,
           requestId: null,
           threadId: turn.threadId,
           turnId: turn.id,
@@ -12875,7 +12875,7 @@ describe('createConfiguredTurnExecutor', () => {
           },
         },
         scope: {
-          agentSessionId: testEntityId('as', 'as_human_gate'),
+          launchId: testEntityId('as', 'as_human_gate'),
           threadId: 'th_00000000-0000-7b36-ada8-71118e96b488',
           turnId: testEntityId('tu', 'turn_human_gate'),
           workspaceId: 'ws_00000000-0000-7fa5-9782-1098693cdfc1',
@@ -12936,7 +12936,7 @@ describe('createConfiguredTurnExecutor', () => {
         };
         environmentPackage = await resolveAgentEnvironmentPackage({
           captureCoverage: { scope: 'server', value: 'off' },
-          agentSessionId: testEntityId('as', 'as_human_gate'),
+          launchId: testEntityId('as', 'as_human_gate'),
           agentSetup: {
             ...setup,
             manifest: {
@@ -13014,7 +13014,7 @@ describe('createConfiguredTurnExecutor', () => {
       // A directly authored manifest grant requires Server scope and real private sink lineage.
       const referenceId = testEntityId('vault', 'dispatch-canary');
       const grantId = testEntityId('grant', 'dispatch-canary');
-      const { workspaceId, threadId, turnId, agentSessionId, triggerActor } =
+      const { workspaceId, threadId, turnId, launchId, triggerActor } =
         environmentPackage.scope;
       vaultUnlockState.backend().store({
         referenceId,
@@ -13034,7 +13034,7 @@ describe('createConfiguredTurnExecutor', () => {
         vaultReferenceId: referenceId,
         ownerScope: 'server',
         targetAgentId: environmentPackage.agent.agentId,
-        targetAgentSessionId: agentSessionId,
+        targetLaunchId: launchId,
         allowedInjectionPaths: ['runtime-env'],
         lifetime: 'agent-session',
       });
@@ -13062,7 +13062,7 @@ describe('createConfiguredTurnExecutor', () => {
       const receipts: CreateVaultInjectionReceiptInput[] = [];
       const resolution: Parameters<typeof resolveAgentEnvironmentPackage>[0] = {
         captureCoverage: { scope: 'server', value: 'off' },
-        agentSessionId,
+        launchId,
         agentSetup: createTestAgentSetup({
           adapter: adapterId,
           agentId: environmentPackage.agent.agentId,
@@ -13163,7 +13163,7 @@ describe('createConfiguredTurnExecutor', () => {
       const recordedDigests: string[] = [];
       const db = openWorkspaceDb(coreDb.dataRoot, workspaceId);
       onTestFinished(() => { if (db.sqlite.open) db.sqlite.close(); });
-      const run = db.sqlite.transaction(() => admitTestThreadRun(db, threadId, turnId, agentSessionId, {
+      const run = db.sqlite.transaction(() => admitTestThreadRun(db, threadId, turnId, launchId, {
         environmentPackageSnapshotId: environmentPackage.snapshotId,
         attemptId: testEntityId('attempt', 'lease_human_gate'),
         harnessKind: adapterId,
@@ -13323,8 +13323,8 @@ describe('createConfiguredTurnExecutor', () => {
       // Native turn.start acknowledgement proves the generated private sink completed.
       for (const receipt of receipts) await createVaultInjectionReceipt(coreDb, receipt);
       expect(readAdmittedTestNanoHost(coreDb, (sqlite) => sqlite.prepare(
-        'SELECT occupied_turn_id, occupied_attempt_id FROM harness_residency WHERE agent_session_id = ?'
-      ).get(environmentPackage.scope.agentSessionId))).toEqual({
+        'SELECT occupied_turn_id, occupied_attempt_id FROM harness_residency WHERE launch_id = ?'
+      ).get(environmentPackage.scope.launchId))).toEqual({
         occupied_turn_id: environmentPackage.scope.turnId,
         occupied_attempt_id: testEntityId('attempt', 'lease_human_gate'),
       });
@@ -13494,7 +13494,7 @@ describe('createConfiguredTurnExecutor', () => {
         interruptReply.resolve();
         const interrupt = await interruptResult!;
         expect(interrupt.body).toMatchObject({
-          agentSessionId: testEntityId('as', 'as_human_gate'),
+          launchId: testEntityId('as', 'as_human_gate'),
           leaseId: testEntityId('attempt', 'lease_human_gate'),
           purpose: 'interrupt',
           turnId: testEntityId('tu', 'turn_human_gate'),
@@ -13550,7 +13550,7 @@ describe('createConfiguredTurnExecutor', () => {
         const admitNext = async () =>
           await openNanoHostHarnessHandle(coreDb, {
             bindingCompatibilityKey: 'e'.repeat(64),
-            agentSessionId: testEntityId('as', 'as_human_gate_next'),
+            launchId: testEntityId('as', 'as_human_gate_next'),
             harnessHandleId: 'binding_human_gate_next',
             effectiveSetupGeneration: 1,
             harnessInstanceId: harness.harnessInstanceId,
@@ -13584,7 +13584,7 @@ describe('createConfiguredTurnExecutor', () => {
       else expect(sandboxes).toEqual(['stopped']);
       if (purpose === 'failed-ready') {
         expect(threadProof(coreDb, environmentPackage.scope)).toMatchObject({
-          launchId: agentSessionId, turnId, nativeHandleDigest: 'a'.repeat(64),
+          launchId: launchId, turnId, nativeHandleDigest: 'a'.repeat(64),
           retainedStorage: materialization.retainedStorage,
         });
       }
@@ -13699,7 +13699,7 @@ describe('createConfiguredTurnExecutor', () => {
         const environmentPackage = {
           extensions: { openkit: { workerStorage: { workSlotRef: retainedStorage.workSlotRef } } },
           scope: {
-            agentSessionId: testEntityId('as', 'as_factory_inspect'),
+            launchId: testEntityId('as', 'as_factory_inspect'),
             requestId: null,
             threadId: DEMO_THREAD_ID,
             turnId: testEntityId('tu', 'turn_factory_inspect'),
@@ -13708,7 +13708,7 @@ describe('createConfiguredTurnExecutor', () => {
           snapshotId: 'aepsnap_factory_inspect',
         } as AgentEnvironmentPackage;
         const ownerUserId = ensureLocalUser(coreDb);
-        const { agentSessionId, threadId, turnId, workspaceId } = environmentPackage.scope;
+        const { launchId, threadId, turnId, workspaceId } = environmentPackage.scope;
         recordWorkspaceOwnerMembership({ coreDb, ownerUserId, workspaceId });
         const entry = createSchedulerAdmissionEntry(coreDb, {
           backendId: 'nanohost',
@@ -13729,7 +13729,7 @@ describe('createConfiguredTurnExecutor', () => {
           entry,
           'fixture-terminal-inspection-binding',
           {
-            agentSessionId,
+            launchId,
             packageSnapshotId: environmentPackage.snapshotId,
             workerControlTokenHash: 'a'.repeat(64),
             workerInferenceTokenHash: 'b'.repeat(64),
@@ -13767,7 +13767,7 @@ describe('createConfiguredTurnExecutor', () => {
           sharedHarness: {
             sandbox: { workerStorageBinding: { storageRef: retainedStorage.storageRef } },
             adapterId: 'codex',
-            bindings: new Map([[environmentPackage.scope.agentSessionId, binding]]),
+            bindings: new Map([[environmentPackage.scope.launchId, binding]]),
           },
           terminalInspectionComplete: false,
           turnStopSettlement: Promise.resolve(),
@@ -13835,7 +13835,7 @@ describe('createConfiguredTurnExecutor', () => {
       const session = {
         environmentPackage: {
           scope: {
-            agentSessionId: testEntityId('as', 'as_factory_inspect'),
+            launchId: testEntityId('as', 'as_factory_inspect'),
             requestId: null,
             threadId: 'th_00000000-0000-728a-9acc-1d67cef1f13c',
             turnId: testEntityId('tu', 'turn_factory_inspect'),
@@ -13934,7 +13934,7 @@ describe('createConfiguredTurnExecutor', () => {
         image: { kind: 'reference', pullPolicy: 'if-not-present', ref: 'openkit/worker:test' },
       },
       scope: {
-        agentSessionId: testEntityId('as', 'as_factory_reservation_failure'),
+        launchId: testEntityId('as', 'as_factory_reservation_failure'),
         threadId: 'th_00000000-0000-72db-b3c8-374d6ada7039',
         turnId: testEntityId('tu', 'turn_factory_reservation_failure'),
         workspaceId: 'ws_00000000-0000-7788-af62-b10b8ed2158d',
@@ -13995,7 +13995,7 @@ describe('createConfiguredTurnExecutor', () => {
         acquisitionResult === 'failure' ? 'factory_newest_lease' : `acquire_${acquisitionResult}`;
       const turnId = testEntityId('tu', `turn_${suffix}`);
       const attemptId = testEntityId('attempt', `lease_${suffix}`);
-      const agentSessionId = testEntityId('as', `as_${suffix}`);
+      const launchId = testEntityId('as', `as_${suffix}`);
       const setup = createTestAgentSetup({
         imageRef: localDigest,
         requiredCapabilities: ['trusted-worker-inference-relay'],
@@ -14034,17 +14034,17 @@ describe('createConfiguredTurnExecutor', () => {
             effects.push(request);
             if (request.kind === 'image.acquire') {
               const original = attempts.requireSchedulerExecutionAttempt(coreDb, attemptId);
-              expect(store.getTurnLineage(store.getTurnById(turnId))?.launchId).toBe(agentSessionId);
+              expect(store.getTurnLineage(store.getTurnById(turnId))?.launchId).toBe(launchId);
               expect(readAdmittedTestNanoHost(coreDb, (sqlite) => getWorkerBackendSession({ sqlite }, attemptId))).toMatchObject({
                 turnId,
-                agentSessionId,
+                launchId,
               });
               // Scheduler Admission And Launch: the original preparation excludes a second grant.
               expect(() =>
                 recordTestExecutionAttempt(coreDb, {
                   entry,
                   attemptId: testEntityId('attempt', `duplicate_${suffix}`),
-                  agentSessionId,
+                  launchId,
                   inputRef: original.inputRef!,
                   bindingRef: original.bindingRef!,
                   sessionCompatibilityKey: 'duplicate-refused',
@@ -14079,7 +14079,7 @@ describe('createConfiguredTurnExecutor', () => {
           gatewayConfig: createTestGatewayConfig(),
           maxDispatches: 1,
           createAttemptId: () => attemptId,
-          createAgentSessionId: () => agentSessionId,
+          createLaunchId: () => launchId,
           providerRegistry: new ProviderRegistry([
             {
               id: 'agent-openrouter',
@@ -14114,7 +14114,7 @@ describe('createConfiguredTurnExecutor', () => {
             : ['image.acquire']
         );
         const anchor = readAdmittedTestNanoHost(coreDb, (sqlite) => getWorkerBackendSession({ sqlite }, attemptId))!;
-        expect(anchor).toMatchObject({ turnId, agentSessionId, attemptId });
+        expect(anchor).toMatchObject({ turnId, launchId, attemptId });
         expect(effects[0]?.input).toMatchObject({
           imageReference: localDigest,
           leaseId: attemptId,
@@ -14262,7 +14262,7 @@ describe('createConfiguredTurnExecutor', () => {
           image: { kind: 'reference', pullPolicy: 'never', ref: `sha256:${'1'.repeat(64)}` },
         },
         scope: {
-          agentSessionId: testEntityId('as', 'as_resume_open'),
+          launchId: testEntityId('as', 'as_resume_open'),
           threadId: 'th_00000000-0000-7180-88f8-8a00cdc67226',
           turnId: testEntityId('tu', 'turn_resume_open'),
           workspaceId: 'ws_00000000-0000-7672-9133-5f5991b8c6ba',
@@ -14435,7 +14435,7 @@ describe('createConfiguredTurnExecutor', () => {
             },
           },
           scope: {
-            agentSessionId: testEntityId('as', 'as_ready_open'),
+            launchId: testEntityId('as', 'as_ready_open'),
             threadId: 'th_00000000-0000-76d6-b987-2ed544055f3e',
             turnId: testEntityId('tu', 'turn_ready_open'),
             workspaceId: 'ws_00000000-0000-7a51-9dfb-8cae00dd2ce8',
@@ -14625,7 +14625,7 @@ describe('createConfiguredTurnExecutor', () => {
       let staleObservation = delayedGuard;
       let secondCommitted = false;
       const emptyContinuity = await continuity({
-        agentSessionId: testEntityId('as', 'busy-empty-observation'),
+        launchId: testEntityId('as', 'busy-empty-observation'),
         threadId: threadIds[1]!,
         workspaceId,
         reuseAllowed: true,
@@ -14740,9 +14740,9 @@ describe('createConfiguredTurnExecutor', () => {
         expect(store.getTurnById(first.id).status).toBe('running');
         expect(executor.releaseResults).toEqual([]);
         const firstSession = originalLaunch(coreDb, firstAttempt);
-        expect(firstSession.launchId).toBe(firstAttempt.agentSessionId);
+        expect(firstSession.launchId).toBe(firstAttempt.launchId);
         expect(observeResidentWorker(coreDb, firstAttempt)).toMatchObject({
-          id: firstAttempt.agentSessionId,
+          id: firstAttempt.launchId,
           occupiedTurnId: scenario === 'closeout' ? null : first.id,
         });
         const firstStorage = readAdmittedTestNanoHost(coreDb, (sqlite) => getWorkerStorageBinding({ sqlite }, firstSession.retainedStorage!));
@@ -14754,7 +14754,7 @@ describe('createConfiguredTurnExecutor', () => {
           workspaceId,
           threadId: first.threadId,
         });
-        expect(firstBinding).toEqual({ agentSessionId: firstAttempt.agentSessionId });
+        expect(firstBinding).toEqual({ launchId: firstAttempt.launchId });
         const effectsBefore = native.effects.length;
         const secondResponse = await post(1);
         expect(secondResponse.status, await secondResponse.clone().text()).toBe(202);
@@ -14874,7 +14874,7 @@ describe('createConfiguredTurnExecutor', () => {
           workspaceId,
           threadId: first.threadId,
           turnId: first.id,
-          agentSessionId: firstSession.launchId,
+          launchId: firstSession.launchId,
           preparationInputJson: firstAttempt.preparationInputJson,
           deadline: firstAttempt.deadline,
           disposition: 'accepted',
@@ -14900,7 +14900,7 @@ describe('createConfiguredTurnExecutor', () => {
           storageAuthority
         );
         expect(observeResidentWorker(coreDb, firstAttempt)).toMatchObject({
-          id: firstAttempt.agentSessionId,
+          id: firstAttempt.launchId,
           occupiedTurnId: scenario === 'closeout' ? null : first.id,
         });
         expect(store.getTurnById(second.id)).toMatchObject({
@@ -14973,7 +14973,7 @@ describe('createConfiguredTurnExecutor', () => {
           expect(await inspect(probe)).toBe('available');
         }
         const attemptId = testEntityId('attempt', 'attempt_busy_after_release');
-        const agentSessionId = testEntityId('as', 'as_busy_second');
+        const launchId = testEntityId('as', 'as_busy_second');
         // The same durable admission resumes after the release. Core created no attempt for it.
         expect(attempts.listSchedulerExecutionAttemptsForTurn(coreDb, secondScope)).toEqual([]);
         expect(
@@ -14981,15 +14981,15 @@ describe('createConfiguredTurnExecutor', () => {
         ).toEqual(entry);
         admitted = await native.admitTurn(entry, {
           attemptId,
-          agentSessionId,
-          candidateAgentSessionId: agentSessionId,
+          launchId,
+          candidateLaunchId: launchId,
         });
         expect(admitted.pkg.scope).toMatchObject({
           workspaceId,
           threadId: second.threadId,
           turnId: second.id,
           requestId: requestIds[1],
-          agentSessionId,
+          launchId,
         });
         if (scenario === 'late-capacity')
           expect(native.runtime.readNanoHostResidentTurnLimit()).toBe(1);
@@ -15000,7 +15000,7 @@ describe('createConfiguredTurnExecutor', () => {
             .map((result) => result.value.closeout)
         );
         expect(store.getTurnById(second.id).status).toBe('completed');
-        expect(originalLaunch(coreDb, admitted.pkg.scope).launchId).toBe(agentSessionId);
+        expect(originalLaunch(coreDb, admitted.pkg.scope).launchId).toBe(launchId);
         const closedSecond = attempts.requireSchedulerExecutionAttempt(coreDb, attemptId);
         expect(closedSecond).toMatchObject({
           phase: 'closed',
@@ -15025,9 +15025,9 @@ describe('createConfiguredTurnExecutor', () => {
           firstAttempt.inputRef,
           admitted.pkg.snapshotId,
         ]);
-        expect(starts.map((command) => command.body.agentSessionId)).toEqual([
-          firstAttempt.agentSessionId,
-          agentSessionId,
+        expect(starts.map((command) => command.body.launchId)).toEqual([
+          firstAttempt.launchId,
+          launchId,
         ]);
         const commandWires = await Promise.all(
           commandObservation.mock.results.flatMap((result) =>
@@ -15339,11 +15339,11 @@ describe('createConfiguredTurnExecutor', () => {
           ).toMatchObject({ phase: 'closed', fenceRef: expect.any(String) }),
         { timeout: 30_000 }
       );
-      const agentSessionId = testEntityId('as', 'as_reply_second');
+      const launchId = testEntityId('as', 'as_reply_second');
       admitted = await native.admitTurn(entry, {
         attemptId: testEntityId('attempt', 'attempt_reply_second'),
-        agentSessionId,
-        candidateAgentSessionId: agentSessionId,
+        launchId,
+        candidateLaunchId: launchId,
       });
       expect(admitted.attempt).toMatchObject({ turnId: entry.turnId, phase: 'open' });
       expect(attempts.listSchedulerExecutionAttemptsForTurn(coreDb, youngerScope)).toEqual([]);
@@ -15477,8 +15477,8 @@ describe('createConfiguredTurnExecutor', () => {
     const admit = (entry: Awaited<ReturnType<typeof queue>>, label: string) =>
       native.admitTurn(entry, {
         attemptId: testEntityId('attempt', `lease_storage_only_${label}`),
-        agentSessionId: testEntityId('as', `as_storage_only_${label}`),
-        candidateAgentSessionId: testEntityId('as', `as_storage_only_${label}`),
+        launchId: testEntityId('as', `as_storage_only_${label}`),
+        candidateLaunchId: testEntityId('as', `as_storage_only_${label}`),
       });
     const retainedStorage = () =>
       readAdmittedTestNanoHost(coreDb, (sqlite) =>
@@ -15540,7 +15540,7 @@ describe('createConfiguredTurnExecutor', () => {
       recordTestExecutionAttempt(coreDb, {
         entry: holder,
         attemptId: holderAttemptId,
-        agentSessionId: testEntityId('as', 'as_storage_only_holder'),
+        launchId: testEntityId('as', 'as_storage_only_holder'),
         inputRef: 'volume-holder-package',
         bindingRef: 'volume-holder-binding',
         now,
@@ -15655,8 +15655,8 @@ describe('createConfiguredTurnExecutor', () => {
     const admit = (entry: Awaited<ReturnType<typeof queue>>, label: string) =>
       native.admitTurn(entry, {
         attemptId: testEntityId('attempt', `lease_claim_order_${label}`),
-        agentSessionId: testEntityId('as', `as_claim_order_${label}`),
-        candidateAgentSessionId: testEntityId('as', `as_claim_order_${label}`),
+        launchId: testEntityId('as', `as_claim_order_${label}`),
+        candidateLaunchId: testEntityId('as', `as_claim_order_${label}`),
       });
     const workspaceHeld = () =>
       journalOwners.kernelSchedulerScopeIsHeld(coreDb, [`workspace:${workspaceId}`]);
@@ -15825,7 +15825,7 @@ describe('createConfiguredTurnExecutor', () => {
         });
       const queue = async (label: string) => {
         const attemptId = testEntityId('attempt', `r0_${label}`);
-        const agentSessionId = testEntityId('as', `r0_${label}`);
+        const launchId = testEntityId('as', `r0_${label}`);
         const entry = await createTestQueueEntry(coreDb, {
           backendId: 'nanohost',
           queueEntryId: `queue:${attemptId}`,
@@ -15838,7 +15838,7 @@ describe('createConfiguredTurnExecutor', () => {
           triggerActor: { kind: 'user', id: ownerUserId },
         });
         await publishFactoryAdmission(store, entry);
-        return { entry, attemptId, agentSessionId, candidateAgentSessionId: agentSessionId };
+        return { entry, attemptId, launchId, candidateLaunchId: launchId };
       };
       const former = await recordTestNativeRuntimeTarget(coreDb);
       const epochB = 'hepoch_019af584-fffe-7abc-8123-456789abcdef';
@@ -15906,12 +15906,12 @@ describe('createConfiguredTurnExecutor', () => {
       let reopened: ReturnType<typeof openCoreDb> | undefined;
       let reopenedNative: Awaited<ReturnType<typeof createNativeTaskAdmissionFixture>> | undefined;
       try {
-        let first: Pick<typeof proof.first, 'entry' | 'attemptId' | 'agentSessionId'> = proof.first;
+        let first: Pick<typeof proof.first, 'entry' | 'attemptId' | 'launchId'> = proof.first;
         if (live) {
           first = await queue('one');
           const turn = await native.admitTurn(first.entry, {
             ...first,
-            candidateAgentSessionId: first.agentSessionId,
+            candidateLaunchId: first.launchId,
           });
           try {
             await turn.complete();
@@ -15922,7 +15922,7 @@ describe('createConfiguredTurnExecutor', () => {
         expect(store.getTurnById(first.entry.turnId).status).toBe('completed');
         const history = store.getTurnEvents(first.entry.turnId);
         const prior = threadProof(coreDb, first.entry)!;
-        expect(prior.launchId).toBe(first.agentSessionId);
+        expect(prior.launchId).toBe(first.launchId);
         const original = readBackend(first.attemptId)!;
         const incarnation = nanoHostIncarnationIdFromBackendSessionId(original.backendSessionId);
         const readStorage = () =>
@@ -16028,7 +16028,7 @@ describe('createConfiguredTurnExecutor', () => {
                 operation: wire.operation,
                 harness: wire.harnessInstanceId,
                 attempt: wire.body.leaseId,
-                session: wire.body.agentSessionId,
+                session: wire.body.launchId,
                 resume: wire.body.resume,
               });
               return wire;
@@ -16219,7 +16219,7 @@ describe('createConfiguredTurnExecutor', () => {
           commands.every(
             ({ attempt, session, harness }) =>
               attempt !== first.attemptId &&
-              session !== first.agentSessionId &&
+              session !== first.launchId &&
               !oldHarnesses.includes(harness)
           )
         ).toBe(true);
@@ -16411,7 +16411,7 @@ describe('createConfiguredTurnExecutor', () => {
               ...wire,
               body: Object.fromEntries(
                 [
-                  'agentSessionId',
+                  'launchId',
                   'harnessHandleId',
                   'turnId',
                   'leaseId',
@@ -16484,7 +16484,7 @@ describe('createConfiguredTurnExecutor', () => {
       const entryFor = async (index: number, agent: number, thread: number) => {
         const turnId = testEntityId('tu', `proof_${scenario}_${index}`);
         const attemptId = testEntityId('attempt', `proof_${scenario}_${index}`);
-        const agentSessionId = testEntityId('as', `proof_${scenario}_${index}`);
+        const launchId = testEntityId('as', `proof_${scenario}_${index}`);
         const entry = await createTestQueueEntry(coreDb, {
           backendId: 'nanohost',
           queueEntryId: `queue:${attemptId}`,
@@ -16497,7 +16497,7 @@ describe('createConfiguredTurnExecutor', () => {
           triggerActor: { kind: 'user', id: ownerUserId },
         });
         await publishFactoryAdmission(store, entry);
-        return { entry, attemptId, agentSessionId };
+        return { entry, attemptId, launchId };
       };
       /** Completes only work actually accepted by the native peer and its release owner. */
       const run = async (
@@ -16506,7 +16506,7 @@ describe('createConfiguredTurnExecutor', () => {
       ) => {
         const admitted = await native.admitTurn(input.entry, {
           ...input,
-          candidateAgentSessionId: input.agentSessionId,
+          candidateLaunchId: input.launchId,
         });
         joins.push(admitted.cleanup);
         const { pkg } = admitted;
@@ -16514,14 +16514,14 @@ describe('createConfiguredTurnExecutor', () => {
           workspaceId,
           threadId: input.entry.threadId,
           turnId: input.entry.turnId,
-          agentSessionId: input.agentSessionId,
+          launchId: input.launchId,
           requestId: input.entry.requestId,
           triggerActor: input.entry.triggerActor,
         });
         const open = commands.find(
           (command) =>
             command.operation === 'session.open' &&
-            command.body.agentSessionId === input.agentSessionId
+            command.body.launchId === input.launchId
         )!;
         const start = commands.find(
           (command) =>
@@ -16529,7 +16529,7 @@ describe('createConfiguredTurnExecutor', () => {
         )!;
         expect(open.body.resume).toEqual(resume);
         expect(start.body).toMatchObject({
-          agentSessionId: input.agentSessionId,
+          launchId: input.launchId,
           harnessHandleId: open.body.harnessHandleId,
           turnId: input.entry.turnId,
           leaseId: input.attemptId,
@@ -16543,7 +16543,7 @@ describe('createConfiguredTurnExecutor', () => {
           status: 'completed',
         });
         expect(originalLaunch(coreDb, input.entry)).toMatchObject({
-          launchId: input.agentSessionId, packageSnapshotId: pkg.snapshotId,
+          launchId: input.launchId, packageSnapshotId: pkg.snapshotId,
         });
         const closed = attempts.requireSchedulerExecutionAttempt(coreDb, input.attemptId);
         expect(closed).toMatchObject({
@@ -16559,7 +16559,7 @@ describe('createConfiguredTurnExecutor', () => {
           })
         );
         expect(threadProof(coreDb, input.entry)).toMatchObject({
-          launchId: input.agentSessionId, turnId: input.entry.turnId,
+          launchId: input.launchId, turnId: input.entry.turnId,
           nativeHandleDigest: 'a'.repeat(64),
           retainedStorage: expect.any(Object),
         });
@@ -16579,7 +16579,7 @@ describe('createConfiguredTurnExecutor', () => {
           workspaceMcpServerCatalogs: config.workspaceMcpServerCatalogs,
           maxDispatches: 1,
           createAttemptId: () => admission.attemptId,
-          createAgentSessionId: () => admission.agentSessionId,
+          createLaunchId: () => admission.launchId,
         };
         const observations = await Promise.allSettled([runSchedulerDispatchLoop(input)]);
         observations.push(
@@ -16717,7 +16717,7 @@ describe('createConfiguredTurnExecutor', () => {
             const close = commands.find(
               (command) =>
                 command.operation === 'session.close' &&
-                command.body.agentSessionId === original!.launchId
+                command.body.launchId === original!.launchId
             );
             const result =
               close && results.find((value) => value.operationId === close.operationId);
@@ -16797,7 +16797,7 @@ describe('createConfiguredTurnExecutor', () => {
           // This peer models external close, so replay proves Core bookkeeping, not native absence.
           const close = commands.find(
             (command) =>
-              command.operation === 'session.close' && command.body.agentSessionId === original.launchId
+              command.operation === 'session.close' && command.body.launchId === original.launchId
           );
           const result = close && results.find((value) => value.operationId === close.operationId);
           if (!close || !result) throw new Error('Ordinary consumed close evidence is missing.');
@@ -16912,7 +16912,7 @@ describe('createConfiguredTurnExecutor', () => {
                 await expect(
                   (native.executor.executionBackend as WorkerGovernanceBackend)
                     .prepareHarnessContinuity!({
-                    agentSessionId: original!.launchId,
+                    launchId: original!.launchId,
                     threadId: first.entry.threadId,
                     workspaceId,
                     reuseAllowed: true,
@@ -17068,7 +17068,7 @@ describe('createConfiguredTurnExecutor', () => {
           const residentBefore = await readResident();
           expect(residentBefore).toBeDefined();
           const admission = await native
-            .admitTurn(second.entry, { ...second, candidateAgentSessionId: second.agentSessionId })
+            .admitTurn(second.entry, { ...second, candidateLaunchId: second.launchId })
             .then((admitted) => {
               joins.push(admitted.cleanup);
               return admitted;
@@ -17091,7 +17091,7 @@ describe('createConfiguredTurnExecutor', () => {
           const commandsBefore = [...commands];
           const storageBefore = readAdmittedTestNanoHost(coreDb, (sqlite) => getWorkerStorageBinding({ sqlite }, originalStorage!));
           const bindingBefore = readAdmittedTestNanoHost(coreDb, (sqlite) => sqlite
-            .prepare('SELECT * FROM harness_handles WHERE agent_session_id = ?')
+            .prepare('SELECT * FROM harness_handles WHERE launch_id = ?')
             .get(original.launchId));
           const anchorBefore = readAdmittedTestNanoHost(coreDb, (sqlite) => getWorkerBackendSession({ sqlite }, first.attemptId));
           if (
@@ -17139,12 +17139,12 @@ describe('createConfiguredTurnExecutor', () => {
           }
           expect(outside.effects).toEqual(effectsBefore);
           expect(commands).toEqual(commandsBefore);
-          expect(observeResidentWorker(coreDb, second.entry)?.id).not.toBe(second.agentSessionId);
+          expect(observeResidentWorker(coreDb, second.entry)?.id).not.toBe(second.launchId);
           expect(readAdmittedTestNanoHost(coreDb, (sqlite) => getWorkerStorageBinding({ sqlite }, originalStorage!))).toEqual(storageBefore);
           expect(readAdmittedTestNanoHost(coreDb, (sqlite) => getWorkerBackendSession({ sqlite }, first.attemptId))).toEqual(anchorBefore);
           expect(
             readAdmittedTestNanoHost(coreDb, (sqlite) => sqlite
-              .prepare('SELECT * FROM harness_handles WHERE agent_session_id = ?')
+              .prepare('SELECT * FROM harness_handles WHERE launch_id = ?')
               .get(original.launchId))
           ).toEqual(bindingBefore);
           if (corruptedRecord !== undefined) {
@@ -17171,10 +17171,10 @@ describe('createConfiguredTurnExecutor', () => {
             });
           if (!crossThread) {
             expect(observeResidentWorker(coreDb, second.entry)).toMatchObject({
-              id: second.agentSessionId, occupiedTurnId: null,
+              id: second.launchId, occupiedTurnId: null,
             });
             expect(threadProof(coreDb,second.entry)).toMatchObject({
-              launchId:second.agentSessionId, nativeHandleDigest:resume.digest,
+              launchId:second.launchId, nativeHandleDigest:resume.digest,
             });
           }
           if (physicallyAbsent) {
@@ -17271,11 +17271,11 @@ describe('createConfiguredTurnExecutor', () => {
         ]),
       });
     const native = await createNativeTaskAdmissionFixture(coreDb, store, { readRuntimeConfig });
-    const commands: { operation: string; agentSessionId: unknown }[] = [];
+    const commands: { operation: string; launchId: unknown }[] = [];
     const accept = native.runtime.acceptNanoHostHarnessCommand.bind(native.runtime);
     const received = vi.spyOn(native.runtime, 'acceptNanoHostHarnessCommand').mockImplementation(async (command) => {
       const wire = await accept(command);
-      commands.push({ operation: wire.operation, agentSessionId: wire.body.agentSessionId });
+      commands.push({ operation: wire.operation, launchId: wire.body.launchId });
       return wire;
     });
     try {
@@ -17286,7 +17286,7 @@ describe('createConfiguredTurnExecutor', () => {
         const manifest = manifests[agent]!;
         const thread = await store.createThread(workspaceId, `Replacement ${index}`);
         const attemptId = testEntityId('attempt', `eviction_owner_${index}`);
-        const agentSessionId = testEntityId('as', `eviction_owner_${index}`);
+        const launchId = testEntityId('as', `eviction_owner_${index}`);
         const entry = await createTestQueueEntry(coreDb, {
           backendId: 'nanohost',
           queueEntryId: `queue:${attemptId}`,
@@ -17303,18 +17303,18 @@ describe('createConfiguredTurnExecutor', () => {
         const beforeCommands = commands.length;
         const admitted = await native.admitTurn(entry, {
           attemptId,
-          agentSessionId,
-          candidateAgentSessionId: agentSessionId,
+          launchId,
+          candidateLaunchId: launchId,
         });
         try {
           const start = [
-            { operation: 'session.open', agentSessionId },
-            { operation: 'turn.start', agentSessionId },
+            { operation: 'session.open', launchId },
+            { operation: 'turn.start', launchId },
           ];
           expect(commands.slice(beforeCommands)).toEqual(
-            index === 0 ? start : [{ operation: 'session.close', agentSessionId: previousSession }, ...start]
+            index === 0 ? start : [{ operation: 'session.close', launchId: previousSession }, ...start]
           );
-          previousSession = agentSessionId;
+          previousSession = launchId;
           const placement = native.effects.slice(before);
           const physical = placement.filter(({ kind }) =>
             ['bridge.close', 'sandbox.delete', 'sandbox.create'].includes(kind)
@@ -17345,9 +17345,9 @@ describe('createConfiguredTurnExecutor', () => {
           const beforeCloseout = native.effects.length;
           const beforeInspection = commands.length;
           await admitted.complete();
-          expect(commands.slice(beforeInspection)).toEqual([{ operation: 'session.inspect', agentSessionId }]);
+          expect(commands.slice(beforeInspection)).toEqual([{ operation: 'session.inspect', launchId }]);
           expect(store.getTurnById(entry.turnId).status).toBe('completed');
-          expect(store.getTurnLineage(store.getTurnById(entry.turnId))?.launchId).toBe(agentSessionId);
+          expect(store.getTurnLineage(store.getTurnById(entry.turnId))?.launchId).toBe(launchId);
           const closed = attempts.requireSchedulerExecutionAttempt(coreDb, attemptId);
           expect(closed).toMatchObject({
             phase: 'closed',
@@ -17358,8 +17358,8 @@ describe('createConfiguredTurnExecutor', () => {
           expect(native.effects.slice(beforeCloseout).some(({ kind }) => kind === 'sandbox.delete')).toBe(false);
           expect(await readAdmittedTestNanoHostSettled(coreDb, (sqlite) => sqlite.prepare(
             `SELECT participant_state, cleanup_state, occupied_turn_id, occupied_attempt_id
-             FROM harness_residency WHERE agent_session_id = ? AND run_occurrence_id = ?`
-          ).get(agentSessionId, attemptId))).toEqual({
+             FROM harness_residency WHERE launch_id = ? AND run_occurrence_id = ?`
+          ).get(launchId, attemptId))).toEqual({
             participant_state: 'claimed',
             cleanup_state: 'clean',
             occupied_turn_id: null,
@@ -17419,7 +17419,7 @@ describe('createConfiguredTurnExecutor', () => {
       const manifest = readRuntimeConfig().agentManifests[0]!;
       admitFactoryNativeEnvironment(coreDb, manifest);
       const attemptId = testEntityId('attempt', `warm_close_fallback_${label}`);
-      const agentSessionId = testEntityId('as', `warm_close_fallback_${label}`);
+      const launchId = testEntityId('as', `warm_close_fallback_${label}`);
       const entry = await createTestQueueEntry(coreDb, {
         backendId: 'nanohost', queueEntryId: `queue:${attemptId}`,
         requestId: testEntityId('tu', `warm_close_fallback_request_${label}`).slice(3),
@@ -17428,7 +17428,7 @@ describe('createConfiguredTurnExecutor', () => {
         text: `Run ${label} with the selected model.`, triggerActor: { kind: 'user', id: ownerUserId },
       });
       await publishFactoryAdmission(store, entry);
-      const admitted = await native.admitTurn(entry, { attemptId, agentSessionId, candidateAgentSessionId: agentSessionId });
+      const admitted = await native.admitTurn(entry, { attemptId, launchId, candidateLaunchId: launchId });
       joins.push(admitted.cleanup);
       return admitted;
     };
@@ -17441,8 +17441,8 @@ describe('createConfiguredTurnExecutor', () => {
       const original = native.effects.find(({ kind }) => kind === 'sandbox.create')!;
       const storage = readAdmittedTestNanoHost(coreDb, (sqlite) => getWorkerStorageBindingForSandbox({ sqlite }, anchor))!;
       const claim = () => readAdmittedTestNanoHost(coreDb, (sqlite) => sqlite.prepare(
-        'SELECT state FROM sandbox_participants WHERE sandbox_incarnation=? AND agent_session_id=?'
-      ).get(incarnationId, anchor.agentSessionId));
+        'SELECT state FROM sandbox_participants WHERE sandbox_incarnation=? AND launch_id=?'
+      ).get(incarnationId, anchor.launchId));
       const physical = () => native.effects.filter(({ kind }) => ['bridge.close', 'sandbox.delete'].includes(kind));
       native.peerFaults.closeRefusal = 'conflict';
       logicalModelId = models[1]!;
@@ -17667,7 +17667,7 @@ describe('createConfiguredTurnExecutor', () => {
           disposition: 'not_accepted',
           operationId: null,
           deadline: null,
-          agentSessionId: pkg.scope.agentSessionId,
+          launchId: pkg.scope.launchId,
           inputRef: pkg.snapshotId,
           workspaceId: pkg.scope.workspaceId,
           threadId: pkg.scope.threadId,
@@ -17789,7 +17789,7 @@ describe('createConfiguredTurnExecutor', () => {
             );
             admitFactoryNativeEnvironment(coreDb, setup.manifest);
           }
-          const agentSessionId = testEntityId(
+          const launchId = testEntityId(
             'as',
             index && fresh ? 'as_fresh_retirement' : `as_idle_eviction_${label}`
           );
@@ -17831,7 +17831,7 @@ describe('createConfiguredTurnExecutor', () => {
                 ...readRuntimeConfig(),
                 maxDispatches: 1,
                 createAttemptId: () => attemptId,
-                createAgentSessionId: () => agentSessionId,
+                createLaunchId: () => launchId,
               });
             if (deleteCut) {
               native.peerFaults.closeRefusal = 'cleanup_required';
@@ -18109,7 +18109,7 @@ describe('createConfiguredTurnExecutor', () => {
                 const close = commands.mock.calls.find(
                   ([command]) => command.operation === 'session.close'
                 )![0];
-                expect(close.body.agentSessionId).toBe(predecessor!.launchId);
+                expect(close.body.launchId).toBe(predecessor!.launchId);
                 expect(results.mock.calls.at(-1)?.[0]).toMatchObject({
                   harnessInstanceId: close.harnessInstanceId,
                   operationId: close.operationId,
@@ -18172,8 +18172,8 @@ describe('createConfiguredTurnExecutor', () => {
             attempts.requireSchedulerExecutionAttempt(coreDb, retirementAnchor.attemptId);
           pendingAdmission = native.admitTurn(entry, {
             attemptId,
-            agentSessionId,
-            candidateAgentSessionId: agentSessionId,
+            launchId,
+            candidateLaunchId: launchId,
           });
           if (index && deleteCut) {
             if (!retirementAnchor) throw new Error('Expected the original resident backend record.');
@@ -18197,7 +18197,7 @@ describe('createConfiguredTurnExecutor', () => {
             const close = commands.mock.calls.find(
               ([command]) => command.operation === 'session.close'
             )?.[0];
-            expect(close?.body.agentSessionId).toBe(predecessor!.launchId);
+            expect(close?.body.launchId).toBe(predecessor!.launchId);
             expect(
               results.mock.calls.find(([result]) => result.operationId === close?.operationId)?.[0]
             ).toMatchObject({ disposition: 'refused', body: { reasonCode: 'cleanup_required' } });
@@ -18289,7 +18289,7 @@ describe('createConfiguredTurnExecutor', () => {
           joins.push(admitted.cleanup);
           pendingAdmission = undefined;
           const current = originalLaunch(coreDb, entry);
-          expect(current.launchId).toBe(agentSessionId);
+          expect(current.launchId).toBe(launchId);
           expect(observeResidentWorker(coreDb,entry)?.nativeHandleDigest).toBe(
             !index || fresh || eviction ? null : 'a'.repeat(64)
           );
@@ -18365,7 +18365,7 @@ describe('createConfiguredTurnExecutor', () => {
               ...readRuntimeConfig(),
               maxDispatches: 1,
               createAttemptId: () => staleAttemptId,
-              createAgentSessionId: () => testEntityId('as', 'idle_eviction_stale'),
+              createLaunchId: () => testEntityId('as', 'idle_eviction_stale'),
             });
             await expect(staleDispatch).rejects.toBeInstanceOf(
               storageOwners.WorkerStorageBindingError
@@ -18472,7 +18472,7 @@ describe('createConfiguredTurnExecutor', () => {
               ]);
           }
           expect(store.getTurnById(entry.turnId).status).toBe('completed');
-          expect(originalLaunch(coreDb,entry).launchId).toBe(agentSessionId);
+          expect(originalLaunch(coreDb,entry).launchId).toBe(launchId);
           expect(attempts.requireSchedulerExecutionAttempt(coreDb, attemptId)).toMatchObject({
             phase: 'closed',
             inputRef: admitted.pkg.snapshotId,
@@ -18577,7 +18577,7 @@ describe('createConfiguredTurnExecutor', () => {
           ).toEqual(receipts[index]);
         if (!failed)
           expect(observeResidentWorker(coreDb,entries.at(-1)!)).toMatchObject({
-            id: opens[1]!.body.agentSessionId, occupiedTurnId:null,
+            id: opens[1]!.body.launchId, occupiedTurnId:null,
           });
         if (coldReceipt) {
           for (const join of joins.splice(0)) await join();
@@ -18747,7 +18747,7 @@ describe('createConfiguredTurnExecutor', () => {
             image: { kind: 'reference', pullPolicy: 'never', ref: `sha256:${'1'.repeat(64)}` },
           },
           scope: {
-            agentSessionId: testEntityId('as', 'as_idle_eviction_a'),
+            launchId: testEntityId('as', 'as_idle_eviction_a'),
             threadId: 'th_00000000-0000-7915-a6f9-62c39f405597',
             turnId: testEntityId('tu', 'turn_idle_eviction_a'),
             workspaceId: 'ws_00000000-0000-7395-a40f-79180b090159',
@@ -19010,8 +19010,8 @@ describe('createConfiguredTurnExecutor', () => {
       const candidate = testEntityId('as', `shared_choice_${entry.turnId}`);
       const admitted = await native.admitTurn(entry, {
         attemptId: testEntityId('attempt', `shared_choice_${entry.turnId}`),
-        agentSessionId: sessionId ?? candidate,
-        candidateAgentSessionId: candidate,
+        launchId: sessionId ?? candidate,
+        candidateLaunchId: candidate,
       });
       joins.push(admitted.cleanup);
       return admitted;
@@ -19022,7 +19022,7 @@ describe('createConfiguredTurnExecutor', () => {
     ) => {
       expect((await admitted.complete()).startedTurns).toHaveLength(1);
       const session = originalLaunch(coreDb,entry);
-      expect(session.launchId).toBe(admitted.pkg.scope.agentSessionId);
+      expect(session.launchId).toBe(admitted.pkg.scope.launchId);
       expect(threadProof(coreDb,entry)).toMatchObject({launchId:session.launchId, nativeHandleDigest:'a'.repeat(64)});
       expect(observeResidentWorker(coreDb,entry)).toMatchObject({id:session.launchId, occupiedTurnId:null});
       expect(store.getTurnById(entry.turnId).status).toBe('completed');
@@ -19145,7 +19145,7 @@ describe('createConfiguredTurnExecutor', () => {
         ...readRuntimeConfig(),
         maxDispatches: 1,
         createAttemptId: () => busyAttempt,
-        createAgentSessionId: () => testEntityId('as', 'shared_choice_busy'),
+        createLaunchId: () => testEntityId('as', 'shared_choice_busy'),
       });
       expect(attempts.listSchedulerExecutionAttemptsByTurnId(coreDb, other.turnId)).toHaveLength(0);
       expect(busy).toMatchObject({
@@ -19229,7 +19229,7 @@ describe('createConfiguredTurnExecutor', () => {
       );
       const residentR = observeResidentWorker(coreDb,{workspaceId,threadId:r});
       const bindingR = backend.readThreadHandleLaunch!({ workspaceId, threadId: r });
-      expect(bindingR).toEqual({ agentSessionId: otherSession.launchId });
+      expect(bindingR).toEqual({ launchId: otherSession.launchId });
       await refuse(
         'own_stale',
         p,
@@ -19441,7 +19441,7 @@ describe('createConfiguredTurnExecutor', () => {
     mutateAdmittedTestNanoHost(coreDb, (sqlite) => {
       joinTestHarnessRun(sqlite, {
         sandboxRuntimeId, attemptId, turnId, timestamp, originalLaunchRef: `launch-${attemptId}`,
-        agentSessionId: testEntityId('as', 'as_capacity_guard_resident'),
+        launchId: testEntityId('as', 'as_capacity_guard_resident'),
         harnessHandleId: proof.handleId, harnessInstanceId: proof.harnessId,
         harnessSequence: 1, threadId: 'th_00000000-0000-7e51-97fc-1eab919d6dc2',
         workspaceId: 'ws_00000000-0000-7ba9-891a-e2ba53e69f41',
@@ -19499,7 +19499,7 @@ describe('createConfiguredTurnExecutor', () => {
       }, {
         workspaceId: 'ws_00000000-0000-7ba9-891a-e2ba53e69f41',
         threadId: 'th_00000000-0000-7e51-97fc-1eab919d6dc2',
-        agentSessionId: testEntityId('as', 'as_capacity_guard_resident'),
+        launchId: testEntityId('as', 'as_capacity_guard_resident'),
         responsibleUserId: 'usr_00000000-0000-7696-8ea8-dab52c9a8217',
         layout: {
           family: 'openkit-worker', gid: 1000, uid: 1000, version: '1',
@@ -19509,7 +19509,7 @@ describe('createConfiguredTurnExecutor', () => {
       });
       await openNanoHostHarnessHandle(coreDb, {
         bindingCompatibilityKey: 'd'.repeat(64),
-        agentSessionId: testEntityId('as', 'as_capacity_guard_resident'),
+        launchId: testEntityId('as', 'as_capacity_guard_resident'),
         harnessHandleId: 'binding-capacity-guard',
         effectiveSetupGeneration: 1,
         harnessInstanceId: 'harness-capacity-guard',
@@ -19523,7 +19523,7 @@ describe('createConfiguredTurnExecutor', () => {
       if (operation === 'unknown') {
         await openNanoHostHarnessHandle(coreDb, {
           bindingCompatibilityKey: 'd'.repeat(64),
-          agentSessionId: testEntityId('as', 'as_round33_compatible_sibling'),
+          launchId: testEntityId('as', 'as_round33_compatible_sibling'),
           harnessHandleId: 'binding-round33-compatible-sibling',
           effectiveSetupGeneration: 1,
           harnessInstanceId: 'harness-capacity-guard',
@@ -19535,7 +19535,7 @@ describe('createConfiguredTurnExecutor', () => {
       mutateAdmittedTestNanoHost(coreDb, (sqlite) => sqlite.exec('UPDATE harness_instance_records SET next_sequence = 3'));
       await queueNanoHostHarnessOperation(coreDb, {
         body: {
-          agentSessionId: testEntityId('as', 'as_capacity_guard_resident'),
+          launchId: testEntityId('as', 'as_capacity_guard_resident'),
           harnessHandleId: 'binding-capacity-guard',
         },
         harnessInstanceId: 'harness-capacity-guard',
@@ -19652,7 +19652,7 @@ releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
       ).backend;
       const residentPackage = await completeNanoHostPackage({
         scope: {
-          agentSessionId: testEntityId('as', 'as_capacity_guard_resident'),
+          launchId: testEntityId('as', 'as_capacity_guard_resident'),
           threadId: 'th_00000000-0000-7e51-97fc-1eab919d6dc2',
           turnId: testEntityId('tu', 'turn_capacity_guard_resident'),
           workspaceId: 'ws_00000000-0000-7ba9-891a-e2ba53e69f41',
@@ -19682,7 +19682,7 @@ releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
             attemptId: residentAttemptId,
             workspaceId: residentAttempt.workspaceId,
             threadId: residentAttempt.threadId,
-            agentSessionId: residentAttempt.agentSessionId!,
+            launchId: residentAttempt.launchId!,
             runtimeTargetId: retainedStorage.runtimeTargetId,
             incarnationId: residentIncarnation,
             sandboxId: nanoHostSandboxId(residentIncarnation),
@@ -19703,12 +19703,12 @@ releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
         .prepare(`UPDATE scheduler_execution_attempts
         SET binding_ref = 'sandbox-binding-capacity-guard',
           terminal_cause = 'scheduler-restart-backend-cleanup'
-        WHERE agent_session_id = '${testEntityId('as', 'as_capacity_guard_resident')}'`)
+        WHERE launch_id = '${testEntityId('as', 'as_capacity_guard_resident')}'`)
         .run();
       expect(readAdmittedTestNanoHost(coreDb, (sqlite) => getWorkerBackendSession({ sqlite }, residentAttemptId)))
         .toMatchObject({ originPhysicalEpoch: origin, state: 'cleaned', workspaceHandoffState: 'complete' });
       const oldAttempt = observeExecutionAttempts(coreDb).find(
-        (attempt) => attempt.agent_session_id === testEntityId('as', 'as_capacity_guard_resident')
+        (attempt) => attempt.launch_id === testEntityId('as', 'as_capacity_guard_resident')
       );
       expect(oldAttempt).toBeDefined();
       // The outcome reference is read through the production attempt reader (step refs), not a retired column.
@@ -19725,7 +19725,7 @@ releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
         .get());
       const oldBackend = readAdmittedTestNanoHost(coreDb, (sqlite) => sqlite
         .prepare(
-          `SELECT * FROM worker_backend_sessions WHERE agent_session_id = '${testEntityId('as', 'as_capacity_guard_resident')}'`
+          `SELECT * FROM worker_backend_sessions WHERE launch_id = '${testEntityId('as', 'as_capacity_guard_resident')}'`
         )
         .get());
       expect(
@@ -20008,7 +20008,7 @@ releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
             if (!exact) continue;
             nativeCommands.push(exact);
             expect(exact.harnessInstanceId).not.toBe('harness-capacity-guard');
-            expect(exact.body.agentSessionId).not.toBe(
+            expect(exact.body.launchId).not.toBe(
               testEntityId('as', 'as_capacity_guard_resident')
             );
             expect(exact.operationId).not.toBe((oldClose as { operation_id: string }).operation_id);
@@ -20026,7 +20026,7 @@ releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
                 (row) => row.turn_id === accepted.id && row.phase === 'open'
               );
               expect(own).toBeDefined();
-              expect(own!.agent_session_id).toBe(exact.body.agentSessionId);
+              expect(own!.launch_id).toBe(exact.body.launchId);
               expect(own!.attempt_id).toEqual(expect.any(String));
               expect(own!.queue_entry_id).toBe(originalAdmission.queueEntryId);
               expect(
@@ -20042,7 +20042,7 @@ releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
               const launch = originalLaunch(coreDb, {
                 workspaceId: workspaceIdForOwner(accepted.owner), threadId: accepted.threadId, turnId: accepted.id,
               });
-              expect(launch.launchId).toBe(exact.body.agentSessionId);
+              expect(launch.launchId).toBe(exact.body.launchId);
               const packageSnapshotId = launch.packageSnapshotId;
               expect(packageSnapshotId).toEqual(expect.any(String));
               const workspaceDb = openWorkspaceDb(
@@ -20066,7 +20066,7 @@ releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
                     authorization: `Bearer ${wire.body.workerControlToken}`,
                     tokenFamily: 'worker-control',
                     lineage: {
-                      agentSessionId: produced.scope.agentSessionId,
+                      launchId: produced.scope.launchId,
                       packageSnapshotId,
                       requestId: produced.scope.requestId,
                       threadId: produced.scope.threadId,
@@ -20199,7 +20199,7 @@ releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
           image: { kind: 'reference', pullPolicy: 'never', ref: `sha256:${'2'.repeat(64)}` },
         },
         scope: {
-          agentSessionId: testEntityId('as', 'as_capacity_guard_desired'),
+          launchId: testEntityId('as', 'as_capacity_guard_desired'),
           threadId: 'th_00000000-0000-7cc2-ae24-9531d997b506',
           turnId: testEntityId('tu', 'turn_capacity_guard_desired'),
           workspaceId: 'ws_00000000-0000-78c9-9512-ae197f839de0',
@@ -20252,13 +20252,13 @@ releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
       });
       // Physical absence cannot settle a live scheduler owner or a current Turn reference.
       coreDb.sqlite.exec(
-        `UPDATE scheduler_execution_attempts SET phase = 'open' WHERE agent_session_id = '${testEntityId('as', 'as_capacity_guard_resident')}'`
+        `UPDATE scheduler_execution_attempts SET phase = 'open' WHERE launch_id = '${testEntityId('as', 'as_capacity_guard_resident')}'`
       );
       expect(await backend.inspectMaterializationCapacity?.(desiredPackage)).toBe(
         'capacity-saturated'
       );
       coreDb.sqlite.exec(
-        `UPDATE scheduler_execution_attempts SET phase = 'closed' WHERE agent_session_id = '${testEntityId('as', 'as_capacity_guard_resident')}'`
+        `UPDATE scheduler_execution_attempts SET phase = 'closed' WHERE launch_id = '${testEntityId('as', 'as_capacity_guard_resident')}'`
       );
       // A run owns both references together. Inject a contradictory late occupancy on that exact tuple.
       const contradict = (occupied: number) => mutateAdmittedTestNanoHost(coreDb, (sqlite) => {
@@ -20306,14 +20306,14 @@ releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
       )).toEqual([{ origin: TEST_NANOHOST_PHYSICAL_EPOCH }]);
       expect(
         observeExecutionAttempts(coreDb).find(
-          (attempt) => attempt.agent_session_id === testEntityId('as', 'as_capacity_guard_resident')
+          (attempt) => attempt.launch_id === testEntityId('as', 'as_capacity_guard_resident')
         )
       ).toEqual(oldAttempt);
       expect(
         readAdmittedTestNanoHost(coreDb, (sqlite) =>
           sqlite
             .prepare(
-              `SELECT * FROM worker_backend_sessions WHERE agent_session_id = '${testEntityId('as', 'as_capacity_guard_resident')}'`
+              `SELECT * FROM worker_backend_sessions WHERE launch_id = '${testEntityId('as', 'as_capacity_guard_resident')}'`
             )
             .get()
         )
@@ -20365,7 +20365,7 @@ releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
         });
         await openNanoHostHarnessHandle(coreDb, {
           bindingCompatibilityKey: 'd'.repeat(64),
-          agentSessionId: testEntityId('as', 'as_capacity_guard_resident'),
+          launchId: testEntityId('as', 'as_capacity_guard_resident'),
           harnessHandleId: 'binding-capacity-guard',
           effectiveSetupGeneration: 1,
           harnessInstanceId: 'harness-capacity-guard',
@@ -20430,7 +20430,7 @@ releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
         if (originPhysicalEpoch !== 'pre-witness') {
           const residentPackage = await completeNanoHostPackage({
             scope: {
-              agentSessionId: testEntityId('as', 'as_capacity_guard_resident'),
+              launchId: testEntityId('as', 'as_capacity_guard_resident'),
               threadId: 'th_00000000-0000-7e51-97fc-1eab919d6dc2',
               turnId: testEntityId('tu', 'turn_capacity_guard_original'),
               workspaceId: 'ws_00000000-0000-7ba9-891a-e2ba53e69f41',
@@ -20450,7 +20450,7 @@ releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
             image: { kind: 'reference', pullPolicy: 'never', ref: `sha256:${'2'.repeat(64)}` },
           },
           scope: {
-            agentSessionId: testEntityId('as', 'as_capacity_guard_desired'),
+            launchId: testEntityId('as', 'as_capacity_guard_desired'),
             threadId: 'th_00000000-0000-7cc2-ae24-9531d997b506',
             turnId: testEntityId('tu', 'turn_capacity_guard_desired'),
             workspaceId: 'ws_00000000-0000-78c9-9512-ae197f839de0',
@@ -20460,7 +20460,7 @@ releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
 
         const retainedStorage = withStorage
           ? await attachNanoHostStorageFixture(coreDb, {
-              agentSessionId: testEntityId('as', 'as_capacity_guard_resident'),
+              launchId: testEntityId('as', 'as_capacity_guard_resident'),
               deploymentId,
               runtimeTargetId: 'target_capacity_guard',
               sandboxBindingRef: 'sandbox-binding-capacity-guard',
@@ -20594,7 +20594,7 @@ releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
         });
         await openNanoHostHarnessHandle(coreDb, {
           bindingCompatibilityKey: 'd'.repeat(64),
-          agentSessionId: testEntityId('as', 'as_capacity_guard_resident'),
+          launchId: testEntityId('as', 'as_capacity_guard_resident'),
           harnessHandleId: 'binding-capacity-guard',
           effectiveSetupGeneration: 1,
           harnessInstanceId: 'harness-capacity-guard',
@@ -20647,7 +20647,7 @@ releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
             image: { kind: 'reference', pullPolicy: 'never', ref: `sha256:${'2'.repeat(64)}` },
           },
           scope: {
-            agentSessionId: testEntityId('as', 'as_capacity_guard_desired'),
+            launchId: testEntityId('as', 'as_capacity_guard_desired'),
             threadId: 'th_00000000-0000-7cc2-ae24-9531d997b506',
             turnId: testEntityId('tu', 'turn_capacity_guard_desired'),
             workspaceId: 'ws_00000000-0000-78c9-9512-ae197f839de0',
@@ -20685,7 +20685,7 @@ releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
       try {
         const scopePackage = await completeNanoHostPackage({
           scope: {
-            agentSessionId: testEntityId('as', 'as_restart_selected_idle'),
+            launchId: testEntityId('as', 'as_restart_selected_idle'),
             threadId: 'th_00000000-0000-70b7-8999-770fc3deeb0f',
             triggerActor: { kind: 'user', id: 'usr_00000000-0000-7696-8ea8-dab52c9a8217' },
             turnId: testEntityId('tu', 'turn_restart_selected_previous'),
@@ -20728,7 +20728,7 @@ releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
             if (command.operation === 'session.open') {
               try {
                 const session = originalLaunch(coreDb, scopePackage.scope);
-                expect(session.launchId).toBe(command.body.agentSessionId);
+                expect(session.launchId).toBe(command.body.launchId);
                 const attachment = readAdmittedTestNanoHost(coreDb, (sqlite) => getWorkerStorageBinding({ sqlite }, session.retainedStorage));
                 preOpen.push(
                   Object.freeze({
@@ -20760,8 +20760,8 @@ releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
         await publishFactoryAdmission(store, previous);
         const original = await native.admitTurn(previous, {
           attemptId: testEntityId('attempt', 'attempt_restart_selected_previous'),
-          agentSessionId: scopePackage.scope.agentSessionId,
-          candidateAgentSessionId: scopePackage.scope.agentSessionId,
+          launchId: scopePackage.scope.launchId,
+          candidateLaunchId: scopePackage.scope.launchId,
         });
         joins.push(original.cleanup);
         await original.complete();
@@ -20775,7 +20775,7 @@ releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
         }
         const predecessor = threadProof(coreDb,previous)!;
         expect(predecessor).toMatchObject({
-          launchId:scopePackage.scope.agentSessionId, turnId: previous.turnId, nativeHandleDigest:expect.any(String),
+          launchId:scopePackage.scope.launchId, turnId: previous.turnId, nativeHandleDigest:expect.any(String),
         });
         const previousTurn = store.getTurnById(previous.turnId);
         expect(previousTurn.status).toBe(failedTurn ? 'failed':'completed');
@@ -20893,8 +20893,8 @@ releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
           vi.mocked(native.executor.startTurn).mockRejectedValueOnce(startupRefusal);
         const incoming = native.admitTurn(successor, {
           attemptId: testEntityId('attempt', 'lease_restart_selected_next'),
-          agentSessionId: testEntityId('as', 'as_restart_selected_next'),
-          candidateAgentSessionId: testEntityId('as', 'as_restart_selected_next'),
+          launchId: testEntityId('as', 'as_restart_selected_next'),
+          candidateLaunchId: testEntityId('as', 'as_restart_selected_next'),
         });
         if (missingStorage) {
           await expect(incoming).rejects.toMatchObject({ code: 'recovery_required' });
@@ -20933,7 +20933,7 @@ releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
               const reservation = await reserveWorkerStorageAttachment(
                 coreDb,
                 {
-                  agentSessionId: testEntityId('as', 'as_restart_selected_competing'),
+                  launchId: testEntityId('as', 'as_restart_selected_competing'),
                   authorizeContributor: () => true,
                   expectedRevision: idle.revision,
                   layout: idle.layout,
@@ -21094,7 +21094,7 @@ releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
       const targetPath = `/sandbox/${randomUUID()}/${randomUUID()}`;
       const environmentPackage = await completeNanoHostPackage({
         scope: {
-          agentSessionId: testEntityId('as', 'agent-session-credentials'),
+          launchId: testEntityId('as', 'agent-session-credentials'),
           threadId: 'th_00000000-0000-7e27-9ef5-642b88a2b99c',
           turnId: 'tu_00000000-0000-7cc1-90b4-e57137ac6003',
           workspaceId: 'ws_00000000-0000-7095-90fc-d79041a2f1c4',
@@ -21267,7 +21267,7 @@ releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
         snapshotId: 'policy_factory_dns_sandbox',
       };
 
-      for (const [agentSessionId, snapshotId] of [
+      for (const [launchId, snapshotId] of [
         [testEntityId('as', 'as_wp5_gate_r3'), 'aepsnap_factory_dns_lower'],
         [testEntityId('as', 'as_wp5_gate_r3_second'), 'aepsnap_factory_dns_upper'],
       ] as const) {
@@ -21278,7 +21278,7 @@ releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
             image: { kind: 'reference', pullPolicy: 'if-not-present', ref: 'openkit/worker:test' },
           },
           scope: {
-            agentSessionId,
+            launchId,
             threadId: testEntityId('th', `thread_${snapshotId}`),
             turnId: testEntityId('tu', `turn_${snapshotId}`),
             workspaceId: testEntityId('ws', `ws_${snapshotId}`),
@@ -21574,11 +21574,11 @@ releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
           .find((entry) => entry.turnId === turn.id);
         expect(entry).toBeDefined();
         expect(entry!.requestedAgentId).toBe(manifest.id);
-        const agentSessionId = testEntityId('as', 'fresh_workspace_snapshot');
+        const launchId = testEntityId('as', 'fresh_workspace_snapshot');
         admitted = await native.admitTurn(entry!, {
           attemptId: testEntityId('attempt', 'fresh_workspace_snapshot'),
-          agentSessionId,
-          candidateAgentSessionId: agentSessionId,
+          launchId,
+          candidateLaunchId: launchId,
         });
         expect((await admitted.complete()).startedTurns).toHaveLength(1);
         expect(native.effects.some((effect) => effect.kind === 'sandbox.create')).toBe(true);
@@ -21648,11 +21648,11 @@ releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
         triggerActor: { kind: 'user', id: ownerUserId },
       });
       await publishFactoryAdmission(store, entry);
-      const agentSessionId = testEntityId('as', 'storage_audience_metadata');
+      const launchId = testEntityId('as', 'storage_audience_metadata');
       const admission = native.admitTurn(entry, {
         attemptId: testEntityId('attempt', 'storage_audience_metadata'),
-        agentSessionId,
-        candidateAgentSessionId: agentSessionId,
+        launchId,
+        candidateLaunchId: launchId,
       });
       admitted = await admission.catch(() => undefined);
       expect(openedNotebook, 'Storage audience admission opened unrelated Knowledge.').toBe(false);
@@ -21744,7 +21744,7 @@ releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
       expect(readAdmittedTestNanoHost(fixture.coreDb, (sqlite) => getWorkerStorageBinding({ sqlite }, { storageRef: reserved!.storageRef }))).toEqual(
         {
           ...reserved,
-          currentAgentSessionId: null,
+          reservationLaunchId: null,
           currentSandboxBindingRef: null,
           currentThreadId: null,
           currentWorkSlotRef: null,
@@ -21828,7 +21828,7 @@ releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
         coreDb.sqlite.close();
       });
       const attemptId = testEntityId('attempt', `lease_${label}`);
-      const agentSessionId = testEntityId('as', `as_${label}`);
+      const launchId = testEntityId('as', `as_${label}`);
       const entry = await createTestQueueEntry(coreDb, {
         backendId: 'nanohost',
         queueEntryId: `queue:${attemptId}`,
@@ -21843,8 +21843,8 @@ releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
       await publishFactoryAdmission(store, entry);
       original = await f.admitTurn(entry, {
         attemptId,
-        agentSessionId,
-        candidateAgentSessionId: agentSessionId,
+        launchId,
+        candidateLaunchId: launchId,
       });
       await original.complete();
       const resident = original.pkg;
@@ -21866,7 +21866,7 @@ releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
           : {}),
         scope: {
           ...resident.scope,
-          agentSessionId: testEntityId('as', `as_incoming_${path}`),
+          launchId: testEntityId('as', `as_incoming_${path}`),
           threadId: testEntityId('th', `thread_incoming_${path}`),
           turnId: testEntityId('tu', `turn_incoming_${path}`),
         },
@@ -22091,11 +22091,11 @@ releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
         return invocation;
       });
     await publishFactoryAdmission(store, entry);
-    const agentSessionId = testEntityId('as', `as_${label}`);
+    const launchId = testEntityId('as', `as_${label}`);
     const admitted = await nativeFixture.admitTurn(entry, {
       attemptId,
-      agentSessionId,
-      candidateAgentSessionId: agentSessionId,
+      launchId,
+      candidateLaunchId: launchId,
     });
     onTestFinished(async () => {
       await admitted.cleanup();
@@ -22854,7 +22854,7 @@ releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
           await maintain();
           await expect(
             runtime.executionReconciler.reconcileIdleCleanup({
-              agentSessionId: anchor.agentSessionId,
+              launchId: anchor.launchId,
               backendKind: anchor.backendKind,
               backendSessionId: anchor.backendSessionId,
               deploymentId: anchor.deploymentId,
@@ -24054,7 +24054,7 @@ describe('retired Workspace resident isolation', () => {
       /** Publishes an actual pending Turn and its receipt through the existing command test builder. */
       const admission = async (index: number, workspaceId: string, threadId: string) => {
         const attemptId = testEntityId('attempt', `failure_scope_${proof}_${index}`);
-        const agentSessionId = testEntityId('as', `failure_scope_${proof}_${index}`);
+        const launchId = testEntityId('as', `failure_scope_${proof}_${index}`);
         const entry = await createTestQueueEntry(coreDb, {
           backendId: 'nanohost',
           queueEntryId: `queue:${attemptId}`,
@@ -24067,7 +24067,7 @@ describe('retired Workspace resident isolation', () => {
           triggerActor: { kind: 'user', id: ownerUserId },
         });
         await publishFactoryAdmission(store, entry);
-        return { entry, attemptId, agentSessionId, candidateAgentSessionId: agentSessionId };
+        return { entry, attemptId, launchId, candidateLaunchId: launchId };
       };
       try {
         const first = savedRetirement.first;
@@ -24075,7 +24075,7 @@ describe('retired Workspace resident isolation', () => {
         joins.push(resident.cleanup);
         const original = threadProof(coreDb, first.entry)!;
         expect(original).toMatchObject({
-          launchId:first.agentSessionId, turnId:first.entry.turnId,
+          launchId:first.launchId, turnId:first.entry.turnId,
           nativeHandleDigest: 'a'.repeat(64),
           retainedStorage: expect.any(Object),
         });
@@ -24097,7 +24097,7 @@ describe('retired Workspace resident isolation', () => {
             scope: {
               workspaceId: retiredWorkspaceId,
               threadId: contributorThread.id,
-              agentSessionId: contributor.agentSessionId,
+              launchId: contributor.launchId,
               turnId: contributor.entry.turnId,
               requestId: contributor.entry.requestId,
               triggerActor: contributor.entry.triggerActor,
@@ -24144,7 +24144,7 @@ describe('retired Workspace resident isolation', () => {
                   current.operationId === null &&
                   current.bindingRef === attached.currentSandboxBindingRef &&
                   current.inputRef === contributorPackage.snapshotId &&
-                  current.agentSessionId === contributor.agentSessionId
+                  current.launchId === contributor.launchId
                 );
               },
             }
@@ -24407,7 +24407,7 @@ describe('retired Workspace resident isolation', () => {
                 ...resident.pkg.scope,
                 workspaceId: healthy.id,
                 threadId: healthyThread.id,
-                agentSessionId: second.agentSessionId,
+                launchId: second.launchId,
                 turnId: second.entry.turnId,
               },
             };
@@ -24465,7 +24465,7 @@ describe('retired Workspace resident isolation', () => {
             newCommands.some(
               (command) =>
                 ['session.open', 'turn.start'].includes(command.operation) &&
-                command.body.agentSessionId === original.launchId
+                command.body.launchId === original.launchId
             )
           ).toBe(false);
           // Read-only owner observation proves retained native provenance; it grants no executable admission.
@@ -24523,7 +24523,7 @@ type OrdinaryProofTemplate = {
   first: {
     entry: ReturnType<typeof createSchedulerAdmissionEntry>;
     attemptId: string;
-    agentSessionId: string;
+    launchId: string;
   };
   packageSnapshotId: string;
   effects: NanoHostSessionEffectRequest[];
@@ -24536,8 +24536,8 @@ type RetirementCheckpoint = {
   first: {
     entry: ReturnType<typeof createSchedulerAdmissionEntry>;
     attemptId: string;
-    agentSessionId: string;
-    candidateAgentSessionId: string;
+    launchId: string;
+    candidateLaunchId: string;
   };
   pkg: AgentEnvironmentPackage;
   effects: NanoHostSessionEffectRequest[];
@@ -24643,7 +24643,7 @@ async function buildOrdinaryProofTemplate(): Promise<OrdinaryProofTemplate> {
     });
   const native = await createNativeTaskAdmissionFixture(coreDb, store, { readRuntimeConfig });
   const attemptId = testEntityId('attempt', 'proof_base_1');
-  const agentSessionId = testEntityId('as', 'proof_base_1');
+  const launchId = testEntityId('as', 'proof_base_1');
   const entry = await createTestQueueEntry(coreDb, {
     backendId: 'nanohost',
     queueEntryId: `queue:${attemptId}`,
@@ -24658,8 +24658,8 @@ async function buildOrdinaryProofTemplate(): Promise<OrdinaryProofTemplate> {
   await publishFactoryAdmission(store, entry);
   const admitted = await native.admitTurn(entry, {
     attemptId,
-    agentSessionId,
-    candidateAgentSessionId: agentSessionId,
+    launchId,
+    candidateLaunchId: launchId,
   });
   await admitted.complete();
   await admitted.cleanup();
@@ -24672,7 +24672,7 @@ async function buildOrdinaryProofTemplate(): Promise<OrdinaryProofTemplate> {
   coreDb.sqlite.close();
   return {
     root,
-    first: { entry, attemptId, agentSessionId },
+    first: { entry, attemptId, launchId },
     packageSnapshotId: admitted.pkg.snapshotId,
     effects,
   };
@@ -24711,7 +24711,7 @@ async function buildRetirementCheckpoint(): Promise<RetirementCheckpoint> {
     });
   const native = await createNativeTaskAdmissionFixture(coreDb, store, { readRuntimeConfig });
   const attemptId = testEntityId('attempt', 'failure_scope_base_1');
-  const agentSessionId = testEntityId('as', 'failure_scope_base_1');
+  const launchId = testEntityId('as', 'failure_scope_base_1');
   const entry = await createTestQueueEntry(coreDb, {
     backendId: 'nanohost',
     queueEntryId: `queue:${attemptId}`,
@@ -24726,14 +24726,14 @@ async function buildRetirementCheckpoint(): Promise<RetirementCheckpoint> {
   await publishFactoryAdmission(store, entry);
   const admitted = await native.admitTurn(entry, {
     attemptId,
-    agentSessionId,
-    candidateAgentSessionId: agentSessionId,
+    launchId,
+    candidateLaunchId: launchId,
   });
   await admitted.complete();
   expect(threadProof(coreDb,entry)).toMatchObject({
-    launchId:agentSessionId, turnId:entry.turnId, nativeHandleDigest:'a'.repeat(64), retainedStorage:expect.any(Object),
+    launchId:launchId, turnId:entry.turnId, nativeHandleDigest:'a'.repeat(64), retainedStorage:expect.any(Object),
   });
-  expect(observeResidentWorker(coreDb,entry)).toMatchObject({id:agentSessionId, occupiedTurnId:null});
+  expect(observeResidentWorker(coreDb,entry)).toMatchObject({id:launchId, occupiedTurnId:null});
   const effects = JSON.parse(
     JSON.stringify(native.outside.effects)
   ) as NanoHostSessionEffectRequest[];
@@ -24746,7 +24746,7 @@ async function buildRetirementCheckpoint(): Promise<RetirementCheckpoint> {
     acceptedRoot,
     healthyWorkspaceId: healthy.id,
     healthyThreadId: healthyThread.id,
-    first: { entry, attemptId, agentSessionId, candidateAgentSessionId: agentSessionId },
+    first: { entry, attemptId, launchId, candidateLaunchId: launchId },
     pkg: admitted.pkg,
     effects,
   };
@@ -25304,7 +25304,7 @@ describe('inert initial private Login exchange through the concrete backend sess
               issuance: 'target',
               lifetime: 'workspace',
               targetAgentId: null,
-              targetAgentSessionId: null,
+              targetLaunchId: null,
               targetCapabilityId: null,
               allowedInjectionPaths: ['runtime-token'],
               approvalId: secondRequest.approvalRequestId,
@@ -25319,7 +25319,7 @@ describe('inert initial private Login exchange through the concrete backend sess
             expect(getVaultGrant(coreDb, issued.grantId)?.status).toBe('revoked');
             expect(getVaultGrant(coreDb, secondGrant.grantId)?.status).toBe('active');
             expect(readAdmittedTestNanoHost(coreDb, (sqlite) => sqlite
-              .prepare('SELECT agent_session_id FROM participant_launches WHERE workspace_id=? AND thread_id=?')
+              .prepare('SELECT launch_id FROM participant_launches WHERE workspace_id=? AND thread_id=?')
               .all(input.workspaceId, input.threadId))).toEqual([]);
             expect(threadProof(coreDb, input)).toBeNull();
             expect(listVaultInjectionReceipts(coreDb)).toEqual([]);
@@ -25403,7 +25403,7 @@ describe('inert initial private Login exchange through the concrete backend sess
             workspaceId: input.workspaceId,
             threadId: input.threadId,
             turnId: admission.turnId,
-            agentSessionId: wire.body.agentSessionId,
+            launchId: wire.body.launchId,
             inputRef: wire.body.packageSnapshotId,
           });
           const db = repositoryWorkspaceDb(input.workspaceId);
@@ -25434,7 +25434,7 @@ describe('inert initial private Login exchange through the concrete backend sess
                 workspaceId: input.workspaceId,
                 threadId: input.threadId,
                 turnId: admission.turnId,
-                agentSessionId: attempt.agentSessionId,
+                launchId: attempt.launchId,
               },
               llm: { mode: 'harness' },
             });
@@ -25473,14 +25473,14 @@ describe('inert initial private Login exchange through the concrete backend sess
             ).toEqual({ operationId: wire.operationId, state: 'dispatched' });
             expect(!startupSettled && runtime.isTurnExecutionActive(admission.turnId)).toBe(true);
             expect(originalLaunch(coreDb,pkg.scope)).toMatchObject({
-              launchId:pkg.scope.agentSessionId, packageSnapshotId:pkg.snapshotId,
+              launchId:pkg.scope.launchId, packageSnapshotId:pkg.snapshotId,
             });
             const handles = readAdmittedTestNanoHost(coreDb, (sqlite) => sqlite
               .prepare(`SELECT h.harness_compatibility_key AS harnessCompatibilityKey,
                 b.binding_compatibility_key AS launchKey
                 FROM harness_handles b JOIN harness_instance_records h USING (harness_instance_id)
-                WHERE b.harness_instance_id=? AND b.agent_session_id=? AND b.workspace_id=? AND b.thread_id=?`)
-              .all(wire.harnessInstanceId, pkg.scope.agentSessionId, input.workspaceId, input.threadId)) as
+                WHERE b.harness_instance_id=? AND b.launch_id=? AND b.workspace_id=? AND b.thread_id=?`)
+              .all(wire.harnessInstanceId, pkg.scope.launchId, input.workspaceId, input.threadId)) as
               { harnessCompatibilityKey: string; launchKey: string }[];
             expect(handles).toHaveLength(1);
             expect(handles[0]!.launchKey).toBe(deriveNanoHostBindingCompatibilityKey({
@@ -25512,7 +25512,7 @@ describe('inert initial private Login exchange through the concrete backend sess
               workspaceId: input.workspaceId,
               threadId: input.threadId,
               turnId: admission.turnId,
-              agentSessionId: attempt.agentSessionId,
+              launchId: attempt.launchId,
             },
             llm: { mode: 'harness' },
             credentials: { declarations: setup.manifest.sandbox?.credentialDeclarations },

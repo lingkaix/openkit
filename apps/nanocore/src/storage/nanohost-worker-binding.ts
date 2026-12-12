@@ -29,12 +29,12 @@ type Binding = Pick<WorkerControlTokenBindingInput, 'sandboxBindingRef' | 'linea
 };
 
 export function nanoHostWorkerLineage(original: NanoHostWorkerCoordinates): WorkerControlLineage {
-  const { workspaceId, threadId, turnId, agentSessionId, inputRef } = original.lease.attempt;
+  const { workspaceId, threadId, turnId, launchId, inputRef } = original.lease.attempt;
   return {
     workspaceId,
     threadId,
     turnId,
-    agentSessionId,
+    launchId,
     packageSnapshotId: inputRef,
     requestId: original.requestId,
   };
@@ -49,7 +49,7 @@ export function matchesNanoHostWorkerLineage(
     expected.workspaceId === actual.workspaceId &&
     expected.threadId === actual.threadId &&
     expected.turnId === actual.turnId &&
-    expected.agentSessionId === actual.agentSessionId &&
+    expected.launchId === actual.launchId &&
     expected.packageSnapshotId === actual.packageSnapshotId &&
     expected.requestId === (actual.requestId ?? null)
   );

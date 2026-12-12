@@ -13,14 +13,14 @@ import type {
 /** Reads the original descriptive receipt, if retained. This does not admit a replay. */
 export function readWorkerControlDuplicateReceipt(
   owner: { readonly sqlite: Database.Database },
-  lineage: Pick<ControlWorkerOperationCommand['lineage'], 'agentSessionId' | 'packageSnapshotId'>,
+  lineage: Pick<ControlWorkerOperationCommand['lineage'], 'launchId' | 'packageSnapshotId'>,
   operation: 'artifact_notice' | 'supply_refresh_ack',
   recordKey: string
 ): WorkerControlArtifactNotice | WorkerControlSupplyRefreshAck | undefined {
   const row = owner.sqlite
     .prepare(`SELECT schema_version AS schemaVersion, record_json AS recordJson FROM worker_control_records
-        WHERE agent_session_id = ? AND package_snapshot_id = ? AND operation = ? AND record_key = ?`)
-    .get(lineage.agentSessionId, lineage.packageSnapshotId, operation, recordKey) as
+        WHERE launch_id = ? AND package_snapshot_id = ? AND operation = ? AND record_key = ?`)
+    .get(lineage.launchId, lineage.packageSnapshotId, operation, recordKey) as
     | { schemaVersion: unknown; recordJson: string }
     | undefined;
   if (!row) return undefined;

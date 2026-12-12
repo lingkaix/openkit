@@ -81,7 +81,7 @@ async function createTranscriptFixture(
   );
   const environmentPackage = await resolveAgentEnvironmentPackage({
     agentSetup: createTestAgentSetup(),
-    agentSessionId: 'as_00000000-0000-73fb-927c-5d84e16d5481',
+    launchId: 'as_00000000-0000-73fb-927c-5d84e16d5481',
     triggerActor: turn.triggerActor,
     userId: 'usr_00000000-0000-7000-8000-000000000001',
     backend: {
@@ -93,7 +93,7 @@ async function createTranscriptFixture(
     workspaceCwd: '/workspace/repo',
     workspaceRoots: [],
   });
-  turn = admitTestWorkerTurn(store, turn, environmentPackage.scope.agentSessionId, {
+  turn = admitTestWorkerTurn(store, turn, environmentPackage.scope.launchId, {
     environmentPackageSnapshotId: environmentPackage.snapshotId,
   });
   const workspaceDb = openWorkspaceDb(dataRoot, 'ws_00000000-0000-7000-8000-000000000001');
@@ -115,7 +115,7 @@ function artifactDigest(bytes: Buffer): string {
 /** Builds exact transcript lineage. @param fixture Transcript fixture. @returns Lineage. */
 function transcriptLineage(fixture: Awaited<ReturnType<typeof createTranscriptFixture>>) {
   return {
-    agentSessionId: 'as_00000000-0000-73fb-927c-5d84e16d5481',
+    launchId: 'as_00000000-0000-73fb-927c-5d84e16d5481',
     packageSnapshotId: fixture.environmentPackage.snapshotId,
     requestId: 'req_transcript_1',
     threadId: 'th_00000000-0000-7000-8000-000000000001',
@@ -791,7 +791,7 @@ describe('worker transcript import', () => {
           workspaceId: 'ws_00000000-0000-71f5-922f-6fd42f52f580',
           threadId: 'th_00000000-0000-7000-8000-000000000001',
           turnId: turn.id,
-          agentSessionId: 'as_00000000-0000-73fb-927c-5d84e16d5481',
+          launchId: 'as_00000000-0000-73fb-927c-5d84e16d5481',
           packageSnapshotId: environmentPackage.snapshotId,
         },
         sequence: 1,
@@ -828,7 +828,7 @@ describe('worker transcript import', () => {
       workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
       threadId: 'th_00000000-0000-7000-8000-000000000001',
       turnId: turn.id,
-      agentSessionId: 'as_00000000-0000-73fb-927c-5d84e16d5481',
+      launchId: 'as_00000000-0000-73fb-927c-5d84e16d5481',
       packageSnapshotId: environmentPackage.snapshotId,
       requestId: 'req_transcript_1',
     };
@@ -874,7 +874,7 @@ describe('worker transcript import', () => {
       },
       kind: 'event',
       lineage: {
-        agentSessionId: 'as_00000000-0000-73fb-927c-5d84e16d5481',
+        launchId: 'as_00000000-0000-73fb-927c-5d84e16d5481',
         packageSnapshotId: environmentPackage.snapshotId,
         requestId: 'req_transcript_1',
         threadId: 'th_00000000-0000-7000-8000-000000000001',
@@ -905,7 +905,7 @@ describe('worker transcript import', () => {
       workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
       threadId: 'th_00000000-0000-7000-8000-000000000001',
       turnId: turn.id,
-      agentSessionId: 'as_00000000-0000-73fb-927c-5d84e16d5481',
+      launchId: 'as_00000000-0000-73fb-927c-5d84e16d5481',
       packageSnapshotId: environmentPackage.snapshotId,
       requestId: 'req_transcript_1',
     };
@@ -960,7 +960,7 @@ describe('worker transcript import', () => {
       event: { data: { status: 'running' }, type: 'worker.heartbeat' as const },
       kind: 'event' as const,
       lineage: {
-        agentSessionId: 'as_00000000-0000-73fb-927c-5d84e16d5481',
+        launchId: 'as_00000000-0000-73fb-927c-5d84e16d5481',
         packageSnapshotId: environmentPackage.snapshotId,
         requestId: 'req_transcript_1',
         threadId: 'th_00000000-0000-7000-8000-000000000001',
@@ -1002,7 +1002,7 @@ describe('worker transcript import', () => {
       event: { data: { status: 'running' }, type: 'worker.heartbeat' as const },
       kind: 'event' as const,
       lineage: {
-        agentSessionId: 'as_00000000-0000-73fb-927c-5d84e16d5481',
+        launchId: 'as_00000000-0000-73fb-927c-5d84e16d5481',
         packageSnapshotId: environmentPackage.snapshotId,
         requestId: 'req_transcript_1',
         threadId: 'th_00000000-0000-7000-8000-000000000001',
@@ -1125,7 +1125,7 @@ describe('live Artifact Material candidate validation', () => {
       const source = store.getTurnById(fixture.turn.id);
       expect(source).toMatchObject({
         agentId: environmentPackage.agent.agentId,
-        agentSessionId: environmentPackage.scope.agentSessionId,
+        launchId: environmentPackage.scope.launchId,
       });
       const before = workspaceDb.sqlite.serialize();
       const expected = prepareCandidate(fixture);

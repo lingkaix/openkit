@@ -46,7 +46,7 @@ it('projects the occupied Worker and removes it after physical deletion', async 
       const inventory = await workers();
       expect(inventory).toMatchObject([{ ...resident, turnOccupied: true }]);
       expect(inventory[0]).not.toHaveProperty('status');
-      expect(inventory[0]).not.toHaveProperty('agentSessionId');
+      expect(inventory[0]).not.toHaveProperty('launchId');
     } finally {
       turn.completion.resolve();
       await turn.execution;
@@ -63,7 +63,7 @@ it('projects the occupied Worker and removes it after physical deletion', async 
     );
     const result = (await replay.json()) as { turn: unknown };
     expect(result).toMatchObject({ turn: { id: turnId, status: 'completed' } });
-    expect(result.turn).not.toHaveProperty('agentSessionId');
+    expect(result.turn).not.toHaveProperty('launchId');
     expect(live.native.effects.filter((effect) => effect.kind === 'sandbox.create')).toHaveLength(
       1
     );

@@ -498,14 +498,14 @@ function claimIdleSandboxDrain(
       .get(input.sandboxBindingRef)
   )
     refuse();
-  const bindings = drizzle(owner.sqlite).all(sql`SELECT b.agent_session_id AS agentSessionId,
+  const bindings = drizzle(owner.sqlite).all(sql`SELECT b.launch_id AS launchId,
     b.harness_handle_id AS harnessHandleId, b.harness_instance_id AS harnessInstanceId,
     h.harness_binding_ref AS harnessBindingRef,h.harness_compatibility_key AS harnessCompatibilityKey,
     b.participant_state AS participantState,b.occupied_turn_id AS currentTurnId,b.occupied_attempt_id AS currentAttemptId,
     b.cleanup_state AS cleanupState,b.native_handle_state AS nativeHandleState,b.native_handle_digest AS nativeHandleDigest
     FROM harness_residency b JOIN harness_instance_records h ON h.harness_instance_id=b.harness_instance_id
     WHERE h.sandbox_runtime_id=${input.sandboxRuntimeId}`) as Array<{
-    agentSessionId: string;
+    launchId: string;
     harnessHandleId: string;
     harnessInstanceId: string;
     harnessBindingRef: string;
@@ -526,7 +526,7 @@ function claimIdleSandboxDrain(
     const expected = input.bindings.find((row) => row.harnessHandleId === binding.harnessHandleId);
     if (
       !expected ||
-      expected.agentSessionId !== binding.agentSessionId ||
+      expected.launchId !== binding.launchId ||
       expected.harnessInstanceId !== binding.harnessInstanceId ||
       expected.harnessBindingRef !== binding.harnessBindingRef ||
       expected.harnessCompatibilityKey !== binding.harnessCompatibilityKey ||
@@ -544,11 +544,11 @@ function claimIdleSandboxDrain(
         .prepare(`SELECT 1 FROM scheduler_execution_attempts a
       LEFT JOIN scheduler_admission_entries q ON q.queue_entry_id=a.queue_entry_id
         AND q.workspace_id=a.workspace_id AND q.thread_id=a.thread_id AND q.turn_id=a.turn_id
-      WHERE a.agent_session_id=? AND a.phase<>'closed'
+      WHERE a.launch_id=? AND a.phase<>'closed'
       AND NOT (a.workspace_id=? AND a.thread_id=? AND a.turn_id=? AND q.backend_id IS ?
         AND a.phase='open' AND a.operation_id IS NULL) LIMIT 1`)
         .get(
-          binding.agentSessionId,
+          binding.launchId,
           input.incoming.workspaceId,
           input.incoming.threadId,
           input.incoming.turnId,
@@ -614,7 +614,7 @@ function claimIdleCaptureDrain(
   const binding = drizzle(
     owner.sqlite
   ).get(sql`SELECT workspace_id AS workspaceId, thread_id AS threadId FROM harness_residency
-    WHERE harness_handle_id=${input.harnessHandleId} AND agent_session_id=${input.agentSessionId} AND harness_instance_id=${input.harnessInstanceId}
+    WHERE harness_handle_id=${input.harnessHandleId} AND launch_id=${input.launchId} AND harness_instance_id=${input.harnessInstanceId}
     AND occupied_attempt_id IS NULL AND occupied_turn_id IS NULL`) as
     | { workspaceId: string; threadId: string }
     | undefined;
@@ -622,8 +622,8 @@ function claimIdleCaptureDrain(
     binding &&
     coreDb.sqlite
       .prepare(`SELECT 1 FROM scheduler_execution_attempts WHERE attempt_id=? AND phase='closed'
-      AND agent_session_id=? AND workspace_id=? AND thread_id=?`)
-      .get(input.attemptId, input.agentSessionId, binding.workspaceId, binding.threadId);
+      AND launch_id=? AND workspace_id=? AND thread_id=?`)
+      .get(input.attemptId, input.launchId, binding.workspaceId, binding.threadId);
   if (!closed) throw new Error('Idle capture drain ownership changed.');
   if (!input.memberHandoff) {
     if (!records.claimIdleCaptureDrainRecord(owner, input))
@@ -637,7 +637,7 @@ function claimIdleCaptureDrain(
     FROM participant_launches p JOIN sandbox_runtime_records s ON s.sandbox_runtime_id=p.sandbox_incarnation
     WHERE s.sandbox_binding_ref=${input.sandboxBindingRef} AND s.origin_physical_epoch=${input.originPhysicalEpoch} AND s.drain_state='accepting'
     AND s.lifecycle_state='open' AND s.health_state='ready' AND s.cleanup_state='clean'
-    AND p.workspace_id=${binding.workspaceId} AND p.db_generation=${workspace?.generation ?? null} AND p.thread_id=${binding.threadId} AND p.agent_session_id=${input.agentSessionId}
+    AND p.workspace_id=${binding.workspaceId} AND p.db_generation=${workspace?.generation ?? null} AND p.thread_id=${binding.threadId} AND p.launch_id=${input.launchId}
     AND p.harness_instance_id=${input.harnessInstanceId} AND p.harness_handle_id=${input.harnessHandleId} AND p.state='claimed' AND p.schema_version=1
     AND NOT EXISTS (SELECT 1 FROM sandbox_participants peer WHERE peer.sandbox_incarnation=p.sandbox_incarnation
       AND peer.participant_id<>p.participant_id AND peer.state IN ('claimed','closing'))`) as
@@ -751,7 +751,7 @@ function publishRuntimeCheckVersion(
   const row = drizzle(
     owner.sqlite
   ).get(sql`SELECT schema_version AS schemaVersion,runtime_env_check_versions_json AS versions
-    FROM harness_handles WHERE harness_handle_id=${input.harnessHandleId} AND harness_instance_id=${input.harnessInstanceId} AND agent_session_id=${input.agentSessionId}`) as
+    FROM harness_handles WHERE harness_handle_id=${input.harnessHandleId} AND harness_instance_id=${input.harnessInstanceId} AND launch_id=${input.launchId}`) as
     | { schemaVersion: unknown; versions: string | null }
     | undefined;
   if (!row || row.versions !== input.expectedVersionsJson)

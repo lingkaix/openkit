@@ -15,7 +15,7 @@ import type {
 const session: WorkerShimSession = { sandboxIncarnationId: 'sandbox-1', connectionGeneration: 1 };
 const start: WorkerShimStart = {
   workerId: 'worker-1',
-  agentSessionId: 'agent-session-1',
+  launchId: 'agent-session-1',
   adapterId: 'codex',
   workSlotRef: 'slot-1',
   resume: null,

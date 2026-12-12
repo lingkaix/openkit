@@ -93,7 +93,7 @@
         }
       ]
     },
-    "agentSessionId": {
+    "launchId": {
       "anyOf": [
         {
           "type": "string",
@@ -457,7 +457,7 @@
     "turnId",
     "itemId",
     "agentId",
-    "agentSessionId",
+    "launchId",
     "packageSnapshotId",
     "schemaSnapshotId",
     "runtimeOriginRef",

@@ -21,7 +21,7 @@ const handoff: ServerEvidenceBundleRecord = {
   owner: { kind: 'server' },
   threadId: allocateEntityId('th'),
   turnId: allocateEntityId('tu'),
-  agentSessionId: null,
+  launchId: null,
   goalId: null,
   backendType: null,
   sourceKind: 'security-containment',

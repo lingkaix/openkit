@@ -228,7 +228,7 @@ export class ExecutionReconciler {
     if (
       !session ||
       !isDeepStrictEqual(identity, {
-        agentSessionId: session.agentSessionId,
+        launchId: session.launchId,
         backendKind: session.backendKind,
         backendSessionId: session.backendSessionId,
         deploymentId: session.deploymentId,
@@ -350,7 +350,7 @@ export class ExecutionReconciler {
       session.workspaceId !== attempt.workspaceId ||
       session.threadId !== attempt.threadId ||
       session.turnId !== attempt.turnId ||
-      session.agentSessionId !== attempt.agentSessionId ||
+      session.launchId !== attempt.launchId ||
       session.packageSnapshotId !== attempt.inputRef ||
       session.sandboxBindingRef !== attempt.bindingRef ||
       original.control.operationId !== original.carriage.requestId ||
@@ -379,7 +379,7 @@ export class ExecutionReconciler {
     const selected: Omit<IdleCleanupSelection, 'action'> = {
       candidate: { ...candidate, revision: root.revision },
       identity: {
-        agentSessionId: session.agentSessionId,
+        launchId: session.launchId,
         backendKind: session.backendKind,
         backendSessionId: session.backendSessionId,
         deploymentId: session.deploymentId,

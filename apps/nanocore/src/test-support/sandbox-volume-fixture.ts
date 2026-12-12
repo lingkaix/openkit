@@ -104,7 +104,7 @@ type TestVolume =
       workspaceId: string;
       threadId: string;
       responsibleUserId: string;
-      agentSessionId: string;
+      launchId: string;
       layout: WorkerStorageLayout;
     };
 
@@ -150,7 +150,7 @@ export function prepareTestReadySandbox(
     workspaceId: 'harness-fixture-workspace',
     threadId: 'harness-fixture-thread',
     responsibleUserId: 'harness-fixture-principal',
-    agentSessionId: 'harness-fixture-session',
+    launchId: 'harness-fixture-session',
     purpose: 'work' as const,
     now: runtime.timestamp,
     authorizeContributor: () => true,

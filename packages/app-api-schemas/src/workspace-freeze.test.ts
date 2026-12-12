@@ -10,7 +10,7 @@ const workspaceId = allocateEntityId('ws');
 const threadId = allocateEntityId('th');
 const turnId = allocateEntityId('tu');
 const attemptId = allocateEntityId('attempt');
-const agentSessionId = allocateEntityId('as');
+const launchId = allocateEntityId('as');
 const requestId = '11111111-1111-4111-8111-111111111111';
 
 describe('workspace freeze refusal and blocker schemas', () => {
@@ -107,7 +107,7 @@ describe('workspace freeze refusal and blocker schemas', () => {
         attemptId,
         threadId,
         turnId,
-        agentSessionId,
+        launchId,
       },
     };
     const unavailableBlocker = {

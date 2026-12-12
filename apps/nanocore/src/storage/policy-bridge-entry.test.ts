@@ -333,7 +333,7 @@ async function fixture(options?: { readonly loginReplacementRefusal?: boolean })
   resource.workspace = workspace;
   const timestamp = new Date().toISOString();
   const now = () => timestamp;
-  const agentSessionId = allocateEntityId('as');
+  const launchId = allocateEntityId('as');
   const admission = createSchedulerAdmissionEntry(core, {
     backendId: 'nanohost',
     queueEntryId: `queue:${turn.id}`,
@@ -348,11 +348,11 @@ async function fixture(options?: { readonly loginReplacementRefusal?: boolean })
   });
   const sandboxBindingRef = `sandbox-binding:${randomUUID()}`;
   const incarnationId = allocateEntityId('sbxi');
-  const packageSnapshotId = `aepsnap_${turn.id}_${agentSessionId}`;
+  const packageSnapshotId = `aepsnap_${turn.id}_${launchId}`;
   const attempt = recordTestExecutionAttempt(core, {
     entry: admission,
     attemptId: allocateEntityId('attempt'),
-    agentSessionId,
+    launchId,
     inputRef: packageSnapshotId,
     bindingRef: sandboxBindingRef,
     sessionCompatibilityKey: 'b'.repeat(64),
@@ -439,7 +439,7 @@ async function fixture(options?: { readonly loginReplacementRefusal?: boolean })
   const pkg = await resolveAgentEnvironmentPackage({
     coreDb: core,
     agentSetup: setup,
-    agentSessionId,
+    launchId,
     backend: { kind: 'openshell' },
     captureCoverage: { scope: 'server', value: 'off' },
     turn,
@@ -527,7 +527,7 @@ async function fixture(options?: { readonly loginReplacementRefusal?: boolean })
   });
   await openNanoHostHarnessHandle(nanoHost, {
     bindingCompatibilityKey: 'b'.repeat(64),
-    agentSessionId,
+    launchId,
     harnessHandleId: bindingId,
     effectiveSetupGeneration: 1,
     harnessInstanceId,
@@ -544,7 +544,7 @@ async function fixture(options?: { readonly loginReplacementRefusal?: boolean })
     backendSessionId: nanoHostBackendSessionId(incarnationId, packageSnapshotId),
   });
   const lineage = {
-    agentSessionId,
+    launchId,
     harnessHandleId: bindingId,
     workspaceId,
     threadId: thread.id,
@@ -607,7 +607,7 @@ async function fixture(options?: { readonly loginReplacementRefusal?: boolean })
         ownerScope: 'workspace',
         workspaceId,
         actor: pkg.scope.triggerActor,
-        agentSessionId,
+        launchId,
         grantId: grant.grantId,
         planId: plan.planId,
         receiptId,
@@ -676,7 +676,7 @@ async function fixture(options?: { readonly loginReplacementRefusal?: boolean })
           receiptId,
           planId: plan.planId,
           grantId: grant.grantId,
-          agentSessionId,
+          launchId,
           backendSummary: 'Modeled placement completed; real governed receipt.',
           injectedAt: new Date().toISOString(),
           expiresAt: grant.expiresAt,

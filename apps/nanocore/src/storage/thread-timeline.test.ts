@@ -423,7 +423,7 @@ describe('Thread timeline windows', () => {
           actor: f.actor,
           subject: null,
           agentId: null,
-          agentSessionId: null,
+          launchId: null,
           category: 'command',
           action: 'task.steer',
           resource: `turn:${f.turn.id}`,

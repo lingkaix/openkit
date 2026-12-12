@@ -16,7 +16,7 @@ export interface WorkerControlRejectedEvidenceRecord {
   /** Turn lineage id. */
   readonly turnId: string;
   /** AgentSession lineage id. */
-  readonly agentSessionId: string;
+  readonly launchId: string;
   /** Agent environment package snapshot id. */
   readonly packageSnapshotId: string;
   /** Worker control request id when supplied. */
@@ -59,7 +59,7 @@ interface WorkerControlRejectedEvidenceRow {
   readonly workspace_id: string;
   readonly thread_id: string;
   readonly turn_id: string;
-  readonly agent_session_id: string;
+  readonly launch_id: string;
   readonly package_snapshot_id: string;
   readonly request_id: string | null;
   readonly route: string;
@@ -127,7 +127,7 @@ export function listWorkerControlRejectedEvidenceForWorkspace(
           workspace_id,
           thread_id,
           turn_id,
-          agent_session_id,
+          launch_id,
           package_snapshot_id,
           request_id,
           route,
@@ -159,7 +159,7 @@ function mapWorkerControlRejectedEvidenceRow(
     workspaceId: row.workspace_id,
     threadId: row.thread_id,
     turnId: row.turn_id,
-    agentSessionId: row.agent_session_id,
+    launchId: row.launch_id,
     packageSnapshotId: row.package_snapshot_id,
     requestId: row.request_id,
     route: row.route,

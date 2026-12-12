@@ -25,7 +25,7 @@ export const vaultInjectionReceipts = sqliteTable(
     grantOwnerId: text('grant_owner_id').notNull(),
     grantGeneration: integer('grant_generation').notNull(),
     /** AgentSession id when the receipt belongs to an AgentSession. */
-    agentSessionId: text('agent_session_id'),
+    launchId: text('launch_id'),
     /** Capability call id when the receipt belongs to one capability call. */
     capabilityCallId: text('capability_call_id'),
     /** Redacted backend summary. */
@@ -57,6 +57,6 @@ export const vaultInjectionReceipts = sqliteTable(
       .on(table.grantId, table.grantScope, table.grantOwnerId, table.grantGeneration)
       .where(sql`${table.revocationStatus}='active'`),
     index('vault_injection_receipts_grant_idx').on(table.grantId, table.revocationStatus),
-    index('vault_injection_receipts_session_idx').on(table.agentSessionId, table.revocationStatus),
+    index('vault_injection_receipts_launch_idx').on(table.launchId, table.revocationStatus),
   ]
 );

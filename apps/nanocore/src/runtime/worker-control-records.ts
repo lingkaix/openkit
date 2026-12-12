@@ -210,18 +210,16 @@ export async function recoverWorkerObservationSource(
     const { fingerprint, row } = requireNanoHostObservation(coreDb, (sqlite) => {
       const fingerprint = sqlite
         .prepare(`SELECT fingerprint FROM worker_control_sequence_fingerprints
-      WHERE agent_session_id=? AND package_snapshot_id=? AND operation='event_append' AND sequence=?`)
-        .get(record.lineage.agentSessionId, record.lineage.packageSnapshotId, record.sequence) as
+      WHERE launch_id=? AND package_snapshot_id=? AND operation='event_append' AND sequence=?`)
+        .get(record.lineage.launchId, record.lineage.packageSnapshotId, record.sequence) as
         | { fingerprint: string }
         | undefined;
       const row = sqlite
         .prepare(`SELECT schema_version AS schemaVersion, record_json AS recordJson
-      FROM worker_control_records WHERE agent_session_id=? AND package_snapshot_id=? AND operation='event_append' AND record_key=?`)
-        .get(
-          record.lineage.agentSessionId,
-          record.lineage.packageSnapshotId,
-          String(record.sequence)
-        ) as { schemaVersion: unknown; recordJson: string } | undefined;
+      FROM worker_control_records WHERE launch_id=? AND package_snapshot_id=? AND operation='event_append' AND record_key=?`)
+        .get(record.lineage.launchId, record.lineage.packageSnapshotId, String(record.sequence)) as
+        | { schemaVersion: unknown; recordJson: string }
+        | undefined;
       return { fingerprint, row };
     });
     if (
@@ -320,9 +318,9 @@ export function writeWorkerControlAcceptedRecord(
   const receipt = event ? workerControlEventReceipt(event) : input.record;
   const existing = owner.sqlite
     .prepare(`SELECT schema_version AS schemaVersion, record_json AS recordJson FROM worker_control_records
-    WHERE agent_session_id = ? AND package_snapshot_id = ? AND operation = ? AND record_key = ?`)
+    WHERE launch_id = ? AND package_snapshot_id = ? AND operation = ? AND record_key = ?`)
     .get(
-      input.lineage.agentSessionId,
+      input.lineage.launchId,
       input.lineage.packageSnapshotId,
       input.operation,
       input.recordKey
@@ -347,7 +345,7 @@ export function writeWorkerControlAcceptedRecord(
         workspace_id,
         thread_id,
         turn_id,
-        agent_session_id,
+        launch_id,
         package_snapshot_id,
         request_id,
         operation,
@@ -364,7 +362,7 @@ export function writeWorkerControlAcceptedRecord(
       input.lineage.workspaceId,
       input.lineage.threadId,
       input.lineage.turnId,
-      input.lineage.agentSessionId,
+      input.lineage.launchId,
       input.lineage.packageSnapshotId,
       input.lineage.requestId ?? null,
       input.operation,
@@ -401,8 +399,8 @@ export function prepareWorkerControlObservation(
   const { existing, fingerprintMatches } = readOwner((sqlite) => ({
     existing: sqlite
       .prepare(`SELECT schema_version AS schemaVersion, record_json AS recordJson
-    FROM worker_control_records WHERE agent_session_id=? AND package_snapshot_id=? AND operation='event_append' AND record_key=?`)
-      .get(event.lineage.agentSessionId, event.lineage.packageSnapshotId, String(event.sequence)) as
+    FROM worker_control_records WHERE launch_id=? AND package_snapshot_id=? AND operation='event_append' AND record_key=?`)
+      .get(event.lineage.launchId, event.lineage.packageSnapshotId, String(event.sequence)) as
       | { schemaVersion: unknown; recordJson: string }
       | undefined,
     fingerprintMatches: matchesAcceptedWorkerControlSequence(
@@ -471,7 +469,7 @@ async function recordWorkerObservation(
       !native ||
       current.scope.threadId !== lineage.threadId ||
       current.scope.turnId !== lineage.turnId ||
-      current.scope.agentSessionId !== lineage.agentSessionId ||
+      current.scope.launchId !== lineage.launchId ||
       current.agent.runtimeKind !== native.harness ||
       current.agent.runtimeVersion !== native.authoredVersion
     )
@@ -484,13 +482,13 @@ async function recordWorkerObservation(
           .prepare(
             `SELECT attempt_id AS attemptId FROM worker_backend_sessions
            WHERE workspace_id = ? AND thread_id = ? AND turn_id = ?
-             AND agent_session_id = ? AND package_snapshot_id = ? LIMIT 2`
+             AND launch_id = ? AND package_snapshot_id = ? LIMIT 2`
           )
           .all(
             lineage.workspaceId,
             lineage.threadId,
             lineage.turnId,
-            lineage.agentSessionId,
+            lineage.launchId,
             lineage.packageSnapshotId
           ) as { attemptId: string }[];
         return bindings.length === 1
@@ -589,7 +587,7 @@ async function recordWorkerObservation(
       workspaceId: workspaceDb.workspaceId,
     })?.launch;
     if (
-      launch?.launchId !== lineage.agentSessionId ||
+      launch?.launchId !== lineage.launchId ||
       launch.packageSnapshotId !== lineage.packageSnapshotId
     )
       throw new Error('recovery_required: observation launch mismatch');
@@ -727,7 +725,7 @@ export function listWorkerControlAcceptedEvents(
       WHERE workspace_id = ?
         AND thread_id = ?
         AND turn_id = ?
-        AND agent_session_id = ?
+        AND launch_id = ?
         AND package_snapshot_id = ?
         AND request_id IS ?
         AND operation = 'event_append'
@@ -738,7 +736,7 @@ export function listWorkerControlAcceptedEvents(
       lineage.workspaceId,
       lineage.threadId,
       lineage.turnId,
-      lineage.agentSessionId,
+      lineage.launchId,
       lineage.packageSnapshotId,
       lineage.requestId ?? null
     ) as Array<{ readonly schemaVersion: unknown; readonly recordJson: string }>;
@@ -786,7 +784,7 @@ export async function waitForWorkerControlFinalStatus(
           workspaceId: attempt.workspaceId,
           threadId: attempt.threadId,
           turnId: attempt.turnId,
-          agentSessionId: attempt.agentSessionId,
+          launchId: attempt.launchId,
           packageSnapshotId: attempt.inputRef,
           requestId: original.requestId,
         })
@@ -832,7 +830,7 @@ export async function waitForWorkerControlFinalStatus(
            AND workspace_id = ?
            AND thread_id = ?
            AND turn_id = ?
-           AND agent_session_id = ?
+           AND launch_id = ?
            AND input_ref = ?`
       )
       .get(
@@ -840,7 +838,7 @@ export async function waitForWorkerControlFinalStatus(
         input.lineage.workspaceId,
         input.lineage.threadId,
         input.lineage.turnId,
-        input.lineage.agentSessionId,
+        input.lineage.launchId,
         input.lineage.packageSnapshotId
       ) as
       | {
@@ -900,7 +898,7 @@ function sameWorkerControlLineage(
     left.workspaceId === right.workspaceId &&
     left.threadId === right.threadId &&
     left.turnId === right.turnId &&
-    left.agentSessionId === right.agentSessionId &&
+    left.launchId === right.launchId &&
     left.packageSnapshotId === right.packageSnapshotId &&
     (left.requestId ?? null) === (right.requestId ?? null)
   );
@@ -944,7 +942,7 @@ export function resolveWorkerControlFinalStatusTokenBinding(
           AND workspace_id = ?
           AND thread_id = ?
           AND turn_id = ?
-          AND agent_session_id = ?
+          AND launch_id = ?
           AND input_ref = ?
           AND phase IN ('closing', 'closed')`
     )
@@ -953,7 +951,7 @@ export function resolveWorkerControlFinalStatusTokenBinding(
       input.lineage.workspaceId,
       input.lineage.threadId,
       input.lineage.turnId,
-      input.lineage.agentSessionId,
+      input.lineage.launchId,
       input.lineage.packageSnapshotId
     ) as
     | {
@@ -978,13 +976,13 @@ export function resolveWorkerControlFinalStatusTokenBinding(
     (sqlite) =>
       sqlite
         .prepare(`SELECT schema_version AS schemaVersion FROM worker_control_records
-        WHERE workspace_id = ? AND thread_id = ? AND turn_id = ? AND agent_session_id = ?
+        WHERE workspace_id = ? AND thread_id = ? AND turn_id = ? AND launch_id = ?
           AND package_snapshot_id = ? AND request_id IS ? AND operation = 'final_status' LIMIT 1`)
         .get(
           input.lineage.workspaceId,
           input.lineage.threadId,
           input.lineage.turnId,
-          input.lineage.agentSessionId,
+          input.lineage.launchId,
           input.lineage.packageSnapshotId,
           input.lineage.requestId ?? null
         ) as { schemaVersion: unknown } | undefined

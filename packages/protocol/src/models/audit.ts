@@ -2,11 +2,11 @@ import { z } from 'zod';
 import {
   AccessTokenIdSchema,
   AgentIdSchema,
-  AgentSessionIdSchema,
   AuditEventIdSchema,
   AuthenticationSessionIdSchema,
   CapabilityCallIdSchema,
   ItemIdSchema,
+  LaunchIdSchema,
   PermissionDecisionIdSchema,
   RequestIdSchema,
   ThreadIdSchema,
@@ -169,7 +169,7 @@ export const AuditEventSchema = z
     authentication: AuditAuthenticationSchema.optional(),
     subject: ActorRefSchema.nullable().default(null),
     agentId: AgentIdSchema.nullable().default(null),
-    agentSessionId: AgentSessionIdSchema.nullable().default(null),
+    launchId: LaunchIdSchema.nullable().default(null),
     category: z
       .enum(['command', 'approval', 'capability', 'knowledge', 'artifact', 'system'])
       .default('system'),

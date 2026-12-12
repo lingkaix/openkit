@@ -156,7 +156,7 @@ try {
   });
 
   session = await adapter.openSession({
-    agentSessionId: 'as_00000000-0000-730e-88b8-d76794f39a2f',
+    launchId: 'as_00000000-0000-730e-88b8-d76794f39a2f',
     controlRoot: join(root, 'control'),
     stateRoot: join(root, 'state'),
     environment: {

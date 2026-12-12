@@ -4133,7 +4133,7 @@ class ControlStoreWorkerClient {
                   : undefined;
               if (
                 (mode ? attempt.phase !== 'closing' : attempt.phase !== 'closed') ||
-                !attempt.agentSessionId ||
+                !attempt.launchId ||
                 (mode
                   ? attempt.fenceRef !== null && attempt.fenceRef !== fenceRef
                   : attempt.fenceRef !== fenceRef)
@@ -4195,7 +4195,7 @@ class ControlStoreWorkerClient {
                   `workspace:${attempt.workspaceId}`,
                   `thread:${attempt.threadId}`,
                   `turn:${attempt.turnId}`,
-                  `session:${attempt.agentSessionId}`,
+                  `session:${attempt.launchId}`,
                   ...(selection?.kind === 'selected' ? [selection.storageRef] : []),
                 ].filter((scope) => !recoveryRoot || recoveryRoot.exclusionRefs.includes(scope)),
                 ...evidence,
@@ -7301,7 +7301,7 @@ class ControlStoreWorkerClient {
       cleanup.workspaceId !== scope.workspaceId ||
       cleanup.threadId !== scope.threadId ||
       cleanup.turnId !== scope.turnId ||
-      cleanup.agentSessionId !== scope.agentSessionId
+      cleanup.launchId !== scope.launchId
     )
       throw new ControlStoreWorkerError('invalid-request', 'not-committed');
     const reply = await this.request({

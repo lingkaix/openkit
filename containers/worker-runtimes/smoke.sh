@@ -88,13 +88,13 @@ console.log('Pinned runtime identities and patched Pi SDK/search closure OK');
 // The in-memory Integration boundary admits only synthetic session loopback credentials.
 for (const [index, runtime] of ['codex', 'pi', 'opencode', 'deepseek'].entries()) {
   const suffix = String(index + 1).padStart(12, '0');
-  const agentSessionId = `as_00000000-0000-7000-8000-${suffix}`;
-  const root = `/openkit/sessions/${agentSessionId}`;
+  const launchId = `as_00000000-0000-7000-8000-${suffix}`;
+  const root = `/openkit/sessions/${launchId}`;
   const threadId = `th_00000000-0000-7000-8000-${suffix}`;
   const runtimeRoot = `/openkit/threads/${threadId}/${runtime}`;
   const captureRoot = `${runtimeRoot}/capture/${packageFixture.scope.turnId}`;
-  const workSlot = `/workspace/worktrees/${agentSessionId}-${randomBytes(16).toString('hex')}`;
-  const selector = { agentSessionId, harnessHandleId: `binding-${runtime}` };
+  const workSlot = `/workspace/worktrees/${launchId}-${randomBytes(16).toString('hex')}`;
+  const selector = { launchId, harnessHandleId: `binding-${runtime}` };
   const loopbacks = new Map();
   const integration = {
     registerSessionLoopback(id, credentials) {
@@ -122,7 +122,7 @@ for (const [index, runtime] of ['codex', 'pi', 'opencode', 'deepseek'].entries()
     const packagePath = join(root, 'config/package.json');
     await mkdir(dirname(packagePath), { recursive: true });
     const aep = structuredClone(packageFixture);
-    aep.scope.agentSessionId = agentSessionId;
+    aep.scope.launchId = launchId;
     aep.scope.threadId = threadId;
     aep.control.transcript.root = captureRoot;
     aep.control.transcript.eventsPath = join(captureRoot, 'events.jsonl');

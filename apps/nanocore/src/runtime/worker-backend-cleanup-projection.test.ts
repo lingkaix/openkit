@@ -95,7 +95,7 @@ function cleanupInput(
   environmentPackage: Awaited<ReturnType<typeof recordTestAgentEnvironmentPackage>>
 ) {
   return {
-    agentSessionId: environmentPackage.scope.agentSessionId,
+    launchId: environmentPackage.scope.launchId,
     backendType: 'openshell',
     backendVersion: '0.0.80',
     completedAt: '2026-07-15T00:01:00.000Z',

@@ -197,7 +197,7 @@ async function postWorkerEffort(input: {
     await resolveAgentEnvironmentPackage({
       captureCoverage: store.getTurnCaptureCoverage(turn.id)!,
       agentSetup,
-      agentSessionId: 'as_00000000-0000-72a4-a75d-bbe733e57f67',
+      launchId: 'as_00000000-0000-72a4-a75d-bbe733e57f67',
       backend: { kind: 'openshell' },
       createdAt: '2026-07-13T00:00:00.000Z',
       requestId: 'req_worker_inference_outer_1',
@@ -234,7 +234,7 @@ async function postWorkerEffort(input: {
   const submittedAttempt = recordTestExecutionAttempt(coreDb, {
     entry,
     attemptId: testEntityId('attempt', `lease_${turn.id}`),
-    agentSessionId: environmentPackage.scope.agentSessionId,
+    launchId: environmentPackage.scope.launchId,
     inputRef: environmentPackage.snapshotId,
     bindingRef: sandboxBindingRef,
     sessionCompatibilityKey: 'fixture-compatibility',

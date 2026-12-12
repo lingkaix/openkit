@@ -24,7 +24,7 @@ export function getWorkerControlAcceptedFinalStatus(
        WHERE workspace_id = ?
          AND thread_id = ?
          AND turn_id = ?
-         AND agent_session_id = ?
+         AND launch_id = ?
          AND package_snapshot_id = ?
          AND request_id IS ?
          AND operation = 'final_status'
@@ -34,7 +34,7 @@ export function getWorkerControlAcceptedFinalStatus(
       lineage.workspaceId,
       lineage.threadId,
       lineage.turnId,
-      lineage.agentSessionId,
+      lineage.launchId,
       lineage.packageSnapshotId,
       lineage.requestId ?? null
     ) as

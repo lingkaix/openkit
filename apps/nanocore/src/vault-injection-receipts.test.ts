@@ -48,7 +48,7 @@ describe('injection receipts', () => {
       await createPlan(coreDb);
 
       const created = await createVaultInjectionReceipt(coreDb, {
-        agentSessionId: 'session_1',
+        launchId: 'session_1',
         auditEventId: 'audit_1',
         backendSummary: 'encrypted-file:vault_00000000-0000-7f73-bffa-d96a61ee4d70:v1',
         expiresAt: '2026-07-05T01:00:00.000Z',
@@ -63,7 +63,7 @@ describe('injection receipts', () => {
       expect(duplicate).toEqual(created);
       for (const patch of [
         { backendSummary: 'changed' },
-        { agentSessionId: null, capabilityCallId: 'call_1' },
+        { launchId: null, capabilityCallId: 'call_1' },
         { auditEventId: null },
         { injectedAt: '2026-07-05T00:20:00.000Z' },
         { expiresAt: null },
@@ -77,7 +77,7 @@ describe('injection receipts', () => {
       expect(getVaultInjectionReceipt(coreDb, 'receipt_github_file')).toEqual(created);
       expect(listVaultInjectionReceipts(coreDb)).toEqual([created]);
       expect(created).toMatchObject({
-        agentSessionId: 'session_1',
+        launchId: 'session_1',
         auditEventId: 'audit_1',
         backendSummary: 'encrypted-file:vault_00000000-0000-7f73-bffa-d96a61ee4d70:v1',
         expiresAt: '2026-07-05T01:00:00.000Z',
@@ -178,7 +178,7 @@ describe('injection receipts', () => {
         auditEventId: audit.id,
       });
       expect(created).toMatchObject({
-        agentSessionId: null,
+        launchId: null,
         capabilityCallId: null,
         auditEventId: audit.id,
       });
@@ -229,7 +229,7 @@ describe('injection receipts', () => {
           receiptId: 'receipt_no_actor',
           revocationStatus: 'active',
         })
-      ).rejects.toThrow('Injection receipts require agentSessionId or capabilityCallId.');
+      ).rejects.toThrow('Injection receipts require launchId or capabilityCallId.');
     } finally {
       await shutdownControlStoreWorkerClient();
       coreDb.sqlite.close();
@@ -248,7 +248,7 @@ function receiptCreateInput(record: VaultInjectionReceiptRecord): CreateVaultInj
     receiptId: record.receiptId,
     planId: record.planId,
     grantId: record.grantId,
-    agentSessionId: record.agentSessionId,
+    launchId: record.launchId,
     capabilityCallId: record.capabilityCallId,
     backendSummary: record.backendSummary,
     injectedAt: record.injectedAt,

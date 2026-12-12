@@ -16,7 +16,7 @@ export type ProjectWorkerBackendCleanupCommand = Omit<
 export const ProjectWorkerBackendCleanupCommandSchema: z.ZodType<ProjectWorkerBackendCleanupCommand> =
   z
     .object({
-      agentSessionId: z.string().min(1),
+      launchId: z.string().min(1),
       backendType: z.string().min(1),
       backendVersion: z.string().nullable(),
       completedAt: z.string().datetime(),

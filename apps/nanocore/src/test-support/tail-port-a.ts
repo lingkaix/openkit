@@ -127,8 +127,8 @@ export function submitPreparedTestNanoHostLease(
   });
   if (!grant.deadline) throw new Error('Prepared fixture has no submitted grant.');
   const attempt = requireSchedulerExecutionAttempt(coreDb, attemptId);
-  const { agentSessionId, inputRef, bindingRef } = attempt;
-  if (!agentSessionId || !inputRef || !bindingRef)
+  const { launchId, inputRef, bindingRef } = attempt;
+  if (!launchId || !inputRef || !bindingRef)
     throw new Error('Prepared fixture requires its original coordinates.');
   const deploymentId = 'test-worker-deployment';
   const epoch = 'hepoch_019af584-0000-7abc-8123-456789abcdef';
@@ -151,7 +151,7 @@ export function submitPreparedTestNanoHostLease(
       );
     sqlite
       .prepare(`INSERT INTO worker_backend_sessions (
-        attempt_id, workspace_id, thread_id, turn_id, agent_session_id, package_snapshot_id,
+        attempt_id, workspace_id, thread_id, turn_id, launch_id, package_snapshot_id,
         backend_kind, deployment_id, backend_session_id, staging_directory_ref,
         workspace_handoff_state, state, created_at, updated_at, runtime_target_id,
         origin_physical_epoch, backend_lineage_json, sandbox_binding_ref, worker_route_binding_json,
@@ -163,7 +163,7 @@ export function submitPreparedTestNanoHostLease(
         admission.workspaceId,
         admission.threadId,
         admission.turnId,
-        agentSessionId,
+        launchId,
         inputRef,
         deploymentId,
         testEntityId('sbxi', attemptId),
@@ -241,18 +241,18 @@ export function patchTestNanoHostRecoveryProof(
         .run(proof, attemptId);
       return;
     }
-    const { agentSessionId, inputRef, bindingRef } = attempt;
+    const { launchId, inputRef, bindingRef } = attempt;
     const target = sqlite
       .prepare(
         `SELECT target_id AS targetId, deployment_id AS deploymentId, physical_epoch AS epoch
          FROM nanohost_runtime_targets ORDER BY observed_at DESC LIMIT 1`
       )
       .get() as { targetId: string; deploymentId: string; epoch: string } | undefined;
-    if (!agentSessionId || !inputRef || !bindingRef || !target)
+    if (!launchId || !inputRef || !bindingRef || !target)
       throw new Error('Recovery fixture requires its attempt coordinates and a RuntimeTarget.');
     sqlite
       .prepare(`INSERT INTO worker_backend_sessions (
-        attempt_id, workspace_id, thread_id, turn_id, agent_session_id, package_snapshot_id,
+        attempt_id, workspace_id, thread_id, turn_id, launch_id, package_snapshot_id,
         backend_kind, deployment_id, backend_session_id, staging_directory_ref,
         workspace_handoff_state, state, created_at, updated_at, runtime_target_id,
         origin_physical_epoch, backend_lineage_json, sandbox_binding_ref, worker_recovery_json
@@ -263,7 +263,7 @@ export function patchTestNanoHostRecoveryProof(
         attempt.workspaceId,
         attempt.threadId,
         attempt.turnId,
-        agentSessionId,
+        launchId,
         inputRef,
         target.deploymentId,
         testEntityId('sbxi', attemptId),

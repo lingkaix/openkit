@@ -41,7 +41,7 @@ const BRANCHES = [
       workspaceId: 'ws_3c919bf6-f4bd-7d60-8755-c67c20dcf237',
       threadId: 'th_ff796616-1965-7eef-acb4-499c0037e154',
       turnId: 'tu_e4a5f46a-b4b1-74ec-af04-0a61497a90db',
-      agentSessionId: null,
+      launchId: null,
     },
     state: { phase: 'closed', disposition: 'unknown' },
   },
@@ -52,7 +52,7 @@ const BRANCHES = [
       workspaceId: 'ws_2a45e7bf-14f3-75a5-b6ba-4c882c39b860',
       threadId: 'th_44a0ec5a-ea17-71c2-b5a5-cf5aec8b20fa',
       turnId: 'tu_ad0b0bac-3955-7171-a6e6-94c53ef0f7d6',
-      agentSessionId: 'as_e88d664a-fd4b-799e-a5bf-3bf7f663b027',
+      launchId: 'as_e88d664a-fd4b-799e-a5bf-3bf7f663b027',
     },
     state: {
       state: 'cleanup-failed',

@@ -104,7 +104,7 @@ it('lists an admitted empty Worker inventory and treats an empty RuntimeTarget a
   const continuity = {
     workspaceId,
     threadId: testEntityId('th', 'empty-target'),
-    agentSessionId: testEntityId('as', 'empty-target'),
+    launchId: testEntityId('as', 'empty-target'),
     reuseAllowed: true,
   };
   const runtime = (
@@ -149,7 +149,7 @@ it('lists an admitted empty Worker inventory and treats an empty RuntimeTarget a
   await openNanoHostHarnessHandle(native.value.owner, {
     workspaceId,
     threadId: continuity.threadId,
-    agentSessionId: continuity.agentSessionId,
+    launchId: continuity.launchId,
     bindingCompatibilityKey: 'e'.repeat(64),
     harnessHandleId,
     effectiveSetupGeneration: 1,
@@ -181,7 +181,7 @@ it('lists an admitted empty Worker inventory and treats an empty RuntimeTarget a
   const lineage = {
     workspaceId,
     threadId: continuity.threadId,
-    agentSessionId: continuity.agentSessionId,
+    launchId: continuity.launchId,
     turnId: testEntityId('tu', 'idle-login-replacement'),
     packageSnapshotId: 'untouched-login-package',
   };

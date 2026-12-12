@@ -586,7 +586,7 @@ describe('runtime config reload API', () => {
 
       expect(turnRes.status, JSON.stringify(turn)).toBe(202);
       expect(turn.configVersion, JSON.stringify(turn)).toBe(1);
-      expect(turn).not.toHaveProperty('agentSessionId');
+      expect(turn).not.toHaveProperty('launchId');
       await completion.promise;
       await vi.waitFor(() => {
         expect(store.getTurnById(turn.id).status).toBe('completed');
@@ -638,7 +638,7 @@ describe('runtime config reload API', () => {
       const afterReload = store.getTurnById(turn.id);
 
       expect(dashboardRes.status, JSON.stringify(dashboard)).toBe(200);
-      expect(JSON.stringify(dashboard)).not.toMatch(/agentSession/i);
+      expect(JSON.stringify(dashboard)).not.toMatch(/agentSession|launchId/i);
       expect(afterReload).toEqual(beforeReload);
       expect(store.getTurnLineage(afterReload)?.launchId).toBe(launch);
       expect(

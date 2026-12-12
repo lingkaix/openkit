@@ -267,7 +267,7 @@ function attempt(coreDb: CoreDb, label = 'attempt_cleanup_operation') {
   return recordTestExecutionAttempt(coreDb, {
     entry,
     attemptId: id,
-    agentSessionId: testEntityId('as', `session_${id}`),
+    launchId: testEntityId('as', `session_${id}`),
     inputRef: `package_${id}`,
     bindingRef: `binding_${id}`,
     sessionCompatibilityKey: 'b'.repeat(64),
@@ -396,7 +396,7 @@ async function populateRuntime(f: Fixture, execution: ReturnType<typeof attempt>
   });
   await openNanoHostHarnessHandle(f.nanoHostStorage.value.owner, {
     bindingCompatibilityKey: 'b'.repeat(64),
-    agentSessionId: execution.agentSessionId!,
+    launchId: execution.launchId!,
     harnessHandleId: 'binding_cleanup',
     effectiveSetupGeneration: 1,
     harnessInstanceId: 'harness_cleanup',
@@ -407,7 +407,7 @@ async function populateRuntime(f: Fixture, execution: ReturnType<typeof attempt>
   return seedNanoHost(f, (sqlite) => {
     sqlite
       .prepare(`INSERT INTO worker_backend_sessions (
-        attempt_id, workspace_id, thread_id, turn_id, agent_session_id, package_snapshot_id,
+        attempt_id, workspace_id, thread_id, turn_id, launch_id, package_snapshot_id,
         backend_kind, deployment_id, backend_session_id, runtime_target_id, origin_physical_epoch,
         backend_lineage_json, sandbox_binding_ref, staging_directory_ref, workspace_handoff_state,
         state, created_at, updated_at
@@ -417,7 +417,7 @@ async function populateRuntime(f: Fixture, execution: ReturnType<typeof attempt>
         execution.workspaceId,
         execution.threadId,
         execution.turnId,
-        execution.agentSessionId,
+        execution.launchId,
         execution.inputRef,
         deploymentId,
         testEntityId('sbxi', 'sandbox_cleanup'),
@@ -655,7 +655,7 @@ function recordSandboxHold(
       recordTestExecutionAttempt(coreDb, {
         entry: requireSchedulerAdmissionEntry(coreDb, predecessor.queueEntryId),
         attemptId: testEntityId('attempt', `successor-${binding}`),
-        agentSessionId: predecessor.agentSessionId!,
+        launchId: predecessor.launchId!,
         inputRef: `successor-package-${binding}`,
         bindingRef: binding,
         sessionCompatibilityKey: 'b'.repeat(64),
@@ -881,7 +881,7 @@ it.each([
       break;
     case 'conflicting lineage':
       f.coreDb.sqlite
-        .prepare('UPDATE scheduler_execution_attempts SET agent_session_id=? WHERE attempt_id=?')
+        .prepare('UPDATE scheduler_execution_attempts SET launch_id=? WHERE attempt_id=?')
         .run(testEntityId('as', 'unrelated-predecessor'), predecessor.attemptId);
       break;
     case 'conflicting predecessor binding':
@@ -1499,7 +1499,7 @@ describe('administrator cleanup public operation composition', () => {
             workspaceId: execution.workspaceId,
             threadId: execution.threadId,
             turnId: execution.turnId,
-            agentSessionId: execution.agentSessionId!,
+            launchId: execution.launchId!,
             packageSnapshotId: execution.inputRef!,
           },
           requestId: REQUEST,

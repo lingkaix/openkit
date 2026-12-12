@@ -66,7 +66,7 @@ function recoveryAttempt(
   return recordTestExecutionAttempt(db, {
     entry: recoveryAdmission(db, name, at, threadId),
     attemptId: testEntityId('attempt', name),
-    agentSessionId: testEntityId('as', name),
+    launchId: testEntityId('as', name),
     inputRef: `package_${name}`,
     bindingRef: `binding_${name}`,
     sessionCompatibilityKey: 'recovery-correlation',

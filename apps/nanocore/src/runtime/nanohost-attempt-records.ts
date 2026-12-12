@@ -32,7 +32,7 @@ import type { WorkerControlLineage } from './worker-control-gateway.js';
 
 /** Adapter-private native liveness and credentials extend the generic attempt, never its phases. */
 export interface NanoHostExecutionAttemptRecord extends SchedulerExecutionAttemptRecord {
-  readonly agentSessionId: string;
+  readonly launchId: string;
   readonly inputRef: string;
   readonly bindingRef: string;
   readonly deadline: string | null;
@@ -88,7 +88,7 @@ export function readResidentWorker(
     storageRef: string | null;
     workSlotRef: string | null;
     attachmentGeneration: number | null;
-  }>(sql`SELECT b.agent_session_id AS id,b.workspace_id AS workspaceId,b.thread_id AS threadId,
+  }>(sql`SELECT b.launch_id AS id,b.workspace_id AS workspaceId,b.thread_id AS threadId,
  p.agent_id AS agentId,p.participant_id AS participantId,p.attempt_id AS runId,
  p.sandbox_incarnation AS incarnationId,p.db_generation AS dbGeneration,p.state,p.turn_id AS turnId,
  b.occupied_turn_id AS occupiedTurnId,b.run_end_at AS releasedAt,
@@ -99,10 +99,10 @@ export function readResidentWorker(
  LEFT JOIN participant_launches p ON p.workspace_id=b.workspace_id AND p.thread_id=b.thread_id
  AND p.db_generation=b.db_generation AND p.sandbox_incarnation=b.sandbox_incarnation
  AND p.participant_id=b.participant_id AND p.harness_handle_id=b.harness_handle_id
- AND p.harness_instance_id=b.harness_instance_id AND p.agent_session_id=b.agent_session_id
+ AND p.harness_instance_id=b.harness_instance_id AND p.launch_id=b.launch_id
  AND p.run_occurrence_id=b.run_occurrence_id AND p.attempt_id=b.run_occurrence_id
  LEFT JOIN worker_backend_sessions w ON w.attempt_id=p.attempt_id AND w.workspace_id=p.workspace_id
- AND w.thread_id=p.thread_id AND w.turn_id=p.turn_id AND w.agent_session_id=b.agent_session_id
+ AND w.thread_id=p.thread_id AND w.turn_id=p.turn_id AND w.launch_id=b.launch_id
  WHERE b.workspace_id=${scope.workspaceId} AND b.thread_id=${scope.threadId} LIMIT 2`);
   if (!rows.length) return null;
   const row = rows[0]!;
@@ -167,7 +167,7 @@ export function receiptWorkspace(core: CoreDb, launchId: string, packageId: stri
   const rows = drizzle(core.sqlite).all<{
     workspaceId: string;
   }>(sql`SELECT workspace_id AS workspaceId
- FROM scheduler_execution_attempts WHERE agent_session_id=${launchId} AND input_ref=${packageId} LIMIT 2`);
+ FROM scheduler_execution_attempts WHERE launch_id=${launchId} AND input_ref=${packageId} LIMIT 2`);
   if (rows.length !== 1) throw new Error('Missing unique credential attempt.');
   return rows[0]!.workspaceId;
 }
@@ -192,12 +192,12 @@ export function listResidentWorkers(core: CoreDb, workspaceId: string) {
       occupied: number;
       updatedAt: string;
       environmentPackageSnapshotId: string | null;
-    }>(sql`SELECT p.agent_session_id AS id,p.agent_id AS agentId,p.thread_id AS threadId,p.turn_id AS turnId,
+    }>(sql`SELECT p.launch_id AS id,p.agent_id AS agentId,p.thread_id AS threadId,p.turn_id AS turnId,
  p.run_occurrence_id AS runId,p.state,p.turn_occupied AS occupied,w.package_snapshot_id AS environmentPackageSnapshotId,
  coalesce(h.updated_at,w.updated_at,c.committed_at) AS updatedAt
- FROM participant_launches p LEFT JOIN worker_backend_sessions w ON w.attempt_id=p.run_occurrence_id AND w.agent_session_id=p.agent_session_id
+ FROM participant_launches p LEFT JOIN worker_backend_sessions w ON w.attempt_id=p.run_occurrence_id AND w.launch_id=p.launch_id
  AND w.workspace_id=p.workspace_id AND w.thread_id=p.thread_id AND w.turn_id=p.turn_id
- LEFT JOIN harness_handles h ON h.harness_handle_id=p.harness_handle_id AND h.agent_session_id=p.agent_session_id
+ LEFT JOIN harness_handles h ON h.harness_handle_id=p.harness_handle_id AND h.launch_id=p.launch_id
  LEFT JOIN lifecycle_original_commits c ON c.original_key='participant-join:'||p.original_launch_ref
  WHERE p.workspace_id=${workspaceId} AND p.db_generation=${generation} AND p.state IN ('claimed','closing')`);
     if (
@@ -239,7 +239,7 @@ export function readOccupiedWorker(
   return attempt.workspaceId === target.workspaceId &&
     attempt.threadId === target.threadId &&
     attempt.turnId === target.turnId &&
-    attempt.agentSessionId === row.id &&
+    attempt.launchId === row.id &&
     attempt.inputRef === row.environmentPackageSnapshotId &&
     attempt.operationId &&
     (attempt.phase === 'open' || (allowClosing && attempt.phase === 'closing'))
@@ -488,7 +488,7 @@ function hasUnknownOriginalImage(
       const pkg = findNamedAgentEnvironmentPackageSnapshot(
         workspace,
         workspace.workspaceId,
-        session.agentSessionId,
+        session.launchId,
         session.packageSnapshotId
       );
       return (
@@ -515,8 +515,8 @@ export function requireNanoHostExecutionAttempt(
   attemptId: string
 ): NanoHostExecutionAttemptRecord {
   const attempt = requireSchedulerExecutionAttempt(coreDb, attemptId);
-  const { agentSessionId, inputRef, bindingRef } = attempt;
-  if (attempt.backendId !== 'nanohost' || !agentSessionId || !inputRef || !bindingRef)
+  const { launchId, inputRef, bindingRef } = attempt;
+  if (attempt.backendId !== 'nanohost' || !launchId || !inputRef || !bindingRef)
     throw new Error('NanoHost attempt has no complete preparation binding.');
   if (attempt.deadline !== null) {
     const original = readRetainedNanoHostSubmission(coreDb, attemptId);
@@ -530,7 +530,7 @@ export function requireNanoHostExecutionAttempt(
   const startupDeadline = nanoHostStartupDeadline(attempt);
   return {
     ...attempt,
-    agentSessionId,
+    launchId,
     inputRef,
     bindingRef,
     startupDeadline,
@@ -553,7 +553,7 @@ export function bindNanoHostAttemptPreparation(
   coreDb: CoreDb,
   input: {
     readonly attemptId: string;
-    readonly agentSessionId: string;
+    readonly launchId: string;
     readonly inputRef: string;
     readonly bindingRef: string;
     readonly sessionCompatibilityKey: string;

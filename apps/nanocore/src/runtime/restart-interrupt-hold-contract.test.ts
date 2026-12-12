@@ -136,15 +136,15 @@ async function seedHeldRoot() {
     { turnId: heldTurnId }
   );
   const quietThread = await store.createThread(workspaceId, 'No-effect work');
-  const agentSessionId = testEntityId('as', 'restart-hold');
+  const launchId = testEntityId('as', 'restart-hold');
   const bindingRef = `binding_${heldTurnId}`;
   const operationId = `operation_${heldTurnId}`;
   const now = () => '2026-07-05T00:00:02.000Z';
   const effected = recordTestExecutionAttempt(coreDb, {
     entry: admission(coreDb, workspaceId, 'held', heldThread.id, heldTurnId),
     attemptId: allocateEntityId('attempt'),
-    agentSessionId,
-    inputRef: `aepsnap_${heldTurnId}_${agentSessionId}`,
+    launchId,
+    inputRef: `aepsnap_${heldTurnId}_${launchId}`,
     bindingRef,
     now,
     operationId,
@@ -153,7 +153,7 @@ async function seedHeldRoot() {
   const noEffect = recordTestExecutionAttempt(coreDb, {
     entry: admission(coreDb, workspaceId, 'none', quietThread.id, noEffectTurnId),
     attemptId: allocateEntityId('attempt'),
-    agentSessionId: testEntityId('as', 'restart-hold-none'),
+    launchId: testEntityId('as', 'restart-hold-none'),
     inputRef: `aepsnap_${noEffectTurnId}_none`,
     bindingRef: `binding_${noEffectTurnId}`,
     now,
@@ -172,7 +172,7 @@ async function seedHeldRoot() {
     return reserveWorkerStorageAttachment(
       { sqlite },
       {
-        agentSessionId,
+        launchId,
         authorizeContributor: () => true,
         expectedRevision: created.revision,
         layout,
@@ -206,7 +206,7 @@ async function seedHeldRoot() {
         workspaceId,
         threadId: heldThread.id,
         turnId: heldTurnId,
-        agentSessionId,
+        launchId,
         packageSnapshotId: effected.inputRef!,
       },
       attemptId: effected.attemptId,

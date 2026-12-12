@@ -80,7 +80,7 @@ export interface GatewayCallContext {
   /** Agent lineage when available. */
   agentId?: string | null;
   /** AgentSession lineage when available. */
-  agentSessionId?: string | null;
+  launchId?: string | null;
   /** Agent Environment Package snapshot that authorized the call. */
   packageSnapshotId?: string | null;
   /** Schema snapshot used to validate a schema-bound call. */
@@ -782,7 +782,7 @@ export interface CurrentLaunchLlmUsage {
 export function readLatestCurrentLaunchLlmUsage(
   workspaceDb: WorkspaceDb,
   input: {
-    readonly agentSessionId: string;
+    readonly launchId: string;
     readonly threadId: string;
     readonly workspaceId: string;
   }
@@ -800,7 +800,7 @@ export function readLatestCurrentLaunchLlmUsage(
        INNER JOIN capability_calls call ON call.call_id = usage.capability_call_id
        WHERE usage.workspace_id = ?
          AND usage.thread_id = ?
-         AND usage.agent_session_id = ?
+         AND usage.launch_id = ?
          AND usage.category = 'llm'
          AND usage.model_id IS NOT NULL
          AND usage.model_id != ''
@@ -809,11 +809,11 @@ export function readLatestCurrentLaunchLlmUsage(
          AND call.workspace_id = usage.workspace_id
          AND call.thread_id = usage.thread_id
          AND call.turn_id = usage.turn_id
-         AND call.agent_session_id = usage.agent_session_id
+         AND call.launch_id = usage.launch_id
        ORDER BY usage.recorded_at DESC, usage.usage_id DESC
        LIMIT 1`
     )
-    .get(input.workspaceId, input.threadId, input.agentSessionId) as
+    .get(input.workspaceId, input.threadId, input.launchId) as
     | {
         readonly usage_schema_version: number;
         readonly call_schema_version: number;
@@ -872,7 +872,7 @@ function insertCapabilityCall(workspaceDb: WorkspaceDb, call: CapabilityCallLedg
         turn_id,
         item_id,
         agent_id,
-        agent_session_id,
+        launch_id,
         request_id,
         source_ids_json,
         capability_id,
@@ -902,7 +902,7 @@ function insertCapabilityCall(workspaceDb: WorkspaceDb, call: CapabilityCallLedg
       call.turnId,
       call.itemId,
       call.agentId,
-      call.agentSessionId,
+      call.launchId,
       call.requestId,
       sourceIdsJson(call.sourceIds),
       call.capabilityId,
@@ -941,7 +941,7 @@ function insertUsageRecord(workspaceDb: WorkspaceDb, usage: UsageRecord): void {
         capability_call_id,
         request_id,
         agent_id,
-        agent_session_id,
+        launch_id,
         responsible_user_id,
         source_ids_json,
         category,
@@ -964,7 +964,7 @@ function insertUsageRecord(workspaceDb: WorkspaceDb, usage: UsageRecord): void {
       usage.capabilityCallId,
       usage.requestId,
       usage.agentId,
-      usage.agentSessionId,
+      usage.launchId,
       usage.responsibleUserId,
       sourceIdsJson(usage.sourceIds),
       usage.category,
@@ -994,7 +994,7 @@ function usageRecordFromRow(row: unknown, server = false): UsageRecord | ServerU
     capabilityCallId: usage.capability_call_id,
     requestId: usage.request_id,
     agentId: usage.agent_id,
-    agentSessionId: usage.agent_session_id,
+    launchId: usage.launch_id,
     responsibleUserId: usage.responsible_user_id,
     sourceIds: parseSourceIdsJson(String(usage.source_ids_json ?? '[]')),
     category: usage.category,

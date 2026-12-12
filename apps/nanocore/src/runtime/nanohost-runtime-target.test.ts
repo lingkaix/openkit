@@ -911,7 +911,7 @@ it('H1 and S3/S8/S9/S10/J1: only lease loss quarantines the Host and its live Sa
         workspaceId: 'ws',
         dbGeneration: 1,
         sandboxRuntimeId: busy,
-        agentSessionId: 'session',
+        launchId: 'session',
         agentId: 'agent',
         threadId: 'thread',
         turnId: 'turn',

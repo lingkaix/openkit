@@ -12,7 +12,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { CodexRuntimeProvenanceCapture } from './codex-runtime-provenance.js';
 
 const LINEAGE: WorkerLineage = {
-  agentSessionId: 'as_00000000-0000-77f0-b6b1-aa089270d9f1',
+  launchId: 'as_00000000-0000-77f0-b6b1-aa089270d9f1',
   packageSnapshotId: 'pkg_provenance_1',
   requestId: 'req_provenance_1',
   threadId: 'th_00000000-0000-7afc-979f-7b7e3b8d2192',

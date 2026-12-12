@@ -347,7 +347,7 @@ function historical(event: AuditEvent | undefined, f: Fixture, tokenId: string) 
     actor: null,
     subject: null,
     agentId: null,
-    agentSessionId: null,
+    launchId: null,
     category: 'system',
     action: STAGE,
     resource: `auth-token:${tokenId}`,

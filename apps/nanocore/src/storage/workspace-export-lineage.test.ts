@@ -282,7 +282,7 @@ async function createLineageExportInput(
       },
     },
     agentSetup,
-    agentSessionId: source.sessionId,
+    launchId: source.sessionId,
     triggerActor: { kind: 'user', id: 'usr_00000000-0000-7000-8000-000000000001' },
     userId: 'usr_00000000-0000-7000-8000-000000000001',
     backend: {
@@ -451,7 +451,7 @@ async function createLineageExportInput(
         workspaceId: source.workspaceId,
         turnId: source.turnId,
         threadId: source.threadId,
-        agentSessionId:
+        launchId:
           missing === 'aep-session' ? 'as_00000000-0000-7fdd-8f71-4a23eb7a922b' : source.sessionId,
         agentId: environmentPackage.agent.agentId,
         packageId: environmentPackage.packageId,
@@ -475,7 +475,7 @@ async function createLineageExportInput(
         turnId: source.turnId,
         itemId: source.itemId,
         agentId: 'agent_codex_host',
-        agentSessionId: source.sessionId,
+        launchId: source.sessionId,
         requestId: null,
         sourceIds: [],
         capabilityId: 'runtime.worker_turn',
@@ -502,7 +502,7 @@ async function createLineageExportInput(
         capabilityCallId: 'cap_00000000-0000-711a-9c64-db220d6b90dc',
         requestId: null,
         agentId: 'agent_codex_host',
-        agentSessionId:
+        launchId:
           missing === 'usage-session'
             ? 'as_00000000-0000-7fdd-8f71-4a23eb7a922b'
             : source.sessionId,
@@ -523,7 +523,7 @@ async function createLineageExportInput(
         threadId: source.threadId,
         goalId: missing === 'evidence-goal' ? 'goal_missing' : source.goalId,
         turnId: source.turnId,
-        agentSessionId: source.sessionId,
+        launchId: source.sessionId,
         backendType: 'openshell',
         sourceKind: 'worker',
         summary: 'Portable evidence bundle.',
@@ -554,7 +554,7 @@ async function createLineageExportInput(
           missing === 'runtime-turn' ? 'tu_00000000-0000-7577-9378-7e96d0d15fd2' : source.turnId,
         goalId: source.goalId,
         taskId: null,
-        agentSessionId: source.sessionId,
+        launchId: source.sessionId,
         backendType: 'openshell',
         backendVersion: null,
         placement: 'local',
@@ -737,7 +737,7 @@ async function createLineageExportInput(
         userId: null,
         subjectSummary: null,
         targetAgentId: null,
-        targetAgentSessionId:
+        targetLaunchId:
           missing === 'vault-session'
             ? 'as_00000000-0000-7fdd-8f71-4a23eb7a922b'
             : source.sessionId,
@@ -906,7 +906,7 @@ async function createWorkResourceLineageExportInput(
   input.turns = input.turns.map((candidate) => ({
     ...(candidate as Record<string, unknown>),
     agentId: 'agent_codex_host',
-    agentSessionId: source.sessionId,
+    launchId: source.sessionId,
     items: (candidate as { items: Array<Record<string, unknown>> }).items.map((item) =>
       item.id === source.itemId ? requestItem : item
     ),
@@ -1178,7 +1178,7 @@ async function createWorkResourceLineageExportInput(
       ...sourceSnapshot.workspace,
       inputs: [
         buildWorkerContextPackageWorkspaceInput({
-          agentSessionId: source.sessionId,
+          launchId: source.sessionId,
           packageRootDigest: packageFiles.packageRootDigest,
           threadId: source.threadId,
           turnId: source.turnId,
@@ -1194,7 +1194,7 @@ async function createWorkResourceLineageExportInput(
     },
   ];
   const trace = createWorkerContextPackageTrace({
-    agentSessionId: source.sessionId,
+    launchId: source.sessionId,
     excludedItems: [],
     goalId: null,
     knowledgeSelectionInput: {
@@ -1508,7 +1508,7 @@ async function createWorkResourceLineageExportInput(
         error: null,
         configVersion: null,
         agentId: 'agent_codex_host',
-        agentSessionId: source.sessionId,
+        launchId: source.sessionId,
         startedAt: timestamp,
         completedAt: timestamp,
         durationMs: 1,
@@ -1550,7 +1550,7 @@ async function createWorkResourceLineageExportInput(
         ...snapshot.workspace,
         inputs: [
           buildWorkerContextPackageWorkspaceInput({
-            agentSessionId: source.sessionId,
+            launchId: source.sessionId,
             packageRootDigest: followUpPackage.packageRootDigest,
             threadId: source.threadId,
             turnId: followUpTurnId,
@@ -1570,7 +1570,7 @@ async function createWorkResourceLineageExportInput(
       },
     ];
     const followUpTrace = createWorkerContextPackageTrace({
-      agentSessionId: source.sessionId,
+      launchId: source.sessionId,
       excludedItems: [],
       goalId: null,
       packageFiles: followUpPackage,
@@ -1916,7 +1916,7 @@ describe('workspace auxiliary lineage export', () => {
         threadId: source.threadId,
         turnId: source.turnId,
         goalId: null,
-        agentSessionId: null,
+        launchId: null,
         backendType: 'internal',
         sourceKind: 'work-observation-body',
         summary: 'Restricted observation content.',
@@ -2427,7 +2427,7 @@ describe('workspace auxiliary lineage export', () => {
           workspaceId: source.workspaceId,
           threadId: source.threadId,
           turnId: source.turnId,
-          agentSessionId: source.sessionId,
+          launchId: source.sessionId,
           packageSnapshotId,
           requestId: 'request_source',
         },
@@ -2453,7 +2453,7 @@ describe('workspace auxiliary lineage export', () => {
         threadId: source.threadId,
         goalId: null,
         turnId: source.turnId,
-        agentSessionId: source.sessionId,
+        launchId: source.sessionId,
         backendType: 'openshell',
         sourceKind: 'worker-runtime-provenance-raw',
         summary: 'Restricted runtime provenance.',
@@ -2474,7 +2474,7 @@ describe('workspace auxiliary lineage export', () => {
         threadId: source.threadId,
         goalId: null,
         turnId: source.turnId,
-        agentSessionId: source.sessionId,
+        launchId: source.sessionId,
         backendType: 'openshell',
         sourceKind: 'worker-runtime-provenance-index',
         summary: 'Product-safe runtime provenance.',
@@ -2498,7 +2498,7 @@ describe('workspace auxiliary lineage export', () => {
         turnId: source.turnId,
         goalId: null,
         taskId: null,
-        agentSessionId: source.sessionId,
+        launchId: source.sessionId,
         backendType: 'openshell',
         backendVersion: '0.0.80',
         placement: 'local',

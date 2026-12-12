@@ -175,7 +175,7 @@ export function prepareWorkerGitReadCorrection(input: {
       binaries: grant.binaries,
     },
     failureEvidence: {
-      agentSessionId: retained.agentSessionId,
+      launchId: retained.launchId,
       snapshotId: retained.snapshotId,
       snapshotDigest: retained.contentDigest,
       repositoryInputId: repository.id,

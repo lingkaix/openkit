@@ -365,7 +365,7 @@ function narrowVaultGrant(
     }
     const constraints = input.constraints;
     let reduced = false;
-    for (const field of ['targetAgentId', 'targetAgentSessionId', 'targetCapabilityId'] as const) {
+    for (const field of ['targetAgentId', 'targetLaunchId', 'targetCapabilityId'] as const) {
       const next = constraints[field];
       if (next === undefined) continue;
       if (
@@ -403,7 +403,7 @@ function narrowVaultGrant(
         ...original,
         grantId: input.replacementGrantId,
         targetAgentId: constraints.targetAgentId ?? original.targetAgentId,
-        targetAgentSessionId: constraints.targetAgentSessionId ?? original.targetAgentSessionId,
+        targetLaunchId: constraints.targetLaunchId ?? original.targetLaunchId,
         targetCapabilityId: constraints.targetCapabilityId ?? original.targetCapabilityId,
         allowedInjectionPaths: paths,
         expiresAt: constraints.expiresAt ?? original.expiresAt,
@@ -468,7 +468,7 @@ function createVaultGrant(
         reference_generation,
         subject_summary,
         target_agent_id,
-        target_agent_session_id,
+        target_launch_id,
         target_capability_id,
         allowed_injection_paths,
         lifetime,
@@ -487,7 +487,7 @@ function createVaultGrant(
     origin.generation,
     input.subjectSummary ?? null,
     input.targetAgentId ?? null,
-    input.targetAgentSessionId ?? null,
+    input.targetLaunchId ?? null,
     input.targetCapabilityId ?? null,
     JSON.stringify([...input.allowedInjectionPaths]),
     input.lifetime,
@@ -567,7 +567,7 @@ function createVaultUseRecord(db: VaultUseDb, input: CreateVaultUseRecordInput):
         grant_id,
         plan_id,
         receipt_id,
-        agent_session_id,
+        launch_id,
         capability_call_id,
         outcome,
         failure_code,
@@ -586,7 +586,7 @@ function createVaultUseRecord(db: VaultUseDb, input: CreateVaultUseRecordInput):
       input.grantId ?? null,
       input.planId ?? null,
       input.receiptId ?? null,
-      input.agentSessionId ?? null,
+      input.launchId ?? null,
       input.capabilityCallId ?? null,
       input.outcome,
       input.failureCode ?? null,
@@ -720,7 +720,7 @@ function createVaultInjectionReceipt(
         receipt_id,
         plan_id,
         grant_id, grant_scope, grant_owner_id, grant_generation,
-        agent_session_id,
+        launch_id,
         capability_call_id,
         backend_summary,
         injected_at,
@@ -738,7 +738,7 @@ function createVaultInjectionReceipt(
       origin.scope,
       origin.id,
       origin.generation,
-      input.agentSessionId ?? null,
+      input.launchId ?? null,
       input.capabilityCallId ?? null,
       input.backendSummary,
       input.injectedAt,
@@ -754,7 +754,7 @@ function createVaultInjectionReceipt(
   if (
     stored.planId !== input.planId ||
     stored.grantId !== input.grantId ||
-    stored.agentSessionId !== (input.agentSessionId ?? null) ||
+    stored.launchId !== (input.launchId ?? null) ||
     stored.capabilityCallId !== (input.capabilityCallId ?? null) ||
     stored.backendSummary !== input.backendSummary ||
     stored.injectedAt !== input.injectedAt ||
@@ -1123,7 +1123,7 @@ function activateVaultCredentialWriter(
     (grant.expiresAt !== null &&
       (!Number.isFinite(Date.parse(grant.expiresAt)) ||
         Date.parse(grant.expiresAt) <= Date.now())) ||
-    (grant.targetAgentSessionId !== null && grant.targetAgentSessionId !== input.agentSessionId) ||
+    (grant.targetLaunchId !== null && grant.targetLaunchId !== input.launchId) ||
     getVaultInjectionReceipt(db, input.receiptId)
   )
     throw credentialFamilyBusy();
@@ -1239,7 +1239,7 @@ export function applyControlVault(
         const active = listVaultInjectionReceipts(db).filter(
           (receipt) =>
             receipt.planId === planId &&
-            receipt.agentSessionId === request.record.agentSessionId &&
+            receipt.launchId === request.record.launchId &&
             receipt.revocationStatus === 'active'
         );
         if (
@@ -1471,9 +1471,9 @@ export function applyControlVault(
               attempt.workspaceId !== consumer.scope.workspaceId ||
               attempt.threadId !== consumer.scope.threadId ||
               attempt.turnId !== consumer.scope.turnId ||
-              attempt.agentSessionId !== consumer.scope.agentSessionId ||
+              attempt.launchId !== consumer.scope.launchId ||
               attempt.inputRef !== consumer.snapshotId ||
-              request.record.agentSessionId !== attempt.agentSessionId ||
+              request.record.launchId !== attempt.launchId ||
               request.record.exposureClass !== (ssh ? 'mediated-handle' : 'guest-direct-bytes') ||
               (helper &&
                 (attempt.phase !== 'open' ||
@@ -1493,7 +1493,7 @@ export function applyControlVault(
           if (plan?.injectionVisibility === 'backend-provider') {
             if (
               plan.packageSnapshotId !== consumer.snapshotId ||
-              request.record.agentSessionId !== consumer.scope.agentSessionId
+              request.record.launchId !== consumer.scope.launchId
             )
               throw new ControlProductPreconditionError();
             const declarations = authority.declarations.filter(
@@ -1879,7 +1879,7 @@ function applyHarnessLoginNativeEffect(
     if (
       original.workspaceId !== context.workspaceId ||
       original.threadId !== context.threadId ||
-      original.agentSessionId !== context.agentSessionId ||
+      original.launchId !== context.launchId ||
       original.turnId !== context.turnId ||
       original.requestId !==
         requireSchedulerExecutionAttemptAdmissionContext(coreDb, context.leaseId).requestId ||
@@ -1919,7 +1919,7 @@ function applyHarnessLoginNativeEffect(
       !receipt ||
       receipt.planId !== plan.planId ||
       receipt.grantId !== grant.grantId ||
-      receipt.agentSessionId !== context.agentSessionId ||
+      receipt.launchId !== context.launchId ||
       receipt.revocationStatus !== 'active' ||
       (receipt.expiresAt !== null && receipt.expiresAt <= admissionNow)
     )
@@ -1927,7 +1927,7 @@ function applyHarnessLoginNativeEffect(
     const use = workspaceDb.sqlite
       .prepare(`SELECT 1 FROM vault_use_records u JOIN audit_events a ON a.audit_event_id=u.audit_event_id
       WHERE u.owner_scope='workspace' AND u.workspace_id=? AND u.vault_reference_id=? AND u.material_version=?
-      AND u.grant_id=? AND u.plan_id=? AND u.receipt_id=? AND u.agent_session_id=? AND u.outcome='succeeded'
+      AND u.grant_id=? AND u.plan_id=? AND u.receipt_id=? AND u.launch_id=? AND u.outcome='succeeded'
       AND a.workspace_id=? AND a.action='vault.resolve' AND a.outcome='succeeded' LIMIT 1`)
       .get(
         context.workspaceId,
@@ -1936,7 +1936,7 @@ function applyHarnessLoginNativeEffect(
         grant.grantId,
         plan.planId,
         receipt.receiptId,
-        context.agentSessionId,
+        context.launchId,
         context.workspaceId
       );
     if (!use) return refuse();

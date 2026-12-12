@@ -4813,7 +4813,7 @@ function requireFileExportCommand(
           'purpose',
           'submissionRequestId',
           'turnId',
-          'agentSessionId',
+          'launchId',
           'relativePath',
           'requestId',
           'sandboxId',
@@ -4842,7 +4842,7 @@ function requireFileExportCommand(
       [
         'submissionRequestId',
         'turnId',
-        'agentSessionId',
+        'launchId',
         'packageSnapshotId',
         'leaseId',
         'backendSessionId',

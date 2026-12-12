@@ -248,7 +248,7 @@ export interface PendingAuthorizationContext {
   /** Turn that raised the call. */
   readonly turnId: string;
   /** AgentSession that raised the call, when the requester is an agent. */
-  readonly agentSessionId: string | null;
+  readonly launchId: string | null;
   /** Agent that raised the call. */
   readonly agentId: string | null;
   /** Responsible user. */
@@ -296,7 +296,7 @@ export interface PendingRequestRecord {
   /** Agent id when an agent asked. */
   readonly agentId: string | null;
   /** AgentSession id when an agent asked. */
-  readonly agentSessionId: string | null;
+  readonly launchId: string | null;
   /** Responsible user. */
   readonly responsibleUserId: string;
   /** Lifecycle state. */
@@ -394,7 +394,7 @@ export interface RaisePendingRequestInput {
   /** Agent id when an agent asked. */
   readonly agentId?: string | null;
   /** AgentSession id when an agent asked. */
-  readonly agentSessionId?: string | null;
+  readonly launchId?: string | null;
   /** Responsible user. */
   readonly responsibleUserId: string;
   /** Captured call binding for an agent approval. */
@@ -463,7 +463,7 @@ interface PendingRequestRow {
   kind: string;
   requester_kind: string;
   agent_id: string | null;
-  agent_session_id: string | null;
+  launch_id: string | null;
   responsible_user_id: string;
   state: string;
   resolution: string | null;
@@ -509,7 +509,7 @@ interface PendingRequestRow {
 const SELECT_COLUMNS = `
   schema_version AS schemaVersion,
   request_id, workspace_id, thread_id, raising_turn_id, request_item_id, kind, requester_kind,
-  agent_id, agent_session_id, responsible_user_id, state, resolution, deciding_actor_kind,
+  agent_id, launch_id, responsible_user_id, state, resolution, deciding_actor_kind,
   deciding_actor_id, deciding_actor_context_json, decided_at, answer_map_json, ending, invalidating_event, ending_actor_kind,
   ending_actor_id, ended_at, server_id, catalog_revision, schema_snapshot_id, tool_name,
   canonical_arguments_json, arguments_digest, package_digest, policy_decision_id,
@@ -1858,12 +1858,12 @@ export function validateCanonicalLoad(
   if (
     (['worker', 'coordinator'].includes(record.requesterKind) && !record.agentId) ||
     (record.requesterKind === 'coordinator' &&
-      (record.agentSessionId !== null || !isCommandIntentApproval(record))) ||
+      (record.launchId !== null || !isCommandIntentApproval(record))) ||
     (record.requesterKind === 'person' && record.agentId) ||
     (record.requesterKind === 'automation' &&
       (record.kind !== 'user-input' ||
         record.agentId !== null ||
-        record.agentSessionId !== null ||
+        record.launchId !== null ||
         Boolean(raising.agentId) ||
         raising.triggerSource?.kind !== 'automation' ||
         raising.triggerActor.kind !== 'system' ||
@@ -1889,7 +1889,7 @@ export function validateCanonicalLoad(
     record.requesterKind === 'worker' &&
     record.serverId !== null &&
     record.policyDecisionId !== null &&
-    record.agentSessionId !== null &&
+    record.launchId !== null &&
     raising.agentId === record.agentId;
   if (
     workspaceIdForOwner(request.owner) !== record.workspaceId ||
@@ -1923,7 +1923,7 @@ export function validateCanonicalLoad(
       context.threadId !== record.threadId ||
       context.turnId !== record.raisingTurnId ||
       context.agentId !== record.agentId ||
-      context.agentSessionId !== record.agentSessionId ||
+      context.launchId !== record.launchId ||
       context.responsibleUserId !== record.responsibleUserId ||
       context.packageDigest !== record.packageDigest ||
       context.policyDecisionId !== record.policyDecisionId
@@ -2505,7 +2505,7 @@ function insertPendingRequest(sqlite: Database.Database, input: RaisePendingRequ
     .prepare(
       `INSERT INTO pending_requests (
          request_id, workspace_id, thread_id, raising_turn_id, request_item_id, kind, requester_kind,
-         agent_id, agent_session_id, responsible_user_id, state, resolution, deciding_actor_kind,
+         agent_id, launch_id, responsible_user_id, state, resolution, deciding_actor_kind,
          deciding_actor_id, deciding_actor_context_json, decided_at, answer_map_json, ending, invalidating_event, ending_actor_kind,
          ending_actor_id, ended_at, server_id, catalog_revision, schema_snapshot_id, tool_name,
          canonical_arguments_json, arguments_digest, package_digest, policy_decision_id,
@@ -2528,7 +2528,7 @@ function insertPendingRequest(sqlite: Database.Database, input: RaisePendingRequ
       input.kind,
       input.requesterKind,
       input.agentId ?? null,
-      input.agentSessionId ?? null,
+      input.launchId ?? null,
       input.responsibleUserId,
       input.call?.serverId ?? null,
       input.call?.catalogRevision ?? null,
@@ -2743,7 +2743,7 @@ function parsePendingRequestRow(row: PendingRequestRow): PendingRequestRecord {
       kind,
       requesterKind,
       agentId: row.agent_id,
-      agentSessionId: row.agent_session_id,
+      launchId: row.launch_id,
       responsibleUserId: row.responsible_user_id,
       state,
       resolution,

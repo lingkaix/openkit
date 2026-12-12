@@ -33,7 +33,7 @@ export function applyNanoHostSimulatorFinalStatus(
     attempt.workspaceId !== lineage.workspaceId ||
     attempt.threadId !== lineage.threadId ||
     attempt.turnId !== lineage.turnId ||
-    attempt.agentSessionId !== lineage.agentSessionId ||
+    attempt.launchId !== lineage.launchId ||
     attempt.inputRef !== lineage.packageSnapshotId ||
     (lineage.requestId ?? null) !== (admission.requestId ?? null) ||
     attempt.phase !== 'open' ||

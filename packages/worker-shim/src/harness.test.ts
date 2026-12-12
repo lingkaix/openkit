@@ -238,7 +238,7 @@ interface FakeResident {
 
 /**
  * A deterministic resident adapter. A new conversation reports `pending` until one Turn completed
- * and then `ready` with `reference-<agentSessionId>`; a resumed one reports the predecessor bytes.
+ * and then `ready` with `reference-<launchId>`; a resumed one reports the predecessor bytes.
  */
 function fakeAdapter(
   options: {
@@ -287,7 +287,7 @@ function fakeAdapter(
             return options.resumeHandle ?? { reference: input.resumeReference, state: 'ready' };
           }
           return options.readyAtOpen || resident.completedTurns > 0
-            ? { reference: Buffer.from(`reference-${input.agentSessionId}`), state: 'ready' }
+            ? { reference: Buffer.from(`reference-${input.launchId}`), state: 'ready' }
             : { state: 'pending' };
         },
         async startTurn(turnInput) {
@@ -397,37 +397,37 @@ function fakeIntegration(options: { readyAppendStatus?: number; registerFails?: 
   const client = {
     ready: Promise.resolve(),
     registerSessionLoopback(
-      agentSessionId: string,
+      launchId: string,
       credentials: { capabilityCredential: string; inferenceCredential: string }
     ) {
-      if (options.registerFails || loopbacks.has(agentSessionId)) {
+      if (options.registerFails || loopbacks.has(launchId)) {
         throw new Error('loopback conflict');
       }
-      loopbacks.set(agentSessionId, credentials);
-      calls.push(`register:${agentSessionId}`);
+      loopbacks.set(launchId, credentials);
+      calls.push(`register:${launchId}`);
     },
-    destroySessionLoopback(agentSessionId: string) {
-      loopbacks.delete(agentSessionId);
-      calls.push(`destroy:${agentSessionId}`);
+    destroySessionLoopback(launchId: string) {
+      loopbacks.delete(launchId);
+      calls.push(`destroy:${launchId}`);
     },
-    async openCredentialAgentSocket(agentSessionId: string): Promise<string> {
-      agentSocketSessions.push(agentSessionId);
-      return join(tmpdir(), `openkit-component-agent-${agentSessionId}.sock`);
+    async openCredentialAgentSocket(launchId: string): Promise<string> {
+      agentSocketSessions.push(launchId);
+      return join(tmpdir(), `openkit-component-agent-${launchId}.sock`);
     },
     bindTurnRouteTokens(
-      agentSessionId: string,
+      launchId: string,
       tokens: unknown,
       helperBinding?: CredentialHelperTurnBinding
     ) {
       boundTokens.push(tokens);
       helperBindings.push(helperBinding);
-      calls.push(`bind:${agentSessionId}`);
+      calls.push(`bind:${launchId}`);
     },
-    clearTurnRouteTokens(agentSessionId: string) {
-      calls.push(`clear:${agentSessionId}`);
+    clearTurnRouteTokens(launchId: string) {
+      calls.push(`clear:${launchId}`);
     },
-    async drainTurn(agentSessionId: string) {
-      calls.push(`drain:${agentSessionId}`);
+    async drainTurn(launchId: string) {
+      calls.push(`drain:${launchId}`);
       return 0;
     },
     workerControlFetch: async (url: string, init: { body: string }) => {
@@ -513,12 +513,12 @@ function harnessFixture(
       schemaVersion: 2,
       sequence: sequence++,
     });
-  const selector = (agentSessionId: string) => ({
-    agentSessionId,
-    harnessHandleId: `binding-${agentSessionId}`,
+  const selector = (launchId: string) => ({
+    launchId,
+    harnessHandleId: `binding-${launchId}`,
   });
   const openBody = (
-    agentSessionId: string,
+    launchId: string,
     extra: {
       resume?: { digest: string; locator: string } | null;
       initialPackage?: boolean;
@@ -528,18 +528,18 @@ function harnessFixture(
       threadId?: string;
     } = {}
   ): HarnessSessionOpenBody => {
-    if (extra.initialPackage !== false && !existsSync(packagePath(agentSessionId)))
-      writePackage(agentSessionId, 'initial', {
+    if (extra.initialPackage !== false && !existsSync(packagePath(launchId)))
+      writePackage(launchId, 'initial', {
         threadId: extra.threadId,
         runtimeEnvNames: Object.keys(extra.runtimeEnvironment ?? {}),
       });
     return {
-      ...selector(agentSessionId),
+      ...selector(launchId),
       adapterId,
       bindingCompatibilityKey: DIGEST,
-      capabilityLoopbackCredential: credential(`capability-${agentSessionId}`),
+      capabilityLoopbackCredential: credential(`capability-${launchId}`),
       effectiveSetupGeneration: 1,
-      inferenceLoopbackCredential: credential(`inference-${agentSessionId}`),
+      inferenceLoopbackCredential: credential(`inference-${launchId}`),
       resume: extra.resume ?? null,
       ...(extra.maxActiveTurns === undefined ? {} : { maxActiveTurns: extra.maxActiveTurns }),
       ...(extra.runtimeEnvironment ? { runtimeEnvironment: extra.runtimeEnvironment } : {}),
@@ -548,15 +548,14 @@ function harnessFixture(
       workspaceId: 'ws_00000000-0000-7ac9-b7d9-236a01857edc',
     };
   };
-  const open = (agentSessionId: string, extra?: Parameters<typeof openBody>[1]) =>
-    send('session.open', openBody(agentSessionId, extra));
-  const packagePath = (agentSessionId: string) =>
-    join(sandboxRoot, 'sessions', agentSessionId, 'config', 'package.json');
-  const contextRoot = (agentSessionId: string) =>
-    join(sandboxRoot, 'sessions', agentSessionId, 'context');
+  const open = (launchId: string, extra?: Parameters<typeof openBody>[1]) =>
+    send('session.open', openBody(launchId, extra));
+  const packagePath = (launchId: string) =>
+    join(sandboxRoot, 'sessions', launchId, 'config', 'package.json');
+  const contextRoot = (launchId: string) => join(sandboxRoot, 'sessions', launchId, 'context');
   /** Materializes the Turn's AEP where the owner would. */
   const writePackage = (
-    agentSessionId: string,
+    launchId: string,
     turnId: string,
     extra: {
       allowedModels?: readonly string[];
@@ -568,9 +567,9 @@ function harnessFixture(
       threadId?: string;
     } = {}
   ) => {
-    mkdirSync(join(sandboxRoot, 'sessions', agentSessionId, 'config'), { recursive: true });
+    mkdirSync(join(sandboxRoot, 'sessions', launchId, 'config'), { recursive: true });
     writeFileSync(
-      packagePath(agentSessionId),
+      packagePath(launchId),
       JSON.stringify({
         capabilities: {
           mode: 'enabled',
@@ -612,7 +611,7 @@ function harnessFixture(
                         {
                           id: 'turn-output',
                           kind: 'output',
-                          path: `/openkit/sessions/${agentSessionId}/outputs`,
+                          path: `/openkit/sessions/${launchId}/outputs`,
                           access: 'read-write',
                           allowedSourceKinds: ['generated'],
                           allowedMaterializationModes: ['create-empty'],
@@ -623,7 +622,7 @@ function harnessFixture(
                   {
                     kind: 'worktree',
                     access: 'read-write',
-                    path: join(sandboxRoot, 'worktrees', agentSessionId),
+                    path: join(sandboxRoot, 'worktrees', launchId),
                   },
                 ],
               },
@@ -649,7 +648,7 @@ function harnessFixture(
         },
         runtime: { command: { argv: ['openkit-worker-shim'], workingDirectory: sandboxRoot } },
         scope: {
-          agentSessionId,
+          launchId,
           threadId: extra.threadId ?? 'th_00000000-0000-730e-88b8-d76794f39a2f',
           turnId,
           workspaceId: 'ws_00000000-0000-7ac9-b7d9-236a01857edc',
@@ -662,7 +661,7 @@ function harnessFixture(
                 outputs: [
                   {
                     id: 'turn-output-root',
-                    path: `/openkit/sessions/${agentSessionId}/outputs`,
+                    path: `/openkit/sessions/${launchId}/outputs`,
                     registerAsArtifacts: true,
                     retention: 'sync-on-turn-end',
                   },
@@ -675,12 +674,12 @@ function harnessFixture(
       })
     );
   };
-  const startBody = (agentSessionId: string, turnId: string, leaseId = `lease-${turnId}`) => ({
-    ...selector(agentSessionId),
-    aepRef: packagePath(agentSessionId),
+  const startBody = (launchId: string, turnId: string, leaseId = `lease-${turnId}`) => ({
+    ...selector(launchId),
+    aepRef: packagePath(launchId),
     capabilityToken: credential(`capability-token-${turnId}`),
     contextPackageId: `ctxpkg_${turnId}`,
-    contextRef: contextRoot(agentSessionId),
+    contextRef: contextRoot(launchId),
     deadline: '2099-01-01T00:00:00.000Z',
     inferenceToken: credential(`inference-token-${turnId}`),
     leaseId,
@@ -693,7 +692,7 @@ function harnessFixture(
   });
   /** Materializes and starts one Turn. */
   const start = (
-    agentSessionId: string,
+    launchId: string,
     turnId: string,
     extra: {
       allowedModels?: readonly string[];
@@ -704,26 +703,26 @@ function harnessFixture(
       runtimeEnvNames?: readonly string[];
     } = {}
   ) => {
-    writePackage(agentSessionId, turnId, extra);
-    return send('turn.start', startBody(agentSessionId, turnId, extra.leaseId));
+    writePackage(launchId, turnId, extra);
+    return send('turn.start', startBody(launchId, turnId, extra.leaseId));
   };
   /** Waits until the binding no longer reports an active Turn. */
-  const settle = async (agentSessionId: string) => {
+  const settle = async (launchId: string) => {
     await vi.waitFor(
       async () => {
-        const inspected = await send('session.inspect', selector(agentSessionId));
+        const inspected = await send('session.inspect', selector(launchId));
         expect(inspected.body.state).not.toBe('active');
       },
       { interval: 10, timeout: 5_000 }
     );
   };
-  const referencePath = (agentSessionId: string) =>
+  const referencePath = (launchId: string) =>
     join(
       nativeRoot,
       'th_00000000-0000-730e-88b8-d76794f39a2f',
       adapterId,
       'agent-session-references',
-      agentSessionId
+      launchId
     );
   return {
     adapterId,
@@ -814,17 +813,17 @@ function workerLifetimeFixture(fixture = harnessFixture(), incarnationId = 'fixt
     resume: WorkerShimStart['resume'] = null,
     threadId?: string
   ) => {
-    const agentSessionId = fixtureId('as', name);
+    const launchId = fixtureId('as', name);
     const worker = {
       workerId: name,
       adapterId: fixture.adapterId,
-      agentSessionId,
+      launchId,
       workSlotRef,
       resume,
     };
     authorizations.set(name, {
       worker,
-      body: fixture.openBody(agentSessionId, { resume, threadId }),
+      body: fixture.openBody(launchId, { resume, threadId }),
     });
     return worker;
   };
@@ -836,11 +835,10 @@ function workerLifetimeFixture(fixture = harnessFixture(), incarnationId = 'fixt
     const turnId = fixtureId('tu', name);
     const threadId = authorizations.get(worker.workerId)?.body.threadId;
     const body = {
-      ...fixture.startBody(worker.agentSessionId, turnId),
+      ...fixture.startBody(worker.launchId, turnId),
       ...(threadId ? { threadId } : {}),
     };
-    if (options.materialize !== false)
-      fixture.writePackage(worker.agentSessionId, turnId, { threadId });
+    if (options.materialize !== false) fixture.writePackage(worker.launchId, turnId, { threadId });
     const work = {
       operationId: name,
       workerId: worker.workerId,
@@ -869,9 +867,9 @@ function workerLifetimeFixture(fixture = harnessFixture(), incarnationId = 'fixt
       inputRef: inputItemId,
       payloadDigest: sha256(input),
     };
-    const current = fixture.startBody(worker.agentSessionId, target.turnId);
+    const current = fixture.startBody(worker.launchId, target.turnId);
     const body = {
-      ...fixture.selector(worker.agentSessionId),
+      ...fixture.selector(worker.launchId),
       workspaceId: current.workspaceId,
       threadId: authorizations.get(worker.workerId)?.body.threadId ?? current.threadId,
       turnId: target.turnId,
@@ -965,7 +963,7 @@ describe('Worker Shim keyed work', () => {
       native.finish();
       await vi.waitFor(() => expect(f.integration.finalStatuses).toHaveLength(1));
     }
-    await vi.waitFor(() => expect(existsSync(f.packagePath(worker.agentSessionId))).toBe(false));
+    await vi.waitFor(() => expect(existsSync(f.packagePath(worker.launchId))).toBe(false));
     await new Promise<void>((resolve) => setImmediate(resolve));
     const next = f.admitInput(worker, 'first-ack-next-input');
     expect(await f.shim.keyedTurnInput(next)).toBe('accepted');
@@ -1114,7 +1112,7 @@ describe('Worker Shim keyed work', () => {
     });
     const original = f.shim.keyedTurnInput(input);
     await beforeContact.promise;
-    f.writePackage(worker.agentSessionId, contender.turnId);
+    f.writePackage(worker.launchId, contender.turnId);
     const replay = f.shim.keyedTurnInput({ ...input });
     const conflicts = [
       { ...input, workerId: 'foreign-worker' },
@@ -1169,7 +1167,7 @@ describe('Worker Shim keyed work', () => {
     const worker = f.admit('keyed-wrong-package-worker');
     await f.shim.start(worker);
     const input = f.admitInput(worker, 'keyed-wrong-package-input');
-    const path = f.packagePath(worker.agentSessionId);
+    const path = f.packagePath(worker.launchId);
     const aep = JSON.parse(readFileSync(path, 'utf8'));
     aep.scope.turnId = fixtureId('tu', 'keyed-foreign-package');
     writeFileSync(path, JSON.stringify(aep));
@@ -1339,7 +1337,7 @@ async function shimInterruptFixture(name: string, acknowledgeInput = false) {
   const open = f.fake.adapter.openSession.bind(f.fake.adapter);
   vi.spyOn(f.fake.adapter, 'openSession').mockImplementation(async (options) => {
     const child = await open(options);
-    if (options.agentSessionId !== worker.agentSessionId) return child;
+    if (options.launchId !== worker.launchId) return child;
     return {
       ...child,
       async startTurn(turn) {
@@ -1963,8 +1961,7 @@ describe('Worker Shim desired interrupt', () => {
       ])
     );
     expect(
-      f.fake.residents.find(({ input }) => input.agentSessionId === sibling.agentSessionId)
-        ?.interrupts
+      f.fake.residents.find(({ input }) => input.launchId === sibling.launchId)?.interrupts
     ).toBe(1);
     f.native.resolve(cancelledNativeTerminal);
     await f.native.promise;
@@ -2074,8 +2071,7 @@ describe('Worker Shim desired interrupt', () => {
     const unrelated = f.admitInput(nextWorker, 'interrupt-unrelated-input');
     await f.pollWork({ inputs: [unrelated] });
     expect(
-      f.fake.residents.find(({ input }) => input.agentSessionId === nextWorker.agentSessionId)
-        ?.turns
+      f.fake.residents.find(({ input }) => input.launchId === nextWorker.launchId)?.turns
     ).toHaveLength(1);
     expect(f.contacts).toHaveBeenCalledTimes(1);
     expect(f.signals).toHaveBeenCalledTimes(1);
@@ -2108,9 +2104,9 @@ describe('Worker Shim lifetime', () => {
     void duplicate.then(settled);
     const changed = [
       { ...original, adapterId: 'different' },
-      { ...original, agentSessionId: contender.agentSessionId },
+      { ...original, launchId: contender.launchId },
       { ...original, workSlotRef: 'different-slot' },
-      { ...original, resume: { locator: contender.agentSessionId, digest: DIGEST } },
+      { ...original, resume: { locator: contender.launchId, digest: DIGEST } },
     ].map((worker) => f.shim.start(worker));
     const competingStart = f.shim.start(contender);
     try {
@@ -2332,7 +2328,7 @@ describe('Worker Shim lifetime', () => {
       await start;
     }
     expect(await start).toBe('unknown');
-    expect(existsSync(f.referencePath(worker.agentSessionId))).toBe(false);
+    expect(existsSync(f.referencePath(worker.launchId))).toBe(false);
     expect(await f.shim.stop(worker.workerId)).toBe('exited');
     expect(open).toHaveBeenCalledTimes(1);
     expect(close).toHaveBeenCalledTimes(1);
@@ -2508,20 +2504,20 @@ describe('concurrent Thread Turns', () => {
     const threads = sessions.map(() => allocateEntityId('th'));
     const turns = sessions.map(() => allocateEntityId('tu'));
     try {
-      for (const [index, agentSessionId] of sessions.entries()) {
-        expect(await f.open(agentSessionId, { threadId: threads[index]! })).toMatchObject({
+      for (const [index, launchId] of sessions.entries()) {
+        expect(await f.open(launchId, { threadId: threads[index]! })).toMatchObject({
           disposition: 'succeeded',
         });
       }
       f.fake.script.push(...sessions.map(() => ({ kind: 'hold' as const })));
-      for (const [index, agentSessionId] of sessions.entries()) {
+      for (const [index, launchId] of sessions.entries()) {
         const turnId = turns[index]!;
-        f.writePackage(agentSessionId, turnId, { threadId: threads[index]! });
+        f.writePackage(launchId, turnId, { threadId: threads[index]! });
         const result = await f.send('turn.start', {
-          ...f.startBody(agentSessionId, turnId),
+          ...f.startBody(launchId, turnId),
           threadId: threads[index]!,
         });
-        if (result.disposition === 'succeeded') started.push(agentSessionId);
+        if (result.disposition === 'succeeded') started.push(launchId);
         expect(result).toMatchObject({ disposition: 'succeeded', body: { state: 'started' } });
       }
       expect(f.fake.residents.every((resident) => resident.turns.length === 1)).toBe(true);
@@ -2531,18 +2527,18 @@ describe('concurrent Thread Turns', () => {
           .size
       ).toBe(8);
     } finally {
-      for (const agentSessionId of started) {
-        const index = sessions.indexOf(agentSessionId);
+      for (const launchId of started) {
+        const index = sessions.indexOf(launchId);
         await f.send('turn.interrupt', {
-          ...f.selector(agentSessionId),
+          ...f.selector(launchId),
           turnId: turns[index]!,
           leaseId: `lease-${turns[index]}`,
           purpose: 'interrupt',
         });
-        await f.settle(agentSessionId);
+        await f.settle(launchId);
       }
-      for (const agentSessionId of sessions)
-        expect(await f.send('session.close', f.selector(agentSessionId))).toMatchObject({
+      for (const launchId of sessions)
+        expect(await f.send('session.close', f.selector(launchId))).toMatchObject({
           disposition: 'succeeded',
         });
       rmSync(f.root, { recursive: true, force: true });
@@ -2578,9 +2574,9 @@ describe('Thread-local Turn admission and capture', () => {
       // OLD must reach this behavioral frontier, not a missing native executable or socket.
       expect(typeof binding?.registerCredentialValues).toBe('function');
       if (!binding) throw new Error('Harness omitted the live helper binding.');
-      expect(
-        binding.lineage.agentSessionId === session && binding.lineage.turnId === firstTurn
-      ).toBe(true);
+      expect(binding.lineage.launchId === session && binding.lineage.turnId === firstTurn).toBe(
+        true
+      );
       expect(
         binding.declarations.some(
           (entry) => entry.id === declaration.id && entry.vaultGrantId === declaration.vaultGrantId
@@ -2915,9 +2911,7 @@ describe('generated as_00000000-0000-78db-b351-5366ba974132 output slot', () => 
     );
     const openSession = f.fake.adapter.openSession.bind(f.fake.adapter);
     vi.spyOn(f.fake.adapter, 'openSession').mockImplementation(async (input) => {
-      expect(existsSync(join(f.sandboxRoot, 'sessions', input.agentSessionId, 'outputs'))).toBe(
-        true
-      );
+      expect(existsSync(join(f.sandboxRoot, 'sessions', input.launchId, 'outputs'))).toBe(true);
       return openSession(input);
     });
     expect((await f.open('as_00000000-0000-75b0-a387-3019b80ed6d1')).disposition).toBe('succeeded');
@@ -3093,7 +3087,7 @@ describe('session.open workspace initialization', () => {
             path,
             join(fixture.sandboxRoot, 'sessions', 'as_00000000-0000-725f-a6dd-f089e553a939'),
             {
-              agentSessionId: 'as_00000000-0000-725f-a6dd-f089e553a939',
+              launchId: 'as_00000000-0000-725f-a6dd-f089e553a939',
               threadId: 'th_00000000-0000-730e-88b8-d76794f39a2f',
               workspaceId: 'ws_00000000-0000-7ac9-b7d9-236a01857edc',
             }
@@ -3257,7 +3251,7 @@ describe('Worker Harness loop', () => {
       { ...command('harness.drain', 0, {}), harnessInstanceId: 'harness-two' },
       {
         ...command('session.inspect', 1, {
-          agentSessionId: 'as_00000000-0000-75b0-a387-3019b80ed6d1',
+          launchId: 'as_00000000-0000-75b0-a387-3019b80ed6d1',
           harnessHandleId: 'b',
         }),
         harnessInstanceId: 'harness-one',
@@ -3639,7 +3633,7 @@ describe('Worker Harness loop', () => {
     const selected = {
       ...command('session.open', 0, {
         adapterId: 'fixture-fourth',
-        agentSessionId: 'as_00000000-0000-75b0-a387-3019b80ed6d1',
+        launchId: 'as_00000000-0000-75b0-a387-3019b80ed6d1',
         harnessHandleId: 'binding-open-carriage',
         bindingCompatibilityKey: DIGEST,
         capabilityLoopbackCredential: credential('carriage-capability'),
@@ -4143,7 +4137,7 @@ describe('Worker Harness resident AgentSessions', () => {
     });
     const [resident] = f.fake.residents;
     expect(resident?.input).toMatchObject({
-      agentSessionId: 'as_00000000-0000-75b0-a387-3019b80ed6d1',
+      launchId: 'as_00000000-0000-75b0-a387-3019b80ed6d1',
       loopback: {
         capabilityBaseUrl: 'http://127.0.0.1:17892/capabilities',
         capabilityCredential: credential('capability-as_00000000-0000-75b0-a387-3019b80ed6d1'),
@@ -4858,12 +4852,12 @@ describe('Worker Harness resident AgentSessions', () => {
         };
       });
       const f = harnessFixture({ integration });
-      const agentSessionId = 'as_00000000-0000-75b0-a387-3019b80ed6d1';
+      const launchId = 'as_00000000-0000-75b0-a387-3019b80ed6d1';
       const turnId = 'tu_00000000-0000-7e49-8268-e35715b55d0c';
       f.fake.script.push({ kind: 'hold' });
       try {
-        await f.open(agentSessionId);
-        await f.start(agentSessionId, turnId);
+        await f.open(launchId);
+        await f.start(launchId, turnId);
         await live.promise;
         await clock.advance(34_000);
         // The liveness owner renews only a new sequence accepted before the 30-second cutoff.
@@ -4879,7 +4873,7 @@ describe('Worker Harness resident AgentSessions', () => {
       } finally {
         f.fake.residents[0]?.finish();
         await clock.advance(11_000);
-        await f.settle(agentSessionId);
+        await f.settle(launchId);
         clock.restore();
       }
     }
@@ -5043,9 +5037,9 @@ describe('Worker Harness resident AgentSessions', () => {
       const integration = fakeIntegration();
       const f = harnessFixture({ clock, integration });
       const live = observation();
-      const agentSessionId = 'as_00000000-0000-75b0-a387-3019b80ed6d1';
+      const launchId = 'as_00000000-0000-75b0-a387-3019b80ed6d1';
       const turnId = 'tu_00000000-0000-7e49-8268-e35715b55d0c';
-      const tokens = f.startBody(agentSessionId, turnId);
+      const tokens = f.startBody(launchId, turnId);
       const controlToken = tokens.workerControlToken;
       const inferenceToken = tokens.inferenceToken;
       const capabilityToken = tokens.capabilityToken;
@@ -5394,13 +5388,13 @@ describe('Worker Harness resident AgentSessions', () => {
         socket = connect((listener.address() as AddressInfo).port, '127.0.0.1');
         bridge.emit('connection', socket);
         await wire.ready;
-        wire.registerSessionLoopback(agentSessionId, {
+        wire.registerSessionLoopback(launchId, {
           capabilityCredential: credential('capability'),
           inferenceCredential: credential('inference'),
         });
-        wire.bindTurnRouteTokens(agentSessionId, { capabilityToken, controlToken, inferenceToken });
-        await f.open(agentSessionId);
-        await f.start(agentSessionId, turnId);
+        wire.bindTurnRouteTokens(launchId, { capabilityToken, controlToken, inferenceToken });
+        await f.open(launchId);
+        await f.start(launchId, turnId);
         await live.promise;
 
         const runStep = async (index: number, ms: number) => {
@@ -5512,7 +5506,7 @@ describe('Worker Harness resident AgentSessions', () => {
         } catch {
           /* The failed Turn may already have stopped. */
         }
-        await f.settle(agentSessionId);
+        await f.settle(launchId);
         for (const spy of transcriptSpies) spy.mockRestore();
         await wire.close();
         socket?.destroy();
@@ -6245,7 +6239,7 @@ describe('Worker Harness resident AgentSessions', () => {
       await one.send('session.open', {
         bindingCompatibilityKey: DIGEST,
         adapterId: 'other',
-        agentSessionId: 'as_00000000-0000-7c0f-8cd6-40b7b6b21d7a',
+        launchId: 'as_00000000-0000-7c0f-8cd6-40b7b6b21d7a',
         harnessHandleId: 'binding-as-x',
         capabilityLoopbackCredential: credential('cx'),
         effectiveSetupGeneration: 1,
@@ -6869,7 +6863,7 @@ describe('Worker Harness resident AgentSessions', () => {
           'as_00000000-0000-75b0-a387-3019b80ed6d1',
           'tu_00000000-0000-7e49-8268-e35715b55d0c'
         ),
-        agentSessionId: 'as_00000000-0000-78d0-a1c0-373db23f805e',
+        launchId: 'as_00000000-0000-78d0-a1c0-373db23f805e',
       })
     ).toEqual(expect.objectContaining({ body: { reasonCode: 'conflict' } }));
     expect(
@@ -7929,7 +7923,7 @@ describe('shared lifecycle evidence and deadlines', () => {
       environment: {},
       integration: f.integration.client,
       lineage: {
-        agentSessionId: 'as_00000000-0000-7b77-b8dc-4e80c02dd4a0',
+        launchId: 'as_00000000-0000-7b77-b8dc-4e80c02dd4a0',
         packageSnapshotId: 'package-turn-evidence',
         threadId: 'th_00000000-0000-730e-88b8-d76794f39a2f',
         turnId: fixtureId('tu', 'turn-evidence'),
@@ -8091,7 +8085,7 @@ describe('shared lifecycle evidence and deadlines', () => {
     const client = new WorkerControlClient({
       baseUrl: '/worker-control',
       lineage: {
-        agentSessionId: 'as_00000000-0000-79c9-966e-d16fa517d688',
+        launchId: 'as_00000000-0000-79c9-966e-d16fa517d688',
         packageSnapshotId: 'package-tail',
         requestId: null,
         threadId: 'th_00000000-0000-730e-88b8-d76794f39a2f',
@@ -8455,14 +8449,14 @@ describe('Harness same-Turn live steer', () => {
     const fake = fakeAdapter({ steer: native });
     fake.script.push({ kind: 'hold' });
     const f = harnessFixture({ adapter: fake });
-    const agentSessionId = fixtureId('as', 'steer');
+    const launchId = fixtureId('as', 'steer');
     const turnId = fixtureId('tu', 'steer');
-    await f.open(agentSessionId);
-    expect((await f.start(agentSessionId, turnId)).disposition).toBe('succeeded');
-    const start = f.startBody(agentSessionId, turnId);
+    await f.open(launchId);
+    expect((await f.start(launchId, turnId)).disposition).toBe('succeeded');
+    const start = f.startBody(launchId, turnId);
     const input = '  exact text\n';
     const body = {
-      ...f.selector(agentSessionId),
+      ...f.selector(launchId),
       workspaceId: start.workspaceId,
       threadId: start.threadId,
       turnId,
@@ -8500,7 +8494,7 @@ describe('Harness same-Turn live steer', () => {
       input,
     });
     await f.send('turn.interrupt', {
-      ...f.selector(agentSessionId),
+      ...f.selector(launchId),
       turnId,
       leaseId: start.leaseId,
       purpose: 'interrupt',
@@ -8529,14 +8523,14 @@ describe('Harness same-Turn live steer', () => {
       const fake = fakeAdapter({ steer: native });
       fake.script.push({ kind: 'hold' });
       const f = harnessFixture({ adapter: fake });
-      const agentSessionId = fixtureId('as', `uncertain-steer-${fault}`);
+      const launchId = fixtureId('as', `uncertain-steer-${fault}`);
       const turnId = fixtureId('tu', `uncertain-steer-${fault}`);
-      await f.open(agentSessionId);
-      expect((await f.start(agentSessionId, turnId)).disposition).toBe('succeeded');
-      const start = f.startBody(agentSessionId, turnId);
+      await f.open(launchId);
+      expect((await f.start(launchId, turnId)).disposition).toBe('succeeded');
+      const start = f.startBody(launchId, turnId);
       const input = 'Exact original instruction';
       const body = {
-        ...f.selector(agentSessionId),
+        ...f.selector(launchId),
         workspaceId: start.workspaceId,
         threadId: start.threadId,
         turnId,
@@ -8554,13 +8548,13 @@ describe('Harness same-Turn live steer', () => {
         });
         expect((await f.send('turn.steer', body)).disposition).toBe('refused');
         expect(
-          (await f.start(agentSessionId, fixtureId('tu', `successor-after-${fault}`))).disposition
+          (await f.start(launchId, fixtureId('tu', `successor-after-${fault}`))).disposition
         ).toBe('refused');
         expect(native).toHaveBeenCalledTimes(1);
         expect(fake.residents[0]!.turns).toHaveLength(1);
       } finally {
         await f.send('turn.interrupt', {
-          ...f.selector(agentSessionId),
+          ...f.selector(launchId),
           turnId,
           leaseId: start.leaseId,
           purpose: 'interrupt',
@@ -8577,10 +8571,10 @@ describe('Harness same-Turn live steer', () => {
  */
 function nativeLoginHolderFixture(mode: 'harness' | 'gateway' = 'harness') {
   const f = harnessFixture();
-  const agentSessionId = allocateEntityId('as');
+  const launchId = allocateEntityId('as');
   const turnId = allocateEntityId('tu');
-  const threadId = f.startBody(agentSessionId, turnId).threadId;
-  const workspaceId = f.startBody(agentSessionId, turnId).workspaceId;
+  const threadId = f.startBody(launchId, turnId).threadId;
+  const workspaceId = f.startBody(launchId, turnId).workspaceId;
   const vaultId = allocateEntityId('vault');
   const grantId = allocateEntityId('grant');
   const residents = f.fake;
@@ -8642,7 +8636,7 @@ function nativeLoginHolderFixture(mode: 'harness' | 'gateway' = 'harness') {
         workspaceId,
         threadId,
         turnId: currentTurnId,
-        agentSessionId,
+        launchId,
         triggerActor: { kind: 'user', id: 'usr_00000000-0000-7000-8000-000000000001' },
         requestId: `request-${currentTurnId}`,
       },
@@ -8759,17 +8753,17 @@ function nativeLoginHolderFixture(mode: 'harness' | 'gateway' = 'harness') {
         },
       },
     });
-    mkdirSync(join(f.sandboxRoot, 'sessions', agentSessionId, 'config'), { recursive: true });
-    writeFileSync(f.packagePath(agentSessionId), JSON.stringify(value));
+    mkdirSync(join(f.sandboxRoot, 'sessions', launchId, 'config'), { recursive: true });
+    writeFileSync(f.packagePath(launchId), JSON.stringify(value));
     return value;
   };
   const open = () =>
     send('session.open', {
-      ...f.selector(agentSessionId),
+      ...f.selector(launchId),
       adapterId: 'codex',
       bindingCompatibilityKey: DIGEST,
-      capabilityLoopbackCredential: credential(`capability-${agentSessionId}`),
-      inferenceLoopbackCredential: credential(`inference-${agentSessionId}`),
+      capabilityLoopbackCredential: credential(`capability-${launchId}`),
+      inferenceLoopbackCredential: credential(`inference-${launchId}`),
       effectiveSetupGeneration: 1,
       resume: null,
       threadId,
@@ -8778,7 +8772,7 @@ function nativeLoginHolderFixture(mode: 'harness' | 'gateway' = 'harness') {
   const settle = async () => {
     await vi.waitFor(
       async () => {
-        const inspected = await send('session.inspect', f.selector(agentSessionId));
+        const inspected = await send('session.inspect', f.selector(launchId));
         expect(inspected.body.state).not.toBe('active');
       },
       { interval: 10, timeout: 5_000 }
@@ -8786,7 +8780,7 @@ function nativeLoginHolderFixture(mode: 'harness' | 'gateway' = 'harness') {
   };
   return {
     ...f,
-    agentSessionId,
+    launchId,
     turnId,
     threadId,
     workspaceId,
@@ -8795,7 +8789,7 @@ function nativeLoginHolderFixture(mode: 'harness' | 'gateway' = 'harness') {
     writePackage,
     open,
     settle,
-    close: () => send('session.close', f.selector(agentSessionId)),
+    close: () => send('session.close', f.selector(launchId)),
   };
 }
 
@@ -8805,7 +8799,7 @@ describe('current version 1 native Login holder plumbing (isolated, not Core aut
     f.writePackage();
     try {
       expect((await f.open()).disposition).toBe('succeeded');
-      const started = await f.send('turn.start', f.startBody(f.agentSessionId, f.turnId));
+      const started = await f.send('turn.start', f.startBody(f.launchId, f.turnId));
       expect(started.disposition).toBe('succeeded');
       await f.settle();
       const turn = f.fake.residents[0]?.turns[0];
@@ -8845,11 +8839,11 @@ describe('current version 1 native Login holder plumbing (isolated, not Core aut
     vi.spyOn(f.integration.client, 'workerControlFetch').mockImplementation(async (url, init) => {
       if (url !== '/worker-control/harness/login') return original(url, init);
       const body: unknown = JSON.parse(init.body);
-      const token = f.startBody(f.agentSessionId, currentTurnId).workerControlToken;
+      const token = f.startBody(f.launchId, currentTurnId).workerControlToken;
       // Check the existing context values without inventing a new wire nesting or grant DTO.
       const contextValues = [
-        f.agentSessionId,
-        `binding-${f.agentSessionId}`,
+        f.launchId,
+        `binding-${f.launchId}`,
         currentTurnId,
         `lease-${currentTurnId}`,
         `package-${currentTurnId}`,
@@ -8916,7 +8910,7 @@ describe('current version 1 native Login holder plumbing (isolated, not Core aut
         }
         f.fake.script.push({ kind: 'hold' });
         expect(
-          (await f.send('turn.start', f.startBody(f.agentSessionId, currentTurnId))).disposition
+          (await f.send('turn.start', f.startBody(f.launchId, currentTurnId))).disposition
         ).toBe('succeeded');
         await vi.waitFor(() => expect(resident.turns.length).toBe(reason === 'activate' ? 1 : 2));
         const access = await holder.acquire(reason);
@@ -8966,9 +8960,9 @@ describe('current version 1 native Login holder plumbing (isolated, not Core aut
     try {
       expect((await f.open()).disposition).toBe('succeeded');
       expect(f.fake.residents[0]?.input.hostManagedLogin === undefined).toBe(true);
-      expect(
-        (await f.send('turn.start', f.startBody(f.agentSessionId, f.turnId))).disposition
-      ).toBe('succeeded');
+      expect((await f.send('turn.start', f.startBody(f.launchId, f.turnId))).disposition).toBe(
+        'succeeded'
+      );
       await f.settle();
       expect(f.fake.residents[0]?.turns[0]?.llmRoute.model).toBe('logical-preferred');
       expect(f.fake.residents[0]?.turns[0]?.llmRoute.credentialVisibility).toBe('placeholder');
@@ -8999,7 +8993,7 @@ describe('current version 1 native Login holder plumbing (isolated, not Core aut
     ]) {
       const f = nativeLoginHolderFixture();
       const value = corrupt(f.writePackage());
-      writeFileSync(f.packagePath(f.agentSessionId), JSON.stringify(value));
+      writeFileSync(f.packagePath(f.launchId), JSON.stringify(value));
       try {
         expect((await f.open()).disposition).toBe('refused');
         expect(f.fake.residents.length).toBe(0);

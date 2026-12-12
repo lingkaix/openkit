@@ -53,8 +53,8 @@ import { createNativeTaskAdmissionFixture } from '../test-support/native-task-ad
 import { operationRequest } from '../test-support/operation-request.js';
 import { TEST_WORKER_RELEASE_IDENTITY } from '../test-support/release-identity.js';
 import { remoteMcpInvocation } from '../test-support/remote-mcp-invocation.js';
-import { ensureUserQuickChatWorkspace } from '../workspace-membership.js';
 import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
+import { ensureUserQuickChatWorkspace } from '../workspace-membership.js';
 
 const OWNER_SESSION_HEADER = 'x-openkit-worker-environment-owner-session';
 const AGENT_ID = 'agent_codex_host';
@@ -830,16 +830,16 @@ describe('Worker environment App composition', () => {
       await native.executionFor(predecessor.id).launched.promise;
       await vi.waitFor(() =>
         expect(store.getTurnById(predecessor.id)).toMatchObject({
-          agentSessionId: expect.any(String),
+          launchId: expect.any(String),
           status: 'running',
         })
       );
       const storedPredecessor = store.getTurnById(predecessor.id);
       expect(storedPredecessor).toMatchObject({
-        agentSessionId: expect.any(String),
+        launchId: expect.any(String),
         status: 'running',
       });
-      if (!storedPredecessor.agentSessionId) throw new Error('Predecessor AgentSession is absent.');
+      if (!storedPredecessor.launchId) throw new Error('Predecessor AgentSession is absent.');
       const predecessorLease = listSchedulerExecutionAttemptsForTurn(coreDb, {
         threadId: productThread.id,
         turnId: predecessor.id,
@@ -1014,7 +1014,7 @@ describe('Worker environment App composition', () => {
               workspaceId: productWorkspace.id,
               threadId: productThread.id,
               turnId: successor.id,
-              agentSessionId: successorAttempt.agentSessionId!,
+              launchId: successorAttempt.launchId!,
               packageSnapshotId: successorAttempt.inputRef!,
             },
           })

@@ -339,10 +339,10 @@ describe('native Light App meaning discovery', () => {
       null,
       { agentId: agentId, executorKind: 'worker', status: 'pending' }
     );
-    const agentSessionId = allocateEntityId('as');
+    const launchId = allocateEntityId('as');
     const environmentPackage = await resolveAgentEnvironmentPackage({
       captureCoverage: { scope: 'server', value: 'off' },
-      agentSessionId,
+      launchId,
       agentSetup: createTestAgentSetup({ agentId }),
       backend: { kind: 'openshell' },
       createdAt: NOW,
@@ -364,14 +364,14 @@ describe('native Light App meaning discovery', () => {
       requestedAgentId: agentId,
     });
     const attemptId = allocateEntityId('attempt');
-    admitTestWorkerTurn(f.store, turn, agentSessionId, {
+    admitTestWorkerTurn(f.store, turn, launchId, {
       attemptId,
       environmentPackageSnapshotId: environmentPackage.snapshotId,
     });
     recordTestExecutionAttempt(f.coreDb, {
       entry,
       attemptId,
-      agentSessionId,
+      launchId,
       inputRef: environmentPackage.snapshotId,
       bindingRef: 'domain-reader-binding',
       sessionCompatibilityKey: 'domain-reader-session',
@@ -387,7 +387,7 @@ describe('native Light App meaning discovery', () => {
         workspaceId: f.workspace.id,
         threadId: thread.id,
         turnId: turn.id,
-        agentSessionId,
+        launchId,
         packageSnapshotId: environmentPackage.snapshotId,
       },
     };

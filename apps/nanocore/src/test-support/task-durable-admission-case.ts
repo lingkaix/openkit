@@ -504,7 +504,7 @@ export async function assertTaskDurableAdmissionResponse({
     expect(currentAttempt, 'The launched Turn must have its exact durable attempt.').toBeDefined();
     expect(executor.checkpointAtLaunch).toMatchObject({
       stage: 'running_worker',
-      workerSessionId: currentAttempt!.agent_session_id,
+      workerSessionId: currentAttempt!.launch_id,
       stopReason: null,
     });
     const conflict = await submit('Implement a different change.');

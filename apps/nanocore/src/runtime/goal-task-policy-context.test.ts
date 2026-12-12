@@ -218,7 +218,7 @@ async function fixture(typed = true, linked = true) {
   });
   const turnInput = serializeStructuredWorkerDelegationRequest(request);
   const agentId = 'application-worker';
-  const agentSessionId = testEntityId('as', root);
+  const launchId = testEntityId('as', root);
   const sessionStartedAt = new Date().toISOString();
   const turn = await store.createTurn(
     workspace.id,
@@ -266,7 +266,7 @@ async function fixture(typed = true, linked = true) {
   });
   const environmentPackage = await resolveAgentEnvironmentPackage({
     captureCoverage: { scope: 'server', value: 'off' },
-    agentSessionId,
+    launchId,
     agentSetup: createTestAgentSetup({ agentId, mcpIds: ['sis'] }),
     backend: { kind: 'openshell' },
     createdAt: sessionStartedAt,
@@ -300,13 +300,13 @@ async function fixture(typed = true, linked = true) {
   const attempt = recordTestExecutionAttempt(coreDb, {
     entry: admission,
     attemptId: testEntityId('attempt', root),
-    agentSessionId,
+    launchId,
     inputRef: environmentPackage.snapshotId,
     bindingRef: `task-binding:${root}`,
     sessionCompatibilityKey: 'task-context',
     now: () => new Date().toISOString(),
   });
-  admitTestWorkerTurn(store, turn, agentSessionId, {
+  admitTestWorkerTurn(store, turn, launchId, {
     attemptId: attempt.attemptId,
     environmentPackageSnapshotId: environmentPackage.snapshotId,
   });
@@ -318,14 +318,14 @@ async function fixture(typed = true, linked = true) {
     requestInputHash: commandInputHash({ input: turnInput }),
     stage: 'running_worker',
     iteration: 0,
-    workerSessionId: agentSessionId,
+    workerSessionId: launchId,
     contextDigest: commandInputHash(request),
   });
   const lineage = {
     workspaceId: workspace.id,
     threadId: thread.id,
     turnId: turn.id,
-    agentSessionId,
+    launchId,
     packageSnapshotId: environmentPackage.snapshotId,
   };
   return {
@@ -365,7 +365,7 @@ async function fixture(typed = true, linked = true) {
           kind: 'approval',
           requesterKind: 'worker',
           agentId,
-          agentSessionId,
+          launchId,
           responsibleUserId: actor.userId,
           call: {
             serverId: 'sis',
@@ -380,7 +380,7 @@ async function fixture(typed = true, linked = true) {
               threadId: thread.id,
               turnId: turn.id,
               agentId,
-              agentSessionId,
+              launchId,
               responsibleUserId: actor.userId,
               packageDigest: lineage.packageSnapshotId,
               policyDecisionId: null,
@@ -548,7 +548,7 @@ async function fixture(typed = true, linked = true) {
       recordTestExecutionAttempt(coreDb, {
         entry: outcomeAdmission,
         attemptId: testEntityId('attempt', `${root}:outcome`),
-        agentSessionId: outcomeSessionId,
+        launchId: outcomeSessionId,
         inputRef: 'outcome-package',
         bindingRef: `outcome-binding:${root}`,
         sessionCompatibilityKey: 'task-context',
@@ -562,7 +562,7 @@ async function fixture(typed = true, linked = true) {
         workspaceId: workspace.id,
         threadId: thread.id,
         turnId: outcomeTurn.id,
-        agentSessionId: outcomeSessionId,
+        launchId: outcomeSessionId,
         packageSnapshotId: 'outcome-package',
       };
     },
@@ -635,7 +635,7 @@ it.each(['turn.start', 'worker_environment.activate'] as const)(
     const original = f.read()!;
     await f.closeSource();
     const agentId = 'followup-worker';
-    const agentSessionId = testEntityId('as', 'ordinary-followup');
+    const launchId = testEntityId('as', 'ordinary-followup');
     const input = 'Review the next result.';
     const requestId = randomUUID();
     const sessionStartedAt = new Date().toISOString();
@@ -690,13 +690,13 @@ it.each(['turn.start', 'worker_environment.activate'] as const)(
     recordTestExecutionAttempt(f.coreDb, {
       entry: admission,
       attemptId: testEntityId('attempt', 'ordinary-followup'),
-      agentSessionId,
+      launchId,
       inputRef: 'followup-package',
       bindingRef: 'followup-binding',
       sessionCompatibilityKey: 'task-context',
       now: () => new Date().toISOString(),
     });
-    admitTestWorkerTurn(f.store, turn, agentSessionId, {
+    admitTestWorkerTurn(f.store, turn, launchId, {
       attemptId: testEntityId('attempt', 'ordinary-followup'),
       environmentPackageSnapshotId: 'followup-package',
     });
@@ -704,7 +704,7 @@ it.each(['turn.start', 'worker_environment.activate'] as const)(
       workspaceId: workspaceIdForOwner(turn.owner),
       threadId: turn.threadId,
       turnId: turn.id,
-      agentSessionId,
+      launchId,
       packageSnapshotId: 'followup-package',
     };
     await f.reopen();
@@ -728,7 +728,7 @@ it('inherits a standalone Task ceiling through its exact native Artifact Review 
     workspaceId: source.workspaceId,
     threadId: source.threadId,
     turnId: source.turnId,
-    agentSessionId: source.agentSessionId,
+    launchId: source.launchId,
   };
   const fileAdmission = new FileStorageAdmission(f.coreDb.dataRoot, () => 0n);
   const byteLength = Buffer.byteLength(body);
@@ -823,7 +823,7 @@ it('inherits a standalone Task ceiling through its exact native Artifact Review 
   const turnId = deriveArtifactReviewFollowUpTurnId(source.workspaceId, artifactId, 1, decisionId);
   expect(review.followUpTurnId).toBe(turnId);
   const requestId = deriveArtifactReviewWorkerRequestId(decisionId);
-  const agentSessionId = allocateEntityId('as');
+  const launchId = allocateEntityId('as');
   const timestamp = new Date().toISOString();
   const input = 'Review the exact native Artifact decision.';
   const turn = await f.store.createTurn(
@@ -866,13 +866,13 @@ it('inherits a standalone Task ceiling through its exact native Artifact Review 
   const reviewAttempt = recordTestExecutionAttempt(f.coreDb, {
     entry,
     attemptId: allocateEntityId('attempt'),
-    agentSessionId,
+    launchId,
     inputRef: 'review-followup-package',
     bindingRef: `review-followup:${turnId}`,
     sessionCompatibilityKey: 'task-context',
     now: () => timestamp,
   });
-  admitTestWorkerTurn(f.store, turn, agentSessionId, {
+  admitTestWorkerTurn(f.store, turn, launchId, {
     attemptId: reviewAttempt.attemptId,
     environmentPackageSnapshotId: 'review-followup-package',
   });
@@ -880,7 +880,7 @@ it('inherits a standalone Task ceiling through its exact native Artifact Review 
     workspaceId: source.workspaceId,
     threadId: source.threadId,
     turnId,
-    agentSessionId,
+    launchId,
     packageSnapshotId: 'review-followup-package',
   };
   const read = () =>
@@ -993,7 +993,7 @@ it('keeps identical retained context for a real captured request after source cl
         workspaceId: retained.workspaceId,
         threadId: retained.threadId,
         turnId: retained.raisingTurnId,
-        agentSessionId: retained.agentSessionId!,
+        launchId: retained.launchId!,
         packageSnapshotId: retained.packageDigest!,
       },
     })
@@ -1035,7 +1035,7 @@ it.each(['wrong-package', 'missing-attempt', 'missing-close-proof'] as const)(
           workspaceId: captured.workspaceId,
           threadId: captured.threadId,
           turnId: captured.raisingTurnId,
-          agentSessionId: captured.agentSessionId!,
+          launchId: captured.launchId!,
           packageSnapshotId:
             corruption === 'wrong-package' ? 'wrong-package' : captured.packageDigest!,
         },
@@ -1172,7 +1172,7 @@ it('keeps a running Task eligible after ordinary card edits', async () => {
   expect(f.read()?.resources).toEqual([f.resource]);
 });
 
-it.each(['agentSessionId', 'packageSnapshotId', 'turnId', 'threadId'] as const)(
+it.each(['launchId', 'packageSnapshotId', 'turnId', 'threadId'] as const)(
   'refuses a linked Task with wrong %s',
   async (key) => {
     const f = await fixture();
@@ -1188,7 +1188,7 @@ it.each(['agentSessionId', 'packageSnapshotId', 'turnId', 'threadId'] as const)(
               ? testEntityId('tu', 'wrong')
               : key === 'threadId'
                 ? testEntityId('th', 'wrong')
-                : key === 'agentSessionId'
+                : key === 'launchId'
                   ? testEntityId('as', 'wrong')
                   : 'wrong-package',
         },

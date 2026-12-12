@@ -109,7 +109,7 @@ it('projects the original v1 claim and keeps preparation bytes outside Core', ()
     'workspace_id',
     'thread_id',
     'turn_id',
-    'agent_session_id',
+    'launch_id',
     'input_ref',
     'binding_ref',
     'phase',
@@ -240,7 +240,7 @@ it('refuses unknown attempt versions before recovery reads or lifecycle mutation
   const { db, attempt } = fixture();
   bindSchedulerExecutionAttemptSession(db, {
     attemptId: attempt.attemptId,
-    agentSessionId: 'as_00000000-0000-7000-8000-000000000001',
+    launchId: 'as_00000000-0000-7000-8000-000000000001',
   });
   finalizeSchedulerExecutionAttemptInput(db, {
     attemptId: attempt.attemptId,

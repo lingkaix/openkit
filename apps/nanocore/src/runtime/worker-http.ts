@@ -1,10 +1,5 @@
 import { Buffer } from 'node:buffer';
-import {
-  AgentSessionIdSchema,
-  ThreadIdSchema,
-  TurnIdSchema,
-  WorkspaceIdSchema,
-} from '@openkit/protocol';
+import { LaunchIdSchema, ThreadIdSchema, TurnIdSchema, WorkspaceIdSchema } from '@openkit/protocol';
 
 import type { Context } from 'hono';
 import { z } from 'zod';
@@ -16,7 +11,7 @@ export const WorkerControlLineageRequestSchema = z.object({
   workspaceId: WorkspaceIdSchema,
   threadId: ThreadIdSchema,
   turnId: TurnIdSchema,
-  agentSessionId: AgentSessionIdSchema,
+  launchId: LaunchIdSchema,
   packageSnapshotId: z.string().min(1),
   requestId: z.string().min(1).nullable().optional(),
 });

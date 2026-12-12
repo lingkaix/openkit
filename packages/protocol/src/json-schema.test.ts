@@ -245,7 +245,7 @@ describe('generated JSON Schema event parity', () => {
   it('preserves representable CapabilityCall timestamp lifecycle constraints', () => {
     const validate = createValidator(capabilityCallSchemaUrl);
     const terminal = CapabilityCallSchema.parse({
-      agentSessionId: null,
+      launchId: null,
       capabilityId: 'llm.responses',
       completedAt: '2026-07-05T00:00:02.000Z',
       errorCode: null,

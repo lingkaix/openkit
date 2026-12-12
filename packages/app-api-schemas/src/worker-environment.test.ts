@@ -141,9 +141,7 @@ describe('Worker environment App API schemas', () => {
     const parsed = WorkerEnvironmentSummarySchema.parse(environment);
 
     expect(parsed).toEqual(environment);
-    expect(JSON.stringify(parsed)).not.toMatch(
-      /hostPath|agentSessionId|sandboxBindingRef|credential/i
-    );
+    expect(JSON.stringify(parsed)).not.toMatch(/hostPath|launchId|sandboxBindingRef|credential/i);
     expect(
       ListWorkerEnvironmentsResponseSchema.parse({ items: [parsed], nextCursor: null }).items
     ).toHaveLength(1);

@@ -134,7 +134,7 @@ async function fixture() {
   const environmentPackage = await resolveAgentEnvironmentPackage({
     coreDb,
     agentSetup: createTestAgentSetup(),
-    agentSessionId: allocateEntityId('as'),
+    launchId: allocateEntityId('as'),
     triggerActor: turn.triggerActor,
     backend: { kind: 'openshell' },
     createdAt: turn.startedAt!,
@@ -143,7 +143,7 @@ async function fixture() {
     workspaceCwd: '/workspace/output',
     workspaceRoots: [],
   });
-  turn = admitTestWorkerTurn(store, turn, environmentPackage.scope.agentSessionId, {
+  turn = admitTestWorkerTurn(store, turn, environmentPackage.scope.launchId, {
     environmentPackageSnapshotId: environmentPackage.snapshotId,
   });
   let workspaceDb = openWorkspaceDb(dataRoot, workspace.id);
@@ -208,7 +208,7 @@ async function fixture() {
       'work_artifact_submit',
       {
         requestId,
-        path: `/openkit/sessions/${environmentPackage.scope.agentSessionId}/outputs/report.md`,
+        path: `/openkit/sessions/${environmentPackage.scope.launchId}/outputs/report.md`,
         kind: 'report',
         title: 'Report',
         mediaType: 'text/markdown',
@@ -531,7 +531,7 @@ async function terminalPublication(f: Awaited<ReturnType<typeof fixture>>) {
     definitionVersion: WORKSPACE_WORKER_TURN_EXECUTION_DEFINITION,
     workId: f.turn.id,
     fingerprint: 'a'.repeat(64),
-    exclusionRefs: [f.environmentPackage.scope.agentSessionId],
+    exclusionRefs: [f.environmentPackage.scope.launchId],
     span: span(1),
   };
   for (const [index, kind] of (['terminal-publication', 'inspect-cleanup'] as const).entries()) {
@@ -585,7 +585,7 @@ async function terminalPublication(f: Awaited<ReturnType<typeof fixture>>) {
         turnId: f.turn.id,
         goalId: null,
         taskId: null,
-        agentSessionId: f.environmentPackage.scope.agentSessionId,
+        launchId: f.environmentPackage.scope.launchId,
         backendType: null,
         backendVersion: null,
         placement: 'unknown' as const,

@@ -55,8 +55,8 @@ const WORKSPACE_GENERATION = 7;
 const STALE_WORKSPACE_GENERATION = 6;
 const PARTICIPANT_A = 'sp_019af584-1000-7abc-8123-456789abcdef';
 const PARTICIPANT_B = 'sp_019af584-1001-7abc-8123-456789abcdef';
-const AGENT_SESSION_A = 'as_019af584-1000-7abc-8123-456789abcdef';
-const AGENT_SESSION_B = 'as_019af584-1001-7abc-8123-456789abcdef';
+const LAUNCH_A = 'as_019af584-1000-7abc-8123-456789abcdef';
+const LAUNCH_B = 'as_019af584-1001-7abc-8123-456789abcdef';
 const RUN_A = 'run_019af584-1000-7abc-8123-456789abcdef';
 const RUN_B = 'run_019af584-1001-7abc-8123-456789abcdef';
 const ATTACHMENT_GENERATION = 3;
@@ -72,7 +72,7 @@ function participantIdentity(participant: 'A' | 'B') {
   const ordinal = participant === 'A' ? '1000' : '1001';
   return {
     agentId: 'agent_codex_host',
-    agentSessionId: participant === 'A' ? AGENT_SESSION_A : AGENT_SESSION_B,
+    launchId: participant === 'A' ? LAUNCH_A : LAUNCH_B,
     attachmentGeneration: ATTACHMENT_GENERATION,
     dbGeneration: WORKSPACE_GENERATION,
     exposureDigest: `sha256:${createHash('sha256').update(`u2-exposure-${participant}`).digest('hex')}`,
@@ -272,7 +272,7 @@ async function createU2TransportFixture(initialCensus: Record<string, unknown> =
   recordTestExecutionAttempt(coreDb, {
     entry,
     attemptId: leaseId,
-    agentSessionId: AGENT_SESSION_A,
+    launchId: LAUNCH_A,
     inputRef: packageSnapshotId,
     bindingRef: 'lease-binding:u2',
     sessionCompatibilityKey: 'fixture-u2',
@@ -282,7 +282,7 @@ async function createU2TransportFixture(initialCensus: Record<string, unknown> =
     backendLineage: { kind: 'reference', imageRef: 'worker:test' },
     backendVersion: '0.0.99',
     identity: {
-      agentSessionId: AGENT_SESSION_A,
+      launchId: LAUNCH_A,
       backendKind: 'openshell',
       backendSessionId,
       deploymentId: target.deploymentId,

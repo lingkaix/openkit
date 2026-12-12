@@ -1,4 +1,4 @@
-import { AgentSessionIdSchema, WorkerStorageTargetIdSchema } from '@openkit/protocol';
+import { LaunchIdSchema, WorkerStorageTargetIdSchema } from '@openkit/protocol';
 import type Database from 'better-sqlite3';
 import { sql } from 'drizzle-orm';
 import { drizzle } from 'drizzle-orm/better-sqlite3';
@@ -6,7 +6,7 @@ import { z } from 'zod';
 import { SandboxTurnAdmissionSchema } from './sandbox-turn-admission-codecs.js';
 
 export const LaunchEvidenceSchema = z.strictObject({
-  launchId: AgentSessionIdSchema,
+  launchId: LaunchIdSchema,
   packageSnapshotId: z.string().min(1),
   retainedStorage: z.strictObject({
     storageRef: WorkerStorageTargetIdSchema,
@@ -94,5 +94,5 @@ export function readMaterializationLaunch(sqlite: Database.Database, turnId: str
  AND json_extract(s.control_json,'$.authorityRefs[0]')=e.work_id
  AND json_extract(s.control_json,'$.authorityRefs[2]')=json_extract(s.control_json,'$.attemptId') LIMIT 2`);
   if (rows.length > 1) throw new Error('Conflicting materialization launch identities.');
-  return rows.length ? AgentSessionIdSchema.parse(rows[0]!.launchId) : null;
+  return rows.length ? LaunchIdSchema.parse(rows[0]!.launchId) : null;
 }

@@ -146,17 +146,14 @@ export async function materializeTestNanoHostWorker(
 ) {
   const { admission, attemptId, target, imageDigest, now } = input;
   const { workspaceId, threadId, turnId } = admission;
-  const { inputRef, bindingRef, agentSessionId } = requireSchedulerExecutionAttempt(
-    coreDb,
-    attemptId
-  );
+  const { inputRef, bindingRef, launchId } = requireSchedulerExecutionAttempt(coreDb, attemptId);
   const owner = currentAdmittedTestNanoHostOwner(coreDb);
-  if (!owner || !inputRef || !bindingRef || !agentSessionId || !target.physicalEpoch)
+  if (!owner || !inputRef || !bindingRef || !launchId || !target.physicalEpoch)
     throw new Error('Harness fixture requires the original admitted preparation.');
   const observedAt = now();
   await recordWorkerBackendSessionMaterializing(coreDb, {
     identity: {
-      agentSessionId,
+      launchId,
       backendKind: 'openshell',
       backendSessionId: input.backendSessionId ?? `fixture-harness-${attemptId}`,
       deploymentId: target.deploymentId,
@@ -177,7 +174,7 @@ export async function materializeTestNanoHostWorker(
     toState: 'materialized',
     now,
   });
-  return { owner, observedAt, agentSessionId, workspaceId, threadId };
+  return { owner, observedAt, launchId, workspaceId, threadId };
 }
 /**
  * Prepares one probe's admitted NanoHost launch. The caller supplies its original Core attempt
@@ -188,7 +185,7 @@ export async function prepareTestNanoHostHarnessSubmission(
   input: Parameters<typeof materializeTestNanoHostWorker>[1]
 ) {
   const { admission, attemptId, target } = input;
-  const { owner, observedAt, agentSessionId, workspaceId, threadId } =
+  const { owner, observedAt, launchId, workspaceId, threadId } =
     await materializeTestNanoHostWorker(coreDb, input);
   await owner.backendSession({ kind: 'handoff', attemptId });
   retainPreparedTestNanoHostSubmission(coreDb, {
@@ -207,7 +204,7 @@ export async function prepareTestNanoHostHarnessSubmission(
         connectionGeneration: target.connectionGeneration,
         workspaceId,
         threadId,
-        agentSessionId,
+        launchId,
       }),
     ],
   });
@@ -221,7 +218,7 @@ export function submitTestNanoHostWorkerLease(
   bindingRef: string,
   registration: Pick<
     WorkerControlRegistration,
-    | 'agentSessionId'
+    | 'launchId'
     | 'packageSnapshotId'
     | 'workerControlTokenHash'
     | 'workerInferenceTokenHash'
@@ -258,7 +255,7 @@ export function submitTestNanoHostWorkerLease(
   const createdAt = fixture.observedAt ?? new Date().toISOString();
   const now = () => createdAt;
   const { workspaceId, threadId, turnId } = admission;
-  const { agentSessionId, packageSnapshotId: inputRef } = registration;
+  const { launchId, packageSnapshotId: inputRef } = registration;
   const attemptId = fixture.attemptId ?? testEntityId('attempt', `worker-lease-${turnId}`);
   const targetId = readyTarget?.targetId ?? `test-target-${turnId}`;
   createSchedulerExecutionAttempt(coreDb, {
@@ -267,7 +264,7 @@ export function submitTestNanoHostWorkerLease(
     preparationInput: {},
     now,
   });
-  bindSchedulerExecutionAttemptSession(coreDb, { attemptId, agentSessionId, now });
+  bindSchedulerExecutionAttemptSession(coreDb, { attemptId, launchId, now });
   finalizeSchedulerExecutionAttemptInput(coreDb, { attemptId, inputRef, bindingRef, now });
 
   const deploymentId =
@@ -283,7 +280,7 @@ export function submitTestNanoHostWorkerLease(
     connectionGeneration: generation,
     workspaceId,
     threadId,
-    agentSessionId,
+    launchId,
   };
   const { grant } = retainPreparedTestNanoHostSubmission(coreDb, {
     admission,
@@ -327,7 +324,7 @@ export function submitTestNanoHostWorkerLease(
             );
         sqlite
           .prepare(`INSERT INTO worker_backend_sessions (
-          attempt_id, workspace_id, thread_id, turn_id, agent_session_id, package_snapshot_id,
+          attempt_id, workspace_id, thread_id, turn_id, launch_id, package_snapshot_id,
           backend_kind, deployment_id, backend_session_id, staging_directory_ref,
           workspace_handoff_state, state, created_at, updated_at, runtime_target_id,
           origin_physical_epoch, backend_lineage_json, sandbox_binding_ref, worker_route_binding_json,
@@ -339,7 +336,7 @@ export function submitTestNanoHostWorkerLease(
             workspaceId,
             threadId,
             turnId,
-            agentSessionId,
+            launchId,
             inputRef,
             deploymentId,
             testEntityId('sbxi', attemptId),
@@ -390,13 +387,13 @@ export function seedTestPreSubmitNativeWorkerEvidence(
   target: NanoHostRuntimeTargetRecord
 ): void {
   const attempt = requireSchedulerExecutionAttempt(coreDb, attemptId);
-  if (!attempt.inputRef || !attempt.agentSessionId || !attempt.bindingRef || !target.physicalEpoch)
+  if (!attempt.inputRef || !attempt.launchId || !attempt.bindingRef || !target.physicalEpoch)
     throw new Error('Worker evidence fixture requires its exact attempt and target lineage.');
   const startupDeadline = nanoHostStartupDeadline(attempt);
   mutateAdmittedTestNanoHost(coreDb, (sqlite) => {
     sqlite
       .prepare(`INSERT INTO worker_backend_sessions (
-        attempt_id, workspace_id, thread_id, turn_id, agent_session_id, package_snapshot_id,
+        attempt_id, workspace_id, thread_id, turn_id, launch_id, package_snapshot_id,
         backend_kind, deployment_id, backend_session_id, staging_directory_ref,
         workspace_handoff_state, state, created_at, updated_at, runtime_target_id,
         origin_physical_epoch, backend_lineage_json, sandbox_binding_ref, worker_recovery_json
@@ -407,7 +404,7 @@ export function seedTestPreSubmitNativeWorkerEvidence(
         attempt.workspaceId,
         attempt.threadId,
         attempt.turnId,
-        attempt.agentSessionId,
+        attempt.launchId,
         attempt.inputRef,
         target.deploymentId,
         testEntityId('sbxi', attemptId),
@@ -453,7 +450,7 @@ export function seedTestNanoHostWorkerLaunch(
   attemptId: string,
   registration: Pick<
     WorkerControlRegistration,
-    | 'agentSessionId'
+    | 'launchId'
     | 'packageSnapshotId'
     | 'workerControlTokenHash'
     | 'workerInferenceTokenHash'
@@ -464,7 +461,7 @@ export function seedTestNanoHostWorkerLaunch(
   const original = readRetainedNanoHostSubmission(coreDb, attemptId);
   if (
     !original ||
-    original.lease.attempt.agentSessionId !== registration.agentSessionId ||
+    original.lease.attempt.launchId !== registration.launchId ||
     original.lease.attempt.inputRef !== registration.packageSnapshotId
   )
     throw new Error('Modeled Worker launch requires its original submitted grant.');
@@ -498,7 +495,7 @@ export function seedTestNanoHostWorkerLaunch(
     const written = sqlite
       .prepare(`UPDATE worker_backend_sessions
       SET state = 'launching', updated_at = ?, worker_route_binding_json = ?, worker_recovery_json = ?
-      WHERE attempt_id = ? AND agent_session_id = ? AND package_snapshot_id = ?
+      WHERE attempt_id = ? AND launch_id = ? AND package_snapshot_id = ?
         AND sandbox_binding_ref = ? AND state = 'materialized'
         AND workspace_handoff_state = 'complete' AND physical_cleaned_at IS NULL
         AND worker_route_binding_json IS NULL AND worker_recovery_json IS NULL`)
@@ -507,7 +504,7 @@ export function seedTestNanoHostWorkerLaunch(
         routes,
         recovery,
         attemptId,
-        attempt.agentSessionId,
+        attempt.launchId,
         attempt.inputRef,
         attempt.bindingRef
       );

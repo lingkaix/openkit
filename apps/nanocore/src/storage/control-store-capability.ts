@@ -105,7 +105,7 @@ const callContext = z
     turnId: callFields.turnId.optional(),
     itemId: callFields.itemId.optional(),
     agentId: callFields.agentId.optional(),
-    agentSessionId: callFields.agentSessionId.optional(),
+    launchId: callFields.launchId.optional(),
     packageSnapshotId: callFields.packageSnapshotId.optional(),
     schemaSnapshotId: callFields.schemaSnapshotId.optional(),
     runtimeOriginRef: callFields.runtimeOriginRef.optional(),
@@ -232,7 +232,7 @@ const mcpFrame = z
       workspaceId: true,
       threadId: true,
       turnId: true,
-      agentSessionId: true,
+      launchId: true,
       triggerActor: true,
     }).strict(),
     agent: AgentEnvironmentAgentSchema.pick({ agentId: true }).strict(),
@@ -827,7 +827,7 @@ function readControlMcpContext(
   const frame = environmentPackage;
   const actual = db.sqlite
     .prepare(`SELECT schema_version, workspace_id, thread_id, turn_id,
-      agent_session_id, package_snapshot_id, agent_id, provider_ref, family, operation, capability_id,
+      launch_id, package_snapshot_id, agent_id, provider_ref, family, operation, capability_id,
       status, completed_at FROM capability_calls WHERE call_id = ?`)
     .get(callId) as Record<string, unknown> | undefined;
   if (actual) readRetainedV1({ schemaVersion: actual.schema_version }, () => undefined);
@@ -835,7 +835,7 @@ function readControlMcpContext(
     workspace_id: db.workspaceId,
     thread_id: frame.scope.threadId,
     turn_id: frame.scope.turnId,
-    agent_session_id: frame.scope.agentSessionId,
+    launch_id: frame.scope.launchId,
     package_snapshot_id: frame.snapshotId,
     agent_id: frame.agent.agentId,
     provider_ref: selected.id,
@@ -1157,7 +1157,7 @@ export function applyControlMcpItemSettlement(
     original.provider_ref !== item.server ||
     original.service_ref !== `mcp-tool:${item.tool}` ||
     original.package_snapshot_id !== call.context.packageSnapshotId ||
-    original.agent_session_id !== call.context.agentSessionId ||
+    original.launch_id !== call.context.launchId ||
     original.agent_id !== call.context.agentId ||
     call.context.workspaceId !== db.workspaceId ||
     call.context.threadId !== item.threadId ||

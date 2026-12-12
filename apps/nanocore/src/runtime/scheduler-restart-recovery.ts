@@ -30,7 +30,7 @@ export interface PreAnchorRecoveryContext {
   readonly workspaceId: string;
   readonly threadId: string;
   readonly turnId: string;
-  readonly agentSessionId: string | null;
+  readonly launchId: string | null;
   readonly packageSnapshotId: string | null;
   readonly terminalCause?: string | null;
   /** Set for an unfinished Turn whose attempt may have had effects; it ends interrupted. */
@@ -301,14 +301,14 @@ export async function runSchedulerRecoveryMaintenance(
   // that existing publication owner, without requesting a never-published AEP snapshot.
   const failures = coreDb.sqlite
     .prepare(`SELECT attempt_id AS attemptId, workspace_id AS workspaceId, thread_id AS threadId,
-      turn_id AS turnId, agent_session_id AS agentSessionId FROM scheduler_execution_attempts
+      turn_id AS turnId, launch_id AS launchId FROM scheduler_execution_attempts
     WHERE phase = 'closed' AND disposition = 'not_accepted' AND operation_id IS NULL
       AND terminal_cause IN ('restart-before-effects', 'authority-revoked', 'execution-deadline', 'preparation-deadline', 'observation_limit_reached')
     ORDER BY rowid`)
     .all() as Array<
     Pick<
       SchedulerExecutionAttemptRecord,
-      'attemptId' | 'workspaceId' | 'threadId' | 'turnId' | 'agentSessionId'
+      'attemptId' | 'workspaceId' | 'threadId' | 'turnId' | 'launchId'
     >
   >;
   for (const failure of failures) {

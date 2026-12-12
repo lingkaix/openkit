@@ -70,7 +70,7 @@ it('commits local Harness and image tuples without admitting mixed Core operatio
     {
       kind: 'session-binding.open',
       bindingCompatibilityKey: 'd'.repeat(64),
-      agentSessionId: 'session-native',
+      launchId: 'session-native',
       harnessHandleId,
       effectiveSetupGeneration: 1,
       harnessInstanceId,
@@ -381,14 +381,14 @@ it('uses the admitted FULL worker for Harness bindings and holds an old lifecycl
     const binding = {
       ...selector,
       bindingCompatibilityKey: 'd'.repeat(64),
-      agentSessionId: 'joined-session',
+      launchId: 'joined-session',
       harnessHandleId: 'joined-session-binding',
       effectiveSetupGeneration: 1,
       harnessInstanceId,
       timestamp: target.observedAt,
     };
     await openNanoHostHarnessHandle(owner, binding);
-    expect(readOriginal()).toEqual({ agentSessionId: binding.agentSessionId });
+    expect(readOriginal()).toEqual({ launchId: binding.launchId });
     await worker.closeServerOwner(root, 'nanohost');
     expect(readOriginal).toThrow(
       expect.objectContaining({
@@ -401,7 +401,7 @@ it('uses the admitted FULL worker for Harness bindings and holds an old lifecycl
     });
     const reopened = await bind();
     expect(readThreadBinding({ state: 'ready', value: reopened })()).toEqual({
-      agentSessionId: binding.agentSessionId,
+      launchId: binding.launchId,
     });
     expect(readOriginal).toThrow(
       expect.objectContaining({ code: 'operation_storage_unavailable' })

@@ -823,7 +823,7 @@ function capabilityUsageResponse() {
         turnId: 'tu_00000000-0000-77e3-bfde-66477d556f64',
         itemId: 'it_00000000-0000-7d53-9abb-fba003a3df39',
         agentId: 'assistant',
-        agentSessionId: 'as_00000000-0000-78be-889a-02eee50dd060',
+        launchId: 'as_00000000-0000-78be-889a-02eee50dd060',
         packageSnapshotId: 'aep_snapshot_1',
         schemaSnapshotId: null,
         runtimeOriginRef: 'rto_0123456789abcdef01234567',
@@ -852,7 +852,7 @@ function capabilityUsageResponse() {
         turnId: 'tu_00000000-0000-77e3-bfde-66477d556f64',
         itemId: 'it_00000000-0000-7d53-9abb-fba003a3df39',
         agentId: 'assistant',
-        agentSessionId: 'as_00000000-0000-78be-889a-02eee50dd060',
+        launchId: 'as_00000000-0000-78be-889a-02eee50dd060',
         sourceIds: ['repo_default'],
         requestId: '00000000-0000-4000-8000-000000000911',
         capabilityCallId: 'cap_00000000-0000-7d4f-884e-ab4fdf8dc968',
@@ -881,7 +881,7 @@ function workspaceEvidenceBundlesResponse() {
         threadId: 'th_00000000-0000-7000-8000-000000000001',
         goalId: 'goal_demo',
         turnId: 'tu_00000000-0000-77e3-bfde-66477d556f64',
-        agentSessionId: null,
+        launchId: null,
         backendType: null,
         sourceKind: 'manual',
         summary: 'Goal evidence is ready for review.',
@@ -912,7 +912,7 @@ function workspaceRuntimeEvidenceResponse() {
         turnId: 'tu_00000000-0000-77e3-bfde-66477d556f64',
         goalId: 'goal_demo',
         taskId: 'task_demo',
-        agentSessionId: 'as_00000000-0000-78be-889a-02eee50dd060',
+        launchId: 'as_00000000-0000-78be-889a-02eee50dd060',
         backendType: 'openshell',
         backendVersion: null,
         placement: 'local',
@@ -967,7 +967,7 @@ function workspaceAuditEventsResponse() {
         actor: null,
         subject: null,
         agentId: null,
-        agentSessionId: null,
+        launchId: null,
         category: 'system',
         action: 'goal.create',
         resource: 'goal:goal_1',
@@ -1001,7 +1001,7 @@ function serverAuditEventsResponse() {
         actor: null,
         subject: null,
         agentId: null,
-        agentSessionId: null,
+        launchId: null,
         category: 'system',
         action: 'server.config.update',
         resource: 'server:runtime-config',
@@ -1090,7 +1090,7 @@ function workspaceVaultUseRecordsResponse() {
         grantId: 'grant_00000000-0000-7fe9-9377-b84721e910b4',
         planId: null,
         receiptId: null,
-        agentSessionId: 'as_00000000-0000-7b98-8803-ea4242ad797b',
+        launchId: 'as_00000000-0000-7b98-8803-ea4242ad797b',
         capabilityCallId: null,
         outcome: 'succeeded',
         failureCode: null,
@@ -1115,7 +1115,7 @@ function workspaceVaultGrantsResponse() {
         userId: null,
         subjectSummary: null,
         targetAgentId: null,
-        targetAgentSessionId: 'as_00000000-0000-7b98-8803-ea4242ad797b',
+        targetLaunchId: 'as_00000000-0000-7b98-8803-ea4242ad797b',
         targetCapabilityId: null,
         allowedInjectionPaths: ['backend-provider'],
         lifetime: 'turn',
@@ -1162,7 +1162,7 @@ function workspaceInjectionReceiptsResponse() {
         receiptId: 'receipt_github',
         planId: 'plan_github',
         grantId: 'grant_00000000-0000-7fe9-9377-b84721e910b4',
-        agentSessionId: 'as_00000000-0000-7b98-8803-ea4242ad797b',
+        launchId: 'as_00000000-0000-7b98-8803-ea4242ad797b',
         capabilityCallId: null,
         backendSummary: 'OpenShell provider github attached.',
         injectedAt: timestamp,
@@ -1189,7 +1189,7 @@ function serverVaultUseRecordsResponse() {
         grantId: null,
         planId: null,
         receiptId: null,
-        agentSessionId: null,
+        launchId: null,
         capabilityCallId: null,
         outcome: 'failed',
         failureCode: 'backend-locked',
@@ -1908,7 +1908,7 @@ describe('createCoreClient', () => {
               workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
               turnId: 'tu_00000000-0000-77e3-bfde-66477d556f64',
               threadId: 'th_00000000-0000-7000-8000-000000000001',
-              agentSessionId: 'as_00000000-0000-7860-9e37-d1a60b30c856',
+              launchId: 'as_00000000-0000-7860-9e37-d1a60b30c856',
               agentId: 'agent_codex',
               packageId: 'aepkg_1',
               runtimeKind: 'coder',
@@ -1926,7 +1926,7 @@ describe('createCoreClient', () => {
           workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
           turnId: 'tu_00000000-0000-77e3-bfde-66477d556f64',
           threadId: 'th_00000000-0000-7000-8000-000000000001',
-          agentSessionId: 'as_00000000-0000-7860-9e37-d1a60b30c856',
+          launchId: 'as_00000000-0000-7860-9e37-d1a60b30c856',
           agentId: 'agent_codex',
           packageId: 'aepkg_1',
           runtimeKind: 'coder',
@@ -5011,7 +5011,7 @@ describe('createCoreClient', () => {
               ...terminal.data,
               turn: {
                 ...turn(),
-                agentSessionId: 'as_00000000-0000-7860-9e37-d1a60b30c856',
+                launchId: 'as_00000000-0000-7860-9e37-d1a60b30c856',
                 status: 'completed',
                 completedAt: timestamp,
               },
@@ -5030,7 +5030,7 @@ describe('createCoreClient', () => {
       done: false,
       value: { event: 'turn.completed', sequence: 2 },
     });
-    expect(result.value).not.toHaveProperty('data.turn.agentSessionId');
+    expect(result.value).not.toHaveProperty('data.turn.launchId');
     await expect(iterator.next()).resolves.toEqual({ value: undefined, done: true });
   });
 
@@ -5053,7 +5053,7 @@ describe('createCoreClient', () => {
         ...terminal.data,
         turn: {
           ...turn(),
-          agentSessionId: 'as_00000000-0000-7860-9e37-d1a60b30c856',
+          launchId: 'as_00000000-0000-7860-9e37-d1a60b30c856',
           status: 'completed',
           completedAt: timestamp,
         },
@@ -5066,7 +5066,7 @@ describe('createCoreClient', () => {
       done: false,
       value: { event: 'turn.completed', sequence: 2 },
     });
-    expect(result.value).not.toHaveProperty('data.turn.agentSessionId');
+    expect(result.value).not.toHaveProperty('data.turn.launchId');
     await expect(iterator.next()).resolves.toEqual({ value: undefined, done: true });
     expect(source.closed).toBe(true);
   });

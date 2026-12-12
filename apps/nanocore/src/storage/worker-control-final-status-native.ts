@@ -84,14 +84,14 @@ function applyAdmittedNanoHostWorkerFinalStatus(
     const { lineage } = input;
     const eventClock = sqlite
       .prepare(`SELECT accepted_at FROM worker_control_records
-      WHERE workspace_id=? AND thread_id=? AND turn_id=? AND agent_session_id=?
+      WHERE workspace_id=? AND thread_id=? AND turn_id=? AND launch_id=?
         AND package_snapshot_id=? AND request_id IS ? AND operation='event_append' AND record_key=?`)
       .pluck()
       .get(
         lineage.workspaceId,
         lineage.threadId,
         lineage.turnId,
-        lineage.agentSessionId,
+        lineage.launchId,
         lineage.packageSnapshotId,
         lineage.requestId ?? null,
         String(payload.sequence)

@@ -103,7 +103,7 @@ async function seed(coreDb: CoreDb): Promise<void> {
     targetPath: '/openkit/secrets/github-token',
   });
   await createVaultInjectionReceipt(coreDb, {
-    agentSessionId: 'session_1',
+    launchId: 'session_1',
     backendSummary: `encrypted-file:${referenceId}:v1`,
     grantId,
     injectedAt: '2026-07-05T00:10:00.000Z',
@@ -176,7 +176,7 @@ describe('Vault revocation split commit crash and supply repair', () => {
         // Fail closed before repair: the revoked grant authorizes no new supply.
         await expect(
           createVaultInjectionReceipt(coreDb, {
-            agentSessionId: 'session_2',
+            launchId: 'session_2',
             backendSummary: `encrypted-file:${referenceId}:v1`,
             grantId,
             injectedAt: '2026-07-23T00:35:00.000Z',

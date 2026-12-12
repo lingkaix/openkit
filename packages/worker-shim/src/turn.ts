@@ -214,7 +214,7 @@ async function runResidentTurnImplementation(
   if (
     options.beforeNativeInput &&
     (packageManifest.snapshotId !== options.lineage.packageSnapshotId ||
-      packageManifest.scope?.agentSessionId !== options.lineage.agentSessionId ||
+      packageManifest.scope?.launchId !== options.lineage.launchId ||
       packageManifest.scope?.threadId !== options.lineage.threadId ||
       packageManifest.scope?.turnId !== options.lineage.turnId ||
       packageManifest.scope?.workspaceId !== options.lineage.workspaceId)
@@ -289,11 +289,7 @@ async function runResidentTurnImplementation(
   });
   progress.stage = 'runtime_supply';
   await materializeRuntimeSupply(packageManifest);
-  await prepareGeneratedOutputSlot(
-    packageManifest,
-    options.packagePath,
-    options.lineage.agentSessionId
-  );
+  await prepareGeneratedOutputSlot(packageManifest, options.packagePath, options.lineage.launchId);
 
   let controlSession: WorkerControlClient | null = null;
   const controlAbortController = new AbortController();
@@ -389,7 +385,7 @@ async function runResidentTurnImplementation(
     progress.stage = 'integration_ready';
     await options.integration.ready;
     options.integration.bindTurnRouteTokens(
-      options.lineage.agentSessionId,
+      options.lineage.launchId,
       options.tokens,
       sessionCollector
         ? {
@@ -605,7 +601,7 @@ async function runResidentTurnImplementation(
     }
     // Turn barrier: loopback requests still in flight are drained, then cut, before collection.
     await Promise.race([
-      options.integration.drainTurn(options.lineage.agentSessionId).then(
+      options.integration.drainTurn(options.lineage.launchId).then(
         (count) => {
           timeline.record({ label: 'loopback_drain', reason: 'proved', count });
           return count;
@@ -744,7 +740,7 @@ async function runResidentTurnImplementation(
       terminalPublication,
       writer.drainLiveEvents(),
     ]);
-    options.integration.clearTurnRouteTokens(options.lineage.agentSessionId);
+    options.integration.clearTurnRouteTokens(options.lineage.launchId);
     if (ownedTurnDirectory) {
       await cleanupOwnedDirectory(ownedTurnDirectory, {
         stopProved: settlementStopProved,
@@ -793,7 +789,7 @@ interface WorkerShimPackageManifest {
   scope?: {
     /** Request that owns this worker Turn, when present. */
     requestId?: unknown;
-    agentSessionId?: unknown;
+    launchId?: unknown;
     threadId?: unknown;
     turnId?: unknown;
     workspaceId?: unknown;
@@ -1133,10 +1129,10 @@ function isNativeLoginPackage(manifest: WorkerShimPackageManifest): boolean {
 /** Reads the actual fixed package and its session lineage before installing a private native holder. */
 export async function readWorkerSessionHostManagedLogin(
   packagePath: string,
-  identity: { agentSessionId: string; threadId: string; workspaceId: string; adapterId: string }
+  identity: { launchId: string; threadId: string; workspaceId: string; adapterId: string }
 ): Promise<boolean> {
   const manifest = await readWorkerShimPackage(packagePath);
-  for (const key of ['agentSessionId', 'threadId', 'workspaceId'] as const)
+  for (const key of ['launchId', 'threadId', 'workspaceId'] as const)
     if (manifest.scope?.[key] !== identity[key])
       throw new Error('Native Login package lineage disagrees.');
   const enabled = isNativeLoginPackage(manifest);
@@ -1149,16 +1145,16 @@ export async function readWorkerSessionHostManagedLogin(
 export async function initializeSessionWorkspace(
   packagePath: string,
   sessionDir: string,
-  identity: { agentSessionId: string; threadId: string; workspaceId: string }
+  identity: { launchId: string; threadId: string; workspaceId: string }
 ): Promise<{ commit: string; tree: string } | null> {
   const manifest = await readWorkerShimPackage(packagePath);
   isNativeLoginPackage(manifest);
-  for (const key of ['agentSessionId', 'threadId', 'workspaceId'] as const) {
+  for (const key of ['launchId', 'threadId', 'workspaceId'] as const) {
     if (manifest.scope?.[key] !== identity[key])
       throw new Error('Initial workspace package lineage disagrees.');
   }
   await materializeRuntimeSupply(manifest);
-  await prepareGeneratedOutputSlot(manifest, packagePath, identity.agentSessionId);
+  await prepareGeneratedOutputSlot(manifest, packagePath, identity.launchId);
   const inputs = resolveWorkspaceInputs(manifest);
   const root = manifest.workspace?.root;
   if (typeof root !== 'string' || !root) throw new Error('Initial workspace root is unavailable.');
@@ -1183,16 +1179,16 @@ export async function initializeSessionWorkspace(
 async function prepareGeneratedOutputSlot(
   manifest: WorkerShimPackageManifest,
   packagePath: string,
-  agentSessionId: string
+  launchId: string
 ): Promise<void> {
   const slots = manifest.extensions?.openkit?.sessionWorkspace?.layout?.slots;
   if (!Array.isArray(slots)) return;
   const outputSlots = slots.filter((slot) => isRecord(slot) && slot.id === 'turn-output');
   if (outputSlots.length === 0) return;
   const slot = outputSlots[0];
-  if (manifest.scope?.agentSessionId !== agentSessionId)
+  if (manifest.scope?.launchId !== launchId)
     throw new Error('Generated output package lineage disagrees.');
-  const { root } = workerSessionInputPaths(agentSessionId);
+  const { root } = workerSessionInputPaths(launchId);
   const outputPath = `${root}/outputs`;
   if (
     outputSlots.length !== 1 ||

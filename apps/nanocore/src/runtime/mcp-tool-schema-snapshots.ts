@@ -23,7 +23,7 @@ export interface McpToolSchemaEnvironment {
   readonly snapshotId: AgentEnvironmentPackage['snapshotId'];
   readonly scope: Pick<
     AgentEnvironmentPackage['scope'],
-    'workspaceId' | 'threadId' | 'turnId' | 'agentSessionId' | 'triggerActor'
+    'workspaceId' | 'threadId' | 'turnId' | 'launchId' | 'triggerActor'
   >;
   readonly agent: Pick<AgentEnvironmentPackage['agent'], 'agentId'>;
   readonly supply: {
@@ -106,8 +106,7 @@ export async function recordMcpToolSchemaSnapshot(
   input: RecordMcpToolSchemaSnapshotInput
 ): Promise<string> {
   const server = selectMcpToolSchemaServer(input);
-  const { workspaceId, threadId, turnId, agentSessionId, triggerActor } =
-    input.environmentPackage.scope;
+  const { workspaceId, threadId, turnId, launchId, triggerActor } = input.environmentPackage.scope;
   const result = await getControlStoreWorkerClient().workspaceCapability(input.workspaceDb, {
     kind: 'mcp-schema',
     workspaceId: input.workspaceId,
@@ -117,7 +116,7 @@ export async function recordMcpToolSchemaSnapshot(
     tools: input.tools,
     environmentPackage: {
       snapshotId: input.environmentPackage.snapshotId,
-      scope: { workspaceId, threadId, turnId, agentSessionId, triggerActor },
+      scope: { workspaceId, threadId, turnId, launchId, triggerActor },
       agent: { agentId: input.environmentPackage.agent.agentId },
       supply: {
         mcpServers: [
@@ -253,7 +252,7 @@ export function recordMcpToolSchemaSnapshotInDb(
       action: 'mcp.schema.capture',
       actor: input.environmentPackage.scope.triggerActor,
       agentId: input.environmentPackage.agent.agentId,
-      agentSessionId: input.environmentPackage.scope.agentSessionId,
+      launchId: input.environmentPackage.scope.launchId,
       capabilityCallId: input.capabilityCallId ?? null,
       category: 'capability',
       occurredAt: capturedAt,
@@ -710,7 +709,7 @@ export function readTurnMcpToolSchemaSnapshot(input: {
     statement = input.workspaceDb.sqlite.prepare(`
     SELECT schema_version AS schemaVersion, schema_snapshot_id FROM capability_calls
     WHERE workspace_id = ? AND thread_id = ? AND turn_id = ?
-      AND agent_session_id = ? AND package_snapshot_id = ?
+      AND launch_id = ? AND package_snapshot_id = ?
       AND family = 'mcp' AND provider_ref = ?
       AND operation IN ('mcp.list-tools', 'mcp.call-tool')
       AND schema_snapshot_id IS NOT NULL
@@ -722,7 +721,7 @@ export function readTurnMcpToolSchemaSnapshot(input: {
     scope.workspaceId,
     scope.threadId,
     scope.turnId,
-    scope.agentSessionId,
+    scope.launchId,
     input.environmentPackage.snapshotId,
     input.selected.id
   ) as { schemaVersion: unknown; schema_snapshot_id: string } | undefined;

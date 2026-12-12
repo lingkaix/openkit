@@ -706,13 +706,13 @@ function createNanoHostWorkerLifecycleRuntime(
   let executionReconciler: ExecutionReconciler;
   const backend = new NanoHostWorkerGovernanceBackend(
     coreDb,
-    async (agentSessionId, digest, retainedStorage, packageSnapshotId) => {
+    async (launchId, digest, retainedStorage, packageSnapshotId) => {
       if (!(turnExecutor instanceof WorkerGovernanceTurnExecutor)) {
         throw new Error('The self-check executor cannot record real native proof.');
       }
       await turnExecutor.recordNativeHandleDigest(
         sharedStore ?? new FsStore({ dataRoot: coreDb.dataRoot }),
-        agentSessionId,
+        launchId,
         digest,
         retainedStorage,
         packageSnapshotId
@@ -787,7 +787,7 @@ function createNanoHostWorkerLifecycleRuntime(
               {
                 attemptId: attemptId,
                 lineage: {
-                  agentSessionId: environmentPackage.scope.agentSessionId,
+                  launchId: environmentPackage.scope.launchId,
                   packageSnapshotId: environmentPackage.snapshotId,
                   requestId: environmentPackage.scope.requestId ?? null,
                   threadId: environmentPackage.scope.threadId,
@@ -948,7 +948,7 @@ interface PendingNanoHostHarnessOperation {
   closeDeparture?: {
     readonly workspaceId: string;
     readonly threadId: string;
-    readonly agentSessionId: string;
+    readonly launchId: string;
     readonly harnessHandleId: string;
     readonly harnessBindingRef: string;
     readonly originPhysicalEpoch: string;
@@ -1088,7 +1088,7 @@ interface NanoHostSharedHarness {
     readonly sequence: number;
     readonly workspaceId: string;
     readonly threadId: string;
-    readonly agentSessionId: string;
+    readonly launchId: string;
     readonly harnessHandleId: string;
   };
 }
@@ -1320,7 +1320,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
   public constructor(
     private readonly coreDb: CoreDb,
     private readonly recordNativeHandleDigest: (
-      agentSessionId: string,
+      launchId: string,
       digest: string,
       retainedStorage: { storageRef: string; workSlotRef: string; attachmentGeneration: number },
       packageSnapshotId: string
@@ -1483,7 +1483,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
           current.bindingRef !== null &&
           current.bindingRef === original.bindingRef &&
           current.inputRef === identity.packageSnapshotId &&
-          current.agentSessionId === identity.agentSessionId
+          current.launchId === identity.launchId
         );
       },
     };
@@ -1602,7 +1602,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
         const currentReceipt = this.readIdleCloseAuthority({
           harnessInstanceId: command.harnessInstanceId,
           harnessBindingRef: session.harnessBindingRef,
-          agentSessionId: session.environmentPackage.scope.agentSessionId,
+          launchId: session.environmentPackage.scope.launchId,
           harnessHandleId: session.harnessHandleId,
         });
         const dispatched = this.readNanoHost(({ sqlite }) =>
@@ -1807,7 +1807,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
           JOIN sandbox_runtime_records s ON s.sandbox_runtime_id = h.sandbox_runtime_id
           WHERE h.harness_instance_id = ${command.harnessInstanceId} AND h.harness_binding_ref = ${child.carriage.bindingRef} AND h.operation_id = ${command.operationId} AND h.operation_sequence = ${command.sequence}
             AND h.operation_state = 'dispatched' AND b.harness_handle_id = ${prepared.command.body.harnessHandleId}
-            AND b.agent_session_id = ${prepared.command.body.agentSessionId}`)
+            AND b.launch_id = ${prepared.command.body.launchId}`)
       ) as
         | {
             schemaVersion: unknown;
@@ -2116,7 +2116,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
           consumed.receiver?.workspaceId === known.workspaceId &&
           consumed.receiver.threadId === known.threadId &&
           (consumed.close === null ||
-            (consumed.close.agentSessionId === known.agentSessionId &&
+            (consumed.close.launchId === known.launchId &&
               consumed.close.harnessHandleId === known.harnessHandleId))
         )
           return;
@@ -2237,7 +2237,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
         sequence: result.sequence,
         workspaceId: departure.workspaceId,
         threadId: departure.threadId,
-        agentSessionId: departure.agentSessionId,
+        launchId: departure.launchId,
         harnessHandleId: departure.harnessHandleId,
       };
     }
@@ -2305,7 +2305,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
     body: Readonly<Record<string, unknown>>
   ): NonNullable<PendingNanoHostHarnessOperation['closeDeparture']> {
     if (
-      body.agentSessionId !== session.environmentPackage.scope.agentSessionId ||
+      body.launchId !== session.environmentPackage.scope.launchId ||
       body.harnessHandleId !== session.harnessHandleId
     )
       throw new Error('NanoHost Login close receiver conflicts with its session.');
@@ -2315,7 +2315,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
         {
           harnessInstanceId: session.harnessInstanceId,
           harnessBindingRef: session.harnessBindingRef,
-          agentSessionId: session.environmentPackage.scope.agentSessionId,
+          launchId: session.environmentPackage.scope.launchId,
           harnessHandleId: session.harnessHandleId,
         },
         owner
@@ -2344,7 +2344,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
         throw new Error('NanoHost Login close placement is unavailable.');
       return {
         ...receiver,
-        agentSessionId: session.environmentPackage.scope.agentSessionId,
+        launchId: session.environmentPackage.scope.launchId,
         harnessHandleId: session.harnessHandleId,
         harnessBindingRef: session.harnessBindingRef,
         originPhysicalEpoch: session.sharedHarness.sandbox.originPhysicalEpoch,
@@ -2420,7 +2420,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
           {
             workspaceId: departure.workspaceId,
             threadId: departure.threadId,
-            agentSessionId: departure.agentSessionId,
+            launchId: departure.launchId,
             harnessHandleId: departure.harnessHandleId,
             harnessInstanceId: result.harnessInstanceId,
             runtimeTargetId: departure.runtimeTargetId,
@@ -2693,7 +2693,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       environmentPackage.agent.runtimeVersion,
       durableSession.originPhysicalEpoch
     );
-    const binding = sharedHarness?.bindings.get(environmentPackage.scope.agentSessionId);
+    const binding = sharedHarness?.bindings.get(environmentPackage.scope.launchId);
     if (!sharedHarness || !binding || binding.bindingCompatibilityKey !== expectedSessionKey) {
       throw new Error('NanoHost restart binding is missing or incompatible.');
     }
@@ -2834,7 +2834,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       throw new Error('Configured NanoHost RuntimeTarget is unavailable.');
     }
     return {
-      agentSessionId: environmentPackage.scope.agentSessionId,
+      launchId: environmentPackage.scope.launchId,
       backendKind: 'openshell',
       backendSessionId: allocateEntityId('sbxi'),
       deploymentId: target.deploymentId,
@@ -2915,7 +2915,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
   public readThreadHandleLaunch(input: {
     readonly threadId: string;
     readonly workspaceId: string;
-  }): { readonly agentSessionId: string } | null {
+  }): { readonly launchId: string } | null {
     return this.readNanoHost((native) => readNanoHostThreadHandleLaunch(native, input));
   }
 
@@ -2975,11 +2975,10 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       retirement !== 'capacity-saturated' &&
       (retirement.closeCleanupRequired || retirement.priorEpoch);
     const replacesRequestedBinding =
-      widerRetirement &&
-      retirement.bindings.some((binding) => binding.agentSessionId === input.agentSessionId);
+      widerRetirement && retirement.bindings.some((binding) => binding.launchId === input.launchId);
     if (widerRetirement) {
       if (!input.reuseAllowed || (!replacesRequestedBinding && input.admissionAttemptId)) {
-        if (!input.admissionAttemptId || !input.admissionAgentSessionId) {
+        if (!input.admissionAttemptId || !input.admissionLaunchId) {
           throw new Error('NanoHost AgentSession retirement lacks admission lineage.');
         }
         const attempt = requireSchedulerExecutionAttempt(this.coreDb, input.admissionAttemptId);
@@ -2988,10 +2987,10 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
           attempt.operationId !== null ||
           attempt.backendId !== this.id ||
           attempt.turnId !== input.environmentPackage!.scope.turnId ||
-          attempt.agentSessionId !== input.admissionAgentSessionId ||
+          attempt.launchId !== input.admissionLaunchId ||
           attempt.workspaceId !== input.workspaceId ||
           attempt.threadId !== input.threadId ||
-          input.environmentPackage!.scope.agentSessionId !== input.admissionAgentSessionId ||
+          input.environmentPackage!.scope.launchId !== input.admissionLaunchId ||
           input.environmentPackage!.scope.workspaceId !== input.workspaceId ||
           input.environmentPackage!.scope.threadId !== input.threadId
         ) {
@@ -3006,9 +3005,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
         else
           await this.handoffDurableHarnessHandleProof(
             binding,
-            binding.agentSessionId === input.agentSessionId
-              ? input.recordNativeHandleDigest
-              : undefined
+            binding.launchId === input.launchId ? input.recordNativeHandleDigest : undefined
           );
       }
       // Shared residency does not imply this Thread has a predecessor.
@@ -3021,7 +3018,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
     const readOnlyReplacement =
       input.reuseAllowed &&
       input.environmentPackage !== undefined &&
-      input.environmentPackage.scope.agentSessionId !== input.agentSessionId;
+      input.environmentPackage.scope.launchId !== input.launchId;
     if (!inspection) {
       const sequentialPredecessor =
         this.nanoHostOwner &&
@@ -3032,7 +3029,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
         !retirement.closeCleanupRequired &&
         retirement.retirementOwner.workspaceId === input.workspaceId &&
         retirement.bindings.length === 1 &&
-        retirement.bindings[0]!.agentSessionId !== input.agentSessionId &&
+        retirement.bindings[0]!.launchId !== input.launchId &&
         retirement.sandboxCompatibilityKey ===
           nanoHostSandboxCompatibilityKey(input.environmentPackage)
           ? retirement.bindings[0]
@@ -3043,7 +3040,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
         if (sequentialPredecessor) {
           const result = await this.retireAdmittedHarnessHandle(
             input,
-            sequentialPredecessor.agentSessionId
+            sequentialPredecessor.launchId
           );
           return result === 'closed' ? 'absent' : result;
         }
@@ -3103,9 +3100,9 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
     if (!input.reuseAllowed) {
       if (
         !input.environmentPackage ||
-        !input.admissionAgentSessionId ||
+        !input.admissionLaunchId ||
         !input.admissionAttemptId ||
-        input.environmentPackage.scope.agentSessionId !== input.admissionAgentSessionId ||
+        input.environmentPackage.scope.launchId !== input.admissionLaunchId ||
         this.requireAttemptId(input.environmentPackage.snapshotId) !== input.admissionAttemptId
       ) {
         throw new Error('NanoHost exact retirement lacks admission package lineage.');
@@ -3129,7 +3126,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
         ),
         undefined,
         input.loginDeparture
-          ? { agentSessionId: input.agentSessionId, observation: input.loginDeparture }
+          ? { launchId: input.launchId, observation: input.loginDeparture }
           : undefined
       );
       return releasedBinding && input.workerStorageChoice?.kind === 'selected'
@@ -3185,7 +3182,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       (candidate) => candidate.harnessInstanceId === inspection.harnessInstanceId
     );
     if (!sharedHarness) return false;
-    const binding = sharedHarness?.bindings.get(inspection.agentSessionId);
+    const binding = sharedHarness?.bindings.get(inspection.launchId);
     return (
       binding?.harnessHandleId === inspection.harnessHandleId &&
       sharedHarness.sandbox.originPhysicalEpoch ===
@@ -3282,7 +3279,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
   ): Promise<void> {
     const bindings = this.readNanoHost(({ sqlite }) =>
       drizzle(sqlite).all(sql`
-      SELECT b.agent_session_id AS agentSessionId,
+      SELECT b.launch_id AS launchId,
         b.harness_handle_id AS harnessHandleId,
         h.harness_instance_id AS harnessInstanceId, h.harness_binding_ref AS harnessBindingRef,
         h.harness_compatibility_key AS harnessCompatibilityKey, b.native_handle_digest AS nativeHandleDigest
@@ -3494,12 +3491,12 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
     if (closed && options?.wholeSandbox && !options.failedCloseout && !recovery && durableSandbox) {
       if (stopped && durableSandbox.lifecycleState === 'stopped') return;
       const bindingRef = durableSandbox.sandboxBindingRef;
-      this.requireRc2SoleParticipantStop(identity.agentSessionId, bindingRef);
+      this.requireRc2SoleParticipantStop(identity.launchId, bindingRef);
       await drainNanoHostSandboxAdmission(this.harnessWriter(), {
         sandboxBindingRef: bindingRef,
         originPhysicalEpoch: durableSandbox.originPhysicalEpoch,
       });
-      this.requireRc2SoleParticipantStop(identity.agentSessionId, bindingRef);
+      this.requireRc2SoleParticipantStop(identity.launchId, bindingRef);
       const stop = await this.deleteSandbox(
         identity,
         { attemptId, sandboxId: durableSandbox.sandboxRuntimeId },
@@ -3611,7 +3608,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       const untouchedResident = Boolean(
         (session || durableSandbox) &&
           attempt.backendId === this.id &&
-          attempt.agentSessionId === identity.agentSessionId &&
+          attempt.launchId === identity.launchId &&
           attempt.inputRef === identity.packageSnapshotId &&
           ['closing', 'closed'].includes(attempt.phase) &&
           ['unknown', 'not_accepted'].includes(attempt.disposition) &&
@@ -3685,14 +3682,14 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
         if (proof) recovery?.prove(proof);
         return;
       }
-      const agentSessionId = session?.environmentPackage.scope.agentSessionId;
+      const launchId = session?.environmentPackage.scope.launchId;
       const closeUnprovedOwner =
         !!session &&
         session.turnStarted &&
         !session.terminalInspectionComplete &&
         !!session.cleanupOwnershipRequired &&
-        !!agentSessionId &&
-        session.sharedHarness.bindings.has(agentSessionId);
+        !!launchId &&
+        session.sharedHarness.bindings.has(launchId);
       // Draining forbids retaining reusable residency. An unsettled sibling also bars the rc2
       // whole Stop from serving as this member's disposition.
       const closeInspectedBinding =
@@ -3702,8 +3699,8 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
         (!session.nativeSessionReusable ||
           !!options?.failedCloseout ||
           this.findDurableSandboxBinding(identity)?.drainState === 'draining') &&
-        !!agentSessionId &&
-        session.sharedHarness.bindings.has(agentSessionId);
+        !!launchId &&
+        session.sharedHarness.bindings.has(launchId);
       let widenCleanup = abandonedCapture || options?.wholeSandbox === true;
       let recheckSoleParticipant: (() => void) | undefined;
       const wantsMemberStop =
@@ -3712,7 +3709,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
         !(session?.turnStarted && session.terminalInspectionComplete);
       if (!widenCleanup && wantsMemberStop && session) {
         const resident = session.sharedHarness.sandbox;
-        const member = session.environmentPackage.scope.agentSessionId;
+        const member = session.environmentPackage.scope.launchId;
         // Neither local close nor a process locator supplies physical member disposition in rc2.
         // Keep capture and routing evidence if the original cannot take the exact whole Stop.
         retainUnrecordedProof = true;
@@ -4646,7 +4643,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
     ).filter(
       (binding) =>
         (binding.state === 'attached' || binding.state === 'unknown') &&
-        binding.currentAgentSessionId === session.agentSessionId &&
+        binding.reservationLaunchId === session.launchId &&
         binding.currentThreadId === session.threadId &&
         binding.deploymentId === session.deploymentId &&
         binding.runtimeTargetId === session.runtimeTargetId
@@ -4851,12 +4848,12 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
                 !member.harnessInstanceId ||
                 !member.harnessBindingRef ||
                 !member.harnessCompatibilityKey ||
-                !member.agentSessionId ||
+                !member.launchId ||
                 !member.harnessHandleId
               )
                 throw new NanoHostCleanupFencePendingError();
               const inspection = {
-                agentSessionId: member.agentSessionId,
+                launchId: member.launchId,
                 harnessHandleId: member.harnessHandleId,
                 harnessInstanceId: member.harnessInstanceId,
                 harnessBindingRef: member.harnessBindingRef,
@@ -4941,7 +4938,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
                   ? await this.readWithWorkspaceMembership(workspaceId, assertCurrent)
                   : assertCurrent();
                 const body = {
-                  agentSessionId: inspection.agentSessionId,
+                  launchId: inspection.launchId,
                   harnessHandleId: inspection.harnessHandleId,
                   adoption: {
                     bootId,
@@ -5035,7 +5032,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
                 sandbox: restoredSandbox,
                 bindings: new Map([
                   [
-                    inspection.agentSessionId,
+                    inspection.launchId,
                     {
                       bindingCompatibilityKey: member.bindingCompatibilityKey,
                       harnessHandleId: inspection.harnessHandleId,
@@ -5105,7 +5102,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
         const pkg = findNamedAgentEnvironmentPackageSnapshot(
           workspace,
           attempt.workspaceId,
-          session.agentSessionId,
+          session.launchId,
           session.packageSnapshotId
         )?.snapshot;
         return (
@@ -5131,7 +5128,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
   private retainedSandboxLaunchIds(sandboxBindingRef: string): string[] {
     return this.readNanoHost(({ sqlite }) =>
       drizzle(sqlite)
-        .values<string[]>(sql`SELECT p.agent_session_id FROM participant_launches p
+        .values<string[]>(sql`SELECT p.launch_id FROM participant_launches p
           JOIN sandbox_runtime_records s ON s.sandbox_runtime_id=p.sandbox_incarnation
           WHERE s.sandbox_binding_ref=${sandboxBindingRef} AND p.state IN ('claimed','closing')`)
         .flat()
@@ -5139,9 +5136,9 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
   }
 
   /** A member-specific request cannot cause the whole Stop to close a sibling. */
-  private requireRc2SoleParticipantStop(agentSessionId: string, sandboxBindingRef: string): void {
+  private requireRc2SoleParticipantStop(launchId: string, sandboxBindingRef: string): void {
     const retained = this.retainedSandboxLaunchIds(sandboxBindingRef);
-    if (retained.length !== 1 || retained[0] !== agentSessionId)
+    if (retained.length !== 1 || retained[0] !== launchId)
       throw new OperationError(
         'cleanup_unresolved',
         'NanoHost cannot prove a member Stop without the sole original participant.',
@@ -5156,7 +5153,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
     command?: NanoHostHarnessCommand
   ): void {
     const resident = this.retainedSandboxLaunchIds(session.sharedHarness.sandbox.sandboxBindingRef);
-    const member = session.environmentPackage.scope.agentSessionId;
+    const member = session.environmentPackage.scope.launchId;
     if (requireOwn && !resident.includes(member)) {
       throw new WorkerGovernanceCapacityUnavailableError(
         'NanoHost rc2 has no free AgentSession participant place.'
@@ -5173,7 +5170,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
             workspaceId,
             dbGeneration: workspace.generation!,
             incarnationId: session.sharedHarness.sandbox.sandboxRuntimeId,
-            agentSessionId: member,
+            launchId: member,
             bindingId: session.harnessHandleId,
             harnessInstanceId: session.harnessInstanceId,
             ...(command?.operation === 'session.open'
@@ -5308,7 +5305,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       );
       if (domainAttempts.some(({ attemptId }) => this.isRestartHeld?.(attemptId))) continue;
       const replacesParticipant = this.retainedSandboxLaunchIds(sandbox.sandboxBindingRef).some(
-        (agentSessionId) => agentSessionId !== environmentPackage.scope.agentSessionId
+        (launchId) => launchId !== environmentPackage.scope.launchId
       );
       if (
         !forceRetirement &&
@@ -5398,7 +5395,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       )
         continue;
       const bindings = this.readNanoHost(({ sqlite }) =>
-        drizzle(sqlite).all(sql`SELECT b.agent_session_id AS agentSessionId,
+        drizzle(sqlite).all(sql`SELECT b.launch_id AS launchId,
                 b.harness_handle_id AS harnessHandleId,
                 b.harness_instance_id AS harnessInstanceId,
                 h.harness_binding_ref AS harnessBindingRef,
@@ -5414,7 +5411,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
          WHERE h.sandbox_runtime_id = ${sandbox.sandboxRuntimeId}
          ORDER BY b.harness_handle_id`)
       ) as Array<{
-        readonly agentSessionId: string;
+        readonly launchId: string;
         readonly harnessHandleId: string;
         readonly cleanupState: string;
         readonly currentAttemptId: string | null;
@@ -5447,14 +5444,14 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
              JOIN scheduler_admission_entries q
                ON q.queue_entry_id=a.queue_entry_id AND q.workspace_id=a.workspace_id
                AND q.thread_id=a.thread_id AND q.turn_id=a.turn_id
-             WHERE a.agent_session_id = ?
+             WHERE a.launch_id = ?
                AND a.phase <> 'closed'
                AND NOT (a.workspace_id = ? AND a.thread_id = ? AND a.turn_id = ?
                  AND q.backend_id = ? AND a.phase = 'open' AND a.operation_id IS NULL)
              LIMIT 1`
             )
             .get(
-              binding.agentSessionId,
+              binding.launchId,
               environmentPackage.scope.workspaceId,
               environmentPackage.scope.threadId,
               environmentPackage.scope.turnId,
@@ -5504,7 +5501,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       if (!evictionCandidate)
         evictionCandidate = {
           bindings: bindings.map((binding) => ({
-            agentSessionId: binding.agentSessionId,
+            launchId: binding.launchId,
             harnessHandleId: binding.harnessHandleId,
             harnessBindingRef: binding.harnessBindingRef,
             harnessCompatibilityKey: binding.harnessCompatibilityKey,
@@ -5534,7 +5531,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
   /** Reads the exact incoming Core claim before retiring its resident. */
   private hasUnsubmittedRetirementClaim(
     admissionAttemptId: string,
-    scope: Pick<IncomingRetirementClaim, 'agentSessionId' | 'workspaceId' | 'threadId' | 'turnId'>
+    scope: Pick<IncomingRetirementClaim, 'launchId' | 'workspaceId' | 'threadId' | 'turnId'>
   ): boolean {
     const attempt = requireSchedulerExecutionAttempt(this.coreDb, admissionAttemptId);
     return (
@@ -5543,7 +5540,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       attempt.operationId === null &&
       attempt.deadline === null &&
       attempt.backendId === this.id &&
-      attempt.agentSessionId === scope.agentSessionId &&
+      attempt.launchId === scope.launchId &&
       attempt.workspaceId === scope.workspaceId &&
       attempt.threadId === scope.threadId &&
       attempt.turnId === scope.turnId
@@ -5552,24 +5549,24 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
 
   private async retireAdmittedHarnessHandle(
     input: WorkerGovernanceHarnessContinuityInput,
-    predecessorId = input.agentSessionId
+    predecessorId = input.launchId
   ): Promise<WorkerGovernanceHarnessContinuityDisposition> {
-    const { environmentPackage, admissionAttemptId, admissionAgentSessionId } = input;
-    if (!environmentPackage || !admissionAttemptId || !admissionAgentSessionId)
+    const { environmentPackage, admissionAttemptId, admissionLaunchId } = input;
+    if (!environmentPackage || !admissionAttemptId || !admissionLaunchId)
       this.unavailableNanoHostRuntime();
     const { scope } = environmentPackage;
     if (
       !this.hasUnsubmittedRetirementClaim(admissionAttemptId, scope) ||
-      admissionAgentSessionId === predecessorId ||
+      admissionLaunchId === predecessorId ||
       scope.workspaceId !== input.workspaceId ||
       scope.threadId !== input.threadId ||
-      scope.agentSessionId !== admissionAgentSessionId
+      scope.launchId !== admissionLaunchId
     )
       this.unavailableNanoHostRuntime();
 
     const resident = this.inspectIncompatibleIdleSandbox(environmentPackage, true);
     if (!resident || resident === 'capacity-saturated') this.unavailableNanoHostRuntime();
-    const binding = resident.bindings.find((binding) => binding.agentSessionId === predecessorId);
+    const binding = resident.bindings.find((binding) => binding.launchId === predecessorId);
     if (!binding) this.unavailableNanoHostRuntime();
     const original = this.readNativeProofAnchor(binding, resident);
     if (
@@ -5581,14 +5578,14 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       this.unavailableNanoHostRuntime();
     const originalSubject =
       original.threadId === input.threadId
-        ? { ...input, agentSessionId: predecessorId }
+        ? { ...input, launchId: predecessorId }
         : {
             workspaceId: original.workspaceId,
             threadId: original.threadId,
-            agentSessionId: predecessorId,
+            launchId: predecessorId,
           };
     const predecessor = this.readNanoHost((owner) => {
-      if (readNanoHostThreadHandleLaunch(owner, originalSubject)?.agentSessionId !== predecessorId)
+      if (readNanoHostThreadHandleLaunch(owner, originalSubject)?.launchId !== predecessorId)
         return null;
       // The physical-only cohort can prove A even when the reusable/local-close reader must refuse.
       return resident.closeCleanupRequired || resident.priorEpoch
@@ -5675,7 +5672,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       );
       for (const harness of this.sharedHarnesses.values()) {
         if (harness.harnessInstanceId === predecessor.harnessInstanceId)
-          harness.bindings.delete(predecessor.agentSessionId);
+          harness.bindings.delete(predecessor.launchId);
       }
       return { disposition: 'closed', residentBindingRef: resident.sandboxBindingRef };
     }
@@ -5687,7 +5684,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       replacement,
       { resident, retainedStorage: proof.retainedStorage },
       input.loginDeparture
-        ? { agentSessionId: predecessorId, observation: input.loginDeparture }
+        ? { launchId: predecessorId, observation: input.loginDeparture }
         : undefined
     );
     return released && input.workerStorageChoice?.kind === 'selected'
@@ -5719,7 +5716,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       };
     },
     loginDeparture?: {
-      readonly agentSessionId: string;
+      readonly launchId: string;
       readonly observation: NonNullable<WorkerGovernanceHarnessContinuityInput['loginDeparture']>;
     }
   ): Promise<WorkerStorageBinding | null> {
@@ -5878,7 +5875,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
           backendId: this.id,
         },
         bindings: eviction.bindings.map((binding) => ({
-          agentSessionId: binding.agentSessionId,
+          launchId: binding.launchId,
           harnessHandleId: binding.harnessHandleId,
           harnessInstanceId: binding.harnessInstanceId,
           harnessBindingRef: binding.harnessBindingRef,
@@ -5934,9 +5931,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
                     claimedAt,
                   }
                 : undefined,
-              binding.agentSessionId === loginDeparture?.agentSessionId
-                ? loginDeparture.observation
-                : undefined
+              binding.launchId === loginDeparture?.launchId ? loginDeparture.observation : undefined
             );
           } catch (error) {
             const unknownClose = this.readNanoHost(({ sqlite }) =>
@@ -5946,13 +5941,13 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
                WHERE harness_instance_id = ? AND harness_binding_ref = ?
                  AND operation = 'session.close' AND operation_state = 'unknown'
                  AND operation_id IS NOT NULL
-                 AND json_extract(command_body_json, '$.agentSessionId') = ?
+                 AND json_extract(command_body_json, '$.launchId') = ?
                  AND json_extract(command_body_json, '$.harnessHandleId') = ?`
                 )
                 .get(
                   binding.harnessInstanceId,
                   binding.harnessBindingRef,
-                  binding.agentSessionId,
+                  binding.launchId,
                   binding.harnessHandleId
                 )
             );
@@ -5965,7 +5960,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
           }
           for (const sharedHarness of this.sharedHarnesses.values()) {
             if (sharedHarness.harnessInstanceId === binding.harnessInstanceId) {
-              sharedHarness.bindings.delete(binding.agentSessionId);
+              sharedHarness.bindings.delete(binding.launchId);
             }
           }
         }
@@ -5990,7 +5985,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
                 workspaceId: environmentPackage.scope.workspaceId,
                 threadId: environmentPackage.scope.threadId,
                 turnId: environmentPackage.scope.turnId,
-                agentSessionId: environmentPackage.scope.agentSessionId,
+                launchId: environmentPackage.scope.launchId,
               }
             : undefined
         );
@@ -6717,7 +6712,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
                 ...(selectedChoice.adjudicatedThreadIds
                   ? { adjudicatedThreadIds: selectedChoice.adjudicatedThreadIds }
                   : {}),
-                agentSessionId: environmentPackage.scope.agentSessionId,
+                launchId: environmentPackage.scope.launchId,
                 authorizeContributor,
                 expectedRevision: selectedChoice.expectedRevision,
                 ...(selectedChoice.goalId === undefined ? {} : { goalId: selectedChoice.goalId }),
@@ -6740,7 +6735,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
           : await createAndReserveWorkerStorageAttachment(
               this.coreDb,
               {
-                agentSessionId: environmentPackage.scope.agentSessionId,
+                launchId: environmentPackage.scope.launchId,
                 authorizeContributor,
                 deploymentId: identity.deploymentId,
                 storageRef,
@@ -6891,11 +6886,11 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       };
     }
     const privateIdentity = createHash('sha256')
-      .update(`${sharedHarness.harnessInstanceId}\0${environmentPackage.scope.agentSessionId}`)
+      .update(`${sharedHarness.harnessInstanceId}\0${environmentPackage.scope.launchId}`)
       .digest('hex')
       .slice(0, 24);
     const harnessHandleId = `session-binding-${privateIdentity}`;
-    const existingBinding = sharedHarness.bindings.get(environmentPackage.scope.agentSessionId);
+    const existingBinding = sharedHarness.bindings.get(environmentPackage.scope.launchId);
     if (
       existingBinding &&
       (existingBinding.bindingCompatibilityKey !== bindingCompatibilityKey ||
@@ -7135,17 +7130,12 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
     const pendingImports = session.pendingImports;
     session.pendingImports = [];
     for (const file of pendingImports) await this.importPreparedReference(session, file);
-    let binding = session.sharedHarness.bindings.get(
-      session.environmentPackage.scope.agentSessionId
-    );
+    let binding = session.sharedHarness.bindings.get(session.environmentPackage.scope.launchId);
     const opensNewBinding = !binding;
     let workspaceGitBaseline: unknown;
     if (!binding) {
       for (const mount of session.sharedHarness.sandbox.credentialMounts?.values() ?? []) {
-        if (
-          mount.holder !== null &&
-          mount.holder !== session.environmentPackage.scope.agentSessionId
-        )
+        if (mount.holder !== null && mount.holder !== session.environmentPackage.scope.launchId)
           throw new Error('NanoHost cannot open a child over a predecessor credential mount.');
       }
       // A resumed open must accept a ready proof, so the recorder is required before that dispatch; a new conversation may stay pending and is checked only once a ready digest is accepted.
@@ -7174,7 +7164,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       if (
         login?.referenceId != null &&
         this.readNanoHost((native) => readNanoHostThreadHandleLaunch(native, receiver))
-          ?.agentSessionId !== session.environmentPackage.scope.agentSessionId
+          ?.launchId !== session.environmentPackage.scope.launchId
       )
         throw new WorkerGovernanceCapacityUnavailableError(
           'The active Thread Login has no current native binding; inspection is required.'
@@ -7188,7 +7178,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
             }
           : undefined,
         bindingCompatibilityKey: session.bindingCompatibilityKey,
-        agentSessionId: session.environmentPackage.scope.agentSessionId,
+        launchId: session.environmentPackage.scope.launchId,
         harnessHandleId: session.harnessHandleId,
         effectiveSetupGeneration: 1,
         harnessInstanceId: session.harnessInstanceId,
@@ -7198,13 +7188,13 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       });
       const retainedBinding = this.readNanoHost(({ sqlite }) =>
         drizzle(sqlite).get(sql`SELECT runtime_env_check_versions_json AS versions
-        FROM harness_handles WHERE harness_handle_id=${session.harnessHandleId} AND harness_instance_id=${session.harnessInstanceId} AND agent_session_id=${session.environmentPackage.scope.agentSessionId}`)
+        FROM harness_handles WHERE harness_handle_id=${session.harnessHandleId} AND harness_instance_id=${session.harnessInstanceId} AND launch_id=${session.environmentPackage.scope.launchId}`)
       ) as { versions: string | null } | undefined;
       if (!retainedBinding) throw new Error('Original credential binding lineage is unavailable.');
       await initializeNanoHostRuntimeCheckVersions(this.harnessWriter(), {
         harnessHandleId: session.harnessHandleId,
         harnessInstanceId: session.harnessInstanceId,
-        agentSessionId: session.environmentPackage.scope.agentSessionId,
+        launchId: session.environmentPackage.scope.launchId,
         expectedVersionsJson: retainedBinding.versions,
         versions: session.runtimeCheckVersions,
       });
@@ -7227,7 +7217,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
               maxActiveTurns: session.sharedHarness.maxActiveTurns,
               nativeEnvironment: session.environmentPackage.runtime.environment?.values,
               bindingCompatibilityKey: session.bindingCompatibilityKey,
-              agentSessionId: session.environmentPackage.scope.agentSessionId,
+              launchId: session.environmentPackage.scope.launchId,
               harnessHandleId: session.harnessHandleId,
               effectiveSetupGeneration: 1,
               resume: session.nativeResume,
@@ -7266,7 +7256,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
         nextTurnSequence: 0,
         runtimeCredentialValues: session.runtimeCredentialValues,
       };
-      session.sharedHarness.bindings.set(session.environmentPackage.scope.agentSessionId, binding);
+      session.sharedHarness.bindings.set(session.environmentPackage.scope.launchId, binding);
       if (binding.nativeHandleDigest !== null) {
         await this.recordAcceptedNativeHandleDigest(session, binding.nativeHandleDigest);
       }
@@ -7298,7 +7288,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
             session,
             'session.inspect',
             {
-              agentSessionId: session.environmentPackage.scope.agentSessionId,
+              launchId: session.environmentPackage.scope.launchId,
               harnessHandleId: session.harnessHandleId,
             },
             undefined,
@@ -7337,7 +7327,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       scope.workspaceId !== context.workspaceId ||
       scope.threadId !== context.threadId ||
       scope.turnId !== context.turnId ||
-      scope.agentSessionId !== context.agentSessionId ||
+      scope.launchId !== context.launchId ||
       session.harnessHandleId !== context.harnessHandleId ||
       session.identity.runtimeTargetId !== context.runtimeTargetId ||
       session.attemptId !== context.leaseId ||
@@ -7443,7 +7433,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
         receipt.revocationStatus !== 'active' ||
         receipt.planId !== binding.planId ||
         receipt.grantId !== binding.grantId ||
-        receipt.agentSessionId !== session.environmentPackage.scope.agentSessionId
+        receipt.launchId !== session.environmentPackage.scope.launchId
       )
         throw new Error('Provider canonical receipt is incomplete.');
     }
@@ -7588,9 +7578,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
     if (!session.runtimeCredentialValues)
       throw new Error('Credential comparison owner is unavailable.');
     session.runtimeCredentialValues[prepared.targetPath] = credentialValue;
-    const resident = session.sharedHarness.bindings.get(
-      session.environmentPackage.scope.agentSessionId
-    );
+    const resident = session.sharedHarness.bindings.get(session.environmentPackage.scope.launchId);
     if (resident) resident.runtimeCredentialValues = session.runtimeCredentialValues;
     assertCurrentWorkerCredentialAuthority(this.coreDb, session.environmentPackage);
     const mount = session.sharedHarness.sandbox.credentialMounts?.get(prepared.targetPath);
@@ -7614,7 +7602,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
     if (!proof) throw new Error('Placement credential protection is unproved.');
     if (mount) {
       mount.currentReceiptHash = priorHash ? sha256Hex(receiptId) : mount.initialReceiptHash;
-      mount.holder = session.environmentPackage.scope.agentSessionId;
+      mount.holder = session.environmentPackage.scope.launchId;
       mount.receiptId = receiptId;
     }
     session.credentialReceipts.push(proof);
@@ -7730,7 +7718,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       const row = this.readNanoHost(({ sqlite }) =>
         drizzle(sqlite).get(sql`SELECT schema_version AS schemaVersion,
         runtime_env_check_versions_json AS versions FROM harness_handles
-        WHERE harness_handle_id=${session.harnessHandleId} AND harness_instance_id=${session.harnessInstanceId} AND agent_session_id=${session.environmentPackage.scope.agentSessionId}`)
+        WHERE harness_handle_id=${session.harnessHandleId} AND harness_instance_id=${session.harnessInstanceId} AND launch_id=${session.environmentPackage.scope.launchId}`)
       ) as { schemaVersion: unknown; versions: string } | undefined;
       if (!row) throw new Error('Original credential binding lineage is unavailable.');
       readRetainedV1(row, () => row);
@@ -7748,7 +7736,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       if (
         mount &&
         (mount.currentReceiptHash === null ||
-          mount.holder !== session.environmentPackage.scope.agentSessionId)
+          mount.holder !== session.environmentPackage.scope.launchId)
       )
         throw new Error('Credential replacement has no current mount custody.');
       const address =
@@ -7780,7 +7768,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       await appendNanoHostRuntimeCheckVersion(this.harnessWriter(), {
         harnessHandleId: session.harnessHandleId,
         harnessInstanceId: session.harnessInstanceId,
-        agentSessionId: session.environmentPackage.scope.agentSessionId,
+        launchId: session.environmentPackage.scope.launchId,
         expectedVersionsJson: row.versions,
         version,
       });
@@ -7789,9 +7777,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
         input.credentialValue;
       session.runtimeCredentialValues = values;
       session.runtimeCheckVersions = versions;
-      const binding = session.sharedHarness.bindings.get(
-        session.environmentPackage.scope.agentSessionId
-      );
+      const binding = session.sharedHarness.bindings.get(session.environmentPackage.scope.launchId);
       if (binding) binding.runtimeCredentialValues = values;
       const proof = await this.importPreparedReference(
         session,
@@ -7839,7 +7825,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
         commandInputHash(inputCorrelation(input)) ||
       !anchor ||
       anchor.packageSnapshotId !== input.inputRef ||
-      anchor.agentSessionId !== attempt.agentSessionId ||
+      anchor.launchId !== attempt.launchId ||
       anchor.workspaceId !== attempt.workspaceId ||
       anchor.threadId !== attempt.threadId
     )
@@ -7871,7 +7857,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
         : plan.injectionVisibility !== 'backend-provider' ||
           plan.targetEnvVarName !== declaration.provider.credentialKey) ||
       receipt?.planId !== plan.planId ||
-      receipt.agentSessionId !== attempt.agentSessionId
+      receipt.launchId !== attempt.launchId
     )
       throw new Error('Credential revocation contradicts its exact binding.');
     await drainNanoHostSandboxAdmission(this.harnessWriter(), {
@@ -7910,7 +7896,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
     );
     if (
       session.attemptId !== attempt.attemptId ||
-      session.environmentPackage.scope.agentSessionId !== attempt.agentSessionId
+      session.environmentPackage.scope.launchId !== attempt.launchId
     )
       throw new Error('Native submit binding contradicts its attempt.');
     this.requireDurableHarnessHandleProvenance(session.environmentPackage, attempt.attemptId);
@@ -7940,7 +7926,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
         baselinePackage.scope.workspaceId !== baseline.workspaceId ||
         baselinePackage.scope.threadId !== baseline.threadId ||
         baselinePackage.scope.turnId !== baseline.turnId ||
-        baselinePackage.scope.agentSessionId !== baseline.agentSessionId
+        baselinePackage.scope.launchId !== baseline.launchId
       ) {
         throw new Error(
           'Native submit lacks accepted baseline provenance; explicit reconciliation is required.'
@@ -7957,11 +7943,9 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
     } finally {
       workspaceDb.sqlite.close();
     }
-    const binding = session.sharedHarness.bindings.get(
-      session.environmentPackage.scope.agentSessionId
-    );
+    const binding = session.sharedHarness.bindings.get(session.environmentPackage.scope.launchId);
     if (!binding) throw new Error('Native submit has no prepared AgentSession binding.');
-    const inputPaths = workerSessionInputPaths(session.environmentPackage.scope.agentSessionId);
+    const inputPaths = workerSessionInputPaths(session.environmentPackage.scope.launchId);
     const native = this.nanoHostOwner ? null : this.readSubmittedAttempt(session.attemptId);
     const livenessDeadline = native?.heartbeatDeadline ?? nanoHostStartupDeadline(attempt);
     const observedAt = new Date().toISOString();
@@ -8009,7 +7993,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       async () => {
         const started = await this.queueAndWaitForHarnessOperation(session, 'turn.start', {
           aepRef: inputPaths.packagePath,
-          agentSessionId: session.environmentPackage.scope.agentSessionId,
+          launchId: session.environmentPackage.scope.launchId,
           harnessHandleId: session.harnessHandleId,
           contextPackageId: `ctxpkg_${session.environmentPackage.scope.turnId}`,
           contextRef: inputPaths.contextRoot,
@@ -8071,9 +8055,9 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
         JOIN sandbox_runtime_records s ON s.sandbox_runtime_id = h.sandbox_runtime_id
         JOIN nanohost_runtime_targets r ON r.target_id = s.runtime_target_id
         JOIN worker_backend_sessions w ON w.attempt_id = b.occupied_attempt_id
-        WHERE b.agent_session_id = ${attempt.agentSessionId} AND b.occupied_attempt_id = ${attempt.attemptId} AND b.occupied_turn_id = ${attempt.turnId}
+        WHERE b.launch_id = ${attempt.launchId} AND b.occupied_attempt_id = ${attempt.attemptId} AND b.occupied_turn_id = ${attempt.turnId}
           AND b.workspace_id = ${attempt.workspaceId} AND b.thread_id = ${attempt.threadId} AND b.occupied_turn_id IS NOT NULL
-          AND w.package_snapshot_id = ${attempt.inputRef} AND w.agent_session_id = b.agent_session_id
+          AND w.package_snapshot_id = ${attempt.inputRef} AND w.launch_id = b.launch_id
           AND w.workspace_id = b.workspace_id AND w.thread_id = b.thread_id AND w.turn_id = b.occupied_turn_id
           AND s.runtime_target_id = ${anchor.runtimeTargetId} AND s.origin_physical_epoch = ${anchor.originPhysicalEpoch}
           AND r.physical_epoch = s.origin_physical_epoch AND r.ready = 1
@@ -8086,9 +8070,9 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       !!anchor &&
       nanoHostIncarnationIdFromBackendSessionId(anchor.backendSessionId) === native.incarnationId;
     const final =
-      attempt.agentSessionId && attempt.inputRef
+      attempt.launchId && attempt.inputRef
         ? this.readAcceptedFinal({
-            agentSessionId: attempt.agentSessionId,
+            launchId: attempt.launchId,
             packageSnapshotId: attempt.inputRef,
             requestId: requireSchedulerExecutionAttemptAdmissionContext(
               this.coreDb,
@@ -8194,7 +8178,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
             const pkg = findNamedAgentEnvironmentPackageSnapshot(
               workspace,
               attempt.workspaceId,
-              anchor.agentSessionId,
+              anchor.launchId,
               anchor.packageSnapshotId
             );
             return pkg &&
@@ -8279,7 +8263,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       b.occupied_turn_id AS turnId, b.occupied_attempt_id AS attemptId, h.lifecycle_state AS harnessState,
       h.drain_state AS drainState, s.cleanup_state AS sandboxCleanup
       FROM harness_residency b JOIN harness_instance_records h ON h.harness_instance_id = b.harness_instance_id
-      JOIN sandbox_runtime_records s ON s.sandbox_runtime_id = h.sandbox_runtime_id WHERE b.agent_session_id = ${attempt.agentSessionId}`)
+      JOIN sandbox_runtime_records s ON s.sandbox_runtime_id = h.sandbox_runtime_id WHERE b.launch_id = ${attempt.launchId}`)
     ) as
       | {
           endedAt: string | null;
@@ -8333,7 +8317,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       CASE WHEN length(CAST(h.result_json AS BLOB))<=65536 THEN h.result_json ELSE NULL END AS result,
       h.result_json IS NOT NULL AS hasResult
       FROM harness_residency b JOIN harness_instance_records h ON h.harness_instance_id=b.harness_instance_id
-      WHERE b.harness_handle_id=${session.harnessHandleId} AND b.harness_instance_id=${session.harnessInstanceId} AND b.agent_session_id=${session.environmentPackage.scope.agentSessionId}
+      WHERE b.harness_handle_id=${session.harnessHandleId} AND b.harness_instance_id=${session.harnessInstanceId} AND b.launch_id=${session.environmentPackage.scope.launchId}
         AND b.workspace_id=${target.workspaceId} AND b.thread_id=${target.threadId} AND b.occupied_turn_id=${target.turnId} AND b.occupied_attempt_id=${session.attemptId} AND b.occupied_turn_id IS NOT NULL`)
     ) as
       | {
@@ -8373,7 +8357,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
         session.environmentPackage.scope.workspaceId !== target.workspaceId ||
         session.environmentPackage.scope.threadId !== target.threadId ||
         session.environmentPackage.scope.turnId !== target.turnId ||
-        (session.sharedHarness.bindings.get(session.environmentPackage.scope.agentSessionId)
+        (session.sharedHarness.bindings.get(session.environmentPackage.scope.launchId)
           ?.nextTurnSequence ?? 0) < 1
       )
         return unavailable;
@@ -8466,9 +8450,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       throw new OperationError('steer_busy', 'The worker Harness operation slot is occupied.', 409);
     await this.withHarnessOperationSlot(session.harnessInstanceId, async () => {
       await assertCurrent();
-      const binding = session.sharedHarness.bindings.get(
-        session.environmentPackage.scope.agentSessionId
-      );
+      const binding = session.sharedHarness.bindings.get(session.environmentPackage.scope.launchId);
       if (!binding || binding.nextTurnSequence < 1)
         throw new OperationError(
           'steer_target_stale',
@@ -8477,7 +8459,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
         );
       const body = {
         ...target,
-        agentSessionId: session.environmentPackage.scope.agentSessionId,
+        launchId: session.environmentPackage.scope.launchId,
         harnessHandleId: session.harnessHandleId,
         leaseId: session.attemptId,
         packageSnapshotId,
@@ -8510,7 +8492,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
   public async interruptTurn(packageSnapshotId: string): Promise<void> {
     const session = this.requireSession(packageSnapshotId);
     const body = {
-      agentSessionId: session.environmentPackage.scope.agentSessionId,
+      launchId: session.environmentPackage.scope.launchId,
       harnessHandleId: session.harnessHandleId,
       leaseId: session.attemptId,
       purpose: 'interrupt',
@@ -8552,7 +8534,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
     const session = this.requireSession(packageSnapshotId);
     session.recordNativeHandleDigest = record;
     const digest = session.sharedHarness.bindings.get(
-      session.environmentPackage.scope.agentSessionId
+      session.environmentPackage.scope.launchId
     )?.nativeHandleDigest;
     // A warm handle before T1 belongs to the preceding run. BIND reports it after admission.
     if (digest && (session.turnStarted || session.runAdmission)) {
@@ -8613,7 +8595,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
     );
     const session = this.requireSession(lineage.packageSnapshotId);
     const scope = session.environmentPackage.scope;
-    const resident = session.sharedHarness.bindings.get(scope.agentSessionId);
+    const resident = session.sharedHarness.bindings.get(scope.launchId);
     const comparison = session.runtimeCredentialValues;
     const receipt = getVaultInjectionReceipt(this.coreDb, receiptId);
     if (
@@ -8621,13 +8603,13 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       !resident ||
       values.length === 0 ||
       session.environmentPackage.snapshotId !== lineage.packageSnapshotId ||
-      scope.agentSessionId !== lineage.agentSessionId ||
+      scope.launchId !== lineage.launchId ||
       scope.threadId !== lineage.threadId ||
       scope.workspaceId !== lineage.workspaceId ||
       scope.turnId !== lineage.turnId ||
       final ||
       !receipt ||
-      receipt.agentSessionId !== scope.agentSessionId ||
+      receipt.launchId !== scope.launchId ||
       !receipt.backendSummary.startsWith('credential-helper:') ||
       !receipt.backendSummary.endsWith(':get-produced')
     ) {
@@ -8716,7 +8698,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
         purpose: 'artifact-submission',
         submissionRequestId: input.requestId,
         turnId: scope.turnId,
-        agentSessionId: scope.agentSessionId,
+        launchId: scope.launchId,
         maxByteLength: input.maxByteLength,
         presence: 'optional',
         relativePath,
@@ -8922,7 +8904,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
         .filter(
           (lease) =>
             lease.attemptId === session.attemptId &&
-            lease.agentSessionId === scope.agentSessionId &&
+            lease.launchId === scope.launchId &&
             lease.inputRef === session.environmentPackage.snapshotId
         )
         .filter((attempt) => !isSchedulerExecutionBusyRefusal(attempt));
@@ -8989,7 +8971,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       () =>
         this.readNanoHost(({ sqlite }) =>
           drizzle(sqlite).get(
-            sql`SELECT schema_version AS schemaVersion, runtime_env_check_versions_json AS versions FROM harness_handles WHERE harness_handle_id = ${session.harnessHandleId} AND harness_instance_id = ${session.harnessInstanceId} AND agent_session_id = ${session.environmentPackage.scope.agentSessionId} AND workspace_id = ${session.environmentPackage.scope.workspaceId} AND thread_id = ${session.environmentPackage.scope.threadId}`
+            sql`SELECT schema_version AS schemaVersion, runtime_env_check_versions_json AS versions FROM harness_handles WHERE harness_handle_id = ${session.harnessHandleId} AND harness_instance_id = ${session.harnessInstanceId} AND launch_id = ${session.environmentPackage.scope.launchId} AND workspace_id = ${session.environmentPackage.scope.workspaceId} AND thread_id = ${session.environmentPackage.scope.threadId}`
           )
         ),
       signal
@@ -9039,10 +9021,10 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
         cached === null &&
         this.coreDb.sqlite
           .prepare(
-            `SELECT 1 FROM vault_injection_receipts WHERE agent_session_id = ?
+            `SELECT 1 FROM vault_injection_receipts WHERE launch_id = ?
          AND backend_summary LIKE 'credential-helper:%:get-produced' LIMIT 1`
           )
-          .get(consumer.scope.agentSessionId)
+          .get(consumer.scope.launchId)
       )
         throw new Error('Helper comparison evidence is unavailable.');
       // Native evidence can wait behind withdrawal; reuse the original complete deciding read.
@@ -9105,7 +9087,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
           declarations.length !== 1 ||
           original.scope.workspaceId !== consumer.scope.workspaceId ||
           original.scope.threadId !== consumer.scope.threadId ||
-          original.scope.agentSessionId !== consumer.scope.agentSessionId ||
+          original.scope.launchId !== consumer.scope.launchId ||
           original.agent.agentId !== consumer.agent.agentId
         )
           throw new Error('Original Vault injection package does not own this binding.');
@@ -9114,7 +9096,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
           !receipt ||
           receipt.planId !== item.planId ||
           receipt.grantId !== item.grantId ||
-          receipt.agentSessionId !== consumer.scope.agentSessionId ||
+          receipt.launchId !== consumer.scope.launchId ||
           receipt.capabilityCallId !== null ||
           receipt.revocationStatus !==
             (file && generation < generations.length - 1 ? 'revoked' : 'active') ||
@@ -9191,7 +9173,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
                     ? { workspaceId: consumer.scope.workspaceId }
                     : { consumerWorkspaceId: consumer.scope.workspaceId }),
                   actor: consumer.scope.triggerActor,
-                  agentSessionId: consumer.scope.agentSessionId,
+                  launchId: consumer.scope.launchId,
                   grantId: item.grantId,
                   planId: item.planId,
                   receiptId: item.receiptId,
@@ -9269,7 +9251,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       sandboxId: session.sharedHarness.sandbox.sandboxId,
       workSlot: packageWorkerStorageWorkSlotRef(session.environmentPackage),
       collectionId,
-      agentSessionId: session.environmentPackage.scope.agentSessionId,
+      launchId: session.environmentPackage.scope.launchId,
       threadId: session.environmentPackage.scope.threadId,
       turnId: session.environmentPackage.scope.turnId,
       packageSnapshotId: session.environmentPackage.snapshotId,
@@ -9289,7 +9271,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
             sqlite
           ).get(sql`SELECT inference_loopback_credential_digest AS inference, capability_loopback_credential_digest AS capability
          FROM harness_handles WHERE harness_handle_id = ${session.harnessHandleId}
-           AND harness_instance_id = ${session.harnessInstanceId} AND agent_session_id = ${session.environmentPackage.scope.agentSessionId} AND workspace_id = ${session.environmentPackage.scope.workspaceId} AND thread_id = ${session.environmentPackage.scope.threadId}`)
+           AND harness_instance_id = ${session.harnessInstanceId} AND launch_id = ${session.environmentPackage.scope.launchId} AND workspace_id = ${session.environmentPackage.scope.workspaceId} AND thread_id = ${session.environmentPackage.scope.threadId}`)
         ),
       signal
     )) as { inference: string | null; capability: string | null } | undefined;
@@ -9377,7 +9359,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
           const previous = this.readNanoHost(({ sqlite }) =>
             drizzle(sqlite).get<{ attemptId: string; packageSnapshotId: string }>(sql`
               SELECT attempt_id AS attemptId, package_snapshot_id AS packageSnapshotId
-              FROM worker_backend_sessions w WHERE agent_session_id=${identity.agentSessionId}
+              FROM worker_backend_sessions w WHERE launch_id=${identity.launchId}
                 AND package_snapshot_id<>${identity.packageSnapshotId}
                 AND sandbox_binding_ref=${sandbox.sandboxBindingRef}
                 AND runtime_target_id=${sandbox.runtimeTargetId}
@@ -9535,7 +9517,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
                 {
                   harnessBindingRef: session.harnessBindingRef,
                   harnessInstanceId: session.harnessInstanceId,
-                  agentSessionId: session.environmentPackage.scope.agentSessionId,
+                  launchId: session.environmentPackage.scope.launchId,
                   harnessHandleId: session.harnessHandleId,
                   attemptId: session.attemptId,
                   sandboxBindingRef: session.sharedHarness.sandbox.sandboxBindingRef,
@@ -9686,7 +9668,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       anchor.workspaceId !== attempt.workspaceId ||
       anchor.threadId !== attempt.threadId ||
       anchor.turnId !== attempt.turnId ||
-      anchor.agentSessionId !== attempt.agentSessionId ||
+      anchor.launchId !== attempt.launchId ||
       anchor.packageSnapshotId !== attempt.inputRef ||
       anchor.sandboxBindingRef !== attempt.bindingRef ||
       anchor.originPhysicalEpoch !== originPhysicalEpoch ||
@@ -9713,7 +9695,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       environmentPackage.scope.workspaceId !== anchor.workspaceId ||
       environmentPackage.scope.threadId !== anchor.threadId ||
       environmentPackage.scope.turnId !== anchor.turnId ||
-      environmentPackage.scope.agentSessionId !== anchor.agentSessionId ||
+      environmentPackage.scope.launchId !== anchor.launchId ||
       environmentPackage.snapshotId !== anchor.packageSnapshotId ||
       !isDeepStrictEqual(environmentPackage.scope.triggerActor, admission.triggerActor)
     )
@@ -9795,7 +9777,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
         actor: environmentPackage.scope.triggerActor,
         inputRefs: [
           anchor.packageSnapshotId,
-          anchor.agentSessionId,
+          anchor.launchId,
           anchor.sandboxBindingRef,
           resident.sandboxBindingRef,
           originPhysicalEpoch,
@@ -9838,7 +9820,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
         workspaceId: environmentPackage.scope.workspaceId,
         threadId: environmentPackage.scope.threadId,
         turnId: environmentPackage.scope.turnId,
-        agentSessionId: environmentPackage.scope.agentSessionId,
+        launchId: environmentPackage.scope.launchId,
         triggerActor: environmentPackage.scope.triggerActor,
         snapshotId: environmentPackage.snapshotId,
       },
@@ -10124,7 +10106,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
               FROM harness_residency b JOIN harness_instance_records h
                 ON h.harness_instance_id=b.harness_instance_id
               JOIN sandbox_runtime_records s ON s.sandbox_runtime_id=h.sandbox_runtime_id
-              WHERE b.agent_session_id=${anchor.agentSessionId} AND b.workspace_id=${anchor.workspaceId} AND b.thread_id=${anchor.threadId}
+              WHERE b.launch_id=${anchor.launchId} AND b.workspace_id=${anchor.workspaceId} AND b.thread_id=${anchor.threadId}
                 AND s.runtime_target_id=${identity.runtimeTargetId} AND s.origin_physical_epoch=${originPhysicalEpoch}
                 AND s.sandbox_binding_ref=${cleanupTarget.sandboxBindingRef} AND b.run_occurrence_id=${other.attemptId} AND b.run_end_at IS NOT NULL
                 AND b.cleanup_state='clean' AND b.occupied_turn_id IS NULL
@@ -10136,13 +10118,13 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
               anchor &&
               live?.attemptId === other.attemptId &&
               live.terminalInspectionComplete &&
-              !live.sharedHarness.bindings.has(anchor.agentSessionId);
+              !live.sharedHarness.bindings.has(anchor.launchId);
             if (
               !anchor ||
               !isDeepStrictEqual(anchor, collected.get(other.attemptId)) ||
               sibling.phase !== 'closing' ||
               sibling.inputRef !== anchor.packageSnapshotId ||
-              sibling.agentSessionId !== anchor.agentSessionId ||
+              sibling.launchId !== anchor.launchId ||
               sibling.turnId !== anchor.turnId ||
               sibling.workspaceId !== anchor.workspaceId ||
               sibling.threadId !== anchor.threadId ||
@@ -10163,7 +10145,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
           (!cleanup && live.phase !== 'open') ||
           (workspaceScope ? live.phase === 'closed' : live.phase !== 'closed' && !refusalFence()) ||
           live.backendId !== attempt.backendId ||
-          live.agentSessionId !== attempt.agentSessionId ||
+          live.launchId !== attempt.launchId ||
           live.workspaceId !== attempt.workspaceId ||
           live.threadId !== attempt.threadId ||
           live.turnId !== attempt.turnId ||
@@ -10215,7 +10197,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
                 native.liveStorage.attachmentGeneration !== pin.attachment.attachmentGeneration ||
                 native.liveStorage.workspaceId !== attempt.workspaceId ||
                 native.liveStorage.runtimeTargetId !== identity.runtimeTargetId ||
-                native.liveStorage.currentAgentSessionId !== identity.agentSessionId ||
+                native.liveStorage.reservationLaunchId !== identity.launchId ||
                 native.liveStorage.currentThreadId !== attempt.threadId)
           )
             throw new Error('NanoHost Create has no matching atomic original reservation pin.');
@@ -10613,7 +10595,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
     identity: WorkerGovernanceBackendSessionIdentity
   ): boolean {
     return (
-      anchor.agentSessionId === identity.agentSessionId &&
+      anchor.launchId === identity.launchId &&
       anchor.backendKind === identity.backendKind &&
       anchor.backendSessionId === identity.backendSessionId &&
       anchor.deploymentId === identity.deploymentId &&
@@ -10721,7 +10703,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
     anchor: WorkerBackendSessionRecord
   ): WorkerGovernanceBackendSessionIdentity {
     return {
-      agentSessionId: anchor.agentSessionId,
+      launchId: anchor.launchId,
       backendKind: 'openshell',
       backendSessionId: anchor.backendSessionId,
       deploymentId: anchor.deploymentId,
@@ -10773,7 +10755,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
        JOIN harness_instance_records h ON h.harness_instance_id = b.harness_instance_id
        JOIN sandbox_runtime_records s ON s.sandbox_runtime_id = h.sandbox_runtime_id
        JOIN nanohost_runtime_targets t ON t.target_id = s.runtime_target_id
-       WHERE b.agent_session_id = ${environmentPackage.scope.agentSessionId}`)
+       WHERE b.launch_id = ${environmentPackage.scope.launchId}`)
     ) as
       | {
           harnessHandleId: string;
@@ -10797,7 +10779,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
     const lease = this.coreDb.sqlite
       .prepare(
         `SELECT workspace_id AS workspaceId, thread_id AS threadId, turn_id AS turnId,
-              agent_session_id AS agentSessionId, input_ref AS inputRef,
+              launch_id AS launchId, input_ref AS inputRef,
               binding_ref AS bindingRef
        FROM scheduler_execution_attempts WHERE attempt_id = ?`
       )
@@ -10806,7 +10788,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
           workspaceId: string;
           threadId: string;
           turnId: string;
-          agentSessionId: string;
+          launchId: string;
           inputRef: string;
           bindingRef: string;
         }
@@ -10819,7 +10801,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       failedCheck
     ) => {
       throw new WorkerNativeProofValidationError(failedCheck, {
-        proofAgentSessionId: scope.agentSessionId,
+        proofLaunchId: scope.launchId,
         packageSnapshotId: environmentPackage.snapshotId,
         attemptId: attemptId,
         originPhysicalEpoch:
@@ -10853,15 +10835,13 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       reject('package-binding-lineage/anchor-workspace');
     if (anchor.threadId !== scope.threadId) reject('package-binding-lineage/anchor-thread');
     if (anchor.turnId !== scope.turnId) reject('package-binding-lineage/anchor-turn');
-    if (anchor.agentSessionId !== scope.agentSessionId)
-      reject('package-binding-lineage/anchor-agent-session');
+    if (anchor.launchId !== scope.launchId) reject('package-binding-lineage/anchor-agent-session');
     if (anchor.packageSnapshotId !== environmentPackage.snapshotId)
       reject('package-binding-lineage/anchor-snapshot');
     if (lease.workspaceId !== scope.workspaceId) reject('package-binding-lineage/lease-workspace');
     if (lease.threadId !== scope.threadId) reject('package-binding-lineage/lease-thread');
     if (lease.turnId !== scope.turnId) reject('package-binding-lineage/lease-turn');
-    if (lease.agentSessionId !== scope.agentSessionId)
-      reject('package-binding-lineage/lease-agent-session');
+    if (lease.launchId !== scope.launchId) reject('package-binding-lineage/lease-agent-session');
     if (lease.inputRef !== environmentPackage.snapshotId)
       reject('package-binding-lineage/lease-snapshot');
     if (lease.bindingRef !== anchor.sandboxBindingRef)
@@ -10934,11 +10914,11 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
           a.turn_id AS turnId, a.package_snapshot_id AS packageSnapshotId,
           a.sandbox_binding_ref AS sandboxBindingRef, a.runtime_target_id AS runtimeTargetId,
           a.origin_physical_epoch AS originPhysicalEpoch FROM participant_launches p
-          JOIN worker_backend_sessions a ON a.attempt_id=p.run_occurrence_id AND a.attempt_id=p.attempt_id AND a.workspace_id=p.workspace_id AND a.thread_id=p.thread_id AND a.turn_id=p.turn_id AND a.agent_session_id=p.agent_session_id
+          JOIN worker_backend_sessions a ON a.attempt_id=p.run_occurrence_id AND a.attempt_id=p.attempt_id AND a.workspace_id=p.workspace_id AND a.thread_id=p.thread_id AND a.turn_id=p.turn_id AND a.launch_id=p.launch_id
           JOIN sandbox_runtime_records s ON s.sandbox_runtime_id=p.sandbox_incarnation AND s.sandbox_binding_ref=a.sandbox_binding_ref
           AND s.runtime_target_id=a.runtime_target_id AND s.origin_physical_epoch=a.origin_physical_epoch
           WHERE p.harness_handle_id=${inspection.harnessHandleId} AND p.harness_instance_id=${inspection.harnessInstanceId}
-          AND p.agent_session_id=${inspection.agentSessionId} AND p.state IN ('claimed','closing')
+          AND p.launch_id=${inspection.launchId} AND p.state IN ('claimed','closing')
           LIMIT 2`);
       const anchor = anchors[0];
       if (
@@ -11024,7 +11004,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
     }
     if (
       !report ||
-      report.launchId !== inspection.agentSessionId ||
+      report.launchId !== inspection.launchId ||
       report.nativeHandleDigest !== inspection.nativeHandleDigest ||
       (workSlotRef !== undefined && report.retainedStorage.workSlotRef !== workSlotRef)
     )
@@ -11076,7 +11056,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       retirement ? historical : undefined
     );
     const diagnostic = {
-      proofAgentSessionId: environmentPackage.scope.agentSessionId,
+      proofLaunchId: environmentPackage.scope.launchId,
       packageSnapshotId: environmentPackage.snapshotId,
       attemptId: attemptId,
       originPhysicalEpoch: attachment.anchor.originPhysicalEpoch,
@@ -11089,7 +11069,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       attachment.harnessCompatibilityKey !== inspection.harnessCompatibilityKey ||
       attachment.nativeHandleState !== 'ready' ||
       attachment.nativeHandleDigest !== digest ||
-      environmentPackage.scope.agentSessionId !== inspection.agentSessionId
+      environmentPackage.scope.launchId !== inspection.launchId
     ) {
       throw new WorkerNativeProofValidationError('accepted-ready-binding', diagnostic);
     }
@@ -11175,7 +11155,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
         retainedStorage: { storageRef: string; workSlotRef: string; attachmentGeneration: number }
       ) =>
         this.recordNativeHandleDigest(
-          inspection.agentSessionId,
+          inspection.launchId,
           digest,
           retainedStorage,
           diagnostic.packageSnapshotId
@@ -11188,7 +11168,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       liveSession.recordNativeHandleDigest = recorder;
       // The durable result may precede the volatile cache handoff; record exactly the inspected proof.
       await this.recordAcceptedNativeHandleDigest(liveSession, digest);
-      const cachedBinding = liveSession.sharedHarness.bindings.get(inspection.agentSessionId);
+      const cachedBinding = liveSession.sharedHarness.bindings.get(inspection.launchId);
       if (cachedBinding?.harnessHandleId === inspection.harnessHandleId) {
         cachedBinding.nativeHandleDigest = digest;
       }
@@ -11258,7 +11238,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
     const packageSnapshotId = session.environmentPackage.snapshotId;
     if (!idleCloseDrain)
       this.requireRc2SoleParticipantStop(
-        inspection.agentSessionId,
+        inspection.launchId,
         session.sharedHarness.sandbox.sandboxBindingRef
       );
     const sandbox = this.readNanoHost(({ sqlite }) =>
@@ -11275,7 +11255,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
           !this.readIdleCloseAuthority({
             harnessInstanceId: inspection.harnessInstanceId,
             harnessBindingRef: inspection.harnessBindingRef,
-            agentSessionId: inspection.agentSessionId,
+            launchId: inspection.launchId,
             harnessHandleId: inspection.harnessHandleId,
           })
         )
@@ -11301,7 +11281,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
             successorAttemptId,
             harnessBindingRef: session.harnessBindingRef,
             harnessInstanceId: session.harnessInstanceId,
-            agentSessionId: inspection.agentSessionId,
+            launchId: inspection.launchId,
             harnessHandleId: session.harnessHandleId,
             attemptId: session.attemptId,
             sandboxBindingRef: session.sharedHarness.sandbox.sandboxBindingRef,
@@ -11312,7 +11292,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
         sealed = true;
       }
       const closed = await this.queueAndWaitForHarnessOperation(session, 'session.close', {
-        agentSessionId: inspection.agentSessionId,
+        launchId: inspection.launchId,
         harnessHandleId: inspection.harnessHandleId,
       });
       if (closed.state !== 'closed' || closed.privateState !== 'absent')
@@ -11460,7 +11440,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       const identity = {
         harnessInstanceId: session.harnessInstanceId,
         harnessBindingRef: session.harnessBindingRef,
-        agentSessionId: session.environmentPackage.scope.agentSessionId,
+        launchId: session.environmentPackage.scope.launchId,
         harnessHandleId: session.harnessHandleId,
       };
       const consumerReceipt = this.readIdleCloseAuthority(identity);
@@ -11920,7 +11900,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       throw cause;
     }
     const inspected = await this.queueAndWaitForHarnessOperation(session, 'session.inspect', {
-      agentSessionId: session.environmentPackage.scope.agentSessionId,
+      launchId: session.environmentPackage.scope.launchId,
       harnessHandleId: session.harnessHandleId,
     }).catch((cause: unknown) => {
       // A dispatched or unknown predecessor can still own the slot on a later pass.
@@ -11929,9 +11909,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
         cause,
       });
     });
-    const binding = session.sharedHarness.bindings.get(
-      session.environmentPackage.scope.agentSessionId
-    );
+    const binding = session.sharedHarness.bindings.get(session.environmentPackage.scope.launchId);
     if (!binding) {
       throw new Error('NanoHost terminal inspection lost its AgentSession binding.');
     }
@@ -11956,7 +11934,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       throw new Error('NanoHost Harness terminal session inspection is incompatible.');
     }
     const accepted = this.readAcceptedFinal({
-      agentSessionId: session.environmentPackage.scope.agentSessionId,
+      launchId: session.environmentPackage.scope.launchId,
       packageSnapshotId: session.environmentPackage.snapshotId,
       requestId: session.environmentPackage.scope.requestId ?? null,
       threadId: session.environmentPackage.scope.threadId,
@@ -12020,7 +11998,7 @@ function currentWorkerStorageAudienceAuthorizer(
     workspaceId: scope.workspaceId,
     threadId: scope.threadId,
     turnId: scope.turnId,
-    agentSessionId: scope.agentSessionId,
+    launchId: scope.launchId,
     packageSnapshotId: environmentPackage.snapshotId,
     requestId: scope.requestId,
     triggerActor: scope.triggerActor,
@@ -12040,14 +12018,14 @@ function currentWorkerStorageAudienceAuthorizer(
       !attempt ||
       attempt.phase !== 'open' ||
       attempt.disposition === 'unknown' ||
-      (attempt.agentSessionId !== null && attempt.agentSessionId !== scope.agentSessionId) ||
+      (attempt.launchId !== null && attempt.launchId !== scope.launchId) ||
       (attempt.inputRef !== null && attempt.inputRef !== environmentPackage.snapshotId)
     )
       return false;
     if (attempt.deadline === null) {
       // Selected old-resident retirement precedes binding; incoming storage preparation precedes
       // submission. Both use exact current admission, never a not-yet-issued worker route token.
-      if (attempt.agentSessionId !== null) {
+      if (attempt.launchId !== null) {
         if (resolveAdmittedBinding) {
           if (nanoHostStartupDeadline(attempt) <= new Date().toISOString()) return false;
         } else {
@@ -12096,7 +12074,7 @@ function currentWorkerStorageAudienceAuthorizer(
         kind: 'agent',
         userId: requesterUserId,
         agentId: environmentPackage.agent.agentId,
-        processId: scope.agentSessionId,
+        processId: scope.launchId,
       }) &&
       canDiscloseThreadToAudience(
         audienceOwner,

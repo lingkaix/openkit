@@ -283,7 +283,7 @@ export function applyControlWorkerStorageBinding(
     if (
       binding.state !== 'attached' ||
       binding.storageRef !== input.storageRef ||
-      binding.currentAgentSessionId !== input.agentSessionId ||
+      binding.reservationLaunchId !== input.launchId ||
       binding.currentThreadId !== input.threadId
     )
       throw new ControlProductPreconditionError();

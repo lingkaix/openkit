@@ -987,7 +987,7 @@ async function planPendingBootTailStep(
             threadId,
             status: 'completed',
             agentId: outcomeTurnAgentId(choice),
-            agentSessionId: null,
+            launchId: null,
             triggerActor: outcomeTriggerActor(choice),
             triggerSource: freeze.triggerSource,
             startedAt: now,

@@ -310,7 +310,7 @@ describe('scheduler dispatch service', () => {
       service = startSchedulerDispatchRetryService({
         clearInterval: () => {},
         coreDb,
-        createAgentSessionId: () => 'as_00000000-0000-7ac2-8803-3284138729d9',
+        createLaunchId: () => 'as_00000000-0000-7ac2-8803-3284138729d9',
         createAttemptId: () => 'attempt_00000000-0000-7d86-bc8d-a0bd4247d37b',
         dependencies: { providerCredentialResolver },
         intervalMs: 60_000,

@@ -486,7 +486,7 @@ export interface VaultGrantRecord {
   /** Target agent id when applicable. */
   readonly targetAgentId: string | null;
   /** Target AgentSession id when applicable. */
-  readonly targetAgentSessionId: string | null;
+  readonly targetLaunchId: string | null;
   /** Target capability id when applicable. */
   readonly targetCapabilityId: string | null;
   /** Allowed non-secret injection path classes. */
@@ -519,7 +519,7 @@ export interface VaultGrantRow {
   readonly user_id: string | null;
   readonly subject_summary: string | null;
   readonly target_agent_id: string | null;
-  readonly target_agent_session_id: string | null;
+  readonly target_launch_id: string | null;
   readonly target_capability_id: string | null;
   readonly allowed_injection_paths: string;
   readonly lifetime: VaultGrantLifetime;
@@ -547,7 +547,7 @@ export interface CreateVaultGrantInput {
   /** Target agent id when applicable. */
   readonly targetAgentId?: string | null;
   /** Target AgentSession id when applicable. */
-  readonly targetAgentSessionId?: string | null;
+  readonly targetLaunchId?: string | null;
   /** Target capability id when applicable. */
   readonly targetCapabilityId?: string | null;
   /** Allowed non-secret injection path classes. */
@@ -577,7 +577,7 @@ export interface NarrowVaultGrantConstraints {
   /** Exact Agent restriction, added only when previously unconstrained. */
   readonly targetAgentId?: string | undefined;
   /** Exact AgentSession restriction, added only when previously unconstrained. */
-  readonly targetAgentSessionId?: string | undefined;
+  readonly targetLaunchId?: string | undefined;
   /** Exact capability restriction, added only when previously unconstrained. */
   readonly targetCapabilityId?: string | undefined;
   /** Non-empty subset of the original visibility classes. */
@@ -761,7 +761,7 @@ export function vaultGrantSelectSql(): string {
     reference_generation,
     subject_summary,
     target_agent_id,
-    target_agent_session_id,
+    target_launch_id,
     target_capability_id,
     allowed_injection_paths,
     lifetime,
@@ -797,7 +797,7 @@ export function mapVaultGrantRow(row: VaultGrantRow): VaultGrantRecord {
     status: row.status,
     subjectSummary: row.subject_summary,
     targetAgentId: row.target_agent_id,
-    targetAgentSessionId: row.target_agent_session_id,
+    targetLaunchId: row.target_launch_id,
     targetCapabilityId: row.target_capability_id,
     userId: row.user_id,
     vaultReferenceId: row.vault_reference_id,
@@ -854,7 +854,7 @@ export interface VaultUseRecord {
   /** Injection receipt id when receipt-linked. */
   readonly receiptId: string | null;
   /** AgentSession id when available. */
-  readonly agentSessionId: string | null;
+  readonly launchId: string | null;
   /** Capability call id when available. */
   readonly capabilityCallId: string | null;
   /** Resolution outcome. */
@@ -879,7 +879,7 @@ export interface VaultUseRow {
   readonly grant_id: string | null;
   readonly plan_id: string | null;
   readonly receipt_id: string | null;
-  readonly agent_session_id: string | null;
+  readonly launch_id: string | null;
   readonly capability_call_id: string | null;
   readonly outcome: VaultUseOutcome;
   readonly failure_code: string | null;
@@ -910,7 +910,7 @@ export interface CreateVaultUseRecordInput {
   /** Injection receipt id when receipt-linked. */
   readonly receiptId?: string | null;
   /** AgentSession id when available. */
-  readonly agentSessionId?: string | null;
+  readonly launchId?: string | null;
   /** Capability call id when available. */
   readonly capabilityCallId?: string | null;
   /** Resolution outcome. */
@@ -1056,7 +1056,7 @@ export function vaultUseSelectSql(): string {
     grant_id,
     plan_id,
     receipt_id,
-    agent_session_id,
+    launch_id,
     capability_call_id,
     outcome,
     failure_code,
@@ -1073,7 +1073,7 @@ export function vaultUseSelectSql(): string {
  */
 export function mapVaultUseRow(row: VaultUseRow): VaultUseRecord {
   const record: VaultUseRecord = {
-    agentSessionId: row.agent_session_id,
+    launchId: row.launch_id,
     auditEventId: row.audit_event_id,
     backendKind: row.backend_kind,
     capabilityCallId: row.capability_call_id,
@@ -1103,7 +1103,7 @@ export function assertVaultUseIdentifiers(record: CreateVaultUseRecordInput): vo
       [
         ['ws', record.workspaceId],
         ['grant', record.grantId],
-        ['as', record.agentSessionId],
+        ['as', record.launchId],
         ['cap', record.capabilityCallId],
         ['aud', record.auditEventId],
       ] as const
@@ -1338,7 +1338,7 @@ export interface VaultInjectionReceiptRecord {
   /** Vault grant used by this receipt. */
   readonly grantId: string;
   /** AgentSession id when the receipt belongs to an AgentSession. */
-  readonly agentSessionId: string | null;
+  readonly launchId: string | null;
   /** Capability call id when the receipt belongs to one capability call. */
   readonly capabilityCallId: string | null;
   /** Redacted backend summary. */
@@ -1364,7 +1364,7 @@ export interface VaultInjectionReceiptRow {
   readonly receipt_id: string;
   readonly plan_id: string;
   readonly grant_id: string;
-  readonly agent_session_id: string | null;
+  readonly launch_id: string | null;
   readonly capability_call_id: string | null;
   readonly backend_summary: string;
   readonly injected_at: string;
@@ -1385,7 +1385,7 @@ export interface CreateVaultInjectionReceiptInput {
   /** Vault grant used by this receipt. */
   readonly grantId: string;
   /** AgentSession id when the receipt belongs to an AgentSession. */
-  readonly agentSessionId?: string | null;
+  readonly launchId?: string | null;
   /** Capability call id when the receipt belongs to one capability call. */
   readonly capabilityCallId?: string | null;
   /** Redacted backend summary. */
@@ -1486,7 +1486,7 @@ export function assertReceiptActor(
   input: CreateVaultInjectionReceiptInput,
   plan: VaultInjectionPlanRecord
 ): void {
-  if (input.agentSessionId || input.capabilityCallId) return;
+  if (input.launchId || input.capabilityCallId) return;
   // Human tools/list has no Worker lineage. Its existing immutable Audit link must prove this exact delivery.
   if (
     input.auditEventId &&
@@ -1508,7 +1508,7 @@ export function assertReceiptActor(
       if (actor?.kind === 'user') return;
     }
   }
-  throw new Error('Injection receipts require agentSessionId or capabilityCallId.');
+  throw new Error('Injection receipts require launchId or capabilityCallId.');
 }
 
 /**
@@ -1521,7 +1521,7 @@ export function vaultInjectionReceiptSelectSql(): string {
     receipt_id,
     plan_id,
     grant_id,
-    agent_session_id,
+    launch_id,
     capability_call_id,
     backend_summary,
     injected_at,
@@ -1544,7 +1544,7 @@ export function mapVaultInjectionReceiptRow(
   row: VaultInjectionReceiptRow
 ): VaultInjectionReceiptRecord {
   return {
-    agentSessionId: row.agent_session_id,
+    launchId: row.launch_id,
     auditEventId: row.audit_event_id,
     backendSummary: row.backend_summary,
     capabilityCallId: row.capability_call_id,
@@ -1692,7 +1692,7 @@ export const grantFields = {
   userId: optionalString,
   subjectSummary: optionalString,
   targetAgentId: optionalString,
-  targetAgentSessionId: optionalString,
+  targetLaunchId: optionalString,
   targetCapabilityId: optionalString,
   allowedInjectionPaths: z.array(z.string()),
   lifetime: z.enum(['capability-call', 'turn', 'agent-session', 'workspace', 'server']),
@@ -1708,7 +1708,7 @@ export const narrowingFields = {
   constraints: z
     .object({
       targetAgentId: z.string().optional(),
-      targetAgentSessionId: z.string().optional(),
+      targetLaunchId: z.string().optional(),
       targetCapabilityId: z.string().optional(),
       allowedInjectionPaths: z.array(z.string()).optional(),
       expiresAt: z.string().optional(),
@@ -1733,7 +1733,7 @@ export const receiptFields = {
   receiptId: z.string(),
   planId: z.string(),
   grantId: z.string(),
-  agentSessionId: optionalString,
+  launchId: optionalString,
   capabilityCallId: optionalString,
   backendSummary: z.string(),
   injectedAt: z.string(),
@@ -1754,7 +1754,7 @@ export const useFields = {
   grantId: optionalString,
   planId: optionalString,
   receiptId: optionalString,
-  agentSessionId: optionalString,
+  launchId: optionalString,
   capabilityCallId: optionalString,
   outcome: z.enum(['succeeded', 'failed', 'denied']),
   failureCode: optionalString,
@@ -1797,7 +1797,7 @@ export const VaultGrantRecordSchema = z
     userId: nullableString,
     subjectSummary: nullableString,
     targetAgentId: nullableString,
-    targetAgentSessionId: nullableString,
+    targetLaunchId: nullableString,
     targetCapabilityId: nullableString,
     policyDecisionId: nullableString,
     approvalId: nullableString,
@@ -1815,7 +1815,7 @@ export const VaultUseRecordSchema = z.object({
   grantId: nullableString,
   planId: nullableString,
   receiptId: nullableString,
-  agentSessionId: nullableString,
+  launchId: nullableString,
   capabilityCallId: nullableString,
   failureCode: nullableString,
   auditEventId: nullableString,
@@ -1835,7 +1835,7 @@ export const VaultInjectionPlanRecordSchema = z
 /** Complete original delivery lineage, including later revocation on replay. */
 export const VaultInjectionReceiptRecordSchema = z.object({
   ...receiptFields,
-  agentSessionId: nullableString,
+  launchId: nullableString,
   capabilityCallId: nullableString,
   expiresAt: nullableString,
   attemptId: ExecutionAttemptIdSchema.nullable(),
@@ -1945,7 +1945,7 @@ const vaultRequester = z.discriminatedUnion('kind', [
           workspaceId: z.string(),
           threadId: z.string(),
           turnId: z.string(),
-          agentSessionId: z.string(),
+          launchId: z.string(),
           packageSnapshotId: z.string(),
         })
         .strict(),
@@ -2025,7 +2025,7 @@ export const HarnessLoginContextSchema = z
   .object({
     workspaceId: z.string().min(1).max(512),
     threadId: z.string().min(1).max(512),
-    agentSessionId: z.string().min(1).max(512),
+    launchId: z.string().min(1).max(512),
     harnessHandleId: z.string().min(1).max(512),
     packageSnapshotId: z.string().min(1).max(512),
     turnId: z.string().min(1).max(512),
@@ -2060,7 +2060,7 @@ export const HarnessLoginRemovalSchema = z
   .object({
     workspaceId: z.string().min(1).max(512),
     threadId: z.string().min(1).max(512),
-    agentSessionId: z.string().min(1).max(512),
+    launchId: z.string().min(1).max(512),
     harnessHandleId: z.string().min(1).max(512),
     harnessInstanceId: z.string().min(1).max(512),
     runtimeTargetId: z.string().min(1).max(512),
@@ -2102,7 +2102,7 @@ export const ControlVaultInputSchema = z.discriminatedUnion('kind', [
         .object({
           receiptId: z.string(),
           planId: z.string(),
-          agentSessionId: z.string(),
+          launchId: z.string(),
           plan: VaultInjectionPlanRecordSchema,
           coreAuthority: VaultBindingCoreAuthoritySchema,
         })
@@ -2577,7 +2577,7 @@ const vaultRecordRefusals = new Set([
   'Runtime-file injection plans require targetPath.',
   'Runtime-env injection plans require targetEnvVarName.',
   'Gateway-only injection plans cannot include runtime targets.',
-  'Injection receipts require agentSessionId or capabilityCallId.',
+  'Injection receipts require launchId or capabilityCallId.',
   'Rebound vault reference version must be positive.',
   'Vault grant identifier is not canonical.',
   'Imported VaultGrant cannot become target-issued.',

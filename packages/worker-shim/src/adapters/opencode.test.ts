@@ -756,7 +756,7 @@ describe('OpenCode resident adapter', () => {
     const unexpectedExit = vi.fn();
     void session.exited.then(unexpectedExit);
     const lineage = {
-      agentSessionId: 'as_00000000-0000-76f1-a900-7cc7b6acc18c',
+      launchId: 'as_00000000-0000-76f1-a900-7cc7b6acc18c',
       packageSnapshotId: 'pkg-owned-stop',
       requestId: 'req-owned-stop',
       threadId: 'th_00000000-0000-79de-8040-f554386267ad',
@@ -964,7 +964,7 @@ describe('OpenCode resident adapter', () => {
       });
       const publication = vi.spyOn(WorkerTranscriptWriter.prototype, 'writeObservation');
       const lineage = {
-        agentSessionId: 'as_00000000-0000-76f1-a900-7cc7b6acc18c',
+        launchId: 'as_00000000-0000-76f1-a900-7cc7b6acc18c',
         packageSnapshotId: 'pkg-composed',
         requestId: 'req-composed',
         threadId: 'th_00000000-0000-79de-8040-f554386267ad',
@@ -3829,7 +3829,7 @@ describe('OpenCode resident adapter', () => {
         sequence: sequence++,
       });
     const selector = {
-      agentSessionId: 'as_00000000-0000-76f1-a900-7cc7b6acc18c',
+      launchId: 'as_00000000-0000-76f1-a900-7cc7b6acc18c',
       harnessHandleId: 'binding-as-opencode',
     };
     try {
@@ -3845,7 +3845,7 @@ describe('OpenCode resident adapter', () => {
         join(config, 'package.json'),
         JSON.stringify({
           scope: {
-            agentSessionId: 'as_00000000-0000-76f1-a900-7cc7b6acc18c',
+            launchId: 'as_00000000-0000-76f1-a900-7cc7b6acc18c',
             threadId: 'th_00000000-0000-7ec0-b284-bff6fc8d1f4c',
             workspaceId: 'ws_00000000-0000-7099-952e-2dc83159e133',
           },
@@ -3878,7 +3878,7 @@ describe('OpenCode resident adapter', () => {
         ...selector,
         adapterId: 'opencode',
         bindingCompatibilityKey: 'b'.repeat(64),
-        agentSessionId: 'as_00000000-0000-71e9-8f55-478af7e213cc',
+        launchId: 'as_00000000-0000-71e9-8f55-478af7e213cc',
         harnessHandleId: 'binding-as-opencode-2',
         capabilityLoopbackCredential: credential('harness-capability-2'),
         effectiveSetupGeneration: 1,
@@ -5058,7 +5058,7 @@ function openInput(
   databaseFilename?: string
 ): WorkerResidentOpenInput {
   return {
-    agentSessionId: 'as_00000000-0000-76f1-a900-7cc7b6acc18c',
+    launchId: 'as_00000000-0000-76f1-a900-7cc7b6acc18c',
     controlRoot: layout.controlRoot,
     environment: {
       PATH: process.env.PATH ?? '/usr/bin:/bin',
@@ -5132,24 +5132,24 @@ function fakeIntegration(): { calls: string[]; client: SandboxIntegrationClient 
   const calls: string[] = [];
   const client = {
     ready: Promise.resolve(),
-    async openCredentialAgentSocket(agentSessionId: string): Promise<string> {
+    async openCredentialAgentSocket(launchId: string): Promise<string> {
       // Opaque component address only; this fixture binds no socket.
-      return join(tmpdir(), `openkit-component-agent-${agentSessionId}.sock`);
+      return join(tmpdir(), `openkit-component-agent-${launchId}.sock`);
     },
-    registerSessionLoopback(agentSessionId: string) {
-      calls.push(`register:${agentSessionId}`);
+    registerSessionLoopback(launchId: string) {
+      calls.push(`register:${launchId}`);
     },
-    destroySessionLoopback(agentSessionId: string) {
-      calls.push(`destroy:${agentSessionId}`);
+    destroySessionLoopback(launchId: string) {
+      calls.push(`destroy:${launchId}`);
     },
-    bindTurnRouteTokens(agentSessionId: string) {
-      calls.push(`bind:${agentSessionId}`);
+    bindTurnRouteTokens(launchId: string) {
+      calls.push(`bind:${launchId}`);
     },
-    clearTurnRouteTokens(agentSessionId: string) {
-      calls.push(`clear:${agentSessionId}`);
+    clearTurnRouteTokens(launchId: string) {
+      calls.push(`clear:${launchId}`);
     },
-    async drainTurn(agentSessionId: string) {
-      calls.push(`drain:${agentSessionId}`);
+    async drainTurn(launchId: string) {
+      calls.push(`drain:${launchId}`);
       return 0;
     },
     workerControlFetch: async () => ({
@@ -6016,7 +6016,7 @@ describe('W4 round-eight refused setup cleanup', () => {
             sequence: sequence++,
           });
         const selector = (id: string) => ({
-          agentSessionId: id,
+          launchId: id,
           harnessHandleId: `binding-${id}`,
         });
         const open = (id: string, resume: { digest: string; locator: string } | null = null) => {
@@ -6026,7 +6026,7 @@ describe('W4 round-eight refused setup cleanup', () => {
             join(config, 'package.json'),
             JSON.stringify({
               scope: {
-                agentSessionId: id,
+                launchId: id,
                 threadId: 'th_00000000-0000-7912-a2a7-b0a76905d908',
                 workspaceId: 'ws_00000000-0000-7533-a1af-6d78aa286488',
               },
@@ -6110,7 +6110,7 @@ describe('W4 round-eight refused setup cleanup', () => {
                 command: { argv: ['openkit-worker-shim'], workingDirectory: sandboxRoot },
               },
               scope: {
-                agentSessionId: 'as_00000000-0000-72e9-8940-31943ef35325',
+                launchId: 'as_00000000-0000-72e9-8940-31943ef35325',
                 threadId: 'th_00000000-0000-7912-a2a7-b0a76905d908',
                 turnId: 'tu_00000000-0000-7c53-aad0-9a7bec541f99',
                 workspaceId: 'ws_00000000-0000-7533-a1af-6d78aa286488',

@@ -69,7 +69,7 @@ const branches = {
       workspaceId: 'ws_00000000-0000-740d-a2ee-b63efda55617',
       threadId: 'th_00000000-0000-7465-ae7a-1254b7992131',
       turnId: 'tu_00000000-0000-71b9-94f9-94567395834c',
-      agentSessionId: null,
+      launchId: null,
     },
     state: { phase: 'closing', disposition: 'unknown' },
   },
@@ -80,7 +80,7 @@ const branches = {
       workspaceId: 'ws_00000000-0000-740d-a2ee-b63efda55617',
       threadId: 'th_00000000-0000-7465-ae7a-1254b7992131',
       turnId: 'tu_00000000-0000-71b9-94f9-94567395834c',
-      agentSessionId: 'as_00000000-0000-717d-94a2-aa8860a99044',
+      launchId: 'as_00000000-0000-717d-94a2-aa8860a99044',
     },
     state: {
       state: 'cleanup-failed',
@@ -188,7 +188,7 @@ describe('administrator cleanup shared schemas', () => {
     ['execution-attempt', 'workspaceId'],
     ['execution-attempt', 'threadId'],
     ['execution-attempt', 'turnId'],
-    ['backend-session', 'agentSessionId'],
+    ['backend-session', 'launchId'],
     ['worker-storage', 'storageRef'],
   ] as const)('rejects a different entity kind for %s %s before projection', (source, field) => {
     const known = item(source);
@@ -316,13 +316,13 @@ describe('administrator cleanup shared schemas', () => {
   it('requires nullable execution AgentSession lineage but nonnullable backend lineage', () => {
     expect(
       AdministratorCleanupExecutionAttemptItemSchema.parse(item('execution-attempt')).target
-        .agentSessionId
+        .launchId
     ).toBeNull();
     const backend = item('backend-session');
     expect(
       AdministratorCleanupBackendSessionItemSchema.safeParse({
         ...backend,
-        target: { ...backend.target, agentSessionId: null },
+        target: { ...backend.target, launchId: null },
       }).success
     ).toBe(false);
   });

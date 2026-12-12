@@ -1,8 +1,8 @@
 import {
-  AgentSessionIdSchema,
   AuditEventIdSchema,
   CapabilityCallIdSchema,
   ExecutionAttemptIdSchema,
+  LaunchIdSchema,
   PermissionDecisionIdSchema,
   VaultGrantIdSchema,
   VaultReferenceIdSchema,
@@ -35,7 +35,7 @@ export const WorkspaceVaultGrantSchema = z
     userId: z.null(),
     subjectSummary: z.string().min(1).nullable(),
     targetAgentId: z.string().min(1).nullable(),
-    targetAgentSessionId: AgentSessionIdSchema.nullable(),
+    targetLaunchId: LaunchIdSchema.nullable(),
     targetCapabilityId: z.string().min(1).nullable(),
     allowedInjectionPaths: z.array(z.string().min(1)),
     // Projects retained VaultGrantLifetime. Stored rows keep these values unchanged.
@@ -85,7 +85,7 @@ export const WorkspaceVaultInjectionReceiptSchema = z
     receiptId: z.string().min(1),
     planId: z.string().min(1),
     grantId: VaultGrantIdSchema,
-    agentSessionId: AgentSessionIdSchema.nullable(),
+    launchId: LaunchIdSchema.nullable(),
     capabilityCallId: CapabilityCallIdSchema.nullable(),
     backendSummary: z.string().min(1),
     injectedAt: z.string().datetime(),

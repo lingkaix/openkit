@@ -103,7 +103,7 @@ export async function bindSchedulerExecutionAttemptSession(
 ) {
   return (await publishAttempt(
     db,
-    { kind: 'bind-session', attemptId: input.attemptId, agentSessionId: input.agentSessionId },
+    { kind: 'bind-session', attemptId: input.attemptId, launchId: input.launchId },
     input.now
   ))!;
 }

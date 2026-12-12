@@ -777,7 +777,7 @@ async function stoppedWorkspaceSandbox(f: Awaited<ReturnType<typeof fixture>>) {
       deploymentId: targetIdentity.deploymentId,
       workspaceId: f.workspaceId,
       threadId: testEntityId('th', 'archive-original'),
-      agentSessionId: testEntityId('as', 'archive-original'),
+      launchId: testEntityId('as', 'archive-original'),
       responsibleUserId: 'usr_00000000-0000-7000-8000-000000000001',
       purpose: 'work' as const,
       authorizeContributor: () => true,
@@ -986,13 +986,13 @@ async function witnessIdleDrain(withHeldSibling: boolean) {
       triggerActor: { kind: 'user', id: 'usr_00000000-0000-7000-8000-000000000001' },
       text: 'Admit the next run after draining the live idle resident.',
     });
-    const agentSessionId = testEntityId('as', 'incoming-eviction');
+    const launchId = testEntityId('as', 'incoming-eviction');
     recordTestExecutionAttempt(f.coreDb, {
       entry,
       attemptId: incoming.attemptId,
       inputRef: incoming.packageSnapshotId,
       bindingRef: `binding:${incoming.attemptId}`,
-      agentSessionId,
+      launchId,
       now: () => timestamp,
       retirementSelection: {
         version: 1,
@@ -1002,7 +1002,7 @@ async function witnessIdleDrain(withHeldSibling: boolean) {
         threadId: incoming.threadId,
         turnId: incoming.turnId,
         packageSnapshotId: incoming.packageSnapshotId,
-        agentSessionId,
+        launchId,
         agentId: entry.requestedAgentId,
         workSlotRef: workerStorageDefaultWorkSlotRef(incoming.workspaceId, incoming.threadId),
         storageChoice: null,

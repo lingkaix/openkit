@@ -512,21 +512,17 @@ export async function assertCapturedOutcome(
     expect(environmentPackage.workspace.outputs).toEqual([
       {
         id: 'turn-output-root',
-        path: `/openkit/sessions/${environmentPackage.scope.agentSessionId}/outputs`,
+        path: `/openkit/sessions/${environmentPackage.scope.launchId}/outputs`,
         registerAsArtifacts: true,
         retention: 'sync-on-turn-end',
       },
     ]);
-    const localOutputRoot = join(
-      sandboxSessionRoot,
-      environmentPackage.scope.agentSessionId,
-      'outputs'
-    );
+    const localOutputRoot = join(sandboxSessionRoot, environmentPackage.scope.launchId, 'outputs');
     mkdirSync(localOutputRoot, { recursive: true });
     liveFilePath = join(localOutputRoot, 'submitted.md');
     writeFileSync(liveFilePath, 'Captured by the existing configured runtime.\n');
     const lineage = {
-      agentSessionId: environmentPackage.scope.agentSessionId,
+      launchId: environmentPackage.scope.launchId,
       packageSnapshotId: environmentPackage.snapshotId,
       requestId: environmentPackage.scope.requestId,
       threadId: environmentPackage.scope.threadId,
@@ -740,7 +736,7 @@ export async function assertCapturedOutcome(
     );
     if (running < 0) throw new Error('Expected the admitted Task execution.');
     await execution.mock.results[running]!.value;
-    return { agentSessionId: environmentPackage.scope.agentSessionId, toolCall };
+    return { launchId: environmentPackage.scope.launchId, toolCall };
   };
 
   try {
@@ -801,14 +797,14 @@ export async function assertCapturedOutcome(
     }
     expect(durableTurn.status).toBe('completed');
     if ('outcome' in firstTask) expect(firstTask.outcome).toBe('accepted');
-    expect(store.getTurnLineage(durableTurn)?.launchId).toBe(firstRun.agentSessionId);
+    expect(store.getTurnLineage(durableTurn)?.launchId).toBe(firstRun.launchId);
     const history = openWorkspaceDb(dataRoot, workspaceIdForOwner(durableTurn.owner));
     try {
       expect(
         readThreadResumeProof(history.sqlite, history.workspaceId, durableTurn.threadId)
       ).toMatchObject({
         turnId: durableTurn.id,
-        launchId: firstRun.agentSessionId,
+        launchId: firstRun.launchId,
         nativeHandleDigest: 'b'.repeat(64),
       });
     } finally {
@@ -1086,7 +1082,7 @@ export async function assertCapturedOutcome(
     }
     expect(responded.status, await responded.clone().text()).toBe(200);
     expect(store.getTurnById(firstTask.turn.id).status).toBe('completed');
-    expect(continuation.agentSessionId).not.toBe(firstRun.agentSessionId);
+    expect(continuation.launchId).not.toBe(firstRun.launchId);
     const replay = await app.request(
       ...operationRequest(
         'approval.respond',

@@ -138,7 +138,7 @@ interface RecoveryAuditRow {
   actor_json: string | null;
   subject_json: string | null;
   agent_id: string | null;
-  agent_session_id: string | null;
+  launch_id: string | null;
   category: string;
   action: string;
   resource: string | null;
@@ -390,7 +390,7 @@ function assertCompletedRecovery(
     audit.summary !== recoveryAuditSummary(envelope.expiresAt) ||
     audit.error_code !== null ||
     audit.agent_id !== null ||
-    audit.agent_session_id !== null ||
+    audit.launch_id !== null ||
     audit.resource_revision !== null ||
     !isExactActor(audit.actor_json, 'system', 'openkit-operator') ||
     !isExactActor(audit.subject_json, 'user', envelope.ownerUserId)

@@ -1721,7 +1721,7 @@ export async function resolveWorkerMcpCredentials(input: {
     readonly snapshotId: string;
     readonly scope: {
       readonly workspaceId: string;
-      readonly agentSessionId: string;
+      readonly launchId: string;
       readonly triggerActor?: ActorRef;
     };
     readonly agent: { readonly agentId: string };
@@ -1791,7 +1791,7 @@ export async function resolveWorkerMcpCredentials(input: {
       )
         throw new Error('Vault backend mismatch.');
       const material = await createVaultUseAuditedBackend({
-        agentSessionId: input.environmentPackage.scope.agentSessionId,
+        launchId: input.environmentPackage.scope.launchId,
         backend,
         capabilityCallId: input.call.id,
         db: input.resolved.scope === 'server' ? coreDb : input.workspaceDb,
@@ -1898,7 +1898,7 @@ export function assertCurrentMcpVaultAuthority(
       readonly snapshotId: string;
       readonly scope: {
         readonly workspaceId: string;
-        readonly agentSessionId: string;
+        readonly launchId: string;
         readonly triggerActor?: ActorRef;
       };
       readonly agent: { readonly agentId: string };
@@ -1938,8 +1938,8 @@ export function assertCurrentMcpVaultAuthority(
     !grant.allowedInjectionPaths.includes('gateway-only') ||
     (grant.targetAgentId !== null &&
       grant.targetAgentId !== input.environmentPackage.agent.agentId) ||
-    (grant.targetAgentSessionId !== null &&
-      grant.targetAgentSessionId !== input.environmentPackage.scope.agentSessionId) ||
+    (grant.targetLaunchId !== null &&
+      grant.targetLaunchId !== input.environmentPackage.scope.launchId) ||
     (grant.targetCapabilityId !== null && grant.targetCapabilityId !== input.operation) ||
     reference.status !== 'active' ||
     reference.ownerScope !== (shared ? 'server' : 'workspace') ||
@@ -1961,7 +1961,7 @@ export async function completeMcpVaultInjections(
   }
   await getControlStoreWorkerClient().vault(coreDb, 'mcp-receipts-complete', {
     receipts: injections.map((injection) => ({
-      agentSessionId: call.context.agentSessionId ?? null,
+      launchId: call.context.launchId ?? null,
       backendSummary: injection.backendSummary,
       capabilityCallId: call.id,
       expiresAt: injection.grant.expiresAt,

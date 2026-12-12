@@ -40,12 +40,12 @@ import { admitTestNativeEnvironmentForRoot } from '../test-support/native-enviro
 import { createNativeTaskAdmissionFixture } from '../test-support/native-task-admission.js';
 import { operationRequest } from '../test-support/operation-request.js';
 import { closeTestCoreDb, createTestCoreDb } from '../test-support/store.js';
+import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import { createVaultGrant } from '../vault/vault-grants.js';
 import { createVaultReference } from '../vault/vault-references.js';
 import { createVaultUnlockState } from '../vault/vault-unlock-state.js';
 import { listVaultInjectionPlans } from '../vault-injection-plans.js';
 import { listVaultInjectionReceipts } from '../vault-injection-receipts.js';
-import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 
 // H/C5: ordinary selected Vault delivery must have a real Identity issuer first.
 // No Token/Automation row, delivery result, journal or receipt is manufactured here.
@@ -57,7 +57,7 @@ it('issues a zero-grant ordinary inbound identity for the exact selected native 
   const userId = await ensureLocalUser(coreDb);
   const store = await createDemoStore({ dataRoot });
   recordWorkspaceOwnerMembership({ coreDb, ownerUserId: userId, workspaceId: DEMO_WORKSPACE_ID });
-  const agentSessionId = allocateEntityId('as');
+  const launchId = allocateEntityId('as');
   const grantId = allocateEntityId('grant');
   const referenceId = allocateEntityId('vault');
   const targetPath = `/sandbox/${randomUUID()}/inbound`;
@@ -96,7 +96,7 @@ it('issues a zero-grant ordinary inbound identity for the exact selected native 
       vaultReferenceId: referenceId,
       ownerScope: 'server',
       targetAgentId: setup.manifest.id,
-      targetAgentSessionId: agentSessionId,
+      targetLaunchId: launchId,
       lifetime: 'agent-session',
       allowedInjectionPaths: ['runtime-file'],
       expiresAt,
@@ -127,7 +127,7 @@ it('issues a zero-grant ordinary inbound identity for the exact selected native 
     // authority, package binding, delivery and receipt work remains with real owners.
     const run = dispatch.runSchedulerDispatchLoop;
     vi.spyOn(dispatch, 'runSchedulerDispatchLoop').mockImplementation((input) =>
-      run({ ...input, createAgentSessionId: () => agentSessionId })
+      run({ ...input, createLaunchId: () => launchId })
     );
     const manager = createRuntimeConfigManager({ dataRoot, initialSnapshot: readRuntimeConfig() });
     const app = createAppWithLocalIdentity({
@@ -169,7 +169,7 @@ it('issues a zero-grant ordinary inbound identity for the exact selected native 
       workspaceId: DEMO_WORKSPACE_ID,
       threadId: DEMO_THREAD_ID,
       turnId: turn.id,
-      agentSessionId,
+      launchId,
     });
     const planId = `plan_${pkg.snapshotId}_security_honey_inbound`;
     expect(listVaultInjectionPlans(coreDb)).toEqual([
@@ -202,7 +202,7 @@ it('issues a zero-grant ordinary inbound identity for the exact selected native 
     await vi.waitFor(() => expect(listVaultInjectionReceipts(coreDb)).toHaveLength(1));
     const receipt = listVaultInjectionReceipts(coreDb);
     expect(receipt).toHaveLength(1);
-    expect(receipt[0]).toMatchObject({ planId, grantId, agentSessionId });
+    expect(receipt[0]).toMatchObject({ planId, grantId, launchId });
     expect(JSON.parse(receipt[0]!.backendSummary)).toMatchObject({
       declarationId: 'security_honey_inbound',
       planId,
@@ -244,7 +244,7 @@ it('issues a zero-grant ordinary inbound identity for the exact selected native 
           event.workspaceId === DEMO_WORKSPACE_ID &&
           event.threadId === DEMO_THREAD_ID &&
           event.turnId === turn.id &&
-          event.agentSessionId === agentSessionId
+          event.launchId === launchId
       );
     const priorFacts = runFacts();
     const wrong = await app.request(

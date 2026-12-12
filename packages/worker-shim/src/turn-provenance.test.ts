@@ -8,7 +8,7 @@ import type { SandboxIntegrationClient } from './integration-client.js';
 import { runResidentTurn } from './turn.js';
 
 const lineage = {
-  agentSessionId: 'as_00000000-0000-7903-b6e3-9c24a9a663ee',
+  launchId: 'as_00000000-0000-7903-b6e3-9c24a9a663ee',
   packageSnapshotId: 'pkg_provenance',
   threadId: 'th_00000000-0000-71c6-9c44-9f6b3fa169f2',
   turnId: 'tu_00000000-0000-757c-9567-a7db75693c37',

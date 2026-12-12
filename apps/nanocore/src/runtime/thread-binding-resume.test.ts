@@ -54,7 +54,7 @@ it('D20 follows the reporting run across tied and reversed clocks and ignores a 
     const environmentPackage = await resolveAgentEnvironmentPackage({
       coreDb,
       agentSetup,
-      agentSessionId: id,
+      launchId: id,
       triggerActor: actor,
       backend: { kind: 'openshell' },
       turn,

@@ -46,7 +46,7 @@ export type CapabilityCallRow = {
   turn_id: string | null;
   item_id: string | null;
   agent_id: string | null;
-  agent_session_id: string | null;
+  launch_id: string | null;
   package_snapshot_id: string | null;
   schema_snapshot_id: string | null;
   runtime_origin_ref: string | null;
@@ -164,7 +164,7 @@ export function finishCapabilityCallInDb(
         action: 'capability.finish',
         ...admittedAttribution,
         agentId: call.agent_id,
-        agentSessionId: call.agent_session_id,
+        launchId: call.launch_id,
         capabilityCallId: call.call_id,
         category: 'capability',
         errorCode: input.errorCode ?? null,
@@ -224,7 +224,7 @@ export function capabilityCallFromRow(row: unknown, server = false): CapabilityC
     turnId: call.turn_id,
     itemId: call.item_id,
     agentId: call.agent_id,
-    agentSessionId: call.agent_session_id,
+    launchId: call.launch_id,
     packageSnapshotId: call.package_snapshot_id,
     schemaSnapshotId: call.schema_snapshot_id,
     runtimeOriginRef: call.runtime_origin_ref,
@@ -498,7 +498,7 @@ function projectUsageRecord(
     capabilityCallId: call.id,
     requestId: call.context.requestId ?? null,
     agentId: call.context.agentId ?? null,
-    agentSessionId: call.context.agentSessionId ?? null,
+    launchId: call.context.launchId ?? null,
     sourceIds: normalizeSourceIds(call.context.sourceIds),
     category: record.category,
     unit: record.unit,
@@ -554,7 +554,7 @@ export function recordUsageInDb(input: RecordUsageInput | ServerUsageInput): str
             capability_call_id,
             request_id,
             agent_id,
-            agent_session_id,
+            launch_id,
             responsible_user_id,
             source_ids_json,
             category,
@@ -577,7 +577,7 @@ export function recordUsageInDb(input: RecordUsageInput | ServerUsageInput): str
           usage.capabilityCallId,
           usage.requestId,
           usage.agentId,
-          usage.agentSessionId,
+          usage.launchId,
           usage.responsibleUserId,
           sourceIdsJson(usage.sourceIds),
           usage.category,
@@ -790,7 +790,7 @@ export function startCapabilityCallInDb(
         turnId: input.turnId ?? null,
         itemId: input.itemId ?? null,
         agentId: input.agentId ?? null,
-        agentSessionId: input.agentSessionId ?? null,
+        launchId: input.launchId ?? null,
         packageSnapshotId: input.packageSnapshotId ?? null,
         schemaSnapshotId: input.schemaSnapshotId ?? null,
         runtimeOriginRef: input.runtimeOriginRef ?? null,
@@ -817,7 +817,7 @@ export function startCapabilityCallInDb(
         turn_id,
         item_id,
         agent_id,
-        agent_session_id,
+        launch_id,
         request_id,
         source_ids_json,
         capability_id,
@@ -850,7 +850,7 @@ export function startCapabilityCallInDb(
           protocolCall.turnId,
           protocolCall.itemId,
           protocolCall.agentId,
-          protocolCall.agentSessionId,
+          protocolCall.launchId,
           protocolCall.requestId,
           sourceIdsJson(protocolCall.sourceIds),
           protocolCall.capabilityId,
@@ -884,7 +884,7 @@ export function startCapabilityCallInDb(
           actor: input.authorityActor,
           ...(input.authentication ? { authentication: input.authentication } : {}),
           agentId: protocolCall.agentId,
-          agentSessionId: protocolCall.agentSessionId,
+          launchId: protocolCall.launchId,
           capabilityCallId: protocolCall.id,
           category: 'capability' as const,
           itemId: protocolCall.itemId,
@@ -923,7 +923,7 @@ export function startCapabilityCallInDb(
         inserted: insertion.changes === 1,
         context: {
           agentId: stored.agent_id,
-          agentSessionId: stored.agent_session_id,
+          launchId: stored.launch_id,
           authorityActor:
             input.workspaceDb.scope === 'server-work'
               ? (input.authorityActor ?? null)
@@ -1025,7 +1025,7 @@ function assertMatchingCapabilityCallAttribution(
     stored.turn_id !== incoming.turnId ||
     stored.item_id !== incoming.itemId ||
     stored.agent_id !== incoming.agentId ||
-    stored.agent_session_id !== incoming.agentSessionId ||
+    stored.launch_id !== incoming.launchId ||
     stored.package_snapshot_id !== incoming.packageSnapshotId ||
     stored.schema_snapshot_id !== incoming.schemaSnapshotId ||
     stored.runtime_origin_ref !== incoming.runtimeOriginRef ||

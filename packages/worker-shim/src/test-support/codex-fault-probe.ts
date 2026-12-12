@@ -81,7 +81,7 @@ let probeCleanupDone = false;
 try {
   session = await openCodexResidentSession(
     {
-      agentSessionId: 'as_00000000-0000-7d2a-839d-e6c0a55127b5',
+      launchId: 'as_00000000-0000-7d2a-839d-e6c0a55127b5',
       controlRoot: join(root, 'control'),
       stateRoot: join(root, 'state'),
       environment: {

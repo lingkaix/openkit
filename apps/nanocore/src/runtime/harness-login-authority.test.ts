@@ -137,7 +137,7 @@ async function fixture(
     const previous = recordTestExecutionAttempt(coreDb, {
       entry: previousEntry,
       attemptId: allocateEntityId('attempt'),
-      agentSessionId: previousSessionId,
+      launchId: previousSessionId,
       inputRef: `aepsnap_${previousTurn.id}_${previousSessionId}`,
       bindingRef: residentOrigin,
       sessionCompatibilityKey: 'b'.repeat(64),
@@ -163,7 +163,7 @@ async function fixture(
     id: userId,
   });
   await store.updateTurn(turn.id, { agentId: 'agent_codex_host' });
-  const agentSessionId = allocateEntityId('as');
+  const launchId = allocateEntityId('as');
   const sandboxBindingRef = residentOrigin ?? `sandbox-binding:${randomUUID()}`;
   const attemptBindingRef =
     placement === 'shared-resident' ? `sandbox-binding:${randomUUID()}` : sandboxBindingRef;
@@ -182,8 +182,8 @@ async function fixture(
   const preparedAttempt = recordTestExecutionAttempt(coreDb, {
     entry,
     attemptId: allocateEntityId('attempt'),
-    agentSessionId,
-    inputRef: `aepsnap_${turn.id}_${agentSessionId}`,
+    launchId,
+    inputRef: `aepsnap_${turn.id}_${launchId}`,
     bindingRef: attemptBindingRef,
     sessionCompatibilityKey: 'b'.repeat(64),
     now: () => timestamp,
@@ -263,7 +263,7 @@ async function fixture(
   const environmentPackage = await resolveAgentEnvironmentPackage({
     coreDb,
     agentSetup: setup,
-    agentSessionId,
+    launchId,
     backend: { kind: 'openshell' },
     captureCoverage: { scope: 'server', value: 'off' },
     turn,
@@ -345,7 +345,7 @@ async function fixture(
   });
   await openNanoHostHarnessHandle(nativeStorage.owner, {
     bindingCompatibilityKey: 'b'.repeat(64),
-    agentSessionId,
+    launchId,
     harnessHandleId: bindingId,
     effectiveSetupGeneration: 1,
     harnessInstanceId,
@@ -354,7 +354,7 @@ async function fixture(
     timestamp,
   });
   const lineage = {
-    agentSessionId,
+    launchId,
     harnessHandleId: bindingId,
     workspaceId: workspace.id,
     threadId: thread.id,
@@ -514,7 +514,7 @@ async function fixture(
       rmSync(
         join(
           agentSessionsRoot(workspaceDb!),
-          agentSessionId,
+          launchId,
           'aep-snapshots',
           `${environmentPackage.snapshotId}.json`
         )
@@ -571,7 +571,7 @@ describe('private Harness Login request authentication', () => {
         anchor.workspaceId === f.context.workspaceId &&
         anchor.threadId === f.context.threadId &&
         anchor.turnId === f.context.turnId &&
-        anchor.agentSessionId === f.context.agentSessionId &&
+        anchor.launchId === f.context.launchId &&
         anchor.packageSnapshotId === f.context.packageSnapshotId &&
         anchor.runtimeTargetId === f.physical.runtimeTargetId &&
         anchor.originPhysicalEpoch === f.physical.physicalEpoch
@@ -688,7 +688,7 @@ describe('private Harness Login request authentication', () => {
     'workspaceId',
     'threadId',
     'turnId',
-    'agentSessionId',
+    'launchId',
     'packageSnapshotId',
     'harnessHandleId',
     'leaseId',
@@ -701,7 +701,7 @@ describe('private Harness Login request authentication', () => {
         workspaceId: allocateEntityId('ws'),
         threadId: allocateEntityId('th'),
         turnId: allocateEntityId('tu'),
-        agentSessionId: allocateEntityId('as'),
+        launchId: allocateEntityId('as'),
         packageSnapshotId: `aepsnap_foreign_${randomUUID()}`,
         harnessHandleId: `foreign-binding:${randomUUID()}`,
         leaseId: allocateEntityId('attempt'),

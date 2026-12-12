@@ -3,7 +3,7 @@ import { lstat, readdir, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import {
-  AgentSessionIdSchema,
+  LaunchIdSchema,
   readRetainedV1,
   SandboxIncarnationIdSchema,
   ThreadIdSchema,
@@ -47,7 +47,7 @@ export const WorkspaceCollectionIdentitySchema = z.object({
   attachmentGeneration: z.number().int().positive(),
   sandboxId: SandboxIncarnationIdSchema,
   collectionId: z.string().min(1),
-  agentSessionId: AgentSessionIdSchema,
+  launchId: LaunchIdSchema,
   threadId: ThreadIdSchema,
   turnId: TurnIdSchema,
   packageSnapshotId: z.string().min(1),

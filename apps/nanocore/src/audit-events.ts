@@ -52,7 +52,7 @@ export interface RecordServerAuditEventInput {
   /** Agent lineage when available. */
   agentId?: string | null;
   /** AgentSession lineage when available. */
-  agentSessionId?: string | null;
+  launchId?: string | null;
   /** Audit category. */
   category?: AuditEvent['category'];
   /** Stable action name. */
@@ -116,7 +116,7 @@ export interface RecordWorkspaceAuditEventInput {
   /** Agent lineage when available. */
   agentId?: string | null;
   /** AgentSession lineage when available. */
-  agentSessionId?: string | null;
+  launchId?: string | null;
   /** Audit category. */
   category?: AuditEvent['category'];
   /** Stable action name. */
@@ -374,7 +374,7 @@ export function prepareAuditEvent(
     ...(input.authentication ? { authentication: input.authentication } : {}),
     subject: input.subject ?? null,
     agentId: input.agentId ?? null,
-    agentSessionId: input.agentSessionId ?? null,
+    launchId: input.launchId ?? null,
     category: input.category ?? 'system',
     action: input.action,
     resource: input.resource ?? null,
@@ -441,7 +441,7 @@ export function prepareAuditEventStatement(
       : { authentication_json: JSON.stringify(event.authentication) }),
     subject_json: event.subject === null ? null : JSON.stringify(event.subject),
     agent_id: event.agentId,
-    agent_session_id: event.agentSessionId,
+    launch_id: event.launchId,
     category: event.category,
     action: event.action,
     resource: event.resource,

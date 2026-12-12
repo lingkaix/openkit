@@ -87,7 +87,7 @@ export function recordAgentEnvironmentPackageSnapshot(
       workspaceId: snapshot.scope.workspaceId,
       turnId: snapshot.scope.turnId,
       threadId: snapshot.scope.threadId,
-      agentSessionId: snapshot.scope.agentSessionId,
+      launchId: snapshot.scope.launchId,
       agentId: snapshot.agent.agentId,
       packageId: snapshot.packageId,
       runtimeKind: snapshot.agent.runtimeKind,
@@ -121,7 +121,7 @@ export function requireAgentEnvironmentPackageSnapshot(
   const startedAt = performance.now();
   try {
     const root = agentSessionsRoot(workspaceDb);
-    let owner: { path: string; agentSessionId: string } | undefined;
+    let owner: { path: string; launchId: string } | undefined;
     if (existsSync(root)) {
       if (!lstatSync(root).isDirectory()) {
         throw new Error('Agent environment package session root must be a directory.');
@@ -157,13 +157,13 @@ export function requireAgentEnvironmentPackageSnapshot(
         assertPathSegment(sessionEntry.name, 'AgentSession id');
         // Export refuses duplicate ids rather than choosing by createdAt; lookup stays fail-closed.
         if (owner) throw new Error(`Duplicate agent environment package snapshot: ${snapshotId}`);
-        owner = { path, agentSessionId: sessionEntry.name };
+        owner = { path, launchId: sessionEntry.name };
       }
     }
     if (!owner) {
       throw new Error(`Agent environment package snapshot not found: ${snapshotId}`);
     }
-    return readSnapshotRecord(workspaceDb, owner.path, owner.agentSessionId, snapshotId);
+    return readSnapshotRecord(workspaceDb, owner.path, owner.launchId, snapshotId);
   } finally {
     try {
       const durationMs = performance.now() - startedAt;
@@ -193,7 +193,7 @@ export function requireAgentEnvironmentPackageSnapshot(
  *
  * @param workspaceDb Open workspace database.
  * @param workspaceId Workspace id.
- * @param agentSessionId AgentSession that owns the snapshot.
+ * @param launchId AgentSession that owns the snapshot.
  * @param snapshotId AEP snapshot id.
  * @returns Stored AEP snapshot record, or null when its canonical location is definitely absent.
  * @throws Error for inaccessible storage, noncanonical entries or invalid retained bytes.
@@ -201,14 +201,14 @@ export function requireAgentEnvironmentPackageSnapshot(
 export function findNamedAgentEnvironmentPackageSnapshot(
   workspaceDb: WorkspaceDb,
   workspaceId: string,
-  agentSessionId: string,
+  launchId: string,
   snapshotId: string
 ): AgentEnvironmentPackageSnapshotReadRecord | null {
   assertWorkspaceOwner(workspaceDb, workspaceId);
-  const path = snapshotPath(workspaceDb, agentSessionId, snapshotId);
+  const path = snapshotPath(workspaceDb, launchId, snapshotId);
 
   const root = agentSessionsRoot(workspaceDb);
-  return findNamedSnapshotAtPath(workspaceDb, root, path, agentSessionId, snapshotId);
+  return findNamedSnapshotAtPath(workspaceDb, root, path, launchId, snapshotId);
 }
 
 /**
@@ -220,15 +220,15 @@ export function findNamedAgentEnvironmentPackageSnapshot(
 export function findNamedAgentEnvironmentPackageSnapshotAtDataRoot(
   dataRoot: string,
   workspaceId: string,
-  agentSessionId: string,
+  launchId: string,
   snapshotId: string
 ): AgentEnvironmentPackageSnapshotReadRecord | null {
   assertPathSegment(workspaceId, 'Workspace id');
-  assertPathSegment(agentSessionId, 'AgentSession id');
+  assertPathSegment(launchId, 'AgentSession id');
   assertPathSegment(snapshotId, 'snapshot id');
   const root = agentSessionsRootAtDatabasePath(workspaceDbPath(dataRoot, workspaceId));
-  const path = join(root, agentSessionId, 'aep-snapshots', `${snapshotId}.json`);
-  return findNamedSnapshotAtPath({ workspaceId }, root, path, agentSessionId, snapshotId);
+  const path = join(root, launchId, 'aep-snapshots', `${snapshotId}.json`);
+  return findNamedSnapshotAtPath({ workspaceId }, root, path, launchId, snapshotId);
 }
 
 /** Shared original immutable-file checks; ownership metadata is not a pretend SQLite handle. */
@@ -236,12 +236,12 @@ function findNamedSnapshotAtPath(
   workspaceDb: Pick<WorkspaceDb, 'workspaceId'>,
   root: string,
   path: string,
-  agentSessionId: string,
+  launchId: string,
   snapshotId: string
 ): AgentEnvironmentPackageSnapshotReadRecord | null {
   // Inspect only the named path. Missing entries prove absence; unreadable storage does not.
   // Parent checks also refuse links and non-directories before a child can appear missing.
-  for (const directory of [dirname(root), root, join(root, agentSessionId), dirname(path)]) {
+  for (const directory of [dirname(root), root, join(root, launchId), dirname(path)]) {
     const entry = lstatSync(directory, { throwIfNoEntry: false });
     if (!entry) return null;
     if (!entry.isDirectory()) {
@@ -252,18 +252,18 @@ function findNamedSnapshotAtPath(
   }
   if (!lstatSync(path, { throwIfNoEntry: false })) return null;
 
-  return readSnapshotRecord(workspaceDb, path, agentSessionId, snapshotId);
+  return readSnapshotRecord(workspaceDb, path, launchId, snapshotId);
 }
 
 /** Captures a retained Session's exact named snapshot selection, including definite directory absence. */
 export function readAgentEnvironmentPackageSnapshotInventory(
   workspaceDb: WorkspaceDb,
-  agentSessionId: string
+  launchId: string
 ): readonly string[] | null {
-  assertPathSegment(agentSessionId, 'AgentSession id');
+  assertPathSegment(launchId, 'AgentSession id');
   const root = agentSessionsRoot(workspaceDb);
-  const directory = join(root, agentSessionId, 'aep-snapshots');
-  for (const parent of [dirname(root), root, join(root, agentSessionId), directory]) {
+  const directory = join(root, launchId, 'aep-snapshots');
+  for (const parent of [dirname(root), root, join(root, launchId), directory]) {
     const entry = lstatSync(parent, { throwIfNoEntry: false });
     if (!entry) return null;
     if (!entry.isDirectory())
@@ -301,7 +301,7 @@ function writeSnapshotRecord(
   workspaceDb: WorkspaceDb,
   record: AgentEnvironmentPackageSnapshotRecord
 ): AgentEnvironmentPackageSnapshotRecord {
-  const path = snapshotPath(workspaceDb, record.agentSessionId, record.snapshotId);
+  const path = snapshotPath(workspaceDb, record.launchId, record.snapshotId);
 
   if (existsSync(path)) {
     return requireMatchingSnapshotRecord(workspaceDb, path, record);
@@ -319,7 +319,7 @@ function writeSnapshotRecord(
     return requireMatchingSnapshotRecord(workspaceDb, path, record);
   }
 
-  return readSnapshotRecord(workspaceDb, path, record.agentSessionId, record.snapshotId);
+  return readSnapshotRecord(workspaceDb, path, record.launchId, record.snapshotId);
 }
 
 /**
@@ -335,12 +335,7 @@ function requireMatchingSnapshotRecord(
   path: string,
   expected: AgentEnvironmentPackageSnapshotRecord
 ): AgentEnvironmentPackageSnapshotRecord {
-  const existing = readSnapshotRecord(
-    workspaceDb,
-    path,
-    expected.agentSessionId,
-    expected.snapshotId
-  );
+  const existing = readSnapshotRecord(workspaceDb, path, expected.launchId, expected.snapshotId);
 
   if (
     existing.contentDigest === expected.contentDigest &&
@@ -360,21 +355,12 @@ function requireMatchingSnapshotRecord(
  * Resolves the canonical snapshot file path.
  *
  * @param workspaceDb Workspace that owns the snapshot.
- * @param agentSessionId AgentSession directory id.
+ * @param launchId AgentSession directory id.
  * @param snapshotId Snapshot file id.
  * @returns Absolute canonical snapshot path.
  */
-function snapshotPath(
-  workspaceDb: WorkspaceDb,
-  agentSessionId: string,
-  snapshotId: string
-): string {
-  assertPathSegment(agentSessionId, 'AgentSession id');
+function snapshotPath(workspaceDb: WorkspaceDb, launchId: string, snapshotId: string): string {
+  assertPathSegment(launchId, 'AgentSession id');
   assertPathSegment(snapshotId, 'snapshot id');
-  return join(
-    agentSessionsRoot(workspaceDb),
-    agentSessionId,
-    'aep-snapshots',
-    `${snapshotId}.json`
-  );
+  return join(agentSessionsRoot(workspaceDb), launchId, 'aep-snapshots', `${snapshotId}.json`);
 }

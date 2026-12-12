@@ -378,7 +378,7 @@ describe('worker runtime provenance import', () => {
         workspaceId: fixture.lineage.workspaceId,
         threadId: fixture.lineage.threadId,
         turnId: fixture.lineage.turnId,
-        agentSessionId: fixture.lineage.agentSessionId,
+        launchId: fixture.lineage.launchId,
         sourceKind: 'worker-runtime-provenance-raw',
         rawEvidenceRefs: [],
         retentionClass: 'restricted-raw',
@@ -391,7 +391,7 @@ describe('worker runtime provenance import', () => {
         workspaceId: fixture.lineage.workspaceId,
         threadId: fixture.lineage.threadId,
         turnId: fixture.lineage.turnId,
-        agentSessionId: fixture.lineage.agentSessionId,
+        launchId: fixture.lineage.launchId,
         sourceKind: 'worker-runtime-provenance-index',
         rawEvidenceRefs: [],
         redactedEvidenceRefs: [
@@ -420,7 +420,7 @@ describe('worker runtime provenance import', () => {
           workspaceId: fixture.lineage.workspaceId,
           threadId: fixture.lineage.threadId,
           turnId: fixture.lineage.turnId,
-          agentSessionId: fixture.lineage.agentSessionId,
+          launchId: fixture.lineage.launchId,
           backendType: 'openshell',
           backendVersion: '0.0.80',
           placement: 'local',
@@ -966,7 +966,7 @@ async function startGatewayCall(
   }
 ): Promise<void> {
   await startCapabilityCall({
-    agentSessionId: fixture.lineage.agentSessionId,
+    launchId: fixture.lineage.launchId,
     authorityActor: fixture.environmentPackage.scope.triggerActor,
     callId: input.callId,
     capabilityId: 'llm.responses',
@@ -1129,7 +1129,7 @@ async function createImportFixture(
       agentSetup: createTestAgentSetup({
         requiredCapabilities: ['trusted-worker-inference-relay', 'worker.runtime-provenance.v1'],
       }),
-      agentSessionId: 'as_00000000-0000-7c2e-a01d-b45cef0b9283',
+      launchId: 'as_00000000-0000-7c2e-a01d-b45cef0b9283',
       triggerActor: turn.triggerActor,
       backend: {
         kind: 'openshell',
@@ -1150,7 +1150,7 @@ async function createImportFixture(
   return {
     environmentPackage,
     lineage: {
-      agentSessionId: environmentPackage.scope.agentSessionId,
+      launchId: environmentPackage.scope.launchId,
       packageSnapshotId: environmentPackage.snapshotId,
       requestId: environmentPackage.scope.requestId ?? null,
       threadId: environmentPackage.scope.threadId,

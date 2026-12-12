@@ -534,7 +534,7 @@ function matchesRefusedAttempt(
     attempt.deadline === null &&
     attempt.disposition === 'not_accepted' &&
     attempt.inputRef !== null &&
-    attempt.agentSessionId !== null
+    attempt.launchId !== null
   );
 }
 
@@ -595,7 +595,7 @@ function originalRefusalProblem(
     for (const attempt of attempts.slice(start, end)) {
       if (
         attempt.queueEntryId !== held.queueEntryId ||
-        attempt.agentSessionId !== held.agentSessionId ||
+        attempt.launchId !== held.launchId ||
         !attempt.bindingRef ||
         bindings.has(attempt.bindingRef)
       )

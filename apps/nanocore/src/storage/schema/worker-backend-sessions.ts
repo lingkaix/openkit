@@ -33,7 +33,7 @@ export const workerBackendSessions = sqliteTable(
     /** Turn lineage id. */
     turnId: text('turn_id').notNull(),
     /** AgentSession lineage id. */
-    agentSessionId: text('agent_session_id').notNull(),
+    launchId: text('launch_id').notNull(),
     /** Agent environment package snapshot id. */
     packageSnapshotId: text('package_snapshot_id').notNull(),
     /** Physical backend family. */
@@ -86,7 +86,7 @@ export const workerBackendSessions = sqliteTable(
       table.workspaceId,
       table.threadId,
       table.turnId,
-      table.agentSessionId,
+      table.launchId,
       table.packageSnapshotId
     ),
     index('worker_backend_sessions_state_idx').on(table.state, table.updatedAt),

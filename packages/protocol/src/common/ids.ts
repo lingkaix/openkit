@@ -40,7 +40,7 @@ export const KnowledgeEntryIdSchema = z.string().min(1);
 export const AgentIdSchema = z.string().min(1);
 
 /** Canonical as entity identity at a boundary that names its kind. */
-export const AgentSessionIdSchema = z.string().regex(entityIdPattern('as'));
+export const LaunchIdSchema = z.string().regex(entityIdPattern('as'));
 
 /**
  * Owner-defined selector or request identity; excluded from entity allocation.

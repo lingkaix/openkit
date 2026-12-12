@@ -88,7 +88,7 @@ it.each(['existing', 'new'] as const)(
             threadId: DEMO_THREAD_ID,
             agentId: manifest.id,
             principalId: actorId,
-            agentSessionId: 'as_00000000-0000-713e-88a7-b182503728ab',
+            launchId: 'as_00000000-0000-713e-88a7-b182503728ab',
           })
         : undefined;
     const executor = new SimulatedTurnExecutor({ coreDb });
@@ -257,7 +257,7 @@ describe('existing Worker origin admission', () => {
         threadId: thread.id,
         agentId: setup.manifest.id,
         principalId: actorId,
-        agentSessionId: 'as_00000000-0000-713e-88a7-b182503728ab',
+        launchId: 'as_00000000-0000-713e-88a7-b182503728ab',
       });
       const app = createAppWithWorkspaceAuthority({
         agentManifests: [setup.manifest],

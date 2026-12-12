@@ -49,7 +49,7 @@ export type TaskWorkerStarter = (input: {
   /** Called only after the ordinary scheduler has admitted and persisted this exact Task Turn. */
   onTurnCreated: (
     turn: Awaited<ReturnType<FsStore['createTurn']>>,
-    agentSessionId: string | null
+    launchId: string | null
   ) => void | Promise<void>;
 }) => Promise<Awaited<ReturnType<FsStore['createTurn']>>>;
 /** Task inputs contain current read citations, never a second per-Task proposal. */
@@ -290,8 +290,8 @@ export function createCoordinatorTaskTool(options: {
                   requestId,
                   requestedAgentId: input.agentId,
                   reservedTurnId: turnId,
-                  onTurnCreated: async (created, agentSessionId) => {
-                    await onAdmitted(created, agentSessionId);
+                  onTurnCreated: async (created, launchId) => {
+                    await onAdmitted(created, launchId);
                     const at = created.startedAt ?? new Date().toISOString();
                     await options.store.createItem({
                       id: deriveEntityId('it', ['goal-task-handoff', created.id]),

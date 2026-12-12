@@ -122,7 +122,7 @@ async function createFixture() {
   recordTestExecutionAttempt(coreDb, {
     entry,
     attemptId: testEntityId('attempt', 'lease_backend_session'),
-    agentSessionId: 'as_00000000-0000-741c-b104-26abc3a228bc',
+    launchId: 'as_00000000-0000-741c-b104-26abc3a228bc',
     inputRef: 'aepsnap_backend_session',
     bindingRef: 'lease-binding:lease_backend_session',
     sessionCompatibilityKey: 'fixture-compatibility',
@@ -163,7 +163,7 @@ function materializingInput() {
     },
     backendVersion: '0.0.99',
     identity: {
-      agentSessionId: 'as_00000000-0000-741c-b104-26abc3a228bc',
+      launchId: 'as_00000000-0000-741c-b104-26abc3a228bc',
       backendKind: 'openshell',
       backendSessionId: testEntityId('sbxi', 'backend_session'),
       deploymentId: 'deployment-test',
@@ -291,7 +291,7 @@ it('rolls back V1 on a pin abort or foreign incarnation, then refuses a second a
     createAndReserveWorkerStorageAttachment(
       coreDb,
       {
-        agentSessionId: session.agentSessionId,
+        launchId: session.launchId,
         authorizeContributor: () => true,
         deploymentId: session.deploymentId,
         storageRef: selectedStorageRef,
@@ -401,7 +401,7 @@ async function seedEmptyBackendHandoff(coreDb: CoreDb) {
   const snapshot = await resolveAgentEnvironmentPackage({
     captureCoverage: { scope: 'server', value: 'off' },
     agentSetup: createTestAgentSetup(),
-    agentSessionId: identity.agentSessionId,
+    launchId: identity.launchId,
     backend: { kind: 'openshell' },
     createdAt: '2026-07-15T00:00:02.000Z',
     requestId: 'request-backend-session-handoff',
@@ -479,7 +479,7 @@ async function prepareBackendLaunch(
   });
   await openNanoHostHarnessHandle(owner, {
     bindingCompatibilityKey: 'e'.repeat(64),
-    agentSessionId: identity.agentSessionId,
+    launchId: identity.launchId,
     harnessHandleId,
     effectiveSetupGeneration: 1,
     harnessInstanceId,
@@ -491,13 +491,13 @@ async function prepareBackendLaunch(
     joinTestHarnessRun(sqlite, {
       ...lineage,
       attemptId,
-      agentSessionId: identity.agentSessionId,
+      launchId: identity.launchId,
       harnessHandleId,
       harnessInstanceId,
       harnessSequence: 0,
       timestamp,
       sandboxRuntimeId: identity.backendSessionId,
-      originalLaunchRef: identity.agentSessionId,
+      originalLaunchRef: identity.launchId,
       agentId: 'agent_codex_host',
     })
   );
@@ -507,7 +507,7 @@ async function prepareBackendLaunch(
       body: {
         ...lineage,
         aepRef: '/openkit/sessions/backend/config/package.json',
-        agentSessionId: identity.agentSessionId,
+        launchId: identity.launchId,
         harnessHandleId,
         contextPackageId: `ctxpkg_${lineage.turnId}`,
         contextRef: '/openkit/sessions/backend/context',
@@ -623,7 +623,7 @@ describe('worker backend sessions', () => {
       const replay = await recordWorkerBackendSessionMaterializing(coreDb, materializingInput());
 
       expect(first).toEqual({
-        agentSessionId: 'as_00000000-0000-741c-b104-26abc3a228bc',
+        launchId: 'as_00000000-0000-741c-b104-26abc3a228bc',
         backendKind: 'openshell',
         deploymentId: 'deployment-test',
         backendLineage: {
@@ -836,7 +836,7 @@ describe('worker backend sessions', () => {
           ...materializingInput(),
           identity: {
             ...materializingInput().identity,
-            agentSessionId: 'as_00000000-0000-7f97-a9ca-e375aab5a2da',
+            launchId: 'as_00000000-0000-7f97-a9ca-e375aab5a2da',
             packageSnapshotId: 'aepsnap_plan_from_another_lease',
           },
         })
@@ -939,7 +939,7 @@ describe('worker backend sessions', () => {
         backendFixtureDb(coreDb)
           .sqlite.prepare(
             `INSERT INTO worker_backend_sessions (
-               attempt_id, workspace_id, thread_id, turn_id, agent_session_id,
+               attempt_id, workspace_id, thread_id, turn_id, launch_id,
                package_snapshot_id, backend_kind, deployment_id, backend_version,
                runtime_target_id, origin_physical_epoch, backend_lineage_json, sandbox_binding_ref,
                backend_session_id, staging_directory_ref, transient_provider_instance_id,
@@ -1003,7 +1003,7 @@ describe('worker backend sessions', () => {
     const probe = () =>
       sqlite
         .prepare(`INSERT INTO worker_backend_sessions (
-        attempt_id,workspace_id,thread_id,turn_id,agent_session_id,
+        attempt_id,workspace_id,thread_id,turn_id,launch_id,
         package_snapshot_id,backend_kind,deployment_id,backend_version,
         runtime_target_id,origin_physical_epoch,backend_lineage_json,sandbox_binding_ref,backend_session_id,
         staging_directory_ref,transient_provider_instance_id,workspace_handoff_state,

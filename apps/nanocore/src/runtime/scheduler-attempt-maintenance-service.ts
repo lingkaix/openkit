@@ -140,7 +140,7 @@ export function logRecoveryMaintenanceFailure(
   check: keyof typeof MAINTENANCE_FAILURE_DIAGNOSTICS,
   subject?: Pick<
     SchedulerExecutionAttemptRecord,
-    'attemptId' | 'workspaceId' | 'threadId' | 'turnId' | 'agentSessionId'
+    'attemptId' | 'workspaceId' | 'threadId' | 'turnId' | 'launchId'
   >
 ): void {
   const [errorCode, summary] = MAINTENANCE_FAILURE_DIAGNOSTICS[check];
@@ -156,9 +156,7 @@ export function logRecoveryMaintenanceFailure(
               'openkit.workspace.id': subject.workspaceId,
               'openkit.thread.id': subject.threadId,
               'openkit.turn.id': subject.turnId,
-              ...(subject.agentSessionId
-                ? { 'openkit.agent.session.id': subject.agentSessionId }
-                : {}),
+              ...(subject.launchId ? { 'openkit.agent.session.id': subject.launchId } : {}),
             }
           : {}),
       },

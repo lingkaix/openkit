@@ -98,7 +98,7 @@ export async function resolveCurrentWorkerSource(
       turn.status !== 'running' ||
       workspaceIdForOwner(turn.owner) !== scope.workspaceId ||
       turn.threadId !== scope.threadId ||
-      launchForTurn(input.workspaceDb.sqlite, turn) !== scope.agentSessionId ||
+      launchForTurn(input.workspaceDb.sqlite, turn) !== scope.launchId ||
       turn.agentId !== input.environmentPackage.agent.agentId ||
       !currentSchedulerAdmissionWorkspaceAuthority(input.coreDb, admission, 'thread.read', true) ||
       requireNanoHostObservation(input.coreDb, (sqlite) =>
@@ -120,7 +120,7 @@ export async function resolveCurrentWorkerSource(
       kind: 'agent' as const,
       userId,
       agentId: input.environmentPackage.agent.agentId,
-      processId: scope.agentSessionId,
+      processId: scope.launchId,
     };
 
     const destination = input.store.getThread(scope.workspaceId, scope.threadId);
@@ -220,7 +220,7 @@ export async function resolveCurrentWorkerSource(
   });
   if (
     trace.packageSnapshotId !== input.environmentPackage.snapshotId ||
-    trace.agentSessionId !== scope.agentSessionId
+    trace.launchId !== scope.launchId
   )
     throw new Error('Current source package is unavailable.');
   const source = trace.sourceFiles?.find((entry) => entry.packagePath === inventoryPath);

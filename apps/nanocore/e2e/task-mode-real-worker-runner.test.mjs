@@ -57,7 +57,7 @@ function createPassingTaskModeFixture(options) {
   const workspaceId = 'workspace_acceptance';
   const threadId = 'thread_acceptance';
   const turnId = 'turn_acceptance';
-  const agentSessionId = 'agent_session_acceptance';
+  const launchId = 'agent_session_acceptance';
   const packageSnapshotId = 'snapshot_acceptance';
   const origins = [
     'rto_000000000000000000000001',
@@ -65,7 +65,7 @@ function createPassingTaskModeFixture(options) {
     'rto_000000000000000000000003',
   ];
   const capabilityCalls = origins.map((runtimeOriginRef, index) => ({
-    agentSessionId,
+    launchId,
     family: 'llm',
     id: `call_${index + 1}`,
     packageSnapshotId,
@@ -111,7 +111,7 @@ function createPassingTaskModeFixture(options) {
           'environment.snapshot-list': async () => ({
             items: [
               {
-                agentSessionId,
+                launchId,
                 backendKind: 'openshell',
                 runtimeKind: 'codex',
                 snapshot: {
@@ -170,7 +170,7 @@ function createPassingTaskModeFixture(options) {
           'evidence.runtime-list': async () => ({
             runtimeEvidence: [
               {
-                agentSessionId,
+                launchId,
                 backendType: 'openshell',
                 backendVersion: '0.1.10',
                 outcome: 'succeeded',

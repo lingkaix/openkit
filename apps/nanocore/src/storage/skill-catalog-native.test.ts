@@ -700,7 +700,7 @@ it('retains purge bytes when a real evidence reference arrives during admission 
       threadId: null,
       goalId: null,
       turnId: null,
-      agentSessionId: null,
+      launchId: null,
       backendType: null,
       sourceKind: 'skill-comparison',
       summary: 'Real retained Skill reference.',

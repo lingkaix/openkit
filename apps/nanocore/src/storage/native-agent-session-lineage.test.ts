@@ -124,7 +124,7 @@ describe('native Turn launch lineage', () => {
     try {
       for (const { turn, launch } of [prior, current]) {
         const published = reopened.getTurnById(turn.id);
-        expect(published).not.toHaveProperty('agentSessionId');
+        expect(published).not.toHaveProperty('launchId');
         expect(reopened.getTurnLineage(published)?.launchId).toBe(launch.launchId);
         expect(
           readTurnSandboxRun(db.sqlite, { workspaceId, threadId: turn.threadId, turnId: turn.id })

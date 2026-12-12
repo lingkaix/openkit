@@ -156,7 +156,7 @@ const attemptId = testEntityId('attempt', 'admitted-native-recovery');
 const workspaceId = testEntityId('ws', 'admitted-native-recovery');
 const threadId = testEntityId('th', 'admitted-native-recovery');
 const turnId = testEntityId('tu', 'admitted-native-recovery');
-const agentSessionId = testEntityId('as', 'admitted-native-recovery');
+const launchId = testEntityId('as', 'admitted-native-recovery');
 const deploymentId = testEntityId('dep', 'admitted-native-recovery');
 const targetId = 'recovery-target';
 const physicalEpoch = 'hepoch_019af584-0000-7abc-8123-456789abcdef';
@@ -183,7 +183,7 @@ const lease: NanoHostRecoveryLease = {
     workspaceId,
     threadId,
     turnId,
-    agentSessionId,
+    launchId,
     bindingRef,
     inputRef,
     operationId,
@@ -218,7 +218,7 @@ async function fixture(mode: 'live' | 'queued' = 'live') {
   owner.setup((sqlite) =>
     sqlite
       .prepare(`INSERT INTO worker_backend_sessions (
-      attempt_id, workspace_id, thread_id, turn_id, agent_session_id, package_snapshot_id,
+      attempt_id, workspace_id, thread_id, turn_id, launch_id, package_snapshot_id,
       backend_kind, deployment_id, backend_session_id, staging_directory_ref,
       workspace_handoff_state, state, created_at, updated_at, runtime_target_id,
       origin_physical_epoch, backend_lineage_json, sandbox_binding_ref, worker_route_binding_json
@@ -229,7 +229,7 @@ async function fixture(mode: 'live' | 'queued' = 'live') {
         workspaceId,
         threadId,
         turnId,
-        agentSessionId,
+        launchId,
         inputRef,
         deploymentId,
         mode === 'queued' ? 'materialized' : 'launching',
@@ -447,7 +447,7 @@ it('refuses a cleanup transition with stale Native session or recovery proof', a
   expect(f.read()).toEqual(original);
 });
 
-const lineage = { workspaceId, threadId, turnId, agentSessionId, packageSnapshotId: inputRef };
+const lineage = { workspaceId, threadId, turnId, launchId, packageSnapshotId: inputRef };
 const original = { lease, requestId: null };
 const binding = { sandboxBindingRef: bindingRef, lineage, tokenHash: 'a'.repeat(64) };
 
@@ -465,7 +465,7 @@ async function queuedSubmission(seedHarness = true) {
     deadline,
     workspaceId,
     threadId,
-    agentSessionId,
+    launchId,
     harnessHandleId: 'session-binding',
     workerControlTokenHash: binding.tokenHash,
     inferenceTokenHash: 'b'.repeat(64),
@@ -494,15 +494,15 @@ async function queuedSubmission(seedHarness = true) {
         .run(sandboxIncarnation, operationId, body, sha256Hex(body), created, created);
       sqlite
         .prepare(`INSERT INTO harness_handles (
-      harness_handle_id,harness_instance_id,agent_session_id,workspace_id,thread_id,
+      harness_handle_id,harness_instance_id,launch_id,workspace_id,thread_id,
       binding_compatibility_key,effective_setup_generation,native_handle_state,
       next_turn_sequence,cleanup_state,created_at,updated_at,image_digest
     ) VALUES ('session-binding','harness',?,?,?,'compat',1,'ready',0,'clean',?,?,'image')`)
-        .run(agentSessionId, workspaceId, threadId, created, created);
+        .run(launchId, workspaceId, threadId, created, created);
       joinTestHarnessRun(sqlite, {
         workspaceId,
         threadId,
-        agentSessionId,
+        launchId,
         attemptId,
         turnId,
         sandboxRuntimeId: sandboxIncarnation,
@@ -518,7 +518,7 @@ async function queuedSubmission(seedHarness = true) {
     placement: {
       workspaceId,
       threadId,
-      agentSessionId,
+      launchId,
       runtimeTargetId: targetId,
       identityId: targetId,
       deploymentId,
@@ -781,7 +781,7 @@ async function admitOriginal(prepareWorkspace = false, submitNative = true) {
   });
   const now = () => created;
   createSchedulerExecutionAttempt(core, { entry, attemptId, preparationInput: {}, now });
-  bindSchedulerExecutionAttemptSession(core, { attemptId, agentSessionId, now });
+  bindSchedulerExecutionAttemptSession(core, { attemptId, launchId, now });
   finalizeSchedulerExecutionAttemptInput(core, { attemptId, inputRef, bindingRef, now });
   expect(readRetainedNanoHostSubmission(core, attemptId)).toBeNull();
   const dispatch = () =>
@@ -856,7 +856,7 @@ async function admitOriginal(prepareWorkspace = false, submitNative = true) {
           connectionGeneration: 1,
           workspaceId,
           threadId,
-          agentSessionId,
+          launchId,
         }),
       ],
       retryDeclarationRef: null,
@@ -991,7 +991,7 @@ function _cleanupRequest({ core, f }: Awaited<ReturnType<typeof admitOriginal>>)
   const lease = readRetainedNanoHostSubmission(core, attemptId)!.lease;
   const { session, proof } = readNanoHostRecoveryLease(f.owner.sqlite, lease);
   const {
-    agentSessionId,
+    launchId,
     backendSessionId,
     deploymentId,
     packageSnapshotId,
@@ -1000,7 +1000,7 @@ function _cleanupRequest({ core, f }: Awaited<ReturnType<typeof admitOriginal>>)
     transientProviderInstanceId,
   } = session;
   const identity = {
-    agentSessionId,
+    launchId,
     backendKind: 'openshell' as const,
     backendSessionId,
     deploymentId,
@@ -1301,7 +1301,7 @@ it('claims and rolls back only the exact admitted Native Sandbox and original dr
   recordTestExecutionAttempt(core, {
     entry: successorEntry,
     attemptId: successorAttemptId,
-    agentSessionId: successorSessionId,
+    launchId: successorSessionId,
     inputRef,
     bindingRef: `attempt-binding:${successorAttemptId}`,
     retirementSelection: {
@@ -1311,7 +1311,7 @@ it('claims and rolls back only the exact admitted Native Sandbox and original dr
       workspaceId: successorWorkspaceId,
       threadId: successorThreadId,
       turnId: successorTurnId,
-      agentSessionId: successorSessionId,
+      launchId: successorSessionId,
       packageSnapshotId: inputRef,
       agentId: 'agent-1',
       workSlotRef: workerStorageDefaultWorkSlotRef(successorWorkspaceId, successorThreadId),
@@ -1341,7 +1341,7 @@ it('claims and rolls back only the exact admitted Native Sandbox and original dr
     incoming,
     bindings: [
       {
-        agentSessionId,
+        launchId,
         harnessHandleId: 'session-binding',
         harnessInstanceId: 'harness',
         harnessBindingRef: 'harness-binding',
@@ -1371,13 +1371,13 @@ it('claims and rolls back only the exact admitted Native Sandbox and original dr
   ).rejects.toThrow('changed before drain claim');
   f.owner.setup((sqlite) =>
     sqlite
-      .prepare('UPDATE worker_backend_sessions SET agent_session_id=?')
+      .prepare('UPDATE worker_backend_sessions SET launch_id=?')
       .run(testEntityId('as', 'foreign-idle-drain-session'))
   );
   await expect(submit()).rejects.toThrow('lacks the original Core backend admission');
   expect(drain()).toEqual(['accepting', 'accepting']);
   f.owner.setup((sqlite) =>
-    sqlite.prepare('UPDATE worker_backend_sessions SET agent_session_id=?').run(agentSessionId)
+    sqlite.prepare('UPDATE worker_backend_sessions SET launch_id=?').run(launchId)
   );
   const siblingIncarnation = testEntityId('sbxi', 'admitted-native-recovery-sibling');
   f.owner.setup((sqlite) =>
@@ -1493,7 +1493,7 @@ function attachOriginalStorage(
       goalId: null,
       taskId: null,
       threadId,
-      agentSessionId,
+      launchId,
       responsibleUserId,
       runtimeTargetId: targetId,
       authorizeContributor: () => true,
@@ -1769,7 +1769,7 @@ it.each(['completed', 'lost-result', 'contradictory-result', 'admitted-openings'
     const environmentPackage = AgentEnvironmentPackageSchema.parse({
       ...prepared,
       snapshotId: inputRef,
-      scope: { ...prepared.scope, workspaceId, threadId, turnId, agentSessionId, requestId: null },
+      scope: { ...prepared.scope, workspaceId, threadId, turnId, launchId, requestId: null },
     });
     await recordAgentEnvironmentPackageSnapshot(workspace, {
       createdAt: environmentPackage.createdAt,
@@ -2073,7 +2073,7 @@ it.each([
       ...pkg.runtime,
       image: { kind: 'reference', ref: 'registry.example/worker', pullPolicy: 'if-not-present' },
     },
-    scope: { ...pkg.scope, workspaceId, threadId, turnId, agentSessionId, requestId: null },
+    scope: { ...pkg.scope, workspaceId, threadId, turnId, launchId, requestId: null },
   });
   await recordAgentEnvironmentPackageSnapshot(workspace, {
     createdAt: created,
@@ -2091,7 +2091,7 @@ it.each([
   });
   const now = () => classifiedAt;
   createSchedulerExecutionAttempt(core, { entry, attemptId, preparationInput: {}, now });
-  bindSchedulerExecutionAttemptSession(core, { attemptId, agentSessionId, now });
+  bindSchedulerExecutionAttemptSession(core, { attemptId, launchId, now });
   finalizeSchedulerExecutionAttemptInput(core, { attemptId, inputRef, bindingRef, now });
   const admitted = await openAdmittedTestNanoHost(core);
   onTestFinished(shutdownControlStoreWorkerClient);
@@ -2107,7 +2107,7 @@ it.each([
         core,
         {
           attemptId,
-          agentSessionId,
+          launchId,
           bindingRef,
           inputRef,
           queueEntryId: entry.queueEntryId,
@@ -2183,7 +2183,7 @@ it.each([
     });
     return bindSchedulerExecutionAttemptSession(core, {
       attemptId: sibling.attemptId,
-      agentSessionId,
+      launchId,
       now,
     });
   };
@@ -2465,7 +2465,7 @@ it.each([
   const pkg = AgentEnvironmentPackageSchema.parse({
     ...prepared,
     snapshotId: inputRef,
-    scope: { ...prepared.scope, workspaceId, threadId, turnId, agentSessionId, requestId: null },
+    scope: { ...prepared.scope, workspaceId, threadId, turnId, launchId, requestId: null },
   });
   await recordAgentEnvironmentPackageSnapshot(workspace, {
     createdAt: pkg.createdAt,

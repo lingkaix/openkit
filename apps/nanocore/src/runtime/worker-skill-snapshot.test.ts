@@ -66,7 +66,7 @@ describe('exact retained Worker Skill delivery', () => {
   let first: ReturnType<typeof importWorkspaceSkill>;
   let environmentPackage: AgentEnvironmentPackage;
   let userId: string;
-  let agentSessionId: string;
+  let launchId: string;
   const agentSetup = createTestAgentSetup({ skillIds: ['repo-guidelines'] });
 
   /** Resolves the current/pinned selection through the real AEP owner. */
@@ -75,7 +75,7 @@ describe('exact retained Worker Skill delivery', () => {
       await resolveAgentEnvironmentPackage({
         captureCoverage: { scope: 'server', value: 'off' },
         agentSetup: selectedSetup,
-        agentSessionId,
+        launchId,
         backend: { kind: 'openshell' },
         coreDb,
         createdAt: '2026-10-05T00:00:00.000Z',
@@ -115,7 +115,7 @@ describe('exact retained Worker Skill delivery', () => {
     coreDb = openCoreDb(mkdtempSync(join(tmpdir(), 'openkit-exact-worker-skill-')));
     applyMigrations(coreDb);
     userId = ensureLocalUser(coreDb);
-    agentSessionId = allocateEntityId('as');
+    launchId = allocateEntityId('as');
     const demo = createDemoWorkspaceForUser(userId);
     store = await createDemoStore({ dataRoot: coreDb.dataRoot }, userId);
     turn = await store.createTurn(demo.workspace.id, demo.thread.id, 'Use exact retained Skill', {
@@ -208,12 +208,12 @@ describe('exact retained Worker Skill delivery', () => {
           contentDigest: `sha256:${createHash('sha256').update(SKILL_BODY).digest('hex')}`,
           entryKind: 'file',
           executable: false,
-          relativePath: `${agentSessionId}/supply/inputs/repo-guidelines/SKILL.md`,
+          relativePath: `${launchId}/supply/inputs/repo-guidelines/SKILL.md`,
           slot: 'worker-supply',
         },
         {
           entryKind: 'directory',
-          relativePath: `${agentSessionId}/supply/inputs/repo-guidelines/empty-dir`,
+          relativePath: `${launchId}/supply/inputs/repo-guidelines/empty-dir`,
           slot: 'worker-supply',
         },
         ...expectedFiles.map(([path, body, executable]) => ({
@@ -222,7 +222,7 @@ describe('exact retained Worker Skill delivery', () => {
           contentDigest: `sha256:${createHash('sha256').update(body).digest('hex')}`,
           entryKind: 'file',
           executable,
-          relativePath: `${agentSessionId}/supply/inputs/repo-guidelines/${path}`,
+          relativePath: `${launchId}/supply/inputs/repo-guidelines/${path}`,
           slot: 'worker-supply',
         })),
       ]);
@@ -563,7 +563,7 @@ describe('exact retained Worker Skill delivery', () => {
     await expect(
       executor.prepareLaunchForTurn(store, {
         agentSetup,
-        freshAgentSessionId: allocateEntityId('as'),
+        freshLaunchId: allocateEntityId('as'),
         requestId: null,
         turn,
         turnInput: 'Use exact retained Skill',

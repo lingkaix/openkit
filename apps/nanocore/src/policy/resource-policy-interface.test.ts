@@ -20,7 +20,7 @@ const userId = 'usr_00000000-0000-7000-8000-000000000001';
 const workspaceId = 'ws_00000000-0000-7000-8000-000000000001';
 const threadId = 'th_00000000-0000-7000-8000-000000000001';
 const turnId = 'tu_00000000-0000-7000-8000-000000000001';
-const agentSessionId = 'as_00000000-0000-7000-8000-000000000001';
+const launchId = 'as_00000000-0000-7000-8000-000000000001';
 
 /** Trusted public entry context; no operation is admitted or executed in this file. */
 const publicContext: AdmittedOperationContext = {
@@ -83,7 +83,7 @@ const workerIntent: z.input<typeof ResourcePolicyRequestIntentSchema> = {
       workspaceId,
       threadId,
       turnId,
-      agentSessionId,
+      launchId,
       packageSnapshotId: 'pkg-snapshot-2026-10-19',
     },
   },
@@ -138,7 +138,7 @@ const lineageRefusals: readonly {
           workspaceId,
           threadId,
           turnId,
-          agentSessionId,
+          launchId,
           packageSnapshotId: 'pkg-snapshot-2026-10-19',
           responsibleUserId: userId,
         },
@@ -155,7 +155,7 @@ const lineageRefusals: readonly {
         lineage: { workspaceId, threadId, turnId, packageSnapshotId: 'pkg-snapshot-2026-10-19' },
       },
     },
-    issue: { code: 'invalid_type', path: ['origin', 'lineage', 'agentSessionId'] },
+    issue: { code: 'invalid_type', path: ['origin', 'lineage', 'launchId'] },
   },
   {
     name: 'a malformed Worker AgentSession identity',
@@ -167,12 +167,12 @@ const lineageRefusals: readonly {
           workspaceId,
           threadId,
           turnId,
-          agentSessionId: 'as-not-a-canonical-identity',
+          launchId: 'as-not-a-canonical-identity',
           packageSnapshotId: 'pkg-snapshot-2026-10-19',
         },
       },
     },
-    issue: { code: 'invalid_format', path: ['origin', 'lineage', 'agentSessionId'] },
+    issue: { code: 'invalid_format', path: ['origin', 'lineage', 'launchId'] },
   },
   {
     name: 'an extra public actor field',
@@ -275,7 +275,7 @@ describe('resource Policy request intent schema', () => {
           workspaceId,
           threadId,
           turnId,
-          agentSessionId,
+          launchId,
           packageSnapshotId: 'pkg-snapshot-2026-10-19',
         },
       },

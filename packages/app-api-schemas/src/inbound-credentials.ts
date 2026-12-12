@@ -1,7 +1,7 @@
 import {
   AccessTokenIdSchema,
-  AgentSessionIdSchema,
   AuthenticationSessionIdSchema,
+  LaunchIdSchema,
   NanoHostTransportTokenIdSchema,
   RequestIdSchema,
   ThreadIdSchema,
@@ -46,7 +46,7 @@ export const InboundCredentialRecordSchema = z.discriminatedUnion('kind', [
       workspaceId: WorkspaceIdSchema,
       threadId: ThreadIdSchema,
       turnId: TurnIdSchema,
-      agentSessionId: AgentSessionIdSchema,
+      launchId: LaunchIdSchema,
       status: z.enum(['open', 'closing']),
       issuedAt: z.string().datetime(),
       expiresAt: z.string().datetime().nullable(),

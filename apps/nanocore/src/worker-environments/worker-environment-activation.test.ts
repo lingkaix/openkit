@@ -926,7 +926,7 @@ async function createResidentFixture(): Promise<ResidentFixture> {
   });
   const owner = currentAdmittedTestNanoHostOwner(coreDb)!;
   const workspaceId = workspace.id;
-  const agentSessionId = testEntityId('as', 'agent_session_activation');
+  const launchId = testEntityId('as', 'agent_session_activation');
   const sandboxRuntimeId = testEntityId('sbxi', 'activation');
   const sandboxBindingRef = 'sandbox_binding_activation';
   const harnessInstanceId = 'harness_activation';
@@ -952,12 +952,12 @@ async function createResidentFixture(): Promise<ResidentFixture> {
       workspaceId,
       threadId: thread.id,
       responsibleUserId: ACTOR.userId,
-      agentSessionId,
+      launchId,
       layout: LAYOUT,
     }
   );
   const handle = {
-    agentSessionId,
+    launchId,
     harnessInstanceId,
     workspaceId,
     threadId: thread.id,

@@ -62,7 +62,7 @@ async function waitForSelectedWorkerLoopCloseout(input: {
         input.turnId
       );
       expect(checkpoint).not.toBeNull();
-      expect(checkpoint!.workerSessionId).toBe(attempts[0]!.agent_session_id);
+      expect(checkpoint!.workerSessionId).toBe(attempts[0]!.launch_id);
       expect(checkpoint).toMatchObject(
         input.checkpointOutcome === 'preserved'
           ? { stage: 'running_worker', stopReason: null }

@@ -872,7 +872,7 @@ export async function prepareControlRecoveryHistory(
     triggerActor: { kind: 'system' as const, id: 'workspace-recovery', responsibleUserId: null },
     triggerSource: { kind: 'system-input' as const, summary: 'Offline recovery closeout' },
     agentId: null,
-    agentSessionId: null,
+    launchId: null,
     configVersion: null,
     items,
     status: 'completed' as const,

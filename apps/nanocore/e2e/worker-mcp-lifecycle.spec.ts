@@ -43,11 +43,11 @@ import {
 } from '@openkit/protocol';
 import { describe, it, onTestFailed, onTestFinished } from 'vitest';
 import transportRevision from '../dist/auth/nanohost-transport-revision.json' with { type: 'json' };
+import { testNanoHostReadiness } from '../dist/test-support/nanohost-readiness.js';
 import {
   stockCreateReceipt,
   TEST_CREATE_RECEIPT_STORE_ID,
 } from '../dist/test-support/stock-nanohost-peer.js';
-import { testNanoHostReadiness } from '../dist/test-support/nanohost-readiness.js';
 import { fetchWhenCaptureAllows } from './_lib/capture-fence.js';
 import {
   completeServerBootstrap,
@@ -188,7 +188,7 @@ interface EffectCommand {
     [key: string]: unknown;
   };
   body: {
-    agentSessionId: string;
+    launchId: string;
     workspaceId: string;
     threadId: string;
     turnId: string;
@@ -810,7 +810,7 @@ async function runPublicWorkerMcpTurn(input: {
         );
         assert.equal(
           metadata.relativePath,
-          `${environmentPackage.scope.agentSessionId}/config/package.json`
+          `${environmentPackage.scope.launchId}/config/package.json`
         );
         assert.deepEqual(environmentPackage.runtime.environment, {
           imageDigest: smokeImageDigest,
@@ -818,7 +818,7 @@ async function runPublicWorkerMcpTurn(input: {
         });
       } else if (metadata.slot === 'context') {
         assert.ok(environmentPackage, 'NanoHost imported Context before the canonical AEP.');
-        const contextPrefix: string = `${environmentPackage.scope.agentSessionId}/context/`;
+        const contextPrefix: string = `${environmentPackage.scope.launchId}/context/`;
         assert.ok(metadata.relativePath.startsWith(contextPrefix));
         contextFiles.set(metadata.relativePath.slice(contextPrefix.length), imported.bodyBytes);
       } else {
@@ -852,7 +852,7 @@ async function runPublicWorkerMcpTurn(input: {
         assert.equal(opened, null, 'NanoHost opened more than one AgentSession.');
         assert.ok(environmentPackage, 'NanoHost opened the AgentSession before its AEP import.');
         opened = command;
-        assert.equal(environmentPackage.scope.agentSessionId, opened.body.agentSessionId);
+        assert.equal(environmentPackage.scope.launchId, opened.body.launchId);
         assert.equal(environmentPackage.scope.workspaceId, opened.body.workspaceId);
         assert.equal(environmentPackage.scope.threadId, opened.body.threadId);
         harnessOperations.push(opened.operation);
@@ -885,7 +885,7 @@ async function runPublicWorkerMcpTurn(input: {
   assert.ok(contextInputs[0]);
   assert.equal(
     contextInputs[0].target,
-    `/openkit/sessions/${environmentPackage.scope.agentSessionId}/context`
+    `/openkit/sessions/${environmentPackage.scope.launchId}/context`
   );
   assert.equal(contextManifest.contextPackageId, `ctxpkg_${environmentPackage.scope.turnId}`);
   assert.equal(started.body.contextPackageId, contextManifest.contextPackageId);
@@ -902,19 +902,19 @@ async function runPublicWorkerMcpTurn(input: {
   const inferenceToken = requireString(started.body.inferenceToken, 'Inference token');
   const distinctTokenCount = new Set([capabilityToken, workerControlToken, inferenceToken]).size;
   assert.equal(distinctTokenCount, 3);
-  assert.equal(started.body.agentSessionId, environmentPackage.scope.agentSessionId);
+  assert.equal(started.body.launchId, environmentPackage.scope.launchId);
   assert.equal(started.body.packageSnapshotId, environmentPackage.snapshotId);
   assert.equal(
     started.body.aepRef,
-    `/openkit/sessions/${environmentPackage.scope.agentSessionId}/config/package.json`
+    `/openkit/sessions/${environmentPackage.scope.launchId}/config/package.json`
   );
   assert.equal(
     started.body.contextRef,
-    `/openkit/sessions/${environmentPackage.scope.agentSessionId}/context`
+    `/openkit/sessions/${environmentPackage.scope.launchId}/context`
   );
   assert.equal(started.body.turnId, environmentPackage.scope.turnId);
   const lineage = {
-    agentSessionId: environmentPackage.scope.agentSessionId,
+    launchId: environmentPackage.scope.launchId,
     packageSnapshotId: environmentPackage.snapshotId,
     requestId: requireString(environmentPackage.scope.requestId, 'AEP request identity'),
     threadId: environmentPackage.scope.threadId,
@@ -988,7 +988,7 @@ async function runPublicWorkerMcpTurn(input: {
   await input.delayedAck?.wait(1);
   const artifact =
     expectedMcpCalls === 1
-      ? submitWorkerArtifact(h2, capabilityToken, lineage.agentSessionId)
+      ? submitWorkerArtifact(h2, capabilityToken, lineage.launchId)
       : undefined;
   void artifact?.catch(() => undefined);
   const result = settleHarness(h2, integrationBindingRef, started, {
@@ -1317,7 +1317,7 @@ async function postWorkerInference(
       openkit_runtime_hint: {
         runtimeFamily: 'codex',
         requestKind: 'turn',
-        nativeSessionId: environmentPackage.scope.agentSessionId,
+        nativeSessionId: environmentPackage.scope.launchId,
         nativeThreadId: environmentPackage.scope.threadId,
       },
     }),
@@ -1500,7 +1500,7 @@ async function startInferenceProvider() {
 async function submitWorkerArtifact(
   h2: ClientHttp2Session,
   capabilityToken: string,
-  agentSessionId: string
+  launchId: string
 ): Promise<string> {
   const client = new Client({ name: 'openkit-public-work-l3', version: '1.0.0' });
   try {
@@ -1518,7 +1518,7 @@ async function submitWorkerArtifact(
       name: 'work_artifact_submit',
       arguments: {
         requestId: randomUUID(),
-        path: `/openkit/sessions/${agentSessionId}/outputs/golden-l3.txt`,
+        path: `/openkit/sessions/${launchId}/outputs/golden-l3.txt`,
         title: 'L3 artifact',
         kind: 'file',
         mediaType: 'text/plain',
@@ -1534,7 +1534,7 @@ async function submitWorkerArtifact(
     );
     const exported = await waitForEffect(h2, 'file.export', () => failure);
     assert.equal(exported.command.slot, 'turn-output');
-    assert.equal(exported.command.relativePath, `${agentSessionId}/outputs/golden-l3.txt`);
+    assert.equal(exported.command.relativePath, `${launchId}/outputs/golden-l3.txt`);
     await settleFileExport(h2, exported.command, artifactBytes);
     const submitted = await result;
     assert.notEqual(submitted.isError, true);

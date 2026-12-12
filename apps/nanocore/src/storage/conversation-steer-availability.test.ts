@@ -134,11 +134,11 @@ async function liveFixture(runtime: { adapter: string; version: string }) {
     undefined,
     { turnId, status: 'pending', agentId: f.manifest.id, executorKind: 'worker' }
   );
-  const agentSessionId = allocateEntityId('as');
+  const launchId = allocateEntityId('as');
   admitted = await native.admitTurn(entry, {
     attemptId: testEntityId('attempt', `catalog-${turnId}`),
-    agentSessionId,
-    candidateAgentSessionId: agentSessionId,
+    launchId,
+    candidateLaunchId: launchId,
   });
   const app = createAppWithLocalIdentity({ ...f.options, turnExecutor: native.executor });
   return { ...f, native, app, turnId, scope };
@@ -170,7 +170,7 @@ describe('Conversation target live-steer availability', () => {
         threadId: thread.id,
         agentId: f.manifest.id,
         principalId: f.userId,
-        agentSessionId: allocateEntityId('as'),
+        launchId: allocateEntityId('as'),
       });
     }
     for (const thread of threads) {

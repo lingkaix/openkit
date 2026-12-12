@@ -940,7 +940,7 @@ export async function prepareNanoHostOwner(
           const record = findNamedAgentEnvironmentPackageSnapshot(
             workspace,
             session.workspaceId,
-            session.agentSessionId,
+            session.launchId,
             session.packageSnapshotId
           );
           const pkg = record?.snapshot;
@@ -1418,7 +1418,7 @@ export function createApp(options: CreateAppOptions = {}): Hono<{ Variables: Aut
     workspaceId: string;
     threadId: string;
     turnId: string;
-    agentSessionId: string;
+    launchId: string;
     packageSnapshotId: string;
   }): Promise<void> =>
     turnExecutor.interruptTurn(sharedStore, lineage.turnId, {
@@ -2057,7 +2057,7 @@ export function createApp(options: CreateAppOptions = {}): Hono<{ Variables: Aut
     readonly assertFileInputAdmission?: () => void;
     readonly onTurnCreated?: (
       turn: z.infer<typeof TurnSchema>,
-      agentSessionId: string | null
+      launchId: string | null
     ) => void | Promise<void>;
   }): Promise<z.infer<typeof TurnSchema>> {
     const snapshot = runtimeConfig();

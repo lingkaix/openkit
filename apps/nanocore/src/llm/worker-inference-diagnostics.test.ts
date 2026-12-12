@@ -156,7 +156,7 @@ async function fixture(
       privateRoute: { providerProfileId: 'provider', providerModel: 'native-model' },
       requiredCapabilities: ['trusted-worker-inference-relay'],
     }),
-    agentSessionId: testEntityId('as', 'as_diagnostics'),
+    launchId: testEntityId('as', 'as_diagnostics'),
     backend: { kind: 'openshell' },
     captureCoverage: store.getTurnCaptureCoverage(turn.id)!,
     createdAt: new Date().toISOString(),

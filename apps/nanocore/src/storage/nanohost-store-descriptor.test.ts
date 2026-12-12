@@ -122,7 +122,7 @@ describe('NanoHost extension baseline', () => {
           expect.objectContaining({
             name: 'harness_handles_launch_idx',
             sql: expect.stringMatching(
-              /CREATE UNIQUE INDEX[\s\S]+ON `harness_handles` \(`agent_session_id`\)/
+              /CREATE UNIQUE INDEX[\s\S]+ON `harness_handles` \(`launch_id`\)/
             ),
           })
         );

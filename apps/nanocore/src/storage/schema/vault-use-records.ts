@@ -41,7 +41,7 @@ export const vaultUseRecords = sqliteTable(
     /** Injection receipt id when receipt-linked. */
     receiptId: text('receipt_id'),
     /** AgentSession id when available. */
-    agentSessionId: text('agent_session_id'),
+    launchId: text('launch_id'),
     /** Capability call id when available. */
     capabilityCallId: text('capability_call_id'),
     /** Resolution outcome. */
@@ -61,6 +61,6 @@ export const vaultUseRecords = sqliteTable(
       table.outcome
     ),
     index('vault_use_records_resolution_idx').on(table.grantId, table.planId, table.receiptId),
-    index('vault_use_records_actor_idx').on(table.agentSessionId, table.capabilityCallId),
+    index('vault_use_records_actor_idx').on(table.launchId, table.capabilityCallId),
   ]
 );

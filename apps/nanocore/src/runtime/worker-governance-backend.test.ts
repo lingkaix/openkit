@@ -35,11 +35,11 @@ import {
 describe('NanoHost worker governance helpers', () => {
   it('exports a generated output under the exact AgentSession namespace and refuses undeclared paths', async () => {
     const environmentPackage = await createNanoHostPackage();
-    const agentSessionId = environmentPackage.scope.agentSessionId;
-    const path = `/openkit/sessions/${agentSessionId}/outputs/report.md`;
+    const launchId = environmentPackage.scope.launchId;
+    const path = `/openkit/sessions/${launchId}/outputs/report.md`;
     expect(resolveNanoHostExportPath(environmentPackage, path)).toEqual({
       slot: 'turn-output',
-      relativePath: `${agentSessionId}/outputs/report.md`,
+      relativePath: `${launchId}/outputs/report.md`,
     });
     for (const candidate of [
       '/workspace/outputs/report.md',
@@ -126,7 +126,7 @@ describe('NanoHost worker governance helpers', () => {
         body: expectedBytes,
         byteLength: expectedBytes.byteLength,
         contentDigest: expectedDigest,
-        relativePath: `${environmentPackage.scope.agentSessionId}/config/package.json`,
+        relativePath: `${environmentPackage.scope.launchId}/config/package.json`,
         slot: 'package-config',
       });
       if (!imports[0]?.body)
@@ -184,7 +184,7 @@ describe('NanoHost worker governance helpers', () => {
         const userId = ensureLocalUser(coreDb);
         const store = await createDemoStore({ dataRoot }, userId);
         const { workspace, thread } = createDemoWorkspaceForUser(userId);
-        const agentSessionId = allocateEntityId('as');
+        const launchId = allocateEntityId('as');
         const turn = await store.createTurn(workspace.id, thread.id, 'Use catalog skill', {
           kind: 'user',
           id: userId,
@@ -220,7 +220,7 @@ describe('NanoHost worker governance helpers', () => {
           await resolveAgentEnvironmentPackage({
             captureCoverage: { scope: 'server', value: 'off' },
             agentSetup: createTestAgentSetup({ skillIds: ['repo-guidelines'] }),
-            agentSessionId,
+            launchId,
             backend: { kind: 'openshell' },
             coreDb,
             createdAt: '2026-06-16T00:00:00.000Z',
@@ -255,7 +255,7 @@ describe('NanoHost worker governance helpers', () => {
               contentDigest: `sha256:${createHash('sha256').update('[]').digest('hex')}`,
             },
             source: { kind: 'generated', pathRef },
-            target: `/openkit/sessions/${agentSessionId}/context`,
+            target: `/openkit/sessions/${launchId}/context`,
           });
           (environmentPackage.extensions.openkit as Record<string, unknown>).sessionWorkspace =
             planSessionWorkspaceMaterialization({ environmentPackage });
@@ -264,7 +264,7 @@ describe('NanoHost worker governance helpers', () => {
             access: 'read-only',
             sourceKind: 'materialized-dir',
             sourcePath,
-            workerPath: `/openkit/sessions/${agentSessionId}/context`,
+            workerPath: `/openkit/sessions/${launchId}/context`,
           });
           const readDirectory = fsPromises.readdir;
           let removed = false;
@@ -296,7 +296,7 @@ describe('NanoHost worker governance helpers', () => {
         expect(imports[1]).toMatchObject({
           body: Buffer.from(skillBody, 'utf8'),
           byteLength: Buffer.byteLength(skillBody),
-          relativePath: `${agentSessionId}/supply/inputs/repo-guidelines/SKILL.md`,
+          relativePath: `${launchId}/supply/inputs/repo-guidelines/SKILL.md`,
           slot: 'worker-supply',
         });
         expect(imports[1]?.contentDigest).toBe(
@@ -344,7 +344,7 @@ async function createNanoHostPackage(): Promise<AgentEnvironmentPackage> {
       agentSetup: createTestAgentSetup({
         imageRef: 'ghcr.io/openkit/codex-worker:test',
       }),
-      agentSessionId: 'as_00000000-0000-79c6-aae9-aedf5075fd1f',
+      launchId: 'as_00000000-0000-79c6-aae9-aedf5075fd1f',
       triggerActor: turn.triggerActor,
       userId: 'usr_00000000-0000-7000-8000-000000000001',
       backend: {
@@ -668,7 +668,7 @@ it('prepares a large Context Package original as a verified bounded source and r
   const dataRoot = mkdtempSync(join(tmpdir(), 'context-source-import-'));
   try {
     const base = await createNanoHostPackage();
-    const { workspaceId, threadId, turnId, agentSessionId } = base.scope;
+    const { workspaceId, threadId, turnId, launchId } = base.scope;
     const root = join(
       dataRoot,
       'workspaces',
@@ -689,7 +689,7 @@ it('prepares a large Context Package original as a verified bounded source and r
     const workspaceInput = buildWorkerContextPackageWorkspaceInput({
       threadId,
       turnId,
-      agentSessionId,
+      launchId,
       packageRootDigest: rootDigest,
     });
     const withInput = AgentEnvironmentPackageSchema.parse({

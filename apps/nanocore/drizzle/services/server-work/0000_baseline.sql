@@ -5,7 +5,7 @@ CREATE TABLE `capability_calls` (
 	`turn_id` text,
 	`item_id` text,
 	`agent_id` text,
-	`agent_session_id` text,
+	`launch_id` text,
 	`request_id` text,
 	`source_ids_json` text NOT NULL DEFAULT '[]',
 	`capability_id` text NOT NULL,
@@ -50,7 +50,7 @@ CREATE TABLE `control_turns` (
   `thread_id` text NOT NULL REFERENCES `control_threads` (`id`),
   `status` text NOT NULL CHECK (`status` IN ('Queued', 'Running', 'Waiting', 'Cancelling', 'Completed', 'Failed', 'Cancelled'))
     CHECK (`status` <> 'Cancelled' OR (json_type(`record_json`, '$.terminalReason') IS 'text' AND length(json_extract(`record_json`, '$.terminalReason')) > 0))
-    CHECK (json_type(`record_json`, '$.status') IS NULL AND json_type(`record_json`, '$.lifecycleState') IS NULL AND json_type(`record_json`, '$.agentSessionId') IS NULL),
+    CHECK (json_type(`record_json`, '$.status') IS NULL AND json_type(`record_json`, '$.lifecycleState') IS NULL AND json_type(`record_json`, '$.launchId') IS NULL),
   `schema_version` integer NOT NULL CHECK (`schema_version` = 1),
   `revision` integer NOT NULL CHECK (`revision` > 0),
   `record_json` text NOT NULL CHECK (json_valid(`record_json`))
@@ -72,7 +72,7 @@ CREATE TABLE `evidence_bundles` (
   `thread_id` text,
   `goal_id` text,
   `turn_id` text,
-  `agent_session_id` text,
+  `launch_id` text,
   `backend_type` text,
   `source_kind` text NOT NULL,
   `summary` text NOT NULL,
@@ -95,7 +95,7 @@ CREATE TABLE `usage_records` (
 	`capability_call_id` text,
 	`request_id` text,
 	`agent_id` text,
-	`agent_session_id` text,
+	`launch_id` text,
 	`source_ids_json` text NOT NULL DEFAULT '[]',
 	`category` text NOT NULL,
 	`unit` text NOT NULL,

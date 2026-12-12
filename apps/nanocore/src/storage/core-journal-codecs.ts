@@ -1,7 +1,7 @@
 import {
   ActorRefSchema,
-  AgentSessionIdSchema,
   ExecutionAttemptIdSchema,
+  LaunchIdSchema,
   NanoHostPhysicalEpochSchema,
   PolicyDocumentV1Schema,
   RequestIdSchema,
@@ -178,7 +178,7 @@ export const CoreIdleHarnessConsumptionEvidenceSchema = z.strictObject({
   consumer: z.strictObject({
     workspaceId: WorkspaceIdSchema,
     threadId: ThreadIdSchema,
-    agentSessionId: AgentSessionIdSchema,
+    launchId: LaunchIdSchema,
     harnessHandleId: text.max(512),
   }),
 });
@@ -263,7 +263,7 @@ export const ControlNanoHostMaterializationPreparationInputSchema = z.strictObje
   workspaceId: WorkspaceIdSchema,
   threadId: ThreadIdSchema,
   turnId: TurnIdSchema,
-  agentSessionId: AgentSessionIdSchema,
+  launchId: LaunchIdSchema,
   inputRef: text,
   bindingRef: text,
   target: imageTarget.extend({ physicalEpoch: NanoHostPhysicalEpochSchema }),
@@ -301,7 +301,7 @@ export const ControlNanoHostFirstSubmissionResultSchema = z
     state: z.enum(['admitted-now', 'inspect-original']),
     attempt: SchedulerExecutionAttemptSchema.extend({
       backendId: z.literal('nanohost'),
-      agentSessionId: AgentSessionIdSchema,
+      launchId: LaunchIdSchema,
       inputRef: text,
       bindingRef: text,
       operationId: z.string().regex(/^sha256:[0-9a-f]{64}$/),
@@ -554,7 +554,7 @@ export const ControlCoreJournalInputSchema = z.discriminatedUnion('kind', [
       attemptId: text,
       identity: z
         .object({
-          agentSessionId: text,
+          launchId: text,
           backendKind: z.literal('openshell'),
           backendSessionId: SandboxIncarnationIdSchema,
           deploymentId: text,
@@ -569,7 +569,7 @@ export const ControlCoreJournalInputSchema = z.discriminatedUnion('kind', [
           workspaceId: text,
           threadId: text,
           turnId: text,
-          agentSessionId: text,
+          launchId: text,
           snapshotId: text,
           triggerActor: ActorRefSchema,
         })
@@ -583,7 +583,7 @@ export const ControlCoreJournalInputSchema = z.discriminatedUnion('kind', [
           workspaceId: text,
           threadId: text,
           turnId: text,
-          agentSessionId: text,
+          launchId: text,
         })
         .strict()
         .optional(),

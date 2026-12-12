@@ -693,7 +693,7 @@ const lineage = z
     workspaceId: z.string().min(1),
     threadId: z.string().min(1),
     turnId: z.string().min(1),
-    agentSessionId: z.string().min(1),
+    launchId: z.string().min(1),
     packageSnapshotId: z.string().min(1),
   })
   .strict();
@@ -707,7 +707,7 @@ export const ExternalSourceSchema = z
         workspaceId: z.string().min(1),
         threadId: z.string().min(1),
         turnId: z.string().min(1),
-        agentSessionId: z.string().min(1),
+        launchId: z.string().min(1),
         packageSnapshotId: z.string().min(1),
         triggerActor: ActorRefSchema,
       })

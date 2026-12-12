@@ -12,7 +12,7 @@ import {
 } from '@openkit/config-schema';
 import {
   AccessTokenIdSchema,
-  AgentSessionIdSchema,
+  LaunchIdSchema,
   responsibleUserIdForActor,
   ThreadIdSchema,
   TurnIdSchema,
@@ -72,7 +72,7 @@ const ResourcePolicyRequestOriginSchema = z.discriminatedUnion('kind', [
           workspaceId: WorkspaceIdSchema,
           threadId: ThreadIdSchema,
           turnId: TurnIdSchema,
-          agentSessionId: AgentSessionIdSchema,
+          launchId: LaunchIdSchema,
           packageSnapshotId: z.string().min(1),
         })
         .strict(),
@@ -195,11 +195,11 @@ export function isResourcePolicyRequesterCurrent(
       turn.threadId === record.threadId &&
       turn.id === record.raisingTurnId &&
       turn.agentId === record.agentId &&
-      dependencies.store.getTurnLineage(turn)?.launchId === record.agentSessionId &&
-      record.agentSessionId === origin.lineage.agentSessionId &&
+      dependencies.store.getTurnLineage(turn)?.launchId === record.launchId &&
+      record.launchId === origin.lineage.launchId &&
       responsibleUserIdForActor(turn.triggerActor) === record.responsibleUserId &&
       !!turn.agentId &&
-      !!record.agentSessionId &&
+      !!record.launchId &&
       isThreadIdVisible(
         dependencies.store,
         record.workspaceId,
@@ -211,7 +211,7 @@ export function isResourcePolicyRequesterCurrent(
           kind: 'agent',
           userId: record.responsibleUserId,
           agentId: turn.agentId,
-          processId: record.agentSessionId,
+          processId: record.launchId,
         }
       ) &&
       dependencies.manager.current().agentManifests.some((agent) => agent.id === turn.agentId) &&

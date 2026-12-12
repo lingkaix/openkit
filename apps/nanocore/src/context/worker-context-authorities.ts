@@ -258,7 +258,7 @@ function workerContextAuthoritySteps(
         const leases = attempts
           .filter(
             (lease) =>
-              lease.agentSessionId === environmentPackage.scope.agentSessionId &&
+              lease.launchId === environmentPackage.scope.launchId &&
               lease.inputRef === packageSnapshotId
           )
           .filter((attempt) => !isSchedulerExecutionBusyRefusal(attempt));
@@ -278,7 +278,7 @@ function workerContextAuthoritySteps(
           session.workspaceId !== workspaceId ||
           session.threadId !== environmentPackage.scope.threadId ||
           session.turnId !== environmentPackage.scope.turnId ||
-          session.agentSessionId !== environmentPackage.scope.agentSessionId ||
+          session.launchId !== environmentPackage.scope.launchId ||
           session.packageSnapshotId !== packageSnapshotId ||
           session.workspaceHandoffState !== 'complete'
         ) {
@@ -310,7 +310,7 @@ function workerContextAuthoritySteps(
               workspaceId,
               threadId: session.threadId,
               turnId: session.turnId,
-              agentSessionId: session.agentSessionId,
+              launchId: session.launchId,
               packageSnapshotId,
               backendKind: session.backendKind,
               backendSessionId: session.backendSessionId,

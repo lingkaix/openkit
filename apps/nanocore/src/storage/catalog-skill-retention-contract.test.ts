@@ -157,7 +157,7 @@ async function recordSkillAep(f: Fixture) {
   const snapshot = await resolveAgentEnvironmentPackage({
     captureCoverage: { scope: 'server', value: 'off' },
     agentSetup: createTestAgentSetup({ skillIds: [ENTRY_ID] }),
-    agentSessionId: allocateEntityId('as'),
+    launchId: allocateEntityId('as'),
     backend: { kind: 'openshell' },
     coreDb: f.coreDb,
     createdAt: '2026-10-16T00:00:00.000Z',
@@ -189,7 +189,7 @@ function recordEvidence(
     threadId: null,
     goalId: null,
     turnId: null,
-    agentSessionId: null,
+    launchId: null,
     backendType: null,
     sourceKind: 'skill-comparison',
     summary: 'Retained Skill input.',
@@ -410,7 +410,7 @@ describe('public Skill retention through catalog.skill-purge', () => {
 
     const snapshotsRoot = join(
       agentSessionsRoot(f.workspaceDb),
-      snapshot.scope.agentSessionId,
+      snapshot.scope.launchId,
       'aep-snapshots'
     );
     const unreadableEntry = join(snapshotsRoot, 'unreadable-authority.json');

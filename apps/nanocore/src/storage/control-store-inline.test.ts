@@ -275,7 +275,7 @@ function candidate(f: Awaited<ReturnType<typeof fixture>>, content: unknown): Co
       actor: null,
       subject: null,
       agentId: null,
-      agentSessionId: null,
+      launchId: null,
       category: 'command',
       action: 'turn.input.submit',
       resource: null,

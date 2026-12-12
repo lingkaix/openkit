@@ -204,7 +204,7 @@ export async function dispatchOpenkitWorkTool(
       workspaceId: scope.workspaceId,
       threadId: scope.threadId,
       turnId: scope.turnId,
-      agentSessionId: scope.agentSessionId,
+      launchId: scope.launchId,
       packageSnapshotId: input.environmentPackage.snapshotId,
     });
     // Reuse the admitted real bearer lineage; Workspace authority alone cannot grant Server access.
@@ -290,7 +290,7 @@ export async function dispatchOpenkitWorkTool(
         (sqlite) =>
           drizzle(sqlite).all(sql`
       SELECT peer.harness_handle_id AS bindingId,
-             m.agent_id AS agentId,peer.agent_session_id AS agentSessionId, peer.workspace_id AS workspaceId,
+             m.agent_id AS agentId,peer.launch_id AS launchId, peer.workspace_id AS workspaceId,
              peer.thread_id AS threadId, peer_harness.adapter_id AS runtime
       FROM harness_residency caller
       JOIN harness_instance_records caller_harness ON caller_harness.harness_instance_id = caller.harness_instance_id
@@ -298,18 +298,18 @@ export async function dispatchOpenkitWorkTool(
       JOIN nanohost_runtime_targets target ON target.target_id = physical.runtime_target_id
       JOIN harness_instance_records peer_harness ON peer_harness.sandbox_runtime_id = caller_harness.sandbox_runtime_id
       JOIN harness_handles peer ON peer.harness_instance_id = peer_harness.harness_instance_id
-      JOIN participant_launches m ON m.harness_handle_id=peer.harness_handle_id AND m.agent_session_id=peer.agent_session_id
+      JOIN participant_launches m ON m.harness_handle_id=peer.harness_handle_id AND m.launch_id=peer.launch_id
        AND m.workspace_id=peer.workspace_id AND m.thread_id=peer.thread_id AND m.state='claimed' AND m.sandbox_incarnation=physical.sandbox_runtime_id
-      WHERE caller.workspace_id = ${scope.workspaceId} AND caller.thread_id = ${scope.threadId} AND caller.agent_session_id = ${scope.agentSessionId}
+      WHERE caller.workspace_id = ${scope.workspaceId} AND caller.thread_id = ${scope.threadId} AND caller.launch_id = ${scope.launchId}
         AND caller.occupied_turn_id = ${scope.turnId} AND caller.occupied_turn_id IS NOT NULL AND caller.occupied_attempt_id IS NOT NULL
         AND target.ready=1 AND target.fresh_empty=1 AND target.predecessor_fenced=1
         AND target.physical_epoch=physical.origin_physical_epoch
-        AND peer.agent_session_id <> caller.agent_session_id
+        AND peer.launch_id <> caller.launch_id
       ORDER BY peer.harness_handle_id
     `) as Array<{
             bindingId: string;
             agentId: string;
-            agentSessionId: string;
+            launchId: string;
             workspaceId: string;
             threadId: string;
             runtime: string;
@@ -320,14 +320,14 @@ export async function dispatchOpenkitWorkTool(
       : readPeers();
     const handleFor = (bindingId: string) =>
       createHmac('sha256', peerHandleKey)
-        .update(JSON.stringify([scope.turnId, scope.agentSessionId, bindingId]))
+        .update(JSON.stringify([scope.turnId, scope.launchId, bindingId]))
         .digest('base64url');
     // The MCP Gateway already admitted this exact lineage; retain its current bearer context for the peer Workspace.
     const admission = findSchedulerAdmissionForWorkerLineage(input.coreDb, {
       workspaceId: scope.workspaceId,
       threadId: scope.threadId,
       turnId: scope.turnId,
-      agentSessionId: scope.agentSessionId,
+      launchId: scope.launchId,
       packageSnapshotId: input.environmentPackage.snapshotId,
     })!;
     const canRead = (peer: (typeof peers)[number]) =>
@@ -610,7 +610,7 @@ function workRaiseInput(
     kind: 'user-input',
     requesterKind: 'worker',
     agentId: environmentPackage.agent.agentId,
-    agentSessionId: environmentPackage.scope.agentSessionId,
+    launchId: environmentPackage.scope.launchId,
     responsibleUserId: responsibleUserIdForActor(environmentPackage.scope.triggerActor)!,
     questions: args.questions,
     questionDigest: `sha256:${createHash('sha256').update(canonicalJsonText(args.questions)).digest('hex')}`,
@@ -717,7 +717,7 @@ async function submitArtifact(
         receipt.response.kind !== 'artifact' ||
         receipt.response.id !== artifactId ||
         sourceTurn.agentId !== environmentPackage.agent.agentId ||
-        store.getTurnLineage(sourceTurn)?.launchId !== scope.agentSessionId ||
+        store.getTurnLineage(sourceTurn)?.launchId !== scope.launchId ||
         accepted.artifactId !== artifactId ||
         accepted.version !== 1 ||
         accepted.threadId !== scope.threadId ||
@@ -788,13 +788,13 @@ async function submitArtifact(
     const turn = store.getTurnMetadata(scope.workspaceId, scope.threadId, scope.turnId);
     if (
       turn.status !== 'running' ||
-      store.getTurnLineage(turn)?.launchId !== scope.agentSessionId ||
+      store.getTurnLineage(turn)?.launchId !== scope.launchId ||
       turn.agentId !== environmentPackage.agent.agentId ||
       requireNanoHostObservation(coreDb, (sqlite) =>
         getWorkerControlAcceptedFinalStatus(
           { sqlite },
           {
-            agentSessionId: scope.agentSessionId,
+            launchId: scope.launchId,
             packageSnapshotId: environmentPackage.snapshotId,
             requestId: scope.requestId ?? null,
             threadId: scope.threadId,

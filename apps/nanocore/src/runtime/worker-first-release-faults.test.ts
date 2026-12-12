@@ -818,7 +818,7 @@ async function faultFixture({
   const dispatchInput = {
     agentManifests: [setup.manifest],
     coreDb,
-    createAgentSessionId: () => testEntityId('as', 'fault-session'),
+    createLaunchId: () => testEntityId('as', 'fault-session'),
     createAttemptId: () => testEntityId('attempt', 'fault-lease'),
     executionBackend: runtime.turnExecutor.executionBackend!,
     gatewayConfig: createTestGatewayConfig(),
@@ -913,7 +913,7 @@ async function faultFixture({
         workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
         threadId: 'th_00000000-0000-7000-8000-000000000001',
         turnId: testEntityId('tu', 'fault-turn'),
-        agentSessionId: testEntityId('as', 'fault-session'),
+        launchId: testEntityId('as', 'fault-session'),
         packageSnapshotId: String(command.body.packageSnapshotId),
         requestId,
       },
@@ -1086,7 +1086,7 @@ async function faultFixture({
             subject.attemptId
           );
           const terminal = await terminalizeGovernedWorkerTurn({
-            agentSessionId: subject.agentSessionId,
+            launchId: subject.launchId,
             completedAt: original.completedAt,
             errorCode: original.error.code,
             message: original.error.message,
@@ -1193,7 +1193,7 @@ async function faultFixture({
             workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
             threadId: 'th_00000000-0000-7000-8000-000000000001',
             turnId: testEntityId('tu', 'fault-turn'),
-            agentSessionId: testEntityId('as', 'fault-session'),
+            launchId: testEntityId('as', 'fault-session'),
             packageSnapshotId: String(command.body.packageSnapshotId),
             requestId,
           },
@@ -2061,12 +2061,12 @@ describe('first-release worker faults (real Core crossings)', () => {
             sqlite
               .prepare(`SELECT count(*) AS count FROM worker_control_records
           WHERE workspace_id = ? AND thread_id = ? AND turn_id = ?
-            AND agent_session_id = ? AND package_snapshot_id = ? AND request_id IS ?`)
+            AND launch_id = ? AND package_snapshot_id = ? AND request_id IS ?`)
               .get(
                 lineage.workspaceId,
                 lineage.threadId,
                 lineage.turnId,
-                lineage.agentSessionId,
+                lineage.launchId,
                 lineage.packageSnapshotId,
                 lineage.requestId ?? null
               )
@@ -2149,12 +2149,12 @@ describe('first-release worker faults (real Core crossings)', () => {
             sqlite
               .prepare(`SELECT count(*) AS count FROM worker_control_records
           WHERE workspace_id = ? AND thread_id = ? AND turn_id = ?
-            AND agent_session_id = ? AND package_snapshot_id = ? AND request_id IS ?`)
+            AND launch_id = ? AND package_snapshot_id = ? AND request_id IS ?`)
               .get(
                 lineage.workspaceId,
                 lineage.threadId,
                 lineage.turnId,
-                lineage.agentSessionId,
+                lineage.launchId,
                 lineage.packageSnapshotId,
                 lineage.requestId ?? null
               )
@@ -2993,11 +2993,8 @@ it('emits no launch bytes when the original Turn closes at final carriage', asyn
       }),
     ]);
     const attemptId = testEntityId('attempt', 'fault-lease');
-    const { agentSessionId, workspaceId, turnId } = requireSchedulerExecutionAttempt(
-      f.coreDb,
-      attemptId
-    );
-    expect(agentSessionId).not.toBeNull();
+    const { launchId, workspaceId, turnId } = requireSchedulerExecutionAttempt(f.coreDb, attemptId);
+    expect(launchId).not.toBeNull();
     const workspace = openWorkspaceReadDb(f.coreDb.dataRoot, workspaceId);
     let admission: ReturnType<typeof readDurableOriginalCommitByRequestId>;
     try {
@@ -3009,7 +3006,7 @@ it('emits no launch bytes when the original Turn closes at final carriage', asyn
     const issued = new Date().toISOString();
     // Seed completed receipts from the three exposure histories; the test exercises the attempt writer, not delivery.
     const seed = {
-      agentSessionId,
+      launchId,
       attemptId,
       injectedAt: issued,
       backendSummary: 'fixture',
@@ -3686,19 +3683,13 @@ it.each(['refusal', 'first-final'] as const)(
       await f.waitQueued('session.open');
       const attemptId = testEntityId('attempt', 'fault-lease');
       const anchor = onNative(f.coreDb, (owner) => getWorkerBackendSession(owner, attemptId))!;
-      const {
-        workspaceId,
-        threadId,
-        turnId,
-        agentSessionId,
-        packageSnapshotId,
-        sandboxBindingRef,
-      } = anchor;
+      const { workspaceId, threadId, turnId, launchId, packageSnapshotId, sandboxBindingRef } =
+        anchor;
       const lineage = {
         workspaceId,
         threadId,
         turnId,
-        agentSessionId,
+        launchId,
         packageSnapshotId,
         requestId: f.requestId,
       };
@@ -3896,7 +3887,7 @@ async function _exerciseUndeliveredRecovery(cut: (typeof undeliveredRecoveryCuts
     const db = openCoreDb(f.coreDb.dataRoot);
     cold = db;
     let store = new FsStore({ dataRoot: db.dataRoot });
-    const { turnId, agentSessionId } = predecessor;
+    const { turnId, launchId } = predecessor;
     const readAttachment = () =>
       onNative(db, (owner) => getWorkerBackendSession(owner, predecessor.attemptId))
         ?.originalPlacement?.attachment;
@@ -3957,12 +3948,12 @@ async function _exerciseUndeliveredRecovery(cut: (typeof undeliveredRecoveryCuts
       store,
       projectRecoveredTurn: async (subject: {
         attemptId: string;
-        agentSessionId: string | null;
+        launchId: string | null;
         turnId: string;
       }) => {
         const admission = requireSchedulerExecutionAttemptAdmissionContext(db, subject.attemptId);
         const result = await terminalizeGovernedWorkerTurn({
-          agentSessionId: subject.agentSessionId,
+          launchId: subject.launchId,
           completedAt: new Date().toISOString(),
           errorCode: 'worker_governance_restart_recovery',
           message: 'Worker execution was interrupted during scheduler recovery.',
@@ -4175,7 +4166,7 @@ async function _exerciseUndeliveredRecovery(cut: (typeof undeliveredRecoveryCuts
       });
       await bindSchedulerExecutionAttemptSession(db, {
         attemptId: claim.attemptId,
-        agentSessionId: siblingId,
+        launchId: siblingId,
       });
       const authorizeContributor = (contributor: (typeof idle.contributors)[number]) =>
         contributor.workspaceId === workspaceId &&
@@ -4191,7 +4182,7 @@ async function _exerciseUndeliveredRecovery(cut: (typeof undeliveredRecoveryCuts
         {
           storageRef: idle.storageRef,
           expectedRevision: idle.revision,
-          agentSessionId: siblingId,
+          launchId: siblingId,
           runtimeTargetId: target.targetId,
           layout: idle.layout,
           workspaceId,
@@ -4208,7 +4199,7 @@ async function _exerciseUndeliveredRecovery(cut: (typeof undeliveredRecoveryCuts
           authorizeContributor,
           isCurrentAttempt: () => {
             const current = requireSchedulerExecutionAttempt(db, claim.attemptId);
-            return current.phase === 'open' && current.agentSessionId === siblingId;
+            return current.phase === 'open' && current.launchId === siblingId;
           },
         }
       );
@@ -4216,7 +4207,7 @@ async function _exerciseUndeliveredRecovery(cut: (typeof undeliveredRecoveryCuts
         state: 'reserved',
         attachmentGeneration: writer.attachmentGeneration + 2,
         revision: idle.revision + 1,
-        currentAgentSessionId: siblingId,
+        reservationLaunchId: siblingId,
         currentThreadId: thread.id,
         currentWorkSlotRef: expect.any(String),
       });
@@ -4375,7 +4366,7 @@ async function _exerciseUndeliveredRecovery(cut: (typeof undeliveredRecoveryCuts
       if (cut === 'conflicting Turn outcome') {
         const admission = requireSchedulerExecutionAttemptAdmissionContext(db, successorId);
         const conflict = await terminalizeGovernedWorkerTurn({
-          agentSessionId,
+          launchId,
           completedAt: new Date().toISOString(),
           errorCode: 'worker_governance_restart_recovery',
           message: 'Turn completed through a different decision.',
@@ -4856,7 +4847,7 @@ async function s3ColdCore(f: Awaited<ReturnType<typeof faultFixture>>) {
     store,
     projectRecoveredTurn: async (subject: {
       attemptId: string;
-      agentSessionId: string | null;
+      launchId: string | null;
       turnId: string;
       terminalCause?: string | null;
     }) => {
@@ -4865,7 +4856,7 @@ async function s3ColdCore(f: Awaited<ReturnType<typeof faultFixture>>) {
       const original = store.getTurnById(subject.turnId);
       const alreadyFailed = original.status === 'failed' && original.error && original.completedAt;
       const result = await terminalizeGovernedWorkerTurn({
-        agentSessionId: subject.agentSessionId,
+        launchId: subject.launchId,
         completedAt: alreadyFailed ? original.completedAt! : new Date().toISOString(),
         errorCode: alreadyFailed ? original.error!.code : 'worker_governance_restart_recovery',
         message: alreadyFailed
@@ -5193,7 +5184,7 @@ async function s3ReserveNextGeneration(
   });
   await bindSchedulerExecutionAttemptSession(core.db, {
     attemptId: claim.attemptId,
-    agentSessionId: siblingId,
+    launchId: siblingId,
   });
   const authorizeContributor = (contributor: (typeof idle.contributors)[number]) =>
     contributor.workspaceId === workspaceId &&
@@ -5208,7 +5199,7 @@ async function s3ReserveNextGeneration(
     {
       storageRef: idle.storageRef,
       expectedRevision: idle.revision,
-      agentSessionId: siblingId,
+      launchId: siblingId,
       runtimeTargetId,
       layout: idle.layout,
       workspaceId,
@@ -5225,7 +5216,7 @@ async function s3ReserveNextGeneration(
       authorizeContributor,
       isCurrentAttempt: () => {
         const current = requireSchedulerExecutionAttempt(core.db, claim.attemptId);
-        return current.phase === 'open' && current.agentSessionId === siblingId;
+        return current.phase === 'open' && current.launchId === siblingId;
       },
     }
   );

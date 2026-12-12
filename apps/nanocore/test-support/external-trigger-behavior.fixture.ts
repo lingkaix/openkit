@@ -107,7 +107,7 @@ export async function externalTriggerFixture(eventKey: string, prompt: string) {
       },
     });
     await schedules.settle(occurrence, { kind: 'accepted', at: instant });
-    const agentSessionId = allocateEntityId('as');
+    const launchId = allocateEntityId('as');
     const turn = await store.createTurn(
       workspace.id,
       thread.id,
@@ -125,7 +125,7 @@ export async function externalTriggerFixture(eventKey: string, prompt: string) {
     const environmentPackage = await resolveAgentEnvironmentPackage({
       coreDb,
       agentSetup,
-      agentSessionId,
+      launchId,
       triggerActor: schedule.actor,
       userId,
       backend: { kind: 'openshell' },
@@ -138,7 +138,7 @@ export async function externalTriggerFixture(eventKey: string, prompt: string) {
     const attempt = recordTestExecutionAttempt(coreDb, {
       entry,
       attemptId: testEntityId('attempt', entry.turnId),
-      agentSessionId,
+      launchId,
       inputRef: environmentPackage.snapshotId,
       bindingRef: `binding:${entry.turnId}`,
       sessionCompatibilityKey: 'sha256:fixture',
@@ -151,7 +151,7 @@ export async function externalTriggerFixture(eventKey: string, prompt: string) {
       await store.updateTurn(entry.turnId, { agentId: manifest.id }, { journalIntents });
       await startTestPollWorker(coreDb, entry, {
         agentId: manifest.id,
-        agentSessionId,
+        launchId,
         principalId: userId,
         packageSnapshotId: environmentPackage.snapshotId,
         attemptId: attempt.attemptId,
@@ -165,7 +165,7 @@ export async function externalTriggerFixture(eventKey: string, prompt: string) {
       workspaceId: workspace.id,
       threadId: thread.id,
       turnId: entry.turnId,
-      agentSessionId,
+      launchId,
       packageSnapshotId: environmentPackage.snapshotId,
       triggerActor: schedule.actor,
     };

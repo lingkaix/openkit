@@ -154,7 +154,7 @@ it('preserves the exact admitted Worker Agent in concrete Thread resource decisi
   });
   const thread = await store.createThread(workspace.id, 'Worker resource');
   const actor = { kind: 'user' as const, id: FIXTURE_LOCAL_USER_ID };
-  const agentSessionId = allocateEntityId('as');
+  const launchId = allocateEntityId('as');
   const turn = await store.createTurn(workspace.id, thread.id, 'Request access', actor, null, {
     agentId: 'researcher',
     executorKind: 'worker',
@@ -173,14 +173,14 @@ it('preserves the exact admitted Worker Agent in concrete Thread resource decisi
   });
   const packageSnapshotId = 'resource-policy-worker-snapshot';
   const attemptId = allocateEntityId('attempt');
-  admitTestWorkerTurn(store, turn, agentSessionId, {
+  admitTestWorkerTurn(store, turn, launchId, {
     attemptId,
     environmentPackageSnapshotId: packageSnapshotId,
   });
   recordTestExecutionAttempt(db, {
     entry,
     attemptId,
-    agentSessionId,
+    launchId,
     inputRef: packageSnapshotId,
     bindingRef: 'resource-policy-worker-binding',
     sessionCompatibilityKey: 'resource-policy-worker-session',
@@ -213,7 +213,7 @@ it('preserves the exact admitted Worker Agent in concrete Thread resource decisi
           workspaceId: workspace.id,
           threadId: thread.id,
           turnId: turn.id,
-          agentSessionId,
+          launchId,
           packageSnapshotId,
         },
         requestId,
@@ -228,7 +228,7 @@ it('preserves the exact admitted Worker Agent in concrete Thread resource decisi
     expect(kernel.mock.calls.map(([, request]) => request)).toContainEqual(
       expect.objectContaining({
         target: expect.stringContaining(thread.id),
-        process: agentSessionId,
+        process: launchId,
         operation: 'workspace.write',
       })
     );
@@ -246,7 +246,7 @@ it('preserves the exact admitted Worker Agent in concrete Thread resource decisi
         workspaceId: workspace.id,
         threadId: thread.id,
         turnId: turn.id,
-        agentSessionId,
+        launchId,
         packageSnapshotId,
       },
       requestId,
@@ -275,7 +275,7 @@ it('preserves the exact admitted Worker Agent in concrete Thread resource decisi
     expect(kernel.mock.calls.map(([, request]) => request)).toContainEqual(
       expect.objectContaining({
         target: expect.stringContaining(thread.id),
-        process: agentSessionId,
+        process: launchId,
         operation: 'workspace.read',
       })
     );

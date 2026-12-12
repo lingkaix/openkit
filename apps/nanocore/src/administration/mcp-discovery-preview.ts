@@ -138,7 +138,7 @@ export async function previewMcpDiscovery(
         grant.userId !== null ||
         reference.userId !== null ||
         grant.targetAgentId !== null ||
-        grant.targetAgentSessionId !== null ||
+        grant.targetLaunchId !== null ||
         (grant.targetCapabilityId !== null && grant.targetCapabilityId !== 'mcp.list-tools') ||
         grant.allowedInjectionPaths.length !== 1 ||
         grant.allowedInjectionPaths[0] !== 'gateway-only' ||

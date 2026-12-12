@@ -33,7 +33,7 @@ let referenceId: string;
 let grantId: string;
 const planId = 'plan_writer_regression';
 const holder = 'receipt_writer_regression';
-const agentSessionId = 'as_00000000-0000-7000-8000-000000000001';
+const launchId = 'as_00000000-0000-7000-8000-000000000001';
 const clock = '2026-11-15T00:00:00.000Z';
 const client = () => getControlStoreWorkerClient();
 const writer = () => vaultCredentialWriterOf(requireVaultReference(db, referenceId));
@@ -56,7 +56,7 @@ const activate = (overrides: Record<string, unknown> = {}) =>
     planId,
     receiptId: holder,
     grantId,
-    agentSessionId,
+    launchId,
     backendSummary: 'Completed native delivery.',
     injectedAt: clock,
     revocationStatus: 'active',
@@ -196,8 +196,8 @@ describe('Vault credential writer native transitions', () => {
 
   it('rolls back writer activation when the original receipt lineage check refuses', async () => {
     await delegate();
-    await expect(activate({ agentSessionId: undefined })).rejects.toThrow(
-      'Injection receipts require agentSessionId or capabilityCallId.'
+    await expect(activate({ launchId: undefined })).rejects.toThrow(
+      'Injection receipts require launchId or capabilityCallId.'
     );
     expect(writer()).toEqual({ generation: 1, mode: 'gateway', holder, state: 'pending' });
     expect(getVaultInjectionReceipt(db, holder)).toBeNull();
@@ -252,7 +252,7 @@ describe('Vault credential writer native transitions', () => {
       });
       await openNanoHostHarnessHandle(admitted.owner, {
         bindingCompatibilityKey: 'b'.repeat(64),
-        agentSessionId,
+        launchId,
         harnessHandleId: 'writer-session-binding',
         effectiveSetupGeneration: 1,
         harnessInstanceId: 'writer-harness',
@@ -264,7 +264,7 @@ describe('Vault credential writer native transitions', () => {
         planId,
         receiptId: 'receipt_static_history',
         grantId,
-        agentSessionId,
+        launchId,
         backendSummary: 'Ordinary completed delivery.',
         injectedAt: clock,
         revocationStatus: 'active',

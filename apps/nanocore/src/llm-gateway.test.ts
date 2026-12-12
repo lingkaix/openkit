@@ -49,10 +49,10 @@ import { operationRequest } from './test-support/operation-request.js';
 import { asPiAiGatewayClientDouble } from './test-support/pi-ai-gateway-client-double.js';
 import { openTestServerWork } from './test-support/server-work-store.js';
 import { createTestStore, openTestNativeWorkspace } from './test-support/store.js';
+import { recordWorkspaceOwnerMembership } from './test-support/workspace-membership.js';
 import { createVaultReference, revokeVaultReference } from './vault/vault-references.js';
 import { createVaultUnlockState } from './vault/vault-unlock-state.js';
 import { listVaultUseRecords } from './vault/vault-use-records.js';
-import { recordWorkspaceOwnerMembership } from './test-support/workspace-membership.js';
 import { resolveWorkspaceMembershipRelation } from './workspace-sharing.js';
 
 /**
@@ -1664,7 +1664,7 @@ describe('OpenAI-compatible agent gateway', () => {
           metadata: {
             openkit: {
               agentId: 'assistant',
-              agentSessionId: testEntityId('as', 'session_1'),
+              launchId: testEntityId('as', 'session_1'),
               itemId: testEntityId('it', 'item_1'),
               requestId: '11111111-1111-4111-8111-111111111111',
               sourceIds: ['repo_default'],
@@ -1689,7 +1689,7 @@ describe('OpenAI-compatible agent gateway', () => {
       try {
         const call = workspaceDb.sqlite
           .prepare(
-            `SELECT workspace_id, thread_id, turn_id, item_id, agent_id, agent_session_id,
+            `SELECT workspace_id, thread_id, turn_id, item_id, agent_id, launch_id,
                     request_id, source_ids_json, capability_id, family, operation, provider_ref,
                     service_ref, redaction_class, status
              FROM capability_calls`
@@ -1698,7 +1698,7 @@ describe('OpenAI-compatible agent gateway', () => {
         const usageRows = workspaceDb.sqlite
           .prepare(
             `SELECT workspace_id, thread_id, turn_id, item_id, capability_call_id, request_id,
-                    agent_id, agent_session_id, source_ids_json, category, unit, quantity,
+                    agent_id, launch_id, source_ids_json, category, unit, quantity,
                     model_id, provider_ref, source
              FROM usage_records
              ORDER BY source`
@@ -1707,7 +1707,7 @@ describe('OpenAI-compatible agent gateway', () => {
 
         expect(call).toMatchObject({
           agent_id: 'assistant',
-          agent_session_id: testEntityId('as', 'session_1'),
+          launch_id: testEntityId('as', 'session_1'),
           capability_id: 'llm.chat_completions',
           family: 'llm',
           item_id: testEntityId('it', 'item_1'),

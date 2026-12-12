@@ -107,7 +107,7 @@ async function fixture(
     capabilityCredential: 'synthetic-capability-credential',
   };
   const session = await adapter.openSession({
-    agentSessionId: 'as_00000000-0000-7470-a067-62abbd7e1d59',
+    launchId: 'as_00000000-0000-7470-a067-62abbd7e1d59',
     stateRoot: state,
     controlRoot: control,
     environment: { PATH: process.env.PATH ?? '/usr/bin:/bin', HOME: join(root, 'wrong-image') },

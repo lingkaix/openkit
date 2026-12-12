@@ -288,8 +288,8 @@ function readNativeWorkspaceObstructions(
         return binding;
       });
       const bindings = drizzle(sqlite).all(
-        sql`SELECT schema_version AS schemaVersion,agent_session_id AS id,thread_id AS threadId FROM harness_handles WHERE workspace_id=${workspaceId}
-          UNION SELECT 1,agent_session_id,thread_id FROM participant_launches WHERE workspace_id=${workspaceId} AND state IN ('claimed','closing')`
+        sql`SELECT schema_version AS schemaVersion,launch_id AS id,thread_id AS threadId FROM harness_handles WHERE workspace_id=${workspaceId}
+          UNION SELECT 1,launch_id,thread_id FROM participant_launches WHERE workspace_id=${workspaceId} AND state IN ('claimed','closing')`
       ) as { schemaVersion: number; id: string; threadId: string }[];
       for (const row of bindings) {
         if (!row.id) throw new Error('Missing participant launch.');
@@ -628,7 +628,7 @@ function readWorkspaceBlockerFacts(
             attemptId: id,
             threadId: attempt.threadId,
             turnId: attempt.turnId,
-            agentSessionId: attempt.agentSessionId,
+            launchId: attempt.launchId,
           },
           actions:
             attempt.phase !== 'closed' &&
@@ -647,7 +647,7 @@ function readWorkspaceBlockerFacts(
         {
           kind: 'worker-residency',
           reason: 'cleanup-unproved',
-          reference: { agentSessionId: session.agentSessionId },
+          reference: { launchId: session.launchId },
           actions: [{ operationId: 'administration.cleanup-read', input: {} }],
         },
         session.threadId ?? undefined
@@ -667,7 +667,7 @@ function readWorkspaceBlockerFacts(
         {
           kind: 'worker-residency',
           reason: 'cleanup-unproved',
-          reference: { agentSessionId: row.id },
+          reference: { launchId: row.id },
           actions: [{ operationId: 'administration.cleanup-read', input: {} }],
         },
         row.threadId

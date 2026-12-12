@@ -66,7 +66,7 @@ export interface StartTurnInput
   /** Continues the exact Scheduler-owned Turn after acknowledged predecessor release. */
   continueRunningWorkerTurn?: true;
   /** Scheduler-owned AgentSession id used when a lease already reserved lineage. */
-  agentSessionId?: string;
+  launchId?: string;
   /** Optional dependencies for tests and future orchestration expansion. */
   dependencies?: StartTurnDependencies;
   /** User input submitted for the turn. */
@@ -375,8 +375,8 @@ export async function startTurn(input: StartTurnInput): Promise<TurnHandle> {
     input.continueRunningWorkerTurn === true &&
     existing?.status === 'running' &&
     input.attemptId !== undefined &&
-    !!input.agentSessionId &&
-    (input.store.getTurnLineage(existing)?.launchId ?? null) === input.agentSessionId;
+    !!input.launchId &&
+    (input.store.getTurnLineage(existing)?.launchId ?? null) === input.launchId;
   if (
     existing &&
     ((!continuing && existing.status !== 'pending') || existing.agentId !== selectedAgent.id)
@@ -433,7 +433,7 @@ export async function startTurn(input: StartTurnInput): Promise<TurnHandle> {
     ...(input.onMaterialization ? { onMaterialization: input.onMaterialization } : {}),
     ...(input.onSubmissionSettled ? { onSubmissionSettled: input.onSubmissionSettled } : {}),
     ...(input.attemptId ? { attemptId: input.attemptId } : {}),
-    ...(input.agentSessionId ? { agentSessionId: input.agentSessionId } : {}),
+    ...(input.launchId ? { launchId: input.launchId } : {}),
     ...(agentSetupResult.setup ? { agentSetup: agentSetupResult.setup } : {}),
     ...(input.harnessLoginSelection ? { harnessLoginSelection: input.harnessLoginSelection } : {}),
     requestId: input.requestId ?? null,

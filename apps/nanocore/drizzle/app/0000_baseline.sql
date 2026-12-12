@@ -23,7 +23,7 @@ CREATE TABLE `audit_events` (
   `capability_call_id` text,
   `request_id` text,
   `agent_id` text,
-  `agent_session_id` text,
+  `launch_id` text,
   `category` text NOT NULL,
   `action` text NOT NULL,
   `resource` text,

@@ -269,7 +269,7 @@ describe('native Goal command deciding body', () => {
       turnId: originTurnId,
       triggerActor: { kind: 'user' as const, id: actor.userId },
       agentId: 'quick-chat' as const,
-      agentSessionId: null,
+      launchId: null,
       sourceHash,
     };
     await expect(

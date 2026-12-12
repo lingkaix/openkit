@@ -81,7 +81,7 @@ function expectK8AttemptSchema(sqlite: Database.Database): void {
     ['workspace_id', 'TEXT', 1, null, 0],
     ['thread_id', 'TEXT', 1, null, 0],
     ['turn_id', 'TEXT', 1, null, 0],
-    ['agent_session_id', 'TEXT', 0, null, 0],
+    ['launch_id', 'TEXT', 0, null, 0],
     ['input_ref', 'TEXT', 0, null, 0],
     ['binding_ref', 'TEXT', 0, null, 0],
     ['phase', 'TEXT', 1, null, 0],
@@ -146,8 +146,8 @@ function expectK8AttemptSchema(sqlite: Database.Database): void {
     .all() as string[];
   expect(indexSql.map(compactSchemaSql)).toEqual([
     'CREATE INDEX scheduler_execution_attempts_deadline_idx ON scheduler_execution_attempts(phase,deadline)',
-    'CREATE INDEX scheduler_execution_attempts_lineage_idx ON scheduler_execution_attempts(workspace_id,thread_id,turn_id,agent_session_id,input_ref)',
-    "CREATE UNIQUE INDEX scheduler_execution_attempts_live_session_idx ON scheduler_execution_attempts(agent_session_id)WHERE phase <> 'closed' AND agent_session_id IS NOT NULL",
+    'CREATE INDEX scheduler_execution_attempts_lineage_idx ON scheduler_execution_attempts(workspace_id,thread_id,turn_id,launch_id,input_ref)',
+    "CREATE UNIQUE INDEX scheduler_execution_attempts_live_launch_idx ON scheduler_execution_attempts(launch_id)WHERE phase <> 'closed' AND launch_id IS NOT NULL",
     "CREATE UNIQUE INDEX scheduler_execution_attempts_live_thread_idx ON scheduler_execution_attempts(workspace_id,thread_id)WHERE phase <> 'closed'",
     "CREATE UNIQUE INDEX scheduler_execution_attempts_live_turn_idx ON scheduler_execution_attempts(turn_id)WHERE phase <> 'closed'",
     'CREATE INDEX scheduler_execution_attempts_queue_idx ON scheduler_execution_attempts(queue_entry_id)',
@@ -166,7 +166,7 @@ function expectK8AttemptSchema(sqlite: Database.Database): void {
 
 // NanoHost baseline reviewed against P03/P2/L0 and the frozen V7/V8 Host-store pin; harness_handles cut per SUP-AS-REVIEW-1212 F3.
 const signedNanoHostBaselineHash =
-  '1d28ccb0e4151aa08cbbd93bb37f0c000e2e11ae068f68b261641eec96837f42';
+  '5b6380522aea8e9133799245a90dcd94cf04c2aaa24f168f67c94c388259ede0';
 
 describe('K8 exact Core and NanoHost schema', () => {
   it.each(['core', 'extensions/nanohost'] as const)('applies the signed %s journal', (scope) => {

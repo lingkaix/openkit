@@ -1606,7 +1606,7 @@ describe('action center app API', () => {
             workspace_id,
             thread_id,
             turn_id,
-            agent_session_id,
+            launch_id,
             package_snapshot_id,
             request_id,
             route,
@@ -1655,7 +1655,7 @@ describe('action center app API', () => {
       const attempt = recordTestExecutionAttempt(coreDb, {
         entry,
         attemptId: 'attempt_00000000-0000-7fc1-bf4d-d1a128657cd8',
-        agentSessionId: 'as_00000000-0000-7f85-a231-397f40994baa',
+        launchId: 'as_00000000-0000-7f85-a231-397f40994baa',
         inputRef: 'pkg_orphan',
         bindingRef: 'binding_action_center',
         operationId: 'operation_action_center',
@@ -1692,7 +1692,7 @@ describe('action center app API', () => {
         actions: [expect.objectContaining({ kind: 'open_thread' })],
       });
       expect(JSON.stringify(rejection)).not.toContain('as_00000000-0000-7f2d-8645-219af3a982a2');
-      expect(rejection?.source).not.toHaveProperty('agentSessionId');
+      expect(rejection?.source).not.toHaveProperty('launchId');
 
       const orphan = byId.get('execution-attempt:attempt_00000000-0000-7fc1-bf4d-d1a128657cd8');
       expect(orphan).toMatchObject({
@@ -1710,7 +1710,7 @@ describe('action center app API', () => {
         actions: [expect.objectContaining({ kind: 'open_thread' })],
       });
       expect(JSON.stringify(orphan)).not.toContain('as_00000000-0000-7f85-a231-397f40994baa');
-      expect(orphan?.source).not.toHaveProperty('agentSessionId');
+      expect(orphan?.source).not.toHaveProperty('launchId');
 
       await shutdownControlStoreWorkerClient();
       const unavailable = await app.request(

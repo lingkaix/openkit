@@ -177,7 +177,7 @@ async function fixture(admitArtifactEnvironment = false) {
   const environmentPackage = await resolveAgentEnvironmentPackage({
     coreDb,
     agentSetup,
-    agentSessionId: allocateEntityId('as'),
+    launchId: allocateEntityId('as'),
     triggerActor: queued.triggerActor,
     backend: { kind: 'openshell' },
     createdAt: new Date().toISOString(),
@@ -186,7 +186,7 @@ async function fixture(admitArtifactEnvironment = false) {
     workspaceCwd: '/workspace/output',
     workspaceRoots: [],
   });
-  const turn = admitTestWorkerTurn(store, queued, environmentPackage.scope.agentSessionId, {
+  const turn = admitTestWorkerTurn(store, queued, environmentPackage.scope.launchId, {
     environmentPackageSnapshotId: environmentPackage.snapshotId,
   });
   const workspaceDb = openWorkspaceDb(root, workspace.id);
@@ -215,7 +215,7 @@ async function fixture(admitArtifactEnvironment = false) {
       'work_artifact_submit',
       {
         requestId,
-        path: `/openkit/sessions/${environmentPackage.scope.agentSessionId}/outputs/report.md`,
+        path: `/openkit/sessions/${environmentPackage.scope.launchId}/outputs/report.md`,
         kind: 'report',
         title: 'Report',
         mediaType: 'text/markdown',
@@ -684,7 +684,7 @@ for (const pressure of [
         kind: 'item',
         sequence: 1,
         lineage: {
-          agentSessionId: f.environmentPackage.scope.agentSessionId,
+          launchId: f.environmentPackage.scope.launchId,
           packageSnapshotId: f.environmentPackage.snapshotId,
           requestId: f.environmentPackage.scope.requestId,
           threadId: f.turn.threadId,

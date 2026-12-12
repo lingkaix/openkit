@@ -354,7 +354,7 @@ function assertArchiveAdmission(
       audit.vaultGrantId,
       audit.subject,
       audit.agentId,
-      audit.agentSessionId,
+      audit.launchId,
       audit.resourceRevision,
       audit.errorCode,
     ].some((value) => value != null) ||

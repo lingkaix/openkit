@@ -10,10 +10,10 @@ import { createDemoStore } from './test-support/demo-store.js';
 import { ensureLocalUser } from './test-support/local-user.js';
 import { operationRequest } from './test-support/operation-request.js';
 import { disposeTestStore } from './test-support/store.js';
+import { recordWorkspaceOwnerMembership } from './test-support/workspace-membership.js';
 import { createVaultGrant } from './vault/vault-grants.js';
 import { createVaultReference } from './vault/vault-references.js';
 import { createVaultInjectionPlan } from './vault-injection-plans.js';
-import { recordWorkspaceOwnerMembership } from './test-support/workspace-membership.js';
 
 it.each(['syntax', 'unknown-key'] as const)(
   'bounds %s retained evidence errors without changing source bytes',
@@ -40,7 +40,7 @@ it.each(['syntax', 'unknown-key'] as const)(
         threadId: 'th_00000000-0000-7000-8000-000000000001',
         turnId: 'tu_00000000-0000-7413-b755-be192286c951',
         goalId: null,
-        agentSessionId: null,
+        launchId: null,
         backendType: null,
         sourceKind: 'worker-runtime',
         summary: 'Evidence control',

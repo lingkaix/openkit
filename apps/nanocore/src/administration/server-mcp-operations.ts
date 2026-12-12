@@ -627,7 +627,7 @@ export function createServerMcpOperationImplementations(
             allowedInjectionPaths: ['gateway-only'],
             subjectSummary: 'Shared MCP Gateway-only credential',
             targetAgentId: input.targetAgentId ?? null,
-            targetAgentSessionId: input.targetAgentSessionId ?? null,
+            targetLaunchId: input.targetLaunchId ?? null,
             targetCapabilityId: input.targetCapabilityId ?? null,
             expiresAt: input.expiresAt ? new Date(input.expiresAt).toISOString() : null,
           });

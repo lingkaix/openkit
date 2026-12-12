@@ -39,7 +39,7 @@ describe('Frozen Core Sandbox identity boundary', () => {
     owner.setup((sqlite) => {
       sqlite
         .prepare(`INSERT INTO worker_backend_sessions
-        (attempt_id,workspace_id,thread_id,turn_id,agent_session_id,package_snapshot_id,backend_kind,
+        (attempt_id,workspace_id,thread_id,turn_id,launch_id,package_snapshot_id,backend_kind,
         deployment_id,backend_session_id,staging_directory_ref,workspace_handoff_state,state,created_at,
         updated_at,runtime_target_id,origin_physical_epoch,backend_lineage_json,sandbox_binding_ref)
         VALUES ('attempt','workspace','thread','turn','launch','package','openshell','deployment',

@@ -429,7 +429,7 @@ it.each(WORKSPACE_DELETION_LEGAL_HOLD_OWNERS)(
             .prepare(
               `INSERT INTO evidence_bundles (
                 evidence_bundle_id, workspace_id, thread_id, goal_id, turn_id,
-                agent_session_id, backend_type, source_kind, summary,
+                launch_id, backend_type, source_kind, summary,
                 raw_evidence_refs_json, redacted_evidence_refs_json, content_digests_json,
                 retention_class, sensitivity_class, import_status, required_features_json, created_at
               ) VALUES (
@@ -593,7 +593,7 @@ it('refuses direct Active deletion without disturbing an occupied Worker run', a
       effectiveSetupGeneration: 1,
       workspaceId: workspace.id,
       threadId: thread.id,
-      agentSessionId: sessionId,
+      launchId: sessionId,
       timestamp,
     };
     await openNanoHostHarnessHandle(writer, handle);
@@ -675,7 +675,7 @@ it('refuses direct Active deletion without disturbing an occupied Worker run', a
       readAdmittedTestNanoHost(coreDb, (sqlite) =>
         sqlite
           .prepare(
-            'SELECT participant_state, occupied_turn_id, occupied_attempt_id FROM harness_residency WHERE agent_session_id=? AND run_occurrence_id=?'
+            'SELECT participant_state, occupied_turn_id, occupied_attempt_id FROM harness_residency WHERE launch_id=? AND run_occurrence_id=?'
           )
           .get(sessionId, attemptId)
       )
@@ -799,7 +799,7 @@ it.each([
         sqlite
           .prepare(
             `INSERT INTO worker_backend_sessions (
-             attempt_id, workspace_id, thread_id, turn_id, agent_session_id,
+             attempt_id, workspace_id, thread_id, turn_id, launch_id,
              package_snapshot_id, backend_kind, deployment_id, backend_session_id,
              runtime_target_id, origin_physical_epoch, backend_lineage_json, sandbox_binding_ref,
              staging_directory_ref, workspace_handoff_state, state,
@@ -853,7 +853,7 @@ it.each([
       });
       const binding = {
         bindingCompatibilityKey: 'd'.repeat(64),
-        agentSessionId: environmentPackage.scope.agentSessionId,
+        launchId: environmentPackage.scope.launchId,
         harnessHandleId: 'binding-deletion-idle',
         effectiveSetupGeneration: 1,
         harnessInstanceId: 'harness-deletion-idle',
@@ -920,7 +920,7 @@ it.each([
         workspace.id,
         'runtime',
         'agent-sessions',
-        environmentPackage.scope.agentSessionId,
+        environmentPackage.scope.launchId,
         'aep-snapshots',
         `${environmentPackage.snapshotId}.json`
       );
@@ -986,7 +986,7 @@ it.each([
 function insertDeletionQuiescenceLease(
   coreDb: ReturnType<typeof openCoreDb>,
   input: {
-    agentSessionId?: string;
+    launchId?: string;
     packageSnapshotId?: string;
     recoveryState: string;
     retainedReleased?: boolean;
@@ -1002,7 +1002,7 @@ function insertDeletionQuiescenceLease(
   const timestamp = new Date().toISOString();
   const threadId = input.threadId ?? testEntityId('th', `thread_${input.suffix}`);
   const turnId = input.turnId ?? testEntityId('tu', `turn_${input.suffix}`);
-  const agentSessionId = input.agentSessionId ?? testEntityId('as', `session_${input.suffix}`);
+  const launchId = input.launchId ?? testEntityId('as', `session_${input.suffix}`);
   const packageSnapshotId = input.packageSnapshotId ?? `package_${input.suffix}`;
   const entry = createSchedulerAdmissionEntry(coreDb, {
     backendId: 'nanohost',
@@ -1020,7 +1020,7 @@ function insertDeletionQuiescenceLease(
     entry,
     `sandbox_${input.suffix}`,
     {
-      agentSessionId,
+      launchId,
       packageSnapshotId,
       workerControlTokenHash: randomBytes(32).toString('hex'),
       workerInferenceTokenHash: randomBytes(32).toString('hex'),
@@ -2923,7 +2923,7 @@ function deletionStorageFixture(
     runtimeTargetId: binding.runtimeTargetId,
     workspaceId: f.workspace.id,
     sandboxBindingRef,
-    agentSessionId: 'former-session',
+    launchId: 'former-session',
     responsibleUserId: contributor.responsibleUserId,
     threadId: contributor.threadId,
     purpose: 'work',
@@ -3101,7 +3101,7 @@ it.each([
           SELECT work_slot_ref FROM worker_storage_contributors
           WHERE storage_ref = worker_storage_bindings.storage_ref
             AND attachment_generation = worker_storage_bindings.attachment_generation
-            AND reservation_agent_session_id IS NOT NULL
+            AND reservation_launch_id IS NOT NULL
         ) END, current_sandbox_binding_ref = ?`)
         .run(shape, shape, shape === 'attached' ? 'delete-fixture-sandbox' : null);
       expect(

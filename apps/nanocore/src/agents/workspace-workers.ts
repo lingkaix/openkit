@@ -239,7 +239,7 @@ function readExactCurrentPackage(workspaceDb: WorkspaceDb, workspaceId: string, 
       !record ||
       record.snapshot.scope.workspaceId !== workspaceId ||
       record.snapshot.scope.threadId !== session.threadId ||
-      record.snapshot.scope.agentSessionId !== session.id ||
+      record.snapshot.scope.launchId !== session.id ||
       record.snapshot.scope.turnId !== session.turnId
     ) {
       return null;
@@ -290,7 +290,7 @@ function projectLastUsedModel(input: {
     return { kind: 'unavailable' };
   }
   const usage = readLatestCurrentLaunchLlmUsage(input.workspaceDb, {
-    agentSessionId: input.session.id,
+    launchId: input.session.id,
     threadId,
     workspaceId: input.workspaceId,
   });

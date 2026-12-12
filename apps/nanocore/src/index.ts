@@ -672,7 +672,7 @@ const bootResult = await runBootPhases({
             const anchored = subject.interrupted === true;
             const observationStopped = subject.terminalCause === 'observation_limit_reached';
             const result = await terminalizeGovernedWorkerTurn({
-              agentSessionId: subject.agentSessionId,
+              launchId: subject.launchId,
               completedAt: new Date().toISOString(),
               errorCode: observationStopped
                 ? 'observation_limit_reached'

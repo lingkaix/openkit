@@ -114,7 +114,7 @@ async function prepare(
       : { requestTimeoutMs: options.requestTimeoutMs }),
   });
   const openInput = {
-    agentSessionId: 'session-qual',
+    launchId: 'session-qual',
     controlRoot,
     environment: {
       HOME: home,

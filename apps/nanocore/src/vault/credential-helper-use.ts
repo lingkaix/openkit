@@ -332,7 +332,7 @@ export async function performCredentialHelperUse(
       grantId: input.grant.grantId,
       planId: input.planId,
       receiptId: input.receiptId,
-      agentSessionId: input.packageSnapshot.scope.agentSessionId,
+      launchId: input.packageSnapshot.scope.launchId,
       resolvingPath: 'plan',
     }).resolve({ referenceId: input.reference.referenceId, version: input.materialVersion });
     await input.recheckAuthority();
@@ -395,7 +395,7 @@ export async function performCredentialHelperUse(
       receiptId: input.receiptId,
       planId: input.planId,
       grantId: input.grant.grantId,
-      agentSessionId: input.packageSnapshot.scope.agentSessionId,
+      launchId: input.packageSnapshot.scope.launchId,
       backendSummary: `credential-helper:${command.protocol}:${command.operation}-produced`,
       injectedAt: new Date().toISOString(),
       expiresAt,

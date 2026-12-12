@@ -385,8 +385,8 @@ function* observeSchemaApplicationInputs(
       const environments = listExportableAgentEnvironmentPackageSnapshots(
         workspaceDb,
         workspaceId
-      ).map(({ agentSessionId, snapshotId, contentDigest }) => ({
-        agentSessionId,
+      ).map(({ launchId, snapshotId, contentDigest }) => ({
+        launchId,
         snapshotId,
         contentDigest,
       }));

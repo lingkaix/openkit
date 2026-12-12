@@ -130,7 +130,7 @@ export type TaskSteerRunTarget = Pick<TaskSteerTarget, 'workspaceId' | 'threadId
 export interface RuntimeCredentialWithdrawal {
   readonly grantIds: readonly string[];
   readonly unacknowledged: readonly {
-    readonly agentSessionId: string;
+    readonly launchId: string;
     readonly planId: string | null;
     readonly grantId: string;
   }[];
@@ -226,7 +226,7 @@ export interface TurnExecutor {
   /** Stops and closes credential-exposed resident bindings through their current runtime owners. */
   revokeCredentialBindings?(
     store: FsStore,
-    agentSessionIds: readonly string[],
+    launchIds: readonly string[],
     scope?: 'grant',
     withdrawal?: RuntimeCredentialWithdrawal
   ): Promise<void>;
@@ -261,7 +261,7 @@ export interface PrepareLaunchForTurnInput {
   /** Complete selected agent setup used by the final AEP resolution. */
   readonly agentSetup: ResolvedAgentSetup;
   /** Fresh AgentSession id reserved for replacement or first creation. */
-  readonly freshAgentSessionId: string;
+  readonly freshLaunchId: string;
   /** Client request id associated with the future Turn. */
   readonly requestId: string | null;
   /** Non-durable future Turn scope used by static AEP planning. */
@@ -292,7 +292,7 @@ export interface PreparedLaunchForTurn {
   /** Transient exact Login proposal; not part of retained or public shapes. */
   readonly harnessLoginSelection?: PreparedHarnessLoginSelection;
   /** Reused or fresh AgentSession id authorized for the future Turn. */
-  readonly agentSessionId: string;
+  readonly launchId: string;
   /** Exact authored or native-continuation selection captured before slot planning. */
   readonly workerStorageChoice?: SchedulerWorkerStorageChoice;
   /** Current predecessor snapshot, or null when the Thread had no current AgentSession. */
@@ -333,7 +333,7 @@ export interface TurnStartRuntimeContext {
   readonly onMaterialization?: () => void;
   readonly attemptId?: string;
   /** Scheduler-owned AgentSession id used when a lease already reserved lineage. */
-  agentSessionId?: string;
+  launchId?: string;
   /** Complete selected manifest and resolved provider inputs for governed workers. */
   agentSetup?: ResolvedAgentSetup;
   /** Materialized workspace roots captured from the effective config snapshot. */
@@ -371,7 +371,7 @@ export interface TurnCommandRuntimeContext {
   observationLineage?: {
     workspaceId: string;
     threadId: string;
-    agentSessionId: string;
+    launchId: string;
     packageSnapshotId: string;
   };
 }

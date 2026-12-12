@@ -831,7 +831,7 @@ export interface SchedulerExecutionLineage {
   readonly workspaceId: string;
   readonly threadId: string;
   readonly turnId: string;
-  readonly agentSessionId: string;
+  readonly launchId: string;
   readonly packageSnapshotId: string;
 }
 
@@ -907,14 +907,14 @@ export function findSchedulerAdmissionForWorkerLineage(
     FROM scheduler_execution_attempts attempt
     JOIN scheduler_admission_entries admission ON admission.queue_entry_id = attempt.queue_entry_id
     WHERE attempt.workspace_id = ? AND attempt.thread_id = ? AND attempt.turn_id = ?
-      AND attempt.agent_session_id = ? AND attempt.input_ref = ?
+      AND attempt.launch_id = ? AND attempt.input_ref = ?
       AND NOT (attempt.phase = 'closed' AND attempt.disposition = 'not_accepted' AND attempt.operation_id IS NULL AND attempt.terminal_cause = 'backend-busy')
       AND admission.workspace_id = attempt.workspace_id AND admission.thread_id = attempt.thread_id AND admission.turn_id = attempt.turn_id`)
     .all(
       lineage.workspaceId,
       lineage.threadId,
       lineage.turnId,
-      lineage.agentSessionId,
+      lineage.launchId,
       lineage.packageSnapshotId
     ) as SchedulerAdmissionEntryRow[];
   return rows.length === 1 ? mapSchedulerAdmissionEntryRow(rows[0]!) : null;

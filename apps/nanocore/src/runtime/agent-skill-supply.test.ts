@@ -66,7 +66,7 @@ describe('release-declared catalog Skill supply', () => {
       const resolved = await resolveAgentEnvironmentPackage({
         captureCoverage: { scope: 'server', value: 'off' },
         agentSetup: createTestAgentSetup({ adapter, skillIds: ['repo-guidelines'] }),
-        agentSessionId: 'as_00000000-0000-7754-ade8-f02f25e307a0',
+        launchId: 'as_00000000-0000-7754-ade8-f02f25e307a0',
         backend: { kind: 'openshell' },
         coreDb,
         createdAt: '2026-10-05T00:00:00.000Z',
@@ -128,7 +128,7 @@ describe('release-declared catalog Skill supply', () => {
       const failure = await executor
         .prepareLaunchForTurn(store, {
           agentSetup,
-          freshAgentSessionId: 'as_00000000-0000-7754-ade8-f02f25e307a0',
+          freshLaunchId: 'as_00000000-0000-7754-ade8-f02f25e307a0',
           requestId: null,
           turn,
           turnInput: 'Use catalog Skill',

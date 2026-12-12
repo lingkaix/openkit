@@ -83,7 +83,7 @@ export function requireDeclarationReference(
 export function assertCredentialGrantShapeMatchesDeclaration(
   input: {
     readonly agentId: string;
-    readonly agentSessionId: string;
+    readonly launchId: string;
     readonly workspaceId: string;
     readonly responsibleUserId: string | null;
     readonly now: () => string;
@@ -111,7 +111,7 @@ export function assertCredentialGrantShapeMatchesDeclaration(
 
   if (
     grant.vaultReferenceId !== reference.referenceId ||
-    (grant.targetAgentSessionId !== null && grant.targetAgentSessionId !== input.agentSessionId) ||
+    (grant.targetLaunchId !== null && grant.targetLaunchId !== input.launchId) ||
     (!reviewedUserLogin && grant.ownerScope !== reference.ownerScope) ||
     (declaration.requirementId !== undefined
       ? grant.ownerScope !== 'workspace' || grant.workspaceId !== input.workspaceId
@@ -217,7 +217,7 @@ export function assertCurrentWorkerCredentialAuthority(
     assertCredentialGrantMatchesDeclaration(
       {
         agentId: environmentPackage.agent.agentId,
-        agentSessionId: scope.agentSessionId,
+        launchId: scope.launchId,
         workspaceId: scope.workspaceId,
         responsibleUserId: responsibleUserIdForActor(scope.triggerActor),
         now,

@@ -24,7 +24,7 @@ function setup() {
     vaultReferenceId: REFERENCE_ID,
     status: 'active',
     targetAgentId: null,
-    targetAgentSessionId: null,
+    targetLaunchId: null,
     targetCapabilityId: null,
     allowedInjectionPaths: ['gateway-only'],
     lifetime: 'server',
@@ -185,11 +185,11 @@ it('does not expose AgentSession input and sends no session value on grant creat
   );
   await waitFor(() => expect(operations['vault.server-mcp-grant-create']).toHaveBeenCalled());
   expect(operations['vault.server-mcp-grant-create'].mock.calls[0][0]).not.toHaveProperty(
-    'targetAgentSessionId'
+    'targetLaunchId'
   );
   await userEvent.click(screen.getByRole('button', { name: `Narrow shared grant ${GRANT_ID}` }));
   await waitFor(() => expect(operations['vault.server-mcp-grant-narrow']).toHaveBeenCalled());
   expect(
     operations['vault.server-mcp-grant-narrow'].mock.calls[0][0].constraints
-  ).not.toHaveProperty('targetAgentSessionId');
+  ).not.toHaveProperty('targetLaunchId');
 });

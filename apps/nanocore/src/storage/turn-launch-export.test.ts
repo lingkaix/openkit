@@ -7,12 +7,12 @@ it('portable Turn coverage refuses a missing, duplicated or misattributed Worker
   const turn = { threadId: 'thread', turnId: 'turn', packageSnapshotId: 'snapshot' };
   const runs = [{ ...turn, launchId: 'launch' }];
   const path = 'threads/thread/turns/turn/context-package.json';
-  const trace = { ...turn, agentSessionId: 'launch' };
+  const trace = { ...turn, launchId: 'launch' };
   expect(() => assertWorkerTraceCoverage(runs, [], [[path, trace]])).not.toThrow();
   for (const wrong of [
     { threadId: 'other' },
     { turnId: 'other' },
-    { agentSessionId: 'other' },
+    { launchId: 'other' },
     { packageSnapshotId: 'other' },
   ]) {
     expect(() => assertWorkerTraceCoverage(runs, [], [[path, { ...trace, ...wrong }]])).toThrow(
@@ -38,7 +38,7 @@ it('portable Turn and Thread snapshots omit local runtime authority and preserve
     id: 'thread',
     description: 'keep',
     threadBinding: { sessionRef: 'digest' },
-    agentSessionId: 'launch',
+    launchId: 'launch',
     participantClaimRef: 'member',
     retainedStorage: { storageRef: 'disk' },
     runOccurrenceId: 'run',
@@ -58,7 +58,7 @@ it('requires coverage from a published context slot even before T1 and reconcile
   const trace = {
     threadId: 'thread',
     turnId: 'turn',
-    agentSessionId: 'launch',
+    launchId: 'launch',
     packageSnapshotId: 'snapshot',
   };
   const path = 'threads/thread/turns/turn/context-package.json';
@@ -66,7 +66,7 @@ it('requires coverage from a published context slot even before T1 and reconcile
   const publication = {
     threadId: trace.threadId,
     turnId: trace.turnId,
-    agentSessionId: trace.agentSessionId,
+    launchId: trace.launchId,
     snapshotId: trace.packageSnapshotId,
     snapshot: { workspace: { inputs: [{ materialization: { slotId: 'context' } }] } },
   } as Parameters<typeof assertWorkerTraceCoverage>[1][number];

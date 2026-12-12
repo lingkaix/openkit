@@ -115,7 +115,7 @@ function planWorkerControlRestore(
 
     const admission = requireSchedulerExecutionAttemptAdmissionContext(coreDb, lease.attemptId);
     const lineage: WorkerControlLineage = {
-      agentSessionId: lease.agentSessionId,
+      launchId: lease.launchId,
       packageSnapshotId: lease.inputRef,
       requestId: admission.requestId,
       threadId: lease.threadId,
@@ -225,7 +225,7 @@ function assertRestoredPackageLineage(
 
   if (
     environmentPackage.snapshotId !== lease.inputRef ||
-    scope.agentSessionId !== lease.agentSessionId ||
+    scope.launchId !== lease.launchId ||
     scope.workspaceId !== lease.workspaceId ||
     scope.threadId !== lease.threadId ||
     scope.turnId !== lease.turnId ||
@@ -260,7 +260,7 @@ export function readAcceptedRecords(
       WHERE workspace_id = ?
         AND thread_id = ?
         AND turn_id = ?
-        AND agent_session_id = ?
+        AND launch_id = ?
         AND package_snapshot_id = ?
         AND request_id IS ?
         AND operation <> 'heartbeat'
@@ -271,7 +271,7 @@ export function readAcceptedRecords(
       lineage.workspaceId,
       lineage.threadId,
       lineage.turnId,
-      lineage.agentSessionId,
+      lineage.launchId,
       lineage.packageSnapshotId,
       lineage.requestId ?? null
     ) as WorkerControlRecordRow[];

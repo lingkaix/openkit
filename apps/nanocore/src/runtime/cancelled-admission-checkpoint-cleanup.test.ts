@@ -223,7 +223,7 @@ function writeStartFailureLease(
   });
   bindSchedulerExecutionAttemptSession(coreDb, {
     attemptId: testEntityId('attempt', `lease_${input.turnId}`),
-    agentSessionId: testEntityId('as', `as_${input.turnId}`),
+    launchId: testEntityId('as', `as_${input.turnId}`),
   });
   // No preparation or backend operation occurred in this missing-Turn fixture.
   closeSchedulerExecutionAttemptWithoutEffects(coreDb, {
@@ -459,7 +459,7 @@ describe('cancelled-admission Task checkpoint cleanup', () => {
       // The Native row contradicts the Turn lookup but still identifies the exact Core attempt.
       native
         .prepare(`INSERT INTO worker_backend_sessions (
-        attempt_id, workspace_id, thread_id, turn_id, agent_session_id, package_snapshot_id,
+        attempt_id, workspace_id, thread_id, turn_id, launch_id, package_snapshot_id,
         backend_kind, deployment_id, backend_session_id, staging_directory_ref,
         workspace_handoff_state, state, created_at, updated_at, origin_physical_epoch, worker_recovery_json
       ) VALUES (?, ?, ?, ?, ?, 'original-package', 'openshell', 'fixture-deployment', 'backend',
@@ -1003,7 +1003,7 @@ describe('cancelled-admission checkpoint cleanup preservation', () => {
           ...identity,
           packageSnapshotId: 'aepsnap_cancelled_admission_transcript',
           policyDigest: `sha256:${'a'.repeat(64)}`,
-          agentSessionId: testEntityId('as', 'cancelled_admission_transcript'),
+          launchId: testEntityId('as', 'cancelled_admission_transcript'),
           backendType: 'nanohost',
           backendVersion: null,
           placement: 'local',
@@ -1074,7 +1074,7 @@ describe('cancelled-admission checkpoint cleanup preservation', () => {
         try {
           sqlite
             .prepare(`INSERT INTO worker_control_records (
-            workspace_id, thread_id, turn_id, agent_session_id, package_snapshot_id, request_id,
+            workspace_id, thread_id, turn_id, launch_id, package_snapshot_id, request_id,
             operation, record_key, sequence, record_json, accepted_at
           ) VALUES (?, ?, ?, 'as_00000000-0000-736f-9643-8c3c704c2cce', 'aepsnap_control', ?,
             'observe', 'key', 1, '{}', '2026-09-22T00:00:00.000Z')`)
@@ -1177,7 +1177,7 @@ describe('cancelled-admission checkpoint cleanup preservation', () => {
             skillIds: [],
             status: 'enabled',
           },
-          agentSessionId: sessionId,
+          launchId: sessionId,
           agentSetup,
           backend: { kind: 'openshell' },
           captureCoverage: { scope: 'server', value: 'off' },

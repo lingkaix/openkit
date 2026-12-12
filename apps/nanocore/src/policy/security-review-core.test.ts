@@ -528,9 +528,7 @@ async function fixture(agentId: 'security-review' | 'ordinary-reviewer') {
       tokenFamily: 'capability',
     });
     expect(pkg.scope).toMatchObject({ workspaceId: WORKSPACE, threadId: THREAD, turnId });
-    expect(store.getTurnLineage(store.getTurnById(turnId))?.launchId).toBe(
-      pkg.scope.agentSessionId
-    );
+    expect(store.getTurnLineage(store.getTurnById(turnId))?.launchId).toBe(pkg.scope.launchId);
     const list = await rpc('tools/list', {});
     expect(ListToolsResultSchema.parse(list.result).tools.map((tool) => tool.name)).toEqual([
       'echo',
@@ -647,7 +645,7 @@ describe('Security Review through real Core Policy, native Kernel/decisions and 
       threadId: THREAD,
       raisingTurnId: admitted.turn.id,
       agentId: admitted.pkg.agent.agentId,
-      agentSessionId: admitted.pkg.scope.agentSessionId,
+      launchId: admitted.pkg.scope.launchId,
       claim: 'unclaimed',
       resolution: null,
       disposition: null,

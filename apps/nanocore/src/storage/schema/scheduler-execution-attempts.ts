@@ -32,7 +32,7 @@ export const schedulerExecutionAttempts = sqliteTable(
     threadId: text('thread_id').notNull(),
     turnId: text('turn_id').notNull(),
     /** Bound conditionally before AgentSession effects; queued work may be sessionless. */
-    agentSessionId: text('agent_session_id'),
+    launchId: text('launch_id'),
     /** Finalized immutable launch package and exact backend binding, once prepared. */
     inputRef: text('input_ref'),
     bindingRef: text('binding_ref'),
@@ -71,16 +71,16 @@ export const schedulerExecutionAttempts = sqliteTable(
     uniqueIndex('scheduler_execution_attempts_live_thread_idx')
       .on(table.workspaceId, table.threadId)
       .where(sql`${table.phase} <> 'closed'`),
-    uniqueIndex('scheduler_execution_attempts_live_session_idx')
-      .on(table.agentSessionId)
-      .where(sql`${table.phase} <> 'closed' AND ${table.agentSessionId} IS NOT NULL`),
+    uniqueIndex('scheduler_execution_attempts_live_launch_idx')
+      .on(table.launchId)
+      .where(sql`${table.phase} <> 'closed' AND ${table.launchId} IS NOT NULL`),
     index('scheduler_execution_attempts_queue_idx').on(table.queueEntryId),
     // Exact package lineage includes accepted closed attempts; live-only indexes cannot serve it.
     index('scheduler_execution_attempts_lineage_idx').on(
       table.workspaceId,
       table.threadId,
       table.turnId,
-      table.agentSessionId,
+      table.launchId,
       table.inputRef
     ),
     index('scheduler_execution_attempts_deadline_idx').on(table.phase, table.deadline),

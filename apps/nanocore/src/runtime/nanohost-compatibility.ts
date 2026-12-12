@@ -16,14 +16,14 @@ import { stableNanoHostEffectJson } from './nanohost-effect-identity.js';
 export function nanoHostSandboxCompatibilityKey(
   environmentPackage: AgentEnvironmentPackagePreview
 ): string {
-  if (!environmentPackage.scope.agentSessionId || !environmentPackage.scope.threadId) {
+  if (!environmentPackage.scope.launchId || !environmentPackage.scope.threadId) {
     throw new Error('Sandbox compatibility requires exact AgentSession and Thread identities.');
   }
   const {
     root: sessionRoot,
     contextRoot,
     packagePath,
-  } = workerSessionInputPaths(environmentPackage.scope.agentSessionId);
+  } = workerSessionInputPaths(environmentPackage.scope.launchId);
   const { layout, materialization } = planSessionWorkspaceMaterialization({ environmentPackage });
   const mainWorktreePath = layout.slots.find((slot) => slot.id === 'main-worktree')?.path;
   const filesystem = environmentPackage.policy.filesystem;

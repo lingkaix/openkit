@@ -199,7 +199,7 @@ export type TurnWorkspaceMaterialization = z.infer<typeof TurnWorkspaceMateriali
 /** Existing AgentSession summary used by the pure planner. */
 export interface ExistingSessionCompatibility {
   /** Existing AgentSession id. */
-  agentSessionId: string;
+  launchId: string;
   /** Stored compatibility-key digest. */
   compatibilityKey: string;
   /** Current AgentSession availability. */
@@ -214,7 +214,7 @@ export interface SessionWorkspacePlanningPackage {
   snapshotId?: string;
   /** Durable Thread and Turn lineage for turn-scoped inputs. */
   scope?: {
-    agentSessionId?: string;
+    launchId?: string;
     threadId?: string;
     turnId?: string;
   };
@@ -279,7 +279,7 @@ export interface SessionWorkspaceMaterializationPlan {
   /** Reuse decision. */
   decision:
     | { kind: 'create' }
-    | { kind: 'reuse'; agentSessionId: string }
+    | { kind: 'reuse'; launchId: string }
     | { kind: 'replace'; reason: string };
 }
 
@@ -401,7 +401,7 @@ function createDefaultSessionWorkspaceLayout(
 ): SessionWorkspaceLayout {
   const root = environmentPackage.workspace?.root ?? '/workspace';
   const { root: sessionRoot, contextRoot } = workerSessionInputPaths(
-    environmentPackage.scope?.agentSessionId
+    environmentPackage.scope?.launchId
   );
   const worktreeRoot = `${root}/worktrees/${workSlotRef}`;
 
@@ -621,7 +621,7 @@ function isDedicatedContextPackageInput(
     typeof scope.turnId === 'string' &&
     workspaceInput.kind === 'generated' &&
     workspaceInput.access === 'read-only' &&
-    workspaceInput.target === workerSessionInputPaths(scope.agentSessionId).contextRoot &&
+    workspaceInput.target === workerSessionInputPaths(scope.launchId).contextRoot &&
     !('mount' in workspaceInput) &&
     source?.kind === 'generated' &&
     source.pathRef === `threads/${scope.threadId}/turns/${scope.turnId}/context-package` &&
@@ -678,7 +678,7 @@ function selectSessionDecision(
     return { kind: 'replace', reason: 'session-compatibility-key-mismatch' };
   }
 
-  return { kind: 'reuse', agentSessionId: existingSession.agentSessionId };
+  return { kind: 'reuse', launchId: existingSession.launchId };
 }
 
 /**

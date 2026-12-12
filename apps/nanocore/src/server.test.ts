@@ -361,7 +361,7 @@ async function recordWorkerRetryLease(
   coreDb: CoreDb,
   input: {
     readonly effectsUnknown?: boolean;
-    readonly agentSessionId: string;
+    readonly launchId: string;
     readonly recoveryState: 'needs-evidence' | null;
     readonly releaseReason: string | null;
     readonly status: 'active' | 'released' | 'failed';
@@ -400,7 +400,7 @@ async function recordWorkerRetryLease(
     });
     bindSchedulerExecutionAttemptSession(coreDb, {
       attemptId,
-      agentSessionId: input.agentSessionId,
+      launchId: input.launchId,
     });
     // This explicitly pre-effect failure created no package or backend operation.
     closeSchedulerExecutionAttemptWithoutEffects(coreDb, {
@@ -425,7 +425,7 @@ async function recordWorkerRetryLease(
         proof.recoveryState !== null ||
         retained.phase !== 'closing' ||
         retained.terminalCause !== (input.releaseReason ?? 'turn-failed') ||
-        retained.agentSessionId !== input.agentSessionId
+        retained.launchId !== input.launchId
       ) {
         throw new Error('Retry fixture lacks the original unfinished lease.');
       }
@@ -436,7 +436,7 @@ async function recordWorkerRetryLease(
         entry,
         bindingRef,
         {
-          agentSessionId: input.agentSessionId,
+          launchId: input.launchId,
           packageSnapshotId,
           workerCapabilityTokenHash: 'a'.repeat(64),
           workerControlTokenHash: 'b'.repeat(64),
@@ -448,7 +448,7 @@ async function recordWorkerRetryLease(
       recordTestExecutionAttempt(coreDb, {
         entry,
         attemptId,
-        agentSessionId: input.agentSessionId,
+        launchId: input.launchId,
         inputRef: packageSnapshotId,
         bindingRef,
         sessionCompatibilityKey: `compat:${input.turnId}`,
@@ -488,13 +488,13 @@ async function recordWorkerRetryLease(
  * @param store Store that owns the Turn.
  * @param workspaceDb Workspace database that stores the package snapshot.
  * @param turnId Turn the package must match.
- * @param agentSessionId AgentSession id stored on the package.
+ * @param launchId AgentSession id stored on the package.
  */
 async function recordProvenanceRequiredStaleBootPackage(
   store: FsStore,
   workspaceDb: WorkspaceDb,
   turnId: string,
-  agentSessionId: string
+  launchId: string
 ): Promise<void> {
   const turn = store.getTurnById(turnId);
   const environmentPackage = AgentEnvironmentPackageSchema.parse(
@@ -502,7 +502,7 @@ async function recordProvenanceRequiredStaleBootPackage(
       agentSetup: createTestAgentSetup({
         requiredCapabilities: ['trusted-worker-inference-relay', 'worker.runtime-provenance.v1'],
       }),
-      agentSessionId,
+      launchId,
       backend: { kind: 'openshell' },
       createdAt: '2026-09-15T13:38:00.000Z',
       requestId: `req_${turnId}`,
@@ -1110,7 +1110,7 @@ async function createOpenShellWorkerControlPackage(
   return AgentEnvironmentPackageSchema.parse(
     await resolveAgentEnvironmentPackage({
       agentSetup: createTestAgentSetup(),
-      agentSessionId: launchId,
+      launchId: launchId,
       triggerActor: { kind: 'user', id: 'usr_00000000-0000-7000-8000-000000000001' },
       backend: {
         kind: 'openshell',
@@ -1131,7 +1131,7 @@ async function recordExportMaterialization(
   turn: ReturnType<FsStore['getTurnById']>,
   pkg: AgentEnvironmentPackage
 ) {
-  const agentSessionId = pkg.scope.agentSessionId;
+  const launchId = pkg.scope.launchId;
   recordWorkspaceOwnerMembership({
     coreDb,
     ownerUserId: ensureLocalUser(coreDb),
@@ -1152,7 +1152,7 @@ async function recordExportMaterialization(
   const attempt = recordTestExecutionAttempt(coreDb, {
     entry,
     attemptId: testEntityId('attempt', turn.id),
-    agentSessionId,
+    launchId,
     inputRef: pkg.snapshotId,
     bindingRef: `binding_${turn.id}`,
     now: () => new Date().toISOString(),
@@ -1164,7 +1164,7 @@ async function recordExportMaterialization(
     allocationRef: attempt.bindingRef,
   });
   await store.updateTurn(turn.id, {}, { journalIntents });
-  expect(store.getTurnLineage(turn)?.launchId).toBe(agentSessionId);
+  expect(store.getTurnLineage(turn)?.launchId).toBe(launchId);
 }
 
 class FakeTurnExecutor implements TurnExecutor {
@@ -1265,7 +1265,7 @@ class FakeTurnExecutor implements TurnExecutor {
     input: string
   ): Promise<void> {
     const coreDb = this.fixtureOptions.coreDb;
-    if (!coreDb || !context.attemptId || !context.agentSessionId)
+    if (!coreDb || !context.attemptId || !context.launchId)
       throw new Error('Worker fixture lacks exact Core preparation.');
     const turn = store.getTurnById(turnId);
     const db = openWorkspaceDb(coreDb.dataRoot, workspaceIdForOwner(turn.owner));
@@ -1278,12 +1278,12 @@ class FakeTurnExecutor implements TurnExecutor {
         threadId: turn.threadId,
         turnId,
         requestId: context.requestId ?? null,
-        agentSessionId: context.agentSessionId,
+        launchId: context.launchId,
         attemptId: context.attemptId,
       });
       const environmentPackage = await resolveAgentEnvironmentPackage({
         coreDb,
-        agentSessionId: context.agentSessionId,
+        launchId: context.launchId,
         agentSetup: context.agentSetup!,
         backend: { kind: 'openshell' },
         createdAt: new Date().toISOString(),
@@ -1319,7 +1319,7 @@ class FakeTurnExecutor implements TurnExecutor {
         backendLineage: { imageRef: environmentPackage.runtime.image.ref, kind: 'reference' },
         backendVersion: null,
         identity: {
-          agentSessionId: context.agentSessionId,
+          launchId: context.launchId,
           backendKind: 'openshell',
           backendSessionId: testEntityId('sbxi', environmentPackage.snapshotId),
           deploymentId: target.deploymentId,
@@ -1357,7 +1357,7 @@ class FakeTurnExecutor implements TurnExecutor {
       await markWorkerBackendWorkspaceHandoffComplete(coreDb, {
         attemptId: backendSession.attemptId,
       });
-      admitTestWorkerTurn(store, turn, context.agentSessionId, {
+      admitTestWorkerTurn(store, turn, context.launchId, {
         attemptId: context.attemptId,
         environmentPackageSnapshotId: environmentPackage.snapshotId,
       });
@@ -1451,7 +1451,7 @@ class FakeTurnExecutor implements TurnExecutor {
         toState: 'cleaned',
       });
       await projectWorkerBackendCleanup(db, {
-        agentSessionId: context.agentSessionId!,
+        launchId: context.launchId!,
         backendSessionId: session.backendSessionId,
         backendType: 'openshell',
         backendVersion: null,
@@ -1563,7 +1563,7 @@ class FakeTurnExecutor implements TurnExecutor {
       throw new Error('Fake worker turn requires a selected agent id.');
     }
     const requestId = context.requestId ?? null;
-    expect(store.getTurnLineage(turn)?.launchId).toBe(context.agentSessionId);
+    expect(store.getTurnLineage(turn)?.launchId).toBe(context.launchId);
     const userItem = await store.createItem({
       id: deriveEntityId('it', ['task-user', turnId]),
       owner: { kind: 'workspace', workspaceId: workspaceIdForOwner(turn.owner) },
@@ -3651,7 +3651,7 @@ describe('nanocore server', () => {
             workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
             threadId: 'th_00000000-0000-7378-ad6d-2afc4837357e',
             turnId: 'tu_00000000-0000-774a-912b-efa5c1c24c5a',
-            agentSessionId: testEntityId('as', 'session_runtime'),
+            launchId: testEntityId('as', 'session_runtime'),
             phase: 'checkpoint',
             outcome: 'succeeded',
             stopReason: 'completed',
@@ -3779,7 +3779,7 @@ describe('nanocore server', () => {
         backendKind: 'encrypted-file',
         resolvingPath: 'grant',
         grantId: 'grant_00000000-0000-7fe9-9377-b84721e910b4',
-        agentSessionId: 'as_00000000-0000-7b98-8803-ea4242ad797b',
+        launchId: 'as_00000000-0000-7b98-8803-ea4242ad797b',
         outcome: 'succeeded',
         auditEventId: 'aud_00000000-0000-7226-975d-0d4b5f1fd7ab',
         usedAt: '2026-07-07T00:00:00.000Z',
@@ -4154,8 +4154,8 @@ describe('nanocore server', () => {
         null,
         { status: 'pending', executorKind: 'worker', agentId: 'agent_codex_host' }
       );
-      const agentSessionId = 'as_00000000-0000-7386-8d92-386b36b7b789';
-      admitTestWorkerTurn(store, turn, agentSessionId, {
+      const launchId = 'as_00000000-0000-7386-8d92-386b36b7b789';
+      admitTestWorkerTurn(store, turn, launchId, {
         attemptId: testEntityId('attempt', `lease_${turn.id}`),
       });
       const workspaceDb = openTestWorkspaceDb(coreDb, 'ws_00000000-0000-7000-8000-000000000001');
@@ -4172,14 +4172,14 @@ describe('nanocore server', () => {
           turnId: turn.id,
           requestId: `req_${turn.id}`,
           requestInputHash: `sha256:${turn.id}`,
-          workerSessionId: agentSessionId,
+          workerSessionId: launchId,
           workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
         });
       } finally {
         workspaceDb.sqlite.close();
       }
       await recordWorkerRetryLease(coreDb, {
-        agentSessionId,
+        launchId,
         recoveryState: null,
         releaseReason: null,
         status: 'active',
@@ -4201,7 +4201,7 @@ describe('nanocore server', () => {
         });
       }
       const turnBefore = store.getTurnById(turn.id);
-      expect(store.getTurnLineage(turn)?.launchId).toBe(agentSessionId);
+      expect(store.getTurnLineage(turn)?.launchId).toBe(launchId);
       const leaseBefore = requireSchedulerExecutionAttempt(coreDb, attemptId);
       const checkpointDb = openTestWorkspaceDb(coreDb, 'ws_00000000-0000-7000-8000-000000000001');
       const checkpointBefore = getWorkerCheckpoint(
@@ -4239,7 +4239,7 @@ describe('nanocore server', () => {
       expect(retry.status).toBe(409);
       await expect(retry.json()).resolves.toMatchObject({ code });
       expect(store.getTurnById(turn.id)).toEqual(turnBefore);
-      expect(store.getTurnLineage(turn)?.launchId).toBe(agentSessionId);
+      expect(store.getTurnLineage(turn)?.launchId).toBe(launchId);
       expect(requireSchedulerExecutionAttempt(coreDb, attemptId)).toEqual(leaseBefore);
       const reopenedDb = openTestWorkspaceDb(coreDb, 'ws_00000000-0000-7000-8000-000000000001');
       expect(
@@ -4804,7 +4804,7 @@ describe('nanocore server', () => {
       expect(res.status).toBe(202);
       await vi.waitFor(() => expect(executor.startContexts).toHaveLength(1));
       expect(executor.startContexts[0]).toMatchObject({
-        agentSessionId: expect.any(String),
+        launchId: expect.any(String),
         requestId: '0190f4c8-0000-7000-8000-000000000216',
         attemptId: expect.any(String),
       });
@@ -5372,7 +5372,7 @@ describe('nanocore server', () => {
         if (!turn.agentId) {
           throw new Error('Fake worker turn requires a selected agent id.');
         }
-        expect(runtimeStore.getTurnLineage(turn)?.launchId).toBe(context.agentSessionId);
+        expect(runtimeStore.getTurnLineage(turn)?.launchId).toBe(context.launchId);
         await runtimeStore.createItem({
           id: deriveEntityId('it', ['task-user', turnId]),
           owner: { kind: 'workspace', workspaceId: workspaceIdForOwner(turn.owner) },
@@ -5584,7 +5584,7 @@ describe('nanocore server', () => {
           if (!turn.agentId) {
             throw new Error('Fake worker turn requires a selected agent id.');
           }
-          expect(runtimeStore.getTurnLineage(turn)?.launchId).toBe(context.agentSessionId);
+          expect(runtimeStore.getTurnLineage(turn)?.launchId).toBe(context.launchId);
           await runtimeStore.createItem({
             id: deriveEntityId('it', ['task-user', turnId]),
             owner: { kind: 'workspace', workspaceId: workspaceIdForOwner(turn.owner) },
@@ -5939,7 +5939,7 @@ describe('nanocore server', () => {
       const turnId = 'tu_00000000-0000-79f9-80b1-8d99a98b413d';
       const requestId = '0190f4c8-0000-7000-8000-000000000410';
       const requestInputHash = 'sha256:conversation-worker-boot';
-      const agentSessionId = 'as_00000000-0000-7dd5-985e-c3d36d7f78a9';
+      const launchId = 'as_00000000-0000-7dd5-985e-c3d36d7f78a9';
       const failed = stopReason === 'error';
       const completedAt = '2026-09-10T09:11:15.000Z';
       await retained.createThread(
@@ -6064,7 +6064,7 @@ describe('nanocore server', () => {
       });
       bindSchedulerExecutionAttemptSession(coreDb, {
         attemptId: testEntityId('attempt', `lease_${turn.id}`),
-        agentSessionId,
+        launchId,
       });
       // This boot model owns no submitted operation or package, so its complete no-effect proof is explicit.
       closeSchedulerExecutionAttemptWithoutEffects(coreDb, {
@@ -6082,7 +6082,7 @@ describe('nanocore server', () => {
           stopReason,
           threadId: taskThreadId,
           turnId: turn.id,
-          workerSessionId: agentSessionId,
+          workerSessionId: launchId,
           workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
         });
         const classification = classifyDirectTaskCheckpointAfterSchedulerRecovery({
@@ -6234,7 +6234,7 @@ describe('nanocore server', () => {
       status: 'failed',
     });
     await recordWorkerRetryLease(coreDb, {
-      agentSessionId: 'as_00000000-0000-700b-9145-b7b10318aad9',
+      launchId: 'as_00000000-0000-700b-9145-b7b10318aad9',
       recoveryState: null,
       releaseReason: 'turn-start-failed',
       status: 'failed',
@@ -6288,7 +6288,7 @@ describe('nanocore server', () => {
       const threadId = testEntityId('th', `th_task_provenance_skip_${status}`);
       const turnId = testEntityId('tu', `turn_provenance_skip_${status}`);
       const requestId = `0190f4c8-0000-7000-8000-0000000004c${status === 'failed' ? '1' : status === 'completed' ? '2' : '3'}`;
-      const agentSessionId = testEntityId('as', `as_provenance_skip_${status}`);
+      const launchId = testEntityId('as', `as_provenance_skip_${status}`);
       const completedAt = '2026-09-15T13:38:10.000Z';
       await store.createThread(
         'ws_00000000-0000-7000-8000-000000000001',
@@ -6316,7 +6316,7 @@ describe('nanocore server', () => {
         status,
       });
       await recordWorkerRetryLease(coreDb, {
-        agentSessionId,
+        launchId,
         recoveryState: 'needs-evidence',
         releaseReason: 'turn-start-failed',
         status: 'failed',
@@ -6325,7 +6325,7 @@ describe('nanocore server', () => {
       });
       const workspaceDb = openTestWorkspaceDb(coreDb, 'ws_00000000-0000-7000-8000-000000000001');
       try {
-        await recordProvenanceRequiredStaleBootPackage(store, workspaceDb, turn.id, agentSessionId);
+        await recordProvenanceRequiredStaleBootPackage(store, workspaceDb, turn.id, launchId);
         const checkpoint = await upsertWorkerCheckpoint(workspaceDb, {
           iteration: 0,
           requestId,
@@ -6388,7 +6388,7 @@ describe('nanocore server', () => {
       const threadId = testEntityId('th', `th_task_provenance_keep_${suffix}`);
       const turnId = testEntityId('tu', `turn_provenance_keep_${suffix}`);
       const requestId = `0190f4c8-0000-7000-8000-0000000004c${suffix === 'release' ? '4' : '5'}`;
-      const agentSessionId = testEntityId('as', `as_provenance_keep_${suffix}`);
+      const launchId = testEntityId('as', `as_provenance_keep_${suffix}`);
       const completedAt = '2026-09-15T13:38:10.000Z';
       await store.createThread(
         'ws_00000000-0000-7000-8000-000000000001',
@@ -6410,7 +6410,7 @@ describe('nanocore server', () => {
       });
       await recordWorkerRetryLease(coreDb, {
         effectsUnknown: true,
-        agentSessionId,
+        launchId,
         recoveryState,
         releaseReason,
         status: 'failed',
@@ -6419,7 +6419,7 @@ describe('nanocore server', () => {
       });
       const workspaceDb = openTestWorkspaceDb(coreDb, 'ws_00000000-0000-7000-8000-000000000001');
       try {
-        await recordProvenanceRequiredStaleBootPackage(store, workspaceDb, turn.id, agentSessionId);
+        await recordProvenanceRequiredStaleBootPackage(store, workspaceDb, turn.id, launchId);
         const checkpoint = await upsertWorkerCheckpoint(workspaceDb, {
           iteration: 0,
           requestId,
@@ -6620,7 +6620,7 @@ describe('nanocore server', () => {
       status: 'failed',
     });
     await recordWorkerRetryLease(coreDb, {
-      agentSessionId: 'as_00000000-0000-7406-8129-af4f3196f4c7',
+      launchId: 'as_00000000-0000-7406-8129-af4f3196f4c7',
       recoveryState: null,
       releaseReason: null,
       status: 'active',
@@ -9469,7 +9469,7 @@ describe('nanocore server', () => {
     const environmentPackage = AgentEnvironmentPackageSchema.parse(
       await resolveAgentEnvironmentPackage({
         agentSetup: createTestAgentSetup(),
-        agentSessionId: 'as_00000000-0000-72e3-9b12-57b26de5e555',
+        launchId: 'as_00000000-0000-72e3-9b12-57b26de5e555',
         triggerActor: { kind: 'user', id: 'usr_00000000-0000-7000-8000-000000000001' },
         backend: {
           kind: 'openshell',
@@ -9527,7 +9527,7 @@ describe('nanocore server', () => {
             snapshotId: environmentPackage.snapshotId,
             workspaceId: workspace.id,
             turnId: 'tu_00000000-0000-7c61-be6c-f0d572381e42',
-            agentSessionId: 'as_00000000-0000-72e3-9b12-57b26de5e555',
+            launchId: 'as_00000000-0000-72e3-9b12-57b26de5e555',
             backendKind: 'openshell',
           },
         ],
@@ -9862,7 +9862,7 @@ describe('nanocore server', () => {
     const environmentPackage = AgentEnvironmentPackageSchema.parse(
       await resolveAgentEnvironmentPackage({
         agentSetup: createTestAgentSetup(),
-        agentSessionId: 'as_00000000-0000-7377-b2d1-d67a0106e3d0',
+        launchId: 'as_00000000-0000-7377-b2d1-d67a0106e3d0',
         triggerActor: { kind: 'user', id: LOCAL_USER_ID },
         backend: {
           kind: 'openshell',
@@ -10991,7 +10991,7 @@ describe('nanocore server', () => {
     const environmentPackage = await resolveAgentEnvironmentPackage({
       coreDb,
       agentSetup: createTestAgentSetup(),
-      agentSessionId: 'as_00000000-0000-7b1e-829e-a7d5f9fefd0d',
+      launchId: 'as_00000000-0000-7b1e-829e-a7d5f9fefd0d',
       backend: { kind: 'openshell' },
       createdAt: new Date().toISOString(),
       requestId: entry.requestId,
@@ -11003,7 +11003,7 @@ describe('nanocore server', () => {
     const attempt = recordTestExecutionAttempt(coreDb, {
       entry,
       attemptId: 'attempt_00000000-0000-7cb2-98f2-3a36a5686b98',
-      agentSessionId: 'as_00000000-0000-7b1e-829e-a7d5f9fefd0d',
+      launchId: 'as_00000000-0000-7b1e-829e-a7d5f9fefd0d',
       inputRef: environmentPackage.snapshotId,
       bindingRef: 'binding_interrupt_route',
       sessionCompatibilityKey: 'compat_interrupt_route',
@@ -11028,7 +11028,7 @@ describe('nanocore server', () => {
         }
       );
       await store.updateTurn(turn.id, {}, { journalIntents });
-      admitTestWorkerTurn(store, turn, environmentPackage.scope.agentSessionId, {
+      admitTestWorkerTurn(store, turn, environmentPackage.scope.launchId, {
         attemptId: attempt.attemptId,
         environmentPackageSnapshotId: environmentPackage.snapshotId,
       });
@@ -11172,7 +11172,7 @@ describe('nanocore server', () => {
       lifetime: 'turn',
       ownerScope: 'workspace',
       policyDecisionId: 'pd_00000000-0000-7805-bdd7-fc511ebee7d8',
-      targetAgentSessionId: 'as_00000000-0000-70f4-ad2c-38b33b7fd38c',
+      targetLaunchId: 'as_00000000-0000-70f4-ad2c-38b33b7fd38c',
       vaultReferenceId: 'vault_00000000-0000-7d14-9747-33948cb59d1e',
       workspaceId: workspace.id,
       now: () => '2026-07-08T00:00:00.000Z',
@@ -11189,7 +11189,7 @@ describe('nanocore server', () => {
       now: () => '2026-07-08T00:01:00.000Z',
     });
     await createVaultInjectionReceipt(coreDb, {
-      agentSessionId: 'as_00000000-0000-70f4-ad2c-38b33b7fd38c',
+      launchId: 'as_00000000-0000-70f4-ad2c-38b33b7fd38c',
       backendSummary: 'OpenShell provider github attached.',
       grantId: 'grant_00000000-0000-778f-b367-ab336a86b7a5',
       injectedAt: '2026-07-08T00:02:00.000Z',

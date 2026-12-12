@@ -64,7 +64,7 @@ const view = {
   responsibleUserId: allocateEntityId('usr'),
   requesterKind: 'person',
   agentId: null,
-  agentSessionId: null,
+  launchId: null,
   terms,
   state: 'pending',
   resolution: null,
@@ -144,7 +144,7 @@ describe('User Login Workspace share request terms', () => {
     const bounded = {
       ...loginTerms,
       targetAgentId: 'agent_codex_host',
-      targetAgentSessionId: allocateEntityId('as'),
+      targetLaunchId: allocateEntityId('as'),
       expiresAt: '2099-01-01T00:00:00.000Z',
     };
     expect(VaultGrantRequestTermsSchema.parse(bounded)).toEqual(bounded);

@@ -130,7 +130,7 @@ interface StartProductTurnInput
    */
   readonly onTurnCreated?: (
     turn: z.infer<typeof TurnSchema>,
-    agentSessionId: string | null
+    launchId: string | null
   ) => void | Promise<void>;
 }
 
@@ -749,7 +749,7 @@ export function verifyAcceptedTurnLineage(input: {
         (attempt.queueEntryId !== admission.queueEntryId ||
           attempt.backendId !== admission.backendId ||
           (turn.status === 'running' &&
-            (input.store.getTurnLineage(turn)?.launchId ?? null) !== attempt.agentSessionId))) ||
+            (input.store.getTurnLineage(turn)?.launchId ?? null) !== attempt.launchId))) ||
       admission.workspaceId !== input.workspaceId ||
       admission.threadId !== input.threadId ||
       admission.turnId !== input.turnId ||
@@ -813,8 +813,7 @@ export function verifyAcceptedTurnLineage(input: {
         checkpoint.contextDigest !== input.task.contextDigest) ||
       parseWorkerCheckpointContextAssembly(checkpoint.diagnosticsSummary)?.contextDigest !==
         checkpoint.contextDigest ||
-      (checkpoint.workerSessionId !== null &&
-        checkpoint.workerSessionId !== attempt?.agentSessionId)
+      (checkpoint.workerSessionId !== null && checkpoint.workerSessionId !== attempt?.launchId)
     )
       throw new TurnStartValidationError(
         'recovery_required',

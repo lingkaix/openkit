@@ -644,7 +644,7 @@ it('prepares an exact native Review decision after its queued Artifact submissio
     const environmentPackage = await resolveAgentEnvironmentPackage({
       coreDb,
       agentSetup,
-      agentSessionId: allocateEntityId('as'),
+      launchId: allocateEntityId('as'),
       triggerActor: lane.turn.triggerActor,
       backend: { kind: 'openshell' },
       createdAt: lane.turn.startedAt!,
@@ -653,7 +653,7 @@ it('prepares an exact native Review decision after its queued Artifact submissio
       workspaceCwd: '/workspace/output',
       workspaceRoots: [],
     });
-    admitTestWorkerTurn(f.store, lane.turn, environmentPackage.scope.agentSessionId, {
+    admitTestWorkerTurn(f.store, lane.turn, environmentPackage.scope.launchId, {
       environmentPackageSnapshotId: environmentPackage.snapshotId,
     });
     db = openWorkspaceDb(f.root, workspaceId);
@@ -704,7 +704,7 @@ it('prepares an exact native Review decision after its queued Artifact submissio
         'work_artifact_submit',
         {
           requestId: randomUUID(),
-          path: `/openkit/sessions/${environmentPackage.scope.agentSessionId}/outputs/report.md`,
+          path: `/openkit/sessions/${environmentPackage.scope.launchId}/outputs/report.md`,
           kind: 'report',
           // Keep the original first-entry file barrier with a valid large public title.
           title: 'Queued report'.padEnd(70_000, '.'),

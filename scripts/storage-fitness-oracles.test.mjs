@@ -188,7 +188,7 @@ test('lookup oracle reports a cross-owner lookup and a retired table', () => {
     writeSource(
       root,
       'runtime/task-steer-receipt.ts',
-      "export function row(db) {\n  return db.prepare('SELECT b.agent_session_id AS session FROM harness_handles b');\n}\n"
+      "export function row(db) {\n  return db.prepare('SELECT b.launch_id AS session FROM harness_handles b');\n}\n"
     );
     writeSource(
       root,

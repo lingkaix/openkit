@@ -106,7 +106,7 @@ export function requireWorkerCheckpointHumanCommandScope(
     turnId: checkpoint.turnId,
   }).filter((attempt) => !isSchedulerExecutionBusyRefusal(attempt));
   const attempt = attempts[0];
-  if (attempts.length !== 1 || !attempt || attempt.agentSessionId !== checkpoint.workerSessionId) {
+  if (attempts.length !== 1 || !attempt || attempt.launchId !== checkpoint.workerSessionId) {
     throw new Error('Worker checkpoint has no exact execution attempt.');
   }
 
@@ -251,7 +251,7 @@ export function hasWorkerCheckpointNeverSubmittedProof(
   if (
     !attempt ||
     relevant.length !== 1 ||
-    attempt.agentSessionId !== checkpoint.workerSessionId ||
+    attempt.launchId !== checkpoint.workerSessionId ||
     attempt.phase !== 'closed' ||
     attempt.disposition !== 'not_accepted' ||
     !['turn-start-failed', 'restart-before-effects'].includes(attempt.terminalCause ?? '') ||
@@ -317,7 +317,7 @@ export function hasWorkerCheckpointNeverSubmittedProof(
     pkg.scope.workspaceId !== checkpoint.workspaceId ||
     pkg.scope.threadId !== checkpoint.threadId ||
     pkg.scope.turnId !== checkpoint.turnId ||
-    pkg.scope.agentSessionId !== launchId ||
+    pkg.scope.launchId !== launchId ||
     pkg.scope.requestId !== checkpoint.requestId ||
     !isDeepStrictEqual(pkg.scope.triggerActor, admission.triggerActor) ||
     (requiresInitiatingItem &&
@@ -359,7 +359,7 @@ export function hasWorkerCheckpointNeverSubmittedProof(
       if (
         sqlite
           .prepare(`SELECT 1 FROM worker_backend_sessions
-          WHERE (turn_id = ? OR agent_session_id = ?) AND attempt_id <> ? LIMIT 1`)
+          WHERE (turn_id = ? OR launch_id = ?) AND attempt_id <> ? LIMIT 1`)
           .get(turn.id, launchId, attempt.attemptId)
       )
         return false;
@@ -393,7 +393,7 @@ export function hasWorkerCheckpointNeverSubmittedProof(
       .get(turn.id, admission.queueEntryId) ||
     coreDb.sqlite
       .prepare(
-        "SELECT 1 FROM scheduler_execution_attempts WHERE agent_session_id = ? AND attempt_id <> ? AND phase <> 'closed' LIMIT 1"
+        "SELECT 1 FROM scheduler_execution_attempts WHERE launch_id = ? AND attempt_id <> ? AND phase <> 'closed' LIMIT 1"
       )
       .get(launchId, attempt.attemptId) ||
     workspaceDb.sqlite
@@ -637,7 +637,7 @@ export function recoverWorkerCheckpointStopReason(
   if (
     attempts.length !== 1 ||
     !attempt ||
-    attempt.agentSessionId !== checkpoint.workerSessionId ||
+    attempt.launchId !== checkpoint.workerSessionId ||
     (run &&
       (run.reservation.attemptId !== attempt.attemptId ||
         run.launch.packageSnapshotId !== attempt.inputRef ||
@@ -678,7 +678,7 @@ export function recoverWorkerCheckpointStopReason(
       environmentPackage.scope.workspaceId !== checkpoint.workspaceId ||
       environmentPackage.scope.threadId !== checkpoint.threadId ||
       environmentPackage.scope.turnId !== checkpoint.turnId ||
-      environmentPackage.scope.agentSessionId !== checkpoint.workerSessionId ||
+      environmentPackage.scope.launchId !== checkpoint.workerSessionId ||
       environmentPackage.scope.requestId !== checkpoint.requestId ||
       attempt.inputRef !== environmentPackage.snapshotId
     ) {
@@ -919,13 +919,13 @@ export function resolveInterruptedWorkerRetryDecision(
     store,
     workspaceDb,
     input,
-    (agentSessionId, run) => {
+    (launchId, run) => {
       const attempts = listSchedulerExecutionAttemptsForTurn(coreDb, input).filter(
         (attempt) =>
           !isSchedulerExecutionBusyRefusal(attempt) &&
           (!run || attempt.attemptId === run.reservation.attemptId)
       );
-      if (attempts.length !== 1 || attempts[0]?.agentSessionId !== agentSessionId) {
+      if (attempts.length !== 1 || attempts[0]?.launchId !== launchId) {
         return 'recovery-required';
       }
       const attempt = attempts[0];
@@ -980,7 +980,7 @@ export async function clearWorkerCheckpointAfterTerminalState(
   ).find(
     (record) =>
       record.turnId === input.turnId &&
-      (!checkpoint.workerSessionId || record.agentSessionId === checkpoint.workerSessionId)
+      (!checkpoint.workerSessionId || record.launchId === checkpoint.workerSessionId)
   )?.snapshot;
   if (
     !input.skipRuntimeProvenance &&
@@ -998,16 +998,11 @@ export async function clearWorkerCheckpointAfterTerminalState(
         WHERE workspace_id = ?
           AND thread_id = ?
           AND turn_id = ?
-          AND agent_session_id = ?
+          AND launch_id = ?
           AND source_kind = 'worker-runtime-provenance-raw'
         LIMIT 1`
       )
-      .get(
-        input.workspaceId,
-        input.threadId,
-        input.turnId,
-        environmentPackage.scope.agentSessionId
-      ) as
+      .get(input.workspaceId, input.threadId, input.turnId, environmentPackage.scope.launchId) as
       | {
           schema_version: number;
           evidence_bundle_id: string;
@@ -1029,11 +1024,11 @@ export async function clearWorkerCheckpointAfterTerminalState(
         FROM runtime_evidence
         WHERE workspace_id = ?
           AND turn_id = ?
-          AND agent_session_id = ?
+          AND launch_id = ?
           AND phase = 'transcript-collection'
         LIMIT 1`
       )
-      .get(input.workspaceId, input.turnId, environmentPackage.scope.agentSessionId) as
+      .get(input.workspaceId, input.turnId, environmentPackage.scope.launchId) as
       | { backend_version: string | null; placement: 'local' | 'remote' | 'unknown' }
       | undefined;
     const workspaceRoot = join(workspaceDb.dataRoot, 'workspaces', workspaceDb.workspaceId);
@@ -1182,8 +1177,8 @@ export async function publishRecoveredWorkerReport(
     drizzle(sqlite).all<{ attemptId: string; packageId: string }>(sql`
  SELECT p.attempt_id AS attemptId,w.package_snapshot_id AS packageId
  FROM participant_launches p JOIN worker_backend_sessions w ON p.attempt_id=w.attempt_id
- AND w.agent_session_id=p.agent_session_id AND w.workspace_id=p.workspace_id AND w.thread_id=p.thread_id AND w.turn_id=p.turn_id
- WHERE p.agent_session_id=${launchId} AND p.state IN ('claimed','closing') LIMIT 2`)
+ AND w.launch_id=p.launch_id AND w.workspace_id=p.workspace_id AND w.thread_id=p.thread_id AND w.turn_id=p.turn_id
+ WHERE p.launch_id=${launchId} AND p.state IN ('claimed','closing') LIMIT 2`)
   );
   if (read.state !== 'ready' || read.value.length !== 1)
     throw new Error('Missing Worker report owner.');
@@ -1194,7 +1189,7 @@ export async function publishRecoveredWorkerReport(
     !run ||
     run.reservation.attemptId !== attempt.attemptId ||
     run.launch.launchId !== launchId ||
-    attempt.agentSessionId !== launchId ||
+    attempt.launchId !== launchId ||
     run.launch.packageSnapshotId !== original.packageId ||
     attempt.inputRef !== original.packageId ||
     (packageId && packageId !== original.packageId) ||

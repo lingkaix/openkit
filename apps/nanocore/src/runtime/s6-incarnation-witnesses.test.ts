@@ -352,7 +352,7 @@ async function createTransportWitnessFixture() {
   recordTestExecutionAttempt(coreDb, {
     entry,
     attemptId: leaseId,
-    agentSessionId: 'as_00000000-0000-741c-b104-26abc3a228bc',
+    launchId: 'as_00000000-0000-741c-b104-26abc3a228bc',
     inputRef: packageSnapshotId,
     bindingRef: 'lease-binding:s6_w9',
     sessionCompatibilityKey: 'fixture-s6-w9',
@@ -362,7 +362,7 @@ async function createTransportWitnessFixture() {
     backendLineage: { kind: 'reference', imageRef: 'worker:test' },
     backendVersion: '0.0.99',
     identity: {
-      agentSessionId: 'as_00000000-0000-741c-b104-26abc3a228bc',
+      launchId: 'as_00000000-0000-741c-b104-26abc3a228bc',
       backendKind: 'openshell',
       backendSessionId,
       deploymentId: target.deploymentId,

@@ -268,7 +268,7 @@ function attempt(coreDb: CoreDb, label = 'attempt_001') {
   return recordTestExecutionAttempt(coreDb, {
     entry,
     attemptId: id,
-    agentSessionId: testEntityId('as', `session_${id}`),
+    launchId: testEntityId('as', `session_${id}`),
     inputRef: `package_${id}`,
     bindingRef: `binding_${id}`,
     sessionCompatibilityKey: 'b'.repeat(64),
@@ -281,7 +281,7 @@ async function populate(coreDb: CoreDb, sandboxId = testEntityId('sbxi', 'sandbo
   const execution = attempt(coreDb);
   await recordWorkerBackendSessionMaterializing(coreDb, {
     identity: {
-      agentSessionId: execution.agentSessionId!,
+      launchId: execution.launchId!,
       backendKind: 'openshell',
       backendSessionId: sandboxId,
       deploymentId: fixtureDeployment(coreDb),
@@ -307,7 +307,7 @@ async function populate(coreDb: CoreDb, sandboxId = testEntityId('sbxi', 'sandbo
   );
   await openNanoHostHarnessHandle(nativeFixture(coreDb).storage.value.owner, {
     bindingCompatibilityKey: 'b'.repeat(64),
-    agentSessionId: execution.agentSessionId!,
+    launchId: execution.launchId!,
     harnessHandleId: 'binding_cleanup',
     effectiveSetupGeneration: 1,
     harnessInstanceId: 'harness_cleanup',
@@ -444,12 +444,12 @@ describe('administrator runtime cleanup view', () => {
       workspaceId: 'ws_00000000-0000-740d-a2ee-b63efda55617',
       threadId: execution.threadId,
       turnId: execution.turnId,
-      agentSessionId: execution.agentSessionId,
+      launchId: execution.launchId,
     });
     expect(result.items[1]?.target).toMatchObject({ attemptId: execution.attemptId });
     expect(result.items[2]?.target).toMatchObject({
       harnessHandleId: 'binding_cleanup',
-      launchId: execution.agentSessionId,
+      launchId: execution.launchId,
     });
     expect(result.items[3]?.target).toMatchObject({
       sandboxRuntimeId: testEntityId('sbxi', 'sandbox_cleanup'),
@@ -990,7 +990,7 @@ describe('administrator runtime cleanup view', () => {
       sandboxBindingRef: 'private-storage',
       storageRef: created.storageRef,
       expectedRevision: created.revision,
-      agentSessionId: testEntityId('as', 'private_storage_session'),
+      launchId: testEntityId('as', 'private_storage_session'),
       authorizeContributor: (contributor) =>
         isThreadIdVisible(
           store,

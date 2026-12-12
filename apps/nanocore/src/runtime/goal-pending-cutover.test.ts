@@ -47,7 +47,7 @@ describe('Coordinator command-intent approvals', () => {
       } as unknown as RaisePendingRequestInput;
       const raised = raisePendingRequest(db.sqlite, input).record;
       expect(raised.requesterKind).toBe('coordinator');
-      expect(raised.agentSessionId).toBeNull();
+      expect(raised.launchId).toBeNull();
       expect(
         grantCommandIntentRequest(
           db.sqlite,

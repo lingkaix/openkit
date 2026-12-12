@@ -112,7 +112,7 @@ it('posts ordinary attachments to the admitted Native CAS under current storage 
   };
   const reservation = {
     ...selection,
-    agentSessionId: 'fixture-session',
+    launchId: 'fixture-session',
     runtimeTargetId: placement.targetId,
     now,
   };

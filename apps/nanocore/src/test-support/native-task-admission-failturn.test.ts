@@ -11,7 +11,6 @@ import {
 } from '../config/runtime-config.js';
 import { ProviderRegistry } from '../providers/registry.js';
 import { getControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
-import { recordWorkspaceOwnerMembership } from './workspace-membership.js';
 import { createTestAgentSetup, createTestGatewayConfig } from './agent-environment.js';
 import { createDemoStore, DEMO_THREAD_ID, DEMO_WORKSPACE_ID } from './demo-store.js';
 import { testEntityId } from './entity-ids.js';
@@ -23,6 +22,7 @@ import {
 } from './native-task-admission.js';
 import { createTestQueueEntry } from './scheduler-admissions.js';
 import { createTestCoreDb, disposeTestStore } from './store.js';
+import { recordWorkspaceOwnerMembership } from './workspace-membership.js';
 
 const cleanups: Array<() => Promise<void>> = [];
 afterEach(async () => {
@@ -100,11 +100,11 @@ describe('failTurn not-ready NanoHost read', () => {
       undefined,
       { turnId, status: 'pending', agentId: manifest.id, executorKind: 'worker' }
     );
-    const agentSessionId = allocateEntityId('as');
+    const launchId = allocateEntityId('as');
     admitted = await native.admitTurn(entry, {
       attemptId: testEntityId('attempt', `failturn-${turnId}`),
-      agentSessionId,
-      candidateAgentSessionId: agentSessionId,
+      launchId,
+      candidateLaunchId: launchId,
     });
     const lineage = native.executor.nativeLineage;
     if (!lineage) throw new Error('admitted turn has no native lineage');

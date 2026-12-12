@@ -11,7 +11,7 @@ const SYSTEM_PROMPT_DIGEST = `sha256:${'a'.repeat(64)}`;
  */
 function runningCapabilityCall() {
   return {
-    agentSessionId: null,
+    launchId: null,
     capabilityId: 'llm.chat_completions',
     completedAt: null,
     errorCode: null,

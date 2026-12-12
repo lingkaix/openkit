@@ -243,9 +243,9 @@ it.each([
             input: input.prompt,
             agentId: manifest.id,
           },
-          onTurnCreated: (created, agentSessionId) => {
-            expect(agentSessionId).toBeNull();
-            input.onTurnCreated(created, agentSessionId);
+          onTurnCreated: (created, launchId) => {
+            expect(launchId).toBeNull();
+            input.onTurnCreated(created, launchId);
             const checkpoint = listThreadWorkerCheckpoints(db, ws.id, input.threadId).find(
               (candidate) => candidate.turnId === input.reservedTurnId
             );
@@ -720,7 +720,7 @@ it.each([
             turn: {
               id: launch.turnId,
               threadId: launch.threadId,
-              agentSessionId: launch.agentSessionId,
+              launchId: launch.launchId,
               status: 'interrupted',
             },
           },

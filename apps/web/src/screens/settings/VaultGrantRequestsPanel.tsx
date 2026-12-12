@@ -177,7 +177,7 @@ export function VaultGrantRequestsPanel({ workspaceId }: { readonly workspaceId:
       lifetime: scope,
       injectionPath: visibility,
       ...(agentId.trim() ? { targetAgentId: agentId.trim() } : {}),
-      ...(sessionId.trim() ? { targetAgentSessionId: sessionId.trim() } : {}),
+      ...(sessionId.trim() ? { targetLaunchId: sessionId.trim() } : {}),
       ...(capabilityId ? { targetCapabilityId: capabilityId } : {}),
       ...(expiresAt.trim() ? { expiresAt: expiresAt.trim() } : {}),
     });
@@ -329,7 +329,7 @@ export function VaultGrantRequestsPanel({ workspaceId }: { readonly workspaceId:
               </p>
               <p>
                 Agent: {record.terms.targetAgentId ?? 'Unrestricted'} · AgentSession:{' '}
-                {record.terms.targetAgentSessionId ?? 'Unrestricted'} · capability:{' '}
+                {record.terms.targetLaunchId ?? 'Unrestricted'} · capability:{' '}
                 {record.terms.targetCapabilityId ?? 'Unrestricted'} · expiry:{' '}
                 {record.terms.expiresAt ?? 'No time bound'}
               </p>

@@ -356,7 +356,7 @@ describe('workspace sync records', () => {
       const producer = {
         actor: { kind: 'agent', id: 'agent_builder', responsibleUserId: null },
         agentId: 'agent_builder',
-        agentSessionId: 'as_00000000-0000-7000-8000-000000000001',
+        launchId: 'as_00000000-0000-7000-8000-000000000001',
         requestId: '00000000-0000-4000-8000-000000000001',
         threadId: 'th_00000000-0000-7000-8000-000000000001',
         turnId: 'tu_00000000-0000-7000-8000-000000000001',
@@ -391,7 +391,7 @@ describe('workspace sync records', () => {
           action: 'workspace.review.stage',
           actor_json: JSON.stringify(producer.actor),
           agent_id: producer.agentId,
-          agent_session_id: producer.agentSessionId,
+          launch_id: producer.launchId,
           request_id: producer.requestId,
           thread_id: producer.threadId,
           turn_id: producer.turnId,
@@ -770,7 +770,7 @@ describe('workspace sync records', () => {
           backendVersion: '0.0.63',
           placement: 'unknown',
           phase: 'capability-negotiation',
-          agentSessionId: null,
+          launchId: null,
           summary: 'Workspace materialization recorded: strategy git, backend openshell',
           policyDigest: 'sha256:policy',
           capabilitySummary: 'backend.ready',
@@ -847,7 +847,7 @@ describe('workspace sync records', () => {
         listWorkspaceRuntimeEvidence(workspaceDb, 'ws_00000000-0000-7000-8000-000000000001')
       ).toEqual([
         expect.objectContaining({
-          agentSessionId: null,
+          launchId: null,
           evidenceBundleIds: [`evb_workspace_materialization_${materialization.id}`],
         }),
       ]);

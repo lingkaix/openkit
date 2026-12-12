@@ -229,9 +229,9 @@ async function createCheckpointCloseoutFixture(
         : {}),
     }
   );
-  const agentSessionId = 'as_00000000-0000-73c3-bedd-d6971f391e97';
+  const launchId = 'as_00000000-0000-73c3-bedd-d6971f391e97';
   const attemptId = testEntityId('attempt', `checkpoint:${turn.id}`);
-  const snapshotId = `aepsnap_${turn.id}_${agentSessionId}`;
+  const snapshotId = `aepsnap_${turn.id}_${launchId}`;
   const bindingRef = `binding:${turn.id}`;
   const entry = await createTestQueueEntry(coreDb, {
     backendId: 'nanohost',
@@ -247,7 +247,7 @@ async function createCheckpointCloseoutFixture(
   recordTestExecutionAttempt(coreDb, {
     entry,
     attemptId,
-    agentSessionId,
+    launchId,
     inputRef: snapshotId,
     bindingRef,
     sessionCompatibilityKey: 'fixture-compatibility',
@@ -260,7 +260,7 @@ async function createCheckpointCloseoutFixture(
     workspaceId,
     threadId: turn.threadId,
     turnId: turn.id,
-    agentSessionId,
+    launchId,
     packageSnapshotId: snapshotId,
     requestId,
   };
@@ -467,7 +467,7 @@ async function createCheckpointCloseoutFixture(
   const running = runtime.turnExecutor
     .startTurn(store, turn.id, input, {
       attemptId,
-      agentSessionId,
+      launchId,
       agentSetup: setup,
       requestId,
       sandboxBindingRef: bindingRef,
@@ -651,7 +651,7 @@ async function createCheckpointCloseoutFixture(
     workspaceId,
     threadId: turn.threadId,
     turnId: turn.id,
-    workerSessionId: agentSessionId,
+    workerSessionId: launchId,
     requestId,
     requestInputHash: inputHash,
     iteration: 0,
@@ -691,7 +691,7 @@ async function createCheckpointCloseoutFixture(
     attempt,
     environmentPackage,
     sourceCatalogPath,
-    agentSessionId,
+    launchId,
     publicationStart,
     retainedTerminal,
     closeoutEvents: (reader = store) =>
@@ -827,7 +827,7 @@ async function createRetainedRecoveryProvenance(workspaceDb: WorkspaceDb) {
       agentSetup: createTestAgentSetup({
         requiredCapabilities: ['trusted-worker-inference-relay', 'worker.runtime-provenance.v1'],
       }),
-      agentSessionId: 'as_00000000-0000-7463-af29-ca2c8a8a0308',
+      launchId: 'as_00000000-0000-7463-af29-ca2c8a8a0308',
       backend: {
         kind: 'openshell',
       },
@@ -845,7 +845,7 @@ async function createRetainedRecoveryProvenance(workspaceDb: WorkspaceDb) {
     environmentPackage,
   });
   const lineage: WorkerLineage = {
-    agentSessionId: environmentPackage.scope.agentSessionId,
+    launchId: environmentPackage.scope.launchId,
     packageSnapshotId: environmentPackage.snapshotId,
     requestId: environmentPackage.scope.requestId ?? null,
     threadId: environmentPackage.scope.threadId,
@@ -921,7 +921,7 @@ async function createRetainedRecoveryProvenance(workspaceDb: WorkspaceDb) {
     streams[0].manifest.streamRef
   );
   return {
-    agentSessionId: environmentPackage.scope.agentSessionId,
+    launchId: environmentPackage.scope.launchId,
     stableStreamBytes: streams[0].bytes,
     stableStreamPath,
     turnId: turn.id,
@@ -969,7 +969,7 @@ describe('worker recovery materialization', () => {
         );
         const environmentPackage = await resolveAgentEnvironmentPackage({
           agentSetup: createTestAgentSetup(),
-          agentSessionId: testEntityId('as', turn.id),
+          launchId: testEntityId('as', turn.id),
           backend: { kind: 'openshell' },
           createdAt: new Date().toISOString(),
           requestId: '00000000-0000-4000-8000-000000000502',
@@ -983,12 +983,12 @@ describe('worker recovery materialization', () => {
           createdAt: environmentPackage.createdAt,
         });
         if (scenario === 'later admitted launch')
-          admitTestWorkerTurn(f.store, turn, environmentPackage.scope.agentSessionId, {
+          admitTestWorkerTurn(f.store, turn, environmentPackage.scope.launchId, {
             harnessKind: 'codex',
             environmentPackageSnapshotId: environmentPackage.snapshotId,
           });
         expect(f.store.getTurnLineage(turn)?.launchId).toBe(
-          scenario === 'later admitted launch' ? environmentPackage.scope.agentSessionId : null
+          scenario === 'later admitted launch' ? environmentPackage.scope.launchId : null
         );
         const originalPath = join(
           f.workspaceDb.dataRoot,
@@ -996,7 +996,7 @@ describe('worker recovery materialization', () => {
           f.checkpoint.workspaceId,
           'runtime',
           'agent-sessions',
-          f.agentSessionId,
+          f.launchId,
           'aep-snapshots',
           `${f.environmentPackage.snapshotId}.json`
         );
@@ -1016,7 +1016,7 @@ describe('worker recovery materialization', () => {
         if (expected === 'completed' || expected === 'error') expect(recover()).toBe(expected);
         else expect(recover).toThrow(expected);
         expect(readTurnSandboxRun(f.workspaceDb.sqlite, f.checkpoint)?.launch).toMatchObject({
-          launchId: f.agentSessionId,
+          launchId: f.launchId,
           packageSnapshotId: f.environmentPackage.snapshotId,
         });
         expect(
@@ -1086,7 +1086,7 @@ describe('worker recovery materialization', () => {
         )
       ).toBeNull();
       expect(readTurnSandboxRun(f.workspaceDb.sqlite, f.checkpoint)?.launch).toMatchObject({
-        launchId: f.agentSessionId,
+        launchId: f.launchId,
         packageSnapshotId: f.environmentPackage.snapshotId,
       });
       expect(f.checkpoint).toMatchObject({ stage: 'running_worker', stopReason: null });
@@ -1207,7 +1207,7 @@ describe('worker recovery materialization', () => {
           )
         ).toBeNull();
         expect(readTurnSandboxRun(f.workspaceDb.sqlite, f.checkpoint)?.launch).toMatchObject({
-          launchId: f.agentSessionId,
+          launchId: f.launchId,
           packageSnapshotId: f.environmentPackage.snapshotId,
         });
         expect(
@@ -1631,7 +1631,7 @@ describe('worker recovery materialization', () => {
               'worker.runtime-provenance.v1',
             ],
           }),
-          agentSessionId: 'as_00000000-0000-7957-aadd-772e5050de60',
+          launchId: 'as_00000000-0000-7957-aadd-772e5050de60',
           backend: { kind: 'openshell' },
           createdAt: '2026-07-13T00:00:00.000Z',
           requestId: 'req_recovery_provenance_missing',
@@ -1654,7 +1654,7 @@ describe('worker recovery materialization', () => {
         stage: 'completed',
         threadId: 'th_00000000-0000-7000-8000-000000000001',
         turnId: turn.id,
-        workerSessionId: environmentPackage.scope.agentSessionId,
+        workerSessionId: environmentPackage.scope.launchId,
         workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
       });
 
@@ -1700,7 +1700,7 @@ describe('worker recovery materialization', () => {
           requestInputHash: `sha256:${retained.turnId}`,
           stage: 'completed',
           iteration: 1,
-          workerSessionId: retained.agentSessionId,
+          workerSessionId: retained.launchId,
           now: () => '2026-07-13T00:00:03.000Z',
         });
       const clear = () =>

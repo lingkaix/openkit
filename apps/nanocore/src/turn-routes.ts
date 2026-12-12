@@ -54,7 +54,7 @@ const activeTurnCloseouts = new WeakMap<CoreDb, Map<string, Promise<void>>>();
  * Projects one durable Turn onto the ordinary product-safe response shape.
  *
  * @param turn Durable or protocol Turn that may carry AgentSession identity.
- * @returns Ordinary Turn projection without `agentSessionId`.
+ * @returns Ordinary Turn projection without `launchId`.
  */
 function projectOrdinaryTurn(turn: TurnReadModel) {
   return projectProductTurn(turn);
@@ -447,7 +447,7 @@ export async function interruptProductTurn(input: {
           await terminalizeGovernedWorkerTurn({
             store,
             turnId,
-            agentSessionId: null,
+            launchId: null,
             requestId: admission.requestId,
             completedAt: new Date().toISOString(),
             outcome: 'cancelled',
@@ -470,7 +470,7 @@ export async function interruptProductTurn(input: {
           await terminalizeGovernedWorkerTurn({
             store,
             turnId,
-            agentSessionId: attempt.agentSessionId,
+            launchId: attempt.launchId,
             requestId: admission.requestId,
             completedAt: new Date().toISOString(),
             outcome: 'cancelled',

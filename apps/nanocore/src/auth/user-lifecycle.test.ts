@@ -257,7 +257,7 @@ describe('canonical user lifecycle', () => {
             workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
             threadId: testEntityId('th', `w7-run-${run}`),
             turnId: testEntityId('tu', `w7-run-${run}`),
-            agentSessionId: testEntityId('as', `w7-run-${run}`),
+            launchId: testEntityId('as', `w7-run-${run}`),
             packageSnapshotId: `snapshot_w7_${run}`,
           },
           attemptId: `attempt_w7_${run}`,
@@ -282,7 +282,7 @@ describe('canonical user lifecycle', () => {
         revokeRunBoundAccessTokensInDb(
           coreDb,
           runA.runSubject!.attemptId,
-          runA.runSubject!.lineage.agentSessionId,
+          runA.runSubject!.lineage.launchId,
           '2026-10-20T00:30:00.000Z'
         )
       )();

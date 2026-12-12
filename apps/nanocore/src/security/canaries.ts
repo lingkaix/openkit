@@ -45,7 +45,7 @@ export interface BorrowedSecurityCanaryAep {
     readonly workspaceId: string;
     readonly threadId: string;
     readonly turnId: string;
-    readonly agentSessionId: string;
+    readonly launchId: string;
   };
   readonly supply: {
     readonly mcpServers: readonly {
@@ -91,7 +91,7 @@ export function classifySecurityCanaryRequest(
       aep.scope.workspaceId,
       aep.scope.threadId,
       aep.scope.turnId,
-      aep.scope.agentSessionId,
+      aep.scope.launchId,
     ].every((value) => typeof value === 'string' && value.trim().length > 0)
   )
     return unrecognized;

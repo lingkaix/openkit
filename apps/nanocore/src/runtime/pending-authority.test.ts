@@ -487,7 +487,7 @@ async function capturedFixture() {
   const environmentPackage = await resolveAgentEnvironmentPackage({
     coreDb: f.coreDb,
     agentSetup: setup,
-    agentSessionId: allocateEntityId('as'),
+    launchId: allocateEntityId('as'),
     backend: { kind: 'openshell' },
     createdAt: turn.startedAt!,
     requestId: commandRequestId,
@@ -499,7 +499,7 @@ async function capturedFixture() {
   });
   const scope = environmentPackage.scope;
   const attemptId = allocateEntityId('attempt');
-  admitTestWorkerTurn(f.store, turn, scope.agentSessionId, {
+  admitTestWorkerTurn(f.store, turn, scope.launchId, {
     environmentPackageSnapshotId: environmentPackage.snapshotId,
     attemptId,
   });
@@ -517,7 +517,7 @@ async function capturedFixture() {
   const attempt = recordTestExecutionAttempt(f.coreDb, {
     entry,
     attemptId,
-    agentSessionId: scope.agentSessionId,
+    launchId: scope.launchId,
     inputRef: environmentPackage.snapshotId,
     bindingRef: 'captured-binding',
     sessionCompatibilityKey: 'captured-operation',

@@ -1050,13 +1050,13 @@ export function hashNanoHostRecoveryObservation({
   session,
   proof,
 }: Pick<Parameters<AdmittedNanoHostAttemptRecovery['close']>[0], 'lease' | 'session' | 'proof'>) {
-  const { queueEntryId, workspaceId, threadId, agentSessionId, createdAt } = lease.attempt;
+  const { queueEntryId, workspaceId, threadId, launchId, createdAt } = lease.attempt;
   return commandInputHash({
     grant: lease.grant,
     queueEntryId,
     workspaceId,
     threadId,
-    agentSessionId,
+    launchId,
     createdAt,
     session,
     proof,

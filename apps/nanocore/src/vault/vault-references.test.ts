@@ -338,7 +338,7 @@ async function createReferenceCascadeFixture(coreDb: CoreDb): Promise<void> {
     targetPath: '/openkit/secrets/github-token',
   });
   await createVaultInjectionReceipt(coreDb, {
-    agentSessionId: 'session_1',
+    launchId: 'session_1',
     backendSummary: 'encrypted-file:vault_00000000-0000-7f73-bffa-d96a61ee4d70:v1',
     grantId: 'grant_00000000-0000-7502-bb07-4104daba6c66',
     injectedAt: '2026-07-05T00:10:00.000Z',

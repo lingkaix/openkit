@@ -149,7 +149,7 @@ describe('vault admin app API', () => {
       const original = await grantResponse.json();
       const exactTargets = {
         targetAgentId: randomUUID(),
-        targetAgentSessionId: allocateEntityId('as'),
+        targetLaunchId: allocateEntityId('as'),
         targetCapabilityId: 'mcp.list-tools',
       };
       const constrained = await send('vault.grant-create', {
@@ -251,7 +251,7 @@ describe('vault admin app API', () => {
       const rollback = await send('vault.grant-narrow', {
         workspaceId,
         grantId: result.grant.grantId,
-        constraints: { targetAgentSessionId: allocateEntityId('as') },
+        constraints: { targetLaunchId: allocateEntityId('as') },
       });
       expect(rollback.status).toBe(409);
       expect(getVaultGrant(coreDb, result.grant.grantId)).toEqual(result.grant);

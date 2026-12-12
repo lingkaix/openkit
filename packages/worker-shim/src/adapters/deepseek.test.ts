@@ -462,7 +462,7 @@ describe('deepseek resident adapter', () => {
   it('caps control requests at the shared ceiling and honors a shorter enclosing work deadline', async () => {
     const roots = tempRoots();
     const session = await deepseekResidentAdapter.openSession({
-      agentSessionId: 'as_00000000-0000-791e-b9d3-5b6827bbad97',
+      launchId: 'as_00000000-0000-791e-b9d3-5b6827bbad97',
       controlRoot: roots.control,
       stateRoot: roots.state,
       environment: {},
@@ -982,7 +982,7 @@ describe('deepseek resident adapter', () => {
         expect.any(String),
       ]);
       const hostEnv = deepseekHostEnvironment({
-        agentSessionId: 'as',
+        launchId: 'as',
         controlRoot: roots.control,
         environment: {
           ACP_CLIENT_MODULE: '/tmp/not-the-production-client',
@@ -2639,7 +2639,7 @@ describe('deepseek resident adapter', () => {
         rmSync(ambient, { force: true, recursive: true });
       });
       const input: WorkerResidentOpenInput = {
-        agentSessionId: 'as_00000000-0000-7e7a-b29f-2cee4a8b27eb',
+        launchId: 'as_00000000-0000-7e7a-b29f-2cee4a8b27eb',
         controlRoot: roots.control,
         environment: {
           ACP_CLIENT_MODULE: '/tmp/not-the-production-client',
@@ -3663,7 +3663,7 @@ async function open(
   mcp?: SyntheticMcp
 ): Promise<WorkerResidentSession> {
   const input: WorkerResidentOpenInput = {
-    agentSessionId: 'as_00000000-0000-7e7a-b29f-2cee4a8b27eb',
+    launchId: 'as_00000000-0000-7e7a-b29f-2cee4a8b27eb',
     controlRoot: roots.control,
     environment: {
       ACP_CLIENT_MODULE: '/tmp/not-the-production-client',

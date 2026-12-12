@@ -140,7 +140,7 @@ function bindOperationInput(
     'userId',
     'triggerActor',
     'entryScope',
-    'agentSessionId',
+    'launchId',
     'packageSnapshotId',
   ]) {
     if (Object.hasOwn(input, field))
@@ -866,7 +866,7 @@ export function admitInternalOperation(
       'entryScope',
       'requestId',
       'signal',
-      'agentSessionId',
+      'launchId',
       'packageSnapshotId',
     ]) {
       if (Object.hasOwn(value, field))

@@ -649,7 +649,7 @@ it('preserves the real admitted Worker agent actor in both original definition r
       executorKind: 'worker',
       status: 'pending',
     });
-  const agentSessionId = testEntityId('as', randomUUID());
+  const launchId = testEntityId('as', randomUUID());
   const requestId = randomUUID();
   const packageSnapshotId = `definition-package-${randomUUID()}`;
   const entry = createSchedulerAdmissionEntry(f.coreDb, {
@@ -664,14 +664,14 @@ it('preserves the real admitted Worker agent actor in both original definition r
     requestedAgentId: agentId,
   });
   const attemptId = testEntityId('attempt', randomUUID());
-  admitTestWorkerTurn(f.store(), turn, agentSessionId, {
+  admitTestWorkerTurn(f.store(), turn, launchId, {
     attemptId,
     environmentPackageSnapshotId: packageSnapshotId,
   });
   recordTestExecutionAttempt(f.coreDb, {
     entry,
     attemptId,
-    agentSessionId,
+    launchId,
     inputRef: packageSnapshotId,
     bindingRef: `binding_${turn.id}`,
     sessionCompatibilityKey: 'definition-receipt-owner',
@@ -681,7 +681,7 @@ it('preserves the real admitted Worker agent actor in both original definition r
     workspaceId: f.workspaceId,
     threadId: thread.id,
     turnId: turn.id,
-    agentSessionId,
+    launchId,
     triggerActor: actor,
   };
   expect(

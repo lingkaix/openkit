@@ -38,7 +38,7 @@ export const evidenceBundles = sqliteTable(
     /** Turn lineage when available. */
     turnId: text('turn_id'),
     /** AgentSession lineage when available. */
-    agentSessionId: text('agent_session_id'),
+    launchId: text('launch_id'),
     /** Worker backend type when available. */
     backendType: text('backend_type'),
     /** Evidence source kind. */

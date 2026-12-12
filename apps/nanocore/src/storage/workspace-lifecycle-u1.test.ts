@@ -513,7 +513,7 @@ it.each(['store-unpinned', 'store-mismatch'] as const)(
       actor
     );
     const attemptId = testEntityId('attempt', 'w8-materialized');
-    const agentSessionId = testEntityId('as', 'w8-materialized');
+    const launchId = testEntityId('as', 'w8-materialized');
     const entry = createSchedulerAdmissionEntry(f.coreDb, {
       backendId: 'nanohost',
       queueEntryId: 'w8-materialization',
@@ -525,7 +525,7 @@ it.each(['store-unpinned', 'store-mismatch'] as const)(
       inputRef: schedulerFixtureInput(workspaceId, turn.id, 'Materialize one Volume'),
     });
     createSchedulerExecutionAttempt(f.coreDb, { entry, attemptId, preparationInput: {} });
-    bindSchedulerExecutionAttemptSession(f.coreDb, { attemptId, agentSessionId });
+    bindSchedulerExecutionAttemptSession(f.coreDb, { attemptId, launchId });
     finalizeSchedulerExecutionAttemptInput(f.coreDb, {
       attemptId,
       inputRef: 'w8-package',
@@ -538,7 +538,7 @@ it.each(['store-unpinned', 'store-mismatch'] as const)(
         deploymentId: identity.deploymentId,
         workspaceId,
         threadId: DEMO_THREAD_ID,
-        agentSessionId,
+        launchId,
         responsibleUserId: f.ownerId,
         authorizeContributor: () => true,
         purpose: 'work' as const,
@@ -716,7 +716,7 @@ function insertLegalHold(f: Awaited<ReturnType<typeof fixture>>, id: string, hol
       .prepare(
         `INSERT INTO evidence_bundles (
           evidence_bundle_id, workspace_id, thread_id, goal_id, turn_id,
-          agent_session_id, backend_type, source_kind, summary,
+          launch_id, backend_type, source_kind, summary,
           raw_evidence_refs_json, redacted_evidence_refs_json, content_digests_json,
           retention_class, sensitivity_class, import_status, required_features_json, created_at
         ) VALUES (?, ?, NULL, NULL, NULL, NULL, NULL, 'test', 'Legal hold', '[]', '[]', '[]', 'legal-hold', 'product-safe', 'verified', '[]', ?)`
@@ -800,12 +800,12 @@ async function retainIncarnationLease(
     now,
   });
   const attemptId = testEntityId('attempt', `u1_lease_${input.suffix}`);
-  const agentSessionId = testEntityId('as', `u1_session_${input.suffix}`);
+  const launchId = testEntityId('as', `u1_session_${input.suffix}`);
   const packageSnapshotId = `package_u1_${input.suffix}`;
   if (input.submittedOnly) {
     // U1-F4-ORACLE exercises W5 with a submitted attempt and no live Native rows.
     createSchedulerExecutionAttempt(f.coreDb, { entry, attemptId, preparationInput: {}, now });
-    bindSchedulerExecutionAttemptSession(f.coreDb, { attemptId, agentSessionId, now });
+    bindSchedulerExecutionAttemptSession(f.coreDb, { attemptId, launchId, now });
     finalizeSchedulerExecutionAttemptInput(f.coreDb, {
       attemptId,
       inputRef: packageSnapshotId,
@@ -827,7 +827,7 @@ async function retainIncarnationLease(
     entry,
     input.bindingRef,
     {
-      agentSessionId,
+      launchId,
       packageSnapshotId,
       workerControlTokenHash: createHash('sha256').update(`${input.suffix}:control`).digest('hex'),
       workerInferenceTokenHash: createHash('sha256')

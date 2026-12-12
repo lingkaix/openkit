@@ -50,7 +50,7 @@ export const auditEvents = sqliteTable(
     /** Agent lineage when available. */
     agentId: text('agent_id'),
     /** AgentSession lineage when available. */
-    agentSessionId: text('agent_session_id'),
+    launchId: text('launch_id'),
     /** Audit category. */
     category: text('category').$type<AuditEventCategory>().notNull(),
     /** Stable action name. */

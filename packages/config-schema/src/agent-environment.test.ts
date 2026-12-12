@@ -36,7 +36,7 @@ function openshellPackageFixture(): unknown {
       workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
       threadId: 'th_00000000-0000-7000-8000-000000000001',
       turnId: 'tu_00000000-0000-77e3-bfde-66477d556f64',
-      agentSessionId: 'as_00000000-0000-7860-9e37-d1a60b30c856',
+      launchId: 'as_00000000-0000-7860-9e37-d1a60b30c856',
       triggerActor: { kind: 'user', id: 'usr_00000000-0000-7e68-be9b-ac7521cb7be0' },
       requestId: 'req_demo',
     },

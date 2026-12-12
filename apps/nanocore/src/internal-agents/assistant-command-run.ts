@@ -220,7 +220,7 @@ export async function runAssistantCommand(
             authorityActor: { kind: 'user', id: actor.userId },
             authentication: auditAuthenticationFromActor(actor),
             agentId: turn.agentId ?? 'quick-chat',
-            agentSessionId: null,
+            launchId: null,
             capabilityId: 'inference.local.quick_chat',
             family: 'llm',
             operation: 'quick_chat',

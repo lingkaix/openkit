@@ -32,7 +32,7 @@ let postCleanupPath = root;
 let probeCleanupDone = false;
 try {
   session = await deepseekResidentAdapter.openSession({
-    agentSessionId: 'fault-probe',
+    launchId: 'fault-probe',
     controlRoot: join(root, 'control'),
     stateRoot: join(root, 'state'),
     environment: { PATH: process.env.PATH ?? '', TMPDIR: tmpdir() },

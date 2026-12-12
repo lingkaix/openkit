@@ -1,9 +1,4 @@
-import {
-  AgentSessionIdSchema,
-  ThreadIdSchema,
-  TurnIdSchema,
-  WorkspaceIdSchema,
-} from '@openkit/protocol';
+import { LaunchIdSchema, ThreadIdSchema, TurnIdSchema, WorkspaceIdSchema } from '@openkit/protocol';
 import { z } from 'zod';
 
 /** Product-safe file manifest summary attached to runtime evidence. */
@@ -24,7 +19,7 @@ export const RuntimeEvidenceRecordSchema = z
     turnId: TurnIdSchema.nullable(),
     goalId: z.string().min(1).nullable(),
     taskId: z.string().min(1).nullable(),
-    agentSessionId: AgentSessionIdSchema.nullable(),
+    launchId: LaunchIdSchema.nullable(),
     backendType: z.string().min(1).nullable(),
     backendVersion: z.string().min(1).nullable(),
     placement: z.enum(['local', 'remote', 'unknown']),

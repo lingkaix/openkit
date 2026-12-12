@@ -242,7 +242,7 @@ async function acceptedPoll() {
   const { snapshot } = f.dependencies;
   const { occurrence, entry } = await queuedSlot(f);
   await f.schedules.settle(occurrence, { kind: 'accepted', at: instant });
-  const agentSessionId = allocateEntityId('as');
+  const launchId = allocateEntityId('as');
   const turn = await store.createTurn(
     workspace.id,
     thread.id,
@@ -260,7 +260,7 @@ async function acceptedPoll() {
   const environmentPackage = await resolveAgentEnvironmentPackage({
     coreDb: db,
     agentSetup,
-    agentSessionId,
+    launchId,
     triggerActor: schedule.actor,
     backend: { kind: 'openshell' },
     createdAt: instant,
@@ -273,7 +273,7 @@ async function acceptedPoll() {
   const attempt = recordTestExecutionAttempt(db, {
     entry,
     attemptId: testEntityId('attempt', entry.turnId),
-    agentSessionId,
+    launchId,
     inputRef: packageSnapshotId,
     bindingRef: `binding:${entry.turnId}`,
     sessionCompatibilityKey: 'sha256:fixture',
@@ -287,7 +287,7 @@ async function acceptedPoll() {
     await store.updateTurn(entry.turnId, { agentId: manifest.id }, { journalIntents });
     await startTestPollWorker(db, entry, {
       agentId: manifest.id,
-      agentSessionId,
+      launchId,
       principalId: f.userId,
       packageSnapshotId,
       attemptId: attempt.attemptId,
@@ -305,7 +305,7 @@ async function acceptedPoll() {
       workspaceId,
       threadId,
       turnId: entry.turnId,
-      agentSessionId,
+      launchId,
       packageSnapshotId,
       triggerActor: schedule.actor,
     },

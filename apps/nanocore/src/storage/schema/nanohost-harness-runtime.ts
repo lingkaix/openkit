@@ -147,7 +147,7 @@ export const harnessHandles = sqliteTable(
     /** Owning Harness identity. */
     harnessInstanceId: text('harness_instance_id').notNull(),
     /** Exact launch identity. */
-    agentSessionId: text('agent_session_id').notNull(),
+    launchId: text('launch_id').notNull(),
     /** Exact Workspace lineage. */
     workspaceId: text('workspace_id').notNull(),
     /** Exact Thread lineage. */
@@ -185,7 +185,7 @@ export const harnessHandles = sqliteTable(
     runtimeEnvCheckVersionsJson: text('runtime_env_check_versions_json'),
   },
   (table) => [
-    uniqueIndex('harness_handles_launch_idx').on(table.agentSessionId),
+    uniqueIndex('harness_handles_launch_idx').on(table.launchId),
     index('harness_handles_harness_idx').on(table.harnessInstanceId),
   ]
 );

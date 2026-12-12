@@ -29,7 +29,7 @@ describe('retained Worker control sequence fingerprints', () => {
   let coreDb: { sqlite: Database.Database };
   const input = {
     lineage: {
-      agentSessionId: testEntityId('as', 'retained-sequence'),
+      launchId: testEntityId('as', 'retained-sequence'),
       packageSnapshotId: 'snapshot_retained_sequence',
       requestId: 'request_retained_sequence',
       threadId: testEntityId('th', 'retained-sequence'),

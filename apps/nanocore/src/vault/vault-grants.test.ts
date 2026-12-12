@@ -56,7 +56,7 @@ describe('vault grants', () => {
         ownerScope: 'workspace',
         policyDecisionId: 'decision_1',
         subjectSummary: 'worker turn access to GitHub provider',
-        targetAgentSessionId: 'session_1',
+        targetLaunchId: 'session_1',
         targetCapabilityId: 'mcp.github.call_tool',
         vaultReferenceId: 'vault_00000000-0000-7f73-bffa-d96a61ee4d70',
         workspaceId: 'ws_00000000-0000-73c3-900f-8d310e4ba201',
@@ -82,7 +82,7 @@ describe('vault grants', () => {
         ownerScope: 'workspace',
         policyDecisionId: 'decision_1',
         status: 'active',
-        targetAgentSessionId: 'session_1',
+        targetLaunchId: 'session_1',
         targetCapabilityId: 'mcp.github.call_tool',
         vaultReferenceId: 'vault_00000000-0000-7f73-bffa-d96a61ee4d70',
         workspaceId: 'ws_00000000-0000-73c3-900f-8d310e4ba201',
@@ -228,7 +228,7 @@ async function createGrantWithRuntimeFileReceipt(coreDb: CoreDb): Promise<void> 
     targetPath: '/openkit/secrets/github-token',
   });
   await createVaultInjectionReceipt(coreDb, {
-    agentSessionId: 'session_1',
+    launchId: 'session_1',
     backendSummary: 'encrypted-file:vault_00000000-0000-7f73-bffa-d96a61ee4d70:v1',
     grantId: 'grant_00000000-0000-7502-bb07-4104daba6c66',
     injectedAt: '2026-07-05T00:10:00.000Z',

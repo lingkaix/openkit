@@ -340,7 +340,7 @@ async function createWarmSwitchFixture(
         ...(holder === 'a' && options.narrowMountedFile === 'session'
           ? {
               lifetime: 'agent-session' as const,
-              targetAgentSessionId: testEntityId('as', `custody-${label}-a`),
+              targetLaunchId: testEntityId('as', `custody-${label}-a`),
             }
           : { lifetime: 'workspace' as const }),
         ...(holder === 'a' && options.narrowMountedFile === 'agent'
@@ -434,7 +434,7 @@ async function createWarmSwitchFixture(
     name: string,
     resources: Resources,
     otherThread = false,
-    reuseAgentSessionId?: string,
+    reuseLaunchId?: string,
     requesterUserId = ownerUserId
   ) {
     const admittedThreadId = otherThread
@@ -462,7 +462,7 @@ async function createWarmSwitchFixture(
       triggerActor,
     });
     await publishAdmission(store, entry);
-    const agentSessionId = reuseAgentSessionId ?? testEntityId('as', `custody-${label}-${name}`);
+    const launchId = reuseLaunchId ?? testEntityId('as', `custody-${label}-${name}`);
     return {
       entry,
       async run() {
@@ -470,13 +470,13 @@ async function createWarmSwitchFixture(
         void native.executionFor(entry.turnId).execution.catch(() => undefined);
         const admitted = await native.admitTurn(entry, {
           attemptId: testEntityId('attempt', `custody-${label}-${name}`),
-          agentSessionId,
-          candidateAgentSessionId: agentSessionId,
+          launchId,
+          candidateLaunchId: launchId,
         });
         joins.push(admitted.cleanup);
         const token = native.executionFor(entry.turnId).workerControlToken;
         if (!token) throw new Error(`Custody fixture has no route token for ${name}.`);
-        return { ...admitted, entry, agentSessionId, authorization: `Bearer ${token}` };
+        return { ...admitted, entry, launchId, authorization: `Bearer ${token}` };
       },
     };
   }
@@ -507,13 +507,8 @@ async function createWarmSwitchFixture(
     native,
     store,
     /** Admits the next sequential participant on the same Thread with the named resources. */
-    async admit(
-      name: string,
-      resources: Resources,
-      otherThread = false,
-      reuseAgentSessionId?: string
-    ) {
-      return (await prepareAdmission(name, resources, otherThread, reuseAgentSessionId)).run();
+    async admit(name: string, resources: Resources, otherThread = false, reuseLaunchId?: string) {
+      return (await prepareAdmission(name, resources, otherThread, reuseLaunchId)).run();
     },
     incarnationOf(attemptId: string) {
       const backend = readAdmittedTestNanoHost(coreDb, (sqlite) =>
@@ -525,9 +520,9 @@ async function createWarmSwitchFixture(
     effects(kind: string) {
       return native.effects.filter((effect) => effect.kind === kind);
     },
-    participant(agentSessionId: string) {
+    participant(launchId: string) {
       return readSandboxParticipantObservation(coreDb).rows.find(
-        (row) => row.agent_session_id === agentSessionId
+        (row) => row.launch_id === launchId
       );
     },
     /** Joins every admitted participant before the stores close. */
@@ -550,19 +545,19 @@ const LONG_TIMER_MS = 10_000;
  */
 function expectDrainedWithoutTurnover(
   fixture: Awaited<ReturnType<typeof createWarmSwitchFixture>>,
-  a: { readonly agentSessionId: string; readonly entry: { readonly turnId: string } },
+  a: { readonly launchId: string; readonly entry: { readonly turnId: string } },
   incarnation: string
 ) {
   expect(readSandboxRuntimeDrainState(fixture.coreDb, incarnation)).toBe('draining');
-  expect(fixture.participant(a.agentSessionId)).toMatchObject({
+  expect(fixture.participant(a.launchId)).toMatchObject({
     sandbox_incarnation: incarnation,
     state: 'claimed',
   });
   expect(
     readSandboxParticipantObservation(fixture.coreDb)
       .rows.filter((row) => row.sandbox_incarnation === incarnation)
-      .map((row) => row.agent_session_id)
-  ).toEqual([a.agentSessionId]);
+      .map((row) => row.launch_id)
+  ).toEqual([a.launchId]);
   expect(fixture.store.getTurnById(a.entry.turnId).status).toBe('completed');
 }
 
@@ -589,7 +584,7 @@ describe('Astra custody mounted-file regressions', () => {
       await a.complete();
       const receiptA = listVaultInjectionReceipts(f.coreDb).find(
         (receipt) =>
-          receipt.agentSessionId === a.agentSessionId &&
+          receipt.launchId === a.launchId &&
           receipt.exposureClass === 'guest-direct-bytes' &&
           receipt.grantId === f.mounted.get('a')!.grantId
       );
@@ -632,7 +627,7 @@ describe('Astra custody mounted-file regressions', () => {
         expect(getVaultGrant(f.coreDb, f.mounted.get('a')!.grantId)).toMatchObject({
           status: 'active',
           ...(narrowing === 'session'
-            ? { targetAgentSessionId: a.agentSessionId }
+            ? { targetLaunchId: a.launchId }
             : { targetAgentId: a.entry.requestedAgentId, lifetime: 'workspace' }),
         });
         let deletesAtOpen: unknown[] | undefined;
@@ -650,7 +645,7 @@ describe('Astra custody mounted-file regressions', () => {
         try {
           const b = await f.admit('b', { ...A, mounted: 'b' }, scope === 'cross-Thread');
           expect(b.entry.threadId === a.entry.threadId).toBe(scope === 'same Thread');
-          expect(b.agentSessionId).not.toBe(a.agentSessionId);
+          expect(b.launchId).not.toBe(a.launchId);
           if (narrowing === 'agent')
             expect(b.entry.requestedAgentId).not.toBe(a.entry.requestedAgentId);
           expect(deletesAtOpen).toEqual([original]);
@@ -759,7 +754,7 @@ describe('Astra custody original retirement regressions', () => {
         receiptId: 'astra-original-login-receipt',
         grantId,
         planId: plan.planId,
-        agentSessionId: a.agentSessionId,
+        launchId: a.launchId,
         backendSummary: 'Synthetic acknowledged Login delivery.',
         injectedAt: new Date().toISOString(),
         exposureClass: 'guest-direct-bytes',
@@ -771,12 +766,12 @@ describe('Astra custody original retirement regressions', () => {
       const b = await f.admit('b', { ...B, helper: undefined });
       expect(f.incarnationOf(b.attempt.attemptId)).toBe(incarnation);
       await b.complete();
-      expect(f.participant(a.agentSessionId)?.state).toBe('disposed');
+      expect(f.participant(a.launchId)?.state).toBe('disposed');
       expect(
         readAdmittedTestNanoHost(f.coreDb, (sqlite) =>
           readNanoHostThreadHandleLaunch({ sqlite }, a.entry)
-        )?.agentSessionId
-      ).toBe(b.agentSessionId);
+        )?.launchId
+      ).toBe(b.launchId);
       await revokeVaultGrant(f.coreDb, { grantId });
       expect(getVaultInjectionReceipt(f.coreDb, receipt.receiptId)).toMatchObject({
         exposureEndedAt: null,
@@ -807,10 +802,10 @@ describe('Astra custody original retirement regressions', () => {
       await a.complete();
       const incarnation = f.incarnationOf(a.attempt.attemptId);
       const resident = observeResidentWorker(f.coreDb, a.entry);
-      expect(resident).toMatchObject({ id: a.agentSessionId, turnId: a.entry.turnId });
+      expect(resident).toMatchObject({ id: a.launchId, turnId: a.entry.turnId });
       const storageRef = resident!.retainedStorage!.storageRef;
       const read = () =>
-        readIdleRetirementObservation(f.coreDb, a.agentSessionId, incarnation, storageRef);
+        readIdleRetirementObservation(f.coreDb, a.launchId, incarnation, storageRef);
       const before = read();
       expect(before).toMatchObject({
         member: { state: 'claimed' },
@@ -847,10 +842,10 @@ describe('Astra custody original retirement regressions', () => {
       await a.complete();
       const incarnation = f.incarnationOf(a.attempt.attemptId);
       const resident = observeResidentWorker(f.coreDb, a.entry);
-      expect(resident).toMatchObject({ id: a.agentSessionId, turnId: a.entry.turnId });
+      expect(resident).toMatchObject({ id: a.launchId, turnId: a.entry.turnId });
       const storageRef = resident!.retainedStorage!.storageRef;
       const read = () =>
-        readIdleRetirementObservation(f.coreDb, a.agentSessionId, incarnation, storageRef);
+        readIdleRetirementObservation(f.coreDb, a.launchId, incarnation, storageRef);
       const before = read();
       expect(before).toMatchObject({
         member: { state: 'claimed' },
@@ -905,7 +900,7 @@ describe('Astra custody original retirement regressions', () => {
         const a = await f.admit('a', A);
         await a.complete();
         const resident = observeResidentWorker(f.coreDb, a.entry);
-        expect(resident).toMatchObject({ id: a.agentSessionId, turnId: a.entry.turnId });
+        expect(resident).toMatchObject({ id: a.launchId, turnId: a.entry.turnId });
         const storageRef = resident!.retainedStorage!.storageRef;
         const readStorage = () =>
           readAdmittedTestNanoHost(f.coreDb, (sqlite) =>
@@ -1255,7 +1250,7 @@ describe('Astra custody original retirement regressions', () => {
           const member = getWorkerBackendSession(native, attempt.attemptId)!;
           return readOriginalWorkerRetirementMemberClaim(native, member);
         })?.participantId
-      ).toBe(f.participant(b.agentSessionId)?.participant_id);
+      ).toBe(f.participant(b.launchId)?.participant_id);
       const db = openAdmittedWorkspaceReadDb(f.coreDb.dataRoot, b.entry.workspaceId);
       try {
         const census = readOriginalNanoHostEffectCensus(db, attempt, creator);
@@ -1343,7 +1338,7 @@ describe('custody warm participant switch witnesses', () => {
               } finally {
                 closeTestCoreDb(workspace);
               }
-              originalStateAtCapture = fixture.participant(a.agentSessionId)?.state;
+              originalStateAtCapture = fixture.participant(a.launchId)?.state;
               await revokeVaultGrant(fixture.coreDb, { grantId: fixture.helperGrantId });
               grantRevoked = true;
             }
@@ -1364,7 +1359,7 @@ describe('custody warm participant switch witnesses', () => {
         if (!('error' in successor)) throw new Error('B joined after its grant was revoked.');
         expect(successor.error).toBeInstanceOf(TurnStartValidationError);
         expect(successor.error).toMatchObject({ message: 'Credential grant is inactive.' });
-        expect(fixture.participant(a.agentSessionId)).toMatchObject({
+        expect(fixture.participant(a.launchId)).toMatchObject({
           sandbox_incarnation: incarnation,
           state: 'disposed',
         });
@@ -1372,8 +1367,8 @@ describe('custody warm participant switch witnesses', () => {
           fixture.effects('sandbox.delete').map((effect) => effect.input.incarnationId)
         ).toEqual([incarnation]);
         expect(
-          readSandboxParticipantObservation(fixture.coreDb).rows.map((row) => row.agent_session_id)
-        ).toEqual([a.agentSessionId]);
+          readSandboxParticipantObservation(fixture.coreDb).rows.map((row) => row.launch_id)
+        ).toEqual([a.launchId]);
         expect(fixture.store.getTurnById(a.entry.turnId).status).toBe('completed');
       } finally {
         captureObservation?.mockRestore();
@@ -1409,7 +1404,7 @@ describe('custody warm participant switch witnesses', () => {
 
       expect(grantRevoked).toBe(true);
       expect(incompatible).toHaveProperty('error');
-      expect(fixture.participant(a.agentSessionId)).toMatchObject({
+      expect(fixture.participant(a.launchId)).toMatchObject({
         sandbox_incarnation: incarnation,
         state: 'claimed',
       });
@@ -1417,12 +1412,10 @@ describe('custody warm participant switch witnesses', () => {
       expect(fixture.effects('bridge.close')).toEqual([]);
       expect(fixture.effects('sandbox.delete')).toEqual([]);
 
-      const continued = await fixture.admit('continued', A, false, a.agentSessionId);
-      expect(continued.agentSessionId).toBe(a.agentSessionId);
+      const continued = await fixture.admit('continued', A, false, a.launchId);
+      expect(continued.launchId).toBe(a.launchId);
       expect(fixture.incarnationOf(continued.attempt.attemptId)).toBe(incarnation);
-      expect(serve(fixture, continued.authorization).pkg?.scope.agentSessionId).toBe(
-        a.agentSessionId
-      );
+      expect(serve(fixture, continued.authorization).pkg?.scope.launchId).toBe(a.launchId);
       await continued.complete();
     } finally {
       spy.mockRestore();
@@ -1444,7 +1437,7 @@ describe('custody warm participant switch witnesses', () => {
           {
             workspaceId: a.entry.workspaceId,
             threadId: a.entry.threadId,
-            agentSessionId: a.agentSessionId,
+            launchId: a.launchId,
           },
           { sqlite }
         )!,
@@ -1456,14 +1449,14 @@ describe('custody warm participant switch witnesses', () => {
           successorAttemptId: testEntityId('attempt', 'l3-unverified-successor'),
           harnessBindingRef: binding.harnessBindingRef,
           harnessInstanceId: binding.harnessInstanceId,
-          agentSessionId: a.agentSessionId,
+          launchId: a.launchId,
           harnessHandleId: binding.harnessHandleId,
           attemptId: a.attempt.attemptId,
           sandboxBindingRef: session.sandboxBindingRef!,
           originPhysicalEpoch: session.originPhysicalEpoch,
         })
       ).rejects.toThrow('Workspace capture receipt is required before destructive work.');
-      expect(fixture.participant(a.agentSessionId)).toMatchObject({
+      expect(fixture.participant(a.launchId)).toMatchObject({
         sandbox_incarnation: incarnation,
         state: 'claimed',
       });
@@ -1504,7 +1497,7 @@ describe('custody warm participant switch witnesses', () => {
       );
       expect(relinked).toBe(1);
       expect(successor).toHaveProperty('error');
-      expect(fixture.participant(a.agentSessionId)).toMatchObject({
+      expect(fixture.participant(a.launchId)).toMatchObject({
         sandbox_incarnation: incarnation,
         state: 'claimed',
       });
@@ -1513,8 +1506,8 @@ describe('custody warm participant switch witnesses', () => {
       expect(
         readSandboxParticipantObservation(fixture.coreDb)
           .rows.filter((row) => row.sandbox_incarnation === incarnation)
-          .map((row) => row.agent_session_id)
-      ).toEqual([a.agentSessionId]);
+          .map((row) => row.launch_id)
+      ).toEqual([a.launchId]);
     } finally {
       spy.mockRestore();
       await fixture.dispose();
@@ -1558,7 +1551,7 @@ describe('custody warm participant switch witnesses', () => {
         );
         expect(changed).toBe(true);
         expect(successor).toHaveProperty('error');
-        expect(fixture.participant(a.agentSessionId)).toMatchObject({
+        expect(fixture.participant(a.launchId)).toMatchObject({
           sandbox_incarnation: incarnation,
           state: 'claimed',
         });
@@ -1567,8 +1560,8 @@ describe('custody warm participant switch witnesses', () => {
         expect(
           readSandboxParticipantObservation(fixture.coreDb)
             .rows.filter((row) => row.sandbox_incarnation === incarnation)
-            .map((row) => row.agent_session_id)
-        ).toEqual([a.agentSessionId]);
+            .map((row) => row.launch_id)
+        ).toEqual([a.launchId]);
       } finally {
         spy.mockRestore();
         await fixture.dispose();
@@ -1589,7 +1582,7 @@ describe('custody warm participant switch witnesses', () => {
       let rejectedChargedPredecessor = false;
       const admit = vi.spyOn(lifecycle, 'queue').mockImplementation(async (input) => {
         if (input.operation === 'session.open') {
-          const predecessor = f.participant(a.agentSessionId);
+          const predecessor = f.participant(a.launchId);
           expect(predecessor?.state).toBe('disposed');
           expect(typeof predecessor?.participant_id).toBe('string');
           // A lost disposition must remain charged even after A's binding has been removed.
@@ -1668,7 +1661,7 @@ describe('custody warm participant switch witnesses', () => {
         );
         expect(changed).toBe(true);
         expect(incompatible).toHaveProperty('error');
-        expect(fixture.participant(a.agentSessionId)).toMatchObject({
+        expect(fixture.participant(a.launchId)).toMatchObject({
           sandbox_incarnation: incarnation,
           state: 'claimed',
         });
@@ -1715,9 +1708,9 @@ describe('custody warm participant switch witnesses', () => {
       expect(a.pkg.credentials.declarations).toEqual([]);
       // A's Turn output stays published and A's work stays on the same writer attachment.
       expect(fixture.store.getTurnById(a.entry.turnId).status).toBe('completed');
-      const aRow = fixture.participant(a.agentSessionId);
+      const aRow = fixture.participant(a.launchId);
       expect(aRow).toMatchObject({ sandbox_incarnation: incarnation, state: 'disposed' });
-      expect(fixture.participant(b.agentSessionId)).toMatchObject({
+      expect(fixture.participant(b.launchId)).toMatchObject({
         sandbox_incarnation: bIncarnation,
         state: 'claimed',
         storage_ref: aRow?.storage_ref,
@@ -1748,7 +1741,7 @@ describe('custody warm participant switch witnesses', () => {
       expect(stale.refusal).toBeInstanceOf(WorkerControlGatewayError);
       expect((stale.refusal as WorkerControlGatewayError).status).toBeGreaterThanOrEqual(400);
       const live = serve(fixture, b.authorization).pkg;
-      expect(live?.scope).toMatchObject({ agentSessionId: b.agentSessionId });
+      expect(live?.scope).toMatchObject({ launchId: b.launchId });
       expect(live?.vault.grants.map((grant) => grant.id)).toContain(fixture.helperGrantId);
       expect(getVaultGrant(fixture.coreDb, fixture.helperGrantId)?.status).toBe('active');
     } finally {
@@ -1761,7 +1754,7 @@ describe('custody warm participant switch witnesses', () => {
     try {
       const a = await fixture.admit('a', A);
       const incarnation = fixture.incarnationOf(a.attempt.attemptId);
-      const aRow = fixture.participant(a.agentSessionId);
+      const aRow = fixture.participant(a.launchId);
       await a.complete();
       mainCaptureGate.mockClear();
       const b = await fixture.admit('b', B);
@@ -1771,13 +1764,13 @@ describe('custody warm participant switch witnesses', () => {
       expect(fixture.effects('sandbox.delete').map((effect) => effect.input.incarnationId)).toEqual(
         [incarnation]
       );
-      expect(fixture.participant(b.agentSessionId)).toMatchObject({
+      expect(fixture.participant(b.launchId)).toMatchObject({
         sandbox_incarnation: bIncarnation,
         state: 'claimed',
         storage_ref: aRow?.storage_ref,
         attachment_generation: Number(aRow?.attachment_generation) + 1,
       });
-      expect(fixture.participant(a.agentSessionId)).toMatchObject({
+      expect(fixture.participant(a.launchId)).toMatchObject({
         sandbox_incarnation: incarnation,
         state: 'disposed',
       });
@@ -1791,16 +1784,16 @@ describe('custody warm participant switch witnesses', () => {
       expect(fixture.incarnationOf(c.attempt.attemptId)).not.toBe(bIncarnation);
       // S5-L3A-F4: the member close and Sandbox cleanup gates run in the storage worker, not on Main.
       expect(mainCaptureGate).not.toHaveBeenCalled();
-      expect(fixture.participant(c.agentSessionId)).toMatchObject({
+      expect(fixture.participant(c.launchId)).toMatchObject({
         storage_ref: aRow?.storage_ref,
         attachment_generation: Number(aRow?.attachment_generation) + 2,
       });
-      expect(fixture.participant(a.agentSessionId)).toMatchObject({
+      expect(fixture.participant(a.launchId)).toMatchObject({
         sandbox_incarnation: incarnation,
         state: 'disposed',
       });
       // C's egress change deletes B's Sandbox. B's completed participant row stays claimed on it.
-      expect(fixture.participant(b.agentSessionId)).toMatchObject({
+      expect(fixture.participant(b.launchId)).toMatchObject({
         sandbox_incarnation: bIncarnation,
         state: 'claimed',
       });
@@ -1829,13 +1822,13 @@ describe('custody warm participant switch witnesses', () => {
         message: 'The AgentSession runtime binding changed after scheduler dispatch.',
       });
       expect(readSandboxRuntimeDrainState(fixture.coreDb, incarnation)).toBe('accepting');
-      expect(fixture.participant(a.agentSessionId)).toMatchObject({
+      expect(fixture.participant(a.launchId)).toMatchObject({
         sandbox_incarnation: incarnation,
         state: 'claimed',
       });
       expect(
-        readSandboxParticipantObservation(fixture.coreDb).rows.map((row) => row.agent_session_id)
-      ).toEqual([a.agentSessionId]);
+        readSandboxParticipantObservation(fixture.coreDb).rows.map((row) => row.launch_id)
+      ).toEqual([a.launchId]);
       expect(fixture.effects('sandbox.delete')).toEqual([]);
       expect(fixture.store.getTurnById(a.entry.turnId).status).toBe('completed');
     } finally {
@@ -1890,10 +1883,7 @@ describe('custody warm participant switch witnesses', () => {
       peer = vi
         .spyOn(runtime, 'acceptNanoHostHarnessCommand')
         .mockImplementation(async (command, signal) => {
-          if (
-            command.operation === 'session.close' &&
-            command.body.agentSessionId === a.agentSessionId
-          ) {
+          if (command.operation === 'session.close' && command.body.launchId === a.launchId) {
             closeHeld.resolve();
             await releaseClose.promise;
             if (!expired) return accept(command, signal);
@@ -1931,7 +1921,7 @@ describe('custody warm participant switch witnesses', () => {
       // The credentialed close drains the incarnation while the acknowledgement is still held.
       // A stays claimed until that close settles, and B waits. The late carriage is still refused.
       expect(readSandboxRuntimeDrainState(fixture.coreDb, incarnation)).toBe('draining');
-      expect(fixture.participant(a.agentSessionId)?.state).toBe('claimed');
+      expect(fixture.participant(a.launchId)?.state).toBe('claimed');
       expect(bSettled).toBe(false);
       expect(
         armed.some((timer) => timer.delay > NANO_HOST_HARNESS_RESULT_BUDGET_MS - LONG_TIMER_MS)

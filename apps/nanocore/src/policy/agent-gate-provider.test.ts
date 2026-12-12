@@ -291,7 +291,7 @@ it.each([false, true])(
       turnId: turn.id,
       capabilityId: 'inference.local.policy-agent-gate',
       status: 'succeeded',
-      agentSessionId: null,
+      launchId: null,
     });
     const usage = listWorkspaceUsageRecords(workspaceDb, workspace.id);
     expect(usage.length).toBeGreaterThan(0);

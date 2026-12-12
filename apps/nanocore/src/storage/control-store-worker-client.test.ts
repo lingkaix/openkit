@@ -923,7 +923,7 @@ const containmentBundle: ServerEvidenceBundleRecord = {
   threadId: null,
   turnId: null,
   goalId: null,
-  agentSessionId: null,
+  launchId: null,
   backendType: null,
   sourceKind: 'security-containment',
   summary: 'Original containment handoff.',
@@ -1487,7 +1487,7 @@ describe('admitted NanoHost owner worker', () => {
         try {
           sqlite
             .prepare(`INSERT INTO worker_backend_sessions
-              (attempt_id, workspace_id, thread_id, turn_id, agent_session_id, package_snapshot_id,
+              (attempt_id, workspace_id, thread_id, turn_id, launch_id, package_snapshot_id,
                backend_kind, deployment_id, backend_session_id, staging_directory_ref,
                workspace_handoff_state, state, created_at, updated_at, runtime_target_id,
                origin_physical_epoch, backend_lineage_json, sandbox_binding_ref)
@@ -1564,7 +1564,7 @@ describe('admitted NanoHost owner worker', () => {
         context: {
           workspaceId: DEMO_WORKSPACE_ID,
           threadId: DEMO_THREAD_ID,
-          agentSessionId: allocateEntityId('as'),
+          launchId: allocateEntityId('as'),
           harnessHandleId: runtimeBinding,
           packageSnapshotId: 'original-package',
           turnId: allocateEntityId('tu'),
@@ -1600,7 +1600,7 @@ describe('admitted NanoHost owner worker', () => {
       workspaceId: allocateEntityId('ws'),
       threadId: allocateEntityId('th'),
       turnId: allocateEntityId('tu'),
-      agentSessionId: allocateEntityId('as'),
+      launchId: allocateEntityId('as'),
       packageSnapshotId: 'original-package',
       requestId: null,
       route: '/worker/heartbeat',
@@ -1681,7 +1681,7 @@ describe('admitted NanoHost owner worker', () => {
           : null;
         const turnId = pkg?.scope.turnId ?? allocateEntityId('tu');
         const threadId = pkg?.scope.threadId ?? DEMO_THREAD_ID;
-        const agentSessionId = pkg?.scope.agentSessionId ?? allocateEntityId('as');
+        const launchId = pkg?.scope.launchId ?? allocateEntityId('as');
         const packageSnapshotId = pkg?.snapshotId ?? 'self-check-package-original';
         const sandboxBindingRef = 'self-check-sandbox-original';
         const when = new Date().toISOString();
@@ -1703,7 +1703,7 @@ describe('admitted NanoHost owner worker', () => {
         await f.writer.executionAttempt(f.coreKey, {
           kind: 'bind-session',
           attemptId: attempt.attemptId,
-          agentSessionId,
+          launchId,
           observedAt: when,
         });
         await f.writer.executionAttempt(f.coreKey, {
@@ -1725,7 +1725,7 @@ describe('admitted NanoHost owner worker', () => {
         const materializing = {
           kind: 'materializing',
           identity: {
-            agentSessionId,
+            launchId,
             backendKind: 'openshell',
             backendSessionId: allocateEntityId('sbxi'),
             deploymentId,
@@ -1792,7 +1792,7 @@ describe('admitted NanoHost owner worker', () => {
             kind: 'create-and-reserve' as const,
             workspaceId,
             threadId,
-            agentSessionId,
+            launchId,
             responsibleUserId: ownerUserId,
             purpose: 'work' as const,
             storageRef: 'original-live-attachment',
@@ -1975,7 +1975,7 @@ describe('admitted NanoHost owner worker', () => {
           attemptId: attempt.attemptId,
           acceptedAt: when,
           lineage: {
-            agentSessionId,
+            launchId,
             packageSnapshotId,
             threadId,
             turnId,
@@ -2007,7 +2007,7 @@ describe('admitted NanoHost owner worker', () => {
     const workspaceId = allocateEntityId('ws');
     const threadId = allocateEntityId('th');
     const turnId = allocateEntityId('tu');
-    const agentSessionId = allocateEntityId('as');
+    const launchId = allocateEntityId('as');
     const attemptId = allocateEntityId('attempt');
     const inputRef = 'joined-recovery-package';
     const bindingRef = 'joined-recovery-binding';
@@ -2035,7 +2035,7 @@ describe('admitted NanoHost owner worker', () => {
       preparationInput: { admission: entry },
       now,
     });
-    bindSchedulerExecutionAttemptSession(core, { attemptId, agentSessionId, now });
+    bindSchedulerExecutionAttemptSession(core, { attemptId, launchId, now });
     finalizeSchedulerExecutionAttemptInput(core, { attemptId, inputRef, bindingRef, now });
     const attempt = recordSchedulerExecutionOperation(core, {
       attemptId,
@@ -2076,7 +2076,7 @@ describe('admitted NanoHost owner worker', () => {
       try {
         sqlite
           .prepare(`INSERT INTO worker_backend_sessions (
-          attempt_id, workspace_id, thread_id, turn_id, agent_session_id, package_snapshot_id,
+          attempt_id, workspace_id, thread_id, turn_id, launch_id, package_snapshot_id,
           backend_kind, deployment_id, backend_session_id, staging_directory_ref,
           workspace_handoff_state, state, created_at, updated_at, runtime_target_id,
           origin_physical_epoch, backend_lineage_json, sandbox_binding_ref, worker_route_binding_json,
@@ -2088,7 +2088,7 @@ describe('admitted NanoHost owner worker', () => {
             workspaceId,
             threadId,
             turnId,
-            agentSessionId,
+            launchId,
             inputRef,
             readDataRootLayoutMarker(f.root).deploymentId,
             started,
@@ -2755,7 +2755,7 @@ describe('admitted NanoHost owner worker', () => {
         try {
           sqlite
             .prepare(`INSERT INTO worker_backend_sessions
-          (attempt_id, workspace_id, thread_id, turn_id, agent_session_id, package_snapshot_id,
+          (attempt_id, workspace_id, thread_id, turn_id, launch_id, package_snapshot_id,
             backend_kind, deployment_id, backend_session_id, staging_directory_ref,
             workspace_handoff_state, state, created_at, updated_at, runtime_target_id,
             origin_physical_epoch, backend_lineage_json, sandbox_binding_ref)
@@ -2943,7 +2943,7 @@ describe('admitted NanoHost owner worker', () => {
       },
       threadId: 'thread-original',
       workspaceId,
-      agentSessionId: 'session-original',
+      launchId: 'session-original',
       runtimeTargetId: nanoHostTarget.targetId,
       deploymentId: nanoHostTarget.deploymentId,
     };
@@ -3267,7 +3267,7 @@ describe('admitted NanoHost owner worker', () => {
       const consumer = {
         workspaceId: allocateEntityId('ws'),
         threadId: allocateEntityId('th'),
-        agentSessionId: allocateEntityId('as'),
+        launchId: allocateEntityId('as'),
         harnessHandleId: 'idle-close-agent-session',
       };
       await owner.harnessLifecycle({
@@ -3282,7 +3282,7 @@ describe('admitted NanoHost owner worker', () => {
         harnessInstanceId,
         operation: 'session.close' as const,
         body: {
-          agentSessionId: consumer.agentSessionId,
+          launchId: consumer.launchId,
           harnessHandleId: consumer.harnessHandleId,
         },
         timestamp,
@@ -3555,7 +3555,7 @@ describe('control writer parent admission', () => {
               workspaceId: reads === 1 ? original : alternate,
               threadId: allocateEntityId('th'),
               turnId: allocateEntityId('tu'),
-              agentSessionId: allocateEntityId('as'),
+              launchId: allocateEntityId('as'),
               packageSnapshotId: 'journal-snapshot',
             };
           },
@@ -4846,14 +4846,14 @@ describe('control writer parent admission', () => {
     const command = {
       kind: 'bind-session' as const,
       attemptId: attempt.attemptId,
-      agentSessionId: 'as_00000000-0000-7000-8000-000000000001',
+      launchId: 'as_00000000-0000-7000-8000-000000000001',
       observedAt: '2026-11-01T00:05:01.000Z',
     };
     const original = client.executionAttempt(database, command).catch((error: unknown) => error);
     await waitForHold(gate);
     const committed = requireSchedulerExecutionAttempt(coreDb, attempt.attemptId);
     expect(committed).toMatchObject({
-      agentSessionId: command.agentSessionId,
+      launchId: command.launchId,
       updatedAt: command.observedAt,
     });
     await interception.workers[0]!.terminate();

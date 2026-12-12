@@ -55,7 +55,7 @@ const PairingAuditEventV1 = z.strictObject({
   actor: PairingAuditActorV1,
   subject: PairingAuditActorV1,
   agentId: z.null(),
-  agentSessionId: z.null(),
+  launchId: z.null(),
   category: z.literal('system'),
   action: z.enum(['channel.pairing.bind', 'channel.pairing.unbind']),
   resource: z.string().min(1),

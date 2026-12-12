@@ -172,7 +172,7 @@ test('edits and refreshes native Kernel data, reopens after restart and groups a
     const resolved = resolveAgentSetup(runtime.agentManifests[0]!, runtime);
     expect(resolved.diagnostics).toEqual([]);
     expect(resolved.setup).not.toBeNull();
-    const agentSessionId = allocateEntityId('as');
+    const launchId = allocateEntityId('as');
     const createdAt = new Date().toISOString();
     const agentId = resolved.setup!.manifest.id;
     turn = await store.createTurn(workspaceId, threadId, turnInput, triggerActor, null, {
@@ -189,7 +189,7 @@ test('edits and refreshes native Kernel data, reopens after restart and groups a
     const preparation = {
       coreDb,
       agentSetup: resolved.setup!,
-      agentSessionId,
+      launchId,
       backend: { kind: 'openshell' as const },
       createdAt,
       requestId: admissionRequestId,
@@ -226,7 +226,7 @@ test('edits and refreshes native Kernel data, reopens after restart and groups a
     });
     attempts.bindSchedulerExecutionAttemptSession(coreDb, {
       attemptId: attempt.attemptId,
-      agentSessionId,
+      launchId,
     });
     const sandboxBindingRef = `generative-browser-${randomUUID()}`;
     attempts.finalizeSchedulerExecutionAttemptInput(coreDb, {
@@ -254,7 +254,7 @@ test('edits and refreshes native Kernel data, reopens after restart and groups a
     };
     execution = simulator.startTurn(store, turn.id, 'Update the retained local note.', {
       agentSetup: resolved.setup!,
-      agentSessionId,
+      launchId,
       attemptId: attempt.attemptId,
       requestId: preparedPackage.scope.requestId,
       sessionCompatibilityKey,
@@ -263,7 +263,7 @@ test('edits and refreshes native Kernel data, reopens after restart and groups a
       workspaceRoots: [],
     });
     await Promise.race([entered.promise, execution]);
-    expect(store.getTurnById(turn.id).agentSessionId).toBe(agentSessionId);
+    expect(store.getTurnById(turn.id).launchId).toBe(launchId);
     const current = attempts.requireSchedulerExecutionAttempt(coreDb, attempt.attemptId);
     const environmentPackage = requireAgentEnvironmentPackageSnapshot(
       workspaceDb,

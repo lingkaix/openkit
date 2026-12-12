@@ -73,7 +73,7 @@ async function recover(
   timestamp = completedAt
 ) {
   const turn = await terminalizeGovernedWorkerTurn({
-    agentSessionId: null,
+    launchId: null,
     completedAt: timestamp,
     errorCode: 'worker_governance_restart_recovery',
     message: anchored

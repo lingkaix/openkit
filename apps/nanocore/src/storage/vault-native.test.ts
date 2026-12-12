@@ -594,7 +594,7 @@ describe('Vault native binding withdrawal currentness', () => {
       receiptId: 'receipt_historical_exposure',
       planId: plan.planId,
       grantId: grant.grantId,
-      agentSessionId: 'as_00000000-0000-7a76-a462-96e7448d3d9c',
+      launchId: 'as_00000000-0000-7a76-a462-96e7448d3d9c',
       backendSummary: 'Synthetic historical delivery.',
       injectedAt: clock,
       revocationStatus: 'active',
@@ -639,7 +639,7 @@ describe('Vault native binding withdrawal currentness', () => {
         receiptId: `receipt_native_exposure_${suffix}`,
         planId: plan.planId,
         grantId: grant.grantId,
-        agentSessionId: `as_00000000-0000-7a76-a462-96e7448d3d9${suffix}`,
+        launchId: `as_00000000-0000-7a76-a462-96e7448d3d9${suffix}`,
         backendSummary: 'Synthetic acknowledged file delivery.',
         injectedAt: clock,
         revocationStatus: 'active',
@@ -702,7 +702,7 @@ describe('Vault native binding withdrawal currentness', () => {
         receiptId: 'receipt_native_withdraw',
         planId: plan.planId,
         grantId: grant.grantId,
-        agentSessionId: 'as_00000000-0000-7a76-a462-96e7448d3d9c',
+        launchId: 'as_00000000-0000-7a76-a462-96e7448d3d9c',
         backendSummary: 'Synthetic completed delivery metadata.',
         injectedAt: clock,
         revocationStatus: 'active' as const,
@@ -736,7 +736,7 @@ describe('Vault native binding withdrawal currentness', () => {
         getControlStoreWorkerClient().vault(f.db, 'binding-revoke-withdraw', {
           receiptId: receipt.receiptId,
           planId: plan.planId,
-          agentSessionId: receiptInput.agentSessionId,
+          launchId: receiptInput.launchId,
           plan,
           coreAuthority,
         })
@@ -789,7 +789,7 @@ it('joins Provider receipt generations at the actual sequential native decision'
     ownerUserId: localUserId,
     workspaceId: DEMO_WORKSPACE_ID,
   });
-  const agentSessionId = allocateEntityId('as');
+  const launchId = allocateEntityId('as');
   const originalReference = await createVaultReference(f.db, {
     ...createInput(),
     backendKind: 'encrypted-file',
@@ -800,7 +800,7 @@ it('joins Provider receipt generations at the actual sequential native decision'
     vaultReferenceId: originalReference.referenceId,
     ownerScope: 'server',
     lifetime: 'agent-session',
-    targetAgentSessionId: agentSessionId,
+    targetLaunchId: launchId,
     targetAgentId: 'agent_codex_host',
     allowedInjectionPaths: ['backend-provider'],
     expiresAt: '2099-01-01T00:00:00.000Z',
@@ -876,7 +876,7 @@ it('joins Provider receipt generations at the actual sequential native decision'
     });
     const resolverInput = {
       agentSetup: setup,
-      agentSessionId,
+      launchId,
       coreDb: f.db,
       turn,
       triggerActor: turn.triggerActor,
@@ -890,8 +890,8 @@ it('joins Provider receipt generations at the actual sequential native decision'
     const attempt = recordTestExecutionAttempt(f.db, {
       entry,
       attemptId: allocateEntityId('attempt'),
-      agentSessionId,
-      inputRef: `aepsnap_${turn.id}_${agentSessionId}`,
+      launchId,
+      inputRef: `aepsnap_${turn.id}_${launchId}`,
       bindingRef: `lease-binding:${turn.id}`,
       sessionCompatibilityKey: resolveSessionCompatibilityKey(resolverInput),
       now: () => timestamp,
@@ -924,7 +924,7 @@ it('joins Provider receipt generations at the actual sequential native decision'
       receiptId: binding.receiptId,
       planId: binding.planId,
       grantId: binding.grantId,
-      agentSessionId: environmentPackage.scope.agentSessionId,
+      launchId: environmentPackage.scope.launchId,
       backendSummary: `sandbox-provider:${providerDeclaration.provider.type}`,
       injectedAt: timestamp,
       expiresAt: grant.expiresAt,
@@ -935,7 +935,7 @@ it('joins Provider receipt generations at the actual sequential native decision'
       createdAt: timestamp,
     });
     expect(ledger.snapshotId).toBe(environmentPackage.snapshotId);
-    expect(ledger.agentSessionId).toBe(agentSessionId);
+    expect(ledger.launchId).toBe(launchId);
     assertCurrentWorkerCredentialAuthority(f.db, environmentPackage);
     const originalPlan = getVaultInjectionPlan(f.db, receipt.planId);
     if (!originalPlan) throw new Error('The original native Provider plan is absent.');
@@ -946,9 +946,9 @@ it('joins Provider receipt generations at the actual sequential native decision'
       targetEnvVarName: providerDeclaration.provider.credentialKey,
     });
     expect(receipt.grantId).toBe(grant.grantId);
-    expect(receipt.agentSessionId).toBe(agentSessionId);
+    expect(receipt.launchId).toBe(launchId);
     expect(getVaultGrant(f.db, originalPlan.grantId)).toEqual(grant);
-    expect(grant.targetAgentSessionId).toBe(environmentPackage.scope.agentSessionId);
+    expect(grant.targetLaunchId).toBe(environmentPackage.scope.launchId);
     const workerAuthority = {
       consumer: {
         snapshotId: environmentPackage.snapshotId,
@@ -956,7 +956,7 @@ it('joins Provider receipt generations at the actual sequential native decision'
           workspaceId: environmentPackage.scope.workspaceId,
           threadId: environmentPackage.scope.threadId,
           turnId: environmentPackage.scope.turnId,
-          agentSessionId: environmentPackage.scope.agentSessionId,
+          launchId: environmentPackage.scope.launchId,
           triggerActor: environmentPackage.scope.triggerActor,
         },
         agent: { agentId: environmentPackage.agent.agentId },
@@ -1006,7 +1006,7 @@ it('joins Provider receipt generations at the actual sequential native decision'
       vaultReferenceId: originalReference.referenceId,
       ownerScope: 'server',
       lifetime: 'agent-session',
-      targetAgentSessionId: agentSessionId,
+      targetLaunchId: launchId,
       targetAgentId: setup.manifest.id,
       allowedInjectionPaths: ['backend-provider'],
       expiresAt: grant.expiresAt,
@@ -1075,7 +1075,7 @@ it('joins Provider receipt generations at the actual sequential native decision'
       receiptId: receipt.receiptId,
       planId: originalPlan.planId,
       grantId: grant.grantId,
-      agentSessionId,
+      launchId,
       attemptId: null,
       exposureClass: null,
       exposureEndedAt: null,
@@ -1103,7 +1103,7 @@ it('joins Provider receipt generations at the actual sequential native decision'
       vaultReferenceId: originalReference.referenceId,
       ownerScope: 'server',
       lifetime: 'agent-session',
-      targetAgentSessionId: secondSessionId,
+      targetLaunchId: secondSessionId,
       targetAgentId: setup.manifest.id,
       allowedInjectionPaths: ['backend-provider'],
       expiresAt: grant.expiresAt,
@@ -1128,7 +1128,7 @@ it('joins Provider receipt generations at the actual sequential native decision'
       vaultReferenceId: fileReference.referenceId,
       ownerScope: 'server',
       lifetime: 'agent-session',
-      targetAgentSessionId: secondSessionId,
+      targetLaunchId: secondSessionId,
       targetAgentId: setup.manifest.id,
       allowedInjectionPaths: ['runtime-file'],
       expiresAt: grant.expiresAt,
@@ -1181,7 +1181,7 @@ it('joins Provider receipt generations at the actual sequential native decision'
     const secondResolverInput = {
       ...resolverInput,
       agentSetup: secondSetup,
-      agentSessionId: secondSessionId,
+      launchId: secondSessionId,
       turn: secondTurn,
       triggerActor: secondTurn.triggerActor,
       createdAt: secondTimestamp,
@@ -1191,7 +1191,7 @@ it('joins Provider receipt generations at the actual sequential native decision'
     const secondAttempt = recordTestExecutionAttempt(f.db, {
       entry: secondEntry,
       attemptId: allocateEntityId('attempt'),
-      agentSessionId: secondSessionId,
+      launchId: secondSessionId,
       inputRef: `aepsnap_${secondTurn.id}_${secondSessionId}`,
       bindingRef: `lease-binding:${secondTurn.id}`,
       sessionCompatibilityKey: resolveSessionCompatibilityKey(secondResolverInput),
@@ -1235,12 +1235,12 @@ it('joins Provider receipt generations at the actual sequential native decision'
       createdAt: secondTimestamp,
     });
     expect(secondLedger.snapshotId).toBe(secondPackage.snapshotId);
-    expect(secondLedger.agentSessionId).toBe(secondSessionId);
+    expect(secondLedger.launchId).toBe(secondSessionId);
     expect(secondPackage.snapshotId).not.toBe(environmentPackage.snapshotId);
     expect(secondPackage.scope.threadId).toBe(secondThread.id);
     expect(secondPackage.scope.threadId).not.toBe(environmentPackage.scope.threadId);
-    expect(secondPackage.scope.agentSessionId).toBe(secondSessionId);
-    expect(secondPackage.scope.agentSessionId).not.toBe(agentSessionId);
+    expect(secondPackage.scope.launchId).toBe(secondSessionId);
+    expect(secondPackage.scope.launchId).not.toBe(launchId);
     expect(secondPackage.agent.agentId).toBe(environmentPackage.agent.agentId);
     assertCurrentWorkerCredentialAuthority(f.db, secondPackage);
     const secondPlan = getVaultInjectionPlan(f.db, secondBinding.planId);
@@ -1256,8 +1256,8 @@ it('joins Provider receipt generations at the actual sequential native decision'
       packageSnapshotId: secondPackage.snapshotId,
       injectionVisibility: 'runtime-file',
     });
-    expect(getVaultGrant(f.db, secondGrant.grantId)?.targetAgentSessionId).toBe(secondSessionId);
-    expect(getVaultGrant(f.db, fileGrant.grantId)?.targetAgentSessionId).toBe(secondSessionId);
+    expect(getVaultGrant(f.db, secondGrant.grantId)?.targetLaunchId).toBe(secondSessionId);
+    expect(getVaultGrant(f.db, fileGrant.grantId)?.targetLaunchId).toBe(secondSessionId);
     expect(getVaultGrant(f.db, grant.grantId)).toEqual(grant);
     const secondAuthority = {
       consumer: {
@@ -1266,7 +1266,7 @@ it('joins Provider receipt generations at the actual sequential native decision'
           workspaceId: secondPackage.scope.workspaceId,
           threadId: secondPackage.scope.threadId,
           turnId: secondPackage.scope.turnId,
-          agentSessionId: secondPackage.scope.agentSessionId,
+          launchId: secondPackage.scope.launchId,
           triggerActor: secondPackage.scope.triggerActor,
         },
         agent: { agentId: secondPackage.agent.agentId },
@@ -1281,7 +1281,7 @@ it('joins Provider receipt generations at the actual sequential native decision'
       receiptId: secondBinding.receiptId,
       planId: secondBinding.planId,
       grantId: secondBinding.grantId,
-      agentSessionId: secondPackage.scope.agentSessionId,
+      launchId: secondPackage.scope.launchId,
       backendSummary: `sandbox-provider:${secondProviderDeclaration.provider.type}`,
       injectedAt: secondTimestamp,
       expiresAt: secondGrant.expiresAt,
@@ -1327,7 +1327,7 @@ it('joins Provider receipt generations at the actual sequential native decision'
     // SECOND AEP/plan/grant/current generation otherwise match, isolating the Session join.
     const wrongSessionRecord = {
       ...secondReceipt,
-      agentSessionId,
+      launchId,
       workerAuthority: currentSecondAuthority,
     };
     expect(
@@ -1348,7 +1348,7 @@ it('joins Provider receipt generations at the actual sequential native decision'
       receiptId: fileBinding.receiptId,
       planId: fileBinding.planId,
       grantId: fileBinding.grantId,
-      agentSessionId: secondPackage.scope.agentSessionId,
+      launchId: secondPackage.scope.launchId,
       backendSummary: 'credential-file:pending-placement-proof',
       injectedAt: secondTimestamp,
       expiresAt: fileGrant.expiresAt,
@@ -1369,7 +1369,7 @@ it('joins Provider receipt generations at the actual sequential native decision'
       receiptId: fileBinding.receiptId,
       planId: fileBinding.planId,
       grantId: fileGrant.grantId,
-      agentSessionId: secondSessionId,
+      launchId: secondSessionId,
       revocationStatus: 'active',
     });
     expect(getVaultInjectionReceipt(f.db, fileBinding.receiptId)).toEqual(file.value);
@@ -1395,7 +1395,7 @@ it('joins Provider receipt generations at the actual sequential native decision'
       receiptId: secondBinding.receiptId,
       planId: secondBinding.planId,
       grantId: secondGrant.grantId,
-      agentSessionId: secondSessionId,
+      launchId: secondSessionId,
       revocationStatus: 'active',
     });
     expect(getVaultInjectionReceipt(f.db, secondBinding.receiptId)).toEqual(secondCurrent.value);
@@ -1424,13 +1424,13 @@ it('joins Provider receipt generations at the actual sequential native decision'
 // COORD04:04 retains the original receipt bound while the complete session projection is counted as pending bytes.
 describe('Vault session authority envelope admission', () => {
   it('admits a large complete authority projection while preserving receipt and full-request accounting bounds', () => {
-    const agentSessionId = 'as_00000000-0000-7a76-a462-96e7448d3d9c';
+    const launchId = 'as_00000000-0000-7a76-a462-96e7448d3d9c';
     const grantId = 'grant_00000000-0000-7a76-a462-96e7448d3d9c';
     const receipt = {
       receiptId: 'receipt_session_envelope',
       planId: 'plan_session_envelope',
       grantId,
-      agentSessionId,
+      launchId,
       backendSummary: 'Synthetic completed private delivery.',
       injectedAt: clock,
       revocationStatus: 'active',
@@ -1443,7 +1443,7 @@ describe('Vault session authority envelope admission', () => {
           workspaceId,
           threadId: 'th_00000000-0000-7a76-a462-96e7448d3d9c',
           turnId: 'tu_00000000-0000-7a76-a462-96e7448d3d9c',
-          agentSessionId,
+          launchId,
           triggerActor: { kind: 'user', id: 'usr_00000000-0000-7a76-a462-96e7448d3d9c' },
         },
         agent: { agentId: 'agent_session_envelope' },
@@ -1706,7 +1706,7 @@ describe('native User reference owner withdrawal', () => {
         receiptId: 'receipt_native_user_withdrawal',
         planId: plan.planId,
         grantId: grant.grantId,
-        agentSessionId: 'as_00000000-0000-7a76-a462-96e7448d3d9c',
+        launchId: 'as_00000000-0000-7a76-a462-96e7448d3d9c',
         backendSummary: 'Synthetic acknowledged connection.',
         injectedAt: clock,
         revocationStatus: 'active',
@@ -3109,10 +3109,10 @@ describe('User Login native receipt proof', () => {
       const launchId = allocateEntityId('as');
       const bound = bindSchedulerExecutionAttemptSession(f.db, {
         attemptId: attempt.attemptId,
-        agentSessionId: launchId,
+        launchId: launchId,
       });
       expect(requireSchedulerExecutionAttempt(f.db, attempt.attemptId)).toEqual(bound);
-      expect(bound.agentSessionId).toBe(launchId);
+      expect(bound.launchId).toBe(launchId);
       expect(bound.inputRef).toBeNull();
       expect(
         observeResidentWorker(f.db, { workspaceId: f.workspaceId, threadId: thread.id })
@@ -3137,7 +3137,7 @@ describe('User Login native receipt proof', () => {
         receiptId: 'receipt_native_user_login_without_proof',
         planId: plan.planId,
         grantId: grant.grantId,
-        agentSessionId: launchId,
+        launchId: launchId,
         backendSummary: 'Attempted Login receipt without native binding proof.',
         injectedAt: timestamp,
         expiresAt: grant.expiresAt,

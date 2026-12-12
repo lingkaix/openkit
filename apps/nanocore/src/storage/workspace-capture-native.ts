@@ -67,7 +67,7 @@ function requireIdleCaptureAttachment(
   );
   const original = launch.retainedStorage;
   if (
-    launch.launchId !== input.identity.agentSessionId ||
+    launch.launchId !== input.identity.launchId ||
     launch.packageSnapshotId !== input.identity.packageSnapshotId ||
     !original ||
     original.storageRef !== input.identity.storageRef ||
@@ -94,7 +94,7 @@ function requireIdleCaptureAttachment(
     placement &&
     drizzle(proof.native).get(sql`SELECT 1 FROM harness_handles b
        JOIN harness_instance_records h ON h.harness_instance_id=b.harness_instance_id
-       WHERE b.agent_session_id=${anchor.agentSessionId} AND b.workspace_id=${anchor.workspaceId} AND b.thread_id=${anchor.threadId} AND h.sandbox_runtime_id=${placement.incarnationId}`);
+       WHERE b.launch_id=${anchor.launchId} AND b.workspace_id=${anchor.workspaceId} AND b.thread_id=${anchor.threadId} AND h.sandbox_runtime_id=${placement.incarnationId}`);
   if (
     !creator ||
     !placement ||
@@ -115,7 +115,7 @@ function requireIdleCaptureAttachment(
     attempt.phase !== 'closed' ||
     attempt.inputRef !== anchor.packageSnapshotId ||
     attempt.bindingRef !== anchor.sandboxBindingRef ||
-    attempt.agentSessionId !== anchor.agentSessionId ||
+    attempt.launchId !== anchor.launchId ||
     target?.deploymentId !== anchor.deploymentId ||
     target.physicalEpoch !== anchor.originPhysicalEpoch ||
     !target.ready ||
@@ -126,7 +126,7 @@ function requireIdleCaptureAttachment(
     hold.runtimeTargetId !== anchor.runtimeTargetId ||
     hold.deploymentId !== anchor.deploymentId ||
     // The physical writer remains attached under its creator. A warm member captures only its admitted slot.
-    hold.currentAgentSessionId !== creator.agentSessionId ||
+    hold.reservationLaunchId !== creator.launchId ||
     hold.currentThreadId !== creator.threadId ||
     !hold.currentWorkSlotRef ||
     (creator.attemptId === anchor.attemptId &&

@@ -59,7 +59,7 @@ export const SchedulerRetirementSelectionSchema = z.strictObject({
   workspaceId: z.string().min(1),
   threadId: z.string().min(1),
   turnId: z.string().min(1),
-  agentSessionId: z.string().min(1),
+  launchId: z.string().min(1),
   packageSnapshotId: z.string().min(1),
   agentId: z.string().min(1),
   workSlotRef: z.string().min(1),

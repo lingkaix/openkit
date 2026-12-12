@@ -39,7 +39,7 @@ describe('staged Worker Shim carrier', () => {
   const successor = { ...session, connectionGeneration: 2 };
   const worker = {
     workerId: 'wkr_00000000-0000-7b98-8803-ea4242ad797b',
-    agentSessionId: 'as_00000000-0000-7b98-8803-ea4242ad797b',
+    launchId: 'as_00000000-0000-7b98-8803-ea4242ad797b',
     adapterId: 'codex',
     workSlotRef: 'slot-1',
     resume: null,

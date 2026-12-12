@@ -216,7 +216,7 @@ async function fixture() {
     reviewContext: null,
   });
   const turnInput = serializeStructuredWorkerDelegationRequest(request);
-  const agentSessionId = allocateEntityId('as');
+  const launchId = allocateEntityId('as');
   const fixtureSessionStartedAt216 = new Date().toISOString();
   const turn = await store.createTurn(
     workspace.id,
@@ -264,13 +264,13 @@ async function fixture() {
   const attempt = recordTestExecutionAttempt(coreDb, {
     entry,
     attemptId: allocateEntityId('attempt'),
-    agentSessionId,
+    launchId,
     inputRef: 'selected-task-package',
     bindingRef: `selected-binding:${requestId}`,
     sessionCompatibilityKey: 'issue-read',
     now: () => new Date().toISOString(),
   });
-  admitTestWorkerTurn(store, turn, agentSessionId, {
+  admitTestWorkerTurn(store, turn, launchId, {
     attemptId: attempt.attemptId,
     environmentPackageSnapshotId: 'selected-task-package',
   });
@@ -282,14 +282,14 @@ async function fixture() {
     requestInputHash: commandInputHash({ input: turnInput }),
     stage: 'running_worker',
     iteration: 0,
-    workerSessionId: agentSessionId,
+    workerSessionId: launchId,
     contextDigest: commandInputHash(request),
   });
   const lineage = {
     workspaceId: workspace.id,
     threadId: thread.id,
     turnId: turn.id,
-    agentSessionId,
+    launchId,
     packageSnapshotId: attempt.inputRef!,
   };
   const context = () => readGoalTaskPolicyContext({ coreDb, store, db, lineage });

@@ -1,6 +1,6 @@
 import {
-  AgentSessionIdSchema,
   ExecutionAttemptIdSchema,
+  LaunchIdSchema,
   ThreadIdSchema,
   TurnIdSchema,
   WorkspaceIdSchema,
@@ -16,7 +16,7 @@ export const SchedulerExecutionAttemptSchema = z.object({
   workspaceId: WorkspaceIdSchema,
   threadId: ThreadIdSchema,
   turnId: TurnIdSchema,
-  agentSessionId: AgentSessionIdSchema.nullable(),
+  launchId: LaunchIdSchema.nullable(),
   preparationInputJson: z.string(),
   inputRef: z.string().min(1).nullable(),
   bindingRef: z.string().min(1).nullable(),
@@ -49,7 +49,7 @@ export const ControlExecutionAttemptInputSchema = z.discriminatedUnion('kind', [
     .object({
       kind: z.literal('native-preparation'),
       ...attempt,
-      agentSessionId: AgentSessionIdSchema,
+      launchId: LaunchIdSchema,
       inputRef: identity,
       bindingRef: identity,
       sessionCompatibilityKey: identity,
@@ -86,9 +86,7 @@ export const ControlExecutionAttemptInputSchema = z.discriminatedUnion('kind', [
       ...clock,
     })
     .strict(),
-  z
-    .object({ kind: z.literal('bind-session'), ...attempt, agentSessionId: AgentSessionIdSchema })
-    .strict(),
+  z.object({ kind: z.literal('bind-session'), ...attempt, launchId: LaunchIdSchema }).strict(),
   z
     .object({
       kind: z.literal('finalize-input'),

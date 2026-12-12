@@ -212,10 +212,10 @@ async function fixture(
     inspectMaterializationCapacity: () =>
       physicalCapacityAvailable ? 'available' : 'capacity-saturated',
     planSession: (aep) => ({
-      agentSessionId: aep.scope.agentSessionId,
+      launchId: aep.scope.launchId,
       packageSnapshotId: aep.snapshotId,
       backendKind: 'openshell',
-      backendSessionId: `fixture-${aep.scope.agentSessionId}`,
+      backendSessionId: `fixture-${aep.scope.launchId}`,
       deploymentId: 'fixture-deployment',
       runtimeTargetId: 'fixture-target',
       stagingDirectoryRef: `server/runtime/worker-backend-sessions/${aep.snapshotId}`,

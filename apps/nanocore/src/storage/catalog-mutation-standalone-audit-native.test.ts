@@ -569,7 +569,7 @@ function originalEvent(f: Fixture, s: Scenario) {
     authentication: { credentialKind: 'local', credentialId: null },
     subject: null,
     agentId: null,
-    agentSessionId: null,
+    launchId: null,
     category: 'command',
     action: s.action,
     resource: s.resource,

@@ -128,7 +128,7 @@ interface SimulatedTurnState {
   workspaceId: string;
   threadId: string;
   turnId: string;
-  agentSessionId: string;
+  launchId: string;
   requestId: string | null;
   userInputRequestId: string;
 }
@@ -294,9 +294,9 @@ export class SimulatedTurnExecutor implements TurnExecutor, ExecutionBackend {
     _store: FsStore,
     input: PrepareLaunchForTurnInput
   ): Promise<PreparedLaunchForTurn> {
-    const compatibilityKeyFor = (agentSessionId: string) =>
+    const compatibilityKeyFor = (launchId: string) =>
       resolveSessionCompatibilityKey({
-        agentSessionId,
+        launchId,
         agentSetup: input.agentSetup,
         backend: { kind: 'openshell' },
         ...(this.coreDb ? { coreDb: this.coreDb } : {}),
@@ -315,10 +315,10 @@ export class SimulatedTurnExecutor implements TurnExecutor, ExecutionBackend {
         ...(input.workspaceSourceRefs ? { workspaceSourceRefs: input.workspaceSourceRefs } : {}),
       });
     return {
-      agentSessionId: input.freshAgentSessionId,
+      launchId: input.freshLaunchId,
       currentResident: null,
       replacementRequired: false,
-      sessionCompatibilityKey: compatibilityKeyFor(input.freshAgentSessionId),
+      sessionCompatibilityKey: compatibilityKeyFor(input.freshLaunchId),
     };
   }
   /** Confirms the frozen launch tuple before dispatch. */
@@ -327,9 +327,9 @@ export class SimulatedTurnExecutor implements TurnExecutor, ExecutionBackend {
     input: CommitPreparedLaunchForTurnInput
   ): Promise<SchedulerWorkerStorageChoice | undefined> {
     const { prepared, preparation } = input;
-    const compatibilityKeyFor = (agentSessionId: string) =>
+    const compatibilityKeyFor = (launchId: string) =>
       resolveSessionCompatibilityKey({
-        agentSessionId,
+        launchId,
         agentSetup: preparation.agentSetup,
         backend: { kind: 'openshell' },
         ...(this.coreDb ? { coreDb: this.coreDb } : {}),
@@ -352,8 +352,8 @@ export class SimulatedTurnExecutor implements TurnExecutor, ExecutionBackend {
     if (this.coreDb) {
       const binding = {
         attemptId: input.attemptId,
-        agentSessionId: input.prepared.agentSessionId,
-        inputRef: `aepsnap_${input.preparation.turn.id}_${input.prepared.agentSessionId}`,
+        launchId: input.prepared.launchId,
+        inputRef: `aepsnap_${input.preparation.turn.id}_${input.prepared.launchId}`,
         bindingRef: `attempt-binding:${input.attemptId}`,
       };
       await bindSchedulerExecutionAttemptSession(this.coreDb, binding);
@@ -361,14 +361,14 @@ export class SimulatedTurnExecutor implements TurnExecutor, ExecutionBackend {
       const lease = this.coreDb.sqlite
         .prepare(
           `SELECT workspace_id AS workspaceId, thread_id AS threadId,
-                  agent_session_id AS agentSessionId
+                  launch_id AS launchId
            FROM scheduler_execution_attempts
            WHERE attempt_id = ?
              AND phase <> 'closed'`
         )
         .get(input.attemptId) as
         | {
-            readonly agentSessionId: string;
+            readonly launchId: string;
             readonly threadId: string;
             readonly workspaceId: string;
           }
@@ -377,7 +377,7 @@ export class SimulatedTurnExecutor implements TurnExecutor, ExecutionBackend {
         !lease ||
         lease.workspaceId !== workspaceIdForOwner(preparation.turn.owner) ||
         lease.threadId !== preparation.turn.threadId ||
-        lease.agentSessionId !== prepared.agentSessionId
+        lease.launchId !== prepared.launchId
       ) {
         throw new TurnStartValidationError(
           'recovery_required',
@@ -389,8 +389,8 @@ export class SimulatedTurnExecutor implements TurnExecutor, ExecutionBackend {
     if (
       prepared.replacementRequired ||
       prepared.currentResident !== null ||
-      prepared.agentSessionId !== preparation.freshAgentSessionId ||
-      compatibilityKeyFor(prepared.agentSessionId) !== prepared.sessionCompatibilityKey
+      prepared.launchId !== preparation.freshLaunchId ||
+      compatibilityKeyFor(prepared.launchId) !== prepared.sessionCompatibilityKey
     ) {
       throw new TurnStartValidationError(
         'recovery_required',
@@ -481,9 +481,9 @@ export class SimulatedTurnExecutor implements TurnExecutor, ExecutionBackend {
       workspaceRoots: [],
     }
   ): Promise<void> {
-    if (!this.coreDb && !context.agentSessionId)
-      context = { ...context, agentSessionId: allocateEntityId('as') };
-    if (context.agentSessionId) this.activeTurnExecutions.set(turnId, context.agentSessionId);
+    if (!this.coreDb && !context.launchId)
+      context = { ...context, launchId: allocateEntityId('as') };
+    if (context.launchId) this.activeTurnExecutions.set(turnId, context.launchId);
     try {
       await this.executeTurn(store, turnId, input, context);
     } finally {
@@ -505,8 +505,8 @@ export class SimulatedTurnExecutor implements TurnExecutor, ExecutionBackend {
           .bindingRef!,
       };
     const turn = store.getTurnById(turnId);
-    const agentSessionId = context.agentSessionId ?? (this.coreDb ? null : allocateEntityId('as'));
-    if (agentSessionId === null) {
+    const launchId = context.launchId ?? (this.coreDb ? null : allocateEntityId('as'));
+    if (launchId === null) {
       throw new TurnStartValidationError(
         'recovery_required',
         'Canonical AgentSession admission is unavailable.',
@@ -527,7 +527,7 @@ export class SimulatedTurnExecutor implements TurnExecutor, ExecutionBackend {
     }
     if (context.sessionCompatibilityKey) {
       const launchCompatibilityKey = resolveSessionCompatibilityKey({
-        agentSessionId: agentSessionId,
+        launchId: launchId,
         agentSetup: context.agentSetup,
         backend: { kind: 'openshell' },
         ...(this.coreDb ? { coreDb: this.coreDb } : {}),
@@ -563,7 +563,7 @@ export class SimulatedTurnExecutor implements TurnExecutor, ExecutionBackend {
     let journalAdmitted = false;
     let materializationEnded = false;
     try {
-      if (this.coreDb && workspaceDb && context.attemptId && context.agentSessionId)
+      if (this.coreDb && workspaceDb && context.attemptId && context.launchId)
         await bindWorkerCheckpointToPreparedSession({
           coreDb: this.coreDb,
           workspaceDb,
@@ -572,7 +572,7 @@ export class SimulatedTurnExecutor implements TurnExecutor, ExecutionBackend {
           threadId: turn.threadId,
           turnId,
           requestId: context.requestId ?? null,
-          agentSessionId: context.agentSessionId,
+          launchId: context.launchId,
           attemptId: context.attemptId,
         });
       const checkpoint = workspaceDb
@@ -633,7 +633,7 @@ export class SimulatedTurnExecutor implements TurnExecutor, ExecutionBackend {
               store,
               checkpoint,
               {
-                agentSessionId,
+                launchId,
                 requestId: context.requestId ?? null,
                 threadId: turn.threadId,
                 turnId: turn.id,
@@ -649,7 +649,7 @@ export class SimulatedTurnExecutor implements TurnExecutor, ExecutionBackend {
             readNanoHostEnvironment: (query) =>
               getControlStoreWorkerClient().readAdmittedNanoHost(this.coreDb!.dataRoot, query),
             captureCoverage,
-            agentSessionId,
+            launchId,
             agentSetup: context.agentSetup,
             backend: environmentBackend,
             coreDb: this.coreDb!,
@@ -734,7 +734,7 @@ export class SimulatedTurnExecutor implements TurnExecutor, ExecutionBackend {
         workspaceId: workspaceIdForOwner(turn.owner),
         threadId: turn.threadId,
         turnId,
-        agentSessionId,
+        launchId,
         requestId: context.requestId ?? null,
         userInputRequestId: randomUUID(),
       };
@@ -766,7 +766,7 @@ export class SimulatedTurnExecutor implements TurnExecutor, ExecutionBackend {
           backendLineage,
           backendVersion: null,
           identity: {
-            agentSessionId,
+            launchId,
             backendKind: 'openshell',
             backendSessionId,
             deploymentId: readDataRootLayoutMarker(this.coreDb.dataRoot).deploymentId,
@@ -894,7 +894,7 @@ export class SimulatedTurnExecutor implements TurnExecutor, ExecutionBackend {
           attemptId: backendSession.attemptId,
           acceptedAt: finalTimestamp,
           lineage: {
-            agentSessionId,
+            launchId,
             packageSnapshotId: environmentPackage.snapshotId,
             requestId: environmentPackage.scope.requestId,
             threadId: turn.threadId,
@@ -927,7 +927,7 @@ export class SimulatedTurnExecutor implements TurnExecutor, ExecutionBackend {
             toState: 'physical-cleaned',
           });
           await projectWorkerBackendCleanup(workspaceDb, {
-            agentSessionId,
+            launchId,
             backendSessionId,
             backendType: 'openshell',
             backendVersion: null,
@@ -1060,7 +1060,7 @@ export class SimulatedTurnExecutor implements TurnExecutor, ExecutionBackend {
   ): Promise<{ status: 'completed'; turn: ReturnType<FsStore['getTurnById']> }> {
     if (this.isTurnExecutionActive(session.turnId))
       throw new Error('Self-check closeout still has a live execution owner.');
-    this.activeTurnExecutions.set(session.turnId, session.agentSessionId);
+    this.activeTurnExecutions.set(session.turnId, session.launchId);
     try {
       if (!this.coreDb) throw new Error('Self-check recovery requires Core authority.');
       const turn = store.getTurnById(session.turnId);
@@ -1073,7 +1073,7 @@ export class SimulatedTurnExecutor implements TurnExecutor, ExecutionBackend {
         accepted: getWorkerControlAcceptedFinalStatus(
           { sqlite },
           {
-            agentSessionId: session.agentSessionId,
+            launchId: session.launchId,
             packageSnapshotId: session.packageSnapshotId,
             requestId: originalRequestId,
             threadId: session.threadId,
@@ -1163,7 +1163,7 @@ export class SimulatedTurnExecutor implements TurnExecutor, ExecutionBackend {
       workspaceId: workspaceIdForOwner(turnRecord.owner),
       threadId: turnRecord.threadId,
       turnId,
-      agentSessionId: launchId,
+      launchId: launchId,
       requestId: context.requestId,
       userInputRequestId: `ui_${turnId}`,
     };

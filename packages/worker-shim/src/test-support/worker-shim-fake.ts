@@ -55,7 +55,7 @@ function sameInterrupt(left: WorkerShimInterrupt, right: WorkerShimInterrupt): b
 function sameStart(left: WorkerShimStart, right: WorkerShimStart): boolean {
   return (
     left.adapterId === right.adapterId &&
-    left.agentSessionId === right.agentSessionId &&
+    left.launchId === right.launchId &&
     left.workSlotRef === right.workSlotRef &&
     left.resume?.locator === right.resume?.locator &&
     left.resume?.digest === right.resume?.digest

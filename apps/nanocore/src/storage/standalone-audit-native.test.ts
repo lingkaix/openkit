@@ -231,7 +231,7 @@ it.each(cases)(
       actor: { kind: 'user', id: f.userId },
       subject: null,
       agentId: null,
-      agentSessionId: null,
+      launchId: null,
       category: 'system',
       action: `${operation}.admit`,
       resource: `skill-candidate:${candidateId}`,

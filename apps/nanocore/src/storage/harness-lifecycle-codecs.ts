@@ -120,7 +120,7 @@ const harnessLifecycleInputSchema = z.discriminatedUnion('kind', [
       bindings: z.array(
         z
           .object({
-            agentSessionId: identity,
+            launchId: identity,
             harnessHandleId: identity,
             harnessInstanceId: identity,
             harnessBindingRef: identity,
@@ -143,7 +143,7 @@ const harnessLifecycleInputSchema = z.discriminatedUnion('kind', [
       successorAttemptId: identity.optional(),
       harnessBindingRef: identity,
       harnessInstanceId: identity,
-      agentSessionId: identity,
+      launchId: identity,
       harnessHandleId: identity,
       attemptId: identity,
       sandboxBindingRef: identity,
@@ -159,7 +159,7 @@ const harnessLifecycleInputSchema = z.discriminatedUnion('kind', [
       kind: z.literal('session-binding.initialize-check-versions'),
       harnessHandleId: identity,
       harnessInstanceId: identity,
-      agentSessionId: identity,
+      launchId: identity,
       expectedVersionsJson: z.string().nullable(),
       versions: z.array(RuntimeEnvCheckVersionInputSchema).nullable(),
     })
@@ -169,7 +169,7 @@ const harnessLifecycleInputSchema = z.discriminatedUnion('kind', [
       kind: z.literal('session-binding.append-check-version'),
       harnessHandleId: identity,
       harnessInstanceId: identity,
-      agentSessionId: identity,
+      launchId: identity,
       expectedVersionsJson: z.string(),
       version: RuntimeEnvCheckVersionInputSchema.refine((value) => value.targetPath !== undefined),
     })
@@ -245,7 +245,7 @@ const harnessLifecycleInputSchema = z.discriminatedUnion('kind', [
         .strict()
         .optional(),
       bindingCompatibilityKey: identity,
-      agentSessionId: identity,
+      launchId: identity,
       harnessHandleId: identity,
       effectiveSetupGeneration: z.number().int().nonnegative().safe(),
       harnessInstanceId: identity,

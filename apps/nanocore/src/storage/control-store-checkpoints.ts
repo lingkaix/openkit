@@ -6,7 +6,7 @@ import {
 import {
   type ActorRef,
   ActorRefSchema,
-  AgentSessionIdSchema,
+  LaunchIdSchema,
   StopReasonSchema,
   ThreadIdSchema,
   ThreadSchema,
@@ -87,7 +87,7 @@ export const ControlCheckpointCommandInputSchema = z.discriminatedUnion('kind', 
       kind: z.literal('bind'),
       ...scope,
       requestId: z.string().nullable(),
-      agentSessionId: AgentSessionIdSchema,
+      launchId: LaunchIdSchema,
       now: TimestampSchema,
     })
     .strict(),
@@ -278,7 +278,7 @@ export function resolveInterruptedWorkerRetryWorkspaceDecision(
   workspaceDb: WorkspaceDb,
   input: { readonly workspaceId: string; readonly threadId: string; readonly turnId: string },
   checkAttempt?: (
-    agentSessionId: string,
+    launchId: string,
     run: ReturnType<typeof readTurnSandboxRun>
   ) => Exclude<InterruptedWorkerRetryDecision['status'], 'eligible' | 'inspect-only'> | null
 ): InterruptedWorkerRetryDecision {
@@ -299,17 +299,16 @@ export function resolveInterruptedWorkerRetryWorkspaceDecision(
     return { status: 'recovery-required', checkpoint };
   }
 
-  const agentSessionId = checkpoint.workerSessionId;
-  if (!agentSessionId) return { status: 'recovery-required', checkpoint };
+  const launchId = checkpoint.workerSessionId;
+  if (!launchId) return { status: 'recovery-required', checkpoint };
   let run: ReturnType<typeof readTurnSandboxRun>;
   try {
     run = readTurnSandboxRun(workspaceDb.sqlite, input);
-    if (run && run.launch.launchId !== agentSessionId)
-      return { status: 'recovery-required', checkpoint };
+    if (run && run.launch.launchId !== launchId) return { status: 'recovery-required', checkpoint };
   } catch {
     return { status: 'recovery-required', checkpoint };
   }
-  const coreStatus = checkAttempt?.(agentSessionId, run);
+  const coreStatus = checkAttempt?.(launchId, run);
   if (coreStatus) return { status: coreStatus, checkpoint };
 
   if (
@@ -540,7 +539,7 @@ export function bindWorkerCheckpointSession(
     readonly threadId: string;
     readonly turnId: string;
     readonly requestId: string | null;
-    readonly agentSessionId: string;
+    readonly launchId: string;
     readonly authorityActor: ActorRef;
     readonly now?: () => string;
   }
@@ -551,14 +550,14 @@ export function bindWorkerCheckpointSession(
     checkpoint.requestId !== input.requestId ||
     checkpoint.stopReason !== null ||
     !['preparing', 'running_worker'].includes(checkpoint.stage) ||
-    (checkpoint.workerSessionId !== null && checkpoint.workerSessionId !== input.agentSessionId)
+    (checkpoint.workerSessionId !== null && checkpoint.workerSessionId !== input.launchId)
   )
     throw new TurnStartValidationError(
       'recovery_required',
       'Prepared session contradicts its exact checkpoint.',
       409
     );
-  if (checkpoint.workerSessionId === input.agentSessionId && checkpoint.stage === 'running_worker')
+  if (checkpoint.workerSessionId === input.launchId && checkpoint.stage === 'running_worker')
     return true;
   updateWorkerCheckpoint(db, {
     authorityActor: input.authorityActor,
@@ -566,7 +565,7 @@ export function bindWorkerCheckpointSession(
     threadId: input.threadId,
     turnId: input.turnId,
     stage: 'running_worker',
-    workerSessionId: input.agentSessionId,
+    workerSessionId: input.launchId,
     ...(input.now ? { now: input.now } : {}),
   });
   return true;

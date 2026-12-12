@@ -139,7 +139,7 @@ describe('real native child environment through Harness', () => {
           sequence: sequence++,
         });
       const selector = (id: string) => ({
-        agentSessionId: id,
+        launchId: id,
         harnessHandleId: `binding-${id}`,
       });
       const open = async (id: string, values: Record<string, string>) => {
@@ -156,7 +156,7 @@ describe('real native child environment through Harness', () => {
           packagePath,
           JSON.stringify({
             scope: {
-              agentSessionId: id,
+              launchId: id,
               threadId,
               workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
               turnId,

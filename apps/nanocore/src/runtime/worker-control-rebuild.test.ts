@@ -38,8 +38,8 @@ import { openNanoHostTestOwner } from '../test-support/nanohost-owner.js';
 import { submitTestNanoHostWorkerLease } from '../test-support/nanohost-worker-lease.js';
 import { createTestQueueEntry } from '../test-support/scheduler-admissions.js';
 import { disposeTestStore } from '../test-support/store.js';
-import { materializeRuntimeImage } from '../worker-environments/worker-environment-preparation.js';
 import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
+import { materializeRuntimeImage } from '../worker-environments/worker-environment-preparation.js';
 import { recordAgentEnvironmentPackageSnapshot } from './aep-snapshot-ledger.js';
 import { resolveAgentEnvironmentPackage } from './agent-environment.js';
 import {
@@ -134,7 +134,7 @@ async function createRestorableWorkerControlFixture(
     /** Exact trigger actor stored on the originating admission. */
     readonly admissionTriggerActor?: ActorRef;
     /** AgentSession stored on the attempt instead of the AEP lineage. */
-    readonly attemptAgentSessionId?: string;
+    readonly attemptLaunchId?: string;
     /** Whether to persist the owning AEP snapshot. */
     readonly recordSnapshot?: boolean;
   } = {}
@@ -195,7 +195,7 @@ async function createRestorableWorkerControlFixture(
       agentSetup,
       coreDb,
       readNanoHostEnvironment: nanoHost.storage.owner.read,
-      agentSessionId: 'as_00000000-0000-71b5-9df2-90c10d27f16c',
+      launchId: 'as_00000000-0000-71b5-9df2-90c10d27f16c',
       backend: {
         kind: 'openshell',
       },
@@ -256,7 +256,7 @@ async function createRestorableWorkerControlFixture(
     entry,
     sandboxBindingRef,
     {
-      agentSessionId: options.attemptAgentSessionId ?? environmentPackage.scope.agentSessionId,
+      launchId: options.attemptLaunchId ?? environmentPackage.scope.launchId,
       packageSnapshotId: environmentPackage.snapshotId,
       workerCapabilityTokenHash: hashWorkerRouteToken(workerCapabilityToken),
       workerControlTokenHash: hashWorkerRouteToken(workerControlToken),
@@ -326,7 +326,7 @@ describe('worker control gateway restart hydration', () => {
   it('ignores damaged historical heartbeat snapshots without changing their retained bytes', async () => {
     const fixture = await createRestorableWorkerControlFixture();
     const lineage = {
-      agentSessionId: fixture.environmentPackage.scope.agentSessionId,
+      launchId: fixture.environmentPackage.scope.launchId,
       packageSnapshotId: fixture.environmentPackage.snapshotId,
       requestId: fixture.environmentPackage.scope.requestId,
       threadId: fixture.environmentPackage.scope.threadId,
@@ -384,7 +384,7 @@ describe('worker control gateway restart hydration', () => {
     const fixture = await createRestorableWorkerControlFixture();
     const { snapshotId, scope } = fixture.environmentPackage;
     const lineage = {
-      agentSessionId: scope.agentSessionId,
+      launchId: scope.launchId,
       packageSnapshotId: snapshotId,
       requestId: scope.requestId,
       threadId: scope.threadId,
@@ -438,7 +438,7 @@ describe('worker control gateway restart hydration', () => {
   it('fails closed when the durable AEP snapshot is missing or mismatched', async () => {
     for (const options of [
       { recordSnapshot: false },
-      { attemptAgentSessionId: 'as_00000000-0000-7862-ab63-7b3f305baefa' },
+      { attemptLaunchId: 'as_00000000-0000-7862-ab63-7b3f305baefa' },
       { admissionRequestId: 'req_wrong_owner' },
       {
         admissionTriggerActor: {
@@ -555,7 +555,7 @@ async function createClosedPredecessorFixture(
   const resolvePackage = async (
     workspaceId: string,
     threadId: string,
-    agentSessionId: string,
+    launchId: string,
     requestId: string
   ) => {
     const turn = await store.createTurn(workspaceId, threadId, 'Isolate closed replay', {
@@ -568,7 +568,7 @@ async function createClosedPredecessorFixture(
         agentSetup,
         coreDb,
         readNanoHostEnvironment: storage.value.owner.read,
-        agentSessionId,
+        launchId,
         backend: { kind: 'openshell' },
         createdAt: at(-6_000),
         requestId,
@@ -612,7 +612,7 @@ async function createClosedPredecessorFixture(
     ...owner,
     attemptId: testEntityId('attempt', `restore-isolation-${owner.name}`),
     lineage: {
-      agentSessionId: owner.environmentPackage.scope.agentSessionId,
+      launchId: owner.environmentPackage.scope.launchId,
       packageSnapshotId: owner.environmentPackage.snapshotId,
       requestId: owner.environmentPackage.scope.requestId,
       threadId: owner.environmentPackage.scope.threadId,
@@ -650,7 +650,7 @@ async function createClosedPredecessorFixture(
       entry,
       `lease-binding:restore-isolation-${owner.name}`,
       {
-        agentSessionId: environmentPackage.scope.agentSessionId,
+        launchId: environmentPackage.scope.launchId,
         packageSnapshotId: environmentPackage.snapshotId,
         workerCapabilityTokenHash: hashWorkerRouteToken(capability),
         workerControlTokenHash: hashWorkerRouteToken(control),
@@ -706,7 +706,7 @@ async function createClosedPredecessorFixture(
     'workspaces',
     DEMO_WORKSPACE_ID,
     'runtime/agent-sessions',
-    predecessor.lineage.agentSessionId,
+    predecessor.lineage.launchId,
     'aep-snapshots',
     `${predecessor.lineage.packageSnapshotId}.json`
   );

@@ -595,7 +595,7 @@ function exactEvent(
     itemId: null,
     capabilityCallId: null,
     agentId: null,
-    agentSessionId: null,
+    launchId: null,
     subject: null,
     resourceRevision: null,
     errorCode: null,

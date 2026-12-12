@@ -332,7 +332,7 @@ describe('TB1 independent Thread-scoped behavior', () => {
       try {
         db.pragma('foreign_keys = ON');
         const insert = db.prepare(
-          'INSERT INTO control_turns(id,thread_id,agent_session_id,status,schema_version,revision,record_json) VALUES(?,?,NULL,?,1,1,?)'
+          'INSERT INTO control_turns(id,thread_id,launch_id,status,schema_version,revision,record_json) VALUES(?,?,NULL,?,1,1,?)'
         );
         db.transaction(() => {
           for (const [index, entry] of threads.entries()) {

@@ -113,7 +113,7 @@ async function readPrivateLoginRequest(request: Request) {
 export interface HarnessLoginContext {
   readonly workspaceId: string;
   readonly threadId: string;
-  readonly agentSessionId: string;
+  readonly launchId: string;
   readonly harnessHandleId: string;
   readonly packageSnapshotId: string;
   readonly turnId: string;
@@ -194,7 +194,7 @@ export async function authenticateHarnessLoginRequest(input: {
   const parsedContext = HarnessLoginContextSchema.safeParse({
     workspaceId: request.workspaceId,
     threadId: request.threadId,
-    agentSessionId: request.agentSessionId,
+    launchId: request.launchId,
     harnessHandleId: request.harnessHandleId,
     packageSnapshotId: request.packageSnapshotId,
     turnId: request.turnId,
@@ -215,7 +215,7 @@ export async function authenticateHarnessLoginRequest(input: {
       pkg.scope.workspaceId !== context.workspaceId ||
       pkg.scope.threadId !== context.threadId ||
       pkg.scope.turnId !== context.turnId ||
-      pkg.scope.agentSessionId !== context.agentSessionId
+      pkg.scope.launchId !== context.launchId
     )
       return unavailable();
     requireHarnessLoginBinding(input.coreDb, context, input.now?.() ?? new Date().toISOString());
@@ -251,7 +251,7 @@ function readHarnessLoginBinding(
 ): string | null {
   const row = drizzle(sqlite).get(sql`SELECT b.schema_version AS schemaVersion,
   h.schema_version AS harnessVersion,
-  b.agent_session_id AS agentSessionId, b.workspace_id AS workspaceId, b.thread_id AS threadId,
+  b.launch_id AS launchId, b.workspace_id AS workspaceId, b.thread_id AS threadId,
   b.participant_state AS participantState, b.occupied_turn_id AS turnId, b.occupied_attempt_id AS leaseId,
   b.next_turn_sequence AS nextSequence, b.cleanup_state AS bindingCleanup,
   h.lifecycle_state AS harnessState, h.drain_state AS harnessDrain,
@@ -267,7 +267,7 @@ function readHarnessLoginBinding(
     | {
         schemaVersion: number;
         harnessVersion: number;
-        agentSessionId: string;
+        launchId: string;
         workspaceId: string;
         threadId: string;
         participantState: string | null;
@@ -294,7 +294,7 @@ function readHarnessLoginBinding(
     readRetainedV1({ schemaVersion }, () => null);
   const target = getNanoHostRuntimeTarget({ sqlite }, row.targetId);
   if (
-    row.agentSessionId !== input.agentSessionId ||
+    row.launchId !== input.launchId ||
     row.workspaceId !== input.workspaceId ||
     row.threadId !== input.threadId ||
     row.harnessState !== 'open' ||
@@ -332,7 +332,7 @@ function readHarnessLoginBinding(
     const command: unknown = JSON.parse(row.command);
     if (!command || typeof command !== 'object' || Array.isArray(command)) return null;
     for (const [key, expected] of Object.entries({
-      agentSessionId: input.agentSessionId,
+      launchId: input.launchId,
       harnessHandleId: input.harnessHandleId,
       workspaceId: input.workspaceId,
       threadId: input.threadId,

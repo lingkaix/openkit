@@ -2391,7 +2391,7 @@ async fn poll_effect_command_once(
                 "purpose",
                 "submissionRequestId",
                 "turnId",
-                "agentSessionId",
+                "launchId",
             ],
             RuntimeEffectKind::InspectImage => &["imageDigest", "requestId"],
             RuntimeEffectKind::InspectStorage | RuntimeEffectKind::PurgeStorage => {

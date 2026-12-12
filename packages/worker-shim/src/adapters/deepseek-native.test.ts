@@ -1056,7 +1056,7 @@ async function open(
   capabilityBaseUrl = 'http://127.0.0.1:9'
 ): Promise<WorkerResidentSession> {
   const input: WorkerResidentOpenInput = {
-    agentSessionId: 'native-test',
+    launchId: 'native-test',
     controlRoot: control,
     stateRoot: state,
     resumeReference,

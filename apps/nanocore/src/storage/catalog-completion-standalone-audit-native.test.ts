@@ -365,7 +365,7 @@ function completedPrefix(f: Awaited<ReturnType<typeof fixture>>) {
     actor: { kind: 'user', id: f.userId },
     subject: null,
     agentId: null,
-    agentSessionId: null,
+    launchId: null,
     category: 'system',
     action: f.action,
     resource: `skill-candidate:${candidate.id}`,

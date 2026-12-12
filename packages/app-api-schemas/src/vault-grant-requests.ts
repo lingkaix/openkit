@@ -1,5 +1,5 @@
 import {
-  AgentSessionIdSchema,
+  LaunchIdSchema,
   PendingRequestClaimSchema,
   PendingRequestDispositionSchema,
   PendingRequestEndingSchema,
@@ -87,7 +87,7 @@ export const VaultGrantRequestViewSchema = z
     responsibleUserId: UserIdSchema,
     requesterKind: z.enum(['person', 'worker']),
     agentId: z.string().nullable(),
-    agentSessionId: AgentSessionIdSchema.nullable(),
+    launchId: LaunchIdSchema.nullable(),
     terms: VaultGrantRequestTermsSchema,
     state: PendingRequestStateSchema,
     resolution: PendingRequestResolutionSchema.nullable(),

@@ -66,7 +66,7 @@ async function fixture() {
       workspaceId,
       threadId,
       turnId: turn.id,
-      agentSessionId: 'unused',
+      launchId: 'unused',
       packageSnapshotId: 'unused',
     },
   };

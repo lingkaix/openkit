@@ -70,7 +70,7 @@ async function fixture(capture = false, drain = true, idle = false) {
   const workspaceId = testEntityId('ws', 'restore-workspace');
   const threadId = testEntityId('th', 'restore-thread');
   const turnId = testEntityId('tu', 'restore-turn');
-  const agentSessionId = testEntityId('as', 'restore-session');
+  const launchId = testEntityId('as', 'restore-session');
   const attemptId = testEntityId('attempt', 'restore-attempt');
   recordWorkspaceOwnerMembership({ coreDb: db, workspaceId, ownerUserId });
   const target = await recordTestNativeRuntimeTarget(db, 'restore-target', {
@@ -112,7 +112,7 @@ async function fixture(capture = false, drain = true, idle = false) {
   recordTestExecutionAttempt(db, {
     entry,
     attemptId,
-    agentSessionId,
+    launchId,
     inputRef: packageSnapshotId,
     bindingRef: sandboxBindingRef,
     sessionCompatibilityKey: 'b'.repeat(64),
@@ -122,7 +122,7 @@ async function fixture(capture = false, drain = true, idle = false) {
   const backendSessionId = nanoHostBackendSessionId(sandboxRuntimeId, packageSnapshotId);
   const anchor = await recordWorkerBackendSessionMaterializing(db, {
     identity: {
-      agentSessionId,
+      launchId,
       backendKind: 'nanohost',
       backendSessionId,
       deploymentId: target.deploymentId,
@@ -172,7 +172,7 @@ async function fixture(capture = false, drain = true, idle = false) {
       {
         deploymentId: target.deploymentId,
         runtimeTargetId: target.targetId,
-        agentSessionId,
+        launchId,
         workspaceId,
         threadId,
         responsibleUserId: ownerUserId,
@@ -197,7 +197,7 @@ async function fixture(capture = false, drain = true, idle = false) {
         workspaceId,
         threadId,
         turnId,
-        agentSessionId,
+        launchId,
         packageSnapshotId,
         sandboxId,
         collectionId: `release-${createHash('sha256').update(packageSnapshotId).digest('hex')}`,
@@ -237,7 +237,7 @@ async function fixture(capture = false, drain = true, idle = false) {
   });
   expect(closed).toMatchObject({ phase: 'closed', operationId: null, disposition: 'not_accepted' });
   const successorTurnId = testEntityId('tu', 'restore-successor-turn');
-  const successorAgentSessionId = testEntityId('as', 'restore-successor-session');
+  const successorLaunchId = testEntityId('as', 'restore-successor-session');
   const successorAttemptId = testEntityId('attempt', 'restore-successor-attempt');
   const successorEntry = createSchedulerAdmissionEntry(db, {
     backendId: 'nanohost',
@@ -258,7 +258,7 @@ async function fixture(capture = false, drain = true, idle = false) {
   recordTestExecutionAttempt(db, {
     entry: successorEntry,
     attemptId: successorAttemptId,
-    agentSessionId: successorAgentSessionId,
+    launchId: successorLaunchId,
     inputRef: packageSnapshotId,
     bindingRef: `attempt-binding:${successorAttemptId}`,
     retirementSelection: {
@@ -268,7 +268,7 @@ async function fixture(capture = false, drain = true, idle = false) {
       workspaceId,
       threadId,
       turnId: successorTurnId,
-      agentSessionId: successorAgentSessionId,
+      launchId: successorLaunchId,
       packageSnapshotId,
       agentId: 'restore-agent',
       workSlotRef: workerStorageDefaultWorkSlotRef(workspaceId, threadId),
@@ -302,7 +302,7 @@ async function fixture(capture = false, drain = true, idle = false) {
   if (idle)
     await openNanoHostHarnessHandle(owner, {
       bindingCompatibilityKey: 'b'.repeat(64),
-      agentSessionId,
+      launchId,
       harnessHandleId: 'restore-session-binding',
       effectiveSetupGeneration: 1,
       harnessInstanceId: 'restore-harness',
@@ -313,7 +313,7 @@ async function fixture(capture = false, drain = true, idle = false) {
   const idleClaim = {
     harnessInstanceId: 'restore-harness',
     harnessBindingRef: 'restore-harness-binding',
-    agentSessionId,
+    launchId,
     harnessHandleId: 'restore-session-binding',
     attemptId,
     sandboxBindingRef,
@@ -464,7 +464,7 @@ it.each(['sandbox', 'sessions'] as const)(
             changed === 'sessions'
               ? [
                   {
-                    agentSessionId: testEntityId('as', 'stale-drain-session'),
+                    launchId: testEntityId('as', 'stale-drain-session'),
                     harnessHandleId: 'stale-drain-binding',
                     harnessInstanceId: 'restore-harness',
                     harnessBindingRef: 'restore-harness-binding',
@@ -554,7 +554,7 @@ it('refuses whole-Sandbox drain when the successor attempt lacks its durable B09
   const ownerUserId = ensureLocalUser(f.db);
   const threadId = testEntityId('th', 'missing-b09-selection-thread');
   const turnId = testEntityId('tu', 'missing-b09-selection-turn');
-  const agentSessionId = testEntityId('as', 'missing-b09-selection-session');
+  const launchId = testEntityId('as', 'missing-b09-selection-session');
   const attemptId = testEntityId('attempt', 'missing-b09-selection-attempt');
   f.db.sqlite.pragma('query_only = OFF');
   const entry = createSchedulerAdmissionEntry(f.db, {
@@ -572,7 +572,7 @@ it('refuses whole-Sandbox drain when the successor attempt lacks its durable B09
   recordTestExecutionAttempt(f.db, {
     entry,
     attemptId,
-    agentSessionId,
+    launchId,
     inputRef: f.claim.incoming.packageSnapshotId,
     bindingRef: `attempt-binding:${attemptId}`,
     now: () => timestamp,

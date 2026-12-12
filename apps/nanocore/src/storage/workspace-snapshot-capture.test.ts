@@ -1680,12 +1680,12 @@ describe('C-a additional owner families', () => {
       triggerActor: { kind: 'user', id: f.ownerId },
     });
     const attemptId = allocateEntityId('attempt');
-    const agentSessionId = allocateEntityId('as');
+    const launchId = allocateEntityId('as');
     const now = () => new Date().toISOString();
     const attempt = recordTestExecutionAttempt(f.coreDb, {
       entry,
       attemptId,
-      agentSessionId,
+      launchId,
       inputRef: 'aepsnap_cleanup_fixture',
       bindingRef: 'lease-binding:cleanup-fixture',
       sessionCompatibilityKey: 'cleanup-fixture',
@@ -1729,7 +1729,7 @@ describe('C-a additional owner families', () => {
           },
           backendVersion: 'fixture',
           identity: {
-            agentSessionId,
+            launchId,
             backendKind: 'openshell',
             backendSessionId: 'snapshot-cleanup-session',
             deploymentId,
@@ -1761,7 +1761,7 @@ describe('C-a additional owner families', () => {
         expect.objectContaining({
           kind: 'worker-residency',
           reason: 'cleanup-unproved',
-          reference: { agentSessionId },
+          reference: { launchId },
         }),
       ])
     );

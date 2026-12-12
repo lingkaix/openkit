@@ -77,10 +77,10 @@ describe('dispatchLogicalModel member selection', () => {
         id: 'agent_builder',
         responsibleUserId: 'usr_00000000-0000-7000-8000-000000000001',
       } as const;
-      const agentSessionId = 'as_00000000-0000-7000-8000-000000000001';
+      const launchId = 'as_00000000-0000-7000-8000-000000000001';
       const call = await startCapabilityCall({
         authorityActor,
-        agentSessionId,
+        launchId,
         capabilityId: 'llm.responses',
         family: 'llm',
         operation: 'responses',
@@ -102,7 +102,7 @@ describe('dispatchLogicalModel member selection', () => {
       ).resolves.toBe('done');
       expect(resolveGatewayProvider).toHaveBeenCalledExactlyOnceWith('ready', 'model', {
         actor: authorityActor,
-        agentSessionId,
+        launchId,
         capabilityCallId: call.id,
         consumerWorkspaceId: workspaceId,
       });

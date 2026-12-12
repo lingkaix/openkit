@@ -571,7 +571,7 @@ async function preparedMaterial(
     executorKind: 'worker',
     agentId: agentSetup.manifest.id,
   });
-  const agentSessionId = allocateEntityId('as');
+  const launchId = allocateEntityId('as');
   const timestamp = queued.startedAt!;
   const now = () => timestamp;
   const target = await transitionTestNativeRuntimeTargetFields('allocate', f.coreDb, {
@@ -606,8 +606,8 @@ async function preparedMaterial(
   recordTestExecutionAttempt(f.coreDb, {
     entry,
     attemptId,
-    agentSessionId,
-    inputRef: `aepsnap_${queued.id}_${agentSessionId}`,
+    launchId,
+    inputRef: `aepsnap_${queued.id}_${launchId}`,
     bindingRef,
     sessionCompatibilityKey: 'fixture-context',
     now,
@@ -636,7 +636,7 @@ async function preparedMaterial(
     f.store,
     checkpoint,
     {
-      agentSessionId,
+      launchId,
       workerRequest,
       requestId,
       workspaceId: f.workspace.id,
@@ -648,7 +648,7 @@ async function preparedMaterial(
   const resolvedPackage = await resolveAgentEnvironmentPackage({
     coreDb: f.coreDb,
     agentSetup,
-    agentSessionId,
+    launchId,
     triggerActor: actor,
     backend: { kind: 'openshell' },
     createdAt: timestamp,
@@ -663,7 +663,7 @@ async function preparedMaterial(
     ...resolvedPackage,
     scope: { ...resolvedPackage.scope, itemId: deriveEntityId('it', ['task-user', queued.id]) },
   };
-  const turn = admitTestWorkerTurn(f.store, queued, agentSessionId, {
+  const turn = admitTestWorkerTurn(f.store, queued, launchId, {
     attemptId,
     environmentPackageSnapshotId: environmentPackage.snapshotId,
   });
@@ -683,13 +683,13 @@ async function preparedMaterial(
   const backendSessionId = allocateEntityId('sbxi');
   await recordWorkerBackendSessionMaterializing(f.coreDb, {
     identity: {
-      agentSessionId,
+      launchId,
       backendKind: 'openshell',
       backendSessionId,
       deploymentId: 'fixture-deployment',
       packageSnapshotId: environmentPackage.snapshotId,
       runtimeTargetId: 'fixture-target',
-      stagingDirectoryRef: `staging/${agentSessionId}`,
+      stagingDirectoryRef: `staging/${launchId}`,
       transientProviderInstanceId: null,
     },
     backendVersion: '1.0.0',
@@ -774,17 +774,17 @@ it('refuses first strict S39 acceptance until its original native backend handof
     authorities.readAgentEnvironmentPackage(
       f.workspace.id,
       p.environmentPackage.snapshotId,
-      p.environmentPackage.scope.agentSessionId
+      p.environmentPackage.scope.launchId
     )
   ).toMatchObject({
     snapshotId: p.environmentPackage.snapshotId,
-    scope: { agentSessionId: p.environmentPackage.scope.agentSessionId, turnId: p.turn.id },
+    scope: { launchId: p.environmentPackage.scope.launchId, turnId: p.turn.id },
   });
   expect(
     authorities.readBackendHandoff(
       f.workspace.id,
       p.environmentPackage.snapshotId,
-      p.environmentPackage.scope.agentSessionId
+      p.environmentPackage.scope.launchId
     )
   ).toBeNull();
   const tracePath = join(
@@ -809,7 +809,7 @@ it('refuses first strict S39 acceptance until its original native backend handof
   const accepted = await p.accept();
   expect(p.verify()).toEqual(accepted);
   expect(accepted).toMatchObject({
-    agentSessionId: p.environmentPackage.scope.agentSessionId,
+    launchId: p.environmentPackage.scope.launchId,
     packageSnapshotId: p.environmentPackage.snapshotId,
     materialSelections: [{ materialId: p.materialId, revisionId: p.revisionId }],
   });
@@ -1071,7 +1071,7 @@ it('recomputes schema impact when the selected launch AEP goes missing', async (
     liveAuthorities.readAgentEnvironmentPackage(
       f.workspace.id,
       accepted.packageSnapshotId,
-      accepted.agentSessionId
+      accepted.launchId
     );
   expect(namedAep()).toMatchObject({ snapshotId: accepted.packageSnapshotId });
   const projection = () =>
@@ -1087,7 +1087,7 @@ it('recomputes schema impact when the selected launch AEP goes missing', async (
 
   const originalAepPath = join(
     agentSessionsRoot(f.db),
-    accepted.agentSessionId,
+    accepted.launchId,
     'aep-snapshots',
     `${accepted.packageSnapshotId}.json`
   );

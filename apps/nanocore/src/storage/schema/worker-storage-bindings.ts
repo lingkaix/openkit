@@ -85,7 +85,7 @@ export const workerStorageContributors = sqliteTable(
     /** Contributing Thread. */
     threadId: text('thread_id').notNull(),
     /** Only the contributor that reserved this generation carries its creator session. */
-    reservationAgentSessionId: text('reservation_agent_session_id'),
+    reservationLaunchId: text('reservation_launch_id'),
     /** Optional contributing Goal. */
     goalId: text('goal_id'),
     /** Optional contributing Task. */
@@ -100,7 +100,7 @@ export const workerStorageContributors = sqliteTable(
   (table) => [
     uniqueIndex('worker_storage_contributors_reservation_idx')
       .on(table.storageRef, table.attachmentGeneration)
-      .where(sql`${table.reservationAgentSessionId} IS NOT NULL`),
+      .where(sql`${table.reservationLaunchId} IS NOT NULL`),
     index('worker_storage_contributors_generation_idx').on(
       table.storageRef,
       table.attachmentGeneration

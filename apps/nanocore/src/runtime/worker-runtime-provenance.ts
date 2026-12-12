@@ -453,7 +453,7 @@ export async function prepareWorkerRuntimeProvenance(
         bundle.workspaceId !== lineage.workspaceId ||
         bundle.threadId !== lineage.threadId ||
         bundle.turnId !== lineage.turnId ||
-        bundle.agentSessionId !== lineage.agentSessionId
+        bundle.launchId !== lineage.launchId
     )
   )
     throw new OperationError('conflict', 'Runtime provenance replay conflict.', 409);
@@ -660,7 +660,7 @@ export async function prepareWorkerRuntimeProvenance(
       (call) =>
         call.threadId === lineage.threadId &&
         call.turnId === lineage.turnId &&
-        call.agentSessionId === lineage.agentSessionId &&
+        call.launchId === lineage.launchId &&
         call.runtimeOriginRef !== null &&
         runtimeOriginRefs.has(call.runtimeOriginRef)
     ).length;
@@ -714,7 +714,7 @@ export async function prepareWorkerRuntimeProvenance(
         threadId: lineage.threadId,
         goalId: null,
         turnId: lineage.turnId,
-        agentSessionId: lineage.agentSessionId,
+        launchId: lineage.launchId,
         backendType: input.backend.kind,
         sourceKind: 'worker-runtime-provenance-raw',
         summary,
@@ -737,7 +737,7 @@ export async function prepareWorkerRuntimeProvenance(
             threadId: lineage.threadId,
             goalId: null,
             turnId: lineage.turnId,
-            agentSessionId: lineage.agentSessionId,
+            launchId: lineage.launchId,
             backendType: input.backend.kind,
             sourceKind: 'worker-runtime-provenance-index',
             summary,
@@ -754,7 +754,7 @@ export async function prepareWorkerRuntimeProvenance(
           }
         : null,
       runtimeEvidence: {
-        agentSessionId: lineage.agentSessionId,
+        launchId: lineage.launchId,
         backendType: input.backend.kind,
         backendVersion: input.backend.version,
         collectedAt: recordedAt,
@@ -1354,7 +1354,7 @@ function assertWorkspaceOwnership(input: ImportWorkerRuntimeProvenanceInput): vo
 /** Builds authoritative worker lineage from the owning Agent Environment Package. */
 function lineageFromPackage(environmentPackage: AgentEnvironmentPackage): WorkerLineage {
   return {
-    agentSessionId: environmentPackage.scope.agentSessionId,
+    launchId: environmentPackage.scope.launchId,
     packageSnapshotId: environmentPackage.snapshotId,
     requestId: environmentPackage.scope.requestId ?? null,
     threadId: environmentPackage.scope.threadId,

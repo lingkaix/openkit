@@ -7,10 +7,10 @@ import { resolveWorkspaceMcpServer } from '@openkit/config-schema';
 import {
   AccessTokenIdSchema,
   type ActorRef,
-  AgentSessionIdSchema,
   allocateEntityId,
   canonicalJsonText,
   isSealedTurnTerminal,
+  LaunchIdSchema,
   responsibleUserIdForActor,
   ThreadIdSchema,
   TurnIdSchema,
@@ -136,7 +136,7 @@ const OriginSchema = z.discriminatedUnion('kind', [
           workspaceId: WorkspaceIdSchema,
           threadId: ThreadIdSchema,
           turnId: TurnIdSchema,
-          agentSessionId: AgentSessionIdSchema,
+          launchId: LaunchIdSchema,
           packageSnapshotId: z.string(),
         })
         .strict(),
@@ -332,7 +332,7 @@ function assertRequestSelection(
     const record = findNamedAgentEnvironmentPackageSnapshot(
       db,
       workspaceId,
-      origin.lineage.agentSessionId,
+      origin.lineage.launchId,
       origin.lineage.packageSnapshotId
     );
     const snapshot = record?.snapshot;
@@ -341,7 +341,7 @@ function assertRequestSelection(
       snapshot.scope.workspaceId !== workspaceId ||
       snapshot.scope.threadId !== origin.lineage.threadId ||
       snapshot.scope.turnId !== origin.lineage.turnId ||
-      snapshot.scope.agentSessionId !== origin.lineage.agentSessionId ||
+      snapshot.scope.launchId !== origin.lineage.launchId ||
       snapshot.agent.agentId !== dependencies.store!.getTurnById(origin.lineage.turnId).agentId ||
       canonicalJsonText(snapshot.scope.triggerActor) !== canonicalJsonText(origin.actor)
     )
@@ -421,7 +421,7 @@ function currentRequester(dependencies: Dependencies, record: PendingRequestReco
           kind: 'agent' as const,
           userId: actorId,
           agentId: turn.agentId,
-          processId: origin.lineage.agentSessionId,
+          processId: origin.lineage.launchId,
         }
       : undefined;
   const authorized =
@@ -473,8 +473,8 @@ function currentRequester(dependencies: Dependencies, record: PendingRequestReco
       workspaceIdForOwner(turn.owner) !== record.workspaceId ||
       turn.threadId !== record.threadId ||
       turn.agentId !== record.agentId ||
-      store.getTurnLineage(turn)?.launchId !== record.agentSessionId ||
-      record.agentSessionId !== origin.lineage.agentSessionId
+      store.getTurnLineage(turn)?.launchId !== record.launchId ||
+      record.launchId !== origin.lineage.launchId
     )
       throw new PendingRequestCommandError(
         'recovery_required',
@@ -589,7 +589,7 @@ function view(
     responsibleUserId: record.responsibleUserId,
     requesterKind: record.requesterKind as 'person' | 'worker',
     agentId: record.agentId,
-    agentSessionId: record.agentSessionId,
+    launchId: record.launchId,
     terms: intent.terms,
     state: record.state,
     resolution: record.resolution,
@@ -686,7 +686,7 @@ export function createVaultGrantRequestImplementations(
                 workspaceId: context.lineage.workspaceId,
                 threadId: context.lineage.threadId,
                 turnId: context.lineage.turnId,
-                agentSessionId: context.lineage.agentSessionId,
+                launchId: context.lineage.launchId,
                 packageSnapshotId: context.lineage.packageSnapshotId,
               },
             }
@@ -763,7 +763,7 @@ export function createVaultGrantRequestImplementations(
           (!turn ||
             workspaceIdForOwner(turn.owner) !== input.workspaceId ||
             turn.threadId !== input.threadId ||
-            launchForTurn(db.sqlite, turn) !== context.lineage.agentSessionId ||
+            launchForTurn(db.sqlite, turn) !== context.lineage.launchId ||
             !turn.agentId ||
             isSealedTurnTerminal(turn.status))
         )
@@ -795,7 +795,7 @@ export function createVaultGrantRequestImplementations(
           kind: 'approval' as const,
           requesterKind: worker ? ('worker' as const) : ('person' as const),
           agentId: turn?.agentId ?? null,
-          agentSessionId: worker ? context.lineage.agentSessionId : null,
+          launchId: worker ? context.lineage.launchId : null,
           responsibleUserId,
           governedIntent: intent,
           approval: {
@@ -1017,7 +1017,7 @@ export function createVaultGrantRequestImplementations(
                 lifetime: terms.lifetime,
                 allowedInjectionPaths: [terms.injectionPath],
                 targetAgentId: terms.targetAgentId ?? null,
-                targetAgentSessionId: terms.targetAgentSessionId ?? null,
+                targetLaunchId: terms.targetLaunchId ?? null,
                 targetCapabilityId: terms.targetCapabilityId ?? null,
                 expiresAt: terms.expiresAt ?? null,
                 subjectSummary: 'Reviewed credential-use request',

@@ -72,7 +72,7 @@ export function readTaskSteerState(
               sqlite
             ).get(sql`SELECT h.schema_version AS version,h.operation,h.operation_state AS state,
           h.command_body_json AS command,h.result_json AS result,
-          b.occupied_attempt_id AS attempt,b.harness_handle_id AS binding,b.agent_session_id AS session,
+          b.occupied_attempt_id AS attempt,b.harness_handle_id AS binding,b.launch_id AS session,
           b.next_turn_sequence AS sequence
           FROM harness_residency b
           JOIN harness_instance_records h ON h.harness_instance_id=b.harness_instance_id
@@ -114,8 +114,8 @@ export function readTaskSteerState(
             attempt.workspaceId === workspaceId &&
             attempt.threadId === threadId &&
             attempt.turnId === item.turnId &&
-            attempt.agentSessionId === row.session &&
-            command.agentSessionId === row.session &&
+            attempt.launchId === row.session &&
+            command.launchId === row.session &&
             command.harnessHandleId === row.binding &&
             command.leaseId === row.attempt &&
             command.packageSnapshotId === attempt.inputRef &&

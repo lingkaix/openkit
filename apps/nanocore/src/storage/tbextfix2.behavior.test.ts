@@ -120,11 +120,11 @@ async function liveWorkerFixture() {
     undefined,
     { turnId, status: 'pending', agentId: manifest.id, executorKind: 'worker' }
   );
-  const agentSessionId = allocateEntityId('as');
+  const launchId = allocateEntityId('as');
   admitted = await native.admitTurn(entry, {
     attemptId: testEntityId('attempt', `tbextfix2-${turnId}`),
-    agentSessionId,
-    candidateAgentSessionId: agentSessionId,
+    launchId,
+    candidateLaunchId: launchId,
   });
   const app = createAppWithLocalIdentity({
     coreDb: f.coreDb,
@@ -138,7 +138,7 @@ async function liveWorkerFixture() {
     turnExecutor: native.executor,
     nanoHostStorage,
   });
-  return { ...f, app, turnId, agentSessionId };
+  return { ...f, app, turnId, launchId };
 }
 
 describe('Independent TB-EXT items 6 and 7 regressions', () => {
@@ -217,7 +217,7 @@ describe('Independent TB-EXT items 6 and 7 regressions', () => {
     ).not.toBe('available');
     expect(readonlyTarget!.steerUnavailableReason).toEqual(expect.any(String));
     expect(readonlyTarget!.steerUnavailableReason!.length).toBeGreaterThan(0);
-    expect(JSON.stringify(readonlyTarget)).not.toContain(f.agentSessionId);
+    expect(JSON.stringify(readonlyTarget)).not.toContain(f.launchId);
   }, 30_000);
 
   it('W2 clips the actual question to an exact prefix including leading U+FEFF within 1024 JSON bytes', async () => {

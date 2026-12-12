@@ -94,7 +94,7 @@ describe('Workspace failure scope isolation', () => {
         store,
         turnId,
         requestId,
-        agentSessionId: null,
+        launchId: null,
         outcome: 'failed',
         errorCode: 'worker_preparation_failed',
         message: 'Native launch did not start.',
@@ -111,7 +111,7 @@ describe('Workspace failure scope isolation', () => {
       const accepted = findExactConversationWorkerOwnerReceipt(store, lineage);
       expect(accepted).not.toBeNull();
       expect(store.getTurnById(turnId).status).toBe('failed');
-      expect(store.getTurnById(turnId).agentSessionId ?? null).toBeNull();
+      expect(store.getTurnById(turnId).launchId ?? null).toBeNull();
       expect(getWorkerCheckpoint(db, healthy.id, receiving.id, turnId)).toMatchObject({
         workerSessionId: null,
       });
@@ -226,7 +226,7 @@ describe('Workspace failure scope isolation', () => {
           store,
           turnId,
           requestId,
-          agentSessionId: null,
+          launchId: null,
           outcome: 'failed',
           errorCode: 'worker_preparation_failed',
           message: 'Native launch did not start.',
@@ -243,7 +243,7 @@ describe('Workspace failure scope isolation', () => {
         const accepted = findExactConversationWorkerOwnerReceipt(store, lineage);
         expect(accepted).not.toBeNull();
         expect(store.getTurnById(turnId).status).toBe('failed');
-        expect(store.getTurnById(turnId).agentSessionId ?? null).toBeNull();
+        expect(store.getTurnById(turnId).launchId ?? null).toBeNull();
         expect(getWorkerCheckpoint(db, healthy.id, receiving.id, turnId)).toMatchObject({
           workerSessionId: null,
         });

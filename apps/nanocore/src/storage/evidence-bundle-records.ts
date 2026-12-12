@@ -16,7 +16,7 @@ export interface EvidenceBundleRow {
   readonly thread_id: string | null;
   readonly goal_id: string | null;
   readonly turn_id: string | null;
-  readonly agent_session_id: string | null;
+  readonly launch_id: string | null;
   readonly backend_type: string | null;
   readonly source_kind: string;
   readonly summary: string;
@@ -67,7 +67,7 @@ export function readEvidenceBundleRow(
         thread_id,
         goal_id,
         turn_id,
-        agent_session_id,
+        launch_id,
         backend_type,
         source_kind,
         summary,
@@ -113,7 +113,7 @@ export function insertEvidenceBundle<T extends EvidenceBundleRecord | ServerEvid
         thread_id,
         goal_id,
         turn_id,
-        agent_session_id,
+        launch_id,
         backend_type,
         source_kind,
         summary,
@@ -134,7 +134,7 @@ export function insertEvidenceBundle<T extends EvidenceBundleRecord | ServerEvid
       record.threadId,
       record.goalId,
       record.turnId,
-      record.agentSessionId,
+      record.launchId,
       record.backendType,
       record.sourceKind,
       record.summary,
@@ -168,7 +168,7 @@ export function evidenceBundleFromRow(
     threadId: row.thread_id,
     goalId: row.goal_id,
     turnId: row.turn_id,
-    agentSessionId: row.agent_session_id,
+    launchId: row.launch_id,
     backendType: row.backend_type,
     sourceKind: row.source_kind,
     summary: row.summary,

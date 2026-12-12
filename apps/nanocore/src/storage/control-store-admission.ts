@@ -724,7 +724,7 @@ export function applyControlAdmission(
       event.authentication === undefined ? null : JSON.stringify(event.authentication),
     subject_json: event.subject === null ? null : JSON.stringify(event.subject),
     agent_id: event.agentId,
-    agent_session_id: event.agentSessionId,
+    launch_id: event.launchId,
     category: event.category,
     action: event.action,
     resource: event.resource,

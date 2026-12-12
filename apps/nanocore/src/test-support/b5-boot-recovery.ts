@@ -394,7 +394,7 @@ export async function seedDecidedApprovals(
                     authorizationContext: {
                       threadId: thread.id,
                       turnId: turn.id,
-                      agentSessionId: null,
+                      launchId: null,
                       agentId: WORKER_AGENT_ID,
                       responsibleUserId,
                       packageDigest: null,
@@ -598,7 +598,7 @@ export async function seedMcpCalls(
         const itemId = testEntityId('it', `it_${suffix}`);
         await startCapabilityCall({
           agentId: 'agent_codex',
-          agentSessionId: environmentPackage.scope.agentSessionId,
+          launchId: environmentPackage.scope.launchId,
           authorityActor: turn.triggerActor,
           callId,
           capabilityId: 'mcp.call-tool',
@@ -708,7 +708,7 @@ export async function seedMcpCallsAcrossTurns(
         const itemId = testEntityId('it', `it_${suffix}`);
         await startCapabilityCall({
           agentId: 'agent_codex',
-          agentSessionId: environmentPackage.scope.agentSessionId,
+          launchId: environmentPackage.scope.launchId,
           authorityActor: turn.triggerActor,
           callId,
           capabilityId: 'mcp.call-tool',

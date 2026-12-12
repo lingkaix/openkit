@@ -1029,7 +1029,7 @@ describe('quick chat app API', () => {
           threadId: threads[index]!.id,
           agentId: workerSetup.manifest.id,
           principalId,
-          agentSessionId: allocateEntityId('as'),
+          launchId: allocateEntityId('as'),
           occupied: status === 'occupied',
         });
     }

@@ -82,7 +82,7 @@ function registerHarness(
 function sessionFacts(name: string) {
   return {
     bindingCompatibilityKey: 'c'.repeat(64),
-    agentSessionId: `session-${name}`,
+    launchId: `session-${name}`,
     harnessHandleId: `session-binding-${name}`,
     effectiveSetupGeneration: 1,
     harnessInstanceId: `harness-${name}`,
@@ -163,7 +163,7 @@ it('keeps measured lineage after exact Sandbox removal without removing a siblin
       openNanoHostHarnessHandle(owner, siblingSession);
     });
     expect(readNanoHostThreadHandleLaunch(owner, retiredSession)).toEqual({
-      agentSessionId: retiredSession.agentSessionId,
+      launchId: retiredSession.launchId,
     });
 
     const conflictingSession = {
@@ -190,7 +190,7 @@ it('keeps measured lineage after exact Sandbox removal without removing a siblin
       imageDigest
     );
     expect(readNanoHostThreadHandleLaunch(owner, siblingSession)).toEqual({
-      agentSessionId: siblingSession.agentSessionId,
+      launchId: siblingSession.launchId,
     });
     expect(owner.sqlite.pragma('foreign_key_check')).toEqual([]);
   });
@@ -280,7 +280,7 @@ it('settles the original session-open result on Native and consumes it only on C
       const runtime = runtimeFacts('open');
       const session = {
         ...sessionFacts('open'),
-        agentSessionId: testEntityId('as', 'live-harness-open'),
+        launchId: testEntityId('as', 'live-harness-open'),
         threadId: testEntityId('th', 'live-harness-open'),
         workspaceId: testEntityId('ws', 'live-harness-open'),
       };
@@ -297,7 +297,7 @@ it('settles the original session-open result on Native and consumes it only on C
               body: {
                 adapterId: runtime.adapterId,
                 bindingCompatibilityKey: session.bindingCompatibilityKey,
-                agentSessionId: session.agentSessionId,
+                launchId: session.launchId,
                 harnessHandleId: session.harnessHandleId,
                 effectiveSetupGeneration: session.effectiveSetupGeneration,
                 threadId: session.threadId,
@@ -505,7 +505,7 @@ it.each(['succeeded', 'unknown'] as const)(
         const runtime = runtimeFacts('closing-idle');
         const session = {
           ...sessionFacts('closing-idle'),
-          agentSessionId: testEntityId('as', 'closing-idle'),
+          launchId: testEntityId('as', 'closing-idle'),
         };
         const sibling = {
           ...sessionFacts('occupied-sibling'),
@@ -522,7 +522,7 @@ it.each(['succeeded', 'unknown'] as const)(
               operation: 'session.close' as const,
               timestamp,
               body: {
-                agentSessionId: session.agentSessionId,
+                launchId: session.launchId,
                 harnessHandleId: session.harnessHandleId,
               },
             };
@@ -561,11 +561,11 @@ it.each(['succeeded', 'unknown'] as const)(
         const before = owner.sqlite.serialize();
         expect(() => settle()).toThrow('idle close requires its original Core');
         expect(owner.sqlite.serialize()).toEqual(before);
-        const { agentSessionId, harnessHandleId, threadId, workspaceId } = session;
+        const { launchId, harnessHandleId, threadId, workspaceId } = session;
         const consumer = canonicalJsonText({
           workspaceId,
           threadId,
-          agentSessionId,
+          launchId,
           harnessHandleId,
         });
         const key = {
@@ -594,7 +594,7 @@ it.each(['succeeded', 'unknown'] as const)(
         ).toBe('replayed');
         expect(readCoreHarnessConsumption(core, key)).toBe(consumer);
         expect(readNanoHostThreadHandleLaunch(owner, sibling)).toEqual({
-          agentSessionId: sibling.agentSessionId,
+          launchId: sibling.launchId,
         });
         const occupancy = owner.sqlite
           .prepare(
@@ -677,7 +677,7 @@ it('8-05b: unretained Host and Workspace references do not release the original 
     };
     expect(removeNanoHostSandboxRuntimeByBinding(owner, bindingRef)).toBe('incomplete');
     expect(lifecycle()).toBe('open');
-    expect(binding()).toEqual({ agentSessionId: session.agentSessionId });
+    expect(binding()).toEqual({ launchId: session.launchId });
     expect(
       removeNanoHostSandboxRuntimeForHarness(owner, runtime.harnessInstanceId, {
         ...fabricated,
@@ -685,7 +685,7 @@ it('8-05b: unretained Host and Workspace references do not release the original 
       })
     ).toBe('incomplete');
     expect(lifecycle()).toBe('open');
-    expect(binding()).toEqual({ agentSessionId: session.agentSessionId });
+    expect(binding()).toEqual({ launchId: session.launchId });
     const { workspaceCleanupReceipt: _legacyReceipt, ...retainedProofShape } = fabricated;
     expect(
       removeNanoHostSandboxRuntimeByBinding(
@@ -697,6 +697,6 @@ it('8-05b: unretained Host and Workspace references do not release the original 
     expect(lifecycle()).toBe('open');
     expect(removeNanoHostSandboxRuntimeByBinding(owner, bindingRef, fabricated)).toBe('incomplete');
     expect(lifecycle()).toBe('open');
-    expect(binding()).toEqual({ agentSessionId: session.agentSessionId });
+    expect(binding()).toEqual({ launchId: session.launchId });
   });
 });

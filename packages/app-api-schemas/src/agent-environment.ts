@@ -1,6 +1,6 @@
 import { NativeEnvironmentRecordSchema } from '@openkit/config-schema/native-environment';
 import {
-  AgentSessionIdSchema,
+  LaunchIdSchema,
   ThreadIdSchema,
   TimestampSchema,
   TurnIdSchema,
@@ -15,7 +15,7 @@ export const AgentEnvironmentPackageSnapshotRecordSchema = z
     workspaceId: WorkspaceIdSchema,
     turnId: TurnIdSchema,
     threadId: ThreadIdSchema,
-    agentSessionId: AgentSessionIdSchema,
+    launchId: LaunchIdSchema,
     agentId: z.string().min(1),
     packageId: z.string().min(1),
     runtimeKind: z.string().min(1),

@@ -473,7 +473,7 @@ function observeControlRequest(
             .map((attempt) => requireNanoHostExecutionAttempt(coreDb, attempt.attemptId))
             .find(
               (candidate) =>
-                candidate.agentSessionId === lineage.agentSessionId &&
+                candidate.launchId === lineage.launchId &&
                 candidate.inputRef === lineage.packageSnapshotId
             )
         : undefined;
@@ -500,7 +500,7 @@ function observeControlRequest(
           operation,
           sequence,
           turnId: lease && lease.turnId.length <= 160 ? lease.turnId : null,
-          agentSessionId: lease && lease.agentSessionId.length <= 160 ? lease.agentSessionId : null,
+          launchId: lease && lease.launchId.length <= 160 ? lease.launchId : null,
           attemptId: lease?.attemptId ?? null,
           attemptPhase: lease?.phase ?? null,
           lastAcceptedHeartbeatAt: lease?.lastAcceptedHeartbeatAt ?? null,

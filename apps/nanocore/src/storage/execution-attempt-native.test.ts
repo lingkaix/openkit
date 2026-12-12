@@ -170,7 +170,7 @@ it('owns the accepted execution attempt lifecycle while the Main Core handle is 
   expect(requireSchedulerAdmissionEntry(db, entry.queueEntryId).status).toBe('admitted');
   const binding = {
     attemptId: attempt.attemptId,
-    agentSessionId: 'as_00000000-0000-7000-8000-000000000001',
+    launchId: 'as_00000000-0000-7000-8000-000000000001',
   };
   const firstBinding = await bindSchedulerExecutionAttemptSession(db, {
     ...binding,
@@ -405,9 +405,9 @@ it('refuses an admitted same-attempt successor when its queued predecessor fails
   });
   db.sqlite.pragma('query_only = OFF');
   db.sqlite.exec(`CREATE TRIGGER reject_first_attempt_binding
-    BEFORE UPDATE OF agent_session_id ON scheduler_execution_attempts
+    BEFORE UPDATE OF launch_id ON scheduler_execution_attempts
     WHEN OLD.attempt_id = '${attempt.attemptId}'
-      AND NEW.agent_session_id = 'as_00000000-0000-7000-8000-000000000004'
+      AND NEW.launch_id = 'as_00000000-0000-7000-8000-000000000004'
     BEGIN SELECT RAISE(ABORT, 'injected predecessor refusal'); END`);
   db.sqlite.pragma('query_only = ON');
   const scope = nativeProductScope(db.dataRoot, { kind: 'server' });
@@ -416,7 +416,7 @@ it('refuses an admitted same-attempt successor when its queued predecessor fails
     .executionAttempt(`core:${scope.path}`, {
       kind: 'bind-session',
       attemptId: attempt.attemptId,
-      agentSessionId: 'as_00000000-0000-7000-8000-000000000004',
+      launchId: 'as_00000000-0000-7000-8000-000000000004',
       observedAt: '2026-11-01T00:03:01.000Z',
     })
     .catch((error: unknown) => error);
@@ -424,13 +424,13 @@ it('refuses an admitted same-attempt successor when its queued predecessor fails
     .executionAttempt(`core:${scope.path}`, {
       kind: 'bind-session',
       attemptId: attempt.attemptId,
-      agentSessionId: 'as_00000000-0000-7000-8000-000000000005',
+      launchId: 'as_00000000-0000-7000-8000-000000000005',
       observedAt: '2026-11-01T00:03:02.000Z',
     })
     .catch((error: unknown) => error);
   await expect(first).resolves.toMatchObject({ code: 'constraint', commit: 'not-committed' });
   await expect(successor).resolves.toMatchObject({ code: 'precondition', commit: 'not-committed' });
-  expect(requireSchedulerExecutionAttempt(db, attempt.attemptId).agentSessionId).toBeNull();
+  expect(requireSchedulerExecutionAttempt(db, attempt.attemptId).launchId).toBeNull();
 
   db.sqlite.pragma('query_only = OFF');
   db.sqlite.exec('DROP TRIGGER reject_first_attempt_binding');
@@ -438,10 +438,10 @@ it('refuses an admitted same-attempt successor when its queued predecessor fails
   await expect(
     bindSchedulerExecutionAttemptSession(db, {
       attemptId: attempt.attemptId,
-      agentSessionId: 'as_00000000-0000-7000-8000-000000000005',
+      launchId: 'as_00000000-0000-7000-8000-000000000005',
       now: () => '2026-11-01T00:03:03.000Z',
     })
-  ).resolves.toMatchObject({ agentSessionId: 'as_00000000-0000-7000-8000-000000000005' });
+  ).resolves.toMatchObject({ launchId: 'as_00000000-0000-7000-8000-000000000005' });
 });
 
 it('rechecks current runtime launch authority after native open and before create', async () => {
@@ -500,7 +500,7 @@ it('commits exact NanoHost preparation without moving the first startup deadline
   });
   const preparation = {
     attemptId: attempt.attemptId,
-    agentSessionId: 'as_00000000-0000-7000-8000-000000000006',
+    launchId: 'as_00000000-0000-7000-8000-000000000006',
     inputRef: 'input-native-6',
     bindingRef: 'binding-native-6',
     sessionCompatibilityKey: 'compatibility-native-6',
@@ -513,7 +513,7 @@ it('commits exact NanoHost preparation without moving the first startup deadline
   // Worker Runtime Communication Model: startup is 25 minutes from acquisition.
   expect(first).toMatchObject({
     attemptId: preparation.attemptId,
-    agentSessionId: preparation.agentSessionId,
+    launchId: preparation.launchId,
     inputRef: preparation.inputRef,
     bindingRef: preparation.bindingRef,
     sessionCompatibilityKey: null,
@@ -539,7 +539,7 @@ it('refuses conflicting NanoHost preparation without changing any retained attem
   });
   const preparation = {
     attemptId: attempt.attemptId,
-    agentSessionId: 'as_00000000-0000-7000-8000-000000000007',
+    launchId: 'as_00000000-0000-7000-8000-000000000007',
     inputRef: 'input-native-7',
     bindingRef: 'binding-native-7',
     sessionCompatibilityKey: 'compatibility-native-7',
@@ -547,7 +547,7 @@ it('refuses conflicting NanoHost preparation without changing any retained attem
   await bindNanoHostAttemptPreparation(db, preparation);
   const before = requireNanoHostExecutionAttempt(db, attempt.attemptId);
   for (const conflict of [
-    { agentSessionId: 'as_00000000-0000-7000-8000-000000000008' },
+    { launchId: 'as_00000000-0000-7000-8000-000000000008' },
     { inputRef: 'different-input' },
     { bindingRef: 'different-binding' },
   ]) {
@@ -567,7 +567,7 @@ it('projects an admitted NanoHost lease and its separate closing acknowledgement
   await openAdmittedTestNanoHost(db);
   const originalCore = openCoreDb(root);
   const registration = {
-    agentSessionId: 'as_00000000-0000-7000-8000-000000000008',
+    launchId: 'as_00000000-0000-7000-8000-000000000008',
     packageSnapshotId: 'input-native-8',
     workerControlTokenHash: 'a'.repeat(64),
     workerInferenceTokenHash: 'b'.repeat(64),

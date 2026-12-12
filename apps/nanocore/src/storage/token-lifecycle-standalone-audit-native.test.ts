@@ -222,7 +222,7 @@ it.each(stages)(
       'resourceRevision',
       'subject',
       'agentId',
-      'agentSessionId',
+      'launchId',
     ] as const)
       expect(event[key]).toBe(null);
     expect(JSON.stringify(input).includes(f.owner.token)).toBe(false);
