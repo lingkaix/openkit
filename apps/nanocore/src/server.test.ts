@@ -4087,28 +4087,7 @@ describe('nanocore server', () => {
   });
 
   it('does not expose AgentSession summaries from ordinary agent health refresh', async () => {
-    const turnExecutor = Object.assign(new FakeTurnExecutor(), {
-      refreshAgentSessions: () => [
-        {
-          id: 'launch_00000000-0000-7962-9dd6-b72d28337653',
-          status: 'busy' as const,
-          message: null,
-          configVersion: 1,
-          workspaceRoots: [],
-          stale: false,
-          sandboxSummary: null,
-          backend: {
-            kind: 'openshell' as const,
-            health: 'ready' as const,
-            controlMode: 'sandbox-integration' as const,
-            control: null,
-            runtimeTargetId: 'nanohost-main',
-            sandboxBindingRef: 'sandbox://as-health-private',
-            version: '0.0.63',
-          },
-        },
-      ],
-    });
+    const turnExecutor = new FakeTurnExecutor();
     const app = await createApp({ store: await createDemoStore(), turnExecutor }, true);
 
     const response = await app.request(
@@ -4126,7 +4105,6 @@ describe('nanocore server', () => {
 
     expect(response.status).toBe(200);
     expect(body).not.toHaveProperty('sessions');
-    expect(JSON.stringify(body)).not.toContain('launch_00000000-0000-7962-9dd6-b72d28337653');
   });
 
   it.each([
@@ -7694,7 +7672,6 @@ describe('nanocore server', () => {
       expect(parsed.capabilities).toEqual([
         'core.interrupt',
         'core.artifacts',
-        'core.agent_session.visible',
         'core.stream.replay',
       ]);
     } finally {

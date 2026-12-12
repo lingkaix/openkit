@@ -476,7 +476,7 @@ describe('published answer on the internal Agent Gateway', () => {
     const skillRead = vi.spyOn(skillResources, 'assembleAssistantSkillResources');
     const overviewRead = vi.spyOn(knowledgeOverview, 'prepareKnowledgeOverview');
     const modelRead = vi.spyOn(profileResolver, 'resolveInternalRoleProfile');
-    const worker = vi.spyOn(f.store, 'createAgentSession');
+    const worker = vi.spyOn(f.store, 'createTurn');
 
     await expect(runPublishedAnswer(published.input)).resolves.toMatchObject({
       content: 'Bounded answer.',

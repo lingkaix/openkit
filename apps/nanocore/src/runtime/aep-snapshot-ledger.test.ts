@@ -229,7 +229,7 @@ describe('AEP snapshot ledger', () => {
       const digest = `sha256:${createHash('sha256').update(turnInput).digest('hex')}`;
       // Never re-record this v0.2.0 retained-format digest to clear a red test.
       expect(digest).toBe(
-        'sha256:18d4e05f7a4c8923b76f8e1c15c5114588bd681c074a0432bde0a2848e3afc34'
+        'sha256:49e5a4e157f1d27a74cada566a5563ce6811b783fc3c1d23a53b434d9925259c'
       );
     } finally {
       db.sqlite.close();

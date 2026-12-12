@@ -68,12 +68,7 @@ describe('nanocore metadata', () => {
 
       expect(parsed).toMatchObject({
         protocolVersion: PROTOCOL_VERSION,
-        capabilities: [
-          'core.interrupt',
-          'core.artifacts',
-          'core.agent_session.visible',
-          'core.stream.replay',
-        ],
+        capabilities: ['core.interrupt', 'core.artifacts', 'core.stream.replay'],
         itemTypes: ['user-message', 'assistant-message', 'artifact-reference', 'status'],
         itemDeltaKinds: [],
       });
@@ -110,12 +105,7 @@ describe('nanocore metadata', () => {
 
     const parsed = MetaResponseSchema.parse(await res.json());
 
-    expect(parsed.capabilities).toEqual([
-      'core.approvals',
-      'core.questions',
-      'core.agent_session.visible',
-      'core.stream.replay',
-    ]);
+    expect(parsed.capabilities).toEqual(['core.approvals', 'core.questions', 'core.stream.replay']);
     expect(parsed.eventFamilies).toEqual([
       'turn.started',
       'item.created',

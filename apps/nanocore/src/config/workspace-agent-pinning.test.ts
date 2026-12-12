@@ -127,7 +127,6 @@ async function fixture() {
     .spyOn(globalThis, 'fetch')
     .mockRejectedValue(new Error('Unexpected network effect.'));
   const createTurn = vi.spyOn(store, 'createTurn');
-  const createSession = vi.spyOn(store, 'createAgentSession');
   const call = (id: OperationId, input: unknown = {}, secret = admin.secret) =>
     app.request(
       ...operationRequest(
@@ -159,7 +158,6 @@ async function fixture() {
   const noWork = () => {
     expect(fetch).not.toHaveBeenCalled();
     expect(createTurn).not.toHaveBeenCalled();
-    expect(createSession).not.toHaveBeenCalled();
     expect(
       store.listThreadTurns(
         'ws_00000000-0000-7000-8000-000000000001',

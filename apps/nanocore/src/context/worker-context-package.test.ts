@@ -467,13 +467,6 @@ async function createAcceptedFixture(
       workspaceId: 'ws_00000000-0000-7990-bde7-4411160ea0db',
     }),
     readAgentEnvironmentPackage: () => environmentPackage,
-    readAgentSession: () => ({
-      environmentPackageSnapshotId: environmentPackage.snapshotId,
-      id: 'launch_00000000-0000-77fe-a8c9-41ee91fa0b94',
-      stale: false,
-      threadId,
-      workspaceId: 'ws_00000000-0000-7990-bde7-4411160ea0db',
-    }),
     readBackendHandoff: () => ({
       launchId: 'launch_00000000-0000-77fe-a8c9-41ee91fa0b94',
       backendKind: 'openshell',
@@ -648,13 +641,6 @@ async function createImportedHistoryFixture(
         return null;
       },
       readAgentEnvironmentPackage: () => environmentPackage,
-      readAgentSession: () => ({
-        environmentPackageSnapshotId: packageSnapshotId,
-        id: launchId,
-        stale: true,
-        threadId: trace.threadId,
-        workspaceId: trace.workspaceId,
-      }),
       readBackendHandoff: () => {
         runtimeAuthorityReads += 1;
         return null;
@@ -1838,22 +1824,6 @@ describe('worker Context Package owner', () => {
       }),
     },
     {
-      name: 'non-stale AgentSession',
-      alter: (
-        fixture: Awaited<ReturnType<typeof createImportedHistoryFixture>>,
-        _workspaceRoot: string
-      ) => ({
-        authorities: {
-          ...fixture.authorities,
-          readAgentSession: (...args: [string, string]) => {
-            const session = fixture.authorities.readAgentSession(...args);
-            return session ? { ...session, stale: false } : null;
-          },
-        },
-        trace: fixture.trace,
-      }),
-    },
-    {
       name: 'package byte tamper',
       alter: (
         fixture: Awaited<ReturnType<typeof createImportedHistoryFixture>>,
@@ -1942,14 +1912,14 @@ describe('worker Context Package owner', () => {
           }),
       ],
       [
-        'Turn AgentSession',
+        'handoff launch binding',
         () =>
           verify({
             ...fixture.authorities,
-            readTurn: (...args) => {
-              const turn = fixture.authorities.readTurn(...args);
-              return turn
-                ? { ...turn, launchId: 'launch_00000000-0000-7436-9246-ac6dd3ca3fe4' }
+            readBackendHandoff: (...args) => {
+              const handoff = fixture.authorities.readBackendHandoff(...args);
+              return handoff
+                ? { ...handoff, launchId: 'launch_00000000-0000-7436-9246-ac6dd3ca3fe4' }
                 : null;
             },
           }),
@@ -3030,7 +3000,6 @@ describe('portable Context owner steps', () => {
     const expected: { name: string; args: unknown[] }[] = [
       { name: 'readTurn', args: turnArgs },
       { name: 'readAdmission', args: turnArgs },
-      { name: 'readAgentSession', args: [trace.workspaceId, trace.launchId] },
       { name: 'readThreadItems', args: [trace.workspaceId, trace.threadId] },
       { name: 'readThreadParent', args: [trace.workspaceId, trace.threadId] },
       {
@@ -3047,12 +3016,18 @@ describe('portable Context owner steps', () => {
       },
     ];
     expected.push(
-      { name: 'readAgentEnvironmentPackage', args: [trace.workspaceId, trace.packageSnapshotId] },
+      {
+        name: 'readAgentEnvironmentPackage',
+        args: [trace.workspaceId, trace.packageSnapshotId, trace.launchId],
+      },
       {
         name: 'readWorkspaceInputSnapshot',
         args: [trace.workspaceId, trace.workspaceInputSnapshotId],
       },
-      { name: 'readBackendHandoff', args: [trace.workspaceId, trace.packageSnapshotId] },
+      {
+        name: 'readBackendHandoff',
+        args: [trace.workspaceId, trace.packageSnapshotId, trace.launchId],
+      },
       {
         name: 'readWorkspaceMaterializationRecord',
         args: [trace.workspaceId, trace.workspaceMaterializationRecordId],
@@ -3107,8 +3082,8 @@ describe('portable Context owner steps', () => {
       message: 'Worker Context Package Task Knowledge selection authority is contradictory.',
     });
     expect(stepError).toEqual(syncError);
-    expect(missingSync.calls).toEqual(expected.slice(0, 5));
-    expect(missingSteps.calls).toEqual(expected.slice(0, 5));
+    expect(missingSync.calls).toEqual(expected.slice(0, 4));
+    expect(missingSteps.calls).toEqual(expected.slice(0, 4));
     expect(missingSteps.active()).toBeUndefined();
 
     const ownerError = new Error('Declared admission-owner refusal.');
@@ -3169,9 +3144,11 @@ describe('portable Context owner steps', () => {
     const expected: { name: string; args: unknown[] }[] = [
       { name: 'readWorkspaceImportedFrom', args: [trace.workspaceId] },
       { name: 'readTurn', args: [trace.workspaceId, trace.threadId, trace.turnId] },
-      { name: 'readAgentSession', args: [trace.workspaceId, trace.launchId] },
       { name: 'readThreadItems', args: [trace.workspaceId, trace.threadId] },
-      { name: 'readAgentEnvironmentPackage', args: [trace.workspaceId, trace.packageSnapshotId] },
+      {
+        name: 'readAgentEnvironmentPackage',
+        args: [trace.workspaceId, trace.packageSnapshotId, trace.launchId],
+      },
       {
         name: 'readWorkspaceInputSnapshot',
         args: [trace.workspaceId, trace.workspaceInputSnapshotId],
@@ -3228,8 +3205,8 @@ describe('portable Context owner steps', () => {
     expect(stepError).toBeInstanceOf(Error);
     expect(syncError).toMatchObject({ message: 'Worker Context Package file digest mismatch.' });
     expect(stepError).toEqual(syncError);
-    expect(damagedSync.calls).toEqual(expected.slice(0, 5));
-    expect(damagedSteps.calls).toEqual(expected.slice(0, 5));
+    expect(damagedSync.calls).toEqual(expected.slice(0, 4));
+    expect(damagedSteps.calls).toEqual(expected.slice(0, 4));
     expect(damagedSteps.active()).toBeUndefined();
     expect(readFileSync(deliveredPath)).toEqual(corrupt);
     expect(readFileSync(tracePath)).toEqual(retainedTrace);
