@@ -26,8 +26,6 @@ export interface RecordWorkspaceOwnerMembershipInput {
   now?: Date;
   /** False identifies a fresh MOVE registration; both kinds remain Restoring until W1. */
   publish?: boolean;
-  /** Additional initial target member ids for MOVE import. */
-  memberUserIds?: readonly string[];
 }
 
 /** Reads the original derived-or-bound personal identity on the caller's actual Core connection. */

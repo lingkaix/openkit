@@ -34,14 +34,13 @@ export function applyControlPrivateWorkspaceInDb(
   const input = ControlPrivateWorkspaceInputSchema.parse(raw);
   if (input.action === 'reserve') return reservePersonalWorkspaceInDb(core, input.userId);
   if (input.action === 'register-move') {
-    const { userId, inventory, memberUserIds } = input;
+    const { userId, inventory } = input;
     if (inventory.predecessor !== null || inventory.generation !== 1 || inventory.candidate)
       throw new Error('Invalid fresh Workspace candidate inventory.');
     recordWorkspaceOwnerMembership({
       coreDb: core,
       workspaceId: inventory.workspaceId,
       ownerUserId: userId,
-      memberUserIds,
       publish: false,
     });
     recordInventory(

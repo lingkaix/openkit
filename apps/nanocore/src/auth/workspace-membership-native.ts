@@ -296,39 +296,6 @@ export function scanWorkspaceMembershipsInWorker(
   return { snapshots, ...(nextWorkspaceId && { nextWorkspaceId }) };
 }
 
-/** Resolves one invitation's authoritative (workspaceId, inviteeUserId) across visible generations on Worker. */
-export function readInvitationLineageInWorker(
-  coreSqlite: Database.Database,
-  dataRoot: string,
-  invitationId: string
-): {
-  readonly workspaceId: string;
-  readonly inviteeUserId: string;
-  readonly generation: number;
-} | null {
-  let afterWorkspaceId: string | undefined;
-  do {
-    const page = scanWorkspaceMembershipsInWorker(
-      coreSqlite,
-      dataRoot,
-      { invitationId },
-      afterWorkspaceId
-    );
-    for (const snapshot of page.snapshots) {
-      const found = snapshot.invitations.find((inv) => inv.invitation_id === invitationId);
-      if (found) {
-        return {
-          workspaceId: found.workspace_id,
-          inviteeUserId: found.invitee_user_id,
-          generation: snapshot.generation,
-        };
-      }
-    }
-    afterWorkspaceId = page.nextWorkspaceId;
-  } while (afterWorkspaceId);
-  return null;
-}
-
 /** Opens the exact selected Workspace generation for one atomic FULL Identity write transaction. */
 export function withWorkspaceMembershipWriteTransaction<T>(
   dataRoot: string,

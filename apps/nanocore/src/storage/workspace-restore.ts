@@ -681,7 +681,6 @@ export async function moveInWorkspaceBackup(input: {
         action: 'register-move',
         userId: input.targetOwnerId,
         inventory,
-        memberUserIds: mapping.accountMap.memberMappings.map((pair) => pair.targetAccountId),
       })
       .catch(async (error: unknown) => {
         if (!restoreCommitUnknown(error) && !readWorkspaceRestoreInventory(owner))

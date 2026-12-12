@@ -28,7 +28,6 @@ export const ControlPrivateWorkspaceInputSchema = z.discriminatedUnion('action',
     action: z.literal('register-move'),
     userId: UserIdSchema,
     inventory: RestoreInventorySchema,
-    memberUserIds: z.array(UserIdSchema),
   }),
 ]);
 /** Exact stage input, without SQL or a carried authorization result. */

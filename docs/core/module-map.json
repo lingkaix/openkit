@@ -324,7 +324,6 @@
             "admitWorkspaceMemberInWorkspaceDb",
             "closeWorkspaceMembershipReaderHandle",
             "listActiveWorkspaceMemberIdsFromSqlite",
-            "readInvitationLineageInWorker",
             "readWorkspaceCommandReceiptInWorker",
             "readWorkspaceInvitationRowsFromSqlite",
             "readWorkspaceMembershipRowsFromSqlite",

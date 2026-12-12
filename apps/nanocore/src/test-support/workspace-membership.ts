@@ -9,7 +9,7 @@ import { bindWorkspaceSqlite, type CoreDb, readWorkspaceLifecycle } from '../sto
 import { ensureWorkspaceLayoutRoot, workspaceGenerationPath } from '../storage/fs-layout.js';
 import { applyScopedMigrations } from '../storage/migrate.js';
 import {
-  type RecordWorkspaceOwnerMembershipInput,
+  type RecordWorkspaceOwnerMembershipInput as OwnerReservationInput,
   recordWorkspaceOwnerMembership as reserveWorkspaceOwnerMembership,
 } from '../storage/workspace-owner-records.js';
 import {
@@ -17,14 +17,16 @@ import {
   publishWorkspaceW1InDb,
 } from '../storage/workspace-recovery-target-native.js';
 
-export {
-  type RecordWorkspaceOwnerMembershipInput,
-  WorkspaceOwnerMembershipRemovedError,
-} from '../storage/workspace-owner-records.js';
+export { WorkspaceOwnerMembershipRemovedError } from '../storage/workspace-owner-records.js';
+
+export type RecordWorkspaceOwnerMembershipInput = OwnerReservationInput & {
+  readonly memberUserIds?: readonly string[];
+};
 
 /** Synchronous private fixture setup: stage gen1, then call the same Core W1 writer as production. */
 export function recordWorkspaceOwnerMembership(input: RecordWorkspaceOwnerMembershipInput): void {
-  reserveWorkspaceOwnerMembership(input);
+  const { memberUserIds, ...reservation } = input;
+  reserveWorkspaceOwnerMembership(reservation);
   if (input.publish === false) return;
   const { coreDb, workspaceId, ownerUserId } = input;
   const read = () => readWorkspaceLifecycle(coreDb.sqlite, workspaceId);
@@ -51,7 +53,7 @@ export function recordWorkspaceOwnerMembership(input: RecordWorkspaceOwnerMember
       nowIso,
       allowRejoin: false,
     });
-    for (const userId of new Set(input.memberUserIds ?? [])) {
+    for (const userId of new Set(memberUserIds ?? [])) {
       if (userId === ownerUserId) continue;
       admitWorkspaceMemberInWorkspaceDb(wsSqlite, {
         workspaceId,
