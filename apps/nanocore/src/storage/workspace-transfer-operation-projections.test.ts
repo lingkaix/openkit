@@ -22,7 +22,6 @@ import { AutomationStore } from '../lib/automation-store.js';
 import { FsStore } from '../lib/store.js';
 import { recurringTurnPublicationIssue } from '../runtime/recurring-turn-publication.js';
 import { readScheduledAdmissionText } from '../runtime/scheduler-dispatch-input.js';
-import { requireSchedulerAdmissionEntry } from '../scheduler-records.js';
 import { createApp } from '../test-support/app.js';
 import { createDemoWorkspaceForUser, DEMO_WORKSPACE_ID } from '../test-support/demo-store.js';
 import { testEntityId } from '../test-support/entity-ids.js';
@@ -30,6 +29,7 @@ import { serializeKnowledgePageFixture } from '../test-support/knowledge-page.js
 import { ensureLocalUser, FIXTURE_LOCAL_USER_ID } from '../test-support/local-user.js';
 import { notebookImportFixture } from '../test-support/notebook-import.js';
 import { remoteMcpInvocation } from '../test-support/remote-mcp-invocation.js';
+import { queueTestOccurrence } from '../test-support/scheduling.js';
 import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import {
   ControlStoreWorkerError,
@@ -311,6 +311,7 @@ describe('Workspace JSON transfer cutover', () => {
       workspaceId: DEMO_WORKSPACE_ID,
       threadId: thread.id,
       name: 'Inspect retained bytes',
+      agentId: 'agent_codex_host',
       prompt: 'Inspect retained bytes',
       intervalSeconds: 5,
     });
@@ -320,37 +321,9 @@ describe('Workspace JSON transfer cutover', () => {
       scheduledAt: instant,
     });
     const occurrence = (await schedules.collectScanCandidates(instant))[0]!;
-    await schedules.commitAttempt(occurrence.id, 2, {
-      kind: 'ready',
-      payload: {
-        backendId: 'modeled',
-        requestedAgentId: 'worker',
-        profileRef: null,
-        modelId: 'exact-model',
-        workspaceRoots: [],
-        workspaceCwd: null,
-      },
-    });
-    const entry = requireSchedulerAdmissionEntry(
-      db,
-      schedules.getOccurrence(occurrence.id).queueEntryId!
-    );
-    const originalText = readScheduledAdmissionText(db, entry);
-    if (originalText === null) throw new Error('The recurring fixture has no original input.');
-    const turn = await store.createTurn(
-      entry.workspaceId,
-      entry.threadId,
-      originalText,
-      entry.triggerActor,
-      null,
-      {
-        turnId: entry.turnId,
-        status: 'pending',
-        agentId: entry.requestedAgentId,
-        executorKind: 'worker',
-        reasoningEffort: entry.reasoningEffort,
-      }
-    );
+    const entry = await queueTestOccurrence(schedules, store, occurrence);
+    expect(readScheduledAdmissionText(db, entry)).toBe(schedule.prompt);
+    const turn = store.getTurnById(entry.turnId);
     const published = readPublishedTurnFileRecords(root, DEMO_WORKSPACE_ID, thread.id, turn.id)!;
     expect(published.turn.status).toBe('pending');
     const nativeDb = openWorkspaceDb(root, DEMO_WORKSPACE_ID);

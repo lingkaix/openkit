@@ -2,6 +2,7 @@ import {
   createTestQueueEntry,
   schedulerFixtureInput,
 } from '../test-support/scheduler-admissions.js';
+import { scheduleDependencies } from '../test-support/scheduling.js';
 
 // openkit-test-platform: posix
 
@@ -58,7 +59,7 @@ import { readAssistantTaskHandoffSource } from '../internal-agents/assistant-han
 import { publishWorkspaceNotebook } from '../knowledge/notebook-publication.js';
 import { readWorkspaceNotebookPublicationFacts } from '../knowledge/notebook-workspace-owner.js';
 import { readWorkspaceNotebookSelection } from '../knowledge/notebook-workspace-selection.js';
-import { AutomationStore } from '../lib/automation-store.js';
+import { AutomationRecordNotFoundError, AutomationStore } from '../lib/automation-store.js';
 import { SimulatedTurnExecutor } from '../lib/simulator.js';
 import { FsStore } from '../lib/store.js';
 import {
@@ -992,13 +993,7 @@ describe('C-a snapshot authoritative blockers', () => {
     }
   });
 
-  it.each([
-    'turn',
-    'agent-session',
-    'capability-call',
-    'recurring-occurrence',
-    'recovery-admission',
-  ] as const)(
+  it.each(['turn', 'capability-call', 'recurring-occurrence', 'recovery-admission'] as const)(
     'fails closed on an unsupported %s scalar state before accepting a capture pin',
     async (family) => {
       const f = await fixture();
@@ -1049,25 +1044,6 @@ describe('C-a snapshot authoritative blockers', () => {
             db.sqlite.pragma('ignore_check_constraints = OFF');
           }
         }
-      } else if (family === 'agent-session') {
-        const session = await f.store.createAgentSession({
-          id: allocateEntityId('as'),
-          workspaceId,
-          threadId: DEMO_THREAD_ID,
-          agentId: 'agent_codex_host',
-          status: 'closed',
-          message: 'Closed retained owner.',
-          createdAt: '2026-10-27T00:00:00.000Z',
-          updatedAt: '2026-10-27T00:00:00.000Z',
-        });
-        db.sqlite.pragma('ignore_check_constraints = ON');
-        try {
-          db.sqlite
-            .prepare('UPDATE control_agent_sessions SET status=? WHERE id=?')
-            .run(unsupported, session.id);
-        } finally {
-          db.sqlite.pragma('ignore_check_constraints = OFF');
-        }
       } else if (family === 'recurring-occurrence') {
         const now = '2026-10-27T01:00:00.000Z';
         const schedules = new AutomationStore(f.coreDb, () => now);
@@ -1085,14 +1061,15 @@ describe('C-a snapshot authoritative blockers', () => {
         });
         const occurrences = await schedules.collectScanCandidates(now);
         expect(occurrences).toHaveLength(1);
-        f.coreDb.sqlite.pragma('ignore_check_constraints = ON');
-        try {
-          f.coreDb.sqlite
-            .prepare('UPDATE recurring_occurrences SET state=? WHERE id=?')
-            .run(unsupported, occurrences[0]!.id);
-        } finally {
-          f.coreDb.sqlite.pragma('ignore_check_constraints = OFF');
-        }
+        // Leave the slot pending so the census has to validate the original source.
+        expect(occurrences[0]?.outcome).toBeNull();
+        expect(
+          db.sqlite
+            .prepare(
+              "UPDATE recurring_occurrences SET record_json=json_set(record_json,'$.source.kind',?) WHERE id=?"
+            )
+            .run(unsupported, occurrences[0]!.id).changes
+        ).toBe(1);
       } else {
         db.sqlite.close();
         const move = await createWorkspaceBackup(await archivedMoveInput(f));
@@ -1375,16 +1352,6 @@ describe('C-a manual recovery closure after restart', () => {
         ownerUserId: f.ownerId,
       });
       const siblingThread = await f.store.createThread(sibling.id, 'Sibling recurring destination');
-      const retainedSession = await f.store.createAgentSession({
-        id: allocateEntityId('as'),
-        workspaceId,
-        threadId: DEMO_THREAD_ID,
-        agentId: 'agent_codex_host',
-        status: 'closed',
-        message: 'Retained before manual capture quarantine.',
-        createdAt: '2026-10-27T00:00:00.000Z',
-        updatedAt: '2026-10-27T00:00:00.000Z',
-      });
       const beforeTime = '2026-10-27T00:00:00.000Z';
       const due = '2099-01-01T00:00:00.000Z';
       const schedules = new AutomationStore(f.coreDb, () => beforeTime);
@@ -1501,8 +1468,8 @@ describe('C-a manual recovery closure after restart', () => {
         code: 'workspace_frozen',
       });
       await expect(
-        store.updateAgentSession(retainedSession.id, {
-          message: 'Must not settle through capture.',
+        store.updateThread(workspaceId, DEMO_THREAD_ID, {
+          name: 'Must not settle through capture.',
         })
       ).rejects.toThrow();
       expect(
@@ -1532,13 +1499,19 @@ describe('C-a manual recovery closure after restart', () => {
           prompt: 'No restart bypass.',
         })
       ).rejects.toThrow(/fenced/);
-      await expect(
-        restartedSchedules.updateAutomation(f.ownerId, target.id, {
-          expectedRevision: targetActive.revision,
-          status: 'paused',
-        })
-      ).rejects.toThrow(/fenced/);
-      const candidates = await restartedSchedules.collectScanCandidates(due);
+      const edit = restartedSchedules.updateAutomation(f.ownerId, target.id, {
+        expectedRevision: targetActive.revision,
+        status: 'paused',
+      });
+      // Archived candidates are absent from discovery. Active but fenced candidates cannot be read.
+      if (kind === 'prepared-MOVE')
+        await expect(edit).rejects.toBeInstanceOf(AutomationRecordNotFoundError);
+      else await expect(edit).rejects.toMatchObject({ code: 'busy', commit: 'not-committed' });
+      const errors: unknown[] = [];
+      const candidates = await restartedSchedules.collectScanCandidates(due, (error) => {
+        errors.push(error);
+      });
+      if (kind === 'manual-active-capture') expect(errors).toHaveLength(1);
       expect(candidates.map((candidate) => candidate.scheduleId)).toEqual([healthy.id]);
       expect(targetCoreRows()).toEqual(beforeRows);
       expect(tree(f.workspaceRoot)).toEqual(beforeSource);
@@ -1568,7 +1541,7 @@ describe('C-a manual recovery closure after restart', () => {
 });
 
 describe('C-a additional owner families', () => {
-  it('treats future timers and queued occurrences as inert under the dispatch fence', async () => {
+  it('allows future timers but fences an unsettled slot until publication is refused', async () => {
     const f = await fixture();
     const now = '2026-10-27T01:00:00.000Z';
     const schedules = new AutomationStore(f.coreDb, () => now);
@@ -1598,7 +1571,15 @@ describe('C-a additional owner families', () => {
       status: 'active',
       scheduledAt: now,
     });
-    expect(await schedules.collectScanCandidates(now)).toHaveLength(1);
+    const [slot] = await schedules.collectScanCandidates(now);
+    expect(readBlockers({ ...f, workspaceId })).toContainEqual(
+      expect.objectContaining({
+        kind: 'recurring-occurrence',
+        reason: 'unproved-effect',
+        reference: { occurrenceId: slot!.id },
+      })
+    );
+    await schedules.settle(slot!, { kind: 'refused', reason: 'thread_busy', at: now });
     expect(readBlockers({ ...f, workspaceId })).toEqual([]);
 
     const release = getControlStoreWorkerClient().enterWorkspaceMutation(f.dataRoot, workspaceId)!;
@@ -1640,14 +1621,15 @@ describe('C-a additional owner families', () => {
     const entered = new Promise<void>((resolve) => {
       enter = resolve;
     });
+    const dependencies = scheduleDependencies(schedules, f.store);
     const service = startRecurringScheduleService({
-      schedules,
-      store: f.store,
+      ...dependencies,
+      snapshot: () => dependencies.snapshot,
       now: () => now,
-      prepare: async () => {
+      withWorkspaceMembership: async (_workspaceId, _users, run) => {
         enter();
         await barrier;
-        return { kind: 'recovery_required' };
+        return await run();
       },
       setInterval: () => undefined,
       clearInterval: () => undefined,
@@ -1662,7 +1644,7 @@ describe('C-a additional owner families', () => {
       );
       expect(rejected).toMatchObject({ code: 'workspace_blocked' });
       expect(existsSync(join(input.bundleRoot, 'seal.json'))).toBe(false);
-      expect(schedules.getAutomation(created.id).status).toBe('active');
+      expect((await schedules.getAutomation(created.id)).status).toBe('active');
       const db = openWorkspaceDb(f.dataRoot, workspaceId);
       try {
         expect(inspectCapture(db, workspaceId, input.backupId)).toBeNull();
@@ -2352,21 +2334,11 @@ describe('C-a nonwaiting native holds', () => {
     siblingRelease!();
   });
 
-  it('preserves pre-existing native session and terminal settlement under an ordinary deletion closure', async () => {
+  it('preserves pre-existing Turn terminal settlement under an ordinary deletion closure', async () => {
     const f = await fixture();
     const turn = await f.store.createTurn(workspaceId, DEMO_THREAD_ID, 'Already admitted work', {
       kind: 'user',
       id: f.ownerId,
-    });
-    const session = await f.store.createAgentSession({
-      id: allocateEntityId('as'),
-      workspaceId,
-      threadId: DEMO_THREAD_ID,
-      agentId: 'agent_codex_host',
-      status: 'ready',
-      message: 'Awaiting final physical settlement.',
-      createdAt: turn.startedAt!,
-      updatedAt: turn.startedAt!,
     });
     const artifacts = f.store.listArtifacts(workspaceId);
     await getControlStoreWorkerClient().closeWorkspaceMutations(f.dataRoot, workspaceId);
@@ -2376,14 +2348,6 @@ describe('C-a nonwaiting native holds', () => {
         id: f.ownerId,
       })
     ).rejects.toMatchObject({ code: 'workspace_frozen' });
-    const settled = await f.store.updateAgentSession(session.id, {
-      status: 'closed',
-      message: 'Physical settlement acknowledged under deletion.',
-    });
-    expect(settled).toMatchObject({
-      status: 'closed',
-      message: 'Physical settlement acknowledged under deletion.',
-    });
     await expect(
       f.store.updateTurn(turn.id, {
         status: 'interrupted',
@@ -2405,7 +2369,6 @@ describe('C-a nonwaiting native holds', () => {
     );
     await shutdownControlStoreWorkerClient();
     const reopened = new FsStore({ dataRoot: f.dataRoot });
-    expect(reopened.getAgentSession(session.id)).toEqual(settled);
     expect(reopened.getTurnById(turn.id)).toMatchObject({
       status: 'interrupted',
       error: { code: 'workspace_access_denied' },
@@ -2417,16 +2380,8 @@ describe('C-a nonwaiting native holds', () => {
 
   it('refuses a direct native checkpoint during capture without posting or deferred replay', async () => {
     const f = await fixture();
-    const retainedSession = await f.store.createAgentSession({
-      id: allocateEntityId('as'),
-      workspaceId,
-      threadId: DEMO_THREAD_ID,
-      agentId: 'agent_codex_host',
-      status: 'closed',
-      message: 'Original closed session.',
-      createdAt: '2026-10-27T00:00:00.000Z',
-      updatedAt: '2026-10-27T00:00:00.000Z',
-    });
+    const retainedThread = f.store.getThread(workspaceId, DEMO_THREAD_ID);
+
     const sibling = await f.store.createWorkspace('Direct native sibling');
     await f.store.createThread(sibling.id, 'Initialize the sibling native writer');
     const client = getControlStoreWorkerClient();
@@ -2455,7 +2410,7 @@ describe('C-a nonwaiting native holds', () => {
       );
     const capturing = createWorkspaceBackup(f.input());
     let attempted: Promise<{ result: unknown } | { error: unknown }> | undefined;
-    let attemptedSession: Promise<{ result: unknown } | { error: unknown }> | undefined;
+    let attemptedThread: Promise<{ result: unknown } | { error: unknown }> | undefined;
     let captured: Awaited<typeof capturing>;
     try {
       await Promise.race([
@@ -2467,15 +2422,15 @@ describe('C-a nonwaiting native holds', () => {
       expect(getControlStoreWorkerClient().isWorkspaceMutationClosed(f.dataRoot, workspaceId)).toBe(
         true
       );
-      const beforeSessionRows = databaseRows(workspaceDbPath(f.dataRoot, workspaceId), f.root);
-      const beforeSessionWrite = tree(f.workspaceRoot);
+      const beforeThreadRows = databaseRows(workspaceDbPath(f.dataRoot, workspaceId), f.root);
+      const beforeThreadWrite = tree(f.workspaceRoot);
       // This bypasses every Store wrapper and reaches the existing native client owner.
       attempted = client.checkpoint(database).then(
         (result) => ({ result }),
         (error: unknown) => ({ error })
       );
-      attemptedSession = f.store
-        .updateAgentSession(retainedSession.id, { message: 'Must not be replayed after capture.' })
+      attemptedThread = f.store
+        .updateThread(workspaceId, DEMO_THREAD_ID, { name: 'Must not be replayed after capture.' })
         .then(
           (result) => ({ result }),
           (error: unknown) => ({ error })
@@ -2488,20 +2443,20 @@ describe('C-a nonwaiting native holds', () => {
       expect(refusal).toMatchObject({ error: { code: 'workspace_frozen' } });
       expect(
         await Promise.race([
-          attemptedSession,
+          attemptedThread,
           siblingAck.then(() => ({ waitingForCaptureRelease: true })),
         ])
       ).toMatchObject({ error: { code: 'workspace_frozen' } });
       await expect(siblingAck).resolves.toBeDefined();
       expect(databaseRows(workspaceDbPath(f.dataRoot, workspaceId), f.root)).toEqual(
-        beforeSessionRows
+        beforeThreadRows
       );
-      const afterSessionWrite = tree(f.workspaceRoot);
+      const afterThreadWrite = tree(f.workspaceRoot);
       // SQLite readers may update SHM lock metadata; canonical rows and every other byte stay exact.
       const selectedShm = `${selectedTreeDatabase(f.dataRoot)}-shm`;
-      delete beforeSessionWrite[selectedShm];
-      delete afterSessionWrite[selectedShm];
-      expect(afterSessionWrite).toEqual(beforeSessionWrite);
+      delete beforeThreadWrite[selectedShm];
+      delete afterThreadWrite[selectedShm];
+      expect(afterThreadWrite).toEqual(beforeThreadWrite);
       expect(checkpointPosts(database)).toHaveLength(0);
       expect(checkpointPosts(siblingDatabase)).toHaveLength(1);
       expect(getControlStoreWorkerClient().isWorkspaceMutationClosed(f.dataRoot, workspaceId)).toBe(
@@ -2512,7 +2467,7 @@ describe('C-a nonwaiting native holds', () => {
       copy.mockRestore();
       captured = await capturing;
       await attempted;
-      await attemptedSession;
+      await attemptedThread;
     }
     expect(captured.disposition).toBe('sealed');
     expect(getControlStoreWorkerClient().isWorkspaceMutationClosed(f.dataRoot, workspaceId)).toBe(
@@ -2520,7 +2475,7 @@ describe('C-a nonwaiting native holds', () => {
     );
     // Release must not retry the refused request or retain its finite admission slot.
     expect(checkpointPosts(database)).toHaveLength(0);
-    expect(f.store.getAgentSession(retainedSession.id)).toEqual(retainedSession);
+    expect(f.store.getThread(workspaceId, DEMO_THREAD_ID)).toEqual(retainedThread);
     await expect(client.checkpoint(database)).resolves.toBeDefined();
     expect(checkpointPosts(database)).toHaveLength(1);
   }, 120_000);

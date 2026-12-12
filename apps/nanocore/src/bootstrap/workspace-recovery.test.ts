@@ -40,7 +40,6 @@ import {
   createWorkerStorageBinding,
   reserveWorkerStorageAttachment,
 } from '../runtime/worker-storage-binding-records.js';
-import { requireSchedulerAdmissionEntry } from '../scheduler-records.js';
 import { FileStorageAdmission } from '../storage/artifacts/file-admission.js';
 import {
   getControlStoreWorkerClient,
@@ -72,6 +71,7 @@ import { ensureLocalUser } from '../test-support/local-user.js';
 import { submitTestNanoHostWorkerLease } from '../test-support/nanohost-worker-lease.js';
 import { fixtureSandboxIdentity as nanoHostBackendSessionId } from '../test-support/sandbox-identity.js';
 import { createTestQueueEntry } from '../test-support/scheduler-admissions.js';
+import { queueTestOccurrence } from '../test-support/scheduling.js';
 import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 
 const disposals: (() => Promise<void> | void)[] = [];
@@ -185,6 +185,7 @@ beforeAll(async () => {
   const schedules = new AutomationStore(recCore, () => instant);
   const schedule = await schedules.createAutomation(ownerId, {
     name: 'Retained weekly work',
+    agentId: 'agent_codex_host',
     workspaceId: badId,
     threadId: DEMO_THREAD_ID,
     intervalSeconds: 60,
@@ -199,51 +200,19 @@ beforeAll(async () => {
   let turnId: string;
   let queueEntryId: string;
   try {
-    await schedules.commitAttempt(occurrence.id, 2, {
-      kind: 'ready',
-      payload: {
-        backendId: 'source-only-backend',
-        requestedAgentId: 'worker',
-        profileRef: 'source-profile',
-        modelId: 'source-model',
-        workspaceCwd: null,
-        workspaceRoots: [],
-      },
-    });
-    const accepted = schedules.getOccurrence(occurrence.id);
-    const entry = requireSchedulerAdmissionEntry(recCore, accepted.queueEntryId!);
-    expect(entry.status).toBe('queued');
+    const entry = await queueTestOccurrence(schedules, recurringStore, occurrence);
     queueEntryId = entry.queueEntryId;
     turnId = entry.turnId;
-    const originalText = readScheduledAdmissionText(recCore, entry);
-    if (originalText === null) throw new Error('The recurring fixture has no original input.');
-    await recurringStore.createTurn(
-      entry.workspaceId,
-      entry.threadId,
-      originalText,
-      entry.triggerActor,
-      null,
-      {
-        turnId: entry.turnId,
-        status: 'pending',
-        agentId: entry.requestedAgentId,
-        executorKind: 'worker',
-      }
-    );
+    expect(readScheduledAdmissionText(recCore, entry)).toBe(schedule.prompt);
     instant = '2026-10-16T01:00:00.000Z';
-    await schedules.collectScanCandidates(instant);
-    for (const table of [
-      'recurring_schedules',
-      'recurring_occurrences',
-      'recurring_expired_ranges',
-    ]) {
-      expect(
-        recCore.sqlite
-          .prepare(`SELECT count(*) FROM ${table} WHERE workspace_id=?`)
-          .pluck()
-          .get(badId)
-      ).toBeGreaterThan(0);
-    }
+    const [next] = await schedules.collectScanCandidates(instant);
+    await schedules.settle(next!, { kind: 'refused', reason: 'thread_busy', at: instant });
+    const history = await schedules.listHistory(schedule.id);
+    expect(history.items.map((item) => item.kind)).toEqual([
+      'occurrence',
+      'expired-range',
+      'occurrence',
+    ]);
   } finally {
     recCore.sqlite.close();
   }
@@ -503,9 +472,7 @@ async function recurringBundle(f: Awaited<ReturnType<typeof recurringFixture>>) 
         threadIds: f.threadIds,
         turns: f.turns,
       });
-      expect(graph.schedules).toEqual([
-        expect.objectContaining({ originScheduleId: f.scheduleId }),
-      ]);
+      expect(graph.schedules).toEqual([expect.objectContaining({ id: f.scheduleId })]);
       expect(graph.occurrences.length).toBeGreaterThan(0);
       expect(graph.expiredRanges.length).toBeGreaterThan(0);
       return graph;
@@ -518,13 +485,7 @@ function schedulingState(dataRoot: string, workspaceId: string) {
   const db = new Database(coreDbPath(dataRoot), { readonly: true, fileMustExist: true });
   try {
     return Object.fromEntries(
-      [
-        'recurring_schedules',
-        'recurring_occurrences',
-        'recurring_expired_ranges',
-        'scheduler_admission_entries',
-        'scheduler_execution_attempts',
-      ].map((table) => [
+      ['scheduler_admission_entries', 'scheduler_execution_attempts'].map((table) => [
         table,
         db.prepare(`SELECT * FROM ${table} WHERE workspace_id=? ORDER BY rowid`).all(workspaceId),
       ])
@@ -788,12 +749,12 @@ describe('D0 12:49Z recurring-history ruling / WM 182–188, 382, 431–432', ()
     const graph = await recurringBundle(f);
     expect(graph.occurrences).toContainEqual(
       expect.objectContaining({
-        originQueueEntryId: f.queueEntryId,
-        originTurnId: f.turnId,
+        queueEntryId: f.queueEntryId,
+        turnId: f.turnId,
       })
     );
     expect(
-      graph.occurrences.every((row) => !('queueEntryId' in row) && !('resolvedPayload' in row))
+      graph.occurrences.every((row) => !('backendId' in row) && !('resolvedPayload' in row))
     ).toBe(true);
   }, 120_000);
 
@@ -801,32 +762,9 @@ describe('D0 12:49Z recurring-history ruling / WM 182–188, 382, 431–432', ()
     '%s keeps its recurring bundle exact and starts no imported occurrence on the next boot',
     async (command) => {
       const f = await recurringFixture();
-      const prepared = await captureRecurring(f, command === 'restore' ? 'backup' : 'move');
+      await captureRecurring(f, 'backup');
       const targetRoot = join(f.commandRoot, 'target');
       cpSync(baseTemplate.demoOnlyRoot, targetRoot, { recursive: true });
-      if (command === 'move-in') {
-        await expect(
-          runCli(
-            [
-              'move-out',
-              '--data-root',
-              f.dataRoot,
-              '--workspace-id',
-              f.badId,
-              '--backup-id',
-              f.backupId,
-              '--bundle-root',
-              f.bundleRoot,
-              '--expected-revision',
-              String(prepared.capture!.capturedRevision),
-            ],
-            () => {},
-            f
-          )
-        ).resolves.toMatchObject({ disposition: 'moved-out' });
-        // The fresh target keeps its real deployment owners without a duplicate Workspace.
-        rmSync(join(targetRoot, 'workspaces', DEMO_WORKSPACE_ID), { recursive: true, force: true });
-      }
       const core = openCoreDb(targetRoot);
       let ownerId: string;
       try {
@@ -851,35 +789,51 @@ describe('D0 12:49Z recurring-history ruling / WM 182–188, 382, 431–432', ()
         await shutdownControlStoreWorkerClient();
       }
       const graph = await recurringBundle(f);
-      expect(graph.schedules).toContainEqual(
-        expect.objectContaining({ originScheduleId: f.scheduleId })
-      );
+      expect(graph.schedules).toContainEqual(expect.objectContaining({ id: f.scheduleId }));
       const sealed = bytes(f.bundleRoot);
       const before = schedulingState(targetRoot, f.badId);
-      const predecessor = command === 'restore' ? workspaceDbPath(targetRoot, f.badId) : undefined;
-      const predecessorBytes = predecessor ? readFileSync(predecessor) : undefined;
-      const requestId = randomUUID();
-      const argv = [
-        command,
-        '--data-root',
-        targetRoot,
-        '--bundle-root',
-        f.bundleRoot,
-        '--request-id',
-        requestId,
-        ...(command === 'restore' ? ['--workspace-id', f.badId] : ['--target-owner-id', ownerId]),
-      ];
-      await expect(runCli(argv, () => {}, f)).rejects.toMatchObject({
-        code: 'convergence_removed',
-        mechanism: 'B-1',
-      });
+      const predecessor = workspaceDbPath(targetRoot, f.badId);
+      await expect(
+        runCli(
+          [
+            command,
+            '--data-root',
+            targetRoot,
+            '--bundle-root',
+            f.bundleRoot,
+            '--request-id',
+            randomUUID(),
+            '--workspace-id',
+            f.badId,
+          ],
+          () => {},
+          f
+        )
+      ).resolves.toMatchObject({ disposition: 'restored' });
+      expect(workspaceDbPath(targetRoot, f.badId)).not.toBe(predecessor);
+      const restored = openWorkspaceDb(targetRoot, f.badId);
+      try {
+        const row = restored.sqlite
+          .prepare('SELECT record_json FROM recurring_schedules WHERE id=?')
+          .pluck()
+          .get(f.scheduleId) as string;
+        expect(JSON.parse(row)).toMatchObject({
+          status: 'paused',
+          nextScheduledAt: null,
+          authorization: null,
+        });
+        expect(
+          restored.sqlite
+            .prepare('SELECT queue_entry_id FROM recurring_occurrences WHERE kind=?')
+            .pluck()
+            .all('slot')
+        ).toContain(f.queueEntryId);
+      } finally {
+        restored.sqlite.close();
+      }
       expect(before.scheduler_admission_entries).toEqual([]);
       expect(before.scheduler_execution_attempts).toEqual([]);
       expect(schedulingState(targetRoot, f.badId)).toEqual(before);
-      if (predecessor) {
-        expect(workspaceDbPath(targetRoot, f.badId)).toBe(predecessor);
-        expect(readFileSync(predecessor)).toEqual(predecessorBytes);
-      }
       expect(
         existsSync(join(targetRoot, 'workspaces', f.badId, 'imports/recurrence-history.json'))
       ).toBe(false);
