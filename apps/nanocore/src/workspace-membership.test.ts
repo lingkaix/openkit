@@ -19,13 +19,13 @@ import { createAppWithLocalIdentity as createApp } from './test-support/app.js';
 import { serializeKnowledgePageFixture } from './test-support/knowledge-page.js';
 import { ensureLocalUser } from './test-support/local-user.js';
 import { operationRequest } from './test-support/operation-request.js';
+import { workspaceMembershipDecisionFixture } from './test-support/resource-policy.js';
 import { recordWorkspaceOwnerMembership } from './test-support/workspace-membership.js';
 import {
   admitPlacementTestMember,
   readOwnerMembershipRow,
   readOwnerMembershipRows,
   removePlacementTestMember,
-  runPlacementMembershipSql,
 } from './test-support/workspace-membership-location.js';
 import {
   ensureUserQuickChatWorkspace,
@@ -33,7 +33,9 @@ import {
 } from './workspace-membership.js';
 import {
   listActiveWorkspaceIdsForActor,
+  removeWorkspaceMember,
   resolveWorkspaceMembershipRelation,
+  transferWorkspaceOwnership,
 } from './workspace-sharing.js';
 
 /**
@@ -268,9 +270,20 @@ describe('workspace membership foundation', () => {
       const threads = store.listThreads(workspace.id);
       if (quarantined)
         refuseScope(dataRoot, { scope: 'workspace', id: workspace.id, check: 'database' });
-      await expect(ensureUserQuickChatWorkspace(input)).rejects.toThrowError(
-        WorkspaceOwnerMembershipRemovedError
-      );
+      const ensured = ensureUserQuickChatWorkspace(input);
+      if (quarantined)
+        // auth/README.md:113, workspace-membership.ts:113-118: authentication keeps quarantined-home
+        // isolation. The provisioner returns before any member read and never replaces the home.
+        await expect(ensured).resolves.toBeUndefined();
+      else await expect(ensured).rejects.toThrowError(WorkspaceOwnerMembershipRemovedError);
+      // Either way the removed owner gains no ordinary Workspace authority.
+      expect(
+        resolveWorkspaceMembershipRelation(
+          coreDb,
+          workspace.id,
+          'usr_00000000-0000-7000-8000-000000000001'
+        )
+      ).toBeNull();
       expect(readOwnerMembershipRows(coreDb, workspace.id)).toEqual(membership);
       expect(
         coreDb.sqlite
@@ -469,42 +482,46 @@ describe('workspace membership foundation', () => {
         ownerUserId: 'usr_00000000-0000-7036-b7d6-6d53799d5d56',
         workspaceId: 'ws_00000000-0000-70d7-9c64-1e9a1f80c0e9',
       });
-      expect(() =>
-        coreDb.sqlite
-          .prepare('UPDATE workspace_registry SET owner_user_id = ? WHERE workspace_id = ?')
-          .run(
-            'usr_00000000-0000-750e-951f-bebbf278d045',
-            'ws_00000000-0000-70d7-9c64-1e9a1f80c0e9'
-          )
-      ).toThrow('workspace_owner_membership_required');
       const guardedWorkspace = 'ws_00000000-0000-70d7-9c64-1e9a1f80c0e9';
       const guardedOwner = 'usr_00000000-0000-7036-b7d6-6d53799d5d56';
-      expect(() =>
-        runPlacementMembershipSql(coreDb, guardedWorkspace, (db) => {
-          db.prepare(
-            `UPDATE workspace_members
-             SET status = 'removed'
-             WHERE workspace_id = ? AND user_id = ?`
-          ).run(guardedWorkspace, guardedOwner);
-        })
-      ).toThrow();
-      expect(() =>
-        runPlacementMembershipSql(coreDb, guardedWorkspace, (db) => {
-          db.prepare(
-            `UPDATE workspace_members
-             SET user_id = 'usr_00000000-0000-750e-951f-bebbf278d045'
-             WHERE workspace_id = ? AND user_id = ?`
-          ).run(guardedWorkspace, guardedOwner);
-        })
-      ).toThrow();
-      expect(() =>
-        runPlacementMembershipSql(coreDb, guardedWorkspace, (db) => {
-          db.prepare('DELETE FROM workspace_members WHERE workspace_id = ? AND user_id = ?').run(
-            guardedWorkspace,
-            guardedOwner
-          );
-        })
-      ).toThrow();
+      // P04: members live in the Workspace generation, so bare Core or Workspace SQL meets no
+      // cross-file owner guard. The owner change path refuses a target without an active member
+      // row before the Core CAS, and the current owner cannot be removed.
+      const readRegistry = () =>
+        coreDb.sqlite
+          .prepare('SELECT owner_user_id, revision FROM workspace_registry WHERE workspace_id = ?')
+          .get(guardedWorkspace) as { owner_user_id: string; revision: number };
+      const registryBefore = readRegistry();
+      const authorization = workspaceMembershipDecisionFixture(
+        coreDb,
+        guardedOwner,
+        guardedWorkspace
+      );
+      expect(
+        coreDb.sqlite.transaction(() =>
+          transferWorkspaceOwnership({
+            authorization,
+            coreDb,
+            workspaceId: guardedWorkspace,
+            actorUserId: guardedOwner,
+            targetUserId: 'usr_00000000-0000-750e-951f-bebbf278d045',
+            expectedRegistryRevision: registryBefore.revision,
+          })
+        )()
+      ).toEqual({ kind: 'workspace_access_denied' });
+      expect(readRegistry()).toEqual(registryBefore);
+      expect(
+        coreDb.sqlite.transaction(() =>
+          removeWorkspaceMember({
+            authorization,
+            coreDb,
+            workspaceId: guardedWorkspace,
+            actorUserId: guardedOwner,
+            memberUserId: guardedOwner,
+            expectedRevision: 1,
+          })
+        )()
+      ).toEqual({ kind: 'owner_transfer_required' });
       expect(() =>
         recordWorkspaceOwnerMembership({
           coreDb,

@@ -409,7 +409,8 @@ const cases = [
     'POST',
     '/api/app/workspace-deletions/$workspace/recover',
     { deletionRequestId: REQUEST_ID },
-    409,
+    // 09c3dc729 removed B-1: the route refuses before its first effect.
+    501,
   ],
 ] as const;
 
@@ -470,7 +471,7 @@ it.each(cases)(
           message: expect.stringContaining('workspace.archive'),
         });
       if (id === 'workspace.deleted-recover')
-        expect(result).toMatchObject({ code: 'recovery_required' });
+        expect(result).toMatchObject({ code: 'convergence_removed' });
     } finally {
       await state.close();
     }
@@ -1163,10 +1164,11 @@ it('lets the non-admin owner complete W8, retains private history and refuses re
         )
       );
     const refused = await recover();
-    expect(refused.status).toBe(409);
+    // 09c3dc729 removed B-1: deleted-Workspace recovery refuses before its first effect.
+    expect(refused.status).toBe(501);
     expect(await refused.json()).toMatchObject({
-      code: 'recovery_required',
-      message: expect.stringContaining('retained backup and deletion closure'),
+      code: 'convergence_removed',
+      message: expect.stringContaining('removed mechanism B-1'),
     });
     expect((await memberRead()).ok).toBe(false);
     const replay = await remove(archived.revision);
@@ -1266,10 +1268,11 @@ it('keeps terminal W8 closed over unreviewed bytes after restart and exact repla
         }
       )
     );
-    expect(recover.status).toBe(409);
+    // 09c3dc729 removed B-1: deleted-Workspace recovery refuses before its first effect.
+    expect(recover.status).toBe(501);
     expect(await recover.json()).toMatchObject({
-      code: 'recovery_required',
-      message: expect.stringContaining('retained backup and deletion closure'),
+      code: 'convergence_removed',
+      message: expect.stringContaining('removed mechanism B-1'),
     });
     const held = await remove(restarted);
     expect(held.status, await held.clone().text()).toBe(200);
@@ -1417,10 +1420,11 @@ it('separates the W8 administrator from the original owner and retains Goal resp
       deletionRequestId: requestId,
       requestId: randomUUID(),
     });
-    expect(request.status).toBe(409);
+    // 09c3dc729 removed B-1: deleted-Workspace recovery refuses before its first effect.
+    expect(request.status).toBe(501);
     expect(await request.json()).toMatchObject({
-      code: 'recovery_required',
-      message: expect.stringContaining('retained backup and deletion closure'),
+      code: 'convergence_removed',
+      message: expect.stringContaining('removed mechanism B-1'),
     });
     expect(members()).toEqual(beforeMembers);
     expect(readWorkspaceLifecycle(f.coreDb.sqlite, f.workspaceId)).toEqual(terminal);
@@ -1574,10 +1578,11 @@ it('retains private ownership in the sealed administrator W8 backup', async () =
         { headers, body: JSON.stringify({ requestId: randomUUID(), deletionRequestId: requestId }) }
       )
     );
-    expect(recovery.status).toBe(409);
+    // 09c3dc729 removed B-1: deleted-Workspace recovery refuses before its first effect.
+    expect(recovery.status).toBe(501);
     expect(await recovery.json()).toMatchObject({
-      code: 'recovery_required',
-      message: expect.stringContaining('retained backup and deletion closure'),
+      code: 'convergence_removed',
+      message: expect.stringContaining('removed mechanism B-1'),
     });
     expect(readWorkspaceLifecycle(f.coreDb.sqlite, f.workspaceId)).toEqual(terminal);
     expect(

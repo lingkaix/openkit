@@ -14,11 +14,16 @@ import { join, relative, sep } from 'node:path';
 import { Worker } from 'node:worker_threads';
 import Database from 'better-sqlite3';
 import { describe, expect, it, vi } from 'vitest';
+import { disableCanonicalUser } from '../auth/user-lifecycle.js';
 import { formatBootFailureMessage, runBootPhases } from '../bootstrap/phases.js';
 import { BootConfigError } from '../config/mode';
 import { testEntityId } from '../test-support/entity-ids.js';
 import { createTestStore } from '../test-support/store.js';
 import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
+import {
+  acceptWorkspaceInvitation,
+  resolveWorkspaceMembershipRelation,
+} from '../workspace-sharing.js';
 import { shutdownControlStoreWorkerClient } from './control-store-worker-client.js';
 import { openCoreDb, openUserDb, openWorkspaceDb } from './db';
 import { coreDbPath, workspaceDbPath } from './fs-layout';
@@ -961,33 +966,88 @@ describe('database setup', () => {
     }
   });
 
-  it.each([
-    ['workspace_registry', 'owner_user_id'],
-    ['workspace_members', 'user_id'],
-  ] as const)('restricts user deletion through %s.%s', (tableName, columnName) => {
+  it.each([['workspace_registry', 'owner_user_id']] as const)(
+    'restricts user deletion through %s.%s',
+    (tableName, columnName) => {
+      const dataRoot = createDataRoot();
+      const coreDb = openCoreDb(dataRoot);
+
+      try {
+        applyMigrations(coreDb);
+
+        const foreignKeys = coreDb.sqlite
+          .prepare(`PRAGMA foreign_key_list(${tableName})`)
+          .all() as Array<{
+          from: string;
+          on_delete: string;
+          table: string;
+          to: string;
+        }>;
+
+        expect(foreignKeys).toContainEqual(
+          expect.objectContaining({
+            from: columnName,
+            on_delete: 'RESTRICT',
+            table: 'users',
+            to: 'id',
+          })
+        );
+      } finally {
+        coreDb.sqlite.close();
+      }
+    }
+  );
+
+  it('keeps member user validity in Identity, not a cross-file foreign key', () => {
     const dataRoot = createDataRoot();
     const coreDb = openCoreDb(dataRoot);
+    const ownerUserId = 'usr_00000000-0000-7011-88df-c2b1e8466b6f';
+    const workspaceId = 'ws_00000000-0000-7c1f-9bfb-ef82611610b6';
 
     try {
       applyMigrations(coreDb);
-
-      const foreignKeys = coreDb.sqlite
-        .prepare(`PRAGMA foreign_key_list(${tableName})`)
-        .all() as Array<{
-        from: string;
-        on_delete: string;
-        table: string;
-        to: string;
-      }>;
-
-      expect(foreignKeys).toContainEqual(
-        expect.objectContaining({
-          from: columnName,
-          on_delete: 'RESTRICT',
-          table: 'users',
-          to: 'id',
-        })
-      );
+      const now = Date.now();
+      coreDb.sqlite
+        .prepare(
+          `INSERT INTO users (
+            id, display_name, email, email_verified, created_at, updated_at, kind
+          ) VALUES (?, 'Owner', 'owner@example.com', false, ?, ?, 'human')`
+        )
+        .run(ownerUserId, now, now);
+      recordWorkspaceOwnerMembership({ coreDb, ownerUserId, workspaceId });
+      // P04: member facts live in the selected Workspace generation; Core keeps no member table.
+      expect(
+        coreDb.sqlite
+          .prepare(
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'workspace_members'"
+          )
+          .get()
+      ).toBeUndefined();
+      const workspaceDb = openWorkspaceDb(dataRoot, workspaceId);
+      try {
+        expect(
+          workspaceDb.sqlite.prepare('PRAGMA foreign_key_list(workspace_members)').all()
+        ).toEqual([
+          expect.objectContaining({ from: 'invitation_id', table: 'workspace_invitations' }),
+        ]);
+        const insertMember = workspaceDb.sqlite.prepare(
+          `INSERT INTO workspace_members (
+            workspace_id, user_id, status, invitation_id, joined_at, removed_at,
+            revision, created_at, updated_at
+          ) VALUES (?, 'usr_00000000-0000-7a9e-8345-2bce44a3dce0', ?, NULL, ?, ?, ?, ?, ?)`
+        );
+        const at = '2026-07-19T00:00:00.000Z';
+        expect(() => insertMember.run(workspaceId, 'left', at, at, 1, at, at)).toThrow();
+        expect(() => insertMember.run(workspaceId, 'active', at, at, 1, at, at)).toThrow();
+        expect(() => insertMember.run(workspaceId, 'removed', at, null, 1, at, at)).toThrow();
+        expect(() => insertMember.run(workspaceId, 'active', at, null, 0, at, at)).toThrow();
+      } finally {
+        workspaceDb.sqlite.close();
+      }
+      // Identity validates the current Core user on every relation read.
+      expect(resolveWorkspaceMembershipRelation(coreDb, workspaceId, ownerUserId)).toBe('owner');
+      coreDb.sqlite.transaction(() => disableCanonicalUser(coreDb, ownerUserId))();
+      expect(resolveWorkspaceMembershipRelation(coreDb, workspaceId, ownerUserId)).toBeNull();
     } finally {
       coreDb.sqlite.close();
     }
@@ -1054,11 +1114,34 @@ describe('database setup', () => {
           createdAt
         )
       ).toThrow();
-      expect(() =>
+      // Identity exposes deactivation only (docs/core/identity.md:95): the invitee and the
+      // invitation history stay, and the disabled invitee can no longer accept.
+      coreDb.sqlite.transaction(() =>
+        disableCanonicalUser(coreDb, 'usr_00000000-0000-7a9e-8345-2bce44a3dce0')
+      )();
+      expect(
+        coreDb.sqlite.transaction(() =>
+          acceptWorkspaceInvitation({
+            coreDb,
+            workspaceId: 'ws_00000000-0000-7c1f-9bfb-ef82611610b6',
+            invitationId: 'inv_00000000-0000-7193-8d2d-2af4371e1697',
+            inviteeUserId: 'usr_00000000-0000-7a9e-8345-2bce44a3dce0',
+            expectedRevision: 1,
+          })
+        )()
+      ).toEqual({ kind: 'workspace_access_denied' });
+      expect(
         coreDb.sqlite
-          .prepare('DELETE FROM users WHERE id = ?')
-          .run('usr_00000000-0000-7a9e-8345-2bce44a3dce0')
-      ).toThrow();
+          .prepare('SELECT status FROM users WHERE id = ?')
+          .pluck()
+          .get('usr_00000000-0000-7a9e-8345-2bce44a3dce0')
+      ).toBe('disabled');
+      expect(
+        workspaceDb.sqlite
+          .prepare('SELECT status FROM workspace_invitations WHERE invitation_id = ?')
+          .pluck()
+          .get('inv_00000000-0000-7193-8d2d-2af4371e1697')
+      ).toBe('pending');
       expect(
         workspaceDb.sqlite
           .prepare(

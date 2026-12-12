@@ -1977,10 +1977,11 @@ it('preserves private Thread ownership only in the sealed W8 backup', async () =
           { body: JSON.stringify({ deletionRequestId, requestId: randomUUID() }) }
         )
       );
-      expect(refused.status).toBe(409);
+      // 09c3dc729 removed B-1: deleted-Workspace recovery refuses before its first effect.
+      expect(refused.status).toBe(501);
       expect(await refused.json()).toMatchObject({
-        code: 'recovery_required',
-        message: expect.stringContaining('retained backup and deletion closure'),
+        code: 'convergence_removed',
+        message: expect.stringContaining('removed mechanism B-1'),
       });
       expect(existsSync(join(dataRoot, 'workspaces', workspace.id))).toBe(false);
       expect(readReceipt()).toBe(receipt);
@@ -2177,10 +2178,11 @@ it('retains a Thread-owned retrieval trace in the verified operational deletion 
         }
       )
     );
-    expect(unboundRecovery.status).toBe(409);
+    // 09c3dc729 removed B-1: deleted-Workspace recovery refuses before its first effect.
+    expect(unboundRecovery.status).toBe(501);
     expect(await unboundRecovery.json()).toMatchObject({
-      code: 'recovery_required',
-      message: expect.stringContaining('retained backup and deletion closure'),
+      code: 'convergence_removed',
+      message: expect.stringContaining('removed mechanism B-1'),
     });
     expect(existsSync(join(dataRoot, 'workspaces', workspace.id))).toBe(false);
     expect(readReceipt()).toBe(receipt);
@@ -2371,32 +2373,15 @@ it('terminates ordinary Workspace authority and retains exact Core tombstone lin
       revision: archived.revision + 1,
       status: 'deleted',
     });
-    const deletedOwner = readOwnerMembershipRow(
-      coreDb,
-      workspace.id,
-      'usr_00000000-0000-7000-8000-000000000001'
-    );
-    expect(deletedOwner ? { status: deletedOwner.status } : undefined).toEqual({
-      status: 'active',
-    });
-    const deletedMember = readOwnerMembershipRow(
-      coreDb,
-      workspace.id,
-      'usr_00000000-0000-7d56-82f8-ec994b63859b'
-    );
-    expect(
-      deletedMember
-        ? { removed_at: deletedMember.removed_at, status: deletedMember.status }
-        : undefined
-    ).toEqual({ removed_at: expect.any(String), status: 'removed' });
-    const deletedInvitation = readOwnerInvitationRows(coreDb, workspace.id).find(
-      (row) => row.invitation_id === 'inv_00000000-0000-74df-bb9f-c7268d65b989'
-    );
-    expect(
-      deletedInvitation
-        ? { revoked_at: deletedInvitation.revoked_at, status: deletedInvitation.status }
-        : undefined
-    ).toEqual({ revoked_at: expect.any(String), status: 'revoked' });
+    // P04: membership lives in the selected Workspace generation. W8 commits Deleted, then reclaims
+    // that exact generation, so no online member or invitation fact remains. The original owner stays
+    // on the Core registry (above) and in the sealed closure (verifyClosure below).
+    for (const userId of [
+      'usr_00000000-0000-7000-8000-000000000001',
+      'usr_00000000-0000-7d56-82f8-ec994b63859b',
+    ])
+      expect(readOwnerMembershipRow(coreDb, workspace.id, userId)).toBeUndefined();
+    expect(readOwnerInvitationRows(coreDb, workspace.id)).toEqual([]);
     expect(
       coreDb.sqlite
         .prepare(
@@ -2452,10 +2437,11 @@ it('terminates ordinary Workspace authority and retains exact Core tombstone lin
         { body: JSON.stringify({ deletionRequestId: requestId, requestId: randomUUID() }) }
       )
     );
-    expect(refused.status).toBe(409);
+    // 09c3dc729 removed B-1: deleted-Workspace recovery refuses before its first effect.
+    expect(refused.status).toBe(501);
     expect(await refused.json()).toMatchObject({
-      code: 'recovery_required',
-      message: expect.stringContaining('retained backup and deletion closure'),
+      code: 'convergence_removed',
+      message: expect.stringContaining('removed mechanism B-1'),
     });
     const replay = await remove(archived.revision);
     expect(replay.status, await replay.clone().text()).toBe(200);
@@ -2653,10 +2639,11 @@ it('refuses legacy reactivation with query-only Main and preserves the exact W8 
         { body: JSON.stringify({ deletionRequestId: f.requestId, requestId: recoveryRequestId }) }
       )
     );
-    expect(recovery.status).toBe(409);
+    // 09c3dc729 removed B-1: deleted-Workspace recovery refuses before its first effect.
+    expect(recovery.status).toBe(501);
     expect(await recovery.json()).toMatchObject({
-      code: 'recovery_required',
-      message: expect.stringContaining('retained backup and deletion closure'),
+      code: 'convergence_removed',
+      message: expect.stringContaining('removed mechanism B-1'),
     });
     expect(tuple()).toEqual(terminal);
     expect(
@@ -3513,10 +3500,11 @@ it('replays an exact W8 deletion after cold restart without opening its retired 
         { body: JSON.stringify({ deletionRequestId: f.requestId, requestId: randomUUID() }) }
       )
     );
-    expect(refused.status).toBe(409);
+    // 09c3dc729 removed B-1: deleted-Workspace recovery refuses before its first effect.
+    expect(refused.status).toBe(501);
     expect(await refused.json()).toMatchObject({
-      code: 'recovery_required',
-      message: expect.stringContaining('retained backup and deletion closure'),
+      code: 'convergence_removed',
+      message: expect.stringContaining('removed mechanism B-1'),
     });
     const response = await f.invoke(archived.revision);
     expect(response.status, await response.clone().text()).toBe(200);

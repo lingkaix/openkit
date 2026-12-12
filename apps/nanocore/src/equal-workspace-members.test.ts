@@ -185,7 +185,8 @@ it('admits member management while owner-only W8 preserves private history and e
       requestId: randomUUID(),
       deletionRequestId: randomUUID(),
     });
-    expect(missingRecovery.status).toBe(409);
+    // 09c3dc729 removed B-1: deleted-Workspace recovery refuses before its first effect.
+    expect(missingRecovery.status).toBe(501);
     expect(existsSync(join(root, 'server', 'backups', 'workspaces', workspace.id))).toBe(false);
     const requestId = randomUUID();
     const deleteInput = (revision: number) => ({
@@ -312,10 +313,11 @@ it('admits member management while owner-only W8 preserves private history and e
       requestId: randomUUID(),
       deletionRequestId: requestId,
     });
-    expect(refusedRecovery.status).toBe(409);
+    // 09c3dc729 removed B-1: deleted-Workspace recovery refuses before its first effect.
+    expect(refusedRecovery.status).toBe(501);
     expect(await refusedRecovery.json()).toMatchObject({
-      code: 'recovery_required',
-      message: expect.stringContaining('retained backup and deletion closure'),
+      code: 'convergence_removed',
+      message: expect.stringContaining('removed mechanism B-1'),
     });
     expect(readWorkspaceLifecycle(coreDb.sqlite, workspace.id)).toMatchObject({
       state: 'deleted',
