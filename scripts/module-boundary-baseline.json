@@ -3183,12 +3183,6 @@
       "apps/nanocore/src/storage/control-kernel-proof-codecs.ts|KernelExecutionGrant": 1,
       "apps/nanocore/src/storage/control-kernel-proof-codecs.ts|KernelInputStep": 1
     },
-    "apps/nanocore/src/runtime/external-trigger-service.ts": {
-      "apps/nanocore/src/auth/operation-authorizer.ts|currentWorkerLineageWorkspaceAuthority": 1,
-      "apps/nanocore/src/auth/thread-visibility.ts|canDiscloseThreadToAudience": 1,
-      "apps/nanocore/src/auth/thread-visibility.ts|isThreadIdVisible": 1,
-      "apps/nanocore/src/storage/workspace-file-records.ts|readPublishedTurnFileRecords": 1
-    },
     "apps/nanocore/src/runtime/feedback.ts": {
       "apps/nanocore/src/lib/store.ts|FsStore": 1,
       "apps/nanocore/src/operation-error.ts|OperationError": 1,
@@ -8916,8 +8910,7 @@
       "apps/nanocore/src/audit-events.ts": 1
     },
     "apps/nanocore/src/runtime/external-trigger-service.ts": {
-      "apps/nanocore/src/runtime/recurring-turn-publication.ts": 1,
-      "apps/nanocore/src/storage/workspace-file-records.ts": 1
+      "apps/nanocore/src/runtime/recurring-turn-publication.ts": 1
     },
     "apps/nanocore/src/runtime/feedback.ts": {
       "apps/nanocore/src/lib/store.ts": 1,

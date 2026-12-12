@@ -74,7 +74,15 @@ export function readRecurringPortableHistory(
       r.snapshot.actor.id !== s.id ||
       r.snapshot.actor.responsibleUserId !== s.responsibleUserId ||
       r.definitionRevision > s.revision ||
-      (references && !references.threadIds.has(r.snapshot.threadId))
+      // A refused event reserves a child id, but a lost poll cannot create the Thread.
+      (references &&
+        !references.threadIds.has(r.snapshot.threadId) &&
+        !(
+          'source' in r &&
+          r.source.kind === 'event' &&
+          r.outcome?.kind === 'refused' &&
+          !references.turns.has(r.turnId)
+        ))
     )
       throw new Error('Contradictory occurrence lineage.');
     ids.add(r.id);

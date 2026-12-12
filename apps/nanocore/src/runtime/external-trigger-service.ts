@@ -2,8 +2,7 @@ import { realpathSync } from 'node:fs';
 import { isDeepStrictEqual } from 'node:util';
 import { type ActorRef, allocateEntityId, SubmitTurnInputRequestSchema } from '@openkit/protocol';
 import { z } from 'zod';
-import { currentWorkerLineageWorkspaceAuthority } from '../auth/operation-authorizer.js';
-import { canDiscloseThreadToAudience, isThreadIdVisible } from '../auth/thread-visibility.js';
+
 import type { AutomationStore } from '../lib/automation-store.js';
 import {
   findSchedulerAdmissionForStart,
@@ -12,8 +11,6 @@ import {
 } from '../scheduler-records.js';
 import { getControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
 import { matchesOccurrence } from '../storage/recurring-records.js';
-import { readPublishedTurnFileRecords } from '../storage/workspace-file-records.js';
-import { readOccupiedWorker } from './nanohost-attempt-records.js';
 
 import { TurnStartValidationError } from './orchestrator.js';
 import {
@@ -21,7 +18,7 @@ import {
   resolveAgentForProductTurn,
   type startProductTurn,
 } from './product-turn-start.js';
-import { publishOccurrence } from './recurring-schedule-service.js';
+import { publishOccurrence, validatePollSource } from './recurring-schedule-service.js';
 import { recurringCanonicalTurnPublicationIssue } from './recurring-turn-publication.js';
 
 /** Authenticated package lineage; none of these fields may come from model arguments. */
@@ -82,47 +79,14 @@ export async function admitExternalTriggerEvent(input: ExternalTriggerServiceInp
       schedule.authorization?.userId !== occurrence.initiatedBy
     )
       throw denied();
-    const validateSource = () => {
-      const dataRoot = input.store.getDataRoot();
-      const turn = dataRoot
-        ? (readPublishedTurnFileRecords(
-            dataRoot,
-            source.workspaceId,
-            source.threadId,
-            source.turnId
-          )?.turn ?? null)
-        : null;
-      const session = readOccupiedWorker(coreDb, source);
-      if (
-        schedule.status !== 'active' ||
-        schedule.workspaceId !== source.workspaceId ||
-        occurrence.scheduleId !== schedule.id ||
-        occurrence.snapshot.threadId !== source.threadId ||
-        !isDeepStrictEqual(schedule.actor, source.triggerActor) ||
-        !isDeepStrictEqual(occurrence.snapshot.actor, source.triggerActor) ||
-        recurringCanonicalTurnPublicationIssue(entry, turn) ||
-        turn?.status !== 'running' ||
-        session?.id !== source.agentSessionId ||
-        session.environmentPackageSnapshotId !== source.packageSnapshotId ||
-        session.agentId !== turn.agentId ||
-        input.store.getThread(source.workspaceId, source.threadId).visibility !== 'workspace' ||
-        !canDiscloseThreadToAudience(
-          input.store,
-          input.store.getThread(source.workspaceId, source.threadId),
-          null
-        ) ||
-        !isThreadIdVisible(
-          input.store,
-          source.workspaceId,
-          source.threadId,
-          schedule.responsibleUserId
-        ) ||
-        !currentWorkerLineageWorkspaceAuthority(coreDb, source, 'turn.run', true) ||
-        !currentWorkerLineageWorkspaceAuthority(coreDb, source, 'runtime.launch', true)
-      )
-        throw denied();
-    };
-    validateSource();
+    if (
+      schedule.status !== 'active' ||
+      schedule.workspaceId !== source.workspaceId ||
+      occurrence.scheduleId !== schedule.id ||
+      !isDeepStrictEqual(schedule.actor, source.triggerActor)
+    )
+      throw denied();
+    validatePollSource(input, source, entry, occurrence);
     const key = { scheduleId: schedule.id, eventKey: eventKey.data };
     let record = await input.schedules.occurrence(source.workspaceId, key);
     let duplicate = !!record;
@@ -159,27 +123,7 @@ export async function admitExternalTriggerEvent(input: ExternalTriggerServiceInp
       event.source.sourceTurnId === source.turnId
     ) {
       record = await client.runOperation(
-        async () => {
-          validateSource();
-          return publishOccurrence(
-            {
-              ...input,
-              externalAdmission: {
-                ...key,
-                source: {
-                  workspaceId: source.workspaceId,
-                  threadId: source.threadId,
-                  turnId: source.turnId,
-                  agentSessionId: source.agentSessionId,
-                  packageSnapshotId: source.packageSnapshotId,
-                  triggerActor: source.triggerActor,
-                },
-              },
-              validateAdmissionSource: validateSource,
-            },
-            event
-          );
-        },
+        () => publishOccurrence({ ...input, pollSource: source }, event),
         { ...owner, turnId: event.turnId }
       );
     }

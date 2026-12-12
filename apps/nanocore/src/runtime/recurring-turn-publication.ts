@@ -34,15 +34,7 @@ export function recurringTurnPublicationIssue(
   entry: CoreSchedulerQueueEntry
 ): AutomationOccurrence['publicationIssue'] {
   try {
-    const dataRoot = store.getDataRoot();
-    if (!dataRoot) return 'turn_missing';
-
-    const turn = readPublishedTurnFileRecords(
-      dataRoot,
-      entry.workspaceId,
-      entry.threadId,
-      entry.turnId
-    )?.turn;
+    const turn = readScheduledTurn(store, entry);
     const issue = recurringCanonicalTurnPublicationIssue(entry, turn ?? null);
     if (issue) return issue;
     // Native consumers use the Store Turn; export uses the canonical Turn directly.
@@ -52,4 +44,13 @@ export function recurringTurnPublicationIssue(
   } catch {
     return 'turn_contradictory';
   }
+}
+
+/** Reads the canonical publication for an original queue key before a poll can issue a child. */
+export function readScheduledTurn(store: FsStore, entry: CoreSchedulerQueueEntry) {
+  const root = store.getDataRoot();
+  return root
+    ? (readPublishedTurnFileRecords(root, entry.workspaceId, entry.threadId, entry.turnId)?.turn ??
+        null)
+    : null;
 }

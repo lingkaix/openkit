@@ -19,7 +19,7 @@ import { currentWorkspaceAuthority } from '../auth/operation-authorizer.js';
 import { type RuntimeConfigSnapshot, resolveDefaultAgentId } from '../config/runtime-config.js';
 import { StructuredWorkerDelegationRequestSchema } from '../internal-agents/delegation.js';
 import { type CommandRequestRecord, type FsStore, StoreRecordNotFoundError } from '../lib/store.js';
-import { OperationError } from '../operation-error.js';
+import { OperationError, WORKSPACE_ACCESS_DENIED } from '../operation-error.js';
 import type { ProviderCredentialResolver } from '../providers/registry.js';
 import {
   type CoreSchedulerQueueEntry,
@@ -114,6 +114,8 @@ interface StartProductTurnInput
   readonly externalAdmission?: z.infer<typeof ExternalSourceSchema>;
   /** Rechecks current readonly source facts after native open while the source admission remains held. */
   readonly validateAdmissionSource?: () => void;
+  /** Materialize the isolated event Thread after checking the live poll. */
+  readonly prepareEventThread?: () => Promise<void>;
   /**
    * The Core scheduler writer's own posting record for this admission. It is set only once the
    * post began, so a refusal while it is unset proves that nothing was submitted.
@@ -210,19 +212,25 @@ export async function startProductTurn(input: StartProductTurnInput) {
       : input.requestActor?.kind === 'token' && input.requestActor.tokenScope === 'server-admin'
         ? (input.requestActor.tokenId ?? null)
         : null;
-  if (
-    !currentWorkspaceAuthority(
-      input.coreDb,
-      input.input.workspaceId,
-      canonicalTriggerActor,
-      'runtime.launch',
-      true,
-      input.requestActor
-    )
-  ) {
-    throw new TurnStartValidationError('workspace_access_denied', 'Workspace access denied.', 403);
-  }
-
+  const requireLaunchAuthority = () => {
+    if (
+      !currentWorkspaceAuthority(
+        input.coreDb!,
+        input.input.workspaceId,
+        canonicalTriggerActor,
+        'runtime.launch',
+        true,
+        input.requestActor
+      )
+    ) {
+      throw new TurnStartValidationError(
+        WORKSPACE_ACCESS_DENIED.code,
+        WORKSPACE_ACCESS_DENIED.message,
+        WORKSPACE_ACCESS_DENIED.status
+      );
+    }
+  };
+  if (!input.stagedInput) requireLaunchAuthority();
   input.store.getWorkspace(input.input.workspaceId);
   const responsibleUserId =
     canonicalTriggerActor.kind === 'user'
@@ -296,7 +304,7 @@ export async function startProductTurn(input: StartProductTurnInput) {
         409
       );
   }
-  requireAvailableThread();
+  if (!input.stagedInput) requireAvailableThread();
 
   const backend = input.turnExecutor.executionBackend;
   if (!backend)
@@ -441,8 +449,14 @@ export async function startProductTurn(input: StartProductTurnInput) {
         },
         ...(input.externalAdmission ? { external: input.externalAdmission } : {}),
       },
-      (request) => {
+      async (request) => {
+        if (input.stagedInput) requireLaunchAuthority();
         input.validateAdmissionSource?.();
+        if (input.prepareEventThread) {
+          await input.prepareEventThread();
+          requireLaunchAuthority();
+          input.validateAdmissionSource?.();
+        }
         input.store.getWorkspace(input.input.workspaceId);
         assertAgentWorkNotPaused(paused());
         requireAvailableThread();

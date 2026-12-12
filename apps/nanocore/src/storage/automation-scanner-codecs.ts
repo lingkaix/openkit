@@ -27,7 +27,11 @@ export const ControlAutomationScannerSchema = z.discriminatedUnion('action', [
     timestamp,
   }),
   z.strictObject({ action: z.literal('wake') }),
-  z.strictObject({ action: z.literal('scan'), timestamp }),
+  z.strictObject({
+    action: z.literal('scan'),
+    timestamp,
+    after: z.strictObject({ at: z.number().int(), id }).optional(),
+  }),
   z.strictObject({ action: z.literal('find'), queueEntryId: id }),
   z.strictObject({ action: z.literal('duplicate'), scheduleId: id, eventKey }),
   z.strictObject({
@@ -54,12 +58,12 @@ export type ControlAutomationScannerResult =
   | {
       kind: 'history';
       items: (
-        | { kind: 'occurrence'; record: RecurringOccurrence }
+        | { kind: 'occurrence'; record: RecurringOccurrence; turnPublished: boolean }
         | { kind: 'expired-range'; record: ExpiredOccurrenceRange }
       )[];
       nextBefore: string | null;
     }
   | { kind: 'wake'; at: number | null }
-  | { kind: 'scan'; occurrences: RecurringOccurrence[] }
+  | { kind: 'scan'; occurrences: RecurringOccurrence[]; next: { at: number; id: string } | null }
   | { kind: 'occurrence'; record: RecurringOccurrence | null }
   | { kind: 'conflict' | 'missing' | 'denied'; message: string };

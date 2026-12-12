@@ -595,13 +595,13 @@ export function* readSchedulerAdmissionPagesForWorkspace(
 /** Finds either retained identity that would prevent first input selection. */
 export function findSchedulerAdmissionForStart(
   coreDb: CoreDb,
-  input: { readonly queueEntryId: string; readonly turnId: string }
+  input: { readonly queueEntryId?: string; readonly turnId: string }
 ): CoreSchedulerQueueEntry | null {
   const row = coreDb.sqlite
     .prepare(`${schedulerAdmissionSelectSql()}
       WHERE queue_entry_id = ? OR turn_id = ?
       ORDER BY rowid LIMIT 1`)
-    .get(input.queueEntryId, input.turnId) as SchedulerAdmissionEntryRow | undefined;
+    .get(input.queueEntryId ?? null, input.turnId) as SchedulerAdmissionEntryRow | undefined;
   return row ? mapSchedulerAdmissionEntryRow(row) : null;
 }
 

@@ -1331,58 +1331,57 @@
       ]
     },
     {
-      "id": "recurring_schedules_occurrences_expired_ranges",
-      "name": "recurring_schedules, recurring_occurrences & recurring_expired_ranges",
+      "id": "workspace_scheduling",
+      "name": "Workspace schedules, occurrences and skipped ranges",
       "kind": "durable-object",
       "atomicObject": "A2",
       "ownerModule": "M3",
       "spec": {
-        "heading": "Durable definition",
-        "path": "legacy:docs/specs/20260711-scheduler_recurring_event_triggers.md",
-        "lineStart": 73,
-        "lineEnd": 73
+        "heading": "Active Work Semantics",
+        "path": "docs/core/work-model.md",
+        "lineStart": 325,
+        "lineEnd": 325
       },
       "schemaTypes": [
         {
           "kind": "sql-ddl",
           "symbol": "recurring_schedules",
-          "path": "apps/nanocore/drizzle/core/0000_baseline.sql",
-          "lineStart": 157,
-          "lineEnd": 157
+          "path": "apps/nanocore/drizzle/workspace/0000_baseline.sql",
+          "lineStart": 505,
+          "lineEnd": 505
         },
         {
           "kind": "sql-ddl",
           "symbol": "recurring_occurrences",
-          "path": "apps/nanocore/drizzle/core/0000_baseline.sql",
-          "lineStart": 145,
-          "lineEnd": 145
-        },
-        {
-          "kind": "sql-ddl",
-          "symbol": "recurring_expired_ranges",
-          "path": "apps/nanocore/drizzle/core/0000_baseline.sql",
-          "lineStart": 134,
-          "lineEnd": 134
+          "path": "apps/nanocore/drizzle/workspace/0000_baseline.sql",
+          "lineStart": 518,
+          "lineEnd": 518
         }
       ],
       "tests": [
         {
-          "path": "apps/nanocore/src/storage/recurring-records.test.ts",
-          "lineStart": 412,
-          "lineEnd": 412,
-          "name": "S4P W8 — exercises recurring schedules, occurrences and expired ranges through original owners while leaving an adjacent Workspace untouched"
+          "path": "apps/nanocore/src/storage/workspace-scheduling.test.ts",
+          "lineStart": 100,
+          "lineEnd": 100,
+          "name": "keeps definitions and occurrence history only in the selected Workspace"
         },
         {
-          "path": "apps/nanocore/src/storage/recurring-records.test.ts",
-          "lineStart": 193,
-          "lineEnd": 193,
-          "name": "round-trips a complete fixed-interval schedule with its exact authored identity"
+          "path": "apps/nanocore/src/storage/workspace-scheduling.test.ts",
+          "lineStart": 125,
+          "lineEnd": 125,
+          "name": "stages one exact input, recovers the same key and stops activation at W1"
         },
         {
-          "path": "apps/nanocore/src/storage/recurring-records.test.ts",
-          "lineStart": 210,
-          "lineEnd": 210,
-          "name": "round-trips a complete accepted occurrence with exact request identity, deadline and attempt order"
+          "path": "apps/nanocore/src/storage/workspace-scheduling.test.ts",
+          "lineStart": 152,
+          "lineEnd": 152,
+          "name": "retains one exact skipped prefix and refuses overlapping history"
+        },
+        {
+          "path": "apps/nanocore/src/storage/workspace-scheduling.test.ts",
+          "lineStart": 177,
+          "lineEnd": 177,
+          "name": "publishes one ordinary Turn and recovers an unacknowledged outcome by the original Core key"
         }
       ]
     },

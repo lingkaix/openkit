@@ -44,9 +44,10 @@ export function createAutomationOperationImplementations(
           ...record
         } = entry.record;
         const accepted = outcome?.kind === 'accepted';
-        const original = accepted
-          ? findSchedulerAdmissionForStart(dependencies.coreDb!, record)
-          : null;
+        const original =
+          outcome?.kind !== 'refused'
+            ? findSchedulerAdmissionForStart(dependencies.coreDb!, record)
+            : null;
         const queued = original && matchesOccurrence(entry.record, original) ? original : null;
         const code =
           outcome?.kind === 'refused'
@@ -83,7 +84,13 @@ export function createAutomationOperationImplementations(
                 }
               : null,
             schedulerStatus: queued?.status ?? null,
-            publicationIssue: null,
+            publicationIssue:
+              outcome?.kind !== 'refused' && !entry.turnPublished
+                ? 'turn_missing'
+                : original && !queued
+                  ? 'turn_contradictory'
+                  : null,
+            ...(!outcome ? { publicationUncertainSince: record.createdAt } : {}),
           },
         };
       });

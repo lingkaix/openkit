@@ -34,7 +34,12 @@ import {
 } from '../workspace-sharing.js';
 import { evaluateOpenKitAccessTokenUsability } from './access-token.js';
 import type { ThreadPolicyActor } from './identity.js';
-import { readThreadPolicyAncestors, readThreadPolicyFacts } from './thread-visibility.js';
+import {
+  canDiscloseThreadToAudience,
+  isThreadIdVisible,
+  readThreadPolicyAncestors,
+  readThreadPolicyFacts,
+} from './thread-visibility.js';
 
 /** Canonical target of the existing product-authorization entry, also used by credential adapters. */
 export type { ProductAccessTarget } from '../policy/workspace-access.js';
@@ -1317,3 +1322,26 @@ export function bindPolicyPort(
 }
 
 export type { PolicyPort } from './policy-port.js';
+
+/** A polling Worker can create a Workspace-visible child only while its original audience and lease still permit it. */
+export function canPublishScheduledEvent(
+  coreDb: CoreDb,
+  store: FsStore,
+  source: SchedulerExecutionLineage & { readonly triggerActor: ActorRef }
+): boolean {
+  const thread = store.getThread(source.workspaceId, source.threadId);
+  return (
+    source.triggerActor.kind === 'automation' &&
+    !!source.triggerActor.responsibleUserId &&
+    thread.visibility === 'workspace' &&
+    canDiscloseThreadToAudience(store, thread, null) &&
+    isThreadIdVisible(
+      store,
+      source.workspaceId,
+      source.threadId,
+      source.triggerActor.responsibleUserId
+    ) &&
+    !!currentWorkerLineageWorkspaceAuthority(coreDb, source, 'turn.run', true) &&
+    !!currentWorkerLineageWorkspaceAuthority(coreDb, source, 'runtime.launch', true)
+  );
+}

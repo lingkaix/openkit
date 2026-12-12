@@ -1,18 +1,30 @@
 import { resolve } from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
 import { deriveEntityId } from '@openkit/protocol';
-import { currentWorkspaceAuthority } from '../auth/operation-authorizer.js';
+import {
+  canPublishScheduledEvent,
+  currentWorkspaceAuthority,
+} from '../auth/operation-authorizer.js';
 import { isThreadIdVisible } from '../auth/thread-visibility.js';
 import type { AutomationStore } from '../lib/automation-store.js';
 import { StoreRecordNotFoundError } from '../lib/store.js';
 import { TurnStartValidationError, WORKSPACE_ACCESS_DENIED } from '../operation-error.js';
-import { findSchedulerAdmissionForStart } from '../scheduler-records.js';
+import {
+  type CoreSchedulerQueueEntry,
+  findSchedulerAdmissionForStart,
+} from '../scheduler-records.js';
 import {
   getControlStoreWorkerClient,
   readWorkspaceLifecycleAtRoot,
 } from '../storage/control-store-worker-client.js';
 import { matchesOccurrence, type RecurringOccurrence } from '../storage/recurring-records.js';
+
+import { readOccupiedWorker } from './nanohost-attempt-records.js';
 import { startProductTurn } from './product-turn-start.js';
-import { recurringCanonicalTurnPublicationIssue } from './recurring-turn-publication.js';
+import {
+  readScheduledTurn,
+  recurringCanonicalTurnPublicationIssue,
+} from './recurring-turn-publication.js';
 
 type Start = Parameters<typeof startProductTurn>[0];
 type Dependencies = Pick<
@@ -123,12 +135,68 @@ export function startRecurringScheduleService(
   };
 }
 
-/** An accepted Core key can only publish its original Turn. Never submit it again. */
+type PollSource = NonNullable<Start['externalAdmission']>['source'];
+type Publication = Dependencies & Pick<Start, 'snapshot'> & { pollSource?: PollSource };
+
+function deniedPoll() {
+  return new TurnStartValidationError(
+    'external_event_denied',
+    'Scheduled poll admission was denied.',
+    403
+  );
+}
+
+/** Check the original poll, including its exact live launch and package, on both delivery and recovery. */
+export function validatePollSource(
+  input: Pick<Dependencies, 'store' | 'schedules'>,
+  source: PollSource,
+  entry: CoreSchedulerQueueEntry,
+  occurrence: RecurringOccurrence
+) {
+  const coreDb = input.schedules.coreDb;
+  const turn = readScheduledTurn(input.store, entry);
+  const session = readOccupiedWorker(coreDb, source);
+  if (
+    occurrence.snapshot.threadId !== source.threadId ||
+    occurrence.turnId !== source.turnId ||
+    occurrence.workspaceId !== source.workspaceId ||
+    !isDeepStrictEqual(occurrence.snapshot.actor, source.triggerActor) ||
+    recurringCanonicalTurnPublicationIssue(entry, turn) ||
+    turn?.status !== 'running' ||
+    session?.id !== source.agentSessionId ||
+    session.environmentPackageSnapshotId !== source.packageSnapshotId ||
+    session.agentId !== turn.agentId ||
+    !canPublishScheduledEvent(coreDb, input.store, source)
+  )
+    throw deniedPoll();
+}
+
+// A scan and the live poll can reach the same committed event concurrently.
+const publishing = new WeakMap<AutomationStore, Map<string, Promise<RecurringOccurrence>>>();
 export async function publishOccurrence(
-  input: Dependencies & Pick<Start, 'snapshot' | 'externalAdmission' | 'validateAdmissionSource'>,
+  input: Publication,
   r: RecurringOccurrence,
   now = () => new Date().toISOString()
 ) {
+  if (r.source.kind === 'slot') return publishOriginal(input, r, now);
+  let active = publishing.get(input.schedules);
+  if (!active) {
+    active = new Map();
+    publishing.set(input.schedules, active);
+  }
+  const prior = active.get(r.queueEntryId);
+  if (prior) return prior;
+  const work = publishOriginal(input, r, now);
+  active.set(r.queueEntryId, work);
+  try {
+    return await work;
+  } finally {
+    active.delete(r.queueEntryId);
+  }
+}
+
+/** An accepted Core key can only publish its original Turn. Never submit it again. */
+async function publishOriginal(input: Publication, r: RecurringOccurrence, now: () => string) {
   const { schedules, store } = input;
   const db = schedules.coreDb;
   const { workspaceId, turnId, requestId, snapshot } = r;
@@ -169,40 +237,77 @@ export async function publishOccurrence(
     return schedules.settle(r, { kind: 'accepted', at: now() });
   }
   if (r.outcome) return r;
-  if (r.source.kind === 'event' && !input.externalAdmission) throw hold();
-  const schedule = await schedules.getAutomation(r.scheduleId, workspaceId);
-  if (
-    schedule.authorization?.userId !== r.initiatedBy ||
-    schedule.revision !== r.definitionRevision ||
-    schedule.status !== 'active'
-  )
-    throw hold();
-  if (r.source.kind === 'event' && input.externalAdmission) {
-    const { source } = input.externalAdmission;
-    input.validateAdmissionSource?.();
-
-    let existing: ReturnType<typeof store.getThread> | undefined;
+  let externalAdmission: Start['externalAdmission'];
+  let recheckPoll: (() => void) | undefined;
+  if (r.source.kind === 'event') {
+    const latest = await schedules.occurrence(workspaceId, { queueEntryId: r.queueEntryId });
+    if (!latest || !isDeepStrictEqual({ ...latest, outcome: null }, r)) throw hold();
+    if (latest.outcome) return latest;
+    const pollEntry = findSchedulerAdmissionForStart(db, { turnId: r.source.sourceTurnId });
+    if (pollEntry?.workspaceId === workspaceId) {
+      const poll = await schedules.occurrence(workspaceId, {
+        queueEntryId: pollEntry.queueEntryId,
+      });
+      if (
+        !poll ||
+        poll.source.kind !== 'slot' ||
+        poll.outcome?.kind !== 'accepted' ||
+        !matchesOccurrence(poll, pollEntry) ||
+        poll.generation !== r.generation ||
+        poll.scheduleId !== r.scheduleId ||
+        poll.definitionRevision !== r.definitionRevision ||
+        poll.initiatedBy !== r.initiatedBy ||
+        !isDeepStrictEqual(poll.snapshot.actor, actor)
+      )
+        throw hold();
+      const resident = input.pollSource ? null : readOccupiedWorker(db, pollEntry);
+      const source =
+        input.pollSource ??
+        (resident?.environmentPackageSnapshotId
+          ? {
+              workspaceId,
+              threadId: pollEntry.threadId,
+              turnId: pollEntry.turnId,
+              agentSessionId: resident.id,
+              packageSnapshotId: resident.environmentPackageSnapshotId,
+              triggerActor: actor,
+            }
+          : undefined);
+      if (source?.packageSnapshotId) {
+        recheckPoll = () => validatePollSource(input, source, pollEntry, poll);
+        externalAdmission = { scheduleId: r.scheduleId, eventKey: r.source.eventKey, source };
+      }
+    }
+  }
+  let checkVisibility = !externalAdmission;
+  const prepareEventThread = async () => {
+    const parentThreadId = externalAdmission!.source.threadId;
+    let child: ReturnType<typeof store.getThread>;
     try {
-      existing = store.getThread(workspaceId, threadId);
+      child = store.getThread(workspaceId, threadId);
     } catch (error) {
       if (!(error instanceof StoreRecordNotFoundError)) throw error;
-    }
-    if (!existing) {
-      await store.createThread(
+      child = await store.createThread(
         workspaceId,
         prompt.trim().split(/\r?\n/, 1)[0] || 'External event',
         threadId,
         'conversation',
-        { visibility: 'workspace', threadSource: 'worker', parentThreadId: source.threadId }
+        { visibility: 'workspace', threadSource: 'worker', parentThreadId }
       );
-    } else if (
-      existing.threadSource !== 'worker' ||
-      existing.visibility !== 'workspace' ||
-      existing.parentThreadId !== source.threadId
+    }
+    if (
+      child.threadSource !== 'worker' ||
+      child.visibility !== 'workspace' ||
+      child.parentThreadId !== parentThreadId
     )
       throw hold();
-  }
+    checkVisibility = true;
+  };
   const validateAdmissionSource = () => {
+    if (r.source.kind === 'event') {
+      if (!recheckPoll) throw deniedPoll();
+      recheckPoll();
+    }
     if (
       !currentWorkspaceAuthority(
         db,
@@ -212,17 +317,15 @@ export async function publishOccurrence(
         true
       ) ||
       !currentWorkspaceAuthority(db, workspaceId, actor, 'turn.run', true) ||
-      !isThreadIdVisible(store, workspaceId, threadId, actor.responsibleUserId)
+      (checkVisibility && !isThreadIdVisible(store, workspaceId, threadId, actor.responsibleUserId))
     )
       throw new TurnStartValidationError(
         WORKSPACE_ACCESS_DENIED.code,
         'Schedule authority denied.',
         403
       );
-    input.validateAdmissionSource?.();
   };
   try {
-    validateAdmissionSource();
     return await new Promise<RecurringOccurrence>((resolve, reject) => {
       void startProductTurn({
         ...input,
@@ -230,6 +333,7 @@ export async function publishOccurrence(
         triggerActor: actor,
         triggerSource,
         reservedTurnId: turnId,
+        ...(externalAdmission ? { externalAdmission, prepareEventThread } : {}),
         validateAdmissionSource,
         stagedInput: {
           owner: { kind: 'workspace', workspaceId },

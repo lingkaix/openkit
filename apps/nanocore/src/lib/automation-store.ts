@@ -17,6 +17,7 @@ import {
 } from '../storage/control-store-admission-codecs.js';
 import { getControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
 import type { CoreDb } from '../storage/db.js';
+import { ControlStoreWorkerError } from '../storage/lifecycle-commit-p03.js';
 import type { RecurringOccurrence } from '../storage/recurring-records.js';
 import { nativeProductScope } from '../storage/workspace-file-records.js';
 
@@ -26,6 +27,12 @@ type Auth = { readonly actor: Actor; readonly revalidate?: () => Promise<void> }
 
 /** The registry selects the owner. Only the selected Workspace reads or writes a schedule. */
 export class AutomationStore {
+  // A hint selects a database only. Every hit re-reads membership-independent lineage there.
+  private readonly homes = new Map<string, string>();
+  private readonly cursors = new Map<
+    string,
+    { generation: number; after: { at: number; id: string } }
+  >();
   private readonly wakes = new Map<string, { generation: number; at: number | null }>();
   constructor(
     public readonly coreDb: CoreDb,
@@ -71,6 +78,12 @@ export class AutomationStore {
       if (result.kind === 'conflict') throw new AutomationMutationError(result.message);
       if (result.kind === 'missing') throw new AutomationRecordNotFoundError(result.message);
       if (result.kind !== kind) throw new Error('Unexpected Workspace schedule result.');
+      if (result.kind === 'schedule' && result.record)
+        this.homes.set(result.record.id, workspaceId);
+      if (result.kind === 'list')
+        for (const item of result.items) this.homes.set(item.id, workspaceId);
+      if (result.kind === 'scan')
+        for (const r of result.occurrences) this.homes.set(r.scheduleId, workspaceId);
       return result as Extract<ControlAutomationScannerResult, { kind: K }>;
     } finally {
       if (['definition', 'event', 'scan', 'outcome'].includes(command.action))
@@ -80,13 +93,36 @@ export class AutomationStore {
   }
 
   async getAutomationLineage(id: string) {
-    let lineage: { workspaceId: string; ownerUserId: string } | null = null;
-    for (const { workspaceId } of this.active()) {
-      const { ownerUserId } = await this.request(workspaceId, { action: 'lineage', id }, 'lineage');
-      if (!ownerUserId) continue;
-      if (lineage) return null;
-      lineage = { workspaceId, ownerUserId };
+    const hint = this.homes.get(id);
+    let skipped = false;
+    const lookup = async (workspaceId: string) => {
+      try {
+        const { ownerUserId } = await this.request(
+          workspaceId,
+          { action: 'lineage', id },
+          'lineage'
+        );
+        return ownerUserId ? { workspaceId, ownerUserId } : null;
+      } catch {
+        skipped = true;
+        return null;
+      }
+    };
+    if (hint) {
+      const found = await lookup(hint);
+      if (found) return found;
+      this.homes.delete(id);
     }
+    let lineage = null;
+    for (const { workspaceId } of this.active()) {
+      if (workspaceId === hint) continue;
+      const found = await lookup(workspaceId);
+      if (!found) continue;
+      if (lineage) return null;
+      lineage = found;
+    }
+    if (lineage) this.homes.set(id, lineage.workspaceId);
+    else if (skipped) throw new ControlStoreWorkerError('busy', 'not-committed');
     return lineage;
   }
   private async owner(id: string) {
@@ -166,6 +202,8 @@ export class AutomationStore {
     const candidates: RecurringOccurrence[] = [];
     const active = this.active();
     const ids = new Set(active.map((w) => w.workspaceId));
+    for (const [id, home] of this.homes) if (!ids.has(home)) this.homes.delete(id);
+    for (const id of this.cursors.keys()) if (!ids.has(id)) this.cursors.delete(id);
     for (const id of this.wakes.keys()) if (!ids.has(id)) this.wakes.delete(id);
     for (const { workspaceId, generation } of active) {
       if (!generation) continue;
@@ -178,9 +216,19 @@ export class AutomationStore {
           wake = current;
         }
         if (wake.at === null || wake.at > Date.parse(timestamp)) continue;
-        candidates.push(
-          ...(await this.request(workspaceId, { action: 'scan', timestamp }, 'scan')).occurrences
+        const cursor = this.cursors.get(workspaceId);
+        const { occurrences, next } = await this.request(
+          workspaceId,
+          {
+            action: 'scan',
+            timestamp,
+            ...(cursor?.generation === generation ? { after: cursor.after } : {}),
+          },
+          'scan'
         );
+        if (next) this.cursors.set(workspaceId, { generation, after: next });
+        else this.cursors.delete(workspaceId);
+        candidates.push(...occurrences);
       } catch (error) {
         this.wakes.delete(workspaceId);
         if (!onError) throw error;

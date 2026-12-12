@@ -426,7 +426,7 @@
         {
           "id": "P57",
           "path": "apps/nanocore/src/auth/operation-authorizer.ts",
-          "exports": ["isWorkspaceOperationAuthorized"]
+          "exports": ["isWorkspaceOperationAuthorized", "canPublishScheduledEvent"]
         },
         {
           "id": "P05",
@@ -1065,7 +1065,7 @@
         {
           "id": "P58",
           "path": "apps/nanocore/src/runtime/recurring-turn-publication.ts",
-          "exports": ["recurringCanonicalTurnPublicationIssue"]
+          "exports": ["recurringCanonicalTurnPublicationIssue", "readScheduledTurn"]
         },
         {
           "id": "P12",

@@ -39,8 +39,8 @@
             "operation": "derive queue_<requestId>_<suffix> before admission",
             "citation": {
               "path": "apps/nanocore/src/runtime/product-turn-start.ts",
-              "lineStart": 255,
-              "lineEnd": 263
+              "lineStart": 261,
+              "lineEnd": 267
             }
           },
           {
@@ -48,8 +48,8 @@
             "operation": "derive recurring queue identity from the occurrence request id",
             "citation": {
               "path": "apps/nanocore/src/storage/recurring-records.ts",
-              "lineStart": 103,
-              "lineEnd": 122
+              "lineStart": 54,
+              "lineEnd": 76
             }
           }
         ]

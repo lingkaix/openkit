@@ -30,8 +30,11 @@ import { readWorkspaceQueueInput } from './workspace-queue-inputs.js';
 
 type Row = { schemaVersion: number; record_json: string };
 const schedule = (row: Row) => readRetainedV1(row, () => readRecurringSchedule(row.record_json));
-const occurrence = (row: Row) =>
-  readRetainedV1(row, () => readRecurringOccurrence(row.record_json));
+const occurrence = (row: Row & { kind: string }) => {
+  const record = readRetainedV1(row, () => readRecurringOccurrence(row.record_json));
+  if (row.kind !== record.source.kind) throw new ControlProductPreconditionError();
+  return record;
+};
 
 /** All decisions use the selected Workspace writer's own transaction. */
 export function applyAutomationScannerInDb(
@@ -71,8 +74,11 @@ export function applyAutomationScannerInDb(
     case 'history': {
       // The API cursor is a nominal instant. Events can share that instant and are
       // retained in the portable history, outside the cadence projection.
-      const rows = db.db.all<Row & { kind: string; scheduled_at: number }>(
-        sql`SELECT schema_version AS schemaVersion,record_json,kind,scheduled_at FROM recurring_occurrences WHERE schedule_id=${input.id} AND kind <> 'event' AND scheduled_at<${input.before ? Date.parse(input.before) : Number.MAX_SAFE_INTEGER} ORDER BY scheduled_at DESC LIMIT ${input.limit + 1}`
+      const rows = db.db.all<Row & { kind: string; scheduled_at: number; published: number }>(
+        sql`SELECT schema_version AS schemaVersion,record_json,kind,scheduled_at,
+          EXISTS(SELECT 1 FROM control_turns t WHERE t.id=json_extract(recurring_occurrences.record_json,'$.turnId')
+          AND t.thread_id=json_extract(recurring_occurrences.record_json,'$.snapshot.threadId')) AS published
+          FROM recurring_occurrences WHERE schedule_id=${input.id} AND kind <> 'event' AND scheduled_at<${input.before ? Date.parse(input.before) : Number.MAX_SAFE_INTEGER} ORDER BY scheduled_at DESC LIMIT ${input.limit + 1}`
       );
       return {
         kind: 'history',
@@ -84,7 +90,7 @@ export function applyAutomationScannerInDb(
                   ExpiredOccurrenceRangeSchema.parse(JSON.parse(row.record_json))
                 ),
               }
-            : { kind: 'occurrence', record: occurrence(row) }
+            : { kind: 'occurrence', record: occurrence(row), turnPublished: row.published === 1 }
         ),
         nextBefore:
           rows.length > input.limit
@@ -121,11 +127,17 @@ export function applyAutomationScannerInDb(
       };
     case 'scan': {
       const now = Date.parse(input.timestamp);
-      const occurrences = db.db
-        .all<Row>(
-          sql`SELECT schema_version AS schemaVersion,record_json FROM recurring_occurrences WHERE ${pending} ORDER BY scheduled_at,id LIMIT 64`
-        )
-        .map(occurrence);
+      // Visit each outstanding key once before wrapping, even when an older page stays blocked.
+      const page = (after?: typeof input.after) =>
+        db.db.all<Row & { kind: string; scheduled_at: number; id: string }>(
+          sql`SELECT schema_version AS schemaVersion,record_json,kind,scheduled_at,id FROM recurring_occurrences WHERE ${pending}
+          ${after ? sql`AND (scheduled_at,id)>(${after.at},${after.id})` : sql.empty()} ORDER BY scheduled_at,id LIMIT 64`
+        );
+      let rows = page(input.after);
+      if (!rows.length && input.after) rows = page();
+      const last = rows.at(-1);
+      const next = last ? { at: last.scheduled_at, id: last.id } : null;
+      const occurrences = rows.map(occurrence);
       for (const r of occurrences) {
         const staged = readWorkspaceQueueInput(
           db.dataRoot,
@@ -157,7 +169,7 @@ export function applyAutomationScannerInDb(
         occurrences.push(fire(db, newRecurringOccurrence(next, generation, input.timestamp)));
         advanceRecurringSchedule(db, next, Date.parse(next.nextScheduledAt));
       }
-      return { kind: 'scan', occurrences };
+      return { kind: 'scan', occurrences, next };
     }
     case 'duplicate':
     case 'find':
