@@ -152,7 +152,6 @@ import {
   readRecurringPortableFiles,
 } from './recurring-portable-history.js';
 import { readRecurringOccurrence } from './recurring-records.js';
-import { redactVaultBackup } from './vault-portable.js';
 import { assertWorkspaceArchiveFilePath, workspaceArchiveHeader } from './workspace-archive.js';
 import type {
   SnapshotSource,
@@ -1626,10 +1625,45 @@ async function retainWorkspaceSnapshots(input: WorkspaceCaptureWorkerInput): Pro
   retireWorkspaceSnapshotBytes(pool, expired, objects, names, keep);
 }
 
+function launchCaptureWorker(workerData: unknown) {
+  const options = { workerData };
+  if (import.meta.url.endsWith('.ts') && process.env.VITEST === 'true') {
+    return new Worker(
+      pathToFileURL(join(tmpdir(), 'nanocore-worker/dist/storage/workspace-backup-worker.mjs')),
+      options
+    );
+  } else if (import.meta.url.endsWith('.ts')) {
+    const loader = pathToFileURL(createRequire(import.meta.url).resolve('tsx/esm/api')).href;
+    const entry = new URL('./workspace-backup-worker.ts', import.meta.url).href;
+    return new Worker(
+      `import(${JSON.stringify(loader)}).then(({register}) => {register(); return import(${JSON.stringify(entry)});});`,
+      { ...options, eval: true }
+    );
+  } else return new Worker(new URL('./workspace-backup-worker.js', import.meta.url), options);
+}
+
+/** Stopped/admin and deletion cuts have no live capture Worker. Join private redaction before hashing. */
+async function redactStoppedCut(path: string) {
+  const worker = launchCaptureWorker({ vaultPath: path });
+  await new Promise<void>((done, fail) => {
+    let complete = false;
+    worker.once('message', (value) => {
+      complete = value === 'redacted';
+    });
+    worker.once('error', fail);
+    worker.once('exit', (code) => {
+      if (code === 0 && complete) done();
+      else
+        fail(new WorkspaceRecoveryError('recovery-required', 'Private backup redaction failed.'));
+    });
+  });
+}
+
 /** Runs the same capture owner on the private thread, delegating only current authority/admission to Main. */
 export async function runWorkspaceCaptureWorker(
   input: WorkspaceCaptureWorkerInput,
   control: (request: WorkspaceCaptureControl) => number | undefined,
+  redact: (path: string) => void,
   automatic?: { readonly day: string; readonly workspaceIds: readonly string[] }
 ) {
   let selected = input;
@@ -1690,7 +1724,9 @@ export async function runWorkspaceCaptureWorker(
         at: performance.timeOrigin + performance.now(),
         ...(path ? { path } : {}),
         ...(identity ? { identity } : {}),
-      })
+      }),
+    undefined,
+    redact
   );
   if (automatic) {
     // Reuse the same exclusion and posted-ACK drain; never collect over a new publisher.
@@ -1878,20 +1914,7 @@ async function runWorkspaceCapture(
         ? { supportedRequiredFeatures: input.supportedRequiredFeatures }
         : {}),
     };
-    const options = { workerData: { input: request, signal: signal.buffer, automatic } };
-    if (import.meta.url.endsWith('.ts') && process.env.VITEST === 'true') {
-      worker = new Worker(
-        pathToFileURL(join(tmpdir(), 'nanocore-worker/dist/storage/workspace-backup-worker.mjs')),
-        options
-      );
-    } else if (import.meta.url.endsWith('.ts')) {
-      const loader = pathToFileURL(createRequire(import.meta.url).resolve('tsx/esm/api')).href;
-      const entry = new URL('./workspace-backup-worker.ts', import.meta.url).href;
-      worker = new Worker(
-        `import(${JSON.stringify(loader)}).then(({register}) => {register(); return import(${JSON.stringify(entry)});});`,
-        { ...options, eval: true }
-      );
-    } else worker = new Worker(new URL('./workspace-backup-worker.js', import.meta.url), options);
+    worker = launchCaptureWorker({ input: request, signal: signal.buffer, automatic });
     const host = worker;
     result = await new Promise<Omit<WorkspaceBackupCreateResult, 'manifest'> | null>(
       (resolveResult, reject) => {
@@ -2340,7 +2363,8 @@ async function runWorkspaceCapture(
 async function captureWorkspaceBackup(
   input: CaptureInput,
   phase?: (phase: WorkspaceCapturePhase, path?: string, identity?: string) => number | undefined,
-  archivedCut?: ArchivedDeletionCut
+  archivedCut?: ArchivedDeletionCut,
+  redact: (path: string) => void | Promise<void> = redactStoppedCut
 ): Promise<WorkspaceBackupCreateResult> {
   let lock: DataRootLock | undefined;
   let staging: ReturnType<typeof privateRoot> | undefined;
@@ -2714,7 +2738,6 @@ async function captureWorkspaceBackup(
       });
       if (copied.bytes !== entry.bytes) refuse('incomplete-closure');
     }
-    redactVaultBackup(join(staging.workspaceRoot, 'db/workspace.sqlite'));
     const openArchivedCut = () =>
       bindWorkspaceSqlite(
         database(join(staging!.workspaceRoot, 'db/workspace.sqlite')),
@@ -2723,6 +2746,13 @@ async function captureWorkspaceBackup(
       );
     archivedCut?.checkRetention?.(openArchivedCut);
     const facts = graph(staging.container, input.workspaceId);
+    const portablePath = 'db/workspace.sqlite';
+    const portableFile = join(staging.workspaceRoot, portablePath);
+    await redact(portableFile);
+    if (live) {
+      const file = lstatSync(portableFile);
+      cutMetadata.set(portablePath, { bytes: file.size, mode: file.mode & 0o777 });
+    }
     if (live) await validateCaptureHistory(staging.container, input.workspaceId, sourceRoot);
     for (const { markers } of facts.formats)
       for (const [key, value] of Object.entries(markers))
