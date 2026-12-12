@@ -23,6 +23,7 @@ import {
 import { testEntityId } from '../test-support/entity-ids.js';
 import { recordTestExecutionAttempt } from '../test-support/execution-attempt.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
+import { startTestPollWorker } from '../test-support/poll-worker.js';
 import { resolveAgentEnvironmentPackage } from '../test-support/prepared-agent-environment.js';
 import { createTestCoreDb, createTestStore, disposeTestStore } from '../test-support/store.js';
 import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
@@ -242,16 +243,6 @@ async function acceptedPoll() {
   const { occurrence, entry } = await queuedSlot(f);
   await f.schedules.settle(occurrence, { kind: 'accepted', at: instant });
   const agentSessionId = allocateEntityId('as');
-  await store.createAgentSession({
-    id: agentSessionId,
-    agentId: manifest.id,
-    workspaceId: workspace.id,
-    threadId: thread.id,
-    status: 'busy',
-    message: null,
-    createdAt: instant,
-    updatedAt: instant,
-  });
   const turn = await store.createTurn(
     workspace.id,
     thread.id,
@@ -263,7 +254,6 @@ async function acceptedPoll() {
       status: 'running',
       triggerSource: { kind: 'automation', summary: 'Recurring schedule admission.' },
       agentId: manifest.id,
-      agentSessionId,
       executorKind: 'worker',
     }
   );
@@ -292,12 +282,18 @@ async function acceptedPoll() {
   const ws = openWorkspaceDb(root, workspace.id);
   try {
     await recordAgentEnvironmentPackageSnapshot(ws, { environmentPackage, createdAt: instant });
-    await store.updateAgentSession(agentSessionId, {
-      environmentPackageSnapshotId: packageSnapshotId,
-    });
     // Admit original obligations before this source can request an outside effect.
     const journalIntents = prepareWorkerTurnJournalIntents(ws, environmentPackage, attempt, null);
-    await store.updateTurn(entry.turnId, { agentSessionId }, { journalIntents });
+    await store.updateTurn(entry.turnId, { agentId: manifest.id }, { journalIntents });
+    await startTestPollWorker(db, entry, {
+      agentId: manifest.id,
+      agentSessionId,
+      principalId: f.userId,
+      packageSnapshotId,
+      attemptId: attempt.attemptId,
+      generation: occurrence.generation,
+      timestamp: instant,
+    });
   } finally {
     ws.sqlite.close();
   }
@@ -378,7 +374,7 @@ async function queuedSlot(f: Awaited<ReturnType<typeof enabled>>) {
     requestId: occurrence.requestId,
     queueEntryId: occurrence.queueEntryId,
     turnId: occurrence.turnId,
-    backendId: 'test-backend',
+    backendId: 'nanohost',
     requestedAgentId: manifest.id,
     triggerActor: schedule.actor,
     profileRef: null,
