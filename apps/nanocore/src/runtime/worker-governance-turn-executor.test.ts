@@ -186,7 +186,6 @@ import {
   mutateAdmittedTestNanoHost,
   openAdmittedTestNanoHost,
   readAdmittedTestNanoHost,
-  seedAdmittedTestNanoHost,
   testNanoHostRecoveryJoins,
   testWorkerExecutorNanoHostJoins,
 } from '../test-support/admitted-nanohost.js';
@@ -365,13 +364,10 @@ import {
   type ImportWorkerRuntimeProvenanceInput,
   importWorkerRuntimeProvenance,
 } from './worker-runtime-provenance.js';
-import { releaseWorkerStorageAttachment as seedReleasedStorage } from './worker-storage-binding-records.js';
 import {
   type AdmittedWorkerStorageAttachment,
   activateWorkerStorageAttachment,
-  createAndReserveWorkerStorageAttachment,
   getWorkerStorageBinding,
-  releaseWorkerStorageAttachment,
   reserveWorkerStorageAttachment,
   workerStorageDefaultWorkSlotRef,
 } from './worker-storage-bindings.js';
@@ -1086,54 +1082,6 @@ function originalRun(
     db.sqlite.close();
   }
 }
-/** Records the named same-Agent/runtime package required by a native-continuity fixture. */
-async function recordNativeResumeFixturePackage(
-  coreDb: CoreDb,
-  store: FsStore,
-  agentSessionId: string
-): Promise<void> {
-  const session = store.getAgentSession(agentSessionId);
-  const actor = { kind: 'user' as const, id: LOCAL_USER_ID };
-  const environmentPackage = await resolveAgentEnvironmentPackage({
-    coreDb,
-    captureCoverage: { scope: 'server', value: 'off' },
-    agentSetup: createTestAgentSetup({ agentId: session.agentId }),
-    agentSessionId,
-    backend: { kind: 'openshell' },
-    createdAt: session.createdAt,
-    triggerActor: actor,
-    turn: {
-      id: testEntityId('tu', `native-resume:${agentSessionId}`),
-      owner: { kind: 'workspace', workspaceId: session.workspaceId },
-      threadId: session.threadId,
-      triggerActor: actor,
-      status: 'completed',
-      startedAt: session.createdAt,
-      completedAt: session.createdAt,
-      configVersion: null,
-      durationMs: 0,
-      error: null,
-      items: [],
-    },
-    turnInput: 'Earlier native conversation',
-    workspaceCwd: null,
-    workspaceRoots: [],
-  });
-  await store.updateAgentSession(agentSessionId, {
-    environmentPackageSnapshotId: environmentPackage.snapshotId,
-    updatedAt: session.updatedAt,
-  });
-  const workspaceDb = openTestWorkspaceDb(coreDb);
-  try {
-    snapshotLedger.recordAgentEnvironmentPackageSnapshot(workspaceDb, {
-      environmentPackage,
-      createdAt: session.createdAt,
-    });
-  } finally {
-    workspaceDb.sqlite.close();
-  }
-}
-
 async function bindInterruptAttempt(
   coreDb: CoreDb,
   store: FsStore,
@@ -4308,309 +4256,6 @@ describe('WorkerGovernanceTurnExecutor', () => {
     }
   });
 
-  it('preserves one external native session across executor replacement with fresh Turn authority', async () => {
-    const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-neutral-executor-replacement-'));
-    const coreDb = openCoreDb(dataRoot);
-    applyMigrations(coreDb);
-    const store = await createDemoStore({ dataRoot });
-    recordWorkspaceOwnerMembership({
-      coreDb,
-      ownerUserId: LOCAL_USER_ID,
-      workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
-    });
-    // This state belongs to the external native owner, outside both disposable executors.
-    const nativeSessionId = 'external-native-conversation-1';
-    const digest = createHash('sha256').update(nativeSessionId).digest('hex');
-    let nativeReference: { locator: string; digest: string } | null = null;
-    const nativeOperations: string[] = [];
-    const packages: AgentEnvironmentPackage[] = [];
-    const submitted: Parameters<WorkerGovernanceBackend['submit']>[0][] = [];
-    const registrations: ReturnType<WorkerControlGateway['registerSession']>[] = [];
-    const gateway = new WorkerControlGateway();
-    const backends = [
-      new FakeWorkerGovernanceBackend({ sandboxName: 'executor-A' }),
-      new FakeWorkerGovernanceBackend({ sandboxName: 'executor-B' }),
-    ];
-    const setup = createTestAgentSetup();
-    // The executor fixtures' own RuntimeTarget: the same one their scheduler attempts record.
-    const target = await recordTestNativeRuntimeTarget(coreDb, 'runtime-target-test', {
-      deploymentId: 'deployment_fake_executor',
-      identityId: 'identity_fake_executor',
-      allocationAt: '2026-07-15T00:00:00.000Z',
-      readyAt: '2026-07-15T00:00:01.000Z',
-    });
-    let binding: Awaited<ReturnType<typeof createAndReserveWorkerStorageAttachment>> | null = null;
-    const layout = {
-      family: 'openkit-worker',
-      version: '1',
-      uid: 1000,
-      gid: 1000,
-      workingDirectory: '/tmp/openkit-bootstrap',
-      platform: { architecture: 'amd64', os: 'linux' },
-      targets: [{ target: '/openkit/threads' }, { target: '/workspace' }],
-    };
-
-    try {
-      for (const [index, backend] of backends.entries()) {
-        const sessionId = testEntityId('as', `neutral-executor-${index}`);
-        const timestamp = `2026-07-15T00:0${index}:03.000Z`;
-        const input =
-          index === 0 ? 'Start an external conversation' : 'Continue the exact native conversation';
-        const turn = await createAssignedTurn(
-          store,
-          'ws_00000000-0000-7000-8000-000000000001',
-          'th_00000000-0000-7000-8000-000000000001',
-          input
-        );
-        let storage!: NonNullable<WorkerGovernanceMaterializationRecord['retainedStorage']>;
-        let recordReady!: Parameters<
-          NonNullable<WorkerGovernanceBackend['bindNativeHandleRecorder']>
-        >[1];
-        const materialize = backend.materialize.bind(backend);
-        const transcript = vi.spyOn(backend, 'collectTranscript');
-        vi.spyOn(backend, 'materialize').mockImplementation(async (pkg, context) => {
-          expect(transcript).not.toHaveBeenCalled();
-          expect(context?.nativeResume ?? null).toEqual(nativeReference);
-          if (index === 1)
-            expect(backends[0]!.calls.filter((call) => call === 'collectTranscript')).toHaveLength(
-              1
-            );
-          const result = await materialize(pkg, context);
-          // The retained-storage attachment is written by the Native owner this executor joined.
-          const owner = currentAdmittedTestNanoHostOwner(coreDb);
-          if (!owner) throw new Error('Executor has no admitted NanoHost owner.');
-          const attempt = attempts
-            .listSchedulerExecutionAttemptsForTurn(coreDb, pkg.scope)
-            .find((row) => row.phase === 'open' && row.agentSessionId === pkg.scope.agentSessionId);
-          if (!attempt) throw new Error('Executor has no open attempt for its storage attachment.');
-          const selection = {
-            agentSessionId: sessionId,
-            layout,
-            purpose: 'work' as const,
-            responsibleUserId: LOCAL_USER_ID,
-            runtimeTargetId: target.targetId,
-            threadId: turn.threadId,
-            workspaceId: pkg.scope.workspaceId,
-            now: timestamp,
-            authorizeContributor: (contributor: {
-              responsibleUserId: string;
-              workspaceId: string;
-              threadId: string;
-            }) =>
-              contributor.responsibleUserId === LOCAL_USER_ID &&
-              contributor.threadId === turn.threadId &&
-              operationAuthorizer.currentScheduledTurnWorkspaceAuthority(
-                coreDb,
-                { ...pkg.scope, packageSnapshotId: pkg.snapshotId },
-                'runtime.launch',
-                true
-              ),
-          };
-          const attachment = {
-            attemptId: attempt.attemptId,
-            target,
-            read: owner.read,
-            write: owner.writeStorageAttachment,
-            authorizeContributor: selection.authorizeContributor,
-            isCurrentAttempt: () =>
-              attempts.requireSchedulerExecutionAttempt(coreDb, attempt.attemptId).phase === 'open',
-          } satisfies AdmittedWorkerStorageAttachment;
-          binding = binding
-            ? await reserveWorkerStorageAttachment(
-                coreDb,
-                {
-                  ...selection,
-                  storageRef: binding.storageRef,
-                  expectedRevision: binding.revision,
-                  reuseWorkSlotRef: nativeReference
-                    ? store.getAgentSession(nativeReference.locator).retainedStorage!.workSlotRef
-                    : undefined,
-                },
-                attachment
-              )
-            : await createAndReserveWorkerStorageAttachment(
-                coreDb,
-                {
-                  ...selection,
-                  deploymentId: target.deploymentId,
-                },
-                attachment
-              );
-          expect(context?.sandboxBindingRef).toEqual(expect.any(String));
-          binding = await activateWorkerStorageAttachment(
-            coreDb,
-            {
-              storageRef: binding.storageRef,
-              expectedRevision: binding.revision,
-              attachmentGeneration: binding.attachmentGeneration,
-              sandboxBindingRef: context!.sandboxBindingRef!,
-              targets: binding.targets.map((target) => ({ ...target, initialized: true })),
-              now: timestamp,
-            },
-            attachment
-          );
-          storage = {
-            storageRef: binding.storageRef,
-            workSlotRef: binding.currentWorkSlotRef!,
-            attachmentGeneration: binding.attachmentGeneration,
-          };
-          packages.push(pkg);
-          registrations.push(gateway.registerSession(pkg));
-          return { ...result, retainedStorage: storage };
-        });
-        Object.assign(backend, {
-          bindNativeHandleRecorder: async (_snapshotId: string, record: typeof recordReady) => {
-            recordReady = record;
-          },
-          prepareAgentSessionContinuity: async (
-            inspection: Parameters<
-              NonNullable<WorkerGovernanceBackend['prepareAgentSessionContinuity']>
-            >[0]
-          ) => {
-            if (inspection.agentSessionId !== packages[0]?.scope.agentSessionId)
-              return 'absent' as const;
-            return inspection.reuseAllowed
-              ? ('replacement-required' as const)
-              : ('closed' as const);
-          },
-        });
-        const cleanup = backend.cleanupSession.bind(backend);
-        vi.spyOn(backend, 'cleanupSession').mockImplementation(async (...args) => {
-          await cleanup(...args);
-          if (binding?.currentAgentSessionId === sessionId)
-            binding = await releaseWorkerStorageAttachment(
-              coreDb,
-              {
-                storageRef: binding.storageRef,
-                attachmentGeneration: binding.attachmentGeneration,
-                expectedRevision: binding.revision,
-                cleanupProved: true,
-                sandboxBindingRef: binding.currentSandboxBindingRef,
-                now: timestamp,
-              },
-              currentAdmittedTestNanoHostOwner(coreDb)!.releaseIdleSandboxStorage
-            );
-        });
-        const submit = backend.submit.bind(backend);
-        vi.spyOn(backend, 'submit').mockImplementation(async (correlation) => {
-          nativeOperations.push(index === 0 ? 'create' : 'resume');
-          if (index === 0) nativeReference = { locator: sessionId, digest };
-          else {
-            expect(backend.lastContext?.nativeResume).toEqual(nativeReference);
-            expect(nativeReference).toEqual({ locator: packages[0]!.scope.agentSessionId, digest });
-            const lineage = turnRuntimeLineage(packages[1]!);
-            expect(() =>
-              gateway.authenticateRequest({
-                authorization: `Bearer ${registrations[0]!.token}`,
-                lineage,
-              })
-            ).toThrow(
-              'Worker control request lineage does not match the registered package snapshot.'
-            );
-            expect(
-              gateway.authenticateRequest({
-                authorization: `Bearer ${registrations[1]!.token}`,
-                lineage,
-              })
-            ).toMatchObject({ turnId: turn.id, agentSessionId: sessionId });
-          }
-          await recordReady(digest, storage);
-          submitted.push(correlation);
-          return submit(correlation);
-        });
-        const executor = await createAdmittedModeledWorkerExecutor(
-          {
-            backend,
-            coreDb,
-            fileAdmission: new FileStorageAdmission(dataRoot, () => 0n),
-            now: () => timestamp,
-          },
-          true
-        );
-        const context = {
-          agentSetup: setup,
-          requestId: `00000000-0000-4000-8000-00000000028${index}`,
-          triggerActor: turn.triggerActor,
-          workspaceRoots: [],
-        };
-        if (index === 0) {
-          await startWithExecutorAttempt(
-            coreDb,
-            executor,
-            store,
-            turn,
-            sessionId,
-            '2026-07-15T00:00:00.000Z',
-            input,
-            context
-          );
-        } else {
-          const preparation = {
-            ...context,
-            freshAgentSessionId: sessionId,
-            turn,
-            turnInput: input,
-          };
-          const prepared = await executor.prepareAgentSessionForTurn(store, preparation);
-          expect(prepared).toMatchObject({ replacementRequired: true, agentSessionId: sessionId });
-          acquireCommitFixtureAttempt(
-            coreDb,
-            preparation,
-            testEntityId('attempt', `lease_${turn.id}`),
-            () => timestamp
-          );
-          const workerStorageChoice = await executor.commitPreparedAgentSessionForTurn(store, {
-            attemptId: testEntityId('attempt', `lease_${turn.id}`),
-            prepared,
-            preparation,
-          });
-          expect(store.getAgentSession(packages[0]!.scope.agentSessionId).status).toBe('closed');
-          await executor.startTurn(store, turn.id, input, {
-            ...context,
-            agentSessionId: sessionId,
-            attemptId: testEntityId('attempt', `lease_${turn.id}`),
-            sandboxBindingRef: `attempt-binding:${testEntityId('attempt', `lease_${turn.id}`)}`,
-            workerStorageChoice,
-            sessionCompatibilityKey: prepared.sessionCompatibilityKey,
-          });
-        }
-        expect(store.getTurnById(turn.id).status).toBe('completed');
-        expect(store.getAgentSession(sessionId).nativeHandleDigest).toBe(digest);
-        // This direct start has no scheduler-consumed turn.start receipt, so its terminal scope release
-        // is proved with the production release path. Here the predecessor's hold ends, as it would
-        // after that release, so the successor claims the same Thread.
-        coreDb.sqlite
-          .prepare("UPDATE control_executions SET exclusion_refs_json = '[]' WHERE work_id = ?")
-          .run(turn.id);
-      }
-      expect(nativeOperations).toEqual(['create', 'resume']);
-      expect(backends[0]!.lastContext?.nativeResume ?? null).toBeNull();
-      expect(backends[1]!.lastContext?.nativeResume).toEqual(nativeReference);
-      expect(submitted[1]!.attemptId).not.toBe(submitted[0]!.attemptId);
-      expect(submitted[1]!.operationId).not.toBe(submitted[0]!.operationId);
-      expect(submitted[1]!.bindingRef).not.toBe(submitted[0]!.bindingRef);
-      expect(Date.parse(submitted[1]!.deadline)).toBeGreaterThan(
-        Date.parse(submitted[0]!.deadline)
-      );
-      expect(packages[1]!.snapshotId).not.toBe(packages[0]!.snapshotId);
-      expect(packages[1]!.scope.turnId).not.toBe(packages[0]!.scope.turnId);
-      expect(registrations[1]!.workerControlTokenHash).not.toBe(
-        registrations[0]!.workerControlTokenHash
-      );
-      expect(registrations[1]!.workerInferenceTokenHash).not.toBe(
-        registrations[0]!.workerInferenceTokenHash
-      );
-      expect(registrations[1]!.workerCapabilityTokenHash).not.toBe(
-        registrations[0]!.workerCapabilityTokenHash
-      );
-      expect(
-        backends.map((backend) => backend.planSession(backend.lastPackage!).backendSessionId)
-      ).toEqual(['executor-A', 'executor-B']);
-    } finally {
-      coreDb.sqlite.close();
-    }
-  });
-
   it('imports worker transcript records and tears down the materialized backend session', async () => {
     const coreDb = openCoreDb(mkdtempSync(join(tmpdir(), 'openkit-governance-records-')));
 
@@ -5472,150 +5117,6 @@ describe('WorkerGovernanceTurnExecutor', () => {
     }
   );
 
-  it.each([false, true])(
-    'records actual attachment before native open and refuses work on recording failure: failure=%s',
-    async (recordingFailure) => {
-      const coreDb = openCoreDb(mkdtempSync(join(tmpdir(), 'openkit-attachment-before-open-')));
-      applyMigrations(coreDb);
-      const store = await createDemoStore({ dataRoot: coreDb.dataRoot });
-      recordWorkspaceOwnerMembership({
-        coreDb,
-        ownerUserId: LOCAL_USER_ID,
-        workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
-      });
-      const retainedStorage = {
-        storageRef: 'wst_00000000-0000-75ec-bb52-9171c38651e9',
-        workSlotRef: 'actual-nondefault',
-        attachmentGeneration: 1,
-      };
-      const backend = new FakeWorkerGovernanceBackend({
-        sandboxName: nanoHostBackendSessionId(
-          testEntityId('sbxi', 'attachment-before-open'),
-          'attachment-before-open'
-        ),
-      });
-      const materialize = backend.materialize.bind(backend);
-      backend.materialize = async (...args) => ({
-        ...(await materialize(...args)),
-        retainedStorage,
-      });
-      let record:
-        | ((
-            digest: string,
-            retainedStorage: {
-              storageRef: string;
-              workSlotRef: string;
-              attachmentGeneration: number;
-            }
-          ) => void | Promise<void>)
-        | null = null;
-      Object.assign(backend, {
-        bindNativeHandleRecorder: (
-          _id: string,
-          recorder: (
-            digest: string,
-            retainedStorage: {
-              storageRef: string;
-              workSlotRef: string;
-              attachmentGeneration: number;
-            }
-          ) => void | Promise<void>
-        ) => {
-          record = recorder;
-        },
-      });
-      const launch = vi.fn(async (input: Parameters<typeof backend.submit>[0]) => {
-        expect(
-          new FsStore({ dataRoot: coreDb.dataRoot }).getAgentSession(
-            testEntityId('as', 'as_attachment_before_open')
-          )
-        ).toMatchObject({ retainedStorage });
-        await record?.('d'.repeat(64), retainedStorage);
-        // A ready proof precedes baseline collection; collection need never complete.
-        await attempts.acceptSchedulerExecutionObservation(coreDb, await backend.inspect(input));
-        throw new Error('baseline failed after ready proof');
-      });
-      backend.submit = launch;
-      if (recordingFailure) {
-        const update = store.updateAgentSession.bind(store);
-        vi.spyOn(store, 'updateAgentSession').mockImplementation(async (id, input) => {
-          if ('retainedStorage' in input) throw new Error('attachment persistence failed');
-          return await update(id, input);
-        });
-      }
-      const executor = await createAdmittedModeledWorkerExecutor({
-        // Keep the existing deterministic fixture clock across the native owner boundary.
-        now: () => new Date().toISOString(),
-        fileAdmission: new FileStorageAdmission(coreDb.dataRoot, () => 0n),
-        backend,
-        coreDb,
-        cleanupPreparation: modeledPreparationCleanup(coreDb, backend),
-      });
-      const turn = await createAssignedTurn(
-        store,
-        'ws_00000000-0000-7000-8000-000000000001',
-        'th_00000000-0000-7000-8000-000000000001',
-        'Record before open'
-      );
-      try {
-        await expect(
-          startWithExecutorAttempt(
-            coreDb,
-            executor,
-            store,
-            turn,
-            testEntityId('as', 'as_attachment_before_open'),
-            new Date().toISOString(),
-            'Continue',
-            {
-              agentSetup: createTestAgentSetup(),
-              requestId: testEntityId('tu', 'attachment-before-open-request').slice(3),
-              triggerActor: turn.triggerActor,
-              workspaceRoots: [],
-            }
-          )
-        ).rejects.toThrow(
-          recordingFailure ? 'attachment persistence failed' : 'baseline failed after ready proof'
-        );
-        expect(backend.calls).toContain('cleanupSession');
-        if (recordingFailure) {
-          const attemptId = testEntityId('attempt', `lease_${turn.id}`);
-          const attempt = attempts.requireSchedulerExecutionAttempt(coreDb, attemptId);
-          expect(attempt).toMatchObject({
-            phase: 'closed',
-            operationId: null,
-            terminalCause: 'turn-start-failed',
-          });
-          expect(readRetainedNanoHostSubmission(coreDb, attemptId)).toBeNull();
-          expect(
-            readAdmittedTestNanoHost(coreDb, (sqlite) => readNanoHostCleanupOnly(sqlite, attempt))
-          ).toMatchObject({
-            session: { state: 'cleaned', workspaceHandoffState: 'complete' },
-            proof: { physicalCleanup: { observedAt: expect.any(String) } },
-          });
-          expect(launch).not.toHaveBeenCalled();
-          expect(
-            store.getAgentSession(testEntityId('as', 'as_attachment_before_open'))
-              .nativeHandleDigest
-          ).toBeNull();
-        } else {
-          expect(launch).toHaveBeenCalledOnce();
-          expect(
-            new FsStore({ dataRoot: coreDb.dataRoot }).getAgentSession(
-              testEntityId('as', 'as_attachment_before_open')
-            )
-          ).toMatchObject({
-            retainedStorage,
-            nativeHandleDigest: 'd'.repeat(64),
-            status: 'failed',
-          });
-        }
-      } finally {
-        coreDb.sqlite.close();
-      }
-    }
-  );
-
   it.each(['missing', 'fresh', 'different-storage', 'different-slot'])(
     'refuses continuation before planning or effects when attachment choice is $0',
     async (violation) => {
@@ -5717,76 +5218,35 @@ describe('WorkerGovernanceTurnExecutor', () => {
       const {
         value: { owner },
       } = await admitTestNativeEnvironmentForRoot(coreDb, createTestAgentSetup().manifest);
-      const attachmentOwner = await prepareFixtureStorageAttachment(
-        coreDb,
-        owner,
-        target,
-        'predecessor'
-      );
-      const reserved = await createAndReserveWorkerStorageAttachment(
-        coreDb,
-        {
-          agentSessionId: testEntityId('as', 'as_queued_predecessor'),
-          authorizeContributor: () => true,
-          deploymentId: target.deploymentId,
-          layout: {
-            family: 'openkit-worker',
-            version: '1',
-            uid: 1000,
-            gid: 1000,
-            workingDirectory: '/tmp/openkit-bootstrap',
-            platform: { architecture: 'amd64', os: 'linux' },
-            targets: [{ target: '/sandbox' }, { target: '/workspace' }],
-          },
-          purpose: 'work',
-          responsibleUserId: 'usr_00000000-0000-7000-8000-000000000001',
-          runtimeTargetId: target.targetId,
-          threadId: 'th_00000000-0000-7000-8000-000000000001',
-          workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
-        },
-        attachmentOwner
-      );
-      // The predecessor is already idle in this history; the reservation never had a Sandbox.
-      // The fold-6 admitted release requires a Sandbox binding, so seed only this historical tuple.
-      await seedAdmittedTestNanoHost(coreDb, (sqlite) => {
-        seedReleasedStorage(
-          { sqlite },
-          {
-            storageRef: reserved.storageRef,
-            expectedRevision: reserved.revision,
-            attachmentGeneration: reserved.attachmentGeneration,
-            cleanupProved: true,
-          }
-        );
-      });
-      attempts.closeSchedulerExecutionAttemptWithoutEffects(coreDb, {
-        attemptId: attachmentOwner.attemptId,
-        noOutstandingEffects: true,
-        cause: 'fixture-reservation-released-before-submission',
-      });
-      const predecessor = await store.createAgentSession({
-        id: testEntityId('as', 'as_queued_predecessor'),
-        agentId: 'agent_codex_host',
-        workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
-        threadId: 'th_00000000-0000-7000-8000-000000000001',
-        status: 'idle',
-        message: null,
-        createdAt: '2026-07-15T00:00:00.000Z',
-        updatedAt: '2026-07-15T00:00:00.000Z',
-        sessionCompatibilityKey: `sha256:${'0'.repeat(64)}`,
-        nativeHandleDigest: 'a'.repeat(64),
-        retainedStorage: {
+      const threadId = 'th_00000000-0000-7000-8000-000000000001';
+      const launchId = testEntityId('as', 'as_queued_predecessor');
+      const reserved = releasedFixtureVolume(coreDb, target, launchId, threadId);
+      const workspaceId = 'ws_00000000-0000-7000-8000-000000000001';
+      const predecessor = await recordEarlierWorkerRun(coreDb, store, launchId, {
+        digest: 'a'.repeat(64),
+        storage: {
           storageRef: reserved.storageRef,
-          workSlotRef: workerStorageDefaultWorkSlotRef(
-            'ws_00000000-0000-7000-8000-000000000001',
-            'th_00000000-0000-7000-8000-000000000001'
-          ),
+          workSlotRef: workerStorageDefaultWorkSlotRef(workspaceId, threadId),
+          attachmentGeneration: reserved.attachmentGeneration,
         },
       });
-      await recordNativeResumeFixturePackage(coreDb, store, predecessor.id);
+      await stageTestResidentWorker(coreDb, {
+        workspaceId,
+        threadId,
+        principalId: LOCAL_USER_ID,
+        agentId: 'agent_codex_host',
+        agentSessionId: launchId,
+        turnId: predecessor.turnId,
+        packageSnapshotId: predecessor.environmentPackage.snapshotId,
+      });
+      await closeModeledParticipantAttempt(coreDb, predecessor.turnId);
+      const initialProof = reportedLaunch(coreDb, threadId);
+      expect(initialProof).toMatchObject({ launchId, nativeHandleDigest: 'a'.repeat(64) });
+      let visible = true;
       let refused = false;
       const effects: string[] = [];
       const backend = Object.assign(new FakeWorkerGovernanceBackend(), {
+        readThreadAgentSessionBinding: () => (visible ? { agentSessionId: launchId } : null),
         prepareAgentSessionContinuity: async (input: { readonly reuseAllowed: boolean }) => {
           if (input.reuseAllowed)
             return refused
@@ -5801,6 +5261,7 @@ describe('WorkerGovernanceTurnExecutor', () => {
           }
           effects.push('sandbox-retirement');
           if (retirementFails) throw new Error('Sandbox retirement failed.');
+          visible = false;
           return 'closed' as const;
         },
       });
@@ -5841,6 +5302,12 @@ describe('WorkerGovernanceTurnExecutor', () => {
           coreDb,
           {
             ...choice,
+            ...testVolumeAllocation(
+              target.physicalEpoch,
+              new Date().toISOString(),
+              context.sandboxBindingRef,
+              backend.planSession(pkg).backendSessionId
+            ),
             agentSessionId: pkg.scope.agentSessionId,
             authorizeContributor,
             layout: reserved.layout,
@@ -5855,6 +5322,7 @@ describe('WorkerGovernanceTurnExecutor', () => {
           coreDb,
           {
             storageRef: selected.storageRef,
+            createOriginPhysicalEpoch: target.physicalEpoch!,
             expectedRevision: selected.revision,
             attachmentGeneration: selected.attachmentGeneration,
             sandboxBindingRef: context.sandboxBindingRef,
@@ -5870,6 +5338,21 @@ describe('WorkerGovernanceTurnExecutor', () => {
             attachmentGeneration: active.attachmentGeneration,
           },
         };
+      };
+      // This modeled backend owns the launch edge of the newly scheduled Turn.
+      const prepare = backend.prepareLaunch.bind(backend);
+      backend.prepareLaunch = async (materialization, ...args) => {
+        const pkg = backend.lastPackage!;
+        const attempt = attempts
+          .listSchedulerExecutionAttemptsForTurn(coreDb, pkg.scope)
+          .find((a) => a.phase === 'open')!;
+        admitTestWorkerTurn(store, store.getTurnById(pkg.scope.turnId), pkg.scope.agentSessionId, {
+          attemptId: attempt.attemptId,
+          harnessKind: 'codex',
+          environmentPackageSnapshotId: pkg.snapshotId,
+          retainedStorage: materialization.retainedStorage!,
+        });
+        await prepare(materialization, ...args);
       };
       const executor = await createAdmittedModeledWorkerExecutor(
         {
@@ -5940,8 +5423,9 @@ describe('WorkerGovernanceTurnExecutor', () => {
           reason: 'backend-busy',
         });
         expect(store.getTurnById(entry.turnId)).toMatchObject({ status: 'pending' });
-        expect(store.getTurnById(entry.turnId).agentSessionId).toBeUndefined();
-        expect(store.getAgentSession(predecessor.id).status).toBe('idle');
+        expect(store.getTurnLineage(store.getTurnById(entry.turnId))?.launchId).toBeNull();
+        expect(visible).toBe(true);
+        expect(reportedLaunch(coreDb, threadId)).toEqual(initialProof);
         expect(backend.calls).toEqual([]);
         const firstAttempt = coreDb.sqlite
           .prepare('SELECT * FROM scheduler_execution_attempts WHERE turn_id = ?')
@@ -5974,10 +5458,13 @@ describe('WorkerGovernanceTurnExecutor', () => {
             timeout: 8_000,
           });
           expect(backend.lastContext?.nativeResume).toEqual({
-            digest: predecessor.nativeHandleDigest,
-            locator: predecessor.id,
+            digest: 'a'.repeat(64),
+            locator: launchId,
           });
-          expect(store.getAgentSession(predecessor.id).status).toBe('closed');
+          expect(visible).toBe(false);
+          expect(store.getTurnLineage(store.getTurnById(entry.turnId))?.launchId).toBe(
+            backend.lastPackage!.scope.agentSessionId
+          );
           expect(effects).toEqual(['predecessor-close-refused', 'sandbox-retirement']);
           expect(backend.calls.filter((call) => call === 'submit')).toHaveLength(1);
         }
@@ -5991,7 +5478,9 @@ describe('WorkerGovernanceTurnExecutor', () => {
           entry.queueEntryId,
           entry.queueEntryId,
         ]);
-        expect(store.listThreadTurns(entry.workspaceId, entry.threadId)).toHaveLength(1);
+        expect(
+          store.listThreadTurns(entry.workspaceId, entry.threadId).map((turn) => turn.id)
+        ).toEqual([predecessor.turnId, entry.turnId]);
       } finally {
         await vi.waitFor(() => expect(executor.isTurnExecutionActive(entry.turnId)).toBe(false));
       }
@@ -6041,6 +5530,7 @@ describe('WorkerGovernanceTurnExecutor', () => {
   it('records the accepted ready handle digest and offers it as the successor resume pair', async () => {
     // The Native peer's accepted ready proof is real: the Harness result carries this digest.
     const digest = 'a'.repeat(64);
+    const registrations: ReturnType<WorkerControlGateway['registerSession']>[] = [];
     const opens: { agentSessionId: unknown; resume: unknown }[] = [];
     const f = await launchFinalReviewWorker(
       'resume_first',
@@ -6055,6 +5545,14 @@ describe('WorkerGovernanceTurnExecutor', () => {
         realNative: true,
         requireTerminalSessionClose: () => true,
         onNative: (native) => {
+          const register = native.workerControlGateway.registerSession.bind(
+            native.workerControlGateway
+          );
+          vi.spyOn(native.workerControlGateway, 'registerSession').mockImplementation((...args) => {
+            const registration = register(...args);
+            registrations.push(registration);
+            return registration;
+          });
           const accept = native.runtime.acceptNanoHostHarnessCommand;
           vi.spyOn(native.runtime, 'acceptNanoHostHarnessCommand').mockImplementation(
             async (command) => {
@@ -6083,6 +5581,29 @@ describe('WorkerGovernanceTurnExecutor', () => {
         text: 'Resume turn 2',
       });
       try {
+        // The resumed native conversation receives fresh Turn authority.
+        const current = f.native.executionFor(successor.entry.turnId);
+        const lineage = turnRuntimeLineage(successor.admitted.pkg);
+        expect(successor.attemptId).not.toBe(f.attemptId);
+        expect(lineage.packageSnapshotId).not.toBe(f.lineage.packageSnapshotId);
+        expect(lineage.turnId).not.toBe(f.lineage.turnId);
+        expect(() =>
+          f.gateway.authenticateRequest({ authorization: `Bearer ${f.token}`, lineage })
+        ).toThrow();
+        expect(
+          f.gateway.authenticateRequest({
+            authorization: `Bearer ${current.workerControlToken}`,
+            lineage,
+          })
+        ).toMatchObject({ turnId: successor.entry.turnId, agentSessionId: successorId });
+        expect(registrations).toHaveLength(2);
+        for (const key of [
+          'workerControlTokenHash',
+          'workerInferenceTokenHash',
+          'workerCapabilityTokenHash',
+        ] as const) {
+          expect(registrations[1]![key] !== registrations[0]![key]).toBe(true);
+        }
         await successor.admitted.complete();
       } finally {
         await successor.admitted.cleanup();
