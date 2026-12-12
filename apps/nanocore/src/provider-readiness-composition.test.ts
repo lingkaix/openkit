@@ -29,11 +29,12 @@ import { createApp } from './test-support/app.js';
 import { createDemoStore } from './test-support/demo-store.js';
 import { ensureLocalUser } from './test-support/local-user.js';
 import { operationRequest } from './test-support/operation-request.js';
+import { stageTestResidentWorker } from './test-support/poll-worker.js';
+import { recordWorkspaceOwnerMembership } from './test-support/workspace-membership.js';
 import { closeRevokedCredentialBindings } from './vault/vault-operation-implementations.js';
 import { createVaultReference, revokeVaultReference } from './vault/vault-references.js';
 import { createVaultUnlockState } from './vault/vault-unlock-state.js';
 import { listVaultUseRecords } from './vault/vault-use-records.js';
-import { recordWorkspaceOwnerMembership } from './test-support/workspace-membership.js';
 
 /** Observes the accepted Gateway owner references at each setup boundary. */
 type LiveSetupDependencies = Parameters<typeof setupResolver.resolveAgentSetup>[1] & {
@@ -117,16 +118,6 @@ async function fixture(supply: 'local' | 'api-key' | 'subscription' = 'local') {
         },
       ],
     }),
-  });
-  await store.createAgentSession({
-    id: 'as_00000000-0000-7260-9908-7d6a85734e99',
-    agentId: running.id,
-    workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
-    threadId: 'th_00000000-0000-7000-8000-000000000001',
-    status: 'ready',
-    message: null,
-    createdAt: timestamp,
-    updatedAt: timestamp,
   });
   const credentialFactory = vi.spyOn(credentialOwners, 'createProviderCredentialConfigured');
   const resolver = vi.spyOn(setupResolver, 'resolveAgentSetup');
@@ -520,6 +511,13 @@ describe('live Provider readiness composition', () => {
   it('forwards the same live owners to warm, running and default conversation targets', async () => {
     const f = await fixture();
     try {
+      await stageTestResidentWorker(f.coreDb, {
+        agentId: f.running.id,
+        workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
+        threadId: 'th_00000000-0000-7000-8000-000000000001',
+        principalId: 'usr_00000000-0000-7000-8000-000000000001',
+        agentSessionId: 'as_00000000-0000-7260-9908-7d6a85734e99',
+      });
       const response = await f.app.request(
         ...operationRequest('conversation.targets', {
           workspaceId: 'ws_00000000-0000-7000-8000-000000000001',

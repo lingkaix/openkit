@@ -56,6 +56,7 @@ import { serializeKnowledgePageFixture } from './test-support/knowledge-page.js'
 import { ensureLocalUser } from './test-support/local-user.js';
 import { operationRequest } from './test-support/operation-request.js';
 import { asPiAiGatewayClientDouble } from './test-support/pi-ai-gateway-client-double.js';
+import { stageTestResidentWorker } from './test-support/poll-worker.js';
 import {
   createTestServerWorkDemoStore,
   createTestServerWorkStore,
@@ -1001,9 +1002,12 @@ describe('quick chat app API', () => {
 
   it('scopes existing Worker targets to this conversation and preserves truthful availability', async () => {
     const storeRoot = mkdtempSync(join(tmpdir(), 'openkit-quick-chat-worker-targets-'));
+    const coreDb = openCoreDb(storeRoot);
+    applyMigrations(coreDb);
     onTestFinished(async () => {
       await shutdownTestStoreWorker();
       closeWorkspaceProductReadHandles(storeRoot);
+      coreDb.sqlite.close();
       rmSync(storeRoot, { recursive: true, force: true });
     });
     const store = await createDemoStore({ dataRoot: storeRoot });
@@ -1011,42 +1015,30 @@ describe('quick chat app API', () => {
       logicalModelId: 'quick-chat',
       privateRoute: { providerProfileId: 'ollama', providerModel: 'openai/gpt-5.2' },
     });
-    const states = [
-      'ready',
-      'idle',
-      'busy',
-      'created',
-      'initializing',
-      'degraded',
-      'interrupted',
-      'failed',
-      'closed',
-    ] as const;
-    const sessionIds = states.map(() => allocateEntityId('as'));
+    const workspaceId = 'ws_00000000-0000-7000-8000-000000000001';
+    const principalId = ensureLocalUser(coreDb);
+    recordWorkspaceOwnerMembership({ coreDb, workspaceId, ownerUserId: principalId });
+    const states = ['released', 'occupied', 'absent'] as const;
     const threads = await Promise.all(
-      states.map(async (status, index) => {
-        const thread = await store.createThread(
-          'ws_00000000-0000-7000-8000-000000000001',
-          `Worker ${status}`
-        );
-        await store.createAgentSession({
-          id: sessionIds[index]!,
-          agentId: workerSetup.manifest.id,
-          workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
-          threadId: thread.id,
-          status,
-          message: null,
-          createdAt: '2026-09-16T00:00:00.000Z',
-          updatedAt: '2026-09-16T00:00:00.000Z',
-        });
-        return thread;
-      })
+      states.map((status) => store.createThread(workspaceId, `Worker ${status}`))
     );
+    for (const [index, status] of states.entries()) {
+      if (status !== 'absent')
+        await stageTestResidentWorker(coreDb, {
+          workspaceId,
+          threadId: threads[index]!.id,
+          agentId: workerSetup.manifest.id,
+          principalId,
+          agentSessionId: allocateEntityId('as'),
+          occupied: status === 'occupied',
+        });
+    }
     const app = createAppWithWorkspaceAuthority(
       await confirmContextDefaultsForApp({
         ...createQuickChatProviderOptions(),
         agentManifests: [workerSetup.manifest],
         store,
+        coreDb,
         turnExecutor: new ThrowingTurnExecutor(),
       })
     );
@@ -1062,41 +1054,18 @@ describe('quick chat app API', () => {
       expect(response.status).toBe(200);
       const catalog = ConversationTargetCatalogSchema.parse(await response.json());
       const workers = catalog.targets.filter((target) => target.kind === 'running-worker');
-      if (['interrupted', 'failed', 'closed'].includes(status)) {
+      if (status === 'absent') {
         expect(workers).toEqual([]);
       } else {
         expect(workers).toEqual([
           expect.objectContaining({
             threadId: threads[index]!.id,
             label: 'Codex Agent · This conversation',
-            availability:
-              status === 'busy'
-                ? 'busy'
-                : ['ready', 'idle'].includes(status)
-                  ? 'available'
-                  : 'unavailable',
+            availability: status === 'occupied' ? 'busy' : 'available',
           }),
         ]);
       }
       expect(JSON.stringify(catalog)).not.toContain('as_');
-    }
-
-    for (const index of [0, 2]) {
-      await store.updateAgentSession(sessionIds[index]!, { stale: true });
-      const stale = await app.request(
-        ...operationRequest(
-          'conversation.targets',
-          { workspaceId: 'ws_00000000-0000-7000-8000-000000000001', threadId: threads[index]!.id },
-          undefined
-        )
-      );
-      const staleCatalog = ConversationTargetCatalogSchema.parse(await stale.json());
-      expect(staleCatalog.targets.find((target) => target.kind === 'running-worker')).toMatchObject(
-        {
-          availability: 'unavailable',
-          unavailableReason: 'Worker is not ready.',
-        }
-      );
     }
 
     const starter = await app.request(
@@ -2600,7 +2569,7 @@ describe('quick chat app API', () => {
       )
       .find((item) => item.type === 'assistant-message' && item.text === 'Four is the answer.')!;
     expect(result.turnId).not.toBe(raisingTurn.id);
-    expect(store.getTurnById(result.turnId).agentSessionId ?? null).toBeNull();
+    expect(store.getTurnLineage(store.getTurnById(result.turnId))?.launchId).toBeNull();
     expect(store.getTurnById(raisingTurn.id).status).toBe('completed');
     expect(modelCalls).toBe(1);
     expect(
@@ -3318,7 +3287,7 @@ describe('quick chat app API', () => {
     }
   });
 
-  it('uses the configured Provider and cache scope without starting an AgentSession', async () => {
+  it('uses the configured Provider and cache scope without a Worker launch', async () => {
     const requests: Array<Parameters<PiAiGatewayClient['createResponses']>[1]> = [];
     const fixture = await createTimelineFixture({
       llmPiAiClient: asPiAiGatewayClientDouble({
@@ -3337,11 +3306,8 @@ describe('quick chat app API', () => {
       turn: { status: 'completed' },
     });
     expect(
-      fixture.store.listThreadAgentSessions(
-        fixture.selectors.workspaceId,
-        fixture.selectors.threadId
-      )
-    ).toEqual([]);
+      fixture.store.getTurnLineage(fixture.store.getTurnById(body.turn.id))?.launchId
+    ).toBeNull();
     expect(requests).toHaveLength(1);
     expect(requests[0]).not.toHaveProperty('metadata');
     expect(requests[0]?.prompt_cache_key).toMatch(/^openkit:responses:[a-f0-9]{32}$/);
