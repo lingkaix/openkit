@@ -909,6 +909,7 @@ describe('U1 Workspace lifecycle contract witnesses', () => {
     const requestId = randomUUID();
     const createdAt = new Date().toISOString();
     const scope = { workspaceId, threadId: thread.id, actorId: f.ownerId };
+    const requestKey = commandRequestKey(command, requestId, scope);
     const prompt = 'U1 Task exceeds the length limit';
     const turnId = deriveEntityId('tu', { command, requestId, ...scope });
     const turn = await f.store.createTurn(
@@ -922,7 +923,7 @@ describe('U1 Workspace lifecycle contract witnesses', () => {
         agentId: 'agent_codex_host',
         executorKind: 'worker',
         commandReceipt: {
-          key: commandRequestKey(command, requestId, scope),
+          key: requestKey,
           command,
           requestId,
           scope,
@@ -970,7 +971,13 @@ describe('U1 Workspace lifecycle contract witnesses', () => {
     });
     const db = openWorkspaceReadDb(f.dataRoot, workspaceId);
     try {
-      expect(readWorkspaceDrainCensus(db)).toEqual([`task:${turn.id}`]);
+      const agentScopeKey = JSON.stringify([
+        workspaceId,
+        1,
+        'task',
+        JSON.stringify([workspaceId, 1, requestKey]),
+      ]);
+      expect(readWorkspaceDrainCensus(db)).toEqual([`agent:${agentScopeKey}`, `task:${turn.id}`]);
     } finally {
       db.sqlite.close();
     }
