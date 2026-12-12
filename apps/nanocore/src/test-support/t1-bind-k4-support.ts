@@ -24,6 +24,7 @@ import { ProviderRegistry } from '../providers/registry.js';
 import { requireSchedulerExecutionAttempt } from '../runtime/execution-attempt-records.js';
 import { executeGoalOperation } from '../runtime/goal-owner.js';
 import { commandInputHash } from '../runtime/idempotent-command.js';
+import { getNanoHostRuntimeTarget } from '../runtime/nanohost-runtime-target-records.js';
 import { getWorkerBackendSession } from '../runtime/worker-backend-session-records.js';
 import type { createSchedulerAdmissionEntry } from '../scheduler-records.js';
 import { applyControlAdmission } from '../storage/control-store-admission.js';
@@ -33,6 +34,7 @@ import {
   readDurableOriginalCommitByKey,
   readDurableOriginalCommitByRequestId,
 } from '../storage/lifecycle-commit-p03.js';
+import { transitionAdmittedNanoHostRuntimeTarget } from '../storage/nanohost-transport-owner.js';
 import type { SandboxTurnAdmission } from '../storage/sandbox-turn-admission-codecs.js';
 import { workspaceThreadAgentScopes } from '../storage/schema/work-product.js';
 import { stopWorkspaceAgent } from '../storage/workspace-agent-transitions.js';
@@ -42,7 +44,11 @@ import {
   captureTaskWorkspaceObligations,
   readWorkspaceTasks,
 } from '../storage/workspace-task-native.js';
-import { readAdmittedTestNanoHost, readStoppedTestNanoHost } from './admitted-nanohost.js';
+import {
+  openAdmittedTestNanoHost,
+  readAdmittedTestNanoHost,
+  readStoppedTestNanoHost,
+} from './admitted-nanohost.js';
 import { createTestAgentSetup, createTestGatewayConfig } from './agent-environment.js';
 import { createDemoStore, DEMO_THREAD_ID, DEMO_WORKSPACE_ID } from './demo-store.js';
 import { testEntityId } from './entity-ids.js';
@@ -51,10 +57,12 @@ import { ensureLocalUser } from './local-user.js';
 import { admitTestNativeEnvironmentForRoot } from './native-environment.js';
 import { createNativeTaskAdmissionFixture } from './native-task-admission.js';
 import { createTestQueueEntry } from './scheduler-admissions.js';
+import { withStockNanoHostStopPeer } from './stock-nanohost-peer.js';
 import { createTestCoreDb, createTestStore, disposeTestStore } from './store.js';
 import {
   readT1CrashAttempt,
   readT1CrashHistory,
+  readT1CrashMember,
   readT1CrashWorkspaceCut,
 } from './t1-crash-member.js';
 import { recordWorkspaceOwnerMembership } from './workspace-membership.js';
@@ -362,6 +370,30 @@ export async function verifyC4PostBootWarmReuse(root: string, saved: SavedT1Bind
       failedExportPaths: [],
     },
   };
+  // P1 fences placement at boot. Reconnect the surviving Host and report its nonempty inventory before D4.
+  const { value: storage } = await openAdmittedTestNanoHost(coreDb);
+  const { member, target } = readAdmittedTestNanoHost(coreDb, (sqlite) => {
+    const session = getWorkerBackendSession({ sqlite }, saved.attemptId);
+    return {
+      member: readT1CrashMember(sqlite, saved.attemptId),
+      target: session && getNanoHostRuntimeTarget({ sqlite }, session.runtimeTargetId),
+    };
+  });
+  if (!target?.physicalEpoch || !member.storageRef) throw new Error('Missing C4 Host inventory.');
+  const allocated = await transitionAdmittedNanoHostRuntimeTarget(storage, {
+    kind: 'allocate',
+    targetId: target.targetId,
+    identityId: target.identityId,
+    deploymentId: target.deploymentId,
+    observedAt: new Date().toISOString(),
+  });
+  if (allocated.state !== 'ready' || !allocated.value) throw new Error('C4 reconnect failed.');
+  await withStockNanoHostStopPeer(
+    coreDb,
+    { ...allocated.value, physicalEpoch: target.physicalEpoch },
+    async () => {},
+    { sandboxId: member.sandboxId, liveMounts: [member.storageRef], slotCount: 1 }
+  );
   const restarted = await createNativeTaskAdmissionFixture(
     coreDb,
     store,
