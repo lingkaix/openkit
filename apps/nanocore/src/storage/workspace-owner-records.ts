@@ -1,9 +1,10 @@
 import { resolve } from 'node:path';
 import { deriveEntityId, WorkspaceIdSchema } from '@openkit/protocol';
 import { isCanonicalUserActive } from '../auth/canonical-user-records.js';
+import type { WorkspaceMembershipSnapshot } from '../auth/identity-port.js';
 import { insertInitialWorkspaceRegistry } from '../workspace-sharing.js';
 import type { CoreDb } from './db.js';
-import { commitInSingleFileTransaction } from './lifecycle-commit-p03.js';
+import { commitInSingleFileTransaction, readWorkspaceLifecycle } from './lifecycle-commit-p03.js';
 
 const workspaceInitializations = new WeakMap<object, Map<string, number>>();
 
@@ -44,6 +45,29 @@ export class WorkspaceOwnerMembershipRemovedError extends Error {
     super('Workspace owner membership has been removed.');
     this.name = 'WorkspaceOwnerMembershipRemovedError';
   }
+}
+
+/** Verifies the original owner in the published generation selected by Core. */
+export function assertPublishedPersonalWorkspaceOwner(
+  core: CoreDb,
+  workspaceId: string,
+  ownerUserId: string,
+  snapshot: WorkspaceMembershipSnapshot | undefined
+): void {
+  const selected = readWorkspaceLifecycle(core.sqlite, workspaceId);
+  if (
+    !snapshot ||
+    snapshot.dataRoot !== core.dataRoot ||
+    snapshot.workspaceId !== workspaceId ||
+    selected?.generation !== snapshot.generation ||
+    selected.ownerId !== ownerUserId
+  ) {
+    throw new Error('Personal Workspace membership is unavailable.');
+  }
+  const member = snapshot.members.find((row) => row.user_id === ownerUserId);
+  if (member?.status === 'removed') throw new WorkspaceOwnerMembershipRemovedError();
+  if (member?.status !== 'active')
+    throw new Error('Personal Workspace requires active owner membership.');
 }
 
 /**

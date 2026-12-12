@@ -1,3 +1,4 @@
+import { fetchWorkerWorkspaceMembershipSnapshots } from './auth/workspace-membership-worker-read.js';
 import { isScopeAdmitted } from './bootstrap/readiness.js';
 import type { FsStore } from './lib/store.js';
 import {
@@ -5,9 +6,11 @@ import {
   readWorkspaceLifecycleAtRoot,
 } from './storage/control-store-worker-client.js';
 import { type CoreDb, enterWorkspaceLifecycleTransition } from './storage/db.js';
+import { readWorkspaceLifecycle } from './storage/lifecycle-commit-p03.js';
 import type { ControlPrivateWorkspaceInput } from './storage/private-workspace-codecs.js';
 import { nativeProductScope } from './storage/workspace-file-records.js';
 import {
+  assertPublishedPersonalWorkspaceOwner,
   beginWorkspaceInitialization,
   type RecordWorkspaceOwnerMembershipInput,
 } from './storage/workspace-owner-records.js';
@@ -115,6 +118,15 @@ export async function ensureUserQuickChatWorkspace(
         throw new Error('Personal Workspace ownership is unavailable or contradictory.');
       // Valid Core relationships permit authentication, but never replace a quarantined home.
       return;
+    }
+    const selected = readWorkspaceLifecycle(input.coreDb.sqlite, workspaceId);
+    if (selected?.generation != null) {
+      const [snapshot] = await fetchWorkerWorkspaceMembershipSnapshots(input.coreDb, {
+        mode: 'workspace',
+        workspaceId,
+        memberUserIds: [input.userId],
+      });
+      assertPublishedPersonalWorkspaceOwner(input.coreDb, workspaceId, input.userId, snapshot);
     }
     await input.store.ensureQuickChatWorkspace(input.userId, {
       workspaceId,

@@ -838,7 +838,7 @@
         {
           "id": "P51",
           "path": "apps/nanocore/src/storage/workspace-owner-records.ts",
-          "exports": ["beginWorkspaceInitialization"]
+          "exports": ["assertPublishedPersonalWorkspaceOwner", "beginWorkspaceInitialization"]
         }
       ]
     },
