@@ -1,5 +1,17 @@
 import { writeRetainedV1 } from '@openkit/protocol';
-import type { CoreDb } from '../db.js';
+import { type CoreDb, openWorkspaceDb } from '../db.js';
+import { applyScopedMigrations } from '../migrate.js';
+
+/** Provision the same physical owner that the Worker will select on a fresh root. */
+export function provisionVaultWorkspace(core: CoreDb, workspaceId: string) {
+  const db = openWorkspaceDb(core.dataRoot, workspaceId);
+  try {
+    applyScopedMigrations(db);
+  } finally {
+    db.sqlite.close();
+  }
+}
+
 import {
   assertIssuance,
   getVaultGrant,
@@ -22,13 +34,13 @@ export function importUnboundWorkspaceVaultReference(
 ): VaultReferenceRecord {
   const timestamp = input.now?.() ?? new Date().toISOString();
 
-  coreDb.sqlite
-    .prepare(
-      `INSERT INTO vault_references (
+  const db = openWorkspaceDb(coreDb.dataRoot, input.workspaceId);
+  try {
+    applyScopedMigrations(db);
+    db.sqlite
+      .prepare(
+        `INSERT INTO vault_references (
         reference_id,
-        owner_scope,
-        workspace_id,
-        user_id,
         display_name,
         secret_kind,
         backend_kind,
@@ -38,18 +50,19 @@ export function importUnboundWorkspaceVaultReference(
         credential_writer_json,
         created_at,
         updated_at
-      ) VALUES (?, 'workspace', ?, NULL, ?, ?, ?, NULL, 'unbound', 0, NULL, ?, ?)`
-    )
-    .run(
-      input.referenceId,
-      input.workspaceId,
-      input.displayName,
-      input.secretKind,
-      input.backendKind,
-      timestamp,
-      timestamp
-    );
-
+      ) VALUES (?, ?, ?, ?, NULL, 'unbound', 0, NULL, ?, ?)`
+      )
+      .run(
+        input.referenceId,
+        input.displayName,
+        input.secretKind,
+        input.backendKind,
+        timestamp,
+        timestamp
+      );
+  } finally {
+    db.sqlite.close();
+  }
   return requireVaultReference(coreDb, input.referenceId);
 }
 
@@ -70,16 +83,16 @@ export function importWorkspaceVaultGrants(
       throw new Error('Imported grant collides with target authority.');
   }
   for (const grant of grants) {
-    coreDb.sqlite
-      .prepare(
-        `INSERT OR IGNORE INTO vault_grants (
+    const db = openWorkspaceDb(coreDb.dataRoot, grant.workspaceId!);
+    try {
+      applyScopedMigrations(db);
+      db.sqlite
+        .prepare(
+          `INSERT OR IGNORE INTO vault_grants (
           schema_version,
           grant_id,
           issuance,
           vault_reference_id,
-          owner_scope,
-          workspace_id,
-          user_id,
           subject_summary,
           target_agent_id,
           target_agent_session_id,
@@ -91,27 +104,27 @@ export function importWorkspaceVaultGrants(
           status,
           created_at,
           expires_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-      )
-      .run(
-        writeRetainedV1({}).schemaVersion,
-        grant.grantId,
-        'imported-history',
-        grant.vaultReferenceId,
-        grant.ownerScope,
-        grant.workspaceId,
-        grant.userId,
-        grant.subjectSummary,
-        grant.targetAgentId,
-        grant.targetAgentSessionId,
-        grant.targetCapabilityId,
-        JSON.stringify(grant.allowedInjectionPaths),
-        grant.lifetime,
-        grant.policyDecisionId,
-        grant.approvalId,
-        grant.status,
-        grant.createdAt,
-        grant.expiresAt
-      );
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        )
+        .run(
+          writeRetainedV1({}).schemaVersion,
+          grant.grantId,
+          'imported-history',
+          grant.vaultReferenceId,
+          grant.subjectSummary,
+          grant.targetAgentId,
+          grant.targetAgentSessionId,
+          grant.targetCapabilityId,
+          JSON.stringify(grant.allowedInjectionPaths),
+          grant.lifetime,
+          grant.policyDecisionId,
+          grant.approvalId,
+          grant.status,
+          grant.createdAt,
+          grant.expiresAt
+        );
+    } finally {
+      db.sqlite.close();
+    }
   }
 }

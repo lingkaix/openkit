@@ -8,9 +8,11 @@ import { assertCurrentMcpVaultAuthority } from '../runtime/worker-mcp-gateway.js
 import { shutdownControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
 import { type CoreDb, openCoreDb } from '../storage/db.js';
 import { applyMigrations } from '../storage/migrate.js';
+import { vaultFixtureFile } from '../storage/test-support/vault-owner-files.js';
 import {
   importUnboundWorkspaceVaultReference,
   importWorkspaceVaultGrants,
+  provisionVaultWorkspace,
 } from '../storage/test-support/vault-retained-fixtures.js';
 import {
   createVaultGrant,
@@ -33,6 +35,7 @@ async function fixture(lineage?: { approvalId: string; policyDecisionId?: string
   const db: CoreDb = openCoreDb(root);
   applyMigrations(db);
   const workspaceId = allocateEntityId('ws');
+  provisionVaultWorkspace(db, workspaceId);
   const reference = await createVaultReference(db, {
     referenceId: allocateEntityId('vault'),
     ownerScope: 'workspace',
@@ -74,8 +77,9 @@ describe('Vault grant narrowing', () => {
   it('refuses imported history after local reference rebind, including a null Approval', async () => {
     const { db, grant, reference, workspaceId } = await fixture();
     try {
-      db.sqlite.prepare('DELETE FROM vault_grants WHERE grant_id = ?').run(grant.grantId);
-      db.sqlite
+      const owner = vaultFixtureFile(db, workspaceId);
+      owner.prepare('DELETE FROM vault_grants WHERE grant_id = ?').run(grant.grantId);
+      owner
         .prepare('DELETE FROM vault_references WHERE reference_id = ?')
         .run(reference.referenceId);
       importUnboundWorkspaceVaultReference(db, { ...reference, workspaceId });
@@ -222,7 +226,7 @@ describe('Vault grant narrowing', () => {
         })
       ).rejects.toThrow();
       const replacementGrantId = allocateEntityId('grant');
-      db.sqlite.exec(
+      vaultFixtureFile(db, grant.workspaceId!).exec(
         "CREATE TRIGGER reject_grant_revocation BEFORE UPDATE ON vault_grants BEGIN SELECT RAISE(ABORT, 'Synthetic revocation failure'); END"
       );
       await expect(

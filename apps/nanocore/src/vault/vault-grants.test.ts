@@ -5,6 +5,7 @@ import { describe, expect, it, onTestFinished } from 'vitest';
 import { shutdownControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
 import { type CoreDb, openCoreDb } from '../storage/db.js';
 import { applyMigrations } from '../storage/migrate.js';
+import { provisionVaultWorkspace } from '../storage/test-support/vault-retained-fixtures.js';
 import { createVaultInjectionPlan, listVaultInjectionPlans } from '../vault-injection-plans.js';
 import {
   createVaultInjectionReceipt,
@@ -27,6 +28,8 @@ function createCoreDb(): CoreDb {
   const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-vault-grant-'));
   const coreDb = openCoreDb(dataRoot);
   applyMigrations(coreDb);
+  provisionVaultWorkspace(coreDb, 'ws_00000000-0000-73c3-900f-8d310e4ba201');
+
   return coreDb;
 }
 

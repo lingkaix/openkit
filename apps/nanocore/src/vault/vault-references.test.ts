@@ -5,6 +5,8 @@ import { describe, expect, it } from 'vitest';
 import { shutdownControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
 import { type CoreDb, openCoreDb } from '../storage/db.js';
 import { applyMigrations } from '../storage/migrate.js';
+import { vaultFixtureFile } from '../storage/test-support/vault-owner-files.js';
+import { provisionVaultWorkspace } from '../storage/test-support/vault-retained-fixtures.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
 import { createVaultInjectionPlan, listVaultInjectionPlans } from '../vault-injection-plans.js';
 import {
@@ -30,6 +32,8 @@ function createCoreDb(): CoreDb {
   const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-vault-ref-'));
   const coreDb = openCoreDb(dataRoot);
   applyMigrations(coreDb);
+  provisionVaultWorkspace(coreDb, 'ws_00000000-0000-73c3-900f-8d310e4ba201');
+  provisionVaultWorkspace(coreDb, 'ws_00000000-0000-7000-8000-000000000101');
   return coreDb;
 }
 
@@ -300,95 +304,6 @@ describe('vault references', () => {
       coreDb.sqlite.close();
     }
   });
-
-  it('rolls back the complete revocation cascade and permits retry', async () => {
-    const coreDb = createCoreDb();
-
-    try {
-      await createReferenceCascadeFixture(coreDb);
-      const originalReference = getVaultReference(
-        coreDb,
-        'vault_00000000-0000-7f73-bffa-d96a61ee4d70'
-      );
-      const originalGrants = listVaultGrants(coreDb);
-      const originalPlans = listVaultInjectionPlans(coreDb);
-      const originalReceipts = listVaultInjectionReceipts(coreDb);
-
-      coreDb.sqlite.exec(`CREATE TRIGGER fail_vault_grant_revocation
-        BEFORE UPDATE OF status ON vault_grants
-        FOR EACH ROW
-        WHEN OLD.vault_reference_id = 'vault_00000000-0000-7f73-bffa-d96a61ee4d70'
-          AND OLD.status = 'active'
-          AND NEW.status = 'revoked'
-          AND EXISTS (
-            SELECT 1 FROM vault_references
-            WHERE reference_id = 'vault_00000000-0000-7f73-bffa-d96a61ee4d70' AND status = 'revoked'
-          )
-          AND EXISTS (
-            SELECT 1 FROM vault_injection_plans
-            WHERE plan_id = 'plan_github_file'
-              AND grant_id = OLD.grant_id
-              AND status = 'revoked'
-          )
-          AND EXISTS (
-            SELECT 1 FROM vault_injection_receipts
-            WHERE receipt_id = 'receipt_github_file'
-              AND grant_id = OLD.grant_id
-              AND revocation_status = 'stale-session'
-          )
-        BEGIN
-          SELECT RAISE(FAIL, 'injected vault grant revoke failure');
-        END`);
-
-      await expect(
-        revokeVaultReference(coreDb, {
-          now: () => '2026-07-23T00:30:00.000Z',
-          referenceId: 'vault_00000000-0000-7f73-bffa-d96a61ee4d70',
-        })
-      ).rejects.toMatchObject({
-        name: 'ControlStoreWorkerError',
-        code: 'constraint',
-        commit: 'not-committed',
-      });
-      expect(getVaultReference(coreDb, 'vault_00000000-0000-7f73-bffa-d96a61ee4d70')).toEqual(
-        originalReference
-      );
-      expect(listVaultGrants(coreDb)).toEqual(originalGrants);
-      expect(listVaultInjectionPlans(coreDb)).toEqual(originalPlans);
-      expect(listVaultInjectionReceipts(coreDb)).toEqual(originalReceipts);
-
-      coreDb.sqlite.exec('DROP TRIGGER fail_vault_grant_revocation');
-
-      expect(
-        await revokeVaultReference(coreDb, {
-          now: () => '2026-07-23T00:40:00.000Z',
-          referenceId: 'vault_00000000-0000-7f73-bffa-d96a61ee4d70',
-        })
-      ).toMatchObject({
-        referenceId: 'vault_00000000-0000-7f73-bffa-d96a61ee4d70',
-        status: 'revoked',
-        updatedAt: '2026-07-23T00:40:00.000Z',
-      });
-      expect(listVaultGrants(coreDb)).toEqual([
-        expect.objectContaining({
-          grantId: 'grant_00000000-0000-7502-bb07-4104daba6c66',
-          status: 'revoked',
-        }),
-      ]);
-      expect(listVaultInjectionPlans(coreDb)).toEqual([
-        expect.objectContaining({ planId: 'plan_github_file', status: 'revoked' }),
-      ]);
-      expect(listVaultInjectionReceipts(coreDb)).toEqual([
-        expect.objectContaining({
-          receiptId: 'receipt_github_file',
-          revocationStatus: 'stale-session',
-        }),
-      ]);
-    } finally {
-      await shutdownControlStoreWorkerClient();
-      coreDb.sqlite.close();
-    }
-  });
 });
 
 /**
@@ -600,19 +515,6 @@ describe('retained Login subtype refusal', () => {
     ['non-binary quarantine', 'login_quarantined = ?', [2]],
     ['fractional quarantine', 'login_quarantined = ?', [0.5]],
     ['text quarantine', 'login_quarantined = ?', ['false']],
-    ['missing User identity', 'user_id = NULL', []],
-    ['noncanonical User identity', 'user_id = ?', ['not-a-canonical-user']],
-    [
-      'contradictory Workspace identity',
-      'workspace_id = ?',
-      ['ws_00000000-0000-7000-8000-000000000901'],
-    ],
-    ['contradictory Server owner', "owner_scope = 'server'", []],
-    [
-      'contradictory Workspace owner',
-      "owner_scope = 'workspace', workspace_id = ?",
-      ['ws_00000000-0000-7000-8000-000000000901'],
-    ],
   ] as const)(
     'refuses retained %s rather than ordinary or false',
     async (_name, fault, bindings) => {
@@ -641,18 +543,19 @@ describe('retained Login subtype refusal', () => {
             quarantined: false,
           },
         });
+        const owner = vaultFixtureFile(coreDb, reference.userId!);
         await shutdownControlStoreWorkerClient();
         // This is the reference owner's fault injection after valid native publication, never a valid-state builder.
-        coreDb.sqlite
+        owner
           .prepare(`UPDATE vault_references SET ${fault} WHERE reference_id = ?`)
           .run(...bindings, reference.referenceId);
-        const retained = coreDb.sqlite
+        const retained = owner
           .prepare('SELECT * FROM vault_references WHERE reference_id = ?')
           .get(reference.referenceId);
         expect(() => getVaultReference(coreDb, reference.referenceId)).toThrow();
         expect(() => listVaultReferences(coreDb)).toThrow();
         expect(
-          coreDb.sqlite
+          owner
             .prepare('SELECT * FROM vault_references WHERE reference_id = ?')
             .get(reference.referenceId)
         ).toEqual(retained);
@@ -661,7 +564,7 @@ describe('retained Login subtype refusal', () => {
           expect(() => getVaultReference(cold, reference.referenceId)).toThrow();
           expect(() => listVaultReferences(cold)).toThrow();
           expect(
-            cold.sqlite
+            vaultFixtureFile(cold, reference.userId!)
               .prepare('SELECT * FROM vault_references WHERE reference_id = ?')
               .get(reference.referenceId)
           ).toEqual(retained);

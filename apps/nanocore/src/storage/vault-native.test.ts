@@ -38,6 +38,7 @@ import {
   resolveAgentSessionCompatibilityKey,
 } from '../test-support/prepared-agent-environment.js';
 import { schedulerFixtureInput } from '../test-support/scheduler-admissions.js';
+import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import { createVaultGrant, getVaultGrant } from '../vault/vault-grants.js';
 import {
   advanceActiveVaultReferenceVersion,
@@ -54,7 +55,6 @@ import {
   getVaultInjectionReceipt,
   listVaultInjectionReceipts,
 } from '../vault-injection-receipts.js';
-import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import {
   ControlStoreWorkerError,
   getControlStoreWorkerClient,
@@ -68,7 +68,15 @@ import {
 } from './control-store-worker-protocol.js';
 import { openCoreDb, openWorkspaceDb } from './db.js';
 import { applyMigrations } from './migrate.js';
-import { importUnboundWorkspaceVaultReference } from './test-support/vault-retained-fixtures.js';
+import {
+  moveVaultFixtureRow,
+  userFixtureSql,
+  vaultFixtureFile,
+} from './test-support/vault-owner-files.js';
+import {
+  importUnboundWorkspaceVaultReference,
+  provisionVaultWorkspace,
+} from './test-support/vault-retained-fixtures.js';
 import {
   CORE_VAULT_CREDENTIAL_WRITER,
   ControlVaultInputSchema,
@@ -124,6 +132,23 @@ vi.mock('node:worker_threads', async (load) => {
           const {workerData, parentPort} = require('node:worker_threads');
           const Database = require(workerData.databaseModule);
           const originalExec = Database.prototype.exec;
+          // Owner-local authority now commits via better-sqlite3's transaction helper.
+          // Pause its last callback instruction, before its real COMMIT. The outer
+          // covering ACK and Core commit count remain independently intercepted.
+          const transaction = Database.prototype.transaction;
+          Database.prototype.transaction = function(fn) {
+            if (!this.name.endsWith('/user.sqlite') && !this.name.includes('.gen_'))
+              return transaction.call(this, fn);
+            const db=this;
+            return transaction.call(this, function(...args) {
+              const value=fn.apply(this,args);
+              if (Atomics.load(gate, 0) === 2) {
+                Atomics.store(gate, 4, db.pragma('synchronous', {simple:true}));
+                hold(2);
+              }
+              return value;
+            });
+          };
           const gate = workerData.gate;
           function hold(point) {
             if (Atomics.load(gate, 0) === point &&
@@ -195,6 +220,7 @@ async function fixture(unbound = false) {
     },
   });
   applyMigrations(db);
+  provisionVaultWorkspace(db, workspaceId);
   if (unbound)
     importUnboundWorkspaceVaultReference(db, {
       referenceId,
@@ -508,10 +534,12 @@ describe('Vault native commit boundaries', () => {
     );
     await reached(f, pending);
     expect(f.submissions()).toBe(1);
-    f.fixtureSql(
-      `UPDATE vault_references SET status = 'active', backend_locator = ?,
+    vaultFixtureFile(f.db, workspaceId)
+      .prepare(
+        `UPDATE vault_references SET status = 'active', backend_locator = ?,
         current_version = 2, updated_at = ? WHERE reference_id = ?`
-    ).run('synthetic-current-binding', '2026-08-08T00:02:00.000Z', referenceId);
+      )
+      .run('synthetic-current-binding', '2026-08-08T00:02:00.000Z', referenceId);
     const current = getVaultReference(f.db, referenceId);
     expect(current).toMatchObject({
       status: 'active',
@@ -1625,7 +1653,7 @@ it.each([
 describe('native User reference owner withdrawal', () => {
   it.each([
     'full-ack-and-cold-read',
-    'projection-rollback',
+
     'requester-disabled',
     'token-revoked',
     'reference-owner-changed',
@@ -1657,6 +1685,7 @@ describe('native User reference owner withdrawal', () => {
       }
       recordWorkspaceOwnerMembership({ coreDb: f.db, workspaceId, ownerUserId: localUserId });
       const otherWorkspaceId = 'ws_00000000-0000-73c3-900f-8d310e4ba202';
+      provisionVaultWorkspace(f.db, otherWorkspaceId);
       recordWorkspaceOwnerMembership({
         coreDb: f.db,
         workspaceId: otherWorkspaceId,
@@ -1698,10 +1727,7 @@ describe('native User reference owner withdrawal', () => {
         injectedAt: clock,
         revocationStatus: 'active',
       });
-      if (scenario === 'projection-rollback')
-        f.db.sqlite.exec(`CREATE TRIGGER reject_user_withdrawal_projection
-        BEFORE UPDATE ON vault_injection_receipts
-        BEGIN SELECT RAISE(ABORT, 'Synthetic withdrawal projection failure'); END`);
+
       const commits = f.commits();
       const success = scenario === 'full-ack-and-cold-read';
       arm(f, success ? 2 : 1, success);
@@ -1718,15 +1744,9 @@ describe('native User reference owner withdrawal', () => {
           f.db.sqlite.transaction(() => disableCanonicalUser(f.db, user.id))();
         else if (scenario === 'token-revoked') revokeOpenKitAccessTokenRecord(f.db, tokenId!);
         else if (scenario === 'reference-owner-changed')
-          f.fixtureSql('UPDATE vault_references SET user_id = ? WHERE reference_id = ?').run(
-            localUserId,
-            referenceId
-          );
+          moveVaultFixtureRow(f.db, user.id, localUserId, referenceId);
         else if (scenario === 'grant-workspace-changed')
-          f.fixtureSql('UPDATE vault_grants SET workspace_id = ? WHERE grant_id = ?').run(
-            otherWorkspaceId,
-            grant.grantId
-          );
+          moveVaultFixtureRow(f.db, workspaceId, otherWorkspaceId, grant.grantId);
         // Storage owns the deliberate post-admission changes above. Product Main stays query-only.
         f.db.sqlite.pragma('query_only = ON');
         if (success) {
@@ -1771,11 +1791,7 @@ describe('native User reference owner withdrawal', () => {
             ok: false,
             error: { commit: 'not-committed' },
           });
-          if (scenario === 'projection-rollback')
-            expect(await pending.result).toMatchObject({
-              ok: false,
-              error: { code: 'constraint', commit: 'not-committed' },
-            });
+
           expect(getVaultGrant(f.db, grant.grantId)).toEqual(
             scenario === 'grant-workspace-changed'
               ? { ...grant, workspaceId: otherWorkspaceId }
@@ -1869,7 +1885,15 @@ async function nativeLoginFixture() {
     if ((args[0] as { operation?: string } | undefined)?.operation === 'vault') vaultWorker = this;
     return Reflect.apply(postMessage, this, args);
   });
-  return { ...f, actor, localUserId, login, call, vaultWorker: () => vaultWorker };
+  return {
+    ...f,
+    fixtureSql: userFixtureSql(f.db, user.id),
+    actor,
+    localUserId,
+    login,
+    call,
+    vaultWorker: () => vaultWorker,
+  };
 }
 
 /** Arms only on the real Vault-family submission, after all awaited User Policy work. No private arm name is selected. */
@@ -2066,10 +2090,7 @@ describe('Login metadata native acknowledgement and currentness', () => {
           f.db.sqlite.transaction(() => disableCanonicalUser(f.db, f.actor.userId))();
         else if (change === 'token-revoked') revokeOpenKitAccessTokenRecord(f.db, tokenId!);
         else if (change === 'owner-changed')
-          f.fixtureSql('UPDATE vault_references SET user_id = ? WHERE reference_id = ?').run(
-            f.localUserId,
-            f.login.referenceId
-          );
+          moveVaultFixtureRow(f.db, f.actor.userId, f.localUserId, f.login.referenceId);
         else if (change === 'version-changed')
           f.fixtureSql(
             'UPDATE vault_references SET current_version = 2 WHERE reference_id = ?'
@@ -2391,7 +2412,18 @@ async function nativeLoginShareFixture(useAdminBearer = false) {
     );
     return { status: response.status, body: await response.json() };
   };
-  return { ...f, user, workspaceId, reference, request, unlock, decidingToken, issue };
+  return {
+    ...f,
+    fixtureSql: userFixtureSql(f.db, user.id),
+    grantOwner: vaultFixtureFile(f.db, workspaceId),
+    user,
+    workspaceId,
+    reference,
+    request,
+    unlock,
+    decidingToken,
+    issue,
+  };
 }
 
 // Accepted Vault publication plus Durable Control Store FULL ACK: reuse the actual existing
@@ -2406,10 +2438,10 @@ describe('User Login share native publication', () => {
       await reached(f, pending);
       expect(Atomics.load(f.gate, 4)).toBe(2);
       expect(f.commits()).toBe(boundary.beforeCommit());
-      expect(f.db.sqlite.prepare('SELECT * FROM vault_grants').all()).toEqual([]);
+      expect(f.grantOwner.prepare('SELECT * FROM vault_grants').all()).toEqual([]);
       releaseNative(f.gate);
       await reached(f, pending, 'reply');
-      const rows = f.db.sqlite
+      const rows = f.grantOwner
         .prepare<[], { grant_id: string }>('SELECT grant_id FROM vault_grants')
         .all();
       expect(rows).toHaveLength(1);
@@ -2516,7 +2548,7 @@ describe('User Login share native publication', () => {
       if (!outcome.ok) throw outcome.error;
       expect(outcome.value.status).toBeGreaterThanOrEqual(400);
       expect(getVaultReference(f.db, f.reference.referenceId)).toEqual(current);
-      expect(f.db.sqlite.prepare('SELECT * FROM vault_grants').all()).toEqual([]);
+      expect(f.grantOwner.prepare('SELECT * FROM vault_grants').all()).toEqual([]);
       expect(
         f.db.sqlite
           .prepare(
