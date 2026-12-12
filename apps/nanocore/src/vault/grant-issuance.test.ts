@@ -132,12 +132,20 @@ describe('immutable VaultGrant issuance', () => {
   });
   it('fails closed on unknown canonical provenance before plan creation', async () => {
     const { db } = await fixture();
-    db.sqlite.pragma('ignore_check_constraints = ON');
-    db.sqlite
-      .prepare("UPDATE vault_grants SET issuance = 'unknown' WHERE grant_id = ?")
-      .run(grantId);
-    expect(() => getVaultGrant(db, grantId)).toThrow();
+    // Fault injection after valid issuance, in the owner store that holds the live grant. Only this
+    // test connection ignores the CHECK; the product writer and readers keep it.
+    const owner = vaultFixtureFile(db, workspaceId);
+    owner.pragma('ignore_check_constraints = ON');
+    owner.prepare("UPDATE vault_grants SET issuance = 'unknown' WHERE grant_id = ?").run(grantId);
+    owner.pragma('ignore_check_constraints = OFF');
+    const retained = owner.prepare('SELECT * FROM vault_grants WHERE grant_id = ?').all(grantId);
+    expect(retained).toEqual([expect.objectContaining({ issuance: 'unknown' })]);
+    // The canonical reader reports invalid issuance by message, not a typed error code.
+    expect(() => getVaultGrant(db, grantId)).toThrow(/issuance/i);
     await expect(plan(db)).rejects.toThrow();
     expect(listVaultInjectionPlans(db)).toEqual([]);
+    expect(owner.prepare('SELECT * FROM vault_grants WHERE grant_id = ?').all(grantId)).toEqual(
+      retained
+    );
   });
 });
