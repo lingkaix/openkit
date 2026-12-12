@@ -3,8 +3,17 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { ensureLocalUser } from '../test-support/local-user.js';
-import { createVaultGrant, getVaultGrant, revokeVaultGrant } from '../vault/vault-grants.js';
-import { createVaultReference, getVaultReference } from '../vault/vault-references.js';
+import {
+  createVaultGrant,
+  getVaultGrant,
+  listVaultGrants,
+  revokeVaultGrant,
+} from '../vault/vault-grants.js';
+import {
+  createVaultReference,
+  getVaultReference,
+  listVaultReferences,
+} from '../vault/vault-references.js';
 import { ControlProductPreconditionError } from './control-store-product-records.js';
 import { shutdownControlStoreWorkerClient } from './control-store-worker-client.js';
 import { type CoreDb, openCoreDb } from './db.js';
@@ -14,6 +23,7 @@ import { provisionVaultWorkspace } from './test-support/vault-retained-fixtures.
 
 const oldWorkspaceId = 'ws_00000000-0000-7000-8000-00000000a501';
 const newWorkspaceId = 'ws_00000000-0000-7000-8000-00000000a502';
+const otherUserId = 'usr_00000000-0000-7000-8000-00000000a502';
 const serverReferenceId = 'vault_00000000-0000-7000-8000-00000000a501';
 const userReferenceId = 'vault_00000000-0000-7000-8000-00000000a502';
 const grantId = 'grant_00000000-0000-7000-8000-00000000a501';
@@ -35,7 +45,7 @@ async function fixture() {
   provisionVaultWorkspace(coreDb, oldWorkspaceId);
   provisionVaultWorkspace(coreDb, newWorkspaceId);
   const userId = ensureLocalUser(coreDb);
-  await createVaultReference(coreDb, {
+  const serverReference = await createVaultReference(coreDb, {
     backendKind: 'encrypted-file',
     displayName: 'Routing canary',
     ownerScope: 'server',
@@ -64,7 +74,7 @@ async function fixture() {
   // Warm the Main route for both ids before the owner changes.
   expect(getVaultGrant(coreDb, grantId)).toEqual(grant);
   expect(getVaultReference(coreDb, userReferenceId)).toEqual(reference);
-  return { coreDb, grant, reference, userId };
+  return { coreDb, grant, grantInput, reference, serverReference, userId };
 }
 
 function readOrRefuse<T>(read: () => T): T | 'refused' {
@@ -74,6 +84,24 @@ function readOrRefuse<T>(read: () => T): T | 'refused' {
     if (error instanceof ControlProductPreconditionError) return 'refused';
     throw error;
   }
+}
+
+/** Simulate interruption after the destination insert but before the source delete. */
+function leaveMoveIncomplete(
+  coreDb: CoreDb,
+  source: string,
+  destination: string,
+  id: typeof grantId | typeof userReferenceId
+) {
+  const [table, key] =
+    id === grantId ? ['vault_grants', 'grant_id'] : ['vault_references', 'reference_id'];
+  const row = vaultFixtureFile(coreDb, source)
+    .prepare(`SELECT * FROM ${table} WHERE ${key} = ?`)
+    .raw()
+    .get(id) as unknown[];
+  vaultFixtureFile(coreDb, destination)
+    .prepare(`INSERT INTO ${table} VALUES (${row.map(() => '?').join(',')})`)
+    .run(...row);
 }
 
 function grantRows(coreDb: CoreDb, workspaceId: string) {
@@ -111,7 +139,6 @@ describe('stale Vault routing index', () => {
 
   it('follows a User reference moved to another User', async () => {
     const { coreDb, reference, userId } = await fixture();
-    const otherUserId = 'usr_00000000-0000-7000-8000-00000000a502';
     moveVaultFixtureRow(coreDb, userId, otherUserId, userReferenceId);
 
     const warm = readOrRefuse(() => getVaultReference(coreDb, userReferenceId));
@@ -120,12 +147,7 @@ describe('stale Vault routing index', () => {
 
   it('refuses when the old home still holds a copy after the move', async () => {
     const { coreDb } = await fixture();
-    // A move between two stores has no shared transaction; a crash can leave both copies.
-    const source = vaultFixtureFile(coreDb, oldWorkspaceId);
-    const row = source.prepare('SELECT * FROM vault_grants WHERE grant_id = ?').raw().get(grantId);
-    vaultFixtureFile(coreDb, newWorkspaceId)
-      .prepare(`INSERT INTO vault_grants VALUES (${(row as unknown[]).map(() => '?').join(',')})`)
-      .run(...(row as unknown[]));
+    leaveMoveIncomplete(coreDb, oldWorkspaceId, newWorkspaceId, grantId);
     const before = {
       old: grantRows(coreDb, oldWorkspaceId),
       new: grantRows(coreDb, newWorkspaceId),
@@ -150,6 +172,32 @@ describe('stale Vault routing index', () => {
       old: grantRows(coreDb, oldWorkspaceId),
       new: grantRows(coreDb, newWorkspaceId),
     }).toEqual(before);
+  });
+
+  // ENG-E3-E4-1212, SUP-VAULT-TA-LAND-1212 item 3: no unique owner means no selection.
+  it('refuses duplicate references without blocking the Server list', async () => {
+    const { coreDb, reference, serverReference, userId } = await fixture();
+    expect(listVaultReferences(coreDb)).toContainEqual(reference);
+    leaveMoveIncomplete(coreDb, userId, otherUserId, userReferenceId);
+
+    expect(listVaultReferences(coreDb, { ownerScope: 'server' })).toEqual([serverReference]);
+    expect(() => listVaultReferences(coreDb)).toThrow(ControlProductPreconditionError);
+  });
+
+  it('refuses duplicate grants without blocking an unrelated Workspace list', async () => {
+    const { coreDb, grant, grantInput } = await fixture();
+    const workspaceId = 'ws_00000000-0000-7000-8000-00000000a503';
+    provisionVaultWorkspace(coreDb, workspaceId);
+    const unrelated = await createVaultGrant(coreDb, {
+      ...grantInput,
+      grantId: 'grant_00000000-0000-7000-8000-00000000a503',
+      workspaceId,
+    });
+    expect(listVaultGrants(coreDb)).toContainEqual(grant);
+    leaveMoveIncomplete(coreDb, oldWorkspaceId, newWorkspaceId, grantId);
+
+    expect(listVaultGrants(coreDb, { ownerScope: 'workspace', workspaceId })).toEqual([unrelated]);
+    expect(() => listVaultGrants(coreDb)).toThrow(ControlProductPreconditionError);
   });
 
   it('never serves a User reference from its old home after it reappears in Core', async () => {
