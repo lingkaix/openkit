@@ -69,7 +69,7 @@ function writeSource(root, relativePath, text) {
   writeFileSync(absolute, text);
 }
 
-test('signed partition names the 56 live tables and 2 retired tables', () => {
+test('signed partition names the 53 live tables and 2 retired tables', () => {
   const live = [
     ...KERNEL_TABLES,
     ...SERVER_WORK_TABLES,
@@ -77,13 +77,13 @@ test('signed partition names the 56 live tables and 2 retired tables', () => {
     ...SECURITY_TRIGGER_TABLES,
     ...NANOHOST_TABLES,
   ];
-  assert.equal(KERNEL_TABLES.length, 24);
+  assert.equal(KERNEL_TABLES.length, 21);
   assert.equal(SERVER_WORK_TABLES.length, 7);
   assert.equal(COMMUNICATION_TABLES.length, 5);
   assert.equal(SECURITY_TRIGGER_TABLES.length, 6);
   assert.equal(NANOHOST_TABLES.length, 14);
   assert.equal(RETIRED_TABLES.length, 2);
-  assert.equal(new Set([...live, ...RETIRED_TABLES]).size, 58);
+  assert.equal(new Set([...live, ...RETIRED_TABLES]).size, 55);
 });
 
 test('partition oracle passes a signed fixture and fails a misplaced table', () => {
@@ -188,7 +188,7 @@ test('lookup oracle reports a cross-owner lookup and a retired table', () => {
     writeSource(
       root,
       'runtime/task-steer-receipt.ts',
-      "export function row(db) {\n  return db.prepare('SELECT b.agent_session_id AS session FROM agent_session_runtime_bindings b');\n}\n"
+      "export function row(db) {\n  return db.prepare('SELECT b.agent_session_id AS session FROM harness_handles b');\n}\n"
     );
     writeSource(
       root,
@@ -251,7 +251,7 @@ test('lookup oracle reports a cross-owner lookup and a retired table', () => {
       report.hits.some(
         (hit) =>
           hit.file.endsWith('runtime/task-steer-receipt.ts') &&
-          hit.table === 'agent_session_runtime_bindings' &&
+          hit.table === 'harness_handles' &&
           hit.owner === 'nanohost'
       ),
       true
@@ -294,7 +294,7 @@ test('partition oracle uses canonical journals and one supporting table', () => 
       encoding: 'utf8',
     });
     assert.match(rendered.stdout, /7 moved \+ 1 supporting/);
-    assert.match(rendered.stdout, /24 moved \+ 0 supporting/);
+    assert.match(rendered.stdout, /21 moved \+ 0 supporting/);
 
     rmSync(join(root, JOURNAL['server-work']), { recursive: true, force: true });
     writeJournal(root, 'apps/nanocore/drizzle/server-work', [
@@ -343,7 +343,7 @@ test('partition oracle uses canonical journals and one supporting table', () => 
     const kernel = evaluatePartition(root).owners.find((owner) => owner.id === 'kernel');
     assert.equal(kernel.verdict, 'FAIL');
     assert.equal(kernel.supporting, null);
-    assert.equal(kernel.expectedMoved, 24);
+    assert.equal(kernel.expectedMoved, 21);
     assert.equal(kernel.extra.includes('server_work_intents'), true);
   });
 });
