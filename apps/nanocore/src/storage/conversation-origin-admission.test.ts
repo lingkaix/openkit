@@ -13,6 +13,7 @@ import { closeRetrievalServices } from '../retrieval-service.js';
 import { conversationTaskTurnId } from '../runtime/conversation-identity.js';
 import { listSchedulerExecutionAttemptsForTurn } from '../runtime/execution-attempts.js';
 import { commandInputHash } from '../runtime/idempotent-command.js';
+import { observeResidentWorker } from '../runtime/nanohost-attempt-records.js';
 import * as productOwners from '../runtime/product-turn-start.js';
 import * as loopOwners from '../runtime/worker-turn-loop.js';
 import { listSchedulerAdmissionEntriesForWorkspace } from '../scheduler-records.js';
@@ -27,6 +28,7 @@ import { assistantWiringFixture, conversationBody } from '../test-support/mode-e
 import { admitTestNativeEnvironmentForRoot } from '../test-support/native-environment.js';
 import { createNativeTaskAdmissionFixture } from '../test-support/native-task-admission.js';
 import { operationRequest } from '../test-support/operation-request.js';
+import { stageTestResidentWorker } from '../test-support/poll-worker.js';
 import { disposeTestStore, shutdownTestStoreWorker } from '../test-support/store.js';
 import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import * as schedulerOwners from './control-store-admission.js';
@@ -79,19 +81,16 @@ it.each(['existing', 'new'] as const)(
       })
     );
     const manager = createRuntimeConfigManager({ dataRoot });
-    if (entry === 'existing') {
-      const now = new Date().toISOString();
-      await store.createAgentSession({
-        id: 'as_00000000-0000-713e-88a7-b182503728ab',
-        agentId: manifest.id,
-        workspaceId,
-        threadId: DEMO_THREAD_ID,
-        status: 'idle',
-        message: null,
-        createdAt: now,
-        updatedAt: now,
-      });
-    }
+    const prior =
+      entry === 'existing'
+        ? await stageTestResidentWorker(coreDb, {
+            workspaceId,
+            threadId: DEMO_THREAD_ID,
+            agentId: manifest.id,
+            principalId: actorId,
+            agentSessionId: 'as_00000000-0000-713e-88a7-b182503728ab',
+          })
+        : undefined;
     const executor = new SimulatedTurnExecutor({ coreDb });
     const launches = vi.spyOn(executor, 'startTurn');
     const app = createAppWithWorkspaceAuthority({
@@ -144,7 +143,7 @@ it.each(['existing', 'new'] as const)(
       listSchedulerAdmissionEntriesForWorkspace(coreDb, {
         workspaceId,
         statuses: ['queued', 'admitted', 'denied', 'cancelled', 'expired'],
-      });
+      }).filter((row) => row.turnId !== prior?.turnId);
     const pending = submit();
     try {
       await Promise.race([
@@ -252,17 +251,14 @@ describe('existing Worker origin admission', () => {
       const nanoHostStorage = await admitTestNativeEnvironmentForRoot(coreDb, setup.manifest);
       const native = await createNativeTaskAdmissionFixture(coreDb, store);
       const thread = await store.createThread(workspaceId, 'Available Worker');
-      await store.createAgentSession({
-        id: 'as_00000000-0000-713e-88a7-b182503728ab',
-        agentId: setup.manifest.id,
+      recordWorkspaceOwnerMembership({ coreDb, ownerUserId: actorId, workspaceId });
+      await stageTestResidentWorker(coreDb, {
         workspaceId,
         threadId: thread.id,
-        status: 'idle',
-        message: null,
-        createdAt: '2026-09-16T00:00:00.000Z',
-        updatedAt: '2026-09-16T00:00:00.000Z',
+        agentId: setup.manifest.id,
+        principalId: actorId,
+        agentSessionId: 'as_00000000-0000-713e-88a7-b182503728ab',
       });
-      recordWorkspaceOwnerMembership({ coreDb, ownerUserId: actorId, workspaceId });
       const app = createAppWithWorkspaceAuthority({
         agentManifests: [setup.manifest],
         coreDb,
@@ -338,7 +334,7 @@ describe('existing Worker origin admission', () => {
           .prepare('SELECT * FROM scheduler_admission_entries ORDER BY queue_entry_id')
           .all(),
         turns: store.listThreadTurns(workspaceId, thread.id),
-        sessions: store.listWorkspaceAgentSessions(workspaceId),
+        resident: observeResidentWorker(coreDb, { workspaceId, threadId: thread.id }),
       });
       const winnerId = randomUUID();
       const pending = submit(winnerId);
@@ -466,9 +462,12 @@ describe('existing Worker origin admission', () => {
             expect(facts().turns).toMatchObject([{ status: 'failed' }]);
             expect(native.executor.launches).toBe(0);
             expect(facts().admissions).toEqual(before.admissions);
-            expect(store.getAgentSession('as_00000000-0000-713e-88a7-b182503728ab').status).toBe(
-              'idle'
-            );
+            expect(facts().resident).toMatchObject({
+              id: 'as_00000000-0000-713e-88a7-b182503728ab',
+              state: 'claimed',
+              occupiedTurnId: null,
+              releasedAt: expect.any(String),
+            });
             const later = await store.createTurn(
               workspaceId,
               thread.id,

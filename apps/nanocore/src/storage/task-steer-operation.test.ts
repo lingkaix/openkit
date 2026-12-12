@@ -14,6 +14,7 @@ import { steerTask, taskSteerInputItemId } from '../runtime/task-steer.js';
 import { readTaskSteerState } from '../runtime/task-steer-receipt.js';
 import type { TaskSteerControl, TaskSteerTarget } from '../runtime/types.js';
 import { createTestStore, disposeTestStore } from '../test-support/store.js';
+import { admitTestWorkerTurn } from '../test-support/thread-session-report.js';
 import { shutdownControlStoreWorkerClient } from './control-store-worker-client.js';
 import { openWorkspaceDb } from './db.js';
 
@@ -25,29 +26,27 @@ afterEach(async () => {
   for (const root of roots.splice(0)) await disposeTestStore(root);
 });
 
-async function fixture(terminal = false) {
+async function fixture(terminal = false, pending = false) {
   const root = mkdtempSync(join(tmpdir(), 'task-steer-operation-'));
   roots.push(root);
   const store = createTestStore({ dataRoot: root });
   const workspace = await store.createWorkspace('Task live input');
   const thread = await store.createThread(workspace.id, 'Exact worker work');
-  const turn = await store.createTurn(workspace.id, thread.id, 'Immutable original request', actor);
+  let turn = await store.createTurn(
+    workspace.id,
+    thread.id,
+    'Immutable original request',
+    actor,
+    null,
+    terminal ? {} : { status: 'pending', agentId: 'codex-worker', executorKind: 'worker' }
+  );
   const agentSessionId = allocateEntityId('as');
   const timestamp = new Date().toISOString();
   if (terminal) await store.updateTurn(turn.id, { status: 'completed', completedAt: timestamp });
-  else {
-    await store.createAgentSession({
-      id: agentSessionId,
-      workspaceId: workspace.id,
-      threadId: thread.id,
-      agentId: 'codex-worker',
+  else if (!pending) {
+    turn = admitTestWorkerTurn(store, turn, agentSessionId, {
       environmentPackageSnapshotId: 'original-package',
-      createdAt: timestamp,
-      updatedAt: timestamp,
-      status: 'busy',
-      message: null,
     });
-    await store.updateTurn(turn.id, { status: 'running', agentSessionId, agentId: 'codex-worker' });
   }
   const input = {
     workspaceId: workspace.id,
@@ -253,14 +252,13 @@ describe('Task steer command receipt and Item boundaries', () => {
   it.each(['unsupported', 'pending', 'terminal', 'coordinator', 'mis-scoped'] as const)(
     'refuses %s before Item or native admission',
     async (state) => {
-      const f = await fixture(state === 'terminal');
+      const f = await fixture(state === 'terminal', state === 'pending');
       if (state === 'unsupported') {
         // This is an absent-capability fixture, not a cold instance of the now-capable simulator.
         const unsupported = new SimulatedTurnExecutor();
         Object.defineProperty(unsupported, 'steerTurn', { value: undefined });
         f.dependencies.turnExecutor = unsupported as typeof f.turnExecutor;
       }
-      if (state === 'pending') await f.store.updateTurn(f.turn.id, { status: 'pending' });
       if (state === 'coordinator')
         await f.store.updateTurn(f.turn.id, { agentId: 'goal-coordinator' });
       const before = f.store.getTurnById(f.turn.id);

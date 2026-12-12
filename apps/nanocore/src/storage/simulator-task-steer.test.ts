@@ -153,7 +153,7 @@ describe('Real simulator Task live steer through the public operation', () => {
       JSON.stringify({
         response: body,
         active: f.executor.isTurnExecutionActive(f.turn.id),
-        sessionStatus: f.store.getAgentSession(before.agentSessionId!).status,
+        launchId: f.store.getTurnLineage(before)?.launchId,
       })
     ).toBe(200);
     const result = SteerTaskResponseSchema.parse(body);
@@ -171,12 +171,7 @@ describe('Real simulator Task live steer through the public operation', () => {
     );
     expect(targets.status).toBe(200);
     const catalog = ConversationTargetCatalogSchema.parse(await targets.json());
-    expect(catalog.targets.find((target) => target.kind === 'running-worker')).toMatchObject({
-      threadId: f.thread.id,
-      activeTurnId: f.turn.id,
-      steerAvailability: 'available',
-      steerUnavailableReason: null,
-    });
+    expect(catalog.targets.some((target) => target.kind === 'running-worker')).toBe(false);
     const after = f.store.getTurnById(f.turn.id);
     // Task Live steer: preserve all admission-time metadata, not only the displayed input.
     expect({ ...after, items: before.items }).toEqual(before);
@@ -254,16 +249,22 @@ describe('Real simulator Task live steer through the public operation', () => {
     await f.finish();
   }, 30_000);
 
-  it('rechecks a stale current AgentSession before admitting any in-run Item', async () => {
+  it('refuses live input without the original materialization launch', async () => {
     const f = await fixture();
-    const sessionId = f.store.getTurnById(f.turn.id).agentSessionId!;
-    await f.store.updateAgentSession(sessionId, { stale: true });
+    const lookup = f.store.getTurnLineage.bind(f.store);
+    const missing = vi.spyOn(f.store, 'getTurnLineage').mockImplementation((turn) => {
+      const result = lookup(turn);
+      return typeof turn !== 'string' && turn.id === f.turn.id && result
+        ? { ...result, launchId: null }
+        : result;
+    });
     const before = f.store.getTurnById(f.turn.id);
     const response = await f.steer();
     expect(response.status).toBe(409);
     expect(await response.json()).toMatchObject({ code: 'steer_target_stale' });
     expect(f.store.getTurnById(f.turn.id)).toEqual(before);
     expect(f.store.getCommandRequest('task.steer', f.input.requestId, f.scope)).toBeNull();
+    missing.mockRestore();
     await f.finish();
   }, 30_000);
 });

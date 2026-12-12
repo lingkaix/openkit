@@ -22,11 +22,13 @@ import { applyMigrations, applyScopedMigrations } from '../storage/migrate.js';
 import { openAdmittedTestNanoHost } from '../test-support/admitted-nanohost.js';
 import { createTestAgentSetup } from '../test-support/agent-environment.js';
 import { createApp } from '../test-support/app.js';
-import { createDemoStore, createRetainedDemoStore } from '../test-support/demo-store.js';
+import { createDemoStore } from '../test-support/demo-store.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
 import { operationRequest } from '../test-support/operation-request.js';
+import { stageTestResidentWorker } from '../test-support/poll-worker.js';
 import { resolveAgentEnvironmentPackage } from '../test-support/prepared-agent-environment.js';
 import { workspaceMembershipDecisionFixture } from '../test-support/resource-policy.js';
+import { admitTestWorkerTurn } from '../test-support/thread-session-report.js';
 import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import { acceptWorkspaceInvitation, createWorkspaceInvitation } from '../workspace-sharing.js';
 
@@ -90,19 +92,16 @@ function createAuthorizedApp(
   });
 }
 
-/**
- * Creates one current AgentSession bound to a Thread and Turn.
- *
- * @param store Product store that owns sessions and Turns.
- * @param input Thread, Turn, Agent, and session identity.
- * @returns Created AgentSession.
- */
-async function createCurrentWorkerSession(
+/** Publish Worker inventory from the original launch and NanoHost participant. */
+async function createCurrentWorker(
+  coreDb: CoreDb,
   store: FsStore,
   input: {
     readonly agentId: string;
     readonly sessionId: string;
-    readonly status?: 'busy' | 'idle';
+    readonly occupied?: boolean;
+    readonly publishLater?: boolean;
+    readonly historyOnly?: boolean;
     readonly threadId: string;
     readonly turnId: string;
   }
@@ -116,20 +115,42 @@ async function createCurrentWorkerSession(
       id: 'usr_00000000-0000-7000-8000-000000000001',
     },
     null,
-    { startedAt: timestamp, turnId: input.turnId }
+    {
+      startedAt: timestamp,
+      turnId: input.turnId,
+      status: 'pending',
+      agentId: input.agentId,
+      executorKind: 'worker',
+    }
   );
-  const session = await store.createAgentSession({
-    agentId: input.agentId,
-    createdAt: timestamp,
-    id: input.sessionId,
-    message: null,
-    status: input.status ?? 'busy',
-    threadId: input.threadId,
-    updatedAt: timestamp,
+  recordWorkspaceOwnerMembership({
+    coreDb,
+    ownerUserId: ensureLocalUser(coreDb),
     workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
   });
-  await store.updateTurn(turn.id, { agentId: input.agentId, agentSessionId: session.id });
-  return session;
+  const publish = async (packageSnapshotId = `aepsnap_${turn.id}`) => {
+    admitTestWorkerTurn(store, turn, input.sessionId, {
+      environmentPackageSnapshotId: packageSnapshotId,
+    });
+    if (input.occupied === false || input.historyOnly)
+      await store.updateTurn(turn.id, {
+        status: 'completed',
+        completedAt: new Date().toISOString(),
+      });
+    if (!input.historyOnly)
+      await stageTestResidentWorker(coreDb, {
+        workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
+        threadId: input.threadId,
+        turnId: turn.id,
+        principalId: 'usr_00000000-0000-7000-8000-000000000001',
+        agentId: input.agentId,
+        agentSessionId: input.sessionId,
+        packageSnapshotId,
+        occupied: input.occupied ?? true,
+      });
+  };
+  if (!input.publishLater) await publish();
+  return { id: input.sessionId, publish };
 }
 
 /**
@@ -345,7 +366,7 @@ describe('worker.list operation', () => {
     }
   });
 
-  it('keeps a removed-catalog Agent visible and omits terminal predecessors, prelaunch, idle history, and incomplete lineage', async () => {
+  it('projects occupied and released Workers from exact launch evidence after catalog removal', async () => {
     let coreDb = createCoreDb();
     let store = await createDemoStore({ dataRoot: coreDb.dataRoot });
     const liveThread = await store.createThread(
@@ -368,36 +389,34 @@ describe('worker.list operation', () => {
       'ws_00000000-0000-7000-8000-000000000001',
       'Half null Worker'
     );
-    const liveSession = await createCurrentWorkerSession(store, {
+    const liveSession = await createCurrentWorker(coreDb, store, {
+      publishLater: true,
       agentId: 'agent_removed_codex',
       sessionId: 'as_00000000-0000-7285-8900-19db303a73c0',
       threadId: liveThread.id,
       turnId: 'tu_00000000-0000-70ac-880b-8087adbcb6c1',
     });
-    await store.createAgentSession({
+    await createCurrentWorker(coreDb, store, {
       agentId: 'agent_removed_codex',
-      createdAt: timestamp,
-      id: 'as_00000000-0000-70b4-8d5f-3842173f113d',
-      message: null,
-      status: 'closed',
+      sessionId: 'as_00000000-0000-70b4-8d5f-3842173f113d',
       threadId: closedThread.id,
-      updatedAt: timestamp,
-      workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
+      turnId: 'tu_00000000-0000-70b4-8d5f-3842173f113d',
+      historyOnly: true,
     });
-    const idleSession = await createCurrentWorkerSession(store, {
+    const idleSession = await createCurrentWorker(coreDb, store, {
       agentId: 'agent_removed_codex',
       sessionId: 'as_00000000-0000-780a-a435-d0f1f7a9c9b2',
-      status: 'idle',
+      occupied: false,
       threadId: idleThread.id,
       turnId: 'tu_00000000-0000-7e72-a456-0270c65934a6',
     });
-    const prelaunchSession = await createCurrentWorkerSession(store, {
+    const prelaunchSession = await createCurrentWorker(coreDb, store, {
       agentId: 'agent_removed_codex',
       sessionId: 'as_00000000-0000-70f1-aa0b-7c49c5a815d5',
       threadId: prelaunchThread.id,
       turnId: 'tu_00000000-0000-7a5b-bdc1-1800ee3a79ba',
     });
-    const halfNullSession = await createCurrentWorkerSession(store, {
+    const halfNullSession = await createCurrentWorker(coreDb, store, {
       agentId: 'agent_removed_codex',
       sessionId: 'as_00000000-0000-7176-8240-cb8e2db56a9b',
       threadId: halfNullThread.id,
@@ -414,7 +433,7 @@ describe('worker.list operation', () => {
         threadId: liveThread.id,
         turnId: 'tu_00000000-0000-70ac-880b-8087adbcb6c1',
       });
-      await store.updateAgentSession(liveSession.id, { environmentPackageSnapshotId: snapshotId });
+      await liveSession.publish(snapshotId);
       await upsertWorkerCheckpoint(workspaceDb, {
         goalId: 'goal_removed',
         iteration: 1,
@@ -466,6 +485,7 @@ describe('worker.list operation', () => {
     await shutdownControlStoreWorkerClient();
     coreDb.sqlite.close();
     coreDb = openCoreDb(coreDb.dataRoot);
+    await openAdmittedTestNanoHost(coreDb);
     store = new FsStore({ dataRoot: coreDb.dataRoot });
     const app = createApp({
       agentManifests: [
@@ -513,8 +533,16 @@ describe('worker.list operation', () => {
         kind: 'available',
         process: null,
       });
-      expect(byThread[idleThread.id]?.work).toEqual({ kind: 'none' });
-      expect(byThread[prelaunchThread.id]?.work).toEqual({ kind: 'none' });
+      expect(byThread[idleThread.id]).toMatchObject({
+        work: { kind: 'none' },
+        participantState: 'claimed',
+        turnOccupied: false,
+      });
+      expect(byThread[prelaunchThread.id]).toMatchObject({
+        work: { kind: 'unavailable' },
+        participantState: 'claimed',
+        turnOccupied: true,
+      });
       expect(byThread[halfNullThread.id]?.work).toEqual({ kind: 'unavailable' });
       expect(idleSession.id).toBe('as_00000000-0000-780a-a435-d0f1f7a9c9b2');
       expect(prelaunchSession.id).toBe('as_00000000-0000-70f1-aa0b-7c49c5a815d5');
@@ -535,7 +563,7 @@ describe('worker.list operation', () => {
         'ws_00000000-0000-7000-8000-000000000001',
         'Incomplete worker'
       );
-      await createCurrentWorkerSession(store, {
+      await createCurrentWorker(coreDb, store, {
         agentId: 'agent_codex_host',
         sessionId: 'as_00000000-0000-70c0-addb-3f25fbfb971f',
         threadId: thread.id,
@@ -583,32 +611,32 @@ describe('worker.list operation', () => {
   it('labels current-session model usage for an active readonly member and refuses it after removal', async () => {
     const coreDb = createCoreDb();
     // Import inert completed history; this grants no native execution or release authority.
-    const store = await createRetainedDemoStore({ dataRoot: coreDb.dataRoot }, [
-      {
-        name: 'Predecessor Worker',
-        input: 'Predecessor turn',
-        agentId: 'agent_codex_host',
-        timestamp,
-      },
-    ]);
-    const predecessorThread = store
-      .listThreads('ws_00000000-0000-7000-8000-000000000001')
-      .find((row) => row.name === 'Predecessor Worker')!;
-    const predecessorTurn = store.listThreadTurns(
+    const store = await createDemoStore({ dataRoot: coreDb.dataRoot });
+    const predecessorThread = await store.createThread(
+      'ws_00000000-0000-7000-8000-000000000001',
+      'Predecessor Worker'
+    );
+    const predecessorSession = await createCurrentWorker(coreDb, store, {
+      historyOnly: true,
+      threadId: predecessorThread.id,
+      agentId: 'agent_codex_host',
+      turnId: 'tu_00000000-0000-7b64-ab5a-4855db181098',
+      sessionId: 'as_00000000-0000-7c5d-93c5-ea2808ca86f8',
+    });
+    const [predecessorTurn] = store.listThreadTurns(
       'ws_00000000-0000-7000-8000-000000000001',
       predecessorThread.id
-    )[0]!;
-    expect(predecessorTurn.status).toBe('completed');
-    const predecessorSession = store.getAgentSession(predecessorTurn.agentSessionId!);
-    await store.updateAgentSession(predecessorSession.id, { status: 'closed' });
+    );
+    expect(predecessorTurn!.status).toBe('completed');
     const thread = await store.createThread(
       'ws_00000000-0000-7000-8000-000000000001',
       'Model Worker'
     );
-    const session = await createCurrentWorkerSession(store, {
+    const session = await createCurrentWorker(coreDb, store, {
+      publishLater: true,
       agentId: 'agent_codex_host',
       sessionId: 'as_00000000-0000-7c5d-93c5-ea2808ca86f7',
-      status: 'idle',
+      occupied: false,
       threadId: thread.id,
       turnId: 'tu_00000000-0000-7b64-ab5a-4855db181097',
     });
@@ -622,7 +650,7 @@ describe('worker.list operation', () => {
         threadId: thread.id,
         turnId: 'tu_00000000-0000-7b64-ab5a-4855db181097',
       });
-      await store.updateAgentSession(session.id, { environmentPackageSnapshotId: snapshotId });
+      await session.publish(snapshotId);
       await recordSessionLlmUsage(workspaceDb, {
         agentId: 'agent_codex_host',
         callId: 'cap_00000000-0000-7682-9329-8d28c3eddeef',
@@ -642,7 +670,7 @@ describe('worker.list operation', () => {
         requestId: '00000000-0000-4000-8000-000000000202',
         sessionId: predecessorSession.id,
         threadId: predecessorThread.id,
-        turnId: predecessorTurn.id,
+        turnId: predecessorTurn!.id,
         usageId: 'use_00000000-0000-7dc9-9cba-0a11208bcfd3',
       });
     } finally {
@@ -818,7 +846,7 @@ it('admits current administrators to foreign private Threads under the accepted 
     'conversation',
     { visibility: 'private', privateOwnerUserId: 'usr_00000000-0000-7ed5-9b62-226e0a66887f' }
   );
-  await createCurrentWorkerSession(store, {
+  await createCurrentWorker(coreDb, store, {
     agentId: 'agent_codex_host',
     sessionId: 'as_00000000-0000-7a52-acda-ab0e51b27751',
     threadId: foreign.id,
@@ -881,7 +909,7 @@ it('admits current administrators to foreign private Threads under the accepted 
         agentId: 'agent_codex_host',
         packageDetails: { kind: 'unavailable' },
         lastUsedModel: { kind: 'unavailable' },
-        work: { kind: 'none' },
+        work: { kind: 'unavailable' },
       }),
     ]);
     const remote = await app.request('/mcp', {

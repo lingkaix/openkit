@@ -131,11 +131,8 @@ export function retainPreparedTestNanoHostSubmission(
   )();
 }
 
-/**
- * Prepares one probe's admitted NanoHost launch. The caller supplies its original Core attempt
- * and admitted target. The real Harness dispatch still decides and writes the Native route.
- */
-export async function prepareTestNanoHostHarnessSubmission(
+/** Records the backend for inventory before any Workspace handoff or delivery. */
+export async function materializeTestNanoHostWorker(
   coreDb: CoreDb,
   input: {
     readonly admission: CoreSchedulerQueueEntry;
@@ -180,6 +177,19 @@ export async function prepareTestNanoHostHarnessSubmission(
     toState: 'materialized',
     now,
   });
+  return { owner, observedAt, agentSessionId, workspaceId, threadId };
+}
+/**
+ * Prepares one probe's admitted NanoHost launch. The caller supplies its original Core attempt
+ * and admitted target. The real Harness dispatch still decides and writes the Native route.
+ */
+export async function prepareTestNanoHostHarnessSubmission(
+  coreDb: CoreDb,
+  input: Parameters<typeof materializeTestNanoHostWorker>[1]
+) {
+  const { admission, attemptId, target } = input;
+  const { owner, observedAt, agentSessionId, workspaceId, threadId } =
+    await materializeTestNanoHostWorker(coreDb, input);
   await owner.backendSession({ kind: 'handoff', attemptId });
   retainPreparedTestNanoHostSubmission(coreDb, {
     admission,

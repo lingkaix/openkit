@@ -4,9 +4,15 @@ import type { CoreDb } from '../storage/db.js';
 import { mutateAdmittedTestNanoHost, openAdmittedTestNanoHost } from './admitted-nanohost.js';
 import { testEntityId } from './entity-ids.js';
 import { testNanoHostParticipantOwner } from './nanohost-harness.js';
-import { prepareTestNanoHostHarnessSubmission } from './nanohost-worker-lease.js';
+import {
+  materializeTestNanoHostWorker,
+  prepareTestNanoHostHarnessSubmission,
+} from './nanohost-worker-lease.js';
 import { recordTestNativeRuntimeTarget } from './native-environment.js';
-import { createTestHarnessOnReadySandbox } from './sandbox-volume-fixture.js';
+import {
+  createTestHarnessOnReadySandbox,
+  setTestNanoHostSandboxSlots,
+} from './sandbox-volume-fixture.js';
 
 /** Give the scheduled poll its own submitted attempt and a successful Native start. */
 export async function startTestPollWorker(
@@ -20,14 +26,23 @@ export async function startTestPollWorker(
     attemptId: string;
     generation: number;
     timestamp: string;
+    inventoryOnly?: boolean;
   }
 ) {
   const { agentId, agentSessionId, principalId, packageSnapshotId, attemptId, timestamp } = input;
   const { workspaceId, threadId, turnId } = entry;
-  const target = await recordTestNativeRuntimeTarget(db, 'poll-host', {
-    allocationAt: timestamp,
-    readyAt: timestamp,
-  });
+  const target = await recordTestNativeRuntimeTarget(
+    db,
+    input.inventoryOnly ? 'target_local' : 'poll-host',
+    {
+      allocationAt: timestamp,
+      readyAt: timestamp,
+    }
+  );
+  if (input.inventoryOnly)
+    mutateAdmittedTestNanoHost(db, (sqlite) =>
+      setTestNanoHostSandboxSlots(sqlite, target.targetId, 4)
+    );
   const writer = (await openAdmittedTestNanoHost(db)).value.owner;
   const sandboxRuntimeId = testEntityId('sbxi', turnId);
   const harnessInstanceId = `harness:${turnId}`;
@@ -58,7 +73,10 @@ export async function startTestPollWorker(
     workspaceId,
     timestamp,
   });
-  await prepareTestNanoHostHarnessSubmission(db, {
+  const prepare = input.inventoryOnly
+    ? materializeTestNanoHostWorker
+    : prepareTestNanoHostHarnessSubmission;
+  await prepare(db, {
     admission: entry,
     attemptId,
     target,
@@ -80,7 +98,7 @@ export async function startTestPollWorker(
       principalId,
       role: 'worker',
       sharingGroup: handleId,
-      exposureDigest: 'sha256:' + 'a'.repeat(64),
+      exposureDigest: `sha256:${'a'.repeat(64)}`,
       exposureVersion: packageSnapshotId,
       physicalGroupId: `process:${turnId}`,
       originalLaunchRef: `launch:${turnId}`,
@@ -102,4 +120,65 @@ export async function startTestPollWorker(
       result: { operation: 'turn.start', turnId, attemptId },
     });
   });
+}
+
+import { recordTestExecutionAttempt } from './execution-attempt.js';
+import { createTestQueueEntry } from './scheduler-admissions.js';
+
+/** Publish the original attempt, JOIN and optional run end for a Worker catalog read. */
+export async function stageTestResidentWorker(
+  db: CoreDb,
+  input: {
+    workspaceId: string;
+    threadId: string;
+    agentId: string;
+    principalId: string;
+    agentSessionId: string;
+    turnId?: string;
+    packageSnapshotId?: string;
+    occupied?: boolean;
+  }
+) {
+  const timestamp = new Date().toISOString();
+  const turnId = input.turnId ?? testEntityId('tu', input.agentSessionId);
+  const attemptId = testEntityId('attempt', turnId);
+  const packageSnapshotId = input.packageSnapshotId ?? `aepsnap_${turnId}`;
+  const entry = await createTestQueueEntry(db, {
+    backendId: 'nanohost',
+    queueEntryId: `resident:${turnId}`,
+    requestId: null,
+    requestedAgentId: input.agentId,
+    workspaceId: input.workspaceId,
+    threadId: input.threadId,
+    turnId,
+    text: 'Worker turn',
+    triggerActor: { kind: 'user', id: input.principalId },
+  });
+  recordTestExecutionAttempt(db, {
+    entry,
+    attemptId,
+    agentSessionId: input.agentSessionId,
+    inputRef: packageSnapshotId,
+    bindingRef: `binding:${turnId}`,
+    sessionCompatibilityKey: 'sha256:fixture',
+    now: () => timestamp,
+  });
+  await startTestPollWorker(db, entry, {
+    ...input,
+    attemptId,
+    packageSnapshotId,
+    generation: 1,
+    inventoryOnly: true,
+    timestamp,
+  });
+  if (!input.occupied)
+    mutateAdmittedTestNanoHost(db, (sqlite) =>
+      testNanoHostParticipantOwner.settleParticipantRun(sqlite, {
+        incarnationId: testEntityId('sbxi', turnId),
+        participantId: testEntityId('sp', turnId),
+        timestamp,
+        originalKey: `finish:${turnId}`,
+      })
+    );
+  return entry;
 }

@@ -11,10 +11,12 @@ import {
 } from '../config/runtime-config.js';
 import { ProviderRegistry } from '../providers/registry.js';
 import { executeGoalOperation } from '../runtime/goal-owner.js';
+import { observeResidentWorker } from '../runtime/nanohost-attempt-records.js';
 import {
   createConfiguredWorkerLifecycleRuntime,
   QUALIFIED_STEER_PINS,
 } from '../runtime/turn-executor-factory.js';
+import { mutateAdmittedTestNanoHost } from '../test-support/admitted-nanohost.js';
 import {
   createTestAgentSetup,
   createTestGatewayConfig,
@@ -23,12 +25,14 @@ import { createAppWithLocalIdentity } from '../test-support/app.js';
 import { createDemoStore, DEMO_THREAD_ID, DEMO_WORKSPACE_ID } from '../test-support/demo-store.js';
 import { testEntityId } from '../test-support/entity-ids.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
+import { testNanoHostParticipantOwner } from '../test-support/nanohost-harness.js';
 import { admitTestNativeEnvironmentForRoot } from '../test-support/native-environment.js';
 import {
   createNativeCommandTurn,
   createNativeTaskAdmissionFixture,
 } from '../test-support/native-task-admission.js';
 import { operationRequest } from '../test-support/operation-request.js';
+import { stageTestResidentWorker } from '../test-support/poll-worker.js';
 import { TEST_WORKER_RELEASE_IDENTITY } from '../test-support/release-identity.js';
 import { createTestQueueEntry } from '../test-support/scheduler-admissions.js';
 import { createTestCoreDb, disposeTestStore } from '../test-support/store.js';
@@ -154,27 +158,19 @@ async function catalog(app: ReturnType<typeof createAppWithLocalIdentity>, threa
 }
 
 describe('Conversation target live-steer availability', () => {
-  it('scopes idle and stale Worker continuity without borrowing another Thread or inventing an active Turn', async () => {
+  it('scopes released Worker continuity to its Thread and omits unclaimed Threads', async () => {
     const f = await fixture();
     const app = createAppWithLocalIdentity(f.options);
     const threads = await Promise.all(
-      ['idle', 'ready', 'busy'].map((status) =>
-        f.store.createThread(DEMO_WORKSPACE_ID, `Worker ${status}`)
-      )
+      ['one', 'two'].map((label) => f.store.createThread(DEMO_WORKSPACE_ID, label))
     );
-    const sessions: string[] = [];
-    for (const [index, status] of ['idle', 'ready', 'busy'].entries()) {
-      const id = allocateEntityId('as');
-      sessions.push(id);
-      await f.store.createAgentSession({
-        id,
-        agentId: f.manifest.id,
+    for (const thread of threads) {
+      await stageTestResidentWorker(f.coreDb, {
         workspaceId: DEMO_WORKSPACE_ID,
-        threadId: threads[index]!.id,
-        status: status as 'idle' | 'ready' | 'busy',
-        message: null,
-        createdAt: new Date().toISOString(),
-        updatedAt: new Date().toISOString(),
+        threadId: thread.id,
+        agentId: f.manifest.id,
+        principalId: f.userId,
+        agentSessionId: allocateEntityId('as'),
       });
     }
     for (const thread of threads) {
@@ -191,13 +187,10 @@ describe('Conversation target live-steer availability', () => {
       expect(f.store.listThreadTurns(DEMO_WORKSPACE_ID, thread.id)).toEqual(before);
       expect(JSON.stringify(result)).not.toContain('as_');
     }
-    await f.store.updateAgentSession(sessions[0]!, { stale: true });
-    const stale = await catalog(app, threads[0]!.id);
-    expect(stale.targets.find((target) => target.kind === 'running-worker')).toMatchObject({
-      availability: 'unavailable',
-      activeTurnId: null,
-      steerAvailability: 'unavailable',
-    });
+    const unclaimed = await f.store.createThread(DEMO_WORKSPACE_ID, 'No participant');
+    expect(
+      (await catalog(app, unclaimed.id)).targets.some((t) => t.kind === 'running-worker')
+    ).toBe(false);
     const starter = await catalog(app);
     expect(starter.targets.some((target) => target.kind === 'running-worker')).toBe(false);
     for (const target of starter.targets) {
@@ -251,12 +244,24 @@ describe('Conversation target live-steer availability', () => {
       });
       expect(f.store.getTurnById(f.turnId)).toEqual(before);
       expect(f.native.steerCalls).toHaveLength(0);
-      expect(JSON.stringify(result)).not.toContain(before.agentSessionId!);
+      const resident = observeResidentWorker(f.coreDb, {
+        workspaceId: DEMO_WORKSPACE_ID,
+        threadId: DEMO_THREAD_ID,
+      })!;
+      expect(resident.occupiedTurnId).toBe(f.turnId);
+      expect(JSON.stringify(result)).not.toContain(resident.id);
       const foreign = await f.store.createThread(DEMO_WORKSPACE_ID, 'Other conversation');
       const other = await catalog(f.app, foreign.id);
       expect(other.targets.some((target) => target.kind === 'running-worker')).toBe(false);
       expect(other.targets.every((target) => target.activeTurnId === null)).toBe(true);
-      await f.store.updateAgentSession(before.agentSessionId!, { stale: true });
+      mutateAdmittedTestNanoHost(f.coreDb, (sqlite) =>
+        testNanoHostParticipantOwner.settleParticipantRun(sqlite, {
+          incarnationId: resident.incarnationId,
+          participantId: resident.participantId,
+          timestamp: new Date().toISOString(),
+          originalKey: 'steer-run-end',
+        })
+      );
       const stale = await catalog(f.app, DEMO_THREAD_ID);
       expect(
         stale.targets.find((target) => target.kind === 'running-worker')?.steerAvailability
