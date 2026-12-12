@@ -14,7 +14,7 @@ import { commandRequestExpiresAt, commandRequestKey, type FsStore } from '../lib
 import { ProviderRegistry } from '../providers/registry';
 import {
   cancelSchedulerAdmissionEntry,
-  createSchedulerAdmissionEntry,
+  type createSchedulerAdmissionEntry,
   listQueuedSchedulerAdmissionEntries,
   listSchedulerAdmissionEntriesForWorkspace,
   requireSchedulerAdmissionEntry,
@@ -22,15 +22,14 @@ import {
 import * as schedulerRecords from '../scheduler-records.js';
 import { FileStorageAdmission } from '../storage/artifacts/file-admission.js';
 import {
+  ControlStoreWorkerError,
   getControlStoreWorkerClient,
   shutdownControlStoreWorkerClient,
 } from '../storage/control-store-worker-client.js';
 import { openCoreDb, openWorkspaceDb } from '../storage/db';
-import { insertExternalTriggerAdmission } from '../storage/external-trigger-admissions.js';
 import { applyMigrations, applyScopedMigrations } from '../storage/migrate';
 import { resolveAdmittedNanoHostWorkerBinding } from '../storage/nanohost-worker-binding.js';
 import {
-  isCurrentAgentSessionStatus,
   nativeProductScope,
   readPublishedTurnFileRecords,
 } from '../storage/workspace-file-records.js';
@@ -61,6 +60,7 @@ import { createNativeTaskAdmissionFixture } from '../test-support/native-task-ad
 import { resolveAgentSessionCompatibilityKey } from '../test-support/prepared-agent-environment.js';
 import { managedThreadPolicy } from '../test-support/resource-policy.js';
 import { createTestQueueEntry } from '../test-support/scheduler-admissions.js';
+import { queueHistoricalEvent, scheduleDependencies } from '../test-support/scheduling.js';
 import { createTestStore } from '../test-support/store.js';
 import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import {
@@ -74,13 +74,12 @@ import { commandInputHash, type IdempotentCommandReceipt } from './idempotent-co
 import type { NanoHostSessionEffectRequest } from './nanohost-session-dispatch.js';
 import { TurnStartValidationError } from './orchestrator';
 import { startProductTurn as executeProductTurn } from './product-turn-start.js';
-import { startRecurringScheduleService } from './recurring-schedule-service.js';
+import { publishOccurrence } from './recurring-schedule-service.js';
 import { recurringTurnPublicationIssue } from './recurring-turn-publication.js';
 import { readScheduledAdmissionText } from './scheduler-dispatch-input.js';
 import { getSchedulerPreparationClaims, runSchedulerDispatchLoop } from './scheduler-dispatch-loop';
 import * as schedulerDispatchLoop from './scheduler-dispatch-loop.js';
 import { startSchedulerDispatchRetryService } from './scheduler-dispatch-service.js';
-import { stageSchedulerStartInput } from './scheduler-input-staging.js';
 import {
   runSchedulerRecoveryMaintenance,
   runSchedulerRestartRecovery,
@@ -140,21 +139,17 @@ class RecordingTurnExecutor extends SimulatedTurnExecutor {
     turnId: string;
   }> = [];
 
-  /**
-   * Projects deterministic runtime preparation for scheduler-loop tests.
-   *
-   * @param store Store containing any current AgentSession.
-   * @param input Exact future-Turn static AEP inputs.
-   * @returns Reused or fresh AgentSession identity with its real compatibility key.
-   */
+  /** Only the executor models a released resident. The Store owns no Worker identities. */
+  public resident?: Pick<
+    PreparedCurrentAgentSession,
+    'agentId' | 'id' | 'threadId' | 'sessionCompatibilityKey'
+  >;
   public async prepareAgentSessionForTurn(
-    store: FsStore,
+    _store: FsStore,
     input: PrepareAgentSessionForTurnInput
   ): Promise<PreparedAgentSessionForTurn> {
     this.prepareCalls.push({ threadId: input.turn.threadId, turnId: input.turn.id });
-    const current = store
-      .listThreadAgentSessions(workspaceIdForOwner(input.turn.owner), input.turn.threadId)
-      .find((candidate) => isCurrentAgentSessionStatus(candidate.status));
+    const current = this.resident?.threadId === input.turn.threadId ? this.resident : undefined;
     const resolveKey = (agentSessionId: string) =>
       resolveAgentSessionCompatibilityKey({
         agentSessionId,
@@ -178,23 +173,9 @@ class RecordingTurnExecutor extends SimulatedTurnExecutor {
 
     if (current) {
       const sessionCompatibilityKey = resolveKey(current.id);
-      const currentAgentSession: PreparedCurrentAgentSession = {
-        agentId: current.agentId,
-        id: current.id,
-        policySnapshotId: current.policySnapshotId,
-        sessionCompatibilityKey: current.sessionCompatibilityKey,
-        stale: current.stale,
-        status: current.status,
-        updatedAt: current.updatedAt,
-      };
-      const activeTurn = store
-        .listThreadTurns(workspaceIdForOwner(input.turn.owner), input.turn.threadId)
-        .some((turn) => turn.status === 'running');
+      const currentAgentSession = { id: current.id, agentId: current.agentId };
       if (
         current.agentId === input.agentSetup.manifest.id &&
-        current.status === 'idle' &&
-        !current.stale &&
-        !activeTurn &&
         current.sessionCompatibilityKey === sessionCompatibilityKey
       ) {
         return {
@@ -222,19 +203,15 @@ class RecordingTurnExecutor extends SimulatedTurnExecutor {
 
   /** Commits only an exact prepared replacement after scheduler dispatch. */
   public async commitPreparedAgentSessionForTurn(
-    store: FsStore,
+    _store: FsStore,
     input: CommitPreparedAgentSessionForTurnInput
   ): Promise<undefined> {
     if (input.prepared.replacementRequired) {
       const predecessor = input.prepared.currentAgentSession;
       if (!predecessor) throw new Error('Prepared replacement has no predecessor.');
-      const current = store.getAgentSession(predecessor.id);
-      if (current.status !== 'idle' || current.stale || current.updatedAt !== predecessor.updatedAt)
+      if (this.resident?.id !== predecessor.id)
         throw new Error('Prepared predecessor changed before commit.');
-      await store.updateAgentSession(current.id, {
-        status: 'closed',
-        updatedAt: '2026-07-05T00:00:01.500Z',
-      });
+      this.resident = undefined;
     }
     attemptRecords.finalizeSchedulerExecutionAttemptInput(this.fixtureCore, {
       attemptId: input.attemptId,
@@ -693,6 +670,28 @@ describe('route B durable intent before effects', () => {
   });
 });
 
+/** Stop at the Core queue so this suite controls dispatch and publication faults independently. */
+async function publishSlot(
+  schedules: AutomationStore,
+  store: FsStore,
+  executor: RecordingTurnExecutor,
+  instant: string
+) {
+  const [slot] = await schedules.collectScanCandidates(instant);
+  if (!slot) throw new Error('No pending recurring slot.');
+  const db = schedules.coreDb;
+  return publishOccurrence(
+    {
+      ...scheduleDependencies(schedules, store, agentManifest().id),
+      turnExecutor: executor,
+      agentWorkPaused: () =>
+        !db.sqlite.open || !!schedulerRecords.findSchedulerAdmissionForStart(db, slot),
+    },
+    slot,
+    () => instant
+  );
+}
+
 describe('scheduler dispatch loop', () => {
   it('dispatches the original monthly occurrence after editing its schedule and reopening the owner', async () => {
     const coreDb = createMigratedCoreDb(false);
@@ -712,6 +711,9 @@ describe('scheduler dispatch loop', () => {
       workspaceId: DEMO_WORKSPACE_ID,
       threadId: thread.id,
       name: 'Monthly instruction',
+      agentId: manifest.id,
+      profileId: 'default',
+      modelId: 'openai/gpt-5.2',
       prompt: 'Exact monthly input',
       monthlyUtc: { zone: 'UTC', dayOfMonth: 28, hour: 9, minute: 30, second: 0 },
     });
@@ -720,36 +722,16 @@ describe('scheduler dispatch loop', () => {
       status: 'active',
       scheduledAt: instant,
     });
-    const service = startRecurringScheduleService({
-      schedules,
-      store,
-      prepare: async () => ({
-        kind: 'ready',
-        payload: {
-          backendId: executor.executionBackend.id,
-          requestedAgentId: manifest.id,
-          profileRef: 'default',
-          modelId: 'openai/gpt-5.2',
-          workspaceRoots: [],
-          workspaceCwd: null,
-        },
-      }),
-      now: () => instant,
-      setInterval: () => 'timer',
-      clearInterval: () => {},
-    });
     try {
-      await service.runOnce();
-      await service.runOnce();
-      const occurrences = schedules
-        .listHistory(schedule.id)
-        .items.filter((entry) => entry.kind === 'occurrence');
-      expect(occurrences).toHaveLength(1);
-      const accepted = occurrences[0]!.record;
+      const accepted = await publishSlot(schedules, store, executor, instant);
+      expect(
+        (await schedules.listHistory(schedule.id)).items.filter(
+          (item) => item.kind === 'occurrence'
+        )
+      ).toHaveLength(1);
       expect(accepted).toMatchObject({
-        state: 'admission-accepted',
+        outcome: { kind: 'accepted' },
         scheduledAt: instant,
-        attempts: [{ number: 1 }],
         snapshot: { threadId: thread.id, monthlyUtc: schedule.monthlyUtc },
       });
       expect(executor.prepareCalls).toEqual([]);
@@ -759,7 +741,6 @@ describe('scheduler dispatch loop', () => {
         threadId: thread.id,
         turnId: accepted.turnId,
       });
-      service.stop();
       const paused = await schedules.updateAutomation(FIXTURE_LOCAL_USER_ID, schedule.id, {
         expectedRevision: 2,
         status: 'paused',
@@ -801,12 +782,15 @@ describe('scheduler dispatch loop', () => {
         ]);
         expect(reopenedStore.listThreadTurns(DEMO_WORKSPACE_ID, thread.id)).toHaveLength(1);
         expect(reopenedStore.getTurnById(entry.turnId).threadId).toBe(thread.id);
-        expect(new AutomationStore(reopened).getOccurrence(accepted.id)).toEqual(accepted);
+        expect(
+          await new AutomationStore(reopened).occurrence(DEMO_WORKSPACE_ID, {
+            queueEntryId: accepted.queueEntryId,
+          })
+        ).toEqual(accepted);
       } finally {
         reopened.sqlite.close();
       }
     } finally {
-      service.stop();
       if (coreDb.sqlite.open) coreDb.sqlite.close();
       rmSync(root, { recursive: true, force: true });
     }
@@ -832,6 +816,9 @@ describe('scheduler dispatch loop', () => {
         workspaceId: DEMO_WORKSPACE_ID,
         threadId: thread.id,
         name: 'Inspect cache disagreement',
+        agentId: manifest.id,
+        profileId: 'default',
+        modelId: 'openai/gpt-5.2',
         prompt: 'Exact recurring input',
         intervalSeconds: 5,
       });
@@ -840,31 +827,9 @@ describe('scheduler dispatch loop', () => {
         status: 'active',
         scheduledAt: instant,
       });
-      const service = startRecurringScheduleService({
-        schedules,
-        store,
-        prepare: async () => ({
-          kind: 'ready',
-          payload: {
-            backendId: executor.executionBackend.id,
-            requestedAgentId: manifest.id,
-            profileRef: 'default',
-            modelId: 'openai/gpt-5.2',
-            workspaceRoots: [],
-            workspaceCwd: null,
-          },
-        }),
-        now: () => instant,
-        setInterval: () => 'timer',
-        clearInterval: () => {},
-      });
       try {
-        await service.runOnce();
-        service.stop();
-        const accepted = schedules
-          .listHistory(schedule.id)
-          .items.find((entry) => entry.kind === 'occurrence')!.record;
-        expect(accepted.state).toBe('admission-accepted');
+        const accepted = await publishSlot(schedules, store, executor, instant);
+        expect(accepted.outcome?.kind).toBe('accepted');
         const entry = schedulerRecords.requireSchedulerAdmissionEntry(
           coreDb,
           accepted.queueEntryId!
@@ -917,7 +882,9 @@ describe('scheduler dispatch loop', () => {
             startedTurns: [],
             terminalResult: { status: 'queued', reason: 'recovery-required' },
           });
-          expect(schedules.getOccurrence(accepted.id)).toEqual(accepted);
+          expect(
+            await schedules.occurrence(DEMO_WORKSPACE_ID, { queueEntryId: accepted.queueEntryId })
+          ).toEqual(accepted);
         }
         const cancelled = await app.request('/api/app/operations/scheduler.cancel', {
           method: 'POST',
@@ -939,14 +906,15 @@ describe('scheduler dispatch loop', () => {
         expect(
           schedulerRecords.requireSchedulerAdmissionEntry(coreDb, entry.queueEntryId).status
         ).toBe('cancelled');
-        expect(schedules.getOccurrence(accepted.id)).toEqual(accepted);
+        expect(
+          await schedules.occurrence(DEMO_WORKSPACE_ID, { queueEntryId: accepted.queueEntryId })
+        ).toEqual(accepted);
         // Only the series waiting slot was released. The original pending Turn still holds its Thread.
         expect(store.getTurnById(entry.turnId)).toMatchObject({
           agentId: 'other-worker',
           status: 'pending',
         });
       } finally {
-        service.stop();
         vi.restoreAllMocks();
         coreDb.sqlite.close();
         rmSync(root, { recursive: true, force: true });
@@ -972,6 +940,9 @@ describe('scheduler dispatch loop', () => {
         workspaceId: DEMO_WORKSPACE_ID,
         threadId: pollThread.id,
         name: 'External event poll',
+        agentId: manifest.id,
+        profileId: 'default',
+        modelId: 'openai/gpt-5.2',
         prompt: 'Read the selected source.',
         intervalSeconds: 5,
       });
@@ -981,73 +952,19 @@ describe('scheduler dispatch loop', () => {
         scheduledAt: '2026-10-16T00:00:00.000Z',
       });
       const occurrence = (await schedules.collectScanCandidates('2026-10-16T00:00:00.000Z'))[0]!;
-      await schedules.commitAttempt(occurrence.id, 2, {
-        kind: 'ready',
-        payload: {
-          backendId: executor.executionBackend.id,
-          requestedAgentId: manifest.id,
-          profileRef: 'default',
-          modelId: 'openai/gpt-5.2',
-          workspaceRoots: [],
-          workspaceCwd: null,
-        },
-      });
-      const source = schedules.getOccurrence(occurrence.id);
-      await store.createTurn(
-        DEMO_WORKSPACE_ID,
-        pollThread.id,
-        'Read the selected source.',
-        schedule.actor,
-        null,
-        { turnId: source.turnId!, status: 'pending', agentId: manifest.id, executorKind: 'worker' }
+      const {
+        source,
+        thread: caseThread,
+        entry,
+      } = await queueHistoricalEvent(
+        schedules,
+        store,
+        occurrence,
+        'source/event-1',
+        'Only this case brief.',
+        executor.executionBackend.id
       );
-      cancelSchedulerAdmissionEntry(coreDb, {
-        workspaceId: DEMO_WORKSPACE_ID,
-        queueEntryId: source.queueEntryId!,
-      });
-      const caseThread = await store.createThread(
-        DEMO_WORKSPACE_ID,
-        'Isolated event case',
-        undefined,
-        'conversation',
-        { visibility: 'workspace', threadSource: 'worker', parentThreadId: pollThread.id }
-      );
-      const caseTurnId = testEntityId('tu', 'tu_external_dispatch');
-      const text = 'Only this case brief.';
-      const caseInputRef = await stageSchedulerStartInput(
-        coreDb.dataRoot,
-        { workspaceId: DEMO_WORKSPACE_ID, threadId: caseThread.id, turnId: caseTurnId },
-        'external-event-request',
-        text
-      );
-      const entry = coreDb.sqlite.transaction(() => {
-        const accepted = createSchedulerAdmissionEntry(coreDb, {
-          backendId: executor.executionBackend.id,
-          queueEntryId: 'queue_external_event',
-          requestId: 'external-event-request',
-          workspaceId: DEMO_WORKSPACE_ID,
-          threadId: caseThread.id,
-          turnId: caseTurnId,
-          requestedAgentId: manifest.id,
-          triggerActor: schedule.actor,
-          inputRef: caseInputRef,
-          profileRef: 'default',
-          modelId: 'openai/gpt-5.2',
-        });
-        insertExternalTriggerAdmission(coreDb, {
-          scheduleId: schedule.id,
-          eventKey: 'source/event-1',
-          sourceTurnId: source.turnId!,
-          queueEntryId: accepted.queueEntryId,
-        });
-        return accepted;
-      })();
-      await store.createTurn(DEMO_WORKSPACE_ID, caseThread.id, text, schedule.actor, null, {
-        turnId: entry.turnId,
-        status: 'pending',
-        agentId: manifest.id,
-        executorKind: 'worker',
-      });
+      cancelSchedulerAdmissionEntry(coreDb, source);
       const app = createApp({
         coreDb,
         dataRoot: coreDb.dataRoot,
@@ -1143,7 +1060,7 @@ describe('scheduler dispatch loop', () => {
   );
 
   it.each(['before-publication', 'after-publication', 'cached-only', 'contradictory'] as const)(
-    'inspects initial recurring publication without repairing it after restart: %s',
+    'separates dispatch inspection from original-key recovery after restart: %s',
     async (fault) => {
       let coreDb = createMigratedCoreDb(false);
       const root = coreDb.dataRoot;
@@ -1156,12 +1073,15 @@ describe('scheduler dispatch loop', () => {
       const manifest = agentManifest();
       const initialExecutor = await RecordingTurnExecutor.create(coreDb);
       const thread = await store.createThread(DEMO_WORKSPACE_ID, 'Recurring worker');
-      let instant = '2026-10-16T00:00:00.000Z';
+      const instant = '2026-10-16T00:00:00.000Z';
       const schedules = new AutomationStore(coreDb, () => instant);
       const schedule = await schedules.createAutomation(FIXTURE_LOCAL_USER_ID, {
         workspaceId: DEMO_WORKSPACE_ID,
         threadId: thread.id,
         name: 'Inspect',
+        agentId: manifest.id,
+        profileId: 'default',
+        modelId: 'openai/gpt-5.2',
         prompt: 'Exact recurring input',
         intervalSeconds: 5,
       });
@@ -1181,34 +1101,15 @@ describe('scheduler dispatch loop', () => {
           if (fault === 'contradictory') await retainPublicationFault(retained, 'contradictory');
           throw new Error('Interrupted initial publication');
         });
-      const prepare = async () => ({
-        kind: 'ready' as const,
-        payload: {
-          backendId: initialExecutor.executionBackend.id,
-          requestedAgentId: manifest.id,
-          profileRef: 'default',
-          modelId: 'openai/gpt-5.2',
-          workspaceRoots: [],
-          workspaceCwd: null,
-        },
-      });
-      const service = startRecurringScheduleService({
-        schedules,
-        store,
-        prepare,
-        now: () => instant,
-        setInterval: () => 'timer',
-        clearInterval: () => {},
-      });
       try {
-        await service.runOnce();
+        await expect(publishSlot(schedules, store, initialExecutor, instant)).rejects.toThrow(
+          'Interrupted initial publication'
+        );
         expect(initialCreate).toHaveBeenCalledTimes(1);
-        await service.runOnce();
-        expect(initialCreate).toHaveBeenCalledTimes(1);
-        const accepted = schedules
-          .listHistory(schedule.id)
-          .items.find((entry) => entry.kind === 'occurrence')!.record;
-        expect(accepted).toMatchObject({ state: 'admission-accepted', attempts: [{ number: 1 }] });
+        const accepted = (await schedules.listHistory(schedule.id)).items.find(
+          (item) => item.kind === 'occurrence'
+        )!.record;
+        expect(accepted.outcome).toBeNull();
         const entry = schedulerRecords.requireSchedulerAdmissionEntry(
           coreDb,
           accepted.queueEntryId!
@@ -1221,7 +1122,6 @@ describe('scheduler dispatch loop', () => {
               : 'turn_missing';
         // A cache entry created before a failed file write is not durable publication proof.
         expect(recurringTurnPublicationIssue(coreDb, store, entry)).toBe(expectedIssue);
-        service.stop();
         initialCreate.mockRestore();
         coreDb.sqlite.close();
         coreDb = openCoreDb(root);
@@ -1237,7 +1137,9 @@ describe('scheduler dispatch loop', () => {
           projectRecoveredTurn,
         });
         expect(projectRecoveredTurn).not.toHaveBeenCalled();
-        expect(restored.getOccurrence(accepted.id)).toEqual(accepted);
+        expect(
+          await restored.occurrence(DEMO_WORKSPACE_ID, { queueEntryId: accepted.queueEntryId })
+        ).toEqual(accepted);
         const dispatch = {
           coreDb,
           store: reopened,
@@ -1256,12 +1158,24 @@ describe('scheduler dispatch loop', () => {
           expect(update).not.toHaveBeenCalled();
           expect(executor.calls).toEqual([]);
           expect(executor.prepareCalls).toEqual([]);
-          instant = '2026-10-16T00:00:05.000Z';
-          const held = (await restored.collectScanCandidates(instant))[0]!;
-          expect(await restored.commitAttempt(held.id, 2, await prepare())).toMatchObject({
-            state: 'pending',
-            attempts: [{ code: 'queue_backlog_full' }],
-          });
+        }
+        if (fault === 'contradictory' || fault === 'cached-only') {
+          const recovery = publishSlot(restored, reopened, executor, instant);
+          if (fault === 'contradictory') {
+            await expect(recovery).rejects.toMatchObject({ code: 'recovery_required' });
+            expect(create).not.toHaveBeenCalled();
+          } else {
+            // Deleted canonical rows still have immutable native content. Republishing
+            // the original key must preserve that evidence when storage refuses it.
+            await expect(recovery).rejects.toBeInstanceOf(ControlStoreWorkerError);
+            await expect(recovery).rejects.toMatchObject({ commit: 'not-committed' });
+            expect(create).toHaveBeenCalledOnce();
+          }
+          expect(update).not.toHaveBeenCalled();
+          expect(recurringTurnPublicationIssue(coreDb, reopened, entry)).toBe(expectedIssue);
+          expect(
+            await restored.occurrence(DEMO_WORKSPACE_ID, { queueEntryId: entry.queueEntryId })
+          ).toEqual(accepted);
           const app = createApp({
             coreDb,
             dataRoot: root,
@@ -1276,79 +1190,40 @@ describe('scheduler dispatch loop', () => {
             });
           const history = await invoke('automation.history', { automationId: schedule.id });
           expect(history.status).toBe(200);
-          expect((await history.json()).items).toEqual(
-            expect.arrayContaining([
-              expect.objectContaining({
-                kind: 'occurrence',
-                record: expect.objectContaining({
-                  id: accepted.id,
-                  state: 'admission-accepted',
-                  turnId: null,
-                  publicationIssue: expectedIssue,
-                  schedulerStatus: 'queued',
-                }),
-              }),
-            ])
-          );
+          expect.soft((await history.json()).items).toMatchObject([
+            {
+              kind: 'occurrence',
+              record: {
+                id: accepted.id,
+                state: 'pending',
+                turnId: null,
+                schedulerStatus: 'queued',
+                publicationIssue: expectedIssue,
+              },
+            },
+          ]);
           const cancelled = await invoke('scheduler.cancel', {
             workspaceId: DEMO_WORKSPACE_ID,
             queueEntryId: entry.queueEntryId,
           });
-          expect(cancelled.status, await cancelled.clone().text()).toBe(200);
-          // Use an authorized paused target edit after cancellation; contradictory old history cannot authorize a repair.
-          if (fault === 'contradictory') {
-            const nextThread = await reopened.createThread(DEMO_WORKSPACE_ID, 'Next target');
-            await restored.updateAutomation(FIXTURE_LOCAL_USER_ID, schedule.id, {
-              expectedRevision: 2,
-              status: 'paused',
-            });
-            await restored.updateAutomation(FIXTURE_LOCAL_USER_ID, schedule.id, {
-              expectedRevision: 3,
-              threadId: nextThread.id,
-            });
-            instant = '2026-10-16T00:00:10.000Z';
-            await restored.updateAutomation(FIXTURE_LOCAL_USER_ID, schedule.id, {
-              expectedRevision: 4,
-              status: 'active',
-              scheduledAt: instant,
-            });
-          }
-          create.mockRestore();
-          update.mockRestore();
-          const later = startRecurringScheduleService({
-            schedules: restored,
-            store: reopened,
-            prepare,
-            now: () => instant,
-            setInterval: () => 'later',
-            clearInterval: () => {},
-          });
-          await later.runOnce();
-          later.stop();
+          expect(cancelled.status).toBe(200);
           expect(
-            restored
-              .listHistory(schedule.id)
-              .items.some(
-                ({ record }) =>
-                  record.scheduledAt === instant &&
-                  'state' in record &&
-                  record.state === 'admission-accepted'
-              )
-          ).toBe(true);
-          await runSchedulerDispatchLoop(dispatch);
-          expect(executor.calls).toHaveLength(1);
-          expect(executor.calls[0]?.input).toBe('Exact recurring input');
-        } else {
-          await runSchedulerDispatchLoop(dispatch);
-          expect(executor.calls).toHaveLength(1);
-          expect(executor.calls[0]).toMatchObject({
-            input: 'Exact recurring input',
-            turnId: accepted.turnId,
-          });
-          expect(create).not.toHaveBeenCalled();
+            schedulerRecords.requireSchedulerAdmissionEntry(coreDb, entry.queueEntryId).status
+          ).toBe('cancelled');
+          expect(executor.calls).toEqual([]);
+          return;
         }
+        const recovered = await publishSlot(restored, reopened, executor, instant);
+        expect(recovered).toEqual({ ...accepted, outcome: { kind: 'accepted', at: instant } });
+        expect(create).toHaveBeenCalledTimes(expectedIssue ? 1 : 0);
+        expect(recurringTurnPublicationIssue(coreDb, reopened, entry)).toBeNull();
+        await runSchedulerDispatchLoop(dispatch);
+        expect(executor.calls).toHaveLength(1);
+        expect(executor.calls[0]).toMatchObject({
+          input: 'Exact recurring input',
+          turnId: accepted.turnId,
+        });
       } finally {
-        service.stop();
         vi.restoreAllMocks();
         if (coreDb.sqlite.open) coreDb.sqlite.close();
         rmSync(root, { recursive: true, force: true });
@@ -1849,7 +1724,7 @@ describe('scheduler dispatch loop', () => {
       expect(overlap.terminalResult).toMatchObject({ status: 'queued', reason: 'thread-busy' });
       expect(prepare).toHaveBeenCalledTimes(1);
       expect(store.getTurnById(secondEntry.turnId).status).toBe('pending');
-      expect(store.getTurnById(secondEntry.turnId).agentSessionId).toBeUndefined();
+      expect(store.getTurnLineage(store.getTurnById(secondEntry.turnId))?.launchId).toBeNull();
       expect(executionAttempts(coreDb)).toHaveLength(1);
       releaseImage.resolve();
       const admitted = await first;
@@ -3290,7 +3165,7 @@ describe('scheduler dispatch loop', () => {
         else expect(prepared).toHaveBeenCalledOnce();
         expect(executor.calls).toEqual([]);
         expect(submit).not.toHaveBeenCalled();
-        expect(store.getTurnById(entry.turnId).agentSessionId).toBeUndefined();
+        expect(store.getTurnLineage(store.getTurnById(entry.turnId))?.launchId).toBeNull();
       } finally {
         acquired.mockRestore();
         prepared.mockRestore();
@@ -3559,37 +3434,15 @@ describe('scheduler dispatch loop', () => {
         workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
       });
       const turnExecutor = await RecordingTurnExecutor.create(coreDb);
-      let replacementCloseEffects = 0;
-      const prepareAgentSessionForTurn = turnExecutor.prepareAgentSessionForTurn.bind(turnExecutor);
-      turnExecutor.prepareAgentSessionForTurn = async (ownerStore, input) => {
-        const predecessorBefore = ownerStore.getAgentSession(
-          testEntityId('as', 'as_replacement_predecessor')
-        );
-        const prepared = await prepareAgentSessionForTurn(ownerStore, input);
-        const predecessorAfter = ownerStore.getAgentSession(
-          testEntityId('as', 'as_replacement_predecessor')
-        );
-        if (
-          isCurrentAgentSessionStatus(predecessorBefore.status) &&
-          !isCurrentAgentSessionStatus(predecessorAfter.status)
-        ) {
-          replacementCloseEffects += 1;
-        }
-        return prepared;
+      const predecessor = {
+        agentId: 'agent_codex_host',
+        id: testEntityId('as', 'as_replacement_predecessor'),
+        sessionCompatibilityKey: `sha256:${'a'.repeat(64)}`,
+        threadId: 'th_00000000-0000-7000-8000-000000000001',
       };
-
+      turnExecutor.resident = predecessor;
+      const commit = vi.spyOn(turnExecutor, 'commitPreparedAgentSessionForTurn');
       try {
-        await store.createAgentSession({
-          agentId: 'agent_codex_host',
-          createdAt: '2026-07-05T00:00:00.000Z',
-          id: testEntityId('as', 'as_replacement_predecessor'),
-          message: null,
-          sessionCompatibilityKey: `sha256:${'a'.repeat(64)}`,
-          status: 'idle',
-          threadId: 'th_00000000-0000-7000-8000-000000000001',
-          updatedAt: '2026-07-05T00:00:00.000Z',
-          workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
-        });
         await setup(coreDb, store);
         const candidate = await createTestQueueEntry(coreDb, {
           backendId: 'nanohost',
@@ -3627,22 +3480,8 @@ describe('scheduler dispatch loop', () => {
         }
 
         expect(observed).toMatchObject({ startedTurns: [], terminalResult: expected });
-        expect(replacementCloseEffects).toBe(0);
-        expect(
-          store.getAgentSession(testEntityId('as', 'as_replacement_predecessor'))
-        ).toMatchObject({
-          stale: false,
-          status: 'idle',
-        });
-        expect(
-          store
-            .listThreadAgentSessions(
-              'ws_00000000-0000-7000-8000-000000000001',
-              'th_00000000-0000-7000-8000-000000000001'
-            )
-            .filter((candidate) => isCurrentAgentSessionStatus(candidate.status))
-            .map((candidate) => candidate.id)
-        ).toEqual([testEntityId('as', 'as_replacement_predecessor')]);
+        expect(commit).not.toHaveBeenCalled();
+        expect(turnExecutor.resident).toBe(predecessor);
       } finally {
         coreDb.sqlite.close();
       }
@@ -3950,7 +3789,7 @@ describe('scheduler dispatch loop', () => {
     }
   });
 
-  it('reuses the exact compatible current AgentSession selected by the runtime seam', async () => {
+  it('uses the exact compatible resident launch selected by the runtime seam', async () => {
     const coreDb = createMigratedCoreDb(false);
     const store = await createDemoStore({ dataRoot: coreDb.dataRoot });
     recordWorkspaceOwnerMembership({
@@ -4003,18 +3842,12 @@ describe('scheduler dispatch loop', () => {
         workspaceCwd: null,
         workspaceRoots: [],
       });
-      await store.createAgentSession({
-        agentId: 'agent_codex_host',
-        createdAt: '2026-07-05T00:00:00.000Z',
+      turnExecutor.resident = {
+        agentId: setup.manifest.id,
         id: testEntityId('as', 'as_live_continuity'),
-        message: null,
-        sessionCompatibilityKey,
-        status: 'idle',
         threadId: 'th_00000000-0000-7000-8000-000000000001',
-        updatedAt: '2026-07-05T00:00:00.000Z',
-        workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
-      });
-
+        sessionCompatibilityKey,
+      };
       const result = await runSchedulerDispatchLoop({
         gatewayConfig: createTestGatewayConfig(),
         agentManifests: [setup.manifest],
@@ -4039,9 +3872,6 @@ describe('scheduler dispatch loop', () => {
       ).toMatchObject({
         agent_session_id: testEntityId('as', 'as_live_continuity'),
       });
-      expect(
-        store.getAgentSession(testEntityId('as', 'as_live_continuity')).sessionCompatibilityKey
-      ).toBe(sessionCompatibilityKey);
       expect(turnExecutor.calls[0]?.context).toMatchObject({
         agentSessionId: testEntityId('as', 'as_live_continuity'),
         agentSetup: setup,
@@ -4053,7 +3883,7 @@ describe('scheduler dispatch loop', () => {
     }
   });
 
-  it('reuses the current compatible AgentSession across sequential product admissions', async () => {
+  it('selects distinct launches for sequential simulator admissions without a resident', async () => {
     // This fixture explicitly supplies the internal simulator as its backend.
     vi.stubEnv('OPENKIT_INTERNAL_SELF_CHECK_EXECUTOR', '1');
     onTestFinished(() => vi.unstubAllEnvs());
@@ -4142,7 +3972,7 @@ describe('scheduler dispatch loop', () => {
       );
 
       expect(second.turn.id).not.toBe(first.turn.id);
-      expect(second.turn.agentSessionId).toBe(first.turn.agentSessionId);
+
       expect(
         listSchedulerAdmissionEntriesForWorkspace(coreDb, {
           workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
@@ -4160,9 +3990,10 @@ describe('scheduler dispatch loop', () => {
       expect(attempts).toHaveLength(2);
       expect(new Set(attempts.map((attempt) => attempt.attempt_id)).size).toBe(2);
       expect(new Set(attempts.map((attempt) => attempt.turn_id)).size).toBe(2);
-      expect(new Set(attempts.map((attempt) => attempt.agent_session_id))).toEqual(
-        new Set([first.turn.agentSessionId])
-      );
+      const launches = turnExecutor.calls.map((call) => call.context?.agentSessionId);
+      expect(launches).toEqual([expect.any(String), expect.any(String)]);
+      expect(new Set(launches).size).toBe(2);
+      expect(attempts.map((a) => a.agent_session_id)).toEqual(launches);
     } finally {
       coreDb.sqlite.close();
     }
