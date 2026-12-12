@@ -307,7 +307,7 @@ describe('NanoHost enrollment uses the Data Root deployment ID', () => {
           });
         const before = await openAdmittedTestNanoHost(coreDb);
         const admit = authority.admit;
-        // An abrupt exit loses the old process's close publication. Boot must fence that ready epoch.
+        // An abrupt exit loses the old process's close publication. Boot must close placement until reattachment.
         authority.admit = (input) => admit({ ...input, onClose: () => undefined });
         const app = makeApp(before);
         const response = await app.request(
@@ -406,54 +406,35 @@ describe('NanoHost enrollment uses the Data Root deployment ID', () => {
           kind: 'restart',
           observedAt: new Date().toISOString(),
         });
-        // Inspect the restart receipt before the successor can settle any pending fence.
-        if (fenced.state === 'ready') {
-          const original = await after.value.owner.readEpochInvalidation(
-            storageRequestId(
-              vaultEpochFenceOccurrence({
-                deploymentId,
-                runtimeTargetId: host.identityId,
-                physicalEpoch,
-                generation: '1',
-              })
-            )
-          );
-          expect(original).toMatchObject({
-            state: 'ready',
-            value: {
-              deploymentId,
-              expectedGeneration: '1',
-              target: { runtimeTargetId: host.identityId, physicalEpoch },
-            },
-          });
-          if (original.state !== 'ready' || !original.value)
-            throw new Error('The restart did not retain its original epoch fence.');
-          await expect(
-            after.value.kernel.inspectNanoHostEpochFence(original.value)
-          ).resolves.toMatchObject({
-            state: 'ready',
-            value: {
-              state: 'settled',
-              receipt: { disposition: 'applied', intent: original.value },
-            },
-          });
-        }
-        authority = createNanoHostTransportSessionAuthority();
-        const restarted = makeApp(
-          fenced.state === 'unavailable' ? { ...fenced, owner: 'nanohost' } : after
-        );
-        const admission = await admitEnrolledHost(restarted, token);
-        expect({
-          restart: fenced.state,
-          reason: fenced.state === 'unavailable' ? fenced.reason : null,
-          admissionStatus: admission.status,
-          admissionCode: admission.body.code ?? null,
-        }).toEqual({
-          restart: 'ready',
-          reason: null,
-          admissionStatus: 200,
-          admissionCode: null,
+        // P1/H1: Core restart expires carriage without invalidating the Host Epoch.
+        expect(fenced.state).toBe('ready');
+        expect(after.value.owner.readRuntimeTarget(host.identityId)).toMatchObject({
+          state: 'ready',
+          value: {
+            deploymentId,
+            connectionGeneration: 1,
+            predecessorFenced: true,
+            ready: false,
+            freshEmpty: false,
+            physicalEpoch,
+          },
         });
+        const original = await after.value.owner.readEpochInvalidation(
+          storageRequestId(
+            vaultEpochFenceOccurrence({
+              deploymentId,
+              runtimeTargetId: host.identityId,
+              physicalEpoch,
+              generation: '1',
+            })
+          )
+        );
+        expect(original).toEqual({ state: 'ready', value: null });
+        authority = createNanoHostTransportSessionAuthority();
+        const restarted = makeApp(after);
+        const admission = await admitEnrolledHost(restarted, token);
+        expect(admission.status).toBe(200);
+        expect(admission.body.code ?? null).toBeNull();
         expect(admission.body).toMatchObject({ deploymentId, connectionGeneration: 2 });
         const target = await restarted.request(
           ...operationRequest(
@@ -465,7 +446,13 @@ describe('NanoHost enrollment uses the Data Root deployment ID', () => {
           )
         );
         expect(target.status).toBe(200);
-        expect(await target.json()).toMatchObject({ deploymentId, connectionGeneration: 2 });
+        expect(await target.json()).toMatchObject({
+          deploymentId,
+          connectionGeneration: 2,
+          physicalEpoch,
+          ready: false,
+          freshEmpty: false,
+        });
         expect(readFileSync(configPath, 'utf8')).toBe(authored);
       } finally {
         await authority.closeAllPhysicalConnections();
@@ -1898,11 +1885,12 @@ describe('NanoHost transport App API safe-sink routes', () => {
   });
 
   it.each([
+    { lineage: 'exact pair', otherDeployment: false, otherIdentity: false },
     { lineage: 'identity-only', otherDeployment: true, otherIdentity: false },
     { lineage: 'deployment-only', otherDeployment: false, otherIdentity: true },
   ] as const)(
-    'rejects enrollment when $lineage token history exists without the identity row',
-    async ({ otherDeployment, otherIdentity }) => {
+    'checks the exact enrollment pair against $lineage history without an identity row',
+    async ({ lineage, otherDeployment, otherIdentity }) => {
       const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-nanohost-enroll-orphan-tokens-'));
       const slotRoot = mkdtempSync(join(tmpdir(), 'openkit-nanohost-enroll-orphan-slots-'));
       const coreDb = openCoreDb(dataRoot);
@@ -1930,13 +1918,15 @@ describe('NanoHost transport App API safe-sink routes', () => {
           .get(coreDb)!
           .sqlite.prepare('DELETE FROM nanohost_integration_identities WHERE identity_id = ?')
           .run(retainedIdentityId);
-        const historyBefore = nativeFixtures
-          .get(coreDb)!
-          .sqlite.prepare(
-            `SELECT token_id, status, owner_nanohost_identity_id, deployment_id
+        const history = () =>
+          nativeFixtures
+            .get(coreDb)!
+            .sqlite.prepare(
+              `SELECT token_id, status, owner_nanohost_identity_id, deployment_id
              FROM nanohost_transport_tokens ORDER BY token_id`
-          )
-          .all();
+            )
+            .all();
+        const historyBefore = history();
         const admin = createOpenKitAccessTokenRecord(coreDb, {
           expiresAt: '2999-01-01T00:00:00.000Z',
           ownerUserId: 'usr_00000000-0000-7011-88df-c2b1e8466b6f',
@@ -1969,35 +1959,53 @@ describe('NanoHost transport App API safe-sink routes', () => {
             }
           )
         );
-        const body = (await response.json()) as Record<string, unknown>;
-
-        expect(response.status).toBeGreaterThanOrEqual(400);
+        const body = (await response.json()) as { record: { tokenId: string } };
         expect(JSON.stringify(body)).not.toMatch(/okt_/);
-        expect(
-          nativeFixtures
-            .get(coreDb)!
-            .sqlite.prepare('SELECT identity_id FROM nanohost_integration_identities')
-            .all()
-        ).toEqual([]);
-        expect(
-          nativeFixtures
-            .get(coreDb)!
-            .sqlite.prepare(
-              `SELECT token_id, status, owner_nanohost_identity_id, deployment_id
-               FROM nanohost_transport_tokens ORDER BY token_id`
-            )
-            .all()
-        ).toEqual(historyBefore);
+        const identities = nativeFixtures
+          .get(coreDb)!
+          .sqlite.prepare(
+            'SELECT identity_id, deployment_id, status FROM nanohost_integration_identities'
+          )
+          .all();
         expect(historyBefore).toEqual([
           {
-            deployment_id: otherDeployment
-              ? 'dep_00000000-0000-7706-9387-f2c9db8deac7'
-              : config.deploymentId,
+            deployment_id: retainedDeploymentId,
             owner_nanohost_identity_id: retainedIdentityId,
             status: 'active',
             token_id: retained.tokenId,
           },
         ]);
+        if (lineage === 'exact pair') {
+          expect(response.status).toBeGreaterThanOrEqual(400);
+          expect(identities).toEqual([]);
+          expect(history()).toEqual(historyBefore);
+          return;
+        }
+
+        expect(response.status).toBe(201);
+        expect(body).toMatchObject({
+          identityId: config.identityId,
+          deploymentId: config.deploymentId,
+          targetSlot: 'A',
+          slotResult: { slot: 'A', status: 'written', issuanceGeneration: 1 },
+        });
+        expect(identities).toEqual([
+          { identity_id: config.identityId, deployment_id: config.deploymentId, status: 'active' },
+        ]);
+        expect(body.record.tokenId).not.toBe(retained.tokenId);
+        const historyAfter = history();
+        expect(historyAfter).toHaveLength(2);
+        expect(historyAfter).toEqual(
+          expect.arrayContaining([
+            ...historyBefore,
+            {
+              deployment_id: config.deploymentId,
+              owner_nanohost_identity_id: config.identityId,
+              status: 'active',
+              token_id: body.record.tokenId,
+            },
+          ])
+        );
       } finally {
         await shutdownControlStoreWorkerClient();
         coreDb.sqlite.close();
@@ -2477,7 +2485,7 @@ describe('definition-derived deployment administration cutover', () => {
         freshEmpty: false,
         identityId: configured.identityId,
         observedAt: '2026-10-03T00:00:02.000Z',
-        physicalEpoch: null,
+        physicalEpoch: 'hepoch_019af584-0000-7abc-8123-456789abcdef',
         predecessorFenced: true,
         ready: false,
       });
@@ -2594,7 +2602,6 @@ describe('definition-derived deployment administration cutover', () => {
           predecessorFenced: false,
           ready: false,
           freshEmpty: false,
-          physicalEpoch: null,
           observedAt: '2026-10-03T00:00:02.000Z',
         });
         await closeFixtureTarget(f.coreDb, {
@@ -2603,6 +2610,7 @@ describe('definition-derived deployment administration cutover', () => {
           authoritativeGeneration: successor.connectionGeneration,
           observedAt: '2026-10-03T00:00:03.000Z',
         });
+        const successorReadyAt = '2026-10-03T00:00:04.000Z';
         await readyFixtureTarget(f.coreDb, {
           ...identity,
           connectionGeneration: successor.connectionGeneration,
@@ -2610,7 +2618,7 @@ describe('definition-derived deployment administration cutover', () => {
           ready: true,
           freshEmpty: true,
           physicalEpoch,
-          observedAt: '2026-10-03T00:00:04.000Z',
+          observedAt: successorReadyAt,
         });
         await closeFixtureTarget(f.coreDb, {
           targetId: identity.targetId,
@@ -2621,10 +2629,10 @@ describe('definition-derived deployment administration cutover', () => {
         await expectObservation({
           ...ready,
           connectionGeneration: 2,
-          observedAt: '2026-10-03T00:00:04.000Z',
+          observedAt: successorReadyAt,
         });
 
-        let observedAt = '2026-10-03T00:00:06.000Z';
+        const observedAt = '2026-10-03T00:00:06.000Z';
         if (loss === 'close') {
           await closeFixtureTarget(f.coreDb, {
             targetId: identity.targetId,
@@ -2639,21 +2647,14 @@ describe('definition-derived deployment administration cutover', () => {
             kind: 'nanohost-transport',
             id: transport.tokenId,
           });
-          const stored = nativeFixtures
-            .get(f.coreDb)!
-            .sqlite.prepare('SELECT observed_at FROM nanohost_runtime_targets')
-            .get() as { observed_at: string };
-          observedAt = stored.observed_at;
-          expect(Date.parse(observedAt)).not.toBeNaN();
-          expect(observedAt > '2026-10-03T00:00:04.000Z').toBe(true);
         }
+        // H1: Core restart resets the lease clock. Neither close nor revoke is a heartbeat.
         await expectObservation({
           ...ready,
           connectionGeneration: 2,
           ready: false,
           freshEmpty: false,
-          physicalEpoch: null,
-          observedAt,
+          observedAt: loss === 'restart' ? observedAt : successorReadyAt,
         });
       } finally {
         await shutdownControlStoreWorkerClient();

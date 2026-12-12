@@ -96,11 +96,12 @@ async function seedReadyRuntimeTarget(owner: ReturnType<typeof openNanoHostTestO
   });
 }
 
+// H1/P1: loss of transport authority closes placement, not the physical Host Epoch.
 function expectRuntimeTargetUnready(owner: ReturnType<typeof openNanoHostTestOwner>): void {
   expect(getNanoHostRuntimeTarget(owner, TARGET)).toMatchObject({
     connectionGeneration: 1,
     freshEmpty: false,
-    physicalEpoch: null,
+    physicalEpoch: PHYSICAL_EPOCH,
     ready: false,
   });
 }
@@ -546,12 +547,7 @@ describe('NanoHost transport lifecycle (WP-2b R3)', () => {
     });
     expect(fenced).toEqual({ usable: false, fenced: false });
     expect(authority.authoritativeGeneration(IDENTITY)).toBeNull();
-    expect(getNanoHostRuntimeTarget(nanoHost, TARGET)).toMatchObject({
-      connectionGeneration: 1,
-      freshEmpty: false,
-      physicalEpoch: null,
-      ready: false,
-    });
+    expectRuntimeTargetUnready(nanoHost);
     expect(
       await admitNativeNanoHostTransportConnection(nanoHost.storage, authority, {
         transportRevision: String(transportRevision),
