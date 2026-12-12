@@ -476,9 +476,6 @@ describe('native no-Turn epoch fence', () => {
             });
 
             if (scenario === 'paused-generation' || scenario === 'paused-no-fence') {
-              if (scenario === 'paused-no-fence') {
-                db.prepare('UPDATE nanohost_runtime_targets SET ready = 0, fresh_empty = 0, physical_epoch = NULL').run();
-              }
               const delayedOriginal = capture(allocation);
               assert.equal(delayedOriginal.predecessor.generation, 8);
               assert.equal(delayedOriginal.predecessor.fence, null);
@@ -496,25 +493,37 @@ describe('native no-Turn epoch fence', () => {
                 () => { throw new Error('Allocation settled before entering the paused writer'); },
               )]);
               try {
-                const successor = scenario === 'paused-generation' ? 9 : 8;
+                const expectedGeneration = scenario === 'paused-generation' ? 9 : 8;
                 await withIndependentWriter(async competingStore => {
-                  if (successor === 9) {
+                  if (scenario === 'paused-generation') {
                     assert.equal((await run(capture(allocation), competingStore)).value.connectionGeneration, 9);
+                    assert.equal((await run(capture(makeReady(9)), competingStore)).value.ready, true);
+                    assert.equal((await run(capture(close(9)), competingStore)).value.ready, false);
+                  } else {
+                    const expired = capture({
+                      kind: 'lease-expired', targetId: allocation.targetId,
+                      observedAt: '2026-11-20T00:10:00.000Z',
+                    });
+                    assert.deepEqual(expired.retirement, placement);
+                    assert.equal((await run(expired, competingStore)).value.ready, false);
                   }
-                  assert.equal((await run(capture(makeReady(successor)), competingStore)).value.ready, true);
-                  assert.equal((await run(capture(close(successor)), competingStore)).value.ready, false);
                 });
                 reopen();
                 const before = row();
                 const latestFence = JSON.parse(before.vault_epoch_fence_json);
-                assert.equal(latestFence.placement.generation, String(successor));
-                assert.equal(latestFence.receipt, null);
-                assert.equal(observe(reader => readNanoHostPhysicalEpochHistory(reader, {
-                  ...placement, physicalEpoch: '${EPOCH_E}',
-                })).closedUpToGeneration, successor);
+                assert.equal(latestFence.placement.generation, String(expectedGeneration));
+                if (scenario === 'paused-generation') {
+                  assert.equal(latestFence.receipt.disposition, 'applied');
+                  assert.equal(latestFence.receipt.intent.expectedGeneration, String(expectedGeneration));
+                  assert.equal(observe(reader => readNanoHostPhysicalEpochHistory(reader, {
+                    ...placement, physicalEpoch: '${EPOCH_E}',
+                  })).closedUpToGeneration, expectedGeneration);
+                } else {
+                  assert.equal(latestFence.receipt, null);
+                }
                 delay.resolve();
                 const result = await delayed;
-                assert.equal(row().connection_generation, successor, 'paused writer advanced the generation');
+                assert.equal(row().connection_generation, expectedGeneration, 'paused writer changed the generation');
                 assert.deepEqual(result, recoveryRequired);
                 assert.deepEqual(row(), before);
               } finally {
@@ -631,10 +640,13 @@ describe('native no-Turn epoch fence', () => {
               assert.equal(host({ ...placement, deploymentId: 'foreign' }), null);
               assert.equal(closedThrough(epoch2), 0);
               assert.equal(mutate(close(10)).value.ready, false);
-              const next = emptyReceipt(epoch2);
-              stage(next.intent); settle(next);
               assert.equal(mutate(capture(allocation)).value.connectionGeneration, 11);
-              assert.equal(mutate(capture({ ...makeReady(11), physicalEpoch: epoch3 })).value.ready, true);
+              const thirdEpochReadiness = capture({ ...makeReady(11), physicalEpoch: epoch3 });
+              assert.deepEqual(thirdEpochReadiness.retirement, { ...epoch2, generation: '11' });
+              begin(thirdEpochReadiness.retirement);
+              const next = emptyReceipt(thirdEpochReadiness.retirement);
+              stage(next.intent); settle(next);
+              assert.equal(mutate(thirdEpochReadiness).value.ready, true);
               reopen();
               assert.deepEqual(host(placement), qualified);
               assert.equal(host(epoch2).fencedByEpoch, epoch3);

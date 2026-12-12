@@ -858,7 +858,7 @@ it('H1 and S3/S8/S9/S10/J1: only lease loss quarantines the Host and its live Sa
     const targetsTable = sqliteTable('nanohost_runtime_targets', {
       slotCount: integer('slot_count').notNull(),
     });
-    drizzle(sqlite).update(targetsTable).set({ slotCount: 4 }).run();
+    drizzle(sqlite).update(targetsTable).set({ slotCount: 5 }).run();
     const busy = testEntityId('sbxi', 'host-loss-busy');
     const sandboxes = [
       [testEntityId('sbxi', 'host-loss-alloc'), 'allocating', 'allocating', 'accepting'],

@@ -15,10 +15,14 @@ import { Hono } from 'hono';
 import { describe, expect, it, onTestFinished } from 'vitest';
 import { createApp, prepareNanoHostOwner } from '../app.js';
 import type { AuthVariables } from '../auth/middleware.js';
+import { registerNanoHostTransportAdmissionRoutes } from '../auth/nanohost-transport-admission.js';
+import transportRevision from '../auth/nanohost-transport-revision.json' with { type: 'json' };
 import {
   createNanoHostTransportSessionAuthority,
   readNanoHostPhysicalConnectionContext,
 } from '../auth/nanohost-transport-session.js';
+import { createOpenKitAccessTokenSecret } from '../auth/nanohost-transport-token.js';
+import { enrollNanoHostTransportIdentity } from '../auth/nanohost-transport-token-store.js';
 import { ProviderRegistry } from '../providers/registry.js';
 import { createSchedulerAdmissionEntry } from '../scheduler-records.js';
 import { FileStorageAdmission } from '../storage/artifacts/file-admission.js';
@@ -195,8 +199,17 @@ async function createTransportWitnessFixture() {
     identityId: 'nanohost-s6',
     targetId: 'nanohost-s6',
   };
-  let authority = createNanoHostTransportSessionAuthority();
-  let dispatch = createNanoHostSessionDispatch({
+  const transportCredential = await enrollNanoHostTransportIdentity(nativeStorage.value, {
+    deploymentId: target.deploymentId,
+    expiresAt: '2999-01-01T00:00:00.000Z',
+    now: new Date('2026-07-15T00:00:00.000Z'),
+    ownerNanoHostIdentityId: target.identityId,
+    responsibleServerAdminActorId: FIXTURE_LOCAL_USER_ID,
+    secret: createOpenKitAccessTokenSecret(),
+    tokenId: testEntityId('nhtok', 's6_transport'),
+  });
+  const authority = createNanoHostTransportSessionAuthority();
+  const dispatch = createNanoHostSessionDispatch({
     coreDb,
     nativeStorage,
     sessionAuthority: authority,
@@ -209,13 +222,9 @@ async function createTransportWitnessFixture() {
   let client: ReturnType<typeof connectHttp2>;
 
   const server = createHttp2Server((request, response) => {
-    if (!physical) {
-      physical = readNanoHostPhysicalConnectionContext(request)!;
-      authority.admit({
-        connectionGeneration: generation,
-        identityId: target.identityId,
-        physicalConnection: physical,
-      });
+    const connection = readNanoHostPhysicalConnectionContext(request);
+    if (request.url === '/api/nanohost/transport/session/admit' && connection) {
+      physical = connection;
     }
     void listener(request, response);
   });
@@ -226,8 +235,9 @@ async function createTransportWitnessFixture() {
   const origin = `http://127.0.0.1:${address.port}`;
 
   onTestFinished(async () => {
-    client?.destroy();
     releaseAck?.();
+    await authority.closeAllPhysicalConnections();
+    client?.destroy();
     if (server.listening) {
       server.close();
       await once(server, 'close');
@@ -235,49 +245,48 @@ async function createTransportWitnessFixture() {
     await disposeTestStore(dataRoot, coreDb);
   });
 
-  const post = async (path: string, body: unknown, conn = client) => {
+  const post = async (
+    path: string,
+    body: unknown,
+    headers: Record<string, string> = {},
+    conn = client
+  ) => {
     const stream = conn.request({
       ':method': 'POST',
       ':path': path,
       'content-type': 'application/json',
+      ...headers,
     });
     const response = once(stream, 'response');
     stream.end(JSON.stringify(body));
-    const [headers] = await response;
+    const [responseHeaders] = await response;
     const chunks: Buffer[] = [];
     for await (const chunk of stream) chunks.push(Buffer.from(chunk));
-    return { status: headers[':status'], body: Buffer.concat(chunks).toString() };
+    return { status: responseHeaders[':status'], body: Buffer.concat(chunks).toString() };
   };
 
-  async function allocateGeneration() {
-    const allocated = await transitionAdmittedNanoHostRuntimeTarget(nativeStorage.value, {
-      kind: 'allocate',
-      ...target,
-      observedAt: new Date().toISOString(),
-    });
-    if (allocated.state !== 'ready' || !allocated.value) {
-      throw new Error('Failed to allocate RuntimeTarget generation.');
-    }
-    return allocated.value.connectionGeneration;
-  }
+  const closeCurrentConnection = async () => {
+    const closing = physical;
+    if (closing) await authority.closePhysicalConnection(closing);
+    client?.destroy();
+    physical = undefined;
+  };
 
   const deletePath = '/api/nanohost/transport/effects/sandbox.delete';
   const boot = async (physicalEpoch = HEPOCH_ONE) => {
-    client?.destroy();
+    await closeCurrentConnection();
     releaseAck?.();
     heldAck = undefined;
-    authority = createNanoHostTransportSessionAuthority();
-    dispatch = createNanoHostSessionDispatch({
-      coreDb,
-      nativeStorage,
-      sessionAuthority: authority,
-    });
-    physical = undefined;
-    generation = await allocateGeneration();
     const app = new Hono<{ Variables: AuthVariables }>();
     app.use(`${deletePath}/result`, async (_context, next) => {
       await next();
       if (heldAck) await heldAck;
+    });
+    registerNanoHostTransportAdmissionRoutes({
+      app,
+      coreDb,
+      nativeStorage,
+      sessionAuthority: authority,
     });
     registerNanoHostSessionSemanticRoutes({
       releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
@@ -290,6 +299,20 @@ async function createTransportWitnessFixture() {
     registerNanoHostSessionEffectRoutes({ app, dispatch });
     listener = getRequestListener(app.fetch);
     client = connectHttp2(origin);
+    const admitted = await post(
+      '/api/nanohost/transport/session/admit',
+      {},
+      {
+        authorization: `Bearer ${transportCredential.secret}`,
+        'x-openkit-nanohost-transport-revision': String(transportRevision),
+      }
+    );
+    expect(admitted.status, `NanoHost admission refused: ${admitted.body}`).toBe(200);
+    const admission = JSON.parse(admitted.body) as { connectionGeneration?: unknown };
+    if (typeof admission.connectionGeneration !== 'number') {
+      throw new Error('NanoHost admission returned no connection generation.');
+    }
+    generation = admission.connectionGeneration;
     return post(
       '/api/nanohost/transport/session/readiness',
       testNanoHostReadiness(physicalEpoch, generation, TEST_CREATE_RECEIPT_STORE_ID)
@@ -416,15 +439,7 @@ async function createTransportWitnessFixture() {
       });
     },
     async successor(physicalEpoch: string) {
-      await authority.closePhysicalConnection(physical!);
-      client.destroy();
-      physical = undefined;
-      generation = await allocateGeneration();
-      client = connectHttp2(origin);
-      return post(
-        '/api/nanohost/transport/session/readiness',
-        testNanoHostReadiness(physicalEpoch, generation, TEST_CREATE_RECEIPT_STORE_ID)
-      );
+      return boot(physicalEpoch);
     },
     holdNextDeleteResultAck(payload: unknown) {
       heldAck = new Promise<void>((resolve) => {
@@ -547,14 +562,6 @@ describe('S6 incarnation ownership, transport recovery, and capacity-one witness
     const polled = await fixture.post(fixture.deletePath, {});
     expect(polled.status).toBe(200);
 
-    if (loss === 'expired lease') {
-      const expired = await transitionAdmittedNanoHostRuntimeTarget(fixture.nativeStorage.value, {
-        kind: 'lease-expired',
-        targetId: fixture.target.targetId,
-        observedAt: new Date(Date.now() + 300_000).toISOString(),
-      });
-      expect(expired).toMatchObject({ state: 'ready', value: { ready: false } });
-    }
     // S6 Card C + W9: a bare historical `{state: "deleted"}` without proofKind (`exact` | `epoch-fenced`)
     // and canonical scope must NOT be accepted as a positive physical stop proof.
     const bareDeletedReply = {
@@ -585,6 +592,16 @@ describe('S6 incarnation ownership, transport recovery, and capacity-one witness
         });
         expect(expired).toMatchObject({ state: 'ready', value: { ready: false } });
       }
+      const original = {
+        deploymentId: fixture.target.deploymentId,
+        runtimeTargetId: fixture.target.targetId,
+        physicalEpoch: HEPOCH_ONE,
+        minimumGeneration: firstGeneration,
+      };
+      expect(
+        readAppliedNanoHostPhysicalEpochFence(fixture.coreDb, original, null),
+        'the original Epoch must have no successor proof before the close is published'
+      ).toBeNull();
       // S6 Card C + W9: advance from E1 to E2 using canonical `hepoch_<uuidv7>` on authenticated readiness.
       const e2Readiness = await fixture.successor(HEPOCH_TWO);
       expect(
@@ -601,12 +618,6 @@ describe('S6 incarnation ownership, transport recovery, and capacity-one witness
         getWorkerBackendSession({ sqlite }, fixture.leaseId)
       );
       expect(sessionAfter?.state).toBe('cleanup-pending');
-      const original = {
-        deploymentId: fixture.target.deploymentId,
-        runtimeTargetId: fixture.target.targetId,
-        physicalEpoch: HEPOCH_ONE,
-        minimumGeneration: firstGeneration,
-      };
       const fence = readAppliedNanoHostPhysicalEpochFence(fixture.coreDb, original, null);
       expect(fence).toEqual({
         coveredGeneration: firstGeneration,
