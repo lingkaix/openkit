@@ -21,6 +21,7 @@ Runtime provenance declarations are checked before capture creation or native wo
 ## Runtime Protocols
 
 Each adapter reaches its runtime through that runtime's own primary interface: Codex app-server, OpenCode server and Pi natively, dsh through its official ACP interface. Do not put an ACP bridge in front of a runtime whose primary interface is not ACP. `src/adapters/acp-v2.ts` names the ACP v2 features and the Worker guarantees outside ACP that every adapter is measured against, and gives the shape of a future generic ACP v2 driver, which has no implementation yet. Read it, the resident contract and the production registry in `src/adapter-registry.ts`, and the [Harness Protocols decision](../../docs/decisions/20261212-harness_protocols.md) before you add an adapter or change how one talks to its runtime.
+- See the [ACP v2 profiles](src/adapters/acp-v2-profiles.ts) for measured capabilities, losses and open questions for each adapter, including the unregistered dsh adapter.
 
 ## Incarnation Contract
 
