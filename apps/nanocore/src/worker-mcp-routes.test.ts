@@ -209,10 +209,10 @@ import {
   DEMO_WORKSPACE_ID,
 } from './test-support/demo-store.js';
 import { testEntityId } from './test-support/entity-ids.js';
-import { testNanoHostReadiness } from './test-support/nanohost-readiness.js';
 import { recordTestExecutionAttempt } from './test-support/execution-attempt.js';
 import { ensureLocalUser } from './test-support/local-user.js';
 import { createMcpHttpStub } from './test-support/mcp-http-stub.js';
+import { testNanoHostReadiness } from './test-support/nanohost-readiness.js';
 import { submitTestNanoHostWorkerLease } from './test-support/nanohost-worker-lease.js';
 import {
   admitTestNativeEnvironmentForRoot,
@@ -225,6 +225,7 @@ import {
 import { operationRequest } from './test-support/operation-request.js';
 import { resolveAgentEnvironmentPackage } from './test-support/prepared-agent-environment.js';
 import { openTestNativeWorkspace } from './test-support/store.js';
+import { recordWorkspaceOwnerMembership } from './test-support/workspace-membership.js';
 import { createVaultGrant, narrowVaultGrant, revokeVaultGrant } from './vault/vault-grants.js';
 import { createVaultReference } from './vault/vault-references.js';
 import { createVaultUnlockState } from './vault/vault-unlock-state.js';
@@ -233,7 +234,6 @@ import {
   registerWorkerMcpRoutes,
   reviewCapturedMcpPolicy,
 } from './worker-mcp-routes.js';
-import { recordWorkspaceOwnerMembership } from './test-support/workspace-membership.js';
 import { resolveWorkspaceMembershipRelation } from './workspace-sharing.js';
 
 /** Supplies the MCP fixture's selected Worker and original request to the native command owner. */
@@ -5110,113 +5110,13 @@ describe('worker MCP routes', () => {
           workspaceIds: [],
         });
         const secondRequestId = '0190f4c8-0000-7000-8000-000000000742';
-        const secondTriggerActor = { kind: 'user' as const, id: user.id };
-        const secondInput = 'Call MCP as admin';
-        const secondTurnId = deriveEntityId('tu', [
-          JSON.stringify(secondTriggerActor),
-          workspaceId,
-          threadId,
-          secondRequestId,
-          null,
-        ]);
-        const secondEntry = await createTestQueueEntry(coreDb, {
-          backendId: 'nanohost',
-          credentialRef: { kind: 'token', id: fresh.tokenId },
-          queueEntryId: `queue_${secondTurnId}`,
-          requestId: secondRequestId,
-          requestedAgentId: setup.manifest.id,
-          serverAdminTokenId: fresh.tokenId,
-          text: secondInput,
-          threadId,
-          triggerActor: secondTriggerActor,
-          turnId: secondTurnId,
-          workspaceCwd: null,
-          workspaceId,
-          workspaceRoots: [],
-        });
-        const { turn: secondTurn } = await createNativeCommandTurn(
-          store,
-          { requestId: secondRequestId, agentId: setup.manifest.id },
-          workspaceId,
-          threadId,
-          secondInput,
-          secondTriggerActor,
-          runtimeConfig.version,
-          {
-            agentId: setup.manifest.id,
-            agentSessionId: environmentPackage.scope.agentSessionId,
-            executorKind: 'worker',
-            status: 'running',
-            turnId: secondTurnId,
-          }
-        );
+        const secondStart = await task(fresh.secret, secondRequestId);
+        expect(secondStart.status, await secondStart.clone().text()).toBe(202);
+        const secondTurn = StartTaskModeResponseSchema.parse(await secondStart.json()).turn;
         expect(secondTurn.id).not.toBe(turn.id);
-        expect(secondEntry.turnId).toBe(secondTurn.id);
-        const firstUserMessage = store
-          .getTurnById(turn.id)
-          .items.find((item) => item.id === deriveEntityId('it', ['task-user', turn.id]));
-        if (
-          firstUserMessage?.type !== 'user-message' ||
-          firstUserMessage.status !== 'completed' ||
-          firstUserMessage.completedAt === null
-        )
-          throw new Error('The first Turn has no completed user message.');
-        await store.createItem({
-          actor: firstUserMessage.actor,
-          completedAt: firstUserMessage.completedAt,
-          createdAt: firstUserMessage.createdAt,
-          id: deriveEntityId('it', ['task-user', secondTurn.id]),
-          owner: firstUserMessage.owner,
-          status: 'completed',
-          // This admission stores the same request text. The first published Item is the expanded worker request.
-          text: secondInput,
-          threadId: firstUserMessage.threadId,
-          turnId: secondTurn.id,
-          type: 'user-message',
-        });
-        const secondEnvironmentPackage = await resolveAgentEnvironmentPackage({
-          agentSessionId: environmentPackage.scope.agentSessionId,
-          agentSetup: setup,
-          backend: { kind: 'openshell' },
-          captureCoverage: { scope: 'server', value: 'off' },
-          createdAt: new Date().toISOString(),
-          requestId: secondRequestId,
-          triggerActor: secondTriggerActor,
-          turn: secondTurn,
-          workspaceCwd: null,
-          workspaceMcpServerCatalog: catalog,
-          workspaceRoots: [],
-        });
-        await recordAgentEnvironmentPackageSnapshot(workspaceDb, {
-          environmentPackage: secondEnvironmentPackage,
-          createdAt: secondEnvironmentPackage.createdAt,
-        });
-        const secondRegistration = native.workerControlGateway.registerSession(
-          secondEnvironmentPackage,
-          { sandboxBindingRef: `binding_${secondTurn.id}` }
-        );
-        const readyTarget = readAdmittedTestNanoHost(coreDb, (sqlite) => {
-          const original = getWorkerBackendSession({ sqlite }, firstAttempt!.attemptId);
-          return original && getNanoHostRuntimeTarget({ sqlite }, original.runtimeTargetId);
-        });
-        if (!readyTarget) throw new Error('Original MCP RuntimeTarget is unavailable.');
-        const submittedSecond = submitTestNanoHostWorkerLease(
-          coreDb,
-          secondEntry,
-          `binding_${secondTurn.id}`,
-          secondRegistration,
-          { attemptId: testEntityId('attempt', `lease_${secondTurn.id}`), readyTarget }
-        );
-        expect(
-          acceptSchedulerExecutionObservation(coreDb, {
-            ...schedulerExecutionCorrelation(submittedSecond),
-            disposition: 'accepted',
-            execution: 'running',
-            fenceRef: null,
-            outcomeRef: null,
-          })?.disposition
-        ).toBe('accepted');
-        native.executor.capabilityToken = secondRegistration.workerCapabilityToken;
+        // Let the current producer bind the second attempt and package through T1.
+        await native.executionFor(secondTurn.id).launched.promise;
+        await native.waitForStartup(secondTurn.id);
         const secondPackage = native.workerControlGateway.authenticatePackageToken(
           `Bearer ${native.executor.capabilityToken}`,
           { tokenFamily: 'capability' }

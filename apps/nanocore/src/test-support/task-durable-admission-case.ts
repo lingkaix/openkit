@@ -31,7 +31,9 @@ import {
   shutdownControlStoreWorkerClient,
 } from '../storage/control-store-worker-client.js';
 import { openCoreDb, openWorkspaceDb } from '../storage/db.js';
+import { readDurableOriginalCommitByKey } from '../storage/lifecycle-commit-p03.js';
 import { applyMigrations } from '../storage/migrate.js';
+import { readAdmittedTaskForTurn } from '../storage/workspace-task-native.js';
 import {
   createTestAgentSetup,
   createTestGatewayConfig,
@@ -660,8 +662,15 @@ export async function assertTaskDurableAdmissionResponse({
         workerThreadId,
         turnId
       );
-      if (entry === 'closeout-failure') expect(checkpoint?.stage).toBe('completed');
-      else expect(checkpoint).toBeNull();
+      if (entry === 'closeout-failure') {
+        // The Turn is sealed, but the original Task has not finished release.
+        const task = readAdmittedTaskForTurn(workspaceDb.sqlite, workspaceDb.workspaceId, turnId);
+        expect(task).toMatchObject({ state: 'Stopping' });
+        expect(
+          readDurableOriginalCommitByKey(workspaceDb.sqlite, `task-terminal:${task!.taskId}`)
+        ).toBeNull();
+        expect(checkpoint).toEqual(executor.checkpointAtLaunch);
+      } else expect(checkpoint).toBeNull();
     } finally {
       workspaceDb.sqlite.close();
     }
