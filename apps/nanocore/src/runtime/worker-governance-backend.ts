@@ -244,6 +244,11 @@ export interface WorkerGovernanceBackendSessionIdentity {
   readonly transientProviderInstanceId: string | null;
 }
 
+export interface SandboxTurnWorkspaceAdmission {
+  readonly assertRunning: (participantId?: string) => void;
+  readonly recordSession: (digest: string) => Promise<void>;
+}
+
 /** Exact product and desired-runtime inputs for AgentSession continuity inspection or close. */
 export interface WorkerGovernanceAgentSessionContinuityInput {
   /** AgentSession identity on the newly acquired admission lease during post-dispatch commit. */
@@ -1282,7 +1287,10 @@ export interface WorkerGovernanceBackend extends ExecutionBackend {
   prepareLaunch(
     materialization: WorkerGovernanceMaterializationRecord,
     workspaceDb: WorkspaceDb,
-    deliverRuntimeFiles?: () => Promise<void>
+    deliverRuntimeFiles?: () => Promise<void>,
+    admitSandboxTurn?: (
+      reservation: import('../storage/sandbox-turn-admission-codecs.js').SandboxTurnAdmission
+    ) => Promise<SandboxTurnWorkspaceAdmission>
   ): Promise<void>;
 
   /**

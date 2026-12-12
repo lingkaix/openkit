@@ -35,6 +35,7 @@ import { readDurableOriginalCommitByKey } from '../storage/lifecycle-commit-p03.
 import { requireNanoHostObservation } from '../storage/nanohost-observation.js';
 import type { NanoHostWorkspaceCleanupProof } from '../storage/nanohost-recovery-codecs.js';
 import {
+  type bindIdleParticipantInTransaction,
   closeSandboxParticipantInTransaction,
   type JoinSandboxParticipantInput,
   withdrawOrContradictP3InspectionInTransaction,
@@ -43,9 +44,18 @@ import {
   beginSandboxStopInTransaction,
   completeSandboxStopAtomicInTransaction,
 } from '../storage/sandbox-stop-atomic.js';
+import {
+  readIdleParticipantForRun,
+  readOriginalSandboxTurnAdmission,
+  readSandboxTurnAdmission,
+  recordSandboxTurnAdmission,
+  recordSandboxTurnSession,
+} from '../storage/sandbox-turn-admission.js';
+import type { SandboxTurnAdmission } from '../storage/sandbox-turn-admission-codecs.js';
 
 /** Worker-injected SandboxParticipant & P3 slot owner callbacks (keeps P08 native writers Worker-only). */
 export interface NanoHostParticipantOwner {
+  readonly bindParticipant?: typeof bindIdleParticipantInTransaction;
   readonly joinParticipant: (
     sqlite: Database.Database,
     input: JoinSandboxParticipantInput
@@ -577,6 +587,12 @@ export interface PrepareNanoHostHarnessOperationInput {
 
 /** Input for queueing one fixed Harness operation. */
 export interface QueueNanoHostHarnessOperationInput {
+  readonly runAdmission?:
+    | {
+        readonly phase: 'reserve' | 'publish';
+        readonly original: SandboxTurnAdmission;
+      }
+    | undefined;
   readonly participantClaim?:
     | {
         readonly attemptId: string;
@@ -1599,6 +1615,31 @@ export function queueNanoHostHarnessOperation(
 
   try {
     const harness = requireHarness(owner, input.harnessInstanceId);
+    const run = input.runAdmission;
+    if (run?.phase === 'reserve') {
+      const { original } = run;
+      const { command } = input.prepared;
+      const resume = command.body.resume as { readonly digest?: string } | null | undefined;
+      if (
+        !owner.sqlite.inTransaction ||
+        original.operationId !== command.operationId ||
+        original.sequence !== command.sequence ||
+        original.harnessInstanceId !== harness.harness_instance_id ||
+        original.incarnationId !== harness.sandbox_runtime_id ||
+        original.harnessKind !== harness.adapter_id ||
+        original.bindingId !== command.body.agentSessionRuntimeBindingId ||
+        input.operation !== (original.kind === 'join' ? 'session.open' : 'session.inspect') ||
+        (original.kind === 'join' &&
+          original.requestedSession !== null &&
+          (!resume?.digest || original.requestedSession !== `sha256:${resume.digest}`)) ||
+        !input.participantClaim ||
+        input.participantClaim.attemptId !== original.attemptId ||
+        commandInputHash({ body: command.body, participantClaim: input.participantClaim }) !==
+          original.claimDigest
+      )
+        throw new Error('Participant run reservation has a different claim specification.');
+      if (readOriginalSandboxTurnAdmission(owner.sqlite, original)) return command.sequence;
+    }
     if (
       isNanoHostHarnessIngressClosed(coreDb, owner, input.harnessInstanceId, {
         operation: input.operation,
@@ -1636,7 +1677,42 @@ export function queueNanoHostHarnessOperation(
         'NanoHost Harness prepared identity conflicts with current binding or sequence.'
       );
     }
-    if (input.participantClaim) {
+    if (run) {
+      const { original } = run;
+      if (
+        !owner.sqlite.inTransaction ||
+        original.operationId !== command.operationId ||
+        original.sequence !== command.sequence ||
+        original.harnessInstanceId !== harness.harness_instance_id ||
+        original.incarnationId !== harness.sandbox_runtime_id ||
+        original.bindingId !== command.body.agentSessionRuntimeBindingId ||
+        input.operation !== (original.kind === 'join' ? 'session.open' : 'session.inspect')
+      )
+        throw new Error('Participant run does not match the prepared operation.');
+      if (run.phase === 'reserve') {
+        if (
+          !input.participantClaim ||
+          Date.parse(original.deadlineAt) <= Date.parse(input.timestamp)
+        )
+          throw new Error('Participant run reservation expired before admission.');
+        const participantId = claimRc2SandboxParticipant(
+          coreDb,
+          owner,
+          harness,
+          command,
+          input.participantClaim,
+          input.timestamp,
+          participantOwner,
+          original
+        );
+        recordSandboxTurnAdmission(owner.sqlite, original, participantId, input.timestamp);
+        if (!readSandboxTurnAdmission(owner.sqlite, original))
+          throw new Error('Participant reservation does not own its unique live harness.');
+        return command.sequence;
+      }
+      if (!readSandboxTurnAdmission(owner.sqlite, original) || input.participantClaim)
+        throw new Error('Harness launch has no retained participant run reservation.');
+    } else if (input.participantClaim) {
       if (input.operation !== 'session.open' || !owner.sqlite.inTransaction)
         throw new Error('Participant claim requires the original Native launch transaction.');
       claimRc2SandboxParticipant(
@@ -1683,9 +1759,14 @@ function claimRc2SandboxParticipant(
   command: NanoHostHarnessCommand,
   claim: NonNullable<QueueNanoHostHarnessOperationInput['participantClaim']>,
   timestamp: string,
-  participantOwner?: NanoHostParticipantOwner
-): void {
-  const attempt = requireSchedulerExecutionAttempt(coreDb, claim.attemptId);
+  participantOwner?: NanoHostParticipantOwner,
+  run?: SandboxTurnAdmission
+): string {
+  const attempt = requireSchedulerExecutionAttempt(
+    coreDb,
+    claim.attemptId,
+    run ? 'runtime.launch' : undefined
+  );
   const backend = getWorkerBackendSession(owner, attempt.attemptId);
   const incarnationId = harness.sandbox_runtime_id;
   const workspace = readWorkspaceLifecycle(coreDb.sqlite, attempt.workspaceId);
@@ -1706,6 +1787,11 @@ function claimRc2SandboxParticipant(
     workspace?.state !== 'active' ||
     workspace.generation === null ||
     (claim.task && claim.task.dbGeneration !== workspace.generation) ||
+    (run &&
+      (run.workspaceId !== attempt.workspaceId ||
+        run.threadId !== attempt.threadId ||
+        run.turnId !== attempt.turnId ||
+        run.dbGeneration !== workspace.generation)) ||
     typeof bindingId !== 'string'
   )
     throw new Error('Participant claim has no exact live launch authority.');
@@ -1794,6 +1880,29 @@ function claimRc2SandboxParticipant(
     )
   )
     throw new Error('Participant claim has no matching admitted package work slot.');
+  if (run?.kind === 'bind') {
+    const idle = readIdleParticipantForRun(owner.sqlite, run);
+    if (
+      !participantOwner?.bindParticipant ||
+      !idle ||
+      requireSchedulerExecutionAttempt(coreDb, idle.attemptId).phase !== 'closed' ||
+      getWorkerBackendSession(owner, idle.attemptId)?.state !== 'cleaned'
+    )
+      throw new Error('Participant BIND requires its exact idle predecessor.');
+    participantOwner.bindParticipant(owner.sqlite, {
+      workspaceId: run.workspaceId,
+      dbGeneration: run.dbGeneration,
+      sandboxRuntimeId: incarnationId,
+      participantId: idle.participantId,
+      turnId: run.turnId,
+      runOccurrenceId: run.attemptId,
+      attemptId: run.attemptId,
+      harnessSequence: run.sequence,
+      ...(claim.task ? { task: claim.task } : {}),
+      timestamp,
+    });
+    return idle.participantId;
+  }
   const participantId = allocateEntityId('sp');
   // Locator only. No process group or guest-supplied PID is accepted as an observation.
   const locator = `pg-${sha256CanonicalJson([placement.originalEpoch, incarnationId, participantId])}`;
@@ -1832,6 +1941,7 @@ function claimRc2SandboxParticipant(
     harnessSequence: command.sequence,
     timestamp,
   });
+  return participantId;
 }
 
 /** Reads the charged original for an exact rc2 launch or same-participant Turn. */
@@ -2609,6 +2719,22 @@ export function settleNanoHostHarnessOperation(
         timestamp: input.timestamp,
       });
       if (settledOutcome === 'replayed') return 'replayed';
+      const digest = input.result.body.nativeHandleDigest;
+      if (
+        lateSuccess &&
+        !preBindReceipt &&
+        (harness.operation === 'session.open' || harness.operation === 'session.inspect') &&
+        typeof commandBody.agentSessionRuntimeBindingId === 'string' &&
+        input.result.body.nativeHandleState === 'ready' &&
+        typeof digest === 'string'
+      )
+        recordSandboxTurnSession(owner.sqlite, {
+          harnessInstanceId: harness.harness_instance_id,
+          bindingId: commandBody.agentSessionRuntimeBindingId,
+          digest,
+          resultFingerprint: sha256Hex(resultJson),
+          timestamp: input.timestamp,
+        });
     }
   } catch (error) {
     throw error;

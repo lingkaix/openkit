@@ -399,11 +399,13 @@ export async function startTurn(input: StartTurnInput): Promise<TurnHandle> {
         ...(input.turnId ? { turnId: input.turnId } : {}),
         agentId: selectedAgent.id,
         executorKind: 'worker',
+        ...(input.turnExecutor.usesSandboxTurnAdmission ? { status: 'pending' as const } : {}),
         ...(input.commandReceipt ? { commandReceipt: input.commandReceipt } : {}),
         ...(reasoningEffort !== undefined ? { reasoningEffort } : {}),
       }
     ));
-  if (existing && !continuing) await input.store.updateTurn(turn.id, { status: 'running' });
+  if (existing && !continuing && !input.turnExecutor.usesSandboxTurnAdmission)
+    await input.store.updateTurn(turn.id, { status: 'running' });
   let agentSetupRecordId: string | null = null;
   if (continuing) agentSetupRecordId = `ras_${turn.id}`;
   else if (agentSetupResult.setup && input.agentSetupLedger) {

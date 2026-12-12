@@ -47,6 +47,7 @@ import {
 import { assertControlProductWriter } from '../storage/control-store-product-records.js';
 import type { CoreDb, WorkspaceDb } from '../storage/db.js';
 import { readDataRootLayoutMarker } from '../storage/fs-layout.js';
+import { SandboxTurnAdmissionSchema } from '../storage/sandbox-turn-admission-codecs.js';
 import {
   type StorageDecision,
   type StorageReceiptLookup,
@@ -546,6 +547,15 @@ export function decodeExecutionJournalSpan(value: unknown): ExecutionJournalSpan
 /** Closed native transport for the existing journal owner; decimal JSON preserves exact typed integers. */
 export const ControlExecutionJournalInputSchema = z.discriminatedUnion('kind', [
   z.strictObject({
+    kind: z.literal('admit-sandbox-turn'),
+    reservation: SandboxTurnAdmissionSchema,
+  }),
+  z.strictObject({
+    kind: z.literal('record-sandbox-turn-session'),
+    reservation: SandboxTurnAdmissionSchema,
+    digest: z.string().regex(/^[0-9a-f]{64}$/),
+  }),
+  z.strictObject({
     kind: z.literal('retain-original-create'),
     attemptId: z.string().min(1),
     turnId: z.string().min(1),
@@ -691,6 +701,8 @@ export function applyControlExecutionJournal(
   if (
     command.kind === 'retain-original-stop' ||
     command.kind === 'retain-original-create' ||
+    command.kind === 'admit-sandbox-turn' ||
+    command.kind === 'record-sandbox-turn-session' ||
     command.kind === 'task-retirement'
   )
     throw new Error('Guarded journal decision requires both admitted proof owners.');

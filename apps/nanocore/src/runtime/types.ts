@@ -145,6 +145,7 @@ export interface RuntimeCredentialWithdrawal {
 
 /** HTTP layer interface for executing and interrupting Turns. */
 export interface TurnExecutor {
+  readonly usesSandboxTurnAdmission?: boolean;
   /** Reads actual support/pin and live ownership without preparing an operation or reserving a slot. */
   readSteerAvailability?(store: FsStore, target: TaskSteerRunTarget): TaskSteerAvailability;
   /** Uses the existing private slot for qualified native same-Turn input; absence is unsupported. */

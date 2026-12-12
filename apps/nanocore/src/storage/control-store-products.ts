@@ -12,6 +12,7 @@ import {
   readRetainedV1,
   responsibleUserIdForActor,
   SseEventEnvelopeSchema,
+  type Thread,
   UserIdSchema,
   verifyLifecycleGate,
   WorkOwnerSchema,
@@ -87,7 +88,7 @@ import {
 import { StoredTurnV1Schema } from './retained-work-metadata-v1.js';
 import { assertServerTurnEventLineage } from './server-turn-event-lineage.js';
 import { serverWorkUnavailable } from './server-work-command.js';
-import { threadSegmentUsage } from './thread-segmentation.js';
+import { threadSegmentHistory, threadSegmentUsage } from './thread-segmentation.js';
 import type { WorkLifecycleOwner, WorkTurnLifecycleEdgeId } from './work-lifecycle-native.js';
 import {
   claimWorkspaceAgentTurn,
@@ -333,6 +334,11 @@ function checkReplacement(
 
 /** Supplied only by the admitting Workspace owner, never by a generic product packet. */
 type InitialWorkspaceAgentScope = WorkspaceAgentAdmission;
+type WorkspaceAgentRequest = {
+  readonly kind: 'chat' | 'task';
+  readonly turnId: string;
+  readonly key: string;
+};
 
 /** Applies metadata in foreign-key order inside the worker's existing savepoint, without committing or publishing. */
 export function applyControlProducts(
@@ -342,7 +348,7 @@ export function applyControlProducts(
   entries: readonly PreparedControlEntry[],
   workOwner?: WorkLifecycleOwner,
   initialAgentScope?: InitialWorkspaceAgentScope,
-  taskRequest?: { readonly turnId: string; readonly key: string }
+  agentRequest?: WorkspaceAgentRequest
 ): void {
   applyProducts(
     sqlite,
@@ -352,7 +358,7 @@ export function applyControlProducts(
     undefined,
     workOwner,
     initialAgentScope,
-    taskRequest
+    agentRequest
   );
 }
 
@@ -467,7 +473,7 @@ function applyProducts(
   terminalTurnId?: string,
   workOwner?: WorkLifecycleOwner,
   initialAgentScope?: InitialWorkspaceAgentScope,
-  taskRequest?: { readonly turnId: string; readonly key: string }
+  agentRequest?: WorkspaceAgentRequest
 ): void {
   assertControlProductWriter(sqlite);
   if (
@@ -778,9 +784,30 @@ function applyProducts(
           if (input.requestedTurnState !== undefined) throw new ControlProductPreconditionError();
           delete replacement.lifecycleState;
           if (owner.kind === 'workspace') {
-            const requestKey = taskRequest?.turnId === id ? taskRequest.key : undefined;
+            const request = agentRequest?.turnId === id ? agentRequest : undefined;
+            const requestKey = request?.kind === 'task' ? request.key : undefined;
+            let chatAdmission: WorkspaceAgentAdmission | undefined;
+            if (
+              request?.kind === 'chat' &&
+              status === 'pending' &&
+              typeof record.agentId === 'string'
+            ) {
+              const readThread = (threadId: string) => {
+                const thread = readProduct(sqlite, owner, 'thread', threadId);
+                if (!thread) throw new ControlProductPreconditionError();
+                return thread.record as unknown as Thread;
+              };
+              const [mainThread] = threadSegmentHistory(readThread, readThread(threadId));
+              chatAdmission = {
+                threadId: mainThread!.id,
+                scopeKind: 'chat',
+                scopeRef: mainThread!.id,
+                originalKey: request.key,
+              };
+            }
             const admission =
               input.agentAdmission ??
+              chatAdmission ??
               (requestKey || input.taskAgentScope
                 ? taskAgentAdmission(
                     sqlite,
@@ -789,6 +816,9 @@ function applyProducts(
                     requestKey,
                     input.taskAgentScope === 'verified-goal' ? true : undefined
                   )
+                : undefined) ??
+              (status === 'pending' && input.taskAgentScope === 'linked-if-admitted'
+                ? taskAgentAdmission(sqlite, owner.workspaceId, threadId, id)
                 : undefined);
             if (admission) {
               if (status !== 'pending' && status !== 'running')

@@ -23,13 +23,19 @@
         "packages/app-api-schemas/**",
         "packages/config-schema/**",
         "packages/protocol/**",
-        "packages/worker-protocol/**"
+        "packages/worker-protocol/**",
+        "apps/nanocore/src/storage/sandbox-turn-admission-codecs.ts"
       ],
       "ports": [
         {
           "id": "P01",
           "path": "packages/protocol/src/contracts-port.ts",
           "exports": ["contractsPort"]
+        },
+        {
+          "id": "P45",
+          "path": "apps/nanocore/src/storage/sandbox-turn-admission-codecs.ts",
+          "exports": ["SandboxTurnAdmissionSchema", "SandboxTurnAdmission"]
         }
       ]
     },
@@ -457,7 +463,8 @@
         "apps/nanocore/src/storage/workspace-agent-native.ts",
         "apps/nanocore/src/storage/workspace-agent-transitions.ts",
         "apps/nanocore/src/storage/workspace-agent-bootstrap.ts",
-        "apps/nanocore/src/storage/workspace-task-native.ts"
+        "apps/nanocore/src/storage/workspace-task-native.ts",
+        "apps/nanocore/src/storage/work-turn-admission-read.ts"
       ],
       "ports": [
         {
@@ -501,6 +508,11 @@
           "id": "P41",
           "path": "apps/nanocore/src/storage/workspace-task-native.ts",
           "exports": ["hintTaskRetirement", "readWorkspaceTaskForTurn"]
+        },
+        {
+          "id": "P46",
+          "path": "apps/nanocore/src/storage/work-turn-admission-read.ts",
+          "exports": ["captureSandboxTurnRunningRead", "readQueuedSandboxTurn"]
         }
       ]
     },
@@ -689,7 +701,8 @@
         "apps/nanocore/src/storage/worker-storage-binding-native.ts",
         "apps/nanocore/src/storage/workspace-queue-inputs.ts",
         "apps/nanocore/src/storage/sandbox-participant-native.ts",
-        "apps/nanocore/src/storage/task-execution-census.ts"
+        "apps/nanocore/src/storage/task-execution-census.ts",
+        "apps/nanocore/src/storage/sandbox-turn-admission.ts"
       ],
       "ports": [
         {
@@ -711,7 +724,9 @@
             "readTaskRetirementAddressesForJ2",
             "readTaskRetirementAddressesForHarnessClose",
             "readTaskRetirementAddressesForSandboxStop",
-            "TaskRetirementAddress"
+            "TaskRetirementAddress",
+            "readSandboxTurnAdmission",
+            "readSandboxTurnSession"
           ]
         },
         {

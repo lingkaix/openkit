@@ -5,6 +5,8 @@ import { z } from 'zod';
 import { readDurableOriginalCommitByKey } from './lifecycle-commit-p03.js';
 import { controlExecutions } from './schema/execution-journal.js';
 
+export { readSandboxTurnAdmission, readSandboxTurnSession } from './sandbox-turn-admission.js';
+
 /** Reads exact Workspace execution owners named by already-admitted Task Turns. */
 export function readTaskWorkspaceExecutions(sqlite: Database.Database, turnIds: readonly string[]) {
   if (!turnIds.length) return [];
@@ -200,7 +202,10 @@ export function readTaskRetirementAddressesForSandboxStop(
     SELECT participant_id AS id FROM sandbox_participants
     WHERE sandbox_incarnation = ${incarnationId} AND task_id IS NOT NULL AND state = 'disposed'
   `);
-  return readTaskRetirementAddressesForJ2(native, members.map(({ id }) => id));
+  return readTaskRetirementAddressesForJ2(
+    native,
+    members.map(({ id }) => id)
+  );
 }
 
 /** Selects already-sealed Task addresses named by exact Native J2 originals, never by a retained Turn. */

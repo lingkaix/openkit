@@ -82,6 +82,7 @@ import {
   readWorkspaceLifecycle,
   type WorkspaceDb,
 } from '../storage/db.js';
+import { isControlWorkerCommitUnknown } from '../storage/lifecycle-commit-p03.js';
 import { createNanoHostCoreReads } from '../storage/nanohost-core-reads.js';
 import { requireNanoHostObservation } from '../storage/nanohost-observation.js';
 import {
@@ -103,8 +104,11 @@ import {
   type NativeThreadLogin,
   NativeThreadLoginSchema,
 } from '../storage/native-thread-login.js';
+import { readSandboxTurnAdmission } from '../storage/sandbox-turn-admission.js';
+import type { SandboxTurnAdmission } from '../storage/sandbox-turn-admission-codecs.js';
 import type { StorageResult } from '../storage/storage-owner.js';
 import { readWorkObservations } from '../storage/work-observations.js';
+import { readQueuedSandboxTurn } from '../storage/work-turn-admission-read.js';
 import {
   AgentSessionRecordSchema,
   assertCanonicalDirectory,
@@ -307,6 +311,7 @@ import {
 import { parseNanoHostImageInspection } from './worker-environment-runtime-effects.js';
 import type {
   NanoHostContextPackageImport,
+  SandboxTurnWorkspaceAdmission,
   WorkerGovernanceAgentSessionContinuityDisposition,
   WorkerGovernanceAgentSessionContinuityInput,
   WorkerGovernanceBackend,
@@ -864,6 +869,7 @@ function createNanoHostWorkerLifecycleRuntime(
 
 /** One materialized Turn awaiting operations on the shared private Harness. */
 interface NanoHostBackendTurnSession {
+  runAdmission?: SandboxTurnWorkspaceAdmission & { original: SandboxTurnAdmission };
   /** Reference-only Provider supply and actual live native proof; never restored as permission. */
   providerBindings: WorkerProviderCredentialBinding[];
   providerProtections: WorkerProviderProtectionProof[];
@@ -922,6 +928,7 @@ interface NanoHostBackendTurnSession {
 
 /** One process-local waiter for an exact durable private Harness operation. */
 interface PendingNanoHostHarnessOperation {
+  requiresTurnAdmission?: boolean;
   /** Exact durable sequence returned by enqueue; null while waiting for the command slot. */
   sequence: number | null;
   readonly operation: NanoHostHarnessOperation;
@@ -1710,6 +1717,12 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
     const mayLaunch = command.operation === 'turn.start' || command.operation === 'session.open';
     const requireCurrentCommand = () => {
       requireCurrentInvocation();
+      if (session?.runAdmission && (mayLaunch || pending.requiresTurnAdmission)) {
+        const { original, assertRunning } = session.runAdmission;
+        const proof = this.readNanoHost(({ sqlite }) => readSandboxTurnAdmission(sqlite, original));
+        if (!proof) throw new Error('Harness carriage lost its original participant run.');
+        assertRunning(proof.participantId);
+      }
       if (session && mayLaunch) {
         this.requireRc2ParticipantAdmission(session, true, prepared.command);
         this.workspaceCollectionIdentity(session, 'baseline');
@@ -1814,7 +1827,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
         throw new Error('NanoHost dispatched execution no longer has current resident admission.');
     };
     await this.afterWorkerControlAcknowledgement(requireCurrentCommand, signal);
-    if (mayLaunch) setLaunchCheck?.(requireCurrentCommand);
+    if (mayLaunch || pending.requiresTurnAdmission) setLaunchCheck?.(requireCurrentCommand);
     command = { ...command, body: journal.prepared.wireBody };
     if (command.operation === 'session.open' && session?.runtimeCredentialValues === null) {
       throw new Error('NanoHost AgentSession credential material is unavailable.');
@@ -7060,9 +7073,11 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
   public async prepareLaunch(
     materialization: WorkerGovernanceMaterializationRecord,
     workspaceDb: WorkspaceDb,
-    deliverRuntimeFiles?: () => Promise<void>
+    deliverRuntimeFiles?: () => Promise<void>,
+    admitSandboxTurn?: (reservation: SandboxTurnAdmission) => Promise<SandboxTurnWorkspaceAdmission>
   ): Promise<void> {
     const session = this.requireSession(materialization.packageSnapshotId);
+    const beforeRun = admitSandboxTurn ? { workspaceDb, admit: admitSandboxTurn } : undefined;
     this.assertProviderProtection(session);
     this.workspaceCollectionIdentity(session, 'baseline');
     const storage = this.readNanoHost((owner) =>
@@ -7186,18 +7201,24 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
           rejectionOutcome: 'unknown',
         },
         async () => {
-          const opened = await this.queueAndWaitForHarnessOperation(session, 'session.open', {
-            adapterId: session.sharedHarness.adapterId,
-            maxActiveTurns: session.sharedHarness.maxActiveTurns,
-            nativeEnvironment: session.environmentPackage.runtime.environment?.values,
-            agentSessionCompatibilityKey: session.agentSessionCompatibilityKey,
-            agentSessionId: session.environmentPackage.scope.agentSessionId,
-            agentSessionRuntimeBindingId: session.agentSessionRuntimeBindingId,
-            effectiveSetupGeneration: 1,
-            resume: session.nativeResume,
-            threadId: session.environmentPackage.scope.threadId,
-            workspaceId: session.environmentPackage.scope.workspaceId,
-          });
+          const opened = await this.queueAndWaitForHarnessOperation(
+            session,
+            'session.open',
+            {
+              adapterId: session.sharedHarness.adapterId,
+              maxActiveTurns: session.sharedHarness.maxActiveTurns,
+              nativeEnvironment: session.environmentPackage.runtime.environment?.values,
+              agentSessionCompatibilityKey: session.agentSessionCompatibilityKey,
+              agentSessionId: session.environmentPackage.scope.agentSessionId,
+              agentSessionRuntimeBindingId: session.agentSessionRuntimeBindingId,
+              effectiveSetupGeneration: 1,
+              resume: session.nativeResume,
+              threadId: session.environmentPackage.scope.threadId,
+              workspaceId: session.environmentPackage.scope.workspaceId,
+            },
+            undefined,
+            beforeRun
+          );
           // A resumed conversation proves the predecessor's exact handle at open; a new one may stay
           // pending until its first Turn creates the conversation.
           const openedReady =
@@ -7255,10 +7276,16 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
           rejectionOutcome: 'unknown',
         },
         async () => {
-          const inspected = await this.queueAndWaitForHarnessOperation(session, 'session.inspect', {
-            agentSessionId: session.environmentPackage.scope.agentSessionId,
-            agentSessionRuntimeBindingId: session.agentSessionRuntimeBindingId,
-          });
+          const inspected = await this.queueAndWaitForHarnessOperation(
+            session,
+            'session.inspect',
+            {
+              agentSessionId: session.environmentPackage.scope.agentSessionId,
+              agentSessionRuntimeBindingId: session.agentSessionRuntimeBindingId,
+            },
+            undefined,
+            beforeRun
+          );
           if (
             inspected.state !== 'open' ||
             inspected.cleanupState !== 'clean' ||
@@ -7267,6 +7294,8 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
           ) {
             throw new Error('NanoHost resident AgentSession is not ready for its next Turn.');
           }
+          if (binding!.nativeHandleDigest)
+            await session.runAdmission?.recordSession(binding!.nativeHandleDigest);
         }
       );
     }
@@ -8541,6 +8570,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       workSlotRef: packageWorkerStorageWorkSlotRef(session.environmentPackage),
       attachmentGeneration: session.sharedHarness.sandbox.workerStorageBinding.attachmentGeneration,
     });
+    await session.runAdmission?.recordSession(digest);
     session.acceptedProofUnrecorded = false;
   }
 
@@ -11427,7 +11457,11 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
     session: NanoHostBackendTurnSession,
     operation: NanoHostHarnessOperation,
     body: Readonly<Record<string, unknown>>,
-    steer?: { readonly target: TaskSteerTarget; readonly control: TaskSteerControl }
+    steer?: { readonly target: TaskSteerTarget; readonly control: TaskSteerControl },
+    beforeRun?: {
+      readonly workspaceDb: WorkspaceDb;
+      readonly admit: (reservation: SandboxTurnAdmission) => Promise<SandboxTurnWorkspaceAdmission>;
+    }
   ): Promise<Readonly<Record<string, unknown>>> {
     const harnessTurnLifecycle = this.harnessTurnLifecycle();
     const admittedUnixMs = Date.now();
@@ -11720,39 +11754,89 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
         )
           throw new Error('NanoHost original Harness allowance ended before queue publication.');
         const task =
-          operation === 'session.open'
+          operation === 'session.open' || beforeRun
             ? readWorkspaceTaskForTurn(this.coreDb.dataRoot, attempt.workspaceId, attempt.turnId)
             : null;
         if (task && task.state !== 'Active')
           throw new Error('Task ingress no longer admits its Harness operation.');
+        const participantClaim =
+          operation === 'session.open' || beforeRun
+            ? {
+                agentId: session.environmentPackage.agent.agentId,
+                attemptId: session.attemptId,
+                packageSnapshotId: session.environmentPackage.snapshotId,
+                exposureDigest: `sha256:${session.sharedHarness.sandbox.sandboxCompatibilityKey}`,
+                ...(task
+                  ? {
+                      task: {
+                        taskId: task.taskId,
+                        dbGeneration: task.dbGeneration,
+                        goalId: task.parent.kind === 'goal' ? task.parent.goalId : null,
+                      },
+                    }
+                  : {}),
+              }
+            : undefined;
+        const operationInput = {
+          prepared,
+          body,
+          harnessInstanceId: session.harnessInstanceId,
+          operation,
+          timestamp: new Date().toISOString(),
+        };
+        let original: SandboxTurnAdmission | undefined;
+        if (beforeRun) {
+          const selection = readQueuedSandboxTurn(beforeRun.workspaceDb.sqlite, attempt);
+          const workspace = readWorkspaceLifecycle(this.coreDb.sqlite, attempt.workspaceId);
+          if (!selection || workspace?.state !== 'active' || workspace.generation === null)
+            throw new Error('Sandbox run reservation requires its original Queued Turn.');
+          original = {
+            ...selection,
+            workspaceId: attempt.workspaceId,
+            dbGeneration: workspace.generation,
+            threadId: attempt.threadId,
+            turnId: attempt.turnId,
+            attemptId: attempt.attemptId,
+            incarnationId: session.sharedHarness.sandbox.sandboxRuntimeId,
+            harnessInstanceId: session.harnessInstanceId,
+            bindingId: session.agentSessionRuntimeBindingId,
+            harnessKind: session.sharedHarness.adapterId,
+            operationId: command.operationId,
+            sequence: command.sequence,
+            claimDigest: commandInputHash({ body: command.body, participantClaim }),
+            deadlineAt: new Date(pending.deadlineUnixMs).toISOString(),
+            kind: operation === 'session.open' ? 'join' : 'bind',
+          };
+          try {
+            await queueNanoHostHarnessOperation(
+              this.coreDb,
+              {
+                ...operationInput,
+                participantClaim,
+                runAdmission: { phase: 'reserve', original },
+              },
+              harnessTurnLifecycle
+            );
+          } catch (error) {
+            if (
+              !isControlWorkerCommitUnknown(error) ||
+              !this.readNanoHost(({ sqlite }) => readSandboxTurnAdmission(sqlite, original!))
+            )
+              throw error;
+          }
+          const workspaceAdmission = await beforeRun.admit(original);
+          session.runAdmission = { original, ...workspaceAdmission };
+          pending.requiresTurnAdmission = true;
+          workspaceAdmission.assertRunning();
+          pending.sequence = original.sequence;
+        }
         pending.sequence = await queueNanoHostHarnessOperation(
           this.coreDb,
           {
-            ...(operation === 'session.open'
-              ? {
-                  participantClaim: {
-                    agentId: session.environmentPackage.agent.agentId,
-                    attemptId: session.attemptId,
-                    packageSnapshotId: session.environmentPackage.snapshotId,
-                    // This is the actual admitted rc2 envelope, not proof of co-resident exposure.
-                    exposureDigest: `sha256:${session.sharedHarness.sandbox.sandboxCompatibilityKey}`,
-                    ...(task
-                      ? {
-                          task: {
-                            taskId: task.taskId,
-                            dbGeneration: task.dbGeneration,
-                            goalId: task.parent.kind === 'goal' ? task.parent.goalId : null,
-                          },
-                        }
-                      : {}),
-                  },
-                }
-              : {}),
-            prepared,
-            body,
-            harnessInstanceId: session.harnessInstanceId,
-            operation,
-            timestamp: new Date().toISOString(),
+            ...operationInput,
+            ...(original
+              ? { runAdmission: { phase: 'publish', original } as const }
+              : { participantClaim }),
           },
           harnessTurnLifecycle
         );

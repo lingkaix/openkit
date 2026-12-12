@@ -2,6 +2,7 @@ import { SandboxPhysicalStopResultSchema } from '@openkit/protocol';
 import { HarnessResultEnvelopeReaderSchema } from '@openkit/worker-protocol';
 import { z } from 'zod';
 import { NanoHostWorkspaceCleanupProofSchema } from './nanohost-recovery-codecs.js';
+import { SandboxTurnAdmissionSchema } from './sandbox-turn-admission-codecs.js';
 
 const identity = z.string().min(1);
 const timestamp = identity;
@@ -264,6 +265,12 @@ const harnessLifecycleInputSchema = z.discriminatedUnion('kind', [
   z
     .object({
       kind: z.literal('operation.queue'),
+      runAdmission: z
+        .strictObject({
+          phase: z.enum(['reserve', 'publish']),
+          original: SandboxTurnAdmissionSchema,
+        })
+        .optional(),
       participantClaim: z
         .strictObject({
           attemptId: identity,

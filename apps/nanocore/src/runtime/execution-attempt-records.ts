@@ -17,6 +17,7 @@ import {
   type CoreSchedulerQueueEntry,
   listQueuedSchedulerAdmissionEntries,
   requireSchedulerAdmissionEntry,
+  requireSchedulerExecutionAttemptAdmissionContext,
   schedulerAdmissionInputHash,
   transitionClaimedSchedulerAdmission,
 } from '../scheduler-records.js';
@@ -220,12 +221,24 @@ function recordLifecycle(
 /** Loads exact current authority and refuses unknown core values rather than guessing a phase. */
 export function requireSchedulerExecutionAttempt(
   coreDb: CoreDb,
-  attemptId: string
+  attemptId: string,
+  authority?: 'runtime.launch'
 ): SchedulerExecutionAttemptRecord {
-  return decodeAttempt(
+  const attempt = decodeAttempt(
     coreDb,
     coreDb.sqlite.prepare(`${attemptSelect} WHERE attempt.attempt_id = ?`).get(attemptId)
   );
+  if (authority) {
+    const admission = requireSchedulerExecutionAttemptAdmissionContext(coreDb, attemptId);
+    if (
+      attempt.phase !== 'open' ||
+      attempt.terminalCause !== null ||
+      admission.status !== 'admitted' ||
+      !currentSchedulerAdmissionWorkspaceAuthority(coreDb, admission, authority, true)
+    )
+      throw new ExecutionAttemptRefusal('Scheduler attempt no longer has launch authority.');
+  }
+  return attempt;
 }
 
 /**

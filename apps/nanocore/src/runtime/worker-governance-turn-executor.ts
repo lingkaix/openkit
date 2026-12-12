@@ -128,6 +128,7 @@ import {
   readWorkObservationTurnBinding,
   readWorkspaceObservationCutoff,
 } from '../storage/work-observations.js';
+import { captureSandboxTurnRunningRead } from '../storage/work-turn-admission-read.js';
 import { readWorkerFinalEvidenceOrNull } from '../storage/worker-control-final-status-codecs.js';
 import {
   AgentSessionRetainedStorageSchema,
@@ -1271,6 +1272,7 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
   private readonly backend: WorkerGovernanceBackend;
   /** Configured four-operation boundary; the executor retains its existing preparation and closeout responsibility. */
   public readonly executionBackend: import('./execution-backend.js').ExecutionBackend;
+  public readonly usesSandboxTurnAdmission: boolean;
   private readonly coreDb: CoreDb | null;
   private readonly readNanoHostEnvironment: NanoHostEnvironmentRead | undefined;
   private readonly admitNanoHostSubmission: AdmitNanoHostSubmission | undefined;
@@ -1321,6 +1323,7 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
     };
     this.coreDb = options.coreDb ?? null;
     this.readNanoHostEnvironment = options.readNanoHostEnvironment;
+    this.usesSandboxTurnAdmission = options.readNanoHostEnvironment !== undefined;
     this.admitNanoHostSubmission = options.admitNanoHostSubmission;
     this.commitNanoHostCloseout = options.commitNanoHostCloseout;
     this.cleanupPreparation = options.cleanupPreparation;
@@ -3955,14 +3958,9 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
             )
         );
       }
-      if (preparedWorkerContext && !turn.startedAt) {
-        throw new TurnStartValidationError(
-          'recovery_required',
-          'Worker Context Package requires one accepted Turn timestamp.',
-          409
-        );
-      }
-      const timestamp = preparedWorkerContext ? turn.startedAt! : this.currentTime();
+      const timestamp = preparedWorkerContext
+        ? (turn.startedAt ?? this.currentTime())
+        : this.currentTime();
       // Backend support is admitted from secret-free metadata before any Vault material leaves.
       const packageDiagnostics = await withLifecycleStageTelemetry(
         {
@@ -4165,6 +4163,7 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
       const launchContext = context;
       const launchCapabilities = backendCapabilities;
       const launchLifecycle = backendLifecycle;
+      let queuedInput: Awaited<ReturnType<FsStore['createItem']>> | null = null;
       /** Publishes the execution binding only after the backend's final no-effect capacity guards. */
       const publishMaterialization = async (identity?: WorkerGovernanceBackendSessionIdentity) => {
         preparedWorkerContext?.assertCurrentKnowledgeOverview();
@@ -4273,8 +4272,11 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
         journalAdmitted = true;
 
         if (userItem) {
-          await this.emitTurnStarted(store, launchPackage, requestId);
-          await this.emitItemCreatedAndCompleted(store, launchPackage, requestId, userItem);
+          if (this.usesSandboxTurnAdmission) queuedInput = userItem;
+          else {
+            await this.emitTurnStarted(store, launchPackage, requestId);
+            await this.emitItemCreatedAndCompleted(store, launchPackage, requestId, userItem);
+          }
         }
         await this.emitAgentSession(store, launchPackage, requestId, agentSession);
 
@@ -4550,9 +4552,71 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
         (recycle || !existingAgentSession) && runtimeFileCredentials.length > 0
           ? () => deliverPreparedBindings(runtimeFileCredentials)
           : undefined;
-      await (deliverRuntimeFiles
-        ? this.backend.prepareLaunch(materialization, workspaceDb, deliverRuntimeFiles)
-        : this.backend.prepareLaunch(materialization, workspaceDb));
+      await this.backend.prepareLaunch(
+        materialization,
+        workspaceDb,
+        deliverRuntimeFiles,
+        this.usesSandboxTurnAdmission
+          ? async (reservation) => {
+              if (!workspaceDb || reservation.attemptId !== executionAttempt.attemptId)
+                throw new Error('Sandbox reservation does not belong to this Worker attempt.');
+              const admissionWorkspace = workspaceDb;
+              const readRunning = captureSandboxTurnRunningRead(
+                admissionWorkspace.sqlite.name,
+                reservation
+              );
+              const assertRunning = (participantId?: string) => {
+                assertAgentWorkNotPaused(
+                  this.readRuntimeConfig?.().openKitConfig.security?.pauseAgentWork
+                );
+                assertCurrentWorkerCredentialAuthority(this.coreDb!, launchPackage, () =>
+                  this.currentTime()
+                );
+                requireSchedulerExecutionAttempt(
+                  this.coreDb!,
+                  reservation.attemptId,
+                  'runtime.launch'
+                );
+                readRunning(participantId);
+              };
+              assertCurrentWorkerCredentialAuthority(this.coreDb!, launchPackage, () =>
+                this.currentTime()
+              );
+              try {
+                await getControlStoreWorkerClient().journal(
+                  { dataRoot: admissionWorkspace.dataRoot, attempt: executionAttempt },
+                  { kind: 'admit-sandbox-turn', reservation }
+                );
+              } catch (error) {
+                if (!(error instanceof ControlStoreWorkerError) || error.commit !== 'unknown')
+                  throw error;
+                try {
+                  assertRunning();
+                } catch {
+                  throw error;
+                }
+              }
+              assertRunning();
+              await this.emitTurnStarted(store, launchPackage, requestId);
+              if (queuedInput)
+                await this.emitItemCreatedAndCompleted(
+                  store,
+                  launchPackage,
+                  requestId,
+                  queuedInput
+                );
+              return {
+                assertRunning,
+                recordSession: async (digest: string) => {
+                  await getControlStoreWorkerClient().journal(
+                    { dataRoot: admissionWorkspace.dataRoot, attempt: executionAttempt },
+                    { kind: 'record-sandbox-turn-session', reservation, digest }
+                  );
+                },
+              };
+            }
+          : undefined
+      );
       assertCurrentWorkerCredentialAuthority(this.coreDb!, environmentPackage, () =>
         this.currentTime()
       );
@@ -4776,7 +4840,7 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
         !materializationPublished &&
         requireSchedulerExecutionAttempt(this.coreDb!, context.attemptId!).operationId === null
       ) {
-        await store.updateTurn(turnId, { status: 'pending' });
+        if (!this.usesSandboxTurnAdmission) await store.updateTurn(turnId, { status: 'pending' });
         workspaceDb?.sqlite.close();
         throw primaryError;
       }

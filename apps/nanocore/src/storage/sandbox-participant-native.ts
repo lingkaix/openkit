@@ -13,6 +13,7 @@ import {
   readDurableOriginalCommitByKey,
   recordDurableOriginalCommitInTransaction,
 } from './lifecycle-commit-p03.js';
+import { SandboxTurnAdmissionSchema } from './sandbox-turn-admission-codecs.js';
 
 const DEFAULT_IDLE_TTL_MS = 300_000;
 
@@ -31,7 +32,7 @@ export function sealTaskParticipantIngress(
     stopOriginalKey: string;
     timestamp: string;
   },
-  originalTurnNeverStarted?: (turnId: string) => boolean
+  originalTurnNeverStarted?: (turnId: string, reservedRevision?: number) => boolean
 ): void {
   const scopeKey = taskIngressKey(input.workspaceId, input.dbGeneration, input.taskId);
   const originalKey = `task-ingress-close:${input.stopOriginalKey}`;
@@ -101,16 +102,46 @@ export function sealTaskParticipantIngress(
             phase: 'begin',
             timestamp: input.timestamp,
           });
-        if (member.state === 'disposed' || !originalTurnNeverStarted?.(member.turnId)) continue;
-        // A JOIN and its queued session.open share one transaction. The dispatch grant changes
-        // this same slot and installs credentials; only an untouched slot can be withdrawn here.
+        if (member.state === 'disposed') continue;
+        const claim = readDurableOriginalCommitByKey(
+          db,
+          `participant-run:${member.runOccurrenceId}:${member.launchRef}`
+        );
+        const retained =
+          claim?.ownerModule === 'Execution' && claim.committedState === 'Claimed'
+            ? JSON.parse(claim.intentJson)
+            : null;
+        const reservation =
+          retained &&
+          SandboxTurnAdmissionSchema.safeParse(
+            Object.fromEntries(
+              Object.entries(retained).filter(([field]) => field !== 'participantId')
+            )
+          );
+        const original =
+          reservation?.success &&
+          retained.participantId === member.participantId &&
+          reservation.data.kind === 'join' &&
+          reservation.data.incarnationId === member.incarnationId &&
+          reservation.data.operationId === member.launchRef &&
+          reservation.data.turnId === member.turnId &&
+          reservation.data.attemptId === member.runOccurrenceId
+            ? reservation.data
+            : null;
+        if (!originalTurnNeverStarted?.(member.turnId, original?.expectedTurnRevision)) continue;
+        // This Native transaction closes ingress and excludes future publication of the exact slot.
+        // Unused credentials and the unchanged cursor exclude any previous carriage.
         const withdrawn = drizzle(db).get<{ sequence: number }>(sql`
           UPDATE harness_instance_records SET operation_state = 'idle', operation = NULL,
             operation_id = NULL, operation_sequence = NULL, command_body_json = NULL,
             command_fingerprint = NULL, drain_state = 'draining', updated_at = ${input.timestamp}
           WHERE harness_instance_id = ${member.harnessId} AND sandbox_runtime_id = ${member.incarnationId}
-            AND operation = 'session.open' AND operation_id = ${member.launchRef}
-            AND operation_state = 'queued' AND operation_sequence = next_sequence AND active_turn_count = 0
+            AND active_turn_count = 0 AND (
+              (operation = 'session.open' AND operation_id = ${member.launchRef}
+                AND operation_state = 'queued' AND operation_sequence = next_sequence) OR
+              (${original?.sequence ?? -1} = next_sequence AND operation_state IN ('idle', 'settled')
+                AND (operation_id IS NULL OR operation_id <> ${member.launchRef}))
+            )
             AND EXISTS (SELECT 1 FROM agent_session_runtime_bindings b
               WHERE b.agent_session_runtime_binding_id = ${member.bindingId}
                 AND b.harness_instance_id = ${member.harnessId} AND b.lifecycle_state = 'opening'
@@ -708,6 +739,7 @@ export function bindIdleParticipantInTransaction(
     readonly runOccurrenceId: string;
     readonly attemptId: string;
     readonly harnessSequence: number;
+    readonly task?: { readonly taskId: string; readonly goalId: string | null } | undefined;
     readonly timestamp: string;
   }
 ): void {
@@ -715,6 +747,14 @@ export function bindIdleParticipantInTransaction(
   commitInSingleFileTransaction(
     sqlite,
     (db) => {
+      if (
+        input.task &&
+        readDurableOriginalCommitByKey(
+          db,
+          taskIngressKey(input.workspaceId, input.dbGeneration, input.task.taskId)
+        )
+      )
+        throw new Error('Task ingress is closed to a new run binding.');
       const sandbox = db
         .prepare(
           `SELECT sandbox_runtime_id AS sandboxRuntimeId, lifecycle_state AS lifecycleState,
@@ -798,6 +838,12 @@ export function bindIdleParticipantInTransaction(
       if (updated.changes !== 1) {
         throw new Error('Participant BIND failed because participant row changed concurrently.');
       }
+      if (input.task)
+        drizzle(
+          db
+        ).run(sql`UPDATE sandbox_participants SET task_id=${input.task.taskId}, goal_id=${input.task.goalId}
+          WHERE workspace_id=${input.workspaceId} AND db_generation=${input.dbGeneration}
+            AND sandbox_incarnation=${input.sandboxRuntimeId} AND participant_id=${input.participantId}`);
     },
     ({ sandbox }) => ({
       originalKey: `participant-bind:${input.participantId}:${input.runOccurrenceId}`,

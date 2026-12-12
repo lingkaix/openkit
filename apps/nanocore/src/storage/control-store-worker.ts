@@ -401,7 +401,6 @@ import {
 } from './fs-layout.js';
 import { HarnessLifecycleRefusal } from './harness-lifecycle-codecs.js';
 import { applyControlHarnessLifecycle } from './harness-lifecycle-native.js';
-import { sealTaskParticipantIngress } from './sandbox-participant-native.js';
 import { pendingPlanStagePath, prepareRetainedProductJson } from './immutable-content.js';
 import {
   applyAppMigrations,
@@ -456,6 +455,7 @@ import {
   type NativeRuntimePolicyPublication,
 } from './runtime-policy-publication.js';
 import { RuntimeTargetRefusal } from './runtime-target-codecs.js';
+import { sealTaskParticipantIngress } from './sandbox-participant-native.js';
 import { applyScopedNotebookSqlInDb } from './scoped-notebook-sql-native.js';
 import { SECURITY_TRIGGER_REFUSALS, SecurityTriggerRefusal } from './security-trigger-codecs.js';
 import { applySecurityTriggerInDb } from './security-trigger-native.js';
@@ -465,6 +465,7 @@ import {
   ControlStandaloneAuditInputSchema,
 } from './standalone-audit-codecs.js';
 import { applyStandaloneAuditInDb } from './standalone-audit-native.js';
+import { readSandboxTurnAdmission, readSandboxTurnSession } from './task-execution-census.js';
 import {
   THREAD_READ_RECEIPT_INVALID,
   ThreadReadItemIdsSchema,
@@ -2312,7 +2313,8 @@ function applyNanoHostOwnerMutation(
         if (mutation.kind === 'task-ingress-close') {
           const input = mutation.input;
           if (
-            readWorkspaceLifecycle(coreDb.sqlite, input.workspaceId)?.generation !== input.dbGeneration
+            readWorkspaceLifecycle(coreDb.sqlite, input.workspaceId)?.generation !==
+            input.dbGeneration
           )
             throw new ControlProductPreconditionError();
           // This explicit close command, not the poll/result path, rechecks the original Workspace stop.
@@ -2324,7 +2326,13 @@ function applyNanoHostOwnerMutation(
               sealTaskParticipantIngress(
                 sqlite,
                 { ...input, timestamp: new Date().toISOString() },
-                (turnId) => workLifecycleOwner.originalTaskTurnNeverStarted(workspace, input, turnId)
+                (turnId, reservedRevision) =>
+                  workLifecycleOwner.originalTaskTurnNeverStarted(
+                    workspace,
+                    input,
+                    turnId,
+                    reservedRevision
+                  )
               );
               return { kind: mutation.kind, value: null };
             }
@@ -2374,6 +2382,28 @@ function applyNanoHostOwnerMutation(
         ) {
           applyOriginalNanoHostRetirement(coreDb, { sqlite }, input);
           return { kind: mutation.kind, value: null };
+        }
+        if (input.kind === 'operation.queue' && input.runAdmission?.phase === 'publish') {
+          const { original } = input.runAdmission;
+          const workspace = readActiveWorkspaceFile(coreDb, original.workspaceId);
+          requireSchedulerExecutionAttempt(coreDb, original.attemptId, 'runtime.launch');
+          const proof = readSandboxTurnAdmission(sqlite, original);
+          if (
+            mutation.workspaceIdentity !== workspace.workspaceIdentity ||
+            original.dbGeneration !== workspace.generation ||
+            !proof
+          )
+            throw new ControlProductPreconditionError();
+          const value = withCurrentPeerRead(workspace.path, workspace.workspaceIdentity, (peer) =>
+            peer
+              .transaction(() => {
+                workLifecycleOwner.assertSandboxTurnRunning(peer, original, proof.participantId);
+                return applyControlHarnessLifecycle({ sqlite }, input, { coreDb });
+              })
+              .deferred()
+          );
+          if (value === undefined) throw new ControlProductPreconditionError();
+          return { kind: mutation.kind, value };
         }
         const value = applyControlHarnessLifecycle({ sqlite }, input, { coreDb });
         if (value === undefined) throw new ControlProductPreconditionError();
@@ -2906,6 +2936,10 @@ function requestLanes(owner: OwnedDatabase, request: WriteCommand): ReadonlySet<
     pending(input.pending);
   };
   const journal = (input: Extract<WriteCommand, { operation: 'journal' }>['input']) => {
+    if (input.kind === 'admit-sandbox-turn' || input.kind === 'record-sandbox-turn-session') {
+      lanes.add(input.reservation.turnId);
+      return;
+    }
     if (input.kind === 'task-retirement') {
       lanes.add(`task:${input.taskId}`);
       return;
@@ -3897,23 +3931,80 @@ const transactionHandlers: {
               }
             );
           })()
-        : input.kind === 'retain-original-stop' || input.kind === 'retain-original-create'
+        : input.kind === 'admit-sandbox-turn' || input.kind === 'record-sandbox-turn-session'
           ? (() => {
               if (!request.nanoHostPeers) throw new ControlProductPreconditionError();
+              const { reservation } = input;
               return withWorkspaceNanoHostProof(
                 workspace,
                 request.nanoHostPeers,
-                ({ core, native }) =>
-                  retainOriginalNanoHostStopInWorkspace(
-                    workspace,
-                    core,
-                    native,
-                    requireOriginalWorkspaceTurnOwner,
-                    input
+                ({ core, native }) => {
+                  const lifecycle = readWorkspaceLifecycle(core.sqlite, reservation.workspaceId);
+                  if (
+                    lifecycle?.state !== 'active' ||
+                    lifecycle.generation !== reservation.dbGeneration ||
+                    workspace.workspaceId !== reservation.workspaceId
                   )
+                    throw new ControlProductPreconditionError();
+                  if (input.kind === 'record-sandbox-turn-session') {
+                    const proof = readSandboxTurnSession(native, reservation, input.digest);
+                    if (!proof) throw new ControlProductPreconditionError();
+                    workLifecycleOwner.recordSandboxTurnSessionReport(workspace.sqlite, {
+                      reservation,
+                      participantId: proof.participantId,
+                      sessionRef: `sha256:${input.digest}`,
+                      nativeReceipt: proof.receiptDigest,
+                      timestamp: new Date().toISOString(),
+                    });
+                    return 'null';
+                  }
+                  const attempt = requireSchedulerExecutionAttempt(
+                    core,
+                    reservation.attemptId,
+                    'runtime.launch'
+                  );
+                  const proof = readSandboxTurnAdmission(native, reservation);
+                  if (
+                    !proof ||
+                    attempt.backendId !== 'nanohost' ||
+                    !attempt.agentSessionId ||
+                    attempt.workspaceId !== reservation.workspaceId ||
+                    attempt.threadId !== reservation.threadId ||
+                    attempt.turnId !== reservation.turnId
+                  )
+                    throw new ControlProductPreconditionError();
+                  return JSON.stringify(
+                    workLifecycleOwner.admitTurn(workspace.sqlite, {
+                      ...reservation,
+                      agentSessionId: attempt.agentSessionId,
+                      sessionRef: reservation.requestedSession,
+                      participantClaimRef: proof.originalKey,
+                      sandboxAdmission: reservation,
+                      sandboxParticipantId: proof.participantId,
+                      liveAuthority: true,
+                      timestamp: new Date().toISOString(),
+                    })
+                  );
+                }
               );
             })()
-          : applyControlExecutionJournal(workspace, input, requireOriginalWorkspaceTurnOwner);
+          : input.kind === 'retain-original-stop' || input.kind === 'retain-original-create'
+            ? (() => {
+                if (!request.nanoHostPeers) throw new ControlProductPreconditionError();
+                return withWorkspaceNanoHostProof(
+                  workspace,
+                  request.nanoHostPeers,
+                  ({ core, native }) =>
+                    retainOriginalNanoHostStopInWorkspace(
+                      workspace,
+                      core,
+                      native,
+                      requireOriginalWorkspaceTurnOwner,
+                      input
+                    )
+                );
+              })()
+            : applyControlExecutionJournal(workspace, input, requireOriginalWorkspaceTurnOwner);
     return {
       version: CONTROL_WORKER_VERSION,
       id: request.id,

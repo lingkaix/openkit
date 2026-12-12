@@ -691,14 +691,17 @@ export function applyControlAdmission(
     ).sequence;
     appendProductEntry(sqlite, { ...steerEntry, input: { ...steerEntry.input, sequence: next } });
   } else {
-    const taskRequest =
-      response.kind === 'turn' &&
-      (receipt.command === 'task.start' ||
-        (receipt.command === 'conversation.submit' &&
-          response.conversationMetadata?.resultKind === 'worker-turn'))
-        ? { turnId: response.id, key: receipt.key }
-        : undefined;
-    applyControlProducts(sqlite, owner, products, entries, workOwner, undefined, taskRequest);
+    const agentRequest =
+      response.kind !== 'turn'
+        ? undefined
+        : receipt.command === 'turn.start'
+          ? { kind: 'chat' as const, turnId: response.id, key: receipt.key }
+          : receipt.command === 'task.start' ||
+              (receipt.command === 'conversation.submit' &&
+                response.conversationMetadata?.resultKind === 'worker-turn')
+            ? { kind: 'task' as const, turnId: response.id, key: receipt.key }
+            : undefined;
+    applyControlProducts(sqlite, owner, products, entries, workOwner, undefined, agentRequest);
   }
   const targetKind =
     response.kind === 'thread' ? 'thread' : response.kind === 'turn' ? 'turn' : null;

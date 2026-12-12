@@ -1,0 +1,130 @@
+import { isDeepStrictEqual } from 'node:util';
+import type Database from 'better-sqlite3';
+import { and, eq } from 'drizzle-orm';
+import { drizzle } from 'drizzle-orm/better-sqlite3';
+import { getWorkspaceProductReadHandle } from './control-store-product-records.js';
+import { readDurableOriginalCommitByKey } from './lifecycle-commit-p03.js';
+import type { SandboxTurnAdmission } from './sandbox-turn-admission-codecs.js';
+import { goals } from './schema/goals.js';
+import { controlThreads, controlTurns } from './schema/work-product.js';
+import type { ThreadBindingFact } from './work-lifecycle-native.js';
+import { parseRecordObject } from './work-turn-transition-native.js';
+import { retainedTurnAgent } from './workspace-agent-native.js';
+import { readAdmittedTaskForTurn } from './workspace-task-native.js';
+
+/** Reads the reference selection and revisions to reserve for the existing Queued Turn. */
+export function readQueuedSandboxTurn(
+  sqlite: Database.Database,
+  address: { readonly workspaceId: string; readonly threadId: string; readonly turnId: string }
+) {
+  const db = drizzle(sqlite);
+  const turn = db
+    .select({ revision: controlTurns.revision })
+    .from(controlTurns)
+    .where(
+      and(
+        eq(controlTurns.id, address.turnId),
+        eq(controlTurns.threadId, address.threadId),
+        eq(controlTurns.status, 'pending')
+      )
+    )
+    .get();
+  const thread = db
+    .select()
+    .from(controlThreads)
+    .where(
+      and(
+        eq(controlThreads.id, address.threadId),
+        eq(controlThreads.workspaceId, address.workspaceId)
+      )
+    )
+    .get();
+  if (!turn || !thread) return null;
+  const binding = parseRecordObject(thread.recordJson).threadBinding as
+    | ThreadBindingFact
+    | undefined;
+  return {
+    requestedSession: binding?.sessionRef ?? null,
+    expectedThreadRevision: thread.revision,
+    expectedTurnRevision: turn.revision,
+  };
+}
+
+/** Captures a cached Workspace reader before launch, outside the Native poll/result path. */
+export function captureSandboxTurnRunningRead(
+  path: string,
+  admission: SandboxTurnAdmission
+): (participantId?: string) => void {
+  const handle = getWorkspaceProductReadHandle(path, {
+    kind: 'workspace',
+    workspaceId: admission.workspaceId,
+  });
+  return (participantId) => assertSandboxTurnRunning(handle.sqlite, admission, participantId);
+}
+
+/** Reads the original T1 and live logical ingress on an already admitted Workspace handle. */
+export function assertSandboxTurnRunning(
+  sqlite: Database.Database,
+  admission: SandboxTurnAdmission,
+  participantId?: string
+): void {
+  const db = drizzle(sqlite);
+  const turn = db.select().from(controlTurns).where(eq(controlTurns.id, admission.turnId)).get();
+  const thread = db
+    .select()
+    .from(controlThreads)
+    .where(eq(controlThreads.id, admission.threadId))
+    .get();
+  const turnRecord = turn && parseRecordObject(turn.recordJson);
+  const threadRecord = thread && parseRecordObject(thread.recordJson);
+  const original = readDurableOriginalCommitByKey(
+    sqlite,
+    `turn-admit:${admission.turnId}:${admission.expectedTurnRevision}`
+  );
+  const intent = original && parseRecordObject(original.intentJson);
+  const binding = threadRecord?.threadBinding as ThreadBindingFact | undefined;
+  const agent = turnRecord && retainedTurnAgent(sqlite, turnRecord);
+  if (
+    original?.edgeId !== 'T1' ||
+    !isDeepStrictEqual(intent?.sandboxAdmission, admission) ||
+    typeof intent?.sandboxParticipantId !== 'string' ||
+    (participantId !== undefined && intent.sandboxParticipantId !== participantId) ||
+    binding?.participantClaimRef !== intent.participantClaimRef ||
+    turn?.status !== 'running' ||
+    turn.threadId !== admission.threadId ||
+    thread?.workspaceId !== admission.workspaceId ||
+    turnRecord?.runOccurrenceId !== admission.attemptId ||
+    binding?.currentRun !== admission.attemptId ||
+    binding.harnessKind !== admission.harnessKind ||
+    !agent ||
+    agent.workspaceId !== admission.workspaceId ||
+    agent.fact.dbGeneration !== admission.dbGeneration ||
+    agent.fact.state !== 'Active' ||
+    agent.fact.active_turn_id !== admission.turnId
+  )
+    throw new Error('Harness carriage requires its exact Running Turn and live Agent slot.');
+  const task =
+    agent.fact.scope_kind === 'task'
+      ? readAdmittedTaskForTurn(sqlite, admission.workspaceId, admission.turnId)
+      : null;
+  if (agent.fact.scope_kind === 'task' && task?.state !== 'Active')
+    throw new Error('Harness carriage requires its original Task to be Active.');
+  const goalId =
+    task?.parent.kind === 'goal'
+      ? task.parent.goalId
+      : agent.fact.scope_kind === 'goal'
+        ? agent.fact.scope_ref
+        : null;
+  if (goalId) {
+    const row = drizzle(sqlite).select().from(goals).where(eq(goals.goalId, goalId)).get();
+    const goal = row && parseRecordObject(row.payloadJson);
+    if (
+      !goal ||
+      goal.workspaceId !== admission.workspaceId ||
+      !goal.activePlanVersionId ||
+      goal.stopping ||
+      goal.disposition
+    )
+      throw new Error('Harness carriage requires its original Goal to be Active.');
+  }
+}

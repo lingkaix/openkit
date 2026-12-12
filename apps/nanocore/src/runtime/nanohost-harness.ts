@@ -196,6 +196,7 @@ export async function queueNanoHostHarnessOperation(
     if (admitted) return await admitted.queue(input);
     return (await publishHarness(coreDb, {
       kind: 'operation.queue',
+      ...(input.runAdmission ? { runAdmission: input.runAdmission } : {}),
       ...(input.participantClaim ? { participantClaim: input.participantClaim } : {}),
       prepared: input.prepared,
       body: input.body,

@@ -1,16 +1,30 @@
+import { isDeepStrictEqual } from 'node:util';
 import {
   LIFECYCLE_EDGE_CONTRACTS,
   verifyLifecycleGate,
   verifyObjectFactGate,
 } from '@openkit/protocol';
 import type Database from 'better-sqlite3';
-import { sql } from 'drizzle-orm';
+import { eq, sql } from 'drizzle-orm';
 import { drizzle } from 'drizzle-orm/better-sqlite3';
 import {
   commitInSingleFileTransaction,
   readDurableOriginalCommitByKey,
   recordDurableOriginalCommitInTransaction,
 } from './lifecycle-commit-p03.js';
+import type { SandboxTurnAdmission } from './sandbox-turn-admission-codecs.js';
+import { goals } from './schema/goals.js';
+import { controlThreads } from './schema/work-product.js';
+import { assertSandboxTurnRunning } from './work-turn-admission-read.js';
+import {
+  consumeTaskRetirement,
+  isOpenWorkItemStatus,
+  parseRecordObject,
+  readTurnFrozenState,
+  selectWorkTurnEdge,
+  toTurnDbStatus,
+  transitionTurnLifecycleInTransaction,
+} from './work-turn-transition-native.js';
 import { commitWorkspaceAgentBootstrap } from './workspace-agent-bootstrap.js';
 import { retainedTurnAgent } from './workspace-agent-native.js';
 import { startRetainedChatAgent } from './workspace-agent-transitions.js';
@@ -20,18 +34,9 @@ import {
   readWorkspaceTasks,
   requireWorkspaceTaskStop,
 } from './workspace-task-native.js';
-import {
-  isOpenWorkItemStatus,
-  parseRecordObject,
-  readTurnFrozenState,
-  selectWorkTurnEdge,
-  toTurnDbStatus,
-  transitionTurnLifecycleInTransaction,
-  consumeTaskRetirement,
-} from './work-turn-transition-native.js';
 
-export { transitionTurnLifecycleInTransaction };
 export type { WorkTurnLifecycleEdgeId } from './work-turn-transition-native.js';
+export { transitionTurnLifecycleInTransaction };
 
 export interface ThreadBindingFact {
   readonly harnessKind: string;
@@ -66,6 +71,8 @@ export function admitTurnWithThreadBindingInTransaction(
     readonly skipThreadRevisionBump?: boolean;
     readonly liveAuthority: boolean;
     readonly timestamp: string;
+    readonly sandboxAdmission?: SandboxTurnAdmission;
+    readonly sandboxParticipantId?: string;
   }
 ): { readonly threadRevision: number; readonly turnRevision: number } {
   const originalKey = `turn-admit:${input.turnId}:${input.expectedTurnRevision}`;
@@ -82,6 +89,8 @@ export function admitTurnWithThreadBindingInTransaction(
           intent.harnessKind !== input.harnessKind ||
           intent.sessionRef !== input.sessionRef ||
           intent.participantClaimRef !== (input.participantClaimRef ?? null) ||
+          !isDeepStrictEqual(intent.sandboxAdmission, input.sandboxAdmission) ||
+          intent.sandboxParticipantId !== input.sandboxParticipantId ||
           typeof intent.threadRevision !== 'number' ||
           typeof intent.turnRevision !== 'number'
         )
@@ -125,15 +134,57 @@ export function admitTurnWithThreadBindingInTransaction(
         throw new Error(`Turn T1 requires Queued (pending) state; observed ${turn.status}.`);
       }
       const agent = retainedTurnAgent(db, parseRecordObject(turn.recordJson));
+      const reservation = input.sandboxAdmission;
+      if (
+        reservation &&
+        (!agent ||
+          agent.workspaceId !== reservation.workspaceId ||
+          agent.fact.dbGeneration !== reservation.dbGeneration ||
+          reservation.threadId !== thread.id ||
+          reservation.turnId !== turn.id ||
+          !input.participantClaimRef ||
+          !input.sandboxParticipantId ||
+          Date.parse(reservation.deadlineAt) <= Date.parse(input.timestamp) ||
+          input.skipThreadRevisionBump)
+      )
+        throw new Error(
+          'Turn T1 requires its admitted Workspace generation and the original participant run.'
+        );
       if (agent && (agent.fact.state !== 'Active' || agent.fact.active_turn_id !== turn.id))
         throw new Error('Turn T1 requires the Agent slot already owned by this Queued Turn.');
-      if (
-        agent?.fact.scope_kind === 'task' &&
-        !readWorkspaceTasks(db, agent.workspaceId, agent.scopeThreadId).some(
-          (task) => task.taskId === agent.fact.scope_ref && task.state === 'Active'
-        )
-      )
+      const task =
+        agent?.fact.scope_kind === 'task'
+          ? readWorkspaceTasks(db, agent.workspaceId, agent.scopeThreadId).find(
+              (entry) => entry.taskId === agent.fact.scope_ref
+            )
+          : undefined;
+      if (agent?.fact.scope_kind === 'task' && task?.state !== 'Active')
         throw new Error('Turn T1 requires its original Task to be Active.');
+      const parentGoalId =
+        task?.parent.kind === 'goal'
+          ? task.parent.goalId
+          : agent?.fact.scope_kind === 'goal'
+            ? agent.fact.scope_ref
+            : null;
+      if (reservation && parentGoalId) {
+        const row = drizzle(db).select().from(goals).where(eq(goals.goalId, parentGoalId)).get();
+        const goal = row && parseRecordObject(row.payloadJson);
+        if (
+          !goal ||
+          goal.workspaceId !== reservation.workspaceId ||
+          !goal.activePlanVersionId ||
+          goal.stopping ||
+          goal.disposition
+        )
+          throw new Error('Turn T1 requires its original Goal to be Active.');
+      }
+      if (
+        reservation &&
+        ((binding?.sessionRef ?? null) !== reservation.requestedSession ||
+          input.sessionRef !== reservation.requestedSession ||
+          input.harnessKind !== reservation.harnessKind)
+      )
+        throw new Error('G1: requested session changed after participant reservation.');
       // G1: revalidate selected harness_kind / session_ref against current thread_binding & delayed prior-run reports.
       if (binding) {
         if (binding.harnessKind !== input.harnessKind) {
@@ -147,7 +198,7 @@ export function admitTurnWithThreadBindingInTransaction(
           throw new Error('G1: current thread binding conflicts with selected sessionRef.');
         }
       }
-      if (binding?.priorRunReport) {
+      if (!reservation && binding?.priorRunReport) {
         if (binding.priorRunReport.harnessKind !== input.harnessKind) {
           throw new Error('G1: delayed prior-run report conflicts with selected harnessKind.');
         }
@@ -210,6 +261,7 @@ export function admitTurnWithThreadBindingInTransaction(
       turnRecord.status = 'running';
       turnRecord.lifecycleState = 'Running';
       turnRecord.startedAt = turnRecord.startedAt ?? input.timestamp;
+      if (input.sandboxAdmission) turnRecord.runOccurrenceId = input.sandboxAdmission.attemptId;
       const turnUpdated = db
         .prepare(
           `UPDATE control_turns
@@ -237,7 +289,7 @@ export function admitTurnWithThreadBindingInTransaction(
         const nextBinding: ThreadBindingFact = {
           harnessKind: input.harnessKind,
           sessionRef: input.sessionRef ?? binding?.sessionRef ?? null,
-          currentRun: turn.id,
+          currentRun: input.sandboxAdmission?.attemptId ?? turn.id,
           ...(input.participantClaimRef !== undefined
             ? { participantClaimRef: input.participantClaimRef }
             : binding?.participantClaimRef !== undefined
@@ -272,11 +324,97 @@ export function admitTurnWithThreadBindingInTransaction(
         harnessKind: input.harnessKind,
         sessionRef: input.sessionRef,
         participantClaimRef: input.participantClaimRef ?? null,
+        ...(input.sandboxAdmission
+          ? {
+              sandboxAdmission: input.sandboxAdmission,
+              sandboxParticipantId: input.sandboxParticipantId,
+            }
+          : {}),
         expectedThreadRevision: input.expectedThreadRevision,
         threadRevision: result.threadRevision,
         turnRevision: result.turnRevision,
       },
       committedAt: input.timestamp,
+    })
+  );
+}
+
+/** Records a proved adapter session on the original run and updates only its current Thread binding. */
+export function recordSandboxTurnSessionReport(
+  sqlite: Database.Database,
+  input: {
+    readonly reservation: SandboxTurnAdmission;
+    readonly participantId: string;
+    readonly sessionRef: string;
+    readonly nativeReceipt: string;
+    readonly timestamp: string;
+  }
+): void {
+  const { reservation } = input;
+  const originalKey = `turn-session-report:${reservation.attemptId}`;
+  const intent = {
+    turnId: reservation.turnId,
+    runId: reservation.attemptId,
+    harnessKind: reservation.harnessKind,
+    sessionRef: input.sessionRef,
+    participantId: input.participantId,
+    nativeReceipt: input.nativeReceipt,
+  };
+  commitInSingleFileTransaction(
+    sqlite,
+    (db) => {
+      const admission = readDurableOriginalCommitByKey(
+        db,
+        `turn-admit:${reservation.turnId}:${reservation.expectedTurnRevision}`
+      );
+      const fact = admission && parseRecordObject(admission.intentJson);
+      if (
+        admission?.edgeId !== 'T1' ||
+        !isDeepStrictEqual(fact?.sandboxAdmission, reservation) ||
+        fact?.sandboxParticipantId !== input.participantId
+      )
+        throw new Error('Turn session report has no exact original T1.');
+      const prior = readDurableOriginalCommitByKey(db, originalKey);
+      if (prior) {
+        if (!isDeepStrictEqual(parseRecordObject(prior.intentJson), intent))
+          throw new Error('Turn session report conflicts with the original.');
+        return { kind: 'idempotent', value: undefined };
+      }
+      const thread = drizzle(db)
+        .select()
+        .from(controlThreads)
+        .where(eq(controlThreads.id, reservation.threadId))
+        .get();
+      if (thread?.workspaceId !== reservation.workspaceId)
+        throw new Error('Turn session report belongs to another Thread.');
+      return { kind: 'proceed', evidence: thread };
+    },
+    () => {},
+    (db, thread) => {
+      const binding = parseRecordObject(thread.recordJson).threadBinding as
+        | ThreadBindingFact
+        | undefined;
+      if (
+        binding?.currentRun === reservation.attemptId &&
+        binding.harnessKind === reservation.harnessKind
+      )
+        updateThreadBindingConditionallyInTransaction(db, {
+          threadId: thread.id,
+          expectedThreadRevision: thread.revision,
+          expectedCurrentRun: reservation.attemptId,
+          expectedHarnessKind: reservation.harnessKind,
+          nextSessionRef: input.sessionRef,
+          timestamp: input.timestamp,
+        });
+    },
+    () => ({
+      originalKey,
+      ownerModule: 'History',
+      objectName: 'Turn',
+      requestId: reservation.turnId,
+      committedState: 'SessionReported',
+      committedAt: input.timestamp,
+      intent,
     })
   );
 }
@@ -556,7 +694,8 @@ export function createWorkLifecycleOwner() {
     originalTaskTurnNeverStarted: (
       sqlite: Database.Database,
       address: Parameters<typeof requireWorkspaceTaskStop>[1],
-      turnId: string
+      turnId: string,
+      reservedRevision?: number
     ) => {
       const task = readAdmittedTaskForTurn(sqlite, address.workspaceId, turnId);
       if (task?.taskId !== address.taskId || task.dbGeneration !== address.dbGeneration)
@@ -566,10 +705,13 @@ export function createWorkLifecycleOwner() {
         WHERE request_id = ${turnId} AND owner_module = 'History' AND object_name = 'Turn'
           AND edge_id IN ('T2', 'T3') AND NOT EXISTS (
             SELECT 1 FROM lifecycle_original_commits WHERE request_id = ${turnId} AND owner_module = 'History'
-              AND object_name = 'Turn' AND edge_id = 'T1')`)
+              AND object_name = 'Turn' AND edge_id = 'T1'
+              AND (${reservedRevision ?? null} IS NULL OR original_key = ${`turn-admit:${turnId}:${reservedRevision}`}))`)
       );
     },
     consumeTaskRetirement,
+    assertSandboxTurnRunning,
+    recordSandboxTurnSessionReport,
     admitTurn: (...args: Parameters<typeof admitTurnWithThreadBindingInTransaction>) =>
       admitTurnWithThreadBindingInTransaction(...args),
     transitionTurn: (...args: Parameters<typeof transitionTurnLifecycleInTransaction>) =>

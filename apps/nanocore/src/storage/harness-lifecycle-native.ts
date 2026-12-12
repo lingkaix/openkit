@@ -49,6 +49,7 @@ import {
 } from './sandbox-allocation-native.js';
 import {
   adoptIdleSandboxInTransaction,
+  bindIdleParticipantInTransaction,
   closeSandboxParticipantInTransaction,
   joinSandboxParticipantInTransaction,
   settleP3UnknownOperationInTransaction,
@@ -57,6 +58,7 @@ import {
 import { beginSandboxStopInTransaction } from './sandbox-stop-atomic.js';
 
 const PARTICIPANT_OWNER: records.NanoHostParticipantOwner = {
+  bindParticipant: bindIdleParticipantInTransaction,
   joinParticipant: (sqlite, input) => joinSandboxParticipantInTransaction(sqlite, input),
   closeParticipant: (sqlite, input) => closeSandboxParticipantInTransaction(sqlite, input),
   withdrawP3Inspection: (sqlite, input) =>

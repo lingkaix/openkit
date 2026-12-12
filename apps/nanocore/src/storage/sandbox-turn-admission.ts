@@ -1,0 +1,163 @@
+import { isDeepStrictEqual } from 'node:util';
+import type Database from 'better-sqlite3';
+import { sql } from 'drizzle-orm';
+import { drizzle } from 'drizzle-orm/better-sqlite3';
+import { z } from 'zod';
+import {
+  readDurableOriginalCommitByKey,
+  recordDurableOriginalCommitInTransaction,
+} from './lifecycle-commit-p03.js';
+
+import {
+  type SandboxTurnAdmission,
+  SandboxTurnAdmissionSchema,
+} from './sandbox-turn-admission-codecs.js';
+
+const originalReservation = SandboxTurnAdmissionSchema.extend({ participantId: z.string().min(1) });
+
+export function readOriginalSandboxTurnAdmission(
+  sqlite: Database.Database,
+  input: SandboxTurnAdmission
+) {
+  const key = `participant-run:${input.attemptId}:${input.operationId}`;
+  const original = readDurableOriginalCommitByKey(sqlite, key);
+  if (original?.ownerModule !== 'Execution' || original.committedState !== 'Claimed') return null;
+  const fact = originalReservation.parse(JSON.parse(original.intentJson));
+  const { participantId, ...admission } = fact;
+  if (!isDeepStrictEqual(input, admission))
+    throw new Error('The original participant run has a different admission.');
+  return { originalKey: key, participantId };
+}
+
+export function readSandboxTurnAdmission(sqlite: Database.Database, input: SandboxTurnAdmission) {
+  const original = readOriginalSandboxTurnAdmission(sqlite, input);
+  if (!original) return null;
+  const member = drizzle(sqlite).get(sql`SELECT p.participant_id
+    FROM sandbox_participants p
+    JOIN sandbox_runtime_records s ON s.sandbox_runtime_id = p.sandbox_incarnation
+    JOIN nanohost_runtime_targets h ON h.target_id = s.runtime_target_id
+    JOIN harness_instance_records a ON a.harness_instance_id = p.harness_instance_id
+    WHERE p.workspace_id=${input.workspaceId} AND p.db_generation=${input.dbGeneration}
+      AND p.thread_id=${input.threadId} AND p.turn_id=${input.turnId}
+      AND p.attempt_id=${input.attemptId} AND p.run_occurrence_id=${input.attemptId}
+      AND p.participant_id=${original.participantId} AND p.sandbox_incarnation=${input.incarnationId}
+      AND p.harness_instance_id=${input.harnessInstanceId}
+      AND p.agent_session_runtime_binding_id=${input.bindingId} AND p.state='claimed'
+      AND s.lifecycle_state='open' AND s.drain_state='accepting' AND s.cleanup_state='clean'
+      AND s.whole_retirement_pinned=0 AND h.ready=1 AND h.predecessor_fenced=1
+      AND h.physical_epoch=s.origin_physical_epoch AND a.adapter_id=${input.harnessKind}
+      AND NOT EXISTS (
+        SELECT 1 FROM sandbox_participants peer
+        JOIN harness_instance_records other ON other.harness_instance_id=peer.harness_instance_id
+        WHERE peer.workspace_id=p.workspace_id AND peer.db_generation=p.db_generation
+          AND peer.thread_id=p.thread_id AND other.adapter_id=a.adapter_id
+          AND peer.participant_id<>p.participant_id AND peer.state IN ('claimed', 'closing')
+      )`);
+  return member ? original : null;
+}
+
+export function readIdleParticipantForRun(sqlite: Database.Database, input: SandboxTurnAdmission) {
+  return drizzle(sqlite).get<{ participantId: string; attemptId: string }>(sql`
+    SELECT p.participant_id AS participantId, p.attempt_id AS attemptId
+    FROM sandbox_participants p
+    JOIN agent_session_runtime_bindings b ON b.agent_session_runtime_binding_id=p.agent_session_runtime_binding_id
+    WHERE p.workspace_id=${input.workspaceId} AND p.db_generation=${input.dbGeneration}
+      AND p.thread_id=${input.threadId} AND p.sandbox_incarnation=${input.incarnationId}
+      AND p.harness_instance_id=${input.harnessInstanceId} AND p.agent_session_runtime_binding_id=${input.bindingId}
+      AND p.state='claimed' AND b.lifecycle_state='open' AND b.cleanup_state='clean'
+      AND b.current_attempt_id IS NULL AND b.current_turn_id IS NULL
+      AND (${input.requestedSession} IS NULL OR ${input.requestedSession} = 'sha256:' || b.native_handle_digest)`);
+}
+
+export function recordSandboxTurnAdmission(
+  sqlite: Database.Database,
+  input: SandboxTurnAdmission,
+  participantId: string,
+  timestamp: string
+): void {
+  recordDurableOriginalCommitInTransaction(sqlite, {
+    originalKey: `participant-run:${input.attemptId}:${input.operationId}`,
+    ownerModule: 'Execution',
+    objectName: 'SandboxParticipant',
+    requestId: input.attemptId,
+    committedState: 'Claimed',
+    committedAt: timestamp,
+    intent: { ...input, participantId },
+  });
+}
+
+/** Pins the digest of the exact adapter handle on the original run, on the Native file. */
+export function recordSandboxTurnSession(
+  sqlite: Database.Database,
+  input: {
+    readonly harnessInstanceId: string;
+    readonly bindingId: string;
+    readonly digest: string;
+    readonly resultFingerprint: string;
+    readonly timestamp: string;
+  }
+): void {
+  const member = drizzle(sqlite).get<{ runId: string; participantId: string }>(sql`
+    SELECT run_occurrence_id AS runId, participant_id AS participantId FROM sandbox_participants
+    WHERE harness_instance_id=${input.harnessInstanceId}
+      AND agent_session_runtime_binding_id=${input.bindingId} AND state IN ('claimed', 'closing')`);
+  if (!member) return;
+  const registration = drizzle(sqlite).get<{ intentJson: string }>(sql`
+    SELECT intent_json AS intentJson FROM lifecycle_original_commits
+    WHERE request_id=${member.runId} AND owner_module='Execution'
+      AND object_name='SandboxParticipant' AND committed_state='Claimed'
+      AND original_key GLOB ${`participant-run:${member.runId}:*`}`);
+  if (!registration) return;
+  const original = originalReservation.parse(JSON.parse(registration.intentJson));
+  if (
+    original.participantId !== member.participantId ||
+    original.attemptId !== member.runId ||
+    original.harnessInstanceId !== input.harnessInstanceId ||
+    original.bindingId !== input.bindingId
+  )
+    throw new Error('Native session report conflicts with its original run.');
+  const originalKey = `participant-run-session:${member.runId}`;
+  const existing = readDurableOriginalCommitByKey(sqlite, originalKey);
+  if (existing) {
+    const retained = JSON.parse(existing.intentJson);
+    if (retained.digest !== input.digest || retained.participantId !== member.participantId)
+      throw new Error('The original run reported a different native session.');
+    return;
+  }
+  recordDurableOriginalCommitInTransaction(sqlite, {
+    originalKey,
+    ownerModule: 'Execution',
+    objectName: 'SandboxParticipant',
+    requestId: member.runId,
+    committedState: 'SessionReported',
+    committedAt: input.timestamp,
+    intent: {
+      participantId: member.participantId,
+      claimRef: `participant-run:${member.runId}:${original.operationId}`,
+      digest: input.digest,
+      resultFingerprint: input.resultFingerprint,
+    },
+  });
+}
+
+export function readSandboxTurnSession(
+  sqlite: Database.Database,
+  admission: SandboxTurnAdmission,
+  digest: string
+) {
+  const claim = readOriginalSandboxTurnAdmission(sqlite, admission);
+  const report = readDurableOriginalCommitByKey(
+    sqlite,
+    `participant-run-session:${admission.attemptId}`
+  );
+  if (!claim || report?.ownerModule !== 'Execution' || report.committedState !== 'SessionReported')
+    return null;
+  const retained = JSON.parse(report.intentJson);
+  if (
+    retained.participantId !== claim.participantId ||
+    retained.claimRef !== claim.originalKey ||
+    retained.digest !== digest
+  )
+    return null;
+  return { ...claim, receiptDigest: report.receiptDigest };
+}

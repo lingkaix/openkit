@@ -2,13 +2,6 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomUUID } from 'node:crypto';
 import { type BigIntStats, lstatSync, realpathSync, type Stats, statSync } from 'node:fs';
 import { lstat, realpath, stat } from 'node:fs/promises';
-import {
-  readTaskIngressProof,
-  readTaskRetirementAddressesForHarnessClose,
-  readTaskRetirementAddressesForJ2,
-  readTaskRetirementAddressesForSandboxStop,
-} from './task-execution-census.js';
-import { postTaskTerminalWake } from './task-terminal-wake.js';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
@@ -265,6 +258,13 @@ import type {
   ControlRecoverySafetyResult,
 } from './control-store-recovery.js';
 import { ControlStoreWorkerError } from './control-store-worker-error.js';
+import {
+  readTaskIngressProof,
+  readTaskRetirementAddressesForHarnessClose,
+  readTaskRetirementAddressesForJ2,
+  readTaskRetirementAddressesForSandboxStop,
+} from './task-execution-census.js';
+import { postTaskTerminalWake } from './task-terminal-wake.js';
 
 export { ControlStoreWorkerError } from './control-store-worker-error.js';
 
@@ -4437,10 +4437,19 @@ class ControlStoreWorkerClient {
         input: Extract<NanoHostOwnerMutation, { kind: 'harness-turn-lifecycle' }>['input']
       ) => {
         const original = structuredClone(input);
-        return withCoreHold(
-          async (coreIdentity) =>
-            (await write({ kind: 'harness-turn-lifecycle', input: original, coreIdentity })).value
-        );
+        return withCoreHold(async (coreIdentity) => {
+          const mutation = {
+            kind: 'harness-turn-lifecycle',
+            input: original,
+            coreIdentity,
+          } as const;
+          if (original.kind === 'operation.queue' && original.runAdmission?.phase === 'publish')
+            return withWorkspaceForAttempt(
+              original.runAdmission.original.attemptId,
+              async (workspaceIdentity) => (await write({ ...mutation, workspaceIdentity })).value
+            );
+          return (await write(mutation)).value;
+        });
       };
       const readRefusalCore = <Value>(identity: string, read: (db: CoreDb) => Value): Value => {
         const reader = openCoreReadDb(root);
@@ -4665,9 +4674,11 @@ class ControlStoreWorkerClient {
           operation,
           timestamp,
           participantClaim,
+          runAdmission,
         }) => {
           const result = await writeHarnessTurn({
             kind: 'operation.queue',
+            ...(runAdmission ? { runAdmission } : {}),
             ...(participantClaim ? { participantClaim } : {}),
             prepared,
             body,
@@ -4772,7 +4783,10 @@ class ControlStoreWorkerClient {
             const addresses = read((native) => {
               const original = readers.getWorkerBackendSession({ sqlite: native }, input.attemptId);
               return original?.originalPlacement
-                ? readTaskRetirementAddressesForSandboxStop(native, original.originalPlacement.incarnationId)
+                ? readTaskRetirementAddressesForSandboxStop(
+                    native,
+                    original.originalPlacement.incarnationId
+                  )
                 : [];
             });
             if (addresses.state === 'ready')
@@ -7827,7 +7841,13 @@ class ControlStoreWorkerClient {
     attempt: SchedulerExecutionAttemptRecord,
     input: Extract<
       ControlExecutionJournalInput,
-      { kind: 'retain-original-stop' | 'retain-original-create' }
+      {
+        kind:
+          | 'retain-original-stop'
+          | 'retain-original-create'
+          | 'admit-sandbox-turn'
+          | 'record-sandbox-turn-session';
+      }
     >
   ): Promise<string> {
     const workspaceId = attempt.workspaceId;
@@ -7842,9 +7862,9 @@ class ControlStoreWorkerClient {
         database: core,
         input: {
           kind:
-            input.kind === 'retain-original-create'
-              ? 'read-original-create-workspace'
-              : 'read-original-stop-workspace',
+            input.kind === 'retain-original-stop'
+              ? 'read-original-stop-workspace'
+              : 'read-original-create-workspace',
           workspaceId,
           attemptId: attempt.attemptId,
         },
@@ -7943,8 +7963,7 @@ class ControlStoreWorkerClient {
           if (status.state !== 'ready') return 'null';
           const nativeDatabase = `server-owner:${serverStoragePath(dataRoot, 'nanohost')}`;
           const native = this.openings.get(nativeDatabase);
-          while (native?.nanoHostWriteAcknowledgement)
-            await native.nanoHostWriteAcknowledgement;
+          while (native?.nanoHostWriteAcknowledgement) await native.nanoHostWriteAcknowledgement;
           const coreIdentity = this.openings.get(coreDatabase)?.identity;
           const workspaceIdentity = this.openings.get(workspaceDatabase)?.identity;
           if (
@@ -8023,7 +8042,12 @@ class ControlStoreWorkerClient {
           release();
         }
       }
-      if (input.kind !== 'retain-original-create' || !database.attempt)
+      if (
+        (input.kind !== 'retain-original-create' &&
+          input.kind !== 'admit-sandbox-turn' &&
+          input.kind !== 'record-sandbox-turn-session') ||
+        !database.attempt
+      )
         throw new ControlStoreWorkerError('invalid-request', 'not-committed');
       return this.#postOriginalWorkspaceStop(database.dataRoot, database.attempt, input);
     }
