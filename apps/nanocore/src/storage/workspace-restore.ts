@@ -390,7 +390,11 @@ export async function restoreArchivedWorkspace(
         'safety-unproved',
         'This backup belongs to a previous Workspace owner.'
       );
-    if (manifest.requiredFeatures.length)
+    if (
+      manifest.requiredFeatures.some(
+        (feature) => !owned.verification.supportedRequiredFeatures.includes(feature)
+      )
+    )
       throw new WorkspaceRecoveryError(
         'safety-unproved',
         'This backup requires a feature unavailable for overwrite restore.'
@@ -485,7 +489,7 @@ export async function restoreArchivedWorkspace(
           action: 'workspace.restore',
           preparation: {
             now: new Date().toISOString(),
-            requiredFeatures: [],
+            requiredFeatures: staged.manifest.requiredFeatures,
             restricted: false,
             ownerId: predecessor.ownerId,
             memberMappings: [],
