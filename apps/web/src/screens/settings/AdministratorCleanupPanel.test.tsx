@@ -63,13 +63,13 @@ const BRANCHES = [
   },
   {
     target: {
-      kind: 'agent-session-binding',
-      agentSessionRuntimeBindingId: 'binding-three',
-      agentSessionId: 'as_fee220fe-1629-7f75-9f57-87629c409d80',
+      kind: 'harness-handle',
+      harnessHandleId: 'binding-three',
+      launchId: 'as_fee220fe-1629-7f75-9f57-87629c409d80',
       workspaceId: 'ws_683c43e2-2c97-7b27-8e0c-41c76f7818c9',
       threadId: 'th_48e5122c-8863-775b-be40-6388b0b26140',
     },
-    state: { lifecycleState: 'closed', cleanupState: 'unknown' },
+    state: { participantState: 'closing', turnOccupied: true, cleanupState: 'unknown' },
   },
   {
     target: {
@@ -158,7 +158,7 @@ describe('Administrator cleanup inspection', () => {
       'Workspace registry',
       'Execution attempts',
       'Backend sessions',
-      'AgentSession bindings',
+      'Harness handles',
       'Sandbox runtimes',
       'Worker storage',
     ]) {
@@ -176,6 +176,8 @@ describe('Administrator cleanup inspection', () => {
     expect(within(records[3]).getByText('cleanup-failed')).toBeInTheDocument();
     expect(within(records[3]).getByText('pending')).toBeInTheDocument();
     expect(within(records[3]).getByText('different')).toBeInTheDocument();
+    expect(within(records[4]).getByText('closing')).toBeInTheDocument();
+    expect(within(records[4]).getByText('Yes')).toBeInTheDocument();
     expect(within(records[5]).getByText('draining')).toBeInTheDocument();
     expect(within(records[6]).getByText('purge-pending')).toBeInTheDocument();
     expect(within(records[6]).getByText('4')).toBeInTheDocument();
