@@ -58,7 +58,6 @@ import {
   readActiveTurnId,
   readProduct,
   readProductWithRawRecord,
-  tables,
 } from './control-store-product-records.js';
 import {
   type ControlItemAppend,
@@ -458,17 +457,23 @@ export function assertRetainedMutation(
   mutation: ControlProductMutation,
   patch: Readonly<Record<string, unknown>>
 ): void {
-  const row = db.sqlite
-    .prepare(`SELECT record_json FROM ${tables[mutation.kind]} WHERE id=?`)
-    .get(mutation.record.id as string) as { record_json: string } | undefined;
+  const row = readProductWithRawRecord(
+    db.sqlite,
+    { kind: 'workspace', workspaceId: db.workspaceId },
+    mutation.kind,
+    mutation.record.id as string
+  );
   if (!row) throw new ControlProductPreconditionError();
-  const raw: unknown = JSON.parse(row.record_json);
-  const original = decode(mutation.kind, raw, { kind: 'workspace', workspaceId: db.workspaceId });
-  const expected = preserveDescriptiveRecord(raw, original, {
-    ...original,
+  const expected = preserveDescriptiveRecord(row.rawRecord, row.record, {
+    ...row.record,
     ...patch,
   });
-  if (!isDeepStrictEqual(mutation.record, expected)) throw new ControlProductPreconditionError();
+  // The nullable Turn column also represents an omitted session on a person Turn.
+  const proposed =
+    mutation.kind === 'turn'
+      ? { ...mutation.record, agentSessionId: mutation.record.agentSessionId ?? null }
+      : mutation.record;
+  if (!isDeepStrictEqual(proposed, expected)) throw new ControlProductPreconditionError();
 }
 
 /** Shared SQL mechanics; only the complete terminal owner supplies its exact terminal identity. */

@@ -1394,6 +1394,48 @@ describe('native standalone archive and concurrent Pending raise', () => {
     90_000
   );
 
+  async function preparePersonFreeze(secondRequest: boolean) {
+    const f = await fixture();
+    const pending = {
+      openWorkspace: f.dependencies.repositoryWorkspaceDb,
+      agentAuthority: () => true,
+    };
+    const requests = [f.raise];
+    if (secondRequest) {
+      const requestId = randomUUID();
+      requests.push({
+        ...f.raise,
+        requestId,
+        requestItemId: pendingRequestItemId(requestId, 'request'),
+      });
+    }
+    for (const request of requests) {
+      await raiseRecordedPendingRequest(f.store, f.reader.sqlite, request);
+      await respondRecordedApproval({
+        store: f.store,
+        sqlite: f.reader.sqlite,
+        workspaceId: f.workspace.id,
+        threadId: f.thread.id,
+        approvalRequestId: request.requestId,
+        decision: 'denied',
+        actorId: userId,
+        coreDb: undefined,
+        requestActor: actor,
+        dependencies: pending,
+      });
+    }
+    return { f, pending, requests };
+  }
+
+  it('delivers the intact grouped Boot person freeze', async () => {
+    const { f, pending, requests } = await preparePersonFreeze(true);
+    await f.store.completeTurn(f.turn.id, { status: 'completed', completedAt: f.turn.startedAt! });
+    f.store.startPendingRequestDelivery(pending);
+    await recoverPendingRequestsAtBoot(f.store, pending);
+    for (const { requestId } of requests)
+      expect(readPendingRequest(f.reader.sqlite, requestId)?.delivery).toBe('delivered');
+  }, 90_000);
+
   it.each([
     'without its completion',
     'with an unrelated Thread rename',
@@ -1407,35 +1449,9 @@ describe('native standalone archive and concurrent Pending raise', () => {
   ] as const)(
     'refuses a grouped Boot person freeze %s',
     async (fault) => {
-      const f = await fixture();
-      const pending = {
-        openWorkspace: f.dependencies.repositoryWorkspaceDb,
-        agentAuthority: () => true,
-      };
-      const requests = [f.raise];
-      if (fault === 'with reversed completion Item order') {
-        const requestId = randomUUID();
-        requests.push({
-          ...f.raise,
-          requestId,
-          requestItemId: pendingRequestItemId(requestId, 'request'),
-        });
-      }
-      for (const request of requests) {
-        await raiseRecordedPendingRequest(f.store, f.reader.sqlite, request);
-        await respondRecordedApproval({
-          store: f.store,
-          sqlite: f.reader.sqlite,
-          workspaceId: f.workspace.id,
-          threadId: f.thread.id,
-          approvalRequestId: request.requestId,
-          decision: 'denied',
-          actorId: userId,
-          coreDb: undefined,
-          requestActor: actor,
-          dependencies: pending,
-        });
-      }
+      const { f, pending } = await preparePersonFreeze(
+        fault === 'with reversed completion Item order'
+      );
       if (fault === 'with substituted capture coverage')
         f.store.setLiveCaptureCoverage({ scope: 'server', value: 'off' });
       await f.store.completeTurn(f.turn.id, {
@@ -1948,7 +1964,7 @@ describe('native standalone archive and concurrent Pending raise', () => {
           AND EXISTS (
             SELECT 1 FROM pending_requests p JOIN control_turns t ON t.id = p.publication_turn_id
             WHERE p.request_id = '${f.raise.requestId}' AND p.state = 'ended'
-              AND p.delivery = 'closed-out' AND t.status = 'completed' AND t.id != '${f.turn.id}'
+              AND p.delivery = 'closed-out' AND t.status = 'Completed' AND t.id != '${f.turn.id}'
               AND EXISTS (SELECT 1 FROM control_product_entries e WHERE e.turn_id = t.id AND e.kind = 'event')
               AND EXISTS (SELECT 1 FROM control_product_entries e WHERE e.turn_id = t.id
                 AND e.kind = 'item' AND e.id = '${pendingRequestItemId(f.raise.requestId, 'ending')}')
