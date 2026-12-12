@@ -899,8 +899,11 @@
         "apps/nanocore/src/storage/schema/vault-injection-receipts.ts",
         "apps/nanocore/src/storage/schema/vault-references.ts",
         "apps/nanocore/src/storage/schema/vault-use-records.ts",
+        "apps/nanocore/src/storage/vault-homes.ts",
         "apps/nanocore/src/storage/vault-native-codecs.ts",
         "apps/nanocore/src/storage/vault-native.ts",
+        "apps/nanocore/src/storage/vault-portable.ts",
+        "apps/nanocore/src/storage/vault-supply.ts",
         "apps/nanocore/src/vault-injection-plans.ts",
         "apps/nanocore/src/vault-injection-receipts.ts",
         "apps/nanocore/src/vault/**"

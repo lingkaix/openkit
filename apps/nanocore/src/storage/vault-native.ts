@@ -55,6 +55,7 @@ import type { NanoHostCoveredReadinessClose } from './nanohost-epoch-invalidatio
 import type { NanoHostEpochInvalidation, NanoHostEpochReceipt } from './nanohost-port.js';
 import { NativeThreadLoginSchema } from './native-thread-login.js';
 import { type StorageDecision, storageRequestId } from './storage-owner.js';
+import { changeVaultRow, insertVaultGrant, vaultOrigin, vaultRows } from './vault-homes.js';
 import {
   type AdvanceActiveVaultReferenceVersionInput,
   assertAllowedInjectionPaths,
@@ -81,6 +82,7 @@ import {
   getVaultInjectionReceipt,
   getVaultReference,
   getWithdrawableUserVaultGrant,
+  listVaultGrants,
   listVaultInjectionReceipts,
   type NarrowVaultGrantConstraints,
   type RebindWorkspaceVaultReferenceInput,
@@ -104,6 +106,12 @@ import {
   type VaultUseRecord,
   vaultCredentialWriterOf,
 } from './vault-native-codecs.js';
+import {
+  livePlanOrigin,
+  proveVaultSupply,
+  repairVaultSupply,
+  revokeGrantTokens,
+} from './vault-supply.js';
 import { nativeProductScope } from './workspace-file-records.js';
 import { isTargetIssuedEffectAuthority } from './workspace-import-authority.js';
 
@@ -120,15 +128,23 @@ function createVaultReferenceWithInsertEvidence(
   input: CreateVaultReferenceInput
 ): CreateVaultReferenceResult {
   assertVaultReferenceScope(input);
+  const prior = getVaultReference(coreDb, input.referenceId);
+  if (prior) {
+    if (
+      prior.ownerScope !== input.ownerScope ||
+      prior.workspaceId !== (input.workspaceId ?? null) ||
+      prior.userId !== (input.userId ?? null)
+    )
+      throw new ControlProductPreconditionError();
+    return { inserted: false, reference: prior };
+  }
   const timestamp = input.now?.() ?? new Date().toISOString();
 
-  const result = coreDb.sqlite
-    .prepare(
-      `INSERT OR IGNORE INTO vault_references (
+  const result = changeVaultRow(
+    coreDb,
+    input,
+    `INSERT OR IGNORE INTO vault_references (
         reference_id,
-        owner_scope,
-        workspace_id,
-        user_id,
         display_name,
         secret_kind,
         backend_kind,
@@ -140,25 +156,20 @@ function createVaultReferenceWithInsertEvidence(
         login_quarantined,
         created_at,
         updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-    )
-    .run(
-      input.referenceId,
-      input.ownerScope,
-      input.workspaceId ?? null,
-      input.userId ?? null,
-      input.displayName,
-      input.secretKind,
-      input.backendKind,
-      input.backendLocator ?? null,
-      'active',
-      1,
-      input.login?.provider ?? null,
-      input.login?.accountId ?? null,
-      input.login ? Number(input.login.quarantined) : null,
-      timestamp,
-      timestamp
-    );
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    input.referenceId,
+    input.displayName,
+    input.secretKind,
+    input.backendKind,
+    input.backendLocator ?? null,
+    'active',
+    1,
+    input.login?.provider ?? null,
+    input.login?.accountId ?? null,
+    input.login ? Number(input.login.quarantined) : null,
+    timestamp,
+    timestamp
+  );
 
   return {
     inserted: result.changes === 1,
@@ -197,18 +208,17 @@ function advanceActiveVaultReferenceVersion(
     throw new Error(`Vault reference version must advance by exactly one: ${input.referenceId}`);
   }
 
-  const result = coreDb.sqlite
-    .prepare(
-      `UPDATE vault_references
+  const result = changeVaultRow(
+    coreDb,
+    reference,
+    `UPDATE vault_references
         SET current_version = ?, updated_at = ?
-        WHERE reference_id = ? AND status = 'active' AND current_version = ?`
-    )
-    .run(
-      input.currentVersion,
-      input.now?.() ?? new Date().toISOString(),
-      input.referenceId,
-      reference.currentVersion
-    );
+        WHERE reference_id = ? AND status = 'active' AND current_version = ?`,
+    input.currentVersion,
+    input.now?.() ?? new Date().toISOString(),
+    input.referenceId,
+    reference.currentVersion
+  );
 
   if (result.changes !== 1) {
     throw new Error(`Vault reference version changed concurrently: ${input.referenceId}`);
@@ -249,25 +259,17 @@ function revokeVaultReference(
       settleVaultCredentialWriter(coreDb, reference, writer.holder, 'fenced');
     const timestamp = input.now?.() ?? new Date().toISOString();
 
-    coreDb.sqlite
-      .prepare(
-        "UPDATE vault_references SET status = 'revoked', updated_at = ? WHERE reference_id = ?"
-      )
-      .run(timestamp, input.referenceId);
-    revokeVaultInjectionReceipts(coreDb, { referenceId: input.referenceId });
-    coreDb.sqlite
-      .prepare(
-        `UPDATE vault_injection_plans
-          SET status = 'revoked'
-          WHERE status = 'active'
-            AND grant_id IN (
-              SELECT grant_id FROM vault_grants WHERE vault_reference_id = ?
-            )`
-      )
-      .run(input.referenceId);
-    coreDb.sqlite
-      .prepare("UPDATE vault_grants SET status = 'revoked' WHERE vault_reference_id = ?")
-      .run(input.referenceId);
+    changeVaultRow(
+      coreDb,
+      reference,
+      "UPDATE vault_references SET status = 'revoked', updated_at = ? WHERE reference_id = ?",
+      timestamp,
+      input.referenceId
+    );
+    for (const grant of listVaultGrants(coreDb)) {
+      if (grant.vaultReferenceId === input.referenceId && grant.issuance === 'target')
+        cascadeGrantRevocation(coreDb, grant.grantId);
+    }
 
     return requireVaultReference(coreDb, input.referenceId);
   })();
@@ -297,23 +299,22 @@ function rebindWorkspaceVaultReference(
     throw new Error('Rebound vault reference version must be positive.');
   }
 
-  coreDb.sqlite
-    .prepare(
-      `UPDATE vault_references
+  changeVaultRow(
+    coreDb,
+    reference,
+    `UPDATE vault_references
         SET backend_kind = ?,
           backend_locator = ?,
           status = 'active',
           current_version = ?,
           updated_at = ?
-        WHERE reference_id = ?`
-    )
-    .run(
-      input.backendKind,
-      input.backendLocator,
-      input.currentVersion,
-      input.now?.() ?? new Date().toISOString(),
-      input.referenceId
-    );
+        WHERE reference_id = ?`,
+    input.backendKind,
+    input.backendLocator,
+    input.currentVersion,
+    input.now?.() ?? new Date().toISOString(),
+    input.referenceId
+  );
 
   return requireVaultReference(coreDb, input.referenceId);
 }
@@ -399,16 +400,20 @@ function narrowVaultGrant(
       if (original.expiresAt === null || expiry < Date.parse(original.expiresAt)) reduced = true;
     }
     if (!reduced) throw new VaultGrantNarrowingError(400);
-    const grant = createVaultGrant(coreDb, {
-      ...original,
-      grantId: input.replacementGrantId,
-      targetAgentId: constraints.targetAgentId ?? original.targetAgentId,
-      targetAgentSessionId: constraints.targetAgentSessionId ?? original.targetAgentSessionId,
-      targetCapabilityId: constraints.targetCapabilityId ?? original.targetCapabilityId,
-      allowedInjectionPaths: paths,
-      expiresAt: constraints.expiresAt ?? original.expiresAt,
-      now: () => timestamp,
-    });
+    const grant = createVaultGrant(
+      coreDb,
+      {
+        ...original,
+        grantId: input.replacementGrantId,
+        targetAgentId: constraints.targetAgentId ?? original.targetAgentId,
+        targetAgentSessionId: constraints.targetAgentSessionId ?? original.targetAgentSessionId,
+        targetCapabilityId: constraints.targetCapabilityId ?? original.targetCapabilityId,
+        allowedInjectionPaths: paths,
+        expiresAt: constraints.expiresAt ?? original.expiresAt,
+        now: () => timestamp,
+      },
+      original.grantId
+    );
     const revokedGrant = revokeVaultGrant(coreDb, { grantId: original.grantId });
     return { revokedGrant, grant };
   })();
@@ -422,7 +427,11 @@ function narrowVaultGrant(
  * @returns Stored vault grant record.
  * @throws Error when the id is malformed, a retained grant is imported, or reference and scope fields are invalid.
  */
-function createVaultGrant(coreDb: CoreDb, input: CreateVaultGrantInput): VaultGrantRecord {
+function createVaultGrant(
+  coreDb: CoreDb,
+  input: CreateVaultGrantInput,
+  replace?: string
+): VaultGrantRecord {
   if (!isEntityId('grant', input.grantId))
     throw new Error('Vault grant identifier is not canonical.');
   const existing = getVaultGrant(coreDb, input.grantId);
@@ -432,22 +441,34 @@ function createVaultGrant(coreDb: CoreDb, input: CreateVaultGrantInput): VaultGr
   assertVaultGrantScope(input);
   assertAllowedInjectionPaths(input.allowedInjectionPaths);
 
-  if (!getVaultReference(coreDb, input.vaultReferenceId)) {
-    throw new Error(`Vault reference not found: ${input.vaultReferenceId}`);
+  if (existing) {
+    if (
+      existing.ownerScope !== input.ownerScope ||
+      existing.workspaceId !== (input.workspaceId ?? null) ||
+      existing.userId !== (input.userId ?? null)
+    )
+      throw new ControlProductPreconditionError();
+    return existing;
   }
+  const reference = getVaultReference(coreDb, input.vaultReferenceId);
+  if (!reference) throw new Error(`Vault reference not found: ${input.vaultReferenceId}`);
+  if (reference.status !== 'active') throw new ControlProductPreconditionError();
+  const origin = vaultOrigin(coreDb, reference);
 
   const timestamp = input.now?.() ?? new Date().toISOString();
 
-  coreDb.sqlite
-    .prepare(
-      `INSERT OR IGNORE INTO vault_grants (
+  insertVaultGrant(
+    coreDb,
+    input,
+    replace,
+    `INSERT OR IGNORE INTO vault_grants (
         schema_version,
         grant_id,
         issuance,
         vault_reference_id,
-        owner_scope,
-        workspace_id,
-        user_id,
+        reference_scope,
+        reference_owner_id,
+        reference_generation,
         subject_summary,
         target_agent_id,
         target_agent_session_id,
@@ -459,28 +480,26 @@ function createVaultGrant(coreDb: CoreDb, input: CreateVaultGrantInput): VaultGr
         status,
         created_at,
         expires_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-    )
-    .run(
-      writeRetainedV1({}).schemaVersion,
-      input.grantId,
-      'target',
-      input.vaultReferenceId,
-      input.ownerScope,
-      input.workspaceId ?? null,
-      input.userId ?? null,
-      input.subjectSummary ?? null,
-      input.targetAgentId ?? null,
-      input.targetAgentSessionId ?? null,
-      input.targetCapabilityId ?? null,
-      JSON.stringify([...input.allowedInjectionPaths]),
-      input.lifetime,
-      input.policyDecisionId ?? null,
-      input.approvalId ?? null,
-      'active',
-      timestamp,
-      input.expiresAt ?? null
-    );
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    writeRetainedV1({}).schemaVersion,
+    input.grantId,
+    'target',
+    input.vaultReferenceId,
+    origin.scope,
+    origin.id,
+    origin.generation,
+    input.subjectSummary ?? null,
+    input.targetAgentId ?? null,
+    input.targetAgentSessionId ?? null,
+    input.targetCapabilityId ?? null,
+    JSON.stringify([...input.allowedInjectionPaths]),
+    input.lifetime,
+    input.policyDecisionId ?? null,
+    input.approvalId ?? null,
+    'active',
+    timestamp,
+    input.expiresAt ?? null
+  );
 
   return requireVaultGrant(coreDb, input.grantId);
 }
@@ -507,14 +526,21 @@ function revokeVaultGrant(coreDb: CoreDb, input: RevokeVaultGrantInput): VaultGr
  * @param grantId Grant to revoke.
  */
 function cascadeGrantRevocation(coreDb: CoreDb, grantId: string): void {
-  coreDb.sqlite
-    .prepare("UPDATE vault_grants SET status = 'revoked' WHERE grant_id = ?")
-    .run(grantId);
+  const grant = requireVaultGrant(coreDb, grantId);
+  if (grant.status !== 'revoked')
+    changeVaultRow(
+      coreDb,
+      grant,
+      "UPDATE vault_grants SET status = 'revoked' WHERE grant_id = ?",
+      grantId
+    );
+  const origin = vaultOrigin(coreDb, grant);
   coreDb.sqlite
     .prepare(
-      "UPDATE vault_injection_plans SET status = 'revoked' WHERE grant_id = ? AND status = 'active'"
+      "UPDATE vault_injection_plans SET status = 'revoked' WHERE grant_id = ? AND status = 'active' AND grant_scope=? AND grant_owner_id=? AND grant_generation=?"
     )
-    .run(grantId);
+    .run(grantId, origin.scope, origin.id, origin.generation);
+  revokeGrantTokens(coreDb, grantId, origin);
   revokeVaultInjectionReceipts(coreDb, { grantId });
 }
 
@@ -596,11 +622,12 @@ function createVaultInjectionPlan(
 
   const timestamp = input.now?.() ?? new Date().toISOString();
 
+  const origin = proveVaultSupply(coreDb, grant);
   coreDb.sqlite
     .prepare(
       `INSERT OR IGNORE INTO vault_injection_plans (
         plan_id,
-        grant_id,
+        grant_id, grant_scope, grant_owner_id, grant_generation, material_version,
         package_snapshot_id,
         capability_id,
         injection_visibility,
@@ -612,11 +639,15 @@ function createVaultInjectionPlan(
         backend_capability_requirement,
         status,
         created_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
     )
     .run(
       input.planId,
       input.grantId,
+      origin.scope,
+      origin.id,
+      origin.generation,
+      origin.version,
       input.packageSnapshotId ?? null,
       input.capabilityId ?? null,
       input.injectionVisibility,
@@ -646,6 +677,8 @@ function createVaultInjectionPlan(
   ) {
     throw new Error('Vault injection plan identity conflict.');
   }
+  if (stored.status === 'active' || input.identityMaterial)
+    livePlanOrigin(coreDb, input.planId, input.grantId);
   if (input.identityMaterial) issueRunBoundAccessTokenInDb(coreDb, stored, input.identityMaterial);
   return stored;
 }
@@ -660,7 +693,8 @@ function createVaultInjectionPlan(
  */
 function createVaultInjectionReceipt(
   coreDb: CoreDb,
-  input: CreateVaultInjectionReceiptInput
+  input: CreateVaultInjectionReceiptInput,
+  currentVersion?: number
 ): VaultInjectionReceiptRecord {
   const plan = getVaultInjectionPlan(coreDb, input.planId);
 
@@ -674,12 +708,19 @@ function createVaultInjectionReceipt(
     throw new Error('Injection receipt grant id must match the injection plan grant id.');
   }
 
+  const origin = livePlanOrigin(
+    coreDb,
+    input.planId,
+    input.grantId,
+    input.revocationStatus === 'active' && !getVaultInjectionReceipt(coreDb, input.receiptId),
+    currentVersion
+  );
   coreDb.sqlite
     .prepare(
       `INSERT OR IGNORE INTO vault_injection_receipts (
         receipt_id,
         plan_id,
-        grant_id,
+        grant_id, grant_scope, grant_owner_id, grant_generation,
         agent_session_id,
         capability_call_id,
         backend_summary,
@@ -689,12 +730,15 @@ function createVaultInjectionReceipt(
         exposure_class,
         revocation_status,
         audit_event_id
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
     )
     .run(
       input.receiptId,
       input.planId,
       input.grantId,
+      origin.scope,
+      origin.id,
+      origin.generation,
       input.agentSessionId ?? null,
       input.capabilityCallId ?? null,
       input.backendSummary,
@@ -732,10 +776,17 @@ function createVaultInjectionReceipt(
  * @param target Exact grant or reference whose dependent active receipts must advance.
  */
 function revokeVaultInjectionReceipts(coreDb: CoreDb, target: ReceiptRevocationTarget): void {
-  const byGrant = 'grantId' in target;
+  if ('referenceId' in target) {
+    for (const grant of listVaultGrants(coreDb)) {
+      if (grant.vaultReferenceId === target.referenceId && grant.issuance === 'target')
+        revokeVaultInjectionReceipts(coreDb, { grantId: grant.grantId });
+    }
+    return;
+  }
+  const origin = vaultOrigin(coreDb, requireVaultGrant(coreDb, target.grantId));
   // Reference revocation already fences its writer, including an uncompleted pending holder.
   // Grant revocation needs only the current holder, rather than the grant's receipt history.
-  if (byGrant) {
+  {
     const grant = getVaultGrant(coreDb, target.grantId);
     const reference = grant && getVaultReference(coreDb, grant.vaultReferenceId);
     const writer = reference && vaultCredentialWriterOf(reference);
@@ -746,9 +797,7 @@ function revokeVaultInjectionReceipts(coreDb: CoreDb, target: ReceiptRevocationT
     )
       settleVaultCredentialWriter(coreDb, reference, writer.holder, 'fenced');
   }
-  const predicate = byGrant
-    ? 'grant_id = ?'
-    : 'grant_id IN (SELECT grant_id FROM vault_grants WHERE vault_reference_id = ?)';
+
   coreDb.sqlite
     .prepare(
       `UPDATE vault_injection_receipts
@@ -760,9 +809,9 @@ function revokeVaultInjectionReceipts(coreDb: CoreDb, target: ReceiptRevocationT
              (plan.backend_capability_requirement = 'worker-control' AND
               plan.injection_visibility IN ('external-handle','runtime-token')))
        ) THEN 'revoked' ELSE 'stale-session' END
-       WHERE revocation_status = 'active' AND ${predicate}`
+       WHERE revocation_status = 'active' AND grant_id=? AND grant_scope=? AND grant_owner_id=? AND grant_generation=?`
     )
-    .run(byGrant ? target.grantId : target.referenceId);
+    .run(target.grantId, origin.scope, origin.id, origin.generation);
 }
 
 /** Uses one fixed redacted domain refusal for failed writer compare-and-swap predicates. */
@@ -785,11 +834,14 @@ function writeVaultCredentialWriter(
 ): void {
   assertControlProductWriter(db.sqlite);
   const value = VaultCredentialWriterSchema.parse(writer);
-  db.sqlite
-    .prepare(
-      'UPDATE vault_references SET credential_writer_json = ?, updated_at = ? WHERE reference_id = ?'
-    )
-    .run(JSON.stringify(writeRetainedV1(value)), now, referenceId);
+  changeVaultRow(
+    db,
+    requireVaultReference(db, referenceId),
+    'UPDATE vault_references SET credential_writer_json = ?, updated_at = ? WHERE reference_id = ?',
+    JSON.stringify(writeRetainedV1(value)),
+    now,
+    referenceId
+  );
 }
 
 /** Reserves one family, or releases only Core's exact never-dispatched reservation. */
@@ -887,13 +939,11 @@ function vaultEpochHolders(
   placement: VaultEpochPlacement,
   fencedBy?: Extract<NanoHostEpochReceipt, { disposition: 'applied' }>
 ) {
-  const rows = db.sqlite
-    .prepare(`SELECT reference_id AS referenceId, credential_writer_json AS writer
-    FROM vault_references WHERE credential_writer_json IS NOT NULL`)
-    .all() as {
-    referenceId: string;
-    writer: string;
-  }[];
+  const rows = vaultRows(
+    db,
+    `SELECT reference_id AS referenceId, credential_writer_json AS writer
+    FROM vault_references WHERE credential_writer_json IS NOT NULL`
+  ) as unknown as { referenceId: string; writer: string }[];
   const holders: { referenceId: string; holder: string }[] = [];
   const seen = new Set<string>();
   for (const row of rows) {
@@ -1228,7 +1278,7 @@ export function applyControlVault(
           throw credentialFamilyBusy();
         if (current.reference.currentVersion !== authority.materialVersion)
           throw new Error('Credential material generation changed during replacement.');
-        createVaultInjectionReceipt(db, definedFields(receipt));
+        createVaultInjectionReceipt(db, definedFields(receipt), authority.materialVersion);
         const changed = db.sqlite
           .prepare(
             "UPDATE vault_injection_receipts SET revocation_status='revoked' WHERE receipt_id=? AND revocation_status='active'"
@@ -1275,8 +1325,8 @@ export function applyControlVault(
           audit.authentication?.credentialKind !== authority.issuer.kind
         )
           throw new ControlProductPreconditionError();
-        const value = createVaultGrant(db, withClock(grant));
         applyControlVault(db, { kind: 'audit-insert', record: audit });
+        const value = createVaultGrant(db, withClock(grant));
         result = { kind: request.kind, value };
         break;
       }
@@ -1286,7 +1336,6 @@ export function applyControlVault(
         const { grant, audit } = request.record;
         if (audit.vaultGrantId !== grant.replacementGrantId)
           throw new ControlProductPreconditionError();
-        const value = narrowVaultGrant(db, withClock(grant));
         if (request.kind === 'workspace-grant-narrow') {
           const { publicMutation } = request.record;
           if (
@@ -1299,6 +1348,7 @@ export function applyControlVault(
             throw new ControlProductPreconditionError();
         }
         applyControlVault(db, { kind: 'audit-insert', record: audit });
+        const value = narrowVaultGrant(db, withClock(grant));
         result = { kind: request.kind, value };
         break;
       }
@@ -1330,15 +1380,14 @@ export function applyControlVault(
       case 'reference-login-state': {
         const reference = requireVaultReference(db, request.record.referenceId);
         if (reference.login!.quarantined !== request.record.quarantined)
-          db.sqlite
-            .prepare(
-              'UPDATE vault_references SET login_quarantined = ?, updated_at = ? WHERE reference_id = ?'
-            )
-            .run(
-              Number(request.record.quarantined),
-              request.record.now ?? new Date().toISOString(),
-              reference.referenceId
-            );
+          changeVaultRow(
+            db,
+            reference,
+            'UPDATE vault_references SET login_quarantined = ?, updated_at = ? WHERE reference_id = ?',
+            Number(request.record.quarantined),
+            request.record.now ?? new Date().toISOString(),
+            reference.referenceId
+          );
         // Quarantine fences access without revoking the reference or claiming that guest bytes are gone.
         if (request.record.quarantined)
           revokeVaultInjectionReceipts(db, { referenceId: reference.referenceId });
@@ -1353,6 +1402,10 @@ export function applyControlVault(
         break;
       case 'grant-create':
         result = { kind: request.kind, value: createVaultGrant(db, withClock(request.record)) };
+        break;
+      case 'supply-repair':
+        repairVaultSupply(db, cascadeGrantRevocation);
+        result = { kind: request.kind, value: null };
         break;
       case 'grant-revoke':
         result = { kind: request.kind, value: revokeVaultGrant(db, withClock(request.record)) };
@@ -1459,7 +1512,11 @@ export function applyControlVault(
         activateVaultCredentialWriter(db, request.record, nativeRead?.nanoHost?.native);
         result = {
           kind: request.kind,
-          value: createVaultInjectionReceipt(db, definedFields(request.record)),
+          value: createVaultInjectionReceipt(
+            db,
+            definedFields(request.record),
+            request.record.workerAuthority?.materialVersion ?? request.record.expectedVersion
+          ),
         };
         break;
       }
@@ -1891,16 +1948,17 @@ function applyHarnessLoginNativeEffect(
     }
     // Sparse/unknown evidence cannot erase a valid exhaustion observation.
     if (previous?.state === 'exhausted' && observation.state === 'unknown') return reference;
-    const result = coreDb.sqlite
-      .prepare(`UPDATE vault_references SET login_observations_json=?,updated_at=?
-        WHERE reference_id=? AND current_version=? AND login_account_id=? AND login_quarantined=0 AND status='active'`)
-      .run(
-        JSON.stringify(writeRetainedV1(observation)),
-        record.now,
-        reference.referenceId,
-        record.materialGeneration,
-        record.accountId
-      );
+    const result = changeVaultRow(
+      coreDb,
+      reference,
+      `UPDATE vault_references SET login_observations_json=?,updated_at=?
+        WHERE reference_id=? AND current_version=? AND login_account_id=? AND login_quarantined=0 AND status='active'`,
+      JSON.stringify(writeRetainedV1(observation)),
+      record.now,
+      reference.referenceId,
+      record.materialGeneration,
+      record.accountId
+    );
     if (result.changes !== 1) return refuse();
     return getVaultReference(coreDb, reference.referenceId) ?? refuse();
   } finally {

@@ -35,6 +35,9 @@ export const vaultGrants = sqliteTable(
     issuance: text('issuance').$type<VaultGrantIssuance>().notNull(),
     /** Vault reference authorized by this grant. */
     vaultReferenceId: text('vault_reference_id').notNull(),
+    referenceScope: text('reference_scope').$type<VaultReferenceOwnerScope>().notNull(),
+    referenceOwnerId: text('reference_owner_id').notNull(),
+    referenceGeneration: integer('reference_generation').notNull(),
     /** Scope that owns this grant metadata. */
     ownerScope: text('owner_scope').$type<VaultGrantOwnerScope>().notNull(),
     /** Workspace id when the owner scope is workspace. */

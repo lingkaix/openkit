@@ -34,6 +34,7 @@ import type {
   VaultUseOwnerScope,
   VaultUseResolvingPath,
 } from './schema/index.js';
+import { oneVaultRow, orderVaultRows, vaultOrigin, vaultRows } from './vault-homes.js';
 
 /** Explicit metadata on one User-owned harness refresh family; no material or use authority. */
 export interface HarnessLoginMetadata {
@@ -209,11 +210,10 @@ export function getVaultReference(
   coreDb: CoreDb,
   referenceId: string
 ): VaultReferenceRecord | null {
-  const row = coreDb.sqlite
-    .prepare(`${vaultReferenceSelectSql()} WHERE reference_id = ?`)
-    .get(referenceId) as VaultReferenceRow | undefined;
-
-  return row ? mapVaultReferenceRow(row) : null;
+  const row = oneVaultRow(
+    vaultRows(coreDb, `${vaultReferenceSelectSql()} WHERE reference_id = ?`, [referenceId])
+  );
+  return row ? mapVaultReferenceRow(row as unknown as VaultReferenceRow) : null;
 }
 
 /**
@@ -224,9 +224,10 @@ export function getVaultReference(
  */
 export function listVaultReferences(coreDb: CoreDb): VaultReferenceRecord[] {
   return (
-    coreDb.sqlite
-      .prepare(`${vaultReferenceSelectSql()} ORDER BY created_at ASC, reference_id ASC`)
-      .all() as VaultReferenceRow[]
+    orderVaultRows(
+      vaultRows(coreDb, vaultReferenceSelectSql()),
+      'reference_id'
+    ) as unknown as VaultReferenceRow[]
   ).map(mapVaultReferenceRow);
 }
 
@@ -243,12 +244,11 @@ export function readCurrentExhaustedLoginAccounts(
 ): ReadonlySet<string> {
   const exhausted = new Set<string>();
   if (accountIds.size === 0) return exhausted;
-  const query = coreDb.sqlite.prepare(
-    `${vaultReferenceSelectSql()}
-    WHERE owner_scope = 'user' AND login_provider = 'codex' AND login_account_id = ?`
+  const logins = listVaultReferences(coreDb).filter(
+    (reference) => reference.login?.provider === 'codex'
   );
   for (const accountId of accountIds) {
-    const references = (query.all(accountId) as VaultReferenceRow[]).map(mapVaultReferenceRow);
+    const references = logins.filter((reference) => reference.login?.accountId === accountId);
     // A grant controls use, not the validity of an already accepted observation on its family.
     if (
       references.some(
@@ -274,13 +274,10 @@ export function listWorkspaceVaultReferences(
   workspaceId: string
 ): VaultReferenceRecord[] {
   return (
-    coreDb.sqlite
-      .prepare(
-        `${vaultReferenceSelectSql()}
-        WHERE owner_scope = 'workspace' AND workspace_id = ?
-        ORDER BY created_at ASC, reference_id ASC`
-      )
-      .all(workspaceId) as VaultReferenceRow[]
+    vaultRows(coreDb, `${vaultReferenceSelectSql()} ORDER BY created_at,reference_id`, [], {
+      ownerScope: 'workspace',
+      workspaceId,
+    }) as unknown as VaultReferenceRow[]
   ).map(mapVaultReferenceRow);
 }
 
@@ -293,10 +290,10 @@ export function listWorkspaceVaultReferences(
  */
 export function listUserVaultReferences(coreDb: CoreDb, userId: string): VaultReferenceRecord[] {
   return (
-    coreDb.sqlite
-      .prepare(`${vaultReferenceSelectSql()}
-    WHERE owner_scope = 'user' AND user_id = ? ORDER BY created_at ASC, reference_id ASC`)
-      .all(userId) as VaultReferenceRow[]
+    vaultRows(coreDb, `${vaultReferenceSelectSql()} ORDER BY created_at,reference_id`, [], {
+      ownerScope: 'user',
+      userId,
+    }) as unknown as VaultReferenceRow[]
   ).map(mapVaultReferenceRow);
 }
 
@@ -361,9 +358,6 @@ export function assertVaultReferenceScope(input: CreateVaultReferenceInput): voi
 export function vaultReferenceSelectSql(): string {
   return `SELECT
     reference_id,
-    owner_scope,
-    workspace_id,
-    user_id,
     display_name,
     secret_kind,
     backend_kind,
@@ -507,6 +501,9 @@ export interface VaultGrantRecord {
 
 /** Raw SQLite row for one vault grant. */
 export interface VaultGrantRow {
+  readonly reference_scope: VaultReferenceOwnerScope | null;
+  readonly reference_owner_id: string | null;
+  readonly reference_generation: number | null;
   readonly schemaVersion: unknown;
   readonly grant_id: string;
   readonly issuance: 'target' | 'imported-history';
@@ -604,11 +601,10 @@ export class VaultGrantNarrowingError extends Error {
  * @returns Vault grant record, or null.
  */
 export function getVaultGrant(coreDb: CoreDb, grantId: string): VaultGrantRecord | null {
-  const row = coreDb.sqlite.prepare(`${vaultGrantSelectSql()} WHERE grant_id = ?`).get(grantId) as
-    | VaultGrantRow
-    | undefined;
-
-  return row ? mapVaultGrantRow(row) : null;
+  const row = oneVaultRow(
+    vaultRows(coreDb, `${vaultGrantSelectSql()} WHERE grant_id = ?`, [grantId])
+  );
+  return row ? linkedVaultGrant(coreDb, row as unknown as VaultGrantRow) : null;
 }
 
 /**
@@ -619,10 +615,11 @@ export function getVaultGrant(coreDb: CoreDb, grantId: string): VaultGrantRecord
  */
 export function listVaultGrants(coreDb: CoreDb): VaultGrantRecord[] {
   return (
-    coreDb.sqlite
-      .prepare(`${vaultGrantSelectSql()} ORDER BY created_at ASC, grant_id ASC`)
-      .all() as VaultGrantRow[]
-  ).map(mapVaultGrantRow);
+    orderVaultRows(
+      vaultRows(coreDb, vaultGrantSelectSql()),
+      'grant_id'
+    ) as unknown as VaultGrantRow[]
+  ).map((row) => linkedVaultGrant(coreDb, row));
 }
 
 /**
@@ -637,12 +634,28 @@ export function listExportableWorkspaceVaultGrants(
   workspaceId: string
 ): VaultGrantRecord[] {
   return (
-    coreDb.sqlite
-      .prepare(
-        `${vaultGrantSelectSql()} WHERE owner_scope = 'workspace' AND workspace_id = ? ORDER BY created_at ASC, grant_id ASC`
-      )
-      .all(workspaceId) as VaultGrantRow[]
+    vaultRows(coreDb, `${vaultGrantSelectSql()} ORDER BY created_at,grant_id`, [], {
+      ownerScope: 'workspace',
+      workspaceId,
+    }) as unknown as VaultGrantRow[]
   ).map(mapVaultGrantRow);
+}
+
+/** Never follow a reused reference id to a different owner or generation. */
+function linkedVaultGrant(core: CoreDb, row: VaultGrantRow): VaultGrantRecord {
+  const grant = mapVaultGrantRow(row);
+  if (grant.issuance === 'target') {
+    const ref = getVaultReference(core, grant.vaultReferenceId);
+    if (!ref) throw new Error('Vault grant reference owner unavailable.');
+    const origin = vaultOrigin(core, ref);
+    if (
+      origin.scope !== row.reference_scope ||
+      origin.id !== row.reference_owner_id ||
+      origin.generation !== row.reference_generation
+    )
+      throw new Error('Vault grant reference origin changed.');
+  }
+  return grant;
 }
 
 /**
@@ -713,9 +726,9 @@ export function vaultGrantSelectSql(): string {
     grant_id,
     issuance,
     vault_reference_id,
-    owner_scope,
-    workspace_id,
-    user_id,
+    reference_scope,
+    reference_owner_id,
+    reference_generation,
     subject_summary,
     target_agent_id,
     target_agent_session_id,
@@ -2254,6 +2267,7 @@ export const ControlVaultInputSchema = z.discriminatedUnion('kind', [
         .strict(),
     })
     .strict(),
+  z.strictObject({ kind: z.literal('supply-repair'), record: z.strictObject({}) }),
   z
     .object({
       kind: z.literal('grant-revoke'),
@@ -2371,6 +2385,7 @@ export const ControlVaultResultSchema = z.discriminatedUnion('kind', [
     .strict(),
   z.object({ kind: z.literal('reference-rebind'), value: VaultReferenceRecordSchema }).strict(),
   z.object({ kind: z.literal('grant-create'), value: VaultGrantRecordSchema }).strict(),
+  z.strictObject({ kind: z.literal('supply-repair'), value: z.null() }),
   z.object({ kind: z.literal('grant-revoke'), value: VaultGrantRecordSchema }).strict(),
   z
     .object({
@@ -2410,6 +2425,7 @@ export interface ControlVaultResultMap {
   'reference-login-state': VaultReferenceRecord;
   'reference-rebind': VaultReferenceRecord;
   'grant-create': VaultGrantRecord;
+  'supply-repair': null;
   'grant-revoke': VaultGrantRecord;
   'grant-narrow': { revokedGrant: VaultGrantRecord; grant: VaultGrantRecord };
   'use-create': VaultUseRecord;
@@ -2478,6 +2494,7 @@ export interface ControlVaultMainInputMap {
   >;
   'reference-rebind': RebindWorkspaceVaultReferenceInput & PublicMutationAuthorityInput;
   'grant-create': CreateVaultGrantInput & ServerMcpAuthorityInput & PublicMutationAuthorityInput;
+  'supply-repair': Record<string, never>;
   'grant-revoke': RevokeVaultGrantInput & ServerMcpAuthorityInput & PublicMutationAuthorityInput;
   'grant-narrow': {
     readonly grantId: string;

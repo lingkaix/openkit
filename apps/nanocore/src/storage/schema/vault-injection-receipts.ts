@@ -1,6 +1,6 @@
 import type { VaultCredentialExposureClass } from '@openkit/app-api-schemas';
 import { sql } from 'drizzle-orm';
-import { check, index, sqliteTable, text } from 'drizzle-orm/sqlite-core';
+import { check, index, integer, sqliteTable, text } from 'drizzle-orm/sqlite-core';
 
 /** Durable injection receipt revocation statuses. */
 export type VaultInjectionReceiptRevocationStatus =
@@ -21,6 +21,9 @@ export const vaultInjectionReceipts = sqliteTable(
     planId: text('plan_id').notNull(),
     /** Vault grant used by this receipt. */
     grantId: text('grant_id').notNull(),
+    grantScope: text('grant_scope').notNull(),
+    grantOwnerId: text('grant_owner_id').notNull(),
+    grantGeneration: integer('grant_generation').notNull(),
     /** AgentSession id when the receipt belongs to an AgentSession. */
     agentSessionId: text('agent_session_id'),
     /** Capability call id when the receipt belongs to one capability call. */

@@ -29,6 +29,7 @@ import {
   getVaultReference,
   type VaultInjectionPlanRecord,
 } from '../storage/vault-native-codecs.js';
+import { livePlanOrigin } from '../storage/vault-supply.js';
 import {
   getOpenKitAccessTokenRecord,
   insertOpenKitAccessTokenRecord,
@@ -41,6 +42,11 @@ const DECLARATION_ID = 'security_honey_inbound';
 
 /** Original admitted supply and attempt, before an AEP can be published or delivered. */
 function originalSupply(db: CoreDb, plan: VaultInjectionPlanRecord) {
+  try {
+    livePlanOrigin(db, plan.planId, plan.grantId);
+  } catch {
+    return null;
+  }
   const grant = getVaultGrant(db, plan.grantId);
   const reference = grant && getVaultReference(db, grant.vaultReferenceId);
   if (

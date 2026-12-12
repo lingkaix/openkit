@@ -408,6 +408,7 @@ const bootResult = await runBootPhases({
           // File validation cannot query projections that still need their scoped migrations.
           FsStore.validateFileAuthority(dataRoot, serverWorkReader);
         });
+        await writer.vault(coreDb, 'supply-repair', {});
         await resumeDeletedWorkspaceReaping(coreDb);
         const indexRebuildEvents = rebuildInvalidExistingWorkspaceDerivedIndexes(dataRoot);
         await recordBootStartAudit({

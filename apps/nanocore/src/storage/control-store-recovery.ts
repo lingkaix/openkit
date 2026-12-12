@@ -89,6 +89,7 @@ import {
   RECURRING_PORTABLE_PATHS,
   readRecurringPortableFiles,
 } from './recurring-portable-history.js';
+import { makeVaultHistoryInert } from './vault-portable.js';
 import {
   endCaptureInDb,
   inspectCapture,
@@ -448,6 +449,7 @@ export function applyControlRecoveryCleanup(
     remapControlThreadOwners(db, pairs);
   }
   pauseRestoredSchedules(db);
+  makeVaultHistoryInert(db.sqlite);
   recoverRunningCapabilityCalls({ workspaceDb: db });
   const captures = db.sqlite
     .prepare("SELECT capture_id FROM workspace_capture_records WHERE state='active'")

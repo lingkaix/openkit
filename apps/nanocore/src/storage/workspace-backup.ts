@@ -154,6 +154,7 @@ import {
   readRecurringPortableFiles,
 } from './recurring-portable-history.js';
 import { readRecurringOccurrence } from './recurring-records.js';
+import { redactVaultBackup } from './vault-portable.js';
 import { assertWorkspaceArchiveFilePath, workspaceArchiveHeader } from './workspace-archive.js';
 import type {
   SnapshotSource,
@@ -2736,6 +2737,7 @@ async function captureWorkspaceBackup(
       });
       if (copied.bytes !== entry.bytes) refuse('incomplete-closure');
     }
+    redactVaultBackup(join(staging.workspaceRoot, 'db/workspace.sqlite'));
     const openArchivedCut = () =>
       bindWorkspaceSqlite(
         database(join(staging!.workspaceRoot, 'db/workspace.sqlite')),

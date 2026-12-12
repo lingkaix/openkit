@@ -1,4 +1,4 @@
-import { index, sqliteTable, text } from 'drizzle-orm/sqlite-core';
+import { index, integer, sqliteTable, text } from 'drizzle-orm/sqlite-core';
 
 /** Durable injection visibility classes derived from the shared schema. */
 export type InjectionVisibility = import('@openkit/app-api-schemas').InjectionVisibility;
@@ -16,6 +16,10 @@ export const vaultInjectionPlans = sqliteTable(
     planId: text('plan_id').primaryKey().notNull(),
     /** Vault grant authorized by this plan. */
     grantId: text('grant_id').notNull(),
+    grantScope: text('grant_scope').notNull(),
+    grantOwnerId: text('grant_owner_id').notNull(),
+    grantGeneration: integer('grant_generation').notNull(),
+    materialVersion: integer('material_version').notNull(),
     /** Agent Environment Package snapshot id when applicable. */
     packageSnapshotId: text('package_snapshot_id'),
     /** Capability id when applicable. */
