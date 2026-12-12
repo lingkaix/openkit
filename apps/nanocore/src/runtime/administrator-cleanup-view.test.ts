@@ -1124,7 +1124,7 @@ describe('administrator runtime cleanup view', () => {
       .run();
     nativeFixture(input.coreDb)
       .sqlite.prepare(
-        "UPDATE sandbox_runtime_records SET cleanup_state = 'unknown', health_state = 'unknown'"
+        "UPDATE sandbox_runtime_records SET lifecycle_state = 'lost', cleanup_state = 'unknown', health_state = 'unknown'"
       )
       .run();
     writeFileSync(join(input.dataRoot, 'orphan-cleanup-canary'), PRIVATE);

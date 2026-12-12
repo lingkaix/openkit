@@ -20360,7 +20360,7 @@ describe('createConfiguredTurnExecutor', () => {
           timestamp: '2026-10-02T08:02:20.267Z',
         });
       if (dirty) {
-        mutateAdmittedTestNanoHost(coreDb, (sqlite) => sqlite.exec(`UPDATE sandbox_runtime_records SET lifecycle_state = 'closed',
+        mutateAdmittedTestNanoHost(coreDb, (sqlite) => sqlite.exec(`UPDATE sandbox_runtime_records SET lifecycle_state = 'lost',
           health_state = 'unknown', drain_state = 'draining', cleanup_state = 'unknown';
           UPDATE harness_instance_records SET lifecycle_state = 'closed', drain_state = 'draining';
           UPDATE agent_session_runtime_bindings SET lifecycle_state = 'failed', cleanup_state = 'unknown'`));
@@ -20751,7 +20751,7 @@ releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
         // Inject an incomplete projection; the readiness producer correctly rejects this as a proof.
         mutateAdmittedTestNanoHost(coreDb, (sqlite) => sqlite
           .prepare(
-            'UPDATE nanohost_runtime_targets SET predecessor_fenced = 0, ready = 1, fresh_empty = 1, physical_epoch = ? WHERE target_id = ? AND connection_generation = ?'
+            "UPDATE nanohost_runtime_targets SET predecessor_fenced = 0, lifecycle_state = 'Online', ready = 1, fresh_empty = 1, physical_epoch = ? WHERE target_id = ? AND connection_generation = ?"
           )
           .run('hepoch_019af584-0001-7abc-8123-456789abcdef', unfenced.targetId, unfenced.connectionGeneration));
         // Fresh readiness is insufficient while this successor has not fenced its exact predecessor.

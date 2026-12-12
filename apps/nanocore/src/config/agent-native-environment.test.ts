@@ -317,7 +317,7 @@ describe('Agent public native environment administration', () => {
       },
     ]);
     f.native.setup((sqlite) =>
-      sqlite.prepare("UPDATE sandbox_runtime_records SET lifecycle_state = 'closed'").run()
+      sqlite.prepare("UPDATE sandbox_runtime_records SET lifecycle_state = 'stopped'").run()
     );
     expect(f.service.view(actor, f.fileId).applied[0]).toMatchObject({
       state: 'unknown',

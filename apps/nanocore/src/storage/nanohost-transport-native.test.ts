@@ -2048,7 +2048,7 @@ it.each(['before close preparation', 'after close preparation'] as const)(
     const installSuccessor = () =>
       f
         .nativeSql(
-          'UPDATE nanohost_runtime_targets SET connection_generation=2, ready=1, fresh_empty=1, physical_epoch=?'
+          "UPDATE nanohost_runtime_targets SET connection_generation=2, lifecycle_state='Online', ready=1, fresh_empty=1, physical_epoch=?"
         )
         .run(physicalEpoch);
     const prepare = vi.mocked(Database.prototype.prepare);
