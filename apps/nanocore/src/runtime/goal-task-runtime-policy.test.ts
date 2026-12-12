@@ -420,7 +420,7 @@ describe('Goal Coordinator missing Task grant routing', () => {
         workspaceId: f.scope.workspaceId,
         threadId: mcp.turn.threadId,
         turnId: mcp.turn.id,
-        agentSessionId: mcp.turn.agentSessionId!,
+        agentSessionId: f.store.getTurnLineage(f.store.getTurnById(mcp.turn.id))!.launchId!,
         packageSnapshotId: mcp.packageSnapshotId,
       },
       expectedPolicyRevision: f.services.goalDomain.currentRevision(),
