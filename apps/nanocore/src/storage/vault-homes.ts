@@ -1,5 +1,6 @@
 import { join } from 'node:path';
 import { setImmediate } from 'node:timers/promises';
+import { isMainThread } from 'node:worker_threads';
 import { isEntityId } from '@openkit/protocol';
 import type Database from 'better-sqlite3';
 import { ControlProductPreconditionError } from './control-product-writer.js';
@@ -205,61 +206,60 @@ export function vaultRows(
   return rows;
 }
 
-const routes = new WeakMap<Database.Database, Map<string, VaultOrigin>>();
+type Route = {
+  home: VaultOrigin;
+  versions: WeakMap<Database.Database, number>;
+};
+const routes = new WeakMap<Database.Database, Map<string, Route>>();
 
-/** A hint selects one probe, never an authority result. An incomplete search
- * can establish a hit, not absence. A complete search also checks ambiguity. */
-function resolveHomeById<T>(
-  core: CoreDb,
-  key: string,
-  lookup: (home: VaultOrigin) => T | null | undefined
-) {
+/** An incomplete move can leave the hinted row intact. Recheck membership
+ * and reader revisions even on a hit. Only the same query-only connection
+ * can reuse its revision; the Core writer can also see its own mutations. */
+function resolveHomeById(core: CoreDb, sql: string, id: string) {
+  const key = `${sql}:${id}`;
   let hints = routes.get(core.sqlite);
   if (!hints) {
     hints = new Map();
     routes.set(core.sqlite, hints);
   }
   const prior = hints.get(key);
+  const versions = prior?.versions ?? new WeakMap<Database.Database, number>();
   let skipped = false;
-  if (prior) {
-    const selected =
-      prior.scope === 'workspace' ? readWorkspaceLifecycle(core.sqlite, prior.id) : undefined;
-    const current =
-      (!selected || selected.state === 'active') &&
-      (selected?.generation ?? 1) === prior.generation;
-    if (current) {
-      const hit = lookup(prior);
-      if (hit != null) return hit;
-      skipped = hit === undefined;
-    }
-    hints.delete(key);
-  }
-  let match: { home: VaultOrigin; value: T } | undefined;
+  let match: { home: VaultOrigin; value: QueryRow } | undefined;
   for (const home of vaultHomes(core)) {
-    if (prior?.id === home.id && prior.generation === home.generation) continue;
-    const value = lookup(home);
+    const value = probe(core, home, (sqlite) => {
+      let version: number | undefined;
+      if (isMainThread && home.scope !== 'server' && home.id !== prior?.home.id) {
+        // Sample before the ID read so a concurrent commit cannot make an
+        // earlier observation look current. Never remember a skipped probe.
+        version = (statement(sqlite, 'PRAGMA data_version').get() as { data_version: number })
+          .data_version;
+        if (version !== undefined && versions.get(sqlite) === version) return null;
+      }
+      const row = statement(sqlite, sql).get(id) as Record<string, unknown> | undefined;
+      if (!row && version !== undefined) versions.set(sqlite, version);
+      return row ? located(home, row) : null;
+    });
     if (value === undefined) skipped = true;
     if (value == null) continue;
-    if (match || (prior && prior.scope !== 'server' && home.scope === 'server'))
+    if (match || (prior && prior.home.scope !== 'server' && home.scope === 'server'))
       throw new ControlProductPreconditionError();
     match = { home, value };
   }
+  // An unrelated unavailable home need not block a Main read. The Worker
+  // must establish uniqueness before mutating a live copy, even on a hit.
+  if (skipped && (!isMainThread || !match)) throw unavailable(core);
   if (match) {
-    if (hints.size >= 4096) hints.delete(hints.keys().next().value!);
-    hints.set(key, match.home);
+    if (!prior && hints.size >= 4096) hints.delete(hints.keys().next().value!);
+    hints.set(key, { home: match.home, versions });
     return match.value;
   }
-  if (skipped) throw unavailable(core);
+  hints.delete(key);
   return undefined;
 }
 
 export function vaultRow(core: CoreDb, sql: string, id: string) {
-  return resolveHomeById(core, `${sql}:${id}`, (origin) =>
-    probe(core, origin, (sqlite) => {
-      const row = statement(sqlite, sql).get(id) as Record<string, unknown> | undefined;
-      return row ? located(origin, row) : null;
-    })
-  );
+  return resolveHomeById(core, sql, id);
 }
 
 export function orderVaultRows(rows: QueryRow[], key: string) {
