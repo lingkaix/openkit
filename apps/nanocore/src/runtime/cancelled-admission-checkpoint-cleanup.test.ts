@@ -53,6 +53,7 @@ import { admitTestNativeEnvironment } from '../test-support/native-environment.j
 import { schedulerFixtureInput } from '../test-support/scheduler-admissions.js';
 import { openTestServerWork } from '../test-support/server-work-store.js';
 import { openTestNativeWorkspace } from '../test-support/store.js';
+import { admitTestWorkerTurn } from '../test-support/thread-session-report.js';
 import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import { recordAgentEnvironmentPackageSnapshot } from './aep-snapshot-ledger.js';
 import { resolveAgentEnvironmentPackage } from './agent-environment.js';
@@ -1202,16 +1203,6 @@ describe('cancelled-admission checkpoint cleanup preservation', () => {
         })
       ),
     });
-    await fixture.store.createAgentSession({
-      agentId: 'agent_codex_host',
-      createdAt: '2026-09-22T00:00:00.000Z',
-      id: sessionId,
-      message: null,
-      status: 'closed',
-      threadId: fixture.threadId,
-      updatedAt: '2026-09-22T00:00:00.000Z',
-      workspaceId: fixture.workspaceId,
-    });
     await closeFixture(fixture);
 
     const result = await cleanCancelledAdmissionTaskCheckpoints({
@@ -1227,22 +1218,25 @@ describe('cancelled-admission checkpoint cleanup preservation', () => {
     expect(readCheckpoint(fixture.dataRoot, identity)).not.toBeNull();
   });
 
-  it('refuses an AgentSession that matches the start-failure lease', async () => {
+  it('refuses an original T1 launch matching the start-failure attempt', async () => {
     const fixture = await createFixture();
     const identity = identityFor(fixture, 'tu_00000000-0000-780f-be6c-5b90f496572f');
     const requestId = '0190f4c8-0000-7000-8000-000000001004';
     writeStartFailureLease(fixture.coreDb, { ...identity, requestId });
     await writeFailedCheckpoint(fixture.workspaceDb, { ...identity, requestId });
     const sessionId = testEntityId('as', `as_${identity.turnId}`);
-    await fixture.store.createAgentSession({
-      agentId: 'agent_codex_host',
-      createdAt: '2026-09-22T00:00:00.000Z',
-      id: sessionId,
-      message: null,
-      status: 'closed',
-      threadId: fixture.threadId,
-      updatedAt: '2026-09-22T00:00:00.000Z',
-      workspaceId: fixture.workspaceId,
+    const other = await fixture.store.createTurn(
+      fixture.workspaceId,
+      fixture.threadId,
+      'Previous launch',
+      ACTOR,
+      null,
+      { agentId: 'agent_codex_host', executorKind: 'worker', status: 'pending' }
+    );
+    admitTestWorkerTurn(fixture.store, other, sessionId);
+    await fixture.store.updateTurn(other.id, {
+      status: 'completed',
+      completedAt: new Date().toISOString(),
     });
     await closeFixture(fixture);
 

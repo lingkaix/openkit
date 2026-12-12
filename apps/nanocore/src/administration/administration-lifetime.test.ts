@@ -34,6 +34,7 @@ import { ensureLocalUser } from '../test-support/local-user.js';
 import { operationRequest } from '../test-support/operation-request.js';
 import { openTestServerWork } from '../test-support/server-work-store.js';
 import { retainTestServerWorkReader, shutdownTestStoreWorker } from '../test-support/store.js';
+import { admitTestWorkerTurn } from '../test-support/thread-session-report.js';
 import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import type { AdministrationEnvironmentTools } from './administration-tools.js';
 
@@ -1943,7 +1944,7 @@ describe('HP19 orphaned Administration conversation recovery', () => {
       updatedAt: draftTurn.startedAt!,
     });
 
-    // Different Turn trigger actor than privateOwnerUserId, and Session-bound Turn.
+    // A different trigger user and a Worker launch both exclude automatic Assistant recovery.
     const differentOwnerThread = await mkAdminThread('Different trigger user');
     const differentOwnerTurn = await f.store.createTurn(
       f.workspaceId,
@@ -1953,30 +1954,16 @@ describe('HP19 orphaned Administration conversation recovery', () => {
       null,
       { agentId: 'assistant' }
     );
-    const sessionBoundThread = await mkAdminThread('Session bound');
-    const agentSession = await f.store.createAgentSession({
-      id: allocateEntityId('as'),
-      workspaceId: f.workspaceId,
-      threadId: sessionBoundThread.id,
-      agentId: 'assistant',
-      status: 'created',
-      message: null,
-      configVersion: null,
-      environmentPackageSnapshotId: null,
-      policySnapshotId: 'policy:v1',
-      sessionCompatibilityKey: 'compat:v1',
-      workspaceRoots: [],
-      createdAt: new Date().toISOString(),
-      updatedAt: new Date().toISOString(),
-    });
+    const sessionBoundThread = await mkAdminThread('Worker launch');
     const sessionBoundTurn = await f.store.createTurn(
       f.workspaceId,
       sessionBoundThread.id,
-      'Session bound run',
+      'Worker run',
       { kind: 'user', id: f.actor.userId },
       null,
-      { agentId: 'assistant', agentSessionId: agentSession.id }
+      { agentId: 'assistant', status: 'pending', executorKind: 'worker' }
     );
+    admitTestWorkerTurn(f.store, sessionBoundTurn, allocateEntityId('as'));
 
     // Unidentified / security role without stock producer.
     const securityRoleThread = await mkAdminThread('Unidentified role');

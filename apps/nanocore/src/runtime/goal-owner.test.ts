@@ -23,10 +23,6 @@ import {
 } from '../storage/lifecycle-commit-p03.js';
 import { applyMigrations, applyScopedMigrations } from '../storage/migrate.js';
 import { transitionAdmittedNanoHostRuntimeTarget } from '../storage/nanohost-transport-owner.js';
-import {
-  allocateSandboxInTransaction,
-  settleAllocatedSandboxInTransaction,
-} from '../storage/sandbox-allocation-native.js';
 import { joinSandboxParticipantInTransaction } from '../storage/sandbox-participant-native.js';
 import {
   beginSandboxStopInTransaction,
@@ -43,7 +39,11 @@ import { createApp } from '../test-support/app.js';
 import { testEntityId } from '../test-support/entity-ids.js';
 import { testGoalDomainProposal } from '../test-support/goal-domain.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
-import { testVolumeAllocation } from '../test-support/sandbox-volume-fixture.js';
+import {
+  createTestHarnessOnReadySandbox,
+  testVolumeAllocation,
+} from '../test-support/sandbox-volume-fixture.js';
+import { admitTestWorkerTurn } from '../test-support/thread-session-report.js';
 import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import { considerGoal, createGoalCoordinator, createGoalTools } from './goal-coordinator.js';
 import {
@@ -54,6 +54,7 @@ import {
   readGoalView,
 } from './goal-owner.js';
 import { commandInputHash } from './idempotent-command.js';
+import { openNanoHostAgentSessionBinding } from './nanohost-harness.js';
 import {
   admitIfIdle,
   raiseRecordedPendingRequest,
@@ -409,17 +410,12 @@ describe('Proposed Plan eligibility', () => {
     const f = await retainedFixture('goal_card_tasks');
     const task = readGoalView(f.store, f.db, f.scope.goalId).tasks[0]!;
     const actor = { kind: 'user' as const, id: f.human.actor.userId };
-    const agent = await f.store.createAgentSession({
+    const agent = {
       id: testEntityId('as', 'goal-stopping-task'),
-      workspaceId: f.scope.workspaceId,
-      threadId: task.threadId,
       agentId: 'goal-stop-worker',
-      status: 'ready',
-      message: null,
-      createdAt: new Date().toISOString(),
-      updatedAt: new Date().toISOString(),
-    });
-    const turn = await f.store.createTurn(
+      threadId: task.threadId,
+    };
+    let turn = await f.store.createTurn(
       f.scope.workspaceId,
       task.threadId,
       'Run the linked Task',
@@ -428,10 +424,19 @@ describe('Proposed Plan eligibility', () => {
       {
         executorKind: 'worker',
         agentId: agent.agentId,
-        ...(status === 'pending' ? { status, agentSessionId: agent.id } : {}),
+        status: 'pending',
+        agentAdmission: {
+          threadId: task.threadId,
+          scopeKind: 'task',
+          scopeRef: task.threadId,
+          originalKey: 'goal-stopping-task',
+        },
       }
     );
-    // The fixture has a real linked Task and Turn, not a backend execution journal.
+    if (status === 'running')
+      turn = admitTestWorkerTurn(f.store, turn, agent.id, {
+        attemptId: testEntityId('attempt', 'goal-task-cancel'),
+      });
     expect(turn.status).toBe(status);
     expect(agent.threadId).toBe(turn.threadId);
     return { ...f, task, turn, agent };
@@ -523,7 +528,8 @@ describe('Proposed Plan eligibility', () => {
       try {
         const reopened = new FsStore({ dataRoot: f.root });
         const turn = reopened.getTurnById(f.turn.id);
-        expect.soft(turn).toMatchObject({ status: 'cancelled', agentSessionId: f.agent.id });
+        expect.soft(turn.status).toBe('cancelled');
+        expect.soft(reopened.getTurnLineage(turn)?.launchId).toBeNull();
         expect.soft(readDurableOriginalCommitByRequestId(cold.sqlite, f.turn.id)).toMatchObject({
           edgeId: 'T3',
           committedState: 'Cancelled',
@@ -604,9 +610,8 @@ describe('Proposed Plan eligibility', () => {
       await expect(wake()).resolves.toBeNull();
       await f.store.updateItem(call.id, { status: 'completed', completedAt: at(), durationMs: 0 });
       await finishStoppedChild(f, at());
-      await f.store.updateAgentSession(f.agent.id, { status: 'closed', updatedAt: at() });
       expect(f.store.getTurnById(f.turn.id).status).toBe('cancelled');
-      expect(f.store.getAgentSession(f.agent.id).status).toBe('closed');
+      expect(f.store.getTurnLineage(f.turn)?.launchId).toBe(f.agent.id);
       const scopeKey = JSON.stringify([
         f.scope.workspaceId,
         member.dbGeneration,
@@ -743,18 +748,32 @@ describe('Proposed Plan eligibility', () => {
     const participantId = testEntityId('sp', 'goal-task-cancel');
     const dbGeneration = readWorkspaceLifecycle(coreDb.sqlite, f.scope.workspaceId)?.generation;
     if (!dbGeneration) throw new Error('Fixture Workspace generation is unavailable.');
+    await createTestHarnessOnReadySandbox(coreDb, native.value.owner, {
+      adapterId: 'codex',
+      adapterVersion: '0.153.4',
+      harnessBindingRef: 'task-harness-binding',
+      harnessCompatibilityKey: 'e'.repeat(64),
+      harnessInstanceId: 'task-harness',
+      imageDigest: `sha256:${'a'.repeat(64)}`,
+      originPhysicalEpoch: epoch,
+      sandboxBindingRef,
+      sandboxCompatibilityKey: 'd'.repeat(64),
+      sandboxIntegrationBindingRef: 'task-integration',
+      sandboxRuntimeId,
+      runtimeTargetId: host.targetId,
+      timestamp: at(),
+    });
+    await openNanoHostAgentSessionBinding(native.value.owner, {
+      agentSessionId: f.agent.id,
+      agentSessionCompatibilityKey: 'c'.repeat(64),
+      agentSessionRuntimeBindingId: 'task-runtime-binding',
+      effectiveSetupGeneration: 1,
+      harnessInstanceId: 'task-harness',
+      workspaceId: f.scope.workspaceId,
+      threadId: f.task.threadId,
+      timestamp: at(),
+    });
     mutateAdmittedTestNanoHost(coreDb, (sqlite) => {
-      allocateSandboxInTransaction(sqlite, {
-        ...sandbox,
-        runtimeTargetId: host.targetId,
-        timestamp: at(),
-      });
-      settleAllocatedSandboxInTransaction(sqlite, {
-        sandboxBindingRef,
-        originPhysicalEpoch: epoch,
-        outcome: 'ready',
-        timestamp: at(),
-      });
       joinSandboxParticipantInTransaction(sqlite, {
         participantId,
         workspaceId: f.scope.workspaceId,
@@ -764,7 +783,7 @@ describe('Proposed Plan eligibility', () => {
         agentId: f.agent.agentId,
         threadId: f.task.threadId,
         turnId: f.turn.id,
-        runOccurrenceId: 'task-cancel-run',
+        runOccurrenceId: testEntityId('attempt', 'goal-task-cancel'),
         taskId: f.task.threadId,
         goalId: f.scope.goalId,
         principalId: f.human.actor.userId,
@@ -1007,7 +1026,7 @@ describe('Proposed Plan eligibility', () => {
             dbGeneration: member.dbGeneration,
             participantId: member.participantId,
             taskId: f.task.threadId,
-            runOccurrenceId: 'task-cancel-run',
+            runOccurrenceId: testEntityId('attempt', 'goal-task-cancel'),
             wholeStopOriginalKey: `stop-complete:${'e'.repeat(64)}`,
           });
           await boot();
