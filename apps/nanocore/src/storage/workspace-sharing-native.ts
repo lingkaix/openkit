@@ -11,6 +11,7 @@ import {
 } from '../auth/operation-authorizer.js';
 import { applyControlUserDisable } from '../auth/user-disable-native.js';
 import {
+  closeWorkspaceMembershipReaderHandle,
   readWorkspaceCommandReceiptInWorker,
   readWorkspaceMembershipSnapshotInWorker,
   reconcileRestoredWorkspaceMembershipInDb,
@@ -391,7 +392,10 @@ export function applyControlCoreSharing(
         predecessorInvitations: predecessor?.invitations ?? [],
         nowIso: input.nowIso,
       });
+      if (candidateSqlite.pragma('journal_mode = DELETE', { simple: true }) !== 'delete')
+        throw new ControlProductPreconditionError();
     } finally {
+      closeWorkspaceMembershipReaderHandle(db.dataRoot, input.targetWorkspaceId);
       candidateSqlite.close();
     }
     return { kind: 'membership-reconciled' };
@@ -408,6 +412,8 @@ export function applyControlCoreSharing(
         targetMemberUserIds: input.targetMemberUserIds,
         nowIso: input.nowIso,
       });
+      if (candidateSqlite.pragma('journal_mode = DELETE', { simple: true }) !== 'delete')
+        throw new ControlProductPreconditionError();
     } finally {
       candidateSqlite.close();
     }

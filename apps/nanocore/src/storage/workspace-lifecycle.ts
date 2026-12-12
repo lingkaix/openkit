@@ -2,7 +2,12 @@ import { randomUUID } from 'node:crypto';
 import { lstat, readdir, readFile, realpath } from 'node:fs/promises';
 import { dirname, join, resolve, sep } from 'node:path';
 import { WorkspaceBackupIdSchema, WorkspaceMoveW1ReceiptSchema } from '@openkit/app-api-schemas';
-import { allocateEntityId, LIFECYCLE_EDGE_CONTRACTS, verifyLifecycleGate } from '@openkit/protocol';
+import {
+  allocateEntityId,
+  LIFECYCLE_EDGE_CONTRACTS,
+  verifyLifecycleGate,
+  WorkspaceIdSchema,
+} from '@openkit/protocol';
 import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import {
   copyVerifiedFile,
@@ -46,7 +51,7 @@ import {
   readWorkspaceLifecycle,
   tryOpenImmutableArchivedWorkspaceDb,
 } from './db.js';
-import { readDataRootLayoutMarker, workspaceDbPath } from './fs-layout.js';
+import { readDataRootLayoutMarker, workspaceDbPath, workspaceGenerationPath } from './fs-layout.js';
 import { serverStoragePath } from './lifecycle-commit-p03.js';
 import { stoppedChatAgentScopes } from './workspace-agent-native.js';
 
@@ -72,6 +77,7 @@ import {
   type RestoreInventory,
   RestoreInventorySchema,
   reapRestoreInventory,
+  reapRestorePredecessor,
   restoreInventoryCommand,
   restoreInventoryKey,
 } from './workspace-restore-inventory.js';
@@ -226,6 +232,95 @@ export function readWorkspaceRestoreInventory(
   return inventory;
 }
 
+function settleRestoreInventory(inventory: RestoreInventory, keepForRetirement = false) {
+  const predicate = `FROM idempotency_requests WHERE request_key = ? AND input_hash = ?
+    AND json_extract(response_json, '$.requestId') = ?`;
+  const parameters = [
+    restoreInventoryKey(inventory.workspaceId),
+    inventory.inputHash,
+    inventory.requestId,
+  ];
+  return keepForRetirement
+    ? {
+        mode: 'get' as const,
+        sql: `SELECT 1 ${predicate}`,
+        parameters,
+        expectRow: 'present' as const,
+      }
+    : { mode: 'run' as const, sql: `DELETE ${predicate}`, parameters, expectChanges: 1 };
+}
+
+async function openLifecycleCore(coreDb: CoreDb) {
+  const client = getControlStoreWorkerClient();
+  const scope = nativeProductScope(coreDb.dataRoot, { kind: 'server' });
+  const database = `core:${scope.path}`;
+  await client.open({
+    database,
+    path: scope.path,
+    dataRoot: coreDb.dataRoot,
+    create: false,
+    initialize: 'core',
+    productOwner: scope.owner,
+    contentMount: scope.contentMount,
+  });
+  return { client, database };
+}
+
+async function listPublishedWorkspacePredecessors(coreDb: CoreDb) {
+  const { client, database } = await openLifecycleCore(coreDb);
+  const [result] = await client.write(database, [
+    {
+      mode: 'get',
+      sql: `SELECT json_group_array(workspace_id) AS ids FROM workspace_registry
+      WHERE lifecycle_state NOT IN ('restoring', 'deleted') AND EXISTS (
+        SELECT 1 FROM idempotency_requests WHERE request_key = json_array(?, workspace_id, workspace_id))`,
+      parameters: [restoreInventoryCommand],
+    },
+  ]);
+  if (result?.mode !== 'get' || typeof result.row?.ids !== 'string')
+    throw workspaceLifecycleConflict('Workspace restore retirement list is unavailable.');
+  return WorkspaceIdSchema.array().parse(JSON.parse(result.row.ids));
+}
+
+/** Completes the retirement scheduled by the original W1 under the Workspace freeze. */
+export async function reapPublishedWorkspacePredecessor(
+  owner: Pick<LifecycleOwner, 'coreDb' | 'workspaceId'>,
+  freeze: WorkspaceFrozenAdmission
+): Promise<void> {
+  const { coreDb, workspaceId } = owner;
+  const inventory = readWorkspaceRestoreInventory(owner);
+  if (!inventory || inventory.predecessor === null) return;
+  const fact = current(owner);
+  if (fact.state === 'restoring') return;
+  if (
+    fact.generation !== inventory.generation ||
+    !readWorkspaceLifecycleReceipt(
+      owner,
+      'workspace.backup-restore',
+      inventory.requestId,
+      inventory.inputHash
+    )
+  )
+    throw workspaceLifecycleConflict('Workspace restore retirement authority is unavailable.');
+  const client = getControlStoreWorkerClient();
+  if (!client.ownsWorkspaceFreeze(coreDb.dataRoot, workspaceId, freeze))
+    throw workspaceLifecycleConflict('Workspace lifecycle admission changed.');
+  const path = workspaceGenerationPath(
+    join(coreDb.dataRoot, 'workspaces', workspaceId),
+    workspaceId,
+    inventory.predecessor
+  );
+  await client.close(`workspace:${path}`, undefined, path);
+  invalidateWorkspaceMembershipSnapshot(coreDb.dataRoot, workspaceId);
+  await reapRestorePredecessor(inventory, path);
+  const { database } = await openLifecycleCore(coreDb);
+  await client.write(
+    database,
+    [settleRestoreInventory(inventory)],
+    client.bindWorkspaceLifecycleWrite(database, workspaceId, freeze, () => {})
+  );
+}
+
 /** Retains the only candidate proof before any shared destination is published. */
 export async function recordWorkspaceRestoreCandidate(
   owner: Pick<LifecycleOwner, 'coreDb' | 'workspaceId'>,
@@ -274,18 +369,7 @@ export async function commitWorkspaceLifecycle(
   const { coreDb, workspaceId } = owner;
   const releaseProjection = enterWorkspaceLifecycleTransition(coreDb.dataRoot, workspaceId);
   try {
-    const client = getControlStoreWorkerClient();
-    const scope = nativeProductScope(coreDb.dataRoot, { kind: 'server' });
-    const database = `core:${scope.path}`;
-    await client.open({
-      database,
-      path: scope.path,
-      dataRoot: coreDb.dataRoot,
-      create: false,
-      initialize: 'core',
-      productOwner: scope.owner,
-      contentMount: scope.contentMount,
-    });
+    const { client, database } = await openLifecycleCore(coreDb);
     if (!client.ownsWorkspaceFreeze(coreDb.dataRoot, workspaceId, freeze))
       throw workspaceLifecycleConflict('Workspace lifecycle admission changed.');
     if (options.actor)
@@ -413,17 +497,10 @@ export async function commitWorkspaceLifecycle(
           : []),
         ...(options.releaseInventory
           ? [
-              {
-                mode: 'run' as const,
-                sql: `DELETE FROM idempotency_requests WHERE request_key = ? AND input_hash = ?
-                AND json_extract(response_json, '$.requestId') = ?`,
-                parameters: [
-                  restoreInventoryKey(workspaceId),
-                  options.releaseInventory.inputHash,
-                  options.releaseInventory.requestId,
-                ],
-                expectChanges: 1,
-              },
+              settleRestoreInventory(
+                options.releaseInventory,
+                edgeId === 'W1' && fact.generation !== null
+              ),
             ]
           : []),
         ...(edgeId === 'W8' && (options.actor || offlineMove) && options.receipt
@@ -443,6 +520,14 @@ export async function commitWorkspaceLifecycle(
       posting
     );
     invalidateWorkspaceMembershipSnapshot(coreDb.dataRoot, workspaceId);
+    if (edgeId === 'W1' && fact.generation !== null) {
+      try {
+        await reapPublishedWorkspacePredecessor(owner, freeze);
+      } catch {
+        // The committed W1 and retained inventory let maintenance retry after readers drain.
+        console.warn('W1 predecessor retirement requires a retry.');
+      }
+    }
     return current(owner);
   } finally {
     releaseProjection();
@@ -820,6 +905,7 @@ export async function deleteArchived(
   const { coreDb, workspaceId, deletion } = owner;
   const { dataRoot } = coreDb;
   admitWorkspaceLifecycle(owner, actor);
+  await reapPublishedWorkspacePredecessor(owner, freeze);
   if (!deletion || fact.generation === null)
     throw workspaceLifecycleConflict('Required Workspace deletion evidence is unavailable.');
   const sealed = listRecoveryExecutions(coreDb, workspaceId).filter(
@@ -1030,6 +1116,16 @@ export async function resumeDeletedWorkspaceReaping(coreDb: CoreDb): Promise<voi
     .pluck()
     .all() as string[];
   for (const workspaceId of workspaces) await reapDeletedWorkspace({ coreDb, workspaceId });
+  for (const workspaceId of await listPublishedWorkspacePredecessors(coreDb)) {
+    const owner = { coreDb, workspaceId };
+    try {
+      await runWorkspaceLifecycleExclusive(owner, (freeze) =>
+        reapPublishedWorkspacePredecessor(owner, freeze)
+      );
+    } catch {
+      console.warn('W1 predecessor retirement requires a retry.');
+    }
+  }
 }
 
 /** Serializes topology changes with existing scope operations while ordinary admission is held closed. */
@@ -1255,7 +1351,7 @@ export async function reconcileWorkspaceLifecycles(
   interruptTurn?: (turnId: string) => Promise<void>,
   settleVolume?: SettleDeletedVolume
 ): Promise<void> {
-  const workspaces = coreDb.sqlite
+  const lifecycleWorkspaces = coreDb.sqlite
     .prepare(
       `SELECT workspace_id FROM workspace_registry
      WHERE status = 'active' AND (
@@ -1265,6 +1361,10 @@ export async function reconcileWorkspaceLifecycles(
     )
     .pluck()
     .all() as string[];
+  const workspaces = new Set([
+    ...lifecycleWorkspaces,
+    ...(await listPublishedWorkspacePredecessors(coreDb)),
+  ]);
   for (const workspaceId of workspaces) {
     const owner = { coreDb, store, workspaceId };
     try {
@@ -1278,6 +1378,7 @@ export async function reconcileWorkspaceLifecycles(
           }
           return withWorkspaceLifecycleFreeze(owner, async (freeze) => {
             const fact = current(owner);
+            await reapPublishedWorkspacePredecessor(owner, freeze);
             if (fact.state === 'archiving')
               return (await finishArchive(owner, freeze, fact)).state === 'archiving';
             if (fact.state === 'restoring') {

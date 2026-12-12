@@ -1001,7 +1001,10 @@ export function ownMainScopeReadHandle(sqlite: Database.Database): Database.Data
 }
 
 /** Joins caller-owned reader releases; lifecycle owners separately release their existing idle cache. */
-export async function drainMainScopeReadHandles(paths: readonly string[]): Promise<void> {
+export async function drainMainScopeReadHandles(
+  paths: readonly string[],
+  wait = true
+): Promise<void> {
   const selected = new Set(paths.map((path) => resolve(path)));
   for (;;) {
     const pending = [...ownedMainReadHandles.values()].filter((entry) => selected.has(entry.path));
@@ -1009,6 +1012,7 @@ export async function drainMainScopeReadHandles(paths: readonly string[]): Promi
     if (failed) throw failed.failure!.error;
     const acquiring = [...pendingMainReadAcquisitions].some((entry) => selected.has(entry.path));
     if (!acquiring && pending.every((entry) => entry.cached)) return;
+    if (!wait) throw new ControlProductPreconditionError();
     await new Promise<void>((resolve) => mainReadHandleWaiters.add(resolve));
   }
 }

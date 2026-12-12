@@ -21,6 +21,7 @@ import { invalidateWorkspaceMembershipSnapshot } from '../auth/identity-port.js'
 import type { FsStore } from '../lib/store.js';
 import type { OperationInvocationDependencies } from '../operation-composition.js';
 import type { AdmittedOperationContext } from '../operation-contract.js';
+import { workspaceGenerationPath } from './fs-layout.js';
 import {
   FileAdmissionError,
   inspectWorkspaceSnapshot,
@@ -50,6 +51,7 @@ import {
   readWorkspaceLifecycle,
   readWorkspaceLifecycleReceipt,
   readWorkspaceRestoreInventory,
+  reapPublishedWorkspacePredecessor,
   recordWorkspaceRestoreCandidate,
   runWorkspaceLifecycleExclusive,
   workspaceLifecycleConflict,
@@ -81,9 +83,11 @@ import {
   withRecoveryRoot,
 } from './workspace-recovery-journal.js';
 import {
+  captureRestorePredecessor,
   type RestoreInventory,
   RestoreInventorySchema,
   reapRestoreInventory,
+  restoreDatabaseSuffixes,
   restoreInventoryCommand,
   restoreStagePath,
   verifyRestoreCandidate,
@@ -136,12 +140,6 @@ export async function readSignedMoveW1Receipt(
       signingKey
     );
   });
-}
-
-function workspaceGenerationPath(workspaceRoot: string, workspaceId: string, generation: number) {
-  if (!Number.isSafeInteger(generation) || generation < 1)
-    throw new Error('Workspace database generation is invalid.');
-  return join(workspaceRoot, 'db', `ws_${workspaceId}.gen_${generation}.sqlite`);
 }
 
 type TargetArgs = Extract<WorkspaceRecoveryCliArgs, { command: 'restore' | 'move-in' }>;
@@ -223,9 +221,11 @@ async function placeRestoreCandidate(
   const dataRoot = owner.coreDb.dataRoot;
   const root = join(dataRoot, 'workspaces', owner.workspaceId);
   const targetDbPath = workspaceGenerationPath(root, owner.workspaceId, inventory.generation);
-  for (const suffix of ['', '-wal', '-shm', '-journal']) {
+  for (const suffix of restoreDatabaseSuffixes) {
     if (await entryExists(targetDbPath + suffix)) refuseRecovery('candidate-conflict');
   }
+  if ((await readdir(join(candidate, 'db'))).some((name) => name !== 'workspace.sqlite'))
+    refuseRecovery('candidate-conflict');
   const placements: { source: string; destination: string }[] = [];
   const files: NonNullable<RestoreInventory['candidate']>['files'] = [];
   for (const entry of await listRelativeFiles(candidate)) {
@@ -249,7 +249,11 @@ async function placeRestoreCandidate(
     placements.push({ source, destination });
   }
   await syncCanonicalTreeAsync(candidate);
-  const proved = RestoreInventorySchema.parse({ ...inventory, candidate: { result, files } });
+  const predecessor = await captureRestorePredecessor(dataRoot, inventory);
+  const proved = RestoreInventorySchema.parse({
+    ...inventory,
+    candidate: { result, files, ...(predecessor && { predecessor }) },
+  });
   await recordWorkspaceRestoreCandidate(owner, freeze, proved, currentAuthority);
   for (const { source, destination } of placements) publishCanonicalPath(source, destination, true);
   return proved;
@@ -267,6 +271,7 @@ async function publishRestoreInventory(
     restoring.state !== 'restoring' ||
     restoring.generation !== inventory.predecessor ||
     !inventory.candidate ||
+    (inventory.predecessor !== null && !inventory.candidate.predecessor) ||
     !(await verifyRestoreCandidate(owner.coreDb.dataRoot, inventory))
   )
     refuseRecovery('recovery-required');
@@ -332,6 +337,7 @@ export async function restoreArchivedWorkspace(
   return runWorkspaceLifecycleExclusive(owner, async (freeze) => {
     owned.currentAuthority();
     const replay = readReceipt();
+    await reapPublishedWorkspacePredecessor(owner, freeze);
     if (replay) {
       const result = parseRestoreReceipt(replay);
       if (
@@ -492,6 +498,9 @@ export async function restoreArchivedWorkspace(
         await client.close(database);
       }
 
+      if (readWorkspaceDrainCensusAtRoot(coreDb, stage, workspaceId).length)
+        refuseRecovery('safety-unproved');
+
       {
         const coreScope = nativeProductScope(dataRoot, { kind: 'server' });
         const coreDatabase = `core:${coreScope.path}`;
@@ -511,9 +520,6 @@ export async function restoreArchivedWorkspace(
           nowIso: new Date().toISOString(),
         });
       }
-
-      if (readWorkspaceDrainCensusAtRoot(coreDb, stage, workspaceId).length)
-        refuseRecovery('safety-unproved');
 
       const portablePath = join(candidate, 'db', 'workspace.sqlite');
       publishCanonicalPath(scope.path, portablePath);

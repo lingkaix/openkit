@@ -10827,9 +10827,20 @@ class ControlStoreWorkerClient {
   }
 
   /** Closes one exact generation after its accepted preparation, children and readers finish. */
-  async close(database: string, recovery?: ControlRecoveryNativeCall): Promise<void> {
+  async close(
+    database: string,
+    recovery?: ControlRecoveryNativeCall,
+    retiredWorkspacePath?: string
+  ): Promise<void> {
     this.assertFrozenCall({ operation: 'close', database }, recovery);
     const opening = this.openings.get(database);
+    if (retiredWorkspacePath) {
+      if (database !== `workspace:${retiredWorkspacePath}`)
+        throw new ControlStoreWorkerError('precondition', 'not-committed');
+      closeWorkspaceProductReadHandles(retiredWorkspacePath);
+      await drainMainScopeReadHandles([retiredWorkspacePath], false);
+      if (!opening) return;
+    }
     if (opening?.retirement && !opening.retirement.settled) {
       if (opening.retirement.operation !== 'close')
         throw new ControlStoreWorkerError('busy', 'not-committed');

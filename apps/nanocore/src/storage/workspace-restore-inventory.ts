@@ -9,6 +9,7 @@ import {
   syncCanonicalDirectory,
 } from '@openkit/storage';
 import { z } from 'zod';
+import { workspaceGenerationPath } from './fs-layout.js';
 
 const digest = z.string().regex(/^sha256:[a-f0-9]{64}$/);
 const fileIdentity = z.string().regex(/^\d+:\d+$/);
@@ -35,6 +36,17 @@ export const RestoreInventorySchema = z.strictObject({
   candidate: z
     .strictObject({
       result: WorkspaceSnapshotReportSchema,
+      predecessor: z
+        .strictObject({
+          parent: fileIdentity,
+          files: z.array(
+            z.strictObject({
+              suffix: z.enum(['', '-wal', '-shm', '-journal']),
+              identity: fileIdentity,
+            })
+          ),
+        })
+        .optional(),
       files: z.array(
         z.strictObject({
           path: workspacePath,
@@ -47,6 +59,7 @@ export const RestoreInventorySchema = z.strictObject({
     .optional(),
 });
 export type RestoreInventory = z.infer<typeof RestoreInventorySchema>;
+export const restoreDatabaseSuffixes = ['', '-wal', '-shm', '-journal'] as const;
 // A Workspace ID sentinel cannot collide with the UUID of an operator request.
 export const restoreInventoryCommand = 'workspace.backup-restore';
 
@@ -68,6 +81,45 @@ export function restoreStagePath(
 
 function destination(dataRoot: string, workspaceId: string, path: string): string {
   return resolve(dataRoot, 'workspaces', workspaceId, path);
+}
+
+/** Captures the exact selected generation's files before W1 selects its successor. */
+export async function captureRestorePredecessor(
+  dataRoot: string,
+  inventory: RestoreInventory
+): Promise<NonNullable<RestoreInventory['candidate']>['predecessor']> {
+  if (inventory.predecessor === null) return undefined;
+  const path = workspaceGenerationPath(
+    destination(dataRoot, inventory.workspaceId, ''),
+    inventory.workspaceId,
+    inventory.predecessor
+  );
+  const parent = await readCanonicalPathIdentity(dirname(path));
+  const files = [];
+  for (const suffix of restoreDatabaseSuffixes) {
+    const identity = await readCanonicalPathIdentity(path + suffix);
+    if (identity) files.push({ suffix, identity });
+  }
+  if (!parent || !files.some(({ suffix }) => suffix === ''))
+    throw new Error('Workspace restore predecessor is unavailable.');
+  return { parent, files };
+}
+
+/** Reaps only the predecessor files still matching the proof recorded before W1. */
+export async function reapRestorePredecessor(inventory: RestoreInventory, path: string) {
+  const proof = inventory.candidate?.predecessor;
+  if (!proof) throw new Error('Workspace restore predecessor proof is unavailable.');
+  for (const suffix of restoreDatabaseSuffixes) {
+    const identity = await readCanonicalPathIdentity(path + suffix);
+    if (!identity) continue;
+    if (!proof.files.some((file) => file.suffix === suffix && file.identity === identity))
+      throw new Error('Workspace restore predecessor file identity changed.');
+    await removeIdentifiedCanonicalEntry(
+      { path: path + suffix, directory: false, identity },
+      proof.parent
+    );
+  }
+  syncCanonicalDirectory(dirname(path));
 }
 
 export async function verifyRestoreCandidate(
