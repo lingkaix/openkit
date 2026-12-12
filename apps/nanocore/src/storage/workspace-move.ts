@@ -1,5 +1,6 @@
 import { resolve } from 'node:path';
 import { isEntityId } from '@openkit/protocol';
+import { readWorkspaceLifecycleAtRoot } from './control-store-worker-client.js';
 import {
   assertSelectedWorkspaceWritable,
   bindWorkspaceSqlite,
@@ -156,6 +157,21 @@ export async function inspectWorkspaceRecovery(
     const selected = readRecoveryExecution(core, id);
     if (!selected) return incompleteCapture(input, 'inspect');
     if (input.selection.kind !== 'capture') return inspectWorkspaceRecoveryAtCore(core, input);
+    const capture = selected.proof.input;
+    if (
+      capture.command === 'capture' &&
+      capture.purpose === 'move' &&
+      capture.source.kind === 'stopped-data-root'
+    ) {
+      // Stopped MOVE preparation retains its proof in Core without a Workspace capture row.
+      const archived = readWorkspaceLifecycleAtRoot(core.dataRoot, input.workspaceId);
+      if (archived?.state !== 'archived' || archived.generation === null)
+        refuseRecovery('recovery-required');
+      return inspectWorkspaceRecoveryAtCore(core, input, {
+        revision: archived.revision,
+        movedOut: false,
+      });
+    }
     const current = source(input.dataRoot, input.workspaceId);
     try {
       return inspectWorkspaceRecoveryAtCore(core, input, {

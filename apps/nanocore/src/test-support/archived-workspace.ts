@@ -11,7 +11,7 @@ export async function archiveTestWorkspaceForOfflineMove(input: {
   workspaceId: string;
   ownerId: string;
 }) {
-  const result = await archiveWorkspace(input, { kind: 'user', userId: input.ownerId }, false);
+  const result = await archiveWorkspace(input, { kind: 'session', userId: input.ownerId }, false);
   expect(result.state).toBe('archived');
   await shutdownControlStoreWorkerClient();
   return result;
