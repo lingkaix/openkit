@@ -6644,7 +6644,7 @@ describe('createConfiguredTurnExecutor', () => {
         expect(commands.mock.calls).toHaveLength(beforeCommands);
         expect(
           readAdmittedTestNanoHost(coreDb, (sqlite) => sqlite
-            .prepare('SELECT COUNT(*) AS count FROM agent_session_runtime_bindings')
+            .prepare('SELECT COUNT(*) AS count FROM harness_handles')
             .get())
         ).toEqual({ count: 1 });
         expect(
@@ -6889,7 +6889,7 @@ describe('createConfiguredTurnExecutor', () => {
         ).toEqual({ count: 1, capacity: bound });
         expect(
           readAdmittedTestNanoHost(coreDb, (sqlite) => sqlite
-            .prepare('SELECT COUNT(*) AS count FROM agent_session_runtime_bindings')
+            .prepare('SELECT COUNT(*) AS count FROM harness_handles')
             .get())
         ).toEqual({ count: 1 });
         expect(
@@ -7306,7 +7306,7 @@ describe('createConfiguredTurnExecutor', () => {
         ]);
         expect(
           readAdmittedTestNanoHost(coreDb, (sqlite) =>
-            sqlite.prepare('SELECT COUNT(*) AS count FROM agent_session_runtime_bindings').get()
+            sqlite.prepare('SELECT COUNT(*) AS count FROM harness_handles').get()
           )
         ).toEqual({ count: 0 });
         expect(
@@ -7908,7 +7908,7 @@ describe('createConfiguredTurnExecutor', () => {
       expect(f.effects.map((request) => request.kind)).not.toContain('sandbox.delete');
       expect(
         readAdmittedTestNanoHost(f.coreDb, (sqlite) => sqlite
-          .prepare('SELECT lifecycle_state AS lifecycle FROM agent_session_runtime_bindings')
+          .prepare('SELECT lifecycle_state AS lifecycle FROM harness_handles')
           .all())
       ).toEqual([{ lifecycle: 'open' }]);
     } finally {
@@ -9874,8 +9874,8 @@ describe('createConfiguredTurnExecutor', () => {
           sqlite
             .prepare(
               `SELECT runtime_env_check_versions_json AS versions
-               FROM agent_session_runtime_bindings
-               WHERE agent_session_runtime_binding_id = ?`
+               FROM harness_handles
+               WHERE harness_handle_id = ?`
             )
             .get(real.agentSessionRuntimeBindingId)
         ) as { versions: string }
@@ -9884,9 +9884,9 @@ describe('createConfiguredTurnExecutor', () => {
         mutateAdmittedTestNanoHost(f.coreDb, (sqlite) =>
           sqlite
             .prepare(
-              `UPDATE agent_session_runtime_bindings
+              `UPDATE harness_handles
                SET runtime_env_check_versions_json = ?
-               WHERE agent_session_runtime_binding_id = ?`
+               WHERE harness_handle_id = ?`
             )
             .run(versions, real.agentSessionRuntimeBindingId)
         );
@@ -9976,7 +9976,7 @@ describe('createConfiguredTurnExecutor', () => {
         JSON.stringify(
           readAdmittedTestNanoHost(f.coreDb, (sqlite) =>
             sqlite
-              .prepare('SELECT runtime_env_check_versions_json FROM agent_session_runtime_bindings')
+              .prepare('SELECT runtime_env_check_versions_json FROM harness_handles')
               .all()
           )
         )
@@ -10002,7 +10002,7 @@ describe('createConfiguredTurnExecutor', () => {
         sqlite
           .prepare(
             `SELECT schema_version AS schemaVersion, runtime_env_check_versions_json AS versions
-             FROM agent_session_runtime_bindings WHERE agent_session_runtime_binding_id = ?`
+             FROM harness_handles WHERE harness_handle_id = ?`
           )
           .get(real.agentSessionRuntimeBindingId)
       ) as { schemaVersion: number; versions: string };
@@ -10010,9 +10010,9 @@ describe('createConfiguredTurnExecutor', () => {
         mutateAdmittedTestNanoHost(f.coreDb, (sqlite) =>
           sqlite
             .prepare(
-              `UPDATE agent_session_runtime_bindings
+              `UPDATE harness_handles
                SET schema_version = ?, runtime_env_check_versions_json = ?
-               WHERE agent_session_runtime_binding_id = ?`
+               WHERE harness_handle_id = ?`
             )
             .run(schemaVersion, versions, real.agentSessionRuntimeBindingId)
         );
@@ -10035,10 +10035,18 @@ describe('createConfiguredTurnExecutor', () => {
         'check_values_unavailable'
       );
       expect(resolve).not.toHaveBeenCalled();
-      // The same AgentSession id is not a resident the next turn may enter (M7).
-      await expect(admit('successor')).rejects.toThrow(
-        'Replacement AgentSession identity changed after scheduler dispatch.'
-      );
+      // M7 and participant_contract.admission.bind require a live resident for reuse.
+      const resident = () =>
+        readAdmittedTestNanoHost(f.coreDb, (sqlite) =>
+          sqlite
+            .prepare(
+              "SELECT participant_id FROM participant_launches WHERE agent_session_id = ? AND state IN ('claimed', 'closing')"
+            )
+            .all(agentSessionId)
+        );
+      expect(resident()).toEqual([]);
+      await expect(admit('successor')).rejects.toThrow(/participant run reservation/i);
+      expect(resident()).toEqual([]);
       // Cached material still requires current original-grant authority before it can be used.
       real.runtimeCredentialValues = { TOKEN: originalMaterial };
       await revokeVaultGrant(f.coreDb, { grantId });
