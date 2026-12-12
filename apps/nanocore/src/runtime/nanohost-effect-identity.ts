@@ -64,6 +64,7 @@ export function createNanoHostEffectRequest(
   operation: NanoHostEffectOperation,
   input: Readonly<Record<string, unknown>>
 ): NanoHostSessionEffectRequest {
+  // Both leaseId keys are retained bytes: Rust reconstructs the Create key and stores its attempt.
   // The incarnation's Delete carries its creator's lease; a member's lease would name another ID.
   if (operation === 'sandbox.delete' && identity.attemptId !== attemptId)
     throw new Error('NanoHost Delete identity must come from the original creator.');
@@ -170,6 +171,8 @@ export function createNanoHostInitialImageRequest(
 
 /** Serializes deterministic request identity input with recursive key ordering. */
 export function stableNanoHostEffectJson(value: unknown): string {
+  if (typeof value === 'number' && !Number.isSafeInteger(value))
+    throw new TypeError('NanoHost effect numbers must be safe integers.');
   if (Array.isArray(value)) {
     return `[${value.map((item) => stableNanoHostEffectJson(item)).join(',')}]`;
   }

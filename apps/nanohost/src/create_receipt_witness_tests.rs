@@ -1527,6 +1527,7 @@ fn definite_create_failures_settle_with_verified_storage_evidence() {
                                         },
                                     },
                                 }))
+                                .unwrap()
                             );
                         }
                         "seed-failure" => {
@@ -1926,13 +1927,22 @@ fn rejected_create_replays_the_settled_stop_across_reconnect() {
             let mut host = witness_host(&receipts, &run, &peer.url, coordinator);
             let reconnected = host
                 .wait(&mut peer, Duration::from_secs(30), |seen| {
-                    seen.iter().any(|entry| entry.path == STOP_POLL && entry.connection == 1)
+                    seen.iter()
+                        .any(|entry| entry.path == STOP_POLL && entry.connection == 1)
                 })
                 .await;
-            assert!(matches!(reconnected, Waited::Met), "{}", describe(&reconnected));
+            assert!(
+                matches!(reconnected, Waited::Met),
+                "{}",
+                describe(&reconnected)
+            );
             let first_calls = gateway.calls.lock().unwrap().clone();
             let first_docker_reads = docker_reads.load(Ordering::Relaxed);
-            assert!(first_calls.iter().any(|(method, _)| method == "ListSandboxes"));
+            assert!(
+                first_calls
+                    .iter()
+                    .any(|(method, _)| method == "ListSandboxes")
+            );
             assert!(first_docker_reads > 0);
             replay_allowed.store(true, Ordering::Release);
             let waited = host

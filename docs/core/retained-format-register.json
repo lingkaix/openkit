@@ -245,7 +245,7 @@
       "predecessorOwner": "NanoHost extension physical owner (C/storage/nanohost-store-descriptor.ts); NanoHost runtime integration semantic owner; L; legacy:docs/specs/20260802-nanohost_runtime_and_transport.md",
       "class": "canonical readiness, connection generation and physical Epoch binding",
       "versionMarkerOrIdentity": "J(extensions/nanohost); scalar columns, no independent payload marker",
-      "readerBoundary": "C/storage/schema/nanohost-runtime-targets.ts defines the configured target, identity, deployment and readiness fields; C/runtime/nanohost-runtime-target-records.ts owns current validation",
+      "readerBoundary": "C/storage/schema/nanohost-runtime-targets.ts defines the target and readiness fields. P1 host_store_id is the identity of one physical NanoHost receipt store (store_instance_id). NanoHost creates it once in an empty store. C/runtime/nanohost-runtime-target-records.ts pins it and compares it only for equality. A replacement store has a new identity and cannot supply qualified release proof for older receipts. Without an exact proof, hold those claims until explicit fencing.",
       "fixtureSources": "C/runtime/nanohost-runtime-target.test.ts",
       "gapOrLimit": "NanoHost-specific target fields remain NanoHost-owned storage; metadata readability does not prove native runtime compatibility."
     },
