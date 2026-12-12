@@ -59,15 +59,28 @@ import { openAdmittedTestNanoHost } from '../test-support/admitted-nanohost.js';
 import { createDemoStore, DEMO_THREAD_ID, DEMO_WORKSPACE_ID } from '../test-support/demo-store.js';
 import { knowledgePageFixture } from '../test-support/knowledge-page.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
-import { managedThreadPolicy } from '../test-support/resource-policy.js';
+import {
+  managedThreadPolicy,
+  workspaceMembershipDecisionFixture,
+} from '../test-support/resource-policy.js';
 import { schedulerFixtureInput } from '../test-support/scheduler-admissions.js';
 import { createTestCoreDb, openTestNativeWorkspace } from '../test-support/store.js';
-import { readTestWorkspaceNotebookSelection } from '../test-support/workspace-notebook.js';
 import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
+import {
+  acceptPlacementTestInvite,
+  createPlacementTestAccount,
+  createPlacementTestInvite,
+  readMembershipLocationRows,
+} from '../test-support/workspace-membership-location.js';
+import { readTestWorkspaceNotebookSelection } from '../test-support/workspace-notebook.js';
 import {
   beginWorkspaceDeletion,
   completeWorkspaceDeletion,
+  getWorkspaceInvitation,
+  getWorkspaceMember,
   getWorkspaceRegistryLifecycleFact,
+  removeWorkspaceMember,
+  revokeWorkspaceInvitation,
 } from '../workspace-sharing.js';
 import { FileStorageAdmission } from './artifacts/file-admission.js';
 import { requireChannelStorage } from './communication-inbound.js';
@@ -266,7 +279,12 @@ function copyInventory(source: string, target: string, sourceDatabase: string, r
 }
 
 /** Makes a sealed input through existing native and hot-backup owners, independently of D0 capture. */
-async function fixture(channelHistory = false, unfinished = false, longPage = false) {
+async function fixture(
+  channelHistory = false,
+  unfinished = false,
+  longPage = false,
+  beforeCapture?: (core: ReturnType<typeof openCoreDb>, ownerId: string) => void
+) {
   const root = mkdtempSync(join(tmpdir(), 'd0-restore-'));
   roots.push(root);
   const dataRoot = join(root, 'source');
@@ -301,6 +319,7 @@ async function fixture(channelHistory = false, unfinished = false, longPage = fa
   await expect(
     getControlStoreWorkerClient().provisionServerOwner(dataRoot, nanoHostStoreDescriptor)
   ).resolves.toEqual({ state: 'ready', owner: 'nanohost' });
+  beforeCapture?.(core, ownerId);
   core.sqlite.close();
   const db = openWorkspaceDb(dataRoot, workspaceId);
   try {
@@ -993,6 +1012,166 @@ it('retires an Archived MOVE only after signed target W1, then replays W8', asyn
   }
   expect(await retire()).toEqual(result);
 });
+
+it('P04/W7→W1: restore does not revive removed memberships or revoked and expired invitations', async () => {
+  type Invite = ReturnType<typeof createPlacementTestInvite>;
+  let former!: Invite;
+  let revoked!: Invite;
+  let expired!: Invite;
+  const f = await fixture(false, false, false, (core, ownerId) => {
+    former = createPlacementTestInvite(
+      core,
+      workspaceId,
+      ownerId,
+      createPlacementTestAccount(core).email
+    );
+    revoked = createPlacementTestInvite(
+      core,
+      workspaceId,
+      ownerId,
+      createPlacementTestAccount(core).email
+    );
+    expired = createPlacementTestInvite(
+      core,
+      workspaceId,
+      ownerId,
+      createPlacementTestAccount(core).email,
+      new Date('2000-01-01T00:00:00.000Z')
+    );
+    expect(acceptPlacementTestInvite(core, former)).toMatchObject({
+      kind: 'accepted',
+      member: { revision: 1 },
+    });
+  });
+  const core = openCoreDb(f.dataRoot);
+  try {
+    const authorization = workspaceMembershipDecisionFixture(core, f.ownerId, workspaceId);
+    const member = (id: string) => getWorkspaceMember(core, workspaceId, id);
+    expect(member(former.inviteeUserId)).toMatchObject({ status: 'active', revision: 1 });
+    expect(
+      core.sqlite
+        .transaction(() =>
+          removeWorkspaceMember({
+            coreDb: core,
+            workspaceId,
+            authorization,
+            actorUserId: f.ownerId,
+            memberUserId: former.inviteeUserId,
+            expectedRevision: 1,
+          })
+        )
+        .immediate()
+    ).toMatchObject({ kind: 'removed', member: { revision: 2, status: 'removed' } });
+    expect(
+      core.sqlite
+        .transaction(() =>
+          revokeWorkspaceInvitation({
+            coreDb: core,
+            workspaceId,
+            authorization,
+            actorUserId: f.ownerId,
+            invitationId: revoked.invitationId,
+            expectedRevision: revoked.revision,
+          })
+        )
+        .immediate()
+    ).toMatchObject({ kind: 'revoked' });
+    await archiveRestorePredecessor(f);
+    const predecessor = workspaceDbPath(f.dataRoot, workspaceId);
+    const bytes = readFileSync(predecessor);
+    const generation = readWorkspaceLifecycle(core.sqlite, workspaceId)!.generation!;
+    await expect(runCli(f.argv, () => {}, f)).resolves.toMatchObject({ disposition: 'restored' });
+    const selected = workspaceDbPath(f.dataRoot, workspaceId);
+    expect(selected).not.toBe(predecessor);
+    expect(readWorkspaceLifecycle(core.sqlite, workspaceId)).toMatchObject({
+      state: 'active',
+      generation: generation + 1,
+    });
+    expect(member(former.inviteeUserId)).toMatchObject({ status: 'removed', revision: 2 });
+    for (const [old, status, revision] of [
+      [revoked, 'revoked', revoked.revision + 1],
+      [expired, 'expired', expired.revision],
+    ] as const) {
+      expect(getWorkspaceInvitation(core, old.invitationId)).toMatchObject({
+        effectiveStatus: status,
+        revision,
+        expiresAt: old.expiresAt,
+      });
+      expect(acceptPlacementTestInvite(core, old, revision)).toMatchObject({
+        kind: 'invitation_not_pending',
+      });
+      expect(member(old.inviteeUserId)).toBeNull();
+    }
+
+    const captured = join(f.bundleRoot, 'db/workspace.sqlite');
+    expect(readMembershipLocationRows(captured, 'workspace_members')).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ user_id: former.inviteeUserId, status: 'active', revision: 1 }),
+      ])
+    );
+    expect(readMembershipLocationRows(captured, 'workspace_invitations')).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ invitation_id: revoked.invitationId, status: 'pending' }),
+        expect.objectContaining({
+          invitation_id: expired.invitationId,
+          status: 'pending',
+          expires_at: expired.expiresAt,
+        }),
+      ])
+    );
+    expect(readMembershipLocationRows(selected, 'workspace_members')).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ user_id: former.inviteeUserId, status: 'removed', revision: 2 }),
+      ])
+    );
+    expect(readFileSync(predecessor)).toEqual(bytes);
+  } finally {
+    core.sqlite.close();
+  }
+}, 120_000);
+
+it('P04/W1: a warmed membership read follows the selected generation after restore', async () => {
+  const f = await fixture();
+  const core = openCoreDb(f.dataRoot);
+  try {
+    const fresh = createPlacementTestAccount(core);
+    const member = (id: string) => getWorkspaceMember(core, workspaceId, id);
+    expect(member(f.ownerId)).toMatchObject({ status: 'active', isOwner: true });
+    expect(member(fresh.userId)).toBeNull();
+    await archiveRestorePredecessor(f);
+    const predecessor = workspaceDbPath(f.dataRoot, workspaceId);
+    const bytes = readFileSync(predecessor);
+    const generation = readWorkspaceLifecycle(core.sqlite, workspaceId)!.generation!;
+    await expect(runCli(f.argv, () => {}, f)).resolves.toMatchObject({ disposition: 'restored' });
+    const selected = workspaceDbPath(f.dataRoot, workspaceId);
+    expect(selected).not.toBe(predecessor);
+    expect(readWorkspaceLifecycle(core.sqlite, workspaceId)).toMatchObject({
+      state: 'active',
+      generation: generation + 1,
+    });
+    // Leave the predecessor intact. A real post-W1 acceptance differentiates the two DBs.
+    const afterSwitch = createPlacementTestInvite(core, workspaceId, f.ownerId, fresh.email);
+    expect(acceptPlacementTestInvite(core, afterSwitch)).toMatchObject({ kind: 'accepted' });
+    expect(member(fresh.userId)).toMatchObject({ status: 'active', revision: 1 });
+    expect(readMembershipLocationRows(selected, 'workspace_members')).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          user_id: fresh.userId,
+          status: 'active',
+          invitation_id: afterSwitch.invitationId,
+        }),
+      ])
+    );
+    expect(
+      readMembershipLocationRows(predecessor, 'workspace_members')?.some(
+        (row) => row.user_id === fresh.userId
+      )
+    ).toBe(false);
+    expect(readFileSync(predecessor)).toEqual(bytes);
+  } finally {
+    core.sqlite.close();
+  }
+}, 120_000);
 
 describe('D0-2 same-deployment restore', () => {
   it('restores long Knowledge paths through the existing Notebook and backup readers', async () => {

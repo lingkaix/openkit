@@ -26,7 +26,7 @@ import {
   shutdownControlStoreWorkerClient,
 } from './storage/control-store-worker-client.js';
 import type { CoreDb } from './storage/db.js';
-import { openCoreDb } from './storage/db.js';
+import { openCoreDb, workspaceDbPath } from './storage/db.js';
 import { applyMigrations } from './storage/migrate.js';
 import { testEntityId } from './test-support/entity-ids.js';
 import { operationRequest } from './test-support/operation-request.js';
@@ -36,6 +36,7 @@ import {
   readPublishedWorkspaceRevision,
   recordWorkspaceOwnerMembership,
 } from './test-support/workspace-membership.js';
+import { readMembershipLocationRows } from './test-support/workspace-membership-location.js';
 import {
   getWorkspaceInvitation,
   getWorkspaceMember,
@@ -129,7 +130,7 @@ function insertMember(coreDb: CoreDb, workspaceId: string, userId: string): void
 }
 
 /** Creates one direct route fixture without duplicating central-authorizer tests. */
-async function createFixture(): Promise<RouteFixture> {
+async function createFixture(seedMembers = true): Promise<RouteFixture> {
   const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-workspace-sharing-routes-'));
   const coreDb = openCoreDb(dataRoot);
   applyMigrations(coreDb);
@@ -159,8 +160,10 @@ async function createFixture(): Promise<RouteFixture> {
     ownerUserId: 'usr_00000000-0000-7011-88df-c2b1e8466b6f',
     workspaceId: foreignWorkspaceId,
   });
-  insertMember(coreDb, workspaceId, 'usr_00000000-0000-7609-aed5-db4b5c95e76c');
-  insertMember(coreDb, workspaceId, 'usr_00000000-0000-7b43-8df8-fd24a5ccdbe8');
+  if (seedMembers) {
+    insertMember(coreDb, workspaceId, 'usr_00000000-0000-7609-aed5-db4b5c95e76c');
+    insertMember(coreDb, workspaceId, 'usr_00000000-0000-7b43-8df8-fd24a5ccdbe8');
+  }
 
   const actorState: ActorState = {
     current: { kind: 'session', userId: 'usr_00000000-0000-7011-88df-c2b1e8466b6f' },
@@ -211,6 +214,165 @@ afterEach(async () => {
     coreDb.sqlite.close();
     rmSync(coreDb.dataRoot, { recursive: true, force: true });
   }
+});
+
+/** Uses real invite and accept owners for the placement witnesses, never a membership INSERT. */
+async function acceptPlacementFixtureInvite(fixture: RouteFixture) {
+  const inviteeId = 'usr_00000000-0000-7a9e-8345-2bce44a3dce0';
+  const owner = fixture.actorState.current;
+  const offered = await requestSharingMutation(
+    fixture,
+    'workspace.invitation-create',
+    { workspaceId: fixture.workspaceId },
+    { inviteeEmail: 'invitee@example.com', requestId: randomUUID() }
+  );
+  expect(offered.status).toBe(201);
+  const { invitation } = (await offered.json()) as {
+    invitation: { invitationId: string; revision: number };
+  };
+  const input = { expectedRevision: invitation.revision, requestId: randomUUID() };
+  const accept = (body = input) =>
+    requestSharingMutation(
+      fixture,
+      'workspace.my-invitation-accept',
+      { invitationId: invitation.invitationId },
+      body
+    );
+  fixture.actorState.current = { kind: 'session', userId: inviteeId };
+  try {
+    const accepted = await accept();
+    expect(accepted.status).toBe(200);
+    const result = await accepted.json();
+    expect(result).toMatchObject({ invitation: { effectiveStatus: 'accepted' } });
+    return { accept, invitation, input, inviteeId, result };
+  } finally {
+    fixture.actorState.current = owner;
+  }
+}
+
+describe('Membership placement (P04)', () => {
+  it('replays original invite acceptance from the same Workspace transaction as membership', async () => {
+    const f = await createFixture(false);
+    const { accept, invitation, input, inviteeId, result } = await acceptPlacementFixtureInvite(f);
+    const path = workspaceDbPath(f.coreDb.dataRoot, f.workspaceId);
+    const retained = () => ({
+      members: readMembershipLocationRows(path, 'workspace_members'),
+      invitations: readMembershipLocationRows(path, 'workspace_invitations'),
+      receipts: readMembershipLocationRows(path, 'idempotency_requests'),
+    });
+    const initial = retained();
+    await shutdownControlStoreWorkerClient();
+    f.actorState.current = { kind: 'session', userId: inviteeId };
+    const replay = await accept();
+    expect(replay.status).toBe(200);
+    expect(await replay.json()).toEqual(result);
+    const conflict = await accept({ ...input, expectedRevision: input.expectedRevision + 1 });
+    expect(conflict.status).toBe(409);
+    await expect(conflict.json()).resolves.toMatchObject({ code: 'idempotency_key_conflict' });
+    expect(retained()).toEqual(initial);
+    expect(initial.members?.filter((row) => row.user_id === inviteeId)).toMatchObject([
+      {
+        workspace_id: f.workspaceId,
+        status: 'active',
+        revision: 1,
+        invitation_id: invitation.invitationId,
+      },
+    ]);
+    expect(initial.invitations).toMatchObject([
+      {
+        invitation_id: invitation.invitationId,
+        status: 'accepted',
+        revision: invitation.revision + 1,
+      },
+    ]);
+    expect(initial.receipts?.filter((row) => row.request_id === input.requestId)).toMatchObject([
+      { command_name: 'workspace.invitation.accept', response_id: invitation.invitationId },
+    ]);
+    expect(
+      readCoreTestReceipts(f.coreDb).filter(
+        (row) => (row as { request_id: string }).request_id === input.requestId
+      )
+    ).toEqual([]);
+  });
+
+  it('serializes owner transfer against removal of that member across the Core and Workspace writers', async () => {
+    const f = await createFixture(false);
+    const { inviteeId } = await acceptPlacementFixtureInvite(f);
+    const client = getControlStoreWorkerClient();
+    const submit = client.coreSharing.bind(client);
+    const arrived = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const contender = Promise.withResolvers<'gate' | 'writer'>();
+    const exclusive = client.runWorkspaceDeletionExclusive.bind(client);
+    let holding = false;
+    const entry = vi
+      .spyOn(client, 'runWorkspaceDeletionExclusive')
+      .mockImplementation((...args) => {
+        if (holding && args[1] === f.workspaceId) contender.resolve('gate');
+        return exclusive(...args);
+      });
+    const hold = vi.spyOn(client, 'coreSharing').mockImplementation(async (...args) => {
+      if (args[1].command === 'workspace.ownership.transfer') {
+        holding = true;
+        arrived.resolve();
+        await release.promise;
+        holding = false;
+      } else if (args[1].command === 'workspace.member.remove' && holding) {
+        contender.resolve('writer');
+      }
+      return submit(...args);
+    });
+    const transfer = requestSharingMutation(
+      f,
+      'workspace.ownership-transfer',
+      { workspaceId: f.workspaceId, targetUserId: inviteeId },
+      { expectedRegistryRevision: f.registryRevision, requestId: randomUUID() },
+      'PATCH'
+    );
+    let remove: Promise<Response> | undefined;
+    try {
+      await Promise.race([
+        arrived.promise,
+        transfer.then(() => {
+          throw new Error('Transfer did not reach the original Core owner.');
+        }),
+      ]);
+      remove = requestSharingMutation(
+        f,
+        'workspace.member-remove',
+        { workspaceId: f.workspaceId, targetUserId: inviteeId },
+        { expectedRevision: 1, requestId: randomUUID() }
+      );
+      const boundary = await Promise.race([
+        contender.promise,
+        remove.then(() => 'refused-before-crossing'),
+      ]);
+      release.resolve();
+      const [ownership, removal] = await Promise.all([transfer, remove]);
+      expect(boundary).toBe('gate');
+      expect(ownership.status).toBe(200);
+      expect([403, 409]).toContain(removal.status);
+      const registry = f.coreDb.sqlite
+        .prepare('SELECT owner_user_id, revision FROM workspace_registry WHERE workspace_id=?')
+        .get(f.workspaceId);
+      expect(registry).toEqual({ owner_user_id: inviteeId, revision: f.registryRevision + 1 });
+      const members = readMembershipLocationRows(
+        workspaceDbPath(f.coreDb.dataRoot, f.workspaceId),
+        'workspace_members'
+      );
+      expect(members?.filter((row) => row.user_id === inviteeId)).toMatchObject([
+        { status: 'active', revision: 1 },
+      ]);
+      expect(
+        members?.find((row) => row.user_id === 'usr_00000000-0000-7011-88df-c2b1e8466b6f')?.status
+      ).toBe('active');
+    } finally {
+      release.resolve();
+      await Promise.allSettled(remove ? [transfer, remove] : [transfer]);
+      hold.mockRestore();
+      entry.mockRestore();
+    }
+  });
 });
 
 describe('Workspace sharing routes', () => {

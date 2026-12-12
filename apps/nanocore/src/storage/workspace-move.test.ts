@@ -26,6 +26,13 @@ import { openAdmittedTestNanoHost } from '../test-support/admitted-nanohost.js';
 import { createDemoStore, DEMO_WORKSPACE_ID } from '../test-support/demo-store.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
 import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
+import {
+  acceptPlacementTestInvite,
+  createPlacementTestAccount,
+  createPlacementTestInvite,
+  readMembershipLocationRows,
+} from '../test-support/workspace-membership-location.js';
+import { getWorkspaceInvitation, getWorkspaceMember } from '../workspace-sharing.js';
 import { FileStorageAdmission } from './artifacts/file-admission.js';
 import { shutdownControlStoreWorkerClient } from './control-store-worker-client.js';
 import { inventoryRegularFiles, writeHotDataRootBackup } from './data-root-backup.js';
@@ -112,21 +119,38 @@ function account(db: CoreDb) {
 }
 
 /** Seals actual source snapshots independently of the D0 capture or move-out implementation. */
-async function fixture() {
+async function fixture(withSourceInvite = false) {
   const root = mkdtempSync(join(tmpdir(), 'd0-move-'));
   roots.push(root);
   const sourceRoot = join(root, 'source');
   const store = await createDemoStore({ dataRoot: sourceRoot });
   const sourceCore = openCoreDb(sourceRoot);
   const sourceOwner = ensureLocalUser(sourceCore);
-  const sourceMember = account(sourceCore);
+  const memberAccount = withSourceInvite ? createPlacementTestAccount(sourceCore) : undefined;
+  const sourceMember = memberAccount?.userId ?? account(sourceCore);
   recordWorkspaceOwnerMembership({ coreDb: sourceCore, workspaceId, ownerUserId: sourceOwner });
   const now = new Date().toISOString();
-  sourceCore.sqlite
-    .prepare(`INSERT INTO workspace_members
+  let sourceInvite: ReturnType<typeof createPlacementTestInvite> | undefined;
+  if (memberAccount) {
+    const membership = createPlacementTestInvite(
+      sourceCore,
+      workspaceId,
+      sourceOwner,
+      memberAccount.email
+    );
+    expect(acceptPlacementTestInvite(sourceCore, membership)).toMatchObject({ kind: 'accepted' });
+    sourceInvite = createPlacementTestInvite(
+      sourceCore,
+      workspaceId,
+      sourceOwner,
+      createPlacementTestAccount(sourceCore).email
+    );
+  } else
+    sourceCore.sqlite
+      .prepare(`INSERT INTO workspace_members
     (workspace_id,user_id,status,invitation_id,joined_at,removed_at,revision,created_at,updated_at)
     VALUES (?,?,'active',NULL,?,NULL,1,?,?)`)
-    .run(workspaceId, sourceMember, now, now, now);
+      .run(workspaceId, sourceMember, now, now, now);
   await openAdmittedTestNanoHost(sourceCore);
   sourceCore.sqlite.close();
   const mappedThread = await store.createThread(
@@ -246,6 +270,7 @@ async function fixture() {
   ensureLocalUser(target);
   const targetOwner = account(target);
   const targetMember = account(target);
+  if (sourceInvite) createPlacementTestAccount(target, sourceInvite.inviteeUserId);
   await openAdmittedTestNanoHost(target);
   await shutdownControlStoreWorkerClient();
   target.sqlite.close();
@@ -269,6 +294,7 @@ async function fixture() {
     dataRoot,
     sourceOwner,
     sourceMember,
+    sourceInvite,
     targetOwner,
     targetMember,
     mappedThread,
@@ -307,6 +333,45 @@ function refuseMemberCommit(dataRoot: string) {
 }
 
 describe('D0-2 identity-preserving MOVE target admission', () => {
+  it('P04/W1: MOVE admits only mapped target accounts, never a source invitation', async () => {
+    const f = await fixture(true);
+    const invite = f.sourceInvite!;
+    const source = inventoryRegularFiles(f.bundleRoot);
+    await expect(runCli(f.argv, () => {}, f)).resolves.toMatchObject({ disposition: 'imported' });
+    const target = openCoreDb(f.dataRoot);
+    try {
+      // The same canonical ID and email exist on the target, but were never mapped.
+      expect(getWorkspaceMember(target, workspaceId, invite.inviteeUserId)).toBeNull();
+      expect(getWorkspaceInvitation(target, invite.invitationId)).toBeNull();
+      const selected = workspaceDbPath(f.dataRoot, workspaceId);
+      expect(
+        readMembershipLocationRows(selected, 'workspace_members')
+          ?.map((row) => ({
+            id: row.user_id,
+            status: row.status,
+            invitation: row.invitation_id,
+          }))
+          .sort((a, b) => String(a.id).localeCompare(String(b.id)))
+      ).toEqual(
+        [f.targetOwner, f.targetMember]
+          .sort()
+          .map((id) => ({ id, status: 'active', invitation: null }))
+      );
+      expect(readMembershipLocationRows(selected, 'workspace_invitations')).toEqual([]);
+      expect(
+        readMembershipLocationRows(
+          join(f.bundleRoot, 'db/workspace.sqlite'),
+          'workspace_invitations'
+        )
+      ).toContainEqual(
+        expect.objectContaining({ invitation_id: invite.invitationId, status: 'pending' })
+      );
+      expect(inventoryRegularFiles(f.bundleRoot)).toEqual(source);
+    } finally {
+      target.sqlite.close();
+    }
+  }, 120_000);
+
   it('W3 preserves pre-existing target files and reaps only the failed MOVE candidate', async () => {
     const f = await fixture();
     const targetRoot = join(f.dataRoot, 'workspaces', workspaceId);
