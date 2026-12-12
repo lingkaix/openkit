@@ -264,7 +264,7 @@ describe('descriptive canonical history extensions', () => {
       loadWorkspaceFileRecords(refused.dataRoot).map(({ workspace }) => workspace.id)
     ).not.toContain(workspaceId);
   });
-  it('reads, updates and reopens Workspace, Actor, Item, Artifact and AgentSession history', async () => {
+  it('reads, updates and reopens Workspace, Actor, Item and Artifact history', async () => {
     const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-history-extensions-'));
     const store = createTestStore({ dataRoot });
     const workspace = await store.createWorkspace('History');
@@ -286,37 +286,6 @@ describe('descriptive canonical history extensions', () => {
       completedAt: workspace.createdAt,
     });
     const now = workspace.createdAt;
-    await store.createAgentSession({
-      id: 'as_00000000-0000-74db-9692-cadae15b58fb',
-      agentId: 'agent_history',
-      workspaceId: workspace.id,
-      threadId: thread.id,
-      status: 'idle',
-      message: null,
-      createdAt: now,
-      updatedAt: now,
-      retainedStorage: {
-        storageRef: 'wst_00000000-0000-7b39-9ec2-cb19893c9f63',
-        workSlotRef: 'work',
-      },
-      sandboxSummary: { access: 'none', workspaceRootRefs: [], summary: null },
-      workspaceRoots: [
-        {
-          id: 'root_host',
-          sourceKind: 'host-dir',
-          sourcePath: '/history',
-          workerPath: '/work/history',
-          access: 'read-only',
-        },
-        {
-          id: 'root_remote',
-          sourceKind: 'remote-git',
-          sourceCommit: 'a'.repeat(40),
-          workerPath: '/work/remote',
-          access: 'read-only',
-        },
-      ],
-    });
     const body = 'Retained artifact.';
     const digest = `sha256:${createHash('sha256').update(body).digest('hex')}`;
     store.createArtifact({
@@ -351,13 +320,9 @@ describe('descriptive canonical history extensions', () => {
       'ar_00000000-0000-780c-b09d-92983bad1f5b',
       'artifact.json'
     );
-    const sessionId = 'as_00000000-0000-74db-9692-cadae15b58fb';
     const scope = nativeProductScope(dataRoot, { kind: 'workspace', workspaceId: workspace.id });
     /** Reads original native source JSON; the public view must not forward its annotations. */
-    function metadata(
-      table: 'control_workspaces' | 'control_turns' | 'control_agent_sessions',
-      id: string
-    ) {
+    function metadata(table: 'control_workspaces' | 'control_turns', id: string) {
       const db = openWorkspaceDb(dataRoot, workspace.id);
       try {
         return (
@@ -371,7 +336,7 @@ describe('descriptive canonical history extensions', () => {
     }
     /** Injects descriptive retained metadata without publishing another authority. */
     function annotateMetadata(
-      table: 'control_workspaces' | 'control_turns' | 'control_agent_sessions',
+      table: 'control_workspaces' | 'control_turns',
       id: string,
       nested: readonly string[] = []
     ) {
@@ -408,11 +373,6 @@ describe('descriptive canonical history extensions', () => {
       ['control_workspaces', workspace.id, []],
       ['control_turns', turn.id, []],
       ['control_turns', turn.id, ['triggerActor']],
-      ['control_agent_sessions', sessionId, []],
-      ['control_agent_sessions', sessionId, ['sandboxSummary']],
-      ['control_agent_sessions', sessionId, ['retainedStorage']],
-      ['control_agent_sessions', sessionId, ['workspaceRoots', '0']],
-      ['control_agent_sessions', sessionId, ['workspaceRoots', '1']],
     ] as const)
       annotateMetadata(table, id, nested);
     for (const nested of [[], ['origin'], ['origin', 'actor'], ['content']] as const)
@@ -477,7 +437,6 @@ describe('descriptive canonical history extensions', () => {
     expect(JSON.stringify(reopened)).not.toContain('futureNote');
     expect(metadata('control_workspaces', workspace.id)).toContain('futureNote');
     expect(metadata('control_turns', turn.id)).toContain('futureNote');
-    expect(metadata('control_agent_sessions', sessionId)).toContain('futureNote');
     expect(readFileSync(artifactPath, 'utf8')).toContain('futureNote');
     await shutdownControlStoreWorkerClient();
     const preserved = openWorkspaceDb(dataRoot, workspace.id);
@@ -487,11 +446,11 @@ describe('descriptive canonical history extensions', () => {
           .prepare('SELECT * FROM control_product_entries WHERE turn_id=? ORDER BY kind,sequence')
           .all(turn.id)
       ).toEqual(entriesBefore);
-      const damaged = JSON.parse(metadata('control_agent_sessions', sessionId));
-      damaged.status = 'future';
+      const damaged = JSON.parse(metadata('control_workspaces', workspace.id));
+      damaged.kind = 'future';
       preserved.sqlite
-        .prepare('UPDATE control_agent_sessions SET record_json=? WHERE id=?')
-        .run(JSON.stringify(damaged), sessionId);
+        .prepare('UPDATE control_workspaces SET record_json=? WHERE id=?')
+        .run(JSON.stringify(damaged), workspace.id);
     } finally {
       preserved.sqlite.close();
     }

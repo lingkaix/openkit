@@ -66,7 +66,6 @@ vi.mock('node:worker_threads', async (load) => {
 });
 
 const actor = { kind: 'user', id: 'usr_00000000-0000-7000-8000-000000000001' } as const;
-const sessionId = 'as_00000000-0000-7000-8000-000000000001';
 const roots: string[] = [];
 const pending: Promise<unknown>[] = [];
 afterEach(async () => {
@@ -106,16 +105,6 @@ async function fixture() {
   const workspace = await store.createWorkspace('Publication');
   const thread = await store.createThread(workspace.id, 'Before');
   const turn = await store.createTurn(workspace.id, thread.id, 'Before request', actor);
-  const sessionInput = {
-    id: sessionId,
-    agentId: 'agent_codex_host',
-    workspaceId: workspace.id,
-    threadId: thread.id,
-    status: 'initializing' as const,
-    message: null,
-    createdAt: '2026-10-01T00:00:00.000Z',
-    updatedAt: '2026-10-01T00:00:00.000Z',
-  };
   const threadRoot = join(root, 'workspaces', workspace.id, 'threads', thread.id);
   return {
     root,
@@ -123,7 +112,6 @@ async function fixture() {
     workspace,
     thread: store.getThread(workspace.id, thread.id),
     turn,
-    sessionInput,
     threadRoot,
   };
 }
@@ -131,7 +119,7 @@ async function fixture() {
 /** Reads the exact canonical metadata independently of Store projections. */
 function record(
   f: Awaited<ReturnType<typeof fixture>>,
-  table: 'control_threads' | 'control_agent_sessions' | 'control_turns',
+  table: 'control_threads' | 'control_turns',
   id: string
 ): string {
   const db = openWorkspaceDb(f.root, f.workspace.id);
@@ -149,7 +137,7 @@ function record(
 /** Refuses the real native SQL write; Main filesystem mocks cannot fault its commit. */
 function refuse(
   f: Awaited<ReturnType<typeof fixture>>,
-  table: 'control_threads' | 'control_agent_sessions' | 'control_turns',
+  table: 'control_threads' | 'control_turns',
   event: 'INSERT' | 'UPDATE'
 ) {
   const db = openWorkspaceDb(f.root, f.workspace.id);
@@ -190,30 +178,6 @@ describe('Store publishes only persisted record candidates', () => {
     expect(new FsStore({ dataRoot: f.root }).getThread(f.workspace.id, f.thread.id)).toEqual(
       f.thread
     );
-  });
-
-  it('keeps a refused new AgentSession out of live and reopened reads', async () => {
-    const f = await fixture();
-    refuse(f, 'control_agent_sessions', 'INSERT');
-    await expect(f.store.createAgentSession(f.sessionInput)).rejects.toMatchObject({
-      commit: 'not-committed',
-    });
-    expect.soft(() => f.store.getAgentSession(sessionId)).toThrow(/not found/);
-    expect.soft(f.store.listThreadAgentSessions(f.workspace.id, f.thread.id)).toEqual([]);
-    expect(() => new FsStore({ dataRoot: f.root }).getAgentSession(sessionId)).toThrow(/not found/);
-  });
-
-  it('keeps the live AgentSession and canonical bytes unchanged after a refused update', async () => {
-    const f = await fixture();
-    const session = await f.store.createAgentSession(f.sessionInput);
-    const before = record(f, 'control_agent_sessions', session.id);
-    refuse(f, 'control_agent_sessions', 'UPDATE');
-    await expect(
-      f.store.updateAgentSession(session.id, { status: 'closed', message: 'Refused' })
-    ).rejects.toMatchObject({ commit: 'not-committed' });
-    expect.soft(f.store.getAgentSession(session.id)).toEqual(session);
-    expect(record(f, 'control_agent_sessions', session.id)).toBe(before);
-    expect(new FsStore({ dataRoot: f.root }).getAgentSession(session.id)).toEqual(session);
   });
 
   it.each(['create', 'update'] as const)(
@@ -433,73 +397,6 @@ describe('Store publishes only persisted record candidates', () => {
     }
   );
 
-  it('returns its own AgentSession candidate when a later revision commits before its reply arrives', async () => {
-    const f = await fixture();
-    const session = await f.store.createAgentSession(f.sessionInput);
-    const other = new FsStore({ dataRoot: f.root });
-    const firstPatch = {
-      message: 'First acknowledged candidate',
-      updatedAt: '2026-10-02T00:00:00.000Z',
-    };
-    const laterPatch = {
-      message: 'Later committed head',
-      updatedAt: '2026-10-03T00:00:00.000Z',
-    };
-    const gate = holdProductReply();
-    let firstSettled = false;
-    const first = f.store.updateAgentSession(session.id, firstPatch).then(
-      (value) => {
-        firstSettled = true;
-        return { value };
-      },
-      (error: unknown) => {
-        firstSettled = true;
-        return { error };
-      }
-    );
-    pending.push(first);
-    try {
-      await gate.reached;
-      const later = other.updateAgentSession(session.id, laterPatch);
-      pending.push(later);
-      // Completing this real public update establishes that the overtaking schedule is supported.
-      // A timeout here is an inconclusive setup result, not the selected-head failure below.
-      expect(await later).toEqual({ ...session, ...laterPatch });
-      expect(firstSettled).toBe(false);
-      gate.release();
-      expect.soft(await first).toEqual({ value: { ...session, ...firstPatch } });
-      expect(new FsStore({ dataRoot: f.root }).getAgentSession(session.id)).toEqual({
-        ...session,
-        ...laterPatch,
-      });
-    } finally {
-      gate.release();
-    }
-  });
-
-  it('refuses an acknowledged AgentSession result when its scope is refused before reply delivery', async () => {
-    const f = await fixture();
-    const session = await f.store.createAgentSession(f.sessionInput);
-    const patch = { message: 'Committed before scope refusal' };
-    const gate = holdProductReply();
-    const result = f.store.updateAgentSession(session.id, patch).then(
-      (value) => ({ value }),
-      (error: unknown) => ({ error })
-    );
-    pending.push(result);
-    try {
-      await gate.reached;
-      expect(new FsStore({ dataRoot: f.root }).getAgentSession(session.id).message).toBe(
-        patch.message
-      );
-      refuseScope(f.root, { scope: 'workspace', id: f.workspace.id, check: 'recovery' });
-      gate.release();
-      expect(await result).toEqual({ error: expect.any(Error) });
-    } finally {
-      gate.release();
-    }
-  });
-
   it('keeps a refused terminal Turn out of live reads, feedback and terminal notifications', async () => {
     const f = await fixture();
     const before = record(f, 'control_turns', f.turn.id);
@@ -535,38 +432,6 @@ describe('Store publishes only persisted record candidates', () => {
     expect(new FsStore({ dataRoot: f.root }).getThread(f.workspace.id, f.thread.id)).toEqual(
       updated
     );
-    const session = await f.store.createAgentSession(f.sessionInput);
-    // The mutation result must preserve the admitted fields and existing absent-value defaults.
-    expect(session).toEqual({
-      ...f.sessionInput,
-      configVersion: null,
-      environmentPackageSnapshotId: null,
-      nativeHandleDigest: null,
-      retainedStorage: null,
-      policySnapshotId: null,
-      sandboxSummary: null,
-      sessionCompatibilityKey: null,
-      stale: false,
-      workspaceRoots: [],
-    });
-    expect(new FsStore({ dataRoot: f.root }).getAgentSession(session.id)).toEqual(session);
-    const sessionPatch = {
-      status: 'closed' as const,
-      message: 'Committed',
-      configVersion: 7,
-      environmentPackageSnapshotId: 'aepsnap_session-result',
-      nativeHandleDigest: 'a'.repeat(64),
-      retainedStorage: {
-        storageRef: 'wst_00000000-0000-7000-8000-000000000001',
-        workSlotRef: 'session-result',
-        attachmentGeneration: 1,
-      },
-      stale: true,
-      updatedAt: '2026-10-02T00:00:00.000Z',
-    };
-    const updatedSession = await f.store.updateAgentSession(session.id, sessionPatch);
-    expect(updatedSession).toEqual({ ...session, ...sessionPatch });
-    expect(new FsStore({ dataRoot: f.root }).getAgentSession(session.id)).toEqual(updatedSession);
     const publications: string[] = [];
     f.store.startPendingRequestDelivery({
       openWorkspace: (workspaceId) => openWorkspaceDb(f.root, workspaceId),
@@ -594,7 +459,6 @@ describe('Store publishes only persisted record candidates', () => {
     expect(reopened.getThread(f.workspace.id, created.id)).toEqual(created);
     expect(reopened.getThread(f.workspace.id, f.thread.id)).toEqual(updated);
     expect(reopened.getWorkspace(f.workspace.id).counts.threadCount).toBe(2);
-    expect(reopened.getAgentSession(session.id)).toEqual(updatedSession);
     expect(reopened.getTurnById(f.turn.id)).toEqual(completed);
     expect(publications).toEqual(['terminal']);
   });

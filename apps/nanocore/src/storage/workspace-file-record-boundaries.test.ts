@@ -15,14 +15,7 @@ import {
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, join, relative } from 'node:path';
-import {
-  type AgentSession,
-  AgentSessionSchema,
-  allocateEntityId,
-  ItemSchema,
-  PROTOCOL_VERSION,
-  writeRetainedV1,
-} from '@openkit/protocol';
+import { ItemSchema, PROTOCOL_VERSION, writeRetainedV1 } from '@openkit/protocol';
 import Database from 'better-sqlite3';
 import { describe, expect, it, onTestFinished } from 'vitest';
 import { scopeAdmissionFailures } from '../bootstrap/readiness.js';
@@ -31,18 +24,14 @@ import { createApp } from '../test-support/app.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
 import { operationRequest } from '../test-support/operation-request.js';
 import { createTestStore } from '../test-support/store.js';
+import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import { readTestWorkspaceNotebookSelection } from '../test-support/workspace-notebook.js';
 import { corruptTestWorkspaceNotebookCommit } from '../test-support/workspace-notebook-corruption.js';
-import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
-import {
-  getControlStoreWorkerClient,
-  shutdownControlStoreWorkerClient,
-} from './control-store-worker-client.js';
+import { shutdownControlStoreWorkerClient } from './control-store-worker-client.js';
 import { openCoreDb, openWorkspaceDb } from './db.js';
 import { ensureLayout, workspaceDbPath } from './fs-layout.js';
 import { publishImmutableProductJson } from './immutable-content.js';
 import { applyMigrations } from './migrate.js';
-import { StoredAgentSessionV1Schema } from './retained-work-metadata-v1.js';
 import { nativeProductScope, parseCanonicalWorkspaceHistory } from './workspace-file-records.js';
 
 /**
@@ -148,7 +137,6 @@ async function createNotebookBoundaryFixture() {
         knowledge: [],
         itemRevisions: [],
         artifacts: [],
-        agentSessions: [],
         turnEvents: [],
         initialNotebookFiles: files,
         notebookInitialization: {
@@ -320,12 +308,7 @@ async function appendRetainedEntry(
 }
 
 /** Inspects exact existing native rows after refusal without admitting, initializing or migrating the scope. */
-function nativeRows(
-  dataRoot: string,
-  workspaceId: string,
-  table: 'control_agent_sessions' | 'control_product_entries',
-  id: string
-) {
+function nativeRows(dataRoot: string, workspaceId: string, id: string) {
   const sqlite = new Database(workspaceDbPath(dataRoot, workspaceId), {
     readonly: true,
     fileMustExist: true,
@@ -333,9 +316,7 @@ function nativeRows(
   try {
     return JSON.stringify(
       sqlite
-        .prepare(
-          `SELECT * FROM ${table} WHERE ${table === 'control_product_entries' ? 'turn_id' : 'id'}=? ORDER BY ${table === 'control_product_entries' ? 'kind,sequence' : 'id'}`
-        )
+        .prepare('SELECT * FROM control_product_entries WHERE turn_id=? ORDER BY kind,sequence')
         .raw(true)
         .safeIntegers(true)
         .all(id),
@@ -347,124 +328,6 @@ function nativeRows(
 }
 
 describe('workspace file-record write and load boundaries', () => {
-  it('#633 requires exact AgentSession Thread lineage at Native publication and snapshot restore', async () => {
-    const { dataRoot, first, second } = await createBoundaryFixture();
-    onTestFinished(async () => {
-      await shutdownControlStoreWorkerClient();
-      rmSync(dataRoot, { recursive: true, force: true });
-    });
-    const timestamp = first.turn.startedAt ?? new Date().toISOString();
-    const sessionFacts = {
-      agentId: 'agent_codex_host',
-      workspaceId: first.workspace.id,
-      status: 'created' as const,
-      message: null,
-      sandboxSummary: null,
-      createdAt: timestamp,
-      updatedAt: timestamp,
-      configVersion: null,
-      environmentPackageSnapshotId: null,
-      policySnapshotId: null,
-      sessionCompatibilityKey: null,
-      stale: false,
-      workspaceRoots: [],
-    };
-    const valid = { ...sessionFacts, id: allocateEntityId('as'), threadId: first.thread.id };
-    const scope = nativeProductScope(dataRoot, {
-      kind: 'workspace',
-      workspaceId: first.workspace.id,
-    });
-    const client = getControlStoreWorkerClient();
-    const database = `workspace:${scope.path}`;
-    await client.open({
-      database,
-      path: scope.path,
-      dataRoot,
-      create: false,
-      initialize: 'workspace',
-      productOwner: scope.owner,
-      contentMount: scope.contentMount,
-    });
-    const publish = (record: Record<string, unknown>) =>
-      client.products(database, {
-        products: [{ kind: 'agent-session', expectedRevision: 0, record: writeRetainedV1(record) }],
-        entries: [],
-      });
-    await publish(valid);
-    expect(AgentSessionSchema.parse(valid).threadId).toBe(first.thread.id);
-    expect(StoredAgentSessionV1Schema.parse(writeRetainedV1(valid)).threadId).toBe(first.thread.id);
-
-    const snapshot = {
-      workspace: first.workspace,
-      threads: [first.thread],
-      turns: [first.turn],
-      knowledge: [],
-      itemRevisions: [],
-      artifacts: [],
-      turnEvents: [],
-      notebookInitialization: {
-        requestId: randomUUID(),
-        producer: { kind: 'user' as const, id: 'usr_00000000-0000-7000-8000-000000000001' },
-        instructionReference: 'fixture:workspace-import-agent-session',
-      },
-    };
-    const restoreRoot = join(dataRoot, 'restore-valid');
-    await createTestStore({ dataRoot: restoreRoot }).importWorkspaceSnapshot({
-      ...snapshot,
-      agentSessions: [valid],
-    });
-    const restored = new FsStore({ dataRoot: restoreRoot });
-    expect(restored.getAgentSession(valid.id).threadId).toBe(first.thread.id);
-    expect(restored.getTurnById(first.turn.id).agentSessionId ?? null).toBeNull();
-
-    for (const { label, binding, invalidShape } of [
-      { label: 'null', binding: { threadId: null }, invalidShape: true },
-      { label: 'omitted', binding: {}, invalidShape: true },
-      { label: 'unknown', binding: { threadId: allocateEntityId('th') }, invalidShape: false },
-      { label: 'foreign', binding: { threadId: second.thread.id }, invalidShape: false },
-    ]) {
-      const bad = { ...sessionFacts, id: allocateEntityId('as'), ...binding };
-      expect.soft(AgentSessionSchema.safeParse(bad).success, label).toBe(!invalidShape);
-      expect
-        .soft(StoredAgentSessionV1Schema.safeParse(writeRetainedV1(bad)).success, label)
-        .toBe(!invalidShape);
-      await expect
-        .soft(publish(bad), `${label}: Native publication`)
-        .rejects.toMatchObject({ commit: 'not-committed' });
-      expect
-        .soft(nativeRows(dataRoot, first.workspace.id, 'control_agent_sessions', bad.id), label)
-        .toBe('[]');
-      const refusedRoot = join(dataRoot, `restore-${label}`);
-      const restore = createTestStore({ dataRoot: refusedRoot }).importWorkspaceSnapshot({
-        ...snapshot,
-        agentSessions: [bad as AgentSession],
-      });
-      if (invalidShape)
-        await expect.soft(restore, label).rejects.toMatchObject({
-          issues: expect.arrayContaining([expect.objectContaining({ path: ['threadId'] })]),
-        });
-      else await expect.soft(restore, label).rejects.toThrow('has invalid lineage');
-      expect(existsSync(join(refusedRoot, 'workspaces', first.workspace.id))).toBe(false);
-    }
-    await shutdownControlStoreWorkerClient();
-    const sqlite = new Database(scope.path, { fileMustExist: true });
-    try {
-      // The installed baseline must refuse null independently of the Native record decoder.
-      const clearThread = sqlite.transaction(() => {
-        sqlite
-          .prepare('UPDATE control_agent_sessions SET thread_id = NULL WHERE id = ?')
-          .run(valid.id);
-        throw new Error('Null Thread reached the end of the rollback-only SQL probe.');
-      });
-      expect
-        .soft(clearThread)
-        .toThrowError(expect.objectContaining({ code: 'SQLITE_CONSTRAINT_NOTNULL' }));
-    } finally {
-      sqlite.close();
-    }
-    expect(new FsStore({ dataRoot }).getAgentSession(valid.id).threadId).toBe(first.thread.id);
-  });
-
   // Fresh navigation and body-only normalization belong to notebook-initialization.test.ts, under the Notebook owner's Content, Revisions And History section.
   it('preserves the authored Git index during Thread writes without adopting materialized bytes', async () => {
     const f = await createNotebookBoundaryFixture();
@@ -561,7 +424,7 @@ describe('workspace file-record write and load boundaries', () => {
     ).not.toContain(workspace.id);
   });
 
-  it.each(['AgentSession', 'artifact', 'knowledge source'] as const)(
+  it.each(['artifact', 'knowledge source'] as const)(
     'rejects a cross-workspace duplicate %s id without replacing its owner',
     async (family) => {
       const f = await createBoundaryFixture();
@@ -570,40 +433,6 @@ describe('workspace file-record write and load boundaries', () => {
       const secondTimestamp = second.turn.startedAt ?? new Date().toISOString();
 
       switch (family) {
-        case 'AgentSession': {
-          const id = 'as_00000000-0000-7b0f-96e7-3f6551c1efa7';
-          const original = await store.createAgentSession({
-            id,
-            agentId: 'agent_codex_host',
-            workspaceId: first.workspace.id,
-            threadId: first.thread.id,
-            status: 'busy',
-            message: null,
-            createdAt: firstTimestamp,
-            updatedAt: firstTimestamp,
-          });
-
-          await expect
-            .soft(
-              store.createAgentSession({
-                id,
-                agentId: 'agent_codex_host',
-                workspaceId: second.workspace.id,
-                threadId: second.thread.id,
-                status: 'busy',
-                message: null,
-                createdAt: secondTimestamp,
-                updatedAt: secondTimestamp,
-              })
-            )
-            .rejects.toThrow();
-          expect.soft(store.getAgentSession(id)).toEqual(original);
-          expect(
-            JSON.parse(nativeRows(f.dataRoot, first.workspace.id, 'control_agent_sessions', id))
-          ).toHaveLength(1);
-          break;
-        }
-
         case 'artifact': {
           const id = 'ar_00000000-0000-7466-96a2-e0274de2cc84';
           const original = await store.createArtifact({
@@ -937,7 +766,6 @@ describe('workspace file-record write and load boundaries', () => {
           turns: [{ ...turn, items: currentItems }],
           itemRevisions,
           artifacts: [],
-          agentSessions: [],
           turnEvents: [],
         })
       ).toThrow(/attribution cannot change/);
@@ -1022,12 +850,7 @@ describe('workspace file-record write and load boundaries', () => {
       completedAt: null,
     });
     const db = openWorkspaceDb(store.getDataRoot()!, first.workspace.id);
-    const before = nativeRows(
-      store.getDataRoot()!,
-      first.workspace.id,
-      'control_product_entries',
-      first.turn.id
-    );
+    const before = nativeRows(store.getDataRoot()!, first.workspace.id, first.turn.id);
     try {
       db.sqlite.exec(
         "CREATE TRIGGER refuse_item_revision BEFORE INSERT ON control_product_entries WHEN NEW.kind='item' BEGIN SELECT RAISE(ABORT, 'injected native item failure'); END"
@@ -1039,14 +862,7 @@ describe('workspace file-record write and load boundaries', () => {
           completedAt: timestamp,
         })
       ).rejects.toThrow();
-      expect(
-        nativeRows(
-          store.getDataRoot()!,
-          first.workspace.id,
-          'control_product_entries',
-          first.turn.id
-        )
-      ).toBe(before);
+      expect(nativeRows(store.getDataRoot()!, first.workspace.id, first.turn.id)).toBe(before);
     } finally {
       db.sqlite.exec('DROP TRIGGER refuse_item_revision');
       db.sqlite.close();
@@ -1089,136 +905,7 @@ describe('workspace file-record write and load boundaries', () => {
     }
   );
 
-  it.each(['id', 'workspaceId', 'threadId', 'createdAt'] as const)(
-    'rejects an AgentSession update that changes immutable %s without altering memory or reload',
-    async (field) => {
-      const { dataRoot, first, second, store } = await createBoundaryFixture();
-      const timestamp = first.turn.startedAt ?? new Date().toISOString();
-      const session = await store.createAgentSession({
-        id: 'as_00000000-0000-76dd-90ec-52fddf601ff7',
-        agentId: 'agent_codex_host',
-        workspaceId: first.workspace.id,
-        threadId: first.thread.id,
-        status: 'busy',
-        message: null,
-        createdAt: timestamp,
-        updatedAt: timestamp,
-      });
-      const patch =
-        field === 'id'
-          ? { id: 'as_00000000-0000-7436-a03e-9057e5ce1f82' }
-          : field === 'workspaceId'
-            ? { workspaceId: second.workspace.id }
-            : field === 'threadId'
-              ? { threadId: second.thread.id }
-              : { createdAt: '2030-01-01T00:00:00.000Z' };
-
-      await expect.soft(store.updateAgentSession(session.id, patch)).rejects.toThrow();
-      expect.soft(store.getAgentSession(session.id)).toEqual(session);
-      expect(() => {
-        const reloaded = new FsStore({ dataRoot });
-        expect(reloaded.getAgentSession(session.id)).toEqual(session);
-      }).not.toThrow();
-    }
-  );
-
-  it('rejects a second current AgentSession for the same Thread without a projection', async () => {
-    const { dataRoot, first, store } = await createBoundaryFixture();
-    const timestamp = first.turn.startedAt ?? new Date().toISOString();
-    const firstSession = await store.createAgentSession({
-      id: 'as_00000000-0000-747a-8276-9839920addd4',
-      agentId: 'agent_codex_host',
-      workspaceId: first.workspace.id,
-      threadId: first.thread.id,
-      status: 'busy',
-      message: null,
-      createdAt: timestamp,
-      updatedAt: timestamp,
-    });
-    const secondSessionId = 'as_00000000-0000-70e6-a30a-3a20e4fcde16';
-
-    await expect
-      .soft(
-        store.createAgentSession({
-          id: secondSessionId,
-          agentId: 'agent_codex_host',
-          workspaceId: first.workspace.id,
-          threadId: first.thread.id,
-          status: 'idle',
-          message: null,
-          createdAt: timestamp,
-          updatedAt: timestamp,
-        })
-      )
-      .rejects.toThrow();
-    expect
-      .soft(store.listThreadAgentSessions(first.workspace.id, first.thread.id))
-      .toEqual([firstSession]);
-    expect.soft(() => store.getAgentSession(secondSessionId)).toThrow();
-    expect(
-      JSON.parse(
-        nativeRows(dataRoot, first.workspace.id, 'control_agent_sessions', secondSessionId)
-      )
-    ).toEqual([]);
-    expect
-      .soft(new FsStore({ dataRoot }).listThreadAgentSessions(first.workspace.id, first.thread.id))
-      .toEqual([firstSession]);
-  });
-
-  it('creates a successor AgentSession after the predecessor becomes terminal', async () => {
-    const { first, store } = await createBoundaryFixture();
-    const timestamp = first.turn.startedAt ?? new Date().toISOString();
-    const predecessor = await store.createAgentSession({
-      id: 'as_00000000-0000-7cfe-9caa-d56ef5ebfb5d',
-      agentId: 'agent_codex_host',
-      workspaceId: first.workspace.id,
-      threadId: first.thread.id,
-      status: 'idle',
-      message: null,
-      createdAt: timestamp,
-      updatedAt: timestamp,
-    });
-    const closedPredecessor = await store.updateAgentSession(predecessor.id, { status: 'closed' });
-    const successor = await store.createAgentSession({
-      id: 'as_00000000-0000-7e61-83f5-32cd2f5b5f35',
-      agentId: 'agent_codex_host',
-      workspaceId: first.workspace.id,
-      threadId: first.thread.id,
-      status: 'created',
-      message: null,
-      createdAt: timestamp,
-      updatedAt: timestamp,
-    });
-
-    expect(store.listThreadAgentSessions(first.workspace.id, first.thread.id)).toEqual([
-      closedPredecessor,
-      successor,
-    ]);
-  });
-
-  it('does not reopen a terminal AgentSession', async () => {
-    const { dataRoot, first, store } = await createBoundaryFixture();
-    const timestamp = first.turn.startedAt ?? new Date().toISOString();
-    const session = await store.createAgentSession({
-      id: 'as_00000000-0000-7914-bbcc-ec35419944b8',
-      agentId: 'agent_codex_host',
-      workspaceId: first.workspace.id,
-      threadId: first.thread.id,
-      status: 'busy',
-      message: null,
-      createdAt: timestamp,
-      updatedAt: timestamp,
-    });
-    const terminal = await store.updateAgentSession(session.id, { status: 'interrupted' });
-
-    await expect.soft(store.updateAgentSession(session.id, { status: 'ready' })).rejects.toThrow();
-    expect.soft(store.getAgentSession(session.id)).toEqual(terminal);
-    expect.soft(new FsStore({ dataRoot }).getAgentSession(session.id)).toEqual(terminal);
-  });
-
   it.each([
-    ['AgentSession', 'missing thread'],
-    ['AgentSession', 'cross-workspace thread'],
     ['artifact', 'missing thread'],
     ['artifact', 'missing turn'],
     ['artifact', 'cross-workspace lineage'],
@@ -1242,26 +929,11 @@ describe('workspace file-record write and load boundaries', () => {
           ? second.turn.id
           : null;
     const id =
-      family === 'AgentSession'
-        ? 'as_00000000-0000-7d39-83f3-8b9ab89088f6'
-        : family === 'artifact'
-          ? 'ar_00000000-0000-7079-8b12-81b344b6a5e1'
-          : 'ks_00000000-0000-7c89-a9fd-b9379d38d369';
+      family === 'artifact'
+        ? 'ar_00000000-0000-7079-8b12-81b344b6a5e1'
+        : 'ks_00000000-0000-7c89-a9fd-b9379d38d369';
 
     const operation = async () => {
-      if (family === 'AgentSession') {
-        await store.createAgentSession({
-          id,
-          agentId: 'agent_codex_host',
-          workspaceId: first.workspace.id,
-          threadId,
-          status: 'busy',
-          message: null,
-          createdAt: timestamp,
-          updatedAt: timestamp,
-        });
-        return;
-      }
       if (family === 'artifact') {
         const artifactTurnId = turnId ?? first.turn.id;
         await store.createArtifact({
@@ -1313,7 +985,6 @@ describe('workspace file-record write and load boundaries', () => {
       expect(store.listKnowledgeSources(first.workspace.id)).toEqual([]);
       expect(existsSync(join(first.root, 'knowledge', 'raw', 'sources'))).toBe(false);
     } else await expect.soft(operation()).rejects.toThrow();
-    expect.soft(() => store.getAgentSession(id)).toThrow();
     expect
       .soft(store.listArtifacts(first.workspace.id))
       .not.toContainEqual(expect.objectContaining({ id }));
@@ -1323,7 +994,7 @@ describe('workspace file-record write and load boundaries', () => {
     expect(() => new FsStore({ dataRoot })).not.toThrow();
   });
 
-  it.each(['item', 'artifact', 'AgentSession'] as const)(
+  it.each(['item', 'artifact'] as const)(
     'rejects a persisted %s event whose nested payload lineage differs from its envelope',
     async (family) => {
       const { dataRoot, first, second, store } = await createBoundaryFixture();
@@ -1352,8 +1023,7 @@ describe('workspace file-record write and load boundaries', () => {
             turnId: first.turn.id,
             data: { type: 'item-created', item: { ...item, text: 'Non-owning foreign snapshot.' } },
           };
-          readOwnBytes = (root) =>
-            nativeRows(root, second.workspace.id, 'control_product_entries', second.turn.id);
+          readOwnBytes = (root) => nativeRows(root, second.workspace.id, second.turn.id);
           readSecond = (candidate) =>
             candidate.listThreadItems(second.workspace.id, second.thread.id);
           break;
@@ -1406,33 +1076,6 @@ describe('workspace file-record write and load boundaries', () => {
           readSecond = (candidate) => candidate.getArtifact(second.workspace.id, artifact.id);
           break;
         }
-
-        case 'AgentSession': {
-          const agentSession = await store.createAgentSession({
-            id: 'as_00000000-0000-7fee-91c8-74b960d30b20',
-            agentId: 'agent_codex_host',
-            workspaceId: second.workspace.id,
-            threadId: second.thread.id,
-            status: 'busy',
-            message: null,
-            createdAt: timestamp,
-            updatedAt: timestamp,
-          });
-          event = {
-            event: 'agent.session.updated',
-            workspaceId: first.workspace.id,
-            threadId: first.thread.id,
-            turnId: first.turn.id,
-            data: {
-              type: 'agent-session-updated',
-              agentSession: { ...agentSession, message: 'Non-owning foreign snapshot.' },
-            },
-          };
-          readOwnBytes = (root) =>
-            nativeRows(root, second.workspace.id, 'control_agent_sessions', agentSession.id);
-          readSecond = (candidate) => candidate.getAgentSession(agentSession.id);
-          break;
-        }
       }
 
       const ownBytes = readOwnBytes(dataRoot);
@@ -1447,12 +1090,7 @@ describe('workspace file-record write and load boundaries', () => {
         requestId: event.requestId ?? null,
         timestamp: new Date().toISOString(),
       });
-      const eventBytes = nativeRows(
-        dataRoot,
-        first.workspace.id,
-        'control_product_entries',
-        first.turn.id
-      );
+      const eventBytes = nativeRows(dataRoot, first.workspace.id, first.turn.id);
       const refused = await expectLocalWorkspaceRefusal(dataRoot, first.workspace.id);
       expect(readSecond(refused.store)).toEqual(expectedSecond);
       expect(readOwnBytes(refused.dataRoot)).toEqual(ownBytes);
@@ -1464,106 +1102,53 @@ describe('workspace file-record write and load boundaries', () => {
       expect(reopened.getThread(second.workspace.id, progress.id)).toEqual(progress);
       expect(readSecond(reopened)).toEqual(expectedSecond);
       expect(readOwnBytes(refused.dataRoot)).toEqual(ownBytes);
-      expect(
-        nativeRows(refused.dataRoot, first.workspace.id, 'control_product_entries', first.turn.id)
-      ).toBe(eventBytes);
+      expect(nativeRows(refused.dataRoot, first.workspace.id, first.turn.id)).toBe(eventBytes);
     }
   );
 
-  it.each(['artifact', 'AgentSession'] as const)(
-    'rejects a persisted event that references a missing %s record',
-    async (family) => {
-      const { dataRoot, first, store } = await createBoundaryFixture();
-      const timestamp = first.turn.startedAt ?? new Date().toISOString();
-      let event: Parameters<FsStore['persistTurnEvent']>[1];
-      let recordRoot: string | undefined;
-      let missingSessionId: string | undefined;
+  it('rejects a persisted event that references a missing artifact record', async () => {
+    const { dataRoot, first, store } = await createBoundaryFixture();
+    const timestamp = first.turn.startedAt ?? new Date().toISOString();
+    const artifact = await store.createArtifact({
+      id: 'ar_00000000-0000-70b9-84c0-0dc43cac0400',
+      workspaceId: first.workspace.id,
+      threadId: first.thread.id,
+      turnId: first.turn.id,
+      kind: 'summary',
+      title: 'Missing event artifact',
+      status: 'ready',
+      summary: null,
+      version: 1,
+      content: { format: 'text', body: 'Remove the canonical artifact after the event.' },
+      contentDigest: artifactDigest('Remove the canonical artifact after the event.'),
+      lastMutationRequestId: 'req_ar_missing_event_state_create',
+      origin: {
+        kind: 'turn-output',
+        threadId: first.thread.id,
+        turnId: first.turn.id,
+        requestId: 'req_ar_missing_event_state_create',
+      },
+      createdAt: timestamp,
+      updatedAt: timestamp,
+    });
+    const event: Parameters<FsStore['persistTurnEvent']>[1] = {
+      event: 'artifact.created',
+      workspaceId: first.workspace.id,
+      threadId: first.thread.id,
+      turnId: first.turn.id,
+      data: { type: 'artifact-created', artifact },
+    };
+    const recordRoot = join(first.root, 'artifacts', artifact.id);
 
-      if (family === 'artifact') {
-        const artifact = await store.createArtifact({
-          id: 'ar_00000000-0000-70b9-84c0-0dc43cac0400',
-          workspaceId: first.workspace.id,
-          threadId: first.thread.id,
-          turnId: first.turn.id,
-          kind: 'summary',
-          title: 'Missing event artifact',
-          status: 'ready',
-          summary: null,
-          version: 1,
-          content: { format: 'text', body: 'Remove the canonical artifact after the event.' },
-          contentDigest: artifactDigest('Remove the canonical artifact after the event.'),
-          lastMutationRequestId: 'req_ar_missing_event_state_create',
-          origin: {
-            kind: 'turn-output',
-            threadId: first.thread.id,
-            turnId: first.turn.id,
-            requestId: 'req_ar_missing_event_state_create',
-          },
-          createdAt: timestamp,
-          updatedAt: timestamp,
-        });
-        event = {
-          event: 'artifact.created',
-          workspaceId: first.workspace.id,
-          threadId: first.thread.id,
-          turnId: first.turn.id,
-          data: { type: 'artifact-created', artifact },
-        };
-        recordRoot = join(first.root, 'artifacts', artifact.id);
-      } else {
-        const agentSession = await store.createAgentSession({
-          id: 'as_00000000-0000-7a30-87a3-5ec55741b8c7',
-          agentId: 'agent_codex_host',
-          workspaceId: first.workspace.id,
-          threadId: first.thread.id,
-          status: 'busy',
-          message: null,
-          createdAt: timestamp,
-          updatedAt: timestamp,
-        });
-        event = {
-          event: 'agent.session.updated',
-          workspaceId: first.workspace.id,
-          threadId: first.thread.id,
-          turnId: first.turn.id,
-          data: { type: 'agent-session-updated', agentSession },
-        };
-        missingSessionId = agentSession.id;
-      }
+    const acknowledged = await store.persistTurnEvent(first.turn.id, event);
+    store.emitTurnEvent(first.turn.id, acknowledged);
+    await shutdownControlStoreWorkerClient();
+    rmSync(recordRoot, { recursive: true });
 
-      const acknowledged = await store.persistTurnEvent(first.turn.id, event);
-      store.emitTurnEvent(first.turn.id, acknowledged);
-      await shutdownControlStoreWorkerClient();
-      if (recordRoot) rmSync(recordRoot, { recursive: true });
-      else {
-        const db = openWorkspaceDb(dataRoot, first.workspace.id);
-        try {
-          db.sqlite.prepare('DELETE FROM control_agent_sessions WHERE id=?').run(missingSessionId);
-        } finally {
-          db.sqlite.close();
-        }
-      }
-
-      const refused = await expectLocalWorkspaceRefusal(dataRoot, first.workspace.id);
-      if (recordRoot) {
-        expect(existsSync(recordRoot)).toBe(false);
-        expect(existsSync(join(refused.dataRoot, relative(dataRoot, recordRoot)))).toBe(false);
-      } else {
-        expect(
-          nativeRows(dataRoot, first.workspace.id, 'control_agent_sessions', missingSessionId!)
-        ).toBe('[]');
-        expect(
-          nativeRows(
-            refused.dataRoot,
-            first.workspace.id,
-            'control_agent_sessions',
-            missingSessionId!
-          )
-        ).toBe('[]');
-      }
-    }
-  );
-
+    const refused = await expectLocalWorkspaceRefusal(dataRoot, first.workspace.id);
+    expect(existsSync(recordRoot)).toBe(false);
+    expect(existsSync(join(refused.dataRoot, relative(dataRoot, recordRoot)))).toBe(false);
+  });
   it.each(['turn items', 'artifact body'] as const)(
     'fails closed when canonical %s are also embedded in metadata JSON',
     async (duplicateAuthority) => {
