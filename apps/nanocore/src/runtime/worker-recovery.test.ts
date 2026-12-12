@@ -15,12 +15,7 @@ import {
   AgentEnvironmentPackageSchema,
   parseWorkspaceDataSourceCatalog,
 } from '@openkit/config-schema';
-import {
-  allocateEntityId,
-  RequestIdSchema,
-  workspaceIdForOwner,
-  writeRetainedV1,
-} from '@openkit/protocol';
+import { allocateEntityId, RequestIdSchema, workspaceIdForOwner } from '@openkit/protocol';
 import {
   buildWorkerCanonicalTerminalEventRecord,
   type WorkerLineage,
@@ -43,9 +38,8 @@ import {
   shutdownControlStoreWorkerClient,
 } from '../storage/control-store-worker-client.js';
 import { openCoreDb, openWorkspaceDb, type WorkspaceDb } from '../storage/db.js';
-import { publishImmutableProductJson } from '../storage/immutable-content.js';
 import { applyMigrations, applyScopedMigrations } from '../storage/migrate.js';
-import { turnRowJson } from '../storage/retained-work-metadata-v1.js';
+import { readTurnSandboxRun } from '../storage/turn-launch-records.js';
 import { nativeProductScope } from '../storage/workspace-file-records.js';
 import {
   openAdmittedTestNanoHost,
@@ -72,6 +66,7 @@ import {
   withStockIdleDeleteReception,
 } from '../test-support/stock-nanohost-peer.js';
 import { createTestStore, openTestNativeWorkspace } from '../test-support/store.js';
+import { admitTestWorkerTurn } from '../test-support/thread-session-report.js';
 import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import {
   recordAgentEnvironmentPackageSnapshot,
@@ -79,6 +74,7 @@ import {
 } from './aep-snapshot-ledger.js';
 import { requireSchedulerExecutionAttempt } from './execution-attempt-records.js';
 import { commandInputHash } from './idempotent-command.js';
+import { readResidentWorker } from './nanohost-attempt-records.js';
 import { settleNanoHostHarnessOperation } from './nanohost-harness.js';
 import type { NanoHostSessionEffectRequest } from './nanohost-session-dispatch.js';
 import { createConfiguredWorkerLifecycleRuntime } from './turn-executor-factory.js';
@@ -146,8 +142,7 @@ async function createCheckpointCloseoutFixture(
   outcome: 'failed' | 'completed' | 'interrupted',
   retained = true,
   options: {
-    readonly repairSessionPublication?: boolean;
-    readonly executionPublication?: 'before-closeout' | 'before-terminal';
+    readonly retryTerminalWrite?: boolean;
     readonly requestId?: string;
   } = {}
 ) {
@@ -406,31 +401,11 @@ async function createCheckpointCloseoutFixture(
     .mockImplementation(async (id, patch, publication) => {
       if (id !== turn.id || publicationStart) return complete(id, patch, publication);
       publicationStart = (store.getTurnEvents(id).at(-1)?.sequence ?? 0) + 1;
-      const busy = store.getAgentSession(agentSessionId);
-      const event = {
-        event: 'agent.session.updated' as const,
-        data: { type: 'agent-session-updated' as const, agentSession: busy },
-        requestId,
-        workspaceId,
-        threadId: turn.threadId,
-        turnId: id,
-      };
-      if (options.executionPublication === 'before-closeout') {
-        const acknowledged = await store.persistTurnEvent(id, event);
-        store.emitTurnEvent(id, acknowledged);
-      }
-      if (options.executionPublication === 'before-terminal') {
-        publication = {
-          ...publication,
-          precedingEvents: [...(publication?.precedingEvents ?? []), event],
-        };
-      }
-      if (options.repairSessionPublication) {
+      if (options.retryTerminalWrite) {
         // Capture every committed row, including revisions, receipts, Audit and execution steps.
         const committedTuple = () =>
           JSON.stringify({
             turn: store.getTurnById(id),
-            session: store.getAgentSession(agentSessionId),
             events: store.getTurnEvents(id),
             databases: [workspaceDb, coreDb].map((db) =>
               (
@@ -473,7 +448,7 @@ async function createCheckpointCloseoutFixture(
         expect(installedTrigger.get()).toBeUndefined();
       }
       const committed = await complete(id, patch, publication);
-      if (options.repairSessionPublication) {
+      if (options.retryTerminalWrite) {
         const terminalEvents = store
           .getTurnEvents(id)
           .filter((entry) => entry.event === 'turn.completed');
@@ -659,7 +634,7 @@ async function createCheckpointCloseoutFixture(
     await running;
     await cancellation;
     if (failure) throw failure;
-    expect(terminalFaultObserved).toBe(Boolean(options.repairSessionPublication));
+    expect(terminalFaultObserved).toBe(Boolean(options.retryTerminalWrite));
     expect(publicationStart).toBeGreaterThan(0);
   } finally {
     publishing.mockRestore();
@@ -684,20 +659,9 @@ async function createCheckpointCloseoutFixture(
       outcome === 'failed' ? 'failed' : outcome === 'interrupted' ? 'aborted' : 'running_worker',
     stopReason: outcome === 'failed' ? 'error' : outcome === 'interrupted' ? 'aborted' : null,
   });
-  if (options.repairSessionPublication) {
-    // A stopped retained repair is separate from the real atomic fault/retry above.
-    // Preserve terminal bytes and actual release; only historical Session projections move.
+  if (options.retryTerminalWrite) {
     const events = store.getTurnEvents(turn.id);
     const terminal = events.find((event) => event.data.type === 'turn-completed')!;
-    const closeout = events.findLast((event) => event.data.type === 'agent-session-updated')!;
-    const busy = events.findLast(
-      (event) =>
-        event.sequence < publicationStart &&
-        event.data.type === 'agent-session-updated' &&
-        event.data.agentSession.status === 'busy'
-    );
-    if (!busy || closeout.data.type !== 'agent-session-updated')
-      throw new Error('Retained repair requires actual busy and decided Session observations.');
     const scope = nativeProductScope(dataRoot, { kind: 'workspace', workspaceId });
     const terminalEntry = workspaceDb.sqlite.prepare(
       "SELECT * FROM control_product_entries WHERE kind = 'event' AND turn_id = ? AND sequence = ?"
@@ -713,34 +677,11 @@ async function createCheckpointCloseoutFixture(
     const bytes = readBytes();
     retainedTerminal = { readBytes, bytes };
     await shutdownControlStoreWorkerClient();
-    for (const event of [
-      { ...busy, sequence: closeout.sequence },
-      { ...closeout, sequence: terminal.sequence + 1 },
-    ]) {
-      const content = await publishImmutableProductJson(
-        scope.contentMount,
-        scope.owner,
-        join(dataRoot, 'fixture-staging'),
-        writeRetainedV1(event)
-      );
-      workspaceDb.sqlite
-        .prepare(
-          "INSERT INTO control_product_entries (kind,turn_id,sequence,id,revision,schema_version,content_json,identity_json) VALUES ('event',?,?,?,1,1,?,?) ON CONFLICT(kind,turn_id,sequence) DO UPDATE SET content_json = excluded.content_json"
-        )
-        .run(
-          turn.id,
-          event.sequence,
-          `${turn.id}:${event.sequence}`,
-          JSON.stringify(content),
-          JSON.stringify({ threadId: turn.threadId, turnId: turn.id })
-        );
-    }
     expect(terminalEntry.get(turn.id, terminal.sequence)).toEqual(descriptor);
     expect(readBytes().equals(bytes)).toBe(true);
     expect(store.getTurnEvents(turn.id).find((event) => event.event === 'turn.completed')).toEqual(
       terminal
     );
-    expect(store.getTurnEvents(turn.id).at(-1)?.data).toEqual(closeout.data);
   }
   return {
     coreDb,
@@ -994,10 +935,10 @@ function runtimeSha256(bytes: Uint8Array): string {
 
 describe('worker recovery materialization', () => {
   it.each([
-    ['advanced pointer', 'completed', 'completed'],
-    ['absent current pointer', 'completed', 'completed'],
-    ['advanced pointer', 'failed', 'error'],
-    ['absent current pointer', 'failed', 'error'],
+    ['later admitted launch', 'completed', 'completed'],
+    ['later package only', 'completed', 'completed'],
+    ['later admitted launch', 'failed', 'error'],
+    ['later package only', 'failed', 'error'],
     [
       'missing original package',
       'completed',
@@ -1008,16 +949,8 @@ describe('worker recovery materialization', () => {
       'completed',
       'Worker checkpoint is missing its environment package.',
     ],
-    [
-      'foreign attempt package',
-      'completed',
-      'Worker environment package contradicts its checkpoint lineage.',
-    ],
-    [
-      'absent attempt package',
-      'completed',
-      'Worker environment package contradicts its checkpoint lineage.',
-    ],
+    ['foreign attempt package', 'completed', 'Worker checkpoint has no exact execution attempt.'],
+    ['absent attempt package', 'completed', 'Worker checkpoint has no exact execution attempt.'],
   ] as const)(
     'resolves historical attempt lineage with %s after %s',
     async (scenario, outcome, expected) => {
@@ -1030,38 +963,18 @@ describe('worker recovery materialization', () => {
           {
             kind: 'user',
             id: 'usr_00000000-0000-7000-8000-000000000001',
-          }
+          },
+          null,
+          { status: 'pending', executorKind: 'worker', agentId: 'agent_codex_host' }
         );
-        // This stopped import supplies only competing retained-package selection history.
-        // It claims no later native execution, terminal publication or release proof.
-        await shutdownControlStoreWorkerClient();
-        const retainedTurn = {
-          ...turn,
-          agentId: 'agent_codex_host',
-          agentSessionId: f.agentSessionId,
-          status: 'completed' as const,
-        };
-        const retainedRow = f.workspaceDb.sqlite
-          .prepare('SELECT record_json FROM control_turns WHERE id = ?')
-          .get(turn.id) as { record_json: string };
-        f.workspaceDb.sqlite
-          .prepare(
-            'UPDATE control_turns SET status = ?, agent_session_id = ?, record_json = ?, revision = revision + 1 WHERE id = ?'
-          )
-          .run(
-            'Completed',
-            f.agentSessionId,
-            turnRowJson({ ...JSON.parse(retainedRow.record_json), ...retainedTurn }),
-            turn.id
-          );
         const environmentPackage = await resolveAgentEnvironmentPackage({
           agentSetup: createTestAgentSetup(),
-          agentSessionId: f.agentSessionId,
+          agentSessionId: testEntityId('as', turn.id),
           backend: { kind: 'openshell' },
           createdAt: new Date().toISOString(),
           requestId: '00000000-0000-4000-8000-000000000502',
           triggerActor: turn.triggerActor,
-          turn: retainedTurn,
+          turn: turn,
           turnInput: 'Later package',
           workspaceRoots: [],
         });
@@ -1069,15 +982,14 @@ describe('worker recovery materialization', () => {
           environmentPackage,
           createdAt: environmentPackage.createdAt,
         });
-        const terminal = f.store
-          .getTurnEvents(f.checkpoint.turnId)
-          .find((event) => event.event === 'turn.completed')!;
-        await f.store.updateAgentSession(f.agentSessionId, {
-          environmentPackageSnapshotId:
-            scenario === 'absent current pointer' ? null : environmentPackage.snapshotId,
-          status: 'closed',
-          updatedAt: new Date(Date.parse(terminal.timestamp) + 1000).toISOString(),
-        });
+        if (scenario === 'later admitted launch')
+          admitTestWorkerTurn(f.store, turn, environmentPackage.scope.agentSessionId, {
+            harnessKind: 'codex',
+            environmentPackageSnapshotId: environmentPackage.snapshotId,
+          });
+        expect(f.store.getTurnLineage(turn)?.launchId).toBe(
+          scenario === 'later admitted launch' ? environmentPackage.scope.agentSessionId : null
+        );
         const originalPath = join(
           f.workspaceDb.dataRoot,
           'workspaces',
@@ -1103,9 +1015,10 @@ describe('worker recovery materialization', () => {
           recoverWorkerCheckpointStopReason(f.coreDb, reloaded, f.workspaceDb, f.checkpoint);
         if (expected === 'completed' || expected === 'error') expect(recover()).toBe(expected);
         else expect(recover).toThrow(expected);
-        expect(reloaded.getAgentSession(f.agentSessionId).environmentPackageSnapshotId).toBe(
-          scenario === 'absent current pointer' ? null : environmentPackage.snapshotId
-        );
+        expect(readTurnSandboxRun(f.workspaceDb.sqlite, f.checkpoint)?.launch).toMatchObject({
+          launchId: f.agentSessionId,
+          packageSnapshotId: f.environmentPackage.snapshotId,
+        });
         expect(
           getWorkerCheckpoint(
             f.workspaceDb,
@@ -1144,15 +1057,18 @@ describe('worker recovery materialization', () => {
     }
   );
 
-  it('recovers Subject A: failed Turn with a live-closeout retained idle AgentSession', async () => {
+  it('recovers the original error after a failed Task releases its participant', async () => {
     const f = await createCheckpointCloseoutFixture('failed');
     try {
       expect(f.store.getTurnById(f.checkpoint.turnId)).toMatchObject({
         status: 'failed',
         error: { code: 'unsupported_gateway_feature' },
       });
-      // K3/K5: the Task ends with its Turn and J1 disposes its member, so the session is closed.
-      expect(f.store.getAgentSession(f.agentSessionId).status).toBe('closed');
+      expect(
+        await readAdmittedTestNanoHostSettled(f.coreDb, (sqlite) =>
+          readResidentWorker(sqlite, f.checkpoint)
+        )
+      ).toBeNull();
       expect(
         recoverWorkerCheckpointStopReason(f.coreDb, f.store, f.workspaceDb, f.checkpoint)
       ).toBe('error');
@@ -1161,15 +1077,17 @@ describe('worker recovery materialization', () => {
     }
   });
 
-  it('recovers Subject B: completed Turn with an AgentSession closed after its terminal event', async () => {
+  it('recovers completion from the original run after its Task stops', async () => {
     const f = await createCheckpointCloseoutFixture('completed');
     try {
-      const terminal = f.store
-        .getTurnEvents(f.checkpoint.turnId)
-        .find((event) => event.event === 'turn.completed')!;
-      await f.store.updateAgentSession(f.agentSessionId, {
-        status: 'closed',
-        updatedAt: new Date(Date.parse(terminal.timestamp) + 1000).toISOString(),
+      expect(
+        await readAdmittedTestNanoHostSettled(f.coreDb, (sqlite) =>
+          readResidentWorker(sqlite, f.checkpoint)
+        )
+      ).toBeNull();
+      expect(readTurnSandboxRun(f.workspaceDb.sqlite, f.checkpoint)?.launch).toMatchObject({
+        launchId: f.agentSessionId,
+        packageSnapshotId: f.environmentPackage.snapshotId,
       });
       expect(f.checkpoint).toMatchObject({ stage: 'running_worker', stopReason: null });
       expect(
@@ -1184,10 +1102,10 @@ describe('worker recovery materialization', () => {
     ['failed', 'error'],
     ['completed', 'completed'],
   ] as const)(
-    'recovers %s publication repair after a real failed write and owner retry',
+    'recovers %s terminal retry after a real failed write and owner retry',
     async (outcome, stopReason) => {
       const f = await createCheckpointCloseoutFixture(outcome, false, {
-        repairSessionPublication: true,
+        retryTerminalWrite: true,
       });
       try {
         const retainedEvents = f.store.getTurnEvents(f.checkpoint.turnId);
@@ -1199,7 +1117,7 @@ describe('worker recovery materialization', () => {
           f
             .closeoutEvents()
             .map((event) => `${event.sequence - f.publicationStart + 1}:${event.event}`)
-        ).toEqual(['1:agent.session.updated', '2:turn.completed', '3:agent.session.updated']);
+        ).toEqual(['1:turn.completed']);
         expect(
           recoverWorkerCheckpointStopReason(f.coreDb, f.store, f.workspaceDb, f.checkpoint)
         ).toBe(stopReason);
@@ -1216,192 +1134,9 @@ describe('worker recovery materialization', () => {
     }
   );
 
-  it.each([
-    ['repaired closeout', true, false],
-    ['ordinary closeout before terminal', false, true],
-    ['ordinary closeout after terminal', false, false],
-  ] as const)(
-    'preserves recovery_required for a later nonterminal publication after %s',
-    async (_scenario, repairSessionPublication, beforeTerminal) => {
-      const f = await createCheckpointCloseoutFixture('completed', false, {
-        repairSessionPublication,
-        executionPublication: beforeTerminal ? 'before-terminal' : undefined,
-      });
-      try {
-        const { checkpoint, store } = f;
-        if (!beforeTerminal) {
-          const session = store
-            .getTurnEvents(checkpoint.turnId)
-            .findLast((event) => event.data.type === 'agent-session-updated')!;
-          if (session.data.type !== 'agent-session-updated')
-            throw new Error('Missing fixture closeout publication.');
-          // A live native publication correctly refuses this contradiction. Import only
-          // stopped retained corruption so the cold recovery reader remains the subject.
-          await shutdownControlStoreWorkerClient();
-          const contradictoryEvent = {
-            ...session,
-            sequence: store.getTurnEvents(checkpoint.turnId).at(-1)!.sequence + 1,
-            timestamp: new Date().toISOString(),
-            data: {
-              type: 'agent-session-updated' as const,
-              agentSession: { ...session.data.agentSession, status: 'busy' as const },
-            },
-          };
-          const scope = nativeProductScope(f.workspaceDb.dataRoot, {
-            kind: 'workspace',
-            workspaceId: checkpoint.workspaceId,
-          });
-          const content = await publishImmutableProductJson(
-            scope.contentMount,
-            scope.owner,
-            join(f.workspaceDb.dataRoot, 'fixture-staging'),
-            writeRetainedV1(contradictoryEvent)
-          );
-          f.workspaceDb.sqlite
-            .prepare(
-              "INSERT INTO control_product_entries (kind,turn_id,sequence,id,revision,schema_version,content_json,identity_json) VALUES ('event',?,?,?,1,1,?,?)"
-            )
-            .run(
-              checkpoint.turnId,
-              contradictoryEvent.sequence,
-              `${checkpoint.turnId}:${contradictoryEvent.sequence}`,
-              JSON.stringify(content),
-              JSON.stringify({ threadId: checkpoint.threadId, turnId: checkpoint.turnId })
-            );
-        }
-        await verifyCloseoutConversationReceipt(f);
-        const cold = await createDemoStore({ dataRoot: f.workspaceDb.dataRoot });
-        // K3/K5: the ended Task disposed its member.
-        expect(cold.getAgentSession(f.agentSessionId).status).toBe('closed');
-        expect(
-          f
-            .closeoutEvents(cold)
-            .map((event) =>
-              event.data.type === 'agent-session-updated'
-                ? `${event.sequence - f.publicationStart + 1}:${event.data.agentSession.status}`
-                : `${event.sequence - f.publicationStart + 1}:${event.event}`
-            )
-        ).toEqual(
-          beforeTerminal
-            ? ['1:idle', '2:busy', '3:turn.completed']
-            : repairSessionPublication
-              ? ['1:busy', '2:turn.completed', '3:idle', '4:busy']
-              : ['1:idle', '2:turn.completed', '3:busy']
-        );
-        const result = await classifyDirectTaskCheckpointAfterSchedulerRecovery({
-          coreDb: f.coreDb,
-          workspaceDb: f.workspaceDb,
-          store: cold,
-          checkpoint,
-        }).catch((error: Error) => error.message);
-        expect({
-          result,
-          checkpoint: getWorkerCheckpoint(
-            f.workspaceDb,
-            checkpoint.workspaceId,
-            checkpoint.threadId,
-            checkpoint.turnId
-          ),
-        }).toEqual({
-          result: 'Worker AgentSession publication contradicts its checkpoint lineage.',
-          checkpoint,
-        });
-      } finally {
-        await f.close();
-      }
-    }
-  );
-
-  it.each([false, true])(
-    'accepts an earlier execution publication before closeout with repair=%s',
-    async (repairSessionPublication) => {
-      const f = await createCheckpointCloseoutFixture('completed', false, {
-        repairSessionPublication,
-        executionPublication: 'before-closeout',
-      });
-      try {
-        const cold = await createDemoStore({ dataRoot: f.workspaceDb.dataRoot });
-        expect(
-          f
-            .closeoutEvents(cold)
-            .map((event) =>
-              event.data.type === 'agent-session-updated'
-                ? `${event.sequence - f.publicationStart + 1}:${event.data.agentSession.status}`
-                : `${event.sequence - f.publicationStart + 1}:${event.event}`
-            )
-        ).toEqual(
-          repairSessionPublication
-            ? ['1:busy', '2:busy', '3:turn.completed', '4:idle']
-            : ['1:busy', '2:idle', '3:turn.completed']
-        );
-        expect(recoverWorkerCheckpointStopReason(f.coreDb, cold, f.workspaceDb, f.checkpoint)).toBe(
-          'completed'
-        );
-      } finally {
-        await f.close();
-      }
-    }
-  );
-
-  it.each([
-    'changed completion timestamp',
-    'changed message',
-    'changed sandbox summary',
-    'duplicate closeout publication',
-    'changed terminal completion',
-    'unsupported success reason',
-  ] as const)('rejects an unproved reordered repair with %s', async (scenario) => {
-    const f = await createCheckpointCloseoutFixture('completed', false, {
-      repairSessionPublication: true,
-    });
-    try {
-      const events = structuredClone(f.store.getTurnEvents(f.checkpoint.turnId));
-      const terminal = events.find((event) => event.data.type === 'turn-completed')!;
-      const session = events.findLast((event) => event.data.type === 'agent-session-updated')!;
-      // The fixture already supplies valid retained repair order before this contradiction.
-      if (terminal.data.type !== 'turn-completed' || session.data.type !== 'agent-session-updated')
-        throw new Error('Missing repaired fixture publications.');
-      switch (scenario) {
-        case 'changed completion timestamp':
-          session.data.agentSession.updatedAt = new Date(
-            Date.parse(session.timestamp) - 1000
-          ).toISOString();
-          break;
-        case 'changed message':
-          session.data.agentSession.message = 'A different decided message.';
-          break;
-        case 'changed sandbox summary':
-          session.data.agentSession.sandboxSummary = {
-            access: 'none',
-            workspaceRootRefs: [],
-            summary: 'A different projection.',
-          };
-          break;
-        case 'duplicate closeout publication':
-          events.push({ ...session, sequence: session.sequence + 1 });
-          break;
-        case 'changed terminal completion':
-          terminal.data.turn.completedAt = new Date(
-            Date.parse(session.data.agentSession.updatedAt) - 1000
-          ).toISOString();
-          break;
-        case 'unsupported success reason':
-          terminal.data.stopReason = 'length';
-          break;
-      }
-      vi.spyOn(f.store, 'getTurnEvents').mockReturnValue(events);
-      expect(() =>
-        recoverWorkerCheckpointStopReason(f.coreDb, f.store, f.workspaceDb, f.checkpoint)
-      ).toThrow('Worker AgentSession publication contradicts its checkpoint lineage.');
-    } finally {
-      vi.restoreAllMocks();
-      await f.close();
-    }
-  });
-
   // Real recovery setup shares gate CPU; exact retained identities and disposition are the oracle.
   it.each(['failed', 'completed'] as const)(
-    'requires recovery when both %s publications name the same wrong request',
+    'requires recovery when %s publications name the same wrong request',
     async (outcome) => {
       const f = await createCheckpointCloseoutFixture(outcome);
       try {
@@ -1455,37 +1190,26 @@ describe('worker recovery materialization', () => {
     }
   );
 
-  it('keeps ordinary completed closeout distinct from an earlier busy AgentSession publication', async () => {
-    const f = await createCheckpointCloseoutFixture('completed');
-    try {
-      const events = structuredClone(f.store.getTurnEvents(f.checkpoint.turnId));
-      const session = events.findLast((event) => event.data.type === 'agent-session-updated')!;
-      if (session.data.type !== 'agent-session-updated')
-        throw new Error('Missing fixture AgentSession publication.');
-      session.data.agentSession.status = 'busy';
-      session.data.agentSession.updatedAt = session.data.agentSession.createdAt;
-      vi.spyOn(f.store, 'getTurnEvents').mockReturnValue(events);
-      expect(
-        recoverWorkerCheckpointStopReason(f.coreDb, f.store, f.workspaceDb, f.checkpoint)
-      ).toBe('completed');
-    } finally {
-      vi.restoreAllMocks();
-      await f.close();
-    }
-  });
-
   it.each([
     ['failed', false, 'failed', 'error'],
     ['interrupted', false, 'interrupted', 'aborted'],
-    // K3/K5: a retained session is closed when its Task ends with this Turn.
-    ['interrupted', true, 'closed', 'aborted'],
-    ['completed', true, 'closed', 'completed'],
+    ['interrupted', true, 'interrupted', 'aborted'],
+    ['completed', true, 'completed', 'completed'],
   ] as const)(
     'recovers %s closeout with retention=%s and published %s',
     async (outcome, retained, status, stopReason) => {
       const f = await createCheckpointCloseoutFixture(outcome, retained);
       try {
-        expect(f.store.getAgentSession(f.agentSessionId).status).toBe(status);
+        expect(f.store.getTurnById(f.checkpoint.turnId).status).toBe(status);
+        expect(
+          await readAdmittedTestNanoHostSettled(f.coreDb, (sqlite) =>
+            readResidentWorker(sqlite, f.checkpoint)
+          )
+        ).toBeNull();
+        expect(readTurnSandboxRun(f.workspaceDb.sqlite, f.checkpoint)?.launch).toMatchObject({
+          launchId: f.agentSessionId,
+          packageSnapshotId: f.environmentPackage.snapshotId,
+        });
         expect(
           recoverWorkerCheckpointStopReason(f.coreDb, f.store, f.workspaceDb, f.checkpoint)
         ).toBe(stopReason);
@@ -1501,25 +1225,17 @@ describe('worker recovery materialization', () => {
     ['failed', true],
     ['completed', true],
   ] as const)(
-    'finishes the conversation checkpoint through its existing owner after %s closeout with publication repair=%s',
-    async (outcome, repairSessionPublication) => {
-      const f = await createCheckpointCloseoutFixture(outcome, !repairSessionPublication, {
-        repairSessionPublication,
+    'finishes the conversation checkpoint through its existing owner after %s closeout with terminal retry=%s',
+    async (outcome, retryTerminalWrite) => {
+      const f = await createCheckpointCloseoutFixture(outcome, !retryTerminalWrite, {
+        retryTerminalWrite,
       });
       try {
         const { checkpoint, store } = f;
-        const terminal = store
-          .getTurnEvents(checkpoint.turnId)
-          .find((event) => event.event === 'turn.completed')!;
-        if (outcome === 'completed')
-          await store.updateAgentSession(f.agentSessionId, {
-            status: 'closed',
-            updatedAt: new Date(Date.parse(terminal.timestamp) + 1000).toISOString(),
-          });
         await verifyCloseoutConversationReceipt(f);
         const before = JSON.stringify({
           turn: store.getTurnById(checkpoint.turnId),
-          session: store.getAgentSession(f.agentSessionId),
+          run: readTurnSandboxRun(f.workspaceDb.sqlite, checkpoint),
           events: store.getTurnEvents(checkpoint.turnId),
           attempts: f.coreDb.sqlite.prepare('SELECT * FROM scheduler_execution_attempts').all(),
         });
@@ -1543,7 +1259,7 @@ describe('worker recovery materialization', () => {
         expect(
           JSON.stringify({
             turn: store.getTurnById(checkpoint.turnId),
-            session: store.getAgentSession(f.agentSessionId),
+            run: readTurnSandboxRun(f.workspaceDb.sqlite, checkpoint),
             events: store.getTurnEvents(checkpoint.turnId),
             attempts: f.coreDb.sqlite.prepare('SELECT * FROM scheduler_execution_attempts').all(),
           })
@@ -1556,7 +1272,7 @@ describe('worker recovery materialization', () => {
 
   const closeoutContradiction = 'Worker generic closeout contradicts its canonical StopReason.';
   const publicationContradiction =
-    'Worker AgentSession publication contradicts its checkpoint lineage.';
+    'Worker product terminal event contradicts its checkpoint lineage.';
   const incompleteExecution = 'Worker checkpoint has no complete execution closeout.';
   const missingTerminal = 'Worker checkpoint has no exact product terminal event.';
   it.each([
@@ -1571,28 +1287,24 @@ describe('worker recovery materialization', () => {
     ['attempt still open', incompleteExecution],
     ['attempt has no fence', incompleteExecution],
     ['attempt has no operation', incompleteExecution],
-    ['impossible published AgentSession', closeoutContradiction],
-    ['AgentSession changed before terminal', closeoutContradiction],
-    ['AgentSession changed at terminal', closeoutContradiction],
-    ['post-terminal publication changes the decided completion', publicationContradiction],
-    ['AgentSession publication has later timestamp', publicationContradiction],
-    ['AgentSession publication missing for retained failure', closeoutContradiction],
-    ['AgentSession publication has wrong owner', publicationContradiction],
-    ['AgentSession publication has wrong agent', publicationContradiction],
-    ['AgentSession publication has wrong Thread', publicationContradiction],
-    ['AgentSession publication has wrong request', publicationContradiction],
+    ['terminal completion changed', closeoutContradiction],
+    ['terminal error changed', closeoutContradiction],
+    ['terminal event has wrong agent', publicationContradiction],
+    ['terminal event has wrong Thread', publicationContradiction],
+    ['terminal event has wrong Workspace', publicationContradiction],
+    ['terminal event has wrong actor', publicationContradiction],
+    ['checkpoint lacks launch', 'Worker checkpoint has no launch.'],
     [
       'terminal event has wrong Turn',
       'Worker product terminal event contradicts its checkpoint lineage.',
     ],
-    ['checkpoint has wrong AgentSession', 'Worker checkpoint has no exact AgentSession owner.'],
+    ['checkpoint has wrong launch', 'Worker checkpoint has no exact execution attempt.'],
     ['checkpoint has wrong request', 'Worker scheduler admission contradicts its command owner.'],
   ])('fails closed when %s', async (scenario, expectedError) => {
     const f = await createCheckpointCloseoutFixture('failed');
     const events = structuredClone(f.store.getTurnEvents(f.checkpoint.turnId));
     const terminal = events.find((event) => event.data.type === 'turn-completed')!;
-    const session = events.findLast((event) => event.data.type === 'agent-session-updated')!;
-    if (terminal.data.type !== 'turn-completed' || session.data.type !== 'agent-session-updated')
+    if (terminal.data.type !== 'turn-completed')
       throw new Error('Fixture lacks production terminal publications.');
     let checkpoint = f.checkpoint;
     try {
@@ -1643,46 +1355,33 @@ describe('worker recovery materialization', () => {
             .prepare('UPDATE scheduler_execution_attempts SET operation_id = NULL')
             .run();
           break;
-        case 'impossible published AgentSession':
-          session.data.agentSession.status = 'busy';
+        case 'terminal completion changed':
+          terminal.data.turn.completedAt = new Date(
+            Date.parse(terminal.data.turn.completedAt!) - 1000
+          ).toISOString();
           break;
-        case 'AgentSession changed before terminal':
-        case 'AgentSession changed at terminal':
-          await f.store.updateAgentSession(f.agentSessionId, {
-            status: 'closed',
-            updatedAt: new Date(
-              Date.parse(terminal.timestamp) -
-                (scenario === 'AgentSession changed before terminal' ? 1 : 0)
-            ).toISOString(),
-          });
+        case 'terminal error changed':
+          terminal.data.turn.error = null;
           break;
-        case 'post-terminal publication changes the decided completion':
-          session.sequence = terminal.sequence + 1;
-          session.timestamp = new Date(Date.parse(terminal.timestamp) + 1000).toISOString();
-          session.data.agentSession.updatedAt = session.timestamp;
+        case 'terminal event has wrong agent':
+          terminal.data.turn.agentId = 'agent_foreign';
           break;
-        case 'AgentSession publication has later timestamp':
-          session.timestamp = new Date(Date.parse(terminal.timestamp) + 1).toISOString();
+        case 'terminal event has wrong Thread':
+          terminal.threadId = 'th_00000000-0000-7856-9931-7f8680874d49';
           break;
-        case 'AgentSession publication missing for retained failure':
-          events.splice(events.indexOf(session), 1);
+        case 'terminal event has wrong Workspace':
+          terminal.workspaceId = testEntityId('ws', 'other');
           break;
-        case 'AgentSession publication has wrong owner':
-          session.data.agentSession.id = 'as_00000000-0000-7b63-aa35-e1566fde2219';
+        case 'terminal event has wrong actor':
+          terminal.data.turn.triggerActor = { kind: 'user', id: testEntityId('usr', 'other') };
           break;
-        case 'AgentSession publication has wrong agent':
-          session.data.agentSession.agentId = 'agent_foreign';
-          break;
-        case 'AgentSession publication has wrong Thread':
-          session.data.agentSession.threadId = 'th_00000000-0000-7856-9931-7f8680874d49';
-          break;
-        case 'AgentSession publication has wrong request':
-          session.requestId = '00000000-0000-4000-8000-000000000502';
+        case 'checkpoint lacks launch':
+          checkpoint = { ...checkpoint, workerSessionId: null };
           break;
         case 'terminal event has wrong Turn':
           terminal.data.turn.id = 'tu_00000000-0000-7c16-9c53-35e89f566c39';
           break;
-        case 'checkpoint has wrong AgentSession':
+        case 'checkpoint has wrong launch':
           checkpoint = {
             ...checkpoint,
             workerSessionId: 'as_00000000-0000-7b63-aa35-e1566fde2219',
