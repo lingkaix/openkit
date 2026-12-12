@@ -45,6 +45,7 @@ import {
 } from '../test-support/sandbox-identity.js';
 import { testVolumeAllocation } from '../test-support/sandbox-volume-fixture.js';
 import { createTestQueueEntry } from '../test-support/scheduler-admissions.js';
+import { admitTestWorkerTurn } from '../test-support/thread-session-report.js';
 import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import { resolveWorkspaceMembershipRelation } from '../workspace-sharing.js';
 import { FileStorageAdmission } from './artifacts/file-admission.js';
@@ -108,17 +109,7 @@ async function fixture(bytes = Buffer.from('original captured work\n')) {
     triggerActor: { kind: 'user', id: userId },
     workspaceInputIds: [],
   });
-  await store.createAgentSession({
-    id: pkg.scope.agentSessionId,
-    agentId: pkg.agent.agentId,
-    workspaceId: db.workspaceId,
-    threadId: pkg.scope.threadId,
-    status: 'busy',
-    message: null,
-    createdAt: timestamp,
-    updatedAt: timestamp,
-  });
-  await store.createTurn(
+  const queued = await store.createTurn(
     db.workspaceId,
     pkg.scope.threadId,
     'Capture original work',
@@ -127,8 +118,8 @@ async function fixture(bytes = Buffer.from('original captured work\n')) {
     {
       turnId: pkg.scope.turnId,
       agentId: pkg.agent.agentId,
-      agentSessionId: pkg.scope.agentSessionId,
-      startedAt: timestamp,
+      status: 'pending',
+      executorKind: 'worker',
     }
   );
   const target = await transitionTestNativeRuntimeTargetFields('allocate', coreDb, {
@@ -217,7 +208,9 @@ async function fixture(bytes = Buffer.from('original captured work\n')) {
   const workSlot = (pkg.extensions.openkit as { workerStorage: { workSlotRef: string } })
     .workerStorage.workSlotRef;
   expect(binding.currentWorkSlotRef).toBe(workSlot);
-  await store.updateAgentSession(pkg.scope.agentSessionId, {
+  admitTestWorkerTurn(store, queued, pkg.scope.agentSessionId, {
+    attemptId: attempt.attemptId,
+    environmentPackageSnapshotId: pkg.snapshotId,
     retainedStorage: {
       storageRef: binding.storageRef,
       workSlotRef: workSlot,

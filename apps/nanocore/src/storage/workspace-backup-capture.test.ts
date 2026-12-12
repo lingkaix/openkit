@@ -1,3 +1,4 @@
+import { admitTestWorkerTurn } from '../test-support/thread-session-report.js';
 import { getControlStoreWorkerClient } from './control-store-worker-client.js';
 // openkit-test-platform: posix
 
@@ -978,21 +979,18 @@ describe('D0-1 H1: verified hot parent is read-only', () => {
 
   it('H1 and WM 357, 382: in-flight source execution is reported interrupted or unknown, with no replay', async () => {
     const f = await fixture();
-    const turn = await f.store.createTurn(workspaceId, DEMO_THREAD_ID, 'Unfinished source work', {
-      kind: 'user',
-      id: f.ownerId,
-    });
-    const session = await f.store.createAgentSession({
-      id: allocateEntityId('as'),
+    const queued = await f.store.createTurn(
       workspaceId,
-      threadId: turn.threadId,
-      agentId: 'agent_d0_history',
-      status: 'ready',
-      message: null,
-      createdAt: turn.startedAt!,
-      updatedAt: turn.startedAt!,
-    });
-    await f.store.updateTurn(turn.id, { agentId: session.agentId, agentSessionId: session.id });
+      DEMO_THREAD_ID,
+      'Unfinished source work',
+      {
+        kind: 'user',
+        id: f.ownerId,
+      },
+      null,
+      { agentId: 'agent_d0_history', executorKind: 'worker', status: 'pending' }
+    );
+    const turn = admitTestWorkerTurn(f.store, queued, allocateEntityId('as'));
     const now = BigInt(Date.now()) * 1_000_000n;
     const span = (id: string): ExecutionJournalSpan & { endTimeUnixNano: null } => ({
       traceId: '1'.repeat(32),

@@ -36,6 +36,7 @@ import {
 } from './control-store-worker-client.js';
 import * as databaseOwner from './db.js';
 import { applyMigrations } from './migrate.js';
+import { readTurnSandboxRun } from './turn-launch-records.js';
 import { nativeProductScope } from './workspace-file-records.js';
 
 it('rolls back the Factory idle receipt and completion together on a late SQL refusal', async () => {
@@ -137,10 +138,19 @@ it('rolls back the Factory idle receipt and completion together on a late SQL re
       getWorkerBackendSession({ sqlite }, attemptId)
     )!;
     expect(anchor.packageSnapshotId).toBe(admitted.pkg.snapshotId);
-    const session = store.getAgentSession(agentSessionId);
-    expect(session.retainedStorage?.attachmentGeneration).toBeGreaterThan(0);
+    db = databaseOwner.openWorkspaceDb(root, entry.workspaceId);
+    const launch = readTurnSandboxRun(db.sqlite, {
+      workspaceId: entry.workspaceId,
+      threadId: endedTurn.threadId,
+      turnId: endedTurn.id,
+    })!.launch;
+    expect(launch).toMatchObject({
+      launchId: agentSessionId,
+      packageSnapshotId: anchor.packageSnapshotId,
+    });
+    expect(launch.retainedStorage.attachmentGeneration).toBeGreaterThan(0);
     const binding = readAdmittedTestNanoHost(coreDb, (sqlite) =>
-      getWorkerStorageBinding({ sqlite }, session.retainedStorage!)
+      getWorkerStorageBinding({ sqlite }, launch.retainedStorage)
     )!;
     expect(binding.currentSandboxBindingRef).toBeTruthy();
     expect(
@@ -187,7 +197,6 @@ it('rolls back the Factory idle receipt and completion together on a late SQL re
       workspaceId: entry.workspaceId,
     });
     await getControlStoreWorkerClient().close(`workspace:${nativeScope.path}`);
-    db = databaseOwner.openWorkspaceDb(root, entry.workspaceId);
     db.sqlite.exec(`CREATE TRIGGER refuse_idle_capture_completion
       BEFORE UPDATE OF state_after ON workspace_reconciliation_records
       WHEN NEW.state_after = 'recovered'
@@ -273,7 +282,7 @@ it('rolls back the Factory idle receipt and completion together on a late SQL re
           agentSessionId,
           packageSnapshotId: admitted.pkg.snapshotId,
           storageRef: binding.storageRef,
-          attachmentGeneration: session.retainedStorage!.attachmentGeneration,
+          attachmentGeneration: launch.retainedStorage.attachmentGeneration,
         },
         candidateDigest: null,
       },
