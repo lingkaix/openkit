@@ -20039,8 +20039,11 @@ releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
               const ownRecord = attempts.requireSchedulerExecutionAttempt(coreDb, own!.attempt_id as string);
               expect(ownRecord.outcomeRef).toBeNull();
               expect(ownRecord.fenceRef).toBeNull();
-              const agentSession = store.getAgentSession(String(exact.body.agentSessionId));
-              const packageSnapshotId = agentSession.environmentPackageSnapshotId!;
+              const launch = originalLaunch(coreDb, {
+                workspaceId: workspaceIdForOwner(accepted.owner), threadId: accepted.threadId, turnId: accepted.id,
+              });
+              expect(launch.launchId).toBe(exact.body.agentSessionId);
+              const packageSnapshotId = launch.packageSnapshotId;
               expect(packageSnapshotId).toEqual(expect.any(String));
               const workspaceDb = openWorkspaceDb(
                 coreDb.dataRoot,
@@ -20724,10 +20727,9 @@ releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
             const command = await acceptOpen(request);
             if (command.operation === 'session.open') {
               try {
-                const session = store.getAgentSession(String(command.body.agentSessionId));
-                const attachment = session.retainedStorage
-                  ? readAdmittedTestNanoHost(coreDb, (sqlite) => getWorkerStorageBinding({ sqlite }, session.retainedStorage))
-                  : null;
+                const session = originalLaunch(coreDb, scopePackage.scope);
+                expect(session.launchId).toBe(command.body.agentSessionId);
+                const attachment = readAdmittedTestNanoHost(coreDb, (sqlite) => getWorkerStorageBinding({ sqlite }, session.retainedStorage));
                 preOpen.push(
                   Object.freeze({
                     retainedStorage: session.retainedStorage
@@ -20771,16 +20773,16 @@ releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
           expect(fact.generation).toBeGreaterThan(0);
           expect(fact.retainedStorage).toMatchObject({ attachmentGeneration: fact.generation });
         }
-        const predecessor = store.getAgentSession(scopePackage.scope.agentSessionId);
+        const predecessor = threadProof(coreDb,previous)!;
         expect(predecessor).toMatchObject({
-          status: failedTurn ? 'failed' : 'idle',
-          nativeHandleDigest: expect.any(String),
+          launchId:scopePackage.scope.agentSessionId, turnId: previous.turnId, nativeHandleDigest:expect.any(String),
         });
         const previousTurn = store.getTurnById(previous.turnId);
-        expect(previousTurn).toMatchObject({
-          status: failedTurn ? 'failed' : 'completed',
-          agentSessionId: predecessor.id,
-        });
+        expect(previousTurn.status).toBe(failedTurn ? 'failed':'completed');
+        await expect(native.executor.recordNativeHandleDigest(store,predecessor.launchId,predecessor.nativeHandleDigest,
+          {...predecessor.retainedStorage, attachmentGeneration:predecessor.retainedStorage.attachmentGeneration+1},
+          predecessor.packageSnapshotId, previous.turnId)).rejects.toThrow('Worker report conflicts with its launch.');
+        expect(threadProof(coreDb,previous)).toEqual(predecessor);
         const closed = attempts.requireSchedulerExecutionAttempt(
           coreDb,
           original.attempt.attemptId
@@ -20824,18 +20826,10 @@ releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
         coreDb = openCoreDb(dataRoot);
         store = new FsStore({ dataRoot });
         // Continuity Decision: reopen preserves the original attachment fact.
-        expect(store.getAgentSession(predecessor.id).retainedStorage).toEqual({
-          ...predecessor.retainedStorage,
-          attachmentGeneration: retained.attachmentGeneration,
+        expect(threadProof(coreDb,previous)).toEqual(predecessor);
+        expect(originalLaunch(coreDb,previous).retainedStorage).toEqual({
+          ...predecessor.retainedStorage, attachmentGeneration:retained.attachmentGeneration,
         });
-        const changedAttachment = {
-          ...predecessor.retainedStorage,
-          attachmentGeneration: retained.attachmentGeneration + 1,
-        };
-        await expect(
-          store.updateAgentSession(predecessor.id, { retainedStorage: changedAttachment })
-        ).rejects.toBeInstanceOf(Error);
-        expect(store.getAgentSession(predecessor.id)).toEqual(predecessor);
         // A real environment change requires replacement; it does not erase the predecessor proof.
         setup = createTestAgentSetup({
           imageRef: `sha256:${'5'.repeat(64)}`,
@@ -20981,7 +20975,7 @@ releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
               workspaceId: scopePackage.scope.workspaceId,
             }))
           ).toEqual([]);
-          expect(store.getAgentSession(predecessor.id).status).toBe(failedTurn ? 'failed' : 'idle');
+          expect(threadProof(coreDb,previous)).toEqual(predecessor);
         } else {
           expect(earned).toMatchObject({
             storageRef: retained.storageRef,
@@ -21002,7 +20996,7 @@ releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
             expect(creates).toHaveLength(1);
             // Persistent Worker Volumes: a new attachment has its own historical generation.
             expect(
-              store.getAgentSession(testEntityId('as', 'as_restart_selected_next')).retainedStorage
+              originalLaunch(coreDb,successor).retainedStorage
             ).toEqual({
               ...predecessor.retainedStorage,
               attachmentGeneration: retained.attachmentGeneration + 1,
@@ -21019,11 +21013,10 @@ releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
               targets: retained.targets,
             });
           }
-          expect(store.getAgentSession(predecessor.id).status).toBe(failedTurn ? 'failed' : 'closed');
+          expect(observeResidentWorker(coreDb,previous)?.id).not.toBe(predecessor.launchId);
         }
-        expect(store.getAgentSession(predecessor.id)).toMatchObject({
-          nativeHandleDigest: predecessor.nativeHandleDigest,
-          retainedStorage: predecessor.retainedStorage,
+        expect(originalLaunch(coreDb,previous)).toEqual({
+          launchId:predecessor.launchId, packageSnapshotId:predecessor.packageSnapshotId, retainedStorage:predecessor.retainedStorage,
         });
         expect(store.getTurnById(previous.turnId)).toEqual(previousTurn);
         expect(attempts.requireSchedulerExecutionAttempt(coreDb, closed.attemptId)).toEqual(closed);
