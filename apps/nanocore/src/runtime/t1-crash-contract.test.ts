@@ -17,13 +17,16 @@ import {
   readT1CrashAttempt,
   readT1CrashHistory,
   readT1CrashMember,
+  readT1CrashWorkspaceCut,
 } from '../test-support/t1-crash-member.js';
 
-type T1CrashCut = 'reserved' | 'carried';
+type T1CrashCut = 'reserved' | 'J2 reply lost' | 'carried';
+type RetireReplyCut = { attemptId: string; mode: 'hold' | 'observe' };
 
 async function bootT1CrashRoot(
   root: string,
-  ids: { workspaceId: string; threadId: string; turnId: string }
+  ids: { workspaceId: string; threadId: string; turnId: string },
+  retire?: RetireReplyCut
 ) {
   const port = await new Promise<number>((resolve, reject) => {
     const socket = createTcpServer();
@@ -46,10 +49,19 @@ async function bootT1CrashRoot(
   };
   delete env.VITEST;
   delete env.BETTER_AUTH_SECRET;
-  const child = spawn(process.execPath, ['--import', 'tsx', 'src/index.ts'], {
+  const args = ['--import', 'tsx'];
+  if (retire) {
+    env.OPENKIT_TEST_J2_CRASH_ATTEMPT = retire.attemptId;
+    env.OPENKIT_TEST_J2_CRASH_REPLY = retire.mode;
+    args.push(
+      '--import',
+      fileURLToPath(new URL('../test-support/t1-crash-j2-cut.mjs', import.meta.url))
+    );
+  }
+  const child = spawn(process.execPath, [...args, 'src/index.ts'], {
     cwd: fileURLToPath(new URL('../..', import.meta.url)),
     env,
-    stdio: ['ignore', 'pipe', 'pipe'],
+    stdio: retire ? ['ignore', 'pipe', 'pipe', 'ipc'] : ['ignore', 'pipe', 'pipe'],
   });
   const exited = once(child, 'exit');
   let output = '';
@@ -58,7 +70,27 @@ async function bootT1CrashRoot(
   };
   child.stdout?.on('data', collect);
   child.stderr?.on('data', collect);
+  let held = false;
   try {
+    if (retire) {
+      const [reply] = await Promise.race([
+        once(child, 'message', { signal: AbortSignal.timeout(65_000) }),
+        exited.then(() => {
+          throw new Error(`Core exited before the exact J2 reply:\n${output}`);
+        }),
+      ]);
+      expect(reply).toEqual({
+        ...retire,
+        status: 'ok',
+        operation: 'nanohost-owner',
+        result: { kind: 'harness-turn-lifecycle', value: 'settled' },
+      });
+      if (retire.mode === 'hold') {
+        expect(output).not.toMatch(/App server is running/);
+        held = true;
+        return null;
+      }
+    }
     await vi.waitFor(
       () => {
         expect(child.exitCode, output).toBeNull();
@@ -80,11 +112,12 @@ async function bootT1CrashRoot(
     return body;
   } finally {
     if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
-    await exited;
+    const exit = await exited;
+    if (held) expect(exit).toEqual([null, 'SIGKILL']);
   }
 }
 
-it.each(['reserved', 'carried'] as const)(
+it.each(['reserved', 'J2 reply lost', 'carried'] as const)(
   'L0/J2: SIGKILL of Core at the %s boundary preserves exact participant disposition',
   async (cut: T1CrashCut) => {
     const root = mkdtempSync(join(tmpdir(), 'openkit-t1-crash-'));
@@ -93,7 +126,7 @@ it.each(['reserved', 'carried'] as const)(
     const env: NodeJS.ProcessEnv = {
       ...process.env,
       OPENKIT_TEST_T1_CRASH_ROOT: root,
-      OPENKIT_TEST_T1_CRASH_CUT: cut,
+      OPENKIT_TEST_T1_CRASH_CUT: cut === 'carried' ? 'carried' : 'reserved',
     };
     delete env.VITEST;
     delete env.VITEST_WORKER_ID;
@@ -152,8 +185,34 @@ it.each(['reserved', 'carried'] as const)(
             `participant-never-sent:${saved.member.launchRef}`
           ),
         }));
-      expect(retained().member).toEqual(saved.member);
-      const product = await bootT1CrashRoot(root, saved);
+      expect(retained()).toEqual({ member: saved.member, neverSent: null, cover: null });
+      const history = () => readT1CrashHistory(root, saved, saved.t1?.originalKey);
+      const loseJ2Reply = cut === 'J2 reply lost';
+      let committedWithoutReply: ReturnType<typeof retained> | undefined;
+      if (loseJ2Reply) {
+        expect(
+          await bootT1CrashRoot(root, saved, { attemptId: saved.attemptId, mode: 'hold' })
+        ).toBeNull();
+        committedWithoutReply = retained();
+        expect(committedWithoutReply).toMatchObject({
+          member: { state: 'disposed', operationId: null },
+          cover: { committedState: 'Disposed' },
+          neverSent: { committedState: 'NeverSent' },
+        });
+        expect(readT1CrashWorkspaceCut(root, saved)).toEqual({ status: 'pending', receipt: null });
+        expect(readT1CrashAttempt(root, saved.attemptId)).toMatchObject({
+          phase: 'closing',
+          terminalCause: 'restart-interrupted',
+          deadline: null,
+        });
+        expect(() => readT1CrashAttempt(root, saved.attemptId, 'runtime.launch')).toThrow();
+      }
+      const product = await bootT1CrashRoot(
+        root,
+        saved,
+        loseJ2Reply ? { attemptId: saved.attemptId, mode: 'observe' } : undefined
+      );
+      if (committedWithoutReply) expect(retained()).toEqual(committedWithoutReply);
       expect(readT1CrashAttempt(root, saved.attemptId).phase).not.toBe('open');
       expect(() => readT1CrashAttempt(root, saved.attemptId, 'runtime.launch')).toThrow();
       const after = retained();
@@ -161,10 +220,9 @@ it.each(['reserved', 'carried'] as const)(
         participantId: saved.member.participantId,
         launchRef: saved.member.launchRef,
       });
-      const history = () => readT1CrashHistory(root, saved, saved.t1?.originalKey);
       const afterHistory = history();
       const { terminal, t1, t1ForTurn } = afterHistory;
-      if (cut === 'reserved') {
+      if (cut !== 'carried') {
         // SC-44 allows either T2 or T3. Inspect the canonical edge, not its public label.
         expect.soft(terminal).toHaveLength(1);
         if (terminal[0]) {
@@ -209,5 +267,5 @@ it.each(['reserved', 'carried'] as const)(
       rmSync(root, { recursive: true, force: true });
     }
   },
-  245_000
+  320_000
 );

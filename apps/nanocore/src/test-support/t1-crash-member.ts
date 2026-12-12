@@ -1,7 +1,10 @@
 import type Database from 'better-sqlite3';
 import { requireSchedulerExecutionAttempt } from '../runtime/execution-attempt-records.js';
 import { openCoreReadDb, openWorkspaceReadDb } from '../storage/db.js';
-import { readDurableOriginalCommitByKey } from '../storage/lifecycle-commit-p03.js';
+import {
+  readDurableOriginalCommitByKey,
+  readDurableOriginalCommitByRequestId,
+} from '../storage/lifecycle-commit-p03.js';
 
 /** Reads the original attempt only after the boot process controlling the root has stopped. */
 export function readT1CrashAttempt(root: string, attemptId: string, purpose?: 'runtime.launch') {
@@ -10,6 +13,25 @@ export function readT1CrashAttempt(root: string, attemptId: string, purpose?: 'r
     return requireSchedulerExecutionAttempt(core, attemptId, purpose);
   } finally {
     core.sqlite.close();
+  }
+}
+
+/** Reads the original Turn before its first History receipt; the receipt table is created lazily. */
+export function readT1CrashWorkspaceCut(
+  root: string,
+  ids: { workspaceId: string; turnId: string }
+) {
+  const workspace = openWorkspaceReadDb(root, ids.workspaceId);
+  try {
+    return {
+      status: workspace.sqlite
+        .prepare('SELECT status FROM control_turns WHERE id=?')
+        .pluck()
+        .get(ids.turnId),
+      receipt: readDurableOriginalCommitByRequestId(workspace.sqlite, ids.turnId),
+    };
+  } finally {
+    workspace.sqlite.close();
   }
 }
 
