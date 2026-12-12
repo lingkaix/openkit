@@ -38,6 +38,11 @@ import {
 import { testEntityId } from '../test-support/entity-ids.js';
 import { testNanoHostParticipantOwner } from '../test-support/nanohost-harness.js';
 import { fixtureSandboxIdentity as nanoHostSandboxId } from '../test-support/sandbox-identity.js';
+import {
+  prepareTestReadySandbox,
+  setTestNanoHostSandboxSlots,
+  stopTestReadySandbox,
+} from '../test-support/sandbox-volume-fixture.js';
 import { TEST_CREATE_RECEIPT_STORE_ID } from '../test-support/stock-nanohost-peer.js';
 import { openCoreDb } from './db.js';
 import { applyMigrations } from './migrate.js';
@@ -61,9 +66,17 @@ function runtimeFacts(name: string) {
     sandboxBindingRef: `sandbox-binding-${name}`,
     sandboxCompatibilityKey: 'd'.repeat(64),
     sandboxIntegrationBindingRef: `integration-binding-${name}`,
-    sandboxRuntimeId: `sandbox-${name}`,
+    sandboxRuntimeId: testEntityId('sbxi', name),
     timestamp,
   };
+}
+
+function registerHarness(
+  owner: { sqlite: Database.Database },
+  runtime: Parameters<typeof createNanoHostHarnessRuntime>[1]
+) {
+  prepareTestReadySandbox(owner.sqlite, runtime);
+  createNanoHostHarnessRuntime(owner, runtime);
 }
 
 function sessionFacts(name: string) {
@@ -117,6 +130,7 @@ function withHarnessOwner(
         );
       })
       .immediate();
+    setTestNanoHostSandboxSlots(sqlite, runtimeTargetId, 3);
     exercise(owner, () => {
       owner.sqlite.close();
       owner.sqlite = new Database(path, { fileMustExist: true, readonly: true });
@@ -143,8 +157,8 @@ it('keeps measured lineage after exact Sandbox removal without removing a siblin
     ).toThrow('NanoHost Sandbox publication physical Epoch is not current.');
 
     write(() => {
-      createNanoHostHarnessRuntime(owner, retiredRuntime);
-      createNanoHostHarnessRuntime(owner, runtimeFacts('sibling'));
+      registerHarness(owner, retiredRuntime);
+      registerHarness(owner, runtimeFacts('sibling'));
       openNanoHostAgentSessionBinding(owner, retiredSession);
       openNanoHostAgentSessionBinding(owner, siblingSession);
     });
@@ -158,14 +172,18 @@ it('keeps measured lineage after exact Sandbox removal without removing a siblin
       threadId: retiredSession.threadId,
       workspaceId: retiredSession.workspaceId,
     };
-    expect(() => write(() => openNanoHostAgentSessionBinding(owner, conflictingSession))).toThrow(
-      'NanoHost Harness already has a current AgentSession for this Thread.'
-    );
+    // The lookup must fail closed on ambiguous handles. JOIN owns resident exclusion.
+    expect(() =>
+      write(() => {
+        openNanoHostAgentSessionBinding(owner, conflictingSession);
+        readNanoHostThreadAgentSessionBinding(owner, retiredSession);
+      })
+    ).toThrow('NanoHost Harness already has a current AgentSession for this Thread.');
     expect(
       readNanoHostMeasuredHarnessIdentity(owner, conflictingSession.agentSessionRuntimeBindingId)
     ).toBeNull();
 
-    write(() => removeNanoHostSandboxRuntimeForHarness(owner, retiredRuntime.harnessInstanceId));
+    write(() => stopTestReadySandbox(owner.sqlite, retiredRuntime));
     reopenReadOnly();
     expect(readNanoHostThreadAgentSessionBinding(owner, retiredSession)).toBeNull();
     expect(
@@ -183,27 +201,26 @@ it('returns the last genuine A-B-A binding after Sandbox removal and reopen', ()
     const session = sessionFacts('rebound');
     // B and the return to A can commit in the same millisecond.
     const reboundAt = '2026-11-20T00:00:01.000Z';
-    for (const [digest, boundAt] of [
-      [imageDigest, timestamp],
-      [otherDigest, reboundAt],
-      [imageDigest, reboundAt],
+    for (const [name, digest, boundAt] of [
+      ['first', imageDigest, timestamp],
+      ['second', otherDigest, reboundAt],
+      ['third', imageDigest, reboundAt],
     ] as const) {
+      const runtime = { ...runtimeFacts(name), imageDigest: digest, timestamp: boundAt };
       owner.sqlite
         .transaction(() => {
-          createNanoHostHarnessRuntime(owner, {
-            ...runtimeFacts('rebound'),
-            imageDigest: digest,
+          registerHarness(owner, runtime);
+          openNanoHostAgentSessionBinding(owner, {
+            ...session,
+            harnessInstanceId: runtime.harnessInstanceId,
             timestamp: boundAt,
           });
-          openNanoHostAgentSessionBinding(owner, { ...session, timestamp: boundAt });
         })
         .immediate();
       expect(readNanoHostMeasuredHarnessIdentity(owner, session.agentSessionRuntimeBindingId)).toBe(
         digest
       );
-      owner.sqlite
-        .transaction(() => removeNanoHostSandboxRuntimeForHarness(owner, session.harnessInstanceId))
-        .immediate();
+      owner.sqlite.transaction(() => stopTestReadySandbox(owner.sqlite, runtime)).immediate();
     }
     reopenReadOnly();
     expect(readNanoHostMeasuredHarnessIdentity(owner, session.agentSessionRuntimeBindingId)).toBe(
@@ -221,8 +238,8 @@ it('refuses a contradicting live digest copy and leaves an exact copy idempotent
     const sibling = sessionFacts('sibling');
     owner.sqlite
       .transaction(() => {
-        createNanoHostHarnessRuntime(owner, runtimeFacts('original'));
-        createNanoHostHarnessRuntime(owner, {
+        registerHarness(owner, runtimeFacts('original'));
+        registerHarness(owner, {
           ...runtimeFacts('sibling'),
           imageDigest: otherDigest,
         });
@@ -246,7 +263,7 @@ it('refuses a contradicting live digest copy and leaves an exact copy idempotent
     copy(imageDigest);
     expect(owner.sqlite.serialize()).toEqual(before);
     owner.sqlite
-      .transaction(() => removeNanoHostSandboxRuntimeForHarness(owner, original.harnessInstanceId))
+      .transaction(() => stopTestReadySandbox(owner.sqlite, runtimeFacts('original')))
       .immediate();
     reopenReadOnly();
     expect(readNanoHostMeasuredHarnessIdentity(owner, original.agentSessionRuntimeBindingId)).toBe(
@@ -276,7 +293,7 @@ it('settles the original session-open result on Native and consumes it only on C
       };
       const command = owner.sqlite
         .transaction(() => {
-          createNanoHostHarnessRuntime(owner, { ...runtime, maxActiveTurns: 1 });
+          registerHarness(owner, { ...runtime, maxActiveTurns: 1 });
           openNanoHostAgentSessionBinding(owner, session);
           const prepared = prepareNanoHostHarnessOperation(
             core,
@@ -351,11 +368,8 @@ it('settles the original session-open result on Native and consumes it only on C
       };
       expect(readCoreHarnessConsumption(core, key)).toBeNull();
       expect(
-        owner.sqlite
-          .prepare('SELECT lifecycle_state FROM agent_session_runtime_bindings')
-          .pluck()
-          .get()
-      ).toBe('open');
+        owner.sqlite.prepare('SELECT native_handle_state FROM harness_handles').pluck().get()
+      ).toBe('pending');
 
       reopenReadOnly();
       const consumerReceipt = JSON.stringify({
@@ -409,7 +423,7 @@ function withQueuedHarness(
       const queued = runtimeFacts('queued');
       owner.sqlite
         .transaction(() => {
-          createNanoHostHarnessRuntime(owner, queued);
+          registerHarness(owner, queued);
           const request = {
             harnessInstanceId: queued.harnessInstanceId,
             operation: 'harness.drain' as const,
@@ -436,7 +450,7 @@ function withQueuedHarness(
 it('observes an exact empty Harness queue even when a sibling Integration has a command', () => {
   withQueuedHarness((_core, owner, reopenReadOnly) => {
     const idle = runtimeFacts('idle');
-    owner.sqlite.transaction(() => createNanoHostHarnessRuntime(owner, idle)).immediate();
+    owner.sqlite.transaction(() => registerHarness(owner, idle)).immediate();
     reopenReadOnly();
 
     expect(hasQueuedNanoHostHarnessOperation(owner, idle.sandboxIntegrationBindingRef)).toBe(false);
@@ -467,22 +481,23 @@ it('observes a queued Harness command read-only and leaves it for deciding dispa
   });
 });
 
-it('refuses foreign and retired Integration bindings when observing the Harness queue', () => {
+it('refuses foreign Integration bindings and finds no queued work on a retained stopped Sandbox when observing the Harness queue', () => {
   withQueuedHarness((_core, owner, reopenReadOnly) => {
     const retired = runtimeFacts('retired');
     owner.sqlite
       .transaction(() => {
-        createNanoHostHarnessRuntime(owner, retired);
-        removeNanoHostSandboxRuntimeForHarness(owner, retired.harnessInstanceId);
+        registerHarness(owner, retired);
+        stopTestReadySandbox(owner.sqlite, retired);
       })
       .immediate();
     reopenReadOnly();
 
-    for (const binding of ['integration-binding-foreign', retired.sandboxIntegrationBindingRef]) {
-      expect(() => hasQueuedNanoHostHarnessOperation(owner, binding)).toThrow(
-        'NanoHost Sandbox Integration binding is missing or stale.'
-      );
-    }
+    expect(() => hasQueuedNanoHostHarnessOperation(owner, 'integration-binding-foreign')).toThrow(
+      'NanoHost Sandbox Integration binding is missing or stale.'
+    );
+    expect(hasQueuedNanoHostHarnessOperation(owner, retired.sandboxIntegrationBindingRef)).toBe(
+      false
+    );
   });
 });
 
@@ -506,7 +521,7 @@ it.each(['succeeded', 'unknown'] as const)(
         const sandboxIntegrationBindingRef = runtime.sandboxIntegrationBindingRef;
         const command = owner.sqlite
           .transaction(() => {
-            createNanoHostHarnessRuntime(owner, runtime);
+            registerHarness(owner, runtime);
             openNanoHostAgentSessionBinding(owner, session);
             openNanoHostAgentSessionBinding(owner, sibling);
             const request = {
@@ -625,26 +640,8 @@ it('8-05b: unretained Host and Workspace references do not release the original 
       workspaceId,
     };
     owner.sqlite
-      .prepare(`INSERT INTO sandbox_runtime_records (
-        sandbox_runtime_id, runtime_target_id, origin_physical_epoch, sandbox_binding_ref,
-        sandbox_integration_binding_ref, sandbox_compatibility_key, image_digest, environment_class,
-        max_open_sessions, max_harnesses, max_active_turns, lifecycle_state, health_state, drain_state,
-        cleanup_state, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, 'local', 2, 2, 1, 'open', 'ready', 'accepting', 'clean', ?, ?)`)
-      .run(
-        incarnationId,
-        runtimeTargetId,
-        physicalEpoch,
-        bindingRef,
-        runtime.sandboxIntegrationBindingRef,
-        runtime.sandboxCompatibilityKey,
-        imageDigest,
-        timestamp,
-        timestamp
-      );
-    owner.sqlite
       .transaction(() => {
-        createNanoHostHarnessRuntime(owner, runtime);
+        registerHarness(owner, runtime);
         openNanoHostAgentSessionBinding(owner, session);
       })
       .immediate();

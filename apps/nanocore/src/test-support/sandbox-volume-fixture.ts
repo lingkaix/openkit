@@ -6,6 +6,7 @@ import { getNanoHostRuntimeTarget } from '../runtime/nanohost-runtime-target-rec
 import {
   activateWorkerStorageAttachment,
   createWorkerStorageBinding,
+  getWorkerStorageBindingForSandbox,
   reserveWorkerStorageAttachment,
 } from '../runtime/worker-storage-binding-records.js';
 import type { SandboxVolumeAllocationInput } from '../runtime/worker-storage-bindings.js';
@@ -15,6 +16,10 @@ import {
   allocateSandboxInTransaction,
   settleAllocatedSandboxInTransaction,
 } from '../storage/sandbox-allocation-native.js';
+import {
+  beginSandboxStopInTransaction,
+  completeSandboxStopAtomicInTransaction,
+} from '../storage/sandbox-stop-atomic.js';
 import { mutateAdmittedTestNanoHost } from './admitted-nanohost.js';
 
 /** One proposed original for a Native allocation. Retain this tuple if the same call is replayed. */
@@ -96,81 +101,127 @@ type HarnessInput = Parameters<typeof createNanoHostHarnessRuntime>[1];
 export async function createTestHarnessOnReadySandbox(
   coreDb: CoreDb,
   writer: Parameters<typeof createNanoHostHarnessRuntime>[0],
-  runtime: HarnessInput
+  runtime: HarnessInput,
+  released?: { storageRef: string; revision: number }
 ): Promise<void> {
-  mutateAdmittedTestNanoHost(coreDb, (sqlite) => {
-    if (
-      sqlite
-        .prepare('SELECT 1 FROM sandbox_runtime_records WHERE sandbox_runtime_id = ?')
-        .get(runtime.sandboxRuntimeId)
-    ) {
-      // The real Harness writer must validate any existing placement; setup cannot replace it.
-      return;
-    }
-    const owner = { sqlite };
-    const target = getNanoHostRuntimeTarget(owner, runtime.runtimeTargetId);
-    if (!target || target.physicalEpoch !== runtime.originPhysicalEpoch) {
-      throw new Error('Harness fixture has no matching admitted Host Epoch.');
-    }
-    const original = testVolumeAllocation(
-      runtime.originPhysicalEpoch,
-      runtime.timestamp,
-      runtime.sandboxBindingRef,
-      runtime.sandboxRuntimeId
-    );
-    const facts = {
-      deploymentId: target.deploymentId,
-      runtimeTargetId: target.targetId,
-      workspaceId: 'harness-fixture-workspace',
-      threadId: 'harness-fixture-thread',
-      responsibleUserId: 'harness-fixture-principal',
-      agentSessionId: 'harness-fixture-session',
-      purpose: 'work' as const,
-      now: runtime.timestamp,
-      authorizeContributor: () => true,
-      layout: {
-        family: 'fixture',
-        version: '1',
-        uid: 1000,
-        gid: 1000,
-        workingDirectory: '/workspace',
-        platform: { architecture: 'amd64', os: 'linux' },
-        targets: [{ target: '/workspace' }],
-      },
-    };
-    const idle = createWorkerStorageBinding(owner, facts);
-    const attachment = reserveWorkerStorageAttachment(owner, {
-      ...facts,
-      storageRef: idle.storageRef,
-      expectedRevision: idle.revision,
-      sandboxBindingRef: runtime.sandboxBindingRef,
-    });
-    allocateSandboxInTransaction(sqlite, {
-      ...original.sandboxAllocation,
-      sandboxRuntimeId: runtime.sandboxRuntimeId,
-      sandboxIntegrationBindingRef: runtime.sandboxIntegrationBindingRef,
-      sandboxCompatibilityKey: runtime.sandboxCompatibilityKey,
-      imageDigest: runtime.imageDigest,
-      maxActiveTurns: runtime.maxActiveTurns ?? 1,
-      storageRef: attachment.storageRef,
-      runtimeTargetId: runtime.runtimeTargetId,
-      timestamp: runtime.timestamp,
-    });
-    activateWorkerStorageAttachment(owner, {
-      storageRef: attachment.storageRef,
-      expectedRevision: attachment.revision,
-      attachmentGeneration: attachment.attachmentGeneration,
-      sandboxBindingRef: runtime.sandboxBindingRef,
-      createOriginPhysicalEpoch: runtime.originPhysicalEpoch,
-      targets: attachment.targets.map((target) => ({ ...target, initialized: true })),
-      now: runtime.timestamp,
-    });
-    settleAllocatedSandboxInTransaction(sqlite, {
-      sandboxBindingRef: runtime.sandboxBindingRef,
-      originPhysicalEpoch: runtime.originPhysicalEpoch,
-      outcome: 'ready',
-      timestamp: runtime.timestamp,
-    });
-  });
+  mutateAdmittedTestNanoHost(coreDb, (sqlite) =>
+    prepareTestReadySandbox(sqlite, runtime, released)
+  );
   await createNanoHostHarnessRuntime(writer, runtime);
+}
+
+/** Runs inside the fixture owner's write transaction, including on a reused idle Volume. */
+export function prepareTestReadySandbox(
+  sqlite: Database.Database,
+  runtime: HarnessInput,
+  released?: { storageRef: string; revision: number }
+): void {
+  if (
+    sqlite
+      .prepare('SELECT 1 FROM sandbox_runtime_records WHERE sandbox_runtime_id = ?')
+      .get(runtime.sandboxRuntimeId)
+  ) {
+    // The real Harness writer must validate any existing placement; setup cannot replace it.
+    return;
+  }
+  const owner = { sqlite };
+  const target = getNanoHostRuntimeTarget(owner, runtime.runtimeTargetId);
+  if (!target || target.physicalEpoch !== runtime.originPhysicalEpoch) {
+    throw new Error('Harness fixture has no matching admitted Host Epoch.');
+  }
+  const original = testVolumeAllocation(
+    runtime.originPhysicalEpoch,
+    runtime.timestamp,
+    runtime.sandboxBindingRef,
+    runtime.sandboxRuntimeId
+  );
+  const facts = {
+    deploymentId: target.deploymentId,
+    runtimeTargetId: target.targetId,
+    workspaceId: 'harness-fixture-workspace',
+    threadId: 'harness-fixture-thread',
+    responsibleUserId: 'harness-fixture-principal',
+    agentSessionId: 'harness-fixture-session',
+    purpose: 'work' as const,
+    now: runtime.timestamp,
+    authorizeContributor: () => true,
+    layout: {
+      family: 'fixture',
+      version: '1',
+      uid: 1000,
+      gid: 1000,
+      workingDirectory: '/workspace',
+      platform: { architecture: 'amd64', os: 'linux' },
+      targets: [{ target: '/workspace' }],
+    },
+  };
+  const idle = released ?? createWorkerStorageBinding(owner, facts);
+  const attachment = reserveWorkerStorageAttachment(owner, {
+    ...facts,
+    storageRef: idle.storageRef,
+    expectedRevision: idle.revision,
+    sandboxBindingRef: runtime.sandboxBindingRef,
+  });
+  allocateSandboxInTransaction(sqlite, {
+    ...original.sandboxAllocation,
+    sandboxRuntimeId: runtime.sandboxRuntimeId,
+    sandboxIntegrationBindingRef: runtime.sandboxIntegrationBindingRef,
+    sandboxCompatibilityKey: runtime.sandboxCompatibilityKey,
+    imageDigest: runtime.imageDigest,
+    maxActiveTurns: runtime.maxActiveTurns ?? 1,
+    storageRef: attachment.storageRef,
+    runtimeTargetId: runtime.runtimeTargetId,
+    timestamp: runtime.timestamp,
+  });
+  activateWorkerStorageAttachment(owner, {
+    storageRef: attachment.storageRef,
+    expectedRevision: attachment.revision,
+    attachmentGeneration: attachment.attachmentGeneration,
+    sandboxBindingRef: runtime.sandboxBindingRef,
+    createOriginPhysicalEpoch: runtime.originPhysicalEpoch,
+    targets: attachment.targets.map((target) => ({ ...target, initialized: true })),
+    now: runtime.timestamp,
+  });
+  settleAllocatedSandboxInTransaction(sqlite, {
+    sandboxBindingRef: runtime.sandboxBindingRef,
+    originPhysicalEpoch: runtime.originPhysicalEpoch,
+    outcome: 'ready',
+    timestamp: runtime.timestamp,
+  });
+}
+
+/** Models verified physical and Workspace readbacks at the S12 owner boundary. */
+export function stopTestReadySandbox(
+  sqlite: Database.Database,
+  {
+    sandboxBindingRef,
+    sandboxRuntimeId,
+    originPhysicalEpoch,
+    timestamp,
+  }: Pick<
+    HarnessInput,
+    'sandboxBindingRef' | 'sandboxRuntimeId' | 'originPhysicalEpoch' | 'timestamp'
+  >
+) {
+  const volume = getWorkerStorageBindingForSandbox({ sqlite }, { sandboxBindingRef })!;
+  beginSandboxStopInTransaction(sqlite, {
+    sandboxRuntimeId,
+    stopRequestId: `fixture-stop-${sandboxRuntimeId}`,
+    timestamp,
+  });
+  completeSandboxStopAtomicInTransaction(sqlite, {
+    sandboxBindingRef,
+    sandboxRuntimeId,
+    originPhysicalEpoch,
+    workspaceCleanupReadbackVerified: true,
+    proofKind: 'stopped_ack',
+    storageSettlement: {
+      storageRef: volume.storageRef,
+      expectedRevision: volume.revision,
+      attachmentGeneration: volume.attachmentGeneration,
+      outcome: 'available',
+    },
+    timestamp,
+  });
+  return volume;
 }

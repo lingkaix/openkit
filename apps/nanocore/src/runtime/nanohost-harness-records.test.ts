@@ -31,6 +31,7 @@ import {
   dispatchNanoHostHarnessOperation as dispatchFixtureHarnessOperation,
   queueNanoHostHarnessOperation,
   settleNanoHostHarnessOperation,
+  testNanoHostParticipantOwner,
 } from '../test-support/nanohost-harness.js';
 import {
   readTestNativeAttemptEvidence,
@@ -38,11 +39,16 @@ import {
   seedTestNanoHostCompletedWorkspaceHandoff,
 } from '../test-support/nanohost-worker-lease.js';
 import { recordTestNativeRuntimeTarget } from '../test-support/native-environment.js';
-import { createTestHarnessOnReadySandbox } from '../test-support/sandbox-volume-fixture.js';
+import {
+  createTestHarnessOnReadySandbox,
+  setTestNanoHostSandboxSlots,
+  stopTestReadySandbox,
+} from '../test-support/sandbox-volume-fixture.js';
 import { schedulerFixtureInput } from '../test-support/scheduler-admissions.js';
 import { readAdmittedTestNanoHostRefusing } from '../test-support/tail-port-a.js';
 import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import { EXECUTION_ATTEMPT_BUDGET_MS } from './execution-attempt-records.js';
+import { nanoHostBackendSessionId } from './nanohost-effect-identity.js';
 import {
   copyNanoHostMeasuredHarnessIdentity,
   createNanoHostHarnessRuntime,
@@ -72,6 +78,7 @@ import { getNanoHostRuntimeTarget } from './nanohost-runtime-target-records.js';
 import { recordWorkerBackendSessionMaterializing } from './worker-backend-sessions.js';
 import { writeWorkerControlAcceptedRecord } from './worker-control-records.js';
 
+const incarnation = testEntityId('sbxi', 'sandbox-runtime-1');
 const now = '2098-08-21T00:00:00.000Z';
 const submissionDeadline = new Date(Date.parse(now) + EXECUTION_ATTEMPT_BUDGET_MS).toISOString();
 
@@ -120,18 +127,7 @@ describe('Workspace invocation deadline and exclusion controls', () => {
           body: { ...input.body, deadline: '2100-01-01T00:00:00.000Z' },
         })
       ).rejects.toThrow('NanoHost Harness already has an unsettled operation.');
-      await expect(
-        openNanoHostAgentSessionBinding(await fixtureHarnessWriter(db), {
-          agentSessionCompatibilityKey: 'b'.repeat(64),
-          agentSessionId: testEntityId('as', 'journal-conflicting-session'),
-          agentSessionRuntimeBindingId: 'journal-conflicting-binding',
-          effectiveSetupGeneration: 1,
-          harnessInstanceId: 'harness-1',
-          threadId: testEntityId('th', 'thread-1'),
-          timestamp: now,
-          workspaceId: testEntityId('ws', 'workspace-1'),
-        })
-      ).rejects.toThrow();
+      expect(() => joinFixtureParticipant(db, 2, 'harness-1', 1)).toThrow(/resident claim/);
       expect(serializeFixtureAuthority(db).equals(before)).toBe(true);
       expect(harnessOperation(db)).toEqual({ operation: 'turn.start', state: 'queued' });
     } finally {
@@ -325,12 +321,13 @@ describe('Workspace invocation deadline and exclusion controls', () => {
       });
       const before = readAdmittedTestNanoHost(db, (sqlite) =>
         sqlite
-          .prepare(
-            "SELECT * FROM agent_session_runtime_bindings WHERE harness_instance_id = 'harness-1'"
-          )
+          .prepare("SELECT * FROM harness_residency WHERE harness_instance_id = 'harness-1'")
           .all()
       );
       expect(before).toHaveLength(1);
+      mutateAdmittedTestNanoHost(db, (sqlite) =>
+        setTestNanoHostSandboxSlots(sqlite, 'nanohost-a1', 2)
+      );
       await createTestHarnessOnReadySandbox(db, await fixtureHarnessWriter(db), {
         adapterId: 'codex',
         adapterVersion: '0.153.4',
@@ -343,7 +340,7 @@ describe('Workspace invocation deadline and exclusion controls', () => {
         sandboxBindingRef: 'journal-sibling-sandbox-binding',
         sandboxCompatibilityKey: 'a'.repeat(64),
         sandboxIntegrationBindingRef: 'journal-sibling-integration',
-        sandboxRuntimeId: 'journal-sibling-sandbox',
+        sandboxRuntimeId: testEntityId('sbxi', 'journal-sibling'),
         runtimeTargetId: 'nanohost-a1',
         timestamp: now,
       });
@@ -398,9 +395,7 @@ describe('Workspace invocation deadline and exclusion controls', () => {
       expect(
         readAdmittedTestNanoHost(db, (sqlite) =>
           sqlite
-            .prepare(
-              "SELECT * FROM agent_session_runtime_bindings WHERE harness_instance_id = 'harness-1'"
-            )
+            .prepare("SELECT * FROM harness_residency WHERE harness_instance_id = 'harness-1'")
             .all()
         )
       ).toEqual(before);
@@ -417,17 +412,17 @@ describe('Workspace invocation deadline and exclusion controls', () => {
         readAdmittedTestNanoHost(db, (sqlite) =>
           sqlite
             .prepare(
-              "SELECT lifecycle_state AS state FROM agent_session_runtime_bindings WHERE harness_instance_id = 'journal-sibling-harness'"
+              "SELECT native_handle_state AS state FROM harness_handles WHERE harness_instance_id = 'journal-sibling-harness'"
             )
             .get()
         )
-      ).toEqual({ state: 'open' });
+      ).toEqual({ state: 'pending' });
     } finally {
       db.sqlite.close();
     }
   });
 
-  it('T4 keeps unknown exclusion after an empty poll and a late interrupt acknowledgement', async () => {
+  it('T4 keeps occupancy after an empty poll and a late interrupt acknowledgement', async () => {
     const db = await openActiveTurnDb('openkit-harness-unknown-exclusion-');
     onTestFinished(() => rmSync(db.dataRoot, { recursive: true, force: true }));
     try {
@@ -448,7 +443,7 @@ describe('Workspace invocation deadline and exclusion controls', () => {
         timestamp: now,
       });
       const before = readAdmittedTestNanoHost(db, (sqlite) =>
-        sqlite.prepare('SELECT * FROM agent_session_runtime_bindings').all()
+        sqlite.prepare('SELECT * FROM harness_residency').all()
       );
       expect(before).toHaveLength(1);
       expect(
@@ -457,7 +452,8 @@ describe('Workspace invocation deadline and exclusion controls', () => {
           now: () => now,
         })
       ).toBeNull();
-      try {
+      expect(harnessOperation(db)).toEqual({ operation: 'turn.interrupt', state: 'unknown' });
+      expect(
         await settleNanoHostHarnessOperation(db, {
           sandboxIntegrationBindingRef: 'integration-binding-1',
           timestamp: now,
@@ -469,17 +465,12 @@ describe('Workspace invocation deadline and exclusion controls', () => {
             disposition: 'succeeded',
             body: { state: 'interrupted' },
           },
-        });
-      } catch (error) {
-        // The old receiver refuses late results. A future bounded linked consumer may accept this acknowledgement, but cannot turn it into stop proof.
-        expect(error).toMatchObject({
-          message: 'NanoHost Harness result does not match the dispatched operation.',
-        });
-      }
-      expect(harnessOperation(db)).toEqual({ operation: 'turn.interrupt', state: 'unknown' });
+        })
+      ).toBe('settled');
+      expect(harnessOperation(db)).toEqual({ operation: 'turn.interrupt', state: 'settled' });
       expect(
         readAdmittedTestNanoHost(db, (sqlite) =>
-          sqlite.prepare('SELECT * FROM agent_session_runtime_bindings').all()
+          sqlite.prepare('SELECT * FROM harness_residency').all()
         )
       ).toEqual(before);
       expect(
@@ -514,9 +505,7 @@ describe('private NanoHost Harness records', () => {
               .prepare('SELECT * FROM harness_instance_records WHERE harness_instance_id=?')
               .get('harness-1'),
             binding: sqlite
-              .prepare(
-                'SELECT * FROM agent_session_runtime_bindings WHERE agent_session_runtime_binding_id=?'
-              )
+              .prepare('SELECT * FROM harness_handles WHERE harness_handle_id=?')
               .get('agent-session-binding-1'),
           }));
         mutateAdmittedTestNanoHost(coreDb, (sqlite) =>
@@ -560,7 +549,7 @@ describe('private NanoHost Harness records', () => {
         sandboxBindingRef: 'sandbox-binding-1',
         sandboxCompatibilityKey: 'a'.repeat(64),
         sandboxIntegrationBindingRef: 'integration-binding-1',
-        sandboxRuntimeId: 'sandbox-runtime-1',
+        sandboxRuntimeId: incarnation,
         timestamp: now,
       });
       const secondBinding = {
@@ -597,15 +586,15 @@ describe('private NanoHost Harness records', () => {
             .prepare(
               `SELECT lifecycle_state AS lifecycleState, health_state AS healthState,
                     drain_state AS drainState, cleanup_state AS cleanupState
-             FROM sandbox_runtime_records WHERE sandbox_runtime_id = 'sandbox-runtime-1'`
+             FROM sandbox_runtime_records WHERE sandbox_runtime_id = ?`
             )
-            .get()
+            .get(incarnation)
         )
       ).toEqual({
-        cleanupState: 'unknown',
+        cleanupState: 'clean',
         drainState: 'draining',
-        healthState: 'unknown',
-        lifecycleState: 'failed',
+        healthState: 'ready',
+        lifecycleState: 'closing',
       });
       expect(
         readAdmittedTestNanoHost(coreDb, (sqlite) =>
@@ -620,22 +609,23 @@ describe('private NanoHost Harness records', () => {
         { drainState: 'draining', harnessInstanceId: 'harness-1', lifecycleState: 'failed' },
         { drainState: 'draining', harnessInstanceId: 'harness-2', lifecycleState: 'failed' },
       ]);
+      // S7 keeps the original reservation until the physical result is proved.
       await removeNanoHostSandboxRuntimeForHarness(await fixtureHarnessWriter(coreDb), 'harness-2');
       expect(
         readAdmittedTestNanoHost(coreDb, (sqlite) =>
           sqlite.prepare('SELECT COUNT(*) AS count FROM sandbox_runtime_records').get()
         )
-      ).toEqual({ count: 0 });
+      ).toEqual({ count: 1 });
       expect(
         readAdmittedTestNanoHost(coreDb, (sqlite) =>
           sqlite.prepare('SELECT COUNT(*) AS count FROM harness_instance_records').get()
         )
-      ).toEqual({ count: 0 });
+      ).toEqual({ count: 2 });
       expect(
         readAdmittedTestNanoHost(coreDb, (sqlite) =>
-          sqlite.prepare('SELECT COUNT(*) AS count FROM agent_session_runtime_bindings').get()
+          sqlite.prepare('SELECT COUNT(*) AS count FROM harness_handles').get()
         )
-      ).toEqual({ count: 0 });
+      ).toEqual({ count: 2 });
 
       removalDb.sqlite.exec('PRAGMA query_only = ON');
       await removeNanoHostSandboxRuntimeByBinding(
@@ -646,12 +636,12 @@ describe('private NanoHost Harness records', () => {
         readAdmittedTestNanoHost(removalDb, (sqlite) =>
           sqlite.prepare('SELECT COUNT(*) AS count FROM sandbox_runtime_records').get()
         )
-      ).toEqual({ count: 0 });
+      ).toEqual({ count: 1 });
       expect(
         readAdmittedTestNanoHost(removalDb, (sqlite) =>
           sqlite.prepare('SELECT COUNT(*) AS count FROM harness_instance_records').get()
         )
-      ).toEqual({ count: 0 });
+      ).toEqual({ count: 1 });
     } finally {
       coreDb.sqlite.close();
       removalDb.sqlite.close();
@@ -816,7 +806,7 @@ describe('private NanoHost Harness records', () => {
           return;
         }
         const before = serializeFixtureAuthority(core);
-        await expect(expire(sequence + 1)).rejects.toThrow('queued inspection changed');
+        await expect(expire(sequence + 1)).rejects.toThrow(/inspection.*original operation/i);
         expect(serializeFixtureAuthority(core).equals(before)).toBe(true);
         if (winner === 'timer') await expire(sequence);
         else
@@ -1190,9 +1180,7 @@ describe('private NanoHost Harness records', () => {
     const coreDb = await openOpeningBindingDb('openkit-harness-binding-format-');
     try {
       await seedAdmittedTestNanoHost(coreDb, (sqlite) => {
-        sqlite.exec(
-          "UPDATE agent_session_runtime_bindings SET schema_version = 2, native_environment_json = '{'"
-        );
+        sqlite.exec("UPDATE harness_handles SET schema_version = 2, native_environment_json = '{'");
       });
       const before = serializeFixtureAuthority(coreDb);
       await expectHarnessPreparationRefusal(
@@ -1251,7 +1239,7 @@ describe('private NanoHost Harness records', () => {
             timestamp: now,
             workspaceId: testEntityId('ws', 'workspace-1'),
           });
-          await seedSubmittedAttempt(coreDb, index);
+          await seedSubmittedAttempt(coreDb, index, 'harness-1', index <= bound);
           const start = {
             body: concurrentTurnStartBody(index),
             harnessInstanceId: 'harness-1',
@@ -1360,7 +1348,7 @@ describe('private NanoHost Harness records', () => {
           readAdmittedTestNanoHost(coreDb, (sqlite) =>
             sqlite
               .prepare(
-                "SELECT COUNT(*) AS count FROM agent_session_runtime_bindings WHERE lifecycle_state = 'active'"
+                'SELECT COUNT(*) AS count FROM harness_residency WHERE occupied_turn_id IS NOT NULL'
               )
               .get()
           )
@@ -1369,7 +1357,7 @@ describe('private NanoHost Harness records', () => {
           readAdmittedTestNanoHost(coreDb, (sqlite) =>
             sqlite
               .prepare(
-                'SELECT current_attempt_id AS attempt FROM agent_session_runtime_bindings WHERE agent_session_id = ?'
+                'SELECT occupied_attempt_id AS attempt FROM harness_residency WHERE agent_session_id = ?'
               )
               .get(testEntityId('as', `agent-session-${bound}`))
           )
@@ -1382,7 +1370,7 @@ describe('private NanoHost Harness records', () => {
   );
 
   it('admits idle sibling continuity and keeps exact live-attempt refusal', async () => {
-    const coreDb = await openActiveTurnDb('openkit-harness-idle-sibling-');
+    const coreDb = await openActiveTurnDb('openkit-harness-idle-sibling-', 2);
     try {
       const scope = {
         agentSessionId: testEntityId('as', 'agent-session-2'),
@@ -1404,6 +1392,7 @@ describe('private NanoHost Harness records', () => {
         timestamp: now,
       };
       await openNanoHostAgentSessionBinding(await fixtureHarnessWriter(coreDb), binding);
+      joinFixtureParticipant(coreDb, 2, binding.harnessInstanceId);
       const { harnessInstanceId, timestamp, ...openBinding } = binding;
       await queueNanoHostHarnessOperation(coreDb, {
         body: { ...sessionOpenBody(), ...openBinding },
@@ -1425,7 +1414,7 @@ describe('private NanoHost Harness records', () => {
           operationId: command.operationId,
           sequence: command.sequence,
           disposition: 'succeeded',
-          body: { state: 'open', maxActiveTurns: 1, ...ready },
+          body: { state: 'open', maxActiveTurns: 2, ...ready },
         },
       });
       // Deliberate count fault: exact live-attempt refusal must remain independent.
@@ -1467,7 +1456,7 @@ describe('private NanoHost Harness records', () => {
         sandboxBindingRef: 'sandbox-binding-1',
         sandboxCompatibilityKey: 'a'.repeat(64),
         sandboxIntegrationBindingRef: 'integration-binding-1',
-        sandboxRuntimeId: 'sandbox-runtime-1',
+        sandboxRuntimeId: incarnation,
         runtimeTargetId: 'nanohost-a1',
         timestamp: now,
       });
@@ -1482,7 +1471,12 @@ describe('private NanoHost Harness records', () => {
           workspaceId: testEntityId('ws', 'workspace-1'),
           timestamp: now,
         });
-        await seedSubmittedAttempt(coreDb, index);
+        await seedSubmittedAttempt(
+          coreDb,
+          index,
+          index === 2 ? 'harness-2' : 'harness-1',
+          index === 2
+        );
       }
       expect(
         await queueNanoHostHarnessOperation(coreDb, {
@@ -1590,15 +1584,15 @@ describe('private NanoHost Harness records', () => {
       expect(
         readAdmittedTestNanoHost(coreDb, (sqlite) =>
           sqlite
-            .prepare(`SELECT current_attempt_id AS currentAttemptId,
-        current_turn_id AS currentTurnId, lifecycle_state AS lifecycleState
-        FROM agent_session_runtime_bindings WHERE agent_session_id = ?`)
+            .prepare(`SELECT occupied_attempt_id AS currentAttemptId,
+        occupied_turn_id AS currentTurnId, participant_state AS participantState
+        FROM harness_residency WHERE agent_session_id = ?`)
             .get(testEntityId('as', 'agent-session-1'))
         )
       ).toEqual({
         currentAttemptId: attemptId,
         currentTurnId: testEntityId('tu', 'turn-1'),
-        lifecycleState: 'active',
+        participantState: 'claimed',
       });
       await queueNanoHostHarnessOperation(coreDb, {
         body: { ...interruptBody(), leaseId: attemptId, purpose: 'interrupt' },
@@ -1634,7 +1628,7 @@ describe('private NanoHost Harness records', () => {
     try {
       applyMigrations(coreDb);
       await seedRuntimeTarget(coreDb);
-      await createNanoHostHarnessRuntime(await fixtureHarnessWriter(coreDb), {
+      await createTestHarnessOnReadySandbox(coreDb, await fixtureHarnessWriter(coreDb), {
         adapterId: 'codex',
         adapterVersion: '0.153.4',
         harnessBindingRef: 'harness-binding-1',
@@ -1645,7 +1639,7 @@ describe('private NanoHost Harness records', () => {
         sandboxBindingRef: 'sandbox-binding-1',
         sandboxCompatibilityKey: 'a'.repeat(64),
         sandboxIntegrationBindingRef: 'integration-binding-1',
-        sandboxRuntimeId: 'sandbox-runtime-1',
+        sandboxRuntimeId: incarnation,
         runtimeTargetId: 'nanohost-a1',
         timestamp: now,
       });
@@ -1921,7 +1915,7 @@ describe('private NanoHost Harness records', () => {
         sandboxBindingRef: 'sandbox-binding-expiry',
         sandboxCompatibilityKey: 'a'.repeat(64),
         sandboxIntegrationBindingRef: 'integration-binding-expiry',
-        sandboxRuntimeId: 'sandbox-runtime-expiry',
+        sandboxRuntimeId: testEntityId('sbxi', 'expiry'),
         runtimeTargetId: 'nanohost-a1',
         timestamp: '2026-08-21T00:00:00.000Z',
       });
@@ -2004,7 +1998,7 @@ describe('private NanoHost Harness records', () => {
     try {
       applyMigrations(coreDb);
       await seedRuntimeTarget(coreDb);
-      await createNanoHostHarnessRuntime(await fixtureHarnessWriter(coreDb), {
+      await createTestHarnessOnReadySandbox(coreDb, await fixtureHarnessWriter(coreDb), {
         adapterId: 'codex',
         adapterVersion: '0.153.4',
         harnessBindingRef: 'harness-binding-1',
@@ -2015,7 +2009,7 @@ describe('private NanoHost Harness records', () => {
         sandboxBindingRef: 'sandbox-binding-1',
         sandboxCompatibilityKey: 'a'.repeat(64),
         sandboxIntegrationBindingRef: 'integration-binding-1',
-        sandboxRuntimeId: 'sandbox-runtime-1',
+        sandboxRuntimeId: incarnation,
         runtimeTargetId: 'nanohost-a1',
         timestamp: now,
       });
@@ -2038,25 +2032,12 @@ describe('private NanoHost Harness records', () => {
       ).toEqual({ schemaVersion: 1 });
       expect(
         readAdmittedTestNanoHost(coreDb, (sqlite) =>
-          sqlite
-            .prepare('SELECT schema_version AS schemaVersion FROM agent_session_runtime_bindings')
-            .get()
+          sqlite.prepare('SELECT schema_version AS schemaVersion FROM harness_handles').get()
         )
       ).toEqual({ schemaVersion: 1 });
-      await expect
-        .soft(
-          openNanoHostAgentSessionBinding(await fixtureHarnessWriter(coreDb), {
-            agentSessionCompatibilityKey: 'c'.repeat(64),
-            agentSessionId: testEntityId('as', 'agent-session-same-thread'),
-            agentSessionRuntimeBindingId: 'agent-session-binding-same-thread',
-            effectiveSetupGeneration: 1,
-            harnessInstanceId: 'harness-1',
-            threadId: testEntityId('th', 'thread-1'),
-            timestamp: now,
-            workspaceId: testEntityId('ws', 'workspace-1'),
-          })
-        )
-        .rejects.toThrow();
+      // A2 excludes a second resident at JOIN, before any Host delivery.
+      joinFixtureParticipant(coreDb, 1, 'harness-1');
+      expect(() => joinFixtureParticipant(coreDb, 2, 'harness-1', 1)).toThrow(/resident claim/);
       expect(
         readAdmittedTestNanoHost(coreDb, (sqlite) =>
           readNanoHostThreadAgentSessionBinding(
@@ -2083,9 +2064,7 @@ describe('private NanoHost Harness records', () => {
         .soft(
           readAdmittedTestNanoHost(coreDb, (sqlite) =>
             sqlite
-              .prepare(
-                'SELECT agent_session_id FROM agent_session_runtime_bindings WHERE agent_session_runtime_binding_id = ?'
-              )
+              .prepare('SELECT agent_session_id FROM harness_handles WHERE harness_handle_id = ?')
               .get('agent-session-binding-same-thread')
           )
         )
@@ -2107,12 +2086,12 @@ describe('private NanoHost Harness records', () => {
         readAdmittedTestNanoHost(coreDb, (sqlite) =>
           sqlite
             .prepare(
-              "SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('sandbox_runtime_records', 'harness_instance_records', 'agent_session_runtime_bindings') ORDER BY name"
+              "SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('sandbox_runtime_records', 'harness_instance_records', 'harness_handles') ORDER BY name"
             )
             .all()
         )
       ).toEqual([
-        { name: 'agent_session_runtime_bindings' },
+        { name: 'harness_handles' },
         { name: 'harness_instance_records' },
         { name: 'sandbox_runtime_records' },
       ]);
@@ -2129,7 +2108,7 @@ describe('private NanoHost Harness records', () => {
         readAdmittedTestNanoHost(coreDb, (sqlite) =>
           sqlite
             .prepare(
-              'SELECT agent_session_id AS agentSessionId, native_handle_state AS nativeHandleState FROM agent_session_runtime_bindings ORDER BY agent_session_id'
+              'SELECT agent_session_id AS agentSessionId, native_handle_state AS nativeHandleState FROM harness_handles ORDER BY agent_session_id'
             )
             .all()
         )
@@ -2156,7 +2135,7 @@ describe('private NanoHost Harness records', () => {
       try {
         applyMigrations(coreDb);
         await seedRuntimeTarget(coreDb);
-        await createNanoHostHarnessRuntime(await fixtureHarnessWriter(coreDb), {
+        await createTestHarnessOnReadySandbox(coreDb, await fixtureHarnessWriter(coreDb), {
           adapterId: 'codex',
           adapterVersion: '0.153.4',
           harnessBindingRef: 'harness-binding-1',
@@ -2167,7 +2146,7 @@ describe('private NanoHost Harness records', () => {
           sandboxBindingRef: 'sandbox-binding-1',
           sandboxCompatibilityKey: 'a'.repeat(64),
           sandboxIntegrationBindingRef: 'integration-binding-1',
-          sandboxRuntimeId: 'sandbox-runtime-1',
+          sandboxRuntimeId: incarnation,
           runtimeTargetId: 'nanohost-a1',
           timestamp: now,
         });
@@ -2251,33 +2230,22 @@ describe('private NanoHost Harness records', () => {
           readAdmittedTestNanoHost(coreDb, (sqlite) =>
             sqlite
               .prepare(
-                `SELECT agent_session_id AS agentSessionId, lifecycle_state AS lifecycleState,
-                      current_turn_id AS currentTurnId, current_attempt_id AS currentAttemptId,
+                `SELECT agent_session_id AS agentSessionId, participant_state AS participantState,
+                      occupied_turn_id AS currentTurnId, occupied_attempt_id AS currentAttemptId,
                       cleanup_state AS cleanupState
-               FROM agent_session_runtime_bindings
-               WHERE agent_session_runtime_binding_id = ?`
+               FROM harness_residency
+               WHERE harness_handle_id = ?`
               )
               .get('agent-session-binding-1')
           )
         ).toEqual({
           agentSessionId: testEntityId('as', 'agent-session-1'),
-          cleanupState: 'clean',
+          cleanupState: 'pending',
           currentAttemptId: testEntityId('attempt', 'lease-1'),
           currentTurnId: testEntityId('tu', 'turn-1'),
-          lifecycleState: state,
+          participantState: 'claimed',
         });
-        await expect(
-          openNanoHostAgentSessionBinding(await fixtureHarnessWriter(coreDb), {
-            agentSessionCompatibilityKey: 'c'.repeat(64),
-            agentSessionId: testEntityId('as', 'agent-session-2'),
-            agentSessionRuntimeBindingId: 'agent-session-binding-2',
-            effectiveSetupGeneration: 1,
-            harnessInstanceId: 'harness-1',
-            threadId: testEntityId('th', 'thread-1'),
-            timestamp: now,
-            workspaceId: testEntityId('ws', 'workspace-1'),
-          })
-        ).rejects.toThrow('NanoHost Harness already has a current AgentSession for this Thread.');
+        expect(() => joinFixtureParticipant(coreDb, 2, 'harness-1', 1)).toThrow(/resident claim/);
         expect(
           readAdmittedTestNanoHost(coreDb, (sqlite) =>
             readNanoHostThreadAgentSessionBinding(
@@ -2289,28 +2257,16 @@ describe('private NanoHost Harness records', () => {
             )
           )
         ).toEqual({ agentSessionId: testEntityId('as', 'agent-session-1') });
-        await seedAdmittedTestNanoHost(coreDb, (sqlite) => {
-          sqlite
-            .prepare(
-              `INSERT INTO agent_session_runtime_bindings (
-               agent_session_runtime_binding_id, harness_instance_id, agent_session_id,
-               workspace_id, thread_id, agent_session_compatibility_key,
-               effective_setup_generation, native_handle_state, native_handle_digest,
-               lifecycle_state, current_turn_id, current_attempt_id, next_turn_sequence, cleanup_state,
-               created_at, updated_at, image_digest
-             ) VALUES (?, 'harness-1', ?, ?, ?, ?, 1, 'pending', NULL,
-                       'opening', NULL, NULL, 0, 'clean', ?, ?, ?)`
-            )
-            .run(
-              'agent-session-binding-2',
-              testEntityId('as', 'agent-session-2'),
-              testEntityId('ws', 'workspace-1'),
-              testEntityId('th', 'thread-1'),
-              'c'.repeat(64),
-              now,
-              now,
-              `sha256:${'f'.repeat(64)}`
-            );
+        // A second handle alone is ambiguous, even without a second admitted process.
+        await openNanoHostAgentSessionBinding(await fixtureHarnessWriter(coreDb), {
+          agentSessionCompatibilityKey: 'c'.repeat(64),
+          agentSessionId: testEntityId('as', 'agent-session-2'),
+          agentSessionRuntimeBindingId: 'agent-session-binding-same-thread',
+          effectiveSetupGeneration: 1,
+          harnessInstanceId: 'harness-1',
+          threadId: testEntityId('th', 'thread-1'),
+          timestamp: now,
+          workspaceId: testEntityId('ws', 'workspace-1'),
         });
         expect(() =>
           readAdmittedTestNanoHostRefusing(coreDb, (sqlite) =>
@@ -2336,7 +2292,7 @@ describe('private NanoHost Harness records', () => {
       try {
         applyMigrations(coreDb);
         await seedRuntimeTarget(coreDb);
-        await createNanoHostHarnessRuntime(await fixtureHarnessWriter(coreDb), {
+        await createTestHarnessOnReadySandbox(coreDb, await fixtureHarnessWriter(coreDb), {
           adapterId: 'codex',
           adapterVersion: '0.153.4',
           harnessBindingRef: 'harness-binding-1',
@@ -2347,7 +2303,7 @@ describe('private NanoHost Harness records', () => {
           sandboxBindingRef: 'sandbox-binding-1',
           sandboxCompatibilityKey: 'a'.repeat(64),
           sandboxIntegrationBindingRef: 'integration-binding-1',
-          sandboxRuntimeId: 'sandbox-runtime-1',
+          sandboxRuntimeId: incarnation,
           runtimeTargetId: 'nanohost-a1',
           timestamp: now,
         });
@@ -2582,7 +2538,7 @@ describe('private NanoHost Harness records', () => {
     try {
       applyMigrations(coreDb);
       await seedRuntimeTarget(coreDb);
-      await createNanoHostHarnessRuntime(await fixtureHarnessWriter(coreDb), {
+      await createTestHarnessOnReadySandbox(coreDb, await fixtureHarnessWriter(coreDb), {
         adapterId: 'codex',
         adapterVersion: '0.153.4',
         harnessBindingRef: 'harness-binding-1',
@@ -2593,7 +2549,7 @@ describe('private NanoHost Harness records', () => {
         sandboxBindingRef: 'sandbox-binding-1',
         sandboxCompatibilityKey: 'a'.repeat(64),
         sandboxIntegrationBindingRef: 'integration-binding-1',
-        sandboxRuntimeId: 'sandbox-runtime-1',
+        sandboxRuntimeId: incarnation,
         runtimeTargetId: 'nanohost-a1',
         timestamp: now,
       });
@@ -2649,7 +2605,7 @@ describe('private NanoHost Harness records', () => {
         readAdmittedTestNanoHost(coreDb, (sqlite) =>
           sqlite
             .prepare(
-              'SELECT agent_session_id AS agentSessionId FROM agent_session_runtime_bindings ORDER BY agent_session_id'
+              'SELECT agent_session_id AS agentSessionId FROM harness_handles ORDER BY agent_session_id'
             )
             .all()
         )
@@ -2916,8 +2872,8 @@ describe('private NanoHost Harness records', () => {
           readAdmittedTestNanoHost(coreDb, (sqlite) =>
             sqlite
               .prepare(
-                `SELECT agent_session_id AS agentSessionId, current_turn_id AS currentTurnId,
-                    current_attempt_id AS currentAttemptId FROM agent_session_runtime_bindings`
+                `SELECT agent_session_id AS agentSessionId, occupied_turn_id AS currentTurnId,
+                    occupied_attempt_id AS currentAttemptId FROM harness_residency`
               )
               .all()
           )
@@ -2997,8 +2953,8 @@ describe('private NanoHost Harness records', () => {
           readAdmittedTestNanoHost(coreDb, (sqlite) =>
             sqlite
               .prepare(
-                `SELECT current_turn_id AS currentTurnId, current_attempt_id AS currentAttemptId
-               FROM agent_session_runtime_bindings WHERE agent_session_runtime_binding_id = ?`
+                `SELECT occupied_turn_id AS currentTurnId, occupied_attempt_id AS currentAttemptId
+               FROM harness_residency WHERE harness_handle_id = ?`
               )
               .get('agent-session-binding-1')
           )
@@ -3014,31 +2970,31 @@ describe('private NanoHost Harness records', () => {
 
   it.each([
     {
-      expected: { active: 0, lifecycleState: 'open', turnId: null },
+      expected: { active: 0, participantState: 'claimed', turnId: null },
       inspection: { cleanupState: 'clean', ready: true, state: 'open' },
       interruptFirst: false,
       name: 'releases the Turn slot on a clean open inspection',
     },
     {
-      expected: { active: 0, lifecycleState: 'failed', turnId: null },
+      expected: { active: 0, participantState: 'claimed', turnId: null },
       inspection: { cleanupState: 'clean', ready: false, state: 'failed' },
       interruptFirst: false,
       name: 'releases the Turn slot on a clean failed inspection',
     },
     {
-      expected: { active: 1, lifecycleState: 'failed', turnId: testEntityId('tu', 'turn-1') },
+      expected: { active: 1, participantState: 'claimed', turnId: testEntityId('tu', 'turn-1') },
       inspection: { cleanupState: 'unknown', ready: false, state: 'failed' },
       interruptFirst: false,
       name: 'retains the Turn slot on an inspection without clean state',
     },
     {
-      expected: { active: 1, lifecycleState: 'active', turnId: testEntityId('tu', 'turn-1') },
+      expected: { active: 1, participantState: 'claimed', turnId: testEntityId('tu', 'turn-1') },
       inspection: null,
       interruptFirst: true,
       name: 'retains the Turn slot after a successful interrupt',
     },
     {
-      expected: { active: 0, lifecycleState: 'open', turnId: null },
+      expected: { active: 0, participantState: 'claimed', turnId: null },
       inspection: { cleanupState: 'clean', ready: true, state: 'open' },
       interruptFirst: true,
       name: 'releases an interrupted Turn only at the clean inspection',
@@ -3054,9 +3010,9 @@ describe('private NanoHost Harness records', () => {
       .digest('hex');
     await seedAdmittedTestNanoHost(coreDb, (sqlite) => {
       sqlite
-        .prepare(`UPDATE agent_session_runtime_bindings
+        .prepare(`UPDATE harness_handles
       SET inference_loopback_credential_digest = ?, capability_loopback_credential_digest = ?
-      WHERE agent_session_runtime_binding_id = ?`)
+      WHERE harness_handle_id = ?`)
         .run(inferenceDigest, capabilityDigest, 'agent-session-binding-1');
     });
     const settle = async (
@@ -3118,9 +3074,9 @@ describe('private NanoHost Harness records', () => {
         readAdmittedTestNanoHost(coreDb, (sqlite) =>
           sqlite
             .prepare(
-              `SELECT h.active_turn_count AS active, b.lifecycle_state AS lifecycleState,
-                    b.current_turn_id AS turnId
-             FROM agent_session_runtime_bindings b
+              `SELECT h.active_turn_count AS active, b.participant_state AS participantState,
+                    b.occupied_turn_id AS turnId
+             FROM harness_residency b
              JOIN harness_instance_records h ON h.harness_instance_id = b.harness_instance_id`
             )
             .get()
@@ -3132,7 +3088,7 @@ describe('private NanoHost Harness records', () => {
             .prepare(`SELECT h.open_session_count AS openSessions,
         b.inference_loopback_credential_digest AS inferenceDigest,
         b.capability_loopback_credential_digest AS capabilityDigest
-        FROM agent_session_runtime_bindings b JOIN harness_instance_records h
+        FROM harness_handles b JOIN harness_instance_records h
         ON h.harness_instance_id = b.harness_instance_id`)
             .get()
         )
@@ -3415,7 +3371,7 @@ describe('private NanoHost Harness records', () => {
       try {
         applyMigrations(coreDb);
         await seedRuntimeTarget(coreDb);
-        await createNanoHostHarnessRuntime(await fixtureHarnessWriter(coreDb), {
+        await createTestHarnessOnReadySandbox(coreDb, await fixtureHarnessWriter(coreDb), {
           adapterId: 'codex',
           adapterVersion: '0.153.4',
           harnessBindingRef: 'harness-binding-1',
@@ -3426,7 +3382,7 @@ describe('private NanoHost Harness records', () => {
           sandboxBindingRef: 'sandbox-binding-1',
           sandboxCompatibilityKey: 'a'.repeat(64),
           sandboxIntegrationBindingRef: 'integration-binding-1',
-          sandboxRuntimeId: 'sandbox-runtime-1',
+          sandboxRuntimeId: incarnation,
           runtimeTargetId: 'nanohost-a1',
           timestamp: now,
         });
@@ -3561,7 +3517,7 @@ describe('private NanoHost Harness records', () => {
     try {
       applyMigrations(coreDb);
       await seedRuntimeTarget(coreDb);
-      await createNanoHostHarnessRuntime(await fixtureHarnessWriter(coreDb), {
+      await createTestHarnessOnReadySandbox(coreDb, await fixtureHarnessWriter(coreDb), {
         adapterId: 'codex',
         adapterVersion: '0.153.4',
         harnessBindingRef: 'harness-binding-1',
@@ -3572,7 +3528,7 @@ describe('private NanoHost Harness records', () => {
         sandboxBindingRef: 'sandbox-binding-1',
         sandboxCompatibilityKey: 'a'.repeat(64),
         sandboxIntegrationBindingRef: 'integration-binding-1',
-        sandboxRuntimeId: 'sandbox-runtime-1',
+        sandboxRuntimeId: incarnation,
         runtimeTargetId: 'nanohost-a1',
         timestamp: now,
       });
@@ -3647,16 +3603,16 @@ describe('private NanoHost Harness records', () => {
             .get()
         )
       ).toEqual({
-        cleanupState: 'unknown',
+        cleanupState: 'clean',
         drainState: 'draining',
-        healthState: 'unknown',
-        lifecycleState: 'failed',
+        healthState: 'ready',
+        lifecycleState: 'closing',
       });
       expect(
         readAdmittedTestNanoHost(coreDb, (sqlite) =>
           sqlite
             .prepare(
-              'SELECT agent_session_id AS agentSessionId FROM agent_session_runtime_bindings ORDER BY agent_session_id'
+              'SELECT agent_session_id AS agentSessionId FROM harness_handles ORDER BY agent_session_id'
             )
             .all()
         )
@@ -3679,7 +3635,7 @@ describe('private NanoHost Harness records', () => {
       ) as { name: string; notnull: number }[];
       expect(sandboxColumns.map((column) => column.name)).not.toContain('pinned_goal_id');
 
-      await createNanoHostHarnessRuntime(await fixtureHarnessWriter(coreDb), {
+      await createTestHarnessOnReadySandbox(coreDb, await fixtureHarnessWriter(coreDb), {
         adapterId: 'codex',
         adapterVersion: '0.153.4',
         harnessBindingRef: 'harness-binding-1',
@@ -3690,7 +3646,7 @@ describe('private NanoHost Harness records', () => {
         sandboxBindingRef: 'sandbox-binding-1',
         sandboxCompatibilityKey: 'a'.repeat(64),
         sandboxIntegrationBindingRef: 'integration-binding-1',
-        sandboxRuntimeId: 'sandbox-runtime-1',
+        sandboxRuntimeId: incarnation,
         runtimeTargetId: 'nanohost-a1',
         timestamp: now,
       });
@@ -3843,7 +3799,7 @@ describe('private NanoHost Harness records', () => {
                   b.inference_loopback_credential_digest AS inferenceDigest,
                   b.capability_loopback_credential_digest AS capabilityDigest
            FROM harness_instance_records h
-           JOIN agent_session_runtime_bindings b ON b.harness_instance_id = h.harness_instance_id`
+           JOIN harness_handles b ON b.harness_instance_id = h.harness_instance_id`
           )
           .get()
       ) as { capabilityDigest: string; commandBody: string; inferenceDigest: string };
@@ -3961,26 +3917,18 @@ describe('private NanoHost Harness records', () => {
         expect(harnessOperation(coreDb)).toEqual({ operation: 'turn.start', state: 'settled' });
       };
       for (const [column, wrongValue, originalValue] of [
-        ['current_turn_id', testEntityId('tu', 'turn-other'), testEntityId('tu', 'turn-1')],
-        [
-          'current_attempt_id',
-          testEntityId('attempt', 'lease-other'),
-          testEntityId('attempt', 'lease-1'),
-        ],
+        ['turn_id', testEntityId('tu', 'turn-other'), testEntityId('tu', 'turn-1')],
+        ['attempt_id', testEntityId('attempt', 'lease-other'), testEntityId('attempt', 'lease-1')],
       ] as const) {
         await seedAdmittedTestNanoHost(coreDb, (sqlite) => {
           sqlite
-            .prepare(
-              `UPDATE agent_session_runtime_bindings SET ${column} = ? WHERE agent_session_runtime_binding_id = ?`
-            )
+            .prepare(`UPDATE sandbox_participants SET ${column} = ? WHERE harness_handle_id = ?`)
             .run(wrongValue, 'agent-session-binding-1');
         });
         await expectRejected(column);
         await seedAdmittedTestNanoHost(coreDb, (sqlite) => {
           sqlite
-            .prepare(
-              `UPDATE agent_session_runtime_bindings SET ${column} = ? WHERE agent_session_runtime_binding_id = ?`
-            )
+            .prepare(`UPDATE sandbox_participants SET ${column} = ? WHERE harness_handle_id = ?`)
             .run(originalValue, 'agent-session-binding-1');
         });
       }
@@ -4083,13 +4031,13 @@ describe('private NanoHost Harness records', () => {
     }
   });
 
-  it('copies measured image digest onto a new binding and retains it after sandbox_runtime_records deletion', async () => {
+  it('copies measured image digest onto a new binding and retains it after S12 removes the live handle', async () => {
     const coreDb = openCoreDb(mkdtempSync(join(tmpdir(), 'openkit-harness-measured-identity-')));
     const imageDigest = `sha256:${'f'.repeat(64)}`;
     try {
       applyMigrations(coreDb);
       await seedRuntimeTarget(coreDb);
-      await createNanoHostHarnessRuntime(await fixtureHarnessWriter(coreDb), {
+      await createTestHarnessOnReadySandbox(coreDb, await fixtureHarnessWriter(coreDb), {
         adapterId: 'codex',
         adapterVersion: '0.153.4',
         harnessBindingRef: 'harness-binding-1',
@@ -4100,7 +4048,7 @@ describe('private NanoHost Harness records', () => {
         sandboxBindingRef: 'sandbox-binding-1',
         sandboxCompatibilityKey: 'a'.repeat(64),
         sandboxIntegrationBindingRef: 'integration-binding-1',
-        sandboxRuntimeId: 'sandbox-runtime-1',
+        sandboxRuntimeId: incarnation,
         runtimeTargetId: 'nanohost-a1',
         timestamp: now,
       });
@@ -4118,15 +4066,15 @@ describe('private NanoHost Harness records', () => {
         readAdmittedTestNanoHost(coreDb, (sqlite) =>
           sqlite
             .prepare(
-              'SELECT image_digest AS imageDigest FROM agent_session_runtime_bindings WHERE agent_session_runtime_binding_id = ?'
+              'SELECT image_digest AS imageDigest FROM harness_handles WHERE harness_handle_id = ?'
             )
             .get('agent-session-binding-1')
         )
       ).toEqual({ imageDigest });
-      await removeNanoHostSandboxRuntimeForHarness(await fixtureHarnessWriter(coreDb), 'harness-1');
+      stopFixtureSandbox(coreDb);
       expect(
         readAdmittedTestNanoHost(coreDb, (sqlite) =>
-          sqlite.prepare('SELECT COUNT(*) AS count FROM sandbox_runtime_records').get()
+          sqlite.prepare('SELECT COUNT(*) AS count FROM harness_handles').get()
         )
       ).toEqual({ count: 0 });
       expect(
@@ -4145,7 +4093,7 @@ describe('private NanoHost Harness records', () => {
     try {
       applyMigrations(coreDb);
       await seedRuntimeTarget(coreDb);
-      await createNanoHostHarnessRuntime(await fixtureHarnessWriter(coreDb), {
+      await createTestHarnessOnReadySandbox(coreDb, await fixtureHarnessWriter(coreDb), {
         adapterId: 'codex',
         adapterVersion: '0.153.4',
         harnessBindingRef: 'harness-binding-1',
@@ -4156,7 +4104,7 @@ describe('private NanoHost Harness records', () => {
         sandboxBindingRef: 'sandbox-binding-1',
         sandboxCompatibilityKey: 'a'.repeat(64),
         sandboxIntegrationBindingRef: 'integration-binding-1',
-        sandboxRuntimeId: 'sandbox-runtime-1',
+        sandboxRuntimeId: incarnation,
         runtimeTargetId: 'nanohost-a1',
         timestamp: now,
       });
@@ -4184,8 +4132,8 @@ describe('private NanoHost Harness records', () => {
         readAdmittedTestNanoHost(coreDb, (sqlite) =>
           sqlite
             .prepare(
-              `SELECT agent_session_runtime_binding_id AS bindingId, image_digest AS imageDigest
-             FROM agent_session_runtime_bindings ORDER BY agent_session_runtime_binding_id`
+              `SELECT harness_handle_id AS bindingId, image_digest AS imageDigest
+             FROM harness_handles ORDER BY harness_handle_id`
             )
             .all()
         )
@@ -4193,10 +4141,10 @@ describe('private NanoHost Harness records', () => {
         { bindingId: 'agent-session-binding-1', imageDigest },
         { bindingId: 'agent-session-binding-2', imageDigest },
       ]);
-      await removeNanoHostSandboxRuntimeForHarness(await fixtureHarnessWriter(coreDb), 'harness-1');
+      stopFixtureSandbox(coreDb);
       expect(
         readAdmittedTestNanoHost(coreDb, (sqlite) =>
-          sqlite.prepare('SELECT COUNT(*) AS count FROM sandbox_runtime_records').get()
+          sqlite.prepare('SELECT COUNT(*) AS count FROM harness_handles').get()
         )
       ).toEqual({ count: 0 });
       expect(
@@ -4241,7 +4189,7 @@ describe('private NanoHost Harness records', () => {
         sandboxBindingRef: 'sandbox-binding-1',
         sandboxCompatibilityKey: 'a'.repeat(64),
         sandboxIntegrationBindingRef: 'integration-binding-1',
-        sandboxRuntimeId: 'sandbox-runtime-1',
+        sandboxRuntimeId: incarnation,
         runtimeTargetId: 'nanohost-a1',
         timestamp: now,
       });
@@ -4249,25 +4197,27 @@ describe('private NanoHost Harness records', () => {
         ...bindingInput,
         timestamp: now,
       });
-      await removeNanoHostSandboxRuntimeForHarness(await fixtureHarnessWriter(coreDb), 'harness-1');
+      stopFixtureSandbox(coreDb);
       await createTestHarnessOnReadySandbox(coreDb, await fixtureHarnessWriter(coreDb), {
         adapterId: 'codex',
         adapterVersion: '0.153.4',
-        harnessBindingRef: 'harness-binding-1',
+        harnessBindingRef: 'harness-binding-2',
         harnessCompatibilityKey: 'd'.repeat(64),
-        harnessInstanceId: 'harness-1',
+        harnessInstanceId: 'harness-2',
         imageDigest: digestB,
         originPhysicalEpoch: physicalEpoch,
-        sandboxBindingRef: 'sandbox-binding-1',
+        sandboxBindingRef: 'sandbox-binding-2',
         sandboxCompatibilityKey: 'a'.repeat(64),
-        sandboxIntegrationBindingRef: 'integration-binding-1',
-        sandboxRuntimeId: 'sandbox-runtime-1',
+        sandboxIntegrationBindingRef: 'integration-binding-2',
+        sandboxRuntimeId: testEntityId('sbxi', 'second'),
         runtimeTargetId: 'nanohost-a1',
         timestamp: '2098-08-21T00:00:01.000Z',
       });
       await expect(
         openNanoHostAgentSessionBinding(await fixtureHarnessWriter(coreDb), {
           ...bindingInput,
+          harnessInstanceId: 'harness-2',
+          agentSessionId: testEntityId('as', 'agent-session-2'),
           timestamp: '2098-08-21T00:00:01.000Z',
         })
       ).resolves.toBeUndefined();
@@ -4275,17 +4225,17 @@ describe('private NanoHost Harness records', () => {
         readAdmittedTestNanoHost(coreDb, (sqlite) =>
           sqlite.prepare('SELECT COUNT(*) AS count FROM sandbox_runtime_records').get()
         )
-      ).toEqual({ count: 1 });
+      ).toEqual({ count: 2 });
       expect(
         readAdmittedTestNanoHost(coreDb, (sqlite) =>
-          sqlite.prepare('SELECT COUNT(*) AS count FROM agent_session_runtime_bindings').get()
+          sqlite.prepare('SELECT COUNT(*) AS count FROM harness_handles').get()
         )
       ).toEqual({ count: 1 });
       expect(
         readAdmittedTestNanoHost(coreDb, (sqlite) =>
           sqlite
             .prepare(
-              'SELECT image_digest AS imageDigest FROM agent_session_runtime_bindings WHERE agent_session_runtime_binding_id = ?'
+              'SELECT image_digest AS imageDigest FROM harness_handles WHERE harness_handle_id = ?'
             )
             .get('agent-session-binding-1')
         )
@@ -4312,7 +4262,7 @@ describe('private NanoHost Harness records', () => {
     try {
       applyMigrations(coreDb);
       await seedRuntimeTarget(coreDb);
-      await createNanoHostHarnessRuntime(await fixtureHarnessWriter(coreDb), {
+      await createTestHarnessOnReadySandbox(coreDb, await fixtureHarnessWriter(coreDb), {
         adapterId: 'codex',
         adapterVersion: '0.153.4',
         harnessBindingRef: 'harness-binding-1',
@@ -4323,10 +4273,13 @@ describe('private NanoHost Harness records', () => {
         sandboxBindingRef: 'sandbox-binding-1',
         sandboxCompatibilityKey: 'a'.repeat(64),
         sandboxIntegrationBindingRef: 'integration-binding-1',
-        sandboxRuntimeId: 'sandbox-runtime-1',
+        sandboxRuntimeId: incarnation,
         runtimeTargetId: 'nanohost-a1',
         timestamp: now,
       });
+      mutateAdmittedTestNanoHost(coreDb, (sqlite) =>
+        setTestNanoHostSandboxSlots(sqlite, 'nanohost-a1', 2)
+      );
       await createTestHarnessOnReadySandbox(coreDb, await fixtureHarnessWriter(coreDb), {
         adapterId: 'codex',
         adapterVersion: '0.153.4',
@@ -4338,7 +4291,7 @@ describe('private NanoHost Harness records', () => {
         sandboxBindingRef: 'sandbox-binding-2',
         sandboxCompatibilityKey: 'c'.repeat(64),
         sandboxIntegrationBindingRef: 'integration-binding-2',
-        sandboxRuntimeId: 'sandbox-runtime-2',
+        sandboxRuntimeId: testEntityId('sbxi', 'second'),
         runtimeTargetId: 'nanohost-a1',
         timestamp: now,
       });
@@ -4386,6 +4339,17 @@ describe('private NanoHost Harness records', () => {
     }
   });
 });
+
+function stopFixtureSandbox(coreDb: ReturnType<typeof openCoreDb>) {
+  return mutateAdmittedTestNanoHost(coreDb, (sqlite) =>
+    stopTestReadySandbox(sqlite, {
+      sandboxBindingRef: 'sandbox-binding-1',
+      sandboxRuntimeId: incarnation,
+      originPhysicalEpoch: physicalEpoch,
+      timestamp: now,
+    })
+  );
+}
 
 /** Returns one submitted fixture Turn's exact start lineage without minted route credentials. */
 function concurrentTurnStartBody(index: number): Readonly<Record<string, unknown>> {
@@ -4480,7 +4444,7 @@ async function openOpeningBindingDb(
     Parameters<typeof openNanoHostAgentSessionBinding>[1],
     'agentSessionId' | 'threadId' | 'workspaceId'
   >,
-  sandboxRuntimeId = 'sandbox-runtime-1'
+  sandboxRuntimeId = incarnation
 ): Promise<ReturnType<typeof openCoreDb>> {
   const root = mkdtempSync(join(tmpdir(), prefix));
   onTestFinished(() => rmSync(root, { recursive: true, force: true }));
@@ -4537,7 +4501,7 @@ async function openActiveTurnDb(
     sandboxBindingRef: 'sandbox-binding-1',
     sandboxCompatibilityKey: 'a'.repeat(64),
     sandboxIntegrationBindingRef: 'integration-binding-1',
-    sandboxRuntimeId: 'sandbox-runtime-1',
+    sandboxRuntimeId: incarnation,
     runtimeTargetId: 'nanohost-a1',
     timestamp: now,
   });
@@ -4596,7 +4560,9 @@ async function openActiveTurnDb(
 /** Establishes exact authorized submitted Native attempt lineage for private Harness operations. */
 async function seedSubmittedAttempt(
   coreDb: ReturnType<typeof openCoreDb>,
-  index = 1
+  index = 1,
+  harnessInstanceId = 'harness-1',
+  reserve = true
 ): Promise<void> {
   const ownerUserId = 'usr_00000000-0000-7bb1-ad15-a58cc38146bf';
   coreDb.sqlite
@@ -4638,7 +4604,7 @@ async function seedSubmittedAttempt(
     identity: {
       agentSessionId: testEntityId('as', `agent-session-${index}`),
       backendKind: 'openshell',
-      backendSessionId: `nanohost-sandbox-fixture-${index}`,
+      backendSessionId: nanoHostBackendSessionId(incarnation, `package-snapshot-${index}`),
       deploymentId: 'deployment-a1',
       packageSnapshotId: `package-snapshot-${index}`,
       runtimeTargetId: 'nanohost-a1',
@@ -4679,6 +4645,45 @@ async function seedSubmittedAttempt(
     observedAt: now,
     exclusionRefs: [`thread:${entry.threadId}`, `turn:${entry.turnId}`],
   });
+
+  if (reserve) joinFixtureParticipant(coreDb, index, harnessInstanceId);
+}
+
+/** Reserve the launch before start. Only a successful start consumes a Turn slot. */
+function joinFixtureParticipant(
+  coreDb: ReturnType<typeof openCoreDb>,
+  index: number,
+  harnessInstanceId: string,
+  thread = index
+) {
+  const run = testEntityId('attempt', `lease-${index}`);
+  mutateAdmittedTestNanoHost(coreDb, (sqlite) =>
+    testNanoHostParticipantOwner.joinParticipant(sqlite, {
+      workspaceId: testEntityId('ws', 'workspace-1'),
+      dbGeneration: 1,
+      sandboxRuntimeId: incarnation,
+      participantId: testEntityId('sp', `participant-${index}`),
+      agentSessionId: testEntityId('as', `agent-session-${index}`),
+      agentId: 'agent-1',
+      threadId: testEntityId('th', `thread-${thread}`),
+      turnId: testEntityId('tu', `turn-${index}`),
+      runOccurrenceId: run,
+      principalId: 'usr_00000000-0000-7bb1-ad15-a58cc38146bf',
+      role: 'worker',
+      sharingGroup: 'fixture',
+      exposureDigest: 'sha256:' + 'a'.repeat(64),
+      exposureVersion: `package-snapshot-${index}`,
+      physicalGroupId: `process-${index}`,
+      originalLaunchRef: `launch-${index}`,
+      launchSpecDigest: `spec-${index}`,
+      originalPlacementRef: 'sandbox-binding-1',
+      attemptId: run,
+      agentSessionRuntimeBindingId: `agent-session-binding-${index === thread ? index : 'same-thread'}`,
+      harnessInstanceId,
+      harnessSequence: 0,
+      timestamp: now,
+    })
+  );
 }
 
 /** Combines the exact bytes of the two files that now hold the original witness. */
@@ -4987,13 +4992,12 @@ describe('ORACLE S5 Harness consumption authority', () => {
       try {
         if (state !== 'idle') recordFinalStatus(db, 'failed', 'error');
         if (state.endsWith('-history')) {
-          // Fault injection after real owner-produced history: clearing current pointers must
+          // Fault injection after real owner-produced history: clearing Native occupancy must
           // never hide an unresolved prior attempt from the Core idle consumer.
           await seedAdmittedTestNanoHost(db, (sqlite) => {
             sqlite
-              .prepare(`UPDATE agent_session_runtime_bindings
-            SET current_turn_id=NULL,current_attempt_id=NULL,lifecycle_state='open'`)
-              .run();
+              .prepare('UPDATE sandbox_participants SET turn_occupied=0 WHERE run_occurrence_id=?')
+              .run(testEntityId('attempt', 'lease-1'));
           });
           db.sqlite
             .prepare('UPDATE scheduler_execution_attempts SET phase=?')
@@ -5175,31 +5179,15 @@ describe('ORACLE S5 Harness consumption authority', () => {
     }
   });
 
-  it('S4P W5 — isolates slot turnover A to B across reused provider address, stale drain/restore, env-check, Harness result and foreign storage participant', async () => {
+  it('S4P W5 — isolates slot turnover A to B on the same Host, stale drain/restore, env-check, Harness result and foreign storage participant', async () => {
     const {
-      activateWorkerStorageAttachment,
       admitWorkerStorageContributor,
-      createAndReserveWorkerStorageAttachment,
       getWorkerStorageBinding,
       releaseWorkerStorageAttachment,
-      reserveWorkerStorageAttachment,
-    } = await import('./worker-storage-bindings.js');
-    const { createSchedulerExecutionAttempt, requireSchedulerExecutionAttempt } = await import(
-      './execution-attempt-records.js'
-    );
-    const { ensureLocalUser } = await import('../test-support/local-user.js');
-    const { openWorkspaceDb } = await import('../storage/db.js');
-    const { applyScopedMigrations } = await import('../storage/migrate.js');
-
+    } = await import('./worker-storage-binding-records.js');
     const db = await openOpeningBindingDb('openkit-s4p-w5-turnover-');
     try {
-      const ownerUserId = ensureLocalUser(db);
       const workspaceId = testEntityId('ws', 'workspace-1');
-      const wsDb = openWorkspaceDb(db.dataRoot, workspaceId);
-      applyScopedMigrations(wsDb);
-      wsDb.sqlite.close();
-      recordWorkspaceOwnerMembership({ coreDb: db, workspaceId, ownerUserId });
-
       // Run A on slot 1: open session, capture A's operation identity, then retire A's Sandbox.
       await queueNanoHostHarnessOperation(db, {
         body: sessionOpenBody(),
@@ -5231,106 +5219,38 @@ describe('ORACLE S5 Harness consumption authority', () => {
         })
       ).toBe('settled');
 
-      // Attach storage binding under A (generation 1), then release it cleanly before B reuses the slot.
-      const { currentAdmittedTestNanoHostOwner } = await import(
-        '../test-support/admitted-nanohost.js'
-      );
-      const nativeOwner = currentAdmittedTestNanoHostOwner(db)!;
-      const targetRead = nativeOwner.readRuntimeTarget('nanohost-a1');
-      if (targetRead.state !== 'ready' || !targetRead.value) {
-        throw new Error('Fixture target nanohost-a1 is unavailable.');
-      }
-      const turnA = testEntityId('tu', 's4p-w5-turn-a');
-      const entryA = createSchedulerAdmissionEntry(db, {
-        backendId: 'nanohost',
-        queueEntryId: 'queue_s4p_w5_a',
-        requestedAgentId: 'agent-codex',
-        threadId: testEntityId('th', 'thread-1'),
-        triggerActor: { kind: 'user', id: ownerUserId },
-        turnId: turnA,
-        inputRef: schedulerFixtureInput(workspaceId, turnA, 'Slot A'),
-        workspaceId,
-      });
-      const attemptA = createSchedulerExecutionAttempt(db, {
-        entry: entryA,
-        preparationInput: { admission: entryA },
-      });
-      const ownerA = {
-        attemptId: attemptA.attemptId,
-        target: targetRead.value,
-        read: nativeOwner.read,
-        write: nativeOwner.writeStorageAttachment,
-        authorizeContributor: () => true,
-        isCurrentAttempt: () =>
-          requireSchedulerExecutionAttempt(db, attemptA.attemptId).phase === 'open',
-      };
-      const layout = {
-        family: 'hf_publicFixture',
-        gid: 1000,
-        platform: { architecture: 'amd64' as const, os: 'linux' as const },
-        targets: [{ target: '/workspace' }, { target: '/sandbox' }],
-        uid: 1000,
-        version: '1',
-        workingDirectory: '/tmp/openkit-bootstrap',
-      };
-      const storageA = await createAndReserveWorkerStorageAttachment(
-        db,
-        {
-          agentSessionId: testEntityId('as', 'agent-session-1'),
-          authorizeContributor: () => true,
-          deploymentId: targetRead.value.deploymentId,
-          layout,
-          now,
-          purpose: 'work',
-          responsibleUserId: ownerUserId,
-          runtimeTargetId: targetRead.value.targetId,
-          threadId: testEntityId('th', 'thread-1'),
-          workspaceId,
-        },
-        ownerA
-      );
-      await activateWorkerStorageAttachment(
-        db,
-        {
-          attachmentGeneration: storageA.attachmentGeneration,
-          expectedRevision: storageA.revision,
-          sandboxBindingRef: 'sandbox-binding-1',
-          storageRef: storageA.storageRef,
-          targets: storageA.targets.map((target) => ({ ...target, initialized: true })),
-        },
-        ownerA
-      );
-      const releasedA = await releaseWorkerStorageAttachment(
-        db,
-        {
-          attachmentGeneration: storageA.attachmentGeneration,
-          cleanupProved: true,
-          expectedRevision: storageA.revision + 1,
-          sandboxBindingRef: 'sandbox-binding-1',
-          storageRef: storageA.storageRef,
-        },
-        nativeOwner.releaseIdleSandboxStorage
-      );
-      await removeNanoHostSandboxRuntimeForHarness(await fixtureHarnessWriter(db), 'harness-1');
+      const nativeOwner = await fixtureHarnessWriter(db);
+      const storageA = stopFixtureSandbox(db);
+      const readVolume = () =>
+        readAdmittedTestNanoHost(
+          db,
+          (sqlite) => getWorkerStorageBinding({ sqlite }, { storageRef: storageA.storageRef })!
+        );
+      const releasedA = readVolume();
+      expect(releasedA.state).toBe('idle');
 
-      // Turnover to B: reuse the exact provider integration address ('integration-binding-1')
-      // with a new incarnation ('sandbox-runtime-2' / 'harness-2'), new session binding, and storage generation 2.
-      await createTestHarnessOnReadySandbox(db, await fixtureHarnessWriter(db), {
-        maxActiveTurns: 1,
-        adapterId: 'codex',
-        adapterVersion: '0.153.4',
-        harnessBindingRef: 'harness-binding-2',
-        harnessCompatibilityKey: 'd'.repeat(64),
-        harnessInstanceId: 'harness-2',
-        imageDigest: `sha256:${'f'.repeat(64)}`,
-        originPhysicalEpoch: physicalEpoch,
-        sandboxBindingRef: 'sandbox-binding-2',
-        sandboxCompatibilityKey: 'a'.repeat(64),
-        sandboxIntegrationBindingRef: 'integration-binding-1',
-        sandboxRuntimeId: 'sandbox-runtime-2',
-        runtimeTargetId: 'nanohost-a1',
-        timestamp: now,
-      });
+      // Reuse the Host slot and Volume. Each Sandbox owns its integration address.
+      await createTestHarnessOnReadySandbox(
+        db,
+        await fixtureHarnessWriter(db),
+        {
+          maxActiveTurns: 1,
+          adapterId: 'codex',
+          adapterVersion: '0.153.4',
+          harnessBindingRef: 'harness-binding-2',
+          harnessCompatibilityKey: 'd'.repeat(64),
+          harnessInstanceId: 'harness-2',
+          imageDigest: `sha256:${'f'.repeat(64)}`,
+          originPhysicalEpoch: physicalEpoch,
+          sandboxBindingRef: 'sandbox-binding-2',
+          sandboxCompatibilityKey: 'a'.repeat(64),
+          sandboxIntegrationBindingRef: 'integration-binding-2',
+          sandboxRuntimeId: testEntityId('sbxi', 'second'),
+          runtimeTargetId: 'nanohost-a1',
+          timestamp: now,
+        },
+        releasedA
+      );
       const sessionB = testEntityId('as', 'agent-session-2');
       const threadB = testEntityId('th', 'thread-2');
       await openNanoHostAgentSessionBinding(await fixtureHarnessWriter(db), {
@@ -5343,34 +5263,12 @@ describe('ORACLE S5 Harness consumption authority', () => {
         timestamp: now,
         workspaceId,
       });
-      const storageB = await reserveWorkerStorageAttachment(
-        db,
-        {
-          agentSessionId: sessionB,
-          authorizeContributor: () => true,
-          expectedRevision: releasedA.revision,
-          layout,
-          now,
-          purpose: 'work',
-          responsibleUserId: ownerUserId,
-          runtimeTargetId: targetRead.value.targetId,
-          storageRef: storageA.storageRef,
-          threadId: threadB,
-          workspaceId,
-        },
-        ownerA
-      );
-      await activateWorkerStorageAttachment(
-        db,
-        {
-          attachmentGeneration: storageB.attachmentGeneration,
-          expectedRevision: storageB.revision,
-          sandboxBindingRef: 'sandbox-binding-2',
-          storageRef: storageB.storageRef,
-          targets: storageB.targets.map((target) => ({ ...target, initialized: true })),
-        },
-        ownerA
-      );
+      const storageB = readVolume();
+      expect(storageB).toMatchObject({
+        state: 'attached',
+        currentSandboxBindingRef: 'sandbox-binding-2',
+        attachmentGeneration: storageA.attachmentGeneration + 1,
+      });
       const openBodyB = {
         ...sessionOpenBody(),
         agentSessionId: sessionB,
@@ -5386,7 +5284,7 @@ describe('ORACLE S5 Harness consumption authority', () => {
         timestamp: now,
       });
       const commandB = (await dispatchNanoHostHarnessOperation(db, {
-        sandboxIntegrationBindingRef: 'integration-binding-1',
+        sandboxIntegrationBindingRef: 'integration-binding-2',
       }))!;
       expect(commandB.harnessInstanceId).toBe('harness-2');
 
@@ -5399,9 +5297,7 @@ describe('ORACLE S5 Harness consumption authority', () => {
             .prepare('SELECT * FROM harness_instance_records ORDER BY harness_instance_id')
             .all(),
           bindings: sqlite
-            .prepare(
-              'SELECT * FROM agent_session_runtime_bindings ORDER BY agent_session_runtime_binding_id'
-            )
+            .prepare('SELECT * FROM harness_residency ORDER BY harness_handle_id')
             .all(),
           storage: getWorkerStorageBinding({ sqlite }, { storageRef: storageB.storageRef }),
         }));
@@ -5411,7 +5307,7 @@ describe('ORACLE S5 Harness consumption authority', () => {
       await expect(
         drainNanoHostSandboxAdmission(await fixtureHarnessWriter(db), {
           reason: 'stale-drain-a',
-          sandboxRuntimeId: 'sandbox-runtime-1',
+          sandboxRuntimeId: incarnation,
           timestamp: now,
         })
       ).rejects.toThrow();
@@ -5425,70 +5321,72 @@ describe('ORACLE S5 Harness consumption authority', () => {
       await expect(
         nativeOwner.harnessLifecycle({
           kind: 'sandbox.restore-admission',
-          sandboxRuntimeId: 'sandbox-runtime-1',
-          timestamp: now,
+          sandboxRuntimeId: incarnation,
         })
       ).rejects.toThrow();
 
-      // 2. Stale environment-check update targeting A's removed binding or wrong generation must refuse.
-      await expect(
-        nativeOwner.harnessLifecycle({
-          kind: 'session-binding.append-check-version',
-          agentSessionRuntimeBindingId: 'agent-session-binding-1',
-          checkVersion: 'chk_stale_a',
-          expectedVersionCount: 0,
-          timestamp: now,
-        })
-      ).rejects.toThrow();
-      await expect(
-        nativeOwner.harnessLifecycle({
-          kind: 'session-binding.append-check-version',
-          agentSessionRuntimeBindingId: 'agent-session-binding-2',
-          checkVersion: 'chk_wrong_gen',
-          expectedVersionCount: 99,
-          timestamp: now,
-        })
-      ).rejects.toThrow();
+      // The old handle and a mismatched comparison on B both refuse a valid append.
+      for (const index of [1, 2]) {
+        await expect(
+          nativeOwner.harnessLifecycle({
+            kind: 'session-binding.append-check-version',
+            agentSessionRuntimeBindingId: `agent-session-binding-${index}`,
+            harnessInstanceId: `harness-${index}`,
+            agentSessionId: testEntityId('as', `agent-session-${index}`),
+            expectedVersionsJson: index === 1 ? '[]' : '[{}]',
+            version: {
+              targetPath: '/workspace/key',
+              vaultReferenceId: 'ref',
+              materialVersion: 1,
+              grantId: 'grant',
+              planId: 'plan',
+              receiptId: 'receipt',
+            },
+          })
+        ).rejects.toThrow();
+      }
 
-      // 3. Stale Harness result from A on the reused integration address must refuse without touching B.
+      // A's result cannot settle B on its integration address.
       await expect(
         settleNanoHostHarnessOperation(db, {
-          sandboxIntegrationBindingRef: 'integration-binding-1',
+          sandboxIntegrationBindingRef: 'integration-binding-2',
           result: resultA,
           timestamp: now,
         })
       ).rejects.toThrow();
 
-      // 4. Stale / foreign storage participant and stale release callback from A at the writer boundary must refuse.
-      await expect(
-        releaseWorkerStorageAttachment(
-          db,
-          {
-            attachmentGeneration: storageA.attachmentGeneration,
-            cleanupProved: true,
-            expectedRevision: storageB.revision + 1,
-            sandboxBindingRef: 'sandbox-binding-1',
-            storageRef: storageB.storageRef,
-          },
-          nativeOwner.releaseIdleSandboxStorage
+      // Exercise the stale generation and contributor revision at the Native writer.
+      expect(() =>
+        mutateAdmittedTestNanoHost(db, (sqlite) =>
+          releaseWorkerStorageAttachment(
+            { sqlite },
+            {
+              attachmentGeneration: storageA.attachmentGeneration,
+              cleanupProved: true,
+              expectedRevision: storageB.revision,
+              sandboxBindingRef: 'sandbox-binding-1',
+              storageRef: storageB.storageRef,
+            }
+          )
         )
-      ).rejects.toThrow();
-      await expect(
-        admitWorkerStorageContributor(
-          db,
-          {
-            authorizeContributor: () => true,
-            expectedRevision: storageA.revision,
-            layout,
-            purpose: 'work',
-            responsibleUserId: ownerUserId,
-            storageRef: storageB.storageRef,
-            threadId: testEntityId('th', 'foreign-thread'),
-            workspaceId,
-          },
-          ownerA
+      ).toThrow();
+      expect(() =>
+        mutateAdmittedTestNanoHost(db, (sqlite) =>
+          admitWorkerStorageContributor(
+            { sqlite },
+            {
+              authorizeContributor: () => true,
+              expectedRevision: storageA.revision,
+              layout: storageB.layout,
+              purpose: 'work',
+              responsibleUserId: 'harness-fixture-principal',
+              storageRef: storageB.storageRef,
+              threadId: testEntityId('th', 'foreign-thread'),
+              workspaceId: storageB.workspaceId,
+            }
+          )
         )
-      ).rejects.toThrow();
+      ).toThrow();
 
       // B's occupancy, bytes, binding, lease and decision remain bit-for-bit unchanged.
       expect(snapshotB()).toEqual(beforeStale);
@@ -5509,7 +5407,7 @@ describe('ORACLE S5 Harness consumption authority', () => {
       };
       expect(
         await settleNanoHostHarnessOperation(db, {
-          sandboxIntegrationBindingRef: 'integration-binding-1',
+          sandboxIntegrationBindingRef: 'integration-binding-2',
           result: resultB,
           timestamp: now,
         })
@@ -5517,7 +5415,7 @@ describe('ORACLE S5 Harness consumption authority', () => {
       const afterSettleB = snapshotB();
       expect(
         await settleNanoHostHarnessOperation(db, {
-          sandboxIntegrationBindingRef: 'integration-binding-1',
+          sandboxIntegrationBindingRef: 'integration-binding-2',
           result: resultB,
           timestamp: now,
         })
