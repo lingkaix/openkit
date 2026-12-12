@@ -14,6 +14,7 @@ import {
   removeIdentifiedCanonicalEntry,
   syncCanonicalDirectory,
 } from '@openkit/storage';
+import { sql } from 'drizzle-orm';
 import { z } from 'zod';
 import type { Actor } from '../auth/identity.js';
 import { invalidateWorkspaceMembershipSnapshot } from '../auth/identity-port.js';
@@ -54,7 +55,7 @@ import {
 } from './db.js';
 import { readDataRootLayoutMarker, workspaceDbPath, workspaceGenerationPath } from './fs-layout.js';
 import { serverStoragePath } from './lifecycle-commit-p03.js';
-import { stoppedChatAgentScopes } from './workspace-agent-native.js';
+import { stoppedChatAgentScopes, workspaceAgentsToDrain } from './workspace-agent-native.js';
 import { publishRetainedAgentStart } from './workspace-agent-publication.js';
 
 export type { Actor };
@@ -558,15 +559,17 @@ export function preflightWorkspaceGeneration(owner: LifecycleOwner, readStoppedC
 export function readWorkspaceDrainCensus(
   db: WorkspaceDb,
   coreDb?: CoreDb,
-  readNativeEvidence?: ReadCheckpointNativeEvidence
+  readNativeEvidence?: ReadCheckpointNativeEvidence,
+  phase: 'plan' | 'verify' = 'verify'
 ): string[] {
-  const children = db.sqlite
-    .prepare(`
-    SELECT 'gate:' || request_id FROM pending_requests WHERE state = 'pending'
+  const agents = workspaceAgentsToDrain(db.sqlite, db.workspaceId)
+    .filter((agent) => phase === 'verify' || !agent.idle)
+    .map((agent) => `agent:${agent.scopeKey}`);
+  const children = db.db
+    .all<{ child: string }>(sql`
+    SELECT 'gate:' || request_id AS child FROM pending_requests WHERE state = 'pending'
     UNION ALL
     SELECT 'turn:' || id FROM control_turns WHERE status NOT IN ('completed', 'interrupted', 'cancelled', 'failed')
-    UNION ALL
-    SELECT 'agent:' || id FROM control_agent_sessions WHERE status NOT IN ('closed', 'interrupted', 'failed')
     UNION ALL
     SELECT 'goal:' || goal_id FROM goals WHERE COALESCE(json_extract(payload_json, '$.disposition.kind'), '')
       NOT IN ('accepted', 'cancelled')
@@ -574,11 +577,13 @@ export function readWorkspaceDrainCensus(
     SELECT 'item:' || id FROM control_product_entries WHERE kind = 'item' AND is_current = 1
       AND COALESCE(json_extract(read_metadata_json, '$.status'), '')
         NOT IN ('completed', 'failed', 'declined')
-    ORDER BY 1
   `)
-    .pluck()
-    .all() as string[];
-  return [...children, ...readWorkspaceTaskCensus(db, coreDb, readNativeEvidence)].sort();
+    .map((row) => row.child);
+  return [
+    ...children,
+    ...agents,
+    ...readWorkspaceTaskCensus(db, coreDb, readNativeEvidence),
+  ].sort();
 }
 
 /** Counts the original runtime claims without adopting an unqualified cleanup timestamp as stop proof. */
@@ -675,7 +680,7 @@ function planArchiveChildCommands(owner: LifecycleOwner, actor: Actor) {
   const runtime = readWorkspaceRuntimeCensus(owner, false);
   const db = openWorkspaceReadDb(coreDb.dataRoot, workspaceId);
   try {
-    const census = readWorkspaceDrainCensus(db, coreDb);
+    const census = readWorkspaceDrainCensus(db, coreDb, undefined, 'plan');
     // A Turn interrupt can leave its AgentSession and Sandbox resident. U1 has no exact
     // stop command for those live objects. Let their owners settle before retrying W4.
     const unsupported = [
@@ -747,12 +752,12 @@ async function finishArchive(
       return fact;
     if (!owner.store || readBlockers({ ...owner, store: owner.store, operation: 'capture' }).length)
       return fact;
-    if (readWorkspaceDrainCensusAtRoot(coreDb, coreDb.dataRoot, workspaceId).length) return fact;
     await getControlStoreWorkerClient().checkpointWorkspaceForArchive(
       coreDb.dataRoot,
       workspaceId,
       freeze
     );
+    if (readWorkspaceDrainCensusAtRoot(coreDb, coreDb.dataRoot, workspaceId).length) return fact;
   } catch {
     // The durable W4 commit survives a failed checkpoint and keeps ordinary admission closed.
     return fact;

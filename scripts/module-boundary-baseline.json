@@ -3393,7 +3393,6 @@
       "apps/nanocore/src/runtime/types.ts|PrepareAgentSessionForTurnInput": 1,
       "apps/nanocore/src/runtime/worker-backend-session-records.ts|getWorkerBackendSession": 1,
       "apps/nanocore/src/runtime/worker-governance-backend.ts|WorkerGovernanceNativeResume": 1,
-      "apps/nanocore/src/storage/control-store-product-records.ts|listProducts": 1,
       "apps/nanocore/src/storage/control-store-product-records.ts|readProduct": 1,
       "apps/nanocore/src/storage/db.ts|CoreDb": 1,
       "apps/nanocore/src/storage/db.ts|WorkspaceDb": 1,

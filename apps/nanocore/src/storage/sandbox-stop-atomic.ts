@@ -368,6 +368,9 @@ export function completeSandboxStopAtomicInTransaction(
       drizzle(db).run(sql`DELETE FROM agent_session_runtime_bindings
         WHERE harness_instance_id IN (SELECT harness_instance_id FROM harness_instance_records
           WHERE sandbox_runtime_id = ${row.sandboxRuntimeId})`);
+      drizzle(db).run(sql`UPDATE harness_instance_records SET open_session_count = 0,
+        active_turn_count = 0, updated_at = ${input.timestamp}
+        WHERE sandbox_runtime_id = ${row.sandboxRuntimeId}`);
 
       for (const member of closingMembers) {
         if (member.state === 'claimed') {

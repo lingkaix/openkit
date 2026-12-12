@@ -512,7 +512,7 @@
         {
           "id": "P24",
           "path": "apps/nanocore/src/storage/workspace-agent-native.ts",
-          "exports": ["stoppedChatAgentScopes"]
+          "exports": ["stoppedChatAgentScopes", "workspaceAgentsToDrain"]
         },
         {
           "id": "P41",
@@ -522,7 +522,11 @@
         {
           "id": "P46",
           "path": "apps/nanocore/src/storage/work-turn-admission-read.ts",
-          "exports": ["captureSandboxTurnRunningRead", "readQueuedSandboxTurn"]
+          "exports": [
+            "captureSandboxTurnRunningRead",
+            "readQueuedSandboxTurn",
+            "readThreadResumeProof"
+          ]
         },
         {
           "id": "P49",

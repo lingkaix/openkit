@@ -15,7 +15,7 @@ import {
 import { retainedItemState } from './retained-work-items-v1.js';
 import type { SandboxTurnAdmission } from './sandbox-turn-admission-codecs.js';
 import { goals } from './schema/goals.js';
-import { controlThreads } from './schema/work-product.js';
+import { controlThreads, controlTurns } from './schema/work-product.js';
 import {
   assertSandboxTurnRunning,
   wasSandboxTurnNeverAdmitted,
@@ -31,7 +31,7 @@ import {
 } from './work-turn-transition-native.js';
 import { commitWorkspaceAgentBootstrap } from './workspace-agent-bootstrap.js';
 import { retainedTurnAgent } from './workspace-agent-native.js';
-import { startRetainedChatAgent } from './workspace-agent-transitions.js';
+import { drainWorkspaceAgents, startRetainedChatAgent } from './workspace-agent-transitions.js';
 import {
   listWorkspaceTaskStops,
   readAdmittedTaskForTurn,
@@ -52,6 +52,7 @@ export interface ThreadBindingFact {
     readonly harnessKind: string;
     readonly sessionRef: string | null;
     readonly reportedAt: string;
+    readonly storageLocator?: string;
   } | null;
 }
 
@@ -407,8 +408,15 @@ export function recordSandboxTurnSessionReport(
       if (
         binding?.currentRun === reservation.attemptId &&
         binding.harnessKind === reservation.harnessKind
-      )
+      ) {
+        // A subsequent T1 may replace this Turn's launch. Pin the storage owner now.
+        const launch = drizzle(db)
+          .select({ id: controlTurns.agentSessionId })
+          .from(controlTurns)
+          .where(eq(controlTurns.id, reservation.turnId))
+          .get();
         updateThreadBindingConditionallyInTransaction(db, {
+          ...(launch?.id ? { storageLocator: launch.id } : {}),
           threadId: thread.id,
           expectedThreadRevision: thread.revision,
           expectedCurrentRun: reservation.attemptId,
@@ -416,6 +424,7 @@ export function recordSandboxTurnSessionReport(
           nextSessionRef: input.sessionRef,
           timestamp: input.timestamp,
         });
+      }
     },
     () => ({
       originalKey,
@@ -438,6 +447,7 @@ export function updateThreadBindingConditionallyInTransaction(
     readonly expectedCurrentRun: string;
     readonly expectedHarnessKind: string;
     readonly nextSessionRef: string | null;
+    readonly storageLocator?: string;
     readonly timestamp: string;
   }
 ): number {
@@ -463,7 +473,10 @@ export function updateThreadBindingConditionallyInTransaction(
           'Thread binding conditional update rejected: current_run or harness_kind mismatch.'
         );
       }
-      if (binding.sessionRef === input.nextSessionRef) {
+      if (
+        binding.sessionRef === input.nextSessionRef &&
+        binding.priorRunReport?.runId === input.expectedCurrentRun
+      ) {
         return { kind: 'idempotent', value: thread.revision };
       }
       return { kind: 'proceed', evidence: { thread, record, binding } };
@@ -491,6 +504,7 @@ export function updateThreadBindingConditionallyInTransaction(
           harnessKind: input.expectedHarnessKind,
           sessionRef: input.nextSessionRef,
           reportedAt: input.timestamp,
+          ...(input.storageLocator ? { storageLocator: input.storageLocator } : {}),
         },
       };
       const updated = db
@@ -679,6 +693,7 @@ export function createWorkLifecycleOwner() {
     toTurnDbStatus,
     isOpenWorkItemStatus,
     bootstrapAgents: commitWorkspaceAgentBootstrap,
+    drainWorkspaceAgents,
     startAgent: (...args: Parameters<typeof startRetainedChatAgent>) =>
       startRetainedChatAgent(...args),
     listTaskStops: listWorkspaceTaskStops,

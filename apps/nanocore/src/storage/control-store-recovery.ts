@@ -954,7 +954,11 @@ export function applyControlRecoveryHistory(
   workOwner?: Parameters<typeof applyControlTerminal>[4]
 ): boolean {
   if (!db.sqlite.inTransaction) throw new ControlProductPreconditionError();
-  if (prepared.kind === 'done') return true;
+  if (prepared.kind === 'done') {
+    if (!workOwner) throw new ControlProductPreconditionError();
+    workOwner.drainWorkspaceAgents(db.sqlite, db.workspaceId);
+    return true;
+  }
   if (prepared.kind === 'terminal') {
     applyControlTerminal(db, prepared.input, prepared.prepared, false, workOwner);
     const request = prepared.input.pending?.[0];

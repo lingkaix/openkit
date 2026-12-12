@@ -5,6 +5,7 @@ import { drizzle } from 'drizzle-orm/better-sqlite3';
 import type { ControlAgentStart } from './control-store-product-records.js';
 import { ControlProductPreconditionError, readProduct } from './control-store-product-records.js';
 import {
+  commitInSingleFileTransaction,
   readDurableOriginalCommitByKey,
   recordDurableOriginalCommitInTransaction,
 } from './lifecycle-commit-p03.js';
@@ -14,6 +15,7 @@ import {
   agentScopeKey,
   chatAgentScopeThread,
   readAgentScopes,
+  workspaceAgentsToDrain,
   writeAgentScopes,
 } from './workspace-agent-native.js';
 
@@ -200,4 +202,28 @@ export function stopWorkspaceAgent(
     recordOverride: record,
     terminalReason: input.reason,
   });
+}
+
+/** The archive freeze or private restore owns this writer. Never infer a stop from a launch. */
+export function drainWorkspaceAgents(sqlite: Database.Database, workspaceId: string) {
+  commitInSingleFileTransaction(
+    sqlite,
+    (db) => ({ kind: 'proceed', evidence: workspaceAgentsToDrain(db, workspaceId) }),
+    (agents) => {
+      if (agents.some((agent) => !agent.idle)) throw new ControlProductPreconditionError();
+    },
+    (db, agents) => {
+      const timestamp = new Date().toISOString();
+      for (const agent of agents) {
+        stopWorkspaceAgent(db, undefined, {
+          workspaceId,
+          scopeKey: agent.scopeKey,
+          threadId: agent.threadId,
+          originalKey: `workspace-drain:${agent.revision}`,
+          reason: 'Workspace drain',
+          timestamp,
+        });
+      }
+    }
+  );
 }

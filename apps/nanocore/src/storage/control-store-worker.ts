@@ -5792,6 +5792,7 @@ function maintainDatabase(
       else if (request.operation === 'checkpoint') {
         if (request.truncate) {
           if (owner.scopeDb?.scope !== 'workspace') throw new PreconditionError();
+          workLifecycleOwner.drainWorkspaceAgents(owner.sqlite, owner.scopeDb.workspaceId);
           const [result] = owner.sqlite.pragma('wal_checkpoint(TRUNCATE)') as [{ busy: number }];
           if (result.busy) {
             reply(failure(request.id, 'busy'));

@@ -2,7 +2,7 @@ import { isDeepStrictEqual } from 'node:util';
 import type Database from 'better-sqlite3';
 import { and, eq } from 'drizzle-orm';
 import { drizzle } from 'drizzle-orm/better-sqlite3';
-import { getWorkspaceProductReadHandle } from './control-store-product-records.js';
+import { getWorkspaceProductReadHandle, readProduct } from './control-store-product-records.js';
 import { readDurableOriginalCommitByKey } from './lifecycle-commit-p03.js';
 import type { SandboxTurnAdmission } from './sandbox-turn-admission-codecs.js';
 import { goals } from './schema/goals.js';
@@ -47,6 +47,51 @@ export function readQueuedSandboxTurn(
     requestedSession: binding?.sessionRef ?? null,
     expectedThreadRevision: thread.revision,
     expectedTurnRevision: turn.revision,
+  };
+}
+
+/**
+ * Resolve the last conditional session report, even if a later T1 has not reported yet.
+ * The locator travels with the accepted session across a later admission of the same Turn.
+ */
+export function readThreadResumeProof(
+  sqlite: Database.Database,
+  workspaceId: string,
+  threadId: string
+) {
+  const thread = drizzle(sqlite)
+    .select({ recordJson: controlThreads.recordJson })
+    .from(controlThreads)
+    .where(and(eq(controlThreads.id, threadId), eq(controlThreads.workspaceId, workspaceId)))
+    .get();
+  if (!thread) throw new Error('Resume requires the admitted Thread.');
+  const binding = parseRecordObject(thread.recordJson).threadBinding as
+    | ThreadBindingFact
+    | undefined;
+  if (!binding || binding.sessionRef === null) return null;
+  const report = binding.priorRunReport;
+  if (
+    !binding.currentRun ||
+    !report?.runId ||
+    !report.storageLocator ||
+    report.harnessKind !== binding.harnessKind ||
+    report.sessionRef !== binding.sessionRef
+  )
+    throw new Error('The Thread has no matching session report.');
+  const session = readProduct(
+    sqlite,
+    { kind: 'workspace', workspaceId },
+    'agent-session',
+    report.storageLocator
+  );
+  if (
+    session?.record.threadId !== threadId ||
+    binding.sessionRef !== `sha256:${session.record.nativeHandleDigest}`
+  )
+    throw new Error('The Thread session disagrees with the reporting launch.');
+  return {
+    harnessKind: binding.harnessKind,
+    session: session.record,
   };
 }
 

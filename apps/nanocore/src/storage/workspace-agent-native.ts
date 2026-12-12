@@ -202,6 +202,37 @@ export function chatAgentScopeThread(workspaceId: string, scopeKey: string): str
   }
 }
 
+/** W4 can stop idle Agents. W5 requires every scope to have reached Stopped. */
+export function workspaceAgentsToDrain(sqlite: Database.Database, workspaceId: string) {
+  const table = workspaceThreadAgentScopes;
+  return drizzle(sqlite)
+    .select()
+    .from(table)
+    .where(eq(table.workspaceId, workspaceId))
+    .all()
+    .flatMap(({ id, scopesJson }) =>
+      Object.entries(JSON.parse(scopesJson) as Record<string, RetainedAgentScope>).flatMap(
+        ([scopeKey, fact]) => {
+          if (
+            fact.workspaceId !== workspaceId ||
+            scopeKey !==
+              JSON.stringify([workspaceId, fact.dbGeneration, fact.scope_kind, fact.scope_ref])
+          )
+            throw new Error('Invalid Workspace Agent identity.');
+          if (fact.state === 'Stopped' && fact.active_turn_id === null) return [];
+          return [
+            {
+              scopeKey,
+              threadId: id,
+              revision: fact.revision,
+              idle: fact.state === 'Active' && fact.active_turn_id === null,
+            },
+          ];
+        }
+      )
+    );
+}
+
 /** Lists only stopped chat Agents in the exact Workspace generation. */
 export function stoppedChatAgentScopes(sqlite: Database.Database, workspaceId: string) {
   const table = workspaceThreadAgentScopes;

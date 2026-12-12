@@ -1370,11 +1370,7 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
         sessionCompatibilityKey: this.previewAgentSessionCompatibilityKey(agentSessionId, input),
       };
     }
-    let workerStorageChoice = this.selectContinuationStorage(
-      store,
-      input,
-      input.workerStorageChoice
-    );
+    let workerStorageChoice = this.selectContinuationStorage(input, input.workerStorageChoice);
     input = { ...input, ...(workerStorageChoice ? { workerStorageChoice } : {}) };
     const currentSessions = store
       .listThreadAgentSessions(workspaceIdForOwner(input.turn.owner), input.turn.threadId)
@@ -1543,7 +1539,7 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
       }
       checkLogin(loginReplacement ? input.freshAgentSessionId : current.id);
       current = store.getAgentSession(current.id);
-      workerStorageChoice = this.selectContinuationStorage(store, input, workerStorageChoice);
+      workerStorageChoice = this.selectContinuationStorage(input, workerStorageChoice);
       input = { ...input, ...(workerStorageChoice ? { workerStorageChoice } : {}) };
     }
     if (!current) {
@@ -1781,7 +1777,6 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
     }
     // Keep the captured revision; a revalidation must never rebase a caller or prepared choice.
     const workerStorageChoice = this.selectContinuationStorage(
-      store,
       input.preparation,
       prepared.workerStorageChoice ?? input.preparation.workerStorageChoice
     );
@@ -2135,7 +2130,7 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
     }
     if (
       !isDeepStrictEqual(
-        this.selectContinuationStorage(store, preparation, workerStorageChoice),
+        this.selectContinuationStorage(preparation, workerStorageChoice),
         workerStorageChoice
       )
     ) {
@@ -2312,15 +2307,14 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
 
   /** Joins native proof to its exact storage selection before package planning or replacement. */
   private selectContinuationStorage(
-    store: FsStore,
     input: PrepareAgentSessionForTurnInput,
     choice: SchedulerWorkerStorageChoice | undefined
   ): SchedulerWorkerStorageChoice | undefined {
     const workspaceDb = this.openWorkspaceDb(workspaceIdForOwner(input.turn.owner));
-    let source: ReturnType<FsStore['getAgentSession']> | null;
+    let source: ReturnType<typeof selectThreadNativeResumeSource>;
     try {
       source = selectThreadNativeResumeSource(
-        store.listThreadAgentSessions(workspaceIdForOwner(input.turn.owner), input.turn.threadId),
+        input.turn.threadId,
         input.freshAgentSessionId,
         {
           agentId: input.agentSetup.manifest.id,
@@ -4119,7 +4113,7 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
           recycle && existingAgentSession?.nativeHandleDigest
             ? existingAgentSession
             : selectThreadNativeResumeSource(
-                threadAgentSessions,
+                turn.threadId,
                 resolvedAgentSessionId,
                 {
                   agentId: manifest.id,

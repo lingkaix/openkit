@@ -7,14 +7,12 @@ import { isMainThread } from 'node:worker_threads';
 import {
   ItemDeltaEventSchema,
   ItemSchema,
-  LIFECYCLE_EDGE_CONTRACTS,
   PROTOCOL_VERSION,
   readRetainedV1,
   responsibleUserIdForActor,
   SseEventEnvelopeSchema,
   type Thread,
   UserIdSchema,
-  verifyLifecycleGate,
   WorkOwnerSchema,
   writeRetainedV1,
 } from '@openkit/protocol';
@@ -741,40 +739,6 @@ function applyProducts(
         columns.workspace_id = record.workspaceId as string;
         columns.thread_id = record.threadId as string | null;
         columns.status = record.status as string;
-        if (previous) {
-          // r16: resolve frozen Agent transitions (A1-A4) directly from LIFECYCLE_EDGE_CONTRACTS (no local remap or health derivation).
-          const toAgentState = (
-            rec: Record<string, unknown>
-          ): 'Active' | 'Stopping' | 'Stopped' => {
-            if (rec.lifecycleState === 'Stopping') return 'Stopping';
-            const status = rec.status;
-            return status === 'closed' || status === 'failed' || status === 'interrupted'
-              ? 'Stopped'
-              : 'Active';
-          };
-          const prevAgent = toAgentState(previous.record);
-          const nextAgent = toAgentState(record);
-          if (prevAgent !== nextAgent) {
-            const agentEdge = LIFECYCLE_EDGE_CONTRACTS.find(
-              (edge) => edge.object === 'Agent' && edge.from === prevAgent && edge.to === nextAgent
-            );
-            if (!agentEdge) throw new ControlProductPreconditionError();
-            verifyLifecycleGate({
-              ownerModule: 'History',
-              object: 'Agent',
-              edgeId: agentEdge.id,
-              originalKey: id,
-              currentState: agentEdge.from,
-              nextState: agentEdge.to,
-              versionEvidence: {
-                kind: 'revision',
-                expected: input.expectedRevision,
-                actual: previous.revision,
-              },
-              liveAuthority: true,
-            });
-          }
-        }
       }
       if (kind === 'turn') {
         const threadId = record.threadId as string;
