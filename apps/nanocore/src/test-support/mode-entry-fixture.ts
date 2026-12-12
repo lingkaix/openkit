@@ -14,6 +14,10 @@ import {
 import { allocateEntityId, workspaceIdForOwner } from '@openkit/protocol';
 import { expect, vi } from 'vitest';
 import { createOpenKitAccessTokenRecord } from '../auth/access-token-store.js';
+import {
+  admitWorkspaceMemberInWorkspaceDb,
+  withWorkspaceMembershipWriteTransaction,
+} from '../auth/workspace-membership-native.js';
 import { importWorkspaceSkill, loadWorkspaceResourceCatalog } from '../catalog/resource-catalog.js';
 import {
   createInMemoryRuntimeConfigSnapshot,
@@ -39,7 +43,7 @@ import {
   listQueuedSchedulerAdmissionEntries,
   listSchedulerAdmissionEntriesForWorkspace,
 } from '../scheduler-records.js';
-import { openCoreDb, openWorkspaceDb } from '../storage/db.js';
+import { openCoreDb, openWorkspaceDb, readWorkspaceLifecycle } from '../storage/db.js';
 import { applyMigrations } from '../storage/migrate.js';
 import { readWorkObservations } from '../storage/work-observations.js';
 import { currentAdmittedTestNanoHostStorage } from './admitted-nanohost.js';
@@ -142,11 +146,22 @@ export async function assistantWiringFixture(
         "INSERT INTO users (id, display_name, email, email_verified, created_at, updated_at, kind, status) VALUES (?, 'Assistant member', 'assistant-member', 0, ?, ?, 'human', 'active')"
       )
       .run(actorUserId, Date.now(), Date.now());
-    coreDb.sqlite
-      .prepare(
-        "INSERT INTO workspace_members (workspace_id, user_id, status, invitation_id, joined_at, removed_at, revision, created_at, updated_at) VALUES ('ws_00000000-0000-7000-8000-000000000001', ?, 'active', NULL, ?, NULL, 1, ?, ?)"
-      )
-      .run(actorUserId, timestamp, timestamp, timestamp);
+    const wsId = 'ws_00000000-0000-7000-8000-000000000001';
+    const fact = readWorkspaceLifecycle(coreDb.sqlite, wsId);
+    withWorkspaceMembershipWriteTransaction(
+      coreDb.dataRoot,
+      wsId,
+      fact?.generation ?? 1,
+      (wsSqlite) =>
+        admitWorkspaceMemberInWorkspaceDb(wsSqlite, {
+          workspaceId: wsId,
+          userId: actorUserId,
+          ownerUserId: fact?.ownerId ?? 'usr_00000000-0000-7000-8000-000000000001',
+          invitationId: null,
+          nowIso: timestamp,
+          allowRejoin: true,
+        })
+    );
   }
   const thread = await store.createThread(
     'ws_00000000-0000-7000-8000-000000000001',

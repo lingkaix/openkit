@@ -26,6 +26,10 @@ import {
   prepareAuditEventStatement,
   prepareServerAuditEvent,
 } from './audit-events.js';
+import {
+  listWorkspaceDeletionInvitationClosureRows,
+  listWorkspaceDeletionMembershipClosureRows,
+} from './auth/identity-port.js';
 import { listWorkspaceUsageRecords } from './capability/usage-ledger.js';
 import { listStoredWorkspaceEvidenceBundles } from './evidence-bundles.js';
 import { listExportableWorkspacePermissionDecisions } from './policy/permission-decisions.js';
@@ -41,10 +45,6 @@ import {
 } from './storage/recurring-records.js';
 import { assertSafeWorkspacePathSegment } from './storage/workspace-file-records.js';
 import { listExportableWorkspaceVaultUseRecords } from './vault/vault-use-records.js';
-import {
-  removeWorkspaceDeletionMembersSql,
-  revokeWorkspaceDeletionInvitationsSql,
-} from './workspace-sharing.js';
 
 const DigestSchema = z.string().regex(/^sha256:[0-9a-f]{64}$/);
 const RECURRING_HISTORY_FEATURE = 'workspace.recurring-history.v1';
@@ -138,22 +138,12 @@ export type VerifiedWorkspaceDeletionClosure = WorkspaceDeletionClosure & {
 export function prepareWorkspaceDeletionRetirements(
   coreDb: CoreDb,
   workspaceId: string,
-  ownerId: string,
-  now: string
+  _ownerId: string,
+  _now: string
 ) {
   const recurringAudit = listSqliteAuditEvents(coreDb.sqlite, workspaceId, true);
   const triggerReceipts = listWorkspaceExternalTriggerAdmissions(coreDb, workspaceId);
   return [
-    {
-      mode: 'run' as const,
-      sql: removeWorkspaceDeletionMembersSql,
-      parameters: [now, now, workspaceId, ownerId],
-    },
-    {
-      mode: 'run' as const,
-      sql: revokeWorkspaceDeletionInvitationsSql,
-      parameters: [now, now, workspaceId],
-    },
     ...triggerReceipts.map(({ scheduleId, eventKey }) => ({
       mode: 'run' as const,
       sql: `DELETE FROM idempotency_requests WHERE command_name = 'scheduler.external-trigger.admit'
@@ -270,17 +260,11 @@ export function createWorkspaceDeletionClosure(input: {
       ],
       [
         'records/core-workspace-memberships.jsonl',
-        input.coreDb.sqlite
-          .prepare('SELECT * FROM workspace_members WHERE workspace_id = ? ORDER BY user_id')
-          .all(input.workspaceId),
+        listWorkspaceDeletionMembershipClosureRows(workspaceDb, input.workspaceId),
       ],
       [
         'records/core-workspace-invitations.jsonl',
-        input.coreDb.sqlite
-          .prepare(
-            'SELECT * FROM workspace_invitations WHERE workspace_id = ? ORDER BY invitation_id'
-          )
-          .all(input.workspaceId),
+        listWorkspaceDeletionInvitationClosureRows(workspaceDb, input.workspaceId),
       ],
       [
         'records/core-audit-events.jsonl',

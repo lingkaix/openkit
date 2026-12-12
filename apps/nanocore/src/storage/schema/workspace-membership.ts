@@ -78,24 +78,18 @@ export const workspaceRegistry = sqliteTable(
   ]
 );
 
-/** Records authenticated invitations to existing users. */
+/** Records authenticated invitations to existing users inside the selected Workspace DB. */
 export const workspaceInvitations = sqliteTable(
   'workspace_invitations',
   {
     /** Stable invitation id. */
     invitationId: text('invitation_id').primaryKey(),
     /** Workspace receiving the invited member. */
-    workspaceId: text('workspace_id')
-      .notNull()
-      .references(() => workspaceRegistry.workspaceId, { onDelete: 'cascade' }),
+    workspaceId: text('workspace_id').notNull(),
     /** Existing canonical user invited to the Workspace. */
-    inviteeUserId: text('invitee_user_id')
-      .notNull()
-      .references(() => users.id, { onDelete: 'restrict' }),
+    inviteeUserId: text('invitee_user_id').notNull(),
     /** Existing canonical user who created the invitation. */
-    inviterUserId: text('inviter_user_id')
-      .notNull()
-      .references(() => users.id, { onDelete: 'restrict' }),
+    inviterUserId: text('inviter_user_id').notNull(),
     /** Durable invitation lifecycle state. */
     status: text('status', { enum: ['pending', 'accepted', 'declined', 'revoked'] })
       .$type<WorkspaceInvitationStatus>()
@@ -165,19 +159,15 @@ export const workspaceInvitations = sqliteTable(
 );
 
 /**
- * Records the canonical users attached to each workspace.
+ * Records the canonical users attached to each workspace inside the selected Workspace DB.
  */
 export const workspaceMembers = sqliteTable(
   'workspace_members',
   {
     /** Workspace id for the membership edge. */
-    workspaceId: text('workspace_id')
-      .notNull()
-      .references(() => workspaceRegistry.workspaceId, { onDelete: 'cascade' }),
+    workspaceId: text('workspace_id').notNull(),
     /** Canonical user id attached to the workspace. */
-    userId: text('user_id')
-      .notNull()
-      .references(() => users.id, { onDelete: 'restrict' }),
+    userId: text('user_id').notNull(),
     /** Workspace membership status. */
     status: text('status', { enum: ['active', 'removed'] })
       .$type<WorkspaceMemberStatus>()

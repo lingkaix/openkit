@@ -1,6 +1,10 @@
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import Database from 'better-sqlite3';
+import {
+  admitWorkspaceMemberInWorkspaceDb,
+  withWorkspaceMembershipWriteTransaction,
+} from '../auth/workspace-membership-native.js';
 import { bindWorkspaceSqlite, type CoreDb, readWorkspaceLifecycle } from '../storage/db.js';
 import { ensureWorkspaceLayoutRoot, workspaceGenerationPath } from '../storage/fs-layout.js';
 import { applyScopedMigrations } from '../storage/migrate.js';
@@ -37,16 +41,33 @@ export function recordWorkspaceOwnerMembership(input: RecordWorkspaceOwnerMember
       sqlite.close();
     }
   }
+  const nowIso = (input.now ?? new Date()).toISOString();
+  withWorkspaceMembershipWriteTransaction(coreDb.dataRoot, workspaceId, 1, (wsSqlite) => {
+    admitWorkspaceMemberInWorkspaceDb(wsSqlite, {
+      workspaceId,
+      userId: ownerUserId,
+      ownerUserId,
+      invitationId: null,
+      nowIso,
+      allowRejoin: false,
+    });
+    for (const userId of new Set(input.memberUserIds ?? [])) {
+      if (userId === ownerUserId) continue;
+      admitWorkspaceMemberInWorkspaceDb(wsSqlite, {
+        workspaceId,
+        userId,
+        ownerUserId,
+        invitationId: null,
+        nowIso,
+        allowRejoin: false,
+      });
+    }
+  });
   coreDb.sqlite
     .transaction(() => {
       publishWorkspaceW1InDb(
         coreDb,
-        initialWorkspaceW1(
-          workspaceId,
-          ownerUserId,
-          predecessor.revision,
-          (input.now ?? new Date()).toISOString()
-        )
+        initialWorkspaceW1(workspaceId, ownerUserId, predecessor.revision, nowIso)
       );
     })
     .immediate();

@@ -110,7 +110,9 @@ import {
   type FileStorageReservation,
   type FileWriteCapacity,
 } from './artifacts/file-admission.js';
+
 export { FileAdmissionError };
+
 import {
   closeWorkspaceProductReadHandles,
   getWorkspaceProductReadHandle,
@@ -140,6 +142,7 @@ import {
   withStoppedServerOwnerReadConnection,
 } from './db.js';
 import { readDataRootLayoutMarker, workspaceDbPath, workspaceFileDbPath } from './fs-layout.js';
+import { commitInSingleFileTransaction } from './lifecycle-commit-p03.js';
 import { assertNativeBaseline, assertSupportedNativeLedger } from './migrate.js';
 import { readAdmittedNanoHostAttempt } from './nanohost-recovery-native.js';
 import {
@@ -2579,24 +2582,29 @@ async function captureWorkspaceBackup(
       try {
         sqlite.pragma('query_only = ON');
         const core = bindCoreSqlite(sqlite, sourceRoot);
-        liveCut = sqlite.transaction(() => ({
-          accounts: {
-            ownerId: sqlite
-              .prepare(
-                "SELECT owner_user_id FROM workspace_registry WHERE workspace_id=? AND status='active' AND lifecycle_state <> 'deleted'"
-              )
-              .pluck()
-              .get(input.workspaceId) as string,
-            memberIds: sqlite
-              .prepare(
-                "SELECT user_id FROM workspace_members WHERE workspace_id=? AND status='active' ORDER BY user_id"
-              )
-              .pluck()
-              .all(input.workspaceId) as string[],
-            privateAudienceRefs: [],
-          },
-          recurring: readRecurringPortableCoreCut(core, input.workspaceId),
-        }))();
+        liveCut = commitInSingleFileTransaction(
+          sqlite,
+          () => ({
+            kind: 'idempotent' as const,
+            value: {
+              accounts: {
+                ownerId: sqlite
+                  .prepare(
+                    "SELECT owner_user_id FROM workspace_registry WHERE workspace_id=? AND status='active' AND lifecycle_state <> 'deleted'"
+                  )
+                  .pluck()
+                  .get(input.workspaceId) as string,
+                memberIds: [],
+                privateAudienceRefs: [],
+              },
+              recurring: readRecurringPortableCoreCut(core, input.workspaceId),
+            },
+          }),
+          () => {},
+          () => {
+            throw new Error('Unreachable liveCut commit path.');
+          }
+        );
       } finally {
         sqlite.close();
       }
@@ -2798,14 +2806,18 @@ async function captureWorkspaceBackup(
           .pluck()
           .get(input.workspaceId) as string | undefined);
       if (!isEntityId('usr', owner)) refuse('workspace-unavailable');
-      const memberIds =
-        liveCut?.accounts.memberIds ??
-        (core!
+      const stagedWs = database(join(staging.workspaceRoot, 'db/workspace.sqlite'));
+      let memberIds: string[];
+      try {
+        memberIds = stagedWs
           .prepare(
             "SELECT user_id FROM workspace_members WHERE workspace_id=? AND status='active' ORDER BY user_id"
           )
           .pluck()
-          .all(input.workspaceId) as string[]);
+          .all(input.workspaceId) as string[];
+      } finally {
+        stagedWs.close();
+      }
       // Core owns native rows. Its existing portable owner emits inert history, never queue authority.
       const recurring = exportRecurringPortableHistory(
         core ? bindCoreSqlite(core, staging.container) : undefined,
@@ -3208,12 +3220,18 @@ export function assertWorkspaceBackupCut(
     .prepare('SELECT owner_user_id FROM workspace_registry WHERE workspace_id=?')
     .pluck()
     .get(manifest.workspaceId);
-  const members = core.sqlite
-    .prepare(
-      "SELECT user_id FROM workspace_members WHERE workspace_id=? AND status='active' ORDER BY user_id"
-    )
-    .pluck()
-    .all(manifest.workspaceId);
+  const sourceWs = database(selected);
+  let members: unknown[];
+  try {
+    members = sourceWs
+      .prepare(
+        "SELECT user_id FROM workspace_members WHERE workspace_id=? AND status='active' ORDER BY user_id"
+      )
+      .pluck()
+      .all(manifest.workspaceId);
+  } finally {
+    sourceWs.close();
+  }
   if (
     owner !== manifest.accounts.ownerId ||
     !isDeepStrictEqual(members, [...manifest.accounts.memberIds].sort())

@@ -1059,3 +1059,62 @@ CREATE TABLE `artifact_version_heads` (
   CHECK ((`reference_id` IS NULL AND `turn_id` IS NULL AND `thread_id` IS NULL AND `accepted_version_id` = 1)
     OR (`reference_id` IS NOT NULL AND `turn_id` IS NOT NULL AND `thread_id` IS NOT NULL))
 );
+--> statement-breakpoint
+CREATE TABLE `workspace_invitations` (
+  `invitation_id` text PRIMARY KEY NOT NULL,
+  `workspace_id` text NOT NULL,
+  `invitee_user_id` text NOT NULL,
+  `inviter_user_id` text NOT NULL,
+  `status` text NOT NULL,
+  `expires_at` text NOT NULL,
+  `accepted_at` text,
+  `declined_at` text,
+  `revoked_at` text,
+  `revision` integer DEFAULT 1 NOT NULL,
+  `created_at` text NOT NULL,
+  `updated_at` text NOT NULL,
+  CONSTRAINT `workspace_invitations_status_check` CHECK (`status` IN ('pending', 'accepted', 'declined', 'revoked')),
+  CONSTRAINT `workspace_invitations_revision_check` CHECK (typeof(`revision`) = 'integer' AND `revision` > 0),
+  CONSTRAINT `workspace_invitations_terminal_check` CHECK (
+    (`status` = 'pending' AND `accepted_at` IS NULL AND `declined_at` IS NULL AND `revoked_at` IS NULL)
+    OR (`status` = 'accepted' AND `accepted_at` IS NOT NULL AND `declined_at` IS NULL AND `revoked_at` IS NULL)
+    OR (`status` = 'declined' AND `accepted_at` IS NULL AND `declined_at` IS NOT NULL AND `revoked_at` IS NULL)
+    OR (`status` = 'revoked' AND `accepted_at` IS NULL AND `declined_at` IS NULL AND `revoked_at` IS NOT NULL)
+  )
+);
+--> statement-breakpoint
+CREATE TABLE `workspace_members` (
+  `workspace_id` text NOT NULL,
+  `user_id` text NOT NULL,
+  `status` text NOT NULL,
+  `invitation_id` text,
+  `joined_at` text NOT NULL,
+  `removed_at` text,
+  `revision` integer DEFAULT 1 NOT NULL,
+  `created_at` text NOT NULL,
+  `updated_at` text NOT NULL,
+  PRIMARY KEY (`workspace_id`, `user_id`),
+  FOREIGN KEY (`invitation_id`) REFERENCES `workspace_invitations`(`invitation_id`) ON UPDATE no action ON DELETE no action,
+  CONSTRAINT `workspace_members_status_check` CHECK (`status` IN ('active', 'removed')),
+  CONSTRAINT `workspace_members_revision_check` CHECK (typeof(`revision`) = 'integer' AND `revision` > 0),
+  CONSTRAINT `workspace_members_lifecycle_check` CHECK (
+    (`status` = 'active' AND `removed_at` IS NULL)
+    OR (`status` = 'removed' AND `removed_at` IS NOT NULL)
+  )
+);
+--> statement-breakpoint
+CREATE INDEX `workspace_invitations_invitee_idx` ON `workspace_invitations` (`invitee_user_id`, `status`, `expires_at`);
+--> statement-breakpoint
+CREATE UNIQUE INDEX `workspace_invitations_pending_idx`
+  ON `workspace_invitations` (`workspace_id`, `invitee_user_id`)
+  WHERE `status` = 'pending';
+--> statement-breakpoint
+CREATE INDEX `workspace_invitations_workspace_idx` ON `workspace_invitations` (`workspace_id`, `status`, `created_at`);
+--> statement-breakpoint
+CREATE INDEX `workspace_members_user_id_idx` ON `workspace_members` (`user_id`, `status`, `workspace_id`);
+--> statement-breakpoint
+CREATE TRIGGER `workspace_member_tombstone_delete_guard`
+BEFORE DELETE ON `workspace_members`
+BEGIN
+  SELECT RAISE(ABORT, 'workspace_member_tombstone_required');
+END;

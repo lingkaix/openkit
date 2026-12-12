@@ -145,7 +145,17 @@ async function executeCoreSharing<T>(
       ? { workspace: store.getWorkspace(snapshot.workspaceId) }
       : {}),
   });
-  const result = await client.coreSharing(database, prepared);
+  const requiresExclusiveGate =
+    (snapshot.command === 'workspace.ownership.transfer' ||
+      snapshot.command === 'workspace.access.recover' ||
+      snapshot.command === 'workspace.member.remove' ||
+      snapshot.command === 'workspace.leave') &&
+    'workspaceId' in snapshot;
+  const result = requiresExclusiveGate
+    ? await client.runWorkspaceDeletionExclusive(coreDb.dataRoot, snapshot.workspaceId, () =>
+        client.coreSharing(database, prepared)
+      )
+    : await client.coreSharing(database, prepared);
   const expectedKind =
     snapshot.command === 'user.disable'
       ? 'user'
@@ -1341,11 +1351,10 @@ export function readAuthorizedWorkspaces(
   }
 }
 
-/** Resolves invitation mutation targets from minimum Core selectors without invitation content. */
+/** Resolves invitation mutation targets from Identity P04 without querying Core DB. */
 export function readInvitationOperationLineage(coreDb: CoreDb, invitationId: string) {
-  return coreDb.sqlite
-    .prepare(
-      'SELECT workspace_id AS workspaceId, invitee_user_id AS inviteeUserId FROM workspace_invitations WHERE invitation_id = ?'
-    )
-    .get(invitationId) as { workspaceId: string; inviteeUserId: string } | undefined;
+  const invitation = getWorkspaceInvitation(coreDb, invitationId);
+  return invitation
+    ? { workspaceId: invitation.workspaceId, inviteeUserId: invitation.inviteeUserId }
+    : undefined;
 }

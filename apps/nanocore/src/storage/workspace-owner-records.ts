@@ -1,8 +1,8 @@
 import { deriveEntityId, WorkspaceIdSchema } from '@openkit/protocol';
 import { isCanonicalUserActive } from '../auth/canonical-user-records.js';
-import { insertInitialWorkspaceMember } from '../auth/identity-port.js';
 import { insertInitialWorkspaceRegistry } from '../workspace-sharing.js';
 import type { CoreDb } from './db.js';
+import { commitInSingleFileTransaction } from './lifecycle-commit-p03.js';
 
 /** Raised when owner provisioning encounters retained removal rather than first-use absence. */
 export class WorkspaceOwnerMembershipRemovedError extends Error {
@@ -55,8 +55,11 @@ export function resolvePersonalWorkspaceIdInDb(
 export function recordWorkspaceOwnerMembership(input: RecordWorkspaceOwnerMembershipInput): void {
   const now = (input.now ?? new Date()).toISOString();
 
-  input.coreDb.sqlite
-    .transaction(() => {
+  commitInSingleFileTransaction(
+    input.coreDb.sqlite,
+    () => ({ kind: 'proceed' as const, evidence: null }),
+    () => {},
+    () => {
       if (!isCanonicalUserActive(input.coreDb, input.ownerUserId)) {
         throw new Error('Workspace owner requires an active canonical user.');
       }
@@ -78,29 +81,6 @@ export function recordWorkspaceOwnerMembership(input: RecordWorkspaceOwnerMember
         now,
         input.publish ?? true
       );
-      insertInitialWorkspaceMember(
-        input.coreDb,
-        input.workspaceId,
-        input.ownerUserId,
-        now,
-        input.publish === false ? 'move' : 'owner'
-      );
-      for (const userId of new Set(input.memberUserIds ?? [])) {
-        if (userId === input.ownerUserId) continue;
-        insertInitialWorkspaceMember(input.coreDb, input.workspaceId, userId, now, 'move');
-      }
-
-      const ownerMembership = input.coreDb.sqlite
-        .prepare(
-          `SELECT status
-         FROM workspace_members
-         WHERE workspace_id = ? AND user_id = ?`
-        )
-        .get(input.workspaceId, input.ownerUserId) as { status: string } | undefined;
-      if (ownerMembership?.status === 'removed') throw new WorkspaceOwnerMembershipRemovedError();
-      if (ownerMembership?.status !== 'active') {
-        throw new Error('Workspace owner requires an active membership.');
-      }
-    })
-    .immediate();
+    }
+  );
 }

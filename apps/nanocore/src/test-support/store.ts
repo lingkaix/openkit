@@ -3,6 +3,10 @@ import { type ActorRef, writeRetainedV1 } from '@openkit/protocol';
 import Database from 'better-sqlite3';
 import { and, eq, isNull } from 'drizzle-orm';
 import { vi } from 'vitest';
+import {
+  admitWorkspaceMemberInWorkspaceDb,
+  withWorkspaceMembershipWriteTransaction,
+} from '../auth/workspace-membership-native.js';
 import { collectionTableName, quoteIdent } from '../generative-kernel/native.js';
 import { FsStore, type FsStoreOptions } from '../lib/store.js';
 import { openExistingAppDb } from '../storage/app-db.js';
@@ -20,6 +24,7 @@ import {
   openCoreDb,
   openUserDb,
   openWorkspaceDb,
+  readWorkspaceLifecycle,
   type UserDb,
   type WorkspaceDb,
 } from '../storage/db.js';
@@ -92,12 +97,22 @@ export function recordTestWorkspaceMember(
       (id, kind, display_name, email, email_verified, created_at, updated_at, status)
       VALUES (?, 'human', 'Workspace member', ?, 0, ?, ?, 'active')`)
       .run(userId, `${userId}@example.invalid`, now, now);
-    coreDb.sqlite
-      .prepare(`INSERT INTO workspace_members
-      (workspace_id, user_id, status, joined_at, revision, created_at, updated_at)
-      VALUES (?, ?, 'active', ?, 1, ?, ?)`)
-      .run(workspaceId, userId, joinedAt, joinedAt, joinedAt);
   })();
+  const fact = readWorkspaceLifecycle(coreDb.sqlite, workspaceId);
+  withWorkspaceMembershipWriteTransaction(
+    coreDb.dataRoot,
+    workspaceId,
+    fact?.generation ?? 1,
+    (wsSqlite) =>
+      admitWorkspaceMemberInWorkspaceDb(wsSqlite, {
+        workspaceId,
+        userId,
+        ownerUserId: fact?.ownerId ?? userId,
+        invitationId: null,
+        nowIso: joinedAt,
+        allowRejoin: true,
+      })
+  );
 }
 
 const serverWorkReaders = new Set<ControlStoreProductReadHandle>();

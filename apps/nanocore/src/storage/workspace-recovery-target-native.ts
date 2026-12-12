@@ -3,13 +3,24 @@ import { join, resolve } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { deriveEntityId, verifyLifecycleGate } from '@openkit/protocol';
 import { assertCanonicalDirectory } from '@openkit/storage';
+import { and, eq, isNull, sql } from 'drizzle-orm';
 import { recordServerAuditEvent } from '../audit-events.js';
-import { insertInitialWorkspaceMember } from '../auth/identity-port.js';
+import {
+  invalidateWorkspaceMembershipSnapshot,
+  isCanonicalUserActive,
+  workspaceRegistry,
+} from '../auth/identity-port.js';
 import {
   DeploymentAdminRequiredError,
   evaluateProductAuthorization,
   requireAdministratorOperation,
 } from '../auth/operation-authorizer.js';
+import {
+  admitWorkspaceMemberInWorkspaceDb,
+  readWorkspaceMembershipSnapshotInWorker,
+  seedMovedWorkspaceMembershipInDb,
+  withWorkspaceMembershipWriteTransaction,
+} from '../auth/workspace-membership-native.js';
 import { OperationError } from '../operation-error.js';
 import { cancelSchedulerAdmissionEntry } from '../scheduler-records.js';
 import {
@@ -105,14 +116,20 @@ export function applyControlRecoveryTargetRegistration(
       coreDb: core,
       workspaceId,
       ownerUserId: input.targetOwnerId,
+      publish: false,
     });
     const now = new Date().toISOString();
-    for (const userId of new Set(
-      map!.accountMap.memberMappings.map((pair) => pair.targetAccountId)
-    )) {
-      if (userId === input.targetOwnerId) continue;
-      insertInitialWorkspaceMember(core, workspaceId, userId, now, 'move');
-    }
+    const targetMemberUserIds = [
+      ...new Set(map!.accountMap.memberMappings.map((pair) => pair.targetAccountId)),
+    ];
+    withWorkspaceMembershipWriteTransaction(core.dataRoot, workspaceId, 1, (wsSqlite) =>
+      seedMovedWorkspaceMembershipInDb(wsSqlite, {
+        workspaceId,
+        targetOwnerId: input.targetOwnerId,
+        targetMemberUserIds,
+        nowIso: now,
+      })
+    );
   } else {
     pauseWorkspaceRestoreScheduling(
       core,
@@ -191,14 +208,24 @@ function pauseWorkspaceRestoreScheduling(
 
 /** Selects the verified generation and records its original W1 result in one Core transaction. */
 export function publishWorkspaceW1InDb(
-  { sqlite }: CoreDb,
+  core: CoreDb,
   input: ControlWorkspaceRestorePublication
 ): void {
+  const { sqlite } = core;
   const { workspaceId, ownerId, generation, revision, requestId, inputHash, result, command, at } =
     input;
   const next = (generation ?? 0) + 1;
   if (!sqlite.inTransaction || !Number.isSafeInteger(next) || next < 1)
     throw new ControlProductPreconditionError();
+  if (!isCanonicalUserActive(core, ownerId)) throw new ControlProductPreconditionError();
+  const nextSnapshot = readWorkspaceMembershipSnapshotInWorker(core.dataRoot, workspaceId, next);
+  if (
+    !nextSnapshot?.members.some(
+      (member) => member.user_id === ownerId && member.status === 'active'
+    )
+  ) {
+    throw new ControlProductPreconditionError();
+  }
   verifyLifecycleGate({
     ownerModule: 'Workspace',
     object: 'Workspace',
@@ -209,28 +236,33 @@ export function publishWorkspaceW1InDb(
     versionEvidence: { kind: 'revision', expected: revision, actual: revision },
     liveAuthority: true,
   });
-  const updated = sqlite
-    .prepare(`UPDATE workspace_registry
-    SET lifecycle_state = 'active', active_db_generation = ?, revision = revision + 1, updated_at = ?
-    WHERE workspace_id = ? AND owner_user_id = ? AND lifecycle_state = 'restoring' AND revision = ?
-      AND active_db_generation IS ? AND status = 'active' AND delete_after = 0
-      AND EXISTS (SELECT 1 FROM users WHERE id = ? AND status = 'active')
-      AND EXISTS (SELECT 1 FROM workspace_members WHERE workspace_id = ? AND user_id = ? AND status = 'active')
-      AND (? <> 'workspace.initialize' OR NOT EXISTS (SELECT 1 FROM idempotency_requests WHERE request_key = ?))`)
-    .run(
-      next,
-      at,
-      workspaceId,
-      ownerId,
-      revision,
-      generation,
-      ownerId,
-      workspaceId,
-      ownerId,
-      command,
-      restoreInventoryKey(workspaceId)
-    );
+  const updated = core.db
+    .update(workspaceRegistry)
+    .set({
+      lifecycleState: 'active',
+      activeDbGeneration: next,
+      revision: sql`${workspaceRegistry.revision} + 1`,
+      updatedAt: at,
+    })
+    .where(
+      and(
+        eq(workspaceRegistry.workspaceId, workspaceId),
+        eq(workspaceRegistry.ownerUserId, ownerId),
+        eq(workspaceRegistry.lifecycleState, 'restoring'),
+        eq(workspaceRegistry.revision, revision),
+        generation === null
+          ? isNull(workspaceRegistry.activeDbGeneration)
+          : eq(workspaceRegistry.activeDbGeneration, generation),
+        eq(workspaceRegistry.status, 'active'),
+        eq(workspaceRegistry.deleteAfter, false),
+        command === 'workspace.initialize'
+          ? sql`NOT EXISTS (SELECT 1 FROM idempotency_requests WHERE request_key = ${restoreInventoryKey(workspaceId)})`
+          : sql`1 = 1`
+      )
+    )
+    .run();
   if (updated.changes !== 1) throw new ControlProductPreconditionError();
+  invalidateWorkspaceMembershipSnapshot(core.dataRoot, workspaceId);
   sqlite
     .prepare(`INSERT INTO idempotency_requests
     (request_key, command_name, request_id, scope_json, input_hash, response_kind, response_id, response_json, created_at, expires_at)
@@ -299,6 +331,17 @@ export function activateInitialWorkspaceInDb(
   if (!fact || fact.ownerId !== userId)
     throw new Error('Workspace is already owned by another user.');
   if (fact.generation !== null) return false;
+  // Seed initial owner membership in gen_1 Workspace DB via Identity P44 before W1 commits.
+  withWorkspaceMembershipWriteTransaction(core.dataRoot, workspaceId, 1, (wsSqlite) =>
+    admitWorkspaceMemberInWorkspaceDb(wsSqlite, {
+      workspaceId,
+      userId,
+      ownerUserId: userId,
+      invitationId: null,
+      nowIso: at,
+      allowRejoin: false,
+    })
+  );
   publishWorkspaceW1InDb(core, initialWorkspaceW1(workspaceId, userId, fact.revision, at));
   return true;
 }
@@ -309,7 +352,10 @@ export function applyWorkspaceRestorePublicationInDb(
   input: ControlWorkspaceRestorePublication
 ): void {
   assertControlProductWriter(core.sqlite);
-  if (input.generation === null) return publishWorkspaceW1InDb(core, input);
+  if (input.generation === null) {
+    publishWorkspaceW1InDb(core, input);
+    return;
+  }
   const current = readWorkspaceLifecycle(core.sqlite, input.workspaceId);
   if (
     !core.sqlite.inTransaction ||

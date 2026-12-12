@@ -1,12 +1,29 @@
 import type { verifyOpenKitAccessTokenRecord } from './access-token-verification.js';
+
+export { workspaceRegistry } from '../storage/schema/workspace-membership.js';
+export { isCanonicalUserActive } from './canonical-user-records.js';
 export {
-  acceptWorkspaceMemberInDb,
-  insertInitialWorkspaceMember,
-  recoverWorkspaceMemberInDb,
-  removeWorkspaceDeletionMembersInDb,
-  removeWorkspaceDeletionMembersSql,
-  tombstoneWorkspaceMemberInDb,
-} from './canonical-user-records.js';
+  hasRegisteredWorkspaceMembershipReader,
+  invalidateWorkspaceMembershipSnapshot,
+  listWorkspaceDeletionInvitationClosureRows,
+  listWorkspaceDeletionMembershipClosureRows,
+  primeWorkspaceMembershipSnapshot,
+  projectWorkspaceInvitationRow,
+  projectWorkspaceMemberRow,
+  registerWorkspaceMembershipReader,
+  registerWorkspaceMembershipWriter,
+  requireWorkspaceMembershipWriter,
+  resolveAllWorkspaceMembershipSnapshots,
+  resolveWorkspaceMembershipSnapshot,
+  runWithWorkspaceMembershipContext,
+  type WorkspaceInvitationRowData,
+  type WorkspaceMemberRowData,
+  type WorkspaceMembershipReadContext,
+  type WorkspaceMembershipReceiptInput,
+  type WorkspaceMembershipSnapshot,
+  type WorkspaceMembershipSyncReader,
+  type WorkspaceMembershipSyncWriter,
+} from './workspace-membership-context.js';
 
 /** P04: verifies a bearer at Entry without passing the database or token store. */
 export interface IdentityPort {

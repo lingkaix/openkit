@@ -304,6 +304,22 @@ export function openSupportedScopeReadOnlySqlite(
   return openOwnedSqlite(path, scope, { fileMustExist: true, readonly: true }, busyTimeoutMs);
 }
 
+/**
+ * Opens an admitted Workspace generation SQLite connection for Worker-only Identity operations.
+ * Read-only handles stay query-only; writable handles apply FULL durability through Database ownership.
+ */
+export function openWorkspaceGenerationSqliteForWorker(
+  path: string,
+  options: { readonly readonly: boolean; readonly busyTimeoutMs?: number }
+): Database.Database {
+  return openOwnedSqlite(
+    path,
+    'workspace',
+    { fileMustExist: true, readonly: options.readonly },
+    options.busyTimeoutMs ?? (options.readonly ? 5 : 5000)
+  );
+}
+
 /** Checks the exact shipped journal and schema on an already selected owner connection. */
 export function assertCurrentServerOwnerConnection(
   sqlite: Database.Database,

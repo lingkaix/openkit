@@ -1,0 +1,951 @@
+import { existsSync } from 'node:fs';
+import { join } from 'node:path';
+import type { WorkspaceInvitation, WorkspaceMember } from '@openkit/app-api-schemas';
+import { allocateEntityId, verifyObjectFactGate } from '@openkit/protocol';
+import type Database from 'better-sqlite3';
+import {
+  commitInSingleFileTransaction,
+  openWorkspaceGenerationSqliteForWorker,
+} from '../storage/lifecycle-commit-p03.js';
+import {
+  invalidateWorkspaceMembershipSnapshot,
+  primeWorkspaceMembershipSnapshot,
+  projectWorkspaceInvitationRow,
+  projectWorkspaceMemberRow,
+  registerWorkspaceMembershipReader,
+  registerWorkspaceMembershipWriter,
+  type WorkspaceInvitationRowData,
+  type WorkspaceMemberRowData,
+  type WorkspaceMembershipSnapshot,
+} from './workspace-membership-context.js';
+
+const INVITATION_LIFETIME_MS = 7 * 24 * 60 * 60 * 1000;
+
+interface CachedWorkspaceReader {
+  readonly generation: number;
+  readonly path: string;
+  readonly sqlite: Database.Database;
+}
+
+const workerReadHandles = new Map<string, CachedWorkspaceReader>();
+
+function readerKey(dataRoot: string, workspaceId: string): string {
+  return `${dataRoot}\0${workspaceId}`;
+}
+
+function generationDbPath(dataRoot: string, workspaceId: string, generation: number): string {
+  return join(
+    dataRoot,
+    'workspaces',
+    workspaceId,
+    'db',
+    `ws_${workspaceId}.gen_${generation}.sqlite`
+  );
+}
+
+/** Closes one or all cached Worker-thread read-only Workspace membership handles. */
+export function closeWorkspaceMembershipReaderHandle(dataRoot: string, workspaceId?: string): void {
+  if (workspaceId !== undefined) {
+    const key = readerKey(dataRoot, workspaceId);
+    const existing = workerReadHandles.get(key);
+    if (existing) {
+      if (existing.sqlite.open) existing.sqlite.close();
+      workerReadHandles.delete(key);
+    }
+    return;
+  }
+  const prefix = `${dataRoot}\0`;
+  for (const [key, entry] of workerReadHandles) {
+    if (!key.startsWith(prefix)) continue;
+    if (entry.sqlite.open) entry.sqlite.close();
+    workerReadHandles.delete(key);
+  }
+}
+
+function getOrOpenWorkerReadHandle(
+  dataRoot: string,
+  workspaceId: string,
+  generation: number
+): Database.Database | null {
+  const path = generationDbPath(dataRoot, workspaceId, generation);
+  const key = readerKey(dataRoot, workspaceId);
+  const cached = workerReadHandles.get(key);
+  if (cached) {
+    if (cached.generation === generation && cached.path === path && cached.sqlite.open) {
+      return cached.sqlite;
+    }
+    if (cached.sqlite.open) cached.sqlite.close();
+    workerReadHandles.delete(key);
+  }
+  if (!existsSync(path)) return null;
+  let sqlite: Database.Database;
+  try {
+    sqlite = openWorkspaceGenerationSqliteForWorker(path, { readonly: true, busyTimeoutMs: 5 });
+  } catch {
+    return null;
+  }
+  workerReadHandles.set(key, { generation, path, sqlite });
+  return sqlite;
+}
+
+/** Reads durable membership rows from an already open Workspace DB handle (closure/backup/Worker). */
+export function readWorkspaceMembershipRowsFromSqlite(
+  wsSqlite: Database.Database,
+  workspaceId: string
+): WorkspaceMemberRowData[] {
+  return wsSqlite
+    .prepare('SELECT * FROM workspace_members WHERE workspace_id = ? ORDER BY user_id')
+    .all(workspaceId) as WorkspaceMemberRowData[];
+}
+
+/** Reads durable invitation rows from an already open Workspace DB handle (closure/Worker). */
+export function readWorkspaceInvitationRowsFromSqlite(
+  wsSqlite: Database.Database,
+  workspaceId: string
+): WorkspaceInvitationRowData[] {
+  return wsSqlite
+    .prepare(
+      'SELECT * FROM workspace_invitations WHERE workspace_id = ? ORDER BY created_at DESC, invitation_id DESC'
+    )
+    .all(workspaceId) as WorkspaceInvitationRowData[];
+}
+
+/** Reads active member user ids from an open Workspace DB handle (backup/MOVE manifest). */
+export function listActiveWorkspaceMemberIdsFromSqlite(
+  wsSqlite: Database.Database,
+  workspaceId: string
+): string[] {
+  return wsSqlite
+    .prepare(
+      "SELECT user_id FROM workspace_members WHERE workspace_id = ? AND status = 'active' ORDER BY user_id"
+    )
+    .pluck()
+    .all(workspaceId) as string[];
+}
+
+/** Reads one Workspace generation's authoritative membership & invitation snapshot on the Worker thread. */
+export function readWorkspaceMembershipSnapshotInWorker(
+  dataRoot: string,
+  workspaceId: string,
+  generation: number
+): WorkspaceMembershipSnapshot | null {
+  const sqlite = getOrOpenWorkerReadHandle(dataRoot, workspaceId, generation);
+  if (!sqlite) return null;
+  try {
+    const members = readWorkspaceMembershipRowsFromSqlite(sqlite, workspaceId);
+    const invitations = readWorkspaceInvitationRowsFromSqlite(sqlite, workspaceId);
+    const snapshot: WorkspaceMembershipSnapshot = {
+      dataRoot,
+      workspaceId,
+      generation,
+      members,
+      invitations,
+    };
+    return snapshot;
+  } catch {
+    closeWorkspaceMembershipReaderHandle(dataRoot, workspaceId);
+    return null;
+  }
+}
+
+/** Scans all visible Workspace generations on the Worker thread in one bounded pass. */
+export function scanWorkspaceMembershipsInWorker(
+  coreSqlite: Database.Database,
+  dataRoot: string
+): WorkspaceMembershipSnapshot[] {
+  const rows = coreSqlite
+    .prepare(
+      `SELECT workspace_id AS workspaceId, active_db_generation AS generation
+       FROM workspace_registry
+       WHERE status = 'active' AND lifecycle_state IN ('active', 'archiving', 'archived')
+         AND active_db_generation IS NOT NULL
+       ORDER BY workspace_id`
+    )
+    .all() as Array<{ workspaceId: string; generation: number }>;
+  const snapshots: WorkspaceMembershipSnapshot[] = [];
+  for (const row of rows) {
+    const snap = readWorkspaceMembershipSnapshotInWorker(dataRoot, row.workspaceId, row.generation);
+    if (snap) snapshots.push(snap);
+  }
+  return snapshots;
+}
+
+/** Resolves one invitation's authoritative (workspaceId, inviteeUserId) across visible generations on Worker. */
+export function readInvitationLineageInWorker(
+  coreSqlite: Database.Database,
+  dataRoot: string,
+  invitationId: string
+): {
+  readonly workspaceId: string;
+  readonly inviteeUserId: string;
+  readonly generation: number;
+} | null {
+  const snapshots = scanWorkspaceMembershipsInWorker(coreSqlite, dataRoot);
+  for (const snapshot of snapshots) {
+    const found = snapshot.invitations.find((inv) => inv.invitation_id === invitationId);
+    if (found) {
+      return {
+        workspaceId: found.workspace_id,
+        inviteeUserId: found.invitee_user_id,
+        generation: snapshot.generation,
+      };
+    }
+  }
+  return null;
+}
+
+/** Opens the exact selected Workspace generation for one atomic FULL Identity write transaction. */
+export function withWorkspaceMembershipWriteTransaction<T>(
+  dataRoot: string,
+  workspaceId: string,
+  generation: number,
+  fn: (wsSqlite: Database.Database) => T
+): T {
+  const path = generationDbPath(dataRoot, workspaceId, generation);
+  if (!existsSync(path)) {
+    throw new Error('Workspace database generation is unavailable for membership write.');
+  }
+  const sqlite = openWorkspaceGenerationSqliteForWorker(path, {
+    readonly: false,
+    busyTimeoutMs: 5000,
+  });
+  try {
+    const result = commitInSingleFileTransaction(
+      sqlite,
+      () => ({ kind: 'proceed' as const, evidence: null }),
+      () => {},
+      () => fn(sqlite)
+    );
+    // Refresh in-process snapshot cache and invalidate any older Worker reader state.
+    const refreshed: WorkspaceMembershipSnapshot = {
+      dataRoot,
+      workspaceId,
+      generation,
+      members: readWorkspaceMembershipRowsFromSqlite(sqlite, workspaceId),
+      invitations: readWorkspaceInvitationRowsFromSqlite(sqlite, workspaceId),
+    };
+    invalidateWorkspaceMembershipSnapshot(dataRoot, workspaceId);
+    primeWorkspaceMembershipSnapshot(refreshed);
+    return result;
+  } finally {
+    sqlite.close();
+  }
+}
+
+export interface WorkspaceReceiptCommitInput {
+  readonly key: string;
+  readonly command: string;
+  readonly requestId: string;
+  readonly scopeJson: string;
+  readonly inputHash: string;
+  readonly responseKind: string;
+  readonly responseId: string;
+  readonly createdAt: string;
+  readonly expiresAt: string;
+}
+
+function recordWorkspaceCommandReceiptInDb(
+  wsSqlite: Database.Database,
+  receipt: WorkspaceReceiptCommitInput
+): void {
+  wsSqlite
+    .prepare(
+      `INSERT INTO idempotency_requests (
+        request_key, command_name, request_id, scope_json, input_hash,
+        response_kind, response_id, response_json, created_at, expires_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)
+      ON CONFLICT(request_key) DO NOTHING`
+    )
+    .run(
+      receipt.key,
+      receipt.command,
+      receipt.requestId,
+      receipt.scopeJson,
+      receipt.inputHash,
+      receipt.responseKind,
+      receipt.responseId,
+      receipt.createdAt,
+      receipt.expiresAt
+    );
+}
+
+/**
+ * Identity P04 Writer 2 (Member): admits a fresh member or re-admits a removed tombstone
+ * inside the caller's Workspace DB transaction with real state/revision gate verification.
+ */
+export function admitWorkspaceMemberInWorkspaceDb(
+  wsSqlite: Database.Database,
+  input: {
+    readonly workspaceId: string;
+    readonly userId: string;
+    readonly ownerUserId: string;
+    readonly invitationId: string | null;
+    readonly nowIso: string;
+    readonly allowRejoin: boolean;
+    readonly revokePendingInvites?: boolean;
+  }
+): { readonly member: WorkspaceMember; readonly changed: boolean } {
+  if (!wsSqlite.inTransaction) {
+    throw new Error('Workspace membership admission requires a Workspace DB transaction.');
+  }
+  const existing = wsSqlite
+    .prepare('SELECT * FROM workspace_members WHERE workspace_id = ? AND user_id = ?')
+    .get(input.workspaceId, input.userId) as WorkspaceMemberRowData | undefined;
+
+  if (input.revokePendingInvites) {
+    wsSqlite
+      .prepare(
+        `UPDATE workspace_invitations
+         SET status = 'revoked', revoked_at = ?, revision = revision + 1, updated_at = ?
+         WHERE workspace_id = ? AND invitee_user_id = ? AND status = 'pending'`
+      )
+      .run(input.nowIso, input.nowIso, input.workspaceId, input.userId);
+  }
+
+  if (!existing) {
+    verifyObjectFactGate({
+      ownerModule: 'Identity',
+      object: 'Membership',
+      originalKey: `${input.workspaceId}:${input.userId}`,
+      versionEvidence: { kind: 'initial', existingRowPresent: false },
+      liveAuthority: true,
+    });
+    wsSqlite
+      .prepare(
+        `INSERT INTO workspace_members (
+          workspace_id, user_id, status, invitation_id,
+          joined_at, removed_at, revision, created_at, updated_at
+        ) VALUES (?, ?, 'active', ?, ?, NULL, 1, ?, ?)`
+      )
+      .run(
+        input.workspaceId,
+        input.userId,
+        input.invitationId,
+        input.nowIso,
+        input.nowIso,
+        input.nowIso
+      );
+  } else if (existing.status === 'removed') {
+    if (!input.allowRejoin) {
+      throw new Error('Workspace owner membership has been removed.');
+    }
+    verifyObjectFactGate({
+      ownerModule: 'Identity',
+      object: 'Membership',
+      originalKey: `${input.workspaceId}:${input.userId}`,
+      versionEvidence: {
+        kind: 'revision',
+        expected: existing.revision,
+        actual: existing.revision,
+      },
+      liveAuthority: true,
+    });
+    const updated = wsSqlite
+      .prepare(
+        `UPDATE workspace_members
+         SET status = 'active',
+             invitation_id = ?,
+             removed_at = NULL,
+             revision = revision + 1,
+             updated_at = ?
+         WHERE workspace_id = ? AND user_id = ? AND status = 'removed' AND revision = ?`
+      )
+      .run(input.invitationId, input.nowIso, input.workspaceId, input.userId, existing.revision);
+    if (updated.changes !== 1) {
+      throw new Error('Workspace membership re-admission conflicted.');
+    }
+  } else {
+    return {
+      member: projectWorkspaceMemberRow(existing, input.ownerUserId),
+      changed: false,
+    };
+  }
+
+  const saved = wsSqlite
+    .prepare('SELECT * FROM workspace_members WHERE workspace_id = ? AND user_id = ?')
+    .get(input.workspaceId, input.userId) as WorkspaceMemberRowData | undefined;
+  if (!saved) {
+    throw new Error('Admitted Workspace membership row is missing.');
+  }
+  return { member: projectWorkspaceMemberRow(saved, input.ownerUserId), changed: true };
+}
+
+export type WorkspaceInvitationWriteResult =
+  | { readonly kind: 'created'; readonly invitation: WorkspaceInvitation }
+  | {
+      readonly kind: 'accepted';
+      readonly invitation: WorkspaceInvitation;
+      readonly member: WorkspaceMember;
+    }
+  | { readonly kind: 'declined'; readonly invitation: WorkspaceInvitation }
+  | { readonly kind: 'revoked'; readonly invitation: WorkspaceInvitation }
+  | { readonly kind: 'invitation_not_pending'; readonly invitation: WorkspaceInvitation }
+  | { readonly kind: 'revision_conflict'; readonly invitation: WorkspaceInvitation }
+  | { readonly kind: 'denied' };
+
+function classifyInvitationFailureInDb(
+  row: WorkspaceInvitationRowData | undefined,
+  expectedRevision: number,
+  now: Date
+): WorkspaceInvitationWriteResult {
+  if (!row) return { kind: 'denied' };
+  const invitation = projectWorkspaceInvitationRow(row, now);
+  if (invitation.effectiveStatus !== 'pending') {
+    return { kind: 'invitation_not_pending', invitation };
+  }
+  if (invitation.revision !== expectedRevision) {
+    return { kind: 'revision_conflict', invitation };
+  }
+  return { kind: 'denied' };
+}
+
+/**
+ * Identity P04 Writer 1 (Invite): handles create (atomic revoke-old + insert), accept
+ * (atomic invite + member + receipt), decline, and revoke inside one Workspace DB transaction.
+ */
+export function writeWorkspaceInvitationInWorkspaceDb(
+  wsSqlite: Database.Database,
+  input:
+    | {
+        readonly action: 'create';
+        readonly workspaceId: string;
+        readonly inviterUserId: string;
+        readonly inviteeUserId: string;
+        readonly now: Date;
+        readonly receipt?: Omit<WorkspaceReceiptCommitInput, 'responseId'>;
+      }
+    | {
+        readonly action: 'accept';
+        readonly workspaceId: string;
+        readonly ownerUserId: string;
+        readonly invitationId: string;
+        readonly inviteeUserId: string;
+        readonly expectedRevision: number;
+        readonly now: Date;
+        readonly receipt?: Omit<WorkspaceReceiptCommitInput, 'responseId'>;
+      }
+    | {
+        readonly action: 'decline';
+        readonly workspaceId: string;
+        readonly invitationId: string;
+        readonly inviteeUserId: string;
+        readonly expectedRevision: number;
+        readonly now: Date;
+        readonly receipt?: Omit<WorkspaceReceiptCommitInput, 'responseId'>;
+      }
+    | {
+        readonly action: 'revoke';
+        readonly workspaceId: string;
+        readonly invitationId: string;
+        readonly expectedRevision: number;
+        readonly now: Date;
+        readonly receipt?: Omit<WorkspaceReceiptCommitInput, 'responseId'>;
+      }
+): WorkspaceInvitationWriteResult {
+  if (!wsSqlite.inTransaction) {
+    throw new Error('Workspace invitation mutation requires a Workspace DB transaction.');
+  }
+  const nowIso = input.now.toISOString();
+
+  if (input.action === 'create') {
+    const existingMember = wsSqlite
+      .prepare('SELECT status FROM workspace_members WHERE workspace_id = ? AND user_id = ?')
+      .get(input.workspaceId, input.inviteeUserId) as { status: string } | undefined;
+    if (existingMember?.status === 'active') {
+      return { kind: 'denied' };
+    }
+    // Atomically revoke any prior pending invitation for the same invitee before inserting the new one.
+    wsSqlite
+      .prepare(
+        `UPDATE workspace_invitations
+         SET status = 'revoked', revoked_at = ?, revision = revision + 1, updated_at = ?
+         WHERE workspace_id = ? AND invitee_user_id = ? AND status = 'pending'`
+      )
+      .run(nowIso, nowIso, input.workspaceId, input.inviteeUserId);
+    const invitationId = allocateEntityId('inv');
+    verifyObjectFactGate({
+      ownerModule: 'Identity',
+      object: 'Membership',
+      originalKey: `${input.workspaceId}:${invitationId}`,
+      versionEvidence: { kind: 'initial', existingRowPresent: false },
+      liveAuthority: true,
+    });
+    const expiresAt = new Date(input.now.getTime() + INVITATION_LIFETIME_MS).toISOString();
+    wsSqlite
+      .prepare(
+        `INSERT INTO workspace_invitations (
+          invitation_id, workspace_id, invitee_user_id, inviter_user_id, status,
+          expires_at, accepted_at, declined_at, revoked_at, revision, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, 'pending', ?, NULL, NULL, NULL, 1, ?, ?)`
+      )
+      .run(
+        invitationId,
+        input.workspaceId,
+        input.inviteeUserId,
+        input.inviterUserId,
+        expiresAt,
+        nowIso,
+        nowIso
+      );
+    if (input.receipt) {
+      recordWorkspaceCommandReceiptInDb(wsSqlite, { ...input.receipt, responseId: invitationId });
+    }
+    const row = wsSqlite
+      .prepare('SELECT * FROM workspace_invitations WHERE invitation_id = ?')
+      .get(invitationId) as WorkspaceInvitationRowData;
+    return { kind: 'created', invitation: projectWorkspaceInvitationRow(row, input.now) };
+  }
+
+  if (input.action === 'accept') {
+    const existing = wsSqlite
+      .prepare(
+        'SELECT * FROM workspace_invitations WHERE invitation_id = ? AND workspace_id = ? AND invitee_user_id = ?'
+      )
+      .get(input.invitationId, input.workspaceId, input.inviteeUserId) as
+      | WorkspaceInvitationRowData
+      | undefined;
+    if (!existing) return { kind: 'denied' };
+    const projected = projectWorkspaceInvitationRow(existing, input.now);
+    if (projected.effectiveStatus !== 'pending' || existing.revision !== input.expectedRevision) {
+      return classifyInvitationFailureInDb(existing, input.expectedRevision, input.now);
+    }
+    verifyObjectFactGate({
+      ownerModule: 'Identity',
+      object: 'Membership',
+      originalKey: `${input.workspaceId}:${input.invitationId}`,
+      versionEvidence: {
+        kind: 'revision',
+        expected: input.expectedRevision,
+        actual: existing.revision,
+      },
+      liveAuthority: true,
+    });
+    const changed = wsSqlite
+      .prepare(
+        `UPDATE workspace_invitations
+         SET status = 'accepted', accepted_at = ?, revision = revision + 1, updated_at = ?
+         WHERE invitation_id = ? AND workspace_id = ? AND invitee_user_id = ?
+           AND status = 'pending' AND julianday(expires_at) > julianday(?) AND revision = ?`
+      )
+      .run(
+        nowIso,
+        nowIso,
+        input.invitationId,
+        input.workspaceId,
+        input.inviteeUserId,
+        nowIso,
+        input.expectedRevision
+      );
+    if (changed.changes !== 1) {
+      const latest = wsSqlite
+        .prepare('SELECT * FROM workspace_invitations WHERE invitation_id = ?')
+        .get(input.invitationId) as WorkspaceInvitationRowData | undefined;
+      return classifyInvitationFailureInDb(latest, input.expectedRevision, input.now);
+    }
+    const admitted = admitWorkspaceMemberInWorkspaceDb(wsSqlite, {
+      workspaceId: input.workspaceId,
+      userId: input.inviteeUserId,
+      ownerUserId: input.ownerUserId,
+      invitationId: input.invitationId,
+      nowIso,
+      allowRejoin: true,
+    });
+    if (input.receipt) {
+      recordWorkspaceCommandReceiptInDb(wsSqlite, {
+        ...input.receipt,
+        responseId: input.invitationId,
+      });
+    }
+    const row = wsSqlite
+      .prepare('SELECT * FROM workspace_invitations WHERE invitation_id = ?')
+      .get(input.invitationId) as WorkspaceInvitationRowData;
+    return {
+      kind: 'accepted',
+      invitation: projectWorkspaceInvitationRow(row, input.now),
+      member: admitted.member,
+    };
+  }
+
+  if (input.action === 'decline') {
+    const existing = wsSqlite
+      .prepare(
+        'SELECT * FROM workspace_invitations WHERE invitation_id = ? AND workspace_id = ? AND invitee_user_id = ?'
+      )
+      .get(input.invitationId, input.workspaceId, input.inviteeUserId) as
+      | WorkspaceInvitationRowData
+      | undefined;
+    if (!existing) return { kind: 'denied' };
+    const projected = projectWorkspaceInvitationRow(existing, input.now);
+    if (projected.effectiveStatus !== 'pending' || existing.revision !== input.expectedRevision) {
+      return classifyInvitationFailureInDb(existing, input.expectedRevision, input.now);
+    }
+    verifyObjectFactGate({
+      ownerModule: 'Identity',
+      object: 'Membership',
+      originalKey: `${input.workspaceId}:${input.invitationId}`,
+      versionEvidence: {
+        kind: 'revision',
+        expected: input.expectedRevision,
+        actual: existing.revision,
+      },
+      liveAuthority: true,
+    });
+    const changed = wsSqlite
+      .prepare(
+        `UPDATE workspace_invitations
+         SET status = 'declined', declined_at = ?, revision = revision + 1, updated_at = ?
+         WHERE invitation_id = ? AND workspace_id = ? AND invitee_user_id = ?
+           AND status = 'pending' AND julianday(expires_at) > julianday(?) AND revision = ?`
+      )
+      .run(
+        nowIso,
+        nowIso,
+        input.invitationId,
+        input.workspaceId,
+        input.inviteeUserId,
+        nowIso,
+        input.expectedRevision
+      );
+    if (changed.changes !== 1) {
+      return classifyInvitationFailureInDb(existing, input.expectedRevision, input.now);
+    }
+    if (input.receipt) {
+      recordWorkspaceCommandReceiptInDb(wsSqlite, {
+        ...input.receipt,
+        responseId: input.invitationId,
+      });
+    }
+    const row = wsSqlite
+      .prepare('SELECT * FROM workspace_invitations WHERE invitation_id = ?')
+      .get(input.invitationId) as WorkspaceInvitationRowData;
+    return { kind: 'declined', invitation: projectWorkspaceInvitationRow(row, input.now) };
+  }
+
+  // revoke
+  const existing = wsSqlite
+    .prepare('SELECT * FROM workspace_invitations WHERE invitation_id = ? AND workspace_id = ?')
+    .get(input.invitationId, input.workspaceId) as WorkspaceInvitationRowData | undefined;
+  if (!existing) return { kind: 'denied' };
+  const projected = projectWorkspaceInvitationRow(existing, input.now);
+  if (projected.effectiveStatus !== 'pending' || existing.revision !== input.expectedRevision) {
+    return classifyInvitationFailureInDb(existing, input.expectedRevision, input.now);
+  }
+  verifyObjectFactGate({
+    ownerModule: 'Identity',
+    object: 'Membership',
+    originalKey: `${input.workspaceId}:${input.invitationId}`,
+    versionEvidence: {
+      kind: 'revision',
+      expected: input.expectedRevision,
+      actual: existing.revision,
+    },
+    liveAuthority: true,
+  });
+  const changed = wsSqlite
+    .prepare(
+      `UPDATE workspace_invitations
+       SET status = 'revoked', revoked_at = ?, revision = revision + 1, updated_at = ?
+       WHERE invitation_id = ? AND workspace_id = ?
+         AND status = 'pending' AND julianday(expires_at) > julianday(?) AND revision = ?`
+    )
+    .run(nowIso, nowIso, input.invitationId, input.workspaceId, nowIso, input.expectedRevision);
+  if (changed.changes !== 1) {
+    return classifyInvitationFailureInDb(existing, input.expectedRevision, input.now);
+  }
+  if (input.receipt) {
+    recordWorkspaceCommandReceiptInDb(wsSqlite, {
+      ...input.receipt,
+      responseId: input.invitationId,
+    });
+  }
+  const row = wsSqlite
+    .prepare('SELECT * FROM workspace_invitations WHERE invitation_id = ?')
+    .get(input.invitationId) as WorkspaceInvitationRowData;
+  return { kind: 'revoked', invitation: projectWorkspaceInvitationRow(row, input.now) };
+}
+
+export type WorkspaceMemberRemoveResult =
+  | { readonly kind: 'removed'; readonly member: WorkspaceMember }
+  | { readonly kind: 'owner_transfer_required' }
+  | { readonly kind: 'revision_conflict'; readonly member: WorkspaceMember }
+  | { readonly kind: 'denied' };
+
+/**
+ * Identity P04 Writer 3 (Removal): tombstones one active non-owner member in Workspace DB
+ * with real revision gate verification and atomic optional Workspace receipt.
+ */
+export function removeWorkspaceMemberInWorkspaceDb(
+  wsSqlite: Database.Database,
+  input: {
+    readonly workspaceId: string;
+    readonly ownerUserId: string;
+    readonly memberUserId: string;
+    readonly expectedRevision: number;
+    readonly nowIso: string;
+    readonly receipt?: Omit<WorkspaceReceiptCommitInput, 'responseId'>;
+  }
+): WorkspaceMemberRemoveResult {
+  if (!wsSqlite.inTransaction) {
+    throw new Error('Workspace membership removal requires a Workspace DB transaction.');
+  }
+  if (input.memberUserId === input.ownerUserId) {
+    return { kind: 'owner_transfer_required' };
+  }
+  const existing = wsSqlite
+    .prepare('SELECT * FROM workspace_members WHERE workspace_id = ? AND user_id = ?')
+    .get(input.workspaceId, input.memberUserId) as WorkspaceMemberRowData | undefined;
+  if (!existing) return { kind: 'denied' };
+  if (existing.status === 'removed' || existing.revision !== input.expectedRevision) {
+    return {
+      kind: 'revision_conflict',
+      member: projectWorkspaceMemberRow(existing, input.ownerUserId),
+    };
+  }
+  verifyObjectFactGate({
+    ownerModule: 'Identity',
+    object: 'Membership',
+    originalKey: `${input.workspaceId}:${input.memberUserId}`,
+    versionEvidence: {
+      kind: 'revision',
+      expected: input.expectedRevision,
+      actual: existing.revision,
+    },
+    liveAuthority: true,
+  });
+  const changed = wsSqlite
+    .prepare(
+      `UPDATE workspace_members
+       SET status = 'removed', removed_at = ?, revision = revision + 1, updated_at = ?
+       WHERE workspace_id = ? AND user_id = ? AND status = 'active' AND revision = ?`
+    )
+    .run(input.nowIso, input.nowIso, input.workspaceId, input.memberUserId, input.expectedRevision);
+  if (changed.changes !== 1) {
+    const latest = wsSqlite
+      .prepare('SELECT * FROM workspace_members WHERE workspace_id = ? AND user_id = ?')
+      .get(input.workspaceId, input.memberUserId) as WorkspaceMemberRowData | undefined;
+    return latest
+      ? { kind: 'revision_conflict', member: projectWorkspaceMemberRow(latest, input.ownerUserId) }
+      : { kind: 'denied' };
+  }
+  if (input.receipt) {
+    recordWorkspaceCommandReceiptInDb(wsSqlite, {
+      ...input.receipt,
+      responseId: input.memberUserId,
+    });
+  }
+  const saved = wsSqlite
+    .prepare('SELECT * FROM workspace_members WHERE workspace_id = ? AND user_id = ?')
+    .get(input.workspaceId, input.memberUserId) as WorkspaceMemberRowData;
+  return { kind: 'removed', member: projectWorkspaceMemberRow(saved, input.ownerUserId) };
+}
+
+/**
+ * Same-deployment restore (W7 -> W1): projects current predecessor membership tombstones and
+ * invitation decisions onto the staged candidate DB so an older backup never resurrects removed
+ * members or revoked/expired invites.
+ */
+export function reconcileRestoredWorkspaceMembershipInDb(
+  candidateSqlite: Database.Database,
+  input: {
+    readonly workspaceId: string;
+    readonly ownerUserId: string;
+    readonly predecessorMembers: readonly WorkspaceMemberRowData[];
+    readonly predecessorInvitations: readonly WorkspaceInvitationRowData[];
+    readonly nowIso: string;
+  }
+): void {
+  const run = () => {
+    // 1. Reconcile invitations: predecessor terminal decisions and revocations take precedence;
+    // any stale pending invite from an older backup not still pending in predecessor is revoked.
+    const predecessorInviteById = new Map(
+      input.predecessorInvitations.map((inv) => [inv.invitation_id, inv])
+    );
+    const candidateInvites = readWorkspaceInvitationRowsFromSqlite(
+      candidateSqlite,
+      input.workspaceId
+    );
+    for (const inv of candidateInvites) {
+      const current = predecessorInviteById.get(inv.invitation_id);
+      if (!current && inv.status === 'pending') {
+        candidateSqlite
+          .prepare(
+            `UPDATE workspace_invitations
+             SET status = 'revoked', revoked_at = ?, revision = revision + 1, updated_at = ?
+             WHERE invitation_id = ? AND status = 'pending'`
+          )
+          .run(input.nowIso, input.nowIso, inv.invitation_id);
+      }
+    }
+    for (const pred of input.predecessorInvitations) {
+      candidateSqlite
+        .prepare(
+          `INSERT INTO workspace_invitations (
+            invitation_id, workspace_id, invitee_user_id, inviter_user_id, status,
+            expires_at, accepted_at, declined_at, revoked_at, revision, created_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          ON CONFLICT(invitation_id) DO UPDATE SET
+            status = excluded.status,
+            expires_at = excluded.expires_at,
+            accepted_at = excluded.accepted_at,
+            declined_at = excluded.declined_at,
+            revoked_at = excluded.revoked_at,
+            revision = MAX(workspace_invitations.revision, excluded.revision),
+            updated_at = excluded.updated_at`
+        )
+        .run(
+          pred.invitation_id,
+          pred.workspace_id,
+          pred.invitee_user_id,
+          pred.inviter_user_id,
+          pred.status,
+          pred.expires_at,
+          pred.accepted_at,
+          pred.declined_at,
+          pred.revoked_at,
+          pred.revision,
+          pred.created_at,
+          pred.updated_at
+        );
+    }
+
+    // 2. Reconcile members: predecessor authoritative roster & tombstones win over backup bytes.
+    const predecessorMemberByUser = new Map(input.predecessorMembers.map((m) => [m.user_id, m]));
+    const candidateMembers = readWorkspaceMembershipRowsFromSqlite(
+      candidateSqlite,
+      input.workspaceId
+    );
+    for (const m of candidateMembers) {
+      if (!predecessorMemberByUser.has(m.user_id) && m.status === 'active') {
+        removeWorkspaceMemberInWorkspaceDb(candidateSqlite, {
+          workspaceId: input.workspaceId,
+          ownerUserId: input.ownerUserId,
+          memberUserId: m.user_id,
+          expectedRevision: m.revision,
+          nowIso: input.nowIso,
+        });
+      }
+    }
+    for (const pred of input.predecessorMembers) {
+      candidateSqlite
+        .prepare(
+          `INSERT INTO workspace_members (
+            workspace_id, user_id, status, invitation_id,
+            joined_at, removed_at, revision, created_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+          ON CONFLICT(workspace_id, user_id) DO UPDATE SET
+            status = excluded.status,
+            invitation_id = excluded.invitation_id,
+            removed_at = excluded.removed_at,
+            revision = MAX(workspace_members.revision, excluded.revision),
+            updated_at = excluded.updated_at`
+        )
+        .run(
+          pred.workspace_id,
+          pred.user_id,
+          pred.status,
+          pred.invitation_id,
+          pred.joined_at,
+          pred.removed_at,
+          pred.revision,
+          pred.created_at,
+          pred.updated_at
+        );
+    }
+    // Verify current Core owner is active in the candidate generation before W1.
+    const ownerRow = candidateSqlite
+      .prepare('SELECT status FROM workspace_members WHERE workspace_id = ? AND user_id = ?')
+      .get(input.workspaceId, input.ownerUserId) as { status: string } | undefined;
+    if (ownerRow?.status !== 'active') {
+      throw new Error('Restored Workspace candidate lacks an active current owner membership.');
+    }
+  };
+  if (candidateSqlite.inTransaction) {
+    run();
+  } else {
+    candidateSqlite.transaction(run).immediate();
+  }
+}
+
+/**
+ * Cross-deployment MOVE (move-in): strips all source members/invitations from the staged candidate,
+ * seeds only explicit 1:1 mapped active target owner + members via P04, and verifies the staged roster.
+ */
+export function seedMovedWorkspaceMembershipInDb(
+  candidateSqlite: Database.Database,
+  input: {
+    readonly workspaceId: string;
+    readonly targetOwnerId: string;
+    readonly targetMemberUserIds: readonly string[];
+    readonly nowIso: string;
+  }
+): void {
+  const expectedMembers = [...new Set([input.targetOwnerId, ...input.targetMemberUserIds])].sort();
+  const run = () => {
+    // Source members and pending invitations from the source deployment cannot take effect on target.
+    candidateSqlite.exec('DROP TRIGGER IF EXISTS workspace_member_tombstone_delete_guard');
+    candidateSqlite
+      .prepare('DELETE FROM workspace_members WHERE workspace_id = ?')
+      .run(input.workspaceId);
+    candidateSqlite
+      .prepare('DELETE FROM workspace_invitations WHERE workspace_id = ?')
+      .run(input.workspaceId);
+    candidateSqlite.exec(`CREATE TRIGGER workspace_member_tombstone_delete_guard
+      BEFORE DELETE ON workspace_members
+      BEGIN SELECT RAISE(ABORT, 'workspace_member_tombstone_required'); END`);
+
+    for (const userId of expectedMembers) {
+      admitWorkspaceMemberInWorkspaceDb(candidateSqlite, {
+        workspaceId: input.workspaceId,
+        userId,
+        ownerUserId: input.targetOwnerId,
+        invitationId: null,
+        nowIso: input.nowIso,
+        allowRejoin: false,
+      });
+    }
+    const actualMembers = listActiveWorkspaceMemberIdsFromSqlite(
+      candidateSqlite,
+      input.workspaceId
+    );
+    if (
+      actualMembers.length !== expectedMembers.length ||
+      actualMembers.some((id, idx) => id !== expectedMembers[idx])
+    ) {
+      throw new Error('Staged MOVE Workspace roster does not match explicit target mapping.');
+    }
+  };
+  if (candidateSqlite.inTransaction) {
+    run();
+  } else {
+    candidateSqlite.transaction(run).immediate();
+  }
+}
+
+let workerRegistered = false;
+
+/** Registers the Worker-thread generation-keyed membership reader and writer (idempotent). */
+export function registerWorkspaceMembershipNativeWorker(): void {
+  if (workerRegistered) return;
+  workerRegistered = true;
+  registerWorkspaceMembershipReader({
+    readWorkspaceSnapshot: readWorkspaceMembershipSnapshotInWorker,
+    closeHandle: closeWorkspaceMembershipReaderHandle,
+  });
+  registerWorkspaceMembershipWriter({
+    writeInvitation: (dataRoot, generation, input) =>
+      withWorkspaceMembershipWriteTransaction(dataRoot, input.workspaceId, generation, (wsSqlite) =>
+        writeWorkspaceInvitationInWorkspaceDb(wsSqlite, input)
+      ),
+    admitMember: (dataRoot, generation, input) =>
+      withWorkspaceMembershipWriteTransaction(dataRoot, input.workspaceId, generation, (wsSqlite) =>
+        admitWorkspaceMemberInWorkspaceDb(wsSqlite, input)
+      ),
+    removeMember: (dataRoot, generation, input) =>
+      withWorkspaceMembershipWriteTransaction(dataRoot, input.workspaceId, generation, (wsSqlite) =>
+        removeWorkspaceMemberInWorkspaceDb(wsSqlite, input)
+      ),
+  });
+}
+
+// Auto-register the Worker-thread generation-keyed reader and writer whenever this Worker-only module loads.
+registerWorkspaceMembershipNativeWorker();

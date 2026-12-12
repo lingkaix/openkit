@@ -1,6 +1,5 @@
 import { isDeepStrictEqual } from 'node:util';
 import { AuthorizedWorkspaceSummarySchema } from '@openkit/app-api-schemas';
-import { verifyObjectFactGate } from '@openkit/protocol';
 import { recordServerAuditEvent } from '../audit-events.js';
 import {
   currentWorkspaceAuthority,
@@ -11,6 +10,10 @@ import {
   requireAdministratorOperation,
 } from '../auth/operation-authorizer.js';
 import { applyControlUserDisable } from '../auth/user-disable-native.js';
+import { registerWorkspaceMembershipNativeWorker } from '../auth/workspace-membership-native.js';
+
+registerWorkspaceMembershipNativeWorker();
+
 import { commandRequestKey, quickChatWorkspaceIdForUser } from '../lib/store.js';
 import { IdempotencyKeyConflictError, OperationError } from '../operation-error.js';
 import { readAuditEventRowV1 } from '../policy/retained-records-v1.js';
@@ -350,6 +353,16 @@ export function applyControlCoreSharing(
       'membership.manage',
       true
     );
+  const workspaceReceipt = {
+    key: receipt.key,
+    command: receipt.command,
+    requestId: receipt.requestId,
+    scopeJson: JSON.stringify(expectedScope),
+    inputHash: receipt.inputHash,
+    responseKind: receipt.responseKind,
+    createdAt: receipt.createdAt,
+    expiresAt: receipt.expiresAt,
+  };
   let result: Exclude<ControlCoreSharingResult, { kind: 'user' | 'retirement' }>;
   switch (command) {
     case 'workspace.invitation.create': {
@@ -360,6 +373,7 @@ export function applyControlCoreSharing(
         authorization: authorization(input.workspaceId),
         workspaceId: input.workspaceId,
         inviteeEmail: input.request.inviteeEmail,
+        workspaceReceipt,
       });
       if (created.kind !== 'created') return domainFailure(created);
       const invitation = created.invitation;
@@ -421,6 +435,7 @@ export function applyControlCoreSharing(
           workspaceId: current.workspaceId,
           inviteeUserId: current.inviteeUserId,
           expectedRevision: input.request.expectedRevision,
+          workspaceReceipt,
         });
       } else if (command === 'workspace.invitation.decline')
         transitioned = declineWorkspaceInvitation({
@@ -429,6 +444,7 @@ export function applyControlCoreSharing(
           workspaceId: current.workspaceId,
           inviteeUserId: current.inviteeUserId,
           expectedRevision: input.request.expectedRevision,
+          workspaceReceipt,
         });
       else
         transitioned = revokeWorkspaceInvitation({
@@ -438,6 +454,7 @@ export function applyControlCoreSharing(
           actorUserId: actorId,
           authorization: authorization(input.workspaceId),
           expectedRevision: input.request.expectedRevision,
+          workspaceReceipt,
         });
       if (
         transitioned.kind !== 'accepted' &&
@@ -491,6 +508,7 @@ export function applyControlCoreSharing(
               workspaceId: input.workspaceId,
               memberUserId: input.memberUserId,
               expectedRevision: input.request.expectedRevision,
+              workspaceReceipt,
             })
           : removeWorkspaceMember({
               coreDb: db,
@@ -499,6 +517,7 @@ export function applyControlCoreSharing(
               actorUserId: actorId,
               authorization: authorization(input.workspaceId),
               expectedRevision: input.request.expectedRevision,
+              workspaceReceipt,
             });
       if (changed.kind !== 'removed') return domainFailure(changed);
       audit(db, {
@@ -598,32 +617,6 @@ export function applyControlCoreSharing(
         : result.kind === 'workspace'
           ? result.value.workspace.id
           : result.value.workspaceId;
-  // r17 (Identity / Membership, A5 Workspace generation authority): gate Membership commit inside Core transaction.
-  const membershipWorkspaceId =
-    'workspaceId' in input && typeof input.workspaceId === 'string'
-      ? input.workspaceId
-      : result.kind === 'invitation'
-        ? result.value.workspaceId
-        : result.kind === 'workspace'
-          ? result.value.workspace.id
-          : result.kind === 'recovery'
-            ? result.value.workspaceId
-            : null;
-  if (membershipWorkspaceId) {
-    const registry = getWorkspaceRegistryFact(db, membershipWorkspaceId);
-    const revision = registry?.registryRevision ?? 1;
-    verifyObjectFactGate({
-      ownerModule: 'Identity',
-      object: 'Membership',
-      originalKey: `${membershipWorkspaceId}:${id}`,
-      versionEvidence: {
-        kind: 'revision',
-        expected: revision,
-        actual: revision,
-      },
-      liveAuthority: true,
-    });
-  }
   recordControlCommandRequestRecordInDb(db, {
     ...receipt,
     scope: expectedScope,

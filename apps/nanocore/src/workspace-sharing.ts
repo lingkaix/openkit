@@ -5,20 +5,18 @@ import type {
   WorkspaceRegistryStatus,
 } from '@openkit/app-api-schemas';
 import type { PolicyDecision } from '@openkit/policy-kernel';
-import { allocateEntityId } from '@openkit/protocol';
 import { isCanonicalUserActive } from './auth/canonical-user-records.js';
 import {
-  acceptWorkspaceMemberInDb,
-  insertInitialWorkspaceMember,
-  recoverWorkspaceMemberInDb,
-  removeWorkspaceDeletionMembersInDb,
-  removeWorkspaceDeletionMembersSql,
-  tombstoneWorkspaceMemberInDb,
+  invalidateWorkspaceMembershipSnapshot,
+  projectWorkspaceInvitationRow,
+  projectWorkspaceMemberRow,
+  requireWorkspaceMembershipWriter,
+  resolveAllWorkspaceMembershipSnapshots,
+  resolveWorkspaceMembershipSnapshot,
+  type WorkspaceMembershipReceiptInput,
 } from './auth/identity-port.js';
-export { insertInitialWorkspaceMember, removeWorkspaceDeletionMembersSql };
 import { type CoreDb, invalidateWorkspaceLifecycleProjection } from './storage/db.js';
-
-const INVITATION_LIFETIME_MS = 7 * 24 * 60 * 60 * 1000;
+import { readWorkspaceLifecycle } from './storage/lifecycle-commit-p03.js';
 
 /** Core-only Workspace registry facts that do not expose Workspace content. */
 export interface WorkspaceRegistryFact {
@@ -44,7 +42,7 @@ export interface AuthorizedWorkspaceRegistryFact extends WorkspaceRegistryFact {
   membershipRevision: number;
 }
 
-/** Input shared by Core-owned Workspace lifecycle mutations. */
+/** Input shared by Workspace sharing/lifecycle mutations. */
 interface WorkspaceMutationInput {
   /** Open Core database already inside the command transaction. */
   coreDb: CoreDb;
@@ -52,6 +50,8 @@ interface WorkspaceMutationInput {
   workspaceId: string;
   /** Current time override for deterministic tests. */
   now?: Date;
+  /** Optional command receipt committed atomically inside the Workspace DB transaction. */
+  workspaceReceipt?: WorkspaceMembershipReceiptInput;
 }
 
 /** Input for creating one registered-user invitation. */
@@ -179,72 +179,48 @@ export type RecoverWorkspaceAccessResult =
   | { kind: 'revision_conflict'; recovery: WorkspaceAccessRecoveryState }
   | { kind: 'workspace_access_denied' };
 
-/** Raw invitation columns read from Core SQLite. */
-interface WorkspaceInvitationRow {
-  invitation_id: string;
-  workspace_id: string;
-  invitee_user_id: string;
-  inviter_user_id: string;
-  status: 'pending' | 'accepted' | 'declined' | 'revoked';
-  expires_at: string;
-  accepted_at: string | null;
-  declined_at: string | null;
-  revoked_at: string | null;
-  revision: number;
-  created_at: string;
-  updated_at: string;
+/** Resolves the exact admitted Workspace generation for active non-deleted Workspaces. */
+function resolveVisibleGeneration(coreDb: CoreDb, workspaceId: string): number | null {
+  const fact = readWorkspaceLifecycle(coreDb.sqlite, workspaceId);
+  if (!fact || fact.state === 'deleted' || fact.state === 'restoring' || fact.generation === null) {
+    return null;
+  }
+  return fact.generation;
 }
 
-/** Raw membership and owner columns read from Core SQLite. */
-interface WorkspaceMemberRow {
-  workspace_id: string;
-  user_id: string;
-  status: 'active' | 'removed';
-  invitation_id: string | null;
-  joined_at: string;
-  removed_at: string | null;
-  revision: number;
-  created_at: string;
-  updated_at: string;
-  owner_user_id: string;
+/** Lists active non-deleted Workspaces with their selected generation for Identity P04 scans. */
+function listVisibleWorkspaceGenerations(
+  coreDb: CoreDb
+): Array<{ readonly workspaceId: string; readonly generation: number }> {
+  const result: Array<{ readonly workspaceId: string; readonly generation: number }> = [];
+  for (const workspaceId of listActiveWorkspaceIds(coreDb)) {
+    const generation = resolveVisibleGeneration(coreDb, workspaceId);
+    if (generation !== null) {
+      result.push({ workspaceId, generation });
+    }
+  }
+  return result;
 }
 
 /**
  * Lists Core registry facts for the caller's currently authorized Workspace set.
- *
- * @param coreDb Core database containing registry and membership authority.
- * @param userId Active canonical caller user id.
- * @returns Stable Workspace-id-ordered registry and membership facts.
  */
 export function listAuthorizedWorkspaceRegistryFacts(
   coreDb: CoreDb,
   userId: string
 ): AuthorizedWorkspaceRegistryFact[] {
-  // ponytail: the authorized set is intentionally small; use one joined query only if measured.
   return listActiveWorkspaceIdsForActor(coreDb, userId).flatMap((workspaceId) => {
-    const row = coreDb.sqlite
-      .prepare(
-        `SELECT registry.owner_user_id, registry.revision AS registry_revision,
-                member.revision AS membership_revision
-         FROM workspace_registry AS registry
-         INNER JOIN workspace_members AS member
-           ON member.workspace_id = registry.workspace_id
-          AND member.user_id = ?
-          AND member.status = 'active'
-         WHERE registry.workspace_id = ? AND registry.status = 'active'`
-      )
-      .get(userId, workspaceId) as
-      | { membership_revision: number; owner_user_id: string; registry_revision: number }
-      | undefined;
+    const registry = getWorkspaceRegistryFact(coreDb, workspaceId);
+    const member = getWorkspaceMember(coreDb, workspaceId, userId);
     const membershipRelation = resolveWorkspaceMembershipRelation(coreDb, workspaceId, userId);
-    return row && membershipRelation
+    return registry && member && member.status === 'active' && membershipRelation
       ? [
           {
             workspaceId,
-            ownerUserId: row.owner_user_id,
-            isOwner: row.owner_user_id === userId,
-            registryRevision: row.registry_revision,
-            membershipRevision: row.membership_revision,
+            ownerUserId: registry.ownerUserId,
+            isOwner: registry.ownerUserId === userId,
+            registryRevision: registry.registryRevision,
+            membershipRevision: member.revision,
           },
         ]
       : [];
@@ -252,58 +228,47 @@ export function listAuthorizedWorkspaceRegistryFacts(
 }
 
 /**
- * Lists every durable membership tombstone and active membership for one Workspace.
- *
- * @param coreDb Core database containing membership authority.
- * @param workspaceId Stable Workspace identifier already authorized by the caller.
- * @returns Stable user-id-ordered safe membership projections.
+ * Lists every durable membership tombstone and active membership for one Workspace from Workspace DB.
  */
 export function listWorkspaceMembers(coreDb: CoreDb, workspaceId: string): WorkspaceMember[] {
-  return (
-    coreDb.sqlite
-      .prepare(
-        `SELECT member.*, registry.owner_user_id
-         FROM workspace_members AS member
-         INNER JOIN workspace_registry AS registry
-           ON registry.workspace_id = member.workspace_id
-         WHERE member.workspace_id = ?
-         ORDER BY member.user_id`
-      )
-      .all(workspaceId) as WorkspaceMemberRow[]
-  ).map(projectMember);
+  const registry = getWorkspaceRegistryLifecycleFact(coreDb, workspaceId);
+  if (!registry) return [];
+  const generation = resolveVisibleGeneration(coreDb, workspaceId);
+  const snapshot = resolveWorkspaceMembershipSnapshot(coreDb.dataRoot, workspaceId, generation);
+  if (!snapshot) return [];
+  return [...snapshot.members]
+    .sort((a, b) => (a.user_id < b.user_id ? -1 : a.user_id > b.user_id ? 1 : 0))
+    .map((row) => projectWorkspaceMemberRow(row, registry.ownerUserId));
 }
 
 /**
- * Lists every durable invitation for one member-authorized Workspace.
- *
- * @param coreDb Core database containing invitation authority.
- * @param workspaceId Stable Workspace identifier already authorized by the caller.
- * @param now Current time used only for effective expiry projection.
- * @returns Newest-first safe invitation projections.
+ * Lists every durable invitation for one member-authorized Workspace from Workspace DB.
  */
 export function listWorkspaceInvitations(
   coreDb: CoreDb,
   workspaceId: string,
   now = new Date()
 ): WorkspaceInvitation[] {
-  return (
-    coreDb.sqlite
-      .prepare(
-        `SELECT * FROM workspace_invitations
-         WHERE workspace_id = ?
-         ORDER BY created_at DESC, invitation_id DESC`
-      )
-      .all(workspaceId) as WorkspaceInvitationRow[]
-  ).map((row) => projectInvitation(row, now));
+  const generation = resolveVisibleGeneration(coreDb, workspaceId);
+  const snapshot = resolveWorkspaceMembershipSnapshot(coreDb.dataRoot, workspaceId, generation);
+  if (!snapshot) return [];
+  return [...snapshot.invitations]
+    .sort((a, b) =>
+      a.created_at !== b.created_at
+        ? a.created_at > b.created_at
+          ? -1
+          : 1
+        : a.invitation_id > b.invitation_id
+          ? -1
+          : a.invitation_id < b.invitation_id
+            ? 1
+            : 0
+    )
+    .map((row) => projectWorkspaceInvitationRow(row, now));
 }
 
 /**
  * Lists invitations bound to one authenticated canonical user without requiring membership.
- *
- * @param coreDb Core database containing invitation authority.
- * @param userId Active canonical invitee user id.
- * @param now Current time used only for effective expiry projection.
- * @returns Newest-first safe invitation projections, or an empty list for an inactive user.
  */
 export function listMyWorkspaceInvitations(
   coreDb: CoreDb,
@@ -313,28 +278,30 @@ export function listMyWorkspaceInvitations(
   if (!isCanonicalUserActive(coreDb, userId)) {
     return [];
   }
-  return (
-    coreDb.sqlite
-      .prepare(
-        `SELECT invitation.*
-         FROM workspace_invitations AS invitation
-         INNER JOIN workspace_registry AS registry
-           ON registry.workspace_id = invitation.workspace_id
-         WHERE invitation.invitee_user_id = ? AND registry.status = 'active'
-           AND registry.lifecycle_state <> 'deleted'
-         ORDER BY invitation.created_at DESC, invitation.invitation_id DESC`
-      )
-      .all(userId) as WorkspaceInvitationRow[]
-  ).map((row) => projectInvitation(row, now));
+  const snapshots = resolveAllWorkspaceMembershipSnapshots(
+    coreDb.dataRoot,
+    listVisibleWorkspaceGenerations(coreDb)
+  );
+  const rows = snapshots.flatMap((snapshot) =>
+    snapshot.invitations.filter((inv) => inv.invitee_user_id === userId)
+  );
+  return rows
+    .sort((a, b) =>
+      a.created_at !== b.created_at
+        ? a.created_at > b.created_at
+          ? -1
+          : 1
+        : a.invitation_id > b.invitation_id
+          ? -1
+          : a.invitation_id < b.invitation_id
+            ? 1
+            : 0
+    )
+    .map((row) => projectWorkspaceInvitationRow(row, now));
 }
 
 /**
  * Reads the only administrator-safe Workspace recovery projection.
- *
- * @param coreDb Core database containing recovery authority.
- * @param workspaceId Stable Workspace identifier.
- * @param administratorUserId Active canonical administrator user id.
- * @returns Safe recovery facts, or null without revealing a missing Workspace or inactive user.
  */
 export function getWorkspaceAccessRecoveryState(
   coreDb: CoreDb,
@@ -357,19 +324,21 @@ export function getWorkspaceAccessRecoveryState(
   };
 }
 
+const WORKSPACE_SHARING_ACCESS_DENIED = { kind: 'workspace_access_denied' } as const;
+
 /**
- * Creates one fixed-seven-day registered-user invitation inside the caller's Core transaction.
- *
- * @param input Initiating member, target and Workspace facts.
- * @returns Created invitation or a product-safe closed denial.
- * @throws Error when called outside an outer Core transaction.
+ * Creates one fixed-seven-day registered-user invitation in the selected Workspace DB via Identity P04.
  */
 export function createWorkspaceInvitation(
   input: CreateWorkspaceInvitationInput
 ): CreateWorkspaceInvitationResult {
   requireOuterTransaction(input.coreDb);
   if (input.authorization?.effect !== 'allow') {
-    return { kind: 'workspace_access_denied' };
+    return WORKSPACE_SHARING_ACCESS_DENIED;
+  }
+  const generation = resolveVisibleGeneration(input.coreDb, input.workspaceId);
+  if (generation === null) {
+    return WORKSPACE_SHARING_ACCESS_DENIED;
   }
   const normalizedEmail = input.inviteeEmail.trim().toLowerCase();
   const candidates = input.coreDb.sqlite
@@ -386,211 +355,184 @@ export function createWorkspaceInvitation(
     return { kind: 'invitee_unavailable' };
   }
   const now = input.now ?? new Date();
-  const nowIso = now.toISOString();
-  input.coreDb.sqlite
-    .prepare(
-      `UPDATE workspace_invitations
-       SET status = 'revoked', revoked_at = ?, revision = revision + 1, updated_at = ?
-       WHERE workspace_id = ? AND invitee_user_id = ? AND status = 'pending'`
-    )
-    .run(nowIso, nowIso, input.workspaceId, inviteeUserId);
-  const invitationId = allocateEntityId('inv');
-  input.coreDb.sqlite
-    .prepare(
-      `INSERT INTO workspace_invitations (
-        invitation_id, workspace_id, invitee_user_id, inviter_user_id,
-        status, expires_at, accepted_at, declined_at, revoked_at, revision, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, 'pending', ?, NULL, NULL, NULL, 1, ?, ?)`
-    )
-    .run(
-      invitationId,
-      input.workspaceId,
+  const created = requireWorkspaceMembershipWriter().writeInvitation(
+    input.coreDb.dataRoot,
+    generation,
+    {
+      action: 'create',
+      workspaceId: input.workspaceId,
+      inviterUserId: input.inviterUserId,
       inviteeUserId,
-      input.inviterUserId,
-      new Date(now.getTime() + INVITATION_LIFETIME_MS).toISOString(),
-      nowIso,
-      nowIso
-    );
-  return { kind: 'created', invitation: requireInvitation(input.coreDb, invitationId, now) };
+      now,
+      ...(input.workspaceReceipt ? { receipt: input.workspaceReceipt } : {}),
+    }
+  );
+  if (created.kind !== 'created') {
+    return { kind: 'invitee_unavailable' };
+  }
+  return { kind: 'created', invitation: created.invitation };
 }
 
 /**
- * Accepts one exact pending unexpired invitation and admits or reactivates its member.
- *
- * @param input Bound invitee and expected invitation revision.
- * @returns Accepted records or a terminal, stale, or non-enumerating denial.
- * @throws Error when called outside an outer Core transaction.
+ * Accepts one exact pending unexpired invitation and admits or reactivates its member in Workspace DB.
  */
 export function acceptWorkspaceInvitation(
   input: InviteeInvitationTransitionInput
 ): WorkspaceInvitationTransitionResult {
   requireOuterTransaction(input.coreDb);
   if (!isCanonicalUserActive(input.coreDb, input.inviteeUserId)) {
-    return { kind: 'workspace_access_denied' };
+    return WORKSPACE_SHARING_ACCESS_DENIED;
+  }
+  const registry = getWorkspaceRegistryFact(input.coreDb, input.workspaceId);
+  const generation = resolveVisibleGeneration(input.coreDb, input.workspaceId);
+  if (!registry || generation === null) {
+    return WORKSPACE_SHARING_ACCESS_DENIED;
   }
   const now = input.now ?? new Date();
-  const nowIso = now.toISOString();
-  const changed = input.coreDb.sqlite
-    .prepare(
-      `UPDATE workspace_invitations
-       SET status = 'accepted', accepted_at = ?, revision = revision + 1, updated_at = ?
-       WHERE invitation_id = ? AND invitee_user_id = ? AND status = 'pending'
-         AND julianday(expires_at) > julianday(?) AND revision = ?
-         AND EXISTS (
-           SELECT 1 FROM workspace_registry
-           WHERE workspace_id = workspace_invitations.workspace_id
-             AND status = 'active' AND lifecycle_state <> 'deleted'
-         )`
-    )
-    .run(nowIso, nowIso, input.invitationId, input.inviteeUserId, nowIso, input.expectedRevision);
-  if (changed.changes === 0) {
-    return classifyInvitationFailure(
-      readInvitationForInvitee(input.coreDb, input.invitationId, input.inviteeUserId),
-      input.expectedRevision,
-      now
-    );
-  }
-  const invitation = requireInvitation(input.coreDb, input.invitationId, now);
-  acceptWorkspaceMemberInDb(
-    input.coreDb,
-    invitation.workspaceId,
-    input.inviteeUserId,
-    input.invitationId,
-    nowIso
+  const res = requireWorkspaceMembershipWriter().writeInvitation(
+    input.coreDb.dataRoot,
+    generation,
+    {
+      action: 'accept',
+      workspaceId: input.workspaceId,
+      ownerUserId: registry.ownerUserId,
+      invitationId: input.invitationId,
+      inviteeUserId: input.inviteeUserId,
+      expectedRevision: input.expectedRevision,
+      now,
+      ...(input.workspaceReceipt ? { receipt: input.workspaceReceipt } : {}),
+    }
   );
-  const member = getWorkspaceMember(input.coreDb, invitation.workspaceId, input.inviteeUserId);
-  if (!member) {
-    throw new Error('Accepted invitation did not produce an active membership.');
-  }
-  return { kind: 'accepted', invitation, member };
+  if (res.kind === 'created' || res.kind === 'denied') return WORKSPACE_SHARING_ACCESS_DENIED;
+  return res;
 }
 
 /**
- * Declines one exact pending unexpired invitation for its bound active invitee.
- *
- * @param input Bound invitee and expected invitation revision.
- * @returns Declined invitation or a terminal, stale, or non-enumerating denial.
- * @throws Error when called outside an outer Core transaction.
+ * Declines one exact pending unexpired invitation in Workspace DB.
  */
 export function declineWorkspaceInvitation(
   input: InviteeInvitationTransitionInput
 ): WorkspaceInvitationTransitionResult {
   requireOuterTransaction(input.coreDb);
   if (!isCanonicalUserActive(input.coreDb, input.inviteeUserId)) {
-    return { kind: 'workspace_access_denied' };
+    return WORKSPACE_SHARING_ACCESS_DENIED;
+  }
+  const registry = getWorkspaceRegistryFact(input.coreDb, input.workspaceId);
+  const generation = resolveVisibleGeneration(input.coreDb, input.workspaceId);
+  if (!registry || generation === null) {
+    return WORKSPACE_SHARING_ACCESS_DENIED;
   }
   const now = input.now ?? new Date();
-  const nowIso = now.toISOString();
-  const changed = input.coreDb.sqlite
-    .prepare(
-      `UPDATE workspace_invitations
-       SET status = 'declined', declined_at = ?, revision = revision + 1, updated_at = ?
-       WHERE invitation_id = ? AND invitee_user_id = ? AND status = 'pending'
-         AND julianday(expires_at) > julianday(?) AND revision = ?`
-    )
-    .run(nowIso, nowIso, input.invitationId, input.inviteeUserId, nowIso, input.expectedRevision);
-  if (changed.changes === 0) {
-    return classifyInvitationFailure(
-      readInvitationForInvitee(input.coreDb, input.invitationId, input.inviteeUserId),
-      input.expectedRevision,
-      now
-    );
-  }
-  return { kind: 'declined', invitation: requireInvitation(input.coreDb, input.invitationId, now) };
+  const res = requireWorkspaceMembershipWriter().writeInvitation(
+    input.coreDb.dataRoot,
+    generation,
+    {
+      action: 'decline',
+      workspaceId: input.workspaceId,
+      invitationId: input.invitationId,
+      inviteeUserId: input.inviteeUserId,
+      expectedRevision: input.expectedRevision,
+      now,
+      ...(input.workspaceReceipt ? { receipt: input.workspaceReceipt } : {}),
+    }
+  );
+  if (res.kind === 'created' || res.kind === 'denied') return WORKSPACE_SHARING_ACCESS_DENIED;
+  return res;
 }
 
 /**
- * Revokes one exact pending unexpired invitation for its active Workspace owner.
- *
- * @param input Owner, Workspace, invitation, and expected revision facts.
- * @returns Revoked invitation or a terminal, stale, or non-enumerating denial.
- * @throws Error when called outside an outer Core transaction.
+ * Revokes one exact pending unexpired invitation in Workspace DB.
  */
 export function revokeWorkspaceInvitation(
   input: RevokeWorkspaceInvitationInput
 ): WorkspaceInvitationTransitionResult {
   requireOuterTransaction(input.coreDb);
   if (input.authorization?.effect !== 'allow') {
-    return { kind: 'workspace_access_denied' };
+    return WORKSPACE_SHARING_ACCESS_DENIED;
+  }
+  const generation = resolveVisibleGeneration(input.coreDb, input.workspaceId);
+  if (generation === null) {
+    return WORKSPACE_SHARING_ACCESS_DENIED;
   }
   const now = input.now ?? new Date();
-  const nowIso = now.toISOString();
-  const changed = input.coreDb.sqlite
-    .prepare(
-      `UPDATE workspace_invitations
-       SET status = 'revoked', revoked_at = ?, revision = revision + 1, updated_at = ?
-       WHERE invitation_id = ? AND workspace_id = ? AND status = 'pending'
-         AND julianday(expires_at) > julianday(?) AND revision = ?`
-    )
-    .run(nowIso, nowIso, input.invitationId, input.workspaceId, nowIso, input.expectedRevision);
-  if (changed.changes === 0) {
-    return classifyInvitationFailure(
-      readInvitationForWorkspace(input.coreDb, input.invitationId, input.workspaceId),
-      input.expectedRevision,
-      now
-    );
-  }
-  return { kind: 'revoked', invitation: requireInvitation(input.coreDb, input.invitationId, now) };
+  const res = requireWorkspaceMembershipWriter().writeInvitation(
+    input.coreDb.dataRoot,
+    generation,
+    {
+      action: 'revoke',
+      workspaceId: input.workspaceId,
+      invitationId: input.invitationId,
+      expectedRevision: input.expectedRevision,
+      now,
+      ...(input.workspaceReceipt ? { receipt: input.workspaceReceipt } : {}),
+    }
+  );
+  if (res.kind === 'created' || res.kind === 'denied') return WORKSPACE_SHARING_ACCESS_DENIED;
+  return res;
 }
 
 /**
- * Tombstones one active non-owner membership using its exact revision.
- *
- * @param input Initiating member, target and expected revision facts.
- * @returns Removed member or a closed denial/conflict.
- * @throws Error when called outside an outer Core transaction.
+ * Removes one active non-owner member in Workspace DB while retaining their tombstone row.
  */
 export function removeWorkspaceMember(
   input: RemoveWorkspaceMemberInput
 ): WorkspaceMemberMutationResult {
   requireOuterTransaction(input.coreDb);
   const registry = getWorkspaceRegistryFact(input.coreDb, input.workspaceId);
-  if (!registry || input.authorization?.effect !== 'allow') {
-    return { kind: 'workspace_access_denied' };
+  const generation = resolveVisibleGeneration(input.coreDb, input.workspaceId);
+  if (!registry || generation === null || input.authorization?.effect !== 'allow') {
+    return WORKSPACE_SHARING_ACCESS_DENIED;
   }
-  if (input.memberUserId === registry.ownerUserId) {
-    return { kind: 'owner_transfer_required' };
-  }
-  return tombstoneMember(input, input.memberUserId);
+  const res = requireWorkspaceMembershipWriter().removeMember(input.coreDb.dataRoot, generation, {
+    workspaceId: input.workspaceId,
+    ownerUserId: registry.ownerUserId,
+    memberUserId: input.memberUserId,
+    expectedRevision: input.expectedRevision,
+    nowIso: (input.now ?? new Date()).toISOString(),
+    ...(input.workspaceReceipt ? { receipt: input.workspaceReceipt } : {}),
+  });
+  return res.kind === 'denied' ? WORKSPACE_SHARING_ACCESS_DENIED : res;
 }
 
 /**
- * Tombstones the active non-owner member membership of the current caller.
- *
- * @param input Caller membership and expected revision facts.
- * @returns Removed member or an owner, access, or revision denial.
- * @throws Error when called outside an outer Core transaction.
+ * Removes the calling active non-owner member in Workspace DB while retaining their tombstone row.
  */
 export function leaveWorkspace(input: LeaveWorkspaceInput): WorkspaceMemberMutationResult {
   requireOuterTransaction(input.coreDb);
   const registry = getWorkspaceRegistryFact(input.coreDb, input.workspaceId);
-  const member = getWorkspaceMember(input.coreDb, input.workspaceId, input.memberUserId);
-  if (!registry || !member) {
-    return { kind: 'workspace_access_denied' };
+  const generation = resolveVisibleGeneration(input.coreDb, input.workspaceId);
+  if (
+    !registry ||
+    generation === null ||
+    !isCanonicalUserActive(input.coreDb, input.memberUserId)
+  ) {
+    return WORKSPACE_SHARING_ACCESS_DENIED;
   }
-  if (registry.ownerUserId === input.memberUserId) {
-    return { kind: 'owner_transfer_required' };
-  }
-  if (member.status === 'removed' || member.revision !== input.expectedRevision) {
-    return { kind: 'revision_conflict', member };
-  }
-  const role = resolveWorkspaceMembershipRelation(
+  const relation = resolveWorkspaceMembershipRelation(
     input.coreDb,
     input.workspaceId,
     input.memberUserId
   );
-  if (!role) {
-    return { kind: 'workspace_access_denied' };
+  if (!relation) {
+    const member = getWorkspaceMember(input.coreDb, input.workspaceId, input.memberUserId);
+    return member && (member.status === 'removed' || member.revision !== input.expectedRevision)
+      ? { kind: 'revision_conflict', member }
+      : WORKSPACE_SHARING_ACCESS_DENIED;
   }
-  return tombstoneMember(input, input.memberUserId);
+  const res = requireWorkspaceMembershipWriter().removeMember(input.coreDb.dataRoot, generation, {
+    workspaceId: input.workspaceId,
+    ownerUserId: registry.ownerUserId,
+    memberUserId: input.memberUserId,
+    expectedRevision: input.expectedRevision,
+    nowIso: (input.now ?? new Date()).toISOString(),
+    ...(input.workspaceReceipt ? { receipt: input.workspaceReceipt } : {}),
+  });
+  return res.kind === 'denied' ? WORKSPACE_SHARING_ACCESS_DENIED : res;
 }
 
 /**
- * Transfers ownership to one active member while preserving both memberships.
- *
- * @param input Initiating member, target member, and expected registry revision.
- * @returns Updated registry fact or a closed access/revision denial.
- * @throws Error when called outside an outer Core transaction or if a fenced update is contradicted.
+ * Transfers ownership to one active member (L0 order: prove active member in Workspace DB -> CAS Core owner/revision).
+ * Serialized with member removal under the Workspace exclusive gate.
  */
 export function transferWorkspaceOwnership(
   input: TransferWorkspaceOwnershipInput
@@ -598,7 +540,7 @@ export function transferWorkspaceOwnership(
   requireOuterTransaction(input.coreDb);
   const registry = getWorkspaceRegistryFact(input.coreDb, input.workspaceId);
   if (!registry || input.authorization?.effect !== 'allow') {
-    return { kind: 'workspace_access_denied' };
+    return WORKSPACE_SHARING_ACCESS_DENIED;
   }
   const target = getWorkspaceMember(input.coreDb, input.workspaceId, input.targetUserId);
   if (
@@ -606,7 +548,7 @@ export function transferWorkspaceOwnership(
     target.status !== 'active' ||
     !isCanonicalUserActive(input.coreDb, input.targetUserId)
   ) {
-    return { kind: 'workspace_access_denied' };
+    return WORKSPACE_SHARING_ACCESS_DENIED;
   }
   if (registry.registryRevision !== input.expectedRegistryRevision) {
     return { kind: 'revision_conflict', registry };
@@ -637,37 +579,36 @@ export function transferWorkspaceOwnership(
   if (changed.changes !== 1) {
     throw new Error('Fenced Workspace ownership transfer was contradicted.');
   }
+  invalidateWorkspaceMembershipSnapshot(input.coreDb.dataRoot, input.workspaceId);
   return { kind: 'transferred', registry: requireRegistryFact(input.coreDb, input.workspaceId) };
 }
 
 /**
- * Applies one of the two bounded administrator recovery actions using registry CAS.
- *
- * @param input Administrator, action, Workspace, and expected revision facts.
- * @returns Safe recovery state or a closed access/revision denial.
- * @throws Error when called outside an outer Core transaction or if a fenced update is contradicted.
+ * Applies one of the two bounded administrator recovery actions (L0 order: admit admin in Workspace DB -> CAS Core registry).
  */
 export function recoverWorkspaceAccess(
   input: RecoverWorkspaceAccessInput
 ): RecoverWorkspaceAccessResult {
   requireOuterTransaction(input.coreDb);
   if (!isCanonicalUserActive(input.coreDb, input.administratorUserId)) {
-    return { kind: 'workspace_access_denied' };
+    return WORKSPACE_SHARING_ACCESS_DENIED;
   }
+  const generation = resolveVisibleGeneration(input.coreDb, input.workspaceId);
   const recovery = getWorkspaceAccessRecoveryState(
     input.coreDb,
     input.workspaceId,
     input.administratorUserId
   );
-  if (!recovery) {
-    return { kind: 'workspace_access_denied' };
+  if (!recovery || generation === null) {
+    return WORKSPACE_SHARING_ACCESS_DENIED;
   }
   if (recovery.registryRevision !== input.expectedRegistryRevision) {
     return { kind: 'revision_conflict', recovery };
   }
   const alreadyRecovered =
     input.action === 'transfer-ownership-to-self'
-      ? recovery.ownerUserId === input.administratorUserId
+      ? recovery.ownerUserId === input.administratorUserId &&
+        recovery.administratorMembershipStatus === 'active'
       : recovery.administratorMembershipStatus === 'active';
   if (alreadyRecovered) {
     return { kind: 'unchanged', recovery };
@@ -679,18 +620,21 @@ export function recoverWorkspaceAccess(
     };
   }
   const nowIso = (input.now ?? new Date()).toISOString();
-  input.coreDb.sqlite
-    .prepare(
-      `UPDATE workspace_invitations
-       SET status = 'revoked', revoked_at = ?, revision = revision + 1, updated_at = ?
-       WHERE workspace_id = ? AND invitee_user_id = ? AND status = 'pending'`
-    )
-    .run(nowIso, nowIso, input.workspaceId, input.administratorUserId);
-  recoverWorkspaceMemberInDb(input.coreDb, input.workspaceId, input.administratorUserId, nowIso);
   const ownerUserId =
     input.action === 'transfer-ownership-to-self'
       ? input.administratorUserId
       : recovery.ownerUserId;
+  // L0 step 1: admit/restore admin membership and revoke pending admin invites in Workspace DB first.
+  requireWorkspaceMembershipWriter().admitMember(input.coreDb.dataRoot, generation, {
+    workspaceId: input.workspaceId,
+    userId: input.administratorUserId,
+    ownerUserId,
+    invitationId: null,
+    nowIso,
+    allowRejoin: true,
+    revokePendingInvites: true,
+  });
+  // L0 step 2: CAS Core workspace_registry owner & revision while holding the Workspace exclusive gate.
   const changed = input.coreDb.sqlite
     .prepare(
       `UPDATE workspace_registry
@@ -727,12 +671,7 @@ function fenceRegistry(coreDb: CoreDb, workspaceId: string, expectedRevision: nu
   );
 }
 
-/**
- * Retires one exact active registry without changing owner, memberships, data or runtime fences.
- * @param input Verified registry identity/revision under the native command's outer Core transaction.
- * @returns The retained terminal registry fact.
- * @throws When the exact active registry changed; no content store or Workspace database is consulted.
- */
+/** Retires one exact active registry without changing owner, memberships, data or runtime fences. */
 export function retireQuarantinedWorkspaceRegistry(input: {
   readonly coreDb: CoreDb;
   readonly workspaceId: string;
@@ -748,6 +687,7 @@ export function retireQuarantinedWorkspaceRegistry(input: {
     .run(new Date().toISOString(), input.workspaceId, input.expectedRegistryRevision);
   if (changed.changes !== 1) throw new Error('Workspace retirement registry transition changed.');
   invalidateWorkspaceLifecycleProjection(input.coreDb.dataRoot, input.workspaceId);
+  invalidateWorkspaceMembershipSnapshot(input.coreDb.dataRoot, input.workspaceId);
   return requireWorkspaceRegistryLifecycleFact(input.coreDb, input.workspaceId);
 }
 
@@ -759,18 +699,11 @@ export function beginWorkspaceDeletion(
   const registry = getWorkspaceRegistryLifecycleFact(input.coreDb, input.workspaceId);
   if (
     !registry ||
-    !getWorkspaceRegistryFact(input.coreDb, input.workspaceId) ||
     registry.status !== 'active' ||
     registry.ownerUserId !== input.originalOwnerUserId ||
-    registry.registryRevision !== input.expectedRegistryRevision ||
-    !isCanonicalUserActive(input.coreDb, input.originalOwnerUserId) ||
-    resolveWorkspaceMembershipRelation(
-      input.coreDb,
-      input.workspaceId,
-      input.originalOwnerUserId
-    ) !== 'owner'
+    registry.registryRevision !== input.expectedRegistryRevision
   ) {
-    throw new Error('Workspace deletion active-owner predicate failed.');
+    throw new Error('Workspace deletion registry predicate failed.');
   }
   const nowIso = (input.now ?? new Date()).toISOString();
   const changed = input.coreDb.sqlite
@@ -784,15 +717,11 @@ export function beginWorkspaceDeletion(
     throw new Error('Workspace deletion registry transition was contradicted.');
   }
   invalidateWorkspaceLifecycleProjection(input.coreDb.dataRoot, input.workspaceId);
+  invalidateWorkspaceMembershipSnapshot(input.coreDb.dataRoot, input.workspaceId);
   return requireWorkspaceRegistryLifecycleFact(input.coreDb, input.workspaceId);
 }
 
-/** Closes pending invitations at the terminal deletion commit. */
-export const revokeWorkspaceDeletionInvitationsSql = `UPDATE workspace_invitations
-       SET status = 'revoked', revoked_at = ?, revision = revision + 1, updated_at = ?
-       WHERE workspace_id = ? AND status = 'pending'`;
-
-/** Completes one exact deleting registry and its Core membership and invitation tombstones. */
+/** Completes one exact deleting registry in Core (§4 order: Workspace DB file is reaped after W8). */
 export function completeWorkspaceDeletion(
   input: CompleteWorkspaceDeletionInput
 ): WorkspaceRegistryLifecycleFact {
@@ -807,15 +736,6 @@ export function completeWorkspaceDeletion(
     throw new Error('Workspace deletion terminal registry predicate failed.');
   }
   const nowIso = (input.now ?? new Date()).toISOString();
-  removeWorkspaceDeletionMembersInDb(
-    input.coreDb,
-    input.workspaceId,
-    input.originalOwnerUserId,
-    nowIso
-  );
-  input.coreDb.sqlite
-    .prepare(revokeWorkspaceDeletionInvitationsSql)
-    .run(nowIso, nowIso, input.workspaceId);
   const changed = input.coreDb.sqlite
     .prepare(
       `UPDATE workspace_registry
@@ -827,10 +747,11 @@ export function completeWorkspaceDeletion(
     throw new Error('Workspace deletion terminal registry transition was contradicted.');
   }
   invalidateWorkspaceLifecycleProjection(input.coreDb.dataRoot, input.workspaceId);
+  invalidateWorkspaceMembershipSnapshot(input.coreDb.dataRoot, input.workspaceId);
   return requireWorkspaceRegistryLifecycleFact(input.coreDb, input.workspaceId);
 }
 
-/** Reactivates only the exact deleted registry; removed members and invitations remain tombstones. */
+/** Reactivates only the exact deleted registry. */
 export function recoverDeletedWorkspaceRegistry(input: {
   readonly coreDb: CoreDb;
   readonly workspaceId: string;
@@ -852,6 +773,7 @@ export function recoverDeletedWorkspaceRegistry(input: {
     );
   if (changed.changes !== 1) throw new Error('Deleted Workspace recovery registry changed.');
   invalidateWorkspaceLifecycleProjection(input.coreDb.dataRoot, input.workspaceId);
+  invalidateWorkspaceMembershipSnapshot(input.coreDb.dataRoot, input.workspaceId);
   return requireWorkspaceRegistryLifecycleFact(input.coreDb, input.workspaceId);
 }
 
@@ -872,7 +794,10 @@ export function insertInitialWorkspaceRegistry(
        ON CONFLICT(workspace_id) DO NOTHING`
     )
     .run(workspaceId, ownerUserId, now, now);
-  if (inserted.changes) invalidateWorkspaceLifecycleProjection(core.dataRoot, workspaceId);
+  if (inserted.changes) {
+    invalidateWorkspaceLifecycleProjection(core.dataRoot, workspaceId);
+    invalidateWorkspaceMembershipSnapshot(core.dataRoot, workspaceId);
+  }
 }
 
 /** Reads one Workspace registry row in any current lifecycle state. */
@@ -914,13 +839,7 @@ function requireWorkspaceRegistryLifecycleFact(
   return registry;
 }
 
-/**
- * Reads one active registry row without any Workspace content.
- *
- * @param coreDb Core database containing registry authority.
- * @param workspaceId Stable Workspace identifier from an already authorized owner or receipt.
- * @returns Safe registry fact, or null when no active registry row exists.
- */
+/** Reads one active registry row without any Workspace content. */
 export function getWorkspaceRegistryFact(
   coreDb: CoreDb,
   workspaceId: string
@@ -943,189 +862,46 @@ export function getWorkspaceRegistryFact(
     : null;
 }
 
-/** Reads one required active registry row after a successful transition. */
 function requireRegistryFact(coreDb: CoreDb, workspaceId: string): WorkspaceRegistryFact {
   const registry = getWorkspaceRegistryFact(coreDb, workspaceId);
   if (!registry) {
-    throw new Error('Successful Workspace sharing transition lost its registry row.');
+    throw new Error('Successful Workspace registry transition lost its active row.');
   }
   return registry;
 }
 
-/** Reads one invitation visible to its bound invitee. */
-function readInvitationForInvitee(
-  coreDb: CoreDb,
-  invitationId: string,
-  inviteeUserId: string
-): WorkspaceInvitationRow | undefined {
-  return coreDb.sqlite
-    .prepare('SELECT * FROM workspace_invitations WHERE invitation_id = ? AND invitee_user_id = ?')
-    .get(invitationId, inviteeUserId) as WorkspaceInvitationRow | undefined;
-}
-
-/** Reads one invitation visible inside its exact Workspace. */
-function readInvitationForWorkspace(
-  coreDb: CoreDb,
-  invitationId: string,
-  workspaceId: string
-): WorkspaceInvitationRow | undefined {
-  return coreDb.sqlite
-    .prepare('SELECT * FROM workspace_invitations WHERE invitation_id = ? AND workspace_id = ?')
-    .get(invitationId, workspaceId) as WorkspaceInvitationRow | undefined;
-}
-
-/** Reads and projects one required invitation after a successful transition. */
-function requireInvitation(coreDb: CoreDb, invitationId: string, now: Date): WorkspaceInvitation {
-  const invitation = getWorkspaceInvitation(coreDb, invitationId, now);
-  if (!invitation) {
-    throw new Error('Successful Workspace invitation transition lost its authority row.');
-  }
-  return invitation;
-}
-
-/**
- * Reads one safe invitation projection for an already authorized owner or command receipt.
- *
- * @param coreDb Core database containing invitation authority.
- * @param invitationId Stable invitation identifier.
- * @param now Current time used only for effective expiry projection.
- * @returns Safe invitation projection, or null when absent.
- */
+/** Reads one safe invitation projection from the selected Workspace DB via Identity P04. */
 export function getWorkspaceInvitation(
   coreDb: CoreDb,
   invitationId: string,
   now = new Date()
 ): WorkspaceInvitation | null {
-  const row = coreDb.sqlite
-    .prepare('SELECT * FROM workspace_invitations WHERE invitation_id = ?')
-    .get(invitationId) as WorkspaceInvitationRow | undefined;
-  return row ? projectInvitation(row, now) : null;
+  const snapshots = resolveAllWorkspaceMembershipSnapshots(
+    coreDb.dataRoot,
+    listVisibleWorkspaceGenerations(coreDb)
+  );
+  for (const snapshot of snapshots) {
+    const found = snapshot.invitations.find((inv) => inv.invitation_id === invitationId);
+    if (found) return projectWorkspaceInvitationRow(found, now);
+  }
+  return null;
 }
 
-/** Projects durable invitation state plus deadline-derived effective expiry. */
-function projectInvitation(row: WorkspaceInvitationRow, now: Date): WorkspaceInvitation {
-  const expiresAt = Date.parse(row.expires_at);
-  const effectiveStatus =
-    row.status === 'pending' && (!Number.isFinite(expiresAt) || expiresAt <= now.getTime())
-      ? 'expired'
-      : row.status;
-  return {
-    invitationId: row.invitation_id,
-    workspaceId: row.workspace_id,
-    inviteeUserId: row.invitee_user_id,
-    inviterUserId: row.inviter_user_id,
-    effectiveStatus,
-    expiresAt: row.expires_at,
-    acceptedAt: row.accepted_at,
-    declinedAt: row.declined_at,
-    revokedAt: row.revoked_at,
-    revision: row.revision,
-    createdAt: row.created_at,
-    updatedAt: row.updated_at,
-  } as WorkspaceInvitation;
-}
-
-/** Applies the specified terminal-before-stale invitation failure precedence. */
-function classifyInvitationFailure(
-  row: WorkspaceInvitationRow | undefined,
-  expectedRevision: number,
-  now: Date
-): WorkspaceInvitationTransitionResult {
-  if (!row) {
-    return { kind: 'workspace_access_denied' };
-  }
-  const invitation = projectInvitation(row, now);
-  if (invitation.effectiveStatus !== 'pending') {
-    return { kind: 'invitation_not_pending', invitation };
-  }
-  if (invitation.revision !== expectedRevision) {
-    return { kind: 'revision_conflict', invitation };
-  }
-  return { kind: 'workspace_access_denied' };
-}
-
-/**
- * Reads one membership with its registry-derived effective role.
- *
- * @param coreDb Core database containing membership authority.
- * @param workspaceId Stable Workspace identifier from an already authorized owner or receipt.
- * @param userId Stable member user identifier.
- * @returns Safe membership projection, or null when absent.
- */
+/** Reads one membership with its registry-derived effective role from Workspace DB via Identity P04. */
 export function getWorkspaceMember(
   coreDb: CoreDb,
   workspaceId: string,
   userId: string
 ): WorkspaceMember | null {
-  const row = coreDb.sqlite
-    .prepare(
-      `SELECT member.*, registry.owner_user_id
-       FROM workspace_members AS member
-       INNER JOIN workspace_registry AS registry ON registry.workspace_id = member.workspace_id
-       WHERE member.workspace_id = ? AND member.user_id = ?`
-    )
-    .get(workspaceId, userId) as WorkspaceMemberRow | undefined;
-  return row ? projectMember(row) : null;
+  const registry = getWorkspaceRegistryLifecycleFact(coreDb, workspaceId);
+  if (!registry) return null;
+  const generation = resolveVisibleGeneration(coreDb, workspaceId);
+  const snapshot = resolveWorkspaceMembershipSnapshot(coreDb.dataRoot, workspaceId, generation);
+  if (!snapshot) return null;
+  const row = snapshot.members.find((m) => m.user_id === userId);
+  return row ? projectWorkspaceMemberRow(row, registry.ownerUserId) : null;
 }
 
-/** Reads one required membership after a successful transition. */
-function requireMember(coreDb: CoreDb, workspaceId: string, userId: string): WorkspaceMember {
-  const member = getWorkspaceMember(coreDb, workspaceId, userId);
-  if (!member) {
-    throw new Error('Successful Workspace membership transition lost its authority row.');
-  }
-  return member;
-}
-
-/** Projects one membership row into the closed public variant. */
-function projectMember(row: WorkspaceMemberRow): WorkspaceMember {
-  return {
-    workspaceId: row.workspace_id,
-    userId: row.user_id,
-    status: row.status,
-    isOwner: row.status === 'active' && row.user_id === row.owner_user_id,
-    invitationId: row.invitation_id,
-    joinedAt: row.joined_at,
-    removedAt: row.removed_at,
-    revision: row.revision,
-    createdAt: row.created_at,
-    updatedAt: row.updated_at,
-  } as WorkspaceMember;
-}
-
-/** Classifies an unchanged membership without reviving a missing or removed edge. */
-function classifyMemberFailure(
-  member: WorkspaceMember | null,
-  expectedRevision: number
-): WorkspaceMemberMutationResult {
-  return member && (member.status === 'removed' || member.revision !== expectedRevision)
-    ? { kind: 'revision_conflict', member }
-    : { kind: 'workspace_access_denied' };
-}
-
-/** Applies the shared removed-tombstone transition for owner removal and member leave. */
-function tombstoneMember(
-  input: WorkspaceMutationInput & { expectedRevision: number },
-  memberUserId: string
-): WorkspaceMemberMutationResult {
-  const nowIso = (input.now ?? new Date()).toISOString();
-  const changes = tombstoneWorkspaceMemberInDb(
-    input.coreDb,
-    input.workspaceId,
-    memberUserId,
-    input.expectedRevision,
-    nowIso
-  );
-  if (changes === 0) {
-    return classifyMemberFailure(
-      getWorkspaceMember(input.coreDb, input.workspaceId, memberUserId),
-      input.expectedRevision
-    );
-  }
-  return { kind: 'removed', member: requireMember(input.coreDb, input.workspaceId, memberUserId) };
-}
-
-/** Reads one required safe recovery state after a successful transition. */
 function requireRecoveryState(
   coreDb: CoreDb,
   workspaceId: string,
@@ -1142,57 +918,33 @@ function requireRecoveryState(
 export type WorkspaceMembershipRelation = 'owner' | 'member';
 
 /**
- * Resolves one actor's ownership relationship from the active Workspace registry and membership rows.
- *
- * @param coreDb Core database containing Workspace identity facts.
- * @param workspaceId Canonical Workspace identifier.
- * @param userId Canonical actor user identifier.
- * @returns Ownership relationship, or null when the facts are missing, inactive, or contradictory.
+ * Resolves one actor's ownership relationship from active canonical user, active Workspace registry,
+ * admitted generation, AND active caller + owner rows in the selected Workspace DB.
+ * Never grants access solely because owner_user_id === userId.
  */
 export function resolveWorkspaceMembershipRelation(
   coreDb: CoreDb,
   workspaceId: string,
   userId: string
 ): WorkspaceMembershipRelation | null {
-  const row = coreDb.sqlite
-    .prepare(
-      `SELECT
-         registry.owner_user_id,
-         registry.status AS registry_status,
-         actor_user.status AS actor_status,
-         member.status AS member_status,
-         owner_member.status AS owner_member_status
-       FROM workspace_registry AS registry
-       INNER JOIN users AS actor_user
-         ON actor_user.id = ?
-       LEFT JOIN workspace_members AS member
-         ON member.workspace_id = registry.workspace_id
-        AND member.user_id = actor_user.id
-       LEFT JOIN workspace_members AS owner_member
-         ON owner_member.workspace_id = registry.workspace_id
-        AND owner_member.user_id = registry.owner_user_id
-       WHERE registry.workspace_id = ? AND registry.lifecycle_state <> 'deleted'`
-    )
-    .get(userId, workspaceId) as
-    | {
-        actor_status: string;
-        member_status: string | null;
-        owner_member_status: string | null;
-        owner_user_id: string;
-        registry_status: string;
-      }
-    | undefined;
-
-  if (
-    !row ||
-    row.actor_status !== 'active' ||
-    row.registry_status !== 'active' ||
-    row.member_status !== 'active' ||
-    row.owner_member_status !== 'active'
-  ) {
+  if (!isCanonicalUserActive(coreDb, userId)) {
     return null;
   }
-  return row.owner_user_id === userId ? 'owner' : 'member';
+  const registry = getWorkspaceRegistryFact(coreDb, workspaceId);
+  if (!registry) {
+    return null;
+  }
+  const generation = resolveVisibleGeneration(coreDb, workspaceId);
+  const snapshot = resolveWorkspaceMembershipSnapshot(coreDb.dataRoot, workspaceId, generation);
+  if (!snapshot) {
+    return null;
+  }
+  const member = snapshot.members.find((m) => m.user_id === userId);
+  const ownerMember = snapshot.members.find((m) => m.user_id === registry.ownerUserId);
+  if (member?.status !== 'active' || ownerMember?.status !== 'active') {
+    return null;
+  }
+  return registry.ownerUserId === userId ? 'owner' : 'member';
 }
 
 /** Lists registered Workspace IDs across all lifecycle states for physical writer admission. */
@@ -1203,12 +955,7 @@ export function listRegisteredWorkspaceIds(coreDb: CoreDb): string[] {
   return rows.map((row) => row.workspace_id);
 }
 
-/**
- * Lists every active Workspace registry id in stable identifier order.
- *
- * @param coreDb Core database containing Workspace identity facts.
- * @returns Sorted active Workspace identifiers without consulting membership edges.
- */
+/** Lists every active Workspace registry id in stable identifier order. */
 export function listActiveWorkspaceIds(coreDb: CoreDb): string[] {
   const rows = coreDb.sqlite
     .prepare(
@@ -1218,38 +965,19 @@ export function listActiveWorkspaceIds(coreDb: CoreDb): string[] {
        ORDER BY workspace_id`
     )
     .all() as Array<{ workspace_id: string }>;
-
   return rows.map((row) => row.workspace_id);
 }
 
-/**
- * Lists active, internally consistent Workspace candidates for one actor in stable identifier order.
- *
- * @param coreDb Core database containing Workspace identity facts.
- * @param userId Canonical actor user identifier.
- * @returns Sorted active Workspace identifiers without consulting Workspace storage.
- */
+/** Lists active Workspace IDs for which the caller holds a live active membership in Workspace DB. */
 export function listActiveWorkspaceIdsForActor(coreDb: CoreDb, userId: string): string[] {
-  const rows = coreDb.sqlite
-    .prepare(
-      `SELECT registry.workspace_id
-       FROM workspace_registry AS registry
-       INNER JOIN users AS actor_user
-         ON actor_user.id = ?
-        AND actor_user.status = 'active'
-       INNER JOIN workspace_members AS member
-         ON member.workspace_id = registry.workspace_id
-        AND member.user_id = actor_user.id
-       WHERE registry.status = 'active'
-         AND registry.lifecycle_state <> 'deleted'
-         AND member.status = 'active'
-       ORDER BY registry.workspace_id`
-    )
-    .all(userId) as Array<{ workspace_id: string }>;
-
-  return rows
-    .map((row) => row.workspace_id)
-    .filter(
-      (workspaceId) => resolveWorkspaceMembershipRelation(coreDb, workspaceId, userId) !== null
-    );
+  if (!isCanonicalUserActive(coreDb, userId)) {
+    return [];
+  }
+  const result: string[] = [];
+  for (const workspaceId of listActiveWorkspaceIds(coreDb)) {
+    if (resolveWorkspaceMembershipRelation(coreDb, workspaceId, userId) !== null) {
+      result.push(workspaceId);
+    }
+  }
+  return result;
 }

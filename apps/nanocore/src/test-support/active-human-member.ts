@@ -1,7 +1,11 @@
-import type { CoreDb } from '../storage/db.js';
+import {
+  admitWorkspaceMemberInWorkspaceDb,
+  withWorkspaceMembershipWriteTransaction,
+} from '../auth/workspace-membership-native.js';
+import { type CoreDb, readWorkspaceLifecycle } from '../storage/db.js';
 
 /**
- * Records one active human and a non-owner Workspace membership for a private-thread fixture.
+ * Records one active human and a non-owner Workspace membership in Workspace DB for a fixture.
  * Product admission still reads that membership row. This does not change Workspace ownership.
  */
 export function recordActiveHumanWorkspaceMember(
@@ -20,11 +24,22 @@ export function recordActiveHumanWorkspaceMember(
        VALUES (?, 'Other', ?, 0, ?, ?, 'human', 'active', NULL)`
     )
     .run(input.userId, input.email, input.nowMs, input.nowMs);
-  coreDb.sqlite
-    .prepare(
-      `INSERT INTO workspace_members
-        (workspace_id, user_id, status, invitation_id, joined_at, removed_at, revision, created_at, updated_at)
-       VALUES (?, ?, 'active', NULL, ?, NULL, 1, ?, ?)`
-    )
-    .run(input.workspaceId, input.userId, input.joinedAt, input.joinedAt, input.joinedAt);
+  const fact = readWorkspaceLifecycle(coreDb.sqlite, input.workspaceId);
+  if (!fact || fact.generation === null) {
+    throw new Error('Fixture Workspace has no active generation for member seeding.');
+  }
+  withWorkspaceMembershipWriteTransaction(
+    coreDb.dataRoot,
+    input.workspaceId,
+    fact.generation,
+    (wsSqlite) =>
+      admitWorkspaceMemberInWorkspaceDb(wsSqlite, {
+        workspaceId: input.workspaceId,
+        userId: input.userId,
+        ownerUserId: fact.ownerId,
+        invitationId: null,
+        nowIso: input.joinedAt,
+        allowRejoin: true,
+      })
+  );
 }

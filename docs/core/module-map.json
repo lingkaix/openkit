@@ -1,11 +1,7 @@
 {
   "version": 2,
   "perimeter": {
-    "roots": [
-      "apps/nanocore/src",
-      "apps/nanohost",
-      "packages"
-    ],
+    "roots": ["apps/nanocore/src", "apps/nanohost", "packages"],
     "exclude": [
       "(?:^|/)(?:tests?|test-support|testdata|fixtures?|__fixtures__|e2e)/",
       "(?:^|/)(?:tests?|test-support|testdata|fixtures?|__fixtures__|e2e)$",
@@ -33,9 +29,7 @@
         {
           "id": "P01",
           "path": "packages/protocol/src/contracts-port.ts",
-          "exports": [
-            "contractsPort"
-          ]
+          "exports": ["contractsPort"]
         }
       ]
     },
@@ -128,23 +122,17 @@
         {
           "id": "P35",
           "path": "apps/nanocore/src/storage/artifacts/file-admission.ts",
-          "exports": [
-            "FileStorageAdmission"
-          ]
+          "exports": ["FileStorageAdmission"]
         },
         {
           "id": "P36",
           "path": "apps/nanocore/src/storage/artifacts/file-payload.ts",
-          "exports": [
-            "ArtifactPayloadCleanupError"
-          ]
+          "exports": ["ArtifactPayloadCleanupError"]
         },
         {
           "id": "P02",
           "path": "packages/storage/src/files-port.ts",
-          "exports": [
-            "FilesPort"
-          ]
+          "exports": ["FilesPort"]
         }
       ]
     },
@@ -192,17 +180,12 @@
         {
           "id": "P33",
           "path": "apps/nanocore/src/storage/control-store-input.ts",
-          "exports": [
-            "commandInputHash"
-          ]
+          "exports": ["commandInputHash"]
         },
         {
           "id": "P03",
           "path": "apps/nanocore/src/storage/control-store-worker-client.ts",
-          "exports": [
-            "DatabasePort",
-            "readWorkspaceLifecycleAtRoot"
-          ]
+          "exports": ["DatabasePort", "readWorkspaceLifecycleAtRoot"]
         },
         {
           "id": "P21",
@@ -220,7 +203,10 @@
             "readDurableOriginalCommitByRequestId",
             "DurableOriginalCommitInput",
             "DurableOriginalCommitRecord",
-            "serverStoragePath"
+            "openWorkspaceGenerationSqliteForWorker",
+            "readWorkspaceLifecycle",
+            "serverStoragePath",
+            "WorkspaceDb"
           ]
         },
         {
@@ -273,6 +259,8 @@
         "apps/nanocore/src/auth/sign-in-limiter.ts",
         "apps/nanocore/src/auth/user-disable-native.ts",
         "apps/nanocore/src/auth/user-lifecycle.ts",
+        "apps/nanocore/src/auth/workspace-membership-context.ts",
+        "apps/nanocore/src/auth/workspace-membership-native.ts",
         "apps/nanocore/src/caller-operation-implementations.ts",
         "apps/nanocore/src/storage/access-token-revocation-records.ts",
         "apps/nanocore/src/storage/access-token-verification-codecs.ts",
@@ -290,20 +278,57 @@
           "path": "apps/nanocore/src/auth/identity-port.ts",
           "exports": [
             "IdentityPort",
-            "acceptWorkspaceMemberInDb",
-            "insertInitialWorkspaceMember",
-            "recoverWorkspaceMemberInDb",
-            "removeWorkspaceDeletionMembersInDb",
-            "removeWorkspaceDeletionMembersSql",
-            "tombstoneWorkspaceMemberInDb"
+            "hasRegisteredWorkspaceMembershipReader",
+            "invalidateWorkspaceMembershipSnapshot",
+            "isCanonicalUserActive",
+            "listWorkspaceDeletionInvitationClosureRows",
+            "listWorkspaceDeletionMembershipClosureRows",
+            "primeWorkspaceMembershipSnapshot",
+            "projectWorkspaceInvitationRow",
+            "projectWorkspaceMemberRow",
+            "registerWorkspaceMembershipReader",
+            "registerWorkspaceMembershipWriter",
+            "requireWorkspaceMembershipWriter",
+            "resolveAllWorkspaceMembershipSnapshots",
+            "resolveWorkspaceMembershipSnapshot",
+            "runWithWorkspaceMembershipContext",
+            "workspaceRegistry",
+            "WorkspaceInvitationRowData",
+            "WorkspaceMemberRowData",
+            "WorkspaceMembershipReadContext",
+            "WorkspaceMembershipReceiptInput",
+            "WorkspaceMembershipSnapshot",
+            "WorkspaceMembershipSyncReader",
+            "WorkspaceMembershipSyncWriter"
+          ]
+        },
+        {
+          "id": "P44",
+          "path": "apps/nanocore/src/auth/workspace-membership-native.ts",
+          "exports": [
+            "admitWorkspaceMemberInWorkspaceDb",
+            "closeWorkspaceMembershipReaderHandle",
+            "listActiveWorkspaceMemberIdsFromSqlite",
+            "readInvitationLineageInWorker",
+            "readWorkspaceInvitationRowsFromSqlite",
+            "readWorkspaceMembershipRowsFromSqlite",
+            "readWorkspaceMembershipSnapshotInWorker",
+            "reconcileRestoredWorkspaceMembershipInDb",
+            "registerWorkspaceMembershipNativeWorker",
+            "removeWorkspaceMemberInWorkspaceDb",
+            "scanWorkspaceMembershipsInWorker",
+            "seedMovedWorkspaceMembershipInDb",
+            "withWorkspaceMembershipWriteTransaction",
+            "writeWorkspaceInvitationInWorkspaceDb",
+            "WorkspaceInvitationWriteResult",
+            "WorkspaceMemberRemoveResult",
+            "WorkspaceReceiptCommitInput"
           ]
         },
         {
           "id": "P26",
           "path": "apps/nanocore/src/workspace-membership.ts",
-          "exports": [
-            "reserveWorkspaceOwnerMembership"
-          ]
+          "exports": ["reserveWorkspaceOwnerMembership"]
         }
       ]
     },
@@ -331,9 +356,7 @@
         {
           "id": "P05",
           "path": "apps/nanocore/src/auth/policy-port.ts",
-          "exports": [
-            "PolicyPort"
-          ]
+          "exports": ["PolicyPort"]
         }
       ]
     },
@@ -440,10 +463,7 @@
         {
           "id": "P30",
           "path": "apps/nanocore/src/storage/artifacts/artifact-version-records.ts",
-          "exports": [
-            "stageArtifactVersionRecord",
-            "publishWorkspaceArtifactVersion"
-          ]
+          "exports": ["stageArtifactVersionRecord", "publishWorkspaceArtifactVersion"]
         },
         {
           "id": "P31",
@@ -460,23 +480,17 @@
         {
           "id": "P32",
           "path": "apps/nanocore/src/artifact-reviews.ts",
-          "exports": [
-            "assertArtifactReviewPublication"
-          ]
+          "exports": ["assertArtifactReviewPublication"]
         },
         {
           "id": "P06",
           "path": "apps/nanocore/src/runtime/pending-request-flow.ts",
-          "exports": [
-            "HistoryPort"
-          ]
+          "exports": ["HistoryPort"]
         },
         {
           "id": "P22",
           "path": "apps/nanocore/src/storage/control-store-pending-plan-worker.ts",
-          "exports": [
-            "createWorkLifecycleOwner"
-          ]
+          "exports": ["createWorkLifecycleOwner"]
         },
         {
           "id": "P24",
@@ -528,9 +542,7 @@
         {
           "id": "P07",
           "path": "apps/nanocore/src/runtime/nanohost-runtime-target.ts",
-          "exports": [
-            "HostsPort"
-          ]
+          "exports": ["HostsPort"]
         }
       ]
     },
@@ -683,21 +695,24 @@
         {
           "id": "P38",
           "path": "apps/nanocore/src/storage/control-store-admission-codecs.ts",
-          "exports": [
-            "ArtifactCommandReceiptSchema"
-          ]
+          "exports": ["ArtifactCommandReceiptSchema"]
         },
         {
           "id": "P08",
           "path": "apps/nanocore/src/runtime/execution-backend.ts",
-          "exports": [
-            "ExecutionBackendPort"
-          ]
+          "exports": ["ExecutionBackendPort"]
         },
         {
           "id": "P25",
           "path": "apps/nanocore/src/storage/task-execution-census.ts",
-          "exports": ["readTaskWorkspaceExecutions", "readTaskIngressProof", "readTaskRetirementAddressesForJ2", "readTaskRetirementAddressesForHarnessClose", "readTaskRetirementAddressesForSandboxStop", "TaskRetirementAddress"]
+          "exports": [
+            "readTaskWorkspaceExecutions",
+            "readTaskIngressProof",
+            "readTaskRetirementAddressesForJ2",
+            "readTaskRetirementAddressesForHarnessClose",
+            "readTaskRetirementAddressesForSandboxStop",
+            "TaskRetirementAddress"
+          ]
         },
         {
           "id": "P27",
@@ -771,23 +786,17 @@
         {
           "id": "P28",
           "path": "apps/nanocore/src/lib/store.ts",
-          "exports": [
-            "commandRequestKey"
-          ]
+          "exports": ["commandRequestKey"]
         },
         {
           "id": "P29",
           "path": "apps/nanocore/src/storage/workspace-file-records.ts",
-          "exports": [
-            "recoverArtifactVersions"
-          ]
+          "exports": ["recoverArtifactVersions"]
         },
         {
           "id": "P09",
           "path": "apps/nanocore/src/storage/workspace-port.ts",
-          "exports": [
-            "WorkspacePort"
-          ]
+          "exports": ["WorkspacePort"]
         }
       ]
     },
@@ -820,9 +829,7 @@
         {
           "id": "P10",
           "path": "apps/nanocore/src/vault/vault-port.ts",
-          "exports": [
-            "VaultPort"
-          ]
+          "exports": ["VaultPort"]
         }
       ]
     },
@@ -865,9 +872,7 @@
         {
           "id": "P11",
           "path": "apps/nanocore/src/runtime/worker-mcp-gateway.ts",
-          "exports": [
-            "GatewayPort"
-          ]
+          "exports": ["GatewayPort"]
         }
       ]
     },
@@ -903,9 +908,7 @@
         {
           "id": "P12",
           "path": "apps/nanocore/src/channels/discord-owner.ts",
-          "exports": [
-            "ChannelsPort"
-          ]
+          "exports": ["ChannelsPort"]
         }
       ]
     },
@@ -949,9 +952,7 @@
         {
           "id": "P13",
           "path": "apps/nanocore/src/agents/setup-resolver.ts",
-          "exports": [
-            "supplyPort"
-          ]
+          "exports": ["supplyPort"]
         }
       ]
     },
@@ -987,9 +988,7 @@
         {
           "id": "P14",
           "path": "apps/nanocore/src/knowledge/index.ts",
-          "exports": [
-            "KnowledgePort"
-          ]
+          "exports": ["KnowledgePort"]
         }
       ]
     },
@@ -1012,9 +1011,7 @@
         {
           "id": "P15",
           "path": "apps/nanocore/src/generative-kernel/commands.ts",
-          "exports": [
-            "lightAppsPort"
-          ]
+          "exports": ["lightAppsPort"]
         }
       ]
     },
@@ -1055,9 +1052,7 @@
         {
           "id": "P16",
           "path": "apps/nanohost/src/environment_provider.rs",
-          "exports": [
-            "EnvironmentProvider"
-          ]
+          "exports": ["EnvironmentProvider"]
         }
       ]
     },
@@ -1080,9 +1075,7 @@
         {
           "id": "P17",
           "path": "apps/nanohost/src/nanocore_session.rs",
-          "exports": [
-            "connect_verified_session_transport"
-          ]
+          "exports": ["connect_verified_session_transport"]
         }
       ]
     },
@@ -1104,10 +1097,7 @@
         {
           "id": "P18",
           "path": "packages/worker-shim/src/adapter-registry.ts",
-          "exports": [
-            "WorkerResidentAdapter",
-            "WORKER_ADAPTERS"
-          ]
+          "exports": ["WorkerResidentAdapter", "WORKER_ADAPTERS"]
         }
       ]
     },
@@ -1143,9 +1133,7 @@
         {
           "id": "P19",
           "path": "packages/worker-shim/src/worker-shim-port.ts",
-          "exports": [
-            "WorkerShimPort"
-          ]
+          "exports": ["WorkerShimPort"]
         }
       ]
     },
@@ -1235,16 +1223,12 @@
         {
           "id": "P34",
           "path": "apps/nanocore/src/operation-error.ts",
-          "exports": [
-            "IdempotencyKeyConflictError"
-          ]
+          "exports": ["IdempotencyKeyConflictError"]
         },
         {
           "id": "P20",
           "path": "apps/nanocore/src/operation-invocation.ts",
-          "exports": [
-            "EntryPort"
-          ]
+          "exports": ["EntryPort"]
         }
       ]
     }
@@ -1269,8 +1253,14 @@
     {
       "from": "Database",
       "to": "Execution",
-      "importers": ["apps/nanocore/src/storage/control-store-worker.ts", "apps/nanocore/src/storage/control-store-worker-client.ts"],
-      "targets": ["apps/nanocore/src/storage/sandbox-participant-native.ts", "apps/nanocore/src/storage/task-execution-census.ts"]
+      "importers": [
+        "apps/nanocore/src/storage/control-store-worker.ts",
+        "apps/nanocore/src/storage/control-store-worker-client.ts"
+      ],
+      "targets": [
+        "apps/nanocore/src/storage/sandbox-participant-native.ts",
+        "apps/nanocore/src/storage/task-execution-census.ts"
+      ]
     },
     {
       "from": "Identity",
@@ -1509,16 +1499,9 @@
     {
       "from": "Worker Shim",
       "to": "Files",
-      "importers": [
-        "packages/worker-shim/src/credential-helper-agent.ts"
-      ],
-      "targets": [
-        "packages/storage/src/private-tree.ts"
-      ],
-      "symbols": [
-        "createPrivateTree",
-        "removePrivateTree"
-      ],
+      "importers": ["packages/worker-shim/src/credential-helper-agent.ts"],
+      "targets": ["packages/storage/src/private-tree.ts"],
+      "symbols": ["createPrivateTree", "removePrivateTree"],
       "specifier": "@openkit/storage/private-tree"
     },
     {
@@ -1605,9 +1588,7 @@
       "name": "transactionHandlers",
       "acknowledgement": "flush",
       "transaction": "write",
-      "routes": [
-        "maintainDatabase"
-      ]
+      "routes": ["maintainDatabase"]
     },
     "families": [
       "app",
@@ -1622,734 +1603,484 @@
     "entries": {
       "access-token-lifecycle": {
         "owner": "Identity",
-        "files": [
-          "core"
-        ]
+        "files": ["core"]
       },
       "access-token-verification": {
         "owner": "Identity",
-        "files": [
-          "core"
-        ]
+        "files": ["core"]
       },
       "admin-recovery": {
         "owner": "Identity",
-        "files": [
-          "core"
-        ]
+        "files": ["core"]
       },
       "app-kernel": {
         "owner": "Light Apps",
-        "files": [
-          "app"
-        ]
+        "files": ["app"]
       },
       "app-kernel/rollback": {
         "owner": "Light Apps",
-        "files": [
-          "app"
-        ],
+        "files": ["app"],
         "acknowledgement": "maintainDatabase"
       },
       "automation-scanner": {
         "owner": "Execution",
-        "files": [
-          "core"
-        ]
+        "files": ["core"]
       },
       "backend-session": {
         "owner": "Execution",
-        "files": [
-          "nanohost"
-        ]
+        "files": ["nanohost"]
       },
       "better-auth": {
         "owner": "Identity",
-        "files": [
-          "core"
-        ]
+        "files": ["core"]
       },
       "boot-audit": {
         "owner": "Database",
-        "files": [
-          "core"
-        ]
+        "files": ["core"]
       },
       "bootstrap-consume": {
         "owner": "Identity",
-        "files": [
-          "core"
-        ]
+        "files": ["core"]
       },
       "bootstrap-ensure": {
         "owner": "Identity",
-        "files": [
-          "core"
-        ]
+        "files": ["core"]
       },
       "capability": {
         "owner": "Gateway",
-        "files": [
-          "workspace"
-        ]
+        "files": ["workspace"]
       },
       "capability/checkpoint": {
         "owner": "Execution",
-        "files": [
-          "workspace"
-        ]
+        "files": ["workspace"]
       },
       "capability/server-permission": {
         "owner": "Gateway",
-        "files": [
-          "core"
-        ]
+        "files": ["core"]
       },
       "capability/user-audit": {
         "owner": "Gateway",
-        "files": [
-          "user"
-        ]
+        "files": ["user"]
       },
       "capability/user-participant-audit": {
         "owner": "Gateway",
-        "files": [
-          "user"
-        ]
+        "files": ["user"]
       },
       "capability/user-permission": {
         "owner": "Gateway",
-        "files": [
-          "user"
-        ]
+        "files": ["user"]
       },
       "communication-kernel": {
         "owner": "Channels",
-        "files": [
-          "core"
-        ]
+        "files": ["core"]
       },
       "communication-owner": {
         "owner": "Channels",
-        "files": [
-          "communication"
-        ]
+        "files": ["communication"]
       },
       "core-journal": {
         "owner": "Execution",
-        "files": [
-          "core"
-        ]
+        "files": ["core"]
       },
       "core-sharing": {
         "owner": "Workspace",
-        "files": [
-          "core"
-        ]
+        "files": ["core"]
       },
       "evaluation-candidate": {
         "owner": "History",
-        "files": [
-          "workspace"
-        ]
+        "files": ["workspace"]
       },
       "event": {
         "owner": "History",
-        "files": [
-          "workspace"
-        ]
+        "files": ["workspace"]
       },
       "execution-attempt": {
         "owner": "Execution",
-        "files": [
-          "core"
-        ]
+        "files": ["core"]
       },
       "execution-attempt/simulator-final": {
         "owner": "Execution",
-        "files": [
-          "nanohost"
-        ]
+        "files": ["nanohost"]
       },
       "generative-presentation": {
         "owner": "Light Apps",
-        "files": [
-          "workspace"
-        ]
+        "files": ["workspace"]
       },
       "goal": {
         "owner": "History",
-        "files": [
-          "workspace"
-        ]
+        "files": ["workspace"]
       },
       "harness-lifecycle": {
         "owner": "Execution",
-        "files": [
-          "core"
-        ]
+        "files": ["core"]
       },
       "item": {
         "owner": "History",
-        "files": [
-          "workspace"
-        ]
+        "files": ["workspace"]
       },
       "journal": {
         "owner": "Execution",
-        "files": [
-          "workspace"
-        ]
+        "files": ["workspace"]
       },
       "local-identity": {
         "owner": "Identity",
-        "files": [
-          "core"
-        ]
+        "files": ["core"]
       },
       "material": {
         "owner": "Files",
-        "files": [
-          "workspace"
-        ]
+        "files": ["workspace"]
       },
       "nanohost-epoch-kernel": {
         "owner": "Hosts",
-        "files": [
-          "core"
-        ]
+        "files": ["core"]
       },
       "nanohost-first-submission": {
         "owner": "Execution",
-        "files": [
-          "core"
-        ]
+        "files": ["core"]
       },
       "nanohost-owner": {
         "owner": "Hosts",
-        "files": [
-          "nanohost"
-        ]
+        "files": ["nanohost"]
       },
       "nanohost-owner/backend-session": {
         "owner": "Execution",
-        "files": [
-          "nanohost"
-        ]
+        "files": ["nanohost"]
       },
       "nanohost-owner/backend-session-materialize": {
         "owner": "Execution",
-        "files": [
-          "nanohost"
-        ]
+        "files": ["nanohost"]
       },
       "nanohost-owner/capture-gate": {
         "owner": "Files",
-        "files": [
-          "nanohost"
-        ]
+        "files": ["nanohost"]
       },
       "nanohost-owner/cleanup-only-classification": {
         "owner": "Execution",
-        "files": [
-          "nanohost"
-        ]
+        "files": ["nanohost"]
       },
       "nanohost-owner/harness-idle-sandbox": {
         "owner": "Execution",
-        "files": [
-          "nanohost"
-        ]
+        "files": ["nanohost"]
       },
       "nanohost-owner/harness-lifecycle": {
         "owner": "Execution",
-        "files": [
-          "nanohost"
-        ]
+        "files": ["nanohost"]
       },
       "nanohost-owner/harness-turn-lifecycle": {
         "owner": "Execution",
-        "files": [
-          "nanohost"
-        ]
+        "files": ["nanohost"]
       },
       "nanohost-owner/prepared-image-result": {
         "owner": "Execution",
-        "files": [
-          "nanohost"
-        ]
+        "files": ["nanohost"]
       },
       "nanohost-owner/recovery-classification": {
         "owner": "Execution",
-        "files": [
-          "nanohost"
-        ]
+        "files": ["nanohost"]
       },
       "nanohost-owner/sandbox-release-refusal-detach": {
         "owner": "Execution",
-        "files": [
-          "nanohost"
-        ]
+        "files": ["nanohost"]
       },
       "nanohost-owner/sandbox-release-refusal-drain": {
         "owner": "Execution",
-        "files": [
-          "nanohost"
-        ]
+        "files": ["nanohost"]
       },
       "nanohost-owner/undelivered-refusal-successor": {
         "owner": "Execution",
-        "files": [
-          "nanohost"
-        ]
+        "files": ["nanohost"]
       },
       "nanohost-owner/worker-image": {
         "owner": "Execution",
-        "files": [
-          "nanohost"
-        ]
+        "files": ["nanohost"]
       },
       "nanohost-owner/worker-storage-binding": {
         "owner": "Execution",
-        "files": [
-          "nanohost"
-        ]
+        "files": ["nanohost"]
       },
       "nanohost-owner/worker-storage-purge": {
         "owner": "Execution",
-        "files": [
-          "nanohost"
-        ]
+        "files": ["nanohost"]
       },
       "nanohost-terminal-release": {
         "owner": "Execution",
-        "files": [
-          "core"
-        ]
+        "files": ["core"]
       },
       "nanohost-transport": {
         "owner": "Hosts",
-        "files": [
-          "core"
-        ]
+        "files": ["core"]
       },
       "observation": {
         "owner": "History",
-        "files": [
-          "workspace"
-        ]
+        "files": ["workspace"]
       },
       "pending": {
         "owner": "History",
-        "files": [
-          "workspace"
-        ]
+        "files": ["workspace"]
       },
       "private-workspace": {
         "owner": "Workspace",
-        "files": [
-          "core"
-        ]
+        "files": ["core"]
       },
       "products": {
         "owner": "History",
-        "files": [
-          "workspace"
-        ]
+        "files": ["workspace"]
       },
       "project-cleanup": {
         "owner": "Execution",
-        "files": [
-          "workspace"
-        ]
+        "files": ["workspace"]
       },
       "provenance": {
         "owner": "Execution",
-        "files": [
-          "workspace"
-        ]
+        "files": ["workspace"]
       },
       "publication": {
         "owner": "History",
-        "files": [
-          "workspace"
-        ]
+        "files": ["workspace"]
       },
       "recovery-capture": {
         "owner": "Workspace",
-        "files": [
-          "workspace"
-        ]
+        "files": ["workspace"]
       },
       "recovery-capture-pin": {
         "owner": "Workspace",
-        "files": [
-          "workspace"
-        ]
+        "files": ["workspace"]
       },
       "recovery-cleanup": {
         "owner": "Workspace",
-        "files": [
-          "workspace"
-        ]
+        "files": ["workspace"]
       },
       "recovery-history": {
         "owner": "Workspace",
-        "files": [
-          "workspace"
-        ]
+        "files": ["workspace"]
       },
       "recovery-move-out": {
         "owner": "Workspace",
-        "files": [
-          "workspace"
-        ]
+        "files": ["workspace"]
       },
       "recovery-safety": {
         "owner": "Workspace",
-        "files": [
-          "workspace"
-        ]
+        "files": ["workspace"]
       },
       "recovery-source-reactivation": {
         "owner": "Workspace",
-        "files": [
-          "core"
-        ]
+        "files": ["core"]
       },
       "recovery-source-reactivation/workspace": {
         "owner": "Workspace",
-        "files": [
-          "workspace"
-        ]
+        "files": ["workspace"]
       },
       "recovery-target-preparation": {
         "owner": "Workspace",
-        "files": [
-          "core"
-        ]
+        "files": ["core"]
       },
       "recovery-target-registration": {
         "owner": "Workspace",
-        "files": [
-          "core"
-        ]
+        "files": ["core"]
       },
       "remote-mcp-audit": {
         "owner": "Entry",
-        "files": [
-          "core"
-        ]
+        "files": ["core"]
       },
       "repair-kernel": {
         "owner": "Gateway",
-        "files": [
-          "core"
-        ]
+        "files": ["core"]
       },
       "resolved-agent-setup": {
         "owner": "Supply",
-        "files": [
-          "workspace"
-        ]
+        "files": ["workspace"]
       },
       "review": {
         "owner": "History",
-        "files": [
-          "workspace"
-        ]
+        "files": ["workspace"]
       },
       "runtime-target": {
         "owner": "Hosts",
-        "files": [
-          "core"
-        ]
+        "files": ["core"]
       },
       "schema-application": {
         "owner": "Database",
-        "files": [
-          "workspace"
-        ]
+        "files": ["workspace"]
       },
       "scoped-notebook-sql": {
         "owner": "Knowledge",
-        "files": [
-          "core"
-        ]
+        "files": ["core"]
       },
       "security-trigger": {
         "owner": "History",
-        "files": [
-          "core"
-        ]
+        "files": ["core"]
       },
       "server-admin-token-default": {
         "owner": "Identity",
-        "files": [
-          "core"
-        ]
+        "files": ["core"]
       },
       "server-work-kernel": {
         "owner": "History",
-        "files": [
-          "core"
-        ]
+        "files": ["core"]
       },
       "server-work-kernel/decide": {
         "owner": "Execution",
-        "files": [
-          "core"
-        ]
+        "files": ["core"]
       },
       "server-work-owner": {
         "owner": "History",
-        "files": [
-          "server-work"
-        ]
+        "files": ["server-work"]
       },
       "server-work-owner/admit-call": {
         "owner": "Gateway",
-        "files": [
-          "server-work"
-        ]
+        "files": ["server-work"]
       },
       "server-work-owner/admit-thread": {
         "owner": "Execution",
-        "files": [
-          "server-work"
-        ]
+        "files": ["server-work"]
       },
       "server-work-owner/admit-turn": {
         "owner": "Execution",
-        "files": [
-          "server-work"
-        ]
+        "files": ["server-work"]
       },
       "server-work-owner/claim-contact": {
         "owner": "Gateway",
-        "files": [
-          "server-work"
-        ]
+        "files": ["server-work"]
       },
       "server-work-owner/settle-call": {
         "owner": "Gateway",
-        "files": [
-          "server-work"
-        ]
+        "files": ["server-work"]
       },
       "server-work-owner/settle-usage": {
         "owner": "Gateway",
-        "files": [
-          "server-work"
-        ]
+        "files": ["server-work"]
       },
       "server-work-owner/stage-knowledge": {
         "owner": "Execution",
-        "files": [
-          "server-work"
-        ]
+        "files": ["server-work"]
       },
       "server-work-owner/write-route-lineage": {
         "owner": "Gateway",
-        "files": [
-          "server-work"
-        ]
+        "files": ["server-work"]
       },
       "standalone-audit": {
         "owner": "Database",
-        "files": [
-          "core",
-          "workspace"
-        ]
+        "files": ["core", "workspace"]
       },
       "standalone-audit/security.canary": {
         "owner": "History",
-        "files": [
-          "core"
-        ]
+        "files": ["core"]
       },
       "terminal": {
         "owner": "History",
-        "files": [
-          "workspace"
-        ]
+        "files": ["workspace"]
       },
       "thread-read-membership": {
         "owner": "Identity",
-        "files": [
-          "user"
-        ]
+        "files": ["user"]
       },
       "transition": {
         "owner": "Database",
-        "files": [
-          "workspace"
-        ]
+        "files": ["workspace"]
       },
       "transition/command-receipt": {
         "owner": "Database",
-        "files": [
-          "core",
-          "user",
-          "workspace"
-        ]
+        "files": ["core", "user", "workspace"]
       },
       "transition/knowledge-work": {
         "owner": "Knowledge",
-        "files": [
-          "core",
-          "workspace"
-        ]
+        "files": ["core", "workspace"]
       },
       "transition/scheduler-work": {
         "owner": "Execution",
-        "files": [
-          "core"
-        ]
+        "files": ["core"]
       },
       "vault": {
         "owner": "Vault",
-        "files": [
-          "core"
-        ]
+        "files": ["core"]
       },
       "vault/audit-insert": {
         "owner": "Vault",
-        "files": [
-          "core",
-          "workspace"
-        ]
+        "files": ["core", "workspace"]
       },
       "vault/thread-login-remove": {
         "owner": "Vault",
-        "files": [
-          "workspace"
-        ]
+        "files": ["workspace"]
       },
       "vault/use-create": {
         "owner": "Vault",
-        "files": [
-          "core",
-          "workspace"
-        ]
+        "files": ["core", "workspace"]
       },
       "worker-control-evidence": {
         "owner": "Execution",
-        "files": [
-          "nanohost"
-        ]
+        "files": ["nanohost"]
       },
       "worker-control-final-status": {
         "owner": "Execution",
-        "files": [
-          "core"
-        ]
+        "files": ["core"]
       },
       "worker-control-final-status/settle": {
         "owner": "Execution",
-        "files": [
-          "nanohost"
-        ]
+        "files": ["nanohost"]
       },
       "worker-control-heartbeat": {
         "owner": "Execution",
-        "files": [
-          "nanohost"
-        ]
+        "files": ["nanohost"]
       },
       "worker-control-record": {
         "owner": "Execution",
-        "files": [
-          "nanohost"
-        ]
+        "files": ["nanohost"]
       },
       "worker-image": {
         "owner": "Execution",
-        "files": [
-          "core"
-        ]
+        "files": ["core"]
       },
       "worker-storage-binding": {
         "owner": "Execution",
-        "files": [
-          "core"
-        ]
+        "files": ["core"]
       },
       "workspace-apply-plan": {
         "owner": "Files",
-        "files": [
-          "workspace"
-        ]
+        "files": ["workspace"]
       },
       "workspace-backend-handoff": {
         "owner": "Files",
-        "files": [
-          "workspace"
-        ]
+        "files": ["workspace"]
       },
       "workspace-baseline": {
         "owner": "Files",
-        "files": [
-          "workspace"
-        ]
+        "files": ["workspace"]
       },
       "workspace-capture": {
         "owner": "Files",
-        "files": [
-          "workspace"
-        ]
+        "files": ["workspace"]
       },
       "workspace-deletion": {
         "owner": "Workspace",
-        "files": [
-          "core"
-        ]
+        "files": ["core"]
       },
       "workspace-queue-input": {
         "owner": "Execution",
-        "files": [
-          "workspace"
-        ]
+        "files": ["workspace"]
       },
       "workspace-recovery-decision": {
         "owner": "Workspace",
-        "files": [
-          "workspace"
-        ]
+        "files": ["workspace"]
       },
       "workspace-review-decision": {
         "owner": "Files",
-        "files": [
-          "workspace"
-        ]
+        "files": ["workspace"]
       },
       "workspace-review-finish": {
         "owner": "Files",
-        "files": [
-          "workspace"
-        ]
+        "files": ["workspace"]
       },
       "workspace-stage-review": {
         "owner": "Files",
-        "files": [
-          "workspace"
-        ]
+        "files": ["workspace"]
       },
       "workspace-takeover": {
         "owner": "Workspace",
-        "files": [
-          "workspace"
-        ]
+        "files": ["workspace"]
       },
       "write": {
         "owner": "Database",
-        "files": [
-          "app",
-          "core",
-          "unscoped",
-          "user",
-          "workspace"
-        ]
+        "files": ["app", "core", "unscoped", "user", "workspace"]
       }
     }
   }

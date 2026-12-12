@@ -11,6 +11,7 @@ import {
 } from '@openkit/storage';
 import { z } from 'zod';
 import type { Actor } from '../auth/identity.js';
+import { invalidateWorkspaceMembershipSnapshot } from '../auth/identity-port.js';
 import {
   authorizeWorkspace,
   hasWorkspaceDeletionRetryAuthority,
@@ -440,6 +441,7 @@ export async function commitWorkspaceLifecycle(
       ],
       posting
     );
+    invalidateWorkspaceMembershipSnapshot(coreDb.dataRoot, workspaceId);
     return current(owner);
   } finally {
     releaseProjection();
