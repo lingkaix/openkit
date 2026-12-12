@@ -32,20 +32,14 @@ import {
   getControlStoreWorkerClient,
   shutdownControlStoreWorkerClient,
 } from '../storage/control-store-worker-client.js';
-import { ControlStoreWorkerError } from '../storage/control-store-worker-error.js';
 import { openCoreDb } from '../storage/db.js';
 import { ensureLayout, workspaceDbPath } from '../storage/fs-layout.js';
-import {
-  applyMigrations,
-  applyNativeScopeMigrations,
-  listAppliedNativeMigrationIds,
-} from '../storage/migrate.js';
+import { applyMigrations } from '../storage/migrate.js';
 import {
   discardAbandonedWorkspaceStaging,
   nativeProductScope,
   readNativeProductEntries,
 } from '../storage/workspace-file-records.js';
-import { verifyAndMigrateExistingScopedDatabases } from '../storage/workspace-storage-migration.js';
 import { testEntityId } from '../test-support/entity-ids.js';
 import { knowledgePageFixture } from '../test-support/knowledge-page.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
@@ -58,7 +52,6 @@ import {
 import {
   createTestCoreDb,
   createTestStore,
-  disposeTestStore,
   shutdownTestStoreWorker,
 } from '../test-support/store.js';
 import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
@@ -169,7 +162,6 @@ async function replaceEntry(
 
 const timestamp = '2026-07-06T00:00:00.000Z';
 const localActor = { kind: 'user', id: 'usr_00000000-0000-7000-8000-000000000001' } as const;
-const workspaceIndexMigration = '0001_agent_session_current_thread';
 
 /**
  * Computes the canonical S16 digest for exact UTF-8 Artifact content.
@@ -206,106 +198,6 @@ function turnOutputArtifactProof(
       requestId,
     },
   };
-}
-
-/** Publishes an interrupted session with native resume proof and an Artifact linked by its Turn. */
-async function interruptedSessionWorkspace() {
-  const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-interrupted-session-'));
-  onTestFinished(() => disposeTestStore(dataRoot));
-  const store = createTestStore({ dataRoot });
-  const { id: workspaceId } = await store.createWorkspace('Interrupted session Workspace');
-  const { id: threadId } = await store.createThread(workspaceId, 'Interrupted session Thread');
-  const input = {
-    agentId: 'agent_codex_host',
-    workspaceId,
-    threadId,
-    status: 'created' as const,
-    message: null,
-    createdAt: timestamp,
-    updatedAt: timestamp,
-  };
-  const session = await store.createAgentSession({
-    ...input,
-    id: allocateEntityId('as'),
-    status: 'busy',
-  });
-  const turn = await store.createTurn(
-    workspaceId,
-    threadId,
-    'Publish before interrupt',
-    localActor
-  );
-  await store.updateTurn(turn.id, { agentSessionId: session.id });
-  const artifactBody = 'Artifact retained across AgentSession interruption.';
-  const artifact = await store.createArtifact({
-    id: allocateEntityId('ar'),
-    workspaceId,
-    threadId,
-    turnId: turn.id,
-    kind: 'summary',
-    title: 'Interrupted session Artifact',
-    status: 'ready',
-    summary: null,
-    version: 1,
-    content: { format: 'text', body: artifactBody },
-    ...turnOutputArtifactProof(threadId, turn.id, 'interrupted-session-artifact', artifactBody),
-    createdAt: timestamp,
-    updatedAt: timestamp,
-  });
-  const interrupted = await store.updateAgentSession(session.id, {
-    status: 'interrupted',
-    message: 'The user interrupted this session.',
-    nativeHandleDigest: 'a'.repeat(64),
-    retainedStorage: {
-      storageRef: 'wst_00000000-0000-7ac8-9f6c-13552db6aa87',
-      workSlotRef: 'interrupted-session',
-      attachmentGeneration: 1,
-    },
-  });
-  return { dataRoot, store, input, turn, artifact, interrupted };
-}
-
-/** Stages a real append-only index correction using a private journal and a stopped Workspace. */
-async function stageWorkspaceIndexMigration(dataRoot: string, workspaceId: string) {
-  await shutdownControlStoreWorkerClient();
-  const shipped = new URL('../../drizzle/workspace/', import.meta.url);
-  const metadata = JSON.parse(readFileSync(new URL('meta/_journal.json', shipped), 'utf8'));
-  const baseline = metadata.entries[0];
-  const baselineSql = readFileSync(new URL('0000_baseline.sql', shipped), 'utf8');
-  const currentIndex = baselineSql
-    .split('--> statement-breakpoint')
-    .find((statement) =>
-      statement.includes('CREATE UNIQUE INDEX `control_agent_sessions_current_thread_idx`')
-    )!;
-  const journalRoot = join(dataRoot, 'test-workspace-journal');
-  const folder = join(journalRoot, 'drizzle', 'workspace');
-  mkdirSync(join(folder, 'meta'), { recursive: true });
-  writeFileSync(join(folder, '0000_baseline.sql'), baselineSql);
-  writeFileSync(
-    join(folder, `${workspaceIndexMigration}.sql`),
-    `DROP INDEX control_agent_sessions_current_thread_idx;
---> statement-breakpoint
-${currentIndex}`
-  );
-  writeFileSync(
-    join(folder, 'meta', '_journal.json'),
-    JSON.stringify({
-      ...metadata,
-      entries: [
-        baseline,
-        { ...baseline, idx: 1, tag: workspaceIndexMigration, when: baseline.when + 1 },
-      ],
-    })
-  );
-  workspaceSql(dataRoot, workspaceId, (db) => {
-    db.exec(`
-      DROP INDEX control_agent_sessions_current_thread_idx;
-      CREATE UNIQUE INDEX control_agent_sessions_current_thread_idx
-        ON control_agent_sessions (thread_id)
-        WHERE thread_id IS NOT NULL AND status NOT IN ('closed', 'failed');
-    `);
-  });
-  return { journalRoot, folder, baseline };
 }
 
 /**
@@ -392,7 +284,6 @@ function workspaceImportPayload(
     ],
     itemRevisions: [item],
     artifacts: [],
-    agentSessions: [],
     turnEvents: [],
   };
 }
@@ -933,7 +824,6 @@ describe('FsStore canonical reload', () => {
       turns: [],
       itemRevisions: [],
       artifacts: [],
-      agentSessions: [],
       turnEvents: [],
       ...notebookImportFixture({ workspaceId: workspace.id, knowledge: [knowledge] }),
     });
@@ -1043,16 +933,6 @@ describe('FsStore canonical reload', () => {
       status: 'granted',
       resolvedAt: approvalDecisionItem.completedAt,
     });
-    const agentSession = await store.createAgentSession({
-      id: testEntityId('as', `session_${thread.id}`),
-      agentId: 'agent_codex_host',
-      workspaceId: workspace.id,
-      threadId: thread.id,
-      status: 'busy',
-      message: null,
-      createdAt: userItem.createdAt,
-      updatedAt: userItem.createdAt,
-    });
     const artifactBody = '# Canonical artifact body\n\nOnly the content file owns these bytes.';
     const artifact = await store.createArtifact({
       id: testEntityId('ar', `ar_${turn.id}`),
@@ -1083,14 +963,14 @@ describe('FsStore canonical reload', () => {
       'files',
       'content.md'
     );
-    const agentSessionEvent = store.emitTurnEvent(
+    const turnEvent = store.emitTurnEvent(
       turn.id,
       await store.persistTurnEvent(turn.id, {
-        event: 'agent.session.updated',
+        event: 'turn.updated',
         workspaceId: workspace.id,
         threadId: thread.id,
         turnId: turn.id,
-        data: { type: 'agent-session-updated', agentSession },
+        data: { type: 'turn-updated', turn: store.getTurnById(turn.id) },
       })
     );
     const initialEventLog = nativeEntries(dataRoot, workspace.id, turn.id, 'event');
@@ -1128,7 +1008,7 @@ describe('FsStore canonical reload', () => {
     );
     expect.soft(JSON.stringify(artifactMetadata)).not.toContain(artifact.content.body);
     expect.soft(readFileSync(artifactContentPath, 'utf8')).toBe(artifact.content.body);
-    expect.soft(initialEventLog).toEqual([writeRetainedV1(agentSessionEvent)]);
+    expect.soft(initialEventLog).toEqual([writeRetainedV1(turnEvent)]);
     expect.soft(finalEventLog).toEqual([
       ...initialEventLog,
       writeRetainedV1(artifactEvent),
@@ -1162,7 +1042,6 @@ describe('FsStore canonical reload', () => {
     expect(() => restarted.getApproval(approval.id)).toThrow(
       `Approval request not found: ${approval.id}`
     );
-    expect(restarted.getAgentSession(agentSession.id)).toEqual(agentSession);
     expect(restarted.getArtifact(workspace.id, artifact.id)).toEqual(artifact);
     expect(restarted.getTurnEvents(turn.id).map((event) => writeRetainedV1(event))).toEqual(
       finalEventLog
@@ -1986,194 +1865,7 @@ describe('FsStore canonical reload', () => {
     );
   });
 
-  it('rejects duplicate-current AgentSessions during canonical reload', async () => {
-    const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-store-duplicate-current-session-'));
-    const store = createTestStore({ dataRoot });
-    const workspace = await store.createWorkspace('Duplicate current AgentSession workspace');
-    const thread = await store.createThread(workspace.id, 'Duplicate current AgentSession thread');
-    const current = await store.createAgentSession({
-      id: 'as_00000000-0000-73d1-9376-f1617050293b',
-      agentId: 'agent_codex_host',
-      workspaceId: workspace.id,
-      threadId: thread.id,
-      status: 'idle',
-      message: null,
-      createdAt: timestamp,
-      updatedAt: timestamp,
-    });
-    const duplicate = {
-      ...current,
-      id: 'as_00000000-0000-750a-a946-095b79c29d9c',
-      status: 'ready' as const,
-    };
-    await shutdownControlStoreWorkerClient();
-    workspaceSql(dataRoot, workspace.id, (db) => {
-      db.exec('DROP INDEX control_agent_sessions_current_thread_idx');
-      db.prepare(
-        'INSERT INTO control_agent_sessions (id,workspace_id,thread_id,status,schema_version,revision,record_json) VALUES (?,?,?,?,1,1,?)'
-      ).run(
-        duplicate.id,
-        workspace.id,
-        thread.id,
-        duplicate.status,
-        JSON.stringify(writeRetainedV1(duplicate))
-      );
-    });
-    await expectScopedReloadRefusal(dataRoot, [workspace.id]);
-  });
-
-  it.each(['fresh', 'after an appended index migration'])(
-    'opens a successor after interruption in the Workspace %s',
-    async (origin) => {
-      const fixture = await interruptedSessionWorkspace();
-      const { dataRoot, input, interrupted, turn, artifact } = fixture;
-      const { workspaceId, threadId } = input;
-      const readSessionRow = () =>
-        workspaceSql(dataRoot, workspaceId, (db) =>
-          db.prepare('SELECT * FROM control_agent_sessions WHERE id=?').get(interrupted.id)
-        );
-      const originalRow = readSessionRow();
-      const originalArtifact = fixture.store.getArtifactVersion(workspaceId, artifact.id, 1);
-      const migration =
-        origin === 'fresh' ? undefined : await stageWorkspaceIndexMigration(dataRoot, workspaceId);
-      const originalCwd = process.cwd();
-      try {
-        if (migration) {
-          process.chdir(migration.journalRoot);
-          await verifyAndMigrateExistingScopedDatabases(dataRoot);
-        }
-        const store = migration ? createTestStore({ dataRoot }) : fixture.store;
-        const successor = await store.createAgentSession({ ...input, id: allocateEntityId('as') });
-        expect(store.listThreadAgentSessions(workspaceId, threadId)).toHaveLength(2);
-        expect(store.getAgentSession(successor.id)).toEqual(successor);
-        expect(store.getAgentSession(interrupted.id)).toEqual(interrupted);
-        expect(readSessionRow()).toEqual(originalRow);
-        expect(store.getTurn(workspaceId, threadId, turn.id).agentSessionId).toBe(interrupted.id);
-        expect(store.getArtifactVersion(workspaceId, artifact.id, 1)).toEqual(originalArtifact);
-
-        if (migration) {
-          const oldJournal = join(dataRoot, 'baseline-only-journal');
-          mkdirSync(join(oldJournal, 'meta'), { recursive: true });
-          writeFileSync(
-            join(oldJournal, 'meta', '_journal.json'),
-            JSON.stringify({ entries: [migration.baseline] })
-          );
-          workspaceSql(dataRoot, workspaceId, (db) => {
-            expect(listAppliedNativeMigrationIds(db, 'workspace')).toEqual([
-              'workspace_0000_baseline',
-              `workspace_${workspaceIndexMigration}`,
-            ]);
-            const upgraded = db.serialize();
-            expect(() => applyNativeScopeMigrations(db, 'workspace', oldJournal)).toThrow(
-              expect.objectContaining({ code: 'migration_unsupported_workspace' })
-            );
-            expect(db.serialize()).toEqual(upgraded);
-          });
-        }
-      } finally {
-        process.chdir(originalCwd);
-      }
-    }
-  );
-
-  it.each(['before either commit', 'after the first commit'])(
-    'admits one concurrent current AgentSession when the second request starts %s',
-    async (timing) => {
-      const { store, input, interrupted } = await interruptedSessionWorkspace();
-      const client = getControlStoreWorkerClient();
-      const write = client.products.bind(client);
-      const committed = Promise.withResolvers<void>();
-      const acknowledge = Promise.withResolvers<void>();
-      const holdAcknowledgement =
-        timing === 'after the first commit'
-          ? vi.spyOn(client, 'products').mockImplementationOnce(async (...args) => {
-              await write(...args);
-              committed.resolve();
-              await acknowledge.promise;
-            })
-          : undefined;
-      const firstId = allocateEntityId('as');
-      let firstSettled = false;
-      const first = store.createAgentSession({ ...input, id: firstId }).finally(() => {
-        firstSettled = true;
-      });
-      try {
-        if (holdAcknowledgement) {
-          await Promise.race([committed.promise, first]);
-          expect(store.getAgentSession(firstId).status).toBe('created');
-          expect(firstSettled).toBe(false);
-        }
-        const second = store.createAgentSession({
-          ...input,
-          id: allocateEntityId('as'),
-          status: 'ready',
-        });
-        const both = Promise.allSettled([first, second]);
-        acknowledge.resolve();
-        const results = await both;
-        const winners = results.filter((result) => result.status === 'fulfilled');
-        const losers = results.filter((result) => result.status === 'rejected');
-        expect(winners).toHaveLength(1);
-        expect(losers).toHaveLength(1);
-        expect(losers[0]?.reason).toBeInstanceOf(ControlStoreWorkerError);
-        expect(losers[0]?.reason).toMatchObject({ code: 'constraint', commit: 'not-committed' });
-        const sessions = store.listThreadAgentSessions(input.workspaceId, input.threadId);
-        expect(sessions).toHaveLength(2);
-        expect(sessions).toEqual(expect.arrayContaining([interrupted, winners[0]!.value]));
-      } finally {
-        acknowledge.resolve();
-        await first.catch(() => undefined);
-        holdAcknowledgement?.mockRestore();
-      }
-    }
-  );
-
-  it('rolls back the AgentSession index drop when the appended migration fails', async () => {
-    const { dataRoot, input } = await interruptedSessionWorkspace();
-    const { folder } = await stageWorkspaceIndexMigration(dataRoot, input.workspaceId);
-    workspaceSql(dataRoot, input.workspaceId, (db) => {
-      const readIndex = () =>
-        db
-          .prepare(
-            "SELECT sql FROM sqlite_schema WHERE name='control_agent_sessions_current_thread_idx'"
-          )
-          .get();
-      const readSessions = () => db.prepare('SELECT * FROM control_agent_sessions').all();
-      const readLedger = () => db.prepare('SELECT * FROM __drizzle_migrations ORDER BY id').all();
-      const originalIndex = readIndex();
-      const originalSessions = readSessions();
-      const originalLedger = readLedger();
-      const prepare = db.prepare.bind(db);
-      let droppedInsideTransaction = false;
-      const fault = vi.spyOn(db, 'prepare').mockImplementation((sql) => {
-        if (/^CREATE UNIQUE INDEX `control_agent_sessions_current_thread_idx`/.test(sql.trim())) {
-          droppedInsideTransaction = db.inTransaction && readIndex() === undefined;
-          throw new Database.SqliteError('Injected index replacement failure.', 'SQLITE_IOERR');
-        }
-        return prepare(sql);
-      });
-      try {
-        expect(() => applyNativeScopeMigrations(db, 'workspace', folder)).toThrow(
-          expect.objectContaining({
-            code: 'migration_failed',
-            message: expect.stringContaining(
-              'migration=workspace_0001_agent_session_current_thread; statement_index=2'
-            ),
-          })
-        );
-      } finally {
-        fault.mockRestore();
-      }
-
-      expect(droppedInsideTransaction).toBe(true);
-      expect(db.inTransaction).toBe(false);
-      expect(readIndex()).toEqual(originalIndex);
-      expect(readSessions()).toEqual(originalSessions);
-      expect(readLedger()).toEqual(originalLedger);
-    });
-  });
-
-  it.each(['Workspace', 'Thread', 'Turn', 'Items', 'Artifact', 'AgentSession'] as const)(
+  it.each(['Workspace', 'Thread', 'Turn', 'Items', 'Artifact'] as const)(
     'rejects canonical stores missing required records (%s)',
     async (missingRecord) => {
       const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-store-missing-identity-'));
@@ -2207,17 +1899,6 @@ describe('FsStore canonical reload', () => {
         createdAt: turn.startedAt ?? timestamp,
         updatedAt: turn.startedAt ?? timestamp,
       });
-      const session = await store.createAgentSession({
-        id: testEntityId('as', `as_${turn.id}`),
-        agentId: 'agent_codex_host',
-        workspaceId: workspace.id,
-        threadId: thread.id,
-        status: 'busy',
-        message: null,
-        createdAt: turn.startedAt ?? timestamp,
-        updatedAt: turn.startedAt ?? timestamp,
-      });
-      await store.updateTurn(turn.id, { agentSessionId: session.id });
       const workspaceRoot = join(dataRoot, 'workspaces', workspace.id);
       await shutdownControlStoreWorkerClient();
       if (missingRecord === 'Artifact') {
@@ -2231,14 +1912,12 @@ describe('FsStore canonical reload', () => {
           Thread: 'control_threads',
           Turn: 'control_turns',
           Items: 'control_product_entries',
-          AgentSession: 'control_agent_sessions',
         }[missingRecord];
         const id = {
           Workspace: workspace.id,
           Thread: thread.id,
           Turn: turn.id,
           Items: turn.id,
-          AgentSession: session.id,
         }[missingRecord];
         const key = missingRecord === 'Items' ? 'turn_id' : 'id';
         workspaceSql(dataRoot, workspace.id, (db) => {
@@ -2386,7 +2065,6 @@ describe('FsStore canonical reload', () => {
     ['stale turn items', /Turn items/],
     ['non-contiguous events', /Turn event .* invalid lineage/],
     ['batch duplicate thread', /Duplicate .*thread/i],
-    ['null-thread AgentSession', /AgentSession .* invalid lineage/],
     ['orphan turn-bound artifact', /artifact-reference/i],
   ] as const)('rejects imported workspace history with %s', async (violation, expectedError) => {
     const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-store-invalid-import-history-'));
@@ -2426,27 +2104,6 @@ describe('FsStore canonical reload', () => {
       case 'batch duplicate thread':
         input.threads = [...input.threads, input.threads[0]!];
         break;
-      case 'null-thread AgentSession':
-        input.agentSessions = [
-          {
-            id: 'as_00000000-0000-7184-84d7-24a9f8287d62',
-            agentId: 'agent_codex_host',
-            workspaceId,
-            threadId: null,
-            status: 'idle',
-            message: null,
-            sandboxSummary: null,
-            configVersion: null,
-            environmentPackageSnapshotId: null,
-            policySnapshotId: null,
-            sessionCompatibilityKey: null,
-            stale: false,
-            workspaceRoots: [],
-            createdAt: timestamp,
-            updatedAt: timestamp,
-          },
-        ];
-        break;
       case 'orphan turn-bound artifact': {
         const artifactBody = 'This Artifact has no Item lineage.';
         input.artifacts = [
@@ -2475,22 +2132,7 @@ describe('FsStore canonical reload', () => {
       }
     }
 
-    const expected =
-      violation === 'null-thread AgentSession'
-        ? JSON.stringify(
-            [
-              {
-                expected: 'string',
-                code: 'invalid_type',
-                path: ['threadId'],
-                message: 'Invalid input: expected string, received null',
-              },
-            ],
-            null,
-            2
-          )
-        : expectedError;
-    await expect(store.importWorkspaceSnapshot(input)).rejects.toThrow(expected);
+    await expect(store.importWorkspaceSnapshot(input)).rejects.toThrow(expectedError);
   });
 
   it('preserves imported capture bindings without observations across live reads, restart and eviction', async () => {

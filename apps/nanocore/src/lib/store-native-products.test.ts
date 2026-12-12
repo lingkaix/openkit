@@ -64,6 +64,7 @@ import {
   createTestServerWorkStore,
 } from '../test-support/server-work-store.js';
 import { createTestCoreDb, shutdownTestStoreWorker } from '../test-support/store.js';
+import { admitTestWorkerTurn } from '../test-support/thread-session-report.js';
 import { createThread as createThreadCommand } from '../thread-routes.js';
 import { commandRequestKey, FsStore } from './store.js';
 
@@ -93,11 +94,21 @@ function fixture() {
 }
 
 /** Builds an admitted native graph through real acknowledged Store operations. */
-async function workspaceFixture() {
+async function workspaceFixture(launchId?: string) {
   const f = fixture();
   const workspace = await f.store.createWorkspace('Native');
   const thread = await f.store.createThread(workspace.id, 'Native Thread');
-  const turn = await f.store.createTurn(workspace.id, thread.id, 'Input', actor);
+  const turn = launchId
+    ? admitTestWorkerTurn(
+        f.store,
+        await f.store.createTurn(workspace.id, thread.id, 'Input', actor, null, {
+          status: 'pending',
+          agentId: 'agent_codex_host',
+          executorKind: 'worker',
+        }),
+        launchId
+      )
+    : await f.store.createTurn(workspace.id, thread.id, 'Input', actor);
   const scope = nativeProductScope(f.root, { kind: 'workspace', workspaceId: workspace.id });
   return { ...f, workspace, thread, turn, scope };
 }
@@ -433,18 +444,8 @@ describe('native Store authority and immutable closure', () => {
   });
 
   it.each(['message', 'display'])('preserves %s history on terminal replay', async (kind) => {
-    const f = await workspaceFixture();
-    const session = await f.store.createAgentSession({
-      id: allocateEntityId('as'),
-      workspaceId: f.workspace.id,
-      threadId: f.thread.id,
-      agentId: 'agent_codex_host',
-      status: 'ready',
-      message: null,
-      createdAt: f.turn.startedAt!,
-      updatedAt: f.turn.startedAt!,
-    });
-    await f.store.updateTurn(f.turn.id, { agentId: session.agentId, agentSessionId: session.id });
+    const launchId = allocateEntityId('as');
+    const f = await workspaceFixture(launchId);
     const first =
       kind === 'message'
         ? message(f.turn, 'A')
@@ -578,9 +579,9 @@ describe('native Store authority and immutable closure', () => {
       };
       const patch = { status: 'failed' as const, completedAt: createdAt };
       const terminal = await f.store.completeTurn(f.turn.id, patch, input);
+      expect(f.store.getTurnLineage(terminal)?.launchId).toBe(launchId);
       expect(terminal).toMatchObject({
         id: f.turn.id,
-        agentSessionId: session.id,
         status: 'failed',
         items: [first],
       });
@@ -629,7 +630,7 @@ describe('native Store authority and immutable closure', () => {
         expect(f.store.getTurnEventsForExport(f.turn.id)).toEqual(events);
       }
       const tables =
-        'control_turns control_threads control_agent_sessions control_product_entries control_executions control_execution_steps control_work_observations runtime_evidence idempotency_requests audit_events'.split(
+        'control_turns control_threads lifecycle_original_commits control_product_entries control_executions control_execution_steps control_work_observations runtime_evidence idempotency_requests audit_events'.split(
           ' '
         );
       const snapshot = () => ({
@@ -796,20 +797,8 @@ describe('native Store authority and immutable closure', () => {
     expect(() => f.store.getTurnById(f.turn.id)).toThrow(/immutable (size|digest)/);
   });
 
-  it('retains real Server history and AgentSession lifecycle through the native worker', async () => {
+  it('retains real Server history through the native worker', async () => {
     const f = await workspaceFixture();
-    const timestamp = f.turn.startedAt!;
-    const session = await f.store.createAgentSession({
-      id: allocateEntityId('as'),
-      workspaceId: f.workspace.id,
-      threadId: f.thread.id,
-      agentId: 'agent_codex_host',
-      status: 'initializing',
-      message: null,
-      createdAt: timestamp,
-      updatedAt: timestamp,
-    });
-    await f.store.updateAgentSession(session.id, { status: 'ready', message: 'Ready' });
     const coreDb = createTestCoreDb(f.root);
     onTestFinished(() => coreDb.sqlite.close());
     ensureLocalUser(coreDb);
@@ -828,10 +817,6 @@ describe('native Store authority and immutable closure', () => {
     const reopened = await createTestServerWorkStore(coreDb);
     expect(reopened.getServerItemById(item.id)).toMatchObject({ text: 'Server changed' });
     expect(reopened.getServerTurnTranscript(turn.id)).toEqual([event]);
-    expect(reopened.getAgentSession(session.id)).toMatchObject({
-      status: 'ready',
-      message: 'Ready',
-    });
   });
 
   it.each(['running', 'completed'] as const)(
@@ -841,7 +826,6 @@ describe('native Store authority and immutable closure', () => {
       const targetId = allocateEntityId('ws');
       const threadId = allocateEntityId('th');
       const turnId = allocateEntityId('tu');
-      const sessionId = allocateEntityId('as');
       const owner = { kind: 'workspace', workspaceId: targetId } as const;
       const timestamp = f.turn.startedAt!;
       const first = {
@@ -857,7 +841,6 @@ describe('native Store authority and immutable closure', () => {
         id: turnId,
         threadId,
         owner,
-        agentSessionId: sessionId,
         status,
         completedAt: status === 'completed' ? timestamp : null,
         durationMs: status === 'completed' ? 0 : null,
@@ -887,27 +870,6 @@ describe('native Store authority and immutable closure', () => {
         knowledge: [],
         itemRevisions: [first, last],
         artifacts: [],
-        agentSessions: [
-          {
-            id: sessionId,
-            workspaceId: targetId,
-            threadId,
-            agentId: 'agent_codex_host',
-            status: status === 'completed' ? 'closed' : 'ready',
-            message: null,
-            createdAt: timestamp,
-            updatedAt: timestamp,
-            configVersion: null,
-            environmentPackageSnapshotId: null,
-            nativeHandleDigest: null,
-            retainedStorage: null,
-            policySnapshotId: null,
-            sessionCompatibilityKey: null,
-            stale: false,
-            workspaceRoots: [],
-            sandboxSummary: null,
-          },
-        ],
         turnEvents: [
           [
             turnId,
@@ -927,9 +889,6 @@ describe('native Store authority and immutable closure', () => {
       expect(reopened.getTurn(targetId, threadId, turnId).items[0]).toMatchObject({
         text: 'After',
       });
-      expect(reopened.getAgentSession(sessionId).status).toBe(
-        status === 'completed' ? 'closed' : 'ready'
-      );
       expect(reopened.listWorkspaceItemRevisions(targetId)).toMatchObject([
         { text: 'Before', note: first.note },
         { text: 'After', note: first.note },
@@ -1134,16 +1093,6 @@ describe('FsStore borrowed native owner binding', () => {
   it('keeps the caller transaction for every product read and sees native progress after rollback', async () => {
     const f = await workspaceFixture();
     const first = await f.store.createItem(message(f.turn, 'Original owner snapshot'));
-    const session = await f.store.createAgentSession({
-      id: allocateEntityId('as'),
-      workspaceId: f.workspace.id,
-      threadId: f.thread.id,
-      agentId: 'agent_codex_host',
-      status: 'ready',
-      message: null,
-      createdAt: f.turn.startedAt!,
-      updatedAt: f.turn.startedAt!,
-    });
     const db = openWorkspaceDb(f.root, f.workspace.id);
     const scope = { ...f.scope, sqlite: db.sqlite };
     const prepare = db.sqlite.prepare;
@@ -1164,7 +1113,6 @@ describe('FsStore borrowed native owner binding', () => {
       const afterConstruction = observed.length;
       const second = await f.store.createItem(message(f.turn, 'Native progress'));
       await f.store.updateThread(f.workspace.id, f.thread.id, { name: 'New native name' });
-      await f.store.updateAgentSession(session.id, { status: 'busy', message: 'Native progress' });
       await f.store.updateTurn(f.turn.id, { status: 'completed', completedAt: f.turn.startedAt! });
       // Core Storage: current SQL, not Main's caches, owns this caller's selected view.
       expect(f.store.getTurnById(f.turn.id).items).toEqual([first, second]);
@@ -1174,10 +1122,6 @@ describe('FsStore borrowed native owner binding', () => {
       expect(bound.getTurn(f.workspace.id, f.thread.id, f.turn.id).items).toEqual([first]);
       expect(bound.getTurnById(f.turn.id).items).toEqual([first]);
       expect(bound.listThreadTurns(f.workspace.id, f.thread.id)[0]!.items).toEqual([first]);
-      expect(bound.listWorkspaceAgentSessions(f.workspace.id).map(({ status }) => status)).toEqual([
-        'ready',
-      ]);
-      expect(bound.getAgentSession(session.id).status).toBe('ready');
       expect(observed.length).toBeGreaterThan(afterConstruction);
       expect(db.sqlite.inTransaction).toBe(true);
       expect(db.sqlite.open).toBe(true);
@@ -1188,7 +1132,6 @@ describe('FsStore borrowed native owner binding', () => {
         'completed'
       );
       expect(bound.getTurnById(f.turn.id).items).toEqual([first, second]);
-      expect(bound.getAgentSession(session.id).status).toBe('busy');
       expect(db.sqlite.open).toBe(true);
       expect(db.sqlite.inTransaction).toBe(false);
     } finally {
@@ -1238,8 +1181,7 @@ describe('FsStore borrowed native owner binding', () => {
       const metadataReads: string[] = [];
       // Observe the original connection without substituting a query or its result.
       db.sqlite.prepare = function (this: typeof db.sqlite, sql: string) {
-        if (/\bcontrol_(workspaces|threads|turns|agent_sessions)\b/i.test(sql))
-          metadataReads.push(sql);
+        if (/\bcontrol_(workspaces|threads|turns)\b/i.test(sql)) metadataReads.push(sql);
         return Reflect.apply(prepare, this, [sql]);
       } as typeof prepare;
       try {
@@ -1521,16 +1463,6 @@ describe('FsStore borrowed native owner binding', () => {
     const foreign = await f.store.createWorkspace('Foreign owner');
     const thread = await f.store.createThread(foreign.id, 'Foreign Thread');
     const turn = await f.store.createTurn(foreign.id, thread.id, 'Foreign input', actor);
-    const session = await f.store.createAgentSession({
-      id: allocateEntityId('as'),
-      workspaceId: foreign.id,
-      threadId: thread.id,
-      agentId: 'agent_codex_host',
-      status: 'ready',
-      message: null,
-      createdAt: turn.startedAt!,
-      updatedAt: turn.startedAt!,
-    });
     const brokenThread = await f.store.createThread(foreign.id, 'Unrelated corrupt body');
     const brokenTurn = await f.store.createTurn(
       foreign.id,
@@ -1567,7 +1499,6 @@ describe('FsStore borrowed native owner binding', () => {
         threadId: thread.id,
       });
       expect(bound.getTurnById(turn.id).id).toBe(turn.id);
-      expect(bound.getAgentSession(session.id)).toEqual(session);
       // Exact-selector miss retains the original foreign opaque fallback classification.
       expect(bound.getTurnMetadata(f.workspace.id, f.thread.id, turn.id).id).toBe(turn.id);
       expect(() => bound.getTurnById(brokenTurn.id)).toThrow(/immutable (size|digest)/);
@@ -1703,7 +1634,6 @@ describe('FsStore borrowed native owner binding', () => {
         knowledge: [],
         itemRevisions: [],
         artifacts: [],
-        agentSessions: [],
         turnEvents: [],
       })
     ).rejects.toThrow();

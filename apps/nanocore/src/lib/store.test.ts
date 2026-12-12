@@ -15,7 +15,6 @@ import {
 import { tmpdir } from 'node:os';
 import { join, sep } from 'node:path';
 import {
-  AgentSessionSchema,
   deriveEntityId,
   RequestIdSchema,
   workspaceIdForOwner,
@@ -49,11 +48,11 @@ import { seedDemoWorkspace } from '../test-support/demo-store.js';
 import { testEntityId } from '../test-support/entity-ids.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
 import { createTestStore, disposeTestStore } from '../test-support/store.js';
+import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import {
   captureWorkspaceSourceFixture,
   readWorkspaceSourceFixture,
 } from '../test-support/workspace-source.js';
-import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import { commandRequestKey, FsStore } from './store.js';
 
 const LOCAL_ACTOR = { kind: 'user', id: 'usr_00000000-0000-7000-8000-000000000001' } as const;
@@ -641,7 +640,6 @@ describe('FsStore persistence', () => {
       ],
       itemRevisions: [...store.listWorkspaceItemRevisions(workspace.id), currentReference],
       artifacts: [versionTwo],
-      agentSessions: [],
       turnEvents: [],
     };
 
@@ -959,54 +957,7 @@ describe('FsStore persistence', () => {
     expect.soft(restartedOrphan).toBeNull();
   });
 
-  it('persists an immutable actual retained-storage attachment beside native proof', async () => {
-    const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-store-retained-'));
-    const store = createTestStore({ dataRoot });
-    await seedDemoWorkspace(store);
-    const session = await store.createAgentSession({
-      id: 'as_00000000-0000-7042-83a0-3127fd547a0c',
-      agentId: 'agent_codex_host',
-      workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
-      threadId: 'th_00000000-0000-7000-8000-000000000001',
-      status: 'initializing',
-      message: null,
-      createdAt: '2026-10-03T00:00:00.000Z',
-      updatedAt: '2026-10-03T00:00:00.000Z',
-    });
-    const retainedStorage = {
-      storageRef: 'wst_00000000-0000-7ac8-9f6c-13552db6aa87',
-      workSlotRef: 'slot-exact',
-    };
-    await store.updateAgentSession(session.id, { retainedStorage });
-    await store.updateAgentSession(session.id, {
-      nativeHandleDigest: 'a'.repeat(64),
-      status: 'closed',
-    });
-    const restarted = new FsStore({ dataRoot });
-    expect(restarted.getAgentSession(session.id)).toMatchObject({
-      retainedStorage,
-      nativeHandleDigest: 'a'.repeat(64),
-    });
-    // Continuity Decision: an omitted historical generation remains unknown after reopen.
-    expect(restarted.getAgentSession(session.id).retainedStorage).not.toHaveProperty(
-      'attachmentGeneration'
-    );
-    await restarted.updateAgentSession(session.id, { retainedStorage });
-    await expect(
-      restarted.updateAgentSession(session.id, {
-        retainedStorage: { ...retainedStorage, workSlotRef: 'different' },
-      })
-    ).rejects.toThrow('attachment cannot change');
-    await expect(
-      restarted.updateAgentSession(session.id, { retainedStorage: null })
-    ).rejects.toThrow('attachment cannot change');
-    // Private attachment provenance does not enter the public protocol projection.
-    expect(AgentSessionSchema.parse(restarted.getAgentSession(session.id))).not.toHaveProperty(
-      'retainedStorage'
-    );
-  });
-
-  it('restores thread, turn, event, knowledge, artifact, and AgentSession history after restart', async () => {
+  it('restores thread, turn, event, knowledge, and artifact history after restart', async () => {
     const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-store-'));
     const store = createTestStore({ dataRoot });
     await seedDemoWorkspace(store);
@@ -1054,17 +1005,6 @@ describe('FsStore persistence', () => {
         updatedAt: turn.startedAt ?? new Date().toISOString(),
       },
       content: knowledgeSourceContent,
-    });
-    const agentSession = await store.createAgentSession({
-      id: 'as_00000000-0000-75c9-856b-dc71ec901f44',
-      agentId: 'agent_codex_host',
-      workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
-      threadId: thread.id,
-      status: 'busy',
-      message: null,
-      sessionCompatibilityKey: 'sha256:session-compatibility',
-      createdAt: turn.startedAt ?? new Date().toISOString(),
-      updatedAt: turn.startedAt ?? new Date().toISOString(),
     });
     const artifactBody = 'History survived restart.';
     const artifactRequestId = 'artifact-create-persisted';
@@ -1163,15 +1103,6 @@ describe('FsStore persistence', () => {
       knowledgeSource.title
     );
     expect(readFileSync(knowledgeSourceMaterialPath, 'utf8')).toBe(knowledgeSourceContent);
-    const sessionDb = openWorkspaceDb(dataRoot, agentSession.workspaceId);
-    try {
-      const row = sessionDb.sqlite
-        .prepare('SELECT record_json FROM control_agent_sessions WHERE id=?')
-        .get(agentSession.id) as { record_json: string };
-      expect(JSON.parse(row.record_json)).toEqual(writeRetainedV1(agentSession));
-    } finally {
-      sessionDb.sqlite.close();
-    }
     expect(
       restarted.listThreads('ws_00000000-0000-7000-8000-000000000001').map((item) => item.id)
     ).toContain(thread.id);
@@ -1197,7 +1128,6 @@ describe('FsStore persistence', () => {
     expect(
       restarted.listArtifacts('ws_00000000-0000-7000-8000-000000000001').map((item) => item.id)
     ).toContain(artifact.id);
-    expect(restarted.getAgentSession(agentSession.id)).toEqual(agentSession);
     expect(restarted.getTurnEvents(turn.id).map((event) => event.event)).toContain(
       'artifact.created'
     );
@@ -1207,72 +1137,6 @@ describe('FsStore persistence', () => {
         .agents.map((agent) => agent.id)
         .sort()
     ).toEqual([]);
-  });
-
-  it('projects AgentSession events before returning or notifying listeners', async () => {
-    const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-store-'));
-    const store = createTestStore({ dataRoot });
-    await seedDemoWorkspace(store);
-    const thread = await store.createThread(
-      'ws_00000000-0000-7000-8000-000000000001',
-      'Product-safe session events'
-    );
-    const turn = await store.createTurn(
-      'ws_00000000-0000-7000-8000-000000000001',
-      thread.id,
-      'Emit a product-safe session',
-      LOCAL_ACTOR
-    );
-    const timestamp = '2026-07-12T00:00:00.000Z';
-    const sourcePath = '/safe/fake/internal/sse-host-path-marker';
-    const agentSession = await store.createAgentSession({
-      id: 'as_00000000-0000-7f97-a4ef-1ea5a4eed1e2',
-      agentId: 'agent_codex_host',
-      workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
-      threadId: thread.id,
-      status: 'busy',
-      message: null,
-      workspaceRoots: [
-        {
-          access: 'read-write',
-          id: 'repo',
-          sourceKind: 'host-dir',
-          sourcePath,
-          workerPath: '/workspace/repo',
-        },
-      ],
-      createdAt: timestamp,
-      updatedAt: timestamp,
-    });
-    const listenerEnvelopes: string[] = [];
-    const unsubscribe = store.addTurnListener(turn.id, (event) => {
-      listenerEnvelopes.push(JSON.stringify(event));
-    });
-
-    const emitted = store.emitTurnEvent(
-      turn.id,
-      await store.persistTurnEvent(turn.id, {
-        event: 'agent.session.updated',
-        workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
-        threadId: thread.id,
-        turnId: turn.id,
-        data: { type: 'agent-session-updated', agentSession },
-      })
-    );
-    unsubscribe();
-
-    const expectedAgentSession = AgentSessionSchema.parse(agentSession);
-    const serializedEnvelopes = [JSON.stringify(emitted), ...listenerEnvelopes];
-
-    expect(listenerEnvelopes).toHaveLength(1);
-    for (const serializedEnvelope of serializedEnvelopes) {
-      const parsed = JSON.parse(serializedEnvelope) as { data: { agentSession: unknown } };
-
-      expect.soft(serializedEnvelope).not.toContain('workspaceRoots');
-      expect.soft(serializedEnvelope).not.toContain('sourcePath');
-      expect.soft(serializedEnvelope).not.toContain(sourcePath);
-      expect.soft(parsed.data.agentSession).toEqual(expectedAgentSession);
-    }
   });
 
   it('emits non-UUID completion and failure envelopes with one scoped protocol request id', async () => {
