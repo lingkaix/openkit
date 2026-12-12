@@ -1,4 +1,7 @@
-import { McpHttpEndpointSchema } from '@openkit/config-schema/mcp-credentials';
+import {
+  McpDiscoveryToolsSchema,
+  McpHttpEndpointSchema,
+} from '@openkit/config-schema/mcp-credentials';
 import {
   RequestIdSchema,
   VaultGrantIdSchema,
@@ -128,15 +131,7 @@ export const SERVER_MCP_OPERATION_DEFINITIONS = {
         versionDigest: z.string().min(1),
         observedAt: z.string().min(1),
         serverVersion: z.string().nullable(),
-        tools: z.array(
-          z
-            .object({
-              name: z.string().min(1).max(128),
-              description: z.string().max(4096).optional(),
-              inputSchema: z.record(z.string(), z.unknown()),
-            })
-            .strip()
-        ),
+        tools: McpDiscoveryToolsSchema,
       })
       .strip(),
     false,

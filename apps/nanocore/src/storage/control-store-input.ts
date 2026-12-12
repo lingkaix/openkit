@@ -1,14 +1,8 @@
 import { createHash } from 'node:crypto';
-import { WorkspaceMcpToolNameSchema } from '@openkit/config-schema';
 import { canonicalJsonText, compareCodeUnits } from '@openkit/protocol';
 import { z } from 'zod';
 
-/** Closed MCP Tool input shared without importing its runtime persistence owner. */
-export const WorkerCapabilityMcpToolSchema = z.object({
-  name: WorkspaceMcpToolNameSchema,
-  description: z.string().optional(),
-  inputSchema: z.record(z.string(), z.unknown()),
-});
+export { McpToolDefinitionSchema as WorkerCapabilityMcpToolSchema } from '@openkit/config-schema/mcp-credentials';
 
 type PresentFacts<T> = {
   [K in keyof T as undefined extends T[K] ? never : K]: T[K];

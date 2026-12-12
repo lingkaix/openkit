@@ -58,6 +58,7 @@ export async function createMcpHttpStub(
     readonly beforeList?: () => Promise<void>;
     /** `finite` returns two pages. `nonterminating` repeats one cursor forever. */
     readonly toolPages?: 'finite' | 'nonterminating';
+    readonly toolNames?: readonly string[];
     /** `2026-07-28` serves the stateless era. Omitted servers stay on the session era. */
     readonly protocolEra?: '2026-07-28';
   } = {}
@@ -144,7 +145,7 @@ export async function createMcpHttpStub(
         };
       }
       return {
-        tools: [echo],
+        tools: options.toolNames?.map((name) => ({ ...echo, name })) ?? [echo],
         ...(options.catalogTtlMs === undefined ? {} : { ttlMs: options.catalogTtlMs }),
       };
     });

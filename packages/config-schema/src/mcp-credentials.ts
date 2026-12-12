@@ -13,6 +13,21 @@ export const WorkspaceMcpToolNameSchema = z
   .max(256)
   .refine((value) => value === value.trim(), 'MCP tool names must not have outer whitespace.');
 
+/** Shared live Tool projection for discovery, preview and retained snapshots. */
+export const McpToolDefinitionSchema = z.object({
+  name: WorkspaceMcpToolNameSchema,
+  description: z.string().optional(),
+  inputSchema: z.record(z.string(), z.unknown()),
+});
+
+/** A name must select exactly one Tool in a discovery result. */
+export const McpDiscoveryToolsSchema = z
+  .array(McpToolDefinitionSchema)
+  .refine(
+    (tools) => new Set(tools.map((tool) => tool.name)).size === tools.length,
+    'Duplicate MCP tool names.'
+  );
+
 /** Canonical non-secret HTTP endpoint shared by declaration, transport and browser request validation. */
 export const McpHttpEndpointSchema = z.url().refine((value) => {
   let endpoint: URL;

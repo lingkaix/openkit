@@ -15,6 +15,7 @@ import type {
   WorkspaceMcpServerCatalog,
 } from '@openkit/config-schema';
 import { resolveWorkspaceMcpServer, WorkspaceMcpToolNameSchema } from '@openkit/config-schema';
+import { McpDiscoveryToolsSchema } from '@openkit/config-schema/mcp-credentials';
 import type { PolicyDecision } from '@openkit/policy-kernel';
 import {
   allocateEntityId,
@@ -117,7 +118,6 @@ import {
   readMcpToolDefinitionAdmission,
   readTurnMcpToolSchemaSnapshot as readTurnMcpToolSchemaSnapshotInDb,
   requireMcpDefinitionApprovalSource,
-  WorkerCapabilityMcpToolSchema,
 } from './runtime/mcp-tool-schema-snapshots.js';
 import {
   dispatchOpenkitGenerativeTool,
@@ -3448,18 +3448,9 @@ async function observeWorkerMcpTools(input: {
     description?: string | undefined;
   }>;
   try {
-    snapshotTools = live.tools
-      .map((tool) =>
-        WorkerCapabilityMcpToolSchema.parse({
-          inputSchema: tool.inputSchema,
-          name: tool.name,
-          ...(tool.description !== undefined ? { description: tool.description } : {}),
-        })
-      )
-      .sort((left, right) => (left.name < right.name ? -1 : left.name > right.name ? 1 : 0));
-    if (new Set(snapshotTools.map((tool) => tool.name)).size !== snapshotTools.length) {
-      throw new Error('Duplicate MCP tool names.');
-    }
+    snapshotTools = McpDiscoveryToolsSchema.parse(live.tools).sort((left, right) =>
+      left.name < right.name ? -1 : left.name > right.name ? 1 : 0
+    );
   } catch {
     try {
       await input.input.workerMcpGateway.closeServerIfIdle(gatewayInput);

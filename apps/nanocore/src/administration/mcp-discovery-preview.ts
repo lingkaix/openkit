@@ -3,6 +3,7 @@ import { existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import type { OperationInput, OperationOutput } from '@openkit/app-api-schemas';
 import { digestOpenKitTree } from '@openkit/config-schema';
+import { McpDiscoveryToolsSchema } from '@openkit/config-schema/mcp-credentials';
 import { createPrivateTreeSync, removePrivateTreeSync } from '@openkit/storage';
 import { authorizeWorkspace, requireAdministratorOperation } from '../auth/operation-authorizer.js';
 import { loadResourceCatalog, mcpTransportFromDeclaration } from '../catalog/resource-catalog.js';
@@ -413,17 +414,12 @@ export async function previewMcpDiscovery(
         const now = authority(item.grantId);
         if (now.reference.currentVersion !== item.version) throw materialChanged();
       }
-      const tools = live.tools.map((tool) => ({
-        name: tool.name,
-        ...(tool.description !== undefined ? { description: tool.description } : {}),
-        inputSchema: tool.inputSchema,
-      }));
       observation = {
         mcpId: input.mcpId,
         versionDigest: input.versionDigest,
         observedAt: new Date().toISOString(),
         serverVersion: live.serverVersion,
-        tools,
+        tools: McpDiscoveryToolsSchema.parse(live.tools),
       };
       if (Buffer.byteLength(JSON.stringify(observation), 'utf8') > MCP_RESULT_MAX_BYTES)
         throw new OperationError(

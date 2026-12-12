@@ -21,12 +21,12 @@ import { openCoreDb, openWorkspaceDb } from '../storage/db.js';
 import { applyMigrations, applyScopedMigrations } from '../storage/migrate.js';
 import { ensureLocalUser, FIXTURE_LOCAL_USER_ID } from '../test-support/local-user.js';
 import { createMcpHttpStub } from '../test-support/mcp-http-stub.js';
+import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import { recordVaultAuditEvent } from '../vault/vault-admin-audit-events.js';
 import { getVaultGrant } from '../vault/vault-grants.js';
 import { createVaultUnlockState } from '../vault/vault-unlock-state.js';
 import { listVaultUseRecords } from '../vault/vault-use-records.js';
 import { listVaultInjectionReceipts } from '../vault-injection-receipts.js';
-import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 
 // F1 fault-owner adapter: the same real after-INSERT rollback seam as the sealed
 // standalone-Audit observer, scoped to this original preview identity and otherwise disarmed.
@@ -357,6 +357,42 @@ describe('explicit administrator MCP discovery preview', () => {
       status: 403,
     });
     expect(upstream.observed).toEqual([]);
+  });
+  it.each([
+    { field: 'name', name: 'a'.repeat(129), description: 'Echo' },
+    { field: 'description', name: 'echo', description: 'x'.repeat(4097) },
+  ])(
+    'returns the full live Tool $field through the preview operation',
+    async ({ name, description }) => {
+      const f = fixture();
+      const upstream = await createMcpHttpStub({
+        toolNames: [name],
+        credentialListEcho: description,
+      });
+      cleanup.push(() => upstream.close());
+      const input = await seed(f, upstream.url);
+      const result = await f.call('administration.mcp-discovery-preview', input);
+      expect(result.tools).toMatchObject([{ name, description }]);
+    }
+  );
+  it.each([
+    { reason: 'duplicate', toolNames: ['echo', 'echo'] },
+    { reason: 'overlong', toolNames: ['a'.repeat(257)] },
+  ])('rejects $reason Tool names with a failed terminal preview Audit', async ({ toolNames }) => {
+    const f = fixture();
+    const upstream = await createMcpHttpStub({ toolNames });
+    cleanup.push(() => upstream.close());
+    const input = await seed(f, upstream.url);
+    await expect(f.call('administration.mcp-discovery-preview', input)).rejects.toMatchObject({
+      status: 503,
+    });
+    // The first Audit confirms startup. Only the second records the discovery outcome.
+    expect(
+      auditEvents
+        .listSqliteAuditEvents(f.coreDb.sqlite)
+        .filter((event) => event.action === 'administration.mcp-discovery-preview')
+        .map((event) => event.outcome)
+    ).toEqual(['succeeded', 'failed']);
   });
   it('refuses an endless paginated list without a partial result or tool execution', async () => {
     const f = fixture();

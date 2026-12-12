@@ -14,3 +14,4 @@
 - `workspace.delete` `sha256:4b9ee8138f7e5059a26f7dde0ec96d3058823a70ca84e586725c66f5bd7a8eb3` → `sha256:457951b176d9c24d36f917146bc54ed48f7f518f56d1dfac3888ca2d08058614` — B1 requires Archived before deletion. Use workspace.archive with deleteAfter enabled to archive and delete in one command.
 # #795 — Align the Action Center schema with the kinds and actions live producers emit.
 - `thread.dashboard` `sha256:ad03300185f1c755e777d07f5e5573b42424e7ac02a7c89e650276fceeaafe58` → `sha256:ee2c556950fa9051c37960be7f63afa245edd15e8bb91e557655fa18acb26b09` — Align the Action Center schema with the kinds and actions live producers emit.
+- `administration.mcp-discovery-preview` `sha256:29bf6d7fc9878d4dd9b871f5d6702c1f3e7235911f107d0016ae59fd39505fd4` → `sha256:f57f27616e77254ac40b2314f1031aa55adb8891585ae2abb3a12faf8d4fbb39` — Return unique live Tool names up to 256 characters without outer whitespace and full descriptions within the observation byte limit.
