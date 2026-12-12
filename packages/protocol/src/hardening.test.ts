@@ -114,7 +114,8 @@ describe('protocol hardening boundary', () => {
       durationMs: null,
     });
 
-    expect(turn.agentSessionId).toBe('as_00000000-0000-7860-9e37-d1a60b30c856');
+    expect(turn.agentId).toBe('agent_codex');
+    expect(turn).not.toHaveProperty('agentSessionId');
     expect(turn.triggerSource?.kind).toBe('user-input');
   });
 

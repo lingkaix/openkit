@@ -3,7 +3,6 @@ import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 import {
   ActorRefSchema,
-  AgentSessionSchema,
   ApiErrorSchema,
   ApprovalRequestSchema,
   ArtifactSchema,
@@ -30,7 +29,6 @@ const cases = [
   { name: 'item', schema: ItemSchema },
   { name: 'artifact', schema: ArtifactSchema },
   { name: 'approval-request', schema: ApprovalRequestSchema },
-  { name: 'agent-session', schema: AgentSessionSchema },
   { name: 'capability-call', schema: CapabilityCallSchema },
   { name: 'usage-record', schema: UsageRecordSchema },
   { name: 'audit-event', schema: AuditEventSchema },

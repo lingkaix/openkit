@@ -1279,30 +1279,11 @@ function turnEvent(sequence: number, event = 'turn.started') {
   };
 }
 
-/** Returns one internal-only AgentSession stream event. */
-function agentSessionEvent(sequence: number) {
+function additiveEvent(sequence: number) {
   return {
-    protocolVersion: PROTOCOL_VERSION,
-    event: 'agent.session.updated',
-    sequence,
-    requestId,
-    timestamp,
-    workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
-    threadId: 'th_00000000-0000-7000-8000-000000000001',
-    turnId: 'tu_00000000-0000-77e3-bfde-66477d556f64',
-    data: {
-      type: 'agent-session-updated',
-      agentSession: {
-        id: 'as_00000000-0000-7860-9e37-d1a60b30c856',
-        agentId: 'agent_demo',
-        workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
-        threadId: 'th_00000000-0000-7000-8000-000000000001',
-        status: 'busy',
-        message: null,
-        createdAt: timestamp,
-        updatedAt: timestamp,
-      },
-    },
+    ...turnEvent(sequence),
+    event: 'future.progress',
+    data: { type: 'future-progress', detail: 'Processing' },
   } as const;
 }
 
@@ -1504,11 +1485,9 @@ describe('createCoreClient', () => {
     ]);
   });
 
-  it('exports only the ordinary product SSE envelope type', () => {
-    // @ts-expect-error AgentSession events are internal and cannot inhabit the ordinary SSE type.
-    const internalOnlyEvent: SseEventEnvelope = agentSessionEvent(1);
-
-    expect(ProductSseEventEnvelopeSchema.safeParse(internalOnlyEvent).success).toBe(false);
+  it('exports the ordinary forward-compatible product SSE envelope', () => {
+    const event: SseEventEnvelope = additiveEvent(1);
+    expect(ProductSseEventEnvelopeSchema.parse(event)).toEqual(event);
   });
 
   it('exposes composed sub-clients without deprecated flat aliases', () => {
@@ -5019,13 +4998,13 @@ describe('createCoreClient', () => {
     }
   );
 
-  it('withholds AgentSession events and projects embedded Turns over fetch SSE', async () => {
+  it('preserves additive events and strips launch identity from embedded Turns over fetch SSE', async () => {
     const terminal = turnEvent(2, 'turn.completed');
     const iterator = subscribeTurnEvents({
       baseUrl: 'https://nanocore.test',
       fetch: async () =>
         sseResponse([
-          agentSessionEvent(1),
+          additiveEvent(1),
           {
             ...terminal,
             data: {
@@ -5044,6 +5023,7 @@ describe('createCoreClient', () => {
       workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
     })[Symbol.asyncIterator]();
 
+    await expect(iterator.next()).resolves.toEqual({ done: false, value: additiveEvent(1) });
     const result = await iterator.next();
 
     expect(result).toMatchObject({
@@ -5054,7 +5034,7 @@ describe('createCoreClient', () => {
     await expect(iterator.next()).resolves.toEqual({ value: undefined, done: true });
   });
 
-  it('withholds AgentSession events and projects embedded Turns over EventSource SSE', async () => {
+  it('preserves additive events and strips launch identity from embedded Turns over EventSource SSE', async () => {
     FakeEventSource.instances = [];
     const terminal = turnEvent(2, 'turn.completed');
     const iterator = subscribeTurnEvents({
@@ -5066,7 +5046,7 @@ describe('createCoreClient', () => {
     })[Symbol.asyncIterator]();
     const source = FakeEventSource.instances[0]!;
 
-    source.emit('message', agentSessionEvent(1));
+    source.emit('message', additiveEvent(1));
     source.emit('message', {
       ...terminal,
       data: {
@@ -5079,6 +5059,7 @@ describe('createCoreClient', () => {
         },
       },
     });
+    await expect(iterator.next()).resolves.toEqual({ done: false, value: additiveEvent(1) });
     const result = await iterator.next();
 
     expect(result).toMatchObject({

@@ -2,9 +2,7 @@ import { describe, expect, it } from 'vitest';
 import type { StopReason } from './index.js';
 import {
   ActorRefSchema,
-  AgentSessionSchema,
-  AgentSessionStatusSchema,
-  AgentSessionUpdatedEventSchema,
+  AgentSandboxSummarySchema,
   ApprovalStatusSchema,
   ArchiveThreadRequestSchema,
   ArtifactSchema,
@@ -82,21 +80,6 @@ describe('canonical enums', () => {
     ]);
   });
 
-  it('exports the canonical AgentSession status values', () => {
-    expect(AgentSessionStatusSchema.options).toEqual([
-      'created',
-      'initializing',
-      'ready',
-      'busy',
-      'idle',
-      'degraded',
-      'interrupted',
-      'failed',
-      'closed',
-    ]);
-    expect(AgentSessionStatusSchema.safeParse('suspended').success).toBe(false);
-  });
-
   it('exports the canonical item delta kind values', () => {
     expect(ItemDeltaKindSchema.options).toEqual([
       'text-delta',
@@ -168,7 +151,7 @@ describe('canonical enums', () => {
 });
 
 describe('protocol schemas', () => {
-  it('projects ordinary SSE without AgentSession events or Turn identity', () => {
+  it('keeps launch identity off ordinary SSE and rejects retired events in canonical history', () => {
     const turn = {
       id: 'tu_00000000-0000-7bde-8e11-bbfbdf1c1bf6',
       owner: { kind: 'workspace', workspaceId: 'ws_00000000-0000-7000-8000-000000000001' },
@@ -209,32 +192,14 @@ describe('protocol schemas', () => {
       expect(parsed.data).not.toHaveProperty('turn.agentSessionId');
     }
 
-    const agentSessionEvent = {
+    const retired = {
       ...envelope,
       event: 'agent.session.updated',
-      data: {
-        type: 'agent-session-updated',
-        agentSession: {
-          id: 'as_00000000-0000-7860-9e37-d1a60b30c856',
-          agentId: 'agent_demo',
-          workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
-          threadId: 'th_00000000-0000-7000-8000-000000000001',
-          status: 'busy',
-          message: null,
-          createdAt: '2026-04-15T00:00:00Z',
-          updatedAt: '2026-04-15T00:00:01Z',
-        },
-      },
+      data: { type: 'agent-session-updated' },
     };
-
-    expect(ForwardCompatibleSseEventEnvelopeSchema.safeParse(agentSessionEvent).success).toBe(true);
-    for (const internalMarker of [
-      agentSessionEvent,
-      { ...agentSessionEvent, event: 'error' },
-      { ...agentSessionEvent, data: { type: 'error', code: 'demo', message: 'Demo.' } },
-    ]) {
-      expect(ProductSseEventEnvelopeSchema.safeParse(internalMarker).success).toBe(false);
-    }
+    expect(SseEventEnvelopeSchema.safeParse(retired).success).toBe(false);
+    expect(ForwardCompatibleSseEventEnvelopeSchema.parse(retired).data).toEqual(retired.data);
+    expect(ProductSseEventEnvelopeSchema.parse(retired).data).toEqual(retired.data);
 
     const malformedTurn = {
       ...turn,
@@ -618,24 +583,16 @@ describe('protocol schemas', () => {
     ).toBe('usr_00000000-0000-7e68-be9b-ac7521cb7be0');
   });
 
-  it('accepts product-safe sandbox summaries on AgentSessions', () => {
-    const session = AgentSessionSchema.parse({
-      id: 'as_00000000-0000-78be-889a-02eee50dd060',
-      agentId: 'agent_codex_host',
-      workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
-      threadId: 'th_00000000-0000-7000-8000-000000000001',
-      status: 'ready',
-      message: null,
-      sandboxSummary: {
-        access: 'read-write',
-        workspaceRootRefs: ['outputs'],
-        summary: 'Workspace artifacts are writable.',
-      },
-      createdAt: '2026-04-15T00:00:00Z',
-      updatedAt: '2026-04-15T00:00:00Z',
-    });
-
-    expect(session.sandboxSummary?.workspaceRootRefs[0]).toBe('outputs');
+  it('keeps sandbox summaries on the Agent catalog boundary', () => {
+    const summary = {
+      access: 'read-write',
+      workspaceRootRefs: ['outputs'],
+      summary: 'Workspace artifacts are writable.',
+    };
+    expect(AgentSandboxSummarySchema.parse(summary)).toEqual(summary);
+    expect(AgentSandboxSummarySchema.safeParse({ ...summary, access: 'unknown' }).success).toBe(
+      false
+    );
   });
 
   it('round-trips meta responses with namespaced capability flags and optional item metadata', () => {
@@ -646,7 +603,6 @@ describe('protocol schemas', () => {
         'core.artifacts',
         'core.interrupt',
         'core.knowledge.edit',
-        'core.agent_session.visible',
         'core.stream.replay',
       ],
       eventFamilies: ['turn.started', 'item.delta', 'item.completed'],
@@ -849,7 +805,7 @@ describe('protocol schemas', () => {
     ).toBe(true);
   });
 
-  it('omits AgentSession identity from ordinary Turn projections while durable Turn retains it', () => {
+  it('keeps launch identity off both canonical and ordinary Turns', () => {
     const turn = {
       id: 'tu_00000000-0000-7bde-8e11-bbfbdf1c1bf6',
       owner: { kind: 'workspace', workspaceId: 'ws_00000000-0000-7000-8000-000000000001' },
@@ -865,7 +821,7 @@ describe('protocol schemas', () => {
       durationMs: null,
     };
 
-    expect(TurnSchema.parse(turn).agentSessionId).toBe('as_00000000-0000-7860-9e37-d1a60b30c856');
+    expect(TurnSchema.parse(turn)).not.toHaveProperty('agentSessionId');
     const ordinaryTurn = ProductTurnSchema.parse(turn);
     expect(ordinaryTurn).not.toHaveProperty('agentSessionId');
     expect(
@@ -1627,22 +1583,6 @@ describe('protocol schemas', () => {
     ]);
   });
 
-  it('parses AgentSessions with nullable sandbox summaries', () => {
-    const parsed = AgentSessionSchema.parse({
-      id: 'as_00000000-0000-78be-889a-02eee50dd060',
-      agentId: 'agent_codex_host',
-      workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
-      threadId: 'th_00000000-0000-7000-8000-000000000001',
-      status: 'ready',
-      message: null,
-      sandboxSummary: null,
-      createdAt: '2026-04-15T00:00:00Z',
-      updatedAt: '2026-04-15T00:00:00Z',
-    });
-
-    expect(parsed.sandboxSummary).toBeNull();
-  });
-
   it('rejects invalid SSE event names', () => {
     expect(() => SseEventNameSchema.parse('invalid.event')).toThrow();
   });
@@ -1704,24 +1644,6 @@ describe('protocol schemas', () => {
     });
 
     expect(parsed.name).toBe('Updated thread');
-  });
-
-  it('accepts AgentSession update events', () => {
-    const parsed = AgentSessionUpdatedEventSchema.parse({
-      type: 'agent-session-updated',
-      agentSession: {
-        id: 'as_00000000-0000-78be-889a-02eee50dd060',
-        agentId: 'agent_codex_host',
-        workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
-        threadId: 'th_00000000-0000-7000-8000-000000000001',
-        status: 'busy',
-        message: null,
-        createdAt: '2026-04-15T00:00:00Z',
-        updatedAt: '2026-04-15T00:00:01Z',
-      },
-    });
-
-    expect(parsed.agentSession.status).toBe('busy');
   });
 
   it('validates workspace kind as a closed enum in update requests', () => {
