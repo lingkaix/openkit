@@ -55,7 +55,10 @@ function readCopiedGenerationMembers(path: string): Array<Record<string, unknown
 }
 
 /** Reads membership from each selected Workspace generation. `skipIds` are faulted files. */
-function readWorkspaceMemberSnapshot(dataRoot: string, skipIds: readonly string[] = []): unknown[] {
+function readWorkspaceMemberSnapshot(
+  dataRoot: string,
+  skipIds: readonly string[] = []
+): Array<Record<string, unknown>> {
   const server = new Database(join(dataRoot, 'server', 'db', 'core.sqlite'), {
     readonly: true,
     fileMustExist: true,
@@ -279,9 +282,7 @@ it.each(['corrupt', 'missing'] as const)(
       expect(after.prepare('SELECT * FROM workspace_registry ORDER BY workspace_id').all()).toEqual(
         registryBefore
       );
-      const personalMembers = membersBefore.filter(
-        (row) => (row as { workspace_id: string }).workspace_id === personalId
-      );
+      const personalMembers = membersBefore.filter((row) => row.workspace_id === personalId);
       expect(
         sortWorkspaceMemberRows([
           ...readWorkspaceMemberSnapshot(dataRoot, [personalId]),

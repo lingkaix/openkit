@@ -46,7 +46,7 @@ import {
 } from '../storage/control-store-worker-client.js';
 import { openCoreDb, openWorkspaceDb, readWorkspaceLifecycle } from '../storage/db.js';
 import { applyMigrations } from '../storage/migrate.js';
-import { deleteWorkspaceGeneration } from '../storage/workspace-lifecycle.js';
+import { archiveWorkspace, deleteWorkspaceGeneration } from '../storage/workspace-lifecycle.js';
 import { openAdmittedTestNanoHost } from '../test-support/admitted-nanohost.js';
 import { createDemoStore } from '../test-support/demo-store.js';
 import { testEntityId } from '../test-support/entity-ids.js';
@@ -62,6 +62,7 @@ import {
   readOwnerMembershipRow,
   readOwnerMembershipRows,
   removePlacementTestMember,
+  runPlacementMembershipSql,
 } from '../test-support/workspace-membership-location.js';
 import { createWorkerEnvironmentOperations } from '../worker-environments/worker-environment-operations.js';
 import {
@@ -90,6 +91,7 @@ import {
   type WorkspaceAuthorityEvaluation,
   type WorkspaceAuthorityOptions,
 } from './operation-authorizer.js';
+import { disableCanonicalUser } from './user-lifecycle.js';
 
 // Clone the immutable projection only in this test module so a definition fixture can replace its matching access row.
 vi.mock('./operation-access.js', async (importOriginal) => {
@@ -139,7 +141,7 @@ async function createPersistedAuthFixture(coreDb: ReturnType<typeof openCoreDb>,
         ('usr_00000000-0000-7241-80d8-0d46cb74b40d', 'Missing Member', 'missing-member@example.com', false, ?, ?, 'human', 'active'),
         ('usr_00000000-0000-7171-af76-f9d024000442', 'Removed Member', 'removed-member@example.com', false, ?, ?, 'human', 'active'),
         ('usr_00000000-0000-7b43-8df8-fd24a5ccdbe8', 'Viewer Member', 'viewer-member@example.com', false, ?, ?, 'human', 'active'),
-        ('usr_00000000-0000-7e63-b85a-c188de8ee1c3', 'Disabled Member', 'disabled-member@example.com', false, ?, ?, 'human', 'disabled')`
+        ('usr_00000000-0000-7e63-b85a-c188de8ee1c3', 'Disabled Member', 'disabled-member@example.com', false, ?, ?, 'human', 'active')`
     )
     .run(now, now, now, now, now, now, now, now);
 
@@ -185,6 +187,11 @@ async function createPersistedAuthFixture(coreDb: ReturnType<typeof openCoreDb>,
     'usr_00000000-0000-7e63-b85a-c188de8ee1c3',
     new Date(timestamp)
   );
+
+  // Only an active user can accept the invitation. Keep the membership after disablement.
+  coreDb.sqlite.transaction(() =>
+    disableCanonicalUser(coreDb, 'usr_00000000-0000-7e63-b85a-c188de8ee1c3', new Date(timestamp))
+  )();
 
   const demoThread = store.listThreads(workspace.id)[0];
   if (!demoThread) {
@@ -1064,7 +1071,7 @@ describe('central Workspace operation authorizer', () => {
     expect(evaluate).toThrow(failure);
   });
 
-  it('restricts a former Policy author to current membership and refuses an inactive Workspace', () => {
+  it('restricts a former Policy author to current membership and refuses an inactive Workspace', async () => {
     const userId = 'usr_00000000-0000-7b43-8df8-fd24a5ccdbe8';
     const token = createOpenKitAccessTokenRecord(fixture.coreDb, {
       ownerUserId: userId,
@@ -1114,6 +1121,16 @@ describe('central Workspace operation authorizer', () => {
     expect(capture).not.toHaveBeenCalled();
 
     // The Core registry lifecycle, rather than local Workspace display status, gates authority.
+    await fixture.store.updateTurn(fixture.turn.id, {
+      status: 'completed',
+      completedAt: new Date().toISOString(),
+    });
+    await openAdmittedTestNanoHost(fixture.coreDb);
+    await archiveWorkspace(
+      { coreDb: fixture.coreDb, store: fixture.store, workspaceId: fixture.workspace.id },
+      { kind: 'session', userId: 'usr_00000000-0000-7000-8000-000000000001' },
+      false
+    );
     const registry = getWorkspaceRegistryLifecycleFact(fixture.coreDb, fixture.workspace.id)!;
     const deleting = fixture.coreDb.sqlite.transaction(() =>
       beginWorkspaceDeletion({
@@ -2318,34 +2335,23 @@ describe('central Workspace operation authorizer', () => {
   });
 
   it('denies administration submit when the actor Quick Chat owner membership is removed', async () => {
-    const actorQuickChatId = quickChatWorkspaceIdForUser(
-      'usr_00000000-0000-7241-80d8-0d46cb74b40d'
-    );
+    const userId = 'usr_00000000-0000-7241-80d8-0d46cb74b40d';
+    const actorQuickChatId = quickChatWorkspaceIdForUser(userId);
     const now = new Date().toISOString();
-    await fixture.store.ensureQuickChatWorkspace('usr_00000000-0000-7241-80d8-0d46cb74b40d');
-    fixture.coreDb.sqlite
-      .prepare(
-        `INSERT INTO workspace_registry (
-          workspace_id, owner_user_id, status, revision, created_at, updated_at
-        ) VALUES (?, 'usr_00000000-0000-7241-80d8-0d46cb74b40d', 'active', 1, ?, ?)`
-      )
-      .run(actorQuickChatId, now, now);
-    admitPlacementTestMember(
-      fixture.coreDb,
-      actorQuickChatId,
-      'usr_00000000-0000-7241-80d8-0d46cb74b40d',
-      new Date(now)
-    );
-    removePlacementTestMember(
-      fixture.coreDb,
-      actorQuickChatId,
-      'usr_00000000-0000-7241-80d8-0d46cb74b40d',
-      new Date(now)
-    );
-    presentServerAdmin(
-      'usr_00000000-0000-7241-80d8-0d46cb74b40d',
-      testEntityId('tok', 'token_admin_removed_qc')
-    );
+    await fixture.store.ensureQuickChatWorkspace(userId);
+    recordWorkspaceOwnerMembership({
+      coreDb: fixture.coreDb,
+      workspaceId: actorQuickChatId,
+      ownerUserId: userId,
+    });
+    // Normal removal forbids removing the owner. Inject the retained fault in the published generation.
+    runPlacementMembershipSql(fixture.coreDb, actorQuickChatId, (db) => {
+      db.prepare(
+        `UPDATE workspace_members SET status = 'removed', removed_at = ?, updated_at = ?, revision = revision + 1
+         WHERE workspace_id = ? AND user_id = ?`
+      ).run(now, now, actorQuickChatId, userId);
+    });
+    presentServerAdmin(userId, testEntityId('tok', 'token_admin_removed_qc'));
 
     const beforeThreads = fixture.store.listThreads(actorQuickChatId);
     const beforeReceipts = fixture.store.listCommandRequests();
