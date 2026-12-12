@@ -19,6 +19,7 @@ import { createDemoStore, DEMO_WORKSPACE_ID } from '../test-support/demo-store.j
 import { FIXTURE_LOCAL_USER_ID } from '../test-support/local-user.js';
 import { schedulerFixtureInput } from '../test-support/scheduler-admissions.js';
 import { disposeTestStore } from '../test-support/store.js';
+import { admitTestWorkerTurn } from '../test-support/thread-session-report.js';
 import { shutdownControlStoreWorkerClient } from './control-store-worker-client.js';
 import { type CoreDb, openCoreDb, openWorkspaceDb } from './db.js';
 
@@ -536,21 +537,21 @@ it('uses the exact retained package model preference and refuses a package from 
       threadId: f.thread.id,
       workspaceInputIds: [],
     });
-    await f.store.createAgentSession({
-      id: pkg.scope.agentSessionId,
-      workspaceId: DEMO_WORKSPACE_ID,
-      threadId: f.thread.id,
-      agentId: pkg.agent.agentId,
-      status: 'busy',
-      message: null,
+    const queued = await f.store.createTurn(
+      DEMO_WORKSPACE_ID,
+      f.thread.id,
+      'Recorded preference',
+      f.actor,
+      null,
+      {
+        turnId: pkg.scope.turnId,
+        status: 'pending',
+        executorKind: 'worker',
+        agentId: pkg.agent.agentId,
+      }
+    );
+    admitTestWorkerTurn(f.store, queued, pkg.scope.agentSessionId, {
       environmentPackageSnapshotId: pkg.snapshotId,
-      createdAt: '2026-11-08T12:00:00.000Z',
-      updatedAt: '2026-11-08T12:00:00.000Z',
-    });
-    await f.store.createTurn(DEMO_WORKSPACE_ID, f.thread.id, 'Recorded preference', f.actor, null, {
-      turnId: pkg.scope.turnId,
-      agentSessionId: pkg.scope.agentSessionId,
-      agentId: pkg.agent.agentId,
     });
     const result = await f.read();
     expect(result.response.status).toBe(200);
@@ -570,9 +571,14 @@ it('uses the exact retained package model preference and refuses a package from 
       environmentPackage: foreign,
       createdAt: '2026-11-08T12:02:00.000Z',
     });
-    await f.store.updateAgentSession(pkg.scope.agentSessionId, {
-      environmentPackageSnapshotId: foreign.snapshotId,
-    });
+    // Corrupt the retained reference only after proving the original package projection.
+    expect(
+      db.sqlite
+        .prepare(
+          "UPDATE lifecycle_original_commits SET intent_json=json_set(intent_json,'$.launch.packageSnapshotId',?) WHERE edge_id='T1' AND request_id=?"
+        )
+        .run(foreign.snapshotId, queued.id).changes
+    ).toBe(1);
     const later = await f.read();
     expect(later.response.status).toBe(200);
     expect(later.body.environment.model).toBeNull();

@@ -28,7 +28,7 @@ afterEach(async () => {
 });
 
 /** Uses real call, measurement and route-lineage publishers in a canonical native Workspace. */
-async function fixture(withSession = false) {
+async function fixture(withLaunch = false) {
   const root = mkdtempSync(join(tmpdir(), 'timeline-environment-'));
   const coreDb = createTestCoreDb(root);
   const handles: ReturnType<typeof openWorkspaceDb>[] = [];
@@ -44,22 +44,7 @@ async function fixture(withSession = false) {
     'conversation',
     { visibility: 'workspace' }
   );
-  const sessionId = withSession ? allocateEntityId('as') : null;
-  if (sessionId)
-    await store
-      .createAgentSession({
-        id: sessionId,
-        agentId: 'agent_demo',
-        workspaceId: DEMO_WORKSPACE_ID,
-        threadId: thread.id,
-        status: 'created',
-        message: null,
-        createdAt: new Date().toISOString(),
-        updatedAt: new Date().toISOString(),
-      })
-      .catch((cause) => {
-        throw new Error('Environment fixture Session publication failed', { cause });
-      });
+  const sessionId = withLaunch ? allocateEntityId('as') : null;
   const turn = await store
     .createTurn(DEMO_WORKSPACE_ID, thread.id, 'Measure this exact run', actor, null, {})
     .catch((cause) => {
@@ -79,7 +64,7 @@ async function fixture(withSession = false) {
     const family = options.family ?? 'llm';
     const sourceSession =
       options.sessionId === undefined
-        ? (sessionId ?? sourceTurn.agentSessionId ?? null)
+        ? (sessionId ?? store.getTurnLineage(sourceTurn)?.launchId ?? null)
         : options.sessionId;
     const started = await startCapabilityCall({
       workspaceDb: db,
@@ -87,8 +72,7 @@ async function fixture(withSession = false) {
       authorityActor: actor,
       threadId: sourceTurn.threadId,
       turnId: sourceTurn.id,
-      agentId:
-        sourceTurn.agentId ?? (sourceSession ? store.getAgentSession(sourceSession).agentId : null),
+      agentId: sourceTurn.agentId ?? (sourceSession ? 'agent_demo' : null),
       agentSessionId: sourceSession,
       family,
       operation: family === 'llm' ? 'responses.create' : 'mcp.call-tool',
@@ -321,22 +305,29 @@ describe('Recorded per-run timeline environment', () => {
     ]);
   }, 30_000);
 
-  it('does not borrow measurements from another run with the same recorded Session or another Thread', async () => {
+  it('does not borrow measurements from another run with the same recorded launch or another Thread', async () => {
     const f = await fixture(true);
     const own = await f.call();
     await f.usage(own, [
       { category: 'llm', unit: 'tokens', source: 'gateway-observed', quantity: 7 },
     ]);
-    // The real Session identifies both calls. This ledger test claims no Runtime binding or physical execution.
-    expect(own.context.agentSessionId).toBe(f.store.getAgentSession(f.sessionId!).id);
+    // Two distinct call records share one recorded launch identifier. The ledger must qualify by Turn.
+    expect(own.context.agentSessionId).toBe(f.sessionId);
     await f.store.completeTurn(f.turn.id, {
       status: 'completed',
       completedAt: new Date().toISOString(),
     });
     const later = await f.store
-      .createTurn(DEMO_WORKSPACE_ID, f.thread.id, 'Same Session, different run', f.actor, null, {})
+      .createTurn(
+        DEMO_WORKSPACE_ID,
+        f.thread.id,
+        'Same launch label, different run',
+        f.actor,
+        null,
+        {}
+      )
       .catch((cause) => {
-        throw new Error('Environment fixture successor Session Turn publication failed', { cause });
+        throw new Error('Environment fixture successor Turn publication failed', { cause });
       });
     const otherCall = await f.call({ turn: later });
     expect(otherCall.context.agentSessionId).toBe(own.context.agentSessionId);

@@ -22,6 +22,7 @@ import { createDemoStore } from './test-support/demo-store.js';
 import { testEntityId } from './test-support/entity-ids.js';
 import { ensureLocalUser, FIXTURE_LOCAL_USER_ID } from './test-support/local-user.js';
 import { operationRequest } from './test-support/operation-request.js';
+import { admitTestWorkerTurn } from './test-support/thread-session-report.js';
 import { recordWorkspaceOwnerMembership } from './test-support/workspace-membership.js';
 
 describe('workspace dashboard app API', () => {
@@ -221,7 +222,9 @@ describe('workspace dashboard app API', () => {
       {
         kind: 'user',
         id: 'usr_00000000-0000-7000-8000-000000000001',
-      }
+      },
+      null,
+      { status: 'pending', agentId: 'agent_codex_host', executorKind: 'worker' }
     );
     const attentionThread = await store.createThread(
       'ws_00000000-0000-7000-8000-000000000001',
@@ -253,7 +256,7 @@ describe('workspace dashboard app API', () => {
     const artifactRequestId = 'artifact-create-workspace-completion';
     const artifactBody = 'Review is complete.';
 
-    await store.updateTurn(activeTurn.id, { agentId: 'agent_codex_host' });
+    admitTestWorkerTurn(store, activeTurn, testEntityId('as', activeTurn.id));
 
     const approval = store.createApproval({
       id: 'ap_workspace_attention',
@@ -304,16 +307,6 @@ describe('workspace dashboard app API', () => {
       updatedAt: completedAt,
     });
     await store.updateTurn(completedTurn.id, { status: 'completed', completedAt });
-    await store.createAgentSession({
-      id: testEntityId('as', `session_${activeThread.id}`),
-      agentId: 'agent_codex_host',
-      workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
-      threadId: activeThread.id,
-      status: 'busy',
-      message: null,
-      createdAt: activeTurn.startedAt ?? completedAt,
-      updatedAt: activeTurn.startedAt ?? completedAt,
-    });
     coreDb = openCoreDb(dataRoot);
     ensureLocalUser(coreDb);
     for (const workspace of store.listWorkspaces()) {

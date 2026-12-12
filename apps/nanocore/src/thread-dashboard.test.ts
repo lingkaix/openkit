@@ -26,6 +26,7 @@ import { createDemoStore } from './test-support/demo-store.js';
 import { testEntityId } from './test-support/entity-ids.js';
 import { ensureLocalUser } from './test-support/local-user.js';
 import { operationRequest } from './test-support/operation-request.js';
+import { admitTestWorkerTurn } from './test-support/thread-session-report.js';
 import { recordWorkspaceOwnerMembership } from './test-support/workspace-membership.js';
 import { admitPlacementTestMember } from './test-support/workspace-membership-location.js';
 
@@ -920,31 +921,24 @@ describe('thread dashboard app API', () => {
       'ws_00000000-0000-7000-8000-000000000001',
       'Dashboard thread'
     );
-    const turn = await store.createTurn(
+    const queued = await store.createTurn(
       'ws_00000000-0000-7000-8000-000000000001',
       thread.id,
       'Run dashboard turn',
       {
         kind: 'user',
         id: 'usr_00000000-0000-7000-8000-000000000001',
+      },
+      null,
+      {
+        status: 'pending',
+        agentId: 'agent_codex_host',
+        agentProfileId: 'default',
+        executorKind: 'worker',
       }
     );
-    const agentSessionId = testEntityId('as', `session_sim_turn_${turn.id}`);
-    await store.createAgentSession({
-      id: agentSessionId,
-      agentId: 'agent_codex_host',
-      workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
-      threadId: thread.id,
-      status: 'busy',
-      message: null,
-      createdAt: turn.startedAt ?? new Date().toISOString(),
-      updatedAt: turn.startedAt ?? new Date().toISOString(),
-    });
-    await store.updateTurn(turn.id, {
-      agentId: 'agent_codex_host',
-      agentProfileId: 'default',
-      agentSessionId,
-    });
+    const agentSessionId = testEntityId('as', queued.id);
+    const turn = admitTestWorkerTurn(store, queued, agentSessionId);
     const artifact = await store.createArtifact({
       id: 'ar_00000000-0000-7ac7-b330-01ee34662a73',
       workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
@@ -1001,7 +995,7 @@ describe('thread dashboard app API', () => {
     });
   });
 
-  it('does not expose lineage from a different persisted AgentSession', async () => {
+  it('does not expose lineage from a previous Worker launch', async () => {
     const storeRoot = mkdtempSync(join(tmpdir(), 'openkit-thread-dashboard-lineage-'));
     onTestFinished(async () => {
       await shutdownControlStoreWorkerClient();
@@ -1011,8 +1005,22 @@ describe('thread dashboard app API', () => {
     const store = await createDemoStore({ dataRoot: storeRoot });
     const thread = await store.createThread(
       'ws_00000000-0000-7000-8000-000000000001',
-      'Fresh simulator session'
+      'Fresh simulator Turn'
     );
+    const previous = await store.createTurn(
+      'ws_00000000-0000-7000-8000-000000000001',
+      thread.id,
+      'Old Turn',
+      { kind: 'user', id: 'usr_00000000-0000-7000-8000-000000000001' },
+      7,
+      { status: 'pending', agentId: 'agent_codex_host', executorKind: 'worker' }
+    );
+    const oldLaunch = testEntityId('as', 'session_old');
+    admitTestWorkerTurn(store, previous, oldLaunch);
+    await store.updateTurn(previous.id, {
+      status: 'completed',
+      completedAt: new Date().toISOString(),
+    });
     await store.createTurn(
       'ws_00000000-0000-7000-8000-000000000001',
       thread.id,
@@ -1022,26 +1030,6 @@ describe('thread dashboard app API', () => {
         id: 'usr_00000000-0000-7000-8000-000000000001',
       }
     );
-    await store.createAgentSession({
-      id: testEntityId('as', 'session_old'),
-      agentId: 'agent_codex_host',
-      workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
-      threadId: thread.id,
-      status: 'busy',
-      message: null,
-      configVersion: 7,
-      workspaceRoots: [
-        {
-          access: 'read-write',
-          id: 'old-root',
-          sourceKind: 'host-dir',
-          sourcePath: '/old/root',
-          workerPath: '/workspace/old-root',
-        },
-      ],
-      createdAt: '2026-07-01T00:00:00.000Z',
-      updatedAt: '2026-07-01T00:00:00.000Z',
-    });
     const app = createApp({ store });
 
     const res = await app.request('/api/app/operations/thread.dashboard', {
@@ -1056,6 +1044,7 @@ describe('thread dashboard app API', () => {
     expect(res.status).toBe(200);
     const body = await res.json();
     expect(body).not.toHaveProperty('activeSession');
+    expect(JSON.stringify(body)).not.toContain(oldLaunch);
     expect(body.artifacts).toEqual([]);
     expect(body.workStatus.latestArtifact).toBeNull();
   });
