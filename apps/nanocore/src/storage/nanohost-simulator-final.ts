@@ -26,7 +26,6 @@ export function applyNanoHostSimulatorFinalStatus(
   const { lineage } = input;
   if (
     !backend ||
-    backend.backendSessionId !== `self-check_${lineage.packageSnapshotId}` ||
     backend.packageSnapshotId !== attempt.inputRef ||
     backend.sandboxBindingRef !== attempt.bindingRef ||
     backend.workspaceHandoffState !== 'complete' ||

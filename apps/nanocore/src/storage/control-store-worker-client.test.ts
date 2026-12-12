@@ -1727,7 +1727,7 @@ describe('admitted NanoHost owner worker', () => {
           identity: {
             agentSessionId,
             backendKind: 'openshell',
-            backendSessionId: `self-check_${packageSnapshotId}`,
+            backendSessionId: allocateEntityId('sbxi'),
             deploymentId,
             packageSnapshotId,
             runtimeTargetId: nanoHostTarget.targetId,

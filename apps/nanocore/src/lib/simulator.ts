@@ -753,7 +753,7 @@ export class SimulatedTurnExecutor implements TurnExecutor, ExecutionBackend {
           createdAt: timestamp,
           environmentPackage,
         });
-        const backendSessionId = `self-check_${environmentPackage.snapshotId}`;
+        const backendSessionId = allocateEntityId('sbxi');
         const backendLineage = workerBackendLineageFromRuntimeImage(
           environmentPackage.runtime.image,
           environmentPackage.runtime.environment?.imageDigest
@@ -1082,9 +1082,8 @@ export class SimulatedTurnExecutor implements TurnExecutor, ExecutionBackend {
           }
         ),
       }));
-      // Real backend identities and incomplete output keep their existing exclusion.
+      // Exact retained output and complete cleanup keep this closeout bound to the original attempt.
       if (
-        session.backendSessionId !== `self-check_${session.packageSnapshotId}` ||
         !isDeepStrictEqual(backendSession, session) ||
         session.state !== 'cleaned' ||
         session.workspaceHandoffState !== 'complete' ||

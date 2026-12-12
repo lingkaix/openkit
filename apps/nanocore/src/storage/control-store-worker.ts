@@ -4109,15 +4109,11 @@ const transactionHandlers: {
   'backend-session'(owner, sqlite, request) {
     if (!request.simulatorCoreIdentity) throw new ControlProductPreconditionError();
     const input = request.input;
-    if (input.kind === 'materializing') {
-      if (input.identity.backendSessionId !== `self-check_${input.identity.packageSnapshotId}`)
-        throw new ControlProductPreconditionError();
-    } else {
+    if (input.kind !== 'materializing') {
       if (input.kind !== 'transition' && input.kind !== 'handoff')
         throw new ControlProductPreconditionError();
       const session = getWorkerBackendSession({ sqlite }, input.attemptId);
-      if (!session || session.backendSessionId !== `self-check_${session.packageSnapshotId}`)
-        throw new ControlProductPreconditionError();
+      if (!session) throw new ControlProductPreconditionError();
     }
     const result = withSimulatorCore(owner, request.simulatorCoreIdentity, (core) =>
       applyControlBackendSession(
