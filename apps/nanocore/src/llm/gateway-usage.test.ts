@@ -283,7 +283,7 @@ describe('GatewayUsageTracker', () => {
       cacheWriteTokens: 20,
       completionTokens: 5,
       endpoint: 'chat_completions',
-      inputTokens: 100,
+      inputTokens: 120,
       lastObservedAt: '2026-05-26T00:00:00.000Z',
       model: 'claude-sonnet-4-5',
       providerId: 'openai',
