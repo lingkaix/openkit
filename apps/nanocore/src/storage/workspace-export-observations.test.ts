@@ -14,14 +14,18 @@ import {
 import { FsStore } from '../lib/store.js';
 import { digestLlmSystemPrompt } from '../llm/system-prompt-digest.js';
 import { recordAgentEnvironmentPackageSnapshot } from '../runtime/aep-snapshot-ledger.js';
+import { prepareWorkerTurnJournalIntents } from '../runtime/worker-governance-turn-executor.js';
 import { terminalizeGovernedWorkerTurn } from '../runtime/worker-turn-failure.js';
+import { createSchedulerAdmissionEntry } from '../scheduler-records.js';
 import { createTestAgentSetup } from '../test-support/agent-environment.js';
 import { createApp } from '../test-support/app.js';
 import { createDemoWorkspaceForUser } from '../test-support/demo-store.js';
 import { testEntityId } from '../test-support/entity-ids.js';
+import { recordTestExecutionAttempt } from '../test-support/execution-attempt.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
 import { notebookImportFixture } from '../test-support/notebook-import.js';
 import { resolveAgentEnvironmentPackage } from '../test-support/prepared-agent-environment.js';
+import { schedulerFixtureInput } from '../test-support/scheduler-admissions.js';
 import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import { createEncryptedFileVaultBackend } from '../vault/vault-encrypted-file-backend.js';
 import { FileStorageAdmission } from './artifacts/file-admission.js';
@@ -81,32 +85,27 @@ describe('work observation portable closure', () => {
         ownerUserId: 'usr_00000000-0000-7000-8000-000000000001',
         workspaceId: workspace.id,
       });
+      const agentSetup = createTestAgentSetup();
       const turn = await store.createTurn(
         workspace.id,
         thread.id,
         'Portable runtime recovery',
         { kind: 'user', id: 'usr_00000000-0000-7000-8000-000000000001' },
         null,
-        { captureCoverage: { scope: 'workspace', value: 'off' } }
+        {
+          status: 'running',
+          executorKind: 'worker',
+          agentId: agentSetup.manifest.id,
+          captureCoverage: { scope: 'workspace', value: 'off' },
+        }
       );
       const db = workspaceDb(dataRoot, workspace.id);
       const owner = { threadId: thread.id, turnId: turn.id };
       try {
-        const agentSetup = createTestAgentSetup();
-        const session = await store.createAgentSession({
-          id: 'as_00000000-0000-73ad-ab4c-ebd551f7a576',
-          agentId: agentSetup.manifest.id,
-          workspaceId: workspace.id,
-          threadId: thread.id,
-          status: 'idle',
-          message: null,
-          createdAt: turn.startedAt!,
-          updatedAt: turn.startedAt!,
-        });
         const environmentPackage = await resolveAgentEnvironmentPackage({
           captureCoverage: { scope: 'workspace', value: 'off' },
           agentSetup,
-          agentSessionId: session.id,
+          agentSessionId: 'as_00000000-0000-73ad-ab4c-ebd551f7a576',
           triggerActor: turn.triggerActor,
           backend: { kind: 'openshell' },
           requestId: 'portable-runtime',
@@ -116,12 +115,36 @@ describe('work observation portable closure', () => {
           workspaceRoots: [],
         });
         await recordAgentEnvironmentPackageSnapshot(db, {
-          createdAt: turn.startedAt!,
+          createdAt: environmentPackage.createdAt,
           environmentPackage,
         });
-        await store.updateAgentSession(session.id, {
-          environmentPackageSnapshotId: environmentPackage.snapshotId,
+        // A packaged self-check has an original materialization journal and no Task context slot.
+        const entry = createSchedulerAdmissionEntry(coreDb, {
+          ...owner,
+          workspaceId: workspace.id,
+          requestId: 'portable-runtime',
+          queueEntryId: `queue_${turn.id}`,
+          backendId: 'nanohost',
+          triggerActor: turn.triggerActor,
+          requestedAgentId: agentSetup.manifest.id,
+          profileRef: null,
+          inputRef: schedulerFixtureInput(workspace.id, turn.id, 'Portable runtime recovery'),
         });
+        const attempt = recordTestExecutionAttempt(coreDb, {
+          entry,
+          attemptId: testEntityId('attempt', turn.id),
+          agentSessionId: environmentPackage.scope.agentSessionId,
+          inputRef: environmentPackage.snapshotId,
+          bindingRef: `binding:${turn.id}`,
+          sessionCompatibilityKey: 'fixture',
+          now: () => turn.startedAt!,
+        });
+        await store.updateTurn(
+          turn.id,
+          { agentId: agentSetup.manifest.id },
+          { journalIntents: prepareWorkerTurnJournalIntents(db, environmentPackage, attempt, null) }
+        );
+        expect(store.getTurnLineage(turn)?.launchId).toBe(environmentPackage.scope.agentSessionId);
         for (const [index, corr] of [undefined, 'explicit-runtime-group'].entries()) {
           await appendWorkObservation(db, {
             ...owner,
@@ -221,7 +244,7 @@ describe('work observation portable closure', () => {
           ]);
         }
         const terminal = await terminalizeGovernedWorkerTurn({
-          agentSessionId: null,
+          agentSessionId: environmentPackage.scope.agentSessionId,
           completedAt: turn.startedAt!,
           errorCode: 'worker_governance_restart_recovery',
           message: 'Worker execution was interrupted during NanoCore restart recovery.',
@@ -334,7 +357,6 @@ describe('work observation portable closure', () => {
         knowledge: [],
         itemRevisions: [],
         artifacts: [],
-        agentSessions: [],
         turnEvents: [],
       });
       recordWorkspaceOwnerMembership({
@@ -496,7 +518,6 @@ describe('work observation portable closure', () => {
       knowledge: [],
       itemRevisions: [],
       artifacts: [],
-      agentSessions: [],
       turnEvents: [],
     });
     recordWorkspaceOwnerMembership({

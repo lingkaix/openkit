@@ -30,13 +30,13 @@ import {
 import { notebookImportFixture } from '../test-support/notebook-import.js';
 import { operationRequest } from '../test-support/operation-request.js';
 import { resolveAgentEnvironmentPackage } from '../test-support/prepared-agent-environment.js';
+import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import {
   bindThreadMaterial,
   createWorkspaceMaterial,
   listExportableWorkspaceMaterialRows,
   saveWorkspaceMaterialRevision,
 } from '../workspace-materials.js';
-import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import { publishArtifactVersionRecord } from './artifacts/artifact-version-records.js';
 import { getControlStoreWorkerClient } from './control-store-worker-client.js';
 import { openCoreDb, openWorkspaceDb } from './db.js';
@@ -399,7 +399,6 @@ describe('workspace export verifier', () => {
         itemRevisions: [],
         artifacts: [],
         artifactReviews: [],
-        agentSessions: [],
         turnEvents: [],
         knowledge: [],
         auditEvents: [event],
@@ -434,7 +433,6 @@ describe('workspace export verifier', () => {
       itemRevisions: [],
       artifacts: [],
       artifactReviews: [],
-      agentSessions: [],
       turnEvents: [],
       knowledge: [],
     });
@@ -690,7 +688,6 @@ describe('workspace export verifier', () => {
           materialId: 'mat_00000000-0000-73c9-9f22-f7782f4c52a3',
         },
       ],
-      agentSessions: [],
       turnEvents: [],
       workspaceQuarantineRecords: [
         {
@@ -712,7 +709,6 @@ describe('workspace export verifier', () => {
     expect(existsSync(join(root, WORKSPACE_EXPORT_MANIFEST_FILE))).toBe(true);
     expect(exported.checkedFiles).toEqual([
       'records/agent-resource-catalog.json',
-      'records/agent-sessions.jsonl',
       'records/artifact-reviews.jsonl',
       'records/evaluation-candidate-sets.jsonl',
       'records/item-revisions.jsonl',
@@ -812,35 +808,6 @@ describe('workspace export verifier', () => {
       status: 'completed',
       text: 'Current answer revision.',
       completedAt: timestamp,
-    };
-    const agentSession = {
-      retainedStorage: {
-        storageRef: 'wst_00000000-0000-7ac8-9f6c-13552db6aa87',
-        workSlotRef: 'slot-source',
-      },
-      id: 'as_00000000-0000-7d81-8a02-21a51fa74819',
-      agentId: 'agent_codex_host',
-      workspaceId: workspace.id,
-      threadId: thread.id,
-      status: 'idle',
-      message: null,
-      sandboxSummary: null,
-      configVersion: 1,
-      environmentPackageSnapshotId: null,
-      policySnapshotId: null,
-      sessionCompatibilityKey: null,
-      stale: false,
-      workspaceRoots: [
-        {
-          id: 'root_source',
-          sourceKind: 'host-dir',
-          sourcePath: '/private/source/workspace',
-          workerPath: '/workspace/source',
-          access: 'read-write',
-        },
-      ],
-      createdAt: timestamp,
-      updatedAt: timestamp,
     };
     const artifact = {
       id: 'ar_00000000-0000-7e0d-8050-96f36ec9a01f',
@@ -973,23 +940,22 @@ describe('workspace export verifier', () => {
         userInputResponseItem,
       ],
       status: 'running',
-      agentSessionId: null,
       error: null,
       configVersion: null,
       startedAt: timestamp,
       completedAt: null,
       durationMs: null,
     };
-    const agentSessionEvent = {
+    const turnEvent = {
       protocolVersion: PROTOCOL_VERSION,
-      event: 'agent.session.updated',
+      event: 'turn.updated',
       sequence: 1,
       requestId: null,
       timestamp,
       workspaceId: workspace.id,
       threadId: thread.id,
       turnId: turn.id,
-      data: { type: 'agent-session-updated', agentSession },
+      data: { type: 'turn-updated', turn },
     };
     const artifactDeltaEvent = {
       protocolVersion: PROTOCOL_VERSION,
@@ -1069,8 +1035,7 @@ describe('workspace export verifier', () => {
       ],
       artifacts: [artifact],
       artifactReviews: [],
-      agentSessions: [agentSession],
-      turnEvents: [[turn.id, [agentSessionEvent, artifactDeltaEvent, approvalEvent]]],
+      turnEvents: [[turn.id, [turnEvent, artifactDeltaEvent, approvalEvent]]],
     };
 
     const exported = writeWorkspaceExportTree(exportInput);
@@ -1094,7 +1059,7 @@ describe('workspace export verifier', () => {
     expect.soft(readFileSync(artifactBodyPath, 'utf8')).toBe(artifact.content.body);
     expect.soft(verifyWorkspaceExportTree({ exportRoot: root })).toEqual(exported);
 
-    expect(readFileSync(join(root, 'records/agent-sessions.jsonl'), 'utf8')).not.toContain('wst_');
+    expect(existsSync(join(root, 'records/agent-sessions.jsonl'))).toBe(false);
 
     const unresolvedRoot = freshExportRoot('openkit-workspace-history-unresolved-writer-');
     const unresolvedItems = turn.items.filter((item) => item.type !== 'user-input-response');
@@ -1239,7 +1204,6 @@ describe('workspace export verifier', () => {
         itemRevisions: [],
         artifacts: [],
         artifactReviews: [],
-        agentSessions: [],
         turnEvents: [],
         portableFileState,
       });
@@ -1283,7 +1247,6 @@ describe('workspace export verifier', () => {
       knowledge: fixture.knowledge,
       itemRevisions: [],
       artifacts: [],
-      agentSessions: [],
       turnEvents: [],
     });
     const sourceKnowledgeBaseId = readDefaultKnowledgeBaseId({
@@ -1375,7 +1338,6 @@ describe('workspace export verifier', () => {
       knowledge: [],
       itemRevisions: [],
       artifacts: [],
-      agentSessions: [],
       turnEvents: [],
     });
     const sourceKnowledgeBaseId = readDefaultKnowledgeBaseId({
@@ -1571,7 +1533,6 @@ describe('workspace export verifier', () => {
       itemRevisions: [],
       artifacts: [],
       artifactReviews: [],
-      agentSessions: [],
       turnEvents: [],
       gitPushRecords: [
         {
@@ -1642,7 +1603,6 @@ describe('workspace export verifier', () => {
       itemRevisions: [],
       artifacts: [],
       artifactReviews: [],
-      agentSessions: [],
       turnEvents: [],
     });
     // Retired fact fixtures retain their former complete rows, so refusal protects authored content.
@@ -1754,23 +1714,6 @@ describe('workspace export verifier', () => {
       workspaceCwd: '/workspace',
       workspaceRoots: [],
     });
-    const workerSession = {
-      id: 'as_00000000-0000-7b98-8803-ea4242ad797b',
-      agentId: 'agent_codex_host',
-      workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
-      threadId: workerThread.id,
-      status: 'idle',
-      message: null,
-      sandboxSummary: null,
-      configVersion: null,
-      environmentPackageSnapshotId: workerPackage.snapshotId,
-      policySnapshotId: null,
-      sessionCompatibilityKey: null,
-      stale: false,
-      workspaceRoots: [],
-      createdAt: timestamp,
-      updatedAt: timestamp,
-    };
     writeWorkspaceExportTree({
       exportRoot: root,
       exportId: 'wsexp_00000000-0000-7693-ae39-6c3f6020c3c4',
@@ -1791,7 +1734,6 @@ describe('workspace export verifier', () => {
       itemRevisions: [],
       artifacts: [],
       artifactReviews: [],
-      agentSessions: [workerSession],
       turnEvents: [],
       resolvedAgentSetups: [
         {
@@ -1876,7 +1818,6 @@ describe('workspace export verifier', () => {
         expect.arrayContaining([
           'control_workspaces',
           'control_threads',
-          'control_agent_sessions',
           'control_turns',
           'control_product_entries',
         ])
@@ -1990,7 +1931,6 @@ it.each([false, true])(
       itemRevisions: [],
       artifacts: [],
       artifactReviews: [],
-      agentSessions: [],
       turnEvents: [],
     });
     const verified = verifyWorkspaceExportTree({ exportRoot });
