@@ -2883,7 +2883,8 @@ describe('SimulatedTurnExecutor', () => {
             'completed'
           );
         },
-        { timeout: 15_000 }
+        // Match the foreground dashboard poll for a running Turn (Web RUNNING_POLL_MS).
+        { interval: 5_000, timeout: 15_000 }
       );
       return turn;
     };
