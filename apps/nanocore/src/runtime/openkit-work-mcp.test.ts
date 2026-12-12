@@ -40,13 +40,14 @@ import { ensureLocalUser } from '../test-support/local-user.js';
 import { admitTestNativeEnvironment } from '../test-support/native-environment.js';
 import { observeRetainedItemBodies } from '../test-support/retained-body-observation.js';
 import { schedulerFixtureInput } from '../test-support/scheduler-admissions.js';
+import { admitTestWorkerTurn } from '../test-support/thread-session-report.js';
+import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import { publishTestWorkspaceNotebook } from '../test-support/workspace-notebook-publication.js';
 import {
   createWorkspaceMaterial,
   getWorkspaceMaterialRevision,
   saveWorkspaceMaterialRevision,
 } from '../workspace-materials.js';
-import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import { resolveAgentEnvironmentPackage } from './agent-environment.js';
 import {
   dispatchOpenkitWorkTool,
@@ -96,13 +97,20 @@ async function submissionFixture(turnInputs: Buffer[] = []) {
   const coreDb = openCoreDb(dataRoot);
   applyMigrations(coreDb);
   const store = await createDemoStore({ dataRoot });
+
+  recordWorkspaceOwnerMembership({
+    coreDb,
+    workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
+    ownerUserId: ensureLocalUser(coreDb),
+  });
   const fileAdmission = new FileStorageAdmission(dataRoot, () => 0n);
   const filePayloadPaths = turnInputs.map((bytes, ordinal) => {
     const path = join(dataRoot, `input-${ordinal}`);
     writeFileSync(path, bytes);
     return path;
   });
-  const turn = await store.createTurn(
+  const agentSetup = createTestAgentSetup();
+  const queued = await store.createTurn(
     'ws_00000000-0000-7000-8000-000000000001',
     'th_00000000-0000-7000-8000-000000000001',
     'Submit a finished file',
@@ -111,21 +119,25 @@ async function submissionFixture(turnInputs: Buffer[] = []) {
       id: 'usr_00000000-0000-7000-8000-000000000001',
     },
     null,
-    turnInputs.length
-      ? {
-          fileInputs: turnInputs.map((bytes, ordinal) => ({
-            name: `input-${ordinal}.txt`,
-            mediaType: 'text/plain',
-            sizeBytes: bytes.length,
-            contentDigest: `sha256:${createHash('sha256').update(bytes).digest('hex')}`,
-          })),
-          filePayloadPaths,
-          fileWriteAdmission: fileAdmission,
-        }
-      : undefined
+    {
+      status: 'pending',
+      executorKind: 'worker',
+      agentId: agentSetup.manifest.id,
+      ...(turnInputs.length
+        ? {
+            fileInputs: turnInputs.map((bytes, ordinal) => ({
+              name: `input-${ordinal}.txt`,
+              mediaType: 'text/plain',
+              sizeBytes: bytes.length,
+              contentDigest: `sha256:${createHash('sha256').update(bytes).digest('hex')}`,
+            })),
+            filePayloadPaths,
+            fileWriteAdmission: fileAdmission,
+          }
+        : {}),
+    }
   );
   const native = await openAdmittedTestNanoHost(coreDb);
-  const agentSetup = createTestAgentSetup();
   const nativeFixture = new Database(serverStoragePath(dataRoot, 'nanohost'), {
     fileMustExist: true,
   });
@@ -139,30 +151,17 @@ async function submissionFixture(turnInputs: Buffer[] = []) {
     readNanoHostEnvironment: native.value.owner.read,
     captureCoverage: { scope: 'server', value: 'off' },
     agentSessionId: 'as_00000000-0000-75c5-83d7-1a74418e3a38',
-    triggerActor: turn.triggerActor,
+    triggerActor: queued.triggerActor,
     userId: 'usr_00000000-0000-7000-8000-000000000001',
     backend: { kind: 'openshell' },
     createdAt: '2026-10-05T00:00:00.000Z',
     requestId: 'req_turn_start',
-    turn,
+    turn: queued,
     workspaceCwd: '/workspace/output',
     workspaceRoots: [],
   });
-  await store.createAgentSession({
-    id: environmentPackage.scope.agentSessionId,
-    agentId: environmentPackage.agent.agentId,
-    workspaceId: workspaceIdForOwner(turn.owner),
-    threadId: turn.threadId,
-    status: 'busy',
-    message: null,
+  const turn = admitTestWorkerTurn(store, queued, environmentPackage.scope.agentSessionId, {
     environmentPackageSnapshotId: environmentPackage.snapshotId,
-    createdAt: environmentPackage.createdAt,
-    updatedAt: environmentPackage.createdAt,
-  });
-  await store.updateTurn(turn.id, {
-    status: 'running',
-    agentId: environmentPackage.agent.agentId,
-    agentSessionId: 'as_00000000-0000-75c5-83d7-1a74418e3a38',
   });
   const workspaceDb = openWorkspaceDb(dataRoot, 'ws_00000000-0000-7000-8000-000000000001');
   applyScopedMigrations(workspaceDb);
@@ -757,28 +756,22 @@ describe('submission authority and byte evidence', () => {
     expect(fixture.captureArtifact).toHaveBeenCalledTimes(1);
   });
 
-  it.each(['agentId', 'agentSessionId'] as const)(
+  it.each(['agentId', 'launchId'] as const)(
     'refuses replay when canonical source %s contradicts the original AEP',
     async (field) => {
       const fixture = await submissionFixture();
       await fixture.submit();
-      if (field === 'agentSessionId') {
+      if (field === 'launchId') {
         const contradictoryId = testEntityId('as', 'contradictory-source');
-        await fixture.store.createAgentSession({
-          ...fixture.store.getAgentSession(fixture.environmentPackage.scope.agentSessionId),
-          id: contradictoryId,
-          status: 'closed',
-        });
-        await shutdownControlStoreWorkerClient();
-        // Inject coherent at-rest corruption, not a supported live reassignment of immutable lineage.
+        // Inject one lineage fault after the original publication has been acknowledged.
         expect(
           fixture.workspaceDb.sqlite
             .prepare(
-              "UPDATE control_turns SET agent_session_id=?, record_json=json_set(record_json,'$.agentSessionId',?) WHERE id=?"
+              "UPDATE lifecycle_original_commits SET intent_json=json_set(intent_json,'$.launch.launchId',?) WHERE edge_id='T1' AND request_id=?"
             )
-            .run(contradictoryId, contradictoryId, fixture.turn.id).changes
+            .run(contradictoryId, fixture.turn.id).changes
         ).toBe(1);
-        expect(fixture.store.getTurnById(fixture.turn.id).agentSessionId).toBe(contradictoryId);
+        expect(fixture.store.getTurnLineage(fixture.turn)?.launchId).toBe(contradictoryId);
       } else {
         await fixture.store.updateTurn(fixture.turn.id, { [field]: 'contradictory-source' });
       }
