@@ -219,7 +219,7 @@ The durable Turn state set is `Queued`, `Running`, `Waiting`, `Cancelling`, `Com
 
 The public protocol projection uses lowercase status values. `Queued` projects as `pending`; `Running`, `Waiting`, and `Cancelling` project as `running`; `Completed` and `Failed` project as `completed` and `failed`; `Cancelled` projects as `interrupted` when its recorded `cancel_reason` is `interrupted` and otherwise as `cancelled`. These public values are projections, not additional durable states.
 
-When a step requests a human Gate, the Turn moves from `Running` to `Waiting`. Resolution returns it to `Queued`, expiry fails it, and cancellation cancels it. The Gate is a separate pending request record; it never becomes a Turn state.
+When a step requests a human Gate, the Turn moves from `Running` to `Waiting`. Approval or a continuable denial returns it to `Queued`, expiry fails it, and cancellation cancels it. The Gate is a separate pending request record; it never becomes a Turn state.
 
 The three named derived sets, not one undifferentiated finished predicate, classify the public projection:
 
