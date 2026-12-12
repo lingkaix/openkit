@@ -1,3 +1,4 @@
+import { sql } from 'drizzle-orm';
 import { index, integer, sqliteTable, text } from 'drizzle-orm/sqlite-core';
 
 /** Durable injection visibility classes derived from the shared schema. */
@@ -44,6 +45,9 @@ export const vaultInjectionPlans = sqliteTable(
     createdAt: text('created_at').notNull(),
   },
   (table) => [
+    index('vault_injection_plans_open_idx')
+      .on(table.grantId, table.grantScope, table.grantOwnerId, table.grantGeneration)
+      .where(sql`${table.status}='active'`),
     index('vault_injection_plans_grant_idx').on(table.grantId, table.status),
     index('vault_injection_plans_capability_idx').on(table.capabilityId, table.status),
   ]

@@ -55,7 +55,9 @@ import type { NanoHostCoveredReadinessClose } from './nanohost-epoch-invalidatio
 import type { NanoHostEpochInvalidation, NanoHostEpochReceipt } from './nanohost-port.js';
 import { NativeThreadLoginSchema } from './native-thread-login.js';
 import { type StorageDecision, storageRequestId } from './storage-owner.js';
-import { changeVaultRow, insertVaultGrant, vaultOrigin, vaultRows } from './vault-homes.js';
+import { holdsGrant, repairVaultSupply, revokeGrantTokens } from './vault-derived-native.js';
+import { changeVaultRow, insertVaultGrant } from './vault-home-writer.js';
+import { vaultOrigin, vaultRows } from './vault-homes.js';
 import {
   type AdvanceActiveVaultReferenceVersionInput,
   assertAllowedInjectionPaths,
@@ -106,12 +108,7 @@ import {
   type VaultUseRecord,
   vaultCredentialWriterOf,
 } from './vault-native-codecs.js';
-import {
-  livePlanOrigin,
-  proveVaultSupply,
-  repairVaultSupply,
-  revokeGrantTokens,
-} from './vault-supply.js';
+import { livePlanOrigin, proveVaultSupply } from './vault-supply.js';
 import { nativeProductScope } from './workspace-file-records.js';
 import { isTargetIssuedEffectAuthority } from './workspace-import-authority.js';
 
@@ -622,10 +619,12 @@ function createVaultInjectionPlan(
 
   const timestamp = input.now?.() ?? new Date().toISOString();
 
-  const origin = proveVaultSupply(coreDb, grant);
-  coreDb.sqlite
-    .prepare(
-      `INSERT OR IGNORE INTO vault_injection_plans (
+  const previous = getVaultInjectionPlan(coreDb, input.planId);
+  if (!previous) {
+    const origin = proveVaultSupply(coreDb, grant);
+    coreDb.sqlite
+      .prepare(
+        `INSERT OR IGNORE INTO vault_injection_plans (
         plan_id,
         grant_id, grant_scope, grant_owner_id, grant_generation, material_version,
         package_snapshot_id,
@@ -640,28 +639,28 @@ function createVaultInjectionPlan(
         status,
         created_at
       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-    )
-    .run(
-      input.planId,
-      input.grantId,
-      origin.scope,
-      origin.id,
-      origin.generation,
-      origin.version,
-      input.packageSnapshotId ?? null,
-      input.capabilityId ?? null,
-      input.injectionVisibility,
-      input.targetPath ?? null,
-      input.targetEnvVarName ?? null,
-      input.expirationBehavior,
-      input.revocationBehavior,
-      input.redactionRule,
-      input.backendCapabilityRequirement,
-      'active',
-      timestamp
-    );
-
-  const stored = requireVaultInjectionPlan(coreDb, input.planId);
+      )
+      .run(
+        input.planId,
+        input.grantId,
+        origin.scope,
+        origin.id,
+        origin.generation,
+        origin.version,
+        input.packageSnapshotId ?? null,
+        input.capabilityId ?? null,
+        input.injectionVisibility,
+        input.targetPath ?? null,
+        input.targetEnvVarName ?? null,
+        input.expirationBehavior,
+        input.revocationBehavior,
+        input.redactionRule,
+        input.backendCapabilityRequirement,
+        'active',
+        timestamp
+      );
+  }
+  const stored = previous ?? requireVaultInjectionPlan(coreDb, input.planId);
   // The clock and lifecycle status are not creation input identity; replay preserves their stored facts.
   if (
     stored.grantId !== input.grantId ||
@@ -793,7 +792,7 @@ function revokeVaultInjectionReceipts(coreDb: CoreDb, target: ReceiptRevocationT
     if (
       reference &&
       writer?.mode === 'gateway' &&
-      getVaultInjectionReceipt(coreDb, writer.holder)?.grantId === target.grantId
+      holdsGrant(coreDb, writer.holder, target.grantId, origin)
     )
       settleVaultCredentialWriter(coreDb, reference, writer.holder, 'fenced');
   }

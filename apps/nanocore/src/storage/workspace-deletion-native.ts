@@ -8,6 +8,7 @@ import { presentControlFacts } from './control-store-input.js';
 import { ControlProductPreconditionError } from './control-store-product-records.js';
 import { assertControlProductWriter } from './control-store-products.js';
 import type { CoreDb } from './db.js';
+import { sealWorkspaceVault } from './vault-derived-native.js';
 import {
   type ControlWorkspaceDeletionInput,
   ControlWorkspaceDeletionInputSchema,
@@ -60,6 +61,7 @@ export function applyControlWorkspaceDeletion(
     originalOwnerUserId: input.originalOwnerUserId,
     expectedRegistryRevision: input.expectedRegistryRevision,
   });
+  sealWorkspaceVault(db, input.workspaceId);
   const audit = recordServerAuditEvent({
     action: 'workspace.delete',
     actor: { id: input.actor.userId, kind: 'user' },

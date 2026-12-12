@@ -1,3 +1,4 @@
+import { sql } from 'drizzle-orm';
 import { index, integer, sqliteTable, text } from 'drizzle-orm/sqlite-core';
 
 /** Durable vault reference ownership scopes. */
@@ -51,6 +52,9 @@ export const vaultReferences = sqliteTable(
     updatedAt: text('updated_at').notNull(),
   },
   (table) => [
+    index('vault_references_writer_idx')
+      .on(table.referenceId)
+      .where(sql`${table.credentialWriterJson} IS NOT NULL`),
     index('vault_references_owner_idx').on(
       table.ownerScope,
       table.workspaceId,

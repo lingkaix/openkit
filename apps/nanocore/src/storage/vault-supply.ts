@@ -1,7 +1,3 @@
-import {
-  listOpenKitAccessTokenRecords,
-  revokeOpenKitAccessTokenRecord,
-} from '../auth/access-token-store.js';
 import { ControlProductPreconditionError } from './control-store-product-records.js';
 import type { CoreDb } from './db.js';
 import { type VaultOrigin, vaultOrigin } from './vault-homes.js';
@@ -56,38 +52,4 @@ export function livePlanOrigin(
       throw new ControlProductPreconditionError();
   }
   return plan;
-}
-
-export function revokeGrantTokens(db: CoreDb, grantId: string, origin: VaultOrigin): void {
-  for (const token of listOpenKitAccessTokenRecords(db)) {
-    if (token.revokedAt || token.runSubject?.grantId !== grantId) continue;
-    const plan = planSupply(db, token.runSubject.planId);
-    if (plan && plan.grantId === grantId && sameOrigin(plan, origin))
-      revokeOpenKitAccessTokenRecord(db, token.tokenId);
-  }
-}
-
-/** Include revoked plans and every receipt, even when only a writer still needs fencing. */
-export function repairVaultSupply(
-  db: CoreDb,
-  cascade: (core: CoreDb, grantId: string) => void
-): void {
-  const derived = db.sqlite
-    .prepare(`SELECT grant_id AS grantId,grant_scope AS scope,grant_owner_id AS id,grant_generation AS generation FROM vault_injection_plans
-  UNION SELECT grant_id,grant_scope,grant_owner_id,grant_generation FROM vault_injection_receipts`)
-    .all() as (VaultOrigin & { grantId: string })[];
-  for (const row of derived) {
-    let revoked = false;
-    try {
-      const grant = getVaultGrant(db, row.grantId);
-      if (!grant || grant.issuance !== 'target' || !sameOrigin(row, vaultOrigin(db, grant)))
-        continue;
-      const reference = getVaultReference(db, grant.vaultReferenceId);
-      revoked = grant.status === 'revoked' || reference?.status === 'revoked';
-    } catch {
-      // Unavailable owners cannot prove either authority or the end of an exposure.
-      continue;
-    }
-    if (revoked) cascade(db, row.grantId);
-  }
 }

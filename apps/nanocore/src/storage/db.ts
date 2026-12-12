@@ -50,6 +50,7 @@ import {
   type StorageMigrationScope,
 } from './migrate.js';
 import * as schema from './schema/index.js';
+import { closeVaultReaders } from './vault-home-readers.js';
 
 export { workspaceDbPath };
 
@@ -520,6 +521,7 @@ export function enterWorkspaceLifecycleTransition(
 }
 
 bindWorkspaceProductReaderResetHook((selected) => {
+  closeVaultReaders(selected);
   if (selected === undefined) {
     workspaceLifecycleProjection.clear();
     return;

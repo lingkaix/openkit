@@ -36,6 +36,8 @@ CREATE INDEX `vault_grants_lifetime_idx` ON `vault_grants` (`lifetime`,`status`)
 --> statement-breakpoint
 CREATE INDEX `vault_grants_reference_idx` ON `vault_grants` (`vault_reference_id`,`status`);
 --> statement-breakpoint
+CREATE INDEX `vault_references_writer_idx` ON `vault_references` (`reference_id`) WHERE `credential_writer_json` IS NOT NULL;
+--> statement-breakpoint
 CREATE INDEX `vault_references_backend_idx` ON `vault_references` (`backend_kind`,`status`);
 --> statement-breakpoint
 CREATE TABLE `idempotency_requests` (

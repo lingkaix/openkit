@@ -393,6 +393,8 @@ CREATE INDEX `control_execution_steps_state_idx` ON `control_execution_steps` (`
 --> statement-breakpoint
 CREATE UNIQUE INDEX `openkit_access_tokens_hash_idx` ON `openkit_access_tokens` (`token_hash`);
 --> statement-breakpoint
+CREATE INDEX `openkit_access_tokens_live_run_idx` ON `openkit_access_tokens` (json_extract(`run_subject_json`,'$.planId')) WHERE `run_subject_json` IS NOT NULL AND `revoked_at` IS NULL;
+--> statement-breakpoint
 CREATE INDEX `openkit_access_tokens_run_idx` ON `openkit_access_tokens` (json_extract(`run_subject_json`,'$.attemptId')) WHERE `run_subject_json` IS NOT NULL;
 --> statement-breakpoint
 CREATE UNIQUE INDEX `openkit_access_tokens_plan_idx` ON `openkit_access_tokens` (json_extract(`run_subject_json`,'$.planId')) WHERE `run_subject_json` IS NOT NULL;
@@ -435,13 +437,19 @@ CREATE INDEX `vault_grants_reference_idx` ON `vault_grants` (`vault_reference_id
 --> statement-breakpoint
 CREATE INDEX `vault_injection_plans_capability_idx` ON `vault_injection_plans` (`capability_id`,`status`);
 --> statement-breakpoint
+CREATE INDEX `vault_injection_plans_open_idx` ON `vault_injection_plans` (`grant_id`,`grant_scope`,`grant_owner_id`,`grant_generation`) WHERE `status`='active';
+--> statement-breakpoint
 CREATE INDEX `vault_injection_plans_grant_idx` ON `vault_injection_plans` (`grant_id`,`status`);
+--> statement-breakpoint
+CREATE INDEX `vault_injection_receipts_open_idx` ON `vault_injection_receipts` (`grant_id`,`grant_scope`,`grant_owner_id`,`grant_generation`) WHERE `revocation_status`='active';
 --> statement-breakpoint
 CREATE INDEX `vault_injection_receipts_grant_idx` ON `vault_injection_receipts` (`grant_id`,`revocation_status`);
 --> statement-breakpoint
 CREATE INDEX `vault_injection_receipts_plan_idx` ON `vault_injection_receipts` (`plan_id`,`revocation_status`);
 --> statement-breakpoint
 CREATE INDEX `vault_injection_receipts_session_idx` ON `vault_injection_receipts` (`agent_session_id`,`revocation_status`);
+--> statement-breakpoint
+CREATE INDEX `vault_references_writer_idx` ON `vault_references` (`reference_id`) WHERE `credential_writer_json` IS NOT NULL;
 --> statement-breakpoint
 CREATE INDEX `vault_references_backend_idx` ON `vault_references` (`backend_kind`,`status`);
 --> statement-breakpoint

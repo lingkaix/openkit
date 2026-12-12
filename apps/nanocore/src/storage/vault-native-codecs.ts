@@ -34,7 +34,7 @@ import type {
   VaultUseOwnerScope,
   VaultUseResolvingPath,
 } from './schema/index.js';
-import { oneVaultRow, orderVaultRows, vaultOrigin, vaultRows } from './vault-homes.js';
+import { orderVaultRows, vaultOrigin, vaultRow, vaultRows } from './vault-homes.js';
 
 /** Explicit metadata on one User-owned harness refresh family; no material or use authority. */
 export interface HarnessLoginMetadata {
@@ -210,9 +210,7 @@ export function getVaultReference(
   coreDb: CoreDb,
   referenceId: string
 ): VaultReferenceRecord | null {
-  const row = oneVaultRow(
-    vaultRows(coreDb, `${vaultReferenceSelectSql()} WHERE reference_id = ?`, [referenceId])
-  );
+  const row = vaultRow(coreDb, `${vaultReferenceSelectSql()} WHERE reference_id = ?`, referenceId);
   return row ? mapVaultReferenceRow(row as unknown as VaultReferenceRow) : null;
 }
 
@@ -601,9 +599,7 @@ export class VaultGrantNarrowingError extends Error {
  * @returns Vault grant record, or null.
  */
 export function getVaultGrant(coreDb: CoreDb, grantId: string): VaultGrantRecord | null {
-  const row = oneVaultRow(
-    vaultRows(coreDb, `${vaultGrantSelectSql()} WHERE grant_id = ?`, [grantId])
-  );
+  const row = vaultRow(coreDb, `${vaultGrantSelectSql()} WHERE grant_id = ?`, grantId);
   return row ? linkedVaultGrant(coreDb, row as unknown as VaultGrantRow) : null;
 }
 

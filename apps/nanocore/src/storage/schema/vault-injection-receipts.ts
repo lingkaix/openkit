@@ -53,6 +53,9 @@ export const vaultInjectionReceipts = sqliteTable(
       sql`${table.exposureClass} IN ('mediated-handle', 'short-lived-token', 'guest-direct-bytes')`
     ),
     index('vault_injection_receipts_plan_idx').on(table.planId, table.revocationStatus),
+    index('vault_injection_receipts_open_idx')
+      .on(table.grantId, table.grantScope, table.grantOwnerId, table.grantGeneration)
+      .where(sql`${table.revocationStatus}='active'`),
     index('vault_injection_receipts_grant_idx').on(table.grantId, table.revocationStatus),
     index('vault_injection_receipts_session_idx').on(table.agentSessionId, table.revocationStatus),
   ]

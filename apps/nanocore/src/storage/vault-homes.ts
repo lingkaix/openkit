@@ -1,23 +1,17 @@
-import { existsSync, lstatSync, realpathSync } from 'node:fs';
-import { join, resolve } from 'node:path';
+import { join } from 'node:path';
 import { isEntityId } from '@openkit/protocol';
 import type Database from 'better-sqlite3';
 import { isScopeAdmitted } from '../bootstrap/readiness.js';
-import {
-  assertControlProductWriter,
-  ControlProductPreconditionError,
-} from './control-store-product-records.js';
+import { ControlProductPreconditionError } from './control-store-product-records.js';
 import {
   type CoreDb,
   listChildDirectories,
   listWorkspaceDirectories,
   openSupportedScopeReadOnlySqlite,
-  openUserDb,
-  openWorkspaceGenerationSqliteForWorker,
   readWorkspaceLifecycle,
 } from './db.js';
 import { userDbPath, workspaceGenerationPath } from './fs-layout.js';
-import { applyScopedMigrations } from './migrate.js';
+import { vaultHomeReader } from './vault-home-readers.js';
 
 export type VaultOwner = {
   readonly ownerScope: 'workspace' | 'user' | 'server';
@@ -42,7 +36,7 @@ export function vaultOrigin(core: CoreDb, owner: VaultOwner): VaultOrigin {
   throw new ControlProductPreconditionError();
 }
 
-function tenantPath(core: CoreDb, origin: VaultOrigin) {
+export function tenantPath(core: CoreDb, origin: VaultOrigin) {
   const { scope, id, generation } = origin;
   return scope === 'user'
     ? userDbPath(core.dataRoot, id)
@@ -76,33 +70,57 @@ export function vaultRows(
   const rows: QueryRow[] = [];
   for (const home of only ? [only] : vaultHomes(core)) {
     const origin = vaultOrigin(core, home);
-    let sqlite = core.sqlite;
-    if (origin.scope !== 'server') {
-      const path = tenantPath(core, origin);
-      if (!isScopeAdmitted(core.dataRoot, origin.scope, origin.id) || !existsSync(path)) continue;
-      if (!lstatSync(path).isFile() || realpathSync(path) !== resolve(path))
-        throw new ControlProductPreconditionError();
-      sqlite = openSupportedScopeReadOnlySqlite(path, origin.scope);
-    }
-    try {
-      for (const row of sqlite.prepare(sql).all(...params) as Record<string, unknown>[])
-        rows.push({
-          ...row,
-          owner_scope: origin.scope,
-          workspace_id: home.workspaceId ?? null,
-          user_id: home.userId ?? null,
-        });
-    } finally {
-      if (sqlite !== core.sqlite) sqlite.close();
-    }
+    if (origin.scope !== 'server' && !isScopeAdmitted(core.dataRoot, origin.scope, origin.id))
+      continue;
+    const sqlite =
+      origin.scope === 'server'
+        ? core.sqlite
+        : vaultHomeReader(tenantPath(core, origin), origin.scope, openSupportedScopeReadOnlySqlite);
+    if (!sqlite) continue;
+    for (const row of sqlite.prepare(sql).all(...params) as Record<string, unknown>[])
+      rows.push({
+        ...row,
+        owner_scope: origin.scope,
+        workspace_id: home.workspaceId ?? null,
+        user_id: home.userId ?? null,
+      });
   }
   return rows;
 }
 
 /** Identity ambiguity is never resolved by enumeration order. */
-export function oneVaultRow(rows: QueryRow[]) {
+function oneVaultRow(rows: QueryRow[]) {
   if (rows.length > 1) throw new ControlProductPreconditionError();
   return rows[0];
+}
+
+// A location hint cannot authorize. No existence, status or credential value is cached.
+const routes = new WeakMap<Database.Database, Map<string, VaultOwner>>();
+export function vaultRow(core: CoreDb, sql: string, id: string) {
+  let hints = routes.get(core.sqlite);
+  if (!hints) {
+    hints = new Map();
+    routes.set(core.sqlite, hints);
+  }
+  const prior = hints.get(id);
+  if (prior) {
+    const current = oneVaultRow(vaultRows(core, sql, [id], prior));
+    if (current) return current;
+    hints.delete(id);
+  }
+  // One lazy census on a cold lookup or after an owner move. A missing
+  // tenant row cannot be replaced by a server row of the same id.
+  const row = oneVaultRow(vaultRows(core, sql, [id]));
+  if (!row) return undefined;
+  if (prior && prior.ownerScope !== 'server' && row.owner_scope === 'server')
+    throw new ControlProductPreconditionError();
+  if (hints.size >= 4096) hints.clear();
+  hints.set(id, {
+    ownerScope: row.owner_scope,
+    userId: row.user_id,
+    workspaceId: row.workspace_id,
+  });
+  return row;
 }
 
 export function orderVaultRows(rows: QueryRow[], key: string) {
@@ -111,56 +129,4 @@ export function orderVaultRows(rows: QueryRow[], key: string) {
       y = String(b.created_at);
     return x === y ? String(a[key]).localeCompare(String(b[key])) : x < y ? -1 : 1;
   });
-}
-
-/** Synchronous Worker-only operation. A tenant commits before the caller continues its Core cascade. */
-export function writeVaultHome<T>(
-  core: CoreDb,
-  owner: VaultOwner,
-  write: (sqlite: Database.Database) => T
-): T {
-  assertControlProductWriter(core.sqlite);
-  const origin = vaultOrigin(core, owner);
-  if (origin.scope === 'server') return write(core.sqlite);
-  if (!isScopeAdmitted(core.dataRoot, origin.scope, origin.id))
-    throw new ControlProductPreconditionError();
-  const path = tenantPath(core, origin);
-  const present = existsSync(path);
-  if (present && (!lstatSync(path).isFile() || realpathSync(path) !== resolve(path)))
-    throw new ControlProductPreconditionError();
-  const user = origin.scope === 'user' ? openUserDb(core.dataRoot, origin.id) : undefined;
-  const sqlite = user?.sqlite ?? openWorkspaceGenerationSqliteForWorker(path, { readonly: false });
-  try {
-    if (user && !present) applyScopedMigrations(user);
-    return sqlite.transaction(() => write(sqlite)).immediate();
-  } finally {
-    sqlite.close();
-  }
-}
-
-/** Narrowing creates the replacement and retires its predecessor in the same authority commit. */
-export function insertVaultGrant(
-  core: CoreDb,
-  owner: VaultOwner,
-  replace: string | undefined,
-  sql: string,
-  ...params: unknown[]
-) {
-  writeVaultHome(core, owner, (sqlite) => {
-    const inserted = sqlite.prepare(sql).run(...params);
-    if (
-      replace &&
-      (inserted.changes !== 1 ||
-        sqlite
-          .prepare(
-            "UPDATE vault_grants SET status='revoked' WHERE grant_id=? AND status='active' AND issuance='target'"
-          )
-          .run(replace).changes !== 1)
-    )
-      throw new ControlProductPreconditionError();
-  });
-}
-
-export function changeVaultRow(core: CoreDb, owner: VaultOwner, sql: string, ...params: unknown[]) {
-  return writeVaultHome(core, owner, (sqlite) => sqlite.prepare(sql).run(...params));
 }
