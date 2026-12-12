@@ -13,6 +13,7 @@ export function admitTestThreadRun(
   turnId: string,
   agentSessionId: string,
   launch: {
+    attemptId?: string;
     environmentPackageSnapshotId: string;
     retainedStorage: { storageRef: string; workSlotRef: string; attachmentGeneration: number };
   }
@@ -26,7 +27,7 @@ export function admitTestThreadRun(
     threadId,
     turnId,
     dbGeneration: 1,
-    attemptId: `run-${turnId}`,
+    attemptId: launch.attemptId ?? `run-${turnId}`,
     incarnationId: 'sandbox',
     harnessInstanceId: 'harness',
     bindingId: 'binding',

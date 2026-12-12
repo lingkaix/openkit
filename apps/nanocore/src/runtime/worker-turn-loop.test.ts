@@ -27,10 +27,16 @@ import { createDemoStore } from '../test-support/demo-store.js';
 import { testEntityId } from '../test-support/entity-ids.js';
 import { recordTestExecutionAttempt } from '../test-support/execution-attempt.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
+import {
+  joinTestHarnessRun,
+  testNanoHostParticipantOwner,
+} from '../test-support/nanohost-harness.js';
 import { admitTestNativeEnvironment } from '../test-support/native-environment.js';
+import { prepareTestReadySandbox } from '../test-support/sandbox-volume-fixture.js';
 import { createTestQueueEntry } from '../test-support/scheduler-admissions.js';
 import { TEST_CREATE_RECEIPT_STORE_ID } from '../test-support/stock-nanohost-peer.js';
 import { openTestNativeWorkspace } from '../test-support/store.js';
+import { admitTestThreadRun } from '../test-support/thread-session-report.js';
 import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import {
   admitPlacementTestMember,
@@ -578,17 +584,6 @@ function admittedWorker(
     const workspaceId = 'ws_00000000-0000-7000-8000-000000000001';
     const threadId = 'th_00000000-0000-7000-8000-000000000001';
     const timestamp = new Date().toISOString();
-    if (!store.listThreadAgentSessions(workspaceId, threadId).some((s) => s.id === agentSessionId))
-      await store.createAgentSession({
-        id: agentSessionId,
-        agentId: manifest.id,
-        workspaceId,
-        threadId,
-        status: hooks.nativeRecovery === 'never-submitted' ? 'created' : 'busy',
-        message: null,
-        createdAt: timestamp,
-        updatedAt: timestamp,
-      });
     const prompt = serializeStructuredWorkerDelegationRequest(prepared.delegationRequest);
     const entry = await createTestQueueEntry(coreDb, {
       backendId: 'nanohost',
@@ -620,7 +615,7 @@ function admittedWorker(
       prompt,
       { kind: 'user', id: actorId },
       null,
-      { turnId, agentId: manifest.id, agentSessionId }
+      { turnId, agentId: manifest.id, status: 'pending', executorKind: 'worker' }
     );
     await onAdmitted(admitted, agentSessionId);
     await hooks.observe?.(admitted, agentSessionId);
@@ -661,16 +656,12 @@ function admittedWorker(
           environmentPackage,
           createdAt: timestamp,
         });
-        await store.updateAgentSession(agentSessionId, {
-          environmentPackageSnapshotId: environmentPackage.snapshotId,
-        });
         await store.updateTurn(
           turnId,
-          { agentSessionId },
+          {},
           { journalIntents: prepareWorkerTurnJournalIntents(db, environmentPackage, attempt, null) }
         );
-        const hex = turnId.slice(3).replaceAll('-', '');
-        const backendSessionId = `nh-${hex.slice(0, 16)}-${hex.slice(16)}`;
+        const backendSessionId = testEntityId('sbxi', turnId);
         // The outside peer's fixture records model exact placement without starting a process.
         writeNanoHostFixture(coreDb, (owner) => {
           const allocation = allocateNanoHostRuntimeTargetConnectionGeneration(owner, {
@@ -765,6 +756,17 @@ function admittedWorker(
           });
         });
         await endWorkerTurnMaterialization(store, db, turnId, 'completed', [backendSessionId]);
+        db.sqlite.transaction(() =>
+          admitTestThreadRun(db, threadId, turnId, agentSessionId, {
+            attemptId: attempt.attemptId,
+            environmentPackageSnapshotId: environmentPackage.snapshotId,
+            retainedStorage: {
+              storageRef: testEntityId('wst', turnId),
+              workSlotRef: 'fixture',
+              attachmentGeneration: 1,
+            },
+          })
+        )();
       } finally {
         db.sqlite.close();
       }
@@ -775,110 +777,91 @@ function admittedWorker(
 }
 
 /** Callback tests hold the outside worker effect after actual native admission publication. */
-it.each(['fresh', 'selected-current'] as const)(
-  'binds the exact %s AgentSession before outside worker entry and acknowledgement',
-  async (kind) => {
-    const coreDb = await createCoreDb();
-    const workspaceDb = createWorkspaceDb(coreDb);
-    const store = await createDemoStore({ dataRoot: coreDb.dataRoot });
-    const sessionId =
-      kind === 'selected-current'
-        ? 'as_00000000-0000-754f-9277-4058a2a883d1'
-        : 'as_00000000-0000-7df9-8dd9-3222dd5f7145';
-    const at = '2026-10-06T00:00:00.000Z';
-    if (kind === 'selected-current')
-      await store.createAgentSession({
-        id: sessionId,
-        sessionCompatibilityKey: 'sha256:fixture',
-        workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
-        threadId: 'th_00000000-0000-7000-8000-000000000001',
-        agentId: createTestAgentSetup().manifest.id,
-        status: 'idle',
-        message: null,
-        createdAt: at,
-        updatedAt: at,
-      });
-    const entered = Promise.withResolvers<void>();
-    const release = Promise.withResolvers<void>();
-    const running = runWorkerTurnLoop({
+it('binds the selected launch before outside worker entry and acknowledgement', async () => {
+  const coreDb = await createCoreDb();
+  const workspaceDb = createWorkspaceDb(coreDb);
+  const store = await createDemoStore({ dataRoot: coreDb.dataRoot });
+  const sessionId = 'as_00000000-0000-754f-9277-4058a2a883d1';
+  const entered = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const running = runWorkerTurnLoop({
+    coreDb,
+    store,
+    workspaceDb,
+    workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
+    threadId: 'th_00000000-0000-7000-8000-000000000001',
+    triggerActor: { kind: 'user', id: 'usr_00000000-0000-7000-8000-000000000001' },
+    requestId: 'req_held',
+    requestInputHash: 'sha256:held',
+    reviewRequired: false,
+    prepare: () => preparedWorkerTurn(false),
+    reservedTurnId: 'tu_00000000-0000-7dd2-9b14-67b4800ebb85',
+    reserveTurn: () => ({ turnId: 'tu_00000000-0000-7dd2-9b14-67b4800ebb85' }),
+    startWorker: admittedWorker(
       coreDb,
       store,
-      workspaceDb,
-      workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
-      threadId: 'th_00000000-0000-7000-8000-000000000001',
-      triggerActor: { kind: 'user', id: 'usr_00000000-0000-7000-8000-000000000001' },
-      requestId: 'req_held',
-      requestInputHash: 'sha256:held',
-      reviewRequired: false,
-      prepare: () => preparedWorkerTurn(false),
-      reservedTurnId: 'tu_00000000-0000-7dd2-9b14-67b4800ebb85',
-      reserveTurn: () => ({ turnId: 'tu_00000000-0000-7dd2-9b14-67b4800ebb85' }),
-      startWorker: admittedWorker(
-        coreDb,
-        store,
-        'req_held',
-        sessionId,
-        'usr_00000000-0000-7000-8000-000000000001',
-        undefined,
-        {
-          observe: () => {
-            expect(
-              getWorkerCheckpoint(
-                workspaceDb,
-                'ws_00000000-0000-7000-8000-000000000001',
-                'th_00000000-0000-7000-8000-000000000001',
-                'tu_00000000-0000-7dd2-9b14-67b4800ebb85'
-              )
-            ).toMatchObject({
-              stage: 'running_worker',
-              workerSessionId: sessionId,
-              stopReason: null,
-            });
-          },
-          execute: async () => {
-            entered.resolve();
-            await release.promise;
-          },
-        }
-      ),
-      awaitWorker: () => ({ stopReason: 'aborted' }),
+      'req_held',
+      sessionId,
+      'usr_00000000-0000-7000-8000-000000000001',
+      undefined,
+      {
+        observe: () => {
+          expect(
+            getWorkerCheckpoint(
+              workspaceDb,
+              'ws_00000000-0000-7000-8000-000000000001',
+              'th_00000000-0000-7000-8000-000000000001',
+              'tu_00000000-0000-7dd2-9b14-67b4800ebb85'
+            )
+          ).toMatchObject({
+            stage: 'running_worker',
+            workerSessionId: sessionId,
+            stopReason: null,
+          });
+        },
+        execute: async () => {
+          entered.resolve();
+          await release.promise;
+        },
+      }
+    ),
+    awaitWorker: () => ({ stopReason: 'aborted' }),
+  });
+  try {
+    await Promise.race([entered.promise, running]);
+    expect(
+      getWorkerCheckpoint(
+        workspaceDb,
+        'ws_00000000-0000-7000-8000-000000000001',
+        'th_00000000-0000-7000-8000-000000000001',
+        'tu_00000000-0000-7dd2-9b14-67b4800ebb85'
+      )
+    ).toMatchObject({
+      stage: 'running_worker',
+      workerSessionId: sessionId,
     });
-    try {
-      await Promise.race([entered.promise, running]);
-      expect(
-        getWorkerCheckpoint(
-          workspaceDb,
-          'ws_00000000-0000-7000-8000-000000000001',
-          'th_00000000-0000-7000-8000-000000000001',
-          'tu_00000000-0000-7dd2-9b14-67b4800ebb85'
-        )
-      ).toMatchObject({
-        stage: 'running_worker',
-        workerSessionId: sessionId,
-      });
-      release.resolve();
-      await running;
-      expect(
-        getWorkerCheckpoint(
-          workspaceDb,
-          'ws_00000000-0000-7000-8000-000000000001',
-          'th_00000000-0000-7000-8000-000000000001',
-          'tu_00000000-0000-7dd2-9b14-67b4800ebb85'
-        )
-      ).toMatchObject({
-        stage: 'aborted',
-        stopReason: 'aborted',
-        workerSessionId: sessionId,
-      });
-    } finally {
-      release.resolve();
-      await running.catch(() => {});
-      await shutdownControlStoreWorkerClient();
-      workspaceDb.sqlite.close();
-      coreDb.sqlite.close();
-    }
+    release.resolve();
+    await running;
+    expect(
+      getWorkerCheckpoint(
+        workspaceDb,
+        'ws_00000000-0000-7000-8000-000000000001',
+        'th_00000000-0000-7000-8000-000000000001',
+        'tu_00000000-0000-7dd2-9b14-67b4800ebb85'
+      )
+    ).toMatchObject({
+      stage: 'aborted',
+      stopReason: 'aborted',
+      workerSessionId: sessionId,
+    });
+  } finally {
+    release.resolve();
+    await running.catch(() => {});
+    await shutdownControlStoreWorkerClient();
+    workspaceDb.sqlite.close();
+    coreDb.sqlite.close();
   }
-);
+});
 
 it.each(['authority-denial', 'restart-cleanup', 'incomplete-lease'] as const)(
   'preserves admitted interruption through %s and reopened classification without a second launch',
@@ -1611,7 +1594,7 @@ it.each([
         ready, fresh_empty, physical_epoch, observed_at, slot_count, lifecycle_state
       ) VALUES ('nanohost', 'identity', 'deployment', 1, 1, 1, 1, ?, ?, 1, 'Online')`)
             .run('hepoch_019af584-eeee-7abc-8123-456789abcdef', at);
-          createNanoHostHarnessRuntime(owner, {
+          const runtime = {
             adapterId: 'codex',
             adapterVersion: '0.153.4',
             harnessBindingRef: 'harness-binding',
@@ -1622,11 +1605,13 @@ it.each([
             sandboxBindingRef: 'sandbox-binding',
             sandboxCompatibilityKey: 'a'.repeat(64),
             sandboxIntegrationBindingRef: 'integration-binding',
-            sandboxRuntimeId: 'sandbox',
+            sandboxRuntimeId: testEntityId('sbxi', 'cancel-occupied'),
             runtimeTargetId: 'nanohost',
             timestamp: at,
-          });
-          openNanoHostAgentSessionBinding(owner, {
+          } as const;
+          prepareTestReadySandbox(owner.sqlite, runtime);
+          createNanoHostHarnessRuntime(owner, runtime);
+          const handle = {
             agentSessionCompatibilityKey: 'b'.repeat(64),
             agentSessionId: 'as_00000000-0000-7c9b-868b-c8bf0628ce98',
             agentSessionRuntimeBindingId: 'as-binding',
@@ -1635,10 +1620,27 @@ it.each([
             threadId: 'th_00000000-0000-7000-8000-000000000001',
             timestamp: at,
             workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
+          };
+          openNanoHostAgentSessionBinding(owner, handle);
+          const attemptId = testEntityId('attempt', 'cancel-occupied');
+          const turnId = 'tu_00000000-0000-7952-9279-bc2b017e274b';
+          joinTestHarnessRun(owner.sqlite, {
+            ...handle,
+            sandboxRuntimeId: runtime.sandboxRuntimeId,
+            attemptId,
+            turnId,
+            harnessSequence: 1,
+            originalLaunchRef: 'cancel-occupied',
           });
-          owner.sqlite
-            .prepare('UPDATE agent_session_runtime_bindings SET current_turn_id=?')
-            .run('tu_00000000-0000-7952-9279-bc2b017e274b');
+          testNanoHostParticipantOwner.settleParticipantRun(owner.sqlite, {
+            incarnationId: runtime.sandboxRuntimeId,
+            originalKey: 'cancel-occupied-start',
+            timestamp: at,
+            harnessId: handle.harnessInstanceId,
+            handleId: handle.agentSessionRuntimeBindingId,
+            sequence: 1,
+            result: { operation: 'turn.start', attemptId, turnId },
+          });
         });
       }
       if (kind === 'backend')
