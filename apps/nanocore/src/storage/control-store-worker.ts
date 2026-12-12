@@ -208,6 +208,7 @@ import {
   type CommunicationWriterCommand,
   CommunicationWriterCommandSchema,
 } from './communication-writer.js';
+import { hasExecutionRoot } from './control-execution-presence.js';
 import {
   ControlStoreBusyError,
   ControlStoreNoSpaceError,
@@ -2392,9 +2393,7 @@ function applyNanoHostOwnerMutation(
                     ) &&
                     // Closing fences new grants. Check the original before recording the BIND release.
                     (reservation.kind === 'join' ||
-                      !coreDb.sqlite
-                        .prepare('SELECT 1 FROM control_executions WHERE id=?')
-                        .get(attempt.attemptId))
+                      !hasExecutionRoot(coreDb.sqlite, attempt.attemptId))
                 )
               )
               .deferred()
@@ -2699,9 +2698,7 @@ function applyNanoHostOwnerMutation(
               input.unenqueued.requestId !== (admission.requestId ?? null) ||
               String(input.unenqueued.connectionGeneration) !== grant?.lease.grant.generation)) ||
           (attempt.deadline === null
-            ? core.sqlite
-                .prepare('SELECT 1 FROM control_executions WHERE id=?')
-                .get(attempt.attemptId)
+            ? hasExecutionRoot(core.sqlite, attempt.attemptId)
             : !grant ||
               !verifyNanoHostCleanupSubmitPlacement(core, sqlite, grant.lease, session)) ||
           core.sqlite
@@ -3009,7 +3006,7 @@ function requestLanes(owner: OwnedDatabase, request: WriteCommand): ReadonlySet<
     if (!owner.scopeDb) throw new ControlProductPreconditionError();
     const ref = decodeExecutionJournalSettlement(input.inputJson).ref.execution;
     let workId: string | undefined;
-    if (owner.sqlite.prepare('SELECT 1 FROM control_executions WHERE id=?').get(ref.executionId))
+    if (hasExecutionRoot(owner.sqlite, ref.executionId))
       workId = readExecutionJournalRoot(owner.scopeDb, ref).workId;
     // An earlier admitted intent is a causal dependency, never a replacement for its SQL root.
     for (const earlier of owner.pending) {

@@ -153,6 +153,7 @@
         "apps/nanocore/src/storage/canonical-write-capacity.ts",
         "apps/nanocore/src/storage/command-request-codecs.ts",
         "apps/nanocore/src/storage/command-request-records.ts",
+        "apps/nanocore/src/storage/control-execution-presence.ts",
         "apps/nanocore/src/storage/control-kernel-port.ts",
         "apps/nanocore/src/storage/control-kernel-proof-codecs.ts",
         "apps/nanocore/src/storage/control-store-input.ts",
