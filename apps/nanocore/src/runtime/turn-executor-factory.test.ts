@@ -19,6 +19,7 @@ import {
 import {
   once,
 } from 'node:events';
+import type { ClientHttp2Session } from 'node:http2';
 import {
   cpSync,
   createReadStream,
@@ -2148,6 +2149,37 @@ describe('createConfiguredTurnExecutor', () => {
         },
       });
       onTestFinished(() => native.restore());
+      let pollPeer: ClientHttp2Session | undefined;
+      if (scenario === 'ordered') {
+        const target = await recordTestNativeRuntimeTarget(coreDb);
+        if (!target.physicalEpoch) throw new Error('Missing original Host readiness.');
+        const ready = Promise.withResolvers<ClientHttp2Session>();
+        const finish = Promise.withResolvers<void>();
+        const owner = currentAdmittedTestNanoHostOwner(coreDb)!;
+        const peer = withStockNanoHostStopPeer(
+          coreDb,
+          { ...target, physicalEpoch: target.physicalEpoch },
+          async (_dispatcher, client) => {
+            ready.resolve(client);
+            await finish.promise;
+          },
+          {
+            liveMounts: [],
+            slotCount: target.slotCount,
+            releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
+            nativeHarnessLifecycle: owner.harnessTurnLifecycle,
+            harnessCommandDispatched: native.runtime.acceptNanoHostHarnessCommand,
+            harnessResultSettled: native.runtime.acceptNanoHostHarnessResult,
+            harnessCommandDeliveryFailed: native.runtime.failNanoHostHarnessDelivery,
+          }
+        );
+        void peer.catch(ready.reject);
+        onTestFinished(async () => {
+          finish.resolve();
+          await peer;
+        });
+        pollPeer = await ready.promise;
+      }
       const turnId = testEntityId('tu', `original-t1-placement-${scenario}`);
       const requestId = testEntityId('tu', `original-t1-command-${scenario}`).slice(3);
       let published = false;
@@ -2356,38 +2388,23 @@ describe('createConfiguredTurnExecutor', () => {
           });
           if (!target?.physicalEpoch || !storage)
             throw new Error('Missing original Host or Volume readback.');
-          const realOwner = currentAdmittedTestNanoHostOwner(coreDb)!;
-          const reply = await withStockNanoHostStopPeer(
-            coreDb,
-            { ...target, physicalEpoch: target.physicalEpoch },
-            (_dispatcher, peer) =>
-              postStockNanoHost(
-                peer,
-                '/worker-control/harness/poll',
-                {
-                  schemaVersion: 2,
-                  releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
-                  harnesses: [
-                    {
-                      harnessInstanceId: command.harnessInstanceId,
-                      nextSequence: command.sequence,
-                    },
-                  ],
-                },
-                {
-                  'x-openkit-integration-binding': sandbox.integration,
-                  'x-openkit-sandbox-binding': sandbox.binding,
-                }
-              ),
+          if (!pollPeer) throw new Error('Missing original Host poll connection.');
+          const reply = await postStockNanoHost(
+            pollPeer,
+            '/worker-control/harness/poll',
             {
-              sandboxId: nanoHostSandboxId(claim!.incarnation),
-              liveMounts: [storage.storageRef],
-              slotCount: target.slotCount,
+              schemaVersion: 2,
               releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
-              nativeHarnessLifecycle: realOwner.harnessTurnLifecycle,
-              harnessCommandDispatched: native.runtime.acceptNanoHostHarnessCommand,
-              harnessResultSettled: native.runtime.acceptNanoHostHarnessResult,
-              harnessCommandDeliveryFailed: native.runtime.failNanoHostHarnessDelivery,
+              harnesses: [
+                {
+                  harnessInstanceId: command.harnessInstanceId,
+                  nextSequence: command.sequence,
+                },
+              ],
+            },
+            {
+              'x-openkit-integration-binding': sandbox.integration,
+              'x-openkit-sandbox-binding': sandbox.binding,
             }
           );
           expect(reply).toEqual({ status: 204, body: '' });

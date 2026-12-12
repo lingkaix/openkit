@@ -97,7 +97,7 @@ export function assertSandboxTurnRunning(
   sqlite: Database.Database,
   admission: SandboxTurnAdmission,
   participantId?: string
-): void {
+) {
   const db = drizzle(sqlite);
   const turn = db.select().from(controlTurns).where(eq(controlTurns.id, admission.turnId)).get();
   const thread = db
@@ -117,6 +117,8 @@ export function assertSandboxTurnRunning(
   if (
     original?.edgeId !== 'T1' ||
     !isDeepStrictEqual(intent?.sandboxAdmission, admission) ||
+    typeof intent?.threadRevision !== 'number' ||
+    typeof intent.turnRevision !== 'number' ||
     typeof intent?.sandboxParticipantId !== 'string' ||
     (participantId !== undefined && intent.sandboxParticipantId !== participantId) ||
     binding?.participantClaimRef !== intent.participantClaimRef ||
@@ -157,4 +159,5 @@ export function assertSandboxTurnRunning(
     )
       throw new Error('Harness carriage requires its original Goal to be Active.');
   }
+  return { threadRevision: intent.threadRevision, turnRevision: intent.turnRevision };
 }

@@ -4007,6 +4007,15 @@ const transactionHandlers: {
                     attempt.turnId !== reservation.turnId
                   )
                     throw new ControlProductPreconditionError();
+                  if (input.readback) {
+                    return JSON.stringify(
+                      workLifecycleOwner.assertSandboxTurnRunning(
+                        workspace.sqlite,
+                        reservation,
+                        proof.participantId
+                      )
+                    );
+                  }
                   return JSON.stringify(
                     workLifecycleOwner.admitTurn(workspace.sqlite, {
                       ...reservation,

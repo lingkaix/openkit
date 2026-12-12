@@ -1,5 +1,5 @@
 import { isEntityId, verifyLifecycleGate, verifyObjectFactGate } from '@openkit/protocol';
-import { sha256Hex } from '@openkit/protocol/digest';
+import { sha256CanonicalJson, sha256Hex } from '@openkit/protocol/digest';
 import {
   HarnessResultEnvelopeReaderSchema,
   parseHarnessResultBody,
@@ -57,6 +57,7 @@ export function sealTaskParticipantIngress(
         turnId: string;
         harnessId: string;
         bindingId: string;
+        harnessSequence: number;
         state: string;
         epoch: string | null;
         hostId: string | null;
@@ -65,7 +66,7 @@ export function sealTaskParticipantIngress(
       }>(sql`SELECT p.participant_id AS participantId, p.original_launch_ref AS launchRef,
       p.sandbox_incarnation AS incarnationId, p.run_occurrence_id AS runOccurrenceId,
       p.turn_id AS turnId, p.harness_instance_id AS harnessId,
-      p.agent_session_runtime_binding_id AS bindingId, p.state,
+      p.agent_session_runtime_binding_id AS bindingId, p.harness_sequence AS harnessSequence, p.state,
       s.origin_physical_epoch AS epoch, s.membership_revision AS revision, h.identity_id AS hostId,
       s.runtime_target_id AS hostTargetId
       FROM sandbox_participants p LEFT JOIN sandbox_runtime_records s ON s.sandbox_runtime_id = p.sandbox_incarnation
@@ -87,10 +88,11 @@ export function sealTaskParticipantIngress(
       for (const member of members) {
         const joinKey = `participant-join:${member.launchRef}`;
         const join = readDurableOriginalCommitByKey(db, joinKey);
+        const joinIntent = join && JSON.parse(join.intentJson);
         if (
           join?.ownerModule !== 'Execution' ||
           join.committedState !== 'Claimed' ||
-          JSON.parse(join.intentJson).participantId !== member.participantId
+          joinIntent.participantId !== member.participantId
         )
           throw new Error('Task ingress member is missing its original JOIN.');
         if (member.state === 'claimed')
@@ -133,7 +135,9 @@ export function sealTaskParticipantIngress(
           ...member,
           workspaceId: input.workspaceId,
           dbGeneration: input.dbGeneration,
-          reservedSequence: original?.sequence,
+          reservedSequence:
+            original?.sequence ??
+            (joinIntent.turnId === member.turnId ? member.harnessSequence : undefined),
           timestamp: input.timestamp,
         });
       }
@@ -655,9 +659,66 @@ export function joinSandboxParticipantInTransaction(
     throw new Error('SandboxParticipant JOIN requires a valid participantId.');
   }
   const sandboxLocator = nanoHostSandboxId(input.sandboxRuntimeId);
+  const { timestamp, ...spec } = input;
+  const keys = {
+    ...spec,
+    taskId: input.taskId ?? null,
+    goalId: input.goalId ?? null,
+    volumeId: input.volumeId ?? null,
+    volumeGeneration: input.volumeGeneration ?? null,
+    storageRef: input.storageRef ?? null,
+    attachmentGeneration: input.attachmentGeneration ?? null,
+    workSlotRef: input.workSlotRef ?? null,
+  };
+  const specDigest = sha256CanonicalJson(keys);
+  const originalKey = `participant-join:${input.originalLaunchRef}`;
   return commitInSingleFileTransaction(
     sqlite,
     (db) => {
+      const original = readDurableOriginalCommitByKey(db, originalKey);
+      if (original) {
+        const intent = JSON.parse(original.intentJson);
+        const retainedSpec =
+          intent.specDigest ??
+          drizzle(db).get<{ spec: string }>(sql`SELECT json_object(
+            'participantId', participant_id, 'workspaceId', workspace_id,
+            'dbGeneration', db_generation, 'sandboxRuntimeId', sandbox_incarnation,
+            'agentSessionId', agent_session_id, 'agentId', agent_id, 'threadId', thread_id,
+            'turnId', turn_id, 'runOccurrenceId', run_occurrence_id, 'taskId', task_id,
+            'goalId', goal_id, 'principalId', principal_id, 'role', role,
+            'sharingGroup', sharing_group, 'exposureDigest', exposure_digest,
+            'exposureVersion', exposure_version, 'physicalGroupId', physical_group_id,
+            'originalLaunchRef', original_launch_ref, 'launchSpecDigest', launch_spec_digest,
+            'originalPlacementRef', original_placement_ref, 'attemptId', attempt_id,
+            'volumeId', volume_id, 'volumeGeneration', volume_generation, 'storageRef', storage_ref,
+            'attachmentGeneration', attachment_generation, 'workSlotRef', work_slot_ref,
+            'agentSessionRuntimeBindingId', agent_session_runtime_binding_id,
+            'harnessInstanceId', harness_instance_id, 'harnessSequence', harness_sequence
+          ) AS spec FROM sandbox_participants WHERE original_launch_ref = ${input.originalLaunchRef}`);
+        const retainedDigest =
+          typeof retainedSpec === 'string'
+            ? retainedSpec
+            : retainedSpec && sha256CanonicalJson(JSON.parse(retainedSpec.spec));
+        if (
+          original.ownerModule !== 'Execution' ||
+          original.objectName !== 'SandboxParticipant' ||
+          original.requestId !== input.originalLaunchRef ||
+          original.committedState !== 'Claimed' ||
+          intent.participantId !== input.participantId ||
+          typeof intent.membershipRevision !== 'number' ||
+          retainedDigest !== specDigest
+        )
+          throw new Error(
+            'SandboxParticipant JOIN conflicts with its original claim specification.'
+          );
+        return {
+          kind: 'idempotent',
+          value: {
+            membershipRevision: intent.membershipRevision,
+            transitionedToInUse: original.edgeId === 'S4',
+          },
+        };
+      }
       if (
         input.taskId &&
         readDurableOriginalCommitByKey(
@@ -695,32 +756,13 @@ export function joinSandboxParticipantInTransaction(
       ) {
         throw new Error('Sandbox is not open and accepting a new participant JOIN.');
       }
-      const existing = db
-        .prepare(
-          `SELECT state, original_launch_ref AS originalLaunchRef
-           FROM sandbox_participants
-           WHERE workspace_id = ? AND db_generation = ? AND sandbox_id = ?
-             AND sandbox_incarnation = ? AND participant_id = ?`
-        )
-        .get(
-          input.workspaceId,
-          input.dbGeneration,
-          sandboxLocator,
-          input.sandboxRuntimeId,
-          input.participantId
-        ) as { readonly state: string; readonly originalLaunchRef: string } | undefined;
-      if (existing) {
-        if (
-          existing.state === 'claimed' &&
-          existing.originalLaunchRef === input.originalLaunchRef
-        ) {
-          return {
-            kind: 'idempotent',
-            value: { membershipRevision: sandbox.membershipRevision, transitionedToInUse: false },
-          };
-        }
-        throw new Error('SandboxParticipant JOIN conflicts with an existing participant row.');
-      }
+      const competing = drizzle(db).get(sql`SELECT 1 FROM sandbox_participants
+        WHERE workspace_id=${input.workspaceId} AND db_generation=${input.dbGeneration}
+          AND thread_id=${input.threadId} AND state IN ('claimed', 'closing') AND (
+            agent_session_id=${input.agentSessionId} OR harness_instance_id=${input.harnessInstanceId}
+            OR agent_session_runtime_binding_id=${input.agentSessionRuntimeBindingId}
+          )`);
+      if (competing) throw new Error('SandboxParticipant JOIN conflicts with a resident claim.');
       const target = db
         .prepare(
           `SELECT ready, predecessor_fenced AS predecessorFenced, physical_epoch AS physicalEpoch
@@ -841,7 +883,7 @@ export function joinSandboxParticipantInTransaction(
       return { membershipRevision: nextRevision, transitionedToInUse };
     },
     ({ sandbox }, result) => ({
-      originalKey: `participant-join:${input.originalLaunchRef}`,
+      originalKey,
       ownerModule: 'Execution' as const,
       objectName: 'SandboxParticipant',
       edgeId: result.transitionedToInUse ? 'S4' : null,
@@ -852,8 +894,9 @@ export function joinSandboxParticipantInTransaction(
         participantId: input.participantId,
         turnId: input.turnId,
         membershipRevision: result.membershipRevision,
+        specDigest,
       },
-      committedAt: input.timestamp,
+      committedAt: timestamp,
     })
   );
 }

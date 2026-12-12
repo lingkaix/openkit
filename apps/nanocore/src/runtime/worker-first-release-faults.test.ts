@@ -777,7 +777,7 @@ async function faultFixture({
     .mockImplementation(async (db, input, ...admitted) => {
       // Forward the admitted Native lifecycle too; without it the writer falls back to Core.
       const sequence = await queueOperation(db, input, ...admitted);
-      if (db === coreDb && input.operation in enqueued) {
+      if (db === coreDb && input.operation in enqueued && input.runAdmission?.phase !== 'reserve') {
         enqueued[input.operation as keyof typeof enqueued].resolve();
         nextEnqueue.get(input.operation)?.();
       }

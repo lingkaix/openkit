@@ -549,6 +549,7 @@ export const ControlExecutionJournalInputSchema = z.discriminatedUnion('kind', [
   z.strictObject({
     kind: z.literal('admit-sandbox-turn'),
     reservation: SandboxTurnAdmissionSchema,
+    readback: z.literal(true).optional(),
   }),
   z.strictObject({
     kind: z.literal('record-sandbox-turn-session'),

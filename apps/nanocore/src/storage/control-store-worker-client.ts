@@ -7915,15 +7915,42 @@ class ControlStoreWorkerClient {
       };
       await this.admitOpen(command, lease);
       return await this.postWithNanoHostProof(database, dataRoot, async (nanoHostPeers) => {
-        const reply = await this.request({
-          operation: 'journal',
-          database,
-          nanoHostPeers,
-          input,
-        });
-        if (reply.operation !== 'journal')
-          throw new ControlStoreWorkerError('owner-recovery-required', 'not-committed');
-        return reply.resultJson;
+        const writer = this.openings.get(database);
+        try {
+          const reply = await this.request({
+            operation: 'journal',
+            database,
+            nanoHostPeers,
+            input,
+          });
+          if (reply.operation !== 'journal')
+            throw new ControlStoreWorkerError('owner-recovery-required', 'not-committed');
+          return reply.resultJson;
+        } catch (error) {
+          if (
+            input.kind !== 'admit-sandbox-turn' ||
+            !(error instanceof ControlStoreWorkerError) ||
+            error.commit !== 'unknown' ||
+            !writer?.acknowledged ||
+            writer.host.failed ||
+            writer.retirement ||
+            writer !== this.openings.get(database) ||
+            writer.identity !== file.workspaceIdentity
+          )
+            throw error;
+          try {
+            const reply = await this.request({
+              operation: 'journal',
+              database,
+              nanoHostPeers,
+              input: { ...input, readback: true },
+            });
+            if (reply.operation === 'journal') return reply.resultJson;
+            throw error;
+          } catch {
+            throw error;
+          }
+        }
       });
     } finally {
       release();

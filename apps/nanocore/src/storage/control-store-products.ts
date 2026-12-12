@@ -698,6 +698,9 @@ function applyProducts(
         // Only the admitting History transaction may bind the Turn to an Agent.
         if (stored?.agentScope === undefined) delete replacement.agentScope;
         else replacement.agentScope = stored.agentScope;
+        // T1 owns the run occurrence. Product and terminal metadata carry that fact forward.
+        if (stored?.runOccurrenceId === undefined) delete replacement.runOccurrenceId;
+        else replacement.runOccurrenceId = stored.runOccurrenceId;
       }
       if (kind === 'thread') {
         // Only the History binding owner writes Thread.threadBinding.

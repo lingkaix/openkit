@@ -193,11 +193,7 @@ export function admitTurnWithThreadBindingInTransaction(
         if (binding.harnessKind !== input.harnessKind) {
           throw new Error('G1: current thread binding conflicts with selected harnessKind.');
         }
-        if (
-          binding.sessionRef !== null &&
-          input.sessionRef !== null &&
-          binding.sessionRef !== input.sessionRef
-        ) {
+        if (binding.sessionRef !== input.sessionRef) {
           throw new Error('G1: current thread binding conflicts with selected sessionRef.');
         }
       }
@@ -224,7 +220,15 @@ export function admitTurnWithThreadBindingInTransaction(
       if (competing) {
         throw new Error('G2: competing active Turn exists on Thread.');
       }
-      return { kind: 'proceed', evidence: { thread, turn, threadRecord, binding } };
+      const keyPrefix = `turn-admit:${turn.id}:`;
+      const precedingAdmission =
+        !reservation && readDurableOriginalCommitByKey(db, keyPrefix, `${keyPrefix}~`);
+      const runOccurrenceId =
+        reservation?.attemptId ?? (precedingAdmission ? originalKey : turn.id);
+      return {
+        kind: 'proceed',
+        evidence: { thread, turn, threadRecord, binding, runOccurrenceId },
+      };
     },
     ({ thread, turn }) => {
       verifyLifecycleGate({
@@ -253,7 +257,7 @@ export function admitTurnWithThreadBindingInTransaction(
         liveAuthority: input.liveAuthority,
       });
     },
-    (db, { thread, turn, threadRecord, binding }) => {
+    (db, { thread, turn, threadRecord, binding, runOccurrenceId }) => {
       const nextTurnRevision = turn.revision + 1;
       const turnRecord = input.recordOverride
         ? { ...input.recordOverride }
@@ -264,7 +268,8 @@ export function admitTurnWithThreadBindingInTransaction(
       turnRecord.status = 'running';
       turnRecord.lifecycleState = 'Running';
       turnRecord.startedAt = turnRecord.startedAt ?? input.timestamp;
-      if (input.sandboxAdmission) turnRecord.runOccurrenceId = input.sandboxAdmission.attemptId;
+      if (input.sandboxAdmission || runOccurrenceId !== turn.id)
+        turnRecord.runOccurrenceId = runOccurrenceId;
       const turnUpdated = db
         .prepare(
           `UPDATE control_turns
@@ -292,7 +297,7 @@ export function admitTurnWithThreadBindingInTransaction(
         const nextBinding: ThreadBindingFact = {
           harnessKind: input.harnessKind,
           sessionRef: input.sessionRef ?? binding?.sessionRef ?? null,
-          currentRun: input.sandboxAdmission?.attemptId ?? turn.id,
+          currentRun: runOccurrenceId,
           ...(input.participantClaimRef !== undefined
             ? { participantClaimRef: input.participantClaimRef }
             : binding?.participantClaimRef !== undefined
@@ -314,7 +319,7 @@ export function admitTurnWithThreadBindingInTransaction(
       }
       return { threadRevision: nextThreadRevision, turnRevision: nextTurnRevision };
     },
-    ({ thread, turn }, result) => ({
+    ({ thread, turn, runOccurrenceId }, result) => ({
       originalKey,
       ownerModule: 'History' as const,
       objectName: 'Turn',
@@ -325,6 +330,7 @@ export function admitTurnWithThreadBindingInTransaction(
         threadId: thread.id,
         turnId: turn.id,
         harnessKind: input.harnessKind,
+        runOccurrenceId,
         sessionRef: input.sessionRef,
         participantClaimRef: input.participantClaimRef ?? null,
         ...(input.sandboxAdmission

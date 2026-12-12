@@ -147,7 +147,7 @@ export async function withStockNanoHostStopPeer<T>(
     | 'nativeHarnessLifecycle'
     | 'releaseIdentity'
   > & {
-    readonly sandboxId: string;
+    readonly sandboxId?: string;
     readonly liveMounts: readonly string[];
     readonly slotCount: number;
   }
@@ -219,12 +219,12 @@ export async function withStockNanoHostStopPeer<T>(
         JSON.stringify({
           physicalEpoch: next.physicalEpoch,
           receiptStoreId: TEST_CREATE_RECEIPT_STORE_ID,
-          freshEmpty: !harness,
+          freshEmpty: !harness?.sandboxId && !harness?.liveMounts.length,
           predecessorFenced: true,
           ready: true,
           deleteRepeat: true,
           hostSequence: Math.max(next.connectionGeneration, (sequence ?? 0) + 1),
-          liveSandboxes: harness ? [harness.sandboxId] : [],
+          liveSandboxes: harness?.sandboxId ? [harness.sandboxId] : [],
           liveMounts: harness?.liveMounts ?? [],
           ...(harness ? { slotCount: harness.slotCount } : {}),
         })
