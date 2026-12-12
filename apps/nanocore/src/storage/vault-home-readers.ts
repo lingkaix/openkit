@@ -52,7 +52,11 @@ export function vaultHomeReader(
   }
   if (!stat) return undefined;
   if (!stat.isFile() || realpathSync(key) !== key) throw new ControlProductPreconditionError();
-  if (!isMainThread && readers.size >= capacity) closeVaultReaders(readers.keys().next().value);
+  // The Core and Workspace writers may live on different Workers. A Workspace
+  // checkpoint cannot evict a Core Worker's reader before leaving WAL mode.
+  const retain = isMainThread || scope === 'user';
+  if (retain && !isMainThread && readers.size >= capacity)
+    closeVaultReaders(readers.keys().next().value);
   const sqlite = open(key, scope, isMainThread ? 0 : undefined);
   // A pristine User file is different from an unavailable or partial home.
   if (scope === 'user') {
@@ -66,7 +70,7 @@ export function vaultHomeReader(
       throw error;
     }
   }
-  if (readers.size < capacity) readers.set(key, { sqlite, dev: stat.dev, ino: stat.ino });
+  if (retain && readers.size < capacity) readers.set(key, { sqlite, dev: stat.dev, ino: stat.ino });
   return sqlite;
 }
 

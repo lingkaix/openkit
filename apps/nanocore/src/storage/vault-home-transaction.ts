@@ -11,7 +11,7 @@ import {
   openWorkspaceGenerationSqliteForWorker,
 } from './db.js';
 import { applyScopedMigrations } from './migrate.js';
-import { vaultHomeReader } from './vault-home-readers.js';
+import { releaseVaultReader, vaultHomeReader } from './vault-home-readers.js';
 import { tenantPath, type VaultOwner, vaultOrigin } from './vault-homes.js';
 
 /** Synchronous Worker-only operation. A tenant commits before the caller continues its Core cascade. */
@@ -27,6 +27,7 @@ export function writeVaultHome<T>(
     throw new ControlProductPreconditionError();
   const path = tenantPath(core, origin);
   const present = vaultHomeReader(path, origin.scope, openSupportedScopeReadOnlySqlite);
+  if (present) releaseVaultReader(path, present);
   const user = origin.scope === 'user' ? openUserDb(core.dataRoot, origin.id) : undefined;
   const sqlite = user?.sqlite ?? openWorkspaceGenerationSqliteForWorker(path, { readonly: false });
   try {
