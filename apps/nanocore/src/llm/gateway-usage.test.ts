@@ -288,7 +288,7 @@ describe('GatewayUsageTracker', () => {
       model: 'claude-sonnet-4-5',
       providerId: 'openai',
       requestCount: 1,
-      totalTokens: 105,
+      totalTokens: 125,
     });
   });
 

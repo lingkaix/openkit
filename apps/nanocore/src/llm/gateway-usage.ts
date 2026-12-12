@@ -38,7 +38,7 @@ export interface GatewayUsageSummary {
   readonly endpoint: GatewayUsageEndpoint;
   /** Number of responses observed for this bucket. */
   readonly requestCount: number;
-  /** Total input or prompt tokens observed for this bucket. */
+  /** Input tokens including cache reads and writes, each counted once. */
   readonly inputTokens: number;
   /** Total output or completion tokens observed for this bucket. */
   readonly completionTokens: number;
@@ -90,16 +90,7 @@ export class GatewayUsageTracker {
    * @param input Usage payload and routing metadata.
    */
   public recordUsage(input: GatewayUsageRecordInput): void | Promise<void> {
-    const parsed = parseUsage(input.usage);
-    const rawInputTokens = readNumber(readRecord(input.usage).input);
-    const trackedInputTokens =
-      rawInputTokens === undefined
-        ? parsed.inputTokens
-        : rawInputTokens + (parsed.cacheReadTokens ?? 0);
-    const trackedTotalTokens =
-      rawInputTokens === undefined
-        ? parsed.totalTokens
-        : trackedInputTokens + parsed.completionTokens;
+    const parsed = publicGatewayUsage(input.usage);
     const key = usageBucketKey(input);
     const existing = this.buckets.get(key);
     const next: MutableGatewayUsageSummary = existing ?? {
@@ -120,8 +111,8 @@ export class GatewayUsageTracker {
       next.cacheWriteTokens = (next.cacheWriteTokens ?? 0) + parsed.cacheWriteTokens;
     }
     next.completionTokens += parsed.completionTokens;
-    next.inputTokens += trackedInputTokens;
-    next.totalTokens += trackedTotalTokens;
+    next.inputTokens += parsed.inputTokens;
+    next.totalTokens += parsed.totalTokens;
     next.requestCount += 1;
     next.lastObservedAt = this.now().toISOString();
 
@@ -299,6 +290,16 @@ export function parseUsage(usage: unknown): ParsedUsage {
       0,
     totalTokens: readNumber(record.totalTokens) ?? readNumber(record.total_tokens) ?? 0,
   };
+}
+
+/** pi-ai reports disjoint counters. OpenAI prompt and input tokens already include cache. */
+export function publicGatewayUsage(usage: unknown): ParsedUsage {
+  const parsed = parseUsage(usage);
+  if (readNumber(readRecord(usage).input) === undefined) return parsed;
+
+  const inputTokens =
+    parsed.inputTokens + (parsed.cacheReadTokens ?? 0) + (parsed.cacheWriteTokens ?? 0);
+  return { ...parsed, inputTokens, totalTokens: inputTokens + parsed.completionTokens };
 }
 
 function usageBucketKey(input: GatewayUsageRecordInput): string {

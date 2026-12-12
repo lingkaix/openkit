@@ -56,6 +56,7 @@ import {
   readGatewayDecisionUsage,
   readNativeDecisionAnswer,
 } from './gateway-decision.js';
+import { publicGatewayUsage } from './gateway-usage.js';
 import { mergeAdapterCostRates, resolveEffectiveModelMetadata } from './logical-models.js';
 import { admittedModelEvent, type ModelSemanticEvent } from './model-semantic-content.js';
 import type {
@@ -4021,17 +4022,13 @@ function isDefaultResponsesNamespace(namespace: unknown): boolean {
  * @returns OpenAI-compatible terminal usage.
  */
 function toResponsesUsage(usage: unknown): Record<string, unknown> {
-  const record = readRecord(usage) ?? {};
-  const input = readNumber(record.input) ?? 0;
-  const output = readNumber(record.output) ?? 0;
-  const cacheRead = readNumber(record.cacheRead) ?? readNumber(record.cache_read) ?? 0;
-
+  const counts = publicGatewayUsage(usage);
   return {
-    input_tokens: input + cacheRead,
-    input_tokens_details: { cached_tokens: cacheRead },
-    output_tokens: output,
-    output_tokens_details: { reasoning_tokens: readNumber(record.reasoning) ?? 0 },
-    total_tokens: readNumber(record.totalTokens) ?? input + cacheRead + output,
+    input_tokens: counts.inputTokens,
+    input_tokens_details: { cached_tokens: counts.cacheReadTokens ?? 0 },
+    output_tokens: counts.completionTokens,
+    output_tokens_details: { reasoning_tokens: readNumber(readRecord(usage)?.reasoning) ?? 0 },
+    total_tokens: counts.totalTokens,
   };
 }
 
@@ -5110,16 +5107,12 @@ function toChatUsage(usage: unknown): Record<string, unknown> | undefined {
     return undefined;
   }
 
-  const input = readNumber(record.input) ?? 0;
-  const output = readNumber(record.output) ?? 0;
-  const cacheRead = readNumber(record.cacheRead) ?? readNumber(record.cache_read) ?? 0;
-  const promptTokens = input + cacheRead;
-  const totalTokens = promptTokens + output;
-
+  const counts = publicGatewayUsage(record);
+  const cacheRead = counts.cacheReadTokens ?? 0;
   return {
-    prompt_tokens: promptTokens,
-    completion_tokens: output,
-    total_tokens: totalTokens,
+    prompt_tokens: counts.inputTokens,
+    completion_tokens: counts.completionTokens,
+    total_tokens: counts.totalTokens,
     ...(cacheRead > 0 ? { prompt_tokens_details: { cached_tokens: cacheRead } } : {}),
   };
 }
