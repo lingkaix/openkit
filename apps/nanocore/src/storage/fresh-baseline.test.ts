@@ -166,7 +166,7 @@ function expectK8AttemptSchema(sqlite: Database.Database): void {
 
 // NanoHost baseline reviewed against P03/P2/L0 and the frozen V7/V8 Host-store pin.
 const signedNanoHostBaselineHash =
-  'cb14def154b9e0d59412b3c0198bf3b104767fbc7cc9f7317d6b3c85f011007b';
+  '7e69285838b7902b4213c73472c05b30db01ec801d64efa464ee06e6ef0f0908';
 
 describe('K8 exact Core and NanoHost schema', () => {
   it.each(['core', 'extensions/nanohost'] as const)('applies the signed %s journal', (scope) => {

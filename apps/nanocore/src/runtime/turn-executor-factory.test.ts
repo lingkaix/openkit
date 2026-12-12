@@ -16162,7 +16162,7 @@ describe('createConfiguredTurnExecutor', () => {
           mutateAdmittedTestNanoHost(coreDb, (sqlite) => {
             sqlite
               .prepare(`UPDATE sandbox_runtime_records SET origin_physical_epoch = 'pre-witness',
-            lifecycle_state = 'failed', health_state = 'unknown', drain_state = 'draining',
+            lifecycle_state = 'lost', health_state = 'unknown', drain_state = 'draining',
             cleanup_state = 'unknown' WHERE sandbox_runtime_id = ?`)
               .run(incarnation);
             // A pre-witness session cannot have an original placement that names a physical Epoch.
@@ -21176,7 +21176,7 @@ releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
         mutateAdmittedTestNanoHost(coreDb, (sqlite) => sqlite
           .prepare(
             `UPDATE sandbox_runtime_records
-           SET origin_physical_epoch = ?, lifecycle_state = 'failed',
+           SET origin_physical_epoch = ?, lifecycle_state = 'lost',
                health_state = 'unknown', drain_state = 'draining', cleanup_state = 'unknown'`
           )
           .run(originPhysicalEpoch));
@@ -21421,7 +21421,7 @@ releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
           mutateAdmittedTestNanoHost(coreDb, (sqlite) => sqlite
             .prepare(
               `UPDATE sandbox_runtime_records
-               SET lifecycle_state = 'failed', health_state = 'unknown',
+               SET lifecycle_state = 'lost', health_state = 'unknown',
                    drain_state = 'draining', cleanup_state = 'unknown'
                WHERE sandbox_runtime_id = 'sandbox-runtime-capacity-guard'`
             )
