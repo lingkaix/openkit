@@ -6562,6 +6562,28 @@ function receive(value: unknown, privateResultPort = false): void {
       return;
     }
     if (
+      value.operation === 'core-sharing' &&
+      value.input.command === 'workspace.membership.query'
+    ) {
+      flush(owner);
+      if (owner.poisoned) {
+        reply(failure(value.id, 'unavailable'));
+        return;
+      }
+      if (owner.scopeDb?.scope !== 'core') {
+        reply(failure(value.id, 'precondition'));
+        return;
+      }
+      reply({
+        version: CONTROL_WORKER_VERSION,
+        id: value.id,
+        status: 'ok',
+        operation: 'core-sharing',
+        result: applyControlCoreSharing(owner.scopeDb, value.input),
+      });
+      return;
+    }
+    if (
       value.operation === 'write' ||
       value.operation === 'recovery-cleanup' ||
       value.operation === 'recovery-capture' ||

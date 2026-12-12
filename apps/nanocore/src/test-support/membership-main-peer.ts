@@ -21,7 +21,7 @@ async function execute(dataRoot: string, request: MembershipMainRequest) {
   if (registered) throw new Error('The separate Main process registered a synchronous reader.');
   const { workspaceId, userId } = request;
   const core = openCoreReadDb(dataRoot);
-  const selector = { mode: 'workspace', workspaceId } as const;
+  const selector = { mode: 'workspace', workspaceId, memberUserIds: [userId] } as const;
   const readRole = () => resolveWorkspaceMembershipRelation(core, workspaceId, userId);
   const client = getControlStoreWorkerClient();
   const sharing = client.coreSharing.bind(client);

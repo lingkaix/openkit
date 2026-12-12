@@ -103,6 +103,14 @@ export const ControlCoreSharingSchema = z.discriminatedUnion('command', [
     command: z.literal('workspace.membership.query'),
     mode: z.enum(['workspace', 'all']),
     targetWorkspaceId: WorkspaceIdSchema.optional(),
+    afterWorkspaceId: WorkspaceIdSchema.optional(),
+    selection: z.strictObject({
+      memberUserIds: z.array(UserIdSchema).max(256).optional(),
+      inviteeUserId: UserIdSchema.optional(),
+      invitationId: z.string().min(1).max(128).optional(),
+      listMembers: z.boolean().optional(),
+      listInvitations: z.boolean().optional(),
+    }),
   }),
   z.strictObject({
     command: z.literal('workspace.membership.reconcile-restore'),
@@ -221,6 +229,7 @@ export const ControlCoreSharingResultSchema = z.discriminatedUnion('kind', [
   z.strictObject({
     kind: z.literal('membership-snapshots'),
     value: z.array(WorkspaceMembershipSnapshotWireSchema),
+    nextWorkspaceId: WorkspaceIdSchema.optional(),
   }),
   z.strictObject({
     kind: z.literal('membership-reconciled'),

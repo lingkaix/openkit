@@ -1,13 +1,20 @@
-import { existsSync } from 'node:fs';
+import { existsSync, lstatSync } from 'node:fs';
 import { join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import type { WorkspaceInvitation, WorkspaceMember } from '@openkit/app-api-schemas';
 import { allocateEntityId, verifyObjectFactGate } from '@openkit/protocol';
 import type Database from 'better-sqlite3';
+import { and, asc, desc, eq, gt, inArray, isNotNull, or } from 'drizzle-orm';
+import { drizzle } from 'drizzle-orm/better-sqlite3';
 import {
   commitInSingleFileTransaction,
   openWorkspaceGenerationSqliteForWorker,
 } from '../storage/lifecycle-commit-p03.js';
+import {
+  workspaceInvitations,
+  workspaceMembers,
+  workspaceRegistry,
+} from '../storage/schema/workspace-membership.js';
 import {
   invalidateWorkspaceMembershipSnapshot,
   projectWorkspaceInvitationRow,
@@ -16,7 +23,10 @@ import {
   registerWorkspaceMembershipWriter,
   type WorkspaceInvitationRowData,
   type WorkspaceMemberRowData,
+  type WorkspaceMembershipSelection,
   type WorkspaceMembershipSnapshot,
+  workspaceInvitationReadColumns,
+  workspaceMemberReadColumns,
 } from './workspace-membership-context.js';
 
 const INVITATION_LIFETIME_MS = 7 * 24 * 60 * 60 * 1000;
@@ -34,10 +44,15 @@ const sharingReceiptParameters = sharingReceiptCommands.map(() => '?').join(', '
 interface CachedWorkspaceReader {
   readonly generation: number;
   readonly path: string;
+  readonly identity: string;
   readonly sqlite: Database.Database;
 }
 
 const workerReadHandles = new Map<string, CachedWorkspaceReader>();
+const maxMembershipReaders = 32;
+const maxMembershipListRows = 256;
+const membershipWorkspaceBatchSize = 32;
+class WorkspaceMembershipListLimit extends Error {}
 
 function readerKey(dataRoot: string, workspaceId: string): string {
   return `${dataRoot}\0${workspaceId}`;
@@ -80,21 +95,37 @@ function getOrOpenWorkerReadHandle(
   const path = generationDbPath(dataRoot, workspaceId, generation);
   const key = readerKey(dataRoot, workspaceId);
   const cached = workerReadHandles.get(key);
+  const file = lstatSync(path, { throwIfNoEntry: false, bigint: true });
+  const identity = file?.isFile() ? `${file.dev}:${file.ino}` : undefined;
   if (cached) {
-    if (cached.generation === generation && cached.path === path && cached.sqlite.open) {
+    if (
+      cached.generation === generation &&
+      cached.identity === identity &&
+      cached.path === path &&
+      cached.sqlite.open
+    ) {
+      workerReadHandles.delete(key);
+      workerReadHandles.set(key, cached);
       return cached.sqlite;
     }
     if (cached.sqlite.open) cached.sqlite.close();
     workerReadHandles.delete(key);
   }
-  if (!existsSync(path)) return null;
+  if (!identity) return null;
   let sqlite: Database.Database;
   try {
     sqlite = openWorkspaceGenerationSqliteForWorker(path, { readonly: true, busyTimeoutMs: 5 });
   } catch {
     return null;
   }
-  workerReadHandles.set(key, { generation, path, sqlite });
+  if (workerReadHandles.size >= maxMembershipReaders) {
+    const oldest = workerReadHandles.entries().next().value;
+    if (oldest) {
+      oldest[1].sqlite.close();
+      workerReadHandles.delete(oldest[0]);
+    }
+  }
+  workerReadHandles.set(key, { generation, path, identity, sqlite });
   return sqlite;
 }
 
@@ -137,13 +168,20 @@ export function listActiveWorkspaceMemberIdsFromSqlite(
 export function readWorkspaceMembershipSnapshotInWorker(
   dataRoot: string,
   workspaceId: string,
-  generation: number
+  generation: number,
+  selection?: WorkspaceMembershipSelection
 ): WorkspaceMembershipSnapshot | null {
-  const sqlite = getOrOpenWorkerReadHandle(dataRoot, workspaceId, generation);
-  if (!sqlite) return null;
   try {
-    const members = readWorkspaceMembershipRowsFromSqlite(sqlite, workspaceId);
-    const invitations = readWorkspaceInvitationRowsFromSqlite(sqlite, workspaceId);
+    const sqlite = getOrOpenWorkerReadHandle(dataRoot, workspaceId, generation);
+    if (!sqlite) return null;
+    const members =
+      selection === undefined
+        ? readWorkspaceMembershipRowsFromSqlite(sqlite, workspaceId)
+        : readSelectedMemberRows(sqlite, workspaceId, selection);
+    const invitations =
+      selection === undefined
+        ? readWorkspaceInvitationRowsFromSqlite(sqlite, workspaceId)
+        : readSelectedInvitationRows(sqlite, workspaceId, selection);
     const snapshot: WorkspaceMembershipSnapshot = {
       dataRoot,
       workspaceId,
@@ -152,32 +190,110 @@ export function readWorkspaceMembershipSnapshotInWorker(
       invitations,
     };
     return snapshot;
-  } catch {
+  } catch (error) {
     closeWorkspaceMembershipReaderHandle(dataRoot, workspaceId);
+    if (error instanceof WorkspaceMembershipListLimit) throw error;
     return null;
   }
+}
+
+function readSelectedMemberRows(
+  sqlite: Database.Database,
+  workspaceId: string,
+  selection: WorkspaceMembershipSelection
+): WorkspaceMemberRowData[] {
+  const userIds = selection.memberUserIds ?? [];
+  if (!selection.listMembers && !userIds.length) return [];
+  const rows = drizzle(sqlite)
+    .select(workspaceMemberReadColumns)
+    .from(workspaceMembers)
+    .where(
+      and(
+        eq(workspaceMembers.workspaceId, workspaceId),
+        selection.listMembers ? undefined : inArray(workspaceMembers.userId, userIds)
+      )
+    )
+    .orderBy(asc(workspaceMembers.userId))
+    .limit(maxMembershipListRows + 1)
+    .all();
+  if (rows.length > maxMembershipListRows)
+    throw new WorkspaceMembershipListLimit('Workspace member list exceeds its limit.');
+  return rows;
+}
+
+function readSelectedInvitationRows(
+  sqlite: Database.Database,
+  workspaceId: string,
+  selection: WorkspaceMembershipSelection
+): WorkspaceInvitationRowData[] {
+  const { inviteeUserId, invitationId, listInvitations } = selection;
+  if (!listInvitations && !inviteeUserId && !invitationId) return [];
+  const matches = listInvitations
+    ? undefined
+    : or(
+        inviteeUserId ? eq(workspaceInvitations.inviteeUserId, inviteeUserId) : undefined,
+        invitationId ? eq(workspaceInvitations.invitationId, invitationId) : undefined
+      );
+  const rows = drizzle(sqlite)
+    .select(workspaceInvitationReadColumns)
+    .from(workspaceInvitations)
+    .where(and(eq(workspaceInvitations.workspaceId, workspaceId), matches))
+    .orderBy(desc(workspaceInvitations.createdAt), desc(workspaceInvitations.invitationId))
+    .limit(maxMembershipListRows + 1)
+    .all();
+  if (rows.length > maxMembershipListRows)
+    throw new WorkspaceMembershipListLimit('Workspace invitation list exceeds its limit.');
+  return rows;
 }
 
 /** Scans all visible Workspace generations on the Worker thread in one bounded pass. */
 export function scanWorkspaceMembershipsInWorker(
   coreSqlite: Database.Database,
-  dataRoot: string
-): WorkspaceMembershipSnapshot[] {
-  const rows = coreSqlite
-    .prepare(
-      `SELECT workspace_id AS workspaceId, active_db_generation AS generation
-       FROM workspace_registry
-       WHERE status = 'active' AND lifecycle_state IN ('active', 'archiving', 'archived')
-         AND active_db_generation IS NOT NULL
-       ORDER BY workspace_id`
+  dataRoot: string,
+  selection: WorkspaceMembershipSelection,
+  afterWorkspaceId?: string
+): { snapshots: WorkspaceMembershipSnapshot[]; nextWorkspaceId?: string } {
+  const rows = drizzle(coreSqlite)
+    .select({
+      workspaceId: workspaceRegistry.workspaceId,
+      generation: workspaceRegistry.activeDbGeneration,
+      ownerId: workspaceRegistry.ownerUserId,
+    })
+    .from(workspaceRegistry)
+    .where(
+      and(
+        eq(workspaceRegistry.status, 'active'),
+        inArray(workspaceRegistry.lifecycleState, ['active', 'archiving', 'archived']),
+        isNotNull(workspaceRegistry.activeDbGeneration),
+        gt(workspaceRegistry.workspaceId, afterWorkspaceId ?? '')
+      )
     )
-    .all() as Array<{ workspaceId: string; generation: number }>;
+    .orderBy(asc(workspaceRegistry.workspaceId))
+    .limit(membershipWorkspaceBatchSize)
+    .all();
   const snapshots: WorkspaceMembershipSnapshot[] = [];
   for (const row of rows) {
-    const snap = readWorkspaceMembershipSnapshotInWorker(dataRoot, row.workspaceId, row.generation);
-    if (snap) snapshots.push(snap);
+    if (row.generation === null) continue;
+    const snap = readWorkspaceMembershipSnapshotInWorker(
+      dataRoot,
+      row.workspaceId,
+      row.generation,
+      {
+        ...selection,
+        memberUserIds: [...(selection.memberUserIds ?? []), row.ownerId],
+      }
+    );
+    if (
+      snap &&
+      (snap.invitations.length > 0 ||
+        selection.listMembers ||
+        snap.members.some((member) => selection.memberUserIds?.includes(member.user_id)))
+    )
+      snapshots.push(snap);
   }
-  return snapshots;
+  const nextWorkspaceId =
+    rows.length === membershipWorkspaceBatchSize ? rows.at(-1)?.workspaceId : undefined;
+  return { snapshots, ...(nextWorkspaceId && { nextWorkspaceId }) };
 }
 
 /** Resolves one invitation's authoritative (workspaceId, inviteeUserId) across visible generations on Worker. */
@@ -190,17 +306,26 @@ export function readInvitationLineageInWorker(
   readonly inviteeUserId: string;
   readonly generation: number;
 } | null {
-  const snapshots = scanWorkspaceMembershipsInWorker(coreSqlite, dataRoot);
-  for (const snapshot of snapshots) {
-    const found = snapshot.invitations.find((inv) => inv.invitation_id === invitationId);
-    if (found) {
-      return {
-        workspaceId: found.workspace_id,
-        inviteeUserId: found.invitee_user_id,
-        generation: snapshot.generation,
-      };
+  let afterWorkspaceId: string | undefined;
+  do {
+    const page = scanWorkspaceMembershipsInWorker(
+      coreSqlite,
+      dataRoot,
+      { invitationId },
+      afterWorkspaceId
+    );
+    for (const snapshot of page.snapshots) {
+      const found = snapshot.invitations.find((inv) => inv.invitation_id === invitationId);
+      if (found) {
+        return {
+          workspaceId: found.workspace_id,
+          inviteeUserId: found.invitee_user_id,
+          generation: snapshot.generation,
+        };
+      }
     }
-  }
+    afterWorkspaceId = page.nextWorkspaceId;
+  } while (afterWorkspaceId);
   return null;
 }
 

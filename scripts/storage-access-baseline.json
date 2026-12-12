@@ -1503,14 +1503,13 @@
     "apps/nanocore/src/storage/core-journal-native.ts\tquery:prepare\tfa8d7245c70c981b115e7b800d3020bf30fac972a6396825a2b6031cbce86ad1": 1,
     "apps/nanocore/src/storage/core-journal-native.ts\tquery:prepare\tfe0b3da3d3215788ff8a04cb2e8d4271f6ed7ce1fc89ef6973eda62f4bfae779": 1,
     "apps/nanocore/src/storage/core-journal-native.ts\tquery:prepare\tff023fc740a0d9b294e000d3d239b02ade890c12bbaf245335e4e07a0d2afcc9": 1,
-    "apps/nanocore/src/storage/core-journal-native.ts\tquery:transaction\t790b676f25c4777616f3d696bb73309eed77ccfc9cc98425fc1dd00a8dd98e65": 1,
-    "apps/nanocore/src/storage/core-journal-native.ts\tquery:transaction\tf7c81a31798fc01c45518212fd843a3c144471711cc255e20f76156336a5ff3c": 1,
     "apps/nanocore/src/storage/core-journal-native.ts\tquery:transaction\t1ec791d421d15e54a679c49574f7c2211f80db816abd510151d2d8c08adb08b6": 1,
     "apps/nanocore/src/storage/core-journal-native.ts\tquery:transaction\t2769b4bd08dc2d2da4250a7584dc851979732b9a40949cb0d0339e2054d006d9": 1,
     "apps/nanocore/src/storage/core-journal-native.ts\tquery:transaction\t39c567a1ca8a4ee7e73088b528ad07400ac5a8aa5fd3a2cc849e80394e0ea1e7": 1,
     "apps/nanocore/src/storage/core-journal-native.ts\tquery:transaction\t469753c611e4691388697f492fb10e2556232e59f693f94215e00ed300f0c589": 1,
     "apps/nanocore/src/storage/core-journal-native.ts\tquery:transaction\t5e77d8f26cde797de18a00bc0c3de7a08355434d28f8c0ade75a2c07de2315d5": 1,
     "apps/nanocore/src/storage/core-journal-native.ts\tquery:transaction\t7322b3287da02d41b9ed4f0c65244d360f5717b5b01958d79a451d49d16412a4": 1,
+    "apps/nanocore/src/storage/core-journal-native.ts\tquery:transaction\t790b676f25c4777616f3d696bb73309eed77ccfc9cc98425fc1dd00a8dd98e65": 1,
     "apps/nanocore/src/storage/core-journal-native.ts\tquery:transaction\t88193f4fe8459a582d69e7ff5bd8c7e5c410adf247a485003a6612a2661be30d": 1,
     "apps/nanocore/src/storage/core-journal-native.ts\tquery:transaction\t8c1ed5960000c7e7474e8c3c846d5ea2a90b4450fca0541b39dc31eafe777200": 1,
     "apps/nanocore/src/storage/core-journal-native.ts\tquery:transaction\t9370baf043383b00b6bd01c5b73c316077a6eeaa7ad32d35559a1316f322516b": 1,
@@ -1522,6 +1521,7 @@
     "apps/nanocore/src/storage/core-journal-native.ts\tquery:transaction\tc2f0583eff80e02c3a091477eb7e6699a615335f0bb320ac138af39fd06aa639": 1,
     "apps/nanocore/src/storage/core-journal-native.ts\tquery:transaction\te8a453648c7224da11c3f152351bd035fafec2774c1118b0b8d84726a8897953": 1,
     "apps/nanocore/src/storage/core-journal-native.ts\tquery:transaction\tf0fdd5e657c9ef406772cac0b11443e89bd90dd794cc6e552132f55716315dd3": 1,
+    "apps/nanocore/src/storage/core-journal-native.ts\tquery:transaction\tf7c81a31798fc01c45518212fd843a3c144471711cc255e20f76156336a5ff3c": 1,
     "apps/nanocore/src/storage/data-root-backup.ts\tfs:renameSync\t70080fc13f8252ec3946053eb70fffd71373654f148cdb4bba5aa058dd19a1bd": 1,
     "apps/nanocore/src/storage/data-root-backup.ts\tfs:renameSync\t77a533b9a7ef99c9ff5730e2429a43cafd8bb9dce56738e1a5cee9d6ad84039a": 1,
     "apps/nanocore/src/storage/data-root-backup.ts\tfs:renameSync\t9bebbf3817db41d35e8cac8ca32f7399b30410a9626c4f6d7f0fb6b8fcf0742e": 1,
@@ -2037,7 +2037,6 @@
     "apps/nanocore/src/storage/workspace-review-records.ts\tquery:prepare\tc851b22f53161b3f637daf971a9bd7b6592857b851f600cbcb451c109a3378f2": 1,
     "apps/nanocore/src/storage/workspace-review-records.ts\tquery:prepare\tdf841367bb3ca14180b0cefff8164d24678afc36898ac3f090f04d52f30c7989": 1,
     "apps/nanocore/src/storage/workspace-review-records.ts\tquery:prepare\tebadb2cfa5399686c5fa81d8c787de64783acb270a865c3b652ec2b43aad383a": 1,
-    "apps/nanocore/src/storage/workspace-sharing-native.ts\tquery:prepare\t7ce7fcd41f4b4ea46804c38db5e69e9a494f2f1cd664b609580ec2559d7615e5": 1,
     "apps/nanocore/src/storage/workspace-stage-review-records.ts\tquery:prepare\t002b0c39d0e3882c06424bd1f33b88adde8841741c0422d13707562478f9bffc": 1,
     "apps/nanocore/src/storage/workspace-stage-review-records.ts\tquery:prepare\t1bb305b07a491c191767209e97582cea800c8fa64311fa12116f2f61f2844db5": 1,
     "apps/nanocore/src/storage/workspace-stage-review-records.ts\tquery:prepare\t292ce327efc70e24c33f833b3f02e562c7d9865cee26f746aa17b9791fab6313": 1,
@@ -2279,7 +2278,7 @@
     },
     "policy": {
       "exports": 92,
-      "crossDirectoryImports": 62
+      "crossDirectoryImports": 61
     },
     "scheduler-recurring": {
       "exports": 68,

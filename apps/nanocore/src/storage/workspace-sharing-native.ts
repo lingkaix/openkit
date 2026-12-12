@@ -1,5 +1,6 @@
 import { isDeepStrictEqual } from 'node:util';
 import { AuthorizedWorkspaceSummarySchema } from '@openkit/app-api-schemas';
+import { sql } from 'drizzle-orm';
 import { recordServerAuditEvent } from '../audit-events.js';
 import {
   currentWorkspaceAuthority,
@@ -24,7 +25,6 @@ registerWorkspaceMembershipNativeWorker();
 
 import { commandRequestKey, quickChatWorkspaceIdForUser } from '../lib/store.js';
 import { IdempotencyKeyConflictError, OperationError } from '../operation-error.js';
-import { readAuditEventRowV1 } from '../policy/retained-records-v1.js';
 import {
   acceptWorkspaceInvitation,
   createWorkspaceInvitation,
@@ -207,21 +207,18 @@ function hasSharingAudit(
   resource?: string,
   workspaceId?: string
 ): boolean {
-  const predicates = ['request_id = ?', 'action = ?', "outcome = 'succeeded'"];
-  const values = [requestId, action];
-  if (resource) {
-    predicates.push('resource = ?');
-    values.push(resource);
-  }
-  if (workspaceId) {
-    predicates.push('workspace_id = ?');
-    values.push(workspaceId);
-  }
-  return db.sqlite
-    .prepare(`SELECT * FROM audit_events WHERE ${predicates.join(' AND ')}`)
-    .all(...values)
-    .map(readAuditEventRowV1)
-    .some(({ actor }) => actor?.kind === 'user' && actor.id === actorId);
+  const predicates = [
+    sql`request_id = ${requestId}`,
+    sql`action = ${action}`,
+    sql`outcome = 'succeeded'`,
+    sql`json_extract(actor_json, '$.kind') = 'user' AND json_extract(actor_json, '$.id') = ${actorId}`,
+  ];
+  if (resource) predicates.push(sql`resource = ${resource}`);
+  if (workspaceId) predicates.push(sql`workspace_id = ${workspaceId}`);
+  return (
+    db.db.get(sql`SELECT 1 FROM audit_events WHERE ${sql.join(predicates, sql` AND `)} LIMIT 1`) !==
+    undefined
+  );
 }
 
 /** Refuses an effect-owned Audit without its original receipt. */
@@ -366,9 +363,10 @@ export function applyControlCoreSharing(
   db: CoreDb,
   value: ControlCoreSharing
 ): ControlCoreSharingResult {
-  assertControlProductWriter(db.sqlite);
   const input = ControlCoreSharingSchema.parse(value);
   if (input.command === 'workspace.membership.query') {
+    if (input.mode === 'workspace' && !input.targetWorkspaceId)
+      throw new ControlProductPreconditionError();
     const toWire = (snapshot: {
       readonly dataRoot: string;
       readonly workspaceId: string;
@@ -416,16 +414,28 @@ export function applyControlCoreSharing(
           ? readWorkspaceMembershipSnapshotInWorker(
               db.dataRoot,
               input.targetWorkspaceId,
-              lifecycle.generation
+              lifecycle.generation,
+              {
+                ...input.selection,
+                memberUserIds: [...(input.selection.memberUserIds ?? []), lifecycle.ownerId],
+              }
             )
           : null;
       return { kind: 'membership-snapshots', value: snapshot ? [toWire(snapshot)] : [] };
     }
+    const { snapshots, nextWorkspaceId } = scanWorkspaceMembershipsInWorker(
+      db.sqlite,
+      db.dataRoot,
+      input.selection,
+      input.afterWorkspaceId
+    );
     return {
       kind: 'membership-snapshots',
-      value: scanWorkspaceMembershipsInWorker(db.sqlite, db.dataRoot).map(toWire),
+      value: snapshots.map(toWire),
+      ...(nextWorkspaceId && { nextWorkspaceId }),
     };
   }
+  assertControlProductWriter(db.sqlite);
   if (input.command === 'workspace.membership.reconcile-restore') {
     const lifecycle = readWorkspaceLifecycle(db.sqlite, input.targetWorkspaceId);
     if (lifecycle?.state !== 'restoring' || lifecycle.generation === null)

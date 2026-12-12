@@ -7132,7 +7132,6 @@
       "apps/nanocore/src/auth/operation-authorizer.ts|requireAdministratorOperation": 1,
       "apps/nanocore/src/auth/user-disable-native.ts|applyControlUserDisable": 1,
       "apps/nanocore/src/operation-error.ts|OperationError": 1,
-      "apps/nanocore/src/policy/retained-records-v1.ts|readAuditEventRowV1": 1,
       "apps/nanocore/src/storage/command-request-records.ts|getCommandRequestRecordFromDb": 1,
       "apps/nanocore/src/storage/command-request-records.ts|recordControlCommandRequestRecordInDb": 1,
       "apps/nanocore/src/storage/control-store-input.ts|presentControlFacts": 1,

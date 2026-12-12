@@ -5,12 +5,12 @@ import {
   hasRegisteredWorkspaceMembershipReader,
   invalidateWorkspaceMembershipSnapshot,
   runWithWorkspaceMembershipContext,
+  type WorkspaceMembershipSelection,
   type WorkspaceMembershipSnapshot,
 } from './workspace-membership-context.js';
 
-export type WorkspaceMembershipQuerySelector =
-  | { readonly mode: 'workspace'; readonly workspaceId: string }
-  | { readonly mode: 'all' };
+export type WorkspaceMembershipQuerySelector = WorkspaceMembershipSelection &
+  ({ readonly mode: 'workspace'; readonly workspaceId: string } | { readonly mode: 'all' });
 
 interface DataRootOwner {
   readonly dataRoot: string;
@@ -37,14 +37,31 @@ export async function fetchWorkerWorkspaceMembershipSnapshots(
       knowledgeBaseId: null,
     },
   });
-  const reply = await client.coreSharing(database, {
-    command: 'workspace.membership.query',
-    mode: selector.mode,
-    ...(selector.mode === 'workspace' ? { targetWorkspaceId: selector.workspaceId } : {}),
-  });
-  if (reply.kind !== 'membership-snapshots')
-    throw new Error('Workspace membership query is unavailable.');
-  return reply.value;
+  const { mode, ...scope } = selector;
+  const { workspaceId, memberUserIds, ...selection } =
+    'workspaceId' in scope ? scope : { ...scope, workspaceId: undefined };
+  const snapshots: WorkspaceMembershipSnapshot[] = [];
+  let afterWorkspaceId: string | undefined;
+  let rowCount = 0;
+  for (let page = 0; page < 128; page += 1) {
+    const reply = await client.coreSharing(database, {
+      command: 'workspace.membership.query',
+      mode,
+      selection: { ...selection, ...(memberUserIds && { memberUserIds: [...memberUserIds] }) },
+      ...(workspaceId && { targetWorkspaceId: workspaceId }),
+      ...(afterWorkspaceId && { afterWorkspaceId }),
+    });
+    if (reply.kind !== 'membership-snapshots')
+      throw new Error('Workspace membership query is unavailable.');
+    for (const snapshot of reply.value) {
+      rowCount += snapshot.members.length + snapshot.invitations.length;
+      if (rowCount > 4096) throw new Error('Workspace membership query exceeds its row limit.');
+      snapshots.push(snapshot);
+    }
+    if (!reply.nextWorkspaceId) return snapshots;
+    afterWorkspaceId = reply.nextWorkspaceId;
+  }
+  throw new Error('Workspace membership query exceeds its Workspace limit.');
 }
 
 /**

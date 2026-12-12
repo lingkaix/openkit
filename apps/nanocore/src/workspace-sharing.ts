@@ -236,7 +236,9 @@ export function listWorkspaceMembers(coreDb: CoreDb, workspaceId: string): Works
   const registry = getWorkspaceRegistryLifecycleFact(coreDb, workspaceId);
   if (!registry) return [];
   const generation = resolveVisibleGeneration(coreDb, workspaceId);
-  const snapshot = resolveWorkspaceMembershipSnapshot(coreDb.dataRoot, workspaceId, generation);
+  const snapshot = resolveWorkspaceMembershipSnapshot(coreDb.dataRoot, workspaceId, generation, {
+    listMembers: true,
+  });
   if (!snapshot) return [];
   return [...snapshot.members]
     .sort((a, b) => (a.user_id < b.user_id ? -1 : a.user_id > b.user_id ? 1 : 0))
@@ -252,7 +254,9 @@ export function listWorkspaceInvitations(
   now = new Date()
 ): WorkspaceInvitation[] {
   const generation = resolveVisibleGeneration(coreDb, workspaceId);
-  const snapshot = resolveWorkspaceMembershipSnapshot(coreDb.dataRoot, workspaceId, generation);
+  const snapshot = resolveWorkspaceMembershipSnapshot(coreDb.dataRoot, workspaceId, generation, {
+    listInvitations: true,
+  });
   if (!snapshot) return [];
   return [...snapshot.invitations]
     .sort((a, b) =>
@@ -282,7 +286,8 @@ export function listMyWorkspaceInvitations(
   }
   const snapshots = resolveAllWorkspaceMembershipSnapshots(
     coreDb.dataRoot,
-    listVisibleWorkspaceGenerations(coreDb)
+    listVisibleWorkspaceGenerations(coreDb),
+    { inviteeUserId: userId }
   );
   const rows = snapshots.flatMap((snapshot) =>
     snapshot.invitations.filter((inv) => inv.invitee_user_id === userId)
@@ -891,12 +896,11 @@ export function getWorkspaceInvitation(
   invitationId: string,
   now = new Date()
 ): WorkspaceInvitation | null {
-  const snapshots = resolveAllWorkspaceMembershipSnapshots(
-    coreDb.dataRoot,
-    listVisibleWorkspaceGenerations(coreDb)
-  );
-  for (const snapshot of snapshots) {
-    const found = snapshot.invitations.find((inv) => inv.invitation_id === invitationId);
+  for (const { workspaceId, generation } of listVisibleWorkspaceGenerations(coreDb)) {
+    const snapshot = resolveWorkspaceMembershipSnapshot(coreDb.dataRoot, workspaceId, generation, {
+      invitationId,
+    });
+    const found = snapshot?.invitations.find((inv) => inv.invitation_id === invitationId);
     if (found) return projectWorkspaceInvitationRow(found, now);
   }
   return null;
@@ -911,7 +915,9 @@ export function getWorkspaceMember(
   const registry = getWorkspaceRegistryLifecycleFact(coreDb, workspaceId);
   if (!registry) return null;
   const generation = resolveVisibleGeneration(coreDb, workspaceId);
-  const snapshot = resolveWorkspaceMembershipSnapshot(coreDb.dataRoot, workspaceId, generation);
+  const snapshot = resolveWorkspaceMembershipSnapshot(coreDb.dataRoot, workspaceId, generation, {
+    memberUserIds: [userId],
+  });
   if (!snapshot) return null;
   const row = snapshot.members.find((m) => m.user_id === userId);
   return row ? projectWorkspaceMemberRow(row, registry.ownerUserId) : null;
@@ -950,7 +956,9 @@ export function resolveWorkspaceMembershipRelation(
     return null;
   }
   const generation = resolveVisibleGeneration(coreDb, workspaceId);
-  const snapshot = resolveWorkspaceMembershipSnapshot(coreDb.dataRoot, workspaceId, generation);
+  const snapshot = resolveWorkspaceMembershipSnapshot(coreDb.dataRoot, workspaceId, generation, {
+    memberUserIds: [userId, registry.ownerUserId],
+  });
   if (!snapshot) {
     return null;
   }

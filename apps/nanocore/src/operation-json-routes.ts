@@ -287,9 +287,18 @@ export function registerRetainedOperationRoutes(input: {
 
       const routeMembershipSelector = (): WorkspaceMembershipQuerySelector | null => {
         if (route.access.scope !== 'workspace') return null;
-        if (route.access.resolver === 'authorized-workspace-set') return { mode: 'all' };
+        const actor = context.get('actor');
+        const invitationId = context.req.param('invitationId');
+        const selection = {
+          ...(actor && { memberUserIds: [actor.userId] }),
+          ...(invitationId && invitationId.length <= 128 && { invitationId }),
+        };
+        if (route.access.resolver === 'authorized-workspace-set')
+          return { mode: 'all', ...selection };
         const wsId = resolveWorkspaceId(context, { ...route, access: route.access });
-        return wsId ? { mode: 'workspace', workspaceId: wsId } : { mode: 'all' };
+        return wsId
+          ? { mode: 'workspace', workspaceId: wsId, ...selection }
+          : { mode: 'all', ...selection };
       };
       const selector = routeMembershipSelector();
       const execute = async (): Promise<Response | undefined> => {
@@ -443,7 +452,7 @@ async function authorizeGatewayOperation(
 
   const authorized = await withWorkerWorkspaceMembership(
     coreDb,
-    { mode: 'workspace', workspaceId },
+    { mode: 'workspace', workspaceId, memberUserIds: [actor.userId] },
     () => authorizeWorkspace(coreDb, actor, workspaceId, access)
   );
   if (!authorized) {

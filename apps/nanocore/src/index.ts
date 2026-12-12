@@ -597,7 +597,7 @@ const bootResult = await runBootPhases({
             readWithWorkspaceMembership: (workspaceId, read) =>
               withWorkerWorkspaceMembership(
                 recoveryCoreDb,
-                { mode: 'workspace', workspaceId },
+                { mode: 'workspace', workspaceId, listMembers: true },
                 read
               ),
             owner:
@@ -1106,8 +1106,12 @@ recurringSchedules = startRecurringScheduleService({
   prepareKnowledgeMaintenance: (instant) => prepareKnowledgeMaintenance?.(instant),
   schedules: automationStore,
   store,
-  withWorkspaceMembership: (workspaceId, run) =>
-    withWorkerWorkspaceMembership(automationStore.coreDb, { mode: 'workspace', workspaceId }, run),
+  withWorkspaceMembership: (workspaceId, userId, run) =>
+    withWorkerWorkspaceMembership(
+      automationStore.coreDb,
+      { mode: 'workspace', workspaceId, ...(userId && { memberUserIds: [userId] }) },
+      run
+    ),
   prepare: (occurrence) =>
     prepareRecurringOccurrence({
       occurrence,

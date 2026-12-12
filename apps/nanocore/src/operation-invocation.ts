@@ -5,7 +5,7 @@ import {
   type OperationInput,
   type OperationOutput,
 } from '@openkit/app-api-schemas';
-import { WorkspaceIdSchema } from '@openkit/protocol';
+import { responsibleUserIdForActor, UserIdSchema, WorkspaceIdSchema } from '@openkit/protocol';
 import Database from 'better-sqlite3';
 import type { z } from 'zod';
 import { classifyUnusableCredentialDenial } from './auth/operation-authorizer.js';
@@ -38,12 +38,45 @@ export type OperationInvoker<Ids extends JsonOperationId = JsonOperationId> = <K
 function resolveOperationMembershipSelector(
   id: string,
   definition: OperationDefinition,
-  value: unknown
+  value: unknown,
+  entry: OperationInvocationContext
 ): WorkspaceMembershipQuerySelector | null {
-  const rawWorkspaceId =
-    value && typeof value === 'object' && 'workspaceId' in value
-      ? (value as Record<string, unknown>).workspaceId
+  const fields = value && typeof value === 'object' ? (value as Record<string, unknown>) : {};
+  const boundWorkspaceId =
+    entry.kind === 'coordinator'
+      ? entry.workspaceId
+      : entry.kind === 'worker'
+        ? entry.bindings.workspaceId
+        : undefined;
+  const rawWorkspaceId = fields.workspaceId ?? boundWorkspaceId;
+  const actorId =
+    entry.kind === 'worker'
+      ? responsibleUserIdForActor(entry.actor)
+      : 'actor' in entry
+        ? entry.actor.userId
+        : undefined;
+  const memberUserIds = [
+    actorId,
+    fields.memberUserId,
+    fields.targetUserId,
+    fields.ownerUserId,
+  ].flatMap((candidate) => {
+    const id = UserIdSchema.safeParse(candidate);
+    return id.success ? [id.data] : [];
+  });
+  const invitationId =
+    typeof fields.invitationId === 'string' &&
+    fields.invitationId.length > 0 &&
+    fields.invitationId.length <= 128
+      ? fields.invitationId
       : undefined;
+  const selection = {
+    memberUserIds,
+    ...(invitationId && { invitationId }),
+    ...(id === 'workspace.my-invitation-list' && actorId && { inviteeUserId: actorId }),
+    ...(id === 'workspace.member-list' && { listMembers: true }),
+    ...(id === 'workspace.invitation-list' && { listInvitations: true }),
+  };
   const parsedWorkspaceId =
     typeof rawWorkspaceId === 'string' ? WorkspaceIdSchema.safeParse(rawWorkspaceId) : null;
   const needsAll =
@@ -51,10 +84,10 @@ function resolveOperationMembershipSelector(
     definition.target?.kind === 'invitation' ||
     definition.mutationTarget?.kind === 'invitation-workspace';
   if (needsAll) {
-    return { mode: 'all' };
+    return { mode: 'all', ...selection };
   }
   if (parsedWorkspaceId?.success) {
-    return { mode: 'workspace', workspaceId: parsedWorkspaceId.data };
+    return { mode: 'workspace', workspaceId: parsedWorkspaceId.data, ...selection };
   }
   if (
     definition.scope.kind === 'body-workspace' ||
@@ -62,7 +95,7 @@ function resolveOperationMembershipSelector(
     definition.scope.kind === 'actor-quick-chat-workspace' ||
     id.startsWith('workspace.')
   ) {
-    return { mode: 'all' };
+    return { mode: 'all', ...selection };
   }
   return null;
 }
@@ -83,7 +116,7 @@ export function createOperationEngine<const T extends Partial<OperationImplement
     if (definition.binding !== 'json')
       throw new OperationError('unsupported_operation', 'Unknown operation.', 400);
     const recheckEntry = entry.recheckEntry;
-    const membershipSelector = resolveOperationMembershipSelector(id, definition, value);
+    const membershipSelector = resolveOperationMembershipSelector(id, definition, value, entry);
     const runWithMembership = <R>(fn: () => Promise<R>): Promise<R> =>
       membershipSelector
         ? withWorkerWorkspaceMembership(dependencies.coreDb, membershipSelector, fn)

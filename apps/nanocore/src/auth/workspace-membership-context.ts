@@ -42,6 +42,15 @@ export interface WorkspaceMembershipSnapshot {
   readonly invitations: readonly WorkspaceInvitationRowData[];
 }
 
+/** Keys and explicitly requested lists for one selected Workspace generation. */
+export interface WorkspaceMembershipSelection {
+  readonly memberUserIds?: readonly string[] | undefined;
+  readonly inviteeUserId?: string | undefined;
+  readonly invitationId?: string | undefined;
+  readonly listMembers?: boolean | undefined;
+  readonly listInvitations?: boolean | undefined;
+}
+
 /** Request-scoped Worker-fetched membership snapshots bound via AsyncLocalStorage. */
 export interface WorkspaceMembershipReadContext {
   readonly dataRoot: string;
@@ -57,7 +66,8 @@ export interface WorkspaceMembershipSyncReader {
   readWorkspaceSnapshot(
     dataRoot: string,
     workspaceId: string,
-    generation: number
+    generation: number,
+    selection?: WorkspaceMembershipSelection
   ): WorkspaceMembershipSnapshot | null;
   closeHandle(dataRoot: string, workspaceId?: string): void;
 }
@@ -263,7 +273,8 @@ export function hasRegisteredWorkspaceMembershipReader(): boolean {
 export function resolveWorkspaceMembershipSnapshot(
   dataRoot: string,
   workspaceId: string,
-  generation: number | null
+  generation: number | null,
+  selection?: WorkspaceMembershipSelection
 ): WorkspaceMembershipSnapshot | null {
   if (generation === null || !Number.isSafeInteger(generation) || generation < 1) {
     return null;
@@ -282,20 +293,24 @@ export function resolveWorkspaceMembershipSnapshot(
     const fromRequest = requestCtx.snapshots.get(workspaceId);
     return fromRequest?.generation === generation ? fromRequest : null;
   }
-  return registeredReader?.readWorkspaceSnapshot(dataRoot, workspaceId, generation) ?? null;
+  return (
+    registeredReader?.readWorkspaceSnapshot(dataRoot, workspaceId, generation, selection) ?? null
+  );
 }
 
 /** Resolves snapshots across all visible Workspaces using Worker-scanned context or Worker reader. */
 export function resolveAllWorkspaceMembershipSnapshots(
   dataRoot: string,
-  visibleWorkspaces: readonly { readonly workspaceId: string; readonly generation: number }[]
+  visibleWorkspaces: readonly { readonly workspaceId: string; readonly generation: number }[],
+  selection?: WorkspaceMembershipSelection
 ): WorkspaceMembershipSnapshot[] {
   const results: WorkspaceMembershipSnapshot[] = [];
   for (const entry of visibleWorkspaces) {
     const snapshot = resolveWorkspaceMembershipSnapshot(
       dataRoot,
       entry.workspaceId,
-      entry.generation
+      entry.generation,
+      selection
     );
     if (snapshot) results.push(snapshot);
   }
@@ -347,28 +362,44 @@ export function projectWorkspaceInvitationRow(
   } as WorkspaceInvitation;
 }
 
+export const workspaceMemberReadColumns = {
+  workspace_id: workspaceMembers.workspaceId,
+  user_id: workspaceMembers.userId,
+  status: workspaceMembers.status,
+  invitation_id: workspaceMembers.invitationId,
+  joined_at: workspaceMembers.joinedAt,
+  removed_at: workspaceMembers.removedAt,
+  revision: workspaceMembers.revision,
+  created_at: workspaceMembers.createdAt,
+  updated_at: workspaceMembers.updatedAt,
+};
+
+export const workspaceInvitationReadColumns = {
+  invitation_id: workspaceInvitations.invitationId,
+  workspace_id: workspaceInvitations.workspaceId,
+  invitee_user_id: workspaceInvitations.inviteeUserId,
+  inviter_user_id: workspaceInvitations.inviterUserId,
+  status: workspaceInvitations.status,
+  expires_at: workspaceInvitations.expiresAt,
+  accepted_at: workspaceInvitations.acceptedAt,
+  declined_at: workspaceInvitations.declinedAt,
+  revoked_at: workspaceInvitations.revokedAt,
+  revision: workspaceInvitations.revision,
+  created_at: workspaceInvitations.createdAt,
+  updated_at: workspaceInvitations.updatedAt,
+};
+
 /** Reads durable Workspace DB membership rows for W8 deletion closure via Drizzle (Identity owner). */
 export function listWorkspaceDeletionMembershipClosureRows(
   workspaceDb: WorkspaceDb,
   workspaceId: string
 ): WorkspaceMemberRowData[] {
   return workspaceDb.db
-    .select()
+    .select(workspaceMemberReadColumns)
     .from(workspaceMembers)
     .where(eq(workspaceMembers.workspaceId, workspaceId))
     .orderBy(asc(workspaceMembers.userId))
-    .all()
-    .map((row) => ({
-      workspace_id: row.workspaceId,
-      user_id: row.userId,
-      status: row.status,
-      invitation_id: row.invitationId,
-      joined_at: row.joinedAt,
-      removed_at: row.removedAt,
-      revision: row.revision,
-      created_at: row.createdAt,
-      updated_at: row.updatedAt,
-    }));
+    .all();
 }
 
 /** Reads durable Workspace DB invitation rows for W8 deletion closure via Drizzle (Identity owner). */
@@ -377,23 +408,9 @@ export function listWorkspaceDeletionInvitationClosureRows(
   workspaceId: string
 ): WorkspaceInvitationRowData[] {
   return workspaceDb.db
-    .select()
+    .select(workspaceInvitationReadColumns)
     .from(workspaceInvitations)
     .where(eq(workspaceInvitations.workspaceId, workspaceId))
     .orderBy(asc(workspaceInvitations.invitationId))
-    .all()
-    .map((row) => ({
-      invitation_id: row.invitationId,
-      workspace_id: row.workspaceId,
-      invitee_user_id: row.inviteeUserId,
-      inviter_user_id: row.inviterUserId,
-      status: row.status,
-      expires_at: row.expiresAt,
-      accepted_at: row.acceptedAt,
-      declined_at: row.declinedAt,
-      revoked_at: row.revokedAt,
-      revision: row.revision,
-      created_at: row.createdAt,
-      updated_at: row.updatedAt,
-    }));
+    .all();
 }

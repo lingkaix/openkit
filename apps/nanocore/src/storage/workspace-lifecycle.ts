@@ -1168,7 +1168,7 @@ async function withWorkspaceLifecycleFreeze<T>(
 export async function archiveWorkspace(owner: LifecycleOwner, actor: Actor, deleteAfter: boolean) {
   return withWorkerWorkspaceMembership(
     owner.coreDb,
-    { mode: 'workspace', workspaceId: owner.workspaceId },
+    { mode: 'workspace', workspaceId: owner.workspaceId, memberUserIds: [actor.userId] },
     async () => {
       admitWorkspaceLifecycle(owner, actor);
       return runWorkspaceLifecycleExclusive(owner, async (freeze) => {
@@ -1219,7 +1219,7 @@ export async function archiveWorkspace(owner: LifecycleOwner, actor: Actor, dele
 export async function unarchiveWorkspace(owner: LifecycleOwner, actor: Actor) {
   return withWorkerWorkspaceMembership(
     owner.coreDb,
-    { mode: 'workspace', workspaceId: owner.workspaceId },
+    { mode: 'workspace', workspaceId: owner.workspaceId, memberUserIds: [actor.userId] },
     async () => {
       admitWorkspaceLifecycle(owner, actor);
       const command = 'workspace.lifecycle-unarchive' as const;
@@ -1300,64 +1300,68 @@ export async function deleteWorkspaceGeneration(
   requestId: string
 ) {
   const { coreDb, workspaceId } = owner;
-  return withWorkerWorkspaceMembership(coreDb, { mode: 'workspace', workspaceId }, async () => {
-    const authorize = () => {
-      if (
-        readWorkspaceLifecycle(coreDb.sqlite, workspaceId)?.state === 'deleted' &&
-        hasWorkspaceDeletionRetryAuthority(coreDb, actor, workspaceId, {
-          dataRoot: coreDb.dataRoot,
-          requestId,
-        })
-      )
-        return;
-      admitWorkspaceLifecycle(owner, actor);
-    };
-    authorize();
-    return getControlStoreWorkerClient().runWorkspaceDeletionExclusive(
-      coreDb.dataRoot,
-      workspaceId,
-      async () => {
-        authorize();
-        const fact = current(owner);
-        if (fact.state === 'active')
-          throw workspaceLifecycleConflict(
-            'Use workspace.archive with deleteAfter: true to delete an Active Workspace.'
+  return withWorkerWorkspaceMembership(
+    coreDb,
+    { mode: 'workspace', workspaceId, memberUserIds: [actor.userId] },
+    async () => {
+      const authorize = () => {
+        if (
+          readWorkspaceLifecycle(coreDb.sqlite, workspaceId)?.state === 'deleted' &&
+          hasWorkspaceDeletionRetryAuthority(coreDb, actor, workspaceId, {
+            dataRoot: coreDb.dataRoot,
+            requestId,
+          })
+        )
+          return;
+        admitWorkspaceLifecycle(owner, actor);
+      };
+      authorize();
+      return getControlStoreWorkerClient().runWorkspaceDeletionExclusive(
+        coreDb.dataRoot,
+        workspaceId,
+        async () => {
+          authorize();
+          const fact = current(owner);
+          if (fact.state === 'active')
+            throw workspaceLifecycleConflict(
+              'Use workspace.archive with deleteAfter: true to delete an Active Workspace.'
+            );
+          const replay = readWorkspaceLifecycleReceipt(
+            owner,
+            'workspace.lifecycle-delete',
+            requestId,
+            `sha256:${sha256CanonicalJson({ revision: expectedRevision })}`
           );
-        const replay = readWorkspaceLifecycleReceipt(
-          owner,
-          'workspace.lifecycle-delete',
-          requestId,
-          `sha256:${sha256CanonicalJson({ revision: expectedRevision })}`
-        );
-        // The Deleted gate stays closed while the exact receipt authorizes physical reaping.
-        if (replay && fact.state === 'deleted' && fact.revision === expectedRevision + 1)
-          return {
-            ...deletionResult.parse(JSON.parse(replay)),
-            cleaned: await reapDeletedWorkspace(owner),
-          };
-        if (fact.state === 'deleted')
+          // The Deleted gate stays closed while the exact receipt authorizes physical reaping.
+          if (replay && fact.state === 'deleted' && fact.revision === expectedRevision + 1)
+            return {
+              ...deletionResult.parse(JSON.parse(replay)),
+              cleaned: await reapDeletedWorkspace(owner),
+            };
+          if (fact.state === 'deleted')
+            throw workspaceLifecycleConflict(
+              'Retry the exact original workspace.delete request or inspect its retained backup and deletion closure.'
+            );
+          if (fact.state === 'archived')
+            return withWorkspaceLifecycleFreeze(owner, (freeze) => {
+              const frozen = current(owner);
+              if (frozen.state !== 'archived' || frozen.revision !== expectedRevision)
+                throw workspaceLifecycleConflict(
+                  'Delete requires the current Archived Workspace revision.'
+                );
+              return deleteArchived(owner, freeze, frozen, actor, requestId);
+            });
+          if (fact.state === 'archiving')
+            throw workspaceLifecycleConflict(
+              'Wait for archive to complete or use workspace.unarchive to return to Active.'
+            );
           throw workspaceLifecycleConflict(
-            'Retry the exact original workspace.delete request or inspect its retained backup and deletion closure.'
+            'Delete requires the current Archived Workspace revision.'
           );
-        if (fact.state === 'archived')
-          return withWorkspaceLifecycleFreeze(owner, (freeze) => {
-            const frozen = current(owner);
-            if (frozen.state !== 'archived' || frozen.revision !== expectedRevision)
-              throw workspaceLifecycleConflict(
-                'Delete requires the current Archived Workspace revision.'
-              );
-            return deleteArchived(owner, freeze, frozen, actor, requestId);
-          });
-        if (fact.state === 'archiving')
-          throw workspaceLifecycleConflict(
-            'Wait for archive to complete or use workspace.unarchive to return to Active.'
-          );
-        throw workspaceLifecycleConflict(
-          'Delete requires the current Archived Workspace revision.'
-        );
-      }
-    );
-  });
+        }
+      );
+    }
+  );
 }
 
 /** Rejoins durable Workspace work in the existing recovery and maintenance pass. */

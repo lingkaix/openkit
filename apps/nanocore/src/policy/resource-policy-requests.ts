@@ -344,7 +344,25 @@ export async function applyResourcePolicyRequest(
       409
     );
   }
-  const membership = { mode: 'workspace', workspaceId: record.workspaceId } as const;
+  const policySubjects =
+    ResourcePolicyRequestIntentSchema.parse(
+      record.governedIntent
+    ).change.replacement?.statements.flatMap((statement) => {
+      const subject = workspacePolicyRecipient(statement);
+      return subject ? [subject.userId] : [];
+    }) ?? [];
+  const membership = {
+    mode: 'workspace',
+    workspaceId: record.workspaceId,
+    memberUserIds: [
+      ...new Set([
+        input.actor.userId,
+        record.responsibleUserId,
+        record.decidingActorContext.userId,
+        ...policySubjects,
+      ]),
+    ],
+  } as const;
   const checkCurrentPolicyAuthority = () => {
     checkResourcePolicyCommandIntent(dependencies, record, input.actor);
     if (!record.decidingActorContext)

@@ -1,5 +1,6 @@
 import { resolve } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
+import { responsibleUserIdForActor } from '@openkit/protocol';
 import { currentWorkspaceAuthority } from '../auth/operation-authorizer.js';
 import { isThreadIdVisible } from '../auth/thread-visibility.js';
 import {
@@ -42,6 +43,7 @@ export interface RecurringScheduleServiceInput {
   readonly store: FsStore;
   readonly withWorkspaceMembership?: <T>(
     workspaceId: string,
+    userId: string | null,
     run: () => T | Promise<T>
   ) => Promise<T>;
   /** Resolve or revalidate exact selections; never launch workers, call providers or mutate repositories. */
@@ -78,7 +80,7 @@ export function startRecurringScheduleService(
   let stopped = false;
   let running: Promise<void> | undefined;
   const withMembership: NonNullable<RecurringScheduleServiceInput['withWorkspaceMembership']> =
-    input.withWorkspaceMembership ?? (async (_workspaceId, run) => await run());
+    input.withWorkspaceMembership ?? (async (_workspaceId, _userId, run) => await run());
   const scan = async () => {
     inspectRecurringPublicationSettlements(db.dataRoot, input.onError);
     if (input.agentWorkPaused?.()) return;
@@ -93,7 +95,8 @@ export function startRecurringScheduleService(
       );
       if (!release) continue;
       try {
-        await withMembership(occurrence.workspaceId, async () => {
+        const userId = responsibleUserIdForActor(occurrence.snapshot.actor);
+        await withMembership(occurrence.workspaceId, userId, async () => {
           let preparation = validateCurrent(occurrence);
           const staged =
             occurrence.inputRef || !preparation
@@ -129,7 +132,7 @@ export function startRecurringScheduleService(
               : undefined;
           if (stopped || input.agentWorkPaused?.()) return;
           const prepared = preparation;
-          const accepted = await withMembership(occurrence.workspaceId, () =>
+          const accepted = await withMembership(occurrence.workspaceId, userId, () =>
             input.schedules.commitAttempt(
               occurrence.id,
               occurrence.definitionRevision,
@@ -271,7 +274,8 @@ export function startRecurringScheduleService(
         startedAt
       );
     };
-    const settlement = withMembership(entry.workspaceId, async () => {
+    const userId = responsibleUserIdForActor(deferred.snapshot.actor);
+    const settlement = withMembership(entry.workspaceId, userId, async () => {
       if (
         deferredPublicationState(entry, deferred) !== 'ready' ||
         publicationExpired(publicationGuard)
@@ -287,7 +291,7 @@ export function startRecurringScheduleService(
       const occurrence = consumed.occurrence;
       await input.schedules.withSchedulePublication(occurrence.scheduleId, async () => {
         if (publicationExpired(publicationGuard)) return;
-        const state = await withMembership(entry.workspaceId, () =>
+        const state = await withMembership(entry.workspaceId, userId, () =>
           deferredPublicationState(entry, occurrence)
         );
         if (publicationExpired(publicationGuard) || state === 'blocked') return;
