@@ -388,6 +388,8 @@ export function applyControlCoreSharing(
       reconcileRestoredWorkspaceMembershipInDb(candidateSqlite, {
         workspaceId: input.targetWorkspaceId,
         ownerUserId: lifecycle.ownerId,
+        dataRoot: db.dataRoot,
+        predecessorGeneration: lifecycle.generation,
         predecessorMembers: predecessor?.members ?? [],
         predecessorInvitations: predecessor?.invitations ?? [],
         nowIso: input.nowIso,
