@@ -18,6 +18,10 @@ Catalog Skill targets are imported independently of the adapter, then passed to 
 
 Runtime provenance declarations are checked before capture creation or native work against the exact admitted Thread, stable adapter id, and Turn using `workerTurnCapturePaths`. Raw streams, their manifest, and the native-origin index must all name that Turn's `runtime/` capture directory. A retired root, sibling Thread or Turn, different runtime, mixed index, or non-positive bound is refused. `src/turn-provenance.test.ts` checks this pre-launch boundary for all four adapters.
 
+## Runtime Protocols
+
+Each adapter reaches its runtime through that runtime's own primary interface: Codex app-server, OpenCode server and Pi natively, dsh through its official ACP interface. Do not put an ACP bridge in front of a runtime whose primary interface is not ACP. `src/adapters/acp-v2.ts` names the ACP v2 features and the Worker guarantees outside ACP that every adapter is measured against, and gives the shape of a future generic ACP v2 driver, which has no implementation yet. Read it and the [Harness Protocols decision](../../docs/decisions/20261212-harness_protocols.md) before you add an adapter or change how one talks to its runtime.
+
 ## Incarnation Contract
 
 `src/worker-shim-port.ts` defines the incarnation-scoped boundary from the [Worker Shim specification](legacy:docs/specs/20260629-worker_runtime_communication_model.md#worker-shim-contract). Its six operations cover local start, stop and observed absence, keyed input and steer, and one authenticated pull of full desired state. Interrupt uses that desired state, including the exact Turn and attempt cause. The registry declares stop scope for each shipped adapter. The deterministic fake exercises receiver evidence and the full poll contract in `src/worker-shim-port.test.ts`. The current binary still runs the Harness implementation described below.
