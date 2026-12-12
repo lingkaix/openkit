@@ -35,6 +35,7 @@ import {
   recordTestNativeRuntimeTarget,
 } from '../test-support/native-environment.js';
 import { operationRequest } from '../test-support/operation-request.js';
+import { createTestHarnessOnReadySandbox } from '../test-support/sandbox-volume-fixture.js';
 import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import { requireAgentEnvironmentPackageSnapshot } from './aep-snapshot-ledger.js';
 import {
@@ -42,7 +43,6 @@ import {
   createSchedulerExecutionAttempt,
   requireSchedulerExecutionAttempt,
 } from './execution-attempt-records.js';
-import { createNanoHostHarnessRuntime } from './nanohost-harness.js';
 import { getSchedulerPreparationClaims } from './scheduler-dispatch-loop.js';
 import { getWorkerBackendSession } from './worker-backend-sessions.js';
 import { getWorkerCheckpoint, listExportableWorkerCheckpoints } from './worker-checkpoints.js';
@@ -313,7 +313,8 @@ async function failedStart(entry: 'conversation' | 'direct', provenance = false)
       getWorkerBackendSession({ sqlite }, attempt.attemptId)
     )!.workspaceHandoffState
   ).toBe('pending');
-  expect(store.getTurnById(turnId).status).toBe('running');
+  // Frozen T1: the materializer fails before the run reservation, so the Turn stays Queued.
+  expect(store.getTurnById(turnId).status).toBe('pending');
   expect(store.getAgentSession(attempt.agentSessionId!).status).toBe('created');
   await shutdownControlStoreWorkerClient();
   coreDb.sqlite.close();
@@ -321,6 +322,19 @@ async function failedStart(entry: 'conversation' | 'direct', provenance = false)
   const reopened = await reopenAdmittedTestNanoHost(coreDb);
   store = new FsStore({ dataRoot });
   const workspaceDb = openWorkspaceDb(dataRoot, 'ws_00000000-0000-7000-8000-000000000001');
+  // No T1 receipt: the History table is absent until its first lifecycle commit.
+  const t1Receipts = workspaceDb.sqlite
+    .prepare(
+      "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'lifecycle_original_commits'"
+    )
+    .get()
+    ? workspaceDb.sqlite
+        .prepare(
+          "SELECT original_key AS key FROM lifecycle_original_commits WHERE edge_id = 'T1' AND request_id = ?"
+        )
+        .all(turnId)
+    : [];
+  expect(t1Receipts).toEqual([]);
   const checkpoint = getWorkerCheckpoint(
     workspaceDb,
     'ws_00000000-0000-7000-8000-000000000001',
@@ -871,7 +885,7 @@ describe('checkpoint-owned never-submitted failed start', () => {
               errors: [expect.objectContaining({ code: 'constraint', commit: 'not-committed' })],
             });
             expect(nativeTerminalRows(f.workspaceDb)).toEqual(before);
-            expect(f.store.getTurnById(f.turnId).status).toBe('running');
+            expect(f.store.getTurnById(f.turnId).status).toBe('pending');
             expect(f.store.getAgentSession(f.attempt.agentSessionId!).status).toBe('created');
             expect(f.store.getTurnEvents(f.turnId)).toEqual(beforeEvents);
           } finally {
@@ -1081,7 +1095,8 @@ describe('checkpoint-owned never-submitted failed start', () => {
             getWorkerBackendSession({ sqlite }, attemptId)
           )!;
           const { value: nativeStorage } = await openAdmittedTestNanoHost(f.coreDb);
-          await createNanoHostHarnessRuntime(nativeStorage.owner, {
+          // V1/S1: a Harness needs an admitted Ready Sandbox first.
+          await createTestHarnessOnReadySandbox(f.coreDb, nativeStorage.owner, {
             adapterId: 'codex',
             adapterVersion: 'test',
             harnessBindingRef: 'harness-binding',
