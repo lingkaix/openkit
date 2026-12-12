@@ -33,8 +33,8 @@ import { ensureLocalUser } from '../test-support/local-user.js';
 import { createNativeCommandTurn } from '../test-support/native-task-admission.js';
 import { resolveAgentEnvironmentPackage } from '../test-support/prepared-agent-environment.js';
 import { schedulerFixtureInput } from '../test-support/scheduler-admissions.js';
-import { registerWorkerMcpRoutes, reviewCapturedMcpPolicy } from '../worker-mcp-routes.js';
 import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
+import { registerWorkerMcpRoutes, reviewCapturedMcpPolicy } from '../worker-mcp-routes.js';
 import { createWorkspaceSharingOperationImplementations } from '../workspace-sharing-operations.js';
 import { recordAgentEnvironmentPackageSnapshot } from './aep-snapshot-ledger.js';
 import {
@@ -46,6 +46,7 @@ import {
   acceptSchedulerExecutionObservation,
   schedulerExecutionCorrelation,
 } from './execution-attempt-records.js';
+import { considerGoal } from './goal-coordinator.js';
 import { executeGoalOperation, readGoalView } from './goal-owner.js';
 import { recoverPendingRequestsAtBoot } from './pending-request-flow.js';
 import { executionCallIdForRequest, readPendingRequest } from './pending-requests.js';
@@ -242,14 +243,9 @@ async function goalFixture(
   );
   const goal = created.goal!;
   const scope = { workspaceId: f.workspace.id, threadId: goal.threadId, goalId: goal.goalId };
-  const turn = await f.store.createTurn(
-    scope.workspaceId,
-    scope.threadId,
-    'Coordinate the design',
-    { kind: 'user', id: f.actor.userId },
-    undefined,
-    { executorKind: 'coordinator', agentId: 'goal-coordinator' }
-  );
+  // G5_ waits for the original Goal Agent to retire. A coordinator label is not admission.
+  const turn = await considerGoal(f.store, f.db, scope.goalId);
+  if (!turn) throw new Error('Expected the original Goal Agent to admit its coordinator Turn.');
   const coordinator = { ...human, coordinatorTurnId: turn.id };
   const cards = await executeGoalOperation(
     'goal.card.create',

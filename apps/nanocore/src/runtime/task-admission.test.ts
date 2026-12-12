@@ -5,6 +5,7 @@ import {
   mkdtempSync,
   readdirSync,
   readFileSync,
+  rmSync,
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -34,9 +35,11 @@ import {
   listSchedulerAdmissionEntriesForWorkspace,
 } from '../scheduler-records.js';
 import { FileStorageAdmission } from '../storage/artifacts/file-admission.js';
+import { closeWorkspaceProductReadHandles } from '../storage/control-store-product-records.js';
 import { shutdownControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
 import { openCoreDb, openWorkspaceDb } from '../storage/db.js';
 import { applyMigrations, applyScopedMigrations } from '../storage/migrate.js';
+import { readAdmittedTaskForTurn, readWorkspaceTasks } from '../storage/workspace-task-native.js';
 import { openAdmittedTestNanoHost } from '../test-support/admitted-nanohost.js';
 import {
   createTestAgentSetup,
@@ -225,6 +228,7 @@ it.each([
           });
         const ended = await startProductTurn({
           ...(input.commandReceipt ? { commandReceipt: input.commandReceipt } : {}),
+          ...(input.goalTaskScope ? { goalTaskScope: input.goalTaskScope } : {}),
           coreDb,
           store,
           triggerActor: input.triggerActor,
@@ -573,20 +577,29 @@ it.each([
           )
         ).toBe(false);
       }
-      // Join actual execution, not its intentionally early physical reader release.
-      await Promise.allSettled(enteredWorkerLoops);
+      // A finished Turn releases its slot, but its linked Task still owns the wait and checkpoint.
+      if (outcome === 'admitted') await startWorker.mock.results[0]!.value;
+      else await Promise.allSettled(enteredWorkerLoops);
       // Connection release proves physical closure; detached closeout owns durable completion.
       await Promise.all(connectionClosures);
       expect(connections.every((connection) => !connection.sqlite.open)).toBe(true);
       if (outcome === 'admitted' || outcome === 'interrupted') {
         // Use the same bounded observation owner as the existing live-attempt check above.
-        await vi.waitFor(() => {
-          const current = readGoalView(store, db, goal.goalId);
-          expect(current.tasks[0]!.turns).toMatchObject([
-            { status: outcome === 'interrupted' ? 'interrupted' : 'completed' },
-          ]);
-          expect(listThreadWorkerCheckpoints(db, ws.id, current.tasks[0]!.threadId)).toEqual([]);
-        });
+        await vi.waitFor(
+          () => {
+            const current = readGoalView(store, db, goal.goalId);
+            expect(current.tasks[0]!.turns).toMatchObject([
+              { status: outcome === 'interrupted' ? 'interrupted' : 'completed' },
+            ]);
+            const checkpoints = listThreadWorkerCheckpoints(db, ws.id, current.tasks[0]!.threadId);
+            if (outcome === 'admitted') {
+              expect(checkpoints).toMatchObject([
+                { turnId: current.tasks[0]!.turns[0]!.turnId, stopReason: null },
+              ]);
+            } else expect(checkpoints).toEqual([]);
+          },
+          { timeout: 15_000 }
+        );
       }
       linked = readGoalView(store, db, goal.goalId);
       if (
@@ -687,8 +700,6 @@ it.each([
       expect(linked.tasks[0]!.turns).toMatchObject([
         { status: outcome === 'interrupted' ? 'interrupted' : 'completed' },
       ]);
-      const checkpoints = listThreadWorkerCheckpoints(db, ws.id, linked.tasks[0]!.threadId);
-      expect(checkpoints).toEqual([]);
       if (outcome === 'interrupted') {
         const launch = interruptedNative!.executor.nativeLineage!;
         expect(launch).toMatchObject({
@@ -723,6 +734,13 @@ it.each([
         admittedAt: admittedTurn.startedAt,
       });
       if (outcome === 'admitted') {
+        const original = readAdmittedTaskForTurn(db.sqlite, ws.id, admittedTurn.id);
+        expect(original).toMatchObject({
+          taskId: admittedTurn.threadId,
+          state: 'Active',
+          terminalReceiptKey: null,
+          parent: { kind: 'goal', goalId: goal.goalId, cardId: card.cardId },
+        });
         const continuation = await taskTool.execute(
           {
             ...admissionInput,
@@ -744,6 +762,7 @@ it.each([
           threadId: admittedTurn.threadId,
           reservedTurnId: continued.turnId,
         });
+        await startWorker.mock.results[1]!.value;
         await vi.waitFor(
           () => {
             const turns = store.listThreadTurns(ws.id, admittedTurn.threadId);
@@ -754,7 +773,10 @@ it.each([
                 turns.map((turn) => ({ id: turn.id, status: turn.status, error: turn.error }))
               )
             ).toBe(true);
-            expect(listThreadWorkerCheckpoints(db, ws.id, admittedTurn.threadId)).toEqual([]);
+            const checkpoints = listThreadWorkerCheckpoints(db, ws.id, admittedTurn.threadId);
+            expect(checkpoints.map(({ turnId }) => turnId).sort()).toEqual(
+              [admittedTurn.id, continued.turnId].sort()
+            );
           },
           { timeout: 10000 }
         );
@@ -781,6 +803,17 @@ it.each([
         });
         expect(startWorker).toHaveBeenCalledTimes(2);
         expect(readGoalView(store, db, goal.goalId).tasks).toHaveLength(1);
+        const tasks = readWorkspaceTasks(db.sqlite, ws.id, admittedTurn.threadId);
+        expect(tasks).toMatchObject([
+          {
+            taskId: original!.taskId,
+            originalKey: original!.originalKey,
+            agentScopeKey: original!.agentScopeKey,
+          },
+        ]);
+        expect(readAdmittedTaskForTurn(db.sqlite, ws.id, continued.turnId)).toEqual(tasks[0]);
+
+        expect(tasks[0]).toMatchObject({ state: 'Active', terminalReceiptKey: null });
       } else
         await store.createTurn(ws.id, admittedTurn.threadId, 'Follow up', {
           kind: 'user',
@@ -795,8 +828,6 @@ it.each([
         drainingInterruptedPeer = true;
         if (interruptedNative && interruptedNative.executor.launches > 0)
           interruptedNative.executor.completion.resolve();
-        // Join entered loops first so any late start is observed before joining start closeout.
-        await Promise.allSettled(enteredWorkerLoops);
         await Promise.allSettled(enteredWorkerStarts);
         await Promise.allSettled(connectionClosures);
       }
@@ -806,6 +837,10 @@ it.each([
       await shutdownControlStoreWorkerClient();
       db.sqlite.close();
       coreDb.sqlite.close();
+      // This witness ends with an Active Task. Retire the disposable root to end its observers.
+      closeWorkspaceProductReadHandles(root);
+      rmSync(root, { recursive: true, force: true });
+      await Promise.allSettled(enteredWorkerLoops);
     }
   },
   60000
