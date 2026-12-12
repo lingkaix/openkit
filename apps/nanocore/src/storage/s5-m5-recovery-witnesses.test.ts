@@ -481,8 +481,7 @@ describe('S5 Step 3: M5 recovery, product close, Holds-89 A/B/C/D/D-early/E, R1/
           const attempt = live.readOpenAttempts()[0]!;
           turnHandle.completion.resolve();
 
-          // Wait until stock session.close succeeds (deleting the live agent_session_runtime_bindings
-          // row) while release/cleanup fails before physical-cleaned.
+          // Wait until stock session.close removes the live Harness handle while cleanup fails before physical-cleaned.
           await vi.waitFor(
             () => {
               const liveBinding = readAdmittedTestNanoHost(live.coreDb, (db) =>
