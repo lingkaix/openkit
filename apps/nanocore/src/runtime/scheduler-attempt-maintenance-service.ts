@@ -156,7 +156,7 @@ export function logRecoveryMaintenanceFailure(
               'openkit.workspace.id': subject.workspaceId,
               'openkit.thread.id': subject.threadId,
               'openkit.turn.id': subject.turnId,
-              ...(subject.launchId ? { 'openkit.agent.session.id': subject.launchId } : {}),
+              ...(subject.launchId ? { 'openkit.launch.id': subject.launchId } : {}),
             }
           : {}),
       },

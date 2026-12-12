@@ -168,7 +168,7 @@ async function fixture(
       },
     });
     await schedules.settle(occurrence, { kind: 'accepted', at: instant });
-    const launchId = allocateEntityId('as');
+    const launchId = allocateEntityId('launch');
     const turn = await store.createTurn(
       workspace.id,
       thread.id,
@@ -799,7 +799,7 @@ describe('bounded scheduled poll event admission', () => {
       'Original brief',
       'test-backend'
     );
-    const sessionId = allocateEntityId('as');
+    const sessionId = allocateEntityId('launch');
     recordTestExecutionAttempt(f.coreDb, {
       entry: first.entry,
       attemptId: testEntityId('attempt', first.turn.id),
@@ -1058,7 +1058,7 @@ describe('bounded scheduled poll event admission', () => {
         throw new Error('Poll principal membership was not removed.');
     }
     if (reason === 'stale-package') source = { ...source, packageSnapshotId: 'stale-package' };
-    if (reason === 'stale-session') source = { ...source, launchId: allocateEntityId('as') };
+    if (reason === 'stale-session') source = { ...source, launchId: allocateEntityId('launch') };
     if (reason === 'ended-turn')
       await terminalizeGovernedWorkerTurn({
         store: f.store,

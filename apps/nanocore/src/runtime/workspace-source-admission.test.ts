@@ -113,7 +113,7 @@ async function fixture() {
       captureCoverage: { scope: 'server', value: 'off' },
       agentSetup: setup,
       backend: { kind: 'openshell' },
-      launchId: 'as_00000000-0000-7dc7-b48e-63a78132fa1d',
+      launchId: 'launch_00000000-0000-7dc7-b48e-63a78132fa1d',
       turn,
       triggerActor: turn.triggerActor,
       workspaceRoots: roots,

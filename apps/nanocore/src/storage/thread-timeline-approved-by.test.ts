@@ -81,7 +81,7 @@ it('keeps a genuine granted MCP execution without an Item out of timeline approv
   const environmentPackage = await resolveAgentEnvironmentPackage({
     coreDb,
     captureCoverage: { scope: 'server', value: 'off' },
-    launchId: allocateEntityId('as'),
+    launchId: allocateEntityId('launch'),
     agentSetup: setup,
     backend: { kind: 'openshell' },
     createdAt: turn.startedAt,

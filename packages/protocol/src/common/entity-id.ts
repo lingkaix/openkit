@@ -14,7 +14,7 @@ export const ENTITY_KINDS = [
   'mrev',
   'arev',
   'kr',
-  'as',
+  'launch',
   'auto',
   'occ',
   'range',

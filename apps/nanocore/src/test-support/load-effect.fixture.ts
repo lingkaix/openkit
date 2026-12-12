@@ -178,7 +178,7 @@ export async function createMeasurementEffectFixture(input: {
         const aep = await resolveAgentEnvironmentPackage({
           coreDb: input.coreDb,
           agentSetup: setup,
-          launchId: protocol.allocateEntityId('as'),
+          launchId: protocol.allocateEntityId('launch'),
           backend: { kind: 'openshell' },
           createdAt: turn.startedAt!,
           requestId: commandRequestId,

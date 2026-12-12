@@ -70,7 +70,7 @@ describe('Remote MCP Workspace export retained snapshot refusal', () => {
           workspace.id,
           'runtime',
           'agent-sessions',
-          'as_00000000-0000-7903-b33d-ca8a08f35a67',
+          'launch_00000000-0000-7903-b33d-ca8a08f35a67',
           'aep-snapshots'
         );
         mkdirSync(snapshotsRoot, { recursive: true });

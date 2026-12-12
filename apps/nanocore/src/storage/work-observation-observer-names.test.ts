@@ -168,7 +168,7 @@ async function captureModel(f: Awaited<ReturnType<typeof fixture>>) {
 /** Exercises each changed producer, including inherited publication observers. */
 async function captureAllWriters(f: Awaited<ReturnType<typeof fixture>>) {
   const setup = createTestAgentSetup();
-  const launchId = testEntityId('as', 'observer-names');
+  const launchId = testEntityId('launch', 'observer-names');
   // Admit the original pre-effect Worker graph; terminalization must retain its real journal obligations.
   const environmentPackage = await resolveAgentEnvironmentPackage({
     coreDb: f.coreDb,

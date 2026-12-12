@@ -411,7 +411,7 @@ describe('capability usage ledger', () => {
 
       const call = await startCapabilityCall({
         agentId: 'agent_codex',
-        launchId: 'as_00000000-0000-78f3-a236-d324525fc901',
+        launchId: 'launch_00000000-0000-78f3-a236-d324525fc901',
         authorityActor: { kind: 'user', id: 'usr_00000000-0000-7df3-b5b9-11c153cab432' },
         capabilityId: 'llm.responses',
         family: 'llm',
@@ -1024,7 +1024,7 @@ describe('capability usage ledger', () => {
 
       const original = {
         agentId: 'agent_original',
-        launchId: 'as_00000000-0000-7faf-b418-a0c597b4f6e7',
+        launchId: 'launch_00000000-0000-7faf-b418-a0c597b4f6e7',
         authorityActor: { kind: 'user', id: 'usr_00000000-0000-7df3-b5b9-11c153cab432' },
         callId: 'cap_00000000-0000-78ea-a8de-37d996fac033',
         capabilityId: 'llm.responses',
@@ -1052,7 +1052,7 @@ describe('capability usage ledger', () => {
         ['turnId', { turnId: 'tu_00000000-0000-7fb5-91ee-02fe963f55ef' }],
         ['itemId', { itemId: 'it_00000000-0000-7527-9063-a3fdbfca2a0c' }],
         ['agentId', { agentId: 'agent_changed' }],
-        ['launchId', { launchId: 'as_00000000-0000-7db5-b42a-ada5722461c5' }],
+        ['launchId', { launchId: 'launch_00000000-0000-7db5-b42a-ada5722461c5' }],
         ['packageSnapshotId', { packageSnapshotId: 'aepsnap_changed' }],
         ['runtimeOriginRef', { runtimeOriginRef: `rto_${'c'.repeat(24)}` }],
         ['runtimeCacheLineageRef', { runtimeCacheLineageRef: `rcl_${'d'.repeat(24)}` }],
@@ -1304,7 +1304,7 @@ describe('capability usage ledger', () => {
       await openTestNativeWorkspace(workspaceDb);
       const current = await startCapabilityCall({
         agentId: 'agent_codex',
-        launchId: 'as_00000000-0000-777a-9b6e-9393a5c0d8cf',
+        launchId: 'launch_00000000-0000-777a-9b6e-9393a5c0d8cf',
         authorityActor: { kind: 'user', id: 'usr_00000000-0000-7df3-b5b9-11c153cab432' },
         callId: 'cap_00000000-0000-7682-9329-8d28c3eddeef',
         capabilityId: 'llm.responses',
@@ -1334,7 +1334,7 @@ describe('capability usage ledger', () => {
       });
       const predecessor = await startCapabilityCall({
         agentId: 'agent_codex',
-        launchId: 'as_00000000-0000-7566-bb3c-0c317df86f2e',
+        launchId: 'launch_00000000-0000-7566-bb3c-0c317df86f2e',
         authorityActor: { kind: 'user', id: 'usr_00000000-0000-7df3-b5b9-11c153cab432' },
         callId: 'cap_00000000-0000-70c7-8f0b-db044f2644fa',
         capabilityId: 'llm.responses',
@@ -1364,7 +1364,7 @@ describe('capability usage ledger', () => {
       });
       const mismatchedFamily = await startCapabilityCall({
         agentId: 'agent_codex',
-        launchId: 'as_00000000-0000-777a-9b6e-9393a5c0d8cf',
+        launchId: 'launch_00000000-0000-777a-9b6e-9393a5c0d8cf',
         authorityActor: { kind: 'user', id: 'usr_00000000-0000-7df3-b5b9-11c153cab432' },
         callId: 'cap_00000000-0000-7142-9de8-c6b18db70896',
         capabilityId: 'mcp.call',
@@ -1395,7 +1395,7 @@ describe('capability usage ledger', () => {
 
       expect(
         readLatestCurrentLaunchLlmUsage(workspaceDb, {
-          launchId: 'as_00000000-0000-777a-9b6e-9393a5c0d8cf',
+          launchId: 'launch_00000000-0000-777a-9b6e-9393a5c0d8cf',
           threadId: 'th_00000000-0000-7000-8000-000000000001',
           workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
         })

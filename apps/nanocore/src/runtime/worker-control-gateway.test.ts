@@ -108,7 +108,7 @@ async function createWorkerControlFixture(
   const environmentPackage = await resolveAgentEnvironmentPackage({
     captureCoverage: store.getTurnCaptureCoverage(turn.id)!,
     agentSetup,
-    launchId: testEntityId('as', `as_control_${suffix}`),
+    launchId: testEntityId('launch', `as_control_${suffix}`),
     triggerActor: { kind: 'user', id: 'usr_00000000-0000-7000-8000-000000000001' },
     backend: {
       kind: 'openshell',
@@ -138,7 +138,7 @@ async function createWorkerControlFixture(
   return {
     environmentPackage: AgentEnvironmentPackageSchema.parse(environmentPackage),
     lineage: {
-      launchId: testEntityId('as', `as_control_${suffix}`),
+      launchId: testEntityId('launch', `as_control_${suffix}`),
       packageSnapshotId: environmentPackage.snapshotId,
       requestId: `req_control_${suffix}`,
       threadId: 'th_00000000-0000-7000-8000-000000000001',

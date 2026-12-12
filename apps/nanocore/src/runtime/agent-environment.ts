@@ -779,7 +779,7 @@ function resolveOpenShellAgentEnvironmentPackage(
         },
         process: {},
         session: {
-          reuse: 'same-agent-session',
+          reuse: 'same-launch',
           resumeHandleRef: null,
         },
       },

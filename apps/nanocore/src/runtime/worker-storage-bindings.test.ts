@@ -355,7 +355,7 @@ describe('Worker storage bindings', () => {
     let admission: ReturnType<typeof admitCoreScheduler> | undefined;
     try {
       const reserved = seedReservation(coreDb, {
-        launchId: testEntityId('as', 'purge-reference-race'),
+        launchId: testEntityId('launch', 'purge-reference-race'),
         authorizeContributor: allowContributor,
         deploymentId: 'deployment_1',
         layout: LAYOUT,

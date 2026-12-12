@@ -110,7 +110,7 @@ it.each([
         return {
           entry,
           attemptId: testEntityId('attempt', `resident-${label}`),
-          launchId: testEntityId('as', `resident-${label}`),
+          launchId: testEntityId('launch', `resident-${label}`),
         };
       };
       const first = await publish('original', manifests[0]!.id);

@@ -64,7 +64,7 @@ describe('workspace reconciliation records', () => {
           workspaceId: db.workspaceId,
           threadId: testEntityId('th', 'capture-receipt'),
           turnId: testEntityId('tu', 'capture-receipt'),
-          launchId: testEntityId('as', 'capture-receipt'),
+          launchId: testEntityId('launch', 'capture-receipt'),
           storageRef: testEntityId('wst', 'capture-receipt'),
           scopeDigest: workerStorageScopeDigest(db.workspaceId),
           attachmentGeneration: 1,

@@ -80,7 +80,7 @@ const branches = {
       workspaceId: 'ws_00000000-0000-740d-a2ee-b63efda55617',
       threadId: 'th_00000000-0000-7465-ae7a-1254b7992131',
       turnId: 'tu_00000000-0000-71b9-94f9-94567395834c',
-      launchId: 'as_00000000-0000-717d-94a2-aa8860a99044',
+      launchId: 'launch_00000000-0000-717d-94a2-aa8860a99044',
     },
     state: {
       state: 'cleanup-failed',
@@ -93,7 +93,7 @@ const branches = {
     target: {
       kind: 'harness-handle',
       harnessHandleId: 'binding_cleanup',
-      launchId: 'as_00000000-0000-717d-94a2-aa8860a99044',
+      launchId: 'launch_00000000-0000-717d-94a2-aa8860a99044',
       workspaceId: 'ws_00000000-0000-740d-a2ee-b63efda55617',
       threadId: 'th_00000000-0000-7465-ae7a-1254b7992131',
     },

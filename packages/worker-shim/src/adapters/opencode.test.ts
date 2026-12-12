@@ -756,7 +756,7 @@ describe('OpenCode resident adapter', () => {
     const unexpectedExit = vi.fn();
     void session.exited.then(unexpectedExit);
     const lineage = {
-      launchId: 'as_00000000-0000-76f1-a900-7cc7b6acc18c',
+      launchId: 'launch_00000000-0000-76f1-a900-7cc7b6acc18c',
       packageSnapshotId: 'pkg-owned-stop',
       requestId: 'req-owned-stop',
       threadId: 'th_00000000-0000-79de-8040-f554386267ad',
@@ -964,7 +964,7 @@ describe('OpenCode resident adapter', () => {
       });
       const publication = vi.spyOn(WorkerTranscriptWriter.prototype, 'writeObservation');
       const lineage = {
-        launchId: 'as_00000000-0000-76f1-a900-7cc7b6acc18c',
+        launchId: 'launch_00000000-0000-76f1-a900-7cc7b6acc18c',
         packageSnapshotId: 'pkg-composed',
         requestId: 'req-composed',
         threadId: 'th_00000000-0000-79de-8040-f554386267ad',
@@ -3829,7 +3829,7 @@ describe('OpenCode resident adapter', () => {
         sequence: sequence++,
       });
     const selector = {
-      launchId: 'as_00000000-0000-76f1-a900-7cc7b6acc18c',
+      launchId: 'launch_00000000-0000-76f1-a900-7cc7b6acc18c',
       harnessHandleId: 'binding-as-opencode',
     };
     try {
@@ -3837,7 +3837,7 @@ describe('OpenCode resident adapter', () => {
         layout.root,
         'sandbox',
         'sessions',
-        'as_00000000-0000-76f1-a900-7cc7b6acc18c',
+        'launch_00000000-0000-76f1-a900-7cc7b6acc18c',
         'config'
       );
       mkdirSync(config, { recursive: true });
@@ -3845,7 +3845,7 @@ describe('OpenCode resident adapter', () => {
         join(config, 'package.json'),
         JSON.stringify({
           scope: {
-            launchId: 'as_00000000-0000-76f1-a900-7cc7b6acc18c',
+            launchId: 'launch_00000000-0000-76f1-a900-7cc7b6acc18c',
             threadId: 'th_00000000-0000-7ec0-b284-bff6fc8d1f4c',
             workspaceId: 'ws_00000000-0000-7099-952e-2dc83159e133',
           },
@@ -3878,7 +3878,7 @@ describe('OpenCode resident adapter', () => {
         ...selector,
         adapterId: 'opencode',
         bindingCompatibilityKey: 'b'.repeat(64),
-        launchId: 'as_00000000-0000-71e9-8f55-478af7e213cc',
+        launchId: 'launch_00000000-0000-71e9-8f55-478af7e213cc',
         harnessHandleId: 'binding-as-opencode-2',
         capabilityLoopbackCredential: credential('harness-capability-2'),
         effectiveSetupGeneration: 1,
@@ -3905,7 +3905,7 @@ describe('OpenCode resident adapter', () => {
         workspaceId: 'ws_00000000-0000-7099-952e-2dc83159e133',
       });
       expect(started).toMatchObject({ body: { reasonCode: 'busy' }, disposition: 'refused' });
-      expect(integration.calls.includes('bind:as_00000000-0000-76f1-a900-7cc7b6acc18c')).toBe(
+      expect(integration.calls.includes('bind:launch_00000000-0000-76f1-a900-7cc7b6acc18c')).toBe(
         false
       );
       const closed = await send('session.close', selector);
@@ -5058,7 +5058,7 @@ function openInput(
   databaseFilename?: string
 ): WorkerResidentOpenInput {
   return {
-    launchId: 'as_00000000-0000-76f1-a900-7cc7b6acc18c',
+    launchId: 'launch_00000000-0000-76f1-a900-7cc7b6acc18c',
     controlRoot: layout.controlRoot,
     environment: {
       PATH: process.env.PATH ?? '/usr/bin:/bin',
@@ -6047,7 +6047,7 @@ describe('W4 round-eight refused setup cleanup', () => {
           });
         };
         try {
-          expect(await open('as_00000000-0000-72e9-8940-31943ef35325')).toMatchObject({
+          expect(await open('launch_00000000-0000-72e9-8940-31943ef35325')).toMatchObject({
             disposition: 'succeeded',
             body: { nativeHandleState: 'ready' },
           });
@@ -6057,13 +6057,13 @@ describe('W4 round-eight refused setup cleanup', () => {
               'th_00000000-0000-7912-a2a7-b0a76905d908',
               'opencode',
               'agent-session-references',
-              'as_00000000-0000-72e9-8940-31943ef35325'
+              'launch_00000000-0000-72e9-8940-31943ef35325'
             )
           );
           const config = join(
             sandboxRoot,
             'sessions',
-            'as_00000000-0000-72e9-8940-31943ef35325',
+            'launch_00000000-0000-72e9-8940-31943ef35325',
             'config'
           );
           mkdirSync(config, { recursive: true });
@@ -6110,7 +6110,7 @@ describe('W4 round-eight refused setup cleanup', () => {
                 command: { argv: ['openkit-worker-shim'], workingDirectory: sandboxRoot },
               },
               scope: {
-                launchId: 'as_00000000-0000-72e9-8940-31943ef35325',
+                launchId: 'launch_00000000-0000-72e9-8940-31943ef35325',
                 threadId: 'th_00000000-0000-7912-a2a7-b0a76905d908',
                 turnId: 'tu_00000000-0000-7c53-aad0-9a7bec541f99',
                 workspaceId: 'ws_00000000-0000-7533-a1af-6d78aa286488',
@@ -6120,14 +6120,14 @@ describe('W4 round-eight refused setup cleanup', () => {
             })
           );
           const started = await send('turn.start', {
-            ...selector('as_00000000-0000-72e9-8940-31943ef35325'),
+            ...selector('launch_00000000-0000-72e9-8940-31943ef35325'),
             aepRef: packagePath,
             capabilityToken: credential('capability-turn'),
             contextPackageId: 'ctxpkg_tu_00000000-0000-7c53-aad0-9a7bec541f99',
             contextRef: join(
               sandboxRoot,
               'sessions',
-              'as_00000000-0000-72e9-8940-31943ef35325',
+              'launch_00000000-0000-72e9-8940-31943ef35325',
               'context'
             ),
             deadline: '2099-01-01T00:00:00.000Z',
@@ -6143,7 +6143,7 @@ describe('W4 round-eight refused setup cleanup', () => {
           for (let attempt = 0; attempt < 100; attempt += 1) {
             const inspection = await send(
               'session.inspect',
-              selector('as_00000000-0000-72e9-8940-31943ef35325')
+              selector('launch_00000000-0000-72e9-8940-31943ef35325')
             );
             const nativeWorkFinished =
               stop !== 'forced' || (await send('harness.drain', {})).body.activeTurns === 0;
@@ -6165,26 +6165,34 @@ describe('W4 round-eight refused setup cleanup', () => {
               },
             });
             expect(
-              (await send('session.inspect', selector('as_00000000-0000-72e9-8940-31943ef35325')))
-                .body
+              (
+                await send(
+                  'session.inspect',
+                  selector('launch_00000000-0000-72e9-8940-31943ef35325')
+                )
+              ).body
             ).toMatchObject({
               childState: 'absent',
               cleanupState: 'clean',
             });
             expect(
-              await send('session.close', selector('as_00000000-0000-72e9-8940-31943ef35325'))
+              await send('session.close', selector('launch_00000000-0000-72e9-8940-31943ef35325'))
             ).toMatchObject({
               disposition: 'succeeded',
               body: { state: 'closed', privateState: 'absent' },
             });
             expect(
-              existsSync(join(sandboxRoot, 'sessions', 'as_00000000-0000-72e9-8940-31943ef35325'))
+              existsSync(
+                join(sandboxRoot, 'sessions', 'launch_00000000-0000-72e9-8940-31943ef35325')
+              )
             ).toBe(false);
-            expect(integration.calls).toContain('destroy:as_00000000-0000-72e9-8940-31943ef35325');
+            expect(integration.calls).toContain(
+              'destroy:launch_00000000-0000-72e9-8940-31943ef35325'
+            );
             expect(
-              await open('as_00000000-0000-769f-a853-e982e631bc69', {
+              await open('launch_00000000-0000-769f-a853-e982e631bc69', {
                 digest: createHash('sha256').update(reference).digest('hex'),
-                locator: 'as_00000000-0000-72e9-8940-31943ef35325',
+                locator: 'launch_00000000-0000-72e9-8940-31943ef35325',
               })
             ).toMatchObject({ disposition: 'succeeded', body: { nativeHandleState: 'ready' } });
             const resumed = await residents[1]!.nativeHandle();
@@ -6198,12 +6206,12 @@ describe('W4 round-eight refused setup cleanup', () => {
                   'th_00000000-0000-7912-a2a7-b0a76905d908',
                   'opencode',
                   'agent-session-references',
-                  'as_00000000-0000-769f-a853-e982e631bc69'
+                  'launch_00000000-0000-769f-a853-e982e631bc69'
                 )
               )
             ).toEqual(reference);
             expect(
-              await send('session.close', selector('as_00000000-0000-769f-a853-e982e631bc69'))
+              await send('session.close', selector('launch_00000000-0000-769f-a853-e982e631bc69'))
             ).toMatchObject({
               disposition: 'succeeded',
             });
@@ -6214,22 +6222,30 @@ describe('W4 round-eight refused setup cleanup', () => {
           } else {
             expect(started).toMatchObject({ disposition: 'succeeded', body: { state: 'started' } });
             expect(
-              (await send('session.inspect', selector('as_00000000-0000-72e9-8940-31943ef35325')))
-                .body
+              (
+                await send(
+                  'session.inspect',
+                  selector('launch_00000000-0000-72e9-8940-31943ef35325')
+                )
+              ).body
             ).toMatchObject({
               state: 'failed',
               cleanupState: stop === 'unproved' ? 'unknown' : 'clean',
               childState: stop === 'unproved' ? 'unknown' : 'absent',
             });
             expect(
-              await send('session.close', selector('as_00000000-0000-72e9-8940-31943ef35325'))
+              await send('session.close', selector('launch_00000000-0000-72e9-8940-31943ef35325'))
             ).toMatchObject({
               disposition: 'refused',
               body: { reasonCode: 'cleanup_required' },
             });
             expect(
-              (await send('session.inspect', selector('as_00000000-0000-72e9-8940-31943ef35325')))
-                .body
+              (
+                await send(
+                  'session.inspect',
+                  selector('launch_00000000-0000-72e9-8940-31943ef35325')
+                )
+              ).body
             ).toMatchObject({
               cleanupState: 'unknown',
               state: 'failed',
@@ -6247,8 +6263,8 @@ describe('W4 round-eight refused setup cleanup', () => {
             await stopped;
           }
           for (const id of [
-            'as_00000000-0000-72e9-8940-31943ef35325',
-            'as_00000000-0000-769f-a853-e982e631bc69',
+            'launch_00000000-0000-72e9-8940-31943ef35325',
+            'launch_00000000-0000-769f-a853-e982e631bc69',
           ])
             await send('session.close', selector(id)).catch(() => undefined);
         }

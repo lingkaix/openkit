@@ -77,8 +77,8 @@ function attempt(db: CoreDb, suffix: string, submitted = false, backendId = 'nan
   return recordTestExecutionAttempt(db, {
     entry,
     attemptId: testEntityId('attempt', suffix),
-    launchId: testEntityId('as', suffix),
-    inputRef: `aepsnap_${entry.turnId}_${testEntityId('as', suffix)}`,
+    launchId: testEntityId('launch', suffix),
+    inputRef: `aepsnap_${entry.turnId}_${testEntityId('launch', suffix)}`,
     bindingRef: `binding_${suffix}`,
     sessionCompatibilityKey: 'sha256:boot-isolation',
     now: () => '2026-07-05T00:00:02.000Z',
@@ -95,7 +95,7 @@ function _retainedLease(
   workerControlTokenHash = 'a'.repeat(64)
 ) {
   const admission = isolationAdmission(db, suffix, backendId, workspace);
-  const launchId = testEntityId('as', suffix);
+  const launchId = testEntityId('launch', suffix);
   return submitTestNanoHostWorkerLease(
     db,
     admission,

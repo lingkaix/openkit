@@ -120,7 +120,7 @@ async function liveWorkerFixture() {
     undefined,
     { turnId, status: 'pending', agentId: manifest.id, executorKind: 'worker' }
   );
-  const launchId = allocateEntityId('as');
+  const launchId = allocateEntityId('launch');
   admitted = await native.admitTurn(entry, {
     attemptId: testEntityId('attempt', `tbextfix2-${turnId}`),
     launchId,

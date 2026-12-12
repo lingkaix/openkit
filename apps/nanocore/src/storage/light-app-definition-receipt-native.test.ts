@@ -649,7 +649,7 @@ it('preserves the real admitted Worker agent actor in both original definition r
       executorKind: 'worker',
       status: 'pending',
     });
-  const launchId = testEntityId('as', randomUUID());
+  const launchId = testEntityId('launch', randomUUID());
   const requestId = randomUUID();
   const packageSnapshotId = `definition-package-${randomUUID()}`;
   const entry = createSchedulerAdmissionEntry(f.coreDb, {

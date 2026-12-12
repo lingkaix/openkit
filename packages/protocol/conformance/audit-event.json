@@ -22,7 +22,7 @@
       "responsibleUserId": "usr_00000000-0000-7011-88df-c2b1e8466b6f"
     },
     "agentId": "0190f4c8-0008-7abc-8def-000000000008",
-    "launchId": "as_00000000-0000-797c-9610-9f2b978140b7",
+    "launchId": "launch_00000000-0000-797c-9610-9f2b978140b7",
     "category": "command",
     "action": "turn.start",
     "resource": "turn",

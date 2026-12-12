@@ -130,7 +130,7 @@ async function fixture(
     undefined,
     { turnId, status: 'pending', agentId: manifest.id, executorKind: 'worker' }
   );
-  const launchId = allocateEntityId('as');
+  const launchId = allocateEntityId('launch');
   const admitted = await native
     .admitTurn(entry, {
       attemptId: testEntityId('attempt', `steer-${turnId}`),

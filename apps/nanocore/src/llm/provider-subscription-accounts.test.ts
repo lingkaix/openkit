@@ -823,7 +823,7 @@ async function createReferenceCascade(
     targetPath: `/openkit/secrets/${suffix}`,
   });
   await createVaultInjectionReceipt(fixture.coreDb, {
-    launchId: testEntityId('as', `session_${suffix}`),
+    launchId: testEntityId('launch', `session_${suffix}`),
     backendSummary: `encrypted-file:${referenceId}:v1`,
     grantId,
     injectedAt: DEFAULT_TIME,
@@ -5380,7 +5380,7 @@ async function createObservedInferenceRouteFixture(
         privateRoute: { providerProfileId: 'observed-provider', providerModel },
         requiredCapabilities: ['trusted-worker-inference-relay'],
       }),
-      launchId: 'as_00000000-0000-73a6-ad6e-94db2c0fc59a',
+      launchId: 'launch_00000000-0000-73a6-ad6e-94db2c0fc59a',
       backend: { kind: 'openshell' },
       createdAt: DEFAULT_TIME,
       requestId: 'req_observed_worker',

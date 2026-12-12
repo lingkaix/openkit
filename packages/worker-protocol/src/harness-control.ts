@@ -321,7 +321,7 @@ export type HarnessRefusalReason = z.infer<typeof HarnessRefusalReasonSchema>;
 export const HarnessExhaustedBoundSchema = z.enum([
   'harness.activeTurns',
   'harness.openSessions',
-  'agentSession.activeTurn',
+  'harnessHandle.activeTurn',
   'harness.draining',
   'sandbox.activeTurns',
   'adapter.isolationProof',

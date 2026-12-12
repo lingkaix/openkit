@@ -156,7 +156,7 @@ const attemptId = testEntityId('attempt', 'admitted-native-recovery');
 const workspaceId = testEntityId('ws', 'admitted-native-recovery');
 const threadId = testEntityId('th', 'admitted-native-recovery');
 const turnId = testEntityId('tu', 'admitted-native-recovery');
-const launchId = testEntityId('as', 'admitted-native-recovery');
+const launchId = testEntityId('launch', 'admitted-native-recovery');
 const deploymentId = testEntityId('dep', 'admitted-native-recovery');
 const targetId = 'recovery-target';
 const physicalEpoch = 'hepoch_019af584-0000-7abc-8123-456789abcdef';
@@ -1254,7 +1254,7 @@ it('claims and rolls back only the exact admitted Native Sandbox and original dr
   const successorWorkspaceId = testEntityId('ws', 'native-idle-drain-successor');
   const successorThreadId = testEntityId('th', 'native-idle-drain-successor');
   const successorTurnId = testEntityId('tu', 'native-idle-drain-successor');
-  const successorSessionId = testEntityId('as', 'native-idle-drain-successor');
+  const successorSessionId = testEntityId('launch', 'native-idle-drain-successor');
   const successorAttemptId = testEntityId('attempt', 'native-idle-drain-successor');
   await store!.importWorkspaceSnapshot({
     workspace: {
@@ -1372,7 +1372,7 @@ it('claims and rolls back only the exact admitted Native Sandbox and original dr
   f.owner.setup((sqlite) =>
     sqlite
       .prepare('UPDATE worker_backend_sessions SET launch_id=?')
-      .run(testEntityId('as', 'foreign-idle-drain-session'))
+      .run(testEntityId('launch', 'foreign-idle-drain-session'))
   );
   await expect(submit()).rejects.toThrow('lacks the original Core backend admission');
   expect(drain()).toEqual(['accepting', 'accepting']);

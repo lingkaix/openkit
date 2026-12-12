@@ -254,7 +254,7 @@ describe('Pending Request operations', () => {
       recordTestExecutionAttempt(fixture.coreDb, {
         entry,
         attemptId: testEntityId('attempt', `lease_${fixture.turn.id}`),
-        launchId: testEntityId('as', `as_${fixture.turn.id}`),
+        launchId: testEntityId('launch', `as_${fixture.turn.id}`),
         inputRef: `pkg_${fixture.turn.id}`,
         bindingRef: `binding_${fixture.turn.id}`,
         sessionCompatibilityKey: `session_${fixture.turn.id}`,
@@ -306,7 +306,7 @@ describe('Pending Request operations', () => {
       recordTestExecutionAttempt(fixture.coreDb, {
         entry,
         attemptId: testEntityId('attempt', `lease_${fixture.turn.id}`),
-        launchId: testEntityId('as', `as_${fixture.turn.id}`),
+        launchId: testEntityId('launch', `as_${fixture.turn.id}`),
         inputRef: `pkg_${fixture.turn.id}`,
         bindingRef: `binding_${fixture.turn.id}`,
         sessionCompatibilityKey: `session_${fixture.turn.id}`,

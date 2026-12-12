@@ -644,7 +644,7 @@ it('prepares an exact native Review decision after its queued Artifact submissio
     const environmentPackage = await resolveAgentEnvironmentPackage({
       coreDb,
       agentSetup,
-      launchId: allocateEntityId('as'),
+      launchId: allocateEntityId('launch'),
       triggerActor: lane.turn.triggerActor,
       backend: { kind: 'openshell' },
       createdAt: lane.turn.startedAt!,

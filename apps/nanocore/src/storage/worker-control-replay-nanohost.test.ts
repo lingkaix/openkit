@@ -20,7 +20,7 @@ const migrationsFolder = fileURLToPath(
   new URL('../../drizzle/extensions/nanohost/', import.meta.url)
 );
 const lineage: WorkerLineage = {
-  launchId: 'as_00000000-0000-7e3a-a966-bbf1c9a21fcc',
+  launchId: 'launch_00000000-0000-7e3a-a966-bbf1c9a21fcc',
   packageSnapshotId: 'aepsnap_replay_1',
   requestId: 'req_replay_1',
   threadId: 'th_00000000-0000-7ccc-992e-e88b1e35ca99',
@@ -168,7 +168,7 @@ it('reads exact NanoHost duplicate receipts and ordered product events after reo
       [lineage, 'artifact_notice', '999'],
       [{ ...lineage, packageSnapshotId: 'aepsnap_other' }, 'artifact_notice', artifactKey],
       [
-        { ...lineage, launchId: 'as_00000000-0000-7e3a-a966-bbf1c9a21fcd' },
+        { ...lineage, launchId: 'launch_00000000-0000-7e3a-a966-bbf1c9a21fcd' },
         'artifact_notice',
         artifactKey,
       ],

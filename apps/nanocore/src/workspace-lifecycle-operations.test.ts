@@ -777,7 +777,7 @@ async function stoppedWorkspaceSandbox(f: Awaited<ReturnType<typeof fixture>>) {
       deploymentId: targetIdentity.deploymentId,
       workspaceId: f.workspaceId,
       threadId: testEntityId('th', 'archive-original'),
-      launchId: testEntityId('as', 'archive-original'),
+      launchId: testEntityId('launch', 'archive-original'),
       responsibleUserId: 'usr_00000000-0000-7000-8000-000000000001',
       purpose: 'work' as const,
       authorizeContributor: () => true,
@@ -986,7 +986,7 @@ async function witnessIdleDrain(withHeldSibling: boolean) {
       triggerActor: { kind: 'user', id: 'usr_00000000-0000-7000-8000-000000000001' },
       text: 'Admit the next run after draining the live idle resident.',
     });
-    const launchId = testEntityId('as', 'incoming-eviction');
+    const launchId = testEntityId('launch', 'incoming-eviction');
     recordTestExecutionAttempt(f.coreDb, {
       entry,
       attemptId: incoming.attemptId,

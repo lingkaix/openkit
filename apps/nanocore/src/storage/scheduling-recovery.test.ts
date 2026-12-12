@@ -207,7 +207,7 @@ it('PROBE-2 settles an event when the issuing poll has ended', async () => {
         workspaceId: f.workspaceId,
         threadId: f.threadId,
         turnId: poll.turnId,
-        launchId: allocateEntityId('as'),
+        launchId: allocateEntityId('launch'),
         packageSnapshotId: 'pkg',
         triggerActor: f.schedule.actor,
       } as never,

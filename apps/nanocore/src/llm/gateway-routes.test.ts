@@ -77,7 +77,7 @@ describe('dispatchLogicalModel member selection', () => {
         id: 'agent_builder',
         responsibleUserId: 'usr_00000000-0000-7000-8000-000000000001',
       } as const;
-      const launchId = 'as_00000000-0000-7000-8000-000000000001';
+      const launchId = 'launch_00000000-0000-7000-8000-000000000001';
       const call = await startCapabilityCall({
         authorityActor,
         launchId,

@@ -37,7 +37,7 @@ async function createFixture() {
       turnId: 'tu_00000000-0000-7cfa-813c-d5549b2b9ef9',
     }
   );
-  const turn = admitTestWorkerTurn(store, queued, 'as_00000000-0000-770e-a08d-6c9479c1d1f5');
+  const turn = admitTestWorkerTurn(store, queued, 'launch_00000000-0000-770e-a08d-6c9479c1d1f5');
   return { dataRoot, store, turn };
 }
 
@@ -116,7 +116,7 @@ async function seedHistoricalEvent(
 /** Runs the shared governed-worker failure projection. */
 async function projectFailure(store: FsStore) {
   return await terminalizeGovernedWorkerTurn({
-    launchId: 'as_00000000-0000-770e-a08d-6c9479c1d1f5',
+    launchId: 'launch_00000000-0000-770e-a08d-6c9479c1d1f5',
     completedAt: '2026-07-15T00:01:00.000Z',
     errorCode: 'worker_governance_restart_recovery',
     message: 'Worker execution stopped during NanoCore restart recovery.',
@@ -130,7 +130,7 @@ async function projectFailure(store: FsStore) {
 /** Runs the shared governed-worker interruption projection. */
 async function projectInterruption(store: FsStore) {
   return await terminalizeGovernedWorkerTurn({
-    launchId: 'as_00000000-0000-770e-a08d-6c9479c1d1f5',
+    launchId: 'launch_00000000-0000-770e-a08d-6c9479c1d1f5',
     completedAt: '2026-07-15T00:01:00.000Z',
     errorCode: 'worker_governance_restart_recovery',
     message: 'Worker execution was interrupted during NanoCore restart recovery.',
@@ -157,7 +157,7 @@ describe('governed worker turn failure projection', () => {
     expect(
       restarted.getTurnLineage(restarted.getTurnById('tu_00000000-0000-7cfa-813c-d5549b2b9ef9'))
         ?.launchId
-    ).toBe('as_00000000-0000-770e-a08d-6c9479c1d1f5');
+    ).toBe('launch_00000000-0000-770e-a08d-6c9479c1d1f5');
     expect(
       restarted.getTurnEvents(turn.id).filter((event) => event.event === 'turn.completed')
     ).toHaveLength(1);
@@ -179,7 +179,7 @@ describe('governed worker turn failure projection', () => {
       evidence: { availability: 'partial', outputTruncated: false },
     } as const;
     await terminalizeGovernedWorkerTurn({
-      launchId: 'as_00000000-0000-770e-a08d-6c9479c1d1f5',
+      launchId: 'launch_00000000-0000-770e-a08d-6c9479c1d1f5',
       completedAt: '2026-09-22T00:00:01.000Z',
       errorCode: 'worker_governance_turn_failed',
       message: 'Repository HTTP refusal; attribution unavailable.',
@@ -274,7 +274,7 @@ describe('governed worker turn failure projection', () => {
     expect(
       reloaded.getTurnLineage(reloaded.getTurnById('tu_00000000-0000-7cfa-813c-d5549b2b9ef9'))
         ?.launchId
-    ).toBe('as_00000000-0000-770e-a08d-6c9479c1d1f5');
+    ).toBe('launch_00000000-0000-770e-a08d-6c9479c1d1f5');
     expect(
       reloaded
         .getTurnEvents('tu_00000000-0000-7cfa-813c-d5549b2b9ef9')
@@ -351,7 +351,7 @@ describe('governed worker turn failure projection', () => {
     expect(
       reloaded.getTurnLineage(reloaded.getTurnById('tu_00000000-0000-7cfa-813c-d5549b2b9ef9'))
         ?.launchId
-    ).toBe('as_00000000-0000-770e-a08d-6c9479c1d1f5');
+    ).toBe('launch_00000000-0000-770e-a08d-6c9479c1d1f5');
     expect(
       reloaded
         .getTurnEvents('tu_00000000-0000-7cfa-813c-d5549b2b9ef9')
@@ -390,7 +390,7 @@ describe('governed worker turn failure projection', () => {
     expect(
       reloaded.getTurnLineage(reloaded.getTurnById('tu_00000000-0000-7cfa-813c-d5549b2b9ef9'))
         ?.launchId
-    ).toBe('as_00000000-0000-770e-a08d-6c9479c1d1f5');
+    ).toBe('launch_00000000-0000-770e-a08d-6c9479c1d1f5');
     expect(
       reloaded
         .getTurnEvents('tu_00000000-0000-7cfa-813c-d5549b2b9ef9')
@@ -460,7 +460,7 @@ describe('governed worker turn failure projection', () => {
       expect(
         reloaded.getTurnLineage(reloaded.getTurnById('tu_00000000-0000-7cfa-813c-d5549b2b9ef9'))
           ?.launchId
-      ).toBe('as_00000000-0000-770e-a08d-6c9479c1d1f5');
+      ).toBe('launch_00000000-0000-770e-a08d-6c9479c1d1f5');
       expect(
         reloaded
           .getTurnEvents('tu_00000000-0000-7cfa-813c-d5549b2b9ef9')
@@ -496,7 +496,7 @@ describe('governed worker turn failure projection', () => {
 
       await expect(
         terminalizeGovernedWorkerTurn({
-          launchId: 'as_00000000-0000-770e-a08d-6c9479c1d1f5',
+          launchId: 'launch_00000000-0000-770e-a08d-6c9479c1d1f5',
           completedAt,
           errorCode,
           message: originalError.message,
@@ -517,7 +517,7 @@ describe('governed worker turn failure projection', () => {
       expect(
         partial.getTurnLineage(partial.getTurnById('tu_00000000-0000-7cfa-813c-d5549b2b9ef9'))
           ?.launchId
-      ).toBe('as_00000000-0000-770e-a08d-6c9479c1d1f5');
+      ).toBe('launch_00000000-0000-770e-a08d-6c9479c1d1f5');
       expect(
         partial
           .getTurnEvents('tu_00000000-0000-7cfa-813c-d5549b2b9ef9')
@@ -534,7 +534,7 @@ describe('governed worker turn failure projection', () => {
       expect(
         repaired.getTurnLineage(repaired.getTurnById('tu_00000000-0000-7cfa-813c-d5549b2b9ef9'))
           ?.launchId
-      ).toBe('as_00000000-0000-770e-a08d-6c9479c1d1f5');
+      ).toBe('launch_00000000-0000-770e-a08d-6c9479c1d1f5');
       const terminalEvents = repaired
         .getTurnEvents('tu_00000000-0000-7cfa-813c-d5549b2b9ef9')
         .filter((event) => event.event === 'turn.completed');
@@ -578,7 +578,7 @@ describe('governed worker turn failure projection', () => {
     expect(
       reloaded.getTurnLineage(reloaded.getTurnById('tu_00000000-0000-7cfa-813c-d5549b2b9ef9'))
         ?.launchId
-    ).toBe('as_00000000-0000-770e-a08d-6c9479c1d1f5');
+    ).toBe('launch_00000000-0000-770e-a08d-6c9479c1d1f5');
     expect(
       reloaded
         .getTurnEvents('tu_00000000-0000-7cfa-813c-d5549b2b9ef9')

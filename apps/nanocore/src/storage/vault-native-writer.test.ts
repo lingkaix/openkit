@@ -33,7 +33,7 @@ let referenceId: string;
 let grantId: string;
 const planId = 'plan_writer_regression';
 const holder = 'receipt_writer_regression';
-const launchId = 'as_00000000-0000-7000-8000-000000000001';
+const launchId = 'launch_00000000-0000-7000-8000-000000000001';
 const clock = '2026-11-15T00:00:00.000Z';
 const client = () => getControlStoreWorkerClient();
 const writer = () => vaultCredentialWriterOf(requireVaultReference(db, referenceId));

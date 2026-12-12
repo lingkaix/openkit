@@ -937,7 +937,7 @@ describe('thread dashboard app API', () => {
         executorKind: 'worker',
       }
     );
-    const launchId = testEntityId('as', queued.id);
+    const launchId = testEntityId('launch', queued.id);
     const turn = admitTestWorkerTurn(store, queued, launchId);
     const artifact = await store.createArtifact({
       id: 'ar_00000000-0000-7ac7-b330-01ee34662a73',
@@ -1015,7 +1015,7 @@ describe('thread dashboard app API', () => {
       7,
       { status: 'pending', agentId: 'agent_codex_host', executorKind: 'worker' }
     );
-    const oldLaunch = testEntityId('as', 'session_old');
+    const oldLaunch = testEntityId('launch', 'session_old');
     admitTestWorkerTurn(store, previous, oldLaunch);
     await store.updateTurn(previous.id, {
       status: 'completed',

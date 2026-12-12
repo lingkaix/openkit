@@ -1680,7 +1680,7 @@ describe('C-a additional owner families', () => {
       triggerActor: { kind: 'user', id: f.ownerId },
     });
     const attemptId = allocateEntityId('attempt');
-    const launchId = allocateEntityId('as');
+    const launchId = allocateEntityId('launch');
     const now = () => new Date().toISOString();
     const attempt = recordTestExecutionAttempt(f.coreDb, {
       entry,

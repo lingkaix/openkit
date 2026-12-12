@@ -525,8 +525,8 @@ async function createWorkerInferenceRouteFixture(
       captureCoverage: store.getTurnCaptureCoverage(turn.id)!,
       agentSetup,
       launchId: trustedRelay
-        ? 'as_00000000-0000-72a4-a75d-bbe733e57f67'
-        : 'as_00000000-0000-7560-ba81-ac4d1a3c3153',
+        ? 'launch_00000000-0000-72a4-a75d-bbe733e57f67'
+        : 'launch_00000000-0000-7560-ba81-ac4d1a3c3153',
       backend: {
         kind: 'openshell',
       },

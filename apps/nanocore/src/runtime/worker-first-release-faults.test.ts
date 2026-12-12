@@ -818,7 +818,7 @@ async function faultFixture({
   const dispatchInput = {
     agentManifests: [setup.manifest],
     coreDb,
-    createLaunchId: () => testEntityId('as', 'fault-session'),
+    createLaunchId: () => testEntityId('launch', 'fault-session'),
     createAttemptId: () => testEntityId('attempt', 'fault-lease'),
     executionBackend: runtime.turnExecutor.executionBackend!,
     gatewayConfig: createTestGatewayConfig(),
@@ -913,7 +913,7 @@ async function faultFixture({
         workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
         threadId: 'th_00000000-0000-7000-8000-000000000001',
         turnId: testEntityId('tu', 'fault-turn'),
-        launchId: testEntityId('as', 'fault-session'),
+        launchId: testEntityId('launch', 'fault-session'),
         packageSnapshotId: String(command.body.packageSnapshotId),
         requestId,
       },
@@ -1193,7 +1193,7 @@ async function faultFixture({
             workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
             threadId: 'th_00000000-0000-7000-8000-000000000001',
             turnId: testEntityId('tu', 'fault-turn'),
-            launchId: testEntityId('as', 'fault-session'),
+            launchId: testEntityId('launch', 'fault-session'),
             packageSnapshotId: String(command.body.packageSnapshotId),
             requestId,
           },
@@ -4134,7 +4134,7 @@ async function _exerciseUndeliveredRecovery(cut: (typeof undeliveredRecoveryCuts
       const { workspaceId } = idle;
       const thread = await store.createThread(workspaceId, 'Later Volume user');
       const originalAdmission = requireSchedulerExecutionAttemptAdmissionContext(db, successorId);
-      const siblingId = testEntityId('as', 'fault-volume-sibling');
+      const siblingId = testEntityId('launch', 'fault-volume-sibling');
       if (originalAdmission.triggerActor.kind !== 'user') throw new Error('Missing fixture User.');
       const responsibleUserId = originalAdmission.triggerActor.id;
       const text = 'Reserve the released Volume for a later Thread.';
@@ -5158,7 +5158,7 @@ async function s3ReserveNextGeneration(
   );
   if (originalAdmission.triggerActor.kind !== 'user') throw new Error('Missing fixture User.');
   const responsibleUserId = originalAdmission.triggerActor.id;
-  const siblingId = testEntityId('as', `s3-volume-sibling-${queueSuffix}`);
+  const siblingId = testEntityId('launch', `s3-volume-sibling-${queueSuffix}`);
   const text = 'Reserve the released Volume for a later Thread.';
   const turn = await core.store.createTurn(
     workspaceId,

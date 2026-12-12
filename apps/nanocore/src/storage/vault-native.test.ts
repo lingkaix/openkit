@@ -594,7 +594,7 @@ describe('Vault native binding withdrawal currentness', () => {
       receiptId: 'receipt_historical_exposure',
       planId: plan.planId,
       grantId: grant.grantId,
-      launchId: 'as_00000000-0000-7a76-a462-96e7448d3d9c',
+      launchId: 'launch_00000000-0000-7a76-a462-96e7448d3d9c',
       backendSummary: 'Synthetic historical delivery.',
       injectedAt: clock,
       revocationStatus: 'active',
@@ -639,7 +639,7 @@ describe('Vault native binding withdrawal currentness', () => {
         receiptId: `receipt_native_exposure_${suffix}`,
         planId: plan.planId,
         grantId: grant.grantId,
-        launchId: `as_00000000-0000-7a76-a462-96e7448d3d9${suffix}`,
+        launchId: `launch_00000000-0000-7a76-a462-96e7448d3d9${suffix}`,
         backendSummary: 'Synthetic acknowledged file delivery.',
         injectedAt: clock,
         revocationStatus: 'active',
@@ -702,7 +702,7 @@ describe('Vault native binding withdrawal currentness', () => {
         receiptId: 'receipt_native_withdraw',
         planId: plan.planId,
         grantId: grant.grantId,
-        launchId: 'as_00000000-0000-7a76-a462-96e7448d3d9c',
+        launchId: 'launch_00000000-0000-7a76-a462-96e7448d3d9c',
         backendSummary: 'Synthetic completed delivery metadata.',
         injectedAt: clock,
         revocationStatus: 'active' as const,
@@ -789,7 +789,7 @@ it('joins Provider receipt generations at the actual sequential native decision'
     ownerUserId: localUserId,
     workspaceId: DEMO_WORKSPACE_ID,
   });
-  const launchId = allocateEntityId('as');
+  const launchId = allocateEntityId('launch');
   const originalReference = await createVaultReference(f.db, {
     ...createInput(),
     backendKind: 'encrypted-file',
@@ -799,7 +799,7 @@ it('joins Provider receipt generations at the actual sequential native decision'
     grantId: allocateEntityId('grant'),
     vaultReferenceId: originalReference.referenceId,
     ownerScope: 'server',
-    lifetime: 'agent-session',
+    lifetime: 'launch',
     targetLaunchId: launchId,
     targetAgentId: 'agent_codex_host',
     allowedInjectionPaths: ['backend-provider'],
@@ -1005,7 +1005,7 @@ it('joins Provider receipt generations at the actual sequential native decision'
       grantId: allocateEntityId('grant'),
       vaultReferenceId: originalReference.referenceId,
       ownerScope: 'server',
-      lifetime: 'agent-session',
+      lifetime: 'launch',
       targetLaunchId: launchId,
       targetAgentId: setup.manifest.id,
       allowedInjectionPaths: ['backend-provider'],
@@ -1096,13 +1096,13 @@ it('joins Provider receipt generations at the actual sequential native decision'
       'Native independent mixed credentials'
     );
     const secondTimestamp = new Date().toISOString();
-    const secondSessionId = allocateEntityId('as');
+    const secondSessionId = allocateEntityId('launch');
     ownerStage = 'independent-provider-grant';
     const secondGrant = await createVaultGrant(f.db, {
       grantId: allocateEntityId('grant'),
       vaultReferenceId: originalReference.referenceId,
       ownerScope: 'server',
-      lifetime: 'agent-session',
+      lifetime: 'launch',
       targetLaunchId: secondSessionId,
       targetAgentId: setup.manifest.id,
       allowedInjectionPaths: ['backend-provider'],
@@ -1127,7 +1127,7 @@ it('joins Provider receipt generations at the actual sequential native decision'
       grantId: allocateEntityId('grant'),
       vaultReferenceId: fileReference.referenceId,
       ownerScope: 'server',
-      lifetime: 'agent-session',
+      lifetime: 'launch',
       targetLaunchId: secondSessionId,
       targetAgentId: setup.manifest.id,
       allowedInjectionPaths: ['runtime-file'],
@@ -1424,7 +1424,7 @@ it('joins Provider receipt generations at the actual sequential native decision'
 // COORD04:04 retains the original receipt bound while the complete session projection is counted as pending bytes.
 describe('Vault session authority envelope admission', () => {
   it('admits a large complete authority projection while preserving receipt and full-request accounting bounds', () => {
-    const launchId = 'as_00000000-0000-7a76-a462-96e7448d3d9c';
+    const launchId = 'launch_00000000-0000-7a76-a462-96e7448d3d9c';
     const grantId = 'grant_00000000-0000-7a76-a462-96e7448d3d9c';
     const receipt = {
       receiptId: 'receipt_session_envelope',
@@ -1706,7 +1706,7 @@ describe('native User reference owner withdrawal', () => {
         receiptId: 'receipt_native_user_withdrawal',
         planId: plan.planId,
         grantId: grant.grantId,
-        launchId: 'as_00000000-0000-7a76-a462-96e7448d3d9c',
+        launchId: 'launch_00000000-0000-7a76-a462-96e7448d3d9c',
         backendSummary: 'Synthetic acknowledged connection.',
         injectedAt: clock,
         revocationStatus: 'active',
@@ -3106,7 +3106,7 @@ describe('User Login native receipt proof', () => {
         entry,
         preparationInput: { admission: entry },
       });
-      const launchId = allocateEntityId('as');
+      const launchId = allocateEntityId('launch');
       const bound = bindSchedulerExecutionAttemptSession(f.db, {
         attemptId: attempt.attemptId,
         launchId: launchId,

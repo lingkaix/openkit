@@ -268,7 +268,7 @@ describe('native role Source authority and Worker raw exposure', () => {
       'conversation',
       { visibility: 'workspace' }
     );
-    const sessionId = allocateEntityId('as');
+    const sessionId = allocateEntityId('launch');
     const turn = await f.store.createTurn(
       f.workspace.id,
       thread.id,

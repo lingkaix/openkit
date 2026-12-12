@@ -566,7 +566,7 @@ it('refuses direct Active deletion without disturbing an occupied Worker run', a
       { visibility: 'private', privateOwnerUserId: 'usr_00000000-0000-7000-8000-000000000001' }
     );
     const timestamp = new Date().toISOString();
-    const sessionId = testEntityId('as', 'session_workspace_deletion_blocker');
+    const sessionId = testEntityId('launch', 'session_workspace_deletion_blocker');
     const target = await recordTestNativeRuntimeTarget(coreDb);
     const writer = (await openAdmittedTestNanoHost(coreDb)).value.owner;
     const sandboxRuntimeId = testEntityId('sbxi', 'deletion-busy');
@@ -806,7 +806,7 @@ it.each([
              physical_cleaned_at, created_at, updated_at
            ) VALUES (
              'attempt_00000000-0000-7000-8000-000000000971', ?, 'th_00000000-0000-7000-8000-000000000971',
-             'tu_00000000-0000-7578-82f0-b9b0663a3388', 'as_00000000-0000-7000-8000-000000000971',
+             'tu_00000000-0000-7578-82f0-b9b0663a3388', 'launch_00000000-0000-7000-8000-000000000971',
              'package_deletion_backend', 'test', 'deployment_deletion_backend',
              'backend_deletion_backend', 'target_deletion_backend', ?,
              '{"imageRef":"openkit/test:deletion"}', 'sandbox_deletion_backend',
@@ -1002,7 +1002,7 @@ function insertDeletionQuiescenceLease(
   const timestamp = new Date().toISOString();
   const threadId = input.threadId ?? testEntityId('th', `thread_${input.suffix}`);
   const turnId = input.turnId ?? testEntityId('tu', `turn_${input.suffix}`);
-  const launchId = input.launchId ?? testEntityId('as', `session_${input.suffix}`);
+  const launchId = input.launchId ?? testEntityId('launch', `session_${input.suffix}`);
   const packageSnapshotId = input.packageSnapshotId ?? `package_${input.suffix}`;
   const entry = createSchedulerAdmissionEntry(coreDb, {
     backendId: 'nanohost',

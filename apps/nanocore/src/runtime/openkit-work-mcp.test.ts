@@ -150,7 +150,7 @@ async function submissionFixture(turnInputs: Buffer[] = []) {
     agentSetup,
     readNanoHostEnvironment: native.value.owner.read,
     captureCoverage: { scope: 'server', value: 'off' },
-    launchId: 'as_00000000-0000-75c5-83d7-1a74418e3a38',
+    launchId: 'launch_00000000-0000-75c5-83d7-1a74418e3a38',
     triggerActor: queued.triggerActor,
     userId: 'usr_00000000-0000-7000-8000-000000000001',
     backend: { kind: 'openshell' },
@@ -226,7 +226,7 @@ async function submissionFixture(turnInputs: Buffer[] = []) {
   const submit = (requestId = 'req_file_1', overrides: Record<string, unknown> = {}) =>
     dispatchOpenkitWorkTool(input, 'work_artifact_submit', {
       requestId,
-      path: '/openkit/sessions/as_00000000-0000-75c5-83d7-1a74418e3a38/outputs/report.md',
+      path: '/openkit/sessions/launch_00000000-0000-75c5-83d7-1a74418e3a38/outputs/report.md',
       kind: 'report',
       title: 'Report',
       mediaType: 'text/markdown',
@@ -370,7 +370,7 @@ describe('synchronous Worker file submission', () => {
     const fixture = await submissionFixture();
     const outputs = fixture.environmentPackage.workspace.outputs;
     const eligible = outputs[0]!;
-    const staleRoot = '/openkit/sessions/as_00000000-0000-7000-8000-000000000000/outputs';
+    const staleRoot = '/openkit/sessions/launch_00000000-0000-7000-8000-000000000000/outputs';
     outputs.push(
       {
         ...eligible,
@@ -399,7 +399,7 @@ describe('synchronous Worker file submission', () => {
 
   it('captures a real finished file from the empty-roots package output and reads back its Artifact', async () => {
     const fixture = await submissionFixture();
-    const path = '/openkit/sessions/as_00000000-0000-75c5-83d7-1a74418e3a38/outputs/report.md';
+    const path = '/openkit/sessions/launch_00000000-0000-75c5-83d7-1a74418e3a38/outputs/report.md';
     const localRoot = join(fixture.dataRoot, 'sandbox-output');
     mkdirSync(localRoot);
     writeFileSync(join(localRoot, 'report.md'), '# Session report\n');
@@ -419,7 +419,7 @@ describe('synchronous Worker file submission', () => {
     ).rejects.toMatchObject({ code: 'invalid_request' });
     await expect(
       fixture.submit('req_sibling', {
-        path: '/openkit/sessions/as_00000000-0000-7a5a-b02b-c33d9bb7bf5c/outputs/report.md',
+        path: '/openkit/sessions/launch_00000000-0000-7a5a-b02b-c33d9bb7bf5c/outputs/report.md',
       })
     ).rejects.toMatchObject({ code: 'invalid_request' });
     expect(fixture.captureArtifact).toHaveBeenCalledOnce();
@@ -674,9 +674,9 @@ describe('submission authority and byte evidence', () => {
   });
 
   it.each([
-    '/openkit/sessions/as_00000000-0000-75c5-83d7-1a74418e3a38/outputs',
-    '/openkit/sessions/as_00000000-0000-75c5-83d7-1a74418e3a38/outputs/../report.md',
-    '/openkit/sessions/as_00000000-0000-75c5-83d7-1a74418e3a38/outputs//report.md',
+    '/openkit/sessions/launch_00000000-0000-75c5-83d7-1a74418e3a38/outputs',
+    '/openkit/sessions/launch_00000000-0000-75c5-83d7-1a74418e3a38/outputs/../report.md',
+    '/openkit/sessions/launch_00000000-0000-75c5-83d7-1a74418e3a38/outputs//report.md',
   ])('rejects path %s before export', async (path) => {
     const fixture = await submissionFixture();
     await expect(fixture.submit('bad-path', { path })).rejects.toMatchObject({
@@ -704,7 +704,7 @@ describe('submission authority and byte evidence', () => {
         fixture.environmentPackage.workspace.outputs.push({
           ...fixture.environmentPackage.workspace.outputs[0]!,
           id: 'nested',
-          path: '/openkit/sessions/as_00000000-0000-75c5-83d7-1a74418e3a38/outputs/report.md',
+          path: '/openkit/sessions/launch_00000000-0000-75c5-83d7-1a74418e3a38/outputs/report.md',
         });
       await expect(fixture.submit()).rejects.toMatchObject({ code: 'invalid_request' });
       expect(fixture.captureArtifact).not.toHaveBeenCalled();
@@ -762,7 +762,7 @@ describe('submission authority and byte evidence', () => {
       const fixture = await submissionFixture();
       await fixture.submit();
       if (field === 'launchId') {
-        const contradictoryId = testEntityId('as', 'contradictory-source');
+        const contradictoryId = testEntityId('launch', 'contradictory-source');
         // Inject one lineage fault after the original publication has been acknowledged.
         expect(
           fixture.workspaceDb.sqlite
@@ -818,7 +818,7 @@ describe('submission authority and byte evidence', () => {
     const submit = (requestId: string) =>
       dispatchOpenkitWorkTool({ ...fixture.input, fileAdmission }, 'work_artifact_submit', {
         requestId,
-        path: '/openkit/sessions/as_00000000-0000-75c5-83d7-1a74418e3a38/outputs/report.md',
+        path: '/openkit/sessions/launch_00000000-0000-75c5-83d7-1a74418e3a38/outputs/report.md',
         kind: 'report',
         title: 'Report',
         mediaType: 'text/markdown',
@@ -850,7 +850,7 @@ describe('submission authority and byte evidence', () => {
     await expect(
       dispatchOpenkitWorkTool({ ...fixture.input, signal: abort.signal }, 'work_artifact_submit', {
         requestId: 'cancelled',
-        path: '/openkit/sessions/as_00000000-0000-75c5-83d7-1a74418e3a38/outputs/report.md',
+        path: '/openkit/sessions/launch_00000000-0000-75c5-83d7-1a74418e3a38/outputs/report.md',
         kind: 'report',
         title: 'Report',
         mediaType: 'text/markdown',

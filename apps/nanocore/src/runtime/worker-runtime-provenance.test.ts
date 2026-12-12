@@ -1129,7 +1129,7 @@ async function createImportFixture(
       agentSetup: createTestAgentSetup({
         requiredCapabilities: ['trusted-worker-inference-relay', 'worker.runtime-provenance.v1'],
       }),
-      launchId: 'as_00000000-0000-7c2e-a01d-b45cef0b9283',
+      launchId: 'launch_00000000-0000-7c2e-a01d-b45cef0b9283',
       triggerActor: turn.triggerActor,
       backend: {
         kind: 'openshell',

@@ -411,7 +411,7 @@ export async function fixture(
         )
       )();
     const prompt = serializeStructuredWorkerDelegationRequest(request);
-    const launchId = testEntityId('as', requestId);
+    const launchId = testEntityId('launch', requestId);
     const sessionStartedAt = new Date().toISOString();
     let turn = await store.createTurn(
       workspace.id,
@@ -639,7 +639,7 @@ export async function fixture(
         tokenScope: 'server-admin',
       };
       const followupInput = 'Continue the same bounded issue review.';
-      const followupSessionId = testEntityId('as', `${requestId}:continuation`);
+      const followupSessionId = testEntityId('launch', `${requestId}:continuation`);
       const followupStartedAt = new Date().toISOString();
       turn = await store.createTurn(
         workspace.id,

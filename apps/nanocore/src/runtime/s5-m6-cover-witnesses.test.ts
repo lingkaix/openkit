@@ -244,8 +244,8 @@ describe('S5 Step 2: M6 cover, participant census, P4 four-guard audit, and purg
       const root = await createM6Root(registerCleanup, 'single-participant');
       const threadA = testEntityId('th', 's5_m6_peer_a');
       const threadB = testEntityId('th', 's5_m6_peer_b');
-      const sessionA = testEntityId('as', 's5_m6_peer_a');
-      const sessionB = testEntityId('as', 's5_m6_peer_b');
+      const sessionA = testEntityId('launch', 's5_m6_peer_a');
+      const sessionB = testEntityId('launch', 's5_m6_peer_b');
       const harnessId = 'harness-s5-m6-peer';
 
       await createNanoHostHarnessRuntime(root.harnessWriter(), {
@@ -350,7 +350,7 @@ describe('S5 Step 2: M6 cover, participant census, P4 four-guard audit, and purg
       const threadA = testEntityId('th', 's5_m6_hist_a');
       const threadB = testEntityId('th', 's5_m6_hist_b');
       const reserved = await root.createAndReserve({
-        launchId: testEntityId('as', 's5_m6_hist_a'),
+        launchId: testEntityId('launch', 's5_m6_hist_a'),
         authorizeContributor: () => true,
         deploymentId: root.deploymentId,
         layout: STORAGE_LAYOUT,
@@ -422,7 +422,7 @@ describe('S5 Step 2: M6 cover, participant census, P4 four-guard audit, and purg
     async (registerCleanup) => {
       const root = await createM6Root(registerCleanup, 'p4-no-idle');
       const reserved = await root.createAndReserve({
-        launchId: testEntityId('as', 's5_m6_p4_noidle'),
+        launchId: testEntityId('launch', 's5_m6_p4_noidle'),
         authorizeContributor: () => true,
         deploymentId: root.deploymentId,
         layout: STORAGE_LAYOUT,
@@ -474,7 +474,7 @@ describe('S5 Step 2: M6 cover, participant census, P4 four-guard audit, and purg
     async (registerCleanup) => {
       const root = await createM6Root(registerCleanup, 'p4-quarantine');
       const reserved = await root.createAndReserve({
-        launchId: testEntityId('as', 's5_m6_p4_q'),
+        launchId: testEntityId('launch', 's5_m6_p4_q'),
         authorizeContributor: () => true,
         deploymentId: root.deploymentId,
         layout: STORAGE_LAYOUT,
@@ -513,7 +513,7 @@ describe('S5 Step 2: M6 cover, participant census, P4 four-guard audit, and purg
       });
       await expect(
         root.reserve({
-          launchId: testEntityId('as', 's5_m6_p4_q_next'),
+          launchId: testEntityId('launch', 's5_m6_p4_q_next'),
           authorizeContributor: () => true,
           expectedRevision: detached.revision,
           layout: STORAGE_LAYOUT,
@@ -546,7 +546,7 @@ describe('S5 Step 2: M6 cover, participant census, P4 four-guard audit, and purg
     async (registerCleanup) => {
       const root = await createM6Root(registerCleanup, 'p4-unactivated');
       const reserved = await root.createAndReserve({
-        launchId: testEntityId('as', 's5_m6_p4_unact'),
+        launchId: testEntityId('launch', 's5_m6_p4_unact'),
         authorizeContributor: () => true,
         deploymentId: root.deploymentId,
         layout: STORAGE_LAYOUT,
@@ -588,7 +588,7 @@ describe('S5 Step 2: M6 cover, participant census, P4 four-guard audit, and purg
     async (registerCleanup) => {
       const root = await createM6Root(registerCleanup, 'atomic-retire');
       const threadA = testEntityId('th', 's5_m6_atomic');
-      const sessionA = testEntityId('as', 's5_m6_atomic');
+      const sessionA = testEntityId('launch', 's5_m6_atomic');
       await createNanoHostHarnessRuntime(root.harnessWriter(), {
         adapterId: 'codex',
         adapterVersion: '1.0.0',
@@ -661,7 +661,7 @@ describe('S5 Step 2: M6 cover, participant census, P4 four-guard audit, and purg
     try {
       const root = await createM6Root((fn) => cleanups.push(fn), 'purge-controls');
       const reserved = await root.createAndReserve({
-        launchId: testEntityId('as', 's5_m6_purge'),
+        launchId: testEntityId('launch', 's5_m6_purge'),
         authorizeContributor: () => true,
         deploymentId: root.deploymentId,
         layout: STORAGE_LAYOUT,

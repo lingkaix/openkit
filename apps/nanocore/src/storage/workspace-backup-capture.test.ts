@@ -990,7 +990,7 @@ describe('D0-1 H1: verified hot parent is read-only', () => {
       null,
       { agentId: 'agent_d0_history', executorKind: 'worker', status: 'pending' }
     );
-    const turn = admitTestWorkerTurn(f.store, queued, allocateEntityId('as'));
+    const turn = admitTestWorkerTurn(f.store, queued, allocateEntityId('launch'));
     const now = BigInt(Date.now()) * 1_000_000n;
     const span = (id: string): ExecutionJournalSpan & { endTimeUnixNano: null } => ({
       traceId: '1'.repeat(32),

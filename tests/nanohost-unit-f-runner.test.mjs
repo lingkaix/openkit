@@ -1963,7 +1963,7 @@ test('adjudicates the exact four Unit F scenarios and one aggregate from complet
   for (const scenario of result.scenarios) {
     assert.deepEqual(scenario.observations, contracts[scenario.id]);
     assert.equal(scenario.baseline.pre, scenario.baseline.post);
-    assert.equal(scenario.lineage.agentSession, digest(privateLineage.launchId));
+    assert.equal(scenario.lineage.launchIdDigest, digest(privateLineage.launchId));
     assert.equal(scenario.lineage.backendSession, digest(privateLineage.backendSessionId));
     assert.equal(scenario.lineage.attempt, digest(privateLineage.attemptId));
     assert.equal(scenario.lineage.turn, digest(privateLineage.turnId));

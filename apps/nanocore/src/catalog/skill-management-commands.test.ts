@@ -242,7 +242,7 @@ describe('native Skill management command evidence', () => {
     const snapshot = await resolveAgentEnvironmentPackage({
       captureCoverage: { scope: 'server', value: 'off' },
       agentSetup: createTestAgentSetup({ skillIds: ['management-example'] }),
-      launchId: allocateEntityId('as'),
+      launchId: allocateEntityId('launch'),
       backend: { kind: 'openshell' },
       coreDb: f.coreDb,
       createdAt: '2026-10-16T00:00:00.000Z',

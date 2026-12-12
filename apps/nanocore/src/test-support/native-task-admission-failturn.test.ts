@@ -100,7 +100,7 @@ describe('failTurn not-ready NanoHost read', () => {
       undefined,
       { turnId, status: 'pending', agentId: manifest.id, executorKind: 'worker' }
     );
-    const launchId = allocateEntityId('as');
+    const launchId = allocateEntityId('launch');
     admitted = await native.admitTurn(entry, {
       attemptId: testEntityId('attempt', `failturn-${turnId}`),
       launchId,

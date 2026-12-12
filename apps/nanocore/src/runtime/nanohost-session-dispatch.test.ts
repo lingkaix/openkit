@@ -1372,7 +1372,7 @@ describe('authoritative NanoHost session dispatch', () => {
         purpose: 'artifact-submission',
         submissionRequestId: 'submission-1',
         turnId: testEntityId('tu', 'turn-1'),
-        launchId: testEntityId('as', 'session-1'),
+        launchId: testEntityId('launch', 'session-1'),
         packageSnapshotId: 'package-1',
         leaseId: 'lease-1',
         backendSessionId: testEntityId('sbxi', 'sandbox-1'),

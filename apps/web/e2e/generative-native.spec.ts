@@ -172,7 +172,7 @@ test('edits and refreshes native Kernel data, reopens after restart and groups a
     const resolved = resolveAgentSetup(runtime.agentManifests[0]!, runtime);
     expect(resolved.diagnostics).toEqual([]);
     expect(resolved.setup).not.toBeNull();
-    const launchId = allocateEntityId('as');
+    const launchId = allocateEntityId('launch');
     const createdAt = new Date().toISOString();
     const agentId = resolved.setup!.manifest.id;
     turn = await store.createTurn(workspaceId, threadId, turnInput, triggerActor, null, {

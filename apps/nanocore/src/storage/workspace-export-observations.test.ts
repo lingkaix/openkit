@@ -105,7 +105,7 @@ describe('work observation portable closure', () => {
         const environmentPackage = await resolveAgentEnvironmentPackage({
           captureCoverage: { scope: 'workspace', value: 'off' },
           agentSetup,
-          launchId: 'as_00000000-0000-73ad-ab4c-ebd551f7a576',
+          launchId: 'launch_00000000-0000-73ad-ab4c-ebd551f7a576',
           triggerActor: turn.triggerActor,
           backend: { kind: 'openshell' },
           requestId: 'portable-runtime',

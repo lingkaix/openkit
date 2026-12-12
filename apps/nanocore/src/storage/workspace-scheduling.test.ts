@@ -242,7 +242,7 @@ async function acceptedPoll() {
   const { snapshot } = f.dependencies;
   const { occurrence, entry } = await queuedSlot(f);
   await f.schedules.settle(occurrence, { kind: 'accepted', at: instant });
-  const launchId = allocateEntityId('as');
+  const launchId = allocateEntityId('launch');
   const turn = await store.createTurn(
     workspace.id,
     thread.id,

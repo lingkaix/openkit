@@ -38,7 +38,7 @@ async function fixture() {
   const db = openWorkspaceDb(root, workspaceId);
   const launch = async (key: string) => {
     const turn = await queue(threadId);
-    const launchId = allocateEntityId('as');
+    const launchId = allocateEntityId('launch');
     const retainedStorage = {
       storageRef: allocateEntityId('wst'),
       workSlotRef: key,

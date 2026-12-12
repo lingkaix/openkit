@@ -223,7 +223,7 @@ function writeStartFailureLease(
   });
   bindSchedulerExecutionAttemptSession(coreDb, {
     attemptId: testEntityId('attempt', `lease_${input.turnId}`),
-    launchId: testEntityId('as', `as_${input.turnId}`),
+    launchId: testEntityId('launch', `as_${input.turnId}`),
   });
   // No preparation or backend operation occurred in this missing-Turn fixture.
   closeSchedulerExecutionAttemptWithoutEffects(coreDb, {
@@ -469,7 +469,7 @@ describe('cancelled-admission Task checkpoint cleanup', () => {
           identity.workspaceId,
           identity.threadId,
           testEntityId('tu', 'contradictory-native-turn'),
-          testEntityId('as', `as_${identity.turnId}`),
+          testEntityId('launch', `as_${identity.turnId}`),
           '2026-11-20T00:00:00.000Z',
           '2026-11-20T00:00:01.000Z',
           'a'.repeat(64),
@@ -623,7 +623,7 @@ describe('cancelled-admission Task checkpoint cleanup', () => {
       stage: mutate === 'stage' ? 'preparing' : 'failed',
       threadId: fixture.threadId,
       turnId,
-      workerSessionId: mutate === 'session' ? 'as_00000000-0000-73cf-8c67-8f725aa0624f' : null,
+      workerSessionId: mutate === 'session' ? 'launch_00000000-0000-73cf-8c67-8f725aa0624f' : null,
       workspaceId: fixture.workspaceId,
     });
     if (mutate === 'lineage') {
@@ -1003,7 +1003,7 @@ describe('cancelled-admission checkpoint cleanup preservation', () => {
           ...identity,
           packageSnapshotId: 'aepsnap_cancelled_admission_transcript',
           policyDigest: `sha256:${'a'.repeat(64)}`,
-          launchId: testEntityId('as', 'cancelled_admission_transcript'),
+          launchId: testEntityId('launch', 'cancelled_admission_transcript'),
           backendType: 'nanohost',
           backendVersion: null,
           placement: 'local',
@@ -1076,7 +1076,7 @@ describe('cancelled-admission checkpoint cleanup preservation', () => {
             .prepare(`INSERT INTO worker_control_records (
             workspace_id, thread_id, turn_id, launch_id, package_snapshot_id, request_id,
             operation, record_key, sequence, record_json, accepted_at
-          ) VALUES (?, ?, ?, 'as_00000000-0000-736f-9643-8c3c704c2cce', 'aepsnap_control', ?,
+          ) VALUES (?, ?, ?, 'launch_00000000-0000-736f-9643-8c3c704c2cce', 'aepsnap_control', ?,
             'observe', 'key', 1, '{}', '2026-09-22T00:00:00.000Z')`)
             .run(fixture.workspaceId, fixture.threadId, identity.turnId, requestId);
         } finally {
@@ -1133,7 +1133,7 @@ describe('cancelled-admission checkpoint cleanup preservation', () => {
     const requestId = '0190f4c8-0000-7000-8000-000000001003';
     writeCancelledAdmission(fixture.coreDb, { ...identity, requestId });
     await writeFailedCheckpoint(fixture.workspaceDb, { ...identity, requestId });
-    const sessionId = 'as_00000000-0000-78a3-a9bb-2860a6e89e42';
+    const sessionId = 'launch_00000000-0000-78a3-a9bb-2860a6e89e42';
     const agentSetup = createTestAgentSetup();
     const sqlite = new Database(serverStoragePath(fixture.dataRoot, 'nanohost'), {
       fileMustExist: true,
@@ -1224,7 +1224,7 @@ describe('cancelled-admission checkpoint cleanup preservation', () => {
     const requestId = '0190f4c8-0000-7000-8000-000000001004';
     writeStartFailureLease(fixture.coreDb, { ...identity, requestId });
     await writeFailedCheckpoint(fixture.workspaceDb, { ...identity, requestId });
-    const sessionId = testEntityId('as', `as_${identity.turnId}`);
+    const sessionId = testEntityId('launch', `as_${identity.turnId}`);
     const other = await fixture.store.createTurn(
       fixture.workspaceId,
       fixture.threadId,

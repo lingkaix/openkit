@@ -22,7 +22,7 @@ const digest = 'a'.repeat(64);
 const sessionOpen = {
   adapterId: 'pi',
   bindingCompatibilityKey: digest,
-  launchId: 'as_00000000-0000-7b98-8803-ea4242ad797b',
+  launchId: 'launch_00000000-0000-7b98-8803-ea4242ad797b',
   harnessHandleId: 'asrb_1',
   capabilityLoopbackCredential: credential('c'),
   effectiveSetupGeneration: 1,
@@ -33,12 +33,12 @@ const sessionOpen = {
 };
 
 const turnStart = {
-  aepRef: '/openkit/sessions/as_00000000-0000-7b98-8803-ea4242ad797b/config/package.json',
-  launchId: 'as_00000000-0000-7b98-8803-ea4242ad797b',
+  aepRef: '/openkit/sessions/launch_00000000-0000-7b98-8803-ea4242ad797b/config/package.json',
+  launchId: 'launch_00000000-0000-7b98-8803-ea4242ad797b',
   harnessHandleId: 'asrb_1',
   capabilityToken: credential('c'),
   contextPackageId: 'ctxpkg_tu_1',
-  contextRef: '/openkit/sessions/as_00000000-0000-7b98-8803-ea4242ad797b/context',
+  contextRef: '/openkit/sessions/launch_00000000-0000-7b98-8803-ea4242ad797b/context',
   deadline: '2026-09-30T00:00:00.000Z',
   inferenceToken: credential('i'),
   leaseId: 'lease_1',
@@ -71,7 +71,7 @@ describe('staged Worker Shim poll codecs', () => {
     adapterId: 'pi',
     launchId: sessionOpen.launchId,
     workSlotRef: 'slot-1',
-    resume: { locator: 'as_00000000-0000-700c-ad9c-2f2b80087807', digest },
+    resume: { locator: 'launch_00000000-0000-700c-ad9c-2f2b80087807', digest },
   };
   const steer = { ...key, ...target, operationId: 'steer-1', inputRef: 'steer-ref-1' };
   const input = { ...key, ...target, inputRef: 'input-ref-1', routeGrant: 'grant-ref-1' };
@@ -347,15 +347,15 @@ describe('private Harness command bodies', () => {
     expect(
       schema.safeParse({
         ...sessionOpen,
-        resume: { digest, locator: 'as_00000000-0000-700c-ad9c-2f2b80087807' },
+        resume: { digest, locator: 'launch_00000000-0000-700c-ad9c-2f2b80087807' },
       }).success
     ).toBe(true);
     const { resume: _resume, ...withoutResume } = sessionOpen;
     expect(schema.safeParse(withoutResume).success).toBe(false);
     for (const resume of [
-      { locator: 'as_00000000-0000-700c-ad9c-2f2b80087807' },
-      { digest, locator: 'as_00000000-0000-700c-ad9c-2f2b80087807', path: '/sandbox' },
-      { digest: 'A'.repeat(64), locator: 'as_00000000-0000-700c-ad9c-2f2b80087807' },
+      { locator: 'launch_00000000-0000-700c-ad9c-2f2b80087807' },
+      { digest, locator: 'launch_00000000-0000-700c-ad9c-2f2b80087807', path: '/sandbox' },
+      { digest: 'A'.repeat(64), locator: 'launch_00000000-0000-700c-ad9c-2f2b80087807' },
       { digest, locator: '' },
     ]) {
       expect(schema.safeParse({ ...sessionOpen, resume }).success).toBe(false);
@@ -462,7 +462,7 @@ describe('private Harness command bodies', () => {
 
   it('accepts only the interrupt purpose', () => {
     const body = {
-      launchId: 'as_00000000-0000-7b98-8803-ea4242ad797b',
+      launchId: 'launch_00000000-0000-7b98-8803-ea4242ad797b',
       harnessHandleId: 'asrb_1',
       leaseId: 'lease_1',
       purpose: 'interrupt',
@@ -732,7 +732,7 @@ describe('exact Harness effect instructions', () => {
   it('refuses additions and unowned authority before forwarding', () => {
     const schema = HarnessQueuedCommandBodySchemas['session.inspect'];
     const core = {
-      launchId: 'as_00000000-0000-7b98-8803-ea4242ad797b',
+      launchId: 'launch_00000000-0000-7b98-8803-ea4242ad797b',
       harnessHandleId: 'asrb_1',
     };
     expect(schema.safeParse({ ...core, note: 'ignored' }).success).toBe(false);

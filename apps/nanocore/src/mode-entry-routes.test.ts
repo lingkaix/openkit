@@ -840,7 +840,7 @@ describe('conversation.submit worker storage choice', () => {
       threadId: thread.id,
       agentId: workerSetup.manifest.id,
       principalId: ensureLocalUser(coreDb!),
-      launchId: 'as_00000000-0000-713e-88a7-b182503728ab',
+      launchId: 'launch_00000000-0000-713e-88a7-b182503728ab',
     });
     const app = createApp({
       coreDb: coreDb!,
@@ -3346,7 +3346,7 @@ describe('route B queued Task receipts', () => {
                     checkpoint.workspaceId,
                     checkpoint.threadId,
                     admittedId,
-                    'as_00000000-0000-7000-8000-000000000001',
+                    'launch_00000000-0000-7000-8000-000000000001',
                     'aep_00000000-0000-7000-8000-000000000001',
                     requestId,
                     'heartbeat',

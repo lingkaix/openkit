@@ -79,7 +79,7 @@ it('rolls back the Factory idle receipt and completion together on a late SQL re
       ]),
     });
     const attemptId = testEntityId('attempt', 'factory-idle-atomic-rollback');
-    const launchId = testEntityId('as', 'factory-idle-atomic-rollback');
+    const launchId = testEntityId('launch', 'factory-idle-atomic-rollback');
     const turnInput = 'Complete original work before an idle capture.';
     const entry = await createTestQueueEntry(coreDb, {
       backendId: 'nanohost',
@@ -242,7 +242,7 @@ it('rolls back the Factory idle receipt and completion together on a late SQL re
         }
       });
     try {
-      const nextLaunchId = testEntityId('as', 'factory-idle-capture-successor');
+      const nextLaunchId = testEntityId('launch', 'factory-idle-capture-successor');
       await expect(
         native.admitTurn(nextEntry, {
           attemptId: testEntityId('attempt', 'factory-idle-capture-successor'),

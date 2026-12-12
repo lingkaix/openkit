@@ -134,7 +134,7 @@ async function liveFixture(runtime: { adapter: string; version: string }) {
     undefined,
     { turnId, status: 'pending', agentId: f.manifest.id, executorKind: 'worker' }
   );
-  const launchId = allocateEntityId('as');
+  const launchId = allocateEntityId('launch');
   admitted = await native.admitTurn(entry, {
     attemptId: testEntityId('attempt', `catalog-${turnId}`),
     launchId,
@@ -170,7 +170,7 @@ describe('Conversation target live-steer availability', () => {
         threadId: thread.id,
         agentId: f.manifest.id,
         principalId: f.userId,
-        launchId: allocateEntityId('as'),
+        launchId: allocateEntityId('launch'),
       });
     }
     for (const thread of threads) {
@@ -185,7 +185,9 @@ describe('Conversation target live-steer availability', () => {
       });
       expect(workers[0]!.steerUnavailableReason).toEqual(expect.any(String));
       expect(f.store.listThreadTurns(DEMO_WORKSPACE_ID, thread.id)).toEqual(before);
-      expect(JSON.stringify(result)).not.toContain('as_');
+      expect(JSON.stringify(result)).not.toMatch(
+        /launch_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}/
+      );
     }
     const unclaimed = await f.store.createThread(DEMO_WORKSPACE_ID, 'No participant');
     expect(

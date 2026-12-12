@@ -143,7 +143,7 @@ async function fixture(
   const targetPath = `/sandbox/${randomUUID()}/${randomUUID()}`;
   const referenceId = testEntityId('vault', randomUUID());
   const grantId = testEntityId('grant', randomUUID());
-  const launchId = testEntityId('as', randomUUID());
+  const launchId = testEntityId('launch', randomUUID());
   const vault = createVaultUnlockState({
     backendKind: 'encrypted-file',
     storeDir: join(root, 'vault'),
@@ -173,7 +173,7 @@ async function fixture(
     vaultReferenceId: referenceId,
     ownerScope,
     ...(ownerScope === 'workspace' ? { workspaceId: DEMO_WORKSPACE_ID } : {}),
-    lifetime: 'agent-session',
+    lifetime: 'launch',
     targetLaunchId: launchId,
     allowedInjectionPaths,
   });
@@ -1863,13 +1863,13 @@ describe('credential carrier slice 1: Core acceptance', () => {
         });
         expect(storage).toBeNull();
       }
-      const nextLaunchId = testEntityId('as', randomUUID());
+      const nextLaunchId = testEntityId('launch', randomUUID());
       const nextGrantId = testEntityId('grant', randomUUID());
       await createVaultGrant(f.coreDb, {
         grantId: nextGrantId,
         vaultReferenceId: f.referenceId,
         ownerScope: 'server',
-        lifetime: 'agent-session',
+        lifetime: 'launch',
         targetLaunchId: nextLaunchId,
         allowedInjectionPaths: ['runtime-file'],
       });
@@ -2128,7 +2128,7 @@ it.each(['other', 'empty', 'vault'] as const)(
     const userId = ensureLocalUser(coreDb);
     const store = await createDemoStore({ dataRoot: root });
     recordWorkspaceOwnerMembership({ coreDb, ownerUserId: userId, workspaceId: DEMO_WORKSPACE_ID });
-    const launchId = testEntityId('as', randomUUID());
+    const launchId = testEntityId('launch', randomUUID());
     const referenceId = testEntityId('vault', randomUUID());
     const grantId = testEntityId('grant', randomUUID());
     const vault = createVaultUnlockState({
@@ -2172,7 +2172,7 @@ it.each(['other', 'empty', 'vault'] as const)(
         ownerScope: 'server',
         targetAgentId: setup.manifest.id,
         targetLaunchId: launchId,
-        lifetime: 'agent-session',
+        lifetime: 'launch',
         allowedInjectionPaths: ['runtime-token'],
       });
       const readRuntimeConfig = () =>

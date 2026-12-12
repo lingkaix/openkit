@@ -1103,7 +1103,7 @@ export function assertVaultUseIdentifiers(record: CreateVaultUseRecordInput): vo
       [
         ['ws', record.workspaceId],
         ['grant', record.grantId],
-        ['as', record.launchId],
+        ['launch', record.launchId],
         ['cap', record.capabilityCallId],
         ['aud', record.auditEventId],
       ] as const
@@ -1695,7 +1695,7 @@ export const grantFields = {
   targetLaunchId: optionalString,
   targetCapabilityId: optionalString,
   allowedInjectionPaths: z.array(z.string()),
-  lifetime: z.enum(['capability-call', 'turn', 'agent-session', 'workspace', 'server']),
+  lifetime: z.enum(['capability-call', 'turn', 'launch', 'workspace', 'server']),
   policyDecisionId: optionalString,
   approvalId: optionalString,
   expiresAt: optionalString,

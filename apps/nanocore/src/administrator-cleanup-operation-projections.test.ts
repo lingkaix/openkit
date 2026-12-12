@@ -267,7 +267,7 @@ function attempt(coreDb: CoreDb, label = 'attempt_cleanup_operation') {
   return recordTestExecutionAttempt(coreDb, {
     entry,
     attemptId: id,
-    launchId: testEntityId('as', `session_${id}`),
+    launchId: testEntityId('launch', `session_${id}`),
     inputRef: `package_${id}`,
     bindingRef: `binding_${id}`,
     sessionCompatibilityKey: 'b'.repeat(64),
@@ -882,7 +882,7 @@ it.each([
     case 'conflicting lineage':
       f.coreDb.sqlite
         .prepare('UPDATE scheduler_execution_attempts SET launch_id=? WHERE attempt_id=?')
-        .run(testEntityId('as', 'unrelated-predecessor'), predecessor.attemptId);
+        .run(testEntityId('launch', 'unrelated-predecessor'), predecessor.attemptId);
       break;
     case 'conflicting predecessor binding':
     case 'conflicting successor binding':

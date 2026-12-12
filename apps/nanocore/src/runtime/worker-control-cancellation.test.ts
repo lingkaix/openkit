@@ -104,7 +104,7 @@ async function createFixture() {
     await resolveAgentEnvironmentPackage({
       captureCoverage: store.getTurnCaptureCoverage(turn.id)!,
       agentSetup: createTestAgentSetup(),
-      launchId: testEntityId('as', 'as_cancellation'),
+      launchId: testEntityId('launch', 'as_cancellation'),
       backend: { kind: 'openshell' },
       createdAt: new Date(Date.parse(now) - 6_000).toISOString(),
       requestId: 'req_cancellation',

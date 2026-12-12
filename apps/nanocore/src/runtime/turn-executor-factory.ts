@@ -10823,7 +10823,7 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
     if (attachment.harnessCompatibilityKey !== nanoHostHarnessCompatibilityKey(retainedSnapshot))
       reject('package-binding-lineage/harness-key');
     if (attachment.bindingCompatibilityKey !== nanoHostBindingCompatibilityKey(retainedSnapshot))
-      reject('package-binding-lineage/agent-session-key');
+      reject('package-binding-lineage/binding-compatibility-key');
     if (attachment.sandboxCompatibilityKey !== nanoHostSandboxCompatibilityKey(retainedSnapshot))
       reject('package-binding-lineage/sandbox-key');
     if (!isDeepStrictEqual(scope.triggerActor, admission.triggerActor))
@@ -10835,13 +10835,13 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
       reject('package-binding-lineage/anchor-workspace');
     if (anchor.threadId !== scope.threadId) reject('package-binding-lineage/anchor-thread');
     if (anchor.turnId !== scope.turnId) reject('package-binding-lineage/anchor-turn');
-    if (anchor.launchId !== scope.launchId) reject('package-binding-lineage/anchor-agent-session');
+    if (anchor.launchId !== scope.launchId) reject('package-binding-lineage/anchor-launch');
     if (anchor.packageSnapshotId !== environmentPackage.snapshotId)
       reject('package-binding-lineage/anchor-snapshot');
     if (lease.workspaceId !== scope.workspaceId) reject('package-binding-lineage/lease-workspace');
     if (lease.threadId !== scope.threadId) reject('package-binding-lineage/lease-thread');
     if (lease.turnId !== scope.turnId) reject('package-binding-lineage/lease-turn');
-    if (lease.launchId !== scope.launchId) reject('package-binding-lineage/lease-agent-session');
+    if (lease.launchId !== scope.launchId) reject('package-binding-lineage/lease-launch');
     if (lease.inputRef !== environmentPackage.snapshotId)
       reject('package-binding-lineage/lease-snapshot');
     if (lease.bindingRef !== anchor.sandboxBindingRef)

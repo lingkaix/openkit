@@ -195,7 +195,7 @@ async function createRestorableWorkerControlFixture(
       agentSetup,
       coreDb,
       readNanoHostEnvironment: nanoHost.storage.owner.read,
-      launchId: 'as_00000000-0000-71b5-9df2-90c10d27f16c',
+      launchId: 'launch_00000000-0000-71b5-9df2-90c10d27f16c',
       backend: {
         kind: 'openshell',
       },
@@ -438,7 +438,7 @@ describe('worker control gateway restart hydration', () => {
   it('fails closed when the durable AEP snapshot is missing or mismatched', async () => {
     for (const options of [
       { recordSnapshot: false },
-      { attemptLaunchId: 'as_00000000-0000-7862-ab63-7b3f305baefa' },
+      { attemptLaunchId: 'launch_00000000-0000-7862-ab63-7b3f305baefa' },
       { admissionRequestId: 'req_wrong_owner' },
       {
         admissionTriggerActor: {
@@ -593,7 +593,7 @@ async function createClosedPredecessorFixture(
       environmentPackage: await resolvePackage(
         DEMO_WORKSPACE_ID,
         predecessorThread.id,
-        testEntityId('as', 'restore-isolation-predecessor'),
+        testEntityId('launch', 'restore-isolation-predecessor'),
         'req_isolation_predecessor'
       ),
       tokens: ['D', 'E', 'F'].map((letter) => letter.repeat(43)),
@@ -603,7 +603,7 @@ async function createClosedPredecessorFixture(
       environmentPackage: await resolvePackage(
         healthyWorkspace.id,
         healthyThread.id,
-        testEntityId('as', 'restore-isolation-healthy'),
+        testEntityId('launch', 'restore-isolation-healthy'),
         'req_isolation_healthy'
       ),
       tokens: ['G', 'H', 'I'].map((letter) => letter.repeat(43)),
@@ -756,7 +756,7 @@ async function createClosedPredecessorFixture(
   const newSession = await resolvePackage(
     healthyWorkspace.id,
     newSessionThread.id,
-    testEntityId('as', 'restore-isolation-new-session'),
+    testEntityId('launch', 'restore-isolation-new-session'),
     'req_isolation_new_session'
   );
   return {

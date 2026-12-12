@@ -1962,7 +1962,7 @@ describe('HP19 orphaned Administration conversation recovery', () => {
       null,
       { agentId: 'assistant', status: 'pending', executorKind: 'worker' }
     );
-    admitTestWorkerTurn(f.store, sessionBoundTurn, allocateEntityId('as'));
+    admitTestWorkerTurn(f.store, sessionBoundTurn, allocateEntityId('launch'));
 
     // Unidentified / security role without stock producer.
     const securityRoleThread = await mkAdminThread('Unidentified role');

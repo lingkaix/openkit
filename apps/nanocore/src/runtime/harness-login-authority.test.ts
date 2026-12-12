@@ -133,7 +133,7 @@ async function fixture(
       requestId: randomUUID(),
       now: () => timestamp,
     });
-    const previousSessionId = allocateEntityId('as');
+    const previousSessionId = allocateEntityId('launch');
     const previous = recordTestExecutionAttempt(coreDb, {
       entry: previousEntry,
       attemptId: allocateEntityId('attempt'),
@@ -163,7 +163,7 @@ async function fixture(
     id: userId,
   });
   await store.updateTurn(turn.id, { agentId: 'agent_codex_host' });
-  const launchId = allocateEntityId('as');
+  const launchId = allocateEntityId('launch');
   const sandboxBindingRef = residentOrigin ?? `sandbox-binding:${randomUUID()}`;
   const attemptBindingRef =
     placement === 'shared-resident' ? `sandbox-binding:${randomUUID()}` : sandboxBindingRef;
@@ -701,7 +701,7 @@ describe('private Harness Login request authentication', () => {
         workspaceId: allocateEntityId('ws'),
         threadId: allocateEntityId('th'),
         turnId: allocateEntityId('tu'),
-        launchId: allocateEntityId('as'),
+        launchId: allocateEntityId('launch'),
         packageSnapshotId: `aepsnap_foreign_${randomUUID()}`,
         harnessHandleId: `foreign-binding:${randomUUID()}`,
         leaseId: allocateEntityId('attempt'),

@@ -12,7 +12,7 @@ const SYSTEM_PROMPT_DIGEST = `sha256:${'a'.repeat(64)}`;
 function usageCall() {
   return {
     agentId: 'assistant',
-    launchId: 'as_00000000-0000-78be-889a-02eee50dd060',
+    launchId: 'launch_00000000-0000-78be-889a-02eee50dd060',
     capabilityId: 'llm.chat_completions',
     completedAt: '2026-09-21T00:00:01.000Z',
     errorCode: null,

@@ -32,7 +32,7 @@ it.each([true, false, undefined])(
         ...(externallyInfluenced === undefined ? {} : { externallyInfluenced }),
         agentAdmission: { threadId, scopeKind: 'chat', scopeRef: threadId, originalKey: key },
       });
-      const run = admitTestThreadRun(db, threadId, turn.id, testEntityId('as', key), {
+      const run = admitTestThreadRun(db, threadId, turn.id, testEntityId('launch', key), {
         environmentPackageSnapshotId: key,
         retainedStorage: {
           storageRef: 'wst_00000000-0000-7ac8-9f6c-13552db6aa87',

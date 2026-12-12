@@ -1664,7 +1664,7 @@ describe('OpenAI-compatible agent gateway', () => {
           metadata: {
             openkit: {
               agentId: 'assistant',
-              launchId: testEntityId('as', 'session_1'),
+              launchId: testEntityId('launch', 'session_1'),
               itemId: testEntityId('it', 'item_1'),
               requestId: '11111111-1111-4111-8111-111111111111',
               sourceIds: ['repo_default'],
@@ -1707,7 +1707,7 @@ describe('OpenAI-compatible agent gateway', () => {
 
         expect(call).toMatchObject({
           agent_id: 'assistant',
-          launch_id: testEntityId('as', 'session_1'),
+          launch_id: testEntityId('launch', 'session_1'),
           capability_id: 'llm.chat_completions',
           family: 'llm',
           item_id: testEntityId('it', 'item_1'),

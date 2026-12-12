@@ -20,7 +20,7 @@ const userId = 'usr_00000000-0000-7000-8000-000000000001';
 const workspaceId = 'ws_00000000-0000-7000-8000-000000000001';
 const threadId = 'th_00000000-0000-7000-8000-000000000001';
 const turnId = 'tu_00000000-0000-7000-8000-000000000001';
-const launchId = 'as_00000000-0000-7000-8000-000000000001';
+const launchId = 'launch_00000000-0000-7000-8000-000000000001';
 
 /** Trusted public entry context; no operation is admitted or executed in this file. */
 const publicContext: AdmittedOperationContext = {

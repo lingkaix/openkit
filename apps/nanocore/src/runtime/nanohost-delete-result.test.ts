@@ -228,7 +228,7 @@ async function createFixture(options?: {
   recordTestExecutionAttempt(coreDb, {
     entry,
     attemptId: testEntityId('attempt', 'lease_backend_session'),
-    launchId: 'as_00000000-0000-741c-b104-26abc3a228bc',
+    launchId: 'launch_00000000-0000-741c-b104-26abc3a228bc',
     inputRef: 'aepsnap_backend_session',
     bindingRef: 'lease-binding:lease_backend_session',
     sessionCompatibilityKey: 'fixture-compatibility',
@@ -248,7 +248,7 @@ async function createFixture(options?: {
     backendLineage: { kind: 'reference', imageRef: 'worker:test' },
     backendVersion: '0.0.99',
     identity: {
-      launchId: 'as_00000000-0000-741c-b104-26abc3a228bc',
+      launchId: 'launch_00000000-0000-741c-b104-26abc3a228bc',
       backendKind: 'openshell',
       backendSessionId,
       deploymentId: target.deploymentId,

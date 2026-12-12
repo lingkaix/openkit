@@ -680,7 +680,7 @@ describe('action center app API', () => {
         stage: 'running_worker',
         threadId: thread.id,
         turnId: approvalTurn.id,
-        workerSessionId: 'as_00000000-0000-7000-8a26-1372601b80b6',
+        workerSessionId: 'launch_00000000-0000-7000-8a26-1372601b80b6',
         workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
       });
     } finally {
@@ -1624,7 +1624,7 @@ describe('action center app API', () => {
           'ws_00000000-0000-7000-8000-000000000001',
           thread.id,
           turn.id,
-          'as_00000000-0000-7f2d-8645-219af3a982a2',
+          'launch_00000000-0000-7f2d-8645-219af3a982a2',
           'pkg_rejected',
           'req_rejected',
           '/api/worker-control/events/append',
@@ -1655,7 +1655,7 @@ describe('action center app API', () => {
       const attempt = recordTestExecutionAttempt(coreDb, {
         entry,
         attemptId: 'attempt_00000000-0000-7fc1-bf4d-d1a128657cd8',
-        launchId: 'as_00000000-0000-7f85-a231-397f40994baa',
+        launchId: 'launch_00000000-0000-7f85-a231-397f40994baa',
         inputRef: 'pkg_orphan',
         bindingRef: 'binding_action_center',
         operationId: 'operation_action_center',
@@ -1691,7 +1691,9 @@ describe('action center app API', () => {
         },
         actions: [expect.objectContaining({ kind: 'open_thread' })],
       });
-      expect(JSON.stringify(rejection)).not.toContain('as_00000000-0000-7f2d-8645-219af3a982a2');
+      expect(JSON.stringify(rejection)).not.toContain(
+        'launch_00000000-0000-7f2d-8645-219af3a982a2'
+      );
       expect(rejection?.source).not.toHaveProperty('launchId');
 
       const orphan = byId.get('execution-attempt:attempt_00000000-0000-7fc1-bf4d-d1a128657cd8');
@@ -1709,7 +1711,7 @@ describe('action center app API', () => {
         },
         actions: [expect.objectContaining({ kind: 'open_thread' })],
       });
-      expect(JSON.stringify(orphan)).not.toContain('as_00000000-0000-7f85-a231-397f40994baa');
+      expect(JSON.stringify(orphan)).not.toContain('launch_00000000-0000-7f85-a231-397f40994baa');
       expect(orphan?.source).not.toHaveProperty('launchId');
 
       await shutdownControlStoreWorkerClient();
@@ -2595,7 +2597,7 @@ describe('action center app API', () => {
           taskId: null,
           stage: 'running_worker',
           iteration: 1,
-          workerSessionId: testEntityId('as', 'produced_attention_session'),
+          workerSessionId: testEntityId('launch', 'produced_attention_session'),
           contextDigest: null,
           contextAssembly: null,
           stopReason: null,

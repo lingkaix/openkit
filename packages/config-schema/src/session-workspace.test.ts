@@ -21,7 +21,7 @@ function packageFixture(overrides: Record<string, unknown> = {}) {
     packageId: 'aepkg_demo',
     snapshotId: 'aepsnap_demo',
     scope: {
-      launchId: 'as_00000000-0000-7860-9e37-d1a60b30c856',
+      launchId: 'launch_00000000-0000-7860-9e37-d1a60b30c856',
       threadId: 'th_00000000-0000-7000-8000-000000000001',
       turnId: 'tu_00000000-0000-77e3-bfde-66477d556f64',
     },
@@ -167,8 +167,8 @@ describe('session workspace layout schema', () => {
 
   it('keeps generated output slots private to each admitted AgentSession', () => {
     for (const launchId of [
-      'as_00000000-0000-75c4-8f9b-15087ed5df6e',
-      'as_00000000-0000-7740-893b-01cca0bea5fd',
+      'launch_00000000-0000-75c4-8f9b-15087ed5df6e',
+      'launch_00000000-0000-7740-893b-01cca0bea5fd',
     ]) {
       const planned = planSessionWorkspaceMaterialization({
         environmentPackage: packageFixture({
@@ -187,8 +187,8 @@ describe('session workspace layout schema', () => {
 
   it('binds Context slots to distinct admitted AgentSessions', () => {
     const roots = [
-      'as_00000000-0000-75c4-8f9b-15087ed5df6e',
-      'as_00000000-0000-7740-893b-01cca0bea5fd',
+      'launch_00000000-0000-75c4-8f9b-15087ed5df6e',
+      'launch_00000000-0000-7740-893b-01cca0bea5fd',
     ].map((launchId) => {
       const planned = planSessionWorkspaceMaterialization({
         environmentPackage: packageFixture({
@@ -205,7 +205,7 @@ describe('session workspace layout schema', () => {
       return planned.layout.control.contextRoot;
     });
     expect(new Set(roots).size).toBe(2);
-    for (const launchId of ['../as_00000000-0000-75c4-8f9b-15087ed5df6e', 'as:a', 'as?a', '']) {
+    for (const launchId of ['../launch_00000000-0000-75c4-8f9b-15087ed5df6e', 'as:a', 'as?a', '']) {
       expect(() =>
         planSessionWorkspaceMaterialization({
           environmentPackage: packageFixture({
@@ -382,7 +382,7 @@ describe('session workspace planner', () => {
                 pathRef:
                   'threads/th_00000000-0000-7000-8000-000000000001/turns/tu_00000000-0000-77e3-bfde-66477d556f64/context-package',
               },
-              target: '/openkit/sessions/as_00000000-0000-7860-9e37-d1a60b30c856/context',
+              target: '/openkit/sessions/launch_00000000-0000-7860-9e37-d1a60b30c856/context',
             },
           ],
           outputs: [],
@@ -482,7 +482,7 @@ describe('session workspace planner', () => {
         pathRef:
           'threads/th_00000000-0000-7000-8000-000000000001/turns/tu_00000000-0000-77e3-bfde-66477d556f64/context-package',
       },
-      target: '/openkit/sessions/as_00000000-0000-7860-9e37-d1a60b30c856/context',
+      target: '/openkit/sessions/launch_00000000-0000-7860-9e37-d1a60b30c856/context',
       ...change,
     };
     const planned = planSessionWorkspaceMaterialization({
@@ -603,7 +603,7 @@ describe('session workspace planner', () => {
         environmentPackage: packageFixture({ policy }),
       });
       const existingSession = {
-        launchId: 'as_00000000-0000-754f-9277-4058a2a883d1',
+        launchId: 'launch_00000000-0000-754f-9277-4058a2a883d1',
         compatibilityKey: initial.compatibilityKey.digest,
         status: 'idle' as const,
       };
@@ -660,7 +660,7 @@ describe('session workspace planner', () => {
     const reusable = planSessionWorkspaceMaterialization({
       environmentPackage: packageFixture(),
       existingSession: {
-        launchId: 'as_00000000-0000-754f-9277-4058a2a883d1',
+        launchId: 'launch_00000000-0000-754f-9277-4058a2a883d1',
         compatibilityKey: planned.compatibilityKey.digest,
         status: 'idle',
       },
@@ -668,7 +668,7 @@ describe('session workspace planner', () => {
     const replacement = planSessionWorkspaceMaterialization({
       environmentPackage: packageFixture({ policy: { snapshotId: 'policy_2' } }),
       existingSession: {
-        launchId: 'as_00000000-0000-754f-9277-4058a2a883d1',
+        launchId: 'launch_00000000-0000-754f-9277-4058a2a883d1',
         compatibilityKey: planned.compatibilityKey.digest,
         status: 'idle',
       },
@@ -676,7 +676,7 @@ describe('session workspace planner', () => {
 
     expect(reusable.decision).toEqual({
       kind: 'reuse',
-      launchId: 'as_00000000-0000-754f-9277-4058a2a883d1',
+      launchId: 'launch_00000000-0000-754f-9277-4058a2a883d1',
     });
     expect(replacement.decision).toEqual({
       kind: 'replace',

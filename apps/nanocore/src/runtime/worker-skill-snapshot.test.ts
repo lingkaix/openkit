@@ -115,7 +115,7 @@ describe('exact retained Worker Skill delivery', () => {
     coreDb = openCoreDb(mkdtempSync(join(tmpdir(), 'openkit-exact-worker-skill-')));
     applyMigrations(coreDb);
     userId = ensureLocalUser(coreDb);
-    launchId = allocateEntityId('as');
+    launchId = allocateEntityId('launch');
     const demo = createDemoWorkspaceForUser(userId);
     store = await createDemoStore({ dataRoot: coreDb.dataRoot }, userId);
     turn = await store.createTurn(demo.workspace.id, demo.thread.id, 'Use exact retained Skill', {
@@ -563,7 +563,7 @@ describe('exact retained Worker Skill delivery', () => {
     await expect(
       executor.prepareLaunchForTurn(store, {
         agentSetup,
-        freshLaunchId: allocateEntityId('as'),
+        freshLaunchId: allocateEntityId('launch'),
         requestId: null,
         turn,
         turnInput: 'Use exact retained Skill',

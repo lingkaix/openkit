@@ -435,7 +435,7 @@ describe('turn event routes', () => {
       null,
       { status: 'pending', executorKind: 'worker', agentId: 'agent_codex_host' }
     );
-    const launchId = 'as_00000000-0000-7271-8ba3-bea82b217022';
+    const launchId = 'launch_00000000-0000-7271-8ba3-bea82b217022';
     const hiddenTurn = admitTestWorkerTurn(store, turn, launchId);
     store.emitTurnEvent(
       turn.id,

@@ -571,7 +571,7 @@ async function preparedMaterial(
     executorKind: 'worker',
     agentId: agentSetup.manifest.id,
   });
-  const launchId = allocateEntityId('as');
+  const launchId = allocateEntityId('launch');
   const timestamp = queued.startedAt!;
   const now = () => timestamp;
   const target = await transitionTestNativeRuntimeTargetFields('allocate', f.coreDb, {

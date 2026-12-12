@@ -67,7 +67,7 @@ it.each(['before commit', 'after commit'] as const)(
       const predecessor = recordTestExecutionAttempt(db, {
         entry: enqueue('release-predecessor'),
         attemptId: testEntityId('attempt', 'release-predecessor'),
-        launchId: testEntityId('as', 'release-predecessor'),
+        launchId: testEntityId('launch', 'release-predecessor'),
         bindingRef: 'release-binding',
         inputRef: 'release-input',
         operationId: 'release-submission',

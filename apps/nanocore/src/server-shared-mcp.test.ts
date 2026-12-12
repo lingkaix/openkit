@@ -279,7 +279,7 @@ async function fixture() {
     const pkg = await resolveAgentEnvironmentPackage({
       coreDb,
       agentSetup: setup,
-      launchId: testEntityId('as', `shared-mcp-${turn.id}`),
+      launchId: testEntityId('launch', `shared-mcp-${turn.id}`),
       backend: { kind: 'openshell' },
       captureCoverage: { scope: 'server', value: 'off' },
       readNanoHostEnvironment: nanoHostStorage.value.owner.read,

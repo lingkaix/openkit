@@ -111,7 +111,7 @@ it.each(faults)('holds %s and dispatches the healthy FIFO sibling', async (hold)
     const heldAttempt = recordTestExecutionAttempt(coreDb, {
       entry: held,
       attemptId: allocateEntityId('attempt'),
-      launchId: allocateEntityId('as'),
+      launchId: allocateEntityId('launch'),
       inputRef: 'scope-held-input',
       bindingRef: 'scope-held-binding',
       sessionCompatibilityKey: 'scope-held-compatible',
@@ -160,7 +160,7 @@ it.each(faults)('holds %s and dispatches the healthy FIFO sibling', async (hold)
           faultOriginalInput(true);
           deletedAfterClaim = true;
         }
-        return allocateEntityId('as');
+        return allocateEntityId('launch');
       },
       coreDb,
       store,

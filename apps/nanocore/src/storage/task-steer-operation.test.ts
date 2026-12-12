@@ -40,7 +40,7 @@ async function fixture(terminal = false, pending = false) {
     null,
     terminal ? {} : { status: 'pending', agentId: 'codex-worker', executorKind: 'worker' }
   );
-  const launchId = allocateEntityId('as');
+  const launchId = allocateEntityId('launch');
   const timestamp = new Date().toISOString();
   if (terminal) await store.updateTurn(turn.id, { status: 'completed', completedAt: timestamp });
   else if (!pending) {

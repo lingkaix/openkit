@@ -203,7 +203,7 @@ describe('real native child environment through Harness', () => {
       try {
         expect(
           (
-            await open('as_00000000-0000-78a2-b06c-d417ea60c9b7', {
+            await open('launch_00000000-0000-78a2-b06c-d417ea60c9b7', {
               N_ENV_PUBLIC: 'hello',
               N_ENV_EMPTY: '',
               OPENCODE_BENIGN_SETTING: 'yes',
@@ -230,7 +230,7 @@ describe('real native child environment through Harness', () => {
             language: null,
           });
         const siblingStart = children.length;
-        expect((await open('as_00000000-0000-7ab7-b38f-79a3e328c12f', {})).disposition).toBe(
+        expect((await open('launch_00000000-0000-7ab7-b38f-79a3e328c12f', {})).disposition).toBe(
           'succeeded'
         );
         const sibling = children
@@ -258,8 +258,8 @@ describe('real native child environment through Harness', () => {
         expect(Object.hasOwn(harnessEnvironment, 'N_ENV_PUBLIC')).toBe(false);
         expect(process.env.N_ENV_PUBLIC).toBeUndefined();
       } finally {
-        await send('session.close', selector('as_00000000-0000-78a2-b06c-d417ea60c9b7'));
-        await send('session.close', selector('as_00000000-0000-7ab7-b38f-79a3e328c12f'));
+        await send('session.close', selector('launch_00000000-0000-78a2-b06c-d417ea60c9b7'));
+        await send('session.close', selector('launch_00000000-0000-7ab7-b38f-79a3e328c12f'));
         await rm(root, { recursive: true, force: true });
       }
     },

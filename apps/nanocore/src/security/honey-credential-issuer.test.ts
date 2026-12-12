@@ -57,7 +57,7 @@ it('issues a zero-grant ordinary inbound identity for the exact selected native 
   const userId = await ensureLocalUser(coreDb);
   const store = await createDemoStore({ dataRoot });
   recordWorkspaceOwnerMembership({ coreDb, ownerUserId: userId, workspaceId: DEMO_WORKSPACE_ID });
-  const launchId = allocateEntityId('as');
+  const launchId = allocateEntityId('launch');
   const grantId = allocateEntityId('grant');
   const referenceId = allocateEntityId('vault');
   const targetPath = `/sandbox/${randomUUID()}/inbound`;
@@ -97,7 +97,7 @@ it('issues a zero-grant ordinary inbound identity for the exact selected native 
       ownerScope: 'server',
       targetAgentId: setup.manifest.id,
       targetLaunchId: launchId,
-      lifetime: 'agent-session',
+      lifetime: 'launch',
       allowedInjectionPaths: ['runtime-file'],
       expiresAt,
     });

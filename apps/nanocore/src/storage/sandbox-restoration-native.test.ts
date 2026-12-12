@@ -70,7 +70,7 @@ async function fixture(capture = false, drain = true, idle = false) {
   const workspaceId = testEntityId('ws', 'restore-workspace');
   const threadId = testEntityId('th', 'restore-thread');
   const turnId = testEntityId('tu', 'restore-turn');
-  const launchId = testEntityId('as', 'restore-session');
+  const launchId = testEntityId('launch', 'restore-session');
   const attemptId = testEntityId('attempt', 'restore-attempt');
   recordWorkspaceOwnerMembership({ coreDb: db, workspaceId, ownerUserId });
   const target = await recordTestNativeRuntimeTarget(db, 'restore-target', {
@@ -237,7 +237,7 @@ async function fixture(capture = false, drain = true, idle = false) {
   });
   expect(closed).toMatchObject({ phase: 'closed', operationId: null, disposition: 'not_accepted' });
   const successorTurnId = testEntityId('tu', 'restore-successor-turn');
-  const successorLaunchId = testEntityId('as', 'restore-successor-session');
+  const successorLaunchId = testEntityId('launch', 'restore-successor-session');
   const successorAttemptId = testEntityId('attempt', 'restore-successor-attempt');
   const successorEntry = createSchedulerAdmissionEntry(db, {
     backendId: 'nanohost',
@@ -464,7 +464,7 @@ it.each(['sandbox', 'sessions'] as const)(
             changed === 'sessions'
               ? [
                   {
-                    launchId: testEntityId('as', 'stale-drain-session'),
+                    launchId: testEntityId('launch', 'stale-drain-session'),
                     harnessHandleId: 'stale-drain-binding',
                     harnessInstanceId: 'restore-harness',
                     harnessBindingRef: 'restore-harness-binding',
@@ -554,7 +554,7 @@ it('refuses whole-Sandbox drain when the successor attempt lacks its durable B09
   const ownerUserId = ensureLocalUser(f.db);
   const threadId = testEntityId('th', 'missing-b09-selection-thread');
   const turnId = testEntityId('tu', 'missing-b09-selection-turn');
-  const launchId = testEntityId('as', 'missing-b09-selection-session');
+  const launchId = testEntityId('launch', 'missing-b09-selection-session');
   const attemptId = testEntityId('attempt', 'missing-b09-selection-attempt');
   f.db.sqlite.pragma('query_only = OFF');
   const entry = createSchedulerAdmissionEntry(f.db, {

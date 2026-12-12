@@ -83,7 +83,7 @@ const source = {
   knowledgeBaseId: 'kb_00000000-0000-7000-8000-000000000003',
   intentItemId: 'it_00000000-0000-7142-be4d-40072e2d9c43',
   planItemId: 'it_00000000-0000-71d5-ae7d-8065ab8c1eac',
-  sessionId: 'as_00000000-0000-7d81-8a02-21a51fa74819',
+  sessionId: 'launch_00000000-0000-7d81-8a02-21a51fa74819',
   taskId: 'task_source',
   threadId: 'th_00000000-0000-76e4-9cab-bf0f18349249',
   turnId: 'tu_00000000-0000-72a5-8d51-50bb4c19b084',
@@ -452,7 +452,9 @@ async function createLineageExportInput(
         turnId: source.turnId,
         threadId: source.threadId,
         launchId:
-          missing === 'aep-session' ? 'as_00000000-0000-7fdd-8f71-4a23eb7a922b' : source.sessionId,
+          missing === 'aep-session'
+            ? 'launch_00000000-0000-7fdd-8f71-4a23eb7a922b'
+            : source.sessionId,
         agentId: environmentPackage.agent.agentId,
         packageId: environmentPackage.packageId,
         runtimeKind: environmentPackage.agent.runtimeKind,
@@ -504,7 +506,7 @@ async function createLineageExportInput(
         agentId: 'agent_codex_host',
         launchId:
           missing === 'usage-session'
-            ? 'as_00000000-0000-7fdd-8f71-4a23eb7a922b'
+            ? 'launch_00000000-0000-7fdd-8f71-4a23eb7a922b'
             : source.sessionId,
         sourceIds: [],
         category: 'runtime',
@@ -739,11 +741,11 @@ async function createLineageExportInput(
         targetAgentId: null,
         targetLaunchId:
           missing === 'vault-session'
-            ? 'as_00000000-0000-7fdd-8f71-4a23eb7a922b'
+            ? 'launch_00000000-0000-7fdd-8f71-4a23eb7a922b'
             : source.sessionId,
         targetCapabilityId: null,
         allowedInjectionPaths: [],
-        lifetime: 'agent-session',
+        lifetime: 'launch',
         policyDecisionId: null,
         approvalId: missing === 'vault-approval' ? 'apr_missing' : source.approvalId,
         status: 'active',

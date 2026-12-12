@@ -1328,7 +1328,7 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
     this.releaseTerminalScopes = options.releaseTerminalScopes;
     this.nanoHostHarnessWriter = options.nanoHostHarnessWriter;
     this.fileAdmission = options.fileAdmission;
-    this.createLaunchId = options.createLaunchId ?? (() => allocateEntityId('as'));
+    this.createLaunchId = options.createLaunchId ?? (() => allocateEntityId('launch'));
     this.now = options.now;
     this.resolveResidentWorkerStorageWorkSlotRef =
       options.resolveResidentWorkerStorageWorkSlotRef ?? null;
@@ -1348,7 +1348,7 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
     store: FsStore,
     input: PrepareLaunchForTurnInput
   ): Promise<PreparedLaunchForTurn> {
-    if (!isEntityId('as', input.freshLaunchId)) {
+    if (!isEntityId('launch', input.freshLaunchId)) {
       throw new TurnStartValidationError(
         'recovery_required',
         'The reserved AgentSession identity is invalid.',

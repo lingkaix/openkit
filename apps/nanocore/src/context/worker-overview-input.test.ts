@@ -2,7 +2,7 @@ import { expect, it } from 'vitest';
 import { workerInputWithKnowledgeOverview } from './worker-overview-input.js';
 
 it('pins the Knowledge overview navigation instruction as local-file guidance', () => {
-  const launchId = 'as_01890f3e-0000-7000-8000-000000000001';
+  const launchId = 'launch_01890f3e-0000-7000-8000-000000000001';
   const overviewPath = `/openkit/sessions/${launchId}/context/knowledge-overview.md`;
   const instruction =
     `Read ${overviewPath} with the session's local file read; it is already mounted and is not a work_source_read selector. ` +

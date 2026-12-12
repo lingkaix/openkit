@@ -356,7 +356,7 @@ describe.each(['en', 'de', 'sv'])(
           agentSetup.manifest.runtime.image = buildDeclaration(argumentsValue);
           const environmentPackage = await resolveAgentEnvironmentPackage({
             agentSetup,
-            launchId: 'as_00000000-0000-7895-8bf8-bb6a8790a424',
+            launchId: 'launch_00000000-0000-7895-8bf8-bb6a8790a424',
             backend: { kind: 'openshell' },
             captureCoverage: { scope: 'server', value: 'off' },
             coreDb,

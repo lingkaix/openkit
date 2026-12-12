@@ -351,7 +351,7 @@ it('keeps the shim input unknown across reconnect and backend reopen after scope
   const worker = {
     workerId: 'worker',
     adapterId: 'codex',
-    launchId: 'agent-session',
+    launchId: 'launch',
     workSlotRef: 'work-slot',
     resume: null,
   };

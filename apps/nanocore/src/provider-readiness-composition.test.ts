@@ -188,7 +188,7 @@ function capturedRequest(agentId: string): PendingRequestRecord {
     kind: 'approval',
     requesterKind: 'worker',
     agentId,
-    launchId: 'as_00000000-0000-7260-9908-7d6a85734e99',
+    launchId: 'launch_00000000-0000-7260-9908-7d6a85734e99',
     responsibleUserId: 'usr_00000000-0000-7000-8000-000000000001',
     state: 'pending',
     resolution: null,
@@ -516,7 +516,7 @@ describe('live Provider readiness composition', () => {
         workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
         threadId: 'th_00000000-0000-7000-8000-000000000001',
         principalId: 'usr_00000000-0000-7000-8000-000000000001',
-        launchId: 'as_00000000-0000-7260-9908-7d6a85734e99',
+        launchId: 'launch_00000000-0000-7260-9908-7d6a85734e99',
       });
       const response = await f.app.request(
         ...operationRequest('conversation.targets', {

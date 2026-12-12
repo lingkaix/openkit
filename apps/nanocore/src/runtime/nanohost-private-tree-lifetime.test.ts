@@ -87,7 +87,7 @@ it('propagates completed export cleanup failure, preserves sibling bytes and per
       purpose: 'artifact-submission',
       submissionRequestId: 'export-lifetime',
       turnId: 'tu_00000000-0000-7000-8000-000000000001',
-      launchId: 'as_00000000-0000-7000-8000-000000000001',
+      launchId: 'launch_00000000-0000-7000-8000-000000000001',
       packageSnapshotId: 'package-lifetime',
       leaseId: 'lease-lifetime',
       backendSessionId: 'sbxi_01890f3e-0000-7000-8000-000000000001',

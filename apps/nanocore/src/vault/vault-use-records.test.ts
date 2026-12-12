@@ -65,7 +65,7 @@ describe('vault use records', () => {
 
     try {
       const created = await createVaultUseRecord(coreDb, {
-        launchId: 'as_00000000-0000-7fee-81f4-cfcfc003f25f',
+        launchId: 'launch_00000000-0000-7fee-81f4-cfcfc003f25f',
         auditEventId: 'aud_00000000-0000-70e2-abff-6e1084ebf069',
         backendKind: 'encrypted-file',
         grantId: 'grant_00000000-0000-7919-a9bd-25953b88f539',
@@ -92,7 +92,7 @@ describe('vault use records', () => {
       expect(getVaultUseRecord(coreDb, 'vu_00000000-0000-7de7-8524-24839a742ee9')).toEqual(created);
       expect(listVaultUseRecords(coreDb)).toEqual([created]);
       expect(created).toMatchObject({
-        launchId: 'as_00000000-0000-7fee-81f4-cfcfc003f25f',
+        launchId: 'launch_00000000-0000-7fee-81f4-cfcfc003f25f',
         auditEventId: 'aud_00000000-0000-70e2-abff-6e1084ebf069',
         backendKind: 'encrypted-file',
         grantId: 'grant_00000000-0000-7919-a9bd-25953b88f539',

@@ -122,7 +122,7 @@ async function createFixture() {
   recordTestExecutionAttempt(coreDb, {
     entry,
     attemptId: testEntityId('attempt', 'lease_backend_session'),
-    launchId: 'as_00000000-0000-741c-b104-26abc3a228bc',
+    launchId: 'launch_00000000-0000-741c-b104-26abc3a228bc',
     inputRef: 'aepsnap_backend_session',
     bindingRef: 'lease-binding:lease_backend_session',
     sessionCompatibilityKey: 'fixture-compatibility',
@@ -163,7 +163,7 @@ function materializingInput() {
     },
     backendVersion: '0.0.99',
     identity: {
-      launchId: 'as_00000000-0000-741c-b104-26abc3a228bc',
+      launchId: 'launch_00000000-0000-741c-b104-26abc3a228bc',
       backendKind: 'openshell',
       backendSessionId: testEntityId('sbxi', 'backend_session'),
       deploymentId: 'deployment-test',
@@ -623,7 +623,7 @@ describe('worker backend sessions', () => {
       const replay = await recordWorkerBackendSessionMaterializing(coreDb, materializingInput());
 
       expect(first).toEqual({
-        launchId: 'as_00000000-0000-741c-b104-26abc3a228bc',
+        launchId: 'launch_00000000-0000-741c-b104-26abc3a228bc',
         backendKind: 'openshell',
         deploymentId: 'deployment-test',
         backendLineage: {
@@ -836,7 +836,7 @@ describe('worker backend sessions', () => {
           ...materializingInput(),
           identity: {
             ...materializingInput().identity,
-            launchId: 'as_00000000-0000-7f97-a9ca-e375aab5a2da',
+            launchId: 'launch_00000000-0000-7f97-a9ca-e375aab5a2da',
             packageSnapshotId: 'aepsnap_plan_from_another_lease',
           },
         })
@@ -946,7 +946,7 @@ describe('worker backend sessions', () => {
                workspace_handoff_state,
                state, created_at, updated_at
              )
-             SELECT 'attempt_00000000-0000-7000-8000-000000000973', 'ws_00000000-0000-71f5-922f-6fd42f52f580', 'th_00000000-0000-7000-8000-000000000972', 'tu_00000000-0000-7e18-a597-336d92a699e9', 'as_00000000-0000-7436-9246-ac6dd3ca3fe4',
+             SELECT 'attempt_00000000-0000-7000-8000-000000000973', 'ws_00000000-0000-71f5-922f-6fd42f52f580', 'th_00000000-0000-7000-8000-000000000972', 'tu_00000000-0000-7e18-a597-336d92a699e9', 'launch_00000000-0000-7436-9246-ac6dd3ca3fe4',
                     'aepsnap_provider_other', backend_kind, deployment_id, backend_version,
                     runtime_target_id, origin_physical_epoch, backend_lineage_json, 'lease-binding:lease-provider-other',
                     'openkit-as_other',
@@ -1016,7 +1016,7 @@ describe('worker backend sessions', () => {
           testEntityId('attempt', 'other'),
           testEntityId('th', 'other'),
           testEntityId('tu', 'other'),
-          testEntityId('as', 'other'),
+          testEntityId('launch', 'other'),
           collision === 'package_snapshot_id' ? first.identity.packageSnapshotId : 'aepsnap_other',
           collision === 'staging_directory_ref'
             ? first.identity.stagingDirectoryRef

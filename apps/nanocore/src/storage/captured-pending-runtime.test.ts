@@ -456,7 +456,7 @@ async function workerFixture() {
     coreDb: g.coreDb,
     captureCoverage: coverage!,
     agentSetup: setup,
-    launchId: allocateEntityId('as'),
+    launchId: allocateEntityId('launch'),
     triggerActor: turn.triggerActor,
     backend: { kind: 'openshell' },
     createdAt: new Date().toISOString(),

@@ -1102,7 +1102,7 @@ function readExportJsonl(root: string, path: string): Array<Record<string, unkno
 async function createOpenShellWorkerControlPackage(
   store: FsStore,
   turnId: string,
-  launchId = 'as_00000000-0000-73c1-85c9-e24cc662686d',
+  launchId = 'launch_00000000-0000-73c1-85c9-e24cc662686d',
   requestId = 'req_dashboard_control_1'
 ): Promise<AgentEnvironmentPackage> {
   const turn = store.getTurnById(turnId);
@@ -2823,7 +2823,7 @@ describe('nanocore server', () => {
       workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
       subjectSummary: 'Codex auth runtime file',
       allowedInjectionPaths: ['runtime-file'],
-      lifetime: 'agent-session',
+      lifetime: 'launch',
       policyDecisionId: 'pd_00000000-0000-7544-9828-94bbb3851453',
       now: () => '2026-07-06T00:12:00.000Z',
     });
@@ -3620,7 +3620,7 @@ describe('nanocore server', () => {
         requestInputHash: 'sha256:tu_00000000-0000-774a-912b-efa5c1c24c5a',
         stage: 'running_worker',
         iteration: 1,
-        workerSessionId: testEntityId('as', 'session_runtime'),
+        workerSessionId: testEntityId('launch', 'session_runtime'),
         now: () => '2026-07-07T00:04:00.000Z',
       });
       await updateWorkerCheckpoint(workspaceDb, {
@@ -3651,7 +3651,7 @@ describe('nanocore server', () => {
             workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
             threadId: 'th_00000000-0000-7378-ad6d-2afc4837357e',
             turnId: 'tu_00000000-0000-774a-912b-efa5c1c24c5a',
-            launchId: testEntityId('as', 'session_runtime'),
+            launchId: testEntityId('launch', 'session_runtime'),
             phase: 'checkpoint',
             outcome: 'succeeded',
             stopReason: 'completed',
@@ -3779,7 +3779,7 @@ describe('nanocore server', () => {
         backendKind: 'encrypted-file',
         resolvingPath: 'grant',
         grantId: 'grant_00000000-0000-7fe9-9377-b84721e910b4',
-        launchId: 'as_00000000-0000-7b98-8803-ea4242ad797b',
+        launchId: 'launch_00000000-0000-7b98-8803-ea4242ad797b',
         outcome: 'succeeded',
         auditEventId: 'aud_00000000-0000-7226-975d-0d4b5f1fd7ab',
         usedAt: '2026-07-07T00:00:00.000Z',
@@ -4052,7 +4052,7 @@ describe('nanocore server', () => {
       'ws_00000000-0000-7000-8000-000000000001',
       'Retire stale session'
     );
-    const launchId = 'as_00000000-0000-7974-a4d7-2ca94ed84dda';
+    const launchId = 'launch_00000000-0000-7974-a4d7-2ca94ed84dda';
     const turn = await store.createTurn(
       'ws_00000000-0000-7000-8000-000000000001',
       thread.id,
@@ -4090,7 +4090,7 @@ describe('nanocore server', () => {
     const turnExecutor = Object.assign(new FakeTurnExecutor(), {
       refreshAgentSessions: () => [
         {
-          id: 'as_00000000-0000-7962-9dd6-b72d28337653',
+          id: 'launch_00000000-0000-7962-9dd6-b72d28337653',
           status: 'busy' as const,
           message: null,
           configVersion: 1,
@@ -4126,7 +4126,7 @@ describe('nanocore server', () => {
 
     expect(response.status).toBe(200);
     expect(body).not.toHaveProperty('sessions');
-    expect(JSON.stringify(body)).not.toContain('as_00000000-0000-7962-9dd6-b72d28337653');
+    expect(JSON.stringify(body)).not.toContain('launch_00000000-0000-7962-9dd6-b72d28337653');
   });
 
   it.each([
@@ -4154,7 +4154,7 @@ describe('nanocore server', () => {
         null,
         { status: 'pending', executorKind: 'worker', agentId: 'agent_codex_host' }
       );
-      const launchId = 'as_00000000-0000-7386-8d92-386b36b7b789';
+      const launchId = 'launch_00000000-0000-7386-8d92-386b36b7b789';
       admitTestWorkerTurn(store, turn, launchId, {
         attemptId: testEntityId('attempt', `lease_${turn.id}`),
       });
@@ -4281,7 +4281,7 @@ describe('nanocore server', () => {
           const pkg = await createOpenShellWorkerControlPackage(
             store,
             turn.id,
-            'as_00000000-0000-7652-8f43-7ca66c6bda3b',
+            'launch_00000000-0000-7652-8f43-7ca66c6bda3b',
             'req_checkpoint'
           );
           await recordAgentEnvironmentPackageSnapshot(sourceDb, {
@@ -4300,7 +4300,7 @@ describe('nanocore server', () => {
           stage: 'running_worker',
           threadId: 'th_00000000-0000-7000-8000-000000000001',
           turnId: 'tu_00000000-0000-7851-a62b-6cb43a950fd2',
-          workerSessionId: 'as_00000000-0000-7652-8f43-7ca66c6bda3b',
+          workerSessionId: 'launch_00000000-0000-7652-8f43-7ca66c6bda3b',
           workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
         });
       } finally {
@@ -4328,7 +4328,7 @@ describe('nanocore server', () => {
       expect(checkpointText).toContain('req_checkpoint');
       expect(checkpointText).toContain('th_00000000-0000-7000-8000-000000000001');
       expect(checkpointText).toContain('tu_00000000-0000-7851-a62b-6cb43a950fd2');
-      expect(checkpointText).toContain('as_00000000-0000-7652-8f43-7ca66c6bda3b');
+      expect(checkpointText).toContain('launch_00000000-0000-7652-8f43-7ca66c6bda3b');
       expect(checkpointText).toContain('ws_00000000-0000-7000-8000-000000000001');
       expect(checkpointText).toContain('"iteration":3');
       coreDb.sqlite.close();
@@ -5939,7 +5939,7 @@ describe('nanocore server', () => {
       const turnId = 'tu_00000000-0000-79f9-80b1-8d99a98b413d';
       const requestId = '0190f4c8-0000-7000-8000-000000000410';
       const requestInputHash = 'sha256:conversation-worker-boot';
-      const launchId = 'as_00000000-0000-7dd5-985e-c3d36d7f78a9';
+      const launchId = 'launch_00000000-0000-7dd5-985e-c3d36d7f78a9';
       const failed = stopReason === 'error';
       const completedAt = '2026-09-10T09:11:15.000Z';
       await retained.createThread(
@@ -6234,7 +6234,7 @@ describe('nanocore server', () => {
       status: 'failed',
     });
     await recordWorkerRetryLease(coreDb, {
-      launchId: 'as_00000000-0000-700b-9145-b7b10318aad9',
+      launchId: 'launch_00000000-0000-700b-9145-b7b10318aad9',
       recoveryState: null,
       releaseReason: 'turn-start-failed',
       status: 'failed',
@@ -6288,7 +6288,7 @@ describe('nanocore server', () => {
       const threadId = testEntityId('th', `th_task_provenance_skip_${status}`);
       const turnId = testEntityId('tu', `turn_provenance_skip_${status}`);
       const requestId = `0190f4c8-0000-7000-8000-0000000004c${status === 'failed' ? '1' : status === 'completed' ? '2' : '3'}`;
-      const launchId = testEntityId('as', `as_provenance_skip_${status}`);
+      const launchId = testEntityId('launch', `as_provenance_skip_${status}`);
       const completedAt = '2026-09-15T13:38:10.000Z';
       await store.createThread(
         'ws_00000000-0000-7000-8000-000000000001',
@@ -6388,7 +6388,7 @@ describe('nanocore server', () => {
       const threadId = testEntityId('th', `th_task_provenance_keep_${suffix}`);
       const turnId = testEntityId('tu', `turn_provenance_keep_${suffix}`);
       const requestId = `0190f4c8-0000-7000-8000-0000000004c${suffix === 'release' ? '4' : '5'}`;
-      const launchId = testEntityId('as', `as_provenance_keep_${suffix}`);
+      const launchId = testEntityId('launch', `as_provenance_keep_${suffix}`);
       const completedAt = '2026-09-15T13:38:10.000Z';
       await store.createThread(
         'ws_00000000-0000-7000-8000-000000000001',
@@ -6620,7 +6620,7 @@ describe('nanocore server', () => {
       status: 'failed',
     });
     await recordWorkerRetryLease(coreDb, {
-      launchId: 'as_00000000-0000-7406-8129-af4f3196f4c7',
+      launchId: 'launch_00000000-0000-7406-8129-af4f3196f4c7',
       recoveryState: null,
       releaseReason: null,
       status: 'active',
@@ -9469,7 +9469,7 @@ describe('nanocore server', () => {
     const environmentPackage = AgentEnvironmentPackageSchema.parse(
       await resolveAgentEnvironmentPackage({
         agentSetup: createTestAgentSetup(),
-        launchId: 'as_00000000-0000-72e3-9b12-57b26de5e555',
+        launchId: 'launch_00000000-0000-72e3-9b12-57b26de5e555',
         triggerActor: { kind: 'user', id: 'usr_00000000-0000-7000-8000-000000000001' },
         backend: {
           kind: 'openshell',
@@ -9527,7 +9527,7 @@ describe('nanocore server', () => {
             snapshotId: environmentPackage.snapshotId,
             workspaceId: workspace.id,
             turnId: 'tu_00000000-0000-7c61-be6c-f0d572381e42',
-            launchId: 'as_00000000-0000-72e3-9b12-57b26de5e555',
+            launchId: 'launch_00000000-0000-72e3-9b12-57b26de5e555',
             backendKind: 'openshell',
           },
         ],
@@ -9862,7 +9862,7 @@ describe('nanocore server', () => {
     const environmentPackage = AgentEnvironmentPackageSchema.parse(
       await resolveAgentEnvironmentPackage({
         agentSetup: createTestAgentSetup(),
-        launchId: 'as_00000000-0000-7377-b2d1-d67a0106e3d0',
+        launchId: 'launch_00000000-0000-7377-b2d1-d67a0106e3d0',
         triggerActor: { kind: 'user', id: LOCAL_USER_ID },
         backend: {
           kind: 'openshell',
@@ -10991,7 +10991,7 @@ describe('nanocore server', () => {
     const environmentPackage = await resolveAgentEnvironmentPackage({
       coreDb,
       agentSetup: createTestAgentSetup(),
-      launchId: 'as_00000000-0000-7b1e-829e-a7d5f9fefd0d',
+      launchId: 'launch_00000000-0000-7b1e-829e-a7d5f9fefd0d',
       backend: { kind: 'openshell' },
       createdAt: new Date().toISOString(),
       requestId: entry.requestId,
@@ -11003,7 +11003,7 @@ describe('nanocore server', () => {
     const attempt = recordTestExecutionAttempt(coreDb, {
       entry,
       attemptId: 'attempt_00000000-0000-7cb2-98f2-3a36a5686b98',
-      launchId: 'as_00000000-0000-7b1e-829e-a7d5f9fefd0d',
+      launchId: 'launch_00000000-0000-7b1e-829e-a7d5f9fefd0d',
       inputRef: environmentPackage.snapshotId,
       bindingRef: 'binding_interrupt_route',
       sessionCompatibilityKey: 'compat_interrupt_route',
@@ -11172,7 +11172,7 @@ describe('nanocore server', () => {
       lifetime: 'turn',
       ownerScope: 'workspace',
       policyDecisionId: 'pd_00000000-0000-7805-bdd7-fc511ebee7d8',
-      targetLaunchId: 'as_00000000-0000-70f4-ad2c-38b33b7fd38c',
+      targetLaunchId: 'launch_00000000-0000-70f4-ad2c-38b33b7fd38c',
       vaultReferenceId: 'vault_00000000-0000-7d14-9747-33948cb59d1e',
       workspaceId: workspace.id,
       now: () => '2026-07-08T00:00:00.000Z',
@@ -11189,7 +11189,7 @@ describe('nanocore server', () => {
       now: () => '2026-07-08T00:01:00.000Z',
     });
     await createVaultInjectionReceipt(coreDb, {
-      launchId: 'as_00000000-0000-70f4-ad2c-38b33b7fd38c',
+      launchId: 'launch_00000000-0000-70f4-ad2c-38b33b7fd38c',
       backendSummary: 'OpenShell provider github attached.',
       grantId: 'grant_00000000-0000-778f-b367-ab336a86b7a5',
       injectedAt: '2026-07-08T00:02:00.000Z',

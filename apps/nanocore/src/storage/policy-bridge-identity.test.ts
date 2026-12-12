@@ -419,7 +419,7 @@ async function fixture() {
   resource.workspace = workspace;
   const timestamp = new Date().toISOString();
   const now = () => timestamp;
-  const launchId = allocateEntityId('as');
+  const launchId = allocateEntityId('launch');
   const admission = createSchedulerAdmissionEntry(core, {
     backendId: 'nanohost',
     queueEntryId: `queue:${turn.id}`,

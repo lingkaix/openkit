@@ -177,7 +177,7 @@ async function fixture(admitArtifactEnvironment = false) {
   const environmentPackage = await resolveAgentEnvironmentPackage({
     coreDb,
     agentSetup,
-    launchId: allocateEntityId('as'),
+    launchId: allocateEntityId('launch'),
     triggerActor: queued.triggerActor,
     backend: { kind: 'openshell' },
     createdAt: new Date().toISOString(),

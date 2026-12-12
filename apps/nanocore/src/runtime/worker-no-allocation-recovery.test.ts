@@ -706,7 +706,7 @@ async function _stoppedAnchoredWorker(
         triggerActor: actor,
       });
       predecessorAttemptId = testEntityId('attempt', 'hp16-resident-predecessor');
-      predecessorLaunchId = testEntityId('as', 'hp16-resident-shared');
+      predecessorLaunchId = testEntityId('launch', 'hp16-resident-shared');
       await (
         await native.admitTurn(residentEntry, {
           attemptId: predecessorAttemptId,

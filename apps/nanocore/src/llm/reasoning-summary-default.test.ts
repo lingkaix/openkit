@@ -244,7 +244,7 @@ async function createWorkerSummaryFixture(): Promise<WorkerSummaryFixture> {
     await resolveAgentEnvironmentPackage({
       captureCoverage: store.getTurnCaptureCoverage(turn.id)!,
       agentSetup,
-      launchId: 'as_00000000-0000-72a4-a75d-bbe733e57f67',
+      launchId: 'launch_00000000-0000-72a4-a75d-bbe733e57f67',
       backend: { kind: 'openshell' },
       createdAt: '2026-07-13T00:00:00.000Z',
       requestId: 'req_worker_inference_outer_1',

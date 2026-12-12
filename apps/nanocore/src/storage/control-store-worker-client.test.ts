@@ -1498,7 +1498,7 @@ describe('admitted NanoHost owner worker', () => {
               allocateEntityId('ws'),
               allocateEntityId('th'),
               allocateEntityId('tu'),
-              allocateEntityId('as'),
+              allocateEntityId('launch'),
               nanoHostTarget.deploymentId,
               nanoHostTarget.observedAt,
               nanoHostTarget.observedAt,
@@ -1564,7 +1564,7 @@ describe('admitted NanoHost owner worker', () => {
         context: {
           workspaceId: DEMO_WORKSPACE_ID,
           threadId: DEMO_THREAD_ID,
-          launchId: allocateEntityId('as'),
+          launchId: allocateEntityId('launch'),
           harnessHandleId: runtimeBinding,
           packageSnapshotId: 'original-package',
           turnId: allocateEntityId('tu'),
@@ -1600,7 +1600,7 @@ describe('admitted NanoHost owner worker', () => {
       workspaceId: allocateEntityId('ws'),
       threadId: allocateEntityId('th'),
       turnId: allocateEntityId('tu'),
-      launchId: allocateEntityId('as'),
+      launchId: allocateEntityId('launch'),
       packageSnapshotId: 'original-package',
       requestId: null,
       route: '/worker/heartbeat',
@@ -1681,7 +1681,7 @@ describe('admitted NanoHost owner worker', () => {
           : null;
         const turnId = pkg?.scope.turnId ?? allocateEntityId('tu');
         const threadId = pkg?.scope.threadId ?? DEMO_THREAD_ID;
-        const launchId = pkg?.scope.launchId ?? allocateEntityId('as');
+        const launchId = pkg?.scope.launchId ?? allocateEntityId('launch');
         const packageSnapshotId = pkg?.snapshotId ?? 'self-check-package-original';
         const sandboxBindingRef = 'self-check-sandbox-original';
         const when = new Date().toISOString();
@@ -2007,7 +2007,7 @@ describe('admitted NanoHost owner worker', () => {
     const workspaceId = allocateEntityId('ws');
     const threadId = allocateEntityId('th');
     const turnId = allocateEntityId('tu');
-    const launchId = allocateEntityId('as');
+    const launchId = allocateEntityId('launch');
     const attemptId = allocateEntityId('attempt');
     const inputRef = 'joined-recovery-package';
     const bindingRef = 'joined-recovery-binding';
@@ -3267,7 +3267,7 @@ describe('admitted NanoHost owner worker', () => {
       const consumer = {
         workspaceId: allocateEntityId('ws'),
         threadId: allocateEntityId('th'),
-        launchId: allocateEntityId('as'),
+        launchId: allocateEntityId('launch'),
         harnessHandleId: 'idle-close-agent-session',
       };
       await owner.harnessLifecycle({
@@ -3555,7 +3555,7 @@ describe('control writer parent admission', () => {
               workspaceId: reads === 1 ? original : alternate,
               threadId: allocateEntityId('th'),
               turnId: allocateEntityId('tu'),
-              launchId: allocateEntityId('as'),
+              launchId: allocateEntityId('launch'),
               packageSnapshotId: 'journal-snapshot',
             };
           },
@@ -4846,7 +4846,7 @@ describe('control writer parent admission', () => {
     const command = {
       kind: 'bind-session' as const,
       attemptId: attempt.attemptId,
-      launchId: 'as_00000000-0000-7000-8000-000000000001',
+      launchId: 'launch_00000000-0000-7000-8000-000000000001',
       observedAt: '2026-11-01T00:05:01.000Z',
     };
     const original = client.executionAttempt(database, command).catch((error: unknown) => error);

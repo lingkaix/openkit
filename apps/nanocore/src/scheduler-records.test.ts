@@ -100,7 +100,7 @@ function createPreparedAttempt(
   return recordTestExecutionAttempt(coreDb, {
     entry,
     attemptId,
-    launchId: testEntityId('as', `session_${suffix}`),
+    launchId: testEntityId('launch', `session_${suffix}`),
     inputRef: 'pkg_demo',
     bindingRef: `lease-binding:${attemptId}`,
     sessionCompatibilityKey: `sha256:${suffix}`,
@@ -962,7 +962,7 @@ describe('scheduler records', () => {
         backendLineage: { imageRef: 'openkit/worker-codex:dev', kind: 'reference' },
         backendVersion: '0.0.99',
         identity: {
-          launchId: testEntityId('as', 'session_cleanup_grace'),
+          launchId: testEntityId('launch', 'session_cleanup_grace'),
           backendKind: 'openshell',
           backendSessionId: 'openkit-session_cleanup_grace',
           deploymentId: 'deployment-test',
@@ -1575,7 +1575,7 @@ async function admittedSchedulerCase() {
     const admission = createSchedulerRecordAdmission(coreDb, suffix);
     const attemptId = testEntityId('attempt', fixtureKey);
     const sandboxBindingRef = `lease-binding:${attemptId}`;
-    const launchId = testEntityId('as', `session_${suffix}`);
+    const launchId = testEntityId('launch', `session_${suffix}`);
     const tokenHash = 'a'.repeat(64);
     const original = submitTestNanoHostWorkerLease(
       coreDb,
@@ -1848,7 +1848,7 @@ describe('admitted NanoHost scheduler replacements', () => {
     expect(f.core()).toMatchObject({
       phase: 'open',
       turnId: testEntityId('tu', 'turn_binding'),
-      launchId: testEntityId('as', 'session_binding'),
+      launchId: testEntityId('launch', 'session_binding'),
       bindingRef: `lease-binding:${testEntityId('attempt', 'lease_binding')}`,
     });
   });

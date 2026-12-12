@@ -174,7 +174,7 @@ async function createEnvironmentPackage(): Promise<AgentEnvironmentPackage> {
         },
       },
       agentSetup: createTestAgentSetup(),
-      launchId: 'as_00000000-0000-7b98-8803-ea4242ad797b',
+      launchId: 'launch_00000000-0000-7b98-8803-ea4242ad797b',
       triggerActor: { kind: 'user', id: 'usr_00000000-0000-7000-8000-000000000001' },
       backend: {
         kind: 'openshell',

@@ -154,7 +154,7 @@ it('preserves the exact admitted Worker Agent in concrete Thread resource decisi
   });
   const thread = await store.createThread(workspace.id, 'Worker resource');
   const actor = { kind: 'user' as const, id: FIXTURE_LOCAL_USER_ID };
-  const launchId = allocateEntityId('as');
+  const launchId = allocateEntityId('launch');
   const turn = await store.createTurn(workspace.id, thread.id, 'Request access', actor, null, {
     agentId: 'researcher',
     executorKind: 'worker',

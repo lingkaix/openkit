@@ -370,7 +370,7 @@ async function fixture(kind: Kind) {
   if (kind === 'purge') {
     const target = await recordTestNativeRuntimeTarget(coreDb);
     const seed = {
-      launchId: testEntityId('as', randomUUID()),
+      launchId: testEntityId('launch', randomUUID()),
       deploymentId: target.deploymentId,
       layout: { ...imageInspection.storageLayout, platform: imageInspection.platform },
       purpose: 'work' as const,

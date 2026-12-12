@@ -70,7 +70,7 @@ export function mapRuntimeCapabilitiesToFlags(caps: RuntimeCapabilities): string
     flags.push('core.questions');
   }
 
-  flags.push('core.agent_session.visible', 'core.stream.replay');
+  flags.push('core.stream.replay');
 
   return flags;
 }

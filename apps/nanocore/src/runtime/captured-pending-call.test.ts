@@ -180,7 +180,7 @@ async function fixture(
   const environmentPackage: AgentEnvironmentPackage = await resolveAgentEnvironmentPackage({
     coreDb,
     captureCoverage: { scope: 'server', value: 'off' },
-    launchId: 'as_00000000-0000-7be5-8407-bc63f27c8ec0',
+    launchId: 'launch_00000000-0000-7be5-8407-bc63f27c8ec0',
     agentSetup: setup,
     backend: { kind: 'openshell' },
     createdAt: '2026-10-15T00:00:00.000Z',

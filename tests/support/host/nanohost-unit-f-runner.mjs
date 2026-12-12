@@ -174,7 +174,7 @@ export function adjudicateNanoHostUnitFScenario(
     },
     id,
     lineage: {
-      agentSession: typeof lineage?.launchId === 'string' ? digest(lineage.launchId) : null,
+      launchIdDigest: typeof lineage?.launchId === 'string' ? digest(lineage.launchId) : null,
       backendSession:
         typeof lineage?.backendSessionId === 'string' ? digest(lineage.backendSessionId) : null,
       attempt: typeof lineage?.attemptId === 'string' ? digest(lineage.attemptId) : null,

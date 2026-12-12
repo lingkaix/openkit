@@ -117,7 +117,7 @@ describe('worker Context Package read projection', () => {
       null,
       { status: 'pending', agentId: 'agent_codex_host', executorKind: 'worker' }
     );
-    const launchId = 'as_00000000-0000-7000-8000-000000000004';
+    const launchId = 'launch_00000000-0000-7000-8000-000000000004';
     const itemId = 'it_00000000-0000-7000-8000-000000000003';
     const requestId = 'material_compact_trace';
     const request = structuredRequestText('Read the selected revision.');
@@ -425,7 +425,7 @@ describe('worker Context Package read projection', () => {
 
       try {
         if (authority === 'accepted-turn') {
-          admitTestWorkerTurn(store, turn, 'as_00000000-0000-7b9a-ba85-578bca58899d');
+          admitTestWorkerTurn(store, turn, 'launch_00000000-0000-7b9a-ba85-578bca58899d');
         } else {
           const entry = createSchedulerAdmissionEntry(coreDb, {
             backendId: 'nanohost',

@@ -240,7 +240,7 @@ it('refuses unknown attempt versions before recovery reads or lifecycle mutation
   const { db, attempt } = fixture();
   bindSchedulerExecutionAttemptSession(db, {
     attemptId: attempt.attemptId,
-    launchId: 'as_00000000-0000-7000-8000-000000000001',
+    launchId: 'launch_00000000-0000-7000-8000-000000000001',
   });
   finalizeSchedulerExecutionAttemptInput(db, {
     attemptId: attempt.attemptId,

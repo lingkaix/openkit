@@ -155,7 +155,7 @@ describe('human User Login acquisition contract', () => {
       backendKind: 'encrypted-file',
       referenceId,
       grantId: 'grant_00000000-0000-7000-8000-000000000502',
-      grantScope: 'agent-session',
+      grantScope: 'launch',
       secretKind: 'codex-auth-json',
       targetPath: '/sandbox/.codex/auth.json',
       expiresAt: null,

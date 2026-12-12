@@ -1058,7 +1058,7 @@ export type WorkerErrorEnvelope = z.infer<typeof WorkerErrorEnvelopeSchema>;
  * @throws Error when the identity is missing or is not a canonical path segment.
  */
 export function workerSessionInputPaths(launchId: string | undefined) {
-  if (!isEntityId('as', launchId)) {
+  if (!isEntityId('launch', launchId)) {
     throw new Error('Worker inputs require a canonical AgentSession identity.');
   }
   const root = `/openkit/sessions/${launchId}`;

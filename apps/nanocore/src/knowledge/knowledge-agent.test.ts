@@ -750,7 +750,7 @@ it('binds Worker dispatch to its package Workspace and shared audience, refusing
   const environmentPackage = await resolveAgentEnvironmentPackage({
     coreDb: f.coreDb,
     agentSetup: createTestAgentSetup(),
-    launchId: allocateEntityId('as'),
+    launchId: allocateEntityId('launch'),
     triggerActor: f.actor,
     backend: { kind: 'openshell' },
     createdAt: new Date().toISOString(),

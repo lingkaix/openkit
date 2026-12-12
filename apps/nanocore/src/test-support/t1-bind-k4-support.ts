@@ -197,7 +197,7 @@ export async function stageT1BindCrashSubprocess(root: string): Promise<never> {
     return entry;
   };
 
-  const launchId = testEntityId('as', 'c4-warm-session');
+  const launchId = testEntityId('launch', 'c4-warm-session');
   const firstAttemptId = testEntityId('attempt', 'c4-first-attempt');
   const firstEntry = await makeEntry('first');
   const first = await native.admitTurn(firstEntry, {
@@ -233,7 +233,7 @@ export async function stageT1BindCrashSubprocess(root: string): Promise<never> {
   const pendingSecond = native.admitTurn(secondEntry, {
     attemptId: secondAttemptId,
     launchId,
-    candidateLaunchId: testEntityId('as', 'c4-second-unused-candidate'),
+    candidateLaunchId: testEntityId('launch', 'c4-second-unused-candidate'),
   });
   void pendingSecond.catch(() => undefined);
 
@@ -417,7 +417,7 @@ export async function verifyC4PostBootWarmReuse(root: string, saved: SavedT1Bind
     const third = await restarted.admitTurn(entry3, {
       attemptId: thirdAttemptId,
       launchId: saved.launchId,
-      candidateLaunchId: testEntityId('as', 'c4-third-unused-candidate'),
+      candidateLaunchId: testEntityId('launch', 'c4-third-unused-candidate'),
     });
     const thirdBind = readAdmittedTestNanoHost(coreDb, (sqlite) => ({
       bindReceipt: readDurableOriginalCommitByKey(
@@ -741,7 +741,7 @@ export async function runC5EndToEndGateT5K4Witness(root: string) {
       triggerActor: { kind: 'user', id: userId },
     });
     const attemptA2 = testEntityId('attempt', 'c5-arm-a-post-t5');
-    const sessionA2 = testEntityId('as', 'c5-arm-a-post-t5-session');
+    const sessionA2 = testEntityId('launch', 'c5-arm-a-post-t5-session');
     const admittedA2 = await native.admitTurn(entryA2, {
       attemptId: attemptA2,
       launchId: sessionA2,
@@ -766,7 +766,7 @@ export async function runC5EndToEndGateT5K4Witness(root: string) {
       triggerActor: { kind: 'user', id: userId },
     });
     const attemptC2 = testEntityId('attempt', 'c5-arm-c-blocked-gate');
-    const sessionC2 = testEntityId('as', 'c5-arm-c-blocked-gate-session');
+    const sessionC2 = testEntityId('launch', 'c5-arm-c-blocked-gate-session');
     let armCError: unknown = null;
     try {
       const unexpectedC = await native.admitTurn(entryC2, {
@@ -850,7 +850,7 @@ export async function runC5EndToEndGateT5K4Witness(root: string) {
       triggerActor: { kind: 'user', id: userId },
     });
     const attemptB2 = testEntityId('attempt', 'c5-arm-b-post-k4');
-    const sessionB2 = testEntityId('as', 'c5-arm-b-post-k4-session');
+    const sessionB2 = testEntityId('launch', 'c5-arm-b-post-k4-session');
     let armBError: unknown = null;
     try {
       const unexpected = await nativeAfterK4.admitTurn(entryB2, {

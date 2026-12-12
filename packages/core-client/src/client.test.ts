@@ -823,7 +823,7 @@ function capabilityUsageResponse() {
         turnId: 'tu_00000000-0000-77e3-bfde-66477d556f64',
         itemId: 'it_00000000-0000-7d53-9abb-fba003a3df39',
         agentId: 'assistant',
-        launchId: 'as_00000000-0000-78be-889a-02eee50dd060',
+        launchId: 'launch_00000000-0000-78be-889a-02eee50dd060',
         packageSnapshotId: 'aep_snapshot_1',
         schemaSnapshotId: null,
         runtimeOriginRef: 'rto_0123456789abcdef01234567',
@@ -852,7 +852,7 @@ function capabilityUsageResponse() {
         turnId: 'tu_00000000-0000-77e3-bfde-66477d556f64',
         itemId: 'it_00000000-0000-7d53-9abb-fba003a3df39',
         agentId: 'assistant',
-        launchId: 'as_00000000-0000-78be-889a-02eee50dd060',
+        launchId: 'launch_00000000-0000-78be-889a-02eee50dd060',
         sourceIds: ['repo_default'],
         requestId: '00000000-0000-4000-8000-000000000911',
         capabilityCallId: 'cap_00000000-0000-7d4f-884e-ab4fdf8dc968',
@@ -912,7 +912,7 @@ function workspaceRuntimeEvidenceResponse() {
         turnId: 'tu_00000000-0000-77e3-bfde-66477d556f64',
         goalId: 'goal_demo',
         taskId: 'task_demo',
-        launchId: 'as_00000000-0000-78be-889a-02eee50dd060',
+        launchId: 'launch_00000000-0000-78be-889a-02eee50dd060',
         backendType: 'openshell',
         backendVersion: null,
         placement: 'local',
@@ -1090,7 +1090,7 @@ function workspaceVaultUseRecordsResponse() {
         grantId: 'grant_00000000-0000-7fe9-9377-b84721e910b4',
         planId: null,
         receiptId: null,
-        launchId: 'as_00000000-0000-7b98-8803-ea4242ad797b',
+        launchId: 'launch_00000000-0000-7b98-8803-ea4242ad797b',
         capabilityCallId: null,
         outcome: 'succeeded',
         failureCode: null,
@@ -1115,7 +1115,7 @@ function workspaceVaultGrantsResponse() {
         userId: null,
         subjectSummary: null,
         targetAgentId: null,
-        targetLaunchId: 'as_00000000-0000-7b98-8803-ea4242ad797b',
+        targetLaunchId: 'launch_00000000-0000-7b98-8803-ea4242ad797b',
         targetCapabilityId: null,
         allowedInjectionPaths: ['backend-provider'],
         lifetime: 'turn',
@@ -1162,7 +1162,7 @@ function workspaceInjectionReceiptsResponse() {
         receiptId: 'receipt_github',
         planId: 'plan_github',
         grantId: 'grant_00000000-0000-7fe9-9377-b84721e910b4',
-        launchId: 'as_00000000-0000-7b98-8803-ea4242ad797b',
+        launchId: 'launch_00000000-0000-7b98-8803-ea4242ad797b',
         capabilityCallId: null,
         backendSummary: 'OpenShell provider github attached.',
         injectedAt: timestamp,
@@ -1763,7 +1763,7 @@ describe('createCoreClient', () => {
               workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
               backendKind: 'openshell',
               packageSnapshotId: 'aepsnap_1',
-              workerSessionId: 'as_00000000-0000-7fee-81f4-cfcfc003f25f',
+              workerSessionId: 'launch_00000000-0000-7fee-81f4-cfcfc003f25f',
               strategy: 'git',
               materializedRootRef: 'workspace://ws_00000000-0000-7000-8000-000000000001/default',
               base: { commit: 'abc123', contentDigest: null },
@@ -1783,7 +1783,7 @@ describe('createCoreClient', () => {
               materializationRecordId: 'wmr_1',
               backendKind: 'openshell',
               packageSnapshotId: 'aepsnap_1',
-              workerSessionId: 'as_00000000-0000-7fee-81f4-cfcfc003f25f',
+              workerSessionId: 'launch_00000000-0000-7fee-81f4-cfcfc003f25f',
               transportRefs: [
                 {
                   kind: 'materialized-root',
@@ -1806,7 +1806,7 @@ describe('createCoreClient', () => {
               workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
               materializationRecordId: 'wmr_1',
               inputSnapshotId: 'wis_1',
-              workerSessionId: 'as_00000000-0000-7fee-81f4-cfcfc003f25f',
+              workerSessionId: 'launch_00000000-0000-7fee-81f4-cfcfc003f25f',
               backendKind: 'openshell',
               strategy: 'git',
               changedPaths: [{ path: 'docs/spec.md', status: 'modified', binary: false }],
@@ -1858,7 +1858,7 @@ describe('createCoreClient', () => {
               backendHandleSummary: {
                 backendKind: 'openshell',
                 handleId: 'bwh_wmr_1',
-                workerSessionId: 'as_00000000-0000-7fee-81f4-cfcfc003f25f',
+                workerSessionId: 'launch_00000000-0000-7fee-81f4-cfcfc003f25f',
                 cleanupStatus: 'pending',
               },
               backendReachability: { status: 'unavailable', checkedAt: timestamp, detail: null },
@@ -1908,7 +1908,7 @@ describe('createCoreClient', () => {
               workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
               turnId: 'tu_00000000-0000-77e3-bfde-66477d556f64',
               threadId: 'th_00000000-0000-7000-8000-000000000001',
-              launchId: 'as_00000000-0000-7860-9e37-d1a60b30c856',
+              launchId: 'launch_00000000-0000-7860-9e37-d1a60b30c856',
               agentId: 'agent_codex',
               packageId: 'aepkg_1',
               runtimeKind: 'coder',
@@ -1926,7 +1926,7 @@ describe('createCoreClient', () => {
           workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
           turnId: 'tu_00000000-0000-77e3-bfde-66477d556f64',
           threadId: 'th_00000000-0000-7000-8000-000000000001',
-          launchId: 'as_00000000-0000-7860-9e37-d1a60b30c856',
+          launchId: 'launch_00000000-0000-7860-9e37-d1a60b30c856',
           agentId: 'agent_codex',
           packageId: 'aepkg_1',
           runtimeKind: 'coder',
@@ -4708,7 +4708,7 @@ describe('createCoreClient', () => {
     const { client } = createFakeClient({
       'POST /api/auth/sign-up/email': {
         body: {
-          token: 'as_00000000-0000-78f3-bdfb-13f04d6a5a83',
+          token: 'launch_00000000-0000-78f3-bdfb-13f04d6a5a83',
           user: {
             id: 'usr_00000000-0000-7e68-be9b-ac7521cb7be0',
             email: 'user@example.com',
@@ -4742,7 +4742,7 @@ describe('createCoreClient', () => {
     const { client, requests } = createFakeClient({
       'GET /api/auth/get-session': {
         body: {
-          session: { id: 'as_00000000-0000-78be-889a-02eee50dd060' },
+          session: { id: 'launch_00000000-0000-78be-889a-02eee50dd060' },
           user: {
             id: 'usr_00000000-0000-7e68-be9b-ac7521cb7be0',
             email: 'user@example.com',
@@ -4773,7 +4773,7 @@ describe('createCoreClient', () => {
       'POST /api/auth/sign-up/email': {
         body: {
           user: { id: 'usr_00000000-0000-7e68-be9b-ac7521cb7be0', email: 'user@example.com' },
-          session: { id: 'as_00000000-0000-78be-889a-02eee50dd060' },
+          session: { id: 'launch_00000000-0000-78be-889a-02eee50dd060' },
         },
       },
     });
@@ -5011,7 +5011,7 @@ describe('createCoreClient', () => {
               ...terminal.data,
               turn: {
                 ...turn(),
-                launchId: 'as_00000000-0000-7860-9e37-d1a60b30c856',
+                launchId: 'launch_00000000-0000-7860-9e37-d1a60b30c856',
                 status: 'completed',
                 completedAt: timestamp,
               },
@@ -5053,7 +5053,7 @@ describe('createCoreClient', () => {
         ...terminal.data,
         turn: {
           ...turn(),
-          launchId: 'as_00000000-0000-7860-9e37-d1a60b30c856',
+          launchId: 'launch_00000000-0000-7860-9e37-d1a60b30c856',
           status: 'completed',
           completedAt: timestamp,
         },

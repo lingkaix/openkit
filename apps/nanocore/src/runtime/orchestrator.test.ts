@@ -854,7 +854,7 @@ describe('startTurn orchestrator', () => {
       defaultAgentId: 'agent_codex_host',
       triggerActor: { kind: 'user', id: 'usr_00000000-0000-7000-8000-000000000001' },
       input: 'Run with lease binding',
-      launchId: 'as_00000000-0000-7c5f-a3e8-352c51cbebad',
+      launchId: 'launch_00000000-0000-7c5f-a3e8-352c51cbebad',
       providerRegistry: localProviderRegistry(),
       sandboxBindingRef: 'lease-binding:orchestrator_1',
       store,
@@ -867,7 +867,7 @@ describe('startTurn orchestrator', () => {
     expect(turnExecutor.calls).toEqual([
       {
         context: {
-          launchId: 'as_00000000-0000-7c5f-a3e8-352c51cbebad',
+          launchId: 'launch_00000000-0000-7c5f-a3e8-352c51cbebad',
           agentSetup: expect.objectContaining({
             manifest: manifest('agent_codex_host'),
             profileId: 'default',

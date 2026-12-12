@@ -463,7 +463,7 @@ describe('Harness delivery localization through real Core and shim owners', () =
                   operation: 'session.inspect',
                   timestamp: new Date().toISOString(),
                   body: {
-                    launchId: testEntityId('as', 'diag-session'),
+                    launchId: testEntityId('launch', 'diag-session'),
                     harnessHandleId: 'diag-session-binding',
                   },
                 });
@@ -515,7 +515,7 @@ describe('Harness delivery localization through real Core and shim owners', () =
         await owner.harnessLifecycle({
           kind: 'session-binding.open',
           bindingCompatibilityKey: 'c'.repeat(64),
-          launchId: testEntityId('as', 'diag-session'),
+          launchId: testEntityId('launch', 'diag-session'),
           harnessHandleId: 'diag-session-binding',
           effectiveSetupGeneration: 1,
           harnessInstanceId: 'diag-harness',
@@ -549,7 +549,7 @@ describe('Harness delivery localization through real Core and shim owners', () =
         recordTestExecutionAttempt(coreDb, {
           entry,
           attemptId,
-          launchId: testEntityId('as', 'diag-session'),
+          launchId: testEntityId('launch', 'diag-session'),
           inputRef: 'diag-package',
           bindingRef: 'diag-turn-binding',
           sessionCompatibilityKey: 'c'.repeat(64),
@@ -558,7 +558,7 @@ describe('Harness delivery localization through real Core and shim owners', () =
 
         // The admitted turn.start dispatch binds route hashes only under the original Core
         // submission and the acknowledged Native placement/Workspace handoff.
-        const launchId = testEntityId('as', 'diag-session');
+        const launchId = testEntityId('launch', 'diag-session');
         const agentSetup = createTestAgentSetup();
         const snapshot = await resolveAgentEnvironmentPackage({
           captureCoverage: { scope: 'server', value: 'off' },
@@ -635,7 +635,7 @@ describe('Harness delivery localization through real Core and shim owners', () =
           timestamp: now,
           body: {
             aepRef: '/openkit/package.json',
-            launchId: testEntityId('as', 'diag-session'),
+            launchId: testEntityId('launch', 'diag-session'),
             harnessHandleId: 'diag-session-binding',
             contextPackageId: 'ctxpkg_diag-turn',
             contextRef: '/openkit/context',
@@ -701,7 +701,7 @@ describe('Harness delivery localization through real Core and shim owners', () =
             operation: 'session.inspect',
             timestamp: new Date().toISOString(),
             body: {
-              launchId: testEntityId('as', 'diag-session'),
+              launchId: testEntityId('launch', 'diag-session'),
               harnessHandleId: 'diag-session-binding',
             },
           });
@@ -759,7 +759,7 @@ describe('Harness delivery localization through real Core and shim owners', () =
               operation: 'session.inspect',
               timestamp: new Date().toISOString(),
               body: {
-                launchId: testEntityId('as', 'diag-session'),
+                launchId: testEntityId('launch', 'diag-session'),
                 harnessHandleId: 'diag-session-binding',
               },
             });

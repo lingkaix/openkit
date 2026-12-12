@@ -104,7 +104,7 @@ it('lists an admitted empty Worker inventory and treats an empty RuntimeTarget a
   const continuity = {
     workspaceId,
     threadId: testEntityId('th', 'empty-target'),
-    launchId: testEntityId('as', 'empty-target'),
+    launchId: testEntityId('launch', 'empty-target'),
     reuseAllowed: true,
   };
   const runtime = (
@@ -210,7 +210,7 @@ it('lists an admitted empty Worker inventory and treats an empty RuntimeTarget a
             connectionGeneration: 1,
           },
           nativeResume: {
-            locator: testEntityId('as', 'prior-login-session'),
+            locator: testEntityId('launch', 'prior-login-session'),
             digest: 'f'.repeat(64),
           },
           previousReceiptId: 'original-login-receipt',

@@ -486,7 +486,7 @@ describe('workspace canonical record schemas', () => {
         null,
         { status: 'pending', executorKind: 'worker', agentId: 'agent_codex_host' }
       );
-      const launchId = testEntityId('as', queued.id);
+      const launchId = testEntityId('launch', queued.id);
       const packageSnapshotId = 'aepsnap_selected';
       admitTestWorkerTurn(store, queued, launchId, {
         environmentPackageSnapshotId: packageSnapshotId,

@@ -178,7 +178,7 @@ function harnessFor(
   const run = async (
     turnId: string,
     sequence: number,
-    launchId = 'as_00000000-0000-7f03-8682-76a52604a84a',
+    launchId = 'launch_00000000-0000-7f03-8682-76a52604a84a',
     servers: string[] = [],
     capture: 'on' | 'off' = 'off',
     threadId = 'th_00000000-0000-730e-88b8-d76794f39a2f'
@@ -400,7 +400,7 @@ afterEach(async () => {
 });
 async function waitIdle(
   f: Awaited<ReturnType<typeof fixture>>,
-  id = 'as_00000000-0000-7f03-8682-76a52604a84a'
+  id = 'launch_00000000-0000-7f03-8682-76a52604a84a'
 ) {
   await vi.waitFor(
     async () => {
@@ -418,13 +418,13 @@ describe('Pi real Integration lifecycle', () => {
     async () => {
       const f = await fixture((n) => ({ text: `answer-${n}` }));
       cleanup.push(f.close);
-      const opened = await f.open('as_00000000-0000-7f03-8682-76a52604a84a');
+      const opened = await f.open('launch_00000000-0000-7f03-8682-76a52604a84a');
       expect(opened).toMatchObject({ disposition: 'succeeded' });
       expect(f.capability.log).toHaveLength(0);
       const firstTurn = await f.run(
         'tu_00000000-0000-7e49-8268-e35715b55d0c',
         0,
-        'as_00000000-0000-7f03-8682-76a52604a84a',
+        'launch_00000000-0000-7f03-8682-76a52604a84a',
         ['openkit-work']
       );
       expect(firstTurn).toMatchObject({ disposition: 'succeeded' });
@@ -432,7 +432,7 @@ describe('Pi real Integration lifecycle', () => {
       await waitIdle(f);
       const first = await f.send(
         'session.inspect',
-        f.selector('as_00000000-0000-7f03-8682-76a52604a84a')
+        f.selector('launch_00000000-0000-7f03-8682-76a52604a84a')
       );
       const reference = readFileSync(
         join(
@@ -440,7 +440,7 @@ describe('Pi real Integration lifecycle', () => {
           'th_00000000-0000-730e-88b8-d76794f39a2f',
           'pi',
           'agent-session-references',
-          'as_00000000-0000-7f03-8682-76a52604a84a'
+          'launch_00000000-0000-7f03-8682-76a52604a84a'
         )
       );
       expect(sha256(reference)).toBe(first.body.nativeHandleDigest);
@@ -456,7 +456,7 @@ describe('Pi real Integration lifecycle', () => {
           await f.run(
             'tu_00000000-0000-7fe3-9c5f-b9c81a62a0b4',
             1,
-            'as_00000000-0000-7f03-8682-76a52604a84a',
+            'launch_00000000-0000-7f03-8682-76a52604a84a',
             ['openkit-work']
           )
         ).disposition
@@ -483,18 +483,18 @@ describe('Pi real Integration lifecycle', () => {
             'th_00000000-0000-730e-88b8-d76794f39a2f',
             'pi',
             'agent-session-references',
-            'as_00000000-0000-7f03-8682-76a52604a84a'
+            'launch_00000000-0000-7f03-8682-76a52604a84a'
           )
         ).equals(reference)
       ).toBe(true);
       expect(
-        (await f.send('session.inspect', f.selector('as_00000000-0000-7f03-8682-76a52604a84a')))
+        (await f.send('session.inspect', f.selector('launch_00000000-0000-7f03-8682-76a52604a84a')))
           .body.nativeHandleDigest
       ).toBe(first.body.nativeHandleDigest);
       expect(f.capability.log.filter((r) => r.method === 'initialize')).toHaveLength(2);
       expect(f.capability.log.filter((r) => r.method === 'tools/list')).toHaveLength(2);
       const requestAt = f.events.findIndex((e) => e.startsWith('request:/inference/'));
-      expect(f.events.indexOf('bind:as_00000000-0000-7f03-8682-76a52604a84a')).toBeLessThan(
+      expect(f.events.indexOf('bind:launch_00000000-0000-7f03-8682-76a52604a84a')).toBeLessThan(
         requestAt
       );
       expect(f.events.indexOf('drain-end')).toBeLessThan(f.events.indexOf('final'));
@@ -507,7 +507,7 @@ describe('Pi real Integration lifecycle', () => {
       const idle = await fetch(new URL('/inference/v1/chat/completions', f.nativeTarget), {
         method: 'POST',
         headers: {
-          authorization: `Bearer ${credential('inference-as_00000000-0000-7f03-8682-76a52604a84a')}`,
+          authorization: `Bearer ${credential('inference-launch_00000000-0000-7f03-8682-76a52604a84a')}`,
         },
         body: '{}',
       });
@@ -515,13 +515,13 @@ describe('Pi real Integration lifecycle', () => {
       const sibling = await fetch(new URL('/inference/v1/chat/completions', f.nativeTarget), {
         method: 'POST',
         headers: {
-          authorization: `Bearer ${credential('inference-as_00000000-0000-7ccb-a600-607d092dffc8')}`,
+          authorization: `Bearer ${credential('inference-launch_00000000-0000-7ccb-a600-607d092dffc8')}`,
         },
         body: '{}',
       });
       expect(sibling.status).toBe(401);
       expect(
-        (await f.send('session.close', f.selector('as_00000000-0000-7f03-8682-76a52604a84a')))
+        (await f.send('session.close', f.selector('launch_00000000-0000-7f03-8682-76a52604a84a')))
           .disposition
       ).toBe('succeeded');
       expect(observations.getResponses).toEqual([405, 405]);
@@ -537,7 +537,7 @@ describe('Pi real Integration lifecycle', () => {
       cleanup.push(f.close);
       const first = allocateEntityId('tu');
       const second = allocateEntityId('tu');
-      const sessionId = allocateEntityId('as');
+      const sessionId = allocateEntityId('launch');
       const held = Promise.withResolvers<void>();
       const entered = Promise.withResolvers<void>();
       const releasedSlot = Promise.withResolvers<void>();
@@ -608,8 +608,8 @@ describe('Pi real Integration lifecycle', () => {
       cleanup.push(f.close);
       const first = allocateEntityId('tu');
       const second = allocateEntityId('tu');
-      const sessionId = allocateEntityId('as');
-      const successor = allocateEntityId('as');
+      const sessionId = allocateEntityId('launch');
+      const successor = allocateEntityId('launch');
       const successorThread = allocateEntityId('th');
       const releasedSlot = Promise.withResolvers<void>();
       const queued = releasedSlot.promise.then(async () => {
@@ -697,7 +697,7 @@ describe('Pi real Integration lifecycle', () => {
           integrationClose.mockRestore();
         }
       });
-      expect((await f.open('as_00000000-0000-7f03-8682-76a52604a84a')).disposition).toBe(
+      expect((await f.open('launch_00000000-0000-7f03-8682-76a52604a84a')).disposition).toBe(
         'succeeded'
       );
       expect((await f.run('tu_00000000-0000-7e49-8268-e35715b55d0c', 0)).disposition).toBe(
@@ -743,7 +743,7 @@ describe('Pi real Integration lifecycle', () => {
         requestTimeoutMs: 1000,
       });
       cleanup.push(f.close);
-      expect((await f.open('as_00000000-0000-7f03-8682-76a52604a84a')).disposition).toBe(
+      expect((await f.open('launch_00000000-0000-7f03-8682-76a52604a84a')).disposition).toBe(
         'succeeded'
       );
       const started = await f.run('tu_00000000-0000-7e49-8268-e35715b55d0c', 0);
@@ -770,7 +770,7 @@ describe('Pi real Integration lifecycle', () => {
               (
                 await f.send(
                   'session.inspect',
-                  f.selector('as_00000000-0000-7f03-8682-76a52604a84a')
+                  f.selector('launch_00000000-0000-7f03-8682-76a52604a84a')
                 )
               ).body
             ).toMatchObject({
@@ -786,7 +786,7 @@ describe('Pi real Integration lifecycle', () => {
         expect(
           (
             await f.open(
-              'as_00000000-0000-7ccb-a600-607d092dffc8',
+              'launch_00000000-0000-7ccb-a600-607d092dffc8',
               null,
               'th_00000000-0000-779e-b7fd-63d275d430ba'
             )
@@ -795,14 +795,14 @@ describe('Pi real Integration lifecycle', () => {
         expect(
           (
             await f.open(
-              'as_00000000-0000-770b-8a9d-a7fc1ad1b168',
+              'launch_00000000-0000-770b-8a9d-a7fc1ad1b168',
               null,
               'th_00000000-0000-730e-88b8-d76794f39a2f'
             )
           ).disposition
         ).toBe('refused');
         const rival = harnessFor(f.root, f.integration);
-        expect(await rival.open('as_00000000-0000-7c5d-83c3-54f832c04ba5')).toMatchObject({
+        expect(await rival.open('launch_00000000-0000-7c5d-83c3-54f832c04ba5')).toMatchObject({
           disposition: 'refused',
           body: { reasonCode: 'conflict' },
         });
@@ -865,11 +865,11 @@ describe('Pi real Integration lifecycle', () => {
         }
       );
       cleanup.push(f.close);
-      await f.open('as_00000000-0000-7f03-8682-76a52604a84a');
+      await f.open('launch_00000000-0000-7f03-8682-76a52604a84a');
       await f.run(
         'tu_00000000-0000-7e49-8268-e35715b55d0c',
         0,
-        'as_00000000-0000-7f03-8682-76a52604a84a',
+        'launch_00000000-0000-7f03-8682-76a52604a84a',
         ['openkit-work']
       );
       await vi.waitFor(() => expect(f.finalStatuses).toHaveLength(1), { timeout: 20000 });
@@ -878,7 +878,7 @@ describe('Pi real Integration lifecycle', () => {
       await f.run(
         'tu_00000000-0000-7fe3-9c5f-b9c81a62a0b4',
         1,
-        'as_00000000-0000-7f03-8682-76a52604a84a',
+        'launch_00000000-0000-7f03-8682-76a52604a84a',
         ['openkit-work']
       );
       await vi.waitFor(
@@ -914,7 +914,7 @@ describe('Pi real Integration lifecycle', () => {
         return (write as (...args: unknown[]) => boolean)(chunk, ...args);
       }) as Duplex['write'];
       const result = await f.send('turn.interrupt', {
-        ...f.selector('as_00000000-0000-7f03-8682-76a52604a84a'),
+        ...f.selector('launch_00000000-0000-7f03-8682-76a52604a84a'),
         turnId: 'tu_00000000-0000-7fe3-9c5f-b9c81a62a0b4',
         leaseId: `lease-${'tu_00000000-0000-7fe3-9c5f-b9c81a62a0b4'}`,
         purpose: 'interrupt',
@@ -925,8 +925,12 @@ describe('Pi real Integration lifecycle', () => {
           body: { reasonCode: 'cleanup_required' },
         });
         expect(
-          (await f.send('session.inspect', f.selector('as_00000000-0000-7f03-8682-76a52604a84a')))
-            .body.cleanupState
+          (
+            await f.send(
+              'session.inspect',
+              f.selector('launch_00000000-0000-7f03-8682-76a52604a84a')
+            )
+          ).body.cleanupState
         ).toBe('unknown');
       } else {
         await waitIdle(f);
@@ -951,18 +955,18 @@ describe('Pi real Integration lifecycle', () => {
         },
       });
       cleanup.push(f.close);
-      await f.open('as_00000000-0000-7f03-8682-76a52604a84a');
+      await f.open('launch_00000000-0000-7f03-8682-76a52604a84a');
       await f.run(
         'tu_00000000-0000-7e49-8268-e35715b55d0c',
         0,
-        'as_00000000-0000-7f03-8682-76a52604a84a',
+        'launch_00000000-0000-7f03-8682-76a52604a84a',
         ['openkit-work']
       );
       await vi.waitFor(() => expect(f.finalStatuses).toHaveLength(1), { timeout: 20000 });
       await waitIdle(f);
       const handle = await f.send(
         'session.inspect',
-        f.selector('as_00000000-0000-7f03-8682-76a52604a84a')
+        f.selector('launch_00000000-0000-7f03-8682-76a52604a84a')
       );
       const reference = readFileSync(
         join(
@@ -970,7 +974,7 @@ describe('Pi real Integration lifecycle', () => {
           'th_00000000-0000-730e-88b8-d76794f39a2f',
           'pi',
           'agent-session-references',
-          'as_00000000-0000-7f03-8682-76a52604a84a'
+          'launch_00000000-0000-7f03-8682-76a52604a84a'
         )
       );
       if (rejectedStart) {
@@ -979,7 +983,7 @@ describe('Pi real Integration lifecycle', () => {
           await f.run(
             'tu_00000000-0000-7eb4-95e8-3f9483ed62e1',
             1,
-            'as_00000000-0000-7f03-8682-76a52604a84a',
+            'launch_00000000-0000-7f03-8682-76a52604a84a',
             ['openkit-extra']
           )
         ).toMatchObject({
@@ -995,22 +999,22 @@ describe('Pi real Integration lifecycle', () => {
       expect(f.inference.requests).toHaveLength(1);
       await waitIdle(f);
       expect(
-        (await f.send('session.inspect', f.selector('as_00000000-0000-7f03-8682-76a52604a84a')))
+        (await f.send('session.inspect', f.selector('launch_00000000-0000-7f03-8682-76a52604a84a')))
           .body
       ).toMatchObject({
         state: 'open',
         cleanupState: 'clean',
       });
       expect(
-        (await f.send('session.close', f.selector('as_00000000-0000-7f03-8682-76a52604a84a')))
+        (await f.send('session.close', f.selector('launch_00000000-0000-7f03-8682-76a52604a84a')))
           .disposition
       ).toBe('succeeded');
       expect(f.bindings[0]!.childState()).toBe('absent');
       const count = f.capability.log.length;
       expect(
         (
-          await f.open('as_00000000-0000-7ccb-a600-607d092dffc8', {
-            locator: 'as_00000000-0000-7f03-8682-76a52604a84a',
+          await f.open('launch_00000000-0000-7ccb-a600-607d092dffc8', {
+            locator: 'launch_00000000-0000-7f03-8682-76a52604a84a',
             digest: String(handle.body.nativeHandleDigest),
           })
         ).disposition
@@ -1022,7 +1026,7 @@ describe('Pi real Integration lifecycle', () => {
           await f.run(
             'tu_00000000-0000-7fe3-9c5f-b9c81a62a0b4',
             0,
-            'as_00000000-0000-7ccb-a600-607d092dffc8',
+            'launch_00000000-0000-7ccb-a600-607d092dffc8',
             ['openkit-extra']
           )
         ).disposition
@@ -1036,7 +1040,7 @@ describe('Pi real Integration lifecycle', () => {
           ).toMatchObject({ body: { status: 'completed' } }),
         { timeout: 20000 }
       );
-      await waitIdle(f, 'as_00000000-0000-7ccb-a600-607d092dffc8');
+      await waitIdle(f, 'launch_00000000-0000-7ccb-a600-607d092dffc8');
       expect(requestTexts(f.inference.requests[1]!).join(' ')).toContain('answer-1');
       expect(f.inference.requests[1]!.body.tools?.map((t) => t.function.name)).toContain(
         'mcp___discovery__mcp_list_servers'
@@ -1055,7 +1059,7 @@ describe('Pi real Integration lifecycle', () => {
             'th_00000000-0000-730e-88b8-d76794f39a2f',
             'pi',
             'agent-session-references',
-            'as_00000000-0000-7ccb-a600-607d092dffc8'
+            'launch_00000000-0000-7ccb-a600-607d092dffc8'
           )
         ).equals(reference)
       ).toBe(true);
@@ -1063,7 +1067,7 @@ describe('Pi real Integration lifecycle', () => {
         `Bearer ${credential(`inference-token-${'tu_00000000-0000-7fe3-9c5f-b9c81a62a0b4'}`)}`
       );
       expect(
-        (await f.send('session.close', f.selector('as_00000000-0000-7ccb-a600-607d092dffc8')))
+        (await f.send('session.close', f.selector('launch_00000000-0000-7ccb-a600-607d092dffc8')))
           .disposition
       ).toBe('succeeded');
     },
@@ -1081,11 +1085,11 @@ describe('Pi real Integration lifecycle', () => {
             : { toolCall: { name: 'mcp__openkit_work__echo', arguments: { text: 'held' } } }
       );
       cleanup.push(f.close);
-      await f.open('as_00000000-0000-7f03-8682-76a52604a84a');
+      await f.open('launch_00000000-0000-7f03-8682-76a52604a84a');
       await f.run(
         'tu_00000000-0000-7e49-8268-e35715b55d0c',
         0,
-        'as_00000000-0000-7f03-8682-76a52604a84a',
+        'launch_00000000-0000-7f03-8682-76a52604a84a',
         ['openkit-work']
       );
       await vi.waitFor(() => expect(f.finalStatuses).toHaveLength(1), { timeout: 20000 });
@@ -1097,7 +1101,7 @@ describe('Pi real Integration lifecycle', () => {
             'th_00000000-0000-730e-88b8-d76794f39a2f',
             'pi',
             'agent-session-references',
-            'as_00000000-0000-7f03-8682-76a52604a84a'
+            'launch_00000000-0000-7f03-8682-76a52604a84a'
           ),
           'utf8'
         )
@@ -1107,7 +1111,7 @@ describe('Pi real Integration lifecycle', () => {
       await f.run(
         'tu_00000000-0000-7fe3-9c5f-b9c81a62a0b4',
         1,
-        'as_00000000-0000-7f03-8682-76a52604a84a',
+        'launch_00000000-0000-7f03-8682-76a52604a84a',
         ['openkit-work']
       );
       await vi.waitFor(
@@ -1120,8 +1124,8 @@ describe('Pi real Integration lifecycle', () => {
       // The shared close operation refuses an active Turn. The resident close owns native drain;
       // close it through the held binding, then ask Harness to release the binding.
       expect(
-        (await f.send('session.close', f.selector('as_00000000-0000-7f03-8682-76a52604a84a'))).body
-          .reasonCode
+        (await f.send('session.close', f.selector('launch_00000000-0000-7f03-8682-76a52604a84a')))
+          .body.reasonCode
       ).toBe('busy');
       const close = f.bindings[0]!.close();
       expect(f.bindings[0]!.close()).toBe(close);

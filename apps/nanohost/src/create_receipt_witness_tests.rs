@@ -856,14 +856,14 @@ fn shared<T>(value: T) -> Shared<T> {
 // Witnesses.
 // ---------------------------------------------------------------------------
 
-/// Section 4: the receipt routes ship as transport revision 3, read by both sides from
-/// one source.
+/// The receipt routes ship as one transport revision, read by both sides from one source.
+/// file.export's required key changed to launchId, so the command contract bumps 3 to 4.
 #[test]
-fn host_transport_revision_is_three() {
+fn host_transport_revision_is_four() {
     assert_eq!(
         crate::nanocore_session::NANOHOST_TRANSPORT_REVISION.trim(),
-        "3",
-        "S3 bumps the shared NanoHost transport revision from 2 to 3"
+        "4",
+        "the file.export launchId contract bumps the shared NanoHost transport revision from 3 to 4"
     );
 }
 

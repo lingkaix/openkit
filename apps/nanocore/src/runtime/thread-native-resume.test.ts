@@ -74,7 +74,7 @@ it.each([
       ensureLocalUser(coreDb);
       const store = createTestStore({ dataRoot });
       const demo = createDemoWorkspaceForUser(FIXTURE_LOCAL_USER_ID);
-      const oldSessionId = testEntityId('as', 'resume-old-codex');
+      const oldSessionId = testEntityId('launch', 'resume-old-codex');
       const timestamp = '2026-10-17T15:00:00.000Z';
       const actor = { kind: 'user' as const, id: FIXTURE_LOCAL_USER_ID };
       const storage = {
@@ -169,7 +169,7 @@ it.each([
         null,
         { status: 'pending', agentId: 'agent_opencode_server', executorKind: 'worker' }
       );
-      const launchId = testEntityId('as', 'resume-next-opencode');
+      const launchId = testEntityId('launch', 'resume-next-opencode');
       const attemptId = testEntityId('attempt', 'resume-next-attempt');
       const bindingRef = `fixture-binding:${turn.id}`;
       const target = await transitionTestNativeRuntimeTargetFields('allocate', coreDb, {

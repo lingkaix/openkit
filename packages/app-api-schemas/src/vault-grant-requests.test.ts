@@ -144,7 +144,7 @@ describe('User Login Workspace share request terms', () => {
     const bounded = {
       ...loginTerms,
       targetAgentId: 'agent_codex_host',
-      targetLaunchId: allocateEntityId('as'),
+      targetLaunchId: allocateEntityId('launch'),
       expiresAt: '2099-01-01T00:00:00.000Z',
     };
     expect(VaultGrantRequestTermsSchema.parse(bounded)).toEqual(bounded);

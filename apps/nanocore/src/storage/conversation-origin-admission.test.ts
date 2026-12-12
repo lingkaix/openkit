@@ -88,7 +88,7 @@ it.each(['existing', 'new'] as const)(
             threadId: DEMO_THREAD_ID,
             agentId: manifest.id,
             principalId: actorId,
-            launchId: 'as_00000000-0000-713e-88a7-b182503728ab',
+            launchId: 'launch_00000000-0000-713e-88a7-b182503728ab',
           })
         : undefined;
     const executor = new SimulatedTurnExecutor({ coreDb });
@@ -257,7 +257,7 @@ describe('existing Worker origin admission', () => {
         threadId: thread.id,
         agentId: setup.manifest.id,
         principalId: actorId,
-        launchId: 'as_00000000-0000-713e-88a7-b182503728ab',
+        launchId: 'launch_00000000-0000-713e-88a7-b182503728ab',
       });
       const app = createAppWithWorkspaceAuthority({
         agentManifests: [setup.manifest],
@@ -463,7 +463,7 @@ describe('existing Worker origin admission', () => {
             expect(native.executor.launches).toBe(0);
             expect(facts().admissions).toEqual(before.admissions);
             expect(facts().resident).toMatchObject({
-              id: 'as_00000000-0000-713e-88a7-b182503728ab',
+              id: 'launch_00000000-0000-713e-88a7-b182503728ab',
               state: 'claimed',
               occupiedTurnId: null,
               releasedAt: expect.any(String),

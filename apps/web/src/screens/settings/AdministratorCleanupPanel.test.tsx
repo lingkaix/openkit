@@ -52,7 +52,7 @@ const BRANCHES = [
       workspaceId: 'ws_2a45e7bf-14f3-75a5-b6ba-4c882c39b860',
       threadId: 'th_44a0ec5a-ea17-71c2-b5a5-cf5aec8b20fa',
       turnId: 'tu_ad0b0bac-3955-7171-a6e6-94c53ef0f7d6',
-      launchId: 'as_e88d664a-fd4b-799e-a5bf-3bf7f663b027',
+      launchId: 'launch_e88d664a-fd4b-799e-a5bf-3bf7f663b027',
     },
     state: {
       state: 'cleanup-failed',
@@ -65,7 +65,7 @@ const BRANCHES = [
     target: {
       kind: 'harness-handle',
       harnessHandleId: 'binding-three',
-      launchId: 'as_fee220fe-1629-7f75-9f57-87629c409d80',
+      launchId: 'launch_fee220fe-1629-7f75-9f57-87629c409d80',
       workspaceId: 'ws_683c43e2-2c97-7b27-8e0c-41c76f7818c9',
       threadId: 'th_48e5122c-8863-775b-be40-6388b0b26140',
     },

@@ -356,7 +356,7 @@ describe('workspace sync records', () => {
       const producer = {
         actor: { kind: 'agent', id: 'agent_builder', responsibleUserId: null },
         agentId: 'agent_builder',
-        launchId: 'as_00000000-0000-7000-8000-000000000001',
+        launchId: 'launch_00000000-0000-7000-8000-000000000001',
         requestId: '00000000-0000-4000-8000-000000000001',
         threadId: 'th_00000000-0000-7000-8000-000000000001',
         turnId: 'tu_00000000-0000-7000-8000-000000000001',

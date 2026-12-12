@@ -129,5 +129,5 @@ export async function continueTestWorkerThread(store: FsStore, turnId: string) {
       externallyInfluenced: false,
     }
   );
-  return admitTestWorkerTurn(store, next, testEntityId('as', next.id));
+  return admitTestWorkerTurn(store, next, testEntityId('launch', next.id));
 }

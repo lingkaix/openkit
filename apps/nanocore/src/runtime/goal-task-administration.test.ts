@@ -216,7 +216,7 @@ async function fixture() {
     reviewContext: null,
   });
   const turnInput = serializeStructuredWorkerDelegationRequest(request);
-  const launchId = allocateEntityId('as');
+  const launchId = allocateEntityId('launch');
   const fixtureSessionStartedAt216 = new Date().toISOString();
   const turn = await store.createTurn(
     workspace.id,

@@ -63,7 +63,7 @@ it('retains the exact scheduler preparation and submission without Native Core c
   });
   const binding = {
     attemptId: allocateEntityId('attempt'),
-    launchId: allocateEntityId('as'),
+    launchId: allocateEntityId('launch'),
     inputRef: 'fixture-package',
     bindingRef: 'fixture-binding',
   };

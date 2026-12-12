@@ -444,7 +444,7 @@ describe('native Store authority and immutable closure', () => {
   });
 
   it.each(['message', 'display'])('preserves %s history on terminal replay', async (kind) => {
-    const launchId = allocateEntityId('as');
+    const launchId = allocateEntityId('launch');
     const f = await workspaceFixture(launchId);
     const first =
       kind === 'message'

@@ -26,7 +26,7 @@ function currentPackage() {
   });
   const trace = createWorkerContextPackageTrace({
     packageFiles,
-    launchId: 'as_00000000-0000-77fe-a8c9-41ee91fa0b94',
+    launchId: 'launch_00000000-0000-77fe-a8c9-41ee91fa0b94',
     packageSnapshotId: 'snapshot',
     requestId: 'req_context',
     goalId: null,

@@ -310,7 +310,7 @@ describe('E9 native ingress and monotonic context facts', () => {
     );
     const db = openWorkspaceDb(root, workspace.id);
     try {
-      const run = admitTestThreadRun(db, thread.id, turn.id, allocateEntityId('as'), {
+      const run = admitTestThreadRun(db, thread.id, turn.id, allocateEntityId('launch'), {
         environmentPackageSnapshotId: 'aepsnap_first',
         retainedStorage: {
           storageRef: allocateEntityId('wst'),
@@ -357,7 +357,7 @@ describe('E9 native ingress and monotonic context facts', () => {
         null,
         options
       );
-      const successor = admitTestWorkerTurn(reopened, next, allocateEntityId('as'));
+      const successor = admitTestWorkerTurn(reopened, next, allocateEntityId('launch'));
       expect(successor.externallyInfluenced).toBe(true);
     } finally {
       db.sqlite.close();

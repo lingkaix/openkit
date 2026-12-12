@@ -113,7 +113,7 @@ describe('Vault grant narrowing', () => {
     const { db, grant: original, reference, workspaceId } = await fixture();
     try {
       const agentId = randomUUID();
-      const launchId = allocateEntityId('as');
+      const launchId = allocateEntityId('launch');
       const result = await narrowVaultGrant(db, {
         grantId: original.grantId,
         replacementGrantId: allocateEntityId('grant'),

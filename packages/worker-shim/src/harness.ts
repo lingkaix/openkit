@@ -300,7 +300,7 @@ class ResidentRuntime {
     if (
       !adapter ||
       (this.adapterId !== null && this.adapterId !== body.adapterId) ||
-      !isEntityId('as', body.launchId)
+      !isEntityId('launch', body.launchId)
     ) {
       throw harnessError('unsupported');
     }
@@ -564,7 +564,7 @@ class ResidentRuntime {
     }
     if (this.draining) throw harnessError('busy', 'harness.draining');
     if (session.activeTurn || session.cleanupState !== 'clean')
-      throw harnessError('busy', 'agentSession.activeTurn');
+      throw harnessError('busy', 'harnessHandle.activeTurn');
     if (this.activeTurnCount() >= this.maxActiveTurns)
       throw harnessError('busy', 'harness.activeTurns');
     const inputPaths = workerSessionInputPaths(session.launchId);
@@ -859,7 +859,7 @@ class ResidentRuntime {
     const session = this.requireSession(body);
     if (session.activeTurn) {
       if (session.cleanupState === 'unknown') throw harnessError('cleanup_required');
-      throw harnessError('busy', 'agentSession.activeTurn');
+      throw harnessError('busy', 'harnessHandle.activeTurn');
     }
     session.closing = true;
     try {
@@ -937,7 +937,7 @@ class ResidentRuntime {
     threadId: string,
     adapterId: string
   ) {
-    if (!isEntityId('as', resume.locator)) {
+    if (!isEntityId('launch', resume.locator)) {
       throw harnessError('missing');
     }
     let reference: Buffer;

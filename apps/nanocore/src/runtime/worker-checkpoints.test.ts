@@ -107,7 +107,7 @@ describe('worker checkpoint storage', () => {
         requestInputHash: 'sha256:exact_terminal_checkpoint',
         stage: 'running_worker',
         iteration: 0,
-        workerSessionId: testEntityId('as', 'terminal-checkpoint'),
+        workerSessionId: testEntityId('launch', 'terminal-checkpoint'),
         contextDigest: 'sha256:original-context',
         now: () => '2026-05-31T00:00:00.000Z',
       });
@@ -123,7 +123,7 @@ describe('worker checkpoint storage', () => {
         { stage: 'failed', stopReason: 'error' },
         { stopReason: 'length' },
         { iteration: 1 },
-        { workerSessionId: testEntityId('as', 'contradictory-session') },
+        { workerSessionId: testEntityId('launch', 'contradictory-session') },
         { contextDigest: 'sha256:contradictory-context' },
         { diagnosticsSummary: null },
       ] as const) {
@@ -506,7 +506,7 @@ describe('worker checkpoint storage', () => {
         requestInputHash: 'sha256:tu_00000000-0000-784a-b5cd-eb5f8f622c05',
         stage: 'running_worker',
         iteration: 1,
-        workerSessionId: testEntityId('as', 'session_demo'),
+        workerSessionId: testEntityId('launch', 'session_demo'),
         contextDigest: 'sha256:ctx_demo',
         diagnosticsSummary: createWorkerCheckpointEvidenceDiagnostics({
           itemIds: ['it_00000000-0000-7a37-91be-d019992bbed5'],
@@ -552,7 +552,7 @@ describe('worker checkpoint storage', () => {
           turnId: 'tu_00000000-0000-784a-b5cd-eb5f8f622c05',
           goalId: 'goal_demo',
           taskId: 'task_demo',
-          launchId: testEntityId('as', 'session_demo'),
+          launchId: testEntityId('launch', 'session_demo'),
           phase: 'checkpoint',
           summary: 'Worker checkpoint terminal: completed.',
           outcome: 'succeeded',
@@ -577,7 +577,7 @@ describe('worker checkpoint storage', () => {
           owner: { kind: 'workspace', workspaceId: 'ws_00000000-0000-7000-8000-000000000001' },
           threadId: 'th_00000000-0000-7000-8000-000000000001',
           turnId: 'tu_00000000-0000-784a-b5cd-eb5f8f622c05',
-          launchId: testEntityId('as', 'session_demo'),
+          launchId: testEntityId('launch', 'session_demo'),
           capabilityId: 'runtime.worker_turn',
           family: 'runtime',
           operation: 'worker.checkpoint.terminal',
@@ -594,7 +594,7 @@ describe('worker checkpoint storage', () => {
           workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
           threadId: 'th_00000000-0000-7000-8000-000000000001',
           turnId: 'tu_00000000-0000-784a-b5cd-eb5f8f622c05',
-          launchId: testEntityId('as', 'session_demo'),
+          launchId: testEntityId('launch', 'session_demo'),
           responsibleUserId: 'usr_00000000-0000-7e68-8ab1-8dcac1be1b5b',
           category: 'runtime',
           unit: 'sandbox_sessions',
@@ -624,11 +624,11 @@ describe('worker checkpoint storage', () => {
         requestInputHash: 'sha256:tu_00000000-0000-7a0d-b527-6df9c8763406',
         stage: 'running_worker',
         iteration: 1,
-        workerSessionId: testEntityId('as', 'session_backend'),
+        workerSessionId: testEntityId('launch', 'session_backend'),
         now: () => '2026-05-31T00:00:00.000Z',
       });
       recordWorkerBackendTeardownEvidence(workspaceDb, {
-        launchId: testEntityId('as', 'session_backend'),
+        launchId: testEntityId('launch', 'session_backend'),
         backendType: 'openshell',
         backendVersion: '0.0.80',
         completedAt: '2026-05-31T00:09:00.000Z',
@@ -662,7 +662,7 @@ describe('worker checkpoint storage', () => {
         )
       ).toEqual([
         expect.objectContaining({
-          launchId: testEntityId('as', 'session_backend'),
+          launchId: testEntityId('launch', 'session_backend'),
           backendType: 'openshell',
           backendVersion: '0.0.80',
           goalId: 'goal_backend',
@@ -1063,7 +1063,7 @@ describe('worker checkpoint storage', () => {
           ...target(cases.session),
           stage: 'completed',
           stopReason: 'completed',
-          workerSessionId: testEntityId('as', 'closeout-other-session'),
+          workerSessionId: testEntityId('launch', 'closeout-other-session'),
           iteration: 0,
           now: () => '2026-05-31T00:12:00.000Z',
         })

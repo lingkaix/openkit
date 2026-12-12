@@ -59,7 +59,7 @@ export function nanoHostSandboxCompatibilityKey(
                       rule.id === 'openkit-context-package' &&
                       rule.workerPath === contextRoot
                     ) {
-                      return { ...rule, workerPath: 'agent-session-context' };
+                      return { ...rule, workerPath: 'launch-context' };
                     }
                     if (rule.workerPath === mainWorktreePath) {
                       return { ...rule, workerPath: 'worker-storage-worktree' };
@@ -81,7 +81,7 @@ export function nanoHostSandboxCompatibilityKey(
                     ) {
                       return {
                         ...rule,
-                        workerPath: `agent-session${rule.workerPath.slice(sessionRoot.length)}`,
+                        workerPath: `launch${rule.workerPath.slice(sessionRoot.length)}`,
                       };
                     }
                     return rule;
@@ -100,7 +100,7 @@ export function nanoHostSandboxCompatibilityKey(
             id: file.id,
             target:
               file.id === 'agent-environment-package' && file.target === packagePath
-                ? 'agent-session-package'
+                ? 'launch-package'
                 : file.target,
           })),
           id: environmentPackage.scope.workspaceId,
@@ -126,20 +126,20 @@ export function nanoHostSandboxCompatibilityKey(
             // Private disposable namespaces vary by AgentSession inside one physical Sandbox.
             slots: layout.slots.map((slot) =>
               slot.id === 'context'
-                ? { ...slot, path: 'agent-session-context' }
+                ? { ...slot, path: 'launch-context' }
                 : slot.id === 'main-worktree'
                   ? { ...slot, path: 'worker-storage-worktree' }
                   : slot.id === 'turn-output'
-                    ? { ...slot, path: 'agent-session-output' }
+                    ? { ...slot, path: 'launch-output' }
                     : slot.path.startsWith(`${sessionRoot}/`)
-                      ? { ...slot, path: `agent-session-slot/${slot.id}` }
+                      ? { ...slot, path: `launch-slot/${slot.id}` }
                       : slot
             ),
-            control: { ...layout.control, contextRoot: 'agent-session-context' },
+            control: { ...layout.control, contextRoot: 'launch-context' },
           },
           outputs: environmentPackage.workspace.outputs.map((output) =>
             output.id === 'turn-output-root' && output.path === `${sessionRoot}/outputs`
-              ? { ...output, path: 'agent-session-output' }
+              ? { ...output, path: 'launch-output' }
               : output.path === mainWorktreePath
                 ? { ...output, path: 'worker-storage-worktree' }
                 : output
@@ -212,11 +212,11 @@ function nanoHostStaticWorkspaceInput(
     source: slotId === 'context' ? { kind: source.kind } : source,
     target:
       slotId === 'context'
-        ? 'agent-session-context'
+        ? 'launch-context'
         : slotId === 'main-worktree'
           ? 'worker-storage-worktree'
           : input.target.startsWith(`${sessionRoot}/`)
-            ? `agent-session${input.target.slice(sessionRoot.length)}`
+            ? `launch${input.target.slice(sessionRoot.length)}`
             : input.target,
   };
 }

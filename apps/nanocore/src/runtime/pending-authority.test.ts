@@ -487,7 +487,7 @@ async function capturedFixture() {
   const environmentPackage = await resolveAgentEnvironmentPackage({
     coreDb: f.coreDb,
     agentSetup: setup,
-    launchId: allocateEntityId('as'),
+    launchId: allocateEntityId('launch'),
     backend: { kind: 'openshell' },
     createdAt: turn.startedAt!,
     requestId: commandRequestId,

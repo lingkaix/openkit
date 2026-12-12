@@ -350,7 +350,7 @@ export function withLifecycleStageTelemetry<T>(
           ...(stage.turnId ? { 'openkit.turn.id': stage.turnId } : {}),
           ...(stage.threadId ? { 'openkit.thread.id': stage.threadId } : {}),
           ...(stage.workspaceId ? { 'openkit.workspace.id': stage.workspaceId } : {}),
-          ...(stage.launchId ? { 'openkit.agent.session.id': stage.launchId } : {}),
+          ...(stage.launchId ? { 'openkit.launch.id': stage.launchId } : {}),
           ...(stage.packageSnapshotId
             ? { 'openkit.package.snapshot.id': stage.packageSnapshotId }
             : {}),

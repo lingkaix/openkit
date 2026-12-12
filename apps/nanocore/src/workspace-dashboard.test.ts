@@ -256,7 +256,7 @@ describe('workspace dashboard app API', () => {
     const artifactRequestId = 'artifact-create-workspace-completion';
     const artifactBody = 'Review is complete.';
 
-    admitTestWorkerTurn(store, activeTurn, testEntityId('as', activeTurn.id));
+    admitTestWorkerTurn(store, activeTurn, testEntityId('launch', activeTurn.id));
 
     const approval = store.createApproval({
       id: 'ap_workspace_attention',

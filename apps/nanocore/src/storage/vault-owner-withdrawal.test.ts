@@ -632,7 +632,7 @@ describe('departed User owner withdrawal', () => {
       receiptId: randomUUID(),
       planId: plan.planId,
       grantId: f.grant.grantId,
-      launchId: allocateEntityId('as'),
+      launchId: allocateEntityId('launch'),
       backendSummary: 'Synthetic completed connection.',
       injectedAt: new Date().toISOString(),
       revocationStatus: 'active',

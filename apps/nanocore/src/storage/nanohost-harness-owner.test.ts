@@ -280,7 +280,7 @@ it('settles the original session-open result on Native and consumes it only on C
       const runtime = runtimeFacts('open');
       const session = {
         ...sessionFacts('open'),
-        launchId: testEntityId('as', 'live-harness-open'),
+        launchId: testEntityId('launch', 'live-harness-open'),
         threadId: testEntityId('th', 'live-harness-open'),
         workspaceId: testEntityId('ws', 'live-harness-open'),
       };
@@ -505,7 +505,7 @@ it.each(['succeeded', 'unknown'] as const)(
         const runtime = runtimeFacts('closing-idle');
         const session = {
           ...sessionFacts('closing-idle'),
-          launchId: testEntityId('as', 'closing-idle'),
+          launchId: testEntityId('launch', 'closing-idle'),
         };
         const sibling = {
           ...sessionFacts('occupied-sibling'),

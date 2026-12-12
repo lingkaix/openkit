@@ -1022,7 +1022,7 @@ describe('workspace review application', () => {
             sandboxId: `sandbox_test_${changeSet.materializationRecordId}`,
             workSlot: 'work',
             collectionId: 'baseline',
-            launchId: testEntityId('as', 'accepted-native-session'),
+            launchId: testEntityId('launch', 'accepted-native-session'),
             threadId: testEntityId('th', 'accepted-native-thread'),
             turnId: testEntityId('tu', 'accepted-native-turn'),
             packageSnapshotId: `aepsnap_test_${changeSet.materializationRecordId}`,

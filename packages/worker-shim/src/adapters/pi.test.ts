@@ -458,7 +458,7 @@ export default function (pi) {
       workspaceId: 'ws_00000000-0000-7ac9-b7d9-236a01857edc',
       threadId: 'th_00000000-0000-730e-88b8-d76794f39a2f',
       turnId: 'tu_00000000-0000-7e49-8268-e35715b55d0c',
-      launchId: 'as_00000000-0000-7cdd-bdd1-9b4637990c65',
+      launchId: 'launch_00000000-0000-7cdd-bdd1-9b4637990c65',
       packageSnapshotId: 'package-1',
     };
     const packagePath = join(f.dirs.root, 'package.json');

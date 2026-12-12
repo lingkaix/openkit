@@ -228,7 +228,7 @@ describe('public self Memory search', () => {
             workspaceId: f.workspace.id,
             threadId: timeline.id,
             turnId: testEntityId('tu', 'memory-search-unproved-turn'),
-            launchId: testEntityId('as', 'memory-search-unproved-session'),
+            launchId: testEntityId('launch', 'memory-search-unproved-session'),
             packageSnapshotId: 'unproved-package',
           },
         },

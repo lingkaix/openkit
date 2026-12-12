@@ -117,7 +117,7 @@ async function idleStopFixture() {
     attachmentGeneration: 2,
     state: 'attached',
     currentSandboxBindingRef: 'resident-original',
-    reservationLaunchId: testEntityId('as', 'original'),
+    reservationLaunchId: testEntityId('launch', 'original'),
     currentThreadId: AFFECTED_THREAD_ID,
     currentWorkSlotRef: 'original-slot',
     deploymentId: 'deployment-original',

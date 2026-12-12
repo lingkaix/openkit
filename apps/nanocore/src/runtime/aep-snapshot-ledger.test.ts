@@ -122,7 +122,7 @@ async function createEnvironmentPackage(turnInput = 'Run tests'): Promise<AgentE
         },
       },
       agentSetup: createTestAgentSetup(),
-      launchId: 'as_00000000-0000-7b98-8803-ea4242ad797b',
+      launchId: 'launch_00000000-0000-7b98-8803-ea4242ad797b',
       triggerActor: { kind: 'user', id: 'usr_00000000-0000-7000-8000-000000000001' },
       backend: {
         kind: 'openshell',
@@ -210,7 +210,7 @@ describe('AEP snapshot ledger', () => {
 
   it('pins the v0.2.0 retained Knowledge overview pointer digest through the AEP snapshot', async () => {
     const input = 'Run tests';
-    const launchId = 'as_00000000-0000-7b98-8803-ea4242ad797b';
+    const launchId = 'launch_00000000-0000-7b98-8803-ea4242ad797b';
     const turnInput = workerInputWithKnowledgeOverview(input, launchId);
     const db = createWorkspaceDb();
     const environmentPackage = await createEnvironmentPackage(turnInput);
@@ -249,7 +249,7 @@ describe('AEP snapshot ledger', () => {
       });
       for (let index = 0; index < 64; index += 1) {
         const other = structuredClone(named);
-        other.scope.launchId = testEntityId('as', `as_other_${index}`);
+        other.scope.launchId = testEntityId('launch', `as_other_${index}`);
         other.snapshotId = `other_snapshot_${index}`;
         await recordAgentEnvironmentPackageSnapshot(db, {
           environmentPackage: other,
@@ -304,8 +304,8 @@ describe('AEP snapshot ledger', () => {
           dirname(dirname(snapshotPath(db, named))),
           '..',
           fixture === 'unsafe-empty-session'
-            ? 'as_00000000-0000-71da-995d-2a1aa4a33448\\session'
-            : 'as_00000000-0000-7436-9246-ac6dd3ca3fe4',
+            ? 'launch_00000000-0000-71da-995d-2a1aa4a33448\\session'
+            : 'launch_00000000-0000-7436-9246-ac6dd3ca3fe4',
           'aep-snapshots'
         );
         mkdirSync(
@@ -338,10 +338,10 @@ describe('AEP snapshot ledger', () => {
     try {
       const upper = await createEnvironmentPackage();
       upper.snapshotId = 'Named';
-      upper.scope.launchId = 'as_00000000-0000-700c-ad9c-2f2b80087807';
+      upper.scope.launchId = 'launch_00000000-0000-700c-ad9c-2f2b80087807';
       const lower = structuredClone(upper);
       lower.snapshotId = 'named';
-      lower.scope.launchId = 'as_00000000-0000-7b98-8803-ea4242ad797b';
+      lower.scope.launchId = 'launch_00000000-0000-7b98-8803-ea4242ad797b';
       const expected = [];
       for (const environmentPackage of [upper, lower]) {
         expected.push(
@@ -430,8 +430,8 @@ describe('AEP snapshot ledger', () => {
     const named = await createEnvironmentPackage();
     try {
       for (const sessionId of [
-        'as_00000000-0000-7b98-8803-ea4242ad797b',
-        'as_00000000-0000-790a-b857-e646f4bf0020',
+        'launch_00000000-0000-7b98-8803-ea4242ad797b',
+        'launch_00000000-0000-790a-b857-e646f4bf0020',
       ]) {
         named.scope.launchId = sessionId;
         await recordAgentEnvironmentPackageSnapshot(db, {
@@ -853,7 +853,7 @@ describe('AEP snapshot ledger', () => {
       snapshotId: environmentPackage.snapshotId,
       workspaceId: 'ws_00000000-0000-73c3-900f-8d310e4ba201',
       turnId: 'tu_00000000-0000-7b5c-9add-c4bfc5a04575',
-      launchId: 'as_00000000-0000-7b98-8803-ea4242ad797b',
+      launchId: 'launch_00000000-0000-7b98-8803-ea4242ad797b',
       agentId: 'agent_codex_host',
       packageId: environmentPackage.packageId,
     });
@@ -1359,7 +1359,7 @@ describe('AEP snapshot ledger', () => {
           ...record,
           snapshot: { ...record.snapshot, packageId: 'aep_tampered' },
         },
-        { ...record, launchId: 'as_00000000-0000-7a2c-a8aa-2e6e0f27a26d' },
+        { ...record, launchId: 'launch_00000000-0000-7a2c-a8aa-2e6e0f27a26d' },
         { ...record, contentDigest: '0'.repeat(64) },
       ];
 

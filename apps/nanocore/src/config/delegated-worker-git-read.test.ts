@@ -264,7 +264,7 @@ async function fixture(repositoryCount = 1, distinctIssuer = false) {
     null,
     { status: 'pending', agentId, executorKind: 'worker' }
   );
-  const sessionId = allocateEntityId('as');
+  const sessionId = allocateEntityId('launch');
   const sourceIds = Array.from({ length: repositoryCount }, (_, index) => `repository-${index}`);
   const commit = 'a'.repeat(40);
   const sourceCatalog = parseWorkspaceDataSourceCatalog({

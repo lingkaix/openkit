@@ -46,7 +46,7 @@ vi.mock('node:fs/promises', async (importOriginal) => {
 });
 
 const lineage: WorkerLineage = {
-  launchId: 'as_00000000-0000-7b9e-b1e6-bde4a0770a73',
+  launchId: 'launch_00000000-0000-7b9e-b1e6-bde4a0770a73',
   packageSnapshotId: 'aepsnap_worker_1',
   requestId: 'req_worker_1',
   threadId: 'th_00000000-0000-7000-8000-000000000001',

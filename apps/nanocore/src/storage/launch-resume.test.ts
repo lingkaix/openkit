@@ -29,10 +29,10 @@ it('recovers the reported launch, package and attachment after a new run superse
   const agentSetup = createTestAgentSetup({ agentId, adapter: 'opencode' });
   const selected = { agentId, runtimeKind: agentSetup.manifest.runtime.kind, adapter: 'opencode' };
   const resume = () =>
-    selectThreadNativeResumeSource(threadId, testEntityId('as', 'successor'), selected, db);
+    selectThreadNativeResumeSource(threadId, testEntityId('launch', 'successor'), selected, db);
   const digest = 'a'.repeat(64);
   const launch = async (key: string, createdAt: string) => {
-    const id = testEntityId('as', key);
+    const id = testEntityId('launch', key);
     const storage = {
       storageRef: 'wst_00000000-0000-7ac8-9f6c-13552db6aa87',
       workSlotRef: key,

@@ -272,14 +272,8 @@ function declarationRequiredInjectionPath(
  * @returns AEP-supported grant scope.
  * @throws Error when a capability-call or server lifetime is used for worker launch credentials.
  */
-export function aepVaultGrantScope(
-  grant: VaultGrantRecord
-): 'agent-session' | 'turn' | 'workspace' {
-  if (
-    grant.lifetime === 'turn' ||
-    grant.lifetime === 'agent-session' ||
-    grant.lifetime === 'workspace'
-  ) {
+export function aepVaultGrantScope(grant: VaultGrantRecord): 'launch' | 'turn' | 'workspace' {
+  if (grant.lifetime === 'turn' || grant.lifetime === 'launch' || grant.lifetime === 'workspace') {
     return grant.lifetime;
   }
 

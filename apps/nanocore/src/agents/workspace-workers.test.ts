@@ -392,33 +392,33 @@ describe('worker.list operation', () => {
     const liveSession = await createCurrentWorker(coreDb, store, {
       publishLater: true,
       agentId: 'agent_removed_codex',
-      sessionId: 'as_00000000-0000-7285-8900-19db303a73c0',
+      sessionId: 'launch_00000000-0000-7285-8900-19db303a73c0',
       threadId: liveThread.id,
       turnId: 'tu_00000000-0000-70ac-880b-8087adbcb6c1',
     });
     await createCurrentWorker(coreDb, store, {
       agentId: 'agent_removed_codex',
-      sessionId: 'as_00000000-0000-70b4-8d5f-3842173f113d',
+      sessionId: 'launch_00000000-0000-70b4-8d5f-3842173f113d',
       threadId: closedThread.id,
       turnId: 'tu_00000000-0000-70b4-8d5f-3842173f113d',
       historyOnly: true,
     });
     const idleSession = await createCurrentWorker(coreDb, store, {
       agentId: 'agent_removed_codex',
-      sessionId: 'as_00000000-0000-780a-a435-d0f1f7a9c9b2',
+      sessionId: 'launch_00000000-0000-780a-a435-d0f1f7a9c9b2',
       occupied: false,
       threadId: idleThread.id,
       turnId: 'tu_00000000-0000-7e72-a456-0270c65934a6',
     });
     const prelaunchSession = await createCurrentWorker(coreDb, store, {
       agentId: 'agent_removed_codex',
-      sessionId: 'as_00000000-0000-70f1-aa0b-7c49c5a815d5',
+      sessionId: 'launch_00000000-0000-70f1-aa0b-7c49c5a815d5',
       threadId: prelaunchThread.id,
       turnId: 'tu_00000000-0000-7a5b-bdc1-1800ee3a79ba',
     });
     const halfNullSession = await createCurrentWorker(coreDb, store, {
       agentId: 'agent_removed_codex',
-      sessionId: 'as_00000000-0000-7176-8240-cb8e2db56a9b',
+      sessionId: 'launch_00000000-0000-7176-8240-cb8e2db56a9b',
       threadId: halfNullThread.id,
       turnId: 'tu_00000000-0000-7420-9535-a55451a2a2f3',
     });
@@ -544,8 +544,8 @@ describe('worker.list operation', () => {
         turnOccupied: true,
       });
       expect(byThread[halfNullThread.id]?.work).toEqual({ kind: 'unavailable' });
-      expect(idleSession.id).toBe('as_00000000-0000-780a-a435-d0f1f7a9c9b2');
-      expect(prelaunchSession.id).toBe('as_00000000-0000-70f1-aa0b-7c49c5a815d5');
+      expect(idleSession.id).toBe('launch_00000000-0000-780a-a435-d0f1f7a9c9b2');
+      expect(prelaunchSession.id).toBe('launch_00000000-0000-70f1-aa0b-7c49c5a815d5');
     } finally {
       await shutdownControlStoreWorkerClient();
       coreDb.sqlite.close();
@@ -554,8 +554,8 @@ describe('worker.list operation', () => {
 
   it('reports missing Turns and conflicting checkpoint session lineage as unavailable', async () => {
     for (const [turnId, workerSessionId] of [
-      ['tu_00000000-0000-76d4-be96-fe2dccab50f4', 'as_00000000-0000-70c0-addb-3f25fbfb971f'],
-      ['tu_00000000-0000-7ac3-97b3-02904dd64098', 'as_00000000-0000-7436-9246-ac6dd3ca3fe4'],
+      ['tu_00000000-0000-76d4-be96-fe2dccab50f4', 'launch_00000000-0000-70c0-addb-3f25fbfb971f'],
+      ['tu_00000000-0000-7ac3-97b3-02904dd64098', 'launch_00000000-0000-7436-9246-ac6dd3ca3fe4'],
     ]) {
       const coreDb = createCoreDb();
       const store = await createDemoStore({ dataRoot: coreDb.dataRoot });
@@ -565,7 +565,7 @@ describe('worker.list operation', () => {
       );
       await createCurrentWorker(coreDb, store, {
         agentId: 'agent_codex_host',
-        sessionId: 'as_00000000-0000-70c0-addb-3f25fbfb971f',
+        sessionId: 'launch_00000000-0000-70c0-addb-3f25fbfb971f',
         threadId: thread.id,
         turnId: 'tu_00000000-0000-7ac3-97b3-02904dd64098',
       });
@@ -621,7 +621,7 @@ describe('worker.list operation', () => {
       threadId: predecessorThread.id,
       agentId: 'agent_codex_host',
       turnId: 'tu_00000000-0000-7b64-ab5a-4855db181098',
-      sessionId: 'as_00000000-0000-7c5d-93c5-ea2808ca86f8',
+      sessionId: 'launch_00000000-0000-7c5d-93c5-ea2808ca86f8',
     });
     const [predecessorTurn] = store.listThreadTurns(
       'ws_00000000-0000-7000-8000-000000000001',
@@ -635,7 +635,7 @@ describe('worker.list operation', () => {
     const session = await createCurrentWorker(coreDb, store, {
       publishLater: true,
       agentId: 'agent_codex_host',
-      sessionId: 'as_00000000-0000-7c5d-93c5-ea2808ca86f7',
+      sessionId: 'launch_00000000-0000-7c5d-93c5-ea2808ca86f7',
       occupied: false,
       threadId: thread.id,
       turnId: 'tu_00000000-0000-7b64-ab5a-4855db181097',
@@ -848,7 +848,7 @@ it('admits current administrators to foreign private Threads under the accepted 
   );
   await createCurrentWorker(coreDb, store, {
     agentId: 'agent_codex_host',
-    sessionId: 'as_00000000-0000-7a52-acda-ab0e51b27751',
+    sessionId: 'launch_00000000-0000-7a52-acda-ab0e51b27751',
     threadId: foreign.id,
     turnId: 'tu_00000000-0000-75a4-a0e0-d617a6fe00cb',
   });

@@ -43,7 +43,7 @@ describe('NanoHost worker governance helpers', () => {
     });
     for (const candidate of [
       '/workspace/outputs/report.md',
-      '/openkit/sessions/as_00000000-0000-7340-a2c1-1f85dfa9bafb/outputs/report.md',
+      '/openkit/sessions/launch_00000000-0000-7340-a2c1-1f85dfa9bafb/outputs/report.md',
     ]) {
       expect(() => resolveNanoHostExportPath(environmentPackage, candidate)).toThrow(
         'outside every declared output slot'
@@ -184,7 +184,7 @@ describe('NanoHost worker governance helpers', () => {
         const userId = ensureLocalUser(coreDb);
         const store = await createDemoStore({ dataRoot }, userId);
         const { workspace, thread } = createDemoWorkspaceForUser(userId);
-        const launchId = allocateEntityId('as');
+        const launchId = allocateEntityId('launch');
         const turn = await store.createTurn(workspace.id, thread.id, 'Use catalog skill', {
           kind: 'user',
           id: userId,
@@ -344,7 +344,7 @@ async function createNanoHostPackage(): Promise<AgentEnvironmentPackage> {
       agentSetup: createTestAgentSetup({
         imageRef: 'ghcr.io/openkit/codex-worker:test',
       }),
-      launchId: 'as_00000000-0000-79c6-aae9-aedf5075fd1f',
+      launchId: 'launch_00000000-0000-79c6-aae9-aedf5075fd1f',
       triggerActor: turn.triggerActor,
       userId: 'usr_00000000-0000-7000-8000-000000000001',
       backend: {

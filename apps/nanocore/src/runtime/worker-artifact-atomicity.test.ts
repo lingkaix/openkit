@@ -134,7 +134,7 @@ async function fixture() {
   const environmentPackage = await resolveAgentEnvironmentPackage({
     coreDb,
     agentSetup: createTestAgentSetup(),
-    launchId: allocateEntityId('as'),
+    launchId: allocateEntityId('launch'),
     triggerActor: turn.triggerActor,
     backend: { kind: 'openshell' },
     createdAt: turn.startedAt!,

@@ -136,7 +136,7 @@ async function seedHeldRoot() {
     { turnId: heldTurnId }
   );
   const quietThread = await store.createThread(workspaceId, 'No-effect work');
-  const launchId = testEntityId('as', 'restart-hold');
+  const launchId = testEntityId('launch', 'restart-hold');
   const bindingRef = `binding_${heldTurnId}`;
   const operationId = `operation_${heldTurnId}`;
   const now = () => '2026-07-05T00:00:02.000Z';
@@ -153,7 +153,7 @@ async function seedHeldRoot() {
   const noEffect = recordTestExecutionAttempt(coreDb, {
     entry: admission(coreDb, workspaceId, 'none', quietThread.id, noEffectTurnId),
     attemptId: allocateEntityId('attempt'),
-    launchId: testEntityId('as', 'restart-hold-none'),
+    launchId: testEntityId('launch', 'restart-hold-none'),
     inputRef: `aepsnap_${noEffectTurnId}_none`,
     bindingRef: `binding_${noEffectTurnId}`,
     now,

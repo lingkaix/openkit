@@ -101,7 +101,7 @@ describe('WorkspaceWorkersResponseSchema', () => {
   it('rejects hidden runtime identifiers and half Goal assignment', () => {
     expect(
       WorkspaceWorkerSchema.safeParse(
-        worker({ launchId: 'as_00000000-0000-7271-8ba3-bea82b217022' })
+        worker({ launchId: 'launch_00000000-0000-7271-8ba3-bea82b217022' })
       ).success
     ).toBe(false);
     expect(WorkspaceWorkerSchema.safeParse(worker({ workerSessionId: 'wkr_hidden' })).success).toBe(

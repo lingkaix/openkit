@@ -74,7 +74,7 @@ describe('vault provider credential resolver', () => {
 
       const consumer = {
         actor: { kind: 'user', id: 'usr_00000000-0000-7000-8000-000000000001' },
-        launchId: 'as_00000000-0000-7000-8000-000000000001',
+        launchId: 'launch_00000000-0000-7000-8000-000000000001',
         capabilityCallId: 'cap_00000000-0000-7000-8000-000000000001',
         consumerWorkspaceId: 'ws_00000000-0000-7000-8000-000000000001',
       } as const;

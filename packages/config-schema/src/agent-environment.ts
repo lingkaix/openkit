@@ -330,7 +330,7 @@ export const AgentEnvironmentRuntimeProcessSchema = z
  */
 export const AgentEnvironmentRuntimeSessionSchema = z
   .object({
-    reuse: z.enum(['never', 'same-thread', 'same-agent-session']).default('never'),
+    reuse: z.enum(['never', 'same-thread', 'same-launch']).default('never'),
     resumeHandleRef: z.string().min(1).nullable().default(null),
   })
   .strict();
@@ -1046,7 +1046,7 @@ export const AgentEnvironmentVaultGrantSchema = z
   .object({
     id: VaultGrantIdSchema,
     vaultRefId: VaultReferenceIdSchema,
-    scope: z.enum(['agent-session', 'turn', 'workspace']),
+    scope: z.enum(['launch', 'turn', 'workspace']),
     expiresAt: z.string().datetime().nullable().optional(),
   })
   .strict();

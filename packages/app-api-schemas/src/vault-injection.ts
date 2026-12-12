@@ -39,7 +39,7 @@ export const WorkspaceVaultGrantSchema = z
     targetCapabilityId: z.string().min(1).nullable(),
     allowedInjectionPaths: z.array(z.string().min(1)),
     // Projects retained VaultGrantLifetime. Stored rows keep these values unchanged.
-    lifetime: z.enum(['capability-call', 'turn', 'agent-session', 'workspace', 'server']),
+    lifetime: z.enum(['capability-call', 'turn', 'launch', 'workspace', 'server']),
     policyDecisionId: PermissionDecisionIdSchema.nullable(),
     approvalId: z.string().min(1).nullable(),
     status: z.enum(['active', 'revoked', 'expired']),

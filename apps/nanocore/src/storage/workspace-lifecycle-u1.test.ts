@@ -513,7 +513,7 @@ it.each(['store-unpinned', 'store-mismatch'] as const)(
       actor
     );
     const attemptId = testEntityId('attempt', 'w8-materialized');
-    const launchId = testEntityId('as', 'w8-materialized');
+    const launchId = testEntityId('launch', 'w8-materialized');
     const entry = createSchedulerAdmissionEntry(f.coreDb, {
       backendId: 'nanohost',
       queueEntryId: 'w8-materialization',
@@ -800,7 +800,7 @@ async function retainIncarnationLease(
     now,
   });
   const attemptId = testEntityId('attempt', `u1_lease_${input.suffix}`);
-  const launchId = testEntityId('as', `u1_session_${input.suffix}`);
+  const launchId = testEntityId('launch', `u1_session_${input.suffix}`);
   const packageSnapshotId = `package_u1_${input.suffix}`;
   if (input.submittedOnly) {
     // U1-F4-ORACLE exercises W5 with a submitted attempt and no live Native rows.

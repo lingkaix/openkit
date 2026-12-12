@@ -16,7 +16,7 @@ import {
 import { listWorkerControlRejectedEvidenceForWorkspace } from '../runtime/worker-control-rejected-evidence.js';
 
 const lineage: WorkerLineage = {
-  launchId: 'as_00000000-0000-7e3a-a966-bbf1c9a21fcc',
+  launchId: 'launch_00000000-0000-7e3a-a966-bbf1c9a21fcc',
   packageSnapshotId: 'aepsnap_events_1',
   requestId: 'req_events_1',
   threadId: 'th_00000000-0000-7ccc-992e-e88b1e35ca99',

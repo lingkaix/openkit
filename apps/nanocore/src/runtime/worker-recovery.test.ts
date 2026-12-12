@@ -229,7 +229,7 @@ async function createCheckpointCloseoutFixture(
         : {}),
     }
   );
-  const launchId = 'as_00000000-0000-73c3-bedd-d6971f391e97';
+  const launchId = 'launch_00000000-0000-73c3-bedd-d6971f391e97';
   const attemptId = testEntityId('attempt', `checkpoint:${turn.id}`);
   const snapshotId = `aepsnap_${turn.id}_${launchId}`;
   const bindingRef = `binding:${turn.id}`;
@@ -827,7 +827,7 @@ async function createRetainedRecoveryProvenance(workspaceDb: WorkspaceDb) {
       agentSetup: createTestAgentSetup({
         requiredCapabilities: ['trusted-worker-inference-relay', 'worker.runtime-provenance.v1'],
       }),
-      launchId: 'as_00000000-0000-7463-af29-ca2c8a8a0308',
+      launchId: 'launch_00000000-0000-7463-af29-ca2c8a8a0308',
       backend: {
         kind: 'openshell',
       },
@@ -969,7 +969,7 @@ describe('worker recovery materialization', () => {
         );
         const environmentPackage = await resolveAgentEnvironmentPackage({
           agentSetup: createTestAgentSetup(),
-          launchId: testEntityId('as', turn.id),
+          launchId: testEntityId('launch', turn.id),
           backend: { kind: 'openshell' },
           createdAt: new Date().toISOString(),
           requestId: '00000000-0000-4000-8000-000000000502',
@@ -1384,7 +1384,7 @@ describe('worker recovery materialization', () => {
         case 'checkpoint has wrong launch':
           checkpoint = {
             ...checkpoint,
-            workerSessionId: 'as_00000000-0000-7b63-aa35-e1566fde2219',
+            workerSessionId: 'launch_00000000-0000-7b63-aa35-e1566fde2219',
           };
           break;
         case 'checkpoint has wrong request':
@@ -1631,7 +1631,7 @@ describe('worker recovery materialization', () => {
               'worker.runtime-provenance.v1',
             ],
           }),
-          launchId: 'as_00000000-0000-7957-aadd-772e5050de60',
+          launchId: 'launch_00000000-0000-7957-aadd-772e5050de60',
           backend: { kind: 'openshell' },
           createdAt: '2026-07-13T00:00:00.000Z',
           requestId: 'req_recovery_provenance_missing',

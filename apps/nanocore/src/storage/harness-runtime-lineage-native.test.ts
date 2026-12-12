@@ -25,7 +25,7 @@ const timestamp = '2098-08-21T00:00:00.000Z';
 const identity = {
   harnessHandleId: 'lineage-binding',
   harnessInstanceId: 'lineage-harness',
-  launchId: testEntityId('as', 'runtime-lineage-session'),
+  launchId: testEntityId('launch', 'runtime-lineage-session'),
 };
 type Initialize = Parameters<typeof initializeNanoHostRuntimeCheckVersions>[1];
 type Version = NonNullable<Initialize['versions']>[number];
@@ -77,7 +77,7 @@ async function fixture() {
     grantId: testEntityId('grant', 'runtime-lineage-grant'),
     vaultReferenceId: reference.referenceId,
     ownerScope: 'server',
-    lifetime: 'agent-session',
+    lifetime: 'launch',
     targetLaunchId: identity.launchId,
     allowedInjectionPaths: ['runtime-file', 'runtime-env'],
     now: () => timestamp,
@@ -260,7 +260,7 @@ it.each(['initialize', 'append'] as const)(
       { ...identity, harnessInstanceId: 'different-harness', expectedVersionsJson: current },
       {
         ...identity,
-        launchId: testEntityId('as', 'different-lineage-session'),
+        launchId: testEntityId('launch', 'different-lineage-session'),
         expectedVersionsJson: current,
       },
     ];

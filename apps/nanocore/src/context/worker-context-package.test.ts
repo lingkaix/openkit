@@ -233,7 +233,7 @@ async function createEnvironmentPackage(
 ): Promise<AgentEnvironmentPackage> {
   const unresolved = await resolveAgentEnvironmentPackage({
     captureCoverage: { scope: 'server', value: 'off' },
-    launchId: 'as_00000000-0000-77fe-a8c9-41ee91fa0b94',
+    launchId: 'launch_00000000-0000-77fe-a8c9-41ee91fa0b94',
     agentSetup: createTestAgentSetup(),
     triggerActor: { kind: 'user', id: 'usr_00000000-0000-7000-8000-000000000001' },
     backend: {
@@ -267,7 +267,7 @@ async function createEnvironmentPackage(
       ...unresolved.workspace,
       inputs: [
         buildWorkerContextPackageWorkspaceInput({
-          launchId: 'as_00000000-0000-77fe-a8c9-41ee91fa0b94',
+          launchId: 'launch_00000000-0000-77fe-a8c9-41ee91fa0b94',
           packageRootDigest: packageFiles.packageRootDigest,
           threadId: packageFiles.threadId,
           turnId: packageFiles.turnId,
@@ -346,7 +346,7 @@ async function createAcceptedFixture(
   }
   const environmentPackage = await createEnvironmentPackage(packageFiles, requestId);
   const trace = createWorkerContextPackageTrace({
-    launchId: 'as_00000000-0000-77fe-a8c9-41ee91fa0b94',
+    launchId: 'launch_00000000-0000-77fe-a8c9-41ee91fa0b94',
     excludedItems: [
       { itemId: 'it_00000000-0000-7c65-bb19-0a17869ca8da', reason: 'policy_excluded' },
     ],
@@ -414,7 +414,7 @@ async function createAcceptedFixture(
     createdAt: TURN_STARTED_AT,
     id: trace.workspaceMaterializationRecordId,
     inputSnapshotId: workspaceInputSnapshot.id,
-    materializedRootRef: '/openkit/sessions/as_00000000-0000-77fe-a8c9-41ee91fa0b94/context',
+    materializedRootRef: '/openkit/sessions/launch_00000000-0000-77fe-a8c9-41ee91fa0b94/context',
     packageSnapshotId: environmentPackage.snapshotId,
     policyDigest: createWorkerContextPackagePolicyDigest({
       backendKind: 'openshell',
@@ -469,13 +469,13 @@ async function createAcceptedFixture(
     readAgentEnvironmentPackage: () => environmentPackage,
     readAgentSession: () => ({
       environmentPackageSnapshotId: environmentPackage.snapshotId,
-      id: 'as_00000000-0000-77fe-a8c9-41ee91fa0b94',
+      id: 'launch_00000000-0000-77fe-a8c9-41ee91fa0b94',
       stale: false,
       threadId,
       workspaceId: 'ws_00000000-0000-7990-bde7-4411160ea0db',
     }),
     readBackendHandoff: () => ({
-      launchId: 'as_00000000-0000-77fe-a8c9-41ee91fa0b94',
+      launchId: 'launch_00000000-0000-77fe-a8c9-41ee91fa0b94',
       backendKind: 'openshell',
       backendSessionId: 'sandbox_context',
       packageSnapshotId: environmentPackage.snapshotId,
@@ -540,7 +540,7 @@ async function createAcceptedFixture(
     ],
     readThreadParent: () => null,
     readTurn: () => ({
-      launchId: 'as_00000000-0000-77fe-a8c9-41ee91fa0b94',
+      launchId: 'launch_00000000-0000-77fe-a8c9-41ee91fa0b94',
       id: turnId,
       startedAt: TURN_STARTED_AT,
       threadId,
@@ -573,7 +573,7 @@ async function createImportedHistoryFixture(
   const accepted = await createAcceptedFixture(workspaceRoot);
   const requestId = `import-lineage:sha256:${'a'.repeat(64)}`;
   const packageSnapshotId = 'aepsnap_imported_ws_context_1';
-  const launchId = 'as_00000000-0000-7f31-8c50-7698630923dd';
+  const launchId = 'launch_00000000-0000-7f31-8c50-7698630923dd';
   const historicalWorkerSessionId = `import-history-worker_${packageSnapshotId}`;
   const importedTrace = createWorkerContextPackageTrace({
     launchId,
@@ -1043,7 +1043,7 @@ describe('worker Context Package owner', () => {
     );
     expect(
       buildWorkerContextPackageWorkspaceInput({
-        launchId: 'as_00000000-0000-77fe-a8c9-41ee91fa0b94',
+        launchId: 'launch_00000000-0000-77fe-a8c9-41ee91fa0b94',
         packageRootDigest: first.packageRootDigest,
         threadId: 'th_00000000-0000-7ba9-ab4a-4397e62aa2e5',
         turnId: 'tu_00000000-0000-71df-9e29-90f5b5578e47',
@@ -1062,7 +1062,7 @@ describe('worker Context Package owner', () => {
         pathRef:
           'threads/th_00000000-0000-7ba9-ab4a-4397e62aa2e5/turns/tu_00000000-0000-71df-9e29-90f5b5578e47/context-package',
       },
-      target: '/openkit/sessions/as_00000000-0000-77fe-a8c9-41ee91fa0b94/context',
+      target: '/openkit/sessions/launch_00000000-0000-77fe-a8c9-41ee91fa0b94/context',
     });
     expect(
       readFileSync(
@@ -1152,7 +1152,7 @@ describe('worker Context Package owner', () => {
     );
 
     const traceInput = {
-      launchId: 'as_00000000-0000-77fe-a8c9-41ee91fa0b94',
+      launchId: 'launch_00000000-0000-77fe-a8c9-41ee91fa0b94',
       excludedItems: [],
       goalId: null,
       knowledgeExclusions: [],
@@ -1440,7 +1440,7 @@ describe('worker Context Package owner', () => {
     ).toBe(serializeWorkerContextPackageTrace(fixture.trace));
 
     const conflicting = createWorkerContextPackageTrace({
-      launchId: 'as_00000000-0000-77fe-a8c9-41ee91fa0b94',
+      launchId: 'launch_00000000-0000-77fe-a8c9-41ee91fa0b94',
       excludedItems: [],
       goalId: 'goal_context',
       packageFiles: fixture.packageFiles,
@@ -1948,7 +1948,9 @@ describe('worker Context Package owner', () => {
             ...fixture.authorities,
             readTurn: (...args) => {
               const turn = fixture.authorities.readTurn(...args);
-              return turn ? { ...turn, launchId: 'as_00000000-0000-7436-9246-ac6dd3ca3fe4' } : null;
+              return turn
+                ? { ...turn, launchId: 'launch_00000000-0000-7436-9246-ac6dd3ca3fe4' }
+                : null;
             },
           }),
       ],

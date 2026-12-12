@@ -67,7 +67,7 @@ describe('worker Context Package authority reader', () => {
           turnId: 'tu_00000000-0000-72cd-966c-00128857206d',
         }
       );
-      const launchId = 'as_00000000-0000-777a-9b6e-9393a5c0d8cf';
+      const launchId = 'launch_00000000-0000-777a-9b6e-9393a5c0d8cf';
       const native = await openAdmittedTestNanoHost(coreDb);
       const agentSetup = createTestAgentSetup();
       const sqlite = new Database(serverStoragePath(dataRoot, 'nanohost'), { fileMustExist: true });
@@ -147,7 +147,7 @@ describe('worker Context Package authority reader', () => {
         reader.readAgentEnvironmentPackage(
           'ws_00000000-0000-7000-8000-000000000001',
           record.snapshotId,
-          'as_00000000-0000-777a-9b6e-9393a5c0d8ce'
+          'launch_00000000-0000-777a-9b6e-9393a5c0d8ce'
         )
       ).toBeNull();
       expect(

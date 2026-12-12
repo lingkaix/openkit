@@ -252,7 +252,7 @@ it.each(readOperations)(
         executorKind: 'worker',
       }
     );
-    admitTestWorkerTurn(f.store, receiver, allocateEntityId('as'), {
+    admitTestWorkerTurn(f.store, receiver, allocateEntityId('launch'), {
       reportDigest: 'a'.repeat(64),
     });
     const context = { ...f.context, queryContext: { threadId: timeline.id, turnId: receiver.id } };

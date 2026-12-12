@@ -95,7 +95,7 @@ describe('Vault receipt revocation projection', () => {
             receiptId: randomUUID(),
             planId,
             grantId,
-            launchId: allocateEntityId('as'),
+            launchId: allocateEntityId('launch'),
             backendSummary: 'Synthetic completion',
             injectedAt: '2026-10-16T00:00:00.000Z',
             revocationStatus: 'active',

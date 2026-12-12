@@ -70,7 +70,7 @@ import {
 import { acceptWorkerControlSequence } from './worker-control-sequences.js';
 
 const lineage: WorkerLineage = {
-  launchId: 'as_00000000-0000-7e3a-a966-bbf1c9a21fcc',
+  launchId: 'launch_00000000-0000-7e3a-a966-bbf1c9a21fcc',
   packageSnapshotId: 'aepsnap_events_1',
   requestId: 'req_events_1',
   threadId: 'th_00000000-0000-7ccc-992e-e88b1e35ca99',
@@ -269,7 +269,7 @@ describe('worker control accepted event records', () => {
       { ...lineage, workspaceId: 'ws_00000000-0000-734b-bd0c-14f97b7a79e8' },
       { ...lineage, threadId: 'th_00000000-0000-7bcd-b2ee-62461f26417e' },
       { ...lineage, turnId: 'tu_00000000-0000-7fa0-af79-2182b18f7840' },
-      { ...lineage, launchId: 'as_00000000-0000-7644-b75e-e0ae1ac7e602' },
+      { ...lineage, launchId: 'launch_00000000-0000-7644-b75e-e0ae1ac7e602' },
       { ...lineage, packageSnapshotId: 'aepsnap_events_other' },
       { ...lineage, requestId: null },
     ];
@@ -309,7 +309,7 @@ describe('worker control accepted event records', () => {
 
     const nullRequestLineage = {
       ...lineage,
-      launchId: 'as_00000000-0000-732f-9aef-8202afffc559',
+      launchId: 'launch_00000000-0000-732f-9aef-8202afffc559',
       packageSnapshotId: 'aepsnap_events_null_request',
       requestId: null,
     };
@@ -694,7 +694,7 @@ async function nativeReceiver(
     null,
     { status: 'pending', agentId: 'agent_codex_host', executorKind: 'worker' }
   );
-  const launchId = testEntityId('as', 'ret2-native');
+  const launchId = testEntityId('launch', 'ret2-native');
   const pkg = await resolveAgentEnvironmentPackage({
     captureCoverage: store.getTurnCaptureCoverage(turn.id)!,
     agentSetup: createTestAgentSetup(),
@@ -1275,7 +1275,7 @@ it.each(['missing', 'foreign-package', 'foreign-session', 'non-digest'] as const
           ...f.lineage,
           ...(binding === 'foreign-package' ? { packageSnapshotId: 'aep_foreign_image' } : {}),
           ...(binding === 'foreign-session'
-            ? { launchId: testEntityId('as', 'foreign-image') }
+            ? { launchId: testEntityId('launch', 'foreign-image') }
             : {}),
         }
       );

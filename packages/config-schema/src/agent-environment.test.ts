@@ -36,7 +36,7 @@ function openshellPackageFixture(): unknown {
       workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
       threadId: 'th_00000000-0000-7000-8000-000000000001',
       turnId: 'tu_00000000-0000-77e3-bfde-66477d556f64',
-      launchId: 'as_00000000-0000-7860-9e37-d1a60b30c856',
+      launchId: 'launch_00000000-0000-7860-9e37-d1a60b30c856',
       triggerActor: { kind: 'user', id: 'usr_00000000-0000-7e68-be9b-ac7521cb7be0' },
       requestId: 'req_demo',
     },
@@ -111,14 +111,14 @@ function openshellPackageFixture(): unknown {
           version: '1.0.0',
           sourceRef: 'server:skills/repo-guidelines',
           target:
-            '/openkit/sessions/as_00000000-0000-76aa-9543-aa11abd11aa9/supply/inputs/repo-guidelines',
+            '/openkit/sessions/launch_00000000-0000-76aa-9543-aa11abd11aa9/supply/inputs/repo-guidelines',
           allowedRuntimeAdapters: ['codex'],
           allowedWorkspaceScopes: ['workspace'],
           integrity: { sha256: 'sha256-repo-guidelines-v1' },
           materialization: {
             kind: 'filesystem-copy',
             targetPath:
-              '/openkit/sessions/as_00000000-0000-76aa-9543-aa11abd11aa9/supply/inputs/repo-guidelines',
+              '/openkit/sessions/launch_00000000-0000-76aa-9543-aa11abd11aa9/supply/inputs/repo-guidelines',
           },
           policyRefIds: ['policy_worker_skill_repo_guidelines'],
           reviewStatus: 'approved',
@@ -199,7 +199,7 @@ function openshellPackageFixture(): unknown {
         {
           id: 'grant_00000000-0000-7d98-b1e4-8d2f442e5137',
           vaultRefId: 'vault_00000000-0000-7d14-9747-33948cb59d1e',
-          scope: 'agent-session',
+          scope: 'launch',
           expiresAt: '2026-06-16T01:00:00.000Z',
         },
       ],
@@ -791,7 +791,7 @@ describe('agent environment package schema', () => {
     for (const targetPath of [
       '/openkit/config',
       '/openkit/sessions',
-      '/openkit/sessions/as_00000000-0000-75c4-8f9b-15087ed5df6e/context',
+      '/openkit/sessions/launch_00000000-0000-75c4-8f9b-15087ed5df6e/context',
     ]) {
       expect(() =>
         WorkerSandboxAccessSchema.parse({
@@ -1838,7 +1838,7 @@ describe('agent environment package schema', () => {
           grants: [
             {
               id: 'grant_00000000-0000-7442-973b-70a1859f99e7',
-              scope: 'agent-session',
+              scope: 'launch',
               vaultRefId: 'vault_00000000-0000-772b-b39c-2e9eac94d65d',
             },
           ],

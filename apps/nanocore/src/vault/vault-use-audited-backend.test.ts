@@ -828,7 +828,7 @@ describe('reviewed Workspace grant to User Login material boundary', () => {
         id: f.ownerId,
       });
       await f.store.updateTurn(turn.id, { agentId: 'agent_codex_host' });
-      const launchId = allocateEntityId('as');
+      const launchId = allocateEntityId('launch');
       const entry = createSchedulerAdmissionEntry(f.coreDb, {
         backendId: 'nanohost',
         queueEntryId: `queue:${turn.id}`,

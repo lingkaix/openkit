@@ -268,7 +268,7 @@ function attempt(coreDb: CoreDb, label = 'attempt_001') {
   return recordTestExecutionAttempt(coreDb, {
     entry,
     attemptId: id,
-    launchId: testEntityId('as', `session_${id}`),
+    launchId: testEntityId('launch', `session_${id}`),
     inputRef: `package_${id}`,
     bindingRef: `binding_${id}`,
     sessionCompatibilityKey: 'b'.repeat(64),
@@ -990,7 +990,7 @@ describe('administrator runtime cleanup view', () => {
       sandboxBindingRef: 'private-storage',
       storageRef: created.storageRef,
       expectedRevision: created.revision,
-      launchId: testEntityId('as', 'private_storage_session'),
+      launchId: testEntityId('launch', 'private_storage_session'),
       authorizeContributor: (contributor) =>
         isThreadIdVisible(
           store,

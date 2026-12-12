@@ -926,7 +926,7 @@ async function createResidentFixture(): Promise<ResidentFixture> {
   });
   const owner = currentAdmittedTestNanoHostOwner(coreDb)!;
   const workspaceId = workspace.id;
-  const launchId = testEntityId('as', 'agent_session_activation');
+  const launchId = testEntityId('launch', 'agent_session_activation');
   const sandboxRuntimeId = testEntityId('sbxi', 'activation');
   const sandboxBindingRef = 'sandbox_binding_activation';
   const harnessInstanceId = 'harness_activation';

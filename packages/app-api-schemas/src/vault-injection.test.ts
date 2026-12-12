@@ -13,7 +13,7 @@ import {
 const workspaceId = allocateEntityId('ws');
 const grantId = allocateEntityId('grant');
 const vaultReferenceId = allocateEntityId('vault');
-const launchId = allocateEntityId('as');
+const launchId = allocateEntityId('launch');
 const capabilityCallId = allocateEntityId('cap');
 const auditEventId = allocateEntityId('aud');
 const policyDecisionId = allocateEntityId('pd');
@@ -31,7 +31,7 @@ const validGrant = {
   targetLaunchId: launchId,
   targetCapabilityId: null,
   allowedInjectionPaths: ['runtime-env'],
-  lifetime: 'agent-session' as const,
+  lifetime: 'launch' as const,
   policyDecisionId,
   approvalId: 'approval_1',
   status: 'active' as const,

@@ -341,7 +341,7 @@ async function retainRuntimeFences(f: {
     });
     // The original preparation tuple, committed through the same owner commands production uses
     // before any storage post (commitPreparedLaunchForTurn on an admitted NanoHost owner).
-    const launchId = testEntityId('as', `retirement-${state}`);
+    const launchId = testEntityId('launch', `retirement-${state}`);
     const preparation = {
       attemptId,
       launchId,
@@ -451,7 +451,7 @@ async function retainRuntimeFences(f: {
   recordTestExecutionAttempt(f.coreDb, {
     entry,
     attemptId: testEntityId('attempt', 'retirement-attempt'),
-    launchId: testEntityId('as', 'retirement-session'),
+    launchId: testEntityId('launch', 'retirement-session'),
     inputRef: 'retained-package',
     bindingRef: 'retained-binding',
     sessionCompatibilityKey: 'b'.repeat(64),

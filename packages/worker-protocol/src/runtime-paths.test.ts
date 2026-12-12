@@ -86,7 +86,7 @@ describe('Thread and runtime capture paths', () => {
   });
 
   it('derives AgentSession input paths only for canonical AgentSession identities', () => {
-    const id = 'as_01890f3e-0000-7000-8000-000000000001';
+    const id = 'launch_01890f3e-0000-7000-8000-000000000001';
     expect(workerSessionInputPaths(id)).toEqual({
       root: `/openkit/sessions/${id}`,
       packagePath: `/openkit/sessions/${id}/config/package.json`,
@@ -100,10 +100,10 @@ describe('Thread and runtime capture paths', () => {
     for (const invalid of [
       undefined,
       '',
-      'as_01890f3e-0000-5000-8000-000000000001',
+      'launch_01890f3e-0000-5000-8000-000000000001',
       'ws_01890f3e-0000-7000-8000-000000000001',
       'th_01890f3e-0000-7000-8000-000000000001',
-      '../as_01890f3e-0000-7000-8000-000000000001',
+      '../launch_01890f3e-0000-7000-8000-000000000001',
       `${id}/extra`,
     ]) {
       expect(() => workerSessionInputPaths(invalid)).toThrow(

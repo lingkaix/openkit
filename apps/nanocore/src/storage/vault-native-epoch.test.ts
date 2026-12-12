@@ -217,8 +217,8 @@ it('S4P W7 — revoking one Vault grant leaves an unrelated active grant unchang
     const referenceId = allocateEntityId('vault');
     const grantA = allocateEntityId('grant');
     const grantB = allocateEntityId('grant');
-    const sessionA = allocateEntityId('as');
-    const sessionB = allocateEntityId('as');
+    const sessionA = allocateEntityId('launch');
+    const sessionB = allocateEntityId('launch');
     db.sqlite.transaction(() => {
       applyControlVault(db, {
         kind: 'reference-create',
@@ -236,7 +236,7 @@ it('S4P W7 — revoking one Vault grant leaves an unrelated active grant unchang
           grantId: grantA,
           vaultReferenceId: referenceId,
           ownerScope: 'server',
-          lifetime: 'agent-session',
+          lifetime: 'launch',
           targetAgentId: 'agent_codex_host',
           targetLaunchId: sessionA,
           targetCapabilityId: null,
@@ -251,7 +251,7 @@ it('S4P W7 — revoking one Vault grant leaves an unrelated active grant unchang
           grantId: grantB,
           vaultReferenceId: referenceId,
           ownerScope: 'server',
-          lifetime: 'agent-session',
+          lifetime: 'launch',
           targetAgentId: 'agent_codex_host',
           targetLaunchId: sessionB,
           targetCapabilityId: null,

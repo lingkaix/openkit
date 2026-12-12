@@ -130,7 +130,7 @@ describe('current Worker lifecycle telemetry', () => {
       'openkit.turn.id': run.turn.id,
       'openkit.thread.id': DEMO_THREAD_ID,
       'openkit.workspace.id': DEMO_WORKSPACE_ID,
-      'openkit.agent.session.id': run.launchId,
+      'openkit.launch.id': run.launchId,
     });
     expect(span.duration[0] + span.duration[1] / 1e9).toBeGreaterThan(0);
     expect(
@@ -293,7 +293,7 @@ async function createFixture() {
         actor
       );
       const turn = await store.updateTurn(created.id, { agentId: agentSetup.manifest.id });
-      const launchId = testEntityId('as', `telemetry-${turn.id}`);
+      const launchId = testEntityId('launch', `telemetry-${turn.id}`);
       const now = () => new Date().toISOString();
       const entry = await createTestQueueEntry(coreDb, {
         backendId: 'nanohost',

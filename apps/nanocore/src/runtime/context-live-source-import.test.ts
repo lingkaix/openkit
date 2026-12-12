@@ -158,7 +158,7 @@ it('streams a complete admitted Turn ZIP into the live Context input without ret
       JSON.parse(readFileSync(join(contextRoot, 'sources/turn-inputs/0.txt'), 'utf8'))
     ).toMatchObject({ status: 'unavailable', reason: 'unsupported' });
 
-    const launchId = allocateEntityId('as');
+    const launchId = allocateEntityId('launch');
     const base = await resolveAgentEnvironmentPackage({
       launchId,
       agentSetup: createTestAgentSetup(),

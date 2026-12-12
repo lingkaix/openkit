@@ -2121,7 +2121,7 @@ describe('app api schemas', () => {
           turnId: 'tu_00000000-0000-77e3-bfde-66477d556f64',
           itemId: 'it_00000000-0000-7d53-9abb-fba003a3df39',
           agentId: 'assistant',
-          launchId: 'as_00000000-0000-78be-889a-02eee50dd060',
+          launchId: 'launch_00000000-0000-78be-889a-02eee50dd060',
           packageSnapshotId: 'aepsnap_demo',
           runtimeOriginRef: `rto_${'a'.repeat(24)}`,
           runtimeCacheLineageRef: `rcl_${'b'.repeat(24)}`,
@@ -2149,7 +2149,7 @@ describe('app api schemas', () => {
           turnId: 'tu_00000000-0000-77e3-bfde-66477d556f64',
           itemId: 'it_00000000-0000-7d53-9abb-fba003a3df39',
           agentId: 'assistant',
-          launchId: 'as_00000000-0000-78be-889a-02eee50dd060',
+          launchId: 'launch_00000000-0000-78be-889a-02eee50dd060',
           sourceIds: ['repo_default'],
           requestId,
           capabilityCallId: 'cap_00000000-0000-7d4f-884e-ab4fdf8dc968',
@@ -2285,7 +2285,7 @@ describe('app api schemas', () => {
       turnId: 'tu_00000000-0000-77e3-bfde-66477d556f64',
       goalId: 'goal_demo',
       taskId: 'task_demo',
-      launchId: 'as_00000000-0000-78be-889a-02eee50dd060',
+      launchId: 'launch_00000000-0000-78be-889a-02eee50dd060',
       backendType: 'openshell',
       backendVersion: null,
       placement: 'local',
@@ -2449,7 +2449,7 @@ describe('app api schemas', () => {
       workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
       backendKind: 'openshell',
       packageSnapshotId: 'aepsnap_1',
-      workerSessionId: 'as_00000000-0000-7fee-81f4-cfcfc003f25f',
+      workerSessionId: 'launch_00000000-0000-7fee-81f4-cfcfc003f25f',
       strategy: 'git',
       materializedRootRef: 'worker-root://repo',
       base: { commit: 'abc123', contentDigest: null },
@@ -2463,7 +2463,7 @@ describe('app api schemas', () => {
       materializationRecordId: materialization.id,
       backendKind: 'openshell',
       packageSnapshotId: 'aepsnap_1',
-      workerSessionId: 'as_00000000-0000-7fee-81f4-cfcfc003f25f',
+      workerSessionId: 'launch_00000000-0000-7fee-81f4-cfcfc003f25f',
       transportRefs: [{ kind: 'worker-root', ref: 'worker-root://repo' }],
       cleanupStatus: 'pending',
       retention: 'until-reconciliation',
@@ -2475,7 +2475,7 @@ describe('app api schemas', () => {
       workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
       materializationRecordId: materialization.id,
       inputSnapshotId: inputSnapshot.id,
-      workerSessionId: 'as_00000000-0000-7fee-81f4-cfcfc003f25f',
+      workerSessionId: 'launch_00000000-0000-7fee-81f4-cfcfc003f25f',
       backendKind: 'openshell',
       strategy: 'git',
       changedPaths: [
@@ -2758,7 +2758,7 @@ describe('app api schemas', () => {
             workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
             backendKind: 'openshell',
             packageSnapshotId: 'aepsnap_1',
-            workerSessionId: 'as_00000000-0000-7fee-81f4-cfcfc003f25f',
+            workerSessionId: 'launch_00000000-0000-7fee-81f4-cfcfc003f25f',
             strategy: 'git',
             materializedRootRef: 'workspace://ws_00000000-0000-7000-8000-000000000001/repo_default',
             base: { commit: 'abc123', contentDigest: null },
@@ -2787,7 +2787,7 @@ describe('app api schemas', () => {
               },
             ],
             updatedAt: timestamp,
-            workerSessionId: 'as_00000000-0000-7fee-81f4-cfcfc003f25f',
+            workerSessionId: 'launch_00000000-0000-7fee-81f4-cfcfc003f25f',
             workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
           },
         ],
@@ -2824,7 +2824,7 @@ describe('app api schemas', () => {
       backendHandleSummary: {
         backendKind: 'openshell',
         handleId: 'bwh_1',
-        workerSessionId: 'as_00000000-0000-7fee-81f4-cfcfc003f25f',
+        workerSessionId: 'launch_00000000-0000-7fee-81f4-cfcfc003f25f',
         cleanupStatus: 'pending',
       },
       backendReachability: { status: 'unavailable', checkedAt: timestamp, detail: null },
@@ -2956,7 +2956,7 @@ describe('app api schemas', () => {
         workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
         materializationRecordId: 'wmr_1',
         inputSnapshotId: 'wis_1',
-        workerSessionId: 'as_00000000-0000-7fee-81f4-cfcfc003f25f',
+        workerSessionId: 'launch_00000000-0000-7fee-81f4-cfcfc003f25f',
         backendKind: 'openshell',
         strategy: 'git',
         changedPaths: [{ path: '../secret.txt', status: 'modified' }],
@@ -3029,7 +3029,7 @@ describe('app api schemas', () => {
         workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
         threadId: 'th_00000000-0000-7000-8000-000000000001',
         turnId: 'tu_00000000-0000-77e3-bfde-66477d556f64',
-        launchId: 'as_00000000-0000-7860-9e37-d1a60b30c856',
+        launchId: 'launch_00000000-0000-7860-9e37-d1a60b30c856',
       },
       agent: {
         agentId: 'agent_codex',
@@ -3045,7 +3045,7 @@ describe('app api schemas', () => {
       workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
       turnId: 'tu_00000000-0000-77e3-bfde-66477d556f64',
       threadId: 'th_00000000-0000-7000-8000-000000000001',
-      launchId: 'as_00000000-0000-7860-9e37-d1a60b30c856',
+      launchId: 'launch_00000000-0000-7860-9e37-d1a60b30c856',
       agentId: 'agent_codex',
       packageId: 'aepkg_1',
       runtimeKind: 'coder',
@@ -3249,7 +3249,7 @@ describe('app api schemas', () => {
       items: [],
       status: 'running' as const,
       error: null,
-      launchId: 'as_00000000-0000-7271-8ba3-bea82b217022',
+      launchId: 'launch_00000000-0000-7271-8ba3-bea82b217022',
       configVersion: null,
       startedAt: timestamp,
       completedAt: null,
@@ -4330,7 +4330,7 @@ describe('app api schemas', () => {
     const responsibleUserId = allocateEntityId('usr');
     expect(
       AuthSignUpEmailResponseSchema.parse({
-        token: 'as_00000000-0000-78f3-bdfb-13f04d6a5a83',
+        token: 'launch_00000000-0000-78f3-bdfb-13f04d6a5a83',
         user: {
           id: 'usr_00000000-0000-7e68-8ab1-8dcac1be1b5b',
           email: 'user@example.com',
@@ -4345,7 +4345,7 @@ describe('app api schemas', () => {
     expect(
       AuthSignInEmailResponseSchema.parse({
         redirect: false,
-        token: 'as_00000000-0000-78f3-bdfb-13f04d6a5a83',
+        token: 'launch_00000000-0000-78f3-bdfb-13f04d6a5a83',
         url: null,
         user: {
           id: 'usr_00000000-0000-7e68-8ab1-8dcac1be1b5b',
@@ -4361,7 +4361,7 @@ describe('app api schemas', () => {
     expect(AuthSignOutResponseSchema.parse({ success: true }).success).toBe(true);
     expect(
       AuthGetSessionResponseSchema.parse({
-        session: { id: 'as_00000000-0000-7fee-81f4-cfcfc003f25f' },
+        session: { id: 'launch_00000000-0000-7fee-81f4-cfcfc003f25f' },
         user: {
           id: 'usr_00000000-0000-7e68-8ab1-8dcac1be1b5b',
           email: 'user@example.com',
@@ -4846,7 +4846,7 @@ describe('app api schemas', () => {
             grantId: 'grant_00000000-0000-7fe9-9377-b84721e910b4',
             planId: null,
             receiptId: null,
-            launchId: 'as_00000000-0000-7b98-8803-ea4242ad797b',
+            launchId: 'launch_00000000-0000-7b98-8803-ea4242ad797b',
             capabilityCallId: null,
             outcome: 'succeeded',
             failureCode: null,

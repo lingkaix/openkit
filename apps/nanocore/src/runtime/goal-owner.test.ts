@@ -411,7 +411,7 @@ describe('Proposed Plan eligibility', () => {
     const task = readGoalView(f.store, f.db, f.scope.goalId).tasks[0]!;
     const actor = { kind: 'user' as const, id: f.human.actor.userId };
     const agent = {
-      id: testEntityId('as', 'goal-stopping-task'),
+      id: testEntityId('launch', 'goal-stopping-task'),
       agentId: 'goal-stop-worker',
       threadId: task.threadId,
     };

@@ -482,7 +482,7 @@ it('uses reader opens through the first real simulator execution and retains its
   const preparation = {
     attemptId: attempt.attemptId,
     agentSetup,
-    freshLaunchId: allocateEntityId('as'),
+    freshLaunchId: allocateEntityId('launch'),
     requestId,
     turn: f.store.getTurnById(turn.id),
     turnInput: text,

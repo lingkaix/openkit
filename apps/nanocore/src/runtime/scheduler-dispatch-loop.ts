@@ -615,7 +615,7 @@ async function dispatchSchedulerAdmission(
     // Attempt creation awaited the native owner; policy may have changed before Host work.
     assertAgentWorkNotPaused(input.agentWorkPaused?.());
     if (!currentSchedulerDispatchAuthority(input, entry, sourceThreadId)) throw authorityDenial;
-    const freshLaunchId = (input.createLaunchId ?? (() => allocateEntityId('as')))();
+    const freshLaunchId = (input.createLaunchId ?? (() => allocateEntityId('launch')))();
     const turnInput = readScheduledAdmissionText(input.coreDb, entry);
     if (turnInput === null) throw new WorkerInputRecoveryRequiredError();
     const preparation: PrepareLaunchForTurnInput = {

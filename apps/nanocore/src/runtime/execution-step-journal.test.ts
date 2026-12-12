@@ -423,7 +423,7 @@ describe('persisted execution journal contracts', () => {
       const workspaceId = testEntityId('ws', 'final-intake');
       const threadId = testEntityId('th', 'final-intake');
       const turnId = testEntityId('tu', 'final-intake');
-      const launchId = testEntityId('as', 'final-intake');
+      const launchId = testEntityId('launch', 'final-intake');
       const tokenHash = 'c'.repeat(64);
       const sandboxBindingRef = 'sandbox-final-intake';
       const packageSnapshotId = 'package-final-intake';
@@ -1594,7 +1594,7 @@ describe('persisted execution journal contracts', () => {
       const workspaceId = testEntityId('ws', 'recovery-release');
       const threadId = testEntityId('th', 'recovery-release');
       const turnId = testEntityId('tu', 'recovery-release');
-      const launchId = testEntityId('as', 'recovery-release');
+      const launchId = testEntityId('launch', 'recovery-release');
       const userId = ensureLocalUser(f.db);
       const triggerActor = { kind: 'user' as const, id: userId };
       recordWorkspaceOwnerMembership({ coreDb: f.db, workspaceId, ownerUserId: userId });
@@ -2395,7 +2395,7 @@ describe('persisted execution journal contracts', () => {
       null,
       { agentId: 'agent_codex_host', executorKind: 'worker', status: 'pending' }
     );
-    const launchId = allocateEntityId('as');
+    const launchId = allocateEntityId('launch');
     const attemptId = allocateEntityId('attempt');
     admitTestWorkerTurn(store, turn, launchId, { attemptId });
     const db = openWorkspaceDb(f.root, workspace.id);
@@ -2670,7 +2670,7 @@ describe('persisted execution journal contracts', () => {
     const workspaceId = testEntityId('ws', 'idle-reservation');
     const threadId = testEntityId('th', 'idle-reservation');
     const turnId = f.execution.workId;
-    const launchId = testEntityId('as', 'idle-reservation');
+    const launchId = testEntityId('launch', 'idle-reservation');
     const userId = ensureLocalUser(f.db);
     const actor = { kind: 'user' as const, id: userId };
     recordWorkspaceOwnerMembership({ coreDb: f.db, workspaceId, ownerUserId: userId });
@@ -2920,7 +2920,7 @@ describe('persisted execution journal contracts', () => {
     const siblingWorkspace = testEntityId('ws', 'idle-live-sibling');
     const siblingThread = testEntityId('th', 'idle-live-sibling');
     const siblingTurn = testEntityId('tu', 'idle-live-sibling');
-    const siblingSession = testEntityId('as', 'idle-live-sibling');
+    const siblingSession = testEntityId('launch', 'idle-live-sibling');
     const actor = bridge.input.package.triggerActor;
     recordWorkspaceOwnerMembership({
       coreDb: f.db,
@@ -3158,7 +3158,7 @@ describe('persisted execution journal contracts', () => {
     vi.setSystemTime(new Date(startedAt));
     const { f, attempt } = schedulerGrantFixture(startedAt);
     const admission = requireSchedulerExecutionAttemptAdmissionContext(f.db, attempt.attemptId);
-    const launchId = testEntityId('as', 'materialization-claim');
+    const launchId = testEntityId('launch', 'materialization-claim');
     const inputRef = 'original-materialization-package';
     const bindingRef = 'original-materialization-binding';
     const native = openNanoHostTestOwner();
@@ -3263,7 +3263,7 @@ describe('persisted execution journal contracts', () => {
   it('closes only the original failed start with positive retained no-effect proof', () => {
     const { f, attempt } = schedulerGrantFixture();
     const native = openNanoHostTestOwner();
-    const launchId = testEntityId('as', 'failed-start-claim');
+    const launchId = testEntityId('launch', 'failed-start-claim');
     bindSchedulerExecutionAttemptSession(f.db, { attemptId: attempt.attemptId, launchId });
     const original = requireSchedulerExecutionAttempt(f.db, attempt.attemptId);
     const input = {
@@ -3316,7 +3316,7 @@ describe('persisted execution journal contracts', () => {
 
   it('keeps the scheduler scope held after a fenced logical close', () => {
     const { f, attempt, proposal: draft, reserve } = schedulerGrantFixture();
-    const launchId = testEntityId('as', 'orphan-audit');
+    const launchId = testEntityId('launch', 'orphan-audit');
     const inputRef = 'original-orphan-package';
     const bindingRef = 'original-orphan-binding';
     bindSchedulerExecutionAttemptSession(f.db, { attemptId: attempt.attemptId, launchId });
@@ -3403,7 +3403,7 @@ describe('persisted execution journal contracts', () => {
     const contender = (key: string) => {
       const grant = schedulerGrantFixture(undefined, { f, key, exclusionRefs: [slot] });
       const { attemptId } = grant.attempt;
-      const launchId = testEntityId('as', key);
+      const launchId = testEntityId('launch', key);
       const session = { sandboxIncarnationId: testEntityId('sbxi', key), connectionGeneration: 1 };
       bindSchedulerExecutionAttemptSession(f.db, { attemptId, launchId });
       finalizeSchedulerExecutionAttemptInput(f.db, {
@@ -3524,7 +3524,7 @@ describe('persisted execution journal contracts', () => {
     });
     bindSchedulerExecutionAttemptSession(f.db, {
       attemptId: attempt.attemptId,
-      launchId: testEntityId('as', 'original-submission'),
+      launchId: testEntityId('launch', 'original-submission'),
     });
     finalizeSchedulerExecutionAttemptInput(f.db, {
       attemptId: attempt.attemptId,
@@ -3651,7 +3651,7 @@ describe('persisted execution journal contracts', () => {
       volume,
     ]);
 
-    const session = testEntityId('as', 'retained-session');
+    const session = testEntityId('launch', 'retained-session');
     const formerAttempt = testEntityId('attempt', 'previous-session-writer');
     const previousExecution = {
       ...execution,
@@ -4366,7 +4366,7 @@ describe('persisted execution journal contracts', () => {
       consumer: {
         workspaceId: attempt.workspaceId,
         threadId: attempt.threadId,
-        launchId: testEntityId('as', 'idle-consumption'),
+        launchId: testEntityId('launch', 'idle-consumption'),
         harnessHandleId: 'idle-agent-session-binding',
       },
       observedAt: '2026-11-20T08:00:01.000Z',

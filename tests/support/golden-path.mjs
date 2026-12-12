@@ -1164,7 +1164,7 @@ async function selfCheck() {
           function: {
             name,
             description:
-              'Eligible roots: /openkit/sessions/as_00000000-0000-7000-8000-000000000001/outputs.',
+              'Eligible roots: /openkit/sessions/launch_00000000-0000-7000-8000-000000000001/outputs.',
           },
         })
       );

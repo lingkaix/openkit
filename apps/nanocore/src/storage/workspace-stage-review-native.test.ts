@@ -130,7 +130,7 @@ async function createNativeStageReviewFixture(name: string) {
     coreDb,
     captureCoverage: { scope: 'server', value: 'off' },
     agentSetup,
-    launchId: testEntityId('as', `stage_review_${name}`),
+    launchId: testEntityId('launch', `stage_review_${name}`),
     triggerActor: actor,
     backend: { kind: 'openshell' },
     requestId,

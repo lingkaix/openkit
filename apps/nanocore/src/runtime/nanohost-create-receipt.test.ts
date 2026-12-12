@@ -259,7 +259,7 @@ it('H2/P1 (lane C 13): a normal close and same-Epoch inventory reattach allow a 
       deploymentId: f.deploymentId,
       workspaceId: testEntityId('ws', 'reattach-resident'),
       threadId: testEntityId('th', 'reattach-resident'),
-      launchId: testEntityId('as', 'reattach-resident'),
+      launchId: testEntityId('launch', 'reattach-resident'),
       responsibleUserId: testEntityId('usr', 'reattach-resident'),
       purpose: 'work' as const,
       authorizeContributor: () => true,

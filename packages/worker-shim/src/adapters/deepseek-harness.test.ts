@@ -178,7 +178,7 @@ it.each([
         packagePath,
         JSON.stringify({
           capabilities:
-            kind === 'close-flush' && id === 'as_00000000-0000-70ba-9934-6a70762ca1b9'
+            kind === 'close-flush' && id === 'launch_00000000-0000-70ba-9934-6a70762ca1b9'
               ? {
                   mode: 'enabled',
                   protocol: 'openkit-worker-capability-v1',
@@ -227,7 +227,7 @@ it.each([
           snapshotId: `package-${turnId}`,
           supply: {
             mcpServers:
-              kind === 'close-flush' && id === 'as_00000000-0000-70ba-9934-6a70762ca1b9'
+              kind === 'close-flush' && id === 'launch_00000000-0000-70ba-9934-6a70762ca1b9'
                 ? [{ id: 'alpha' }]
                 : [],
           },
@@ -259,21 +259,21 @@ it.each([
         { timeout: 20_000, interval: 10 }
       );
     try {
-      expect(await open('as_00000000-0000-7397-a3ad-a996640592a3', null)).toMatchObject({
+      expect(await open('launch_00000000-0000-7397-a3ad-a996640592a3', null)).toMatchObject({
         disposition: 'succeeded',
       });
       const seed = await start(
-        'as_00000000-0000-7397-a3ad-a996640592a3',
+        'launch_00000000-0000-7397-a3ad-a996640592a3',
         'seed-b',
         ['a', 'b'],
         'b',
         'STARTUP-B'
       );
       expect(seed, JSON.stringify(seed.body)).toMatchObject({ disposition: 'succeeded' });
-      await settled('as_00000000-0000-7397-a3ad-a996640592a3');
+      await settled('launch_00000000-0000-7397-a3ad-a996640592a3');
       expect(
         await start(
-          'as_00000000-0000-7397-a3ad-a996640592a3',
+          'launch_00000000-0000-7397-a3ad-a996640592a3',
           'seed-a',
           ['a', 'b'],
           'a',
@@ -282,27 +282,27 @@ it.each([
       ).toMatchObject({
         disposition: 'succeeded',
       });
-      await settled('as_00000000-0000-7397-a3ad-a996640592a3');
+      await settled('launch_00000000-0000-7397-a3ad-a996640592a3');
       const reference = readFileSync(
         join(
           nativeRoot,
           'th_00000000-0000-730e-88b8-d76794f39a2f',
           'deepseek',
           'agent-session-references',
-          'as_00000000-0000-7397-a3ad-a996640592a3'
+          'launch_00000000-0000-7397-a3ad-a996640592a3'
         )
       );
       const resume = {
-        locator: 'as_00000000-0000-7397-a3ad-a996640592a3',
+        locator: 'launch_00000000-0000-7397-a3ad-a996640592a3',
         digest: hash(reference),
       };
       expect(
-        await send('session.close', selector('as_00000000-0000-7397-a3ad-a996640592a3'))
+        await send('session.close', selector('launch_00000000-0000-7397-a3ad-a996640592a3'))
       ).toMatchObject({
         disposition: 'succeeded',
         body: { state: 'closed' },
       });
-      expect(await open('as_00000000-0000-70ba-9934-6a70762ca1b9', resume)).toMatchObject({
+      expect(await open('launch_00000000-0000-70ba-9934-6a70762ca1b9', resume)).toMatchObject({
         disposition: 'succeeded',
         body: { nativeHandleState: 'ready', nativeHandleDigest: resume.digest },
       });
@@ -315,7 +315,7 @@ it.each([
       const count = inference.requests.length;
       expect(
         await start(
-          'as_00000000-0000-70ba-9934-6a70762ca1b9',
+          'launch_00000000-0000-70ba-9934-6a70762ca1b9',
           'removed-model',
           kind === 'removed-model'
             ? ['b']
@@ -327,7 +327,7 @@ it.each([
         )
       ).toMatchObject({ disposition: 'refused', body: { reasonCode: 'dependency_failed' } });
       // Refused admission stopped this host; clean inputs do not make the binding reusable.
-      await settled('as_00000000-0000-70ba-9934-6a70762ca1b9', 'failed');
+      await settled('launch_00000000-0000-70ba-9934-6a70762ca1b9', 'failed');
       if (calls)
         expect(calls).toEqual([
           kind === 'resume-timeout'
@@ -339,7 +339,7 @@ it.each([
       expect(inference.requests).toHaveLength(count);
       expect(accepted).toEqual([turnIds.get('seed-b'), turnIds.get('seed-a')]);
       expect(
-        await send('session.inspect', selector('as_00000000-0000-70ba-9934-6a70762ca1b9'))
+        await send('session.inspect', selector('launch_00000000-0000-70ba-9934-6a70762ca1b9'))
       ).toMatchObject({
         disposition: 'succeeded',
         body: {
@@ -353,11 +353,11 @@ it.each([
       expect(runtime.activeTurnCount()).toBe(0);
       const refusedClose = await send(
         'session.close',
-        selector('as_00000000-0000-70ba-9934-6a70762ca1b9')
+        selector('launch_00000000-0000-70ba-9934-6a70762ca1b9')
       );
       const afterRefusedClose =
         refusedClose.disposition === 'refused'
-          ? (await send('session.inspect', selector('as_00000000-0000-70ba-9934-6a70762ca1b9')))
+          ? (await send('session.inspect', selector('launch_00000000-0000-70ba-9934-6a70762ca1b9')))
               .body
           : null;
       if (kind !== 'removed-model') {
@@ -374,12 +374,12 @@ it.each([
         });
         expect(runtime.activeTurnCount()).toBe(0);
         expect(
-          await send('session.close', selector('as_00000000-0000-70ba-9934-6a70762ca1b9'))
+          await send('session.close', selector('launch_00000000-0000-70ba-9934-6a70762ca1b9'))
         ).toMatchObject({
           disposition: 'refused',
           body: { reasonCode: 'cleanup_required' },
         });
-        expect(await open('as_00000000-0000-7c64-82f5-9ac034a04571', resume)).toMatchObject({
+        expect(await open('launch_00000000-0000-7c64-82f5-9ac034a04571', resume)).toMatchObject({
           disposition: 'refused',
         });
         expect(
@@ -389,7 +389,7 @@ it.each([
               'th_00000000-0000-730e-88b8-d76794f39a2f',
               'deepseek',
               'agent-session-references',
-              'as_00000000-0000-70ba-9934-6a70762ca1b9'
+              'launch_00000000-0000-70ba-9934-6a70762ca1b9'
             )
           )
         ).toEqual(reference);
@@ -414,21 +414,23 @@ it.each([
             'th_00000000-0000-730e-88b8-d76794f39a2f',
             'deepseek',
             'agent-session-references',
-            'as_00000000-0000-70ba-9934-6a70762ca1b9'
+            'launch_00000000-0000-70ba-9934-6a70762ca1b9'
           )
         )
       ).toEqual(reference);
       const failedResume = {
-        locator: 'as_00000000-0000-70ba-9934-6a70762ca1b9',
+        locator: 'launch_00000000-0000-70ba-9934-6a70762ca1b9',
         digest: resume.digest,
       };
-      expect(await open('as_00000000-0000-7429-892b-d1d94ce87a03', failedResume)).toMatchObject({
-        disposition: 'succeeded',
-        body: { nativeHandleState: 'ready', nativeHandleDigest: resume.digest },
-      });
+      expect(await open('launch_00000000-0000-7429-892b-d1d94ce87a03', failedResume)).toMatchObject(
+        {
+          disposition: 'succeeded',
+          body: { nativeHandleState: 'ready', nativeHandleDigest: resume.digest },
+        }
+      );
       expect(
         await start(
-          'as_00000000-0000-7429-892b-d1d94ce87a03',
+          'launch_00000000-0000-7429-892b-d1d94ce87a03',
           'recovered',
           ['a', 'b'],
           'a',
@@ -437,7 +439,7 @@ it.each([
       ).toMatchObject({
         disposition: 'succeeded',
       });
-      await settled('as_00000000-0000-7429-892b-d1d94ce87a03');
+      await settled('launch_00000000-0000-7429-892b-d1d94ce87a03');
       expect(JSON.stringify(inference.requests.at(-1)?.body.messages)).toContain(
         'HARNESS-RETAINED-A'
       );
@@ -449,12 +451,12 @@ it.each([
             'th_00000000-0000-730e-88b8-d76794f39a2f',
             'deepseek',
             'agent-session-references',
-            'as_00000000-0000-7429-892b-d1d94ce87a03'
+            'launch_00000000-0000-7429-892b-d1d94ce87a03'
           )
         )
       ).toEqual(reference);
       expect(
-        await send('session.close', selector('as_00000000-0000-7429-892b-d1d94ce87a03'))
+        await send('session.close', selector('launch_00000000-0000-7429-892b-d1d94ce87a03'))
       ).toMatchObject({
         disposition: 'succeeded',
       });

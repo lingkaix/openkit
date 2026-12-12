@@ -1029,7 +1029,7 @@ describe('quick chat app API', () => {
           threadId: threads[index]!.id,
           agentId: workerSetup.manifest.id,
           principalId,
-          launchId: allocateEntityId('as'),
+          launchId: allocateEntityId('launch'),
           occupied: status === 'occupied',
         });
     }
@@ -1065,7 +1065,9 @@ describe('quick chat app API', () => {
           }),
         ]);
       }
-      expect(JSON.stringify(catalog)).not.toContain('as_');
+      expect(JSON.stringify(catalog)).not.toMatch(
+        /launch_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}/
+      );
     }
 
     const starter = await app.request(

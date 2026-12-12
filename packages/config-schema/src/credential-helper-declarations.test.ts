@@ -10,7 +10,7 @@ import {
 // These are schema inputs, not admitted Core records, authenticated contexts or effect receipts.
 const GRANT = 'grant_00000000-0000-7d98-b1e4-8d2f442e5137';
 const REFERENCE = 'vault_00000000-0000-7d14-9747-33948cb59d1e';
-const SESSION = 'as_00000000-0000-7860-9e37-d1a60b30c856';
+const SESSION = 'launch_00000000-0000-7860-9e37-d1a60b30c856';
 const THREAD = 'th_00000000-0000-7000-8000-000000000001';
 const TURN = 'tu_00000000-0000-77e3-bfde-66477d556f64';
 const V1 = 'client.authentication.k8s.io/v1';

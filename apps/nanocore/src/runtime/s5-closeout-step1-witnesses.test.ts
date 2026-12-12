@@ -358,7 +358,7 @@ async function createStockS3TransportRoot(registerCleanup: (fn: () => Promise<vo
   const attemptId = testEntityId('attempt', 's5_step1_transport');
   const threadId = testEntityId('th', 's5_step1_transport');
   const turnId = testEntityId('tu', 's5_step1_transport');
-  const launchId = testEntityId('as', 's5_step1_transport');
+  const launchId = testEntityId('launch', 's5_step1_transport');
   const packageSnapshotId = 'aepsnap_s5_step1';
   const backendSessionId = `${SBXI_ONE}-backend`;
   const entry = createSchedulerAdmissionEntry(coreDb, {
@@ -464,7 +464,7 @@ describe('S5 Step 1: original proof, M6 representation (L2 boundary), R2, C1b/C4
     async (registerCleanup) => {
       const root = await createNativeStorageRoot(registerCleanup, 'r2a');
       const reserved = await root.createAndReserve({
-        launchId: testEntityId('as', 's5_r2a_orig'),
+        launchId: testEntityId('launch', 's5_r2a_orig'),
         authorizeContributor: () => true,
         deploymentId: root.deploymentId,
         layout: STORAGE_LAYOUT,
@@ -571,7 +571,7 @@ describe('S5 Step 1: original proof, M6 representation (L2 boundary), R2, C1b/C4
     async (registerCleanup) => {
       const root = await createNativeStorageRoot(registerCleanup, 'r2b');
       const gen1Reserved = await root.createAndReserve({
-        launchId: testEntityId('as', 's5_r2b_gen1'),
+        launchId: testEntityId('launch', 's5_r2b_gen1'),
         authorizeContributor: () => true,
         deploymentId: root.deploymentId,
         layout: STORAGE_LAYOUT,
@@ -601,7 +601,7 @@ describe('S5 Step 1: original proof, M6 representation (L2 boundary), R2, C1b/C4
       });
       // Successor reserves and activates G+1 = 2 before the dead caller could observe G=1's ACK.
       const gen2Reserved = await root.reserve({
-        launchId: testEntityId('as', 's5_r2b_gen2'),
+        launchId: testEntityId('launch', 's5_r2b_gen2'),
         authorizeContributor: () => true,
         expectedRevision: gen1Released.revision,
         layout: STORAGE_LAYOUT,
@@ -674,7 +674,7 @@ describe('S5 Step 1: original proof, M6 representation (L2 boundary), R2, C1b/C4
       const root = await createNativeStorageRoot(registerCleanup, 'c1b');
       const missingRef = allocateEntityId('wst');
       const intact = await root.createAndReserve({
-        launchId: testEntityId('as', 's5_c1b_intact'),
+        launchId: testEntityId('launch', 's5_c1b_intact'),
         authorizeContributor: () => true,
         deploymentId: root.deploymentId,
         layout: STORAGE_LAYOUT,
@@ -751,7 +751,7 @@ describe('S5 Step 1: original proof, M6 representation (L2 boundary), R2, C1b/C4
     async (registerCleanup) => {
       const root = await createNativeStorageRoot(registerCleanup, 'c4b');
       const reserved = await root.createAndReserve({
-        launchId: testEntityId('as', 's5_c4b_quarantine'),
+        launchId: testEntityId('launch', 's5_c4b_quarantine'),
         authorizeContributor: () => true,
         deploymentId: root.deploymentId,
         layout: STORAGE_LAYOUT,

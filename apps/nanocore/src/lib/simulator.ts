@@ -482,7 +482,7 @@ export class SimulatedTurnExecutor implements TurnExecutor, ExecutionBackend {
     }
   ): Promise<void> {
     if (!this.coreDb && !context.launchId)
-      context = { ...context, launchId: allocateEntityId('as') };
+      context = { ...context, launchId: allocateEntityId('launch') };
     if (context.launchId) this.activeTurnExecutions.set(turnId, context.launchId);
     try {
       await this.executeTurn(store, turnId, input, context);
@@ -505,7 +505,7 @@ export class SimulatedTurnExecutor implements TurnExecutor, ExecutionBackend {
           .bindingRef!,
       };
     const turn = store.getTurnById(turnId);
-    const launchId = context.launchId ?? (this.coreDb ? null : allocateEntityId('as'));
+    const launchId = context.launchId ?? (this.coreDb ? null : allocateEntityId('launch'));
     if (launchId === null) {
       throw new TurnStartValidationError(
         'recovery_required',

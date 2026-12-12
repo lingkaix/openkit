@@ -334,7 +334,7 @@ try {
   });
 
   session = await activeAdapter.openSession({
-    launchId: 'as_00000000-0000-7470-a067-62abbd7e1d59',
+    launchId: 'launch_00000000-0000-7470-a067-62abbd7e1d59',
     controlRoot: join(root, 'control'),
     stateRoot: join(root, 'state'),
     environment: {

@@ -357,7 +357,7 @@ describe('Core execution candidate discovery', () => {
         }
       );
       const attemptId = testEntityId('attempt', 'pending_selection');
-      const launchId = testEntityId('as', 'pending_selection');
+      const launchId = testEntityId('launch', 'pending_selection');
       const packageSnapshotId = 'aepsnap_pending_selection';
       const sandboxBindingRef = 'sandbox-binding:pending-selection';
       const prepared = recordTestExecutionAttempt(db, {

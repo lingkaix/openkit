@@ -331,14 +331,14 @@ describe('Pi Harness integration', () => {
           },
           nativeTarget
         );
-        expect((await harness.open('as_00000000-0000-7f03-8682-76a52604a84a')).disposition).toBe(
-          'succeeded'
-        );
+        expect(
+          (await harness.open('launch_00000000-0000-7f03-8682-76a52604a84a')).disposition
+        ).toBe('succeeded');
         const run = async (turnId: string, sequence: number) => {
           const config = join(
             harness.sandboxRoot,
             'sessions',
-            'as_00000000-0000-7f03-8682-76a52604a84a',
+            'launch_00000000-0000-7f03-8682-76a52604a84a',
             'config'
           );
           mkdirSync(config, { recursive: true });
@@ -390,7 +390,7 @@ describe('Pi Harness integration', () => {
                 command: { argv: ['openkit-worker-shim'], workingDirectory: harness.sandboxRoot },
               },
               scope: {
-                launchId: 'as_00000000-0000-7f03-8682-76a52604a84a',
+                launchId: 'launch_00000000-0000-7f03-8682-76a52604a84a',
                 threadId: 'th_00000000-0000-730e-88b8-d76794f39a2f',
                 turnId,
                 workspaceId: 'ws_00000000-0000-7ac9-b7d9-236a01857edc',
@@ -400,14 +400,14 @@ describe('Pi Harness integration', () => {
             })
           );
           return harness.send('turn.start', {
-            ...harness.selector('as_00000000-0000-7f03-8682-76a52604a84a'),
+            ...harness.selector('launch_00000000-0000-7f03-8682-76a52604a84a'),
             aepRef: join(config, 'package.json'),
             capabilityToken: credential(`capability-token-${turnId}`),
             contextPackageId: `ctxpkg_${turnId}`,
             contextRef: join(
               harness.sandboxRoot,
               'sessions',
-              'as_00000000-0000-7f03-8682-76a52604a84a',
+              'launch_00000000-0000-7f03-8682-76a52604a84a',
               'context'
             ),
             deadline: '2099-01-01T00:00:00.000Z',
@@ -432,7 +432,7 @@ describe('Pi Harness integration', () => {
           async () => {
             const observed = await harness.send(
               'session.inspect',
-              harness.selector('as_00000000-0000-7f03-8682-76a52604a84a')
+              harness.selector('launch_00000000-0000-7f03-8682-76a52604a84a')
             );
             expect(
               observed,
@@ -456,7 +456,7 @@ describe('Pi Harness integration', () => {
           async () => {
             const observed = await harness.send(
               'session.inspect',
-              harness.selector('as_00000000-0000-7f03-8682-76a52604a84a')
+              harness.selector('launch_00000000-0000-7f03-8682-76a52604a84a')
             );
             expect(observed.body.state).toBe('open');
           },
@@ -465,7 +465,7 @@ describe('Pi Harness integration', () => {
         expect(
           await harness.send(
             'session.close',
-            harness.selector('as_00000000-0000-7f03-8682-76a52604a84a')
+            harness.selector('launch_00000000-0000-7f03-8682-76a52604a84a')
           )
         ).toMatchObject({
           disposition: 'succeeded',
@@ -558,7 +558,7 @@ describe('Pi Harness integration', () => {
       roots.push(root);
       mkdirSync(join(root, 'home'), { recursive: true });
       const harness = harnessFor(root);
-      const opened = await harness.open('as_00000000-0000-7f03-8682-76a52604a84a');
+      const opened = await harness.open('launch_00000000-0000-7f03-8682-76a52604a84a');
       expect(opened).toMatchObject({
         body: { nativeHandleDigest: null, nativeHandleState: 'pending', state: 'open' },
         disposition: 'succeeded',
@@ -572,7 +572,7 @@ describe('Pi Harness integration', () => {
       expect(existsSync(join(stateRoot, 'sessions'))).toBe(false);
       const inspected = await harness.send(
         'session.inspect',
-        harness.selector('as_00000000-0000-7f03-8682-76a52604a84a')
+        harness.selector('launch_00000000-0000-7f03-8682-76a52604a84a')
       );
       expect(inspected).toMatchObject({
         body: { childState: 'running', nativeHandleState: 'pending', state: 'open' },
@@ -586,7 +586,7 @@ describe('Pi Harness integration', () => {
       });
       expect(
         await harness.open(
-          'as_00000000-0000-7ccb-a600-607d092dffc8',
+          'launch_00000000-0000-7ccb-a600-607d092dffc8',
           null,
           'th_00000000-0000-779e-b7fd-63d275d430ba'
         )
@@ -596,11 +596,11 @@ describe('Pi Harness integration', () => {
       });
       expect(
         await harness.send('turn.start', {
-          ...harness.selector('as_00000000-0000-7f03-8682-76a52604a84a'),
+          ...harness.selector('launch_00000000-0000-7f03-8682-76a52604a84a'),
           aepRef: join(
             harness.sandboxRoot,
             'sessions',
-            'as_00000000-0000-7f03-8682-76a52604a84a',
+            'launch_00000000-0000-7f03-8682-76a52604a84a',
             'config',
             'package.json'
           ),
@@ -609,7 +609,7 @@ describe('Pi Harness integration', () => {
           contextRef: join(
             harness.sandboxRoot,
             'sessions',
-            'as_00000000-0000-7f03-8682-76a52604a84a',
+            'launch_00000000-0000-7f03-8682-76a52604a84a',
             'context'
           ),
           deadline: '2099-01-01T00:00:00.000Z',
@@ -626,7 +626,7 @@ describe('Pi Harness integration', () => {
       expect(
         await harness.send(
           'session.close',
-          harness.selector('as_00000000-0000-7f03-8682-76a52604a84a')
+          harness.selector('launch_00000000-0000-7f03-8682-76a52604a84a')
         )
       ).toMatchObject({
         body: { childState: 'absent', state: 'closed' },
@@ -668,7 +668,7 @@ describe('Pi Harness integration', () => {
         `${JSON.stringify({ cwd: work, id: 'sess-other', type: 'session' })}\n`
       );
       const handle = JSON.stringify({ cwd: work, path: sessionPath, sessionId: headerId });
-      const predecessor = 'as_00000000-0000-78d8-b6a0-4df523295b90';
+      const predecessor = 'launch_00000000-0000-78d8-b6a0-4df523295b90';
       const referencePath = join(
         bad.nativeRoot,
         'th_00000000-0000-730e-88b8-d76794f39a2f',
@@ -678,7 +678,7 @@ describe('Pi Harness integration', () => {
       );
       await mkdir(dirname(referencePath), { recursive: true });
       writeFileSync(referencePath, handle);
-      const refused = await bad.open('as_00000000-0000-7f75-8638-e5ca0f7f5a57', {
+      const refused = await bad.open('launch_00000000-0000-7f75-8638-e5ca0f7f5a57', {
         digest: sha256(handle),
         locator: predecessor,
       });
@@ -694,7 +694,7 @@ describe('Pi Harness integration', () => {
             'th_00000000-0000-730e-88b8-d76794f39a2f',
             'pi',
             'agent-session-references',
-            'as_00000000-0000-7f75-8638-e5ca0f7f5a57'
+            'launch_00000000-0000-7f75-8638-e5ca0f7f5a57'
           )
         )
       ).toBe(false);
@@ -705,7 +705,7 @@ describe('Pi Harness integration', () => {
         `${JSON.stringify({ cwd: work, id: headerId, type: 'session' })}\n`
       );
       const good = harnessFor(root);
-      const opened = await good.open('as_00000000-0000-7f7f-8324-3a4064fb19d5', {
+      const opened = await good.open('launch_00000000-0000-7f7f-8324-3a4064fb19d5', {
         digest: sha256(handle),
         locator: predecessor,
       });
@@ -714,13 +714,19 @@ describe('Pi Harness integration', () => {
         disposition: 'succeeded',
       });
       expect(
-        await good.send('session.inspect', good.selector('as_00000000-0000-7f7f-8324-3a4064fb19d5'))
+        await good.send(
+          'session.inspect',
+          good.selector('launch_00000000-0000-7f7f-8324-3a4064fb19d5')
+        )
       ).toMatchObject({
         body: { nativeHandleDigest: sha256(handle), nativeHandleState: 'ready' },
         disposition: 'succeeded',
       });
       expect(
-        await good.send('session.close', good.selector('as_00000000-0000-7f7f-8324-3a4064fb19d5'))
+        await good.send(
+          'session.close',
+          good.selector('launch_00000000-0000-7f7f-8324-3a4064fb19d5')
+        )
       ).toMatchObject({
         body: { childState: 'absent', state: 'closed' },
         disposition: 'succeeded',

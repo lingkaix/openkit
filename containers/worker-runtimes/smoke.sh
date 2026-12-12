@@ -88,7 +88,7 @@ console.log('Pinned runtime identities and patched Pi SDK/search closure OK');
 // The in-memory Integration boundary admits only synthetic session loopback credentials.
 for (const [index, runtime] of ['codex', 'pi', 'opencode', 'deepseek'].entries()) {
   const suffix = String(index + 1).padStart(12, '0');
-  const launchId = `as_00000000-0000-7000-8000-${suffix}`;
+  const launchId = `launch_00000000-0000-7000-8000-${suffix}`;
   const root = `/openkit/sessions/${launchId}`;
   const threadId = `th_00000000-0000-7000-8000-${suffix}`;
   const runtimeRoot = `/openkit/threads/${threadId}/${runtime}`;

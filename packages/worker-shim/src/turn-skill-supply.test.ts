@@ -33,7 +33,7 @@ function skillFixture() {
     { path: 'message.txt', kind: 1, content: support },
   ]);
   const identity = {
-    launchId: allocateEntityId('as'),
+    launchId: allocateEntityId('launch'),
     threadId: allocateEntityId('th'),
     workspaceId: allocateEntityId('ws'),
   };

@@ -38,7 +38,7 @@ vi.mock('node:timers/promises', async (importOriginal) => {
 });
 
 const lineage = {
-  launchId: 'as_00000000-0000-7cce-b576-0390f8b77b03',
+  launchId: 'launch_00000000-0000-7cce-b576-0390f8b77b03',
   packageSnapshotId: 'pkg_cancellation',
   requestId: 'req_cancellation',
   threadId: 'th_00000000-0000-708e-8255-3295675ccd6d',

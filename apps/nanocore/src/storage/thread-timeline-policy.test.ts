@@ -118,7 +118,7 @@ async function fixture() {
           workspaceId: DEMO_WORKSPACE_ID,
           threadId: item.threadId,
           turnId: item.turnId,
-          launchId: allocateEntityId('as'),
+          launchId: allocateEntityId('launch'),
           triggerActor: actor,
         },
         agent: { agentId: 'agent_demo' },

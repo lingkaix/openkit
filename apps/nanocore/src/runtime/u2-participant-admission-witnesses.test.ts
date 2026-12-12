@@ -176,7 +176,7 @@ describe('U2 participant admission witnesses', () => {
     let first: Awaited<ReturnType<typeof fixture.native.admitTurn>> | undefined;
     try {
       const firstEntry = await createU2Entry(fixture, 0, 'Keep the original participant live.');
-      const firstSessionId = testEntityId('as', 'u2-rc2-sole-a');
+      const firstSessionId = testEntityId('launch', 'u2-rc2-sole-a');
       first = await fixture.native.admitTurn(firstEntry, {
         attemptId: testEntityId('attempt', 'u2-rc2-sole-a'),
         launchId: firstSessionId,
@@ -231,7 +231,7 @@ describe('U2 participant admission witnesses', () => {
         workspaceMcpServerCatalogs: fixture.configuration.workspaceMcpServerCatalogs,
         maxDispatches: 1,
         createAttemptId: () => testEntityId('attempt', 'u2-rc2-sole-b'),
-        createLaunchId: () => testEntityId('as', 'u2-rc2-sole-b'),
+        createLaunchId: () => testEntityId('launch', 'u2-rc2-sole-b'),
       });
       expect(result.startedTurns).toEqual([]);
       expect(result.terminalResult).toMatchObject({ status: 'queued' });
@@ -255,8 +255,8 @@ describe('U2 participant admission witnesses', () => {
       const firstEntry = await createU2Entry(fixture, 0, 'Hold the only participant place.');
       first = await fixture.native.admitTurn(firstEntry, {
         attemptId: testEntityId('attempt', 'u2-n1-0'),
-        launchId: testEntityId('as', 'u2-n1-0'),
-        candidateLaunchId: testEntityId('as', 'u2-n1-0'),
+        launchId: testEntityId('launch', 'u2-n1-0'),
+        candidateLaunchId: testEntityId('launch', 'u2-n1-0'),
       });
       const secondEntry = await createU2Entry(
         fixture,
@@ -276,7 +276,7 @@ describe('U2 participant admission witnesses', () => {
         workspaceMcpServerCatalogs: fixture.configuration.workspaceMcpServerCatalogs,
         maxDispatches: 1,
         createAttemptId: () => testEntityId('attempt', 'u2-n1-1'),
-        createLaunchId: () => testEntityId('as', 'u2-n1-1'),
+        createLaunchId: () => testEntityId('launch', 'u2-n1-1'),
       });
       const result = await dispatch;
       expect(result.startedTurns).toEqual([]);
@@ -302,8 +302,8 @@ describe('U2 participant admission witnesses', () => {
       await first.complete();
       const retry = await fixture.native.admitTurn(secondEntry, {
         attemptId: testEntityId('attempt', 'u2-n1-1-retry'),
-        launchId: testEntityId('as', 'u2-n1-1-retry'),
-        candidateLaunchId: testEntityId('as', 'u2-n1-1-retry'),
+        launchId: testEntityId('launch', 'u2-n1-1-retry'),
+        candidateLaunchId: testEntityId('launch', 'u2-n1-1-retry'),
       });
       expect(retry.attempt.disposition).toBe('accepted');
       await retry.cleanup();
@@ -322,7 +322,7 @@ describe('U2 participant admission witnesses', () => {
       let first: Awaited<ReturnType<typeof fixture.native.admitTurn>> | undefined;
       try {
         const firstEntry = await createU2Entry(fixture, 0, 'Participant A performs I/O.');
-        const firstSessionId = testEntityId('as', 'u2-n2-0');
+        const firstSessionId = testEntityId('launch', 'u2-n2-0');
         first = await fixture.native.admitTurn(firstEntry, {
           attemptId: testEntityId('attempt', 'u2-n2-0'),
           launchId: firstSessionId,
@@ -357,7 +357,7 @@ describe('U2 participant admission witnesses', () => {
           workspaceMcpServerCatalogs: fixture.configuration.workspaceMcpServerCatalogs,
           maxDispatches: 1,
           createAttemptId: () => testEntityId('attempt', 'u2-n2-1'),
-          createLaunchId: () => testEntityId('as', 'u2-n2-1'),
+          createLaunchId: () => testEntityId('launch', 'u2-n2-1'),
         });
         const secondWork = fixture.native.executionFor(secondEntry.turnId);
         let secondStarted = false;

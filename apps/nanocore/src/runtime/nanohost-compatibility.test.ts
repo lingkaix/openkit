@@ -31,7 +31,7 @@ const packageFor = (
           {
             access: 'read-only',
             id: 'openkit-context-package',
-            workerPath: `/openkit/sessions/${testEntityId('as', `agent-session-${turnId}`)}/context`,
+            workerPath: `/openkit/sessions/${testEntityId('launch', `agent-session-${turnId}`)}/context`,
           },
         ],
       },
@@ -40,7 +40,7 @@ const packageFor = (
     runtime: { image: { kind: 'reference', ref: 'openkit/worker:test' } },
     schemaVersion: 1,
     scope: {
-      launchId: testEntityId('as', `agent-session-${turnId}`),
+      launchId: testEntityId('launch', `agent-session-${turnId}`),
       threadId: testEntityId('th', `thread-${turnId}`),
       triggerActor: {
         kind: 'user',
@@ -58,7 +58,7 @@ const packageFor = (
           access: 'read-only',
           contentRef: `agent-environment-package://snapshot-${turnId}`,
           id: 'agent-environment-package',
-          target: `/openkit/sessions/${testEntityId('as', `agent-session-${turnId}`)}/config/package.json`,
+          target: `/openkit/sessions/${testEntityId('launch', `agent-session-${turnId}`)}/config/package.json`,
         },
       ],
       inputs: [
@@ -75,7 +75,7 @@ const packageFor = (
             kind: 'generated',
             pathRef: `threads/${testEntityId('th', `thread-${turnId}`)}/turns/${testEntityId('tu', `turn-${turnId}`)}/context-package`,
           },
-          target: `/openkit/sessions/${testEntityId('as', `agent-session-${turnId}`)}/context`,
+          target: `/openkit/sessions/${testEntityId('launch', `agent-session-${turnId}`)}/context`,
         },
         {
           access: 'read-only',
@@ -93,7 +93,7 @@ const packageFor = (
       outputs: [
         {
           id: 'turn-output-root',
-          path: `/openkit/sessions/${testEntityId('as', `agent-session-${turnId}`)}/outputs`,
+          path: `/openkit/sessions/${testEntityId('launch', `agent-session-${turnId}`)}/outputs`,
           registerAsArtifacts: true,
           retention: 'sync-on-turn-end',
         },
@@ -132,7 +132,7 @@ describe('Sandbox compatibility with unprovable required inputs', () => {
 
   it('keeps sequential same-Thread successors in the same physical scope', () => {
     const first = packageFor('a');
-    const successorId = testEntityId('as', 'successor');
+    const successorId = testEntityId('launch', 'successor');
     const next = JSON.parse(
       JSON.stringify(first).replaceAll(first.scope.launchId, successorId)
     ) as AgentEnvironmentPackage;

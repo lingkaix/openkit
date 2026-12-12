@@ -339,7 +339,7 @@ describe('native Light App meaning discovery', () => {
       null,
       { agentId: agentId, executorKind: 'worker', status: 'pending' }
     );
-    const launchId = allocateEntityId('as');
+    const launchId = allocateEntityId('launch');
     const environmentPackage = await resolveAgentEnvironmentPackage({
       captureCoverage: { scope: 'server', value: 'off' },
       launchId,

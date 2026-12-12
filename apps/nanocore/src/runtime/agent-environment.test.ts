@@ -281,7 +281,7 @@ describe('agent environment package resolver', () => {
     const grantId = testEntityId('grant', `credential-error-${failure}`);
     const requestedGrantId =
       failure === 'missing-grant' ? testEntityId('grant', 'absent-credential-grant') : grantId;
-    const launchId = testEntityId('as', `credential-error-${failure}`);
+    const launchId = testEntityId('launch', `credential-error-${failure}`);
     const sink = vi.fn();
     const backend = vi.fn(() => {
       throw new Error('Unexpected Vault backend access.');
@@ -305,7 +305,7 @@ describe('agent environment package resolver', () => {
       grantId,
       vaultReferenceId: referenceId,
       ownerScope: 'server',
-      lifetime: 'agent-session',
+      lifetime: 'launch',
       targetLaunchId: launchId,
       ...(failure === 'invalid-declaration' ? { targetAgentId: 'unrelated-agent' } : {}),
       ...(failure === 'expired-grant' ? { expiresAt: '2026-07-17T00:00:00.000Z' } : {}),
@@ -399,7 +399,7 @@ describe('agent environment package resolver', () => {
       return await resolveAgentEnvironmentPackage({
         captureCoverage: { scope: 'server', value: 'off' },
         agentSetup: createTestSetup({ network }),
-        launchId: 'as_00000000-0000-7895-8bf8-bb6a8790a424',
+        launchId: 'launch_00000000-0000-7895-8bf8-bb6a8790a424',
         backend: { kind: 'openshell' },
         createdAt: '2026-10-08T00:00:00.000Z',
         turn,
@@ -438,7 +438,7 @@ describe('agent environment package resolver', () => {
     const resolved = await resolveAgentEnvironmentPackage({
       captureCoverage: { scope: 'server', value: 'off' },
       agentSetup: createTestSetup(),
-      launchId: 'as_00000000-0000-71a6-8411-162df1495423',
+      launchId: 'launch_00000000-0000-71a6-8411-162df1495423',
       backend: { kind: 'openshell' },
       turn: await createTurnFixture('Use the authored writable root'),
       triggerActor: USER_TRIGGER_ACTOR,
@@ -477,15 +477,15 @@ describe('agent environment package resolver', () => {
     );
     expect(outputs).toContainEqual(
       expect.objectContaining({
-        path: '/openkit/sessions/as_00000000-0000-71a6-8411-162df1495423/outputs',
+        path: '/openkit/sessions/launch_00000000-0000-71a6-8411-162df1495423/outputs',
       })
     );
   });
 
   it('declares the generated session-private output slot without authored roots', async () => {
     for (const launchId of [
-      'as_00000000-0000-7c9c-b4e7-e63935d82972',
-      'as_00000000-0000-73ec-a8b5-63b6ea02f99c',
+      'launch_00000000-0000-7c9c-b4e7-e63935d82972',
+      'launch_00000000-0000-73ec-a8b5-63b6ea02f99c',
     ]) {
       const resolved = await resolveAgentEnvironmentPackage({
         captureCoverage: { scope: 'server', value: 'off' },
@@ -520,7 +520,7 @@ describe('agent environment package resolver', () => {
       const setup = createTestSetup();
       const input = {
         agentSetup: { ...setup, manifest: { ...setup.manifest, resources } },
-        launchId: 'as_00000000-0000-7426-8df2-e55089bbdb33',
+        launchId: 'launch_00000000-0000-7426-8df2-e55089bbdb33',
         backend: { kind: 'openshell' as const },
         turn: await createTurnFixture('Respect authored resource intent'),
         triggerActor: USER_TRIGGER_ACTOR,
@@ -554,7 +554,7 @@ describe('agent environment package resolver', () => {
           ...setup,
           manifest: { ...setup.manifest, ...(resources ? { resources } : {}) },
         },
-        launchId: 'as_00000000-0000-7ecf-b59f-13550be570d8',
+        launchId: 'launch_00000000-0000-7ecf-b59f-13550be570d8',
         backend: { kind: 'openshell' as const },
         turn: await createTurnFixture('Use supported default resources'),
         triggerActor: USER_TRIGGER_ACTOR,
@@ -584,7 +584,7 @@ describe('agent environment package resolver', () => {
     setup.profileId = 'review';
     const input = {
       agentSetup: setup,
-      launchId: 'as_00000000-0000-7168-a7ac-cf385a3594a5',
+      launchId: 'launch_00000000-0000-7168-a7ac-cf385a3594a5',
       backend: { kind: 'openshell' as const },
       turn: await createTurnFixture('Resolve an owned profile instruction reference'),
       triggerActor: USER_TRIGGER_ACTOR,
@@ -637,7 +637,7 @@ describe('agent environment package resolver', () => {
     if (!result.setup) throw new Error('Expected the shipped DeepSeek setup to resolve.');
     const input = {
       agentSetup: result.setup,
-      launchId: 'as_00000000-0000-7001-b4c5-8b4af882f9c3',
+      launchId: 'launch_00000000-0000-7001-b4c5-8b4af882f9c3',
       backend: { kind: 'openshell' as const },
       turn: await createTurnFixture('Resolve the shipped DeepSeek Agent'),
       triggerActor: USER_TRIGGER_ACTOR,
@@ -679,7 +679,7 @@ describe('agent environment package resolver', () => {
     if (!result.setup) throw new Error('Expected the shipped Codex setup.');
     const input = {
       agentSetup: result.setup,
-      launchId: 'as_00000000-0000-7457-afb9-637a90c8f930',
+      launchId: 'launch_00000000-0000-7457-afb9-637a90c8f930',
       backend: { kind: 'openshell' as const },
       turn: await createTurnFixture('Resolve the shipped Codex Agent'),
       triggerActor: USER_TRIGGER_ACTOR,
@@ -706,7 +706,7 @@ describe('agent environment package resolver', () => {
   it('previews a future Turn without fabricating admitted capture coverage', async () => {
     const input = {
       agentSetup: createTestSetup(),
-      launchId: 'as_00000000-0000-74aa-82e0-950d23a646f3',
+      launchId: 'launch_00000000-0000-74aa-82e0-950d23a646f3',
       backend: { kind: 'openshell' as const },
       turn: await createTurnFixture('Plan without capture admission'),
       triggerActor: USER_TRIGGER_ACTOR,
@@ -727,7 +727,7 @@ describe('agent environment package resolver', () => {
     };
     const input = {
       agentSetup: setup,
-      launchId: 'as_00000000-0000-7a8d-adea-a1c24d14f076',
+      launchId: 'launch_00000000-0000-7a8d-adea-a1c24d14f076',
       backend: { kind: 'openshell' as const },
       turn: await createTurnFixture('Model admission'),
       triggerActor: USER_TRIGGER_ACTOR,
@@ -775,7 +775,7 @@ describe('agent environment package resolver', () => {
   it('projects exact admitted capture coverage without partitioning session compatibility', async () => {
     const input = {
       agentSetup: createTestSetup(),
-      launchId: 'as_00000000-0000-7bdf-9f78-5d5577660e04',
+      launchId: 'launch_00000000-0000-7bdf-9f78-5d5577660e04',
       backend: { kind: 'openshell' as const },
       turn: await createTurnFixture('Use immutable capture admission'),
       triggerActor: USER_TRIGGER_ACTOR,
@@ -806,7 +806,7 @@ describe('agent environment package resolver', () => {
     async (adapter) => {
       const turn = await createTurnFixture('Progressive MCP continuity');
       const input = {
-        launchId: 'as_00000000-0000-7bdf-9f78-5d5577660e04',
+        launchId: 'launch_00000000-0000-7bdf-9f78-5d5577660e04',
         backend: { kind: 'openshell' as const },
         turn,
         triggerActor: USER_TRIGGER_ACTOR,
@@ -857,7 +857,7 @@ describe('agent environment package resolver', () => {
   it('keeps Turn capture addresses out of AgentSession compatibility', async () => {
     const input = {
       agentSetup: createTestSetup(),
-      launchId: 'as_00000000-0000-7bdf-9f78-5d5577660e04',
+      launchId: 'launch_00000000-0000-7bdf-9f78-5d5577660e04',
       backend: { kind: 'openshell' as const },
       turn: await createTurnFixture('first capture'),
       triggerActor: USER_TRIGGER_ACTOR,
@@ -885,7 +885,7 @@ describe('agent environment package resolver', () => {
           },
         ],
       }),
-      launchId: 'as_00000000-0000-7ac4-9c81-26d001fa7434',
+      launchId: 'launch_00000000-0000-7ac4-9c81-26d001fa7434',
       backend: { kind: 'openshell' as const },
       turn: await createTurnFixture('Reject missing capture admission'),
       triggerActor: USER_TRIGGER_ACTOR,
@@ -904,7 +904,7 @@ describe('agent environment package resolver', () => {
       await resolveAgentEnvironmentPackage({
         captureCoverage: { scope: 'server', value: 'off' },
         agentSetup: createTestSetup({ mcpIds }),
-        launchId: 'as_00000000-0000-753a-b10c-0ebcb84232ce',
+        launchId: 'launch_00000000-0000-753a-b10c-0ebcb84232ce',
         backend: { kind: 'openshell' },
         createdAt: '2026-09-15T00:00:00.000Z',
         requestId: 'request_repository',
@@ -924,7 +924,7 @@ describe('agent environment package resolver', () => {
     const common = {
       captureCoverage: { scope: 'server', value: 'off' } as const,
       agentSetup: createTestSetup(),
-      launchId: 'as_00000000-0000-7fee-81f4-cfcfc003f25f',
+      launchId: 'launch_00000000-0000-7fee-81f4-cfcfc003f25f',
       createdAt: '2026-07-18T00:00:00.000Z',
       requestId: 'req_1',
       turn,
@@ -946,7 +946,7 @@ describe('agent environment package resolver', () => {
     const resolved = await resolveAgentEnvironmentPackage({
       captureCoverage: { scope: 'server', value: 'off' },
       agentSetup: createTestSetup({ requiredCapabilities: ['backend-local-inference'] }),
-      launchId: 'as_00000000-0000-7d98-86f8-9943227e2e8a',
+      launchId: 'launch_00000000-0000-7d98-86f8-9943227e2e8a',
       backend: {
         kind: 'openshell',
       },
@@ -1012,7 +1012,7 @@ describe('agent environment package resolver', () => {
       const resolved = await resolveAgentEnvironmentPackage({
         captureCoverage: { scope: 'server', value: 'off' },
         agentSetup: setupResult.setup,
-        launchId: 'as_00000000-0000-754c-801a-b7e43f70d513',
+        launchId: 'launch_00000000-0000-754c-801a-b7e43f70d513',
         backend: { kind: 'openshell' },
         turn: await createTurnFixture('Use admitted model parameters'),
         triggerActor: USER_TRIGGER_ACTOR,
@@ -1096,7 +1096,7 @@ describe('agent environment package resolver', () => {
     const resolved = await resolveAgentEnvironmentPackage({
       captureCoverage: { scope: 'server', value: 'off' },
       agentSetup: setupResult.setup,
-      launchId: 'as_00000000-0000-754c-801a-b7e43f70d513',
+      launchId: 'launch_00000000-0000-754c-801a-b7e43f70d513',
       backend: { kind: 'openshell' },
       turn: await createTurnFixture('Use admitted model parameters'),
       triggerActor: USER_TRIGGER_ACTOR,
@@ -1161,7 +1161,7 @@ describe('agent environment package resolver', () => {
       await resolveAgentEnvironmentPackage({
         captureCoverage: { scope: 'server', value: 'off' },
         agentSetup: setupResult.setup,
-        launchId: 'as_00000000-0000-79e4-bdc8-22e0bffb506f',
+        launchId: 'launch_00000000-0000-79e4-bdc8-22e0bffb506f',
         backend: {
           kind: 'openshell',
         },
@@ -1211,7 +1211,7 @@ describe('agent environment package resolver', () => {
         await resolveAgentEnvironmentPackage({
           captureCoverage: { scope: 'server', value: 'off' },
           agentSetup: createTestSetup(),
-          launchId: 'as_00000000-0000-7581-a639-c25303fc0e23',
+          launchId: 'launch_00000000-0000-7581-a639-c25303fc0e23',
           backend: {
             gatewayUrl: 'https://gateway.example.test',
             kind: 'openshell',
@@ -1232,7 +1232,7 @@ describe('agent environment package resolver', () => {
     const turn = await createTurnFixture('Reject authority conflict');
     const common = {
       captureCoverage: { scope: 'server', value: 'off' } as const,
-      launchId: 'as_00000000-0000-76c8-91aa-7a4046e1d69a',
+      launchId: 'launch_00000000-0000-76c8-91aa-7a4046e1d69a',
       backend: {
         kind: 'openshell' as const,
       },
@@ -1405,7 +1405,7 @@ describe('agent environment package resolver', () => {
       const resolved = await resolveAgentEnvironmentPackage({
         captureCoverage: { scope: 'server', value: 'off' },
         agentSetup: createTestSetup({ skillIds: ['repo-guidelines'] }),
-        launchId: 'as_00000000-0000-7d9f-81e8-a2e097eb7865',
+        launchId: 'launch_00000000-0000-7d9f-81e8-a2e097eb7865',
         backend: { kind: 'openshell' },
         coreDb,
         createdAt: '2026-09-08T00:00:00.000Z',
@@ -1422,10 +1422,10 @@ describe('agent environment package resolver', () => {
           materialization: {
             kind: 'filesystem-copy',
             targetPath:
-              '/openkit/sessions/as_00000000-0000-7d9f-81e8-a2e097eb7865/supply/inputs/repo-guidelines',
+              '/openkit/sessions/launch_00000000-0000-7d9f-81e8-a2e097eb7865/supply/inputs/repo-guidelines',
           },
           target:
-            '/openkit/sessions/as_00000000-0000-7d9f-81e8-a2e097eb7865/supply/inputs/repo-guidelines',
+            '/openkit/sessions/launch_00000000-0000-7d9f-81e8-a2e097eb7865/supply/inputs/repo-guidelines',
         }),
       ]);
     } finally {
@@ -1488,7 +1488,7 @@ describe('agent environment package resolver', () => {
       const resolved = await resolveAgentEnvironmentPackage({
         captureCoverage: { scope: 'server', value: 'off' },
         agentSetup: createTestSetup({ skillIds: ['repo-guidelines'] }),
-        launchId: 'as_00000000-0000-7a07-b3be-8e7403e54e25',
+        launchId: 'launch_00000000-0000-7a07-b3be-8e7403e54e25',
         backend: { kind: 'openshell' },
         coreDb,
         createdAt: '2026-09-08T00:02:00.000Z',
@@ -1516,7 +1516,7 @@ describe('agent environment package resolver', () => {
           mcpIds: ['github'],
           skillIds: [],
         }),
-        launchId: 'as_00000000-0000-73d3-aaea-d34a3ecb6216',
+        launchId: 'launch_00000000-0000-73d3-aaea-d34a3ecb6216',
         backend: {
           kind: 'openshell',
         },
@@ -1612,7 +1612,7 @@ describe('agent environment package resolver', () => {
       resolveAgentEnvironmentPackage({
         captureCoverage: { scope: 'server', value: 'off' },
         agentSetup: createTestSetup({ mcpIds: ['github'], skillIds: [] }),
-        launchId: 'as_00000000-0000-7f35-9988-c2c92f2f9101',
+        launchId: 'launch_00000000-0000-7f35-9988-c2c92f2f9101',
         backend: { kind: 'openshell' },
         createdAt: '2026-11-30T00:03:00.000Z',
         requestId: 'req_mcp_lineage_missing',
@@ -1696,7 +1696,7 @@ describe('agent environment package resolver', () => {
       const environmentPackage = await resolveAgentEnvironmentPackage({
         captureCoverage: { scope: 'server', value: 'off' },
         agentSetup: createTestSetup({ mcpIds: ['echo'], skillIds: [] }),
-        launchId: 'as_00000000-0000-7a5f-95b7-b78f592ed501',
+        launchId: 'launch_00000000-0000-7a5f-95b7-b78f592ed501',
         backend: { kind: 'openshell' },
         createdAt: '2026-11-30T00:01:00.000Z',
         requestId: 'req_mcp_lineage',
@@ -1751,7 +1751,7 @@ describe('agent environment package resolver', () => {
     const resolved = await resolveAgentEnvironmentPackage({
       captureCoverage: { scope: 'server', value: 'off' },
       agentSetup: createTestSetup(),
-      launchId: 'as_00000000-0000-7407-8ae0-870e6bf1d899',
+      launchId: 'launch_00000000-0000-7407-8ae0-870e6bf1d899',
       backend: {
         kind: 'openshell',
       },
@@ -1763,7 +1763,7 @@ describe('agent environment package resolver', () => {
           id: `context_${turn.id}`,
           sourceKind: 'materialized-dir',
           sourcePath: '/private/context-package',
-          workerPath: '/openkit/sessions/as_00000000-0000-7407-8ae0-870e6bf1d899/context',
+          workerPath: '/openkit/sessions/launch_00000000-0000-7407-8ae0-870e6bf1d899/context',
         },
       },
       requestId: 'req_context_1',
@@ -1787,7 +1787,7 @@ describe('agent environment package resolver', () => {
           kind: 'generated',
           pathRef: `threads/${turn.threadId}/turns/${turn.id}/context-package`,
         },
-        target: '/openkit/sessions/as_00000000-0000-7407-8ae0-870e6bf1d899/context',
+        target: '/openkit/sessions/launch_00000000-0000-7407-8ae0-870e6bf1d899/context',
       },
     ]);
   });
@@ -1798,7 +1798,7 @@ describe('agent environment package resolver', () => {
         await resolveAgentEnvironmentPackage({
           captureCoverage: { scope: 'server', value: 'off' },
           agentSetup: createTestSetup(),
-          launchId: 'as_00000000-0000-7a14-9b20-132fd02f8c2a',
+          launchId: 'launch_00000000-0000-7a14-9b20-132fd02f8c2a',
           backend: { kind: 'openshell' },
           createdAt: '2026-07-18T00:00:00.000Z',
           requestId: 'req_filesystem',
@@ -1826,7 +1826,7 @@ describe('agent environment package resolver', () => {
     const resolved = await resolveAgentEnvironmentPackage({
       captureCoverage: { scope: 'server', value: 'off' },
       agentSetup: createTestSetup(),
-      launchId: 'as_00000000-0000-7f9a-a2be-60960ced8d95',
+      launchId: 'launch_00000000-0000-7f9a-a2be-60960ced8d95',
       backend: {
         kind: 'openshell',
       },
@@ -1876,7 +1876,7 @@ describe('agent environment package resolver', () => {
         { id: 'repo-output', path: '/workspace/worktrees/wsl_selected_predecessor' },
         {
           id: 'turn-output-root',
-          path: '/openkit/sessions/as_00000000-0000-7f9a-a2be-60960ced8d95/outputs',
+          path: '/openkit/sessions/launch_00000000-0000-7f9a-a2be-60960ced8d95/outputs',
         },
       ],
     });
@@ -1938,16 +1938,16 @@ describe('agent environment package resolver', () => {
     await createVaultGrant(coreDb, {
       allowedInjectionPaths: ['runtime-env'],
       grantId: 'grant_00000000-0000-7000-ba44-0798272a184c',
-      lifetime: 'agent-session',
+      lifetime: 'launch',
       now: () => now,
       ownerScope: 'server',
-      targetLaunchId: 'as_00000000-0000-7cc7-8867-edb4d3f5bad9',
+      targetLaunchId: 'launch_00000000-0000-7cc7-8867-edb4d3f5bad9',
       vaultReferenceId: testEntityId('vault', 'vault_anthropic_api_key'),
     });
 
     try {
       const turn = await createTurnFixture('Run Pi directly', coreDb, AUTOMATION_TRIGGER_ACTOR);
-      prepareCredentialAttemptFixture(coreDb, turn, 'as_00000000-0000-7cc7-8867-edb4d3f5bad9');
+      prepareCredentialAttemptFixture(coreDb, turn, 'launch_00000000-0000-7cc7-8867-edb4d3f5bad9');
       const resolve = async () =>
         await resolveAgentEnvironmentPackage({
           captureCoverage: { scope: 'server', value: 'off' },
@@ -1967,7 +1967,7 @@ describe('agent environment package resolver', () => {
             logicalModelId: 'claude',
             requiredCapabilities: [],
           }),
-          launchId: 'as_00000000-0000-7cc7-8867-edb4d3f5bad9',
+          launchId: 'launch_00000000-0000-7cc7-8867-edb4d3f5bad9',
           backend: {
             kind: 'openshell',
           },
@@ -2059,7 +2059,7 @@ describe('agent environment package resolver', () => {
             workspaceId: workspaceIdForOwner(turn.owner),
             threadId: turn.threadId,
             turnId: turn.id,
-            launchId: 'as_00000000-0000-7cc7-8867-edb4d3f5bad9',
+            launchId: 'launch_00000000-0000-7cc7-8867-edb4d3f5bad9',
             packageSnapshotId: `aepsnap_${turn.id}_session_direct_1`,
           },
         })
@@ -2121,11 +2121,11 @@ describe('agent environment package resolver', () => {
       const grant = await createVaultGrant(coreDb, {
         allowedInjectionPaths: ['runtime-env'],
         grantId: 'grant_00000000-0000-7e7f-9490-8daf56dd548e',
-        lifetime: 'agent-session',
+        lifetime: 'launch',
         now: () => now,
         ownerScope: 'workspace',
         targetAgentId: 'agent_codex_host',
-        targetLaunchId: 'as_01890f3e-0000-7000-8000-000000000061',
+        targetLaunchId: 'launch_01890f3e-0000-7000-8000-000000000061',
         vaultReferenceId: testEntityId('vault', 'vault_workspace_github'),
         workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
       });
@@ -2140,7 +2140,11 @@ describe('agent environment package resolver', () => {
 
       try {
         const turn = await createTurnFixture('Use the Workspace GitHub account', coreDb);
-        prepareCredentialAttemptFixture(coreDb, turn, 'as_01890f3e-0000-7000-8000-000000000061');
+        prepareCredentialAttemptFixture(
+          coreDb,
+          turn,
+          'launch_01890f3e-0000-7000-8000-000000000061'
+        );
         const resolve = async () =>
           await resolveAgentEnvironmentPackage({
             captureCoverage: { scope: 'server', value: 'off' },
@@ -2156,7 +2160,7 @@ describe('agent environment package resolver', () => {
               ],
               requiredCapabilities: [],
             }),
-            launchId: 'as_01890f3e-0000-7000-8000-000000000061',
+            launchId: 'launch_01890f3e-0000-7000-8000-000000000061',
             backend: { kind: 'openshell' },
             coreDb,
             createdAt: now,
@@ -2264,7 +2268,11 @@ describe('agent environment package resolver', () => {
           health: 'vault_locked',
         }[failure];
         const turn = await createTurnFixture(`Reject ${failure} Worker grant`, coreDb);
-        prepareCredentialAttemptFixture(coreDb, turn, 'as_00000000-0000-7791-97f9-e9eb064522fc');
+        prepareCredentialAttemptFixture(
+          coreDb,
+          turn,
+          'launch_00000000-0000-7791-97f9-e9eb064522fc'
+        );
         await expect(
           async () =>
             await resolveAgentEnvironmentPackage({
@@ -2281,7 +2289,7 @@ describe('agent environment package resolver', () => {
                 ],
                 requiredCapabilities: [],
               }),
-              launchId: 'as_00000000-0000-7791-97f9-e9eb064522fc',
+              launchId: 'launch_00000000-0000-7791-97f9-e9eb064522fc',
               backend: { kind: 'openshell' },
               coreDb,
               createdAt: '2026-07-18T00:00:00.000Z',
@@ -2375,16 +2383,16 @@ describe('agent environment package resolver', () => {
     await createVaultGrant(coreDb, {
       allowedInjectionPaths: ['runtime-env'],
       grantId: 'grant_00000000-0000-790b-98eb-af128df0b61f',
-      lifetime: 'agent-session',
+      lifetime: 'launch',
       now: () => now,
       ownerScope: 'server',
-      targetLaunchId: 'as_00000000-0000-7250-b7fc-372a479a99cc',
+      targetLaunchId: 'launch_00000000-0000-7250-b7fc-372a479a99cc',
       vaultReferenceId: testEntityId('vault', 'vault_preview_api_key'),
     });
 
     try {
       const compatibilityKey = resolveSessionCompatibilityKey({
-        launchId: 'as_00000000-0000-7250-b7fc-372a479a99cc',
+        launchId: 'launch_00000000-0000-7250-b7fc-372a479a99cc',
         agentSetup,
         backend: { kind: 'openshell' },
         coreDb,
@@ -2403,7 +2411,7 @@ describe('agent environment package resolver', () => {
         workspaceRoots: [],
       } as Parameters<typeof resolveSessionCompatibilityKey>[0]);
       const metadataPackage = resolveAgentEnvironmentPackageMetadata({
-        launchId: 'as_00000000-0000-7250-b7fc-372a479a99cc',
+        launchId: 'launch_00000000-0000-7250-b7fc-372a479a99cc',
         agentSetup,
         backend: { kind: 'openshell' },
         coreDb,
@@ -2431,7 +2439,7 @@ describe('agent environment package resolver', () => {
       revokeOpenKitAccessTokenRecord(coreDb, 'token_admin_preview', new Date(now));
       expect(() =>
         resolveAgentEnvironmentPackageMetadata({
-          launchId: 'as_00000000-0000-7250-b7fc-372a479a99cc',
+          launchId: 'launch_00000000-0000-7250-b7fc-372a479a99cc',
           agentSetup,
           backend: { kind: 'openshell' },
           coreDb,
@@ -2448,7 +2456,7 @@ describe('agent environment package resolver', () => {
       const keyForContextDigest = async (character: string) => {
         const environmentPackage = await resolveAgentEnvironmentPackage({
           captureCoverage: { scope: 'server', value: 'off' },
-          launchId: 'as_00000000-0000-767d-819d-fd4cbe8a0a2d',
+          launchId: 'launch_00000000-0000-767d-819d-fd4cbe8a0a2d',
           agentSetup: createTestSetup(),
           backend: { kind: 'openshell' },
           createdAt: now,
@@ -2459,7 +2467,7 @@ describe('agent environment package resolver', () => {
               id: `context_${turn.id}`,
               sourceKind: 'materialized-dir',
               sourcePath: `/private/context-${character}`,
-              workerPath: '/openkit/sessions/as_00000000-0000-767d-819d-fd4cbe8a0a2d/context',
+              workerPath: '/openkit/sessions/launch_00000000-0000-767d-819d-fd4cbe8a0a2d/context',
             },
           },
           requestId: 'req_context_digest',
@@ -2508,10 +2516,10 @@ describe('agent environment package resolver', () => {
     await createVaultGrant(coreDb, {
       allowedInjectionPaths: ['runtime-env'],
       grantId: 'grant_00000000-0000-7e74-bd0a-0c158798ac75',
-      lifetime: 'agent-session',
+      lifetime: 'launch',
       now: () => now,
       ownerScope: 'server',
-      targetLaunchId: 'as_00000000-0000-71da-ba96-faf8de3b9ca6',
+      targetLaunchId: 'launch_00000000-0000-71da-ba96-faf8de3b9ca6',
       vaultReferenceId: testEntityId('vault', 'vault_stale_authority'),
     });
     coreDb.sqlite
@@ -2544,7 +2552,7 @@ describe('agent environment package resolver', () => {
             ],
             requiredCapabilities: [],
           }),
-          launchId: 'as_00000000-0000-71da-ba96-faf8de3b9ca6',
+          launchId: 'launch_00000000-0000-71da-ba96-faf8de3b9ca6',
           backend: {
             kind: 'openshell',
           },
@@ -2653,11 +2661,11 @@ describe('agent environment package resolver', () => {
       await createVaultGrant(coreDb, {
         allowedInjectionPaths: ['runtime-env'],
         grantId,
-        lifetime: 'agent-session',
+        lifetime: 'launch',
         now: () => now,
         ...referenceScope,
         ...grantTarget,
-        targetLaunchId: 'as_00000000-0000-7e83-a452-cc477903d837',
+        targetLaunchId: 'launch_00000000-0000-7e83-a452-cc477903d837',
         vaultReferenceId: referenceId,
       });
 
@@ -2678,17 +2686,21 @@ describe('agent environment package resolver', () => {
       await createVaultGrant(coreDb, {
         allowedInjectionPaths: ['runtime-env'],
         grantId: firstGrantId,
-        lifetime: 'agent-session',
+        lifetime: 'launch',
         now: () => now,
         ownerScope: 'server',
-        targetLaunchId: 'as_00000000-0000-7e83-a452-cc477903d837',
+        targetLaunchId: 'launch_00000000-0000-7e83-a452-cc477903d837',
         vaultReferenceId: firstReferenceId,
       });
       const resolve = vi.spyOn(vaultUnlockState.backend(), 'resolve');
 
       try {
         const turn = await createTurnFixture(`Reject ${name} scope`, coreDb, triggerActor);
-        prepareCredentialAttemptFixture(coreDb, turn, 'as_00000000-0000-7e83-a452-cc477903d837');
+        prepareCredentialAttemptFixture(
+          coreDb,
+          turn,
+          'launch_00000000-0000-7e83-a452-cc477903d837'
+        );
         await expect(
           async () =>
             await resolveAgentEnvironmentPackage({
@@ -2723,7 +2735,7 @@ describe('agent environment package resolver', () => {
                 ],
                 requiredCapabilities: [],
               }),
-              launchId: 'as_00000000-0000-7e83-a452-cc477903d837',
+              launchId: 'launch_00000000-0000-7e83-a452-cc477903d837',
               backend: {
                 kind: 'openshell',
               },
@@ -2791,16 +2803,16 @@ describe('agent environment package resolver', () => {
     await createVaultGrant(coreDb, {
       allowedInjectionPaths: ['runtime-env'],
       grantId: 'grant_00000000-0000-7e74-bdd2-996eccd67587',
-      lifetime: 'agent-session',
+      lifetime: 'launch',
       now: () => now,
       ownerScope: 'server',
-      targetLaunchId: 'as_00000000-0000-7e7e-8a6b-7f6a3c1b3672',
+      targetLaunchId: 'launch_00000000-0000-7e7e-8a6b-7f6a3c1b3672',
       vaultReferenceId: testEntityId('vault', 'vault_missing_sink'),
     });
 
     try {
       const turn = await createTurnFixture('Reject missing sink', coreDb, AUTOMATION_TRIGGER_ACTOR);
-      prepareCredentialAttemptFixture(coreDb, turn, 'as_00000000-0000-7e7e-8a6b-7f6a3c1b3672');
+      prepareCredentialAttemptFixture(coreDb, turn, 'launch_00000000-0000-7e7e-8a6b-7f6a3c1b3672');
       await expect(
         async () =>
           await resolveAgentEnvironmentPackage({
@@ -2828,7 +2840,7 @@ describe('agent environment package resolver', () => {
               logicalModelId: 'claude',
               requiredCapabilities: [],
             }),
-            launchId: 'as_00000000-0000-7e7e-8a6b-7f6a3c1b3672',
+            launchId: 'launch_00000000-0000-7e7e-8a6b-7f6a3c1b3672',
             backend: {
               kind: 'openshell',
             },
@@ -2859,7 +2871,7 @@ describe('agent environment package resolver', () => {
     const turn = await createTurnFixture('Reject backend-local inference');
     const common = {
       captureCoverage: { scope: 'server', value: 'off' } as const,
-      launchId: 'as_00000000-0000-77fd-9abd-2be1e88aca0a',
+      launchId: 'launch_00000000-0000-77fd-9abd-2be1e88aca0a',
       createdAt: '2026-07-18T00:00:00.000Z',
       requestId: 'req_backend_local_1',
       turn,
@@ -2898,7 +2910,7 @@ describe('agent environment package resolver', () => {
     });
     const resolved = await resolveAgentEnvironmentPackage({
       captureCoverage: { scope: 'server', value: 'off' },
-      launchId: 'as_00000000-0000-7f6f-826c-6958e5c73c81',
+      launchId: 'launch_00000000-0000-7f6f-826c-6958e5c73c81',
       agentSetup: setup,
       backend: {
         kind: 'openshell',
@@ -2990,7 +3002,7 @@ describe('public network AEP admission', () => {
       const input = {
         coreDb,
         agentSetup,
-        launchId: testEntityId('as', 'session_shared_public'),
+        launchId: testEntityId('launch', 'session_shared_public'),
         backend: { kind: 'openshell' as const },
         captureCoverage: { scope: 'server' as const, value: 'off' as const },
         turn,
@@ -3104,7 +3116,7 @@ describe('public network AEP admission', () => {
     };
     const input: PrepareLaunchForTurnInput = {
       agentSetup,
-      freshLaunchId: 'as_00000000-0000-76ac-93aa-e38a291394eb',
+      freshLaunchId: 'launch_00000000-0000-76ac-93aa-e38a291394eb',
       requestId: null,
       turn,
       turnInput: 'Public boot admission',
@@ -3215,7 +3227,7 @@ describe('public network AEP admission', () => {
     };
     const input = {
       agentSetup,
-      launchId: 'as_00000000-0000-77db-8827-1428c320f258',
+      launchId: 'launch_00000000-0000-77db-8827-1428c320f258',
       backend: { kind: 'openshell' as const },
       coreDb,
       captureCoverage: { scope: 'server' as const, value: 'off' as const },
@@ -3227,7 +3239,7 @@ describe('public network AEP admission', () => {
     try {
       const preview = resolveAgentEnvironmentPackageMetadata(input);
       expect(preview.policy.network?.rules).toContainEqual({ ...network[0], action: 'allow' });
-      prepareCredentialAttemptFixture(coreDb, turn, 'as_00000000-0000-77db-8827-1428c320f258');
+      prepareCredentialAttemptFixture(coreDb, turn, 'launch_00000000-0000-77db-8827-1428c320f258');
       const resolved = await resolveAgentEnvironmentPackage(input);
       const canonicalBytes = JSON.stringify(resolved);
       const uppercaseSetup = createTestSetup({
@@ -3370,7 +3382,7 @@ describe('public network AEP admission', () => {
     const input = {
       captureCoverage: { scope: 'server' as const, value: 'off' as const },
       agentSetup: createTestSetup({ network }),
-      launchId: 'as_00000000-0000-7ccf-863b-bd6e69a9430a',
+      launchId: 'launch_00000000-0000-7ccf-863b-bd6e69a9430a',
       backend: { kind: 'openshell' as const },
       turn: await createTurnFixture('No current metadata'),
       triggerActor: USER_TRIGGER_ACTOR,
@@ -3403,7 +3415,7 @@ it.each([
         },
         logicalModels: { ...setup.logicalModels, allowed: [model] },
       },
-      launchId: 'as_00000000-0000-72de-9f15-4d6e5bc250fb',
+      launchId: 'launch_00000000-0000-72de-9f15-4d6e5bc250fb',
       backend: { kind: 'openshell' as const },
       turn: {
         ...(await createTurnFixture('Effort projection')),
@@ -3441,7 +3453,7 @@ it('RET-2 binds the default and later policy selection into separate AEPs, keepi
     await resolveAgentEnvironmentPackage({
       captureCoverage: { scope: 'server', value: 'off' },
       agentSetup: createTestSetup(),
-      launchId: testEntityId('as', `ret2-${suffix}`),
+      launchId: testEntityId('launch', `ret2-${suffix}`),
       backend: { kind: 'openshell' },
       turn,
       triggerActor: USER_TRIGGER_ACTOR,

@@ -8,7 +8,7 @@ import { WorkerControlClient, WorkerControlError, type WorkerControlFetch } from
 import { LIFECYCLE_DEFAULTS, LifecycleDeadline } from './lifecycle-deadline.js';
 
 const lineage: WorkerLineage = {
-  launchId: 'as_00000000-0000-750f-a81e-1cbfbea96819',
+  launchId: 'launch_00000000-0000-750f-a81e-1cbfbea96819',
   packageSnapshotId: 'pkg_snapshot_1',
   requestId: 'req_control_1',
   threadId: 'th_00000000-0000-7000-8000-000000000001',

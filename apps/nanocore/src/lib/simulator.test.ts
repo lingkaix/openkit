@@ -667,7 +667,7 @@ describe('SimulatedTurnExecutor', () => {
     try {
       await expect(
         executor.startTurn(store, turn.id, 'Reject a mismatched lease key', {
-          launchId: 'as_00000000-0000-7387-ba49-b05a73884e0c',
+          launchId: 'launch_00000000-0000-7387-ba49-b05a73884e0c',
           agentSetup,
           requestId: '0190f4c8-0000-7000-8000-000000000220',
           sessionCompatibilityKey: `sha256:${'f'.repeat(64)}`,
@@ -2067,7 +2067,7 @@ describe('SimulatedTurnExecutor', () => {
     const firstPreparation = {
       attemptId: firstAttempt.attemptId,
       agentSetup: firstAgentSetup,
-      freshLaunchId: allocateEntityId('as'),
+      freshLaunchId: allocateEntityId('launch'),
       requestId: null,
       turn: store.getTurnById(firstTurn.id),
       turnInput: 'Use the default agent',
@@ -2140,7 +2140,7 @@ describe('SimulatedTurnExecutor', () => {
     const selectedPreparation = {
       attemptId: selectedAttempt.attemptId,
       agentSetup: selectedAgentSetup,
-      freshLaunchId: allocateEntityId('as'),
+      freshLaunchId: allocateEntityId('launch'),
       requestId: null,
       turn: store.getTurnById(turn.id),
       turnInput: 'Use the selected agent',
@@ -2202,7 +2202,7 @@ describe('SimulatedTurnExecutor', () => {
 
     await expect(
       executor.startTurn(store, turn.id, 'Missing setup', {
-        launchId: allocateEntityId('as'),
+        launchId: allocateEntityId('launch'),
         requestId: null,
         triggerActor: turn.triggerActor,
         workspaceRoots: [],
@@ -2261,7 +2261,7 @@ describe('SimulatedTurnExecutor', () => {
     const artifactPreparation = {
       attemptId: artifactAttempt.attemptId,
       agentSetup: agentSetup,
-      freshLaunchId: allocateEntityId('as'),
+      freshLaunchId: allocateEntityId('launch'),
       requestId: artifactRequestId,
       turn: store.getTurnById(turn.id),
       turnInput: 'Create one simulator Artifact',

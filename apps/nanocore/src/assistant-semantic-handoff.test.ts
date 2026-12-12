@@ -913,7 +913,7 @@ describe('Assistant semantic Task handoff', () => {
         reopened,
         getWorkerCheckpoint(f.workspaceDb, f.workspace.id, receiving.id, worker.id)!,
         {
-          launchId: allocateEntityId('as'),
+          launchId: allocateEntityId('launch'),
           workerRequest: originalInput,
           requestId: admission!.requestId,
           workspaceId: f.workspace.id,
@@ -974,7 +974,7 @@ describe('Assistant semantic Task handoff', () => {
             f.workspaceDb,
             reopened,
             getWorkerCheckpoint(f.workspaceDb, f.workspace.id, receiving.id, worker.id)!,
-            { ...sourceBinding, launchId: allocateEntityId('as') },
+            { ...sourceBinding, launchId: allocateEntityId('launch') },
             f.fileAdmission
           )
         ).resolves.toMatchObject({ knowledgeSelectionInput: prepared.knowledgeSelectionInput });

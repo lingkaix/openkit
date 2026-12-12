@@ -395,7 +395,7 @@ describe('inspected Turn Skill supply', () => {
   const baseSnapshot = {
     workspaceId,
     threadId: THREAD.id,
-    launchId: 'as_00000000-0000-7860-9e37-d1a60b30c856',
+    launchId: 'launch_00000000-0000-7860-9e37-d1a60b30c856',
     agentId: 'agent_codex',
     packageId: 'aepkg_test',
     runtimeKind: 'opencode',

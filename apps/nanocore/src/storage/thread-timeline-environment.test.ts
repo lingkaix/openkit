@@ -44,7 +44,7 @@ async function fixture(withLaunch = false) {
     'conversation',
     { visibility: 'workspace' }
   );
-  const sessionId = withLaunch ? allocateEntityId('as') : null;
+  const sessionId = withLaunch ? allocateEntityId('launch') : null;
   const turn = await store
     .createTurn(DEMO_WORKSPACE_ID, thread.id, 'Measure this exact run', actor, null, {})
     .catch((cause) => {

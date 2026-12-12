@@ -1528,7 +1528,7 @@ it('propagates Server Proposal base and candidate provenance to the actual recei
       executorKind: 'worker',
     }
   );
-  admitTestWorkerTurn(f.store, turn, allocateEntityId('as'), { reportDigest: 'a'.repeat(64) });
+  admitTestWorkerTurn(f.store, turn, allocateEntityId('launch'), { reportDigest: 'a'.repeat(64) });
   const baseRevision = f.notebook.publishedRevision();
   // This genuine predecessor fixture predates the influence producer; absence is not clear provenance.
   expect(f.notebook.readRevision(baseRevision).metadata.externallyInfluenced).toBeUndefined();

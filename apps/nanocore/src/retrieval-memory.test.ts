@@ -621,7 +621,7 @@ it.each([true, false])(
         executorKind: 'worker',
       }
     );
-    admitTestWorkerTurn(f.store, source, allocateEntityId('as'));
+    admitTestWorkerTurn(f.store, source, allocateEntityId('launch'));
     const saved = await saveMemoryPage(
       { ...f.alice.writer, sourceTurnId: source.id },
       {
@@ -660,7 +660,9 @@ it.each([true, false])(
         executorKind: 'worker',
       }
     );
-    admitTestWorkerTurn(f.store, second, allocateEntityId('as'), { reportDigest: 'a'.repeat(64) });
+    admitTestWorkerTurn(f.store, second, allocateEntityId('launch'), {
+      reportDigest: 'a'.repeat(64),
+    });
     expect(f.store.getTurnById(second.id).externallyInfluenced).toBe(false);
     const result = await retrieveUserMemory({
       ...f.alice.query(),

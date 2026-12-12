@@ -245,7 +245,7 @@ async function createWorkerControlRouteFixture(
       coreDb,
       captureCoverage: store.getTurnCaptureCoverage(turn.id)!,
       agentSetup: createTestAgentSetup(),
-      launchId: testEntityId('as', 'as_control_route_1'),
+      launchId: testEntityId('launch', 'as_control_route_1'),
       triggerActor: { kind: 'user', id: LOCAL_USER_ID },
       backend: {
         kind: 'openshell',
@@ -296,7 +296,7 @@ async function createWorkerControlRouteFixture(
     environmentPackage,
     gateway,
     lineage: {
-      launchId: testEntityId('as', 'as_control_route_1'),
+      launchId: testEntityId('launch', 'as_control_route_1'),
       packageSnapshotId: environmentPackage.snapshotId,
       requestId: 'req_control_route_1',
       threadId: 'th_00000000-0000-7000-8000-000000000001',
@@ -1417,7 +1417,7 @@ describe('worker control routes', () => {
     const environmentPackage = AgentEnvironmentPackageSchema.parse(
       await resolveAgentEnvironmentPackage({
         agentSetup: createTestAgentSetup(),
-        launchId: testEntityId('as', 'session_durable_sequence'),
+        launchId: testEntityId('launch', 'session_durable_sequence'),
         triggerActor: { kind: 'user', id: 'usr_00000000-0000-7000-8000-000000000001' },
         backend: {
           kind: 'openshell',
@@ -1553,7 +1553,7 @@ describe('worker control routes', () => {
     const environmentPackage = AgentEnvironmentPackageSchema.parse(
       await resolveAgentEnvironmentPackage({
         agentSetup: createTestAgentSetup(),
-        launchId: testEntityId('as', 'session_durable_records'),
+        launchId: testEntityId('launch', 'session_durable_records'),
         triggerActor: { kind: 'user', id: 'usr_00000000-0000-7000-8000-000000000001' },
         backend: {
           kind: 'openshell',
@@ -2514,7 +2514,7 @@ describe('worker control routes', () => {
     const environmentPackage = AgentEnvironmentPackageSchema.parse(
       await resolveAgentEnvironmentPackage({
         agentSetup: createTestAgentSetup(),
-        launchId: testEntityId('as', 'session_rejected_records'),
+        launchId: testEntityId('launch', 'session_rejected_records'),
         triggerActor: { kind: 'user', id: 'usr_00000000-0000-7000-8000-000000000001' },
         backend: {
           kind: 'openshell',
@@ -2801,7 +2801,7 @@ describe('worker control routes', () => {
     const environmentPackage = AgentEnvironmentPackageSchema.parse(
       await resolveAgentEnvironmentPackage({
         agentSetup: createTestAgentSetup(),
-        launchId: testEntityId('as', 'session_default_binding'),
+        launchId: testEntityId('launch', 'session_default_binding'),
         triggerActor: { kind: 'user', id: 'usr_00000000-0000-7000-8000-000000000001' },
         backend: {
           kind: 'openshell',
@@ -3568,7 +3568,7 @@ describe('worker control routes', () => {
     const environmentPackage = AgentEnvironmentPackageSchema.parse(
       await resolveAgentEnvironmentPackage({
         agentSetup: createTestAgentSetup(),
-        launchId: testEntityId('as', 'session_supply_refresh'),
+        launchId: testEntityId('launch', 'session_supply_refresh'),
         triggerActor: { kind: 'user', id: 'usr_00000000-0000-7000-8000-000000000001' },
         backend: {
           kind: 'openshell',
@@ -4336,7 +4336,7 @@ describe('worker control routes', () => {
     const environmentPackage = AgentEnvironmentPackageSchema.parse(
       await resolveAgentEnvironmentPackage({
         agentSetup: createTestAgentSetup(),
-        launchId: testEntityId('as', 'session_rebuild'),
+        launchId: testEntityId('launch', 'session_rebuild'),
         triggerActor: { kind: 'user', id: 'usr_00000000-0000-7000-8000-000000000001' },
         backend: {
           kind: 'openshell',
@@ -4535,7 +4535,7 @@ describe('worker control routes', () => {
       expect(conflict.status).toBe(409);
       expect(await conflict.json()).toMatchObject({ code: 'worker_control_sequence_conflict' });
       expect(snapshot).toMatchObject({
-        launchId: testEntityId('as', 'session_rebuild'),
+        launchId: testEntityId('launch', 'session_rebuild'),
         events: [expect.objectContaining({ sequence: 3 })],
         heartbeat: null,
         packageSnapshotId: lineage.packageSnapshotId,

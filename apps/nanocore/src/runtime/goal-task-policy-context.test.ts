@@ -218,7 +218,7 @@ async function fixture(typed = true, linked = true) {
   });
   const turnInput = serializeStructuredWorkerDelegationRequest(request);
   const agentId = 'application-worker';
-  const launchId = testEntityId('as', root);
+  const launchId = testEntityId('launch', root);
   const sessionStartedAt = new Date().toISOString();
   const turn = await store.createTurn(
     workspace.id,
@@ -484,7 +484,7 @@ async function fixture(typed = true, linked = true) {
             : actor
         )
       ).not.toBeNull();
-      const outcomeSessionId = testEntityId('as', `${root}:outcome`);
+      const outcomeSessionId = testEntityId('launch', `${root}:outcome`);
       const outcomeInput = 'Receive pending request outcomes.';
       const sessionStartedAt = new Date().toISOString();
       const outcomeTurn = await store.createTurn(
@@ -635,7 +635,7 @@ it.each(['turn.start', 'worker_environment.activate'] as const)(
     const original = f.read()!;
     await f.closeSource();
     const agentId = 'followup-worker';
-    const launchId = testEntityId('as', 'ordinary-followup');
+    const launchId = testEntityId('launch', 'ordinary-followup');
     const input = 'Review the next result.';
     const requestId = randomUUID();
     const sessionStartedAt = new Date().toISOString();
@@ -823,7 +823,7 @@ it('inherits a standalone Task ceiling through its exact native Artifact Review 
   const turnId = deriveArtifactReviewFollowUpTurnId(source.workspaceId, artifactId, 1, decisionId);
   expect(review.followUpTurnId).toBe(turnId);
   const requestId = deriveArtifactReviewWorkerRequestId(decisionId);
-  const launchId = allocateEntityId('as');
+  const launchId = allocateEntityId('launch');
   const timestamp = new Date().toISOString();
   const input = 'Review the exact native Artifact decision.';
   const turn = await f.store.createTurn(
@@ -1189,7 +1189,7 @@ it.each(['launchId', 'packageSnapshotId', 'turnId', 'threadId'] as const)(
               : key === 'threadId'
                 ? testEntityId('th', 'wrong')
                 : key === 'launchId'
-                  ? testEntityId('as', 'wrong')
+                  ? testEntityId('launch', 'wrong')
                   : 'wrong-package',
         },
       })

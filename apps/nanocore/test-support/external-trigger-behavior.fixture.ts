@@ -107,7 +107,7 @@ export async function externalTriggerFixture(eventKey: string, prompt: string) {
       },
     });
     await schedules.settle(occurrence, { kind: 'accepted', at: instant });
-    const launchId = allocateEntityId('as');
+    const launchId = allocateEntityId('launch');
     const turn = await store.createTurn(
       workspace.id,
       thread.id,

@@ -1847,7 +1847,7 @@ it('issues an explicitly Worker-visible GitHub grant with exact Agent and AgentS
       lifetime: 'workspace',
       injectionPath: 'runtime-env',
       targetAgentId: 'agent_codex_host',
-      targetLaunchId: allocateEntityId('as'),
+      targetLaunchId: allocateEntityId('launch'),
       expiresAt: '2099-01-01T00:00:00.000Z',
     };
     const raised = await f.send('vault.grant-request', {

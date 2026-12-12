@@ -345,7 +345,7 @@ describe('Workspace invocation deadline and exclusion controls', () => {
       });
       const sibling = {
         bindingCompatibilityKey: 'b'.repeat(64),
-        launchId: testEntityId('as', 'journal-sibling-session'),
+        launchId: testEntityId('launch', 'journal-sibling-session'),
         harnessHandleId: 'journal-sibling-session-binding',
         effectiveSetupGeneration: 1,
         harnessInstanceId: 'journal-sibling-harness',
@@ -553,7 +553,7 @@ describe('private NanoHost Harness records', () => {
       });
       const secondBinding = {
         bindingCompatibilityKey: 'c'.repeat(64),
-        launchId: testEntityId('as', 'native-owner-session-2'),
+        launchId: testEntityId('launch', 'native-owner-session-2'),
         harnessHandleId: 'agent-session-binding-2',
         effectiveSetupGeneration: 1,
         harnessInstanceId: 'harness-2',
@@ -776,7 +776,7 @@ describe('private NanoHost Harness records', () => {
         await consumeFixtureWorkspaceResult(core);
         const inspection = {
           body: {
-            launchId: testEntityId('as', 'agent-session-1'),
+            launchId: testEntityId('launch', 'agent-session-1'),
             harnessHandleId: 'agent-session-binding-1',
           },
           harnessInstanceId: 'harness-1',
@@ -945,7 +945,7 @@ describe('private NanoHost Harness records', () => {
   it('preserves historical command bytes and native correlation across cold dispatch', async () => {
     const nativeEnvironment = { a: 'e\u0301', Z: '\u00e9' };
     const identities = {
-      launchId: 'as_01a17954-0338-78b0-9e29-db2975371867',
+      launchId: 'launch_01a17954-0338-78b0-9e29-db2975371867',
       threadId: 'th_01a17954-0338-7ad5-a6c8-bef8d9e81e8a',
       workspaceId: 'ws_01a17954-0338-79ca-9b0a-47bc7cb51cdc',
     };
@@ -976,7 +976,7 @@ describe('private NanoHost Harness records', () => {
       const historical = {
         bytes:
           '{"adapterId":"codex","bindingCompatibilityKey":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",' +
-          '"launchId":"as_01a17954-0338-78b0-9e29-db2975371867","harnessHandleId":"agent-session-binding-1",' +
+          '"launchId":"launch_01a17954-0338-78b0-9e29-db2975371867","harnessHandleId":"agent-session-binding-1",' +
           '"capabilityLoopbackCredentialHash":"6c1d63bbdab437c54368cbbd8886a886a79ad977297e265eebf1f5f5f01533b9",' +
           '"effectiveSetupGeneration":1,"inferenceLoopbackCredentialHash":"56d5fa7333f6d747db42c239407e5da4c32f4c79f35d092b134fd35a402d9c5c",' +
           '"nativeEnvironment":{"a":"e\u0301","Z":"\u00e9"},"resume":null,' +
@@ -1230,7 +1230,7 @@ describe('private NanoHost Harness records', () => {
         for (let index = 2; index <= bound + 1; index += 1) {
           await openNanoHostHarnessHandle(await fixtureHarnessWriter(coreDb), {
             bindingCompatibilityKey: 'b'.repeat(64),
-            launchId: testEntityId('as', `agent-session-${index}`),
+            launchId: testEntityId('launch', `agent-session-${index}`),
             harnessHandleId: `agent-session-binding-${index}`,
             effectiveSetupGeneration: 1,
             harnessInstanceId: 'harness-1',
@@ -1309,7 +1309,7 @@ describe('private NanoHost Harness records', () => {
         ).toEqual({ count: bound });
         await queueNanoHostHarnessOperation(coreDb, {
           body: {
-            launchId: testEntityId('as', 'agent-session-1'),
+            launchId: testEntityId('launch', 'agent-session-1'),
             harnessHandleId: 'agent-session-binding-1',
           },
           harnessInstanceId: 'harness-1',
@@ -1358,7 +1358,7 @@ describe('private NanoHost Harness records', () => {
               .prepare(
                 'SELECT occupied_attempt_id AS attempt FROM harness_residency WHERE launch_id = ?'
               )
-              .get(testEntityId('as', `agent-session-${bound}`))
+              .get(testEntityId('launch', `agent-session-${bound}`))
           )
         ).toEqual({ attempt: testEntityId('attempt', `lease-${bound}`) });
       } finally {
@@ -1372,7 +1372,7 @@ describe('private NanoHost Harness records', () => {
     const coreDb = await openActiveTurnDb('openkit-harness-idle-sibling-', 2);
     try {
       const scope = {
-        launchId: testEntityId('as', 'agent-session-2'),
+        launchId: testEntityId('launch', 'agent-session-2'),
         threadId: testEntityId('th', 'thread-2'),
         workspaceId: testEntityId('ws', 'workspace-1'),
       };
@@ -1422,7 +1422,7 @@ describe('private NanoHost Harness records', () => {
       });
       const active = {
         ...scope,
-        launchId: testEntityId('as', 'agent-session-1'),
+        launchId: testEntityId('launch', 'agent-session-1'),
         threadId: testEntityId('th', 'thread-1'),
       };
       expect(() => inspectNanoHostHarnessContinuity(coreDb, active)).toThrow();
@@ -1462,7 +1462,7 @@ describe('private NanoHost Harness records', () => {
       for (const index of [2, 3]) {
         await openNanoHostHarnessHandle(await fixtureHarnessWriter(coreDb), {
           bindingCompatibilityKey: 'b'.repeat(64),
-          launchId: testEntityId('as', `agent-session-${index}`),
+          launchId: testEntityId('launch', `agent-session-${index}`),
           harnessHandleId: `agent-session-binding-${index}`,
           effectiveSetupGeneration: 1,
           harnessInstanceId: index === 2 ? 'harness-2' : 'harness-1',
@@ -1586,7 +1586,7 @@ describe('private NanoHost Harness records', () => {
             .prepare(`SELECT occupied_attempt_id AS currentAttemptId,
         occupied_turn_id AS currentTurnId, participant_state AS participantState
         FROM harness_residency WHERE launch_id = ?`)
-            .get(testEntityId('as', 'agent-session-1'))
+            .get(testEntityId('launch', 'agent-session-1'))
         )
       ).toEqual({
         currentAttemptId: attemptId,
@@ -1644,7 +1644,7 @@ describe('private NanoHost Harness records', () => {
       });
       await openNanoHostHarnessHandle(await fixtureHarnessWriter(coreDb), {
         bindingCompatibilityKey: 'b'.repeat(64),
-        launchId: testEntityId('as', 'agent-session-1'),
+        launchId: testEntityId('launch', 'agent-session-1'),
         harnessHandleId: 'agent-session-binding-1',
         effectiveSetupGeneration: 1,
         harnessInstanceId: 'harness-1',
@@ -1657,7 +1657,7 @@ describe('private NanoHost Harness records', () => {
         body: {
           adapterId: 'codex',
           bindingCompatibilityKey: 'b'.repeat(64),
-          launchId: testEntityId('as', 'agent-session-1'),
+          launchId: testEntityId('launch', 'agent-session-1'),
           harnessHandleId: 'agent-session-binding-1',
           effectiveSetupGeneration: 1,
           resume: null,
@@ -2014,7 +2014,7 @@ describe('private NanoHost Harness records', () => {
       });
       await openNanoHostHarnessHandle(await fixtureHarnessWriter(coreDb), {
         bindingCompatibilityKey: 'b'.repeat(64),
-        launchId: testEntityId('as', 'agent-session-1'),
+        launchId: testEntityId('launch', 'agent-session-1'),
         harnessHandleId: 'agent-session-binding-1',
         effectiveSetupGeneration: 1,
         harnessInstanceId: 'harness-1',
@@ -2047,7 +2047,7 @@ describe('private NanoHost Harness records', () => {
             }
           )
         )
-      ).toEqual({ launchId: testEntityId('as', 'agent-session-1') });
+      ).toEqual({ launchId: testEntityId('launch', 'agent-session-1') });
       expect(
         readAdmittedTestNanoHost(coreDb, (sqlite) =>
           readNanoHostThreadHandleLaunch(
@@ -2071,7 +2071,7 @@ describe('private NanoHost Harness records', () => {
       await expect(
         openNanoHostHarnessHandle(await fixtureHarnessWriter(coreDb), {
           bindingCompatibilityKey: 'c'.repeat(64),
-          launchId: testEntityId('as', 'agent-session-2'),
+          launchId: testEntityId('launch', 'agent-session-2'),
           harnessHandleId: 'agent-session-binding-2',
           effectiveSetupGeneration: 1,
           harnessInstanceId: 'harness-1',
@@ -2112,8 +2112,8 @@ describe('private NanoHost Harness records', () => {
             .all()
         )
       ).toEqual([
-        { launchId: testEntityId('as', 'agent-session-1'), nativeHandleState: 'pending' },
-        { launchId: testEntityId('as', 'agent-session-2'), nativeHandleState: 'pending' },
+        { launchId: testEntityId('launch', 'agent-session-1'), nativeHandleState: 'pending' },
+        { launchId: testEntityId('launch', 'agent-session-2'), nativeHandleState: 'pending' },
       ]);
       expect(
         coreDb.sqlite
@@ -2151,7 +2151,7 @@ describe('private NanoHost Harness records', () => {
         });
         await openNanoHostHarnessHandle(await fixtureHarnessWriter(coreDb), {
           bindingCompatibilityKey: 'b'.repeat(64),
-          launchId: testEntityId('as', 'agent-session-1'),
+          launchId: testEntityId('launch', 'agent-session-1'),
           harnessHandleId: 'agent-session-binding-1',
           effectiveSetupGeneration: 1,
           harnessInstanceId: 'harness-1',
@@ -2163,7 +2163,7 @@ describe('private NanoHost Harness records', () => {
         await queueNanoHostHarnessOperation(coreDb, {
           body: {
             aepRef: 'sandbox://aep/1',
-            launchId: testEntityId('as', 'agent-session-1'),
+            launchId: testEntityId('launch', 'agent-session-1'),
             harnessHandleId: 'agent-session-binding-1',
             contextPackageId: 'context-package-1',
             contextRef: 'sandbox://context/1',
@@ -2197,7 +2197,7 @@ describe('private NanoHost Harness records', () => {
         await consumeFixtureWorkspaceResult(coreDb);
         await queueNanoHostHarnessOperation(coreDb, {
           body: {
-            launchId: testEntityId('as', 'agent-session-1'),
+            launchId: testEntityId('launch', 'agent-session-1'),
             harnessHandleId: 'agent-session-binding-1',
           },
           harnessInstanceId: 'harness-1',
@@ -2238,7 +2238,7 @@ describe('private NanoHost Harness records', () => {
               .get('agent-session-binding-1')
           )
         ).toEqual({
-          launchId: testEntityId('as', 'agent-session-1'),
+          launchId: testEntityId('launch', 'agent-session-1'),
           cleanupState: 'pending',
           currentAttemptId: testEntityId('attempt', 'lease-1'),
           currentTurnId: testEntityId('tu', 'turn-1'),
@@ -2255,11 +2255,11 @@ describe('private NanoHost Harness records', () => {
               }
             )
           )
-        ).toEqual({ launchId: testEntityId('as', 'agent-session-1') });
+        ).toEqual({ launchId: testEntityId('launch', 'agent-session-1') });
         // A second handle alone is ambiguous, even without a second admitted process.
         await openNanoHostHarnessHandle(await fixtureHarnessWriter(coreDb), {
           bindingCompatibilityKey: 'c'.repeat(64),
-          launchId: testEntityId('as', 'agent-session-2'),
+          launchId: testEntityId('launch', 'agent-session-2'),
           harnessHandleId: 'agent-session-binding-same-thread',
           effectiveSetupGeneration: 1,
           harnessInstanceId: 'harness-1',
@@ -2308,7 +2308,7 @@ describe('private NanoHost Harness records', () => {
         });
         await openNanoHostHarnessHandle(await fixtureHarnessWriter(coreDb), {
           bindingCompatibilityKey: 'b'.repeat(64),
-          launchId: testEntityId('as', 'agent-session-1'),
+          launchId: testEntityId('launch', 'agent-session-1'),
           harnessHandleId: 'agent-session-binding-1',
           effectiveSetupGeneration: 1,
           harnessInstanceId: 'harness-1',
@@ -2324,7 +2324,7 @@ describe('private NanoHost Harness records', () => {
         const operationInput = {
           body: {
             aepRef: 'sandbox://aep/1',
-            launchId: testEntityId('as', 'agent-session-1'),
+            launchId: testEntityId('launch', 'agent-session-1'),
             harnessHandleId: 'agent-session-binding-1',
             contextPackageId: 'context-package-1',
             contextRef: 'sandbox://context/1',
@@ -2509,7 +2509,7 @@ describe('private NanoHost Harness records', () => {
         expect(
           await queueNanoHostHarnessOperation(coreDb, {
             body: {
-              launchId: testEntityId('as', 'agent-session-1'),
+              launchId: testEntityId('launch', 'agent-session-1'),
               harnessHandleId: 'agent-session-binding-1',
             },
             harnessInstanceId: 'harness-1',
@@ -2554,7 +2554,7 @@ describe('private NanoHost Harness records', () => {
       });
       await openNanoHostHarnessHandle(await fixtureHarnessWriter(coreDb), {
         bindingCompatibilityKey: 'b'.repeat(64),
-        launchId: testEntityId('as', 'agent-session-1'),
+        launchId: testEntityId('launch', 'agent-session-1'),
         harnessHandleId: 'agent-session-binding-1',
         effectiveSetupGeneration: 1,
         harnessInstanceId: 'harness-1',
@@ -2564,7 +2564,7 @@ describe('private NanoHost Harness records', () => {
       });
       await openNanoHostHarnessHandle(await fixtureHarnessWriter(coreDb), {
         bindingCompatibilityKey: 'c'.repeat(64),
-        launchId: testEntityId('as', 'agent-session-2'),
+        launchId: testEntityId('launch', 'agent-session-2'),
         harnessHandleId: 'agent-session-binding-2',
         effectiveSetupGeneration: 1,
         harnessInstanceId: 'harness-1',
@@ -2574,7 +2574,7 @@ describe('private NanoHost Harness records', () => {
       });
       await queueNanoHostHarnessOperation(coreDb, {
         body: {
-          launchId: testEntityId('as', 'agent-session-1'),
+          launchId: testEntityId('launch', 'agent-session-1'),
           harnessHandleId: 'agent-session-binding-1',
         },
         harnessInstanceId: 'harness-1',
@@ -2606,7 +2606,7 @@ describe('private NanoHost Harness records', () => {
             .prepare('SELECT launch_id AS launchId FROM harness_handles ORDER BY launch_id')
             .all()
         )
-      ).toEqual([{ launchId: testEntityId('as', 'agent-session-2') }]);
+      ).toEqual([{ launchId: testEntityId('launch', 'agent-session-2') }]);
       expect(
         readAdmittedTestNanoHost(coreDb, (sqlite) =>
           sqlite
@@ -2662,7 +2662,7 @@ describe('private NanoHost Harness records', () => {
           readNanoHostThreadHandleLaunch({ sqlite }, sibling)
         )
       ).toEqual({
-        launchId: testEntityId('as', 'agent-session-2'),
+        launchId: testEntityId('launch', 'agent-session-2'),
       });
       // Fault injection changes a real settled receipt; it creates no successful setup fact.
       const receipt = JSON.parse(retained.result_json) as Record<string, unknown>;
@@ -2706,7 +2706,7 @@ describe('private NanoHost Harness records', () => {
           readNanoHostThreadHandleLaunch({ sqlite }, sibling)
         )
       ).toEqual({
-        launchId: testEntityId('as', 'agent-session-2'),
+        launchId: testEntityId('launch', 'agent-session-2'),
       });
       await seedAdmittedTestNanoHost(coreDb, (sqlite) => {
         sqlite
@@ -2727,7 +2727,7 @@ describe('private NanoHost Harness records', () => {
         recordFinalStatus(coreDb, 'failed', 'error');
         await openNanoHostHarnessHandle(await fixtureHarnessWriter(coreDb), {
           bindingCompatibilityKey: 'c'.repeat(64),
-          launchId: testEntityId('as', 'agent-session-2'),
+          launchId: testEntityId('launch', 'agent-session-2'),
           harnessHandleId: 'agent-session-binding-2',
           effectiveSetupGeneration: 1,
           harnessInstanceId: 'harness-1',
@@ -2737,7 +2737,7 @@ describe('private NanoHost Harness records', () => {
         });
         await queueNanoHostHarnessOperation(coreDb, {
           body: {
-            launchId: testEntityId('as', `agent-session-${closedSession}`),
+            launchId: testEntityId('launch', `agent-session-${closedSession}`),
             harnessHandleId: `agent-session-binding-${closedSession}`,
           },
           harnessInstanceId: 'harness-1',
@@ -2877,12 +2877,12 @@ describe('private NanoHost Harness records', () => {
         ).toEqual([
           closedSession === 1
             ? {
-                launchId: testEntityId('as', 'agent-session-2'),
+                launchId: testEntityId('launch', 'agent-session-2'),
                 currentTurnId: null,
                 currentAttemptId: null,
               }
             : {
-                launchId: testEntityId('as', 'agent-session-1'),
+                launchId: testEntityId('launch', 'agent-session-1'),
                 currentTurnId: testEntityId('tu', 'turn-1'),
                 currentAttemptId: testEntityId('attempt', 'lease-1'),
               },
@@ -2901,7 +2901,7 @@ describe('private NanoHost Harness records', () => {
         recordFinalStatus(coreDb, 'failed', 'error');
         await queueNanoHostHarnessOperation(coreDb, {
           body: {
-            launchId: testEntityId('as', 'agent-session-1'),
+            launchId: testEntityId('launch', 'agent-session-1'),
             harnessHandleId: 'agent-session-binding-1',
           },
           harnessInstanceId: 'harness-1',
@@ -3055,7 +3055,7 @@ describe('private NanoHost Harness records', () => {
         await settle(
           'session.inspect',
           {
-            launchId: testEntityId('as', 'agent-session-1'),
+            launchId: testEntityId('launch', 'agent-session-1'),
             harnessHandleId: 'agent-session-binding-1',
           },
           {
@@ -3113,7 +3113,7 @@ describe('private NanoHost Harness records', () => {
       try {
         await queueNanoHostHarnessOperation(coreDb, {
           body: {
-            launchId: testEntityId('as', 'agent-session-1'),
+            launchId: testEntityId('launch', 'agent-session-1'),
             harnessHandleId: 'agent-session-binding-1',
           },
           harnessInstanceId: 'harness-1',
@@ -3385,7 +3385,7 @@ describe('private NanoHost Harness records', () => {
         });
         await openNanoHostHarnessHandle(await fixtureHarnessWriter(coreDb), {
           bindingCompatibilityKey: 'b'.repeat(64),
-          launchId: testEntityId('as', 'agent-session-1'),
+          launchId: testEntityId('launch', 'agent-session-1'),
           harnessHandleId: 'agent-session-binding-1',
           effectiveSetupGeneration: 1,
           harnessInstanceId: 'harness-1',
@@ -3395,7 +3395,7 @@ describe('private NanoHost Harness records', () => {
         });
         await queueNanoHostHarnessOperation(coreDb, {
           body: {
-            launchId: testEntityId('as', 'agent-session-1'),
+            launchId: testEntityId('launch', 'agent-session-1'),
             harnessHandleId: 'agent-session-binding-1',
           },
           harnessInstanceId: 'harness-1',
@@ -3420,7 +3420,7 @@ describe('private NanoHost Harness records', () => {
         });
         await openNanoHostHarnessHandle(await fixtureHarnessWriter(coreDb), {
           bindingCompatibilityKey: 'c'.repeat(64),
-          launchId: testEntityId('as', 'agent-session-2'),
+          launchId: testEntityId('launch', 'agent-session-2'),
           harnessHandleId: 'agent-session-binding-2',
           effectiveSetupGeneration: 1,
           harnessInstanceId: 'harness-1',
@@ -3432,7 +3432,7 @@ describe('private NanoHost Harness records', () => {
           body: {
             adapterId: 'codex',
             bindingCompatibilityKey: 'c'.repeat(64),
-            launchId: testEntityId('as', 'agent-session-2'),
+            launchId: testEntityId('launch', 'agent-session-2'),
             harnessHandleId: 'agent-session-binding-2',
             effectiveSetupGeneration: 1,
             resume: null,
@@ -3531,7 +3531,7 @@ describe('private NanoHost Harness records', () => {
       });
       await openNanoHostHarnessHandle(await fixtureHarnessWriter(coreDb), {
         bindingCompatibilityKey: 'b'.repeat(64),
-        launchId: testEntityId('as', 'agent-session-1'),
+        launchId: testEntityId('launch', 'agent-session-1'),
         harnessHandleId: 'agent-session-binding-1',
         effectiveSetupGeneration: 1,
         harnessInstanceId: 'harness-1',
@@ -3541,7 +3541,7 @@ describe('private NanoHost Harness records', () => {
       });
       await openNanoHostHarnessHandle(await fixtureHarnessWriter(coreDb), {
         bindingCompatibilityKey: 'c'.repeat(64),
-        launchId: testEntityId('as', 'agent-session-2'),
+        launchId: testEntityId('launch', 'agent-session-2'),
         harnessHandleId: 'agent-session-binding-2',
         effectiveSetupGeneration: 1,
         harnessInstanceId: 'harness-1',
@@ -3551,7 +3551,7 @@ describe('private NanoHost Harness records', () => {
       });
       await queueNanoHostHarnessOperation(coreDb, {
         body: {
-          launchId: testEntityId('as', 'agent-session-1'),
+          launchId: testEntityId('launch', 'agent-session-1'),
           harnessHandleId: 'agent-session-binding-1',
         },
         harnessInstanceId: 'harness-1',
@@ -3612,8 +3612,8 @@ describe('private NanoHost Harness records', () => {
             .all()
         )
       ).toEqual([
-        { launchId: testEntityId('as', 'agent-session-1') },
-        { launchId: testEntityId('as', 'agent-session-2') },
+        { launchId: testEntityId('launch', 'agent-session-1') },
+        { launchId: testEntityId('launch', 'agent-session-2') },
       ]);
     } finally {
       coreDb.sqlite.close();
@@ -3647,7 +3647,7 @@ describe('private NanoHost Harness records', () => {
       });
       await openNanoHostHarnessHandle(await fixtureHarnessWriter(coreDb), {
         bindingCompatibilityKey: 'b'.repeat(64),
-        launchId: testEntityId('as', 'agent-session-1'),
+        launchId: testEntityId('launch', 'agent-session-1'),
         harnessHandleId: 'agent-session-binding-1',
         effectiveSetupGeneration: 1,
         harnessInstanceId: 'harness-1',
@@ -3659,7 +3659,7 @@ describe('private NanoHost Harness records', () => {
       const sessionOpenBody = {
         adapterId: 'codex',
         bindingCompatibilityKey: 'b'.repeat(64),
-        launchId: testEntityId('as', 'agent-session-1'),
+        launchId: testEntityId('launch', 'agent-session-1'),
         harnessHandleId: 'agent-session-binding-1',
         effectiveSetupGeneration: 1,
         resume: null,
@@ -3714,7 +3714,7 @@ describe('private NanoHost Harness records', () => {
       await seedSubmittedAttempt(coreDb);
       const turnStartBody = {
         aepRef: 'sandbox://aep/1',
-        launchId: testEntityId('as', 'agent-session-1'),
+        launchId: testEntityId('launch', 'agent-session-1'),
         harnessHandleId: 'agent-session-binding-1',
         contextPackageId: 'context-package-1',
         contextRef: 'sandbox://context/1',
@@ -3815,14 +3815,14 @@ describe('private NanoHost Harness records', () => {
     const coreDb = await openOpeningBindingDb('openkit-harness-resume-pair-');
     try {
       for (const resume of [
-        { locator: testEntityId('as', 'agent-session-0') },
-        { digest: 'not-a-digest', locator: testEntityId('as', 'agent-session-0') },
+        { locator: testEntityId('launch', 'agent-session-0') },
+        { digest: 'not-a-digest', locator: testEntityId('launch', 'agent-session-0') },
         {
           digest: 'a'.repeat(64),
           extra: 'forbidden',
-          locator: testEntityId('as', 'agent-session-0'),
+          locator: testEntityId('launch', 'agent-session-0'),
         },
-        testEntityId('as', 'agent-session-0'),
+        testEntityId('launch', 'agent-session-0'),
       ]) {
         await expect(
           queueNanoHostHarnessOperation(coreDb, {
@@ -3843,7 +3843,7 @@ describe('private NanoHost Harness records', () => {
         })
       ).rejects.toThrow();
 
-      const resume = { digest: 'a'.repeat(64), locator: testEntityId('as', 'agent-session-0') };
+      const resume = { digest: 'a'.repeat(64), locator: testEntityId('launch', 'agent-session-0') };
       await queueNanoHostHarnessOperation(coreDb, {
         body: { ...sessionOpenBody(), resume },
         harnessInstanceId: 'harness-1',
@@ -3979,8 +3979,8 @@ describe('private NanoHost Harness records', () => {
       for (const [column, wrongValue, originalValue] of [
         [
           'launch_id',
-          testEntityId('as', 'agent-session-other'),
-          testEntityId('as', 'agent-session-1'),
+          testEntityId('launch', 'agent-session-other'),
+          testEntityId('launch', 'agent-session-1'),
         ],
         ['input_ref', 'package-snapshot-other', 'package-snapshot-1'],
         ['phase', 'closed', 'open'],
@@ -4049,7 +4049,7 @@ describe('private NanoHost Harness records', () => {
       });
       await openNanoHostHarnessHandle(await fixtureHarnessWriter(coreDb), {
         bindingCompatibilityKey: 'b'.repeat(64),
-        launchId: testEntityId('as', 'agent-session-1'),
+        launchId: testEntityId('launch', 'agent-session-1'),
         harnessHandleId: 'agent-session-binding-1',
         effectiveSetupGeneration: 1,
         harnessInstanceId: 'harness-1',
@@ -4105,7 +4105,7 @@ describe('private NanoHost Harness records', () => {
       });
       await openNanoHostHarnessHandle(await fixtureHarnessWriter(coreDb), {
         bindingCompatibilityKey: 'b'.repeat(64),
-        launchId: testEntityId('as', 'agent-session-1'),
+        launchId: testEntityId('launch', 'agent-session-1'),
         harnessHandleId: 'agent-session-binding-1',
         effectiveSetupGeneration: 1,
         harnessInstanceId: 'harness-1',
@@ -4115,7 +4115,7 @@ describe('private NanoHost Harness records', () => {
       });
       await openNanoHostHarnessHandle(await fixtureHarnessWriter(coreDb), {
         bindingCompatibilityKey: 'c'.repeat(64),
-        launchId: testEntityId('as', 'agent-session-2'),
+        launchId: testEntityId('launch', 'agent-session-2'),
         harnessHandleId: 'agent-session-binding-2',
         effectiveSetupGeneration: 1,
         harnessInstanceId: 'harness-1',
@@ -4163,7 +4163,7 @@ describe('private NanoHost Harness records', () => {
     const digestB = `sha256:${'b'.repeat(64)}`;
     const bindingInput = {
       bindingCompatibilityKey: 'b'.repeat(64),
-      launchId: testEntityId('as', 'agent-session-1'),
+      launchId: testEntityId('launch', 'agent-session-1'),
       harnessHandleId: 'agent-session-binding-1',
       effectiveSetupGeneration: 1,
       harnessInstanceId: 'harness-1',
@@ -4212,7 +4212,7 @@ describe('private NanoHost Harness records', () => {
         openNanoHostHarnessHandle(await fixtureHarnessWriter(coreDb), {
           ...bindingInput,
           harnessInstanceId: 'harness-2',
-          launchId: testEntityId('as', 'agent-session-2'),
+          launchId: testEntityId('launch', 'agent-session-2'),
           timestamp: '2098-08-21T00:00:01.000Z',
         })
       ).resolves.toBeUndefined();
@@ -4292,7 +4292,7 @@ describe('private NanoHost Harness records', () => {
       });
       await openNanoHostHarnessHandle(await fixtureHarnessWriter(coreDb), {
         bindingCompatibilityKey: 'b'.repeat(64),
-        launchId: testEntityId('as', 'agent-session-1'),
+        launchId: testEntityId('launch', 'agent-session-1'),
         harnessHandleId: 'agent-session-binding-1',
         effectiveSetupGeneration: 1,
         harnessInstanceId: 'harness-1',
@@ -4302,7 +4302,7 @@ describe('private NanoHost Harness records', () => {
       });
       await openNanoHostHarnessHandle(await fixtureHarnessWriter(coreDb), {
         bindingCompatibilityKey: 'f'.repeat(64),
-        launchId: testEntityId('as', 'agent-session-2'),
+        launchId: testEntityId('launch', 'agent-session-2'),
         harnessHandleId: 'agent-session-binding-2',
         effectiveSetupGeneration: 1,
         harnessInstanceId: 'harness-2',
@@ -4351,7 +4351,7 @@ function concurrentTurnStartBody(index: number): Readonly<Record<string, unknown
   return {
     aepRef: `sandbox://aep/${index}`,
     contextRef: `sandbox://context/${index}`,
-    launchId: testEntityId('as', `agent-session-${index}`),
+    launchId: testEntityId('launch', `agent-session-${index}`),
     harnessHandleId: `agent-session-binding-${index}`,
     contextPackageId: `context-package-${index}`,
     deadline: submissionDeadline,
@@ -4367,7 +4367,7 @@ function concurrentTurnStartBody(index: number): Readonly<Record<string, unknown
 /** Returns the exact private interrupt body before its closed purpose discriminator. */
 function interruptBody(): Readonly<Record<string, unknown>> {
   return {
-    launchId: testEntityId('as', 'agent-session-1'),
+    launchId: testEntityId('launch', 'agent-session-1'),
     harnessHandleId: 'agent-session-binding-1',
     leaseId: testEntityId('attempt', 'lease-1'),
     turnId: testEntityId('tu', 'turn-1'),
@@ -4401,7 +4401,7 @@ function recordFinalStatus(
       {
         acceptedAt: now,
         lineage: {
-          launchId: testEntityId('as', 'agent-session-1'),
+          launchId: testEntityId('launch', 'agent-session-1'),
           packageSnapshotId: 'package-snapshot-1',
           requestId: 'request-1',
           threadId: testEntityId('th', 'thread-1'),
@@ -4422,7 +4422,7 @@ function sessionOpenBody(): Readonly<Record<string, unknown>> {
   return {
     adapterId: 'codex',
     bindingCompatibilityKey: 'b'.repeat(64),
-    launchId: testEntityId('as', 'agent-session-1'),
+    launchId: testEntityId('launch', 'agent-session-1'),
     harnessHandleId: 'agent-session-binding-1',
     effectiveSetupGeneration: 1,
     resume: null,
@@ -4465,7 +4465,7 @@ async function openOpeningBindingDb(
   await openNanoHostHarnessHandle(await fixtureHarnessWriter(coreDb), {
     nativeEnvironment,
     bindingCompatibilityKey: 'b'.repeat(64),
-    launchId: identities?.launchId ?? testEntityId('as', 'agent-session-1'),
+    launchId: identities?.launchId ?? testEntityId('launch', 'agent-session-1'),
     harnessHandleId: 'agent-session-binding-1',
     effectiveSetupGeneration: 1,
     harnessInstanceId: 'harness-1',
@@ -4502,7 +4502,7 @@ async function openActiveTurnDb(
   });
   await openNanoHostHarnessHandle(await fixtureHarnessWriter(coreDb), {
     bindingCompatibilityKey: 'b'.repeat(64),
-    launchId: testEntityId('as', 'agent-session-1'),
+    launchId: testEntityId('launch', 'agent-session-1'),
     harnessHandleId: 'agent-session-binding-1',
     effectiveSetupGeneration: 1,
     harnessInstanceId: 'harness-1',
@@ -4515,7 +4515,7 @@ async function openActiveTurnDb(
   await queueNanoHostHarnessOperation(coreDb, {
     body: {
       aepRef: 'sandbox://aep/1',
-      launchId: testEntityId('as', 'agent-session-1'),
+      launchId: testEntityId('launch', 'agent-session-1'),
       harnessHandleId: 'agent-session-binding-1',
       contextPackageId: 'context-package-1',
       contextRef: 'sandbox://context/1',
@@ -4589,7 +4589,7 @@ async function seedSubmittedAttempt(
   const attempt = recordTestExecutionAttempt(coreDb, {
     entry,
     attemptId: testEntityId('attempt', `lease-${index}`),
-    launchId: testEntityId('as', `agent-session-${index}`),
+    launchId: testEntityId('launch', `agent-session-${index}`),
     inputRef: `package-snapshot-${index}`,
     bindingRef: testEntityId('tu', `turn-route-binding-${index}`),
     sessionCompatibilityKey: 'b'.repeat(64),
@@ -4597,7 +4597,7 @@ async function seedSubmittedAttempt(
   });
   await recordWorkerBackendSessionMaterializing(coreDb, {
     identity: {
-      launchId: testEntityId('as', `agent-session-${index}`),
+      launchId: testEntityId('launch', `agent-session-${index}`),
       backendKind: 'openshell',
       backendSessionId: incarnation,
       deploymentId: 'deployment-a1',
@@ -4658,7 +4658,7 @@ function joinFixtureParticipant(
       dbGeneration: 1,
       sandboxRuntimeId: incarnation,
       participantId: testEntityId('sp', `participant-${index}`),
-      launchId: testEntityId('as', `agent-session-${index}`),
+      launchId: testEntityId('launch', `agent-session-${index}`),
       agentId: 'agent-1',
       threadId: testEntityId('th', `thread-${thread}`),
       turnId: testEntityId('tu', `turn-${index}`),
@@ -4811,7 +4811,7 @@ describe('private Login removal Core receipt boundary', () => {
       const receiver = {
         harnessInstanceId: 'harness-1',
         harnessBindingRef: 'harness-binding-1',
-        launchId: testEntityId('as', 'agent-session-1'),
+        launchId: testEntityId('launch', 'agent-session-1'),
         harnessHandleId: 'agent-session-binding-1',
       };
       expect(readNanoHostHarnessCloseReceiver(coreDb, receiver)).toEqual({
@@ -4820,7 +4820,7 @@ describe('private Login removal Core receipt boundary', () => {
       });
       await queueNanoHostHarnessOperation(coreDb, {
         body: {
-          launchId: testEntityId('as', 'agent-session-1'),
+          launchId: testEntityId('launch', 'agent-session-1'),
           harnessHandleId: 'agent-session-binding-1',
         },
         harnessInstanceId: 'harness-1',
@@ -4849,7 +4849,7 @@ describe('private Login removal Core receipt boundary', () => {
       const removal = {
         workspaceId: testEntityId('ws', 'workspace-1'),
         threadId: testEntityId('th', 'thread-1'),
-        launchId: testEntityId('as', 'agent-session-1'),
+        launchId: testEntityId('launch', 'agent-session-1'),
         harnessHandleId: 'agent-session-binding-1',
         harnessInstanceId: 'harness-1',
         operationId: command.operationId,
@@ -4908,7 +4908,7 @@ describe('private Login removal Core receipt boundary', () => {
     try {
       await queueNanoHostHarnessOperation(coreDb, {
         body: {
-          launchId: testEntityId('as', 'agent-session-1'),
+          launchId: testEntityId('launch', 'agent-session-1'),
           harnessHandleId: 'agent-session-binding-1',
         },
         harnessInstanceId: 'harness-1',
@@ -4937,7 +4937,7 @@ describe('private Login removal Core receipt boundary', () => {
       const removal = {
         workspaceId: testEntityId('ws', 'workspace-1'),
         threadId: testEntityId('th', 'thread-1'),
-        launchId: testEntityId('as', 'agent-session-1'),
+        launchId: testEntityId('launch', 'agent-session-1'),
         harnessHandleId: 'agent-session-binding-1',
         harnessInstanceId: 'harness-1',
         operationId: command.operationId,
@@ -4953,7 +4953,7 @@ describe('private Login removal Core receipt boundary', () => {
       expect(requireFixtureLoginRemoval(coreDb, removal)).toBe(settlement.timestamp);
       await openNanoHostHarnessHandle(await fixtureHarnessWriter(coreDb), {
         bindingCompatibilityKey: 'b'.repeat(64),
-        launchId: testEntityId('as', 'agent-session-2'),
+        launchId: testEntityId('launch', 'agent-session-2'),
         harnessHandleId: 'agent-session-binding-2',
         effectiveSetupGeneration: 1,
         harnessInstanceId: 'harness-1',
@@ -4965,7 +4965,7 @@ describe('private Login removal Core receipt boundary', () => {
         readAdmittedTestNanoHost(coreDb, (sqlite) =>
           readNanoHostThreadHandleLaunch({ sqlite }, removal)
         )?.launchId
-      ).toBe(testEntityId('as', 'agent-session-2'));
+      ).toBe(testEntityId('launch', 'agent-session-2'));
       expect(() => requireFixtureLoginRemoval(coreDb, removal)).toThrow();
     } finally {
       coreDb.sqlite.close();
@@ -5004,7 +5004,7 @@ describe('ORACLE S5 Harness consumption authority', () => {
           operation: 'session.close',
           timestamp: now,
           body: {
-            launchId: testEntityId('as', 'agent-session-1'),
+            launchId: testEntityId('launch', 'agent-session-1'),
             harnessHandleId: 'agent-session-binding-1',
           },
         });
@@ -5030,7 +5030,7 @@ describe('ORACLE S5 Harness consumption authority', () => {
         const removal = {
           workspaceId: testEntityId('ws', 'workspace-1'),
           threadId: testEntityId('th', 'thread-1'),
-          launchId: testEntityId('as', 'agent-session-1'),
+          launchId: testEntityId('launch', 'agent-session-1'),
           harnessHandleId: 'agent-session-binding-1',
           harnessInstanceId: command.harnessInstanceId,
           operationId: command.operationId,
@@ -5072,7 +5072,7 @@ describe('ORACLE S5 Harness consumption authority', () => {
         operation: 'session.close',
         timestamp: now,
         body: {
-          launchId: testEntityId('as', 'agent-session-1'),
+          launchId: testEntityId('launch', 'agent-session-1'),
           harnessHandleId: 'agent-session-binding-1',
         },
       });
@@ -5246,7 +5246,7 @@ describe('ORACLE S5 Harness consumption authority', () => {
         },
         releasedA
       );
-      const sessionB = testEntityId('as', 'agent-session-2');
+      const sessionB = testEntityId('launch', 'agent-session-2');
       const threadB = testEntityId('th', 'thread-2');
       await openNanoHostHarnessHandle(await fixtureHarnessWriter(db), {
         bindingCompatibilityKey: 'b'.repeat(64),
@@ -5327,7 +5327,7 @@ describe('ORACLE S5 Harness consumption authority', () => {
             kind: 'session-binding.append-check-version',
             harnessHandleId: `agent-session-binding-${index}`,
             harnessInstanceId: `harness-${index}`,
-            launchId: testEntityId('as', `agent-session-${index}`),
+            launchId: testEntityId('launch', `agent-session-${index}`),
             expectedVersionsJson: index === 1 ? '[]' : '[{}]',
             version: {
               targetPath: '/workspace/key',

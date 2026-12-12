@@ -333,7 +333,7 @@ describe('post-terminal write admission', () => {
     const store = await createDemoStore({ dataRoot });
     const turn = await seedTurn(store);
     const input = {
-      launchId: 'as_00000000-0000-7b5a-a83a-78d4ea18d1f1',
+      launchId: 'launch_00000000-0000-7b5a-a83a-78d4ea18d1f1',
       completedAt: COMPLETED_AT,
       errorCode: 'worker_governance_turn_failed',
       message: 'Worker failed.',
@@ -416,7 +416,7 @@ describe('post-terminal write admission', () => {
     try {
       const call = await startCapabilityCall({
         agentId: 'agent_codex',
-        launchId: 'as_00000000-0000-775f-b465-57ce886fa280',
+        launchId: 'launch_00000000-0000-775f-b465-57ce886fa280',
         authorityActor: conflictTurn.triggerActor,
         callId: 'cap_00000000-0000-7e5e-b47c-e8154829070d',
         capabilityId: 'mcp.call-tool',

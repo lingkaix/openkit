@@ -81,7 +81,7 @@ async function createTranscriptFixture(
   );
   const environmentPackage = await resolveAgentEnvironmentPackage({
     agentSetup: createTestAgentSetup(),
-    launchId: 'as_00000000-0000-73fb-927c-5d84e16d5481',
+    launchId: 'launch_00000000-0000-73fb-927c-5d84e16d5481',
     triggerActor: turn.triggerActor,
     userId: 'usr_00000000-0000-7000-8000-000000000001',
     backend: {
@@ -115,7 +115,7 @@ function artifactDigest(bytes: Buffer): string {
 /** Builds exact transcript lineage. @param fixture Transcript fixture. @returns Lineage. */
 function transcriptLineage(fixture: Awaited<ReturnType<typeof createTranscriptFixture>>) {
   return {
-    launchId: 'as_00000000-0000-73fb-927c-5d84e16d5481',
+    launchId: 'launch_00000000-0000-73fb-927c-5d84e16d5481',
     packageSnapshotId: fixture.environmentPackage.snapshotId,
     requestId: 'req_transcript_1',
     threadId: 'th_00000000-0000-7000-8000-000000000001',
@@ -791,7 +791,7 @@ describe('worker transcript import', () => {
           workspaceId: 'ws_00000000-0000-71f5-922f-6fd42f52f580',
           threadId: 'th_00000000-0000-7000-8000-000000000001',
           turnId: turn.id,
-          launchId: 'as_00000000-0000-73fb-927c-5d84e16d5481',
+          launchId: 'launch_00000000-0000-73fb-927c-5d84e16d5481',
           packageSnapshotId: environmentPackage.snapshotId,
         },
         sequence: 1,
@@ -828,7 +828,7 @@ describe('worker transcript import', () => {
       workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
       threadId: 'th_00000000-0000-7000-8000-000000000001',
       turnId: turn.id,
-      launchId: 'as_00000000-0000-73fb-927c-5d84e16d5481',
+      launchId: 'launch_00000000-0000-73fb-927c-5d84e16d5481',
       packageSnapshotId: environmentPackage.snapshotId,
       requestId: 'req_transcript_1',
     };
@@ -874,7 +874,7 @@ describe('worker transcript import', () => {
       },
       kind: 'event',
       lineage: {
-        launchId: 'as_00000000-0000-73fb-927c-5d84e16d5481',
+        launchId: 'launch_00000000-0000-73fb-927c-5d84e16d5481',
         packageSnapshotId: environmentPackage.snapshotId,
         requestId: 'req_transcript_1',
         threadId: 'th_00000000-0000-7000-8000-000000000001',
@@ -905,7 +905,7 @@ describe('worker transcript import', () => {
       workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
       threadId: 'th_00000000-0000-7000-8000-000000000001',
       turnId: turn.id,
-      launchId: 'as_00000000-0000-73fb-927c-5d84e16d5481',
+      launchId: 'launch_00000000-0000-73fb-927c-5d84e16d5481',
       packageSnapshotId: environmentPackage.snapshotId,
       requestId: 'req_transcript_1',
     };
@@ -960,7 +960,7 @@ describe('worker transcript import', () => {
       event: { data: { status: 'running' }, type: 'worker.heartbeat' as const },
       kind: 'event' as const,
       lineage: {
-        launchId: 'as_00000000-0000-73fb-927c-5d84e16d5481',
+        launchId: 'launch_00000000-0000-73fb-927c-5d84e16d5481',
         packageSnapshotId: environmentPackage.snapshotId,
         requestId: 'req_transcript_1',
         threadId: 'th_00000000-0000-7000-8000-000000000001',
@@ -1002,7 +1002,7 @@ describe('worker transcript import', () => {
       event: { data: { status: 'running' }, type: 'worker.heartbeat' as const },
       kind: 'event' as const,
       lineage: {
-        launchId: 'as_00000000-0000-73fb-927c-5d84e16d5481',
+        launchId: 'launch_00000000-0000-73fb-927c-5d84e16d5481',
         packageSnapshotId: environmentPackage.snapshotId,
         requestId: 'req_transcript_1',
         threadId: 'th_00000000-0000-7000-8000-000000000001',

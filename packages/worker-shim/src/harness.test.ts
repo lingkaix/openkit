@@ -94,7 +94,7 @@ import type {
 
 const fixtureEntityIds = new Map<string, string>();
 /** Allocates a logical fixture once; labels remain test correlation and never become native identity. */
-function fixtureId(kind: 'as' | 'th' | 'tu' | 'it', key: string): string {
+function fixtureId(kind: 'launch' | 'th' | 'tu' | 'it', key: string): string {
   const owner = `${kind}:${key}`;
   let id = fixtureEntityIds.get(owner);
   if (!id) {
@@ -813,7 +813,7 @@ function workerLifetimeFixture(fixture = harnessFixture(), incarnationId = 'fixt
     resume: WorkerShimStart['resume'] = null,
     threadId?: string
   ) => {
-    const launchId = fixtureId('as', name);
+    const launchId = fixtureId('launch', name);
     const worker = {
       workerId: name,
       adapterId: fixture.adapterId,
@@ -2142,7 +2142,7 @@ describe('Worker Shim lifetime', () => {
 
   it('1.1 reserves a slot before the first retained resume read can yield', async () => {
     const f = workerLifetimeFixture();
-    const locator = fixtureId('as', 'lifetime-shared-predecessor');
+    const locator = fixtureId('launch', 'lifetime-shared-predecessor');
     const reference = 'retained slot conversation';
     const resume = { locator, digest: sha256(reference) };
     const path = f.referencePath(locator);
@@ -2245,7 +2245,7 @@ describe('Worker Shim lifetime', () => {
 
   it('1.2 does not register loopback after stop during retained resume validation', async () => {
     const f = workerLifetimeFixture();
-    const locator = fixtureId('as', 'lifetime-stop-resume-predecessor');
+    const locator = fixtureId('launch', 'lifetime-stop-resume-predecessor');
     const reference = 'retained conversation reference';
     const path = f.referencePath(locator);
     mkdirSync(join(path, '..'), { recursive: true });
@@ -2340,7 +2340,7 @@ describe('Worker Shim lifetime', () => {
     '1.3 checks %s retained resume bytes before native open',
     async (bytes) => {
       const f = workerLifetimeFixture();
-      const locator = fixtureId('as', 'lifetime-predecessor');
+      const locator = fixtureId('launch', 'lifetime-predecessor');
       const reference = 'retained conversation reference';
       const worker = f.admit('lifetime-resume', 'fixture-slot', {
         locator,
@@ -2500,7 +2500,7 @@ describe('concurrent Thread Turns', () => {
   it('starts eight independent Thread Turns in one Harness without a lower convenience cap', async () => {
     const f = harnessFixture({ adapter: fakeAdapter({ readyAtOpen: true }) });
     const started: string[] = [];
-    const sessions = Array.from({ length: 8 }, () => allocateEntityId('as'));
+    const sessions = Array.from({ length: 8 }, () => allocateEntityId('launch'));
     const threads = sessions.map(() => allocateEntityId('th'));
     const turns = sessions.map(() => allocateEntityId('tu'));
     try {
@@ -2549,8 +2549,8 @@ describe('concurrent Thread Turns', () => {
 describe('Thread-local Turn admission and capture', () => {
   it('hydrates helper comparisons into a later Turn and detaches the closed session collector', async () => {
     const f = harnessFixture();
-    const session = fixtureId('as', 'helper-comparison-lifetime');
-    const freshSession = fixtureId('as', 'helper-comparison-fresh');
+    const session = fixtureId('launch', 'helper-comparison-lifetime');
+    const freshSession = fixtureId('launch', 'helper-comparison-fresh');
     const firstTurn = fixtureId('tu', 'helper-comparison-first');
     const laterTurn = fixtureId('tu', 'helper-comparison-later');
     const freshTurn = fixtureId('tu', 'helper-comparison-fresh-turn');
@@ -2679,18 +2679,18 @@ describe('Thread-local Turn admission and capture', () => {
   it('does not consume a capacity declaration from an unsupported first open', async () => {
     const f = harnessFixture();
     expect(
-      await f.open(fixtureId('as', 'unsupported-capacity'), {
+      await f.open(fixtureId('launch', 'unsupported-capacity'), {
         maxActiveTurns: 2,
         runtimeEnvironment: { HOME: '/untrusted-home' },
       })
     ).toMatchObject({ disposition: 'refused', body: { reasonCode: 'unsupported' } });
     expect(f.fake.residents).toHaveLength(0);
-    expect(await f.open(fixtureId('as', 'first-valid-open'))).toMatchObject({
+    expect(await f.open(fixtureId('launch', 'first-valid-open'))).toMatchObject({
       disposition: 'succeeded',
       body: { maxActiveTurns: 20 },
     });
     expect(
-      await f.send('session.close', f.selector(fixtureId('as', 'first-valid-open')))
+      await f.send('session.close', f.selector(fixtureId('launch', 'first-valid-open')))
     ).toMatchObject({
       disposition: 'succeeded',
     });
@@ -2700,7 +2700,7 @@ describe('Thread-local Turn admission and capture', () => {
     'keeps a sibling running when one Thread reaches %s and closes',
     async (status) => {
       const f = harnessFixture({ adapter: fakeAdapter({ readyAtOpen: true }) });
-      const sessions = [fixtureId('as', 'sibling-a'), fixtureId('as', 'sibling-b')];
+      const sessions = [fixtureId('launch', 'sibling-a'), fixtureId('launch', 'sibling-b')];
       try {
         for (const id of sessions)
           expect(await f.open(id, { threadId: fixtureId('th', id) })).toMatchObject({
@@ -2717,12 +2717,12 @@ describe('Thread-local Turn admission and capture', () => {
           ).toMatchObject({ disposition: 'succeeded' });
         }
         if (status === 'completed') f.fake.residents[1]!.finish();
-        await f.settle(fixtureId('as', 'sibling-b'));
+        await f.settle(fixtureId('launch', 'sibling-b'));
         const sealed = readFileSync(
           join(
             f.capturePath(
-              fixtureId('tu', `turn-${fixtureId('as', 'sibling-b')}`),
-              fixtureId('th', fixtureId('as', 'sibling-b'))
+              fixtureId('tu', `turn-${fixtureId('launch', 'sibling-b')}`),
+              fixtureId('th', fixtureId('launch', 'sibling-b'))
             ),
             'events.jsonl'
           )
@@ -2730,30 +2730,30 @@ describe('Thread-local Turn admission and capture', () => {
         expect(f.integration.finalStatuses).toMatchObject([
           {
             body: { status },
-            lineage: { turnId: fixtureId('tu', `turn-${fixtureId('as', 'sibling-b')}`) },
+            lineage: { turnId: fixtureId('tu', `turn-${fixtureId('launch', 'sibling-b')}`) },
           },
         ]);
         expect(
-          await f.send('session.close', f.selector(fixtureId('as', 'sibling-b')))
+          await f.send('session.close', f.selector(fixtureId('launch', 'sibling-b')))
         ).toMatchObject({
           disposition: 'succeeded',
         });
         expect(
-          await f.send('session.inspect', f.selector(fixtureId('as', 'sibling-a')))
+          await f.send('session.inspect', f.selector(fixtureId('launch', 'sibling-a')))
         ).toMatchObject({
           body: { state: 'active', cleanupState: 'clean' },
         });
         expect(f.fake.residents[0]!.closed).toBe(false);
         expect(f.fake.residents[0]!.interrupts).toBe(0);
-        expect(f.integration.calls).not.toContain(`clear:${fixtureId('as', 'sibling-a')}`);
+        expect(f.integration.calls).not.toContain(`clear:${fixtureId('launch', 'sibling-a')}`);
         f.fake.residents[0]!.finish();
-        await f.settle(fixtureId('as', 'sibling-a'));
+        await f.settle(fixtureId('launch', 'sibling-a'));
         expect(
           readFileSync(
             join(
               f.capturePath(
-                fixtureId('tu', `turn-${fixtureId('as', 'sibling-b')}`),
-                fixtureId('th', fixtureId('as', 'sibling-b'))
+                fixtureId('tu', `turn-${fixtureId('launch', 'sibling-b')}`),
+                fixtureId('th', fixtureId('launch', 'sibling-b'))
               ),
               'events.jsonl'
             )
@@ -2762,16 +2762,16 @@ describe('Thread-local Turn admission and capture', () => {
         const first = readFileSync(
           join(
             f.capturePath(
-              fixtureId('tu', `turn-${fixtureId('as', 'sibling-a')}`),
-              fixtureId('th', fixtureId('as', 'sibling-a'))
+              fixtureId('tu', `turn-${fixtureId('launch', 'sibling-a')}`),
+              fixtureId('th', fixtureId('launch', 'sibling-a'))
             ),
             'events.jsonl'
           ),
           'utf8'
         );
-        expect(first).not.toContain(fixtureId('tu', `turn-${fixtureId('as', 'sibling-b')}`));
+        expect(first).not.toContain(fixtureId('tu', `turn-${fixtureId('launch', 'sibling-b')}`));
         expect(sealed.toString('utf8')).not.toContain(
-          fixtureId('tu', `turn-${fixtureId('as', 'sibling-a')}`)
+          fixtureId('tu', `turn-${fixtureId('launch', 'sibling-a')}`)
         );
       } finally {
         for (const id of sessions) {
@@ -2790,9 +2790,9 @@ describe('Thread-local Turn admission and capture', () => {
   it('reserves the configured bound before asynchronous preparation and releases only the named Turn', async () => {
     const f = harnessFixture({ adapter: fakeAdapter({ readyAtOpen: true }) });
     const sessions = [
-      fixtureId('as', 'bounded-a'),
-      fixtureId('as', 'bounded-b'),
-      fixtureId('as', 'bounded-c'),
+      fixtureId('launch', 'bounded-a'),
+      fixtureId('launch', 'bounded-b'),
+      fixtureId('launch', 'bounded-c'),
     ];
     try {
       for (const id of sessions) {
@@ -2805,7 +2805,7 @@ describe('Thread-local Turn admission and capture', () => {
         f.writePackage(id, fixtureId('tu', `turn-${id}`), { threadId: fixtureId('th', id) });
       }
       expect(
-        await f.open(fixtureId('as', 'conflicting-capacity'), {
+        await f.open(fixtureId('launch', 'conflicting-capacity'), {
           maxActiveTurns: 8,
           threadId: fixtureId('th', 'capacity-other'),
         })
@@ -2831,25 +2831,25 @@ describe('Thread-local Turn admission and capture', () => {
       expect(f.fake.residents[2]!.turns).toHaveLength(0);
       expect(
         await f.send('turn.interrupt', {
-          ...f.selector(fixtureId('as', 'bounded-a')),
-          turnId: fixtureId('tu', `turn-${fixtureId('as', 'bounded-a')}`),
-          leaseId: `lease-${fixtureId('tu', `turn-${fixtureId('as', 'bounded-a')}`)}`,
+          ...f.selector(fixtureId('launch', 'bounded-a')),
+          turnId: fixtureId('tu', `turn-${fixtureId('launch', 'bounded-a')}`),
+          leaseId: `lease-${fixtureId('tu', `turn-${fixtureId('launch', 'bounded-a')}`)}`,
           purpose: 'interrupt',
         })
       ).toMatchObject({ disposition: 'succeeded' });
       expect(f.fake.residents[1]!.interrupts).toBe(0);
       expect(
-        await f.send('session.inspect', f.selector(fixtureId('as', 'bounded-b')))
+        await f.send('session.inspect', f.selector(fixtureId('launch', 'bounded-b')))
       ).toMatchObject({
         body: { state: 'active' },
       });
       expect(
         await f.send('turn.start', {
           ...f.startBody(
-            fixtureId('as', 'bounded-c'),
-            fixtureId('tu', `turn-${fixtureId('as', 'bounded-c')}`)
+            fixtureId('launch', 'bounded-c'),
+            fixtureId('tu', `turn-${fixtureId('launch', 'bounded-c')}`)
           ),
-          threadId: fixtureId('th', fixtureId('as', 'bounded-c')),
+          threadId: fixtureId('th', fixtureId('launch', 'bounded-c')),
         })
       ).toMatchObject({ disposition: 'succeeded' });
     } finally {
@@ -2867,26 +2867,26 @@ describe('Thread-local Turn admission and capture', () => {
 
   it('never overwrites a sealed capture when a Turn identity is reused', async () => {
     const f = harnessFixture();
-    await f.open(fixtureId('as', 'sealed-session'));
+    await f.open(fixtureId('launch', 'sealed-session'));
     expect(
-      await f.start(fixtureId('as', 'sealed-session'), fixtureId('tu', 'sealed-turn'))
+      await f.start(fixtureId('launch', 'sealed-session'), fixtureId('tu', 'sealed-turn'))
     ).toMatchObject({
       disposition: 'succeeded',
     });
-    await f.settle(fixtureId('as', 'sealed-session'));
+    await f.settle(fixtureId('launch', 'sealed-session'));
     const path = join(f.capturePath(fixtureId('tu', 'sealed-turn')), 'events.jsonl');
     const sealed = readFileSync(path);
     expect(
-      await f.start(fixtureId('as', 'sealed-session'), fixtureId('tu', 'sealed-turn'))
+      await f.start(fixtureId('launch', 'sealed-session'), fixtureId('tu', 'sealed-turn'))
     ).toMatchObject({
       disposition: 'refused',
       body: { reasonCode: 'dependency_failed' },
     });
-    await f.settle(fixtureId('as', 'sealed-session'));
+    await f.settle(fixtureId('launch', 'sealed-session'));
     expect(f.fake.residents[0]!.turns).toHaveLength(1);
     expect(readFileSync(path)).toEqual(sealed);
     expect(
-      await f.send('session.close', f.selector(fixtureId('as', 'sealed-session')))
+      await f.send('session.close', f.selector(fixtureId('launch', 'sealed-session')))
     ).toMatchObject({
       disposition: 'succeeded',
     });
@@ -2894,19 +2894,19 @@ describe('Thread-local Turn admission and capture', () => {
   });
 });
 
-describe('generated as_00000000-0000-78db-b351-5366ba974132 output slot', () => {
+describe('generated launch_00000000-0000-78db-b351-5366ba974132 output slot', () => {
   it('prepares before native open, clears between Turns, and preserves sibling output', async () => {
     const f = harnessFixture({ outputSlot: true });
     const output = join(
       f.sandboxRoot,
       'sessions',
-      'as_00000000-0000-75b0-a387-3019b80ed6d1',
+      'launch_00000000-0000-75b0-a387-3019b80ed6d1',
       'outputs'
     );
     const sibling = join(
       f.sandboxRoot,
       'sessions',
-      'as_00000000-0000-7f1d-8ec1-f695d6b796c3',
+      'launch_00000000-0000-7f1d-8ec1-f695d6b796c3',
       'outputs'
     );
     const openSession = f.fake.adapter.openSession.bind(f.fake.adapter);
@@ -2914,11 +2914,13 @@ describe('generated as_00000000-0000-78db-b351-5366ba974132 output slot', () => 
       expect(existsSync(join(f.sandboxRoot, 'sessions', input.launchId, 'outputs'))).toBe(true);
       return openSession(input);
     });
-    expect((await f.open('as_00000000-0000-75b0-a387-3019b80ed6d1')).disposition).toBe('succeeded');
+    expect((await f.open('launch_00000000-0000-75b0-a387-3019b80ed6d1')).disposition).toBe(
+      'succeeded'
+    );
     expect(existsSync(output)).toBe(true);
     expect(
       (
-        await f.open('as_00000000-0000-7f1d-8ec1-f695d6b796c3', {
+        await f.open('launch_00000000-0000-7f1d-8ec1-f695d6b796c3', {
           threadId: 'th_00000000-0000-779e-b7fd-63d275d430ba',
         })
       ).disposition
@@ -2928,23 +2930,23 @@ describe('generated as_00000000-0000-78db-b351-5366ba974132 output slot', () => 
     expect(
       (
         await f.start(
-          'as_00000000-0000-75b0-a387-3019b80ed6d1',
+          'launch_00000000-0000-75b0-a387-3019b80ed6d1',
           'tu_00000000-0000-728f-b5ef-339045c5c943'
         )
       ).disposition
     ).toBe('succeeded');
-    await f.settle('as_00000000-0000-75b0-a387-3019b80ed6d1');
+    await f.settle('launch_00000000-0000-75b0-a387-3019b80ed6d1');
     expect(readdirSync(output)).toEqual([]);
     writeFileSync(join(output, 'first.md'), 'First Turn output');
     expect(
       (
         await f.start(
-          'as_00000000-0000-75b0-a387-3019b80ed6d1',
+          'launch_00000000-0000-75b0-a387-3019b80ed6d1',
           'tu_00000000-0000-76b2-a87b-0fbc6b7c3277'
         )
       ).disposition
     ).toBe('succeeded');
-    await f.settle('as_00000000-0000-75b0-a387-3019b80ed6d1');
+    await f.settle('launch_00000000-0000-75b0-a387-3019b80ed6d1');
     expect(readdirSync(output)).toEqual([]);
     expect(readFileSync(join(sibling, 'sibling.md'), 'utf8')).toBe('Keep sibling output');
   });
@@ -2953,32 +2955,37 @@ describe('generated as_00000000-0000-78db-b351-5366ba974132 output slot', () => 
 describe('session.open workspace initialization', () => {
   it('resumes after Sandbox recreation only on the retained native root', async () => {
     const first = harnessFixture();
-    expect(await first.open('as_00000000-0000-7920-9e7e-e8e304a0b149')).toMatchObject({
+    expect(await first.open('launch_00000000-0000-7920-9e7e-e8e304a0b149')).toMatchObject({
       disposition: 'succeeded',
     });
     expect(
       await first.start(
-        'as_00000000-0000-7920-9e7e-e8e304a0b149',
+        'launch_00000000-0000-7920-9e7e-e8e304a0b149',
         'tu_00000000-0000-79f9-be9c-49132fdf1f25'
       )
     ).toMatchObject({
       disposition: 'succeeded',
     });
-    await first.settle('as_00000000-0000-7920-9e7e-e8e304a0b149');
+    await first.settle('launch_00000000-0000-7920-9e7e-e8e304a0b149');
     expect(
-      await first.send('session.close', first.selector('as_00000000-0000-7920-9e7e-e8e304a0b149'))
+      await first.send(
+        'session.close',
+        first.selector('launch_00000000-0000-7920-9e7e-e8e304a0b149')
+      )
     ).toMatchObject({ disposition: 'succeeded' });
-    const reference = readFileSync(first.referencePath('as_00000000-0000-7920-9e7e-e8e304a0b149'));
+    const reference = readFileSync(
+      first.referencePath('launch_00000000-0000-7920-9e7e-e8e304a0b149')
+    );
     const resume = {
       digest: sha256(reference),
-      locator: 'as_00000000-0000-7920-9e7e-e8e304a0b149',
+      locator: 'launch_00000000-0000-7920-9e7e-e8e304a0b149',
     };
     // Sandbox deletion removes disposable roots but retains the complete data mount.
     rmSync(first.privateRoot, { force: true, recursive: true });
     rmSync(first.sandboxRoot, { force: true, recursive: true });
     const reattached = harnessFixture({ root: first.root });
     expect(
-      await reattached.open('as_00000000-0000-7466-a82d-99bb16868329', { resume })
+      await reattached.open('launch_00000000-0000-7466-a82d-99bb16868329', { resume })
     ).toMatchObject({
       body: { nativeHandleDigest: resume.digest, nativeHandleState: 'ready', state: 'open' },
       disposition: 'succeeded',
@@ -2987,12 +2994,14 @@ describe('session.open workspace initialization', () => {
     expect(
       await reattached.send(
         'session.close',
-        reattached.selector('as_00000000-0000-7466-a82d-99bb16868329')
+        reattached.selector('launch_00000000-0000-7466-a82d-99bb16868329')
       )
     ).toMatchObject({ disposition: 'succeeded' });
     // A fresh association can use the same logical Thread while mounting different bytes.
     const fresh = harnessFixture();
-    expect(await fresh.open('as_00000000-0000-7b04-8f8f-87b9304d91f1', { resume })).toMatchObject({
+    expect(
+      await fresh.open('launch_00000000-0000-7b04-8f8f-87b9304d91f1', { resume })
+    ).toMatchObject({
       body: { reasonCode: 'missing' },
       disposition: 'refused',
     });
@@ -3001,23 +3010,27 @@ describe('session.open workspace initialization', () => {
     expect(readFileSync(first.referencePath(resume.locator))).toEqual(reference);
     writeFileSync(first.referencePath(resume.locator), 'corrupt reference');
     const corrupt = harnessFixture({ root: first.root });
-    expect(await corrupt.open('as_00000000-0000-792c-9dc4-882c9f8d03c6', { resume })).toMatchObject(
-      {
-        body: { reasonCode: 'conflict' },
-        disposition: 'refused',
-      }
-    );
+    expect(
+      await corrupt.open('launch_00000000-0000-792c-9dc4-882c9f8d03c6', { resume })
+    ).toMatchObject({
+      body: { reasonCode: 'conflict' },
+      disposition: 'refused',
+    });
     expect(corrupt.fake.residents).toHaveLength(0);
     expect(corrupt.integration.loopbacks.size).toBe(0);
   });
 
   it('initializes the source-less empty work slot before the native runtime opens', async () => {
     const fixture = harnessFixture();
-    fixture.writePackage('as_00000000-0000-7611-b4c4-b40b4a79bfea', 'initial');
-    const path = join(fixture.sandboxRoot, 'worktrees', 'as_00000000-0000-7611-b4c4-b40b4a79bfea');
+    fixture.writePackage('launch_00000000-0000-7611-b4c4-b40b4a79bfea', 'initial');
+    const path = join(
+      fixture.sandboxRoot,
+      'worktrees',
+      'launch_00000000-0000-7611-b4c4-b40b4a79bfea'
+    );
     expect(existsSync(path)).toBe(false);
     const nativeEnvironment = { HELLO_NATIVE: 'hello', EMPTY_NATIVE: '' };
-    const packagePath = fixture.packagePath('as_00000000-0000-7611-b4c4-b40b4a79bfea');
+    const packagePath = fixture.packagePath('launch_00000000-0000-7611-b4c4-b40b4a79bfea');
     const manifest = JSON.parse(readFileSync(packagePath, 'utf8'));
     manifest.runtime.environment = {
       imageDigest: `sha256:${'a'.repeat(64)}`,
@@ -3034,7 +3047,7 @@ describe('session.open workspace initialization', () => {
         expect(input.environment).toMatchObject(nativeEnvironment);
         return await openSession(input);
       });
-    const result = await fixture.open('as_00000000-0000-7611-b4c4-b40b4a79bfea', {
+    const result = await fixture.open('launch_00000000-0000-7611-b4c4-b40b4a79bfea', {
       nativeEnvironment,
     });
     expect(result.disposition).toBe('succeeded');
@@ -3047,11 +3060,11 @@ describe('session.open workspace initialization', () => {
     'refuses incompatible initial %s before native open',
     async (part) => {
       const fixture = harnessFixture();
-      fixture.writePackage('as_00000000-0000-725f-a6dd-f089e553a939', 'initial');
+      fixture.writePackage('launch_00000000-0000-725f-a6dd-f089e553a939', 'initial');
       const path = join(
         fixture.sandboxRoot,
         'sessions',
-        'as_00000000-0000-725f-a6dd-f089e553a939',
+        'launch_00000000-0000-725f-a6dd-f089e553a939',
         'config',
         'package.json'
       );
@@ -3085,15 +3098,15 @@ describe('session.open workspace initialization', () => {
         await expect(
           initializeSessionWorkspace(
             path,
-            join(fixture.sandboxRoot, 'sessions', 'as_00000000-0000-725f-a6dd-f089e553a939'),
+            join(fixture.sandboxRoot, 'sessions', 'launch_00000000-0000-725f-a6dd-f089e553a939'),
             {
-              launchId: 'as_00000000-0000-725f-a6dd-f089e553a939',
+              launchId: 'launch_00000000-0000-725f-a6dd-f089e553a939',
               threadId: 'th_00000000-0000-730e-88b8-d76794f39a2f',
               workspaceId: 'ws_00000000-0000-7ac9-b7d9-236a01857edc',
             }
           )
         ).rejects.toThrow(invariantError);
-      const result = await fixture.open('as_00000000-0000-725f-a6dd-f089e553a939');
+      const result = await fixture.open('launch_00000000-0000-725f-a6dd-f089e553a939');
       expect(result.disposition).toBe('refused');
       expect(result.body).toMatchObject({ startupFailure: { stage: 'workspace_materialization' } });
       expect(fixture.fake.residents).toHaveLength(0);
@@ -3101,11 +3114,11 @@ describe('session.open workspace initialization', () => {
   );
   it('returns a workspace materialization fetch refusal before native open', async () => {
     const fixture = harnessFixture();
-    fixture.writePackage('as_00000000-0000-77a5-af82-67954d86486f', 'initial');
+    fixture.writePackage('launch_00000000-0000-77a5-af82-67954d86486f', 'initial');
     const path = join(
       fixture.sandboxRoot,
       'sessions',
-      'as_00000000-0000-77a5-af82-67954d86486f',
+      'launch_00000000-0000-77a5-af82-67954d86486f',
       'config',
       'package.json'
     );
@@ -3139,7 +3152,7 @@ describe('session.open workspace initialization', () => {
     const previous = process.env.PATH;
     try {
       process.env.PATH = `${bin}:${previous}`;
-      const result = await fixture.open('as_00000000-0000-77a5-af82-67954d86486f');
+      const result = await fixture.open('launch_00000000-0000-77a5-af82-67954d86486f');
       expect(result.disposition).toBe('refused');
       expect(result.body).toMatchObject({
         startupFailure: { stage: 'workspace_materialization', reason: 'git_fetch_http_refused' },
@@ -3152,7 +3165,7 @@ describe('session.open workspace initialization', () => {
   });
   it('refuses a missing initial AEP before opening the native runtime', async () => {
     const fixture = harnessFixture();
-    const result = await fixture.open('as_00000000-0000-7f09-9439-f164cde4d1fe', {
+    const result = await fixture.open('launch_00000000-0000-7f09-9439-f164cde4d1fe', {
       initialPackage: false,
     });
     expect(result.disposition).toBe('refused');
@@ -3251,7 +3264,7 @@ describe('Worker Harness loop', () => {
       { ...command('harness.drain', 0, {}), harnessInstanceId: 'harness-two' },
       {
         ...command('session.inspect', 1, {
-          launchId: 'as_00000000-0000-75b0-a387-3019b80ed6d1',
+          launchId: 'launch_00000000-0000-75b0-a387-3019b80ed6d1',
           harnessHandleId: 'b',
         }),
         harnessInstanceId: 'harness-one',
@@ -3485,7 +3498,7 @@ describe('Worker Harness loop', () => {
         ...command(
           'turn.start',
           0,
-          harnessFixture().startBody(fixtureId('as', 'slow-body'), fixtureId('tu', 'slow-body'))
+          harnessFixture().startBody(fixtureId('launch', 'slow-body'), fixtureId('tu', 'slow-body'))
         ),
         harnessInstanceId: 'harness-one',
         // A descriptive envelope extension increases DATA size without changing the command.
@@ -3633,7 +3646,7 @@ describe('Worker Harness loop', () => {
     const selected = {
       ...command('session.open', 0, {
         adapterId: 'fixture-fourth',
-        launchId: 'as_00000000-0000-75b0-a387-3019b80ed6d1',
+        launchId: 'launch_00000000-0000-75b0-a387-3019b80ed6d1',
         harnessHandleId: 'binding-open-carriage',
         bindingCompatibilityKey: DIGEST,
         capabilityLoopbackCredential: credential('carriage-capability'),
@@ -3942,14 +3955,16 @@ describe('Worker Harness resident AgentSessions', () => {
     const mapping = { headers: [], bodyFields: [], map: () => undefined };
     Object.assign(fake.adapter, { inferenceRuntimeHintMapping: mapping });
     const f = harnessFixture({ adapter: fake });
-    expect(await f.open('as_00000000-0000-7e21-a5ac-a39ca3d5f979')).toMatchObject({
+    expect(await f.open('launch_00000000-0000-7e21-a5ac-a39ca3d5f979')).toMatchObject({
       disposition: 'succeeded',
     });
-    expect(f.integration.loopbacks.get('as_00000000-0000-7e21-a5ac-a39ca3d5f979')).toMatchObject({
+    expect(
+      f.integration.loopbacks.get('launch_00000000-0000-7e21-a5ac-a39ca3d5f979')
+    ).toMatchObject({
       inferenceRuntimeHintMapping: mapping,
     });
     expect(
-      await f.send('session.close', f.selector('as_00000000-0000-7e21-a5ac-a39ca3d5f979'))
+      await f.send('session.close', f.selector('launch_00000000-0000-7e21-a5ac-a39ca3d5f979'))
     ).toMatchObject({
       disposition: 'succeeded',
     });
@@ -3964,8 +3979,8 @@ describe('Worker Harness resident AgentSessions', () => {
         .spyOn(deepseekResidentAdapter, 'openSession')
         .mockImplementation(fake.adapter.openSession);
       const f = harnessFixture({ registryAdapterId: 'deepseek' });
-      const sessionId = 'as_00000000-0000-75b0-a387-3019b80ed6d1';
-      const predecessorId = 'as_00000000-0000-7f6a-bdd8-7ee572509572';
+      const sessionId = 'launch_00000000-0000-75b0-a387-3019b80ed6d1';
+      const predecessorId = 'launch_00000000-0000-7f6a-bdd8-7ee572509572';
       const nativeRoot = join(
         f.nativeRoot,
         'th_00000000-0000-730e-88b8-d76794f39a2f',
@@ -4041,17 +4056,17 @@ describe('Worker Harness resident AgentSessions', () => {
     registryFixture.adapter = fake.adapter;
     try {
       const f = harnessFixture({ adapter: fake, registryAdapterId: 'fixture-fourth' });
-      expect(await f.open('as_00000000-0000-75b0-a387-3019b80ed6d1')).toMatchObject({
+      expect(await f.open('launch_00000000-0000-75b0-a387-3019b80ed6d1')).toMatchObject({
         disposition: 'succeeded',
       });
       expect(fake.residents[0]?.input.stateRoot).toBe(
         join(f.nativeRoot, 'th_00000000-0000-730e-88b8-d76794f39a2f', 'fixture-fourth', 'native')
       );
       await f.start(
-        'as_00000000-0000-75b0-a387-3019b80ed6d1',
+        'launch_00000000-0000-75b0-a387-3019b80ed6d1',
         'tu_00000000-0000-7e49-8268-e35715b55d0c'
       );
-      await f.settle('as_00000000-0000-75b0-a387-3019b80ed6d1');
+      await f.settle('launch_00000000-0000-75b0-a387-3019b80ed6d1');
       expect(f.integration.finalStatuses).toMatchObject([{ body: { status: 'completed' } }]);
       expect(
         readFileSync(
@@ -4060,13 +4075,13 @@ describe('Worker Harness resident AgentSessions', () => {
         )
       ).toContain('answer-tu_00000000-0000-7e49-8268-e35715b55d0c');
       expect(
-        await f.send('session.close', f.selector('as_00000000-0000-75b0-a387-3019b80ed6d1'))
+        await f.send('session.close', f.selector('launch_00000000-0000-75b0-a387-3019b80ed6d1'))
       ).toMatchObject({
         disposition: 'succeeded',
       });
       // An id without a registry entry is unsupported.
       const unregistered = harnessFixture({ registryAdapterId: 'fixture-fifth' });
-      expect(await unregistered.open('as_00000000-0000-7f6a-bdd8-7ee572509572')).toEqual(
+      expect(await unregistered.open('launch_00000000-0000-7f6a-bdd8-7ee572509572')).toEqual(
         expect.objectContaining({ body: { reasonCode: 'unsupported' } })
       );
     } finally {
@@ -4076,10 +4091,10 @@ describe('Worker Harness resident AgentSessions', () => {
 
   it('delivers the exact admitted logical-model routes and rejects duplicate core models', async () => {
     const f = harnessFixture();
-    await f.open('as_00000000-0000-75b0-a387-3019b80ed6d1');
+    await f.open('launch_00000000-0000-75b0-a387-3019b80ed6d1');
     expect(
       await f.start(
-        'as_00000000-0000-75b0-a387-3019b80ed6d1',
+        'launch_00000000-0000-75b0-a387-3019b80ed6d1',
         'tu_00000000-0000-7e49-8268-e35715b55d0c',
         { allowedModels: ['model-a', 'model-b'] }
       )
@@ -4088,10 +4103,10 @@ describe('Worker Harness resident AgentSessions', () => {
       llmRoute: { model: 'model-a' },
       allowedLlmRoutes: [{ model: 'model-a' }, { model: 'model-b' }],
     });
-    await f.settle('as_00000000-0000-75b0-a387-3019b80ed6d1');
+    await f.settle('launch_00000000-0000-75b0-a387-3019b80ed6d1');
     expect(
       await f.start(
-        'as_00000000-0000-75b0-a387-3019b80ed6d1',
+        'launch_00000000-0000-75b0-a387-3019b80ed6d1',
         'tu_00000000-0000-7fe3-9c5f-b9c81a62a0b4',
         { allowedModels: ['model-a', 'model-a'] }
       )
@@ -4101,7 +4116,7 @@ describe('Worker Harness resident AgentSessions', () => {
 
   it('keeps the initial MCP definitions stable while selected deferred servers change', async () => {
     const f = harnessFixture();
-    const session = 'as_00000000-0000-75b0-a387-3019b80ed6d1';
+    const session = 'launch_00000000-0000-75b0-a387-3019b80ed6d1';
     await f.open(session);
     for (const [turnId, vendor] of [
       ['tu_00000000-0000-7e49-8268-e35715b55d0c', 'alpha'],
@@ -4123,7 +4138,7 @@ describe('Worker Harness resident AgentSessions', () => {
       environment: { GITHUB_TOKEN: 'harness-only', HOME: '/home/worker', NO_PROXY: 'internal' },
     });
     expect(
-      await f.open('as_00000000-0000-75b0-a387-3019b80ed6d1', {
+      await f.open('launch_00000000-0000-75b0-a387-3019b80ed6d1', {
         runtimeEnvironment: { VENDOR_TOKEN: 'vendor-secret' },
       })
     ).toMatchObject({
@@ -4137,12 +4152,12 @@ describe('Worker Harness resident AgentSessions', () => {
     });
     const [resident] = f.fake.residents;
     expect(resident?.input).toMatchObject({
-      launchId: 'as_00000000-0000-75b0-a387-3019b80ed6d1',
+      launchId: 'launch_00000000-0000-75b0-a387-3019b80ed6d1',
       loopback: {
         capabilityBaseUrl: 'http://127.0.0.1:17892/capabilities',
-        capabilityCredential: credential('capability-as_00000000-0000-75b0-a387-3019b80ed6d1'),
+        capabilityCredential: credential('capability-launch_00000000-0000-75b0-a387-3019b80ed6d1'),
         inferenceBaseUrl: 'http://127.0.0.1:17892/inference/v1',
-        inferenceCredential: credential('inference-as_00000000-0000-75b0-a387-3019b80ed6d1'),
+        inferenceCredential: credential('inference-launch_00000000-0000-75b0-a387-3019b80ed6d1'),
       },
       resumeReference: null,
       stateRoot: join(f.nativeRoot, 'th_00000000-0000-730e-88b8-d76794f39a2f', ADAPTER, 'native'),
@@ -4156,12 +4171,12 @@ describe('Worker Harness resident AgentSessions', () => {
     });
     expect(resident?.input.environment).not.toHaveProperty('GITHUB_TOKEN');
     expect(JSON.stringify(resident?.input.environment)).not.toContain(
-      credential('capability-as_00000000-0000-75b0-a387-3019b80ed6d1')
+      credential('capability-launch_00000000-0000-75b0-a387-3019b80ed6d1')
     );
 
     expect(
       await f.start(
-        'as_00000000-0000-75b0-a387-3019b80ed6d1',
+        'launch_00000000-0000-75b0-a387-3019b80ed6d1',
         'tu_00000000-0000-7e49-8268-e35715b55d0c',
         { runtimeEnvNames: ['VENDOR_TOKEN'] }
       )
@@ -4169,7 +4184,7 @@ describe('Worker Harness resident AgentSessions', () => {
       body: { nativeHandleDigest: null, nativeHandleState: 'pending', state: 'started' },
       disposition: 'succeeded',
     });
-    await f.settle('as_00000000-0000-75b0-a387-3019b80ed6d1');
+    await f.settle('launch_00000000-0000-75b0-a387-3019b80ed6d1');
     expect(resident?.turns[0]).toMatchObject({
       mcpServerIds: ['_discovery'],
       llmRoute: { id: 'worker-inference-0', model: 'model-a' },
@@ -4177,9 +4192,9 @@ describe('Worker Harness resident AgentSessions', () => {
       turnInput: 'input for tu_00000000-0000-7e49-8268-e35715b55d0c',
       workingDirectory: f.sandboxRoot,
     });
-    const digest = sha256('reference-as_00000000-0000-75b0-a387-3019b80ed6d1');
+    const digest = sha256('reference-launch_00000000-0000-75b0-a387-3019b80ed6d1');
     expect(
-      await f.send('session.inspect', f.selector('as_00000000-0000-75b0-a387-3019b80ed6d1'))
+      await f.send('session.inspect', f.selector('launch_00000000-0000-75b0-a387-3019b80ed6d1'))
     ).toMatchObject({
       body: {
         childState: 'running',
@@ -4189,24 +4204,24 @@ describe('Worker Harness resident AgentSessions', () => {
         state: 'open',
       },
     });
-    expect(readFileSync(f.referencePath('as_00000000-0000-75b0-a387-3019b80ed6d1'), 'utf8')).toBe(
-      'reference-as_00000000-0000-75b0-a387-3019b80ed6d1'
-    );
-    expect(statSync(f.referencePath('as_00000000-0000-75b0-a387-3019b80ed6d1')).mode & 0o777).toBe(
-      0o600
-    );
-    expect(existsSync(f.packagePath('as_00000000-0000-75b0-a387-3019b80ed6d1'))).toBe(false);
+    expect(
+      readFileSync(f.referencePath('launch_00000000-0000-75b0-a387-3019b80ed6d1'), 'utf8')
+    ).toBe('reference-launch_00000000-0000-75b0-a387-3019b80ed6d1');
+    expect(
+      statSync(f.referencePath('launch_00000000-0000-75b0-a387-3019b80ed6d1')).mode & 0o777
+    ).toBe(0o600);
+    expect(existsSync(f.packagePath('launch_00000000-0000-75b0-a387-3019b80ed6d1'))).toBe(false);
 
     expect(
       await f.start(
-        'as_00000000-0000-75b0-a387-3019b80ed6d1',
+        'launch_00000000-0000-75b0-a387-3019b80ed6d1',
         'tu_00000000-0000-7fe3-9c5f-b9c81a62a0b4',
         { runtimeEnvNames: ['VENDOR_TOKEN'] }
       )
     ).toMatchObject({
       body: { nativeHandleDigest: digest, nativeHandleState: 'ready', state: 'started' },
     });
-    await f.settle('as_00000000-0000-75b0-a387-3019b80ed6d1');
+    await f.settle('launch_00000000-0000-75b0-a387-3019b80ed6d1');
     expect(
       f.integration.finalStatuses.map((status) => [status.lineage.turnId, status.body.status])
     ).toEqual([
@@ -4227,36 +4242,36 @@ describe('Worker Harness resident AgentSessions', () => {
     ]);
 
     expect(
-      await f.send('session.close', f.selector('as_00000000-0000-75b0-a387-3019b80ed6d1'))
+      await f.send('session.close', f.selector('launch_00000000-0000-75b0-a387-3019b80ed6d1'))
     ).toMatchObject({
       body: { childState: 'absent', privateState: 'absent', state: 'closed' },
       disposition: 'succeeded',
     });
     expect(f.integration.calls).toEqual([
-      'register:as_00000000-0000-75b0-a387-3019b80ed6d1',
-      'bind:as_00000000-0000-75b0-a387-3019b80ed6d1',
-      'drain:as_00000000-0000-75b0-a387-3019b80ed6d1',
-      'clear:as_00000000-0000-75b0-a387-3019b80ed6d1',
-      'bind:as_00000000-0000-75b0-a387-3019b80ed6d1',
-      'drain:as_00000000-0000-75b0-a387-3019b80ed6d1',
-      'clear:as_00000000-0000-75b0-a387-3019b80ed6d1',
-      'destroy:as_00000000-0000-75b0-a387-3019b80ed6d1',
+      'register:launch_00000000-0000-75b0-a387-3019b80ed6d1',
+      'bind:launch_00000000-0000-75b0-a387-3019b80ed6d1',
+      'drain:launch_00000000-0000-75b0-a387-3019b80ed6d1',
+      'clear:launch_00000000-0000-75b0-a387-3019b80ed6d1',
+      'bind:launch_00000000-0000-75b0-a387-3019b80ed6d1',
+      'drain:launch_00000000-0000-75b0-a387-3019b80ed6d1',
+      'clear:launch_00000000-0000-75b0-a387-3019b80ed6d1',
+      'destroy:launch_00000000-0000-75b0-a387-3019b80ed6d1',
     ]);
     expect(resident?.closed).toBe(true);
     expect(
-      existsSync(join(f.sandboxRoot, 'sessions', 'as_00000000-0000-75b0-a387-3019b80ed6d1'))
+      existsSync(join(f.sandboxRoot, 'sessions', 'launch_00000000-0000-75b0-a387-3019b80ed6d1'))
     ).toBe(false);
     expect(existsSync(resident?.input.controlRoot as string)).toBe(false);
-    expect(readFileSync(f.referencePath('as_00000000-0000-75b0-a387-3019b80ed6d1'), 'utf8')).toBe(
-      'reference-as_00000000-0000-75b0-a387-3019b80ed6d1'
-    );
+    expect(
+      readFileSync(f.referencePath('launch_00000000-0000-75b0-a387-3019b80ed6d1'), 'utf8')
+    ).toBe('reference-launch_00000000-0000-75b0-a387-3019b80ed6d1');
   });
 
   it('surfaces retained session work on an exact reopen refusal', async () => {
     const adapter = fakeAdapter({ readyAtOpen: true });
     const f = harnessFixture({ adapter });
-    const original = fixtureId('as', 'retained-native-work-original');
-    const successor = fixtureId('as', 'retained-native-work-successor');
+    const original = fixtureId('launch', 'retained-native-work-original');
+    const successor = fixtureId('launch', 'retained-native-work-successor');
     expect(await f.open(original)).toMatchObject({ disposition: 'succeeded' });
     expect(await f.send('session.close', f.selector(original))).toMatchObject({
       disposition: 'succeeded',
@@ -4289,56 +4304,59 @@ describe('Worker Harness resident AgentSessions', () => {
 
   it('resumes a successor from the stored reference and refuses a missing or changed one', async () => {
     const f = harnessFixture();
-    await f.open('as_00000000-0000-75b0-a387-3019b80ed6d1');
+    await f.open('launch_00000000-0000-75b0-a387-3019b80ed6d1');
     await f.start(
-      'as_00000000-0000-75b0-a387-3019b80ed6d1',
+      'launch_00000000-0000-75b0-a387-3019b80ed6d1',
       'tu_00000000-0000-7e49-8268-e35715b55d0c'
     );
-    await f.settle('as_00000000-0000-75b0-a387-3019b80ed6d1');
-    await f.send('session.close', f.selector('as_00000000-0000-75b0-a387-3019b80ed6d1'));
-    const digest = sha256('reference-as_00000000-0000-75b0-a387-3019b80ed6d1');
+    await f.settle('launch_00000000-0000-75b0-a387-3019b80ed6d1');
+    await f.send('session.close', f.selector('launch_00000000-0000-75b0-a387-3019b80ed6d1'));
+    const digest = sha256('reference-launch_00000000-0000-75b0-a387-3019b80ed6d1');
 
     expect(
-      await f.open('as_00000000-0000-7f1d-8ec1-f695d6b796c3', {
-        resume: { digest, locator: 'as_00000000-0000-75b0-a387-3019b80ed6d1' },
+      await f.open('launch_00000000-0000-7f1d-8ec1-f695d6b796c3', {
+        resume: { digest, locator: 'launch_00000000-0000-75b0-a387-3019b80ed6d1' },
       })
     ).toMatchObject({
       body: { nativeHandleDigest: digest, nativeHandleState: 'ready', state: 'open' },
       disposition: 'succeeded',
     });
     expect(Buffer.from(f.fake.residents[1]?.input.resumeReference ?? []).toString()).toBe(
-      'reference-as_00000000-0000-75b0-a387-3019b80ed6d1'
+      'reference-launch_00000000-0000-75b0-a387-3019b80ed6d1'
     );
-    expect(readFileSync(f.referencePath('as_00000000-0000-7f1d-8ec1-f695d6b796c3'), 'utf8')).toBe(
-      'reference-as_00000000-0000-75b0-a387-3019b80ed6d1'
-    );
+    expect(
+      readFileSync(f.referencePath('launch_00000000-0000-7f1d-8ec1-f695d6b796c3'), 'utf8')
+    ).toBe('reference-launch_00000000-0000-75b0-a387-3019b80ed6d1');
     // A proved predecessor makes the successor established before its first Turn, so a failed
     // first Turn leaves it able to take the next one.
     f.fake.script.push({ kind: 'fail' });
     await f.start(
-      'as_00000000-0000-7f1d-8ec1-f695d6b796c3',
+      'launch_00000000-0000-7f1d-8ec1-f695d6b796c3',
       'tu_00000000-0000-7fe3-9c5f-b9c81a62a0b4'
     );
-    await f.settle('as_00000000-0000-7f1d-8ec1-f695d6b796c3');
+    await f.settle('launch_00000000-0000-7f1d-8ec1-f695d6b796c3');
     expect(
       await f.start(
-        'as_00000000-0000-7f1d-8ec1-f695d6b796c3',
+        'launch_00000000-0000-7f1d-8ec1-f695d6b796c3',
         'tu_00000000-0000-701a-ab45-3210b32e0cff'
       )
     ).toMatchObject({ disposition: 'succeeded' });
-    await f.settle('as_00000000-0000-7f1d-8ec1-f695d6b796c3');
-    await f.send('session.close', f.selector('as_00000000-0000-7f1d-8ec1-f695d6b796c3'));
+    await f.settle('launch_00000000-0000-7f1d-8ec1-f695d6b796c3');
+    await f.send('session.close', f.selector('launch_00000000-0000-7f1d-8ec1-f695d6b796c3'));
 
     const opened = f.fake.residents.length;
     expect(
-      await f.open('as_00000000-0000-7f6a-bdd8-7ee572509572', {
-        resume: { digest, locator: 'as_00000000-0000-7cbd-8a26-b46f3009c280' },
+      await f.open('launch_00000000-0000-7f6a-bdd8-7ee572509572', {
+        resume: { digest, locator: 'launch_00000000-0000-7cbd-8a26-b46f3009c280' },
       })
     ).toEqual(expect.objectContaining({ body: { reasonCode: 'missing' }, disposition: 'refused' }));
-    writeFileSync(f.referencePath('as_00000000-0000-75b0-a387-3019b80ed6d1'), 'reference-tampered');
+    writeFileSync(
+      f.referencePath('launch_00000000-0000-75b0-a387-3019b80ed6d1'),
+      'reference-tampered'
+    );
     expect(
-      await f.open('as_00000000-0000-7f6a-bdd8-7ee572509572', {
-        resume: { digest, locator: 'as_00000000-0000-75b0-a387-3019b80ed6d1' },
+      await f.open('launch_00000000-0000-7f6a-bdd8-7ee572509572', {
+        resume: { digest, locator: 'launch_00000000-0000-75b0-a387-3019b80ed6d1' },
       })
     ).toEqual(
       expect.objectContaining({ body: { reasonCode: 'conflict' }, disposition: 'refused' })
@@ -4346,29 +4364,32 @@ describe('Worker Harness resident AgentSessions', () => {
     expect(f.fake.residents).toHaveLength(opened);
     expect(f.integration.loopbacks.size).toBe(0);
     // The Thread was released by each refusal.
-    expect(await f.open('as_00000000-0000-7f6a-bdd8-7ee572509572')).toMatchObject({
+    expect(await f.open('launch_00000000-0000-7f6a-bdd8-7ee572509572')).toMatchObject({
       disposition: 'succeeded',
     });
   });
 
   it('refuses a resumed open whose runtime does not prove the predecessor reference', async () => {
     const first = harnessFixture();
-    await first.open('as_00000000-0000-75b0-a387-3019b80ed6d1');
+    await first.open('launch_00000000-0000-75b0-a387-3019b80ed6d1');
     await first.start(
-      'as_00000000-0000-75b0-a387-3019b80ed6d1',
+      'launch_00000000-0000-75b0-a387-3019b80ed6d1',
       'tu_00000000-0000-7e49-8268-e35715b55d0c'
     );
-    await first.settle('as_00000000-0000-75b0-a387-3019b80ed6d1');
-    await first.send('session.close', first.selector('as_00000000-0000-75b0-a387-3019b80ed6d1'));
+    await first.settle('launch_00000000-0000-75b0-a387-3019b80ed6d1');
+    await first.send(
+      'session.close',
+      first.selector('launch_00000000-0000-75b0-a387-3019b80ed6d1')
+    );
     const f = harnessFixture({
       adapter: fakeAdapter({ resumeHandle: { state: 'pending' } }),
       root: first.root,
     });
     expect(
-      await f.open('as_00000000-0000-7f1d-8ec1-f695d6b796c3', {
+      await f.open('launch_00000000-0000-7f1d-8ec1-f695d6b796c3', {
         resume: {
-          digest: sha256('reference-as_00000000-0000-75b0-a387-3019b80ed6d1'),
-          locator: 'as_00000000-0000-75b0-a387-3019b80ed6d1',
+          digest: sha256('reference-launch_00000000-0000-75b0-a387-3019b80ed6d1'),
+          locator: 'launch_00000000-0000-75b0-a387-3019b80ed6d1',
         },
       })
     ).toEqual(
@@ -4376,21 +4397,24 @@ describe('Worker Harness resident AgentSessions', () => {
     );
     expect(f.fake.residents[0]?.closed).toBe(true);
     expect(f.integration.calls).toEqual([
-      'register:as_00000000-0000-7f1d-8ec1-f695d6b796c3',
-      'destroy:as_00000000-0000-7f1d-8ec1-f695d6b796c3',
+      'register:launch_00000000-0000-7f1d-8ec1-f695d6b796c3',
+      'destroy:launch_00000000-0000-7f1d-8ec1-f695d6b796c3',
     ]);
-    expect(existsSync(f.referencePath('as_00000000-0000-7f1d-8ec1-f695d6b796c3'))).toBe(false);
+    expect(existsSync(f.referencePath('launch_00000000-0000-7f1d-8ec1-f695d6b796c3'))).toBe(false);
   });
 
   it('refuses a resumed open whose runtime proves a different ready conversation', async () => {
     const first = harnessFixture();
-    await first.open('as_00000000-0000-75b0-a387-3019b80ed6d1');
+    await first.open('launch_00000000-0000-75b0-a387-3019b80ed6d1');
     await first.start(
-      'as_00000000-0000-75b0-a387-3019b80ed6d1',
+      'launch_00000000-0000-75b0-a387-3019b80ed6d1',
       'tu_00000000-0000-7e49-8268-e35715b55d0c'
     );
-    await first.settle('as_00000000-0000-75b0-a387-3019b80ed6d1');
-    await first.send('session.close', first.selector('as_00000000-0000-75b0-a387-3019b80ed6d1'));
+    await first.settle('launch_00000000-0000-75b0-a387-3019b80ed6d1');
+    await first.send(
+      'session.close',
+      first.selector('launch_00000000-0000-75b0-a387-3019b80ed6d1')
+    );
     const f = harnessFixture({
       adapter: fakeAdapter({
         resumeHandle: { reference: Buffer.from('wrong-native-conversation'), state: 'ready' },
@@ -4398,39 +4422,39 @@ describe('Worker Harness resident AgentSessions', () => {
       root: first.root,
     });
     expect(
-      await f.open('as_00000000-0000-7f1d-8ec1-f695d6b796c3', {
+      await f.open('launch_00000000-0000-7f1d-8ec1-f695d6b796c3', {
         resume: {
-          digest: sha256('reference-as_00000000-0000-75b0-a387-3019b80ed6d1'),
-          locator: 'as_00000000-0000-75b0-a387-3019b80ed6d1',
+          digest: sha256('reference-launch_00000000-0000-75b0-a387-3019b80ed6d1'),
+          locator: 'launch_00000000-0000-75b0-a387-3019b80ed6d1',
         },
       })
     ).toEqual(
       expect.objectContaining({ body: { reasonCode: 'conflict' }, disposition: 'refused' })
     );
     expect(f.fake.residents[0]?.closed).toBe(true);
-    expect(existsSync(f.referencePath('as_00000000-0000-7f1d-8ec1-f695d6b796c3'))).toBe(false);
-    expect(readFileSync(f.referencePath('as_00000000-0000-75b0-a387-3019b80ed6d1'), 'utf8')).toBe(
-      'reference-as_00000000-0000-75b0-a387-3019b80ed6d1'
-    );
+    expect(existsSync(f.referencePath('launch_00000000-0000-7f1d-8ec1-f695d6b796c3'))).toBe(false);
+    expect(
+      readFileSync(f.referencePath('launch_00000000-0000-75b0-a387-3019b80ed6d1'), 'utf8')
+    ).toBe('reference-launch_00000000-0000-75b0-a387-3019b80ed6d1');
   });
 
   it('keeps the Thread and fences the Harness when a refused open cannot close its host', async () => {
     const f = harnessFixture({
       adapter: fakeAdapter({ closeFails: true, initialHandle: { state: 'unknown' } }),
     });
-    expect(await f.open('as_00000000-0000-75b0-a387-3019b80ed6d1')).toEqual(
+    expect(await f.open('launch_00000000-0000-75b0-a387-3019b80ed6d1')).toEqual(
       expect.objectContaining({ body: { reasonCode: 'cleanup_required' }, disposition: 'refused' })
     );
     expect(f.fake.residents[0]?.closed).toBe(false);
     // Routes are revoked, but the possibly live host keeps its Thread reserved.
     expect(f.integration.loopbacks.size).toBe(0);
     const sibling = harnessFixture({ root: f.root });
-    expect(await sibling.open('as_00000000-0000-7f1d-8ec1-f695d6b796c3')).toEqual(
+    expect(await sibling.open('launch_00000000-0000-7f1d-8ec1-f695d6b796c3')).toEqual(
       expect.objectContaining({ body: { reasonCode: 'conflict' }, disposition: 'refused' })
     );
     expect(sibling.fake.residents).toHaveLength(0);
     expect(
-      await f.open('as_00000000-0000-7f6a-bdd8-7ee572509572', {
+      await f.open('launch_00000000-0000-7f6a-bdd8-7ee572509572', {
         threadId: 'th_00000000-0000-779e-b7fd-63d275d430ba',
       })
     ).toEqual(
@@ -4468,21 +4492,21 @@ describe('Worker Harness resident AgentSessions', () => {
     }) satisfies WorkerControlFetch);
     const f = harnessFixture({ integration });
     try {
-      await f.open('as_00000000-0000-75b0-a387-3019b80ed6d1');
+      await f.open('launch_00000000-0000-75b0-a387-3019b80ed6d1');
       await f.start(
-        'as_00000000-0000-75b0-a387-3019b80ed6d1',
+        'launch_00000000-0000-75b0-a387-3019b80ed6d1',
         'tu_00000000-0000-7e49-8268-e35715b55d0c'
       );
       await finalEntered.promise;
       const before = heartbeatAttempts;
       await clock.advance(3200);
       expect(heartbeatAttempts).toBe(before);
-      expect(integration.calls).not.toContain('clear:as_00000000-0000-75b0-a387-3019b80ed6d1');
+      expect(integration.calls).not.toContain('clear:launch_00000000-0000-75b0-a387-3019b80ed6d1');
     } finally {
       releaseFinal.resolve();
       await cleared.promise;
       clock.restore();
-      await f.settle('as_00000000-0000-75b0-a387-3019b80ed6d1');
+      await f.settle('launch_00000000-0000-75b0-a387-3019b80ed6d1');
     }
     expect(integration.finalStatuses.map((status) => status.body.status)).toEqual(['completed']);
   });
@@ -4553,9 +4577,9 @@ describe('Worker Harness resident AgentSessions', () => {
       }) satisfies WorkerControlFetch);
       const f = harnessFixture({ integration });
       try {
-        await f.open('as_00000000-0000-75b0-a387-3019b80ed6d1');
+        await f.open('launch_00000000-0000-75b0-a387-3019b80ed6d1');
         await f.start(
-          'as_00000000-0000-75b0-a387-3019b80ed6d1',
+          'launch_00000000-0000-75b0-a387-3019b80ed6d1',
           'tu_00000000-0000-7e49-8268-e35715b55d0c'
         );
         await draining.promise;
@@ -4572,7 +4596,9 @@ describe('Worker Harness resident AgentSessions', () => {
         await clock.advance(3200);
         expect.soft(heartbeatAttempts).toBe(before);
         expect.soft(rejectedHeartbeats).toBe(0);
-        expect(integration.calls).not.toContain('clear:as_00000000-0000-75b0-a387-3019b80ed6d1');
+        expect(integration.calls).not.toContain(
+          'clear:launch_00000000-0000-75b0-a387-3019b80ed6d1'
+        );
       } finally {
         releaseDrain.resolve();
         releaseHeartbeat.resolve();
@@ -4580,7 +4606,7 @@ describe('Worker Harness resident AgentSessions', () => {
         await cleared.promise;
         terminalSpy.mockRestore();
         clock.restore();
-        await f.settle('as_00000000-0000-75b0-a387-3019b80ed6d1');
+        await f.settle('launch_00000000-0000-75b0-a387-3019b80ed6d1');
       }
       expect(integration.finalStatuses.map((status) => status.body.status)).toEqual([
         outcome === 'completed' ? 'completed' : 'failed',
@@ -4628,10 +4654,10 @@ describe('Worker Harness resident AgentSessions', () => {
           },
         };
       });
-      await f.open('as_00000000-0000-7ee5-ae44-934f49fb40cd');
+      await f.open('launch_00000000-0000-7ee5-ae44-934f49fb40cd');
       const clock = controlSchedulingTime();
       const start = f.start(
-        'as_00000000-0000-7ee5-ae44-934f49fb40cd',
+        'launch_00000000-0000-7ee5-ae44-934f49fb40cd',
         'tu_00000000-0000-79c3-b36e-c4ac583134e4'
       );
       try {
@@ -4643,7 +4669,7 @@ describe('Worker Harness resident AgentSessions', () => {
         if (cancellation === 'interrupt') {
           expect(
             await f.send('turn.interrupt', {
-              ...f.selector('as_00000000-0000-7ee5-ae44-934f49fb40cd'),
+              ...f.selector('launch_00000000-0000-7ee5-ae44-934f49fb40cd'),
               turnId: 'tu_00000000-0000-79c3-b36e-c4ac583134e4',
               leaseId: 'lease-tu_00000000-0000-79c3-b36e-c4ac583134e4',
               purpose: 'interrupt',
@@ -4684,14 +4710,14 @@ describe('Worker Harness resident AgentSessions', () => {
         throw failure;
       },
     }));
-    await f.open('as_00000000-0000-7668-ba13-2ec676e2ce87');
+    await f.open('launch_00000000-0000-7668-ba13-2ec676e2ce87');
     const start = f.start(
-      'as_00000000-0000-7668-ba13-2ec676e2ce87',
+      'launch_00000000-0000-7668-ba13-2ec676e2ce87',
       'tu_00000000-0000-752c-b4f4-9dede9370a5b'
     );
     await entered.promise;
     const interruption = f.send('turn.interrupt', {
-      ...f.selector('as_00000000-0000-7668-ba13-2ec676e2ce87'),
+      ...f.selector('launch_00000000-0000-7668-ba13-2ec676e2ce87'),
       turnId: 'tu_00000000-0000-752c-b4f4-9dede9370a5b',
       leaseId: 'lease-tu_00000000-0000-752c-b4f4-9dede9370a5b',
       purpose: 'interrupt',
@@ -4772,9 +4798,9 @@ describe('Worker Harness resident AgentSessions', () => {
       const f = harnessFixture({ integration });
       f.fake.script.push({ kind: 'hold' });
       try {
-        await f.open('as_00000000-0000-75b0-a387-3019b80ed6d1');
+        await f.open('launch_00000000-0000-75b0-a387-3019b80ed6d1');
         await f.start(
-          'as_00000000-0000-75b0-a387-3019b80ed6d1',
+          'launch_00000000-0000-75b0-a387-3019b80ed6d1',
           'tu_00000000-0000-7e49-8268-e35715b55d0c'
         );
         await started.promise;
@@ -4800,7 +4826,7 @@ describe('Worker Harness resident AgentSessions', () => {
         expect(heartbeats).toHaveLength(accepted);
         terminalSpy.mockRestore();
         clock.restore();
-        await f.settle('as_00000000-0000-75b0-a387-3019b80ed6d1');
+        await f.settle('launch_00000000-0000-75b0-a387-3019b80ed6d1');
       }
       expect(integration.finalStatuses.at(-1)?.body.status).toBe('completed');
       expect(f.fake.residents[0]?.interrupts).toBe(0);
@@ -4852,7 +4878,7 @@ describe('Worker Harness resident AgentSessions', () => {
         };
       });
       const f = harnessFixture({ integration });
-      const launchId = 'as_00000000-0000-75b0-a387-3019b80ed6d1';
+      const launchId = 'launch_00000000-0000-75b0-a387-3019b80ed6d1';
       const turnId = 'tu_00000000-0000-7e49-8268-e35715b55d0c';
       f.fake.script.push({ kind: 'hold' });
       try {
@@ -5037,7 +5063,7 @@ describe('Worker Harness resident AgentSessions', () => {
       const integration = fakeIntegration();
       const f = harnessFixture({ clock, integration });
       const live = observation();
-      const launchId = 'as_00000000-0000-75b0-a387-3019b80ed6d1';
+      const launchId = 'launch_00000000-0000-75b0-a387-3019b80ed6d1';
       const turnId = 'tu_00000000-0000-7e49-8268-e35715b55d0c';
       const tokens = f.startBody(launchId, turnId);
       const controlToken = tokens.workerControlToken;
@@ -5606,9 +5632,9 @@ describe('Worker Harness resident AgentSessions', () => {
     const f = harnessFixture({ integration });
     f.fake.script.push({ kind: 'hold' });
     try {
-      await f.open('as_00000000-0000-75b0-a387-3019b80ed6d1');
+      await f.open('launch_00000000-0000-75b0-a387-3019b80ed6d1');
       await f.start(
-        'as_00000000-0000-75b0-a387-3019b80ed6d1',
+        'launch_00000000-0000-75b0-a387-3019b80ed6d1',
         'tu_00000000-0000-7e49-8268-e35715b55d0c'
       );
       await started.promise;
@@ -5632,14 +5658,14 @@ describe('Worker Harness resident AgentSessions', () => {
       await clock.advance(10_250);
       cancellationStarted = true;
       await f.send('turn.interrupt', {
-        ...f.selector('as_00000000-0000-75b0-a387-3019b80ed6d1'),
+        ...f.selector('launch_00000000-0000-75b0-a387-3019b80ed6d1'),
         turnId: 'tu_00000000-0000-7e49-8268-e35715b55d0c',
         leaseId: 'lease-tu_00000000-0000-7e49-8268-e35715b55d0c',
         purpose: 'interrupt',
       });
       await cleared.promise;
       clock.restore();
-      await f.settle('as_00000000-0000-75b0-a387-3019b80ed6d1');
+      await f.settle('launch_00000000-0000-75b0-a387-3019b80ed6d1');
     }
     expect(attempts).toHaveLength(2);
     expect(attempts[1]).toBe(attempts[0]);
@@ -5721,9 +5747,9 @@ describe('Worker Harness resident AgentSessions', () => {
     }) satisfies WorkerControlFetch);
     const f = harnessFixture({ integration });
     try {
-      await f.open('as_00000000-0000-75b0-a387-3019b80ed6d1');
+      await f.open('launch_00000000-0000-75b0-a387-3019b80ed6d1');
       await f.start(
-        'as_00000000-0000-75b0-a387-3019b80ed6d1',
+        'launch_00000000-0000-75b0-a387-3019b80ed6d1',
         'tu_00000000-0000-7e49-8268-e35715b55d0c'
       );
       await draining.promise;
@@ -5758,7 +5784,7 @@ describe('Worker Harness resident AgentSessions', () => {
     } finally {
       release.resolve();
       clock.restore();
-      await f.settle('as_00000000-0000-75b0-a387-3019b80ed6d1');
+      await f.settle('launch_00000000-0000-75b0-a387-3019b80ed6d1');
     }
   });
 
@@ -5833,9 +5859,9 @@ describe('Worker Harness resident AgentSessions', () => {
       }) satisfies WorkerControlFetch);
       const f = harnessFixture({ integration });
       try {
-        await f.open('as_00000000-0000-75b0-a387-3019b80ed6d1');
+        await f.open('launch_00000000-0000-75b0-a387-3019b80ed6d1');
         await f.start(
-          'as_00000000-0000-75b0-a387-3019b80ed6d1',
+          'launch_00000000-0000-75b0-a387-3019b80ed6d1',
           'tu_00000000-0000-7e49-8268-e35715b55d0c'
         );
         await draining.promise;
@@ -5846,7 +5872,9 @@ describe('Worker Harness resident AgentSessions', () => {
         await clock.advance(0);
         expect(eventPending).toBe(true);
         expect(finalSequences).toHaveLength(0);
-        expect(integration.calls).not.toContain('clear:as_00000000-0000-75b0-a387-3019b80ed6d1');
+        expect(integration.calls).not.toContain(
+          'clear:launch_00000000-0000-75b0-a387-3019b80ed6d1'
+        );
         const before = heartbeats.length;
         await clock.advance(3200);
         expect(heartbeats.length).toBeGreaterThanOrEqual(before + 3);
@@ -5857,7 +5885,7 @@ describe('Worker Harness resident AgentSessions', () => {
         await cleared.promise;
         terminalSpy.mockRestore();
         clock.restore();
-        await f.settle('as_00000000-0000-75b0-a387-3019b80ed6d1');
+        await f.settle('launch_00000000-0000-75b0-a387-3019b80ed6d1');
       }
       const terminal = readFileSync(
         join(f.capturePath('tu_00000000-0000-7e49-8268-e35715b55d0c'), 'events.jsonl'),
@@ -5993,9 +6021,9 @@ describe('Worker Harness resident AgentSessions', () => {
       if (kind === 'heartbeat') f.fake.script.push({ kind: 'hold' });
       let start: ReturnType<typeof f.start> | undefined;
       try {
-        await f.open('as_00000000-0000-75b0-a387-3019b80ed6d1');
+        await f.open('launch_00000000-0000-75b0-a387-3019b80ed6d1');
         start = f.start(
-          'as_00000000-0000-75b0-a387-3019b80ed6d1',
+          'launch_00000000-0000-75b0-a387-3019b80ed6d1',
           'tu_00000000-0000-7e49-8268-e35715b55d0c'
         );
         if (kind === 'readiness') {
@@ -6023,7 +6051,9 @@ describe('Worker Harness resident AgentSessions', () => {
           await clock.advance(0);
         }
         expect(requestSettled).toBe(false);
-        expect(integration.calls).not.toContain('clear:as_00000000-0000-75b0-a387-3019b80ed6d1');
+        expect(integration.calls).not.toContain(
+          'clear:launch_00000000-0000-75b0-a387-3019b80ed6d1'
+        );
       } finally {
         rejectEvent.resolve();
         releaseJoin.resolve();
@@ -6034,7 +6064,7 @@ describe('Worker Harness resident AgentSessions', () => {
         finalSpy.mockRestore();
         terminalSpy.mockRestore();
         clock.restore();
-        await f.settle('as_00000000-0000-75b0-a387-3019b80ed6d1');
+        await f.settle('launch_00000000-0000-75b0-a387-3019b80ed6d1');
       }
       expect(requestSettled).toBe(true);
     }
@@ -6062,14 +6092,14 @@ describe('Worker Harness resident AgentSessions', () => {
       return 0;
     });
     const f = harnessFixture({ integration });
-    await f.open('as_00000000-0000-75b0-a387-3019b80ed6d1');
+    await f.open('launch_00000000-0000-75b0-a387-3019b80ed6d1');
     expect(
       await f.start(
-        'as_00000000-0000-75b0-a387-3019b80ed6d1',
+        'launch_00000000-0000-75b0-a387-3019b80ed6d1',
         'tu_00000000-0000-7e49-8268-e35715b55d0c'
       )
     ).toMatchObject({ disposition: 'succeeded' });
-    await f.settle('as_00000000-0000-75b0-a387-3019b80ed6d1');
+    await f.settle('launch_00000000-0000-75b0-a387-3019b80ed6d1');
     const events = readFileSync(
       join(f.capturePath('tu_00000000-0000-7e49-8268-e35715b55d0c'), 'events.jsonl'),
       'utf8'
@@ -6087,17 +6117,17 @@ describe('Worker Harness resident AgentSessions', () => {
 
   it('keeps a Turn whose native stop was not proved and fences its binding', async () => {
     const f = harnessFixture({ integration: fakeIntegration({ readyAppendStatus: 409 }) });
-    await f.open('as_00000000-0000-75b0-a387-3019b80ed6d1');
+    await f.open('launch_00000000-0000-75b0-a387-3019b80ed6d1');
     f.fake.script.push({ kind: 'stuck' });
     expect(
       await f.start(
-        'as_00000000-0000-75b0-a387-3019b80ed6d1',
+        'launch_00000000-0000-75b0-a387-3019b80ed6d1',
         'tu_00000000-0000-7e49-8268-e35715b55d0c'
       )
     ).toMatchObject({ disposition: 'succeeded' });
     await vi.waitFor(async () => {
       expect(
-        await f.send('session.inspect', f.selector('as_00000000-0000-75b0-a387-3019b80ed6d1'))
+        await f.send('session.inspect', f.selector('launch_00000000-0000-75b0-a387-3019b80ed6d1'))
       ).toMatchObject({
         body: { cleanupState: 'unknown', state: 'failed' },
       });
@@ -6105,14 +6135,14 @@ describe('Worker Harness resident AgentSessions', () => {
     expect(f.fake.residents[0]?.interrupts).toBe(1);
     expect(
       await f.start(
-        'as_00000000-0000-75b0-a387-3019b80ed6d1',
+        'launch_00000000-0000-75b0-a387-3019b80ed6d1',
         'tu_00000000-0000-7fe3-9c5f-b9c81a62a0b4'
       )
     ).toEqual(
       expect.objectContaining({ body: { reasonCode: 'conflict' }, disposition: 'refused' })
     );
     expect(
-      await f.send('session.close', f.selector('as_00000000-0000-75b0-a387-3019b80ed6d1'))
+      await f.send('session.close', f.selector('launch_00000000-0000-75b0-a387-3019b80ed6d1'))
     ).toEqual(
       expect.objectContaining({ body: { reasonCode: 'cleanup_required' }, disposition: 'refused' })
     );
@@ -6124,11 +6154,11 @@ describe('Worker Harness resident AgentSessions', () => {
 
   it.each([false, true])('handles rejected settlement with stop proof %s', async (stopProved) => {
     const f = harnessFixture();
-    await f.open('as_00000000-0000-75b0-a387-3019b80ed6d1');
+    await f.open('launch_00000000-0000-75b0-a387-3019b80ed6d1');
     f.fake.script.push({ kind: 'reject-settlement', stopProved });
     expect(
       await f.start(
-        'as_00000000-0000-75b0-a387-3019b80ed6d1',
+        'launch_00000000-0000-75b0-a387-3019b80ed6d1',
         'tu_00000000-0000-7e49-8268-e35715b55d0c'
       )
     ).toMatchObject({ disposition: 'succeeded' });
@@ -6136,7 +6166,7 @@ describe('Worker Harness resident AgentSessions', () => {
     // Interrupt invocation precedes asynchronous input cleanup; await the owned outcome.
     await vi.waitFor(async () => {
       expect(
-        await f.send('session.inspect', f.selector('as_00000000-0000-75b0-a387-3019b80ed6d1'))
+        await f.send('session.inspect', f.selector('launch_00000000-0000-75b0-a387-3019b80ed6d1'))
       ).toMatchObject({
         body: stopProved
           ? { cleanupState: 'clean', state: 'open' }
@@ -6156,12 +6186,12 @@ describe('Worker Harness resident AgentSessions', () => {
     if (!stopProved) {
       expect(
         await f.start(
-          'as_00000000-0000-75b0-a387-3019b80ed6d1',
+          'launch_00000000-0000-75b0-a387-3019b80ed6d1',
           'tu_00000000-0000-7fe3-9c5f-b9c81a62a0b4'
         )
       ).toMatchObject({ disposition: 'refused' });
       expect(
-        await f.send('session.close', f.selector('as_00000000-0000-75b0-a387-3019b80ed6d1'))
+        await f.send('session.close', f.selector('launch_00000000-0000-75b0-a387-3019b80ed6d1'))
       ).toMatchObject({
         body: { reasonCode: 'cleanup_required' },
         disposition: 'refused',
@@ -6173,17 +6203,17 @@ describe('Worker Harness resident AgentSessions', () => {
     'keeps native %s when interrupt races settlement',
     async (status) => {
       const f = harnessFixture({ adapter: fakeAdapter({ readyAtOpen: true }) });
-      await f.open('as_00000000-0000-75b0-a387-3019b80ed6d1');
+      await f.open('launch_00000000-0000-75b0-a387-3019b80ed6d1');
       f.fake.script.push({ kind: 'interrupt-race', status });
       expect(
         await f.start(
-          'as_00000000-0000-75b0-a387-3019b80ed6d1',
+          'launch_00000000-0000-75b0-a387-3019b80ed6d1',
           'tu_00000000-0000-7e49-8268-e35715b55d0c'
         )
       ).toMatchObject({ disposition: 'succeeded' });
       expect(
         await f.send('turn.interrupt', {
-          ...f.selector('as_00000000-0000-75b0-a387-3019b80ed6d1'),
+          ...f.selector('launch_00000000-0000-75b0-a387-3019b80ed6d1'),
           leaseId: 'lease-tu_00000000-0000-7e49-8268-e35715b55d0c',
           purpose: 'interrupt',
           turnId: 'tu_00000000-0000-7e49-8268-e35715b55d0c',
@@ -6195,15 +6225,15 @@ describe('Worker Harness resident AgentSessions', () => {
 
   it('refuses an interrupt whose native stop was not proved', async () => {
     const f = harnessFixture();
-    await f.open('as_00000000-0000-75b0-a387-3019b80ed6d1');
+    await f.open('launch_00000000-0000-75b0-a387-3019b80ed6d1');
     f.fake.script.push({ kind: 'stuck' });
     await f.start(
-      'as_00000000-0000-75b0-a387-3019b80ed6d1',
+      'launch_00000000-0000-75b0-a387-3019b80ed6d1',
       'tu_00000000-0000-7e49-8268-e35715b55d0c'
     );
     expect(
       await f.send('turn.interrupt', {
-        ...f.selector('as_00000000-0000-75b0-a387-3019b80ed6d1'),
+        ...f.selector('launch_00000000-0000-75b0-a387-3019b80ed6d1'),
         leaseId: 'lease-tu_00000000-0000-7e49-8268-e35715b55d0c',
         purpose: 'interrupt',
         turnId: 'tu_00000000-0000-7e49-8268-e35715b55d0c',
@@ -6212,7 +6242,7 @@ describe('Worker Harness resident AgentSessions', () => {
       expect.objectContaining({ body: { reasonCode: 'cleanup_required' }, disposition: 'refused' })
     );
     expect(
-      await f.send('session.inspect', f.selector('as_00000000-0000-75b0-a387-3019b80ed6d1'))
+      await f.send('session.inspect', f.selector('launch_00000000-0000-75b0-a387-3019b80ed6d1'))
     ).toMatchObject({
       body: { cleanupState: 'unknown', state: 'failed' },
     });
@@ -6222,14 +6252,14 @@ describe('Worker Harness resident AgentSessions', () => {
   it('keeps one current binding per Thread across Harness instances and fixes the adapter', async () => {
     const one = harnessFixture();
     const two = harnessFixture({ root: one.root });
-    expect(await one.open('as_00000000-0000-75b0-a387-3019b80ed6d1')).toMatchObject({
+    expect(await one.open('launch_00000000-0000-75b0-a387-3019b80ed6d1')).toMatchObject({
       disposition: 'succeeded',
     });
-    expect(await two.open('as_00000000-0000-7f1d-8ec1-f695d6b796c3')).toEqual(
+    expect(await two.open('launch_00000000-0000-7f1d-8ec1-f695d6b796c3')).toEqual(
       expect.objectContaining({ body: { reasonCode: 'conflict' }, disposition: 'refused' })
     );
     expect(
-      await one.open('as_00000000-0000-75b0-a387-3019b80ed6d1', {
+      await one.open('launch_00000000-0000-75b0-a387-3019b80ed6d1', {
         threadId: 'th_00000000-0000-779e-b7fd-63d275d430ba',
       })
     ).toEqual(
@@ -6239,7 +6269,7 @@ describe('Worker Harness resident AgentSessions', () => {
       await one.send('session.open', {
         bindingCompatibilityKey: DIGEST,
         adapterId: 'other',
-        launchId: 'as_00000000-0000-7c0f-8cd6-40b7b6b21d7a',
+        launchId: 'launch_00000000-0000-7c0f-8cd6-40b7b6b21d7a',
         harnessHandleId: 'binding-as-x',
         capabilityLoopbackCredential: credential('cx'),
         effectiveSetupGeneration: 1,
@@ -6252,57 +6282,57 @@ describe('Worker Harness resident AgentSessions', () => {
     expect(
       await one.open('as.dotted', { threadId: 'th_00000000-0000-7b13-a4f5-571fcecd2dda' })
     ).toEqual(expect.objectContaining({ body: { reasonCode: 'unsupported' } }));
-    await one.send('session.close', one.selector('as_00000000-0000-75b0-a387-3019b80ed6d1'));
-    expect(await two.open('as_00000000-0000-7f1d-8ec1-f695d6b796c3')).toMatchObject({
+    await one.send('session.close', one.selector('launch_00000000-0000-75b0-a387-3019b80ed6d1'));
+    expect(await two.open('launch_00000000-0000-7f1d-8ec1-f695d6b796c3')).toMatchObject({
       disposition: 'succeeded',
     });
-    await two.send('session.close', two.selector('as_00000000-0000-7f1d-8ec1-f695d6b796c3'));
+    await two.send('session.close', two.selector('launch_00000000-0000-7f1d-8ec1-f695d6b796c3'));
   });
 
   it('keeps a binding whose runtime created a ready handle at open after a failed first Turn', async () => {
     const f = harnessFixture({ adapter: fakeAdapter({ readyAtOpen: true }) });
-    const digest = sha256('reference-as_00000000-0000-75b0-a387-3019b80ed6d1');
-    expect(await f.open('as_00000000-0000-75b0-a387-3019b80ed6d1')).toMatchObject({
+    const digest = sha256('reference-launch_00000000-0000-75b0-a387-3019b80ed6d1');
+    expect(await f.open('launch_00000000-0000-75b0-a387-3019b80ed6d1')).toMatchObject({
       body: { nativeHandleDigest: digest, nativeHandleState: 'ready', state: 'open' },
     });
     f.fake.script.push({ kind: 'fail' });
     expect(
       await f.start(
-        'as_00000000-0000-75b0-a387-3019b80ed6d1',
+        'launch_00000000-0000-75b0-a387-3019b80ed6d1',
         'tu_00000000-0000-7e49-8268-e35715b55d0c'
       )
     ).toMatchObject({ disposition: 'succeeded' });
-    await f.settle('as_00000000-0000-75b0-a387-3019b80ed6d1');
+    await f.settle('launch_00000000-0000-75b0-a387-3019b80ed6d1');
     expect(
-      await f.send('session.inspect', f.selector('as_00000000-0000-75b0-a387-3019b80ed6d1'))
+      await f.send('session.inspect', f.selector('launch_00000000-0000-75b0-a387-3019b80ed6d1'))
     ).toMatchObject({
       body: { nativeHandleDigest: digest, nativeHandleState: 'ready', state: 'open' },
     });
     expect(
       await f.start(
-        'as_00000000-0000-75b0-a387-3019b80ed6d1',
+        'launch_00000000-0000-75b0-a387-3019b80ed6d1',
         'tu_00000000-0000-7fe3-9c5f-b9c81a62a0b4'
       )
     ).toMatchObject({ disposition: 'succeeded' });
-    await f.settle('as_00000000-0000-75b0-a387-3019b80ed6d1');
-    await f.send('session.close', f.selector('as_00000000-0000-75b0-a387-3019b80ed6d1'));
+    await f.settle('launch_00000000-0000-75b0-a387-3019b80ed6d1');
+    await f.send('session.close', f.selector('launch_00000000-0000-75b0-a387-3019b80ed6d1'));
   });
 
   it('fences a binding whose first Turn did not complete', async () => {
     for (const outcome of ['fail', 'interrupt'] as const) {
       const f = harnessFixture();
-      await f.open('as_00000000-0000-75b0-a387-3019b80ed6d1');
+      await f.open('launch_00000000-0000-75b0-a387-3019b80ed6d1');
       if (outcome === 'interrupt') {
         f.fake.script.push({ kind: 'hold' });
         expect(
           await f.start(
-            'as_00000000-0000-75b0-a387-3019b80ed6d1',
+            'launch_00000000-0000-75b0-a387-3019b80ed6d1',
             'tu_00000000-0000-7e49-8268-e35715b55d0c'
           )
         ).toMatchObject({ disposition: 'succeeded' });
         expect(
           await f.send('turn.interrupt', {
-            ...f.selector('as_00000000-0000-75b0-a387-3019b80ed6d1'),
+            ...f.selector('launch_00000000-0000-75b0-a387-3019b80ed6d1'),
             leaseId: 'lease-tu_00000000-0000-7e49-8268-e35715b55d0c',
             purpose: 'interrupt',
             turnId: 'tu_00000000-0000-7e49-8268-e35715b55d0c',
@@ -6311,29 +6341,31 @@ describe('Worker Harness resident AgentSessions', () => {
       } else {
         f.fake.script.push({ kind: outcome });
         const started = await f.start(
-          'as_00000000-0000-75b0-a387-3019b80ed6d1',
+          'launch_00000000-0000-75b0-a387-3019b80ed6d1',
           'tu_00000000-0000-7e49-8268-e35715b55d0c'
         );
         expect(started.disposition).toBe('succeeded');
-        await f.settle('as_00000000-0000-75b0-a387-3019b80ed6d1');
+        await f.settle('launch_00000000-0000-75b0-a387-3019b80ed6d1');
       }
       expect(
-        await f.send('session.inspect', f.selector('as_00000000-0000-75b0-a387-3019b80ed6d1'))
+        await f.send('session.inspect', f.selector('launch_00000000-0000-75b0-a387-3019b80ed6d1'))
       ).toMatchObject({
         body: { nativeHandleDigest: null, nativeHandleState: 'pending' },
       });
       expect(
         await f.start(
-          'as_00000000-0000-75b0-a387-3019b80ed6d1',
+          'launch_00000000-0000-75b0-a387-3019b80ed6d1',
           'tu_00000000-0000-7fe3-9c5f-b9c81a62a0b4'
         ),
         outcome
       ).toEqual(
         expect.objectContaining({ body: { reasonCode: 'conflict' }, disposition: 'refused' })
       );
-      expect(existsSync(f.referencePath('as_00000000-0000-75b0-a387-3019b80ed6d1'))).toBe(false);
+      expect(existsSync(f.referencePath('launch_00000000-0000-75b0-a387-3019b80ed6d1'))).toBe(
+        false
+      );
       expect(
-        await f.send('session.close', f.selector('as_00000000-0000-75b0-a387-3019b80ed6d1'))
+        await f.send('session.close', f.selector('launch_00000000-0000-75b0-a387-3019b80ed6d1'))
       ).toMatchObject({
         disposition: 'succeeded',
       });
@@ -6342,7 +6374,7 @@ describe('Worker Harness resident AgentSessions', () => {
 
   it('carries a safe rename warning from the original Codex preparation collision', async () => {
     const f = harnessFixture({ adapterId: 'codex' });
-    const sessionId = 'as_00000000-0000-75b0-a387-3019b80ed6d1';
+    const sessionId = 'launch_00000000-0000-75b0-a387-3019b80ed6d1';
     const turnId = 'tu_00000000-0000-7e49-8268-e35715b55d0c';
     const authoredId = 'openkit-work';
     const secret = credential(`capability-${sessionId}`);
@@ -6410,7 +6442,7 @@ describe('Worker Harness resident AgentSessions', () => {
     'does not copy generic adapter diagnostics into a %s refusal',
     async (adapterId) => {
       const f = harnessFixture({ adapterId });
-      const sessionId = 'as_00000000-0000-75b0-a387-3019b80ed6d1';
+      const sessionId = 'launch_00000000-0000-75b0-a387-3019b80ed6d1';
       await f.open(sessionId);
       f.fake.script.push({
         kind: 'reject',
@@ -6431,11 +6463,11 @@ describe('Worker Harness resident AgentSessions', () => {
 
   it('keeps a pending binding non-reusable after a refused first native Turn', async () => {
     const f = harnessFixture();
-    await f.open('as_00000000-0000-75b0-a387-3019b80ed6d1');
+    await f.open('launch_00000000-0000-75b0-a387-3019b80ed6d1');
     f.fake.script.push({ kind: 'reject' });
     expect(
       await f.start(
-        'as_00000000-0000-75b0-a387-3019b80ed6d1',
+        'launch_00000000-0000-75b0-a387-3019b80ed6d1',
         'tu_00000000-0000-7e49-8268-e35715b55d0c'
       )
     ).toMatchObject({
@@ -6445,9 +6477,9 @@ describe('Worker Harness resident AgentSessions', () => {
       },
       disposition: 'refused',
     });
-    await f.settle('as_00000000-0000-75b0-a387-3019b80ed6d1');
+    await f.settle('launch_00000000-0000-75b0-a387-3019b80ed6d1');
     expect(
-      await f.send('session.inspect', f.selector('as_00000000-0000-75b0-a387-3019b80ed6d1'))
+      await f.send('session.inspect', f.selector('launch_00000000-0000-75b0-a387-3019b80ed6d1'))
     ).toMatchObject({
       body: {
         childState: 'running',
@@ -6463,11 +6495,11 @@ describe('Worker Harness resident AgentSessions', () => {
         (status) => status.lineage.turnId === 'tu_00000000-0000-7e49-8268-e35715b55d0c'
       )
     ).toMatchObject({ body: { status: 'failed' } });
-    expect(f.integration.calls).toContain('clear:as_00000000-0000-75b0-a387-3019b80ed6d1');
-    expect(existsSync(f.packagePath('as_00000000-0000-75b0-a387-3019b80ed6d1'))).toBe(false);
+    expect(f.integration.calls).toContain('clear:launch_00000000-0000-75b0-a387-3019b80ed6d1');
+    expect(existsSync(f.packagePath('launch_00000000-0000-75b0-a387-3019b80ed6d1'))).toBe(false);
     expect(
       await f.start(
-        'as_00000000-0000-75b0-a387-3019b80ed6d1',
+        'launch_00000000-0000-75b0-a387-3019b80ed6d1',
         'tu_00000000-0000-7fe3-9c5f-b9c81a62a0b4'
       )
     ).toMatchObject({
@@ -6475,7 +6507,7 @@ describe('Worker Harness resident AgentSessions', () => {
       disposition: 'refused',
     });
     expect(
-      await f.send('session.close', f.selector('as_00000000-0000-75b0-a387-3019b80ed6d1'))
+      await f.send('session.close', f.selector('launch_00000000-0000-75b0-a387-3019b80ed6d1'))
     ).toMatchObject({
       body: { state: 'closed', privateState: 'absent' },
       disposition: 'succeeded',
@@ -6488,13 +6520,13 @@ describe('Worker Harness resident AgentSessions', () => {
   it('retains a bounded redacted first-Turn refusal cause in final-status diagnostics', async () => {
     const f = harnessFixture();
     const runtimeSecret = 'private-vault-value';
-    await f.open('as_00000000-0000-75b0-a387-3019b80ed6d1', {
+    await f.open('launch_00000000-0000-75b0-a387-3019b80ed6d1', {
       runtimeEnvironment: { FIXTURE_SECRET: runtimeSecret },
     });
     const secrets = [
       runtimeSecret,
-      credential('inference-as_00000000-0000-75b0-a387-3019b80ed6d1'),
-      credential('capability-as_00000000-0000-75b0-a387-3019b80ed6d1'),
+      credential('inference-launch_00000000-0000-75b0-a387-3019b80ed6d1'),
+      credential('capability-launch_00000000-0000-75b0-a387-3019b80ed6d1'),
       credential('control-token-tu_00000000-0000-7e49-8268-e35715b55d0c'),
       credential('inference-token-tu_00000000-0000-7e49-8268-e35715b55d0c'),
       credential('capability-token-tu_00000000-0000-7e49-8268-e35715b55d0c'),
@@ -6502,7 +6534,7 @@ describe('Worker Harness resident AgentSessions', () => {
     const prefix = `Codex setup rejected: ${secrets.join(' ')} Authorization: Bearer unknown-bearer api_key=unknown-key ghp_unknown`;
     f.fake.script.push({ kind: 'reject', error: new Error(`${prefix} ${'界'.repeat(20_000)}`) });
     const result = await f.start(
-      'as_00000000-0000-75b0-a387-3019b80ed6d1',
+      'launch_00000000-0000-75b0-a387-3019b80ed6d1',
       'tu_00000000-0000-7e49-8268-e35715b55d0c',
       { runtimeEnvNames: ['FIXTURE_SECRET'] }
     );
@@ -6515,7 +6547,7 @@ describe('Worker Harness resident AgentSessions', () => {
     });
     expect(Object.keys(result.body).sort()).toEqual(['reasonCode', 'startupFailure']);
     expect(result.body.startupFailure).toEqual({ stage: 'native_spawn', reason: 'failed' });
-    await f.settle('as_00000000-0000-75b0-a387-3019b80ed6d1');
+    await f.settle('launch_00000000-0000-75b0-a387-3019b80ed6d1');
     const final = f.integration.finalStatuses.find(
       (status) => status.lineage.turnId === 'tu_00000000-0000-7e49-8268-e35715b55d0c'
     );
@@ -6538,25 +6570,25 @@ describe('Worker Harness resident AgentSessions', () => {
       ).not.toContain(secret);
     }
     expect(diagnostic).toContain('[redacted]');
-    await f.send('session.close', f.selector('as_00000000-0000-75b0-a387-3019b80ed6d1'));
+    await f.send('session.close', f.selector('launch_00000000-0000-75b0-a387-3019b80ed6d1'));
   });
 
   it('keeps an established binding usable and resumable after a refused later native Turn', async () => {
     const f = harnessFixture();
-    await f.open('as_00000000-0000-75b0-a387-3019b80ed6d1');
+    await f.open('launch_00000000-0000-75b0-a387-3019b80ed6d1');
     expect(
       await f.start(
-        'as_00000000-0000-75b0-a387-3019b80ed6d1',
+        'launch_00000000-0000-75b0-a387-3019b80ed6d1',
         'tu_00000000-0000-7f5a-8ae5-f5fe10d8fa6b'
       )
     ).toMatchObject({ disposition: 'succeeded' });
-    await f.settle('as_00000000-0000-75b0-a387-3019b80ed6d1');
-    const digest = sha256('reference-as_00000000-0000-75b0-a387-3019b80ed6d1');
+    await f.settle('launch_00000000-0000-75b0-a387-3019b80ed6d1');
+    const digest = sha256('reference-launch_00000000-0000-75b0-a387-3019b80ed6d1');
     const before = f.fake.residents[0]?.turns.length ?? 0;
     f.fake.script.push({ kind: 'reject' });
     expect(
       await f.start(
-        'as_00000000-0000-75b0-a387-3019b80ed6d1',
+        'launch_00000000-0000-75b0-a387-3019b80ed6d1',
         'tu_00000000-0000-7eb4-95e8-3f9483ed62e1'
       )
     ).toMatchObject({
@@ -6566,11 +6598,11 @@ describe('Worker Harness resident AgentSessions', () => {
       },
       disposition: 'refused',
     });
-    await f.settle('as_00000000-0000-75b0-a387-3019b80ed6d1');
+    await f.settle('launch_00000000-0000-75b0-a387-3019b80ed6d1');
     expect(f.fake.residents[0]?.turns).toHaveLength(before);
     expect(f.fake.residents[0]?.interrupts).toBe(0);
     expect(
-      await f.send('session.inspect', f.selector('as_00000000-0000-75b0-a387-3019b80ed6d1'))
+      await f.send('session.inspect', f.selector('launch_00000000-0000-75b0-a387-3019b80ed6d1'))
     ).toMatchObject({
       body: {
         childState: 'running',
@@ -6580,9 +6612,9 @@ describe('Worker Harness resident AgentSessions', () => {
         state: 'open',
       },
     });
-    expect(f.integration.calls.at(-1)).toBe('clear:as_00000000-0000-75b0-a387-3019b80ed6d1');
-    expect(existsSync(f.packagePath('as_00000000-0000-75b0-a387-3019b80ed6d1'))).toBe(false);
-    expect(existsSync(f.contextRoot('as_00000000-0000-75b0-a387-3019b80ed6d1'))).toBe(false);
+    expect(f.integration.calls.at(-1)).toBe('clear:launch_00000000-0000-75b0-a387-3019b80ed6d1');
+    expect(existsSync(f.packagePath('launch_00000000-0000-75b0-a387-3019b80ed6d1'))).toBe(false);
+    expect(existsSync(f.contextRoot('launch_00000000-0000-75b0-a387-3019b80ed6d1'))).toBe(false);
     expect(
       f.integration.finalStatuses.find(
         (status) => status.lineage.turnId === 'tu_00000000-0000-7eb4-95e8-3f9483ed62e1'
@@ -6591,58 +6623,58 @@ describe('Worker Harness resident AgentSessions', () => {
     // The next original-supply Turn requires free occupancy and an undrained Harness.
     expect(
       await f.start(
-        'as_00000000-0000-75b0-a387-3019b80ed6d1',
+        'launch_00000000-0000-75b0-a387-3019b80ed6d1',
         'tu_00000000-0000-7ebd-a7b3-908bd37e11b9'
       )
     ).toMatchObject({ disposition: 'succeeded' });
-    await f.settle('as_00000000-0000-75b0-a387-3019b80ed6d1');
+    await f.settle('launch_00000000-0000-75b0-a387-3019b80ed6d1');
     expect(
       f.integration.finalStatuses.find(
         (status) => status.lineage.turnId === 'tu_00000000-0000-7ebd-a7b3-908bd37e11b9'
       )
     ).toMatchObject({ body: { status: 'completed' } });
     expect(
-      await f.send('session.close', f.selector('as_00000000-0000-75b0-a387-3019b80ed6d1'))
+      await f.send('session.close', f.selector('launch_00000000-0000-75b0-a387-3019b80ed6d1'))
     ).toMatchObject({
       body: { state: 'closed', privateState: 'absent' },
       disposition: 'succeeded',
     });
-    expect(readFileSync(f.referencePath('as_00000000-0000-75b0-a387-3019b80ed6d1'), 'utf8')).toBe(
-      'reference-as_00000000-0000-75b0-a387-3019b80ed6d1'
-    );
     expect(
-      await f.open('as_00000000-0000-7f1d-8ec1-f695d6b796c3', {
-        resume: { locator: 'as_00000000-0000-75b0-a387-3019b80ed6d1', digest },
+      readFileSync(f.referencePath('launch_00000000-0000-75b0-a387-3019b80ed6d1'), 'utf8')
+    ).toBe('reference-launch_00000000-0000-75b0-a387-3019b80ed6d1');
+    expect(
+      await f.open('launch_00000000-0000-7f1d-8ec1-f695d6b796c3', {
+        resume: { locator: 'launch_00000000-0000-75b0-a387-3019b80ed6d1', digest },
       })
     ).toMatchObject({
       disposition: 'succeeded',
       body: { nativeHandleState: 'ready', nativeHandleDigest: digest },
     });
     expect(f.fake.residents[1]?.input.resumeReference).toEqual(
-      new Uint8Array(Buffer.from('reference-as_00000000-0000-75b0-a387-3019b80ed6d1'))
+      new Uint8Array(Buffer.from('reference-launch_00000000-0000-75b0-a387-3019b80ed6d1'))
     );
     expect(
       await f.start(
-        'as_00000000-0000-7f1d-8ec1-f695d6b796c3',
+        'launch_00000000-0000-7f1d-8ec1-f695d6b796c3',
         'tu_00000000-0000-74f0-ab64-2b4dad2c8904'
       )
     ).toMatchObject({ disposition: 'succeeded' });
-    await f.settle('as_00000000-0000-7f1d-8ec1-f695d6b796c3');
+    await f.settle('launch_00000000-0000-7f1d-8ec1-f695d6b796c3');
     expect(
       f.integration.finalStatuses.find(
         (status) => status.lineage.turnId === 'tu_00000000-0000-74f0-ab64-2b4dad2c8904'
       )
     ).toMatchObject({ body: { status: 'completed' } });
     expect(
-      await f.send('session.inspect', f.selector('as_00000000-0000-7f1d-8ec1-f695d6b796c3'))
+      await f.send('session.inspect', f.selector('launch_00000000-0000-7f1d-8ec1-f695d6b796c3'))
     ).toMatchObject({
       body: { cleanupState: 'clean', nativeHandleState: 'ready', nativeHandleDigest: digest },
     });
-    expect(readFileSync(f.referencePath('as_00000000-0000-7f1d-8ec1-f695d6b796c3'), 'utf8')).toBe(
-      'reference-as_00000000-0000-75b0-a387-3019b80ed6d1'
-    );
     expect(
-      await f.send('session.close', f.selector('as_00000000-0000-7f1d-8ec1-f695d6b796c3'))
+      readFileSync(f.referencePath('launch_00000000-0000-7f1d-8ec1-f695d6b796c3'), 'utf8')
+    ).toBe('reference-launch_00000000-0000-75b0-a387-3019b80ed6d1');
+    expect(
+      await f.send('session.close', f.selector('launch_00000000-0000-7f1d-8ec1-f695d6b796c3'))
     ).toMatchObject({
       disposition: 'succeeded',
     });
@@ -6653,22 +6685,22 @@ describe('Worker Harness resident AgentSessions', () => {
 
   it('interrupts only the exact active Turn, answers after it settled, and keeps the binding', async () => {
     const f = harnessFixture();
-    await f.open('as_00000000-0000-75b0-a387-3019b80ed6d1');
+    await f.open('launch_00000000-0000-75b0-a387-3019b80ed6d1');
     await f.start(
-      'as_00000000-0000-75b0-a387-3019b80ed6d1',
+      'launch_00000000-0000-75b0-a387-3019b80ed6d1',
       'tu_00000000-0000-7e49-8268-e35715b55d0c'
     );
-    await f.settle('as_00000000-0000-75b0-a387-3019b80ed6d1');
+    await f.settle('launch_00000000-0000-75b0-a387-3019b80ed6d1');
     f.fake.script.push({ kind: 'hold' });
     expect(
       await f.start(
-        'as_00000000-0000-75b0-a387-3019b80ed6d1',
+        'launch_00000000-0000-75b0-a387-3019b80ed6d1',
         'tu_00000000-0000-7fe3-9c5f-b9c81a62a0b4'
       )
     ).toMatchObject({ disposition: 'succeeded' });
     const interrupt = (turnId: string, leaseId: string) =>
       f.send('turn.interrupt', {
-        ...f.selector('as_00000000-0000-75b0-a387-3019b80ed6d1'),
+        ...f.selector('launch_00000000-0000-75b0-a387-3019b80ed6d1'),
         leaseId,
         purpose: 'interrupt',
         turnId,
@@ -6676,18 +6708,18 @@ describe('Worker Harness resident AgentSessions', () => {
 
     expect(
       await f.start(
-        'as_00000000-0000-75b0-a387-3019b80ed6d1',
+        'launch_00000000-0000-75b0-a387-3019b80ed6d1',
         'tu_00000000-0000-701a-ab45-3210b32e0cff'
       )
     ).toMatchObject({
       disposition: 'refused',
-      body: { reasonCode: 'busy', exhaustedBound: 'agentSession.activeTurn' },
+      body: { reasonCode: 'busy', exhaustedBound: 'harnessHandle.activeTurn' },
     });
     expect(
-      await f.send('session.close', f.selector('as_00000000-0000-75b0-a387-3019b80ed6d1'))
+      await f.send('session.close', f.selector('launch_00000000-0000-75b0-a387-3019b80ed6d1'))
     ).toMatchObject({
       disposition: 'refused',
-      body: { reasonCode: 'busy', exhaustedBound: 'agentSession.activeTurn' },
+      body: { reasonCode: 'busy', exhaustedBound: 'harnessHandle.activeTurn' },
     });
     expect(await interrupt('tu_00000000-0000-7fe3-9c5f-b9c81a62a0b4', 'lease-other')).toEqual(
       expect.objectContaining({ disposition: 'refused', body: { reasonCode: 'conflict' } })
@@ -6723,31 +6755,31 @@ describe('Worker Harness resident AgentSessions', () => {
     ).toEqual(expect.objectContaining({ body: { reasonCode: 'stale' } }));
     expect(
       await f.start(
-        'as_00000000-0000-75b0-a387-3019b80ed6d1',
+        'launch_00000000-0000-75b0-a387-3019b80ed6d1',
         'tu_00000000-0000-701a-ab45-3210b32e0cff'
       )
     ).toMatchObject({
       body: {
-        nativeHandleDigest: sha256('reference-as_00000000-0000-75b0-a387-3019b80ed6d1'),
+        nativeHandleDigest: sha256('reference-launch_00000000-0000-75b0-a387-3019b80ed6d1'),
         nativeHandleState: 'ready',
       },
       disposition: 'succeeded',
     });
-    await f.settle('as_00000000-0000-75b0-a387-3019b80ed6d1');
+    await f.settle('launch_00000000-0000-75b0-a387-3019b80ed6d1');
     expect(f.integration.finalStatuses.at(-1)).toMatchObject({ body: { status: 'completed' } });
   });
 
   it('drains by refusing new work while existing bindings still close', async () => {
     const f = harnessFixture();
-    await f.open('as_00000000-0000-75b0-a387-3019b80ed6d1');
+    await f.open('launch_00000000-0000-75b0-a387-3019b80ed6d1');
     await f.start(
-      'as_00000000-0000-75b0-a387-3019b80ed6d1',
+      'launch_00000000-0000-75b0-a387-3019b80ed6d1',
       'tu_00000000-0000-7e49-8268-e35715b55d0c'
     );
-    await f.settle('as_00000000-0000-75b0-a387-3019b80ed6d1');
+    await f.settle('launch_00000000-0000-75b0-a387-3019b80ed6d1');
     f.fake.script.push({ kind: 'hold' });
     await f.start(
-      'as_00000000-0000-75b0-a387-3019b80ed6d1',
+      'launch_00000000-0000-75b0-a387-3019b80ed6d1',
       'tu_00000000-0000-7fe3-9c5f-b9c81a62a0b4'
     );
     expect(await f.send('harness.drain', {})).toMatchObject({
@@ -6755,21 +6787,21 @@ describe('Worker Harness resident AgentSessions', () => {
       disposition: 'succeeded',
     });
     expect(
-      await f.open('as_00000000-0000-7f1d-8ec1-f695d6b796c3', {
+      await f.open('launch_00000000-0000-7f1d-8ec1-f695d6b796c3', {
         threadId: 'th_00000000-0000-779e-b7fd-63d275d430ba',
       })
     ).toEqual(
       expect.objectContaining({ body: { reasonCode: 'busy', exhaustedBound: 'harness.draining' } })
     );
     await f.send('turn.interrupt', {
-      ...f.selector('as_00000000-0000-75b0-a387-3019b80ed6d1'),
+      ...f.selector('launch_00000000-0000-75b0-a387-3019b80ed6d1'),
       leaseId: 'lease-tu_00000000-0000-7fe3-9c5f-b9c81a62a0b4',
       purpose: 'interrupt',
       turnId: 'tu_00000000-0000-7fe3-9c5f-b9c81a62a0b4',
     });
     expect(
       await f.start(
-        'as_00000000-0000-75b0-a387-3019b80ed6d1',
+        'launch_00000000-0000-75b0-a387-3019b80ed6d1',
         'tu_00000000-0000-701a-ab45-3210b32e0cff'
       )
     ).toMatchObject({
@@ -6777,7 +6809,7 @@ describe('Worker Harness resident AgentSessions', () => {
       body: { reasonCode: 'busy', exhaustedBound: 'harness.draining' },
     });
     expect(
-      await f.send('session.close', f.selector('as_00000000-0000-75b0-a387-3019b80ed6d1'))
+      await f.send('session.close', f.selector('launch_00000000-0000-75b0-a387-3019b80ed6d1'))
     ).toMatchObject({
       disposition: 'succeeded',
     });
@@ -6789,7 +6821,7 @@ describe('Worker Harness resident AgentSessions', () => {
   it('refuses malformed bodies, reserved runtime names, and excess sessions before any effect', async () => {
     const f = harnessFixture();
     const baseOpen = {
-      ...f.selector('as_00000000-0000-75b0-a387-3019b80ed6d1'),
+      ...f.selector('launch_00000000-0000-75b0-a387-3019b80ed6d1'),
       adapterId: ADAPTER,
       bindingCompatibilityKey: DIGEST,
       capabilityLoopbackCredential: credential('c'),
@@ -6818,7 +6850,7 @@ describe('Worker Harness resident AgentSessions', () => {
       'TMPDIR',
     ]) {
       expect(
-        await f.open('as_00000000-0000-75b0-a387-3019b80ed6d1', {
+        await f.open('launch_00000000-0000-75b0-a387-3019b80ed6d1', {
           runtimeEnvironment: { [name]: 'value' },
         }),
         name
@@ -6827,13 +6859,13 @@ describe('Worker Harness resident AgentSessions', () => {
     expect(f.fake.residents).toHaveLength(0);
     expect(f.integration.calls).toEqual([]);
 
-    await f.open('as_00000000-0000-75b0-a387-3019b80ed6d1');
+    await f.open('launch_00000000-0000-75b0-a387-3019b80ed6d1');
     const { turnSequence: _omitted, ...missing } = f.startBody(
-      'as_00000000-0000-75b0-a387-3019b80ed6d1',
+      'launch_00000000-0000-75b0-a387-3019b80ed6d1',
       'tu_00000000-0000-7e49-8268-e35715b55d0c'
     );
     f.writePackage(
-      'as_00000000-0000-75b0-a387-3019b80ed6d1',
+      'launch_00000000-0000-75b0-a387-3019b80ed6d1',
       'tu_00000000-0000-7e49-8268-e35715b55d0c'
     );
     expect(await f.send('turn.start', missing)).toEqual(
@@ -6842,7 +6874,7 @@ describe('Worker Harness resident AgentSessions', () => {
     expect(
       await f.send('turn.start', {
         ...f.startBody(
-          'as_00000000-0000-75b0-a387-3019b80ed6d1',
+          'launch_00000000-0000-75b0-a387-3019b80ed6d1',
           'tu_00000000-0000-7e49-8268-e35715b55d0c'
         ),
         contextPackageId: 'ctxpkg_other',
@@ -6851,7 +6883,7 @@ describe('Worker Harness resident AgentSessions', () => {
     expect(
       await f.send('turn.start', {
         ...f.startBody(
-          'as_00000000-0000-75b0-a387-3019b80ed6d1',
+          'launch_00000000-0000-75b0-a387-3019b80ed6d1',
           'tu_00000000-0000-7e49-8268-e35715b55d0c'
         ),
         harnessHandleId: 'binding-other',
@@ -6860,15 +6892,15 @@ describe('Worker Harness resident AgentSessions', () => {
     expect(
       await f.send('turn.start', {
         ...f.startBody(
-          'as_00000000-0000-75b0-a387-3019b80ed6d1',
+          'launch_00000000-0000-75b0-a387-3019b80ed6d1',
           'tu_00000000-0000-7e49-8268-e35715b55d0c'
         ),
-        launchId: 'as_00000000-0000-78d0-a1c0-373db23f805e',
+        launchId: 'launch_00000000-0000-78d0-a1c0-373db23f805e',
       })
     ).toEqual(expect.objectContaining({ body: { reasonCode: 'conflict' } }));
     expect(
       await f.send('turn.interrupt', {
-        ...f.selector('as_00000000-0000-75b0-a387-3019b80ed6d1'),
+        ...f.selector('launch_00000000-0000-75b0-a387-3019b80ed6d1'),
         leaseId: 'l',
         turnId: 't',
       })
@@ -6877,13 +6909,13 @@ describe('Worker Harness resident AgentSessions', () => {
 
     for (let index = 1; index < 20; index += 1) {
       expect(
-        await f.open(allocateEntityId('as'), { threadId: allocateEntityId('th') })
+        await f.open(allocateEntityId('launch'), { threadId: allocateEntityId('th') })
       ).toMatchObject({
         disposition: 'succeeded',
       });
     }
     expect(
-      await f.open('as_00000000-0000-721c-91b6-b13e82cfda5a', {
+      await f.open('launch_00000000-0000-721c-91b6-b13e82cfda5a', {
         threadId: 'th_00000000-0000-7835-96fa-6c5acce77e68',
       })
     ).toMatchObject({
@@ -6896,23 +6928,23 @@ describe('Worker Harness resident AgentSessions', () => {
     'reports a value-free startup failure for the package: %s',
     async (reason) => {
       const f = harnessFixture();
-      await f.open('as_00000000-0000-75b0-a387-3019b80ed6d1');
+      await f.open('launch_00000000-0000-75b0-a387-3019b80ed6d1');
       f.writePackage(
-        'as_00000000-0000-75b0-a387-3019b80ed6d1',
+        'launch_00000000-0000-75b0-a387-3019b80ed6d1',
         'tu_00000000-0000-7e49-8268-e35715b55d0c'
       );
       if (reason === 'missing_file') {
-        rmSync(f.packagePath('as_00000000-0000-75b0-a387-3019b80ed6d1'));
+        rmSync(f.packagePath('launch_00000000-0000-75b0-a387-3019b80ed6d1'));
       } else {
         writeFileSync(
-          f.packagePath('as_00000000-0000-75b0-a387-3019b80ed6d1'),
+          f.packagePath('launch_00000000-0000-75b0-a387-3019b80ed6d1'),
           '{ secret-canary-that-must-not-escape'
         );
       }
       const result = await f.send(
         'turn.start',
         f.startBody(
-          'as_00000000-0000-75b0-a387-3019b80ed6d1',
+          'launch_00000000-0000-75b0-a387-3019b80ed6d1',
           'tu_00000000-0000-7e49-8268-e35715b55d0c'
         )
       );
@@ -6927,24 +6959,24 @@ describe('Worker Harness resident AgentSessions', () => {
       expect(JSON.stringify(result)).not.toContain('secret-canary');
       expect(JSON.stringify(result)).not.toContain(f.root);
       expect(f.fake.residents[0]?.turns).toHaveLength(0);
-      expect(existsSync(f.packagePath('as_00000000-0000-75b0-a387-3019b80ed6d1'))).toBe(false);
+      expect(existsSync(f.packagePath('launch_00000000-0000-75b0-a387-3019b80ed6d1'))).toBe(false);
     }
   );
 
   it('refuses a Turn whose runtime environment declaration differs from the session', async () => {
     const f = harnessFixture();
-    await f.open('as_00000000-0000-75b0-a387-3019b80ed6d1', {
+    await f.open('launch_00000000-0000-75b0-a387-3019b80ed6d1', {
       runtimeEnvironment: { VENDOR_TOKEN: 'vendor-secret' },
     });
     for (const names of [[], ['VENDOR_TOKEN', 'OTHER_TOKEN'], ['OTHER_TOKEN']]) {
       const g = names.length === 0 ? f : harnessFixture();
       if (g !== f)
-        await g.open('as_00000000-0000-75b0-a387-3019b80ed6d1', {
+        await g.open('launch_00000000-0000-75b0-a387-3019b80ed6d1', {
           runtimeEnvironment: { VENDOR_TOKEN: 'vendor-secret' },
         });
       expect(
         await g.start(
-          'as_00000000-0000-75b0-a387-3019b80ed6d1',
+          'launch_00000000-0000-75b0-a387-3019b80ed6d1',
           'tu_00000000-0000-7e49-8268-e35715b55d0c',
           { runtimeEnvNames: names }
         ),
@@ -6961,21 +6993,21 @@ describe('Worker Harness resident AgentSessions', () => {
 
   it('fails a Turn whose assistant output carries a session credential or runtime value', async () => {
     for (const leaked of [
-      credential('capability-as_00000000-0000-75b0-a387-3019b80ed6d1'),
-      credential('inference-as_00000000-0000-75b0-a387-3019b80ed6d1'),
+      credential('capability-launch_00000000-0000-75b0-a387-3019b80ed6d1'),
+      credential('inference-launch_00000000-0000-75b0-a387-3019b80ed6d1'),
       'vendor-secret',
     ]) {
       const f = harnessFixture();
-      await f.open('as_00000000-0000-75b0-a387-3019b80ed6d1', {
+      await f.open('launch_00000000-0000-75b0-a387-3019b80ed6d1', {
         runtimeEnvironment: { VENDOR_TOKEN: 'vendor-secret' },
       });
       f.fake.script.push({ kind: 'complete', text: `here it is: ${leaked}` });
       await f.start(
-        'as_00000000-0000-75b0-a387-3019b80ed6d1',
+        'launch_00000000-0000-75b0-a387-3019b80ed6d1',
         'tu_00000000-0000-7e49-8268-e35715b55d0c',
         { runtimeEnvNames: ['VENDOR_TOKEN'] }
       );
-      await f.settle('as_00000000-0000-75b0-a387-3019b80ed6d1');
+      await f.settle('launch_00000000-0000-75b0-a387-3019b80ed6d1');
       expect(f.integration.finalStatuses).toMatchObject([{ body: { status: 'failed' } }]);
       expect(
         readFileSync(
@@ -6985,7 +7017,7 @@ describe('Worker Harness resident AgentSessions', () => {
       ).not.toContain(leaked);
       expect(
         await f.start(
-          'as_00000000-0000-75b0-a387-3019b80ed6d1',
+          'launch_00000000-0000-75b0-a387-3019b80ed6d1',
           'tu_00000000-0000-7fe3-9c5f-b9c81a62a0b4',
           { runtimeEnvNames: ['VENDOR_TOKEN'] }
         )
@@ -7025,12 +7057,12 @@ describe('Worker Harness resident AgentSessions', () => {
       const f = harnessFixture();
       if (status === 'failed') f.fake.script.push({ kind: 'fail' });
       try {
-        await f.open('as_00000000-0000-75b0-a387-3019b80ed6d1');
+        await f.open('launch_00000000-0000-75b0-a387-3019b80ed6d1');
         await f.start(
-          'as_00000000-0000-75b0-a387-3019b80ed6d1',
+          'launch_00000000-0000-75b0-a387-3019b80ed6d1',
           'tu_00000000-0000-7e49-8268-e35715b55d0c'
         );
-        await f.settle('as_00000000-0000-75b0-a387-3019b80ed6d1');
+        await f.settle('launch_00000000-0000-75b0-a387-3019b80ed6d1');
         expect(f.integration.finalStatuses).toHaveLength(1);
         expect(f.integration.finalStatuses[0]?.body.status).toBe(status);
         expect(f.integration.finalStatuses[0]?.body.diagnostics?.timeline).toBeUndefined();
@@ -7078,12 +7110,12 @@ describe('Worker Harness resident AgentSessions', () => {
 
   it('preserves JSON and publication when a numeric credential collides with an exit code', async () => {
     const f = harnessFixture();
-    await f.open('as_00000000-0000-75b0-a387-3019b80ed6d1', {
+    await f.open('launch_00000000-0000-75b0-a387-3019b80ed6d1', {
       runtimeEnvironment: { VENDOR_TOKEN: '17' },
     });
     f.fake.script.push({ kind: 'hold' });
     await f.start(
-      'as_00000000-0000-75b0-a387-3019b80ed6d1',
+      'launch_00000000-0000-75b0-a387-3019b80ed6d1',
       'tu_00000000-0000-7e49-8268-e35715b55d0c',
       { runtimeEnvNames: ['VENDOR_TOKEN'] }
     );
@@ -7091,7 +7123,7 @@ describe('Worker Harness resident AgentSessions', () => {
     resident.turns[0]!.recordLifecycleFact!({ label: 'host_exit', code: 17 });
     resident.exit();
     await vi.waitFor(() => expect(f.integration.finalStatuses).toHaveLength(1));
-    await f.settle('as_00000000-0000-75b0-a387-3019b80ed6d1');
+    await f.settle('launch_00000000-0000-75b0-a387-3019b80ed6d1');
     expect(f.integration.finalStatuses).toHaveLength(1);
     expect(f.integration.finalStatuses[0]?.body.status).toBe('failed');
     const timeline = JSON.parse(f.integration.finalStatuses[0]!.body.diagnostics!.timeline!);
@@ -7102,12 +7134,12 @@ describe('Worker Harness resident AgentSessions', () => {
 
   it('publishes a bounded failure timeline after heartbeats and host exit, but none on success', async () => {
     const f = harnessFixture();
-    await f.open('as_00000000-0000-75b0-a387-3019b80ed6d1');
+    await f.open('launch_00000000-0000-75b0-a387-3019b80ed6d1');
     await f.start(
-      'as_00000000-0000-75b0-a387-3019b80ed6d1',
+      'launch_00000000-0000-75b0-a387-3019b80ed6d1',
       'tu_00000000-0000-7e49-8268-e35715b55d0c'
     );
-    await f.settle('as_00000000-0000-75b0-a387-3019b80ed6d1');
+    await f.settle('launch_00000000-0000-75b0-a387-3019b80ed6d1');
     expect(f.integration.finalStatuses[0]?.body.diagnostics?.timeline).toBeUndefined();
     const clock = controlSchedulingTime();
     const started = observation();
@@ -7133,7 +7165,7 @@ describe('Worker Harness resident AgentSessions', () => {
     f.fake.script.push({ kind: 'hold' });
     try {
       await f.start(
-        'as_00000000-0000-75b0-a387-3019b80ed6d1',
+        'launch_00000000-0000-75b0-a387-3019b80ed6d1',
         'tu_00000000-0000-7fe3-9c5f-b9c81a62a0b4'
       );
       await started.promise;
@@ -7149,16 +7181,16 @@ describe('Worker Harness resident AgentSessions', () => {
             label: 'host_exit' as const,
             code: 17,
             signal: 'SIGKILL' as const,
-            reason: credential('inference-as_00000000-0000-75b0-a387-3019b80ed6d1') as never,
+            reason: credential('inference-launch_00000000-0000-75b0-a387-3019b80ed6d1') as never,
           },
-          { payload: credential('inference-as_00000000-0000-75b0-a387-3019b80ed6d1') }
+          { payload: credential('inference-launch_00000000-0000-75b0-a387-3019b80ed6d1') }
         )
       );
       f.fake.residents[0]?.exit();
       await cleared.promise;
     } finally {
       clock.restore();
-      await f.settle('as_00000000-0000-75b0-a387-3019b80ed6d1');
+      await f.settle('launch_00000000-0000-75b0-a387-3019b80ed6d1');
     }
     const diagnostics = f.integration.finalStatuses[1]?.body.diagnostics;
     expect(diagnostics?.timeline).toEqual(expect.any(String));
@@ -7197,21 +7229,21 @@ describe('Worker Harness resident AgentSessions', () => {
     ).toBeLessThanOrEqual(4096);
     expect(Buffer.byteLength(JSON.stringify(diagnostics))).toBeLessThan(16 * 1024);
     expect(JSON.stringify(diagnostics)).not.toContain(
-      credential('inference-as_00000000-0000-75b0-a387-3019b80ed6d1')
+      credential('inference-launch_00000000-0000-75b0-a387-3019b80ed6d1')
     );
   });
 
   it('fails the binding when its resident host ends on its own', async () => {
     const f = harnessFixture();
-    await f.open('as_00000000-0000-75b0-a387-3019b80ed6d1');
+    await f.open('launch_00000000-0000-75b0-a387-3019b80ed6d1');
     await f.start(
-      'as_00000000-0000-75b0-a387-3019b80ed6d1',
+      'launch_00000000-0000-75b0-a387-3019b80ed6d1',
       'tu_00000000-0000-7e49-8268-e35715b55d0c'
     );
-    await f.settle('as_00000000-0000-75b0-a387-3019b80ed6d1');
+    await f.settle('launch_00000000-0000-75b0-a387-3019b80ed6d1');
     f.fake.script.push({ kind: 'hold' });
     await f.start(
-      'as_00000000-0000-75b0-a387-3019b80ed6d1',
+      'launch_00000000-0000-75b0-a387-3019b80ed6d1',
       'tu_00000000-0000-7fe3-9c5f-b9c81a62a0b4'
     );
     f.fake.residents[0]?.exit();
@@ -7221,7 +7253,7 @@ describe('Worker Harness resident AgentSessions', () => {
       lineage: { turnId: 'tu_00000000-0000-7fe3-9c5f-b9c81a62a0b4' },
     });
     expect(
-      await f.send('session.inspect', f.selector('as_00000000-0000-75b0-a387-3019b80ed6d1'))
+      await f.send('session.inspect', f.selector('launch_00000000-0000-75b0-a387-3019b80ed6d1'))
     ).toMatchObject({
       body: { childState: 'running', state: 'failed' },
     });
@@ -7232,7 +7264,7 @@ describe('Worker Harness resident AgentSessions', () => {
       await f.send(
         'turn.start',
         f.startBody(
-          'as_00000000-0000-75b0-a387-3019b80ed6d1',
+          'launch_00000000-0000-75b0-a387-3019b80ed6d1',
           'tu_00000000-0000-701a-ab45-3210b32e0cff'
         )
       )
@@ -7240,7 +7272,7 @@ describe('Worker Harness resident AgentSessions', () => {
     // Close answers busy until the failed Turn finished its cleanup.
     await vi.waitFor(async () => {
       expect(
-        await f.send('session.close', f.selector('as_00000000-0000-75b0-a387-3019b80ed6d1'))
+        await f.send('session.close', f.selector('launch_00000000-0000-75b0-a387-3019b80ed6d1'))
       ).toMatchObject({
         disposition: 'succeeded',
       });
@@ -7249,38 +7281,38 @@ describe('Worker Harness resident AgentSessions', () => {
 
   it('reports a changed native handle as unknown and never replaces the stored reference', async () => {
     const f = harnessFixture();
-    await f.open('as_00000000-0000-75b0-a387-3019b80ed6d1');
+    await f.open('launch_00000000-0000-75b0-a387-3019b80ed6d1');
     await f.start(
-      'as_00000000-0000-75b0-a387-3019b80ed6d1',
+      'launch_00000000-0000-75b0-a387-3019b80ed6d1',
       'tu_00000000-0000-7e49-8268-e35715b55d0c'
     );
-    await f.settle('as_00000000-0000-75b0-a387-3019b80ed6d1');
+    await f.settle('launch_00000000-0000-75b0-a387-3019b80ed6d1');
     const resident = f.fake.residents[0] as FakeResident;
     resident.handleOverride = { reference: Buffer.from('reference-changed'), state: 'ready' };
     expect(
-      await f.send('session.inspect', f.selector('as_00000000-0000-75b0-a387-3019b80ed6d1'))
+      await f.send('session.inspect', f.selector('launch_00000000-0000-75b0-a387-3019b80ed6d1'))
     ).toMatchObject({
       body: { nativeHandleDigest: null, nativeHandleState: 'unknown' },
     });
     resident.handleOverride = { state: 'pending' };
     expect(
-      await f.send('session.inspect', f.selector('as_00000000-0000-75b0-a387-3019b80ed6d1'))
+      await f.send('session.inspect', f.selector('launch_00000000-0000-75b0-a387-3019b80ed6d1'))
     ).toMatchObject({
       body: { nativeHandleDigest: null, nativeHandleState: 'unknown' },
     });
-    expect(readFileSync(f.referencePath('as_00000000-0000-75b0-a387-3019b80ed6d1'), 'utf8')).toBe(
-      'reference-as_00000000-0000-75b0-a387-3019b80ed6d1'
-    );
+    expect(
+      readFileSync(f.referencePath('launch_00000000-0000-75b0-a387-3019b80ed6d1'), 'utf8')
+    ).toBe('reference-launch_00000000-0000-75b0-a387-3019b80ed6d1');
   });
 
   it('cleans up an open that fails and reports close failure as cleanup required', async () => {
     const failing = harnessFixture({ adapter: fakeAdapter({ openFails: true }) });
-    expect(await failing.open('as_00000000-0000-75b0-a387-3019b80ed6d1')).toEqual(
+    expect(await failing.open('launch_00000000-0000-75b0-a387-3019b80ed6d1')).toEqual(
       expect.objectContaining({ body: { reasonCode: 'dependency_failed' } })
     );
     expect(failing.integration.calls).toEqual([
-      'register:as_00000000-0000-75b0-a387-3019b80ed6d1',
-      'destroy:as_00000000-0000-75b0-a387-3019b80ed6d1',
+      'register:launch_00000000-0000-75b0-a387-3019b80ed6d1',
+      'destroy:launch_00000000-0000-75b0-a387-3019b80ed6d1',
     ]);
     expect(existsSync(failing.privateRoot) ? readdirSync(failing.privateRoot) : []).toEqual([]);
 
@@ -7288,33 +7320,33 @@ describe('Worker Harness resident AgentSessions', () => {
       integration: fakeIntegration({ registerFails: true }),
       root: failing.root,
     });
-    expect(await conflicting.open('as_00000000-0000-75b0-a387-3019b80ed6d1')).toEqual(
+    expect(await conflicting.open('launch_00000000-0000-75b0-a387-3019b80ed6d1')).toEqual(
       expect.objectContaining({ body: { reasonCode: 'conflict' } })
     );
     // Both refusals released the Thread.
     const f = harnessFixture({ root: failing.root });
-    expect(await f.open('as_00000000-0000-75b0-a387-3019b80ed6d1')).toMatchObject({
+    expect(await f.open('launch_00000000-0000-75b0-a387-3019b80ed6d1')).toMatchObject({
       disposition: 'succeeded',
     });
     (f.fake.residents[0] as FakeResident).closeFails = true;
     expect(
-      await f.send('session.close', f.selector('as_00000000-0000-75b0-a387-3019b80ed6d1'))
+      await f.send('session.close', f.selector('launch_00000000-0000-75b0-a387-3019b80ed6d1'))
     ).toEqual(expect.objectContaining({ body: { reasonCode: 'cleanup_required' } }));
     // A failed close leaves an explicit non-reusable binding and a fenced Harness.
     expect(f.integration.loopbacks.size).toBe(0);
     expect(
-      await f.send('session.inspect', f.selector('as_00000000-0000-75b0-a387-3019b80ed6d1'))
+      await f.send('session.inspect', f.selector('launch_00000000-0000-75b0-a387-3019b80ed6d1'))
     ).toMatchObject({
       body: { cleanupState: 'unknown', state: 'failed' },
     });
     expect(
       await f.start(
-        'as_00000000-0000-75b0-a387-3019b80ed6d1',
+        'launch_00000000-0000-75b0-a387-3019b80ed6d1',
         'tu_00000000-0000-7e49-8268-e35715b55d0c'
       )
     ).toEqual(expect.objectContaining({ body: { reasonCode: 'conflict' } }));
     expect(
-      await f.open('as_00000000-0000-7f1d-8ec1-f695d6b796c3', {
+      await f.open('launch_00000000-0000-7f1d-8ec1-f695d6b796c3', {
         threadId: 'th_00000000-0000-779e-b7fd-63d275d430ba',
       })
     ).toEqual(
@@ -7324,24 +7356,24 @@ describe('Worker Harness resident AgentSessions', () => {
 
   it('fences a rejected resident close even when the child is already absent', async () => {
     const f = harnessFixture();
-    expect(await f.open('as_00000000-0000-75b0-a387-3019b80ed6d1')).toMatchObject({
+    expect(await f.open('launch_00000000-0000-75b0-a387-3019b80ed6d1')).toMatchObject({
       disposition: 'succeeded',
     });
     const resident = f.fake.residents[0] as FakeResident;
     resident.closed = true;
     resident.closeFails = true;
     expect(
-      await f.send('session.close', f.selector('as_00000000-0000-75b0-a387-3019b80ed6d1'))
+      await f.send('session.close', f.selector('launch_00000000-0000-75b0-a387-3019b80ed6d1'))
     ).toMatchObject({
       body: { reasonCode: 'cleanup_required' },
     });
     expect(
-      await f.send('session.inspect', f.selector('as_00000000-0000-75b0-a387-3019b80ed6d1'))
+      await f.send('session.inspect', f.selector('launch_00000000-0000-75b0-a387-3019b80ed6d1'))
     ).toMatchObject({
       body: { cleanupState: 'unknown', state: 'failed' },
     });
     expect(
-      await f.open('as_00000000-0000-7f1d-8ec1-f695d6b796c3', {
+      await f.open('launch_00000000-0000-7f1d-8ec1-f695d6b796c3', {
         threadId: 'th_00000000-0000-779e-b7fd-63d275d430ba',
       })
     ).toMatchObject({
@@ -7389,9 +7421,9 @@ describe('N4b immediate exceptional settlement', () => {
         };
       };
       const f = harnessFixture({ adapter: fake });
-      await f.open('as_00000000-0000-75b0-a387-3019b80ed6d1');
+      await f.open('launch_00000000-0000-75b0-a387-3019b80ed6d1');
       await f.start(
-        'as_00000000-0000-75b0-a387-3019b80ed6d1',
+        'launch_00000000-0000-75b0-a387-3019b80ed6d1',
         'tu_00000000-0000-7e49-8268-e35715b55d0c'
       );
       if (holdEvent) {
@@ -7406,9 +7438,9 @@ describe('N4b immediate exceptional settlement', () => {
       await vi.waitFor(() =>
         expect(f.integration.finalStatuses.at(-1)).toMatchObject({ body: { status: 'failed' } })
       );
-      await f.settle('as_00000000-0000-75b0-a387-3019b80ed6d1');
+      await f.settle('launch_00000000-0000-75b0-a387-3019b80ed6d1');
       expect(
-        await f.send('session.close', f.selector('as_00000000-0000-75b0-a387-3019b80ed6d1'))
+        await f.send('session.close', f.selector('launch_00000000-0000-75b0-a387-3019b80ed6d1'))
       ).toMatchObject({
         disposition: 'succeeded',
       });
@@ -7634,28 +7666,31 @@ describe('N4b independent route admission probes', () => {
     ],
   ])('refuses %s before native start', async (_label, corrupt) => {
     const f = harnessFixture();
-    await f.open('as_00000000-0000-75b0-a387-3019b80ed6d1');
+    await f.open('launch_00000000-0000-75b0-a387-3019b80ed6d1');
     f.writePackage(
-      'as_00000000-0000-75b0-a387-3019b80ed6d1',
+      'launch_00000000-0000-75b0-a387-3019b80ed6d1',
       'tu_00000000-0000-7e49-8268-e35715b55d0c',
       { allowedModels: ['model-a', 'model-b'] }
     );
     const pkg = JSON.parse(
-      readFileSync(f.packagePath('as_00000000-0000-75b0-a387-3019b80ed6d1'), 'utf8')
+      readFileSync(f.packagePath('launch_00000000-0000-75b0-a387-3019b80ed6d1'), 'utf8')
     );
     pkg.llm.routes.forEach((route: RouteProbePackage['llm']['routes'][number], i: number) => {
       route.id = `route-${i}`;
     });
     (corrupt as (pkg: RouteProbePackage) => void)(pkg);
-    writeFileSync(f.packagePath('as_00000000-0000-75b0-a387-3019b80ed6d1'), JSON.stringify(pkg));
+    writeFileSync(
+      f.packagePath('launch_00000000-0000-75b0-a387-3019b80ed6d1'),
+      JSON.stringify(pkg)
+    );
     const result = await f.send(
       'turn.start',
       f.startBody(
-        'as_00000000-0000-75b0-a387-3019b80ed6d1',
+        'launch_00000000-0000-75b0-a387-3019b80ed6d1',
         'tu_00000000-0000-7e49-8268-e35715b55d0c'
       )
     );
-    await f.settle('as_00000000-0000-75b0-a387-3019b80ed6d1');
+    await f.settle('launch_00000000-0000-75b0-a387-3019b80ed6d1');
     expect({
       disposition: result.disposition,
       nativeStarts: f.fake.residents[0]?.turns.length,
@@ -7665,13 +7700,13 @@ describe('N4b independent route admission probes', () => {
     'admits the complete %s mode route',
     async (mode) => {
       const f = harnessFixture();
-      await f.open('as_00000000-0000-75b0-a387-3019b80ed6d1');
+      await f.open('launch_00000000-0000-75b0-a387-3019b80ed6d1');
       f.writePackage(
-        'as_00000000-0000-75b0-a387-3019b80ed6d1',
+        'launch_00000000-0000-75b0-a387-3019b80ed6d1',
         'tu_00000000-0000-7e49-8268-e35715b55d0c'
       );
       const pkg = JSON.parse(
-        readFileSync(f.packagePath('as_00000000-0000-75b0-a387-3019b80ed6d1'), 'utf8')
+        readFileSync(f.packagePath('launch_00000000-0000-75b0-a387-3019b80ed6d1'), 'utf8')
       );
       pkg.llm.mode = mode;
       const route = pkg.llm.routes[0];
@@ -7689,19 +7724,22 @@ describe('N4b independent route admission probes', () => {
         inputModalities: ['text', 'image', 'audio', 'video', 'pdf'],
         reasoning: true,
       };
-      writeFileSync(f.packagePath('as_00000000-0000-75b0-a387-3019b80ed6d1'), JSON.stringify(pkg));
+      writeFileSync(
+        f.packagePath('launch_00000000-0000-75b0-a387-3019b80ed6d1'),
+        JSON.stringify(pkg)
+      );
       expect(
         await f.send(
           'turn.start',
           f.startBody(
-            'as_00000000-0000-75b0-a387-3019b80ed6d1',
+            'launch_00000000-0000-75b0-a387-3019b80ed6d1',
             'tu_00000000-0000-7e49-8268-e35715b55d0c'
           )
         )
       ).toMatchObject({
         disposition: 'succeeded',
       });
-      await f.settle('as_00000000-0000-75b0-a387-3019b80ed6d1');
+      await f.settle('launch_00000000-0000-75b0-a387-3019b80ed6d1');
       expect(f.fake.residents[0]?.turns[0]?.allowedLlmRoutes).toEqual([route]);
     }
   );
@@ -7712,14 +7750,14 @@ describe('N4b independent route admission probes', () => {
     ['maxOutputTokens', 9007199254740991, 'succeeded'],
   ] as const)('enforces safe-integer %s limit %s (%s)', async (field, limit, disposition) => {
     const f = harnessFixture();
-    await f.open('as_00000000-0000-75b0-a387-3019b80ed6d1');
+    await f.open('launch_00000000-0000-75b0-a387-3019b80ed6d1');
     f.writePackage(
-      'as_00000000-0000-75b0-a387-3019b80ed6d1',
+      'launch_00000000-0000-75b0-a387-3019b80ed6d1',
       'tu_00000000-0000-7e49-8268-e35715b55d0c',
       { allowedModels: ['model-a', 'model-b'] }
     );
     const pkg = JSON.parse(
-      readFileSync(f.packagePath('as_00000000-0000-75b0-a387-3019b80ed6d1'), 'utf8')
+      readFileSync(f.packagePath('launch_00000000-0000-75b0-a387-3019b80ed6d1'), 'utf8')
     );
     const parameters = {
       contextWindow: 100,
@@ -7729,15 +7767,18 @@ describe('N4b independent route admission probes', () => {
       [field]: limit,
     };
     pkg.llm.routes[1].modelParameters = { ...parameters, futureOptional: 'ignored' };
-    writeFileSync(f.packagePath('as_00000000-0000-75b0-a387-3019b80ed6d1'), JSON.stringify(pkg));
+    writeFileSync(
+      f.packagePath('launch_00000000-0000-75b0-a387-3019b80ed6d1'),
+      JSON.stringify(pkg)
+    );
     const result = await f.send(
       'turn.start',
       f.startBody(
-        'as_00000000-0000-75b0-a387-3019b80ed6d1',
+        'launch_00000000-0000-75b0-a387-3019b80ed6d1',
         'tu_00000000-0000-7e49-8268-e35715b55d0c'
       )
     );
-    await f.settle('as_00000000-0000-75b0-a387-3019b80ed6d1');
+    await f.settle('launch_00000000-0000-75b0-a387-3019b80ed6d1');
     expect({
       disposition: result.disposition,
       nativeStarts: f.fake.residents[0]?.turns.length,
@@ -7751,14 +7792,14 @@ describe('N4b independent route admission probes', () => {
 
   it('omits an unknown additive route field from the adapter input', async () => {
     const f = harnessFixture();
-    await f.open('as_00000000-0000-75b0-a387-3019b80ed6d1');
+    await f.open('launch_00000000-0000-75b0-a387-3019b80ed6d1');
     f.writePackage(
-      'as_00000000-0000-75b0-a387-3019b80ed6d1',
+      'launch_00000000-0000-75b0-a387-3019b80ed6d1',
       'tu_00000000-0000-7e49-8268-e35715b55d0c',
       { allowedModels: ['model-a', 'model-b'] }
     );
     const pkg = JSON.parse(
-      readFileSync(f.packagePath('as_00000000-0000-75b0-a387-3019b80ed6d1'), 'utf8')
+      readFileSync(f.packagePath('launch_00000000-0000-75b0-a387-3019b80ed6d1'), 'utf8')
     );
     pkg.llm.routes[1].futureOptional = 'ignored';
     pkg.llm.routes[1].endpoint.futureOptional = 'ignored';
@@ -7774,19 +7815,22 @@ describe('N4b independent route admission probes', () => {
       reasoning: false,
       futureOptional: 'ignored',
     };
-    writeFileSync(f.packagePath('as_00000000-0000-75b0-a387-3019b80ed6d1'), JSON.stringify(pkg));
+    writeFileSync(
+      f.packagePath('launch_00000000-0000-75b0-a387-3019b80ed6d1'),
+      JSON.stringify(pkg)
+    );
     expect(
       await f.send(
         'turn.start',
         f.startBody(
-          'as_00000000-0000-75b0-a387-3019b80ed6d1',
+          'launch_00000000-0000-75b0-a387-3019b80ed6d1',
           'tu_00000000-0000-7e49-8268-e35715b55d0c'
         )
       )
     ).toMatchObject({
       disposition: 'succeeded',
     });
-    await f.settle('as_00000000-0000-75b0-a387-3019b80ed6d1');
+    await f.settle('launch_00000000-0000-75b0-a387-3019b80ed6d1');
     expect(f.fake.residents[0]?.turns[0]?.allowedLlmRoutes[1]).toEqual({
       id: 'worker-inference-1',
       model: 'model-b',
@@ -7811,16 +7855,20 @@ describe('N4c local input cleanup proof', () => {
     'retains occupancy and fences siblings after %s with failed input cleanup',
     async (outcome) => {
       const f = harnessFixture({ adapter: fakeAdapter({ readyAtOpen: true }) });
-      await f.open('as_00000000-0000-75b0-a387-3019b80ed6d1');
-      await f.open('as_00000000-0000-7f1d-8ec1-f695d6b796c3', {
+      await f.open('launch_00000000-0000-75b0-a387-3019b80ed6d1');
+      await f.open('launch_00000000-0000-7f1d-8ec1-f695d6b796c3', {
         threadId: 'th_00000000-0000-779e-b7fd-63d275d430ba',
       });
       f.fake.script.push({ kind: outcome });
       f.writePackage(
-        'as_00000000-0000-75b0-a387-3019b80ed6d1',
+        'launch_00000000-0000-75b0-a387-3019b80ed6d1',
         'tu_00000000-0000-7284-ad4a-925c8b639663'
       );
-      const inputRoot = join(f.sandboxRoot, 'sessions', 'as_00000000-0000-75b0-a387-3019b80ed6d1');
+      const inputRoot = join(
+        f.sandboxRoot,
+        'sessions',
+        'launch_00000000-0000-75b0-a387-3019b80ed6d1'
+      );
       const mode = statSync(inputRoot).mode & 0o777;
       let result: Awaited<ReturnType<typeof f.send>>;
       let inspection: Awaited<ReturnType<typeof f.send>>;
@@ -7830,32 +7878,32 @@ describe('N4c local input cleanup proof', () => {
         result = await f.send(
           'turn.start',
           f.startBody(
-            'as_00000000-0000-75b0-a387-3019b80ed6d1',
+            'launch_00000000-0000-75b0-a387-3019b80ed6d1',
             'tu_00000000-0000-7284-ad4a-925c8b639663'
           )
         );
-        await f.settle('as_00000000-0000-75b0-a387-3019b80ed6d1');
+        await f.settle('launch_00000000-0000-75b0-a387-3019b80ed6d1');
         inspection = await f.send(
           'session.inspect',
-          f.selector('as_00000000-0000-75b0-a387-3019b80ed6d1')
+          f.selector('launch_00000000-0000-75b0-a387-3019b80ed6d1')
         );
       } finally {
         chmodSync(inputRoot, mode);
       }
       f.writePackage(
-        'as_00000000-0000-7f1d-8ec1-f695d6b796c3',
+        'launch_00000000-0000-7f1d-8ec1-f695d6b796c3',
         'tu_00000000-0000-7844-bcf4-193003261f58',
         { threadId: 'th_00000000-0000-779e-b7fd-63d275d430ba' }
       );
       const sibling = await f.send('turn.start', {
         ...f.startBody(
-          'as_00000000-0000-7f1d-8ec1-f695d6b796c3',
+          'launch_00000000-0000-7f1d-8ec1-f695d6b796c3',
           'tu_00000000-0000-7844-bcf4-193003261f58'
         ),
         threadId: 'th_00000000-0000-779e-b7fd-63d275d430ba',
       });
-      await f.settle('as_00000000-0000-7f1d-8ec1-f695d6b796c3');
-      const newSession = await f.open('as_00000000-0000-7f6a-bdd8-7ee572509572', {
+      await f.settle('launch_00000000-0000-7f1d-8ec1-f695d6b796c3');
+      const newSession = await f.open('launch_00000000-0000-7f6a-bdd8-7ee572509572', {
         threadId: 'th_00000000-0000-7aec-9e8c-32361ee0a8f2',
       });
       const drain = await f.send('harness.drain', {});
@@ -7883,7 +7931,7 @@ describe('N4c local input cleanup proof', () => {
             cleanupState: 'unknown',
             childState: 'running',
             nativeHandleState: 'ready',
-            nativeHandleDigest: sha256('reference-as_00000000-0000-75b0-a387-3019b80ed6d1'),
+            nativeHandleDigest: sha256('reference-launch_00000000-0000-75b0-a387-3019b80ed6d1'),
           },
         },
         sibling: { disposition: 'refused', body: { reasonCode: 'busy' } },
@@ -7896,9 +7944,9 @@ describe('N4c local input cleanup proof', () => {
         )
       ).toMatchObject({ body: { status: outcome === 'reject' ? 'failed' : 'completed' } });
       expect(newSession).toMatchObject({ disposition: 'refused', body: { reasonCode: 'busy' } });
-      expect(f.integration.calls).toContain('clear:as_00000000-0000-75b0-a387-3019b80ed6d1');
+      expect(f.integration.calls).toContain('clear:launch_00000000-0000-75b0-a387-3019b80ed6d1');
       expect(
-        await f.send('session.close', f.selector('as_00000000-0000-75b0-a387-3019b80ed6d1'))
+        await f.send('session.close', f.selector('launch_00000000-0000-75b0-a387-3019b80ed6d1'))
       ).toMatchObject({
         disposition: 'refused',
         body: { reasonCode: 'cleanup_required' },
@@ -7910,7 +7958,7 @@ describe('N4c local input cleanup proof', () => {
 describe('shared lifecycle evidence and deadlines', () => {
   it('preserves separate native proofs in the Turn result without inferring close from exit', async () => {
     const f = harnessFixture();
-    f.writePackage('as_00000000-0000-7b77-b8dc-4e80c02dd4a0', fixtureId('tu', 'turn-evidence'));
+    f.writePackage('launch_00000000-0000-7b77-b8dc-4e80c02dd4a0', fixtureId('tu', 'turn-evidence'));
     const nativeEvidence = {
       nativeTerminal: true,
       processExited: true,
@@ -7923,14 +7971,14 @@ describe('shared lifecycle evidence and deadlines', () => {
       environment: {},
       integration: f.integration.client,
       lineage: {
-        launchId: 'as_00000000-0000-7b77-b8dc-4e80c02dd4a0',
+        launchId: 'launch_00000000-0000-7b77-b8dc-4e80c02dd4a0',
         packageSnapshotId: 'package-turn-evidence',
         threadId: 'th_00000000-0000-730e-88b8-d76794f39a2f',
         turnId: fixtureId('tu', 'turn-evidence'),
         workspaceId: 'ws_00000000-0000-7ac9-b7d9-236a01857edc',
       },
       onStarted() {},
-      packagePath: f.packagePath('as_00000000-0000-7b77-b8dc-4e80c02dd4a0'),
+      packagePath: f.packagePath('launch_00000000-0000-7b77-b8dc-4e80c02dd4a0'),
       resident: {
         exited: new Promise(() => undefined),
         childState: () => 'absent',
@@ -7979,10 +8027,10 @@ describe('shared lifecycle evidence and deadlines', () => {
       childState: () => 'absent',
       nativeEvidence: () => nativeEvidence,
     }));
-    await f.open('as_00000000-0000-708b-8224-d45a1b21af30');
+    await f.open('launch_00000000-0000-708b-8224-d45a1b21af30');
     const inspection = await f.send(
       'session.inspect',
-      f.selector('as_00000000-0000-708b-8224-d45a1b21af30')
+      f.selector('launch_00000000-0000-708b-8224-d45a1b21af30')
     );
     expect(inspection).toMatchObject({
       body: { childState: 'absent' },
@@ -7992,14 +8040,14 @@ describe('shared lifecycle evidence and deadlines', () => {
     );
     expect(inspection.body).not.toHaveProperty('nativeEvidence');
     expect(
-      await f.send('session.close', f.selector('as_00000000-0000-708b-8224-d45a1b21af30'))
+      await f.send('session.close', f.selector('launch_00000000-0000-708b-8224-d45a1b21af30'))
     ).toMatchObject({
       disposition: 'refused',
       body: { reasonCode: 'cleanup_required' },
     });
     const failedInspection = await f.send(
       'session.inspect',
-      f.selector('as_00000000-0000-708b-8224-d45a1b21af30')
+      f.selector('launch_00000000-0000-708b-8224-d45a1b21af30')
     );
     expect(failedInspection).toMatchObject({
       body: { cleanupState: 'unknown', state: 'failed' },
@@ -8036,17 +8084,17 @@ describe('shared lifecycle evidence and deadlines', () => {
         },
       };
     });
-    await f.open('as_00000000-0000-7d9b-8598-5f5520f7c847');
+    await f.open('launch_00000000-0000-7d9b-8598-5f5520f7c847');
     f.fake.script.push({ kind: 'hold' });
     const clock = controlSchedulingTime();
     let interruption: ReturnType<typeof f.send> | undefined;
     try {
       await f.start(
-        'as_00000000-0000-7d9b-8598-5f5520f7c847',
+        'launch_00000000-0000-7d9b-8598-5f5520f7c847',
         'tu_00000000-0000-76aa-848a-d7a68cae2589'
       );
       interruption = f.send('turn.interrupt', {
-        ...f.selector('as_00000000-0000-7d9b-8598-5f5520f7c847'),
+        ...f.selector('launch_00000000-0000-7d9b-8598-5f5520f7c847'),
         leaseId: 'lease-tu_00000000-0000-76aa-848a-d7a68cae2589',
         purpose: 'interrupt',
         turnId: 'tu_00000000-0000-76aa-848a-d7a68cae2589',
@@ -8061,7 +8109,7 @@ describe('shared lifecycle evidence and deadlines', () => {
       await clock.advance(4_000);
       await interruption;
       expect(
-        await f.send('session.inspect', f.selector('as_00000000-0000-7d9b-8598-5f5520f7c847'))
+        await f.send('session.inspect', f.selector('launch_00000000-0000-7d9b-8598-5f5520f7c847'))
       ).toMatchObject({
         body: { cleanupState: 'unknown', state: 'failed' },
       });
@@ -8085,7 +8133,7 @@ describe('shared lifecycle evidence and deadlines', () => {
     const client = new WorkerControlClient({
       baseUrl: '/worker-control',
       lineage: {
-        launchId: 'as_00000000-0000-79c9-966e-d16fa517d688',
+        launchId: 'launch_00000000-0000-79c9-966e-d16fa517d688',
         packageSnapshotId: 'package-tail',
         requestId: null,
         threadId: 'th_00000000-0000-730e-88b8-d76794f39a2f',
@@ -8189,7 +8237,7 @@ describe('shared lifecycle evidence and deadlines', () => {
   });
 });
 
-describe('as_00000000-0000-7365-a591-c8020c856a67 public native environment', () => {
+describe('launch_00000000-0000-7365-a591-c8020c856a67 public native environment', () => {
   // Exact child bootstrap names from pinned OpenShell child_env.rs; use distinct CA paths.
   const managedBootstrap = {
     ALL_PROXY: 'http://10.200.0.1:3128',
@@ -8216,7 +8264,7 @@ describe('as_00000000-0000-7365-a591-c8020c856a67 public native environment', ()
         environment: { ...managedBootstrap, UNRELATED_HOST_SETTING: 'host-only' },
       });
       expect(
-        await f.open('as_00000000-0000-7e6b-9e5f-56743ec556be', { nativeEnvironment })
+        await f.open('launch_00000000-0000-7e6b-9e5f-56743ec556be', { nativeEnvironment })
       ).toMatchObject({
         disposition: 'succeeded',
       });
@@ -8236,7 +8284,7 @@ describe('as_00000000-0000-7365-a591-c8020c856a67 public native environment', ()
         { runtimeEnvironment: { [name]: 'untrusted' } },
       ]) {
         const f = harnessFixture({ environment: managedBootstrap });
-        expect(await f.open('as_00000000-0000-79fc-bd0a-8bf48c7b5215', extra)).toMatchObject({
+        expect(await f.open('launch_00000000-0000-79fc-bd0a-8bf48c7b5215', extra)).toMatchObject({
           disposition: 'refused',
           body: { reasonCode: 'unsupported' },
         });
@@ -8254,7 +8302,7 @@ describe('as_00000000-0000-7365-a591-c8020c856a67 public native environment', ()
     'refuses protected or credential-colliding public delivery before child creation: %j',
     async (extra) => {
       const f = harnessFixture();
-      expect(await f.open('as_00000000-0000-7446-a6b2-77ec480a07fc', extra)).toMatchObject({
+      expect(await f.open('launch_00000000-0000-7446-a6b2-77ec480a07fc', extra)).toMatchObject({
         disposition: 'refused',
       });
       expect(f.fake.residents).toHaveLength(0);
@@ -8266,15 +8314,15 @@ describe('as_00000000-0000-7365-a591-c8020c856a67 public native environment', ()
     async (variant) => {
       const f = harnessFixture();
       await f.open(
-        'as_00000000-0000-7446-a6b2-77ec480a07fc',
+        'launch_00000000-0000-7446-a6b2-77ec480a07fc',
         variant === 'missing' ? {} : { nativeEnvironment: { SETTING: 'session' } }
       );
       f.writePackage(
-        'as_00000000-0000-7446-a6b2-77ec480a07fc',
+        'launch_00000000-0000-7446-a6b2-77ec480a07fc',
         'tu_00000000-0000-7982-9f56-89708739a5cb'
       );
       const pkg = JSON.parse(
-        readFileSync(f.packagePath('as_00000000-0000-7446-a6b2-77ec480a07fc'), 'utf8')
+        readFileSync(f.packagePath('launch_00000000-0000-7446-a6b2-77ec480a07fc'), 'utf8')
       );
       if (variant !== 'omitted-package')
         pkg.runtime.environment = {
@@ -8287,12 +8335,15 @@ describe('as_00000000-0000-7365-a591-c8020c856a67 public native environment', ()
                 ? { SETTING: 'session', EXTRA: '' }
                 : { SETTING: 'session' },
         };
-      writeFileSync(f.packagePath('as_00000000-0000-7446-a6b2-77ec480a07fc'), JSON.stringify(pkg));
+      writeFileSync(
+        f.packagePath('launch_00000000-0000-7446-a6b2-77ec480a07fc'),
+        JSON.stringify(pkg)
+      );
       expect(
         await f.send(
           'turn.start',
           f.startBody(
-            'as_00000000-0000-7446-a6b2-77ec480a07fc',
+            'launch_00000000-0000-7446-a6b2-77ec480a07fc',
             'tu_00000000-0000-7982-9f56-89708739a5cb'
           )
         )
@@ -8305,15 +8356,15 @@ describe('as_00000000-0000-7365-a591-c8020c856a67 public native environment', ()
 
   it('checks exact values on every Turn and never mutates an already resident map', async () => {
     const f = harnessFixture();
-    await f.open('as_00000000-0000-7446-a6b2-77ec480a07fc', {
+    await f.open('launch_00000000-0000-7446-a6b2-77ec480a07fc', {
       nativeEnvironment: { SETTING: 'session', EMPTY: '' },
     });
     f.writePackage(
-      'as_00000000-0000-7446-a6b2-77ec480a07fc',
+      'launch_00000000-0000-7446-a6b2-77ec480a07fc',
       'tu_00000000-0000-7982-9f56-89708739a5cb'
     );
     const pkg = JSON.parse(
-      readFileSync(f.packagePath('as_00000000-0000-7446-a6b2-77ec480a07fc'), 'utf8')
+      readFileSync(f.packagePath('launch_00000000-0000-7446-a6b2-77ec480a07fc'), 'utf8')
     );
     pkg.runtime.environment = {
       imageDigest: `sha256:${'a'.repeat(64)}`,
@@ -8321,39 +8372,42 @@ describe('as_00000000-0000-7365-a591-c8020c856a67 public native environment', ()
       values: { EMPTY: '', SETTING: 'session' },
       inertMetadata: true,
     };
-    writeFileSync(f.packagePath('as_00000000-0000-7446-a6b2-77ec480a07fc'), JSON.stringify(pkg));
+    writeFileSync(
+      f.packagePath('launch_00000000-0000-7446-a6b2-77ec480a07fc'),
+      JSON.stringify(pkg)
+    );
     expect(
       await f.send(
         'turn.start',
         f.startBody(
-          'as_00000000-0000-7446-a6b2-77ec480a07fc',
+          'launch_00000000-0000-7446-a6b2-77ec480a07fc',
           'tu_00000000-0000-7982-9f56-89708739a5cb'
         )
       )
     ).toMatchObject({
       disposition: 'succeeded',
     });
-    await f.settle('as_00000000-0000-7446-a6b2-77ec480a07fc');
+    await f.settle('launch_00000000-0000-7446-a6b2-77ec480a07fc');
     f.writePackage(
-      'as_00000000-0000-7446-a6b2-77ec480a07fc',
+      'launch_00000000-0000-7446-a6b2-77ec480a07fc',
       'tu_00000000-0000-74a4-be6b-7e0d730e577e'
     );
     const changed = JSON.parse(
-      readFileSync(f.packagePath('as_00000000-0000-7446-a6b2-77ec480a07fc'), 'utf8')
+      readFileSync(f.packagePath('launch_00000000-0000-7446-a6b2-77ec480a07fc'), 'utf8')
     );
     changed.runtime.environment = {
       ...pkg.runtime.environment,
       values: { SETTING: 'changed', EMPTY: '' },
     };
     writeFileSync(
-      f.packagePath('as_00000000-0000-7446-a6b2-77ec480a07fc'),
+      f.packagePath('launch_00000000-0000-7446-a6b2-77ec480a07fc'),
       JSON.stringify(changed)
     );
     expect(
       await f.send(
         'turn.start',
         f.startBody(
-          'as_00000000-0000-7446-a6b2-77ec480a07fc',
+          'launch_00000000-0000-7446-a6b2-77ec480a07fc',
           'tu_00000000-0000-74a4-be6b-7e0d730e577e'
         )
       )
@@ -8366,11 +8420,11 @@ describe('as_00000000-0000-7365-a591-c8020c856a67 public native environment', ()
 
   it('applies benign and empty values only to the addressed child', async () => {
     const f = harnessFixture();
-    const opened = await f.open('as_00000000-0000-7446-a6b2-77ec480a07fc', {
+    const opened = await f.open('launch_00000000-0000-7446-a6b2-77ec480a07fc', {
       nativeEnvironment: { HELLO_NATIVE: 'hello', EMPTY_NATIVE: '' },
     });
     expect(opened.disposition).toBe('succeeded');
-    await f.open('as_00000000-0000-7ab7-b38f-79a3e328c12f', {
+    await f.open('launch_00000000-0000-7ab7-b38f-79a3e328c12f', {
       threadId: 'th_00000000-0000-7c33-b001-514907f3409a',
     });
     expect(f.fake.residents[0]?.input.environment.HELLO_NATIVE).toBe('hello');
@@ -8382,29 +8436,29 @@ describe('as_00000000-0000-7365-a591-c8020c856a67 public native environment', ()
 
 it('projects canonical effort and empty advertised levels while parsing a per-Turn package', async () => {
   const f = harnessFixture();
-  await f.open('as_00000000-0000-75b0-a387-3019b80ed6d1');
+  await f.open('launch_00000000-0000-75b0-a387-3019b80ed6d1');
   f.writePackage(
-    'as_00000000-0000-75b0-a387-3019b80ed6d1',
+    'launch_00000000-0000-75b0-a387-3019b80ed6d1',
     'tu_00000000-0000-7e49-8268-e35715b55d0c'
   );
   const pkg = JSON.parse(
-    readFileSync(f.packagePath('as_00000000-0000-75b0-a387-3019b80ed6d1'), 'utf8')
+    readFileSync(f.packagePath('launch_00000000-0000-75b0-a387-3019b80ed6d1'), 'utf8')
   );
   pkg.llm.reasoningEffort = 'none';
   pkg.llm.routes[0].reasoningEffortLevels = [];
-  writeFileSync(f.packagePath('as_00000000-0000-75b0-a387-3019b80ed6d1'), JSON.stringify(pkg));
+  writeFileSync(f.packagePath('launch_00000000-0000-75b0-a387-3019b80ed6d1'), JSON.stringify(pkg));
   expect(
     await f.send(
       'turn.start',
       f.startBody(
-        'as_00000000-0000-75b0-a387-3019b80ed6d1',
+        'launch_00000000-0000-75b0-a387-3019b80ed6d1',
         'tu_00000000-0000-7e49-8268-e35715b55d0c'
       )
     )
   ).toMatchObject({
     disposition: 'succeeded',
   });
-  await f.settle('as_00000000-0000-75b0-a387-3019b80ed6d1');
+  await f.settle('launch_00000000-0000-75b0-a387-3019b80ed6d1');
   expect(f.fake.residents[0]?.turns).toHaveLength(1);
   expect(f.fake.residents[0]?.turns[0]?.reasoningEffort).toBe('none');
   expect(f.fake.residents[0]?.turns[0]?.allowedLlmRoutes[0]?.reasoningEffortLevels).toEqual([]);
@@ -8414,25 +8468,28 @@ it.each(['turn', 'route'])(
   'rejects an unknown %s effort before native Turn effects',
   async (where) => {
     const f = harnessFixture();
-    await f.open('as_00000000-0000-75b0-a387-3019b80ed6d1');
+    await f.open('launch_00000000-0000-75b0-a387-3019b80ed6d1');
     f.writePackage(
-      'as_00000000-0000-75b0-a387-3019b80ed6d1',
+      'launch_00000000-0000-75b0-a387-3019b80ed6d1',
       'tu_00000000-0000-7e49-8268-e35715b55d0c'
     );
     const pkg = JSON.parse(
-      readFileSync(f.packagePath('as_00000000-0000-75b0-a387-3019b80ed6d1'), 'utf8')
+      readFileSync(f.packagePath('launch_00000000-0000-75b0-a387-3019b80ed6d1'), 'utf8')
     );
     if (where === 'turn') pkg.llm.reasoningEffort = 'ultra';
     else pkg.llm.routes[0].reasoningEffortLevels = ['ultra'];
-    writeFileSync(f.packagePath('as_00000000-0000-75b0-a387-3019b80ed6d1'), JSON.stringify(pkg));
+    writeFileSync(
+      f.packagePath('launch_00000000-0000-75b0-a387-3019b80ed6d1'),
+      JSON.stringify(pkg)
+    );
     await f.send(
       'turn.start',
       f.startBody(
-        'as_00000000-0000-75b0-a387-3019b80ed6d1',
+        'launch_00000000-0000-75b0-a387-3019b80ed6d1',
         'tu_00000000-0000-7e49-8268-e35715b55d0c'
       )
     );
-    await f.settle('as_00000000-0000-75b0-a387-3019b80ed6d1');
+    await f.settle('launch_00000000-0000-75b0-a387-3019b80ed6d1');
     expect(f.fake.residents[0]?.turns).toHaveLength(0);
   }
 );
@@ -8449,7 +8506,7 @@ describe('Harness same-Turn live steer', () => {
     const fake = fakeAdapter({ steer: native });
     fake.script.push({ kind: 'hold' });
     const f = harnessFixture({ adapter: fake });
-    const launchId = fixtureId('as', 'steer');
+    const launchId = fixtureId('launch', 'steer');
     const turnId = fixtureId('tu', 'steer');
     await f.open(launchId);
     expect((await f.start(launchId, turnId)).disposition).toBe('succeeded');
@@ -8523,7 +8580,7 @@ describe('Harness same-Turn live steer', () => {
       const fake = fakeAdapter({ steer: native });
       fake.script.push({ kind: 'hold' });
       const f = harnessFixture({ adapter: fake });
-      const launchId = fixtureId('as', `uncertain-steer-${fault}`);
+      const launchId = fixtureId('launch', `uncertain-steer-${fault}`);
       const turnId = fixtureId('tu', `uncertain-steer-${fault}`);
       await f.open(launchId);
       expect((await f.start(launchId, turnId)).disposition).toBe('succeeded');
@@ -8571,7 +8628,7 @@ describe('Harness same-Turn live steer', () => {
  */
 function nativeLoginHolderFixture(mode: 'harness' | 'gateway' = 'harness') {
   const f = harnessFixture();
-  const launchId = allocateEntityId('as');
+  const launchId = allocateEntityId('launch');
   const turnId = allocateEntityId('tu');
   const threadId = f.startBody(launchId, turnId).threadId;
   const workspaceId = f.startBody(launchId, turnId).workspaceId;
@@ -8711,8 +8768,7 @@ function nativeLoginHolderFixture(mode: 'harness' | 'gateway' = 'harness') {
       },
       vault: {
         references: mode === 'harness' ? [{ id: vaultId, kind: 'runtime-ref' }] : [],
-        grants:
-          mode === 'harness' ? [{ id: grantId, vaultRefId: vaultId, scope: 'agent-session' }] : [],
+        grants: mode === 'harness' ? [{ id: grantId, vaultRefId: vaultId, scope: 'launch' }] : [],
       },
       policy: {
         snapshotId: 'isolated-holder',

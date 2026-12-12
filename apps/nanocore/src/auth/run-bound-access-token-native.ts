@@ -53,7 +53,7 @@ function originalSupply(db: CoreDb, plan: VaultInjectionPlanRecord) {
     !grant ||
     !reference ||
     grant.issuance !== 'target' ||
-    grant.lifetime !== 'agent-session' ||
+    grant.lifetime !== 'launch' ||
     !grant.targetLaunchId ||
     !grant.targetAgentId ||
     grant.targetCapabilityId !== null ||

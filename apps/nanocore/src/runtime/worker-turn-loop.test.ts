@@ -177,7 +177,7 @@ describe('worker turn loop', () => {
           coreDb,
           store,
           'req_worker_1',
-          testEntityId('as', 'session_worker_1')
+          testEntityId('launch', 'session_worker_1')
         ),
         awaitWorker: () => ({
           stopReason: 'completed',
@@ -190,7 +190,7 @@ describe('worker turn loop', () => {
       expect(result).not.toHaveProperty('queues');
       expect(result).toMatchObject({
         turnId: 'tu_00000000-0000-70bb-b641-bbcd02b08432',
-        workerSessionId: testEntityId('as', 'session_worker_1'),
+        workerSessionId: testEntityId('launch', 'session_worker_1'),
         stopDecision: {
           outcome: 'review',
           shouldStop: true,
@@ -212,7 +212,7 @@ describe('worker turn loop', () => {
         goalId: 'goal_demo',
         taskId: 'task_demo',
         stage: 'completed',
-        workerSessionId: testEntityId('as', 'session_worker_1'),
+        workerSessionId: testEntityId('launch', 'session_worker_1'),
         contextDigest: 'ctxpkg_sha256_demo',
         stopReason: 'completed',
       });
@@ -464,7 +464,7 @@ describe('worker turn loop', () => {
             coreDb,
             store,
             'req_worker_admin_authority',
-            testEntityId('as', 'session_worker_admin_authority'),
+            testEntityId('launch', 'session_worker_admin_authority'),
             'usr_00000000-0000-7916-9acc-f85082f95261',
             {
               kind: 'token',
@@ -781,7 +781,7 @@ it('binds the selected launch before outside worker entry and acknowledgement', 
   const coreDb = await createCoreDb();
   const workspaceDb = createWorkspaceDb(coreDb);
   const store = await createDemoStore({ dataRoot: coreDb.dataRoot });
-  const sessionId = 'as_00000000-0000-754f-9277-4058a2a883d1';
+  const sessionId = 'launch_00000000-0000-754f-9277-4058a2a883d1';
   const entered = Promise.withResolvers<void>();
   const release = Promise.withResolvers<void>();
   const running = runWorkerTurnLoop({
@@ -875,7 +875,7 @@ it.each(['authority-denial', 'restart-cleanup', 'incomplete-lease'] as const)(
       403
     );
     let launches = 0;
-    const sessionId = 'as_00000000-0000-74bb-aa9a-de1be4d761f4';
+    const sessionId = 'launch_00000000-0000-74bb-aa9a-de1be4d761f4';
     try {
       await expect(
         runWorkerTurnLoop({
@@ -1008,7 +1008,7 @@ it.each(['authority-denial', 'restart-cleanup', 'incomplete-lease'] as const)(
       if (failure === 'incomplete-lease')
         coreDb.sqlite
           .prepare('UPDATE scheduler_execution_attempts SET launch_id=? WHERE turn_id=?')
-          .run('as_00000000-0000-7099-938c-16baf0c1baa4', checkpoint.turnId);
+          .run('launch_00000000-0000-7099-938c-16baf0c1baa4', checkpoint.turnId);
       await shutdownControlStoreWorkerClient();
       workspaceDb.sqlite.close();
       coreDb.sqlite.close();
@@ -1103,7 +1103,7 @@ it('refuses mismatched callback lineage before acknowledgement or executor effec
             coreDb,
             store,
             'req_mismatch',
-            'as_00000000-0000-7c7c-9c87-2e281beb00cd',
+            'launch_00000000-0000-7c7c-9c87-2e281beb00cd',
             'usr_00000000-0000-7000-8000-000000000001',
             undefined,
             {
@@ -1117,7 +1117,7 @@ it('refuses mismatched callback lineage before acknowledgement or executor effec
           )({
             ...input,
             onAdmitted: (turn, _session) =>
-              onAdmitted(turn, 'as_00000000-0000-7099-938c-16baf0c1baa4'),
+              onAdmitted(turn, 'launch_00000000-0000-7099-938c-16baf0c1baa4'),
           }),
         awaitWorker: () => ({ stopReason: 'completed' }),
       })
@@ -1168,7 +1168,7 @@ it('late admission callbacks preserve a terminal binding and cannot recreate a l
           coreDb,
           store,
           'req_late',
-          'as_00000000-0000-74d5-8679-7772bcbbc47b'
+          'launch_00000000-0000-74d5-8679-7772bcbbc47b'
         )(input);
       },
       awaitWorker: () => ({ stopReason: 'completed' }),
@@ -1182,12 +1182,12 @@ it('late admission callbacks preserve a terminal binding and cannot recreate a l
     expect(before).toMatchObject({
       stage: 'completed',
       stopReason: 'completed',
-      workerSessionId: 'as_00000000-0000-74d5-8679-7772bcbbc47b',
+      workerSessionId: 'launch_00000000-0000-74d5-8679-7772bcbbc47b',
     });
     await expect(
       callback(
         store.getTurnById('tu_00000000-0000-7b56-819e-feee751c1be8'),
-        'as_00000000-0000-74d5-8679-7772bcbbc47b'
+        'launch_00000000-0000-74d5-8679-7772bcbbc47b'
       )
     ).rejects.toThrow(TurnStartValidationError);
     expect(
@@ -1214,7 +1214,7 @@ it('late admission callbacks preserve a terminal binding and cannot recreate a l
     await expect(
       callback(
         store.getTurnById('tu_00000000-0000-7b56-819e-feee751c1be8'),
-        'as_00000000-0000-74d5-8679-7772bcbbc47b'
+        'launch_00000000-0000-74d5-8679-7772bcbbc47b'
       )
     ).rejects.toThrow(TurnStartValidationError);
     expect(
@@ -1257,7 +1257,7 @@ it('a late completion error preserves an already terminal checkpoint and its exa
           coreDb,
           store,
           'req_terminal',
-          'as_00000000-0000-7fc9-a4b3-5d9a4fa54ed7'
+          'launch_00000000-0000-7fc9-a4b3-5d9a4fa54ed7'
         ),
         awaitWorker: async () => {
           terminal = await updateWorkerCheckpoint(workspaceDb, {
@@ -1283,7 +1283,7 @@ it('a late completion error preserves an already terminal checkpoint and its exa
     expect(terminal!).toMatchObject({
       stage: 'completed',
       stopReason: 'completed',
-      workerSessionId: 'as_00000000-0000-7fc9-a4b3-5d9a4fa54ed7',
+      workerSessionId: 'launch_00000000-0000-7fc9-a4b3-5d9a4fa54ed7',
     });
   } finally {
     await shutdownControlStoreWorkerClient();
@@ -1400,7 +1400,7 @@ it('proves an attached never-submitted checkpoint only from the exact admitted N
   const workspaceDb = createWorkspaceDb(coreDb);
   const store = await createDemoStore({ dataRoot: coreDb.dataRoot });
   const invocation = cancelledLoopInput(coreDb, workspaceDb, store);
-  const sessionId = testEntityId('as', 'attached-never-submitted');
+  const sessionId = testEntityId('launch', 'attached-never-submitted');
   const prepared = preparedWorkerTurn(false);
   const refusal = new TurnStartValidationError(
     'recovery_required',
@@ -1559,7 +1559,7 @@ it.each([
         recordTestExecutionAttempt(coreDb, {
           entry: requireSchedulerAdmissionEntry(coreDb, row.id),
           attemptId: 'attempt_00000000-0000-752d-b6ea-948c6ffce000',
-          launchId: 'as_00000000-0000-7c9b-868b-c8bf0628ce98',
+          launchId: 'launch_00000000-0000-7c9b-868b-c8bf0628ce98',
           inputRef: 'aepsnap_refusal',
           bindingRef: 'attempt-binding:refusal',
           sessionCompatibilityKey: `sha256:${'b'.repeat(64)}`,
@@ -1613,7 +1613,7 @@ it.each([
           createNanoHostHarnessRuntime(owner, runtime);
           const handle = {
             bindingCompatibilityKey: 'b'.repeat(64),
-            launchId: 'as_00000000-0000-7c9b-868b-c8bf0628ce98',
+            launchId: 'launch_00000000-0000-7c9b-868b-c8bf0628ce98',
             harnessHandleId: 'as-binding',
             effectiveSetupGeneration: 1,
             harnessInstanceId: 'harness',
@@ -1649,7 +1649,7 @@ it.each([
             .prepare(`INSERT INTO worker_backend_sessions (
         attempt_id, workspace_id, thread_id, turn_id, launch_id, package_snapshot_id, backend_kind, deployment_id,
         backend_session_id, staging_directory_ref, workspace_handoff_state, state, created_at, updated_at, origin_physical_epoch
-        ) VALUES ('lease_refusal', 'ws_00000000-0000-7000-8000-000000000001', 'th_00000000-0000-7000-8000-000000000001', 'tu_00000000-0000-7952-9279-bc2b017e274b', 'as_00000000-0000-7c9b-868b-c8bf0628ce98', 'aepsnap_refusal', 'openshell', 'deployment',
+        ) VALUES ('lease_refusal', 'ws_00000000-0000-7000-8000-000000000001', 'th_00000000-0000-7000-8000-000000000001', 'tu_00000000-0000-7952-9279-bc2b017e274b', 'launch_00000000-0000-7c9b-868b-c8bf0628ce98', 'aepsnap_refusal', 'openshell', 'deployment',
         'backend', 'staging', 'pending', 'materializing', ?, ?, ?)`)
             .run(at, at, 'hepoch_019af584-eeee-7abc-8123-456789abcdef')
         );
@@ -1658,7 +1658,7 @@ it.each([
           sqlite
             .prepare(`INSERT INTO worker_control_records (
         workspace_id, thread_id, turn_id, launch_id, package_snapshot_id, request_id, operation, record_key, sequence, record_json, accepted_at
-        ) VALUES ('ws_00000000-0000-7000-8000-000000000001', 'th_00000000-0000-7000-8000-000000000001', 'tu_00000000-0000-7952-9279-bc2b017e274b', 'as_00000000-0000-7c9b-868b-c8bf0628ce98', 'aepsnap_refusal', 'req_refusal', 'observe', 'key', 1, '{}', ?)`)
+        ) VALUES ('ws_00000000-0000-7000-8000-000000000001', 'th_00000000-0000-7000-8000-000000000001', 'tu_00000000-0000-7952-9279-bc2b017e274b', 'launch_00000000-0000-7c9b-868b-c8bf0628ce98', 'aepsnap_refusal', 'req_refusal', 'observe', 'key', 1, '{}', ?)`)
             .run(at)
         );
       if (kind === 'runtime-evidence')

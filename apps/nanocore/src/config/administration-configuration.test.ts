@@ -293,7 +293,7 @@ async function mcpPolicyFixture(observed = true) {
     .workspaceMcpServerCatalogs.find((entry) => entry.workspaceId === f.workspaceId)!.catalog;
   const environmentPackage = await resolveAgentEnvironmentPackage({
     captureCoverage: { scope: 'server', value: 'off' },
-    launchId: allocateEntityId('as'),
+    launchId: allocateEntityId('launch'),
     agentSetup: createTestAgentSetup({ mcpIds: ['issues'] }),
     backend: { kind: 'openshell' },
     createdAt: new Date().toISOString(),

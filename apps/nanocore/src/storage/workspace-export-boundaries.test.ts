@@ -559,14 +559,20 @@ describe('workspace export route boundaries', () => {
     );
     const db = createTestWorkspaceDb(dataRoot, 'ws_00000000-0000-7000-8000-000000000001');
     try {
-      admitTestThreadRun(db, turn.threadId, turn.id, 'as_00000000-0000-7191-a06d-dfd2a31b7d87', {
-        environmentPackageSnapshotId: 'export-untraced',
-        retainedStorage: {
-          storageRef: 'wst_00000000-0000-7ac8-9f6c-13552db6aa87',
-          workSlotRef: 'slot',
-          attachmentGeneration: 1,
-        },
-      }).finish();
+      admitTestThreadRun(
+        db,
+        turn.threadId,
+        turn.id,
+        'launch_00000000-0000-7191-a06d-dfd2a31b7d87',
+        {
+          environmentPackageSnapshotId: 'export-untraced',
+          retainedStorage: {
+            storageRef: 'wst_00000000-0000-7ac8-9f6c-13552db6aa87',
+            workSlotRef: 'slot',
+            attachmentGeneration: 1,
+          },
+        }
+      ).finish();
     } finally {
       db.sqlite.close();
     }

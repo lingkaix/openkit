@@ -1452,7 +1452,7 @@ describe('Codex App Server adapter', () => {
       const startupFailures: unknown[] = [];
       let started = false;
       const lineage = {
-        launchId: 'as_00000000-0000-7d2a-839d-e6c0a55127b5',
+        launchId: 'launch_00000000-0000-7d2a-839d-e6c0a55127b5',
         packageSnapshotId: 'pkg_codex',
         threadId: 'th_00000000-0000-73d3-bcd1-416c0245cba5',
         turnId: 'tu_00000000-0000-7e9f-8e6f-02b73d71a9bb',
@@ -1897,7 +1897,7 @@ describe('Codex App Server adapter', () => {
       );
       sessions.push(session);
       const lineage = {
-        launchId: 'as_00000000-0000-7d2a-839d-e6c0a55127b5',
+        launchId: 'launch_00000000-0000-7d2a-839d-e6c0a55127b5',
         packageSnapshotId: 'pkg_codex',
         threadId: 'th_00000000-0000-73d3-bcd1-416c0245cba5',
         turnId: 'tu_00000000-0000-7e9f-8e6f-02b73d71a9bb',
@@ -2478,7 +2478,7 @@ describe('Codex App Server adapter', () => {
         openInput(roots, {
           ...bindings,
           resumeReference: reference,
-          launchId: 'as_00000000-0000-7676-bc56-917f2bb67701',
+          launchId: 'launch_00000000-0000-7676-bc56-917f2bb67701',
         }),
         {
           binaryPath: vendorBinary,
@@ -2766,7 +2766,7 @@ Authorization = "Bearer retained-capability-auth"
     const successor = await testAdapter.openSession(
       openInput(roots, {
         resumeReference: reference,
-        launchId: 'as_00000000-0000-73b4-9218-bee8c780d47a',
+        launchId: 'launch_00000000-0000-73b4-9218-bee8c780d47a',
         inferenceBaseUrl: `http://127.0.0.1:${inference.port}/inference/v1`,
         capabilityBaseUrl: `http://127.0.0.1:${mcp.port}/capabilities`,
       })
@@ -3348,7 +3348,7 @@ let buffer = ''; process.stdin.on('data', chunk => { buffer += chunk; let i; whi
       openInput(otherRoots, {
         inferenceBaseUrl: input.loopback.inferenceBaseUrl,
         capabilityBaseUrl: input.loopback.capabilityBaseUrl,
-        launchId: 'as_00000000-0000-7436-9246-ac6dd3ca3fe4',
+        launchId: 'launch_00000000-0000-7436-9246-ac6dd3ca3fe4',
       })
     );
     sessions.push(other);
@@ -3415,7 +3415,7 @@ let buffer = ''; process.stdin.on('data', chunk => { buffer += chunk; let i; whi
     const idleRequests = mcp.requestCount;
     const successor = await testAdapter.openSession({
       ...input,
-      launchId: 'as_00000000-0000-7d64-be09-6490df81a852',
+      launchId: 'launch_00000000-0000-7d64-be09-6490df81a852',
       controlRoot: successorControl,
       loopback: {
         ...input.loopback,
@@ -3466,7 +3466,7 @@ let buffer = ''; process.stdin.on('data', chunk => { buffer += chunk; let i; whi
     await expect(
       testAdapter.openSession({
         ...input,
-        launchId: 'as_00000000-0000-7b98-96b8-96ffa0be3631',
+        launchId: 'launch_00000000-0000-7b98-96b8-96ffa0be3631',
         controlRoot: roots.control,
         resumeReference: new TextEncoder().encode('00000000-0000-0000-0000-000000000000'),
       })
@@ -5189,7 +5189,7 @@ function openInput(
   environment: Record<string, string> = {}
 ): WorkerResidentOpenInput {
   return {
-    launchId: overrides.launchId ?? 'as_00000000-0000-7d2a-839d-e6c0a55127b5',
+    launchId: overrides.launchId ?? 'launch_00000000-0000-7d2a-839d-e6c0a55127b5',
     controlRoot: roots.control,
     environment: {
       PATH: process.env.PATH ?? '',

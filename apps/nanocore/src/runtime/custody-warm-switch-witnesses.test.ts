@@ -339,8 +339,8 @@ async function createWarmSwitchFixture(
         workspaceId: DEMO_WORKSPACE_ID,
         ...(holder === 'a' && options.narrowMountedFile === 'session'
           ? {
-              lifetime: 'agent-session' as const,
-              targetLaunchId: testEntityId('as', `custody-${label}-a`),
+              lifetime: 'launch' as const,
+              targetLaunchId: testEntityId('launch', `custody-${label}-a`),
             }
           : { lifetime: 'workspace' as const }),
         ...(holder === 'a' && options.narrowMountedFile === 'agent'
@@ -462,7 +462,7 @@ async function createWarmSwitchFixture(
       triggerActor,
     });
     await publishAdmission(store, entry);
-    const launchId = reuseLaunchId ?? testEntityId('as', `custody-${label}-${name}`);
+    const launchId = reuseLaunchId ?? testEntityId('launch', `custody-${label}-${name}`);
     return {
       entry,
       async run() {

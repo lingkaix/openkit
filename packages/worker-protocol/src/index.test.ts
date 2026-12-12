@@ -40,7 +40,7 @@ const lineage = {
   workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
   threadId: 'th_00000000-0000-7000-8000-000000000001',
   turnId: 'tu_00000000-0000-77e3-bfde-66477d556f64',
-  launchId: 'as_00000000-0000-7860-9e37-d1a60b30c856',
+  launchId: 'launch_00000000-0000-7860-9e37-d1a60b30c856',
   packageSnapshotId: 'aep_demo',
   requestId: 'req_demo',
 };

@@ -187,7 +187,7 @@ async function createCoreAudienceFixture() {
   recordTestExecutionAttempt(coreDb, {
     entry,
     attemptId: testEntityId('attempt', `lease_${approvalTurn.id}`),
-    launchId: testEntityId('as', `as_${approvalTurn.id}`),
+    launchId: testEntityId('launch', `as_${approvalTurn.id}`),
     inputRef: `pkg_${approvalTurn.id}`,
     bindingRef: `binding_${approvalTurn.id}`,
     sessionCompatibilityKey: 'audience-fixture',

@@ -965,7 +965,7 @@ describe('central Workspace operation authorizer', () => {
     recordTestExecutionAttempt(fixture.coreDb, {
       entry,
       attemptId: testEntityId('attempt', 'lease_worker_admin'),
-      launchId: 'as_00000000-0000-7bbb-87ab-08921157e60d',
+      launchId: 'launch_00000000-0000-7bbb-87ab-08921157e60d',
       inputRef: 'snapshot_worker_admin',
       bindingRef: 'lease-token:worker-admin',
       sessionCompatibilityKey: 'sha256:worker-admin',
@@ -975,7 +975,7 @@ describe('central Workspace operation authorizer', () => {
       workspaceId: fixture.workspace.id,
       threadId: fixture.turn.threadId,
       turnId: 'tu_00000000-0000-7615-b8c7-8be649d29bd5',
-      launchId: 'as_00000000-0000-7bbb-87ab-08921157e60d',
+      launchId: 'launch_00000000-0000-7bbb-87ab-08921157e60d',
       packageSnapshotId: 'snapshot_worker_admin',
       triggerActor: { kind: 'user', id: 'usr_00000000-0000-7241-80d8-0d46cb74b40d' } as const,
     };
@@ -1184,7 +1184,7 @@ describe('central Workspace operation authorizer', () => {
       recordTestExecutionAttempt(fixture.coreDb, {
         entry,
         attemptId: testEntityId('attempt', 'strict_authority'),
-        launchId: testEntityId('as', 'strict_authority'),
+        launchId: testEntityId('launch', 'strict_authority'),
         inputRef: 'snapshot_strict_authority',
         bindingRef: 'binding_strict_authority',
         sessionCompatibilityKey: 'sha256:strict-authority',
@@ -1194,7 +1194,7 @@ describe('central Workspace operation authorizer', () => {
         workspaceId: entry.workspaceId,
         threadId: entry.threadId,
         turnId: entry.turnId,
-        launchId: testEntityId('as', 'strict_authority'),
+        launchId: testEntityId('launch', 'strict_authority'),
         packageSnapshotId: 'snapshot_strict_authority',
         triggerActor: actor,
       };

@@ -37,7 +37,7 @@ const identity: WorkspaceCollectionIdentity = {
   sandboxId: 'sbxi_01890f3e-0000-7000-8000-000000000001',
   workSlot: 'slot',
   collectionId: 'baseline',
-  launchId: 'as_01890f3e-0000-7000-8000-000000000001',
+  launchId: 'launch_01890f3e-0000-7000-8000-000000000001',
   threadId: 'th_01890f3e-0000-7000-8000-000000000001',
   turnId: 'tu_01890f3e-0000-7000-8000-000000000001',
   packageSnapshotId: 'package',
@@ -394,7 +394,7 @@ describe('durable snapshot chain', () => {
       expect(() =>
         acceptWorkspaceBaseline(
           db,
-          { ...identity, launchId: 'as_01890f3e-0000-7000-8000-000000000002' },
+          { ...identity, launchId: 'launch_01890f3e-0000-7000-8000-000000000002' },
           base,
           base.tree
         )
@@ -649,7 +649,7 @@ describe('native baseline owner deciding cases', () => {
     expect(baselineRows(f.db)).toEqual(initialized);
     for (const changed of [
       unrelated,
-      { ...identity, launchId: 'as_01890f3e-0000-7000-8000-000000000002' },
+      { ...identity, launchId: 'launch_01890f3e-0000-7000-8000-000000000002' },
       { ...identity, threadId: 'th_01890f3e-0000-7000-8000-000000000002' },
       { ...identity, storageRef: 'wst_01890f3e-0000-7000-8000-000000000002' },
       { ...identity, scopeDigest: `sha256:${'f'.repeat(64)}` },
