@@ -735,6 +735,7 @@ const nanoHostHarnessTurnInput = ControlHarnessLifecycleInputSchema.refine(
         | 'operation.settle'
         | 'session-binding.open'
         | 'runtime.create'
+        | 'sandbox.retire-unused-turn'
         | 'sandbox.seal-stopped-ingress'
         | 'sandbox.dispose-idle-members'
         | 'sandbox.remove-by-binding'
@@ -748,6 +749,7 @@ const nanoHostHarnessTurnInput = ControlHarnessLifecycleInputSchema.refine(
     input.kind === 'operation.settle' ||
     input.kind === 'session-binding.open' ||
     input.kind === 'runtime.create' ||
+    input.kind === 'sandbox.retire-unused-turn' ||
     input.kind === 'sandbox.seal-stopped-ingress' ||
     input.kind === 'sandbox.dispose-idle-members' ||
     input.kind === 'sandbox.remove-by-binding' ||

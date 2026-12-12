@@ -635,6 +635,16 @@ const bootResult = await runBootPhases({
               timestamp,
             });
           },
+          retireUnusedSandboxTurn: async (attempt) => {
+            if (nanoHostStorage.state !== 'ready' || attempt.backendId !== 'nanohost') return false;
+            return (
+              (await nanoHostStorage.value.owner.harnessLifecycle({
+                kind: 'sandbox.retire-unused-turn',
+                attemptId: attempt.attemptId,
+                timestamp: new Date().toISOString(),
+              })) === 'settled'
+            );
+          },
           readNanoHostPreEffectEvidence: (read) => {
             if (nanoHostStorage.state !== 'ready') return false;
             const proof = nanoHostStorage.value.owner.read(read);

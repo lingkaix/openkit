@@ -50,6 +50,36 @@ export function readQueuedSandboxTurn(
   };
 }
 
+/** The deciding Native cleanup reads absence of this exact T1 on the admitted Workspace. */
+export function wasSandboxTurnNeverAdmitted(
+  sqlite: Database.Database,
+  turnId: string,
+  threadId: string,
+  revision: number
+): boolean {
+  if (readDurableOriginalCommitByKey(sqlite, `turn-admit:${turnId}:${revision}`)) return false;
+  const db = drizzle(sqlite);
+  const turn = db
+    .select({ status: controlTurns.status, revision: controlTurns.revision })
+    .from(controlTurns)
+    .where(and(eq(controlTurns.id, turnId), eq(controlTurns.threadId, threadId)))
+    .get();
+  if (!turn || turn.revision < revision) return false;
+  if (turn.status === 'pending') return true;
+  const edge = turn.status === 'failed' ? 'T2' : turn.status === 'cancelled' ? 'T3' : undefined;
+  if (!edge) return false;
+  const original = readDurableOriginalCommitByKey(
+    sqlite,
+    `turn-edge:${turnId}:${edge}:${revision}`
+  );
+  return (
+    original?.ownerModule === 'History' &&
+    original.objectName === 'Turn' &&
+    original.edgeId === edge &&
+    parseRecordObject(original.intentJson).threadId === threadId
+  );
+}
+
 /** Captures a cached Workspace reader before launch, outside the Native poll/result path. */
 export function captureSandboxTurnRunningRead(
   path: string,

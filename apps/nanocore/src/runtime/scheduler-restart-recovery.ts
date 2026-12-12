@@ -42,6 +42,8 @@ export interface RunSchedulerRestartRecoveryInput {
   readonly readNanoHostPreEffectEvidence?: (read: (sqlite: CoreDb['sqlite']) => boolean) => boolean;
   /** Boot S7 PIN hook (r13): pins busy surviving Sandboxes before BIND/JOIN/J2 admission. */
   readonly pinBusySurvivingSandboxes?: (timestamp: string) => Promise<void> | void;
+  /** Disposes an exact unused Native reservation under the fenced Core attempt. */
+  readonly retireUnusedSandboxTurn?: (attempt: SchedulerExecutionAttemptRecord) => Promise<boolean>;
   readonly isTurnExecutionActive?: (turnId: string) => boolean;
   readonly now?: () => string;
   readonly projectRecoveredTurn: (
@@ -49,13 +51,13 @@ export interface RunSchedulerRestartRecoveryInput {
   ) => Promise<{ readonly status: RecoveredTurnStatus }>;
 }
 /**
- * Attempts that were unfinished when this process started. Each stays `closing` with its run
- * authority revoked and its resources occupied; nothing in this process inspects, cancels,
- * cleans, releases or adopts them. The value records whether the interrupted Turn is published.
+ * Attempts kept `closing` by restart recovery. Revoked run authority prevents preceding work
+ * from resuming. Resources stay occupied until the original cleanup proves their release.
+ * The value records whether the terminal Turn is published.
  */
 export type RestartHeldAttempts = Map<string, 'published' | 'unpublished'>;
 
-/** Restart interrupts every unfinished attempt and holds its resources; nothing is resumed or replayed. */
+/** Fences unfinished attempts before classifying their original Native and Workspace evidence. */
 export async function runSchedulerRestartRecovery(
   coreDb: CoreDb,
   input: RunSchedulerRestartRecoveryInput
@@ -124,10 +126,14 @@ async function publishHeldTurn(
   attempt: SchedulerExecutionAttemptRecord
 ): Promise<boolean> {
   try {
+    const unused =
+      attempt.terminalCause === 'restart-interrupted' &&
+      attempt.deadline === null &&
+      (await input.retireUnusedSandboxTurn?.(attempt));
     await input.projectRecoveredTurn({
       ...attempt,
       packageSnapshotId: attempt.inputRef,
-      interrupted: true,
+      ...(unused ? {} : { interrupted: true }),
     });
     return true;
   } catch {

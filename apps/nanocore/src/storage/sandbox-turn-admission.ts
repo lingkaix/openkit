@@ -21,7 +21,13 @@ export function readOriginalSandboxTurnAdmission(
 ) {
   const key = `participant-run:${input.attemptId}:${input.operationId}`;
   const original = readDurableOriginalCommitByKey(sqlite, key);
-  if (original?.ownerModule !== 'Execution' || original.committedState !== 'Claimed') return null;
+  if (
+    original?.ownerModule !== 'Execution' ||
+    original.objectName !== 'SandboxParticipant' ||
+    original.committedState !== 'Claimed' ||
+    original.requestId !== input.attemptId
+  )
+    return null;
   const fact = originalReservation.parse(JSON.parse(original.intentJson));
   const { participantId, ...admission } = fact;
   if (!isDeepStrictEqual(input, admission))
@@ -41,8 +47,15 @@ export function readSandboxTurnAdmission(sqlite: Database.Database, input: Sandb
       AND p.thread_id=${input.threadId} AND p.turn_id=${input.turnId}
       AND p.attempt_id=${input.attemptId} AND p.run_occurrence_id=${input.attemptId}
       AND p.participant_id=${original.participantId} AND p.sandbox_incarnation=${input.incarnationId}
-      AND p.harness_instance_id=${input.harnessInstanceId}
+      AND p.harness_instance_id=${input.harnessInstanceId} AND p.harness_sequence=${input.sequence}
       AND p.agent_session_runtime_binding_id=${input.bindingId} AND p.state='claimed'
+      AND a.sandbox_runtime_id=p.sandbox_incarnation
+      AND NOT EXISTS (
+        SELECT 1 FROM sandbox_participants peer
+        WHERE peer.workspace_id=p.workspace_id AND peer.db_generation=p.db_generation
+          AND peer.run_occurrence_id=p.run_occurrence_id AND peer.participant_id<>p.participant_id
+          AND peer.state IN ('claimed', 'closing')
+      )
       AND s.lifecycle_state='open' AND s.drain_state='accepting' AND s.cleanup_state='clean'
       AND s.whole_retirement_pinned=0 AND h.ready=1 AND h.predecessor_fenced=1
       AND h.physical_epoch=s.origin_physical_epoch AND a.adapter_id=${input.harnessKind}

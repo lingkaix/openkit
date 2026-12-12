@@ -455,7 +455,10 @@ import {
   type NativeRuntimePolicyPublication,
 } from './runtime-policy-publication.js';
 import { RuntimeTargetRefusal } from './runtime-target-codecs.js';
-import { sealTaskParticipantIngress } from './sandbox-participant-native.js';
+import {
+  retireUnusedSandboxTurnReservation,
+  sealTaskParticipantIngress,
+} from './sandbox-participant-native.js';
 import { applyScopedNotebookSqlInDb } from './scoped-notebook-sql-native.js';
 import { SECURITY_TRIGGER_REFUSALS, SecurityTriggerRefusal } from './security-trigger-codecs.js';
 import { applySecurityTriggerInDb } from './security-trigger-native.js';
@@ -2339,6 +2342,37 @@ function applyNanoHostOwnerMutation(
           );
         }
         const input = mutation.input;
+        if (input.kind === 'sandbox.retire-unused-turn') {
+          const attempt = requireSchedulerExecutionAttempt(coreDb, input.attemptId);
+          if (
+            attempt.backendId !== 'nanohost' ||
+            attempt.phase !== 'closing' ||
+            attempt.terminalCause !== 'restart-interrupted' ||
+            attempt.deadline !== null
+          )
+            throw new ControlProductPreconditionError();
+          const file = readActiveWorkspaceFile(coreDb, attempt.workspaceId);
+          if (mutation.workspaceIdentity !== file.workspaceIdentity)
+            throw new ControlProductPreconditionError();
+          const retired = withCurrentPeerRead(file.path, file.workspaceIdentity, (workspace) =>
+            workspace
+              .transaction(() =>
+                retireUnusedSandboxTurnReservation(
+                  sqlite,
+                  { ...attempt, dbGeneration: file.generation, timestamp: input.timestamp },
+                  (revision) =>
+                    workLifecycleOwner.wasSandboxTurnNeverAdmitted(
+                      workspace,
+                      attempt.turnId,
+                      attempt.threadId,
+                      revision
+                    )
+                )
+              )
+              .deferred()
+          );
+          return { kind: mutation.kind, value: retired ? 'settled' : 'incomplete' };
+        }
         if (
           input.kind === 'sandbox.remove-by-binding' ||
           input.kind === 'sandbox.remove-for-harness'

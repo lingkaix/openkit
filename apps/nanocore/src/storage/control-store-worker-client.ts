@@ -812,7 +812,12 @@ export interface NanoHostOwnerBinding
       | Extract<NanoHostOwnerMutation, { kind: 'harness-lifecycle' }>['input']
       | Extract<
           ControlHarnessLifecycleInput,
-          { kind: 'sandbox.seal-stopped-ingress' | 'worker-retirement.cover' }
+          {
+            kind:
+              | 'sandbox.retire-unused-turn'
+              | 'sandbox.seal-stopped-ingress'
+              | 'worker-retirement.cover';
+          }
         >
   ): Promise<void | Extract<ControlHarnessLifecycleResult, string>>;
   readonly harnessTurnLifecycle: AdmittedNanoHostHarnessTurnLifecycle;
@@ -4443,9 +4448,15 @@ class ControlStoreWorkerClient {
             input: original,
             coreIdentity,
           } as const;
-          if (original.kind === 'operation.queue' && original.runAdmission?.phase === 'publish')
+          const workspaceAttemptId =
+            original.kind === 'sandbox.retire-unused-turn'
+              ? original.attemptId
+              : original.kind === 'operation.queue' && original.runAdmission?.phase === 'publish'
+                ? original.runAdmission.original.attemptId
+                : undefined;
+          if (workspaceAttemptId)
             return withWorkspaceForAttempt(
-              original.runAdmission.original.attemptId,
+              workspaceAttemptId,
               async (workspaceIdentity) => (await write({ ...mutation, workspaceIdentity })).value
             );
           return (await write(mutation)).value;
@@ -5196,6 +5207,11 @@ class ControlStoreWorkerClient {
               .value;
           },
           harnessLifecycle: async (input) => {
+            if (input.kind === 'sandbox.retire-unused-turn') {
+              const value = await writeHarnessTurn(input);
+              if (value === 'settled' || value === 'incomplete') return value;
+              throw new ControlStoreWorkerError('integrity', 'unknown');
+            }
             if (
               input.kind === 'sandbox.remove-by-binding' ||
               input.kind === 'sandbox.remove-for-harness'

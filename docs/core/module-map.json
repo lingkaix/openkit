@@ -754,7 +754,7 @@
         {
           "id": "P42",
           "path": "apps/nanocore/src/storage/sandbox-participant-native.ts",
-          "exports": ["sealTaskParticipantIngress"]
+          "exports": ["sealTaskParticipantIngress", "retireUnusedSandboxTurnReservation"]
         },
         {
           "id": "P43",

@@ -340,6 +340,11 @@ const harnessLifecycleInputSchema = z.discriminatedUnion('kind', [
       timestamp,
     })
     .strict(),
+  z.strictObject({
+    kind: z.literal('sandbox.retire-unused-turn'),
+    attemptId: identity,
+    timestamp,
+  }),
   z
     .object({
       kind: z.literal('sandbox.pin-boot-busy'),

@@ -15,7 +15,10 @@ import {
 import type { SandboxTurnAdmission } from './sandbox-turn-admission-codecs.js';
 import { goals } from './schema/goals.js';
 import { controlThreads } from './schema/work-product.js';
-import { assertSandboxTurnRunning } from './work-turn-admission-read.js';
+import {
+  assertSandboxTurnRunning,
+  wasSandboxTurnNeverAdmitted,
+} from './work-turn-admission-read.js';
 import {
   consumeTaskRetirement,
   isOpenWorkItemStatus,
@@ -711,6 +714,7 @@ export function createWorkLifecycleOwner() {
     },
     consumeTaskRetirement,
     assertSandboxTurnRunning,
+    wasSandboxTurnNeverAdmitted,
     recordSandboxTurnSessionReport,
     admitTurn: (...args: Parameters<typeof admitTurnWithThreadBindingInTransaction>) =>
       admitTurnWithThreadBindingInTransaction(...args),

@@ -129,55 +129,12 @@ export function sealTaskParticipantIngress(
             ? reservation.data
             : null;
         if (!originalTurnNeverStarted?.(member.turnId, original?.expectedTurnRevision)) continue;
-        // This Native transaction closes ingress and excludes future publication of the exact slot.
-        // Unused credentials and the unchanged cursor exclude any previous carriage.
-        const withdrawn = drizzle(db).get<{ sequence: number }>(sql`
-          UPDATE harness_instance_records SET operation_state = 'idle', operation = NULL,
-            operation_id = NULL, operation_sequence = NULL, command_body_json = NULL,
-            command_fingerprint = NULL, drain_state = 'draining', updated_at = ${input.timestamp}
-          WHERE harness_instance_id = ${member.harnessId} AND sandbox_runtime_id = ${member.incarnationId}
-            AND active_turn_count = 0 AND (
-              (operation = 'session.open' AND operation_id = ${member.launchRef}
-                AND operation_state = 'queued' AND operation_sequence = next_sequence) OR
-              (${original?.sequence ?? -1} = next_sequence AND operation_state IN ('idle', 'settled')
-                AND (operation_id IS NULL OR operation_id <> ${member.launchRef}))
-            )
-            AND EXISTS (SELECT 1 FROM agent_session_runtime_bindings b
-              WHERE b.agent_session_runtime_binding_id = ${member.bindingId}
-                AND b.harness_instance_id = ${member.harnessId} AND b.lifecycle_state = 'opening'
-                AND b.inference_loopback_credential_digest IS NULL AND b.capability_loopback_credential_digest IS NULL)
-          RETURNING next_sequence AS sequence`);
-        if (!withdrawn) continue;
-        const key = `participant-never-sent:${member.launchRef}`;
-        recordDurableOriginalCommitInTransaction(db, {
-          originalKey: key,
-          ownerModule: 'Execution',
-          objectName: 'SandboxParticipant',
-          committedState: 'NeverSent',
-          committedAt: input.timestamp,
-          intent: {
-            participantId: member.participantId,
-            incarnationId: member.incarnationId,
-            runOccurrenceId: member.runOccurrenceId,
-            launchRef: member.launchRef,
-            sequence: withdrawn.sequence,
-          },
-        });
-        const proof = readDurableOriginalCommitByKey(db, key)!;
-        closeSandboxParticipantInTransaction(db, {
+        retireNeverSentSandboxParticipant(db, {
+          ...member,
           workspaceId: input.workspaceId,
           dbGeneration: input.dbGeneration,
-          sandboxRuntimeId: member.incarnationId,
-          participantId: member.participantId,
-          phase: 'dispose',
+          reservedSequence: original?.sequence,
           timestamp: input.timestamp,
-          cover: {
-            kind: 'never-sent',
-            originalKey: key,
-            sequence: withdrawn.sequence,
-            digest: proof.receiptDigest,
-            outputDispositionRefs: [],
-          },
         });
       }
       recordDurableOriginalCommitInTransaction(db, {
@@ -224,6 +181,183 @@ export function sealTaskParticipantIngress(
       },
     })
   );
+}
+
+/** Disposes an unused claim only after its deciding caller has excluded publication. */
+function retireNeverSentSandboxParticipant(
+  db: Database.Database,
+  member: {
+    readonly workspaceId: string;
+    readonly dbGeneration: number;
+    readonly participantId: string;
+    readonly incarnationId: string;
+    readonly runOccurrenceId: string;
+    readonly launchRef: string;
+    readonly harnessId: string;
+    readonly bindingId: string;
+    readonly reservedSequence: number | undefined;
+    readonly timestamp: string;
+  }
+): boolean {
+  if (!db.inTransaction) throw new Error('Never-sent proof requires its Native transaction.');
+  const existing = readDurableOriginalCommitByKey(
+    db,
+    `participant-close:${member.participantId}:J2`
+  );
+  const key = `participant-never-sent:${member.launchRef}`;
+  if (existing) {
+    const intent = JSON.parse(existing.intentJson);
+    const proof = readDurableOriginalCommitByKey(db, key);
+    const retained = proof && JSON.parse(proof.intentJson);
+    return (
+      existing.ownerModule === 'Execution' &&
+      existing.objectName === 'SandboxParticipant' &&
+      existing.committedState === 'Disposed' &&
+      (existing.edgeId === 'J2' || existing.edgeId === 'S5') &&
+      intent.participantId === member.participantId &&
+      intent.sandboxRuntimeId === member.incarnationId &&
+      intent.workspaceId === member.workspaceId &&
+      intent.dbGeneration === member.dbGeneration &&
+      intent.runOccurrenceId === member.runOccurrenceId &&
+      intent.coverRef?.kind === 'never-sent' &&
+      intent.coverRef.originalKey === key &&
+      intent.coverRef.digest === proof?.receiptDigest &&
+      proof?.ownerModule === 'Execution' &&
+      proof.objectName === 'SandboxParticipant' &&
+      proof.committedState === 'NeverSent' &&
+      retained.participantId === member.participantId &&
+      retained.incarnationId === member.incarnationId &&
+      retained.runOccurrenceId === member.runOccurrenceId &&
+      retained.launchRef === member.launchRef &&
+      retained.sequence === intent.coverRef.sequence &&
+      (member.reservedSequence === undefined || retained.sequence === member.reservedSequence)
+    );
+  }
+  const withdrawn = drizzle(db).get<{ sequence: number }>(sql`
+    UPDATE harness_instance_records SET operation_state = 'idle', operation = NULL,
+      operation_id = NULL, operation_sequence = NULL, command_body_json = NULL,
+      command_fingerprint = NULL, drain_state = 'draining', updated_at = ${member.timestamp}
+    WHERE harness_instance_id = ${member.harnessId} AND sandbox_runtime_id = ${member.incarnationId}
+      AND active_turn_count = 0
+      AND (${member.reservedSequence ?? null} IS NULL OR next_sequence = ${member.reservedSequence ?? null})
+      AND (
+        (operation = 'session.open' AND operation_id = ${member.launchRef}
+          AND operation_state = 'queued' AND operation_sequence = next_sequence) OR
+        (${member.reservedSequence ?? -1} = next_sequence AND operation_state IN ('idle', 'settled')
+          AND (operation_id IS NULL OR operation_id <> ${member.launchRef}))
+      )
+      AND EXISTS (SELECT 1 FROM agent_session_runtime_bindings b
+        WHERE b.agent_session_runtime_binding_id = ${member.bindingId}
+          AND b.harness_instance_id = ${member.harnessId} AND b.lifecycle_state = 'opening'
+          AND b.current_turn_id IS NULL AND b.current_attempt_id IS NULL
+          AND b.native_handle_state IN ('none', 'pending') AND b.native_handle_digest IS NULL
+          AND b.inference_loopback_credential_digest IS NULL AND b.capability_loopback_credential_digest IS NULL)
+    RETURNING next_sequence AS sequence`);
+  if (!withdrawn) return false;
+  closeSandboxParticipantInTransaction(db, {
+    workspaceId: member.workspaceId,
+    dbGeneration: member.dbGeneration,
+    sandboxRuntimeId: member.incarnationId,
+    participantId: member.participantId,
+    phase: 'begin',
+    timestamp: member.timestamp,
+  });
+  recordDurableOriginalCommitInTransaction(db, {
+    originalKey: key,
+    ownerModule: 'Execution',
+    objectName: 'SandboxParticipant',
+    committedState: 'NeverSent',
+    committedAt: member.timestamp,
+    intent: {
+      participantId: member.participantId,
+      incarnationId: member.incarnationId,
+      runOccurrenceId: member.runOccurrenceId,
+      launchRef: member.launchRef,
+      sequence: withdrawn.sequence,
+    },
+  });
+  const proof = readDurableOriginalCommitByKey(db, key)!;
+  closeSandboxParticipantInTransaction(db, {
+    workspaceId: member.workspaceId,
+    dbGeneration: member.dbGeneration,
+    sandboxRuntimeId: member.incarnationId,
+    participantId: member.participantId,
+    phase: 'dispose',
+    timestamp: member.timestamp,
+    cover: {
+      kind: 'never-sent',
+      originalKey: key,
+      sequence: withdrawn.sequence,
+      digest: proof.receiptDigest,
+      outputDispositionRefs: [],
+    },
+  });
+  return true;
+}
+
+/** The boot owner supplies a fenced Core attempt and reads T1 on the original Workspace file. */
+export function retireUnusedSandboxTurnReservation(
+  db: Database.Database,
+  address: {
+    readonly workspaceId: string;
+    readonly dbGeneration: number;
+    readonly threadId: string;
+    readonly turnId: string;
+    readonly attemptId: string;
+    readonly timestamp: string;
+  },
+  neverAdmitted: (revision: number) => boolean
+): boolean {
+  if (!db.inTransaction) throw new Error('Boot J2 requires its Native deciding transaction.');
+  const members = drizzle(db).all<{
+    participantId: string;
+    incarnationId: string;
+    launchRef: string;
+    harnessId: string;
+    bindingId: string;
+  }>(sql`SELECT participant_id AS participantId, sandbox_incarnation AS incarnationId,
+      original_launch_ref AS launchRef, harness_instance_id AS harnessId,
+      agent_session_runtime_binding_id AS bindingId FROM sandbox_participants
+    WHERE workspace_id=${address.workspaceId} AND db_generation=${address.dbGeneration}
+      AND thread_id=${address.threadId} AND turn_id=${address.turnId}
+      AND attempt_id=${address.attemptId} AND run_occurrence_id=${address.attemptId}
+    LIMIT 2`);
+  const [member] = members;
+  if (!member || members.length !== 1) return false;
+  const retained = readDurableOriginalCommitByKey(
+    db,
+    `participant-run:${address.attemptId}:${member.launchRef}`
+  );
+  if (
+    retained?.ownerModule !== 'Execution' ||
+    retained.objectName !== 'SandboxParticipant' ||
+    retained.requestId !== address.attemptId ||
+    retained.committedState !== 'Claimed'
+  )
+    return false;
+  const { participantId, ...fields } = JSON.parse(retained.intentJson);
+  const original = SandboxTurnAdmissionSchema.parse(fields);
+  if (
+    original.kind !== 'join' ||
+    participantId !== member.participantId ||
+    original.workspaceId !== address.workspaceId ||
+    original.dbGeneration !== address.dbGeneration ||
+    original.turnId !== address.turnId ||
+    original.threadId !== address.threadId ||
+    original.attemptId !== address.attemptId ||
+    original.incarnationId !== member.incarnationId ||
+    original.harnessInstanceId !== member.harnessId ||
+    original.bindingId !== member.bindingId ||
+    original.operationId !== member.launchRef ||
+    !neverAdmitted(original.expectedTurnRevision)
+  )
+    return false;
+  return retireNeverSentSandboxParticipant(db, {
+    ...member,
+    ...address,
+    runOccurrenceId: address.attemptId,
+    reservedSequence: original.sequence,
+  });
 }
 
 function addIsoOffset(timestamp: string, offsetMs: number): string {
