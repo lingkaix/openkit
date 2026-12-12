@@ -124,7 +124,7 @@ A Sandbox participant owns membership and current run occupancy. JOIN and BIND r
 
 ## Runtime Placement Boundaries
 
-Worker admission resolves the exact selected retained environment before placement. Runtime residency remains backend-private and replaceable; public environment identity is not a Harness, Sandbox participant, attempt or Epoch identity. Selection preserves the existing execution-backend port and independently admitted grants. [User-Selected Workspace-Shared Sandboxes](legacy:docs/decisions/20261008-user_selected_workspace_shared_sandboxes.md) records the resource-selection decision.
+Worker admission resolves the exact selected retained environment before placement. Runtime residency remains backend-private and replaceable; public environment identity is not a Harness, Sandbox participant, attempt or Epoch identity. Selection preserves the existing execution-backend port and independently admitted grants.
 
 The in-Sandbox Harness topology below describes the NanoHost realization. An external harness may run its agent loop and retain native state separately from its executor Sandbox. [Architecture](architecture.md#compute-and-harness-neutrality) owns direct NanoCore integration and placement constraints; this topology does not require an external platform to run through NanoHost.
 
@@ -137,7 +137,7 @@ NanoHost runtime placement decomposes into four distinct private projections:
 
 The Sandbox runtime projection is a Sandbox incarnation, and the runtime host instance of a Harness handle is a Worker incarnation. Core issues the identity of each once, before the effect that creates it, and never reuses it. The Worker Shim of the Sandbox incarnation starts and stops Worker incarnations. [Sandbox](sandbox.md#long-running-sandbox) owns both terms. The shared long-running Sandbox is the base placement, and one Worker in one Sandbox is the restricted placement ([Sandbox Scope](sandbox.md#sandbox-scope)).
 
-The Sandbox, Harness, and Harness handle projections remain inside the NanoCore-process backend adapter, alongside Core's separate attempt grant ([decision](legacy:docs/decisions/20261006-execution_backend_port_in_nanocore.md)). These projections MUST NOT be collapsed into one backend record. A Sandbox MAY host multiple compatibility-keyed Harnesses, and a Harness MAY host multiple Sandbox participants only for distinct Threads, but sharing placement MUST NOT merge Core identity, Thread affinity, native conversation context, authorization, sequence, interruption, output, evidence, or terminal outcome. Bounded active Turns may execute concurrently only across distinct Sandbox participants and Threads under Harness and Sandbox capacity; a Harness is not an Agent, Thread, workflow owner, scheduling authority, or product conversation.
+The Sandbox, Harness, and Harness handle projections remain inside the NanoCore-process backend adapter, alongside Core's separate attempt grant. These projections MUST NOT be collapsed into one backend record. A Sandbox MAY host multiple compatibility-keyed Harnesses, and one harness process runs exactly one harness session of one Thread. Sharing placement MUST NOT merge Core identity, Thread affinity, native conversation context, authorization, sequence, interruption, output, evidence, or terminal outcome. Bounded active Turns may execute concurrently only across distinct Sandbox participants and Threads under Harness and Sandbox capacity; a Harness is not an Agent, Thread, workflow owner, scheduling authority, or product conversation.
 
 Core persists the separately admitted Turn attempt and immutable preparation inputs before preparation effects. Backend preparation then proves Sandbox and Harness readiness and exact Harness handle; submit requires the persisted immutable launch package, accepted Workspace baseline, and fresh launch authority. An idle Sandbox participant may retain continuity and open-session capacity without retaining an execution attempt or authority to start work. Each new Turn receives current admission independently of any warm placement.
 
@@ -149,7 +149,7 @@ Observable conformance requires one runtime inventory to distinguish all four pr
 
 ## Turn
 
-A Worker Turn can wait in the queue without a participant. T1 admits the exact run. An internal role Turn does not acquire a Worker place.
+`core-concepts.md` owns the `Turn` definition. The lifecycle contract owns the durable Turn lifecycle, Core Workspace Runtime owns its transitions, and `protocol.md` owns the public trigger and projection vocabulary. Runtime owns assignment: a Worker Turn can wait in the queue without a participant, T1 admits the exact run, and an internal role Turn does not acquire a Worker place.
 
 Execution metadata belongs on the turn, Sandbox participant, item payloads, artifact records, approval records, or implementation telemetry ([Evidence](evidence.md#telemetry)).
 
@@ -243,7 +243,7 @@ NanoCore fences mediated route and helper authority without waiting for a Sandbo
 
 ## Execution-Substrate Lifecycle
 
-The Turn lifecycle is defined in `protocol.md`. Process identity belongs to the Host Epoch. The Host lease governs liveness and placement.
+The lifecycle contract owns the closed durable Turn lifecycle; a harness session is binding fields on its Thread and has no lifecycle of its own. Process identity belongs to the Host Epoch. The Host lease governs liveness and placement.
 
 A Host process can host multiple Sandboxes and participants. Each keeps separate identity, lineage, authorization, Workspace facts and Turn history. An unproved stop holds the affected Sandbox.
 

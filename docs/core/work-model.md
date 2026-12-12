@@ -49,7 +49,7 @@ Goal Mode is OpenKit's default workflow setup over those mechanisms: the person 
 - Treat channels as projections. Web UI, desktop apps, automations, and future integrations may operate the same workflow mechanisms, but they do not redefine them. [Remote MCP Loop Projection](#remote-mcp-loop-projection) states the remote MCP and administrator CLI rule.
 - Keep agent-private loops private until Core needs them. Tool retries, model self-reflection, private planner traces, and runtime-native task graphs should not become core records unless Core must schedule, retry, show, approve, audit, or attach artifacts to them.
 - Avoid a `Core Agent` concept by default. Workflow orchestration is a Core responsibility, not a separate canonical agent unless a future design proves that abstraction is necessary.
-- Delegated work is a tree, not a mesh ([decision](legacy:docs/decisions/20260929-delegated_work_is_a_tree.md)). Threads are its nodes and delegations its edges. Control, such as dispatching work, answering a pending request, or cancelling, flows only between a parent and its child through Core. Each scope has one director. A person directs a Task. The Goal Coordinator directs a Goal. Worker execution is always a leaf: a worker cannot spawn Threads, start other workers, or control a sibling. Read-only views of peers create no control edge.
+- Delegated work is a tree, not a mesh. Threads are its nodes and delegations its edges. Control, such as dispatching work, answering a pending request, or cancelling, flows only between a parent and its child through Core. Each scope has one director. A person directs a Task. The Goal Coordinator directs a Goal. Worker execution is always a leaf: a worker cannot spawn Threads, start other workers, or control a sibling. Read-only views of peers create no control edge.
 
 ## Canonical Terms
 
@@ -116,7 +116,7 @@ This document does not own:
 - Worker continuity and replacement, which belong to `runtime-model.md`
 - agent catalogs, setup contracts, and profile supply, which belong to `agent-supply.md`
 - LLM, MCP, tool, network, credential, context, usage, and rate-limit supply for worker agents, which belongs to `mediation.md`
-- protocol schemas, commands, events, and lifecycle enum definitions, which belong to `protocol.md` and `communication.md`
+- protocol schemas, commands, events, and public lifecycle projections, which belong to `protocol.md` and `communication.md`; durable lifecycle state sets belong to `lifecycle-contract.json`
 - Action Center response fields, channel operation arguments, Skill file contents, Web UI components, database tables, or route paths
 - agent-private planning, hidden chain-of-thought, tool retry traces, runtime-native task graphs, or provider-native workflow representations
 - a single mandatory workflow shape that every user or workspace must follow
@@ -183,9 +183,9 @@ Each `(User, Workspace)` has one private Assistant Timeline. Users cannot create
 
 Users may explicitly publish selected personal conversation material to a shared discussion or formal task. Handoff identifies the receiving Workspace and exact disclosed brief/inputs; private history, personal Memory and hidden provider context are not implicitly copied. Shared effects and their eligible audit remain visible according to their resource owner, without publishing the private discussion. A shared card never delegates the original caller's privileges to its reader. Visibility and notification prominence are separate: full shared work can remain inspectable while attention surfaces emphasize decisions, progress and outcomes.
 
-Chat has no special result-card mechanism or proactive completion response. The Assistant dispatches requested work and answers status/result questions when the User asks. Existing Thread and Item projections expose that work ([decision](legacy:docs/decisions/20261015-private_assistant_timeline_and_rolling_context.md)).
+Chat has no special result-card mechanism or proactive completion response. The Assistant dispatches requested work and answers status/result questions when the User asks. Existing Thread and Item projections expose that work.
 
-A team Workspace does not offer a directly created shared Chat Thread. The Core Assistant is the only agent of a shared conversation and acts as a Workspace role, without personal Memory, private Timeline input, or administration Tools. Each shared conversation has its own rolling context and uses the addressing member's authority. Whole-audience source admission and linked Task/Goal handoffs retain their existing boundaries ([decision](legacy:docs/decisions/20261015-shared_conversation_and_single_agent_threads.md)).
+A team Workspace does not offer a directly created shared Chat Thread. The Core Assistant is the only agent of a shared conversation and acts as a Workspace role, without personal Memory, private Timeline input, or administration Tools. Each shared conversation has its own rolling context and uses the addressing member's authority. Whole-audience source admission and linked Task/Goal handoffs retain their existing boundaries.
 
 ## Internal Role Collaboration
 
@@ -224,7 +224,7 @@ Core should keep the routing decision explicit enough to explain why a request s
 
 A channel may operate Goal Mode. [Remote MCP Loop Projection](#remote-mcp-loop-projection) states that rule. NanoCore remains the source of truth for Goal state.
 
-The Goal is one continuous outcome, its work-intent cards, and immutable Plan versions. Records outside that ownership stay usable. [Goal Redesign Rulings](legacy:docs/decisions/20261002-goal_redesign_rulings.md) records the decision.
+The Goal is one continuous outcome, its work-intent cards, and immutable Plan versions. Records outside that ownership stay usable.
 
 ## Workflow Modes And Recipes
 
@@ -362,12 +362,12 @@ OpenKit uses four human-attention kinds:
 
 | Kind | Stable product meaning |
 | --- | --- |
-| Approval Gate | A pending authorization decision for safety, policy, budget, credential use, irreversible operations, or external side effects. The governed effect waits for it; the requesting work does not pause. |
+| Approval Gate | A pending authorization decision for safety, policy, budget, credential use, irreversible operations, or external side effects. The governed effect waits for it; a blocking requesting Turn enters `Waiting`. |
 | Elicitation Gate | A pending answer to a question, missing input, planning choice, or recovery choice. It is not authorization. |
 | Steering Input | Non-terminal user input that corrects or extends active work only through a delivery contract accepted by the owning workflow. Unsupported active-work input is rejected rather than assigned an inferred delivery behavior. A Goal work-intent edit is recorded on the Goal and does not by itself change a running worker. |
 | Review And Acceptance | Human or agent evaluation of plans, artifacts, diffs, knowledge proposals, evidence, or outcomes that may lead to acceptance, refinement, redo, rejection, deferral, escalation, or stop. |
 
-Only Approval Gate and Elicitation Gate are pending human requests. Neither pauses a Turn or expires by time. A request is blocking only when the requesting agent ended its Turn while the request was outstanding and no later Turn has run, and its outcome reaches the agent on a later Turn, as `docs/core/protocol.md` defines. The four kinds may compose without becoming four new Core objects or a parallel workflow engine.
+Only Approval Gate and Elicitation Gate are pending human requests. When a step requests a blocking Gate, the Turn enters `Waiting`; gate resolution returns it to `Queued`, gate expiry fails it, and cancellation cancels it. A Gate carries an expiry bounded by its Turn deadline. Its outcome re-enters the same Turn when the lifecycle contract requeues it, as `docs/core/protocol.md` defines. The four kinds may compose without becoming four new Core objects or a parallel workflow engine.
 
 Action Center is a product and App API projection over pending human attention across these kinds. Plan approval and completion acceptance appear as pending requests. It helps users find required attention but must not replace Thread narrative, Item history, or the owning decision records.
 
@@ -377,7 +377,7 @@ Concrete gate fields, Item types, delivery policies, row kinds, actions, and API
 
 Gates are part of workflow composition.
 
-An agent workflow may wait for the following. A pending approval or user-input request makes the governed effect or the requesting agent wait, never the Turn that raised it:
+An agent workflow may wait for the following. A pending approval or user-input request makes the governed effect wait; a blocking human Gate also moves the raising Turn to `Waiting` under the lifecycle contract:
 
 - plan approval
 - sensitive action approval
@@ -422,7 +422,7 @@ Deliverable, task, job, and goal are product-facing terms. A Deliverable normall
 
 ## Judgement Grounding
 
-`Judgement Grounding` converts a human judgement into Agent input that is precise, localized, executable, and replayable. A person directs work by an assessment, a correction, or a selection on an exact target. The person does not have to restate that judgement in prose. General annotation and compare-driven feedback are not part of this contract. The [Core owners decision](legacy:docs/decisions/20261116-core_owners_for_vision_mechanisms.md) records why Core owns this concept.
+`Judgement Grounding` converts a human judgement into Agent input that is precise, localized, executable, and replayable. A person directs work by an assessment, a correction, or a selection on an exact target. The person does not have to restate that judgement in prose. General annotation and compare-driven feedback are not part of this contract.
 
 The four properties have these meanings:
 
@@ -457,7 +457,7 @@ An `Improvement Input` is a retained record that an improvement proposal may cit
 - the exact Agent setup and the delivered context of that work
 - measured usage
 
-An improvement proposal MUST cite the exact inputs that support it through their record owners. Acceptance of a proposal remains with the owner of the changed resource. Knowledge owns a Knowledge change. Agent Supply owns a Skill version. The Task Evaluator remains a reserved role without an evaluation model. The [Core owners decision](legacy:docs/decisions/20261116-core_owners_for_vision_mechanisms.md) records this term.
+An improvement proposal MUST cite the exact inputs that support it through their record owners. Acceptance of a proposal remains with the owner of the changed resource. Knowledge owns a Knowledge change. Agent Supply owns a Skill version. The Task Evaluator remains a reserved role without an evaluation model.
 
 ## Invariants
 

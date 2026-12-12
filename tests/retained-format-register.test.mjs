@@ -42,32 +42,30 @@ test('the retained-format register carries the complete SQLite authority table',
   assert.equal(register.schemaVersion, 1);
   assert.equal(register.kind, 'openkit-retained-format-register/v1');
   assert.equal(register.owner, 'docs/core/storage.md');
-  assert.equal(
-    register.source,
-    'legacy:docs/specs/20261017-retained_format_register.md#sqlite-authority-families'
-  );
+  assert.equal(register.source, 'pre-reset retained-format register, SQLite authority families');
   assert.equal(rows.length, 49, 'all SQLite Authority Families rows are present');
   assert.deepEqual(register.ownerCodes, {
-    L: 'legacy:docs/specs/20260703-storage_layout_record_ownership.md',
-    E: 'legacy:docs/specs/20260703-schema_evolution_record_envelope.md',
-    G: 'legacy:docs/specs/20260703-knowledge_store_implementation.md',
-    B: 'legacy:docs/specs/20260704-workspace_backup_export_import.md',
-    D: 'legacy:docs/specs/20260921-work_data_retention_format.md',
-    I: 'legacy:docs/specs/20260628-nanocore_config_identity_contract.md',
-    V: 'legacy:docs/specs/20260910-persistent_worker_volumes.md',
-    F: 'legacy:docs/specs/20261017-evaluation_foundation.md',
-    X: 'legacy:docs/specs/20261019-durable_execution_and_control_store.md',
+    L: 'pre-reset storage layout record ownership owner',
+    E: 'pre-reset schema evolution record envelope owner',
+    G: 'pre-reset knowledge store implementation owner',
+    B: 'pre-reset workspace backup export import owner',
+    D: 'pre-reset work data retention format owner',
+    I: 'pre-reset nanocore config identity contract owner',
+    V: 'pre-reset persistent worker volumes owner',
+    F: 'pre-reset evaluation foundation owner',
+    X: 'pre-reset durable execution and control store owner',
   });
   const serialized = JSON.stringify(register);
+  assert.equal(serialized.includes('legacy:'), false, 'the register cites no archived location');
   assert.equal(
     serialized.includes('S/'),
     false,
-    'archived specification citations use legacy markers'
+    'archived specification citations do not use pre-reset short paths'
   );
   assert.equal(
     /\]\(20\d{6}-[^)]+\.md/u.test(serialized),
     false,
-    'archived Markdown targets use legacy markers'
+    'archived Markdown targets are absent'
   );
   for (const row of rows) {
     assert.deepEqual(Object.keys(row), [
@@ -93,10 +91,7 @@ function assertNanoHostBoundary(registerRows) {
   for (const row of nanoHostRows) {
     assert.match(row.versionMarkerOrIdentity, /J\(extensions\/nanohost\)/u, row.family);
     assert.doesNotMatch(row.versionMarkerOrIdentity, /J\(core\)/u, row.family);
-    assert.match(
-      row.predecessorOwner,
-      /NanoHost|legacy:docs\/specs\/20260802-nanohost_runtime_and_transport|L;|V/u
-    );
+    assert.match(row.predecessorOwner, /NanoHost|pre-reset NanoHost runtime owner|L;|V/u);
     const combinedRow = Object.values(row).join(' | ');
     for (const forbidden of ['Core physical owner', 'remain in Core', 'Core-owned']) {
       assert.equal(

@@ -39,9 +39,9 @@ Runtime capability access belongs to `mediation.md`; agent supply may declare wh
 
 ## Scope
 
-Solidified reusable procedures MUST use Skills as their canonical owner; other reusable understanding belongs in the governed Knowledge Base. Catalog descriptions and selected runtime copies remain metadata or projections, not additional grounding stores. The [BWM support decision](legacy:docs/decisions/20261018-bwm_support_and_information_consolidation.md) records this consolidation. A participant provider binding reuses the applicable supply/capability owner and MUST NOT turn an installed package into trusted NanoCore plugin code or grant it effects.
+Solidified reusable procedures MUST use Skills as their canonical owner; other reusable understanding belongs in the governed Knowledge Base. Catalog descriptions and selected runtime copies remain metadata or projections, not additional grounding stores. A participant provider binding reuses the applicable supply/capability owner and MUST NOT turn an installed package into trusted NanoCore plugin code or grant it effects.
 
-Agent supply is projected into a workspace-visible catalog by default. Workspace launch bindings and default selections do not filter that inventory. The reusable conversation-target projection separately uses Workspace pins or the selected default; an eligible unpinned Agent remains selectable by an exact Task request. The [pinning ruling](legacy:docs/decisions/20261015-cleanup_pinning_and_delegated_apply_rulings.md) links its owning specification.
+Agent supply is projected into a workspace-visible catalog by default. Workspace launch bindings and default selections do not filter that inventory. The reusable conversation-target projection separately uses Workspace pins or the selected default; an eligible unpinned Agent remains selectable by an exact Task request.
 
 A workspace may include:
 
@@ -127,7 +127,7 @@ These are catalog areas, not a closed field list.
 
 The `AgentManifest` is the sole authored setup source used to initialize and operate one agent supply unit.
 
-An administrator-published Sandbox template supplies an exact image and environment facts for setup resolution. It confers no permissions; the selected AgentManifest remains the source of governed runtime authority and declares adapter, binaries, requirements and default environment supply. Selecting admitted template supply resolves those requirements rather than creating another authored agent setup or grant source. [User-Selected Workspace-Shared Sandboxes](legacy:docs/decisions/20261008-user_selected_workspace_shared_sandboxes.md) records the distinction.
+An administrator-published Sandbox template supplies an exact image and environment facts for setup resolution. It confers no permissions; the selected AgentManifest remains the source of governed runtime authority and declares adapter, binaries, requirements and default environment supply. Selecting admitted template supply resolves those requirements rather than creating another authored agent setup or grant source.
 
 It may declare:
 
@@ -245,7 +245,7 @@ one selected AgentManifest plus Workspace binding, nested profile, and User pref
 
 The resolved result is captured in one immutable launch package used to initialize a Worker.
 
-`Agent Environment Package` (AEP) is the name of that immutable launch package in its current realization for the first-party resource platform. An AEP is a resolved, immutable record that binds one exact worker launch to its lineage, runtime, Workspace inputs, supplied resources, governed access, and backend requirements. An AEP is an output of resolution and is never an authored setup. A material change to supply, Policy, Workspace inputs, or the request produces a new AEP. An external platform MAY consume another representation of the same launch package, and that representation MUST preserve the same authority chain. The [Core owners decision](legacy:docs/decisions/20261116-core_owners_for_vision_mechanisms.md) records why Core names this term.
+`Agent Environment Package` (AEP) is the name of that immutable launch package in its current realization for the first-party resource platform. An AEP is a resolved, immutable record that binds one exact worker launch to its lineage, runtime, Workspace inputs, supplied resources, governed access, and backend requirements. An AEP is an output of resolution and is never an authored setup. A material change to supply, Policy, Workspace inputs, or the request produces a new AEP. An external platform MAY consume another representation of the same launch package, and that representation MUST preserve the same authority chain.
 
 The exact resolved-setup, launch-package, and materialization records remain implementation-facing projections. They must preserve this authority chain without becoming additional authored setup models.
 
@@ -259,7 +259,7 @@ Core should be able to explain which setup source and resolution inputs produced
 
 ## Workspace Repository Supply
 
-In this section, "catalog" means the Workspace data source catalog at `config/data-sources.jsonc` under the Workspace scope tree, whose other rules stay in the archived clause `legacy:docs/specs/20260704-workspace_data_source_catalog.md` (root `AGENTS.md` DM-8).
+In this section, "catalog" means the Workspace data source catalog at `config/data-sources.jsonc` under the Workspace scope tree.
 
 A person with current `workspace.configure` can attach one public GitHub repository in an Active Workspace and refresh its pin. The caller confirms the HTTPS repository and either a named branch or the repository's default branch. NanoCore reads that exact ref without credentials, follows no redirects, and uses only the resulting full commit as the immutable locator. No repository tree is read at attachment. Other hosts, tags, private repositories, and arbitrary Git revisions are outside this operation.
 

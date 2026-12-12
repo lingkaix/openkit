@@ -1,6 +1,6 @@
 # Core Docs
 
-Read `README.md` first. This file holds only the rules that apply under this path. Root `AGENTS.md` DM-4 limits Core content. The 2026-10-31 rulings (`legacy:docs/decisions/20261031-reserved_audit_question_rulings.md`) and DOC-FINAL Information Architecture (`legacy:docs/decisions/20261116-doc_final_information_architecture.md`) record this editorial boundary.
+Read `README.md` first. This file holds only the rules that apply under this path. Root `AGENTS.md` DM-4 limits Core content.
 
 ## Local Agent Rules
 
@@ -15,5 +15,5 @@ Read `README.md` first. This file holds only the rules that apply under this pat
 - Promote an idea into this folder only after the concept is clear enough to become part of the core model. Do not add implementation-specific fields before the abstract model is agreed. Prefer additive, versionable concepts. Keep adapter-native details out of core docs unless they are examples clearly marked as non-normative.
 - Use README-defined requirement keywords when a sentence expresses a stable requirement.
 - Do not add, remove, split, or merge core aspect documents without updating the README required aspect set, term index, and reading order.
-- Keep knowledge and the launch ID in separate documents. Knowledge and personal Memory are reusable scope-owned understanding and learning; the launch ID is runtime continuity.
+- Keep knowledge and Worker continuity in separate aspects. Knowledge and personal Memory are reusable scope-owned understanding and learning; Worker continuity is runtime continuity.
 - Keep policy and sandbox in separate documents. Policy is governance, authorization and decision semantics; sandbox is execution isolation and runtime environment design.

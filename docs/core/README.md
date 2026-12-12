@@ -163,7 +163,7 @@ This index routes readers to the owner of each canonical term family. The owner 
 | SecretVault, VaultReference, VaultGrant, VaultInjection, VaultInjectionPlan, VaultInjectionReceipt, VaultUse, future VaultAudit | `vault.md` |
 | Storage, Layer 1 (System State And Work Data: scope-owned transactional control authority, immutable content, item log persistence, retention and deletion classes, format markers, Workspace portability), Layer 2 (User Data And The Storage Service: shared file storage, `contentRef`, Policy access leases, Knowledge package byte layout) | `storage.md` |
 | AuditEvent, audit projection, audit producer boundary, UsageRecord, capability-call usage units and attribution, System-wide measurement, Non-gateway measurement, Aggregation, Cost projection, Capture Coverage, Telemetry | `evidence.md` |
-| Protocol records, entity-identifier grammar, scope-qualified object references, pending request, commands, event envelope, item delta kinds, error shape, lifecycle enums | `protocol.md` |
+| Protocol records, entity-identifier grammar, scope-qualified object references, pending request, commands, event envelope, item delta kinds, error shape, public lifecycle projections | `protocol.md` |
 | Client/Core communication, Core/agent communication, transport bindings, communication planes, Proven Non-Receipt | `communication.md` |
 
 ## Reading Order
