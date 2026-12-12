@@ -481,6 +481,9 @@ CREATE TABLE `staged_workspace_reviews` (
 	`patch_payload_json` text,
 	`created_at` text NOT NULL,
 	`updated_at` text NOT NULL, `schema_version` integer DEFAULT 1 NOT NULL,
+	CONSTRAINT `staged_workspace_reviews_status_check` CHECK (
+		json_type(`payload_json`, '$.status') IS 'text' AND `status` = json_extract(`payload_json`, '$.status')
+	),
 	PRIMARY KEY(`workspace_id`,`review_id`)
 );
 --> statement-breakpoint

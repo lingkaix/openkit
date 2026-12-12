@@ -1,5 +1,6 @@
 import { writeRetainedV1 } from '@openkit/protocol';
-import { index, integer, primaryKey, sqliteTable, text } from 'drizzle-orm/sqlite-core';
+import { sql } from 'drizzle-orm';
+import { check, index, integer, primaryKey, sqliteTable, text } from 'drizzle-orm/sqlite-core';
 
 /**
  * Durable workspace input snapshots scoped by workspace.
@@ -230,6 +231,10 @@ export const stagedWorkspaceReviews = sqliteTable(
   },
   (table) => [
     primaryKey({ columns: [table.workspaceId, table.reviewId] }),
+    check(
+      'staged_workspace_reviews_status_check',
+      sql`json_type(${table.payloadJson}, '$.status') IS 'text' AND ${table.status} = json_extract(${table.payloadJson}, '$.status')`
+    ),
     index('staged_workspace_reviews_change_set_idx').on(
       table.workspaceId,
       table.changeSetId,
