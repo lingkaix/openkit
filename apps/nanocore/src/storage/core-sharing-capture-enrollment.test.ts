@@ -7,6 +7,10 @@ import { Worker } from 'node:worker_threads';
 import { expect, it, vi } from 'vitest';
 import { ensureLocalUser } from '../test-support/local-user.js';
 import { createTestStore } from '../test-support/store.js';
+import {
+  readAllOwnerInvitationRows,
+  readOwnerInvitationRows,
+} from '../test-support/workspace-membership-location.js';
 import { publishWorkspaceOwnerMembership } from '../workspace-membership.js';
 import { commandRequestExpiresAt, commandRequestKey } from './command-request-records.js';
 import { commandInputHash } from './control-store-input.js';
@@ -164,12 +168,7 @@ it('ORACLE S7 owns explicit Core sharing before input preparation and through it
       kind: 'invitation',
       value: { workspaceId: original.id },
     });
-    expect(
-      coreDb.sqlite
-        .prepare('SELECT COUNT(*) FROM workspace_invitations WHERE workspace_id=?')
-        .pluck()
-        .get(target.id)
-    ).toBe(1);
+    expect(readOwnerInvitationRows(coreDb, target.id)).toHaveLength(1);
   } finally {
     for (const release of cuts) release();
     forward?.();
@@ -389,10 +388,9 @@ it('ORACLE S7 retains the immutable invitation target before preparation and thr
       value: { workspaceId: original.id },
     });
     expect(
-      coreDb.sqlite
-        .prepare('SELECT revision FROM workspace_invitations WHERE invitation_id=?')
-        .pluck()
-        .get(created.value.invitationId)
+      readAllOwnerInvitationRows(coreDb).find(
+        (row) => row.invitation_id === created.value.invitationId
+      )?.revision
     ).toBe(2);
   } finally {
     for (const release of cuts) release();

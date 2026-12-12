@@ -1787,7 +1787,6 @@ describe('cancelled-admission cleanup global native absence', () => {
       };
       const coreTables = [
         'workspace_registry',
-        'workspace_members',
         'scheduler_admission_entries',
         'idempotency_requests',
       ];
@@ -1800,6 +1799,7 @@ describe('cancelled-admission cleanup global native absence', () => {
         'control_product_entries',
         'idempotency_requests',
         'worker_turn_checkpoints',
+        'workspace_members',
       ];
       const contentRoots = [
         join(fixture.dataRoot, 'server', 'evidence', 'backend'),
@@ -2077,7 +2077,6 @@ describe('cancelled-admission cleanup global native absence', () => {
       };
       const coreTables = [
         'workspace_registry',
-        'workspace_members',
         'scheduler_admission_entries',
         'idempotency_requests',
       ];
@@ -2089,6 +2088,7 @@ describe('cancelled-admission cleanup global native absence', () => {
         'control_product_entries',
         'idempotency_requests',
         'worker_turn_checkpoints',
+        'workspace_members',
       ];
       const coreBefore = rows(corePath, coreTables);
       const serverBefore = rows(serverPath, serverTables);

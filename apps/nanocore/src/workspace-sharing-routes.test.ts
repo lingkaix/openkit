@@ -48,6 +48,7 @@ import {
   admitPlacementTestMember,
   readMembershipLocationRows,
   readOwnerMembershipRows,
+  runPlacementMembershipSql,
 } from './test-support/workspace-membership-location.js';
 import {
   getWorkspaceInvitation,
@@ -745,14 +746,14 @@ describe('Workspace sharing routes', () => {
       ['inv_00000000-0000-7fa0-886a-4a5b14d6d0c8', fixture.workspaceId],
       ['inv_00000000-0000-718f-bfd8-7eb610e403a9', fixture.foreignWorkspaceId],
     ] as const) {
-      fixture.coreDb.sqlite
-        .prepare(
+      runPlacementMembershipSql(fixture.coreDb, workspaceId, (db) => {
+        db.prepare(
           `INSERT INTO workspace_invitations (
             invitation_id, workspace_id, invitee_user_id, inviter_user_id,
             status, expires_at, accepted_at, declined_at, revoked_at, revision, created_at, updated_at
           ) VALUES (?, ?, 'usr_00000000-0000-7a9e-8345-2bce44a3dce0', 'usr_00000000-0000-7011-88df-c2b1e8466b6f', 'pending', ?, NULL, NULL, NULL, 1, ?, ?)`
-        )
-        .run(invitationId, workspaceId, '2026-07-26T00:00:00.000Z', now, now);
+        ).run(invitationId, workspaceId, '2026-07-26T00:00:00.000Z', now, now);
+      });
     }
     await getControlStoreWorkerClient().closeWorkspaceMutations(
       fixture.coreDb.dataRoot,
@@ -913,18 +914,16 @@ describe('Workspace sharing routes', () => {
 
   it('fails closed on child-lineage mismatch and request-owned audit without a receipt', async () => {
     const fixture = await createFixture();
-    const invitation = fixture.coreDb.sqlite.transaction(() => {
-      const now = '2026-07-19T00:00:00.000Z';
-      fixture.coreDb.sqlite
-        .prepare(
-          `INSERT INTO workspace_invitations (
-            invitation_id, workspace_id, invitee_user_id, inviter_user_id,
-            status, expires_at, accepted_at, declined_at, revoked_at, revision, created_at, updated_at
-          ) VALUES ('inv_00000000-0000-7d26-983c-83c7b6f9b27f', ?, 'usr_00000000-0000-7a9e-8345-2bce44a3dce0', 'usr_00000000-0000-7011-88df-c2b1e8466b6f', 'pending', ?, NULL, NULL, NULL, 1, ?, ?)`
-        )
-        .run(fixture.foreignWorkspaceId, '2026-07-26T00:00:00.000Z', now, now);
-      return 'inv_00000000-0000-7d26-983c-83c7b6f9b27f';
-    })();
+    const invitation = 'inv_00000000-0000-7d26-983c-83c7b6f9b27f';
+    const now = '2026-07-19T00:00:00.000Z';
+    runPlacementMembershipSql(fixture.coreDb, fixture.foreignWorkspaceId, (db) => {
+      db.prepare(
+        `INSERT INTO workspace_invitations (
+          invitation_id, workspace_id, invitee_user_id, inviter_user_id,
+          status, expires_at, accepted_at, declined_at, revoked_at, revision, created_at, updated_at
+        ) VALUES ('inv_00000000-0000-7d26-983c-83c7b6f9b27f', ?, 'usr_00000000-0000-7a9e-8345-2bce44a3dce0', 'usr_00000000-0000-7011-88df-c2b1e8466b6f', 'pending', ?, NULL, NULL, NULL, 1, ?, ?)`
+      ).run(fixture.foreignWorkspaceId, '2026-07-26T00:00:00.000Z', now, now);
+    });
     const mismatch = await fixture.app.request(
       ...operationRequest(
         'workspace.invitation-revoke',

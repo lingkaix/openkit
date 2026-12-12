@@ -69,6 +69,7 @@ import {
   readPublishedWorkspaceRevision,
   recordWorkspaceOwnerMembership,
 } from './test-support/workspace-membership.js';
+import { readMembershipLocationRows } from './test-support/workspace-membership-location.js';
 import { createWorkspaceDeletionRequest } from './workspace-deletion-request.js';
 import { createWorkspaceInvitation } from './workspace-sharing.js';
 
@@ -282,6 +283,15 @@ function registry(f: Fixture) {
 
 /** Keeps the native Core rows byte-for-byte, including unknown outcomes and storage associations. */
 function rows(f: Fixture, table: string) {
+  if (table === 'workspace_members' || table === 'workspace_invitations') {
+    const path = workspaceDbPath(f.dataRoot, f.workspaceId);
+    if (!existsSync(path)) return [];
+    try {
+      return readMembershipLocationRows(path, table) ?? [];
+    } catch {
+      return [];
+    }
+  }
   return f.coreDb.sqlite.prepare(`SELECT * FROM ${table} ORDER BY rowid`).all();
 }
 

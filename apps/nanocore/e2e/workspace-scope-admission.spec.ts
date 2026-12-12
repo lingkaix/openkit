@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { existsSync, readdirSync, unlinkSync } from 'node:fs';
 import { lstat, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { basename, dirname, join } from 'node:path';
 import Database from 'better-sqlite3';
@@ -13,6 +14,66 @@ import {
 import { cookieHeader, postJson } from './_lib/http.js';
 
 let harness: NanoCoreHarness | null = null;
+
+function sortWorkspaceMemberRows(
+  rows: Array<Record<string, unknown>>
+): Array<Record<string, unknown>> {
+  return [...rows].sort((left, right) => {
+    const workspace = String(left.workspace_id).localeCompare(String(right.workspace_id));
+    return workspace === 0 ? String(left.user_id).localeCompare(String(right.user_id)) : workspace;
+  });
+}
+
+/** Reads membership from each selected Workspace generation. `skipIds` are faulted files. */
+function readWorkspaceMemberSnapshot(dataRoot: string, skipIds: readonly string[] = []): unknown[] {
+  const server = new Database(join(dataRoot, 'server', 'db', 'core.sqlite'), {
+    readonly: true,
+    fileMustExist: true,
+  });
+  try {
+    const ids = server
+      .prepare('SELECT workspace_id FROM workspace_registry ORDER BY workspace_id')
+      .pluck()
+      .all() as string[];
+    const rows: Array<Record<string, unknown>> = [];
+    for (const id of ids) {
+      if (skipIds.includes(id)) continue;
+      const path = publishedWorkspaceDatabasePath(dataRoot, id);
+      if (!existsSync(path)) continue;
+      const directory = dirname(path);
+      const present = new Set(readdirSync(directory));
+      const db = new Database(path, { readonly: true, fileMustExist: true });
+      try {
+        if (
+          !db
+            .prepare(
+              "SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'workspace_members'"
+            )
+            .get()
+        ) {
+          continue;
+        }
+        rows.push(
+          ...(db.prepare('SELECT * FROM workspace_members').all() as Array<Record<string, unknown>>)
+        );
+      } finally {
+        db.close();
+        for (const suffix of ['-wal', '-shm']) {
+          const name = `${basename(path)}${suffix}`;
+          if (present.has(name)) continue;
+          try {
+            unlinkSync(join(directory, name));
+          } catch {
+            // The sidecar was already removed with the generation file.
+          }
+        }
+      }
+    }
+    return sortWorkspaceMemberRows(rows);
+  } finally {
+    server.close();
+  }
+}
 afterEach(async () => {
   if (!harness) return;
   const current = harness;
@@ -135,10 +196,8 @@ it.each(['corrupt', 'missing'] as const)(
     const registryBefore = before
       .prepare('SELECT * FROM workspace_registry ORDER BY workspace_id')
       .all();
-    const membersBefore = before
-      .prepare('SELECT * FROM workspace_members ORDER BY workspace_id, user_id')
-      .all();
     before.close();
+    const membersBefore = readWorkspaceMemberSnapshot(dataRoot);
     const workspaceRoot = join(dataRoot, 'workspaces');
     const rootsBefore = (await readdir(workspaceRoot))
       .filter((entry) => entry !== '.staging')
@@ -217,8 +276,14 @@ it.each(['corrupt', 'missing'] as const)(
       expect(after.prepare('SELECT * FROM workspace_registry ORDER BY workspace_id').all()).toEqual(
         registryBefore
       );
+      const personalMembers = membersBefore.filter(
+        (row) => (row as { workspace_id: string }).workspace_id === personalId
+      );
       expect(
-        after.prepare('SELECT * FROM workspace_members ORDER BY workspace_id, user_id').all()
+        sortWorkspaceMemberRows([
+          ...readWorkspaceMemberSnapshot(dataRoot, [personalId]),
+          ...personalMembers,
+        ])
       ).toEqual(membersBefore);
     } finally {
       after.close();
