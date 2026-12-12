@@ -150,8 +150,19 @@ export type WorkspaceTargetRecoveryInput = TargetArgs & {
   readonly snapshotSource?: WorkspaceBackupStageInput['snapshotSource'];
 };
 
-const RESTORE_PREDECESSOR_REQUIRED =
-  'Workspace restore requires an Archived predecessor without pending deletion.';
+function refuseRestorePredecessor(
+  fact: ReturnType<typeof readWorkspaceLifecycle>,
+  offline: boolean
+): never {
+  if (fact?.state === 'active') {
+    const message = 'Use workspace.archive to archive the Active Workspace before restoring it.';
+    if (offline) throw new WorkspaceRecoveryError('recovery-required', message);
+    throw workspaceLifecycleConflict(message);
+  }
+  throw workspaceLifecycleConflict(
+    'Workspace restore requires an Archived predecessor without pending deletion.'
+  );
+}
 
 async function entryInfo(path: string) {
   try {
@@ -339,8 +350,11 @@ export async function restoreArchivedWorkspace(
   const inputHash = restoreRequestHash(input);
   const readReceipt = () =>
     readWorkspaceLifecycleReceipt(owner, 'workspace.backup-restore', input.requestId, inputHash);
-  if (!readReceipt() && readWorkspaceLifecycle(coreDb.sqlite, workspaceId)?.state !== 'archived')
-    throw workspaceLifecycleConflict(RESTORE_PREDECESSOR_REQUIRED);
+  const offline = owned.sourceBundle !== undefined;
+  if (!readReceipt()) {
+    const current = readWorkspaceLifecycle(coreDb.sqlite, workspaceId);
+    if (current?.state !== 'archived') refuseRestorePredecessor(current, offline);
+  }
 
   return runWorkspaceLifecycleExclusive(owner, async (freeze) => {
     owned.currentAuthority();
@@ -362,7 +376,7 @@ export async function restoreArchivedWorkspace(
       predecessor.generation === null ||
       predecessor.deleteAfter
     )
-      throw workspaceLifecycleConflict(RESTORE_PREDECESSOR_REQUIRED);
+      refuseRestorePredecessor(predecessor, offline);
 
     const deploymentId = readDataRootLayoutMarker(dataRoot).deploymentId;
     const snapshotSource = owned.sourceBundle
