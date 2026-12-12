@@ -27,7 +27,7 @@ type Body = UnsyncBoxBody<Bytes, BoxError>;
 
 #[derive(Default)]
 struct State {
-    active: Option<String>,
+    active: BTreeSet<String>,
     entries: BTreeMap<String, Incarnation>,
     owners: BTreeMap<String, String>,
     volume_owners: BTreeMap<String, String>,
@@ -56,7 +56,7 @@ impl DockerIngress {
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
         listener.set_nonblocking(true)?;
         let state = Arc::new(Mutex::new(State {
-            active: Some(STARTUP_OWNER.to_owned()),
+            active: BTreeSet::from([STARTUP_OWNER.to_owned()]),
             entries: BTreeMap::from([(STARTUP_OWNER.to_owned(), Incarnation::default())]),
             ..State::default()
         }));
@@ -110,14 +110,16 @@ impl DockerIngress {
             .state
             .lock()
             .map_err(|_| "Docker admission unavailable")?;
-        if self.listener.is_finished() || state.active.is_some() || state.entries.contains_key(name)
+        if self.listener.is_finished()
+            || state.active.contains(STARTUP_OWNER)
+            || state.entries.contains_key(name)
         {
             return Err("Docker admission conflicts with the original");
         }
         state
             .entries
             .insert(name.to_owned(), Incarnation::default());
-        state.active = Some(name.to_owned());
+        state.active.insert(name.to_owned());
         Ok(())
     }
 
@@ -130,9 +132,7 @@ impl DockerIngress {
         if self.listener.is_finished() {
             return Err("Docker admission listener unavailable");
         }
-        if state.active.as_deref() == Some(name) {
-            state.active = None;
-        }
+        state.active.remove(name);
         Self::joined_mutations(&state, name)
     }
 
@@ -145,7 +145,7 @@ impl DockerIngress {
             .state
             .lock()
             .map_err(|_| "Docker admission unavailable")?;
-        if !self.is_live() || state.active.as_deref() == Some(name) {
+        if !self.is_live() || state.active.contains(name) {
             return Err("original Docker admission closure unproved");
         }
         Self::joined_mutations(&state, name)
@@ -295,45 +295,47 @@ impl Mutation {
     fn begin(state: Arc<Mutex<State>>, target: MutationTarget<'_>) -> Option<Self> {
         let owner = {
             let mut shared = state.lock().ok()?;
-            let active = shared.active.clone()?;
-            match target {
+            let owner = match target {
                 MutationTarget::ImagePull { pinned } => {
-                    if active == STARTUP_OWNER && !pinned {
+                    // The Docker pull request carries no Sandbox identity.
+                    let only = shared.active.first()?;
+                    if shared.active.len() != 1 || (only == STARTUP_OWNER && !pinned) {
                         return None;
                     }
+                    only.clone()
                 }
                 MutationTarget::StartupExtractor(name) => {
-                    if active != STARTUP_OWNER || shared.owners.contains_key(name) {
+                    if !shared.active.contains(STARTUP_OWNER) || shared.owners.contains_key(name) {
                         return None;
                     }
-                    shared.owners.insert(name.to_owned(), active.clone());
+                    shared
+                        .owners
+                        .insert(name.to_owned(), STARTUP_OWNER.to_owned());
+                    STARTUP_OWNER.to_owned()
                 }
                 MutationTarget::Container { name, removal } => {
-                    if (active == STARTUP_OWNER && !removal)
-                        || shared.owners.get(name) != Some(&active)
-                    {
+                    let owner = shared.owners.get(name)?;
+                    if owner == STARTUP_OWNER && !removal {
                         return None;
                     }
+                    owner.clone()
                 }
-                MutationTarget::Volume(name) => {
-                    if shared.volume_owners.get(name) != Some(&active) {
-                        return None;
-                    }
-                }
+                MutationTarget::Volume(name) => shared.volume_owners.get(name)?.clone(),
                 MutationTarget::ContainerCreate {
                     scope,
                     native,
                     name,
                 } => {
-                    if scope != active
-                        || shared
-                            .owners
-                            .get(name)
-                            .is_some_and(|owner| owner != &active)
+                    if !shared.active.contains(scope)
+                        || scope == STARTUP_OWNER
+                        || shared.owners.get(name).is_some_and(|owner| owner != scope)
+                        || shared.entries.iter().any(|(owner, entry)| {
+                            owner != scope && entry.native.as_deref() == Some(native)
+                        })
                     {
                         return None;
                     }
-                    let entry = shared.entries.get_mut(&active)?;
+                    let entry = shared.entries.get_mut(scope)?;
                     if entry
                         .native
                         .as_deref()
@@ -342,23 +344,31 @@ impl Mutation {
                         return None;
                     }
                     entry.native.get_or_insert_with(|| native.to_owned());
-                    shared.owners.insert(name.to_owned(), active.clone());
+                    shared.owners.insert(name.to_owned(), scope.to_owned());
+                    scope.to_owned()
                 }
                 MutationTarget::VolumeCreate { native, name } => {
-                    let entry = shared.entries.get(&active)?;
-                    if entry.native.as_deref() != Some(native)
-                        || shared
-                            .volume_owners
-                            .get(name)
-                            .is_some_and(|owner| owner != &active)
+                    let owner = shared
+                        .active
+                        .iter()
+                        .find(|scope| shared.entries[*scope].native.as_deref() == Some(native))?
+                        .clone();
+                    if shared
+                        .volume_owners
+                        .get(name)
+                        .is_some_and(|prior| prior != &owner)
                     {
                         return None;
                     }
-                    shared.volume_owners.insert(name.to_owned(), active.clone());
+                    shared.volume_owners.insert(name.to_owned(), owner.clone());
+                    owner
                 }
+            };
+            if !shared.active.contains(&owner) {
+                return None;
             }
-            shared.entries.get_mut(&active)?.in_flight += 1;
-            active
+            shared.entries.get_mut(&owner)?.in_flight += 1;
+            owner
         };
         Some(Self {
             state,
@@ -591,6 +601,68 @@ fn impossible(error: Infallible) -> BoxError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn two_live_sandboxes_join_only_their_own_mutations() {
+        let path =
+            std::env::temp_dir().join(format!("openkit-ingress-{}.sock", std::process::id()));
+        let gate = DockerIngress::start(&path, &path.with_extension("daemon")).unwrap();
+        std::fs::remove_file(path).unwrap();
+        gate.finish_startup().unwrap();
+        let begin = |target| Mutation::begin(gate.state.clone(), target);
+        let create = |scope, native, name| {
+            begin(MutationTarget::ContainerCreate {
+                scope,
+                native,
+                name,
+            })
+        };
+        gate.admit("nh-a").unwrap();
+        let mut first = create("nh-a", "id-a", "a").unwrap();
+        let id = "a".repeat(64);
+        first.record_container(&id).unwrap();
+        first.joined = true;
+        drop(first);
+
+        gate.admit("nh-b").unwrap();
+        assert!(gate.admit("nh-a").is_err());
+        assert!(create("nh-b", "id-a", "other").is_none());
+        assert!(create("nh-b", "id-b", "a").is_none());
+        let mut second = create("nh-b", "id-b", "b").unwrap();
+        let volume = |native, name| begin(MutationTarget::VolumeCreate { native, name });
+        let mut writer = volume("id-a", "volume-a").unwrap();
+        assert!(volume("id-b", "volume-a").is_none());
+        assert!(begin(MutationTarget::ImagePull { pinned: false }).is_none());
+
+        assert_eq!(gate.close("nh-a").unwrap(), None);
+        writer.joined = true;
+        drop(writer);
+        assert_eq!(
+            gate.closed_mutations("nh-a").unwrap(),
+            Some(BTreeSet::from([id]))
+        );
+        assert!(begin(MutationTarget::Volume("volume-a")).is_none());
+        assert!(create("nh-a", "id-a", "late").is_none());
+        assert!(gate.admit("nh-a").is_err());
+        assert!(gate.closed_mutations("nh-b").is_err());
+        let container = |name| {
+            begin(MutationTarget::Container {
+                name,
+                removal: false,
+            })
+        };
+        assert!(container("a").is_none());
+        let mut live = container("b").unwrap();
+        live.joined = true;
+        drop(live);
+        assert_eq!(gate.close("nh-b").unwrap(), None);
+        second.joined = true;
+        drop(second);
+        assert_eq!(
+            gate.closed_mutations("nh-b").unwrap(),
+            Some(BTreeSet::new())
+        );
+    }
 
     #[tokio::test]
     async fn stock_bootstrap_joins_and_closes_before_sandbox_admission() {
