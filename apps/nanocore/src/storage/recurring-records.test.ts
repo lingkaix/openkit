@@ -1,20 +1,18 @@
-import { mkdtempSync, rmSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
 import type { MaterializedWorkspaceRoot } from '@openkit/app-api-schemas';
 import { deriveEntityId } from '@openkit/protocol';
 import { describe, expect, it } from 'vitest';
-import { createSchedulerAdmissionEntry } from '../scheduler-records.js';
 import { testEntityId } from '../test-support/entity-ids.js';
 import { schedulerFixtureInput } from '../test-support/scheduler-admissions.js';
-import { closeTestCoreDb, createTestCoreDb } from '../test-support/store.js';
+import { createScheduleFixture, queueTestOccurrence } from '../test-support/scheduling.js';
+import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
+import { ControlAutomationScannerSchema } from './automation-scanner-codecs.js';
 import {
   CoreSchedulerInputSchema,
   CoreSchedulerWireSchema,
 } from './control-store-admission-codecs.js';
 import {
+  acceptedOccurrence,
   ExpiredOccurrenceRangeSchema,
-  findAcceptedRecurringOccurrenceForQueue,
   readRecurringOccurrence,
   readRecurringSchedule,
   recurringRequestId,
@@ -82,6 +80,7 @@ describe('retained recurring timing core', () => {
       responsibleUserId: actor.responsibleUserId,
       actor,
       status: 'active',
+      authorization: { userId: actor.responsibleUserId, revision: 2 },
       revision: 2,
       nextScheduledAt: '2027-04-28T09:00:00.000Z',
       greatestAccountedScheduledAt: range.lastScheduledAt,
@@ -122,6 +121,7 @@ const fixedSchedule = {
   responsibleUserId: actor.responsibleUserId,
   actor,
   status: 'active',
+  authorization: { userId: actor.responsibleUserId, revision: 2 },
   revision: 2,
   nextScheduledAt: '2027-05-28T09:00:05.000Z',
   greatestAccountedScheduledAt: '2027-05-28T09:00:00.000Z',
@@ -131,8 +131,7 @@ const fixedSchedule = {
 };
 
 const acceptedScheduledAt = '2027-05-28T09:00:00.000Z';
-const acceptedRequestId = recurringRequestId(actor.id, acceptedScheduledAt);
-const acceptedTurnId = deriveEntityId('tu', ['recurring', actor.id, acceptedScheduledAt]);
+const acceptedTurnId = deriveEntityId('tu', ['recurring', 1, actor.id, acceptedScheduledAt]);
 const acceptedRoots: MaterializedWorkspaceRoot[] = [
   {
     id: 'root',
@@ -142,53 +141,6 @@ const acceptedRoots: MaterializedWorkspaceRoot[] = [
     access: 'read-only',
   },
 ];
-const acceptedOccurrence = {
-  id: deriveEntityId('occ', [actor.id, acceptedScheduledAt]),
-  scheduleId: actor.id,
-  workspaceId: range.workspaceId,
-  inputRef: schedulerFixtureInput(range.workspaceId, acceptedTurnId, 'Inspect status'),
-  definitionRevision: 2,
-  scheduledAt: acceptedScheduledAt,
-  deadline: '2027-05-28T09:10:00.000Z',
-  snapshot: {
-    threadId: range.snapshot.threadId,
-    actor,
-    prompt: 'Inspect status',
-    agentId: 'agent_worker',
-    profileId: 'profile_default',
-    modelId: 'model_default',
-    monthlyUtc,
-  },
-  state: 'admission-accepted',
-  attempts: [
-    {
-      number: 1,
-      at: '2027-05-28T09:00:01.000Z',
-      code: 'preparation_failed',
-      summary: 'First attempt failed before admission.',
-    },
-    {
-      number: 2,
-      at: '2027-05-28T09:00:02.000Z',
-      code: 'accepted',
-      summary: 'Admission accepted.',
-    },
-  ],
-  requestId: acceptedRequestId,
-  queueEntryId: acceptedRequestId,
-  turnId: acceptedTurnId,
-  createdAt: '2027-05-28T09:00:00.000Z',
-  terminalAt: null,
-  resolvedPayload: {
-    backendId: 'nanohost',
-    requestedAgentId: 'agent_worker',
-    profileRef: 'profile_default',
-    modelId: 'model_default',
-    workspaceCwd: '/tmp/workspace',
-    workspaceRoots: acceptedRoots,
-  },
-};
-
 describe('retained recurring record readers', () => {
   it('round-trips a complete fixed-interval schedule with its exact authored identity', () => {
     expect(readRecurringSchedule(JSON.stringify(fixedSchedule))).toEqual(fixedSchedule);
@@ -207,108 +159,48 @@ describe('retained recurring record readers', () => {
     ).toThrow();
   });
 
-  it('round-trips a complete accepted occurrence with exact request identity, deadline and attempt order', () => {
-    expect(readRecurringOccurrence(JSON.stringify(acceptedOccurrence))).toEqual(acceptedOccurrence);
-    expect(recurringRequestId(acceptedOccurrence.scheduleId, acceptedOccurrence.scheduledAt)).toBe(
-      acceptedOccurrence.requestId
-    );
-    expect(acceptedOccurrence.attempts.map((attempt) => attempt.number)).toEqual([1, 2]);
-  });
-
-  it('refuses occurrence request identity, deadline, snapshot and attempt-order contradictions', () => {
+  it('accepts only the original generation, slot, payload and actor of a published Turn', async () => {
+    const f = await createScheduleFixture();
+    await f.enable();
+    const [slot] = await f.schedules.collectScanCandidates(f.now());
+    const entry = await queueTestOccurrence(f.schedules, f.store, slot!);
+    const r = acceptedOccurrence(f.db, entry)!;
+    expect(r).toEqual({ ...slot, outcome: { kind: 'accepted', at: f.now() } });
+    expect(r.requestId).toBe(recurringRequestId(r.scheduleId, r.scheduledAt));
+    expect(r.turnId).toBe(deriveEntityId('tu', ['recurring', 1, r.scheduleId, r.scheduledAt]));
+    expect(readRecurringOccurrence(JSON.stringify({ ...r, note: 'optional' }))).toEqual(r);
     for (const patch of [
-      { requestId: '11111111-2222-4333-8444-555555555555' },
-      { deadline: '2027-05-28T09:10:00.001Z' },
-      { id: deriveEntityId('occ', [actor.id, '2027-06-28T09:00:00.000Z']) },
-      { attempts: [acceptedOccurrence.attempts[1]] },
-      {
-        snapshot: {
-          ...acceptedOccurrence.snapshot,
-          actor: { ...actor, id: 'auto_0190a1b2-0000-7000-8000-000000000099' },
-        },
-      },
+      { requestId: crypto.randomUUID() },
+      { generation: r.generation + 1 },
+      { turnId: acceptedTurnId },
+      { queueEntryId: 'other' },
+      { scheduledAt: '2027-01-01T00:00:00.000Z' },
+      { inputDigest: '0'.repeat(64) },
+      { snapshot: { ...r.snapshot, prompt: 'Different' } },
+      { snapshot: { ...r.snapshot, actor } },
+      { outcome: { kind: 'retry' } },
+      { requiredFeatures: ['new-semantics'] },
     ])
-      expect(() =>
-        readRecurringOccurrence(JSON.stringify({ ...acceptedOccurrence, ...patch }))
-      ).toThrow('durable identity or attempt contract');
-    expect(() =>
-      readRecurringOccurrence(
-        JSON.stringify({ ...acceptedOccurrence, requiredFeatures: ['future-cadence'] })
-      )
-    ).toThrow();
-  });
-
-  it('reads an accepted occurrence only through its exact scheduler admission', () => {
-    const root = mkdtempSync(join(tmpdir(), 'recurring-records-'));
-    const db = createTestCoreDb(root);
-    try {
-      db.sqlite
-        .prepare(`INSERT INTO recurring_schedules
-          (id, workspace_id, responsible_user_id, status, revision, next_scheduled_at, record_json)
-          VALUES (?, ?, ?, ?, ?, ?, ?)`)
-        .run(
-          acceptedOccurrence.scheduleId,
-          acceptedOccurrence.workspaceId,
-          actor.responsibleUserId,
-          'active',
-          acceptedOccurrence.definitionRevision,
-          Date.parse(acceptedScheduledAt),
-          '{}'
-        );
-      db.sqlite
-        .prepare(`INSERT INTO recurring_occurrences
-          (id, schedule_id, workspace_id, scheduled_at, deadline, state, queue_entry_id, record_json)
-          VALUES (?, ?, ?, ?, ?, ?, ?, ?)`)
-        .run(
-          acceptedOccurrence.id,
-          acceptedOccurrence.scheduleId,
-          acceptedOccurrence.workspaceId,
-          Date.parse(acceptedOccurrence.scheduledAt),
-          Date.parse(acceptedOccurrence.deadline),
-          acceptedOccurrence.state,
-          acceptedOccurrence.queueEntryId,
-          JSON.stringify(acceptedOccurrence)
-        );
-      createSchedulerAdmissionEntry(db, {
-        backendId: acceptedOccurrence.resolvedPayload.backendId,
-        queueEntryId: acceptedOccurrence.requestId,
-        requestId: acceptedOccurrence.requestId,
-        triggerActor: actor,
-        workspaceId: acceptedOccurrence.workspaceId,
-        threadId: acceptedOccurrence.snapshot.threadId,
-        turnId: acceptedOccurrence.turnId,
-        inputRef: acceptedOccurrence.inputRef,
-        requestedAgentId: acceptedOccurrence.resolvedPayload.requestedAgentId,
-        profileRef: acceptedOccurrence.resolvedPayload.profileRef,
-        modelId: acceptedOccurrence.resolvedPayload.modelId,
-        workspaceCwd: acceptedOccurrence.resolvedPayload.workspaceCwd,
-        workspaceRoots: acceptedRoots,
-        now: () => acceptedOccurrence.createdAt,
-      });
-
-      expect(findAcceptedRecurringOccurrenceForQueue(db, acceptedOccurrence.requestId)).toEqual(
-        acceptedOccurrence
-      );
-      expect(findAcceptedRecurringOccurrenceForQueue(db, 'queue-entry-not-retained')).toBeNull();
-
-      db.sqlite
-        .prepare('UPDATE scheduler_admission_entries SET input_digest = ? WHERE queue_entry_id = ?')
-        .run('b'.repeat(64), acceptedOccurrence.requestId);
-      expect(() =>
-        findAcceptedRecurringOccurrenceForQueue(db, acceptedOccurrence.requestId)
-      ).toThrow('contradicts its scheduler admission');
-    } finally {
-      closeTestCoreDb(db);
-      rmSync(root, { recursive: true, force: true });
-    }
+      expect(() => readRecurringOccurrence(JSON.stringify({ ...r, ...patch }))).toThrow();
+    for (const patch of [
+      { queueEntryId: 'absent' },
+      { threadId: range.snapshot.threadId },
+      { triggerActor: actor },
+      { requestId: crypto.randomUUID() },
+      { turnId: acceptedTurnId },
+      { inputHash: 'sha256:' + '0'.repeat(64) },
+      { requestedAgentId: 'different' },
+      { modelId: 'changed' },
+      { profileRef: 'other' },
+    ])
+      expect(acceptedOccurrence(f.db, { ...entry, ...patch })).toBeNull();
   });
 });
-
 describe('scheduler admission wire decoding', () => {
   const createAutomation = {
-    workspaceId: acceptedOccurrence.workspaceId,
+    workspaceId: range.workspaceId,
     name: 'Monthly',
-    threadId: acceptedOccurrence.snapshot.threadId,
+    threadId: range.snapshot.threadId,
     monthlyUtc,
     prompt: 'Inspect status',
   };
@@ -321,10 +213,10 @@ describe('scheduler admission wire decoding', () => {
     workspaceCwd: '/tmp/workspace',
     workspaceRoots: acceptedRoots,
     workerStorageChoice: { kind: 'fresh' as const, goalId: null, taskId: null },
-    workspaceId: acceptedOccurrence.workspaceId,
-    threadId: acceptedOccurrence.snapshot.threadId,
+    workspaceId: range.workspaceId,
+    threadId: range.snapshot.threadId,
     turnId: acceptedTurnId,
-    inputRef: acceptedOccurrence.inputRef,
+    inputRef: schedulerFixtureInput(range.workspaceId, acceptedTurnId, createAutomation.prompt),
     requestedAgentId: 'agent_worker',
     profileRef: 'profile_default',
     modelId: 'model_default',
@@ -332,204 +224,83 @@ describe('scheduler admission wire decoding', () => {
     timestamp: acceptedScheduledAt,
   };
 
-  it('accepts every admitted definition mutation and queue entry variant', () => {
-    for (const value of [
-      {
-        mode: 'definition',
-        workspaceId: acceptedOccurrence.workspaceId,
+  it('keeps definition mutations in the Workspace scanner and queue transitions in Core', () => {
+    const create = { action: 'create', id: actor.id, input: createAutomation };
+    for (const mutation of [
+      create,
+      { action: 'update', id: actor.id, input: { expectedRevision: 2, status: 'paused' } },
+      { action: 'delete', id: actor.id },
+    ]) {
+      const request = {
+        action: 'definition',
         userId: actor.responsibleUserId,
-        mutation: { action: 'create', id: actor.id, input: createAutomation },
+        mutation,
         timestamp: acceptedScheduledAt,
-      },
-      {
-        mode: 'definition',
-        workspaceId: acceptedOccurrence.workspaceId,
-        userId: actor.responsibleUserId,
-        mutation: {
-          action: 'update',
-          id: actor.id,
-          input: { expectedRevision: 2, status: 'paused' },
-        },
-        timestamp: acceptedScheduledAt,
-      },
-      {
-        mode: 'definition',
-        workspaceId: acceptedOccurrence.workspaceId,
-        userId: actor.responsibleUserId,
-        mutation: { action: 'delete', id: actor.id },
-        timestamp: acceptedScheduledAt,
-      },
-      { mode: 'create', entry: schedulerEntry },
-      { mode: 'deny', queueEntryId: schedulerEntry.queueEntryId, denialReason: 'invalid-request' },
-      {
-        mode: 'recurring-attempt',
-        occurrenceId: acceptedOccurrence.id,
-        definitionRevision: 2,
-        preparation: { kind: 'recovery_required' },
-        timestamp: acceptedScheduledAt,
-      },
+      };
+      expect(ControlAutomationScannerSchema.safeParse(request).success).toBe(true);
+      expect(CoreSchedulerInputSchema.safeParse({ ...request, mode: 'definition' }).success).toBe(
+        false
+      );
+      for (const invalid of [
+        { ...request, action: 'unknown' },
+        { ...request, mutation: { ...create, action: 'archive' } },
+        { ...request, mutation: { action: 'create', id: actor.id } },
+      ])
+        expect(ControlAutomationScannerSchema.safeParse(invalid).success).toBe(false);
+    }
+    const entry = { mode: 'create', entry: schedulerEntry };
+    expect(CoreSchedulerInputSchema.safeParse(entry).success).toBe(true);
+    expect(
+      CoreSchedulerInputSchema.safeParse({
+        mode: 'deny',
+        queueEntryId: schedulerEntry.queueEntryId,
+        denialReason: 'invalid-request',
+      }).success
+    ).toBe(true);
+    for (const invalid of [
+      { ...entry, mode: 'unknown' },
+      { mode: 'recurring-attempt' },
+      { ...entry, entry: { ...schedulerEntry, turnId: undefined } },
+      { ...entry, entry: { ...schedulerEntry, extra: true } },
     ])
-      expect(CoreSchedulerInputSchema.safeParse(value).success).toBe(true);
+      expect(CoreSchedulerInputSchema.safeParse(invalid).success).toBe(false);
     expect(
       CoreSchedulerWireSchema.safeParse({
-        byteLength: Buffer.byteLength(JSON.stringify(acceptedOccurrence)),
+        byteLength: Buffer.byteLength(JSON.stringify(entry)),
         turnId: acceptedTurnId,
       }).success
     ).toBe(true);
-  });
-
-  it('refuses an unknown discriminant and missing required admission fields', () => {
-    const definition = {
-      mode: 'definition',
-      workspaceId: acceptedOccurrence.workspaceId,
-      userId: actor.responsibleUserId,
-      mutation: { action: 'create', id: actor.id, input: createAutomation },
-      timestamp: acceptedScheduledAt,
-    };
-    for (const value of [
-      { ...definition, mode: 'unknown' },
-      { ...definition, mutation: { ...definition.mutation, action: 'archive' } },
-      { ...definition, mutation: { action: 'create', id: actor.id } },
-      { mode: 'create', entry: { ...schedulerEntry, turnId: undefined } },
-      { mode: 'create', entry: { ...schedulerEntry, extra: 'not admitted' } },
-      {
-        mode: 'recurring-attempt',
-        occurrenceId: acceptedOccurrence.id,
-        definitionRevision: 2,
-        preparation: { kind: 'unknown' },
-        timestamp: acceptedScheduledAt,
-      },
-    ])
-      expect(CoreSchedulerInputSchema.safeParse(value).success).toBe(false);
-    for (const value of [
+    for (const invalid of [
       { byteLength: 0, turnId: acceptedTurnId },
       { byteLength: 42 },
-      { byteLength: 42, turnId: null, extra: 'not admitted' },
+      { byteLength: 42, turnId: null, extra: true },
     ])
-      expect(CoreSchedulerWireSchema.safeParse(value).success).toBe(false);
+      expect(CoreSchedulerWireSchema.safeParse(invalid).success).toBe(false);
   });
+});
 
-  it('S4P W8 — exercises recurring schedules, occurrences and expired ranges through original owners while leaving an adjacent Workspace untouched', async () => {
-    const { admitCoreScheduler } = await import('./control-store-admission.js');
-    const { shutdownControlStoreWorkerClient } = await import('./control-store-worker-client.js');
-    const { recordWorkspaceOwnerMembership } = await import('../workspace-membership.js');
-    const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-s4p-w8-recurring-'));
-    const coreDb = createTestCoreDb(dataRoot);
-    try {
-      const wsA = testEntityId('ws', 's4p-w8-rec-a');
-      const wsB = testEntityId('ws', 's4p-w8-rec-b');
-      const userId = actor.responsibleUserId;
-      const nowMs = Date.now();
-      coreDb.sqlite
-        .prepare(
-          `INSERT INTO users (id, display_name, email, email_verified, image, created_at, updated_at, kind, last_seen_at)
-           VALUES (?, 'Recurring Owner', 'rec@example.com', false, NULL, ?, ?, 'human', NULL)`
-        )
-        .run(userId, nowMs, nowMs);
-      recordWorkspaceOwnerMembership({ coreDb, workspaceId: wsA, ownerUserId: userId });
-      recordWorkspaceOwnerMembership({ coreDb, workspaceId: wsB, ownerUserId: userId });
-
-      const autoA = testEntityId('auto', 's4p-w8-a');
-      const autoB = testEntityId('auto', 's4p-w8-b');
-      const threadA = testEntityId('th', 's4p-w8-rec-th-a');
-      const threadB = testEntityId('th', 's4p-w8-rec-th-b');
-      const createdAt = '2026-10-20T00:00:00.000Z';
-
-      await admitCoreScheduler(
-        coreDb,
-        {
-          mode: 'definition',
-          workspaceId: wsA,
-          userId,
-          mutation: {
-            action: 'create',
-            id: autoA,
-            input: {
-              workspaceId: wsA,
-              name: 'Recurring A',
-              prompt: 'Check A',
-              threadId: threadA,
-              monthlyUtc,
-            },
-          },
-        },
-        async (request) => ({ ...request, timestamp: createdAt })
-      );
-      await admitCoreScheduler(
-        coreDb,
-        {
-          mode: 'definition',
-          workspaceId: wsB,
-          userId,
-          mutation: {
-            action: 'create',
-            id: autoB,
-            input: {
-              workspaceId: wsB,
-              name: 'Recurring B',
-              prompt: 'Check B',
-              threadId: threadB,
-              monthlyUtc,
-            },
-          },
-        },
-        async (request) => ({ ...request, timestamp: createdAt })
-      );
-
-      const readSchedule = (id: string) =>
-        readRecurringSchedule(
-          coreDb.sqlite
-            .prepare('SELECT record_json FROM recurring_schedules WHERE id = ?')
-            .pluck()
-            .get(id) as string
-        );
-
-      const scheduleBBefore = readSchedule(autoB);
-      expect(readSchedule(autoA)).toMatchObject({ id: autoA, workspaceId: wsA });
-
-      // Update A's definition with expectedRevision 1 -> 2; stale expectedRevision 1 must refuse without touching A or B.
-      await admitCoreScheduler(
-        coreDb,
-        {
-          mode: 'definition',
-          workspaceId: wsA,
-          userId,
-          mutation: {
-            action: 'update',
-            id: autoA,
-            input: { expectedRevision: 1, status: 'paused' },
-          },
-        },
-        async (request) => ({ ...request, timestamp: '2026-10-20T00:01:00.000Z' })
-      );
-      expect(readSchedule(autoA)).toMatchObject({
-        id: autoA,
-        revision: 2,
-        status: 'paused',
-      });
-      await expect(
-        admitCoreScheduler(
-          coreDb,
-          {
-            mode: 'definition',
-            workspaceId: wsA,
-            userId,
-            mutation: {
-              action: 'update',
-              id: autoA,
-              input: { expectedRevision: 1, status: 'active' },
-            },
-          },
-          async (request) => ({ ...request, timestamp: '2026-10-20T00:02:00.000Z' })
-        )
-      ).rejects.toThrow();
-
-      // Adjacent Workspace B schedule remains bit-for-bit untouched.
-      expect(readSchedule(autoB)).toEqual(scheduleBBefore);
-    } finally {
-      await shutdownControlStoreWorkerClient();
-      closeTestCoreDb(coreDb);
-      rmSync(dataRoot, { recursive: true, force: true });
-    }
+it('keeps stale revisions, slots and expired prefixes local to their original Workspace', async () => {
+  const f = await createScheduleFixture();
+  const peer = await f.store.createWorkspace('Sibling');
+  recordWorkspaceOwnerMembership({ coreDb: f.coreDb, workspaceId: peer.id, ownerUserId: f.userId });
+  const target = await f.store.createThread(peer.id, 'Peer');
+  const sibling = await f.schedules.createAutomation(f.userId, {
+    ...f.definition,
+    workspaceId: peer.id,
+    threadId: target.id,
   });
+  const active = await f.enable();
+  f.setTime('2026-10-16T01:00:00.000Z');
+  const [r] = await f.schedules.collectScanCandidates(f.now());
+  expect(r?.scheduleId).toBe(active.id);
+  await expect(
+    f.schedules.updateAutomation(f.userId, active.id, { expectedRevision: 1, status: 'paused' })
+  ).rejects.toThrow();
+  expect((await f.schedules.listHistory(active.id)).items.map((item) => item.kind)).toEqual([
+    'occurrence',
+    'expired-range',
+  ]);
+  expect(await f.schedules.getAutomation(sibling.id)).toEqual(sibling);
+  expect((await f.schedules.listHistory(sibling.id)).items).toEqual([]);
+  expect(await f.schedules.occurrence(peer.id, { queueEntryId: r!.queueEntryId })).toBeNull();
 });

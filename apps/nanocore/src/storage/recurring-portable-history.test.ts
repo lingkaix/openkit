@@ -1,348 +1,169 @@
-import { mkdtempSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { AutomationStore } from '../lib/automation-store.js';
-import { FsStore } from '../lib/store.js';
-import { readScheduledAdmissionText } from '../runtime/scheduler-dispatch-input.js';
-import { requireSchedulerAdmissionEntry } from '../scheduler-records.js';
+import { expect, it } from 'vitest';
 import { testEntityId } from '../test-support/entity-ids.js';
-import { ensureLocalUser } from '../test-support/local-user.js';
-import { createTestQueueEntry } from '../test-support/scheduler-admissions.js';
-import { disposeTestStore } from '../test-support/store.js';
-import { type CoreDb, openCoreDb } from './db.js';
-import { insertExternalTriggerAdmission } from './external-trigger-admissions.js';
-import { applyMigrations } from './migrate.js';
+import { createScheduleFixture, queueTestOccurrence } from '../test-support/scheduling.js';
 import {
   exportRecurringPortableHistory,
-  RECURRING_PORTABLE_CORE_TABLES,
   readRecurringPortableHistory,
-  validateRecurringPortableHistory,
 } from './recurring-portable-history.js';
-import { readPublishedTurnFileRecords } from './workspace-file-records.js';
 
-describe('recurring portable history', () => {
-  let localUserId: string;
-  let dataRoot: string;
-  let coreDb: CoreDb;
-  let store: AutomationStore;
-  let instant: string;
-  let files: FsStore;
-  let workspace: Awaited<ReturnType<FsStore['createWorkspace']>>;
-  let thread: Awaited<ReturnType<FsStore['createThread']>>;
-  beforeEach(async () => {
-    dataRoot = mkdtempSync(join(tmpdir(), 'recurrence-portable-'));
-    coreDb = openCoreDb(dataRoot);
-    applyMigrations(coreDb);
-    localUserId = ensureLocalUser(coreDb);
-    files = new FsStore({ dataRoot });
-    workspace = await files.createWorkspace('Portable history');
-    thread = await files.createThread(workspace.id, 'Existing target');
-    instant = '2026-10-16T00:00:00.000Z';
-    store = new AutomationStore(coreDb, () => instant);
-  });
-  afterEach(async () => {
-    await disposeTestStore(dataRoot, coreDb);
-  });
-  async function acceptedHistory(publish = true) {
-    const schedule = await store.createAutomation(localUserId, {
-      workspaceId: workspace.id,
-      threadId: thread.id,
-      name: 'Inspect',
-      prompt: 'Retained exact input',
-      intervalSeconds: 5,
-    });
-    await store.updateAutomation(localUserId, schedule.id, {
-      expectedRevision: 1,
-      status: 'active',
-      scheduledAt: instant,
-    });
-    const occurrence = (await store.collectScanCandidates(instant))[0]!;
-    await store.commitAttempt(occurrence.id, 2, {
-      kind: 'ready',
-      payload: {
-        backendId: 'private-backend',
-        requestedAgentId: 'historical-worker',
-        profileRef: 'historical-profile',
-        modelId: 'historical-model',
-        workspaceRoots: [],
-        workspaceCwd: '/private/host/workspace',
-        reasoningEffort: 'high',
-      },
-    });
-    const accepted = store.getOccurrence(occurrence.id);
-    if (publish) {
-      const entry = requireSchedulerAdmissionEntry(coreDb, accepted.queueEntryId!);
-      const originalText = readScheduledAdmissionText(coreDb, entry);
-      if (originalText === null) throw new Error('The recurring fixture has no original input.');
-      await files.createTurn(
-        entry.workspaceId,
-        entry.threadId,
-        originalText,
-        entry.triggerActor,
-        null,
+async function acceptedHistory() {
+  const f = await createScheduleFixture();
+  const schedule = await f.enable();
+  f.setTime('2026-10-16T01:00:00.000Z');
+  const [slot] = await f.schedules.collectScanCandidates(f.now());
+  const entry = await queueTestOccurrence(f.schedules, f.store, slot!);
+  const references = {
+    workspaceId: f.workspaceId,
+    threadIds: new Set([f.threadId]),
+    turns: new Map(
+      f.store.listThreadTurns(f.workspaceId, f.threadId).map((t) => [t.id, t.threadId])
+    ),
+  };
+  const graph = exportRecurringPortableHistory(f.db.sqlite, f.workspaceId, references);
+  return { ...f, schedule, slot: slot!, entry, references, graph };
+}
+
+it('exports only Workspace schedule history with exact keys and a canonical Turn', async () => {
+  const f = await acceptedHistory();
+  expect(
+    (f.db.sqlite.pragma('table_list') as { name: string }[])
+      .map((row) => row.name)
+      .filter((name) => name.startsWith('recurring_'))
+      .sort()
+  ).toEqual(['recurring_occurrences', 'recurring_schedules']);
+  expect(f.graph.schedules).toEqual([await f.schedules.getAutomation(f.schedule.id)]);
+  expect(f.graph.occurrences).toEqual([{ ...f.slot, outcome: { kind: 'accepted', at: f.now() } }]);
+  expect(f.graph.expiredRanges).toEqual([
+    expect.objectContaining({
+      count: 51,
+      firstScheduledAt: '2026-10-16T00:00:00.000Z',
+      lastScheduledAt: '2026-10-16T00:50:00.000Z',
+    }),
+  ]);
+  for (const privateValue of [f.root, 'private-backend', 'resolvedPayload'])
+    expect(JSON.stringify(f.graph)).not.toContain(privateValue);
+  expect(
+    readRecurringPortableHistory({ ...f.graph, description: 'optional' }, f.references)
+  ).toEqual(f.graph);
+  expect(() =>
+    readRecurringPortableHistory({ ...f.graph, requiredFeatures: ['future'] })
+  ).toThrow();
+});
+
+it('refuses a missing canonical Turn, wrong target, unproved outcome or another Workspace', async () => {
+  const f = await acceptedHistory();
+  for (const patch of [
+    { workspaceId: testEntityId('ws', 'elsewhere') },
+    { threadIds: new Set() },
+    { turns: new Map() },
+    { turns: new Map([[f.entry.turnId, testEntityId('th', 'wrong')]]) },
+  ])
+    expect(() =>
+      exportRecurringPortableHistory(f.db.sqlite, f.workspaceId, { ...f.references, ...patch })
+    ).toThrow();
+  expect(() =>
+    readRecurringPortableHistory({ ...f.graph, occurrences: [f.slot] }, f.references)
+  ).toThrow();
+});
+
+it('rejects duplicate identities, inaccurate range arithmetic, overlapping slots and foreign lineage', async () => {
+  const { graph, references } = await acceptedHistory();
+  const schedule = graph.schedules[0]!;
+  const r = graph.occurrences[0]!;
+  const range = graph.expiredRanges[0]!;
+  for (const patch of [
+    { schedules: [schedule, schedule] },
+    { schedules: [] },
+    { occurrences: [r, r] },
+    { occurrences: [r, { ...r, id: testEntityId('occ', 'other') }] },
+    { occurrences: [{ ...r, definitionRevision: schedule.revision + 1 }] },
+    {
+      occurrences: [
         {
-          turnId: entry.turnId,
-          status: 'pending',
-          agentId: entry.requestedAgentId,
-          executorKind: 'worker',
-          reasoningEffort: entry.reasoningEffort,
-        }
-      );
-      expect(
-        readPublishedTurnFileRecords(dataRoot, workspace.id, thread.id, entry.turnId)
-      ).not.toBeNull();
-    }
-    return { schedule, occurrence: accepted };
-  }
-
-  function retainedTurns() {
-    return files.listThreadTurns(workspace.id, thread.id).flatMap((turn) => {
-      const published = readPublishedTurnFileRecords(dataRoot, workspace.id, thread.id, turn.id);
-      return published ? [published.turn] : [];
-    });
-  }
-
-  it('explicitly accounts for every recurring Core history table', () => {
-    const names = coreDb.sqlite
-      .prepare(
-        "SELECT name FROM sqlite_schema WHERE type = 'table' AND (name LIKE 'recurring_%' OR name LIKE 'external_trigger_%') ORDER BY name"
-      )
-      .all() as { name: string }[];
-    expect(names.map((row) => row.name)).toEqual([...RECURRING_PORTABLE_CORE_TABLES].sort());
-  });
-
-  it('exports the whitelist graph with an actually retained canonical Turn', async () => {
-    const { schedule, occurrence } = await acceptedHistory();
-    const graph = exportRecurringPortableHistory(coreDb, workspace.id, null, retainedTurns());
-    expect(graph.schedules).toEqual([
-      expect.objectContaining({
-        id: schedule.id,
-        originScheduleId: schedule.id,
-        originActor: schedule.actor,
-        status: 'active',
-      }),
-    ]);
-    expect(graph.occurrences).toEqual([
-      expect.objectContaining({
-        id: occurrence.id,
-        originRequestId: occurrence.requestId,
-        originQueueEntryId: occurrence.queueEntryId,
-        originTurnId: occurrence.turnId,
-        turnId: occurrence.turnId,
-        resolvedSelection: {
-          agentId: 'historical-worker',
-          profileId: 'historical-profile',
-          modelId: 'historical-model',
-          reasoningEffort: 'high',
+          ...r,
+          snapshot: {
+            ...r.snapshot,
+            actor: { ...r.snapshot.actor, responsibleUserId: testEntityId('usr', 'other') },
+          },
         },
-      }),
-    ]);
-    expect(JSON.stringify(graph)).not.toContain('/private/host/workspace');
-    expect(JSON.stringify(graph)).not.toContain('private-backend');
-    expect(JSON.stringify(graph)).not.toContain('resolvedPayload');
-    expect(graph.expiredRanges).toEqual([]);
-    validateRecurringPortableHistory(JSON.stringify(graph));
-  });
+      ],
+    },
+    { expiredRanges: [{ ...range, count: range.count + 1 }] },
+    { expiredRanges: [range, { ...range, id: testEntityId('range', 'overlap') }] },
+    {
+      expiredRanges: [
+        { ...range, firstScheduledAt: r.scheduledAt, lastScheduledAt: r.scheduledAt, count: 1 },
+      ],
+    },
+    { schedules: [{ ...schedule, nextScheduledAt: schedule.greatestAccountedScheduledAt }] },
+  ])
+    expect(() => readRecurringPortableHistory({ ...graph, ...patch }, references)).toThrow();
+});
 
-  it('retains a Turn reference only when the exact exported Thread owns it', async () => {
-    const { occurrence } = await acceptedHistory();
-    const graph = exportRecurringPortableHistory(coreDb, workspace.id, null, [
-      { id: occurrence.turnId!, threadId: thread.id },
-    ]);
-    expect(graph.occurrences[0]).toMatchObject({ turnId: occurrence.turnId });
+it('joins a refused event with no created child only to its own accepted poll', async () => {
+  const f = await acceptedHistory();
+  const source = {
+    scheduleId: f.schedule.id,
+    queueEntryId: f.entry.queueEntryId,
+    sourceTurnId: f.entry.turnId,
+    eventKey: 'mail-1',
+    threadId: testEntityId('th', 'reserved'),
+    prompt: 'Handle event',
+  };
+  const event = await f.schedules.event(f.workspaceId, source);
+  await f.schedules.settle(event, { kind: 'refused', reason: 'authority_denied', at: f.now() });
+  const graph = exportRecurringPortableHistory(f.db.sqlite, f.workspaceId, f.references);
+  const record = graph.occurrences.find((r) => r.source.kind === 'event')!;
+  expect(record).toMatchObject({
+    source: { eventKey: source.eventKey, sourceTurnId: source.sourceTurnId },
+    snapshot: { threadId: source.threadId },
+    outcome: { kind: 'refused' },
+  });
+  expect(() =>
+    readRecurringPortableHistory({ ...graph, occurrences: [record] }, f.references)
+  ).toThrow();
+  const poll = graph.occurrences.find((r) => r.source.kind === 'slot')!;
+  for (const patch of [
+    { initiatedBy: testEntityId('usr', 'other') },
+    { source: { ...record.source, sourceTurnId: testEntityId('tu', 'other') } },
+    { outcome: { kind: 'accepted', at: f.now() } },
+  ])
     expect(() =>
-      exportRecurringPortableHistory(coreDb, workspace.id, null, [
-        { id: occurrence.turnId!, threadId: testEntityId('th', 'th_other') },
-      ])
-    ).toThrow();
-  });
-
-  it('preserves external event joins as remapped inert history without target queue authority', async () => {
-    const { schedule, occurrence } = await acceptedHistory();
-    const targetThread = await files.createThread(
-      workspace.id,
-      'Isolated case',
-      undefined,
-      'conversation',
-      { visibility: 'workspace', threadSource: 'worker', parentThreadId: thread.id }
-    );
-    const entry = await createTestQueueEntry(coreDb, {
-      backendId: 'private-backend',
-      queueEntryId: 'external-case-queue',
-      requestedAgentId: 'historical-worker',
-      workspaceId: workspace.id,
-      threadId: targetThread.id,
-      turnId: testEntityId('tu', 'tu_external_case'),
-      triggerActor: schedule.actor,
-      text: 'One explicit case brief',
-    });
-    const join = coreDb.sqlite.transaction(() =>
-      insertExternalTriggerAdmission(coreDb, {
-        scheduleId: schedule.id,
-        eventKey: 'source/message-1',
-        sourceTurnId: occurrence.turnId!,
-        queueEntryId: entry.queueEntryId,
-      })
-    )();
-    const graph = exportRecurringPortableHistory(coreDb, workspace.id, null, retainedTurns());
-    expect(graph.schedules[0]!.externalAdmissions).toEqual([join]);
-    expect(() =>
-      readRecurringPortableHistory({
-        ...graph,
-        schedules: [{ ...graph.schedules[0], externalAdmissions: [join, join] }],
-      })
-    ).toThrow('repeats or contradicts');
-  });
-
-  it('refuses a reserved accepted Turn without published canonical evidence', async () => {
-    await acceptedHistory(false);
-    expect(() =>
-      exportRecurringPortableHistory(coreDb, workspace.id, null, retainedTurns())
-    ).toThrow('requires inspection');
-  });
-
-  it('rejects duplicate tuples, contradictory range arithmetic, overlapping coverage and attempt violations', async () => {
-    await acceptedHistory();
-    instant = '2026-10-16T02:00:00.000Z';
-    await store.collectScanCandidates(instant);
-    const graph = exportRecurringPortableHistory(coreDb, workspace.id, null, retainedTurns());
-    expect(graph.expiredRanges.length).toBeGreaterThan(0);
-    const invalid = structuredClone(graph);
-    invalid.expiredRanges[0]!.count += 1;
-    expect(() => validateRecurringPortableHistory(JSON.stringify(invalid))).toThrow();
-    const duplicate = structuredClone(graph);
-    duplicate.occurrences.push({ ...duplicate.occurrences[0]!, id: 'different-id' });
-    expect(() => validateRecurringPortableHistory(JSON.stringify(duplicate))).toThrow();
-    const overlap = structuredClone(graph);
-    overlap.expiredRanges.push({ ...overlap.expiredRanges[0]!, id: 'different-range' });
-    expect(() => validateRecurringPortableHistory(JSON.stringify(overlap))).toThrow();
-    const attempt = structuredClone(graph);
-    attempt.occurrences.find((row) => row.attempts.length > 0)!.attempts[0]!.number = 2;
-    expect(() => validateRecurringPortableHistory(JSON.stringify(attempt))).toThrow();
-  });
-
-  it('rejects origin ownership, missing graph references and contradictory accepted attempts', async () => {
-    await acceptedHistory();
-    const source = exportRecurringPortableHistory(coreDb, workspace.id, null, retainedTurns());
-    const ownership = structuredClone(source);
-    ownership.schedules[0]!.originActor.id = 'another-origin';
-    expect(() => validateRecurringPortableHistory(JSON.stringify(ownership))).toThrow();
-    const missing = structuredClone(source);
-    missing.occurrences[0]!.scheduleId = 'missing-schedule';
-    expect(() => validateRecurringPortableHistory(JSON.stringify(missing))).toThrow();
-    const acceptedTwice = structuredClone(source);
-    acceptedTwice.occurrences[0]!.attempts.push({
-      ...acceptedTwice.occurrences[0]!.attempts[0]!,
-      number: 2,
-    });
-    expect(() => validateRecurringPortableHistory(JSON.stringify(acceptedTwice))).toThrow();
-    const turn = structuredClone(source);
-    turn.occurrences[0]!.turnId = null;
-    expect(() => validateRecurringPortableHistory(JSON.stringify(turn))).toThrow();
-    expect(() =>
-      readRecurringPortableHistory(source, {
-        workspaceId: workspace.id,
-        threadIds: new Set(),
-        turns: new Map(),
-      })
-    ).toThrow('Thread reference');
-  });
-
-  it('rejects different occurrences claiming the same retained Turn', async () => {
-    const first = await acceptedHistory();
-    const firstThread = thread;
-    thread = await files.createThread(workspace.id, 'Second target');
-    const second = await acceptedHistory();
-    const graph = exportRecurringPortableHistory(coreDb, workspace.id, null, [
-      readPublishedTurnFileRecords(
-        dataRoot,
-        workspace.id,
-        firstThread.id,
-        first.occurrence.turnId!
-      )!.turn,
-      readPublishedTurnFileRecords(dataRoot, workspace.id, thread.id, second.occurrence.turnId!)!
-        .turn,
-    ]);
-    graph.occurrences[1]!.turnId = graph.occurrences[0]!.turnId;
-    expect(() => validateRecurringPortableHistory(JSON.stringify(graph))).toThrow(
-      'share one retained Turn'
-    );
-  });
-
-  it('rejects exact range coverage of an already materialized individual instant', async () => {
-    await acceptedHistory();
-    instant = '2026-10-16T02:00:00.000Z';
-    await store.collectScanCandidates(instant);
-    const source = exportRecurringPortableHistory(coreDb, workspace.id, null, retainedTurns());
-    const range = source.expiredRanges[0]!;
-    range.firstScheduledAt = '2026-10-16T00:00:00.000Z';
-    range.count += 1;
-    expect(() => validateRecurringPortableHistory(JSON.stringify(source))).toThrow(
-      'individual nominal instant'
-    );
-  });
-
-  it('preserves exact monthly rules and compact ranges as inert portable history', async () => {
-    instant = '2026-01-01T00:00:00.000Z';
-    const monthlyUtc = { zone: 'UTC', dayOfMonth: 28, hour: 9, minute: 30, second: 0 } as const;
-    const schedule = await store.createAutomation(localUserId, {
-      workspaceId: workspace.id,
-      threadId: thread.id,
-      name: 'Monthly',
-      prompt: 'Monthly input',
-      monthlyUtc,
-    });
-    await store.updateAutomation(localUserId, schedule.id, {
-      expectedRevision: 1,
-      status: 'active',
-      scheduledAt: '2026-01-28T09:30:00.000Z',
-    });
-    instant = '2026-05-28T09:30:00.000Z';
-    await store.collectScanCandidates(instant);
-    const graph = exportRecurringPortableHistory(coreDb, workspace.id, null, retainedTurns());
-    expect(graph.schedules[0]).toMatchObject({ monthlyUtc });
-    expect(graph.schedules[0]).not.toHaveProperty('intervalSeconds');
-    expect(graph.expiredRanges).toEqual([
-      expect.objectContaining({
-        monthlyUtc,
-        firstScheduledAt: '2026-01-28T09:30:00.000Z',
-        lastScheduledAt: '2026-04-28T09:30:00.000Z',
-        count: 4,
-        snapshot: expect.objectContaining({ monthlyUtc }),
-      }),
-    ]);
-    expect(graph.expiredRanges[0]).not.toHaveProperty('intervalSeconds');
-    expect(graph.occurrences[0]).toMatchObject({
-      scheduledAt: '2026-05-28T09:30:00.000Z',
-      snapshot: expect.objectContaining({ monthlyUtc }),
-      state: 'pending',
-    });
-    const count = structuredClone(graph);
-    count.expiredRanges[0]!.count += 1;
-    expect(() => validateRecurringPortableHistory(JSON.stringify(count))).toThrow();
-    const snapshot = structuredClone(graph);
-    snapshot.expiredRanges[0]!.snapshot.monthlyUtc!.dayOfMonth = 27;
-    expect(() => validateRecurringPortableHistory(JSON.stringify(snapshot))).toThrow();
-    const nominal = structuredClone(graph);
-    nominal.occurrences[0]!.scheduledAt = '2026-05-27T09:30:00.000Z';
-    expect(() => validateRecurringPortableHistory(JSON.stringify(nominal))).toThrow();
-  });
-
-  it('rejects unsupported required semantics and reads descriptive additions without exporting them', async () => {
-    await acceptedHistory();
-    const graph = exportRecurringPortableHistory(coreDb, workspace.id, null, retainedTurns());
-    expect(() =>
-      validateRecurringPortableHistory(
-        JSON.stringify({
-          ...graph,
-          requiredFeatures: ['unknown-authority'],
-        })
+      readRecurringPortableHistory(
+        { ...graph, occurrences: [poll, { ...record, ...patch }] },
+        f.references
       )
     ).toThrow();
-    const inherited = JSON.stringify({ ...graph, futureDescription: 'ignored' });
-    validateRecurringPortableHistory(inherited);
-    const exported = exportRecurringPortableHistory(undefined, workspace.id, inherited, []);
-    expect(exported).toEqual(graph);
+});
+
+it('retains monthly UTC rules and the exact skipped prefix after editing the paused schedule', async () => {
+  const f = await createScheduleFixture();
+  const monthlyUtc = { zone: 'UTC' as const, dayOfMonth: 28, hour: 9, minute: 0, second: 0 };
+  const { intervalSeconds: _interval, ...definition } = f.definition;
+  f.setTime('2027-01-28T09:00:00.000Z');
+  const s = await f.schedules.createAutomation(f.userId, { ...definition, monthlyUtc });
+  await f.schedules.updateAutomation(f.userId, s.id, {
+    expectedRevision: 1,
+    status: 'active',
+    scheduledAt: f.now(),
   });
+  f.setTime('2027-03-28T09:00:00.000Z');
+  await f.schedules.updateAutomation(f.userId, s.id, { expectedRevision: 2, status: 'paused' });
+  await f.schedules.updateAutomation(f.userId, s.id, { expectedRevision: 3, intervalSeconds: 90 });
+  const graph = exportRecurringPortableHistory(f.db.sqlite, f.workspaceId);
+  expect(graph.expiredRanges).toEqual([
+    expect.objectContaining({
+      monthlyUtc,
+      count: 3,
+      firstScheduledAt: '2027-01-28T09:00:00.000Z',
+      lastScheduledAt: f.now(),
+      snapshot: expect.objectContaining({ monthlyUtc }),
+    }),
+  ]);
+  expect(graph.schedules[0]).toMatchObject({
+    intervalSeconds: 90,
+    status: 'paused',
+    authorization: null,
+  });
+  expect(graph.schedules[0]).not.toHaveProperty('monthlyUtc');
 });

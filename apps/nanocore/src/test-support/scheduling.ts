@@ -1,9 +1,18 @@
+import { mkdtempSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { onTestFinished } from 'vitest';
 import { createInMemoryRuntimeConfigSnapshot } from '../config/runtime-config.js';
+import { AutomationStore } from '../lib/automation-store.js';
 import { ProviderRegistry } from '../providers/registry.js';
 import { publishOccurrence } from '../runtime/recurring-schedule-service.js';
 import type { TurnExecutor } from '../runtime/types.js';
 import { findSchedulerAdmissionForStart } from '../scheduler-records.js';
+import { openWorkspaceDb } from '../storage/db.js';
 import { createTestAgentSetup, createTestGatewayConfig } from './agent-environment.js';
+import { ensureLocalUser } from './local-user.js';
+import { createTestCoreDb, createTestStore, disposeTestStore } from './store.js';
+import { recordWorkspaceOwnerMembership } from './workspace-membership.js';
 
 type Publication = Parameters<typeof publishOccurrence>[0];
 
@@ -53,9 +62,57 @@ export async function queueTestOccurrence(
     () => occurrence.createdAt
   );
   if (result.outcome?.kind !== 'accepted')
-    throw new Error('Scheduled Turn was not accepted: ' + result.outcome?.reason);
+    throw new Error(`Scheduled Turn was not accepted: ${result.outcome?.reason}`);
   const entry = findSchedulerAdmissionForStart(db, occurrence);
   if (!entry || entry.turnId !== occurrence.turnId || entry.status !== 'queued')
     throw new Error('Missing original queued admission');
   return entry;
+}
+
+/** One actual Workspace generation, a member, a target Thread and a deterministic scanner clock. */
+export async function createScheduleFixture() {
+  const root = mkdtempSync(join(tmpdir(), 'workspace-schedule-'));
+  const coreDb = createTestCoreDb(root);
+  const store = createTestStore({ dataRoot: root });
+  const userId = ensureLocalUser(coreDb);
+  const { id: workspaceId } = await store.createWorkspace('Schedule');
+  recordWorkspaceOwnerMembership({ coreDb, workspaceId, ownerUserId: userId });
+  const { id: threadId } = await store.createThread(workspaceId, 'Scheduled target');
+  const db = openWorkspaceDb(root, workspaceId);
+  onTestFinished(() => disposeTestStore(root, db, coreDb));
+  let instant = '2026-10-16T00:00:00.000Z';
+  const now = () => instant;
+  const schedules = new AutomationStore(coreDb, now);
+  const definition = {
+    workspaceId,
+    threadId,
+    name: 'Scheduled task',
+    prompt: 'Inspect status',
+    agentId: 'agent_codex_host',
+    intervalSeconds: 60,
+  };
+  const enable = async (overrides: Partial<typeof definition> = {}) => {
+    const record = await schedules.createAutomation(userId, { ...definition, ...overrides });
+    return schedules.updateAutomation(userId, record.id, {
+      expectedRevision: 1,
+      status: 'active',
+      scheduledAt: now(),
+    });
+  };
+  return {
+    root,
+    coreDb,
+    store,
+    db,
+    userId,
+    workspaceId,
+    threadId,
+    now,
+    schedules,
+    definition,
+    enable,
+    setTime: (value: string) => {
+      instant = value;
+    },
+  };
 }
