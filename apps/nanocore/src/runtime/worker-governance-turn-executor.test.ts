@@ -820,7 +820,9 @@ async function createAssignedTurn(
   input: string,
   turnId?: string,
   commandReceipt?: IdempotentCommandReceipt,
-  sourceRequestId?: string
+  sourceRequestId?: string,
+  /** Frozen T1: a sandbox-admitted Worker Turn stays Queued until its T1 commit. */
+  queued = false
 ) {
   if (sourceRequestId) {
     if (commandReceipt) throw new Error('The original command owner creates its receipt.');
@@ -847,6 +849,13 @@ async function createAssignedTurn(
     null,
     {
       ...(turnId ? { turnId } : {}),
+      ...(queued
+        ? {
+            status: 'pending' as const,
+            agentId: 'agent_codex_host',
+            executorKind: 'worker' as const,
+          }
+        : {}),
       ...(commandReceipt
         ? {
             commandReceipt,
@@ -866,6 +875,7 @@ async function createAssignedTurn(
         : {}),
     }
   );
+  if (queued) return turn;
   return await store.updateTurn(turn.id, {
     agentId: 'agent_codex_host',
   });
@@ -1042,6 +1052,8 @@ async function createWorkerContextExecutorFixture(
     readonly workerRequest?: string;
     /** Original turn.start input whose replay is exercised after native admission. */
     readonly turnStartReceipt?: { readonly input: string; readonly profileId: string };
+    /** Creates the Turn Queued for the sandbox admission path (T1 makes it Running). */
+    readonly queuedTurn?: boolean;
   } = {}
 ) {
   const dataRoot = mkdtempSync(join(tmpdir(), `openkit-governance-context-${name}-`));
@@ -1131,7 +1143,9 @@ async function createWorkerContextExecutorFixture(
               profileId: 'profile_worker',
             })
           )
-        : undefined
+        : undefined,
+    undefined,
+    options.queuedTurn
   );
   const contextItemId = testEntityId('it', `it_context_${name}`);
   const maxContextTokens = options.maxContextTokens ?? 12000;
@@ -17771,7 +17785,7 @@ async function assertNativePreSubmissionFault(fault: NativePreSubmissionFault): 
   onTestFinished(() => {
     testFinished = true;
   });
-  const fixture = await createWorkerContextExecutorFixture(`native-${fault}`);
+  const fixture = await createWorkerContextExecutorFixture(`native-${fault}`, { queuedTurn: true });
   const { coreDb, store, turn, agentSessionId } = fixture;
   const attemptId = testEntityId('attempt', `lease_${turn.id}`);
   const readyDigest = fault === 'ready-before-export' ? 'c'.repeat(64) : null;
