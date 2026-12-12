@@ -470,7 +470,6 @@
     "apps/nanocore/src/operation-resolvers.ts :: denied :: auth-code:workspace_access_denied": 1,
     "apps/nanocore/src/policy/resource-policy-operations.ts :: createResourcePolicyOperationImplementations.workspace.resource-access-apply.<anon#1> :: auth-code:workspace_access_denied": 1,
     "apps/nanocore/src/policy/resource-policy-operations.ts :: createResourcePolicyOperationImplementations.workspace.resource-access-request.<anon#1> :: auth-code:workspace_access_denied": 2,
-    "apps/nanocore/src/policy/resource-policy-requests.ts :: applyResourcePolicyRequest :: auth-code:workspace_access_denied": 1,
     "apps/nanocore/src/policy/resource-policy-requests.ts :: checkResourcePolicyCommandIntent :: auth-code:workspace_access_denied": 5,
     "apps/nanocore/src/retrieval-knowledge-adapter.ts :: admitKnowledgeRetrieval :: auth-code:workspace_access_denied": 2,
     "apps/nanocore/src/retrieval-knowledge-adapter.ts :: admitServerKnowledgeRetrieval :: auth-code:workspace_access_denied": 1,

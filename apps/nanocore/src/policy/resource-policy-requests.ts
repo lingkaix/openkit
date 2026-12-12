@@ -32,6 +32,7 @@ import { withWorkerWorkspaceMembership } from '../auth/workspace-membership-work
 import type { RuntimeConfigManager } from '../config/runtime-config.js';
 import type { RuntimeConfigFileService } from '../config/runtime-config-files.js';
 import type { FsStore } from '../lib/store.js';
+import { WORKSPACE_ACCESS_DENIED } from '../operation-error.js';
 import { commandInputHash } from '../runtime/idempotent-command.js';
 import { PendingRequestCommandError } from '../runtime/pending-request-error.js';
 import {
@@ -367,9 +368,9 @@ export async function applyResourcePolicyRequest(
     checkResourcePolicyCommandIntent(dependencies, record, input.actor);
     if (!record.decidingActorContext)
       throw new PendingRequestCommandError(
-        'workspace_access_denied',
+        WORKSPACE_ACCESS_DENIED.code,
         'The deciding credential is no longer current.',
-        403
+        WORKSPACE_ACCESS_DENIED.status
       );
     checkResourcePolicyCommandIntent(dependencies, record, record.decidingActorContext);
   };
