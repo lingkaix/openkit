@@ -1,6 +1,6 @@
 # nanocore
 
-[Thread binding](../../docs/decisions/20261212-thread_binding.md) selects native resume evidence. Workspace archive drains the Agent scopes on each main Thread. The launch status stays local to AgentSession.
+[Thread binding](../../docs/decisions/20261212-launch_evidence.md) selects the original session report by run. Workspace archive drains the Agent scopes on each main Thread.
 
 NanoHost reserves a fresh Sandbox for a credential-dependent run and does not reuse it. Uncertain credential exposure does not permit warm reuse; see [Vault](../../docs/core/vault.md).
 

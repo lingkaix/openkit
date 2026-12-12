@@ -4010,7 +4010,8 @@ const transactionHandlers: {
                   );
                   const proof = readSandboxTurnAdmission(native, reservation);
                   if (
-                    !proof ||
+                    !proof?.retainedStorage ||
+                    !attempt.inputRef ||
                     attempt.backendId !== 'nanohost' ||
                     !attempt.agentSessionId ||
                     attempt.workspaceId !== reservation.workspaceId ||
@@ -4030,6 +4031,11 @@ const transactionHandlers: {
                   return JSON.stringify(
                     workLifecycleOwner.admitTurn(workspace.sqlite, {
                       ...reservation,
+                      launch: {
+                        launchId: attempt.agentSessionId,
+                        packageSnapshotId: attempt.inputRef,
+                        retainedStorage: proof.retainedStorage,
+                      },
                       agentSessionId: attempt.agentSessionId,
                       sessionRef: reservation.requestedSession,
                       participantClaimRef: proof.originalKey,

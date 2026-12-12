@@ -4108,20 +4108,19 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
         );
       }
       let nativeResume: WorkerGovernanceNativeResume | null;
+      let sourceStorage: { storageRef: string; workSlotRef: string } | null | undefined;
       try {
-        const source =
-          recycle && existingAgentSession?.nativeHandleDigest
-            ? existingAgentSession
-            : selectThreadNativeResumeSource(
-                turn.threadId,
-                resolvedAgentSessionId,
-                {
-                  agentId: manifest.id,
-                  runtimeKind: manifest.runtime.kind,
-                  adapter: manifest.runtime.adapter,
-                },
-                workspaceDb
-              );
+        const source = selectThreadNativeResumeSource(
+          turn.threadId,
+          recycle ? null : resolvedAgentSessionId,
+          {
+            agentId: manifest.id,
+            runtimeKind: manifest.runtime.kind,
+            adapter: manifest.runtime.adapter,
+          },
+          workspaceDb
+        );
+        sourceStorage = source?.retainedStorage;
         nativeResume = source ? { digest: source.nativeHandleDigest!, locator: source.id } : null;
       } catch (error) {
         agentSessionId = null;
@@ -4363,11 +4362,6 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
             'Materialization has no original retained-storage attachment generation.',
             409
           );
-        const sourceStorage = recycle
-          ? existingAgentSession!.retainedStorage
-          : nativeResume
-            ? store.getAgentSession(nativeResume.locator).retainedStorage
-            : null;
         // A successor preserves the association and slot, but receives its own admitted generation.
         if (
           sourceStorage &&

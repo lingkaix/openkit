@@ -194,7 +194,7 @@ export function requireReleasedLoginPredecessor(
     attached.workSlotRef !== retained.workSlotRef ||
     successorStorage?.workerStorage?.workSlotRef !== attached.workSlotRef ||
     attached.attachmentGeneration < retained.attachmentGeneration ||
-    !['closed', 'failed', 'interrupted'].includes(source.status) ||
+    source.runId !== predecessor.attemptId ||
     source.id !== predecessor.agentSessionId ||
     source.workspaceId !== context.workspaceId ||
     source.threadId !== context.threadId ||

@@ -38,7 +38,11 @@ export function readOriginalSandboxTurnAdmission(
 export function readSandboxTurnAdmission(sqlite: Database.Database, input: SandboxTurnAdmission) {
   const original = readOriginalSandboxTurnAdmission(sqlite, input);
   if (!original) return null;
-  const member = drizzle(sqlite).get(sql`SELECT p.participant_id
+  const member = drizzle(sqlite).get<{
+    storageRef: string | null;
+    attachmentGeneration: number | null;
+    workSlotRef: string | null;
+  }>(sql`SELECT p.storage_ref AS storageRef, p.attachment_generation AS attachmentGeneration, p.work_slot_ref AS workSlotRef
     FROM sandbox_participants p
     JOIN sandbox_runtime_records s ON s.sandbox_runtime_id = p.sandbox_incarnation
     JOIN nanohost_runtime_targets h ON h.target_id = s.runtime_target_id
@@ -66,7 +70,19 @@ export function readSandboxTurnAdmission(sqlite: Database.Database, input: Sandb
           AND peer.thread_id=p.thread_id AND other.adapter_id=a.adapter_id
           AND peer.participant_id<>p.participant_id AND peer.state IN ('claimed', 'closing')
       )`);
-  return member ? original : null;
+  return member
+    ? {
+        ...original,
+        retainedStorage:
+          member.storageRef && member.attachmentGeneration && member.workSlotRef
+            ? {
+                storageRef: member.storageRef,
+                attachmentGeneration: member.attachmentGeneration,
+                workSlotRef: member.workSlotRef,
+              }
+            : null,
+      }
+    : null;
 }
 
 export function readIdleParticipantForRun(sqlite: Database.Database, input: SandboxTurnAdmission) {

@@ -38,10 +38,8 @@ import { commandInputHash, presentControlFacts } from './control-store-input.js'
 import { ControlProductPreconditionError, readProduct } from './control-store-product-records.js';
 import type { WorkspaceDb } from './db.js';
 import { StoredTurnV1Schema } from './retained-work-metadata-v1.js';
-import {
-  AgentSessionRecordSchema,
-  listExportableAgentEnvironmentPackageSnapshots,
-} from './workspace-file-records.js';
+import { readTurnSandboxRun } from './work-turn-admission-read.js';
+import { listExportableAgentEnvironmentPackageSnapshots } from './workspace-file-records.js';
 
 const scope = { workspaceId: WorkspaceIdSchema, threadId: ThreadIdSchema, turnId: TurnIdSchema };
 const stage = z.enum(WORKER_TURN_STAGES);
@@ -174,14 +172,6 @@ export function applyControlCheckpointCommand(
         now: () => input.now,
       });
     }
-    const products = {
-      getTurn,
-      getAgentSession: (id: string) => {
-        const row = readProduct(db.sqlite, owner, 'agent-session', id);
-        if (!row) throw new ControlProductPreconditionError();
-        return AgentSessionRecordSchema.parse(row.record);
-      },
-    };
     const receipt = getCommandRequestRecordFromDb(
       db,
       commandRequestKey('worker.recovery.retry', input.requestId, {
@@ -198,7 +188,7 @@ export function applyControlCheckpointCommand(
       authorityActor: getTurn(input.workspaceId, input.threadId, input.turnId).triggerActor,
       replayOnly: input.replayOnly,
       now: () => input.now,
-      resolveDecision: () => resolveInterruptedWorkerRetryWorkspaceDecision(products, db, input),
+      resolveDecision: () => resolveInterruptedWorkerRetryWorkspaceDecision({ getTurn }, db, input),
       store: {
         getTurn,
         getCommandRequest: () => receipt,
@@ -279,16 +269,7 @@ export interface InterruptedWorkerRetryDecision {
 
 /** Workspace product readers require no Items, file history or additional connection. */
 export type WorkerRetryProductReader = {
-  getTurn(
-    workspaceId: string,
-    threadId: string,
-    turnId: string
-  ): { readonly status: string; readonly agentSessionId?: string | null | undefined };
-  getAgentSession(agentSessionId: string): {
-    readonly workspaceId: string;
-    readonly threadId: string | null;
-    readonly status: string;
-  };
+  getTurn(workspaceId: string, threadId: string, turnId: string): { readonly status: string };
 };
 
 /** Shares the original Workspace predicates; omitted Core checking never grants Main authority. */
@@ -297,7 +278,8 @@ export function resolveInterruptedWorkerRetryWorkspaceDecision(
   workspaceDb: WorkspaceDb,
   input: { readonly workspaceId: string; readonly threadId: string; readonly turnId: string },
   checkAttempt?: (
-    agentSessionId: string
+    agentSessionId: string,
+    run: ReturnType<typeof readTurnSandboxRun>
   ) => Exclude<InterruptedWorkerRetryDecision['status'], 'eligible' | 'inspect-only'> | null
 ): InterruptedWorkerRetryDecision {
   const checkpoint = getWorkerCheckpoint(
@@ -318,28 +300,22 @@ export function resolveInterruptedWorkerRetryWorkspaceDecision(
   }
 
   const agentSessionId = checkpoint.workerSessionId;
-  if (!agentSessionId || turn.agentSessionId !== agentSessionId) {
-    return { status: 'recovery-required', checkpoint };
-  }
-
-  let agentSession: ReturnType<WorkerRetryProductReader['getAgentSession']>;
+  if (!agentSessionId) return { status: 'recovery-required', checkpoint };
+  let run: ReturnType<typeof readTurnSandboxRun>;
   try {
-    agentSession = store.getAgentSession(agentSessionId);
+    run = readTurnSandboxRun(workspaceDb.sqlite, input);
+    if (run && run.launch.launchId !== agentSessionId)
+      return { status: 'recovery-required', checkpoint };
   } catch {
     return { status: 'recovery-required', checkpoint };
   }
-  if (agentSession.workspaceId !== input.workspaceId || agentSession.threadId !== input.threadId) {
-    return { status: 'recovery-required', checkpoint };
-  }
-
-  const coreStatus = checkAttempt?.(agentSessionId);
+  const coreStatus = checkAttempt?.(agentSessionId, run);
   if (coreStatus) return { status: coreStatus, checkpoint };
 
   if (
     (checkpoint.stage !== 'preparing' && checkpoint.stage !== 'running_worker') ||
     checkpoint.stopReason !== null ||
-    turn.status !== 'interrupted' ||
-    agentSession.status !== 'interrupted'
+    turn.status !== 'interrupted'
   ) {
     return { status: 'recovery-required', checkpoint };
   }

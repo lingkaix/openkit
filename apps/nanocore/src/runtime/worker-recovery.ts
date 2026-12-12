@@ -2,6 +2,7 @@ import {
   type InterruptedWorkerRetryDecision,
   resolveInterruptedWorkerRetryWorkspaceDecision,
 } from '../storage/control-store-checkpoints.js';
+import { readTurnSandboxRun } from '../storage/work-turn-admission-read.js';
 
 export type { InterruptedWorkerRetryDecision } from '../storage/control-store-checkpoints.js';
 
@@ -643,7 +644,7 @@ function hasWorkerCheckpointImageRefusalRelease(
  * Derives one checkpoint outcome from the exact released attempt and canonical product owner tuple.
  *
  * @param coreDb Open Core database containing exact scheduler execution authority.
- * @param store Product store containing the Turn and AgentSession owners.
+ * @param store Product store containing the original Turn and terminal publication.
  * @param workspaceDb Open workspace database containing the package and checkpoint owners.
  * @param checkpoint Exact request-bound worker checkpoint.
  * @returns Canonical stop reason accepted for the original worker lineage.
@@ -661,31 +662,34 @@ export function recoverWorkerCheckpointStopReason(
   } catch {
     throw workerCheckpointProofRefusal('Worker checkpoint is missing its Turn owner.');
   }
-  if (!checkpoint.workerSessionId || turn.agentSessionId !== checkpoint.workerSessionId) {
-    throw workerCheckpointProofRefusal('Worker checkpoint has no exact AgentSession owner.');
-  }
-
-  let agentSession: ReturnType<FsStore['getAgentSession']>;
+  if (!checkpoint.workerSessionId)
+    throw workerCheckpointProofRefusal('Worker checkpoint has no launch.');
+  let run: ReturnType<typeof readTurnSandboxRun>;
   try {
-    agentSession = store.getAgentSession(checkpoint.workerSessionId);
+    run = readTurnSandboxRun(workspaceDb.sqlite, checkpoint);
   } catch {
-    throw workerCheckpointProofRefusal('Worker checkpoint is missing its AgentSession.');
+    throw workerCheckpointProofRefusal('Worker checkpoint has no original run.');
   }
-  if (
-    agentSession.workspaceId !== checkpoint.workspaceId ||
-    agentSession.threadId !== checkpoint.threadId ||
-    turn.agentId !== agentSession.agentId
-  ) {
-    throw workerCheckpointProofRefusal('Worker AgentSession contradicts its checkpoint lineage.');
-  }
-
   const attempts = listSchedulerExecutionAttemptsForTurn(coreDb, {
     workspaceId: checkpoint.workspaceId,
     threadId: checkpoint.threadId,
     turnId: checkpoint.turnId,
-  }).filter((attempt) => !isSchedulerExecutionBusyRefusal(attempt));
+  }).filter(
+    (attempt) =>
+      !isSchedulerExecutionBusyRefusal(attempt) &&
+      (!run || attempt.attemptId === run.reservation.attemptId)
+  );
   const attempt = attempts[0];
-  if (attempts.length !== 1 || !attempt || attempt.agentSessionId !== checkpoint.workerSessionId) {
+  if (
+    attempts.length !== 1 ||
+    !attempt ||
+    attempt.agentSessionId !== checkpoint.workerSessionId ||
+    (run &&
+      (run.reservation.attemptId !== attempt.attemptId ||
+        run.launch.packageSnapshotId !== attempt.inputRef ||
+        run.launch.launchId !== checkpoint.workerSessionId)) ||
+    (!run && attempt.backendId === 'nanohost' && attempt.disposition === 'accepted')
+  ) {
     throw workerCheckpointProofRefusal('Worker checkpoint has no exact execution attempt.');
   }
   const admission = requireSchedulerExecutionAttemptAdmissionContext(coreDb, attempt.attemptId);
@@ -697,12 +701,7 @@ export function recoverWorkerCheckpointStopReason(
   if (stopReason && checkpoint.stage !== workerTurnStageForStopReason(stopReason)) {
     throw workerCheckpointProofRefusal('Worker checkpoint contradicts its recorded StopReason.');
   }
-  if (attempt.inputRef || agentSession.environmentPackageSnapshotId) {
-    if (!attempt.inputRef) {
-      throw workerCheckpointProofRefusal(
-        'Worker environment package contradicts its checkpoint lineage.'
-      );
-    }
+  if (attempt.inputRef) {
     let environmentPackage: ReturnType<typeof requireAgentEnvironmentPackageSnapshot>['snapshot'];
     try {
       // Sequential Turns can advance the AgentSession pointer. The exact attempt owns
@@ -720,6 +719,7 @@ export function recoverWorkerCheckpointStopReason(
       throw workerCheckpointProofRefusal('Worker checkpoint is missing its environment package.');
     }
     if (
+      environmentPackage.agent.agentId !== turn.agentId ||
       !isDeepStrictEqual(environmentPackage.scope.triggerActor, admission.triggerActor) ||
       environmentPackage.scope.workspaceId !== checkpoint.workspaceId ||
       environmentPackage.scope.threadId !== checkpoint.threadId ||
@@ -802,109 +802,11 @@ export function recoverWorkerCheckpointStopReason(
       : 'completed'
     : turnStatusForCanonicalWorkerStopReason(stopReason);
 
-  let expectedAgentSessionStatus =
-    closedApprovalGate?.stopReason === 'completed'
-      ? 'closed'
-      : expectedTurnStatus === 'completed'
-        ? 'idle'
-        : expectedTurnStatus === 'interrupted'
-          ? 'interrupted'
-          : 'failed';
-  // Live closeout publishes idle when it retains a reusable binding.
-  // That publication outlives the backend binding and proves the historical retention decision.
-  const sessionPublications = events.filter(
-    (event) =>
-      event.event === 'agent.session.updated' && event.data.type === 'agent-session-updated'
-  );
-  const sessionEvents = sessionPublications.filter(
-    (event) =>
-      event.data.type === 'agent-session-updated' &&
-      ['idle', 'closed', 'failed', 'interrupted'].includes(event.data.agentSession.status)
-  );
-  // Execution observations must precede both the first closeout publication and turn.completed.
-  // A later nonterminal publication for this Turn contradicts ordinary and repaired closeout alike.
-  const closeoutSequence = Math.min(
-    sessionEvents[0]?.sequence ?? terminalEvent.sequence,
-    terminalEvent.sequence
-  );
-  if (
-    sessionPublications.some(
-      (event) => event.sequence >= closeoutSequence && !sessionEvents.includes(event)
-    )
-  ) {
-    throw workerCheckpointProofRefusal(
-      'Worker AgentSession publication contradicts its checkpoint lineage.'
-    );
-  }
-  const sessionEvent = sessionEvents.at(-1);
-  if (sessionEvent) {
-    if (
-      sessionEvent.data.type !== 'agent-session-updated' ||
-      sessionEvent.workspaceId !== checkpoint.workspaceId ||
-      sessionEvent.threadId !== checkpoint.threadId ||
-      sessionEvent.turnId !== checkpoint.turnId ||
-      sessionEvent.requestId !== publicationRequestId ||
-      sessionEvent.data.agentSession.id !== agentSession.id ||
-      sessionEvent.data.agentSession.agentId !== agentSession.agentId ||
-      sessionEvent.data.agentSession.createdAt !== agentSession.createdAt ||
-      sessionEvent.data.agentSession.workspaceId !== checkpoint.workspaceId ||
-      sessionEvent.data.agentSession.threadId !== checkpoint.threadId ||
-      Date.parse(sessionEvent.data.agentSession.updatedAt) > Date.parse(sessionEvent.timestamp)
-    ) {
-      throw workerCheckpointProofRefusal(
-        'Worker AgentSession publication contradicts its checkpoint lineage.'
-      );
-    }
-    const publishedSession = sessionEvent.data.agentSession;
-    // The terminalization owner can lose the Session event write yet publish turn.completed.
-    // Its retry publishes the original completion snapshot without replacing the terminal event.
-    // Prove that decided content, not how long the repair took; fresh post-terminal changes
-    // and a second closeout publication cannot establish this missing-publication repair.
-    const repairedPublication =
-      !closedApprovalGate &&
-      (stopReason === 'completed' || stopReason === 'error' || stopReason === 'aborted') &&
-      sessionEvents.length === 1 &&
-      sessionEvent.sequence > terminalEvent.sequence &&
-      publishedSession.updatedAt === terminalEvent.data.turn.completedAt &&
-      terminalEvent.data.turn.completedAt === turn.completedAt &&
-      terminalEvent.data.turn.agentSessionId === agentSession.id &&
-      isDeepStrictEqual(terminalEvent.data.turn.error, turn.error) &&
-      isDeepStrictEqual(publishedSession.sandboxSummary, agentSession.sandboxSummary) &&
-      publishedSession.message ===
-        (publishedSession.status === 'idle' ? null : turn.error?.message);
-    const precedingPublication =
-      sessionEvent.sequence < terminalEvent.sequence &&
-      Date.parse(sessionEvent.timestamp) <= Date.parse(terminalEvent.timestamp);
-    if (!precedingPublication && !repairedPublication) {
-      throw workerCheckpointProofRefusal(
-        'Worker AgentSession publication contradicts its checkpoint lineage.'
-      );
-    }
-    const retained =
-      !closedApprovalGate && Boolean(attempt.inputRef) && publishedSession.status === 'idle';
-    if (publishedSession.status !== expectedAgentSessionStatus && !retained) {
-      throw workerCheckpointProofRefusal(
-        'Worker generic closeout contradicts its canonical StopReason.'
-      );
-    }
-    expectedAgentSessionStatus = publishedSession.status;
-    // Idle reclamation may close the binding after this Turn finished.
-    // Recovery preserves the later owner's write instead of reopening the AgentSession.
-    const closedLater =
-      publishedSession.status === 'idle' &&
-      agentSession.status === 'closed' &&
-      Date.parse(agentSession.updatedAt) > Date.parse(terminalEvent.timestamp);
-    if (closedLater) expectedAgentSessionStatus = 'closed';
-    else if (agentSession.updatedAt !== publishedSession.updatedAt) {
-      throw workerCheckpointProofRefusal(
-        'Worker generic closeout contradicts its canonical StopReason.'
-      );
-    }
-  }
   if (
     turn.status !== expectedTurnStatus ||
     terminalEvent.data.turn.status !== expectedTurnStatus ||
-    agentSession.status !== expectedAgentSessionStatus ||
+    !isDeepStrictEqual(terminalEvent.data.turn.error, turn.error) ||
+    terminalEvent.data.turn.completedAt !== turn.completedAt ||
     attempt.phase !== 'closed' ||
     terminalEvents.length !== 1 ||
     terminalEvents[0]?.data.type !== 'turn-completed' ||
@@ -1063,9 +965,11 @@ export function resolveInterruptedWorkerRetryDecision(
     store,
     workspaceDb,
     input,
-    (agentSessionId) => {
+    (agentSessionId, run) => {
       const attempts = listSchedulerExecutionAttemptsForTurn(coreDb, input).filter(
-        (attempt) => !isSchedulerExecutionBusyRefusal(attempt)
+        (attempt) =>
+          !isSchedulerExecutionBusyRefusal(attempt) &&
+          (!run || attempt.attemptId === run.reservation.attemptId)
       );
       if (attempts.length !== 1 || attempts[0]?.agentSessionId !== agentSessionId) {
         return 'recovery-required';
@@ -1078,6 +982,18 @@ export function resolveInterruptedWorkerRetryDecision(
       if (attempt.phase === 'closing') {
         return 'stale';
       }
+      if (
+        run &&
+        (run.reservation.attemptId !== attempt.attemptId ||
+          run.launch.packageSnapshotId !== attempt.inputRef)
+      )
+        return 'recovery-required';
+      if (
+        attempt.backendId === 'nanohost' &&
+        attempt.disposition === 'accepted' &&
+        (!run || !attempt.fenceRef || !attempt.operationId)
+      )
+        return 'recovery-required';
       return attempt.phase === 'closed' ? null : 'recovery-required';
     }
   );

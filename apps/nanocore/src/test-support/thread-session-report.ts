@@ -33,10 +33,21 @@ export function admitTestThreadRun(
     deadlineAt: '2099-01-01T00:00:00.000Z',
     kind: 'join' as const,
   };
+  const session = JSON.parse(
+    db.sqlite
+      .prepare('SELECT record_json FROM control_agent_sessions WHERE id=?')
+      .pluck()
+      .get(agentSessionId) as string
+  );
   const admitted = admitTurnWithThreadBindingInTransaction(db.sqlite, {
     ...reservation,
     agentSessionId,
-    participantClaimRef: `claim-${turnId}`,
+    launch: {
+      launchId: agentSessionId,
+      packageSnapshotId: session.environmentPackageSnapshotId,
+      retainedStorage: session.retainedStorage,
+    },
+    participantClaimRef: `participant-run:${reservation.attemptId}:${reservation.operationId}`,
     sessionRef: selection.requestedSession,
     sandboxAdmission: reservation,
     sandboxParticipantId: 'member',

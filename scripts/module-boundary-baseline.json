@@ -3519,10 +3519,8 @@
       "apps/nanocore/src/storage/nanohost-transport-owner.ts|AdmittedNanoHostTransportStorage": 1
     },
     "apps/nanocore/src/runtime/native-resume-selection.ts": {
-      "apps/nanocore/src/lib/store.ts|FsStore": 1,
       "apps/nanocore/src/runtime/aep-snapshot-ledger.ts|findNamedAgentEnvironmentPackageSnapshot": 1,
-      "apps/nanocore/src/storage/db.ts|WorkspaceDb": 1,
-      "apps/nanocore/src/storage/workspace-file-records.ts|AgentSessionRetainedStorageSchema": 1
+      "apps/nanocore/src/storage/db.ts|WorkspaceDb": 1
     },
     "apps/nanocore/src/runtime/openkit-generative-mcp.ts": {
       "apps/nanocore/src/lib/store.ts|FsStore": 1,
@@ -4837,7 +4835,6 @@
       "apps/nanocore/src/storage/control-store-product-records.ts|readProduct": 1,
       "apps/nanocore/src/storage/db.ts|WorkspaceDb": 1,
       "apps/nanocore/src/storage/retained-work-metadata-v1.ts|StoredTurnV1Schema": 1,
-      "apps/nanocore/src/storage/workspace-file-records.ts|AgentSessionRecordSchema": 1,
       "apps/nanocore/src/storage/workspace-file-records.ts|listExportableAgentEnvironmentPackageSnapshots": 1
     },
     "apps/nanocore/src/storage/control-store-knowledge-heads.ts": {
@@ -7434,7 +7431,6 @@
       "apps/nanocore/src/runtime/captured-pending-call.ts|PreparedCapturedPendingCall": 1,
       "apps/nanocore/src/runtime/goal-task-policy-context.ts|readGoalTaskPolicyContext": 1,
       "apps/nanocore/src/runtime/idempotent-command.ts|InflightIdempotentCommand": 1,
-      "apps/nanocore/src/runtime/mcp-tool-schema-snapshots.ts|WorkerCapabilityMcpToolSchema": 1,
       "apps/nanocore/src/runtime/mcp-tool-schema-snapshots.ts|admittedMcpToolDefinitions": 1,
       "apps/nanocore/src/runtime/mcp-tool-schema-snapshots.ts|mcpToolArgumentsContentDigest": 1,
       "apps/nanocore/src/runtime/mcp-tool-schema-snapshots.ts|mcpToolSchemaContentDigest": 1,
@@ -9121,10 +9117,8 @@
       "apps/nanocore/src/storage/nanohost-transport-owner.ts": 1
     },
     "apps/nanocore/src/runtime/native-resume-selection.ts": {
-      "apps/nanocore/src/lib/store.ts": 1,
       "apps/nanocore/src/operation-error.ts": 1,
-      "apps/nanocore/src/runtime/aep-snapshot-ledger.ts": 1,
-      "apps/nanocore/src/storage/workspace-file-records.ts": 1
+      "apps/nanocore/src/runtime/aep-snapshot-ledger.ts": 1
     },
     "apps/nanocore/src/runtime/openkit-generative-mcp.ts": {
       "apps/nanocore/src/lib/store.ts": 1,
@@ -11061,8 +11055,7 @@
       "apps/nanocore/src/storage/control-store-worker-client.ts": 1
     },
     "apps/nanocore/src/runtime/native-resume-selection.ts": {
-      "apps/nanocore/src/runtime/aep-snapshot-ledger.ts": 1,
-      "apps/nanocore/src/storage/workspace-file-records.ts": 1
+      "apps/nanocore/src/runtime/aep-snapshot-ledger.ts": 1
     },
     "apps/nanocore/src/runtime/orchestrator.ts": {
       "apps/nanocore/src/runtime/harness-login-selection.ts": 1

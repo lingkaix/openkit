@@ -534,7 +534,7 @@ function readLoginSession(db: WorkspaceDb, pkg: AgentEnvironmentPackage, session
 /** Canonical read set only; native publication repeats physical release and current authority. */
 export interface HarnessLoginReplacementRead {
   readonly threadRevision: number;
-  readonly session: ReturnType<typeof AgentSessionRecordSchema.parse>;
+  readonly session: NonNullable<ReturnType<typeof selectThreadNativeResumeSource>>;
   readonly successor: ReturnType<typeof AgentSessionRecordSchema.parse>;
   readonly packages: readonly ReturnType<typeof requireAgentEnvironmentPackageSnapshot>[];
   readonly predecessor: {
@@ -604,7 +604,6 @@ export function readHarnessLoginPredecessor(
     old.scope.threadId !== pkg.scope.threadId
   )
     throw unavailable();
-  if (isCurrentAgentSessionStatus(source.status)) throw unavailable();
   const successor = readLoginSession(db, pkg, pkg.scope.agentSessionId);
   const planId = `plan_${old.snapshotId}_${original.id}`;
   const plan = getVaultInjectionPlan(coreDb, planId);
@@ -698,7 +697,8 @@ export function readHarnessLoginPredecessor(
       selectedAttempt = attempt.attemptId;
     }
   }
-  if (!selectedAttempt || !packages.has(old.snapshotId)) throw unavailable();
+  if (!selectedAttempt || selectedAttempt !== source.runId || !packages.has(old.snapshotId))
+    throw unavailable();
   // Retained cross-account continuation is not qualified in v0.1.0. Refuse before
   // audited material resolution; the adapter's later account guard is not a disclosure guard.
   const selectedGrant = getVaultGrant(coreDb, declaration.vaultGrantId);
@@ -709,7 +709,7 @@ export function readHarnessLoginPredecessor(
     throw unavailable();
   return {
     threadRevision,
-    session: AgentSessionRecordSchema.parse(source),
+    session: source,
     successor,
     packages: [...packages.values()],
     predecessor: {
@@ -775,7 +775,8 @@ export function assertPreparedHarnessLoginReplacement(
   const successorReceipt = successorDeclaration
     ? getVaultInjectionReceipt(coreDb, `receipt_${pkg.snapshotId}_${successorDeclaration.id}`)
     : null;
-  const originalGeneration = prepared.session.retainedStorage?.attachmentGeneration;
+  // The Thread revision fences the report and its immutable T1 while Login is handed off.
+  const originalGeneration = prepared.session.retainedStorage.attachmentGeneration;
   const warm =
     originalGeneration !== undefined &&
     originalGeneration === prepared.successor.retainedStorage?.attachmentGeneration;
@@ -806,7 +807,10 @@ export function assertPreparedHarnessLoginReplacement(
     !login.lastLeftAt[grant.vaultReferenceId] ||
     !isDeepStrictEqual(login, replacement.clearedLogin) ||
     thread?.revision !== prepared.threadRevision ||
-    !isDeepStrictEqual(readLoginSession(db, pkg, prepared.session.id), prepared.session) ||
+    prepared.session.id !== replacement.nativeResume.locator ||
+    prepared.session.runId !== prepared.predecessor.attemptId ||
+    prepared.session.environmentPackageSnapshotId !== prepared.predecessor.packageSnapshotId ||
+    prepared.session.nativeHandleDigest !== replacement.nativeResume.digest ||
     !isDeepStrictEqual(readLoginSession(db, pkg, pkg.scope.agentSessionId), prepared.successor) ||
     !db.sqlite
       .prepare(`SELECT 1 FROM vault_use_records u JOIN audit_events a ON a.audit_event_id=u.audit_event_id

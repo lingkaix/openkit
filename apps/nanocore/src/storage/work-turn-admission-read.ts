@@ -1,11 +1,16 @@
 import { isDeepStrictEqual } from 'node:util';
+import { AgentSessionIdSchema, WorkerStorageTargetIdSchema } from '@openkit/protocol';
 import type Database from 'better-sqlite3';
-import { and, eq } from 'drizzle-orm';
+import { and, eq, sql } from 'drizzle-orm';
 import { drizzle } from 'drizzle-orm/better-sqlite3';
+import { z } from 'zod';
 import { readGoalState } from '../runtime/goal-native.js';
-import { getWorkspaceProductReadHandle, readProduct } from './control-store-product-records.js';
+import { getWorkspaceProductReadHandle } from './control-store-product-records.js';
 import { readDurableOriginalCommitByKey } from './lifecycle-commit-p03.js';
-import type { SandboxTurnAdmission } from './sandbox-turn-admission-codecs.js';
+import {
+  type SandboxTurnAdmission,
+  SandboxTurnAdmissionSchema,
+} from './sandbox-turn-admission-codecs.js';
 import { controlThreads, controlTurns } from './schema/work-product.js';
 import type { ThreadBindingFact } from './work-lifecycle-native.js';
 import { parseRecordObject } from './work-turn-transition-native.js';
@@ -50,10 +55,70 @@ export function readQueuedSandboxTurn(
   };
 }
 
-/**
- * Resolve the last conditional session report, even if a later T1 has not reported yet.
- * The locator travels with the accepted session across a later admission of the same Turn.
- */
+export const LaunchEvidenceSchema = z.strictObject({
+  launchId: AgentSessionIdSchema,
+  packageSnapshotId: z.string().min(1),
+  retainedStorage: z.strictObject({
+    storageRef: WorkerStorageTargetIdSchema,
+    workSlotRef: z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/),
+    attachmentGeneration: z.number().int().positive(),
+  }),
+});
+
+/** The original T1 survives T5 and later BINDs of the same physical participant. */
+export function readOriginalTurnRun(
+  sqlite: Database.Database,
+  workspaceId: string,
+  threadId: string,
+  turnId: string,
+  runId: string
+) {
+  const rows = drizzle(sqlite).all<{
+    key: string;
+    intent: string;
+  }>(sql`SELECT original_key AS key, intent_json AS intent
+    FROM lifecycle_original_commits WHERE request_id=${turnId} AND edge_id='T1'
+    AND owner_module='History' AND object_name='Turn' AND committed_state='Running'
+    AND json_extract(intent_json,'$.runOccurrenceId')=${runId} LIMIT 2`);
+  if (rows.length !== 1) throw new Error('Missing or ambiguous original Turn admission.');
+  const fact = parseRecordObject(rows[0]!.intent);
+  const reservation = SandboxTurnAdmissionSchema.parse(fact.sandboxAdmission);
+  const participantId = fact.sandboxParticipantId;
+  if (
+    rows[0]!.key !== `turn-admit:${turnId}:${reservation.expectedTurnRevision}` ||
+    fact.threadId !== threadId ||
+    fact.turnId !== turnId ||
+    fact.harnessKind !== reservation.harnessKind ||
+    reservation.workspaceId !== workspaceId ||
+    reservation.threadId !== threadId ||
+    reservation.turnId !== turnId ||
+    reservation.attemptId !== runId ||
+    typeof participantId !== 'string' ||
+    !participantId ||
+    fact.participantClaimRef !== `participant-run:${runId}:${reservation.operationId}`
+  )
+    throw new Error('Contradictory original Turn admission.');
+  return { reservation, participantId, launch: LaunchEvidenceSchema.parse(fact.launch) };
+}
+
+/** A pre-launch refusal has no sandbox run. Never substitute another admission of this Turn. */
+export function readTurnSandboxRun(
+  sqlite: Database.Database,
+  address: { workspaceId: string; threadId: string; turnId: string }
+) {
+  const row = drizzle(sqlite)
+    .select({ recordJson: controlTurns.recordJson })
+    .from(controlTurns)
+    .where(and(eq(controlTurns.id, address.turnId), eq(controlTurns.threadId, address.threadId)))
+    .get();
+  if (!row) throw new Error('Missing Turn for sandbox admission.');
+  const runId = parseRecordObject(row.recordJson).runOccurrenceId;
+  if (runId === undefined) return null;
+  if (typeof runId !== 'string' || !runId) throw new Error('Invalid Turn run.');
+  return readOriginalTurnRun(sqlite, address.workspaceId, address.threadId, address.turnId, runId);
+}
+
+/** Read the immutable report even when a later T1 is still waiting for its first digest. */
 export function readThreadResumeProof(
   sqlite: Database.Database,
   workspaceId: string,
@@ -69,29 +134,47 @@ export function readThreadResumeProof(
     | ThreadBindingFact
     | undefined;
   if (!binding || binding.sessionRef === null) return null;
-  const report = binding.priorRunReport;
-  if (
-    !binding.currentRun ||
-    !report?.runId ||
-    !report.storageLocator ||
-    report.harnessKind !== binding.harnessKind ||
-    report.sessionRef !== binding.sessionRef
-  )
+  const runId = binding.priorRunReport?.runId;
+  if (!binding.currentRun || !runId || !/^sha256:[0-9a-f]{64}$/.test(binding.sessionRef))
     throw new Error('The Thread has no matching session report.');
-  const session = readProduct(
+  const original = readDurableOriginalCommitByKey(sqlite, `turn-session-report:${runId}`);
+  if (
+    original?.ownerModule !== 'History' ||
+    original.objectName !== 'Turn' ||
+    original.committedState !== 'SessionReported' ||
+    !original.requestId
+  )
+    throw new Error('Missing original session report.');
+  const report = parseRecordObject(original.intentJson);
+  const turnId = original.requestId;
+  const { reservation, participantId, launch } = readOriginalTurnRun(
     sqlite,
-    { kind: 'workspace', workspaceId },
-    'agent-session',
-    report.storageLocator
+    workspaceId,
+    threadId,
+    turnId,
+    runId
   );
   if (
-    session?.record.threadId !== threadId ||
-    binding.sessionRef !== `sha256:${session.record.nativeHandleDigest}`
+    report.turnId !== turnId ||
+    report.runId !== runId ||
+    report.harnessKind !== binding.harnessKind ||
+    reservation.harnessKind !== binding.harnessKind ||
+    report.sessionRef !== binding.sessionRef ||
+    report.participantId !== participantId ||
+    report.dbGeneration !== reservation.dbGeneration ||
+    report.incarnationId !== reservation.incarnationId ||
+    !report.nativeReceipt ||
+    report.launchId !== launch.launchId ||
+    report.packageSnapshotId !== launch.packageSnapshotId ||
+    !isDeepStrictEqual(report.retainedStorage, launch.retainedStorage)
   )
     throw new Error('The Thread session disagrees with the reporting launch.');
   return {
     harnessKind: binding.harnessKind,
-    session: session.record,
+    turnId,
+    ...launch,
+    runId,
+    nativeHandleDigest: binding.sessionRef.slice(7),
   };
 }
 
@@ -166,7 +249,8 @@ export function assertSandboxTurnRunning(
     typeof intent.turnRevision !== 'number' ||
     typeof intent?.sandboxParticipantId !== 'string' ||
     (participantId !== undefined && intent.sandboxParticipantId !== participantId) ||
-    binding?.participantClaimRef !== intent.participantClaimRef ||
+    intent.participantClaimRef !==
+      `participant-run:${admission.attemptId}:${admission.operationId}` ||
     turn?.status !== 'Running' ||
     turn.threadId !== admission.threadId ||
     thread?.workspaceId !== admission.workspaceId ||

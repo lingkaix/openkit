@@ -15,6 +15,8 @@ import type { SandboxTurnAdmission } from './sandbox-turn-admission-codecs.js';
 import { controlThreads, controlTurns } from './schema/work-product.js';
 import {
   assertSandboxTurnRunning,
+  LaunchEvidenceSchema,
+  readOriginalTurnRun,
   wasSandboxTurnNeverAdmitted,
 } from './work-turn-admission-read.js';
 import {
@@ -41,13 +43,8 @@ export interface ThreadBindingFact {
   readonly harnessKind: string;
   readonly sessionRef: string | null;
   readonly currentRun: string | null;
-  readonly participantClaimRef?: string | null;
   readonly priorRunReport?: {
     readonly runId: string;
-    readonly harnessKind: string;
-    readonly sessionRef: string | null;
-    readonly reportedAt: string;
-    readonly storageLocator?: string;
   } | null;
 }
 
@@ -66,6 +63,7 @@ export function admitTurnWithThreadBindingInTransaction(
     readonly harnessKind: string;
     readonly sessionRef: string | null;
     readonly participantClaimRef?: string | null;
+    readonly launch?: typeof LaunchEvidenceSchema._output;
     readonly agentSessionId?: string | null;
     readonly recordOverride?: Record<string, unknown>;
     readonly skipThreadRevisionBump?: boolean;
@@ -90,6 +88,7 @@ export function admitTurnWithThreadBindingInTransaction(
           intent.sessionRef !== input.sessionRef ||
           intent.participantClaimRef !== (input.participantClaimRef ?? null) ||
           !isDeepStrictEqual(intent.sandboxAdmission, input.sandboxAdmission) ||
+          !isDeepStrictEqual(intent.launch, input.launch) ||
           intent.sandboxParticipantId !== input.sandboxParticipantId ||
           typeof intent.threadRevision !== 'number' ||
           typeof intent.turnRevision !== 'number'
@@ -142,7 +141,10 @@ export function admitTurnWithThreadBindingInTransaction(
           agent.fact.dbGeneration !== reservation.dbGeneration ||
           reservation.threadId !== thread.id ||
           reservation.turnId !== turn.id ||
-          !input.participantClaimRef ||
+          input.participantClaimRef !==
+            `participant-run:${reservation.attemptId}:${reservation.operationId}` ||
+          !input.launch ||
+          LaunchEvidenceSchema.parse(input.launch).launchId !== input.agentSessionId ||
           !input.sandboxParticipantId ||
           Date.parse(reservation.deadlineAt) <= Date.parse(input.timestamp) ||
           input.skipThreadRevisionBump)
@@ -184,18 +186,6 @@ export function admitTurnWithThreadBindingInTransaction(
         }
         if (binding.sessionRef !== input.sessionRef) {
           throw new Error('G1: current thread binding conflicts with selected sessionRef.');
-        }
-      }
-      if (!reservation && binding?.priorRunReport) {
-        if (binding.priorRunReport.harnessKind !== input.harnessKind) {
-          throw new Error('G1: delayed prior-run report conflicts with selected harnessKind.');
-        }
-        if (
-          binding.priorRunReport.sessionRef !== null &&
-          input.sessionRef !== null &&
-          binding.priorRunReport.sessionRef !== input.sessionRef
-        ) {
-          throw new Error('G1: delayed prior-run report conflicts with selected sessionRef.');
         }
       }
       // G2: enforce unique resident harness claim per Thread/session across a reservation batch.
@@ -281,11 +271,6 @@ export function admitTurnWithThreadBindingInTransaction(
           harnessKind: input.harnessKind,
           sessionRef: input.sessionRef ?? binding?.sessionRef ?? null,
           currentRun: runOccurrenceId,
-          ...(input.participantClaimRef !== undefined
-            ? { participantClaimRef: input.participantClaimRef }
-            : binding?.participantClaimRef !== undefined
-              ? { participantClaimRef: binding.participantClaimRef }
-              : {}),
           ...(binding?.priorRunReport ? { priorRunReport: binding.priorRunReport } : {}),
         };
         threadRecord.threadBinding = nextBinding;
@@ -319,6 +304,7 @@ export function admitTurnWithThreadBindingInTransaction(
         ...(input.sandboxAdmission
           ? {
               sandboxAdmission: input.sandboxAdmission,
+              launch: input.launch,
               sandboxParticipantId: input.sandboxParticipantId,
             }
           : {}),
@@ -344,7 +330,19 @@ export function recordSandboxTurnSessionReport(
 ): void {
   const { reservation } = input;
   const originalKey = `turn-session-report:${reservation.attemptId}`;
+  const run = readOriginalTurnRun(
+    sqlite,
+    reservation.workspaceId,
+    reservation.threadId,
+    reservation.turnId,
+    reservation.attemptId
+  );
+  if (!isDeepStrictEqual(run.reservation, reservation) || run.participantId !== input.participantId)
+    throw new Error('Turn session report has no exact original T1.');
   const intent = {
+    ...run.launch,
+    dbGeneration: reservation.dbGeneration,
+    incarnationId: reservation.incarnationId,
     turnId: reservation.turnId,
     runId: reservation.attemptId,
     harnessKind: reservation.harnessKind,
@@ -355,17 +353,6 @@ export function recordSandboxTurnSessionReport(
   commitInSingleFileTransaction(
     sqlite,
     (db) => {
-      const admission = readDurableOriginalCommitByKey(
-        db,
-        `turn-admit:${reservation.turnId}:${reservation.expectedTurnRevision}`
-      );
-      const fact = admission && parseRecordObject(admission.intentJson);
-      if (
-        admission?.edgeId !== 'T1' ||
-        !isDeepStrictEqual(fact?.sandboxAdmission, reservation) ||
-        fact?.sandboxParticipantId !== input.participantId
-      )
-        throw new Error('Turn session report has no exact original T1.');
       const prior = readDurableOriginalCommitByKey(db, originalKey);
       if (prior) {
         if (!isDeepStrictEqual(parseRecordObject(prior.intentJson), intent))
@@ -390,14 +377,7 @@ export function recordSandboxTurnSessionReport(
         binding?.currentRun === reservation.attemptId &&
         binding.harnessKind === reservation.harnessKind
       ) {
-        // A subsequent T1 may replace this Turn's launch. Pin the storage owner now.
-        const launch = drizzle(db)
-          .select({ id: controlTurns.agentSessionId })
-          .from(controlTurns)
-          .where(eq(controlTurns.id, reservation.turnId))
-          .get();
         updateThreadBindingConditionallyInTransaction(db, {
-          ...(launch?.id ? { storageLocator: launch.id } : {}),
           threadId: thread.id,
           expectedThreadRevision: thread.revision,
           expectedCurrentRun: reservation.attemptId,
@@ -428,7 +408,6 @@ export function updateThreadBindingConditionallyInTransaction(
     readonly expectedCurrentRun: string;
     readonly expectedHarnessKind: string;
     readonly nextSessionRef: string | null;
-    readonly storageLocator?: string;
     readonly timestamp: string;
   }
 ): number {
@@ -482,10 +461,6 @@ export function updateThreadBindingConditionallyInTransaction(
         sessionRef: input.nextSessionRef,
         priorRunReport: {
           runId: input.expectedCurrentRun,
-          harnessKind: input.expectedHarnessKind,
-          sessionRef: input.nextSessionRef,
-          reportedAt: input.timestamp,
-          ...(input.storageLocator ? { storageLocator: input.storageLocator } : {}),
         },
       };
       const updated = db
