@@ -5797,6 +5797,12 @@ function maintainDatabase(
             reply(failure(request.id, 'busy'));
             return;
           }
+          // W5 leaves a standalone generation. Even a read-only membership query would
+          // recreate WAL/SHM on a cold WAL database. The next writer restores WAL.
+          const mode = owner.scopeDb.db.get<{ journal_mode: string }>(
+            'PRAGMA journal_mode = DELETE'
+          );
+          if (mode.journal_mode !== 'delete') throw new PreconditionError();
         }
         reply({
           version: CONTROL_WORKER_VERSION,

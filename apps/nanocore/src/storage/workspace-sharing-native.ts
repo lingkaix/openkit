@@ -454,11 +454,12 @@ export function applyControlCoreSharing(
       closeWorkspaceMembershipReaderHandle(db.dataRoot, input.targetWorkspaceId);
       throw new ControlProductPreconditionError();
     }
-    const candidateSqlite = openWorkspaceGenerationSqliteForWorker(input.candidateDbPath, {
-      readonly: false,
-      busyTimeoutMs: 5000,
-    });
+    let candidateSqlite: ReturnType<typeof openWorkspaceGenerationSqliteForWorker> | undefined;
     try {
+      candidateSqlite = openWorkspaceGenerationSqliteForWorker(input.candidateDbPath, {
+        readonly: false,
+        busyTimeoutMs: 5000,
+      });
       reconcileRestoredWorkspaceMembershipInDb(candidateSqlite, {
         workspaceId: input.targetWorkspaceId,
         ownerUserId: lifecycle.ownerId,
@@ -472,7 +473,7 @@ export function applyControlCoreSharing(
         throw new ControlProductPreconditionError();
     } finally {
       closeWorkspaceMembershipReaderHandle(db.dataRoot, input.targetWorkspaceId);
-      candidateSqlite.close();
+      candidateSqlite?.close();
     }
     return { kind: 'membership-reconciled' };
   }
