@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it } from 'vitest';
+import { fetchWhenCaptureAllows } from './_lib/capture-fence.js';
 import {
   completeServerBootstrap,
   findOpenPort,
@@ -51,6 +52,29 @@ describe('nanocore e2e server boot', () => {
     );
     expect(protectedResponse.status).toBe(401);
     expect(protectedBody).toMatchObject({ code: 'core.auth.unauthenticated' });
+  });
+
+  it('admits the first administration Turn with the bootstrap bearer before browser sign-in', async () => {
+    harness = await startNanoCoreHarness({ coreMode: 'server', useSimulator: false });
+    const token = await completeServerBootstrap(harness);
+    const requestId = randomUUID();
+    const response = await fetchWhenCaptureAllows(
+      `${harness.baseUrl}/api/app/operations/administration.conversation-submit`,
+      {
+        method: 'POST',
+        headers: {
+          authorization: `Bearer ${token}`,
+          'content-type': 'application/json',
+          'x-openkit-request-id': requestId,
+        },
+        body: JSON.stringify({ requestId, input: 'Prepare a Worker environment.' }),
+      }
+    );
+    const body = (await response.json()) as { code?: string; receivingThreadId?: string };
+    // No model is configured. Admission must still create the private administration Thread.
+    expect(response.status, body.code).toBe(200);
+    expect(body.receivingThreadId).toMatch(/^th_/);
+    expect(body).toMatchObject({ turn: { threadId: body.receivingThreadId } });
   });
 
   it('enrolls NanoHost through the public route after a fresh server boot', async () => {

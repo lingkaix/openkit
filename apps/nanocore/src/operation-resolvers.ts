@@ -21,6 +21,7 @@ import {
   isCurrentDeploymentAdministrator,
   requireThreadAudience,
 } from './auth/operation-authorizer.js';
+import { withWorkerWorkspaceMembership } from './auth/workspace-membership-worker-read.js';
 import { readAutomationOperationLineage } from './automation-operations.js';
 import { assertScopeAdmitted } from './bootstrap/readiness.js';
 import { finishCapabilityCall, startCapabilityCall } from './capability/usage-ledger.js';
@@ -470,29 +471,43 @@ export async function admitOperation(
           break;
       }
       if (entry.kind === 'worker' && workspaceId !== entry.lineage.workspaceId) throw denied();
-      const lifecycle = readWorkspaceLifecycle(coreDb.sqlite, workspaceId);
-      const authorized =
-        entry.kind === 'worker'
-          ? currentWorkerLineageWorkspaceAuthority(
+      const authorize = () => {
+        const lifecycle = readWorkspaceLifecycle(coreDb.sqlite, workspaceId);
+        const authorized =
+          entry.kind === 'worker'
+            ? currentWorkerLineageWorkspaceAuthority(
+                coreDb,
+                {
+                  ...entry.lineage,
+                  triggerActor: actorRef,
+                },
+                definition.policyOperation,
+                true
+              )
+            : authorizeWorkspace(coreDb, entry.actor, workspaceId, {
+                ...definition,
+                ...(entry.kind === 'public' &&
+                  lifecycle?.generation != null && {
+                    diagnoseOwnedScope: {
+                      ownerUserId: lifecycle.ownerId,
+                      assertAdmitted: () =>
+                        assertScopeAdmitted(coreDb.dataRoot, 'workspace', workspaceId),
+                    },
+                  }),
+              });
+        return { lifecycle, authorized };
+      };
+      // The bearer can publish its personal Workspace after the entry membership read.
+      const { lifecycle, authorized } =
+        definition.scope.kind === 'actor-quick-chat-workspace' &&
+        entry.kind === 'public' &&
+        entry.actor.kind === 'token'
+          ? await withWorkerWorkspaceMembership(
               coreDb,
-              {
-                ...entry.lineage,
-                triggerActor: actorRef,
-              },
-              definition.policyOperation,
-              true
+              { mode: 'workspace', workspaceId, memberUserIds: [entry.actor.userId] },
+              authorize
             )
-          : authorizeWorkspace(coreDb, entry.actor, workspaceId, {
-              ...definition,
-              ...(entry.kind === 'public' &&
-                lifecycle?.generation != null && {
-                  diagnoseOwnedScope: {
-                    ownerUserId: lifecycle.ownerId,
-                    assertAdmitted: () =>
-                      assertScopeAdmitted(coreDb.dataRoot, 'workspace', workspaceId),
-                  },
-                }),
-            });
+          : authorize();
       if (
         definition.scope.kind === 'actor-quick-chat-workspace' &&
         (!authorized || typeof authorized === 'string' || !authorized.isOwner)
