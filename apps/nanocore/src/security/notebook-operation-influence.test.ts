@@ -24,8 +24,12 @@ import {
   createTestWorkspaceDb,
   disposeTestStore,
 } from '../test-support/store.js';
-import { readTestWorkspaceNotebookSelection } from '../test-support/workspace-notebook.js';
+import {
+  admitTestWorkerTurn,
+  continueTestWorkerThread,
+} from '../test-support/thread-session-report.js';
 import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
+import { readTestWorkspaceNotebookSelection } from '../test-support/workspace-notebook.js';
 import { receiveContextInfluence } from './context-influence.js';
 import {
   notebookWritingContextInfluence,
@@ -235,25 +239,22 @@ it.each(readOperations)(
       'conversation',
       { visibility: 'private', privateOwnerUserId: f.userId }
     );
-    const session = await f.store.createAgentSession({
-      id: allocateEntityId('as'),
-      workspaceId: f.workspace.id,
-      threadId: timeline.id,
-      agentId: 'notebook-reader',
-      status: 'created',
-      message: null,
-      createdAt: new Date().toISOString(),
-      updatedAt: new Date().toISOString(),
-      externallyInfluenced: false,
-    });
     const receiver = await f.store.createTurn(
       f.workspace.id,
       timeline.id,
       'Read governed content',
       { kind: 'user', id: f.userId },
       null,
-      { agentId: session.agentId, agentSessionId: session.id, externallyInfluenced: false }
+      {
+        externallyInfluenced: false,
+        agentId: 'notebook-reader',
+        status: 'pending',
+        executorKind: 'worker',
+      }
     );
+    admitTestWorkerTurn(f.store, receiver, allocateEntityId('as'), {
+      reportDigest: 'a'.repeat(64),
+    });
     const context = { ...f.context, queryContext: { threadId: timeline.id, turnId: receiver.id } };
     expect(f.store.getTurnById(receiver.id).externallyInfluenced).toBe(false);
     if (operation === 'knowledge.notebook.list')
@@ -306,7 +307,7 @@ it.each(readOperations)(
       );
     const reloaded = new FsStore({ dataRoot: f.dataRoot });
     expect(reloaded.getTurnById(receiver.id).externallyInfluenced).toBe(true);
-    expect(reloaded.getAgentSession(session.id).externallyInfluenced).toBe(true);
+    expect((await continueTestWorkerThread(reloaded, receiver.id)).externallyInfluenced).toBe(true);
   }
 );
 

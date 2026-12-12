@@ -1,4 +1,5 @@
 // openkit-test-platform: posix
+
 import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -53,6 +54,10 @@ import { serializeKnowledgePageFixture } from './test-support/knowledge-page.js'
 import { notebookImportFixture } from './test-support/notebook-import.js';
 import { createTestServerWorkStore } from './test-support/server-work-store.js';
 import { createTestStore, shutdownTestStoreWorker } from './test-support/store.js';
+import {
+  admitTestWorkerTurn,
+  continueTestWorkerThread,
+} from './test-support/thread-session-report.js';
 import { recordWorkspaceOwnerMembership } from './test-support/workspace-membership.js';
 import { admitPlacementTestMember } from './test-support/workspace-membership-location.js';
 
@@ -594,7 +599,7 @@ function memoryPageScope(f: Awaited<ReturnType<typeof fixture>>, userId: string)
 }
 
 it.each([true, false])(
-  'carries Memory influence %s into a second AgentSession before disclosure (#740 E9)',
+  'carries Memory influence %s into a second Worker and its continuation (#740 E9)',
   async (influenced) => {
     const f = await fixture();
     const sourceThread = await f.store.createThread(
@@ -604,19 +609,6 @@ it.each([true, false])(
       'knowledge-manager',
       { visibility: 'private', privateOwnerUserId: aliceId }
     );
-    const session = (externallyInfluenced: boolean, threadId: string) =>
-      f.store.createAgentSession({
-        id: allocateEntityId('as'),
-        workspaceId: f.workspaceId,
-        threadId,
-        agentId: 'memory-reader',
-        status: 'created',
-        message: null,
-        createdAt: new Date().toISOString(),
-        updatedAt: new Date().toISOString(),
-        externallyInfluenced,
-      });
-    const firstSession = await session(influenced, sourceThread.id);
     const source = await f.store.createTurn(
       f.workspaceId,
       sourceThread.id,
@@ -625,10 +617,12 @@ it.each([true, false])(
       null,
       {
         externallyInfluenced: influenced,
-        agentId: firstSession.agentId,
-        agentSessionId: firstSession.id,
+        agentId: 'memory-reader',
+        status: 'pending',
+        executorKind: 'worker',
       }
     );
+    admitTestWorkerTurn(f.store, source, allocateEntityId('as'));
     const saved = await saveMemoryPage(
       { ...f.alice.writer, sourceTurnId: source.id },
       {
@@ -654,7 +648,6 @@ it.each([true, false])(
     expect(notebook.readRevision(saved.notebookRevision).metadata.externallyInfluenced).toBe(
       influenced
     );
-    const secondSession = await session(false, f.alice.timeline.id);
     const second = await f.store.createTurn(
       f.workspaceId,
       f.alice.timeline.id,
@@ -663,10 +656,12 @@ it.each([true, false])(
       null,
       {
         externallyInfluenced: false,
-        agentId: secondSession.agentId,
-        agentSessionId: secondSession.id,
+        agentId: 'memory-reader',
+        status: 'pending',
+        executorKind: 'worker',
       }
     );
+    admitTestWorkerTurn(f.store, second, allocateEntityId('as'), { reportDigest: 'a'.repeat(64) });
     expect(f.store.getTurnById(second.id).externallyInfluenced).toBe(false);
     const result = await retrieveUserMemory({
       ...f.alice.query(),
@@ -677,6 +672,8 @@ it.each([true, false])(
     expect(f.store.getTurnById(second.id).externallyInfluenced).toBe(influenced);
     const reloaded = new FsStore({ dataRoot: f.dataRoot });
     expect(reloaded.getTurnById(second.id).externallyInfluenced).toBe(influenced);
-    expect(reloaded.getAgentSession(secondSession.id).externallyInfluenced).toBe(influenced);
+    expect((await continueTestWorkerThread(reloaded, second.id)).externallyInfluenced).toBe(
+      influenced
+    );
   }
 );

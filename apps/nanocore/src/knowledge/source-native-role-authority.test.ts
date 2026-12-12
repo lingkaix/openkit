@@ -1,5 +1,6 @@
 // openkit-test-platform: posix
 // Current native scope admission and real Source/Storage effects are distinct from Worker exposure.
+
 import { createHash, randomUUID } from 'node:crypto';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -21,8 +22,9 @@ import { shutdownControlStoreWorkerClient } from '../storage/control-store-worke
 import { openCoreDb, openWorkspaceDb } from '../storage/db.js';
 import { applyMigrations, applyScopedMigrations } from '../storage/migrate.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
-import { readTestWorkspaceNotebookSelection } from '../test-support/workspace-notebook.js';
+import { admitTestWorkerTurn } from '../test-support/thread-session-report.js';
 import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
+import { readTestWorkspaceNotebookSelection } from '../test-support/workspace-notebook.js';
 import { resolveKnowledgeMeaningReference } from './knowledge-meaning-reference.js';
 import { deriveManagedSourceAccess } from './managed-source-access.js';
 import { readWorkspaceNotebookPublicationFacts } from './notebook-workspace-owner.js';
@@ -267,25 +269,20 @@ describe('native role Source authority and Worker raw exposure', () => {
       { visibility: 'workspace' }
     );
     const sessionId = allocateEntityId('as');
-    const now = new Date().toISOString();
-    const session = await f.store.createAgentSession({
-      id: sessionId,
-      agentId: 'agent_codex_host',
-      workspaceId: f.workspace.id,
-      threadId: thread.id,
-      status: 'busy',
-      message: null,
-      createdAt: now,
-      updatedAt: now,
-    });
     const turn = await f.store.createTurn(
       f.workspace.id,
       thread.id,
       'Inspect exact meaning.',
       human,
       null,
-      { agentId: session.agentId, agentSessionId: session.id }
+      {
+        externallyInfluenced: false,
+        agentId: 'agent_codex_host',
+        status: 'pending',
+        executorKind: 'worker',
+      }
     );
+    admitTestWorkerTurn(f.store, turn, sessionId);
     // Use the exact current Worker fields projected by native Kernel and context assembly.
     const access: KnowledgeRetrievalAccess = {
       store: f.store,
@@ -297,7 +294,7 @@ describe('native role Source authority and Worker raw exposure', () => {
         kind: 'agent',
         userId: f.userId,
         agentId: turn.agentId!,
-        processId: session.id,
+        processId: sessionId,
       },
     };
     expect(access).not.toHaveProperty('requestActor');

@@ -84,14 +84,14 @@ export function admitTestWorkerTurn(
   store: FsStore,
   turn: Pick<ReturnType<FsStore['getTurnById']>, 'owner' | 'id' | 'threadId'>,
   launchId: string,
-  options: Partial<Parameters<typeof admitTestThreadRun>[4]> = {}
+  options: Partial<Parameters<typeof admitTestThreadRun>[4]> & { reportDigest?: string } = {}
 ) {
   const root = store.getDataRoot();
   if (!root || turn.owner.kind !== 'workspace')
     throw new Error('Worker launch requires a persisted Workspace Turn.');
   const db = openWorkspaceDb(root, turn.owner.workspaceId);
   try {
-    db.sqlite.transaction(() =>
+    const run = db.sqlite.transaction(() =>
       admitTestThreadRun(db, turn.threadId, turn.id, launchId, {
         harnessKind: options.harnessKind ?? 'opencode',
         attemptId: options.attemptId ?? testEntityId('attempt', turn.id),
@@ -103,8 +103,31 @@ export function admitTestWorkerTurn(
         },
       })
     )();
+    if (options.reportDigest) run.report(options.reportDigest);
   } finally {
     db.sqlite.close();
   }
   return store.getTurnById(turn.id);
+}
+
+/** Check the influence a later Worker actually inherits from the reported Thread binding. */
+export async function continueTestWorkerThread(store: FsStore, turnId: string) {
+  const turn = store.getTurnById(turnId);
+  if (turn.owner.kind !== 'workspace' || !turn.agentId)
+    throw new Error('Continuation needs a Workspace Worker.');
+  await store.updateTurn(turn.id, { status: 'completed', completedAt: new Date().toISOString() });
+  const next = await store.createTurn(
+    turn.owner.workspaceId,
+    turn.threadId,
+    'Continue',
+    turn.triggerActor,
+    null,
+    {
+      agentId: turn.agentId,
+      executorKind: 'worker',
+      status: 'pending',
+      externallyInfluenced: false,
+    }
+  );
+  return admitTestWorkerTurn(store, next, testEntityId('as', next.id));
 }

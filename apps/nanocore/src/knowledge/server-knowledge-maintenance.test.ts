@@ -22,6 +22,10 @@ import { applyMigrations } from '../storage/migrate.js';
 import { serializeKnowledgePageFixture } from '../test-support/knowledge-page.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
 import { openTestServerWork } from '../test-support/server-work-store.js';
+import {
+  admitTestWorkerTurn,
+  continueTestWorkerThread,
+} from '../test-support/thread-session-report.js';
 import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import { KnowledgeNotebook } from './notebook.js';
 import { attributedNotebookPageBytes } from './okf.js';
@@ -1511,25 +1515,20 @@ it('propagates Server Proposal base and candidate provenance to the actual recei
     visibility: 'private',
     privateOwnerUserId: f.requestActor.userId,
   });
-  const session = await f.store.createAgentSession({
-    id: allocateEntityId('as'),
-    workspaceId: workspace.id,
-    threadId: thread.id,
-    agentId: 'proposal-reader',
-    status: 'created',
-    message: null,
-    createdAt: new Date().toISOString(),
-    updatedAt: new Date().toISOString(),
-    externallyInfluenced: false,
-  });
   const turn = await f.store.createTurn(
     workspace.id,
     thread.id,
     'Inspect candidate',
     { kind: 'user', id: f.requestActor.userId },
     null,
-    { externallyInfluenced: false, agentId: session.agentId, agentSessionId: session.id }
+    {
+      externallyInfluenced: false,
+      agentId: 'proposal-reader',
+      status: 'pending',
+      executorKind: 'worker',
+    }
   );
+  admitTestWorkerTurn(f.store, turn, allocateEntityId('as'), { reportDigest: 'a'.repeat(64) });
   const baseRevision = f.notebook.publishedRevision();
   // This genuine predecessor fixture predates the influence producer; absence is not clear provenance.
   expect(f.notebook.readRevision(baseRevision).metadata.externallyInfluenced).toBeUndefined();
@@ -1576,7 +1575,7 @@ it('propagates Server Proposal base and candidate provenance to the actual recei
   expect(result.after).toContain('Influenced Server candidate');
   const reloaded = new FsStore({ dataRoot: f.coreDb.dataRoot });
   expect(reloaded.getTurnById(turn.id).externallyInfluenced).toBe(true);
-  expect(reloaded.getAgentSession(session.id).externallyInfluenced).toBe(true);
+  expect((await continueTestWorkerThread(reloaded, turn.id)).externallyInfluenced).toBe(true);
 });
 
 /** Drives one enabled Server curator edit that appends a runtime-built credential form. */
