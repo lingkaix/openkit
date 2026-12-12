@@ -39,12 +39,13 @@ import { createNativeCommandTurn } from '../test-support/native-task-admission.j
 import { resolveAgentEnvironmentPackage } from '../test-support/prepared-agent-environment.js';
 import { schedulerFixtureInput } from '../test-support/scheduler-admissions.js';
 import { disposeTestStore, openTestNativeWorkspace } from '../test-support/store.js';
+import { admitTestWorkerTurn } from '../test-support/thread-session-report.js';
+import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import type { VaultBackend } from '../vault/vault-backend.js';
 import { createEncryptedFileVaultBackend } from '../vault/vault-encrypted-file-backend.js';
 import { createVaultGrant } from '../vault/vault-grants.js';
 import { createVaultReference } from '../vault/vault-references.js';
 import * as workerMcpRoutes from '../worker-mcp-routes.js';
-import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import { recordAgentEnvironmentPackageSnapshot } from './aep-snapshot-ledger.js';
 import {
   admitCapturedPendingCall,
@@ -111,7 +112,8 @@ async function fixture(
   createVault?: (
     coreDb: ReturnType<typeof openCoreDb>,
     dataRoot: string
-  ) => VaultBackend | Promise<VaultBackend>
+  ) => VaultBackend | Promise<VaultBackend>,
+  prepareWorker = false
 ) {
   const reviewByDefault = mediated === undefined;
   mediated ??= true;
@@ -120,13 +122,13 @@ async function fixture(
   const coreDb = openCoreDb(dataRoot);
   applyMigrations(coreDb);
   ensureLocalUser(coreDb);
-  const vaultBackend = await createVault?.(coreDb, dataRoot);
   const store = await createDemoStore({ dataRoot });
   recordWorkspaceOwnerMembership({
     coreDb,
     ownerUserId: 'usr_00000000-0000-7000-8000-000000000001',
     workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
   });
+  const vaultBackend = await createVault?.(coreDb, dataRoot);
   const db = openWorkspaceDb(dataRoot, 'ws_00000000-0000-7000-8000-000000000001');
   applyScopedMigrations(db);
   cleanups.push(() => disposeTestStore(dataRoot, db, coreDb));
@@ -168,7 +170,12 @@ async function fixture(
     'Capture an exact effect',
     { kind: 'user', id: 'usr_00000000-0000-7000-8000-000000000001' },
     null,
-    { agentId: 'agent_demo' }
+    {
+      agentId: 'agent_demo',
+      ...(createVault || prepareWorker
+        ? { executorKind: 'worker' as const, status: 'pending' as const }
+        : {}),
+    }
   );
   const environmentPackage: AgentEnvironmentPackage = await resolveAgentEnvironmentPackage({
     coreDb,
@@ -185,25 +192,13 @@ async function fixture(
     workspaceRoots: [],
   });
   if (createVault) {
-    // Real credential preparation publishes VaultUse with the captured AgentSession lineage.
+    // The captured grant belongs to the original Worker launch.
     await recordAgentEnvironmentPackageSnapshot(db, {
       environmentPackage,
       createdAt: turn.startedAt,
     });
-    await store.createAgentSession({
-      id: environmentPackage.scope.agentSessionId,
-      workspaceId: environmentPackage.scope.workspaceId,
-      threadId: environmentPackage.scope.threadId,
-      agentId: environmentPackage.agent.agentId,
-      status: 'busy',
-      message: null,
+    admitTestWorkerTurn(store, turn, environmentPackage.scope.agentSessionId, {
       environmentPackageSnapshotId: environmentPackage.snapshotId,
-      createdAt: turn.startedAt,
-      updatedAt: turn.startedAt,
-    });
-    await store.updateTurn(turn.id, {
-      agentSessionId: environmentPackage.scope.agentSessionId,
-      agentId: environmentPackage.agent.agentId,
     });
   }
   const retain = async (nextTools: Tool[], schemaSnapshotId = 'schema_current') =>
@@ -495,7 +490,7 @@ function expectNoContactAfterClaim(f: ReturnType<typeof fixture>) {
 
 describe('captured pending MCP schema identity at grant', () => {
   it('blocks a captured human grant when current Policy prohibits an otherwise supplied Tool', async () => {
-    const f = await fixture('tracking', false, true);
+    const f = await fixture('tracking', false, true, 'require_escalation', undefined, true);
     const scope = f.environmentPackage.scope;
     const userId = f.record.responsibleUserId;
     const principal = { kind: 'human' as const, id: userId };
@@ -588,20 +583,9 @@ describe('captured pending MCP schema identity at grant', () => {
       expect(readAdmittedPolicyDocument(f.coreDb, document)).toEqual(document);
     };
     await admit();
-    await f.store.createAgentSession({
-      id: scope.agentSessionId,
-      agentId: f.environmentPackage.agent.agentId,
-      workspaceId: scope.workspaceId,
-      threadId: scope.threadId,
-      status: 'busy',
-      message: null,
-      createdAt: new Date().toISOString(),
-      updatedAt: new Date().toISOString(),
-    });
-    await f.store.updateTurn(scope.turnId, {
-      agentSessionId: scope.agentSessionId,
-      agentId: f.environmentPackage.agent.agentId,
-      status: 'running',
+    admitTestWorkerTurn(f.store, f.store.getTurnById(scope.turnId), scope.agentSessionId, {
+      attemptId: testEntityId('attempt', 'captured-current-policy'),
+      environmentPackageSnapshotId: f.environmentPackage.snapshotId,
     });
     const entry = createSchedulerAdmissionEntry(f.coreDb, {
       backendId: 'nanohost',

@@ -33,6 +33,7 @@ import { ensureLocalUser } from '../test-support/local-user.js';
 import { createNativeCommandTurn } from '../test-support/native-task-admission.js';
 import { resolveAgentEnvironmentPackage } from '../test-support/prepared-agent-environment.js';
 import { schedulerFixtureInput } from '../test-support/scheduler-admissions.js';
+import { admitTestWorkerTurn } from '../test-support/thread-session-report.js';
 import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import { registerWorkerMcpRoutes, reviewCapturedMcpPolicy } from '../worker-mcp-routes.js';
 import { createWorkspaceSharingOperationImplementations } from '../workspace-sharing-operations.js';
@@ -481,7 +482,7 @@ async function capturedFixture() {
     'Capture an exact effect',
     { kind: 'user', id: f.actor.userId },
     null,
-    { agentId: setup.manifest.id }
+    { agentId: setup.manifest.id, executorKind: 'worker', status: 'pending' }
   );
   const environmentPackage = await resolveAgentEnvironmentPackage({
     coreDb: f.coreDb,
@@ -497,17 +498,11 @@ async function capturedFixture() {
     workspaceRoots: [],
   });
   const scope = environmentPackage.scope;
-  await f.store.createAgentSession({
-    id: scope.agentSessionId,
-    agentId: setup.manifest.id,
-    workspaceId: f.workspace.id,
-    threadId: thread.id,
-    status: 'busy',
-    message: null,
-    createdAt: turn.startedAt!,
-    updatedAt: turn.startedAt!,
+  const attemptId = allocateEntityId('attempt');
+  admitTestWorkerTurn(f.store, turn, scope.agentSessionId, {
+    environmentPackageSnapshotId: environmentPackage.snapshotId,
+    attemptId,
   });
-  await f.store.updateTurn(turn.id, { agentSessionId: scope.agentSessionId, status: 'running' });
   const entry = createSchedulerAdmissionEntry(f.coreDb, {
     backendId: 'nanohost',
     queueEntryId: randomUUID(),
@@ -521,7 +516,7 @@ async function capturedFixture() {
   });
   const attempt = recordTestExecutionAttempt(f.coreDb, {
     entry,
-    attemptId: allocateEntityId('attempt'),
+    attemptId,
     agentSessionId: scope.agentSessionId,
     inputRef: environmentPackage.snapshotId,
     bindingRef: 'captured-binding',

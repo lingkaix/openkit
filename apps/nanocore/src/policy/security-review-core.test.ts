@@ -44,8 +44,8 @@ import {
   createTestWorkspaceDb,
   disposeTestStore,
 } from '../test-support/store.js';
-import { registerWorkerMcpRoutes } from '../worker-mcp-routes.js';
 import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
+import { registerWorkerMcpRoutes } from '../worker-mcp-routes.js';
 import { createAgentPolicyParticipant } from './agent-gate-provider.js';
 import { readAdmittedPolicyDocument } from './configuration.js';
 import { createGoalTaskPolicyService } from './goal-task-policy.js';
@@ -528,7 +528,9 @@ async function fixture(agentId: 'security-review' | 'ordinary-reviewer') {
       tokenFamily: 'capability',
     });
     expect(pkg.scope).toMatchObject({ workspaceId: WORKSPACE, threadId: THREAD, turnId });
-    expect(store.getAgentSession(pkg.scope.agentSessionId).id).toBe(pkg.scope.agentSessionId);
+    expect(store.getTurnLineage(store.getTurnById(turnId))?.launchId).toBe(
+      pkg.scope.agentSessionId
+    );
     const list = await rpc('tools/list', {});
     expect(ListToolsResultSchema.parse(list.result).tools.map((tool) => tool.name)).toEqual([
       'echo',

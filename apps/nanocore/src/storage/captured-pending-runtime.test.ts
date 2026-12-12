@@ -1,4 +1,5 @@
 // openkit-test-platform: posix
+
 import { randomBytes, randomUUID } from 'node:crypto';
 import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -68,6 +69,7 @@ import {
   createTestWorkspaceDb,
   disposeTestStore,
 } from '../test-support/store.js';
+import { admitTestWorkerTurn } from '../test-support/thread-session-report.js';
 import { registerWorkerMcpRoutes, reviewCapturedMcpPolicy } from '../worker-mcp-routes.js';
 
 const BASE = 'http://localhost:3000';
@@ -444,7 +446,9 @@ async function workerFixture() {
     workspaceId,
     thread.id,
     'Exercise the original allocated Worker package.',
-    { kind: 'user', id: f.first.userId }
+    { kind: 'user', id: f.first.userId },
+    null,
+    { agentId: setup.manifest.id, executorKind: 'worker', status: 'pending' }
   );
   const coverage = g.store.getTurnCaptureCoverage(turn.id);
   expect(coverage).toBeDefined();
@@ -535,20 +539,9 @@ async function workerFixture() {
     environmentPackage,
     createdAt: environmentPackage.createdAt,
   });
-  await g.store.createAgentSession({
-    id: environmentPackage.scope.agentSessionId,
-    workspaceId,
-    threadId: thread.id,
-    agentId: environmentPackage.agent.agentId,
-    status: 'busy',
-    message: null,
+  admitTestWorkerTurn(g.store, turn, lineage.agentSessionId, {
+    attemptId,
     environmentPackageSnapshotId: environmentPackage.snapshotId,
-    createdAt: environmentPackage.createdAt,
-    updatedAt: environmentPackage.createdAt,
-  });
-  await g.store.updateTurn(turn.id, {
-    agentSessionId: environmentPackage.scope.agentSessionId,
-    agentId: environmentPackage.agent.agentId,
   });
   expect(attempt).toMatchObject({
     queueEntryId: entry.queueEntryId,
