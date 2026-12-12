@@ -18,6 +18,7 @@ import {
   syncCanonicalTreeAsync,
 } from '@openkit/storage';
 import { z } from 'zod';
+import { invalidateWorkspaceMembershipSnapshot } from '../auth/identity-port.js';
 import type { FsStore } from '../lib/store.js';
 import type { OperationInvocationDependencies } from '../operation-composition.js';
 import type { AdmittedOperationContext } from '../operation-contract.js';
@@ -494,6 +495,26 @@ export async function restoreArchivedWorkspace(
         await client.close(database);
       }
 
+      {
+        const coreScope = nativeProductScope(dataRoot, { kind: 'server' });
+        const coreDatabase = `core:${coreScope.path}`;
+        await client.open({
+          database: coreDatabase,
+          path: coreScope.path,
+          dataRoot,
+          create: false,
+          initialize: 'core',
+          productOwner: coreScope.owner,
+          contentMount: coreScope.contentMount,
+        });
+        await client.coreSharing(coreDatabase, {
+          command: 'workspace.membership.reconcile-restore',
+          targetWorkspaceId: workspaceId,
+          candidateDbPath: scope.path,
+          nowIso: new Date().toISOString(),
+        });
+      }
+
       if (readWorkspaceDrainCensusAtRoot(coreDb, stage, workspaceId).length)
         refuseRecovery('safety-unproved');
 
@@ -519,6 +540,7 @@ export async function restoreArchivedWorkspace(
         owned.currentAuthority,
         actor
       );
+      invalidateWorkspaceMembershipSnapshot(dataRoot, workspaceId);
       try {
         removeAuthoredFileSync(previousPath);
         syncCanonicalDirectory(dirname(previousPath));
@@ -725,6 +747,29 @@ export async function moveInWorkspaceBackup(input: {
         } finally {
           await client.close(database);
         }
+        {
+          const coreScope = nativeProductScope(input.dataRoot, { kind: 'server' });
+          const coreDatabase = `core:${coreScope.path}`;
+          await client.open({
+            database: coreDatabase,
+            path: coreScope.path,
+            dataRoot: input.dataRoot,
+            create: false,
+            initialize: 'core',
+            productOwner: coreScope.owner,
+            contentMount: coreScope.contentMount,
+          });
+          await client.coreSharing(coreDatabase, {
+            command: 'workspace.membership.seed-move',
+            targetWorkspaceId: workspaceId,
+            candidateDbPath: scope.path,
+            targetOwnerId: mapping.accountMap.resolvedTargetOwnerId,
+            targetMemberUserIds: mapping.accountMap.memberMappings.map(
+              (pair) => pair.targetAccountId
+            ),
+            nowIso: new Date().toISOString(),
+          });
+        }
         publishCanonicalPath(scope.path, portablePath);
 
         const result = WorkspaceSnapshotReportSchema.parse({
@@ -741,7 +786,15 @@ export async function moveInWorkspaceBackup(input: {
           result,
           () => undefined
         );
-        return await publishRestoreInventory(owner, freeze, restoring, proved, () => undefined);
+        const published = await publishRestoreInventory(
+          owner,
+          freeze,
+          restoring,
+          proved,
+          () => undefined
+        );
+        invalidateWorkspaceMembershipSnapshot(input.dataRoot, workspaceId);
+        return published;
       } catch (error) {
         const committed = readReceipt();
         if (committed) return parseRestoreReceipt(committed);

@@ -863,7 +863,14 @@ export function reconcileRestoredWorkspaceMembershipInDb(
           .run(input.nowIso, input.nowIso, inv.invitation_id);
       }
     }
-    for (const pred of input.predecessorInvitations) {
+    // Apply non-pending (revoked/declined/accepted) predecessor rows before pending rows so partial
+    // unique index workspace_invitations_pending_idx cannot collide while replacing an older invite.
+    const orderedPredecessorInvites = [...input.predecessorInvitations].sort((left, right) => {
+      if (left.status === 'pending' && right.status !== 'pending') return 1;
+      if (left.status !== 'pending' && right.status === 'pending') return -1;
+      return left.invitation_id.localeCompare(right.invitation_id);
+    });
+    for (const pred of orderedPredecessorInvites) {
       candidateSqlite
         .prepare(
           `INSERT INTO workspace_invitations (
@@ -946,11 +953,12 @@ export function reconcileRestoredWorkspaceMembershipInDb(
       throw new Error('Restored Workspace candidate lacks an active current owner membership.');
     }
   };
-  if (candidateSqlite.inTransaction) {
-    run();
-  } else {
-    candidateSqlite.transaction(run).immediate();
-  }
+  commitInSingleFileTransaction(
+    candidateSqlite,
+    () => ({ kind: 'proceed' as const, evidence: null }),
+    () => {},
+    run
+  );
 }
 
 /**
@@ -1001,11 +1009,12 @@ export function seedMovedWorkspaceMembershipInDb(
       throw new Error('Staged MOVE Workspace roster does not match explicit target mapping.');
     }
   };
-  if (candidateSqlite.inTransaction) {
-    run();
-  } else {
-    candidateSqlite.transaction(run).immediate();
-  }
+  commitInSingleFileTransaction(
+    candidateSqlite,
+    () => ({ kind: 'proceed' as const, evidence: null }),
+    () => {},
+    run
+  );
 }
 
 let workerRegistered = false;

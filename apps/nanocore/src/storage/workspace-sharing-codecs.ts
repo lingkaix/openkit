@@ -105,6 +105,20 @@ export const ControlCoreSharingSchema = z.discriminatedUnion('command', [
     targetWorkspaceId: WorkspaceIdSchema.optional(),
   }),
   z.strictObject({
+    command: z.literal('workspace.membership.reconcile-restore'),
+    targetWorkspaceId: WorkspaceIdSchema,
+    candidateDbPath: z.string().min(1),
+    nowIso: z.string().datetime(),
+  }),
+  z.strictObject({
+    command: z.literal('workspace.membership.seed-move'),
+    targetWorkspaceId: WorkspaceIdSchema,
+    candidateDbPath: z.string().min(1),
+    targetOwnerId: UserIdSchema,
+    targetMemberUserIds: z.array(UserIdSchema),
+    nowIso: z.string().datetime(),
+  }),
+  z.strictObject({
     command: z.literal('workspace.retire-quarantined'),
     actor,
     request: RetireQuarantinedWorkspaceRequestSchema,
@@ -191,7 +205,13 @@ export type ControlCoreSharing = z.infer<typeof ControlCoreSharingSchema>;
 /** Main adds the original receipt and the existing non-authority Workspace projection after native preparation. */
 export type CoreSharingDraft = ControlCoreSharing extends infer T
   ? T extends ControlCoreSharing
-    ? T extends { command: 'workspace.retire-quarantined' | 'workspace.membership.query' }
+    ? T extends {
+        command:
+          | 'workspace.retire-quarantined'
+          | 'workspace.membership.query'
+          | 'workspace.membership.reconcile-restore'
+          | 'workspace.membership.seed-move';
+      }
       ? never
       : Omit<T, 'receipt' | 'workspace'>
     : never
@@ -201,6 +221,9 @@ export const ControlCoreSharingResultSchema = z.discriminatedUnion('kind', [
   z.strictObject({
     kind: z.literal('membership-snapshots'),
     value: z.array(WorkspaceMembershipSnapshotWireSchema),
+  }),
+  z.strictObject({
+    kind: z.literal('membership-reconciled'),
   }),
   z.strictObject({ kind: z.literal('retirement'), value: WorkspaceRetirementResponseSchema }),
   z.object({ kind: z.literal('invitation'), value: WorkspaceInvitationSchema }).strict(),

@@ -383,8 +383,13 @@ export function acceptWorkspaceInvitation(
   if (!isCanonicalUserActive(input.coreDb, input.inviteeUserId)) {
     return WORKSPACE_SHARING_ACCESS_DENIED;
   }
-  const registry = getWorkspaceRegistryFact(input.coreDb, input.workspaceId);
-  const generation = resolveVisibleGeneration(input.coreDb, input.workspaceId);
+  const workspaceId =
+    input.workspaceId ?? getWorkspaceInvitation(input.coreDb, input.invitationId)?.workspaceId;
+  if (!workspaceId) {
+    return WORKSPACE_SHARING_ACCESS_DENIED;
+  }
+  const registry = getWorkspaceRegistryFact(input.coreDb, workspaceId);
+  const generation = resolveVisibleGeneration(input.coreDb, workspaceId);
   if (!registry || generation === null) {
     return WORKSPACE_SHARING_ACCESS_DENIED;
   }
@@ -394,7 +399,7 @@ export function acceptWorkspaceInvitation(
     generation,
     {
       action: 'accept',
-      workspaceId: input.workspaceId,
+      workspaceId,
       ownerUserId: registry.ownerUserId,
       invitationId: input.invitationId,
       inviteeUserId: input.inviteeUserId,
@@ -417,8 +422,13 @@ export function declineWorkspaceInvitation(
   if (!isCanonicalUserActive(input.coreDb, input.inviteeUserId)) {
     return WORKSPACE_SHARING_ACCESS_DENIED;
   }
-  const registry = getWorkspaceRegistryFact(input.coreDb, input.workspaceId);
-  const generation = resolveVisibleGeneration(input.coreDb, input.workspaceId);
+  const workspaceId =
+    input.workspaceId ?? getWorkspaceInvitation(input.coreDb, input.invitationId)?.workspaceId;
+  if (!workspaceId) {
+    return WORKSPACE_SHARING_ACCESS_DENIED;
+  }
+  const registry = getWorkspaceRegistryFact(input.coreDb, workspaceId);
+  const generation = resolveVisibleGeneration(input.coreDb, workspaceId);
   if (!registry || generation === null) {
     return WORKSPACE_SHARING_ACCESS_DENIED;
   }
@@ -428,7 +438,7 @@ export function declineWorkspaceInvitation(
     generation,
     {
       action: 'decline',
-      workspaceId: input.workspaceId,
+      workspaceId,
       invitationId: input.invitationId,
       inviteeUserId: input.inviteeUserId,
       expectedRevision: input.expectedRevision,

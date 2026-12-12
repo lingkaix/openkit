@@ -12,8 +12,10 @@ import {
 import { applyControlUserDisable } from '../auth/user-disable-native.js';
 import {
   readWorkspaceMembershipSnapshotInWorker,
+  reconcileRestoredWorkspaceMembershipInDb,
   registerWorkspaceMembershipNativeWorker,
   scanWorkspaceMembershipsInWorker,
+  seedMovedWorkspaceMembershipInDb,
 } from '../auth/workspace-membership-native.js';
 
 registerWorkspaceMembershipNativeWorker();
@@ -44,7 +46,10 @@ import { commandInputHash, presentControlFacts } from './control-store-input.js'
 import { ControlProductPreconditionError } from './control-store-product-records.js';
 import { assertControlProductWriter } from './control-store-products.js';
 import type { CoreDb } from './db.js';
-import { readWorkspaceLifecycle } from './lifecycle-commit-p03.js';
+import {
+  openWorkspaceGenerationSqliteForWorker,
+  readWorkspaceLifecycle,
+} from './lifecycle-commit-p03.js';
 import {
   type ControlCoreSharing,
   type ControlCoreSharingResult,
@@ -197,7 +202,14 @@ function replay(
   db: CoreDb,
   input: Exclude<
     ControlCoreSharing,
-    { command: 'user.disable' | 'workspace.retire-quarantined' | 'workspace.membership.query' }
+    {
+      command:
+        | 'user.disable'
+        | 'workspace.retire-quarantined'
+        | 'workspace.membership.query'
+        | 'workspace.membership.reconcile-restore'
+        | 'workspace.membership.seed-move';
+    }
   >,
   id: string
 ): ControlCoreSharingResult {
@@ -297,6 +309,51 @@ export function applyControlCoreSharing(
       kind: 'membership-snapshots',
       value: scanWorkspaceMembershipsInWorker(db.sqlite, db.dataRoot).map(toWire),
     };
+  }
+  if (input.command === 'workspace.membership.reconcile-restore') {
+    const lifecycle = readWorkspaceLifecycle(db.sqlite, input.targetWorkspaceId);
+    if (!lifecycle) throw new ControlProductPreconditionError();
+    const predecessor =
+      lifecycle.generation !== null
+        ? readWorkspaceMembershipSnapshotInWorker(
+            db.dataRoot,
+            input.targetWorkspaceId,
+            lifecycle.generation
+          )
+        : null;
+    const candidateSqlite = openWorkspaceGenerationSqliteForWorker(input.candidateDbPath, {
+      readonly: false,
+      busyTimeoutMs: 5000,
+    });
+    try {
+      reconcileRestoredWorkspaceMembershipInDb(candidateSqlite, {
+        workspaceId: input.targetWorkspaceId,
+        ownerUserId: lifecycle.ownerId,
+        predecessorMembers: predecessor?.members ?? [],
+        predecessorInvitations: predecessor?.invitations ?? [],
+        nowIso: input.nowIso,
+      });
+    } finally {
+      candidateSqlite.close();
+    }
+    return { kind: 'membership-reconciled' };
+  }
+  if (input.command === 'workspace.membership.seed-move') {
+    const candidateSqlite = openWorkspaceGenerationSqliteForWorker(input.candidateDbPath, {
+      readonly: false,
+      busyTimeoutMs: 5000,
+    });
+    try {
+      seedMovedWorkspaceMembershipInDb(candidateSqlite, {
+        workspaceId: input.targetWorkspaceId,
+        targetOwnerId: input.targetOwnerId,
+        targetMemberUserIds: input.targetMemberUserIds,
+        nowIso: input.nowIso,
+      });
+    } finally {
+      candidateSqlite.close();
+    }
+    return { kind: 'membership-reconciled' };
   }
   if (input.command === 'user.disable') return applyControlUserDisable(db, input);
   if (input.command === 'workspace.retire-quarantined')
@@ -431,7 +488,7 @@ export function applyControlCoreSharing(
   };
   let result: Exclude<
     ControlCoreSharingResult,
-    { kind: 'user' | 'retirement' | 'membership-snapshots' }
+    { kind: 'user' | 'retirement' | 'membership-snapshots' | 'membership-reconciled' }
   >;
   switch (command) {
     case 'workspace.invitation.create': {
