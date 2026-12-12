@@ -122,7 +122,6 @@ function* assistantHandoffSourceSteps(
       if (
         source.status !== 'completed' ||
         source.agentId !== 'quick-chat' ||
-        source.agentSessionId ||
         responsibleUserIdForActor(source.triggerActor) !== userId ||
         result?.type !== 'status' ||
         result.status !== 'completed' ||

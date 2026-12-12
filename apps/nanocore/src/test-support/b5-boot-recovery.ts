@@ -666,16 +666,6 @@ export async function seedMcpCallsAcrossTurns(
 ) {
   const thread = await store.createThread(workspaceId, 'MCP backfill');
   const sessionId = testEntityId('as', `as_b5_open_${workspaceId.slice(-12)}`);
-  await store.createAgentSession({
-    id: sessionId,
-    agentId: 'agent_codex',
-    workspaceId,
-    threadId: thread.id,
-    status: 'ready',
-    message: null,
-    createdAt: COMPLETED_AT,
-    updatedAt: COMPLETED_AT,
-  });
   const turns: { turn: Awaited<ReturnType<FsStore['updateTurn']>>; parentItemId: string }[] = [];
   for (const [index, open] of [false, true].entries()) {
     const created = await store.createTurn(workspaceId, thread.id, 'Call MCP', root.actor, null, {
@@ -698,7 +688,7 @@ export async function seedMcpCallsAcrossTurns(
       turn: await store.updateTurn(
         created.id,
         open
-          ? { agentId: 'agent_codex', agentSessionId: sessionId, status: 'running' }
+          ? { agentId: 'agent_codex', status: 'running' }
           : { status: 'completed', completedAt: COMPLETED_AT }
       ),
       parentItemId,

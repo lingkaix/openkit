@@ -29,7 +29,7 @@ import {
   knowledgeSourceAudienceReadableSteps,
   readAuthorizedWorkspaceNotebookPagesSteps,
 } from '../retrieval-knowledge-adapter.js';
-import { readAgentEnvironmentPackageSnapshotInventory } from '../runtime/aep-snapshot-ledger.js';
+import { listExportableAgentEnvironmentPackageSnapshots } from '../runtime/aep-snapshot-ledger.js';
 import { getWorkerBackendSession } from '../runtime/worker-backend-session-records.js';
 import { writeFileAtomic } from '../storage/canonical-write-capacity.js';
 import {
@@ -350,11 +350,6 @@ function* observeSchemaApplicationInputs(
       );
       yield;
     }
-    const sessions: string[] = [];
-    for (const page of readNativeProductPages(scope, 'agent-session')) {
-      sessions.push(...page.map((row) => row.record.id as string));
-      yield;
-    }
     function* physicalSteps() {
       const workspaces = workspaceNames();
       yield;
@@ -387,12 +382,15 @@ function* observeSchemaApplicationInputs(
         context.push(workerContextPackageTraceIdentity(workspaceRoot, turn.threadId, turn.id));
         yield;
       }
-      const environments: Array<ReturnType<typeof readAgentEnvironmentPackageSnapshotInventory>> =
-        [];
-      for (const id of sessions) {
-        environments.push(readAgentEnvironmentPackageSnapshotInventory(workspaceDb, id));
-        yield;
-      }
+      const environments = listExportableAgentEnvironmentPackageSnapshots(
+        workspaceDb,
+        workspaceId
+      ).map(({ agentSessionId, snapshotId, contentDigest }) => ({
+        agentSessionId,
+        snapshotId,
+        contentDigest,
+      }));
+      yield;
       return { workspaces, knowledgeBaseId, retrieval, context, environments };
     }
     const selectedPhysical = yield* physicalSteps();

@@ -19,6 +19,7 @@ import { upsertWorkerCheckpoint } from '../runtime/worker-checkpoints.js';
 import { shutdownControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
 import { type CoreDb, openCoreDb, openWorkspaceDb, type WorkspaceDb } from '../storage/db.js';
 import { applyMigrations, applyScopedMigrations } from '../storage/migrate.js';
+import { openAdmittedTestNanoHost } from '../test-support/admitted-nanohost.js';
 import { createTestAgentSetup } from '../test-support/agent-environment.js';
 import { createApp } from '../test-support/app.js';
 import { createDemoStore, createRetainedDemoStore } from '../test-support/demo-store.js';
@@ -294,6 +295,7 @@ async function recordSessionLlmUsage(
 describe('worker.list operation', () => {
   it('keeps catalog-only supply and internal-role Turns out of current Worker inventory', async () => {
     const coreDb = createCoreDb();
+    await openAdmittedTestNanoHost(coreDb);
     const store = await createDemoStore({ dataRoot: coreDb.dataRoot });
     const thread = await store.createThread(
       'ws_00000000-0000-7000-8000-000000000001',

@@ -118,7 +118,6 @@ The current required core aspect set contains 21 documents. Future merge or reti
 ### Execution
 
 - `runtime-model.md` — agent execution model.
-- `agent-session.md` — AgentSession identity, hidden continuity, exact reconnect, and replacement.
 - `sandbox.md` — execution isolation, runtime environments, containment, and resource boundaries.
 - `agent-supply.md` — agent catalogs, Agent Manifests, profiles, readiness, capability summaries, and supply model.
 
@@ -154,8 +153,7 @@ This index routes readers to the owner of each canonical term family. The owner 
 | Product-facing task, chat mode, quick reply, task mode, goal mode projection, plan mode projection, Action Center projection, human attention projection, steering, review, redo, refinement, handoff projection, context compact projection, deliverable projection, Agent Workflow, Workflow Mechanism, Workflow Mode, Workflow Recipe, Default Workflow Setup, Goal Mode, Intent, Objective, Phase, Plan, Planning Phase, Plan Approval, Bounded Step, Workflow Loop, Gate, Human Attention Gate, Review Gate, Decision, Checkpoint, Context Compaction, Stop Condition, Workflow Evidence, Judgement Grounding, Judgement, Candidate Set, Improvement Input | `work-model.md` |
 | Personal Memory, Knowledge Store, Knowledge Page, Knowledge Source, Derived Representation, Knowledge Proposal, Knowledge Review, Knowledge Manager, Observation, Notebook, Context Package | `knowledge.md` |
 | Light App, Light App Catalog, Generative Kernel, Generative UI, agent-first data and presentation composition | `generative-apps.md` |
-| Agent, Runtime, turn assignment, execution-substrate lifecycle | `runtime-model.md` |
-| AgentSession, continuity, exact reconnect, interruption, fresh-session fallback | `agent-session.md` |
+| Agent, Runtime, Worker continuity, Turn assignment, execution-substrate lifecycle | `runtime-model.md` |
 | Sandbox, sandbox scope, shared Sandbox, isolation level, isolation area, sandbox summary, backend containment | `sandbox.md` |
 | AgentManifest, AgentProfile, AgentCatalog, AgentCatalogEntry, catalog readiness, setup materialization, Agent Environment Package | `agent-supply.md` |
 | User, WorkspaceMember, AuthSession, Token, Invitation, AutomationIdentity, IntegrationIdentity, ActorRef | `identity.md` |
@@ -181,18 +179,17 @@ Discuss and promote the core docs in this order:
 7. `knowledge.md`
 8. `generative-apps.md`
 9. `runtime-model.md`
-10. `agent-session.md`
-11. `sandbox.md`
-12. `agent-supply.md`
-13. `identity.md`
-14. `policy.md`
-15. `security.md`
-16. `mediation.md`
-17. `vault.md`
-18. `storage.md`
-19. `evidence.md`
-20. `protocol.md`
-21. `communication.md`
+10. `sandbox.md`
+11. `agent-supply.md`
+12. `identity.md`
+13. `policy.md`
+14. `security.md`
+15. `mediation.md`
+16. `vault.md`
+17. `storage.md`
+18. `evidence.md`
+19. `protocol.md`
+20. `communication.md`
 
 ## Promotion And Retirement Rules
 

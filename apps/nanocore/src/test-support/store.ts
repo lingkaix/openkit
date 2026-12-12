@@ -282,8 +282,8 @@ export function seedTestDirectTaskCloseout(
   workspaceDb.sqlite
     .prepare(
       `INSERT INTO control_turns (
-         id, thread_id, agent_session_id, status, schema_version, revision, record_json
-       ) VALUES (?, ?, NULL, 'Completed', 1, 1, ?)`
+         id, thread_id, status, schema_version, revision, record_json
+       ) VALUES (?, ?, 'Completed', 1, 1, ?)`
     )
     .run(input.turnId, input.threadId, JSON.stringify(record));
   seedTestDirectTaskReceipt(workspaceDb, {

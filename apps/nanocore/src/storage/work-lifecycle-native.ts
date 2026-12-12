@@ -64,7 +64,6 @@ export function admitTurnWithThreadBindingInTransaction(
     readonly sessionRef: string | null;
     readonly participantClaimRef?: string | null;
     readonly launch?: typeof LaunchEvidenceSchema._output;
-    readonly agentSessionId?: string | null;
     readonly recordOverride?: Record<string, unknown>;
     readonly skipThreadRevisionBump?: boolean;
     readonly liveAuthority: boolean;
@@ -144,7 +143,7 @@ export function admitTurnWithThreadBindingInTransaction(
           input.participantClaimRef !==
             `participant-run:${reservation.attemptId}:${reservation.operationId}` ||
           !input.launch ||
-          LaunchEvidenceSchema.parse(input.launch).launchId !== input.agentSessionId ||
+          !LaunchEvidenceSchema.safeParse(input.launch).success ||
           !input.sandboxParticipantId ||
           Date.parse(reservation.deadlineAt) <= Date.parse(input.timestamp) ||
           input.skipThreadRevisionBump)
@@ -262,7 +261,6 @@ export function admitTurnWithThreadBindingInTransaction(
         .update(controlTurns)
         .set({
           status: 'Running',
-          agentSessionId: input.agentSessionId,
           revision: nextTurnRevision,
           recordJson: turnRowJson(turnRecord),
         })

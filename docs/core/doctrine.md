@@ -90,7 +90,7 @@ Doctrine does not promise compatibility with obsolete internal contracts. Contra
 
 `fault-tolerance.md` owns the fault model, durable execution, the correctness properties that hold under failure, and the limits of what OpenKit guarantees.
 
-`runtime-model.md` and `agent-session.md` own bounded execution and continuity.
+`runtime-model.md` own bounded execution and continuity.
 
 `protocol.md`, `communication.md`, and `storage.md` own the contracts that carry and persist Core truth.
 

@@ -581,19 +581,9 @@ export interface WorkerContextPackageAuthorityReader {
   /** Reads one durable redacted AEP snapshot. */
   readonly readAgentEnvironmentPackage: (
     workspaceId: string,
-    packageSnapshotId: string
+    packageSnapshotId: string,
+    launchId: string
   ) => AgentEnvironmentPackage | null;
-  /** Reads one accepted AgentSession. */
-  readonly readAgentSession: (
-    workspaceId: string,
-    agentSessionId: string
-  ) => {
-    readonly id: string;
-    readonly workspaceId: string;
-    readonly threadId: string;
-    readonly environmentPackageSnapshotId: string | null;
-    readonly stale: boolean;
-  } | null;
   /**
    * Reads durable Workspace import lineage.
    *
@@ -604,7 +594,8 @@ export interface WorkerContextPackageAuthorityReader {
   /** Reads the completed backend and workspace handoff tuple. */
   readonly readBackendHandoff: (
     workspaceId: string,
-    packageSnapshotId: string
+    packageSnapshotId: string,
+    launchId: string
   ) => {
     readonly workspaceId: string;
     readonly threadId: string;
@@ -650,7 +641,6 @@ export interface WorkerContextPackageAuthorityReader {
     threadId: string,
     turnId: string
   ) => {
-    readonly agentSessionId: string | null;
     readonly id: string;
     readonly owner: WorkOwner;
     readonly threadId: string;
@@ -720,20 +710,16 @@ function portableAuthoritySteps(
       return authorities.readThreadParent(...args);
     },
     // biome-ignore lint/correctness/useYield: This synchronous callback adapter preserves the original point read.
+    *readWorkspaceImportedFrom(...args) {
+      return authorities.readWorkspaceImportedFrom(...args);
+    },
+    // biome-ignore lint/correctness/useYield: This synchronous callback adapter preserves the original point read.
     *readAdmission(...args) {
       return authorities.readAdmission(...args);
     },
     // biome-ignore lint/correctness/useYield: This synchronous callback adapter preserves the original point read.
     *readAgentEnvironmentPackage(...args) {
       return authorities.readAgentEnvironmentPackage(...args);
-    },
-    // biome-ignore lint/correctness/useYield: This synchronous callback adapter preserves the original point read.
-    *readAgentSession(...args) {
-      return authorities.readAgentSession(...args);
-    },
-    // biome-ignore lint/correctness/useYield: This synchronous callback adapter preserves the original point read.
-    *readWorkspaceImportedFrom(...args) {
-      return authorities.readWorkspaceImportedFrom(...args);
     },
     // biome-ignore lint/correctness/useYield: This synchronous callback adapter preserves the original point read.
     *readBackendHandoff(...args) {
@@ -1902,7 +1888,6 @@ function* verifyWorkerContextPackagePortableOwnersSteps(
     turn.owner.kind !== 'workspace' ||
     turn.owner.workspaceId !== trace.workspaceId ||
     turn.threadId !== trace.threadId ||
-    turn.agentSessionId !== trace.agentSessionId ||
     !turn.startedAt
   ) {
     throw new Error('Worker Context Package Turn authority mismatch.');
@@ -1923,16 +1908,6 @@ function* verifyWorkerContextPackagePortableOwnersSteps(
     ) {
       throw new Error('Worker Context Package scheduler admission mismatch.');
     }
-  }
-  const session = yield* authorities.readAgentSession(trace.workspaceId, trace.agentSessionId);
-  if (
-    !session ||
-    session.id !== trace.agentSessionId ||
-    session.workspaceId !== trace.workspaceId ||
-    session.threadId !== trace.threadId ||
-    (importedHistory && !session.stale)
-  ) {
-    throw new Error('Worker Context Package AgentSession mismatch.');
   }
   // Retained Goal/Task ids are historical lineage and require no deleted owner.
   const gateContextItemIds: readonly string[] = [];
@@ -2040,7 +2015,8 @@ function* verifyWorkerContextPackagePortableOwnersSteps(
 
   const environmentPackage = yield* authorities.readAgentEnvironmentPackage(
     trace.workspaceId,
-    trace.packageSnapshotId
+    trace.packageSnapshotId,
+    trace.agentSessionId
   );
   const packageRootDigest = yield* verifyPackageFilesSteps(input.workspaceRoot, trace);
   const expectedInput = buildWorkerContextPackageWorkspaceInput({
@@ -2106,7 +2082,8 @@ function* verifyWorkerContextPackagePortableOwnersSteps(
   } else {
     const handoff = yield* authorities.readBackendHandoff(
       trace.workspaceId,
-      trace.packageSnapshotId
+      trace.packageSnapshotId,
+      trace.agentSessionId
     );
     if (
       !handoff ||

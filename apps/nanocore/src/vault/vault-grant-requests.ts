@@ -53,6 +53,7 @@ import {
 } from '../runtime/pending-requests.js';
 import { getControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
 import type { WorkspaceDb } from '../storage/db.js';
+import { launchForTurn } from '../storage/turn-launch-records.js';
 import type { VaultReferenceRecord } from '../storage/vault-native-codecs.js';
 import { isCurrentServerMcpMaterial } from './server-mcp-authority.js';
 import { prepareVaultAdminAudit } from './vault-admin-audit-events.js';
@@ -415,12 +416,12 @@ function currentRequester(dependencies: Dependencies, record: PendingRequestReco
       : responsibleUserIdForActor(origin.actor as ActorRef);
   const turn = origin.kind === 'worker' ? store.getTurnById(origin.lineage.turnId) : null;
   const requestingAgent =
-    turn?.agentId && turn.agentSessionId && actorId
+    turn?.agentId && origin.kind === 'worker' && actorId
       ? {
           kind: 'agent' as const,
           userId: actorId,
           agentId: turn.agentId,
-          processId: turn.agentSessionId,
+          processId: origin.lineage.agentSessionId,
         }
       : undefined;
   const authorized =
@@ -472,8 +473,8 @@ function currentRequester(dependencies: Dependencies, record: PendingRequestReco
       workspaceIdForOwner(turn.owner) !== record.workspaceId ||
       turn.threadId !== record.threadId ||
       turn.agentId !== record.agentId ||
-      turn.agentSessionId !== record.agentSessionId ||
-      turn.agentSessionId !== origin.lineage.agentSessionId
+      store.getTurnLineage(turn)?.launchId !== record.agentSessionId ||
+      record.agentSessionId !== origin.lineage.agentSessionId
     )
       throw new PendingRequestCommandError(
         'recovery_required',
@@ -762,7 +763,7 @@ export function createVaultGrantRequestImplementations(
           (!turn ||
             workspaceIdForOwner(turn.owner) !== input.workspaceId ||
             turn.threadId !== input.threadId ||
-            turn.agentSessionId !== context.lineage.agentSessionId ||
+            launchForTurn(db.sqlite, turn) !== context.lineage.agentSessionId ||
             !turn.agentId ||
             isSealedTurnTerminal(turn.status))
         )
@@ -794,7 +795,7 @@ export function createVaultGrantRequestImplementations(
           kind: 'approval' as const,
           requesterKind: worker ? ('worker' as const) : ('person' as const),
           agentId: turn?.agentId ?? null,
-          agentSessionId: turn?.agentSessionId ?? null,
+          agentSessionId: worker ? context.lineage.agentSessionId : null,
           responsibleUserId,
           governedIntent: intent,
           approval: {

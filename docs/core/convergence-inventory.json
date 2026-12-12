@@ -329,36 +329,6 @@
       ]
     },
     {
-      "id": "control_agent_sessions",
-      "name": "control_agent_sessions",
-      "kind": "durable-object",
-      "atomicObject": "A2",
-      "ownerModule": "M3",
-      "spec": {
-        "heading": "Definition And Exclusions",
-        "path": "docs/core/agent-session.md",
-        "lineStart": 18,
-        "lineEnd": 18
-      },
-      "schemaTypes": [
-        {
-          "kind": "typescript-schema",
-          "symbol": "export const controlAgentSessions",
-          "path": "apps/nanocore/src/storage/schema/work-product.ts",
-          "lineStart": 41,
-          "lineEnd": 41
-        }
-      ],
-      "tests": [
-        {
-          "path": "apps/nanocore/src/storage/native-agent-session-lineage.test.ts",
-          "lineStart": 262,
-          "lineEnd": 262,
-          "name": "retains a settled historical Turn reference to its closed AgentSession without reopening it"
-        }
-      ]
-    },
-    {
       "id": "worker_turn_checkpoints",
       "name": "worker_turn_checkpoints",
       "kind": "durable-object",

@@ -30,6 +30,7 @@ import { requireNanoHostObservation } from '../storage/nanohost-observation.js';
 import { readNanoHostRecoveryLease } from '../storage/nanohost-recovery-native.js';
 import { readRetainedNanoHostSubmission } from '../storage/nanohost-submitted-lease.js';
 import type { StorageResult } from '../storage/storage-owner.js';
+import { readTurnSandboxRun } from '../storage/turn-launch-records.js';
 import {
   appendWorkObservation,
   appendWorkObservationChunk,
@@ -583,8 +584,15 @@ async function recordWorkerObservation(
     const binding = readWorkObservationTurnBinding(workspaceDb, owner);
     if (!binding.coverage)
       throw new Error('recovery_required: observation capture binding is missing');
-    if (binding.turn.agentSessionId !== lineage.agentSessionId)
-      throw new Error('recovery_required: observation AgentSession mismatch');
+    const launch = readTurnSandboxRun(workspaceDb.sqlite, {
+      ...owner,
+      workspaceId: workspaceDb.workspaceId,
+    })?.launch;
+    if (
+      launch?.launchId !== lineage.agentSessionId ||
+      launch.packageSnapshotId !== lineage.packageSnapshotId
+    )
+      throw new Error('recovery_required: observation launch mismatch');
     if (event.event.type === 'observation.recorded') {
       const data = event.event.data;
       admitNative(data);

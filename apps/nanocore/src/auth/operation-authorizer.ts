@@ -1089,7 +1089,7 @@ export function requireThreadAudience(
     let actor: ThreadPolicyActor = { kind: 'user', userId: userId! };
     if (entry.kind === 'worker') {
       const turn = store.getTurnById(entry.lineage.turnId);
-      if (!turn.agentId || turn.agentSessionId !== entry.lineage.agentSessionId)
+      if (!turn.agentId || store.getTurnLineage(turn)?.launchId !== entry.lineage.agentSessionId)
         throw new Error('Thread access denied.');
       actor = {
         kind: 'agent',

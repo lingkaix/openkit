@@ -5,10 +5,6 @@
       "object": "Artifact",
       "writes": 0
     },
-    "control_agent_sessions": {
-      "object": "Agent",
-      "writes": 0
-    },
     "control_product_entries": {
       "object": "Item",
       "writes": 0
@@ -351,9 +347,7 @@
     "apps/nanocore/src/lib/simulator.ts\thandle:openAdmittedWorkspaceReadDb\t2af9f26cc5073452bca5a34b69b0d2c52c2ddcb1b459dff93dd5362dffb042f5": 1,
     "apps/nanocore/src/lib/simulator.ts\thandle:openAdmittedWorkspaceReadDb\t3e1378c2c66f939c84b12f85e363c092186068bbaf39d5b497e4021d8c1ea756": 1,
     "apps/nanocore/src/lib/simulator.ts\thandle:openAdmittedWorkspaceReadDb\t5ca0b24fb36eb286c59a769682beac834c8f4628a71d1109f26d00e737070e9e": 1,
-    "apps/nanocore/src/lib/simulator.ts\tquery:prepare\t2f43846e339f4714e70f0105164f2538e1743f30d8190820bc8b8e22f5e42d8e": 1,
     "apps/nanocore/src/lib/simulator.ts\tquery:prepare\t3e6994dbecdfae4b1b4b86690e44047a17ad01d112eb84609d0c320ae663dd79": 1,
-    "apps/nanocore/src/lib/simulator.ts\tquery:prepare\tc662135d309aa6406c5ecf66a0c7f63f1b8303a544496d29d2c742704186a729": 1,
     "apps/nanocore/src/lib/simulator.ts\tquery:prepare\te6e70e6bd315cccc877002acc1e690a7026d2bedc1c9fad8f9f3b2d72629779d": 1,
     "apps/nanocore/src/lib/store.ts\tfs:mkdirSync\t65f06522f12be82330e2043ebe780e0888bfb53b287bd1f6f413010aa548b9b1": 1,
     "apps/nanocore/src/lib/store.ts\tfs:mkdirSync\t9cb04407ee2ddbef49f01e11017faee39e921555cdb8db63ce64c6b21d5fb20c": 1,
@@ -1235,7 +1229,6 @@
     "apps/nanocore/src/storage/control-store-products.ts\tquery:prepare\td7ec8d971105b0f0bd2e4e885f0fbe3f3e44e9aaabacb350a3f1e5f7e2316100": 1,
     "apps/nanocore/src/storage/control-store-products.ts\tquery:prepare\te24c62a1dc799d83ed499aca6865e401d4c3b7f7d0f1f3cd26d1bfec5124f598": 1,
     "apps/nanocore/src/storage/control-store-products.ts\tquery:prepare\te26df2525c58d68275ec8fe28c32283c4d8166a5ddfb5e1a81be7d6afd3805d1": 1,
-    "apps/nanocore/src/storage/control-store-products.ts\tquery:prepare\te2c2459c65ba1bbed22d7e94231b7f3ec169f720590be1180e484f9289c2a203": 1,
     "apps/nanocore/src/storage/control-store-products.ts\tquery:prepare\te7acea1c4871a1031f72ba38a913f465836922d1ec14b5ec2303ec49b54f845c": 1,
     "apps/nanocore/src/storage/control-store-products.ts\tquery:prepare\teaf75d74afffdddda6ee9b450056df714be46a87274118345a945dd66eda93a8": 1,
     "apps/nanocore/src/storage/control-store-products.ts\tquery:prepare\teb01894e867b37a84507f0483e8901f2c2a6b008801dbdf87f2f03fe11e64507": 1,
@@ -1641,7 +1634,6 @@
     "apps/nanocore/src/storage/work-observations.ts\tquery:prepare\t2d605216a0be6e5f9289b2a81147304222ade01aeea8f349fe6e32f4e6acd61f": 1,
     "apps/nanocore/src/storage/work-observations.ts\tquery:prepare\t3770b74047ccfc69c21174a4398b26b4199b91688f7f1318f633c7c9e1bea8f1": 1,
     "apps/nanocore/src/storage/work-observations.ts\tquery:prepare\t3a58814c131c0cdfc1ae73128b49e41ca217862fe4d880dbb11e877af4442b0a": 1,
-    "apps/nanocore/src/storage/work-observations.ts\tquery:prepare\t4a91d005106201ae78024633cc383bf8423c9eebf75b3d61fb852f7eafd29c48": 1,
     "apps/nanocore/src/storage/work-observations.ts\tquery:prepare\t4c9aa3c6dd6c750496a3d6e9577e5ccee64ac1df50d6cdcc109882839cbcc3a1": 1,
     "apps/nanocore/src/storage/work-observations.ts\tquery:prepare\t50c7a4ef3a390e0dae624301d6afd0479afb223f1fc042f3a615465731c4b794": 1,
     "apps/nanocore/src/storage/work-observations.ts\tquery:prepare\t671d3538b69af40b2e607ad77a457daf5863091192071da4cd8b56be3ec38ac6": 1,
@@ -1650,7 +1642,6 @@
     "apps/nanocore/src/storage/work-observations.ts\tquery:prepare\t8d9e64f6888e478de198a0a1404f7808eba0e55c4e33526f9902d6a93db8e7f4": 1,
     "apps/nanocore/src/storage/work-observations.ts\tquery:prepare\ta38ae9c5404f08ac203aaecd88e1374f6c9c33bdd36a7568602c355a79f82874": 1,
     "apps/nanocore/src/storage/work-observations.ts\tquery:prepare\tfb39a913d99464c6f1982eb66d91cac58ce67f62c29a2f7141661b7b317c8707": 1,
-    "apps/nanocore/src/storage/work-observations.ts\tquery:transaction\t21a764fd7e47ffd67f4b9bf371eddff861e8c2d598010f178b25b4693f6d0960": 1,
     "apps/nanocore/src/storage/work-observations.ts\tquery:transaction\t277b2304f2f45451e42588fde19c72ca5ee8de1d1877f831adde17bb3a8f1986": 1,
     "apps/nanocore/src/storage/work-observations.ts\tquery:transaction\t5bcda0addf754e6497ce23149948274a677268cda99de7173153d2fc67e075a4": 1,
     "apps/nanocore/src/storage/work-observations.ts\tquery:transaction\t85e14f45bb6f35b8f5df91e2261bfa122e355870970c6bd72f97475f735aeea8": 1,
@@ -1801,7 +1792,6 @@
     "apps/nanocore/src/storage/workspace-file-records.ts\tquery:transaction\t2e6c47f70b7460b4fbc1a001d600d40edb0e0e6dc5b1ecbe31dc9818e0a8aff2": 1,
     "apps/nanocore/src/storage/workspace-file-records.ts\tquery:transaction\t52f5512ef9899ed2521c5b14a4b2f39ada7b6178919c978befc6a5daf093562a": 1,
     "apps/nanocore/src/storage/workspace-file-records.ts\tquery:transaction\t5cbd366412dd3d8bb468b4d79b7be7c482f3e650ba604047b60d5be2b434c040": 1,
-    "apps/nanocore/src/storage/workspace-file-records.ts\tquery:transaction\t66bf89020e52f196bb4a406b00305f3605ef75b7a862ae801c6b56eb54b61be6": 1,
     "apps/nanocore/src/storage/workspace-file-records.ts\tquery:transaction\t8808fa7d15581c0a9317de19b96714eaba9fb17f4d2a91ad1b5acbcc7e6e953c": 1,
     "apps/nanocore/src/storage/workspace-file-records.ts\tquery:transaction\tb1f7e5db4f1d1f46597d71d6e1dc1d95bee10fba98ea09ea2790d6062e6b1569": 1,
     "apps/nanocore/src/storage/workspace-file-records.ts\tquery:transaction\td44a3fc469e6080fc0ad2a2148be68e1645bf3a341ee3b1e600ef12bf43eb2cb": 1,
@@ -2104,7 +2094,7 @@
     },
     "policy": {
       "exports": 92,
-      "crossDirectoryImports": 61
+      "crossDirectoryImports": 59
     },
     "scheduler-recurring": {
       "exports": 54,

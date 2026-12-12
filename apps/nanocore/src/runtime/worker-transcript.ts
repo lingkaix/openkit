@@ -18,6 +18,7 @@ import type { WorkerContextPackageTrace } from '../context/worker-context-packag
 import { artifactReferenceItemId } from '../lib/artifact-reference-id.js';
 import { type FsStore, StoreRecordNotFoundError } from '../lib/store.js';
 import type { WorkspaceDb } from '../storage/db.js';
+import { launchForTurn } from '../storage/turn-launch-records.js';
 import { getWorkspaceMaterial, getWorkspaceMaterialRevision } from '../workspace-materials.js';
 import {
   type CredentialCheckValues,
@@ -329,7 +330,7 @@ export function prepareWorkerArtifact(input: {
   if (
     !sourceTurn ||
     sourceAgentId !== environmentPackage.agent.agentId ||
-    sourceTurn.agentSessionId !== environmentPackage.scope.agentSessionId
+    launchForTurn(workspaceDb.sqlite, sourceTurn) !== environmentPackage.scope.agentSessionId
   ) {
     throw transcriptError('recovery_required', 'The canonical source Turn assignment is invalid.');
   }

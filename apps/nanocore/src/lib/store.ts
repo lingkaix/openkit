@@ -31,6 +31,7 @@ import {
   threadSegmentHistory,
   threadSegmentUsage,
 } from '../storage/thread-segmentation.js';
+import { launchForTurn } from '../storage/turn-launch-records.js';
 import {
   type WorkspaceAgentBootstrap,
   WorkspaceAgentBootstrapSchema,
@@ -89,7 +90,6 @@ import type {
   KnowledgeManagerDraftProposalResponse,
   KnowledgeProposalApplication,
   KnowledgeProposalReview,
-  MaterializedWorkspaceRoot,
   ReadArtifactVersionResponse,
   SubmitKnowledgeProposalDecisionRequest,
   SubmitKnowledgeProposalDecisionResponse,
@@ -110,7 +110,6 @@ import type {
   WorkspaceResourcesSchema,
 } from '@openkit/protocol';
 import {
-  type AgentSessionSchema,
   type ApprovalRequestSchema,
   ArtifactSchema,
   type ArtifactVersion,
@@ -293,7 +292,6 @@ import {
   terminalEventMatchesTerminal,
   terminalSnapshotItemMatches,
   terminalSnapshotMatchesRecord,
-  turnHeadSessionAdmits,
 } from '../storage/control-store-products.js';
 import {
   type ControlStorePublicationGuard,
@@ -354,7 +352,6 @@ import {
 import { serverWorkProductScope } from '../storage/server-work-product-reads.js';
 import { storageRequestId } from '../storage/storage-owner.js';
 import {
-  AgentSessionRecordSchema,
   assertCanonicalDirectory,
   assertCanonicalRegularFile,
   assertImmutableItemAttribution,
@@ -362,7 +359,6 @@ import {
   assertTurnEventPayloadLineage,
   type CaptureCoverageBinding,
   CaptureCoverageBindingSchema,
-  isCurrentAgentSessionStatus,
   KnowledgeProposalRecordSchema,
   listDirectoryNames,
   listNativeProducts,
@@ -447,53 +443,8 @@ type Item = import('zod').infer<typeof ItemSchema>;
 type Artifact = import('zod').infer<typeof ArtifactSchema>;
 type ApprovalRequest = import('zod').infer<typeof ApprovalRequestSchema>;
 type Agent = RuntimeAgent;
-type ProtocolAgentSession = import('zod').infer<typeof AgentSessionSchema>;
 
-/** Durable app-local AgentSession stored beside protocol-safe session fields. */
-export type AgentSession = ProtocolAgentSession & {
-  configVersion: number | null;
-  environmentPackageSnapshotId: string | null;
-  /** Accepted ready native handle digest; with `id` as locator it is the resume pair. */
-  nativeHandleDigest: string | null;
-  /** Immutable original attachment; an absent historical generation remains unknown. */
-  retainedStorage: {
-    storageRef: string;
-    workSlotRef: string;
-    attachmentGeneration?: number;
-  } | null;
-  policySnapshotId: string | null;
-  sessionCompatibilityKey: string | null;
-  stale: boolean;
-  workspaceRoots: MaterializedWorkspaceRoot[];
-};
 type SseEventEnvelope = import('zod').infer<typeof SseEventEnvelopeSchema>;
-type AgentSessionInput = Omit<
-  AgentSession,
-  | 'configVersion'
-  | 'environmentPackageSnapshotId'
-  | 'nativeHandleDigest'
-  | 'retainedStorage'
-  | 'policySnapshotId'
-  | 'sandboxSummary'
-  | 'sessionCompatibilityKey'
-  | 'stale'
-  | 'workspaceRoots'
-> &
-  Partial<
-    Pick<
-      AgentSession,
-      | 'configVersion'
-      | 'environmentPackageSnapshotId'
-      | 'nativeHandleDigest'
-      | 'retainedStorage'
-      | 'policySnapshotId'
-      | 'sandboxSummary'
-      | 'sessionCompatibilityKey'
-      | 'stale'
-      | 'workspaceRoots'
-    >
-  >;
-
 type EventListener = (event: SseEventEnvelope) => void;
 type TurnEventInput = Omit<
   SseEventEnvelope,
@@ -506,8 +457,6 @@ type TurnEventInput = Omit<
 export interface TerminalTurnPublication {
   /** Request-local cancellation condition; it is never sent as retained or private wire data. */
   readonly requireUnboundPending?: true;
-  /** Exact assigned Session projection decided with this Turn; it supplies no cleanup or release proof. */
-  readonly agentSession?: Pick<AgentSession, 'id' | 'status' | 'message' | 'updatedAt'>;
   /** New or changed Items included in the terminal snapshot, in publication order. */
   readonly items?: readonly Item[];
   /** Existing ordered terminal projections committed before the final completion envelope. */
@@ -909,8 +858,6 @@ interface CreateTurnOptions {
   status?: 'pending' | 'running';
   /** Agent bound at admission. */
   agentId?: string | null;
-  /** AgentSession bound at admission. */
-  agentSessionId?: string | null;
   /** Trigger recorded at admission. */
   triggerSource?: Turn['triggerSource'];
   /** Executor for Pending freeze. Null limits admission to the command's explicit input. */
@@ -935,7 +882,6 @@ const SERVER_TURN_UPDATE_FIELDS = [
   'externallyInfluenced',
   'agentId',
   'agentProfileId',
-  'agentSessionId',
   'completedAt',
   'configVersion',
   'durationMs',
@@ -952,7 +898,6 @@ export type ServerTurnUpdate = Partial<
     | 'externallyInfluenced'
     | 'agentId'
     | 'agentProfileId'
-    | 'agentSessionId'
     | 'completedAt'
     | 'configVersion'
     | 'durationMs'
@@ -1109,26 +1054,6 @@ export function quickChatWorkspaceIdForUser(userId: string, dataRoot?: string | 
 }
 
 /**
- * Builds a product-safe sandbox summary from app-local workspace roots.
- *
- * @param roots Workspace roots captured for a session.
- * @returns Stable sandbox summary without host paths.
- */
-function sandboxSummaryForWorkspaceRoots(
-  roots: MaterializedWorkspaceRoot[]
-): ProtocolAgentSession['sandboxSummary'] {
-  if (roots.length === 0) {
-    return null;
-  }
-
-  return {
-    access: roots.some((root) => root.access === 'read-write') ? 'read-write' : 'read-only',
-    workspaceRootRefs: roots.map((root) => root.id),
-    summary: `${roots.length} workspace root${roots.length === 1 ? '' : 's'} materialized.`,
-  };
-}
-
-/**
  * Returns empty dynamic resources for a workspace.
  *
  * @param knowledge Seed canonical Notebook pages.
@@ -1155,7 +1080,6 @@ function emptyWorkspaceFileRecords(workspace: WorkspaceRecord): WorkspaceFileRec
     knowledgeProposals: [],
     knowledgeProposalReviews: [],
     knowledgeSources: [],
-    agentSessions: [],
     streamEvents: [],
   };
 }
@@ -1240,7 +1164,6 @@ export class FsStore {
   private items = new Map<string, Item>();
   private itemRevisions: Item[] = [];
   private approvals = new Map<string, ApprovalRequest>();
-  private agentSessions = new Map<string, AgentSession>();
   private artifacts = new Map<string, Artifact>();
   /** Durable file heads awaiting the native submission acknowledgement; readers cannot expose them. */
   private pendingArtifactSubmissions = new Set<string>();
@@ -1460,9 +1383,6 @@ export class FsStore {
       }
     }
     this.itemRevisions.push(...records.itemRevisions);
-    for (const session of records.agentSessions) {
-      this.agentSessions.set(session.id, session);
-    }
     for (const artifact of records.artifacts) {
       this.artifacts.set(artifact.id, artifact);
       this.artifactVersions.set(artifact.id, versions.get(artifact.id)!);
@@ -1925,7 +1845,6 @@ export class FsStore {
         threads: records.threads.map((thread) =>
           writeRetainedV1({ ...thread, requiredFeatures: [...THREAD_REQUIRED_FEATURES] })
         ),
-        sessions: records.agentSessions.map((session) => writeRetainedV1(session)),
         turns: records.turns.map((turn) => {
           const captureCoverage = records.turnCaptureCoverage?.get(turn.id);
           return writeRetainedV1({
@@ -2819,7 +2738,6 @@ export class FsStore {
     knowledge: readonly KnowledgeNotebookPage[];
     itemRevisions: readonly Item[];
     artifacts: readonly Artifact[];
-    agentSessions: readonly AgentSession[];
     /** Explicit retained chat scopes; imports never create an active Agent. */
     agentScopes?: readonly WorkspaceAgentBootstrap['scopes'][number][];
     turnEvents: readonly (readonly [string, readonly SseEventEnvelope[]])[];
@@ -2846,7 +2764,6 @@ export class FsStore {
       itemRevisions: input.itemRevisions,
       artifacts: input.artifacts,
       knowledgeSources: input.knowledgeSources,
-      agentSessions: input.agentSessions,
       turnEvents: input.turnEvents,
     });
     if (
@@ -2889,15 +2806,6 @@ export class FsStore {
         throw new Error(`Artifact already exists: ${artifact.id}`);
       }
     }
-    for (const session of history.agentSessions) {
-      if (
-        this.dataRoot
-          ? this.findNativeOwner('agent-session', session.id)
-          : this.agentSessions.has(session.id)
-      ) {
-        throw new Error(`AgentSession already exists: ${session.id}`);
-      }
-    }
 
     const workspace: WorkspaceRecord = {
       ...history.workspace,
@@ -2919,7 +2827,6 @@ export class FsStore {
       knowledgeProposals: [],
       knowledgeProposalReviews: [],
       knowledgeSources: history.knowledgeSources,
-      agentSessions: history.agentSessions,
       streamEvents: history.turnEvents,
     };
 
@@ -2964,9 +2871,6 @@ export class FsStore {
       this.artifacts.set(artifact.id, artifact);
       const versions = importedArtifactVersions.get(artifact.id);
       if (versions) this.artifactVersions.set(artifact.id, versions);
-    }
-    for (const session of history.agentSessions) {
-      this.agentSessions.set(session.id, session);
     }
     for (const [turnId, events] of history.turnEvents) {
       this.streams.set(turnId, {
@@ -3041,7 +2945,6 @@ export class FsStore {
       thread: 'thread',
       turn: 'turn',
       item: 'item',
-      session: 'agent-session',
     } as const;
     for (const identity of identities) {
       const separator = identity.indexOf(':');
@@ -3145,11 +3048,6 @@ export class FsStore {
         this.artifacts.delete(artifactId);
         this.pendingArtifactSubmissions.delete(artifactId);
         this.artifactVersions.delete(artifactId);
-      }
-    }
-    for (const [sessionId, session] of this.agentSessions) {
-      if (session.workspaceId === workspaceId) {
-        this.agentSessions.delete(sessionId);
       }
     }
     for (const [proposalId, proposal] of this.knowledgeProposals) {
@@ -4201,7 +4099,6 @@ export class FsStore {
       kind: 'user-input' as const,
       requesterKind: 'automation' as const,
       agentId: null,
-      agentSessionId: null,
       responsibleUserId: recipientUserId,
       questions,
       now,
@@ -4397,8 +4294,7 @@ export class FsStore {
 
   /**
    * Proves that the Item's own Turn writer admits one new Workspace Item before a Boot walk writes
-   * anything. It applies the writer's append decision and, for an open Turn, the Session check of
-   * its head mutation. It writes nothing; the writer rechecks both when the Item commits.
+   * anything. The writer rechecks the same rule when the Item commits.
    *
    * @param item New Item, absent from its Workspace.
    * @param category Original publication category of the post.
@@ -4410,13 +4306,6 @@ export class FsStore {
       throw new ControlItemAppendError(`Item already exists: ${item.id}`);
     const turn = this.getTurn(workspaceId, item.threadId, item.turnId);
     checkControlItemAppend(item, turn, undefined, turn.items, category);
-    // Only an open Turn's append mutates its head (the writer publishes into a sealed one).
-    if (!['pending', 'running'].includes(turn.status) || !turn.agentSessionId) return;
-    const session = this.listWorkspaceAgentSessions(workspaceId).find(
-      (candidate) => candidate.id === turn.agentSessionId
-    );
-    if (!turnHeadSessionAdmits(session, turn, false))
-      throw new ControlItemAppendError(`Turn ${turn.id} has no open Session in its Thread.`);
   }
 
   /** The exact Turn and retained completion that one Pending service publication proposes. */
@@ -4438,7 +4327,6 @@ export class FsStore {
         error: null,
         startedAt: input.now,
         agentId: null,
-        agentSessionId: null,
         triggerSource: input.triggerSource ?? { kind: 'system-input', summary: input.summary },
       }),
       status: 'completed',
@@ -4450,7 +4338,7 @@ export class FsStore {
         ).values(),
       ],
     });
-    if (turn.agentId || turn.agentSessionId || turn.threadId !== threadId)
+    if (turn.agentId || turn.threadId !== threadId)
       throw new Error('Pending service publication requires its original Core-local Turn.');
     // The publication names its Workspace and Thread; sibling Workspaces are never read.
     const priorEvent = existing
@@ -4947,7 +4835,7 @@ export class FsStore {
 
   /** Discovers opaque identities from native indexed selectors, not cached bodies or a new registry. */
   private findNativeOwner(
-    kind: 'thread' | 'turn' | 'agent-session' | 'item',
+    kind: 'thread' | 'turn' | 'item',
     id: string,
     excludedWorkspaceId?: string,
     creatingWorkspaceId?: string
@@ -4961,7 +4849,7 @@ export class FsStore {
 
   /** Shares the original owner read in released page/proof contributions for one admitted call. */
   private *findNativeOwnerSteps(
-    kind: 'thread' | 'turn' | 'agent-session' | 'item',
+    kind: 'thread' | 'turn' | 'item',
     id: string,
     excludedWorkspaceId?: string,
     creatingWorkspaceId?: string
@@ -4989,7 +4877,6 @@ export class FsStore {
       | { owner: ControlProductOwner; threadId: string | null; turnId?: string }
       | undefined;
     for (const owner of owners) {
-      if (kind === 'agent-session' && owner.kind === 'server') continue;
       const serverScope = owner.kind === 'server' ? this.nativeScope(owner) : undefined;
       const root =
         owner.kind === 'workspace'
@@ -5035,7 +4922,6 @@ export class FsStore {
         const table = {
           thread: 'control_threads',
           turn: 'control_turns',
-          'agent-session': 'control_agent_sessions',
           item: 'control_product_entries',
         }[kind];
         let row:
@@ -5085,7 +4971,7 @@ export class FsStore {
         if (row) {
           if (result) {
             if (excludedWorkspaceId) {
-              const identity = `${kind === 'agent-session' ? 'session' : kind}:${id}`;
+              const identity = `${kind}:${id}`;
               const claims: Array<readonly [string, readonly string[]]> = [
                 [excludedWorkspaceId, [identity]],
               ];
@@ -6082,7 +5968,6 @@ export class FsStore {
         ? { skillSelections: options.skillSelections }
         : {}),
       ...(options.agentId !== undefined ? { agentId: options.agentId } : {}),
-      ...(options.agentSessionId !== undefined ? { agentSessionId: options.agentSessionId } : {}),
       ...(options.externallyInfluenced !== undefined
         ? { externallyInfluenced: options.externallyInfluenced }
         : {}),
@@ -6456,8 +6341,24 @@ export class FsStore {
     return metadata;
   }
 
-  /** Returns only the opaque Turn's canonical Workspace and Thread selectors before content admission. */
-  public getTurnLineage(turnId: string): { workspaceId: string; threadId: string } | null {
+  /** An opaque lookup only selects the owner. For an admitted Turn, borrow its reader to resolve the launch. */
+  public getTurnLineage(
+    turnId: string | Pick<Turn, 'id' | 'owner' | 'threadId'>
+  ): { workspaceId: string; threadId: string; launchId?: string | null } | null {
+    if (typeof turnId !== 'string') {
+      if (turnId.owner.kind !== 'workspace') return null;
+      const { workspaceId } = turnId.owner;
+      const scope = this.dataRoot ? this.nativeScope(turnId.owner) : undefined;
+      const sqlite =
+        scope &&
+        (scope.sqlite ??
+          getWorkspaceProductReadHandle(scope.path, turnId.owner, undefined, true).sqlite);
+      return {
+        workspaceId,
+        threadId: turnId.threadId,
+        launchId: sqlite ? launchForTurn(sqlite, turnId) : null,
+      };
+    }
     if (this.dataRoot) {
       const lineage = this.findNativeOwner('turn', turnId);
       return lineage?.owner.kind === 'workspace' && lineage.threadId
@@ -6580,7 +6481,6 @@ export class FsStore {
         | 'externallyInfluenced'
         | 'agentId'
         | 'agentProfileId'
-        | 'agentSessionId'
         | 'completedAt'
         | 'configVersion'
         | 'durationMs'
@@ -6618,7 +6518,6 @@ export class FsStore {
         ![
           'agentId',
           'agentProfileId',
-          'agentSessionId',
           'completedAt',
           'configVersion',
           'durationMs',
@@ -6875,7 +6774,10 @@ export class FsStore {
     const before =
       history?.turn ??
       (owner.kind === 'server' ? this.getServerTurnById(turnId) : this.getTurnById(turnId));
-    if (publication.requireUnboundPending && (before.status !== 'pending' || before.agentSessionId))
+    if (
+      publication.requireUnboundPending &&
+      (before.status !== 'pending' || this.getTurnLineage(before)?.launchId)
+    )
       throw new OperationError(
         'recovery_required',
         'Worker admission raced interruption. Retry this interruption request to use its current owner.',
@@ -7113,25 +7015,6 @@ export class FsStore {
       }
     }
     const products: ControlTerminalTransition['products'] = [];
-    if (publication.agentSession) {
-      const candidate = publication.agentSession;
-      const current = readNativeProduct(scope, 'agent-session', candidate.id);
-      if (
-        owner.kind !== 'workspace' ||
-        candidate.id !== turn.agentSessionId ||
-        !current ||
-        current.record.workspaceId !== owner.workspaceId ||
-        current.record.threadId !== turn.threadId
-      )
-        throw new Error('Terminal Session projection requires the exact assigned Turn lineage.');
-      products.push({
-        kind: 'agent-session',
-        expectedRevision: current.revision,
-        record: writeRetainedV1(
-          AgentSessionRecordSchema.parse({ ...current.record, ...candidate })
-        ),
-      });
-    }
     return {
       owner,
       turn: {
@@ -7170,7 +7053,6 @@ export class FsStore {
       this.prepareTurnCompletion(turnId, patch, publication, knownOwner);
     if (scope && owner.kind === 'server') {
       if (
-        publication.agentSession ||
         publication.command ||
         publication.interruptCommand ||
         publication.execution ||
@@ -7784,12 +7666,6 @@ export class FsStore {
       },
       activeTurn: () =>
         metadata.find((row) => row.record.status === 'pending' || row.record.status === 'running'),
-      agentSession: (sessionId) => {
-        const session = this.agentSessions.get(sessionId);
-        return session?.workspaceId === workspaceId && session.threadId === threadId
-          ? { revision: 1, record: writeRetainedV1(session) }
-          : undefined;
-      },
       navigationMessageIds: () => {
         const ids = positions
           .filter((row) => {
@@ -8037,256 +7913,6 @@ export class FsStore {
     return updated;
   }
 
-  /** Rechecks the acknowledged Session's selected owner without substituting a later Session head. */
-  private assertAgentSessionResultAvailable(agentSession: AgentSession): void {
-    const { workspaceId, id } = agentSession;
-    const unavailable = () => new StoreRecordNotFoundError(`AgentSession not found: ${id}`);
-    if (!isScopeAdmitted(this.dataRoot!, 'workspace', workspaceId, this.suppliedScopeRefusals))
-      throw unavailable();
-    const root = join(this.dataRoot!, 'workspaces', workspaceId);
-    const path = workspaceDbPath(this.dataRoot!, workspaceId);
-    try {
-      assertCanonicalDirectory(root);
-      assertCanonicalDirectory(dirname(path));
-      assertCanonicalRegularFile(path);
-      const reader = openControlStoreProductReadHandle(path, { kind: 'workspace', workspaceId });
-      try {
-        if (!reader.get('workspace', workspaceId))
-          throw new Error('The native Workspace identity is unavailable.');
-      } finally {
-        reader.close();
-      }
-    } catch {
-      refuseScope(this.dataRoot!, { scope: 'workspace', id: workspaceId, check: 'database' });
-      throw unavailable();
-    }
-    this.assertWorkspacePublicationAcknowledged(workspaceId);
-  }
-
-  public async createAgentSession(input: AgentSessionInput): Promise<AgentSession> {
-    this.getWorkspace(input.workspaceId);
-    if (!input.threadId) {
-      throw new Error(`AgentSession requires a thread: ${input.id}`);
-    }
-    this.getThread(input.workspaceId, input.threadId);
-    const existing = this.dataRoot
-      ? this.findNativeOwner('agent-session', input.id)
-      : this.agentSessions.get(input.id);
-
-    if (existing) {
-      throw new Error(`AgentSession id already exists: ${input.id}`);
-    }
-
-    const workspaceRoots = input.workspaceRoots ?? [];
-    const agentSession = AgentSessionRecordSchema.parse({
-      configVersion: null,
-      environmentPackageSnapshotId: null,
-      nativeHandleDigest: null,
-      retainedStorage: null,
-      policySnapshotId: null,
-      sandboxSummary: sandboxSummaryForWorkspaceRoots(workspaceRoots),
-      sessionCompatibilityKey: null,
-      stale: false,
-      workspaceRoots,
-      ...input,
-    }) as AgentSession;
-
-    if (
-      isCurrentAgentSessionStatus(agentSession.status) &&
-      this.listThreadAgentSessions(agentSession.workspaceId, input.threadId).some((candidate) =>
-        isCurrentAgentSessionStatus(candidate.status)
-      )
-    ) {
-      throw new ControlStoreWorkerError('constraint', 'not-committed');
-    }
-
-    if (this.dataRoot) {
-      await this.writeNativeProducts(
-        this.nativeScope({ kind: 'workspace', workspaceId: input.workspaceId }),
-        [{ kind: 'agent-session', expectedRevision: 0, record: writeRetainedV1(agentSession) }]
-      );
-      this.assertAgentSessionResultAvailable(agentSession);
-      return agentSession;
-    }
-    this.agentSessions.set(agentSession.id, agentSession);
-    return agentSession;
-  }
-
-  /**
-   * Return one AgentSession by id.
-   *
-   * @param agentSessionId AgentSession id to load.
-   * @returns Stored AgentSession.
-   */
-  public getAgentSession(agentSessionId: string): AgentSession {
-    const steps = this.getAgentSessionSteps(agentSessionId);
-    for (;;) {
-      const step = steps.next();
-      if (step.done) return step.value;
-    }
-  }
-
-  /** Shares the original owner read in released page/proof contributions for one admitted call. */
-  public *getAgentSessionSteps(agentSessionId: string): Generator<void, AgentSession, void> {
-    if (this.dataRoot) {
-      const lineage = yield* this.findNativeOwnerSteps('agent-session', agentSessionId);
-      if (!lineage || lineage.owner.kind !== 'workspace')
-        throw new StoreRecordNotFoundError(`AgentSession not found: ${agentSessionId}`);
-      const row = readNativeProduct(
-        this.nativeScope(lineage.owner),
-        'agent-session',
-        agentSessionId
-      );
-      if (!row) throw new StoreRecordNotFoundError(`AgentSession not found: ${agentSessionId}`);
-      return AgentSessionRecordSchema.parse(row.record) as AgentSession;
-    }
-    const session = this.agentSessions.get(agentSessionId);
-    if (!session) throw new StoreRecordNotFoundError(`AgentSession not found: ${agentSessionId}`);
-    return session;
-  }
-
-  /** Updates session lifecycle while preserving its write-once native proof and attachment provenance. */
-  public async updateAgentSession(
-    agentSessionId: string,
-    input: Partial<
-      Pick<
-        AgentSession,
-        | 'configVersion'
-        | 'environmentPackageSnapshotId'
-        | 'externallyInfluenced'
-        | 'message'
-        | 'nativeHandleDigest'
-        | 'retainedStorage'
-        | 'stale'
-        | 'status'
-        | 'updatedAt'
-      >
-    >,
-    assertPublicationCurrent?: (session: AgentSession) => void
-  ): Promise<AgentSession> {
-    const initial = this.getAgentSession(agentSessionId);
-    const scope = this.dataRoot
-      ? this.nativeScope({ kind: 'workspace', workspaceId: initial.workspaceId })
-      : undefined;
-    const previous = scope ? readNativeProduct(scope, 'agent-session', agentSessionId) : undefined;
-    const agentSession = previous
-      ? (AgentSessionRecordSchema.parse(previous.record) as AgentSession)
-      : initial;
-    if (contextInfluenceWasCleared(agentSession, { ...agentSession, ...input }))
-      throw new Error('AgentSession influence cannot be cleared.');
-    const unsupportedField = Object.keys(input).find(
-      (field) =>
-        ![
-          'configVersion',
-          'environmentPackageSnapshotId',
-          'externallyInfluenced',
-          'message',
-          'nativeHandleDigest',
-          'retainedStorage',
-          'stale',
-          'status',
-          'updatedAt',
-        ].includes(field)
-    );
-    if (unsupportedField) {
-      throw new Error(`AgentSession update cannot change field: ${unsupportedField}`);
-    }
-    // The resume pair is write-once: a later proof for the same binding must carry the same digest.
-    if (
-      input.retainedStorage !== undefined &&
-      agentSession.retainedStorage !== null &&
-      (input.retainedStorage?.storageRef !== agentSession.retainedStorage.storageRef ||
-        input.retainedStorage?.workSlotRef !== agentSession.retainedStorage.workSlotRef ||
-        input.retainedStorage?.attachmentGeneration !==
-          agentSession.retainedStorage.attachmentGeneration)
-    ) {
-      throw new Error('AgentSession retained-storage attachment cannot change.');
-    }
-    if (
-      input.nativeHandleDigest !== undefined &&
-      agentSession.nativeHandleDigest !== null &&
-      input.nativeHandleDigest !== agentSession.nativeHandleDigest
-    ) {
-      throw new Error(`AgentSession resume digest cannot change: ${agentSessionId}`);
-    }
-    if (
-      input.status &&
-      !isCurrentAgentSessionStatus(agentSession.status) &&
-      isCurrentAgentSessionStatus(input.status)
-    ) {
-      throw new Error(`Terminal AgentSession cannot become current again: ${agentSessionId}`);
-    }
-    const updated = AgentSessionRecordSchema.parse({
-      ...agentSession,
-      ...input,
-      updatedAt: input.updatedAt ?? now(),
-    }) as AgentSession;
-    assertPublicationCurrent?.(agentSession);
-    if (this.dataRoot) {
-      await this.writeNativeProducts(scope!, [
-        {
-          kind: 'agent-session',
-          expectedRevision: previous!.revision,
-          record: writeRetainedV1({ ...previous!.record, ...updated }),
-        },
-      ]);
-      this.assertAgentSessionResultAvailable(updated);
-      return updated;
-    }
-    this.agentSessions.set(agentSessionId, updated);
-    return updated;
-  }
-
-  /**
-   * List AgentSessions for one thread in durable creation order.
-   *
-   * @param workspaceId Workspace that owns the thread.
-   * @param threadId Thread whose AgentSessions should be returned.
-   * @returns AgentSessions recorded for the thread.
-   */
-  public listThreadAgentSessions(workspaceId: string, threadId: string): AgentSession[] {
-    this.getThread(workspaceId, threadId);
-    return this.listWorkspaceAgentSessions(workspaceId).filter(
-      (session) => session.threadId === threadId
-    );
-  }
-
-  /**
-   * Lists every durable AgentSession for one workspace.
-   *
-   * @param workspaceId Workspace whose sessions should be returned.
-   * @returns Workspace-owned AgentSessions.
-   */
-  public listWorkspaceAgentSessions(workspaceId: string): AgentSession[] {
-    const steps = this.listWorkspaceAgentSessionsSteps(workspaceId);
-    for (;;) {
-      const step = steps.next();
-      if (step.done) return step.value;
-    }
-  }
-
-  /** Shares the original owner read in released page/proof contributions for one admitted call. */
-  public *listWorkspaceAgentSessionsSteps(
-    workspaceId: string
-  ): Generator<void, AgentSession[], void> {
-    this.getWorkspace(workspaceId);
-    if (!this.dataRoot)
-      return [...this.agentSessions.values()].filter(
-        (session) => session.workspaceId === workspaceId
-      );
-    const records: AgentSession[] = [];
-    for (const page of readNativeProductPages(
-      this.nativeScope({ kind: 'workspace', workspaceId }),
-      'agent-session'
-    )) {
-      records.push(
-        ...page.map((row) => AgentSessionRecordSchema.parse(row.record) as AgentSession)
-      );
-      yield;
-    }
-    return records;
-  }
-
   /**
    * Creates one immutable Artifact and its producing-Turn reference when applicable.
    *
@@ -8425,13 +8051,10 @@ export class FsStore {
       },
     });
 
-    if (
-      submission &&
-      (!this.dataRoot || !reference || !producingTurn?.agentId || !producingTurn.agentSessionId)
-    )
+    if (submission && (!this.dataRoot || !reference || !producingTurn?.agentId))
       throw new ArtifactAuthorityError(
         'invalid_request',
-        'Worker Artifact submission requires its actual native producing session.'
+        'Worker Artifact submission requires a producing Turn.'
       );
     const publishFiles = () => {
       this.artifacts.set(artifact.id, artifact);
@@ -8667,7 +8290,6 @@ export class FsStore {
             review: submission.review,
             receipt: submission.receipt,
             agentId: turn.agentId!,
-            agentSessionId: turn.agentSessionId!,
             transition: { products: [], entries },
           });
         },

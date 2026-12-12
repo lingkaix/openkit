@@ -1,11 +1,10 @@
-import {
-  type WORKER_OPERATION_DEFINITIONS,
-  type WorkspaceWorker,
-  type WorkspaceWorkerLastUsedModel,
-  type WorkspaceWorkerPackageDetails,
-  type WorkspaceWorkerPolicyDimension,
-  WorkspaceWorkerStatusSchema,
-  type WorkspaceWorkerWork,
+import type {
+  WORKER_OPERATION_DEFINITIONS,
+  WorkspaceWorker,
+  WorkspaceWorkerLastUsedModel,
+  WorkspaceWorkerPackageDetails,
+  WorkspaceWorkerPolicyDimension,
+  WorkspaceWorkerWork,
 } from '@openkit/app-api-schemas';
 import { compareCodeUnits } from '@openkit/protocol';
 
@@ -15,25 +14,37 @@ import {
 } from '../auth/operation-authorizer.js';
 import { isThreadVisible } from '../auth/thread-visibility.js';
 import { readLatestCurrentAgentSessionLlmUsage } from '../capability/usage-ledger.js';
-import type { AgentSession, FsStore } from '../lib/store.js';
+import type { FsStore } from '../lib/store.js';
 import { StoreRecordNotFoundError } from '../lib/store.js';
 import type { OperationInvocationDependencies } from '../operation-composition.js';
 import { type FamilyImplementations, publicOperationActor } from '../operation-contract.js';
 import { OperationError } from '../operation-error.js';
-import { requireAgentEnvironmentPackageSnapshot } from '../runtime/aep-snapshot-ledger.js';
-import {
-  listThreadWorkerCheckpoints,
-  type WorkerCheckpointRecord,
-} from '../runtime/worker-checkpoints.js';
-import type { WorkspaceDb } from '../storage/db.js';
-import { isCurrentAgentSessionStatus } from '../storage/workspace-file-records.js';
+import { findNamedAgentEnvironmentPackageSnapshot } from '../runtime/aep-snapshot-ledger.js';
 
-/** Joins the selected-Workspace Worker inventory to current sessions, exact package supply and audit-owned usage. */
-export function createWorkerOperationImplementations({
-  coreDb,
-  repositoryWorkspaceDb,
-  store,
-}: OperationInvocationDependencies) {
+import { listThreadWorkerCheckpoints } from '../runtime/worker-checkpoints.js';
+import type { WorkspaceDb } from '../storage/db.js';
+import { readTurnSandboxRun } from '../storage/turn-launch-records.js';
+
+type Resident = {
+  id: string;
+  agentId: string;
+  threadId: string;
+  turnId: string;
+  runId: string;
+  state: 'claimed' | 'closing';
+  occupied: number;
+  updatedAt: string;
+  environmentPackageSnapshotId: string | null;
+};
+
+/** Joins the selected-Workspace Worker inventory to current participants, exact package supply and audit-owned usage. */
+export function createWorkerOperationImplementations(
+  { coreDb, repositoryWorkspaceDb, store }: OperationInvocationDependencies,
+  listResidentWorkers: (
+    core: NonNullable<OperationInvocationDependencies['coreDb']>,
+    workspaceId: string
+  ) => Resident[]
+) {
   return {
     'worker.list': ({ workspaceId }, context) => {
       const owner = store!;
@@ -54,11 +65,7 @@ export function createWorkerOperationImplementations({
         const catalogById = new Map(
           owner.getWorkspaceResources(workspaceId).agents.map((agent) => [agent.id, agent])
         );
-        const items = owner
-          .listWorkspaceAgentSessions(workspaceId)
-          .filter(
-            (session) => session.threadId !== null && isCurrentAgentSessionStatus(session.status)
-          )
+        const items = (coreDb ? listResidentWorkers(coreDb, workspaceId) : [])
           .flatMap((session) => {
             const threadId = session.threadId;
             if (!threadId) return [];
@@ -95,7 +102,7 @@ export function createWorkerOperationImplementations({
 }
 
 /**
- * Projects one visible current AgentSession into a product-safe Worker row.
+ * Projects one visible resident Worker into a product-safe Worker row.
  *
  * @param input Visible session, Thread title, and authorized dependent-read handles.
  * @returns Public current Worker row.
@@ -103,7 +110,7 @@ export function createWorkerOperationImplementations({
 function projectWorkspaceWorker(input: {
   readonly canReadUsage: boolean;
   readonly catalogName: string | null;
-  readonly session: AgentSession;
+  readonly session: Resident;
   readonly store: FsStore;
   readonly threadTitle: string;
   readonly workspaceDb: WorkspaceDb;
@@ -126,8 +133,8 @@ function projectWorkspaceWorker(input: {
     lastUsedModel: projectLastUsedModel(input),
     packageDetails,
     recordUpdatedAt: input.session.updatedAt,
-    stale: input.session.stale,
-    status: WorkspaceWorkerStatusSchema.parse(input.session.status),
+    turnOccupied: input.session.occupied === 1,
+    participantState: input.session.state,
     threadId,
     threadTitle: input.threadTitle,
     work: projectWork(input.store, input.workspaceDb, input.workspaceId, threadId, input.session),
@@ -141,7 +148,7 @@ function projectWorkspaceWorker(input: {
  * @param workspaceDb Workspace database that owns checkpoints.
  * @param workspaceId Selected Workspace id.
  * @param threadId Visible Thread id.
- * @param session Current AgentSession for the row.
+ * @param session Resident Worker for the row.
  * @returns Exact current work, none, or unavailable.
  */
 function projectWork(
@@ -149,30 +156,25 @@ function projectWork(
   workspaceDb: WorkspaceDb,
   workspaceId: string,
   threadId: string,
-  session: AgentSession
+  session: Resident
 ): WorkspaceWorkerWork {
-  let assignment: WorkerCheckpointRecord | undefined;
-  for (const checkpoint of listThreadWorkerCheckpoints(workspaceDb, workspaceId, threadId)) {
-    // A pre-launch reservation cannot attribute work to a current Worker.
-    if (checkpoint.workerSessionId === null) continue;
-    let turn: ReturnType<FsStore['getTurn']>;
-    try {
-      turn = store.getTurn(workspaceId, threadId, checkpoint.turnId);
-    } catch {
-      if (checkpoint.workerSessionId === session.id) return { kind: 'unavailable' };
-      continue;
-    }
-    if (checkpoint.workerSessionId !== session.id && turn.agentSessionId !== session.id) continue;
-    if (
-      checkpoint.workerSessionId !== session.id ||
-      turn.agentSessionId !== session.id ||
-      assignment
-    ) {
-      return { kind: 'unavailable' };
-    }
-    assignment = checkpoint;
-  }
-  if (!assignment) return { kind: 'none' };
+  if (!session.occupied) return { kind: 'none' };
+  const scope = { workspaceId, threadId, turnId: session.turnId };
+  const run = readTurnSandboxRun(workspaceDb.sqlite, scope);
+  if (
+    !run ||
+    run.reservation.attemptId !== session.runId ||
+    run.launch.launchId !== session.id ||
+    run.launch.packageSnapshotId !== session.environmentPackageSnapshotId ||
+    store.getTurnMetadata(workspaceId, threadId, session.turnId).status !== 'running'
+  )
+    return { kind: 'unavailable' };
+  const matches = listThreadWorkerCheckpoints(workspaceDb, workspaceId, threadId).filter(
+    (checkpoint) =>
+      checkpoint.turnId === session.turnId && checkpoint.workerSessionId === session.id
+  );
+  if (matches.length !== 1) return { kind: 'unavailable' };
+  const assignment = matches[0]!;
   const { goalId, taskId, turnId } = assignment;
   if (goalId === null && taskId === null) {
     return { kind: 'task', turnId };
@@ -184,7 +186,7 @@ function projectWork(
 }
 
 /**
- * Projects exact current package details after Workspace, Thread, and AgentSession scope match.
+ * Projects exact current package details after Workspace, Thread, and launch scope match.
  *
  * @param packageRecord Exact current package snapshot, or null when missing.
  * @param threadId Visible Thread id.
@@ -219,27 +221,26 @@ function projectPackageDetails(
  *
  * @param workspaceDb Workspace database that owns package snapshots.
  * @param workspaceId Selected Workspace id.
- * @param session Current AgentSession whose package pointer is used.
+ * @param session Resident Worker whose package pointer is used.
  * @returns Matching snapshot, or null when the pointer or scope is not exact.
  */
-function readExactCurrentPackage(
-  workspaceDb: WorkspaceDb,
-  workspaceId: string,
-  session: AgentSession
-) {
+function readExactCurrentPackage(workspaceDb: WorkspaceDb, workspaceId: string, session: Resident) {
   if (!session.environmentPackageSnapshotId) {
     return null;
   }
   try {
-    const record = requireAgentEnvironmentPackageSnapshot(
+    const record = findNamedAgentEnvironmentPackageSnapshot(
       workspaceDb,
       workspaceId,
+      session.id,
       session.environmentPackageSnapshotId
     );
     if (
+      !record ||
       record.snapshot.scope.workspaceId !== workspaceId ||
       record.snapshot.scope.threadId !== session.threadId ||
-      record.snapshot.scope.agentSessionId !== session.id
+      record.snapshot.scope.agentSessionId !== session.id ||
+      record.snapshot.scope.turnId !== session.turnId
     ) {
       return null;
     }
@@ -269,14 +270,14 @@ function projectPolicyDimension(value: unknown): WorkspaceWorkerPolicyDimension 
 }
 
 /**
- * Projects last-used LLM usage for the current AgentSession, or an explicit restriction.
+ * Projects last-used LLM usage for the resident Worker, or an explicit restriction.
  *
  * @param input Visible session and audit authorization for ledger access.
  * @returns Available usage, unavailable attribution, or restricted.
  */
 function projectLastUsedModel(input: {
   readonly canReadUsage: boolean;
-  readonly session: AgentSession;
+  readonly session: Resident;
   readonly store: FsStore;
   readonly workspaceDb: WorkspaceDb;
   readonly workspaceId: string;
@@ -298,7 +299,13 @@ function projectLastUsedModel(input: {
   }
   try {
     const turn = input.store.getTurn(input.workspaceId, threadId, usage.turnId);
-    if (turn.agentSessionId !== input.session.id) {
+    if (
+      readTurnSandboxRun(input.workspaceDb.sqlite, {
+        workspaceId: input.workspaceId,
+        threadId,
+        turnId: turn.id,
+      })?.launch.launchId !== input.session.id
+    ) {
       return { kind: 'unavailable' };
     }
   } catch {

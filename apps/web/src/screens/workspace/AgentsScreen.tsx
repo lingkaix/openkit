@@ -13,7 +13,6 @@ import {
   PageHeader,
   Skeleton,
   StatusLight,
-  type StatusLightProps,
 } from '../../primitives';
 import {
   type AgentEntry,
@@ -243,10 +242,21 @@ function WorkerCard({
             <p className="min-w-0 break-words text-sm font-bold text-fg-strong">
               {worker.agentName}
             </p>
-            <StatusLight tone={workerStatusTone(worker.status)}>
-              {capitalizeStatus(worker.status)}
+            <StatusLight
+              tone={
+                worker.participantState === 'closing'
+                  ? 'notice'
+                  : worker.turnOccupied
+                    ? 'informative'
+                    : 'neutral'
+              }
+            >
+              {worker.participantState === 'closing'
+                ? 'Closing'
+                : worker.turnOccupied
+                  ? 'Running'
+                  : 'Claimed'}
             </StatusLight>
-            {worker.stale ? <StatusLight tone="notice">Setup outdated</StatusLight> : null}
           </div>
           <p className="mt-0.5 min-w-0 break-words text-xs text-fg-muted">{worker.threadTitle}</p>
           <p className="mt-2 min-w-0 break-words text-sm text-fg">{workAssignmentLabel(worker)}</p>
@@ -410,27 +420,6 @@ function AgentCard({
       </details>
     </Card>
   );
-}
-
-/** Maps a recorded Worker status onto the existing chip tone vocabulary. */
-function workerStatusTone(status: WorkspaceWorkerRow['status']): StatusLightProps['tone'] {
-  switch (status) {
-    case 'busy':
-    case 'created':
-    case 'initializing':
-      return 'informative';
-    case 'ready':
-      return 'positive';
-    case 'degraded':
-      return 'notice';
-    default:
-      return 'neutral';
-  }
-}
-
-/** Capitalizes the recorded Worker status for ordinary display. */
-function capitalizeStatus(status: WorkspaceWorkerRow['status']): string {
-  return `${status.slice(0, 1).toUpperCase()}${status.slice(1)}`;
 }
 
 /** Renders the exact known current assignment without inferring later Goal state. */

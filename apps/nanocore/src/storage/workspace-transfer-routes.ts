@@ -79,6 +79,7 @@ import {
 import { readSingleFileSnapshot } from './lifecycle-commit-p03.js';
 import { exportRecurringPortableHistory } from './recurring-portable-history.js';
 import { StoredTurnV1Schema } from './retained-work-metadata-v1.js';
+import { readTurnSandboxRun } from './turn-launch-records.js';
 import {
   type ObservationTruncation,
   ObservationTruncationSchema,
@@ -376,13 +377,15 @@ function readExportableCandidateSets(workspaceDb: WorkspaceDb): CandidateSetReco
 function collectWorkspaceExportRows(
   coreDb: CoreDb | undefined,
   workspaceId: string,
-  repositoryWorkspaceDb: (workspaceId: string) => WorkspaceDb
+  repositoryWorkspaceDb: (workspaceId: string) => WorkspaceDb,
+  turns: readonly { id: string; threadId: string }[]
 ) {
   if (!coreDb) {
     return {
       recurringHistory: { schedules: [], occurrences: [], expiredRanges: [] },
       auditEvents: [],
       agentEnvironmentPackageSnapshots: [],
+      workerRuns: [],
       capabilityCalls: [],
       evidenceBundles: [],
       mcpToolSchemaSnapshots: [],
@@ -418,6 +421,10 @@ function collectWorkspaceExportRows(
       const workspaceSyncRecords = listExportableWorkspaceSyncRecords(workspaceDb, workspaceId);
       const workspaceMaterialRows = listExportableWorkspaceMaterialRows(workspaceDb);
       return {
+        workerRuns: turns.flatMap(({ threadId, id: turnId }) => {
+          const run = readTurnSandboxRun(workspaceDb.sqlite, { workspaceId, threadId, turnId });
+          return run ? [{ turnId, threadId, ...run.launch }] : [];
+        }),
         knowledgeSelection: readWorkspaceNotebookSelection({
           workspaceDb,
           workspaceRoot: join(workspaceDb.dataRoot, 'workspaces', workspaceId),
@@ -595,7 +602,8 @@ function createVerifiedWorkspaceExportFiles({
   const workspaceRowFamilies = collectWorkspaceExportRows(
     coreDb,
     workspaceId,
-    repositoryWorkspaceDb
+    repositoryWorkspaceDb,
+    turns
   );
   const workspaceVaultGrants = coreDb
     ? listExportableWorkspaceVaultGrants(coreDb, workspaceId)
@@ -761,17 +769,11 @@ function createVerifiedWorkspaceExportFiles({
           ),
         ] as const
     );
-  const tracedTurnIds = new Set(workerContextTraces.map(([, trace]) => trace.turnId));
-  const workerBackedTurnIds = new Set(
-    turns.filter((turn) => turn.agentSessionId != null).map((turn) => turn.id)
+  assertWorkerTraceCoverage(
+    workspaceRowFamilies.workerRuns,
+    workspaceRowFamilies.agentEnvironmentPackageSnapshots,
+    workerContextTraces
   );
-  if (
-    tracedTurnIds.size !== workerContextTraces.length ||
-    tracedTurnIds.size !== workerBackedTurnIds.size ||
-    [...tracedTurnIds].some((turnId) => !workerBackedTurnIds.has(turnId))
-  ) {
-    throw new Error('Worker Context Package coverage is incomplete.');
-  }
   if (workerContextTraces.length > 0) {
     if (!coreDb) {
       throw new Error('Worker Context Package export requires durable authority.');
@@ -791,7 +793,7 @@ function createVerifiedWorkspaceExportFiles({
             readTurn: (requestedWorkspaceId, threadId, turnId) => {
               const turn = canonicalTurns.get(turnId);
               return requestedWorkspaceId === workspaceId && turn?.threadId === threadId
-                ? { ...turn, agentSessionId: turn.agentSessionId ?? null }
+                ? turn
                 : null;
             },
             readThreadItems: (requestedWorkspaceId, threadId) =>
@@ -830,7 +832,6 @@ function createVerifiedWorkspaceExportFiles({
     threadMaterialBindings: workspaceRowFamilies.workspaceMaterialRows.bindings,
     workspaceMaterialRevisions: workspaceRowFamilies.workspaceMaterialRows.revisions,
     workspaceMaterials: workspaceRowFamilies.workspaceMaterialRows.materials,
-    agentSessions: store.listWorkspaceAgentSessions(workspaceId),
     turnEvents: turns.map((turn) => [turn.id, readWorkspaceTurnEvents(scope, turn)]),
     portableFileState,
     recurringHistory,
@@ -1011,4 +1012,61 @@ export function registerWorkspaceTransferRoutes({
       );
     }
   });
+}
+
+/** Independent T1 and AEP publications both require the exact portable context trace. */
+export function assertWorkerTraceCoverage(
+  runs: readonly {
+    turnId: string;
+    threadId: string;
+    launchId: string;
+    packageSnapshotId: string;
+  }[],
+  snapshots: ReturnType<typeof listExportableAgentEnvironmentPackageSnapshots>,
+  traces: readonly (readonly [
+    string,
+    Pick<
+      ReturnType<typeof parseWorkerContextPackageTrace>,
+      'turnId' | 'threadId' | 'agentSessionId' | 'packageSnapshotId'
+    >,
+  ])[]
+) {
+  const expected = new Map<
+    string,
+    { threadId: string; launchId: string; packageSnapshotId: string }
+  >();
+  const refuse = (): never => {
+    throw new Error('Worker Context Package coverage is incomplete.');
+  };
+  for (const run of runs) expected.set(run.turnId, run);
+  for (const pkg of snapshots) {
+    if (!pkg.snapshot.workspace.inputs.some((i) => i.materialization?.slotId === 'context'))
+      continue;
+    const prior = expected.get(pkg.turnId);
+    if (
+      prior &&
+      (prior.threadId !== pkg.threadId ||
+        prior.launchId !== pkg.agentSessionId ||
+        prior.packageSnapshotId !== pkg.snapshotId)
+    )
+      refuse();
+    expected.set(pkg.turnId, {
+      threadId: pkg.threadId,
+      launchId: pkg.agentSessionId,
+      packageSnapshotId: pkg.snapshotId,
+    });
+  }
+  for (const [path, trace] of traces) {
+    const owner = expected.get(trace.turnId);
+    if (
+      !owner ||
+      path !== `threads/${trace.threadId}/turns/${trace.turnId}/context-package.json` ||
+      trace.threadId !== owner.threadId ||
+      trace.agentSessionId !== owner.launchId ||
+      trace.packageSnapshotId !== owner.packageSnapshotId
+    )
+      refuse();
+    expected.delete(trace.turnId);
+  }
+  if (expected.size) refuse();
 }

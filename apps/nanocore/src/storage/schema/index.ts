@@ -69,7 +69,6 @@ export type {
 } from './vault-use-records.js';
 export { vaultUseRecords } from './vault-use-records.js';
 export {
-  controlAgentSessions,
   controlProductEntries,
   controlThreads,
   controlTurns,

@@ -1,5 +1,4 @@
 import {
-  ForwardCompatibleSseEventEnvelopeSchema,
   isSealedTurnTerminal,
   ProductSseEventEnvelopeSchema,
   ProductTurnSchema,
@@ -48,16 +47,6 @@ function decodeSseFrame(data: string): DecodedSseFrame {
 
   if (product.success) {
     return { envelope: product.data, sequence: product.data.sequence };
-  }
-
-  const internal = ForwardCompatibleSseEventEnvelopeSchema.safeParse(payload);
-
-  if (
-    internal.success &&
-    (internal.data.event === 'agent.session.updated' ||
-      internal.data.data.type === 'agent-session-updated')
-  ) {
-    return { envelope: null, sequence: internal.data.sequence };
   }
 
   throw new ProtocolValidationError(

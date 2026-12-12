@@ -346,8 +346,8 @@ export async function interruptProductTurn(input: {
         if (
           entries.length === 0 &&
           currentTurn.status === 'pending' &&
-          !currentTurn.agentSessionId &&
           currentTurn.agentId &&
+          !store.getTurnLineage(currentTurn)?.launchId &&
           currentTurn.triggerSource?.kind === 'handoff'
         ) {
           const claimRequestId = store.readConversationWorkerClaimRequest(currentTurn);
@@ -532,7 +532,6 @@ export async function interruptProductTurn(input: {
     if (
       interruptInternalChatTurn &&
       currentTurn.agentId === QUICK_CHAT_AGENT_ID &&
-      !currentTurn.agentSessionId &&
       currentTurn.status === 'interrupted' &&
       currentTurn.error?.code === 'provider_call_aborted'
     ) {

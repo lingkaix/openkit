@@ -1,9 +1,13 @@
+import { sql } from 'drizzle-orm';
+import { drizzle } from 'drizzle-orm/better-sqlite3';
 import {
   type InterruptedWorkerRetryDecision,
   resolveInterruptedWorkerRetryWorkspaceDecision,
 } from '../storage/control-store-checkpoints.js';
+import { workspaceDbPath } from '../storage/fs-layout.js';
 import { readSingleFileSnapshot } from '../storage/lifecycle-commit-p03.js';
 import { readTurnSandboxRun } from '../storage/turn-launch-records.js';
+import { readPublishedTurnRun } from '../storage/work-turn-admission-read.js';
 
 export type { InterruptedWorkerRetryDecision } from '../storage/control-store-checkpoints.js';
 
@@ -43,6 +47,7 @@ import {
 import {
   isSchedulerExecutionBusyRefusal,
   listSchedulerExecutionAttemptsForTurn,
+  requireSchedulerExecutionAttempt,
   type SchedulerExecutionAttemptRecord,
 } from './execution-attempt-records.js';
 import {
@@ -1162,4 +1167,43 @@ export function readRecoveryOperationLineage(
       throw new OperationError('recovery_retry_failed', error.message, 400, { cause: error });
     throw error;
   }
+}
+
+/** Redelivers the original accepted Native report. Never select a successor by creation time. */
+export async function publishRecoveredWorkerReport(
+  core: CoreDb,
+  launchId: string,
+  digest: string,
+  storage: { storageRef: string; workSlotRef: string; attachmentGeneration: number },
+  packageId?: string,
+  turnId?: string
+) {
+  const read = getControlStoreWorkerClient().readAdmittedNanoHost(core.dataRoot, (sqlite) =>
+    drizzle(sqlite).all<{ attemptId: string; packageId: string }>(sql`
+ SELECT p.attempt_id AS attemptId,w.package_snapshot_id AS packageId
+ FROM participant_launches p JOIN worker_backend_sessions w ON p.attempt_id=w.attempt_id
+ AND w.agent_session_id=p.agent_session_id AND w.workspace_id=p.workspace_id AND w.thread_id=p.thread_id AND w.turn_id=p.turn_id
+ WHERE p.agent_session_id=${launchId} AND p.state IN ('claimed','closing') LIMIT 2`)
+  );
+  if (read.state !== 'ready' || read.value.length !== 1)
+    throw new Error('Missing Worker report owner.');
+  const original = read.value[0]!;
+  const attempt = requireSchedulerExecutionAttempt(core, original.attemptId);
+  const run = readPublishedTurnRun(workspaceDbPath(core.dataRoot, attempt.workspaceId), attempt);
+  if (
+    !run ||
+    run.reservation.attemptId !== attempt.attemptId ||
+    run.launch.launchId !== launchId ||
+    attempt.agentSessionId !== launchId ||
+    run.launch.packageSnapshotId !== original.packageId ||
+    attempt.inputRef !== original.packageId ||
+    (packageId && packageId !== original.packageId) ||
+    (turnId && turnId !== attempt.turnId) ||
+    !isDeepStrictEqual(run.launch.retainedStorage, storage)
+  )
+    throw new Error('Worker report conflicts with its launch.');
+  await getControlStoreWorkerClient().journal(
+    { dataRoot: core.dataRoot, attempt },
+    { kind: 'record-sandbox-turn-session', reservation: run.reservation, digest }
+  );
 }

@@ -35,7 +35,7 @@
       "predecessorOwner": "L/D; X; legacy:docs/specs/20260909-thread_visibility_and_sharing.md; legacy:docs/specs/20260813-internal_agent_runtime.md",
       "class": "canonical scope-owned product records",
       "versionMarkerOrIdentity": "SQL schema_version 1 and record schemaVersion 1; J(scope)",
-      "readerBoundary": "C/storage/control-store-product-records.ts and C/storage/retained-work-metadata-v1.ts check the marker, exact owner and lineage. C/storage/work-turn-admission-read.ts resolves the Thread report by run and verifies the T1 participant, generation, launch, package and storage attachment before resume. Turn internalExecution retains role/model/context/threshold, selected nullable profileId and effective initial limits. P/src/models/thread.ts and C/storage/retained-work-events-v1.ts retain the optional `segment` and `segmentation` reader reservations",
+      "readerBoundary": "C/storage/control-store-product-records.ts and C/storage/retained-work-metadata-v1.ts check the marker, exact owner and lineage. C/storage/work-turn-admission-read.ts resolves the Thread report by run and verifies the T1 participant, generation, launch, package and storage attachment before resume. Turn internalExecution retains role/model/context/threshold, selected nullable profileId and effective initial limits. P/src/models/thread.ts and C/storage/retained-work-events-v1.ts retain the optional `segment` and `segmentation` reader reservations. Turn.runOccurrenceId selects the original T1. The launch ID is retained only in the admission and evidence. Portable history excludes Thread binding and physical attachment authority. The archive verifies context coverage from T1 and published environment packages.",
       "fixtureSources": "C/storage/launch-resume.test.ts; C/runtime/thread-binding-resume.test.ts; C/storage/workspace-file-records-thread-envelope.test.ts; C/storage/workspace-file-record-boundaries.test.ts; C/internal-agents/{knowledge-manager-agent,rolling-context}.test.ts; C/storage/work-format-reservations.test.ts",
       "gapOrLimit": "Stale thread.json/turn.json files grant no authority; absent historical internal metadata is not synthesized. New continuous Assistant conversations produce `segment` and `segmentation`; native admission checks successor lineage and boundary-only rollover. Historical absence is not a default and is not a clear. Settled product Thread outputs still omit the reservations (`packages/app-api-schemas/src/thread-projection.ts`). Boundary-only rollover has native component coverage; no release-pair qualification is claimed."
     },
@@ -58,16 +58,6 @@
       "readerBoundary": "C/storage/work-observations.ts checks the marker, header and closed event/observer core, and admits configured-model identity under the llm-gateway observer. Canonical observer labels are nanocore, llm-gateway, worker-shim and nanohost",
       "fixtureSources": "C/storage/work-observations.test.ts; C/storage/work-observation-recovery.test.ts; C/storage/work-observation-observer-names.test.ts; C/storage/work-format-reservations.test.ts",
       "gapOrLimit": "Historical core/gateway/sidecar observer aliases refuse. Capture profile is not a whole-record format version. The shared dispatch owner emits `config.model` before adapter conversion, independently of content capture. The Workspace Worker closeout transaction retains at most one version 1 `worker.collection-lost` observation per Turn with the missing operations. No release-pair qualification is claimed."
-    },
-    {
-      "family": "AgentSession product records",
-      "predecessorLocation": "`W/db/workspace.sqlite: control_agent_sessions`",
-      "predecessorOwner": "legacy:docs/specs/20260704-agent_session_continuity.md; L; X",
-      "class": "canonical runtime continuity metadata",
-      "versionMarkerOrIdentity": "SQL schema_version 1 and record schemaVersion 1; native handle digest; J(workspace)",
-      "readerBoundary": "C/storage/control-store-product-records.ts and C/storage/retained-work-metadata-v1.ts check marked records and retain root, Sandbox and storage annotations",
-      "fixtureSources": "C/storage/workspace-file-records-extensions.test.ts; C/storage/workspace-file-record-{boundaries,schema}.test.ts",
-      "gapOrLimit": "A/session.json is not current authority. Readable metadata does not prove native resume compatibility."
     },
     {
       "family": "Execution roots and ordered step journals",
@@ -477,7 +467,7 @@
       "versionMarkerOrIdentity": "format openkit.light-app; schemaVersion 1; schemaRevision and digest",
       "readerBoundary": "API/light-apps.ts and C/storage/app-db.ts verify exact admitted bytes and the current database digest",
       "fixtureSources": "C/storage/generative-portability.test.ts; C/generative-kernel/snapshots.test.ts",
-      "gapOrLimit": "Instance files contain admitted definitions, without template parent, actor or time. Resource Catalog inline versions own those template facts. Generative Kernel owns each instance\u2019s admitted definition history. Verify original definition bytes by digest and establish activation and attribution from that App\u2019s committed evidence. Report missing lineage explicitly. Resource Catalog owns the complete reusable template history, including its parent links."
+      "gapOrLimit": "Instance files contain admitted definitions, without template parent, actor or time. Resource Catalog inline versions own those template facts. Generative Kernel owns each instance’s admitted definition history. Verify original definition bytes by digest and establish activation and attribution from that App’s committed evidence. Report missing lineage explicitly. Resource Catalog owns the complete reusable template history, including its parent links."
     },
     {
       "family": "Light App local recovery snapshots",

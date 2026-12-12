@@ -14,7 +14,7 @@ import {
 import { basename, dirname, join, resolve } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { isMainThread, MessagePort, parentPort, workerData } from 'node:worker_threads';
-import { isEntityId, PROTOCOL_VERSION, RequestIdSchema, writeRetainedV1 } from '@openkit/protocol';
+import { PROTOCOL_VERSION, RequestIdSchema, writeRetainedV1 } from '@openkit/protocol';
 import {
   changeVerifiedFileMode,
   copyFileForCut,
@@ -1588,12 +1588,24 @@ function requireOriginalWorkspaceTurnOwner(
     WHERE execution_id=? AND json_extract(invocation_json,'$.carriage.operation')=?
     AND json_extract(control_json,'$.attemptId') IS NOT ?`)
     .all(execution.ref.executionId, carriage.operation, control.attemptId) as { id: string }[];
-  if (existing.length === 0) return;
-  if (existing.length !== 1 || !control.attemptId)
+  if (existing.length === 0 && control.kind !== 'materialize') return;
+  if (existing.length > 1 || !control.attemptId)
     throw new Error('Workspace successor conflicts with its original obligations.');
   const core = openCoreReadDb(db.dataRoot);
   try {
     const attempt = requireSchedulerExecutionAttempt(core, control.attemptId);
+    if (
+      attempt.workspaceId !== db.workspaceId ||
+      attempt.turnId !== execution.workId ||
+      attempt.agentSessionId !== agentSessionId ||
+      !isDeepStrictEqual(control.authorityRefs, [
+        execution.workId,
+        agentSessionId,
+        attempt.attemptId,
+      ])
+    )
+      throw new Error('Workspace intent does not name the original Worker launch.');
+    if (existing.length === 0) return;
     const prior = readReleasedSandboxRefusalPredecessor(core, attempt, attempt.attemptId);
     const steps = db.sqlite
       .prepare(`SELECT step_id AS id FROM control_execution_steps
@@ -2953,7 +2965,7 @@ function pendingTurns(command: ControlPendingCommandInput, turns: Set<string>): 
   else if ('turnId' in command) turns.add(command.turnId);
 }
 
-/** Derives native Turn and AgentSession ordering lanes from executed owners, never read-only provenance. */
+/** Orders Turn publication and physical launch operations on their respective owners. */
 function requestLanes(owner: OwnedDatabase, request: WriteCommand): ReadonlySet<string> {
   const lanes = new Set<string>();
   const add = (transition: Pick<ControlProductTransition, 'products' | 'entries'>) => {
@@ -2962,14 +2974,6 @@ function requestLanes(owner: OwnedDatabase, request: WriteCommand): ReadonlySet<
       if (!owner.productOwner) throw new ControlProductPreconditionError();
       const turn = decodeControlProduct('turn', product.record, owner.productOwner);
       lanes.add(turn.id as string);
-      if (typeof turn.agentSessionId === 'string') lanes.add(`session:${turn.agentSessionId}`);
-    }
-    for (const product of transition.products) {
-      if (product.kind !== 'agent-session') continue;
-      if (!owner.productOwner) throw new ControlProductPreconditionError();
-      lanes.add(
-        `session:${decodeControlProduct('agent-session', product.record, owner.productOwner).id}`
-      );
     }
     for (const entry of transition.entries) lanes.add(entry.turnId);
   };
@@ -3163,10 +3167,6 @@ function requestLanes(owner: OwnedDatabase, request: WriteCommand): ReadonlySet<
       const turnId =
         request.operation === 'item' ? request.input.item.turnId : request.input.turnId;
       lanes.add(turnId);
-      if (!owner.productOwner) throw new ControlProductPreconditionError();
-      const turn = readProduct(owner.sqlite, owner.productOwner, 'turn', turnId);
-      if (typeof turn?.record.agentSessionId === 'string')
-        lanes.add(`session:${turn.record.agentSessionId}`);
       break;
     }
     case 'transition':
@@ -3299,22 +3299,6 @@ function requestLanes(owner: OwnedDatabase, request: WriteCommand): ReadonlySet<
     case 'recovery-safety':
     case 'material':
       break;
-  }
-  // Core orders its retained requests without querying another owner's product table.
-  const productOwner =
-    owner.serverOwner === 'server-work'
-      ? ({ kind: 'server' } as const)
-      : owner.productOwner?.kind === 'workspace'
-        ? owner.productOwner
-        : undefined;
-  for (const turnId of [...lanes].filter((id) => isEntityId('tu', id))) {
-    const sessionId = productOwner
-      ? readProduct(owner.sqlite, productOwner, 'turn', turnId)?.record.agentSessionId
-      : undefined;
-    if (typeof sessionId === 'string') lanes.add(`session:${sessionId}`);
-    else
-      for (const earlier of owner.pending.filter((request) => request.lanes.has(turnId)))
-        for (const lane of earlier.lanes) if (lane.startsWith('session:')) lanes.add(lane);
   }
   return lanes;
 }
@@ -4036,7 +4020,6 @@ const transactionHandlers: {
                         packageSnapshotId: attempt.inputRef,
                         retainedStorage: proof.retainedStorage,
                       },
-                      agentSessionId: attempt.agentSessionId,
                       sessionRef: reservation.requestedSession,
                       participantClaimRef: proof.originalKey,
                       sandboxAdmission: reservation,

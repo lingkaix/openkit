@@ -34,7 +34,7 @@ TriggerSource -- causes --> Turn
 Artifact and ApprovalRequest -- anchored by --> Item history
 ```
 
-Identity links actors and members to this model. Runtime assigns Agents and AgentSessions to Turns. Those relationships do not make Identity or Runtime children of Workspace in a competing ownership tree.
+Identity links actors and members to this model. Runtime assigns Agents and Sandbox participants to Turns. Those relationships do not make Identity or Runtime children of Workspace in a competing ownership tree.
 
 ## Layer Boundary
 
@@ -80,13 +80,13 @@ A Thread has a durable visibility classification independent of its Workspace pl
 
 Server-owned Threads are visible only under current Server administration authority. Workspace membership grants no access to them. A reference between owners supplies lineage, not authority or an implicit copy of history.
 
-A Thread groups sequential Turns, Items, Artifacts, Approvals, and Agent activity over time. It may involve different Agents and historical AgentSessions across those sequential Turns, but it has at most one current AgentSession and one Turn in flight. Parallel work uses parallel Threads rather than parallel Turns in one Thread ([decision](legacy:docs/decisions/20260924-one_active_turn_per_thread_reason.md)).
+A Thread groups sequential Turns, Items, Artifacts, Approvals and Agent activity over time. At most one Turn can occupy the Thread at a time.
 
 A Thread carries `threadSource` and optional `parentThreadId`. `threadSource` identifies whether the Thread originated as a user conversation, worker execution, or another accepted execution class. `parentThreadId` preserves causal Thread lineage without moving or copying history. New Threads use the closed `conversation` or `worker` source classification. A retained record with no exact recorded inception classification keeps an absent source rather than a guessed role; it grants no execution authority. These fields are fixed when the Thread is created; a missing or inaccessible parent leaves lineage unresolved and MUST NOT authorize access, execution, or mutation.
 
 A handoff always creates a new Thread in the Workspace that will own the receiving execution. The originating Thread retains an append-only handoff Item referencing the new Thread; it does not change addressee or move history, and neither Thread spans two Workspaces. Review, redo, refinement, retry, and recovery remain in the existing Thread only while its Workspace and addressee remain unchanged; otherwise they create a new linked Thread.
 
-Thread creation fixes its owner, addressee or execution classification, and lineage before its first Turn is admitted. Later updates append ordered history. Archive prevents new Turns under its owning contract without rewriting existing history. Restart reconstructs the Thread from Core-owned records, never from an AgentSession or runtime-private conversation. Conflicting, stale, replayed, or mis-scoped mutations MUST be rejected before they append history or start a Turn.
+Thread creation fixes its owner, addressee or execution classification, and lineage before its first Turn is admitted. Later updates append ordered history. Archive prevents new Turns under its owning contract without rewriting existing history. Restart reconstructs the Thread from Core-owned records, never from a Sandbox participant or runtime-private conversation. Conflicting, stale, replayed, or mis-scoped mutations MUST be rejected before they append history or start a Turn.
 
 Thread is not a runtime session, workflow engine, scheduling implementation, or container for concurrent writers. Runtime and workflow owners decide how sequential work inside a Thread is admitted and coordinated.
 
@@ -94,7 +94,7 @@ Thread is not a runtime session, workflow engine, scheduling implementation, or 
 
 `Turn` is one execution unit inside a thread.
 
-Runtime governs the assignment of an executing Turn to an Agent and AgentSession. Durable work history preserves that exact relationship rather than inferring it from unrelated thread activity.
+A Worker Turn names its run. The original T1 admission identifies the Agent, launch and participant of that run.
 
 Turn replaces the need for default `AgentRun` or `TaskRun` objects. Runtime-private task graphs, retries, and telemetry remain private unless an owning document promotes a stable projection ([Evidence](evidence.md#telemetry)).
 
@@ -106,11 +106,9 @@ A Turn is created only after its input and exact Thread are accepted while that 
 | --- | --- | --- |
 | Thread to active Turn | `1 -> 0..1` | A Thread has at most one Turn in flight. |
 | Thread to historical Turn | `1 -> 0..N` | Turns remain ordered and sequential. |
-| AgentSession to Thread | `N -> 1` | Each AgentSession belongs to exactly one Thread for its whole life. |
-| Thread to historical AgentSession | `1 -> 0..N` | Distinct sequential Turns may use distinct replacement AgentSessions over time. |
-| Thread to current AgentSession | `1 -> 0..1` | Only the sole current AgentSession may receive a newly authorized worker Turn for the Thread. |
-| AgentSession to active Turn | `1 -> 0..1` | One AgentSession never executes concurrent Turns. |
-| Worker Turn to AgentSession | `1 -> 1` | A worker-executed Turn has exactly one AgentSession; the accepted Core-local exception has none. |
+| Thread to resident Harness | `1 -> 0..1` | A claimed or closing participant excludes a competing resident for the same Thread and Workspace generation. |
+| Thread to historical reports | `1 -> 0..N` | The Thread binding selects the prior report by run ID. |
+| Worker run to participant | `1 -> 1` | T1 identifies the exact member for this run. |
 
 ### Item
 
@@ -165,7 +163,7 @@ An external, provider-native, or adapter-native runtime identifier must not beco
 ## Naming Rules
 
 - Use `Turn`, not `AgentRun` or `TaskRun`, for the default agent-bound execution unit.
-- Never use bare `Session` for an OpenKit-authored concept. Use an explicit name such as `AgentSession`, `AuthSession`, or `SandboxSession`.
+- Never use bare `Session` for an OpenKit-authored concept. Use an explicit name such as `Sandbox participant`, `AuthSession`, or `SandboxSession`.
 - Keep provider-native and adapter-native names under explicit extension namespaces or private implementation projections.
 - Product terms such as task, job, goal, and deliverable remain projections unless an owning Core document promotes them.
 
@@ -178,7 +176,7 @@ An external, provider-native, or adapter-native runtime identifier must not beco
 - Workspace composition and User preference MUST preserve the unique owner, ordinary authorization, compatibility, runtime support, and capacity semantics of every referenced resource.
 - Runtime MUST preserve the exact assignment relationship of an executing Turn.
 - A Thread MUST have at most one Turn in flight; parallel work MUST use distinct Threads.
-- A Thread MUST have at most one current AgentSession; historical predecessors MUST remain terminal and non-reusable.
+- A Thread MUST have at most one resident Harness. Reuse requires the original report, fresh admission and current authority.
 - A conversational Thread MUST have exactly one addressee for its whole life, while a worker-execution Thread MUST remain classified rather than represented as an addressed conversation.
 - A handoff MUST preserve its originating history and create a referenced Thread in the Workspace that owns the receiving execution.
 - Thread classification, lineage, archive, retry, and recovery MUST NOT move history between owners or infer continuity from runtime-private state.
@@ -194,7 +192,6 @@ An external, provider-native, or adapter-native runtime identifier must not beco
 - `docs/core/architecture.md`
 - `docs/core/runtime-model.md`
 - `docs/core/agent-supply.md`
-- `docs/core/agent-session.md`
 - `docs/core/protocol.md`
 - `docs/core/communication.md`
 - `docs/core/storage.md`

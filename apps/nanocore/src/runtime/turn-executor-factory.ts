@@ -2650,8 +2650,8 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
     sandboxCompatibilityKey: string,
     harnessCompatibilityKey: string,
     runtimeTargetId: string,
-    adapterId: string,
-    adapterVersion: string,
+    _adapterId: string,
+    _adapterVersion: string,
     durableOriginPhysicalEpoch?: string
   ): NanoHostSharedHarness | null {
     const currentPhysicalEpoch = this.resolveRestorationPhysicalEpoch(
@@ -8562,7 +8562,8 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
     const digest = session.sharedHarness.bindings.get(
       session.environmentPackage.scope.agentSessionId
     )?.nativeHandleDigest;
-    if (digest) {
+    // A warm handle before T1 belongs to the preceding run. BIND reports it after admission.
+    if (digest && (session.turnStarted || session.runAdmission)) {
       await this.recordAcceptedNativeHandleDigest(session, digest);
     }
   }
@@ -8582,12 +8583,14 @@ class NanoHostWorkerGovernanceBackend implements WorkerGovernanceBackend {
     if (!session.recordNativeHandleDigest) {
       throw new Error('NanoHost accepted native ready proof without its AgentSession recorder.');
     }
-    await session.recordNativeHandleDigest(digest, {
-      storageRef: session.sharedHarness.sandbox.workerStorageBinding.storageRef,
-      workSlotRef: packageWorkerStorageWorkSlotRef(session.environmentPackage),
-      attachmentGeneration: session.sharedHarness.sandbox.workerStorageBinding.attachmentGeneration,
-    });
-    await session.runAdmission?.recordSession(digest);
+    if (session.runAdmission) await session.runAdmission.recordSession(digest);
+    else
+      await session.recordNativeHandleDigest(digest, {
+        storageRef: session.sharedHarness.sandbox.workerStorageBinding.storageRef,
+        workSlotRef: packageWorkerStorageWorkSlotRef(session.environmentPackage),
+        attachmentGeneration:
+          session.sharedHarness.sandbox.workerStorageBinding.attachmentGeneration,
+      });
     session.acceptedProofUnrecorded = false;
   }
 

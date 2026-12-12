@@ -12,6 +12,7 @@ import { projectApprovalEffect } from './runtime/pending-request-disclosure.js';
 import { readPendingRequest } from './runtime/pending-requests.js';
 import { readLatestThreadRuntimeObservation } from './runtime/runtime-evidence.js';
 import { findSchedulerAdmissionForTurn } from './scheduler-records.js';
+import { readPublishedTurnRun } from './storage/work-turn-admission-read.js';
 import { hasWorkspaceReviewArtifact } from './storage/workspace-review-records.js';
 import { projectTimelineItem } from './thread-timeline.js';
 import { projectProductTurn } from './turn-error-presentation.js';
@@ -298,22 +299,25 @@ export function readBoundedThreadDashboard(input: Parameters<typeof readThreadDa
       let modelId = internal?.logicalModelId ?? admission?.modelId;
       let modelSource: 'turn-admission' | 'scheduler-admission' | 'package-preference' =
         internal?.logicalModelId ? 'turn-admission' : 'scheduler-admission';
-      if (workspaceRead && !modelId && workspaceDb && typeof record?.agentSessionId === 'string') {
-        const session = snapshot.agentSession(record.agentSessionId);
-        const pointer = session?.record.environmentPackageSnapshotId;
-        if (typeof pointer === 'string') {
+      if (workspaceRead && !modelId && workspaceDb && turnId) {
+        const launch = readPublishedTurnRun(workspaceDb.sqlite, {
+          workspaceId,
+          threadId,
+          turnId,
+        })?.launch;
+        if (launch) {
           try {
             const pkg = findNamedAgentEnvironmentPackageSnapshot(
               workspaceDb,
               workspaceId,
-              record.agentSessionId,
-              pointer
+              launch.launchId,
+              launch.packageSnapshotId
             );
             if (
               pkg?.snapshot.scope.workspaceId === workspaceId &&
               pkg.snapshot.scope.threadId === threadId &&
               pkg.snapshot.scope.turnId === turnId &&
-              pkg.snapshot.scope.agentSessionId === record.agentSessionId
+              pkg.snapshot.scope.agentSessionId === launch.launchId
             ) {
               modelId = pkg.snapshot.llm.preferredLogicalModelId;
               modelSource = 'package-preference';

@@ -1,7 +1,6 @@
 import {
   AgentIdSchema,
   AgentProfileIdSchema,
-  AgentSessionIdSchema,
   ArtifactIdSchema,
   AutomationIdSchema,
   CapabilityCallIdSchema,
@@ -12,7 +11,6 @@ import {
   TimestampSchema,
   TurnIdSchema,
   UserIdSchema,
-  WorkerStorageTargetIdSchema,
   WorkspaceIdSchema,
 } from '@openkit/protocol';
 import { z } from 'zod';
@@ -25,7 +23,7 @@ export const StoredWorkOwnerV1Schema = z.discriminatedUnion('kind', [
 
 // These payloads fix retained v1 meaning. Current wire objects project from admitted records; they do not select stored fields or vocabularies. Native I/O checks the marker before decoding.
 const Sha256DigestV1Schema = z.string().regex(/^sha256:[a-f0-9]{64}$/);
-const CanonicalTimestampV1Schema = z.string().datetime();
+
 const StoredCaptureCoverageV1Schema = z
   .object({
     scope: z.enum(['server', 'workspace', 'task']),
@@ -227,7 +225,6 @@ export const StoredTurnPayloadV1Shape = {
     })
     .strip()
     .nullable(),
-  agentSessionId: AgentSessionIdSchema.nullable().optional(),
   agentId: AgentIdSchema.nullable().optional(),
   agentProfileId: AgentProfileIdSchema.nullable().optional(),
   reasoningEffort: z.enum(['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']).optional(),
@@ -287,7 +284,6 @@ export type TurnState = z.infer<typeof TurnStateSchema>;
 
 export const StoredTurnRowV1Schema = StoredTurnV1Schema.omit({
   status: true,
-  agentSessionId: true,
 }).extend({
   status: z.never().optional(),
   lifecycleState: z.never().optional(),
@@ -344,7 +340,7 @@ export function projectTurnStatus(state: TurnState, reason?: unknown) {
 
 /** Keep descriptive extensions, with the state and launch reference exclusively in columns. */
 export function turnRowJson(record: Record<string, unknown>) {
-  const { status, agentSessionId: _launch, ...metadata } = record;
+  const { status, ...metadata } = record;
   if (status === 'cancelled' || status === 'interrupted') metadata.terminalReason ??= status;
   return JSON.stringify(metadata);
 }
@@ -476,93 +472,3 @@ export const StoredArtifactV1Schema = z
   })
   .strip()
   .superRefine(refineStoredArtifactV1);
-
-const StoredWorkspaceRootV1Schema = z.discriminatedUnion('sourceKind', [
-  z
-    .object({
-      id: z.string().min(1),
-      sourceKind: z.enum(['host-dir', 'materialized-dir']),
-      sourcePath: z.string().min(1),
-      sourceCommit: z
-        .string()
-        .regex(/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/)
-        .optional(),
-      workerPath: z.string().min(1),
-      access: z.enum(['read-only', 'read-write']),
-    })
-    .strip(),
-  z
-    .object({
-      id: z.string().min(1),
-      sourceKind: z.literal('remote-git'),
-      sourceCommit: z.string().regex(/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/),
-      workerPath: z.string().min(1),
-      access: z.enum(['read-only', 'read-write']),
-    })
-    .strip(),
-]);
-
-/** Fixed header-free AgentSession fields shared by retained metadata and event snapshots. */
-export const StoredAgentSessionPayloadV1Shape = {
-  externallyInfluenced: z.boolean().optional(),
-  id: AgentSessionIdSchema,
-  agentId: AgentIdSchema,
-  workspaceId: WorkspaceIdSchema,
-  threadId: ThreadIdSchema,
-  status: z.enum([
-    'created',
-    'initializing',
-    'ready',
-    'busy',
-    'idle',
-    'degraded',
-    'interrupted',
-    'failed',
-    'closed',
-  ]),
-  message: z.string().min(1).nullable(),
-  sandboxSummary: z
-    .object({
-      access: z.enum(['none', 'read-only', 'read-write']),
-      workspaceRootRefs: z.array(z.string().min(1)),
-      summary: z.string().min(1).nullable(),
-    })
-    .strip()
-    .nullable(),
-  createdAt: CanonicalTimestampV1Schema,
-  updatedAt: CanonicalTimestampV1Schema,
-  configVersion: z.number().int().positive().nullable(),
-  environmentPackageSnapshotId: z.string().min(1).nullable(),
-  /** Actual admitted attachment, persisted before native open and immutable for this AgentSession; retained absence supplies no current authority. */
-  retainedStorage: z
-    .object({
-      storageRef: WorkerStorageTargetIdSchema,
-      workSlotRef: z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/),
-      /** Older records lack the original generation; absence remains unknown. */
-      attachmentGeneration: z.number().int().positive().optional(),
-    })
-    .strip()
-    .nullable()
-    .default(null),
-  /**
-   * The accepted native ready-proof digest and this record's id form the resume pair a successor presents for the binding.
-   * Retained absence records that no proof was accepted; it never supplies current attachment authority.
-   */
-  nativeHandleDigest: z
-    .string()
-    .regex(/^[0-9a-f]{64}$/)
-    .nullable()
-    .default(null),
-  policySnapshotId: z.string().min(1).nullable(),
-  sessionCompatibilityKey: z.string().min(1).nullable(),
-  stale: z.boolean(),
-  workspaceRoots: z.array(StoredWorkspaceRootV1Schema),
-};
-
-/** AgentSession metadata retains admission facts without supplying current attachment authority. */
-export const StoredAgentSessionV1Schema = z
-  .object({
-    schemaVersion: z.literal(RETAINED_FORMAT_VERSION),
-    ...StoredAgentSessionPayloadV1Shape,
-  })
-  .strip();

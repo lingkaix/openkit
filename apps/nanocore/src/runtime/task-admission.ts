@@ -101,7 +101,6 @@ export function createCoordinatorTaskTool(options: {
           !goal ||
           goal.threadId !== coordinator.threadId ||
           coordinator.agentId !== 'goal-coordinator' ||
-          coordinator.agentSessionId ||
           coordinator.status !== 'running'
         )
           throw new Error('Current Coordinator Turn authority is unavailable.');
@@ -310,7 +309,9 @@ export function createCoordinatorTaskTool(options: {
                     resolveAccepted(created);
                   },
                 });
-                return { workerSessionId: ended.agentSessionId ?? null };
+                return {
+                  workerSessionId: options.store.getTurnLineage(ended)?.launchId ?? null,
+                };
               },
               awaitWorker: async () => {
                 const outcome = await waitForTerminalWorkerTask(

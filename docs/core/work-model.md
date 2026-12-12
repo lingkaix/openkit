@@ -5,7 +5,7 @@ status: Accepted
 
 This document owns how OpenKit work appears to users and product surfaces and the Core workflow mechanisms used to coordinate worker-agent work.
 
-It projects the canonical Core model without redefining root concepts, protocol records, App API shapes, UI components, storage, runtime behavior, or agent-native protocols. This document does not own agent runtime substrate, AgentSession continuity, agent supply, agent capability routing, protocol record schemas, channel-specific remote MCP interface behavior, Skill implementation, App API endpoints, storage schemas, or agent-private task graphs. The Internal Agent Runtime specification owns the role-agnostic bounded internal Agent runtime, while this document owns only the durable workflow mechanisms composed around it.
+It projects the canonical Core model without redefining root concepts, protocol records, App API shapes, UI components, storage, runtime behavior, or agent-native protocols. This document does not own agent runtime substrate, Sandbox participant continuity, agent supply, agent capability routing, protocol record schemas, channel-specific remote MCP interface behavior, Skill implementation, App API endpoints, storage schemas, or agent-private task graphs. The Internal Agent Runtime specification owns the role-agnostic bounded internal Agent runtime, while this document owns only the durable workflow mechanisms composed around it.
 
 `Agent Workflow` is the Core-owned mechanism layer for composing planned, bounded, reviewable, resumable worker-agent work.
 
@@ -34,7 +34,7 @@ Goal Mode is OpenKit's default workflow setup over those mechanisms: the person 
 ## Principles
 
 - Delegation is the default posture, precise collaboration is available on demand, and governance remains visible throughout.
-- Product surfaces should make work understandable without requiring users to understand AgentSessions, runtime handles, storage layout, or adapter internals.
+- Product surfaces should make work understandable without requiring users to understand Sandbox participants, runtime handles, storage layout, or adapter internals.
 - Product-facing terms such as task, job, goal, deliverable, review, redo, and refinement must map to their owning durable records instead of creating parallel truth.
 - The thread narrative and ordered Item history remain the user-visible source of truth even when surfaces group, summarize, or highlight work.
 - Quick reply, delegated work, long-running goals, grounded collaboration, and human attention must preserve the same Core backbone.
@@ -42,7 +42,7 @@ Goal Mode is OpenKit's default workflow setup over those mechanisms: the person 
 - Mechanisms come first, modes come second. Core should stabilize primitives that many workflows can reuse before treating one product mode as canonical.
 - Core owns workflow truth. Worker agents may execute work, and channels may operate the workflow, but durable workflow state belongs to Core.
 - Default setup is not a universal model. Goal Mode, one-step loops, Action Center projections, artifacts, and evidence bundles form the current recommended setup, not the definition of all agent workflows.
-- Keep the default backbone small. Use workspace, thread, turn, item, artifact, approval, and AgentSession records before promoting richer workflow objects.
+- Keep the default backbone small. Use workspace, thread, turn, item, artifact, approval, and Sandbox participant records before promoting richer workflow objects.
 - Move work forward in bounded, reviewable steps. A worker step should produce observable items, artifacts, evidence, pending human attention, or a terminal state before the next step begins.
 - Deliver the accepted worker request itself. A Turn-owned worker input must preserve the exact Coordinator-composed request; routing summaries, dashboard projections, context summaries, and checkpoints cannot substitute for that request or prove its delivery.
 - Keep human decisions explicit. Plan approval, user input, sensitive action approval, review, retry, refinement, acceptance, and stop decisions must be visible and auditable.
@@ -113,7 +113,7 @@ This document owns:
 This document does not own:
 
 - agent, runtime, turn assignment, and runtime lifecycle semantics, which belong to `runtime-model.md`
-- current AgentSession continuity, exact reconnect, interruption, and fresh-session fallback, which belong to `agent-session.md`
+- Worker continuity and replacement, which belong to `runtime-model.md`
 - agent catalogs, setup contracts, and profile supply, which belong to `agent-supply.md`
 - LLM, MCP, tool, network, credential, context, usage, and rate-limit supply for worker agents, which belongs to `mediation.md`
 - protocol schemas, commands, events, and lifecycle enum definitions, which belong to `protocol.md` and `communication.md`
@@ -145,7 +145,7 @@ Use existing records first:
 - item for observable history
 - artifact for durable outputs
 - approval request for human decisions
-- AgentSession for runtime continuity
+- the Thread report for runtime continuity
 
 The reusable mechanism flow is:
 
@@ -259,7 +259,7 @@ Future workflows may reuse these mechanisms only after an accepted specification
 
 User-defined workflow modes and workflow recipes should be promoted only after real workflows prove the need.
 
-Use thread, turn, item, artifact, approval, AgentSession, goal, review, and evidence records where they already express the workflow.
+Use thread, turn, item, artifact, approval, Sandbox participant, goal, review, and evidence records where they already express the workflow.
 
 Workflow mechanisms become stable protocol records only when App API projections cannot preserve ordering, recovery, audit, or interoperability semantics.
 
@@ -336,7 +336,7 @@ It may be useful before long-running continuation, handoff, retry, recovery, wor
 
 Context compaction must preserve traceability to the underlying thread items, artifacts, evidence, knowledge pages, source references, decisions, and checkpoints that justify the compacted context.
 
-When compaction captures runtime continuity, `agent-session.md` owns the session and resume boundary.
+When compaction captures runtime continuity, `runtime-model.md` owns the session and resume boundary.
 
 When compaction promotes reusable learning, `knowledge.md` owns the resulting knowledge proposal or knowledge update.
 
@@ -394,9 +394,9 @@ The canonical workflow state remains item-backed, objective-backed, approval-bac
 
 Conversation is the narrative and coordination layer. When a product surface knows the exact resource, revision or freshness point, location, candidate, or bounded value under discussion, it should preserve that grounding instead of forcing the user or agent to reconstruct it from prose.
 
-A conversation composer may let the user choose an applicable internal Core role, Agent supply and profile, logical model preference, and referenced Artifact or uploaded resource before submission. Those are product selections over their existing owners: the composer is not a provider router, runtime scheduler, attachment store, AgentSession picker, or workflow authority.
+A conversation composer may let the user choose an applicable internal Core role, Agent supply and profile, logical model preference, and referenced Artifact or uploaded resource before submission. Those are product selections over their existing owners: the composer is not a provider router, runtime scheduler, attachment store, Sandbox participant picker, or workflow authority.
 
-Choosing an existing worker continues only the Thread that owns that worker's current AgentSession. Choosing new bounded worker work enters Task Mode and creates a linked Task execution Thread under the existing handoff rules. A product may label that action `New Shard + Worker`, but `Shard` is not a Core concept, durable object, identifier, or lifecycle.
+Choosing an existing Worker continues the Thread that owns the current participant.
 
 Grounded interaction must flow through ordinary input, Steering Input, Review And Acceptance, Elicitation Gate, or Approval Gate. It must not create a global strong-interaction mode, universal Resource entity, universal Artifact model, or hidden feedback log.
 
@@ -406,7 +406,7 @@ Product terms such as compare, select, annotate, adjust, patch, accept, reject, 
 
 Product surfaces may show the selected Agent, current work status, product-safe runtime availability, and effective capability and Sandbox summaries when those details help users understand responsibility or risk.
 
-They offer two conversation actions: continue the current Thread or create a new Thread. AgentSession is hidden runtime continuity and MUST NOT appear as a picker, creation action, navigation object, identifier, history, or native handle.
+Users can continue the current Thread or create a Thread. Worker inventory can show participant state and Turn occupancy. Users cannot select a participant or a native handle to resume a conversation.
 
 Product surfaces must not expose raw adapter internals, process handles, provider payloads, secret-bearing diagnostics, or hidden Agent-private task graphs as normal user concepts.
 
@@ -466,8 +466,8 @@ An improvement proposal MUST cite the exact inputs that support it through their
 - Chat Mode MUST NOT hide worker execution; entry into Task Mode or Goal Mode MUST be explicit in Thread history.
 - Task Mode MUST remain bounded delegated work. Goal Mode MUST remain one durable outcome whose completion is a human decision.
 - Parallel worker activity MUST appear as linked execution narratives rather than several agents writing inside one Thread.
-- Product surfaces MUST express conversation continuity as continuing a Thread or creating a new Thread and MUST NOT expose AgentSession as a user-selectable conversation concept.
-- Conversation target and logical-model controls MUST remain independent product selections and MUST NOT expose or derive Provider routes, account slots, AgentSessions, Harnesses, Sandboxes, RuntimeTargets, or native processes.
+- Product surfaces MUST express conversation continuity as continuing a Thread or creating a new Thread and MUST NOT expose Sandbox participant as a user-selectable conversation concept.
+- Conversation target and logical-model controls MUST remain independent product selections and MUST NOT expose or derive Provider routes, account slots, Sandbox participants, Harnesses, Sandboxes, RuntimeTargets, or native processes.
 - A `New Shard + Worker` product action MUST project creation of a Task execution Thread and MUST NOT create a Shard record or parallel task lifecycle.
 - Once a workflow accepts an immutable execution request, that accepted record MUST own every task-specific worker-request fact. A coordinator, channel, caller payload, default, or mutable projection MUST NOT replace or reconstruct those accepted facts.
 - Human attention MUST use the four human-attention kinds without turning Action Center into a new authority.
@@ -501,7 +501,7 @@ An improvement proposal MUST cite the exact inputs that support it through their
 
 `runtime-model.md` explains agents, profiles, runtimes, turns, and runtime lifecycle.
 
-`agent-session.md` explains runtime continuity for initialized agent execution.
+`runtime-model.md` explains runtime continuity for initialized agent execution.
 
 `agent-supply.md` explains which agents, profiles, and setup contracts are available for a workflow.
 

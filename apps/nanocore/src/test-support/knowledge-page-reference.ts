@@ -112,7 +112,6 @@ export async function createPageReferenceFixture(
     turns: [],
     itemRevisions: [],
     artifacts: [],
-    agentSessions: [],
     turnEvents: [],
     notebookInitialization: {
       requestId: randomUUID(),

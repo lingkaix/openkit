@@ -5,6 +5,7 @@ import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { isMainThread } from 'node:worker_threads';
 import {
+  compareCodeUnits,
   ItemDeltaEventSchema,
   ItemSchema,
   PROTOCOL_VERSION,
@@ -94,6 +95,7 @@ import {
 import { assertServerTurnEventLineage } from './server-turn-event-lineage.js';
 import { serverWorkUnavailable } from './server-work-command.js';
 import { threadSegmentHistory, threadSegmentUsage } from './thread-segmentation.js';
+import { readMaterializationLaunch, readTurnSandboxRun } from './turn-launch-records.js';
 import type { WorkLifecycleOwner, WorkTurnLifecycleEdgeId } from './work-lifecycle-native.js';
 import {
   claimWorkspaceAgentTurn,
@@ -124,13 +126,10 @@ export function insertSkippedControlTurn(
 ): void {
   assertControlProductWriter(sqlite);
   const turn = decode('turn', record, owner);
-  if (turn.status !== 'completed' || turn.agentSessionId != null)
-    throw new ControlProductPreconditionError();
-  sqlite
-    .prepare(
-      'INSERT INTO control_turns (id,schema_version,revision,record_json,thread_id,agent_session_id,status) VALUES (?,1,1,?,?,NULL,?)'
-    )
-    .run(turn.id, turnRowJson(record), turn.threadId, 'Completed');
+  if (turn.status !== 'completed') throw new ControlProductPreconditionError();
+  drizzle(sqlite).run(
+    sql`INSERT INTO control_turns (id,schema_version,revision,record_json,thread_id,status) VALUES (${turn.id},1,1,${turnRowJson(record)},${turn.threadId},'Completed')`
+  );
 }
 
 /** Projects the Vault owner's proved affinity change onto the current exact Workspace Thread revision. */
@@ -251,7 +250,6 @@ const terminalFillableFields = new Set([
   'durationMs',
   'agentId',
   'agentProfileId',
-  'agentSessionId',
   'triggerSource',
   'configVersion',
 ]);
@@ -271,18 +269,12 @@ function checkReplacement(
   )
     throw new ControlProductPreconditionError();
   if (!before) return;
-  if ((kind === 'turn' || kind === 'agent-session') && contextInfluenceWasCleared(before, after))
+  if (kind === 'turn' && contextInfluenceWasCleared(before, after))
     throw new ControlProductPreconditionError();
   if (
     kind === 'turn' &&
     before.id !== terminalTurnId &&
     !['pending', 'running'].includes(String(before.status))
-  )
-    throw new ControlProductPreconditionError();
-  if (
-    kind === 'agent-session' &&
-    (before.status === 'closed' || before.status === 'failed') &&
-    after.status !== before.status
   )
     throw new ControlProductPreconditionError();
   const fixed =
@@ -299,9 +291,7 @@ function checkReplacement(
             'parentThreadId',
             'threadSource',
           ]
-        : kind === 'turn'
-          ? ['id', 'owner', 'threadId', 'triggerActor']
-          : ['id', 'workspaceId', 'agentId', 'createdAt'];
+        : ['id', 'owner', 'threadId', 'triggerActor'];
   if (
     kind === 'thread' &&
     (!isDeepStrictEqual(before.segmentation, after.segmentation) ||
@@ -315,25 +305,6 @@ function checkReplacement(
   )
     throw new ControlProductPreconditionError();
   if (fixed.some((key) => !isDeepStrictEqual(before[key], after[key])))
-    throw new ControlProductPreconditionError();
-  if (
-    (kind === 'turn' || kind === 'agent-session') &&
-    before.threadId !== null &&
-    before.threadId !== undefined &&
-    before.threadId !== after.threadId
-  )
-    throw new ControlProductPreconditionError();
-  if (
-    kind === 'turn' &&
-    before.agentSessionId != null &&
-    before.agentSessionId !== after.agentSessionId
-  )
-    throw new ControlProductPreconditionError();
-  if (
-    kind === 'agent-session' &&
-    before.retainedStorage != null &&
-    !isDeepStrictEqual(before.retainedStorage, after.retainedStorage)
-  )
     throw new ControlProductPreconditionError();
 }
 
@@ -457,11 +428,7 @@ export function assertRetainedMutation(
     ...row.record,
     ...patch,
   });
-  // The nullable Turn column also represents an omitted session on a person Turn.
-  const proposed =
-    mutation.kind === 'turn'
-      ? { ...mutation.record, agentSessionId: mutation.record.agentSessionId ?? null }
-      : mutation.record;
+  const proposed = mutation.record;
   if (!isDeepStrictEqual(proposed, expected)) throw new ControlProductPreconditionError();
 }
 
@@ -523,7 +490,10 @@ function applyProducts(
       if (!workspace) throw new ControlProductPreconditionError();
       // Independent Thread admissions derive their incidental parent touch inside the deciding transaction.
       const updatedAt = createdThreads.reduce(
-        (latest, thread) => (String(thread.createdAt) > latest ? String(thread.createdAt) : latest),
+        (latest, thread) =>
+          compareCodeUnits(String(thread.createdAt), latest) > 0
+            ? String(thread.createdAt)
+            : latest,
         String(workspace.record.updatedAt)
       );
       mutations = [
@@ -544,7 +514,7 @@ function applyProducts(
     !['pending', 'running'].includes(String(terminalBefore.record.status));
   let finalizeTurn: (() => void) | undefined;
   const seen = new Set<string>();
-  for (const kind of ['workspace', 'thread', 'agent-session', 'turn'] as const) {
+  for (const kind of ['workspace', 'thread', 'turn'] as const) {
     for (const input of mutations.filter((value) => value.kind === kind)) {
       const record = decode(kind, input.record, owner);
       const id = record.id as string;
@@ -718,17 +688,10 @@ function applyProducts(
           columns.agent_scopes_json = JSON.stringify({ [key]: fact });
         }
       }
-      if (kind === 'agent-session') {
-        columns.workspace_id = record.workspaceId as string;
-        columns.thread_id = record.threadId as string | null;
-        columns.status = record.status as string;
-      }
       if (kind === 'turn') {
         const threadId = record.threadId as string;
         const status = record.status as string;
-        const agentSessionId = (record.agentSessionId as string | null) ?? null;
         columns.thread_id = threadId;
-        columns.agent_session_id = agentSessionId;
         for (const key of [
           'cancel_reason',
           'abort_deadline_at',
@@ -802,7 +765,6 @@ function applyProducts(
               threadId,
               turnId: id,
               expectedTurnRevision: input.expectedRevision,
-              agentSessionId,
               recordOverride: replacement,
               liveAuthority: true,
               timestamp: String(record.completedAt ?? record.startedAt ?? new Date().toISOString()),
@@ -842,9 +804,7 @@ function applyProducts(
         const update =
           kind === 'thread'
             ? `UPDATE control_threads SET ${assignments} WHERE id=? AND revision=?`
-            : kind === 'turn'
-              ? `UPDATE control_turns SET ${assignments} WHERE id=? AND revision=?`
-              : `UPDATE control_agent_sessions SET ${assignments} WHERE id=? AND revision=?`;
+            : `UPDATE control_turns SET ${assignments} WHERE id=? AND revision=?`;
         const result = sqlite
           .prepare(update)
           .run(...names.map((name) => columns[name]!), id, input.expectedRevision);
@@ -856,9 +816,7 @@ function applyProducts(
         const insert =
           kind === 'thread'
             ? `INSERT INTO control_threads (${fields}) VALUES (${values})`
-            : kind === 'turn'
-              ? `INSERT INTO control_turns (${fields}) VALUES (${values})`
-              : `INSERT INTO control_agent_sessions (${fields}) VALUES (${values})`;
+            : `INSERT INTO control_turns (${fields}) VALUES (${values})`;
         sqlite.prepare(insert).run(...Object.values(columns));
       }
     }
@@ -916,24 +874,7 @@ function applyProducts(
           thread.record.status !== 'active')
       )
         throw new ControlProductPreconditionError();
-      if (record.agentSessionId != null) {
-        const session = readProduct(
-          sqlite,
-          owner,
-          'agent-session',
-          record.agentSessionId as string
-        );
-        if (!turnHeadSessionAdmits(session?.record, record, record.id === terminalTurnId))
-          throw new ControlProductPreconditionError();
-      }
     }
-    if (
-      input.kind === 'agent-session' &&
-      (record.status === 'closed' || record.status === 'failed') &&
-      drizzle(sqlite).get(sql`SELECT 1 FROM control_turns WHERE agent_session_id=${record.id}
-          AND status IN ('Queued', 'Running', 'Waiting', 'Cancelling')`)
-    )
-      throw new ControlProductPreconditionError();
   }
   // Cross-kind input order is not authority: all referenced Items must exist in the completed local tuple.
   for (const entry of entries) {
@@ -2371,7 +2312,6 @@ export function applyControlPublication(
       .map((entry) => entry.id),
   ];
   let newCompletion = false;
-  const sessionProjections = new Map<string, ReturnType<typeof readProduct>>();
   for (const entry of proof.entries) {
     if (entry.input.kind !== 'event') continue;
     if (input.category !== 'already-decided-publication')
@@ -2434,38 +2374,12 @@ export function applyControlPublication(
         if (proof.hasCompletion || newCompletion) throw new ControlProductPreconditionError();
         newCompletion = true;
       }
-    } else if (
-      data.type === 'agent-session-updated' &&
-      data.agentSession &&
-      typeof data.agentSession === 'object'
-    ) {
-      const snapshot = data.agentSession as Record<string, unknown>;
-      const session = readProduct(db.sqlite, proof.owner, 'agent-session', String(snapshot.id));
-      if (
-        proof.owner.kind !== 'workspace' ||
-        !session ||
-        session.record.workspaceId !== proof.owner.workspaceId ||
-        session.record.threadId !== turn.record.threadId ||
-        !isDeepStrictEqual(
-          StoredEventV1Schema.parse({
-            ...(preparedPayloads.get(entry) as object),
-            data: { ...data, agentSession: session.record },
-          }).data,
-          data
-        )
-      )
-        throw new ControlProductPreconditionError();
-      sessionProjections.set(String(snapshot.id), session);
     } else throw new ControlProductPreconditionError();
     writes.push(entry);
   }
   if (input.category !== 'display-projection-refresh')
     applyProducts(db.sqlite, proof.owner, [], writes, input.turnId, workOwner);
   else for (const entry of writes) appendProductEntry(db.sqlite, entry, workOwner);
-  // Session notifications publish the actual same-Thread native projection and cannot move it through a trigger.
-  for (const [id, session] of sessionProjections)
-    if (!isDeepStrictEqual(readProduct(db.sqlite, proof.owner, 'agent-session', id), session))
-      throw new ControlProductPreconditionError();
   // The decided tuple must still name the verified bytes after every local SQL effect.
   const written = new Set(
     writes.filter((entry) => entry.input.kind === 'item').map((entry) => entry.id)
@@ -2583,26 +2497,6 @@ function terminalSnapshotFieldMatches(
   return (
     isDeepStrictEqual(actual, expected) ||
     (sealedTurn !== undefined && terminalFillableFields.has(field) && actual == null)
-  );
-}
-
-/**
- * The Session rule of a Turn head mutation: a Turn that names an AgentSession needs that Session
- * in the Turn's own Thread, and open unless this mutation seals the Turn's terminal.
- *
- * @param session Retained AgentSession record the Turn names, if any.
- * @param turn Turn head record being written.
- * @param sealing Whether this mutation seals that Turn's terminal.
- */
-export function turnHeadSessionAdmits(
-  session: { readonly threadId?: unknown; readonly status?: unknown } | undefined,
-  turn: { readonly threadId?: unknown },
-  sealing: boolean
-): boolean {
-  return (
-    session !== undefined &&
-    session.threadId === turn.threadId &&
-    (sealing || (session.status !== 'closed' && session.status !== 'failed'))
   );
 }
 
@@ -2956,7 +2850,7 @@ export async function prepareControlTerminal(
       row.workspace_id !== input.owner.workspaceId ||
       row.thread_id !== turn.threadId ||
       row.turn_id !== turn.id ||
-      row.agent_session_id !== (turn.agentSessionId ?? null) ||
+      row.agent_session_id !== evidenceLaunch(db, input) ||
       z
         .array(z.string())
         .parse(JSON.parse(String(row.required_features_json)))
@@ -3139,6 +3033,28 @@ function readTerminalExecutionSnapshot(
   };
 }
 
+/** A pre-T1 failure can only publish evidence for its own launch checkpoint. */
+function evidenceLaunch(db: CoreDb | WorkspaceDb, input: ControlTerminalTransition) {
+  if (input.owner.kind !== 'workspace' || db.scope !== 'workspace') return null;
+  const turn = input.turn.record;
+  const scope = {
+    workspaceId: input.owner.workspaceId,
+    threadId: String(turn.threadId),
+    turnId: String(turn.id),
+  };
+  const current = readTurnSandboxRun(db.sqlite, scope);
+  if (current) return current.launch.launchId;
+  const journal = readMaterializationLaunch(db.sqlite, scope.turnId);
+  if (journal) return journal;
+  if (turn.status !== 'failed' && turn.status !== 'interrupted' && turn.status !== 'cancelled')
+    return null;
+  return (
+    drizzle(db.sqlite).get<{ id: string | null }>(
+      sql`SELECT worker_session_id AS id FROM worker_turn_checkpoints WHERE workspace_id=${scope.workspaceId} AND thread_id=${scope.threadId} AND turn_id=${scope.turnId}`
+    )?.id ?? null
+  );
+}
+
 /** Ends only the actual terminal-publication step and preserves the already-admitted cleanup intent and exclusion. */
 function applyTerminalExecution(
   db: CoreDb | WorkspaceDb,
@@ -3162,7 +3078,7 @@ function applyTerminalExecution(
       }[])
     : [];
   if (!execution) {
-    if (roots.length || turn.agentSessionId != null) throw new ControlProductPreconditionError();
+    if (roots.length) throw new ControlProductPreconditionError();
     return null;
   }
   const root = roots.find((row) => row.id === execution.executionId);
@@ -3398,7 +3314,6 @@ export function applyControlTerminal(
       !previous &&
       turn.status === 'completed' &&
       turn.agentId == null &&
-      turn.agentSessionId == null &&
       input.owner.kind === 'workspace' &&
       closeout?.action === 'closeout' &&
       closeout.workspaceId === input.owner.workspaceId &&
@@ -3433,7 +3348,7 @@ export function applyControlTerminal(
       record.workspaceId !== input.owner.workspaceId ||
       record.threadId !== turn.threadId ||
       record.turnId !== turn.id ||
-      record.agentSessionId !== (turn.agentSessionId ?? null) ||
+      record.agentSessionId !== evidenceLaunch(db, input) ||
       record.requiredFeatures.some(
         (feature) => !['runtime.evidence.v1', 'worker.runtime-provenance.v1'].includes(feature)
       )

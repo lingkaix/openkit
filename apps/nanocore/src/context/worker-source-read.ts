@@ -23,6 +23,7 @@ import type { FileStorageAdmission } from '../storage/artifacts/file-admission.j
 import type { CoreDb, WorkspaceDb } from '../storage/db.js';
 import { resolveDataRootPath } from '../storage/fs-layout.js';
 import { requireNanoHostObservation } from '../storage/nanohost-observation.js';
+import { launchForTurn } from '../storage/turn-launch-records.js';
 import {
   getWorkspaceMaterial,
   getWorkspaceMaterialRevision,
@@ -97,7 +98,7 @@ export async function resolveCurrentWorkerSource(
       turn.status !== 'running' ||
       workspaceIdForOwner(turn.owner) !== scope.workspaceId ||
       turn.threadId !== scope.threadId ||
-      turn.agentSessionId !== scope.agentSessionId ||
+      launchForTurn(input.workspaceDb.sqlite, turn) !== scope.agentSessionId ||
       turn.agentId !== input.environmentPackage.agent.agentId ||
       !currentSchedulerAdmissionWorkspaceAuthority(input.coreDb, admission, 'thread.read', true) ||
       requireNanoHostObservation(input.coreDb, (sqlite) =>

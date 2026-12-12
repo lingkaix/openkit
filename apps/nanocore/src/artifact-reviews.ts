@@ -59,6 +59,7 @@ import type { WorkspaceDb } from './storage/db.js';
 import { isActiveWorkspaceGeneration, resolveDataRootPath } from './storage/fs-layout.js';
 import { projectTurnEventRequestId } from './storage/retained-work-events-v1.js';
 import type { artifactReviews } from './storage/schema/artifact-reviews.js';
+import { readTurnSandboxRun } from './storage/turn-launch-records.js';
 import { nativeProductScope } from './storage/workspace-file-records.js';
 import {
   assertWorkspaceMaterialRange,
@@ -1382,7 +1383,11 @@ export function applyControlReviewCommand(
     if (
       !turn ||
       turn.record.threadId !== artifact.origin.threadId ||
-      turn.record.agentSessionId !== input.agentSessionId ||
+      !readTurnSandboxRun(db.sqlite, {
+        workspaceId: db.workspaceId,
+        threadId: artifact.origin.threadId,
+        turnId: artifact.origin.turnId,
+      }) ||
       turn.record.agentId !== input.agentId
     )
       throw reviewError('stale', 'The producing Turn authority is unavailable.');

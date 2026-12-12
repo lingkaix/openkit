@@ -21,7 +21,7 @@ export function recurringCanonicalTurnPublicationIssue(
     turn.agentId !== entry.requestedAgentId ||
     !isDeepStrictEqual(turn.triggerActor, entry.triggerActor) ||
     (entry.reasoningEffort !== undefined && turn.reasoningEffort !== entry.reasoningEffort) ||
-    (entry.status === 'queued' && (turn.status !== 'pending' || turn.agentSessionId))
+    (entry.status === 'queued' && turn.status !== 'pending')
   )
     return 'turn_contradictory';
   return null;

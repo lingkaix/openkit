@@ -37,6 +37,7 @@ import { commandInputHash } from '../storage/control-store-input.js';
 import { readProduct } from '../storage/control-store-product-records.js';
 import type { CoreDb, WorkspaceDb } from '../storage/db.js';
 import { acceptedOccurrence } from '../storage/recurring-records.js';
+import { launchForTurn } from '../storage/turn-launch-records.js';
 import { readAdmittedTaskForTurn } from '../storage/workspace-task-native.js';
 import { requireAgentEnvironmentPackageSnapshot } from './aep-snapshot-ledger.js';
 import {
@@ -504,7 +505,7 @@ export function readGoalTaskPolicyContext(input: {
       attempt.backendId !== admission.backendId ||
       (isSealedTurnTerminal(turn.status) && attempt.disposition !== 'accepted') ||
       (attempt.phase === 'closed' && attempt.disposition === 'not_accepted') ||
-      turn.agentSessionId !== scope.agentSessionId ||
+      launchForTurn(db.sqlite, turn) !== scope.agentSessionId ||
       turn.agentId !== admission.requestedAgentId ||
       !isDeepStrictEqual(turn.triggerActor, admission.triggerActor) ||
       initiatingItem.id !== initiatingItemId ||
@@ -541,7 +542,7 @@ export function readGoalTaskPolicyContext(input: {
   const originalAttempts = listSchedulerExecutionAttemptsForTurn(coreDb, original).filter(
     (attempt) =>
       attempt.queueEntryId === original.queueEntryId &&
-      attempt.agentSessionId === originalTurn.agentSessionId &&
+      attempt.agentSessionId === launchForTurn(db.sqlite, originalTurn) &&
       attempt.inputRef
   );
   const originalAttempt = originalAttempts[0];

@@ -55,6 +55,7 @@ import {
   storageReceipt,
   storageRequestId,
 } from '../storage/storage-owner.js';
+import { readMaterializationLaunch, readTurnSandboxRun } from '../storage/turn-launch-records.js';
 import type { SchedulerExecutionAttemptRecord } from './execution-attempts.js';
 import {
   CoreIdleDeleteReceiptSchema,
@@ -728,11 +729,25 @@ export function applyControlExecutionJournal(
   const workId = 'execution' in input ? input.execution.workId : readRoot(db, ref).workId;
   if (ref.owner.kind !== 'workspace' || ref.owner.workspaceId !== db.workspaceId)
     throw new Error('Workspace execution owner conflicts.');
-  const turn = db.db.get<{ record_json: string; agentSessionId: string | null }>(
-    sql`SELECT record_json, agent_session_id AS agentSessionId FROM control_turns WHERE id=${workId}`
+  const turn = db.db.get<{ record_json: string; thread_id: string }>(
+    sql`SELECT record_json, thread_id FROM control_turns WHERE id=${workId}`
   );
   if (!turn) throw new Error('Workspace execution requires its admitted Turn.');
-  const record = { owner: JSON.parse(turn.record_json).owner, agentSessionId: turn.agentSessionId };
+  // Materialization precedes T1. The first intent is checked against the Core attempt by the writer.
+  const run = readTurnSandboxRun(db.sqlite, {
+    workspaceId: db.workspaceId,
+    threadId: turn.thread_id,
+    turnId: workId,
+  });
+  const record = {
+    owner: JSON.parse(turn.record_json).owner,
+    agentSessionId:
+      run?.launch.launchId ??
+      readMaterializationLaunch(db.sqlite, workId) ??
+      ('execution' in input && input.control.kind === 'materialize'
+        ? input.control.authorityRefs[1]
+        : null),
+  };
   if (!isDeepStrictEqual(record.owner, ref.owner) || !record.agentSessionId)
     throw new Error('Workspace execution requires its actual Worker binding.');
   const roots = db.sqlite

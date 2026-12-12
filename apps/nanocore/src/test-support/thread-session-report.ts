@@ -12,7 +12,7 @@ export function admitTestThreadRun(
   threadId: string,
   turnId: string,
   agentSessionId: string,
-  launch?: {
+  launch: {
     environmentPackageSnapshotId: string;
     retainedStorage: { storageRef: string; workSlotRef: string; attachmentGeneration: number };
   }
@@ -37,17 +37,9 @@ export function admitTestThreadRun(
     deadlineAt: '2099-01-01T00:00:00.000Z',
     kind: 'join' as const,
   };
-  const session =
-    launch ??
-    JSON.parse(
-      db.sqlite
-        .prepare('SELECT record_json FROM control_agent_sessions WHERE id=?')
-        .pluck()
-        .get(agentSessionId) as string
-    );
+  const session = launch;
   const admitted = admitTurnWithThreadBindingInTransaction(db.sqlite, {
     ...reservation,
-    agentSessionId,
     launch: {
       launchId: agentSessionId,
       packageSnapshotId: session.environmentPackageSnapshotId,

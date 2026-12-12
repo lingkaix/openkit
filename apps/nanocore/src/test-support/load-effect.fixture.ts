@@ -188,18 +188,7 @@ export async function createMeasurementEffectFixture(input: {
           workspaceMcpServerCatalog: catalog,
           workspaceRoots: [],
         });
-        await input.store.createAgentSession({
-          id: aep.scope.agentSessionId,
-          agentId: setup.manifest.id,
-          workspaceId,
-          threadId: thread.id,
-          status: 'busy',
-          message: null,
-          createdAt: turn.startedAt!,
-          updatedAt: turn.startedAt!,
-        });
         await input.store.updateTurn(turn.id, {
-          agentSessionId: aep.scope.agentSessionId,
           status: 'running',
         });
         const queueEntryId = randomUUID();

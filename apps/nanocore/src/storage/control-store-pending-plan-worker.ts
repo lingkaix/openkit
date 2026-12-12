@@ -583,8 +583,7 @@ function assertPendingTerminalEffects(
     terminal.reap?.reason !== 'completed' ||
     terminal.reap.inferredBy !==
       (paired ? 'native-terminal-publication' : 'pending-request-publication') ||
-    terminal.turn.record.agentId ||
-    terminal.turn.record.agentSessionId
+    terminal.turn.record.agentId
   )
     throw new ControlProductPreconditionError();
   if (current) {
@@ -612,7 +611,6 @@ function assertPendingTerminalEffects(
       threadId: terminal.turn.record.threadId,
       triggerActor: pendingRequestSystemActor(archive ? closeout.actor.id : null),
       agentId: null,
-      agentSessionId: null,
       configVersion: null,
       error: null,
       items: [],
@@ -706,8 +704,7 @@ function assertPendingTerminalEffects(
       !current ||
       !records.length ||
       current.record.threadId !== terminal.turn.record.threadId ||
-      current.record.agentId ||
-      current.record.agentSessionId
+      current.record.agentId
     )
       throw new ControlProductPreconditionError();
     expected = renderPendingOutcomeItems(

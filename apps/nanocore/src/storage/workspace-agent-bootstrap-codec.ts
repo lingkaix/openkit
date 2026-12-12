@@ -14,7 +14,6 @@ export const WorkspaceAgentBootstrapSchema = z
     fileIdentity: z.string().regex(/^\d+:\d+$/),
     workspace: record,
     threads: z.array(record),
-    sessions: z.array(record),
     turns: z.array(record),
     scopes: z
       .array(

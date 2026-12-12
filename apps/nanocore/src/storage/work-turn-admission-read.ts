@@ -53,9 +53,10 @@ export function readQueuedSandboxTurn(
 
 /** Uses the Turn reader already admitted before dispatch. */
 export function readPublishedTurnRun(
-  path: string,
+  path: string | Database.Database,
   address: { workspaceId: string; threadId: string; turnId: string }
 ) {
+  if (typeof path !== 'string') return readTurnSandboxRun(path, address);
   const handle = getWorkspaceProductReadHandle(path, {
     kind: 'workspace',
     workspaceId: address.workspaceId,

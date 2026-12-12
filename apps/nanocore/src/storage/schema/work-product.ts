@@ -1,4 +1,3 @@
-import { CURRENT_AGENT_SESSION_STATUSES } from '@openkit/protocol';
 import { sql } from 'drizzle-orm';
 import {
   check,
@@ -46,32 +45,6 @@ export const controlThreads = sqliteTable(
   (table) => [index('control_threads_workspace_idx').on(table.workspaceId, table.id)]
 );
 
-/** Existing AgentSession admission facts, including the explicitly NanoHost-specific retained representation. */
-export const controlAgentSessions = sqliteTable(
-  'control_agent_sessions',
-  {
-    id: text('id').primaryKey().notNull(),
-    workspaceId: text('workspace_id')
-      .notNull()
-      .references(() => controlWorkspaces.id),
-    threadId: text('thread_id')
-      .notNull()
-      .references(() => controlThreads.id),
-    status: text('status').notNull(),
-    ...metadata(),
-  },
-  (table) => [
-    uniqueIndex('control_agent_sessions_current_thread_idx')
-      .on(table.threadId)
-      // SQLite index DDL requires literals. These values are fixed protocol constants.
-      .where(
-        sql`${table.threadId} IS NOT NULL AND ${table.status} IN (${sql.raw(
-          [...CURRENT_AGENT_SESSION_STATUSES].map((status) => `'${status}'`).join(', ')
-        )})`
-      ),
-  ]
-);
-
 /** Turn metadata and native single-flight constraints; payload bytes remain immutable content. */
 export const controlTurns = sqliteTable(
   'control_turns',
@@ -80,7 +53,6 @@ export const controlTurns = sqliteTable(
     threadId: text('thread_id')
       .notNull()
       .references(() => controlThreads.id),
-    agentSessionId: text('agent_session_id').references(() => controlAgentSessions.id),
     /** Immutable native admission order; assigned by the native insertion trigger in the covering transaction. */
     admissionOrder: integer('admission_order').notNull().default(0),
     /** Derived rank among retained admissions of this Thread; not the immutable global key. */
@@ -112,11 +84,6 @@ export const controlTurns = sqliteTable(
     uniqueIndex('control_turns_active_thread_idx')
       .on(table.threadId)
       .where(sql`${table.status} IN ('Queued', 'Running', 'Waiting', 'Cancelling')`),
-    uniqueIndex('control_turns_active_session_idx')
-      .on(table.agentSessionId)
-      .where(
-        sql`${table.status} IN ('Queued', 'Running', 'Waiting', 'Cancelling') AND ${table.agentSessionId} IS NOT NULL`
-      ),
   ]
 );
 

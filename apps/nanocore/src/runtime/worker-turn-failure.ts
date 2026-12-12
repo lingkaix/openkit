@@ -5,6 +5,7 @@ import {
   workspaceIdForOwner,
   writeRetainedV1,
 } from '@openkit/protocol';
+import { sql } from 'drizzle-orm';
 
 import type { FsStore, TerminalTurnPublication } from '../lib/store.js';
 import { ControlStoreWorkerError } from '../storage/control-store-worker-error.js';
@@ -106,11 +107,6 @@ export async function rejectAfterWorkerJournal(
 export interface TerminalizeGovernedWorkerTurnInput {
   /** AgentSession created for the worker, when its write completed. */
   readonly agentSessionId: string | null;
-  /**
-   * Whether the backend still holds this AgentSession's reusable runtime binding after closeout.
-   * A retained AgentSession returns to `idle` for its next Turn instead of becoming terminal.
-   */
-  readonly agentSessionRetained?: boolean;
   /** Canonical terminal completion timestamp. */
   readonly completedAt: string;
   /** Stable product diagnostic code. */
@@ -206,77 +202,6 @@ export async function terminalizeGovernedWorkerTurn(
   } as const;
   let terminalTurn = initialTurn;
 
-  const terminalSessionStatus = input.agentSessionRetained
-    ? 'idle'
-    : input.outcome === 'cancelled'
-      ? 'interrupted'
-      : input.outcome;
-  const terminalSessionMessage = input.agentSessionRetained ? null : message;
-  let terminalSession = input.agentSessionId
-    ? readAgentSession(input.store, input.agentSessionId)
-    : null;
-  const composeSession = Boolean(
-    input.store.getDataRoot() &&
-      input.agentSessionId &&
-      initialTurn.agentSessionId === input.agentSessionId &&
-      !isSealedTurnTerminal(initialTurn.status)
-  );
-  let terminalSessionPublication: TerminalTurnPublication['agentSession'];
-  if (
-    input.agentSessionId &&
-    terminalSession &&
-    (terminalSession.status !== terminalSessionStatus ||
-      terminalSession.message !== terminalSessionMessage)
-  ) {
-    try {
-      const projection: NonNullable<TerminalTurnPublication['agentSession']> = {
-        id: input.agentSessionId,
-        message: terminalSessionMessage,
-        status: terminalSessionStatus,
-        updatedAt: completedAt,
-      };
-      if (composeSession) {
-        terminalSessionPublication = projection;
-        terminalSession = { ...terminalSession, ...projection };
-      } else {
-        const { id: _id, ...patch } = projection;
-        terminalSession = await input.store.updateAgentSession(input.agentSessionId, patch);
-      }
-    } catch (error) {
-      errors.push(error);
-      terminalSession = readAgentSession(input.store, input.agentSessionId);
-    }
-  }
-
-  const events = input.store.getTurnEvents(input.turnId);
-  const sessionEventExists = Boolean(
-    input.agentSessionId &&
-      terminalSession?.status === terminalSessionStatus &&
-      events.some(
-        (event) =>
-          event.event === 'agent.session.updated' &&
-          event.data.type === 'agent-session-updated' &&
-          event.data.agentSession.id === input.agentSessionId &&
-          event.data.agentSession.status === terminalSessionStatus
-      )
-  );
-  if (terminalSession?.status === terminalSessionStatus && !sessionEventExists && !composeSession) {
-    try {
-      notifications.push(
-        await input.store.publishSettledTurnEvent(input.turnId, {
-          data: { agentSession: terminalSession, type: 'agent-session-updated' },
-          event: 'agent.session.updated',
-          requestId: input.requestId,
-          threadId: terminalTurn.threadId,
-          turnId: terminalTurn.id,
-          workspaceId: workspaceIdForOwner(terminalTurn.owner),
-        })
-      );
-    } catch (error) {
-      errors.push(error);
-    }
-  }
-
   const terminalEventExists = input.store
     .getTurnEvents(input.turnId)
     .some((event) => event.event === 'turn.completed' && event.data.type === 'turn-completed');
@@ -289,37 +214,9 @@ export async function terminalizeGovernedWorkerTurn(
       terminalTurn = await input.store.completeTurn(input.turnId, turnPatch, {
         ...(await readTerminalPublication(input, terminalTurn)),
         ...(input.command ? { command: input.command } : {}),
-        ...(terminalSessionPublication && terminalSession
-          ? {
-              agentSession: terminalSessionPublication,
-              precedingEvents: [
-                ...(input.publication?.precedingEvents ?? []),
-                {
-                  data: { agentSession: terminalSession, type: 'agent-session-updated' as const },
-                  event: 'agent.session.updated' as const,
-                  requestId: input.requestId,
-                  threadId: terminalTurn.threadId,
-                  turnId: terminalTurn.id,
-                  workspaceId: workspaceIdForOwner(terminalTurn.owner),
-                },
-              ],
-            }
-          : {}),
         requestId: input.requestId,
         stopReason: input.outcome === 'failed' ? 'error' : 'aborted',
       });
-      if (terminalSessionPublication) {
-        const event = input.store
-          .getTurnEvents(input.turnId)
-          .findLast(
-            (entry) =>
-              entry.data.type === 'agent-session-updated' &&
-              entry.data.agentSession.id === terminalSessionPublication.id &&
-              entry.data.agentSession.status === terminalSessionPublication.status
-          );
-        if (event)
-          notifications.push(await input.store.publishSettledTurnEvent(input.turnId, event));
-      }
       if (!terminalEventExists) {
         const event = input.store
           .getTurnEvents(input.turnId)
@@ -370,48 +267,6 @@ async function reconcileCompletedTurn(
   const errors: unknown[] = [];
   const notifications: Array<Awaited<ReturnType<FsStore['persistTurnEvent']>>> = [];
   let completedTurn = currentTurn;
-  let idleSession = input.agentSessionId
-    ? readAgentSession(input.store, input.agentSessionId)
-    : null;
-  if (input.agentSessionId && idleSession && idleSession.status !== 'idle') {
-    try {
-      idleSession = await input.store.updateAgentSession(input.agentSessionId, {
-        message: null,
-        status: 'idle',
-        updatedAt: authoritativeTurn.completedAt ?? input.completedAt,
-      });
-    } catch (error) {
-      errors.push(error);
-      idleSession = readAgentSession(input.store, input.agentSessionId);
-    }
-  }
-
-  const events = input.store.getTurnEvents(input.turnId);
-  if (
-    idleSession?.status === 'idle' &&
-    !events.some(
-      (event) =>
-        event.event === 'agent.session.updated' &&
-        event.data.type === 'agent-session-updated' &&
-        event.data.agentSession.id === input.agentSessionId &&
-        event.data.agentSession.status === 'idle'
-    )
-  ) {
-    try {
-      notifications.push(
-        await input.store.publishSettledTurnEvent(input.turnId, {
-          data: { agentSession: idleSession, type: 'agent-session-updated' },
-          event: 'agent.session.updated',
-          requestId: input.requestId,
-          threadId: completedTurn.threadId,
-          turnId: completedTurn.id,
-          workspaceId: workspaceIdForOwner(completedTurn.owner),
-        })
-      );
-    } catch (error) {
-      errors.push(error);
-    }
-  }
   const terminalEventExists = input.store
     .getTurnEvents(input.turnId)
     .some(
@@ -481,21 +336,6 @@ function readTurn(store: FsStore, turnId: string): ReturnType<FsStore['getTurnBy
     return store.getTurnById(turnId);
   } catch (error) {
     if (error instanceof Error && error.message === `Turn not found: ${turnId}`) {
-      return null;
-    }
-    throw error;
-  }
-}
-
-/** Reads one optional AgentSession without treating an absent setup write as corruption. */
-function readAgentSession(
-  store: FsStore,
-  agentSessionId: string
-): ReturnType<FsStore['getAgentSession']> | null {
-  try {
-    return store.getAgentSession(agentSessionId);
-  } catch (error) {
-    if (error instanceof Error && error.message === `AgentSession not found: ${agentSessionId}`) {
       return null;
     }
     throw error;
@@ -663,9 +503,11 @@ async function readTerminalPublication(
 ): Promise<TerminalTurnPublication | undefined> {
   if (input.publication) return input.publication;
   const dataRoot = input.store.getDataRoot();
-  if (!turn.agentSessionId || !dataRoot) return undefined;
+  if (!dataRoot || (!input.agentSessionId && !input.attemptId)) return undefined;
   const workspaceDb = openAdmittedWorkspaceReadDb(dataRoot, workspaceIdForOwner(turn.owner));
   try {
+    if (!workspaceDb.db.get(sql`SELECT 1 FROM control_executions WHERE work_id=${input.turnId}`))
+      return undefined;
     return await workerTurnTerminalPublication(
       workspaceDb,
       input.turnId,

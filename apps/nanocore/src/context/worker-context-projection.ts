@@ -1,4 +1,5 @@
 import { assertCanonicalDirectory } from '@openkit/storage';
+import { launchForTurn } from '../storage/turn-launch-records.js';
 /** A contradictory ordinary Context Package projection remains inspect-only. */
 export class WorkerContextProjectionError extends Error {
   public readonly code = 'recovery_required';
@@ -271,7 +272,8 @@ function* readVerifiedThreadWorkerContextTracesWithOwners(
   if (
     turns.some(
       (turn) =>
-        turn.agentSessionId != null && !turnsWithTrace.some((candidate) => candidate.id === turn.id)
+        launchForTurn(input.workspaceDb.sqlite, turn) != null &&
+        !turnsWithTrace.some((candidate) => candidate.id === turn.id)
     ) ||
     admitted.some((entry) => !turnsWithTrace.some((turn) => turn.id === entry.turnId))
   ) {

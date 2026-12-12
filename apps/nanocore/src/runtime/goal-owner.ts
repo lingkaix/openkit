@@ -427,7 +427,6 @@ function coordinatorTurn(
     workspaceIdForOwner(turn.owner) !== goal.workspaceId ||
     turn.threadId !== goal.threadId ||
     turn.agentId !== 'goal-coordinator' ||
-    turn.agentSessionId ||
     turn.status !== 'running' ||
     context.actor.userId !== goal.responsibleUserId
   )
@@ -1739,7 +1738,6 @@ export function applyControlGoalCommand(
       admitted.turnId !== input.context.assistantHandoff.originTurnId ||
       admitted.sourceHash !== input.context.assistantHandoff.sourceHash ||
       source.threadId !== input.context.assistantHandoff.originThreadId ||
-      source.agentSessionId ||
       source.agentId !== 'quick-chat' ||
       source.triggerActor.id !== input.context.actor.userId ||
       !input.context.assistantHandoff.sourceHash
@@ -2078,7 +2076,6 @@ export async function executeGoalOperation<K extends GoalOperationId>(
       if (
         source.owner.kind !== 'workspace' ||
         source.threadId !== context.assistantHandoff.originThreadId ||
-        source.agentSessionId ||
         source.agentId !== 'quick-chat' ||
         source.triggerActor.id !== context.actor.userId ||
         !context.assistantHandoff.sourceHash

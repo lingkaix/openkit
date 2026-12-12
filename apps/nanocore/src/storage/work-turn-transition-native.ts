@@ -84,7 +84,6 @@ export function transitionTurnLifecycleInTransaction(
     readonly expectedTurnRevision: number;
     readonly liveAuthority: boolean;
     readonly publicStatus?: 'cancelled' | 'interrupted';
-    readonly agentSessionId?: string | null;
     readonly recordOverride?: Record<string, unknown>;
     readonly terminalReason?: string;
     readonly timestamp: string;
@@ -189,7 +188,6 @@ export function transitionTurnLifecycleInTransaction(
         .update(controlTurns)
         .set({
           status: state,
-          ...(input.agentSessionId === undefined ? {} : { agentSessionId: input.agentSessionId }),
           revision: nextRevision,
           recordJson: turnRowJson(nextRecord),
         })

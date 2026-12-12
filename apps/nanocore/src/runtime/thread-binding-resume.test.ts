@@ -46,21 +46,8 @@ it('D20 follows the reporting run across tied and reversed clocks and ignores a 
       workSlotRef: key,
       attachmentGeneration: 1,
     };
-    await store.createAgentSession({
-      id,
-      workspaceId,
-      threadId,
-      agentId,
-      status: 'ready',
-      message: null,
-      createdAt,
-      updatedAt: createdAt,
-      nativeHandleDigest: digest,
-      retainedStorage: storage,
-    });
     const turn = await store.createTurn(workspaceId, threadId, 'Run', actor, null, {
       status: 'pending',
-      agentSessionId: id,
       agentId,
       agentAdmission: { threadId, scopeKind: 'chat', scopeRef: threadId, originalKey: key },
     });
@@ -77,27 +64,28 @@ it('D20 follows the reporting run across tied and reversed clocks and ignores a 
       workspaceRoots: [],
     });
     await recordAgentEnvironmentPackageSnapshot(db, { environmentPackage, createdAt });
-    await store.updateAgentSession(id, {
-      environmentPackageSnapshotId: environmentPackage.snapshotId,
-    });
-    return { id, storage, ...admitTestThreadRun(db, threadId, turn.id, id) };
+    return {
+      id,
+      storage,
+      ...admitTestThreadRun(db, threadId, turn.id, id, {
+        environmentPackageSnapshotId: environmentPackage.snapshotId,
+        retainedStorage: storage,
+      }),
+    };
   };
   try {
     const first = await launch('first', '2026-10-17T15:00:00.000Z');
     expect(resume()).toBeNull();
     first.report(digest);
     first.finish();
-    await store.updateAgentSession(first.id, { status: 'closed' });
     const delayed = await launch('delayed', '2026-10-17T15:00:00.000Z');
     delayed.finish();
-    await store.updateAgentSession(delayed.id, { status: 'closed' });
     expect(resume()?.id).toBe(first.id);
     const latest = await launch('latest', '2026-10-16T15:00:00.000Z');
     delayed.report(digest);
     expect(resume()?.id).toBe(first.id);
     latest.report(digest);
     latest.finish();
-    await store.updateAgentSession(latest.id, { status: 'closed' });
     expect(resume()).toMatchObject({ id: latest.id, retainedStorage: latest.storage });
     expect(
       selectThreadNativeResumeSource(

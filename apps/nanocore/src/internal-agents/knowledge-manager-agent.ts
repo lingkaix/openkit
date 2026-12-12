@@ -263,7 +263,7 @@ async function executeKnowledgeManagerAgent(
   const { store } = dependencies;
   const interruptSignal = controller.signal;
   const turn = runTurn(store, input);
-  if (turn.agentId !== 'knowledge-manager' || turn.agentSessionId || turn.status !== 'running')
+  if (turn.agentId !== 'knowledge-manager' || turn.status !== 'running')
     throw new Error('Knowledge Manager Turn is not admitted.');
   let deadlineSignal: AbortSignal | undefined;
   try {

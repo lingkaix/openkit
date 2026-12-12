@@ -1,18 +1,10 @@
 import {
-  AgentSessionStatusSchema,
   ThreadIdSchema,
   TimestampSchema,
   TurnIdSchema,
   WorkspaceIdSchema,
 } from '@openkit/protocol';
 import { z } from 'zod';
-
-/** Last recorded current AgentSession status; terminal states are not Worker rows. */
-export const WorkspaceWorkerStatusSchema = AgentSessionStatusSchema.exclude([
-  'interrupted',
-  'failed',
-  'closed',
-]);
 
 /** Exact current work affiliation from a matching uncleared Worker checkpoint. */
 export const WorkspaceWorkerWorkSchema = z.discriminatedUnion('kind', [
@@ -112,10 +104,9 @@ export const WorkspaceWorkerSchema = z
     threadTitle: z.string().min(1),
     agentId: z.string().min(1),
     agentName: z.string().min(1),
-    status: WorkspaceWorkerStatusSchema,
+    participantState: z.enum(['claimed', 'closing']),
+    turnOccupied: z.boolean(),
     recordUpdatedAt: TimestampSchema,
-    /** Existing setup/continuity staleness; does not describe read freshness or process liveness. */
-    stale: z.boolean(),
     work: WorkspaceWorkerWorkSchema,
     packageDetails: WorkspaceWorkerPackageDetailsSchema,
     lastUsedModel: WorkspaceWorkerLastUsedModelSchema,
@@ -130,8 +121,6 @@ export const WorkspaceWorkersResponseSchema = z
   })
   .strict();
 
-/** Last recorded current AgentSession status. */
-export type WorkspaceWorkerStatus = z.infer<typeof WorkspaceWorkerStatusSchema>;
 /** Exact current work affiliation. */
 export type WorkspaceWorkerWork = z.infer<typeof WorkspaceWorkerWorkSchema>;
 /** Allowlisted package policy default. */

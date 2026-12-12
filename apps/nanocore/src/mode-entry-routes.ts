@@ -143,7 +143,7 @@ import {
   type InflightIdempotentCommand,
   runIdempotentCommand,
 } from './runtime/idempotent-command.js';
-import { observeResidentWorker } from './runtime/nanohost-attempt-records.js';
+import { listResidentWorkers, observeResidentWorker } from './runtime/nanohost-attempt-records.js';
 import { hasNanoHostAttemptPreEffectProof } from './runtime/nanohost-attempt-recovery.js';
 import { TurnStartValidationError } from './runtime/orchestrator.js';
 import { PendingRequestCommandError } from './runtime/pending-request-error.js';
@@ -217,6 +217,7 @@ import {
 import type { CoreDb, WorkspaceDb } from './storage/db.js';
 import { resolveDataRootPath } from './storage/fs-layout.js';
 import { readTaskNativeExecution } from './storage/task-execution-census.js';
+
 import {
   ObservationCollectionStoppedError,
   readWorkspaceObservationCutoff,
@@ -445,7 +446,6 @@ function replayConversationCommand(
         turn.id !== providerChatTurnId(triggerActor, workspaceId, threadId, record.requestId) ||
         canonicalIdentifierName(turn.triggerActor) !== canonicalIdentifierName(triggerActor) ||
         turn.agentId !== QUICK_CHAT_AGENT_ID ||
-        turn.agentSessionId ||
         turn.status !== 'interrupted' ||
         !turn.completedAt ||
         turn.error?.code !== 'provider_call_aborted' ||
@@ -1078,7 +1078,7 @@ async function replayTaskModeCommand(
               turnId: currentTurn.id,
               checkpoint,
             });
-          if (currentTurn.status === 'failed' && !currentTurn.agentSessionId)
+          if (currentTurn.status === 'failed' && !store.getTurnLineage(currentTurn)?.launchId)
             return await recoverSessionlessTaskAdmission({
               coreDb,
               store,
@@ -1352,7 +1352,11 @@ async function recoverDirectTaskModeCheckpoint(
   } catch {
     throw directTaskModeRecoveryError('The Task checkpoint is missing its worker Turn.');
   }
-  if (turn.status === 'failed' && !turn.agentSessionId && checkpoint.workerSessionId === null)
+  if (
+    turn.status === 'failed' &&
+    checkpoint.workerSessionId === null &&
+    !input.store.getTurnLineage(turn)?.launchId
+  )
     return await recoverSessionlessTaskAdmission(input);
   const initiatingItem = turn.items.find(
     (item) => item.id === deriveEntityId('it', ['task-user', turn.id])
@@ -1985,7 +1989,7 @@ async function recoverSessionlessTaskAdmission(input: {
         !checkpoint.contextDigest ||
         context?.contextDigest !== checkpoint.contextDigest ||
         commandInputHash(workerRequest) !== checkpoint.contextDigest)) ||
-    turn.agentSessionId ||
+    input.store.getTurnLineage(turn)?.launchId ||
     admission.workspaceId !== input.workspaceId ||
     admission.threadId !== input.threadId ||
     admission.turnId !== input.turnId ||
@@ -2150,7 +2154,6 @@ async function recoverSessionlessTaskAdmission(input: {
     terminal.data.turn.id !== turn.id ||
     workspaceIdForOwner(terminal.data.turn.owner) !== workspaceIdForOwner(turn.owner) ||
     terminal.data.turn.threadId !== turn.threadId ||
-    terminal.data.turn.agentSessionId ||
     terminal.data.turn.status !== 'failed' ||
     terminal.data.turn.completedAt !== turn.completedAt ||
     terminal.data.turn.agentId !== turn.agentId ||
@@ -2265,11 +2268,8 @@ async function clearStaleDirectTaskCheckpointWithoutExactAttempt(
   if (!isCheckpointCollectableTurnStatus(turn.status)) {
     throw directTaskModeRecoveryError('The boot Task checkpoint still has a live product Turn.');
   }
-  if (
-    checkpoint.workerSessionId !== null &&
-    turn.agentSessionId &&
-    turn.agentSessionId !== checkpoint.workerSessionId
-  ) {
+  const launchId = input.store.getTurnLineage(turn)?.launchId;
+  if (launchId && launchId !== checkpoint.workerSessionId) {
     throw directTaskModeRecoveryError('The boot Task checkpoint has no exact AgentSession owner.');
   }
 
@@ -2854,7 +2854,7 @@ export async function recoverWorkspaceAssistantTurns(store: FsStore): Promise<vo
           // Scheduled, Pending-outcome and governed Worker Turns have separate recovery owners.
           if (
             !activeTurn ||
-            activeTurn.agentSessionId ||
+            (store.getTurnLineage(activeTurn)?.launchId ?? null) ||
             activeTurn.configVersion !== null ||
             activeTurn.triggerSource
           )
@@ -4028,8 +4028,8 @@ export function createConversationService({
             acceptedTarget.targetRef.slice('warm-worker:'.length).split(':', 1)[0] ?? ''
           );
         } else if (acceptedTarget.kind === 'running-worker') {
-          const session = store
-            .listWorkspaceAgentSessions(workspaceId)
+          const session = listResidentWorkers(coreDb!, workspaceId)
+            .filter((row) => row.occupied && row.state === 'claimed')
             .find(
               (candidate) =>
                 candidate.threadId &&
@@ -4387,7 +4387,7 @@ export function createConversationService({
                   resolveAccepted();
                 },
               });
-              return { workerSessionId: turn.agentSessionId ?? null };
+              return { workerSessionId: store.getTurnLineage(turn)?.launchId ?? null };
             },
             awaitWorker: async ({ turnId }) => {
               const outcome = await waitForTerminalWorkerTask(store, workspaceId, turnId);
@@ -4426,7 +4426,6 @@ export function createConversationService({
                 !(error instanceof ControlStoreWorkerError && error.commit === 'unknown') &&
                 (!workerAdmissionStarted ||
                   (store.getTurnById(pendingWorker.id).status === 'pending' &&
-                    !store.getTurnById(pendingWorker.id).agentSessionId &&
                     !(
                       error instanceof TurnStartValidationError &&
                       error.code === 'recovery_required'
@@ -5598,7 +5597,7 @@ export function createConversationService({
                       admit(created);
                     },
                   });
-                  return { workerSessionId: worker.agentSessionId ?? null };
+                  return { workerSessionId: store.getTurnLineage(worker)?.launchId ?? null };
                 },
                 awaitWorker: async ({ turnId: workerTurnId }) => {
                   const outcome = await waitForTerminalWorkerTask(
@@ -6312,7 +6311,7 @@ export function createTaskStartOperation({
                   admit(created);
                 },
               });
-              return { workerSessionId: turn.agentSessionId ?? null };
+              return { workerSessionId: store.getTurnLineage(turn)?.launchId ?? null };
             },
             awaitWorker: async ({ turnId }) => {
               const outcome = await waitForTerminalWorkerTask(store, workspaceId, turnId);

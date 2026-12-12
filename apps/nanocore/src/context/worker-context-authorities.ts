@@ -40,7 +40,7 @@ import type {
 export interface WorkerContextPackageAuthorityReaderInput {
   /** Core database that owns scheduler and backend-session authority. */
   readonly coreDb: CoreDb;
-  /** Product store that owns Turn, Item, and AgentSession authority. */
+  /** Product store that owns Turn and Item authority. */
   readonly store: FsStore;
   /** Workspace database that owns package, Goal, Material, and handoff authority. */
   readonly workspaceDb: WorkspaceDb;
@@ -136,7 +136,6 @@ export function createWorkerContextPackageAuthorityReader(
     readAdmission: (...args) => completeAuthoritySteps(steps.readAdmission(...args)),
     readAgentEnvironmentPackage: (...args) =>
       completeAuthoritySteps(steps.readAgentEnvironmentPackage(...args)),
-    readAgentSession: (...args) => completeAuthoritySteps(steps.readAgentSession(...args)),
     readBackendHandoff: (...args) => completeAuthoritySteps(steps.readBackendHandoff(...args)),
     readMaterialRevision: (...args) => completeAuthoritySteps(steps.readMaterialRevision(...args)),
     readThreadParent: (...args) => completeAuthoritySteps(steps.readThreadParent(...args)),
@@ -190,30 +189,18 @@ function workerContextAuthoritySteps(
     throw new Error('Worker Context Package authority owners have different scopes.');
   }
 
-  // The named snapshot lookup must inspect every retained Session, including definite absence.
   const readAgentEnvironmentPackage: WorkerContextPackageAuthorityStepReader['readAgentEnvironmentPackage'] =
-    function* (workspaceId, packageSnapshotId) {
-      try {
-        const sessions = yield* store.listWorkspaceAgentSessionsSteps(workspaceId);
-        const records: Array<ReturnType<typeof findNamedAgentEnvironmentPackageSnapshot>> = [];
-        for (const session of sessions) {
-          records.push(
-            findNamedAgentEnvironmentPackageSnapshot(
-              workspaceDb,
-              workspaceId,
-              session.id,
-              packageSnapshotId
-            )
-          );
-          yield;
-        }
-        const matches = records.filter((record) => record !== null);
-        return matches.length === 1 ? matches[0]!.snapshot : null;
-      } catch {
-        return null;
-      }
+    function* (workspaceId, packageSnapshotId, launchId) {
+      yield;
+      return (
+        findNamedAgentEnvironmentPackageSnapshot(
+          workspaceDb,
+          workspaceId,
+          launchId,
+          packageSnapshotId
+        )?.snapshot ?? null
+      );
     };
-
   return {
     *readAssistantTaskHandoffSource(receiving) {
       if (receiving.workspaceId !== workspaceDb.workspaceId) return null;
@@ -244,28 +231,13 @@ function workerContextAuthoritySteps(
       return matches.length === 1 ? matches[0]! : null;
     },
     readAgentEnvironmentPackage,
-    *readAgentSession(workspaceId, agentSessionId) {
-      try {
-        const session = yield* store.getAgentSessionSteps(agentSessionId);
-        return session.workspaceId === workspaceId && session.threadId !== null
-          ? {
-              id: session.id,
-              workspaceId: session.workspaceId,
-              threadId: session.threadId,
-              environmentPackageSnapshotId: session.environmentPackageSnapshotId,
-              stale: session.stale,
-            }
-          : null;
-      } catch {
-        return null;
-      }
-    },
-    *readBackendHandoff(workspaceId, packageSnapshotId) {
+    *readBackendHandoff(workspaceId, packageSnapshotId, launchId) {
       try {
         // Preserve the original second fresh AEP lookup instead of retaining the verifier's result.
         const environmentPackage = yield* readAgentEnvironmentPackage(
           workspaceId,
-          packageSnapshotId
+          packageSnapshotId,
+          launchId
         );
         if (!environmentPackage) {
           return null;
@@ -384,7 +356,7 @@ function workerContextAuthoritySteps(
     *readTurn(workspaceId, threadId, turnId) {
       try {
         const turn = yield* store.getTurnSteps(workspaceId, threadId, turnId);
-        return { ...turn, agentSessionId: turn.agentSessionId ?? null };
+        return turn;
       } catch {
         return null;
       }

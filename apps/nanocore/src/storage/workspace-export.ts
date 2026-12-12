@@ -119,7 +119,6 @@ export const UNSUPPORTED_WORKSPACE_EXPORT_RECORD_PATHS = [
 export const WORKSPACE_EXPORT_PORTABLE_WORKSPACE_SQLITE_TABLES = [
   'control_workspaces',
   'control_threads',
-  'control_agent_sessions',
   'control_turns',
   'control_product_entries',
   'control_work_observations',
@@ -269,8 +268,6 @@ export interface WriteWorkspaceExportTreeInput {
   workspaceMaterialRevisions: readonly unknown[];
   /** Raw Workspace Material owners including private request proof. */
   workspaceMaterials: readonly unknown[];
-  /** Durable AgentSessions to export. */
-  agentSessions: readonly unknown[];
   /** Retained turn event logs keyed by turn id. */
   turnEvents: readonly (readonly [string, readonly unknown[]])[];
   /** Authoritative workspace files not owned by canonical protocol records. */
@@ -384,7 +381,6 @@ export function writeWorkspaceExportTree(
     itemRevisions: input.itemRevisions,
     artifacts: input.artifacts,
     knowledgeSources: input.knowledgeSources,
-    agentSessions: input.agentSessions,
     turnEvents: input.turnEvents,
   });
   const recurringHistory = readRecurringPortableHistory(
@@ -458,7 +454,7 @@ export function writeWorkspaceExportTree(
     writeJsonl(
       join(recordsRoot, 'threads.jsonl'),
       history.threads.map((thread) => ({
-        ...thread,
+        ...portableWorkRecord(thread),
         requiredFeatures: [...THREAD_REQUIRED_FEATURES],
       }))
     );
@@ -468,7 +464,7 @@ export function writeWorkspaceExportTree(
         const binding = input.turnCaptureCoverage?.get(turn.id);
         const truncation = input.turnObservationTruncations?.get(turn.id);
         return writeRetainedV1({
-          ...turn,
+          ...portableWorkRecord(turn),
           ...(binding ? { captureCoverage: CaptureCoverageBindingSchema.parse(binding) } : {}),
           ...(input.turnObservations?.has(turn.id)
             ? {
@@ -548,14 +544,16 @@ export function writeWorkspaceExportTree(
       input.workspaceMaterialRevisions
     );
     writeJsonl(join(recordsRoot, 'workspace-materials.jsonl'), input.workspaceMaterials);
-    // Portable history cannot carry source-deployment attachment authority.
-    writeJsonl(
-      join(recordsRoot, 'agent-sessions.jsonl'),
-      history.agentSessions.map((session) => writeRetainedV1({ ...session, retainedStorage: null }))
-    );
     writeJsonl(
       join(recordsRoot, 'turn-events.jsonl'),
-      history.turnEvents.flatMap(([, events]) => events.map((event) => writeRetainedV1(event)))
+      history.turnEvents.flatMap(([, events]) =>
+        events.map((event) => {
+          const data = { ...event.data };
+          if ('turn' in data && data.turn) data.turn = portableWorkRecord(data.turn);
+          if ('thread' in data && data.thread) data.thread = portableWorkRecord(data.thread);
+          return writeRetainedV1({ ...event, data });
+        })
+      )
     );
     writeWorkspacePortableExportState(input.exportRoot, portableFileState);
     const artifactVersions: ArtifactVersionRecord[] = [];
@@ -1471,4 +1469,26 @@ function recordSortKey(record: unknown): string {
 /** Computes a SHA-256 content digest for one text payload. */
 function digestText(text: string): string {
   return `sha256:${createHash('sha256').update(text).digest('hex')}`;
+}
+
+/** A portable history has no live Thread binding, launch cursor or attachment authority. */
+export function portableWorkRecord<T extends object>(record: T): T {
+  const result = { ...record };
+  for (const key of [
+    'threadBinding',
+    'participantClaimRef',
+    'sessionRef',
+    'priorRunReport',
+    'currentRun',
+    'runOccurrenceId',
+    'agentSessionId',
+    'storageLocator',
+    'retainedStorage',
+    'nativeHandleDigest',
+    'storageRef',
+    'workSlotRef',
+    'attachmentGeneration',
+  ])
+    Reflect.deleteProperty(result, key);
+  return result;
 }

@@ -225,7 +225,6 @@ export async function prepareInternalAgentContext(
   input: InternalAgentContextInput
 ): Promise<InternalAgentContext> {
   if (
-    input.turn.agentSessionId ||
     ![
       'quick-chat',
       'assistant',
@@ -368,7 +367,6 @@ export async function prepareInternalAgentContext(
     if (
       summary.strategy !== 'rolling' ||
       summary.logicalModelId !== input.model.logicalModelId ||
-      producer.agentSessionId ||
       producer.agentId !== input.turn.agentId ||
       summary.environmentDigest !== environmentDigest ||
       range.length !== summary.sourceRange.itemCount ||

@@ -9,7 +9,6 @@ import {
 } from '../common/ids.js';
 import { ItemDeltaKindSchema } from '../common/item-delta.js';
 import { TimestampSchema } from '../common/timestamps.js';
-import { AgentSessionSchema } from '../models/agent.js';
 import { ApprovalRequestSchema } from '../models/approval.js';
 import { ArtifactSchema } from '../models/artifact.js';
 import { ItemSchema, ItemTypeSchema } from '../models/item.js';
@@ -354,14 +353,6 @@ export const ApprovalResolvedEventSchema = z.object({
 });
 
 /**
- * AgentSession update event.
- */
-export const AgentSessionUpdatedEventSchema = z.object({
-  type: z.literal('agent-session-updated'),
-  agentSession: AgentSessionSchema,
-});
-
-/**
  * Artifact creation event.
  */
 export const ArtifactCreatedEventSchema = z.object({
@@ -409,7 +400,6 @@ export const ServerEventSchema = z.discriminatedUnion('type', [
   ItemCompletedEventSchema,
   ApprovalRequestedEventSchema,
   ApprovalResolvedEventSchema,
-  AgentSessionUpdatedEventSchema,
   ArtifactCreatedEventSchema,
   ArtifactUpdatedEventSchema,
   TurnCompletedEventSchema,
@@ -427,7 +417,6 @@ const KNOWN_SERVER_EVENT_TYPES = [
   'item-completed',
   'approval-requested',
   'approval-resolved',
-  'agent-session-updated',
   'artifact-created',
   'artifact-updated',
   'turn-completed',
@@ -448,7 +437,6 @@ export const SseEventNameSchema = z.enum([
   'item.completed',
   'approval.requested',
   'approval.resolved',
-  'agent.session.updated',
   'artifact.created',
   'artifact.updated',
   'turn.completed',
@@ -633,13 +621,9 @@ const ProductForwardCompatibleServerEventSchema = z.union([
 ]);
 
 /**
- * Ordinary product SSE envelope without hidden AgentSession identity.
  */
 export const ProductSseEventEnvelopeSchema = ForwardCompatibleSseEventEnvelopeSchema.extend({
-  event: z
-    .string()
-    .min(1)
-    .refine((event) => event !== 'agent.session.updated', 'AgentSession events are internal.'),
+  event: z.string().min(1),
   data: ProductForwardCompatibleServerEventSchema,
 }).superRefine((envelope, context) => {
   const event = envelope.data;

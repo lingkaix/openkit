@@ -1,15 +1,9 @@
 import type { MaterializedWorkspaceRoot } from '@openkit/app-api-schemas';
-import type {
-  AgentEnvironmentPackage,
-  WorkspaceDataSourceCatalog,
-  WorkspaceMcpServerCatalog,
-} from '@openkit/config-schema';
+import type { WorkspaceDataSourceCatalog, WorkspaceMcpServerCatalog } from '@openkit/config-schema';
 import type {
   ActorRef,
   AgentSchema,
-  AgentSessionStatus,
   ApprovalRequestSchema,
-  AgentSession as ProtocolAgentSession,
   TurnSchema,
   UserInputResponseItemSchema,
 } from '@openkit/protocol';
@@ -50,7 +44,6 @@ export type RuntimeEventFamily =
   | 'item.completed'
   | 'approval.requested'
   | 'approval.resolved'
-  | 'agent.session.updated'
   | 'artifact.created'
   | 'artifact.updated'
   | 'turn.completed'
@@ -257,15 +250,6 @@ export interface TurnExecutor {
     answers: z.infer<typeof UserInputResponseItemSchema>['answers'],
     context: HumanResponseCommandRuntimeContext
   ): Promise<unknown>;
-
-  /**
-   * Returns the AgentSession bound to one thread, if the runtime has materialized it.
-   */
-  getAgentSession?(
-    store: FsStore,
-    workspaceId: string,
-    threadId: string
-  ): AgentSessionReadModel | null;
 }
 
 /** Static future-Turn inputs required for pre-lease AgentSession preparation. */
@@ -334,70 +318,6 @@ export interface CommittedHarnessLoginPreparation {
   readonly kind: 'login-departure';
   readonly harnessLoginSelection: PreparedHarnessLoginSelection;
   readonly workerStorageChoice: SchedulerWorkerStorageChoice | undefined;
-}
-
-/**
- * Product-safe app-local backend summary for one live AgentSession.
- */
-export interface AgentSessionBackendSummary {
-  /** Worker governance backend family selected for this session. */
-  kind:
-    | 'host'
-    | 'openshell'
-    | 'docker'
-    | 'kubernetes'
-    | 'vm'
-    | 'managed-sandbox'
-    | 'custom'
-    | 'unknown';
-  /** Best known backend health at read-model projection time. */
-  health: 'ready' | 'unavailable' | 'unknown' | 'not-applicable';
-  /** Worker control mode selected by the resolved Agent Environment Package. */
-  controlMode: AgentEnvironmentPackage['control']['mode'] | null;
-  /** Product-safe live worker control summary, when a control session is active. */
-  control: AgentSessionBackendControlSummary | null;
-  /** NanoHost runtime target that owns the active sandbox session. */
-  runtimeTargetId: string | null;
-  /** Opaque NanoHost sandbox binding for the active worker session. */
-  sandboxBindingRef: string | null;
-  /** Backend distribution version when known. */
-  version: string | null;
-}
-
-/**
- * Product-safe live worker control summary for one backend session.
- */
-export interface AgentSessionBackendControlSummary {
-  /** Latest worker heartbeat summary, if any. */
-  heartbeat: {
-    /** Current worker lifecycle status. */
-    status: 'starting' | 'running' | 'idle' | 'stopping' | 'completed' | 'failed';
-    /** Worker sequence number associated with the heartbeat. */
-    sequence: number;
-    /** Timestamp recorded by NanoCore when the heartbeat arrived. */
-    lastHeartbeatAt: string;
-  } | null;
-  /** Count of live artifact notices received from the worker. */
-  artifactNoticeCount: number;
-}
-
-/**
- * Product-visible session state projected into app read models.
- */
-export interface AgentSessionReadModel {
-  /** Runtime config version captured when the session was created. */
-  configVersion: number | null;
-  id: string;
-  status: AgentSessionStatus;
-  message: string | null;
-  /** Workspace data roots captured when the session was created. */
-  workspaceRoots: MaterializedWorkspaceRoot[];
-  /** Whether the session was created from an older runtime config version. */
-  stale: boolean;
-  /** Product-safe sandbox summary derived from the session package workspace inputs. */
-  sandboxSummary: ProtocolAgentSession['sandboxSummary'];
-  /** Product-safe backend summary derived from the session package backend target. */
-  backend: AgentSessionBackendSummary | null;
 }
 
 /**

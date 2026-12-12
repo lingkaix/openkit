@@ -21,6 +21,8 @@ import {
 } from '@openkit/protocol';
 import { WorkerObservationDataSchema } from '@openkit/worker-protocol';
 import type Database from 'better-sqlite3';
+import { sql } from 'drizzle-orm';
+import { drizzle } from 'drizzle-orm/better-sqlite3';
 import { z } from 'zod';
 import { assertScopeAdmitted } from '../bootstrap/readiness.js';
 import {
@@ -39,6 +41,7 @@ import {
 } from './control-store-product-records.js';
 import { bindWorkspaceSqlite, type CoreDb, type WorkspaceDb } from './db.js';
 import { workspaceDbPath } from './fs-layout.js';
+import { readSingleFileSnapshot } from './lifecycle-commit-p03.js';
 import {
   NATIVE_THREAD_LOGIN_FEATURE,
   NativeThreadRequiredFeaturesSchema,
@@ -52,6 +55,7 @@ import {
   TurnStateSchema,
 } from './retained-work-metadata-v1.js';
 import { serverWorkUnavailable } from './server-work-command.js';
+import { readTurnSandboxRun } from './turn-launch-records.js';
 import {
   assertReapObservationPrefix,
   assertWorkObservationPosition,
@@ -575,7 +579,7 @@ export function readAdmittedObservationCutoff(
   db: WorkspaceDb,
   input: ObservationStopSelector
 ): ObservationTruncation | undefined {
-  return db.sqlite.transaction(() => {
+  return readSingleFileSnapshot(db.sqlite, () => {
     const candidate = db.sqlite
       .prepare(
         "SELECT 1 FROM control_turns WHERE id=? AND json_type(record_json,'$.observationCutoff') IS NOT NULL"
@@ -583,10 +587,14 @@ export function readAdmittedObservationCutoff(
       .get(input.turnId);
     if (!candidate) return undefined;
     const { turn } = readWorkObservationTurnBinding(db, input);
-    if (input.agentSessionId != null && input.agentSessionId !== turn.agentSessionId)
+    if (
+      input.agentSessionId != null &&
+      input.agentSessionId !==
+        readTurnSandboxRun(db.sqlite, { ...input, workspaceId: db.workspaceId })?.launch.launchId
+    )
       throw new Error('recovery_required: observation cutoff worker lineage mismatch');
     return turn.observationCutoff?.summary;
-  })();
+  });
 }
 
 /** Uses the admitted Workspace and exact Turn for startup and stop delivery. */
@@ -710,7 +718,6 @@ const turnBindingSchema = StoredTurnV1Schema.pick({
   id: true,
   owner: true,
   threadId: true,
-  agentSessionId: true,
   status: true,
   startedAt: true,
   completedAt: true,
@@ -780,16 +787,14 @@ export function readControlWorkObservationTurnBinding(
     .get(input.threadId) as
     | (ObservationOwnerRow & { workspace_id: string | null; login_valid: number | null })
     | undefined;
-  const turnRow = sqlite
-    .prepare(`SELECT schema_version, revision, thread_id, agent_session_id, status,
+  const turnRow = drizzle(sqlite).get<
+    ObservationOwnerRow & { thread_id: string }
+  >(sql`SELECT schema_version, revision, thread_id, status,
       length(CAST(record_json AS BLOB)) AS bytes,
       length(CAST(json_remove(record_json, '$.observationCutoff', '$.observationCounter', '$.requiredFeatures') AS BLOB)) AS ordinary_bytes,
       json_type(record_json, '$.workspaceId') IS NULL AS legacy_owner_absent,
-      ${bindingProjection(turnBindingSchema.shape)}
-      FROM control_turns WHERE id=?`)
-    .get(input.turnId) as
-    | (ObservationOwnerRow & { thread_id: string; agent_session_id: string | null })
-    | undefined;
+      ${sql.raw(bindingProjection(turnBindingSchema.shape))}
+      FROM control_turns WHERE id=${input.turnId}`);
   if (!validObservationOwnerRow(threadRow) || !validObservationOwnerRow(turnRow))
     throw new Error('recovery_required: missing or invalid native observation owner');
 
@@ -801,7 +806,6 @@ export function readControlWorkObservationTurnBinding(
     TurnStateSchema.parse(turnRow.status),
     turnMetadata.terminalReason
   );
-  turnMetadata.agentSessionId = turnRow.agent_session_id;
   const thread = readRetainedV1(threadMetadata, () => threadBindingSchema.parse(threadMetadata));
   const turn = readRetainedV1(turnMetadata, () => turnBindingSchema.parse(turnMetadata));
   if (

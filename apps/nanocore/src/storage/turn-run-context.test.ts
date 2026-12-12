@@ -26,18 +26,6 @@ it.each([true, false, undefined])(
     const threadId = (await store.createThread(workspaceId, 'Influence')).id;
     const db = createTestWorkspaceDb(dataRoot, workspaceId);
     const launch = async (key: string, externallyInfluenced?: boolean) => {
-      const timestamp = new Date().toISOString();
-      await store.createAgentSession({
-        id: testEntityId('as', key),
-        workspaceId,
-        threadId,
-        agentId: 'agent_opencode_server',
-        status: 'ready',
-        message: null,
-        createdAt: timestamp,
-        updatedAt: timestamp,
-        externallyInfluenced: false,
-      });
       const turn = await store.createTurn(workspaceId, threadId, 'Next', actor, null, {
         status: 'pending',
         agentId: 'agent_opencode_server',
@@ -58,7 +46,6 @@ it.each([true, false, undefined])(
       const prior = await launch('first', influence);
       prior.report('a'.repeat(64));
       prior.finish();
-      await store.updateAgentSession(testEntityId('as', 'first'), { status: 'closed' });
       const next = await launch('next', false);
       expect(store.getTurnById(next.turnId).externallyInfluenced).toBe(influence !== false);
       expect(

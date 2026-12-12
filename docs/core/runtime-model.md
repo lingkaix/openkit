@@ -5,7 +5,7 @@ status: Accepted
 
 This document defines OpenKit runtime semantics.
 
-This document owns how agents, profiles, runtimes, AgentSessions, turns, and items relate during execution, including the execution-substrate lifecycle that binds runtime effects to those product owners.
+This document owns how agents, profiles, runtimes, Sandbox participants, turns, and items relate during execution, including the execution-substrate lifecycle that binds runtime effects to those product owners.
 
 This document does not own agent-native protocols, process launch arguments, database tables, app endpoints, complete agent setup fields, agent capability routing, permission policy, sandbox containment, or reusable knowledge semantics.
 
@@ -21,11 +21,11 @@ The runtime model keeps those workflows inside the stable `Workspace -> Thread -
 
 ## Principles
 
-- Worker-executed Turns are agent-bound execution units; AgentSessions are execution bindings that stay bound across the sequential Turns of their Thread, distinct from the private execution-substrate epochs that may host them. Queued pending worker Turns may remain sessionless before dispatch, and Core-local service Turns may remain sessionless under their narrow protocol exception.
+- A Worker Turn names an Agent. It can wait for dispatch without a Sandbox participant. Sequential Turns in the same Thread may reuse a resident participant. Core-local service Turns need no participant.
 - Runtime details may be observed through items, artifacts, audit, and summaries, but private runtime state is not the user-facing work model.
 - Core schedules work at thread and turn boundaries before it reasons over runtime-native task graphs.
 - Runtime placement and backend selection are projections; they must not change the stable `Workspace -> Thread -> Turn -> Item[]` backbone.
-- AgentSessions may preserve warm state, but warm state is not knowledge unless Core extracts, reviews, and records it through the knowledge boundary.
+- Sandbox participants may preserve warm state, but warm state is not knowledge unless Core extracts, reviews, and records it through the knowledge boundary.
 
 ## Substrate Doctrine
 
@@ -43,11 +43,11 @@ These four rules govern every execution substrate Core will ever admit, not one 
 
 The runtime model owns:
 
-- the distinction between agent, profile, runtime, and AgentSession
-- how turns are assigned to AgentSessions
+- the distinction between agent, profile, runtime, and Sandbox participant
+- how turns are assigned to Sandbox participants
 - how execution substrates are created, admitted, observed, interrupted, terminated, cleaned, recovered, or replaced
-- how one private execution-substrate epoch may host multiple distinct AgentSessions from distinct Threads while retaining one failure and cleanup boundary
-- how substrate liveness and assignment relate to AgentSession continuity and Turn execution
+- how one private execution-substrate epoch may host multiple distinct Sandbox participants from distinct Threads while retaining one failure and cleanup boundary
+- how substrate liveness and assignment relate to Sandbox participant continuity and Turn execution
 - how runtime observations become items, and the separation between collecting, normalizing, and accepting them
 - how multi-agent work is represented without `AgentRun` or `TaskRun`
 - which runtime details remain private implementation data
@@ -70,7 +70,7 @@ Agent
   supplied through AgentManifest
   selected through AgentCatalog
   executed by Runtime
-  connected through AgentSession
+  connected through Sandbox participant
   assigned to Turn
   observed through Item[]
 ```
@@ -81,7 +81,7 @@ The communication and storage relationship remains:
 Workspace -> Thread -> Turn -> Item[]
 ```
 
-These two relationships meet at a worker-executed `Turn`. AgentSession is the hidden runtime-continuity identity for one independently governed worker conversation, is bound to one Thread, and executes at most one worker Turn at a time. It stays bound while no Turn is active, and Turn completion does not end it. A Thread may retain historical AgentSessions but has at most one current AgentSession. A Core-local workflow or Assistant service that owns no worker, scheduler, Sandbox, or runtime effect may produce a Turn without AgentSession under `protocol.md`; that Turn does not enter the runtime relationship above.
+These two relationships meet at a Worker Turn. The Thread names the prior run report that provides continuity. T1 records the participant for this run. A resident participant serves one Thread and runs at most one Turn at a time. The Thread can resume from its report after that participant leaves. A Core-local workflow or Assistant service that owns no Worker, scheduler, Sandbox, or runtime effect can produce a Turn without a participant under `protocol.md`.
 
 ## Agent
 
@@ -93,13 +93,13 @@ Agent is not the raw adapter, process, model provider, tool server, sandbox back
 
 ## AgentProfile
 
-`agent-supply.md` owns the `AgentManifest` and `AgentProfile` definitions. Runtime consumes their resolved projection before creating or reusing an AgentSession.
+`agent-supply.md` owns the `AgentManifest` and `AgentProfile` definitions. Runtime consumes their resolved projection before creating or reusing a Sandbox participant.
 
 The selected profile may influence runtime inputs but cannot expand the parent agent policy.
 
 ## Runtime
 
-`Runtime` is the execution substrate that materializes and manages AgentSessions.
+`Runtime` is the execution substrate that materializes and manages Sandbox participants.
 
 A runtime may execute agents:
 
@@ -110,46 +110,48 @@ A runtime may execute agents:
 - through a managed sandbox provider
 - through a future runtime service
 
-Runtime owns execution lifecycle and infrastructure concerns such as startup, liveness, interruption, recovery, sandbox attachment, workspace materialization, artifact and workspace-change collection, and capability-plane connectivity. Workspace changes are collected by a read-only scan from outside the Sandbox, at Turn end, at AgentSession release, and before a successor uses the same work volume, without stopping the running worker. Collection happens while the work runs, so loss of the Sandbox, the Harness or native history does not lose the collected work record; [Fault Tolerance](fault-tolerance.md) defines complete collection and how incomplete collection is reported.
+Runtime owns execution lifecycle and infrastructure concerns such as startup, liveness, interruption, recovery, sandbox attachment, workspace materialization, artifact and workspace-change collection, and capability-plane connectivity. Workspace changes are collected by a read-only scan from outside the Sandbox, at Turn end, at Sandbox participant release, and before a successor uses the same work volume, without stopping the running worker. Collection happens while the work runs, so loss of the Sandbox, the Harness or native history does not lose the collected work record; [Fault Tolerance](fault-tolerance.md) defines complete collection and how incomplete collection is reported.
 
 Runtime is separate from permission. Runtime may enforce sandbox constraints, but authorization decisions belong to the Policy model.
 
-## AgentSession
+## Worker continuity
 
-`agent-session.md` owns the `AgentSession` definition, one-current-per-Thread rule, and continuity semantics. Runtime owns how that projection binds runtime liveness and execution to worker Turns.
+A Thread carries one binding with the current run, the reference to the native conversation and the prior reporting run. To resume, read the original report and the T1 admission for that run. They pin the launch ID, package, storage reference, work slot, attachment generation and native digest. A new run can use the prior report until its own first report. Only a report for the current run and Harness kind can advance the binding. Keep a late report as history.
 
-Runtime observes liveness, effective setup identity, placement, capabilities, sandbox state, and health through that session projection without exposing the agent's private task graph.
+The `as_` identifier names an immutable launch. The wire field `agentSessionId` retains that meaning in evidence, Worker control, packages and Vault scope. It has no product record, status, event or separate lifetime. Each Worker Turn stores only the run reference for the original admission. Its admission identifies the exact participant and physical generation.
+
+A Sandbox participant owns membership and current run occupancy. JOIN and BIND reserve a place. A successful start occupies a Turn slot. Only clean terminal inspection, close or physical proof covering that member releases it. Keep a closing member exclusive until release. A Harness handle supplies the native proof and sequence. Removing it leaves the Thread report intact.
 
 ## Runtime Placement Boundaries
 
-Worker admission resolves the exact selected retained environment before placement. Runtime residency remains backend-private and replaceable; public environment identity is not a Harness, AgentSession, attempt or Epoch identity. Selection preserves the existing execution-backend port and independently admitted grants. [User-Selected Workspace-Shared Sandboxes](legacy:docs/decisions/20261008-user_selected_workspace_shared_sandboxes.md) records the resource-selection decision.
+Worker admission resolves the exact selected retained environment before placement. Runtime residency remains backend-private and replaceable; public environment identity is not a Harness, Sandbox participant, attempt or Epoch identity. Selection preserves the existing execution-backend port and independently admitted grants. [User-Selected Workspace-Shared Sandboxes](legacy:docs/decisions/20261008-user_selected_workspace_shared_sandboxes.md) records the resource-selection decision.
 
 The in-Sandbox Harness topology below describes the NanoHost realization. An external harness may run its agent loop and retain native state separately from its executor Sandbox. [Architecture](architecture.md#compute-and-harness-neutrality) owns direct NanoCore integration and placement constraints; this topology does not require an external platform to run through NanoHost.
 
 NanoHost runtime placement decomposes into four distinct private projections:
 
 - a Sandbox runtime projection identifies one containment and aggregate-resource boundary whose conversation-context, Workspace-write, or security and adjudication isolation level remains owned by `sandbox.md`;
-- a Harness runtime projection identifies one declared native-runtime adapter, its liveness, supported AgentSession operations, and bounded open-session and active-Turn capacity inside that Sandbox;
-- an AgentSession runtime binding maps one Core AgentSession to one exact Harness, one runtime host instance, and one restricted native conversation handle. The host instance is either a process dedicated to that binding or a native server that carries several bindings;
-- an execution attempt binds one active Turn and its fresh authority and inputs to that AgentSession and exact backend binding. The attempt is the execution grant, without a second Core capacity record. The grant does not authorize the idle binding, and the runtime host never holds the Turn's upstream route credentials.
+- a Harness runtime projection identifies one declared native-runtime adapter, its liveness, supported Sandbox participant operations, and bounded open-session and active-Turn capacity inside that Sandbox;
+- a Harness handle records the exact native conversation digest and sequence for one launch
+- an execution attempt binds one active Turn to its fresh authority, inputs and participant.
 
-The Sandbox runtime projection is a Sandbox incarnation, and the runtime host instance of an AgentSession runtime binding is a Worker incarnation. Core issues the identity of each once, before the effect that creates it, and never reuses it. The Worker Shim of the Sandbox incarnation starts and stops Worker incarnations. [Sandbox](sandbox.md#long-running-sandbox) owns both terms. The shared long-running Sandbox is the base placement, and one Worker in one Sandbox is the restricted placement ([Sandbox Scope](sandbox.md#sandbox-scope)).
+The Sandbox runtime projection is a Sandbox incarnation, and the runtime host instance of a Harness handle is a Worker incarnation. Core issues the identity of each once, before the effect that creates it, and never reuses it. The Worker Shim of the Sandbox incarnation starts and stops Worker incarnations. [Sandbox](sandbox.md#long-running-sandbox) owns both terms. The shared long-running Sandbox is the base placement, and one Worker in one Sandbox is the restricted placement ([Sandbox Scope](sandbox.md#sandbox-scope)).
 
-The Sandbox, Harness, and AgentSession-binding projections remain inside the NanoCore-process backend adapter, alongside Core's separate attempt grant ([decision](legacy:docs/decisions/20261006-execution_backend_port_in_nanocore.md)). These projections MUST NOT be collapsed into one backend record. A Sandbox MAY host multiple compatibility-keyed Harnesses, and a Harness MAY host multiple AgentSessions only for distinct Threads, but sharing placement MUST NOT merge Core identity, Thread affinity, native conversation context, authorization, sequence, interruption, output, evidence, or terminal outcome. Bounded active Turns may execute concurrently only across distinct AgentSessions and Threads under Harness and Sandbox capacity; a Harness is not an Agent, Thread, workflow owner, scheduling authority, or product conversation.
+The Sandbox, Harness, and Harness handle projections remain inside the NanoCore-process backend adapter, alongside Core's separate attempt grant ([decision](legacy:docs/decisions/20261006-execution_backend_port_in_nanocore.md)). These projections MUST NOT be collapsed into one backend record. A Sandbox MAY host multiple compatibility-keyed Harnesses, and a Harness MAY host multiple Sandbox participants only for distinct Threads, but sharing placement MUST NOT merge Core identity, Thread affinity, native conversation context, authorization, sequence, interruption, output, evidence, or terminal outcome. Bounded active Turns may execute concurrently only across distinct Sandbox participants and Threads under Harness and Sandbox capacity; a Harness is not an Agent, Thread, workflow owner, scheduling authority, or product conversation.
 
-Core persists the separately admitted Turn attempt and immutable preparation inputs before preparation effects. Backend preparation then proves Sandbox and Harness readiness and exact AgentSession binding; submit requires the persisted immutable launch package, accepted Workspace baseline, and fresh launch authority. An idle AgentSession may retain continuity and open-session capacity without retaining an execution attempt or authority to start work. Each new Turn receives current admission independently of any warm placement.
+Core persists the separately admitted Turn attempt and immutable preparation inputs before preparation effects. Backend preparation then proves Sandbox and Harness readiness and exact Harness handle; submit requires the persisted immutable launch package, accepted Workspace baseline, and fresh launch authority. An idle Sandbox participant may retain continuity and open-session capacity without retaining an execution attempt or authority to start work. Each new Turn receives current admission independently of any warm placement.
 
-Normal Turn termination releases its active-Turn capacity only after the Turn's output, evidence, workspace-collection, route-revocation, and cleanup barriers settle; it does not end the AgentSession. Normal AgentSession termination releases its open-session capacity after exact local cleanup and leaves compatible siblings resident, including other bindings on a shared runtime host. Closing a binding on a shared host leaves the host running. Ending a dedicated host ends its binding, and ending a shared host ends every binding it carries, each with its own outcome. Harness or Sandbox termination drains new admission and settles each resident AgentSession independently before its complete effect boundary is fenced.
+A clean terminal inspect releases the active Turn place for the exact run. Interrupt and dirty inspect keep the place occupied. An idle participant retains its open-session place until close or proof of physical removal. Closing a handle leaves compatible siblings resident on a shared host. Harness or Sandbox termination stops new admission and settles each participant independently.
 
-A missing, stale, conflicting, or unprovable binding blocks admission or reuse. Restart may adopt only the exact surviving Sandbox, Harness, runtime host instance, AgentSession, native conversation, Turn, attempt, authority snapshot, and sequence under an accepted proof contract. A restarted host is not the surviving instance. Otherwise cleanup and a fresh authorized request replace continuity without rewriting the prior attempt, and the successor AgentSession resumes the retained native conversation or fails explicitly. An unproved stop of a Worker in a Sandbox follows the [drain and recycle rule](sandbox.md#draining) for that Sandbox incarnation. If the incarnation is not proved absent by the original delete deadline, cleanup widens to the owning execution-substrate epoch.
+A missing, stale, conflicting, or unprovable binding blocks admission or reuse. Restart may adopt only the exact surviving Sandbox, Harness, runtime host instance, Sandbox participant, native conversation, Turn, attempt, authority snapshot, and sequence under an accepted proof contract. A restarted host is not the surviving instance. Otherwise cleanup and a fresh authorized request replace continuity without rewriting the prior attempt, and the successor Sandbox participant resumes the retained native conversation or fails explicitly. An unproved stop of a Worker in a Sandbox follows the [drain and recycle rule](sandbox.md#draining) for that Sandbox incarnation. If the incarnation is not proved absent by the original delete deadline, cleanup widens to the owning execution-substrate epoch.
 
-Observable conformance requires one runtime inventory to distinguish all four projections, one Sandbox to distinguish compatibility-different Harnesses, an idle AgentSession to hold no active-Turn attempt, exact local close to preserve compatible siblings, and every concurrently active Turn to retain its own Thread, AgentSession, attempt, authority, and terminal outcome.
+Observable conformance requires one runtime inventory to distinguish all four projections, one Sandbox to distinguish compatibility-different Harnesses, an idle Sandbox participant to hold no active-Turn attempt, exact local close to preserve compatible siblings, and every concurrently active Turn to retain its own Thread, Sandbox participant, attempt, authority, and terminal outcome.
 
 ## Turn
 
-`core-concepts.md` owns the `Turn` definition, and `protocol.md` owns its lifecycle and trigger vocabulary. Runtime owns assignment: a Turn run by a schedulable Agent is assigned to one AgentSession before dispatch; a pending queued worker may remain sessionless until then, and one current AgentSession may execute multiple sequential Turns from its bound Thread. A Core-local service Turn uses `agentSessionId=null` only under the protocol exception and MUST NOT be presented as worker execution or runtime continuity.
+A Worker Turn can wait in the queue without a participant. T1 admits the exact run. An internal role Turn does not acquire a Worker place.
 
-Execution metadata belongs on the turn, AgentSession, item payloads, artifact records, approval records, or implementation telemetry ([Evidence](evidence.md#telemetry)).
+Execution metadata belongs on the turn, Sandbox participant, item payloads, artifact records, approval records, or implementation telemetry ([Evidence](evidence.md#telemetry)).
 
 ## Item
 
@@ -163,27 +165,27 @@ Task graphs, tool retries, chain-of-thought internals, process logs, native SDK 
 
 Core schedules work at the thread and turn level. [Fault Tolerance](fault-tolerance.md#durable-execution) owns `Durable Execution`, including step continuation from committed state, durable signals and timers, rebuildable dispatch indexing, idempotent capacity reservation, and effect-uncertainty recovery.
 
-The [Control Kernel](storage.md#server-storage-owners) owns admission, attempts, and the decisions to revoke authority or release an execution conflict. Claim and attempt creation MUST commit together. Before submit, Core binds the target AgentSession and generation where applicable and records intent and unknown disposition. The extension owns native routing, liveness, and inspection evidence. Core validates callback lineage, sequence and fingerprint and commits the consumed proof in the same transaction as its deciding transition before acknowledging the adapter. Lost rejection evidence leaves the possible effect unknown. Core MUST revoke predecessor grants and Vault holders before successor readiness.
+The [Control Kernel](storage.md#server-storage-owners) owns admission, attempts, and the decisions to revoke authority or release an execution conflict. Claim and attempt creation MUST commit together. Before submit, Core binds the target Sandbox participant and generation where applicable and records intent and unknown disposition. The extension owns native routing, liveness, and inspection evidence. Core validates callback lineage, sequence and fingerprint and commits the consumed proof in the same transaction as its deciding transition before acknowledging the adapter. Lost rejection evidence leaves the possible effect unknown. Core MUST revoke predecessor grants and Vault holders before successor readiness.
 
 Placement follows [Occupancy And Limits](fault-tolerance.md#occupancy-and-limits). Before contact with the environment, the deciding writer reserves all affected claims it owns in one transaction. Obligations in other stores use receipt handoffs. A unit that is starting, stopping or unknown counts as occupied. The capacity view that placement reads is derived and can be stale; a stale view causes a refusal and never a second claim. The number of Sandboxes for a Host and of Workers for a Sandbox is configuration. A draining Sandbox incarnation or execution-substrate epoch accepts no placement.
 
 When Core selects an input for delivery, it MUST commit one attempt-bound obligation before contact. The obligation binds original invocation, input identity, order and digest, target Turn, attempt, and generation. Deduplicate by original owner, input ID, attempt and generation. A changed digest conflicts. Replaying an admission or losing the acknowledgement of a projection to the work owner cannot deliver the input again. A completed admission still owes processing proof for that input. Claim, cancellation, attempt progress, and terminal status cannot erase an unresolved obligation. [Work Model](work-model.md#active-work-semantics) owns accepted input bytes, and [Fault Tolerance](fault-tolerance.md#input-read-back-and-scoped-release) owns the proof required to settle the obligation.
 
-A durable recurring instruction remains a source of new Turn requests rather than a parallel run model. Each due occurrence must enter the ordinary admission boundary with current authority and its own stable lineage; after admission, the existing Thread, Turn, AgentSession, scheduler, and runtime owners determine execution and outcome. Recurrence must not duplicate Turn status, bypass a Gate, retry an uncertain effect, or execute concurrent Turns in one Thread.
+A durable recurring instruction remains a source of new Turn requests rather than a parallel run model. Each due occurrence must enter the ordinary admission boundary with current authority and its own stable lineage; after admission, the existing Thread, Turn, Sandbox participant, scheduler, and runtime owners determine execution and outcome. Recurrence must not duplicate Turn status, bypass a Gate, retry an uncertain effect, or execute concurrent Turns in one Thread.
 
 A thread may contain:
 
 - sequential turns by the same agent
 - sequential review, retry, redo, or refinement turns by a different agent when responsibility, addressee, and execution classification remain unchanged
-- sequential turns by replacement AgentSessions for the same agent
+- sequential turns by replacement Sandbox participants for the same agent
 - review turns that inspect artifacts or item history from earlier turns
 - refinement or redo turns after user feedback
 
-[Core Concepts](core-concepts.md#thread) owns Thread meaning and single-flight cardinality. Runtime handoff creates a linked Thread for the receiving execution rather than changing the writer inside the originating Thread. Historical AgentSessions may have executed its sequential Turns, but only the current AgentSession may receive another worker Turn.
+[Core Concepts](core-concepts.md#thread) owns Thread meaning and single-flight cardinality. Runtime handoff creates a linked Thread for the receiving execution rather than changing the writer inside the originating Thread. Historical Sandbox participants may have executed its sequential Turns, but only the current Sandbox participant may receive another worker Turn.
 
 ## Parallel Work
 
-Parallel work is represented by multiple Threads, each with at most one Turn in flight. Each concurrently scheduled Goal worker execution receives its own Thread and AgentSession, even when the executions use the same Agent or share a compatible runtime substrate.
+Parallel work is represented by multiple Threads, each with at most one Turn in flight. Each concurrently scheduled Goal worker execution receives its own Thread and Sandbox participant, even when the executions use the same Agent or share a compatible runtime substrate.
 
 The Coordinator Thread remains the narrative addressed to the Coordinator. It retains one reference Item for each worker execution, naming that execution's Thread and current lineage, and MUST NOT accumulate the worker Thread's Items. Results and evidence remain owned by the worker execution's records and are read through the Goal workflow's authorized mechanisms.
 
@@ -193,7 +195,7 @@ Retry or recovery preserves the prior reference Item and its lineage. Because re
 
 A missing dependency blocks reference-Item creation. After creation, a missing, inaccessible, stale, or contradictory execution-Thread or lineage target leaves the immutable reference unresolved and MUST fail closed in projections as unresolved lineage; Core MUST NOT infer a current execution, copy or reconstruct worker Items, retarget the reference, or claim worker status, evidence, or results from another record. Restart applies the same validation from durable Thread, Turn, and Item records. Observable conformance requires exactly one finalized reference Item for each admitted Goal worker execution and requires that Item either resolve to its exact Thread and lineage or project the unresolved failure explicitly without mirrored worker history.
 
-Runtime-native child or sub-agent activity remains private runtime activity or evidence lineage under the outer governed execution. A native parent-child relationship alone MUST NOT create an OpenKit Agent, AgentSession, or Turn; those owners exist only when Core explicitly schedules a separately governed execution.
+Runtime-native child or sub-agent activity remains private runtime activity or evidence lineage under the outer governed execution. A native parent-child relationship alone MUST NOT create an OpenKit Agent, Sandbox participant, or Turn; those owners exist only when Core explicitly schedules a separately governed execution.
 
 ## Handoff And Review
 
@@ -209,7 +211,7 @@ This keeps implementation-review loops visible without creating a special run mo
 
 NanoCore remains the orchestration and governance center. A container, VM or other admitted backend is an execution resource, not the center of the product model. Healthy compatible Sandboxes SHOULD remain reusable; routine NanoCore/Web delivery MUST NOT require NanoHost delivery or destruction of healthy execution resources. A bounded Core disconnect may preserve exact execution only under the existing attempt, identity, sequence and continuity proofs; it does not guarantee every in-flight inference or external call survives.
 
-[Storage](storage.md) owns retained working volumes independently of execution lifetime. Planned environment replacement prepares and validates the candidate before draining affected work, fences every old writer before reattachment, refreshes current authority, and proves the new environment before admitting execution. Replacement may occur during a long-running logical task, but it does not move an active Turn between identities or restore process memory; a successor AgentSession may resume the exact retained native conversation. Failed continuity retains the truthful result the Turn's lifecycle owner determined and permits only new authorized work. [Fault Tolerance](fault-tolerance.md#principles) owns effect uncertainty and recovery responsibility during environment replacement. Image rollback is not data rollback.
+[Storage](storage.md) owns retained working volumes independently of execution lifetime. Planned environment replacement prepares and validates the candidate before draining affected work, fences every old writer before reattachment, refreshes current authority, and proves the new environment before admitting execution. Replacement may occur during a long-running logical task, but it does not move an active Turn between identities or restore process memory; a successor Sandbox participant may resume the exact retained native conversation. Failed continuity retains the truthful result the Turn's lifecycle owner determined and permits only new authorized work. [Fault Tolerance](fault-tolerance.md#principles) owns effect uncertainty and recovery responsibility during environment replacement. Image rollback is not data rollback.
 
 A sleep and a wake are a planned replacement of the Sandbox incarnation on the same retained Volume. The wake restores bytes on disk only and authorizes again before it admits work. A recycle after a failed stop or a version mismatch uses the same path. [Sandbox](sandbox.md#sleep-and-wake) owns sleep, wake and draining.
 
@@ -241,23 +243,23 @@ NanoCore fences mediated route and helper authority without waiting for a Sandbo
 
 ## Execution-Substrate Lifecycle
 
-`protocol.md` owns the closed protocol AgentSession and Turn lifecycle enums. AgentSession identity remains hidden from ordinary product navigation and action. `agent-session.md` owns continuity interpretation. Runtime owns the separate execution-substrate lifecycle and must bind every substrate effect to those existing owners without creating another product workflow.
+The Turn lifecycle is defined in `protocol.md`. Process identity belongs to the Host Epoch. The Host lease governs liveness and placement.
 
-An execution-substrate runtime epoch is the private lifecycle and failure boundary within which a runtime may host zero or more Sandboxes and AgentSessions. It is not a Core product record, protocol lifecycle, public identifier, scheduling object, or replacement for AgentSession identity. Multiple AgentSessions from distinct Threads may share one compatible epoch without sharing identity, lineage, authorization, Workspace truth, or Turn history.
+A Host process can host multiple Sandboxes and participants. Each keeps separate identity, lineage, authorization, Workspace facts and Turn history. An unproved stop holds the affected Sandbox.
 
 The substrate lifecycle has these responsibilities:
 
 1. Creation and admission resolve the current Agent supply, policy, sandbox, workspace, credential, capability, placement, and capacity requirements before effect-capable execution starts. Missing or failed mandatory dependencies block admission.
-2. Liveness and assignment bind the admitted substrate to the exact AgentSession and worker Turn, observe health, and prevent an unproved or incompatible substrate from impersonating the assigned execution.
-3. Interruption preserves the existing Turn, AgentSession, evidence, and effect uncertainty when liveness or control is lost. A known stop does not by itself prove whether an external effect occurred, and an unprovable outcome must not be guessed or replayed automatically.
-4. Ordinary AgentSession termination revokes that AgentSession's control and removes only its local runtime binding and owned resources. It preserves a compatible shared Sandbox and epoch when exact local cleanup and continued sibling safety are proved. When exact local cleanup is not proved, the Sandbox incarnation drains under [Sandbox](sandbox.md#draining).
-5. Invalidation interrupts affected AgentSessions, fences new admissions to that epoch and requests termination of its effect-capable writers. Keep each conflict until evidence covers all writers capable of affecting it. An accepted Sandbox create or delete whose completion is not proved inside its original deadline, or failure of the epoch's own effect infrastructure, MUST invalidate the owning epoch. Loss of the epoch's own containment MUST invalidate it immediately. Otherwise, when other Sandboxes of that epoch hold admitted work, the epoch drains before invalidation under the same rule as a Sandbox incarnation.
+2. Liveness and assignment bind the admitted substrate to the exact Sandbox participant and worker Turn, observe health, and prevent an unproved or incompatible substrate from impersonating the assigned execution.
+3. Interruption preserves the existing Turn, Sandbox participant, evidence, and effect uncertainty when liveness or control is lost. A known stop does not by itself prove whether an external effect occurred, and an unprovable outcome must not be guessed or replayed automatically.
+4. Ordinary Sandbox participant termination revokes that Sandbox participant's control and removes only its local runtime binding and owned resources. It preserves a compatible shared Sandbox and epoch when exact local cleanup and continued sibling safety are proved. When exact local cleanup is not proved, the Sandbox incarnation drains under [Sandbox](sandbox.md#draining).
+5. Invalidation interrupts affected Sandbox participants, fences new admissions to that epoch and requests termination of its effect-capable writers. Keep each conflict until evidence covers all writers capable of affecting it. An accepted Sandbox create or delete whose completion is not proved inside its original deadline, or failure of the epoch's own effect infrastructure, MUST invalidate the owning epoch. Loss of the epoch's own containment MUST invalidate it immediately. Otherwise, when other Sandboxes of that epoch hold admitted work, the epoch drains before invalidation under the same rule as a Sandbox incarnation.
 6. Recovery may adopt only the exact surviving execution under an accepted proof contract. A parent that reconnects is the same incarnation and may keep its live children when the full inventory confirms them. A new process parent adopts no child of its predecessor: a new Worker Shim adopts no Worker, and a new Host agent adopts no Sandbox. Otherwise it completes existing cleanup and preserves interruption or uncertainty. An invalid epoch may return capacity only to the extent that evidence covers the affected writers. A replacement epoch must be compatible, ready, and free of prior mutable execution state. Separately retained working volumes remain subject to fresh authorized attachment and the [scoped fence rules](fault-tolerance.md#input-read-back-and-scoped-release). Replacement and retry require a fresh authorized request and do not rewrite the prior attempt.
 7. Dependency failure before admission blocks launch. Dependency failure after admission follows the same interruption, evidence, cleanup, and fresh-request boundaries; runtime must not synthesize authority or a successful terminal result.
 
-A pending approval or user-input request never pauses the Turn that raised it and never closes its AgentSession. A worker's outcome is delivered on a later Turn of the same Thread, which the current AgentSession executes, or a successor that resumes the native conversation when that binding has ended. Outcomes for the internal Assistant or for a person are delivered by their own owners without an AgentSession. The Goal owner admits ordinary Tasks through the existing worker path. A Goal-dispatched Task is an ordinary worker Turn, and this runtime adds no separate Goal execution path.
+A pending approval or user-input request never pauses the Turn that raised it and never closes its Sandbox participant. A worker's outcome is delivered on a later Turn of the same Thread, which the current Sandbox participant executes, or a successor that resumes the native conversation when that binding has ended. Outcomes for the internal Assistant or for a person are delivered by their own owners without a Sandbox participant. The Goal owner admits ordinary Tasks through the existing worker path. A Goal-dispatched Task is an ordinary worker Turn, and this runtime adds no separate Goal execution path.
 
-An execution substrate can fail while a Turn remains inspectable or eligible for a separately authorized retry, and after a Turn completes, is cancelled, or fails, its AgentSession remains reusable only when the owning runtime can prove that continuity and reuse are safe. Failure of one shared epoch may interrupt multiple AgentSessions, but it MUST NOT merge their identities, lineages, evidence, or terminal outcomes.
+An execution substrate can fail while a Turn remains inspectable or eligible for a separately authorized retry, and after a Turn completes, is cancelled, or fails, its Sandbox participant remains reusable only when the owning runtime can prove that continuity and reuse are safe. Failure of one shared epoch may interrupt multiple Sandbox participants, but it MUST NOT merge their identities, lineages, evidence, or terminal outcomes.
 
 [Governed repair](mediation.md#governed-repair-calls) uses kernel execution steps. It MUST remain callable with Server work, Workspace, and extension stores absent.
 
@@ -280,37 +282,37 @@ AgentCatalogEntry
   -> selected AgentManifest
   -> resolved setup
   -> materialized runtime setup
-  -> AgentSession
+  -> Sandbox participant
   -> Turn
   -> Item[]
 ```
 
 `resolved setup` and `materialized runtime setup` are implementation-layer records unless promoted by a future core document. Core docs should define the abstraction and compatibility rules before locking field names.
 
-Core protocol records may expose stable Agent catalog entries, product-safe runtime availability, capability summaries, readiness, status, and Sandbox summaries. AgentSession identity and lineage may appear only in authorized internal protocol, audit, or operator diagnostics and not as ordinary product navigation or action.
+Core protocol records may expose stable Agent catalog entries, product-safe runtime availability, capability summaries, readiness, status, and Sandbox summaries. Sandbox participant identity and lineage may appear only in authorized internal protocol, audit, or operator diagnostics and not as ordinary product navigation or action.
 
 Adapter-native launch config, runtime config snapshots, absolute local paths, worker-private paths, process commands, environment variables, provider wiring, and generated files remain implementation-layer data.
 
 ## Invariants
 
 - A turn MUST be represented as the core execution unit instead of introducing `AgentRun` or `TaskRun` as default core objects.
-- A worker-executed Turn MUST be assigned to one AgentSession before dispatch. A queued pending worker Turn MAY omit AgentSession only before dispatch under the protocol exception; Core-local service Turns retain their separate exception.
-- Runtime MUST NOT admit more than one in-flight Turn in a Thread or AgentSession; concurrent work MUST use distinct Threads and AgentSessions.
+- Each dispatched Worker run MUST use the exact admitted participant, package and original attempt.
+- Runtime MUST NOT admit more than one in-flight Turn in a Thread or Sandbox participant; concurrent work MUST use distinct Threads and Sandbox participants.
 - A recurring instruction MUST enter execution through an ordinary Turn admission and MUST NOT create a second execution lifecycle, duplicate Turn outcome, or resubmit an accepted Turn because its later execution failed or became uncertain.
-- Runtime MUST keep Sandbox, Harness, AgentSession binding, and active Turn attempt as distinct private projections; placement sharing MUST NOT become identity, authority, lineage, or outcome sharing.
-- An idle AgentSession MAY consume open-session capacity but MUST NOT retain an active-Turn attempt or authority to begin another Turn.
+- Runtime MUST keep Sandbox, Harness, Harness handle, and active Turn attempt as distinct private projections; placement sharing MUST NOT become identity, authority, lineage, or outcome sharing.
+- An idle Sandbox participant MAY consume open-session capacity but MUST NOT retain an active-Turn attempt or authority to begin another Turn.
 - Concurrent Goal worker Items MUST remain in their execution Threads; the Coordinator Thread MUST retain references rather than copied worker history.
-- AgentSessions MUST NOT replace Thread history, Item history, Knowledge, or Artifacts as the durable product record.
+- Sandbox participants MUST NOT replace Thread history, Item history, Knowledge, or Artifacts as the durable product record.
 - Runtime-private task graphs, process handles, provider sessions, launch commands, and backend IDs MUST NOT leak into the core protocol as stable fields.
 - An execution substrate MUST NOT normalize runtime-native activity into product records, accept a candidate record, or store canonical product truth.
 - Normalized runtime output MUST be treated as a candidate claim subject to Core verification, including verification that it was produced by the exact adapter the launch authority named.
 - An execution substrate MUST NOT cache a received authorization, policy decision, capability grant, or lease state, and MUST NOT let a bounded buffer of facts it produced become authority, durable history, or a recovery input.
 - A substrate MAY hold bounded produced-fact buffers only when overflow or expiry is a truthful failure through the owning record's contract rather than silent loss.
-- Handoff, review, retry, and refinement MUST map back to Thread, Turn, Item, Artifact, ApprovalRequest, Agent, and AgentSession records.
+- Handoff, review, retry, and refinement MUST map back to Thread, Turn, Item, Artifact, ApprovalRequest, Agent, and Sandbox participant records.
 - Runtime MUST NOT release capacity, reuse a substrate, or claim replacement until its owning cleanup and continuity proofs succeed.
-- Ordinary AgentSession termination MAY clean only that AgentSession's native binding and local resources, MUST preserve a compatible shared Sandbox and sibling AgentSessions when exact cleanup and continued safety are proved, and MUST NOT force replacement of a compatible shared execution-substrate epoch.
+- Ordinary Sandbox participant termination MAY clean only that Sandbox participant's native binding and local resources, MUST preserve a compatible shared Sandbox and sibling Sandbox participants when exact cleanup and continued safety are proved, and MUST NOT force replacement of a compatible shared execution-substrate epoch.
 - An accepted Sandbox create or delete that is not proved inside its original deadline, or failure of the epoch's own containment or effect infrastructure, MUST invalidate the complete owning epoch. Loss of the epoch's own containment requires immediate invalidation. Capacity MUST stay fenced until the prior effect domain is terminated and a fresh epoch is proved ready.
-- A shared execution-substrate epoch MUST NOT merge the identity, lineage, authorization, workspace truth, evidence, or terminal outcome of the AgentSessions it hosts.
+- A shared execution-substrate epoch MUST NOT merge the identity, lineage, authorization, workspace truth, evidence, or terminal outcome of the Sandbox participants it hosts.
 - The environment provider and the Worker Shim MUST NOT decide admission, exclusion, release or replacement. They converge on desired state from Core and report observations.
 - A report from inside a Sandbox MUST be treated as evidence and MUST NOT release an exclusion by itself.
 - A new process parent MUST NOT adopt a Worker or a Sandbox of its predecessor.
@@ -319,6 +321,6 @@ Adapter-native launch config, runtime config snapshots, absolute local paths, wo
 
 OpenKit does not use `AgentRun` or `TaskRun` as core runtime concepts.
 
-Product surfaces may introduce task-like or job-like read models for user comprehension, but those projections must map back to Thread, Turn, Item, Artifact, ApprovalRequest, Agent, and AgentSession records without exposing AgentSession as a conversation or user action.
+Product surfaces may introduce task-like or job-like read models for user comprehension, but those projections must map back to Thread, Turn, Item, Artifact, ApprovalRequest, Agent, and Sandbox participant records without exposing Sandbox participant as a conversation or user action.
 
 Agent-private runtime terms may exist inside adapters. They should not leak into the core protocol unless intentionally promoted.

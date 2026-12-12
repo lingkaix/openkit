@@ -30,20 +30,8 @@
       "portable staging insert @ apps/nanocore/src/lib/store.ts",
       "work-observation metadata patch @ apps/nanocore/src/storage/control-store-product-records.ts"
     ],
-    "control_turns|thread-and-session-lineage": [
+    "control_turns|thread-lineage": [
       "generic control-product insert/update @ apps/nanocore/src/storage/control-store-products.ts",
-      "portable staging insert @ apps/nanocore/src/lib/store.ts"
-    ],
-    "control_agent_sessions|metadata-status-and-payload": [
-      "generic control-product insert/update @ apps/nanocore/src/storage/control-store-products.ts",
-      "portable staging insert @ apps/nanocore/src/lib/store.ts"
-    ],
-    "control_agent_sessions|thread-and-workspace-lineage": [
-      "generic control-product insert/update @ apps/nanocore/src/storage/control-store-products.ts",
-      "portable staging insert @ apps/nanocore/src/lib/store.ts"
-    ],
-    "control_agent_sessions|retained-storage-and-native-handle": [
-      "generic control-product payload replacement @ apps/nanocore/src/storage/control-store-products.ts",
       "portable staging insert @ apps/nanocore/src/lib/store.ts"
     ],
     "worker_backend_sessions|lifecycle-state-and-cleaned-proof": [
@@ -113,24 +101,6 @@
       "queue an idle or settled operation @ apps/nanocore/src/runtime/nanohost-harness-records.ts",
       "retain unknown operation result @ apps/nanocore/src/runtime/nanohost-harness-records.ts",
       "settle dispatched operation @ apps/nanocore/src/runtime/nanohost-harness-records.ts"
-    ],
-    "agent_session_runtime_bindings|binding-lineage-and-compatibility": [
-      "copy measured image digest @ apps/nanocore/src/runtime/nanohost-harness-records.ts",
-      "insert opening binding @ apps/nanocore/src/runtime/nanohost-harness-records.ts"
-    ],
-    "agent_session_runtime_bindings|native-handle-readiness": [
-      "insert pending handle @ apps/nanocore/src/runtime/nanohost-harness-records.ts",
-      "update runtime binding state and handle projection @ apps/nanocore/src/runtime/nanohost-harness-records.ts"
-    ],
-    "agent_session_runtime_bindings|binding-lifecycle": [
-      "delete binding on close @ apps/nanocore/src/runtime/nanohost-harness-records.ts",
-      "insert opening clean binding @ apps/nanocore/src/runtime/nanohost-harness-records.ts",
-      "update active/open/failed binding state @ apps/nanocore/src/runtime/nanohost-harness-records.ts",
-      "write runtime environment check versions @ apps/nanocore/src/runtime/nanohost-harness-records.ts"
-    ],
-    "agent_session_runtime_bindings|binding-row-existence": [
-      "delete binding on session close @ apps/nanocore/src/runtime/nanohost-harness-records.ts",
-      "insert opening binding @ apps/nanocore/src/runtime/nanohost-harness-records.ts"
     ],
     "worker_storage_bindings|layout-scope-and-targets": [
       "insert idle binding @ apps/nanocore/src/runtime/worker-storage-binding-records.ts",

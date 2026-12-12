@@ -76,7 +76,6 @@ export async function preparePrivateReportDraft(input: {
       {
         turnId,
         agentId: null,
-        agentSessionId: null,
         executorKind: 'person',
         externallyInfluenced: true,
         triggerSource: {

@@ -23,6 +23,7 @@ import {
 import { getControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
 import type { WorkspaceDb } from '../storage/db.js';
 import { StoredTurnV1Schema } from '../storage/retained-work-metadata-v1.js';
+import { launchForTurn } from '../storage/turn-launch-records.js';
 import {
   readWorkerCheckpointRuntimeEvidence,
   recordWorkerCheckpointRuntimeEvidence,
@@ -828,7 +829,7 @@ function acknowledgedCollectedTaskCheckpoint(
   ) {
     return null;
   }
-  const sessionId = turn.agentSessionId ?? null;
+  const sessionId = launchForTurn(workspaceDb.sqlite, turn);
   if (input.workerSessionId !== undefined && input.workerSessionId !== sessionId) return null;
 
   const receipts = workspaceDb.sqlite

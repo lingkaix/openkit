@@ -63,7 +63,7 @@ export async function reconcileInterruptedConversationWorkerClaim(
     turn.owner.kind !== 'workspace' ||
     turn.status !== 'interrupted' ||
     turn.error?.code !== 'turn_cancelled' ||
-    turn.agentSessionId
+    (store.getTurnLineage(turn)?.launchId ?? null)
   )
     return;
   const entries = listSchedulerAdmissionEntriesForTurn(coreDb, {

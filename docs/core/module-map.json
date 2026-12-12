@@ -191,7 +191,13 @@
         {
           "id": "P61",
           "path": "apps/nanocore/src/storage/turn-launch-records.ts",
-          "exports": ["LaunchEvidenceSchema", "readOriginalTurnRun", "readTurnSandboxRun"]
+          "exports": [
+            "LaunchEvidenceSchema",
+            "readOriginalTurnRun",
+            "readTurnSandboxRun",
+            "readMaterializationLaunch",
+            "launchForTurn"
+          ]
         },
         {
           "id": "P33",
@@ -795,7 +801,7 @@
         {
           "id": "P59",
           "path": "apps/nanocore/src/runtime/nanohost-attempt-records.ts",
-          "exports": ["observeResidentWorker"]
+          "exports": ["listResidentWorkers", "observeResidentWorker"]
         },
         {
           "id": "P54",
@@ -1110,7 +1116,8 @@
           "path": "apps/nanocore/src/runtime/aep-snapshot-ledger.ts",
           "exports": [
             "findNamedAgentEnvironmentPackageSnapshotAtDataRoot",
-            "agentSessionCompatibilityKeyFromPackage"
+            "agentSessionCompatibilityKeyFromPackage",
+            "listExportableAgentEnvironmentPackageSnapshots"
           ]
         },
         {

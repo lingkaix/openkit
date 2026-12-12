@@ -88,7 +88,7 @@ async function retainCompletedTaskFixture(
   store: FsStore,
   db: WorkspaceDb,
   turnId: string,
-  closeSession = true
+  _closeSession = true
 ): Promise<void> {
   await shutdownTestStoreWorker();
   const dataRoot = store.getDataRoot()!;
@@ -142,11 +142,6 @@ async function retainCompletedTaskFixture(
       ...records,
       defaultKnowledgeBaseId,
       turns: records.turns.map((turn) => (turn.id === turnId ? historical : turn)),
-      agentSessions: records.agentSessions.map((session) =>
-        closeSession && session.id === original.agentSessionId
-          ? { ...session, status: 'closed' as const, updatedAt: completedAt }
-          : session
-      ),
       turnEvents: records.streamEvents.map(
         ([id, events]) =>
           [
@@ -571,16 +566,6 @@ export async function fixture(
     const prompt = serializeStructuredWorkerDelegationRequest(request);
     const agentSessionId = testEntityId('as', requestId);
     const sessionStartedAt = new Date().toISOString();
-    await store.createAgentSession({
-      id: agentSessionId,
-      agentId,
-      workspaceId: workspace.id,
-      threadId: thread.id,
-      status: 'busy',
-      message: null,
-      createdAt: sessionStartedAt,
-      updatedAt: sessionStartedAt,
-    });
     let turn = await store.createTurn(
       workspace.id,
       thread.id,
@@ -591,7 +576,6 @@ export async function fixture(
         startedAt: sessionStartedAt,
         executorKind: 'worker',
         agentId,
-        agentSessionId,
         turnId: deriveEntityId('tu', {
           command: 'task.start',
           actorId: userId,
@@ -802,16 +786,6 @@ export async function fixture(
       const followupInput = 'Continue the same bounded issue review.';
       const followupSessionId = testEntityId('as', `${requestId}:continuation`);
       const followupStartedAt = new Date().toISOString();
-      await store.createAgentSession({
-        id: followupSessionId,
-        agentId,
-        workspaceId: workspace.id,
-        threadId: thread.id,
-        status: 'busy',
-        message: null,
-        createdAt: followupStartedAt,
-        updatedAt: followupStartedAt,
-      });
       turn = await store.createTurn(
         workspace.id,
         thread.id,
@@ -821,7 +795,6 @@ export async function fixture(
         {
           startedAt: followupStartedAt,
           agentId,
-          agentSessionId: followupSessionId,
           executorKind: 'worker',
           triggerSource: { kind: 'user-input', summary: 'Administrator continuation.' },
         }

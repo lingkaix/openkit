@@ -195,11 +195,11 @@ export function isResourcePolicyRequesterCurrent(
       turn.threadId === record.threadId &&
       turn.id === record.raisingTurnId &&
       turn.agentId === record.agentId &&
-      turn.agentSessionId === record.agentSessionId &&
-      turn.agentSessionId === origin.lineage.agentSessionId &&
+      dependencies.store.getTurnLineage(turn)?.launchId === record.agentSessionId &&
+      record.agentSessionId === origin.lineage.agentSessionId &&
       responsibleUserIdForActor(turn.triggerActor) === record.responsibleUserId &&
       !!turn.agentId &&
-      !!turn.agentSessionId &&
+      !!record.agentSessionId &&
       isThreadIdVisible(
         dependencies.store,
         record.workspaceId,
@@ -211,7 +211,7 @@ export function isResourcePolicyRequesterCurrent(
           kind: 'agent',
           userId: record.responsibleUserId,
           agentId: turn.agentId,
-          processId: turn.agentSessionId,
+          processId: record.agentSessionId,
         }
       ) &&
       dependencies.manager.current().agentManifests.some((agent) => agent.id === turn.agentId) &&

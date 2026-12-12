@@ -11,7 +11,6 @@ import {
   KnowledgeBaseIdSchema,
   readRetainedV1,
   UserIdSchema,
-  verifyObjectFactGate,
 } from '@openkit/protocol';
 import Database from 'better-sqlite3';
 import { desc, eq, sql } from 'drizzle-orm';
@@ -34,7 +33,6 @@ import { StoredThreadSnapshotV1Schema } from './retained-work-events-v1.js';
 import {
   projectTurnStatus,
   publishedTurnState,
-  StoredAgentSessionV1Schema,
   StoredTurnRowV1Schema,
   StoredTurnV1Schema,
   StoredWorkOwnerV1Schema,
@@ -45,7 +43,6 @@ import {
 } from './retained-work-metadata-v1.js';
 import {
   artifactVersionHeads,
-  controlAgentSessions,
   controlProductEntries,
   controlThreads,
   controlTurns,
@@ -84,7 +81,7 @@ export const ControlProductContentMountSchema = z
 export type ControlProductContentMount = z.infer<typeof ControlProductContentMountSchema>;
 
 /** Physical product kinds project existing retained families; they are not new product concepts. */
-export const ControlProductKindSchema = z.enum(['workspace', 'thread', 'agent-session', 'turn']);
+export const ControlProductKindSchema = z.enum(['workspace', 'thread', 'turn']);
 
 export type ControlProductKind = z.infer<typeof ControlProductKindSchema>;
 
@@ -378,14 +375,12 @@ export function writeControlTurnObservationPatch(
 export const tables = {
   workspace: 'control_workspaces',
   thread: 'control_threads',
-  'agent-session': 'control_agent_sessions',
   turn: 'control_turns',
 } as const;
 
 const schemas = {
   workspace: StoredWorkspaceV1Schema,
   thread: StoredThreadSnapshotV1Schema,
-  'agent-session': StoredAgentSessionV1Schema,
   turn: StoredTurnV1Schema,
 } as const;
 
@@ -396,7 +391,6 @@ type MetadataRow = {
   record_json: string;
   workspace_id?: string | null;
   thread_id?: string | null;
-  agent_session_id?: string | null;
   status?: string;
 };
 
@@ -414,7 +408,7 @@ export function decode(
   kind: ControlProductKind,
   value: unknown,
   owner: ControlProductOwner,
-  turnColumns?: { state: TurnState; agentSessionId: string | null | undefined }
+  turnColumns?: { state: TurnState }
 ): Record<string, unknown> {
   if (!value || typeof value !== 'object' || Array.isArray(value))
     throw new ControlProductPreconditionError();
@@ -452,14 +446,8 @@ export function decode(
     return {
       ...metadata,
       status: projectTurnStatus(turnColumns.state, terminalReason),
-      agentSessionId: StoredTurnV1Schema.shape.agentSessionId.parse(turnColumns.agentSessionId),
     };
   }) as Record<string, unknown>;
-  if (isMainThread && kind === 'agent-session' && owner.kind === 'workspace')
-    assertWorkspaceWorkOwner(
-      { owner: { kind: 'workspace', workspaceId: record.workspaceId } },
-      owner.workspaceId
-    );
   if (kind === 'thread' || kind === 'turn') assertControlProductOwner(owner, record.owner);
   else if (
     owner.kind !== 'workspace' ||
@@ -504,7 +492,7 @@ export function readProductWithRawRecord(
     prepared?.set(kind, statement);
   }
   const row = statement.get(id) as MetadataRow | undefined;
-  return row === undefined ? undefined : decodeRow(sqlite, kind, row, owner, prepared);
+  return row === undefined ? undefined : decodeRow(kind, row, owner);
 }
 
 /** Reads one bounded metadata page on the supplied owner connection and its current snapshot. */
@@ -513,8 +501,7 @@ export function listProducts(
   owner: ControlProductOwner,
   kind: ControlProductKind,
   afterId = '',
-  limit: number = CONTROL_PRODUCT_LIMITS.pageRows,
-  prepared?: ProductReadStatements
+  limit: number = CONTROL_PRODUCT_LIMITS.pageRows
 ): ControlProductSnapshot[] {
   ControlProductKindSchema.parse(kind);
   if (!Number.isSafeInteger(limit) || limit < 1 || limit > CONTROL_PRODUCT_LIMITS.pageRows)
@@ -522,7 +509,7 @@ export function listProducts(
   const rows = sqlite
     .prepare(`SELECT * FROM ${tables[kind]} WHERE id>? ORDER BY id LIMIT ?`)
     .all(afterId, limit) as MetadataRow[];
-  return rows.map((row) => decodeRow(sqlite, kind, row, owner, prepared));
+  return rows.map((row) => decodeRow(kind, row, owner));
 }
 
 /** Turn metadata ordered by its immutable first native admission, independent of start time. */
@@ -555,7 +542,7 @@ export function listThreadTurnProducts(
   return rows.map((row) => {
     if (!Number.isSafeInteger(row.admission_order) || row.admission_order <= 0)
       throw new ControlProductPreconditionError();
-    return { ...decodeRow(sqlite, 'turn', row, owner), admissionOrder: row.admission_order };
+    return { ...decodeRow('turn', row, owner), admissionOrder: row.admission_order };
   });
 }
 
@@ -646,7 +633,7 @@ export function readThreadTurnWindow(
     admission_order: number;
   })[];
   return rows.map((row) => ({
-    ...decodeRow(sqlite, 'turn', row, owner),
+    ...decodeRow('turn', row, owner),
     admissionOrder: row.admission_order,
   }));
 }
@@ -680,7 +667,7 @@ export function readThreadTurnSnapshot(
     .prepare('SELECT * FROM control_turns WHERE id=? AND thread_id=?')
     .get(turnId, threadId) as (MetadataRow & { admission_order: number }) | undefined;
   return row
-    ? { ...decodeRow(sqlite, 'turn', row, owner), admissionOrder: row.admission_order }
+    ? { ...decodeRow('turn', row, owner), admissionOrder: row.admission_order }
     : undefined;
 }
 
@@ -883,44 +870,20 @@ export function readProductEntries(
 }
 
 /** Rejects disagreements between indexed SQL authority and its retained metadata view. */
-function decodeRow(
-  sqlite: Database.Database,
-  kind: ControlProductKind,
-  row: MetadataRow,
-  owner: ControlProductOwner,
-  prepared?: ProductReadStatements
-) {
+function decodeRow(kind: ControlProductKind, row: MetadataRow, owner: ControlProductOwner) {
   if (row.schema_version !== 1 || !Number.isSafeInteger(row.revision) || row.revision < 1)
     throw new ControlProductPreconditionError();
   const rawRecord = JSON.parse(row.record_json) as Record<string, unknown>;
   const turnState = kind === 'turn' ? TurnStateSchema.parse(row.status) : undefined;
-  const record = decode(
-    kind,
-    rawRecord,
-    owner,
-    turnState ? { state: turnState, agentSessionId: row.agent_session_id } : undefined
-  );
+  const record = decode(kind, rawRecord, owner, turnState ? { state: turnState } : undefined);
   if (
     record.id !== row.id ||
-    ((kind === 'thread' || kind === 'agent-session') && row.status !== record.status) ||
+    (kind === 'thread' && row.status !== record.status) ||
     (kind === 'thread' &&
       row.workspace_id !== (owner.kind === 'workspace' ? owner.workspaceId : null)) ||
-    (kind === 'agent-session' &&
-      (row.workspace_id !== record.workspaceId || row.thread_id !== record.threadId)) ||
     (kind === 'turn' && row.thread_id !== record.threadId)
   )
     throw new ControlProductPreconditionError();
-  if (kind === 'turn' && record.agentSessionId != null) {
-    const session = readProduct(
-      sqlite,
-      owner,
-      'agent-session',
-      String(record.agentSessionId),
-      prepared
-    );
-    if (!session || session.record.threadId !== record.threadId)
-      throw new ControlProductPreconditionError();
-  }
   return { revision: row.revision, record, rawRecord, turnState };
 }
 
@@ -1068,7 +1031,8 @@ const workspaceProductReaders = new Map<
 export function getWorkspaceProductReadHandle(
   path: string,
   owner: Extract<ControlProductOwner, { kind: 'workspace' }>,
-  borrowed?: Database.Database
+  borrowed?: Database.Database,
+  existingOnly = false
 ): ControlStoreProductReadHandle {
   if (borrowed) return openControlStoreProductReadHandle(path, owner, borrowed);
   path = resolve(path);
@@ -1083,6 +1047,7 @@ export function getWorkspaceProductReadHandle(
         throw new ControlProductPreconditionError();
       return cached.reader;
     }
+    if (existingOnly) throw new ControlProductPreconditionError();
     const reader = openControlStoreProductReadHandle(path, owner);
     workspaceProductReaders.set(path, { owner: { ...owner }, identity, reader });
     const owned = ownedMainReadHandles.get(reader.sqlite);
@@ -1240,7 +1205,7 @@ function bindProductReadHandle(
     /** Materializes at most one bounded page; no cursor or transaction escapes. */
     list(kind: ControlProductKind, afterId = '', limit = CONTROL_PRODUCT_LIMITS.pageRows) {
       assertReaderOpen();
-      return listProducts(sqlite, owner, kind, afterId, limit, prepared);
+      return listProducts(sqlite, owner, kind, afterId, limit);
     },
     /** Reads a bounded page from the requested Thread's admission index. */
     threadTurns(threadId, afterAdmissionOrder = 0, limit = CONTROL_PRODUCT_LIMITS.pageRows) {
@@ -1284,23 +1249,14 @@ export function workspaceHistoryWrites(
   sqlite: Database.Database,
   input:
     | WorkspaceAgentBootstrap
-    | Pick<
-        WorkspaceAgentBootstrap,
-        'workspaceId' | 'workspace' | 'threads' | 'sessions' | 'turns' | 'entries'
-      >
+    | Pick<WorkspaceAgentBootstrap, 'workspaceId' | 'workspace' | 'threads' | 'turns' | 'entries'>
 ) {
   const scoped = 'scopes' in input ? input : undefined;
   const owner = { kind: 'workspace', workspaceId: input.workspaceId } as const;
   const database = drizzle(sqlite);
   return {
     readEvidence() {
-      for (const table of [
-        controlWorkspaces,
-        controlThreads,
-        controlAgentSessions,
-        controlTurns,
-        controlProductEntries,
-      ])
+      for (const table of [controlWorkspaces, controlThreads, controlTurns, controlProductEntries])
         if (database.select().from(table).limit(1).get())
           throw new ControlProductPreconditionError();
       return { kind: 'proceed' as const, evidence: undefined };
@@ -1343,25 +1299,6 @@ export function workspaceHistoryWrites(
           );
           writeAgentScopes(sqlite, scope.threadId, input.workspaceId, { [key]: fact });
         }
-      for (const session of input.sessions) {
-        decode('agent-session', session, owner);
-        verifyObjectFactGate({
-          ownerModule: 'History',
-          object: 'Agent',
-          originalKey: String(session.id),
-          versionEvidence: { kind: 'initial', existingRowPresent: false },
-          liveAuthority: true,
-        });
-        database
-          .insert(controlAgentSessions)
-          .values({
-            ...metadata(session),
-            workspaceId: String(session.workspaceId),
-            threadId: String(session.threadId),
-            status: String(session.status),
-          })
-          .run();
-      }
       for (const turn of input.turns) {
         decode('turn', turn, owner);
         if (scoped && (turn.status === 'pending' || turn.status === 'running'))
@@ -1371,7 +1308,6 @@ export function workspaceHistoryWrites(
           .values({
             ...metadata(turn),
             threadId: String(turn.threadId),
-            agentSessionId: typeof turn.agentSessionId === 'string' ? turn.agentSessionId : null,
             status: publishedTurnState(turn.status),
             recordJson: turnRowJson(turn),
           })

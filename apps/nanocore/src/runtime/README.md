@@ -295,7 +295,7 @@ A correlated `reference.import` file-data admission refusal uses the existing ex
 
 ## Related Design
 
-- [AgentSession](../../../../docs/core/agent-session.md)
+- [Worker continuity](../../../../docs/core/runtime-model.md)
 - [Storage Layout And Record Ownership](legacy:docs/specs/20260703-storage_layout_record_ownership.md)
 - [Worker Context Package](legacy:docs/specs/20260703-worker_context_package.md)
 - [Worker Runtime Sub-agent Provenance](legacy:docs/specs/20260711-worker_runtime_subagent_provenance.md)

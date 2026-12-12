@@ -1,78 +1,15 @@
 import { z } from 'zod';
-import {
-  AgentIdSchema,
-  AgentProfileIdSchema,
-  AgentSessionIdSchema,
-  ThreadIdSchema,
-  WorkspaceIdSchema,
-} from '../common/ids.js';
+import { AgentIdSchema, AgentProfileIdSchema } from '../common/ids.js';
 import { TimestampSchema } from '../common/timestamps.js';
 
 /**
- * Closed lifecycle states for AgentSessions.
- */
-export const AgentSessionStatusSchema = z.enum([
-  'created',
-  'initializing',
-  'ready',
-  'busy',
-  'idle',
-  'degraded',
-  'interrupted',
-  'failed',
-  'closed',
-]);
-
-/**
- * Closed lifecycle state for an AgentSession.
- */
-export type AgentSessionStatus = z.infer<typeof AgentSessionStatusSchema>;
-
-/** Non-terminal AgentSession statuses (compat projection only; not liveness authority). */
-export const CURRENT_AGENT_SESSION_STATUSES: ReadonlySet<AgentSessionStatus> = new Set([
-  'created',
-  'initializing',
-  'ready',
-  'busy',
-  'idle',
-  'degraded',
-]);
-
-/** Returns whether one AgentSession status remains current for its Thread. */
-export function isCurrentAgentSessionStatus(status: AgentSessionStatus): boolean {
-  return CURRENT_AGENT_SESSION_STATUSES.has(status);
-}
-
-/**
- * Product-safe sandbox summary for an agent or AgentSession.
+ * Product-safe sandbox summary for an agent.
  */
 export const AgentSandboxSummarySchema = z.object({
   access: z.enum(['none', 'read-only', 'read-write']),
   workspaceRootRefs: z.array(z.string().min(1)).default([]),
   summary: z.string().min(1).nullable(),
 });
-
-/**
- * Product-visible AgentSession record without adapter-native launch details.
- */
-export const AgentSessionSchema = z.object({
-  /** Missing is influenced; only Core can establish a known-clear context. */
-  externallyInfluenced: z.boolean().optional(),
-  id: AgentSessionIdSchema,
-  agentId: AgentIdSchema,
-  workspaceId: WorkspaceIdSchema,
-  threadId: ThreadIdSchema,
-  status: AgentSessionStatusSchema,
-  message: z.string().min(1).nullable(),
-  sandboxSummary: AgentSandboxSummarySchema.nullable().default(null),
-  createdAt: TimestampSchema,
-  updatedAt: TimestampSchema,
-});
-
-/**
- * Product-visible AgentSession record.
- */
-export type AgentSession = z.infer<typeof AgentSessionSchema>;
 
 /**
  * Stable capability summary advertised for an agent catalog entry.

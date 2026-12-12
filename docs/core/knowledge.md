@@ -178,7 +178,7 @@ External domain systems own their raw source-of-truth records; OpenKit may cite,
 
 ## Carried External Influence
 
-Knowledge and personal Memory written from an externally influenced agent context MUST carry its influence bit. Governed retrieval of that material MUST set the reading agent context's sticky bit before use. Summaries and derived representations MUST preserve it; absent or unknown ancestry counts as influenced. A Review MUST NOT erase influence or grant authority. [Protocol](protocol.md) and [AgentSession](agent-session.md) own the reading context's state; [Security](security.md) coordinates the rule ([Security Program Rulings](legacy:docs/decisions/20261109-security_program_rulings.md)).
+Knowledge and personal Memory written from an externally influenced agent context MUST carry its influence bit. Governed retrieval of that material MUST set the reading agent context's sticky bit before use. Summaries and derived representations MUST preserve it; absent or unknown ancestry counts as influenced. A Review MUST NOT erase influence or grant authority. [Protocol](protocol.md) and [Worker continuity](runtime-model.md) own the reading context's state; [Security](security.md) coordinates the rule ([Security Program Rulings](legacy:docs/decisions/20261109-security_program_rulings.md)).
 
 ## Invariants
 

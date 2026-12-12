@@ -16,7 +16,6 @@ import {
 } from '@openkit/config-schema';
 import {
   allocateEntityId,
-  compareCodeUnits,
   deriveEntityId,
   GitFailureExplanationSchema,
   isEntityId,
@@ -76,7 +75,6 @@ import { readAssistantTaskHandoffSource } from '../internal-agents/assistant-han
 import type { FsStore, TerminalTurnPublication } from '../lib/store.js';
 import { OperationError, WORKSPACE_ACCESS_DENIED } from '../operation-error.js';
 import { createOperationEngine } from '../operation-invocation.js';
-import { WORKER_TURN_LAUNCH_POLICY_SNAPSHOT_ID } from '../policy/permission-decisions.js';
 import {
   findSchedulerAdmissionForTurn,
   requireSchedulerAdmissionEntry,
@@ -174,6 +172,7 @@ import {
   readReleasedResident,
   receiptWorkspace,
 } from './nanohost-attempt-records.js';
+import { publishRecoveredWorkerReport } from './worker-recovery.js';
 
 export { agentSessionCompatibilityKeyFromPackage } from './aep-snapshot-ledger.js';
 
@@ -190,7 +189,6 @@ import {
   closeSchedulerExecutionAttemptWithFence,
   ExecutionAttemptRefusal,
   finalizeSchedulerExecutionAttemptInput,
-  isSchedulerExecutionBusyRefusal,
   listOpenSchedulerExecutionAttempts,
   listSchedulerExecutionAttemptsForTurn,
   markSchedulerExecutionAttemptClosing,
@@ -246,7 +244,6 @@ import type { PublicNetworkConfiguration } from './public-network-grants.js';
 import { readFrozenSchedulerInput } from './scheduler-dispatch-frozen-input.js';
 import { readFrozenSchedulerInputForTurn } from './scheduler-dispatch-input.js';
 import type {
-  AgentSessionReadModel,
   CommitPreparedAgentSessionForTurnInput,
   CommittedHarnessLoginPreparation,
   PrepareAgentSessionForTurnInput,
@@ -310,7 +307,6 @@ import { WorkerReleaseIncompatibleError } from './worker-release-identity.js';
 import { importWorkerRuntimeProvenance } from './worker-runtime-provenance.js';
 import {
   getWorkerStorageBinding,
-  getWorkerStorageBindingForSandbox,
   resolveWorkerStorageWorkSlotRef,
   WorkerStorageBindingError,
   workerStorageDefaultWorkSlotRef,
@@ -1250,7 +1246,6 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
     'item.created',
     'item.completed',
     'artifact.created',
-    'agent.session.updated',
     'turn.completed',
     'error',
   ];
@@ -2119,9 +2114,6 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
         'The predecessor handle was not removed.',
         409
       );
-    await withSchedulerPreparationPublication(coreDb, input.attemptId, () =>
-      store.updateAgentSession(current.id, { status: 'closed', updatedAt: this.currentTime() })
-    );
     checkPreparation();
     await finalizeInput(residentBindingRef);
     if (preparation.harnessLoginSelection?.departure)
@@ -3545,7 +3537,8 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
       attempt.outcomeRef !== `turn:${attempt.turnId}:${status}` ||
       workspaceIdForOwner(turn.owner) !== attempt.workspaceId ||
       turn.threadId !== attempt.threadId ||
-      turn.agentSessionId !== attempt.agentSessionId ||
+      readPublishedTurnRun(workspaceDbPath(this.coreDb!.dataRoot, attempt.workspaceId), attempt)
+        ?.reservation.attemptId !== attempt.attemptId ||
       turn.status !== status ||
       terminals.length !== 1 ||
       terminal?.type !== 'turn-completed' ||
@@ -3990,30 +3983,6 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
             agentSessionId: resolvedAgentSessionId,
             attemptId: launchContext.attemptId!,
           });
-        const agentSession =
-          existingAgentSession || recycle
-            ? await store.updateAgentSession(resolvedAgentSessionId, {
-                configVersion: turn.configVersion,
-                environmentPackageSnapshotId: launchPackage.snapshotId,
-                message: null,
-                status: 'initializing',
-                updatedAt: timestamp,
-              })
-            : await store.createAgentSession({
-                agentId: manifest.id,
-                configVersion: turn.configVersion,
-                createdAt: timestamp,
-                environmentPackageSnapshotId: launchPackage.snapshotId,
-                id: resolvedAgentSessionId,
-                message: null,
-                policySnapshotId: WORKER_TURN_LAUNCH_POLICY_SNAPSHOT_ID,
-                sessionCompatibilityKey: sessionWorkspace.compatibilityKey.digest,
-                status: 'created',
-                threadId: turn.threadId,
-                updatedAt: timestamp,
-                workspaceId: workspaceIdForOwner(turn.owner),
-                workspaceRoots: launchContext.workspaceRoots,
-              });
         if (!workspaceDb) throw new Error('Worker journal admission requires its Workspace owner.');
         if (recycle) {
           await endWorkerTurnJournalRelease(
@@ -4039,7 +4008,6 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
           turnId,
           {
             agentProfileId: launchPackage.agent.profileId,
-            agentSessionId: agentSession.id,
           },
           { journalIntents }
         );
@@ -4052,7 +4020,6 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
             await this.emitItemCreatedAndCompleted(store, launchPackage, requestId, userItem);
           }
         }
-        await this.emitAgentSession(store, launchPackage, requestId, agentSession);
 
         if (this.coreDb && launchContext.sandboxBindingRef) {
           launchLifecycle.session = await recordWorkerBackendSessionMaterializing(this.coreDb, {
@@ -4157,22 +4124,6 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
             409
           );
         }
-        if (!recycle)
-          await store.updateAgentSession(agentSessionId, {
-            // Materialization must not backfill an older immutable fact from current binding state.
-            retainedStorage:
-              existingAgentSession?.retainedStorage &&
-              existingAgentSession.retainedStorage.attachmentGeneration === undefined
-                ? {
-                    storageRef: retainedStorage.storageRef,
-                    workSlotRef: retainedStorage.workSlotRef,
-                  }
-                : {
-                    ...retainedStorage,
-                    attachmentGeneration: retainedStorage.attachmentGeneration,
-                  },
-            updatedAt: this.currentTime(),
-          });
       }
       await this.bindNativeHandleRecorder(store, environmentPackage);
       if (backendLifecycle.session) {
@@ -4685,7 +4636,6 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
             await this.completeTurn(
               store,
               turn,
-              agentSessionId,
               requestId,
               'completed',
               executionAttempt.attemptId
@@ -4756,17 +4706,6 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
               requestId,
               error,
               primaryError,
-              !submissionInvoked &&
-                failedAttempt?.phase === 'closed' &&
-                failedAttempt.operationId === null &&
-                errors.length === 1 &&
-                !backendCleanupRequired &&
-                !!existingAgentSession?.nativeHandleDigest &&
-                existingAgentSession.id === agentSessionId &&
-                this.backend.readThreadAgentSessionBinding?.({
-                  threadId: turn.threadId,
-                  workspaceId: workspaceIdForOwner(turn.owner),
-                })?.agentSessionId === agentSessionId,
               executionAttempt.attemptId,
               message
             );
@@ -5073,20 +5012,6 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
           failedCloseout: false,
           wholeSandbox: true,
         });
-        // The terminal projection follows the proved Stop. It never authorizes the Stop.
-        const published = store.getAgentSession(original.agentSessionId);
-        if (
-          published.environmentPackageSnapshotId === environmentPackage.snapshotId &&
-          published.status === 'idle'
-        )
-          await store.updateAgentSession(
-            original.agentSessionId,
-            { status: 'closed', updatedAt: this.currentTime() },
-            (current) => {
-              if (current.environmentPackageSnapshotId !== environmentPackage.snapshotId)
-                throw nanoHostCloseoutHeld();
-            }
-          );
         await getControlStoreWorkerClient().journal(
           { dataRoot: this.coreDb!.dataRoot },
           {
@@ -5527,7 +5452,7 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
           current.terminalCause === 'turn-cancelled' &&
           current.agentSessionId === agentSession.id &&
           current.inputRef === snapshot.packageSnapshotId &&
-          store.getTurnById(turnId).agentSessionId === agentSession.id &&
+          store.getTurnById(turnId).status === 'running' &&
           receipt.requestId === context.requestId &&
           receipt.scope.workspaceId === scope.workspaceId &&
           receipt.scope.threadId === scope.threadId &&
@@ -5547,39 +5472,6 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
         409
       );
     }
-  }
-
-  /**
-   * Returns the latest persisted AgentSession for one thread.
-   *
-   * @param store Store that owns the thread.
-   * @param workspaceId Workspace id.
-   * @param threadId Thread id.
-   * @returns AgentSession read model, or null.
-   */
-  public getAgentSession(
-    store: FsStore,
-    workspaceId: string,
-    threadId: string
-  ): AgentSessionReadModel | null {
-    const session = store
-      .listThreadAgentSessions(workspaceId, threadId)
-      .sort((left, right) => compareCodeUnits(right.updatedAt, left.updatedAt))[0];
-
-    if (!session) {
-      return null;
-    }
-
-    return {
-      backend: null,
-      configVersion: session.configVersion,
-      id: session.id,
-      message: session.message,
-      sandboxSummary: session.sandboxSummary ?? null,
-      stale: session.stale,
-      status: session.status,
-      workspaceRoots: session.workspaceRoots,
-    };
   }
 
   /** Completes transcript evidence before separately journaled Workspace capture and closeout. */
@@ -5927,11 +5819,7 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
   }
 
   /**
-   * Binds the Turn's AgentSession as the durable owner of native ready proof the backend accepts,
-   * so the resume pair survives a failed Turn, a NanoCore restart, and the binding's close. With
-   * that AgentSession's id the digest forms the resume pair a successor presents.
-   *
-   * @param store Store that owns the AgentSession.
+   * Replays a ready digest against its original participant receipt after a restart.
    * @param environmentPackage Package of the live or restored Turn whose binding the backend holds.
    * @throws Error when native proof contradicts the durable digest or actual attachment provenance.
    */
@@ -5966,47 +5854,23 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
    * @throws TurnStartValidationError when immutable attachment provenance is missing or disagrees.
    */
   public async recordNativeHandleDigest(
-    store: FsStore,
+    _store: FsStore,
     agentSessionId: string,
     digest: string,
     retainedStorage: { storageRef: string; workSlotRef: string; attachmentGeneration: number },
     packageSnapshotId?: string,
     turnId?: string
   ): Promise<void> {
-    const session = store.getAgentSession(agentSessionId);
-    const recordedStorage = AgentSessionRetainedStorageSchema.safeParse(session.retainedStorage);
-    const actualStorage = AgentSessionRetainedStorageSchema.safeParse(retainedStorage);
-    const successorAttachment = this.readRefusalSuccessorAttachment(
-      session,
-      packageSnapshotId,
+    const core = this.coreDb;
+    if (!core) throw nanoHostCloseoutHeld();
+    await publishRecoveredWorkerReport(
+      core,
+      agentSessionId,
+      digest,
       retainedStorage,
+      packageSnapshotId,
       turnId
     );
-    if (
-      !recordedStorage.success ||
-      !actualStorage.success ||
-      (packageSnapshotId !== undefined &&
-        session.environmentPackageSnapshotId !== packageSnapshotId) ||
-      actualStorage.data.attachmentGeneration === undefined ||
-      recordedStorage.data.storageRef !== actualStorage.data.storageRef ||
-      recordedStorage.data.workSlotRef !== actualStorage.data.workSlotRef ||
-      successorAttachment === false ||
-      (successorAttachment === null &&
-        recordedStorage.data.attachmentGeneration !== undefined &&
-        recordedStorage.data.attachmentGeneration !== actualStorage.data.attachmentGeneration)
-    ) {
-      throw new TurnStartValidationError(
-        'recovery_required',
-        'Native ready proof has no matching durable retained-storage attachment.',
-        409
-      );
-    }
-    if (session.nativeHandleDigest !== digest) {
-      await store.updateAgentSession(agentSessionId, {
-        nativeHandleDigest: digest,
-        updatedAt: this.currentTime(),
-      });
-    }
   }
 
   /** Joins ordinary cleanup to the already decided grant and pins its original physical target. */
@@ -6092,73 +5956,6 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
         return result.value;
       },
     };
-  }
-
-  /** A successor ready proof must use the exact selected package and its attached writer. */
-  private readRefusalSuccessorAttachment(
-    session: ReturnType<FsStore['getAgentSession']>,
-    packageSnapshotId: string | undefined,
-    storage: { storageRef: string; workSlotRef: string; attachmentGeneration: number },
-    turnId?: string
-  ): boolean | null {
-    const db = this.coreDb;
-    if (!db || !packageSnapshotId || session.environmentPackageSnapshotId !== packageSnapshotId)
-      return null;
-    if (turnId && session.threadId) {
-      const originals = listSchedulerExecutionAttemptsForTurn(db, {
-        workspaceId: session.workspaceId,
-        threadId: session.threadId,
-        turnId,
-      }).filter((attempt) => !isSchedulerExecutionBusyRefusal(attempt));
-      const original = originals[0];
-      // A sole original attempt has no predecessor. Its own receipt ACK can still be pending.
-      if (
-        originals.length === 1 &&
-        original?.backendId === 'nanohost' &&
-        original.agentSessionId === session.id &&
-        original.inputRef === packageSnapshotId
-      )
-        return null;
-    }
-    const read = this.readNanoHostEnvironment;
-    if (!read) return false;
-    const placement = read((sqlite) =>
-      getWorkerBackendSessionByPackage({ sqlite }, packageSnapshotId)
-    );
-    if (placement.state !== 'ready') return false;
-    const original = placement.value;
-    if (!original) return null;
-    const attempt = requireSchedulerExecutionAttempt(db, original.attemptId);
-    if (!readReleasedSandboxRefusalPredecessor(db, attempt, attempt.attemptId)) return null;
-    if (
-      original.workspaceId !== session.workspaceId ||
-      original.threadId !== session.threadId ||
-      original.agentSessionId !== session.id ||
-      original.packageSnapshotId !== packageSnapshotId
-    )
-      return false;
-    const evidence = read((sqlite) => ({
-      target: getNanoHostRuntimeTarget({ sqlite }, original.runtimeTargetId),
-      hold: getWorkerStorageBindingForSandbox({ sqlite }, original),
-    }));
-    if (evidence.state !== 'ready') return false;
-    const { target, hold } = evidence.value;
-    return (
-      target?.deploymentId === original.deploymentId &&
-      target.physicalEpoch === original.originPhysicalEpoch &&
-      target.ready &&
-      attempt.bindingRef === original.sandboxBindingRef &&
-      attempt.inputRef === packageSnapshotId &&
-      hold?.state === 'attached' &&
-      hold.deploymentId === original.deploymentId &&
-      hold.runtimeTargetId === original.runtimeTargetId &&
-      hold.workspaceId === session.workspaceId &&
-      hold.currentThreadId === session.threadId &&
-      hold.currentAgentSessionId === session.id &&
-      hold.currentWorkSlotRef === storage.workSlotRef &&
-      hold.storageRef === storage.storageRef &&
-      hold.attachmentGeneration === storage.attachmentGeneration
-    );
   }
 
   /**
@@ -6714,34 +6511,6 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
   }
 
   /**
-   * Emits an AgentSession update event.
-   *
-   * @param store Store that owns the turn.
-   * @param environmentPackage Package lineage.
-   * @param requestId Request id.
-   * @param agentSession AgentSession record.
-   */
-  private async emitAgentSession(
-    store: FsStore,
-    environmentPackage: AgentEnvironmentPackage,
-    requestId: string | null,
-    agentSession: Awaited<ReturnType<FsStore['createAgentSession']>>
-  ): Promise<void> {
-    const agentSessionUpdatedEvent = await store.publishSettledTurnEvent(
-      environmentPackage.scope.turnId,
-      {
-        data: { agentSession, type: 'agent-session-updated' },
-        event: 'agent.session.updated',
-        requestId,
-        threadId: environmentPackage.scope.threadId,
-        turnId: environmentPackage.scope.turnId,
-        workspaceId: environmentPackage.scope.workspaceId,
-      }
-    );
-    store.emitTurnEvent(environmentPackage.scope.turnId, agentSessionUpdatedEvent);
-  }
-
-  /**
    * Emits events for records imported from worker transcript files.
    *
    * @param store Store that owns the turn.
@@ -6823,23 +6592,17 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
     const stopReason = canonicalStopReasonForAcceptedWorkerFinalStatus(accepted, terminalCause);
     // Closeout already closed a binding it could not prove reusable; one that survives keeps its
     // AgentSession current, because an unsuccessful Turn does not by itself end the conversation.
-    const agentSessionRetained =
-      this.backend.readThreadAgentSessionBinding?.({
-        threadId: turnScope.threadId,
-        workspaceId: workspaceIdForOwner(turnScope.owner),
-      })?.agentSessionId === agentSessionId;
     if (
       stopReason === 'completed' ||
       stopReason === 'length' ||
       stopReason === 'budget_exhausted'
     ) {
-      await this.completeTurn(store, turnScope, agentSessionId, requestId, stopReason, attemptId);
+      await this.completeTurn(store, turnScope, requestId, stopReason, attemptId);
       return;
     }
     if (stopReason === 'aborted') {
       await terminalizeGovernedWorkerTurn({
         agentSessionId,
-        agentSessionRetained,
         completedAt: this.currentTime(),
         errorCode:
           terminalCause === 'observation_limit_reached'
@@ -6909,7 +6672,6 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
       // Project only the known Gateway category, never the request or bridge feature text.
       await terminalizeGovernedWorkerTurn({
         agentSessionId,
-        agentSessionRetained,
         completedAt: this.currentTime(),
         errorCode: 'unsupported_gateway_feature',
         message:
@@ -6927,16 +6689,7 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
     const failure = new Error(
       cause || `Worker reported terminal status: ${accepted.status}.${inferenceDetail}`
     );
-    await this.failTurn(
-      store,
-      turnScope,
-      agentSessionId,
-      requestId,
-      failure,
-      failure,
-      agentSessionRetained,
-      attemptId
-    );
+    await this.failTurn(store, turnScope, agentSessionId, requestId, failure, failure, attemptId);
   }
 
   /**
@@ -6944,63 +6697,25 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
    *
    * @param store Store that owns the turn.
    * @param turnScope Turn whose ids scope the terminal records.
-   * @param agentSessionId AgentSession completed by the turn.
    * @param requestId Request id.
    * @param stopReason Canonical successful terminal reason.
    */
   private async completeTurn(
     store: FsStore,
     turnScope: ReturnType<FsStore['getTurnById']>,
-    agentSessionId: string,
     requestId: string | null,
     stopReason: Extract<StopReason, 'budget_exhausted' | 'completed' | 'length'> = 'completed',
     attemptId?: string
   ): Promise<void> {
     const completedAt = this.currentTime();
-    const projection = {
-      id: agentSessionId,
-      message: null,
-      status: 'idle' as const,
-      updatedAt: completedAt,
-    };
-    const composeSession = Boolean(store.getDataRoot());
-    const { id: _id, ...sessionPatch } = projection;
-    const agentSession = composeSession
-      ? { ...store.getAgentSession(agentSessionId), ...projection }
-      : await store.updateAgentSession(agentSessionId, sessionPatch);
-    const sessionEvent = {
-      data: { agentSession, type: 'agent-session-updated' as const },
-      event: 'agent.session.updated' as const,
-      requestId,
-      threadId: turnScope.threadId,
-      turnId: turnScope.id,
-      workspaceId: workspaceIdForOwner(turnScope.owner),
-    };
-    // The Session, preceding event and outcome share one timestamp and native commit.
     const turn = await store.completeTurn(
       turnScope.id,
       { completedAt, error: null, status: 'completed' },
       {
         ...(await this.readTerminalPublication(store, turnScope.id, 'completed', attemptId)),
-        ...(composeSession ? { agentSession: projection } : {}),
-        precedingEvents: [sessionEvent],
         requestId,
         stopReason,
       }
-    );
-    const retainedSessionEvent = store
-      .getTurnEvents(turnScope.id)
-      .findLast(
-        (event) =>
-          event.data.type === 'agent-session-updated' &&
-          event.data.agentSession.id === agentSessionId &&
-          event.data.agentSession.updatedAt === completedAt
-      );
-    if (!retainedSessionEvent)
-      throw new Error('Worker terminal Session event was not acknowledged.');
-    const agentSessionUpdatedEvent = await store.publishSettledTurnEvent(
-      turnScope.id,
-      retainedSessionEvent
     );
     const turnCompletedEvent = await store.publishSettledTurnEvent(turnScope.id, {
       data: { stopReason, turn, type: 'turn-completed' },
@@ -7011,7 +6726,6 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
       workspaceId: workspaceIdForOwner(turnScope.owner),
     });
     // Completion and cleanup preparation finish before the synchronous notification tail.
-    store.emitTurnEvent(turnScope.id, agentSessionUpdatedEvent);
     store.emitTurnEvent(turnScope.id, turnCompletedEvent);
   }
 
@@ -7047,7 +6761,6 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
    * @param requestId Request id.
    * @param error Failure reason, including cleanup errors.
    * @param primaryError Original execution failure whose safe observation survives cleanup.
-   * @param agentSessionRetained Whether the backend still holds the AgentSession's reusable binding.
    * @param attemptId Exact attempt for the existing terminal publication.
    * @param message Diagnostic with publication bounds already applied to each failure.
    * @throws AggregateError when one or more terminal writes report a partial failure.
@@ -7059,8 +6772,7 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
     requestId: string | null,
     error: unknown,
     primaryError: unknown = error,
-    agentSessionRetained = false,
-    attemptId?: string,
+    _attemptId?: string,
     message = describeWorkerTurnFailure(error)
   ): Promise<void> {
     const attempts =
@@ -7082,17 +6794,6 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
     );
     await terminalizeGovernedWorkerTurn({
       agentSessionId,
-      agentSessionRetained,
-      ...(store.getTurnById(turnScope.id).agentSessionId
-        ? {
-            publication: await this.readTerminalPublication(
-              store,
-              turnScope.id,
-              interrupted ? 'interrupted' : 'failed',
-              attemptId
-            ),
-          }
-        : {}),
       completedAt: this.currentTime(),
       errorCode: observationStopped
         ? 'observation_limit_reached'

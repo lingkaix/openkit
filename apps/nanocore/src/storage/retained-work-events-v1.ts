@@ -16,7 +16,6 @@ import { uuidv5 } from '../generative-kernel/uuid.js';
 import { StoredItemPayloadV1Schema } from './retained-work-items-v1.js';
 import {
   refineStoredArtifactV1,
-  StoredAgentSessionPayloadV1Shape,
   StoredArtifactPayloadV1Shape,
   StoredTurnPayloadV1Shape,
   StoredWorkOwnerV1Schema,
@@ -129,24 +128,6 @@ export const StoredArtifactSnapshotV1Schema = z
   .superRefine(refineStoredArtifactV1);
 
 /** Public event snapshots exclude private native admission fields. */
-const AgentSessionSnapshotV1Schema = z.object({
-  id: StoredAgentSessionPayloadV1Shape.id,
-  agentId: StoredAgentSessionPayloadV1Shape.agentId,
-  workspaceId: StoredAgentSessionPayloadV1Shape.workspaceId,
-  threadId: StoredAgentSessionPayloadV1Shape.threadId,
-  status: StoredAgentSessionPayloadV1Shape.status,
-  message: StoredAgentSessionPayloadV1Shape.message,
-  sandboxSummary: z
-    .object({
-      access: z.enum(['none', 'read-only', 'read-write']),
-      workspaceRootRefs: z.array(z.string().min(1)).default([]),
-      summary: z.string().min(1).nullable(),
-    })
-    .nullable()
-    .default(null),
-  createdAt: TimestampSchema,
-  updatedAt: TimestampSchema,
-});
 const ApprovalRequestSchema = z.object({
   id: ApprovalRequestIdSchema,
   workspaceId: WorkspaceIdSchema,
@@ -550,14 +531,6 @@ const ApprovalResolvedEventSchema = z.object({
 });
 
 /**
- * AgentSession update event.
- */
-const AgentSessionUpdatedEventSchema = z.object({
-  type: z.literal('agent-session-updated'),
-  agentSession: AgentSessionSnapshotV1Schema,
-});
-
-/**
  * Artifact creation event.
  */
 const ArtifactCreatedEventSchema = z.object({
@@ -605,7 +578,6 @@ const ServerEventSchema = z.discriminatedUnion('type', [
   ItemCompletedEventSchema,
   ApprovalRequestedEventSchema,
   ApprovalResolvedEventSchema,
-  AgentSessionUpdatedEventSchema,
   ArtifactCreatedEventSchema,
   ArtifactUpdatedEventSchema,
   TurnCompletedEventSchema,
@@ -626,7 +598,6 @@ const SseEventNameSchema = z.enum([
   'item.completed',
   'approval.requested',
   'approval.resolved',
-  'agent.session.updated',
   'artifact.created',
   'artifact.updated',
   'turn.completed',

@@ -24,7 +24,6 @@ listed here.
 
 ## Core Model
 
-- `docs/core/agent-session.md` — This document defines the Core identity and continuity rules for `AgentSession`.
 - `docs/core/agent-supply.md` — This document defines OpenKit agent supply semantics.
 - `docs/core/architecture.md` — Owns the stable App/Core/Agent layer boundary, the split between Core coordination and agent execution, the adapter translation boundary, internal Core role…
 - `docs/core/communication.md` — This document defines OpenKit core communication semantics.

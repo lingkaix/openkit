@@ -67,6 +67,7 @@ import {
 } from './storage/artifacts/file-records.js';
 import type { CoreDb, WorkspaceDb } from './storage/db.js';
 import { resolveDataRootPath } from './storage/fs-layout.js';
+import { launchForTurn } from './storage/turn-launch-records.js';
 
 /** Exact family join; the definition table alone owns ids and declarative facts. */
 type ArtifactImplementations = FamilyImplementations<typeof ARTIFACT_OPERATION_DEFINITIONS>;
@@ -820,7 +821,7 @@ export function createArtifactOperationImplementations(
                                   followUpTurn.status === 'interrupted'
                                 ? 'failed'
                                 : 'running_worker',
-                        workerSessionId: followUpTurn.agentSessionId ?? null,
+                        workerSessionId: launchForTurn(completionDb.sqlite, followUpTurn),
                       });
                     } finally {
                       completionDb.sqlite.close();

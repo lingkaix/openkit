@@ -375,8 +375,8 @@ export async function startTurn(input: StartTurnInput): Promise<TurnHandle> {
     input.continueRunningWorkerTurn === true &&
     existing?.status === 'running' &&
     input.attemptId !== undefined &&
-    existing.agentSessionId !== null &&
-    existing.agentSessionId === input.agentSessionId;
+    !!input.agentSessionId &&
+    (input.store.getTurnLineage(existing)?.launchId ?? null) === input.agentSessionId;
   if (
     existing &&
     ((!continuing && existing.status !== 'pending') || existing.agentId !== selectedAgent.id)

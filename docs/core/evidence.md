@@ -279,7 +279,7 @@ Runtime-private task graphs, retries, and telemetry remain private unless an own
 
 `protocol.md` owns Turn lifecycle and stream semantics, while this document owns Capture Coverage and its admission-time fixing.
 
-`runtime-model.md`, `agent-session.md`, and `sandbox.md` own execution and isolation lifecycles that may produce runtime measurements and audit events.
+`runtime-model.md` and `sandbox.md` own execution and isolation lifecycles that may produce runtime measurements and audit events.
 
 `storage.md` Layer 1 owns persistence, source-of-truth placement, retention classes, retention windows, and deletion of these records; this document owns only measured storage consumption and the semantic record definitions.
 
@@ -293,7 +293,6 @@ Runtime-private task graphs, retries, and telemetry remain private unless an own
 - `docs/core/architecture.md`
 - `docs/core/fault-tolerance.md`
 - `docs/core/runtime-model.md`
-- `docs/core/agent-session.md`
 - `docs/core/work-model.md`
 - `docs/core/protocol.md`
 - `docs/core/communication.md`

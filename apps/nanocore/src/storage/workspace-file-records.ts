@@ -1,6 +1,5 @@
 import { performance } from 'node:perf_hooks';
 import { setImmediate as yieldTimelineMain } from 'node:timers/promises';
-import { isCurrentAgentSessionStatus } from '@openkit/protocol';
 import { artifactReferenceItemId } from '../lib/artifact-reference-id.js';
 import { OperationError } from '../operation-error-core.js';
 import { type PendingRequestRecord, readPendingRequest } from '../runtime/pending-requests.js';
@@ -8,6 +7,7 @@ import {
   readActiveThreadTurnSnapshot,
   reserveMainScopeReadAcquisition,
 } from './control-store-product-records.js';
+import { readSingleFileSnapshot } from './lifecycle-commit-p03.js';
 import {
   type CurrentThreadItems,
   readCurrentThreadItemPositions,
@@ -19,7 +19,6 @@ import {
 } from './thread-dashboard-records.js';
 import { assertSafeWorkspacePathSegment } from './workspace-path-segment.js';
 
-export { isCurrentAgentSessionStatus } from '@openkit/protocol';
 export { assertSafeWorkspacePathSegment } from './workspace-path-segment.js';
 
 import {
@@ -156,7 +155,6 @@ import {
 } from '../knowledge/okf.js';
 import { decodeSourcePointer, readSourcePointers } from '../knowledge/source-pointers.js';
 import type {
-  AgentSession,
   KnowledgeProposalRecord,
   KnowledgeProposalReviewRecord,
   KnowledgeSourceRecord,
@@ -215,7 +213,6 @@ import {
 } from './retained-work-events-v1.js';
 import { StoredItemPayloadV1Schema } from './retained-work-items-v1.js';
 import {
-  StoredAgentSessionV1Schema,
   StoredArtifactV1Schema,
   StoredTurnV1Schema,
   StoredWorkspaceV1Schema,
@@ -259,9 +256,6 @@ export const AgentSessionRetainedStorageSchema = z
     attachmentGeneration: z.number().int().positive().optional(),
   })
   .strip();
-
-/** Fixed canonical AgentSession payload shared with Workspace portability and current projections. */
-export const AgentSessionRecordSchema = StoredAgentSessionV1Schema.omit({ schemaVersion: true });
 
 /** Maximum canonical replay window retained in memory after reload. */
 export const TURN_STREAM_EVENT_WINDOW_SIZE = 100;
@@ -370,7 +364,6 @@ export function parseCanonicalWorkspaceHistory(input: {
   knowledgeProposals?: readonly unknown[] | undefined;
   knowledgeProposalReviews?: readonly unknown[] | undefined;
   knowledgeSources?: readonly unknown[] | undefined;
-  agentSessions: readonly unknown[];
   turnEvents: readonly (readonly [string, readonly unknown[]])[];
 }): {
   workspace: WorkspaceRecord;
@@ -381,7 +374,6 @@ export function parseCanonicalWorkspaceHistory(input: {
   knowledgeProposals: KnowledgeProposalRecord[];
   knowledgeProposalReviews: KnowledgeProposalReviewRecord[];
   knowledgeSources: KnowledgeSourceRecord[];
-  agentSessions: AgentSession[];
   turnEvents: Array<[string, SseEventEnvelope[]]>;
 } {
   const workspace = StoredWorkspaceSnapshotV1Schema.parse(input.workspace);
@@ -404,9 +396,6 @@ export function parseCanonicalWorkspaceHistory(input: {
   const knowledgeSources = (input.knowledgeSources ?? []).map((record) =>
     KnowledgeSourceRecordSchema.parse(record)
   );
-  const agentSessions = input.agentSessions.map(
-    (record) => retained(record, AgentSessionRecordSchema.parse(record)) as AgentSession
-  );
   const turnEvents = input.turnEvents.map(
     ([turnId, events]) =>
       [turnId, events.map((event) => retained(event, SseEventReaderSchema.parse(event)))] as [
@@ -420,14 +409,11 @@ export function parseCanonicalWorkspaceHistory(input: {
   const proposalIds = new Set<string>();
   const proposalReviewIds = new Set<string>();
   const sourceIds = new Set<string>();
-  const sessionIds = new Set<string>();
   const threadsById = new Map<string, Thread>();
   const turnsById = new Map<string, Turn>();
   const artifactsById = new Map<string, Artifact>();
   const proposalsById = new Map<string, KnowledgeProposalRecord>();
   const proposalReviewsById = new Map<string, KnowledgeProposalReviewRecord[]>();
-  const sessionsById = new Map<string, AgentSession>();
-  const currentSessionByThreadId = new Map<string, string>();
   const itemOrder: string[] = [];
   const latestItems = new Map<string, Item>();
 
@@ -617,32 +603,6 @@ export function parseCanonicalWorkspaceHistory(input: {
       throw new Error(`Knowledge source ${source.id} has invalid lineage.`);
     }
   }
-  for (const session of agentSessions) {
-    claimGlobalId(sessionIds, session.id, 'AgentSession');
-    if (
-      session.workspaceId !== workspace.id ||
-      session.threadId === null ||
-      !threadsById.has(session.threadId)
-    ) {
-      throw new Error(`AgentSession ${session.id} has invalid lineage.`);
-    }
-    if (isCurrentAgentSessionStatus(session.status)) {
-      const currentSessionId = currentSessionByThreadId.get(session.threadId);
-      if (currentSessionId) {
-        throw new Error(
-          `Thread ${session.threadId} has duplicate current AgentSessions: ${currentSessionId}, ${session.id}.`
-        );
-      }
-      currentSessionByThreadId.set(session.threadId, session.id);
-    }
-    sessionsById.set(session.id, session);
-  }
-  for (const turn of turns) {
-    if (turn.agentSessionId == null) continue;
-    const session = sessionsById.get(turn.agentSessionId);
-    if (!session || session.workspaceId !== workspace.id || session.threadId !== turn.threadId)
-      throw new Error(`Turn ${turn.id} has invalid AgentSession lineage.`);
-  }
   const eventTurnIds = new Set<string>();
   for (const [turnId, events] of turnEvents) {
     const turn = turnsById.get(turnId);
@@ -662,8 +622,6 @@ export function parseCanonicalWorkspaceHistory(input: {
       }
       assertTurnEventPayloadLineage(event, workspace.id, turn.threadId, turn.id, turnItemIds);
       if (
-        (event.data.type === 'agent-session-updated' &&
-          !sessionsById.has(event.data.agentSession.id)) ||
         ((event.data.type === 'artifact-created' || event.data.type === 'artifact-updated') &&
           !artifactsById.has(event.data.artifact.id)) ||
         (event.data.type === 'item-delta' &&
@@ -684,7 +642,6 @@ export function parseCanonicalWorkspaceHistory(input: {
     knowledgeProposals,
     knowledgeProposalReviews,
     knowledgeSources,
-    agentSessions,
     turnEvents,
   };
 }
@@ -730,8 +687,6 @@ export interface WorkspaceFileRecords {
   readonly knowledgeProposalReviews: readonly KnowledgeProposalReviewRecord[];
   /** Knowledge source registry records. */
   readonly knowledgeSources: readonly KnowledgeSourceRecord[];
-  /** Durable AgentSessions. */
-  readonly agentSessions: readonly AgentSession[];
   /** Retained turn event windows keyed by turn id. */
   readonly streamEvents: readonly (readonly [string, readonly SseEventEnvelope[]])[];
   /** Admission-time capture pairs keyed by Turn id; omitted Turns were never recorded. */
@@ -945,13 +900,12 @@ export function* readNativeProductPages(
   try {
     let after = '';
     for (;;) {
-      const page = sqlite.transaction(() => {
+      const page = readSingleFileSnapshot(sqlite, () => {
         const known = reader.list(kind, after);
         const table = {
           workspace: 'control_workspaces',
           thread: 'control_threads',
           turn: 'control_turns',
-          'agent-session': 'control_agent_sessions',
         }[kind];
         const rows = sqlite
           .prepare(`SELECT id,record_json FROM ${table} WHERE id>? ORDER BY id LIMIT ?`)
@@ -965,7 +919,7 @@ export function* readNativeProductPages(
             row.record
           ) as Record<string, unknown>,
         }));
-      })();
+      });
       if (!page.length) return;
       after = page.at(-1)!.record.id as string;
       yield page;
@@ -1268,7 +1222,6 @@ export interface ThreadTimelineSnapshot {
     before: number | null
   ): Partial<Record<Item['type'], number>>;
   activeTurn(): ControlThreadTurnSnapshot | undefined;
-  agentSession(sessionId: string): ControlProductSnapshot | undefined;
   turns(window: ThreadTurnWindow): ControlThreadTurnSnapshot[];
   turn(turnId: string): ControlThreadTurnSnapshot | undefined;
   position(itemId: string): ThreadItemPosition | undefined;
@@ -1371,10 +1324,6 @@ function threadTimelineSnapshot(
       return Object.fromEntries(rows.map((row) => [ItemTypeSchema.parse(row.type), row.count]));
     },
     activeTurn: () => readActiveThreadTurnSnapshot(reader.sqlite, scope.owner, threadId),
-    agentSession: (sessionId) => {
-      const row = readNativeProduct(scope, 'agent-session', sessionId, reader);
-      return row?.record.threadId === threadId ? row : undefined;
-    },
     itemCreatedAt: (itemId) => {
       const row = reader.sqlite
         .prepare(`SELECT json_extract(e.read_metadata_json,'$.createdAt') AS createdAt
@@ -2172,11 +2121,6 @@ export type PublishedTurnIdentityRead =
   | { readonly status: 'readable'; readonly turns: readonly PublishedTurnIdentity[] }
   | { readonly status: 'unreadable' };
 
-/** Read-only result of scanning published AgentSession ids. */
-export type PublishedAgentSessionIdRead =
-  | { readonly sessionIds: readonly string[]; readonly status: 'readable' }
-  | { readonly status: 'unreadable' };
-
 /** Reads native Turn selectors without body disclosure, file repair or layout creation. */
 export function readPublishedTurnIdentities(dataRoot: string): PublishedTurnIdentityRead {
   try {
@@ -2220,25 +2164,6 @@ export function readPublishedTurnFileRecords(
     itemRevisions: history.itemRevisions,
     captureCoverage: history.captureCoverage,
   };
-}
-
-/** Reads native AgentSession selectors and their actual Thread dependencies. */
-export function readPublishedAgentSessionIds(
-  dataRoot: string,
-  workspaceId: string
-): PublishedAgentSessionIdRead {
-  try {
-    const scope = nativeProductScope(dataRoot, { kind: 'workspace', workspaceId });
-    const sessionIds = listNativeProducts(scope, 'agent-session').map((row) => {
-      const session = AgentSessionRecordSchema.parse(row.record);
-      if (!session.threadId || !readNativeProduct(scope, 'thread', session.threadId))
-        throw new Error('Native AgentSession lineage is recovery_required.');
-      return session.id;
-    });
-    return { status: 'readable', sessionIds };
-  } catch {
-    return { status: 'unreadable' };
-  }
 }
 
 /**
@@ -2306,7 +2231,6 @@ export function workspaceFileRecordIdentities(record: WorkspaceFileRecords): str
     ...record.artifacts.map(({ id }) => `artifact:${id}`),
     ...record.knowledgeProposals.map(({ id }) => `proposal:${id}`),
     ...record.knowledgeSources.map(({ id }) => `source:${id}`),
-    ...record.agentSessions.map(({ id }) => `session:${id}`),
   ];
 }
 
@@ -2575,9 +2499,6 @@ export function loadWorkspace(
     turnsById,
     selection
   );
-  const agentSessions = listNativeProducts(scope, 'agent-session').map(
-    (row) => AgentSessionRecordSchema.parse(row.record) as AgentSession
-  );
   const workspace = WorkspaceRecordSchema.parse({
     ...workspaceRecord,
     status: workspaceProductStatus(workspaceRoot, workspaceId),
@@ -2597,7 +2518,6 @@ export function loadWorkspace(
     knowledgeProposals,
     knowledgeProposalReviews,
     knowledgeSources,
-    agentSessions,
     turnEvents: streamEvents,
   });
 
@@ -2611,7 +2531,6 @@ export function loadWorkspace(
     knowledgeProposals: history.knowledgeProposals,
     knowledgeProposalReviews: history.knowledgeProposalReviews,
     knowledgeSources: history.knowledgeSources,
-    agentSessions: history.agentSessions,
     streamEvents: history.turnEvents.map(([turnId, events]) => [
       turnId,
       events
@@ -2750,10 +2669,6 @@ export function assertTurnEventPayloadLineage(
         data.approval.workspaceId === workspaceId &&
         data.approval.threadId === threadId &&
         data.approval.turnId === turnId;
-      break;
-    case 'agent-session-updated':
-      valid =
-        data.agentSession.workspaceId === workspaceId && data.agentSession.threadId === threadId;
       break;
     case 'artifact-created':
     case 'artifact-updated':

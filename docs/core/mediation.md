@@ -17,7 +17,7 @@ Agents may need LLM providers, MCP servers, tools, network access, external APIs
 
 Mediation gives Core a stable model for defining, invoking, supplying, routing, transforming, authorizing, metering, rate-limiting, and auditing those calls.
 
-For worker execution, it is part of the broader agent supply domain: `agent-supply.md` declares what a worker agent may need, `mediation.md` governs the runtime capability paths supplied during execution, and `agent-session.md` records the live or resumable execution handle that consumes those paths. Internal Core roles have no worker AgentSession; this document governs their exact Tool projection, admission boundary, and operation invocation seam.
+For worker execution, it is part of the broader agent supply domain: `agent-supply.md` declares what a worker agent may need, `mediation.md` governs the runtime capability paths supplied during execution, and `runtime-model.md` records the live or resumable execution handle that consumes those paths. Internal Core roles have no worker AgentSession; this document governs their exact Tool projection, admission boundary, and operation invocation seam.
 
 ## Principles
 
@@ -331,6 +331,5 @@ Feature discovery may report which server or client features are available. Desp
 - `docs/core/policy.md`
 - `docs/core/sandbox.md`
 - `docs/core/agent-supply.md`
-- `docs/core/agent-session.md`
 - `legacy:docs/decisions/20261002-operation_definition_rulings.md`
 - `legacy:docs/decisions/20261018-unified_mediation_and_policy.md`

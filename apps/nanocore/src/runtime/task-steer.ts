@@ -187,7 +187,7 @@ export async function steerTask(
           throw new OperationError('turn_not_found', 'Turn not found.', 404);
         if (
           turn.status !== 'running' ||
-          !turn.agentSessionId ||
+          !(store.getTurnLineage(turn)?.launchId ?? null) ||
           turn.agentId === 'goal-coordinator'
         )
           throw failure(

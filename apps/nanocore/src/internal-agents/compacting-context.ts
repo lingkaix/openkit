@@ -58,7 +58,6 @@ export function createCompactingInternalAgentProvider(
   input: CompactingInternalAgentProviderInput
 ): InternalAgentProviderCall {
   if (
-    input.turn.agentSessionId ||
     input.turn.agentId !== 'knowledge-manager' ||
     !Number.isSafeInteger(input.compactThreshold) ||
     input.compactThreshold <= 0 ||
@@ -97,8 +96,7 @@ export function createCompactingInternalAgentProvider(
         input.turn.owner.kind === 'server'
           ? input.store.getServerTurnById(input.turn.id)
           : input.store.getTurnById(input.turn.id);
-      if (currentTurn.agentSessionId || currentTurn.agentId !== 'knowledge-manager')
-        throw capacity();
+      if (currentTurn.agentId !== 'knowledge-manager') throw capacity();
       const canonical = currentTurn.items;
       let lastIndex = -1;
       for (const item of sources) {

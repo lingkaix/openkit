@@ -15,6 +15,7 @@ import {
   projectApprovalRequest,
   readPendingRequest,
 } from '../runtime/pending-requests.js';
+import { launchForTurn } from '../storage/turn-launch-records.js';
 import {
   applyResourcePolicyRequest,
   checkResourcePolicyCommandIntent,
@@ -171,7 +172,7 @@ export function createResourcePolicyOperationImplementations(
         if (
           worker &&
           (!turn ||
-            turn.agentSessionId !== context.lineage.agentSessionId ||
+            launchForTurn(db.sqlite, turn) !== context.lineage.agentSessionId ||
             !turn.agentId ||
             isSealedTurnTerminal(turn.status))
         )
@@ -201,7 +202,7 @@ export function createResourcePolicyOperationImplementations(
           requesterKind: worker ? ('worker' as const) : ('person' as const),
           responsibleUserId,
           agentId: turn?.agentId ?? null,
-          agentSessionId: turn?.agentSessionId ?? null,
+          agentSessionId: worker ? context.lineage.agentSessionId : null,
           now,
         };
         const duplicate = preflightPendingRequest(db.sqlite, {

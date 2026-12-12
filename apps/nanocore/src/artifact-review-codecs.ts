@@ -9,7 +9,6 @@ import {
 } from '@openkit/app-api-schemas';
 import {
   ActorRefSchema,
-  AgentSessionIdSchema,
   ArtifactIdSchema,
   ArtifactSchema,
   ThreadIdSchema,
@@ -122,7 +121,6 @@ export const ControlReviewCommandInputSchema = z.discriminatedUnion('mode', [
       mode: z.literal('submit'),
       artifact: ArtifactSchema,
       review: ControlReviewPublicationSchema,
-      agentSessionId: AgentSessionIdSchema,
       agentId: z.string().min(1),
       receipt: ControlReviewReceiptSchema,
       // The Review and product owners share a value cycle; resolve its schema only at parse time.

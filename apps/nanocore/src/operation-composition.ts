@@ -70,6 +70,7 @@ import type { ProviderCredentialConfigured } from './providers/registry.js';
 import { createEnvironmentOperationImplementations } from './runtime/environment-operation-implementations.js';
 import type { GoalOwnerServices } from './runtime/goal-owner.js';
 import type { InflightIdempotentCommand } from './runtime/idempotent-command.js';
+import { listResidentWorkers } from './runtime/nanohost-attempt-records.js';
 import type { NanoHostRuntimeTargetRecord } from './runtime/nanohost-runtime-target.js';
 import { createSchedulerAdmissionOperationImplementations } from './runtime/scheduler-admission-operations.js';
 import type { TurnExecutor } from './runtime/types.js';
@@ -287,7 +288,7 @@ export function createOperationImplementations(dependencies: OperationInvocation
     createRuntimeConfigOperationImplementations(dependencies.runtimeConfigOperations),
     createProviderSubscriptionOperationImplementations(dependencies.providerSubscriptionOperations),
     createAgentOperationImplementations(dependencies),
-    createWorkerOperationImplementations(dependencies),
+    createWorkerOperationImplementations(dependencies, listResidentWorkers),
     createCatalogOperationImplementations(dependencies, {
       prepareSkillDecision: (input, context) =>
         prepareCatalogSkillDecision(dependencies, input, context),

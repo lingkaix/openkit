@@ -3,7 +3,6 @@ import { z } from 'zod';
 import {
   AgentIdSchema,
   AgentProfileIdSchema,
-  AgentSessionIdSchema,
   CapabilityCallIdSchema,
   ItemIdSchema,
   ThreadIdSchema,
@@ -209,7 +208,6 @@ const TurnBaseSchema = z.object({
   /** Optional retained absence is an empty inventory; original bytes stay outside this record. */
   fileInputs: TurnFileInputsSchema.optional(),
   error: TurnErrorSchema.nullable(),
-  agentSessionId: AgentSessionIdSchema.nullable().optional(),
   agentId: AgentIdSchema.nullable().optional(),
   agentProfileId: AgentProfileIdSchema.nullable().optional(),
   /** Immutable admission preference; absence records no choice. */
@@ -278,13 +276,13 @@ function refineTurnItemRelationships(
 export const TurnSchema = TurnRecordSchema.superRefine(refineTurnItemRelationships);
 
 /**
- * Ordinary product-surface Turn projection that omits hidden AgentSession identity.
+ * Ordinary product-surface Turn projection.
  */
-export const ProductTurnSchema = TurnRecordSchema.omit({ agentSessionId: true })
-  .extend({ error: ProductTurnErrorSchema.nullable() })
-  .superRefine(refineTurnItemRelationships);
+export const ProductTurnSchema = TurnRecordSchema.extend({
+  error: ProductTurnErrorSchema.nullable(),
+}).superRefine(refineTurnItemRelationships);
 
-/** Ordinary product-surface Turn without AgentSession identity. */
+/** Ordinary product-surface Turn. */
 export type ProductTurn = z.infer<typeof ProductTurnSchema>;
 
 /** Canonical attributable round of work. */

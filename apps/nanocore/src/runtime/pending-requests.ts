@@ -1864,7 +1864,7 @@ export function validateCanonicalLoad(
       (record.kind !== 'user-input' ||
         record.agentId !== null ||
         record.agentSessionId !== null ||
-        Boolean(raising.agentId || raising.agentSessionId) ||
+        Boolean(raising.agentId) ||
         raising.triggerSource?.kind !== 'automation' ||
         raising.triggerActor.kind !== 'system' ||
         raising.triggerActor.id !== 'nanocore-pending-request' ||
@@ -1878,8 +1878,7 @@ export function validateCanonicalLoad(
     record.assistantHandoff &&
     (record.kind !== 'user-input' ||
       record.requesterKind !== 'assistant' ||
-      raising.agentId !== 'quick-chat' ||
-      raising.agentSessionId)
+      raising.agentId !== 'quick-chat')
   )
     return { requestId: record.requestId, reason: 'handoff-producer' };
   const request = requestItems[0]!;
@@ -1891,16 +1890,14 @@ export function validateCanonicalLoad(
     record.serverId !== null &&
     record.policyDecisionId !== null &&
     record.agentSessionId !== null &&
-    raising.agentId === record.agentId &&
-    raising.agentSessionId === record.agentSessionId;
+    raising.agentId === record.agentId;
   if (
     workspaceIdForOwner(request.owner) !== record.workspaceId ||
     request.threadId !== record.threadId ||
     (record.requesterKind !== 'coordinator' &&
       !capturedWorkerParties &&
       responsibleUserIdForActor(raising.triggerActor) !== record.responsibleUserId) ||
-    (record.requesterKind === 'coordinator' &&
-      (raising.agentId !== record.agentId || Boolean(raising.agentSessionId))) ||
+    (record.requesterKind === 'coordinator' && raising.agentId !== record.agentId) ||
     (request.type === 'approval-request' &&
       (record.kind !== 'approval' ||
         request.kind !== record.approvalKind ||
@@ -2157,10 +2154,10 @@ export function validateCanonicalLoad(
     (record.requesterKind === 'worker'
       ? deliveryTurn.agentId !== record.agentId
       : record.requesterKind === 'coordinator'
-        ? deliveryTurn.agentId !== record.agentId || Boolean(deliveryTurn.agentSessionId)
+        ? deliveryTurn.agentId !== record.agentId
         : record.requesterKind === 'assistant'
-          ? deliveryTurn.agentId !== 'quick-chat' || Boolean(deliveryTurn.agentSessionId)
-          : Boolean(deliveryTurn.agentId || deliveryTurn.agentSessionId))
+          ? deliveryTurn.agentId !== 'quick-chat'
+          : Boolean(deliveryTurn.agentId))
   ) {
     return { requestId: record.requestId, reason: 'delivery-executor' };
   }
@@ -2215,7 +2212,6 @@ export function validateCanonicalLoad(
       (turn) =>
         turn.id === record.publicationTurnId &&
         !turn.agentId &&
-        !turn.agentSessionId &&
         turn.triggerSource?.kind === 'system-input' &&
         !isSealedTurnTerminal(turn.status)
     );
@@ -2332,7 +2328,6 @@ export function validateCanonicalLoad(
             invalidation.triggerSource?.kind === 'system-input'
           )) ||
         invalidation.agentId ||
-        invalidation.agentSessionId ||
         (['completed', 'failed', 'cancelled', 'interrupted'].includes(invalidation.status) &&
           matching.length !== 1)
       )
@@ -2349,10 +2344,10 @@ export function validateCanonicalLoad(
  * @returns The existing Pending requester executor, or null for work that receives no Pending outcomes.
  */
 export function executorKindForTurn(turn: Turn): PendingExecutorKind | null {
-  if (turn.agentId === 'goal-coordinator' && !turn.agentSessionId) return 'coordinator';
+  if (turn.agentId === 'goal-coordinator') return 'coordinator';
   // KM query work owns a separate bounded role run; it is neither a Worker nor the Chat requester.
-  if (turn.agentId === 'knowledge-manager' && !turn.agentSessionId) return null;
-  return turn.agentSessionId || (turn.agentId && turn.agentId !== 'quick-chat')
+  if (turn.agentId === 'knowledge-manager') return null;
+  return turn.agentId && turn.agentId !== 'quick-chat'
     ? 'worker'
     : turn.agentId === 'quick-chat'
       ? 'assistant'

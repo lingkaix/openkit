@@ -10,7 +10,6 @@ import {
   allocateEntityId,
   deriveEntityId,
   ItemDeltaEventSchema,
-  isSealedTurnTerminal,
   responsibleUserIdForActor,
   TurnSchema,
   workspaceIdForOwner,
@@ -18,7 +17,6 @@ import {
 import type { z } from 'zod';
 import type { WorkerContextPackageTrace } from '../context/worker-context-package.js';
 import { OperationError } from '../operation-error.js';
-import { WORKER_TURN_LAUNCH_POLICY_SNAPSHOT_ID } from '../policy/permission-decisions.js';
 import { recordAgentEnvironmentPackageSnapshot } from '../runtime/aep-snapshot-ledger.js';
 import {
   resolveAgentEnvironmentPackage,
@@ -50,7 +48,6 @@ import {
   pendingRequestSystemActor,
 } from '../runtime/pending-requests.js';
 import type {
-  AgentSessionReadModel,
   ApprovalDecision,
   CommitPreparedAgentSessionForTurnInput,
   HumanResponseCommandRuntimeContext,
@@ -71,7 +68,6 @@ import type {
 import { projectWorkerBackendCleanup } from '../runtime/worker-backend-cleanup-projection.js';
 import {
   getWorkerBackendSession,
-  listWorkerBackendSessions,
   type WorkerBackendSessionRecord,
   workerBackendImageIdentity,
   workerBackendLineageFromRuntimeImage,
@@ -119,7 +115,6 @@ import { type CoreDb, openAdmittedWorkspaceReadDb, type WorkspaceDb } from '../s
 import { readDataRootLayoutMarker, resolveDataRootPath } from '../storage/fs-layout.js';
 import { requireNanoHostObservation } from '../storage/nanohost-observation.js';
 import { readWorkObservationTurnBinding } from '../storage/work-observations.js';
-import { isCurrentAgentSessionStatus } from '../storage/workspace-file-records.js';
 import {
   commandRequestExpiresAt,
   commandRequestKey,
@@ -162,7 +157,6 @@ export const SIMULATOR_EVENT_FAMILIES: readonly RuntimeEventFamily[] = [
   'item.created',
   'item.delta',
   'item.completed',
-  'agent.session.updated',
   'artifact.created',
   'artifact.updated',
   'turn.completed',
@@ -193,21 +187,6 @@ export const SIMULATOR_ITEM_DELTA_KINDS: readonly RuntimeItemDeltaKind[] = [
   'artifact-updated',
 ];
 
-/** Captures immutable current AgentSession fields for post-dispatch compare-and-set validation. */
-function simulatorCurrentAgentSessionSnapshot(
-  agentSession: ReturnType<FsStore['getAgentSession']>
-) {
-  return {
-    agentId: agentSession.agentId,
-    id: agentSession.id,
-    policySnapshotId: agentSession.policySnapshotId,
-    sessionCompatibilityKey: agentSession.sessionCompatibilityKey,
-    stale: agentSession.stale,
-    status: agentSession.status,
-    updatedAt: agentSession.updatedAt,
-  };
-}
-
 /**
  * Deterministic no-Codex turn executor used for local UI and e2e development.
  */
@@ -218,7 +197,7 @@ export class SimulatedTurnExecutor implements TurnExecutor, ExecutionBackend {
   public readonly eventFamilies = SIMULATOR_EVENT_FAMILIES;
   public readonly itemTypes = SIMULATOR_ITEM_TYPES;
   public readonly itemDeltaKinds = SIMULATOR_ITEM_DELTA_KINDS;
-  private readonly activeTurnExecutions = new Set<string>();
+  private readonly activeTurnExecutions = new Map<string, string>();
   private readonly coreDb: CoreDb | null;
   private readonly fileAdmission: FileStorageAdmission | undefined;
 
@@ -310,22 +289,11 @@ export class SimulatedTurnExecutor implements TurnExecutor, ExecutionBackend {
     };
   }
 
-  /** Previews one exact simulator AgentSession decision without Store or backend effects. */
+  /** The simulator has no resident process. Each attempt gets its own launch. */
   public async prepareAgentSessionForTurn(
-    store: FsStore,
+    _store: FsStore,
     input: PrepareAgentSessionForTurnInput
   ): Promise<PreparedAgentSessionForTurn> {
-    const currentSessions = store
-      .listThreadAgentSessions(workspaceIdForOwner(input.turn.owner), input.turn.threadId)
-      .filter((candidate) => isCurrentAgentSessionStatus(candidate.status));
-    if (currentSessions.length > 1) {
-      throw new TurnStartValidationError(
-        'recovery_required',
-        'The Thread has multiple current AgentSessions.',
-        409
-      );
-    }
-    const current = currentSessions[0];
     const compatibilityKeyFor = (agentSessionId: string) =>
       resolveAgentSessionCompatibilityKey({
         agentSessionId,
@@ -346,82 +314,19 @@ export class SimulatedTurnExecutor implements TurnExecutor, ExecutionBackend {
           : {}),
         ...(input.workspaceSourceRefs ? { workspaceSourceRefs: input.workspaceSourceRefs } : {}),
       });
-    if (!current) {
-      return {
-        agentSessionId: input.freshAgentSessionId,
-        currentAgentSession: null,
-        replacementRequired: false,
-        sessionCompatibilityKey: compatibilityKeyFor(input.freshAgentSessionId),
-      };
-    }
-    const currentCompatibilityKey = compatibilityKeyFor(current.id);
-    const currentTurns = current
-      ? store
-          .listThreadTurns(workspaceIdForOwner(input.turn.owner), input.turn.threadId)
-          .filter((turn) => turn.agentSessionId === current.id)
-      : [];
-    const hasActiveTurn = currentTurns.some((turn) => !isSealedTurnTerminal(turn.status));
-    const hasActiveLease = this.coreDb
-      ? Boolean(
-          this.coreDb.sqlite
-            .prepare(
-              `SELECT 1
-               FROM scheduler_execution_attempts
-               WHERE agent_session_id = ?
-                 AND phase <> 'closed'
-               LIMIT 1`
-            )
-            .get(current.id)
-        )
-      : false;
-    const backendSessions = this.coreDb
-      ? requireNanoHostObservation(this.coreDb, (sqlite) =>
-          listWorkerBackendSessions({ sqlite }).filter(
-            (session) => session.agentSessionId === current.id
-          )
-        )
-      : [];
-    const runtimeReady =
-      !this.coreDb ||
-      (backendSessions.length > 0 &&
-        backendSessions.every((session) => session.state === 'cleaned') &&
-        !hasActiveLease);
-    if (
-      current.status === 'idle' &&
-      !current.stale &&
-      current.agentId === input.agentSetup.manifest.id &&
-      current.sessionCompatibilityKey === currentCompatibilityKey &&
-      !hasActiveTurn &&
-      runtimeReady
-    ) {
-      return {
-        agentSessionId: current.id,
-        currentAgentSession: simulatorCurrentAgentSessionSnapshot(current),
-        replacementRequired: false,
-        sessionCompatibilityKey: currentCompatibilityKey,
-      };
-    }
-
     return {
       agentSessionId: input.freshAgentSessionId,
-      currentAgentSession: simulatorCurrentAgentSessionSnapshot(current),
-      replacementRequired: true,
+      currentAgentSession: null,
+      replacementRequired: false,
       sessionCompatibilityKey: compatibilityKeyFor(input.freshAgentSessionId),
     };
   }
-
-  /** Revalidates a simulator preview after dispatch and terminalizes an exact predecessor. */
+  /** Confirms the frozen launch tuple before dispatch. */
   public async commitPreparedAgentSessionForTurn(
-    store: FsStore,
+    _store: FsStore,
     input: CommitPreparedAgentSessionForTurnInput
   ): Promise<SchedulerWorkerStorageChoice | undefined> {
     const { prepared, preparation } = input;
-    const currentSessions = store
-      .listThreadAgentSessions(
-        workspaceIdForOwner(preparation.turn.owner),
-        preparation.turn.threadId
-      )
-      .filter((candidate) => isCurrentAgentSessionStatus(candidate.status));
     const compatibilityKeyFor = (agentSessionId: string) =>
       resolveAgentSessionCompatibilityKey({
         agentSessionId,
@@ -481,105 +386,19 @@ export class SimulatedTurnExecutor implements TurnExecutor, ExecutionBackend {
         );
       }
     }
-    if (!prepared.currentAgentSession) {
-      if (
-        prepared.replacementRequired ||
-        currentSessions.length !== 0 ||
-        compatibilityKeyFor(prepared.agentSessionId) !== prepared.sessionCompatibilityKey
-      ) {
-        throw new TurnStartValidationError(
-          'recovery_required',
-          'Fresh simulator AgentSession admission changed after dispatch.',
-          409
-        );
-      }
-      return;
-    }
-
-    const current = currentSessions[0];
     if (
-      currentSessions.length !== 1 ||
-      !current ||
-      !isDeepStrictEqual(
-        simulatorCurrentAgentSessionSnapshot(current),
-        prepared.currentAgentSession
-      ) ||
-      current.status !== 'idle' ||
-      current.stale
-    ) {
-      throw new TurnStartValidationError(
-        'recovery_required',
-        'The simulator predecessor changed after dispatch.',
-        409
-      );
-    }
-    const hasActiveTurn = store
-      .listThreadTurns(workspaceIdForOwner(preparation.turn.owner), preparation.turn.threadId)
-      .some((turn) => turn.agentSessionId === current.id && !isSealedTurnTerminal(turn.status));
-    const hasConflictingLease = this.coreDb
-      ? Boolean(
-          this.coreDb.sqlite
-            .prepare(
-              `SELECT 1 FROM scheduler_execution_attempts
-               WHERE agent_session_id = ?
-                 AND phase <> 'closed'
-                 AND attempt_id <> ?
-               LIMIT 1`
-            )
-            .get(current.id, input.attemptId)
-        )
-      : false;
-    const backendSessions = this.coreDb
-      ? requireNanoHostObservation(this.coreDb, (sqlite) =>
-          listWorkerBackendSessions({ sqlite }).filter(
-            (session) => session.agentSessionId === current.id
-          )
-        )
-      : [];
-    if (
-      hasActiveTurn ||
-      hasConflictingLease ||
-      (this.coreDb &&
-        (backendSessions.length === 0 ||
-          backendSessions.some((session) => session.state !== 'cleaned')))
-    ) {
-      throw new TurnStartValidationError(
-        'recovery_required',
-        'The simulator predecessor runtime changed after dispatch.',
-        409
-      );
-    }
-
-    if (!prepared.replacementRequired) {
-      if (
-        prepared.agentSessionId !== current.id ||
-        compatibilityKeyFor(current.id) !== prepared.sessionCompatibilityKey ||
-        current.agentId !== preparation.agentSetup.manifest.id ||
-        current.sessionCompatibilityKey !== prepared.sessionCompatibilityKey
-      ) {
-        throw new TurnStartValidationError(
-          'recovery_required',
-          'Reusable simulator AgentSession admission changed after dispatch.',
-          409
-        );
-      }
-      return;
-    }
-    if (
+      prepared.replacementRequired ||
+      prepared.currentAgentSession !== null ||
       prepared.agentSessionId !== preparation.freshAgentSessionId ||
       compatibilityKeyFor(prepared.agentSessionId) !== prepared.sessionCompatibilityKey
     ) {
       throw new TurnStartValidationError(
         'recovery_required',
-        'Replacement simulator AgentSession admission changed after dispatch.',
+        'Fresh simulator AgentSession admission changed after dispatch.',
         409
       );
     }
-    await store.updateAgentSession(current.id, {
-      message: 'Replaced before a Turn with incompatible static runtime inputs.',
-      status: 'closed',
-      updatedAt: new Date().toISOString(),
-    });
+    return;
   }
 
   /** The simulator's actual existing execution owner is its support and live-pin oracle. */
@@ -588,15 +407,7 @@ export class SimulatedTurnExecutor implements TurnExecutor, ExecutionBackend {
       const turn = store.getTurnMetadata(target.workspaceId, target.threadId, target.turnId);
       if (turn.agentId === 'goal-coordinator')
         return { availability: 'unsupported', reason: 'steer_unsupported' };
-      const session = turn.agentSessionId ? store.getAgentSession(turn.agentSessionId) : null;
-      if (
-        !this.activeTurnExecutions.has(target.turnId) ||
-        turn.status !== 'running' ||
-        !session ||
-        session.stale ||
-        session.workspaceId !== target.workspaceId ||
-        session.threadId !== target.threadId
-      )
+      if (!this.activeTurnExecutions.has(target.turnId) || turn.status !== 'running')
         return { availability: 'unavailable', reason: 'steer_target_stale' };
       return { availability: 'available', reason: null };
     } catch {
@@ -625,7 +436,7 @@ export class SimulatedTurnExecutor implements TurnExecutor, ExecutionBackend {
     // These are this simulator's real local operation/execution identities, not fabricated Harness proof.
     const correlation = {
       operationId: commandInputHash({ operation: 'simulator.task.steer', ...target }),
-      executionId: `simulator:${turn.id}:${turn.agentSessionId}`,
+      executionId: `simulator:${turn.id}:${this.activeTurnExecutions.get(turn.id)}`,
     };
     await control.admit(correlation);
     await control.recheck();
@@ -670,7 +481,9 @@ export class SimulatedTurnExecutor implements TurnExecutor, ExecutionBackend {
       workspaceRoots: [],
     }
   ): Promise<void> {
-    this.activeTurnExecutions.add(turnId);
+    if (!this.coreDb && !context.agentSessionId)
+      context = { ...context, agentSessionId: allocateEntityId('as') };
+    if (context.agentSessionId) this.activeTurnExecutions.set(turnId, context.agentSessionId);
     try {
       await this.executeTurn(store, turnId, input, context);
     } finally {
@@ -692,10 +505,7 @@ export class SimulatedTurnExecutor implements TurnExecutor, ExecutionBackend {
           .bindingRef!,
       };
     const turn = store.getTurnById(turnId);
-    const agentSessionId =
-      context.agentSessionId ??
-      turn.agentSessionId ??
-      (this.coreDb ? null : allocateEntityId('as'));
+    const agentSessionId = context.agentSessionId ?? (this.coreDb ? null : allocateEntityId('as'));
     if (agentSessionId === null) {
       throw new TurnStartValidationError(
         'recovery_required',
@@ -891,70 +701,6 @@ export class SimulatedTurnExecutor implements TurnExecutor, ExecutionBackend {
           409
         );
       }
-      let existingAgentSession: ReturnType<FsStore['getAgentSession']> | undefined;
-      try {
-        existingAgentSession = store.getAgentSession(agentSessionId);
-      } catch {
-        existingAgentSession = undefined;
-      }
-      const conflictingCurrentAgentSession = store
-        .listThreadAgentSessions(workspaceIdForOwner(turn.owner), turn.threadId)
-        .find(
-          (candidate) =>
-            candidate.id !== agentSessionId && isCurrentAgentSessionStatus(candidate.status)
-        );
-      if (conflictingCurrentAgentSession) {
-        throw new TurnStartValidationError(
-          'recovery_required',
-          'The Thread already has another current AgentSession.',
-          409
-        );
-      }
-      if (
-        existingAgentSession &&
-        (!environmentPackage ||
-          existingAgentSession.workspaceId !== workspaceIdForOwner(turn.owner) ||
-          existingAgentSession.threadId !== turn.threadId ||
-          existingAgentSession.agentId !== manifest.id ||
-          existingAgentSession.status !== 'idle' ||
-          existingAgentSession.stale ||
-          existingAgentSession.sessionCompatibilityKey !==
-            sessionWorkspace?.compatibilityKey.digest ||
-          existingAgentSession.policySnapshotId !== WORKER_TURN_LAUNCH_POLICY_SNAPSHOT_ID)
-      ) {
-        throw new TurnStartValidationError(
-          'recovery_required',
-          'The selected AgentSession is not reusable for this Turn.',
-          409
-        );
-      }
-      const agentSession = existingAgentSession
-        ? await store.updateAgentSession(existingAgentSession.id, {
-            configVersion: turn.configVersion,
-            environmentPackageSnapshotId: environmentPackage!.snapshotId,
-            message: null,
-            status: 'initializing',
-            updatedAt: timestamp,
-          })
-        : await store.createAgentSession({
-            id: agentSessionId,
-            agentId: manifest.id,
-            workspaceId: workspaceIdForOwner(turn.owner),
-            threadId: turn.threadId,
-            status: 'created',
-            message: null,
-            configVersion: turn.configVersion,
-            createdAt: timestamp,
-            updatedAt: timestamp,
-            ...(environmentPackage
-              ? {
-                  environmentPackageSnapshotId: environmentPackage.snapshotId,
-                  policySnapshotId: WORKER_TURN_LAUNCH_POLICY_SNAPSHOT_ID,
-                  sessionCompatibilityKey: sessionWorkspace!.compatibilityKey.digest,
-                  workspaceRoots: context.workspaceRoots,
-                }
-              : {}),
-          });
       const selectedProfileId =
         environmentPackage?.agent.profileId ??
         manifest.defaultProfileId ??
@@ -980,7 +726,6 @@ export class SimulatedTurnExecutor implements TurnExecutor, ExecutionBackend {
         turnId,
         {
           agentProfileId: selectedProfileId,
-          agentSessionId: agentSession.id,
         },
         { journalIntents }
       );
@@ -989,7 +734,7 @@ export class SimulatedTurnExecutor implements TurnExecutor, ExecutionBackend {
         workspaceId: workspaceIdForOwner(turn.owner),
         threadId: turn.threadId,
         turnId,
-        agentSessionId: agentSession.id,
+        agentSessionId,
         requestId: context.requestId ?? null,
         userInputRequestId: randomUUID(),
       };
@@ -997,7 +742,6 @@ export class SimulatedTurnExecutor implements TurnExecutor, ExecutionBackend {
       await this.emitStartedEnvelope(
         store,
         state,
-        agentSession,
         contextRequest,
         outcomeInitiated
           ? pendingRequestSystemActor(responsibleUserIdForActor(turn.triggerActor))
@@ -1243,11 +987,6 @@ export class SimulatedTurnExecutor implements TurnExecutor, ExecutionBackend {
           return;
         }
         const completedAt = new Date().toISOString();
-        const idleSession = await store.updateAgentSession(state.agentSessionId, {
-          status: 'idle',
-          message: null,
-          updatedAt: completedAt,
-        });
         const currentTurn = store.getTurnById(state.turnId);
         const completedTurn = TurnSchema.parse({
           ...currentTurn,
@@ -1268,14 +1007,6 @@ export class SimulatedTurnExecutor implements TurnExecutor, ExecutionBackend {
             threadId: state.threadId,
             turnId: state.turnId,
             data: { type: 'turn-updated', turn: completedTurn },
-          },
-          {
-            event: 'agent.session.updated',
-            requestId: state.requestId,
-            workspaceId: state.workspaceId,
-            threadId: state.threadId,
-            turnId: state.turnId,
-            data: { type: 'agent-session-updated', agentSession: idleSession },
           },
         ];
         const turn = await store.completeTurn(
@@ -1329,7 +1060,7 @@ export class SimulatedTurnExecutor implements TurnExecutor, ExecutionBackend {
   ): Promise<{ status: 'completed'; turn: ReturnType<FsStore['getTurnById']> }> {
     if (this.isTurnExecutionActive(session.turnId))
       throw new Error('Self-check closeout still has a live execution owner.');
-    this.activeTurnExecutions.add(session.turnId);
+    this.activeTurnExecutions.set(session.turnId, session.agentSessionId);
     try {
       if (!this.coreDb) throw new Error('Self-check recovery requires Core authority.');
       const turn = store.getTurnById(session.turnId);
@@ -1359,7 +1090,6 @@ export class SimulatedTurnExecutor implements TurnExecutor, ExecutionBackend {
         session.workspaceHandoffState !== 'complete' ||
         workspaceIdForOwner(turn.owner) !== session.workspaceId ||
         turn.threadId !== session.threadId ||
-        turn.agentSessionId !== session.agentSessionId ||
         turn.status !== 'completed' ||
         accepted?.status !== 'completed'
       )
@@ -1422,10 +1152,11 @@ export class SimulatedTurnExecutor implements TurnExecutor, ExecutionBackend {
     context: TurnCommandRuntimeContext = { requestId: null }
   ): Promise<void> {
     const turnRecord = store.getTurnById(turnId);
-    if (!turnRecord.agentSessionId) {
+    const launchId = this.activeTurnExecutions.get(turnId);
+    if (!launchId) {
       throw new TurnStartValidationError(
         'turn_interrupt_failed',
-        `Simulator turn has no assigned AgentSession: ${turnId}`,
+        `Simulator has no active launch for ${turnId}`,
         404
       );
     }
@@ -1433,32 +1164,12 @@ export class SimulatedTurnExecutor implements TurnExecutor, ExecutionBackend {
       workspaceId: workspaceIdForOwner(turnRecord.owner),
       threadId: turnRecord.threadId,
       turnId,
-      agentSessionId: turnRecord.agentSessionId,
+      agentSessionId: launchId,
       requestId: context.requestId,
       userInputRequestId: `ui_${turnId}`,
     };
     state.requestId = context.requestId;
     const completedAt = new Date().toISOString();
-    const sessionProjection = {
-      id: state.agentSessionId,
-      status: 'failed' as const,
-      message: 'The simulator turn was interrupted.',
-      updatedAt: completedAt,
-    };
-    // Native assigned Session failure belongs to the same complete terminal tuple.
-    const composeSession = Boolean(store.getDataRoot());
-    const { id: _sessionId, ...sessionPatch } = sessionProjection;
-    const agentSession = composeSession
-      ? { ...store.getAgentSession(state.agentSessionId), ...sessionProjection }
-      : await store.updateAgentSession(state.agentSessionId, sessionPatch);
-    const sessionEvent = {
-      event: 'agent.session.updated' as const,
-      requestId: state.requestId,
-      workspaceId: state.workspaceId,
-      threadId: state.threadId,
-      turnId,
-      data: { type: 'agent-session-updated' as const, agentSession },
-    };
     const turn = await store.completeTurn(
       turnId,
       {
@@ -1467,26 +1178,10 @@ export class SimulatedTurnExecutor implements TurnExecutor, ExecutionBackend {
       },
       {
         ...(await this.readTerminalPublication(store, state.turnId, 'interrupted')),
-        ...(composeSession ? { agentSession: sessionProjection } : {}),
-        precedingEvents: [sessionEvent],
         requestId: state.requestId,
         stopReason: 'aborted',
         ...(context.command ? { command: context.command } : {}),
       }
-    );
-    const retainedSessionEvent = store
-      .getTurnEvents(turnId)
-      .findLast(
-        (event) =>
-          event.data.type === 'agent-session-updated' &&
-          event.data.agentSession.id === state.agentSessionId &&
-          event.data.agentSession.updatedAt === completedAt
-      );
-    if (!retainedSessionEvent)
-      throw new Error('Simulator terminal Session event was not acknowledged.');
-    const agentSessionUpdatedEvent = await store.publishSettledTurnEvent(
-      turnId,
-      retainedSessionEvent
     );
     const turnCompletedEvent = await store.publishSettledTurnEvent(turnId, {
       event: 'turn.completed',
@@ -1497,7 +1192,6 @@ export class SimulatedTurnExecutor implements TurnExecutor, ExecutionBackend {
       data: { type: 'turn-completed', stopReason: 'aborted', turn },
     });
     // All durable writes finish before observers can start interrupted closeout.
-    store.emitTurnEvent(turnId, agentSessionUpdatedEvent);
     store.emitTurnEvent(turnId, turnCompletedEvent);
   }
 
@@ -1519,45 +1213,6 @@ export class SimulatedTurnExecutor implements TurnExecutor, ExecutionBackend {
     throw new Error(`Simulator approval requests are unsupported: ${approvalRequestId}`);
   }
 
-  /**
-   * Returns the recorded simulator session bound to one Thread, or null when unavailable.
-   */
-  public getAgentSession(
-    store: FsStore,
-    workspaceId: string,
-    threadId: string
-  ): AgentSessionReadModel | null {
-    const sessions = store.listThreadAgentSessions(workspaceId, threadId);
-    const turns = store.listThreadTurns(workspaceId, threadId);
-    const activeSessionId = turns.findLast(
-      (turn) => !isSealedTurnTerminal(turn.status) && turn.agentSessionId
-    )?.agentSessionId;
-    const latestSessionId = turns.findLast((turn) => turn.agentSessionId)?.agentSessionId;
-    const storedSession =
-      sessions.find((session) => session.id === activeSessionId) ??
-      sessions.find((session) => session.id === latestSessionId);
-
-    if (!storedSession) return null;
-    return {
-      id: storedSession.id,
-      status: storedSession?.status ?? 'ready',
-      message: null,
-      configVersion: storedSession?.configVersion ?? null,
-      workspaceRoots: storedSession?.workspaceRoots ?? [],
-      stale: false,
-      sandboxSummary: storedSession?.sandboxSummary ?? null,
-      backend: {
-        kind: 'unknown',
-        health: 'not-applicable',
-        controlMode: null,
-        control: null,
-        runtimeTargetId: null,
-        sandboxBindingRef: null,
-        version: null,
-      },
-    };
-  }
-
   /** Refuses the obsolete same-Turn response hook; question.answer owns later-Turn delivery. */
   public async respondUserInput(
     _store: FsStore,
@@ -1569,12 +1224,11 @@ export class SimulatedTurnExecutor implements TurnExecutor, ExecutionBackend {
   }
 
   /**
-   * Emits turn-start, retained request input with its author, and AgentSession events.
+   * Emits Turn start and the initiating Item.
    */
   private async emitStartedEnvelope(
     store: FsStore,
     state: SimulatedTurnState,
-    agentSession: Awaited<ReturnType<FsStore['createAgentSession']>>,
     input: string,
     actor: ActorRef
   ): Promise<void> {
@@ -1604,7 +1258,6 @@ export class SimulatedTurnExecutor implements TurnExecutor, ExecutionBackend {
     store.emitTurnEvent(state.turnId, turnStartedEvent);
     await this.emitItemCreated(store, state, userItem);
     await this.emitItemCompleted(store, state, userItem);
-    await this.emitAgentSessionUpdated(store, state, agentSession);
   }
 
   /**
@@ -1999,27 +1652,6 @@ export class SimulatedTurnExecutor implements TurnExecutor, ExecutionBackend {
     );
     await this.emitItemCompleted(store, state, artifactItem);
     const completedAt = new Date().toISOString();
-    const sessionProjection = {
-      id: state.agentSessionId,
-      status: 'idle' as const,
-      message: null,
-      updatedAt: completedAt,
-    };
-    const composeSession = Boolean(store.getDataRoot());
-    const { id: _sessionId, ...sessionPatch } = sessionProjection;
-    const agentSession = composeSession
-      ? { ...store.getAgentSession(state.agentSessionId), ...sessionProjection }
-      : await store.updateAgentSession(state.agentSessionId, sessionPatch);
-    // The Session closeout and completion share their decided timestamp and native commit.
-    // Awaited Artifact events must not place a later Session event before an older completion.
-    const sessionEvent = {
-      event: 'agent.session.updated' as const,
-      requestId: state.requestId,
-      workspaceId: state.workspaceId,
-      threadId: state.threadId,
-      turnId: state.turnId,
-      data: { type: 'agent-session-updated' as const, agentSession },
-    };
     const turn = await store.completeTurn(
       state.turnId,
       {
@@ -2028,26 +1660,9 @@ export class SimulatedTurnExecutor implements TurnExecutor, ExecutionBackend {
       },
       {
         ...(await this.readTerminalPublication(store, state.turnId)),
-        ...(composeSession ? { agentSession: sessionProjection } : {}),
-        precedingEvents: [sessionEvent],
         requestId: state.requestId,
       }
     );
-    const retainedSessionEvent = store
-      .getTurnEvents(state.turnId)
-      .findLast(
-        (event) =>
-          event.data.type === 'agent-session-updated' &&
-          event.data.agentSession.id === state.agentSessionId &&
-          event.data.agentSession.updatedAt === completedAt
-      );
-    if (!retainedSessionEvent)
-      throw new Error('Simulator terminal Session event was not acknowledged.');
-    const sessionNotification = await store.publishSettledTurnEvent(
-      state.turnId,
-      retainedSessionEvent
-    );
-    store.emitTurnEvent(state.turnId, sessionNotification);
     const turnCompletedEvent = await store.publishSettledTurnEvent(state.turnId, {
       event: 'turn.completed',
       requestId: state.requestId,
@@ -2157,25 +1772,6 @@ export class SimulatedTurnExecutor implements TurnExecutor, ExecutionBackend {
       data: { type: 'item-completed', itemId: item.id, item },
     });
     store.emitTurnEvent(state.turnId, itemCompletedEvent);
-  }
-
-  /**
-   * Emits one AgentSession update event.
-   */
-  private async emitAgentSessionUpdated(
-    store: FsStore,
-    state: SimulatedTurnState,
-    agentSession: Awaited<ReturnType<FsStore['updateAgentSession']>>
-  ): Promise<void> {
-    const agentSessionUpdatedEvent = await store.publishSettledTurnEvent(state.turnId, {
-      event: 'agent.session.updated',
-      requestId: state.requestId,
-      workspaceId: state.workspaceId,
-      threadId: state.threadId,
-      turnId: state.turnId,
-      data: { type: 'agent-session-updated', agentSession },
-    });
-    store.emitTurnEvent(state.turnId, agentSessionUpdatedEvent);
   }
 }
 

@@ -38,21 +38,8 @@ it('recovers the reported launch, package and attachment after a new run superse
       workSlotRef: key,
       attachmentGeneration: 1,
     };
-    await store.createAgentSession({
-      id,
-      workspaceId,
-      threadId,
-      agentId,
-      status: 'ready',
-      message: null,
-      createdAt,
-      updatedAt: createdAt,
-      nativeHandleDigest: digest,
-      retainedStorage: storage,
-    });
     const turn = await store.createTurn(workspaceId, threadId, 'Run', actor, null, {
       status: 'pending',
-      agentSessionId: id,
       agentId,
       agentAdmission: { threadId, scopeKind: 'chat', scopeRef: threadId, originalKey: key },
     });
@@ -69,15 +56,15 @@ it('recovers the reported launch, package and attachment after a new run superse
       workspaceRoots: [],
     });
     await recordAgentEnvironmentPackageSnapshot(db, { environmentPackage, createdAt });
-    await store.updateAgentSession(id, {
-      environmentPackageSnapshotId: environmentPackage.snapshotId,
-    });
     return {
       id,
       storage,
       snapshotId: environmentPackage.snapshotId,
       turnId: turn.id,
-      ...admitTestThreadRun(db, threadId, turn.id, id),
+      ...admitTestThreadRun(db, threadId, turn.id, id, {
+        environmentPackageSnapshotId: environmentPackage.snapshotId,
+        retainedStorage: storage,
+      }),
     };
   };
   try {
@@ -85,14 +72,7 @@ it('recovers the reported launch, package and attachment after a new run superse
     expect(resume()).toBeNull();
     first.report(digest);
     first.finish();
-    await store.updateAgentSession(first.id, { status: 'closed' });
-    const second = await launch('other', '2026-10-17T15:00:00.000Z');
-    // Advancing a live launch pointer must never select a different package for the old report.
-    db.sqlite
-      .prepare(
-        "UPDATE control_agent_sessions SET record_json=json_set(record_json,'$.environmentPackageSnapshotId',?) WHERE id=?"
-      )
-      .run(second.snapshotId, first.id);
+    await launch('other', '2026-10-17T15:00:00.000Z');
     db.sqlite.close();
     db = createTestWorkspaceDb(dataRoot, workspaceId);
     expect(resume()).toMatchObject({

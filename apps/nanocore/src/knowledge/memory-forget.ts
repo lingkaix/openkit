@@ -147,7 +147,7 @@ function admitContext(
       workspaceIdForOwner(turn.owner) !== input.workspaceId ||
       turn.threadId !== input.threadId ||
       responsibleUserIdForActor(turn.triggerActor) !== privateOwner ||
-      turn.agentSessionId
+      store.getTurnLineage(turn)?.launchId
     )
       refuse('invalid_request', 'Memory confirmation requires the actual self command Turn.', 400);
     return turn;

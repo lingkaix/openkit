@@ -42,7 +42,11 @@ export function createKernelOperationImplementations(
         if (context.kind === 'worker') {
           const userId = responsibleUserIdForActor(context.actorRef);
           const turn = dependencies.store!.getTurnById(context.lineage.turnId);
-          if (!userId || !turn.agentId || turn.agentSessionId !== context.lineage.agentSessionId)
+          if (
+            !userId ||
+            !turn.agentId ||
+            dependencies.store!.getTurnLineage(turn)?.launchId !== context.lineage.agentSessionId
+          )
             throw new KernelCommandError('access_denied', 'Workspace access denied.');
           // The responsible human's Thread grants never substitute for the executing Agent.
           access.resourcePolicyActor = {

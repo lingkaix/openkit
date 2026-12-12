@@ -129,7 +129,6 @@ export async function seedDemoWorkspace(
       turns: [],
       itemRevisions: [],
       artifacts: [],
-      agentSessions: [],
       turnEvents: [],
       notebookInitialization: {
         requestId: randomUUID(),
@@ -277,7 +276,6 @@ export async function seedRetainedPersonalWorkspace(
     knowledge: [],
     itemRevisions: [],
     artifacts: [],
-    agentSessions: [],
     turnEvents: [],
     ...notebookImportFixture({ workspaceId: workspace.id, knowledge: [], userId }),
   });
@@ -318,19 +316,8 @@ export async function createRetainedDemoStore(
       null,
       { startedAt: entry.timestamp }
     );
-    const session = await retained.createAgentSession({
-      id: allocateEntityId('as'),
-      agentId: entry.agentId,
-      workspaceId: DEMO_WORKSPACE_ID,
-      threadId: thread.id,
-      status: entry.failed ? 'failed' : 'idle',
-      message: entry.failed?.message ?? null,
-      createdAt: entry.timestamp,
-      updatedAt: entry.failed?.completedAt ?? entry.timestamp,
-    });
     await retained.updateTurn(turn.id, {
       agentId: entry.agentId,
-      agentSessionId: session.id,
       status: entry.failed ? 'failed' : 'completed',
       completedAt: entry.failed?.completedAt ?? entry.timestamp,
       ...(entry.failed ? { error: entry.failed.error } : {}),
@@ -355,7 +342,6 @@ export async function createRetainedDemoStore(
     knowledge,
     itemRevisions: turns.flatMap((turn) => turn.items),
     artifacts: [],
-    agentSessions: retained.listWorkspaceAgentSessions(workspace.id),
     turnEvents: turns.map((turn) => [turn.id, retained.getTurnEventsForExport(turn.id)]),
     turnCaptureCoverage: new Map(
       turns.map((turn) => [turn.id, retained.getTurnCaptureCoverage(turn.id)!])

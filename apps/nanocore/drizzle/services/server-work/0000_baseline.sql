@@ -48,7 +48,6 @@ CREATE TABLE `control_threads` (
 CREATE TABLE `control_turns` (
   `id` text PRIMARY KEY NOT NULL,
   `thread_id` text NOT NULL REFERENCES `control_threads` (`id`),
-  `agent_session_id` text CHECK (`agent_session_id` IS NULL),
   `status` text NOT NULL CHECK (`status` IN ('Queued', 'Running', 'Waiting', 'Cancelling', 'Completed', 'Failed', 'Cancelled'))
     CHECK (`status` <> 'Cancelled' OR (json_type(`record_json`, '$.terminalReason') IS 'text' AND length(json_extract(`record_json`, '$.terminalReason')) > 0))
     CHECK (json_type(`record_json`, '$.status') IS NULL AND json_type(`record_json`, '$.lifecycleState') IS NULL AND json_type(`record_json`, '$.agentSessionId') IS NULL),

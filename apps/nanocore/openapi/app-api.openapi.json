@@ -143866,17 +143866,6 @@
                     }
                   ]
                 },
-                "agentSessionId": {
-                  "anyOf": [
-                    {
-                      "type": "string",
-                      "pattern": "^as_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
-                    },
-                    {
-                      "type": "null"
-                    }
-                  ]
-                },
                 "agentId": {
                   "anyOf": [
                     {
@@ -147816,23 +147805,19 @@
                   "type": "string",
                   "minLength": 1
                 },
-                "status": {
+                "participantState": {
                   "type": "string",
                   "enum": [
-                    "created",
-                    "initializing",
-                    "ready",
-                    "busy",
-                    "idle",
-                    "degraded"
+                    "claimed",
+                    "closing"
                   ]
+                },
+                "turnOccupied": {
+                  "type": "boolean"
                 },
                 "recordUpdatedAt": {
                   "type": "string",
                   "minLength": 1
-                },
-                "stale": {
-                  "type": "boolean"
                 },
                 "work": {
                   "oneOf": [
@@ -148185,9 +148170,9 @@
                 "threadTitle",
                 "agentId",
                 "agentName",
-                "status",
+                "participantState",
+                "turnOccupied",
                 "recordUpdatedAt",
-                "stale",
                 "work",
                 "packageDetails",
                 "lastUsedModel"
@@ -186536,5 +186521,5 @@
       }
     }
   },
-  "x-openkit-source-digest": "sha256:7bf041cd8fc9d38fdfdd9f0152c116b88def7c8b52bc39443c1bb81640278ac2"
+  "x-openkit-source-digest": "sha256:2ceba3c81f1fa9f799889cd176bbcbf8414f33a300b46af3b9288564d5c59aa3"
 }

@@ -10,15 +10,13 @@ import {
 } from '../models/turn.js';
 
 /** Strict release-coupled Turn read with accepted package delivery evidence. */
-const StrictTurnReadProjectionSchema = TurnRecordSchema.omit({ agentSessionId: true })
-  .extend({
-    error: ProductTurnErrorSchema.nullable(),
-    contextPackageDigest: z
-      .string()
-      .regex(/^ctxpkg_sha256_[a-f0-9]{64}$/)
-      .nullable(),
-  })
-  .strict();
+const StrictTurnReadProjectionSchema = TurnRecordSchema.extend({
+  error: ProductTurnErrorSchema.nullable(),
+  contextPackageDigest: z
+    .string()
+    .regex(/^ctxpkg_sha256_[a-f0-9]{64}$/)
+    .nullable(),
+}).strict();
 
 /**
  * Release-coupled ordinary Turn read projection with nullable accepted Context Package evidence.

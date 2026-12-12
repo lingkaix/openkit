@@ -811,7 +811,7 @@ async function planPendingBootWalk(
     for (const turnId of [record.publicationTurnId, record.invalidationTurnId]) {
       if (!turnId) continue;
       const publication = turnOf(turnId);
-      if (!publication.agentId && !publication.agentSessionId) {
+      if (!publication.agentId) {
         localPublications.add(turnId);
         continue;
       }
@@ -2619,7 +2619,7 @@ function assertPendingAssociations(
       const executor =
         store.getWorkspaceTurnExecutor(workspaceId, turn.id) ??
         executorKindForTurn(turn) ??
-        (!turn.agentId && !turn.agentSessionId ? 'person' : null);
+        (!turn.agentId ? 'person' : null);
       const unprovedOutcome =
         (turn.triggerSource?.kind === 'user-input' ||
           turn.triggerSource?.kind === 'approval-resolution') &&

@@ -5,7 +5,6 @@ import { z } from 'zod';
 
 import {
   ActorRefSchema,
-  AgentSessionSchema,
   ApiErrorSchema,
   ApprovalRequestSchema,
   ArtifactSchema,
@@ -48,7 +47,6 @@ async function main(): Promise<void> {
     'stop-reason.schema.json': StopReasonSchema,
     'artifact.schema.json': ArtifactSchema,
     'approval.schema.json': ApprovalRequestSchema,
-    'agent-session.schema.json': AgentSessionSchema,
     'capability-call.schema.json': CapabilityCallSchema,
     'usage-record.schema.json': UsageRecordSchema,
     'audit-event.schema.json': AuditEventSchema,

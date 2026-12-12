@@ -2,6 +2,7 @@ import type { Database } from 'better-sqlite3';
 import { sql } from 'drizzle-orm';
 import { drizzle } from 'drizzle-orm/better-sqlite3';
 import { OperationError } from '../operation-error.js';
+import { readWorkspaceLifecycleAtRoot } from '../storage/control-store-worker-client.js';
 import { type CoreDb, openAdmittedWorkspaceReadDb } from '../storage/db.js';
 import { readNanoHostObservation } from '../storage/nanohost-observation-reader.js';
 import {
@@ -167,6 +168,43 @@ export function receiptWorkspace(core: CoreDb, launchId: string, packageId: stri
  FROM scheduler_execution_attempts WHERE agent_session_id=${launchId} AND input_ref=${packageId} LIMIT 2`);
   if (rows.length !== 1) throw new Error('Missing unique credential attempt.');
   return rows[0]!.workspaceId;
+}
+
+/** Read each member in the selected generation, including reservations without a start. */
+export function listResidentWorkers(core: CoreDb, workspaceId: string) {
+  const generation = readWorkspaceLifecycleAtRoot(core.dataRoot, workspaceId)?.generation;
+  if (!generation)
+    throw new OperationError(
+      'operation_storage_unavailable',
+      'Worker generation is unavailable.',
+      503
+    );
+  return readAttemptEvidence(core, (sqlite) => {
+    const rows = drizzle(sqlite).all<{
+      id: string;
+      agentId: string;
+      threadId: string;
+      turnId: string;
+      runId: string;
+      state: 'claimed' | 'closing';
+      occupied: number;
+      updatedAt: string;
+      environmentPackageSnapshotId: string | null;
+    }>(sql`SELECT p.agent_session_id AS id,p.agent_id AS agentId,p.thread_id AS threadId,p.turn_id AS turnId,
+ p.run_occurrence_id AS runId,p.state,p.turn_occupied AS occupied,w.package_snapshot_id AS environmentPackageSnapshotId,
+ coalesce(h.updated_at,w.updated_at,c.committed_at) AS updatedAt
+ FROM participant_launches p LEFT JOIN worker_backend_sessions w ON w.attempt_id=p.run_occurrence_id AND w.agent_session_id=p.agent_session_id
+ AND w.workspace_id=p.workspace_id AND w.thread_id=p.thread_id AND w.turn_id=p.turn_id
+ LEFT JOIN harness_handles h ON h.harness_handle_id=p.harness_handle_id AND h.agent_session_id=p.agent_session_id
+ LEFT JOIN lifecycle_original_commits c ON c.original_key='participant-join:'||p.original_launch_ref
+ WHERE p.workspace_id=${workspaceId} AND p.db_generation=${generation} AND p.state IN ('claimed','closing')`);
+    if (
+      new Set(rows.map((r) => r.threadId)).size !== rows.length ||
+      rows.some((r) => !r.id || !r.updatedAt)
+    )
+      throw new OperationError('recovery_required', 'Ambiguous Worker inventory.', 409);
+    return rows;
+  });
 }
 
 /** A UI projection cannot confer control authority. */

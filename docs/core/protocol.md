@@ -24,7 +24,7 @@ It must support:
 - item streaming
 - pending approval and user-input requests, their decisions, and their delivery
 - artifact events and artifact references
-- Agent definitions and internal AgentSession lineage
+- Agent definitions and immutable Worker launch evidence
 - cancellation and interruption
 - resume where supported
 - readable errors
@@ -47,9 +47,9 @@ The protocol is not a raw agent-runtime protocol. ACP, A2A, MCP, Codex app-serve
 
 ## Agent Control Model
 
-The protocol may carry AgentSession records for authorized internal coordination, persistence replay, audit, and operator diagnostics, but ordinary App API and client projections MUST NOT expose AgentSession as a conversation, navigation object, identifier, history, picker, or action.
+Worker evidence and requests use `agentSessionId` as the immutable launch ID. Public Turn records omit this field. Worker inventory reports participant state and Turn occupancy. A Thread report supplies no live execution authority.
 
-`docs/core/runtime-model.md` owns the relationship between Agent, AgentSession, and worker Turn, while `docs/core/agent-session.md` owns AgentSession identity and continuity. Protocol may carry their stable internal records and redacted operator summaries but does not redefine their runtime semantics or expose private task graphs.
+[Runtime](runtime-model.md#worker-continuity) owns the relationship between an Agent, a Worker run, a participant and Thread continuity.
 
 ## Protocol Boundary
 
@@ -93,7 +93,6 @@ The first stable protocol family should define records for:
 - `Artifact`
 - `ApprovalRequest`
 - `Agent`
-- `AgentSession`
 - `KnowledgePage`
 - `CapabilityCall`
 - `UsageRecord`
@@ -178,11 +177,9 @@ Closed families include lifecycle states and typed protocol choices:
 - Turn status: execution admission, progress, and terminal outcome
 - Item status: creation, streaming, and authoritative completion
 - approval status: the pending decision and its resolution or termination
-- AgentSession status: current continuity and historical termination
 - reasoning effort, an ordered inference preference rather than authority
 - item delta kind, the typed streaming-update family
 
-`created`, `initializing`, `ready`, `busy`, `idle`, and `degraded` are non-terminal AgentSession statuses and therefore identify current continuity for the bound Thread. `interrupted`, `failed`, and `closed` are terminal and historical; a terminal AgentSession MUST NOT transition back to a non-terminal status. Successor creation requires no non-terminal AgentSession for that Thread.
 
 ## Thread Semantics
 
@@ -198,23 +195,23 @@ Threads support create, list, get, update, resume, and archive semantics. Worksp
 
 Thread resume means re-entering an existing durable thread context so a client or channel can read history and submit new turns.
 
-Thread resume MUST NOT mean restoring an AgentSession, Sandbox snapshot, or Agent-private runtime state. AgentSession continuity remains an internal runtime concern.
+Thread resume reads the original reporting run and its T1 admission. A native conversation can resume only after validation of the exact report, package and attachment.
 
-Thread is not AgentSession and must not be coupled to exactly one runtime handle. An ordinary client continues a Thread or creates a new Thread; it never chooses or creates AgentSession.
+A client continues the Thread. Native placement may change between Turns.
 
 ## Turn Semantics
 
 `docs/core/core-concepts.md` owns the `Turn` definition. This section owns its protocol lifecycle, command, gate, and stream semantics.
 
-A Turn executed by a worker or other schedulable Agent is assigned internally to exactly one AgentSession before dispatch. A queued worker Turn MAY remain `pending` with `agentSessionId=null` until dispatch and gains no execution authority from queueing ([decision](legacy:docs/decisions/20261006-execution_backend_port_in_nanocore.md)). A Core-local service Turn may execute with `agentSessionId=null` only when its owning accepted workflow contract forbids worker, scheduler, Sandbox, and AgentSession effects and names the app-local service and durable result owners; a provider capability call alone does not create an AgentSession.
+A queued Worker Turn has no execution authority. Its original T1 records the exact launch and participant. Core-local service Turns do not use Worker membership.
 
-The security notification trigger is an admitted Core-local workflow: deterministic Core code raises report Items and requests, then a later Core-local Turn publishes their outcomes. It runs no agent, scheduler dispatch, Sandbox, AgentSession or Provider call. Its trigger source and Pending Request requester are `automation`; requests remain on their raising Turn. The security trigger owns its durable state, and Pending Requests owns request outcomes ([Security Program Rulings](legacy:docs/decisions/20261109-security_program_rulings.md)).
+The security notification trigger is an admitted Core-local workflow: deterministic Core code raises report Items and requests, then a later Core-local Turn publishes their outcomes. It runs no agent, scheduler dispatch, Sandbox, Sandbox participant or Provider call. Its trigger source and Pending Request requester are `automation`; requests remain on their raising Turn. The security trigger owns its durable state, and Pending Requests owns request outcomes ([Security Program Rulings](legacy:docs/decisions/20261109-security_program_rulings.md)).
 
-The deterministic Core containment consumer is separately admitted outside notification Turns under [Security](security.md#principles). It receives verified sensor-event references and uses a separately approved suspect-only grant for exact Policy restriction, run-credential revocation, Turn interruption and exclusively owned Sandbox control. It creates no Worker, synthetic Turn or AgentSession. Its durable outcome owner is the existing Server control journal, linked to the sensor event and each owning operation's receipt; Policy remains authoritative for the quarantine. The Execution Backend Port consumer contract records current authority, bounded admission and recovery. A crash or incomplete acknowledgement requires inspection of original Policy/receipts, never blind replay. Notification Turns keep their publication-only limits ([Security Program Rulings](legacy:docs/decisions/20261109-security_program_rulings.md)).
+The deterministic Core containment consumer is separately admitted outside notification Turns under [Security](security.md#principles). It receives verified sensor-event references and uses a separately approved suspect-only grant for exact Policy restriction, run-credential revocation, Turn interruption and exclusively owned Sandbox control. It creates no Worker, synthetic Turn or Sandbox participant. Its durable outcome owner is the existing Server control journal, linked to the sensor event and each owning operation's receipt; Policy remains authoritative for the quarantine. The Execution Backend Port consumer contract records current authority, bounded admission and recovery. A crash or incomplete acknowledgement requires inspection of original Policy/receipts, never blind replay. Notification Turns keep their publication-only limits ([Security Program Rulings](legacy:docs/decisions/20261109-security_program_rulings.md)).
 
 For sessionless agent work, the executing Turn MUST retain the conservative external-influence bit. Every Turn that continues that context MUST inherit it through rolling context, summaries, compaction, retention and reuse. Missing recorded influence counts as influenced. This fact supplies no authority ([Security](security.md)).
 
-This Core-local exception is scoped to its currently admitted workflows. A future sessionless Core-command workflow requires explicit owner admission and its own consumer contract at the [Execution Backend Port](legacy:docs/decisions/20261006-execution_backend_port_in_nanocore.md). A nullable AgentSession binding grants no dispatch authority and MUST NOT be replaced by a fabricated Worker binding.
+This Core-local exception is scoped to its currently admitted workflows. A future sessionless Core-command workflow requires explicit owner admission and its own consumer contract at the [Execution Backend Port](legacy:docs/decisions/20261006-execution_backend_port_in_nanocore.md). A nullable Harness handle grants no dispatch authority and MUST NOT be replaced by a fabricated Worker binding.
 
 A turn can be triggered by user input, system input, automation, retry, handoff, approval resolution, or running-work steering. Approval resolution and user input also start the Turn that delivers resolved pending requests, as defined in Pending Request Semantics; neither resumes an earlier Turn.
 
@@ -340,7 +337,7 @@ Item completion is authoritative. Clients MAY render deltas optimistically but M
 
 ## Pending Request Semantics
 
-A pending request is an approval request or a user-input request that waits for a person while work continues. An agent raises it through a governed tool call, or Core raises it for an actor's own governed command. It names its Thread, the Turn that raised it, its requester, and its responsible user. The responsible user or an actor with a currently usable administrator credential may resolve it under [Policy](policy.md). Core records the actual deciding actor separately from the requester. It is not a Turn status. Raising it does not pause, stop, or close the Turn or the AgentSession that raised it, and that Turn continues and may end while the request is outstanding.
+A pending request is an approval request or a user-input request that waits for a person while work continues. An agent raises it through a governed tool call, or Core raises it for an actor's own governed command. It names its Thread, the Turn that raised it, its requester, and its responsible user. The responsible user or an actor with a currently usable administrator credential may resolve it under [Policy](policy.md). Core records the actual deciding actor separately from the requester. It is not a Turn status. Raising it does not pause, stop, or close the Turn or the Sandbox participant that raised it, and that Turn continues and may end while the request is outstanding.
 
 A request is blocking when the requesting agent ended its Turn while the request was outstanding and no later Turn has run on its Thread. Blocking is derived from those facts and is not stored. It changes how the request is shown, never its lifecycle.
 
@@ -349,7 +346,7 @@ Lifecycle:
 - **Resolved.** An eligible deciding actor grants or denies an approval, or answers a user-input request. One response wins. An exact replay returns the recorded outcome, and a conflicting response fails without writes.
 - **Executed.** For a granted approval that governs a call, the governed effect is claimed and executed at most once, and its disposition is recorded: executed, denied and not executed, execution error, or outcome unknown. For an agent's captured call other than a command-intent approval, the grant is recorded in one write with either its claim or its non-execution, so such a grant never waits unclaimed. A command-intent grant, whether requested by a person or the Coordinator, waits for its effect owner to consume it through the same re-evaluation-and-claim boundary; an applicable invalidating event before consumption keeps the grant and records that it was not executed. The claim excludes withdrawal and invalidation: a claimed request can no longer end, and an ended request can no longer be claimed. A claim whose execution did not finish before a restart becomes outcome unknown and is never executed again.
 - **Ended.** A request ends without resolution when the responsible user or an eligible administrator withdraws it, or on an invalidating event: archive of its Thread, deletion of its Workspace, or loss of the requester's or responsible user's membership or authority. An agent may later be allowed to withdraw its own request; that path is defined but not enabled. Ending records its reason, actor, and time durably, after which the request cannot be resolved.
-- **No deadline.** A request has no default time limit. Release or replacement of the AgentSession that raised it does not end it.
+- **No deadline.** A request has no default time limit. Release or replacement of the Sandbox participant that raised it does not end it.
 - **Bounded accumulation.** The number of outstanding requests on one Thread is bounded; a request over the bound is refused before it is recorded.
 
 Delivery:
@@ -469,7 +466,6 @@ Core event families include:
 - `approval.resolved`
 - `artifact.created`
 - `artifact.updated`
-- `agent.session.updated`
 - `error`
 
 Approval and artifact changes should also remain visible through item history when they affect the user-facing turn narrative.
@@ -571,7 +567,7 @@ If a duplicate command is received while an explicit accepted in-progress owner 
 
 If request-owned effects exist without a completed receipt, Core MUST return `recovery_required` without repeating an effect, inferring a winner, synthesizing a receipt, or adding a settlement, repair, or recovery workflow. An accepted owning contract MAY permit the identical request to resume only an explicit in-progress operation whose complete immutable request-owned proof that contract defines is present. Missing, partial, or contradictory proof returns `recovery_required`. A bounded resume does not extend receipt metadata or establish precedent for another command.
 
-Core `turn.start` returns HTTP 202 once its exact request-bound pending Turn, idempotent scheduler admission, accepted immutable input, and entry-owned context facts are durable. The request scope and canonical semantic-input hash bind that original Turn. Core publishes its ordinary Turn-pointer receipt before responding and before dispatch eligibility. An execution attempt or assigned AgentSession is not required to acknowledge queued work. A pending worker Turn projects queued, with no completion; a running or settled Turn projects its truthful current state. A second independent Thread may queue, but a Thread still has at most one nonterminal Turn. Admission proves neither backend startup nor terminal success. Later preparation failure belongs to that same Turn. Execution and closeout proceed independently of response delivery or connection loss, retaining database and process-local ownership until they finish. Existing Turn, Thread, dashboard, attention, and exact replay reads expose progress; no polling operation, response snapshot, or new product lifecycle is added. The queue and private attempt replace lease-based execution coordination, as recorded in [the decision record](legacy:docs/decisions/20261006-execution_backend_port_in_nanocore.md).
+Core `turn.start` returns HTTP 202 once its exact request-bound pending Turn, idempotent scheduler admission, accepted immutable input, and entry-owned context facts are durable. The request scope and canonical semantic-input hash bind that original Turn. Core publishes its ordinary Turn-pointer receipt before responding and before dispatch eligibility. An execution attempt or assigned Sandbox participant is not required to acknowledge queued work. A pending worker Turn projects queued, with no completion; a running or settled Turn projects its truthful current state. A second independent Thread may queue, but a Thread still has at most one nonterminal Turn. Admission proves neither backend startup nor terminal success. Later preparation failure belongs to that same Turn. Execution and closeout proceed independently of response delivery or connection loss, retaining database and process-local ownership until they finish. Existing Turn, Thread, dashboard, attention, and exact replay reads expose progress; no polling operation, response snapshot, or new product lifecycle is added. The queue and private attempt replace lease-based execution coordination, as recorded in [the decision record](legacy:docs/decisions/20261006-execution_backend_port_in_nanocore.md).
 
 Exact `turn.start` receipt replay of a live Turn validates the same request, Turn, and scheduler lineage and promptly projects that owner without waiting for completion or launching another worker. An initiating input Item, when present, must agree with the admitted input; admission may precede that Item and requires no terminal StopReason. Missing or contradictory authority returns `recovery_required` without replacement effects. Terminal closeout, attempt closure, cleanup, recovery, and their existing fail-closed predicates remain required; an early receipt cannot prove an unfinished closeout complete.
 
@@ -691,7 +687,7 @@ Secret values and provider-native sensitive payloads must not appear in protocol
 - Mutating and asynchronous commands MUST carry a caller-provided `requestId`.
 - Command replay MUST use the central receipt-and-current-owner policy; without a completed receipt, Core MUST NOT repeat completed effects or infer or synthesize success, and only an explicit accepted in-progress owner may resume its exact request. Every other incomplete or contradictory state MUST fail as `recovery_required`.
 - A Thread MUST NOT have more than one non-terminal Turn.
-- A pending request MUST NOT change the status of the Turn that raised it, MUST NOT end because that Turn or its AgentSession ended, and MUST be delivered to its requester only by a later Turn on the same Thread, or closed out on a Core-local Turn when no requester can receive it.
+- A pending request MUST NOT change the status of the Turn that raised it, MUST NOT end because that Turn or its Sandbox participant ended, and MUST be delivered to its requester only by a later Turn on the same Thread, or closed out on a Core-local Turn when no requester can receive it.
 - A call that requires approval MUST NOT execute before that approval is granted, and a granted call MUST execute at most once, after current re-evaluation. A call that policy allows without approval is not a pending request.
 - A Turn MUST terminate only as `completed`, `interrupted`, `cancelled`, or `failed`, and a terminal Turn MUST NOT be reopened; the admitted writes against it are completion of an already-decided publication and a named field-limited refresh of a display projection that changes no decided content, both judged by identity and content and never by elapsed time.
 - Interruption MUST preserve finalized Items and finalize server-accumulated in-flight content as truncated without claiming unsupported media delivery.

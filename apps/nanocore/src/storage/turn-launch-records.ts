@@ -61,7 +61,38 @@ export function readTurnSandboxRun(
   );
   if (!row) throw new Error('Missing Turn for sandbox admission.');
   const runId = z.record(z.string(), z.unknown()).parse(JSON.parse(row.recordJson)).runOccurrenceId;
-  if (runId === undefined) return null;
+  if (
+    runId === undefined ||
+    (typeof runId === 'string' && runId.startsWith(`turn-admit:${address.turnId}:`))
+  )
+    return null;
   if (typeof runId !== 'string' || !runId) throw new Error('Invalid Turn run.');
   return readOriginalTurnRun(sqlite, address.workspaceId, address.threadId, address.turnId, runId);
+}
+
+type PublishedTurnAddress = {
+  owner: { kind: string; workspaceId?: string | undefined };
+  id: string;
+  threadId: string;
+};
+/** Physical launch identity from the original admission. Internal Turns have no Worker materialization or reservation. */
+export function launchForTurn(sqlite: Database.Database, turn: PublishedTurnAddress) {
+  if (turn.owner.kind !== 'workspace' || !turn.owner.workspaceId) return null;
+
+  const workspaceId = turn.owner.workspaceId;
+  const run = readTurnSandboxRun(sqlite, { workspaceId, threadId: turn.threadId, turnId: turn.id });
+  return run?.launch.launchId ?? readMaterializationLaunch(sqlite, turn.id);
+}
+
+/** Before sandbox T1, and for self-checks, use the launch accepted with the original materialization intent. */
+export function readMaterializationLaunch(sqlite: Database.Database, turnId: string) {
+  const rows = drizzle(sqlite).all<{
+    launchId: string;
+  }>(sql`SELECT DISTINCT json_extract(s.control_json,'$.authorityRefs[1]') AS launchId
+ FROM control_executions e JOIN control_execution_steps s ON s.execution_id=e.id
+ WHERE e.work_id=${turnId} AND json_extract(s.invocation_json,'$.carriage.operation')='worker.materialize'
+ AND json_extract(s.control_json,'$.authorityRefs[0]')=e.work_id
+ AND json_extract(s.control_json,'$.authorityRefs[2]')=json_extract(s.control_json,'$.attemptId') LIMIT 2`);
+  if (rows.length > 1) throw new Error('Conflicting materialization launch identities.');
+  return rows.length ? AgentSessionIdSchema.parse(rows[0]!.launchId) : null;
 }

@@ -633,8 +633,7 @@ export async function readConversationNavigation({
         latestGoal && (activeGoal || latestGoal.updatedAt >= (latestTurn?.startedAt ?? ''));
       const internalChat =
         latestTurn?.agentId === QUICK_CHAT_AGENT_ID || latestTurn?.agentId === 'knowledge-manager';
-      const worker =
-        latestTurn?.agentSessionId || agents.some((agent) => agent.id === latestTurn?.agentId);
+      const worker = agents.some((agent) => agent.id === latestTurn?.agentId);
       const activity = hasGoalContext
         ? 'goal'
         : internalChat

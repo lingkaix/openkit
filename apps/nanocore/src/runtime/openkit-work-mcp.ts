@@ -56,6 +56,7 @@ import { readArtifactVersionCommit } from '../storage/control-store-product-reco
 import type { CoreDb, WorkspaceDb } from '../storage/db.js';
 import { resolveDataRootPath } from '../storage/fs-layout.js';
 import { requireNanoHostObservation } from '../storage/nanohost-observation.js';
+
 import {
   OPENKIT_WORK_TOOL_DEFINITIONS,
   WorkReadPeerArgsSchema,
@@ -716,7 +717,7 @@ async function submitArtifact(
         receipt.response.kind !== 'artifact' ||
         receipt.response.id !== artifactId ||
         sourceTurn.agentId !== environmentPackage.agent.agentId ||
-        sourceTurn.agentSessionId !== scope.agentSessionId ||
+        store.getTurnLineage(sourceTurn)?.launchId !== scope.agentSessionId ||
         accepted.artifactId !== artifactId ||
         accepted.version !== 1 ||
         accepted.threadId !== scope.threadId ||
@@ -787,7 +788,7 @@ async function submitArtifact(
     const turn = store.getTurnMetadata(scope.workspaceId, scope.threadId, scope.turnId);
     if (
       turn.status !== 'running' ||
-      turn.agentSessionId !== scope.agentSessionId ||
+      store.getTurnLineage(turn)?.launchId !== scope.agentSessionId ||
       turn.agentId !== environmentPackage.agent.agentId ||
       requireNanoHostObservation(coreDb, (sqlite) =>
         getWorkerControlAcceptedFinalStatus(

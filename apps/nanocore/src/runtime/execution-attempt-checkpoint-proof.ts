@@ -3,7 +3,6 @@ import { drizzle } from 'drizzle-orm/better-sqlite3';
 import { listSchedulerAdmissionLineage } from '../scheduler-records.js';
 import { getControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
 import type { CoreDb, WorkspaceDb } from '../storage/db.js';
-import { readPublishedAgentSessionIds } from '../storage/workspace-file-records.js';
 import { listExportableAgentEnvironmentPackageSnapshots } from './aep-snapshot-ledger.js';
 import {
   listSchedulerExecutionAttemptsForTurn,
@@ -148,14 +147,11 @@ function classifyExecutionEvidence(input: {
         snapshot.turnId === checkpoint.turnId ||
         (lease !== undefined && snapshot.agentSessionId === lease.agentSessionId)
     );
-    const sessions = readPublishedAgentSessionIds(workspaceDb.dataRoot, checkpoint.workspaceId);
-    if (sessions.status === 'unreadable') {
-      return { decision: 'refused', reason: 'unreadable-history' };
-    }
     const sessionHit =
-      lease !== undefined &&
-      lease.agentSessionId !== null &&
-      sessions.sessionIds.includes(lease.agentSessionId);
+      lease?.agentSessionId &&
+      drizzle(workspaceDb.sqlite).get(
+        sql`SELECT 1 FROM lifecycle_original_commits WHERE edge_id='T1' AND object_name='Turn' AND json_extract(intent_json,'$.launch.launchId')=${lease.agentSessionId} LIMIT 1`
+      );
     if (runtime || packageHit || sessionHit) {
       return { decision: 'refused', reason: 'runtime-evidence' };
     }

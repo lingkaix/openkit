@@ -1,4 +1,5 @@
-import { createTestStore } from '../test-support/store.js';
+import { createTestStore, createTestWorkspaceDb } from '../test-support/store.js';
+import { admitTestThreadRun } from '../test-support/thread-session-report.js';
 import { shutdownControlStoreWorkerClient } from './control-store-worker-client.js';
 // openkit-test-platform: posix
 
@@ -76,7 +77,6 @@ function minimalExportInput(
     threadMaterialBindings: [],
     workspaceMaterialRevisions: [],
     workspaceMaterials: [],
-    agentSessions: [],
     turnEvents: [],
     portableFileState: {
       nativeKnowledgePages: new Map(),
@@ -128,7 +128,6 @@ async function createBoundaryStore(dataRoot: string): Promise<FsStore> {
     turns: [],
     itemRevisions: [],
     artifacts: [],
-    agentSessions: [],
     turnEvents: [],
   });
   return store;
@@ -545,19 +544,32 @@ describe('workspace export route boundaries', () => {
       {
         kind: 'user',
         id: 'usr_00000000-0000-7000-8000-000000000001',
+      },
+      null,
+      {
+        status: 'pending',
+        agentId: 'agent_codex_host',
+        agentAdmission: {
+          threadId: 'th_00000000-0000-7000-8000-000000000001',
+          scopeKind: 'chat',
+          scopeRef: 'th_00000000-0000-7000-8000-000000000001',
+          originalKey: 'export-untraced',
+        },
       }
     );
-    const session = await store.createAgentSession({
-      id: 'as_00000000-0000-7191-a06d-dfd2a31b7d87',
-      agentId: 'agent_codex_host',
-      workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
-      threadId: 'th_00000000-0000-7000-8000-000000000001',
-      status: 'busy',
-      message: null,
-      createdAt: turn.startedAt ?? timestamp,
-      updatedAt: turn.startedAt ?? timestamp,
-    });
-    await store.updateTurn(turn.id, { agentSessionId: session.id });
+    const db = createTestWorkspaceDb(dataRoot, 'ws_00000000-0000-7000-8000-000000000001');
+    try {
+      admitTestThreadRun(db, turn.threadId, turn.id, 'as_00000000-0000-7191-a06d-dfd2a31b7d87', {
+        environmentPackageSnapshotId: 'export-untraced',
+        retainedStorage: {
+          storageRef: 'wst_00000000-0000-7ac8-9f6c-13552db6aa87',
+          workSlotRef: 'slot',
+          attachmentGeneration: 1,
+        },
+      }).finish();
+    } finally {
+      db.sqlite.close();
+    }
     const app = createApp({
       coreDb: boundaryAuthority(dataRoot, 'ws_00000000-0000-7000-8000-000000000001'),
       dataRoot,
