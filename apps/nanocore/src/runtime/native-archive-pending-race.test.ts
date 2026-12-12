@@ -337,7 +337,7 @@ function committedRows(reader: ReturnType<typeof openControlStoreProductReadHand
       'control_workspaces',
       'control_threads',
       'control_turns',
-      'control_agent_sessions',
+      'lifecycle_original_commits',
       'control_product_entries',
       'pending_requests',
       'control_work_observations',
@@ -614,7 +614,7 @@ describe('native standalone archive and concurrent Pending raise', () => {
       'control_workspaces',
       'control_threads',
       'control_turns',
-      'control_agent_sessions',
+      'lifecycle_original_commits',
       'idempotency_requests',
       'audit_events',
     ])
@@ -709,7 +709,7 @@ describe('native standalone archive and concurrent Pending raise', () => {
     for (const table of [
       'control_workspaces',
       'control_turns',
-      'control_agent_sessions',
+      'lifecycle_original_commits',
       'control_product_entries',
       'pending_requests',
     ])
@@ -1004,7 +1004,7 @@ describe('native standalone archive and concurrent Pending raise', () => {
     const before = committedRows(f.reader);
     expect(raisingTurn.status).toBe('completed');
     expect(raisingTurn.agentId ?? null).toBeNull();
-    expect(raisingTurn.agentSessionId ?? null).toBeNull();
+    expect(f.store.getTurnLineage(raisingTurn)?.launchId).toBeNull();
     expect(readPendingRequest(f.reader.sqlite, f.raise.requestId)).toMatchObject({
       state: 'pending',
       publicationTurnId: null,
@@ -1026,12 +1026,12 @@ describe('native standalone archive and concurrent Pending raise', () => {
     const turns = f.store.listThreadTurns(f.workspace.id, f.thread.id);
     expect(turns).toHaveLength(2);
     const closeout = turns.find((turn) => turn.id !== f.turn.id)!;
+    expect(f.store.getTurnLineage(closeout)?.launchId).toBeNull();
     expect(closeout).toMatchObject({
       owner: f.turn.owner,
       threadId: f.thread.id,
       status: 'completed',
       agentId: null,
-      agentSessionId: null,
       triggerSource: { kind: 'system-input' },
       completedAt: expect.any(String),
       items: [

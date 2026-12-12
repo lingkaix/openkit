@@ -1789,7 +1789,7 @@ describe('cancelled-admission cleanup global native absence', () => {
         'control_workspaces',
         'control_threads',
         'control_turns',
-        'control_agent_sessions',
+        'lifecycle_original_commits',
         'control_product_entries',
         'idempotency_requests',
         'worker_turn_checkpoints',

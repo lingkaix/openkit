@@ -22,11 +22,7 @@ import { getControlStoreWorkerClient } from './control-store-worker-client.js';
 import { openCoreDb, openWorkspaceDb } from './db.js';
 import { applyMigrations, applyScopedMigrations } from './migrate.js';
 import { StoredThreadSnapshotV1Schema } from './retained-work-events-v1.js';
-import {
-  StoredAgentSessionV1Schema,
-  StoredTurnV1Schema,
-  StoredWorkspaceV1Schema,
-} from './retained-work-metadata-v1.js';
+import { StoredTurnV1Schema, StoredWorkspaceV1Schema } from './retained-work-metadata-v1.js';
 
 const createdAt = '2026-10-18T00:00:00.000Z';
 const expiredAt = '2026-10-19T00:00:00.000Z';
@@ -370,7 +366,6 @@ describe.each(['server', 'workspace'] as const)('prepared %s family ownership', 
     const partitions = seedPartitions(f);
     const input = admission(f);
     const threadId = input.receipt.response.id;
-    let agentSessionId: string | null = null;
     if (f.owner.kind === 'workspace') {
       input.products.push({
         kind: 'workspace',
@@ -384,29 +379,6 @@ describe.each(['server', 'workspace'] as const)('prepared %s family ownership', 
           updatedAt: now,
         }),
       });
-      agentSessionId = allocateEntityId('as');
-      input.products.push({
-        kind: 'agent-session',
-        expectedRevision: 0,
-        record: StoredAgentSessionV1Schema.parse({
-          schemaVersion: 1,
-          id: agentSessionId,
-          workspaceId: f.owner.workspaceId,
-          threadId,
-          agentId: 'independent-preparation-agent',
-          status: 'created',
-          message: null,
-          sandboxSummary: null,
-          createdAt,
-          updatedAt: now,
-          configVersion: null,
-          environmentPackageSnapshotId: null,
-          policySnapshotId: null,
-          sessionCompatibilityKey: null,
-          stale: false,
-          workspaceRoots: [],
-        }),
-      });
     }
     input.products.push({
       kind: 'turn',
@@ -416,7 +388,6 @@ describe.each(['server', 'workspace'] as const)('prepared %s family ownership', 
         id: allocateEntityId('tu'),
         owner: f.owner,
         threadId,
-        agentSessionId,
         triggerActor: { kind: 'system', id: 'independent-preparation', responsibleUserId: null },
         error: null,
         configVersion: null,
