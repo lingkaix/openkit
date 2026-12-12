@@ -1,4 +1,5 @@
 // openkit-test-platform: posix
+
 import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -39,6 +40,7 @@ import {
 } from '../test-support/u2-participant-observations.js';
 import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import { commandInputHash } from './idempotent-command.js';
+import { observeResidentWorker } from './nanohost-attempt-records.js';
 import { getWorkerStorageBinding } from './worker-storage-binding-records.js';
 
 const u2Red = it.fails;
@@ -180,7 +182,9 @@ describe('U2 participant admission witnesses', () => {
         agentSessionId: firstSessionId,
         candidateAgentSessionId: firstSessionId,
       });
-      const retained = fixture.store.getAgentSession(firstSessionId).retainedStorage;
+      const resident = observeResidentWorker(fixture.coreDb, firstEntry);
+      expect(resident).toMatchObject({ id: firstSessionId, turnId: firstEntry.turnId });
+      const retained = resident?.retainedStorage;
       if (!retained) throw new Error('rc2 fixture requires the original attachment.');
       const storage = readAdmittedTestNanoHost(fixture.coreDb, (sqlite) =>
         getWorkerStorageBinding({ sqlite }, retained)
@@ -324,7 +328,9 @@ describe('U2 participant admission witnesses', () => {
           agentSessionId: firstSessionId,
           candidateAgentSessionId: firstSessionId,
         });
-        const retainedStorage = fixture.store.getAgentSession(firstSessionId).retainedStorage;
+        const resident = observeResidentWorker(fixture.coreDb, firstEntry);
+        expect(resident).toMatchObject({ id: firstSessionId, turnId: firstEntry.turnId });
+        const retainedStorage = resident?.retainedStorage;
         if (!retainedStorage) throw new Error('U2 N=2 fixture lacks first retained storage.');
         const storage = readAdmittedTestNanoHost(fixture.coreDb, (sqlite) =>
           getWorkerStorageBinding({ sqlite }, retainedStorage)

@@ -8,6 +8,7 @@
  * acknowledgement is outstanding and Core refuses the late carriage. These witnesses drive real
  * native admission through the existing native task fixture; only placement effects are modeled.
  */
+
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -15,7 +16,6 @@ import { join } from 'node:path';
 import type { WorkspaceMcpServerCatalog } from '@openkit/config-schema';
 import { deriveEntityId } from '@openkit/protocol';
 import { describe, expect, it, vi } from 'vitest';
-
 import { currentSchedulerAdmissionWorkspaceAuthority } from '../auth/operation-authorizer.js';
 import {
   createInMemoryRuntimeConfigSnapshot,
@@ -81,6 +81,7 @@ import {
   withTestChargedParticipant,
   withTestSandboxRemovalRefusal,
 } from '../test-support/u2-participant-observations.js';
+import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import { createVaultGrant, revokeVaultGrant } from '../vault/vault-grants.js';
 import { closeRevokedCredentialBindings } from '../vault/vault-operation-implementations.js';
 import { createVaultReference } from '../vault/vault-references.js';
@@ -91,7 +92,6 @@ import {
   getVaultInjectionReceipt,
   listVaultInjectionReceipts,
 } from '../vault-injection-receipts.js';
-import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import { getWorkspaceMember } from '../workspace-sharing.js';
 import { createWorkspaceSharingOperationImplementations } from '../workspace-sharing-operations.js';
 import {
@@ -101,6 +101,7 @@ import {
 } from './execution-attempts.js';
 import type { SchedulerRetirementSelection } from './execution-step-journal.js';
 import { commandInputHash } from './idempotent-command.js';
+import { observeResidentWorker } from './nanohost-attempt-records.js';
 import { readOriginalNanoHostEffectCensus } from './nanohost-create-journal.js';
 import { readCreateReceiptSubject } from './nanohost-create-settlement.js';
 import { nanoHostIncarnationIdFromBackendSessionId } from './nanohost-effect-identity.js';
@@ -805,7 +806,9 @@ describe('Astra custody original retirement regressions', () => {
       const a = await f.admit('a', A);
       await a.complete();
       const incarnation = f.incarnationOf(a.attempt.attemptId);
-      const storageRef = f.store.getAgentSession(a.agentSessionId).retainedStorage!.storageRef;
+      const resident = observeResidentWorker(f.coreDb, a.entry);
+      expect(resident).toMatchObject({ id: a.agentSessionId, turnId: a.entry.turnId });
+      const storageRef = resident!.retainedStorage!.storageRef;
       const read = () =>
         readIdleRetirementObservation(f.coreDb, a.agentSessionId, incarnation, storageRef);
       const before = read();
@@ -843,7 +846,9 @@ describe('Astra custody original retirement regressions', () => {
       const a = await f.admit('a', A);
       await a.complete();
       const incarnation = f.incarnationOf(a.attempt.attemptId);
-      const storageRef = f.store.getAgentSession(a.agentSessionId).retainedStorage!.storageRef;
+      const resident = observeResidentWorker(f.coreDb, a.entry);
+      expect(resident).toMatchObject({ id: a.agentSessionId, turnId: a.entry.turnId });
+      const storageRef = resident!.retainedStorage!.storageRef;
       const read = () =>
         readIdleRetirementObservation(f.coreDb, a.agentSessionId, incarnation, storageRef);
       const before = read();
@@ -899,7 +904,9 @@ describe('Astra custody original retirement regressions', () => {
       try {
         const a = await f.admit('a', A);
         await a.complete();
-        const storageRef = f.store.getAgentSession(a.agentSessionId).retainedStorage!.storageRef;
+        const resident = observeResidentWorker(f.coreDb, a.entry);
+        expect(resident).toMatchObject({ id: a.agentSessionId, turnId: a.entry.turnId });
+        const storageRef = resident!.retainedStorage!.storageRef;
         const readStorage = () =>
           readAdmittedTestNanoHost(f.coreDb, (sqlite) =>
             getWorkerStorageBinding({ sqlite }, { storageRef })

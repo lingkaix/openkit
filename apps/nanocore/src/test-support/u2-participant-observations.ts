@@ -87,7 +87,7 @@ export function readSandboxParticipantObservation(coreDb: CoreDb): SandboxPartic
     if (!table) return { rows: [], tablePresent: false };
     return {
       rows: sqlite
-        .prepare('SELECT * FROM sandbox_participants ORDER BY participant_id')
+        .prepare('SELECT * FROM participant_launches ORDER BY participant_id')
         .all() as Record<string, unknown>[],
       tablePresent: true,
     };
