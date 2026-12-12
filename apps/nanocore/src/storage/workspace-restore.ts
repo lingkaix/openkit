@@ -6,7 +6,6 @@ import {
   WorkspaceSnapshotReportSchema,
 } from '@openkit/app-api-schemas';
 import { sha256CanonicalJson, sha256Hex } from '@openkit/protocol/digest';
-import { z } from 'zod';
 import {
   createPrivateMetadataDirectory,
   ensureCanonicalDirectory,
@@ -18,6 +17,7 @@ import {
   syncCanonicalDirectory,
   syncCanonicalTreeAsync,
 } from '@openkit/storage';
+import { z } from 'zod';
 import type { FsStore } from '../lib/store.js';
 import type { OperationInvocationDependencies } from '../operation-composition.js';
 import type { AdmittedOperationContext } from '../operation-contract.js';
@@ -82,9 +82,9 @@ import {
   withRecoveryRoot,
 } from './workspace-recovery-journal.js';
 import {
-  reapRestoreInventory,
   type RestoreInventory,
   RestoreInventorySchema,
+  reapRestoreInventory,
   restoreInventoryCommand,
   restoreStagePath,
   verifyRestoreCandidate,
@@ -599,6 +599,16 @@ export async function moveInWorkspaceBackup(input: {
 
     const existing = readWorkspaceLifecycle(coreDb.sqlite, workspaceId);
     if (existing) refuseRecovery('identity-collision');
+    const targetRoot = join(input.dataRoot, 'workspaces', workspaceId);
+    const targetConfig = join(targetRoot, 'config');
+    // A configured final Workspace already occupies the identity, even without a registry row.
+    // Individual destination files are still checked by candidate placement.
+    if (
+      (await entryInfo(targetRoot))?.isDirectory() &&
+      (await entryInfo(targetConfig))?.isDirectory() &&
+      (await entryInfo(join(targetConfig, 'workspace.jsonc')))?.isFile()
+    )
+      refuseRecovery('identity-collision');
     const targetAccountIds = [
       ...new Set([
         input.targetOwnerId,
