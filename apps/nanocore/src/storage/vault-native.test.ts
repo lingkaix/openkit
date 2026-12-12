@@ -1792,14 +1792,43 @@ describe('native User reference owner withdrawal', () => {
             error: { commit: 'not-committed' },
           });
 
-          expect(getVaultGrant(f.db, grant.grantId)).toEqual(
-            scenario === 'grant-workspace-changed'
-              ? { ...grant, workspaceId: otherWorkspaceId }
-              : grant
-          );
+          if (scenario === 'reference-owner-changed') {
+            // ENG-E3-E4-1212: grants carried across a reference owner move are not usable. The
+            // reader refuses on provenance mismatch (owner: linkedVaultGrant in vault-native-codecs),
+            // and the target re-authorizes with a new grant from the current owner.
+            for (const carried of [grant, untouched])
+              expect(() => getVaultGrant(f.db, carried.grantId)).toThrow(
+                'Vault grant reference origin changed.'
+              );
+            await expect(
+              createVaultInjectionPlan(f.db, {
+                planId: 'plan_native_user_withdrawal_carried',
+                grantId: grant.grantId,
+                injectionVisibility: 'gateway-only',
+                expirationBehavior: 'Deny expired use.',
+                revocationBehavior: 'Close affected connection.',
+                redactionRule: 'Exclude material.',
+                backendCapabilityRequirement: 'gateway-only',
+              })
+            ).rejects.toThrow();
+            expect(getVaultInjectionPlan(f.db, 'plan_native_user_withdrawal_carried')).toBeNull();
+            const reauthorized = await createVaultGrant(f.db, {
+              ...grant,
+              grantId: 'grant_00000000-0000-7a76-a462-96e7448d3d9e',
+            });
+            expect(getVaultGrant(f.db, reauthorized.grantId)).toEqual(reauthorized);
+            expect(reauthorized).toMatchObject({ status: 'active', workspaceId });
+            expect(getVaultReference(f.db, referenceId)).toMatchObject({ userId: localUserId });
+          } else {
+            expect(getVaultGrant(f.db, grant.grantId)).toEqual(
+              scenario === 'grant-workspace-changed'
+                ? { ...grant, workspaceId: otherWorkspaceId }
+                : grant
+            );
+            expect(getVaultGrant(f.db, untouched.grantId)).toEqual(untouched);
+          }
           expect(getVaultInjectionPlan(f.db, plan.planId)).toEqual(plan);
           expect(listVaultInjectionReceipts(f.db)).toEqual([receipt]);
-          expect(getVaultGrant(f.db, untouched.grantId)).toEqual(untouched);
         }
       } finally {
         releaseNative(f.gate);
