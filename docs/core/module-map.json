@@ -168,6 +168,7 @@
         "apps/nanocore/src/storage/data-root-restore-cli.ts",
         "apps/nanocore/src/storage/db.ts",
         "apps/nanocore/src/storage/control-product-writer.ts",
+        "apps/nanocore/src/storage/vault-home-boot.ts",
         "apps/nanocore/src/storage/vault-home-readers.ts",
         "apps/nanocore/src/storage/vault-home-transaction.ts",
         "apps/nanocore/src/storage/vault-homes.ts",
@@ -279,6 +280,11 @@
           "id": "P65",
           "path": "apps/nanocore/src/storage/db.ts",
           "exports": ["openWorkspaceGenerationSqliteForWorker"]
+        },
+        {
+          "id": "P70",
+          "path": "apps/nanocore/src/storage/vault-home-boot.ts",
+          "exports": ["prepareVaultHomes"]
         }
       ]
     },
@@ -1415,6 +1421,12 @@
     }
   ],
   "allowedDependencies": [
+    {
+      "from": "Entry",
+      "to": "Database",
+      "importers": ["apps/nanocore/src/index.ts"],
+      "targets": ["apps/nanocore/src/storage/vault-home-boot.ts"]
+    },
     {
       "from": "Execution",
       "to": "Vault",

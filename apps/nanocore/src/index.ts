@@ -81,6 +81,7 @@ import {
   type NativeTlsListenOptions,
   readNativeTlsSource,
 } from './native-listener-tls.js';
+import { OperationError } from './operation-error.js';
 import { recordBootPolicySelfCheckDecisions } from './policy/permission-decisions.js';
 import { resolveEnvSecretRef } from './providers/registry.js';
 import {
@@ -149,6 +150,7 @@ import { nanoHostStoreDescriptor } from './storage/nanohost-store-descriptor.js'
 import { transitionAdmittedNanoHostRuntimeTarget } from './storage/nanohost-transport-owner.js';
 import { openServerWorkProductReadHandle } from './storage/server-work-product-reads.js';
 import { serverWorkStorageDescriptor } from './storage/server-work-schema.js';
+import { prepareVaultHomes } from './storage/vault-home-boot.js';
 import { appendRecoveredTurnObservation } from './storage/work-observation-recovery.js';
 import {
   runWorkspaceSnapshotMaintenance,
@@ -194,6 +196,7 @@ let nanoHostListener: NanoHostTransportListener | null | undefined;
 let nanoHostTlsListen: NativeTlsListenOptions | null | undefined;
 let nanoHostListenerCertificateNotAfter: string | null | undefined;
 let coreDb: CoreDb | undefined;
+let vaultHomes: Awaited<ReturnType<typeof prepareVaultHomes>> | undefined;
 // Audit may use the existing native lifetime only after Core migrations succeed.
 let coreMigrationsComplete = false;
 let communicationBinding: Awaited<ReturnType<typeof prepareCommunicationOwner>> = {
@@ -410,6 +413,11 @@ const bootResult = await runBootPhases({
         });
         await writer.vault(coreDb, 'supply-repair', {});
         await resumeDeletedWorkspaceReaping(coreDb);
+        vaultHomes = await prepareVaultHomes(coreDb, {
+          closed: (id) => writer.isWorkspaceLifecycleClosed(dataRoot, id),
+          unavailable: () =>
+            new OperationError('vault_storage_unavailable', 'Vault storage is unavailable.', 503),
+        });
         const indexRebuildEvents = rebuildInvalidExistingWorkspaceDerivedIndexes(dataRoot);
         await recordBootStartAudit({
           coreDb,
@@ -978,13 +986,29 @@ const app = createApp({
     } catch {
       // Invalid supply is unavailable; public readiness never exposes parser or credential text.
     }
-    return computeCurrentReadiness({
+    const readiness = computeCurrentReadiness({
       snapshot: bootReadiness,
       vaultHealth: activeVaultUnlockState.backend().health().state,
       llmGatewayAvailable,
       dataRoot,
       nanoHostListenerCertificateNotAfter: nanoHostListenerCertificateNotAfter ?? null,
     });
+    const message = vaultHomes?.reason;
+    if (!message) return readiness;
+    const storage = readiness.subsystems.storage;
+    return {
+      ...readiness,
+      subsystems: {
+        ...readiness.subsystems,
+        storage: {
+          ...storage,
+          reasons: [
+            ...storage.reasons,
+            { code: 'storage.vault-reader-overflow', message, blocks: [] },
+          ],
+        },
+      },
+    };
   },
   mode,
   isRestartHeld,
@@ -1319,6 +1343,13 @@ function closeProcessCoreDatabase(): boolean {
   serverWorkReader = undefined;
   coreDb = undefined;
   let closed = true;
+  try {
+    vaultHomes?.close();
+  } catch {
+    console.error('Failed to close Vault readers during shutdown.');
+    closed = false;
+  }
+  vaultHomes = undefined;
   for (const [name, sqlite] of readers) {
     if (!sqlite?.open) continue;
     try {

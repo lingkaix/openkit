@@ -36,6 +36,7 @@ import type {
 } from './schema/index.js';
 import {
   orderVaultRows,
+  type VaultOrigin,
   type VaultOwner,
   vaultOrigin,
   vaultRow,
@@ -216,7 +217,7 @@ export function getVaultReference(
   coreDb: CoreDb,
   referenceId: string
 ): VaultReferenceRecord | null {
-  const row = vaultRow(coreDb, `${vaultReferenceSelectSql()} WHERE reference_id = ?`, referenceId);
+  const row = vaultRow(coreDb, referenceById, referenceId);
   return row ? mapVaultReferenceRow(row as unknown as VaultReferenceRow) : null;
 }
 
@@ -618,12 +619,13 @@ export function getVaultGrant(coreDb: CoreDb, grantId: string): VaultGrantRecord
  * @returns Stored vault grant records.
  */
 export function listVaultGrants(coreDb: CoreDb, only?: VaultOwner): VaultGrantRecord[] {
-  return (
-    orderVaultRows(
-      vaultRows(coreDb, vaultGrantSelectSql(), [], only),
-      'grant_id'
-    ) as unknown as VaultGrantRow[]
-  ).map((row) => linkedVaultGrant(coreDb, row));
+  const selected = new Map<string, ReferenceReader>();
+  const rows = vaultRows(coreDb, vaultGrantSelectSql(), [], only, (origin, read) => {
+    selected.set(origin.id, { origin, read: (id) => read(referenceById, id) });
+  });
+  return (orderVaultRows(rows, 'grant_id') as unknown as VaultGrantRow[]).map((row) =>
+    linkedVaultGrant(coreDb, row, selected)
+  );
 }
 
 /**
@@ -645,13 +647,37 @@ export function listExportableWorkspaceVaultGrants(
   ).map(mapVaultGrantRow);
 }
 
+const referenceById = `${vaultReferenceSelectSql()} WHERE reference_id = ?`;
+type ReferenceReader = {
+  origin: VaultOrigin;
+  read: (id: string) => Record<string, unknown> | undefined;
+};
+
 /** Never follow a reused reference id to a different owner or generation. */
-function linkedVaultGrant(core: CoreDb, row: VaultGrantRow): VaultGrantRecord {
+function linkedVaultGrant(
+  core: CoreDb,
+  row: VaultGrantRow,
+  selected?: Map<string, ReferenceReader>
+): VaultGrantRecord {
   const grant = mapVaultGrantRow(row);
   if (grant.issuance === 'target') {
-    const ref = getVaultReference(core, grant.vaultReferenceId);
+    const id = row.reference_owner_id;
+    const scope = row.reference_scope;
+    if (!id || !scope) throw new Error('Vault grant reference owner unavailable.');
+    const reader = selected?.get(id);
+    const direct =
+      reader?.read(grant.vaultReferenceId) ??
+      vaultRows(core, referenceById, [grant.vaultReferenceId], {
+        ownerScope: scope,
+        workspaceId: scope === 'workspace' ? id : null,
+        userId: scope === 'user' ? id : null,
+      })[0];
+    // A miss on the recorded owner may diagnose a move, never authorize it.
+    const ref = direct
+      ? mapVaultReferenceRow(direct as unknown as VaultReferenceRow)
+      : getVaultReference(core, grant.vaultReferenceId);
     if (!ref) throw new Error('Vault grant reference owner unavailable.');
-    const origin = vaultOrigin(core, ref);
+    const origin = (direct && reader?.origin) || vaultOrigin(core, ref);
     if (
       origin.scope !== row.reference_scope ||
       origin.id !== row.reference_owner_id ||

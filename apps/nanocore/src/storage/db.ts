@@ -456,15 +456,20 @@ export function openCoreReadDb(dataRoot: string): CoreDb {
 /** Durable Workspace state owned by the Core Instance Manager. */
 export type WorkspaceLifecycleState = 'active' | 'archiving' | 'archived' | 'restoring' | 'deleted';
 
-/** Reads the selected generation and the current archive intent from the Deployment DB. */
+const lifecycleReads = new WeakMap<Database.Database, Database.Statement>();
+
+/** Reuse the statement, never the selected generation or current archive intent. */
 export function readWorkspaceLifecycle(sqlite: Database.Database, workspaceId: string) {
-  return sqlite
-    .prepare(
+  let read = lifecycleReads.get(sqlite);
+  if (!read) {
+    read = sqlite.prepare(
       `SELECT lifecycle_state AS state, active_db_generation AS generation,
               delete_after AS deleteAfter, revision, owner_user_id AS ownerId
        FROM workspace_registry WHERE workspace_id = ?`
-    )
-    .get(workspaceId) as
+    );
+    lifecycleReads.set(sqlite, read);
+  }
+  return read.get(workspaceId) as
     | {
         state: WorkspaceLifecycleState;
         generation: number | null;
