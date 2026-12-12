@@ -6662,7 +6662,7 @@ export class FsStore {
           : undefined
       )
     );
-    hintTaskRetirement(this.dataRoot, updated, (dataRoot, input) =>
+    await hintTaskRetirement(this.dataRoot, updated, (dataRoot, input) =>
       getControlStoreWorkerClient().journal({ dataRoot }, input)
     );
     return updated;
@@ -6827,7 +6827,7 @@ export class FsStore {
     const ended = await this.publishTurnMutation(owner, args[0], args, (owned) =>
       this.completeTurnPublication(...owned)
     );
-    hintTaskRetirement(this.dataRoot, ended, (dataRoot, input) =>
+    await hintTaskRetirement(this.dataRoot, ended, (dataRoot, input) =>
       getControlStoreWorkerClient().journal({ dataRoot }, input)
     );
     return ended;
@@ -6862,7 +6862,7 @@ export class FsStore {
     const ended = await this.publishTurnMutation(owner, turnId, args, (owned) =>
       this.completeTurnPublication(...owned)
     );
-    hintTaskRetirement(this.dataRoot, ended, (dataRoot, input) =>
+    await hintTaskRetirement(this.dataRoot, ended, (dataRoot, input) =>
       getControlStoreWorkerClient().journal({ dataRoot }, input)
     );
     return ended;

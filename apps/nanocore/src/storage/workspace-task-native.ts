@@ -1,3 +1,4 @@
+import { setImmediate } from 'node:timers/promises';
 import { isDeepStrictEqual } from 'node:util';
 import {
   isSealedTurnTerminal,
@@ -156,39 +157,37 @@ export function readWorkspaceTaskForTurn(
   }
 }
 
-/** Posts a hint after the Workspace terminal ACK. Boot rereads a missed delivery. */
-export function hintTaskRetirement(
+/** Joins the post-terminal hint before callers read Native proof. Boot rereads a missed delivery. */
+export async function hintTaskRetirement(
   dataRoot: string | null,
   turn: Turn,
   post: (
     dataRoot: string,
     input: TaskRetirementAddress & { kind: 'task-retirement' }
   ) => Promise<unknown>
-): void {
+): Promise<void> {
   if (!dataRoot || turn.owner.kind !== 'workspace' || !isSealedTurnTerminal(turn.status)) return;
   const workspaceId = turn.owner.workspaceId;
-  setImmediate(() => {
-    try {
-      const task = readWorkspaceTaskForTurn(dataRoot, workspaceId, turn.id);
-      if (task?.state !== 'Stopping' || !task.stopObligations) return;
-      const input = {
-        kind: 'task-retirement' as const,
-        workspaceId,
-        dbGeneration: task.dbGeneration,
-        threadId: task.threadId,
-        taskId: task.taskId,
-        stopOriginalKey: task.stopObligations.originalKey,
-      };
-      const send = () => {
-        void post(dataRoot, input).catch(() => {});
-      };
-      send();
-      const remaining = Date.parse(task.stopObligations.deadlineAt) - Date.now();
-      if (remaining > 0) setTimeout(send, remaining).unref();
-    } catch {
-      // The original terminal ACK is already durable.
-    }
-  }).unref();
+  await setImmediate();
+  try {
+    const task = readWorkspaceTaskForTurn(dataRoot, workspaceId, turn.id);
+    if (task?.state !== 'Stopping' || !task.stopObligations) return;
+    const input = {
+      kind: 'task-retirement' as const,
+      workspaceId,
+      dbGeneration: task.dbGeneration,
+      threadId: task.threadId,
+      taskId: task.taskId,
+      stopOriginalKey: task.stopObligations.originalKey,
+    };
+    const send = () => post(dataRoot, input).catch(() => {});
+    const delivery = send();
+    const remaining = Date.parse(task.stopObligations.deadlineAt) - Date.now();
+    if (remaining > 0) setTimeout(() => void send(), remaining).unref();
+    await delivery;
+  } catch {
+    // The original terminal ACK is already durable.
+  }
 }
 
 function writeTask(sqlite: Database.Database, task: WorkspaceTask) {

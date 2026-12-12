@@ -29,6 +29,7 @@ import {
 import { getControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
 import { hasClosedNanoHostImageRefusalRelease } from '../storage/core-journal-native.js';
 import { type CoreDb, openAdmittedWorkspaceReadDb, type WorkspaceDb } from '../storage/db.js';
+import { readDurableOriginalCommitByKey } from '../storage/lifecycle-commit-p03.js';
 import { requireNanoHostObservation } from '../storage/nanohost-observation.js';
 import { readRestartUnusedNanoHostPreparation } from '../storage/nanohost-recovery-native.js';
 import { projectTurnEventRequestId } from '../storage/retained-work-events-v1.js';
@@ -284,6 +285,16 @@ export function hasWorkerCheckpointNeverSubmittedProof(
     );
   const originalText = stagedInput.text;
   const preparation = JSON.parse(attempt.preparationInputJson);
+  // The same Turn can have several admission revisions. Any original T1 rules out pre-T1 recovery.
+  const turnAdmissionKey = `turn-admit:${turn.id}:`;
+  const originalAdmission = readDurableOriginalCommitByKey(
+    workspaceDb.sqlite,
+    turnAdmissionKey,
+    `${turnAdmissionKey}:`
+  );
+  // The staged, digest-checked input is authoritative before the initiating Item is published.
+  const requiresInitiatingItem =
+    turn.status === 'running' || initiatingItem !== undefined || originalInput !== undefined;
   if (
     admission.status !== 'admitted' ||
     admission.requestId !== checkpoint.requestId ||
@@ -295,7 +306,8 @@ export function hasWorkerCheckpointNeverSubmittedProof(
     schedulerAdmissionInputHash(preparation.admission) !== admission.inputHash ||
     !isDeepStrictEqual(turn.triggerActor, admission.triggerActor) ||
     turn.agentSessionId !== session.id ||
-    !['running', 'failed'].includes(turn.status) ||
+    originalAdmission ||
+    !['pending', 'running', 'failed'].includes(turn.status) ||
     session.workspaceId !== checkpoint.workspaceId ||
     session.threadId !== checkpoint.threadId ||
     session.agentId !== turn.agentId ||
@@ -311,14 +323,15 @@ export function hasWorkerCheckpointNeverSubmittedProof(
     pkg.scope.agentSessionId !== session.id ||
     pkg.scope.requestId !== checkpoint.requestId ||
     !isDeepStrictEqual(pkg.scope.triggerActor, admission.triggerActor) ||
-    initiatingItem?.type !== 'user-message' ||
-    initiatingItem.status !== 'completed' ||
-    workspaceIdForOwner(initiatingItem.owner) !== checkpoint.workspaceId ||
-    initiatingItem.threadId !== checkpoint.threadId ||
-    initiatingItem.turnId !== turn.id ||
-    !isDeepStrictEqual(initiatingItem, originalInput) ||
-    !isDeepStrictEqual(initiatingItem.actor, turn.triggerActor) ||
-    initiatingItem.text !== originalText ||
+    (requiresInitiatingItem &&
+      (initiatingItem?.type !== 'user-message' ||
+        initiatingItem.status !== 'completed' ||
+        workspaceIdForOwner(initiatingItem.owner) !== checkpoint.workspaceId ||
+        initiatingItem.threadId !== checkpoint.threadId ||
+        initiatingItem.turnId !== turn.id ||
+        !isDeepStrictEqual(initiatingItem, originalInput) ||
+        !isDeepStrictEqual(initiatingItem.actor, turn.triggerActor) ||
+        initiatingItem.text !== originalText)) ||
     // The optional navigation projection is fixed; arbitrary additions still invalidate lineage.
     ![originalText, workerInputWithKnowledgeOverview(originalText, session.id)].includes(
       (pkg.extensions.openkit as { turnInput?: unknown }).turnInput as string
@@ -439,7 +452,7 @@ export function hasWorkerCheckpointNeverSubmittedProof(
   );
   const completedAt = turn.completedAt ?? (session.status === 'failed' ? session.updatedAt : null);
   if (
-    (turn.status === 'running' && (turn.error !== null || turn.completedAt !== null)) ||
+    (turn.status !== 'failed' && (turn.error !== null || turn.completedAt !== null)) ||
     (turn.status === 'failed' && (!turn.error?.code || !turn.error.message || !turn.completedAt)) ||
     terminals.length > 1 ||
     terminals.some(
