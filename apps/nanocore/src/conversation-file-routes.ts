@@ -12,7 +12,11 @@ import { withWorkerWorkspaceMembership } from './auth/workspace-membership-worke
 import { ConversationFileBody } from './conversation-file-body.js';
 import type { FsStore } from './lib/store.js';
 import type { createConversationService } from './mode-entry-routes.js';
-import { OperationError, projectOperationError } from './operation-error.js';
+import {
+  OperationError,
+  projectOperationError,
+  WORKSPACE_ACCESS_DENIED,
+} from './operation-error.js';
 import { admitOperation, type OperationAdmissionDependencies } from './operation-resolvers.js';
 import { IdempotencyKeyConflictError } from './runtime/idempotent-command.js';
 import { TurnStartValidationError } from './runtime/orchestrator.js';
@@ -115,7 +119,11 @@ export async function submitConversationFiles(
             isCurrentDeploymentAdministrator(dependencies.coreDb, context.get('actor'))
           )
         )
-          throw new OperationError('workspace_access_denied', 'Workspace access denied.', 403);
+          throw new OperationError(
+            WORKSPACE_ACCESS_DENIED.code,
+            WORKSPACE_ACCESS_DENIED.message,
+            WORKSPACE_ACCESS_DENIED.status
+          );
         context.req.raw.signal.throwIfAborted();
       };
       const result = await dependencies.conversationService.submit(
