@@ -30,6 +30,7 @@
     "provider-subscription.account-use-reset": "release-coupled",
     "provider-subscription.account-delete": "release-coupled",
     "provider-subscription.account-status": "release-coupled",
+    "provider-subscription.login-import": "release-coupled",
     "provider-subscription.login-start": "release-coupled",
     "provider-subscription.login-cancel": "release-coupled",
     "provider-subscription.account-logout": "release-coupled",
@@ -235,6 +236,7 @@
     "approval.respond": "settled",
     "question.answer": "release-coupled",
     "pending-request.withdraw": "release-coupled",
+    "agent.start": "release-coupled",
     "agent.health-refresh": "release-coupled",
     "agent.list": "settled",
     "agent.read": "settled",
@@ -1630,6 +1632,56 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/provider-subscription.account-status.output"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Protocol error envelope.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/app/operations/provider-subscription.login-import": {
+      "post": {
+        "operationId": "provider-subscription.login-import",
+        "x-openkit-stability": "release-coupled",
+        "tags": [
+          "provider-subscription"
+        ],
+        "summary": "Restore an xAI login into an empty local subscription slot.",
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "sessionCookie": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/provider-subscription.login-import.input"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Restore an xAI login into an empty local subscription slot.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/provider-subscription.login-import.output"
                 }
               }
             }
@@ -12404,6 +12456,67 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/pending-request.withdraw.output"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Protocol error envelope.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/app/operations/agent.start": {
+      "post": {
+        "operationId": "agent.start",
+        "x-openkit-stability": "release-coupled",
+        "tags": [
+          "agent"
+        ],
+        "summary": "Start a retained, stopped Chat Agent.",
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "sessionCookie": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "x-openkit-request-id",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/agent.start.input"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Start a retained, stopped Chat Agent.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/agent.start.output"
                 }
               }
             }
@@ -26741,6 +26854,66 @@
             "additionalProperties": false
           }
         ]
+      },
+      "provider-subscription.login-import.input": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "subscriptionProviderId": {
+            "type": "string",
+            "const": "xai"
+          },
+          "accountSlotId": {
+            "type": "string"
+          },
+          "credential": {
+            "type": "object",
+            "properties": {
+              "type": {
+                "type": "string",
+                "const": "oauth"
+              },
+              "access": {
+                "type": "string",
+                "minLength": 1
+              },
+              "refresh": {
+                "type": "string",
+                "minLength": 1
+              },
+              "expires": {
+                "type": "number"
+              }
+            },
+            "required": [
+              "type",
+              "access",
+              "refresh",
+              "expires"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "required": [
+          "subscriptionProviderId",
+          "accountSlotId",
+          "credential"
+        ],
+        "additionalProperties": false
+      },
+      "provider-subscription.login-import.output": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "status": {
+            "type": "string",
+            "const": "logged_in"
+          }
+        },
+        "required": [
+          "status"
+        ],
+        "additionalProperties": false
       },
       "provider-subscription.login-start.input": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -51813,6 +51986,69 @@
               }
             ]
           },
+          "moveTarget": {
+            "type": "object",
+            "properties": {
+              "deploymentId": {
+                "type": "string",
+                "pattern": "^dep_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+              },
+              "requestId": {
+                "type": "string",
+                "format": "uuid",
+                "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+              },
+              "publicKey": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9+/]{59}=$"
+              }
+            },
+            "required": [
+              "deploymentId",
+              "requestId",
+              "publicKey"
+            ],
+            "additionalProperties": false
+          },
+          "targetW1Receipt": {
+            "type": "object",
+            "properties": {
+              "deploymentId": {
+                "type": "string",
+                "pattern": "^dep_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+              },
+              "requestId": {
+                "type": "string",
+                "format": "uuid",
+                "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+              },
+              "workspaceId": {
+                "type": "string",
+                "pattern": "^ws_[0-9a-f]{8}-[0-9a-f]{4}-[57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+              },
+              "manifestDigest": {
+                "type": "string",
+                "pattern": "^sha256:[0-9a-f]{64}(?![\\s\\S])"
+              },
+              "generation": {
+                "type": "number",
+                "const": 1
+              },
+              "signature": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9+/]{86}==$"
+              }
+            },
+            "required": [
+              "deploymentId",
+              "requestId",
+              "workspaceId",
+              "manifestDigest",
+              "generation",
+              "signature"
+            ],
+            "additionalProperties": false
+          },
           "capture": {
             "type": "object",
             "properties": {
@@ -53718,8 +53954,7 @@
                                         ]
                                       },
                                       "text": {
-                                        "type": "string",
-                                        "minLength": 1
+                                        "type": "string"
                                       }
                                     },
                                     "required": [
@@ -57058,8 +57293,7 @@
                                           ]
                                         },
                                         "text": {
-                                          "type": "string",
-                                          "minLength": 1
+                                          "type": "string"
                                         }
                                       },
                                       "required": [
@@ -60934,8 +61168,7 @@
                                   ]
                                 },
                                 "text": {
-                                  "type": "string",
-                                  "minLength": 1
+                                  "type": "string"
                                 }
                               },
                               "required": [
@@ -64308,8 +64541,7 @@
                                           ]
                                         },
                                         "text": {
-                                          "type": "string",
-                                          "minLength": 1
+                                          "type": "string"
                                         }
                                       },
                                       "required": [
@@ -67840,8 +68072,7 @@
                     ]
                   },
                   "text": {
-                    "type": "string",
-                    "minLength": 1
+                    "type": "string"
                   }
                 },
                 "required": [
@@ -70876,8 +71107,7 @@
                       ]
                     },
                     "text": {
-                      "type": "string",
-                      "minLength": 1
+                      "type": "string"
                     }
                   },
                   "required": [
@@ -74378,8 +74608,7 @@
                                     ]
                                   },
                                   "text": {
-                                    "type": "string",
-                                    "minLength": 1
+                                    "type": "string"
                                   }
                                 },
                                 "required": [
@@ -78853,8 +79082,7 @@
                             ]
                           },
                           "text": {
-                            "type": "string",
-                            "minLength": 1
+                            "type": "string"
                           }
                         },
                         "required": [
@@ -83091,8 +83319,7 @@
                       ]
                     },
                     "text": {
-                      "type": "string",
-                      "minLength": 1
+                      "type": "string"
                     }
                   },
                   "required": [
@@ -86863,8 +87090,7 @@
                       ]
                     },
                     "text": {
-                      "type": "string",
-                      "minLength": 1
+                      "type": "string"
                     }
                   },
                   "required": [
@@ -90850,8 +91076,7 @@
                       ]
                     },
                     "text": {
-                      "type": "string",
-                      "minLength": 1
+                      "type": "string"
                     }
                   },
                   "required": [
@@ -107559,6 +107784,44 @@
                       }
                     ]
                   },
+                  "stopping": {
+                    "anyOf": [
+                      {
+                        "type": "object",
+                        "properties": {
+                          "reason": {
+                            "type": "string",
+                            "minLength": 1,
+                            "maxLength": 16000
+                          },
+                          "actorId": {
+                            "type": "string",
+                            "pattern": "^usr_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                          },
+                          "at": {
+                            "type": "string"
+                          },
+                          "target_terminal": {
+                            "type": "string",
+                            "enum": [
+                              "Completed",
+                              "Failed",
+                              "Cancelled"
+                            ]
+                          }
+                        },
+                        "required": [
+                          "reason",
+                          "actorId",
+                          "at"
+                        ],
+                        "additionalProperties": false
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
                   "disposition": {
                     "anyOf": [
                       {
@@ -107581,6 +107844,40 @@
                               },
                               "at": {
                                 "type": "string"
+                              }
+                            },
+                            "required": [
+                              "kind",
+                              "reason",
+                              "actorId",
+                              "at"
+                            ],
+                            "additionalProperties": false
+                          },
+                          {
+                            "type": "object",
+                            "properties": {
+                              "kind": {
+                                "type": "string",
+                                "const": "failed"
+                              },
+                              "reason": {
+                                "type": "string",
+                                "minLength": 1,
+                                "maxLength": 16000
+                              },
+                              "actorId": {
+                                "type": "string",
+                                "pattern": "^usr_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                              },
+                              "at": {
+                                "type": "string"
+                              },
+                              "unresolvedIds": {
+                                "type": "array",
+                                "items": {
+                                  "type": "string"
+                                }
                               }
                             },
                             "required": [
@@ -107784,6 +108081,36 @@
                       "type": "string",
                       "minLength": 1,
                       "maxLength": 16000
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "stopping": {
+                  "anyOf": [
+                    {
+                      "type": "object",
+                      "properties": {
+                        "reason": {
+                          "type": "string",
+                          "minLength": 1,
+                          "maxLength": 16000
+                        },
+                        "at": {
+                          "type": "string"
+                        },
+                        "actorId": {
+                          "type": "string",
+                          "pattern": "^usr_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                        }
+                      },
+                      "required": [
+                        "reason",
+                        "at",
+                        "actorId"
+                      ],
+                      "additionalProperties": false
                     },
                     {
                       "type": "null"
@@ -108313,6 +108640,44 @@
                       }
                     ]
                   },
+                  "stopping": {
+                    "anyOf": [
+                      {
+                        "type": "object",
+                        "properties": {
+                          "reason": {
+                            "type": "string",
+                            "minLength": 1,
+                            "maxLength": 16000
+                          },
+                          "actorId": {
+                            "type": "string",
+                            "pattern": "^usr_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                          },
+                          "at": {
+                            "type": "string"
+                          },
+                          "target_terminal": {
+                            "type": "string",
+                            "enum": [
+                              "Completed",
+                              "Failed",
+                              "Cancelled"
+                            ]
+                          }
+                        },
+                        "required": [
+                          "reason",
+                          "actorId",
+                          "at"
+                        ],
+                        "additionalProperties": false
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
                   "disposition": {
                     "anyOf": [
                       {
@@ -108335,6 +108700,40 @@
                               },
                               "at": {
                                 "type": "string"
+                              }
+                            },
+                            "required": [
+                              "kind",
+                              "reason",
+                              "actorId",
+                              "at"
+                            ],
+                            "additionalProperties": false
+                          },
+                          {
+                            "type": "object",
+                            "properties": {
+                              "kind": {
+                                "type": "string",
+                                "const": "failed"
+                              },
+                              "reason": {
+                                "type": "string",
+                                "minLength": 1,
+                                "maxLength": 16000
+                              },
+                              "actorId": {
+                                "type": "string",
+                                "pattern": "^usr_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                              },
+                              "at": {
+                                "type": "string"
+                              },
+                              "unresolvedIds": {
+                                "type": "array",
+                                "items": {
+                                  "type": "string"
+                                }
                               }
                             },
                             "required": [
@@ -108538,6 +108937,36 @@
                       "type": "string",
                       "minLength": 1,
                       "maxLength": 16000
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "stopping": {
+                  "anyOf": [
+                    {
+                      "type": "object",
+                      "properties": {
+                        "reason": {
+                          "type": "string",
+                          "minLength": 1,
+                          "maxLength": 16000
+                        },
+                        "at": {
+                          "type": "string"
+                        },
+                        "actorId": {
+                          "type": "string",
+                          "pattern": "^usr_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                        }
+                      },
+                      "required": [
+                        "reason",
+                        "at",
+                        "actorId"
+                      ],
+                      "additionalProperties": false
                     },
                     {
                       "type": "null"
@@ -109068,6 +109497,44 @@
                       }
                     ]
                   },
+                  "stopping": {
+                    "anyOf": [
+                      {
+                        "type": "object",
+                        "properties": {
+                          "reason": {
+                            "type": "string",
+                            "minLength": 1,
+                            "maxLength": 16000
+                          },
+                          "actorId": {
+                            "type": "string",
+                            "pattern": "^usr_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                          },
+                          "at": {
+                            "type": "string"
+                          },
+                          "target_terminal": {
+                            "type": "string",
+                            "enum": [
+                              "Completed",
+                              "Failed",
+                              "Cancelled"
+                            ]
+                          }
+                        },
+                        "required": [
+                          "reason",
+                          "actorId",
+                          "at"
+                        ],
+                        "additionalProperties": false
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
                   "disposition": {
                     "anyOf": [
                       {
@@ -109090,6 +109557,40 @@
                               },
                               "at": {
                                 "type": "string"
+                              }
+                            },
+                            "required": [
+                              "kind",
+                              "reason",
+                              "actorId",
+                              "at"
+                            ],
+                            "additionalProperties": false
+                          },
+                          {
+                            "type": "object",
+                            "properties": {
+                              "kind": {
+                                "type": "string",
+                                "const": "failed"
+                              },
+                              "reason": {
+                                "type": "string",
+                                "minLength": 1,
+                                "maxLength": 16000
+                              },
+                              "actorId": {
+                                "type": "string",
+                                "pattern": "^usr_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                              },
+                              "at": {
+                                "type": "string"
+                              },
+                              "unresolvedIds": {
+                                "type": "array",
+                                "items": {
+                                  "type": "string"
+                                }
                               }
                             },
                             "required": [
@@ -109293,6 +109794,36 @@
                       "type": "string",
                       "minLength": 1,
                       "maxLength": 16000
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "stopping": {
+                  "anyOf": [
+                    {
+                      "type": "object",
+                      "properties": {
+                        "reason": {
+                          "type": "string",
+                          "minLength": 1,
+                          "maxLength": 16000
+                        },
+                        "at": {
+                          "type": "string"
+                        },
+                        "actorId": {
+                          "type": "string",
+                          "pattern": "^usr_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                        }
+                      },
+                      "required": [
+                        "reason",
+                        "at",
+                        "actorId"
+                      ],
+                      "additionalProperties": false
                     },
                     {
                       "type": "null"
@@ -109834,6 +110365,44 @@
                       }
                     ]
                   },
+                  "stopping": {
+                    "anyOf": [
+                      {
+                        "type": "object",
+                        "properties": {
+                          "reason": {
+                            "type": "string",
+                            "minLength": 1,
+                            "maxLength": 16000
+                          },
+                          "actorId": {
+                            "type": "string",
+                            "pattern": "^usr_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                          },
+                          "at": {
+                            "type": "string"
+                          },
+                          "target_terminal": {
+                            "type": "string",
+                            "enum": [
+                              "Completed",
+                              "Failed",
+                              "Cancelled"
+                            ]
+                          }
+                        },
+                        "required": [
+                          "reason",
+                          "actorId",
+                          "at"
+                        ],
+                        "additionalProperties": false
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
                   "disposition": {
                     "anyOf": [
                       {
@@ -109856,6 +110425,40 @@
                               },
                               "at": {
                                 "type": "string"
+                              }
+                            },
+                            "required": [
+                              "kind",
+                              "reason",
+                              "actorId",
+                              "at"
+                            ],
+                            "additionalProperties": false
+                          },
+                          {
+                            "type": "object",
+                            "properties": {
+                              "kind": {
+                                "type": "string",
+                                "const": "failed"
+                              },
+                              "reason": {
+                                "type": "string",
+                                "minLength": 1,
+                                "maxLength": 16000
+                              },
+                              "actorId": {
+                                "type": "string",
+                                "pattern": "^usr_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                              },
+                              "at": {
+                                "type": "string"
+                              },
+                              "unresolvedIds": {
+                                "type": "array",
+                                "items": {
+                                  "type": "string"
+                                }
                               }
                             },
                             "required": [
@@ -110059,6 +110662,36 @@
                       "type": "string",
                       "minLength": 1,
                       "maxLength": 16000
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "stopping": {
+                  "anyOf": [
+                    {
+                      "type": "object",
+                      "properties": {
+                        "reason": {
+                          "type": "string",
+                          "minLength": 1,
+                          "maxLength": 16000
+                        },
+                        "at": {
+                          "type": "string"
+                        },
+                        "actorId": {
+                          "type": "string",
+                          "pattern": "^usr_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                        }
+                      },
+                      "required": [
+                        "reason",
+                        "at",
+                        "actorId"
+                      ],
+                      "additionalProperties": false
                     },
                     {
                       "type": "null"
@@ -110594,6 +111227,44 @@
                       }
                     ]
                   },
+                  "stopping": {
+                    "anyOf": [
+                      {
+                        "type": "object",
+                        "properties": {
+                          "reason": {
+                            "type": "string",
+                            "minLength": 1,
+                            "maxLength": 16000
+                          },
+                          "actorId": {
+                            "type": "string",
+                            "pattern": "^usr_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                          },
+                          "at": {
+                            "type": "string"
+                          },
+                          "target_terminal": {
+                            "type": "string",
+                            "enum": [
+                              "Completed",
+                              "Failed",
+                              "Cancelled"
+                            ]
+                          }
+                        },
+                        "required": [
+                          "reason",
+                          "actorId",
+                          "at"
+                        ],
+                        "additionalProperties": false
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
                   "disposition": {
                     "anyOf": [
                       {
@@ -110616,6 +111287,40 @@
                               },
                               "at": {
                                 "type": "string"
+                              }
+                            },
+                            "required": [
+                              "kind",
+                              "reason",
+                              "actorId",
+                              "at"
+                            ],
+                            "additionalProperties": false
+                          },
+                          {
+                            "type": "object",
+                            "properties": {
+                              "kind": {
+                                "type": "string",
+                                "const": "failed"
+                              },
+                              "reason": {
+                                "type": "string",
+                                "minLength": 1,
+                                "maxLength": 16000
+                              },
+                              "actorId": {
+                                "type": "string",
+                                "pattern": "^usr_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                              },
+                              "at": {
+                                "type": "string"
+                              },
+                              "unresolvedIds": {
+                                "type": "array",
+                                "items": {
+                                  "type": "string"
+                                }
                               }
                             },
                             "required": [
@@ -110819,6 +111524,36 @@
                       "type": "string",
                       "minLength": 1,
                       "maxLength": 16000
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "stopping": {
+                  "anyOf": [
+                    {
+                      "type": "object",
+                      "properties": {
+                        "reason": {
+                          "type": "string",
+                          "minLength": 1,
+                          "maxLength": 16000
+                        },
+                        "at": {
+                          "type": "string"
+                        },
+                        "actorId": {
+                          "type": "string",
+                          "pattern": "^usr_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                        }
+                      },
+                      "required": [
+                        "reason",
+                        "at",
+                        "actorId"
+                      ],
+                      "additionalProperties": false
                     },
                     {
                       "type": "null"
@@ -111863,6 +112598,44 @@
                       }
                     ]
                   },
+                  "stopping": {
+                    "anyOf": [
+                      {
+                        "type": "object",
+                        "properties": {
+                          "reason": {
+                            "type": "string",
+                            "minLength": 1,
+                            "maxLength": 16000
+                          },
+                          "actorId": {
+                            "type": "string",
+                            "pattern": "^usr_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                          },
+                          "at": {
+                            "type": "string"
+                          },
+                          "target_terminal": {
+                            "type": "string",
+                            "enum": [
+                              "Completed",
+                              "Failed",
+                              "Cancelled"
+                            ]
+                          }
+                        },
+                        "required": [
+                          "reason",
+                          "actorId",
+                          "at"
+                        ],
+                        "additionalProperties": false
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
                   "disposition": {
                     "anyOf": [
                       {
@@ -111885,6 +112658,40 @@
                               },
                               "at": {
                                 "type": "string"
+                              }
+                            },
+                            "required": [
+                              "kind",
+                              "reason",
+                              "actorId",
+                              "at"
+                            ],
+                            "additionalProperties": false
+                          },
+                          {
+                            "type": "object",
+                            "properties": {
+                              "kind": {
+                                "type": "string",
+                                "const": "failed"
+                              },
+                              "reason": {
+                                "type": "string",
+                                "minLength": 1,
+                                "maxLength": 16000
+                              },
+                              "actorId": {
+                                "type": "string",
+                                "pattern": "^usr_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                              },
+                              "at": {
+                                "type": "string"
+                              },
+                              "unresolvedIds": {
+                                "type": "array",
+                                "items": {
+                                  "type": "string"
+                                }
                               }
                             },
                             "required": [
@@ -112088,6 +112895,36 @@
                       "type": "string",
                       "minLength": 1,
                       "maxLength": 16000
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "stopping": {
+                  "anyOf": [
+                    {
+                      "type": "object",
+                      "properties": {
+                        "reason": {
+                          "type": "string",
+                          "minLength": 1,
+                          "maxLength": 16000
+                        },
+                        "at": {
+                          "type": "string"
+                        },
+                        "actorId": {
+                          "type": "string",
+                          "pattern": "^usr_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                        }
+                      },
+                      "required": [
+                        "reason",
+                        "at",
+                        "actorId"
+                      ],
+                      "additionalProperties": false
                     },
                     {
                       "type": "null"
@@ -112619,6 +113456,44 @@
                       }
                     ]
                   },
+                  "stopping": {
+                    "anyOf": [
+                      {
+                        "type": "object",
+                        "properties": {
+                          "reason": {
+                            "type": "string",
+                            "minLength": 1,
+                            "maxLength": 16000
+                          },
+                          "actorId": {
+                            "type": "string",
+                            "pattern": "^usr_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                          },
+                          "at": {
+                            "type": "string"
+                          },
+                          "target_terminal": {
+                            "type": "string",
+                            "enum": [
+                              "Completed",
+                              "Failed",
+                              "Cancelled"
+                            ]
+                          }
+                        },
+                        "required": [
+                          "reason",
+                          "actorId",
+                          "at"
+                        ],
+                        "additionalProperties": false
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
                   "disposition": {
                     "anyOf": [
                       {
@@ -112641,6 +113516,40 @@
                               },
                               "at": {
                                 "type": "string"
+                              }
+                            },
+                            "required": [
+                              "kind",
+                              "reason",
+                              "actorId",
+                              "at"
+                            ],
+                            "additionalProperties": false
+                          },
+                          {
+                            "type": "object",
+                            "properties": {
+                              "kind": {
+                                "type": "string",
+                                "const": "failed"
+                              },
+                              "reason": {
+                                "type": "string",
+                                "minLength": 1,
+                                "maxLength": 16000
+                              },
+                              "actorId": {
+                                "type": "string",
+                                "pattern": "^usr_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                              },
+                              "at": {
+                                "type": "string"
+                              },
+                              "unresolvedIds": {
+                                "type": "array",
+                                "items": {
+                                  "type": "string"
+                                }
                               }
                             },
                             "required": [
@@ -112844,6 +113753,36 @@
                       "type": "string",
                       "minLength": 1,
                       "maxLength": 16000
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "stopping": {
+                  "anyOf": [
+                    {
+                      "type": "object",
+                      "properties": {
+                        "reason": {
+                          "type": "string",
+                          "minLength": 1,
+                          "maxLength": 16000
+                        },
+                        "at": {
+                          "type": "string"
+                        },
+                        "actorId": {
+                          "type": "string",
+                          "pattern": "^usr_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                        }
+                      },
+                      "required": [
+                        "reason",
+                        "at",
+                        "actorId"
+                      ],
+                      "additionalProperties": false
                     },
                     {
                       "type": "null"
@@ -113373,6 +114312,44 @@
                       }
                     ]
                   },
+                  "stopping": {
+                    "anyOf": [
+                      {
+                        "type": "object",
+                        "properties": {
+                          "reason": {
+                            "type": "string",
+                            "minLength": 1,
+                            "maxLength": 16000
+                          },
+                          "actorId": {
+                            "type": "string",
+                            "pattern": "^usr_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                          },
+                          "at": {
+                            "type": "string"
+                          },
+                          "target_terminal": {
+                            "type": "string",
+                            "enum": [
+                              "Completed",
+                              "Failed",
+                              "Cancelled"
+                            ]
+                          }
+                        },
+                        "required": [
+                          "reason",
+                          "actorId",
+                          "at"
+                        ],
+                        "additionalProperties": false
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
                   "disposition": {
                     "anyOf": [
                       {
@@ -113395,6 +114372,40 @@
                               },
                               "at": {
                                 "type": "string"
+                              }
+                            },
+                            "required": [
+                              "kind",
+                              "reason",
+                              "actorId",
+                              "at"
+                            ],
+                            "additionalProperties": false
+                          },
+                          {
+                            "type": "object",
+                            "properties": {
+                              "kind": {
+                                "type": "string",
+                                "const": "failed"
+                              },
+                              "reason": {
+                                "type": "string",
+                                "minLength": 1,
+                                "maxLength": 16000
+                              },
+                              "actorId": {
+                                "type": "string",
+                                "pattern": "^usr_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                              },
+                              "at": {
+                                "type": "string"
+                              },
+                              "unresolvedIds": {
+                                "type": "array",
+                                "items": {
+                                  "type": "string"
+                                }
                               }
                             },
                             "required": [
@@ -113598,6 +114609,36 @@
                       "type": "string",
                       "minLength": 1,
                       "maxLength": 16000
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "stopping": {
+                  "anyOf": [
+                    {
+                      "type": "object",
+                      "properties": {
+                        "reason": {
+                          "type": "string",
+                          "minLength": 1,
+                          "maxLength": 16000
+                        },
+                        "at": {
+                          "type": "string"
+                        },
+                        "actorId": {
+                          "type": "string",
+                          "pattern": "^usr_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                        }
+                      },
+                      "required": [
+                        "reason",
+                        "at",
+                        "actorId"
+                      ],
+                      "additionalProperties": false
                     },
                     {
                       "type": "null"
@@ -114204,6 +115245,44 @@
                       }
                     ]
                   },
+                  "stopping": {
+                    "anyOf": [
+                      {
+                        "type": "object",
+                        "properties": {
+                          "reason": {
+                            "type": "string",
+                            "minLength": 1,
+                            "maxLength": 16000
+                          },
+                          "actorId": {
+                            "type": "string",
+                            "pattern": "^usr_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                          },
+                          "at": {
+                            "type": "string"
+                          },
+                          "target_terminal": {
+                            "type": "string",
+                            "enum": [
+                              "Completed",
+                              "Failed",
+                              "Cancelled"
+                            ]
+                          }
+                        },
+                        "required": [
+                          "reason",
+                          "actorId",
+                          "at"
+                        ],
+                        "additionalProperties": false
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
                   "disposition": {
                     "anyOf": [
                       {
@@ -114226,6 +115305,40 @@
                               },
                               "at": {
                                 "type": "string"
+                              }
+                            },
+                            "required": [
+                              "kind",
+                              "reason",
+                              "actorId",
+                              "at"
+                            ],
+                            "additionalProperties": false
+                          },
+                          {
+                            "type": "object",
+                            "properties": {
+                              "kind": {
+                                "type": "string",
+                                "const": "failed"
+                              },
+                              "reason": {
+                                "type": "string",
+                                "minLength": 1,
+                                "maxLength": 16000
+                              },
+                              "actorId": {
+                                "type": "string",
+                                "pattern": "^usr_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                              },
+                              "at": {
+                                "type": "string"
+                              },
+                              "unresolvedIds": {
+                                "type": "array",
+                                "items": {
+                                  "type": "string"
+                                }
                               }
                             },
                             "required": [
@@ -114429,6 +115542,36 @@
                       "type": "string",
                       "minLength": 1,
                       "maxLength": 16000
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "stopping": {
+                  "anyOf": [
+                    {
+                      "type": "object",
+                      "properties": {
+                        "reason": {
+                          "type": "string",
+                          "minLength": 1,
+                          "maxLength": 16000
+                        },
+                        "at": {
+                          "type": "string"
+                        },
+                        "actorId": {
+                          "type": "string",
+                          "pattern": "^usr_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                        }
+                      },
+                      "required": [
+                        "reason",
+                        "at",
+                        "actorId"
+                      ],
+                      "additionalProperties": false
                     },
                     {
                       "type": "null"
@@ -114945,6 +116088,44 @@
                       }
                     ]
                   },
+                  "stopping": {
+                    "anyOf": [
+                      {
+                        "type": "object",
+                        "properties": {
+                          "reason": {
+                            "type": "string",
+                            "minLength": 1,
+                            "maxLength": 16000
+                          },
+                          "actorId": {
+                            "type": "string",
+                            "pattern": "^usr_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                          },
+                          "at": {
+                            "type": "string"
+                          },
+                          "target_terminal": {
+                            "type": "string",
+                            "enum": [
+                              "Completed",
+                              "Failed",
+                              "Cancelled"
+                            ]
+                          }
+                        },
+                        "required": [
+                          "reason",
+                          "actorId",
+                          "at"
+                        ],
+                        "additionalProperties": false
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
                   "disposition": {
                     "anyOf": [
                       {
@@ -114967,6 +116148,40 @@
                               },
                               "at": {
                                 "type": "string"
+                              }
+                            },
+                            "required": [
+                              "kind",
+                              "reason",
+                              "actorId",
+                              "at"
+                            ],
+                            "additionalProperties": false
+                          },
+                          {
+                            "type": "object",
+                            "properties": {
+                              "kind": {
+                                "type": "string",
+                                "const": "failed"
+                              },
+                              "reason": {
+                                "type": "string",
+                                "minLength": 1,
+                                "maxLength": 16000
+                              },
+                              "actorId": {
+                                "type": "string",
+                                "pattern": "^usr_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                              },
+                              "at": {
+                                "type": "string"
+                              },
+                              "unresolvedIds": {
+                                "type": "array",
+                                "items": {
+                                  "type": "string"
+                                }
                               }
                             },
                             "required": [
@@ -115170,6 +116385,36 @@
                       "type": "string",
                       "minLength": 1,
                       "maxLength": 16000
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "stopping": {
+                  "anyOf": [
+                    {
+                      "type": "object",
+                      "properties": {
+                        "reason": {
+                          "type": "string",
+                          "minLength": 1,
+                          "maxLength": 16000
+                        },
+                        "at": {
+                          "type": "string"
+                        },
+                        "actorId": {
+                          "type": "string",
+                          "pattern": "^usr_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                        }
+                      },
+                      "required": [
+                        "reason",
+                        "at",
+                        "actorId"
+                      ],
+                      "additionalProperties": false
                     },
                     {
                       "type": "null"
@@ -120334,8 +121579,7 @@
                           ]
                         },
                         "text": {
-                          "type": "string",
-                          "minLength": 1
+                          "type": "string"
                         }
                       },
                       "required": [
@@ -123938,8 +125182,7 @@
                     ]
                   },
                   "text": {
-                    "type": "string",
-                    "minLength": 1
+                    "type": "string"
                   }
                 },
                 "required": [
@@ -127358,8 +128601,7 @@
                           ]
                         },
                         "text": {
-                          "type": "string",
-                          "minLength": 1
+                          "type": "string"
                         }
                       },
                       "required": [
@@ -132032,6 +133274,56 @@
         ],
         "additionalProperties": false
       },
+      "agent.start.input": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "workspaceId": {
+            "type": "string",
+            "pattern": "^ws_[0-9a-f]{8}-[0-9a-f]{4}-[57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+          },
+          "scopeKey": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 1024
+          },
+          "expectedRevision": {
+            "type": "integer",
+            "exclusiveMinimum": 0,
+            "maximum": 9007199254740991
+          }
+        },
+        "required": [
+          "workspaceId",
+          "scopeKey",
+          "expectedRevision"
+        ],
+        "additionalProperties": false
+      },
+      "agent.start.output": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "scopeKey": {
+            "type": "string"
+          },
+          "state": {
+            "type": "string",
+            "const": "Active"
+          },
+          "revision": {
+            "type": "integer",
+            "exclusiveMinimum": 0,
+            "maximum": 9007199254740991
+          }
+        },
+        "required": [
+          "scopeKey",
+          "state",
+          "revision"
+        ],
+        "additionalProperties": false
+      },
       "agent.health-refresh.input": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "type": "object",
@@ -136232,11 +137524,10 @@
                 "name": {
                   "type": "string",
                   "minLength": 1,
-                  "maxLength": 128
+                  "maxLength": 256
                 },
                 "description": {
-                  "type": "string",
-                  "maxLength": 4096
+                  "type": "string"
                 },
                 "inputSchema": {
                   "type": "object",
@@ -139625,8 +140916,7 @@
                             ]
                           },
                           "text": {
-                            "type": "string",
-                            "minLength": 1
+                            "type": "string"
                           }
                         },
                         "required": [
@@ -163615,8 +164905,7 @@
                           ]
                         },
                         "text": {
-                          "type": "string",
-                          "minLength": 1
+                          "type": "string"
                         }
                       },
                       "required": [
@@ -167219,8 +168508,7 @@
                     ]
                   },
                   "text": {
-                    "type": "string",
-                    "minLength": 1
+                    "type": "string"
                   }
                 },
                 "required": [
@@ -171378,13 +172666,18 @@
                         "lifecycleState": {
                           "type": "string",
                           "enum": [
+                            "allocating",
                             "open",
+                            "closing",
+                            "lost",
+                            "stopped",
                             "failed"
                           ]
                         },
                         "healthState": {
                           "type": "string",
                           "enum": [
+                            "allocating",
                             "ready",
                             "unknown"
                           ]
@@ -177870,6 +179163,69 @@
               }
             ]
           },
+          "moveTarget": {
+            "type": "object",
+            "properties": {
+              "deploymentId": {
+                "type": "string",
+                "pattern": "^dep_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+              },
+              "requestId": {
+                "type": "string",
+                "format": "uuid",
+                "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+              },
+              "publicKey": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9+/]{59}=$"
+              }
+            },
+            "required": [
+              "deploymentId",
+              "requestId",
+              "publicKey"
+            ],
+            "additionalProperties": false
+          },
+          "targetW1Receipt": {
+            "type": "object",
+            "properties": {
+              "deploymentId": {
+                "type": "string",
+                "pattern": "^dep_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+              },
+              "requestId": {
+                "type": "string",
+                "format": "uuid",
+                "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+              },
+              "workspaceId": {
+                "type": "string",
+                "pattern": "^ws_[0-9a-f]{8}-[0-9a-f]{4}-[57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+              },
+              "manifestDigest": {
+                "type": "string",
+                "pattern": "^sha256:[0-9a-f]{64}(?![\\s\\S])"
+              },
+              "generation": {
+                "type": "number",
+                "const": 1
+              },
+              "signature": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9+/]{86}==$"
+              }
+            },
+            "required": [
+              "deploymentId",
+              "requestId",
+              "workspaceId",
+              "manifestDigest",
+              "generation",
+              "signature"
+            ],
+            "additionalProperties": false
+          },
           "capture": {
             "type": "object",
             "properties": {
@@ -178241,6 +179597,69 @@
                 "additionalProperties": false
               }
             ]
+          },
+          "moveTarget": {
+            "type": "object",
+            "properties": {
+              "deploymentId": {
+                "type": "string",
+                "pattern": "^dep_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+              },
+              "requestId": {
+                "type": "string",
+                "format": "uuid",
+                "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+              },
+              "publicKey": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9+/]{59}=$"
+              }
+            },
+            "required": [
+              "deploymentId",
+              "requestId",
+              "publicKey"
+            ],
+            "additionalProperties": false
+          },
+          "targetW1Receipt": {
+            "type": "object",
+            "properties": {
+              "deploymentId": {
+                "type": "string",
+                "pattern": "^dep_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+              },
+              "requestId": {
+                "type": "string",
+                "format": "uuid",
+                "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+              },
+              "workspaceId": {
+                "type": "string",
+                "pattern": "^ws_[0-9a-f]{8}-[0-9a-f]{4}-[57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+              },
+              "manifestDigest": {
+                "type": "string",
+                "pattern": "^sha256:[0-9a-f]{64}(?![\\s\\S])"
+              },
+              "generation": {
+                "type": "number",
+                "const": 1
+              },
+              "signature": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9+/]{86}==$"
+              }
+            },
+            "required": [
+              "deploymentId",
+              "requestId",
+              "workspaceId",
+              "manifestDigest",
+              "generation",
+              "signature"
+            ],
+            "additionalProperties": false
           },
           "capture": {
             "type": "object",
@@ -178617,6 +180036,69 @@
                 "additionalProperties": false
               }
             ]
+          },
+          "moveTarget": {
+            "type": "object",
+            "properties": {
+              "deploymentId": {
+                "type": "string",
+                "pattern": "^dep_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+              },
+              "requestId": {
+                "type": "string",
+                "format": "uuid",
+                "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+              },
+              "publicKey": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9+/]{59}=$"
+              }
+            },
+            "required": [
+              "deploymentId",
+              "requestId",
+              "publicKey"
+            ],
+            "additionalProperties": false
+          },
+          "targetW1Receipt": {
+            "type": "object",
+            "properties": {
+              "deploymentId": {
+                "type": "string",
+                "pattern": "^dep_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+              },
+              "requestId": {
+                "type": "string",
+                "format": "uuid",
+                "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+              },
+              "workspaceId": {
+                "type": "string",
+                "pattern": "^ws_[0-9a-f]{8}-[0-9a-f]{4}-[57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+              },
+              "manifestDigest": {
+                "type": "string",
+                "pattern": "^sha256:[0-9a-f]{64}(?![\\s\\S])"
+              },
+              "generation": {
+                "type": "number",
+                "const": 1
+              },
+              "signature": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9+/]{86}==$"
+              }
+            },
+            "required": [
+              "deploymentId",
+              "requestId",
+              "workspaceId",
+              "manifestDigest",
+              "generation",
+              "signature"
+            ],
+            "additionalProperties": false
           },
           "capture": {
             "type": "object",
@@ -179027,6 +180509,69 @@
               }
             ]
           },
+          "moveTarget": {
+            "type": "object",
+            "properties": {
+              "deploymentId": {
+                "type": "string",
+                "pattern": "^dep_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+              },
+              "requestId": {
+                "type": "string",
+                "format": "uuid",
+                "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+              },
+              "publicKey": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9+/]{59}=$"
+              }
+            },
+            "required": [
+              "deploymentId",
+              "requestId",
+              "publicKey"
+            ],
+            "additionalProperties": false
+          },
+          "targetW1Receipt": {
+            "type": "object",
+            "properties": {
+              "deploymentId": {
+                "type": "string",
+                "pattern": "^dep_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+              },
+              "requestId": {
+                "type": "string",
+                "format": "uuid",
+                "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+              },
+              "workspaceId": {
+                "type": "string",
+                "pattern": "^ws_[0-9a-f]{8}-[0-9a-f]{4}-[57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+              },
+              "manifestDigest": {
+                "type": "string",
+                "pattern": "^sha256:[0-9a-f]{64}(?![\\s\\S])"
+              },
+              "generation": {
+                "type": "number",
+                "const": 1
+              },
+              "signature": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9+/]{86}==$"
+              }
+            },
+            "required": [
+              "deploymentId",
+              "requestId",
+              "workspaceId",
+              "manifestDigest",
+              "generation",
+              "signature"
+            ],
+            "additionalProperties": false
+          },
           "capture": {
             "type": "object",
             "properties": {
@@ -179345,6 +180890,69 @@
                 "additionalProperties": false
               }
             ]
+          },
+          "moveTarget": {
+            "type": "object",
+            "properties": {
+              "deploymentId": {
+                "type": "string",
+                "pattern": "^dep_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+              },
+              "requestId": {
+                "type": "string",
+                "format": "uuid",
+                "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+              },
+              "publicKey": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9+/]{59}=$"
+              }
+            },
+            "required": [
+              "deploymentId",
+              "requestId",
+              "publicKey"
+            ],
+            "additionalProperties": false
+          },
+          "targetW1Receipt": {
+            "type": "object",
+            "properties": {
+              "deploymentId": {
+                "type": "string",
+                "pattern": "^dep_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+              },
+              "requestId": {
+                "type": "string",
+                "format": "uuid",
+                "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+              },
+              "workspaceId": {
+                "type": "string",
+                "pattern": "^ws_[0-9a-f]{8}-[0-9a-f]{4}-[57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+              },
+              "manifestDigest": {
+                "type": "string",
+                "pattern": "^sha256:[0-9a-f]{64}(?![\\s\\S])"
+              },
+              "generation": {
+                "type": "number",
+                "const": 1
+              },
+              "signature": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9+/]{86}==$"
+              }
+            },
+            "required": [
+              "deploymentId",
+              "requestId",
+              "workspaceId",
+              "manifestDigest",
+              "generation",
+              "signature"
+            ],
+            "additionalProperties": false
           }
         },
         "required": [
@@ -179435,6 +181043,69 @@
                 "additionalProperties": false
               }
             ]
+          },
+          "moveTarget": {
+            "type": "object",
+            "properties": {
+              "deploymentId": {
+                "type": "string",
+                "pattern": "^dep_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+              },
+              "requestId": {
+                "type": "string",
+                "format": "uuid",
+                "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+              },
+              "publicKey": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9+/]{59}=$"
+              }
+            },
+            "required": [
+              "deploymentId",
+              "requestId",
+              "publicKey"
+            ],
+            "additionalProperties": false
+          },
+          "targetW1Receipt": {
+            "type": "object",
+            "properties": {
+              "deploymentId": {
+                "type": "string",
+                "pattern": "^dep_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+              },
+              "requestId": {
+                "type": "string",
+                "format": "uuid",
+                "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+              },
+              "workspaceId": {
+                "type": "string",
+                "pattern": "^ws_[0-9a-f]{8}-[0-9a-f]{4}-[57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+              },
+              "manifestDigest": {
+                "type": "string",
+                "pattern": "^sha256:[0-9a-f]{64}(?![\\s\\S])"
+              },
+              "generation": {
+                "type": "number",
+                "const": 1
+              },
+              "signature": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9+/]{86}==$"
+              }
+            },
+            "required": [
+              "deploymentId",
+              "requestId",
+              "workspaceId",
+              "manifestDigest",
+              "generation",
+              "signature"
+            ],
+            "additionalProperties": false
           },
           "capture": {
             "type": "object",
@@ -179844,6 +181515,69 @@
                 "additionalProperties": false
               }
             ]
+          },
+          "moveTarget": {
+            "type": "object",
+            "properties": {
+              "deploymentId": {
+                "type": "string",
+                "pattern": "^dep_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+              },
+              "requestId": {
+                "type": "string",
+                "format": "uuid",
+                "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+              },
+              "publicKey": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9+/]{59}=$"
+              }
+            },
+            "required": [
+              "deploymentId",
+              "requestId",
+              "publicKey"
+            ],
+            "additionalProperties": false
+          },
+          "targetW1Receipt": {
+            "type": "object",
+            "properties": {
+              "deploymentId": {
+                "type": "string",
+                "pattern": "^dep_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+              },
+              "requestId": {
+                "type": "string",
+                "format": "uuid",
+                "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+              },
+              "workspaceId": {
+                "type": "string",
+                "pattern": "^ws_[0-9a-f]{8}-[0-9a-f]{4}-[57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+              },
+              "manifestDigest": {
+                "type": "string",
+                "pattern": "^sha256:[0-9a-f]{64}(?![\\s\\S])"
+              },
+              "generation": {
+                "type": "number",
+                "const": 1
+              },
+              "signature": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9+/]{86}==$"
+              }
+            },
+            "required": [
+              "deploymentId",
+              "requestId",
+              "workspaceId",
+              "manifestDigest",
+              "generation",
+              "signature"
+            ],
+            "additionalProperties": false
           },
           "capture": {
             "type": "object",
@@ -182446,6 +184180,69 @@
               }
             ]
           },
+          "moveTarget": {
+            "type": "object",
+            "properties": {
+              "deploymentId": {
+                "type": "string",
+                "pattern": "^dep_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+              },
+              "requestId": {
+                "type": "string",
+                "format": "uuid",
+                "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+              },
+              "publicKey": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9+/]{59}=$"
+              }
+            },
+            "required": [
+              "deploymentId",
+              "requestId",
+              "publicKey"
+            ],
+            "additionalProperties": false
+          },
+          "targetW1Receipt": {
+            "type": "object",
+            "properties": {
+              "deploymentId": {
+                "type": "string",
+                "pattern": "^dep_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+              },
+              "requestId": {
+                "type": "string",
+                "format": "uuid",
+                "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+              },
+              "workspaceId": {
+                "type": "string",
+                "pattern": "^ws_[0-9a-f]{8}-[0-9a-f]{4}-[57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+              },
+              "manifestDigest": {
+                "type": "string",
+                "pattern": "^sha256:[0-9a-f]{64}(?![\\s\\S])"
+              },
+              "generation": {
+                "type": "number",
+                "const": 1
+              },
+              "signature": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9+/]{86}==$"
+              }
+            },
+            "required": [
+              "deploymentId",
+              "requestId",
+              "workspaceId",
+              "manifestDigest",
+              "generation",
+              "signature"
+            ],
+            "additionalProperties": false
+          },
           "capture": {
             "type": "object",
             "properties": {
@@ -184732,5 +186529,5 @@
       }
     }
   },
-  "x-openkit-source-digest": "sha256:d2c97a32cc312a8cda82854d72440349baee2278bb5c1a6646b1339ffd413573"
+  "x-openkit-source-digest": "sha256:7bf041cd8fc9d38fdfdd9f0152c116b88def7c8b52bc39443c1bb81640278ac2"
 }
