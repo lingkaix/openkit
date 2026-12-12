@@ -46,6 +46,7 @@ import {
 } from '../storage/control-store-worker-client.js';
 import { openCoreDb, openWorkspaceDb } from '../storage/db.js';
 import { applyMigrations } from '../storage/migrate.js';
+import { readAdmittedTestNanoHostSettled } from '../test-support/admitted-nanohost.js';
 import {
   createTestAgentSetup,
   createTestGatewayConfig,
@@ -1158,16 +1159,84 @@ it.each(['workspace', 'server', 'revoked-agent'] as const)(
           (command) =>
             command.operation === 'session.close' && command.body.agentSessionId === sessionId
         );
-      expect(closes).toHaveLength(1);
-      expect(results.mock.calls.map(([result]) => result)).toContainEqual(
-        expect.objectContaining({
-          harnessInstanceId: closes[0]!.harnessInstanceId,
-          operationId: closes[0]!.operationId,
-          sequence: closes[0]!.sequence,
-          disposition: 'succeeded',
-          body: expect.objectContaining({ state: 'closed', privateState: 'absent' }),
-        })
-      );
+      // Frozen J2: the old member is closed exactly, or covered by one qualified whole release.
+      const opened = commands.mock.calls
+        .map(([command]) => command)
+        .filter(
+          (command) =>
+            command.operation === 'session.open' && command.body.agentSessionId === sessionId
+        );
+      expect(opened).toHaveLength(1);
+      const [oldAttempt] = (await readAdmittedTestNanoHostSettled(f.coreDb, (sqlite) =>
+        sqlite
+          .prepare(
+            `SELECT w.attempt_id AS attemptId, h.sandbox_runtime_id AS incarnationId
+            FROM worker_backend_sessions w, harness_instance_records h
+            WHERE w.agent_session_id=? AND h.harness_instance_id=?`
+          )
+          .all(sessionId, opened[0]!.harnessInstanceId)
+      )) as { attemptId: string; incarnationId: string }[];
+      expect(oldAttempt).toBeDefined();
+      const wholeRelease = (
+        f.coreDb.sqlite
+          .prepare(
+            `SELECT json_extract(control_json, '$.kind') AS kind, state,
+              invocation_json AS invocationJson FROM control_execution_steps
+            WHERE json_extract(control_json, '$.definitionVersion') = 'core-idle-cleanup/v1'
+              AND json_extract(invocation_json, '$.carriage.bindingRef') = ?`
+          )
+          .all(`attempt-binding:${oldAttempt!.attemptId}`) as {
+          kind: string;
+          state: string;
+          invocationJson: string;
+        }[]
+      ).map((step) => ({
+        kind: step.kind,
+        state: step.state,
+        carriage: JSON.parse(step.invocationJson).carriage,
+      }));
+      if (closes.length > 0) {
+        expect(closes).toHaveLength(1);
+        expect(wholeRelease).toEqual([]);
+        expect(results.mock.calls.map(([result]) => result)).toContainEqual(
+          expect.objectContaining({
+            harnessInstanceId: closes[0]!.harnessInstanceId,
+            operationId: closes[0]!.operationId,
+            sequence: closes[0]!.sequence,
+            disposition: 'succeeded',
+            body: expect.objectContaining({ state: 'closed', privateState: 'absent' }),
+          })
+        );
+      } else {
+        // The cover: the owner's cleanup readback, then one exact Delete of the old incarnation.
+        expect(wholeRelease).toContainEqual(
+          expect.objectContaining({
+            kind: 'inspect-cleanup',
+            state: 'completed',
+            carriage: expect.objectContaining({ operation: 'bridge.close' }),
+          })
+        );
+        const deletes = wholeRelease.filter(
+          (step) => step.carriage.operation === 'sandbox.delete' && step.carriage.idleDeleteReceipt
+        );
+        expect(deletes).toHaveLength(1);
+        expect(deletes[0]).toMatchObject({
+          kind: 'consume-receipt',
+          state: 'completed',
+          carriage: {
+            idleDeleteReceipt: {
+              result: {
+                state: 'deleted',
+                proofKind: 'exact',
+                incarnationId: oldAttempt!.incarnationId,
+              },
+            },
+          },
+        });
+        expect(wholeRelease).toContainEqual(
+          expect.objectContaining({ kind: 'release', state: 'completed' })
+        );
+      }
       expect(native.executor.launches).toBe(2);
       expect(f.store.listThreadAgentSessions(source.workspaceId, source.threadId)).toHaveLength(2);
       expect(laterPackage.scope).toMatchObject({
