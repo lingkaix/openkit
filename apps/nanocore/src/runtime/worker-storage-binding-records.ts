@@ -10,6 +10,8 @@ import {
 } from '@openkit/protocol';
 
 import type Database from 'better-sqlite3';
+import { sql } from 'drizzle-orm';
+import { drizzle } from 'drizzle-orm/better-sqlite3';
 import type { CoreDb } from '../storage/db.js';
 import { commitInSingleFileTransaction } from '../storage/lifecycle-commit-p03.js';
 
@@ -774,7 +776,7 @@ export function releaseWorkerStorageAttachment(
   );
 }
 
-/** Fences one association via V3 (Attached -> Lost) after an uncertain external attachment or detach result. */
+/** Records V3 loss while preserving the exact writer of an unproved Sandbox Stop. */
 export function markWorkerStorageAttachmentUnknown(
   owner: WorkerStorageBindingDb,
   input: {
@@ -808,6 +810,18 @@ export function markWorkerStorageAttachmentUnknown(
           'Worker storage Sandbox binding does not match.'
         );
       }
+      // A failed Delete leaves the original Sandbox responsible for the writer.
+      // Only S12/S13 can settle it or transfer the hold to post-Stop inspection.
+      if (
+        !input.clearOccupant &&
+        binding.currentSandboxBindingRef &&
+        (binding.writerHold ||
+          drizzle(owner.sqlite).get(sql`
+            SELECT 1 FROM sandbox_runtime_records
+            WHERE sandbox_binding_ref = ${binding.currentSandboxBindingRef}
+              AND lifecycle_state IN ('closing', 'lost')`))
+      )
+        return { kind: 'idempotent', value: binding };
       return { kind: 'proceed', evidence: { binding } };
     },
     ({ binding }) => {
