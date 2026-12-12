@@ -32,7 +32,6 @@ import { readWorkspaceStorageCleanupCensus } from '../runtime/worker-storage-bin
 import {
   createWorkspaceDeletionClosure,
   listWorkspaceDeletionHoldRecordIds,
-  prepareWorkspaceDeletionRetirements,
   prepareWorkspaceDeletionTerminalAudit,
 } from '../workspace-deletion-evidence.js';
 import {
@@ -511,7 +510,6 @@ export async function commitWorkspaceLifecycle(
           : []),
         ...(edgeId === 'W8' && (options.actor || offlineMove) && options.receipt
           ? [
-              ...prepareWorkspaceDeletionRetirements(coreDb, workspaceId, fact.ownerId, now),
               prepareWorkspaceDeletionTerminalAudit({
                 coreDb,
                 workspaceId,

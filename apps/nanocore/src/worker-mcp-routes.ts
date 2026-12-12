@@ -107,7 +107,10 @@ import {
 import { evaluatePolicyKernel } from './policy/workspace-access.js';
 import { findNamedAgentEnvironmentPackageSnapshot } from './runtime/aep-snapshot-ledger.js';
 import type { PreparedCapturedPendingCall } from './runtime/captured-pending-call.js';
-import { readGoalTaskPolicyContext } from './runtime/goal-task-policy-context.js';
+import {
+  readGoalTaskPolicyContext,
+  scheduledWorkerPrincipal,
+} from './runtime/goal-task-policy-context.js';
 import type { InflightIdempotentCommand } from './runtime/idempotent-command.js';
 import {
   admittedMcpToolDefinitions,
@@ -2821,7 +2824,16 @@ function currentMcpPolicyAuthority(
     lineage,
   });
   if (context && context.agentId !== input.environmentPackage.agent.agentId) throw mcpDeniedError();
-  const responsibleHumanId = context?.responsibleUserId ?? initiatingHumanId;
+  const admission = findSchedulerAdmissionForTurn(input.input.coreDb!, scope);
+  if (!admission) throw mcpDeniedError();
+  const scheduled = scheduledWorkerPrincipal(
+    input.workspaceDb,
+    admission,
+    input.environmentPackage.agent.agentId
+  );
+  if (scheduled && context) throw mcpDeniedError();
+  const responsibleHumanId =
+    scheduled?.responsibleHumanId ?? context?.responsibleUserId ?? initiatingHumanId;
   const thread = input.input.store.getThread(scope.workspaceId, scope.threadId);
   const ancestorThreadIds = readThreadPolicyAncestors(input.input.store, thread);
   const resourcePolicy = readCurrentWorkspacePolicy({
@@ -2830,10 +2842,13 @@ function currentMcpPolicyAuthority(
     policy: input.input.store.getWorkspaceResourceAccess(scope.workspaceId),
   });
   const subject = {
-    principal: context
-      ? { kind: 'agent' as const, id: context.agentId }
-      : { kind: 'human' as const, id: initiatingHumanId },
-    onBehalfOf: context?.goalId === null ? context.responsibleUserId : null,
+    principal:
+      scheduled?.principal ??
+      (context
+        ? { kind: 'agent' as const, id: context.agentId }
+        : { kind: 'human' as const, id: initiatingHumanId }),
+    onBehalfOf:
+      scheduled?.onBehalfOf ?? (context?.goalId === null ? context.responsibleUserId : null),
     actor: {
       kind: 'agent' as const,
       id: input.environmentPackage.agent.agentId,
@@ -2843,8 +2858,6 @@ function currentMcpPolicyAuthority(
     credentialKind: 'worker-package' as const,
     responsibleHumanId,
   };
-  const admission = findSchedulerAdmissionForTurn(input.input.coreDb!, scope);
-  if (!admission) throw mcpDeniedError();
   const token =
     admission.credentialRef?.kind === 'token'
       ? getOpenKitAccessTokenRecord(input.input.coreDb!, admission.credentialRef.id)

@@ -536,7 +536,6 @@ export interface TerminalTurnPublication {
  */
 export type CommandRequestName =
   | 'task.steer'
-  | 'scheduler.external-trigger.admit'
   | 'knowledge.tell'
   | 'knowledge.maintain'
   | 'knowledge.server.maintain'
@@ -646,7 +645,6 @@ export type CommandRequestName =
  * Resource kind returned by an idempotent command.
  */
 export type CommandRequestResponseKind =
-  | 'scheduler_entry'
   | 'catalog_mcp'
   | 'vault_reference'
   | 'vault_grant'

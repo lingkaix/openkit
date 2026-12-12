@@ -435,10 +435,10 @@ export async function admitOperation(
           switch (definition.scope.childOwner) {
             case 'automation': {
               resolvedLineage =
-                readAutomationOperationLineage(
+                (await readAutomationOperationLineage(
                   dependencies.automationStore,
                   selector(input, definition.scope.childField)
-                ) ?? undefined;
+                )) ?? undefined;
               if (!resolvedLineage) throw denied();
               workspaceId = resolvedLineage.workspaceId;
               break;

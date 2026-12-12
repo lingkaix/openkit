@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { lstat } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
 import { WORKSPACE_RESOURCE_POLICY_FEATURE } from '@openkit/config-schema';
 import {
   allocateEntityId,
@@ -83,6 +84,8 @@ import {
 import { workspaceDbPath } from './fs-layout.js';
 import { prepareRetainedProductJson } from './immutable-content.js';
 import {
+  exportRecurringPortableHistory,
+  pauseRestoredSchedules,
   RECURRING_PORTABLE_PATHS,
   readRecurringPortableFiles,
 } from './recurring-portable-history.js';
@@ -361,15 +364,8 @@ export async function prepareControlRecoveryCleanup(
         turns,
       }
     );
-    const directory = join(root, 'imports');
-    ensureCanonicalDirectory(directory);
-    const staged = join(directory, `.recovery-${randomUUID()}.tmp`);
-    await publishDurableFile({
-      destinationPath: staged,
-      bytes: JSON.stringify(history),
-      mode: 0o600,
-    });
-    await publishCanonicalPathAsync(staged, join(directory, 'recurrence-history.json'));
+    if (!isDeepStrictEqual(history, exportRecurringPortableHistory(db.sqlite, db.workspaceId)))
+      throw new ControlProductPreconditionError();
   }
   if (input.action !== 'workspace.move-in' && !input.preparation.restricted) return;
   const configPath = join(root, 'config/workspace.jsonc');
@@ -451,6 +447,7 @@ export function applyControlRecoveryCleanup(
     );
     remapControlThreadOwners(db, pairs);
   }
+  pauseRestoredSchedules(db);
   recoverRunningCapabilityCalls({ workspaceDb: db });
   const captures = db.sqlite
     .prepare("SELECT capture_id FROM workspace_capture_records WHERE state='active'")

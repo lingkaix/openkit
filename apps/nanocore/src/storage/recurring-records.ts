@@ -1,5 +1,7 @@
-import type { AutomationRecord } from '@openkit/app-api-schemas';
 import { deriveEntityId, readRetainedV1 } from '@openkit/protocol';
+import { sha256Hex } from '@openkit/protocol/digest';
+import { sql } from 'drizzle-orm';
+import { drizzle } from 'drizzle-orm/better-sqlite3';
 import type { z } from 'zod';
 import { uuidv5 } from '../generative-kernel/uuid.js';
 import {
@@ -7,14 +9,13 @@ import {
   validateRecurringRangeCoverage,
 } from '../lib/recurring-cadence.js';
 import {
-  type CreateSchedulerAdmissionEntryInput,
-  requireSchedulerAdmissionEntry,
+  type CoreSchedulerQueueEntry,
   schedulerAdmissionInputHash,
+  schedulerQueueKey,
 } from '../scheduler-records.js';
-import type { WorkInputRef } from './control-kernel-port.js';
-import type { CoreDb } from './db.js';
+
+import type { WorkspaceDb } from './lifecycle-commit-p03.js';
 import {
-  type StoredRecurringAttemptCodeV1Schema,
   StoredRecurringExpiredRangeV1Schema,
   StoredRecurringOccurrenceV1Schema,
   StoredRecurringScheduleV1Schema,
@@ -23,11 +24,7 @@ import {
 /** Fixed admission deadline measured from the original nominal instant. */
 export const RECURRING_DEADLINE_MS = 600_000;
 
-export { RecurringAdmissionPayloadSchema } from './control-store-admission-codecs.js';
-
-import type { RecurringAdmissionPayloadSchema } from './control-store-admission-codecs.js';
-
-/** Fixed native occurrence payload before exact identity and attempt-sequence checks. */
+/** Fixed occurrence payload before checking original keys and input bytes. */
 export const RecurringOccurrenceSchema = StoredRecurringOccurrenceV1Schema;
 /** Fixed native range plus its unchanged exact coverage predicates. */
 export const ExpiredOccurrenceRangeSchema = StoredRecurringExpiredRangeV1Schema.superRefine(
@@ -44,114 +41,121 @@ export const ExpiredOccurrenceRangeSchema = StoredRecurringExpiredRangeV1Schema.
     }
   }
 );
-/** Frozen scheduler request, including complete root selection. */
-export type RecurringAdmissionPayload = z.infer<typeof RecurringAdmissionPayloadSchema>;
+export type Schedule = z.infer<typeof StoredRecurringScheduleV1Schema>;
 /** Individual durable occurrence. */
 export type RecurringOccurrence = z.infer<typeof RecurringOccurrenceSchema>;
 /** Bounded missed-history record. */
 export type ExpiredOccurrenceRange = z.infer<typeof ExpiredOccurrenceRangeSchema>;
-/** Bounded pre-admission result; no worker or external-effect handle is accepted. */
-export type RecurringPreparation =
-  | { readonly kind: 'ready'; readonly payload: RecurringAdmissionPayload }
-  | {
-      readonly kind: 'failure';
-      readonly code: Exclude<z.infer<typeof StoredRecurringAttemptCodeV1Schema>, 'accepted'>;
-      readonly payload?: RecurringAdmissionPayload;
-    }
-  | { readonly kind: 'recovery_required' };
-
 /** Stable request UUID in the existing RFC URL namespace over the canonical schedule/instant pair. */
 export function recurringRequestId(scheduleId: string, scheduledAt: string): string {
   return uuidv5(JSON.stringify([scheduleId, scheduledAt]));
 }
 
-/** Enforces identity, deadline and attempt bounds before trigger history can authorize effects. */
-export function readRecurringOccurrence(json: string): RecurringOccurrence {
-  const record = RecurringOccurrenceSchema.parse(JSON.parse(json));
-  if (
-    record.id !== deriveEntityId('occ', [record.scheduleId, record.scheduledAt]) ||
-    record.requestId !== recurringRequestId(record.scheduleId, record.scheduledAt) ||
-    record.snapshot.actor.id !== record.scheduleId ||
-    (record.inputRef !== undefined &&
-      (record.inputRef.owner.workspaceId !== record.workspaceId ||
-        record.inputRef.inputId !==
-          deriveEntityId('it', ['task-user', recurringTurnId(record)]))) ||
-    (record.state === 'admission-accepted' && (!record.inputRef || !record.resolvedPayload)) ||
-    (record.snapshot.monthlyUtc !== undefined &&
-      !recurringNominalMatches(
-        { monthlyUtc: record.snapshot.monthlyUtc },
-        Date.parse(record.scheduledAt)
-      )) ||
-    Date.parse(record.deadline) !== Date.parse(record.scheduledAt) + RECURRING_DEADLINE_MS ||
-    record.attempts.some((attempt, index) => attempt.number !== index + 1) ||
-    (record.publicationDeferred !== undefined &&
-      (record.state !== 'admission-accepted' || !record.queueEntryId || !record.turnId))
-  )
-    throw new Error('RecurringOccurrence violates its durable identity or attempt contract.');
-  return record;
-}
-
-/** Resolves the original recurring Turn without consulting current definition state. */
-function recurringTurnId(occurrence: RecurringOccurrence) {
-  return deriveEntityId('tu', ['recurring', occurrence.scheduleId, occurrence.scheduledAt]);
-}
-
-/** Builds the one exact queue primitive input for admission and later native tuple verification. */
-export function recurringSchedulerAdmissionInput(
-  occurrence: RecurringOccurrence,
-  payload: RecurringAdmissionPayload,
-  inputRef: WorkInputRef,
-  timestamp: string
-): CreateSchedulerAdmissionEntryInput {
-  const { reasoningEffort, requiredFeatures: _requiredFeatures, ...resolved } = payload;
+export function occurrenceIdentity(
+  scheduleId: string,
+  scheduledAt: string,
+  source: RecurringOccurrence['source'],
+  generation: number,
+  workspaceId: string,
+  threadId: string,
+  actor: RecurringOccurrence['snapshot']['actor']
+) {
+  const identity =
+    source.kind === 'event' ? [scheduleId, 'event', source.eventKey] : [scheduleId, scheduledAt];
+  const requestId =
+    source.kind === 'slot'
+      ? recurringRequestId(scheduleId, scheduledAt)
+      : uuidv5(JSON.stringify(identity));
+  const turnId = deriveEntityId('tu', ['recurring', generation, ...identity]);
   return {
-    ...resolved,
-    ...(reasoningEffort === undefined ? {} : { reasoningEffort }),
-    queueEntryId: occurrence.requestId,
-    requestId: occurrence.requestId,
-    workspaceId: occurrence.workspaceId,
-    threadId: occurrence.snapshot.threadId,
-    turnId: recurringTurnId(occurrence),
-    inputRef,
-    triggerActor: occurrence.snapshot.actor,
-    now: () => timestamp,
+    id: deriveEntityId('occ', identity),
+    requestId,
+    turnId,
+    queueEntryId: schedulerQueueKey(actor, workspaceId, threadId, requestId, turnId),
   };
 }
 
-/** Reads exact accepted producer authority before scheduler boot or dispatch without assembling a mutation owner. */
-export function findAcceptedRecurringOccurrenceForQueue(
-  coreDb: CoreDb,
-  queueEntryId: string
-): RecurringOccurrence | null {
-  const row = coreDb.sqlite
-    .prepare(`SELECT schema_version AS schemaVersion, record_json FROM recurring_occurrences
-    WHERE queue_entry_id = ? AND state = 'admission-accepted'`)
-    .get(queueEntryId) as { schemaVersion: unknown; record_json: string } | undefined;
-  if (!row) return null;
-  const occurrence = readRetainedV1(row, () => readRecurringOccurrence(row.record_json));
-  if (!occurrence.resolvedPayload || !occurrence.inputRef)
-    throw new Error('Accepted RecurringOccurrence has no exact admission payload and input.');
-  const request = recurringSchedulerAdmissionInput(
-    occurrence,
-    occurrence.resolvedPayload,
-    occurrence.inputRef,
-    occurrence.createdAt
+export function readRecurringOccurrence(json: string): RecurringOccurrence {
+  const r = RecurringOccurrenceSchema.parse(JSON.parse(json));
+  const expected = occurrenceIdentity(
+    r.scheduleId,
+    r.scheduledAt,
+    r.source,
+    r.generation,
+    r.workspaceId,
+    r.snapshot.threadId,
+    r.snapshot.actor
   );
-  const entry = requireSchedulerAdmissionEntry(coreDb, queueEntryId);
-  const expectedHash = schedulerAdmissionInputHash(request);
   if (
-    queueEntryId !== request.queueEntryId ||
-    occurrence.queueEntryId !== queueEntryId ||
-    occurrence.turnId !== request.turnId ||
-    entry.inputHash !== expectedHash ||
-    schedulerAdmissionInputHash(entry) !== expectedHash
+    r.snapshot.actor.id !== r.scheduleId ||
+    r.id !== expected.id ||
+    r.requestId !== expected.requestId ||
+    r.turnId !== expected.turnId ||
+    r.queueEntryId !== expected.queueEntryId ||
+    r.inputDigest !== sha256Hex(r.snapshot.prompt)
   )
-    throw new Error('Accepted RecurringOccurrence contradicts its scheduler admission.');
-  return occurrence;
+    throw new Error('Inconsistent occurrence identity.');
+  return r;
+}
+
+export function matchesOccurrence(r: RecurringOccurrence, e: CoreSchedulerQueueEntry) {
+  return (
+    r.queueEntryId === e.queueEntryId &&
+    r.requestId === e.requestId &&
+    r.turnId === e.turnId &&
+    r.workspaceId === e.workspaceId &&
+    r.snapshot.threadId === e.threadId &&
+    (r.snapshot.agentId === undefined || r.snapshot.agentId === e.requestedAgentId) &&
+    (r.snapshot.modelId ?? null) === e.modelId &&
+    (r.snapshot.profileId ?? null) === e.profileRef &&
+    r.inputDigest === e.inputRef.digest &&
+    e.inputRef.inputId === deriveEntityId('it', ['task-user', r.turnId]) &&
+    e.triggerActor.kind === 'automation' &&
+    e.triggerActor.id === r.scheduleId &&
+    e.triggerActor.responsibleUserId === r.snapshot.actor.responsibleUserId &&
+    schedulerAdmissionInputHash(e) === e.inputHash
+  );
+}
+
+type Owner = Pick<WorkspaceDb, 'sqlite' | 'workspaceId'>;
+type Row = { schemaVersion: number; record_json: string };
+export function findRecurringAutomationFromDb(db: Owner, id: string) {
+  const row = drizzle(db.sqlite).get<Row>(
+    sql`SELECT schema_version AS schemaVersion,record_json FROM recurring_schedules WHERE id=${id} AND workspace_id=${db.workspaceId}`
+  );
+  return row ? readRetainedV1(row, () => readRecurringSchedule(row.record_json)) : null;
+}
+export function findOccurrence(
+  db: Owner,
+  key: { queueEntryId: string } | { scheduleId: string; eventKey: string }
+) {
+  const where =
+    'queueEntryId' in key
+      ? sql`queue_entry_id=${key.queueEntryId}`
+      : sql`schedule_id=${key.scheduleId} AND occurrence_key=${JSON.stringify(['event', key.eventKey])}`;
+  const row = drizzle(db.sqlite).get<Row>(
+    sql`SELECT schema_version AS schemaVersion,record_json FROM recurring_occurrences WHERE ${where}`
+  );
+  if (!row) return null;
+  const r = readRetainedV1(row, () => readRecurringOccurrence(row.record_json));
+  if (
+    r.workspaceId !== db.workspaceId ||
+    ('eventKey' in key &&
+      (r.source.kind !== 'event' ||
+        key.eventKey !== r.source.eventKey ||
+        r.scheduleId !== key.scheduleId))
+  )
+    throw new Error('Occurrence scope mismatch.');
+  return r;
+}
+
+export function acceptedOccurrence(db: Owner, entry: CoreSchedulerQueueEntry) {
+  const r = findOccurrence(db, entry);
+  return r?.outcome?.kind === 'accepted' && matchesOccurrence(r, entry) ? r : null;
 }
 
 /** Retained descriptive additions are ignored; unsupported required semantics fail closed. */
-export function readRecurringSchedule(json: string): AutomationRecord {
+export function readRecurringSchedule(json: string): Schedule {
   const value = JSON.parse(json);
   if (
     value.requiredFeatures !== undefined &&
@@ -161,6 +165,9 @@ export function readRecurringSchedule(json: string): AutomationRecord {
   const { requiredFeatures: _requiredFeatures, ...record } =
     StoredRecurringScheduleV1Schema.parse(value);
   if (
+    (record.status === 'active'
+      ? record.authorization?.revision !== record.revision
+      : record.authorization !== null) ||
     record.actor.id !== record.id ||
     record.actor.responsibleUserId !== record.responsibleUserId ||
     (record.monthlyUtc !== undefined &&
@@ -169,31 +176,4 @@ export function readRecurringSchedule(json: string): AutomationRecord {
   )
     throw new Error('RecurringSchedule has contradictory automation identity.');
   return record;
-}
-
-/** SQL owned by recurring records and used inside either Core terminal deletion transaction. */
-const deleteWorkspaceRecurringOccurrencesSql =
-  'DELETE FROM recurring_occurrences WHERE workspace_id = ?';
-const deleteWorkspaceRecurringRangesSql =
-  'DELETE FROM recurring_expired_ranges WHERE workspace_id = ?';
-const deleteWorkspaceRecurringSchedulesSql =
-  'DELETE FROM recurring_schedules WHERE workspace_id = ?';
-
-/** Removes the exact recurring children, or supplies their writes to the covering Core batch. */
-export function deleteWorkspaceRecurringChildren(
-  db: CoreDb | undefined,
-  workspaceId: string
-): { mode: 'run'; sql: string; parameters: [string] }[] {
-  if (db) {
-    if (!db.sqlite.inTransaction)
-      throw new Error('Recurring cleanup requires the owning Core transaction.');
-    db.sqlite.prepare(deleteWorkspaceRecurringOccurrencesSql).run(workspaceId);
-    db.sqlite.prepare(deleteWorkspaceRecurringRangesSql).run(workspaceId);
-    db.sqlite.prepare(deleteWorkspaceRecurringSchedulesSql).run(workspaceId);
-  }
-  return [
-    { mode: 'run', sql: deleteWorkspaceRecurringOccurrencesSql, parameters: [workspaceId] },
-    { mode: 'run', sql: deleteWorkspaceRecurringRangesSql, parameters: [workspaceId] },
-    { mode: 'run', sql: deleteWorkspaceRecurringSchedulesSql, parameters: [workspaceId] },
-  ];
 }

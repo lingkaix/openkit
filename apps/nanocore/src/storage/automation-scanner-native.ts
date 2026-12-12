@@ -1,175 +1,205 @@
-import { isDeepStrictEqual } from 'node:util';
-import { readRetainedV1 } from '@openkit/protocol';
-import { sha256Hex } from '@openkit/protocol/digest';
-import { recurringPrefixThrough } from '../lib/recurring-cadence.js';
+import { deriveEntityId, readRetainedV1 } from '@openkit/protocol';
+import { sql } from 'drizzle-orm';
+import { isWorkspaceOperationAuthorized } from '../auth/operation-authorizer.js';
 import {
   accountRecurringExpiredPrefix,
   advanceRecurringSchedule,
+  applyAutomationDefinitionInDb,
+  fire,
   newRecurringOccurrence,
 } from './automation-definition-native.js';
 import {
-  type AutomationScanPlan,
-  AutomationScanPlanSchema,
   type ControlAutomationScanner,
   type ControlAutomationScannerResult,
+  ControlAutomationScannerSchema,
 } from './automation-scanner-codecs.js';
-import { selectAutomationScan } from './automation-scanner-selection.js';
+import { presentControlFacts } from './control-store-input.js';
 import { ControlProductPreconditionError } from './control-store-product-records.js';
-import type { CoreDb } from './db.js';
+import { readWorkspaceLifecycleAtRoot } from './control-store-worker-client.js';
+import { isActiveWorkspaceGeneration } from './fs-layout.js';
+import type { WorkspaceDb } from './lifecycle-commit-p03.js';
 import {
+  ExpiredOccurrenceRangeSchema,
+  findOccurrence,
   findRecurringAutomationFromDb,
-  finishRecurringOccurrenceInDb,
-  writeRecurringOccurrenceInDb,
-} from './recurring-attempt-native.js';
-import {
   RECURRING_DEADLINE_MS,
   readRecurringOccurrence,
   readRecurringSchedule,
 } from './recurring-records.js';
-import { StoredAutomationCadenceV1Schema } from './recurring-retained-v1.js';
+import { readWorkspaceQueueInput } from './workspace-queue-inputs.js';
 
-type Row = { schemaVersion: unknown; record_json: string };
-const digest = (row: Row) => sha256Hex(JSON.stringify([row.schemaVersion, row.record_json]));
-/** Selects the original bounded read set on the physical owner, without DML or Main callbacks. */
-function readScanPlan(db: CoreDb, timestamp: string): AutomationScanPlan {
-  // MOVE of the original connection-local deterministic function; there is no new durable state.
-  db.sqlite.function(
-    'recurring_live_frontier',
-    { deterministic: true },
-    (schemaVersion: unknown, recordJson: unknown, first: unknown, through: unknown) =>
-      readRetainedV1({ schemaVersion }, () => {
-        if (
-          typeof recordJson !== 'string' ||
-          typeof first !== 'number' ||
-          typeof through !== 'number'
-        )
-          throw new Error('Recurring scan has invalid required timing values.');
-        const cadence = StoredAutomationCadenceV1Schema.parse(JSON.parse(recordJson));
-        const coverage = recurringPrefixThrough(cadence, first, through);
-        return coverage ? coverage.next : first;
-      })
-  );
-  const now = Date.parse(timestamp);
-  const occurrence = (row: Row) => {
-    const record = readRetainedV1(row, () => readRecurringOccurrence(row.record_json));
-    return {
-      id: record.id,
-      workspaceId: record.workspaceId,
-      scheduleId: record.scheduleId,
-      scheduledAt: record.scheduledAt,
-      rowDigest: digest(row),
-    };
-  };
-  const schedule = (row: Row) => {
-    const record = readRetainedV1(row, () => readRecurringSchedule(row.record_json));
-    return {
-      id: record.id,
-      workspaceId: record.workspaceId,
-      revision: record.revision,
-      nextScheduledAt: record.nextScheduledAt,
-      ...StoredAutomationCadenceV1Schema.parse(record),
-      rowDigest: digest(row),
-    };
-  };
-  const pending = (
-    db.sqlite
-      .prepare(`SELECT occurrence.schema_version AS schemaVersion,occurrence.record_json FROM recurring_occurrences occurrence
-    JOIN recurring_schedules schedule ON schedule.id=occurrence.schedule_id WHERE occurrence.state='pending' AND occurrence.deadline>? AND occurrence.scheduled_at<=?
-    AND schedule.status='active' ORDER BY occurrence.deadline,occurrence.id LIMIT ?`)
-      .all(now, now, 128) as Row[]
-  ).map(occurrence);
-  const due = (
-    db.sqlite
-      .prepare(`SELECT schema_version AS schemaVersion,record_json FROM recurring_schedules WHERE status='active' AND next_scheduled_at<=?
-    ORDER BY recurring_live_frontier(schema_version,record_json,next_scheduled_at,?),id LIMIT ?`)
-      .all(now, now - RECURRING_DEADLINE_MS, 128) as Row[]
-  ).map(schedule);
-  const stale = (
-    db.sqlite
-      .prepare(
-        `SELECT schema_version AS schemaVersion,record_json FROM recurring_occurrences WHERE state='pending' AND deadline<=? ORDER BY deadline,id LIMIT ?`
-      )
-      .all(now, 128) as Row[]
-  ).map(occurrence);
-  const expired = (
-    db.sqlite
-      .prepare(
-        `SELECT schema_version AS schemaVersion,record_json FROM recurring_schedules WHERE status='active' AND next_scheduled_at<=? ORDER BY next_scheduled_at,id LIMIT ?`
-      )
-      .all(now - RECURRING_DEADLINE_MS, 128) as Row[]
-  ).map(schedule);
-  const pendingSchedules = [...new Set(pending.map((row) => row.scheduleId))].map((id) => {
-    const row = db.sqlite
-      .prepare(
-        'SELECT schema_version AS schemaVersion,record_json FROM recurring_schedules WHERE id=?'
-      )
-      .get(id) as Row | undefined;
-    if (!row) throw new ControlProductPreconditionError();
-    return schedule(row);
-  });
-  return AutomationScanPlanSchema.parse({ pending, due, stale, expired, pendingSchedules });
-}
-/** Revalidates exact original selected rows before the one original publication tuple. */
+type Row = { schemaVersion: number; record_json: string };
+const schedule = (row: Row) => readRetainedV1(row, () => readRecurringSchedule(row.record_json));
+const occurrence = (row: Row) =>
+  readRetainedV1(row, () => readRecurringOccurrence(row.record_json));
+
+/** All decisions use the selected Workspace writer's own transaction. */
 export function applyAutomationScannerInDb(
-  db: CoreDb,
-  input: ControlAutomationScanner
+  db: WorkspaceDb,
+  raw: ControlAutomationScanner,
+  core?: Parameters<typeof isWorkspaceOperationAuthorized>[0]
 ): ControlAutomationScannerResult {
-  const current = readScanPlan(db, input.timestamp);
-  if (input.action === 'plan') return { kind: 'plan', plan: current };
-  if (!isDeepStrictEqual(current, input.expected)) throw new ControlProductPreconditionError();
-  const known = new Set(
-    [...current.pending, ...current.due, ...current.stale, ...current.expired].map(
-      (record) => record.workspaceId
-    )
-  );
+  const input = ControlAutomationScannerSchema.parse(raw);
+  const { generation } = readWorkspaceLifecycleAtRoot(db.dataRoot, db.workspaceId) ?? {};
   if (
-    input.workspaceIds.some((id) => !known.has(id)) ||
-    new Set(input.workspaceIds).size !== input.workspaceIds.length
+    !db.sqlite.inTransaction ||
+    !generation ||
+    !isActiveWorkspaceGeneration(db.dataRoot, db.workspaceId, db.sqlite.name)
   )
     throw new ControlProductPreconditionError();
-  const selection = selectAutomationScan(current, input.timestamp, input.workspaceIds);
-  const now = Date.parse(input.timestamp);
-  const requireSchedule = (id: string) => {
-    const schedule = findRecurringAutomationFromDb(db, id);
-    if (!schedule) throw new ControlProductPreconditionError();
-    return schedule;
-  };
-  const occurrences = selection.selected.map((candidate) => {
-    if (candidate.occurrenceId) {
-      const row = db.sqlite
-        .prepare(
-          'SELECT schema_version AS schemaVersion,record_json FROM recurring_occurrences WHERE id=?'
-        )
-        .get(candidate.occurrenceId) as Row | undefined;
-      if (!row) throw new ControlProductPreconditionError();
-      return readRetainedV1(row, () => readRecurringOccurrence(row.record_json));
+  const pending = sql`outcome IS NULL AND kind <> 'range' AND json_extract(record_json,'$.generation')=${generation}`;
+  switch (input.action) {
+    case 'lineage':
+      return {
+        kind: 'lineage',
+        ownerUserId:
+          db.db.get<{ owner: string }>(
+            sql`SELECT responsible_user_id AS owner FROM recurring_schedules WHERE id=${input.id} AND workspace_id=${db.workspaceId}`
+          )?.owner ?? null,
+      };
+    case 'get':
+      return { kind: 'schedule', record: findRecurringAutomationFromDb(db, input.id) };
+    case 'list':
+      return {
+        kind: 'list',
+        items: db.db
+          .all<Row>(
+            sql`SELECT schema_version AS schemaVersion,record_json FROM recurring_schedules WHERE workspace_id=${db.workspaceId} ORDER BY id`
+          )
+          .map(schedule),
+      };
+    case 'history': {
+      // The API cursor is a nominal instant. Events can share that instant and are
+      // retained in the portable history, outside the cadence projection.
+      const rows = db.db.all<Row & { kind: string; scheduled_at: number }>(
+        sql`SELECT schema_version AS schemaVersion,record_json,kind,scheduled_at FROM recurring_occurrences WHERE schedule_id=${input.id} AND kind <> 'event' AND scheduled_at<${input.before ? Date.parse(input.before) : Number.MAX_SAFE_INTEGER} ORDER BY scheduled_at DESC LIMIT ${input.limit + 1}`
+      );
+      return {
+        kind: 'history',
+        items: rows.slice(0, input.limit).map((row) =>
+          row.kind === 'range'
+            ? {
+                kind: 'expired-range',
+                record: readRetainedV1(row, () =>
+                  ExpiredOccurrenceRangeSchema.parse(JSON.parse(row.record_json))
+                ),
+              }
+            : { kind: 'occurrence', record: occurrence(row) }
+        ),
+        nextBefore:
+          rows.length > input.limit
+            ? new Date(rows[input.limit - 1]!.scheduled_at).toISOString()
+            : null,
+      };
     }
-    const schedule = accountRecurringExpiredPrefix(
-      db,
-      requireSchedule(candidate.scheduleId),
-      now,
-      input.timestamp
-    );
-    const occurrence = newRecurringOccurrence(schedule, candidate.at, input.timestamp);
-    writeRecurringOccurrenceInDb(db, occurrence, true);
-    advanceRecurringSchedule(db, schedule, candidate.at);
-    return occurrence;
-  });
-  for (const id of selection.stale) {
-    const row = db.sqlite
-      .prepare(
-        'SELECT schema_version AS schemaVersion,record_json FROM recurring_occurrences WHERE id=?'
+    case 'definition': {
+      if (input.actor) {
+        if (
+          !core ||
+          input.actor.userId !== input.userId ||
+          !isWorkspaceOperationAuthorized(core, presentControlFacts(input.actor), db.workspaceId, {
+            mutating: true,
+            policyOperation: 'workspace.configure',
+          })
+        )
+          return { kind: 'denied', message: 'Workspace admission denied.' };
+      }
+      const { mutation, userId, timestamp } = input;
+      if (mutation.action === 'create' && mutation.input.workspaceId !== db.workspaceId)
+        throw new ControlProductPreconditionError();
+      return {
+        kind: 'schedule',
+        record: applyAutomationDefinitionInDb(db, userId, mutation, timestamp),
+      };
+    }
+    case 'wake':
+      return {
+        kind: 'wake',
+        at: db.db.get<{ at: number | null }>(
+          sql`SELECT CASE WHEN EXISTS(SELECT 1 FROM recurring_occurrences WHERE ${pending}) THEN 0 ELSE (SELECT min(next_scheduled_at) FROM recurring_schedules WHERE status='active') END AS at`
+        )!.at,
+      };
+    case 'scan': {
+      const now = Date.parse(input.timestamp);
+      const occurrences = db.db
+        .all<Row>(
+          sql`SELECT schema_version AS schemaVersion,record_json FROM recurring_occurrences WHERE ${pending} ORDER BY scheduled_at,id LIMIT 64`
+        )
+        .map(occurrence);
+      for (const r of occurrences) {
+        const staged = readWorkspaceQueueInput(
+          db.dataRoot,
+          { workspaceId: r.workspaceId, threadId: r.snapshot.threadId, turnId: r.turnId },
+          {
+            inputId: deriveEntityId('it', ['task-user', r.turnId]),
+            owner: { kind: 'workspace', workspaceId: r.workspaceId },
+            digest: r.inputDigest,
+          },
+          db
+        );
+        if (staged?.originalInvocationId !== r.requestId || staged.text !== r.snapshot.prompt)
+          throw new ControlProductPreconditionError();
+      }
+      const due = db.db.all<Row>(
+        sql`SELECT schema_version AS schemaVersion,record_json FROM recurring_schedules WHERE status='active' AND next_scheduled_at<=${now} ORDER BY next_scheduled_at,id LIMIT 64`
+      );
+      for (const row of due) {
+        const current = schedule(row);
+        if (current.workspaceId !== db.workspaceId || current.status !== 'active')
+          throw new ControlProductPreconditionError();
+        const next = accountRecurringExpiredPrefix(
+          db,
+          current,
+          now - RECURRING_DEADLINE_MS,
+          input.timestamp
+        );
+        if (!next.nextScheduledAt || Date.parse(next.nextScheduledAt) > now) continue;
+        occurrences.push(fire(db, newRecurringOccurrence(next, generation, input.timestamp)));
+        advanceRecurringSchedule(db, next, Date.parse(next.nextScheduledAt));
+      }
+      return { kind: 'scan', occurrences };
+    }
+    case 'duplicate':
+    case 'find':
+      return { kind: 'occurrence', record: findOccurrence(db, input) };
+    case 'event': {
+      const duplicate = findOccurrence(db, {
+        scheduleId: input.scheduleId,
+        eventKey: input.eventKey,
+      });
+      if (duplicate) return { kind: 'occurrence', record: duplicate };
+      const poll = findOccurrence(db, { queueEntryId: input.queueEntryId });
+      const current = findRecurringAutomationFromDb(db, input.scheduleId);
+      if (
+        !poll ||
+        poll.source.kind !== 'slot' ||
+        poll.outcome?.kind !== 'accepted' ||
+        poll.generation !== generation ||
+        poll.turnId !== input.sourceTurnId ||
+        poll.scheduleId !== input.scheduleId ||
+        current?.status !== 'active' ||
+        poll.definitionRevision !== current.revision ||
+        poll.initiatedBy !== current.authorization?.userId
       )
-      .get(id) as Row | undefined;
-    if (!row) throw new ControlProductPreconditionError();
-    finishRecurringOccurrenceInDb(
-      db,
-      readRetainedV1(row, () => readRecurringOccurrence(row.record_json)),
-      'expired',
-      input.timestamp
-    );
+        return { kind: 'denied', message: 'Poll authority changed.' };
+      return {
+        kind: 'occurrence',
+        record: fire(db, newRecurringOccurrence(current, generation, input.timestamp, input)),
+      };
+    }
+    case 'outcome': {
+      const r = findOccurrence(db, input);
+      if (!r || r.generation !== generation) throw new ControlProductPreconditionError();
+      if (!r.outcome) {
+        r.outcome = input.outcome;
+        if (
+          db.db.run(
+            sql`UPDATE recurring_occurrences SET record_json=${JSON.stringify(r)} WHERE queue_entry_id=${input.queueEntryId} AND outcome IS NULL`
+          ).changes !== 1
+        )
+          throw new ControlProductPreconditionError();
+      }
+      return { kind: 'occurrence', record: r };
+    }
   }
-  for (const id of selection.expired)
-    accountRecurringExpiredPrefix(db, requireSchedule(id), now, input.timestamp);
-  return { kind: 'published', occurrences };
 }

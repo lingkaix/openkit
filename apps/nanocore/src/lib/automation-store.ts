@@ -1,461 +1,225 @@
-import { resolve } from 'node:path';
 import {
-  type AutomationRecord,
   type CreateAutomationRequest,
   CreateAutomationRequestSchema,
   type UpdateAutomationRequest,
   UpdateAutomationRequestSchema,
 } from '@openkit/app-api-schemas';
-import {
-  allocateEntityId,
-  deriveEntityId,
-  readRetainedV1,
-  writeRetainedV1,
-} from '@openkit/protocol';
-import { sha256Hex } from '@openkit/protocol/digest';
+import { allocateEntityId } from '@openkit/protocol';
 import type { Actor } from '../auth/identity.js';
-import { OperationError } from '../operation-error-core.js';
-import { StoredRecurringQueueInputSchema } from '../runtime/recurring-queue-input.js';
-import { selectAutomationScan } from '../storage/automation-scanner-selection.js';
-import type { WorkInputRef } from '../storage/control-kernel-port.js';
-import { getControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
-import type { CoreDb } from '../storage/db.js';
-import {
-  type ExpiredOccurrenceRange,
-  ExpiredOccurrenceRangeSchema,
-  type RecurringOccurrence,
-  type RecurringPreparation,
-  readRecurringOccurrence,
-  readRecurringSchedule,
-} from '../storage/recurring-records.js';
-import { nativeProductScope } from '../storage/workspace-file-records.js';
-import {
-  findWorkspaceQueueInputRef,
-  readWorkspaceQueueInput,
-} from '../storage/workspace-queue-inputs.js';
-
-const SCAN_LIMIT = 128;
-const DEFINITION_PUBLICATION_WAIT_MS = 3_000;
-const schedulePublicationWaiters = new Map<string, Set<() => void>>();
-
-export {
-  AutomationMutationError,
-  AutomationRecordNotFoundError,
-} from '../storage/control-store-admission-codecs.js';
-
-import { admitCoreScheduler } from '../storage/control-store-admission.js';
+import type {
+  ControlAutomationScanner,
+  ControlAutomationScannerResult,
+} from '../storage/automation-scanner-codecs.js';
 import {
   type AutomationDefinitionMutation,
   AutomationMutationError,
   AutomationRecordNotFoundError,
-  WorkspaceQueueInputRefSchema,
 } from '../storage/control-store-admission-codecs.js';
-import {
-  findRecurringAutomationFromDb,
-  readRecurringOccurrenceFromDb,
-} from '../storage/recurring-attempt-native.js';
+import { getControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
+import type { CoreDb } from '../storage/db.js';
+import type { RecurringOccurrence } from '../storage/recurring-records.js';
+import { nativeProductScope } from '../storage/workspace-file-records.js';
 
-function recurringInputScope(occurrence: RecurringOccurrence) {
-  return {
-    workspaceId: occurrence.workspaceId,
-    threadId: occurrence.snapshot.threadId,
-    turnId: deriveEntityId('tu', ['recurring', occurrence.scheduleId, occurrence.scheduledAt]),
-  };
-}
+export { AutomationMutationError, AutomationRecordNotFoundError };
 
-/** Recovers the first staged resolution when the original occurrence still needs a Core decision. */
-export function findStagedRecurringQueueInput(
-  dataRoot: string,
-  occurrence: RecurringOccurrence
-): {
-  inputRef: WorkInputRef;
-  preparation: Extract<RecurringPreparation, { kind: 'ready' }>;
-} | null {
-  const scope = recurringInputScope(occurrence);
-  const inputRef =
-    occurrence.inputRef ??
-    findWorkspaceQueueInputRef(dataRoot, scope, {
-      inputId: deriveEntityId('it', ['task-user', scope.turnId]),
-      originalInvocationId: occurrence.requestId,
-    });
-  if (!inputRef) return null;
-  const staged = readWorkspaceQueueInput(dataRoot, scope, inputRef);
-  if (!staged || staged.originalInvocationId !== occurrence.requestId)
-    throw new OperationError(
-      'recovery_required',
-      'The staged recurring input is unavailable.',
-      409
-    );
-  const decoded = StoredRecurringQueueInputSchema.parse(JSON.parse(staged.text));
-  if (
-    decoded.occurrenceId !== occurrence.id ||
-    decoded.definitionRevision !== occurrence.definitionRevision ||
-    decoded.text !== occurrence.snapshot.prompt
-  )
-    throw new Error('The staged recurring input contradicts its occurrence.');
-  return { inputRef, preparation: { kind: 'ready', payload: decoded.preparation } };
-}
+type Auth = { readonly actor: Actor; readonly revalidate?: () => Promise<void> };
 
-/** Freezes the exact prompt and preparation at the Workspace before a recurring acceptance. */
-export function stageRecurringQueueInput(
-  dataRoot: string,
-  occurrence: RecurringOccurrence,
-  preparation: Extract<RecurringPreparation, { kind: 'ready' }>
-) {
-  const scope = recurringInputScope(occurrence);
-  const text = JSON.stringify(
-    writeRetainedV1({
-      occurrenceId: occurrence.id,
-      definitionRevision: occurrence.definitionRevision,
-      text: occurrence.snapshot.prompt,
-      preparation: preparation.payload,
-    })
-  );
-  return getControlStoreWorkerClient().stageWorkspaceQueueInput(dataRoot, {
-    ...scope,
-    originalInvocationId: occurrence.requestId,
-    input: {
-      owner: { kind: 'workspace', workspaceId: scope.workspaceId },
-      inputId: deriveEntityId('it', ['task-user', scope.turnId]),
-      digest: sha256Hex(text),
-    },
-    text,
-  });
-}
-
-/** Durable Workspace schedule authority sharing the scheduler's Core SQLite connection. */
+/** The registry selects the owner. Only the selected Workspace reads or writes a schedule. */
 export class AutomationStore {
-  public constructor(
+  private readonly wakes = new Map<string, { generation: number; at: number | null }>();
+  constructor(
     public readonly coreDb: CoreDb,
     private readonly now: () => string = () => new Date().toISOString()
   ) {}
 
-  /** Resolves immutable lineage before current Workspace admission; ownership grants no extra privilege. */
-  public getAutomationLineage(
-    automationId: string
-  ): { workspaceId: string; ownerUserId: string } | null {
-    const schedule = this.findSchedule(automationId);
-    return schedule
-      ? { workspaceId: schedule.workspaceId, ownerUserId: schedule.responsibleUserId }
-      : null;
+  private active() {
+    return this.coreDb.db.query.workspaceRegistry
+      .findMany({
+        columns: { workspaceId: true, activeDbGeneration: true },
+        where: (w, { and, eq }) => and(eq(w.status, 'active'), eq(w.lifecycleState, 'active')),
+      })
+      .sync()
+      .map(({ workspaceId, activeDbGeneration: generation }) => ({ workspaceId, generation }));
   }
-
-  /** Lists every schedule in the already-admitted Workspace set, without substituting its actor. */
-  public listAuthorizedAutomations(workspaceIds: readonly string[]): AutomationRecord[] {
-    if (!workspaceIds.length) return [];
-    return this.readSchedules(
-      `workspace_id IN (${workspaceIds.map(() => '?').join(',')})`,
-      ...workspaceIds
-    );
-  }
-
-  /** Reads the definition, including a retained deleted identity tombstone. */
-  public getAutomation(automationId: string): AutomationRecord {
-    const record = this.findSchedule(automationId);
-    if (!record) throw new AutomationRecordNotFoundError(`Automation not found: ${automationId}`);
-    return record;
-  }
-
-  /** Orders definition changes and deferred publication for this schedule in the Data Root owner. */
-  public async withSchedulePublication<T>(
-    id: string,
-    publish: () => Promise<T>,
-    waitMs?: number
-  ): Promise<T> {
-    const key = JSON.stringify([resolve(this.coreDb.dataRoot), id]);
-    const previous = schedulePublicationWaiters.get(key);
-    const waiters = previous ?? new Set<() => void>();
-    if (previous) {
-      await new Promise<void>((resolve, reject) => {
-        const grant = () => {
-          clearTimeout(timeout);
-          resolve();
-        };
-        const timeout =
-          waitMs === undefined
-            ? undefined
-            : setTimeout(() => {
-                if (!waiters.delete(grant)) return;
-                reject(
-                  new OperationError(
-                    'schedule_publication_in_progress',
-                    'The schedule is busy publishing a change. Retry the definition change.',
-                    409,
-                    { details: { retryable: true } }
-                  )
-                );
-              }, waitMs);
-        waiters.add(grant);
-      });
-    } else {
-      schedulePublicationWaiters.set(key, waiters);
-    }
-    try {
-      return await publish();
-    } finally {
-      const next = waiters.values().next().value;
-      if (next) {
-        waiters.delete(next);
-        next();
-      } else {
-        schedulePublicationWaiters.delete(key);
-      }
-    }
-  }
-
-  /** Creates the exact paused definition through the existing native Core publisher. */
-  public async createAutomation(
-    userId: string,
-    value: CreateAutomationRequest,
-    authorization?: { readonly actor: Actor; readonly revalidate?: () => Promise<void> }
-  ): Promise<AutomationRecord> {
-    const input = CreateAutomationRequestSchema.strict().parse(value);
-    const result = await this.publishDefinition(
-      userId,
-      input.workspaceId,
-      { action: 'create', id: allocateEntityId('auto'), input },
-      authorization
-    );
-    if (!result) throw new Error('Native definition create returned no record.');
-    return result;
-  }
-
-  /** Publishes revision-protected edits and their complete old-cadence history tuple. */
-  public async updateAutomation(
-    userId: string,
-    automationId: string,
-    value: UpdateAutomationRequest,
-    authorization?: { readonly actor: Actor; readonly revalidate?: () => Promise<void> }
-  ): Promise<AutomationRecord> {
-    const input = UpdateAutomationRequestSchema.strict().parse(value);
-    const result = await this.withSchedulePublication(
-      automationId,
-      () =>
-        this.publishDefinition(
-          userId,
-          this.getAutomation(automationId).workspaceId,
-          { action: 'update', id: automationId, input },
-          authorization
-        ),
-      DEFINITION_PUBLICATION_WAIT_MS
-    );
-    if (!result) throw new Error('Native definition update returned no record.');
-    return result;
-  }
-
-  /** Publishes the original terminal tombstone without cancelling accepted work. */
-  public async deleteAutomation(
-    userId: string,
-    automationId: string,
-    authorization?: { readonly actor: Actor; readonly revalidate?: () => Promise<void> }
-  ): Promise<void> {
-    await this.withSchedulePublication(
-      automationId,
-      () =>
-        this.publishDefinition(
-          userId,
-          this.getAutomation(automationId).workspaceId,
-          { action: 'delete', id: automationId },
-          authorization
-        ),
-      DEFINITION_PUBLICATION_WAIT_MS
-    );
-  }
-
-  /** Holds actual Workspace guards and original callbacks outside the exact native scan publication. */
-  public async collectScanCandidates(
-    timestamp: string,
-    onError?: (error: unknown) => void
-  ): Promise<RecurringOccurrence[]> {
-    const scope = nativeProductScope(this.coreDb.dataRoot, { kind: 'server' });
-    const database = `core:${scope.path}`;
+  private async request<K extends ControlAutomationScannerResult['kind']>(
+    workspaceId: string,
+    command: ControlAutomationScanner,
+    kind: K,
+    revalidate?: () => Promise<void>
+  ): Promise<Extract<ControlAutomationScannerResult, { kind: K }>> {
+    const { dataRoot } = this.coreDb;
     const client = getControlStoreWorkerClient();
-    await client.open({
-      database,
-      path: scope.path,
-      dataRoot: this.coreDb.dataRoot,
-      create: false,
-      initialize: 'core',
-      productOwner: scope.owner,
-      contentMount: scope.contentMount,
-    });
-    const result = await client.automationScanner(database, { action: 'plan', timestamp });
-    if (result.kind !== 'plan') throw new Error('Native scan returned no plan.');
-    const plan = result.plan;
-    const releases = new Map<string, () => void>();
-    try {
-      for (const record of [...plan.pending, ...plan.due, ...plan.stale, ...plan.expired]) {
-        if (releases.has(record.workspaceId)) continue;
-        const release = getControlStoreWorkerClient().enterWorkspaceMutation(
-          this.coreDb.dataRoot,
-          record.workspaceId
-        );
-        if (release) releases.set(record.workspaceId, release);
-      }
-      const workspaceIds = [...releases.keys()];
-      selectAutomationScan(plan, timestamp, workspaceIds, onError);
-      const published = await client.automationScanner(database, {
-        action: 'publish',
-        timestamp,
-        expected: plan,
-        workspaceIds,
-      });
-      if (published.kind !== 'published') throw new Error('Native scan returned no publication.');
-      return published.occurrences;
-    } finally {
-      for (const release of releases.values()) release();
-    }
-  }
-
-  /** Atomically records one attempt and exact queue acceptance, or proves an existing deterministic acceptance. */
-  public async commitAttempt(
-    occurrenceId: string,
-    definitionRevision: number,
-    preparation: RecurringPreparation,
-    revalidate?: () => RecurringPreparation | undefined,
-    inputRef?: WorkInputRef
-  ): Promise<RecurringOccurrence | null> {
-    const occurrence = this.getOccurrence(occurrenceId);
-    const release = getControlStoreWorkerClient().enterWorkspaceMutation(
-      this.coreDb.dataRoot,
-      occurrence.workspaceId
-    );
+    const release = client.enterWorkspaceMutation(dataRoot, workspaceId);
     if (!release) throw new AutomationMutationError('Workspace mutations are fenced.');
     try {
-      const staged =
-        inputRef ??
-        (preparation.kind === 'ready' && occurrence.state !== 'admission-accepted'
-          ? await stageRecurringQueueInput(this.coreDb.dataRoot, occurrence, preparation)
-          : undefined);
-      const result = await admitCoreScheduler(
-        this.coreDb,
-        {
-          mode: 'recurring-attempt',
-          occurrenceId,
-          definitionRevision,
-          preparation: structuredClone(preparation),
-          ...(staged ? { inputRef: WorkspaceQueueInputRefSchema.parse(staged) } : {}),
-        },
-        (request) => {
-          // A supplied public source preflight stays distinct from the original trusted no-callback domain entry.
-          const current =
-            preparation.kind === 'recovery_required' || !revalidate
-              ? undefined
-              : (revalidate() ?? preparation);
-          return {
-            ...request,
-            ...(current ? { current } : {}),
-            ...(request.mode === 'recurring-attempt' ? { timestamp: this.now() } : {}),
-          };
-        }
+      const scope = nativeProductScope(dataRoot, { kind: 'workspace', workspaceId });
+      const database = `workspace:${scope.path}`;
+      await client.open({
+        database,
+        path: scope.path,
+        dataRoot,
+        create: false,
+        initialize: 'workspace',
+        productOwner: scope.owner,
+        contentMount: scope.contentMount,
+      });
+      await revalidate?.();
+      const result = await client.automationScanner(
+        database,
+        command.action === 'definition' ? { ...command, timestamp: this.now() } : command
       );
-      if (result.kind !== 'occurrence')
-        throw new Error('Native recurring attempt returned the wrong result.');
-      return result.occurrence;
+      if (result.kind === 'conflict') throw new AutomationMutationError(result.message);
+      if (result.kind === 'missing') throw new AutomationRecordNotFoundError(result.message);
+      if (result.kind !== kind) throw new Error('Unexpected Workspace schedule result.');
+      return result as Extract<ControlAutomationScannerResult, { kind: K }>;
     } finally {
+      if (['definition', 'event', 'scan', 'outcome'].includes(command.action))
+        this.wakes.delete(workspaceId);
       release();
     }
   }
 
-  /** Reads one validated individual occurrence, including its immutable input and bounded attempts. */
-  public getOccurrence(id: string): RecurringOccurrence {
-    return readRecurringOccurrenceFromDb(this.coreDb, id);
+  async getAutomationLineage(id: string) {
+    let lineage: { workspaceId: string; ownerUserId: string } | null = null;
+    for (const { workspaceId } of this.active()) {
+      const { ownerUserId } = await this.request(workspaceId, { action: 'lineage', id }, 'lineage');
+      if (!ownerUserId) continue;
+      if (lineage) return null;
+      lineage = { workspaceId, ownerUserId };
+    }
+    return lineage;
   }
-
-  /** Returns bounded history directly as individual occurrences or lossless ranges, newest first. */
-  public listHistory(
-    scheduleId: string,
-    limit = 50,
-    before?: string
-  ): {
-    items: (
-      | { kind: 'occurrence'; record: RecurringOccurrence }
-      | { kind: 'expired-range'; record: ExpiredOccurrenceRange }
-    )[];
-    nextBefore: string | null;
-  } {
-    if (!Number.isInteger(limit) || limit < 1 || limit > SCAN_LIMIT)
-      throw new AutomationMutationError('History limit must be between 1 and 128.');
-    const rows = this.coreDb.sqlite
-      .prepare(`SELECT * FROM (
-      SELECT 'occurrence' AS kind, scheduled_at AS instant, schema_version AS schemaVersion, record_json FROM recurring_occurrences WHERE schedule_id = ?
-      UNION ALL SELECT 'expired-range' AS kind, first_scheduled_at AS instant, schema_version AS schemaVersion, record_json FROM recurring_expired_ranges WHERE schedule_id = ?
-      ) WHERE instant < ? ORDER BY instant DESC LIMIT ?`)
-      .all(
-        scheduleId,
-        scheduleId,
-        before ? Date.parse(before) : Number.MAX_SAFE_INTEGER,
-        limit + 1
-      ) as (JsonRow & { kind: 'occurrence' | 'expired-range'; instant: number })[];
-    const selected = rows.slice(0, limit);
-    return {
-      items: selected.map((row) =>
-        row.kind === 'occurrence'
-          ? {
-              kind: 'occurrence' as const,
-              record: readRetainedV1(row, () => readRecurringOccurrence(row.record_json)),
-            }
-          : {
-              kind: 'expired-range' as const,
-              record: readRetainedV1(row, () =>
-                ExpiredOccurrenceRangeSchema.parse(JSON.parse(row.record_json))
-              ),
-            }
-      ),
-      nextBefore: rows.length > limit ? new Date(selected.at(-1)!.instant).toISOString() : null,
-    };
+  private async owner(id: string) {
+    const lineage = await this.getAutomationLineage(id);
+    if (!lineage) throw new AutomationRecordNotFoundError(`Automation not found: ${id}`);
+    return lineage.workspaceId;
   }
-
-  /** Holds the existing Workspace admission through FULL acknowledgement, with current public admission rechecked after open. */
-  private async publishDefinition(
+  async listAuthorizedAutomations(workspaceIds: readonly string[]) {
+    const ids = new Set(workspaceIds);
+    const result = [];
+    for (const { workspaceId } of this.active())
+      if (ids.has(workspaceId))
+        result.push(...(await this.request(workspaceId, { action: 'list' }, 'list')).items);
+    return result.sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+  }
+  async getAutomation(id: string, workspaceId?: string) {
+    const { record } = await this.request(
+      workspaceId ?? (await this.owner(id)),
+      { action: 'get', id },
+      'schedule'
+    );
+    if (!record) throw new AutomationRecordNotFoundError(`Automation not found: ${id}`);
+    return record;
+  }
+  private async publish(
     userId: string,
     workspaceId: string,
     mutation: AutomationDefinitionMutation,
-    authorization?: { readonly actor: Actor; readonly revalidate?: () => Promise<void> }
-  ): Promise<AutomationRecord | null> {
-    const release = getControlStoreWorkerClient().enterWorkspaceMutation(
-      this.coreDb.dataRoot,
-      workspaceId
-    );
-    if (!release) throw new AutomationMutationError('Workspace mutations are fenced.');
-    try {
-      const result = await admitCoreScheduler(
-        this.coreDb,
-        {
-          mode: 'definition',
-          userId,
-          workspaceId,
-          mutation,
-          ...(authorization ? { actor: authorization.actor } : {}),
-        },
-        async (request) => {
-          await authorization?.revalidate?.();
-          return { ...request, timestamp: this.now() };
-        }
-      );
-      if (result.kind !== 'definition')
-        throw new Error('Native definition returned the wrong result.');
-      return result.record;
-    } finally {
-      release();
-    }
-  }
-
-  /** Reads the one definition authority without private content enumeration. */
-  private findSchedule(id: string): AutomationRecord | null {
-    return findRecurringAutomationFromDb(this.coreDb, id);
-  }
-
-  /** Reads a bounded owner-selected definition collection. */
-  private readSchedules(where: string, ...parameters: string[]): AutomationRecord[] {
+    auth?: Auth
+  ) {
     return (
-      this.coreDb.sqlite
-        .prepare(
-          `SELECT schema_version AS schemaVersion, record_json FROM recurring_schedules WHERE ${where} ORDER BY id`
-        )
-        .all(...parameters) as JsonRow[]
-    ).map((row) => readRetainedV1(row, () => readRecurringSchedule(row.record_json)));
+      await this.request(
+        workspaceId,
+        {
+          action: 'definition',
+          timestamp: this.now(),
+          userId,
+          mutation,
+          ...(auth ? { actor: auth.actor } : {}),
+        },
+        'schedule',
+        auth?.revalidate
+      )
+    ).record;
+  }
+  async createAutomation(userId: string, value: CreateAutomationRequest, auth?: Auth) {
+    const input = CreateAutomationRequestSchema.strict().parse(value);
+    return (await this.publish(
+      userId,
+      input.workspaceId,
+      { action: 'create', id: allocateEntityId('auto'), input },
+      auth
+    ))!;
+  }
+  async updateAutomation(userId: string, id: string, value: UpdateAutomationRequest, auth?: Auth) {
+    return (await this.publish(
+      userId,
+      await this.owner(id),
+      { action: 'update', id, input: UpdateAutomationRequestSchema.strict().parse(value) },
+      auth
+    ))!;
+  }
+  async deleteAutomation(userId: string, id: string, auth?: Auth) {
+    await this.publish(userId, await this.owner(id), { action: 'delete', id }, auth);
+  }
+  async listHistory(id: string, limit = 50, before?: string, workspaceId?: string) {
+    if (!Number.isInteger(limit) || limit < 1 || limit > 128)
+      throw new AutomationMutationError('History limit must be between 1 and 128.');
+    const { items, nextBefore } = await this.request(
+      workspaceId ?? (await this.owner(id)),
+      { action: 'history', id, limit, before },
+      'history'
+    );
+    return { items, nextBefore };
+  }
+  async collectScanCandidates(timestamp: string, onError?: (error: unknown) => void) {
+    const candidates: RecurringOccurrence[] = [];
+    const active = this.active();
+    const ids = new Set(active.map((w) => w.workspaceId));
+    for (const id of this.wakes.keys()) if (!ids.has(id)) this.wakes.delete(id);
+    for (const { workspaceId, generation } of active) {
+      if (!generation) continue;
+      try {
+        let wake = this.wakes.get(workspaceId);
+        if (wake?.generation !== generation) {
+          const current = { generation, at: 0 as number | null };
+          this.wakes.set(workspaceId, current);
+          current.at = (await this.request(workspaceId, { action: 'wake' }, 'wake')).at;
+          wake = current;
+        }
+        if (wake.at === null || wake.at > Date.parse(timestamp)) continue;
+        candidates.push(
+          ...(await this.request(workspaceId, { action: 'scan', timestamp }, 'scan')).occurrences
+        );
+      } catch (error) {
+        this.wakes.delete(workspaceId);
+        if (!onError) throw error;
+        onError(error);
+      }
+    }
+    return candidates;
+  }
+  async occurrence(
+    workspaceId: string,
+    key: { queueEntryId: string } | { scheduleId: string; eventKey: string }
+  ) {
+    return (
+      await this.request(
+        workspaceId,
+        'queueEntryId' in key ? { action: 'find', ...key } : { action: 'duplicate', ...key },
+        'occurrence'
+      )
+    ).record;
+  }
+  async event(
+    workspaceId: string,
+    input: Omit<Extract<ControlAutomationScanner, { action: 'event' }>, 'timestamp' | 'action'>
+  ) {
+    return (
+      await this.request(
+        workspaceId,
+        { ...input, action: 'event', timestamp: this.now() },
+        'occurrence'
+      )
+    ).record!;
+  }
+  async settle(r: RecurringOccurrence, outcome: NonNullable<RecurringOccurrence['outcome']>) {
+    return (
+      await this.request(
+        r.workspaceId,
+        { action: 'outcome', queueEntryId: r.queueEntryId, outcome },
+        'occurrence'
+      )
+    ).record!;
   }
 }
-
-type JsonRow = { schemaVersion: unknown; record_json: string };

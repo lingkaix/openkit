@@ -32,6 +32,7 @@ import {
   type CoreSchedulerQueueEntry,
   findNextDispatchableSchedulerAdmissionEntry,
   listQueuedSchedulerAdmissionEntries,
+  listSchedulerAdmissionEntriesForTurn,
   requireSchedulerAdmissionEntry,
 } from '../scheduler-records.js';
 import { assertAgentWorkNotPaused } from '../security/agent-work-pause.js';
@@ -43,7 +44,7 @@ import {
   openAdmittedWorkspaceReadDb,
   openWorkspaceReadDb,
 } from '../storage/db.js';
-import { findExternalTriggerAdmissionForQueue } from '../storage/external-trigger-admissions.js';
+import { acceptedOccurrence } from '../storage/recurring-records.js';
 import { withTurnDispatchTelemetry } from '../telemetry.js';
 import { DeterministicAgentPreparationError } from './agent-preparation-error.js';
 import { readReleasedSandboxRefusalPredecessor } from './execution-attempt-records.js';
@@ -56,10 +57,6 @@ import {
   type SchedulerExecutionAttemptRecord,
 } from './execution-attempts.js';
 import type { ExecutionBackend } from './execution-backend.js';
-import {
-  externalTriggerTurnPublicationComplete,
-  readExternalTriggerPollSource,
-} from './external-trigger-source.js';
 import { applyPreparedHarnessLoginSelection } from './harness-login-selection.js';
 import {
   type StartTurnDependencies,
@@ -68,7 +65,6 @@ import {
   TurnStartValidationError,
   workspaceSourceRefsFromAgentManifest,
 } from './orchestrator.js';
-import { isRecurringQueueEntry } from './recurring-queue-input.js';
 import { recurringTurnPublicationIssue } from './recurring-turn-publication.js';
 import { readScheduledAdmissionText } from './scheduler-dispatch-input.js';
 import type { PrepareAgentSessionForTurnInput, TurnExecutor } from './types.js';
@@ -266,18 +262,16 @@ export async function runSchedulerDispatchLoop(
         count--;
         continue;
       }
-      if (!schedulerEntryPublicationComplete(input, entry, turnInput)) {
-        if (
-          isRecurringQueueEntry(input.coreDb, entry.queueEntryId) ||
-          findExternalTriggerAdmissionForQueue(input.coreDb, entry.queueEntryId)
-        )
-          sourceRecoveryRequired = true;
+      const publication = schedulerEntryPublicationComplete(input, entry, turnInput);
+      if (!publication) {
+        if (entry.triggerActor.kind === 'automation') sourceRecoveryRequired = true;
         unpublishedQueueEntryIds.add(entry.queueEntryId);
         count--;
         continue;
       }
       // Admission is only early refusal; the live activated policy decides before effects.
-      if (!currentSchedulerDispatchAuthority(input, entry)) {
+      const sourceThreadId = publication === true ? null : publication.sourceThreadId;
+      if (!currentSchedulerDispatchAuthority(input, entry, sourceThreadId)) {
         const denied = await admitCoreScheduler(input.coreDb, {
           mode: 'deny',
           queueEntryId: entry.queueEntryId,
@@ -296,7 +290,13 @@ export async function runSchedulerDispatchLoop(
         };
       });
       const promise = withTurnDispatchTelemetry(entry.turnId, () =>
-        dispatchSchedulerAdmission(input, entry, acknowledgeSubmission, deferredQueueEntryIds)
+        dispatchSchedulerAdmission(
+          input,
+          entry,
+          sourceThreadId,
+          acknowledgeSubmission,
+          deferredQueueEntryIds
+        )
       );
       claims.set(entry.queueEntryId, promise);
       const releaseDispatch = release;
@@ -352,7 +352,7 @@ function schedulerEntryPublicationComplete(
   input: RunSchedulerDispatchLoopInput,
   entry: CoreSchedulerQueueEntry,
   turnInput: string
-): boolean {
+): boolean | { sourceThreadId: string } {
   try {
     const turn = input.store.getTurn(entry.workspaceId, entry.threadId, entry.turnId);
     if (turn.agentId !== entry.requestedAgentId) return false;
@@ -366,14 +366,35 @@ function schedulerEntryPublicationComplete(
     if (error instanceof StoreRecordNotFoundError) return false;
     throw error;
   }
-  if (isRecurringQueueEntry(input.coreDb, entry.queueEntryId)) {
-    return recurringTurnPublicationIssue(input.coreDb, input.store, entry) === null;
-  }
-  const eventAdmission = findExternalTriggerAdmissionForQueue(input.coreDb, entry.queueEntryId);
-  if (eventAdmission)
-    return externalTriggerTurnPublicationComplete(input.coreDb, input.store, eventAdmission);
   const workspaceDb = openWorkspaceReadDb(input.coreDb.dataRoot, entry.workspaceId);
   try {
+    if (entry.triggerActor.kind === 'automation') {
+      const r = acceptedOccurrence(workspaceDb, entry);
+      if (!r || recurringTurnPublicationIssue(input.coreDb, input.store, entry)) return false;
+      if (r.source.kind === 'event') {
+        const sourceThreadId = input.store.getThread(
+          entry.workspaceId,
+          entry.threadId
+        ).parentThreadId;
+        if (!sourceThreadId) return false;
+        const entries = listSchedulerAdmissionEntriesForTurn(input.coreDb, {
+          workspaceId: entry.workspaceId,
+          threadId: sourceThreadId,
+          turnId: r.source.sourceTurnId,
+        });
+        if (entries.length !== 1) return false;
+        const poll = acceptedOccurrence(workspaceDb, entries[0]!);
+        if (
+          poll?.source.kind !== 'slot' ||
+          poll.scheduleId !== r.scheduleId ||
+          poll.definitionRevision !== r.definitionRevision ||
+          poll.generation !== r.generation
+        )
+          return false;
+        return { sourceThreadId };
+      }
+      return true;
+    }
     const receipts = workspaceDb.sqlite
       .prepare(
         'SELECT response_id AS responseId, response_json AS responseJson FROM idempotency_requests WHERE request_id = ?'
@@ -432,7 +453,7 @@ function activationPublicationComplete(
   input: RunSchedulerDispatchLoopInput,
   entry: CoreSchedulerQueueEntry,
   turnInput: string
-): boolean {
+): boolean | { sourceThreadId: string } {
   for (const workspace of listExistingWorkspaceDatabaseScopes(input.coreDb.dataRoot)) {
     const db = openWorkspaceReadDb(input.coreDb.dataRoot, workspace.workspaceId);
     try {
@@ -473,7 +494,8 @@ function activationPublicationComplete(
 /** Re-evaluates live Core eligibility and activated Thread policy at the execution boundary. */
 function currentSchedulerDispatchAuthority(
   input: RunSchedulerDispatchLoopInput,
-  entry: CoreSchedulerQueueEntry
+  entry: CoreSchedulerQueueEntry,
+  sourceThreadId: string | null
 ): boolean {
   const authority = currentSchedulerAdmissionWorkspaceAuthority(
     input.coreDb,
@@ -494,11 +516,10 @@ function currentSchedulerDispatchAuthority(
     )
   )
     return false;
-  const external = findExternalTriggerAdmissionForQueue(input.coreDb, entry.queueEntryId);
-  if (!external) return true;
-  // The accepted source remains the visibility origin; admission never freezes its policy.
-  const { entry: source } = readExternalTriggerPollSource(input.coreDb, external.sourceTurnId);
-  if (source.workspaceId !== entry.workspaceId) return false;
+  if (!sourceThreadId) return true;
+  if (input.store.getThread(entry.workspaceId, entry.threadId).parentThreadId !== sourceThreadId)
+    return false;
+  const source = { workspaceId: entry.workspaceId, threadId: sourceThreadId };
   const sourceThread = input.store.getThread(source.workspaceId, source.threadId);
   return (
     isThreadIdVisible(input.store, source.workspaceId, source.threadId, userId) &&
@@ -510,6 +531,7 @@ function currentSchedulerDispatchAuthority(
 async function dispatchSchedulerAdmission(
   input: RunSchedulerDispatchLoopInput,
   entry: CoreSchedulerQueueEntry,
+  sourceThreadId: string | null,
   acknowledgeSubmission: (result: SchedulerDispatchLoopResult) => void,
   deferredQueueEntryIds: readonly string[]
 ): Promise<SchedulerDispatchLoopResult> {
@@ -585,7 +607,7 @@ async function dispatchSchedulerAdmission(
     );
     // Attempt creation awaited the native owner; policy may have changed before Host work.
     assertAgentWorkNotPaused(input.agentWorkPaused?.());
-    if (!currentSchedulerDispatchAuthority(input, entry)) throw authorityDenial;
+    if (!currentSchedulerDispatchAuthority(input, entry, sourceThreadId)) throw authorityDenial;
     const freshAgentSessionId = (input.createAgentSessionId ?? (() => allocateEntityId('as')))();
     const turnInput = readScheduledAdmissionText(input.coreDb, entry);
     if (turnInput === null) throw new WorkerInputRecoveryRequiredError();
@@ -640,7 +662,7 @@ async function dispatchSchedulerAdmission(
       : setup;
     const current = requireSchedulerAdmissionEntry(input.coreDb, entry.queueEntryId);
     assertAgentWorkNotPaused(input.agentWorkPaused?.());
-    if (!currentSchedulerDispatchAuthority(input, current)) throw authorityDenial;
+    if (!currentSchedulerDispatchAuthority(input, current, sourceThreadId)) throw authorityDenial;
     const admittedDb = openAdmittedWorkspaceReadDb(input.coreDb.dataRoot, entry.workspaceId);
     admittedDb.sqlite.close();
     const handle = await startTurn({

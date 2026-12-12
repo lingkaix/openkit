@@ -36,8 +36,7 @@ import {
 import { commandInputHash } from '../storage/control-store-input.js';
 import { readProduct } from '../storage/control-store-product-records.js';
 import type { CoreDb, WorkspaceDb } from '../storage/db.js';
-import { findExternalTriggerAdmissionForQueue } from '../storage/external-trigger-admissions.js';
-import { findAcceptedRecurringOccurrenceForQueue } from '../storage/recurring-records.js';
+import { acceptedOccurrence } from '../storage/recurring-records.js';
 import { readAdmittedTaskForTurn } from '../storage/workspace-task-native.js';
 import { requireAgentEnvironmentPackageSnapshot } from './aep-snapshot-ledger.js';
 import {
@@ -46,7 +45,6 @@ import {
   providerChatTurnId,
 } from './conversation-identity.js';
 import { listSchedulerExecutionAttemptsForTurn } from './execution-attempt-records.js';
-import { readExternalTriggerPollSource } from './external-trigger-source.js';
 import { goalPlanDigest, readNativeGoalView } from './goal-owner.js';
 import {
   listWorkerOutcomePendingRequestsForTurn,
@@ -299,25 +297,30 @@ export function requiredTaskTurn(input: {
     if (source.kind === 'user-input' && (source.ordinaryIdentity || source.activationIdentity))
       return null;
     if (source.kind === 'automation') {
-      const recurring = findAcceptedRecurringOccurrenceForQueue(coreDb, entry.queueEntryId);
-      const external = findExternalTriggerAdmissionForQueue(coreDb, entry.queueEntryId);
-      if (recurring && !external && recurring.turnId === entry.turnId) return null;
-      if (external && !recurring) {
-        const poll = readExternalTriggerPollSource(coreDb, external.sourceTurnId);
+      const recurring = acceptedOccurrence(db, entry);
+      if (recurring?.source.kind === 'slot') return null;
+      if (recurring?.source.kind === 'event') {
         const thread = readProduct(
           db.sqlite,
           { kind: 'workspace', workspaceId: lineage.workspaceId },
           'thread',
           entry.threadId
         );
+        const parent = thread?.record.parentThreadId;
+        const poll =
+          typeof parent === 'string'
+            ? findAdmittedSchedulerEntryForTurn(coreDb, {
+                workspaceId: entry.workspaceId,
+                threadId: parent,
+                turnId: recurring.source.sourceTurnId,
+              })
+            : null;
         if (
-          entry.triggerActor.kind === 'automation' &&
-          entry.triggerActor.id === external.scheduleId &&
-          poll.occurrence.scheduleId === external.scheduleId &&
-          poll.entry.workspaceId === entry.workspaceId &&
-          poll.entry.threadId !== entry.threadId &&
-          thread?.record.parentThreadId === poll.entry.threadId &&
-          isDeepStrictEqual(poll.entry.triggerActor, entry.triggerActor)
+          poll &&
+          poll.workspaceId === entry.workspaceId &&
+          acceptedOccurrence(db, poll)?.scheduleId === recurring.scheduleId &&
+          thread?.record.parentThreadId === poll.threadId &&
+          isDeepStrictEqual(poll.triggerActor, entry.triggerActor)
         )
           return null;
       }
@@ -684,4 +687,33 @@ export function readGoalTaskPolicyContext(input: {
     requestInputHash: source.admission.inputHash,
     ...(environmentRecord ? { environmentRevision: environmentRecord.contentDigest } : {}),
   };
+}
+
+/** A schedule borrows only the recorded enabler's authority. Membership cannot supply that identity. */
+export function scheduledWorkerPrincipal(
+  db: WorkspaceDb,
+  entry: CoreSchedulerQueueEntry,
+  agentId: string
+) {
+  if (entry.triggerActor.kind !== 'automation') return null;
+  const r = acceptedOccurrence(db, entry);
+  if (!r || entry.requestedAgentId !== agentId)
+    throw new Error('Scheduled Worker origin is unavailable.');
+  return {
+    principal: { kind: 'agent' as const, id: agentId },
+    onBehalfOf: r.initiatedBy,
+    responsibleHumanId: r.snapshot.actor.responsibleUserId,
+  };
+}
+
+export function readScheduledWorkerPrincipal(
+  db: WorkspaceDb,
+  core: CoreDb,
+  lineage: SchedulerExecutionLineage,
+  agentId: string
+) {
+  const entry = findSchedulerAdmissionForWorkerLineage(core, lineage);
+  const subject = entry && scheduledWorkerPrincipal(db, entry, agentId);
+  if (!subject) throw new Error('Scheduled Worker lineage is unavailable.');
+  return subject;
 }

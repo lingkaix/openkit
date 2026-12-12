@@ -1,6 +1,4 @@
 import {
-  type AutomationRecord,
-  AutomationRecordSchema,
   CreateAutomationRequestSchema,
   MaterializedWorkspaceRootSchema,
   UpdateAutomationRequestSchema,
@@ -39,11 +37,6 @@ import {
   ControlProductEntrySchema,
   ControlProductMutationSchema,
 } from './control-store-product-records.js';
-import type { RecurringOccurrence } from './recurring-records.js';
-import {
-  StoredRecurringAttemptCodeV1Schema,
-  StoredRecurringOccurrenceV1Schema,
-} from './recurring-retained-v1.js';
 import type { SchedulerAdmissionDenialReason } from './schema/index.js';
 
 const contentDigest = z.string().regex(/^[a-f0-9]{64}$/);
@@ -640,28 +633,6 @@ export const WorkspaceQueueInputWriteSchema = z.strictObject({
 });
 export type WorkspaceQueueInputWrite = z.infer<typeof WorkspaceQueueInputWriteSchema>;
 
-/** Existing prepared selections; no effect or callback crosses this carrier. */
-export const RecurringAdmissionPayloadSchema = z.object({
-  backendId: z.string().min(1),
-  requestedAgentId: z.string().min(1),
-  profileRef: z.string().min(1).nullable(),
-  modelId: z.string().min(1),
-  workspaceCwd: z.string().min(1).nullable(),
-  workspaceRoots: z.array(MaterializedWorkspaceRootSchema),
-  reasoningEffort: ReasoningEffortSchema.optional(),
-  requiredFeatures: z.array(z.never()).optional(),
-});
-const preparation = z.discriminatedUnion('kind', [
-  z.object({ kind: z.literal('ready'), payload: RecurringAdmissionPayloadSchema }).strict(),
-  z
-    .object({
-      kind: z.literal('failure'),
-      code: StoredRecurringAttemptCodeV1Schema.exclude(['accepted']),
-      payload: RecurringAdmissionPayloadSchema.optional(),
-    })
-    .strict(),
-  z.object({ kind: z.literal('recovery_required') }).strict(),
-]);
 const storageChoice = z.discriminatedUnion('kind', [
   z
     .object({
@@ -706,7 +677,7 @@ const SchedulerCreateSchema = z
     timestamp: z.string().datetime().optional(),
   })
   .strict();
-const actor = z
+export const automationActorSchema = z
   .object({
     userId: z.string().min(1),
     kind: z.enum(['local', 'session', 'token']),
@@ -744,7 +715,7 @@ export const ExternalSourceSchema = z
   })
   .strict();
 /** Only the exact existing definition mutation crosses the private family boundary. */
-const AutomationDefinitionMutationSchema = z.discriminatedUnion('action', [
+export const AutomationDefinitionMutationSchema = z.discriminatedUnion('action', [
   z
     .object({
       action: z.literal('create'),
@@ -767,16 +738,6 @@ export type AutomationDefinitionMutation = z.infer<typeof AutomationDefinitionMu
 export const CoreSchedulerInputSchema = z.discriminatedUnion('mode', [
   z
     .object({
-      mode: z.literal('definition'),
-      actor: actor.optional(),
-      workspaceId: z.string().min(1),
-      userId: z.string().min(1),
-      mutation: AutomationDefinitionMutationSchema,
-      timestamp: z.string().datetime(),
-    })
-    .strict(),
-  z
-    .object({
       mode: z.literal('create'),
       entry: SchedulerCreateSchema,
       external: ExternalSourceSchema.optional(),
@@ -794,7 +755,7 @@ export const CoreSchedulerInputSchema = z.discriminatedUnion('mode', [
       mode: z.literal('retry'),
       queueEntryId: z.string().min(1),
       workspaceId: z.string().min(1),
-      actor: z.union([actor, ActorRefSchema]),
+      actor: z.union([automationActorSchema, ActorRefSchema]),
       lineage: lineage.optional(),
     })
     .strict(),
@@ -803,26 +764,8 @@ export const CoreSchedulerInputSchema = z.discriminatedUnion('mode', [
       mode: z.literal('cancel'),
       queueEntryId: z.string().min(1),
       workspaceId: z.string().min(1),
-      actor: z.union([actor, ActorRefSchema]).optional(),
+      actor: z.union([automationActorSchema, ActorRefSchema]).optional(),
       lineage: lineage.optional(),
-    })
-    .strict(),
-  z
-    .object({
-      mode: z.literal('recurring-publication'),
-      queueEntryId: z.string().min(1),
-      action: z.enum(['defer-busy', 'consume-busy']),
-    })
-    .strict(),
-  z
-    .object({
-      mode: z.literal('recurring-attempt'),
-      occurrenceId: z.string().min(1),
-      definitionRevision: z.number().int().positive(),
-      preparation,
-      current: preparation.optional(),
-      inputRef: WorkspaceQueueInputRefSchema.optional(),
-      timestamp: z.string().datetime(),
     })
     .strict(),
 ]);
@@ -834,10 +777,7 @@ export const CoreSchedulerWireSchema = z
 export type CoreSchedulerWire = z.infer<typeof CoreSchedulerWireSchema>;
 /** Typed request on the existing FIFO. */
 export type CoreSchedulerInput = z.infer<typeof CoreSchedulerInputSchema>;
-/** Main finishes the existing injected clock only after native open. */
-export type CoreSchedulerDraft =
-  | CoreSchedulerInput
-  | Omit<Extract<CoreSchedulerInput, { mode: 'recurring-attempt' | 'definition' }>, 'timestamp'>;
+export type CoreSchedulerDraft = CoreSchedulerInput;
 const entry = SchedulerCreateSchema.omit({ timestamp: true }).extend({
   requestId: z.string().nullable(),
   serverAdminTokenId: z.string().nullable(),
@@ -852,60 +792,11 @@ const entry = SchedulerCreateSchema.omit({ timestamp: true }).extend({
   status: z.enum(['queued', 'admitted', 'denied', 'cancelled', 'expired']),
   denialReason: z.enum(['queue-full', 'authority-denied', 'invalid-request']).nullable(),
 });
-const external = z
-  .object({
-    scheduleId: z.string(),
-    eventKey: z.string(),
-    sourceTurnId: z.string(),
-    queueEntryId: z.string(),
-  })
-  .strict();
-/** Complete native results; no post-ACK result reread or reply reservation. */
-export const CoreSchedulerResultSchema = z.discriminatedUnion('kind', [
-  z.object({ kind: z.literal('definition'), record: AutomationRecordSchema.nullable() }).strict(),
-  z.object({ kind: z.literal('queue'), entry, external: external.optional() }).strict(),
-  z
-    .object({
-      kind: z.literal('occurrence'),
-      occurrence: StoredRecurringOccurrenceV1Schema.nullable(),
-    })
-    .strict(),
-]);
-/** Complete success after the covering FULL commit. */
-export type CoreSchedulerResult =
-  | {
-      kind: 'queue';
-      entry: CoreSchedulerQueueEntry;
-      external?: {
-        scheduleId: string;
-        eventKey: string;
-        sourceTurnId: string;
-        queueEntryId: string;
-      };
-    }
-  | { kind: 'occurrence'; occurrence: RecurringOccurrence | null }
-  | { kind: 'definition'; record: AutomationRecord | null };
+export const CoreSchedulerResultSchema = z.strictObject({ kind: z.literal('queue'), entry });
+export type CoreSchedulerResult = { kind: 'queue'; entry: CoreSchedulerQueueEntry };
 
 /** Original transition metadata, never SQLite diagnostics or statement bindings. */
 export const CoreSchedulerRefusalSchema = z.union([
-  z
-    .object({
-      operation: z.literal('transition'),
-      kind: z.literal('turn'),
-      code: z.literal('automation_conflict'),
-      message: z.string(),
-      status: z.literal(409),
-    })
-    .strict(),
-  z
-    .object({
-      operation: z.literal('transition'),
-      kind: z.literal('turn'),
-      code: z.enum(['automation_update_failed', 'automation_delete_failed']),
-      message: z.string(),
-      status: z.literal(404),
-    })
-    .strict(),
   z
     .object({
       operation: z.literal('transition'),

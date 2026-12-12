@@ -1,4 +1,4 @@
-import { listSqliteAuditEvents, recordServerAuditEvent } from '../audit-events.js';
+import { recordServerAuditEvent } from '../audit-events.js';
 import {
   hasWorkspaceDeletionRetryAuthorityForRequest,
   isWorkspaceOperationAuthorized,
@@ -19,8 +19,6 @@ export function applyControlWorkspaceDeletion(
   db: CoreDb,
   value: ControlWorkspaceDeletionInput,
   peers: {
-    deleteTriggerReceipts: (db: CoreDb, workspaceId: string) => void;
-    deleteRecurringChildren: (db: CoreDb, workspaceId: string) => void;
     recordReceipt: (
       db: CoreDb,
       input: Extract<ControlWorkspaceDeletionInput, { stage: 'complete' }>
@@ -55,21 +53,13 @@ export function applyControlWorkspaceDeletion(
     )
   )
     throw new ControlProductPreconditionError();
-  const recurringAudit = listSqliteAuditEvents(db.sqlite, input.workspaceId, true);
+
   const registry = completeWorkspaceDeletion({
     coreDb: db,
     workspaceId: input.workspaceId,
     originalOwnerUserId: input.originalOwnerUserId,
     expectedRegistryRevision: input.expectedRegistryRevision,
   });
-  // The already verified closure and recovery export retain this exact Core-homed graph.
-  // Remove children first; a failure rolls back the terminal registry transition too.
-  peers.deleteTriggerReceipts(db, input.workspaceId);
-  peers.deleteRecurringChildren(db, input.workspaceId);
-  for (const event of recurringAudit)
-    db.sqlite
-      .prepare('DELETE FROM audit_events WHERE workspace_id = ? AND audit_event_id = ?')
-      .run(input.workspaceId, event.id);
   const audit = recordServerAuditEvent({
     action: 'workspace.delete',
     actor: { id: input.actor.userId, kind: 'user' },

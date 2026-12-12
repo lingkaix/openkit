@@ -1,4 +1,3 @@
-import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import type { ActorRef, SubmitTurnInputRequestSchema, TurnSchema } from '@openkit/protocol';
 import { deriveEntityId, workspaceIdForOwner } from '@openkit/protocol';
@@ -28,6 +27,7 @@ import {
   requireSchedulerAdmissionEntry,
   SchedulerAdmissionTransitionError,
   type SchedulerWorkerStorageChoice,
+  schedulerQueueKey,
 } from '../scheduler-records.js';
 import { assertAgentWorkNotPaused } from '../security/agent-work-pause.js';
 import type { FileStorageAdmission } from '../storage/artifacts/file-admission.js';
@@ -40,7 +40,6 @@ import {
 import { frameControlScalarText } from '../storage/control-store-input.js';
 import type { ControlStorePublicationGuard } from '../storage/control-store-worker-client.js';
 import type { CoreDb, WorkspaceDb } from '../storage/db.js';
-import type { ExternalTriggerAdmission } from '../storage/external-trigger-admissions.js';
 import {
   findWorkspaceQueueInputRef,
   readWorkspaceQueueInput,
@@ -111,6 +110,7 @@ interface StartProductTurnInput
   /** Synchronous live file-input admission immediately before publication. */
   readonly assertFileInputAdmission?: () => void;
   /** Exact external source consumed in the same native queue savepoint. */
+  readonly stagedInput?: WorkInputRef;
   readonly externalAdmission?: z.infer<typeof ExternalSourceSchema>;
   /** Rechecks current readonly source facts after native open while the source admission remains held. */
   readonly validateAdmissionSource?: () => void;
@@ -120,10 +120,7 @@ interface StartProductTurnInput
    */
   readonly schedulerPublicationGuard?: ControlStorePublicationGuard;
   /** Observes only the already FULL-acknowledged original admission; never writes Core. */
-  readonly onAdmissionCommitted?: (
-    entry: CoreSchedulerQueueEntry,
-    external?: ExternalTriggerAdmission
-  ) => void;
+  readonly onAdmissionCommitted?: (entry: CoreSchedulerQueueEntry) => void;
   /**
    * Optional callback once this admission's Turn and resolved setup are durable, carrying its nullable AgentSession while queued acceptance remains independent of execution.
    *
@@ -253,14 +250,13 @@ export async function startProductTurn(input: StartProductTurnInput) {
 
   const requestedAgentId = selectedAgent.id;
 
-  const suffix = schedulerAdmissionIdSuffix(
-    JSON.stringify(canonicalTriggerActor),
+  const queueEntryId = schedulerQueueKey(
+    canonicalTriggerActor,
     input.input.workspaceId,
     input.input.threadId,
     input.input.requestId,
     input.reservedTurnId
   );
-  const queueEntryId = `queue_${input.input.requestId}_${suffix}`;
   const turnId =
     input.reservedTurnId ??
     deriveEntityId('tu', [
@@ -395,6 +391,7 @@ export async function startProductTurn(input: StartProductTurnInput) {
     const inputRef =
       selected?.inputRef ??
       frozenInputRef ??
+      input.stagedInput ??
       (await stageSchedulerStartInput(
         input.coreDb.dataRoot,
         inputScope,
@@ -455,7 +452,7 @@ export async function startProductTurn(input: StartProductTurnInput) {
       input.schedulerPublicationGuard
     );
     if (result.kind !== 'queue') throw new Error('Scheduler publication returned another family.');
-    input.onAdmissionCommitted?.(result.entry, result.external);
+    input.onAdmissionCommitted?.(result.entry);
   } catch (error) {
     if (error instanceof SchedulerAdmissionTransitionError)
       throw new TurnStartValidationError('scheduler_admission_denied', error.message, 409);
@@ -622,33 +619,6 @@ export async function cancelOwnedQueuedAdmission(
   } catch {
     // The dispatch failure remains authoritative when concurrent admission progress blocks cleanup.
   }
-}
-
-/**
- * Creates a server-scope scheduler id suffix for one product turn admission.
- *
- * @param canonicalActorRef Canonical serialized trigger ActorRef.
- * @param workspaceId Workspace id.
- * @param threadId Thread id.
- * @param requestId Request id.
- * @param reservedTurnId Optional upper-level Turn owner included in scheduler lineage.
- * @returns Stable short id suffix.
- */
-function schedulerAdmissionIdSuffix(
-  canonicalActorRef: string,
-  workspaceId: string,
-  threadId: string,
-  requestId: string,
-  reservedTurnId?: string
-): string {
-  return createHash('sha256')
-    .update(
-      `${canonicalActorRef}:${workspaceId}:${threadId}:${requestId}${
-        reservedTurnId ? `:${reservedTurnId}` : ''
-      }`
-    )
-    .digest('hex')
-    .slice(0, 16);
 }
 
 /**

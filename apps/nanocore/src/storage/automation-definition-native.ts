@@ -1,17 +1,13 @@
 import {
-  type AutomationRecord,
   type CreateAutomationRequest,
   CreateAutomationRequestSchema,
   type UpdateAutomationRequest,
   UpdateAutomationRequestSchema,
 } from '@openkit/app-api-schemas';
-import {
-  allocateEntityId,
-  deriveEntityId,
-  readRetainedV1,
-  writeRetainedV1,
-} from '@openkit/protocol';
-import { recordServerAuditEvent } from '../audit-events.js';
+import { allocateEntityId, deriveEntityId, writeRetainedV1 } from '@openkit/protocol';
+import { sha256Hex } from '@openkit/protocol/digest';
+import { sql } from 'drizzle-orm';
+import { recordWorkspaceAuditEvent } from '../audit-events.js';
 import {
   type advanceRecurringNominal,
   nextRecurringNominal,
@@ -23,28 +19,28 @@ import {
   AutomationMutationError,
   AutomationRecordNotFoundError,
 } from './control-store-admission-codecs.js';
-import type { CoreDb } from './db.js';
+import type { WorkspaceDb } from './lifecycle-commit-p03.js';
 import {
-  findRecurringAutomationFromDb,
-  finishRecurringOccurrenceInDb,
-} from './recurring-attempt-native.js';
-import {
-  RECURRING_DEADLINE_MS as DEADLINE_MS,
   type ExpiredOccurrenceRange,
+  findRecurringAutomationFromDb,
+  occurrenceIdentity,
   type RecurringOccurrence,
-  readRecurringOccurrence,
   readRecurringSchedule,
-  recurringRequestId,
+  type Schedule,
 } from './recurring-records.js';
 import { StoredAutomationCadenceV1Schema } from './recurring-retained-v1.js';
+import {
+  commitWorkspaceQueueInputBatch,
+  prepareWorkspaceQueueInput,
+} from './workspace-queue-inputs.js';
 
 /** Decides exactly one definition tuple within the caller's existing transaction or native savepoint. */
 export function applyAutomationDefinitionInDb(
-  db: CoreDb,
+  db: WorkspaceDb,
   userId: string,
   mutation: AutomationDefinitionMutation,
   timestamp: string
-): AutomationRecord | null {
+): Schedule | null {
   if (mutation.action === 'create')
     return createAutomationDefinition(db, userId, mutation.id, mutation.input, timestamp);
   if (mutation.action === 'update')
@@ -53,7 +49,7 @@ export function applyAutomationDefinitionInDb(
   return null;
 }
 /** Reads the existing immutable definition identity before its current lifecycle decision. */
-function requireAutomationDefinition(db: CoreDb, id: string): AutomationRecord {
+function requireAutomationDefinition(db: WorkspaceDb, id: string): Schedule {
   const record = findRecurringAutomationFromDb(db, id);
   if (!record) throw new AutomationRecordNotFoundError(`Automation not found: ${id}`);
   return record;
@@ -61,21 +57,22 @@ function requireAutomationDefinition(db: CoreDb, id: string): AutomationRecord {
 
 /** Creates the original paused definition and caller Audit atomically. */
 function createAutomationDefinition(
-  db: CoreDb,
+  db: WorkspaceDb,
   userId: string,
   id: string,
   value: CreateAutomationRequest,
   timestamp: string
-): AutomationRecord {
+): Schedule {
   const input = CreateAutomationRequestSchema.strict().parse(value);
   if (input.intervalSeconds !== undefined) requireRecurringSuccessor(input, Date.parse(timestamp));
-  const record: AutomationRecord = {
+  const record: Schedule = {
     ...input,
     id,
     responsibleUserId: userId,
     actor: { kind: 'automation', id, responsibleUserId: userId },
     status: 'paused',
     revision: 1,
+    authorization: null,
     nextScheduledAt: null,
     greatestAccountedScheduledAt: null,
     createdAt: timestamp,
@@ -89,12 +86,12 @@ function createAutomationDefinition(
 
 /** Revalidates revision and seals only the original cadence inside the deciding section. */
 function updateAutomationDefinition(
-  db: CoreDb,
+  db: WorkspaceDb,
   userId: string,
   automationId: string,
   value: UpdateAutomationRequest,
   timestamp: string
-): AutomationRecord {
+): Schedule {
   const input = UpdateAutomationRequestSchema.strict().parse(value);
   let schedule = requireAutomationDefinition(db, automationId);
   if (schedule.status === 'deleted' || schedule.revision !== input.expectedRevision)
@@ -120,6 +117,7 @@ function updateAutomationDefinition(
     schedule = {
       ...schedule,
       status,
+      authorization: { userId, revision: schedule.revision + 1 },
       nextScheduledAt: new Date(scheduledAt).toISOString(),
     };
     requireRecurringSuccessor(schedule, Date.parse(scheduledAt));
@@ -149,7 +147,7 @@ function updateAutomationDefinition(
 
 /** Retains the exact terminal tombstone without cancelling accepted work. */
 function deleteAutomationDefinition(
-  db: CoreDb,
+  db: WorkspaceDb,
   userId: string,
   automationId: string,
   timestamp: string
@@ -157,7 +155,7 @@ function deleteAutomationDefinition(
   let schedule = requireAutomationDefinition(db, automationId);
   if (schedule.status === 'deleted') return;
   schedule = sealRecurringSchedule(db, schedule, timestamp);
-  const deleted: AutomationRecord = {
+  const deleted: Schedule = {
     ...schedule,
     status: 'deleted',
     revision: schedule.revision + 1,
@@ -169,46 +167,38 @@ function deleteAutomationDefinition(
 }
 
 /** Seals all old-cadence instants through the mutation time before pause, edit or delete. */
-function sealRecurringSchedule(
-  db: CoreDb,
-  schedule: AutomationRecord,
-  timestamp: string
-): AutomationRecord {
-  const now = Date.parse(timestamp);
-  if (schedule.status === 'active' && schedule.nextScheduledAt) {
-    schedule = accountRecurringExpiredPrefix(db, schedule, now, timestamp);
-    const first = schedule.nextScheduledAt === null ? null : Date.parse(schedule.nextScheduledAt);
-    for (let at = first; at !== null && at <= now; at = nextRecurringNominal(schedule, at)) {
-      const occurrence = newRecurringOccurrence(schedule, at, timestamp);
-      finishRecurringOccurrenceInDb(db, occurrence, 'cancelled', timestamp, true);
-      schedule = advanceRecurringSchedule(db, schedule, at);
-    }
-  }
-  for (const row of db.sqlite
-    .prepare(`SELECT schema_version AS schemaVersion, record_json FROM recurring_occurrences
-    WHERE schedule_id = ? AND state = 'pending'`)
-    .all(schedule.id) as JsonRow[])
-    finishRecurringOccurrenceInDb(
-      db,
-      readRetainedV1(row, () => readRecurringOccurrence(row.record_json)),
-      'cancelled',
-      timestamp
-    );
-  return { ...schedule, status: 'paused', nextScheduledAt: null };
+function sealRecurringSchedule(db: WorkspaceDb, schedule: Schedule, timestamp: string): Schedule {
+  if (schedule.status === 'active')
+    schedule = accountRecurringExpiredPrefix(db, schedule, Date.parse(timestamp), timestamp);
+  return { ...schedule, status: 'paused', authorization: null, nextScheduledAt: null };
+}
+
+export function insertOccurrence(
+  db: WorkspaceDb,
+  record: RecurringOccurrence | ExpiredOccurrenceRange
+) {
+  const kind = 'source' in record ? record.source.kind : 'range';
+  const at = 'scheduledAt' in record ? record.scheduledAt : record.firstScheduledAt;
+  const key = JSON.stringify([
+    kind,
+    'source' in record && record.source.kind === 'event' ? record.source.eventKey : at,
+  ]);
+  db.db.run(sql`INSERT INTO recurring_occurrences (id,schedule_id,kind,scheduled_at,occurrence_key,record_json)
+ VALUES (${record.id},${record.scheduleId},${kind},${Date.parse(at)},${key},${JSON.stringify(record)})`);
 }
 
 /** Records one exact old prefix and moves the same definition cursor atomically. */
 export function accountRecurringExpiredPrefix(
-  db: CoreDb,
-  schedule: AutomationRecord,
+  db: WorkspaceDb,
+  schedule: Schedule,
   now: number,
   timestamp: string,
   onError?: (error: unknown) => void
-): AutomationRecord {
+): Schedule {
   if (!schedule.nextScheduledAt) return schedule;
   const first = Date.parse(schedule.nextScheduledAt);
-  if (first > now - DEADLINE_MS) return schedule;
-  const coverage = recurringPrefixThrough(schedule, first, now - DEADLINE_MS);
+  if (first > now) return schedule;
+  const coverage = recurringPrefixThrough(schedule, first, now);
   if (!coverage) return schedule;
   const { count, last } = coverage;
   const record: ExpiredOccurrenceRange = {
@@ -225,22 +215,9 @@ export function accountRecurringExpiredPrefix(
     createdAt: timestamp,
     terminalAt: timestamp,
   };
-  db.sqlite
-    .prepare(`INSERT INTO recurring_expired_ranges
-    (id, schedule_id, workspace_id, definition_revision, first_scheduled_at, last_scheduled_at, record_json, schema_version)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?)`)
-    .run(
-      record.id,
-      record.scheduleId,
-      record.workspaceId,
-      record.definitionRevision,
-      first,
-      last,
-      JSON.stringify(record),
-      writeRetainedV1({}).schemaVersion
-    );
-  recordServerAuditEvent({
-    coreDb: db,
+  insertOccurrence(db, record);
+  recordWorkspaceAuditEvent({
+    workspaceDb: db,
     workspaceId: schedule.workspaceId,
     actor: schedule.actor,
     threadId: schedule.threadId,
@@ -265,11 +242,11 @@ function requireRecurringSuccessor(
 
 /** Advances the exact nominal cadence, retaining its final instant when the calendar ends. */
 export function advanceRecurringSchedule(
-  db: CoreDb,
-  schedule: AutomationRecord,
+  db: WorkspaceDb,
+  schedule: Schedule,
   at: number,
   onError?: (error: unknown) => void
-): AutomationRecord {
+): Schedule {
   const next = nextRecurringNominal(schedule, at, onError);
   const updated = {
     ...schedule,
@@ -280,42 +257,60 @@ export function advanceRecurringSchedule(
   return updated;
 }
 
-/** Captures immutable authored inputs before any bounded preparation starts. */
 export function newRecurringOccurrence(
-  schedule: AutomationRecord,
-  at: number,
-  timestamp: string
+  schedule: Schedule,
+  generation: number,
+  timestamp: string,
+  event?: { eventKey: string; sourceTurnId: string; threadId: string; prompt: string }
 ): RecurringOccurrence {
-  const scheduledAt = new Date(at).toISOString();
-  const requestId = recurringRequestId(schedule.id, scheduledAt);
+  if (
+    !schedule.authorization ||
+    schedule.status !== 'active' ||
+    (!event && !schedule.nextScheduledAt)
+  )
+    throw new AutomationMutationError('No current schedule authorization.');
+  const scheduledAt = event ? timestamp : schedule.nextScheduledAt!;
+  const source = event
+    ? { kind: 'event' as const, eventKey: event.eventKey, sourceTurnId: event.sourceTurnId }
+    : { kind: 'slot' as const };
+  const body = snapshot(schedule);
+  if (event) {
+    body.threadId = event.threadId;
+    body.prompt = event.prompt;
+  }
   return {
-    id: deriveEntityId('occ', [schedule.id, scheduledAt]),
-    requestId,
+    ...occurrenceIdentity(
+      schedule.id,
+      scheduledAt,
+      source,
+      generation,
+      schedule.workspaceId,
+      body.threadId,
+      body.actor
+    ),
     scheduleId: schedule.id,
     workspaceId: schedule.workspaceId,
-    definitionRevision: schedule.revision,
+    generation,
+    source,
     scheduledAt,
-    deadline: new Date(at + DEADLINE_MS).toISOString(),
-    snapshot: snapshot(schedule),
-    resolvedPayload: null,
-    state: 'pending',
-    attempts: [],
-    queueEntryId: null,
-    turnId: null,
+    definitionRevision: schedule.revision,
+    initiatedBy: schedule.authorization.userId,
+    snapshot: body,
+    inputDigest: sha256Hex(body.prompt),
     createdAt: timestamp,
-    terminalAt: null,
+    outcome: null,
   };
 }
 
-/** Attributes a definition mutation to its actual caller in the same Core transaction. */
+/** Attributes a definition mutation to its actual caller in the same Workspace transaction. */
 function auditAutomationDefinition(
-  db: CoreDb,
-  schedule: AutomationRecord,
+  db: WorkspaceDb,
+  schedule: Schedule,
   userId: string,
   action: 'create' | 'edit' | 'pause' | 'resume' | 'delete'
 ): void {
-  recordServerAuditEvent({
-    coreDb: db,
+  recordWorkspaceAuditEvent({
+    workspaceDb: db,
     workspaceId: schedule.workspaceId,
     actor: { kind: 'user', id: userId },
     threadId: schedule.threadId,
@@ -330,7 +325,7 @@ function auditAutomationDefinition(
 }
 
 /** Writes one definition and the indexed cursor under the caller's transaction when present. */
-function writeRecurringScheduleInDb(db: CoreDb, record: AutomationRecord, insert = false): void {
+function writeRecurringScheduleInDb(db: WorkspaceDb, record: Schedule, insert = false): void {
   readRecurringSchedule(JSON.stringify(record));
   if (!insert) requireAutomationDefinition(db, record.id);
   const values = [
@@ -353,9 +348,8 @@ function writeRecurringScheduleInDb(db: CoreDb, record: AutomationRecord, insert
       .run(...values, record.id);
 }
 
-type JsonRow = { schemaVersion: unknown; record_json: string };
 /** Preserves the exact old authored request in each occurrence and missed-history range. */
-function snapshot(schedule: AutomationRecord): RecurringOccurrence['snapshot'] {
+function snapshot(schedule: Schedule): RecurringOccurrence['snapshot'] {
   return {
     threadId: schedule.threadId,
     actor: schedule.actor,
@@ -365,4 +359,37 @@ function snapshot(schedule: AutomationRecord): RecurringOccurrence['snapshot'] {
     ...(schedule.profileId === undefined ? {} : { profileId: schedule.profileId }),
     ...(schedule.modelId === undefined ? {} : { modelId: schedule.modelId }),
   };
+}
+
+/** Publish the occurrence, original prompt and Audit together in the Workspace. */
+export function fire(db: WorkspaceDb, r: RecurringOccurrence) {
+  const scope = {
+    workspaceId: db.workspaceId,
+    threadId: r.snapshot.threadId,
+    turnId: r.turnId,
+    originalInvocationId: r.requestId,
+  };
+  const prepared = prepareWorkspaceQueueInput(db, scope, {
+    input: {
+      owner: { kind: 'workspace', workspaceId: db.workspaceId },
+      inputId: deriveEntityId('it', ['task-user', r.turnId]),
+      digest: r.inputDigest,
+    },
+    text: r.snapshot.prompt,
+  });
+  insertOccurrence(db, r);
+  commitWorkspaceQueueInputBatch(db, prepared);
+  recordWorkspaceAuditEvent({
+    workspaceDb: db,
+    workspaceId: db.workspaceId,
+    threadId: scope.threadId,
+    actor: r.snapshot.actor,
+    action: 'recurring.occurrence.record',
+    resource: r.id,
+    resourceRevision: r.definitionRevision,
+    outcome: 'succeeded',
+    summary: 'Recorded scheduled input.',
+    now: new Date(r.createdAt),
+  });
+  return r;
 }

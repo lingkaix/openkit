@@ -1,60 +1,65 @@
-import { TimestampSchema } from '@openkit/protocol';
 import { z } from 'zod';
 import {
-  StoredAutomationCadenceV1Schema,
-  StoredRecurringOccurrenceV1Schema,
-} from './recurring-retained-v1.js';
+  AutomationDefinitionMutationSchema,
+  automationActorSchema,
+} from './control-store-admission-codecs.js';
+import type { ExpiredOccurrenceRange, RecurringOccurrence, Schedule } from './recurring-records.js';
+import { StoredRecurringOccurrenceV1Schema } from './recurring-retained-v1.js';
 
-/** Original bounded selectors and exact retained-row CAS, never a permission or persisted revision. */
-const row = {
-  id: z.string().min(1),
-  workspaceId: z.string().min(1),
-  rowDigest: z.string().regex(/^[a-f0-9]{64}$/),
-};
-const occurrence = z
-  .object({ ...row, scheduleId: z.string().min(1), scheduledAt: TimestampSchema })
-  .strict();
-const schedule = z
-  .object({
-    ...row,
-    ...StoredAutomationCadenceV1Schema.shape,
-    revision: z.number().int().positive(),
-    nextScheduledAt: TimestampSchema.nullable(),
-  })
-  .strict()
-  .refine((value) => StoredAutomationCadenceV1Schema.safeParse(value).success);
-/** Only scheduling projections cross to Main; original prompt and package bodies remain in Core. */
-export const AutomationScanPlanSchema = z
-  .object({
-    pending: z.array(occurrence).max(128),
-    due: z.array(schedule).max(128),
-    stale: z.array(occurrence).max(128),
-    expired: z.array(schedule).max(128),
-    pendingSchedules: z.array(schedule).max(128),
-  })
-  .strict();
-export type AutomationScanPlan = z.infer<typeof AutomationScanPlanSchema>;
-/** Exact closed scan request; actual Main guards remain process-local and held through ACK. */
+const id = z.string().min(1);
+const timestamp = z.iso.datetime();
+const eventKey = id.max(1024);
 export const ControlAutomationScannerSchema = z.discriminatedUnion('action', [
-  z.object({ action: z.literal('plan'), timestamp: TimestampSchema }).strict(),
-  z
-    .object({
-      action: z.literal('publish'),
-      timestamp: TimestampSchema,
-      expected: AutomationScanPlanSchema,
-      workspaceIds: z.array(z.string().min(1)).max(512),
-    })
-    .strict(),
+  z.strictObject({ action: z.literal('lineage'), id }),
+  z.strictObject({ action: z.literal('get'), id }),
+  z.strictObject({ action: z.literal('list') }),
+  z.strictObject({
+    action: z.literal('history'),
+    id,
+    limit: z.number().int().min(1).max(128),
+    before: timestamp.optional(),
+  }),
+  z.strictObject({
+    action: z.literal('definition'),
+    mutation: AutomationDefinitionMutationSchema,
+    userId: id,
+    actor: automationActorSchema.optional(),
+    timestamp,
+  }),
+  z.strictObject({ action: z.literal('wake') }),
+  z.strictObject({ action: z.literal('scan'), timestamp }),
+  z.strictObject({ action: z.literal('find'), queueEntryId: id }),
+  z.strictObject({ action: z.literal('duplicate'), scheduleId: id, eventKey }),
+  z.strictObject({
+    action: z.literal('event'),
+    scheduleId: id,
+    eventKey,
+    queueEntryId: id,
+    sourceTurnId: id,
+    threadId: id,
+    prompt: id,
+    timestamp,
+  }),
+  z.strictObject({
+    action: z.literal('outcome'),
+    queueEntryId: id,
+    outcome: StoredRecurringOccurrenceV1Schema.shape.outcome.unwrap(),
+  }),
 ]);
 export type ControlAutomationScanner = z.infer<typeof ControlAutomationScannerSchema>;
-/** A readonly projection or the original bounded occurrence list, never a new durable shape. */
-export const ControlAutomationScannerResultSchema = z.discriminatedUnion('kind', [
-  z.object({ kind: z.literal('plan'), plan: AutomationScanPlanSchema }).strict(),
-  z
-    .object({
-      kind: z.literal('published'),
-      occurrences: z.array(StoredRecurringOccurrenceV1Schema).max(128),
-    })
-    .strict(),
-]);
-export type ControlAutomationScannerResult = z.infer<typeof ControlAutomationScannerResultSchema>;
+export type ControlAutomationScannerResult =
+  | { kind: 'lineage'; ownerUserId: string | null }
+  | { kind: 'schedule'; record: Schedule | null }
+  | { kind: 'list'; items: Schedule[] }
+  | {
+      kind: 'history';
+      items: (
+        | { kind: 'occurrence'; record: RecurringOccurrence }
+        | { kind: 'expired-range'; record: ExpiredOccurrenceRange }
+      )[];
+      nextBefore: string | null;
+    }
+  | { kind: 'wake'; at: number | null }
+  | { kind: 'scan'; occurrences: RecurringOccurrence[] }
+  | { kind: 'occurrence'; record: RecurringOccurrence | null }
+  | { kind: 'conflict' | 'missing' | 'denied'; message: string };

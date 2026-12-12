@@ -164,7 +164,7 @@ function readInputRow(
       db.workspaceId !== scope.workspaceId ||
       db.dataRoot !== dataRoot ||
       !db.sqlite.open ||
-      !db.sqlite.readonly
+      (!db.sqlite.readonly && (isMainThread || !borrowed || !db.sqlite.inTransaction))
     )
       return null;
     let statement = inputReadStatements.get(db.sqlite);

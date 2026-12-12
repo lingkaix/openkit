@@ -19,7 +19,6 @@ import { parseJsoncObject } from '../config/jsonc.js';
 import { assertPortableKnowledgeOverview } from '../context/knowledge-overview.js';
 import { readPortableWorkspaceNotebookPages } from '../knowledge/notebook-workspace-portability.js';
 import { reserveCanonicalFileWrite } from './canonical-write-capacity.js';
-import { validateRecurringPortableHistory } from './recurring-portable-history.js';
 import { StoredProductRetrievalTraceV1Schema } from './retrieval-trace-retained-v1.js';
 import { assertRetrievalTraceIdentity, retrievalTraceRelativePath } from './retrieval-traces.js';
 import { readAdmittedWorkspaceKnowledgeSelection } from './workspace-file-records.js';
@@ -29,7 +28,6 @@ const RetrievalTraceReaderSchema = StoredProductRetrievalTraceV1Schema;
 /** Authoritative file-backed workspace state that is portable but not owned by canonical protocol records. */
 export interface WorkspacePortableFileState {
   /** Immutable imported source history; never interpreted as target schedule authority. */
-  readonly recurringHistory?: string | null;
   /** Immutable query-owned retrieval traces keyed by canonical Workspace-relative path. */
   readonly retrievalTraceFiles: ReadonlyMap<string, ProductRetrievalTrace>;
   /** Exact workspace configuration text, or null when absent. */
@@ -70,10 +68,7 @@ export function readWorkspacePortableFileState(
 
   assertCanonicalDirectory(root);
   const selection = readAdmittedWorkspaceKnowledgeSelection(root, owners.workspaceId);
-  const recurringHistory = readOptionalText(root, 'imports/recurrence-history.json');
-  if (recurringHistory !== null) validateRecurringPortableHistory(recurringHistory);
   return {
-    recurringHistory,
     retrievalTraceFiles: readWorkspaceRetrievalTraceFiles(root, owners),
     workspaceConfig: readOptionalText(root, 'config/workspace.jsonc'),
     workspaceSchema: selection.scopeSchemaText,
@@ -96,10 +91,6 @@ export function writeWorkspacePortableFileState(
   const root = resolve(workspaceRoot);
 
   assertCanonicalDirectory(root);
-  if (state.recurringHistory != null) {
-    validateRecurringPortableHistory(state.recurringHistory);
-    writeText(root, 'imports/recurrence-history.json', state.recurringHistory, false);
-  }
   if (state.workspaceConfig !== null) {
     const imported = readRetainedV1(parseJsoncObject(state.workspaceConfig), (value) =>
       WorkspaceConfigSchema.parse(value)

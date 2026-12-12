@@ -471,6 +471,37 @@ CREATE TABLE `runtime_evidence` (
   `collected_at` text
 , `schema_version` integer DEFAULT 1 NOT NULL);
 --> statement-breakpoint
+CREATE TABLE recurring_schedules (
+  id TEXT PRIMARY KEY NOT NULL,
+  workspace_id TEXT NOT NULL,
+  responsible_user_id TEXT NOT NULL,
+  status TEXT NOT NULL,
+  revision INTEGER NOT NULL,
+  next_scheduled_at INTEGER,
+  record_json TEXT NOT NULL,
+  schema_version INTEGER DEFAULT 1 NOT NULL
+);
+--> statement-breakpoint
+CREATE INDEX recurring_schedules_due_idx ON recurring_schedules(status, next_scheduled_at);
+--> statement-breakpoint
+CREATE TABLE recurring_occurrences (
+  id TEXT PRIMARY KEY NOT NULL,
+  schedule_id TEXT NOT NULL REFERENCES recurring_schedules(id),
+  occurrence_key TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  scheduled_at INTEGER NOT NULL,
+  record_json TEXT NOT NULL,
+  schema_version INTEGER DEFAULT 1 NOT NULL,
+  queue_entry_id TEXT GENERATED ALWAYS AS (json_extract(record_json, '$.queueEntryId')) UNIQUE,
+  outcome TEXT GENERATED ALWAYS AS (json_extract(record_json, '$.outcome.kind')),
+  UNIQUE(schedule_id, occurrence_key)
+);
+--> statement-breakpoint
+CREATE INDEX recurring_occurrences_history_idx ON recurring_occurrences(schedule_id, scheduled_at);
+--> statement-breakpoint
+CREATE INDEX recurring_occurrences_unsettled_idx ON recurring_occurrences(scheduled_at,id)
+  WHERE outcome IS NULL AND kind <> 'range';
+--> statement-breakpoint
 CREATE TABLE `staged_workspace_reviews` (
 	`review_id` text NOT NULL,
 	`workspace_id` text NOT NULL,

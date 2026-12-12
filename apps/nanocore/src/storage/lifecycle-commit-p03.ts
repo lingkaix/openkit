@@ -188,6 +188,15 @@ export function commitInSingleFileTransaction<TEvidence, TResult>(
   return sqlite.transaction(run)();
 }
 
+/** Retains one read snapshot for all contributing owners without publishing a decision. */
+export function readSingleFileSnapshot<T>(sqlite: Database.Database, read: () => T): T {
+  return commitInSingleFileTransaction(
+    sqlite,
+    () => ({ kind: 'proceed', evidence: null }),
+    () => {},
+    read
+  );
+}
 export interface RegisteredCommitWithReadbackOptions<TCommitted, TEffectResult = void> {
   readonly originalKey: string;
   /** Posts the registered P03 Worker mutation. */

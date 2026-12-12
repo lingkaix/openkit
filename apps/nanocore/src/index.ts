@@ -91,7 +91,6 @@ import { closeRetrievalServices, getRetrievalService } from './retrieval-service
 import { bindCreateReceiptRecovery } from './runtime/nanohost-create-settlement.js';
 import { createProductionNanoHostSessionDispatch } from './runtime/nanohost-session-dispatch.js';
 import { recoverPendingRequestsAtBoot } from './runtime/pending-request-flow.js';
-import { prepareRecurringOccurrence } from './runtime/recurring-schedule-preparation.js';
 import {
   type RecurringScheduleService,
   startRecurringScheduleService,
@@ -1106,21 +1105,18 @@ recurringSchedules = startRecurringScheduleService({
   prepareKnowledgeMaintenance: (instant) => prepareKnowledgeMaintenance?.(instant),
   schedules: automationStore,
   store,
-  withWorkspaceMembership: (workspaceId, userId, run) =>
+  withWorkspaceMembership: (workspaceId, memberUserIds, run) =>
     withWorkerWorkspaceMembership(
       automationStore.coreDb,
-      { mode: 'workspace', workspaceId, ...(userId && { memberUserIds: [userId] }) },
+      { mode: 'workspace', workspaceId, memberUserIds },
       run
     ),
-  prepare: (occurrence) =>
-    prepareRecurringOccurrence({
-      occurrence,
-      snapshot: runtimeConfigManager.current(),
-      store,
-      backendId: turnExecutor.executionBackend?.id ?? null,
-      providerCredentialConfigured,
-      subscriptionAccounts: providerSubscriptionAccountManager,
-    }),
+  snapshot: () => runtimeConfigManager.current(),
+  turnExecutor,
+  workerPlacement,
+  providerCredentialConfigured,
+  providerCredentialResolver: schedulerProviderCredentialResolver,
+  subscriptionAccounts: providerSubscriptionAccountManager,
   onError: () => console.warn('Recurring schedule maintenance requires inspection.'),
 });
 schedulerAttemptMaintenance = startSchedulerAttemptMaintenanceService({

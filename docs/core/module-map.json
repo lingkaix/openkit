@@ -186,7 +186,7 @@
         {
           "id": "P33",
           "path": "apps/nanocore/src/storage/control-store-input.ts",
-          "exports": ["commandInputHash"]
+          "exports": ["commandInputHash", "presentControlFacts"]
         },
         {
           "id": "P03",
@@ -200,6 +200,7 @@
             "ControlStoreWorkerError",
             "LifecycleCommitUnknownError",
             "commitInSingleFileTransaction",
+            "readSingleFileSnapshot",
             "executeRegisteredCommitWithReadback",
             "isControlWorkerCommitUnknown",
             "notifyHostLossInTransaction",
@@ -374,6 +375,11 @@
       ],
       "ports": [
         {
+          "id": "P57",
+          "path": "apps/nanocore/src/auth/operation-authorizer.ts",
+          "exports": ["isWorkspaceOperationAuthorized"]
+        },
+        {
           "id": "P05",
           "path": "apps/nanocore/src/auth/policy-port.ts",
           "exports": ["PolicyPort"]
@@ -482,6 +488,11 @@
         "apps/nanocore/src/storage/workspace-terminal-publication.ts"
       ],
       "ports": [
+        {
+          "id": "P56",
+          "path": "apps/nanocore/src/runtime/goal-task-policy-context.ts",
+          "exports": ["scheduledWorkerPrincipal", "readScheduledWorkerPrincipal"]
+        },
         {
           "id": "P30",
           "path": "apps/nanocore/src/storage/artifacts/artifact-version-records.ts",
@@ -630,8 +641,6 @@
         "apps/nanocore/src/runtime/orchestrator.ts",
         "apps/nanocore/src/runtime/prepare-next-turn.ts",
         "apps/nanocore/src/runtime/product-turn-start.ts",
-        "apps/nanocore/src/runtime/recurring-queue-input.ts",
-        "apps/nanocore/src/runtime/recurring-schedule-preparation.ts",
         "apps/nanocore/src/runtime/recurring-schedule-service.ts",
         "apps/nanocore/src/runtime/scheduler-admission-operations.ts",
         "apps/nanocore/src/runtime/scheduler-attempt-maintenance-service.ts",
@@ -680,7 +689,6 @@
         "apps/nanocore/src/storage/automation-definition-native.ts",
         "apps/nanocore/src/storage/automation-scanner-codecs.ts",
         "apps/nanocore/src/storage/automation-scanner-native.ts",
-        "apps/nanocore/src/storage/automation-scanner-selection.ts",
         "apps/nanocore/src/storage/control-store-admission-codecs.ts",
         "apps/nanocore/src/storage/control-store-admission.ts",
         "apps/nanocore/src/storage/control-store-checkpoints.ts",
@@ -689,7 +697,6 @@
         "apps/nanocore/src/storage/core-journal-native.ts",
         "apps/nanocore/src/storage/execution-attempt-codecs.ts",
         "apps/nanocore/src/storage/execution-attempt-native.ts",
-        "apps/nanocore/src/storage/external-trigger-admissions.ts",
         "apps/nanocore/src/storage/harness-lifecycle-codecs.ts",
         "apps/nanocore/src/storage/harness-lifecycle-native.ts",
         "apps/nanocore/src/storage/nanohost-retirement-native.ts",
@@ -699,7 +706,6 @@
         "apps/nanocore/src/storage/nanohost-submitted-lease.ts",
         "apps/nanocore/src/storage/nanohost-worker-binding.ts",
         "apps/nanocore/src/storage/openai-agents-port.ts",
-        "apps/nanocore/src/storage/recurring-attempt-native.ts",
         "apps/nanocore/src/storage/recurring-portable-history.ts",
         "apps/nanocore/src/storage/recurring-records.ts",
         "apps/nanocore/src/storage/recurring-retained-v1.ts",
@@ -738,9 +744,23 @@
       ],
       "ports": [
         {
+          "id": "P55",
+          "path": "apps/nanocore/src/storage/recurring-records.ts",
+          "exports": ["acceptedOccurrence"]
+        },
+        {
+          "id": "P54",
+          "path": "apps/nanocore/src/storage/recurring-portable-history.ts",
+          "exports": ["exportRecurringPortableHistory", "readRecurringPortableHistory"]
+        },
+        {
           "id": "P38",
           "path": "apps/nanocore/src/storage/control-store-admission-codecs.ts",
-          "exports": ["ArtifactCommandReceiptSchema"]
+          "exports": [
+            "ArtifactCommandReceiptSchema",
+            "AutomationMutationError",
+            "AutomationRecordNotFoundError"
+          ]
         },
         {
           "id": "P08",
@@ -947,7 +967,6 @@
         "apps/nanocore/src/channels/**",
         "apps/nanocore/src/external-trigger-operations.ts",
         "apps/nanocore/src/notifications/**",
-        "apps/nanocore/src/runtime/external-trigger-source.ts",
         "apps/nanocore/src/runtime/recurring-turn-publication.ts",
         "apps/nanocore/src/storage/attention-attempt-claim-codecs.ts",
         "apps/nanocore/src/storage/attention-attempt-claim-native.ts",
@@ -968,6 +987,11 @@
         "apps/nanocore/src/storage/communication-writer.ts"
       ],
       "ports": [
+        {
+          "id": "P58",
+          "path": "apps/nanocore/src/runtime/recurring-turn-publication.ts",
+          "exports": ["recurringCanonicalTurnPublicationIssue"]
+        },
         {
           "id": "P12",
           "path": "apps/nanocore/src/channels/discord-owner.ts",
@@ -1284,9 +1308,18 @@
       ],
       "ports": [
         {
+          "id": "P53",
+          "path": "apps/nanocore/src/audit-events.ts",
+          "exports": ["recordWorkspaceAuditEvent"]
+        },
+        {
           "id": "P34",
           "path": "apps/nanocore/src/operation-error.ts",
-          "exports": ["IdempotencyKeyConflictError", "WORKSPACE_ACCESS_DENIED"]
+          "exports": [
+            "IdempotencyKeyConflictError",
+            "WORKSPACE_ACCESS_DENIED",
+            "TurnStartValidationError"
+          ]
         },
         {
           "id": "P20",
@@ -1702,7 +1735,7 @@
       },
       "automation-scanner": {
         "owner": "Execution",
-        "files": ["core"]
+        "files": ["workspace"]
       },
       "backend-session": {
         "owner": "Execution",

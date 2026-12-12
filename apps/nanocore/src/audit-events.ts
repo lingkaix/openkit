@@ -13,6 +13,8 @@ import {
   RequestIdSchema,
   writeRetainedV1,
 } from '@openkit/protocol';
+import { sql } from 'drizzle-orm';
+import { drizzle } from 'drizzle-orm/better-sqlite3';
 import { readAuditEventRowV1 } from './policy/retained-records-v1.js';
 import type { ControlSqlStatement } from './storage/control-store-worker-protocol.js';
 import type { CoreDb, UserDb, WorkspaceDb } from './storage/db.js';
@@ -260,21 +262,13 @@ export function listWorkspaceAuditEvents(
  *
  * @param workspaceDb Workspace-local Audit authority.
  * @param workspaceId Exact selected Workspace.
- * @param coreDb Optional home of the recurring transaction exception.
  * @returns Portable Audit events in stable export order.
  */
 export function listPortableWorkspaceAuditEvents(
   workspaceDb: WorkspaceDb,
-  workspaceId: string,
-  coreDb?: CoreDb
+  workspaceId: string
 ): AuditEvent[] {
-  const events = listSqliteAuditEvents(workspaceDb.sqlite, workspaceId);
-  if (coreDb) events.push(...listSqliteAuditEvents(coreDb.sqlite, workspaceId, true));
-  return events.sort(
-    (left, right) =>
-      compareCodeUnits(left.createdAt ?? '', right.createdAt ?? '') ||
-      compareCodeUnits(left.id, right.id)
-  );
+  return listWorkspaceAuditEvents(workspaceDb, workspaceId);
 }
 
 /**
@@ -282,40 +276,16 @@ export function listPortableWorkspaceAuditEvents(
  *
  * @param sqlite Core, User, Workspace, or App database handle.
  * @param workspaceId Selects one Workspace in SQL before decoding any event content.
- * @param portableRecurringOnly Restricts Core rows to accepted recurring actions and retained subject identity before decoding.
  * @returns Protocol audit events in stable storage order.
  */
 export function listSqliteAuditEvents(
   sqlite: CoreDb['sqlite'],
-  workspaceId?: string,
-  portableRecurringOnly = false
+  workspaceId?: string
 ): KernelAuditEvent[] {
-  if (portableRecurringOnly && workspaceId === undefined)
-    throw new Error('Portable recurring Audit requires a Workspace selector.');
-  return sqlite
-    .prepare(
-      `SELECT event.*
-      FROM audit_events event
-      ${workspaceId === undefined ? '' : 'WHERE workspace_id = ?'}
-      ${
-        portableRecurringOnly
-          ? `AND (
-        (action IN ('recurring.schedule.create', 'recurring.schedule.edit',
-          'recurring.schedule.pause', 'recurring.schedule.resume', 'recurring.schedule.delete')
-          AND EXISTS (SELECT 1 FROM recurring_schedules source
-            WHERE source.workspace_id = event.workspace_id AND source.id = event.resource))
-        OR (action = 'recurring.occurrence.terminal'
-          AND EXISTS (SELECT 1 FROM recurring_occurrences source
-            WHERE source.workspace_id = event.workspace_id AND source.id = event.resource))
-        OR (action = 'recurring.expired-range.record'
-          AND EXISTS (SELECT 1 FROM recurring_expired_ranges source
-            WHERE source.workspace_id = event.workspace_id AND source.id = event.resource))
-      )`
-          : ''
-      }
-      ORDER BY created_at, audit_event_id`
+  return drizzle(sqlite)
+    .all(
+      sql`SELECT * FROM audit_events ${workspaceId === undefined ? sql.empty() : sql`WHERE workspace_id=${workspaceId}`} ORDER BY created_at,audit_event_id`
     )
-    .all(...(workspaceId === undefined ? [] : [workspaceId]))
     .map(auditEventFromRow);
 }
 

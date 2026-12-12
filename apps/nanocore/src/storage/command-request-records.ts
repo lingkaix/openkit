@@ -1237,14 +1237,7 @@ export function mapCommandRequestRow(row: CommandRequestRow): CommandRequestReco
 /** Decodes the fixed receipt payload after its SQL row or native App format has been admitted. */
 function decodeCommandRequestPayloadV1(row: CommandRequestRow): CommandRequestRecord {
   const scope = parseCommandScope(row.command, JSON.parse(row.scopeJson));
-  if (row.command === 'scheduler.external-trigger.admit') {
-    if (
-      row.expiresAt !== null ||
-      row.requestId !== scope.eventKey ||
-      row.key !== commandRequestKey(row.command, row.requestId, scope)
-    )
-      throw new Error('The retained external-event command identity conflicts.');
-  } else if (row.expiresAt === null) {
+  if (row.expiresAt === null) {
     throw new Error('An ordinary command receipt has no expiry.');
   }
   return {
@@ -1386,15 +1379,6 @@ export function insertNativeAdmissionReceipt(
       receipt.createdAt,
       receipt.expiresAt
     );
-}
-
-/** Removes only permanent trigger joins whose schedules are in the proved Workspace deletion. */
-export function deleteWorkspaceTriggerReceipts(db: CoreDb, workspaceId: string): void {
-  assertControlProductWriter(db.sqlite);
-  db.sqlite
-    .prepare(`DELETE FROM idempotency_requests WHERE command_name = 'scheduler.external-trigger.admit'
-        AND json_extract(scope_json,'$.scheduleId') IN (SELECT id FROM recurring_schedules WHERE workspace_id = ?)`)
-    .run(workspaceId);
 }
 
 /** Records the original Workspace deletion receipt alongside the owning Core lifecycle write. */

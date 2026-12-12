@@ -6,7 +6,6 @@ import {
   compareCodeUnits,
   DeploymentIdSchema,
   RequestIdSchema,
-  readRetainedV1,
   TimestampSchema,
   UserIdSchema,
   WorkspaceIdSchema,
@@ -35,14 +34,11 @@ import { listStoredWorkspaceEvidenceBundles } from './evidence-bundles.js';
 import { listExportableWorkspacePermissionDecisions } from './policy/permission-decisions.js';
 import { listWorkspaceQuarantineRecords } from './runtime/workspace-quarantine-records.js';
 import type { CoreDb, WorkspaceDb } from './storage/db.js';
-import { listWorkspaceExternalTriggerAdmissions } from './storage/external-trigger-admissions.js';
 import { readDataRootLayoutMarker } from './storage/fs-layout.js';
 import {
-  deleteWorkspaceRecurringChildren,
-  ExpiredOccurrenceRangeSchema,
-  readRecurringOccurrence,
-  readRecurringSchedule,
-} from './storage/recurring-records.js';
+  exportRecurringPortableHistory,
+  readRecurringPortableHistory,
+} from './storage/recurring-portable-history.js';
 import { assertSafeWorkspacePathSegment } from './storage/workspace-file-records.js';
 import { listExportableWorkspaceVaultUseRecords } from './vault/vault-use-records.js';
 
@@ -133,33 +129,6 @@ export type WorkspaceDeletionClosure = z.infer<typeof WorkspaceDeletionClosureSc
 export type VerifiedWorkspaceDeletionClosure = WorkspaceDeletionClosure & {
   readonly manifestDigest: string;
 };
-
-/** Prepares retirement of the Core facts already retained in the exact sealed closure. */
-export function prepareWorkspaceDeletionRetirements(
-  coreDb: CoreDb,
-  workspaceId: string,
-  _ownerId: string,
-  _now: string
-) {
-  const recurringAudit = listSqliteAuditEvents(coreDb.sqlite, workspaceId, true);
-  const triggerReceipts = listWorkspaceExternalTriggerAdmissions(coreDb, workspaceId);
-  return [
-    ...triggerReceipts.map(({ scheduleId, eventKey }) => ({
-      mode: 'run' as const,
-      sql: `DELETE FROM idempotency_requests WHERE command_name = 'scheduler.external-trigger.admit'
-        AND json_extract(scope_json,'$.scheduleId') = ? AND request_id = ?`,
-      parameters: [scheduleId, eventKey],
-      expectChanges: 1,
-    })),
-    ...deleteWorkspaceRecurringChildren(undefined, workspaceId),
-    ...recurringAudit.map(({ id }) => ({
-      mode: 'run' as const,
-      sql: 'DELETE FROM audit_events WHERE workspace_id = ? AND audit_event_id = ?',
-      parameters: [workspaceId, id],
-      expectChanges: 1,
-    })),
-  ];
-}
 
 /** Returns product-safe legal-hold record ids from every current durable owner. */
 export function listWorkspaceDeletionHoldRecordIds(
@@ -297,7 +266,9 @@ export function createWorkspaceDeletionClosure(input: {
         join(closureRoot, 'evidence', bundle.id)
       );
     }
-    const recurringHistory = captureRecurringClosureHistory(input.coreDb, input.workspaceId);
+    const recurringHistory = JSON.stringify(
+      exportRecurringPortableHistory(workspaceDb.sqlite, input.workspaceId)
+    );
     writePrivateText(join(closureRoot, RECURRING_HISTORY_PATH), `${recurringHistory.trimEnd()}\n`);
     const contentInventory = listRegularFiles(closureRoot)
       .map((path) => inventoryEntry(closureRoot, path))
@@ -407,7 +378,9 @@ export function verifyWorkspaceDeletionClosure(input: {
   );
   assertClosureShape(input.closureRoot, retainedEvidenceIds);
   const text = readFileSync(join(input.closureRoot, RECURRING_HISTORY_PATH), 'utf8');
-  validateRecurringClosureHistory(text, input.workspaceId);
+  const history = readRecurringPortableHistory(JSON.parse(text));
+  if (history.schedules.some((s) => s.workspaceId !== input.workspaceId))
+    throw new Error('Recurring closure Workspace mismatch.');
   return { ...manifest, manifestDigest: digestText(manifestText) };
 }
 
@@ -529,87 +502,4 @@ function assertClosureShape(root: string, retainedEvidenceIds: ReadonlySet<strin
 
 function digestText(value: string | Buffer): string {
   return `sha256:${createHash('sha256').update(value).digest('hex')}`;
-}
-
-/** Captures complete native source history for the restricted same-deployment closure, never portable import. */
-function captureRecurringClosureHistory(coreDb: CoreDb, workspaceId: string): string {
-  const readRows = (
-    table: 'recurring_schedules' | 'recurring_occurrences' | 'recurring_expired_ranges'
-  ) =>
-    (
-      coreDb.sqlite
-        .prepare(
-          `SELECT schema_version AS schemaVersion, record_json FROM ${table} WHERE workspace_id = ? ORDER BY id`
-        )
-        .all(workspaceId) as { schemaVersion: unknown; record_json: string }[]
-    ).map((row) => readRetainedV1(row, () => JSON.parse(row.record_json)));
-  const schedules = readRows('recurring_schedules');
-  const occurrences = readRows('recurring_occurrences');
-  const expiredRanges = readRows('recurring_expired_ranges');
-  const externalAdmissions = listWorkspaceExternalTriggerAdmissions(coreDb, workspaceId);
-  const text = JSON.stringify({
-    historyVersion: 1,
-    sources:
-      schedules.length || occurrences.length || expiredRanges.length
-        ? [{ workspaceId, schedules, occurrences, expiredRanges, externalAdmissions }]
-        : [],
-  });
-  validateRecurringClosureHistory(text, workspaceId);
-  return text;
-}
-
-/** Validates native recurrence ownership while retaining its exact source bytes and additive content. */
-function validateRecurringClosureHistory(text: string, workspaceId: string): void {
-  const sourceSchema = z
-    .object({
-      workspaceId: z.string(),
-      schedules: z.array(z.record(z.string(), z.unknown())),
-      occurrences: z.array(z.record(z.string(), z.unknown())),
-      expiredRanges: z.array(z.record(z.string(), z.unknown())),
-      requiredFeatures: z.array(z.never()).optional(),
-    })
-    .passthrough();
-  const bundle = z
-    .object({
-      historyVersion: z.literal(1),
-      sources: z.array(sourceSchema).max(1),
-      requiredFeatures: z.array(z.never()).optional(),
-    })
-    .passthrough()
-    .parse(JSON.parse(text));
-  for (const source of bundle.sources) {
-    if (source.workspaceId !== workspaceId)
-      throw new Error('Recurring closure Workspace mismatch.');
-    const schedules = new Map(
-      source.schedules.map((row) => {
-        const schedule = readRecurringSchedule(JSON.stringify(row));
-        if (schedule.workspaceId !== workspaceId)
-          throw new Error('Recurring closure definition ownership mismatch.');
-        return [schedule.id, schedule] as const;
-      })
-    );
-    if (schedules.size !== source.schedules.length)
-      throw new Error('Recurring closure repeats a definition.');
-    for (const row of source.occurrences) {
-      const occurrence = readRecurringOccurrence(JSON.stringify(row));
-      const schedule = schedules.get(occurrence.scheduleId);
-      if (
-        !schedule ||
-        occurrence.workspaceId !== workspaceId ||
-        occurrence.snapshot.actor.responsibleUserId !== schedule.responsibleUserId
-      )
-        throw new Error('Recurring closure occurrence ownership mismatch.');
-    }
-    for (const row of source.expiredRanges) {
-      const range = ExpiredOccurrenceRangeSchema.parse(row);
-      const schedule = schedules.get(range.scheduleId);
-      if (
-        !schedule ||
-        range.workspaceId !== workspaceId ||
-        range.snapshot.actor.id !== schedule.id ||
-        range.snapshot.actor.responsibleUserId !== schedule.responsibleUserId
-      )
-        throw new Error('Recurring closure range ownership mismatch.');
-    }
-  }
 }

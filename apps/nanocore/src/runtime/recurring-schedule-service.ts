@@ -1,53 +1,38 @@
 import { resolve } from 'node:path';
-import { isDeepStrictEqual } from 'node:util';
-import { responsibleUserIdForActor } from '@openkit/protocol';
+import { deriveEntityId } from '@openkit/protocol';
 import { currentWorkspaceAuthority } from '../auth/operation-authorizer.js';
 import { isThreadIdVisible } from '../auth/thread-visibility.js';
+import type { AutomationStore } from '../lib/automation-store.js';
+import { StoreRecordNotFoundError } from '../lib/store.js';
+import { TurnStartValidationError, WORKSPACE_ACCESS_DENIED } from '../operation-error.js';
+import { findSchedulerAdmissionForStart } from '../scheduler-records.js';
 import {
-  type AutomationStore,
-  findStagedRecurringQueueInput,
-  stageRecurringQueueInput,
-} from '../lib/automation-store.js';
-import { type FsStore, StoreRecordNotFoundError } from '../lib/store.js';
-import { OperationError } from '../operation-error.js';
-import {
-  type CoreSchedulerQueueEntry,
-  listQueuedSchedulerAdmissionEntries,
-  requireSchedulerAdmissionEntry,
-} from '../scheduler-records.js';
-import { admitCoreScheduler } from '../storage/control-store-admission.js';
-import {
-  type ControlStorePublicationGuard,
-  ControlStoreWorkerError,
   getControlStoreWorkerClient,
+  readWorkspaceLifecycleAtRoot,
 } from '../storage/control-store-worker-client.js';
-import {
-  findAcceptedRecurringOccurrenceForQueue,
-  RecurringAdmissionPayloadSchema,
-  type RecurringOccurrence,
-  type RecurringPreparation,
-} from '../storage/recurring-records.js';
-import { PendingRequestCommandError } from './pending-request-error.js';
-import { readRecurringQueueInput } from './recurring-queue-input.js';
-import {
-  enterRecurringTurnPublication,
-  inspectRecurringPublicationSettlements,
-  recurringTurnPublicationIssue,
-} from './recurring-turn-publication.js';
+import { matchesOccurrence, type RecurringOccurrence } from '../storage/recurring-records.js';
+import { startProductTurn } from './product-turn-start.js';
+import { recurringCanonicalTurnPublicationIssue } from './recurring-turn-publication.js';
 
-/** Dependencies restricted to bounded Core-local preparation and durable queue acceptance. */
-export interface RecurringScheduleServiceInput {
-  /** Current persistent containment is read before scanning and again before native admission. */
-  readonly agentWorkPaused?: () => boolean;
-  readonly schedules: AutomationStore;
-  readonly store: FsStore;
+type Start = Parameters<typeof startProductTurn>[0];
+type Dependencies = Pick<
+  Start,
+  | 'turnExecutor'
+  | 'store'
+  | 'workerPlacement'
+  | 'subscriptionAccounts'
+  | 'providerCredentialConfigured'
+  | 'providerCredentialResolver'
+  | 'agentWorkPaused'
+> & { schedules: AutomationStore };
+/** The scanner and event bridge use the ordinary product Turn dependencies. */
+export interface RecurringScheduleServiceInput extends Dependencies {
+  readonly snapshot: () => Start['snapshot'];
   readonly withWorkspaceMembership?: <T>(
     workspaceId: string,
-    userId: string | null,
+    userIds: string[],
     run: () => T | Promise<T>
   ) => Promise<T>;
-  /** Resolve or revalidate exact selections; never launch workers, call providers or mutate repositories. */
-  readonly prepare: (occurrence: RecurringOccurrence) => Promise<RecurringPreparation>;
   /** Finite local KM admission after Worker candidates; detach Provider execution and retain visible outcomes through its Turn owner. */
   readonly prepareKnowledgeMaintenance?: (instant: string) => void | Promise<void>;
   readonly now?: () => string;
@@ -61,13 +46,6 @@ export interface RecurringScheduleService {
   readonly stop: () => void;
 }
 const owners = new Set<string>();
-const DEFERRED_PUBLICATION_DEADLINE_MS = 30_000;
-type RecurringPublicationOwner = NonNullable<ReturnType<typeof enterRecurringTurnPublication>>;
-
-function publicationExpired(guard: ControlStorePublicationGuard): boolean {
-  return guard.signal.aborted || performance.now() >= guard.deadline;
-}
-
 /** Starts the one five-second scan only after the caller has completed storage and scheduler recovery. */
 export function startRecurringScheduleService(
   input: RecurringScheduleServiceInput
@@ -82,76 +60,31 @@ export function startRecurringScheduleService(
   const withMembership: NonNullable<RecurringScheduleServiceInput['withWorkspaceMembership']> =
     input.withWorkspaceMembership ?? (async (_workspaceId, _userId, run) => await run());
   const scan = async () => {
-    inspectRecurringPublicationSettlements(db.dataRoot, input.onError);
-    if (input.agentWorkPaused?.()) return;
-    await publishDeferredTurns();
     if (stopped || input.agentWorkPaused?.()) return;
     const candidates = await input.schedules.collectScanCandidates(now(), input.onError);
     for (const occurrence of candidates) {
       if (stopped || input.agentWorkPaused?.()) return;
       const release = getControlStoreWorkerClient().enterWorkspaceMutation(
-        input.schedules.coreDb.dataRoot,
+        db.dataRoot,
         occurrence.workspaceId
       );
       if (!release) continue;
       try {
-        const userId = responsibleUserIdForActor(occurrence.snapshot.actor);
-        await withMembership(occurrence.workspaceId, userId, async () => {
-          let preparation = validateCurrent(occurrence);
-          const staged =
-            occurrence.inputRef || !preparation
-              ? findStagedRecurringQueueInput(db.dataRoot, occurrence)
-              : null;
-          preparation ??= staged?.preparation;
-          if (!preparation) {
-            try {
-              preparation = await input.prepare(occurrence);
-            } catch (error) {
-              input.onError?.(error);
-              preparation = { kind: 'recovery_required' };
-            }
-            if (
-              (preparation.kind === 'ready' || preparation.kind === 'failure') &&
-              preparation.payload
-            ) {
-              const payload = RecurringAdmissionPayloadSchema.safeParse(preparation.payload);
-              preparation = payload.success
-                ? { ...preparation, payload: payload.data }
-                : { kind: 'failure', code: 'invalid_input' };
-            }
-          }
-          if (stopped || input.agentWorkPaused?.()) return;
-          // Existing queue acceptance alone cannot authorize another initial publication attempt.
-          const queueAlreadyAccepted = db.sqlite
-            .prepare('SELECT 1 FROM scheduler_admission_entries WHERE request_id = ? LIMIT 1')
-            .get(occurrence.requestId);
-          const inputRef =
-            !queueAlreadyAccepted && preparation.kind === 'ready'
-              ? (staged?.inputRef ??
-                (await stageRecurringQueueInput(db.dataRoot, occurrence, preparation)))
-              : undefined;
-          if (stopped || input.agentWorkPaused?.()) return;
-          const prepared = preparation;
-          const accepted = await withMembership(occurrence.workspaceId, userId, () =>
-            input.schedules.commitAttempt(
-              occurrence.id,
-              occurrence.definitionRevision,
-              prepared,
-              () => (input.agentWorkPaused?.() ? undefined : validateCurrent(occurrence)),
-              inputRef
+        await withMembership(
+          occurrence.workspaceId,
+          [occurrence.initiatedBy, occurrence.snapshot.actor.responsibleUserId],
+          () =>
+            publishOccurrence(
+              {
+                ...input,
+                snapshot: input.snapshot(),
+                agentWorkPaused: () => stopped || !!input.agentWorkPaused?.(),
+              },
+              occurrence,
+              now
             )
-          );
-          if (
-            !queueAlreadyAccepted &&
-            accepted?.state === 'admission-accepted' &&
-            accepted.queueEntryId
-          ) {
-            await publishAcceptedTurn(requireSchedulerAdmissionEntry(db, accepted.queueEntryId));
-          }
-        });
+        );
       } catch (error) {
-        // Only committed outcomes count. An unexpected Core/preparation result is inspected
-        // by its owner and is never converted to a claim that an external effect did not happen.
         input.onError?.(error);
       } finally {
         release();
@@ -188,300 +121,162 @@ export function startRecurringScheduleService(
       else owners.delete(ownerKey);
     },
   };
+}
 
-  /** Selects at most the existing bounded queue's proved deferrals on each scan. */
-  async function publishDeferredTurns(): Promise<void> {
-    for (const entry of listQueuedSchedulerAdmissionEntries(db)) {
-      if (stopped || input.agentWorkPaused?.()) return;
-      try {
-        const occurrence = findAcceptedRecurringOccurrenceForQueue(db, entry.queueEntryId);
-        if (!occurrence?.publicationDeferred) continue;
-        const release = getControlStoreWorkerClient().enterWorkspaceMutation(
-          db.dataRoot,
-          entry.workspaceId
-        );
-        if (!release) continue;
-        try {
-          await publishAcceptedTurn(entry, occurrence);
-        } finally {
-          release();
-        }
-      } catch (error) {
-        input.onError?.(error);
-      }
-    }
-  }
-
-  /** Publishes only the accepted queue's reserved Turn. A definite busy refusal can defer it. */
-  async function publishAcceptedTurn(
-    entry: CoreSchedulerQueueEntry,
-    deferred?: RecurringOccurrence
-  ): Promise<void> {
-    const publication = enterRecurringTurnPublication(db.dataRoot, entry.queueEntryId);
-    if (!publication) return;
-    if (deferred) {
-      await publishDeferredTurn(entry, deferred, publication);
-      return;
-    }
-    try {
-      if (requireSchedulerAdmissionEntry(db, entry.queueEntryId).status !== 'queued') return;
-      if ((await publishWorkspaceTurn(entry)) === 'busy') await writeBusyProof(entry, 'defer-busy');
-    } finally {
-      publication.release();
-    }
-  }
-
-  /** One deadline covers proof consumption, the schedule section, and actual native posting. */
-  async function publishDeferredTurn(
-    entry: CoreSchedulerQueueEntry,
-    deferred: RecurringOccurrence,
-    publication: RecurringPublicationOwner
-  ): Promise<void> {
-    const deadline = performance.now() + DEFERRED_PUBLICATION_DEADLINE_MS;
-    const startedAt = now();
-    const abort = new AbortController();
-    const elapsed = Promise.withResolvers<'elapsed'>();
-    const publicationGuard: ControlStorePublicationGuard = {
-      signal: abort.signal,
-      deadline,
-    };
-    const timer = setTimeout(
-      () => {
-        abort.abort();
-        elapsed.resolve('elapsed');
-      },
-      Math.max(0, deadline - performance.now())
+/** An accepted Core key can only publish its original Turn. Never submit it again. */
+export async function publishOccurrence(
+  input: Dependencies & Pick<Start, 'snapshot' | 'externalAdmission' | 'validateAdmissionSource'>,
+  r: RecurringOccurrence,
+  now = () => new Date().toISOString()
+) {
+  const { schedules, store } = input;
+  const db = schedules.coreDb;
+  const { workspaceId, turnId, requestId, snapshot } = r;
+  const { threadId, actor, prompt, agentId, profileId, modelId } = snapshot;
+  const triggerSource = {
+    kind: 'automation' as const,
+    summary:
+      r.source.kind === 'slot' ? 'Recurring schedule admission.' : 'Scheduled event admission.',
+  };
+  const original = () => findSchedulerAdmissionForStart(db, r);
+  const hold = () =>
+    new TurnStartValidationError(
+      'recovery_required',
+      'The original scheduled admission requires inspection.',
+      409
     );
-    const updateBusyProof = (
-      occurrence: RecurringOccurrence,
-      action: 'consume-busy' | 'defer-busy'
-    ) => {
-      // A separate guard identifies the receipt of this exact Core write.
-      const markerGuard: ControlStorePublicationGuard = { signal: abort.signal, deadline };
-      const { publicationDeferred: _previousProof, ...source } = occurrence;
-      const expected =
-        action === 'defer-busy' ? { ...source, publicationDeferred: 'thread_busy' } : source;
-      return settlePublicationWrite(
-        writeBusyProof(entry, action, markerGuard),
-        markerGuard,
-        elapsed.promise,
-        publication,
-        () =>
-          isDeepStrictEqual(
-            findAcceptedRecurringOccurrenceForQueue(db, entry.queueEntryId),
-            expected
-          ),
-        startedAt
-      );
-    };
-    const userId = responsibleUserIdForActor(deferred.snapshot.actor);
-    const settlement = withMembership(entry.workspaceId, userId, async () => {
-      if (
-        deferredPublicationState(entry, deferred) !== 'ready' ||
-        publicationExpired(publicationGuard)
-      )
-        return;
-      const consumed = await updateBusyProof(deferred, 'consume-busy');
-      if (
-        publicationExpired(publicationGuard) ||
-        consumed?.kind !== 'occurrence' ||
-        !consumed.occurrence
-      )
-        return;
-      const occurrence = consumed.occurrence;
-      await input.schedules.withSchedulePublication(occurrence.scheduleId, async () => {
-        if (publicationExpired(publicationGuard)) return;
-        const state = await withMembership(entry.workspaceId, userId, () =>
-          deferredPublicationState(entry, occurrence)
-        );
-        if (publicationExpired(publicationGuard) || state === 'blocked') return;
-        if (state === 'ready') {
-          const result = await settlePublicationWrite(
-            publishWorkspaceTurn(entry, publicationGuard),
-            publicationGuard,
-            elapsed.promise,
-            publication,
-            () =>
-              recurringTurnPublicationIssue(
-                db,
-                input.store,
-                requireSchedulerAdmissionEntry(db, entry.queueEntryId)
-              ) === null,
-            startedAt
-          );
-          if (result !== 'busy' || publicationExpired(publicationGuard)) return;
-        }
-        await updateBusyProof(occurrence, 'defer-busy');
-      });
-    }).finally(() => {
-      clearTimeout(timer);
-      publication.release();
-    });
-    await Promise.race([settlement, elapsed.promise]);
-  }
-
-  /** After posting, hold publication ownership until the native writer settles or exact readback proves the effect. */
-  async function settlePublicationWrite<T>(
-    write: Promise<T>,
-    guard: ControlStorePublicationGuard,
-    elapsed: Promise<'elapsed'>,
-    publication: RecurringPublicationOwner,
-    readback: () => boolean,
-    startedAt: string
-  ): Promise<T | undefined> {
-    const result = await Promise.race([
-      elapsed,
-      write.then(
-        (value) => ({ kind: 'finished' as const, value }),
-        (error: unknown) => ({ kind: 'failed' as const, error })
-      ),
-    ]);
-    if (result !== 'elapsed') {
-      if (result.kind === 'finished') return result.value;
-      if (!guard.postedSettlement) throw result.error;
-      input.onError?.(result.error);
-    }
-    const postedSettlement = guard.postedSettlement;
-    if (!postedSettlement) return;
-    const confirmed = publication.awaitReadback(readback, startedAt);
-    inspectRecurringPublicationSettlements(db.dataRoot, input.onError);
-    await Promise.race([postedSettlement, confirmed]);
-  }
-
-  /** Treats only a definite native busy rollback as permission to write deferred proof. */
-  async function publishWorkspaceTurn(
-    entry: CoreSchedulerQueueEntry,
-    publicationGuard?: ControlStorePublicationGuard
-  ): Promise<'published' | 'busy'> {
-    const occurrence = findAcceptedRecurringOccurrenceForQueue(db, entry.queueEntryId);
-    const originalInput = occurrence && readRecurringQueueInput(db.dataRoot, entry, occurrence);
-    if (originalInput === null)
-      throw new OperationError(
-        'recovery_required',
-        'The original recurring input is unavailable.',
-        409
-      );
+  const current = readWorkspaceLifecycleAtRoot(db.dataRoot, workspaceId);
+  if (current?.state !== 'active' || current.generation !== r.generation) throw hold();
+  const entry = original();
+  if (entry) {
+    if (!matchesOccurrence(r, entry)) throw hold();
+    let turn: ReturnType<typeof store.getTurn>;
     try {
-      await input.store.createTurn(
-        entry.workspaceId,
-        entry.threadId,
-        originalInput,
-        entry.triggerActor,
-        null,
-        {
-          turnId: entry.turnId,
-          status: 'pending',
-          agentId: entry.requestedAgentId,
-          admitThreadInNativeWriter: true,
-          ...(publicationGuard ? { publicationGuard } : {}),
-          executorKind: 'worker',
-          triggerSource: { kind: 'automation', summary: 'Recurring schedule admission.' },
-          ...(entry.reasoningEffort !== undefined
-            ? { reasoningEffort: entry.reasoningEffort }
-            : {}),
-        }
-      );
-      return 'published';
+      turn = store.getTurn(workspaceId, threadId, turnId);
     } catch (error) {
-      if (
-        (publicationGuard && publicationExpired(publicationGuard)) ||
-        !(error instanceof PendingRequestCommandError) ||
-        error.code !== 'thread_busy' ||
-        !(error.cause instanceof ControlStoreWorkerError) ||
-        error.cause.commit !== 'not-committed' ||
-        error.cause.domain?.operation !== 'products' ||
-        error.cause.domain.code !== 'thread_busy'
-      )
-        throw error;
-      return 'busy';
+      if (!(error instanceof StoreRecordNotFoundError) || entry.status !== 'queued') throw hold();
+      turn = await store.createTurn(workspaceId, threadId, prompt, actor, null, {
+        turnId,
+        status: 'pending',
+        agentId: entry.requestedAgentId,
+        admitThreadInNativeWriter: true,
+        executorKind: 'worker',
+        triggerSource,
+        ...(entry.reasoningEffort ? { reasoningEffort: entry.reasoningEffort } : {}),
+      });
     }
+    if (recurringCanonicalTurnPublicationIssue(entry, turn)) throw hold();
+    return schedules.settle(r, { kind: 'accepted', at: now() });
   }
+  if (r.outcome) return r;
+  if (r.source.kind === 'event' && !input.externalAdmission) throw hold();
+  const schedule = await schedules.getAutomation(r.scheduleId, workspaceId);
+  if (
+    schedule.authorization?.userId !== r.initiatedBy ||
+    schedule.revision !== r.definitionRevision ||
+    schedule.status !== 'active'
+  )
+    throw hold();
+  if (r.source.kind === 'event' && input.externalAdmission) {
+    const { source } = input.externalAdmission;
+    input.validateAdmissionSource?.();
 
-  function writeBusyProof(
-    entry: CoreSchedulerQueueEntry,
-    action: 'consume-busy' | 'defer-busy',
-    guard?: ControlStorePublicationGuard
-  ) {
-    return admitCoreScheduler(
-      db,
-      {
-        mode: 'recurring-publication',
-        queueEntryId: entry.queueEntryId,
-        action,
-      },
-      undefined,
-      guard
-    );
-  }
-
-  /** Rechecks the original schedule, authority and target before a deferred publication. */
-  function deferredPublicationState(
-    entry: CoreSchedulerQueueEntry,
-    occurrence: RecurringOccurrence
-  ): 'blocked' | 'busy' | 'ready' {
-    if (stopped || input.agentWorkPaused?.() || validateCurrent(occurrence)) return 'blocked';
-    const thread = input.store.getThreadSegmentHead(entry.workspaceId, entry.threadId);
-    if (
-      thread.status !== 'active' ||
-      recurringTurnPublicationIssue(db, input.store, entry) !== 'turn_missing' ||
-      requireSchedulerAdmissionEntry(db, entry.queueEntryId).status !== 'queued'
+    let existing: ReturnType<typeof store.getThread> | undefined;
+    try {
+      existing = store.getThread(workspaceId, threadId);
+    } catch (error) {
+      if (!(error instanceof StoreRecordNotFoundError)) throw error;
+    }
+    if (!existing) {
+      await store.createThread(
+        workspaceId,
+        prompt.trim().split(/\r?\n/, 1)[0] || 'External event',
+        threadId,
+        'conversation',
+        { visibility: 'workspace', threadSource: 'worker', parentThreadId: source.threadId }
+      );
+    } else if (
+      existing.threadSource !== 'worker' ||
+      existing.visibility !== 'workspace' ||
+      existing.parentThreadId !== source.threadId
     )
-      return 'blocked';
-    return input.store.readThreadNavigationFacts(entry.workspaceId, thread.id).activeTurn
-      ? 'busy'
-      : 'ready';
+      throw hold();
   }
-
-  /** Fresh exact actor, membership and target checks precede preparation and the Core commit. */
-  function validateCurrent(occurrence: RecurringOccurrence): RecurringPreparation | undefined {
-    const schedule = input.schedules.getAutomation(occurrence.scheduleId);
-    if (
-      schedule.status !== 'active' ||
-      schedule.workspaceId !== occurrence.workspaceId ||
-      schedule.actor.id !== occurrence.snapshot.actor.id ||
-      schedule.actor.responsibleUserId !== occurrence.snapshot.actor.responsibleUserId
-    )
-      return { kind: 'failure', code: 'identity_inactive' };
+  const validateAdmissionSource = () => {
     if (
       !currentWorkspaceAuthority(
         db,
-        occurrence.workspaceId,
-        occurrence.snapshot.actor,
-        'turn.run',
+        workspaceId,
+        { kind: 'user', id: r.initiatedBy },
+        'workspace.configure',
         true
       ) ||
-      !currentWorkspaceAuthority(
-        db,
-        occurrence.workspaceId,
-        occurrence.snapshot.actor,
-        'runtime.launch',
-        true
-      )
+      !currentWorkspaceAuthority(db, workspaceId, actor, 'turn.run', true) ||
+      !isThreadIdVisible(store, workspaceId, threadId, actor.responsibleUserId)
     )
-      return { kind: 'failure', code: 'authority_denied' };
-    try {
-      input.store.getWorkspace(occurrence.workspaceId);
-    } catch (error) {
-      if (error instanceof StoreRecordNotFoundError)
-        return { kind: 'failure', code: 'workspace_missing' };
-      throw error;
-    }
-    try {
-      input.store.getThread(occurrence.workspaceId, occurrence.snapshot.threadId);
-    } catch (error) {
-      if (error instanceof StoreRecordNotFoundError)
-        return { kind: 'failure', code: 'thread_missing' };
-      throw error;
-    }
+      throw new TurnStartValidationError(
+        WORKSPACE_ACCESS_DENIED.code,
+        'Schedule authority denied.',
+        403
+      );
+    input.validateAdmissionSource?.();
+  };
+  try {
+    validateAdmissionSource();
+    return await new Promise<RecurringOccurrence>((resolve, reject) => {
+      void startProductTurn({
+        ...input,
+        coreDb: db,
+        triggerActor: actor,
+        triggerSource,
+        reservedTurnId: turnId,
+        validateAdmissionSource,
+        stagedInput: {
+          owner: { kind: 'workspace', workspaceId },
+          inputId: deriveEntityId('it', ['task-user', turnId]),
+          digest: r.inputDigest,
+        },
+        workerStorageChoice: { kind: 'fresh', goalId: null, taskId: null },
+        input: {
+          workspaceId,
+          threadId,
+          requestId,
+          input: prompt,
+          ...(agentId ? { agentId } : {}),
+          ...(profileId ? { profileId } : {}),
+          ...(modelId ? { modelId } : {}),
+        },
+        onTurnCreated: async (turn) => {
+          const accepted = original();
+          if (
+            !accepted ||
+            !matchesOccurrence(r, accepted) ||
+            recurringCanonicalTurnPublicationIssue(accepted, turn)
+          )
+            throw hold();
+          resolve(await schedules.settle(r, { kind: 'accepted', at: now() }));
+        },
+      }).catch(reject);
+    });
+  } catch (error) {
     if (
-      !isThreadIdVisible(
-        input.store,
-        occurrence.workspaceId,
-        occurrence.snapshot.threadId,
-        occurrence.snapshot.actor.responsibleUserId
-      )
+      original() ||
+      !(error instanceof TurnStartValidationError) ||
+      error.code === 'recovery_required' ||
+      error.status >= 500
     )
-      return { kind: 'failure', code: 'authority_denied' };
-    return undefined;
+      throw error;
+    return schedules.settle(r, {
+      kind: 'refused',
+      at: now(),
+      reason:
+        error.code === 'thread_busy'
+          ? 'thread_busy'
+          : error.status === 403
+            ? 'authority_denied'
+            : error.code === 'agent_not_ready'
+              ? 'selection_unavailable'
+              : 'admission_failed',
+    });
   }
 }

@@ -10,7 +10,6 @@ import {
   findWorkspaceQueueInputRef,
   readWorkspaceQueueInput,
 } from '../storage/workspace-queue-inputs.js';
-import { readScheduledRecurringQueueInput } from './recurring-queue-input.js';
 import { readFrozenSchedulerInput } from './scheduler-dispatch-frozen-input.js';
 
 /** The trigger for an outcome-only Worker Turn in the retained delivery protocol. */
@@ -92,8 +91,6 @@ export function readScheduledAdmissionText(
           ? PENDING_WORKER_TRIGGER_INPUT
           : null;
       if (readFrozenSchedulerInputForTurn(coreDb.dataRoot, entry, db) === null) return null;
-      const recurring = readScheduledRecurringQueueInput(coreDb, entry);
-      if (recurring !== undefined) return recurring;
       const staged = readWorkspaceQueueInput(coreDb.dataRoot, entry, entry.inputRef, db);
       return staged?.originalInvocationId === (entry.requestId ?? entry.queueEntryId)
         ? staged.text

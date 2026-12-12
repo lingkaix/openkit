@@ -1,101 +1,31 @@
-import {
-  AutomationCadenceSchema,
-  AutomationDefinitionSnapshotSchema,
-  AutomationExpiredRangeSchema,
-  AutomationOccurrenceSchema,
-  AutomationRecordSchema,
-} from '@openkit/app-api-schemas';
-import {
-  AutomationIdSchema,
-  deriveEntityId,
-  ReasoningEffortSchema,
-  readRetainedV1,
-  TurnIdSchema,
-} from '@openkit/protocol';
+import { readRetainedV1 } from '@openkit/protocol';
+import { sql } from 'drizzle-orm';
+import { drizzle } from 'drizzle-orm/better-sqlite3';
 import { z } from 'zod';
+import type { WorkspaceDb } from './lifecycle-commit-p03.js';
 import {
-  recurringNominalMatches,
-  recurringPrefixThrough,
-  validateRecurringRangeCoverage,
-} from '../lib/recurring-cadence.js';
-import type { CoreDb } from './db.js';
-import { listWorkspaceExternalTriggerAdmissions } from './external-trigger-admissions.js';
-import {
+  type ExpiredOccurrenceRange,
   ExpiredOccurrenceRangeSchema,
-  RECURRING_DEADLINE_MS,
+  type RecurringOccurrence,
   readRecurringOccurrence,
   readRecurringSchedule,
-  recurringRequestId,
 } from './recurring-records.js';
-
+import {
+  StoredRecurringOccurrenceV1Schema,
+  StoredRecurringScheduleV1Schema,
+} from './recurring-retained-v1.js';
 /** Required marker for the three inert recurring portable record families. */
 export const RECURRING_PORTABLE_FEATURE = 'workspace.recurring-triggers.v1';
-/** Core history tables that must not be lost to generic Server-state exclusions. */
-export const RECURRING_PORTABLE_CORE_TABLES = [
-  'recurring_schedules',
-  'recurring_occurrences',
-  'recurring_expired_ranges',
-] as const;
-/** Exact paths for Core history; scheduler authority is never included. */
 export const RECURRING_PORTABLE_PATHS = {
   schedules: 'records/recurring-schedules.jsonl',
   occurrences: 'records/recurring-occurrences.jsonl',
   expiredRanges: 'records/recurring-expired-ranges.jsonl',
 } as const;
-const requiredFeatures = z.array(z.never()).optional();
-const { actor: originActor, ...scheduleFields } = AutomationRecordSchema.shape;
-const portableSnapshot = AutomationDefinitionSnapshotSchema.omit({ actor: true }).extend({
-  originActor,
-  requiredFeatures,
-});
-/** Inert source-event join, nested under its already exported schedule definition. */
-const portableExternalAdmission = z.object({
-  scheduleId: AutomationIdSchema,
-  eventKey: z.string().min(1).max(1024),
-  sourceTurnId: TurnIdSchema,
-  queueEntryId: z.string().min(1),
-});
-const portableSchedule = z
-  .object({
-    ...scheduleFields,
-    originScheduleId: AutomationRecordSchema.shape.id,
-    externalAdmissions: z.array(portableExternalAdmission).optional(),
-    originActor,
-    requiredFeatures,
-  })
-  .and(AutomationCadenceSchema);
-const portableOccurrence = AutomationOccurrenceSchema.omit({
-  requestId: true,
-  queueEntryId: true,
-  snapshot: true,
-  schedulerStatus: true,
-  publicationIssue: true,
-  publicationUncertainSince: true,
-}).extend({
-  snapshot: portableSnapshot,
-  resolvedSelection: AutomationOccurrenceSchema.shape.resolvedSelection
-    .unwrap()
-    .extend({
-      reasoningEffort: ReasoningEffortSchema.optional(),
-    })
-    .nullable(),
-  originRequestId: AutomationOccurrenceSchema.shape.requestId,
-  originQueueEntryId: z.string().min(1).nullable(),
-  originTurnId: AutomationOccurrenceSchema.shape.turnId,
-  requiredFeatures,
-});
-const portableRange = z
-  .object({
-    ...AutomationExpiredRangeSchema.shape,
-    snapshot: portableSnapshot,
-    requiredFeatures,
-  })
-  .and(AutomationCadenceSchema);
 const historySchema = z.object({
-  schedules: z.array(portableSchedule),
-  occurrences: z.array(portableOccurrence),
-  expiredRanges: z.array(portableRange),
-  requiredFeatures,
+  schedules: z.array(StoredRecurringScheduleV1Schema),
+  occurrences: z.array(StoredRecurringOccurrenceV1Schema),
+  expiredRanges: z.array(ExpiredOccurrenceRangeSchema),
+  requiredFeatures: z.array(z.never()).optional(),
 });
 /** Inert history only; no value of this type is a live Core automation or scheduler input. */
 export type RecurringPortableHistory = z.infer<typeof historySchema>;
@@ -112,279 +42,143 @@ export function readRecurringPortableHistory(
   references?: RecurringPortableReferences
 ): RecurringPortableHistory {
   const graph = historySchema.parse(value);
-  const schedules = new Map<string, RecurringPortableHistory['schedules'][number]>();
-  const ids = new Set<string>();
-  const tuples = new Set<string>();
-  const linkedTurns = new Set<string>();
-  const coverage = new Map<string, RecurringPortableHistory['expiredRanges']>();
-  const claimId = (id: string) => {
-    if (ids.has(id)) throw new Error('Recurring portable history repeats an identity.');
-    ids.add(id);
-  };
-  const requireThread = (workspaceId: string, threadId: string) => {
+  const schedules = new Map(
+    graph.schedules.map((s) => [s.id, readRecurringSchedule(JSON.stringify(s))])
+  );
+  const ids = new Set(schedules.keys());
+  if (ids.size !== graph.schedules.length) throw new Error('Duplicate schedule.');
+  const keys = new Set<string>();
+  const intervals = new Map<string, [number, number][]>();
+  const slots = new Map(
+    graph.occurrences
+      .filter((r) => r.source.kind === 'slot' && r.outcome?.kind === 'accepted')
+      .map((r) => [r.turnId, r])
+  );
+  for (const s of schedules.values()) {
     if (
-      references &&
-      (workspaceId !== references.workspaceId || !references.threadIds.has(threadId))
+      (references &&
+        (s.workspaceId !== references.workspaceId || !references.threadIds.has(s.threadId))) ||
+      (s.status !== 'active' && s.nextScheduledAt !== null) ||
+      (s.nextScheduledAt &&
+        s.greatestAccountedScheduledAt &&
+        Date.parse(s.nextScheduledAt) <= Date.parse(s.greatestAccountedScheduledAt))
     )
-      throw new Error(
-        'Recurring portable history has an unresolved Workspace or Thread reference.'
-      );
-  };
-  for (const schedule of graph.schedules) {
-    claimId(schedule.id);
-    if (
-      schedule.originActor.id !== schedule.originScheduleId ||
-      schedule.originActor.responsibleUserId !== schedule.responsibleUserId ||
-      (schedule.status === 'deleted') !== (schedule.deletedAt !== null) ||
-      (schedule.status === 'active') !== (schedule.nextScheduledAt !== null) ||
-      (schedule.nextScheduledAt !== null &&
-        !recurringNominalMatches(schedule, Date.parse(schedule.nextScheduledAt))) ||
-      (schedule.nextScheduledAt !== null &&
-        schedule.greatestAccountedScheduledAt !== null &&
-        Date.parse(schedule.nextScheduledAt) <= Date.parse(schedule.greatestAccountedScheduledAt))
-    )
-      throw new Error('Recurring portable definition contradicts its retained lifecycle.');
-    requireThread(schedule.workspaceId, schedule.threadId);
-    const eventKeys = new Set<string>();
-    for (const admission of schedule.externalAdmissions ?? []) {
-      if (admission.scheduleId !== schedule.id || eventKeys.has(admission.eventKey))
-        throw new Error('External trigger history repeats or contradicts its schedule identity.');
-      eventKeys.add(admission.eventKey);
-      if (references && !references.turns.has(admission.sourceTurnId))
-        throw new Error('External trigger history has an unresolved source Turn reference.');
-    }
-    schedules.set(schedule.id, schedule);
+      throw new Error('Contradictory schedule cursor or target.');
   }
-  const requireSchedule = (
-    row: {
-      scheduleId: string;
-      workspaceId: string;
-      definitionRevision: number;
-      snapshot: z.infer<typeof portableSnapshot>;
-    },
-    last: number
-  ) => {
-    const schedule = schedules.get(row.scheduleId);
+  for (const r of [...graph.occurrences, ...graph.expiredRanges]) {
+    const s = schedules.get(r.scheduleId);
     if (
-      !schedule ||
-      row.workspaceId !== schedule.workspaceId ||
-      row.definitionRevision > schedule.revision ||
-      row.snapshot.originActor.id !== schedule.originScheduleId ||
-      row.snapshot.originActor.responsibleUserId !== schedule.responsibleUserId ||
-      schedule.greatestAccountedScheduledAt === null ||
-      last > Date.parse(schedule.greatestAccountedScheduledAt)
+      !s ||
+      ids.has(r.id) ||
+      r.workspaceId !== s.workspaceId ||
+      r.snapshot.actor.id !== s.id ||
+      r.snapshot.actor.responsibleUserId !== s.responsibleUserId ||
+      r.definitionRevision > s.revision ||
+      (references && !references.threadIds.has(r.snapshot.threadId))
     )
-      throw new Error(
-        'Recurring portable history has contradictory definition ownership or cursor.'
-      );
-    requireThread(row.workspaceId, row.snapshot.threadId);
-    return schedule;
-  };
-  for (const occurrence of graph.occurrences) {
-    claimId(occurrence.id);
-    const at = Date.parse(occurrence.scheduledAt);
-    const schedule = requireSchedule(occurrence, at);
-    const tuple = JSON.stringify([occurrence.scheduleId, at]);
-    if (tuples.has(tuple)) throw new Error('Recurring portable history repeats a nominal instant.');
-    tuples.add(tuple);
-    const accepted = occurrence.state === 'admission-accepted';
-    const acceptedAttempts = occurrence.attempts.filter((attempt) => attempt.code === 'accepted');
-    if (
-      occurrence.id !== deriveEntityId('occ', [occurrence.scheduleId, occurrence.scheduledAt]) ||
-      occurrence.originRequestId !==
-        recurringRequestId(schedule.originScheduleId, occurrence.scheduledAt) ||
-      Date.parse(occurrence.deadline) !== at + RECURRING_DEADLINE_MS ||
-      (occurrence.snapshot.monthlyUtc !== undefined &&
-        !recurringNominalMatches({ monthlyUtc: occurrence.snapshot.monthlyUtc }, at)) ||
-      occurrence.attempts.some(
-        (attempt, index) =>
-          attempt.number !== index + 1 ||
-          Date.parse(attempt.at) < at ||
-          Date.parse(attempt.at) >= Date.parse(occurrence.deadline) ||
-          (index > 0 && Date.parse(attempt.at) < Date.parse(occurrence.attempts[index - 1]!.at))
-      ) ||
-      (occurrence.state === 'pending') !== (occurrence.terminalAt === null) ||
-      (accepted
-        ? acceptedAttempts.length !== 1 ||
-          occurrence.attempts.at(-1)?.code !== 'accepted' ||
-          !occurrence.originQueueEntryId ||
-          !occurrence.originTurnId ||
-          !occurrence.turnId ||
-          !occurrence.resolvedSelection
-        : acceptedAttempts.length !== 0 ||
-          occurrence.originQueueEntryId !== null ||
-          occurrence.originTurnId !== null ||
-          occurrence.turnId !== null) ||
-      (occurrence.state === 'admission-failed' && occurrence.attempts.length !== 3) ||
-      (occurrence.state === 'pending' && occurrence.attempts.length === 3) ||
-      (occurrence.terminalAt !== null &&
-        Date.parse(occurrence.terminalAt) <
-          Math.max(
-            Date.parse(occurrence.createdAt),
-            ...occurrence.attempts.map((attempt) => Date.parse(attempt.at))
-          ))
-    )
-      throw new Error('Recurring portable occurrence contradicts its bounded admission history.');
-    if (occurrence.turnId !== null) {
-      if (linkedTurns.has(occurrence.turnId))
-        throw new Error('Recurring portable occurrences share one retained Turn.');
-      linkedTurns.add(occurrence.turnId);
-    }
-    if (
-      references &&
-      occurrence.turnId !== null &&
-      references.turns.get(occurrence.turnId) !== occurrence.snapshot.threadId
-    )
-      throw new Error('Recurring portable history has an unresolved retained Turn reference.');
-  }
-  for (const schedule of graph.schedules) {
-    for (const admission of schedule.externalAdmissions ?? []) {
+      throw new Error('Contradictory occurrence lineage.');
+    ids.add(r.id);
+    if ('source' in r) {
+      readRecurringOccurrence(JSON.stringify(r));
       if (
-        !graph.occurrences.some(
-          (occurrence) =>
-            occurrence.scheduleId === schedule.id &&
-            occurrence.turnId === admission.sourceTurnId &&
-            occurrence.state === 'admission-accepted'
-        )
+        references &&
+        (!r.outcome ||
+          (r.outcome.kind === 'accepted' && references.turns.get(r.turnId) !== r.snapshot.threadId))
       )
-        throw new Error('External trigger history has no accepted source poll occurrence.');
+        throw new Error('Missing scheduled Turn or outcome.');
+      if (r.source.kind === 'event') {
+        const key = JSON.stringify([s.id, r.source.eventKey]);
+        const poll = slots.get(r.source.sourceTurnId);
+        if (
+          keys.has(key) ||
+          !poll ||
+          poll.scheduleId !== s.id ||
+          poll.definitionRevision !== r.definitionRevision ||
+          poll.generation !== r.generation ||
+          poll.initiatedBy !== r.initiatedBy
+        )
+          throw new Error('Contradictory external event.');
+        keys.add(key);
+        continue;
+      }
     }
-  }
-  for (const range of graph.expiredRanges) {
-    claimId(range.id);
-    const first = Date.parse(range.firstScheduledAt);
-    const last = Date.parse(range.lastScheduledAt);
-    requireSchedule(range, last);
-    validateRecurringRangeCoverage(range);
-    if (Date.parse(range.terminalAt) < last + RECURRING_DEADLINE_MS)
-      throw new Error('Recurring portable range has contradictory terminal time.');
-    const ranges = coverage.get(range.scheduleId) ?? [];
-    // A schedule accounts time in ascending order, including across paused definition edits.
+    const first = Date.parse('source' in r ? r.scheduledAt : r.firstScheduledAt);
+    const last = 'source' in r ? first : Date.parse(r.lastScheduledAt);
     if (
-      ranges.some(
-        (prior) =>
-          first <= Date.parse(prior.lastScheduledAt) && last >= Date.parse(prior.firstScheduledAt)
-      )
+      !s.greatestAccountedScheduledAt ||
+      last > Date.parse(s.greatestAccountedScheduledAt) ||
+      (!('source' in r) && Date.parse(r.terminalAt) < last)
     )
-      throw new Error('Recurring portable ranges overlap.');
-    ranges.push(range);
-    coverage.set(range.scheduleId, ranges);
+      throw new Error('Contradictory recurring history coverage.');
+    const spans = intervals.get(s.id) ?? [];
+    spans.push([first, last]);
+    intervals.set(s.id, spans);
   }
-  for (const occurrence of graph.occurrences) {
-    const at = Date.parse(occurrence.scheduledAt);
-    if (
-      coverage
-        .get(occurrence.scheduleId)
-        ?.some(
-          (range) =>
-            at >= Date.parse(range.firstScheduledAt) &&
-            at <= Date.parse(range.lastScheduledAt) &&
-            recurringPrefixThrough(range, Date.parse(range.firstScheduledAt), at)?.last === at
-        )
-    )
-      throw new Error('Recurring portable range overlaps an individual nominal instant.');
+  for (const spans of intervals.values()) {
+    spans.sort((a, b) => a[0] - b[0]);
+    for (let i = 1; i < spans.length; i++)
+      if (spans[i]![0] <= spans[i - 1]![1]) throw new Error('Overlapping recurring history.');
   }
   return graph;
 }
 
-/** Validates the existing inert import file without granting any target execution authority. */
-export function validateRecurringPortableHistory(text: string): void {
-  readRecurringPortableHistory(JSON.parse(text));
-}
-
-/** Raw target Core rows remain private until the post-cut projection validates their retained semantics. */
-export function readRecurringPortableCoreCut(coreDb: CoreDb, workspaceId: string) {
-  const rows = (table: string) =>
-    coreDb.sqlite
-      .prepare(
-        `SELECT schema_version AS schemaVersion, record_json FROM ${table} WHERE workspace_id=? ORDER BY id`
-      )
-      .all(workspaceId) as { schemaVersion: unknown; record_json: string }[];
-  return {
-    schedules: rows('recurring_schedules'),
-    occurrences: rows('recurring_occurrences'),
-    expiredRanges: rows('recurring_expired_ranges'),
-    externalAdmissions: listWorkspaceExternalTriggerAdmissions(coreDb, workspaceId),
-  };
-}
-
-/** Captures the whitelist under the caller's Workspace mutation fence and exact exported canonical Turn graph. */
+/** Read only the selected Workspace cut, including the original event and range keys. */
 export function exportRecurringPortableHistory(
-  coreDb: CoreDb | undefined,
+  sqlite: WorkspaceDb['sqlite'],
   workspaceId: string,
-  inherited: string | null,
-  retainedTurns: readonly { id: string; threadId: string }[],
-  coreCut?: ReturnType<typeof readRecurringPortableCoreCut>
-): RecurringPortableHistory {
-  const graph =
-    inherited === null
-      ? ({ schedules: [], occurrences: [], expiredRanges: [] } as RecurringPortableHistory)
-      : readRecurringPortableHistory(JSON.parse(inherited));
-  if (graph.schedules.some((schedule) => schedule.workspaceId !== workspaceId))
-    throw new Error('Imported recurring history contradicts its owning Workspace.');
-  const cut = coreCut ?? (coreDb ? readRecurringPortableCoreCut(coreDb, workspaceId) : undefined);
-  if (!cut) return graph;
-  const readRows = (family: 'schedules' | 'occurrences' | 'expiredRanges') =>
-    cut[family].map((row) => readRetainedV1(row, () => row.record_json));
-  const turns = new Map(retainedTurns.map((turn) => [turn.id, turn.threadId]));
-  const sourceSchedules = readRows('schedules').map(readRecurringSchedule);
-  const externalAdmissions = cut.externalAdmissions;
-  const schedules = sourceSchedules.map(({ actor, ...schedule }) => ({
-    ...schedule,
-    originScheduleId: schedule.id,
-    originActor: actor,
-    ...(externalAdmissions.some((admission) => admission.scheduleId === schedule.id)
-      ? {
-          externalAdmissions: externalAdmissions.filter(
-            (admission) => admission.scheduleId === schedule.id
-          ),
-        }
-      : {}),
-  }));
-  const occurrences = readRows('occurrences')
-    .map(readRecurringOccurrence)
+  references?: RecurringPortableReferences
+) {
+  const db = drizzle(sqlite);
+  type Row = { schemaVersion: number; record_json: string; id: string };
+  const schedules = db
+    .all<Row>(
+      sql`SELECT schema_version AS schemaVersion,record_json,id FROM recurring_schedules ORDER BY id`
+    )
     .map((row) => {
-      const { actor, ...snapshot } = row.snapshot;
-      if (row.state === 'admission-accepted' && (!row.turnId || !turns.has(row.turnId)))
-        throw new Error('Recurring publication requires inspection before portable export.');
-      if (row.turnId && turns.has(row.turnId) && turns.get(row.turnId) !== row.snapshot.threadId)
-        throw new Error('Recurring source Turn contradicts its exported Thread.');
-      return portableOccurrence.parse({
-        ...row,
-        snapshot: { ...snapshot, originActor: actor },
-        originRequestId: row.requestId,
-        originQueueEntryId: row.queueEntryId,
-        originTurnId: row.turnId,
-        turnId: row.turnId && turns.has(row.turnId) ? row.turnId : null,
-        resolvedSelection: row.resolvedPayload
-          ? {
-              agentId: row.resolvedPayload.requestedAgentId,
-              profileId: row.resolvedPayload.profileRef,
-              modelId: row.resolvedPayload.modelId,
-              ...(row.resolvedPayload.reasoningEffort === undefined
-                ? {}
-                : { reasoningEffort: row.resolvedPayload.reasoningEffort }),
-            }
-          : null,
-      });
+      const s = readRetainedV1(row, () => readRecurringSchedule(row.record_json));
+      if (s.workspaceId !== workspaceId || s.id !== row.id)
+        throw new Error('Schedule scope mismatch.');
+      return s;
     });
-  const expiredRanges = readRows('expiredRanges').map((text) => {
-    const {
-      snapshot: { actor, ...snapshot },
-      ...range
-    } = ExpiredOccurrenceRangeSchema.parse(JSON.parse(text));
-    return { ...range, snapshot: { ...snapshot, originActor: actor } };
-  });
-  if (schedules.some((schedule) => schedule.workspaceId !== workspaceId))
-    throw new Error('Core recurring history contradicts its selected Workspace.');
-  return readRecurringPortableHistory({
-    schedules: [...graph.schedules, ...schedules],
-    occurrences: [...graph.occurrences, ...occurrences],
-    expiredRanges: [...graph.expiredRanges, ...expiredRanges],
-  });
+  const occurrences: RecurringOccurrence[] = [];
+  const expiredRanges: ExpiredOccurrenceRange[] = [];
+  for (const row of db.all<
+    Row & { kind: string; schedule_id: string; occurrence_key: string; scheduled_at: number }
+  >(
+    sql`SELECT schema_version AS schemaVersion,record_json,id,kind,schedule_id,occurrence_key,scheduled_at FROM recurring_occurrences ORDER BY id`
+  )) {
+    const record = readRetainedV1(row, () =>
+      row.kind === 'range'
+        ? ExpiredOccurrenceRangeSchema.parse(JSON.parse(row.record_json))
+        : readRecurringOccurrence(row.record_json)
+    );
+    const at = 'source' in record ? record.scheduledAt : record.firstScheduledAt;
+    const key = JSON.stringify([
+      row.kind,
+      'source' in record && record.source.kind === 'event' ? record.source.eventKey : at,
+    ]);
+    if (
+      row.id !== record.id ||
+      row.schedule_id !== record.scheduleId ||
+      key !== row.occurrence_key ||
+      Date.parse(at) !== row.scheduled_at ||
+      ('source' in record && row.kind !== record.source.kind)
+    )
+      throw new Error('Contradictory occurrence key.');
+    if ('source' in record) occurrences.push(record);
+    else expiredRanges.push(record);
+  }
+  return readRecurringPortableHistory({ schedules, occurrences, expiredRanges }, references);
 }
 
-/** Reads all three verified JSONL families; partial families and torn lines fail closed. */
+/** W1 cannot carry the source deployment's enable authorization into the new generation. */
+export function pauseRestoredSchedules(db: WorkspaceDb) {
+  if (!db.sqlite.inTransaction)
+    throw new Error('W1 schedule reset requires the candidate transaction.');
+  db.db.run(sql`UPDATE recurring_schedules SET status='paused',revision=revision+1,next_scheduled_at=NULL,
+ record_json=json_set(record_json,'$.authorization',NULL,'$.status','paused','$.revision',revision+1,'$.nextScheduledAt',NULL) WHERE status='active'`);
+}
+
 export function readRecurringPortableFiles(
   files: ReadonlyMap<string, string>,
   references: RecurringPortableReferences

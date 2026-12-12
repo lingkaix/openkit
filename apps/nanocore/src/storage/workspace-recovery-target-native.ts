@@ -29,7 +29,6 @@ import {
   recoverDeletedWorkspaceRegistry,
 } from '../workspace-sharing.js';
 import { accessDenied } from '../workspace-sharing-operations.js';
-import { applyAutomationDefinitionInDb } from './automation-definition-native.js';
 import { commandInputHash, presentControlFacts } from './control-store-input.js';
 import { ControlProductPreconditionError } from './control-store-product-records.js';
 import { assertControlProductWriter } from './control-store-products.js';
@@ -179,25 +178,13 @@ export function applyControlRecoveryTargetRegistration(
   return report;
 }
 
-/** Pauses the current recurring graph and cancels the exact pending admissions in the caller's Core transaction. */
+/** Cancels the exact pending admissions in the caller's Core transaction. */
 function pauseWorkspaceRestoreScheduling(
   core: CoreDb,
   workspaceId: string,
-  ownerId: string,
-  now: string
+  _ownerId: string,
+  _now: string
 ): void {
-  const schedules = core.sqlite
-    .prepare(
-      "SELECT id, revision FROM recurring_schedules WHERE workspace_id=? AND status='active'"
-    )
-    .all(workspaceId) as { id: string; revision: number }[];
-  for (const row of schedules)
-    applyAutomationDefinitionInDb(
-      core,
-      ownerId,
-      { action: 'update', id: row.id, input: { expectedRevision: row.revision, status: 'paused' } },
-      now
-    );
   const queued = core.sqlite
     .prepare(
       "SELECT queue_entry_id FROM scheduler_admission_entries WHERE workspace_id=? AND status IN ('queued','denied')"

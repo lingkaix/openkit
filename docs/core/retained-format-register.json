@@ -200,14 +200,14 @@
       "gapOrLimit": "#604. NULL means Core is the writer at generation 0. The native Vault owner produces versioned writer transitions without DDL. Missing or unsupported versions produce a typed format refusal; `expiresAt` and a harness mode are not members. Workspace export omits it and import yields NULL. No legacy reader."
     },
     {
-      "family": "Scheduler queue, attempts, recurring history and external event joins",
+      "family": "Scheduler queue and attempts, Workspace schedule definitions and occurrence history",
       "predecessorLocation": "`server/db/core.sqlite`",
       "predecessorOwner": "legacy:docs/specs/20260703-durable_scheduler_design.md; legacy:docs/specs/20260711-scheduler_recurring_event_triggers.md",
       "class": "canonical authority and history",
-      "versionMarkerOrIdentity": "Independent SQL schema_version 1 for owned JSON; J(core) current baseline",
-      "readerBoundary": "Shared marker check before JSON decode; C/scheduler-records.ts and C/storage/{recurring-records,external-trigger-admissions}.ts validate typed core and lineage",
-      "fixtureSources": "C/scheduler-records.test.ts; C/storage/{recurring-records,external-trigger-admissions,recurring-portable-history,migrate}.test.ts",
-      "gapOrLimit": "Workspace-owned recurrence and permanent schedule/event joins are physically in Core. Event joins use non-expiring `scheduler.external-trigger.admit` command-log rows, with recomputable full stored scope and exact queue lineage, not a separate table. Portable history grants no live scheduler authority."
+      "versionMarkerOrIdentity": "SQL schema_version 1 in each baseline. Core queue key and Workspace (schedule_id, occurrence_key)",
+      "readerBoundary": "C/scheduler-records.ts reads the original admission. C/storage/recurring-records.ts checks Workspace identity, generation-bound Turn and request keys and input digest. C/storage/recurring-portable-history.ts verifies references, range coverage and non-overlap.",
+      "fixtureSources": "C/scheduler-records.test.ts; C/storage/{workspace-scheduling,permanent-receipt-readers}.test.ts",
+      "gapOrLimit": "An external event uses the occurrence row for deduplication. The original event key and source Turn remain available through the W8 closure. W1 restores scheduling history without activation or physical claims."
     },
     {
       "family": "Worker runtime bindings, backend sessions, storage contributors, image settlements and control records",

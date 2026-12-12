@@ -113,7 +113,6 @@ export const UNSUPPORTED_WORKSPACE_EXPORT_RECORD_PATHS = [
   'records/workspace.json',
   'workspace.json',
   'workspace-files/workspace.json',
-  'workspace-files/imports/recurrence-history.json',
 ] as const;
 
 /** Workspace SQLite tables whose portable row families are covered by workspace export/import. */
@@ -389,10 +388,7 @@ export function writeWorkspaceExportTree(
     turnEvents: input.turnEvents,
   });
   const recurringHistory = readRecurringPortableHistory(
-    input.recurringHistory ??
-      (input.portableFileState?.recurringHistory
-        ? JSON.parse(input.portableFileState.recurringHistory)
-        : { schedules: [], occurrences: [], expiredRanges: [] }),
+    input.recurringHistory ?? { schedules: [], occurrences: [], expiredRanges: [] },
     {
       workspaceId: history.workspace.id,
       threadIds: new Set(history.threads.map((thread) => thread.id)),

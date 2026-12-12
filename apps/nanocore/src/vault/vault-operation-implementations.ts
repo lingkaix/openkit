@@ -46,7 +46,10 @@ import type { PolicyProposal } from '../policy/statements.js';
 import { readVaultReferenceId } from '../providers/vault-credential-resolver.js';
 import { requireAgentEnvironmentPackageSnapshot } from '../runtime/aep-snapshot-ledger.js';
 import { requireCoordinatorGoal } from '../runtime/goal-owner.js';
-import { readGoalTaskPolicyContext } from '../runtime/goal-task-policy-context.js';
+import {
+  readGoalTaskPolicyContext,
+  readScheduledWorkerPrincipal,
+} from '../runtime/goal-task-policy-context.js';
 import {
   assertCurrentWorkerCredentialAuthority,
   readVaultRequesterAuthority,
@@ -355,11 +358,21 @@ export function createVaultOperationImplementations(
       const agentId =
         taskContext?.agentId ??
         (context.kind === 'coordinator' ? 'goal-coordinator' : workerPackage?.agent.agentId);
+      const scheduled =
+        context.kind === 'worker' && context.actorRef.kind === 'automation' && workerPackage
+          ? readScheduledWorkerPrincipal(db, coreDb, context.lineage, workerPackage.agent.agentId)
+          : null;
+      if (scheduled && (taskContext || scheduled.responsibleHumanId !== responsibleHumanId))
+        vaultWorkspaceAccessDenied();
       const subject = PolicySubjectV1Schema.parse({
-        principal: taskContext
-          ? { kind: 'agent', id: agentId }
-          : { kind: 'human', id: responsibleHumanId },
-        onBehalfOf: taskContext && taskContext.goalId === null ? responsibleHumanId : null,
+        principal:
+          scheduled?.principal ??
+          (taskContext
+            ? { kind: 'agent', id: agentId }
+            : { kind: 'human', id: responsibleHumanId }),
+        onBehalfOf:
+          scheduled?.onBehalfOf ??
+          (taskContext && taskContext.goalId === null ? responsibleHumanId : null),
         actor: agentId
           ? { kind: 'agent', id: agentId, responsibleUserId: responsibleHumanId }
           : context.actorRef,
@@ -461,6 +474,10 @@ export function createVaultOperationImplementations(
           authorCurrent(binding.author.id),
         stillCurrent: () =>
           !context.signal?.aborted &&
+          (!scheduled ||
+            (context.kind === 'worker' &&
+              readScheduledWorkerPrincipal(db, coreDb, context.lineage, scheduled.principal.id)
+                .onBehalfOf === scheduled.onBehalfOf)) &&
           policyDigest(readAdmittedPolicyDocument(coreDb, readPolicy())) === policyRevision &&
           policyDigest(readFacts()) === factsRevision &&
           currentAuthority(!!ownDecision).revision === initial.revision,

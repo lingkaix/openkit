@@ -35,50 +35,11 @@ const StoredRecurringActorV1Schema = z.object({
   id: AutomationIdSchema,
   responsibleUserId: UserIdSchema,
 });
-const StoredRecurringWorkspaceRootV1Schema = z.discriminatedUnion('sourceKind', [
-  z.object({
-    id: z.string().min(1),
-    sourceKind: z.enum(['host-dir', 'materialized-dir']),
-    sourcePath: z.string().min(1),
-    sourceCommit: z
-      .string()
-      .regex(/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/)
-      .optional(),
-    workerPath: z.string().min(1),
-    access: z.enum(['read-only', 'read-write']),
-  }),
-  z.object({
-    id: z.string().min(1),
-    sourceKind: z.literal('remote-git'),
-    sourceCommit: z.string().regex(/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/),
-    workerPath: z.string().min(1),
-    access: z.enum(['read-only', 'read-write']),
-  }),
-]);
-/** Exact retained payload; current preparation continues to use its separate admission schema. */
-const StoredRecurringAdmissionPayloadV1Schema = z.object({
-  backendId: z.string().min(1),
-  requestedAgentId: z.string().min(1),
-  profileRef: z.string().min(1).nullable(),
-  modelId: z.string().min(1),
-  workspaceCwd: z.string().min(1).nullable(),
-  workspaceRoots: z.array(StoredRecurringWorkspaceRootV1Schema),
-  reasoningEffort: z.enum(['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']).optional(),
-  requiredFeatures: z.array(z.never()).optional(),
-});
 /** Closed trigger outcome codes; summaries never contain dependency exception text. */
-export const StoredRecurringAttemptCodeV1Schema = z.enum([
-  'accepted',
+const refusedReason = z.enum([
+  'thread_busy',
   'authority_denied',
-  'workspace_missing',
-  'thread_missing',
-  'identity_inactive',
   'selection_unavailable',
-  'invalid_input',
-  'preparation_failed',
-  'scheduler_unavailable',
-  'queue_backlog_full',
-  'queue_full',
   'admission_failed',
 ]);
 /** Immutable authored request shared by individual occurrences and expired ranges. */
@@ -103,6 +64,9 @@ export const StoredRecurringScheduleV1Schema = z
     actor: StoredRecurringActorV1Schema,
     status: z.enum(['paused', 'active', 'deleted']),
     revision: z.number().int().positive(),
+    authorization: z
+      .object({ userId: UserIdSchema, revision: z.number().int().positive() })
+      .nullable(),
     nextScheduledAt: z.iso.datetime().nullable(),
     greatestAccountedScheduledAt: z.iso.datetime().nullable(),
     createdAt: z.iso.datetime(),
@@ -111,47 +75,35 @@ export const StoredRecurringScheduleV1Schema = z
     requiredFeatures: z.array(z.never()).optional(),
   })
   .superRefine(requireOneStoredTiming);
-/** Fixed occurrence payload; its native reader also checks identity, deadline and attempt order. */
+/** An absent outcome is an outstanding decision, including a lost Core ACK. */
 export const StoredRecurringOccurrenceV1Schema = z.object({
   id: RecurringOccurrenceIdSchema,
   scheduleId: AutomationIdSchema,
   workspaceId: WorkspaceIdSchema,
   definitionRevision: z.number().int().positive(),
+  generation: z.number().int().positive(),
+  initiatedBy: UserIdSchema,
   scheduledAt: z.iso.datetime(),
-  deadline: z.iso.datetime(),
   snapshot: StoredRecurringDefinitionSnapshotV1Schema,
-  state: z.enum([
-    'pending',
-    'admission-accepted',
-    'admission-failed',
-    'expired',
-    'cancelled',
-    'recovery_required',
+  source: z.discriminatedUnion('kind', [
+    z.object({ kind: z.literal('slot') }),
+    z.object({
+      kind: z.literal('event'),
+      eventKey: z.string().min(1).max(1024),
+      sourceTurnId: TurnIdSchema,
+    }),
   ]),
-  attempts: z
-    .array(
-      z.object({
-        number: z.number().int().min(1).max(3),
-        at: z.iso.datetime(),
-        code: StoredRecurringAttemptCodeV1Schema,
-        summary: z.string().min(1),
-      })
-    )
-    .max(3),
   requestId: z.string().uuid(),
-  queueEntryId: z.string().min(1).nullable(),
-  publicationDeferred: z.literal('thread_busy').optional(),
-  turnId: TurnIdSchema.nullable(),
-  inputRef: z
-    .strictObject({
-      owner: z.strictObject({ kind: z.literal('workspace'), workspaceId: WorkspaceIdSchema }),
-      inputId: z.string().min(1),
-      digest: z.string().regex(/^[a-f0-9]{64}$/),
-    })
-    .optional(),
+  turnId: TurnIdSchema,
+  queueEntryId: z.string().min(1),
+  inputDigest: z.string().regex(/^[0-9a-f]{64}$/),
   createdAt: z.iso.datetime(),
-  terminalAt: z.iso.datetime().nullable(),
-  resolvedPayload: StoredRecurringAdmissionPayloadV1Schema.nullable(),
+  outcome: z
+    .discriminatedUnion('kind', [
+      z.object({ kind: z.literal('accepted'), at: z.iso.datetime() }),
+      z.object({ kind: z.literal('refused'), reason: refusedReason, at: z.iso.datetime() }),
+    ])
+    .nullable(),
   requiredFeatures: z.array(z.never()).optional(),
 });
 /** Fixed range payload; the native range decoder also checks exact cadence coverage and actor identity. */

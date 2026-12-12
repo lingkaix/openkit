@@ -54,7 +54,6 @@ import { EMPTY_POLICY_DOCUMENT } from '../policy/statements.js';
 import { listExportableAgentEnvironmentPackageSnapshots } from '../runtime/aep-snapshot-ledger.js';
 import { listExportableGoalState } from '../runtime/goal-owner.js';
 import { listExportableMcpToolSchemaSnapshots } from '../runtime/mcp-tool-schema-snapshots.js';
-import { recurringCanonicalTurnPublicationIssue } from '../runtime/recurring-turn-publication.js';
 import { listWorkspaceRuntimeEvidence } from '../runtime/runtime-evidence.js';
 import { listExportableWorkerCheckpoints } from '../runtime/worker-checkpoints.js';
 import { listExportableWorkspaceApplyPlans } from '../runtime/workspace-apply-plans.js';
@@ -62,7 +61,6 @@ import { listExportableWorkspaceApplyResults } from '../runtime/workspace-apply-
 import { listExportableWorkspaceQuarantineRecords } from '../runtime/workspace-quarantine-records.js';
 import { listExportableWorkspaceReconciliationRecords } from '../runtime/workspace-reconciliation-records.js';
 import { listExportableWorkspaceSyncRecords } from '../runtime/workspace-sync-records.js';
-import { requireSchedulerAdmissionEntry } from '../scheduler-records.js';
 import { listExportableWorkspaceVaultGrants } from '../vault/vault-grants.js';
 import { listWorkspaceVaultReferences } from '../vault/vault-references.js';
 import { listExportableWorkspaceVaultUseRecords } from '../vault/vault-use-records.js';
@@ -78,8 +76,8 @@ import {
   assertExportableGenerativePresentations,
   listExportableLightAppFamilies,
 } from './generative-portability.js';
+import { readSingleFileSnapshot } from './lifecycle-commit-p03.js';
 import { exportRecurringPortableHistory } from './recurring-portable-history.js';
-import { findAcceptedRecurringOccurrenceForQueue } from './recurring-records.js';
 import { StoredTurnV1Schema } from './retained-work-metadata-v1.js';
 import {
   type ObservationTruncation,
@@ -382,6 +380,7 @@ function collectWorkspaceExportRows(
 ) {
   if (!coreDb) {
     return {
+      recurringHistory: { schedules: [], occurrences: [], expiredRanges: [] },
       auditEvents: [],
       agentEnvironmentPackageSnapshots: [],
       capabilityCalls: [],
@@ -415,7 +414,7 @@ function collectWorkspaceExportRows(
 
   const workspaceDb = repositoryWorkspaceDb(workspaceId);
   try {
-    return workspaceDb.sqlite.transaction(() => {
+    return readSingleFileSnapshot(workspaceDb.sqlite, () => {
       const workspaceSyncRecords = listExportableWorkspaceSyncRecords(workspaceDb, workspaceId);
       const workspaceMaterialRows = listExportableWorkspaceMaterialRows(workspaceDb);
       return {
@@ -429,7 +428,8 @@ function collectWorkspaceExportRows(
         }),
         artifactReviews: listExportableArtifactReviews(workspaceDb),
         evaluationCandidateSets: readExportableCandidateSets(workspaceDb),
-        auditEvents: listPortableWorkspaceAuditEvents(workspaceDb, workspaceId, coreDb),
+        recurringHistory: exportRecurringPortableHistory(workspaceDb.sqlite, workspaceId),
+        auditEvents: listPortableWorkspaceAuditEvents(workspaceDb, workspaceId),
         agentEnvironmentPackageSnapshots: listExportableAgentEnvironmentPackageSnapshots(
           workspaceDb,
           workspaceId
@@ -458,7 +458,7 @@ function collectWorkspaceExportRows(
         workspaceSyncRecords,
         generativePresentations: listExportableGenerativePresentations(workspaceDb),
       };
-    })();
+    });
   } finally {
     workspaceDb.sqlite.close();
   }
@@ -729,31 +729,17 @@ function createVerifiedWorkspaceExportFiles({
   if (!isDeepStrictEqual(authoredPolicy, store.getWorkspaceResourceAccess(workspaceId)))
     throw new Error('Workspace export requires matching saved and effective resource Policy.');
   const portableFileState = retainedPortableState;
-  // A missing current file cannot establish that a reserved Turn was never published.
-  if (coreDb) {
-    const accepted = coreDb.sqlite
-      .prepare(
-        "SELECT queue_entry_id FROM recurring_occurrences WHERE workspace_id = ? AND state = 'admission-accepted'"
-      )
-      .all(workspaceId) as { queue_entry_id: string | null }[];
-    for (const row of accepted) {
-      const entry = row.queue_entry_id
-        ? requireSchedulerAdmissionEntry(coreDb, row.queue_entry_id)
-        : null;
-      if (
-        !entry ||
-        !findAcceptedRecurringOccurrenceForQueue(coreDb, entry.queueEntryId) ||
-        recurringCanonicalTurnPublicationIssue(entry, canonicalTurns.get(entry.turnId) ?? null)
-      )
-        throw new Error('Recurring publication requires inspection before portable export.');
-    }
+  const { recurringHistory } = workspaceRowFamilies;
+  for (const r of recurringHistory.occurrences) {
+    if (r.outcome?.kind !== 'accepted') continue;
+    const turn = canonicalTurns.get(r.turnId);
+    if (
+      !turn ||
+      turn.threadId !== r.snapshot.threadId ||
+      !isDeepStrictEqual(turn.triggerActor, r.snapshot.actor)
+    )
+      throw new Error('Recurring publication requires inspection before portable export.');
   }
-  const recurringHistory = exportRecurringPortableHistory(
-    coreDb,
-    workspaceId,
-    retainedPortableState.recurringHistory ?? null,
-    turns
-  );
   // Retained trace structure and digests remain required; administrator export has no per-source audience filter.
   for (const [path, trace] of portableFileState.retrievalTraceFiles) {
     parseWorkspaceRetrievalTraceFile(path, serializeWorkspaceRetrievalTrace(trace), workspaceId);

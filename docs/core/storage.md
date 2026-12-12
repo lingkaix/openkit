@@ -87,13 +87,15 @@ Workspace-local control authority MUST NOT depend on a server-global database to
 
 | Owner | Database | Authority |
 | --- | --- | --- |
-| Control Kernel | `server/db/core.sqlite` | Identity, Workspace registry and membership, Policy, Audit, Server settings, Vault control facts, execution and steps, admission and attempts, recurrence, and deciding command receipts. |
+| Control Kernel | `server/db/core.sqlite` | Identity, Workspace registry and membership, Policy, Audit, Server settings, Vault control facts, execution and steps, admission and attempts, and deciding command receipts. |
 | Server work service | `server/services/server-work/state.sqlite` | Server Threads, Turns, product entries, observations, capability calls, usage, and evidence bundles. |
 | Communication service | `server/services/communication/state.sqlite` | Channel bindings, challenges, disclosures, local pairing Audit and relay intent, attention, and delivery attempts. |
 | Security trigger service | `server/services/security-trigger/state.sqlite` | Trigger state, alarms, Audit progress and assessments, recipient outbox, and security Thread destinations. |
 | Core Extension | `server/extensions/<id>/state.sqlite` | The extension's native state, references, and observations. The flat IDs include `nanohost`, `openai-agents`, and `discord`. |
 
 Discord owns its native route, cursor and message references. Communication owns participants, tiers and channel authority. Policy owns publication grants, attention owns send claims, and Workspace owns captured content.
+
+A Workspace owns its schedule definitions, enable authorizations, cursors, individual occurrences, skipped ranges, event keys, staged inputs and scheduling Audit. A restore or MOVE preserves this history. W1 clears the enable authorization and pauses each active definition before publication. The Core queue and its execution attempts stay with the deployment.
 
 Each owner MUST keep its journal, foreign keys, and transactions local to its database. References across stores carry the owner and an opaque ID. Serving opens an existing owner file at its expected Data Root path and validates its identity, applied ledger and required schema before admitting work. A missing initialized file degrades its routes. Create a file only during fresh provisioning, explicit first enable or authorized rebuild. Disabling an owner closes and retains its store. Routes MUST distinguish disabled, missing, unsupported, corrupt, full, and migration-failed stores. Affected effects fail closed if their owner cannot commit the required evidence. The Control Kernel MUST retain its capacity for independent authorized operations.
 

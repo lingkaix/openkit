@@ -23,7 +23,6 @@ import {
   quickChatWorkspaceIdForUser,
 } from '../lib/store.js';
 import { IdempotencyKeyConflictError, OperationError } from '../operation-error.js';
-import { readExternalTriggerPollSource } from '../runtime/external-trigger-source.js';
 import { GoalCommandError } from '../runtime/goal-error.js';
 import { advanceGoalRevision, goalPlanDigest } from '../runtime/goal-owner.js';
 import {
@@ -41,7 +40,6 @@ import {
   retryDeniedSchedulerAdmissionEntry,
 } from '../scheduler-records.js';
 import { accessDenied } from '../workspace-sharing-operations.js';
-import { applyAutomationDefinitionInDb } from './automation-definition-native.js';
 import { parseStoredCommandScope } from './command-request-codecs.js';
 import {
   assertCommandRequestDbOwner,
@@ -74,8 +72,6 @@ import type {
   PairingAuditReceipt,
 } from './communication-port.js';
 import {
-  AutomationMutationError,
-  AutomationRecordNotFoundError,
   ChannelInboundEnvelopeSchema,
   ChannelInboundOriginSchema,
   ChannelInboundOutcomeSchema,
@@ -123,12 +119,7 @@ import {
   getControlStoreWorkerClient,
 } from './control-store-worker-client.js';
 import type { CoreDb, UserDb, WorkspaceDb } from './db.js';
-import { insertExternalTriggerAdmission } from './external-trigger-admissions.js';
 import { isActiveWorkspaceGeneration, readDataRootLayoutMarker } from './fs-layout.js';
-import {
-  applyNativeRecurringWork,
-  findRecurringAutomationFromDb,
-} from './recurring-attempt-native.js';
 import { StoredItemV1Schema } from './retained-work-items-v1.js';
 import type { ServerWorkIntent, ServerWorkReceipt } from './server-work-port.js';
 import { type StorageDecision, storageReceipt, storageRequestId } from './storage-owner.js';
@@ -1104,57 +1095,12 @@ function admitKnowledgeWork(
 function admitCoreSchedulerWork(db: CoreDb, raw: CoreSchedulerInput): CoreSchedulerResult {
   assertControlProductWriter(db.sqlite);
   const input = CoreSchedulerInputSchema.parse(raw);
-  if (input.mode === 'definition') {
-    if (
-      input.actor &&
-      (input.actor.userId !== input.userId ||
-        !isWorkspaceOperationAuthorized(db, presentControlFacts(input.actor), input.workspaceId, {
-          mutating: true,
-          policyOperation: 'workspace.configure',
-        }))
-    )
-      throw accessDenied();
-    try {
-      const actualWorkspace =
-        input.mutation.action === 'create'
-          ? input.mutation.input.workspaceId
-          : findRecurringAutomationFromDb(db, input.mutation.id)?.workspaceId;
-      if (actualWorkspace !== input.workspaceId)
-        throw new AutomationRecordNotFoundError(`Automation not found: ${input.mutation.id}`);
-      return {
-        kind: 'definition',
-        record: applyAutomationDefinitionInDb(db, input.userId, input.mutation, input.timestamp),
-      };
-    } catch (error) {
-      if (error instanceof AutomationMutationError)
-        throw new OperationError('automation_conflict', error.message, 409, { cause: error });
-      if (error instanceof AutomationRecordNotFoundError)
-        throw new OperationError(
-          input.mutation.action === 'delete'
-            ? 'automation_delete_failed'
-            : 'automation_update_failed',
-          error.message,
-          404,
-          { cause: error }
-        );
-      throw error;
-    }
-  }
-  if (input.mode === 'recurring-attempt' || input.mode === 'recurring-publication')
-    return { kind: 'occurrence', occurrence: applyNativeRecurringWork(db, input) };
   if (input.mode === 'create') {
     if (input.external) {
       const { source, scheduleId } = input.external;
-      const schedule = findRecurringAutomationFromDb(db, scheduleId);
-      const { occurrence } = readExternalTriggerPollSource(db, source.turnId);
       if (
-        !schedule ||
-        schedule.status !== 'active' ||
-        schedule.workspaceId !== source.workspaceId ||
-        occurrence.scheduleId !== scheduleId ||
-        occurrence.snapshot.threadId !== source.threadId ||
-        !isDeepStrictEqual(schedule.actor, source.triggerActor) ||
-        !isDeepStrictEqual(occurrence.snapshot.actor, source.triggerActor) ||
+        source.triggerActor.kind !== 'automation' ||
+        source.triggerActor.id !== scheduleId ||
         !isDeepStrictEqual(input.entry.triggerActor, source.triggerActor) ||
         input.entry.workspaceId !== source.workspaceId ||
         !currentWorkerLineageWorkspaceAuthority(db, source, 'turn.run', true) ||
@@ -1209,20 +1155,7 @@ function admitCoreSchedulerWork(db: CoreDb, raw: CoreSchedulerInput): CoreSchedu
         ...(input.entry.timestamp ? { now: () => input.entry.timestamp! } : {}),
       })
     );
-    if (!input.external) return { kind: 'queue', entry };
-    const external = insertExternalTriggerAdmission(db, {
-      scheduleId: input.external.scheduleId,
-      eventKey: input.external.eventKey,
-      sourceTurnId: input.external.source.turnId,
-      queueEntryId: entry.queueEntryId,
-    });
-    if (external.queueEntryId !== entry.queueEntryId)
-      throw new OperationError(
-        'recovery_required',
-        'Accepted external event work requires inspection.',
-        409
-      );
-    return { kind: 'queue', entry, external };
+    return { kind: 'queue', entry };
   }
   if (
     (input.mode === 'retry' || input.mode === 'cancel') &&
@@ -1292,11 +1225,6 @@ export async function admitCoreScheduler<I extends CoreSchedulerDraft>(
       ...(publicationGuard ? ([publicationGuard] as const) : [])
     );
   } catch (error) {
-    if (input.mode === 'definition' && error instanceof OperationError) {
-      if (error.code === 'automation_conflict') throw new AutomationMutationError(error.message);
-      if (error.code === 'automation_update_failed' || error.code === 'automation_delete_failed')
-        throw new AutomationRecordNotFoundError(error.message);
-    }
     if (input.mode === 'create' && error instanceof OperationError)
       throw new TurnStartValidationError(error.code, error.message, error.status);
     throw error;

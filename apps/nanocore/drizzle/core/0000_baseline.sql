@@ -87,11 +87,10 @@ CREATE TABLE `idempotency_requests` (
   `created_at` text NOT NULL,
   `expires_at` text,
   `schema_version` integer DEFAULT 1 NOT NULL,
-  CHECK ((command_name = 'scheduler.external-trigger.admit' AND expires_at IS NULL)
-    OR (command_name IN ('channel.inbound', 'relay-pairing-audit') AND response_kind = 'storage-receipt' AND expires_at IS NULL)
+  CHECK ((command_name IN ('channel.inbound', 'relay-pairing-audit') AND response_kind = 'storage-receipt' AND expires_at IS NULL)
     OR (command_name IN ('admit-thread', 'admit-turn', 'settle-turn', 'admit-call', 'settle-call', 'settle-usage') AND response_kind = 'storage-receipt' AND expires_at IS NULL)
     OR (command_name IN ('fence-vault-epoch', 'workspace.backup-restore', 'workspace.lifecycle-delete') AND response_kind = 'storage-receipt' AND expires_at IS NULL)
-    OR (command_name NOT IN ('scheduler.external-trigger.admit', 'channel.inbound', 'relay-pairing-audit', 'admit-thread', 'admit-turn', 'settle-turn', 'admit-call', 'settle-call', 'settle-usage', 'fence-vault-epoch', 'workspace.backup-restore', 'workspace.lifecycle-delete') AND expires_at IS NOT NULL))
+    OR (command_name NOT IN ('channel.inbound', 'relay-pairing-audit', 'admit-thread', 'admit-turn', 'settle-turn', 'admit-call', 'settle-call', 'settle-usage', 'fence-vault-epoch', 'workspace.backup-restore', 'workspace.lifecycle-delete') AND expires_at IS NOT NULL))
 );
 --> statement-breakpoint
 CREATE TABLE `openkit_access_tokens` (
@@ -130,39 +129,6 @@ CREATE TABLE `permission_decisions` (
 	`audit_event_id` text,
 	`created_at` text NOT NULL
 , `schema_version` integer NOT NULL, `mediation_json` text);
---> statement-breakpoint
-CREATE TABLE recurring_expired_ranges (
-  id TEXT PRIMARY KEY NOT NULL,
-  schedule_id TEXT NOT NULL REFERENCES recurring_schedules(id),
-  workspace_id TEXT NOT NULL,
-  definition_revision INTEGER NOT NULL,
-  first_scheduled_at INTEGER NOT NULL,
-  last_scheduled_at INTEGER NOT NULL,
-  record_json TEXT NOT NULL, `schema_version` integer DEFAULT 1 NOT NULL,
-  UNIQUE(schedule_id, first_scheduled_at)
-);
---> statement-breakpoint
-CREATE TABLE recurring_occurrences (
-  id TEXT PRIMARY KEY NOT NULL,
-  schedule_id TEXT NOT NULL REFERENCES recurring_schedules(id),
-  workspace_id TEXT NOT NULL,
-  scheduled_at INTEGER NOT NULL,
-  deadline INTEGER NOT NULL,
-  state TEXT NOT NULL CHECK (state IN ('pending', 'admission-accepted', 'admission-failed', 'expired', 'cancelled', 'recovery_required')),
-  queue_entry_id TEXT UNIQUE,
-  record_json TEXT NOT NULL, `schema_version` integer DEFAULT 1 NOT NULL,
-  UNIQUE(schedule_id, scheduled_at)
-);
---> statement-breakpoint
-CREATE TABLE recurring_schedules (
-  id TEXT PRIMARY KEY NOT NULL,
-  workspace_id TEXT NOT NULL,
-  responsible_user_id TEXT NOT NULL,
-  status TEXT NOT NULL CHECK (status IN ('paused', 'active', 'deleted')),
-  revision INTEGER NOT NULL,
-  next_scheduled_at INTEGER,
-  record_json TEXT NOT NULL
-, `schema_version` integer DEFAULT 1 NOT NULL);
 --> statement-breakpoint
 CREATE TABLE `scheduler_admission_entries` (
 	`backend_id` text NOT NULL,
@@ -373,13 +339,6 @@ CREATE INDEX `audit_events_vault_grant_idx` ON `audit_events` (`vault_grant_id`)
 --> statement-breakpoint
 CREATE INDEX `audit_events_workspace_idx` ON `audit_events` (`workspace_id`,`category`,`created_at`);
 --> statement-breakpoint
-CREATE UNIQUE INDEX `command_log_external_event_idx` ON `idempotency_requests`
-  (json_extract(scope_json,'$.scheduleId'), json_extract(scope_json,'$.eventKey'))
-  WHERE command_name = 'scheduler.external-trigger.admit';
---> statement-breakpoint
-CREATE INDEX `command_log_external_queue_idx` ON `idempotency_requests` (response_id)
-  WHERE command_name = 'scheduler.external-trigger.admit';
---> statement-breakpoint
 CREATE UNIQUE INDEX `command_log_channel_inbound_event_idx` ON `idempotency_requests` (request_id)
   WHERE command_name = 'channel.inbound';
 --> statement-breakpoint
@@ -433,18 +392,6 @@ CREATE INDEX `openkit_access_tokens_owner_idx` ON `openkit_access_tokens` (`owne
 CREATE INDEX `permission_decisions_enforcement_idx` ON `permission_decisions` (`enforcement_point`,`created_at`);
 --> statement-breakpoint
 CREATE INDEX `permission_decisions_owner_idx` ON `permission_decisions` (`owner_scope`,`workspace_id`,`created_at`);
---> statement-breakpoint
-CREATE INDEX recurring_expired_ranges_history_idx
-  ON recurring_expired_ranges(schedule_id, first_scheduled_at);
---> statement-breakpoint
-CREATE INDEX recurring_occurrences_history_idx
-  ON recurring_occurrences(schedule_id, scheduled_at);
---> statement-breakpoint
-CREATE INDEX recurring_occurrences_pending_idx
-  ON recurring_occurrences(state, deadline);
---> statement-breakpoint
-CREATE INDEX recurring_schedules_due_idx
-  ON recurring_schedules(status, next_scheduled_at);
 --> statement-breakpoint
 CREATE UNIQUE INDEX `scheduler_admission_entries_non_terminal_turn_idx` ON `scheduler_admission_entries` (`turn_id`) WHERE `status` IN ('queued','admitted');
 --> statement-breakpoint

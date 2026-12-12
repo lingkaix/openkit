@@ -9,56 +9,81 @@ import { StoreRecordNotFoundError } from './lib/store.js';
 import type { OperationInvocationDependencies } from './operation-composition.js';
 import { type OperationImplementations, publicOperationActor } from './operation-contract.js';
 import { OperationError } from './operation-error.js';
-import {
-  recurringPublicationUncertainSince,
-  recurringTurnPublicationIssue,
-} from './runtime/recurring-turn-publication.js';
-import { requireSchedulerAdmissionEntry } from './scheduler-records.js';
+import { findSchedulerAdmissionForStart } from './scheduler-records.js';
+import { matchesOccurrence, RECURRING_DEADLINE_MS } from './storage/recurring-records.js';
 /** Joins fixed-interval operations to the durable Workspace schedule owner. */
 export function createAutomationOperationImplementations(
   dependencies: Pick<OperationInvocationDependencies, 'automationStore' | 'coreDb' | 'store'>
 ) {
   const store = dependencies.automationStore!;
   return {
-    'automation.list': (_input, context) => {
+    'automation.list': async (_input, context) => {
       const workspaceIds =
         context.scope.kind === 'authorized-workspace-set' ? context.scope.workspaceIds : [];
       requireWorkspaceRecords(workspaceIds);
       return {
-        items: store.listAuthorizedAutomations(workspaceIds),
+        items: await store.listAuthorizedAutomations(workspaceIds),
       };
     },
-    'automation.history': (input, context) => {
-      requireAdmittedSchedule(input.automationId, context);
-      const history = store.listHistory(input.automationId, input.limit, input.before);
+    'automation.history': async (input, context) => {
+      await requireAdmittedSchedule(input.automationId, context);
+      const history = await store.listHistory(
+        input.automationId,
+        input.limit,
+        input.before,
+        context.resolvedLineage!.workspaceId
+      );
       const items: AutomationHistoryResponse['items'] = history.items.map((entry) => {
         if (entry.kind === 'expired-range') return entry;
-        const { resolvedPayload, ...record } = entry.record;
-        const queued = record.queueEntryId
-          ? requireSchedulerAdmissionEntry(dependencies.coreDb!, record.queueEntryId)
+        const {
+          outcome,
+          initiatedBy: _initiator,
+          source: _source,
+          generation: _generation,
+          inputDigest: _digest,
+          ...record
+        } = entry.record;
+        const accepted = outcome?.kind === 'accepted';
+        const original = accepted
+          ? findSchedulerAdmissionForStart(dependencies.coreDb!, record)
           : null;
-        const publicationIssue = queued
-          ? recurringTurnPublicationIssue(dependencies.coreDb!, dependencies.store!, queued)
-          : null;
-        const publicationUncertainSince =
-          input.includePublicationDiagnostics && queued && publicationIssue
-            ? recurringPublicationUncertainSince(dependencies.coreDb!.dataRoot, queued.queueEntryId)
-            : undefined;
+        const queued = original && matchesOccurrence(entry.record, original) ? original : null;
+        const code =
+          outcome?.kind === 'refused'
+            ? outcome.reason === 'thread_busy'
+              ? 'admission_failed'
+              : outcome.reason
+            : 'accepted';
         return {
           kind: 'occurrence',
           record: {
             ...record,
-            turnId: publicationIssue ? null : record.turnId,
-            publicationIssue,
-            ...(publicationUncertainSince === undefined ? {} : { publicationUncertainSince }),
-            resolvedSelection: resolvedPayload
+            deadline: new Date(
+              Date.parse(record.scheduledAt) + RECURRING_DEADLINE_MS
+            ).toISOString(),
+            state: accepted ? 'admission-accepted' : outcome ? 'admission-failed' : 'pending',
+            attempts: outcome
+              ? [
+                  {
+                    number: 1,
+                    at: outcome.at,
+                    code,
+                    summary: outcome.kind === 'refused' ? outcome.reason : code,
+                  },
+                ]
+              : [],
+            terminalAt: outcome?.at ?? null,
+            turnId: accepted ? record.turnId : null,
+            queueEntryId: accepted ? record.queueEntryId : null,
+            resolvedSelection: queued?.modelId
               ? {
-                  agentId: resolvedPayload.requestedAgentId,
-                  profileId: resolvedPayload.profileRef,
-                  modelId: resolvedPayload.modelId,
+                  agentId: queued.requestedAgentId,
+                  profileId: queued.profileRef,
+                  modelId: queued.modelId,
                 }
               : null,
             schedulerStatus: queued?.status ?? null,
+            publicationIssue: null,
           },
         };
       });
@@ -80,23 +105,18 @@ export function createAutomationOperationImplementations(
     'automation.update': async (input, context) => {
       const actor = context.actorRef;
       try {
-        requireAdmittedSchedule(input.automationId, context);
+        await requireAdmittedSchedule(input.automationId, context);
         if (input.threadId)
-          requireThread(
-            store.getAutomation(input.automationId).workspaceId,
-            input.threadId,
-            actor.id,
-            context
-          );
+          requireThread(context.resolvedLineage!.workspaceId, input.threadId, actor.id, context);
         const { automationId, ...mutation } = input;
         return await store.updateAutomation(actor.id, automationId, mutation, {
           actor: publicOperationActor(context),
           revalidate: async () => {
             await context.recheckAdmission?.();
-            requireAdmittedSchedule(automationId, context);
+            await requireAdmittedSchedule(automationId, context);
             if (input.threadId)
               requireThread(
-                store.getAutomation(automationId).workspaceId,
+                context.resolvedLineage!.workspaceId,
                 input.threadId,
                 actor.id,
                 context
@@ -119,12 +139,12 @@ export function createAutomationOperationImplementations(
     'automation.delete': async (input, context) => {
       const actor = context.actorRef;
       try {
-        requireAdmittedSchedule(input.automationId, context);
+        await requireAdmittedSchedule(input.automationId, context);
         await store.deleteAutomation(actor.id, input.automationId, {
           actor: publicOperationActor(context),
           revalidate: async () => {
             await context.recheckAdmission?.();
-            requireAdmittedSchedule(input.automationId, context);
+            await requireAdmittedSchedule(input.automationId, context);
           },
         });
         return null;
@@ -187,11 +207,11 @@ export function createAutomationOperationImplementations(
     }
   }
   /** Reuses the same minimum record selector after invocation has admitted its Workspace. */
-  function requireAdmittedSchedule(
+  async function requireAdmittedSchedule(
     id: string,
     context: Parameters<OperationImplementations['automation.delete']>[1]
-  ): void {
-    const lineage = store.getAutomationLineage(id);
+  ): Promise<void> {
+    const lineage = await store.getAutomationLineage(id);
     const admitted = context.resolvedLineage;
     if (!admitted) throw new Error('Automation execution requires admitted lineage.');
     if (

@@ -60,6 +60,7 @@ import {
 } from '@openkit/storage';
 import Database from 'better-sqlite3';
 import { sql } from 'drizzle-orm';
+import { drizzle } from 'drizzle-orm/better-sqlite3';
 import {
   DeploymentAdminRequiredError,
   requireAdministratorOperation,
@@ -149,11 +150,9 @@ import {
   exportRecurringPortableHistory,
   RECURRING_PORTABLE_FEATURE,
   RECURRING_PORTABLE_PATHS,
-  readRecurringPortableCoreCut,
   readRecurringPortableFiles,
-  validateRecurringPortableHistory,
 } from './recurring-portable-history.js';
-import { RecurringOccurrenceSchema, readRecurringOccurrence } from './recurring-records.js';
+import { readRecurringOccurrence } from './recurring-records.js';
 import { assertWorkspaceArchiveFilePath, workspaceArchiveHeader } from './workspace-archive.js';
 import type {
   SnapshotSource,
@@ -181,7 +180,6 @@ import {
   listRecoveryExecutions,
   openRecoveryDatabase,
   prepareRecoveryExecution,
-  publishRecoveryProof,
   type RecoveryExecution,
   type RecoveryProof,
   readRecoveryExecution,
@@ -747,28 +745,11 @@ function readWorkspaceBlockerFacts(
         threadId
       );
     }
-    const inertOccurrenceStates = RecurringOccurrenceSchema.shape.state.options.filter(
-      (state) => state !== 'recovery_required' && state !== 'admission-accepted'
-    );
-    for (const row of coreDb.sqlite
-      .prepare(
-        `SELECT schema_version AS schemaVersion,state,record_json FROM recurring_occurrences WHERE workspace_id=? AND
-        (state NOT IN (${inertOccurrenceStates.map(() => '?').join(',')}) OR NOT json_valid(record_json)
-        OR json_extract(record_json,'$.state') IS NULL
-        OR json_extract(record_json,'$.state') NOT IN (${inertOccurrenceStates.map(() => '?').join(',')}))`
-      )
-      .all(workspaceId, ...inertOccurrenceStates, ...inertOccurrenceStates) as {
-      schemaVersion: number;
-      state: string;
-      record_json: string;
-    }[]) {
+    for (const row of drizzle(db).all<{ schemaVersion: number; record_json: string }>(
+      sql`SELECT schema_version AS schemaVersion,record_json FROM recurring_occurrences WHERE kind<>'range' AND (outcome IS NULL OR outcome='accepted')`
+    )) {
       const occurrence = readRetainedV1(row, () => readRecurringOccurrence(row.record_json));
-      if (row.state !== occurrence.state) throw new Error('Contradictory occurrence state.');
-      if (
-        occurrence.state === 'recovery_required' ||
-        (occurrence.state === 'admission-accepted' &&
-          (!occurrence.turnId || !turn(occurrence.turnId)))
-      )
+      if (!occurrence.outcome || !turn(occurrence.turnId))
         add(
           {
             kind: 'recurring-occurrence',
@@ -1244,11 +1225,7 @@ function graph(
       threadIds: new Set(records.threads.map((t) => t.id)),
       turns: new Map(records.turns.map((t) => [t.id, t.threadId])),
     };
-    const inheritedPath = join(root, 'imports/recurrence-history.json');
-    const inheritedRecurring = existsSync(inheritedPath)
-      ? readFileSync(inheritedPath, 'utf8')
-      : null;
-    if (inheritedRecurring !== null) validateRecurringPortableHistory(inheritedRecurring);
+    const recurring = exportRecurringPortableHistory(db, workspaceId, references);
     const portableFiles = new Map(
       recurringPaths
         .filter((path) => existsSync(join(root, path)))
@@ -1258,7 +1235,7 @@ function graph(
       if (requiredFeatures && !requiredFeatures.includes(RECURRING_PORTABLE_FEATURE))
         refuse('unsupported-format');
       const history = readRecurringPortableFiles(portableFiles, references);
-      validateRecurringPortableHistory(JSON.stringify(history));
+      if (!isDeepStrictEqual(recurring, history)) refuse('invalid-database');
     }
 
     const knowledgeBaseIds = [
@@ -1318,7 +1295,7 @@ function graph(
     return {
       capturedRevision,
       references,
-      inheritedRecurring,
+      recurring,
       formats,
       knowledgeBaseIds,
       privateAudienceRefs,
@@ -2381,7 +2358,7 @@ async function runWorkspaceCapture(
 
 /**
  * Captures the fenced live target, stopped authority under its lock, or a verified read-only parent.
- * Core recurring history uses its existing portable paths; scheduler authority never travels.
+ * The captured Workspace supplies recurring history. Queue authority stays with Core.
  */
 async function captureWorkspaceBackup(
   input: CaptureInput,
@@ -2401,7 +2378,6 @@ async function captureWorkspaceBackup(
   let liveCut:
     | {
         accounts: { ownerId: string; memberIds: string[]; privateAudienceRefs: string[] };
-        recurring: ReturnType<typeof readRecurringPortableCoreCut>;
       }
     | undefined;
   try {
@@ -2577,7 +2553,7 @@ async function captureWorkspaceBackup(
       });
       try {
         sqlite.pragma('query_only = ON');
-        const core = bindCoreSqlite(sqlite, sourceRoot);
+        const _core = bindCoreSqlite(sqlite, sourceRoot);
         liveCut = commitInSingleFileTransaction(
           sqlite,
           () => ({
@@ -2593,7 +2569,6 @@ async function captureWorkspaceBackup(
                 memberIds: [],
                 privateAudienceRefs: [],
               },
-              recurring: readRecurringPortableCoreCut(core, input.workspaceId),
             },
           }),
           () => {},
@@ -2814,17 +2789,8 @@ async function captureWorkspaceBackup(
       } finally {
         stagedWs.close();
       }
-      // Core owns native rows. Its existing portable owner emits inert history, never queue authority.
-      const recurring = exportRecurringPortableHistory(
-        core ? bindCoreSqlite(core, staging.container) : undefined,
-        input.workspaceId,
-        facts.inheritedRecurring,
-        [...facts.references.turns].map(([id, threadId]) => ({ id, threadId })),
-        liveCut?.recurring
-      );
-      validateRecurringPortableHistory(JSON.stringify(recurring));
+      const recurring = facts.recurring;
       hasRecurring =
-        facts.inheritedRecurring !== null ||
         recurring.schedules.length > 0 ||
         recurring.occurrences.length > 0 ||
         recurring.expiredRanges.length > 0;
@@ -3233,12 +3199,7 @@ export function assertWorkspaceBackupCut(
     !isDeepStrictEqual(members, [...manifest.accounts.memberIds].sort())
   )
     refuse('request-conflict');
-  const recurring = exportRecurringPortableHistory(
-    core,
-    manifest.workspaceId,
-    facts.inheritedRecurring,
-    [...facts.references.turns].map(([id, threadId]) => ({ id, threadId }))
-  );
+  const recurring = facts.recurring;
   for (const [family, path] of Object.entries(RECURRING_PORTABLE_PATHS)) {
     const rows = recurring[family as keyof typeof RECURRING_PORTABLE_PATHS];
     const text = existsSync(join(candidate, path))

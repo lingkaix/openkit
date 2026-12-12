@@ -105,7 +105,6 @@ import {
   applyControlExecutionJournal,
   decodeExecutionJournalIntent,
   decodeExecutionJournalSettlement,
-  encodeExecutionJournalValue,
   readExecutionJournalInvocation,
   readExecutionJournalRoot,
   readKernelSchedulerGrantInDb,
@@ -194,7 +193,6 @@ import {
 } from './app-db.js';
 import { applyAutomationScannerInDb } from './automation-scanner-native.js';
 import {
-  deleteWorkspaceTriggerReceipts,
   insertKernelRequest,
   inspectChannelInboundReceipt,
   inspectNanoHostEpochFenceReceipt,
@@ -224,6 +222,8 @@ import {
   settleChannelInboundInDb,
 } from './control-store-admission.js';
 import {
+  AutomationMutationError,
+  AutomationRecordNotFoundError,
   type ControlAdmissionResult,
   type ControlCommandReceiptAdmission,
   ControlCommandReceiptAdmissionSchema,
@@ -443,7 +443,6 @@ import {
 } from './nanohost-worker-binding.js';
 import { PrivateWorkspaceMessageSchema } from './private-workspace-codecs.js';
 import { applyControlPrivateWorkspaceInDb } from './private-workspace-native.js';
-import { deleteWorkspaceRecurringChildren } from './recurring-records.js';
 import {
   applyResolvedAgentSetupInDb,
   type PreparedResolvedAgentSetup,
@@ -1046,6 +1045,18 @@ function domainRefusal(
   if (operation === 'security-trigger' && error instanceof SecurityTriggerRefusal) {
     const fixed = SECURITY_TRIGGER_REFUSALS[error.code];
     return { operation, code: error.code, message: fixed.message, status: fixed.status };
+  }
+  if (
+    operation === 'automation-scanner' &&
+    (error instanceof AutomationMutationError || error instanceof AutomationRecordNotFoundError)
+  ) {
+    const missing = error instanceof AutomationRecordNotFoundError;
+    return {
+      operation,
+      code: missing ? 'automation_missing' : 'automation_conflict',
+      message: error.message,
+      status: missing ? 404 : 409,
+    };
   }
   if (
     operation === 'automation-scanner' &&
@@ -4726,15 +4737,24 @@ const transactionHandlers: {
     };
   },
   'automation-scanner'(owner, _sqlite, request) {
-    if (owner.scopeDb?.scope !== 'core') throw new ControlProductPreconditionError();
-    const result = applyAutomationScannerInDb(owner.scopeDb, request.input);
-    return {
-      version: CONTROL_WORKER_VERSION,
-      id: request.id,
-      status: 'ok',
-      operation: 'automation-scanner',
-      result,
-    };
+    if (owner.scopeDb?.scope !== 'workspace') throw new ControlProductPreconditionError();
+    const core =
+      request.input.action === 'definition' && request.input.actor
+        ? openCoreReadDb(owner.scopeDb.dataRoot)
+        : undefined;
+    try {
+      const result = applyAutomationScannerInDb(owner.scopeDb, request.input, core);
+
+      return {
+        version: CONTROL_WORKER_VERSION,
+        id: request.id,
+        status: 'ok',
+        operation: 'automation-scanner',
+        result,
+      };
+    } finally {
+      core?.sqlite.close();
+    }
   },
   'workspace-apply-plan'(owner, _sqlite, request) {
     if (
@@ -4833,8 +4853,6 @@ const transactionHandlers: {
   'workspace-deletion'(owner, _sqlite, request) {
     if (owner.scopeDb?.scope !== 'core') throw new ControlProductPreconditionError();
     const result = applyControlWorkspaceDeletion(owner.scopeDb, request.input, {
-      deleteTriggerReceipts: deleteWorkspaceTriggerReceipts,
-      deleteRecurringChildren: deleteWorkspaceRecurringChildren,
       recordReceipt: recordWorkspaceDeletionReceiptInDb,
     });
     return {

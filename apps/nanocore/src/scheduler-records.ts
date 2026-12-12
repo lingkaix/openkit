@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import type { MaterializedWorkspaceRoot } from '@openkit/app-api-schemas';
 import {
   type ActorRef,
@@ -13,6 +14,7 @@ import { z } from 'zod';
 import type { WorkInputRef } from './storage/control-kernel-port.js';
 import { commandInputHash } from './storage/control-store-input.js';
 import type { CoreDb } from './storage/db.js';
+import { commitInSingleFileTransaction } from './storage/lifecycle-commit-p03.js';
 import type {
   SchedulerAdmissionDenialReason,
   SchedulerAdmissionStatus,
@@ -250,6 +252,26 @@ export interface ListSchedulerAdmissionEntriesForWorkspaceInput {
   readonly statuses: readonly SchedulerAdmissionStatus[];
 }
 
+/** Original Core queue key, shared by staging and ordinary Turn admission. */
+export function schedulerQueueKey(
+  actor: CreateSchedulerAdmissionEntryInput['triggerActor'],
+  workspaceId: string,
+  threadId: string,
+  requestId: string,
+  reservedTurnId?: string
+): string {
+  const canonicalActorRef = JSON.stringify(actor);
+  const suffix = createHash('sha256')
+    .update(
+      `${canonicalActorRef}:${workspaceId}:${threadId}:${requestId}${
+        reservedTurnId ? `:${reservedTurnId}` : ''
+      }`
+    )
+    .digest('hex')
+    .slice(0, 16);
+  return `queue_${requestId}_${suffix}`;
+}
+
 /**
  * Reproduces the immutable admission input binding for creation and retained-owner validation.
  *
@@ -415,39 +437,26 @@ export function denySchedulerAdmissionEntry(
  * @param coreDb Open Core database handle.
  * @param input Retry input.
  * @returns Requeued admission entry.
- * @throws Error when the entry is not denied or its global or recurring waiting slot is full.
+ * @throws Error when the entry is not denied or its global queue is full.
  */
 export function retryDeniedSchedulerAdmissionEntry(
   coreDb: CoreDb,
   input: RetryDeniedSchedulerAdmissionEntryInput
 ): CoreSchedulerQueueEntry {
-  return coreDb.sqlite
-    .transaction(() => {
-      const entry = requireSchedulerAdmissionEntry(coreDb, input.queueEntryId, input);
-
+  return commitInSingleFileTransaction(
+    coreDb.sqlite,
+    () => ({
+      kind: 'proceed',
+      evidence: requireSchedulerAdmissionEntry(coreDb, input.queueEntryId, input),
+    }),
+    (entry) => {
       if (entry.status !== 'denied') {
         throw new SchedulerAdmissionTransitionError(
           `Scheduler admission entry ${input.queueEntryId} is not denied.`
         );
       }
-
-      // Explicit requeue competes for the same existing per-series waiting slot as source admission.
-      const seriesWaiting = coreDb.sqlite
-        .prepare(`SELECT 1 FROM recurring_occurrences source
-          JOIN recurring_occurrences waiting ON waiting.schedule_id = source.schedule_id
-            AND waiting.workspace_id = source.workspace_id AND waiting.id <> source.id
-          JOIN scheduler_admission_entries queued ON queued.queue_entry_id = waiting.queue_entry_id
-            AND queued.workspace_id = source.workspace_id
-          WHERE source.queue_entry_id = ? AND source.workspace_id = ?
-            AND source.state = 'admission-accepted' AND waiting.state = 'admission-accepted'
-            AND queued.status = 'queued' LIMIT 1`)
-        .get(entry.queueEntryId, entry.workspaceId);
-      if (seriesWaiting)
-        throw new SchedulerAdmissionTransitionError(
-          'The recurring schedule already has a queued occurrence.',
-          'queue-full'
-        );
-
+    },
+    (_sqlite, entry) => {
       const queued = coreDb.sqlite
         .prepare(
           "SELECT count(*) AS count FROM scheduler_admission_entries WHERE status = 'queued'"
@@ -471,8 +480,8 @@ export function retryDeniedSchedulerAdmissionEntry(
       }
 
       return requireSchedulerAdmissionEntry(coreDb, input.queueEntryId, input);
-    })
-    .immediate();
+    }
+  );
 }
 
 /**

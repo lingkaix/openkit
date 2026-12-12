@@ -1,7 +1,6 @@
 import {
   ArtifactIdSchema,
   ArtifactReviewIdSchema,
-  AutomationIdSchema,
   InvitationIdSchema,
   KnowledgeReviewIdSchema,
   KnowledgeSourceIdSchema,
@@ -81,7 +80,6 @@ const StoredConversationMetadataV1ReaderSchema = StoredConversationMetadataV1Sch
 
 /** The response discriminator selects its declared entity owner; other owners keep opaque keys. */
 const COMMAND_RESPONSE_ID_SCHEMAS: Record<CommandRequestResponseKind, z.ZodType<string> | null> = {
-  scheduler_entry: z.string().min(1),
   workspace: WorkspaceIdSchema,
   workspace_invitation: InvitationIdSchema,
   workspace_member: null,
@@ -129,16 +127,6 @@ const COMMAND_RESPONSE_ID_SCHEMAS: Record<CommandRequestResponseKind, z.ZodType<
 /** Fixed retained scope payload; resolving the exact database owner remains a separate check. */
 const StoredCommandScopeV1Schema = z.record(z.string(), z.string());
 
-/** Complete original event identity in the existing physical Core command log. */
-export const ExternalTriggerCommandScopeSchema = z
-  .object({
-    coreId: z.literal('server'),
-    scheduleId: AutomationIdSchema,
-    eventKey: z.string().min(1).max(1024),
-    sourceTurnId: TurnIdSchema,
-  })
-  .strict();
-
 /** Parses the one retained command scope representation. */
 export function parseStoredCommandScope(input: unknown): CommandRequestScope {
   return StoredCommandScopeV1Schema.parse(input);
@@ -146,11 +134,9 @@ export function parseStoredCommandScope(input: unknown): CommandRequestScope {
 
 /** Parses a retained scope with its command's closed event identity, when it has one. */
 export function parseCommandScope(
-  command: CommandRequestName,
+  _command: CommandRequestName,
   input: unknown
 ): CommandRequestScope {
-  if (command === 'scheduler.external-trigger.admit')
-    return ExternalTriggerCommandScopeSchema.parse(input);
   return parseStoredCommandScope(input);
 }
 
@@ -188,8 +174,6 @@ export function normalizeCommandRequestResponse(
   if (!Object.hasOwn(COMMAND_RESPONSE_ID_SCHEMAS, response.kind))
     throw new Error('Command receipt response kind is unsupported.');
   COMMAND_RESPONSE_ID_SCHEMAS[response.kind]?.parse(response.id);
-  if ((command === 'scheduler.external-trigger.admit') !== (response.kind === 'scheduler_entry'))
-    throw new Error('External-event command response differs from its scheduler entry.');
   if (response.conversationMetadata === undefined) return { kind: response.kind, id: response.id };
   if (command !== 'conversation.submit')
     throw new Error('Only conversation.submit may store extra command receipt metadata.');
@@ -213,10 +197,9 @@ export function readCommandResponseMetadata(command: CommandRequestName, json: s
 
 /** One serialization owner for current scoped writes and native command composition. */
 export function commandRequestValues(record: CommandRequestRecord) {
+  if (record.expiresAt === null) throw new Error('An ordinary command receipt has no expiry.');
   const scope = parseCommandScope(record.command, record.scope);
   const response = normalizeCommandRequestResponse(record.command, record.response);
-  if ((record.command === 'scheduler.external-trigger.admit') !== (record.expiresAt === null))
-    throw new Error('Only original Core external-event commands are non-expiring.');
   return {
     schema_version: writeRetainedV1({}).schemaVersion,
     request_key: record.key,

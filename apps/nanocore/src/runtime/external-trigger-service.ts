@@ -1,4 +1,3 @@
-import { randomUUID } from 'node:crypto';
 import { realpathSync } from 'node:fs';
 import { isDeepStrictEqual } from 'node:util';
 import { type ActorRef, allocateEntityId, SubmitTurnInputRequestSchema } from '@openkit/protocol';
@@ -7,26 +6,21 @@ import { currentWorkerLineageWorkspaceAuthority } from '../auth/operation-author
 import { canDiscloseThreadToAudience, isThreadIdVisible } from '../auth/thread-visibility.js';
 import type { AutomationStore } from '../lib/automation-store.js';
 import {
-  requireSchedulerAdmissionEntry,
+  findSchedulerAdmissionForStart,
+  findSchedulerAdmissionForTurn,
   type SchedulerExecutionLineage,
 } from '../scheduler-records.js';
 import { getControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
-import {
-  type ExternalTriggerAdmission,
-  findExternalTriggerAdmission,
-} from '../storage/external-trigger-admissions.js';
+import { matchesOccurrence } from '../storage/recurring-records.js';
 import { readPublishedTurnFileRecords } from '../storage/workspace-file-records.js';
-import {
-  externalTriggerRecoveryRequired,
-  inspectExternalTriggerAdmission,
-  readExternalTriggerPollSource,
-} from './external-trigger-source.js';
+
 import { TurnStartValidationError } from './orchestrator.js';
 import {
   checkAgentReadinessForAdmission,
   resolveAgentForProductTurn,
-  startProductTurn,
+  type startProductTurn,
 } from './product-turn-start.js';
+import { publishOccurrence } from './recurring-schedule-service.js';
 import { recurringCanonicalTurnPublicationIssue } from './recurring-turn-publication.js';
 
 /** Authenticated package lineage; none of these fields may come from model arguments. */
@@ -53,17 +47,8 @@ export interface ExternalTriggerServiceInput
   readonly input: string;
 }
 
-/** One retained event result. A duplicate retains its original input, source and execution outcome. */
-export interface ExternalTriggerAdmissionResult
-  extends ReturnType<typeof inspectExternalTriggerAdmission> {
-  readonly admission: ExternalTriggerAdmission;
-  readonly duplicate: boolean;
-}
-
 /** Admits one isolated Worker case from a live scheduled poll, without an event retry or repair lifecycle. */
-export async function admitExternalTriggerEvent(
-  input: ExternalTriggerServiceInput
-): Promise<ExternalTriggerAdmissionResult> {
+export async function admitExternalTriggerEvent(input: ExternalTriggerServiceInput) {
   const coreDb = input.schedules.coreDb;
   const client = getControlStoreWorkerClient();
   const owner = { dataRoot: realpathSync(coreDb.dataRoot), workspaceId: input.source.workspaceId };
@@ -77,120 +62,26 @@ export async function admitExternalTriggerEvent(
     const brief = SubmitTurnInputRequestSchema.shape.input.safeParse(input.input);
     if (!eventKey.success || !brief.success)
       throw new TurnStartValidationError('invalid_request', 'Invalid external event input.', 400);
-    const schedule = validateSource();
-    const duplicate = readAdmission(schedule.id, eventKey.data);
-    if (duplicate) return await duplicateResult(duplicate);
-
-    checkAgentReadinessForAdmission(
-      resolveAgentForProductTurn({
-        snapshot: input.snapshot,
-        workspaceId: schedule.workspaceId,
-        responsibleUserId: schedule.responsibleUserId,
-        requestedAgentId: schedule.agentId ?? null,
-      })
+    const source = input.source;
+    if (source.triggerActor.kind !== 'automation') throw denied();
+    const schedule = await input.schedules.getAutomation(
+      source.triggerActor.id,
+      source.workspaceId
     );
-    const threadId = allocateEntityId('th');
-    const reservedTurnId = allocateEntityId('tu');
-    await input.store.createThread(
-      schedule.workspaceId,
-      brief.data.trim().split(/\r?\n/, 1)[0] || 'External event',
-      threadId,
-      'conversation',
-      {
-        visibility: 'workspace',
-        threadSource: 'worker',
-        parentThreadId: input.source.threadId,
-      }
-    );
-    const publish = (
-      resolve: (result: ExternalTriggerAdmissionResult) => void,
-      reject: (reason: unknown) => void
-    ) => {
-      let admission: ExternalTriggerAdmission | undefined;
-      let signalled = false;
-      void startProductTurn({
-        coreDb,
-        store: input.store,
-        snapshot: input.snapshot,
-        ...(input.agentWorkPaused ? { agentWorkPaused: input.agentWorkPaused } : {}),
-        turnExecutor: input.turnExecutor,
-        providerCredentialResolver: input.providerCredentialResolver,
-        providerCredentialConfigured: input.providerCredentialConfigured,
-        subscriptionAccounts: input.subscriptionAccounts,
-        workerPlacement: input.workerPlacement,
-        triggerActor: schedule.actor,
-        triggerSource: { kind: 'automation', summary: 'Scheduled event admission.' },
-        reservedTurnId,
-        workerStorageChoice: { kind: 'fresh', goalId: null, taskId: null },
-        input: {
-          workspaceId: schedule.workspaceId,
-          threadId,
-          requestId: randomUUID(),
-          input: brief.data,
-          ...(schedule.agentId ? { agentId: schedule.agentId } : {}),
-          ...(schedule.profileId ? { profileId: schedule.profileId } : {}),
-          ...(schedule.modelId ? { modelId: schedule.modelId } : {}),
-        },
-        externalAdmission: {
-          scheduleId: schedule.id,
-          eventKey: eventKey.data,
-          source: {
-            workspaceId: input.source.workspaceId,
-            threadId: input.source.threadId,
-            turnId: input.source.turnId,
-            agentSessionId: input.source.agentSessionId,
-            packageSnapshotId: input.source.packageSnapshotId,
-            triggerActor: input.source.triggerActor,
-          },
-        },
-        validateAdmissionSource: () => {
-          validateSource();
-        },
-        onAdmissionCommitted: (_entry, joined) => {
-          if (!joined) throw externalTriggerRecoveryRequired();
-          admission = joined;
-        },
-        onTurnCreated: () => {
-          if (!admission) throw externalTriggerRecoveryRequired();
-          const accepted = result(admission, false);
-          signalled = true;
-          resolve(accepted);
-        },
-      }).catch(async (error: unknown) => {
-        if (signalled) return;
-        // A committed join fences every publication failure. Only inspection may follow.
-        try {
-          const accepted = readAdmission(schedule.id, eventKey.data);
-          if (accepted) {
-            const original = requireSchedulerAdmissionEntry(coreDb, accepted.queueEntryId);
-            resolve(
-              original.turnId === reservedTurnId
-                ? result(accepted, true)
-                : await duplicateResult(accepted)
-            );
-          } else reject(error);
-        } catch (cause) {
-          reject(
-            cause instanceof TurnStartValidationError ? cause : externalTriggerRecoveryRequired()
-          );
-        }
-      });
-    };
-    return await client.runOperation(() => new Promise(publish), {
-      ...owner,
-      turnId: reservedTurnId,
+    const entry = findSchedulerAdmissionForTurn(coreDb, source);
+    if (!entry) throw denied();
+    const occurrence = await input.schedules.occurrence(source.workspaceId, {
+      queueEntryId: entry.queueEntryId,
     });
-  } finally {
-    release();
-  }
-
-  /** Rechecks exact accepted poll lineage and current authority immediately before Core acceptance. */
-  function validateSource() {
-    try {
-      const source = input.source;
-      if (source.triggerActor.kind !== 'automation') throw denied();
-      const schedule = input.schedules.getAutomation(source.triggerActor.id);
-      const { occurrence, entry } = readExternalTriggerPollSource(coreDb, source.turnId);
+    if (
+      occurrence?.outcome?.kind !== 'accepted' ||
+      occurrence.source.kind !== 'slot' ||
+      !matchesOccurrence(occurrence, entry) ||
+      schedule.revision !== occurrence.definitionRevision ||
+      schedule.authorization?.userId !== occurrence.initiatedBy
+    )
+      throw denied();
+    const validateSource = () => {
       const dataRoot = input.store.getDataRoot();
       const turn = dataRoot
         ? (readPublishedTurnFileRecords(
@@ -231,49 +122,101 @@ export async function admitExternalTriggerEvent(
         !currentWorkerLineageWorkspaceAuthority(coreDb, source, 'runtime.launch', true)
       )
         throw denied();
-      return schedule;
-    } catch {
-      throw denied();
-    }
-  }
-
-  /** A malformed retained join is accepted-history damage, never permission to admit replacement work. */
-  function readAdmission(scheduleId: string, eventKey: string) {
-    try {
-      return findExternalTriggerAdmission(coreDb, scheduleId, eventKey);
-    } catch {
-      throw externalTriggerRecoveryRequired();
-    }
-  }
-
-  /** Joins only another live original publisher, then rechecks current authority and retained identity. */
-  async function duplicateResult(admission: ExternalTriggerAdmission) {
-    const entry = requireSchedulerAdmissionEntry(coreDb, admission.queueEntryId);
-    await client.waitForPublication({
-      ...owner,
-      workspaceId: entry.workspaceId,
-      turnId: entry.turnId,
-    });
-    validateSource();
-    const retained = readAdmission(admission.scheduleId, admission.eventKey);
-    if (!retained || !isDeepStrictEqual(retained, admission))
-      throw externalTriggerRecoveryRequired();
-    return result(retained, true);
-  }
-
-  /** Returns only the retained tuple and canonical target history, with no publication or launch. */
-  function result(
-    admission: ExternalTriggerAdmission,
-    duplicate: boolean
-  ): ExternalTriggerAdmissionResult {
-    return {
-      admission,
-      duplicate,
-      ...inspectExternalTriggerAdmission(coreDb, input.store, admission),
     };
+    validateSource();
+    const key = { scheduleId: schedule.id, eventKey: eventKey.data };
+    let record = await input.schedules.occurrence(source.workspaceId, key);
+    let duplicate = !!record;
+    if (!record) {
+      checkAgentReadinessForAdmission(
+        resolveAgentForProductTurn({
+          snapshot: input.snapshot,
+          workspaceId: schedule.workspaceId,
+          responsibleUserId: schedule.responsibleUserId,
+          requestedAgentId: schedule.agentId ?? null,
+        })
+      );
+      const threadId = allocateEntityId('th');
+
+      record = await input.schedules.event(source.workspaceId, {
+        ...key,
+        sourceTurnId: source.turnId,
+        queueEntryId: entry.queueEntryId,
+        threadId,
+        prompt: brief.data,
+      });
+      duplicate = record.snapshot.threadId !== threadId;
+    }
+    if (record.source.kind !== 'event') throw externalTriggerRecoveryRequired();
+    if (duplicate && !record.outcome) {
+      await client.waitForPublication({ ...owner, turnId: record.turnId });
+      record = await input.schedules.occurrence(source.workspaceId, key);
+      if (!record || record.source.kind !== 'event') throw externalTriggerRecoveryRequired();
+    }
+    const event = record;
+    if (
+      !event.outcome &&
+      event.source.kind === 'event' &&
+      event.source.sourceTurnId === source.turnId
+    ) {
+      record = await client.runOperation(
+        async () => {
+          validateSource();
+          return publishOccurrence(
+            {
+              ...input,
+              externalAdmission: {
+                ...key,
+                source: {
+                  workspaceId: source.workspaceId,
+                  threadId: source.threadId,
+                  turnId: source.turnId,
+                  agentSessionId: source.agentSessionId,
+                  packageSnapshotId: source.packageSnapshotId,
+                  triggerActor: source.triggerActor,
+                },
+              },
+              validateAdmissionSource: validateSource,
+            },
+            event
+          );
+        },
+        { ...owner, turnId: event.turnId }
+      );
+    }
+    if (record.outcome?.kind === 'refused') throw denied();
+    const accepted = findSchedulerAdmissionForStart(coreDb, record);
+    if (
+      !accepted ||
+      !matchesOccurrence(record, accepted) ||
+      record.outcome?.kind !== 'accepted' ||
+      record.source.kind !== 'event'
+    )
+      throw externalTriggerRecoveryRequired();
+    const turn = input.store.getTurn(accepted.workspaceId, accepted.threadId, accepted.turnId);
+    if (recurringCanonicalTurnPublicationIssue(accepted, turn))
+      throw externalTriggerRecoveryRequired();
+    return {
+      admission: {
+        ...key,
+        sourceTurnId: record.source.sourceTurnId,
+        queueEntryId: accepted.queueEntryId,
+      },
+      entry: accepted,
+      turn,
+      duplicate,
+    };
+  } finally {
+    release();
   }
 }
-
+function externalTriggerRecoveryRequired() {
+  return new TurnStartValidationError(
+    'recovery_required',
+    'Accepted external event work requires inspection.',
+    409
+  );
+}
 /** Fixed authority refusal before any accepted event effect. */
 function denied(): TurnStartValidationError {
   return new TurnStartValidationError(

@@ -2364,7 +2364,7 @@ function sqlCode(sql: string): string {
   );
 }
 
-/** Core-owned facts for the recurring, Scheduler and Audit portion of one W1 write. */
+/** Core-owned facts for the Scheduler and Audit portion of one W1 write. */
 export interface ControlWorkspaceRestorePublication {
   readonly workspaceId: z.infer<typeof WorkspaceIdSchema>;
   readonly requestId: z.infer<typeof RequestIdSchema>;

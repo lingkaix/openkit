@@ -101,6 +101,7 @@ import {
   IdempotencyKeyConflictError,
   OperationError,
   restoreControlCapabilityFailure,
+  WORKSPACE_ACCESS_DENIED,
 } from '../operation-error.js';
 import {
   isSandboxReleaseRefusalFenced,
@@ -818,7 +819,7 @@ export interface NanoHostOwnerBinding
               | 'worker-retirement.cover';
           }
         >
-  ): Promise<void | Extract<ControlHarnessLifecycleResult, string>>;
+  ): Promise<undefined | Extract<ControlHarnessLifecycleResult, string>>;
   readonly harnessTurnLifecycle: AdmittedNanoHostHarnessTurnLifecycle;
   readonly releaseRefusal: import('./nanohost-transport-owner.js').NanoHostReleaseRefusal;
   readonly writeIdleHarnessDrain: WriteNanoHostIdleSandboxLifecycle;
@@ -10117,8 +10118,25 @@ class ControlStoreWorkerClient {
   ): Promise<ControlAutomationScannerResult> {
     try {
       const reply = await this.request({ operation: 'automation-scanner', database, input });
-      return (reply as Extract<Success, { operation: 'automation-scanner' }>).result;
+      const result = (reply as Extract<Success, { operation: 'automation-scanner' }>).result;
+      if (result.kind === 'denied')
+        throw new OperationError(
+          WORKSPACE_ACCESS_DENIED.code,
+          result.message,
+          WORKSPACE_ACCESS_DENIED.status
+        );
+      return result;
     } catch (error) {
+      if (
+        error instanceof ControlStoreWorkerError &&
+        error.commit === 'not-committed' &&
+        error.domain?.operation === 'automation-scanner'
+      ) {
+        if (error.domain.code === 'automation_missing')
+          return { kind: 'missing', message: error.domain.message };
+        if (error.domain.code === 'automation_conflict')
+          return { kind: 'conflict', message: error.domain.message };
+      }
       if (
         error instanceof ControlStoreWorkerError &&
         error.commit === 'not-committed' &&
