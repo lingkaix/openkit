@@ -6,7 +6,6 @@ import { fileURLToPath } from 'node:url';
 import { workspaceIdForOwner } from '@openkit/protocol';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createApp } from '../app.js';
-
 import {
   createInMemoryRuntimeConfigSnapshot,
   loadRuntimeConfig,
@@ -55,6 +54,7 @@ import { createTestStore, shutdownTestStoreWorker } from '../test-support/store.
 import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import { requireAgentEnvironmentPackageSnapshot } from './aep-snapshot-ledger.js';
 import { requireSchedulerExecutionAttempt } from './execution-attempt-records.js';
+import { readResidentWorker } from './nanohost-attempt-records.js';
 import { getSchedulerPreparationClaims } from './scheduler-dispatch-loop.js';
 import {
   runSchedulerRecoveryMaintenance,
@@ -74,6 +74,9 @@ afterEach(async () => {
 
 /** Syntax detection avoids inherited eval-only flags; process exit removes the real scheduler claim. */
 const producer = String.raw`
+import './src/auth/workspace-membership-native.ts';
+import { testEntityId } from "./src/test-support/entity-ids.ts";
+import { testWorkerExecutorNanoHostJoins } from "./src/test-support/admitted-nanohost.ts";
 import {
   readFileSync,
 } from 'node:fs';
@@ -119,7 +122,7 @@ const backend = {
   prepareAgentSessionContinuity: async () => 'absent',
   planSession: (pkg) => ({
     agentSessionId: pkg.scope.agentSessionId, backendKind: 'openshell',
-    backendSessionId: 'unused_' + pkg.snapshotId, deploymentId: target.deploymentId,
+    backendSessionId: testEntityId('sbxi', pkg.snapshotId), deploymentId: target.deploymentId,
     packageSnapshotId: pkg.snapshotId, runtimeTargetId: target.targetId,
     stagingDirectoryRef: 'server/runtime/worker-backend-sessions/' + pkg.snapshotId,
     transientProviderInstanceId: null,
@@ -145,10 +148,10 @@ store.updateTurn = async (...args) => {
   return turn;
 };
 const fileAdmission = new FileStorageAdmission(dataRoot, () => 0n);
-const executor = new WorkerGovernanceTurnExecutor({ coreDb, backend, fileAdmission });
 // Boot joins the persisted admitted NanoHost owner of this root; image evidence is read there.
 const nanoHostStorage = await prepareNanoHostOwner(coreDb, { enabled: () => true });
 if (nanoHostStorage.state !== 'ready') throw new Error('NanoHost admission: ' + nanoHostStorage.reason);
+const executor = new WorkerGovernanceTurnExecutor({ coreDb, backend, fileAdmission, ...testWorkerExecutorNanoHostJoins(nanoHostStorage) });
 const app = createApp({
   coreDb, dataRoot, store, turnExecutor: executor, fileAdmission, localUserId: userId, nanoHostStorage,
   agentManifests: [setup.manifest], gatewayConfig,
@@ -582,7 +585,15 @@ const response = await app.request(
   )
 );
 if (response.status !== 202) throw new Error(await response.text());
-accepted.resolve({ status: response.status, turnId: (await response.json()).turn.id });
+const acceptedId = (await response.json()).turn.id;
+accepted.resolve({ status: response.status, turnId: acceptedId });
+setInterval(() => {
+  const turn = store.getTurnById(acceptedId);
+  if (turn.error) {
+    process.stderr.write('child-error:' + turn.error.code + ':' + (turn.error.message.includes('sql-failed') ? 'sql' : 'other') + '\n');
+    process.exit(24);
+  }
+}, 500);
 if (busySiblingFirst) {
   while (true) {
     const retry = await runSchedulerDispatchLoop({
@@ -703,8 +714,19 @@ async function _stoppedAnchoredWorker(
           candidateAgentSessionId: predecessorAgentSessionId,
         })
       ).complete();
-      expect(store.getAgentSession(predecessorAgentSessionId)).toMatchObject({
-        status: 'idle',
+      expect(
+        readAdmittedTestNanoHost(coreDb, (sqlite) =>
+          readResidentWorker(sqlite, {
+            workspaceId: DEMO_WORKSPACE_ID,
+            threadId: DEMO_THREAD_ID,
+          })
+        )
+      ).toMatchObject({
+        id: predecessorAgentSessionId,
+        runId: predecessorAttemptId,
+        state: 'claimed',
+        occupiedTurnId: null,
+        releasedAt: expect.any(String),
         nativeHandleDigest: 'a'.repeat(64),
         retainedStorage: { attachmentGeneration: expect.any(Number) },
       });
@@ -835,7 +857,7 @@ async function _stoppedAnchoredWorker(
       sandboxes: sqlite.prepare('SELECT * FROM sandbox_runtime_records ORDER BY rowid').all(),
       harnesses: sqlite.prepare('SELECT * FROM harness_instance_records ORDER BY rowid').all(),
       runtimeBindings: sqlite
-        .prepare('SELECT * FROM agent_session_runtime_bindings ORDER BY rowid')
+        .prepare('SELECT * FROM harness_residency ORDER BY harness_handle_id, participant_id')
         .all(),
       storageBindings: sqlite.prepare('SELECT * FROM worker_storage_bindings ORDER BY rowid').all(),
       storageContributors: sqlite

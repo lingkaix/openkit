@@ -43,6 +43,7 @@ import {
   createSchedulerExecutionAttempt,
   requireSchedulerExecutionAttempt,
 } from './execution-attempt-records.js';
+import { openNanoHostAgentSessionBinding } from './nanohost-harness.js';
 import { getSchedulerPreparationClaims } from './scheduler-dispatch-loop.js';
 import { getWorkerBackendSession } from './worker-backend-sessions.js';
 import { getWorkerCheckpoint, listExportableWorkerCheckpoints } from './worker-checkpoints.js';
@@ -80,7 +81,7 @@ function nativeTerminalRows(workspaceDb: WorkspaceDb) {
   return Object.fromEntries(
     [
       'control_turns',
-      'control_agent_sessions',
+      'lifecycle_original_commits',
       'control_product_entries',
       'control_work_observations',
       'control_executions',
@@ -134,7 +135,7 @@ async function failedStart(entry: 'conversation' | 'direct', provenance = false)
     planSession: (pkg) => ({
       agentSessionId: pkg.scope.agentSessionId,
       backendKind: 'openshell',
-      backendSessionId: `unused_${pkg.snapshotId}`,
+      backendSessionId: testEntityId('sbxi', pkg.snapshotId),
       deploymentId: target.deploymentId,
       packageSnapshotId: pkg.snapshotId,
       runtimeTargetId: target.targetId,
@@ -309,7 +310,7 @@ async function failedStart(entry: 'conversation' | 'direct', provenance = false)
   ).toBe('pending');
   // Frozen T1: the materializer fails before the run reservation, so the Turn stays Queued.
   expect(store.getTurnById(turnId).status).toBe('pending');
-  expect(store.getAgentSession(attempt.agentSessionId!).status).toBe('created');
+  expect(store.getTurnLineage(store.getTurnById(turnId))?.launchId).toBe(attempt.agentSessionId);
   await shutdownControlStoreWorkerClient();
   coreDb.sqlite.close();
   coreDb = openCoreDb(dataRoot);
@@ -564,7 +565,9 @@ describe('checkpoint-owned never-submitted failed start', () => {
       const core = f.coreDb.sqlite.serialize();
       await expect(f.classify()).resolves.toBe('complete');
       expect(f.store.getTurnById(f.turnId).status).toBe('failed');
-      expect(f.store.getAgentSession(f.attempt.agentSessionId!).status).toBe('failed');
+      expect(f.store.getTurnLineage(f.store.getTurnById(f.turnId))?.launchId).toBe(
+        f.attempt.agentSessionId
+      );
       expect(
         getWorkerCheckpoint(
           f.workspaceDb,
@@ -629,7 +632,9 @@ describe('checkpoint-owned never-submitted failed start', () => {
           failure = error;
         }
         expect(f.store.getTurnById(f.turnId).status, String(failure)).toBe('failed');
-        expect(f.store.getAgentSession(f.attempt.agentSessionId!).status).toBe('failed');
+        expect(f.store.getTurnLineage(f.store.getTurnById(f.turnId))?.launchId).toBe(
+          f.attempt.agentSessionId
+        );
         expect(
           getWorkerCheckpoint(
             f.workspaceDb,
@@ -640,14 +645,9 @@ describe('checkpoint-owned never-submitted failed start', () => {
         ).toBeNull();
         const events = f.store.getTurnEvents(f.turnId);
         expect(events.filter((event) => event.event === 'turn.completed')).toHaveLength(1);
-        expect(
-          events.filter(
-            (event) =>
-              event.event === 'agent.session.updated' &&
-              event.data.type === 'agent-session-updated' &&
-              event.data.agentSession.status === 'failed'
-          )
-        ).toHaveLength(1);
+        expect(f.store.getTurnEvents(f.turnId).map((event) => event.event)).not.toContain(
+          'agent.session.updated'
+        );
         expect(
           JSON.stringify({
             attempt: f.coreDb.sqlite.prepare('SELECT * FROM scheduler_execution_attempts').all(),
@@ -722,10 +722,9 @@ describe('checkpoint-owned never-submitted failed start', () => {
   it.each(
     (['conversation', 'direct'] as const).flatMap((entry) =>
       [
-        'turn-only',
-        'session-only',
+        'turn-write',
         'terminal-event',
-        'session-event',
+        'event-write',
         ...(entry === 'direct' ? ['receipt-write'] : ['item-write']),
       ].map((partial) => ({ entry, partial }))
     )
@@ -834,19 +833,15 @@ describe('checkpoint-owned never-submitted failed start', () => {
             acknowledgement.mockRestore();
           }
           expect(f.store.getTurnById(f.turnId).status).toBe('failed');
-          expect(f.store.getAgentSession(f.attempt.agentSessionId!).status).toBe('failed');
+          expect(f.store.getTurnLineage(f.store.getTurnById(f.turnId))?.launchId).toBe(
+            f.attempt.agentSessionId
+          );
           expect(
             f.store.getTurnEvents(f.turnId).filter((event) => event.event === 'turn.completed')
           ).toHaveLength(1);
-          expect(
-            f.store
-              .getTurnEvents(f.turnId)
-              .filter(
-                (event) =>
-                  event.data.type === 'agent-session-updated' &&
-                  event.data.agentSession.status === 'failed'
-              )
-          ).toHaveLength(1);
+          expect(f.store.getTurnEvents(f.turnId).map((event) => event.event)).not.toContain(
+            'agent.session.updated'
+          );
           expect(
             f.workspaceDb.sqlite
               .prepare('SELECT phase FROM control_executions WHERE work_id = ?')
@@ -868,11 +863,9 @@ describe('checkpoint-owned never-submitted failed start', () => {
           // These historical partial-write windows now prove that one SQL refusal leaves no local terminal member.
           const before = nativeTerminalRows(f.workspaceDb);
           const edge =
-            partial === 'turn-only'
-              ? `BEFORE UPDATE OF status ON control_agent_sessions WHEN NEW.id = '${f.attempt.agentSessionId}' AND NEW.status = 'failed'`
-              : partial === 'session-only'
-                ? `BEFORE UPDATE OF status ON control_turns WHEN NEW.id = '${f.turnId}' AND NEW.status = 'Failed'`
-                : `BEFORE INSERT ON control_product_entries WHEN NEW.turn_id = '${f.turnId}' AND NEW.kind = 'event' AND NEW.sequence = ${(beforeEvents.at(-1)?.sequence ?? 0) + 1}`;
+            partial === 'turn-write'
+              ? `BEFORE UPDATE OF status ON control_turns WHEN NEW.id = '${f.turnId}' AND NEW.status = 'Failed'`
+              : `BEFORE INSERT ON control_product_entries WHEN NEW.turn_id = '${f.turnId}' AND NEW.kind = 'event' AND NEW.sequence = ${(beforeEvents.at(-1)?.sequence ?? 0) + 1}`;
           const removeRefusal = refuseNativeWrite(f.workspaceDb, edge);
           try {
             await expect(terminalize()).rejects.toMatchObject({
@@ -880,36 +873,32 @@ describe('checkpoint-owned never-submitted failed start', () => {
             });
             expect(nativeTerminalRows(f.workspaceDb)).toEqual(before);
             expect(f.store.getTurnById(f.turnId).status).toBe('pending');
-            expect(f.store.getAgentSession(f.attempt.agentSessionId!).status).toBe('created');
+            expect(f.store.getTurnLineage(f.store.getTurnById(f.turnId))?.launchId).toBe(
+              f.attempt.agentSessionId
+            );
             expect(f.store.getTurnEvents(f.turnId)).toEqual(beforeEvents);
           } finally {
             removeRefusal();
           }
         }
         const decidedTurn = f.store.getTurnById(f.turnId);
-        const decidedSession = f.store.getAgentSession(f.attempt.agentSessionId!);
+        const decidedLaunch = f.store.getTurnLineage(f.store.getTurnById(f.turnId));
         const decidedEvents = f.store.getTurnEvents(f.turnId);
         await expect(f.classify()).resolves.toBe('complete');
         const turn = f.store.getTurnById(f.turnId);
         expect(turn.status).toBe('failed');
         if (decidedTurn.status === 'failed')
           expect({ ...turn, items: decidedTurn.items }).toEqual(decidedTurn);
-        if (decidedSession.status === 'failed')
-          expect(f.store.getAgentSession(decidedSession.id)).toEqual(decidedSession);
+        expect(f.store.getTurnLineage(f.store.getTurnById(f.turnId))).toEqual(decidedLaunch);
         const events = f.store.getTurnEvents(f.turnId);
         for (const event of [...beforeEvents, ...decidedEvents])
           expect(
             JSON.stringify(events.find((current) => current.sequence === event.sequence))
           ).toBe(JSON.stringify(event));
         expect(events.filter((event) => event.event === 'turn.completed')).toHaveLength(1);
-        expect(
-          events.filter(
-            (event) =>
-              event.data.type === 'agent-session-updated' &&
-              event.data.agentSession.id === f.attempt.agentSessionId &&
-              event.data.agentSession.status === 'failed'
-          )
-        ).toHaveLength(1);
+        expect(f.store.getTurnEvents(f.turnId).map((event) => event.event)).not.toContain(
+          'agent.session.updated'
+        );
         expect(
           getWorkerCheckpoint(
             f.workspaceDb,
@@ -1084,7 +1073,7 @@ describe('checkpoint-owned never-submitted failed start', () => {
             )
             .run(...Object.values(row));
         }
-        if (gap === 'binding') {
+        if (gap === 'binding' || gap === 'native-handle') {
           const anchor = readAdmittedTestNanoHost(f.coreDb, (sqlite) =>
             getWorkerBackendSession({ sqlite }, attemptId)
           )!;
@@ -1101,28 +1090,30 @@ describe('checkpoint-owned never-submitted failed start', () => {
             sandboxBindingRef: 'sandbox-binding',
             sandboxCompatibilityKey: 'b'.repeat(64),
             sandboxIntegrationBindingRef: 'integration-binding',
-            sandboxRuntimeId: 'sandbox',
+            sandboxRuntimeId: testEntityId('sbxi', 'failed-start'),
             runtimeTargetId: anchor.runtimeTargetId,
             timestamp: f.attempt.createdAt,
           });
-          await seedAdmittedTestNanoHost(f.coreDb, (sqlite) => {
-            sqlite
-              .prepare(`INSERT INTO agent_session_runtime_bindings
-        (agent_session_runtime_binding_id, harness_instance_id, agent_session_id, workspace_id, thread_id, agent_session_compatibility_key, effective_setup_generation, native_handle_state, lifecycle_state, next_turn_sequence, cleanup_state, created_at, updated_at, image_digest)
-        VALUES ('pending-binding', 'harness', ?, 'ws_00000000-0000-7000-8000-000000000001', ?, 'key', 1, 'pending', 'open', 1, 'clean', ?, ?, ?)`)
-              .run(
-                f.attempt.agentSessionId,
-                f.checkpoint.threadId,
-                f.attempt.createdAt,
-                f.attempt.createdAt,
-                `sha256:${'a'.repeat(64)}`
-              );
+          await openNanoHostAgentSessionBinding(nativeStorage.owner, {
+            agentSessionRuntimeBindingId: 'pending-binding',
+            harnessInstanceId: 'harness',
+            agentSessionId: f.attempt.agentSessionId!,
+            workspaceId: f.attempt.workspaceId,
+            threadId: f.checkpoint.threadId,
+            effectiveSetupGeneration: 1,
+            agentSessionCompatibilityKey: 'a'.repeat(64),
+            timestamp: f.attempt.createdAt,
           });
+          if (gap === 'native-handle') {
+            await seedAdmittedTestNanoHost(f.coreDb, (sqlite) => {
+              const result = sqlite
+                .prepare(`UPDATE harness_handles SET native_handle_state='ready',
+                native_handle_digest=? WHERE harness_handle_id=? AND agent_session_id=?`)
+                .run('a'.repeat(64), 'pending-binding', f.attempt.agentSessionId);
+              expect(result.changes).toBe(1);
+            });
+          }
         }
-        if (gap === 'native-handle')
-          await f.store.updateAgentSession(f.attempt.agentSessionId!, {
-            nativeHandleDigest: 'a'.repeat(64),
-          });
         if (gap === 'gate' || gap === 'delivery')
           f.workspaceDb.sqlite
             .prepare(`INSERT INTO pending_requests (request_id, workspace_id, thread_id, raising_turn_id, request_item_id, kind, requester_kind, responsible_user_id, state, claim, delivery, delivery_turn_id, created_at, updated_at)
@@ -1293,7 +1284,7 @@ describe('checkpoint-owned never-submitted failed start', () => {
         const workspace = f.workspaceDb.sqlite.serialize();
         const product = JSON.stringify({
           turn: f.store.getTurnById(f.turnId),
-          session: f.store.getAgentSession(f.attempt.agentSessionId!),
+          lineage: f.store.getTurnLineage(f.store.getTurnById(f.turnId)),
           events: f.store.getTurnEvents(f.turnId),
           receipts: f.store.listCommandRequests(),
         });
@@ -1313,7 +1304,7 @@ describe('checkpoint-owned never-submitted failed start', () => {
           expect(
             JSON.stringify({
               turn: f.store.getTurnById(f.turnId),
-              session: f.store.getAgentSession(f.attempt.agentSessionId!),
+              lineage: f.store.getTurnLineage(f.store.getTurnById(f.turnId)),
               events: f.store.getTurnEvents(f.turnId),
               receipts: f.store.listCommandRequests(),
             })
