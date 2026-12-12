@@ -298,7 +298,7 @@ it('drops staging left by a real interrupted Artifact write', async () => {
   const reloaded = await reload(captured.snapshot);
   expect(reloaded.getWorkspace(workspace.id).name).toBe('Staging workspace');
   expect(reloaded.listArtifacts(workspace.id)).toEqual([]);
-  expect(reloaded.listWorkspaceAgentSessions(workspace.id)).toEqual([]);
+  expect(reloaded.listThreads(workspace.id)).toMatchObject([{ name: 'Original preview' }]);
   expect(existsSync(join(captured.snapshot, 'workspaces', '.staging'))).toBe(false);
   expect(
     existsSync(

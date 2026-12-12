@@ -332,16 +332,6 @@ describe('post-terminal write admission', () => {
     });
     const store = await createDemoStore({ dataRoot });
     const turn = await seedTurn(store);
-    await store.createAgentSession({
-      agentId: 'agent_codex_host',
-      createdAt: COMPLETED_AT,
-      id: 'as_00000000-0000-7b5a-a83a-78d4ea18d1f1',
-      message: null,
-      status: 'busy',
-      threadId: turn.threadId,
-      updatedAt: COMPLETED_AT,
-      workspaceId: workspaceIdForOwner(turn.owner),
-    });
     const input = {
       agentSessionId: 'as_00000000-0000-7b5a-a83a-78d4ea18d1f1',
       completedAt: COMPLETED_AT,

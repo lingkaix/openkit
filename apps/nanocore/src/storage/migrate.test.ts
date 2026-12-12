@@ -67,7 +67,6 @@ const WORKSPACE_TABLES = [
   'audit_events',
   'backend_workspace_handles',
   'capability_calls',
-  'control_agent_sessions',
   'control_execution_steps',
   'control_executions',
   'control_product_entries',

@@ -105,7 +105,6 @@ it('reads genuine current Workspace plan history through its covering index and 
     const tables = [
       'control_workspaces',
       'control_threads',
-      'control_agent_sessions',
       'control_turns',
       'control_product_entries',
     ];

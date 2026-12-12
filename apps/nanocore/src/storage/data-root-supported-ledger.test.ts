@@ -13,7 +13,6 @@ import { tmpdir } from 'node:os';
 import { dirname, join, relative } from 'node:path';
 import type { LightAppSchemaInput } from '@openkit/app-api-schemas';
 import { parseDataRootBackupManifest } from '@openkit/config-schema';
-import { allocateEntityId } from '@openkit/protocol';
 import Database from 'better-sqlite3';
 import { afterEach, expect, it } from 'vitest';
 import { BootConfigError } from '../config/mode.js';
@@ -236,7 +235,7 @@ it.each(['core', 'user', 'workspace', 'app', 'app-snapshot'] as const)(
   }
 );
 
-it('G2 restores a cold baseline Workspace with the interrupted session intact', async () => {
+it('G2 restores a cold baseline Workspace with the interrupted Turn intact', async () => {
   const parent = mkdtempSync(join(tmpdir(), 'openkit-root-workspace-ledger-'));
   roots.push(parent);
   const source = join(parent, 'source');
@@ -245,19 +244,11 @@ it('G2 restores a cold baseline Workspace with the interrupted session intact', 
   const store = createTestStore({ dataRoot: source });
   const { id: workspaceId } = await store.createWorkspace('Baseline backup Workspace');
   const { id: threadId } = await store.createThread(workspaceId, 'Interrupted Thread');
-  const input = {
-    workspaceId,
-    threadId,
-    agentId: 'agent_codex_host',
-    createdAt: timestamp,
-    updatedAt: timestamp,
-  };
-  const interrupted = await store.createAgentSession({
-    ...input,
-    id: allocateEntityId('as'),
+  const actor = { kind: 'user', id: FIXTURE_LOCAL_USER_ID } as const;
+  const turn = await store.createTurn(workspaceId, threadId, 'Interrupt this Turn', actor);
+  const interrupted = await store.updateTurn(turn.id, {
     status: 'interrupted',
-    message: 'The user interrupted this session.',
-    nativeHandleDigest: 'a'.repeat(64),
+    completedAt: new Date().toISOString(),
   });
   await shutdownControlStoreWorkerClient();
   closeWorkspaceProductReadHandles(source);
@@ -270,7 +261,7 @@ it('G2 restores a cold baseline Workspace with the interrupted session intact', 
     try {
       return {
         migrations: listAppliedNativeMigrationIds(db, 'workspace'),
-        session: db.prepare('SELECT * FROM control_agent_sessions WHERE id=?').get(interrupted.id),
+        turn: db.prepare('SELECT * FROM control_turns WHERE id=?').get(interrupted.id),
       };
     } finally {
       db.close();
@@ -278,7 +269,11 @@ it('G2 restores a cold baseline Workspace with the interrupted session intact', 
   };
   const original = readWorkspace(source);
   expect(original.migrations).toEqual(['workspace_0000_baseline']);
-  expect(original.session).toMatchObject({ id: interrupted.id, status: 'interrupted' });
+  expect(original.turn).toMatchObject({
+    id: interrupted.id,
+    thread_id: threadId,
+    status: 'Cancelled',
+  });
   capture({ source, backup, target });
   const originalBackup = tree(backup);
 
@@ -288,15 +283,10 @@ it('G2 restores a cold baseline Workspace with the interrupted session intact', 
   expect(readWorkspace(target)).toEqual(original);
 
   const restored = new FsStore({ dataRoot: target });
-  expect(restored.getAgentSession(interrupted.id)).toEqual(interrupted);
+  expect(restored.getTurnById(interrupted.id)).toEqual(interrupted);
   await expect(
-    restored.createAgentSession({
-      ...input,
-      id: allocateEntityId('as'),
-      status: 'created',
-      message: null,
-    })
-  ).resolves.toMatchObject({ threadId, status: 'created' });
+    restored.createTurn(workspaceId, threadId, 'Next Turn', actor)
+  ).resolves.toMatchObject({ threadId, status: 'running' });
   expect(tree(backup)).toEqual(originalBackup);
 });
 

@@ -529,7 +529,7 @@ it.each(['workspace', 'server'] as const)(
   }
 );
 
-it.each(['workspace', 'server', 'agent-session'] as const)(
+it.each(['workspace', 'server'] as const)(
   'enforces %s single flight across independently opened product readers',
   async (scope) => {
     const dataRoot = mkdtempSync(join(tmpdir(), 'sql-exclusion-'));
@@ -548,19 +548,7 @@ it.each(['workspace', 'server', 'agent-session'] as const)(
       const results = await Promise.allSettled(
         [store, other].map(async (producer) => {
           if (scope === 'server') return await producer.createServerTurn(thread.id, 'Work', actor);
-          if (scope === 'workspace')
-            return await producer.createTurn(workspace.id, thread.id, 'Work', actor);
-          const timestamp = new Date().toISOString();
-          return await producer.createAgentSession({
-            id: allocateEntityId('as'),
-            workspaceId: workspace.id,
-            threadId: thread.id,
-            agentId: 'agent_codex_host',
-            status: 'idle',
-            message: null,
-            createdAt: timestamp,
-            updatedAt: timestamp,
-          });
+          return await producer.createTurn(workspace.id, thread.id, 'Work', actor);
         })
       );
       expect(results.filter((result) => result.status === 'fulfilled')).toHaveLength(1);
@@ -571,9 +559,7 @@ it.each(['workspace', 'server', 'agent-session'] as const)(
       const retained =
         scope === 'server'
           ? reopened.listServerThreadTurns(thread.id)
-          : scope === 'workspace'
-            ? reopened.listThreadTurns(workspace.id, thread.id)
-            : reopened.listThreadAgentSessions(workspace.id, thread.id);
+          : reopened.listThreadTurns(workspace.id, thread.id);
       expect(retained.map((entry) => entry.id)).toEqual(
         results.flatMap((result) => (result.status === 'fulfilled' ? [result.value.id] : []))
       );

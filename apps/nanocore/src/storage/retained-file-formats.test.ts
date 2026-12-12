@@ -27,7 +27,7 @@ import {
   readNativeProductEntries,
 } from './workspace-file-records.js';
 
-const families = ['Workspace', 'Turn', 'Artifact', 'AgentSession', 'Item', 'stream event'] as const;
+const families = ['Workspace', 'Turn', 'Artifact', 'Item', 'stream event'] as const;
 const nativeFamilies = families.filter((family) => family !== 'Artifact');
 
 type RetainedFamily = (typeof families)[number];
@@ -74,12 +74,7 @@ function readNativeSurface(scope: NativeProductScope, surface: RetainedSurface) 
   if (surface.kind === 'file') throw new Error('This check requires native retained authority.');
   if (surface.kind === 'entry')
     return readNativeProductEntries(scope, surface.turnId, surface.entryKind);
-  const kind =
-    surface.table === 'control_workspaces'
-      ? 'workspace'
-      : surface.table === 'control_turns'
-        ? 'turn'
-        : 'agent-session';
+  const kind = surface.table === 'control_workspaces' ? 'workspace' : 'turn';
   return readNativeProduct(scope, kind, surface.id);
 }
 
@@ -123,7 +118,7 @@ async function replaceRetainedSurface(surface: RetainedSurface, record: Record<s
 /** Derives per-root native surfaces from one stopped fixture's immutable identities. */
 function retainedSurfaces(
   dataRoot: string,
-  ids: { workspaceId: string; turnId: string; artifactId: string; sessionId: string }
+  ids: { workspaceId: string; turnId: string; artifactId: string }
 ) {
   const workspaceRoot = join(dataRoot, 'workspaces', ids.workspaceId);
   const scope = nativeProductScope(dataRoot, { kind: 'workspace', workspaceId: ids.workspaceId });
@@ -138,12 +133,6 @@ function retainedSurfaces(
     Artifact: {
       kind: 'file',
       path: join(workspaceRoot, 'artifacts', ids.artifactId, 'artifact.json'),
-    },
-    AgentSession: {
-      kind: 'metadata',
-      database: scope.path,
-      table: 'control_agent_sessions',
-      id: ids.sessionId,
     },
     Item: { kind: 'entry', scope, turnId: ids.turnId, entryKind: 'item' },
     'stream event': { kind: 'entry', scope, turnId: ids.turnId, entryKind: 'event' },
@@ -180,18 +169,6 @@ async function buildRetainedFixture(dataRoot: string) {
     text: 'Retained request',
     status: 'completed',
     completedAt: now,
-  });
-  const sessionId = 'as_00000000-0000-74db-9692-cadae15b58fb';
-  await store.createAgentSession({
-    id: sessionId,
-    agentId: 'agent_retained_formats',
-    workspaceId: workspace.id,
-    threadId: thread.id,
-    status: 'idle',
-    message: null,
-    createdAt: now,
-    updatedAt: now,
-    workspaceRoots: [],
   });
   const artifactId = 'ar_00000000-0000-780c-b09d-92983bad1f5b';
   const body = 'Retained artifact bytes.';
@@ -230,7 +207,7 @@ async function buildRetainedFixture(dataRoot: string) {
     data: { type: 'workspace-updated', workspace },
   });
   await shutdownControlStoreWorkerClient();
-  const ids = { workspaceId: workspace.id, turnId: turn.id, artifactId, sessionId };
+  const ids = { workspaceId: workspace.id, turnId: turn.id, artifactId };
   const { scope, surfaces } = retainedSurfaces(dataRoot, ids);
   // These retained-file cases require prior files to remain unchanged after descriptor replacement.
   // Seed only these stopped specimens through the existing immutable-file publication owner.
@@ -251,7 +228,6 @@ async function buildRetainedFixture(dataRoot: string) {
       turns: [{ id: turn.id, internalExecution, items: [{ text: 'Retained request' }] }],
       itemRevisions: [{ text: 'Retained request' }],
       artifacts: [{ id: artifactId, content: { format: 'text', body } }],
-      agentSessions: [{ id: sessionId, agentId: 'agent_retained_formats' }],
       streamEvents: [[turn.id, [{ sequence: 1, event: 'workspace.updated' }]]],
     },
   };
@@ -475,7 +451,8 @@ describe('native retained file formats', () => {
       else if (family === 'stream event') {
         core.event = 'future.event';
         core.data = { type: 'future-event' };
-      } else core.status = 'future-status';
+      } else if (family === 'Workspace') core.kind = 'future-kind';
+      else core.triggerActor = { kind: 'future-actor' };
       for (const record of [required, core]) {
         await replaceRetainedSurface(surface, record);
         const invalidBytes = readRetainedSurface(surface).bytes;
