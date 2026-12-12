@@ -11,6 +11,7 @@ import {
 } from '../runtime/nanohost-harness.js';
 import { testEntityId } from '../test-support/entity-ids.js';
 import { openNanoHostTestOwner } from '../test-support/nanohost-owner.js';
+import { prepareTestReadySandbox } from '../test-support/sandbox-volume-fixture.js';
 import { createVaultGrant } from '../vault/vault-grants.js';
 import { createVaultReference } from '../vault/vault-references.js';
 import { createVaultInjectionPlan } from '../vault-injection-plans.js';
@@ -105,7 +106,7 @@ async function fixture() {
     backendCapabilityRequirement: 'runtime-env',
     now: () => timestamp,
   });
-  await createNanoHostHarnessRuntime(nanoHost.storage.owner, {
+  const runtime = {
     maxActiveTurns: 1,
     adapterId: 'codex',
     adapterVersion: '0.153.4',
@@ -117,10 +118,12 @@ async function fixture() {
     sandboxBindingRef: 'lineage-sandbox-binding',
     sandboxCompatibilityKey: 'a'.repeat(64),
     sandboxIntegrationBindingRef: 'lineage-integration',
-    sandboxRuntimeId: 'lineage-sandbox',
+    sandboxRuntimeId: testEntityId('sbxi', 'lineage-sandbox'),
     runtimeTargetId: target!.targetId,
     timestamp,
-  });
+  } as const;
+  nanoHost.setup((sqlite) => prepareTestReadySandbox(sqlite, runtime));
+  await createNanoHostHarnessRuntime(nanoHost.storage.owner, runtime);
   await openNanoHostAgentSessionBinding(nanoHost.storage.owner, {
     ...identity,
     agentSessionCompatibilityKey: 'b'.repeat(64),
@@ -157,9 +160,7 @@ function tuple({ db, nanoHost }: Fixture) {
   const { sqlite } = nanoHost;
   return {
     bindings: sqlite
-      .prepare(
-        'SELECT * FROM agent_session_runtime_bindings ORDER BY agent_session_runtime_binding_id'
-      )
+      .prepare('SELECT * FROM harness_handles ORDER BY harness_handle_id')
       .all() as Record<string, unknown>[],
     harness: sqlite
       .prepare('SELECT * FROM harness_instance_records ORDER BY harness_instance_id')
@@ -179,7 +180,7 @@ function retained({ nanoHost }: Fixture): string | null {
   return (
     nanoHost.sqlite
       .prepare(
-        'SELECT runtime_env_check_versions_json AS value FROM agent_session_runtime_bindings WHERE agent_session_runtime_binding_id = ?'
+        'SELECT runtime_env_check_versions_json AS value FROM harness_handles WHERE harness_handle_id = ?'
       )
       .get(identity.agentSessionRuntimeBindingId) as { value: string | null }
   ).value;
@@ -303,7 +304,7 @@ it('appends one replacement after every original entry and preserves descriptive
   fault(f, (sqlite) => {
     sqlite
       .prepare(
-        'UPDATE agent_session_runtime_bindings SET runtime_env_check_versions_json = ? WHERE agent_session_runtime_binding_id = ?'
+        'UPDATE harness_handles SET runtime_env_check_versions_json = ? WHERE harness_handle_id = ?'
       )
       .run(raw, identity.agentSessionRuntimeBindingId);
   });
@@ -339,10 +340,10 @@ it.each(['initialize', 'append'] as const)(
     const expectedVersionsJson = retained(f);
     fault(f, (sqlite) =>
       sqlite.exec(`CREATE TRIGGER fail_runtime_lineage
-    AFTER UPDATE OF runtime_env_check_versions_json ON agent_session_runtime_bindings
+    AFTER UPDATE OF runtime_env_check_versions_json ON harness_handles
     BEGIN SELECT RAISE(ABORT, 'runtime lineage SQL fault'); END`)
     );
-    const operation =
+    const operation = () =>
       stage === 'initialize'
         ? initializeNanoHostRuntimeCheckVersions(f.nanoHost.storage.owner, {
             ...identity,
@@ -354,10 +355,15 @@ it.each(['initialize', 'append'] as const)(
             expectedVersionsJson: expectedVersionsJson!,
             version: f.replacement,
           });
-    // This is a real SQLite error on the native writer, not a fabricated domain result or Host fault.
-    await expect(operation).rejects.toMatchObject({ code: 'SQLITE_CONSTRAINT_TRIGGER' });
+    // The writer wraps SQLite errors. Isolate the trigger by repeating the same update without it.
+    await expect(operation()).rejects.toThrow(/Failed to run the query 'UPDATE harness_handles/i);
     expect(tuple(f)).toEqual(before);
     expect(await coldTuple(f)).toEqual(before);
+    fault(f, (sqlite) => sqlite.exec('DROP TRIGGER fail_runtime_lineage'));
+    await operation();
+    expect(await coldTuple(f)).toEqual(
+      withValue(before, JSON.stringify(stage === 'initialize' ? [f.file] : [f.file, f.replacement]))
+    );
   }
 );
 
@@ -365,9 +371,7 @@ it('refuses an unknown retained binding schema instead of rewriting its closed c
   const f = await fixture();
   fault(f, (sqlite) =>
     sqlite
-      .prepare(
-        'UPDATE agent_session_runtime_bindings SET schema_version = ? WHERE agent_session_runtime_binding_id = ?'
-      )
+      .prepare('UPDATE harness_handles SET schema_version = ? WHERE harness_handle_id = ?')
       .run(999, identity.agentSessionRuntimeBindingId)
   );
   const before = tuple(f);
@@ -417,7 +421,7 @@ it.each(['missing target', 'two targets', 'invalid version'] as const)(
     fault(f, (sqlite) =>
       sqlite
         .prepare(
-          'UPDATE agent_session_runtime_bindings SET runtime_env_check_versions_json = ? WHERE agent_session_runtime_binding_id = ?'
+          'UPDATE harness_handles SET runtime_env_check_versions_json = ? WHERE harness_handle_id = ?'
         )
         .run(raw, identity.agentSessionRuntimeBindingId)
     );
