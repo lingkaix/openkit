@@ -539,6 +539,11 @@
           "id": "P49",
           "path": "apps/nanocore/src/storage/workspace-terminal-publication.ts",
           "exports": ["publishNativeTerminalTurn"]
+        },
+        {
+          "id": "P52",
+          "path": "apps/nanocore/src/runtime/goal-native.ts",
+          "exports": ["readUnsettledWorkspaceGoals"]
         }
       ]
     },

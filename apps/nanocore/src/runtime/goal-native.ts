@@ -1,6 +1,6 @@
 import { readRetainedV1, verifyLifecycleGate, writeRetainedV1 } from '@openkit/protocol';
 import type Database from 'better-sqlite3';
-import { eq, or } from 'drizzle-orm';
+import { eq, getTableColumns, gt, or, sql } from 'drizzle-orm';
 import { drizzle } from 'drizzle-orm/better-sqlite3';
 import { goalCards, goalCardTasks, goals } from '../storage/schema/goals.js';
 import { agentScopeKey, readAgentScopes } from '../storage/workspace-agent-native.js';
@@ -14,6 +14,78 @@ import { StoredGoalCardV1Schema, StoredGoalV1Schema } from './goal-retained-v1.j
 /** Shared Goal clock. Each call reads the live process Date as an ISO timestamp. */
 export const now = () => new Date().toISOString();
 type StoredGoal = ReturnType<typeof StoredGoalV1Schema.parse>;
+
+/** Only a Gate on the Coordinator's own Thread blocks the Goal. A child Task has its own Gates. */
+function goalRows(sqlite: Database.Database, workspaceId: string) {
+  return drizzle(sqlite)
+    .select({
+      ...getTableColumns(goals),
+      pendingGate: sql<number>`EXISTS (SELECT 1 FROM pending_requests AS p
+     WHERE p.workspace_id = ${workspaceId} AND p.thread_id = goals.thread_id AND p.state = 'pending'
+       AND p.kind = 'approval' AND p.server_id IS NULL
+       AND json_extract(p.governed_intent_json,'$.goalId') = goals.goal_id)`,
+    })
+    .from(goals);
+}
+
+function goalSnapshot(
+  row: typeof goals.$inferSelect & { pendingGate: number },
+  workspaceId: string
+) {
+  const goal = readRetainedV1(row, () => StoredGoalV1Schema.parse(JSON.parse(row.payloadJson)));
+  if (
+    goal.workspaceId !== workspaceId ||
+    goal.goalId !== row.goalId ||
+    goal.threadId !== row.threadId
+  )
+    throw new TypeError('Goal state scope lineage mismatch.');
+  return { goal, state: goalStateOf(goal, row.pendingGate) };
+}
+
+function goalStateOf(goal: StoredGoal, pendingGate: number) {
+  if (goal.disposition?.kind === 'accepted') return 'Completed';
+  if (goal.disposition?.kind === 'failed') return 'Failed';
+  if (goal.disposition?.kind === 'cancelled') return 'Cancelled';
+  if (goal.stopping) return 'Stopping';
+  return !goal.activePlanVersionId || pendingGate ? 'Blocked' : 'Active';
+}
+
+/** Read the record and its pending Gate in the same Workspace snapshot. */
+export function readGoalState(sqlite: Database.Database, workspaceId: string, goalId: string) {
+  const row = goalRows(sqlite, workspaceId).where(eq(goals.goalId, goalId)).get();
+  return row && goalSnapshot(row, workspaceId).state;
+}
+
+/** W5 and its cancellation plan must agree on which Goals have settled. */
+export function readUnsettledWorkspaceGoals(sqlite: Database.Database, workspaceId: string) {
+  const result: {
+    goalId: string;
+    threadId: string;
+    expectedRevision: number;
+    state: 'Active' | 'Blocked' | 'Stopping';
+  }[] = [];
+  let after: string | undefined;
+  for (;;) {
+    const rows = goalRows(sqlite, workspaceId)
+      .where(after === undefined ? undefined : gt(goals.goalId, after))
+      .orderBy(goals.goalId)
+      .limit(64)
+      .all();
+    for (const row of rows) {
+      after = row.goalId;
+      const { goal, state } = goalSnapshot(row, workspaceId);
+      if (state === 'Active' || state === 'Blocked' || state === 'Stopping') {
+        result.push({
+          goalId: row.goalId,
+          threadId: row.threadId,
+          expectedRevision: goal.changeRevision,
+          state,
+        });
+      }
+    }
+    if (rows.length < 64) return result;
+  }
+}
 
 function taskFacts(
   sqlite: Database.Database,

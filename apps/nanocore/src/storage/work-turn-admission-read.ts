@@ -2,10 +2,10 @@ import { isDeepStrictEqual } from 'node:util';
 import type Database from 'better-sqlite3';
 import { and, eq } from 'drizzle-orm';
 import { drizzle } from 'drizzle-orm/better-sqlite3';
+import { readGoalState } from '../runtime/goal-native.js';
 import { getWorkspaceProductReadHandle, readProduct } from './control-store-product-records.js';
 import { readDurableOriginalCommitByKey } from './lifecycle-commit-p03.js';
 import type { SandboxTurnAdmission } from './sandbox-turn-admission-codecs.js';
-import { goals } from './schema/goals.js';
 import { controlThreads, controlTurns } from './schema/work-product.js';
 import type { ThreadBindingFact } from './work-lifecycle-native.js';
 import { parseRecordObject } from './work-turn-transition-native.js';
@@ -193,15 +193,7 @@ export function assertSandboxTurnRunning(
         ? agent.fact.scope_ref
         : null;
   if (goalId) {
-    const row = drizzle(sqlite).select().from(goals).where(eq(goals.goalId, goalId)).get();
-    const goal = row && parseRecordObject(row.payloadJson);
-    if (
-      !goal ||
-      goal.workspaceId !== admission.workspaceId ||
-      !goal.activePlanVersionId ||
-      goal.stopping ||
-      goal.disposition
-    )
+    if (readGoalState(sqlite, admission.workspaceId, goalId) !== 'Active')
       throw new Error('Harness carriage requires its original Goal to be Active.');
   }
   return { threadRevision: intent.threadRevision, turnRevision: intent.turnRevision };

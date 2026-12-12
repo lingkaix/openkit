@@ -92,7 +92,7 @@ import {
   ControlGoalInputSchema,
 } from './goal-codecs.js';
 import { GoalCommandError } from './goal-error.js';
-import { advanceGoalForThread, now } from './goal-native.js';
+import { advanceGoalForThread, now, readGoalState } from './goal-native.js';
 import {
   StoredGoalCardTaskV1Schema,
   StoredGoalCardV1Schema,
@@ -930,10 +930,11 @@ function stopGoal(
   workOwner: ScopedAgentTurnOwner | undefined,
   stop: NonNullable<ReturnType<typeof StoredGoalV1Schema.parse>['stopping']>,
   actor: Actor,
-  originalKey: string,
-  blocked = false
+  originalKey: string
 ): void {
-  const from = blocked || !goal.activePlanVersionId ? 'Blocked' : 'Active';
+  const from = readGoalState(db.sqlite, db.workspaceId, goal.goalId);
+  if (from !== 'Active' && from !== 'Blocked')
+    throw new GoalCommandError('goal_closed', 'The Goal has ended.');
   verifyLifecycleGate({
     ownerModule: 'History',
     object: 'Goal',
@@ -1134,8 +1135,7 @@ function consumeGrant(
         },
       },
       request.decidingActorContext!,
-      request.requestId,
-      true
+      request.requestId
     );
     return readRecord(db, 'goals', 'goal_id', goal.goalId, StoredGoalV1Schema)!;
   }
@@ -1768,6 +1768,7 @@ export function applyControlGoalCommand(
         'The Goal source Item changed before the native decision.'
       );
   }
+  const prevGoalState = currentGoal && readGoalState(db.sqlite, db.workspaceId, goalId);
   let view: GoalView;
   const previousCards = currentGoal
     ? new Map(readNativeGoalView(db, goalId).cards.map((card) => [card.cardId, card]))
@@ -1783,19 +1784,10 @@ export function applyControlGoalCommand(
     };
   }
   // r19 & r20 (History / Goal & Task): verify frozen Goal (G1_-G7_) and Task (K1-K7) transitions inside the Workspace commit.
-  const goalStateOf = (
-    goal: GoalRecord | null
-  ): 'Blocked' | 'Active' | 'Stopping' | 'Completed' | 'Failed' | 'Cancelled' => {
-    if (!goal) return 'Blocked';
-    if (goal.disposition?.kind === 'accepted') return 'Completed';
-    if (goal.disposition?.kind === 'failed') return 'Failed';
-    if (goal.disposition?.kind === 'cancelled') return 'Cancelled';
-    if (goal.stopping) return 'Stopping';
-    return goal.activePlanVersionId ? 'Active' : 'Blocked';
-  };
   if (currentGoal) {
-    const prevGoalState = goalStateOf(currentGoal);
-    const nextGoalState = goalStateOf(view.goal);
+    const nextGoalState = readGoalState(db.sqlite, db.workspaceId, goalId);
+    if (!prevGoalState || !nextGoalState)
+      throw new GoalCommandError('recovery_required', 'Goal state is unavailable.');
     const goalVersion = {
       kind: 'revision' as const,
       expected: currentGoal.changeRevision,

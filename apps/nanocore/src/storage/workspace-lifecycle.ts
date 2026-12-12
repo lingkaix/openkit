@@ -571,9 +571,6 @@ export function readWorkspaceDrainCensus(
     UNION ALL
     SELECT 'turn:' || id FROM control_turns WHERE status IN ('Queued', 'Running', 'Waiting', 'Cancelling')
     UNION ALL
-    SELECT 'goal:' || goal_id FROM goals WHERE COALESCE(json_extract(payload_json, '$.disposition.kind'), '')
-      NOT IN ('accepted', 'cancelled')
-    UNION ALL
     SELECT 'item:' || id FROM control_product_entries WHERE kind = 'item' AND is_current = 1
       AND COALESCE(json_extract(read_metadata_json, '$.status'), '')
         NOT IN ('completed', 'failed', 'declined')

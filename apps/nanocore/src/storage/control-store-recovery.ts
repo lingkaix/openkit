@@ -34,6 +34,7 @@ import {
   type ControlGoalCommandInput,
   ControlGoalCommandInputSchema,
 } from '../runtime/goal-codecs.js';
+import { readUnsettledWorkspaceGoals } from '../runtime/goal-native.js';
 import { commandInputHash } from '../runtime/idempotent-command.js';
 import {
   applyPendingCloseout,
@@ -113,7 +114,7 @@ export function withStoppedWorkspaceTaskEvidence<Value>(
   );
 }
 
-/** Lists Tasks whose current Thread outcome has not settled in the supplied Workspace cut. */
+/** Lists unsettled Tasks and their Goal owners in the supplied Workspace cut. */
 export function readWorkspaceTaskCensus(
   db: WorkspaceDb,
   coreDb?: CoreDb,
@@ -146,6 +147,8 @@ export function readWorkspaceTaskCensus(
   }[];
   const turnOwners = new Map(turns.map(({ id, thread_id }) => [id, thread_id]));
   const unresolved = new Set<string>();
+  for (const goal of readUnsettledWorkspaceGoals(sqlite, workspaceId))
+    unresolved.add(`goal:${goal.goalId}`);
   for (const checkpoint of listExportableWorkerCheckpoints(db, workspaceId)) {
     const threadId = turnOwners.get(checkpoint.turnId);
     if (threadId === checkpoint.threadId) tasks.add(threadId);
@@ -611,14 +614,10 @@ export function prepareWorkspaceGoalStops(
   db: WorkspaceDb,
   authorize: () => Pick<ControlGoalCommandInput, 'context' | 'administrator' | 'resourcePolicy'>
 ) {
-  const goals = db.sqlite
-    .prepare(`
-      SELECT goal_id AS goalId, thread_id AS threadId,
-             json_extract(payload_json, '$.changeRevision') AS expectedRevision
-      FROM goals WHERE COALESCE(json_extract(payload_json, '$.disposition.kind'), '')
-        NOT IN ('accepted', 'cancelled') ORDER BY goal_id
-    `)
-    .all() as { goalId: string; threadId: string; expectedRevision: number }[];
+  const goals = [];
+  for (const { state, ...goal } of readUnsettledWorkspaceGoals(db.sqlite, db.workspaceId)) {
+    if (state !== 'Stopping') goals.push(goal);
+  }
   if (!goals.length) return [];
   const authority = authorize();
   const { actor } = authority.context;

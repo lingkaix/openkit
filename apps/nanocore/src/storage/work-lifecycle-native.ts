@@ -3,6 +3,7 @@ import { verifyLifecycleGate, verifyObjectFactGate } from '@openkit/protocol';
 import type Database from 'better-sqlite3';
 import { and, eq, sql } from 'drizzle-orm';
 import { drizzle } from 'drizzle-orm/better-sqlite3';
+import { readGoalState } from '../runtime/goal-native.js';
 import {
   commitInSingleFileTransaction,
   readDurableOriginalCommitByKey,
@@ -11,7 +12,6 @@ import {
 import { retainedItemState } from './retained-work-items-v1.js';
 import { turnRowJson } from './retained-work-metadata-v1.js';
 import type { SandboxTurnAdmission } from './sandbox-turn-admission-codecs.js';
-import { goals } from './schema/goals.js';
 import { controlThreads, controlTurns } from './schema/work-product.js';
 import {
   assertSandboxTurnRunning,
@@ -167,15 +167,7 @@ export function admitTurnWithThreadBindingInTransaction(
             ? agent.fact.scope_ref
             : null;
       if (reservation && parentGoalId) {
-        const row = drizzle(db).select().from(goals).where(eq(goals.goalId, parentGoalId)).get();
-        const goal = row && parseRecordObject(row.payloadJson);
-        if (
-          !goal ||
-          goal.workspaceId !== reservation.workspaceId ||
-          !goal.activePlanVersionId ||
-          goal.stopping ||
-          goal.disposition
-        )
+        if (readGoalState(db, reservation.workspaceId, parentGoalId) !== 'Active')
           throw new Error('Turn T1 requires its original Goal to be Active.');
       }
       if (
