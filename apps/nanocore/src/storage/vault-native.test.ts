@@ -23,6 +23,12 @@ import {
 } from '../config/runtime-config.js';
 import { recordAgentEnvironmentPackageSnapshot } from '../runtime/aep-snapshot-ledger.js';
 import {
+  bindSchedulerExecutionAttemptSession,
+  createSchedulerExecutionAttempt,
+  requireSchedulerExecutionAttempt,
+} from '../runtime/execution-attempt-records.js';
+import { observeResidentWorker } from '../runtime/nanohost-attempt-records.js';
+import {
   assertCurrentWorkerCredentialAuthority,
   readVaultRequesterAuthority,
 } from '../runtime/worker-credential-authority.js';
@@ -815,16 +821,7 @@ it('joins Provider receipt generations at the actual sequential native decision'
     requiredCapabilities: ['trusted-worker-inference-relay'],
     credentialDeclarations: [providerDeclaration],
   });
-  await store.createAgentSession({
-    id: agentSessionId,
-    agentId: setup.manifest.id,
-    workspaceId: DEMO_WORKSPACE_ID,
-    threadId: DEMO_THREAD_ID,
-    status: 'idle',
-    message: null,
-    createdAt: timestamp,
-    updatedAt: timestamp,
-  });
+  // Each Scheduler attempt below owns its launch identity before package preparation.
   const createdTurn = await store.createTurn(
     DEMO_WORKSPACE_ID,
     DEMO_THREAD_ID,
@@ -833,10 +830,7 @@ it('joins Provider receipt generations at the actual sequential native decision'
     null,
     { startedAt: timestamp }
   );
-  const turn = await store.updateTurn(createdTurn.id, {
-    agentId: setup.manifest.id,
-    agentSessionId,
-  });
+  const turn = await store.updateTurn(createdTurn.id, { agentId: setup.manifest.id });
   const entry = createSchedulerAdmissionEntry(f.db, {
     backendId: 'nanohost',
     triggerActor: turn.triggerActor,
@@ -1093,7 +1087,7 @@ it('joins Provider receipt generations at the actual sequential native decision'
     // No Harness/SDK/Worker operation was ever submitted; all prefix native calls are joined.
     expect(attempt.operationId).toBeNull();
 
-    // Independent actual Thread/Session: never fake termination of the still-running first Turn.
+    // Use an independent Thread and launch without terminating the first Turn.
     ownerStage = 'independent-thread-create';
     const secondThread = await store.createThread(
       DEMO_WORKSPACE_ID,
@@ -1101,17 +1095,6 @@ it('joins Provider receipt generations at the actual sequential native decision'
     );
     const secondTimestamp = new Date().toISOString();
     const secondSessionId = allocateEntityId('as');
-    ownerStage = 'independent-session-create';
-    await store.createAgentSession({
-      id: secondSessionId,
-      agentId: setup.manifest.id,
-      workspaceId: DEMO_WORKSPACE_ID,
-      threadId: secondThread.id,
-      status: 'idle',
-      message: null,
-      createdAt: secondTimestamp,
-      updatedAt: secondTimestamp,
-    });
     ownerStage = 'independent-provider-grant';
     const secondGrant = await createVaultGrant(f.db, {
       grantId: allocateEntityId('grant'),
@@ -1174,7 +1157,6 @@ it('joins Provider receipt generations at the actual sequential native decision'
     );
     const secondTurn = await store.updateTurn(createdSecondTurn.id, {
       agentId: secondSetup.manifest.id,
-      agentSessionId: secondSessionId,
     });
     ownerStage = 'independent-admission';
     const secondEntry = createSchedulerAdmissionEntry(f.db, {
@@ -3091,25 +3073,48 @@ describe('User Login native receipt proof', () => {
         login: { provider: 'codex' },
       });
 
-      // A real metadata Session supplies receipt actor linkage without claiming an
-      // AEP, accepted runtime, physical Login completion or an installed handler.
+      // Bind an admitted launch before package preparation. A T1 run would already require a
+      // package and a resident participant, which this negative receipt case must not claim.
       const { FsStore } = await import('../lib/store.js');
       const store = new FsStore({ dataRoot: f.db.dataRoot });
-      const thread = await store.createThread(f.workspaceId, 'Unproven Login receipt');
+      const text = 'Unproven Login receipt';
+      const thread = await store.createThread(f.workspaceId, text);
       const timestamp = new Date().toISOString();
-      const session = await store.createAgentSession({
-        id: allocateEntityId('as'),
-        workspaceId: f.workspaceId,
+      const turn = await store.createTurn(
+        f.workspaceId,
+        thread.id,
+        text,
+        { kind: 'user', id: f.user.id },
+        null,
+        { startedAt: timestamp }
+      );
+      const entry = createSchedulerAdmissionEntry(f.db, {
+        backendId: 'nanohost',
+        triggerActor: turn.triggerActor,
+        profileRef: 'profile_worker',
+        queueEntryId: `queue_${turn.id}`,
+        requestId: randomUUID(),
+        requestedAgentId: 'agent_codex_host',
         threadId: thread.id,
-        agentId: 'agent_codex_host',
-        status: 'ready',
-        message: null,
-        createdAt: timestamp,
-        updatedAt: timestamp,
+        turnId: turn.id,
+        inputRef: schedulerFixtureInput(f.workspaceId, turn.id, text),
+        workspaceId: f.workspaceId,
       });
-      expect(store.getAgentSession(session.id)).toEqual(session);
-      expect(session.environmentPackageSnapshotId).toBeNull();
-      expect(session.nativeHandleDigest).toBeNull();
+      const attempt = createSchedulerExecutionAttempt(f.db, {
+        entry,
+        preparationInput: { admission: entry },
+      });
+      const launchId = allocateEntityId('as');
+      const bound = bindSchedulerExecutionAttemptSession(f.db, {
+        attemptId: attempt.attemptId,
+        agentSessionId: launchId,
+      });
+      expect(requireSchedulerExecutionAttempt(f.db, attempt.attemptId)).toEqual(bound);
+      expect(bound.agentSessionId).toBe(launchId);
+      expect(bound.inputRef).toBeNull();
+      expect(
+        observeResidentWorker(f.db, { workspaceId: f.workspaceId, threadId: thread.id })
+      ).toBeNull();
       const plan = await createVaultInjectionPlan(f.db, {
         planId: 'plan_native_user_login_without_proof',
         grantId: grant.grantId,
@@ -3130,7 +3135,7 @@ describe('User Login native receipt proof', () => {
         receiptId: 'receipt_native_user_login_without_proof',
         planId: plan.planId,
         grantId: grant.grantId,
-        agentSessionId: session.id,
+        agentSessionId: launchId,
         backendSummary: 'Attempted Login receipt without native binding proof.',
         injectedAt: timestamp,
         expiresAt: grant.expiresAt,
