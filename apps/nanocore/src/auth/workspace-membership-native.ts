@@ -201,9 +201,12 @@ export function readWorkspaceMembershipSnapshotInWorker(
     };
     return snapshot;
   } catch (error) {
-    closeWorkspaceMembershipReaderHandle(dataRoot, workspaceId);
+    if (selection === undefined) closeWorkspaceMembershipReaderHandle(dataRoot, workspaceId);
     if (error instanceof WorkspaceMembershipListLimit) throw error;
     return null;
+  } finally {
+    // A keyed query returns copied facts. Its reader must not hold the WAL open past the writer.
+    if (selection !== undefined) closeWorkspaceMembershipReaderHandle(dataRoot, workspaceId);
   }
 }
 
