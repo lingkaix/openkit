@@ -1839,24 +1839,30 @@ describe('credential carrier slice 1: Core acceptance', () => {
         );
       const storage = readStorage();
       const priorAttempt = requireSchedulerExecutionAttempt(f.coreDb, f.attemptId);
+      expect(sandboxes).toHaveLength(1);
+      expect(sandboxes[0]!.target).toMatchObject({
+        sandboxRuntimeId: created!.input.incarnationId,
+      });
+      // S12 keeps the original row. Before S12 or S13 the physical slot and writer stay held.
+      expect(sandboxes[0]!.state).toMatchObject({
+        lifecycleState: fails ? expect.stringMatching(/^(closing|lost)$/) : 'stopped',
+        drainState: 'draining',
+        physicalEpochRelation: 'same',
+      });
+      expect(sandboxes[0]!.evidence.kind).toBe('unknown');
       if (fails) {
-        expect(sandboxes).toHaveLength(1);
-        expect(sandboxes[0]!.state).toMatchObject({
-          lifecycleState: 'failed',
-          healthState: 'unknown',
-          drainState: 'draining',
-          cleanupState: 'unknown',
-          physicalEpochRelation: 'same',
-        });
-        expect(storage).toMatchObject({
-          state: 'unknown',
+        expect.soft(storage).toMatchObject({
+          state: 'attached',
           currentSandboxBindingRef: anchored.sandboxBindingRef,
         });
-        // A completed creator Turn can have its own cleanup receipt while the resident
-        // Sandbox later becomes unknown. That receipt cannot release this wider occupant.
-        expect(sandboxes[0]!.evidence.kind).toBe('unknown');
         expect(anchored.sandboxBindingRef).toBe(f.sandboxBindingRef);
-      } else expect(sandboxes).toHaveLength(0);
+      } else {
+        expect(sandboxes[0]!.state).toMatchObject({
+          healthState: 'unknown',
+          cleanupState: 'clean',
+        });
+        expect(storage).toBeNull();
+      }
       const nextAgentSessionId = testEntityId('as', randomUUID());
       const nextGrantId = testEntityId('grant', randomUUID());
       await createVaultGrant(f.coreDb, {
