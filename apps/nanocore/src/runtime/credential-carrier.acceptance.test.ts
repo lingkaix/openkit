@@ -64,7 +64,6 @@ import {
   shutdownControlStoreWorkerClient,
 } from '../storage/control-store-worker-client.js';
 import { copyColdDataRoot } from '../storage/data-root-backup.js';
-import { isCurrentAgentSessionStatus } from '../storage/workspace-file-records.js';
 import {
   createVerifiedWorkspaceExport,
   existingWorkspaceExportRoot,
@@ -111,6 +110,7 @@ import { requireExecutionCredentialReceipts } from './execution-backend.js';
 import { executeGoalOperation } from './goal-owner.js';
 import { readGoalTaskPolicyContext } from './goal-task-policy-context.js';
 import { commandInputHash, runIdempotentCommand } from './idempotent-command.js';
+import { observeResidentWorker } from './nanohost-attempt-records.js';
 import type { NanoHostSessionEffectRequest } from './nanohost-session-dispatch.js';
 import { startProductTurn } from './product-turn-start.js';
 import * as dispatch from './scheduler-dispatch-loop.js';
@@ -1783,8 +1783,11 @@ describe('credential carrier slice 1: Core acceptance', () => {
           ),
         'revoked binding retained a usable route token'
       ).toThrowError();
-      const retired = f.store.getAgentSession(f.agentSessionId);
-      expect(retired.stale).toBe(true);
+      const retired = observeResidentWorker(f.coreDb, {
+        workspaceId: DEMO_WORKSPACE_ID,
+        threadId: f.turn.threadId,
+      });
+      expect(f.store.getTurnLineage(f.turn)?.launchId).toBe(f.agentSessionId);
       // S5-7-NO-FINAL-EXIT: an unproved whole Stop revokes routing, not the Turn's outcome.
       if (fails) {
         expect(f.store.getTurnById(f.turn.id)).toMatchObject({ status: 'running' });
@@ -1794,7 +1797,7 @@ describe('credential carrier slice 1: Core acceptance', () => {
           outcomeRef: null,
         });
       } else {
-        expect(isCurrentAgentSessionStatus(retired.status)).toBe(false);
+        expect(retired).toBeNull();
       }
       expect(
         receipts.listVaultInjectionReceipts(f.coreDb).map((receipt) => receipt.revocationStatus)
@@ -1933,7 +1936,10 @@ describe('credential carrier slice 1: Core acceptance', () => {
       expect(native.effects.length).toBe(beforeEffects);
       expect(resolve).not.toHaveBeenCalled();
       expect(receipts.listVaultInjectionReceipts(f.coreDb)).toHaveLength(1);
-      expect(f.store.listThreadAgentSessions(DEMO_WORKSPACE_ID, nextThread.id)).toEqual([]);
+      expect(
+        observeResidentWorker(f.coreDb, { workspaceId: DEMO_WORKSPACE_ID, threadId: nextThread.id })
+      ).toBeNull();
+      expect(f.store.getTurnLineage(nextTurn)?.launchId).toBeNull();
       safe(
         [f.store.getTurnById(f.turn.id), receipts.listVaultInjectionReceipts(f.coreDb)],
         f.material

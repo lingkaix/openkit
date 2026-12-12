@@ -27,6 +27,7 @@ import {
 import { FsStore } from '../lib/store.js';
 import { WORKSPACE_MEMBER_OPERATIONS } from '../policy/workspace-access.js';
 import { ProviderRegistry } from '../providers/registry.js';
+import { observeResidentWorker } from '../runtime/nanohost-attempt-records.js';
 import {
   createOpenkitGenerativeMcpSupply,
   dispatchOpenkitGenerativeTool,
@@ -1248,7 +1249,8 @@ it.each(['workspace', 'server', 'revoked-agent'] as const)(
         );
       }
       expect(native.executor.launches).toBe(2);
-      expect(f.store.listThreadAgentSessions(source.workspaceId, source.threadId)).toHaveLength(2);
+      expect(f.store.getTurnLineage(turn)?.launchId).toBe(sessionId);
+      expect(f.store.getTurnLineage(laterTurn)?.launchId).toBe(laterPackage.scope.agentSessionId);
       expect(laterPackage.scope).toMatchObject({
         workspaceId: source.workspaceId,
         threadId: source.threadId,
@@ -1276,7 +1278,7 @@ it.each(['workspace', 'server', 'revoked-agent'] as const)(
           },
         ],
       });
-      expect(f.store.getAgentSession(sessionId).status).toBe('closed');
+      expect(observeResidentWorker(f.coreDb, source)?.id).toBe(laterPackage.scope.agentSessionId);
       expect(grantRows(f.coreDb, source)).toHaveLength(2);
     } finally {
       try {
