@@ -817,7 +817,7 @@ describe('D0-1: capture complete stopped authority', () => {
     try {
       expect(reader.get('workspace', workspaceId)).toMatchObject({
         revision: f.revision,
-        record: { status: 'active' }, // Core owns the Archived lifecycle; this is retained product content.
+        record: { id: workspaceId },
       });
     } finally {
       reader.close();

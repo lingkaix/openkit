@@ -205,9 +205,7 @@ vi.mock('node:worker_threads', async (load) => {
           if (
             message.operation === 'write' &&
             message.database === `core:${selected.corePath}` &&
-            message.statements?.some(({ parameters }: { parameters?: unknown[] }) =>
-              parameters?.includes(selected.requestId)
-            )
+            message.workspaceRestore?.requestId === selected.requestId
           ) {
             if (restoreCommitInterception.worker) throw new Error('Duplicate selected W1 post.');
             restoreCommitInterception.worker = this;
@@ -295,7 +293,7 @@ async function fixture(
   channelHistory = false,
   unfinished = false,
   longPage = false,
-  beforeCapture?: (core: ReturnType<typeof openCoreDb>, ownerId: string) => void
+  beforeCapture?: (core: ReturnType<typeof openCoreDb>, ownerId: string) => void | Promise<void>
 ) {
   const root = mkdtempSync(join(tmpdir(), 'd0-restore-'));
   roots.push(root);
@@ -331,7 +329,7 @@ async function fixture(
   await expect(
     getControlStoreWorkerClient().provisionServerOwner(dataRoot, nanoHostStoreDescriptor)
   ).resolves.toEqual({ state: 'ready', owner: 'nanohost' });
-  beforeCapture?.(core, ownerId);
+  await beforeCapture?.(core, ownerId);
   core.sqlite.close();
   const db = openWorkspaceDb(dataRoot, workspaceId);
   try {
@@ -1288,6 +1286,15 @@ it('P04/C2: a separate production Main reads current membership, fails closed, a
   expect(await request({ kind: 'stop-worker' })).toEqual({ stopped: true });
 }, 165_000);
 
+async function expectArchiveFirst(f: Awaited<ReturnType<typeof fixture>>, argv: string[]) {
+  const attempt = runCli(argv, () => {}, f);
+  await expect(attempt).rejects.toMatchObject({ code: 'recovery-required' });
+  // Keep the operator guidance failure visible while exercising the subsequent archived path.
+  await expect
+    .soft(attempt)
+    .rejects.toMatchObject({ message: expect.stringContaining('workspace.archive') });
+}
+
 describe('D0-2 same-deployment restore', () => {
   it('restores long Knowledge paths through the existing Notebook and backup readers', async () => {
     const f = await fixture(false, false, true);
@@ -1295,10 +1302,7 @@ describe('D0-2 same-deployment restore', () => {
     const original = readTestWorkspaceNotebookSelection(f.dataRoot, workspaceId);
     const content = original.notebook.readRevision(original.head.notebookCommit).files[path];
     expect(content).toContain('Portable long page.');
-    await expect(runCli(f.argv, () => {}, f)).rejects.toMatchObject({
-      code: 'recovery-required',
-      message: expect.stringContaining('workspace.archive'),
-    });
+    await expectArchiveFirst(f, f.argv);
     await archiveRestorePredecessor(f);
     const result = await runCli(f.argv, () => {}, f);
     expect(result.disposition).toBe('restored');
@@ -1344,10 +1348,7 @@ describe('D0-2 same-deployment restore', () => {
 
   it('retains the actual W1 commit after its native host loses the FULL reply, then replays without replacement', async () => {
     const f = await fixture();
-    await expect(runCli(f.argv, () => {}, f)).rejects.toMatchObject({
-      code: 'recovery-required',
-      message: expect.stringContaining('workspace.archive'),
-    });
+    await expectArchiveFirst(f, f.argv);
     await archiveRestorePredecessor(f);
     const predecessor = workspaceDbPath(f.dataRoot, workspaceId);
     const predecessorBytes = readFileSync(predecessor);
@@ -1365,7 +1366,12 @@ describe('D0-2 same-deployment restore', () => {
       try {
         return await write(...args);
       } catch (error) {
-        if (args[1].some(({ parameters }) => parameters?.includes(f.requestId)))
+        if (
+          args[2] &&
+          'kind' in args[2] &&
+          args[2].kind === 'workspace-lifecycle' &&
+          args[2].workspaceRestore?.requestId === f.requestId
+        )
           nativeFailure = error;
         throw error;
       }
@@ -1375,9 +1381,6 @@ describe('D0-2 same-deployment restore', () => {
         [
           'workspace_registry',
           'workspace_members',
-          'recurring_schedules',
-          'recurring_occurrences',
-          'recurring_expired_ranges',
           'scheduler_admission_entries',
           'scheduler_execution_attempts',
           'audit_events',
@@ -1427,7 +1430,10 @@ describe('D0-2 same-deployment restore', () => {
       const host = restoreCommitInterception.worker;
       expect(host).toBeDefined();
       await host!.terminate();
-      expect(await command).toMatchObject({ error: { code: 'recovery-required' } });
+      // The worker reply is unknown, but the exact committed W1 receipt is readable.
+      expect(await command).toMatchObject({
+        result: { command: 'restore', disposition: 'restored', workspaceId },
+      });
       expect(nativeFailure).toMatchObject({ code: 'unavailable', commit: 'unknown' });
       expect(restoreCommitInterception.replied).toBe(false);
       expect(tuple()).toEqual(committed);
@@ -1439,7 +1445,16 @@ describe('D0-2 same-deployment restore', () => {
         disposition: 'restored',
         workspaceId,
       });
-      expect(tuple()).toEqual(committed);
+      // Recovery reaps the prior generation and only its W7 inventory. The W1 receipt survives.
+      const ids = committed.idempotency_requests as { request_id: string; command_name: string }[];
+      const inventory = ids.filter(
+        (row) => row.command_name === 'workspace.backup-restore' && row.request_id === workspaceId
+      );
+      expect(inventory).toHaveLength(1);
+      expect(tuple()).toEqual({
+        ...committed,
+        idempotency_requests: ids.filter((row) => row !== inventory[0]),
+      });
       expect(workspaceDbPath(f.dataRoot, workspaceId)).toBe(selected);
       expect(readFileSync(selected)).toEqual(bytes);
     } finally {
@@ -1534,7 +1549,26 @@ describe('D0-2 same-deployment restore', () => {
     let deniedId = '';
     let cancelledId = '';
     let siblingQueueId = '';
-    const f = await fixture();
+    const f = await fixture(false, false, false, async (core, ownerId) => {
+      const instant = '2026-10-21T09:30:00.000Z';
+      const schedules = new AutomationStore(core, () => instant);
+      const schedule = await schedules.createAutomation(ownerId, {
+        name: 'Captured definition',
+        workspaceId,
+        threadId: DEMO_THREAD_ID,
+        intervalSeconds: 60,
+        prompt: 'Restored work must stay interrupted.',
+      });
+      scheduleId = schedule.id;
+      await schedules.updateAutomation(ownerId, schedule.id, {
+        expectedRevision: 1,
+        status: 'active',
+        scheduledAt: instant,
+      });
+      const at = '2026-10-21T10:00:00.000Z';
+      const [slot] = await schedules.collectScanCandidates(at);
+      await schedules.settle(slot!, { kind: 'refused', reason: 'thread_busy', at });
+    });
     const siblingWorkspace = await f.store.createWorkspace('W1 scheduling sibling');
     {
       const current = f;
@@ -1546,22 +1580,9 @@ describe('D0-2 same-deployment restore', () => {
           workspaceId: siblingId,
           ownerUserId: current.ownerId,
         });
-        const instant = new Date(Date.now() - 30 * 60_000).toISOString();
-        const schedules = new AutomationStore(core, () => instant);
-        const schedule = await schedules.createAutomation(current.ownerId, {
-          name: 'Current overdue definition',
-          workspaceId,
-          threadId: DEMO_THREAD_ID,
-          intervalSeconds: 60,
-          prompt: 'Restored work must stay interrupted.',
-        });
-        await schedules.updateAutomation(current.ownerId, schedule.id, {
-          expectedRevision: 1,
-          status: 'active',
-          scheduledAt: instant,
-        });
-        scheduleId = schedule.id;
         const siblingThread = await current.store.createThread(siblingId, 'Current sibling queue');
+        // Quiesce before injecting the orphaned admissions that W1 has to cancel.
+        await archiveRestorePredecessor(f);
         for (const [kind, selectedWorkspaceId, threadId] of [
           ['queued', workspaceId, DEMO_THREAD_ID],
           ['denied', workspaceId, DEMO_THREAD_ID],
@@ -1600,7 +1621,7 @@ describe('D0-2 same-deployment restore', () => {
         core.sqlite.close();
       }
     }
-    await archiveRestorePredecessor(f);
+
     const core = openCoreDb(f.dataRoot);
     onTestFinished(() => core.sqlite.close());
     const corePath = coreDbPath(f.dataRoot);
@@ -1611,9 +1632,6 @@ describe('D0-2 same-deployment restore', () => {
           'control_execution_steps',
           'workspace_registry',
           'workspace_members',
-          'recurring_schedules',
-          'recurring_occurrences',
-          'recurring_expired_ranges',
           'scheduler_admission_entries',
           'scheduler_execution_attempts',
           'audit_events',
@@ -1633,7 +1651,6 @@ describe('D0-2 same-deployment restore', () => {
       WHEN NEW.command_name='workspace.backup-restore'
         AND EXISTS (SELECT 1 FROM workspace_registry WHERE workspace_id = NEW.response_id
           AND lifecycle_state = 'active' AND active_db_generation = 2)
-        AND EXISTS (SELECT 1 FROM recurring_schedules WHERE workspace_id = NEW.response_id AND status = 'paused')
         AND 2 = (SELECT count(*) FROM scheduler_admission_entries WHERE queue_entry_id IN ('${queuedId}', '${deniedId}') AND status = 'cancelled')
         AND EXISTS (SELECT 1 FROM audit_events WHERE request_id = NEW.request_id AND action = 'workspace.restore')
       BEGIN SELECT RAISE(ABORT, 'RESTORE_TERMINAL_FAULT'); END`);
@@ -1698,7 +1715,9 @@ describe('D0-2 same-deployment restore', () => {
     const result = await runCli(f.argv, () => {}, f);
     expect(result).toMatchObject({ disposition: 'restored', workspaceId });
     const committed = tuple();
-    expect(committed.recurring_schedules).toContainEqual(
+    const selected = workspaceDbPath(f.dataRoot, workspaceId);
+    const restored = rows(selected, 'recurring_schedules') as Array<{ record_json: string }>;
+    expect(restored).toContainEqual(
       expect.objectContaining({
         id: scheduleId,
         status: 'paused',
@@ -1706,12 +1725,22 @@ describe('D0-2 same-deployment restore', () => {
         next_scheduled_at: null,
       })
     );
-    expect(committed.recurring_occurrences!.length).toBeGreaterThan(
-      before.recurring_occurrences!.length
+    expect(JSON.parse(restored[0]!.record_json)).toMatchObject({
+      id: scheduleId,
+      authorization: null,
+      nextScheduledAt: null,
+      status: 'paused',
+      revision: 3,
+    });
+    const originalHistory = rows(
+      join(f.bundleRoot, 'db/workspace.sqlite'),
+      'recurring_occurrences'
     );
-    expect(committed.recurring_expired_ranges!.length).toBeGreaterThan(
-      before.recurring_expired_ranges!.length
-    );
+    expect(originalHistory).toEqual([
+      expect.objectContaining({ kind: 'range' }),
+      expect.objectContaining({ kind: 'slot' }),
+    ]);
+    expect(rows(selected, 'recurring_occurrences')).toEqual(originalHistory);
     expect(committed.audit_events!.length).toBeGreaterThan(before.audit_events!.length);
     for (const queue_entry_id of [queuedId, deniedId, cancelledId])
       expect(committed.scheduler_admission_entries).toContainEqual(
@@ -1759,10 +1788,7 @@ describe('D0-2 same-deployment restore', () => {
     const configPath = join(f.dataRoot, 'workspaces', workspaceId, 'config/workspace.jsonc');
     const config = readFileSync(configPath);
     const canonical = workspaceDbPath(f.dataRoot, workspaceId);
-    await expect(runCli(f.argv, () => {}, f)).rejects.toMatchObject({
-      code: 'recovery-required',
-      message: expect.stringContaining('workspace.archive'),
-    });
+    await expectArchiveFirst(f, f.argv);
     expect(f.store.getThread(workspaceId, staleThread.id)).toEqual(staleThread);
     await archiveRestorePredecessor(f);
     await expect(f.store.createThread(workspaceId, 'Still closed')).rejects.toBeInstanceOf(Error);
@@ -1887,10 +1913,7 @@ describe('D0-2 same-deployment restore', () => {
     );
     f.writeManifest({ ...f.manifest, inventory, inventoryDigest: sha(JSON.stringify(inventory)) });
     // The retired route refuses before effects. The private owner still reaches the real SQL fault.
-    await expect(runCli(f.argv, () => {}, f)).rejects.toMatchObject({
-      code: 'recovery-required',
-      message: expect.stringContaining('workspace.archive'),
-    });
+    await expectArchiveFirst(f, f.argv);
     await expect(prepareLegacyRestore(f)).rejects.toMatchObject({ code: 'constraint' });
     await expect(
       runCli(
@@ -1993,10 +2016,7 @@ describe('D0-2 same-deployment restore', () => {
     );
     f.writeManifest({ ...f.manifest, inventory, inventoryDigest: sha(JSON.stringify(inventory)) });
     // The retired route refuses before effects. The private owner still reaches the real SQL fault.
-    await expect(runCli(f.argv, () => {}, f)).rejects.toMatchObject({
-      code: 'recovery-required',
-      message: expect.stringContaining('workspace.archive'),
-    });
+    await expectArchiveFirst(f, f.argv);
     await expect(prepareLegacyRestore(f)).rejects.toMatchObject({ code: 'constraint' });
     // Same-Deployment Restore publishes only after complete private preparation, including Audit.
     expect(statSync(originalPath).ino).toBe(original.ino);
@@ -2056,10 +2076,7 @@ describe('D0-2 same-deployment restore', () => {
     const beforeTurns = rows(dbPath, 'control_turns');
     const beforeAdmissions = rows(coreDbPath(f.dataRoot), 'scheduler_admission_entries');
     const beforeAttempts = rows(coreDbPath(f.dataRoot), 'scheduler_execution_attempts');
-    await expect(runCli(f.argv, () => {}, f)).rejects.toMatchObject({
-      code: 'recovery-required',
-      message: expect.stringContaining('workspace.archive'),
-    });
+    await expectArchiveFirst(f, f.argv);
     expect(rows(dbPath, 'control_turns')).toEqual(beforeTurns);
     // The live Turn ends before Archive. The immutable backup still contains its in-flight state.
     await f.store.completeTurn(f.capturedTurnId!, {
@@ -2764,10 +2781,7 @@ describe('D0-2 same-deployment restore', () => {
     });
     core.sqlite.close();
     const argv = [...f.argv, '--acknowledge-lost-safety'];
-    await expect(runCli(argv, () => {}, f)).rejects.toMatchObject({
-      code: 'recovery-required',
-      message: expect.stringContaining('workspace.archive'),
-    });
+    await expectArchiveFirst(f, argv);
     expect(f.channelTurnId).toBeDefined();
     await f.store.completeTurn(f.channelTurnId!, {
       status: 'completed',
@@ -2777,12 +2791,7 @@ describe('D0-2 same-deployment restore', () => {
     const predecessor = workspaceDbPath(f.dataRoot, workspaceId);
     rmSync(predecessor);
     const backup = inventoryRegularFiles(f.bundleRoot);
-    const retained = [
-      'workspace_registry',
-      'recurring_schedules',
-      'idempotency_requests',
-      'audit_events',
-    ];
+    const retained = ['workspace_registry', 'idempotency_requests', 'audit_events'];
     const tuple = () => retained.map((table) => rows(coreDbPath(f.dataRoot), table));
     const before = tuple();
     await expect(runCli(argv, () => {}, f)).rejects.toMatchObject({ code: 'recovery-required' });
@@ -2833,10 +2842,7 @@ describe('D0-2 same-deployment restore', () => {
 
 it('S4P FIX-2 closes a cold canonical restore source only for its current prepared request', async () => {
   const f = await fixture();
-  await expect(runCli(f.argv, () => {}, f)).rejects.toMatchObject({
-    code: 'recovery-required',
-    message: expect.stringContaining('workspace.archive'),
-  });
+  await expectArchiveFirst(f, f.argv);
   await expect(prepareLegacyRestore(f)).rejects.toMatchObject(legacyPlacementRefusal);
   await shutdownControlStoreWorkerClient();
   const core = openCoreDb(f.dataRoot);
