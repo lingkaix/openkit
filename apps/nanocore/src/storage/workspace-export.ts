@@ -115,7 +115,7 @@ export const UNSUPPORTED_WORKSPACE_EXPORT_RECORD_PATHS = [
   'workspace-files/workspace.json',
 ] as const;
 
-/** Workspace SQLite tables whose portable row families are covered by workspace export/import. */
+/** Workspace SQLite tables with a row family in the logical export. */
 export const WORKSPACE_EXPORT_PORTABLE_WORKSPACE_SQLITE_TABLES = [
   'control_workspaces',
   'control_threads',
@@ -138,9 +138,13 @@ export const WORKSPACE_EXPORT_PORTABLE_WORKSPACE_SQLITE_TABLES = [
   'generative_presentations',
   'mcp_tool_schema_snapshots',
   'permission_decisions',
+  'recurring_occurrences',
+  'recurring_schedules',
   'resolved_agent_setups',
   'runtime_evidence',
   'usage_records',
+  'vault_grants',
+  'vault_references',
   'vault_use_records',
   'worker_output_manifests',
   'workspace_apply_plans',
@@ -157,7 +161,7 @@ export const WORKSPACE_EXPORT_PORTABLE_WORKSPACE_SQLITE_TABLES = [
   'workspace_materials',
 ] as const;
 
-/** Workspace SQLite tables intentionally excluded from portable workspace export/import. */
+/** Workspace SQLite tables intentionally excluded from the logical export. */
 export const WORKSPACE_EXPORT_NON_PORTABLE_WORKSPACE_SQLITE_TABLES = [
   {
     table: 'idempotency_requests',
@@ -196,6 +200,18 @@ export const WORKSPACE_EXPORT_NON_PORTABLE_WORKSPACE_SQLITE_TABLES = [
     table: 'control_execution_steps',
     reason:
       'non-portable execution control state; operational backup and MOVE retain Workspace database bytes',
+  },
+  {
+    table: 'lifecycle_original_commits',
+    reason: 'original lifecycle decisions and replay receipts belong to the source Workspace',
+  },
+  {
+    table: 'workspace_invitations',
+    reason: 'invitations address existing accounts on the source deployment',
+  },
+  {
+    table: 'workspace_members',
+    reason: 'membership records bind access to accounts on the source deployment',
   },
   {
     table: 'workspace_work_inputs',
