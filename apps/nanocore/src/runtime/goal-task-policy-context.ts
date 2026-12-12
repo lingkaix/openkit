@@ -38,6 +38,7 @@ import { readProduct } from '../storage/control-store-product-records.js';
 import type { CoreDb, WorkspaceDb } from '../storage/db.js';
 import { findExternalTriggerAdmissionForQueue } from '../storage/external-trigger-admissions.js';
 import { findAcceptedRecurringOccurrenceForQueue } from '../storage/recurring-records.js';
+import { readAdmittedTaskForTurn } from '../storage/workspace-task-native.js';
 import { requireAgentEnvironmentPackageSnapshot } from './aep-snapshot-ledger.js';
 import {
   conversationTaskThreadId,
@@ -403,6 +404,7 @@ export function readGoalTaskPolicyContext(input: {
   readonly store: GoalTaskPolicyReadPort;
   readonly db: WorkspaceDb;
   readonly lineage: SchedulerExecutionLineage;
+  readonly requireActiveTask?: true;
 }): GoalTaskPolicyContext | null {
   const { coreDb, store, db, lineage } = input;
   const unavailable = () =>
@@ -418,6 +420,11 @@ export function readGoalTaskPolicyContext(input: {
     addressedTurn.threadId !== lineage.threadId
   )
     throw unavailable();
+  // The Task can enter K3/K4 while its original Turn remains Running during closeout.
+  if (input.requireActiveTask) {
+    const task = readAdmittedTaskForTurn(db.sqlite, lineage.workspaceId, lineage.turnId);
+    if (task && task.state !== 'Active') throw unavailable();
+  }
   const link = readTaskLink(db, lineage.threadId);
   const original = requiredTaskTurn({ coreDb, db, lineage });
   if (!original) return null;
@@ -434,6 +441,7 @@ export function readGoalTaskPolicyContext(input: {
       !card ||
       card.goalId !== goal.goalId ||
       card.cancelled ||
+      (input.requireActiveTask && (goal.stopping || card.stopping)) ||
       !plan ||
       plan.goalId !== goal.goalId ||
       goal.activePlanVersionId !== plan.planVersionId ||

@@ -5499,6 +5499,7 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
           coreDb: this.coreDb,
           store,
           db,
+          requireActiveTask: true,
           lineage: { ...target, agentSessionId: session.id, packageSnapshotId },
         });
       } finally {
@@ -5578,7 +5579,13 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
         throw stale();
       const db = openAdmittedWorkspaceReadDb(this.coreDb!.dataRoot, target.workspaceId);
       try {
-        readGoalTaskPolicyContext({ coreDb: this.coreDb!, store, db, lineage });
+        readGoalTaskPolicyContext({
+          coreDb: this.coreDb!,
+          store,
+          db,
+          lineage,
+          requireActiveTask: true,
+        });
       } catch (cause) {
         throw new OperationError(
           'steer_target_stale',
