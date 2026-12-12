@@ -2375,6 +2375,7 @@ export interface ControlWorkspaceRestorePublication {
   readonly result: string;
   readonly at: string;
   readonly expiresAt?: string;
+  readonly activeTargetMemberIds?: readonly z.infer<typeof UserIdSchema>[];
 }
 
 /** Raw SQL may not take over the writer's transaction or alter connection admission. */

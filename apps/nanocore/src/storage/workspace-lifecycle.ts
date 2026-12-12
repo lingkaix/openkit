@@ -424,6 +424,9 @@ export async function commitWorkspaceLifecycle(
             actorId: options.actor?.userId ?? null,
             revision: fact.revision,
             generation: fact.generation,
+            ...(options.releaseInventory?.candidate?.activeTargetMemberIds && {
+              activeTargetMemberIds: options.releaseInventory.candidate.activeTargetMemberIds,
+            }),
           }
         : undefined;
     const posting = client.bindWorkspaceLifecycleWrite(

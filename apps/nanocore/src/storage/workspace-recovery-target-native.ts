@@ -17,6 +17,7 @@ import {
 } from '../auth/operation-authorizer.js';
 import {
   admitWorkspaceMemberInWorkspaceDb,
+  closeWorkspaceMembershipReaderHandle,
   readWorkspaceMembershipSnapshotInWorker,
   seedMovedWorkspaceMembershipInDb,
   withWorkspaceMembershipWriteTransaction,
@@ -217,12 +218,19 @@ export function publishWorkspaceW1InDb(
   const next = (generation ?? 0) + 1;
   if (!sqlite.inTransaction || !Number.isSafeInteger(next) || next < 1)
     throw new ControlProductPreconditionError();
-  if (!isCanonicalUserActive(core, ownerId)) throw new ControlProductPreconditionError();
+  closeWorkspaceMembershipReaderHandle(core.dataRoot, workspaceId);
   const nextSnapshot = readWorkspaceMembershipSnapshotInWorker(core.dataRoot, workspaceId, next);
+  closeWorkspaceMembershipReaderHandle(core.dataRoot, workspaceId);
+  const activeMembers = nextSnapshot?.members
+    .filter((member) => member.status === 'active')
+    .map((member) => member.user_id)
+    .sort();
   if (
-    !nextSnapshot?.members.some(
-      (member) => member.user_id === ownerId && member.status === 'active'
-    )
+    !activeMembers?.includes(ownerId) ||
+    activeMembers.some((memberId) => !isCanonicalUserActive(core, memberId)) ||
+    (generation === null &&
+      command === 'workspace.backup-restore' &&
+      !isDeepStrictEqual(activeMembers, input.activeTargetMemberIds))
   ) {
     throw new ControlProductPreconditionError();
   }

@@ -216,7 +216,8 @@ async function placeRestoreCandidate(
   inventory: RestoreInventory,
   candidate: string,
   result: WorkspaceSnapshotReport,
-  currentAuthority: () => void
+  currentAuthority: () => void,
+  activeTargetMemberIds?: string[]
 ): Promise<RestoreInventory> {
   const dataRoot = owner.coreDb.dataRoot;
   const root = join(dataRoot, 'workspaces', owner.workspaceId);
@@ -252,7 +253,12 @@ async function placeRestoreCandidate(
   const predecessor = await captureRestorePredecessor(dataRoot, inventory);
   const proved = RestoreInventorySchema.parse({
     ...inventory,
-    candidate: { result, files, ...(predecessor && { predecessor }) },
+    candidate: {
+      result,
+      files,
+      ...(predecessor && { predecessor }),
+      ...(activeTargetMemberIds && { activeTargetMemberIds }),
+    },
   });
   await recordWorkspaceRestoreCandidate(owner, freeze, proved, currentAuthority);
   for (const { source, destination } of placements) publishCanonicalPath(source, destination, true);
@@ -781,7 +787,13 @@ export async function moveInWorkspaceBackup(input: {
           inventory,
           candidate,
           result,
-          () => undefined
+          () => undefined,
+          [
+            ...new Set([
+              mapping.accountMap.resolvedTargetOwnerId,
+              ...mapping.accountMap.memberMappings.map((pair) => pair.targetAccountId),
+            ]),
+          ].sort()
         );
         const published = await publishRestoreInventory(
           owner,

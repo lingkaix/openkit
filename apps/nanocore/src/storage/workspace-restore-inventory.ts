@@ -1,6 +1,6 @@
 import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { WorkspaceSnapshotReportSchema } from '@openkit/app-api-schemas';
-import { RequestIdSchema, WorkspaceIdSchema } from '@openkit/protocol';
+import { RequestIdSchema, UserIdSchema, WorkspaceIdSchema } from '@openkit/protocol';
 import {
   copyVerifiedFile,
   readCanonicalPathIdentity,
@@ -36,6 +36,7 @@ export const RestoreInventorySchema = z.strictObject({
   candidate: z
     .strictObject({
       result: WorkspaceSnapshotReportSchema,
+      activeTargetMemberIds: z.array(UserIdSchema).optional(),
       predecessor: z
         .strictObject({
           parent: fileIdentity,
