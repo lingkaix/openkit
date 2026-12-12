@@ -472,7 +472,7 @@ describe('runtime config reload API', () => {
     });
   });
 
-  it('keeps the active AgentSession across a live Provider reload', async () => {
+  it('keeps the completed Turn and original launch across a live Provider reload', async () => {
     // The simulated executor records its final through the packaged self-check owner.
     vi.stubEnv('OPENKIT_INTERNAL_SELF_CHECK_EXECUTOR', '1');
     onTestFinished(() => vi.unstubAllEnvs());
@@ -596,13 +596,10 @@ describe('runtime config reload API', () => {
             .get(turn.id)
         ).toEqual({ phase: 'closed' });
       });
-      const sessionsBeforeReload = store.listThreadAgentSessions(
-        'ws_00000000-0000-7000-8000-000000000001',
-        'th_00000000-0000-7000-8000-000000000001'
-      );
-      expect(sessionsBeforeReload).toEqual([
-        expect.objectContaining({ configVersion: 1, stale: false, status: 'idle' }),
-      ]);
+      const beforeReload = store.getTurnById(turn.id);
+      const launch = store.getTurnLineage(beforeReload)?.launchId;
+      expect(launch).toBeTruthy();
+      expect(beforeReload.configVersion).toBe(1);
 
       writeFileSync(
         join(dataRoot, 'config', 'providers', 'agent-openrouter.provider.jsonc'),
@@ -638,14 +635,12 @@ describe('runtime config reload API', () => {
         }),
       });
       const dashboard = await dashboardRes.json();
-      const sessionsAfterReload = store.listThreadAgentSessions(
-        'ws_00000000-0000-7000-8000-000000000001',
-        'th_00000000-0000-7000-8000-000000000001'
-      );
+      const afterReload = store.getTurnById(turn.id);
 
       expect(dashboardRes.status, JSON.stringify(dashboard)).toBe(200);
       expect(JSON.stringify(dashboard)).not.toMatch(/agentSession/i);
-      expect(sessionsAfterReload).toEqual(sessionsBeforeReload);
+      expect(afterReload).toEqual(beforeReload);
+      expect(store.getTurnLineage(afterReload)?.launchId).toBe(launch);
       expect(
         store
           .listThreadTurns(

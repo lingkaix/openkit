@@ -51,10 +51,7 @@ import type { WorkspaceDb } from '../storage/db.js';
 import { type CoreDb, openCoreDb, openWorkspaceDb } from '../storage/db.js';
 import { readDataRootLayoutMarker } from '../storage/fs-layout.js';
 import { applyMigrations } from '../storage/migrate.js';
-import {
-  isCurrentAgentSessionStatus,
-  nativeProductScope,
-} from '../storage/workspace-file-records.js';
+import { nativeProductScope } from '../storage/workspace-file-records.js';
 import { readAdmittedTestNanoHost } from '../test-support/admitted-nanohost.js';
 import {
   createTestAgentSetup,
@@ -375,9 +372,6 @@ describe('SimulatedTurnExecutor', () => {
       expect(storedTurn).toMatchObject({
         agentId: 'agent_codex_host',
         agentProfileId: 'default',
-        agentSessionId: expect.stringMatching(
-          /^as_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/
-        ),
         status: 'completed',
       });
       expect(
@@ -388,13 +382,15 @@ describe('SimulatedTurnExecutor', () => {
           )
           .some((item) => item.turnId === turn.id && item.type === 'user-input-request')
       ).toBe(true);
-      expect(
-        executor.getAgentSession(
-          store,
-          'ws_00000000-0000-7000-8000-000000000001',
-          'th_00000000-0000-7000-8000-000000000001'
-        ).id
-      ).toBe(storedTurn.agentSessionId);
+      expect(storedTurn).not.toHaveProperty('agentSessionId');
+      expect(store.getTurnLineage(storedTurn)?.launchId).toBe(
+        AgentSessionIdSchema.parse(
+          coreDb.sqlite
+            .prepare('SELECT agent_session_id FROM scheduler_execution_attempts WHERE turn_id=?')
+            .pluck()
+            .get(turn.id)
+        )
+      );
 
       expect(
         store
@@ -702,7 +698,7 @@ describe('SimulatedTurnExecutor', () => {
   });
 
   // Two real S39 publication and native execution lifecycles use this local runner budget; product deadlines stay unchanged.
-  it('reuses one compatible current AgentSession across sequential simulator Turns', async () => {
+  it('binds sequential compatible simulator Turns to independent launches and attempts', async () => {
     const coreDb = await createCoreDb(false);
     const store = await createDemoStore({ dataRoot: coreDb.dataRoot });
     recordWorkspaceOwnerMembership({
@@ -772,17 +768,11 @@ describe('SimulatedTurnExecutor', () => {
         ).toEqual({ phase: 'closed' });
       });
       const storedFirstTurn = store.getTurnById(first.turn.id);
-      if (!storedFirstTurn.agentSessionId) {
-        throw new Error('Expected the first simulator Turn and its AgentSession.');
-      }
+      const agentSessionId = AgentSessionIdSchema.parse(
+        store.getTurnLineage(storedFirstTurn)?.launchId
+      );
       expect(storedFirstTurn.status).toBe('completed');
-      const agentSessionId = storedFirstTurn.agentSessionId;
-      expect(store.getAgentSession(agentSessionId).status).toBe('idle');
-      expect(store.getAgentSession(agentSessionId)).toMatchObject({
-        sessionCompatibilityKey: expect.any(String),
-        stale: false,
-        status: 'idle',
-      });
+      expect(storedFirstTurn).not.toHaveProperty('agentSessionId');
 
       const secondResponse = await app.request(
         ...operationRequest(
@@ -814,8 +804,11 @@ describe('SimulatedTurnExecutor', () => {
           'th_00000000-0000-7000-8000-000000000001'
         )
         .find((turn) => turn.id !== first.turn.id && turn.agentId === 'agent_codex_host');
+      const secondId = AgentSessionIdSchema.parse(
+        secondTurn && store.getTurnLineage(secondTurn)?.launchId
+      );
+      expect(secondId).not.toBe(agentSessionId);
       expect.soft(secondTurn).toMatchObject({
-        agentSessionId,
         status: 'completed',
       });
       const leases = coreDb.sqlite
@@ -833,7 +826,13 @@ describe('SimulatedTurnExecutor', () => {
       expect.soft(leases).toHaveLength(2);
       expect
         .soft(new Set(leases.map((lease) => lease.agentSessionId)))
-        .toEqual(new Set([agentSessionId]));
+        .toEqual(new Set([agentSessionId, secondId]));
+      expect(new Map(leases.map((l) => [l.turnId, l.agentSessionId]))).toEqual(
+        new Map([
+          [first.turn.id, agentSessionId],
+          [acceptedSecond.turn.id, secondId],
+        ])
+      );
       expect.soft(new Set(leases.map((lease) => lease.leaseId)).size).toBe(2);
       expect.soft(new Set(leases.map((lease) => lease.turnId)).size).toBe(2);
     } finally {
@@ -842,7 +841,7 @@ describe('SimulatedTurnExecutor', () => {
     }
   }, 60_000);
 
-  it('terminalizes an incompatible idle predecessor before a later Turn starts', async () => {
+  it('keeps the original simulator launch and cleans its backend when the next image changes', async () => {
     const imageRefA = 'openkit/worker-codex:image-a';
     const imageRefB = 'openkit/worker-codex:image-b';
     const coreDb = await createCoreDb(false);
@@ -929,17 +928,11 @@ describe('SimulatedTurnExecutor', () => {
         ).toEqual({ phase: 'closed' });
       });
       const storedFirstTurn = store.getTurnById(first.turn.id);
-      if (!storedFirstTurn.agentSessionId) {
-        throw new Error('Expected the first simulator Turn and its AgentSession.');
-      }
+      const predecessorId = AgentSessionIdSchema.parse(
+        store.getTurnLineage(storedFirstTurn)?.launchId
+      );
       expect(storedFirstTurn.status).toBe('completed');
-      const predecessorId = storedFirstTurn.agentSessionId;
-      expect(store.getAgentSession(predecessorId).status).toBe('idle');
-      expect(store.getAgentSession(predecessorId)).toMatchObject({
-        sessionCompatibilityKey: expect.any(String),
-        stale: false,
-        status: 'idle',
-      });
+      expect(storedFirstTurn).not.toHaveProperty('agentSessionId');
 
       const workspaceDb = openWorkspaceDb(
         coreDb.dataRoot,
@@ -989,32 +982,15 @@ describe('SimulatedTurnExecutor', () => {
             'th_00000000-0000-7000-8000-000000000001'
           )
           .find((turn) => turn.id !== first.turn.id && turn.agentId === 'agent_codex_host');
-        const successorId =
-          secondTurn?.agentSessionId && secondTurn.agentSessionId !== predecessorId
-            ? secondTurn.agentSessionId
-            : undefined;
+        const successorId = AgentSessionIdSchema.parse(
+          secondTurn && store.getTurnLineage(secondTurn)?.launchId
+        );
         expect.soft(secondTurn?.status, JSON.stringify(secondTurn ?? null)).toBe('completed');
         expect.soft(successorId).not.toBe(predecessorId);
 
-        const predecessor = store.getAgentSession(predecessorId);
-        expect
-          .soft(isCurrentAgentSessionStatus(predecessor.status), JSON.stringify(predecessor))
-          .toBe(false);
-
-        const currentSessions = store
-          .listThreadAgentSessions(
-            'ws_00000000-0000-7000-8000-000000000001',
-            'th_00000000-0000-7000-8000-000000000001'
-          )
-          .filter((session) => isCurrentAgentSessionStatus(session.status));
-        expect.soft(currentSessions.map((session) => session.id)).toEqual([successorId]);
-        const successor = successorId ? store.getAgentSession(successorId) : undefined;
-        expect
-          .soft(successor?.sessionCompatibilityKey)
-          .not.toBe(predecessor.sessionCompatibilityKey);
-        expect
-          .soft(successor?.environmentPackageSnapshotId)
-          .not.toBe(predecessor.environmentPackageSnapshotId);
+        expect(store.getTurnLineage(store.getTurnById(first.turn.id))?.launchId).toBe(
+          predecessorId
+        );
 
         const laterSnapshots = listExportableAgentEnvironmentPackageSnapshots(
           workspaceDb,
@@ -1716,7 +1692,7 @@ describe('SimulatedTurnExecutor', () => {
           raisingTurnId: workerTurn.id,
           requestItemId: question.id,
           agentId: workerTurn.agentId,
-          agentSessionId: workerTurn.agentSessionId,
+          agentSessionId: AgentSessionIdSchema.parse(store.getTurnLineage(workerTurn)?.launchId),
         });
       } finally {
         pendingDb.sqlite.close();
@@ -2122,9 +2098,7 @@ describe('SimulatedTurnExecutor', () => {
       triggerActor: firstTurn.triggerActor,
       workspaceRoots: [],
     });
-    const firstSession = store.getAgentSession(
-      AgentSessionIdSchema.parse(store.getTurnById(firstTurn.id).agentSessionId)
-    );
+    expect(store.getTurnLineage(firstTurn)?.launchId).toBe(firstPrepared.agentSessionId);
     const selectedAgentSetup = createTestAgentSetup({
       agentId: 'agent_manifest_selected',
       provider: null,
@@ -2198,27 +2172,14 @@ describe('SimulatedTurnExecutor', () => {
       workspaceRoots: [],
     });
 
-    const selectedSession = store.getAgentSession(
-      AgentSessionIdSchema.parse(store.getTurnById(turn.id).agentSessionId)
-    );
     expect(store.getTurnById(turn.id)).toMatchObject({
       agentId: selectedAgentSetup.manifest.id,
       agentProfileId: 'review',
-      agentSessionId: selectedSession.id,
     });
-    expect(selectedSession.agentId).toBe(selectedAgentSetup.manifest.id);
-    expect(store.getAgentSession(firstSession.id).agentId).toBe('agent_codex_host');
-    expect(store.getTurnById(firstTurn.id).agentSessionId).not.toBe(
-      store.getTurnById(turn.id).agentSessionId
-    );
-
-    expect(
-      executor.getAgentSession(
-        store,
-        'ws_00000000-0000-7000-8000-000000000001',
-        'th_00000000-0000-7000-8000-000000000001'
-      ).id
-    ).toBe(firstSession.id);
+    expect(store.getTurnLineage(turn)?.launchId).toBe(selectedPrepared.agentSessionId);
+    expect(selectedPrepared.agentSessionId).not.toBe(firstPrepared.agentSessionId);
+    expect(store.getTurnById(firstTurn.id).agentId).toBe('agent_codex_host');
+    expect(store.getTurnLineage(firstTurn)?.launchId).toBe(firstPrepared.agentSessionId);
   });
 
   it('fails closed when the resolved agent setup is missing', async () => {
@@ -2253,13 +2214,8 @@ describe('SimulatedTurnExecutor', () => {
         workspaceRoots: [],
       })
     ).rejects.toThrow('Simulator execution requires one resolved agent setup.');
-    expect(store.getTurnById(turn.id).agentSessionId).toBeUndefined();
-    expect(
-      store.listThreadAgentSessions(
-        'ws_00000000-0000-7000-8000-000000000001',
-        'th_00000000-0000-7000-8000-000000000001'
-      )
-    ).toEqual([]);
+    expect(store.getTurnById(turn.id)).not.toHaveProperty('agentSessionId');
+    expect(store.getTurnLineage(turn)?.launchId).toBeNull();
   });
 
   it('commits one ready version-one Artifact with exact turn-output proof', async () => {
@@ -2752,7 +2708,14 @@ describe('SimulatedTurnExecutor', () => {
           )
           .toEqual([]);
         expect
-          .soft(store.listWorkspaceAgentSessions('ws_00000000-0000-7000-8000-000000000001'))
+          .soft(
+            store
+              .listThreadTurns(
+                'ws_00000000-0000-7000-8000-000000000001',
+                'th_00000000-0000-7000-8000-000000000001'
+              )
+              .filter((turn) => store.getTurnLineage(turn)?.launchId)
+          )
           .toEqual([]);
         expect
           .soft(readAdmittedTestNanoHost(coreDb, (sqlite) => listWorkerBackendSessions({ sqlite })))
