@@ -74,6 +74,10 @@ import {
   transitionTestNativeRuntimeTargetFields,
 } from '../test-support/native-environment.js';
 import { TEST_WORKER_RELEASE_IDENTITY } from '../test-support/release-identity.js';
+import {
+  createTestHarnessOnReadySandbox,
+  setTestNanoHostSandboxSlots,
+} from '../test-support/sandbox-volume-fixture.js';
 import { createTestQueueEntry } from '../test-support/scheduler-admissions.js';
 import {
   stockCreateReceipt,
@@ -3227,8 +3231,13 @@ async function bootRefusalFixture() {
     ready: true,
     freshEmpty: true,
   });
+  // Two resident Sandboxes (original + sibling) on this Host.
+  mutateAdmittedTestNanoHost(coreDb, (sqlite) =>
+    setTestNanoHostSandboxSlots(sqlite, target.targetId, 2)
+  );
+  // The Harness writer requires an admitted Ready Sandbox with its attached Volume.
   const createRuntime = (key: string, harness = key) =>
-    harnessRecords.createNanoHostHarnessRuntime(owner, {
+    createTestHarnessOnReadySandbox(coreDb, owner, {
       adapterId: 'codex',
       adapterVersion: 'fixture',
       harnessBindingRef: `harness-binding-${harness}`,
@@ -3358,9 +3367,9 @@ it.each([false, true])(
         if (parentDrained) {
           const blocked = await f.poll();
           expect(blocked.status).toBe(409);
-          expect(blocked.body).toContain(
-            'NanoHost dispatched execution no longer has current resident admission.'
-          );
+          // Frozen T1: the participant-run proof (sandbox-turn-admission.ts) requires an accepting
+          // Sandbox, so a draining resident fails there before the resident-admission read.
+          expect(blocked.body).toContain('Harness carriage lost its original participant run.');
           expect(f.dispatchedCommands).toEqual([]);
         } else {
           expect((await f.dispatch('session.open')).operation).toBe('session.open');
@@ -3487,11 +3496,10 @@ it('keeps a delayed predecessor refusal from draining a same-Epoch replacement',
   let delayed: ReturnType<typeof f.post> | undefined;
   try {
     await f.waitQueued('session.open');
-    const integration = f.integration();
     const predecessor = onNative(f.coreDb, (owner) =>
       getWorkerBackendSession(owner, testEntityId('attempt', 'fault-lease'))
     )!.sandboxBindingRef;
-    const { runtimeId, targetId } = onNative(
+    const { targetId } = onNative(
       f.coreDb,
       ({ sqlite }) =>
         sqlite
@@ -3521,9 +3529,19 @@ it('keeps a delayed predecessor refusal from draining a same-Epoch replacement',
         }),
       ]);
       // The delayed refusal is still inside record(), which throws before any Core post.
-      await harnessRecords.removeNanoHostSandboxRuntimeByBinding(f.nativeOwner, predecessor);
+      // Without stop proof the predecessor release stays incomplete (S12), so it stays resident;
+      // the same-Epoch replacement is a fresh incarnation with its own integration binding.
+      expect(
+        await harnessRecords.removeNanoHostSandboxRuntimeByBinding(f.nativeOwner, predecessor)
+      ).toBe('incomplete');
+      mutateAdmittedTestNanoHost(f.coreDb, (sqlite) =>
+        setTestNanoHostSandboxSlots(sqlite, targetId, 2)
+      );
       const successor = 'sandbox-binding-refusal-successor';
-      await harnessRecords.createNanoHostHarnessRuntime(f.nativeOwner, {
+      const successorIntegration = 'integration-binding-refusal-successor';
+      const successorState = () =>
+        releaseRefusalNativeState({ coreDb: f.coreDb, integration: () => successorIntegration });
+      await createTestHarnessOnReadySandbox(f.coreDb, f.nativeOwner, {
         adapterId: 'codex',
         adapterVersion: 'fixture',
         harnessBindingRef: 'harness-binding-refusal-successor',
@@ -3534,12 +3552,12 @@ it('keeps a delayed predecessor refusal from draining a same-Epoch replacement',
         runtimeTargetId: targetId,
         sandboxBindingRef: successor,
         sandboxCompatibilityKey: DIGEST,
-        sandboxIntegrationBindingRef: integration,
-        sandboxRuntimeId: runtimeId,
+        sandboxIntegrationBindingRef: successorIntegration,
+        sandboxRuntimeId: 'sandbox-refusal-successor',
         timestamp: new Date().toISOString(),
       });
       const accepting = [{ drain: 'accepting', harnessDrain: 'accepting', harnessLife: 'open' }];
-      expect(releaseRefusalNativeState(f)).toEqual(accepting);
+      expect(successorState()).toEqual(accepting);
       // Count committed successor drain writes alongside the reopened state.
       mutateAdmittedTestNanoHost(f.coreDb, (sqlite) => {
         sqlite.exec(`
@@ -3553,7 +3571,7 @@ it('keeps a delayed predecessor refusal from draining a same-Epoch replacement',
       const response = await delayed;
       expect({
         orders: reopenReleaseRefusal(f.coreDb),
-        successor: releaseRefusalNativeState(f),
+        successor: successorState(),
         writes: onNative(f.coreDb, ({ sqlite }) =>
           sqlite.prepare('SELECT binding FROM test_successor_drains').pluck().all()
         ),
@@ -5569,12 +5587,18 @@ describe('S3 Create receipt witnesses: live wire delivery', () => {
           disposition: 'accepted',
           deadline: null,
         });
-        expect(
-          await f.post(s3Paths.receiptsPoll, {
-            schemaVersion: 1,
-            retained: [{ requestId: command.requestId, attemptId: command.leaseId }],
-          })
-        ).toEqual({ status: 204, body: '' });
+        // Frozen L0 saves before ACK: the settled original is durable, so the retained receipt is
+        // acknowledged for Host GC. No recovery query is issued for the live producer.
+        const retainedPoll = await f.post(s3Paths.receiptsPoll, {
+          schemaVersion: 1,
+          retained: [{ requestId: command.requestId, attemptId: command.leaseId }],
+        });
+        expect(retainedPoll.status).toBe(200);
+        expect(JSON.parse(retainedPoll.body)).toEqual({
+          schemaVersion: 1,
+          queries: [],
+          ackRequestIds: [command.requestId],
+        });
         expect(readVolume()).toEqual(attached);
         resumeBridge.resolve();
         await s3CompleteTurn(f);
@@ -5982,7 +6006,9 @@ describe('S3 Create receipt witnesses: live settlement and receipt GC', () => {
           onNative(f.coreDb, (owner) => getWorkerBackendSession(owner, command.leaseId))?.state
         ).not.toBe('cleaned');
         expect(f.dispatchedCommands).toEqual([]);
-        expect((await s3DrainReceipts(f.post, retained)).ackRequestIds).not.toContain(
+        // Frozen L0 saves before ACK: the successor-Epoch outcome is durable before its ACK, and
+        // the Volume hold below does not depend on the Host keeping the receipt.
+        expect((await s3DrainReceipts(f.post, retained)).ackRequestIds).toContain(
           command.requestId
         );
         expect(readVolume()).toMatchObject({
@@ -6010,6 +6036,11 @@ describe('S3 Create receipt witnesses: live settlement and receipt GC', () => {
       try {
         const command = await s3PollCreate(f.post);
         const { storageRef, attachmentGeneration, targets } = command.storage;
+        // SC-36: Create already published the Volume Attached to this Sandbox binding.
+        const attached = onNative(f.coreDb, (owner) =>
+          getWorkerStorageBinding(owner, { storageRef })
+        );
+        expect(attached).toMatchObject({ state: 'attached', attachmentGeneration });
         // The Host observed the last target on a different Volume than Core retained for G.
         const observed: S3CreateCommand = {
           ...command,
@@ -6026,9 +6057,14 @@ describe('S3 Create receipt witnesses: live settlement and receipt GC', () => {
           status: 204,
           body: '',
         });
+        // V3 retains the original lineage; the held Volume is not re-attached.
         expect(
           onNative(f.coreDb, (owner) => getWorkerStorageBinding(owner, { storageRef }))
-        ).toMatchObject({ state: 'unknown', attachmentGeneration, currentSandboxBindingRef: null });
+        ).toMatchObject({
+          state: 'unknown',
+          attachmentGeneration,
+          currentSandboxBindingRef: attached?.currentSandboxBindingRef,
+        });
         expect(requireSchedulerExecutionAttempt(f.coreDb, command.leaseId).disposition).toBe(
           'accepted'
         );
@@ -6105,6 +6141,10 @@ describe('S3 Create receipt witnesses: live settlement and receipt GC', () => {
       try {
         const command = await s3PollCreate(f.post);
         const { storageRef, attachmentGeneration } = command.storage;
+        // SC-36: Create already published the Volume Attached to this Sandbox binding.
+        const attached = onNative(f.coreDb, (owner) =>
+          getWorkerStorageBinding(owner, { storageRef })
+        );
         const failure = s3FailureOutcome('prior_available');
         expect(
           await f.post(s3Paths.createResult, {
@@ -6119,7 +6159,12 @@ describe('S3 Create receipt witnesses: live settlement and receipt GC', () => {
         });
         expect(
           onNative(f.coreDb, (owner) => getWorkerStorageBinding(owner, { storageRef }))
-        ).toMatchObject({ state: 'unknown', attachmentGeneration, currentSandboxBindingRef: null });
+        ).toMatchObject({
+          state: 'unknown',
+          attachmentGeneration,
+          // V3 retains the original lineage.
+          currentSandboxBindingRef: attached?.currentSandboxBindingRef,
+        });
       } finally {
         await s3Close(f);
       }
@@ -6175,7 +6220,9 @@ describe('S3 Create receipt witnesses: live settlement and receipt GC', () => {
         expect(
           onNative(f.coreDb, (owner) => getWorkerStorageBinding(owner, { storageRef }))
         ).toMatchObject({
-          state: evidence === 'matching' ? 'idle' : 'unknown',
+          // Matching proof: no loss; the Volume stays the writer hold of the Stopping Sandbox until
+          // its stop proof (V2 needs Sandbox Stopped). A mismatched proof holds it unknown.
+          state: evidence === 'matching' ? 'attached' : 'unknown',
           attachmentGeneration,
           targets: expect.arrayContaining([{ ...retainedInactiveVolume, active: false }]),
         });
