@@ -1,10 +1,12 @@
-import type { WorkspaceDb } from '../storage/db.js';
+import type { FsStore } from '../lib/store.js';
+import { openWorkspaceDb, type WorkspaceDb } from '../storage/db.js';
 import {
   admitTurnWithThreadBindingInTransaction,
   recordSandboxTurnSessionReport,
   transitionTurnLifecycleInTransaction,
 } from '../storage/work-lifecycle-native.js';
 import { readQueuedSandboxTurn } from '../storage/work-turn-admission-read.js';
+import { testEntityId } from './entity-ids.js';
 
 /** Exercises the real T1 and conditional report owners after a synthetic Native reservation. */
 export function admitTestThreadRun(
@@ -74,4 +76,33 @@ export function admitTestThreadRun(
       });
     },
   };
+}
+
+/** Admit a queued Workspace Turn through T1 for tests that need launch history without a live host. */
+export function admitTestWorkerTurn(
+  store: FsStore,
+  turn: Pick<ReturnType<FsStore['getTurnById']>, 'owner' | 'id' | 'threadId'>,
+  launchId: string,
+  options: Partial<Parameters<typeof admitTestThreadRun>[4]> = {}
+) {
+  const root = store.getDataRoot();
+  if (!root || turn.owner.kind !== 'workspace')
+    throw new Error('Worker launch requires a persisted Workspace Turn.');
+  const db = openWorkspaceDb(root, turn.owner.workspaceId);
+  try {
+    db.sqlite.transaction(() =>
+      admitTestThreadRun(db, turn.threadId, turn.id, launchId, {
+        attemptId: options.attemptId ?? testEntityId('attempt', turn.id),
+        environmentPackageSnapshotId: options.environmentPackageSnapshotId ?? `aepsnap_${turn.id}`,
+        retainedStorage: options.retainedStorage ?? {
+          storageRef: testEntityId('wst', turn.id),
+          workSlotRef: 'fixture',
+          attachmentGeneration: 1,
+        },
+      })
+    )();
+  } finally {
+    db.sqlite.close();
+  }
+  return store.getTurnById(turn.id);
 }

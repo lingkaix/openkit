@@ -30,8 +30,9 @@ import {
 } from '../test-support/knowledge-proposal-authority.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
 import { createTestStore } from '../test-support/store.js';
-import { captureWorkspaceSourceFixture } from '../test-support/workspace-source.js';
+import { admitTestWorkerTurn } from '../test-support/thread-session-report.js';
 import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
+import { captureWorkspaceSourceFixture } from '../test-support/workspace-source.js';
 import {
   prepareWorkspaceKnowledgeSelection,
   readControlKnowledgeProposal,
@@ -40,6 +41,7 @@ import { shutdownControlStoreWorkerClient } from './control-store-worker-client.
 import { openCoreDb, openWorkspaceDb } from './db.js';
 import { workspaceDbPath } from './fs-layout.js';
 import { applyMigrations } from './migrate.js';
+import { readTurnSandboxRun } from './turn-launch-records.js';
 
 const TIMESTAMP = '2026-07-12T00:00:00.000Z';
 const PROPOSAL_REQUEST_ID = '00000000-0000-4000-8000-000000000117';
@@ -471,67 +473,49 @@ describe('workspace canonical record schemas', () => {
     }
   );
 
-  it.each(['environmentPackageSnapshotId', 'sessionCompatibilityKey', 'policySnapshotId'])(
-    'rejects an AgentSession missing required %s',
+  it.each(['packageSnapshotId', 'launchId', 'retainedStorage'] as const)(
+    'requires %s on the original T1 launch',
     async (field) => {
-      const { dataRoot, store, workspace, thread } = await createCanonicalRecordFixture();
-      const session = await store.createAgentSession({
-        id: 'as_00000000-0000-78b0-aef0-27ad15cf38f1',
-        agentId: 'agent_codex_host',
-        workspaceId: workspace.id,
-        threadId: thread.id,
-        status: 'busy',
-        message: null,
-        createdAt: TIMESTAMP,
-        updatedAt: TIMESTAMP,
+      const { dataRoot, store, workspace } = await createCanonicalRecordFixture();
+      const thread = await store.createThread(workspace.id, 'Launched Worker');
+      const queued = await store.createTurn(
+        workspace.id,
+        thread.id,
+        'Launch',
+        { kind: 'user', id: 'usr_00000000-0000-7000-8000-000000000001' },
+        null,
+        { status: 'pending', executorKind: 'worker', agentId: 'agent_codex_host' }
+      );
+      const launchId = testEntityId('as', queued.id);
+      const packageSnapshotId = 'aepsnap_selected';
+      admitTestWorkerTurn(store, queued, launchId, {
+        environmentPackageSnapshotId: packageSnapshotId,
       });
       await shutdownControlStoreWorkerClient();
       const db = openWorkspaceDb(dataRoot, workspace.id);
       try {
-        const row = db.sqlite
-          .prepare('SELECT record_json FROM control_agent_sessions WHERE id=?')
-          .get(session.id) as { record_json: string };
-        const record = JSON.parse(row.record_json) as Record<string, unknown>;
-        delete record[field];
-        db.sqlite
-          .prepare('UPDATE control_agent_sessions SET record_json=? WHERE id=?')
-          .run(JSON.stringify(record), session.id);
+        const read = () =>
+          readTurnSandboxRun(db.sqlite, {
+            workspaceId: workspace.id,
+            threadId: thread.id,
+            turnId: queued.id,
+          })?.launch;
+        expect(read()).toEqual({
+          launchId,
+          packageSnapshotId,
+          retainedStorage: expect.objectContaining({ attachmentGeneration: 1 }),
+        });
+        expect(
+          db.sqlite
+            .prepare(
+              "UPDATE lifecycle_original_commits SET intent_json=json_remove(intent_json,?) WHERE edge_id='T1' AND request_id=?"
+            )
+            .run(`$.launch.${field}`, queued.id).changes
+        ).toBe(1);
+        expect(read).toThrow();
       } finally {
         db.sqlite.close();
       }
-
-      await expectLocalWorkspaceRefusal(dataRoot, workspace.id);
     }
   );
-
-  it('stores only a scalar environment package snapshot reference in an AgentSession', async () => {
-    const { dataRoot, store, workspace, thread } = await createCanonicalRecordFixture();
-    const session = await store.createAgentSession({
-      id: 'as_00000000-0000-7262-a704-19543c73f9a3',
-      agentId: 'agent_codex_host',
-      workspaceId: workspace.id,
-      threadId: thread.id,
-      status: 'busy',
-      message: null,
-      createdAt: TIMESTAMP,
-      updatedAt: TIMESTAMP,
-    });
-    const db = openWorkspaceDb(dataRoot, workspace.id);
-    let record: Record<string, unknown>;
-    try {
-      const row = db.sqlite
-        .prepare('SELECT record_json FROM control_agent_sessions WHERE id=?')
-        .get(session.id) as { record_json: string };
-      record = JSON.parse(row.record_json);
-    } finally {
-      db.sqlite.close();
-    }
-
-    expect(record).toMatchObject({
-      environmentPackageSnapshotId: null,
-      policySnapshotId: null,
-      sessionCompatibilityKey: null,
-    });
-    expect(record).not.toHaveProperty('environmentPackageSnapshot');
-  });
 });

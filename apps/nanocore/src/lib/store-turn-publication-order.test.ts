@@ -29,6 +29,8 @@ import { ensureLocalUser } from '../test-support/local-user.js';
 import { admitTestNativeEnvironmentForRoot } from '../test-support/native-environment.js';
 import { resolveAgentEnvironmentPackage } from '../test-support/prepared-agent-environment.js';
 import { createTestStore } from '../test-support/store.js';
+import { admitTestWorkerTurn } from '../test-support/thread-session-report.js';
+import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import { FsStore } from './store.js';
 
 // Independent trusted-producer token; old createItem accepts the extra runtime argument without this feature.
@@ -160,38 +162,32 @@ async function fixture(admitArtifactEnvironment = false) {
     knowledgeBaseId: allocateEntityId('kb'),
   });
   const workspace = await store.createWorkspace('Turn producer order');
+  recordWorkspaceOwnerMembership({ coreDb, workspaceId: workspace.id, ownerUserId: actor.id });
   const thread = await store.createThread(workspace.id, 'Producing Thread');
-  const turn = await store.createTurn(workspace.id, thread.id, 'Produce reports', actor);
+  const agentSetup = createTestAgentSetup();
+  const queued = await store.createTurn(workspace.id, thread.id, 'Produce reports', actor, null, {
+    status: 'pending',
+    executorKind: 'worker',
+    agentId: agentSetup.manifest.id,
+  });
   const peerThread = await store.createThread(workspace.id, 'Independent Thread');
   const peer = await store.createTurn(workspace.id, peerThread.id, 'Independent work', actor);
-  const agentSetup = createTestAgentSetup();
   if (admitArtifactEnvironment)
     await admitTestNativeEnvironmentForRoot(coreDb, agentSetup.manifest);
   const environmentPackage = await resolveAgentEnvironmentPackage({
     coreDb,
     agentSetup,
     agentSessionId: allocateEntityId('as'),
-    triggerActor: turn.triggerActor,
+    triggerActor: queued.triggerActor,
     backend: { kind: 'openshell' },
-    createdAt: turn.startedAt!,
+    createdAt: new Date().toISOString(),
     requestId: randomUUID(),
-    turn,
+    turn: queued,
     workspaceCwd: '/workspace/output',
     workspaceRoots: [],
   });
-  await store.createAgentSession({
-    id: environmentPackage.scope.agentSessionId,
-    workspaceId: workspace.id,
-    threadId: thread.id,
-    agentId: environmentPackage.agent.agentId,
-    status: 'ready',
-    message: null,
-    createdAt: turn.startedAt!,
-    updatedAt: turn.startedAt!,
-  });
-  await store.updateTurn(turn.id, {
-    agentId: environmentPackage.agent.agentId,
-    agentSessionId: environmentPackage.scope.agentSessionId,
+  const turn = admitTestWorkerTurn(store, queued, environmentPackage.scope.agentSessionId, {
+    environmentPackageSnapshotId: environmentPackage.snapshotId,
   });
   const workspaceDb = openWorkspaceDb(root, workspace.id);
   databases.push(workspaceDb);
@@ -599,7 +595,7 @@ describe('Store same-Turn publication order through the real native worker', () 
     const scope = nativeProductScope(f.root, f.peer.owner);
     const current = readNativeProduct(scope, 'turn', f.peer.id);
     const description = { annotation: 'retained' };
-    expect(f.peer.agentSessionId ?? null).toBeNull();
+    expect(f.store.getTurnLineage(f.peer)?.launchId).toBeNull();
     expect(current).toBeDefined();
     await getControlStoreWorkerClient().products(`workspace:${scope.path}`, {
       products: [
