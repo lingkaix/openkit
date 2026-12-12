@@ -248,7 +248,6 @@ import {
   nanoHostWorkerLineage,
 } from '../storage/nanohost-worker-binding.js';
 import {
-  StoredAgentSessionV1Schema,
 } from '../storage/retained-work-metadata-v1.js';
 import {
   CoreSchedulerInput,
@@ -23994,16 +23993,16 @@ describe('retired Workspace resident isolation', () => {
     'missing-package',
     'conflicting-package',
     'conflicting-recorded-work-slot',
-    'retained-v1',
-    'retained-v1-delete-failed',
-    'retained-v1-missing-proof',
-    'retained-v1-corrupt-proof',
-    'retained-v1-unknown-required-feature',
-    'retained-v1-conflicting-digest',
-    'retained-v1-conflicting-snapshot',
-    'retained-v1-conflicting-storage',
-    'retained-v1-conflicting-generation',
-    'retained-v1-conflicting-work-slot',
+    'without-projection',
+    'without-projection-delete-failed',
+    'without-projection-missing-proof',
+    'without-projection-corrupt-proof',
+    'without-projection-unknown-required-feature',
+    'without-projection-conflicting-digest',
+    'without-projection-conflicting-snapshot',
+    'without-projection-conflicting-storage',
+    'without-projection-conflicting-generation',
+    'without-projection-conflicting-work-slot',
   ] as const)(
     'preserves native proof and retained storage during same-epoch retirement: %s',
     async (proof) => {
@@ -24013,13 +24012,11 @@ describe('retired Workspace resident isolation', () => {
       );
       const { getWorkspaceRegistryLifecycleFact, retireQuarantinedWorkspaceRegistry } =
         await import('../workspace-sharing.js');
-      const retainedOnly = proof.startsWith('retained-v1');
-      const accepted = proof === 'accepted' || proof === 'retained-v1';
-      const deleteFailed = proof === 'delete-failed' || proof === 'retained-v1-delete-failed';
+      const retainedOnly = proof.startsWith('without-projection');
+      const accepted = proof === 'accepted' || proof === 'without-projection';
+      const deleteFailed = proof === 'delete-failed' || proof === 'without-projection-delete-failed';
       const savedRetirement = requireRetirementCheckpoint();
-      const coreDb = openClonedFactoryCoreDb(
-        proof === 'retained-v1' ? savedRetirement.retainedRoot : savedRetirement.acceptedRoot
-      );
+      const coreDb = openClonedFactoryCoreDb(savedRetirement.acceptedRoot);
       const dataRoot = coreDb.dataRoot;
       const ownerUserId = ensureLocalUser(coreDb);
       let store = new FsStore({ dataRoot });
@@ -24075,9 +24072,9 @@ describe('retired Workspace resident isolation', () => {
         const first = savedRetirement.first;
         const resident = { pkg: savedRetirement.pkg, cleanup: async () => undefined };
         joins.push(resident.cleanup);
-        const original = store.getAgentSession(first.agentSessionId);
+        const original = threadProof(coreDb, first.entry)!;
         expect(original).toMatchObject({
-          status: 'idle',
+          launchId:first.agentSessionId, turnId:first.entry.turnId,
           nativeHandleDigest: 'a'.repeat(64),
           retainedStorage: expect.any(Object),
         });
@@ -24176,7 +24173,7 @@ describe('retired Workspace resident isolation', () => {
           'workspaces',
           retiredWorkspaceId,
           'runtime/agent-sessions',
-          original.id,
+          original.launchId,
           'aep-snapshots',
           `${resident.pkg.snapshotId}.json`
         );
@@ -24212,7 +24209,7 @@ describe('retired Workspace resident isolation', () => {
               'UPDATE worker_storage_contributors SET thread_id = ? WHERE contributor_ref = ? AND storage_ref = ? AND attachment_generation = ?'
             )
             .run(
-              original.threadId,
+              first.entry.threadId,
               alternateContributorRef!,
               original.retainedStorage!.storageRef,
               original.retainedStorage!.attachmentGeneration
@@ -24220,16 +24217,19 @@ describe('retired Workspace resident isolation', () => {
           expect(contributorChanged.changes).toBe(1);
           const damaged = openWorkspaceDb(dataRoot, retiredWorkspaceId);
           try {
-            const changed = damaged.sqlite
-              .prepare(
-                "UPDATE control_agent_sessions SET record_json = json_set(record_json, '$.retainedStorage.workSlotRef', ?) WHERE id = ?"
-              )
-              .run(alternateWorkSlotRef!, original.id);
-            expect(changed.changes).toBe(1);
+            for (const [state, path] of [
+              ['Running', '$.launch.retainedStorage.workSlotRef'],
+              ['SessionReported', '$.retainedStorage.workSlotRef'],
+            ] as const) {
+              expect(damaged.sqlite.prepare(`UPDATE lifecycle_original_commits
+                SET intent_json=json_set(intent_json, ?, ?)
+                WHERE object_name='Turn' AND request_id=? AND committed_state=?`)
+                .run(path, alternateWorkSlotRef!, first.entry.turnId, state).changes).toBe(1);
+            }
           } finally {
             damaged.sqlite.close();
           }
-          const corruptedSession = store.getAgentSession(original.id);
+          const corruptedSession = threadProof(coreDb, first.entry)!;
           expect(corruptedSession.retainedStorage).toEqual({
             ...original.retainedStorage,
             workSlotRef: alternateWorkSlotRef,
@@ -24241,8 +24241,8 @@ describe('retired Workspace resident isolation', () => {
               contributorRef: alternateContributorRef,
               responsibleUserId: ownerUserId,
               storageRef: corruptedSession.retainedStorage!.storageRef,
-              threadId: corruptedSession.threadId,
-              workspaceId: corruptedSession.workspaceId,
+              threadId: first.entry.threadId,
+              workspaceId: first.entry.workspaceId,
               workSlotRef: corruptedSession.retainedStorage!.workSlotRef,
             })
           );
@@ -24256,60 +24256,56 @@ describe('retired Workspace resident isolation', () => {
             outside
           );
         }
-        const recordedBeforeRetirement = store.getAgentSession(original.id);
-        const sessionPath = join(dirname(snapshotPath), '..', 'session.json');
-        if (retainedOnly) {
-          // DIAG-444A2: model pre-native retained data only after real owners accept the ready proof.
-          // Preserve the original V1 payload; older attachment metadata has no historical generation.
-          const retained = StoredAgentSessionV1Schema.parse({
-            ...original,
-            schemaVersion: 1,
-            retainedStorage: {
-              storageRef: original.retainedStorage!.storageRef,
-              workSlotRef: original.retainedStorage!.workSlotRef,
-            },
-          });
-          if (proof === 'retained-v1-conflicting-digest')
-            retained.nativeHandleDigest = 'b'.repeat(64);
-          if (proof === 'retained-v1-conflicting-snapshot')
-            retained.environmentPackageSnapshotId = 'conflicting-original-snapshot';
-          if (proof === 'retained-v1-conflicting-storage')
-            retained.retainedStorage!.storageRef = testEntityId(
-              'wst',
-              'unrelated_retirement_storage'
-            );
-          if (proof === 'retained-v1-conflicting-generation')
-            retained.retainedStorage!.attachmentGeneration =
-              original.retainedStorage!.attachmentGeneration! + 1;
-          if (proof === 'retained-v1-conflicting-work-slot')
-            retained.retainedStorage!.workSlotRef = 'unrelated-retirement-slot';
-          if (proof !== 'retained-v1-missing-proof')
-            writeFileSync(
-              sessionPath,
-              proof === 'retained-v1-corrupt-proof'
-                ? '{'
-                : JSON.stringify(
-                    // Contract Evolution: required semantics must be checked before normalization.
-                    proof === 'retained-v1-unknown-required-feature'
-                      ? { ...retained, requiredFeatures: ['unsupported-cleanup-semantics'] }
-                      : retained
-                  )
-            );
+        const reportKey = `turn-session-report:${first.attemptId}`;
+        const readReport = (sqlite: typeof coreDb.sqlite) =>
+          sqlite.prepare("SELECT intent_json FROM lifecycle_original_commits WHERE original_key=?")
+            .pluck().get(reportKey) as string;
+        if (proof === 'without-projection-unknown-required-feature') {
+          const retained = JSON.parse(acceptedBytes.toString('utf8'));
+          retained.requiredFeatures = ['unsupported-cleanup-semantics'];
+          writeFileSync(snapshotPath, JSON.stringify(retained));
         }
-        const sessionBytes = existsSync(sessionPath) ? readFileSync(sessionPath) : null;
+        let recorded: string;
+        const before = openWorkspaceReadDb(dataRoot,retiredWorkspaceId);
+        try {
+          recorded = readReport(before.sqlite);
+          expect(JSON.parse(recorded)).toMatchObject({
+            turnId:first.entry.turnId, launchId:original.launchId, packageSnapshotId:original.packageSnapshotId,
+            sessionRef:`sha256:${original.nativeHandleDigest}`, retainedStorage:threadProof(coreDb, first.entry)!.retainedStorage,
+          });
+        } finally { before.sqlite.close(); }
         const retainedBytes = existsSync(snapshotPath) ? readFileSync(snapshotPath) : null;
         if (retainedOnly) {
           for (const join of joins.splice(0)) await join();
           await native.restore();
           await shutdownControlStoreWorkerClient();
-          // Named downgrade fault: the diagnosed owner has neither native projection after restart.
+          // Simulate a quarantined Workspace without product projections. Keep the exact T1.
           const historical = openWorkspaceDb(dataRoot, retiredWorkspaceId);
           try {
+            const report = JSON.parse(recorded);
+            switch (proof) {
+              case 'without-projection-missing-proof': delete report.nativeReceipt; break;
+              case 'without-projection-corrupt-proof': report.sessionRef = 'invalid'; break;
+              case 'without-projection-conflicting-digest': report.sessionRef = `sha256:${'b'.repeat(64)}`; break;
+              case 'without-projection-conflicting-snapshot': report.packageSnapshotId += '_other'; break;
+              case 'without-projection-conflicting-storage':
+                report.retainedStorage.storageRef = testEntityId('wst','unrelated_retirement_storage');
+                break;
+              case 'without-projection-conflicting-generation': report.retainedStorage.attachmentGeneration++; break;
+              case 'without-projection-conflicting-work-slot': report.retainedStorage.workSlotRef = 'unrelated-retirement-slot'; break;
+            }
+            if (!(accepted || deleteFailed || proof === 'without-projection-unknown-required-feature')) {
+              const damaged = JSON.stringify(report);
+              expect(damaged).not.toBe(recorded);
+              expect(historical.sqlite.prepare('UPDATE lifecycle_original_commits SET intent_json=? WHERE original_key=? AND intent_json=?')
+                .run(damaged, reportKey, recorded).changes).toBe(1);
+              recorded = damaged;
+              expect(() => threadProof(coreDb,first.entry)).toThrow();
+            }
             // Clear dependent native projections in FK order; original AEP and Core lineage stay intact.
             historical.sqlite.exec(`DELETE FROM control_work_observations;
             DELETE FROM control_product_entries;
             DELETE FROM control_turns;
-            DELETE FROM control_agent_sessions;
             DELETE FROM control_threads;
             DELETE FROM control_workspaces;`);
             expect(historical.sqlite.pragma('foreign_keys', { simple: true })).toBe(1);
@@ -24318,7 +24314,7 @@ describe('retired Workspace resident isolation', () => {
               []
             );
             expect(
-              historical.sqlite.prepare('SELECT id FROM control_agent_sessions').all()
+              historical.sqlite.prepare('SELECT id FROM control_turns').all()
             ).toEqual([]);
           } finally {
             historical.sqlite.close();
@@ -24400,7 +24396,7 @@ describe('retired Workspace resident isolation', () => {
         try {
           if (
             retainedOnly &&
-            (accepted || deleteFailed || proof === 'retained-v1-unknown-required-feature')
+            (accepted || deleteFailed || proof === 'without-projection-unknown-required-feature')
           ) {
             const backend = (native.runtime.turnExecutor as WorkerGovernanceTurnExecutor)
               .executionBackend!;
@@ -24423,7 +24419,7 @@ describe('retired Workspace resident isolation', () => {
               storageBefore
             );
             expect(readAdmittedTestNanoHost(coreDb, (sqlite) => getWorkerBackendSession({ sqlite }, first.attemptId))).toEqual(anchorBefore);
-            expect(recorder.mock.calls.some(([, id]) => id === original.id)).toBe(false);
+            expect(recorder.mock.calls.some(([, id]) => id === original.launchId)).toBe(false);
           }
           if (accepted) {
             // The saved resident is not in this process table, so the successor Turn does not start
@@ -24463,12 +24459,12 @@ describe('retired Workspace resident isolation', () => {
             ).toEqual(storageBefore);
             expect(newCommands.some((command) => command.operation === 'turn.start')).toBe(false);
           }
-          expect(recorder.mock.calls.some(([, id]) => id === original.id)).toBe(false);
+          expect(recorder.mock.calls.some(([, id]) => id === original.launchId)).toBe(false);
           expect(
             newCommands.some(
               (command) =>
                 ['session.open', 'turn.start'].includes(command.operation) &&
-                command.body.agentSessionId === original.id
+                command.body.agentSessionId === original.launchId
             )
           ).toBe(false);
           // Read-only owner observation proves retained native provenance; it grants no executable admission.
@@ -24480,20 +24476,9 @@ describe('retired Workspace resident isolation', () => {
             if (retainedOnly) {
               // Cleanup-only reads must not resurrect native or executable authority.
               expect(retainedReader.get('workspace', retiredWorkspaceId)).toBeUndefined();
-              expect(retainedReader.get('agent-session', original.id)).toBeUndefined();
-            } else if (proof === 'conflicting-recorded-work-slot') {
-              expect(retainedReader.get('agent-session', original.id)!.record).toMatchObject({
-                nativeHandleDigest: original.nativeHandleDigest,
-                retainedStorage: recordedBeforeRetirement.retainedStorage,
-                environmentPackageSnapshotId: original.environmentPackageSnapshotId,
-              });
-            } else {
-              expect(retainedReader.get('agent-session', original.id)!.record).toMatchObject({
-                nativeHandleDigest: original.nativeHandleDigest,
-                retainedStorage: original.retainedStorage,
-                environmentPackageSnapshotId: original.environmentPackageSnapshotId,
-              });
+              expect(retainedReader.get('turn', first.entry.turnId)).toBeUndefined();
             }
+            expect(readReport(retainedReader.sqlite)).toEqual(recorded);
           } finally {
             retainedReader.close();
           }
@@ -24507,7 +24492,6 @@ describe('retired Workspace resident isolation', () => {
           expect(existsSync(snapshotPath) ? readFileSync(snapshotPath) : null).toEqual(
             retainedBytes
           );
-          expect(existsSync(sessionPath) ? readFileSync(sessionPath) : null).toEqual(sessionBytes);
         } finally {
           observe.mockRestore();
           physicalPeer.mockRestore();
@@ -24546,7 +24530,6 @@ type OrdinaryProofTemplate = {
 
 type RetirementCheckpoint = {
   acceptedRoot: string;
-  retainedRoot: string;
   healthyWorkspaceId: string;
   healthyThreadId: string;
   first: {
@@ -24746,45 +24729,20 @@ async function buildRetirementCheckpoint(): Promise<RetirementCheckpoint> {
     candidateAgentSessionId: agentSessionId,
   });
   await admitted.complete();
-  const session = store.getAgentSession(agentSessionId);
-  expect(session).toMatchObject({
-    status: 'idle',
-    nativeHandleDigest: 'a'.repeat(64),
-    retainedStorage: expect.any(Object),
+  expect(threadProof(coreDb,entry)).toMatchObject({
+    launchId:agentSessionId, turnId:entry.turnId, nativeHandleDigest:'a'.repeat(64), retainedStorage:expect.any(Object),
   });
+  expect(observeResidentWorker(coreDb,entry)).toMatchObject({id:agentSessionId, occupiedTurnId:null});
   const effects = JSON.parse(
     JSON.stringify(native.outside.effects)
   ) as NanoHostSessionEffectRequest[];
   const acceptedRoot = captureFactoryRoot(coreDb, [retiredWorkspaceId, healthy.id]);
-  const retainedRoot = cloneFactoryDataRoot(acceptedRoot);
-  extraCheckpointRoots.push(retainedRoot);
-  writeFileSync(
-    join(
-      retainedRoot,
-      'workspaces',
-      retiredWorkspaceId,
-      'runtime/agent-sessions',
-      agentSessionId,
-      'session.json'
-    ),
-    JSON.stringify(
-      StoredAgentSessionV1Schema.parse({
-        ...session,
-        schemaVersion: 1,
-        retainedStorage: {
-          storageRef: session.retainedStorage!.storageRef,
-          workSlotRef: session.retainedStorage!.workSlotRef,
-        },
-      })
-    )
-  );
   await admitted.cleanup();
   await native.restore();
   await shutdownControlStoreWorkerClient();
   coreDb.sqlite.close();
   return {
     acceptedRoot,
-    retainedRoot,
     healthyWorkspaceId: healthy.id,
     healthyThreadId: healthyThread.id,
     first: { entry, attemptId, agentSessionId, candidateAgentSessionId: agentSessionId },
