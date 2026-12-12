@@ -87,6 +87,7 @@ import { createNativeTaskAdmissionFixture } from '../test-support/native-task-ad
 import { operationRequest } from '../test-support/operation-request.js';
 import { createTestQueueEntry } from '../test-support/scheduler-admissions.js';
 import { closeTestCoreDb, createTestCoreDb, createTestWorkspaceDb } from '../test-support/store.js';
+import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import {
   createVaultGrant,
   getVaultGrant,
@@ -99,7 +100,6 @@ import { createVaultUnlockState } from '../vault/vault-unlock-state.js';
 import { listVaultUseRecords } from '../vault/vault-use-records.js';
 import { listVaultInjectionPlans } from '../vault-injection-plans.js';
 import * as receipts from '../vault-injection-receipts.js';
-import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import { readRuntimeCleanupView } from './administrator-cleanup-view.js';
 import {
   type ResolvedAgentEnvironmentRuntimeFileCredential,
@@ -260,11 +260,13 @@ async function fixture(
               requestId,
               null,
             ]),
+            status: 'pending',
+            agentId: 'agent_codex_host',
+            executorKind: 'worker',
             triggerSource: { kind: 'user-input', summary: 'Direct Worker input.' },
           }
         ),
     });
-    await store.updateTurn(turn.id, { agentId: 'agent_codex_host' });
     entry = await createTestQueueEntry(coreDb, {
       backendId: 'nanohost',
       queueEntryId: `queue:${turn.id}`,
