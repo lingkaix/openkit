@@ -1,11 +1,7 @@
 import { isDeepStrictEqual } from 'node:util';
-import {
-  LIFECYCLE_EDGE_CONTRACTS,
-  verifyLifecycleGate,
-  verifyObjectFactGate,
-} from '@openkit/protocol';
+import { verifyLifecycleGate, verifyObjectFactGate } from '@openkit/protocol';
 import type Database from 'better-sqlite3';
-import { eq, sql } from 'drizzle-orm';
+import { and, eq, sql } from 'drizzle-orm';
 import { drizzle } from 'drizzle-orm/better-sqlite3';
 import {
   commitInSingleFileTransaction,
@@ -13,6 +9,7 @@ import {
   recordDurableOriginalCommitInTransaction,
 } from './lifecycle-commit-p03.js';
 import { retainedItemState } from './retained-work-items-v1.js';
+import { turnRowJson } from './retained-work-metadata-v1.js';
 import type { SandboxTurnAdmission } from './sandbox-turn-admission-codecs.js';
 import { goals } from './schema/goals.js';
 import { controlThreads, controlTurns } from './schema/work-product.js';
@@ -24,9 +21,7 @@ import {
   consumeTaskRetirement,
   isOpenWorkItemStatus,
   parseRecordObject,
-  readTurnFrozenState,
   selectWorkTurnEdge,
-  toTurnDbStatus,
   transitionTurnLifecycleInTransaction,
 } from './work-turn-transition-native.js';
 import { commitWorkspaceAgentBootstrap } from './workspace-agent-bootstrap.js';
@@ -135,7 +130,7 @@ export function admitTurnWithThreadBindingInTransaction(
       }
       const threadRecord = parseRecordObject(thread.recordJson);
       const binding = (threadRecord.threadBinding ?? null) as ThreadBindingFact | null;
-      if (turn.status !== 'pending') {
+      if (turn.status !== 'Queued') {
         throw new Error(`Turn T1 requires Queued (pending) state; observed ${turn.status}.`);
       }
       const agent = retainedTurnAgent(db, parseRecordObject(turn.recordJson));
@@ -212,13 +207,9 @@ export function admitTurnWithThreadBindingInTransaction(
         }
       }
       // G2: enforce unique resident harness claim per Thread/session across a reservation batch.
-      const competing = db
-        .prepare(
-          `SELECT id FROM control_turns
-           WHERE thread_id = ? AND id <> ? AND status = 'running'
-           LIMIT 1`
-        )
-        .get(input.threadId, input.turnId) as { readonly id: string } | undefined;
+      const competing = drizzle(db).get(sql`SELECT id FROM control_turns
+        WHERE thread_id = ${input.threadId} AND id <> ${input.turnId}
+          AND status IN ('Queued','Running','Waiting','Cancelling') LIMIT 1`);
       if (competing) {
         throw new Error('G2: competing active Turn exists on Thread.');
       }
@@ -267,28 +258,26 @@ export function admitTurnWithThreadBindingInTransaction(
       const retained = parseRecordObject(turn.recordJson);
       if (retained.agentScope === undefined) delete turnRecord.agentScope;
       else turnRecord.agentScope = retained.agentScope;
-      turnRecord.status = 'running';
-      turnRecord.lifecycleState = 'Running';
       turnRecord.startedAt = turnRecord.startedAt ?? input.timestamp;
       if (input.sandboxAdmission || runOccurrenceId !== turn.id)
         turnRecord.runOccurrenceId = runOccurrenceId;
-      const turnUpdated = db
-        .prepare(
-          `UPDATE control_turns
-           SET status = 'running',
-               agent_session_id = CASE WHEN ? = 1 THEN ? ELSE agent_session_id END,
-               revision = ?, record_json = ?
-           WHERE id = ? AND thread_id = ? AND status = 'pending' AND revision = ?`
+      const turnUpdated = drizzle(db)
+        .update(controlTurns)
+        .set({
+          status: 'Running',
+          agentSessionId: input.agentSessionId,
+          revision: nextTurnRevision,
+          recordJson: turnRowJson(turnRecord),
+        })
+        .where(
+          and(
+            eq(controlTurns.id, turn.id),
+            eq(controlTurns.threadId, thread.id),
+            eq(controlTurns.status, 'Queued'),
+            eq(controlTurns.revision, turn.revision)
+          )
         )
-        .run(
-          input.agentSessionId !== undefined ? 1 : 0,
-          input.agentSessionId ?? null,
-          nextTurnRevision,
-          JSON.stringify(turnRecord),
-          turn.id,
-          thread.id,
-          turn.revision
-        );
+        .run();
       if (turnUpdated.changes !== 1) {
         throw new Error('Turn T1 admission changed concurrently.');
       }
@@ -573,8 +562,7 @@ export function settleWorkItemInTransaction(
         ? ((parseRecordObject(entry.readMetadataJson).status as string | undefined) ?? 'open')
         : 'open';
       const turnSealed =
-        turn !== undefined &&
-        ['completed', 'failed', 'interrupted', 'cancelled'].includes(turn.status);
+        turn !== undefined && ['Completed', 'Failed', 'Cancelled'].includes(turn.status);
       const itemSealed = !isOpenWorkItemStatus(currentStatus);
       if (turnSealed || itemSealed) {
         if (input.callId) {
@@ -688,9 +676,7 @@ export function settleWorkItemInTransaction(
 /** Injected by Workspace and Server workers, never imported as a value by Main product readers. */
 export function createWorkLifecycleOwner() {
   return {
-    readTurnFrozenState,
     selectWorkTurnEdge,
-    toTurnDbStatus,
     isOpenWorkItemStatus,
     bootstrapAgents: commitWorkspaceAgentBootstrap,
     drainWorkspaceAgents,

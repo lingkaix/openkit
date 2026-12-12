@@ -8,6 +8,7 @@ import {
   readDurableOriginalCommitByKey,
   recordDurableOriginalCommitInTransaction,
 } from './lifecycle-commit-p03.js';
+import { projectTurnStatus, TurnStateSchema, turnRowJson } from './retained-work-metadata-v1.js';
 import { controlProductEntries, controlTurns } from './schema/work-product.js';
 import { retainedTurnAgent, writeAgentScopes } from './workspace-agent-native.js';
 import {
@@ -46,51 +47,10 @@ function frozenTurnEdge(edgeId: string) {
   return LIFECYCLE_EDGE_CONTRACTS.find((edge) => edge.object === 'Turn' && edge.id === edgeId);
 }
 
-export function readTurnFrozenState(status: string, record: Record<string, unknown>): string {
-  if (typeof record.lifecycleState === 'string') return record.lifecycleState;
-  switch (status) {
-    case 'running':
-      return 'Running';
-    case 'pending':
-      return 'Queued';
-    case 'completed':
-      return 'Completed';
-    case 'failed':
-      return 'Failed';
-    case 'cancelled':
-    case 'interrupted':
-      return 'Cancelled';
-    default:
-      return status;
-  }
-}
-
 export function selectWorkTurnEdge(from: string, to: string) {
   return LIFECYCLE_EDGE_CONTRACTS.find(
     (edge) => edge.object === 'Turn' && edge.from === from && edge.to === to
   );
-}
-
-export function toTurnDbStatus(
-  frozenState: string,
-  publicStatus?: 'cancelled' | 'interrupted'
-): 'pending' | 'running' | 'completed' | 'failed' | 'cancelled' | 'interrupted' {
-  switch (frozenState) {
-    case 'Queued':
-      return 'pending';
-    case 'Running':
-    case 'Waiting':
-    case 'Cancelling':
-      return 'running';
-    case 'Completed':
-      return 'completed';
-    case 'Failed':
-      return 'failed';
-    case 'Cancelled':
-      return publicStatus ?? 'cancelled';
-    default:
-      throw new Error(`Unsupported frozen Turn state ${frozenState}.`);
-  }
 }
 
 function isTerminalTurnState(frozenState: string): boolean {
@@ -137,7 +97,9 @@ export function transitionTurnLifecycleInTransaction(
     );
   }
   const originalKey = `turn-edge:${input.turnId}:${edge.id}:${input.expectedTurnRevision}`;
-  const toDb = toTurnDbStatus(edge.to, input.publicStatus);
+  const state = TurnStateSchema.parse(edge.to);
+  const reason = state === 'Cancelled' ? (input.publicStatus ?? 'cancelled') : input.terminalReason;
+  const status = projectTurnStatus(state, reason);
   const terminal = isTerminalTurnState(edge.to);
   return commitInSingleFileTransaction(
     sqlite,
@@ -148,12 +110,12 @@ export function transitionTurnLifecycleInTransaction(
         if (
           original.edgeId !== edge.id ||
           intent.threadId !== input.threadId ||
-          intent.status !== toDb ||
+          intent.status !== status ||
           intent.terminalReason !== (input.terminalReason || undefined) ||
           typeof intent.turnRevision !== 'number'
         )
           throw new Error(`Turn ${edge.id} transition disagrees with the retained original.`);
-        return { kind: 'idempotent', value: { turnRevision: intent.turnRevision, status: toDb } };
+        return { kind: 'idempotent', value: { turnRevision: intent.turnRevision, status } };
       }
       const turn = drizzle(db)
         .select()
@@ -162,7 +124,7 @@ export function transitionTurnLifecycleInTransaction(
         .get();
       if (!turn) throw new Error('Turn lifecycle transition requires an existing Turn row.');
       const turnRecord = parseRecordObject(turn.recordJson);
-      const currentFrozen = readTurnFrozenState(turn.status, turnRecord);
+      const currentFrozen = turn.status;
       if (turn.revision !== input.expectedTurnRevision || currentFrozen !== edge.from) {
         throw new Error(
           `Turn ${input.edgeId} precondition mismatch: expected ${edge.from}@${input.expectedTurnRevision}, got ${currentFrozen}@${turn.revision}.`
@@ -215,21 +177,21 @@ export function transitionTurnLifecycleInTransaction(
       const nextRecord = input.recordOverride ? { ...input.recordOverride } : { ...turnRecord };
       if (turnRecord.agentScope === undefined) delete nextRecord.agentScope;
       else nextRecord.agentScope = turnRecord.agentScope;
-      nextRecord.status = toDb;
-      nextRecord.lifecycleState = edge.to;
+      if (turnRecord.runOccurrenceId !== undefined)
+        nextRecord.runOccurrenceId = turnRecord.runOccurrenceId;
       if (terminal) {
         nextRecord.completedAt = nextRecord.completedAt ?? input.timestamp;
-        if (input.terminalReason) {
-          nextRecord.terminalReason = input.terminalReason;
-        }
+        if (reason) nextRecord.terminalReason = reason;
+        if (state === 'Cancelled' && input.terminalReason)
+          nextRecord.cancel_reason = input.terminalReason;
       }
       const changed = drizzle(db)
         .update(controlTurns)
         .set({
-          status: toDb,
+          status: state,
           ...(input.agentSessionId === undefined ? {} : { agentSessionId: input.agentSessionId }),
           revision: nextRevision,
-          recordJson: JSON.stringify(nextRecord),
+          recordJson: turnRowJson(nextRecord),
         })
         .where(
           and(
@@ -294,7 +256,7 @@ export function transitionTurnLifecycleInTransaction(
         }
       }
       // G1: preserve threadBinding.currentRun on terminal transitions so delayed prior-run reports match.
-      return { turnRevision: nextRevision, status: toDb };
+      return { turnRevision: nextRevision, status };
     },
     ({ turn }, result) => ({
       originalKey,

@@ -877,7 +877,7 @@ describe('checkpoint-owned never-submitted failed start', () => {
             partial === 'turn-only'
               ? `BEFORE UPDATE OF status ON control_agent_sessions WHEN NEW.id = '${f.attempt.agentSessionId}' AND NEW.status = 'failed'`
               : partial === 'session-only'
-                ? `BEFORE UPDATE OF status ON control_turns WHEN NEW.id = '${f.turnId}' AND NEW.status = 'failed'`
+                ? `BEFORE UPDATE OF status ON control_turns WHEN NEW.id = '${f.turnId}' AND NEW.status = 'Failed'`
                 : `BEFORE INSERT ON control_product_entries WHEN NEW.turn_id = '${f.turnId}' AND NEW.kind = 'event' AND NEW.sequence = ${(beforeEvents.at(-1)?.sequence ?? 0) + 1}`;
           const removeRefusal = refuseNativeWrite(f.workspaceDb, edge);
           try {

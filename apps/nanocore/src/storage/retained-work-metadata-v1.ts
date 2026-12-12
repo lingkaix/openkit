@@ -272,6 +272,82 @@ export const StoredTurnV1Schema = z
   })
   .strip();
 
+/** The native column is the only lifecycle state. Event snapshots use the public view above. */
+export const TurnStateSchema = z.enum([
+  'Queued',
+  'Running',
+  'Waiting',
+  'Cancelling',
+  'Completed',
+  'Failed',
+  'Cancelled',
+]);
+export type TurnState = z.infer<typeof TurnStateSchema>;
+
+export const StoredTurnRowV1Schema = StoredTurnV1Schema.omit({
+  status: true,
+  agentSessionId: true,
+}).extend({
+  status: z.never().optional(),
+  lifecycleState: z.never().optional(),
+  agentSessionId: z.never().optional(),
+  agentScope: z.object({ scopeKey: z.string().min(1), scopeThreadId: ThreadIdSchema }).optional(),
+  runOccurrenceId: z.string().min(1).optional(),
+  cancel_reason: z.string().min(1).optional(),
+  abort_deadline_at: TimestampSchema.optional(),
+  effectItemRef: z
+    .object({
+      itemId: ItemIdSchema,
+      effect: z.object({ kind: z.enum(['P3', 'P4']) }).passthrough(),
+    })
+    .optional(),
+  terminalReason: z.string().min(1).optional(),
+});
+
+/** Decode a public admission, import or terminal request. Never interpret a stored status here. */
+export function publishedTurnState(status: unknown): TurnState {
+  switch (StoredTurnPayloadV1Shape.status.parse(status)) {
+    case 'pending':
+      return 'Queued';
+    case 'running':
+      return 'Running';
+    case 'completed':
+      return 'Completed';
+    case 'failed':
+      return 'Failed';
+    case 'interrupted':
+    case 'cancelled':
+      return 'Cancelled';
+  }
+}
+
+/** Only public snapshots and receipts collapse the three started states. */
+export function projectTurnStatus(state: TurnState, reason?: unknown) {
+  switch (state) {
+    case 'Queued':
+      return 'pending';
+    case 'Running':
+    case 'Waiting':
+    case 'Cancelling':
+      return 'running';
+    case 'Completed':
+      return 'completed';
+    case 'Failed':
+      return 'failed';
+    case 'Cancelled':
+      if (typeof reason !== 'string' || !reason)
+        throw new Error('Cancelled Turn requires a terminal reason.');
+      return reason === 'interrupted' ? 'interrupted' : 'cancelled';
+  }
+}
+
+/** Keep descriptive extensions, with the state and launch reference exclusively in columns. */
+export function turnRowJson(record: Record<string, unknown>) {
+  const { status, agentSessionId: _launch, ...metadata } = record;
+  if (status === 'cancelled' || status === 'interrupted') metadata.terminalReason ??= status;
+  return JSON.stringify(metadata);
+}
+
 /** Inline bodies and original file bytes remain outside the retained metadata descriptor. */
 const StoredArtifactContentV1Schema = z
   .discriminatedUnion('format', [

@@ -472,7 +472,7 @@ describe('#144 real Assistant command wiring', () => {
       client.write(database, [{ mode: 'run', sql: statement, parameters: [] }]);
     // Refuse the real transaction before it publishes the answer. The failed Turn can still commit.
     await sql(
-      "CREATE TEMP TRIGGER refuse_assistant_answer BEFORE UPDATE OF status ON control_turns WHEN NEW.status='completed' BEGIN SELECT RAISE(ABORT, 'fixture terminal refusal'); END"
+      "CREATE TEMP TRIGGER refuse_assistant_answer BEFORE UPDATE OF status ON control_turns WHEN NEW.status='Completed' BEGIN SELECT RAISE(ABORT, 'fixture terminal refusal'); END"
     );
     try {
       const response = await f.submit();
@@ -507,7 +507,7 @@ describe('#144 real Assistant command wiring', () => {
       const sql = (statement: string) =>
         client.write(database, [{ mode: 'run', sql: statement, parameters: [] }]);
       await sql(
-        "CREATE TEMP TRIGGER refuse_assistant_closeout BEFORE UPDATE OF status ON control_turns WHEN NEW.status IN ('completed','failed') BEGIN SELECT RAISE(ABORT, 'fixture terminal refusal'); END"
+        "CREATE TEMP TRIGGER refuse_assistant_closeout BEFORE UPDATE OF status ON control_turns WHEN NEW.status IN ('Completed','Failed') BEGIN SELECT RAISE(ABORT, 'fixture terminal refusal'); END"
       );
       const terminal = vi.spyOn(client, 'terminal');
       let turnId: string;

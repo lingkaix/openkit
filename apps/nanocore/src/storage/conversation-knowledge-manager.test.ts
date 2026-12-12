@@ -329,9 +329,9 @@ it.each(['receipt', 'parent', 'entryPath', 'audience', 'receiving-turn', 'handof
           .prepare('SELECT record_json FROM control_turns WHERE id = ?')
           .get(origin.id) as { record_json: string };
         const record = JSON.parse(row.record_json);
-        record.status = 'failed';
+
         db.prepare('UPDATE control_turns SET status = ?, record_json = ? WHERE id = ?').run(
-          'failed',
+          'Failed',
           JSON.stringify(record),
           origin.id
         );

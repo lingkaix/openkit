@@ -275,14 +275,13 @@ export function seedTestDirectTaskCloseout(
     startedAt: input.startedAt,
     completedAt: input.completedAt,
     durationMs: null,
-    status: 'completed' as const,
     configVersion: null,
   });
   workspaceDb.sqlite
     .prepare(
       `INSERT INTO control_turns (
          id, thread_id, agent_session_id, status, schema_version, revision, record_json
-       ) VALUES (?, ?, NULL, 'completed', 1, 1, ?)`
+       ) VALUES (?, ?, NULL, 'Completed', 1, 1, ?)`
     )
     .run(input.turnId, input.threadId, JSON.stringify(record));
   seedTestDirectTaskReceipt(workspaceDb, {

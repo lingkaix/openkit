@@ -65,12 +65,12 @@ import {
   disposeTestStore,
   shutdownTestStoreWorker,
 } from './test-support/store.js';
+import { recordWorkspaceOwnerMembership } from './test-support/workspace-membership.js';
 import { readTestWorkspaceNotebookSelection } from './test-support/workspace-notebook.js';
 import { createVaultReference } from './vault/vault-references.js';
 import { createVaultUnlockState } from './vault/vault-unlock-state.js';
 import { listVaultUseRecords } from './vault/vault-use-records.js';
 import { ensureUserQuickChatWorkspace } from './workspace-membership.js';
-import { recordWorkspaceOwnerMembership } from './test-support/workspace-membership.js';
 
 const EXPECTED_QUICK_CHAT_SYSTEM_PROMPT = BUILT_IN_SYSTEM_PROMPTS['quick-chat'];
 
@@ -813,7 +813,7 @@ describe('quick chat app API', () => {
           mode: 'run',
           sql:
             failure === 'Turn'
-              ? "CREATE TEMP TRIGGER refuse_chat_stop BEFORE UPDATE OF status ON control_turns WHEN NEW.status='interrupted' BEGIN SELECT RAISE(ABORT, 'private persist refusal'); END"
+              ? "CREATE TEMP TRIGGER refuse_chat_stop BEFORE UPDATE OF status ON control_turns WHEN NEW.status='Cancelled' BEGIN SELECT RAISE(ABORT, 'private persist refusal'); END"
               : `CREATE TEMP TRIGGER refuse_chat_stop BEFORE INSERT ON idempotency_requests WHEN NEW.command_name='${failure === 'receipt' ? 'conversation.submit' : 'turn.interrupt'}' AND NEW.request_id='${failure === 'receipt' ? '00000000-0000-4000-8000-000000144003' : '00000000-0000-4000-8000-000000000902'}' BEGIN SELECT RAISE(ABORT, 'private receipt refusal'); END`,
           parameters: [],
         },
@@ -2727,10 +2727,10 @@ describe('quick chat app API', () => {
         .prepare('SELECT record_json FROM control_turns WHERE id=?')
         .get(storedTurn.id) as { record_json: string };
       const record = JSON.parse(row.record_json);
-      record.status = 'failed';
+
       sqlite
         .prepare('UPDATE control_turns SET status=?,record_json=? WHERE id=?')
-        .run('failed', JSON.stringify(record), storedTurn.id);
+        .run('Failed', JSON.stringify(record), storedTurn.id);
     });
     const contradictedTurnReplay = await turnFault.app.request(
       ...operationRequest(

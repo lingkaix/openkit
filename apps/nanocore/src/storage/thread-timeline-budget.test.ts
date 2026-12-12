@@ -1,4 +1,5 @@
 // Storage integration fixtures exercise retained native authority through the public timeline read.
+
 import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -14,6 +15,7 @@ import {
   shutdownControlStoreWorkerClient,
 } from './control-store-worker-client.js';
 import { prepareRetainedProductJson } from './immutable-content.js';
+import { publishedTurnState, turnRowJson } from './retained-work-metadata-v1.js';
 import { nativeProductScope, readNativeProduct } from './workspace-file-records.js';
 
 type Statement = Database.Statement<unknown[], unknown>;
@@ -211,7 +213,13 @@ it('keeps timeline and dashboard windows bounded as native history and unrelated
         for (let index = 1; index < 4_999; index++) {
           const id = allocateEntityId('tu');
           const record = { ...retained.record, id };
-          insert.run(id, thread.id, record.status, JSON.stringify(record), 10_000 + index);
+          insert.run(
+            id,
+            thread.id,
+            publishedTurnState(record.status),
+            turnRowJson(record),
+            10_000 + index
+          );
         }
       })();
     } finally {
@@ -334,8 +342,8 @@ it('keeps timeline and dashboard windows bounded as native history and unrelated
             insert.run(
               id,
               threadId,
-              retained.record.status,
-              JSON.stringify({ ...retained.record, id, threadId }),
+              publishedTurnState(retained.record.status),
+              turnRowJson({ ...retained.record, id, threadId }),
               index < 5000 ? index + 2 : 20_001 + index - 5000
             );
           }

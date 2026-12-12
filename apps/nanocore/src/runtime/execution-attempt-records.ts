@@ -5,7 +5,9 @@ import {
 } from '@openkit/config-schema';
 import {
   allocateEntityId,
+  isSealedTurnTerminal,
   readRetainedV1,
+  TurnStatusSchema,
   type WorkOwner,
   workspaceIdForOwner,
   writeRetainedV1,
@@ -1135,7 +1137,7 @@ export function markSchedulerAttemptForTerminalTurn(
     readonly status: string;
   }
 ): void {
-  if (!coreDb || !['completed', 'interrupted', 'cancelled', 'failed'].includes(turn.status)) return;
+  if (!coreDb || !isSealedTurnTerminal(TurnStatusSchema.parse(turn.status))) return;
   for (const attempt of listSchedulerExecutionAttemptsForTurn(coreDb, {
     workspaceId: workspaceIdForOwner(turn.owner),
     threadId: turn.threadId,

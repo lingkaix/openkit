@@ -1,9 +1,4 @@
-import {
-  AuditEventIdSchema,
-  ItemDeltaEventSchema,
-  RequestIdSchema,
-  verifyObjectFactGate,
-} from '@openkit/protocol';
+import { AuditEventIdSchema, ItemDeltaEventSchema, RequestIdSchema } from '@openkit/protocol';
 import { sha256CanonicalJson, sha256Hex } from '@openkit/protocol/digest';
 import { PendingRequestCommandError } from '../runtime/pending-request-error.js';
 import {
@@ -22,7 +17,10 @@ import {
   isRecordedItemFailure,
   prepareControlReadMetadata,
 } from '../storage/control-store-read-metadata.js';
-import { readDurableOriginalCommitByKey } from '../storage/lifecycle-commit-p03.js';
+import {
+  commitInSingleFileTransaction,
+  readDurableOriginalCommitByKey,
+} from '../storage/lifecycle-commit-p03.js';
 import {
   StoredTaskSteerDispositionV1Schema,
   type TaskSteerDisposition,
@@ -280,7 +278,9 @@ import {
   getWorkspaceProductReadHandle,
   hasActiveWorkspaceMainReadHandle,
   openControlStoreProductReadHandle,
+  readActiveTurnId,
   readArtifactVersionCommit,
+  workspaceHistoryWrites,
 } from '../storage/control-store-product-records.js';
 import {
   type ControlItemAppend,
@@ -1922,12 +1922,28 @@ export class FsStore {
           verifyTurnFileInputs(stagingRoot, turn);
         }
       }
+      const products = {
+        workspaceId,
+        workspace: writeRetainedV1(projectWorkspaceSystemRecord(records.workspace)),
+        threads: records.threads.map((thread) =>
+          writeRetainedV1({ ...thread, requiredFeatures: [...THREAD_REQUIRED_FEATURES] })
+        ),
+        sessions: records.agentSessions.map((session) => writeRetainedV1(session)),
+        turns: records.turns.map((turn) => {
+          const captureCoverage = records.turnCaptureCoverage?.get(turn.id);
+          return writeRetainedV1({
+            ...turn,
+            items: [],
+            ...(captureCoverage ? { captureCoverage } : {}),
+          });
+        }),
+        entries,
+      };
       if (agentScopes?.length) {
         const file = await lstat(scope.path);
         if (!file.isFile() || file.nlink !== 1)
           throw new Error('Invalid Workspace bootstrap file.');
         const input = WorkspaceAgentBootstrapSchema.parse({
-          workspaceId,
           generation: 1,
           root: stagingRoot,
           fileIdentity: `${file.dev}:${file.ino}`,
@@ -1937,21 +1953,8 @@ export class FsStore {
             notebookInitialization.requestId,
           ]),
           timestamp: records.workspace.createdAt,
-          workspace: writeRetainedV1(projectWorkspaceSystemRecord(records.workspace)),
-          threads: records.threads.map((thread) =>
-            writeRetainedV1({ ...thread, requiredFeatures: [...THREAD_REQUIRED_FEATURES] })
-          ),
-          sessions: records.agentSessions.map((session) => writeRetainedV1(session)),
-          turns: records.turns.map((turn) => {
-            const captureCoverage = records.turnCaptureCoverage?.get(turn.id);
-            return writeRetainedV1({
-              ...turn,
-              items: [],
-              ...(captureCoverage ? { captureCoverage } : {}),
-            });
-          }),
+          ...products,
           scopes: agentScopes,
-          entries,
         });
         const client = getControlStoreWorkerClient();
         const database = `workspace:${scope.path}`;
@@ -1996,99 +1999,14 @@ export class FsStore {
           if (existsSync(finalRoot)) throw new Error('Workspace bootstrap is not private.');
           assertCanonicalDirectory(stagingParent);
           assertCanonicalDirectory(stagingRoot);
-          productDb.sqlite.transaction(() => {
-            for (const table of [
-              'control_workspaces',
-              'control_threads',
-              'control_agent_sessions',
-              'control_turns',
-              'control_product_entries',
-            ]) {
-              if (productDb.sqlite.prepare(`SELECT 1 FROM ${table} LIMIT 1`).get())
-                throw new Error('Workspace bootstrap requires an empty native product scope.');
-            }
-            parseCanonicalWorkspaceHistory({ ...records, turnEvents: records.streamEvents });
-            const workspaceRecord = writeRetainedV1(
-              projectWorkspaceSystemRecord(records.workspace)
-            );
-            decodeControlProduct('workspace', workspaceRecord, scope.owner);
-            productDb.sqlite
-              .prepare(
-                'INSERT INTO control_workspaces (id,schema_version,revision,record_json) VALUES (?,1,1,?)'
-              )
-              .run(workspaceId, JSON.stringify(workspaceRecord));
-            for (const thread of records.threads) {
-              const record = writeRetainedV1({
-                ...thread,
-                requiredFeatures: [...THREAD_REQUIRED_FEATURES],
-              });
-              decodeControlProduct('thread', record, scope.owner);
-              productDb.sqlite
-                .prepare(
-                  'INSERT INTO control_threads (id,schema_version,revision,workspace_id,status,record_json) VALUES (?,1,1,?,?,?)'
-                )
-                .run(thread.id, workspaceId, thread.status, JSON.stringify(record));
-            }
-            for (const session of records.agentSessions) {
-              const record = writeRetainedV1(session);
-              decodeControlProduct('agent-session', record, scope.owner);
-              verifyObjectFactGate({
-                ownerModule: 'History',
-                object: 'Agent',
-                originalKey: session.id,
-                versionEvidence: { kind: 'initial', existingRowPresent: false },
-                liveAuthority: true,
-              });
-              productDb.sqlite
-                .prepare(
-                  'INSERT INTO control_agent_sessions (id,schema_version,revision,workspace_id,thread_id,status,record_json) VALUES (?,1,1,?,?,?,?)'
-                )
-                .run(
-                  session.id,
-                  workspaceId,
-                  session.threadId,
-                  session.status,
-                  JSON.stringify(record)
-                );
-            }
-            for (const turn of records.turns) {
-              const coverage = records.turnCaptureCoverage?.get(turn.id);
-              const record = writeRetainedV1({
-                ...turn,
-                items: [],
-                ...(coverage ? { captureCoverage: coverage } : {}),
-              });
-              decodeControlProduct('turn', record, scope.owner);
-              productDb.sqlite
-                .prepare(
-                  'INSERT INTO control_turns (id,schema_version,revision,thread_id,agent_session_id,status,record_json) VALUES (?,1,1,?,?,?,?)'
-                )
-                .run(
-                  turn.id,
-                  turn.threadId,
-                  turn.agentSessionId ?? null,
-                  turn.status,
-                  JSON.stringify(record)
-                );
-            }
-            for (const entry of entries) {
-              const input = entry.input;
-              productDb.sqlite
-                .prepare(
-                  'INSERT INTO control_product_entries (kind,turn_id,sequence,id,revision,schema_version,content_json,identity_json,read_metadata_json) VALUES (?,?,?,?,?,1,?,?,?)'
-                )
-                .run(
-                  input.kind,
-                  input.turnId,
-                  input.sequence,
-                  entry.id,
-                  input.expectedRevision + 1,
-                  JSON.stringify(input.content),
-                  entry.identity,
-                  entry.readMetadata
-                );
-            }
-          })();
+          parseCanonicalWorkspaceHistory({ ...records, turnEvents: records.streamEvents });
+          const writes = workspaceHistoryWrites(productDb.sqlite, products);
+          commitInSingleFileTransaction(
+            productDb.sqlite,
+            writes.readEvidence,
+            writes.verifyGate,
+            writes.commitDurableState
+          );
         } finally {
           productDb.sqlite.close();
         }
@@ -5897,14 +5815,7 @@ export class FsStore {
     let exceeded: boolean;
     let binding: { revision: number; record: Record<string, unknown> } | undefined;
     try {
-      if (
-        reader.sqlite
-          .prepare(
-            "SELECT 1 FROM control_turns WHERE thread_id=? AND status IN ('pending','running') LIMIT 1"
-          )
-          .get(current.id)
-      )
-        return current;
+      if (readActiveTurnId(reader.sqlite, current.id)) return current;
       if (!current.segmentation) {
         const previous = readNativeProduct(scope, 'thread', current.id, reader)!;
         binding = { revision: previous.revision, record: previous.record };

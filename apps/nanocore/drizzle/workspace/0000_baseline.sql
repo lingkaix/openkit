@@ -183,7 +183,9 @@ CREATE TABLE `control_turns` (
   `id` text PRIMARY KEY NOT NULL,
   `thread_id` text NOT NULL REFERENCES `control_threads` (`id`),
   `agent_session_id` text REFERENCES `control_agent_sessions` (`id`),
-  `status` text NOT NULL CHECK (`status` IN ('pending', 'running', 'completed', 'interrupted', 'cancelled', 'failed')),
+  `status` text NOT NULL CHECK (`status` IN ('Queued', 'Running', 'Waiting', 'Cancelling', 'Completed', 'Failed', 'Cancelled'))
+    CHECK (`status` <> 'Cancelled' OR (json_type(`record_json`, '$.terminalReason') IS 'text' AND length(json_extract(`record_json`, '$.terminalReason')) > 0))
+    CHECK (json_type(`record_json`, '$.status') IS NULL AND json_type(`record_json`, '$.lifecycleState') IS NULL AND json_type(`record_json`, '$.agentSessionId') IS NULL),
   `schema_version` integer NOT NULL CHECK (`schema_version` = 1),
   `revision` integer NOT NULL CHECK (`revision` > 0),
   `record_json` text NOT NULL CHECK (json_valid(`record_json`))
@@ -800,9 +802,9 @@ CREATE UNIQUE INDEX `control_product_entries_revision_idx` ON `control_product_e
 --> statement-breakpoint
 CREATE INDEX `control_threads_workspace_idx` ON `control_threads` (`workspace_id`, `id`);
 --> statement-breakpoint
-CREATE UNIQUE INDEX `control_turns_active_session_idx` ON `control_turns` (`agent_session_id`) WHERE `status` IN ('pending', 'running') AND `agent_session_id` IS NOT NULL;
+CREATE UNIQUE INDEX `control_turns_active_session_idx` ON `control_turns` (`agent_session_id`) WHERE `status` IN ('Queued', 'Running', 'Waiting', 'Cancelling') AND `agent_session_id` IS NOT NULL;
 --> statement-breakpoint
-CREATE UNIQUE INDEX `control_turns_active_thread_idx` ON `control_turns` (`thread_id`) WHERE `status` IN ('pending', 'running');
+CREATE UNIQUE INDEX `control_turns_active_thread_idx` ON `control_turns` (`thread_id`) WHERE `status` IN ('Queued', 'Running', 'Waiting', 'Cancelling');
 --> statement-breakpoint
 CREATE UNIQUE INDEX `control_turns_admission_order_idx` ON `control_turns` (`admission_order`);
 --> statement-breakpoint

@@ -10,6 +10,7 @@ import {
   readDurableOriginalCommitByKey,
   readDurableOriginalCommitByRequestId,
 } from './lifecycle-commit-p03.js';
+import { publishedTurnState } from './retained-work-metadata-v1.js';
 import {
   admitTurnWithThreadBindingInTransaction,
   transitionTurnLifecycleInTransaction,
@@ -57,7 +58,7 @@ function workspace(threadRecord = {}) {
     },
     seedTurn(turnId: string, status = 'pending') {
       db.prepare(`INSERT INTO control_turns (id, thread_id, status, schema_version, revision, record_json)
-        VALUES (?, ?, ?, 1, 1, ?)`).run(turnId, threadId, status, JSON.stringify({ status }));
+        VALUES (?, ?, ?, 1, 1, ?)`).run(turnId, threadId, publishedTurnState(status), '{}');
     },
     turn(turnId: string) {
       return db.prepare('SELECT status, revision FROM control_turns WHERE id = ?').get(turnId);
@@ -106,8 +107,8 @@ it('T1 verifies the existing scoped Agent claim and only the owning terminal Tur
     const binding = claimWorkspaceAgentTurn(w.db, 'workspace', scope, 'first');
     w.db
       .prepare(`INSERT INTO control_turns (id, thread_id, status, schema_version, revision, record_json)
-      VALUES ('first', ?, 'pending', 1, 1, ?)`)
-      .run(threadId, JSON.stringify({ status: 'pending', agentScope: binding }));
+      VALUES ('first', ?, 'Queued', 1, 1, ?)`)
+      .run(threadId, JSON.stringify({ agentScope: binding }));
   })();
   w.reopen();
   expect(agent()).toMatchObject({ state: 'Active', revision: 1, active_turn_id: 'first' });
@@ -203,8 +204,8 @@ it('T1/K3: a Queued Turn cannot activate after its exact Task stops admitting wo
     admitWorkspaceTask(w.db, 'workspace', scope, binding.scopeKey);
     w.db
       .prepare(`INSERT INTO control_turns (id, thread_id, status, schema_version, revision, record_json)
-      VALUES ('next', ?, 'pending', 1, 1, ?)`)
-      .run(threadId, JSON.stringify({ status: 'pending', agentScope: binding }));
+      VALUES ('next', ?, 'Queued', 1, 1, ?)`)
+      .run(threadId, JSON.stringify({ agentScope: binding }));
     const [task] = readWorkspaceTasks(w.db, 'workspace', threadId);
     beginWorkspaceTaskStop(w.db, task!, {
       target: 'Cancelled',

@@ -23,6 +23,7 @@ import {
   getControlStoreWorkerClient,
   shutdownControlStoreWorkerClient,
 } from './control-store-worker-client.js';
+import { publishedTurnState, turnRowJson } from './retained-work-metadata-v1.js';
 import { withServerWorkProducer } from './server-work-command.js';
 import * as products from './workspace-file-records.js';
 import { nativeProductScope } from './workspace-file-records.js';
@@ -340,7 +341,7 @@ describe('TB1 independent Thread-scoped behavior', () => {
               if (index === 0 && ordinal === 0) continue;
               const id = allocateEntityId('tu');
               const record = { ...retained.record, id, threadId: entry.id };
-              insert.run(id, entry.id, record.status, JSON.stringify(record));
+              insert.run(id, entry.id, publishedTurnState(record.status), turnRowJson(record));
               if (index === 0) targetIds.push(id);
               else foreignIds.add(id);
             }

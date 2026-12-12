@@ -13,6 +13,7 @@ import { closeWorkspaceProductReadHandles } from '../storage/control-store-produ
 import { shutdownControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
 import { openWorkspaceDb } from '../storage/db.js';
 import { publishImmutableProductJson } from '../storage/immutable-content.js';
+import { publishedTurnState, turnRowJson } from '../storage/retained-work-metadata-v1.js';
 import { nativeProductScope } from '../storage/workspace-file-records.js';
 import { createDemoStore } from '../test-support/demo-store.js';
 import { terminalizeGovernedWorkerTurn } from './worker-turn-failure.js';
@@ -60,8 +61,8 @@ async function seedHistoricalTurn(
     db.sqlite
       .prepare('UPDATE control_turns SET status=?, record_json=?, revision=revision+1 WHERE id=?')
       .run(
-        patch.status ?? turn.status,
-        JSON.stringify({ ...JSON.parse(row.record_json), ...patch }),
+        publishedTurnState(patch.status ?? turn.status),
+        turnRowJson({ ...JSON.parse(row.record_json), status: turn.status, ...patch }),
         turnId
       );
   } finally {

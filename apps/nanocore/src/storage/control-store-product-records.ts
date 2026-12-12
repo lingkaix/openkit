@@ -11,9 +11,10 @@ import {
   KnowledgeBaseIdSchema,
   readRetainedV1,
   UserIdSchema,
+  verifyObjectFactGate,
 } from '@openkit/protocol';
 import Database from 'better-sqlite3';
-import { desc, eq } from 'drizzle-orm';
+import { desc, eq, sql } from 'drizzle-orm';
 import { drizzle } from 'drizzle-orm/better-sqlite3';
 import { z } from 'zod';
 import { ControlPendingCommandInputSchema } from '../runtime/pending-request-codecs.js';
@@ -27,15 +28,29 @@ import {
 } from './native-thread-login.js';
 import { StoredThreadSnapshotV1Schema } from './retained-work-events-v1.js';
 import {
+  projectTurnStatus,
+  publishedTurnState,
   StoredAgentSessionV1Schema,
+  StoredTurnRowV1Schema,
   StoredTurnV1Schema,
   StoredWorkOwnerV1Schema,
   StoredWorkspaceV1Schema,
+  type TurnState,
+  TurnStateSchema,
+  turnRowJson,
 } from './retained-work-metadata-v1.js';
-import { artifactVersionHeads } from './schema/work-product.js';
+import {
+  artifactVersionHeads,
+  controlAgentSessions,
+  controlProductEntries,
+  controlThreads,
+  controlTurns,
+  controlWorkspaces,
+} from './schema/work-product.js';
 import { serverWorkUnavailable } from './server-work-command.js';
-
 import { fitsTurnWithObservationControl } from './work-observation-collection.js';
+import type { WorkspaceAgentBootstrap } from './workspace-agent-bootstrap-codec.js';
+import { initialWorkspaceAgentScope, writeAgentScopes } from './workspace-agent-native.js';
 
 /** Current finite metadata/page defaults; exact work bodies use inline bytes or immutable Storage objects. */
 export const CONTROL_PRODUCT_LIMITS = {
@@ -261,9 +276,7 @@ export const ControlProductMutationSchema = z
       .strict()
       .optional(),
     taskAgentScope: z.enum(['verified-goal', 'linked-if-admitted']).optional(),
-    requestedTurnState: z
-      .enum(['Queued', 'Running', 'Waiting', 'Cancelling', 'Completed', 'Failed', 'Cancelled'])
-      .optional(),
+    requestedTurnState: TurnStateSchema.optional(),
   })
   .strict();
 
@@ -407,7 +420,8 @@ export function assertControlProductOwner(owner: ControlProductOwner, actual: un
 export function decode(
   kind: ControlProductKind,
   value: unknown,
-  owner: ControlProductOwner
+  owner: ControlProductOwner,
+  turnColumns?: { state: TurnState; agentSessionId: string | null | undefined }
 ): Record<string, unknown> {
   if (!value || typeof value !== 'object' || Array.isArray(value))
     throw new ControlProductPreconditionError();
@@ -428,9 +442,26 @@ export function decode(
         raw.requiredFeatures.includes(NATIVE_THREAD_LOGIN_FEATURE))
   )
     throw new ControlProductPreconditionError();
-  const record = readRetainedV1(value, () =>
-    privateThread ? StoredNativeThreadSnapshotV1Schema.parse(value) : schemas[kind].parse(value)
-  ) as Record<string, unknown>;
+  const record = readRetainedV1(value, () => {
+    if (!turnColumns)
+      return privateThread
+        ? StoredNativeThreadSnapshotV1Schema.parse(value)
+        : schemas[kind].parse(value);
+    const {
+      agentScope: _scope,
+      runOccurrenceId: _run,
+      cancel_reason: _cancel,
+      abort_deadline_at: _deadline,
+      effectItemRef: _effect,
+      terminalReason,
+      ...metadata
+    } = StoredTurnRowV1Schema.parse(value);
+    return {
+      ...metadata,
+      status: projectTurnStatus(turnColumns.state, terminalReason),
+      agentSessionId: StoredTurnV1Schema.shape.agentSessionId.parse(turnColumns.agentSessionId),
+    };
+  }) as Record<string, unknown>;
   if (isMainThread && kind === 'agent-session' && owner.kind === 'workspace')
     assertWorkspaceWorkOwner(
       { owner: { kind: 'workspace', workspaceId: record.workspaceId } },
@@ -467,7 +498,7 @@ export function readProduct(
   return decoded === undefined ? undefined : { revision: decoded.revision, record: decoded.record };
 }
 
-function readProductWithRawRecord(
+export function readProductWithRawRecord(
   sqlite: Database.Database,
   owner: ControlProductOwner,
   kind: ControlProductKind,
@@ -627,18 +658,22 @@ export function readThreadTurnWindow(
   }));
 }
 
+/** The literal predicate matches the native partial index in both History databases. */
+export function readActiveTurnId(sqlite: Database.Database, threadId: string) {
+  return drizzle(sqlite).get<{
+    id: string;
+  }>(sql`SELECT id FROM control_turns WHERE thread_id=${threadId}
+     AND status IN ('Queued', 'Running', 'Waiting', 'Cancelling') LIMIT 1`)?.id;
+}
+
 /** Current active work is independent of later terminal service admissions. */
 export function readActiveThreadTurnSnapshot(
   sqlite: Database.Database,
   owner: ControlProductOwner,
   threadId: string
 ): ControlThreadTurnSnapshot | undefined {
-  const row = sqlite
-    .prepare(
-      "SELECT id FROM control_turns WHERE thread_id=? AND status IN ('pending','running') LIMIT 1"
-    )
-    .get(threadId) as { id: string } | undefined;
-  return row ? readThreadTurnSnapshot(sqlite, owner, threadId, row.id) : undefined;
+  const id = readActiveTurnId(sqlite, threadId);
+  return id ? readThreadTurnSnapshot(sqlite, owner, threadId, id) : undefined;
 }
 
 /** Resolves one exact run's indexed metadata within the requested Thread. */
@@ -865,17 +900,21 @@ function decodeRow(
   if (row.schema_version !== 1 || !Number.isSafeInteger(row.revision) || row.revision < 1)
     throw new ControlProductPreconditionError();
   const rawRecord = JSON.parse(row.record_json) as Record<string, unknown>;
-  const record = decode(kind, rawRecord, owner);
+  const turnState = kind === 'turn' ? TurnStateSchema.parse(row.status) : undefined;
+  const record = decode(
+    kind,
+    rawRecord,
+    owner,
+    turnState ? { state: turnState, agentSessionId: row.agent_session_id } : undefined
+  );
   if (
     record.id !== row.id ||
-    (kind !== 'workspace' && row.status !== record.status) ||
+    ((kind === 'thread' || kind === 'agent-session') && row.status !== record.status) ||
     (kind === 'thread' &&
       row.workspace_id !== (owner.kind === 'workspace' ? owner.workspaceId : null)) ||
     (kind === 'agent-session' &&
       (row.workspace_id !== record.workspaceId || row.thread_id !== record.threadId)) ||
-    (kind === 'turn' &&
-      (row.thread_id !== record.threadId ||
-        row.agent_session_id !== (record.agentSessionId ?? null)))
+    (kind === 'turn' && row.thread_id !== record.threadId)
   )
     throw new ControlProductPreconditionError();
   if (kind === 'turn' && record.agentSessionId != null) {
@@ -889,7 +928,7 @@ function decodeRow(
     if (!session || session.record.threadId !== record.threadId)
       throw new ControlProductPreconditionError();
   }
-  return { revision: row.revision, record, rawRecord };
+  return { revision: row.revision, record, rawRecord, turnState };
 }
 
 /** A known retained metadata view; the SQL revision remains separate from descriptive payload fields. */
@@ -1242,6 +1281,125 @@ function bindProductReadHandle(
       if (ownsConnection) {
         admittedWorkspaceReads.delete(sqlite);
         sqlite.close();
+      }
+    },
+  };
+}
+
+/** Both private imports use the same History row format inside the caller's P03 transaction. */
+export function workspaceHistoryWrites(
+  sqlite: Database.Database,
+  input:
+    | WorkspaceAgentBootstrap
+    | Pick<
+        WorkspaceAgentBootstrap,
+        'workspaceId' | 'workspace' | 'threads' | 'sessions' | 'turns' | 'entries'
+      >
+) {
+  const scoped = 'scopes' in input ? input : undefined;
+  const owner = { kind: 'workspace', workspaceId: input.workspaceId } as const;
+  const database = drizzle(sqlite);
+  return {
+    readEvidence() {
+      for (const table of [
+        controlWorkspaces,
+        controlThreads,
+        controlAgentSessions,
+        controlTurns,
+        controlProductEntries,
+      ])
+        if (database.select().from(table).limit(1).get())
+          throw new ControlProductPreconditionError();
+      return { kind: 'proceed' as const, evidence: undefined };
+    },
+    verifyGate() {
+      decode('workspace', input.workspace, owner);
+      if (input.workspace.id !== input.workspaceId) throw new ControlProductPreconditionError();
+    },
+    commitDurableState() {
+      const metadata = (record: Record<string, unknown>) => ({
+        id: String(record.id),
+        schemaVersion: 1,
+        revision: 1,
+        recordJson: JSON.stringify(record),
+      });
+      database.insert(controlWorkspaces).values(metadata(input.workspace)).run();
+      for (const thread of input.threads) {
+        decode('thread', thread, owner);
+        database
+          .insert(controlThreads)
+          .values({
+            ...metadata(thread),
+            workspaceId: input.workspaceId,
+            status: String(thread.status),
+          })
+          .run();
+      }
+      const seen = new Set<string>();
+      if (scoped)
+        for (const scope of scoped.scopes) {
+          if (scope.scopeRef !== scope.threadId || seen.has(scope.threadId))
+            throw new ControlProductPreconditionError();
+          seen.add(scope.threadId);
+          const { key, fact } = initialWorkspaceAgentScope(
+            sqlite,
+            input.workspaceId,
+            { ...scope, originalKey: scoped.importRequestKey },
+            'Stopped',
+            scoped.generation
+          );
+          writeAgentScopes(sqlite, scope.threadId, input.workspaceId, { [key]: fact });
+        }
+      for (const session of input.sessions) {
+        decode('agent-session', session, owner);
+        verifyObjectFactGate({
+          ownerModule: 'History',
+          object: 'Agent',
+          originalKey: String(session.id),
+          versionEvidence: { kind: 'initial', existingRowPresent: false },
+          liveAuthority: true,
+        });
+        database
+          .insert(controlAgentSessions)
+          .values({
+            ...metadata(session),
+            workspaceId: String(session.workspaceId),
+            threadId: String(session.threadId),
+            status: String(session.status),
+          })
+          .run();
+      }
+      for (const turn of input.turns) {
+        decode('turn', turn, owner);
+        if (scoped && (turn.status === 'pending' || turn.status === 'running'))
+          throw new ControlProductPreconditionError();
+        database
+          .insert(controlTurns)
+          .values({
+            ...metadata(turn),
+            threadId: String(turn.threadId),
+            agentSessionId: typeof turn.agentSessionId === 'string' ? turn.agentSessionId : null,
+            status: publishedTurnState(turn.status),
+            recordJson: turnRowJson(turn),
+          })
+          .run();
+      }
+      for (const { input: raw, id, identity, readMetadata } of input.entries) {
+        const entry = ControlProductEntrySchema.parse(raw);
+        database
+          .insert(controlProductEntries)
+          .values({
+            kind: entry.kind,
+            turnId: entry.turnId,
+            sequence: entry.sequence,
+            id,
+            revision: entry.expectedRevision + 1,
+            schemaVersion: 1,
+            contentJson: JSON.stringify(entry.content),
+            identityJson: identity,
+            readMetadataJson: readMetadata,
+          })
+          .run();
       }
     },
   };

@@ -7,6 +7,7 @@ import { drizzle } from 'drizzle-orm/better-sqlite3';
 import { migrate } from 'drizzle-orm/better-sqlite3/migrator';
 import { readMigrationFiles } from 'drizzle-orm/migrator';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { publishedTurnState } from './retained-work-metadata-v1.js';
 import { serverWorkStorageDescriptor } from './server-work-schema.js';
 
 const journalFolder = new URL('../../drizzle/services/server-work/', import.meta.url);
@@ -31,7 +32,7 @@ describe('Server work baseline', () => {
     rmSync(root, { recursive: true, force: true });
   });
 
-  it('ships and applies one baseline with seven moved tables and one supporting intent table', () => {
+  it('ships and applies one baseline with the moved tables, intents and original commits', () => {
     expect(readdirSync(journalFolder).filter((name) => name.endsWith('.sql'))).toEqual([
       '0000_baseline.sql',
     ]);
@@ -63,6 +64,7 @@ describe('Server work baseline', () => {
       'control_turns',
       'control_work_observations',
       'evidence_bundles',
+      'lifecycle_original_commits',
       'server_work_intents',
       'usage_records',
     ]);
@@ -72,10 +74,15 @@ describe('Server work baseline', () => {
   });
 
   it('keeps Turn lineage, single-flight, version and transcript ordering local', () => {
-    const insertTurn = sqlite.prepare(
+    const statement = sqlite.prepare(
       `INSERT INTO control_turns (id, thread_id, status, schema_version, revision, record_json)
        VALUES (?, ?, ?, ?, 1, '{}')`
     );
+    const insertTurn = {
+      run(id: string, threadId: string, status: string, version: number) {
+        return statement.run(id, threadId, publishedTurnState(status), version);
+      },
+    };
     expect(() => insertTurn.run('orphan', 'missing', 'pending', 1)).toThrow(/FOREIGN KEY/);
     expect(() =>
       sqlite.exec(
@@ -90,7 +97,7 @@ describe('Server work baseline', () => {
     expect(() => insertTurn.run('unsupported', 'thread', 'pending', 2)).toThrow(/CHECK/);
     insertTurn.run('first', 'thread', 'running', 1);
     expect(() => insertTurn.run('busy', 'thread', 'pending', 1)).toThrow(/UNIQUE/);
-    sqlite.exec("UPDATE control_turns SET status='completed' WHERE id='first'");
+    sqlite.exec("UPDATE control_turns SET status='Completed' WHERE id='first'");
     insertTurn.run('second', 'thread', 'pending', 1);
     expect(() =>
       sqlite.exec("UPDATE control_turns SET admission_order=3 WHERE id='first'")

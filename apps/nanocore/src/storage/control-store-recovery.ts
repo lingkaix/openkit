@@ -15,6 +15,7 @@ import {
   publishCanonicalPathAsync,
   publishDurableFile,
 } from '@openkit/storage';
+import { sql } from 'drizzle-orm';
 import { recordWorkspaceAuditEvent } from '../audit-events.js';
 import type { DataRootLock } from '../bootstrap/lock.js';
 import { recoverRunningCapabilityCalls } from '../capability/usage-ledger.js';
@@ -713,11 +714,9 @@ export async function prepareControlRecoveryHistory(
   };
   const { owner, contentMount: mount } = scope;
   const now = new Date().toISOString();
-  const openTurn = db.sqlite
-    .prepare(
-      "SELECT id FROM control_turns WHERE status NOT IN ('completed','failed','cancelled','interrupted') ORDER BY id LIMIT 1"
-    )
-    .get() as { id: string } | undefined;
+  const openTurn = db.db.get<{ id: string }>(
+    sql`SELECT id FROM control_turns WHERE status IN ('Queued', 'Running', 'Waiting', 'Cancelling') ORDER BY id LIMIT 1`
+  );
   if (openTurn) {
     const history = readNativeTurnHistory(scope, openTurn.id);
     if (!history) throw new ControlProductPreconditionError();

@@ -88,13 +88,25 @@ export const controlTurns = sqliteTable(
       'control_turns_admission_order_check',
       sql`${table.admissionOrder} >= 0 AND ${table.admissionOrder} <= 9007199254740991`
     ),
+    check(
+      'control_turns_state_check',
+      sql`${table.status} IN ('Queued', 'Running', 'Waiting', 'Cancelling', 'Completed', 'Failed', 'Cancelled')`
+    ),
+    check(
+      'control_turns_terminal_reason_check',
+      sql`${table.status} <> 'Cancelled' OR (json_type(${table.recordJson}, '$.terminalReason') IS 'text' AND length(json_extract(${table.recordJson}, '$.terminalReason')) > 0)`
+    ),
+    check(
+      'control_turns_metadata_check',
+      sql`json_type(${table.recordJson}, '$.status') IS NULL AND json_type(${table.recordJson}, '$.lifecycleState') IS NULL AND json_type(${table.recordJson}, '$.agentSessionId') IS NULL`
+    ),
     uniqueIndex('control_turns_active_thread_idx')
       .on(table.threadId)
-      .where(sql`${table.status} IN ('pending', 'running')`),
+      .where(sql`${table.status} IN ('Queued', 'Running', 'Waiting', 'Cancelling')`),
     uniqueIndex('control_turns_active_session_idx')
       .on(table.agentSessionId)
       .where(
-        sql`${table.status} IN ('pending', 'running') AND ${table.agentSessionId} IS NOT NULL`
+        sql`${table.status} IN ('Queued', 'Running', 'Waiting', 'Cancelling') AND ${table.agentSessionId} IS NOT NULL`
       ),
   ]
 );

@@ -742,7 +742,7 @@ describe('complete native terminal owner', () => {
     const initial = progress();
     const patch = { status: 'completed' as const, completedAt: turn.startedAt! };
     db.exec(
-      "CREATE TRIGGER refuse_server_terminal BEFORE UPDATE ON control_turns WHEN NEW.status='completed' BEGIN SELECT RAISE(ABORT, 'Server terminal refused'); END"
+      "CREATE TRIGGER refuse_server_terminal BEFORE UPDATE ON control_turns WHEN NEW.status='Completed' BEGIN SELECT RAISE(ABORT, 'Server terminal refused'); END"
     );
     await expect(store.completeTurn(turn.id, patch)).rejects.toMatchObject({
       code: 'operation_storage_unavailable',

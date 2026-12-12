@@ -25,7 +25,7 @@ export function readQueuedSandboxTurn(
       and(
         eq(controlTurns.id, address.turnId),
         eq(controlTurns.threadId, address.threadId),
-        eq(controlTurns.status, 'pending')
+        eq(controlTurns.status, 'Queued')
       )
     )
     .get();
@@ -110,8 +110,8 @@ export function wasSandboxTurnNeverAdmitted(
     .where(and(eq(controlTurns.id, turnId), eq(controlTurns.threadId, threadId)))
     .get();
   if (!turn || turn.revision < revision) return false;
-  if (turn.status === 'pending') return true;
-  const edge = turn.status === 'failed' ? 'T2' : turn.status === 'cancelled' ? 'T3' : undefined;
+  if (turn.status === 'Queued') return true;
+  const edge = turn.status === 'Failed' ? 'T2' : turn.status === 'Cancelled' ? 'T3' : undefined;
   if (!edge) return false;
   const original = readDurableOriginalCommitByKey(
     sqlite,
@@ -167,7 +167,7 @@ export function assertSandboxTurnRunning(
     typeof intent?.sandboxParticipantId !== 'string' ||
     (participantId !== undefined && intent.sandboxParticipantId !== participantId) ||
     binding?.participantClaimRef !== intent.participantClaimRef ||
-    turn?.status !== 'running' ||
+    turn?.status !== 'Running' ||
     turn.threadId !== admission.threadId ||
     thread?.workspaceId !== admission.workspaceId ||
     turnRecord?.runOccurrenceId !== admission.attemptId ||

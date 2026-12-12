@@ -51,7 +51,7 @@ export function startRetainedChatAgent(
     .from(controlTurns)
     .where(
       and(
-        inArray(controlTurns.status, ['pending', 'running']),
+        inArray(controlTurns.status, ['Queued', 'Running', 'Waiting', 'Cancelling']),
         or(
           sql`${controlTurns.threadId} = ${threadId}`,
           sql`json_extract(${controlTurns.recordJson}, '$.agentScope.scopeKey') = ${input.scopeKey}`
@@ -96,10 +96,7 @@ export function startRetainedChatAgent(
   });
 }
 
-export type ScopedAgentTurnOwner = Pick<
-  WorkLifecycleOwner,
-  'readTurnFrozenState' | 'transitionTurn'
->;
+export type ScopedAgentTurnOwner = Pick<WorkLifecycleOwner, 'transitionTurn'>;
 
 /** A1/A2 and the Turn edge run under the same Workspace transaction. */
 export function stopWorkspaceAgent(
@@ -154,7 +151,7 @@ export function stopWorkspaceAgent(
   const binding = record.agentScope as { scopeKey?: string; scopeThreadId?: string } | undefined;
   if (binding?.scopeKey !== scopeKey || binding.scopeThreadId !== threadId)
     throw new ControlProductPreconditionError();
-  const from = workOwner.readTurnFrozenState(turn.status, record);
+  const from = turn.status;
   let turnEdge: WorkTurnLifecycleEdgeId;
   if (from === 'Queued') turnEdge = 'T3';
   else if (from === 'Waiting') turnEdge = 'T7';

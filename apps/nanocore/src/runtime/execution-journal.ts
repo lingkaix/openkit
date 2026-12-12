@@ -13,6 +13,7 @@ import {
   WorkOwnerSchema,
 } from '@openkit/protocol';
 import { sha256CanonicalJson, sha256Hex } from '@openkit/protocol/digest';
+import { sql } from 'drizzle-orm';
 import { z } from 'zod';
 import {
   auditEventFromRow,
@@ -727,14 +728,11 @@ export function applyControlExecutionJournal(
   const workId = 'execution' in input ? input.execution.workId : readRoot(db, ref).workId;
   if (ref.owner.kind !== 'workspace' || ref.owner.workspaceId !== db.workspaceId)
     throw new Error('Workspace execution owner conflicts.');
-  const turn = db.sqlite.prepare('SELECT record_json FROM control_turns WHERE id=?').get(workId) as
-    | { record_json: string }
-    | undefined;
+  const turn = db.db.get<{ record_json: string; agentSessionId: string | null }>(
+    sql`SELECT record_json, agent_session_id AS agentSessionId FROM control_turns WHERE id=${workId}`
+  );
   if (!turn) throw new Error('Workspace execution requires its admitted Turn.');
-  const record = JSON.parse(turn.record_json) as {
-    owner?: WorkOwner;
-    agentSessionId?: string | null;
-  };
+  const record = { owner: JSON.parse(turn.record_json).owner, agentSessionId: turn.agentSessionId };
   if (!isDeepStrictEqual(record.owner, ref.owner) || !record.agentSessionId)
     throw new Error('Workspace execution requires its actual Worker binding.');
   const roots = db.sqlite

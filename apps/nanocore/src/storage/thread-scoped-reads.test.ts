@@ -104,11 +104,14 @@ it('does not decode sibling Turn metadata or disclose its Item through a Thread 
   await shutdownControlStoreWorkerClient();
   const sqlite = new Database(f.scope.path);
   try {
-    sqlite
-      .prepare(
-        "UPDATE control_turns SET record_json=json_set(record_json,'$.status','unsupported') WHERE id=?"
-      )
-      .run(f.unrelated.id);
+    sqlite.pragma('ignore_check_constraints = ON');
+    try {
+      sqlite
+        .prepare("UPDATE control_turns SET status='unsupported' WHERE id=?")
+        .run(f.unrelated.id);
+    } finally {
+      sqlite.pragma('ignore_check_constraints = OFF');
+    }
     expect(f.store.listThreadTurns(f.workspace.id, f.thread.id).map((turn) => turn.id)).toEqual([
       f.first.id,
       f.second.id,

@@ -172,7 +172,7 @@ async function expectNativeReapRefusal(f: Awaited<ReturnType<typeof fixture>>, m
   try {
     f.db.sqlite
       .prepare(
-        "UPDATE control_turns SET status='interrupted',record_json=json_set(record_json,'$.status','interrupted','$.completedAt',?) WHERE id=?"
+        "UPDATE control_turns SET status='Cancelled',record_json=json_set(record_json,'$.terminalReason','interrupted','$.completedAt',?) WHERE id=?"
       )
       .run(completedAt, f.owner.turnId);
     expect(() =>

@@ -54,7 +54,7 @@ async function expectNativeObservationRefusal(result: Promise<unknown>): Promise
 }
 
 /** Creates an actual persisted admission and Workspace evidence database. */
-async function fixture(value: 'off' | 'on' = 'on') {
+async function fixture(value: 'off' | 'on' = 'on', status: 'pending' | 'running' = 'running') {
   const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-observations-'));
   roots.push(dataRoot);
   const store = createTestStore({ dataRoot });
@@ -66,7 +66,7 @@ async function fixture(value: 'off' | 'on' = 'on') {
     'Request',
     { kind: 'user', id: 'usr_00000000-0000-7000-8000-000000000001' },
     null,
-    { captureCoverage: { scope: 'server', value } }
+    { status, captureCoverage: { scope: 'server', value } }
   );
   const db = openWorkspaceDb(dataRoot, workspace.id);
   databases.push(db);
@@ -477,8 +477,7 @@ describe('durable work observations', () => {
   it.each(['running', 'pending'] as const)(
     'does constant prior-row parse work in the native SQL body for a %s Turn',
     async (status) => {
-      const f = await fixture('off');
-      await f.store.updateTurn(f.owner.turnId, { status });
+      const f = await fixture('off', status);
       await appendWorkObservation(f.db, { ...f.owner, observation: model('warm'), bodies: [] });
       await shutdownControlStoreWorkerClient();
       // This L1 check proves SQL-body parsing only; transport acknowledgement is covered by append/reopen checks.

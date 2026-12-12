@@ -1903,7 +1903,7 @@ function nativeTurnWithVerifiedItems(
     schemaVersion: _header,
     captureCoverage: _coverage,
     requiredFeatures: _features,
-    lifecycleState: _lifecycleState,
+    runOccurrenceId: _runOccurrenceId,
     agentScope: _agentScope,
     cancel_reason: _cancelReason,
     abort_deadline_at: _abortDeadline,

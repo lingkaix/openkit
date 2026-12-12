@@ -543,7 +543,7 @@ describe('native Knowledge maintenance admission', () => {
     expect(skipped.threadId).not.toBe(legacy.threadId);
 
     await f.exec(
-      `UPDATE control_turns SET status='completed', record_json=json_set(record_json,'$.status','completed','$.completedAt','${timestamp}','$.durationMs',1) WHERE id='${legacy.turnId}'`
+      `UPDATE control_turns SET status='Completed', record_json=json_set(record_json,'$.completedAt','${timestamp}','$.durationMs',1) WHERE id='${legacy.turnId}'`
     );
     const legacyTurn = await f.sql(`SELECT * FROM control_turns WHERE id='${legacy.turnId}'`);
     const next = f.input();

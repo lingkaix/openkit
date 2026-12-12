@@ -18,6 +18,8 @@ import {
 } from '@openkit/protocol';
 import type { StorageContent } from '@openkit/storage';
 import type Database from 'better-sqlite3';
+import { sql } from 'drizzle-orm';
+import { drizzle } from 'drizzle-orm/better-sqlite3';
 import { z } from 'zod';
 import { assertItemDeltaSequence, ItemDeltaProtocolError } from '../lib/item-delta-validation.js';
 import type { CommandRequestResponse } from '../lib/store.js';
@@ -53,7 +55,9 @@ import {
   ControlProductPreconditionError,
   decode,
   inlineControlContentBytes,
+  readActiveTurnId,
   readProduct,
+  readProductWithRawRecord,
   tables,
 } from './control-store-product-records.js';
 import {
@@ -83,7 +87,12 @@ import {
   StoredItemV1Schema,
   StoredTaskSteerDispositionV1Schema,
 } from './retained-work-items-v1.js';
-import { StoredTurnV1Schema } from './retained-work-metadata-v1.js';
+import {
+  projectTurnStatus,
+  publishedTurnState,
+  StoredTurnV1Schema,
+  turnRowJson,
+} from './retained-work-metadata-v1.js';
 import { assertServerTurnEventLineage } from './server-turn-event-lineage.js';
 import { serverWorkUnavailable } from './server-work-command.js';
 import { threadSegmentHistory, threadSegmentUsage } from './thread-segmentation.js';
@@ -123,7 +132,7 @@ export function insertSkippedControlTurn(
     .prepare(
       'INSERT INTO control_turns (id,schema_version,revision,record_json,thread_id,agent_session_id,status) VALUES (?,1,1,?,?,NULL,?)'
     )
-    .run(turn.id, JSON.stringify(record), turn.threadId, turn.status);
+    .run(turn.id, turnRowJson(record), turn.threadId, 'Completed');
 }
 
 /** Projects the Vault owner's proved affinity change onto the current exact Workspace Thread revision. */
@@ -495,16 +504,12 @@ function applyProducts(
     if (!['pending', 'running'].includes(String(record.status))) continue;
     if (
       admittedThreads.has(String(record.threadId)) ||
-      sqlite
-        .prepare(
-          `WITH RECURSIVE segments(id) AS (
-            SELECT ? UNION SELECT child.id FROM control_threads child JOIN segments
+      drizzle(sqlite).get(sql`WITH RECURSIVE segments(id) AS (
+            SELECT ${record.threadId} UNION SELECT child.id FROM control_threads child JOIN segments
             ON json_extract(child.record_json,'$.parentThreadId')=segments.id
             WHERE json_extract(child.record_json,'$.segment')>0
           ) SELECT 1 FROM control_turns WHERE thread_id IN (SELECT id FROM segments)
-            AND id<>? AND status IN ('pending','running') LIMIT 1`
-        )
-        .get(record.threadId as string, record.id as string)
+            AND id<>${record.id} AND status IN ('Queued', 'Running', 'Waiting', 'Cancelling') LIMIT 1`)
     )
       throw new PendingRequestCommandError(
         'thread_busy',
@@ -552,7 +557,7 @@ function applyProducts(
       const key = `${kind}:${id}`;
       if (seen.has(key)) throw new ControlProductPreconditionError();
       seen.add(key);
-      const previous = readProduct(sqlite, owner, kind, id);
+      const previous = readProductWithRawRecord(sqlite, owner, kind, id);
       const terminalReplay =
         kind === 'turn' &&
         id === terminalTurnId &&
@@ -617,11 +622,7 @@ function applyProducts(
           previous.record.status !== 'active' ||
           previous.record.entryPath !== 'conversation' ||
           previous.record.threadSource === 'worker' ||
-          sqlite
-            .prepare(
-              "SELECT 1 FROM control_turns WHERE thread_id=? AND status IN ('pending','running') LIMIT 1"
-            )
-            .get(id))
+          readActiveTurnId(sqlite, id))
       )
         throw new ControlProductPreconditionError();
       if (
@@ -646,11 +647,7 @@ function applyProducts(
           ['visibility', 'privateOwnerUserId', 'entryPath', 'threadSource'].some(
             (field) => !isDeepStrictEqual(parent.record[field], record[field])
           ) ||
-          sqlite
-            .prepare(
-              "SELECT 1 FROM control_turns WHERE thread_id=? AND status IN ('pending','running') LIMIT 1"
-            )
-            .get(parent?.record.id as string) ||
+          readActiveTurnId(sqlite, parent?.record.id as string) ||
           sqlite
             .prepare(
               "SELECT 1 FROM control_threads WHERE json_extract(record_json,'$.parentThreadId')=? AND json_extract(record_json,'$.segment')=? AND id<>? LIMIT 1"
@@ -671,15 +668,7 @@ function applyProducts(
       )
         throw new ControlProductPreconditionError();
       checkReplacement(kind, previous?.record, record, terminalTurnId);
-      const retained = previous
-        ? (sqlite.prepare(`SELECT record_json FROM ${tables[kind]} WHERE id=?`).get(id) as {
-            record_json: string;
-          })
-        : undefined;
-      // Preserve the same descriptive extensions as the retired file owner, inside the deciding native transaction.
-      const stored = retained
-        ? (JSON.parse(retained.record_json) as Record<string, unknown>)
-        : undefined;
+      const stored = previous?.rawRecord;
       const replacement = preserveDescriptiveRecord(
         stored,
         previous?.record,
@@ -746,10 +735,18 @@ function applyProducts(
         const agentSessionId = (record.agentSessionId as string | null) ?? null;
         columns.thread_id = threadId;
         columns.agent_session_id = agentSessionId;
+        for (const key of [
+          'cancel_reason',
+          'abort_deadline_at',
+          'effectItemRef',
+          'terminalReason',
+        ]) {
+          if (stored?.[key] === undefined) delete replacement[key];
+          else replacement[key] = stored[key];
+        }
         if (!previous) {
-          columns.status = status;
+          columns.status = publishedTurnState(status);
           if (input.requestedTurnState !== undefined) throw new ControlProductPreconditionError();
-          delete replacement.lifecycleState;
           if (owner.kind === 'workspace') {
             const request = agentRequest?.turnId === id ? agentRequest : undefined;
             const requestKey = request?.kind === 'task' ? request.key : undefined;
@@ -799,11 +796,11 @@ function applyProducts(
         } else if (input.requestedTurnState !== undefined || status !== previous.record.status) {
           if (!workOwner || (!input.requestedTurnState && id !== terminalTurnId))
             throw new ControlProductPreconditionError();
-          const from = workOwner.readTurnFrozenState(String(previous.record.status), stored!);
-          const to = input.requestedTurnState ?? workOwner.readTurnFrozenState(status, {});
+          const from = previous.turnState;
+          if (!from) throw new ControlProductPreconditionError();
+          const to = input.requestedTurnState ?? publishedTurnState(status);
           const publicStatus = status === 'interrupted' ? 'interrupted' : undefined;
-          if (workOwner.toTurnDbStatus(to, publicStatus) !== status)
-            throw new ControlProductPreconditionError();
+          if (projectTurnStatus(to, status) !== status) throw new ControlProductPreconditionError();
           if (from !== to) {
             const edge = workOwner.selectWorkTurnEdge(from, to);
             if (!edge) throw new ControlProductPreconditionError();
@@ -843,9 +840,7 @@ function applyProducts(
             continue;
           }
         }
-        if (stored?.lifecycleState === undefined) delete replacement.lifecycleState;
-        else replacement.lifecycleState = stored.lifecycleState;
-        columns.record_json = JSON.stringify(replacement);
+        columns.record_json = turnRowJson(replacement);
       }
       if (previous) {
         const names = Object.keys(columns).filter((name) => name !== 'id');
@@ -941,11 +936,8 @@ function applyProducts(
     if (
       input.kind === 'agent-session' &&
       (record.status === 'closed' || record.status === 'failed') &&
-      sqlite
-        .prepare(
-          "SELECT 1 FROM control_turns WHERE agent_session_id=? AND status IN ('pending','running')"
-        )
-        .get(record.id)
+      drizzle(sqlite).get(sql`SELECT 1 FROM control_turns WHERE agent_session_id=${record.id}
+          AND status IN ('Queued', 'Running', 'Waiting', 'Cancelling')`)
     )
       throw new ControlProductPreconditionError();
   }
@@ -3386,9 +3378,7 @@ export function applyControlTerminal(
         entry.input.kind === 'item' &&
         (preparedPayloads.get(entry) as { type?: string }).type === 'artifact-reference'
     ) &&
-    db.sqlite
-      .prepare("SELECT 1 FROM control_turns WHERE thread_id=? AND status IN ('pending','running')")
-      .get(turn.threadId)
+    readActiveTurnId(db.sqlite, String(turn.threadId))
   )
     throw new ControlProductPreconditionError();
   if (previous) {

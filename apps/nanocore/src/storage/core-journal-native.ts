@@ -20,6 +20,7 @@ import {
   WorkerCanonicalTerminalEventDataSchema,
 } from '@openkit/worker-protocol';
 import type Database from 'better-sqlite3';
+import { sql } from 'drizzle-orm';
 import type { z } from 'zod';
 import { auditEventFromRow, recordServerAuditEvent } from '../audit-events.js';
 import { requireCurrentDeploymentAdmin } from '../auth/access-token-store.js';
@@ -4443,10 +4444,8 @@ function requireReleaseRefusalHandoff(
   });
   if (
     root.phase !== 'open' ||
-    !workspace.sqlite
-      .prepare(`SELECT 1 FROM control_turns
-      WHERE id=? AND thread_id=? AND agent_session_id=? AND status='running'`)
-      .get(attempt.turnId, attempt.threadId, attempt.agentSessionId) ||
+    !workspace.db.get(sql`SELECT 1 FROM control_turns
+      WHERE id=${attempt.turnId} AND thread_id=${attempt.threadId} AND agent_session_id=${attempt.agentSessionId} AND status='Running'`) ||
     entry.status !== 'admitted' ||
     entry.threadId !== attempt.threadId ||
     entry.turnId !== attempt.turnId
@@ -4767,18 +4766,22 @@ function requireUndeliveredRefusalSuccessor(
   )
     throw held('reservation');
 
-  const turn = workspace.sqlite
-    .prepare(`SELECT status, json_extract(record_json,'$.error.code') AS errorCode,
+  const turn = workspace.db.get<{
+    status: string;
+    reason: string | null;
+    errorCode: string | null;
+    completedAt: string | null;
+  }>(
+    sql`SELECT status, json_extract(record_json,'$.terminalReason') AS reason, json_extract(record_json,'$.error.code') AS errorCode,
     json_extract(record_json,'$.completedAt') AS completedAt FROM control_turns
-    WHERE id=? AND thread_id=? AND agent_session_id=?`)
-    .get(attempt.turnId, attempt.threadId, attempt.agentSessionId) as
-    | { status: string; errorCode: string | null; completedAt: string | null }
-    | undefined;
+    WHERE id=${attempt.turnId} AND thread_id=${attempt.threadId} AND agent_session_id=${attempt.agentSessionId}`
+  );
   const interrupted =
-    turn?.status === 'interrupted' &&
+    turn?.status === 'Cancelled' &&
+    turn.reason === 'interrupted' &&
     turn.errorCode === 'worker_governance_restart_recovery' &&
     !!turn.completedAt;
-  if ((!interrupted && turn?.status !== 'running') || (interrupted && session.state !== 'cleaned'))
+  if ((!interrupted && turn?.status !== 'Running') || (interrupted && session.state !== 'cleaned'))
     throw held('turn');
   return { attempt, session, storage, reservedGeneration, interrupted };
 }

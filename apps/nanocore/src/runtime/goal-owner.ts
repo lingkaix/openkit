@@ -630,8 +630,7 @@ export async function prepareControlGoalCommand(
     ...(stopRelated
       ? {
           workOwner: await import('../storage/work-turn-transition-native.js').then(
-            ({ readTurnFrozenState, transitionTurnLifecycleInTransaction }) => ({
-              readTurnFrozenState,
+            ({ transitionTurnLifecycleInTransaction }) => ({
               transitionTurn: transitionTurnLifecycleInTransaction,
             })
           ),

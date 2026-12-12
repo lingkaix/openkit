@@ -54,6 +54,7 @@ import {
   type ControlProductOwner,
   ControlProductPreconditionError,
   type ControlProductTransition,
+  readActiveTurnId,
   readProduct,
 } from './control-store-product-records.js';
 import {
@@ -78,6 +79,7 @@ import {
 import { createWorkLifecycleOwner } from './work-lifecycle-native.js';
 
 export { createWorkLifecycleOwner };
+
 import type { WorkspaceDb } from './db.js';
 import { pendingPlanStagePath, prepareRetainedProductJson } from './immutable-content.js';
 import { prepareWorkspaceQueueInputBatch } from './workspace-queue-inputs.js';
@@ -682,11 +684,7 @@ function assertPendingTerminalEffects(
       ) ||
       current ||
       turnId !== deriveEntityId('tu', ['invalidation', command.requestIds[0]!]) ||
-      db.sqlite
-        .prepare(
-          "SELECT 1 FROM control_turns WHERE thread_id=? AND status IN ('pending','running')"
-        )
-        .get(command.threadId)
+      readActiveTurnId(db.sqlite, command.threadId)
     )
       throw new ControlProductPreconditionError();
     expected = pendingRecords(db, command.requestIds).map((record) =>

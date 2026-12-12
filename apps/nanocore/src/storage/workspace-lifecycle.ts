@@ -569,7 +569,7 @@ export function readWorkspaceDrainCensus(
     .all<{ child: string }>(sql`
     SELECT 'gate:' || request_id AS child FROM pending_requests WHERE state = 'pending'
     UNION ALL
-    SELECT 'turn:' || id FROM control_turns WHERE status NOT IN ('completed', 'interrupted', 'cancelled', 'failed')
+    SELECT 'turn:' || id FROM control_turns WHERE status IN ('Queued', 'Running', 'Waiting', 'Cancelling')
     UNION ALL
     SELECT 'goal:' || goal_id FROM goals WHERE COALESCE(json_extract(payload_json, '$.disposition.kind'), '')
       NOT IN ('accepted', 'cancelled')
@@ -1476,12 +1476,11 @@ export async function reconcileWorkspaceLifecycles(
         const db = openWorkspaceReadDb(coreDb.dataRoot, workspaceId);
         let turns: string[];
         try {
-          turns = db.sqlite
-            .prepare(
-              "SELECT id FROM control_turns WHERE status IN ('pending', 'running') ORDER BY id"
+          turns = db.db
+            .all<{ id: string }>(
+              sql`SELECT id FROM control_turns WHERE status IN ('Queued', 'Running', 'Waiting', 'Cancelling') ORDER BY id`
             )
-            .pluck()
-            .all() as string[];
+            .map((row) => row.id);
         } finally {
           db.sqlite.close();
         }

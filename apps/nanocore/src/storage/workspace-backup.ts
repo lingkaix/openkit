@@ -44,7 +44,6 @@ import {
   readRetainedV1,
   SEALED_TURN_TERMINALS,
   TurnSchema,
-  TurnStatusSchema,
 } from '@openkit/protocol';
 import {
   assertCanonicalRegularFile,
@@ -60,6 +59,7 @@ import {
   syncCanonicalTree,
 } from '@openkit/storage';
 import Database from 'better-sqlite3';
+import { sql } from 'drizzle-orm';
 import {
   DeploymentAdminRequiredError,
   requireAdministratorOperation,
@@ -575,11 +575,9 @@ function readWorkspaceBlockerFacts(
     // Unknown headers cannot prove inactivity. These scalar scans deliberately
     // do not decode sealed history; their retained-header cost remains observable.
     if (
-      db
-        .prepare(
-          `SELECT 1 FROM control_turns WHERE status NOT IN (${TurnStatusSchema.options.map(() => '?').join(',')}) LIMIT 1`
-        )
-        .get(...TurnStatusSchema.options) ||
+      targetDb.db.get(
+        sql`SELECT 1 FROM control_turns WHERE status NOT IN ('Queued', 'Running', 'Waiting', 'Cancelling', 'Completed', 'Failed', 'Cancelled') LIMIT 1`
+      ) ||
       db
         .prepare(
           `SELECT 1 FROM control_agent_sessions WHERE workspace_id=? AND status NOT IN (${AgentSessionStatusSchema.options.map(() => '?').join(',')}) LIMIT 1`
@@ -600,10 +598,9 @@ function readWorkspaceBlockerFacts(
         .get(workspaceId, ...StoredWorkspaceApplyPlanV1Schema.shape.approvalState.options)
     )
       throw new Error('Unsupported current Workspace state.');
-    for (const id of db
-      .prepare("SELECT id FROM control_turns WHERE status IN ('pending','running')")
-      .pluck()
-      .all() as string[]) {
+    for (const { id } of targetDb.db.all<{ id: string }>(
+      sql`SELECT id FROM control_turns WHERE status IN ('Queued', 'Running', 'Waiting', 'Cancelling')`
+    )) {
       const candidate = turn(id);
       if (!candidate) throw new Error('Missing active Turn authority.');
       add(

@@ -22,12 +22,13 @@ import { testEntityId } from '../test-support/entity-ids.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
 import { notebookImportFixture } from '../test-support/notebook-import.js';
 import { resolveAgentEnvironmentPackage } from '../test-support/prepared-agent-environment.js';
-import { createEncryptedFileVaultBackend } from '../vault/vault-encrypted-file-backend.js';
 import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
+import { createEncryptedFileVaultBackend } from '../vault/vault-encrypted-file-backend.js';
 import { FileStorageAdmission } from './artifacts/file-admission.js';
 import { shutdownControlStoreWorkerClient } from './control-store-worker-client.js';
 import { openCoreDb, openWorkspaceDb } from './db.js';
 import { applyMigrations, applyScopedMigrations } from './migrate.js';
+import { projectTurnStatus, TurnStateSchema } from './retained-work-metadata-v1.js';
 import { WORK_OBSERVATION_TRUNCATION_FEATURE } from './work-observation-collection.js';
 import { appendRecoveredTurnObservation } from './work-observation-recovery.js';
 import { appendWorkObservation, readWorkObservations } from './work-observations.js';
@@ -303,7 +304,7 @@ describe('work observation portable closure', () => {
             exportRoot,
             exported.verified.manifestText,
             path,
-            `${JSON.stringify({ ...header, status: liveHead.status, completedAt: null })}\n`
+            `${JSON.stringify({ ...header, status: projectTurnStatus(TurnStateSchema.parse(liveHead.status)), completedAt: null })}\n`
           );
           expect
             .soft(() => verifyWorkspaceExportTree({ exportRoot }))

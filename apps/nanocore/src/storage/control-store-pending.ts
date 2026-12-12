@@ -27,6 +27,7 @@ import {
   type ControlProductEntry,
   ControlProductEntrySchema,
   ControlProductPreconditionError,
+  readActiveTurnId,
 } from './control-store-product-records.js';
 import type { ControlContentPreparation } from './control-store-products.js';
 import {
@@ -403,11 +404,7 @@ export function applyControlPendingTransition(
       );
       if (
         (archive || transition.admission?.receipt.command === 'thread.archive') &&
-        db.sqlite
-          .prepare(
-            "SELECT 1 FROM control_turns WHERE thread_id=? AND status IN('pending','running')"
-          )
-          .get(input.threadId)
+        readActiveTurnId(db.sqlite, input.threadId)
       )
         assertControlPendingArchive(db, input.threadId, prepared);
       if (archive) assertArchiveMutation(db, archive, input.now);

@@ -45,7 +45,12 @@ import {
   registerNativeThreadLoginValidity,
 } from './native-thread-login.js';
 import { StoredThreadSnapshotV1Schema } from './retained-work-events-v1.js';
-import { StoredTurnV1Schema, StoredWorkOwnerV1Schema } from './retained-work-metadata-v1.js';
+import {
+  projectTurnStatus,
+  StoredTurnV1Schema,
+  StoredWorkOwnerV1Schema,
+  TurnStateSchema,
+} from './retained-work-metadata-v1.js';
 import { serverWorkUnavailable } from './server-work-command.js';
 import {
   assertReapObservationPrefix,
@@ -713,6 +718,7 @@ const turnBindingSchema = StoredTurnV1Schema.pick({
   requiredFeatures: true,
   reasoningEffort: true,
 }).extend({
+  terminalReason: z.string().min(1).optional(),
   observationCutoff: ObservationCutoffSchema.optional(),
   observationCounter: ObservationCounterSchema.optional(),
 });
@@ -788,7 +794,14 @@ export function readControlWorkObservationTurnBinding(
     throw new Error('recovery_required: missing or invalid native observation owner');
 
   const threadMetadata: unknown = JSON.parse(threadRow.metadata);
-  const turnMetadata: unknown = JSON.parse(turnRow.metadata);
+  const turnMetadata = JSON.parse(turnRow.metadata);
+  if (Object.hasOwn(turnMetadata, 'status') || Object.hasOwn(turnMetadata, 'agentSessionId'))
+    throw new Error('recovery_required: duplicate Turn binding');
+  turnMetadata.status = projectTurnStatus(
+    TurnStateSchema.parse(turnRow.status),
+    turnMetadata.terminalReason
+  );
+  turnMetadata.agentSessionId = turnRow.agent_session_id;
   const thread = readRetainedV1(threadMetadata, () => threadBindingSchema.parse(threadMetadata));
   const turn = readRetainedV1(turnMetadata, () => turnBindingSchema.parse(turnMetadata));
   if (
@@ -797,9 +810,7 @@ export function readControlWorkObservationTurnBinding(
     turn.id !== input.turnId ||
     turn.threadId !== input.threadId ||
     turnRow.thread_id !== input.threadId ||
-    turnRow.agent_session_id !== (turn.agentSessionId ?? null) ||
     threadRow.status !== thread.status ||
-    turnRow.status !== turn.status ||
     threadRow.workspace_id !== (owner.kind === 'workspace' ? owner.workspaceId : null) ||
     !isDeepStrictEqual(thread.owner, owner) ||
     !isDeepStrictEqual(turn.owner, owner) ||

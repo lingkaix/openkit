@@ -292,10 +292,10 @@ it('publishes the original Server Turn and its exact input once after a lost ker
         });
       }).immediate();
       const changeStatus = db.prepare('UPDATE control_turns SET status=? WHERE id=?');
-      changeStatus.run('completed', activeIntent.target.turnId);
+      changeStatus.run('Completed', activeIntent.target.turnId);
       assert.throws(() => stageKnowledge(knowledge), /precondition/);
       assert.equal(db.prepare('SELECT count(*) FROM server_work_intents').pluck().get(), 1);
-      changeStatus.run('running', activeIntent.target.turnId);
+      changeStatus.run('Running', activeIntent.target.turnId);
       const prepared = stageKnowledge(knowledge);
       assert.equal(prepared.busy, true);
       assert.equal(prepared.replayed, false);

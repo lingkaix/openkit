@@ -40,11 +40,11 @@ import {
   shutdownControlStoreWorkerClient,
 } from '../storage/control-store-worker-client.js';
 import { openCoreDb, openWorkspaceDb } from '../storage/db.js';
-import { applyMigrations } from '../storage/migrate.js';
 import {
   readDurableOriginalCommitByKey,
   readDurableOriginalCommitByRequestId,
 } from '../storage/lifecycle-commit-p03.js';
+import { applyMigrations } from '../storage/migrate.js';
 import {
   admitTurnWithThreadBindingInTransaction,
   transitionTurnLifecycleInTransaction,
@@ -405,7 +405,7 @@ describe('native Store authority and immutable closure', () => {
     const db = openWorkspaceDb(f.root, f.workspace.id);
     try {
       db.sqlite.exec(`CREATE TRIGGER terminal_store_abort BEFORE UPDATE ON control_turns
-        WHEN NEW.status='completed' BEGIN SELECT RAISE(ABORT,'terminal_store_abort'); END`);
+        WHEN NEW.status='Completed' BEGIN SELECT RAISE(ABORT,'terminal_store_abort'); END`);
       await expect(
         f.store.completeTurn(f.turn.id, { status: 'completed', completedAt }, { items: [item] })
       ).rejects.toMatchObject({ code: 'constraint', commit: 'not-committed' });

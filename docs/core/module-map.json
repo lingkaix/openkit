@@ -486,6 +486,8 @@
           "id": "P31",
           "path": "apps/nanocore/src/storage/control-store-product-records.ts",
           "exports": [
+            "workspaceHistoryWrites",
+            "readActiveTurnId",
             "ArtifactVersionCommit",
             "ArtifactVersionCommitSchema",
             "artifactImportPredecessor",

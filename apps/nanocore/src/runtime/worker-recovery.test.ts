@@ -45,6 +45,7 @@ import {
 import { openCoreDb, openWorkspaceDb, type WorkspaceDb } from '../storage/db.js';
 import { publishImmutableProductJson } from '../storage/immutable-content.js';
 import { applyMigrations, applyScopedMigrations } from '../storage/migrate.js';
+import { turnRowJson } from '../storage/retained-work-metadata-v1.js';
 import { nativeProductScope } from '../storage/workspace-file-records.js';
 import {
   openAdmittedTestNanoHost,
@@ -449,7 +450,7 @@ async function createCheckpointCloseoutFixture(
             ),
           });
         const before = committedTuple();
-        const trigger = `CREATE TRIGGER fixture_terminal_refusal BEFORE UPDATE ON control_turns WHEN NEW.id = '${id}' AND NEW.status IN ('completed','failed','interrupted') BEGIN SELECT RAISE(ABORT, 'fixture-terminal-refusal'); END`;
+        const trigger = `CREATE TRIGGER fixture_terminal_refusal BEFORE UPDATE ON control_turns WHEN NEW.id = '${id}' AND NEW.status IN ('Completed','Failed','Cancelled') BEGIN SELECT RAISE(ABORT, 'fixture-terminal-refusal'); END`;
         workspaceDb.sqlite.exec(trigger);
         const installedTrigger = workspaceDb.sqlite.prepare(
           "SELECT sql FROM sqlite_master WHERE type = 'trigger' AND name = 'fixture_terminal_refusal'"
@@ -1048,9 +1049,9 @@ describe('worker recovery materialization', () => {
             'UPDATE control_turns SET status = ?, agent_session_id = ?, record_json = ?, revision = revision + 1 WHERE id = ?'
           )
           .run(
-            retainedTurn.status,
+            'Completed',
             f.agentSessionId,
-            JSON.stringify({ ...JSON.parse(retainedRow.record_json), ...retainedTurn }),
+            turnRowJson({ ...JSON.parse(retainedRow.record_json), ...retainedTurn }),
             turn.id
           );
         const environmentPackage = await resolveAgentEnvironmentPackage({

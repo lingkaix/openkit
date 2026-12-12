@@ -372,7 +372,7 @@ describe('original native Worker restart before allocation', { timeout: 120_000 
     const originalTurn = f.store.getTurnById(f.turnId);
     const originalCheckpoint = f.checkpoint();
     f.workspaceDb.sqlite.exec(`CREATE TRIGGER refuse_original_terminal
-      BEFORE UPDATE ON control_turns WHEN NEW.id='${f.turnId}' AND NEW.status='failed'
+      BEFORE UPDATE ON control_turns WHEN NEW.id='${f.turnId}' AND NEW.status='Failed'
       BEGIN SELECT RAISE(ABORT, 'Controlled original terminal refusal.'); END`);
     try {
       await expect(f.recover()).rejects.toThrow(
