@@ -32,7 +32,6 @@ import {
   capabilityCallCount,
   readPendingRow,
   workspaceEvidence,
-  writeAgentSessionStatus,
   writeCapabilityCallColumn,
   writePendingHeldResult,
 } from '../test-support/boot-walk-evidence.js';
@@ -112,9 +111,9 @@ describe('B5 attributed Boot recovery', () => {
   );
 
   it(
-    'proves every missing MCP Item on its append rule before the first publication and holds A unchanged when its second append would refuse',
+    'holds both missing MCP Items when two Turns claim the same Item and fills each once after repair',
     async () => {
-      const root = await seedRoot(['Healthy', 'Closed MCP Session']);
+      const root = await seedRoot(['Healthy', 'Conflicting MCP Items']);
       const [healthy, held] = root.workspaceIds as [string, string];
       const seeded = await withSeedStore(root, async (store) => {
         const result: Awaited<ReturnType<typeof seedMcpCallsAcrossTurns>>[] = [];
@@ -122,9 +121,13 @@ describe('B5 attributed Boot recovery', () => {
           result.push(await seedMcpCallsAcrossTurns(store, root, id));
         return result;
       });
-      // Stopped retained-record fault: A's running Turn names a Session that is now closed, so the
-      // second append's own Session rule refuses while the first, sealed Turn would accept.
-      const restore = writeAgentSessionStatus(root.dataRoot, held, seeded[1]!.sessionId, 'closed');
+      // Fault after settlement. The second ledger row claims the first Turn's still missing Item.
+      const [first, second] = seeded[1]!.calls;
+      const setItem = (itemId: string) =>
+        expect(
+          writeCapabilityCallColumn(root.dataRoot, held, second!.callId, 'item_id', itemId)
+        ).toBe(1);
+      setItem(first!.itemId);
       const original = workspaceEvidence(root.dataRoot, held);
 
       const server = await startServer(root);
@@ -134,7 +137,7 @@ describe('B5 attributed Boot recovery', () => {
       // Neither Item reached A: its first Item is not committed ahead of the refused second one.
       expectEvidenceUnchanged(root.dataRoot, held, original);
       expect(bootDecisionLines(server)).toContain(
-        `Turn ${seeded[1]!.calls[1]!.turnId} has no open Session in its Thread.`
+        `MCP boot backfill conflicts with already-decided Item: ${first!.itemId}`
       );
 
       const repeated = await startServer(root);
@@ -152,8 +155,7 @@ describe('B5 attributed Boot recovery', () => {
         expect(published(store, healthy, 0)).toEqual([true, true]);
       });
 
-      // Restoring the original Session while stopped lets the next Boot fill A once.
-      restore();
+      setItem(second!.itemId);
       const corrected = await startServer(root);
       await expectNotHeld(corrected, held);
       await expectServed(corrected, root.workspaceIds, null);

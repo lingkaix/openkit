@@ -657,7 +657,7 @@ export async function seedMcpCalls(
 
 /**
  * Records one terminal MCP call with a missing Item in each of two Turns of one Thread: the first
- * Turn sealed, the second still running under its AgentSession, as a stopped Core leaves them.
+ * Turn sealed, the second still running, as a stopped Core leaves them.
  */
 export async function seedMcpCallsAcrossTurns(
   store: FsStore,
@@ -665,7 +665,6 @@ export async function seedMcpCallsAcrossTurns(
   workspaceId: string
 ) {
   const thread = await store.createThread(workspaceId, 'MCP backfill');
-  const sessionId = testEntityId('as', `as_b5_open_${workspaceId.slice(-12)}`);
   const turns: { turn: Awaited<ReturnType<FsStore['updateTurn']>>; parentItemId: string }[] = [];
   for (const [index, open] of [false, true].entries()) {
     const created = await store.createTurn(workspaceId, thread.id, 'Call MCP', root.actor, null, {
@@ -739,7 +738,7 @@ export async function seedMcpCallsAcrossTurns(
       await shutdownControlStoreWorkerClient();
     }
   });
-  return { threadId: thread.id, sessionId, calls };
+  return { threadId: thread.id, calls };
 }
 
 /** Lists retained non-SQLite files at least as large as the file-backed body. */
