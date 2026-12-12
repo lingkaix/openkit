@@ -17,10 +17,12 @@ import {
   disposeTestStore,
   shutdownTestStoreWorker,
 } from '../test-support/store.js';
+import { admitTestThreadRun, admitTestWorkerTurn } from '../test-support/thread-session-report.js';
 import {
   getControlStoreWorkerClient,
   shutdownControlStoreWorkerClient,
 } from './control-store-worker-client.js';
+import { openWorkspaceDb } from './db.js';
 import { withServerWorkProducer } from './server-work-command.js';
 import {
   nativeProductScope,
@@ -286,28 +288,16 @@ describe('E9 native ingress and monotonic context facts', () => {
     }, 30_000);
   }
 
-  it('retains influence on the real Store-created AgentSession and its bound Turn', async () => {
-    const root = mkdtempSync(join(tmpdir(), 'e9-agent-session-'));
+  it('propagates remote Tool influence through a report and the next Thread binding', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'e9-bound-context-'));
     roots.push(root);
     const store = createTestStore({ dataRoot: root });
-    const workspace = await store.createWorkspace('AgentSession context owner');
+    const workspace = await store.createWorkspace('Bound context owner');
     const thread = await store.createThread(workspace.id, 'Bound context');
-    const sessionInput = {
-      id: allocateEntityId('as'),
-      workspaceId: workspace.id,
-      threadId: thread.id,
-      agentId: 'agent_codex_host',
-      status: 'created' as const,
-      message: null,
-      createdAt: timestamp,
-      updatedAt: timestamp,
-      externallyInfluenced: false,
-    };
-    const session = await store.createAgentSession(sessionInput);
     const options = {
-      status: 'running' as const,
-      agentId: session.agentId,
-      agentSessionId: session.id,
+      status: 'pending' as const,
+      agentId: 'agent_opencode_server',
+      executorKind: 'worker' as const,
       externallyInfluenced: false,
     };
     const turn = await store.createTurn(
@@ -318,74 +308,62 @@ describe('E9 native ingress and monotonic context facts', () => {
       null,
       options
     );
-    await shutdownControlStoreWorkerClient();
-    const reopened = new FsStore({ dataRoot: root });
-    expect(reopened.getAgentSession(session.id)).toMatchObject({ externallyInfluenced: false });
-    expect(reopened.getTurn(workspace.id, thread.id, turn.id)).toMatchObject({
-      externallyInfluenced: false,
-    });
-
-    const toolResult = {
-      id: allocateEntityId('it'),
-      owner: turn.owner,
-      threadId: thread.id,
-      turnId: turn.id,
-      type: 'tool-call' as const,
-      status: 'completed' as const,
-      tool: 'fixture.read',
-      server: 'fixture-mcp',
-      arguments: null,
-      result: 'Untrusted remote result.',
-      error: null,
-      durationMs: 1,
-      createdAt: timestamp,
-      completedAt: timestamp,
-      ingress: 'remote-mcp' as const,
-    };
-    await reopened.createItem(toolResult);
-    expect(reopened.getAgentSession(session.id)).toMatchObject({ externallyInfluenced: true });
-    expect(reopened.getTurn(workspace.id, thread.id, turn.id)).toMatchObject({
-      externallyInfluenced: true,
-    });
-    await reopened.updateAgentSession(session.id, { message: 'Lifecycle only.' });
-    expect(reopened.getAgentSession(session.id)).toMatchObject({ externallyInfluenced: true });
-    const downgrade = { message: 'Counterfault.', externallyInfluenced: false };
+    const db = openWorkspaceDb(root, workspace.id);
     try {
-      await reopened.updateAgentSession(session.id, downgrade);
-    } catch {
-      // A lifecycle caller cannot clear an influenced context.
-    }
-    expect(reopened.getAgentSession(session.id)).toMatchObject({ externallyInfluenced: true });
+      const run = admitTestThreadRun(db, thread.id, turn.id, allocateEntityId('as'), {
+        environmentPackageSnapshotId: 'aepsnap_first',
+        retainedStorage: {
+          storageRef: allocateEntityId('wst'),
+          workSlotRef: 'first',
+          attachmentGeneration: 1,
+        },
+      });
+      const reopened = new FsStore({ dataRoot: root });
+      expect(reopened.getTurn(workspace.id, thread.id, turn.id)).toMatchObject({
+        externallyInfluenced: false,
+      });
 
-    const scope = nativeProductScope(root, turn.owner);
-    for (const fault of ['false', 'omitted'] as const) {
-      const previous = readNativeProduct(scope, 'agent-session', session.id);
-      if (!previous) throw new Error('Native counterfault requires the acknowledged AgentSession.');
-      const record: Record<string, unknown> = { ...previous.record };
-      if (fault === 'omitted') delete record.externallyInfluenced;
-      else record.externallyInfluenced = false;
-      try {
-        await getControlStoreWorkerClient().products(`workspace:${scope.path}`, {
-          products: [
-            {
-              kind: 'agent-session',
-              expectedRevision: previous.revision,
-              record: writeRetainedV1(record),
-            },
-          ],
-        });
-      } catch {
-        // This tests native retention, not Main's field allow-list.
-      }
-      expect(reopened.getAgentSession(session.id)).toMatchObject({ externallyInfluenced: true });
+      const toolResult = {
+        id: allocateEntityId('it'),
+        owner: turn.owner,
+        threadId: thread.id,
+        turnId: turn.id,
+        type: 'tool-call' as const,
+        status: 'completed' as const,
+        tool: 'fixture.read',
+        server: 'fixture-mcp',
+        arguments: null,
+        result: 'Untrusted remote result.',
+        error: null,
+        durationMs: 1,
+        createdAt: timestamp,
+        completedAt: timestamp,
+        ingress: 'remote-mcp' as const,
+      };
+      await reopened.createItem(toolResult);
+      expect(reopened.getTurn(workspace.id, thread.id, turn.id)).toMatchObject({
+        externallyInfluenced: true,
+      });
+      run.report('a'.repeat(64));
+      await reopened.updateTurn(turn.id, {
+        status: 'completed',
+        completedAt: new Date().toISOString(),
+      });
+      const next = await reopened.createTurn(
+        workspace.id,
+        thread.id,
+        'Continue',
+        actor,
+        null,
+        options
+      );
+      const successor = admitTestWorkerTurn(reopened, next, allocateEntityId('as'));
+      expect(successor.externallyInfluenced).toBe(true);
+    } finally {
+      db.sqlite.close();
     }
-    await reopened.updateAgentSession(session.id, { message: 'Still usable after counterfaults.' });
     await shutdownControlStoreWorkerClient();
     const finalStore = new FsStore({ dataRoot: root });
-    expect(finalStore.getAgentSession(session.id)).toMatchObject({
-      externallyInfluenced: true,
-      message: 'Still usable after counterfaults.',
-    });
     expect(finalStore.getTurn(workspace.id, thread.id, turn.id)).toMatchObject({
       externallyInfluenced: true,
     });

@@ -16,32 +16,28 @@ import { publishImmutableProductJson } from '../storage/immutable-content.js';
 import { publishedTurnState, turnRowJson } from '../storage/retained-work-metadata-v1.js';
 import { nativeProductScope } from '../storage/workspace-file-records.js';
 import { createDemoStore } from '../test-support/demo-store.js';
+import { admitTestWorkerTurn } from '../test-support/thread-session-report.js';
 import { terminalizeGovernedWorkerTurn } from './worker-turn-failure.js';
 
-/** Creates one persisted running turn and busy AgentSession. */
+/** Persist a governed Turn and its original T1 launch. */
 async function createFixture() {
   const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-worker-turn-failure-'));
   const store = await createDemoStore({ dataRoot });
-  const turn = await store.createTurn(
+  const queued = await store.createTurn(
     'ws_00000000-0000-7000-8000-000000000001',
     'th_00000000-0000-7000-8000-000000000001',
     'Run governed worker',
     { kind: 'user', id: 'usr_00000000-0000-7000-8000-000000000001' },
     null,
     {
+      startedAt: '2026-07-15T00:00:00.000Z',
+      status: 'pending',
+      agentId: 'agent_codex_host',
+      executorKind: 'worker',
       turnId: 'tu_00000000-0000-7cfa-813c-d5549b2b9ef9',
     }
   );
-  await store.createAgentSession({
-    agentId: 'agent_codex_host',
-    createdAt: turn.startedAt ?? '2026-07-15T00:00:00.000Z',
-    id: 'as_00000000-0000-770e-a08d-6c9479c1d1f5',
-    message: null,
-    status: 'busy',
-    threadId: turn.threadId,
-    updatedAt: turn.startedAt ?? '2026-07-15T00:00:00.000Z',
-    workspaceId: workspaceIdForOwner(turn.owner),
-  });
+  const turn = admitTestWorkerTurn(store, queued, 'as_00000000-0000-770e-a08d-6c9479c1d1f5');
   return { dataRoot, store, turn };
 }
 
@@ -158,15 +154,12 @@ describe('governed worker turn failure projection', () => {
     await projectFailure(restarted);
     await projectFailure(restarted);
     expect(restarted.getTurnById(turn.id)).toEqual(decided);
-    expect(restarted.getAgentSession('as_00000000-0000-770e-a08d-6c9479c1d1f5')).toMatchObject({
-      status: 'failed',
-      message: decided.error!.message,
-    });
+    expect(
+      restarted.getTurnLineage(restarted.getTurnById('tu_00000000-0000-7cfa-813c-d5549b2b9ef9'))
+        ?.launchId
+    ).toBe('as_00000000-0000-770e-a08d-6c9479c1d1f5');
     expect(
       restarted.getTurnEvents(turn.id).filter((event) => event.event === 'turn.completed')
-    ).toHaveLength(1);
-    expect(
-      restarted.getTurnEvents(turn.id).filter((event) => event.event === 'agent.session.updated')
     ).toHaveLength(1);
   });
 
@@ -227,7 +220,7 @@ describe('governed worker turn failure projection', () => {
     expect(await projectFailure(store)).toEqual({ status: 'missing' });
   });
 
-  it('fails an existing turn when its AgentSession was not durably created', async () => {
+  it('fails an existing turn when it failed before launch', async () => {
     const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-worker-turn-failure-'));
     onTestFinished(async () => {
       await shutdownControlStoreWorkerClient();
@@ -238,7 +231,7 @@ describe('governed worker turn failure projection', () => {
     await store.createTurn(
       'ws_00000000-0000-7000-8000-000000000001',
       'th_00000000-0000-7000-8000-000000000001',
-      'Crash before session write',
+      'Crash before launch',
       { kind: 'user', id: 'usr_00000000-0000-7000-8000-000000000001' },
       null,
       {
@@ -262,7 +255,7 @@ describe('governed worker turn failure projection', () => {
     ).toHaveLength(1);
   });
 
-  it('interrupts an anchored turn and session exactly once after restart cleanup', async () => {
+  it('interrupts an anchored turn exactly once after restart cleanup', async () => {
     const { dataRoot, store } = await createFixture();
 
     expect(await projectInterruption(store)).toMatchObject({ status: 'interrupted' });
@@ -278,10 +271,10 @@ describe('governed worker turn failure projection', () => {
       },
       status: 'interrupted',
     });
-    expect(reloaded.getAgentSession('as_00000000-0000-770e-a08d-6c9479c1d1f5')).toMatchObject({
-      message: 'Worker execution was interrupted during NanoCore restart recovery.',
-      status: 'interrupted',
-    });
+    expect(
+      reloaded.getTurnLineage(reloaded.getTurnById('tu_00000000-0000-7cfa-813c-d5549b2b9ef9'))
+        ?.launchId
+    ).toBe('as_00000000-0000-770e-a08d-6c9479c1d1f5');
     expect(
       reloaded
         .getTurnEvents('tu_00000000-0000-7cfa-813c-d5549b2b9ef9')
@@ -302,12 +295,6 @@ describe('governed worker turn failure projection', () => {
 
     await expect(projectFailure(store)).rejects.toThrow('turn store is corrupt');
     turnRead.mockRestore();
-
-    const sessionRead = vi.spyOn(store, 'getAgentSession').mockImplementation(() => {
-      throw new Error('AgentSession store is corrupt');
-    });
-    await expect(projectFailure(store)).rejects.toThrow('AgentSession store is corrupt');
-    sessionRead.mockRestore();
   });
 
   it('preserves a durable successful terminal event when the turn row is still running', async () => {
@@ -347,7 +334,7 @@ describe('governed worker turn failure projection', () => {
     ).toEqual([]);
   });
 
-  it('fails a running turn and session exactly once across store reloads', async () => {
+  it('fails a running turn exactly once across store reloads', async () => {
     const { dataRoot, store } = await createFixture();
 
     expect(await projectFailure(store)).toMatchObject({ status: 'failed' });
@@ -361,10 +348,10 @@ describe('governed worker turn failure projection', () => {
       },
       status: 'failed',
     });
-    expect(reloaded.getAgentSession('as_00000000-0000-770e-a08d-6c9479c1d1f5')).toMatchObject({
-      message: 'Worker execution stopped during NanoCore restart recovery.',
-      status: 'failed',
-    });
+    expect(
+      reloaded.getTurnLineage(reloaded.getTurnById('tu_00000000-0000-7cfa-813c-d5549b2b9ef9'))
+        ?.launchId
+    ).toBe('as_00000000-0000-770e-a08d-6c9479c1d1f5');
     expect(
       reloaded
         .getTurnEvents('tu_00000000-0000-7cfa-813c-d5549b2b9ef9')
@@ -377,17 +364,12 @@ describe('governed worker turn failure projection', () => {
     ).toHaveLength(1);
   });
 
-  it('preserves a completed turn and does not fail its session', async () => {
+  it('preserves a completed turn and its original launch', async () => {
     const { dataRoot, store } = await createFixture();
     const completed = await store.updateTurn('tu_00000000-0000-7cfa-813c-d5549b2b9ef9', {
       completedAt: '2026-07-15T00:00:30.000Z',
       error: null,
       status: 'completed',
-    });
-    await store.updateAgentSession('as_00000000-0000-770e-a08d-6c9479c1d1f5', {
-      message: null,
-      status: 'idle',
-      updatedAt: '2026-07-15T00:00:30.000Z',
     });
     await seedHistoricalEvent(store, completed.id, {
       data: { stopReason: 'completed', turn: completed, type: 'turn-completed' },
@@ -405,10 +387,10 @@ describe('governed worker turn failure projection', () => {
       error: null,
       status: 'completed',
     });
-    expect(reloaded.getAgentSession('as_00000000-0000-770e-a08d-6c9479c1d1f5')).toMatchObject({
-      message: null,
-      status: 'idle',
-    });
+    expect(
+      reloaded.getTurnLineage(reloaded.getTurnById('tu_00000000-0000-7cfa-813c-d5549b2b9ef9'))
+        ?.launchId
+    ).toBe('as_00000000-0000-770e-a08d-6c9479c1d1f5');
     expect(
       reloaded
         .getTurnEvents('tu_00000000-0000-7cfa-813c-d5549b2b9ef9')
@@ -423,11 +405,6 @@ describe('governed worker turn failure projection', () => {
 
   it('repairs missing success events for an already completed turn exactly once', async () => {
     const { dataRoot, store } = await createFixture();
-    await store.updateAgentSession('as_00000000-0000-770e-a08d-6c9479c1d1f5', {
-      message: null,
-      status: 'idle',
-      updatedAt: '2026-07-15T00:00:30.000Z',
-    });
     await store.updateTurn('tu_00000000-0000-7cfa-813c-d5549b2b9ef9', {
       completedAt: '2026-07-15T00:00:30.000Z',
       error: null,
@@ -440,14 +417,6 @@ describe('governed worker turn failure projection', () => {
     const events = new FsStore({ dataRoot }).getTurnEvents(
       'tu_00000000-0000-7cfa-813c-d5549b2b9ef9'
     );
-    expect(
-      events.filter(
-        (event) =>
-          event.event === 'agent.session.updated' &&
-          event.data.type === 'agent-session-updated' &&
-          event.data.agentSession.status === 'idle'
-      )
-    ).toHaveLength(1);
     expect(
       events.filter(
         (event) =>
@@ -480,11 +449,6 @@ describe('governed worker turn failure projection', () => {
         error: originalError,
         status,
       });
-      await store.updateAgentSession('as_00000000-0000-770e-a08d-6c9479c1d1f5', {
-        message: 'Authoritative terminal session state.',
-        status: 'idle',
-        updatedAt: '2026-07-15T00:00:30.000Z',
-      });
 
       expect(await projectFailure(store)).toMatchObject({ status });
 
@@ -493,10 +457,10 @@ describe('governed worker turn failure projection', () => {
         error: originalError,
         status,
       });
-      expect(reloaded.getAgentSession('as_00000000-0000-770e-a08d-6c9479c1d1f5')).toMatchObject({
-        message: 'Authoritative terminal session state.',
-        status: 'idle',
-      });
+      expect(
+        reloaded.getTurnLineage(reloaded.getTurnById('tu_00000000-0000-7cfa-813c-d5549b2b9ef9'))
+          ?.launchId
+      ).toBe('as_00000000-0000-770e-a08d-6c9479c1d1f5');
       expect(
         reloaded
           .getTurnEvents('tu_00000000-0000-7cfa-813c-d5549b2b9ef9')
@@ -509,40 +473,6 @@ describe('governed worker turn failure projection', () => {
       ).toEqual([]);
     }
   );
-
-  it('repairs session and terminal-event projections after the failed turn write persisted', async () => {
-    const { dataRoot, store } = await createFixture();
-    const sessionWrite = vi.spyOn(store, 'updateAgentSession').mockImplementation(() => {
-      throw new Error('AgentSession store unavailable');
-    });
-
-    await expect(projectFailure(store)).rejects.toThrow(AggregateError);
-    sessionWrite.mockRestore();
-    expect(
-      new FsStore({ dataRoot }).getTurnById('tu_00000000-0000-7cfa-813c-d5549b2b9ef9')
-    ).toMatchObject({
-      error: { code: 'worker_governance_restart_recovery' },
-      status: 'failed',
-    });
-
-    expect(await projectFailure(new FsStore({ dataRoot }))).toMatchObject({ status: 'failed' });
-
-    const reloaded = new FsStore({ dataRoot });
-    expect(reloaded.getAgentSession('as_00000000-0000-770e-a08d-6c9479c1d1f5')).toMatchObject({
-      message: 'Worker execution stopped during NanoCore restart recovery.',
-      status: 'failed',
-    });
-    expect(
-      reloaded
-        .getTurnEvents('tu_00000000-0000-7cfa-813c-d5549b2b9ef9')
-        .filter(
-          (event) =>
-            event.event === 'turn.completed' &&
-            event.data.type === 'turn-completed' &&
-            event.data.stopReason === 'error'
-        )
-    ).toHaveLength(1);
-  });
 
   it.each(['worker_governance_restart_recovery', 'unsupported_gateway_feature'])(
     'repairs a missing terminal event after a cold retry of %s without replacing its diagnostic',
@@ -584,9 +514,10 @@ describe('governed worker turn failure projection', () => {
         error: originalError,
         status: 'failed',
       });
-      expect(partial.getAgentSession('as_00000000-0000-770e-a08d-6c9479c1d1f5')).toMatchObject({
-        status: 'failed',
-      });
+      expect(
+        partial.getTurnLineage(partial.getTurnById('tu_00000000-0000-7cfa-813c-d5549b2b9ef9'))
+          ?.launchId
+      ).toBe('as_00000000-0000-770e-a08d-6c9479c1d1f5');
       expect(
         partial
           .getTurnEvents('tu_00000000-0000-7cfa-813c-d5549b2b9ef9')
@@ -600,10 +531,10 @@ describe('governed worker turn failure projection', () => {
         error: originalError,
         status: 'failed',
       });
-      expect(repaired.getAgentSession('as_00000000-0000-770e-a08d-6c9479c1d1f5')).toMatchObject({
-        message: originalError.message,
-        status: 'failed',
-      });
+      expect(
+        repaired.getTurnLineage(repaired.getTurnById('tu_00000000-0000-7cfa-813c-d5549b2b9ef9'))
+          ?.launchId
+      ).toBe('as_00000000-0000-770e-a08d-6c9479c1d1f5');
       const terminalEvents = repaired
         .getTurnEvents('tu_00000000-0000-7cfa-813c-d5549b2b9ef9')
         .filter((event) => event.event === 'turn.completed');
@@ -644,10 +575,10 @@ describe('governed worker turn failure projection', () => {
     });
 
     const reloaded = new FsStore({ dataRoot });
-    expect(reloaded.getAgentSession('as_00000000-0000-770e-a08d-6c9479c1d1f5')).toMatchObject({
-      message: 'The original worker execution failed.',
-      status: 'failed',
-    });
+    expect(
+      reloaded.getTurnLineage(reloaded.getTurnById('tu_00000000-0000-7cfa-813c-d5549b2b9ef9'))
+        ?.launchId
+    ).toBe('as_00000000-0000-770e-a08d-6c9479c1d1f5');
     expect(
       reloaded
         .getTurnEvents('tu_00000000-0000-7cfa-813c-d5549b2b9ef9')

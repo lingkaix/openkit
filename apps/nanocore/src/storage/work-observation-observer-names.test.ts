@@ -24,6 +24,7 @@ import { ensureLocalUser } from '../test-support/local-user.js';
 import { submitTestNanoHostWorkerLease } from '../test-support/nanohost-worker-lease.js';
 import { resolveAgentEnvironmentPackage } from '../test-support/prepared-agent-environment.js';
 import { schedulerFixtureInput } from '../test-support/scheduler-admissions.js';
+import { admitTestWorkerTurn } from '../test-support/thread-session-report.js';
 import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import { FileStorageAdmission } from './artifacts/file-admission.js';
 import { shutdownControlStoreWorkerClient } from './control-store-worker-client.js';
@@ -66,7 +67,7 @@ function workspaceDb(dataRoot: string, workspaceId: string) {
 }
 
 /** Creates an admitted Turn and real storage without a server, runtime or provider process. */
-async function fixture() {
+async function fixture(worker = false) {
   const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-observer-names-'));
   roots.push(dataRoot);
   const coreDb = openCoreDb(dataRoot);
@@ -83,7 +84,16 @@ async function fixture() {
     'Retain observations',
     { kind: 'user', id: userId },
     null,
-    { captureCoverage: { scope: 'server', value: 'on' } }
+    {
+      ...(worker
+        ? {
+            status: 'pending' as const,
+            executorKind: 'worker' as const,
+            agentId: 'agent_codex_host',
+          }
+        : {}),
+      captureCoverage: { scope: 'server', value: 'on' },
+    }
   );
   const db = workspaceDb(dataRoot, workspace.id);
   const owner = { threadId: thread.id, turnId: turn.id };
@@ -157,31 +167,13 @@ async function captureModel(f: Awaited<ReturnType<typeof fixture>>) {
 
 /** Exercises each changed producer, including inherited publication observers. */
 async function captureAllWriters(f: Awaited<ReturnType<typeof fixture>>) {
-  await withTurnModelCapture(
-    {
-      store: f.store,
-      turn: f.turn,
-      workspaceDb: f.db,
-      environment: { systemPrompt: 'Observer test', tools: [] },
-    },
-    async () => captureModel(f)
-  );
   const setup = createTestAgentSetup();
-  const session = await f.store.createAgentSession({
-    id: testEntityId('as', 'observer-names'),
-    agentId: setup.manifest.id,
-    workspaceId: f.db.workspaceId,
-    threadId: f.owner.threadId,
-    status: 'busy',
-    message: null,
-    createdAt: f.turn.startedAt!,
-    updatedAt: f.turn.startedAt!,
-  });
+  const launchId = testEntityId('as', 'observer-names');
   // Admit the original pre-effect Worker graph; terminalization must retain its real journal obligations.
   const environmentPackage = await resolveAgentEnvironmentPackage({
     coreDb: f.coreDb,
     captureCoverage: { scope: 'server', value: 'on' },
-    agentSessionId: session.id,
+    agentSessionId: launchId,
     agentSetup: setup,
     backend: { kind: 'openshell' },
     createdAt: f.turn.startedAt!,
@@ -191,6 +183,19 @@ async function captureAllWriters(f: Awaited<ReturnType<typeof fixture>>) {
     triggerActor: f.turn.triggerActor,
     workspaceRoots: [],
   });
+  f.turn = admitTestWorkerTurn(f.store, f.turn, launchId, {
+    attemptId: testEntityId('attempt', 'observer-names'),
+    environmentPackageSnapshotId: environmentPackage.snapshotId,
+  });
+  await withTurnModelCapture(
+    {
+      store: f.store,
+      turn: f.turn,
+      workspaceDb: f.db,
+      environment: { systemPrompt: 'Observer test', tools: [] },
+    },
+    async () => captureModel(f)
+  );
   await recordAgentEnvironmentPackageSnapshot(f.db, {
     environmentPackage,
     createdAt: f.turn.startedAt!,
@@ -208,7 +213,7 @@ async function captureAllWriters(f: Awaited<ReturnType<typeof fixture>>) {
     turnId: f.turn.id,
     inputRef: schedulerFixtureInput(f.db.workspaceId, f.turn.id, 'Retain observations'),
   });
-  const bindingRef = `fixture-native-binding:${session.id}`;
+  const bindingRef = `fixture-native-binding:${launchId}`;
   const raw = {
     cap: randomBytes(32).toString('base64url'),
     ctl: randomBytes(32).toString('base64url'),
@@ -219,7 +224,7 @@ async function captureAllWriters(f: Awaited<ReturnType<typeof fixture>>) {
     entry,
     bindingRef,
     {
-      agentSessionId: session.id,
+      agentSessionId: launchId,
       packageSnapshotId: environmentPackage.snapshotId,
       workerCapabilityTokenHash: hashWorkerRouteToken(raw.cap),
       workerControlTokenHash: hashWorkerRouteToken(raw.ctl),
@@ -239,11 +244,12 @@ async function captureAllWriters(f: Awaited<ReturnType<typeof fixture>>) {
     targetId: `test-target-${f.turn.id}`,
     allocationRef: attempt.bindingRef,
   });
-  await f.store.updateTurn(f.turn.id, { agentSessionId: session.id }, { journalIntents });
+  await f.store.updateTurn(f.turn.id, { agentId: setup.manifest.id }, { journalIntents });
+  expect(f.store.getTurnLineage(f.turn)?.launchId).toBe(launchId);
   const lineage = {
     workspaceId: f.db.workspaceId,
     ...f.owner,
-    agentSessionId: session.id,
+    agentSessionId: launchId,
     packageSnapshotId: environmentPackage.snapshotId,
     requestId: 'observer-names',
   };
@@ -283,7 +289,7 @@ async function captureAllWriters(f: Awaited<ReturnType<typeof fixture>>) {
     },
   });
   const terminal = await terminalizeGovernedWorkerTurn({
-    agentSessionId: session.id,
+    agentSessionId: launchId,
     completedAt: new Date().toISOString(),
     errorCode: 'worker_governance_restart_recovery',
     message: 'Worker execution was interrupted during NanoCore restart recovery.',
@@ -315,7 +321,7 @@ function gap(
 // Owner: RET plus the pre-reset F4 ruling in evidence/freeze-audit/consensus.md: historical aliases are refused.
 describe('retained observer names', () => {
   it('RET Collection Responsibility: "Each point writes only in its observer value obs" — real writers and publications use the new names', async () => {
-    const f = await fixture();
+    const f = await fixture(true);
     await captureAllWriters(f);
     const rows = nativeRows(f.db, f.turn.id);
     expect(rows.map((row) => [row.type, row.obs])).toEqual([
@@ -335,7 +341,7 @@ describe('retained observer names', () => {
   });
 
   it('RET Observation Ledger Envelope: "Append only" — canonical v1 names and additive annotations reopen without changing native metadata bytes', async () => {
-    const f = await fixture();
+    const f = await fixture(true);
     await captureAllWriters(f);
     await appendWorkObservation(f.db, {
       ...f.owner,
@@ -580,7 +586,7 @@ describe('retained observer names', () => {
         .rejects.toThrow();
     }
     expect.soft(nativeRows(f.db, f.turn.id).map((row) => row.obs)).toEqual(current);
-    const typed = await fixture();
+    const typed = await fixture(true);
     await captureAllWriters(typed);
     for (const row of nativeRows(typed.db, typed.turn.id).filter(
       (row) => row.type !== 'content.published'
