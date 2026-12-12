@@ -6056,7 +6056,7 @@ describe('W4 round-eight refused setup cleanup', () => {
               nativeRoot,
               'th_00000000-0000-7912-a2a7-b0a76905d908',
               'opencode',
-              'agent-session-references',
+              'launch-references',
               'launch_00000000-0000-72e9-8940-31943ef35325'
             )
           );
@@ -6205,7 +6205,7 @@ describe('W4 round-eight refused setup cleanup', () => {
                   nativeRoot,
                   'th_00000000-0000-7912-a2a7-b0a76905d908',
                   'opencode',
-                  'agent-session-references',
+                  'launch-references',
                   'launch_00000000-0000-769f-a853-e982e631bc69'
                 )
               )

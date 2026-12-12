@@ -167,7 +167,7 @@ interface HarnessSession {
    * not be proved; the binding then takes no Turn.
    */
   failed: boolean;
-  /** Digest of the reference stored under this AgentSession id, once one is ready. */
+  /** Digest of the reference stored under this launch ID, once one is ready. */
   handleDigest: string | null;
   readonly resident: WorkerResidentSession;
   /** A Shim binding shares this close with startup rollback and desired stop. */
@@ -230,7 +230,7 @@ export interface WorkerHarnessOptions {
   readonly integration: SandboxIntegrationClient;
   /** Test projection of the retained `/openkit/threads` root. */
   readonly threadRootDirectory?: string | undefined;
-  /** Private writable root for disposable AgentSession control and Turn-private outputs. */
+  /** Private writable root for disposable Harness handle control and Turn-private outputs. */
   readonly rootDirectory?: string | undefined;
   /** Sandbox root containing owner-materialized AEP and Context references. */
   readonly sandboxRoot?: string | undefined;
@@ -255,14 +255,14 @@ class ResidentRuntime {
   private readonly clock: WorkerClock | undefined;
   private readonly sessions = new Map<string, HarnessSession>();
 
-  /** Starts with an empty AgentSession registry. */
+  /** Starts with an empty Harness handle registry. */
   public constructor(options: WorkerHarnessOptions, clock?: WorkerClock) {
     this.adapters = options.adapters ?? WORKER_ADAPTERS;
     this.clock = clock;
     this.environment = options.environment ?? process.env;
     this.integration = options.integration;
     this.threadRootDirectory = resolve(options.threadRootDirectory ?? '/openkit/threads');
-    this.rootDirectory = resolve(options.rootDirectory ?? '/openkit/harness/agent-sessions');
+    this.rootDirectory = resolve(options.rootDirectory ?? '/openkit/harness/handles');
     this.sandboxRoot = resolve(options.sandboxRoot ?? '/openkit');
   }
 
@@ -894,7 +894,7 @@ class ResidentRuntime {
 
   /**
    * Proves the adapter's handle and projects it. The first ready reference is stored under the
-   * AgentSession id; the adapter decides when its conversation carries that authority. A resumed
+   * launch ID; the adapter decides when its conversation carries that authority. A resumed
    * binding stores only the exact carried reference. A different reference is reported as unknown
    * and never replaces the stored one.
    */
@@ -952,7 +952,7 @@ class ResidentRuntime {
     return new Uint8Array(reference);
   }
 
-  /** Stores one ready reference under its AgentSession id, atomically and privately. */
+  /** Stores one ready reference under its launch ID, atomically and privately. */
   private async storeReference(session: HarnessSession, reference: Uint8Array): Promise<void> {
     const path = this.referencePath(session.launchId, session.threadId, this.adapterId!);
     await mkdir(dirname(path), { mode: 0o700, recursive: true });
@@ -961,9 +961,9 @@ class ResidentRuntime {
     await rename(staging, path);
   }
 
-  /** Retained reference slot of one AgentSession, outside the disposable control root. */
+  /** Retained reference slot of one launch ID, outside the disposable control root. */
   private referencePath(launchId: string, threadId: string, adapterId: string): string {
-    return join(this.runtimeRoot(threadId, adapterId), 'agent-session-references', launchId);
+    return join(this.runtimeRoot(threadId, adapterId), 'launch-references', launchId);
   }
 
   /** Projects the canonical Thread/runtime root into the injected filesystem in tests. */

@@ -251,13 +251,13 @@ export interface SandboxTurnWorkspaceAdmission {
 
 /** Exact product and desired-runtime inputs for AgentSession continuity inspection or close. */
 export interface WorkerGovernanceHarnessContinuityInput {
-  /** AgentSession identity on the newly acquired admission lease during post-dispatch commit. */
+  /** launch ID on the newly acquired admission lease during post-dispatch commit. */
   readonly admissionLaunchId?: string;
   /** Newly acquired execution attempt ignored only after exact lineage validation. */
   readonly admissionAttemptId?: string;
   /** Commits the successor attempt's input and binding write-ahead before any retirement effect. */
   readonly beforeRetirementEffect?: (residentBindingRef?: string) => Promise<void>;
-  /** Current Core AgentSession identity. */
+  /** Current Core launch ID. */
   readonly launchId: string;
   /** Desired compatibility key; absent for proof-only inspection before package planning. */
   readonly sessionCompatibilityKey?: string;
@@ -341,12 +341,12 @@ export class WorkerInputRecoveryRequiredError extends TurnStartValidationError {
 }
 
 /**
- * Resume pair a successor AgentSession presents at `session.open`: the predecessor AgentSession
+ * Resume pair a successor AgentSession presents at `session.open`: the predecessor launch
  * id as locator and the native handle digest Core recorded when it accepted that predecessor's
  * ready proof.
  */
 export interface WorkerGovernanceNativeResume {
-  /** Predecessor AgentSession id under which the Harness stored the restricted reference. */
+  /** Predecessor launch ID under which the Harness stored the restricted reference. */
   readonly locator: string;
   /** Lowercase hex SHA-256 of that stored reference. */
   readonly digest: string;

@@ -14,8 +14,8 @@ import { serializeKnowledgePageFixture } from '../test-support/knowledge-page.js
 import { ensureLocalUser, FIXTURE_LOCAL_USER_ID } from '../test-support/local-user.js';
 import { createTestServerWorkStore } from '../test-support/server-work-store.js';
 import { shutdownTestStoreWorker } from '../test-support/store.js';
-import { readTestWorkspaceNotebookSelection } from '../test-support/workspace-notebook.js';
 import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
+import { readTestWorkspaceNotebookSelection } from '../test-support/workspace-notebook.js';
 import {
   type KnowledgeMaintenanceDependencies,
   maintainKnowledgeAgent,
@@ -61,7 +61,6 @@ async function fixture(
     knowledge: [],
     itemRevisions: [],
     artifacts: [],
-    agentSessions: [],
     turnEvents: [],
     initialNotebookFiles: {
       'index.md': '---\nokf_version: "0.2"\n---\n# Human correction\n',

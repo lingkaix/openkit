@@ -58,7 +58,7 @@ describe('Worker identity admission', () => {
       f.executor.prepareLaunchForTurn(f.store, { ...f.input, freshLaunchId: id })
     ).rejects.toMatchObject({
       code: 'recovery_required',
-      message: 'The reserved AgentSession identity is invalid.',
+      message: 'The reserved launch ID is invalid.',
     });
     expect(f.read).not.toHaveBeenCalled();
     expect(f.store.getTurnLineage(f.input.turn)?.launchId).toBeNull();

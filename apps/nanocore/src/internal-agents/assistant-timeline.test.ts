@@ -63,7 +63,6 @@ describe('Assistant Timeline selection', () => {
       knowledge: [],
       itemRevisions: [],
       artifacts: [],
-      agentSessions: [],
       turnEvents: [],
       ...notebookImportFixture({ workspaceId: workspace.id, knowledge: [] }),
     });

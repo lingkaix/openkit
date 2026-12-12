@@ -187,7 +187,7 @@ export interface ResolveAgentEnvironmentPackageInput {
   captureCoverage: AgentEnvironmentCaptureCoverage;
   /** Complete manifest and provider selection resolved before materialization. */
   agentSetup: ResolvedAgentSetup;
-  /** AgentSession id that the package will govern. */
+  /** launch ID that the package will govern. */
   launchId: string;
   /** Exact preparation snapshot for an ordered same-Turn successor. */
   packageSnapshotId?: string;
@@ -1313,7 +1313,7 @@ export function assertRunSkillSelectionsIncluded(
  * @param adapter Runtime adapter that will consume the supply.
  * @param workspaceId Workspace owning the Skill catalog.
  * @param dataRoot Core data root containing the catalog.
- * @param launchId Exact AgentSession identity owning the supply input paths.
+ * @param launchId Exact launch ID owning the supply input paths.
  * @param runSelections Exact run input from the canonical Turn, without any catalog mutation.
  * @returns Catalog-resolved Skill supply entries.
  * @throws DeterministicAgentPreparationError when the adapter has no declared filesystem Skill form.

@@ -3247,7 +3247,7 @@ function assertExistingWorkspaceDirectoryParents(workspaceRoot: string): void {
     join(workspaceRoot, 'artifacts'),
     join(workspaceRoot, 'reviews'),
     join(workspaceRoot, 'runtime'),
-    join(workspaceRoot, 'runtime', 'agent-sessions'),
+    join(workspaceRoot, 'runtime', 'launches'),
   ]) {
     if (lstatSync(path, { throwIfNoEntry: false })) {
       assertCanonicalDirectory(path);
@@ -3841,7 +3841,7 @@ export function listExportableAgentEnvironmentPackageSnapshots(
   workspaceId: string
 ): AgentEnvironmentPackageSnapshotReadRecord[] {
   assertWorkspaceOwner(workspaceDb, workspaceId);
-  const root = agentSessionsRoot(workspaceDb);
+  const root = launchesRoot(workspaceDb);
 
   if (!existsSync(root)) {
     return [];
@@ -3913,7 +3913,7 @@ export function listExportableAgentEnvironmentPackageSnapshots(
  *
  * @param workspaceDb Workspace that owns the snapshot.
  * @param path Canonical snapshot file path.
- * @param launchId Parent AgentSession directory name.
+ * @param launchId Parent launch directory name.
  * @param snapshotId Snapshot file name without extension.
  * @returns Validated snapshot record.
  */
@@ -3991,7 +3991,7 @@ export function validateSnapshotRecord(
   const record: AgentEnvironmentPackageSnapshotRecord = { ...parsed, snapshot };
 
   assertWorkspaceOwner(workspaceDb, record.workspaceId);
-  assertPathSegment(record.launchId, 'AgentSession id');
+  assertPathSegment(record.launchId, 'launch ID');
   assertPathSegment(record.snapshotId, 'snapshot id');
 
   if (
@@ -4016,18 +4016,18 @@ export function validateSnapshotRecord(
 }
 
 /**
- * Resolves the workspace-owned AgentSession directory.
+ * Resolves the workspace-owned launch directory.
  *
  * @param workspaceDb Workspace ownership metadata.
- * @returns Absolute AgentSession root.
+ * @returns Absolute launch root.
  */
-export function agentSessionsRoot(workspaceDb: WorkspaceDb): string {
-  return agentSessionsRootAtDatabasePath(workspaceDb.sqlite.name);
+export function launchesRoot(workspaceDb: WorkspaceDb): string {
+  return launchesRootAtDatabasePath(workspaceDb.sqlite.name);
 }
 
 /** Resolves only the immutable-file namespace; this path grants no database ownership. */
-export function agentSessionsRootAtDatabasePath(databasePath: string): string {
-  return join(dirname(dirname(databasePath)), 'runtime', 'agent-sessions');
+export function launchesRootAtDatabasePath(databasePath: string): string {
+  return join(dirname(dirname(databasePath)), 'runtime', 'launches');
 }
 
 /**

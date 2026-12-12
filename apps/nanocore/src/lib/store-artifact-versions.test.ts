@@ -161,7 +161,6 @@ describe('Artifact immutable version authority', () => {
         knowledge: [],
         itemRevisions: source.store.listWorkspaceItemRevisions(source.workspace.id),
         artifacts: source.store.listArtifacts(source.workspace.id),
-        agentSessions: [],
         turnEvents: [],
         notebookInitialization: {
           requestId: '00000000-0000-7000-8000-000000000003',

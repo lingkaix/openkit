@@ -721,7 +721,7 @@ function harnessFixture(
       nativeRoot,
       'th_00000000-0000-730e-88b8-d76794f39a2f',
       adapterId,
-      'agent-session-references',
+      'launch-references',
       launchId
     );
   return {

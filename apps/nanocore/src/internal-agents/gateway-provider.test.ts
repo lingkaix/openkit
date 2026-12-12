@@ -1842,7 +1842,6 @@ describe('internal Agent Gateway provider', () => {
         knowledge: [],
         itemRevisions: [],
         artifacts: [],
-        agentSessions: [],
         turnEvents: [],
         ...notebookImportFixture({ workspaceId, knowledge: [] }),
       });

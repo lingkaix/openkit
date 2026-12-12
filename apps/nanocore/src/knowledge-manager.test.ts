@@ -78,7 +78,6 @@ async function importedStore(
     knowledge: demo.knowledge,
     itemRevisions: [],
     artifacts: [],
-    agentSessions: [],
     turnEvents: [],
     ...notebookImportFixture({ workspaceId: demo.workspace.id, knowledge: demo.knowledge }),
   });

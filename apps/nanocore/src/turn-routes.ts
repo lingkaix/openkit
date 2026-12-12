@@ -53,7 +53,7 @@ const activeTurnCloseouts = new WeakMap<CoreDb, Map<string, Promise<void>>>();
 /**
  * Projects one durable Turn onto the ordinary product-safe response shape.
  *
- * @param turn Durable or protocol Turn that may carry AgentSession identity.
+ * @param turn Durable or protocol Turn that may carry launch ID.
  * @returns Ordinary Turn projection without `launchId`.
  */
 function projectOrdinaryTurn(turn: TurnReadModel) {

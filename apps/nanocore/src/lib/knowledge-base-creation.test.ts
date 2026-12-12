@@ -52,7 +52,6 @@ it('retains the trusted reminted import base before Notebook publication', async
     knowledge: [],
     itemRevisions: [],
     artifacts: [],
-    agentSessions: [],
     turnEvents: [],
     initialNotebookFiles: {},
     notebookInitialization: {

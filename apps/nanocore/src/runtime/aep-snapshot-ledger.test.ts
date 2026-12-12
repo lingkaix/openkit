@@ -164,7 +164,7 @@ function snapshotPath(
     'workspaces',
     workspaceDb.workspaceId,
     'runtime',
-    'agent-sessions',
+    'launches',
     environmentPackage.scope.launchId,
     'aep-snapshots',
     `${environmentPackage.snapshotId}.json`

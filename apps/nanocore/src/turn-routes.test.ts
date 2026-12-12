@@ -121,7 +121,7 @@ class RecordingTurnExecutor implements TurnExecutor {
    *
    * @param _store Store inspected by runtime-owned executors; unused for this fresh fixture.
    * @param input Static AEP inputs for the future Turn.
-   * @returns Fresh AgentSession identity and compatibility key.
+   * @returns Fresh launch ID and compatibility key.
    */
   public async prepareLaunchForTurn(
     _store: FsStore,

@@ -60,7 +60,7 @@ import {
 } from './storage/control-store-worker-client.js';
 import { openCoreDb, openWorkspaceDb, serverStoragePath } from './storage/db.js';
 import { applyMigrations } from './storage/migrate.js';
-import { agentSessionsRoot } from './storage/workspace-file-records.js';
+import { launchesRoot } from './storage/workspace-file-records.js';
 import {
   mutateAdmittedTestNanoHost,
   openAdmittedTestNanoHost,
@@ -1086,7 +1086,7 @@ it('recomputes schema impact when the selected launch AEP goes missing', async (
   ]);
 
   const originalAepPath = join(
-    agentSessionsRoot(f.db),
+    launchesRoot(f.db),
     accepted.launchId,
     'aep-snapshots',
     `${accepted.packageSnapshotId}.json`

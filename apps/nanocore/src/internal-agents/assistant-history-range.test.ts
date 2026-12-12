@@ -102,7 +102,6 @@ async function fixture(
     itemRevisions: [],
     knowledge: [],
     artifacts: [],
-    agentSessions: [],
     turnEvents: [],
     ...notebookImportFixture({ workspaceId, knowledge: [], userId: LOCAL_USER_ID }),
   });

@@ -101,7 +101,7 @@ describe('worker Context Package authority reader', () => {
         'workspaces',
         'ws_00000000-0000-7000-8000-000000000001',
         'runtime',
-        'agent-sessions',
+        'launches',
         launchId,
         'aep-snapshots'
       );

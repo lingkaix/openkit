@@ -61,7 +61,7 @@ export interface RecordWorkerRuntimeProvenanceEvidenceInput {
   threadId: string;
   /** Outer OpenKit turn id. */
   turnId: string;
-  /** Outer worker AgentSession id. */
+  /** Outer worker launch ID. */
   launchId: string;
   /** Governance backend family. */
   backendType: string;

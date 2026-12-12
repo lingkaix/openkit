@@ -352,7 +352,7 @@ Workspace restore, move, recovery finish/abandon/reactivate and deleted-Workspac
 
 Data-root administration and Workspace transfer handlers expose inferred exact-key operation joins. Their existing backup verification and staged-publication fallbacks use safe typed operation errors; common framing never identifies storage boundary subclasses. Storage ownership, compensation and retained bytes are unchanged.
 
-AgentSession canonical records retain private `retainedStorage` association, slot and original attachment generation beside native proof. Absent facts or historical generations remain readable and unknown, without inference from current binding state; WorkerStorageBinding keeps current attachment authority. Portable export clears source-deployment AgentSession facts; same-deployment backup retains canonical record bytes. See [AgentSession Continuity](legacy:docs/specs/20260704-agent_session_continuity.md) for the owning lifecycle.
+Launch records retain private `retainedStorage` association, slot and original attachment generation beside native proof. Absent facts or historical generations remain readable and unknown, without inference from current binding state; WorkerStorageBinding keeps current attachment authority. Portable export clears source-deployment launch facts; same-deployment backup retains canonical record bytes. See [AgentSession Continuity](legacy:docs/specs/20260704-agent_session_continuity.md) for the owning lifecycle.
 
 The archive definition that remains is `workspace.archive-download`. Web Portability and the administrator CLI consume that stream without JSON-encoding archive bytes. Remote MCP omits and refuses the definition before archive processing.
 

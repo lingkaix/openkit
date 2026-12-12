@@ -295,7 +295,7 @@ export interface PendingRequestRecord {
   readonly requesterKind: PendingRequesterKind;
   /** Agent id when an agent asked. */
   readonly agentId: string | null;
-  /** AgentSession id when an agent asked. */
+  /** launch ID when an agent asked. */
   readonly launchId: string | null;
   /** Responsible user. */
   readonly responsibleUserId: string;
@@ -393,7 +393,7 @@ export interface RaisePendingRequestInput {
   readonly requesterKind: PendingRequesterKind;
   /** Agent id when an agent asked. */
   readonly agentId?: string | null;
-  /** AgentSession id when an agent asked. */
+  /** launch ID when an agent asked. */
   readonly launchId?: string | null;
   /** Responsible user. */
   readonly responsibleUserId: string;

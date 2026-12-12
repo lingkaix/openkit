@@ -32,8 +32,8 @@ import {
 import { applyMigrations, applyScopedMigrations } from './storage/migrate.js';
 import { ensureLocalUser } from './test-support/local-user.js';
 import { notebookImportFixture } from './test-support/notebook-import.js';
-import { corruptTestWorkspaceNotebookCommit } from './test-support/workspace-notebook-corruption.js';
 import { recordWorkspaceOwnerMembership } from './test-support/workspace-membership.js';
+import { corruptTestWorkspaceNotebookCommit } from './test-support/workspace-notebook-corruption.js';
 
 /** Real current administrator, Workspace query owner and separately published Server notebook. */
 async function fixture(imported = false) {
@@ -66,7 +66,6 @@ async function fixture(imported = false) {
         knowledge: [],
         itemRevisions: [],
         artifacts: [],
-        agentSessions: [],
         turnEvents: [],
         ...notebookImportFixture({ workspaceId: importedWorkspaceId, knowledge: [], userId }),
       })

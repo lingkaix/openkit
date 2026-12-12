@@ -318,7 +318,7 @@ test('session export admits only a Thread/runtime/Turn capture, never native sta
     for (const rejected of [
       'events.jsonl',
       'thread_one/codex/native/state_5.sqlite',
-      'thread_one/pi/agent-session-references/as_one',
+      'thread_one/pi/launch-references/as_one',
       'thread_one/codex/capture/turn_one/../../native/state_5.sqlite',
       'thread_one/unknown/capture/turn_one/events.jsonl',
       'thread_one/codex/capture/turn_one',

@@ -1217,7 +1217,7 @@ export interface WorkerGovernanceTurnExecutorOptions {
   backend: WorkerGovernanceBackend;
   /** Optional Core database used to persist workspace synchronization records. */
   coreDb?: CoreDb | undefined;
-  /** Optional deterministic AgentSession id factory for tests. */
+  /** Optional deterministic launch ID factory for tests. */
   createLaunchId?: (() => string) | undefined;
   /** Optional clock for deterministic tests. */
   now?: (() => string) | undefined;
@@ -1351,7 +1351,7 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
     if (!isEntityId('launch', input.freshLaunchId)) {
       throw new TurnStartValidationError(
         'recovery_required',
-        'The reserved AgentSession identity is invalid.',
+        'The reserved launch ID is invalid.',
         409
       );
     }
@@ -2005,7 +2005,7 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
     if (prepared.launchId !== preparation.freshLaunchId || prepared.launchId === current.id) {
       throw new TurnStartValidationError(
         'recovery_required',
-        'Replacement AgentSession identity changed after scheduler dispatch.',
+        'Replacement launch ID changed after scheduler dispatch.',
         409
       );
     }
@@ -4602,7 +4602,7 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
     let terminalObserved = false;
     if (errors.length === 0) {
       if (!launchId) {
-        errors.push(new Error('The governed worker turn is missing its AgentSession id.'));
+        errors.push(new Error('The governed worker turn is missing its launch ID.'));
       } else {
         try {
           if (workerFinalStatus) {
@@ -5829,7 +5829,7 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
    * Joins live, restored or retiring binding proof to immutable attachment without backfilling it.
    *
    * @param store Store that owns the proof-producing AgentSession.
-   * @param launchId Exact binding's durable AgentSession identity.
+   * @param launchId Exact binding's durable launch ID.
    * @param digest Ready proof accepted by that binding.
    * @param retainedStorage Actual association, work slot and generation held by that binding.
    * @param packageSnapshotId Immutable package that supplied the original binding.

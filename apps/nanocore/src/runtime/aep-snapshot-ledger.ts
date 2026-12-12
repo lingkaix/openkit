@@ -25,10 +25,10 @@ import { workspaceDbPath } from '../storage/fs-layout.js';
 import {
   type AgentEnvironmentPackageSnapshotReadRecord,
   type AgentEnvironmentPackageSnapshotRecord,
-  agentSessionsRoot,
-  agentSessionsRootAtDatabasePath,
   assertPathSegment,
   assertWorkspaceOwner,
+  launchesRoot,
+  launchesRootAtDatabasePath,
   readSnapshotRecord,
   snapshotDigest,
   validateSnapshotRecord,
@@ -120,7 +120,7 @@ export function requireAgentEnvironmentPackageSnapshot(
   assertPathSegment(snapshotId, 'snapshot id');
   const startedAt = performance.now();
   try {
-    const root = agentSessionsRoot(workspaceDb);
+    const root = launchesRoot(workspaceDb);
     let owner: { path: string; launchId: string } | undefined;
     if (existsSync(root)) {
       if (!lstatSync(root).isDirectory()) {
@@ -154,7 +154,7 @@ export function requireAgentEnvironmentPackageSnapshot(
         }
         if (!entry.isFile()) continue;
         // Only an actual named record owns a session id; unrelated directory names are ignored.
-        assertPathSegment(sessionEntry.name, 'AgentSession id');
+        assertPathSegment(sessionEntry.name, 'launch ID');
         // Export refuses duplicate ids rather than choosing by createdAt; lookup stays fail-closed.
         if (owner) throw new Error(`Duplicate agent environment package snapshot: ${snapshotId}`);
         owner = { path, launchId: sessionEntry.name };
@@ -207,7 +207,7 @@ export function findNamedAgentEnvironmentPackageSnapshot(
   assertWorkspaceOwner(workspaceDb, workspaceId);
   const path = snapshotPath(workspaceDb, launchId, snapshotId);
 
-  const root = agentSessionsRoot(workspaceDb);
+  const root = launchesRoot(workspaceDb);
   return findNamedSnapshotAtPath(workspaceDb, root, path, launchId, snapshotId);
 }
 
@@ -224,9 +224,9 @@ export function findNamedAgentEnvironmentPackageSnapshotAtDataRoot(
   snapshotId: string
 ): AgentEnvironmentPackageSnapshotReadRecord | null {
   assertPathSegment(workspaceId, 'Workspace id');
-  assertPathSegment(launchId, 'AgentSession id');
+  assertPathSegment(launchId, 'launch ID');
   assertPathSegment(snapshotId, 'snapshot id');
-  const root = agentSessionsRootAtDatabasePath(workspaceDbPath(dataRoot, workspaceId));
+  const root = launchesRootAtDatabasePath(workspaceDbPath(dataRoot, workspaceId));
   const path = join(root, launchId, 'aep-snapshots', `${snapshotId}.json`);
   return findNamedSnapshotAtPath({ workspaceId }, root, path, launchId, snapshotId);
 }
@@ -260,8 +260,8 @@ export function readAgentEnvironmentPackageSnapshotInventory(
   workspaceDb: WorkspaceDb,
   launchId: string
 ): readonly string[] | null {
-  assertPathSegment(launchId, 'AgentSession id');
-  const root = agentSessionsRoot(workspaceDb);
+  assertPathSegment(launchId, 'launch ID');
+  const root = launchesRoot(workspaceDb);
   const directory = join(root, launchId, 'aep-snapshots');
   for (const parent of [dirname(root), root, join(root, launchId), directory]) {
     const entry = lstatSync(parent, { throwIfNoEntry: false });
@@ -355,12 +355,12 @@ function requireMatchingSnapshotRecord(
  * Resolves the canonical snapshot file path.
  *
  * @param workspaceDb Workspace that owns the snapshot.
- * @param launchId AgentSession directory id.
+ * @param launchId launch directory id.
  * @param snapshotId Snapshot file id.
  * @returns Absolute canonical snapshot path.
  */
 function snapshotPath(workspaceDb: WorkspaceDb, launchId: string, snapshotId: string): string {
-  assertPathSegment(launchId, 'AgentSession id');
+  assertPathSegment(launchId, 'launch ID');
   assertPathSegment(snapshotId, 'snapshot id');
-  return join(agentSessionsRoot(workspaceDb), launchId, 'aep-snapshots', `${snapshotId}.json`);
+  return join(launchesRoot(workspaceDb), launchId, 'aep-snapshots', `${snapshotId}.json`);
 }

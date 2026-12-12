@@ -69,7 +69,7 @@ describe('Remote MCP Workspace export retained snapshot refusal', () => {
           'workspaces',
           workspace.id,
           'runtime',
-          'agent-sessions',
+          'launches',
           'launch_00000000-0000-7903-b33d-ca8a08f35a67',
           'aep-snapshots'
         );

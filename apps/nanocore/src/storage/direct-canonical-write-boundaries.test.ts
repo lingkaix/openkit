@@ -26,13 +26,13 @@ import { feedbackFilePath, readTurnFeedback, updateTurnFeedback } from '../runti
 import { testEntityId } from '../test-support/entity-ids.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
 import { notebookImportFixture } from '../test-support/notebook-import.js';
+import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import { readTestWorkspaceNotebookSelection } from '../test-support/workspace-notebook.js';
 import { captureWorkspaceSourceFixture } from '../test-support/workspace-source.js';
 import {
   readEncryptedFileVaultText,
   writeEncryptedFileVaultJsonAtomically,
 } from '../vault/vault-encrypted-file-store.js';
-import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import { readControlKnowledgeHead } from './control-store-knowledge-heads.js';
 import { writeStorageJsonAtomically } from './data-root-backup.js';
 import { openCoreDb, openWorkspaceDb } from './db.js';
@@ -176,7 +176,6 @@ function workspaceImportPayload(
     turns: [],
     itemRevisions: [],
     artifacts: [],
-    agentSessions: [],
     turnEvents: [],
   };
 }

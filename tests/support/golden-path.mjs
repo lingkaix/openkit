@@ -310,7 +310,7 @@ async function stub() {
           )?.function;
           assert.ok(submit, 'The real Artifact submission tool must be advertised');
           const outputRoot = submit.description.match(
-            /\/openkit\/sessions\/as_[a-z0-9-]+\/outputs\b/
+            /\/openkit\/sessions\/launch_[a-z0-9-]+\/outputs\b/
           )?.[0];
           assert.ok(outputRoot, 'Use the output root advertised to the Worker');
           if (step === 1)

@@ -705,7 +705,7 @@ async function createClosedPredecessorFixture(
     dataRoot,
     'workspaces',
     DEMO_WORKSPACE_ID,
-    'runtime/agent-sessions',
+    'runtime/launches',
     predecessor.lineage.launchId,
     'aep-snapshots',
     `${predecessor.lineage.packageSnapshotId}.json`

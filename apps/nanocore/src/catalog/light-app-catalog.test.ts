@@ -567,7 +567,6 @@ describe('Light App definition catalog', () => {
       threadMaterialBindings: [],
       workspaceMaterialRevisions: [],
       workspaceMaterials: [],
-      agentSessions: [],
       turnEvents: [],
       portableFileState: {
         claims: new Map(),

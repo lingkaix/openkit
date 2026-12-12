@@ -54,7 +54,7 @@ export interface CreateVaultUseAuditedBackendInput {
   readonly planId?: string;
   /** Injection receipt id when available. */
   readonly receiptId?: string;
-  /** AgentSession id when available. */
+  /** launch ID when available. */
   readonly launchId?: string;
   /** Capability call id when available. */
   readonly capabilityCallId?: string;

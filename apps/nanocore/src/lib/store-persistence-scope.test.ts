@@ -538,7 +538,6 @@ function fixture() {
       turns: [],
       itemRevisions: [],
       artifacts: [],
-      agentSessions: [],
       turnEvents: [],
       stageWorkspace: ({ workspaceRoot }) => {
         mkdirSync(join(workspaceRoot, 'opaque', 'nested'), { recursive: true });
@@ -797,7 +796,6 @@ async function unpublishedWorkspaceFixture(kind: 'general' | 'personal' | 'stopp
       ...retained,
       knowledge: [],
       artifacts: [],
-      agentSessions: [],
     });
   return { dataRoot, store, create };
 }

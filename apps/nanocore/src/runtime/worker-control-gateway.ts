@@ -1888,9 +1888,9 @@ export class WorkerControlGateway {
   }
 
   /**
-   * Reads a product-safe live session snapshot by AgentSession id.
+   * Reads a product-safe live session snapshot by launch ID.
    *
-   * @param launchId AgentSession id bound to the worker.
+   * @param launchId launch ID bound to the worker.
    * @returns Session snapshot, or null when no session is registered.
    */
   public getSessionSnapshotByLaunchId(launchId: string): WorkerControlSessionSnapshot | null {

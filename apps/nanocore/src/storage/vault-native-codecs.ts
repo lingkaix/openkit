@@ -485,7 +485,7 @@ export interface VaultGrantRecord {
   readonly subjectSummary: string | null;
   /** Target agent id when applicable. */
   readonly targetAgentId: string | null;
-  /** Target AgentSession id when applicable. */
+  /** Target launch ID when applicable. */
   readonly targetLaunchId: string | null;
   /** Target capability id when applicable. */
   readonly targetCapabilityId: string | null;
@@ -546,7 +546,7 @@ export interface CreateVaultGrantInput {
   readonly subjectSummary?: string | null;
   /** Target agent id when applicable. */
   readonly targetAgentId?: string | null;
-  /** Target AgentSession id when applicable. */
+  /** Target launch ID when applicable. */
   readonly targetLaunchId?: string | null;
   /** Target capability id when applicable. */
   readonly targetCapabilityId?: string | null;
@@ -853,7 +853,7 @@ export interface VaultUseRecord {
   readonly planId: string | null;
   /** Injection receipt id when receipt-linked. */
   readonly receiptId: string | null;
-  /** AgentSession id when available. */
+  /** launch ID when available. */
   readonly launchId: string | null;
   /** Capability call id when available. */
   readonly capabilityCallId: string | null;
@@ -909,7 +909,7 @@ export interface CreateVaultUseRecordInput {
   readonly planId?: string | null;
   /** Injection receipt id when receipt-linked. */
   readonly receiptId?: string | null;
-  /** AgentSession id when available. */
+  /** launch ID when available. */
   readonly launchId?: string | null;
   /** Capability call id when available. */
   readonly capabilityCallId?: string | null;
@@ -1337,7 +1337,7 @@ export interface VaultInjectionReceiptRecord {
   readonly planId: string;
   /** Vault grant used by this receipt. */
   readonly grantId: string;
-  /** AgentSession id when the receipt belongs to an AgentSession. */
+  /** launch ID when the receipt belongs to an AgentSession. */
   readonly launchId: string | null;
   /** Capability call id when the receipt belongs to one capability call. */
   readonly capabilityCallId: string | null;
@@ -1384,7 +1384,7 @@ export interface CreateVaultInjectionReceiptInput {
   readonly planId: string;
   /** Vault grant used by this receipt. */
   readonly grantId: string;
-  /** AgentSession id when the receipt belongs to an AgentSession. */
+  /** launch ID when the receipt belongs to an AgentSession. */
   readonly launchId?: string | null;
   /** Capability call id when the receipt belongs to one capability call. */
   readonly capabilityCallId?: string | null;

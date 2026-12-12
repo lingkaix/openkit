@@ -929,7 +929,7 @@ describe('ensureLayout', () => {
   it.each([
     [
       'aep-snapshot',
-      'workspaces/ws_00000000-0000-7c7e-8bee-4b823f4bb792/runtime/agent-sessions/session/aep-snapshots/snapshot.json',
+      'workspaces/ws_00000000-0000-7c7e-8bee-4b823f4bb792/runtime/launches/session/aep-snapshots/snapshot.json',
     ],
     ['workspace-markdown', 'workspaces/ws_00000000-0000-7c7e-8bee-4b823f4bb792/files/README.md'],
     [
@@ -1060,7 +1060,7 @@ describe('ensureLayout', () => {
       workspacePaths.lightApps,
       workspacePaths.threads,
       workspacePaths.runtime,
-      workspacePaths.runtimeAgentSessions,
+      workspacePaths.runtimeLaunches,
       workspacePaths.logsNanocore,
       workspacePaths.logsWorker,
     ]) {

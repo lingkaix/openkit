@@ -260,7 +260,7 @@ export interface PrepareLaunchForTurnInput {
   readonly attemptId?: string;
   /** Complete selected agent setup used by the final AEP resolution. */
   readonly agentSetup: ResolvedAgentSetup;
-  /** Fresh AgentSession id reserved for replacement or first creation. */
+  /** Fresh launch ID reserved for replacement or first creation. */
   readonly freshLaunchId: string;
   /** Client request id associated with the future Turn. */
   readonly requestId: string | null;
@@ -287,11 +287,11 @@ export type ReleasedResident = NonNullable<
   ReturnType<typeof import('./nanohost-attempt-records.js').readReleasedResident>
 >;
 
-/** Runtime-owned AgentSession identity and exact key accepted before lease acquisition. */
+/** Runtime-owned launch ID and exact key accepted before lease acquisition. */
 export interface PreparedLaunchForTurn {
   /** Transient exact Login proposal; not part of retained or public shapes. */
   readonly harnessLoginSelection?: PreparedHarnessLoginSelection;
-  /** Reused or fresh AgentSession id authorized for the future Turn. */
+  /** Reused or fresh launch ID authorized for the future Turn. */
   readonly launchId: string;
   /** Exact authored or native-continuation selection captured before slot planning. */
   readonly workerStorageChoice?: SchedulerWorkerStorageChoice;
@@ -332,7 +332,7 @@ export interface TurnStartRuntimeContext {
   /** Fences capacity retry before the first published materialization effect. */
   readonly onMaterialization?: () => void;
   readonly attemptId?: string;
-  /** Scheduler-owned AgentSession id used when a lease already reserved lineage. */
+  /** Scheduler-owned launch ID used when a lease already reserved lineage. */
   launchId?: string;
   /** Complete selected manifest and resolved provider inputs for governed workers. */
   agentSetup?: ResolvedAgentSetup;

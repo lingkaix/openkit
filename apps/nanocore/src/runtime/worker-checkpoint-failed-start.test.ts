@@ -614,7 +614,7 @@ describe('checkpoint-owned never-submitted failed start', () => {
           package: readFileSync(
             join(
               dirname(dirname(f.workspaceDb.sqlite.name)),
-              'runtime/agent-sessions',
+              'runtime/launches',
               f.attempt.launchId!,
               'aep-snapshots',
               `${f.attempt.inputRef}.json`
@@ -657,7 +657,7 @@ describe('checkpoint-owned never-submitted failed start', () => {
             package: readFileSync(
               join(
                 dirname(dirname(f.workspaceDb.sqlite.name)),
-                'runtime/agent-sessions',
+                'runtime/launches',
                 f.attempt.launchId!,
                 'aep-snapshots',
                 `${f.attempt.inputRef}.json`

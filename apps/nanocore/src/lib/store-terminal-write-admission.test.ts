@@ -141,7 +141,7 @@ async function seedMcpBootItem(input: {
         join(
           dirname(dirname(workspaceDb.sqlite.name)),
           'runtime',
-          'agent-sessions',
+          'launches',
           environmentPackage.scope.launchId,
           'aep-snapshots'
         ),

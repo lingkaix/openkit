@@ -288,7 +288,7 @@ it.each([
           nativeRoot,
           'th_00000000-0000-730e-88b8-d76794f39a2f',
           'deepseek',
-          'agent-session-references',
+          'launch-references',
           'launch_00000000-0000-7397-a3ad-a996640592a3'
         )
       );
@@ -388,7 +388,7 @@ it.each([
               nativeRoot,
               'th_00000000-0000-730e-88b8-d76794f39a2f',
               'deepseek',
-              'agent-session-references',
+              'launch-references',
               'launch_00000000-0000-70ba-9934-6a70762ca1b9'
             )
           )
@@ -413,7 +413,7 @@ it.each([
             nativeRoot,
             'th_00000000-0000-730e-88b8-d76794f39a2f',
             'deepseek',
-            'agent-session-references',
+            'launch-references',
             'launch_00000000-0000-70ba-9934-6a70762ca1b9'
           )
         )
@@ -450,7 +450,7 @@ it.each([
             nativeRoot,
             'th_00000000-0000-730e-88b8-d76794f39a2f',
             'deepseek',
-            'agent-session-references',
+            'launch-references',
             'launch_00000000-0000-7429-892b-d1d94ce87a03'
           )
         )

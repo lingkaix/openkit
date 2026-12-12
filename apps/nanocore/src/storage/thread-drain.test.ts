@@ -23,10 +23,7 @@ import {
   beginSandboxStopInTransaction,
   completeSandboxStopAtomicInTransaction,
 } from './sandbox-stop-atomic.js';
-import {
-  agentSessionRuntimeBindings,
-  harnessInstanceRecords,
-} from './schema/nanohost-harness-runtime.js';
+import { harnessHandles, harnessInstanceRecords } from './schema/nanohost-harness-runtime.js';
 import {
   initialWorkspaceAgentScope,
   stoppedChatAgentScopes,
@@ -109,10 +106,6 @@ it('S12 clears both Harness counts with the last binding and replays the same St
     });
     mutateAdmittedTestNanoHost(core, (sqlite) => {
       const native = drizzle(sqlite);
-      native
-        .update(agentSessionRuntimeBindings)
-        .set({ lifecycleState: 'active', currentAttemptId: 'attempt', currentTurnId: 'turn' })
-        .run();
       native.update(harnessInstanceRecords).set({ activeTurnCount: 1 }).run();
     });
     const read = () =>
@@ -120,7 +113,7 @@ it('S12 clears both Harness counts with the last binding and replays the same St
         const native = drizzle(sqlite);
         return {
           harness: native.select().from(harnessInstanceRecords).get(),
-          bindings: native.select().from(agentSessionRuntimeBindings).all().length,
+          bindings: native.select().from(harnessHandles).all().length,
         };
       });
     expect(read()).toMatchObject({

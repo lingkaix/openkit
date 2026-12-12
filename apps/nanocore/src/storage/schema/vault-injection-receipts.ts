@@ -24,7 +24,7 @@ export const vaultInjectionReceipts = sqliteTable(
     grantScope: text('grant_scope').notNull(),
     grantOwnerId: text('grant_owner_id').notNull(),
     grantGeneration: integer('grant_generation').notNull(),
-    /** AgentSession id when the receipt belongs to an AgentSession. */
+    /** launch ID when the receipt belongs to an AgentSession. */
     launchId: text('launch_id'),
     /** Capability call id when the receipt belongs to one capability call. */
     capabilityCallId: text('capability_call_id'),

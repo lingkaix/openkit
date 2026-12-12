@@ -88,7 +88,7 @@ export interface WorkerAdapterResult {
 
 /**
  * The adapter's restricted native handle. `ready` carries the exact reference bytes the
- * Harness stores under the AgentSession id; their SHA-256 is the `nativeHandleDigest`.
+ * Harness stores under the launch ID; their SHA-256 is the `nativeHandleDigest`.
  */
 export type WorkerNativeHandle =
   | { readonly state: 'pending' }
@@ -166,7 +166,7 @@ export interface WorkerHostManagedLogin {
 
 /** Input to open one resident native binding for one AgentSession. */
 export interface WorkerResidentOpenInput {
-  /** Exact Core AgentSession identity. */
+  /** Exact Core launch ID. */
   readonly launchId: string;
   /** Disposable AgentSession-private control root below `/openkit`. */
   readonly controlRoot: string;
@@ -297,7 +297,7 @@ export interface WorkerResidentAdapter {
    * effect remains live; otherwise cleanup ownership must remain with the Harness and admission
    * stays fenced.
    *
-   * @param input AgentSession identity, roots, loopback, environment, and resume reference.
+   * @param input launch ID, roots, loopback, environment, and resume reference.
    * @returns The live binding.
    */
   openSession(input: WorkerResidentOpenInput): Promise<WorkerResidentSession>;

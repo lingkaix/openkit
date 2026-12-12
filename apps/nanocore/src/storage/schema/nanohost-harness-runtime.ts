@@ -28,7 +28,7 @@ export const sandboxRuntimeRecords = sqliteTable(
     imageDigest: text('image_digest').notNull(),
     /** Fixed static environment class. */
     environmentClass: text('environment_class').notNull(),
-    /** Aggregate open AgentSession capacity. */
+    /** Aggregate open participant capacity. */
     maxOpenSessions: integer('max_open_sessions').notNull(),
     /** Aggregate Harness Instance capacity. */
     maxHarnesses: integer('max_harnesses').notNull(),
@@ -92,11 +92,11 @@ export const harnessInstanceRecords = sqliteTable(
     protocolVersion: integer('protocol_version').notNull(),
     /** Bounded product-safe capability summary. */
     capabilitiesJson: text('capabilities_json').notNull(),
-    /** Open AgentSession capacity. */
+    /** Open participant capacity. */
     maxOpenSessions: integer('max_open_sessions').notNull(),
     /** Active Turn capacity. */
     maxActiveTurns: integer('max_active_turns').notNull(),
-    /** Current open AgentSession occupancy. */
+    /** Current open participant occupancy. */
     openSessionCount: integer('open_session_count').notNull(),
     /** Current active Turn occupancy. */
     activeTurnCount: integer('active_turn_count').notNull(),

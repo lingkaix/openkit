@@ -65,7 +65,7 @@ export interface StartTurnInput
   attemptId?: string;
   /** Continues the exact Scheduler-owned Turn after acknowledged predecessor release. */
   continueRunningWorkerTurn?: true;
-  /** Scheduler-owned AgentSession id used when a lease already reserved lineage. */
+  /** Scheduler-owned launch ID used when a lease already reserved lineage. */
   launchId?: string;
   /** Optional dependencies for tests and future orchestration expansion. */
   dependencies?: StartTurnDependencies;

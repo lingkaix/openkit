@@ -2333,7 +2333,7 @@ function assertTraceShape(value: unknown): asserts value is WorkerContextPackage
     [trace.threadId, 'Thread id'],
     [trace.turnId, 'Turn id'],
     [trace.requestId, 'Request id'],
-    [trace.launchId, 'AgentSession id'],
+    [trace.launchId, 'launch ID'],
     [trace.packageSnapshotId, 'AEP snapshot id'],
     [trace.contextPackageId, 'Context Package id'],
     [trace.workerRequestItemId, 'Worker request Item id'],

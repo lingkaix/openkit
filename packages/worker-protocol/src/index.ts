@@ -1059,7 +1059,7 @@ export type WorkerErrorEnvelope = z.infer<typeof WorkerErrorEnvelopeSchema>;
  */
 export function workerSessionInputPaths(launchId: string | undefined) {
   if (!isEntityId('launch', launchId)) {
-    throw new Error('Worker inputs require a canonical AgentSession identity.');
+    throw new Error('Worker inputs require a canonical launch ID.');
   }
   const root = `/openkit/sessions/${launchId}`;
   return {

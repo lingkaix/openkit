@@ -198,7 +198,7 @@ export type TurnWorkspaceMaterialization = z.infer<typeof TurnWorkspaceMateriali
 
 /** Existing AgentSession summary used by the pure planner. */
 export interface ExistingSessionCompatibility {
-  /** Existing AgentSession id. */
+  /** Existing launch ID. */
   launchId: string;
   /** Stored compatibility-key digest. */
   compatibilityKey: string;

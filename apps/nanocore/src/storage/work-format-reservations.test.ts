@@ -43,7 +43,6 @@ function portableThread(record: unknown) {
     turns: [],
     itemRevisions: [],
     artifacts: [],
-    agentSessions: [],
     turnEvents: [],
   }).threads[0];
 }

@@ -18,7 +18,7 @@ import { openControlStoreProductReadHandle } from '../storage/control-store-prod
 import { shutdownControlStoreWorkerClient } from '../storage/control-store-worker-client.js';
 import { transitionAdmittedNanoHostRuntimeTarget } from '../storage/nanohost-transport-owner.js';
 import { resolveAdmittedNanoHostWorkerBinding } from '../storage/nanohost-worker-binding.js';
-import { agentSessionsRoot, nativeProductScope } from '../storage/workspace-file-records.js';
+import { launchesRoot, nativeProductScope } from '../storage/workspace-file-records.js';
 import {
   readAdmittedTestNanoHost,
   reopenAdmittedTestNanoHost,
@@ -513,7 +513,7 @@ async function fixture(
       // Deliberate missing-owner fault only after actual immutable snapshot publication.
       rmSync(
         join(
-          agentSessionsRoot(workspaceDb!),
+          launchesRoot(workspaceDb!),
           launchId,
           'aep-snapshots',
           `${environmentPackage.snapshotId}.json`

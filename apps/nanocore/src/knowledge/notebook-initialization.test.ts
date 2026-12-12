@@ -348,7 +348,6 @@ User-authored note.
         knowledge: [],
         itemRevisions: [],
         artifacts: [],
-        agentSessions: [],
         turnEvents: [],
         initialNotebookFiles: {
           'index.md': '---\nokf_version: "0.2"\n---\n# Authored imported index\n',
@@ -427,7 +426,6 @@ ${body}`;
         knowledge: [],
         itemRevisions: [],
         artifacts: [],
-        agentSessions: [],
         turnEvents: [],
         notebookInitialization: {
           requestId,

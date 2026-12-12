@@ -439,7 +439,7 @@ describe('Pi real Integration lifecycle', () => {
           f.nativeRoot,
           'th_00000000-0000-730e-88b8-d76794f39a2f',
           'pi',
-          'agent-session-references',
+          'launch-references',
           'launch_00000000-0000-7f03-8682-76a52604a84a'
         )
       );
@@ -482,7 +482,7 @@ describe('Pi real Integration lifecycle', () => {
             f.nativeRoot,
             'th_00000000-0000-730e-88b8-d76794f39a2f',
             'pi',
-            'agent-session-references',
+            'launch-references',
             'launch_00000000-0000-7f03-8682-76a52604a84a'
           )
         ).equals(reference)
@@ -973,7 +973,7 @@ describe('Pi real Integration lifecycle', () => {
           f.nativeRoot,
           'th_00000000-0000-730e-88b8-d76794f39a2f',
           'pi',
-          'agent-session-references',
+          'launch-references',
           'launch_00000000-0000-7f03-8682-76a52604a84a'
         )
       );
@@ -1058,7 +1058,7 @@ describe('Pi real Integration lifecycle', () => {
             f.nativeRoot,
             'th_00000000-0000-730e-88b8-d76794f39a2f',
             'pi',
-            'agent-session-references',
+            'launch-references',
             'launch_00000000-0000-7ccb-a600-607d092dffc8'
           )
         ).equals(reference)
@@ -1100,7 +1100,7 @@ describe('Pi real Integration lifecycle', () => {
             f.nativeRoot,
             'th_00000000-0000-730e-88b8-d76794f39a2f',
             'pi',
-            'agent-session-references',
+            'launch-references',
             'launch_00000000-0000-7f03-8682-76a52604a84a'
           ),
           'utf8'

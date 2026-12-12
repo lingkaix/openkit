@@ -85,7 +85,7 @@ describe('Thread and runtime capture paths', () => {
     ).toThrow();
   });
 
-  it('derives AgentSession input paths only for canonical AgentSession identities', () => {
+  it('derives launch input paths only for canonical launch IDs', () => {
     const id = 'launch_01890f3e-0000-7000-8000-000000000001';
     expect(workerSessionInputPaths(id)).toEqual({
       root: `/openkit/sessions/${id}`,
@@ -107,7 +107,7 @@ describe('Thread and runtime capture paths', () => {
       `${id}/extra`,
     ]) {
       expect(() => workerSessionInputPaths(invalid)).toThrow(
-        'Worker inputs require a canonical AgentSession identity.'
+        'Worker inputs require a canonical launch ID.'
       );
     }
   });

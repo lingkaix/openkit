@@ -673,7 +673,7 @@ describe('Pi Harness integration', () => {
         bad.nativeRoot,
         'th_00000000-0000-730e-88b8-d76794f39a2f',
         'pi',
-        'agent-session-references',
+        'launch-references',
         predecessor
       );
       await mkdir(dirname(referencePath), { recursive: true });
@@ -693,7 +693,7 @@ describe('Pi Harness integration', () => {
             bad.nativeRoot,
             'th_00000000-0000-730e-88b8-d76794f39a2f',
             'pi',
-            'agent-session-references',
+            'launch-references',
             'launch_00000000-0000-7f75-8638-e5ca0f7f5a57'
           )
         )

@@ -488,7 +488,7 @@ async function recordWorkerRetryLease(
  * @param store Store that owns the Turn.
  * @param workspaceDb Workspace database that stores the package snapshot.
  * @param turnId Turn the package must match.
- * @param launchId AgentSession id stored on the package.
+ * @param launchId launch ID stored on the package.
  */
 async function recordProvenanceRequiredStaleBootPackage(
   store: FsStore,
@@ -1524,7 +1524,7 @@ class FakeTurnExecutor implements TurnExecutor {
    *
    * @param store Store inspected for a current Thread AgentSession.
    * @param input Static AEP inputs for the future Turn.
-   * @returns Fresh or reusable AgentSession identity and compatibility key.
+   * @returns Fresh or reusable launch ID and compatibility key.
    */
   public prepareLaunchForTurn(
     store: FsStore,

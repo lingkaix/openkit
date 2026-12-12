@@ -22,10 +22,10 @@ interface DecodedSseFrame {
 }
 
 /**
- * Parses one ordinary SSE frame while tolerating a leaked internal AgentSession event.
+ * Parses one ordinary SSE frame.
  *
  * @param data JSON SSE frame data.
- * @returns Product envelope or a withheld internal sequence.
+ * @returns Product envelope.
  */
 function decodeSseFrame(data: string): DecodedSseFrame {
   let payload: unknown;

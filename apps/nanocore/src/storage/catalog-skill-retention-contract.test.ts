@@ -35,7 +35,7 @@ import { recordWorkspaceOwnerMembership } from '../test-support/workspace-member
 import { shutdownControlStoreWorkerClient } from './control-store-worker-client.js';
 import { openCoreDb, openWorkspaceDb } from './db.js';
 import { applyMigrations, applyScopedMigrations } from './migrate.js';
-import { agentSessionsRoot } from './workspace-file-records.js';
+import { launchesRoot } from './workspace-file-records.js';
 
 const ENTRY_ID = 'retention-example';
 const SKILL_PATH = 'SKILL.md';
@@ -409,7 +409,7 @@ describe('public Skill retention through catalog.skill-purge', () => {
     expect(before.revision).toBe(3);
 
     const snapshotsRoot = join(
-      agentSessionsRoot(f.workspaceDb),
+      launchesRoot(f.workspaceDb),
       snapshot.scope.launchId,
       'aep-snapshots'
     );

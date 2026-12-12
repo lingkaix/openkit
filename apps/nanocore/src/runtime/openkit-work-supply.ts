@@ -153,7 +153,7 @@ export const OPENKIT_WORK_TOOL_DEFINITIONS = [
   {
     name: 'work.peer.list',
     description:
-      'List other AgentSessions currently in your Sandbox through opaque handles valid only within this Turn. Thread metadata requires current read access.',
+      'List other participants currently in your Sandbox through opaque handles valid only within this Turn. Thread metadata requires current read access.',
     inputSchema: mcpInputSchema(WorkListPeersArgsSchema),
   },
   {

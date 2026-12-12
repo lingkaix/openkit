@@ -190,8 +190,8 @@ export interface WorkspaceLayoutPaths {
   threads: string;
   /** Workspace runtime output directory. */
   runtime: string;
-  /** Workspace AgentSession runtime directory. */
-  runtimeAgentSessions: string;
+  /** Workspace launch runtime directory. */
+  runtimeLaunches: string;
   /** Workspace review directory. */
   reviews: string;
   /** Workspace change-review directory. */
@@ -409,7 +409,7 @@ export function ensureWorkspaceLayoutRoot(workspaceRoot: string): WorkspaceLayou
     sources: join(workspaceRoot, 'sources'),
     threads: join(workspaceRoot, 'threads'),
     runtime: join(workspaceRoot, 'runtime'),
-    runtimeAgentSessions: join(workspaceRoot, 'runtime', 'agent-sessions'),
+    runtimeLaunches: join(workspaceRoot, 'runtime', 'launches'),
     reviews: join(workspaceRoot, 'reviews'),
     reviewsWorkspace: join(workspaceRoot, 'reviews', 'workspace'),
     evidence: join(workspaceRoot, 'evidence'),

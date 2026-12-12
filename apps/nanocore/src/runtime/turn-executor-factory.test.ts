@@ -16659,7 +16659,7 @@ describe('createConfiguredTurnExecutor', () => {
             dataRoot,
             'workspaces',
             workspaceId,
-            'runtime/agent-sessions',
+            'runtime/launches',
             original.launchId,
             'aep-snapshots',
             `${originalPackage.snapshotId}.json`
@@ -16677,7 +16677,7 @@ describe('createConfiguredTurnExecutor', () => {
             dataRoot,
             'workspaces',
             workspaceId,
-            'runtime/agent-sessions',
+            'runtime/launches',
             original.launchId,
             'aep-snapshots',
             `${originalPackage!.snapshotId}.json`
@@ -24173,7 +24173,7 @@ describe('retired Workspace resident isolation', () => {
           dataRoot,
           'workspaces',
           retiredWorkspaceId,
-          'runtime/agent-sessions',
+          'runtime/launches',
           original.launchId,
           'aep-snapshots',
           `${resident.pkg.snapshotId}.json`

@@ -995,7 +995,7 @@ describe('worker recovery materialization', () => {
           'workspaces',
           f.checkpoint.workspaceId,
           'runtime',
-          'agent-sessions',
+          'launches',
           f.launchId,
           'aep-snapshots',
           `${f.environmentPackage.snapshotId}.json`

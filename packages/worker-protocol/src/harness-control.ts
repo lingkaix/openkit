@@ -97,7 +97,7 @@ export const HarnessSha256HexSchema = z.string().regex(/^[0-9a-f]{64}$/);
 /** A 43-character unpadded base64url encoding of 32 CSPRNG bytes. */
 export const HarnessRouteCredentialSchema = z.string().regex(/^[A-Za-z0-9_-]{43}$/);
 
-/** Resume pair recorded for the predecessor AgentSession: its id and its accepted handle digest. */
+/** Resume pair recorded for the predecessor launch: its id and its accepted handle digest. */
 export const HarnessResumeSchema = z
   .object({ digest: HarnessSha256HexSchema, locator: LaunchIdSchema })
   .strict();

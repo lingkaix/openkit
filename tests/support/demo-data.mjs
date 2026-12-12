@@ -62,7 +62,6 @@ export async function seedDemoWorkspaceDataRoot(dataRoot) {
         turns: [],
         itemRevisions: [],
         artifacts: [],
-        agentSessions: [],
         turnEvents: [],
         notebookInitialization: {
           requestId: randomUUID(),

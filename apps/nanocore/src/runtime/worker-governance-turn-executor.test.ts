@@ -179,7 +179,7 @@ import { readRetrievalTrace, retrievalTraceRelativePath } from '../storage/retri
 import { readTurnSandboxRun } from '../storage/turn-launch-records.js';
 import { readWorkObservations } from '../storage/work-observations.js';
 import { readThreadResumeProof } from '../storage/work-turn-admission-read.js';
-import { agentSessionsRoot, nativeProductScope } from '../storage/workspace-file-records.js';
+import { launchesRoot, nativeProductScope } from '../storage/workspace-file-records.js';
 import { verifyAndMigrateExistingScopedDatabases } from '../storage/workspace-storage-migration.js';
 import {
   currentAdmittedTestNanoHostOwner,
@@ -11444,7 +11444,7 @@ describe('WorkerGovernanceTurnExecutor', () => {
             aep,
             aepBytes: readFileSync(
               join(
-                agentSessionsRoot(db),
+                launchesRoot(db),
                 trace.launchId,
                 'aep-snapshots',
                 `${trace.packageSnapshotId}.json`

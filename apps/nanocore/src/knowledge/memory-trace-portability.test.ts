@@ -245,7 +245,6 @@ describe('User Memory selection trace portability', () => {
       knowledge: [],
       itemRevisions: [],
       artifacts: [],
-      agentSessions: [],
       turnEvents: [],
     });
     recordWorkspaceOwnerMembership({
@@ -350,7 +349,6 @@ describe('User Memory selection trace portability', () => {
       knowledge: [],
       itemRevisions: [],
       artifacts: [],
-      agentSessions: [],
       turnEvents: [],
     });
     recordWorkspaceOwnerMembership({
