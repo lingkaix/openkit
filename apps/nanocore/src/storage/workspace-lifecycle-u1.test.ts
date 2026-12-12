@@ -70,12 +70,16 @@ import {
 import { testVolumeAllocation } from '../test-support/sandbox-volume-fixture.js';
 import { schedulerFixtureInput } from '../test-support/scheduler-admissions.js';
 import { closeTestCoreDb, createTestCoreDb } from '../test-support/store.js';
+import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
+import {
+  acceptPlacementTestInvite,
+  createPlacementTestInvite,
+} from '../test-support/workspace-membership-location.js';
 import {
   captureWorkspaceSourceFixture,
   readWorkspaceSourceFixture,
 } from '../test-support/workspace-source.js';
 import { ensureUserQuickChatWorkspace } from '../workspace-membership.js';
-import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import { FileStorageAdmission } from './artifacts/file-admission.js';
 import { commandRequestExpiresAt, commandRequestKey } from './command-request-records.js';
 import { shutdownControlStoreWorkerClient } from './control-store-worker-client.js';
@@ -699,11 +703,9 @@ function insertActiveMember(f: Awaited<ReturnType<typeof fixture>>, id: string, 
       "INSERT OR IGNORE INTO users (id, display_name, email, email_verified, created_at, updated_at, kind, status) VALUES (?, ?, ?, 0, ?, ?, 'human', 'active')"
     )
     .run(memberId, 'U1 ordinary member', 'u1-member@example.com', timestamp, timestamp);
-  f.coreDb.sqlite
-    .prepare(
-      "INSERT INTO workspace_members (workspace_id, user_id, status, joined_at, revision, created_at, updated_at) VALUES (?, ?, 'active', ?, 1, ?, ?)"
-    )
-    .run(id, memberId, timestamp, timestamp, timestamp);
+  const invite = createPlacementTestInvite(f.coreDb, id, f.ownerId, 'u1-member@example.com');
+  expect(invite.inviteeUserId).toBe(memberId);
+  expect(acceptPlacementTestInvite(f.coreDb, invite)).toMatchObject({ kind: 'accepted' });
 }
 
 function insertLegalHold(f: Awaited<ReturnType<typeof fixture>>, id: string, holdId: string) {
