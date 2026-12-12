@@ -61,12 +61,12 @@ import {
   disposeTestStore,
   shutdownTestStoreWorker,
 } from '../test-support/store.js';
+import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import { readTestWorkspaceNotebookSelection } from '../test-support/workspace-notebook.js';
 import {
   captureWorkspaceSourceFixture,
   readWorkspaceSourceFixture,
 } from '../test-support/workspace-source.js';
-import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import { FsStore } from './store.js';
 
 // Reopen and corruption fixtures must not race a retained worker handle.
@@ -1739,8 +1739,14 @@ describe('FsStore canonical reload', () => {
 
     mkdirSync(outsideRoot);
     symlinkSync(outsideRoot, linkedRoot);
+    const artifactRoot = dirname(linkedRoot);
+    const before = readdirSync(artifactRoot, { recursive: true }).sort();
+    const accept = vi.spyOn(store, 'createItem');
+    onTestFinished(() => {
+      accept.mockRestore();
+    });
 
-    expect(() =>
+    await expect(
       store.createArtifact({
         id: artifactId,
         workspaceId: workspace.id,
@@ -1761,9 +1767,13 @@ describe('FsStore canonical reload', () => {
         createdAt: turn.startedAt ?? timestamp,
         updatedAt: turn.startedAt ?? timestamp,
       })
-    ).toThrow(/symbolic link/);
+    ).rejects.toThrow(/symbolic link/);
+    expect(accept).not.toHaveBeenCalled();
     expect(existsSync(join(outsideRoot, 'artifact.json'))).toBe(false);
     expect(existsSync(join(outsideRoot, 'files'))).toBe(false);
+    expect(readdirSync(outsideRoot)).toEqual([]);
+    expect(readdirSync(artifactRoot, { recursive: true }).sort()).toEqual(before);
+    expect(readlinkSync(linkedRoot)).toBe(outsideRoot);
   });
 
   it('rejects immutable item revision changes on write and reload', async () => {

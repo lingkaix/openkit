@@ -26,6 +26,7 @@ import { basename, dirname, join } from 'node:path';
 import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 import { listRecoverableWorkerCheckpoints } from '../runtime/worker-checkpoints.js';
+import { readArtifactVersionCommits } from '../storage/control-store-product-records.js';
 import {
   listExistingWorkspaceDatabaseScopes,
   openBootVerifiedWorkspaceDb,
@@ -34,6 +35,7 @@ import {
 import { workspaceDbPath, workspaceGenerationPath } from '../storage/fs-layout.js';
 import { applyMigrations, listAppliedNativeMigrationIds } from '../storage/migrate.js';
 import { discardAbandonedWorkspaceStaging } from '../storage/workspace-file-records.js';
+import { verifyAndMigrateExistingScopedDatabases } from '../storage/workspace-storage-migration.js';
 import { createApp } from '../test-support/app.js';
 import { testEntityId } from '../test-support/entity-ids.js';
 import { knowledgePageFixture } from '../test-support/knowledge-page.js';
@@ -155,7 +157,7 @@ describe('FsStore workspace persistence scope', () => {
     expect(readFileSync(configPath, 'utf8')).toBe(authored);
   });
 
-  it('retains Artifact authority when its reference append has an ambiguous outcome', async () => {
+  it('recovers the exact Artifact after its native version and reference commit but before Files publication', async () => {
     const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-store-artifact-lineage-failure-'));
     const store = createTestStore({ dataRoot });
     const workspace = await store.createWorkspace('Artifact lineage failure workspace');
@@ -195,44 +197,60 @@ describe('FsStore workspace persistence scope', () => {
       createdAt: timestamp,
       updatedAt: timestamp,
     } as const;
+    const readAuthority = () =>
+      workspaceSql(dataRoot, workspace.id, readArtifactVersionCommits, true);
     const createItem = store.createItem.bind(store);
-    store.createItem = async (item) => {
-      await createItem(item);
-      throw new Error('Injected ambiguous Artifact reference append failure.');
-    };
-
+    const append = vi.spyOn(store, 'createItem').mockImplementation(async (...args) => {
+      const reference = await createItem(...args);
+      const original = args[3];
+      expect(original).toMatchObject({
+        artifactId,
+        version: 1,
+        previousVersion: 0,
+        contentDigest: artifactInput.contentDigest,
+        threadId: thread.id,
+        turnId: turn.id,
+        referenceId: reference.id,
+      });
+      expect(readAuthority()).toEqual([original]);
+      throw new Error('Injected interruption after the native Artifact commit.');
+    });
     try {
       await expect(store.createArtifact(artifactInput)).rejects.toThrow(
-        'Injected ambiguous Artifact reference append failure.'
+        'Injected interruption after the native Artifact commit.'
       );
     } finally {
-      store.createItem = createItem;
+      append.mockRestore();
     }
 
-    expect.soft(store.listArtifacts(workspace.id)).toEqual([artifactInput]);
-    expect
-      .soft(
-        store
-          .listAllItems()
-          .filter((item) => item.type === 'artifact-reference' && item.artifactId === artifactId)
+    const [original] = readAuthority();
+    expect(original).toBeDefined();
+    const references = (source: FsStore) =>
+      source
+        .listAllItems()
+        .filter((item) => item.type === 'artifact-reference' && item.artifactId === artifactId);
+    expect(references(store)).toMatchObject([{ id: original!.referenceId, artifactVersion: 1 }]);
+    expect(store.listArtifacts(workspace.id)).toEqual([]);
+    expect(
+      existsSync(
+        join(dataRoot, 'workspaces', workspace.id, 'artifacts', artifactId, 'artifact.json')
       )
-      .toHaveLength(1);
+    ).toBe(false);
+
+    await shutdownControlStoreWorkerClient();
+    await verifyAndMigrateExistingScopedDatabases(dataRoot, () =>
+      FsStore.validateFileAuthority(dataRoot)
+    );
     const restarted = new FsStore({ dataRoot });
-    expect.soft(restarted.listArtifacts(workspace.id)).toEqual([artifactInput]);
-    expect
-      .soft(
-        restarted
-          .listAllItems()
-          .filter((item) => item.type === 'artifact-reference' && item.artifactId === artifactId)
-      )
-      .toHaveLength(1);
-    let retryError: unknown;
-    try {
-      await store.createArtifact(artifactInput);
-    } catch (error) {
-      retryError = error;
-    }
-    expect(retryError).toMatchObject({ code: 'recovery_required', status: 409 });
+    expect(restarted.listArtifacts(workspace.id)).toEqual([artifactInput]);
+    expect(references(restarted)).toEqual(references(store));
+    // This direct Store entry has no public command receipt to replay as a second creation.
+    await expect(async () => restarted.createArtifact(artifactInput)).rejects.toMatchObject({
+      code: 'recovery_required',
+      status: 409,
+    });
+    expect(readAuthority()).toEqual([original]);
+    expect(references(restarted)).toHaveLength(1);
   });
 
   it('restores the prior canonical state when Artifact introduction persistence fails', async () => {
