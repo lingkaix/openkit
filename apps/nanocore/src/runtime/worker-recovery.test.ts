@@ -65,9 +65,10 @@ import { resolveAgentEnvironmentPackage } from '../test-support/prepared-agent-e
 import { TEST_WORKER_RELEASE_IDENTITY } from '../test-support/release-identity.js';
 import { createTestQueueEntry } from '../test-support/scheduler-admissions.js';
 import {
+  createStockDetachedWriterHost,
   stockCreateReceipt,
-  stockExactStopProof,
   TEST_NANOHOST_PHYSICAL_EPOCH,
+  withStockIdleDeleteReception,
 } from '../test-support/stock-nanohost-peer.js';
 import { createTestStore, openTestNativeWorkspace } from '../test-support/store.js';
 import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
@@ -199,6 +200,9 @@ async function createCheckpointCloseoutFixture(
     null,
     {
       turnId,
+      agentId: setup.manifest.id,
+      executorKind: 'worker',
+      status: 'pending',
       // Retained runtime correlation does not assert a current public command receipt.
       ...(RequestIdSchema.safeParse(requestId).success
         ? {
@@ -229,7 +233,6 @@ async function createCheckpointCloseoutFixture(
         : {}),
     }
   );
-  await store.updateTurn(turn.id, { agentId: setup.manifest.id });
   const agentSessionId = 'as_00000000-0000-73c3-bedd-d6971f391e97';
   const attemptId = testEntityId('attempt', `checkpoint:${turn.id}`);
   const snapshotId = `aepsnap_${turn.id}_${agentSessionId}`;
@@ -301,6 +304,7 @@ async function createCheckpointCloseoutFixture(
       signalFinalWait();
       return waitForFinalStatus(...args);
     });
+  const detachedWriterHost = createStockDetachedWriterHost(coreDb);
   const runtime = createConfiguredWorkerLifecycleRuntime({
     releaseIdentity: TEST_WORKER_RELEASE_IDENTITY,
     fileAdmission: new FileStorageAdmission(dataRoot, () => 0n),
@@ -310,7 +314,8 @@ async function createCheckpointCloseoutFixture(
     env: {},
     workerControlGateway: gateway,
     nanoHostRecovery: testNanoHostRecoveryJoins(nanoHostStorage),
-    nanoHostSessionDispatch: {
+    // The idle Delete and retirement inspect replies travel through the actual receivers.
+    nanoHostSessionDispatch: withStockIdleDeleteReception(coreDb, {
       async effect(first, second) {
         const request = second ?? (first as NanoHostSessionEffectRequest);
         switch (request.kind) {
@@ -370,9 +375,14 @@ async function createCheckpointCloseoutFixture(
             return { stagingPath, byteLength: bytes.length, sha256: runtimeSha256(bytes) };
           }
           case 'bridge.close':
-            return { state: 'closed' };
           case 'sandbox.delete':
-            return stockExactStopProof(request.input, TEST_NANOHOST_PHYSICAL_EPOCH);
+            // The actual dispatcher admits a cleanup continuation when it queues the command.
+            request.cleanupCarriage?.admit({ kind: request.kind, requestId: request.requestId! });
+            return request.kind === 'bridge.close'
+              ? { state: 'closed' }
+              : detachedWriterHost.deleted(request, TEST_NANOHOST_PHYSICAL_EPOCH);
+          case 'storage.inspect':
+            return detachedWriterHost.inspect(request);
           default:
             throw new Error(`Unexpected receiver effect ${request.kind}.`);
         }
@@ -384,7 +394,7 @@ async function createCheckpointCloseoutFixture(
       async route() {
         throw new Error('Unexpected receiver route.');
       },
-    },
+    }),
   });
   const complete = store.completeTurn.bind(store);
   let publicationStart = 0;
@@ -1140,7 +1150,8 @@ describe('worker recovery materialization', () => {
         status: 'failed',
         error: { code: 'unsupported_gateway_feature' },
       });
-      expect(f.store.getAgentSession(f.agentSessionId).status).toBe('idle');
+      // K3/K5: the Task ends with its Turn and J1 disposes its member, so the session is closed.
+      expect(f.store.getAgentSession(f.agentSessionId).status).toBe('closed');
       expect(
         recoverWorkerCheckpointStopReason(f.coreDb, f.store, f.workspaceDb, f.checkpoint)
       ).toBe('error');
@@ -1259,7 +1270,8 @@ describe('worker recovery materialization', () => {
         }
         await verifyCloseoutConversationReceipt(f);
         const cold = await createDemoStore({ dataRoot: f.workspaceDb.dataRoot });
-        expect(cold.getAgentSession(f.agentSessionId).status).toBe('idle');
+        // K3/K5: the ended Task disposed its member.
+        expect(cold.getAgentSession(f.agentSessionId).status).toBe('closed');
         expect(
           f
             .closeoutEvents(cold)
@@ -1464,8 +1476,9 @@ describe('worker recovery materialization', () => {
   it.each([
     ['failed', false, 'failed', 'error'],
     ['interrupted', false, 'interrupted', 'aborted'],
-    ['interrupted', true, 'idle', 'aborted'],
-    ['completed', true, 'idle', 'completed'],
+    // K3/K5: a retained session is closed when its Task ends with this Turn.
+    ['interrupted', true, 'closed', 'aborted'],
+    ['completed', true, 'closed', 'completed'],
   ] as const)(
     'recovers %s closeout with retention=%s and published %s',
     async (outcome, retained, status, stopReason) => {

@@ -3,7 +3,7 @@ import { type ClientHttp2Session, connect, createServer } from 'node:http2';
 import { getRequestListener } from '@hono/node-server';
 import { compareCodeUnits, type NanoHostCleanupCarriage } from '@openkit/protocol';
 import { Hono } from 'hono';
-import { expect } from 'vitest';
+import { expect, vi } from 'vitest';
 import type { AuthVariables } from '../auth/middleware.js';
 import {
   createNanoHostTransportSessionAuthority,
@@ -19,7 +19,10 @@ import {
   registerNanoHostSessionEffectRoutes,
   registerNanoHostSessionSemanticRoutes,
 } from '../runtime/nanohost-session-dispatch.js';
-import type { WorkerStorageBinding } from '../runtime/worker-storage-binding-records.js';
+import {
+  getWorkerStorageBindingForSandbox,
+  type WorkerStorageBinding,
+} from '../runtime/worker-storage-binding-records.js';
 import { commandInputHash } from '../storage/control-store-input.js';
 import type { CoreDb } from '../storage/db.js';
 import {
@@ -309,6 +312,75 @@ export function withStockIdleDeleteReception(
           return (await result).result;
         }
       );
+    },
+  };
+}
+
+/**
+ * Models a Host that keeps the Volume across an idle whole Stop: the idle Delete reply reports the
+ * detached writer, and the later retirement `storage.inspect` travels through the actual receiver.
+ */
+export function createStockDetachedWriterHost(coreDb: CoreDb) {
+  const detachedWriters = new Map<string, WorkerStorageBinding>();
+  return {
+    deleted(request: NanoHostSessionEffectRequest, physicalEpoch: string) {
+      const proof = stockExactStopProof(request.input, physicalEpoch);
+      const incarnationId = request.input.incarnationId;
+      if (!request.idleDeleteReceiptRequired || typeof incarnationId !== 'string') return proof;
+      const writer = readAdmittedTestNanoHost(coreDb, (sqlite) => {
+        const sandboxBindingRef = sqlite
+          .prepare(
+            'SELECT sandbox_binding_ref FROM sandbox_runtime_records WHERE sandbox_runtime_id=?'
+          )
+          .pluck()
+          .get(incarnationId);
+        return typeof sandboxBindingRef === 'string'
+          ? getWorkerStorageBindingForSandbox({ sqlite }, { sandboxBindingRef })
+          : undefined;
+      });
+      if (!writer) return proof;
+      detachedWriters.set(incarnationId, writer);
+      return {
+        ...proof,
+        writerObservation: {
+          state: 'detached',
+          storageRef: writer.storageRef,
+          scopeDigest: writer.scopeDigest,
+          attachmentGeneration: writer.attachmentGeneration,
+        },
+      } as const;
+    },
+    async inspect(request: NanoHostSessionEffectRequest) {
+      const inspection = request.retirementInspection;
+      const binding = inspection && detachedWriters.get(inspection.incarnationId);
+      if (!inspection || !binding)
+        throw new Error('The Host has no detached writer for this inspection.');
+      return withStockNanoHostStopPeer(coreDb, inspection.target, async (dispatch, connection) => {
+        const controller = new AbortController();
+        const result = dispatch.effect({ ...request, signal: controller.signal });
+        void result.catch(() => undefined);
+        const path = '/api/nanohost/transport/effects/storage.inspect';
+        try {
+          await vi.waitFor(async () => {
+            const poll = await postStockNanoHost(connection, path, {});
+            expect(poll.status, poll.body).toBe(200);
+            expect(JSON.parse(poll.body)).toMatchObject({
+              requestId: request.requestId,
+              ...request.input,
+            });
+          });
+          const reply = await postStockNanoHost(
+            connection,
+            `${path}/result`,
+            stockReleasedWriterInspection(request, binding)
+          );
+          expect(reply.status, reply.body).toBe(204);
+          return await result;
+        } finally {
+          controller.abort();
+          await result.catch(() => undefined);
+        }
+      });
     },
   };
 }
