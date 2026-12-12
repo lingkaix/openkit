@@ -11523,6 +11523,9 @@ class ControlStoreWorkerClient {
           ),
         ];
       } catch (error) {
+        // Preserve MOVE admission failures before posting. A rolled-back write also reports no-space.
+        if (command.operation === 'private-workspace' && command.input.action === 'register-move')
+          return Promise.reject(error);
         return Promise.reject(
           error instanceof FileAdmissionError
             ? new ControlStoreWorkerError('no-space', 'not-committed')

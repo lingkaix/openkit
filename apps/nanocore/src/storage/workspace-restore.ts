@@ -684,8 +684,10 @@ export async function moveInWorkspaceBackup(input: {
         inventory,
       })
       .catch(async (error: unknown) => {
-        if (!restoreCommitUnknown(error) && !readWorkspaceRestoreInventory(owner))
-          await reapRestoreInventory(input.dataRoot, inventory, false);
+        if (restoreCommitUnknown(error) || readWorkspaceRestoreInventory(owner)) throw error;
+        await reapRestoreInventory(input.dataRoot, inventory, false);
+        if (error instanceof FileAdmissionError && error.code === 'storage_capacity_unavailable')
+          refuseRecovery('capacity-exceeded');
         throw error;
       });
 
