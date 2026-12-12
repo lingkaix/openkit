@@ -30,6 +30,7 @@ import { ensureLocalUser } from '../test-support/local-user.js';
 import { resolveAgentEnvironmentPackage } from '../test-support/prepared-agent-environment.js';
 import { schedulerFixtureInput } from '../test-support/scheduler-admissions.js';
 import { createTestStore } from '../test-support/store.js';
+import { admitTestWorkerTurn } from '../test-support/thread-session-report.js';
 import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import { createWorkerContextPackageAuthorityReader } from './worker-context-authorities.js';
 import {
@@ -108,11 +109,13 @@ describe('worker Context Package read projection', () => {
     applyScopedMigrations(workspaceDb);
     const thread = await store.createThread(workspaceId, 'Compact trace Material projection');
     const actor = { kind: 'user' as const, id: 'usr_00000000-0000-7000-8000-000000000001' };
-    const turn = await store.createTurn(
+    const queued = await store.createTurn(
       workspaceId,
       thread.id,
       'Read the selected revision.',
-      actor
+      actor,
+      null,
+      { status: 'pending', agentId: 'agent_codex_host', executorKind: 'worker' }
     );
     const agentSessionId = 'as_00000000-0000-7000-8000-000000000004';
     const itemId = 'it_00000000-0000-7000-8000-000000000003';
@@ -129,21 +132,10 @@ describe('worker Context Package read projection', () => {
       sensitivity: 'internal' as const,
     };
     try {
-      await store.createAgentSession({
-        id: agentSessionId,
-        agentId: 'agent_codex_host',
-        workspaceId,
-        threadId: thread.id,
-        status: 'busy',
-        message: null,
-        createdAt: turn.startedAt!,
-        updatedAt: turn.startedAt!,
-      });
-      await store.updateTurn(turn.id, { agentSessionId });
       const files = createWorkerContextPackageFiles({
         workspaceId,
         threadId: thread.id,
-        turnId: turn.id,
+        turnId: queued.id,
         workerRequestBytes: request,
         workerRequestItemId: itemId,
         includedItemIds: [itemId],
@@ -158,7 +150,7 @@ describe('worker Context Package read projection', () => {
       const contextInput = buildWorkerContextPackageWorkspaceInput({
         agentSessionId,
         threadId: thread.id,
-        turnId: turn.id,
+        turnId: queued.id,
         packageRootDigest: files.packageRootDigest,
       });
       const unresolved = await resolveAgentEnvironmentPackage({
@@ -168,7 +160,7 @@ describe('worker Context Package read projection', () => {
         captureCoverage: { scope: 'server', value: 'off' },
         requestId,
         triggerActor: actor,
-        turn,
+        turn: queued,
         turnInput: request,
         workspaceCwd: '/workspace',
         workspaceRoots: [],
@@ -179,6 +171,9 @@ describe('worker Context Package read projection', () => {
         workspace: { ...unresolved.workspace, inputs: [contextInput] },
       });
       const packageSnapshotId = environmentPackage.snapshotId;
+      const turn = admitTestWorkerTurn(store, queued, agentSessionId, {
+        environmentPackageSnapshotId: packageSnapshotId,
+      });
       const fullTrace = createWorkerContextPackageTrace({
         agentSessionId,
         excludedItems: [],
@@ -199,13 +194,6 @@ describe('worker Context Package read projection', () => {
           status: 'admitted',
         }),
         readAgentEnvironmentPackage: () => environmentPackage,
-        readAgentSession: () => ({
-          id: agentSessionId,
-          workspaceId,
-          threadId: thread.id,
-          environmentPackageSnapshotId: packageSnapshotId,
-          stale: false,
-        }),
         readBackendHandoff: () => ({
           workspaceId,
           threadId: thread.id,
@@ -230,7 +218,7 @@ describe('worker Context Package read projection', () => {
           },
         ],
         readThreadParent: () => null,
-        readTurn: () => ({ ...turn, agentSessionId }),
+        readTurn: () => turn,
         readWorkspaceImportedFrom: () => null,
         readWorkspaceInputSnapshot: () => ({
           backend: {
@@ -412,6 +400,11 @@ describe('worker Context Package read projection', () => {
       const coreDb = openCoreDb(dataRoot);
       applyMigrations(coreDb);
       const store = await createDemoStore({ dataRoot });
+      recordWorkspaceOwnerMembership({
+        coreDb,
+        workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
+        ownerUserId: ensureLocalUser(coreDb),
+      });
       const workspaceDb = openWorkspaceDb(dataRoot, 'ws_00000000-0000-7000-8000-000000000001');
       applyScopedMigrations(workspaceDb);
       const thread = await store.createThread(
@@ -425,26 +418,16 @@ describe('worker Context Package read projection', () => {
         {
           kind: 'user',
           id: 'usr_00000000-0000-7000-8000-000000000001',
-        }
+        },
+        null,
+        { status: 'pending', agentId: 'agent_codex_host', executorKind: 'worker' }
       );
 
       try {
         if (authority === 'accepted-turn') {
-          await store.createAgentSession({
-            id: 'as_00000000-0000-7b9a-ba85-578bca58899d',
-            agentId: 'agent_codex_host',
-            workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
-            threadId: thread.id,
-            status: 'busy',
-            message: null,
-            createdAt: turn.startedAt!,
-            updatedAt: turn.startedAt!,
-          });
-          await store.updateTurn(turn.id, {
-            agentSessionId: 'as_00000000-0000-7b9a-ba85-578bca58899d',
-          });
+          admitTestWorkerTurn(store, turn, 'as_00000000-0000-7b9a-ba85-578bca58899d');
         } else {
-          createSchedulerAdmissionEntry(coreDb, {
+          const entry = createSchedulerAdmissionEntry(coreDb, {
             backendId: 'nanohost',
             queueEntryId: 'queue_missing_context_trace',
             requestId: 'request_missing_context_trace',
@@ -460,11 +443,10 @@ describe('worker Context Package read projection', () => {
             requestedAgentId: 'agent_codex_host',
             profileRef: 'agent_codex_host',
           });
-          coreDb.sqlite
-            .prepare(
-              "UPDATE scheduler_admission_entries SET status = 'admitted' WHERE queue_entry_id = ?"
-            )
-            .run('queue_missing_context_trace');
+          createSchedulerExecutionAttempt(coreDb, {
+            entry,
+            preparationInput: { admission: entry },
+          });
         }
 
         expect(() =>

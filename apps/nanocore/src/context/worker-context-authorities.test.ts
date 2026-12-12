@@ -27,6 +27,7 @@ import { openAdmittedTestNanoHost } from '../test-support/admitted-nanohost.js';
 import { createTestAgentSetup } from '../test-support/agent-environment.js';
 import { createDemoStore } from '../test-support/demo-store.js';
 import { admitTestNativeEnvironment } from '../test-support/native-environment.js';
+import { admitTestWorkerTurn } from '../test-support/thread-session-report.js';
 import { createWorkspaceMaterial, saveWorkspaceMaterialRevision } from '../workspace-materials.js';
 import { createWorkerContextPackageAuthorityReader } from './worker-context-authorities.js';
 import type { WorkerContextPackageSourceFile } from './worker-context-package.js';
@@ -59,19 +60,14 @@ describe('worker Context Package authority reader', () => {
         'Run worker',
         { kind: 'user', id: 'usr_00000000-0000-7000-8000-000000000001' },
         null,
-        { turnId: 'tu_00000000-0000-72cd-966c-00128857206d' }
+        {
+          status: 'pending',
+          agentId: 'agent_codex_host',
+          executorKind: 'worker',
+          turnId: 'tu_00000000-0000-72cd-966c-00128857206d',
+        }
       );
-      const session = await store.createAgentSession({
-        id: 'as_00000000-0000-777a-9b6e-9393a5c0d8cf',
-        agentId: 'agent_codex_host',
-        workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
-        threadId: 'th_00000000-0000-7000-8000-000000000001',
-        status: 'busy',
-        message: null,
-        createdAt: turn.startedAt!,
-        updatedAt: turn.startedAt!,
-      });
-      await store.updateTurn(turn.id, { agentSessionId: session.id });
+      const launchId = 'as_00000000-0000-777a-9b6e-9393a5c0d8cf';
       const native = await openAdmittedTestNanoHost(coreDb);
       const agentSetup = createTestAgentSetup();
       const sqlite = new Database(serverStoragePath(dataRoot, 'nanohost'), { fileMustExist: true });
@@ -83,7 +79,7 @@ describe('worker Context Package authority reader', () => {
       const environmentPackage = await resolveAgentEnvironmentPackage({
         agentSetup,
         readNanoHostEnvironment: native.value.owner.read,
-        agentSessionId: session.id,
+        agentSessionId: launchId,
         backend: { kind: 'openshell' },
         captureCoverage: { scope: 'server', value: 'off' },
         requestId: 'req_current',
@@ -94,10 +90,10 @@ describe('worker Context Package authority reader', () => {
         workspaceRoots: [],
       });
       const record = await recordAgentEnvironmentPackageSnapshot(workspaceDb, {
-        createdAt: turn.startedAt!,
+        createdAt: environmentPackage.createdAt,
         environmentPackage,
       });
-      await store.updateAgentSession(session.id, {
+      admitTestWorkerTurn(store, turn, launchId, {
         environmentPackageSnapshotId: environmentPackage.snapshotId,
       });
       const snapshotsRoot = join(
@@ -106,7 +102,7 @@ describe('worker Context Package authority reader', () => {
         'ws_00000000-0000-7000-8000-000000000001',
         'runtime',
         'agent-sessions',
-        session.id,
+        launchId,
         'aep-snapshots'
       );
       const selectedPath = join(snapshotsRoot, `${environmentPackage.snapshotId}.json`);
@@ -142,29 +138,32 @@ describe('worker Context Package authority reader', () => {
       expect(
         reader.readAgentEnvironmentPackage(
           'ws_00000000-0000-7000-8000-000000000001',
-          record.snapshotId
+          record.snapshotId,
+          launchId
         )
       ).toEqual(record.snapshot);
-      // Historical delivery names its snapshot even after the reusable session pointer advances.
-      await store.updateAgentSession(session.id, { environmentPackageSnapshotId: 'aepsnap_later' });
+      // The snapshot is owned by the exact launch even when the package ID matches.
       expect(
         reader.readAgentEnvironmentPackage(
           'ws_00000000-0000-7000-8000-000000000001',
-          record.snapshotId
-        )
-      ).toEqual(record.snapshot);
-      expect(
-        reader.readAgentEnvironmentPackage(
-          'ws_00000000-0000-7000-8000-000000000001',
-          'aepsnap_missing'
+          record.snapshotId,
+          'as_00000000-0000-777a-9b6e-9393a5c0d8ce'
         )
       ).toBeNull();
       expect(
+        reader.readAgentEnvironmentPackage(
+          'ws_00000000-0000-7000-8000-000000000001',
+          'aepsnap_missing',
+          launchId
+        )
+      ).toBeNull();
+      expect(() =>
         reader.readAgentEnvironmentPackage(
           'ws_00000000-0000-71f5-922f-6fd42f52f580',
-          record.snapshotId
+          record.snapshotId,
+          launchId
         )
-      ).toBeNull();
+      ).toThrow(/workspace mismatch/);
       expect(readFileSync(selectedPath, 'utf8')).toBe(selectedBytes);
       expect(readFileSync(historicalPath, 'utf8')).toBe(historicalBytes);
 
@@ -172,12 +171,13 @@ describe('worker Context Package authority reader', () => {
       delete invalidSelected.snapshot.observability.captureCoverage;
       invalidSelected.contentDigest = snapshotDigest(invalidSelected.snapshot);
       writeFileSync(selectedPath, JSON.stringify(invalidSelected));
-      expect(
+      expect(() =>
         reader.readAgentEnvironmentPackage(
           'ws_00000000-0000-7000-8000-000000000001',
-          record.snapshotId
+          record.snapshotId,
+          launchId
         )
-      ).toBeNull();
+      ).toThrow(AgentEnvironmentSnapshotReadError);
     } finally {
       workspaceDb.sqlite.close();
       coreDb.sqlite.close();

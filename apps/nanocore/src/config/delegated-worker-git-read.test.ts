@@ -28,9 +28,10 @@ import {
   heldServerPermissionAck,
   releaseCommit,
 } from '../test-support/control-native-transport.js';
-import { createRetainedDemoStore } from '../test-support/demo-store.js';
+import { createDemoStore } from '../test-support/demo-store.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
 import { resolveAgentEnvironmentPackage } from '../test-support/prepared-agent-environment.js';
+import { admitTestWorkerTurn } from '../test-support/thread-session-report.js';
 import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import { createAdministrationConfiguration } from './administration-configuration.js';
 import { createRuntimeConfigManager, loadRuntimeConfig } from './runtime-config.js';
@@ -176,35 +177,26 @@ async function fixture(repositoryCount = 1, distinctIssuer = false) {
     author: { kind: 'human', id: issuerId },
     authority: { kind: 'human', userId: issuerId },
   };
-  const store = await createRetainedDemoStore({ dataRoot }, [
-    {
-      name: 'Failed materialization',
-      input: 'Read the project',
-      agentId,
-      timestamp: '2026-10-16T00:00:00.000Z',
-      failed: {
-        completedAt: '2026-10-16T00:00:01.000Z',
-        message: 'Synthetic Git fetch refusal',
-        error: {
-          code: 'worker_failed',
-          message: 'Git fetch refused',
-          explanation: {
-            code: 'git_fetch_http_refused',
-            stage: 'workspace_materialization',
-            operation: 'git.fetch',
-            dependency: 'git_remote',
-            producer: 'worker-shim',
-            observedAt: '2026-10-16T00:00:01.000Z',
-            basis: 'direct_observation',
-            subprocess: 'exit',
-            httpStatus: 403,
-            enforcement: 'unavailable',
-            evidence: { availability: 'partial', outputTruncated: false },
-          },
-        },
+  const store = await createDemoStore({ dataRoot });
+  const failed = {
+    error: {
+      code: 'worker_failed',
+      message: 'Git fetch refused',
+      explanation: {
+        code: 'git_fetch_http_refused',
+        stage: 'workspace_materialization',
+        operation: 'git.fetch',
+        dependency: 'git_remote',
+        producer: 'worker-shim',
+        observedAt: '2026-10-16T00:00:01.000Z',
+        basis: 'direct_observation',
+        subprocess: 'exit',
+        httpStatus: 403,
+        enforcement: 'unavailable',
+        evidence: { availability: 'partial', outputTruncated: false },
       },
     },
-  ]);
+  } as const;
   await store.ensureQuickChatWorkspace(actor.userId);
   recordWorkspaceOwnerMembership({
     coreDb,
@@ -263,14 +255,16 @@ async function fixture(repositoryCount = 1, distinctIssuer = false) {
     JSON.stringify(createTestGatewayConfig({ logicalModelId: 'reasoning' }))
   );
 
-  const failedThread = store
-    .listThreads('ws_00000000-0000-7000-8000-000000000001')
-    .find((thread) => thread.name === 'Failed materialization')!;
-  const failedTurn = store.listThreadTurns(
-    'ws_00000000-0000-7000-8000-000000000001',
-    failedThread.id
-  )[0]!;
-  const sessionId = failedTurn.agentSessionId!;
+  const failedThread = await store.createThread(workspaceDb.workspaceId, 'Failed materialization');
+  const queued = await store.createTurn(
+    workspaceDb.workspaceId,
+    failedThread.id,
+    'Read the project',
+    { kind: 'user', id: actor.userId },
+    null,
+    { status: 'pending', agentId, executorKind: 'worker' }
+  );
+  const sessionId = allocateEntityId('as');
   const sourceIds = Array.from({ length: repositoryCount }, (_, index) => `repository-${index}`);
   const commit = 'a'.repeat(40);
   const sourceCatalog = parseWorkspaceDataSourceCatalog({
@@ -307,8 +301,8 @@ async function fixture(repositoryCount = 1, distinctIssuer = false) {
     backend: { kind: 'openshell' },
     captureCoverage: { scope: 'server', value: 'off' },
     requestId: randomUUID(),
-    turn: failedTurn,
-    triggerActor: failedTurn.triggerActor,
+    turn: queued,
+    triggerActor: queued.triggerActor,
     workspaceCwd: '/workspace',
     workspaceRoots: sourceIds.map((id) => ({
       id,
@@ -325,9 +319,13 @@ async function fixture(repositoryCount = 1, distinctIssuer = false) {
     environmentPackage,
     createdAt: '2026-10-16T00:00:00.000Z',
   });
-  await store.updateAgentSession(sessionId, {
+  admitTestWorkerTurn(store, queued, sessionId, {
     environmentPackageSnapshotId: retained.snapshotId,
-    updatedAt: '2026-10-16T00:00:01.000Z',
+  });
+  const failedTurn = await store.updateTurn(queued.id, {
+    status: 'failed',
+    error: failed.error,
+    completedAt: new Date().toISOString(),
   });
 
   saveAssignments([issuedAssignment]);
