@@ -33,6 +33,7 @@ import {
 import { getControlStoreWorkerClient } from './storage/control-store-worker-client.js';
 import type { CoreDb, UserDb } from './storage/db.js';
 import { archiveWorkspace, unarchiveWorkspace } from './storage/workspace-lifecycle.js';
+import { runWorkspaceInitialization } from './storage/workspace-owner-records.js';
 import {
   publishWorkspaceOwnerMembership,
   reserveWorkspaceOwnerMembership,
@@ -166,7 +167,8 @@ async function createWorkspace(
           );
         const workspace = WorkspaceRecordSchema.parse(
           coreDb
-            ? await getControlStoreWorkerClient().runWorkspaceInitialization(
+            ? await runWorkspaceInitialization(
+                getControlStoreWorkerClient(),
                 coreDb.dataRoot,
                 prepare
               )

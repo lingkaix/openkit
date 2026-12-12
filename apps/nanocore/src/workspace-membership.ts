@@ -7,7 +7,10 @@ import {
 import { type CoreDb, enterWorkspaceLifecycleTransition } from './storage/db.js';
 import type { ControlPrivateWorkspaceInput } from './storage/private-workspace-codecs.js';
 import { nativeProductScope } from './storage/workspace-file-records.js';
-import type { RecordWorkspaceOwnerMembershipInput } from './storage/workspace-owner-records.js';
+import {
+  beginWorkspaceInitialization,
+  type RecordWorkspaceOwnerMembershipInput,
+} from './storage/workspace-owner-records.js';
 
 export {
   type RecordWorkspaceOwnerMembershipInput,
@@ -92,7 +95,10 @@ export interface EnsureUserQuickChatWorkspaceInput {
 export async function ensureUserQuickChatWorkspace(
   input: EnsureUserQuickChatWorkspaceInput
 ): Promise<void> {
-  const release = getControlStoreWorkerClient().beginWorkspaceInitialization(input.coreDb.dataRoot);
+  const release = beginWorkspaceInitialization(
+    getControlStoreWorkerClient(),
+    input.coreDb.dataRoot
+  );
   try {
     // The native deciding section reserves one successor before physical publication can begin.
     // Its covering ACK keeps concurrent and restarted callers on that same selected identity.

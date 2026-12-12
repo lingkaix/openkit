@@ -834,6 +834,11 @@
           "id": "P50",
           "path": "apps/nanocore/src/storage/workspace-agent-publication.ts",
           "exports": ["publishRetainedAgentStart"]
+        },
+        {
+          "id": "P51",
+          "path": "apps/nanocore/src/storage/workspace-owner-records.ts",
+          "exports": ["beginWorkspaceInitialization"]
         }
       ]
     },

@@ -1,8 +1,42 @@
+import { resolve } from 'node:path';
 import { deriveEntityId, WorkspaceIdSchema } from '@openkit/protocol';
 import { isCanonicalUserActive } from '../auth/canonical-user-records.js';
 import { insertInitialWorkspaceRegistry } from '../workspace-sharing.js';
 import type { CoreDb } from './db.js';
 import { commitInSingleFileTransaction } from './lifecycle-commit-p03.js';
+
+const workspaceInitializations = new WeakMap<object, Map<string, number>>();
+
+/** Holds initial registration through W1 acknowledgement on the current coordinator. */
+export function beginWorkspaceInitialization(coordinator: object, dataRoot: string): () => void {
+  const counts = workspaceInitializations.get(coordinator) ?? new Map<string, number>();
+  workspaceInitializations.set(coordinator, counts);
+  const root = resolve(dataRoot);
+  counts.set(root, (counts.get(root) ?? 0) + 1);
+  return () => {
+    const remaining = counts.get(root)! - 1;
+    if (remaining) counts.set(root, remaining);
+    else counts.delete(root);
+  };
+}
+
+export async function runWorkspaceInitialization<T>(
+  coordinator: object,
+  dataRoot: string,
+  operation: () => Promise<T>
+): Promise<T> {
+  const release = beginWorkspaceInitialization(coordinator, dataRoot);
+  try {
+    return await operation();
+  } finally {
+    release();
+  }
+}
+
+/** Checks whether maintenance must leave a live initial registration in place. */
+export function isWorkspaceInitializationPending(coordinator: object, dataRoot: string): boolean {
+  return workspaceInitializations.get(coordinator)?.has(resolve(dataRoot)) ?? false;
+}
 
 /** Raised when owner provisioning encounters retained removal rather than first-use absence. */
 export class WorkspaceOwnerMembershipRemovedError extends Error {

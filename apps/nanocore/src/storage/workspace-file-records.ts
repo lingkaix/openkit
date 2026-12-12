@@ -38,6 +38,7 @@ import {
   removePrivateTreeSync,
   removeUnkeptCanonicalDirectories as removeStaleDirectories,
   syncCanonicalDirectory,
+  syncCanonicalTreeAsync,
   throwCanonicalLinkError,
 } from '@openkit/storage';
 
@@ -863,6 +864,18 @@ export function nativeProductScope(
       knowledgeBaseId: null,
     },
   };
+}
+
+/** Verifies and synchronizes gen1 before the Core writer can select it. */
+export async function verifyInitialWorkspaceGeneration(
+  dataRoot: string,
+  workspaceId: string,
+  workspaceRoot: string
+): Promise<void> {
+  const scope = nativeProductScope(dataRoot, { kind: 'workspace', workspaceId }, workspaceRoot, 1);
+  await syncCanonicalTreeAsync(workspaceRoot);
+  if (!readNativeProduct(scope, 'workspace', workspaceId))
+    throw new Error('First Workspace generation is unavailable.');
 }
 
 /** Materializes validated metadata in the borrowed connection or an owned short read snapshot. */

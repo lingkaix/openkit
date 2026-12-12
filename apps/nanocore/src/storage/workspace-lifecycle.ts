@@ -27,6 +27,7 @@ import {
 import { withWorkerWorkspaceMembership } from '../auth/workspace-membership-worker-read.js';
 import { commandRequestExpiresAt, type FsStore } from '../lib/store.js';
 import { OperationError, WORKSPACE_ACCESS_DENIED } from '../operation-error.js';
+import { readWorkspaceStorageCleanupCensus } from '../runtime/worker-storage-binding-records.js';
 import {
   createWorkspaceDeletionClosure,
   listWorkspaceDeletionHoldRecordIds,
@@ -73,6 +74,7 @@ import {
 } from './workspace-backup.js';
 import { nativeProductScope, WorkspaceSystemRecordSchema } from './workspace-file-records.js';
 import { type MoveW1Receipt, verifyMoveW1Receipt } from './workspace-move-receipt.js';
+import { isWorkspaceInitializationPending } from './workspace-owner-records.js';
 import { listRecoveryExecutions } from './workspace-recovery-journal.js';
 import {
   type RestoreInventory,
@@ -896,6 +898,23 @@ function unprovedWorkspaceDeletionStorage(): never {
   );
 }
 
+/** Reads the admitted NanoHost ledger for live W8. Missing evidence refuses deletion. */
+function readLiveWorkspaceDeletionVolumes(
+  client: ReturnType<typeof getControlStoreWorkerClient>,
+  dataRoot: string,
+  workspaceId: string
+): string[] {
+  try {
+    const evidence = client.readAdmittedNanoHost(dataRoot, (sqlite) =>
+      readWorkspaceStorageCleanupCensus({ sqlite }, workspaceId)
+    );
+    if (evidence.state === 'ready' && evidence.value !== undefined) return evidence.value;
+  } catch {
+    // A ledger read fault leaves the cleanup scope unproved.
+  }
+  return unprovedWorkspaceDeletionStorage();
+}
+
 /** Verifies the final backup and retained closure before committing W8 and its audit receipt. */
 export async function deleteArchived(
   owner: LifecycleOwner,
@@ -931,8 +950,7 @@ export async function deleteArchived(
       );
   }
   const readLiveVolumes = () =>
-    getControlStoreWorkerClient().readWorkspaceStorageCleanupCensus(dataRoot, workspaceId) ??
-    unprovedWorkspaceDeletionStorage();
+    readLiveWorkspaceDeletionVolumes(getControlStoreWorkerClient(), dataRoot, workspaceId);
   const readVolumes = deletion.offlineMove?.readVolumeRefs ?? readLiveVolumes;
   const volumeRefs = await readVolumes();
   const assertSameVolumes = (current: string[]) => {
@@ -1420,7 +1438,7 @@ export async function reconcileWorkspaceLifecycles(
               if (
                 !inventory &&
                 fact.generation === null &&
-                getControlStoreWorkerClient().isWorkspaceInitializationPending(coreDb.dataRoot)
+                isWorkspaceInitializationPending(getControlStoreWorkerClient(), coreDb.dataRoot)
               )
                 return false;
               if (fact.generation !== null) preflightWorkspaceGeneration(owner);

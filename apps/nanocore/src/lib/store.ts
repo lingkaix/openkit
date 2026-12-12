@@ -146,7 +146,6 @@ import {
   discardStagedFiles,
   movePrivateTree,
   removePrivateTree,
-  syncCanonicalTreeAsync,
 } from '@openkit/storage';
 import { parse as parseJsonc } from 'jsonc-parser';
 import { ArtifactReviewError, type ControlReviewCommandInput } from '../artifact-review-codecs.js';
@@ -403,6 +402,7 @@ import {
   type ThreadTimelineSnapshot,
   TURN_STREAM_EVENT_WINDOW_SIZE,
   TurnReaderSchema,
+  verifyInitialWorkspaceGeneration,
   verifyTurnFileInputs,
   type WorkspaceFileRecords,
   WorkspaceSystemRecordSchema,
@@ -2115,7 +2115,11 @@ export class FsStore {
       if (fileWriteAdmission) withCanonicalFileWriteAdmission(fileWriteAdmission, publishFiles);
       else publishFiles();
       if (publishWorkspace) {
-        await this.verifyInitialWorkspaceGeneration(workspaceId);
+        await verifyInitialWorkspaceGeneration(
+          dataRoot,
+          workspaceId,
+          this.workspaceRootPath(workspaceId)
+        );
         await publishWorkspace();
       }
       // Publication makes this exact, verified final scope eligible for native family admission.
@@ -2133,15 +2137,6 @@ export class FsStore {
       rmSync(stagingRoot, { recursive: true, force: true });
       throw error;
     }
-  }
-
-  /** Verifies and synchronizes gen1 before the existing Core writer can select it. */
-  private async verifyInitialWorkspaceGeneration(workspaceId: string): Promise<void> {
-    const root = this.workspaceRootPath(workspaceId);
-    const scope = nativeProductScope(this.dataRoot!, { kind: 'workspace', workspaceId }, root, 1);
-    await syncCanonicalTreeAsync(root);
-    if (!readNativeProduct(scope, 'workspace', workspaceId))
-      throw new Error('First Workspace generation is unavailable.');
   }
 
   /** Writes only the independently file-owned Workspace configuration and Artifact families. */
@@ -2774,7 +2769,11 @@ export class FsStore {
       if (fact.generation !== null && !existingRoot)
         throw new StoreRecordNotFoundError('Personal Workspace storage is unavailable.');
       if (fact.state === 'restoring' && fact.generation === null && existingRoot) {
-        await this.verifyInitialWorkspaceGeneration(workspaceId);
+        await verifyInitialWorkspaceGeneration(
+          this.dataRoot,
+          workspaceId,
+          this.workspaceRootPath(workspaceId)
+        );
         await reservation.publish();
       }
     }
