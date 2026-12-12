@@ -10,7 +10,6 @@ import {
 } from '../storage/lifecycle-commit-p03.js';
 import {
   invalidateWorkspaceMembershipSnapshot,
-  primeWorkspaceMembershipSnapshot,
   projectWorkspaceInvitationRow,
   projectWorkspaceMemberRow,
   registerWorkspaceMembershipReader,
@@ -226,16 +225,7 @@ export function withWorkspaceMembershipWriteTransaction<T>(
       () => {},
       () => fn(sqlite)
     );
-    // Refresh in-process snapshot cache and invalidate any older Worker reader state.
-    const refreshed: WorkspaceMembershipSnapshot = {
-      dataRoot,
-      workspaceId,
-      generation,
-      members: readWorkspaceMembershipRowsFromSqlite(sqlite, workspaceId),
-      invitations: readWorkspaceInvitationRowsFromSqlite(sqlite, workspaceId),
-    };
     invalidateWorkspaceMembershipSnapshot(dataRoot, workspaceId);
-    primeWorkspaceMembershipSnapshot(refreshed);
     return result;
   } finally {
     sqlite.close();

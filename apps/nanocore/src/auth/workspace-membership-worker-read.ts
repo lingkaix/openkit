@@ -3,7 +3,7 @@ import { getControlStoreWorkerClient } from '../storage/control-store-worker-cli
 import { serverStoragePath } from '../storage/lifecycle-commit-p03.js';
 import {
   hasRegisteredWorkspaceMembershipReader,
-  primeWorkspaceMembershipSnapshot,
+  invalidateWorkspaceMembershipSnapshot,
   runWithWorkspaceMembershipContext,
   type WorkspaceMembershipSnapshot,
 } from './workspace-membership-context.js';
@@ -42,14 +42,9 @@ export async function fetchWorkerWorkspaceMembershipSnapshots(
     mode: selector.mode,
     ...(selector.mode === 'workspace' ? { targetWorkspaceId: selector.workspaceId } : {}),
   });
-  if (reply.kind !== 'membership-snapshots') {
-    return [];
-  }
-  const snapshots = reply.value as WorkspaceMembershipSnapshot[];
-  for (const snapshot of snapshots) {
-    primeWorkspaceMembershipSnapshot(snapshot);
-  }
-  return snapshots;
+  if (reply.kind !== 'membership-snapshots')
+    throw new Error('Workspace membership query is unavailable.');
+  return reply.value;
 }
 
 /**
@@ -65,38 +60,18 @@ export async function withWorkerWorkspaceMembership<T>(
   if (!coreDb || hasRegisteredWorkspaceMembershipReader()) {
     return await fn();
   }
-  let snapshots: WorkspaceMembershipSnapshot[] = [];
-  try {
-    snapshots = await fetchWorkerWorkspaceMembershipSnapshots(coreDb, selector);
-  } catch {
-    // Uninitialized or closed Core databases still let downstream authorization fail closed cleanly.
-    return await fn();
-  }
-  const byWorkspace = new Map<string, WorkspaceMembershipSnapshot>();
-  for (const snapshot of snapshots) {
-    byWorkspace.set(snapshot.workspaceId, snapshot);
-  }
+  const workspaceId = selector.mode === 'workspace' ? selector.workspaceId : undefined;
   return await runWithWorkspaceMembershipContext(
-    {
-      dataRoot: coreDb.dataRoot,
-      snapshots: byWorkspace,
-      scannedAllWorkspaces: selector.mode === 'all',
+    coreDb.dataRoot,
+    workspaceId,
+    async () => {
+      try {
+        return await fetchWorkerWorkspaceMembershipSnapshots(coreDb, selector);
+      } catch (cause) {
+        invalidateWorkspaceMembershipSnapshot(coreDb.dataRoot, workspaceId);
+        throw cause;
+      }
     },
     fn
   );
-}
-
-/** Refreshes the Main-thread generation-keyed membership cache from the Storage Worker. */
-export async function primeWorkerWorkspaceMembership(
-  coreDb: DataRootOwner | undefined,
-  selector: WorkspaceMembershipQuerySelector
-): Promise<void> {
-  if (!coreDb || hasRegisteredWorkspaceMembershipReader()) {
-    return;
-  }
-  try {
-    await fetchWorkerWorkspaceMembershipSnapshots(coreDb, selector);
-  } catch {
-    // Missing or closed Core databases fail closed on downstream authorization checks.
-  }
 }

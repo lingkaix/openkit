@@ -45,8 +45,11 @@ export interface WorkspaceMembershipSnapshot {
 /** Request-scoped Worker-fetched membership snapshots bound via AsyncLocalStorage. */
 export interface WorkspaceMembershipReadContext {
   readonly dataRoot: string;
-  readonly snapshots: ReadonlyMap<string, WorkspaceMembershipSnapshot>;
-  readonly scannedAllWorkspaces: boolean;
+  readonly targetWorkspaceId?: string;
+  readonly snapshots: Map<string, WorkspaceMembershipSnapshot>;
+  readonly parent: WorkspaceMembershipReadContext | undefined;
+  active: boolean;
+  invalidated: boolean;
 }
 
 /** Worker-side synchronous reader registered only in the Storage Worker or offline test-support. */
@@ -156,28 +159,57 @@ export interface WorkspaceMembershipSyncWriter {
 }
 
 const requestMembershipStorage = new AsyncLocalStorage<WorkspaceMembershipReadContext>();
-const primedSnapshots = new Map<string, WorkspaceMembershipSnapshot>();
+const activeMembershipReads = new Set<WorkspaceMembershipReadContext>();
 let registeredReader: WorkspaceMembershipSyncReader | null = null;
 let registeredWriter: WorkspaceMembershipSyncWriter | null = null;
 
-function cacheKey(dataRoot: string, workspaceId: string): string {
-  return `${dataRoot}\0${workspaceId}`;
-}
-
 /** Runs an HTTP or async operation inside Worker-fetched Workspace membership snapshots. */
-export function runWithWorkspaceMembershipContext<T>(
-  context: WorkspaceMembershipReadContext,
-  fn: () => T
-): T {
-  for (const snapshot of context.snapshots.values()) {
-    primedSnapshots.set(cacheKey(snapshot.dataRoot, snapshot.workspaceId), snapshot);
+export async function runWithWorkspaceMembershipContext<T>(
+  dataRoot: string,
+  targetWorkspaceId: string | undefined,
+  load: () => Promise<WorkspaceMembershipSnapshot[]>,
+  fn: () => Promise<T> | T
+): Promise<T> {
+  const context: WorkspaceMembershipReadContext = {
+    dataRoot,
+    ...(targetWorkspaceId && { targetWorkspaceId }),
+    snapshots: new Map(),
+    parent: requestMembershipStorage.getStore(),
+    active: true,
+    invalidated: false,
+  };
+  activeMembershipReads.add(context);
+  try {
+    return await requestMembershipStorage.run(context, async () => {
+      const snapshots = await load();
+      if (!context.invalidated) {
+        for (
+          let current = context as WorkspaceMembershipReadContext | undefined;
+          current;
+          current = current.parent
+        ) {
+          if (!current.active || current.dataRoot !== dataRoot) continue;
+          if (targetWorkspaceId) current.snapshots.delete(targetWorkspaceId);
+          else current.snapshots.clear();
+          for (const snapshot of snapshots) {
+            if (
+              snapshot.dataRoot === dataRoot &&
+              (targetWorkspaceId === undefined || snapshot.workspaceId === targetWorkspaceId) &&
+              (current.targetWorkspaceId === undefined ||
+                snapshot.workspaceId === current.targetWorkspaceId)
+            ) {
+              current.snapshots.set(snapshot.workspaceId, snapshot);
+            }
+          }
+        }
+      }
+      return await fn();
+    });
+  } finally {
+    context.active = false;
+    context.snapshots.clear();
+    activeMembershipReads.delete(context);
   }
-  return requestMembershipStorage.run(context, fn);
-}
-
-/** Records a fresh Worker-fetched snapshot for one exact (dataRoot, workspaceId, generation). */
-export function primeWorkspaceMembershipSnapshot(snapshot: WorkspaceMembershipSnapshot): void {
-  primedSnapshots.set(cacheKey(snapshot.dataRoot, snapshot.workspaceId), snapshot);
 }
 
 /** Drops cached membership snapshots and closes any Worker read handle on generation switch or mutation. */
@@ -185,13 +217,15 @@ export function invalidateWorkspaceMembershipSnapshot(
   dataRoot: string,
   workspaceId?: string
 ): void {
-  if (workspaceId !== undefined) {
-    primedSnapshots.delete(cacheKey(dataRoot, workspaceId));
-  } else {
-    const prefix = `${dataRoot}\0`;
-    for (const key of primedSnapshots.keys()) {
-      if (key.startsWith(prefix)) primedSnapshots.delete(key);
-    }
+  for (const context of activeMembershipReads) {
+    if (
+      context.dataRoot !== dataRoot ||
+      (workspaceId && context.targetWorkspaceId && workspaceId !== context.targetWorkspaceId)
+    )
+      continue;
+    context.invalidated = true;
+    if (workspaceId) context.snapshots.delete(workspaceId);
+    else context.snapshots.clear();
   }
   registeredReader?.closeHandle(dataRoot, workspaceId);
 }
@@ -233,26 +267,21 @@ export function resolveWorkspaceMembershipSnapshot(
   if (generation === null || !Number.isSafeInteger(generation) || generation < 1) {
     return null;
   }
-  const requestCtx = requestMembershipStorage.getStore();
-  if (requestCtx && requestCtx.dataRoot === dataRoot) {
+  for (
+    let requestCtx = requestMembershipStorage.getStore();
+    requestCtx;
+    requestCtx = requestCtx.parent
+  ) {
+    if (
+      !requestCtx.active ||
+      requestCtx.dataRoot !== dataRoot ||
+      (requestCtx.targetWorkspaceId && requestCtx.targetWorkspaceId !== workspaceId)
+    )
+      continue;
     const fromRequest = requestCtx.snapshots.get(workspaceId);
-    if (fromRequest && fromRequest.generation === generation) {
-      return fromRequest;
-    }
-    if (requestCtx.scannedAllWorkspaces) {
-      return null;
-    }
+    return fromRequest?.generation === generation ? fromRequest : null;
   }
-  if (registeredReader) {
-    const live = registeredReader.readWorkspaceSnapshot(dataRoot, workspaceId, generation);
-    if (live) primedSnapshots.set(cacheKey(dataRoot, workspaceId), live);
-    return live;
-  }
-  const cached = primedSnapshots.get(cacheKey(dataRoot, workspaceId));
-  if (cached && cached.generation === generation) {
-    return cached;
-  }
-  return null;
+  return registeredReader?.readWorkspaceSnapshot(dataRoot, workspaceId, generation) ?? null;
 }
 
 /** Resolves snapshots across all visible Workspaces using Worker-scanned context or Worker reader. */

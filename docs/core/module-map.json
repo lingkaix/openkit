@@ -290,7 +290,6 @@
             "isCanonicalUserActive",
             "listWorkspaceDeletionInvitationClosureRows",
             "listWorkspaceDeletionMembershipClosureRows",
-            "primeWorkspaceMembershipSnapshot",
             "projectWorkspaceInvitationRow",
             "projectWorkspaceMemberRow",
             "registerWorkspaceMembershipReader",
@@ -314,7 +313,6 @@
           "path": "apps/nanocore/src/auth/workspace-membership-worker-read.ts",
           "exports": [
             "fetchWorkerWorkspaceMembershipSnapshots",
-            "primeWorkerWorkspaceMembership",
             "withWorkerWorkspaceMembership",
             "WorkspaceMembershipQuerySelector"
           ]

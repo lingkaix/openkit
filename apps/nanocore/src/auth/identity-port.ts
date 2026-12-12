@@ -7,7 +7,6 @@ export {
   invalidateWorkspaceMembershipSnapshot,
   listWorkspaceDeletionInvitationClosureRows,
   listWorkspaceDeletionMembershipClosureRows,
-  primeWorkspaceMembershipSnapshot,
   projectWorkspaceInvitationRow,
   projectWorkspaceMemberRow,
   registerWorkspaceMembershipReader,
