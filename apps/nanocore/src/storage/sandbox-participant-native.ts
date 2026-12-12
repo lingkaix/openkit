@@ -713,7 +713,7 @@ export interface JoinSandboxParticipantInput {
   readonly storageRef?: string | null;
   readonly attachmentGeneration?: number | null;
   readonly workSlotRef?: string | null;
-  readonly agentSessionRuntimeBindingId: string;
+  readonly harnessHandleId: string;
   readonly harnessInstanceId: string;
   readonly harnessSequence: number;
   readonly timestamp: string;
@@ -814,7 +814,7 @@ export function joinSandboxParticipantInTransaction(
       const competing = drizzle(db).get(sql`SELECT 1 FROM sandbox_participants p
         WHERE p.workspace_id=${input.workspaceId} AND p.db_generation=${input.dbGeneration}
           AND p.thread_id=${input.threadId} AND p.state IN ('claimed','closing') AND (
-            p.harness_instance_id=${input.harnessInstanceId} OR p.harness_handle_id=${input.agentSessionRuntimeBindingId}
+            p.harness_instance_id=${input.harnessInstanceId} OR p.harness_handle_id=${input.harnessHandleId}
             OR (p.role IN ('worker','harness') AND ${input.role} IN ('worker','harness'))
           ) LIMIT 1`);
       if (competing) throw new Error('SandboxParticipant JOIN conflicts with a resident claim.');
@@ -884,7 +884,7 @@ export function joinSandboxParticipantInTransaction(
            attempt_id, volume_id, volume_generation, storage_ref, attachment_generation,
            work_slot_ref, harness_handle_id, harness_instance_id, harness_sequence,
            state, schema_version
-         ) VALUES (${input.workspaceId}, ${input.dbGeneration}, ${input.sandboxRuntimeId}, ${input.sandboxRuntimeId}, ${input.participantId}, ${input.agentId}, ${input.threadId}, ${input.turnId}, ${input.runOccurrenceId}, ${input.taskId ?? null}, ${input.goalId ?? null}, ${input.principalId}, ${input.role}, ${input.sharingGroup}, ${input.exposureDigest}, ${input.exposureVersion}, ${input.physicalGroupId}, ${input.originalLaunchRef}, ${input.launchSpecDigest}, ${input.originalPlacementRef}, ${input.attemptId}, ${input.volumeId ?? null}, ${input.volumeGeneration ?? null}, ${input.storageRef ?? null}, ${input.attachmentGeneration ?? null}, ${input.workSlotRef ?? null}, ${input.agentSessionRuntimeBindingId}, ${input.harnessInstanceId}, ${input.harnessSequence}, 'claimed', 1)`);
+         ) VALUES (${input.workspaceId}, ${input.dbGeneration}, ${input.sandboxRuntimeId}, ${input.sandboxRuntimeId}, ${input.participantId}, ${input.agentId}, ${input.threadId}, ${input.turnId}, ${input.runOccurrenceId}, ${input.taskId ?? null}, ${input.goalId ?? null}, ${input.principalId}, ${input.role}, ${input.sharingGroup}, ${input.exposureDigest}, ${input.exposureVersion}, ${input.physicalGroupId}, ${input.originalLaunchRef}, ${input.launchSpecDigest}, ${input.originalPlacementRef}, ${input.attemptId}, ${input.volumeId ?? null}, ${input.volumeGeneration ?? null}, ${input.storageRef ?? null}, ${input.attachmentGeneration ?? null}, ${input.workSlotRef ?? null}, ${input.harnessHandleId}, ${input.harnessInstanceId}, ${input.harnessSequence}, 'claimed', 1)`);
       const nextRevision = sandbox.membershipRevision + 1;
       const updated = db
         .prepare(
@@ -1554,7 +1554,7 @@ export function adoptIdleSandboxInTransaction(
             command.adoption?.connectionGeneration !== witness.connectionGeneration ||
             command.adoption?.physicalEpoch !== witness.originPhysicalEpoch ||
             command.agentSessionId !== member.agentSessionId ||
-            command.agentSessionRuntimeBindingId !== member.bindingId ||
+            command.harnessHandleId !== member.bindingId ||
             result.disposition !== 'succeeded' ||
             result.operationId !== receipt.operationId ||
             result.sequence !== receipt.sequence ||

@@ -98,7 +98,7 @@ export function createTestNativeEnvironmentDb(): CoreDb {
 export function withTestPreparedNativeEnvironment<
   T extends Pick<
     typeof import('../runtime/agent-environment.js'),
-    | 'resolveAgentSessionCompatibilityKey'
+    | 'resolveSessionCompatibilityKey'
     | 'resolveAgentEnvironmentPackageMetadata'
     | 'resolveAgentEnvironmentPackage'
   >,
@@ -158,9 +158,8 @@ export function withTestPreparedNativeEnvironment<
   };
   return {
     ...actual,
-    resolveAgentSessionCompatibilityKey: (
-      input: Parameters<T['resolveAgentSessionCompatibilityKey']>[0]
-    ) => actual.resolveAgentSessionCompatibilityKey(prepared(input)),
+    resolveSessionCompatibilityKey: (input: Parameters<T['resolveSessionCompatibilityKey']>[0]) =>
+      actual.resolveSessionCompatibilityKey(prepared(input)),
     resolveAgentEnvironmentPackageMetadata: (
       input: Parameters<T['resolveAgentEnvironmentPackageMetadata']>[0]
     ) => actual.resolveAgentEnvironmentPackageMetadata(prepared(input)),

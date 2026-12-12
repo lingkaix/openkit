@@ -74,7 +74,7 @@ export function joinTestHarnessRun(
     | 'turnId'
     | 'sandboxRuntimeId'
     | 'harnessInstanceId'
-    | 'agentSessionRuntimeBindingId'
+    | 'harnessHandleId'
     | 'harnessSequence'
     | 'timestamp'
     | 'originalLaunchRef'

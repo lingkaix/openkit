@@ -350,10 +350,10 @@ import {
   WorkerNativeProofValidationError,
 } from './worker-governance-backend.js';
 import {
-  agentSessionCompatibilityKeyFromPackage,
   beginWorkerTurnJournalStep,
   endWorkerTurnJournalStep,
   prepareWorkerTurnContextPackage,
+  sessionCompatibilityKeyFromPackage,
   WorkerGovernanceTurnExecutor,
   type WorkerGovernanceTurnExecutorOptions,
 } from './worker-governance-turn-executor.js';
@@ -2730,7 +2730,7 @@ describe('WorkerGovernanceTurnExecutor', () => {
       recordWorkspaceOwnerMembership({ coreDb, workspaceId, ownerUserId: LOCAL_USER_ID });
       const launchId = testEntityId('as', 'predecessor');
       const prior = await recordEarlierWorkerRun(coreDb, store, launchId);
-      const currentKey = agentSessionCompatibilityKeyFromPackage(prior.environmentPackage);
+      const currentKey = sessionCompatibilityKeyFromPackage(prior.environmentPackage);
       const freshId = testEntityId('as', 'successor');
       const current = () =>
         readAdmittedTestNanoHost(coreDb, (sqlite) => readResidentWorker(sqlite, prior));
@@ -2812,7 +2812,7 @@ describe('WorkerGovernanceTurnExecutor', () => {
       });
       const freshKey = `sha256:${'a'.repeat(64)}`;
       Object.assign(executor, {
-        previewAgentSessionCompatibilityKey: (id: string) => {
+        previewSessionCompatibilityKey: (id: string) => {
           if (id === launchId) return currentKey;
           actions.push('fresh-preview');
           if (scenario === 'preview failure') throw new Error('Fresh target preview failed.');
@@ -3024,7 +3024,7 @@ describe('WorkerGovernanceTurnExecutor', () => {
       ).resolves.toBeUndefined();
 
       expect(backend.calls[0]).toBe('materialize');
-      expect(agentSessionCompatibilityKeyFromPackage(backend.lastPackage!)).toBe(
+      expect(sessionCompatibilityKeyFromPackage(backend.lastPackage!)).toBe(
         prepared.sessionCompatibilityKey
       );
     } finally {
@@ -4376,7 +4376,7 @@ describe('WorkerGovernanceTurnExecutor', () => {
     expect(backend.lastPackage?.snapshotId).toBe(
       `aepsnap_${turn.id}_${testEntityId('as', 'as_governance_1')}`
     );
-    expect(agentSessionCompatibilityKeyFromPackage(backend.lastPackage!)).toMatch(
+    expect(sessionCompatibilityKeyFromPackage(backend.lastPackage!)).toMatch(
       /^sha256:[0-9a-f]{64}$/
     );
     expect(store.getTurnById(turn.id)).not.toHaveProperty('environmentPackageSnapshot');

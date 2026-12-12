@@ -2100,7 +2100,7 @@
       "apps/nanocore/src/operation-error.ts|OperationError": 1,
       "apps/nanocore/src/runtime/aep-snapshot-ledger.ts|recordAgentEnvironmentPackageSnapshot": 1,
       "apps/nanocore/src/runtime/agent-environment.ts|resolveAgentEnvironmentPackage": 1,
-      "apps/nanocore/src/runtime/agent-environment.ts|resolveAgentSessionCompatibilityKey": 1,
+      "apps/nanocore/src/runtime/agent-environment.ts|resolveSessionCompatibilityKey": 1,
       "apps/nanocore/src/runtime/openkit-work-mcp.ts|dispatchOpenkitWorkTool": 1,
       "apps/nanocore/src/runtime/pending-requests.ts|frozenPendingOutcomeInput": 1,
       "apps/nanocore/src/runtime/pending-requests.ts|listThreadPendingRequests": 1,

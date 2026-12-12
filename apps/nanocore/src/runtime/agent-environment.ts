@@ -243,7 +243,7 @@ export interface ResolveAgentEnvironmentPackageInput {
 export type AgentEnvironmentPackagePreview = Omit<AgentEnvironmentPackage, 'observability'>;
 
 /** Secret-free input used to compute one future Turn's exact AgentSession compatibility key. */
-export type ResolveAgentSessionCompatibilityKeyInput = Omit<
+export type ResolveSessionCompatibilityKeyInput = Omit<
   ResolveAgentEnvironmentPackageInput,
   | 'captureCoverage'
   | 'credentialReceiptSink'
@@ -302,9 +302,7 @@ export async function resolveAgentEnvironmentPackage(
  * @param input Future Turn, resolved agent, and static workspace inputs.
  * @returns Exact compatibility key required by scheduler admission and final launch.
  */
-export function resolveAgentSessionCompatibilityKey(
-  input: ResolveAgentSessionCompatibilityKeyInput
-): string {
+export function resolveSessionCompatibilityKey(input: ResolveSessionCompatibilityKeyInput): string {
   const environmentPackage = resolveAgentEnvironmentPackageMetadata(input);
   return (
     environmentPackage.extensions.openkit as {
@@ -320,7 +318,7 @@ export function resolveAgentSessionCompatibilityKey(
  * @returns Planning fields with no capture claim, Vault resolution, or durable effects.
  */
 export function resolveAgentEnvironmentPackageMetadata(
-  input: ResolveAgentSessionCompatibilityKeyInput
+  input: ResolveSessionCompatibilityKeyInput
 ): AgentEnvironmentPackagePreview {
   if (input.backend?.kind !== 'openshell') {
     throw new Error('AgentSession compatibility requires a container backend.');

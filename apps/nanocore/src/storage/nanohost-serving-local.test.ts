@@ -49,7 +49,7 @@ it('commits local Harness and image tuples without admitting mixed Core operatio
   const physicalEpoch = 'hepoch_019af584-ffff-7abc-8123-456789abcdef';
   const imageDigest = `sha256:${'a'.repeat(64)}`;
   const harnessInstanceId = 'harness-native';
-  const agentSessionRuntimeBindingId = 'binding-native';
+  const harnessHandleId = 'binding-native';
   const inputs = [
     {
       kind: 'runtime.create',
@@ -69,9 +69,9 @@ it('commits local Harness and image tuples without admitting mixed Core operatio
     },
     {
       kind: 'session-binding.open',
-      agentSessionCompatibilityKey: 'd'.repeat(64),
+      bindingCompatibilityKey: 'd'.repeat(64),
       agentSessionId: 'session-native',
-      agentSessionRuntimeBindingId,
+      harnessHandleId,
       effectiveSetupGeneration: 1,
       harnessInstanceId,
       threadId: 'thread-native',
@@ -207,9 +207,9 @@ it('commits local Harness and image tuples without admitting mixed Core operatio
 
     const reader = new Database(path, { fileMustExist: true, readonly: true });
     try {
-      expect(
-        readNanoHostMeasuredHarnessIdentity({ sqlite: reader }, agentSessionRuntimeBindingId)
-      ).toBe(imageDigest);
+      expect(readNanoHostMeasuredHarnessIdentity({ sqlite: reader }, harnessHandleId)).toBe(
+        imageDigest
+      );
       expect(readWorkerImageSettlement({ sqlite: reader }, buildRequestId)?.outcome).toEqual(
         image.outcome
       );
@@ -380,9 +380,9 @@ it('uses the admitted FULL worker for Harness bindings and holds an old lifecycl
     expect(readOriginal()).toBeNull();
     const binding = {
       ...selector,
-      agentSessionCompatibilityKey: 'd'.repeat(64),
+      bindingCompatibilityKey: 'd'.repeat(64),
       agentSessionId: 'joined-session',
-      agentSessionRuntimeBindingId: 'joined-session-binding',
+      harnessHandleId: 'joined-session-binding',
       effectiveSetupGeneration: 1,
       harnessInstanceId,
       timestamp: target.observedAt,

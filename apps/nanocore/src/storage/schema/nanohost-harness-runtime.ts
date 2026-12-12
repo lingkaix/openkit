@@ -143,7 +143,7 @@ export const harnessHandles = sqliteTable(
     /** Retained JSON payload format; native DDL versions scalar columns separately. */
     schemaVersion: integer('schema_version').notNull().default(writeRetainedV1({}).schemaVersion),
     /** Stable private binding identity. */
-    agentSessionRuntimeBindingId: text('harness_handle_id').primaryKey().notNull(),
+    harnessHandleId: text('harness_handle_id').primaryKey().notNull(),
     /** Owning Harness identity. */
     harnessInstanceId: text('harness_instance_id').notNull(),
     /** Exact launch identity. */
@@ -153,7 +153,7 @@ export const harnessHandles = sqliteTable(
     /** Exact Thread lineage. */
     threadId: text('thread_id').notNull(),
     /** Immutable continuity compatibility digest. */
-    agentSessionCompatibilityKey: text('agent_session_compatibility_key').notNull(),
+    bindingCompatibilityKey: text('binding_compatibility_key').notNull(),
     /** Effective Agent Setup generation. */
     effectiveSetupGeneration: integer('effective_setup_generation').notNull(),
     /** Restricted native handle readiness projection. */
@@ -195,11 +195,11 @@ export const harnessHandleImageDigests = sqliteTable(
   'harness_handle_image_digests',
   {
     /** Exact Harness handle whose digest was copied. */
-    agentSessionRuntimeBindingId: text('harness_handle_id').notNull(),
+    harnessHandleId: text('harness_handle_id').notNull(),
     /** Measured sandbox image digest copied as a value at binding time. */
     imageDigest: text('image_digest').notNull(),
     /** Timestamp of the immutable copy. */
     copiedAt: text('copied_at').notNull(),
   },
-  (table) => [primaryKey({ columns: [table.agentSessionRuntimeBindingId, table.imageDigest] })]
+  (table) => [primaryKey({ columns: [table.harnessHandleId, table.imageDigest] })]
 );

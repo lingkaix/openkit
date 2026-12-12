@@ -122,7 +122,7 @@ export const HarnessRuntimeEnvironmentSchema = z
 
 const AgentSessionSelectorShape = {
   agentSessionId: AgentSessionIdSchema,
-  agentSessionRuntimeBindingId: HarnessIdentitySchema,
+  harnessHandleId: HarnessIdentitySchema,
 };
 
 /** `session.open` fields NanoCore queues; the two loopback credentials are minted at dispatch. */
@@ -132,7 +132,7 @@ const HarnessSessionOpenQueuedBodyCoreSchema = z
     adapterId: HarnessIdentitySchema,
     maxActiveTurns: z.number().int().positive().max(Number.MAX_SAFE_INTEGER).optional(),
     nativeEnvironment: NativeEnvironmentValuesSchema.optional(),
-    agentSessionCompatibilityKey: HarnessSha256HexSchema,
+    bindingCompatibilityKey: HarnessSha256HexSchema,
     effectiveSetupGeneration: z.number().int().positive().max(Number.MAX_SAFE_INTEGER),
     resume: HarnessResumeSchema.nullable(),
     threadId: ThreadIdSchema,

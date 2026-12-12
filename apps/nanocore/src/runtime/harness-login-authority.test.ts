@@ -50,12 +50,12 @@ import {
   disposeTestStore,
   setTestWorkspaceRevision,
 } from '../test-support/store.js';
+import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import { createEncryptedFileVaultBackend } from '../vault/vault-encrypted-file-backend.js';
 import { createVaultGrant } from '../vault/vault-grants.js';
 import { createVaultReference, getVaultReference } from '../vault/vault-references.js';
 import { listVaultUseRecords } from '../vault/vault-use-records.js';
 import { listVaultInjectionReceipts } from '../vault-injection-receipts.js';
-import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import { recordAgentEnvironmentPackageSnapshot } from './aep-snapshot-ledger.js';
 import { resolveAgentEnvironmentPackage } from './agent-environment.js';
 import {
@@ -344,9 +344,9 @@ async function fixture(
     timestamp,
   });
   await openNanoHostAgentSessionBinding(nativeStorage.owner, {
-    agentSessionCompatibilityKey: 'b'.repeat(64),
+    bindingCompatibilityKey: 'b'.repeat(64),
     agentSessionId,
-    agentSessionRuntimeBindingId: bindingId,
+    harnessHandleId: bindingId,
     effectiveSetupGeneration: 1,
     harnessInstanceId,
     workspaceId: workspace.id,
@@ -355,7 +355,7 @@ async function fixture(
   });
   const lineage = {
     agentSessionId,
-    agentSessionRuntimeBindingId: bindingId,
+    harnessHandleId: bindingId,
     workspaceId: workspace.id,
     threadId: thread.id,
     turnId: turn.id,
@@ -690,7 +690,7 @@ describe('private Harness Login request authentication', () => {
     'turnId',
     'agentSessionId',
     'packageSnapshotId',
-    'agentSessionRuntimeBindingId',
+    'harnessHandleId',
     'leaseId',
     'turnSequence',
   ] as const)(
@@ -703,7 +703,7 @@ describe('private Harness Login request authentication', () => {
         turnId: allocateEntityId('tu'),
         agentSessionId: allocateEntityId('as'),
         packageSnapshotId: `aepsnap_foreign_${randomUUID()}`,
-        agentSessionRuntimeBindingId: `foreign-binding:${randomUUID()}`,
+        harnessHandleId: `foreign-binding:${randomUUID()}`,
         leaseId: allocateEntityId('attempt'),
         turnSequence: f.lineage.turnSequence + 1,
       };

@@ -23,7 +23,7 @@ import { createOpenKitAccessTokenRecord } from '../auth/access-token-store.js';
 import { startCapabilityCall } from '../capability/usage-ledger.js';
 import { AutomationStore } from '../lib/automation-store.js';
 import { FsStore } from '../lib/store.js';
-import { agentSessionCompatibilityKeyFromPackage } from '../runtime/aep-snapshot-ledger.js';
+import { sessionCompatibilityKeyFromPackage } from '../runtime/aep-snapshot-ledger.js';
 import { requireSchedulerExecutionAttempt } from '../runtime/execution-attempt-records.js';
 import {
   nanoHostHarnessCompatibilityKey,
@@ -31,7 +31,7 @@ import {
 } from '../runtime/nanohost-compatibility.js';
 import {
   createNanoHostHarnessRuntime,
-  deriveNanoHostAgentSessionCompatibilityKey,
+  deriveNanoHostBindingCompatibilityKey,
   openNanoHostAgentSessionBinding,
 } from '../runtime/nanohost-harness.js';
 import { readScheduledAdmissionText } from '../runtime/scheduler-dispatch-input.js';
@@ -613,15 +613,15 @@ describe('D0-3 actual next-boot admission', () => {
           timestamp: now,
         });
         await openNanoHostAgentSessionBinding(native.owner, {
-          agentSessionCompatibilityKey: deriveNanoHostAgentSessionCompatibilityKey({
+          bindingCompatibilityKey: deriveNanoHostBindingCompatibilityKey({
             adapterId,
             adapterVersion,
             harnessCompatibilityKey,
-            sessionCompatibilityKey: agentSessionCompatibilityKeyFromPackage(pkg),
+            sessionCompatibilityKey: sessionCompatibilityKeyFromPackage(pkg),
             threadId: pkg.scope.threadId,
           }),
           agentSessionId: pkg.scope.agentSessionId,
-          agentSessionRuntimeBindingId: 'original-boot-agent-session-binding',
+          harnessHandleId: 'original-boot-agent-session-binding',
           effectiveSetupGeneration: 1,
           harnessInstanceId,
           threadId: pkg.scope.threadId,

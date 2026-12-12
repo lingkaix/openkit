@@ -94,7 +94,7 @@ for (const [index, runtime] of ['codex', 'pi', 'opencode', 'deepseek'].entries()
   const runtimeRoot = `/openkit/threads/${threadId}/${runtime}`;
   const captureRoot = `${runtimeRoot}/capture/${packageFixture.scope.turnId}`;
   const workSlot = `/workspace/worktrees/${agentSessionId}-${randomBytes(16).toString('hex')}`;
-  const selector = { agentSessionId, agentSessionRuntimeBindingId: `binding-${runtime}` };
+  const selector = { agentSessionId, harnessHandleId: `binding-${runtime}` };
   const loopbacks = new Map();
   const integration = {
     registerSessionLoopback(id, credentials) {
@@ -135,7 +135,7 @@ for (const [index, runtime] of ['codex', 'pi', 'opencode', 'deepseek'].entries()
     await writeFile(packagePath, JSON.stringify(aep), { mode: 0o600 });
     assert.deepEqual(JSON.parse(await readFile(packagePath, 'utf8')), aep);
     const opened = await send('session.open', {
-      ...selector, adapterId: runtime, agentSessionCompatibilityKey: 'a'.repeat(64),
+      ...selector, adapterId: runtime, bindingCompatibilityKey: 'a'.repeat(64),
       capabilityLoopbackCredential: randomBytes(32).toString('base64url'),
       inferenceLoopbackCredential: randomBytes(32).toString('base64url'),
       effectiveSetupGeneration: 1, resume: null,

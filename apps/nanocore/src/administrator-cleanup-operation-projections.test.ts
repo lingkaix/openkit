@@ -395,9 +395,9 @@ async function populateRuntime(f: Fixture, execution: ReturnType<typeof attempt>
     timestamp: CREATED,
   });
   await openNanoHostAgentSessionBinding(f.nanoHostStorage.value.owner, {
-    agentSessionCompatibilityKey: 'b'.repeat(64),
+    bindingCompatibilityKey: 'b'.repeat(64),
     agentSessionId: execution.agentSessionId!,
-    agentSessionRuntimeBindingId: 'binding_cleanup',
+    harnessHandleId: 'binding_cleanup',
     effectiveSetupGeneration: 1,
     harnessInstanceId: 'harness_cleanup',
     threadId: execution.threadId,

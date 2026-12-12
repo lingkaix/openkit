@@ -260,7 +260,7 @@ export interface WorkerGovernanceAgentSessionContinuityInput {
   /** Current Core AgentSession identity. */
   readonly agentSessionId: string;
   /** Desired compatibility key; absent for proof-only inspection before package planning. */
-  readonly agentSessionCompatibilityKey?: string;
+  readonly sessionCompatibilityKey?: string;
   /** Current secret-free desired package required to prove existing-binding reuse or retire a Sandbox; absence and package-free close need no supply proof. */
   readonly environmentPackage?: AgentEnvironmentPackagePreview;
   /** Hands off accepted ready proof before inspection permits replacement or retirement. */

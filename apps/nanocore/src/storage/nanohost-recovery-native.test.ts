@@ -466,7 +466,7 @@ async function queuedSubmission(seedHarness = true) {
     workspaceId,
     threadId,
     agentSessionId,
-    agentSessionRuntimeBindingId: 'session-binding',
+    harnessHandleId: 'session-binding',
     workerControlTokenHash: binding.tokenHash,
     inferenceTokenHash: 'b'.repeat(64),
     capabilityTokenHash: 'c'.repeat(64),
@@ -495,7 +495,7 @@ async function queuedSubmission(seedHarness = true) {
       sqlite
         .prepare(`INSERT INTO harness_handles (
       harness_handle_id,harness_instance_id,agent_session_id,workspace_id,thread_id,
-      agent_session_compatibility_key,effective_setup_generation,native_handle_state,
+      binding_compatibility_key,effective_setup_generation,native_handle_state,
       next_turn_sequence,cleanup_state,created_at,updated_at,image_digest
     ) VALUES ('session-binding','harness',?,?,?,'compat',1,'ready',0,'clean',?,?,'image')`)
         .run(agentSessionId, workspaceId, threadId, created, created);
@@ -507,7 +507,7 @@ async function queuedSubmission(seedHarness = true) {
         turnId,
         sandboxRuntimeId: sandboxIncarnation,
         harnessInstanceId: 'harness',
-        agentSessionRuntimeBindingId: 'session-binding',
+        harnessHandleId: 'session-binding',
         harnessSequence: 1,
         timestamp: created,
         originalLaunchRef: operationId,
@@ -1342,7 +1342,7 @@ it('claims and rolls back only the exact admitted Native Sandbox and original dr
     bindings: [
       {
         agentSessionId,
-        agentSessionRuntimeBindingId: 'session-binding',
+        harnessHandleId: 'session-binding',
         harnessInstanceId: 'harness',
         harnessBindingRef: 'harness-binding',
         harnessCompatibilityKey: 'compat',
@@ -1611,7 +1611,7 @@ it('reads the exact pending private Login consumer on the admitted Native grant'
   const { core, f } = await admitOriginal();
   const context = {
     ...lineage,
-    agentSessionRuntimeBindingId: 'session-binding',
+    harnessHandleId: 'session-binding',
     leaseId: attemptId,
     turnSequence: 0,
     runtimeTargetId: targetId,

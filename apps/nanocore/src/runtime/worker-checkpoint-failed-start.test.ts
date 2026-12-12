@@ -1095,13 +1095,13 @@ describe('checkpoint-owned never-submitted failed start', () => {
             timestamp: f.attempt.createdAt,
           });
           await openNanoHostAgentSessionBinding(nativeStorage.owner, {
-            agentSessionRuntimeBindingId: 'pending-binding',
+            harnessHandleId: 'pending-binding',
             harnessInstanceId: 'harness',
             agentSessionId: f.attempt.agentSessionId!,
             workspaceId: f.attempt.workspaceId,
             threadId: f.checkpoint.threadId,
             effectiveSetupGeneration: 1,
-            agentSessionCompatibilityKey: 'a'.repeat(64),
+            bindingCompatibilityKey: 'a'.repeat(64),
             timestamp: f.attempt.createdAt,
           });
           if (gap === 'native-handle') {

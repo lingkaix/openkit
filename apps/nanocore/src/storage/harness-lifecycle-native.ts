@@ -499,14 +499,14 @@ function claimIdleSandboxDrain(
   )
     refuse();
   const bindings = drizzle(owner.sqlite).all(sql`SELECT b.agent_session_id AS agentSessionId,
-    b.harness_handle_id AS agentSessionRuntimeBindingId, b.harness_instance_id AS harnessInstanceId,
+    b.harness_handle_id AS harnessHandleId, b.harness_instance_id AS harnessInstanceId,
     h.harness_binding_ref AS harnessBindingRef,h.harness_compatibility_key AS harnessCompatibilityKey,
     b.participant_state AS participantState,b.occupied_turn_id AS currentTurnId,b.occupied_attempt_id AS currentAttemptId,
     b.cleanup_state AS cleanupState,b.native_handle_state AS nativeHandleState,b.native_handle_digest AS nativeHandleDigest
     FROM harness_residency b JOIN harness_instance_records h ON h.harness_instance_id=b.harness_instance_id
     WHERE h.sandbox_runtime_id=${input.sandboxRuntimeId}`) as Array<{
     agentSessionId: string;
-    agentSessionRuntimeBindingId: string;
+    harnessHandleId: string;
     harnessInstanceId: string;
     harnessBindingRef: string;
     harnessCompatibilityKey: string;
@@ -519,13 +519,11 @@ function claimIdleSandboxDrain(
   }>;
   if (
     bindings.length !== input.bindings.length ||
-    new Set(input.bindings.map((b) => b.agentSessionRuntimeBindingId)).size !== bindings.length
+    new Set(input.bindings.map((b) => b.harnessHandleId)).size !== bindings.length
   )
     refuse();
   for (const binding of bindings) {
-    const expected = input.bindings.find(
-      (row) => row.agentSessionRuntimeBindingId === binding.agentSessionRuntimeBindingId
-    );
+    const expected = input.bindings.find((row) => row.harnessHandleId === binding.harnessHandleId);
     if (
       !expected ||
       expected.agentSessionId !== binding.agentSessionId ||
@@ -616,7 +614,7 @@ function claimIdleCaptureDrain(
   const binding = drizzle(
     owner.sqlite
   ).get(sql`SELECT workspace_id AS workspaceId, thread_id AS threadId FROM harness_residency
-    WHERE harness_handle_id=${input.agentSessionRuntimeBindingId} AND agent_session_id=${input.agentSessionId} AND harness_instance_id=${input.harnessInstanceId}
+    WHERE harness_handle_id=${input.harnessHandleId} AND agent_session_id=${input.agentSessionId} AND harness_instance_id=${input.harnessInstanceId}
     AND occupied_attempt_id IS NULL AND occupied_turn_id IS NULL`) as
     | { workspaceId: string; threadId: string }
     | undefined;
@@ -640,7 +638,7 @@ function claimIdleCaptureDrain(
     WHERE s.sandbox_binding_ref=${input.sandboxBindingRef} AND s.origin_physical_epoch=${input.originPhysicalEpoch} AND s.drain_state='accepting'
     AND s.lifecycle_state='open' AND s.health_state='ready' AND s.cleanup_state='clean'
     AND p.workspace_id=${binding.workspaceId} AND p.db_generation=${workspace?.generation ?? null} AND p.thread_id=${binding.threadId} AND p.agent_session_id=${input.agentSessionId}
-    AND p.harness_instance_id=${input.harnessInstanceId} AND p.harness_handle_id=${input.agentSessionRuntimeBindingId} AND p.state='claimed' AND p.schema_version=1
+    AND p.harness_instance_id=${input.harnessInstanceId} AND p.harness_handle_id=${input.harnessHandleId} AND p.state='claimed' AND p.schema_version=1
     AND NOT EXISTS (SELECT 1 FROM sandbox_participants peer WHERE peer.sandbox_incarnation=p.sandbox_incarnation
       AND peer.participant_id<>p.participant_id AND peer.state IN ('claimed','closing'))`) as
     | { id: string; incarnationId: string }
@@ -753,7 +751,7 @@ function publishRuntimeCheckVersion(
   const row = drizzle(
     owner.sqlite
   ).get(sql`SELECT schema_version AS schemaVersion,runtime_env_check_versions_json AS versions
-    FROM harness_handles WHERE harness_handle_id=${input.agentSessionRuntimeBindingId} AND harness_instance_id=${input.harnessInstanceId} AND agent_session_id=${input.agentSessionId}`) as
+    FROM harness_handles WHERE harness_handle_id=${input.harnessHandleId} AND harness_instance_id=${input.harnessInstanceId} AND agent_session_id=${input.agentSessionId}`) as
     | { schemaVersion: unknown; versions: string | null }
     | undefined;
   if (!row || row.versions !== input.expectedVersionsJson)

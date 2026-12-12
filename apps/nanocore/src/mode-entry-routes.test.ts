@@ -2226,7 +2226,7 @@ describe('mode command failure diagnostics', () => {
         './runtime/agent-environment.js'
       );
       vi.spyOn(executor, 'prepareAgentSessionForTurn').mockImplementation(async (_store, input) => {
-        actual.resolveAgentSessionCompatibilityKey({
+        actual.resolveSessionCompatibilityKey({
           ...input,
           agentSessionId: input.freshAgentSessionId,
           triggerActor: input.turn.triggerActor,

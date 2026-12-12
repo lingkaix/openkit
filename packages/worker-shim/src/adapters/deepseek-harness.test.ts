@@ -115,7 +115,7 @@ it.each([
       });
     const selector = (id: string) => ({
       agentSessionId: id,
-      agentSessionRuntimeBindingId: `binding-${id}`,
+      harnessHandleId: `binding-${id}`,
     });
     const open = (id: string, resume: { locator: string; digest: string } | null) => {
       // Core imports the admitted initial AEP before open; Harness initializes its work slot before native admission.
@@ -150,7 +150,7 @@ it.each([
       return send('session.open', {
         ...selector(id),
         adapterId: 'deepseek',
-        agentSessionCompatibilityKey: hash('setup'),
+        bindingCompatibilityKey: hash('setup'),
         capabilityLoopbackCredential: credential(`cap-${id}`),
         inferenceLoopbackCredential: credential(`inf-${id}`),
         effectiveSetupGeneration: 1,

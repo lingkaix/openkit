@@ -1565,7 +1565,7 @@ describe('admitted NanoHost owner worker', () => {
           workspaceId: DEMO_WORKSPACE_ID,
           threadId: DEMO_THREAD_ID,
           agentSessionId: allocateEntityId('as'),
-          agentSessionRuntimeBindingId: runtimeBinding,
+          harnessHandleId: runtimeBinding,
           packageSnapshotId: 'original-package',
           turnId: allocateEntityId('tu'),
           leaseId: allocateEntityId('attempt'),
@@ -3268,12 +3268,12 @@ describe('admitted NanoHost owner worker', () => {
         workspaceId: allocateEntityId('ws'),
         threadId: allocateEntityId('th'),
         agentSessionId: allocateEntityId('as'),
-        agentSessionRuntimeBindingId: 'idle-close-agent-session',
+        harnessHandleId: 'idle-close-agent-session',
       };
       await owner.harnessLifecycle({
         kind: 'session-binding.open',
         ...consumer,
-        agentSessionCompatibilityKey: 'e'.repeat(64),
+        bindingCompatibilityKey: 'e'.repeat(64),
         effectiveSetupGeneration: 1,
         harnessInstanceId,
         timestamp,
@@ -3283,7 +3283,7 @@ describe('admitted NanoHost owner worker', () => {
         operation: 'session.close' as const,
         body: {
           agentSessionId: consumer.agentSessionId,
-          agentSessionRuntimeBindingId: consumer.agentSessionRuntimeBindingId,
+          harnessHandleId: consumer.harnessHandleId,
         },
         timestamp,
       };

@@ -2364,9 +2364,9 @@ describe('worker MCP routes', () => {
               .all(workspaceId)
           );
         const bindingInputs = sessions.map((session, index) => ({
-          agentSessionCompatibilityKey: 'c'.repeat(64),
+          bindingCompatibilityKey: 'c'.repeat(64),
           agentSessionId: session.id,
-          agentSessionRuntimeBindingId: `binding_${threads[index]!.name}`,
+          harnessHandleId: `binding_${threads[index]!.name}`,
           effectiveSetupGeneration: 1,
           harnessInstanceId: index === 3 ? 'harness_foreign' : callerCommand.harnessInstanceId,
           workspaceId,
@@ -2786,7 +2786,7 @@ describe('worker MCP routes', () => {
           const binding = bindingInputs[index]!;
           binding.harnessInstanceId = nextCommand.harnessInstanceId;
           binding.agentSessionId = testEntityId('as', `successor-${turn.id}`);
-          binding.agentSessionRuntimeBindingId = `next_${binding.agentSessionRuntimeBindingId}`;
+          binding.harnessHandleId = `next_${binding.harnessHandleId}`;
           await openNanoHostAgentSessionBinding(nativeStorage.value.owner, binding);
           claimPeer(index, turn.id);
         }
@@ -2989,7 +2989,7 @@ describe('worker MCP routes', () => {
                 SELECT 1 FROM harness_residency r WHERE r.harness_handle_id=harness_handles.harness_handle_id
                   AND (r.occupied_attempt_id IS NOT NULL OR r.occupied_turn_id IS NOT NULL))`)
             .run(
-              bindingInputs[2]!.agentSessionRuntimeBindingId,
+              bindingInputs[2]!.harnessHandleId,
               bindingInputs[2]!.agentSessionId,
               workspaceId,
               threads[2]!.id

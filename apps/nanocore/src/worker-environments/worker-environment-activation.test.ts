@@ -962,8 +962,8 @@ async function createResidentFixture(): Promise<ResidentFixture> {
     workspaceId,
     threadId: thread.id,
     timestamp: NOW,
-    agentSessionRuntimeBindingId: 'binding_activation',
-    agentSessionCompatibilityKey: 'd'.repeat(64),
+    harnessHandleId: 'binding_activation',
+    bindingCompatibilityKey: 'd'.repeat(64),
     effectiveSetupGeneration: 1,
   };
   await openNanoHostAgentSessionBinding(owner, handle);

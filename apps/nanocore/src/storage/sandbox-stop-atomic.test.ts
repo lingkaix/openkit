@@ -785,7 +785,7 @@ it.each(['idle', 'queued', 'dispatched', 'unknown'] as const)(
       sqlite
         .prepare(`INSERT INTO harness_handles (
       harness_handle_id, harness_instance_id, agent_session_id, workspace_id,
-      thread_id, agent_session_compatibility_key, effective_setup_generation, native_handle_state,
+      thread_id, binding_compatibility_key, effective_setup_generation, native_handle_state,
       next_turn_sequence, cleanup_state, created_at, updated_at, image_digest
     ) VALUES ('binding', 'harness', 'session', 'workspace', 'thread', 'compatible', 1, 'none',
       0, 'clean', ?, ?, 'image')`)
@@ -808,7 +808,7 @@ it.each(['idle', 'queued', 'dispatched', 'unknown'] as const)(
         launchSpecDigest: 'spec',
         originalPlacementRef: 'placement',
         attemptId: 'attempt',
-        agentSessionRuntimeBindingId: 'binding',
+        harnessHandleId: 'binding',
         harnessInstanceId: 'harness',
         harnessSequence: 1,
         timestamp: settleAt,
@@ -907,7 +907,7 @@ it.each(['changed spec', 'competing resident'] as const)(
       launchSpecDigest: 'original-spec',
       originalPlacementRef: 'placement',
       attemptId: 'attempt',
-      agentSessionRuntimeBindingId: 'binding',
+      harnessHandleId: 'binding',
       harnessInstanceId: 'harness',
       harnessSequence: 1,
       timestamp: settleAt,
@@ -982,7 +982,7 @@ it('S4/S5/S7, J1/J2: BIND reuses the place; J2 cannot undo an original whole Sto
         launchSpecDigest: 'spec',
         originalPlacementRef: 'placement',
         attemptId: 'attempt-a',
-        agentSessionRuntimeBindingId: `binding-${participantId}`,
+        harnessHandleId: `binding-${participantId}`,
         harnessInstanceId: `harness-${participantId}`,
         harnessSequence: 1,
         timestamp: settleAt,

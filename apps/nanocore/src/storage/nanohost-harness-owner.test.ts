@@ -81,9 +81,9 @@ function registerHarness(
 
 function sessionFacts(name: string) {
   return {
-    agentSessionCompatibilityKey: 'c'.repeat(64),
+    bindingCompatibilityKey: 'c'.repeat(64),
     agentSessionId: `session-${name}`,
-    agentSessionRuntimeBindingId: `session-binding-${name}`,
+    harnessHandleId: `session-binding-${name}`,
     effectiveSetupGeneration: 1,
     harnessInstanceId: `harness-${name}`,
     threadId: `thread-${name}`,
@@ -180,15 +180,15 @@ it('keeps measured lineage after exact Sandbox removal without removing a siblin
       })
     ).toThrow('NanoHost Harness already has a current AgentSession for this Thread.');
     expect(
-      readNanoHostMeasuredHarnessIdentity(owner, conflictingSession.agentSessionRuntimeBindingId)
+      readNanoHostMeasuredHarnessIdentity(owner, conflictingSession.harnessHandleId)
     ).toBeNull();
 
     write(() => stopTestReadySandbox(owner.sqlite, retiredRuntime));
     reopenReadOnly();
     expect(readNanoHostThreadAgentSessionBinding(owner, retiredSession)).toBeNull();
-    expect(
-      readNanoHostMeasuredHarnessIdentity(owner, retiredSession.agentSessionRuntimeBindingId)
-    ).toBe(imageDigest);
+    expect(readNanoHostMeasuredHarnessIdentity(owner, retiredSession.harnessHandleId)).toBe(
+      imageDigest
+    );
     expect(readNanoHostThreadAgentSessionBinding(owner, siblingSession)).toEqual({
       agentSessionId: siblingSession.agentSessionId,
     });
@@ -217,18 +217,15 @@ it('returns the last genuine A-B-A binding after Sandbox removal and reopen', ()
           });
         })
         .immediate();
-      expect(readNanoHostMeasuredHarnessIdentity(owner, session.agentSessionRuntimeBindingId)).toBe(
-        digest
-      );
+      expect(readNanoHostMeasuredHarnessIdentity(owner, session.harnessHandleId)).toBe(digest);
       owner.sqlite.transaction(() => stopTestReadySandbox(owner.sqlite, runtime)).immediate();
     }
     reopenReadOnly();
-    expect(readNanoHostMeasuredHarnessIdentity(owner, session.agentSessionRuntimeBindingId)).toBe(
-      imageDigest
-    );
-    expect(
-      listNanoHostMeasuredHarnessIdentities(owner, session.agentSessionRuntimeBindingId)
-    ).toEqual([imageDigest, otherDigest]);
+    expect(readNanoHostMeasuredHarnessIdentity(owner, session.harnessHandleId)).toBe(imageDigest);
+    expect(listNanoHostMeasuredHarnessIdentities(owner, session.harnessHandleId)).toEqual([
+      imageDigest,
+      otherDigest,
+    ]);
   });
 });
 
@@ -252,7 +249,7 @@ it('refuses a contradicting live digest copy and leaves an exact copy idempotent
       owner.sqlite
         .transaction(() =>
           copyNanoHostMeasuredHarnessIdentity(owner, {
-            agentSessionRuntimeBindingId: original.agentSessionRuntimeBindingId,
+            harnessHandleId: original.harnessHandleId,
             imageDigest: digest,
             timestamp: '2026-11-20T00:00:02.000Z',
           })
@@ -266,15 +263,11 @@ it('refuses a contradicting live digest copy and leaves an exact copy idempotent
       .transaction(() => stopTestReadySandbox(owner.sqlite, runtimeFacts('original')))
       .immediate();
     reopenReadOnly();
-    expect(readNanoHostMeasuredHarnessIdentity(owner, original.agentSessionRuntimeBindingId)).toBe(
-      imageDigest
-    );
-    expect(
-      listNanoHostMeasuredHarnessIdentities(owner, original.agentSessionRuntimeBindingId)
-    ).toEqual([imageDigest]);
-    expect(readNanoHostMeasuredHarnessIdentity(owner, sibling.agentSessionRuntimeBindingId)).toBe(
-      otherDigest
-    );
+    expect(readNanoHostMeasuredHarnessIdentity(owner, original.harnessHandleId)).toBe(imageDigest);
+    expect(listNanoHostMeasuredHarnessIdentities(owner, original.harnessHandleId)).toEqual([
+      imageDigest,
+    ]);
+    expect(readNanoHostMeasuredHarnessIdentity(owner, sibling.harnessHandleId)).toBe(otherDigest);
   });
 });
 
@@ -303,9 +296,9 @@ it('settles the original session-open result on Native and consumes it only on C
               timestamp,
               body: {
                 adapterId: runtime.adapterId,
-                agentSessionCompatibilityKey: session.agentSessionCompatibilityKey,
+                bindingCompatibilityKey: session.bindingCompatibilityKey,
                 agentSessionId: session.agentSessionId,
-                agentSessionRuntimeBindingId: session.agentSessionRuntimeBindingId,
+                harnessHandleId: session.harnessHandleId,
                 effectiveSetupGeneration: session.effectiveSetupGeneration,
                 threadId: session.threadId,
                 workspaceId: session.workspaceId,
@@ -530,7 +523,7 @@ it.each(['succeeded', 'unknown'] as const)(
               timestamp,
               body: {
                 agentSessionId: session.agentSessionId,
-                agentSessionRuntimeBindingId: session.agentSessionRuntimeBindingId,
+                harnessHandleId: session.harnessHandleId,
               },
             };
             const prepared = prepareNanoHostHarnessOperation(core, request, owner);
@@ -568,12 +561,12 @@ it.each(['succeeded', 'unknown'] as const)(
         const before = owner.sqlite.serialize();
         expect(() => settle()).toThrow('idle close requires its original Core');
         expect(owner.sqlite.serialize()).toEqual(before);
-        const { agentSessionId, agentSessionRuntimeBindingId, threadId, workspaceId } = session;
+        const { agentSessionId, harnessHandleId, threadId, workspaceId } = session;
         const consumer = canonicalJsonText({
           workspaceId,
           threadId,
           agentSessionId,
-          agentSessionRuntimeBindingId,
+          harnessHandleId,
         });
         const key = {
           harnessBindingRef: runtime.harnessBindingRef,

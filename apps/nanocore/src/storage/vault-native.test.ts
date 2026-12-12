@@ -41,7 +41,7 @@ import {
   type ResolvedAgentEnvironmentProviderCredential,
   type ResolvedAgentEnvironmentRuntimeFileCredential,
   resolveAgentEnvironmentPackage,
-  resolveAgentSessionCompatibilityKey,
+  resolveSessionCompatibilityKey,
 } from '../test-support/prepared-agent-environment.js';
 import { schedulerFixtureInput } from '../test-support/scheduler-admissions.js';
 import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
@@ -893,7 +893,7 @@ it('joins Provider receipt generations at the actual sequential native decision'
       agentSessionId,
       inputRef: `aepsnap_${turn.id}_${agentSessionId}`,
       bindingRef: `lease-binding:${turn.id}`,
-      sessionCompatibilityKey: resolveAgentSessionCompatibilityKey(resolverInput),
+      sessionCompatibilityKey: resolveSessionCompatibilityKey(resolverInput),
       now: () => timestamp,
     });
     // The actual reference-only producer owns these ids/version; preparation publishes no receipt.
@@ -1194,7 +1194,7 @@ it('joins Provider receipt generations at the actual sequential native decision'
       agentSessionId: secondSessionId,
       inputRef: `aepsnap_${secondTurn.id}_${secondSessionId}`,
       bindingRef: `lease-binding:${secondTurn.id}`,
-      sessionCompatibilityKey: resolveAgentSessionCompatibilityKey(secondResolverInput),
+      sessionCompatibilityKey: resolveSessionCompatibilityKey(secondResolverInput),
       now: () => secondTimestamp,
     });
     const secondProviders: ResolvedAgentEnvironmentProviderCredential[] = [];

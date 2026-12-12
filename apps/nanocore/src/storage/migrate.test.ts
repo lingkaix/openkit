@@ -570,7 +570,7 @@ describe('database setup', () => {
         'agent_session_id',
         'workspace_id',
         'thread_id',
-        'agent_session_compatibility_key',
+        'binding_compatibility_key',
         'effective_setup_generation',
         'native_handle_state',
         'native_handle_digest',

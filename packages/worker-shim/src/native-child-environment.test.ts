@@ -140,7 +140,7 @@ describe('real native child environment through Harness', () => {
         });
       const selector = (id: string) => ({
         agentSessionId: id,
-        agentSessionRuntimeBindingId: `binding-${id}`,
+        harnessHandleId: `binding-${id}`,
       });
       const open = async (id: string, values: Record<string, string>) => {
         const threadId = allocateEntityId('th');
@@ -190,7 +190,7 @@ describe('real native child environment through Harness', () => {
         return await send('session.open', {
           ...selector(id),
           adapterId,
-          agentSessionCompatibilityKey: 'a'.repeat(64),
+          bindingCompatibilityKey: 'a'.repeat(64),
           capabilityLoopbackCredential: credential(`capability-${id}`),
           inferenceLoopbackCredential: credential(`inference-${id}`),
           effectiveSetupGeneration: 1,

@@ -116,7 +116,7 @@ export function readTaskSteerState(
             attempt.turnId === item.turnId &&
             attempt.agentSessionId === row.session &&
             command.agentSessionId === row.session &&
-            command.agentSessionRuntimeBindingId === row.binding &&
+            command.harnessHandleId === row.binding &&
             command.leaseId === row.attempt &&
             command.packageSnapshotId === attempt.inputRef &&
             command.turnSequence === row.sequence - 1;

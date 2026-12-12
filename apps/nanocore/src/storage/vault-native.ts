@@ -1942,7 +1942,7 @@ function applyHarnessLoginNativeEffect(
     if (!use) return refuse();
     const observation = record.observations;
     if (
-      observation.bindingId !== context.agentSessionRuntimeBindingId ||
+      observation.bindingId !== context.harnessHandleId ||
       observation.materialGeneration !== record.materialGeneration ||
       observation.observedAt !== record.now ||
       observation.source !== 'native-read'

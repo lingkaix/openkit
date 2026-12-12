@@ -4367,7 +4367,7 @@ describe('persisted execution journal contracts', () => {
         workspaceId: attempt.workspaceId,
         threadId: attempt.threadId,
         agentSessionId: testEntityId('as', 'idle-consumption'),
-        agentSessionRuntimeBindingId: 'idle-agent-session-binding',
+        harnessHandleId: 'idle-agent-session-binding',
       },
       observedAt: '2026-11-20T08:00:01.000Z',
     });
@@ -4385,7 +4385,7 @@ describe('persisted execution journal contracts', () => {
       ...verified,
       consumer: {
         ...verified.consumer,
-        agentSessionRuntimeBindingId: 'replaced-binding',
+        harnessHandleId: 'replaced-binding',
       },
     });
     expect(() => acknowledge()).toThrow(

@@ -267,9 +267,9 @@ describe('S5 Step 2: M6 cover, participant census, P4 four-guard audit, and purg
         timestamp: NOW,
       });
       await openNanoHostAgentSessionBinding(root.harnessWriter(), {
-        agentSessionCompatibilityKey: '3'.repeat(64),
+        bindingCompatibilityKey: '3'.repeat(64),
         agentSessionId: sessionA,
-        agentSessionRuntimeBindingId: 'binding-peer-a',
+        harnessHandleId: 'binding-peer-a',
         effectiveSetupGeneration: 1,
         harnessInstanceId: harnessId,
         threadId: threadA,
@@ -277,9 +277,9 @@ describe('S5 Step 2: M6 cover, participant census, P4 four-guard audit, and purg
         workspaceId: DEMO_WORKSPACE_ID,
       });
       await openNanoHostAgentSessionBinding(root.harnessWriter(), {
-        agentSessionCompatibilityKey: '4'.repeat(64),
+        bindingCompatibilityKey: '4'.repeat(64),
         agentSessionId: sessionB,
-        agentSessionRuntimeBindingId: 'binding-peer-b',
+        harnessHandleId: 'binding-peer-b',
         effectiveSetupGeneration: 1,
         harnessInstanceId: harnessId,
         threadId: threadB,
@@ -608,9 +608,9 @@ describe('S5 Step 2: M6 cover, participant census, P4 four-guard audit, and purg
         timestamp: NOW,
       });
       await openNanoHostAgentSessionBinding(root.harnessWriter(), {
-        agentSessionCompatibilityKey: '7'.repeat(64),
+        bindingCompatibilityKey: '7'.repeat(64),
         agentSessionId: sessionA,
-        agentSessionRuntimeBindingId: 'binding-s5-atomic',
+        harnessHandleId: 'binding-s5-atomic',
         effectiveSetupGeneration: 1,
         harnessInstanceId: 'harness-s5-m6-atomic',
         threadId: threadA,

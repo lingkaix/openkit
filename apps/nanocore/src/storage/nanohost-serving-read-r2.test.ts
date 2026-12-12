@@ -18,8 +18,8 @@ import { testEntityId } from '../test-support/entity-ids.js';
 import { ensureLocalUser } from '../test-support/local-user.js';
 import { TEST_WORKER_RELEASE_IDENTITY } from '../test-support/release-identity.js';
 import { TEST_CREATE_RECEIPT_STORE_ID } from '../test-support/stock-nanohost-peer.js';
-import { createWorkerEnvironmentOperations } from '../worker-environments/worker-environment-operations.js';
 import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
+import { createWorkerEnvironmentOperations } from '../worker-environments/worker-environment-operations.js';
 import { shutdownControlStoreWorkerClient } from './control-store-worker-client.js';
 import { openCoreDb } from './db.js';
 import { readDataRootLayoutMarker } from './fs-layout.js';
@@ -147,13 +147,13 @@ it('lists an admitted empty Worker inventory and treats an empty RuntimeTarget a
     runtimeTargetId: placement.targetId,
     timestamp: placement.observedAt,
   });
-  const agentSessionRuntimeBindingId = 'idle-agent-session-binding';
+  const harnessHandleId = 'idle-agent-session-binding';
   await openNanoHostAgentSessionBinding(native.value.owner, {
     workspaceId,
     threadId: continuity.threadId,
     agentSessionId: continuity.agentSessionId,
-    agentSessionCompatibilityKey: 'e'.repeat(64),
-    agentSessionRuntimeBindingId,
+    bindingCompatibilityKey: 'e'.repeat(64),
+    harnessHandleId,
     effectiveSetupGeneration: 1,
     harnessInstanceId: 'idle-harness',
     timestamp: placement.observedAt,
@@ -204,7 +204,7 @@ it('lists an admitted empty Worker inventory and treats an empty RuntimeTarget a
         loginReplacement: {
           context: {
             ...lineage,
-            agentSessionRuntimeBindingId,
+            harnessHandleId,
             leaseId: 'original-lease',
             turnSequence: 1,
             runtimeTargetId: placement.targetId,

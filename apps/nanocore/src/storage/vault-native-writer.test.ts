@@ -251,9 +251,9 @@ describe('Vault credential writer native transitions', () => {
         timestamp: clock,
       });
       await openNanoHostAgentSessionBinding(admitted.owner, {
-        agentSessionCompatibilityKey: 'b'.repeat(64),
+        bindingCompatibilityKey: 'b'.repeat(64),
         agentSessionId,
-        agentSessionRuntimeBindingId: 'writer-session-binding',
+        harnessHandleId: 'writer-session-binding',
         effectiveSetupGeneration: 1,
         harnessInstanceId: 'writer-harness',
         threadId: allocateEntityId('th'),

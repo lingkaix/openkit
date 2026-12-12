@@ -301,9 +301,9 @@ async function fixture(capture = false, drain = true, idle = false) {
   };
   if (idle)
     await openNanoHostAgentSessionBinding(owner, {
-      agentSessionCompatibilityKey: 'b'.repeat(64),
+      bindingCompatibilityKey: 'b'.repeat(64),
       agentSessionId,
-      agentSessionRuntimeBindingId: 'restore-session-binding',
+      harnessHandleId: 'restore-session-binding',
       effectiveSetupGeneration: 1,
       harnessInstanceId: 'restore-harness',
       threadId,
@@ -314,7 +314,7 @@ async function fixture(capture = false, drain = true, idle = false) {
     harnessInstanceId: 'restore-harness',
     harnessBindingRef: 'restore-harness-binding',
     agentSessionId,
-    agentSessionRuntimeBindingId: 'restore-session-binding',
+    harnessHandleId: 'restore-session-binding',
     attemptId,
     sandboxBindingRef,
     originPhysicalEpoch: physicalEpoch,
@@ -465,7 +465,7 @@ it.each(['sandbox', 'sessions'] as const)(
               ? [
                   {
                     agentSessionId: testEntityId('as', 'stale-drain-session'),
-                    agentSessionRuntimeBindingId: 'stale-drain-binding',
+                    harnessHandleId: 'stale-drain-binding',
                     harnessInstanceId: 'restore-harness',
                     harnessBindingRef: 'restore-harness-binding',
                     harnessCompatibilityKey: 'd'.repeat(64),

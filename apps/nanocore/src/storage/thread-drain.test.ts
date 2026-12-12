@@ -98,9 +98,9 @@ it('S12 clears both Harness counts with the last binding and replays the same St
       timestamp,
     });
     await openNanoHostAgentSessionBinding(writer, {
-      agentSessionCompatibilityKey: 'b'.repeat(64),
+      bindingCompatibilityKey: 'b'.repeat(64),
       agentSessionId: testEntityId('as', 'thread-stop'),
-      agentSessionRuntimeBindingId: 'binding',
+      harnessHandleId: 'binding',
       effectiveSetupGeneration: 1,
       harnessInstanceId,
       threadId: testEntityId('th', 'thread-stop'),

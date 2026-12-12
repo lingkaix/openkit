@@ -121,7 +121,7 @@ function harnessFor(
     });
   const selector = (agentSessionId: string) => ({
     agentSessionId,
-    agentSessionRuntimeBindingId: `binding-${agentSessionId}`,
+    harnessHandleId: `binding-${agentSessionId}`,
   });
   const open = (
     agentSessionId: string,
@@ -141,7 +141,7 @@ function harnessFor(
     return send('session.open', {
       ...selector(agentSessionId),
       adapterId: 'pi',
-      agentSessionCompatibilityKey: DIGEST,
+      bindingCompatibilityKey: DIGEST,
       capabilityLoopbackCredential: credential(`capability-${agentSessionId}`),
       effectiveSetupGeneration: 1,
       inferenceLoopbackCredential: credential(`inference-${agentSessionId}`),

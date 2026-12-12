@@ -179,7 +179,7 @@ export const CoreIdleHarnessConsumptionEvidenceSchema = z.strictObject({
     workspaceId: WorkspaceIdSchema,
     threadId: ThreadIdSchema,
     agentSessionId: AgentSessionIdSchema,
-    agentSessionRuntimeBindingId: text.max(512),
+    harnessHandleId: text.max(512),
   }),
 });
 

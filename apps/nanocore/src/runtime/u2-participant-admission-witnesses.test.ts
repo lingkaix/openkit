@@ -35,7 +35,7 @@ import { createNativeTaskAdmissionFixture } from '../test-support/native-task-ad
 import { createTestQueueEntry } from '../test-support/scheduler-admissions.js';
 import { createTestCoreDb, disposeTestStore } from '../test-support/store.js';
 import {
-  countAgentSessionRuntimeBindings,
+  countHarnessHandles,
   readSandboxParticipantObservation,
 } from '../test-support/u2-participant-observations.js';
 import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
@@ -190,7 +190,7 @@ describe('U2 participant admission witnesses', () => {
         getWorkerStorageBinding({ sqlite }, retained)
       );
       if (!storage) throw new Error('rc2 fixture requires the original storage selection.');
-      expect(countAgentSessionRuntimeBindings(fixture.coreDb)).toBe(1);
+      expect(countHarnessHandles(fixture.coreDb)).toBe(1);
       const original = readSandboxParticipantObservation(fixture.coreDb).rows;
       expect(original).toEqual([
         expect.objectContaining({
@@ -237,7 +237,7 @@ describe('U2 participant admission witnesses', () => {
       expect(result.terminalResult).toMatchObject({ status: 'queued' });
       expect(fixture.store.getTurnById(secondEntry.turnId).status).toBe('pending');
       expect(fixture.native.effects).toHaveLength(effectCount);
-      expect(countAgentSessionRuntimeBindings(fixture.coreDb)).toBe(1);
+      expect(countHarnessHandles(fixture.coreDb)).toBe(1);
       expect(readSandboxParticipantObservation(fixture.coreDb).rows).toEqual(original);
     } finally {
       await first?.cleanup();
@@ -375,7 +375,7 @@ describe('U2 participant admission witnesses', () => {
         expect(
           fixture.native.outside.effects.filter((effect) => effect.kind === 'sandbox.create')
         ).toHaveLength(1);
-        expect(countAgentSessionRuntimeBindings(fixture.coreDb)).toBe(2);
+        expect(countHarnessHandles(fixture.coreDb)).toBe(2);
         const participants = readSandboxParticipantObservation(fixture.coreDb);
         expect(participants.tablePresent, 'P3 requires durable SandboxParticipant rows').toBe(true);
         expect(participants.rows).toHaveLength(2);

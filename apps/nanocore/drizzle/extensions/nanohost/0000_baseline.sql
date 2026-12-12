@@ -11,7 +11,7 @@ CREATE TABLE `harness_handles` (
 	`agent_session_id` text NOT NULL,
 	`workspace_id` text NOT NULL,
 	`thread_id` text NOT NULL,
-	`agent_session_compatibility_key` text NOT NULL,
+	`binding_compatibility_key` text NOT NULL,
 	`effective_setup_generation` integer NOT NULL,
 	`native_handle_state` text NOT NULL,
 	`native_handle_digest` text,

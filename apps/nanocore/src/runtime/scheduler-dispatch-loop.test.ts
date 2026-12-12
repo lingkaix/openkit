@@ -57,7 +57,7 @@ import {
   recordTestNativeRuntimeTarget,
 } from '../test-support/native-environment.js';
 import { createNativeTaskAdmissionFixture } from '../test-support/native-task-admission.js';
-import { resolveAgentSessionCompatibilityKey } from '../test-support/prepared-agent-environment.js';
+import { resolveSessionCompatibilityKey } from '../test-support/prepared-agent-environment.js';
 import { managedThreadPolicy } from '../test-support/resource-policy.js';
 import { createTestQueueEntry } from '../test-support/scheduler-admissions.js';
 import { queueHistoricalEvent, scheduleDependencies } from '../test-support/scheduling.js';
@@ -151,7 +151,7 @@ class RecordingTurnExecutor extends SimulatedTurnExecutor {
     this.prepareCalls.push({ threadId: input.turn.threadId, turnId: input.turn.id });
     const current = this.resident?.threadId === input.turn.threadId ? this.resident : undefined;
     const resolveKey = (agentSessionId: string) =>
-      resolveAgentSessionCompatibilityKey({
+      resolveSessionCompatibilityKey({
         agentSessionId,
         coreDb: this.fixtureCore,
         agentSetup: input.agentSetup,
@@ -3819,7 +3819,7 @@ describe('scheduler dispatch loop', () => {
       );
 
       const setup = createTestAgentSetup();
-      const sessionCompatibilityKey = resolveAgentSessionCompatibilityKey({
+      const sessionCompatibilityKey = resolveSessionCompatibilityKey({
         agentSessionId: testEntityId('as', 'as_live_continuity'),
         agentSetup: setup,
         backend: { kind: 'openshell' },

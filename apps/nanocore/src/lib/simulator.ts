@@ -20,7 +20,7 @@ import { OperationError } from '../operation-error.js';
 import { recordAgentEnvironmentPackageSnapshot } from '../runtime/aep-snapshot-ledger.js';
 import {
   resolveAgentEnvironmentPackage,
-  resolveAgentSessionCompatibilityKey,
+  resolveSessionCompatibilityKey,
 } from '../runtime/agent-environment.js';
 import {
   acceptSchedulerExecutionObservation,
@@ -295,7 +295,7 @@ export class SimulatedTurnExecutor implements TurnExecutor, ExecutionBackend {
     input: PrepareAgentSessionForTurnInput
   ): Promise<PreparedAgentSessionForTurn> {
     const compatibilityKeyFor = (agentSessionId: string) =>
-      resolveAgentSessionCompatibilityKey({
+      resolveSessionCompatibilityKey({
         agentSessionId,
         agentSetup: input.agentSetup,
         backend: { kind: 'openshell' },
@@ -328,7 +328,7 @@ export class SimulatedTurnExecutor implements TurnExecutor, ExecutionBackend {
   ): Promise<SchedulerWorkerStorageChoice | undefined> {
     const { prepared, preparation } = input;
     const compatibilityKeyFor = (agentSessionId: string) =>
-      resolveAgentSessionCompatibilityKey({
+      resolveSessionCompatibilityKey({
         agentSessionId,
         agentSetup: preparation.agentSetup,
         backend: { kind: 'openshell' },
@@ -526,7 +526,7 @@ export class SimulatedTurnExecutor implements TurnExecutor, ExecutionBackend {
       );
     }
     if (context.sessionCompatibilityKey) {
-      const launchCompatibilityKey = resolveAgentSessionCompatibilityKey({
+      const launchCompatibilityKey = resolveSessionCompatibilityKey({
         agentSessionId: agentSessionId,
         agentSetup: context.agentSetup,
         backend: { kind: 'openshell' },

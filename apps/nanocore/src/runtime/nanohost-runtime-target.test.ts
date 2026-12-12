@@ -926,7 +926,7 @@ it('H1 and S3/S8/S9/S10/J1: only lease loss quarantines the Host and its live Sa
         launchSpecDigest: 'spec',
         originalPlacementRef: 'placement',
         attemptId: 'attempt',
-        agentSessionRuntimeBindingId: 'session-binding',
+        harnessHandleId: 'session-binding',
         harnessInstanceId: 'harness',
         harnessSequence: 1,
         timestamp: bootTarget.observedAt,

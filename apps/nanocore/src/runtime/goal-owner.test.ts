@@ -765,8 +765,8 @@ describe('Proposed Plan eligibility', () => {
     });
     await openNanoHostAgentSessionBinding(native.value.owner, {
       agentSessionId: f.agent.id,
-      agentSessionCompatibilityKey: 'c'.repeat(64),
-      agentSessionRuntimeBindingId: 'task-runtime-binding',
+      bindingCompatibilityKey: 'c'.repeat(64),
+      harnessHandleId: 'task-runtime-binding',
       effectiveSetupGeneration: 1,
       harnessInstanceId: 'task-harness',
       workspaceId: f.scope.workspaceId,
@@ -796,7 +796,7 @@ describe('Proposed Plan eligibility', () => {
         launchSpecDigest: 'd'.repeat(64),
         originalPlacementRef: sandboxBindingRef,
         attemptId: testEntityId('attempt', 'goal-task-cancel'),
-        agentSessionRuntimeBindingId: 'task-runtime-binding',
+        harnessHandleId: 'task-runtime-binding',
         harnessInstanceId: 'task-harness',
         harnessSequence: 1,
         timestamp: at(),

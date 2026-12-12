@@ -59,7 +59,7 @@ import { admitTestNativeEnvironmentForRoot } from '../test-support/native-enviro
 import {
   resolveAgentEnvironmentPackage,
   resolveAgentEnvironmentPackageMetadata,
-  resolveAgentSessionCompatibilityKey,
+  resolveSessionCompatibilityKey,
 } from '../test-support/prepared-agent-environment.js';
 import { TEST_WORKER_RELEASE_IDENTITY } from '../test-support/release-identity.js';
 import { schedulerFixtureInput } from '../test-support/scheduler-admissions.js';
@@ -528,7 +528,7 @@ describe('agent environment package resolver', () => {
       };
       for (const resolve of [
         resolveAgentEnvironmentPackageMetadata,
-        resolveAgentSessionCompatibilityKey,
+        resolveSessionCompatibilityKey,
       ]) {
         expect(() => resolve(input)).toThrow(DeterministicAgentPreparationError);
         expect(() => resolve(input)).toThrow(
@@ -569,7 +569,7 @@ describe('agent environment package resolver', () => {
           })
         ).resources
       ).toEqual({});
-      expect(resolveAgentSessionCompatibilityKey(input)).toMatch(/^sha256:[0-9a-f]{64}$/);
+      expect(resolveSessionCompatibilityKey(input)).toMatch(/^sha256:[0-9a-f]{64}$/);
     }
   );
 
@@ -592,7 +592,7 @@ describe('agent environment package resolver', () => {
     };
     for (const resolve of [
       resolveAgentEnvironmentPackageMetadata,
-      resolveAgentSessionCompatibilityKey,
+      resolveSessionCompatibilityKey,
     ]) {
       expect(() => resolve(input)).toThrow(DeterministicAgentPreparationError);
       expect(() => resolve(input)).toThrow(
@@ -646,7 +646,7 @@ describe('agent environment package resolver', () => {
     const preview = resolveAgentEnvironmentPackageMetadata(input);
     expect(preview.runtime.binaries).toEqual(manifest.runtime.binaries);
     expect(preview.runtime.binaries).toContainEqual({ id: 'dsh', path: '/usr/local/bin/dsh' });
-    expect(resolveAgentSessionCompatibilityKey(input)).toMatch(/^sha256:[a-f0-9]{64}$/);
+    expect(resolveSessionCompatibilityKey(input)).toMatch(/^sha256:[a-f0-9]{64}$/);
     expect(
       (
         await resolveAgentEnvironmentPackage({
@@ -715,7 +715,7 @@ describe('agent environment package resolver', () => {
     const preview = resolveAgentEnvironmentPackageMetadata(input);
     expect(preview).not.toHaveProperty('observability');
     expect(AgentEnvironmentPackageSchema.safeParse(preview).success).toBe(false);
-    expect(resolveAgentSessionCompatibilityKey(input)).toMatch(/^sha256:[a-f0-9]{64}$/);
+    expect(resolveSessionCompatibilityKey(input)).toMatch(/^sha256:[a-f0-9]{64}$/);
   });
 
   it('partitions compatibility by the exact allowed logical models but not the preferred one', async () => {
@@ -733,15 +733,15 @@ describe('agent environment package resolver', () => {
       triggerActor: USER_TRIGGER_ACTOR,
       workspaceRoots: [],
     };
-    const original = resolveAgentSessionCompatibilityKey(input);
+    const original = resolveSessionCompatibilityKey(input);
     const allowed = [setup.logicalModels.allowed[0]!, second];
-    const expanded = resolveAgentSessionCompatibilityKey({
+    const expanded = resolveSessionCompatibilityKey({
       ...input,
       agentSetup: { ...setup, logicalModels: { preferredLogicalModelId: 'reasoning', allowed } },
     });
     expect(expanded).not.toBe(original);
     expect(
-      resolveAgentSessionCompatibilityKey({
+      resolveSessionCompatibilityKey({
         ...input,
         agentSetup: {
           ...setup,
@@ -750,7 +750,7 @@ describe('agent environment package resolver', () => {
       })
     ).toBe(expanded);
     expect(() =>
-      resolveAgentSessionCompatibilityKey({
+      resolveSessionCompatibilityKey({
         ...input,
         agentSetup: {
           ...setup,
@@ -762,7 +762,7 @@ describe('agent environment package resolver', () => {
       })
     ).toThrow();
     expect(() =>
-      resolveAgentSessionCompatibilityKey({
+      resolveSessionCompatibilityKey({
         ...input,
         agentSetup: {
           ...setup,
@@ -781,7 +781,7 @@ describe('agent environment package resolver', () => {
       triggerActor: USER_TRIGGER_ACTOR,
       workspaceRoots: [],
     };
-    const key = resolveAgentSessionCompatibilityKey(input);
+    const key = resolveSessionCompatibilityKey(input);
     for (const scope of ['server', 'workspace', 'task'] as const) {
       for (const value of ['off', 'on'] as const) {
         const captureCoverage = { scope, value };
@@ -842,9 +842,7 @@ describe('agent environment package resolver', () => {
         ...input,
         agentSetup: createTestSetup({ adapter, mcpIds: ['beta'], skillIds: [] }),
       };
-      expect(resolveAgentSessionCompatibilityKey(next)).toBe(
-        resolveAgentSessionCompatibilityKey(first)
-      );
+      expect(resolveSessionCompatibilityKey(next)).toBe(resolveSessionCompatibilityKey(first));
       expect(
         resolveAgentEnvironmentPackageMetadata(first).supply.mcpServers.map((server) => server.id)
       ).toContain('alpha');
@@ -869,9 +867,7 @@ describe('agent environment package resolver', () => {
       ...input,
       turn: { ...input.turn, id: 'tu_00000000-0000-7f0b-9cb7-31f82cc108e7' },
     };
-    expect(resolveAgentSessionCompatibilityKey(next)).toBe(
-      resolveAgentSessionCompatibilityKey(input)
-    );
+    expect(resolveSessionCompatibilityKey(next)).toBe(resolveSessionCompatibilityKey(input));
     const a = resolveAgentEnvironmentPackageMetadata(input);
     const b = resolveAgentEnvironmentPackageMetadata(next);
     expect(a.control.transcript.root).not.toBe(b.control.transcript.root);
@@ -2387,7 +2383,7 @@ describe('agent environment package resolver', () => {
     });
 
     try {
-      const compatibilityKey = resolveAgentSessionCompatibilityKey({
+      const compatibilityKey = resolveSessionCompatibilityKey({
         agentSessionId: 'as_00000000-0000-7250-b7fc-372a479a99cc',
         agentSetup,
         backend: { kind: 'openshell' },
@@ -2405,7 +2401,7 @@ describe('agent environment package resolver', () => {
         },
         workspaceCwd: '/workspace/repo',
         workspaceRoots: [],
-      } as Parameters<typeof resolveAgentSessionCompatibilityKey>[0]);
+      } as Parameters<typeof resolveSessionCompatibilityKey>[0]);
       const metadataPackage = resolveAgentEnvironmentPackageMetadata({
         agentSessionId: 'as_00000000-0000-7250-b7fc-372a479a99cc',
         agentSetup,
@@ -3272,11 +3268,11 @@ describe('public network AEP admission', () => {
       current.agentManifests = [agentSetup.manifest];
 
       expect(resolved.policy.network?.rules).toContainEqual({ ...network[0], action: 'allow' });
-      const compatibilityKey = resolveAgentSessionCompatibilityKey(input);
+      const compatibilityKey = resolveSessionCompatibilityKey(input);
       const { publicAccess: _publicAccess, ...ordinary } = network[0]!;
 
       expect(
-        resolveAgentSessionCompatibilityKey({
+        resolveSessionCompatibilityKey({
           ...input,
           agentSetup: createTestSetup({ network: [ordinary] }),
         })
@@ -3358,7 +3354,7 @@ describe('public network AEP admission', () => {
           models: ['openai/gpt-5.1'],
         },
       ]);
-      expect(resolveAgentSessionCompatibilityKey(input)).toBe(compatibilityKey);
+      expect(resolveSessionCompatibilityKey(input)).toBe(compatibilityKey);
       revokeOpenKitAccessTokenRecord(coreDb, 'token_public', new Date());
 
       await expect(async () => await resolveAgentEnvironmentPackage(input)).rejects.toThrow(
@@ -3426,8 +3422,8 @@ it.each([
     if (expected === undefined)
       expect(resolved.llm.routes[0]).not.toHaveProperty('reasoningEffortLevels');
     else expect(resolved.llm.routes[0]).toHaveProperty('reasoningEffortLevels', expected);
-    expect(resolveAgentSessionCompatibilityKey(input)).toBe(
-      resolveAgentSessionCompatibilityKey({
+    expect(resolveSessionCompatibilityKey(input)).toBe(
+      resolveSessionCompatibilityKey({
         ...input,
         turn: { ...input.turn, reasoningEffort: 'high' },
       })

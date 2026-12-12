@@ -526,9 +526,9 @@ async function fixture(options?: { readonly loginReplacementRefusal?: boolean })
     timestamp,
   });
   await openNanoHostAgentSessionBinding(nanoHost, {
-    agentSessionCompatibilityKey: 'b'.repeat(64),
+    bindingCompatibilityKey: 'b'.repeat(64),
     agentSessionId,
-    agentSessionRuntimeBindingId: bindingId,
+    harnessHandleId: bindingId,
     effectiveSetupGeneration: 1,
     harnessInstanceId,
     workspaceId,
@@ -545,7 +545,7 @@ async function fixture(options?: { readonly loginReplacementRefusal?: boolean })
   });
   const lineage = {
     agentSessionId,
-    agentSessionRuntimeBindingId: bindingId,
+    harnessHandleId: bindingId,
     workspaceId,
     threadId: thread.id,
     turnId: turn.id,

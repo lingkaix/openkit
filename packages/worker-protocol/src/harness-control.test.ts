@@ -21,9 +21,9 @@ const digest = 'a'.repeat(64);
 
 const sessionOpen = {
   adapterId: 'pi',
-  agentSessionCompatibilityKey: digest,
+  bindingCompatibilityKey: digest,
   agentSessionId: 'as_00000000-0000-7b98-8803-ea4242ad797b',
-  agentSessionRuntimeBindingId: 'asrb_1',
+  harnessHandleId: 'asrb_1',
   capabilityLoopbackCredential: credential('c'),
   effectiveSetupGeneration: 1,
   inferenceLoopbackCredential: credential('i'),
@@ -35,7 +35,7 @@ const sessionOpen = {
 const turnStart = {
   aepRef: '/openkit/sessions/as_00000000-0000-7b98-8803-ea4242ad797b/config/package.json',
   agentSessionId: 'as_00000000-0000-7b98-8803-ea4242ad797b',
-  agentSessionRuntimeBindingId: 'asrb_1',
+  harnessHandleId: 'asrb_1',
   capabilityToken: credential('c'),
   contextPackageId: 'ctxpkg_tu_1',
   contextRef: '/openkit/sessions/as_00000000-0000-7b98-8803-ea4242ad797b/context',
@@ -463,7 +463,7 @@ describe('private Harness command bodies', () => {
   it('accepts only the interrupt purpose', () => {
     const body = {
       agentSessionId: 'as_00000000-0000-7b98-8803-ea4242ad797b',
-      agentSessionRuntimeBindingId: 'asrb_1',
+      harnessHandleId: 'asrb_1',
       leaseId: 'lease_1',
       purpose: 'interrupt',
       turnId: 'tu_00000000-0000-7612-9335-5946291cc91e',
@@ -733,7 +733,7 @@ describe('exact Harness effect instructions', () => {
     const schema = HarnessQueuedCommandBodySchemas['session.inspect'];
     const core = {
       agentSessionId: 'as_00000000-0000-7b98-8803-ea4242ad797b',
-      agentSessionRuntimeBindingId: 'asrb_1',
+      harnessHandleId: 'asrb_1',
     };
     expect(schema.safeParse({ ...core, note: 'ignored' }).success).toBe(false);
     for (const field of [
@@ -898,7 +898,7 @@ describe('private live-steer carriage', () => {
     expect(HarnessOperationSchema.safeParse('turn.steer').success).toBe(true);
     const queued = {
       agentSessionId: turnStart.agentSessionId,
-      agentSessionRuntimeBindingId: turnStart.agentSessionRuntimeBindingId,
+      harnessHandleId: turnStart.harnessHandleId,
       workspaceId: turnStart.workspaceId,
       threadId: turnStart.threadId,
       turnId: turnStart.turnId,

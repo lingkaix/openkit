@@ -515,7 +515,7 @@ function harnessFixture(
     });
   const selector = (agentSessionId: string) => ({
     agentSessionId,
-    agentSessionRuntimeBindingId: `binding-${agentSessionId}`,
+    harnessHandleId: `binding-${agentSessionId}`,
   });
   const openBody = (
     agentSessionId: string,
@@ -536,7 +536,7 @@ function harnessFixture(
     return {
       ...selector(agentSessionId),
       adapterId,
-      agentSessionCompatibilityKey: DIGEST,
+      bindingCompatibilityKey: DIGEST,
       capabilityLoopbackCredential: credential(`capability-${agentSessionId}`),
       effectiveSetupGeneration: 1,
       inferenceLoopbackCredential: credential(`inference-${agentSessionId}`),
@@ -3258,7 +3258,7 @@ describe('Worker Harness loop', () => {
       {
         ...command('session.inspect', 1, {
           agentSessionId: 'as_00000000-0000-75b0-a387-3019b80ed6d1',
-          agentSessionRuntimeBindingId: 'b',
+          harnessHandleId: 'b',
         }),
         harnessInstanceId: 'harness-one',
       },
@@ -3640,8 +3640,8 @@ describe('Worker Harness loop', () => {
       ...command('session.open', 0, {
         adapterId: 'fixture-fourth',
         agentSessionId: 'as_00000000-0000-75b0-a387-3019b80ed6d1',
-        agentSessionRuntimeBindingId: 'binding-open-carriage',
-        agentSessionCompatibilityKey: DIGEST,
+        harnessHandleId: 'binding-open-carriage',
+        bindingCompatibilityKey: DIGEST,
         capabilityLoopbackCredential: credential('carriage-capability'),
         effectiveSetupGeneration: 1,
         inferenceLoopbackCredential: credential('carriage-inference'),
@@ -4014,7 +4014,7 @@ describe('Worker Harness resident AgentSessions', () => {
             await f.send('session.open', {
               ...f.selector(sessionId),
               adapterId: 'fixture-fourth',
-              agentSessionCompatibilityKey: DIGEST,
+              bindingCompatibilityKey: DIGEST,
               capabilityLoopbackCredential: credential(`alternative-capability-${sessionId}`),
               inferenceLoopbackCredential: credential(`alternative-inference-${sessionId}`),
               effectiveSetupGeneration: 1,
@@ -6243,10 +6243,10 @@ describe('Worker Harness resident AgentSessions', () => {
     );
     expect(
       await one.send('session.open', {
-        agentSessionCompatibilityKey: DIGEST,
+        bindingCompatibilityKey: DIGEST,
         adapterId: 'other',
         agentSessionId: 'as_00000000-0000-7c0f-8cd6-40b7b6b21d7a',
-        agentSessionRuntimeBindingId: 'binding-as-x',
+        harnessHandleId: 'binding-as-x',
         capabilityLoopbackCredential: credential('cx'),
         effectiveSetupGeneration: 1,
         inferenceLoopbackCredential: credential('ix'),
@@ -6797,7 +6797,7 @@ describe('Worker Harness resident AgentSessions', () => {
     const baseOpen = {
       ...f.selector('as_00000000-0000-75b0-a387-3019b80ed6d1'),
       adapterId: ADAPTER,
-      agentSessionCompatibilityKey: DIGEST,
+      bindingCompatibilityKey: DIGEST,
       capabilityLoopbackCredential: credential('c'),
       effectiveSetupGeneration: 1,
       inferenceLoopbackCredential: credential('i'),
@@ -6860,7 +6860,7 @@ describe('Worker Harness resident AgentSessions', () => {
           'as_00000000-0000-75b0-a387-3019b80ed6d1',
           'tu_00000000-0000-7e49-8268-e35715b55d0c'
         ),
-        agentSessionRuntimeBindingId: 'binding-other',
+        harnessHandleId: 'binding-other',
       })
     ).toEqual(expect.objectContaining({ body: { reasonCode: 'missing' } }));
     expect(
@@ -8767,7 +8767,7 @@ function nativeLoginHolderFixture(mode: 'harness' | 'gateway' = 'harness') {
     send('session.open', {
       ...f.selector(agentSessionId),
       adapterId: 'codex',
-      agentSessionCompatibilityKey: DIGEST,
+      bindingCompatibilityKey: DIGEST,
       capabilityLoopbackCredential: credential(`capability-${agentSessionId}`),
       inferenceLoopbackCredential: credential(`inference-${agentSessionId}`),
       effectiveSetupGeneration: 1,

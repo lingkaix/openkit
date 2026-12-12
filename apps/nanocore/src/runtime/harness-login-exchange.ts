@@ -117,7 +117,7 @@ export function createHarnessLoginExchange(input: {
             observations: {
               ...command.observation,
               observedAt,
-              bindingId: context.agentSessionRuntimeBindingId,
+              bindingId: context.harnessHandleId,
               materialGeneration: command.materialGeneration,
             },
           },

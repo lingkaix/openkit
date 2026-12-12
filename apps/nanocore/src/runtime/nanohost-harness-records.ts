@@ -216,7 +216,7 @@ export function requireReleasedLoginPredecessor(
   );
   if (
     bindings.length !== 1 ||
-    bindings[0]!.bindingId !== context.agentSessionRuntimeBindingId ||
+    bindings[0]!.bindingId !== context.harnessHandleId ||
     bindings[0]!.sessionId !== context.agentSessionId ||
     drizzle(native.sqlite).get(
       sql`SELECT 1 FROM harness_handles WHERE agent_session_id=${source.id} LIMIT 1`
@@ -277,7 +277,7 @@ export function requireReleasedLoginPredecessor(
       ) AS predecessorDisposed FROM harness_handles b
       JOIN harness_instance_records h ON h.harness_instance_id=b.harness_instance_id
       JOIN sandbox_runtime_records s ON s.sandbox_runtime_id=h.sandbox_runtime_id
-      WHERE b.harness_handle_id=${context.agentSessionRuntimeBindingId}`)
+      WHERE b.harness_handle_id=${context.harnessHandleId}`)
     );
   if (
     physical.sandboxKey !== nanoHostSandboxCompatibilityKey(successor) ||
@@ -542,9 +542,9 @@ export interface OpenNanoHostAgentSessionBindingInput {
         readonly values: Record<string, string>;
       }
     | undefined;
-  readonly agentSessionCompatibilityKey: string;
+  readonly bindingCompatibilityKey: string;
   readonly agentSessionId: string;
-  readonly agentSessionRuntimeBindingId: string;
+  readonly harnessHandleId: string;
   readonly effectiveSetupGeneration: number;
   readonly harnessInstanceId: string;
   readonly threadId: string;
@@ -642,7 +642,7 @@ export interface InspectNanoHostAgentSessionContinuityInput {
   readonly admissionAgentSessionId?: string;
   readonly admissionAttemptId?: string;
   /** No desired key means proof-only inspection cannot establish reuse. */
-  readonly agentSessionCompatibilityKey?: string;
+  readonly sessionCompatibilityKey?: string;
   readonly agentSessionId: string;
   readonly threadId: string;
   readonly workspaceId: string;
@@ -651,7 +651,7 @@ export interface InspectNanoHostAgentSessionContinuityInput {
 /** Durable private binding selected for reuse or exact local close. */
 export interface NanoHostAgentSessionContinuityInspection {
   readonly agentSessionId: string;
-  readonly agentSessionRuntimeBindingId: string;
+  readonly harnessHandleId: string;
   readonly harnessBindingRef: string;
   readonly harnessCompatibilityKey: string;
   readonly harnessInstanceId: string;
@@ -661,7 +661,7 @@ export interface NanoHostAgentSessionContinuityInspection {
 }
 
 /** Derives the private native-continuity key from the owning SessionCompatibilityKey. */
-export function deriveNanoHostAgentSessionCompatibilityKey(input: {
+export function deriveNanoHostBindingCompatibilityKey(input: {
   readonly adapterId: string;
   readonly adapterVersion: string;
   readonly harnessCompatibilityKey: string;
@@ -1179,9 +1179,9 @@ export function inspectNanoHostAgentSessionContinuity(
     drizzle(
       sqlite
     ).get(sql`SELECT b.schema_version AS schemaVersion, h.schema_version AS harnessSchemaVersion,
-              b.harness_handle_id AS agentSessionRuntimeBindingId,
+              b.harness_handle_id AS harnessHandleId,
               b.workspace_id AS workspaceId, b.thread_id AS threadId,
-              b.agent_session_compatibility_key AS agentSessionCompatibilityKey,
+              b.binding_compatibility_key AS bindingCompatibilityKey,
               b.native_handle_state AS nativeHandleState,
               b.native_handle_digest AS nativeHandleDigest,
               b.participant_state AS participantState,
@@ -1208,8 +1208,8 @@ export function inspectNanoHostAgentSessionContinuity(
           readonly harnessSchemaVersion: unknown;
           readonly adapterId: string;
           readonly adapterVersion: string;
-          readonly agentSessionCompatibilityKey: string;
-          readonly agentSessionRuntimeBindingId: string;
+          readonly bindingCompatibilityKey: string;
+          readonly harnessHandleId: string;
           readonly bindingCleanupState: string;
           readonly participantState: string | null;
           readonly currentAttemptId: string | null;
@@ -1240,13 +1240,13 @@ export function inspectNanoHostAgentSessionContinuity(
   readRetainedV1(row, () => row);
   readRetainedV1({ schemaVersion: row.harnessSchemaVersion }, () => row);
   const expectedRuntimeCompatibilityKey =
-    input.agentSessionCompatibilityKey === undefined
+    input.sessionCompatibilityKey === undefined
       ? null
-      : deriveNanoHostAgentSessionCompatibilityKey({
+      : deriveNanoHostBindingCompatibilityKey({
           adapterId: row.adapterId,
           adapterVersion: row.adapterVersion,
           harnessCompatibilityKey: row.harnessCompatibilityKey,
-          sessionCompatibilityKey: input.agentSessionCompatibilityKey,
+          sessionCompatibilityKey: input.sessionCompatibilityKey,
           threadId: input.threadId,
         });
   if (hasActiveLease) {
@@ -1275,13 +1275,13 @@ export function inspectNanoHostAgentSessionContinuity(
     /^[0-9a-f]{64}$/.test(row.nativeHandleDigest);
   return {
     agentSessionId: input.agentSessionId,
-    agentSessionRuntimeBindingId: row.agentSessionRuntimeBindingId,
+    harnessHandleId: row.harnessHandleId,
     harnessBindingRef: row.harnessBindingRef,
     harnessCompatibilityKey: row.harnessCompatibilityKey,
     harnessInstanceId: row.harnessInstanceId,
     nativeHandleDigest: nativeHandleReady ? row.nativeHandleDigest : null,
     reusable:
-      row.agentSessionCompatibilityKey === expectedRuntimeCompatibilityKey &&
+      row.bindingCompatibilityKey === expectedRuntimeCompatibilityKey &&
       row.bindingCleanupState === 'clean' &&
       row.currentTurnId === null &&
       row.currentAttemptId === null &&
@@ -1323,11 +1323,11 @@ export function openNanoHostAgentSessionBinding(
   input: OpenNanoHostAgentSessionBindingInput
 ): void {
   requireIdentity(input.agentSessionId, 'AgentSession');
-  requireIdentity(input.agentSessionRuntimeBindingId, 'AgentSession runtime binding');
+  requireIdentity(input.harnessHandleId, 'AgentSession runtime binding');
   requireIdentity(input.harnessInstanceId, 'Harness');
   requireIdentity(input.workspaceId, 'Workspace');
   requireIdentity(input.threadId, 'Thread');
-  requireSha256(input.agentSessionCompatibilityKey, 'AgentSession compatibility key');
+  requireSha256(input.bindingCompatibilityKey, 'AgentSession compatibility key');
   if (!Number.isSafeInteger(input.effectiveSetupGeneration) || input.effectiveSetupGeneration < 1) {
     throw new Error('Effective setup generation is invalid.');
   }
@@ -1354,14 +1354,14 @@ export function openNanoHostAgentSessionBinding(
     }
     drizzle(owner.sqlite).run(sql`INSERT INTO harness_handles (
            harness_handle_id, harness_instance_id, agent_session_id,
-           workspace_id, thread_id, agent_session_compatibility_key,
+           workspace_id, thread_id, binding_compatibility_key,
            effective_setup_generation, native_handle_state, native_handle_digest,
            next_turn_sequence, cleanup_state,
            created_at, updated_at, image_digest, native_environment_json, schema_version
-         ) VALUES (${input.agentSessionRuntimeBindingId}, ${input.harnessInstanceId}, ${input.agentSessionId}, ${input.workspaceId}, ${input.threadId}, ${input.agentSessionCompatibilityKey}, ${input.effectiveSetupGeneration}, 'pending', NULL, 0, 'clean', ${input.timestamp}, ${input.timestamp}, ${measuredImageDigest}, ${input.nativeEnvironment ? JSON.stringify(input.nativeEnvironment) : null}, ${writeRetainedV1({}).schemaVersion})`);
+         ) VALUES (${input.harnessHandleId}, ${input.harnessInstanceId}, ${input.agentSessionId}, ${input.workspaceId}, ${input.threadId}, ${input.bindingCompatibilityKey}, ${input.effectiveSetupGeneration}, 'pending', NULL, 0, 'clean', ${input.timestamp}, ${input.timestamp}, ${measuredImageDigest}, ${input.nativeEnvironment ? JSON.stringify(input.nativeEnvironment) : null}, ${writeRetainedV1({}).schemaVersion})`);
     persistCopiedMeasuredHarnessIdentity(
       owner,
-      input.agentSessionRuntimeBindingId,
+      input.harnessHandleId,
       measuredImageDigest,
       input.timestamp,
       'binding'
@@ -1390,12 +1390,12 @@ export function openNanoHostAgentSessionBinding(
 export function copyNanoHostMeasuredHarnessIdentity(
   owner: NanoHostHarnessDb,
   input: {
-    readonly agentSessionRuntimeBindingId: string;
+    readonly harnessHandleId: string;
     readonly imageDigest: string;
     readonly timestamp: string;
   }
 ): void {
-  requireIdentity(input.agentSessionRuntimeBindingId, 'AgentSession runtime binding');
+  requireIdentity(input.harnessHandleId, 'AgentSession runtime binding');
   if (!/^sha256:[0-9a-f]{64}$/.test(input.imageDigest)) {
     throw new Error('NanoHost image digest is invalid.');
   }
@@ -1403,7 +1403,7 @@ export function copyNanoHostMeasuredHarnessIdentity(
     owner.sqlite
   ).get(sql`SELECT schema_version AS schemaVersion, image_digest AS imageDigest
        FROM harness_handles
-       WHERE harness_handle_id = ${input.agentSessionRuntimeBindingId}`) as
+       WHERE harness_handle_id = ${input.harnessHandleId}`) as
     | { readonly schemaVersion: unknown; readonly imageDigest: string | null }
     | undefined;
   if (!row) {
@@ -1416,7 +1416,7 @@ export function copyNanoHostMeasuredHarnessIdentity(
   if (!row.imageDigest) {
     const updated = drizzle(owner.sqlite).run(sql`UPDATE harness_handles
          SET image_digest = ${input.imageDigest}, updated_at = ${input.timestamp}
-         WHERE harness_handle_id = ${input.agentSessionRuntimeBindingId}
+         WHERE harness_handle_id = ${input.harnessHandleId}
            AND image_digest IS NULL`);
     if (updated.changes !== 1) {
       throw new Error('NanoHost measured harness identity changed concurrently.');
@@ -1424,7 +1424,7 @@ export function copyNanoHostMeasuredHarnessIdentity(
   }
   persistCopiedMeasuredHarnessIdentity(
     owner,
-    input.agentSessionRuntimeBindingId,
+    input.harnessHandleId,
     input.imageDigest,
     input.timestamp,
     'copy'
@@ -1435,19 +1435,19 @@ export function copyNanoHostMeasuredHarnessIdentity(
  * Reads the current measured image digest copied for one AgentSession binding.
  *
  * @param owner Admitted NanoHost database.
- * @param agentSessionRuntimeBindingId Exact binding identity.
+ * @param harnessHandleId Exact binding identity.
  * @returns Live binding copy, else the latest surviving copy, or null when none exist.
  */
 export function readNanoHostMeasuredHarnessIdentity(
   owner: NanoHostHarnessDb,
-  agentSessionRuntimeBindingId: string
+  harnessHandleId: string
 ): string | null {
-  requireIdentity(agentSessionRuntimeBindingId, 'AgentSession runtime binding');
+  requireIdentity(harnessHandleId, 'AgentSession runtime binding');
   const row = drizzle(
     owner.sqlite
   ).get(sql`SELECT schema_version AS schemaVersion, image_digest AS imageDigest
        FROM harness_handles
-       WHERE harness_handle_id = ${agentSessionRuntimeBindingId}`) as
+       WHERE harness_handle_id = ${harnessHandleId}`) as
     | { readonly schemaVersion: unknown; readonly imageDigest: string | null }
     | undefined;
   if (row) readRetainedV1(row, () => row);
@@ -1456,7 +1456,7 @@ export function readNanoHostMeasuredHarnessIdentity(
   }
   const copied = drizzle(owner.sqlite).get(sql`SELECT image_digest AS imageDigest
        FROM harness_handle_image_digests
-       WHERE harness_handle_id = ${agentSessionRuntimeBindingId}
+       WHERE harness_handle_id = ${harnessHandleId}
        ORDER BY rowid DESC`) as { readonly imageDigest: string } | undefined;
   if (copied && /^sha256:[0-9a-f]{64}$/.test(copied.imageDigest)) {
     return copied.imageDigest;
@@ -1468,17 +1468,17 @@ export function readNanoHostMeasuredHarnessIdentity(
  * Lists every surviving measured image digest copied for one derived binding identity.
  *
  * @param owner Admitted NanoHost database.
- * @param agentSessionRuntimeBindingId Exact binding identity.
+ * @param harnessHandleId Exact binding identity.
  * @returns Distinct copied digests in stable order so a new base image can false-split.
  */
 export function listNanoHostMeasuredHarnessIdentities(
   owner: NanoHostHarnessDb,
-  agentSessionRuntimeBindingId: string
+  harnessHandleId: string
 ): readonly string[] {
-  requireIdentity(agentSessionRuntimeBindingId, 'AgentSession runtime binding');
+  requireIdentity(harnessHandleId, 'AgentSession runtime binding');
   const rows = drizzle(owner.sqlite).all(sql`SELECT image_digest AS imageDigest
        FROM harness_handle_image_digests
-       WHERE harness_handle_id = ${agentSessionRuntimeBindingId}
+       WHERE harness_handle_id = ${harnessHandleId}
        ORDER BY image_digest`) as Array<{ readonly imageDigest: string }>;
   return rows
     .map((row) => row.imageDigest)
@@ -1567,7 +1567,7 @@ export function queueNanoHostHarnessOperation(
         original.harnessInstanceId !== harness.harness_instance_id ||
         original.incarnationId !== harness.sandbox_runtime_id ||
         original.harnessKind !== harness.adapter_id ||
-        original.bindingId !== command.body.agentSessionRuntimeBindingId ||
+        original.bindingId !== command.body.harnessHandleId ||
         input.operation !== (original.kind === 'join' ? 'session.open' : 'session.inspect') ||
         (original.kind === 'join' &&
           original.requestedSession !== null &&
@@ -1625,7 +1625,7 @@ export function queueNanoHostHarnessOperation(
         original.sequence !== command.sequence ||
         original.harnessInstanceId !== harness.harness_instance_id ||
         original.incarnationId !== harness.sandbox_runtime_id ||
-        original.bindingId !== command.body.agentSessionRuntimeBindingId ||
+        original.bindingId !== command.body.harnessHandleId ||
         input.operation !== (original.kind === 'join' ? 'session.open' : 'session.inspect')
       )
         throw new Error('Participant run does not match the prepared operation.');
@@ -1710,7 +1710,7 @@ function claimRc2SandboxParticipant(
   const backend = getWorkerBackendSession(owner, attempt.attemptId);
   const incarnationId = harness.sandbox_runtime_id;
   const workspace = readWorkspaceLifecycle(coreDb.sqlite, attempt.workspaceId);
-  const bindingId = command.body.agentSessionRuntimeBindingId;
+  const bindingId = command.body.harnessHandleId;
   if (
     !backend ||
     !isEntityId('sbxi', incarnationId) ||
@@ -1876,7 +1876,7 @@ function claimRc2SandboxParticipant(
     storageRef: placement.attachment.storageRef,
     attachmentGeneration: placement.attachment.attachmentGeneration,
     workSlotRef,
-    agentSessionRuntimeBindingId: bindingId,
+    harnessHandleId: bindingId,
     harnessInstanceId: harness.harness_instance_id,
     harnessSequence: command.sequence,
     timestamp,
@@ -1943,7 +1943,7 @@ export function readWarmClosingParticipant(
       h.operation_id AS operationId, h.operation_state AS operationState
     FROM participant_launches p JOIN harness_instance_records h ON h.harness_instance_id=p.harness_instance_id
     JOIN sandbox_runtime_records s ON s.sandbox_runtime_id=h.sandbox_runtime_id AND s.sandbox_runtime_id=p.sandbox_incarnation
-    WHERE h.harness_instance_id=${harnessId} AND p.agent_session_id=${body.agentSessionId} AND p.harness_handle_id=${body.agentSessionRuntimeBindingId}
+    WHERE h.harness_instance_id=${harnessId} AND p.agent_session_id=${body.agentSessionId} AND p.harness_handle_id=${body.harnessHandleId}
     AND p.state='closing' AND p.schema_version=1 AND h.drain_state='draining' AND h.active_turn_count=0
     AND s.lifecycle_state='open' AND s.drain_state='accepting' AND s.cleanup_state='clean'`) as
     | {
@@ -2345,7 +2345,7 @@ export function dispatchNanoHostHarnessOperation(
              'capability loopback credential hash'
            )},
                updated_at = ${now}
-           WHERE harness_handle_id = ${body.agentSessionRuntimeBindingId} AND harness_instance_id = ${harness.harness_instance_id}
+           WHERE harness_handle_id = ${body.harnessHandleId} AND harness_instance_id = ${harness.harness_instance_id}
              AND agent_session_id = ${body.agentSessionId} AND next_turn_sequence=0 AND native_environment_applied=0
              AND inference_loopback_credential_digest IS NULL
              AND capability_loopback_credential_digest IS NULL`);
@@ -2605,7 +2605,7 @@ export function settleNanoHostHarnessOperation(
       const lateSuccess =
         input.result.disposition === 'succeeded' &&
         (harness.operation_state === 'dispatched' || harness.operation_state === 'unknown');
-      const namedBinding = typeof commandBody.agentSessionRuntimeBindingId === 'string';
+      const namedBinding = typeof commandBody.harnessHandleId === 'string';
       const projectsWithoutBinding =
         harness.operation === 'turn.steer' || harness.operation === 'harness.drain';
       if (lateSuccess && !preBindReceipt && (namedBinding || projectsWithoutBinding)) {
@@ -2632,13 +2632,13 @@ export function settleNanoHostHarnessOperation(
         lateSuccess &&
         !preBindReceipt &&
         (harness.operation === 'session.open' || harness.operation === 'session.inspect') &&
-        typeof commandBody.agentSessionRuntimeBindingId === 'string' &&
+        typeof commandBody.harnessHandleId === 'string' &&
         input.result.body.nativeHandleState === 'ready' &&
         typeof digest === 'string'
       )
         recordSandboxTurnSession(owner.sqlite, {
           harnessInstanceId: harness.harness_instance_id,
-          bindingId: commandBody.agentSessionRuntimeBindingId,
+          bindingId: commandBody.harnessHandleId,
           digest,
           resultFingerprint: sha256Hex(resultJson),
           timestamp: input.timestamp,
@@ -2689,7 +2689,7 @@ function projectSuccessfulResult(
     // A late acknowledgement describes the original work. It changes no binding, Turn or terminal state.
     return;
   }
-  const bindingId = command.agentSessionRuntimeBindingId;
+  const bindingId = command.harnessHandleId;
   if (typeof bindingId !== 'string') {
     if (harness.operation === 'harness.drain') {
       owner.sqlite
@@ -2804,7 +2804,7 @@ function requireOperationLineage(
               thread_id AS threadId, participant_state AS participantState,
               occupied_turn_id AS currentTurnId, occupied_attempt_id AS currentAttemptId,
               next_turn_sequence AS nextTurnSequence, native_environment_json AS nativeEnvironment,
-              agent_session_compatibility_key AS compatibilityKey,
+              binding_compatibility_key AS compatibilityKey,
               EXISTS(SELECT 1 FROM participant_launches p
                 JOIN sandbox_runtime_records s ON s.sandbox_runtime_id=p.sandbox_incarnation
                 JOIN nanohost_runtime_targets t ON t.target_id=s.runtime_target_id
@@ -2818,7 +2818,7 @@ function requireOperationLineage(
                   AND t.physical_epoch=s.origin_physical_epoch AND t.connection_generation=${preBind?.connectionGeneration ?? null}
               ) AS eligiblePreBind
        FROM harness_residency b
-       WHERE harness_handle_id = ${body.agentSessionRuntimeBindingId} AND harness_instance_id = ${harness.harness_instance_id}`) as
+       WHERE harness_handle_id = ${body.harnessHandleId} AND harness_instance_id = ${harness.harness_instance_id}`) as
     | {
         readonly schemaVersion: unknown;
         readonly agentSessionId: string;
@@ -3115,7 +3115,7 @@ const harnessConsumerSchema = z.union([
       workspaceId: z.string().min(1).max(512),
       threadId: z.string().min(1).max(512),
       agentSessionId: z.string().min(1).max(512),
-      agentSessionRuntimeBindingId: z.string().min(1).max(512),
+      harnessHandleId: z.string().min(1).max(512),
     })
     .strict(),
 ]);
@@ -3131,14 +3131,14 @@ export function readNanoHostIdleCloseAuthority(
     readonly harnessInstanceId: string;
     readonly harnessBindingRef: string;
     readonly agentSessionId: string;
-    readonly agentSessionRuntimeBindingId: string;
+    readonly harnessHandleId: string;
   },
   owner: NanoHostHarnessDb = coreDb
 ): {
   readonly workspaceId: string;
   readonly threadId: string;
   readonly agentSessionId: string;
-  readonly agentSessionRuntimeBindingId: string;
+  readonly harnessHandleId: string;
 } | null {
   const harness = requireHarnessByBinding(owner, input.harnessBindingRef);
   if (harness.harness_instance_id !== input.harnessInstanceId)
@@ -3149,7 +3149,7 @@ export function readNanoHostIdleCloseAuthority(
       thread_id AS threadId, agent_session_id AS agentSessionId,
       occupied_turn_id AS currentTurnId, occupied_attempt_id AS currentAttemptId
       FROM harness_residency
-      WHERE harness_handle_id = ${input.agentSessionRuntimeBindingId} AND harness_instance_id = ${harness.harness_instance_id}`) as
+      WHERE harness_handle_id = ${input.harnessHandleId} AND harness_instance_id = ${harness.harness_instance_id}`) as
     | {
         schemaVersion: unknown;
         workspaceId: string;
@@ -3178,7 +3178,7 @@ export function readNanoHostIdleCloseAuthority(
     workspaceId: requireIdentity(binding.workspaceId, 'idle Workspace'),
     threadId: requireIdentity(binding.threadId, 'idle Thread'),
     agentSessionId: binding.agentSessionId,
-    agentSessionRuntimeBindingId: input.agentSessionRuntimeBindingId,
+    harnessHandleId: input.harnessHandleId,
   };
 }
 
@@ -3234,10 +3234,7 @@ function idleHarnessConsumer(
       harnessInstanceId: harness.harness_instance_id,
       harnessBindingRef: harness.harness_binding_ref,
       agentSessionId: requireIdentity(command.agentSessionId, 'close AgentSession'),
-      agentSessionRuntimeBindingId: requireIdentity(
-        command.agentSessionRuntimeBindingId,
-        'close binding'
-      ),
+      harnessHandleId: requireIdentity(command.harnessHandleId, 'close binding'),
     },
     owner
   );
@@ -3260,13 +3257,13 @@ export function readNanoHostHarnessCloseReceiver(
     readonly harnessInstanceId: string;
     readonly harnessBindingRef: string;
     readonly agentSessionId: string;
-    readonly agentSessionRuntimeBindingId: string;
+    readonly harnessHandleId: string;
   },
   owner?: NanoHostHarnessDb
 ): { readonly workspaceId: string; readonly threadId: string } {
   const command = requireDurableHarnessBody('session.close', {
     agentSessionId: input.agentSessionId,
-    agentSessionRuntimeBindingId: input.agentSessionRuntimeBindingId,
+    harnessHandleId: input.harnessHandleId,
   });
   const read = (owner: NanoHostHarnessDb) => {
     const harness = requireHarnessByBinding(owner, input.harnessBindingRef);
@@ -3297,7 +3294,7 @@ function readHarnessConsumerContext(
   ).get(sql`SELECT schema_version AS schemaVersion, workspace_id AS workspaceId,
       thread_id AS threadId, agent_session_id AS agentSessionId
       FROM harness_handles
-      WHERE harness_handle_id = ${command.agentSessionRuntimeBindingId} AND harness_instance_id = ${harness.harness_instance_id}`) as
+      WHERE harness_handle_id = ${command.harnessHandleId} AND harness_instance_id = ${harness.harness_instance_id}`) as
     | {
         readonly schemaVersion: unknown;
         readonly workspaceId: string;
@@ -3361,7 +3358,7 @@ function requireConsumedHarnessResult(
   const consumer = harnessConsumerSchema.parse(readJsonObject(consumption));
   if (canonicalJson(consumer) !== consumption)
     throw new Error('NanoHost Harness retained consumer receipt is not canonical.');
-  if ('agentSessionRuntimeBindingId' in consumer) {
+  if ('harnessHandleId' in consumer) {
     const context = receipt.retained.consumerContext;
     if (
       !context ||
@@ -3555,7 +3552,7 @@ export function requireNanoHostLoginRemoval(
     readonly workspaceId: string;
     readonly threadId: string;
     readonly agentSessionId: string;
-    readonly agentSessionRuntimeBindingId: string;
+    readonly harnessHandleId: string;
     readonly harnessInstanceId: string;
     readonly runtimeTargetId: string;
     readonly physicalEpoch: string;
@@ -3611,7 +3608,7 @@ export function requireNanoHostLoginRemoval(
   const context = receipt.retained.consumerContext;
   if (
     command.agentSessionId !== input.agentSessionId ||
-    command.agentSessionRuntimeBindingId !== input.agentSessionRuntimeBindingId ||
+    command.harnessHandleId !== input.harnessHandleId ||
     !context ||
     typeof context !== 'object' ||
     Array.isArray(context) ||
@@ -3874,7 +3871,7 @@ export function readNanoHostReadyBindingCleanup(
       {
         harnessInstanceId: binding.harnessId,
         harnessBindingRef: bindingRef,
-        agentSessionRuntimeBindingId: binding.bindingId,
+        harnessHandleId: binding.bindingId,
         agentSessionId: session.agentSessionId,
         nativeHandleDigest: product.nativeHandleDigest,
         attemptId: attempt.attemptId,
@@ -3902,7 +3899,7 @@ function readConsumedNanoHostSessionOpen(
   input: {
     readonly harnessInstanceId: string;
     readonly harnessBindingRef: string;
-    readonly agentSessionRuntimeBindingId: string;
+    readonly harnessHandleId: string;
     readonly agentSessionId: string;
     readonly nativeHandleDigest: string;
     readonly attemptId: string;
@@ -3932,7 +3929,7 @@ function readConsumedNanoHostSessionOpen(
   const body = requireDurableHarnessBody('session.open', readJsonObject(harness.command_body_json));
   if (
     body.agentSessionId !== input.agentSessionId ||
-    body.agentSessionRuntimeBindingId !== input.agentSessionRuntimeBindingId ||
+    body.harnessHandleId !== input.harnessHandleId ||
     commandInputHash({ attemptId: input.attemptId, operation: 'session.open', body }) !==
       input.preparationId
   )
@@ -3964,7 +3961,7 @@ export function readConsumedNanoHostHarnessResult(
   readonly receiver: { readonly workspaceId: string; readonly threadId: string } | null;
   readonly close: {
     readonly agentSessionId: string;
-    readonly agentSessionRuntimeBindingId: string;
+    readonly harnessHandleId: string;
   } | null;
 } | null {
   const incoming = HarnessResultEnvelopeReaderSchema.parse(result);
@@ -4039,7 +4036,7 @@ export function readConsumedNanoHostHarnessResult(
   }
   let close: {
     readonly agentSessionId: string;
-    readonly agentSessionRuntimeBindingId: string;
+    readonly harnessHandleId: string;
   } | null = null;
   if (harness.operation_id === incoming.operationId && harness.operation === 'session.close') {
     if (
@@ -4053,10 +4050,7 @@ export function readConsumedNanoHostHarnessResult(
     );
     close = {
       agentSessionId: requireIdentity(command.agentSessionId, 'consumer AgentSession'),
-      agentSessionRuntimeBindingId: requireIdentity(
-        command.agentSessionRuntimeBindingId,
-        'consumer binding'
-      ),
+      harnessHandleId: requireIdentity(command.harnessHandleId, 'consumer binding'),
     };
   }
   return { operations, receiver, close };
@@ -4379,7 +4373,7 @@ function canonicalJson(value: Readonly<Record<string, unknown>>): string {
 /** Keeps distinct digest memberships in binding order without moving an exact copy on replay. */
 function persistCopiedMeasuredHarnessIdentity(
   owner: NanoHostHarnessDb,
-  agentSessionRuntimeBindingId: string,
+  harnessHandleId: string,
   imageDigest: string,
   timestamp: string,
   source: 'binding' | 'copy'
@@ -4387,7 +4381,7 @@ function persistCopiedMeasuredHarnessIdentity(
   // Rebinding a digest inserts it at the end of the retained row order, even at the same clock.
   drizzle(owner.sqlite).run(sql`INSERT INTO harness_handle_image_digests (
          harness_handle_id, image_digest, copied_at
-       ) VALUES (${agentSessionRuntimeBindingId}, ${imageDigest}, ${timestamp})
+       ) VALUES (${harnessHandleId}, ${imageDigest}, ${timestamp})
        ON CONFLICT (harness_handle_id, image_digest) DO UPDATE
        SET rowid = excluded.rowid, copied_at = excluded.copied_at
        WHERE ${source === 'binding' ? 1 : 0} = 1`);
@@ -4514,8 +4508,8 @@ export function readNanoHostPreBindCensus(
       'adapterVersion', h.adapter_version, 'maxActiveTurns', h.max_active_turns,
       'activeTurnCount', h.active_turn_count, 'operationState', h.operation_state,
       'nextSequence', h.next_sequence, 'agentSessionId', b.agent_session_id,
-      'agentSessionRuntimeBindingId', b.harness_handle_id,
-      'agentSessionCompatibilityKey', b.agent_session_compatibility_key,
+      'harnessHandleId', b.harness_handle_id,
+      'bindingCompatibilityKey', b.binding_compatibility_key,
       'nativeHandleDigest', b.native_handle_digest, 'nextTurnSequence', b.next_turn_sequence,
       'cleanupState', b.cleanup_state, 'currentTurnId', b.occupied_turn_id,
       'nativeEnvironment', b.native_environment_json) ORDER BY p.participant_id)
@@ -4567,8 +4561,8 @@ export function readNanoHostPreBindCensus(
       operationState: string;
       nextSequence: number;
       agentSessionId: string | null;
-      agentSessionRuntimeBindingId: string | null;
-      agentSessionCompatibilityKey: string;
+      harnessHandleId: string | null;
+      bindingCompatibilityKey: string;
       nativeHandleDigest: string | null;
       nextTurnSequence: number;
       cleanupState: string;
@@ -4592,11 +4586,11 @@ export function readIdleSandboxHarnesses(owner: NanoHostHarnessDb, sandboxRuntim
       EXISTS(SELECT 1 FROM harness_handles b
         WHERE b.harness_instance_id=h.harness_instance_id
         AND b.agent_session_id=json_extract(h.command_body_json,'$.agentSessionId')
-        AND b.harness_handle_id=json_extract(h.command_body_json,'$.agentSessionRuntimeBindingId')) AS bound,
+        AND b.harness_handle_id=json_extract(h.command_body_json,'$.harnessHandleId')) AS bound,
       EXISTS(SELECT 1 FROM participant_launches p
         WHERE p.sandbox_incarnation=h.sandbox_runtime_id AND p.harness_instance_id=h.harness_instance_id
         AND p.agent_session_id=json_extract(h.command_body_json,'$.agentSessionId')
-        AND p.harness_handle_id=json_extract(h.command_body_json,'$.agentSessionRuntimeBindingId')
+        AND p.harness_handle_id=json_extract(h.command_body_json,'$.harnessHandleId')
         AND p.schema_version=1 AND p.state='closing'
         AND NOT EXISTS(SELECT 1 FROM sandbox_participants peer WHERE peer.sandbox_incarnation=p.sandbox_incarnation
           AND peer.participant_id<>p.participant_id AND peer.state IN ('claimed','closing'))) AS warmMember
@@ -4688,7 +4682,7 @@ export function claimIdleCaptureDrainRecord(
   input: {
     readonly harnessBindingRef: string;
     readonly harnessInstanceId: string;
-    readonly agentSessionRuntimeBindingId: string;
+    readonly harnessHandleId: string;
     readonly agentSessionId: string;
     readonly sandboxBindingRef: string;
     readonly originPhysicalEpoch: string;
@@ -4699,7 +4693,7 @@ export function claimIdleCaptureDrainRecord(
     WHERE harness_binding_ref=${input.harnessBindingRef} AND harness_instance_id=${input.harnessInstanceId} AND lifecycle_state='open' AND operation_state IN ('idle','settled')
     AND EXISTS (SELECT 1 FROM harness_residency b
       WHERE b.harness_instance_id=harness_instance_records.harness_instance_id
-      AND b.harness_handle_id=${input.agentSessionRuntimeBindingId} AND b.agent_session_id=${input.agentSessionId}
+      AND b.harness_handle_id=${input.harnessHandleId} AND b.agent_session_id=${input.agentSessionId}
       AND b.occupied_attempt_id IS NULL AND b.occupied_turn_id IS NULL)
     AND sandbox_runtime_id IN (SELECT sandbox_runtime_id FROM sandbox_runtime_records
     WHERE sandbox_binding_ref=${input.sandboxBindingRef} AND origin_physical_epoch=${input.originPhysicalEpoch} AND lifecycle_state='open' AND health_state='ready' AND cleanup_state='clean')`)
@@ -4712,7 +4706,7 @@ export { getWorkerBackendSession, getWorkerStorageBindingForSandbox };
 export function writeHarnessEnvCheckVersions(
   owner: { readonly sqlite: Database.Database },
   input: {
-    readonly agentSessionRuntimeBindingId: string;
+    readonly harnessHandleId: string;
     readonly harnessInstanceId: string;
     readonly agentSessionId: string;
     readonly expectedVersionsJson: string | null;
@@ -4721,7 +4715,7 @@ export function writeHarnessEnvCheckVersions(
 ): boolean {
   return (
     drizzle(owner.sqlite).run(sql`UPDATE harness_handles SET runtime_env_check_versions_json=${next}
-    WHERE harness_handle_id=${input.agentSessionRuntimeBindingId} AND harness_instance_id=${input.harnessInstanceId} AND agent_session_id=${input.agentSessionId} AND runtime_env_check_versions_json IS ${input.expectedVersionsJson}`)
+    WHERE harness_handle_id=${input.harnessHandleId} AND harness_instance_id=${input.harnessInstanceId} AND agent_session_id=${input.agentSessionId} AND runtime_env_check_versions_json IS ${input.expectedVersionsJson}`)
       .changes === 1
   );
 }

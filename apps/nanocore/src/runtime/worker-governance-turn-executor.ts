@@ -151,10 +151,10 @@ import {
 } from '../workspace-materials.js';
 import {
   AgentEnvironmentSnapshotReadError,
-  agentSessionCompatibilityKeyFromPackage,
   findNamedAgentEnvironmentPackageSnapshotAtDataRoot,
   recordAgentEnvironmentPackageSnapshot,
   requireAgentEnvironmentPackageSnapshot,
+  sessionCompatibilityKeyFromPackage,
 } from './aep-snapshot-ledger.js';
 import {
   type AgentEnvironmentPackagePreview,
@@ -174,7 +174,7 @@ import {
 } from './nanohost-attempt-records.js';
 import { publishRecoveredWorkerReport } from './worker-recovery.js';
 
-export { agentSessionCompatibilityKeyFromPackage } from './aep-snapshot-ledger.js';
+export { sessionCompatibilityKeyFromPackage } from './aep-snapshot-ledger.js';
 
 import { DeterministicAgentPreparationError } from './agent-preparation-error.js';
 import {
@@ -1365,7 +1365,7 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
         workerStorageChoice,
         currentAgentSession: null,
         replacementRequired: false,
-        sessionCompatibilityKey: this.previewAgentSessionCompatibilityKey(agentSessionId, input),
+        sessionCompatibilityKey: this.previewSessionCompatibilityKey(agentSessionId, input),
       };
     }
     let workerStorageChoice = this.selectContinuationStorage(input, input.workerStorageChoice);
@@ -1516,7 +1516,7 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
           409
         );
       }
-      const sessionCompatibilityKey = this.previewAgentSessionCompatibilityKey(
+      const sessionCompatibilityKey = this.previewSessionCompatibilityKey(
         input.freshAgentSessionId,
         input
       );
@@ -1529,7 +1529,7 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
       let disposition: WorkerGovernanceAgentSessionContinuityDisposition;
       try {
         disposition = await this.backend.prepareAgentSessionContinuity({
-          agentSessionCompatibilityKey: sessionCompatibilityKey,
+          sessionCompatibilityKey: sessionCompatibilityKey,
           agentSessionId: input.freshAgentSessionId,
           environmentPackage,
           ...(workerStorageChoice ? { workerStorageChoice } : {}),
@@ -1565,7 +1565,7 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
     // A prospective Session grant must never be projected onto the predecessor.
     const currentCompatibilityKey = loginReplacement
       ? current.sessionCompatibilityKey
-      : this.previewAgentSessionCompatibilityKey(current.id, input);
+      : this.previewSessionCompatibilityKey(current.id, input);
     if (!currentCompatibilityKey)
       throw new TurnStartValidationError(
         'recovery_required',
@@ -1592,7 +1592,7 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
     let disposition: WorkerGovernanceAgentSessionContinuityDisposition;
     try {
       disposition = await this.backend.prepareAgentSessionContinuity({
-        agentSessionCompatibilityKey: currentCompatibilityKey,
+        sessionCompatibilityKey: currentCompatibilityKey,
         agentSessionId: current.id,
         ...(currentEnvironmentPackage ? { environmentPackage: currentEnvironmentPackage } : {}),
         recordNativeHandleDigest: (digest, retainedStorage) =>
@@ -1641,7 +1641,7 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
       );
     }
     checkLogin(input.freshAgentSessionId);
-    const freshCompatibilityKey = this.previewAgentSessionCompatibilityKey(
+    const freshCompatibilityKey = this.previewSessionCompatibilityKey(
       input.freshAgentSessionId,
       input
     );
@@ -1798,7 +1798,7 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
     }
     const inspectBackendContinuity = async (
       agentSessionId: string,
-      agentSessionCompatibilityKey: string,
+      sessionCompatibilityKey: string,
       environmentPackage: AgentEnvironmentPackagePreview | undefined,
       reuseAllowed: boolean
     ) => {
@@ -1814,7 +1814,7 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
         const result = await this.backend.prepareAgentSessionContinuity!({
           admissionAgentSessionId: prepared.agentSessionId,
           admissionAttemptId: input.attemptId,
-          agentSessionCompatibilityKey,
+          sessionCompatibilityKey,
           agentSessionId,
           beforeRetirementEffect: (bindingRef) => finalizeInput(bindingRef, resolvedPackage),
           ...(resolvedPackage ? { environmentPackage: resolvedPackage } : {}),
@@ -1897,7 +1897,7 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
           409
         );
       }
-      const freshCompatibilityKey = this.previewAgentSessionCompatibilityKey(
+      const freshCompatibilityKey = this.previewSessionCompatibilityKey(
         prepared.agentSessionId,
         preparation
       );
@@ -1962,7 +1962,7 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
       );
     const currentCompatibilityKey = loginReplacement
       ? current.sessionCompatibilityKey
-      : this.previewAgentSessionCompatibilityKey(current.id, preparation);
+      : this.previewSessionCompatibilityKey(current.id, preparation);
     if (!currentCompatibilityKey)
       throw new TurnStartValidationError(
         'recovery_required',
@@ -2021,7 +2021,7 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
         409
       );
     }
-    const freshCompatibilityKey = this.previewAgentSessionCompatibilityKey(
+    const freshCompatibilityKey = this.previewSessionCompatibilityKey(
       prepared.agentSessionId,
       preparation
     );
@@ -2346,11 +2346,11 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
   }
 
   /** Computes the metadata-only compatibility key used by admission and full launch. */
-  private previewAgentSessionCompatibilityKey(
+  private previewSessionCompatibilityKey(
     agentSessionId: string,
     input: PrepareAgentSessionForTurnInput
   ): string {
-    return agentSessionCompatibilityKeyFromPackage(
+    return sessionCompatibilityKeyFromPackage(
       this.previewAgentEnvironmentPackage(agentSessionId, input)
     );
   }
@@ -3684,8 +3684,7 @@ export class WorkerGovernanceTurnExecutor implements TurnExecutor {
         resolvedAgentSessionId,
         launchPreparation
       );
-      const launchCompatibilityKey =
-        agentSessionCompatibilityKeyFromPackage(launchEnvironmentPackage);
+      const launchCompatibilityKey = sessionCompatibilityKeyFromPackage(launchEnvironmentPackage);
       if (
         context.sessionCompatibilityKey &&
         context.sessionCompatibilityKey !== launchCompatibilityKey

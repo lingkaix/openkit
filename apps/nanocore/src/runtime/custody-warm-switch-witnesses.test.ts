@@ -74,7 +74,7 @@ import {
   recordTestWorkspaceMember,
 } from '../test-support/store.js';
 import {
-  countAgentSessionRuntimeBindings,
+  countHarnessHandles,
   readIdleRetirementObservation,
   readSandboxParticipantObservation,
   readSandboxRuntimeDrainState,
@@ -1457,7 +1457,7 @@ describe('custody warm participant switch witnesses', () => {
           harnessBindingRef: binding.harnessBindingRef,
           harnessInstanceId: binding.harnessInstanceId,
           agentSessionId: a.agentSessionId,
-          agentSessionRuntimeBindingId: binding.agentSessionRuntimeBindingId,
+          harnessHandleId: binding.harnessHandleId,
           attemptId: a.attempt.attemptId,
           sandboxBindingRef: session.sandboxBindingRef!,
           originPhysicalEpoch: session.originPhysicalEpoch,
@@ -1599,11 +1599,11 @@ describe('custody warm participant switch witnesses', () => {
             String(predecessor?.participant_id),
             async () => {
               const before = readSandboxParticipantObservation(f.coreDb);
-              const bindings = countAgentSessionRuntimeBindings(f.coreDb);
+              const bindings = countHarnessHandles(f.coreDb);
               expect(bindings).toBe(1); // B is prepared; only A is charged.
               await expect(queue(input)).rejects.toThrow();
               expect(readSandboxParticipantObservation(f.coreDb)).toEqual(before);
-              expect(countAgentSessionRuntimeBindings(f.coreDb)).toBe(bindings);
+              expect(countHarnessHandles(f.coreDb)).toBe(bindings);
               rejectedChargedPredecessor = true;
             }
           );
@@ -1616,7 +1616,7 @@ describe('custody warm participant switch witnesses', () => {
         expect(rejectedChargedPredecessor).toBe(true);
         expect(b.attempt.bindingRef).toBe(a.attempt.bindingRef);
         expect(f.incarnationOf(b.attempt.attemptId)).toBe(f.incarnationOf(a.attempt.attemptId));
-        expect(countAgentSessionRuntimeBindings(f.coreDb)).toBe(1);
+        expect(countHarnessHandles(f.coreDb)).toBe(1);
         expect(readSandboxParticipantObservation(f.coreDb).rows).toEqual(
           expect.arrayContaining([
             expect.objectContaining({ attempt_id: a.attempt.attemptId, state: 'disposed' }),

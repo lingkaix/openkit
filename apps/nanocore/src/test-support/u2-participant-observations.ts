@@ -100,7 +100,7 @@ export function readSandboxParticipantObservation(coreDb: CoreDb): SandboxPartic
  * @param coreDb Core fixture owner whose admitted NanoHost store is inspected.
  * @returns Number of durable AgentSession runtime bindings.
  */
-export function countAgentSessionRuntimeBindings(coreDb: CoreDb): number {
+export function countHarnessHandles(coreDb: CoreDb): number {
   return readAdmittedTestNanoHost(
     coreDb,
     (sqlite) =>

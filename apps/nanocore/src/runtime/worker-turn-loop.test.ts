@@ -1612,9 +1612,9 @@ it.each([
           prepareTestReadySandbox(owner.sqlite, runtime);
           createNanoHostHarnessRuntime(owner, runtime);
           const handle = {
-            agentSessionCompatibilityKey: 'b'.repeat(64),
+            bindingCompatibilityKey: 'b'.repeat(64),
             agentSessionId: 'as_00000000-0000-7c9b-868b-c8bf0628ce98',
-            agentSessionRuntimeBindingId: 'as-binding',
+            harnessHandleId: 'as-binding',
             effectiveSetupGeneration: 1,
             harnessInstanceId: 'harness',
             threadId: 'th_00000000-0000-7000-8000-000000000001',
@@ -1637,7 +1637,7 @@ it.each([
             originalKey: 'cancel-occupied-start',
             timestamp: at,
             harnessId: handle.harnessInstanceId,
-            handleId: handle.agentSessionRuntimeBindingId,
+            handleId: handle.harnessHandleId,
             sequence: 1,
             result: { operation: 'turn.start', attemptId, turnId },
           });

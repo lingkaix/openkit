@@ -309,9 +309,9 @@ async function populate(coreDb: CoreDb, sandboxId = testEntityId('sbxi', 'sandbo
     sandbox(sandboxId)
   );
   await openNanoHostAgentSessionBinding(nativeFixture(coreDb).storage.value.owner, {
-    agentSessionCompatibilityKey: 'b'.repeat(64),
+    bindingCompatibilityKey: 'b'.repeat(64),
     agentSessionId: execution.agentSessionId!,
-    agentSessionRuntimeBindingId: 'binding_cleanup',
+    harnessHandleId: 'binding_cleanup',
     effectiveSetupGeneration: 1,
     harnessInstanceId: 'harness_cleanup',
     threadId: execution.threadId,

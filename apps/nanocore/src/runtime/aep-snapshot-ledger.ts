@@ -40,7 +40,7 @@ import {
  * @param environmentPackage Admitted package or non-dispatchable planning metadata.
  * @returns The existing session-static key, before backend path materialization.
  */
-export function agentSessionCompatibilityKeyFromPackage(
+export function sessionCompatibilityKeyFromPackage(
   environmentPackage: Pick<AgentEnvironmentPackage, 'extensions'>
 ): string {
   return (

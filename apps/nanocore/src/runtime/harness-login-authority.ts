@@ -114,7 +114,7 @@ export interface HarnessLoginContext {
   readonly workspaceId: string;
   readonly threadId: string;
   readonly agentSessionId: string;
-  readonly agentSessionRuntimeBindingId: string;
+  readonly harnessHandleId: string;
   readonly packageSnapshotId: string;
   readonly turnId: string;
   readonly leaseId: string;
@@ -195,7 +195,7 @@ export async function authenticateHarnessLoginRequest(input: {
     workspaceId: request.workspaceId,
     threadId: request.threadId,
     agentSessionId: request.agentSessionId,
-    agentSessionRuntimeBindingId: request.agentSessionRuntimeBindingId,
+    harnessHandleId: request.harnessHandleId,
     packageSnapshotId: request.packageSnapshotId,
     turnId: request.turnId,
     leaseId: request.leaseId,
@@ -263,7 +263,7 @@ function readHarnessLoginBinding(
   FROM harness_residency b
   JOIN harness_instance_records h ON h.harness_instance_id=b.harness_instance_id
   JOIN sandbox_runtime_records s ON s.sandbox_runtime_id=h.sandbox_runtime_id
-  WHERE b.harness_handle_id=${input.agentSessionRuntimeBindingId}`) as
+  WHERE b.harness_handle_id=${input.harnessHandleId}`) as
     | {
         schemaVersion: number;
         harnessVersion: number;
@@ -333,7 +333,7 @@ function readHarnessLoginBinding(
     if (!command || typeof command !== 'object' || Array.isArray(command)) return null;
     for (const [key, expected] of Object.entries({
       agentSessionId: input.agentSessionId,
-      agentSessionRuntimeBindingId: input.agentSessionRuntimeBindingId,
+      harnessHandleId: input.harnessHandleId,
       workspaceId: input.workspaceId,
       threadId: input.threadId,
       turnId: input.turnId,

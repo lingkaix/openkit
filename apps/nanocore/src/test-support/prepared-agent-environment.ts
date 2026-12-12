@@ -7,5 +7,5 @@ export type * from '../runtime/agent-environment.js';
 export const {
   resolveAgentEnvironmentPackage,
   resolveAgentEnvironmentPackageMetadata,
-  resolveAgentSessionCompatibilityKey,
+  resolveSessionCompatibilityKey,
 } = withTestPreparedNativeEnvironment(actual);

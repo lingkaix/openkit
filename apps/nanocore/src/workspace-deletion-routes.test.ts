@@ -588,8 +588,8 @@ it('refuses direct Active deletion without disturbing an occupied Worker run', a
     });
     const handle = {
       harnessInstanceId,
-      agentSessionRuntimeBindingId: 'handle-deletion-busy',
-      agentSessionCompatibilityKey: 'c'.repeat(64),
+      harnessHandleId: 'handle-deletion-busy',
+      bindingCompatibilityKey: 'c'.repeat(64),
       effectiveSetupGeneration: 1,
       workspaceId: workspace.id,
       threadId: thread.id,
@@ -611,7 +611,7 @@ it('refuses direct Active deletion without disturbing an occupied Worker run', a
       testNanoHostParticipantOwner.settleParticipantRun(sqlite, {
         incarnationId: sandboxRuntimeId,
         harnessId: harnessInstanceId,
-        handleId: handle.agentSessionRuntimeBindingId,
+        handleId: handle.harnessHandleId,
         sequence: 1,
         timestamp,
         originalKey: 'deletion-busy-start',
@@ -852,9 +852,9 @@ it.each([
         timestamp,
       });
       const binding = {
-        agentSessionCompatibilityKey: 'd'.repeat(64),
+        bindingCompatibilityKey: 'd'.repeat(64),
         agentSessionId: environmentPackage.scope.agentSessionId,
-        agentSessionRuntimeBindingId: 'binding-deletion-idle',
+        harnessHandleId: 'binding-deletion-idle',
         effectiveSetupGeneration: 1,
         harnessInstanceId: 'harness-deletion-idle',
         threadId: thread.id,

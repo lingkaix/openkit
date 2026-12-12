@@ -145,7 +145,7 @@ test('edits and refreshes native Kernel data, reopens after restart and groups a
       { Hono },
       { loadRuntimeConfig },
       { resolveAgentSetup },
-      { resolveAgentEnvironmentPackageMetadata, resolveAgentSessionCompatibilityKey },
+      { resolveAgentEnvironmentPackageMetadata, resolveSessionCompatibilityKey },
       { requireAgentEnvironmentPackageSnapshot },
       { SimulatedTurnExecutor },
       { createTestQueueEntry },
@@ -205,7 +205,7 @@ test('edits and refreshes native Kernel data, reopens after restart and groups a
         const input = { ...preparation, readNanoHostEnvironment };
         return {
           preparedPackage: resolveAgentEnvironmentPackageMetadata(input),
-          sessionCompatibilityKey: resolveAgentSessionCompatibilityKey(input),
+          sessionCompatibilityKey: resolveSessionCompatibilityKey(input),
         };
       }
     );

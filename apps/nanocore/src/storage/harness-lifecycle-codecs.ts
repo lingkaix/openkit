@@ -121,7 +121,7 @@ const harnessLifecycleInputSchema = z.discriminatedUnion('kind', [
         z
           .object({
             agentSessionId: identity,
-            agentSessionRuntimeBindingId: identity,
+            harnessHandleId: identity,
             harnessInstanceId: identity,
             harnessBindingRef: identity,
             harnessCompatibilityKey: identity,
@@ -144,7 +144,7 @@ const harnessLifecycleInputSchema = z.discriminatedUnion('kind', [
       harnessBindingRef: identity,
       harnessInstanceId: identity,
       agentSessionId: identity,
-      agentSessionRuntimeBindingId: identity,
+      harnessHandleId: identity,
       attemptId: identity,
       sandboxBindingRef: identity,
       originPhysicalEpoch: identity,
@@ -157,7 +157,7 @@ const harnessLifecycleInputSchema = z.discriminatedUnion('kind', [
   z
     .object({
       kind: z.literal('session-binding.initialize-check-versions'),
-      agentSessionRuntimeBindingId: identity,
+      harnessHandleId: identity,
       harnessInstanceId: identity,
       agentSessionId: identity,
       expectedVersionsJson: z.string().nullable(),
@@ -167,7 +167,7 @@ const harnessLifecycleInputSchema = z.discriminatedUnion('kind', [
   z
     .object({
       kind: z.literal('session-binding.append-check-version'),
-      agentSessionRuntimeBindingId: identity,
+      harnessHandleId: identity,
       harnessInstanceId: identity,
       agentSessionId: identity,
       expectedVersionsJson: z.string(),
@@ -244,9 +244,9 @@ const harnessLifecycleInputSchema = z.discriminatedUnion('kind', [
         })
         .strict()
         .optional(),
-      agentSessionCompatibilityKey: identity,
+      bindingCompatibilityKey: identity,
       agentSessionId: identity,
-      agentSessionRuntimeBindingId: identity,
+      harnessHandleId: identity,
       effectiveSetupGeneration: z.number().int().nonnegative().safe(),
       harnessInstanceId: identity,
       threadId: identity,
@@ -257,7 +257,7 @@ const harnessLifecycleInputSchema = z.discriminatedUnion('kind', [
   z
     .object({
       kind: z.literal('measured-identity.copy'),
-      agentSessionRuntimeBindingId: identity,
+      harnessHandleId: identity,
       imageDigest: identity,
       timestamp,
     })

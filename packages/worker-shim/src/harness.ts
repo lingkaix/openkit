@@ -306,7 +306,7 @@ class ResidentRuntime {
     }
     const threadKey = `${this.sandboxRoot}\0${body.threadId}`;
     if (
-      this.sessions.has(body.agentSessionRuntimeBindingId) ||
+      this.sessions.has(body.harnessHandleId) ||
       [...this.sessions.values()].some(
         (session) => session.agentSessionId === body.agentSessionId
       ) ||
@@ -335,10 +335,10 @@ class ResidentRuntime {
 
     if (this.adapterId === null) this.maxActiveTurns = body.maxActiveTurns ?? this.maxActiveTurns;
     this.adapterId = body.adapterId;
-    LIVE_THREAD_BINDINGS.set(threadKey, body.agentSessionRuntimeBindingId);
+    LIVE_THREAD_BINDINGS.set(threadKey, body.harnessHandleId);
     const sessionDirectory = resolve(
       this.rootDirectory,
-      createHash('sha256').update(body.agentSessionRuntimeBindingId).digest('hex')
+      createHash('sha256').update(body.harnessHandleId).digest('hex')
     );
     let loopbackRegistered = false;
     let closeResident: (() => Promise<void>) | undefined;
@@ -430,23 +430,18 @@ class ResidentRuntime {
                 hostManagedLogin: {
                   acquire: async (reason, signal) =>
                     readNativeLoginAccess(
-                      await this.loginExchange(
-                        body.agentSessionRuntimeBindingId,
-                        'acquire',
-                        { reason },
-                        signal
-                      )
+                      await this.loginExchange(body.harnessHandleId, 'acquire', { reason }, signal)
                     ),
                   complete: async (receipt, signal) => {
                     await this.loginExchange(
-                      body.agentSessionRuntimeBindingId,
+                      body.harnessHandleId,
                       'complete',
                       { ...receipt },
                       signal
                     );
                   },
                   observe: async (value) => {
-                    await this.loginExchange(body.agentSessionRuntimeBindingId, 'observe', {
+                    await this.loginExchange(body.harnessHandleId, 'observe', {
                       ...value,
                     });
                   },
@@ -471,7 +466,7 @@ class ResidentRuntime {
       const session: HarnessSession = {
         activeTurn: null,
         agentSessionId: body.agentSessionId,
-        bindingId: body.agentSessionRuntimeBindingId,
+        bindingId: body.harnessHandleId,
         hostManagedLogin,
         cleanupState: 'clean',
         closing: false,
@@ -1048,7 +1043,7 @@ class ResidentRuntime {
           ...fields,
           kind,
           agentSessionId: session.agentSessionId,
-          agentSessionRuntimeBindingId: session.bindingId,
+          harnessHandleId: session.bindingId,
           workspaceId: session.workspaceId,
           threadId: session.threadId,
           turnId: active.turnId,
@@ -1070,9 +1065,9 @@ class ResidentRuntime {
   /** Reads one exact binding and rejects a sibling identity. */
   private requireSession(body: {
     agentSessionId: string;
-    agentSessionRuntimeBindingId: string;
+    harnessHandleId: string;
   }): HarnessSession {
-    const session = this.sessions.get(body.agentSessionRuntimeBindingId);
+    const session = this.sessions.get(body.harnessHandleId);
     if (!session) {
       throw harnessError('missing');
     }
@@ -1321,7 +1316,7 @@ export class WorkerShim implements WorkerShimPort {
       runtime: new ResidentRuntime(this.options),
       selector: {
         agentSessionId: body.agentSessionId,
-        agentSessionRuntimeBindingId: body.agentSessionRuntimeBindingId,
+        harnessHandleId: body.harnessHandleId,
       },
       opened: false,
       stopped: false,
@@ -1382,7 +1377,7 @@ export class WorkerShim implements WorkerShimPort {
           entry.state !== 'running' ||
           parsed.data.turnId !== original.turnId ||
           parsed.data.agentSessionId !== entry.selector.agentSessionId ||
-          parsed.data.agentSessionRuntimeBindingId !== entry.selector.agentSessionRuntimeBindingId
+          parsed.data.harnessHandleId !== entry.selector.harnessHandleId
         )
           return 'refused';
 
@@ -1454,7 +1449,7 @@ export class WorkerShim implements WorkerShimPort {
           parsed.data.inputItemId !== original.inputRef ||
           parsed.data.inputDigest !== original.payloadDigest ||
           parsed.data.agentSessionId !== entry.selector.agentSessionId ||
-          parsed.data.agentSessionRuntimeBindingId !== entry.selector.agentSessionRuntimeBindingId
+          parsed.data.harnessHandleId !== entry.selector.harnessHandleId
         )
           return 'refused';
         try {

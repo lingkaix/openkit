@@ -158,7 +158,7 @@ function spec(f: Awaited<ReturnType<typeof allocation>>, id: string) {
     launchSpecDigest: 'original-spec',
     originalPlacementRef: 'placement',
     attemptId: 'run-' + id,
-    agentSessionRuntimeBindingId: id,
+    harnessHandleId: id,
     harnessInstanceId: id,
     harnessSequence: 1,
     timestamp: settleAt,

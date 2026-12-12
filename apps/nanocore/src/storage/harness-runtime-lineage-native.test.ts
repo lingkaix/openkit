@@ -23,7 +23,7 @@ const roots: string[] = [];
 const handles: CoreDb[] = [];
 const timestamp = '2098-08-21T00:00:00.000Z';
 const identity = {
-  agentSessionRuntimeBindingId: 'lineage-binding',
+  harnessHandleId: 'lineage-binding',
   harnessInstanceId: 'lineage-harness',
   agentSessionId: testEntityId('as', 'runtime-lineage-session'),
 };
@@ -126,7 +126,7 @@ async function fixture() {
   await createNanoHostHarnessRuntime(nanoHost.storage.owner, runtime);
   await openNanoHostAgentSessionBinding(nanoHost.storage.owner, {
     ...identity,
-    agentSessionCompatibilityKey: 'b'.repeat(64),
+    bindingCompatibilityKey: 'b'.repeat(64),
     effectiveSetupGeneration: 1,
     threadId: testEntityId('th', 'runtime-lineage-thread'),
     workspaceId: testEntityId('ws', 'runtime-lineage-workspace'),
@@ -182,7 +182,7 @@ function retained({ nanoHost }: Fixture): string | null {
       .prepare(
         'SELECT runtime_env_check_versions_json AS value FROM harness_handles WHERE harness_handle_id = ?'
       )
-      .get(identity.agentSessionRuntimeBindingId) as { value: string | null }
+      .get(identity.harnessHandleId) as { value: string | null }
   ).value;
 }
 
@@ -254,7 +254,7 @@ it.each(['initialize', 'append'] as const)(
       { ...identity, expectedVersionsJson: ` ${current}` },
       {
         ...identity,
-        agentSessionRuntimeBindingId: 'different-binding',
+        harnessHandleId: 'different-binding',
         expectedVersionsJson: current,
       },
       { ...identity, harnessInstanceId: 'different-harness', expectedVersionsJson: current },
@@ -306,7 +306,7 @@ it('appends one replacement after every original entry and preserves descriptive
       .prepare(
         'UPDATE harness_handles SET runtime_env_check_versions_json = ? WHERE harness_handle_id = ?'
       )
-      .run(raw, identity.agentSessionRuntimeBindingId);
+      .run(raw, identity.harnessHandleId);
   });
   const before = tuple(f);
   await appendNanoHostRuntimeCheckVersion(f.nanoHost.storage.owner, {
@@ -372,7 +372,7 @@ it('refuses an unknown retained binding schema instead of rewriting its closed c
   fault(f, (sqlite) =>
     sqlite
       .prepare('UPDATE harness_handles SET schema_version = ? WHERE harness_handle_id = ?')
-      .run(999, identity.agentSessionRuntimeBindingId)
+      .run(999, identity.harnessHandleId)
   );
   const before = tuple(f);
   await expect(
@@ -423,7 +423,7 @@ it.each(['missing target', 'two targets', 'invalid version'] as const)(
         .prepare(
           'UPDATE harness_handles SET runtime_env_check_versions_json = ? WHERE harness_handle_id = ?'
         )
-        .run(raw, identity.agentSessionRuntimeBindingId)
+        .run(raw, identity.harnessHandleId)
     );
     const before = tuple(f);
     await expect(

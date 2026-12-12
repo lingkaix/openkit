@@ -87,9 +87,9 @@ export async function startTestPollWorker(
       : undefined
   );
   await openNanoHostAgentSessionBinding(writer, {
-    agentSessionCompatibilityKey: 'b'.repeat(64),
+    bindingCompatibilityKey: 'b'.repeat(64),
     agentSessionId,
-    agentSessionRuntimeBindingId: handleId,
+    harnessHandleId: handleId,
     effectiveSetupGeneration: 1,
     harnessInstanceId,
     threadId,
@@ -142,7 +142,7 @@ export async function startTestPollWorker(
       launchSpecDigest: `spec:${turnId}`,
       originalPlacementRef: `binding:${turnId}`,
       attemptId,
-      agentSessionRuntimeBindingId: handleId,
+      harnessHandleId: handleId,
       harnessInstanceId,
       harnessSequence: 0,
       timestamp,

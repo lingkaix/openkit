@@ -13,7 +13,7 @@ import type { NanoHostRuntimeTargetRecord } from './nanohost-runtime-target-reco
 export {
   type CreateNanoHostHarnessRuntimeInput,
   type DispatchNanoHostHarnessOperationInput,
-  deriveNanoHostAgentSessionCompatibilityKey,
+  deriveNanoHostBindingCompatibilityKey,
   type ExpireNanoHostHarnessQueuedOperationInput,
   type FenceNanoHostSandboxRuntimeInput,
   hasRc2SandboxParticipantClaim,

@@ -40,6 +40,7 @@ import {
 } from '../test-support/native-environment.js';
 import { schedulerFixtureInput } from '../test-support/scheduler-admissions.js';
 import { createTestCoreDb, createTestStore, createTestWorkspaceDb } from '../test-support/store.js';
+import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import { refreshWorkerCodexLogin } from '../vault/codex-login-refresh.js';
 import { vaultSecretMaterialToString } from '../vault/vault-backend.js';
 import { createEncryptedFileVaultBackend } from '../vault/vault-encrypted-file-backend.js';
@@ -47,7 +48,6 @@ import { createVaultGrant } from '../vault/vault-grants.js';
 import { createVaultReference } from '../vault/vault-references.js';
 import { createVaultUseAuditedBackend } from '../vault/vault-use-audited-backend.js';
 import { getVaultInjectionPlan } from '../vault-injection-plans.js';
-import { recordWorkspaceOwnerMembership } from '../test-support/workspace-membership.js';
 import { closeWorkspaceProductReadHandles, readProduct } from './control-store-product-records.js';
 import {
   getControlStoreWorkerClient,
@@ -577,9 +577,9 @@ async function fixture() {
     timestamp,
   });
   await openNanoHostAgentSessionBinding(nanoHost, {
-    agentSessionCompatibilityKey: 'b'.repeat(64),
+    bindingCompatibilityKey: 'b'.repeat(64),
     agentSessionId,
-    agentSessionRuntimeBindingId: bindingId,
+    harnessHandleId: bindingId,
     effectiveSetupGeneration: 1,
     harnessInstanceId,
     workspaceId,
@@ -595,7 +595,7 @@ async function fixture() {
   });
   const lineage = {
     agentSessionId,
-    agentSessionRuntimeBindingId: bindingId,
+    harnessHandleId: bindingId,
     workspaceId,
     threadId: thread.id,
     turnId: turn.id,

@@ -464,7 +464,7 @@ describe('Harness delivery localization through real Core and shim owners', () =
                   timestamp: new Date().toISOString(),
                   body: {
                     agentSessionId: testEntityId('as', 'diag-session'),
-                    agentSessionRuntimeBindingId: 'diag-session-binding',
+                    harnessHandleId: 'diag-session-binding',
                   },
                 });
               }
@@ -514,9 +514,9 @@ describe('Harness delivery localization through real Core and shim owners', () =
         });
         await owner.harnessLifecycle({
           kind: 'session-binding.open',
-          agentSessionCompatibilityKey: 'c'.repeat(64),
+          bindingCompatibilityKey: 'c'.repeat(64),
           agentSessionId: testEntityId('as', 'diag-session'),
-          agentSessionRuntimeBindingId: 'diag-session-binding',
+          harnessHandleId: 'diag-session-binding',
           effectiveSetupGeneration: 1,
           harnessInstanceId: 'diag-harness',
           threadId: testEntityId('th', 'diag-thread'),
@@ -636,7 +636,7 @@ describe('Harness delivery localization through real Core and shim owners', () =
           body: {
             aepRef: '/openkit/package.json',
             agentSessionId: testEntityId('as', 'diag-session'),
-            agentSessionRuntimeBindingId: 'diag-session-binding',
+            harnessHandleId: 'diag-session-binding',
             contextPackageId: 'ctxpkg_diag-turn',
             contextRef: '/openkit/context',
             deadline: submitted.attempt.deadline,
@@ -702,7 +702,7 @@ describe('Harness delivery localization through real Core and shim owners', () =
             timestamp: new Date().toISOString(),
             body: {
               agentSessionId: testEntityId('as', 'diag-session'),
-              agentSessionRuntimeBindingId: 'diag-session-binding',
+              harnessHandleId: 'diag-session-binding',
             },
           });
           // A sample in the old window can be cleared before the next response. Join both boundaries.
@@ -760,7 +760,7 @@ describe('Harness delivery localization through real Core and shim owners', () =
               timestamp: new Date().toISOString(),
               body: {
                 agentSessionId: testEntityId('as', 'diag-session'),
-                agentSessionRuntimeBindingId: 'diag-session-binding',
+                harnessHandleId: 'diag-session-binding',
               },
             });
             expect(responseDelayResets).toHaveLength(2);

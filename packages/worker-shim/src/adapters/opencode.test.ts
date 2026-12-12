@@ -3830,7 +3830,7 @@ describe('OpenCode resident adapter', () => {
       });
     const selector = {
       agentSessionId: 'as_00000000-0000-76f1-a900-7cc7b6acc18c',
-      agentSessionRuntimeBindingId: 'binding-as-opencode',
+      harnessHandleId: 'binding-as-opencode',
     };
     try {
       const config = join(
@@ -3856,7 +3856,7 @@ describe('OpenCode resident adapter', () => {
       const opened = await send('session.open', {
         ...selector,
         adapterId: 'opencode',
-        agentSessionCompatibilityKey: 'a'.repeat(64),
+        bindingCompatibilityKey: 'a'.repeat(64),
         capabilityLoopbackCredential: credential('harness-capability'),
         effectiveSetupGeneration: 1,
         inferenceLoopbackCredential: credential('harness-inference'),
@@ -3877,9 +3877,9 @@ describe('OpenCode resident adapter', () => {
       const second = await send('session.open', {
         ...selector,
         adapterId: 'opencode',
-        agentSessionCompatibilityKey: 'b'.repeat(64),
+        bindingCompatibilityKey: 'b'.repeat(64),
         agentSessionId: 'as_00000000-0000-71e9-8f55-478af7e213cc',
-        agentSessionRuntimeBindingId: 'binding-as-opencode-2',
+        harnessHandleId: 'binding-as-opencode-2',
         capabilityLoopbackCredential: credential('harness-capability-2'),
         effectiveSetupGeneration: 1,
         inferenceLoopbackCredential: credential('harness-inference-2'),
@@ -6017,7 +6017,7 @@ describe('W4 round-eight refused setup cleanup', () => {
           });
         const selector = (id: string) => ({
           agentSessionId: id,
-          agentSessionRuntimeBindingId: `binding-${id}`,
+          harnessHandleId: `binding-${id}`,
         });
         const open = (id: string, resume: { digest: string; locator: string } | null = null) => {
           const config = join(sandboxRoot, 'sessions', id, 'config');
@@ -6037,7 +6037,7 @@ describe('W4 round-eight refused setup cleanup', () => {
           return send('session.open', {
             ...selector(id),
             adapterId: 'opencode',
-            agentSessionCompatibilityKey: 'a'.repeat(64),
+            bindingCompatibilityKey: 'a'.repeat(64),
             capabilityLoopbackCredential: credential(`capability-${id}`),
             effectiveSetupGeneration: 1,
             inferenceLoopbackCredential: credential(`inference-${id}`),

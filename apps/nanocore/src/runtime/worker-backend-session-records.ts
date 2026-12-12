@@ -903,7 +903,7 @@ export function bindNanoHostWorkerRoutes(
     body.workspaceId !== placement.workspaceId ||
     body.threadId !== placement.threadId ||
     body.agentSessionId !== placement.agentSessionId ||
-    body.agentSessionRuntimeBindingId !== row.bindingId
+    body.harnessHandleId !== row.bindingId
   )
     throw new BackendSessionRefusal(
       'Native Worker route binding contradicts the original command.'

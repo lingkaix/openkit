@@ -461,7 +461,7 @@ async function prepareBackendLaunch(
 
   const harnessInstanceId = 'fixture-backend-harness';
   const sandboxIntegrationBindingRef = 'fixture-backend-integration';
-  const agentSessionRuntimeBindingId = 'fixture-backend-session-binding';
+  const harnessHandleId = 'fixture-backend-session-binding';
   await createTestHarnessOnReadySandbox(coreDb, owner, {
     adapterId: 'codex',
     adapterVersion: 'fixture',
@@ -478,9 +478,9 @@ async function prepareBackendLaunch(
     timestamp,
   });
   await openNanoHostAgentSessionBinding(owner, {
-    agentSessionCompatibilityKey: 'e'.repeat(64),
+    bindingCompatibilityKey: 'e'.repeat(64),
     agentSessionId: identity.agentSessionId,
-    agentSessionRuntimeBindingId,
+    harnessHandleId,
     effectiveSetupGeneration: 1,
     harnessInstanceId,
     threadId: lineage.threadId,
@@ -492,7 +492,7 @@ async function prepareBackendLaunch(
       ...lineage,
       attemptId,
       agentSessionId: identity.agentSessionId,
-      agentSessionRuntimeBindingId,
+      harnessHandleId,
       harnessInstanceId,
       harnessSequence: 0,
       timestamp,
@@ -508,7 +508,7 @@ async function prepareBackendLaunch(
         ...lineage,
         aepRef: '/openkit/sessions/backend/config/package.json',
         agentSessionId: identity.agentSessionId,
-        agentSessionRuntimeBindingId,
+        harnessHandleId,
         contextPackageId: `ctxpkg_${lineage.turnId}`,
         contextRef: '/openkit/sessions/backend/context',
         deadline: attempt.deadline,

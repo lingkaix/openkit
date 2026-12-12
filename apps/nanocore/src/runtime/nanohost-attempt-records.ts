@@ -13,9 +13,9 @@ import {
 import { readRetainedNanoHostSubmission } from '../storage/nanohost-submitted-lease.js';
 import { resolveAdmittedNanoHostWorkerBinding } from '../storage/nanohost-worker-binding.js';
 import {
-  agentSessionCompatibilityKeyFromPackage,
   findNamedAgentEnvironmentPackageSnapshot,
   findNamedAgentEnvironmentPackageSnapshotAtDataRoot,
+  sessionCompatibilityKeyFromPackage,
 } from './aep-snapshot-ledger.js';
 import {
   bindSchedulerExecutionAttemptSession,
@@ -159,7 +159,7 @@ export function readReleasedResident(
   )?.snapshot;
   if (!pkg || pkg.scope.threadId !== scope.threadId || pkg.scope.turnId !== row.turnId)
     throw new Error('Invalid resident Worker package.');
-  return { ...row, sessionCompatibilityKey: agentSessionCompatibilityKeyFromPackage(pkg) };
+  return { ...row, sessionCompatibilityKey: sessionCompatibilityKeyFromPackage(pkg) };
 }
 
 /** Only the scheduler input that published this package can locate the receipt owner. */

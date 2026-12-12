@@ -237,8 +237,8 @@ describe('Agent public native environment administration', () => {
           { sqlite },
           {
             agentSessionId: 'as_00000000-0000-7000-8000-000000000004',
-            agentSessionRuntimeBindingId: 'binding-wrong-image',
-            agentSessionCompatibilityKey: 'c'.repeat(64),
+            harnessHandleId: 'binding-wrong-image',
+            bindingCompatibilityKey: 'c'.repeat(64),
             effectiveSetupGeneration: 1,
             harnessInstanceId: 'harness-native',
             workspaceId: workspaceIdForOwner(thread.owner),
@@ -257,8 +257,8 @@ describe('Agent public native environment administration', () => {
       f.native.setup((sqlite) => {
         const handle = {
           agentSessionId: testEntityId('as', `as_${row.id.slice(3)}`),
-          agentSessionRuntimeBindingId: `binding-${row.id}`,
-          agentSessionCompatibilityKey: 'c'.repeat(64),
+          harnessHandleId: `binding-${row.id}`,
+          bindingCompatibilityKey: 'c'.repeat(64),
           effectiveSetupGeneration: 1,
           harnessInstanceId: 'harness-native',
           workspaceId: workspaceIdForOwner(row.owner),
@@ -299,9 +299,9 @@ describe('Agent public native environment administration', () => {
     ]);
     const body = {
       adapterId: 'pi',
-      agentSessionCompatibilityKey: 'c'.repeat(64),
+      bindingCompatibilityKey: 'c'.repeat(64),
       agentSessionId: testEntityId('as', `as_${thread.id.slice(3)}`),
-      agentSessionRuntimeBindingId: `binding-${thread.id}`,
+      harnessHandleId: `binding-${thread.id}`,
       effectiveSetupGeneration: 1,
       resume: null,
       threadId: thread.id,
