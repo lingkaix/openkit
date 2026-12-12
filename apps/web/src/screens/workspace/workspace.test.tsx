@@ -235,9 +235,9 @@ function workspaceWorker(overrides: Record<string, unknown> = {}) {
     threadTitle: 'Implement inventory',
     agentId: 'agent_ledger',
     agentName: 'Ledger',
-    status: 'busy',
+    participantState: 'claimed',
+    turnOccupied: true,
     recordUpdatedAt: TIMESTAMP_NEW,
-    stale: false,
     work: {
       kind: 'goal',
       turnId: 'tu_00000000-0000-721e-b9c7-66142de81c58',
@@ -4555,7 +4555,7 @@ describe('Agents actual Workers', () => {
   it('keeps configured catalog labeled separately below actual Workers', async () => {
     const listWorkspaceWorkers = vi.fn().mockResolvedValue({
       workspaceId: WORKSPACE_A.id,
-      items: [workspaceWorker({ stale: true })],
+      items: [workspaceWorker({ participantState: 'closing' })],
     });
     renderApp(
       '/agents',
@@ -4576,9 +4576,9 @@ describe('Agents actual Workers', () => {
     expect(within(workers).getByText('Implement inventory')).toBeInTheDocument();
     expect(within(catalog).getByText('Ledger')).toBeInTheDocument();
     expect(within(catalog).getByText('Ready')).toBeInTheDocument();
-    expect(within(workers).getByText('Busy')).toBeInTheDocument();
+    expect(within(workers).getByText('Closing')).toBeInTheDocument();
     expect(within(workers).getByText(/Last recorded/)).toBeInTheDocument();
-    expect(within(workers).getByText('Setup outdated')).toBeInTheDocument();
+    expect(within(workers).queryByText('Running')).not.toBeInTheDocument();
     expect(within(workers).queryByText('Stale')).not.toBeInTheDocument();
     expect(screen.queryByText('Worker read may be stale')).not.toBeInTheDocument();
     expect(listWorkspaceWorkers).toHaveBeenCalledWith({ workspaceId: WORKSPACE_A.id });
@@ -4649,7 +4649,7 @@ describe('Agents actual Workers', () => {
         workspaceWorker({
           threadId: 'th_00000000-0000-7604-a755-bde28ca74914',
           threadTitle: 'Beta thread',
-          status: 'idle',
+          turnOccupied: false,
           work: { kind: 'none' },
           lastUsedModel: { kind: 'unavailable' },
         }),
@@ -4799,11 +4799,11 @@ describe('Agents actual Workers', () => {
       .fn()
       .mockResolvedValueOnce({
         workspaceId: WORKSPACE_A.id,
-        items: [workspaceWorker({ status: 'busy' })],
+        items: [workspaceWorker()],
       })
       .mockResolvedValueOnce({
         workspaceId: WORKSPACE_A.id,
-        items: [workspaceWorker({ status: 'idle', work: { kind: 'none' } })],
+        items: [workspaceWorker({ turnOccupied: false, work: { kind: 'none' } })],
       });
     const refreshHealth = vi.fn().mockResolvedValue({ items: [] });
     renderApp(
@@ -4817,10 +4817,10 @@ describe('Agents actual Workers', () => {
       })
     );
 
-    expect(await screen.findByText('Busy')).toBeInTheDocument();
+    expect(await screen.findByText('Running')).toBeInTheDocument();
     await user.click(screen.getByRole('button', { name: /refresh workers/i }));
     await waitFor(() => expect(listWorkspaceWorkers).toHaveBeenCalledTimes(2));
-    expect(await screen.findByText('Idle')).toBeInTheDocument();
+    expect(await screen.findByText('Claimed')).toBeInTheDocument();
     expect(refreshHealth).not.toHaveBeenCalled();
   });
 
