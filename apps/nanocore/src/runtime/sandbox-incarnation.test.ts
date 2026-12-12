@@ -30,14 +30,18 @@ describe('Core-issued Sandbox identity', () => {
     expect(issue('first')).toEqual(original);
     expect(issue('second').requestId).not.toEqual(original.requestId);
   });
-  it('reads the original full identity from a retained package binding and rejects a locator', () => {
-    expect(nanoHostIncarnationIdFromBackendSessionId(id + '-0123456789abcdef')).toBe(id);
+  it('accepts only the full Core identity and rejects package suffixes and locators', () => {
     expect(nanoHostIncarnationIdFromBackendSessionId(id)).toBe(id);
-    for (const invalid of ['nh-keplbp5c6sa3ohuf', id + '-xxx', id.toUpperCase()])
+    for (const invalid of [
+      id + '-0123456789abcdef',
+      'nh-keplbp5c6sa3ohuf',
+      id + '-xxx',
+      id.toUpperCase(),
+    ])
       expect(() => nanoHostIncarnationIdFromBackendSessionId(invalid)).toThrow();
   });
 
-  it('replays retained Close bytes and refuses to use the Host locator on a new command', () => {
+  it('rejects prerelease Close identities even with a matching original placement', () => {
     const sandboxId = 'nh-keplbp5c6sa3ohuf';
     const legacy = {
       backendSessionId: `${id}-4ee8b09a747f9257`,
@@ -49,9 +53,8 @@ describe('Core-issued Sandbox identity', () => {
         sandboxId: subject,
         attachmentGeneration: 2,
       });
-    const replay = close(legacy, id);
-    expect(replay.input.sandboxId).toBe(sandboxId);
-    expect(replay.requestId).toBe(close(legacy, sandboxId).requestId);
+    expect(() => close(legacy, id)).toThrow();
+    expect(() => close(legacy, sandboxId)).toThrow();
     expect(() => close({ ...legacy, backendSessionId: id }, sandboxId)).toThrow();
   });
   it('reads receipt diagnostics without copying either Host address to Core settlement', () => {

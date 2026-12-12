@@ -442,7 +442,7 @@ describe('worker backend cleanup projection', () => {
   it('accepts a complete Workspace handoff whose accepted materialization omitted optional backendStatus', async () => {
     const { environmentPackage, workspaceDb } = await createFixture({ omitBackendStatus: true });
     const sandboxOnlyReadiness = [
-      { kind: 'sandbox.created', ref: 'openkit-as_cleanup_projection' },
+      { kind: 'sandbox.created', ref: 'sbxi_01890f3e-0000-7000-8000-000000000001' },
     ];
 
     try {

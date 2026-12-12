@@ -59,6 +59,7 @@ describe('workspace collection closed wire', () => {
     ['storage reference control character', { storageRef: 'store\n' }],
     ['oversized storage reference', { storageRef: 'é'.repeat(257) }],
     ['invalid scope digest', { scopeDigest: 'sha256:ABCD' }],
+    ['bounded non-incarnation', { sandboxId: 'é'.repeat(256) }],
     ['empty sandbox id', { sandboxId: '' }],
     ['sandbox id control character', { sandboxId: 'a\0' }],
     ['oversized sandbox id', { sandboxId: 'é'.repeat(257) }],
@@ -119,7 +120,6 @@ describe('workspace collection closed wire', () => {
       WorkspaceCollectCommandSchema.parse({
         ...command,
         storageRef: 'é'.repeat(256),
-        sandboxId: 'é'.repeat(256),
         attachmentGeneration: Number.MAX_SAFE_INTEGER,
         checkValues: {
           runtimeEnv: Array(128).fill('é'.repeat(32768)),

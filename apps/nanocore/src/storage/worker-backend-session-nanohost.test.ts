@@ -29,6 +29,8 @@ import {
   transitionWorkerBackendSessionState,
   type WorkerBackendSessionRecord,
 } from '../runtime/worker-backend-session-records.js';
+import { joinTestHarnessRun } from '../test-support/nanohost-harness.js';
+import { prepareTestReadySandbox } from '../test-support/sandbox-volume-fixture.js';
 import { TEST_CREATE_RECEIPT_STORE_ID } from '../test-support/stock-nanohost-peer.js';
 import type { ExecutionGrant } from './control-kernel-port.js';
 import { createNanoHostCoreReads } from './nanohost-core-reads.js';
@@ -121,7 +123,7 @@ it('reopens exact NanoHost backend sessions and records cleanup and handoff inde
       )
       .pluck()
       .all()
-  ).toStrictEqual(nanoHostStoreDescriptor.requiredTables);
+  ).toStrictEqual([...nanoHostStoreDescriptor.requiredTables, 'lifecycle_original_commits'].sort());
   expect(getWorkerBackendSession(owner, original.attemptId)).toStrictEqual(original);
   expect(listWorkerBackendSessions(owner)).toStrictEqual([original, sibling]);
 
@@ -333,24 +335,23 @@ it('matches only the original materialized RuntimeTarget generation for a first 
       sqlite
         .prepare("UPDATE worker_backend_sessions SET state = 'launching' WHERE attempt_id = ?")
         .run(grant.attemptId);
-      createNanoHostHarnessRuntime(
-        { sqlite },
-        {
-          adapterId: 'pi',
-          adapterVersion: 'fixture',
-          harnessBindingRef: 'original-harness-binding',
-          harnessCompatibilityKey: 'b'.repeat(64),
-          harnessInstanceId: command.harnessInstanceId,
-          imageDigest: `sha256:${'a'.repeat(64)}`,
-          originPhysicalEpoch: expected.physicalEpoch,
-          runtimeTargetId: expected.runtimeTargetId,
-          sandboxBindingRef: original.sandboxBindingRef,
-          sandboxCompatibilityKey: 'c'.repeat(64),
-          sandboxIntegrationBindingRef: 'original-sandbox-integration',
-          sandboxRuntimeId: 'original-sandbox',
-          timestamp: targetInput.observedAt,
-        }
-      );
+      const harness = {
+        adapterId: 'pi',
+        adapterVersion: 'fixture',
+        harnessBindingRef: 'original-harness-binding',
+        harnessCompatibilityKey: 'b'.repeat(64),
+        harnessInstanceId: command.harnessInstanceId,
+        imageDigest: `sha256:${'a'.repeat(64)}`,
+        originPhysicalEpoch: expected.physicalEpoch,
+        runtimeTargetId: expected.runtimeTargetId,
+        sandboxBindingRef: original.sandboxBindingRef,
+        sandboxCompatibilityKey: 'c'.repeat(64),
+        sandboxIntegrationBindingRef: 'original-sandbox-integration',
+        sandboxRuntimeId: original.backendSessionId,
+        timestamp: targetInput.observedAt,
+      };
+      prepareTestReadySandbox(sqlite, harness);
+      createNanoHostHarnessRuntime({ sqlite }, harness);
       openNanoHostAgentSessionBinding(
         { sqlite },
         {
@@ -364,6 +365,19 @@ it('matches only the original materialized RuntimeTarget generation for a first 
           timestamp: targetInput.observedAt,
         }
       );
+      joinTestHarnessRun(sqlite, {
+        workspaceId: expected.workspaceId,
+        threadId: expected.threadId,
+        agentSessionId: expected.agentSessionId,
+        attemptId: grant.attemptId,
+        turnId: grant.turnId,
+        sandboxRuntimeId: original.backendSessionId,
+        agentSessionRuntimeBindingId: bindingId,
+        harnessInstanceId: command.harnessInstanceId,
+        harnessSequence: command.sequence,
+        timestamp: targetInput.observedAt,
+        originalLaunchRef: command.operationId,
+      });
       stageCommand(command.operationId, originalBody);
     })
     .immediate();

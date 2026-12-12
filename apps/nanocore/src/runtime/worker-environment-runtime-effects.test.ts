@@ -370,7 +370,7 @@ describe('Worker environment runtime effects', () => {
         commandRequestId: 'command_status',
       })
     ).resolves.toEqual({
-      attachment: { generation: 2, sandboxId: 'sandbox_test' },
+      attachment: { generation: 2, sandboxId: 'sbxi_01890f3e-0000-7000-8000-000000000001' },
       capacity: { availableBytes: 2048, totalBytes: 4096 },
       layoutDigest: binding.layoutDigest,
       scopeDigest: `sha256:${'f'.repeat(64)}`,
