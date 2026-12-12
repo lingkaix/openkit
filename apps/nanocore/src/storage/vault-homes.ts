@@ -1,7 +1,7 @@
 import { join } from 'node:path';
 import { setImmediate } from 'node:timers/promises';
 import { isMainThread } from 'node:worker_threads';
-import { isEntityId } from '@openkit/protocol';
+import { compareCodeUnits, isEntityId } from '@openkit/protocol';
 import type Database from 'better-sqlite3';
 import { ControlProductPreconditionError } from './control-product-writer.js';
 import {
@@ -273,6 +273,6 @@ export function orderVaultRows(rows: QueryRow[], key: string) {
   return rows.sort((a, b) => {
     const x = String(a.created_at),
       y = String(b.created_at);
-    return x === y ? String(a[key]).localeCompare(String(b[key])) : x < y ? -1 : 1;
+    return x === y ? compareCodeUnits(String(a[key]), String(b[key])) : x < y ? -1 : 1;
   });
 }
